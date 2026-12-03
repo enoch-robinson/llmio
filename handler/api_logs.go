@@ -1,0 +1,298 @@
+package handler
+
+import (
+	"log/slog"
+	"time"
+
+	"github.com/atopos31/llmio/common"
+	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
+	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
+	"gorm.io/gorm"
+)
+
+type WrapLog struct {
+	models.ChatLog
+	KeyName string `json:"key_name"`
+}
+
+type CleanLogsRequest struct {
+	Type  string `json:"type"`  // "count" 或 "days"
+	Value int    `json:"value"` // 数量或天数
+}
+
+func GetRequestLogs(c *gin.Context) {
+	params, err := common.ParsePagination(c)
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+
+	providerName := c.Query("provider_name")
+	providerModel := c.Query("provider_model")
+	name := c.Query("name")
+	status := c.Query("status")
+	style := c.Query("style")
+	authKeyID := c.Query("auth_key_id")
+	traceID := c.Query("trace_id")
+	sessionID := c.Query("session_id")
+	logID := c.Query("id")
+
+	query := models.DB.Model(&models.ChatLog{})
+
+	// 前六个维度是**多值**的：逗号分隔表示"任一命中"，与 /api/metrics/stats
+	// 的口径一致（那里也是 splitCSV + IN）。维度本身就是一组取值
+	// （上游模型名、请求名、供应商、状态、协议、密钥），看日志时最常见的
+	// 诉求是"这几个一起看"。
+	//
+	// trace_id / session_id / id 保持精确匹配：它们是"某一次具体请求"的标识，
+	// 多选没有语义；它们各自的取值也长，拼成查询串不便于人写。
+	if values := splitCSV(providerName); len(values) > 0 {
+		query = query.Where("provider_name IN ?", values)
+	}
+
+	// provider_model 是真正发给上游的模型 id。前端很早就在发这个参数（按模型
+	// 下钻时用），后端一直不认，等于静默丢弃——现在补上，与 name 同形。
+	if values := splitCSV(providerModel); len(values) > 0 {
+		query = query.Where("provider_model IN ?", values)
+	}
+
+	if values := splitCSV(name); len(values) > 0 {
+		query = query.Where("name IN ?", values)
+	}
+
+	if values := splitCSV(status); len(values) > 0 {
+		query = query.Where("status IN ?", values)
+	}
+
+	if values := splitCSV(style); len(values) > 0 {
+		query = query.Where("style IN ?", values)
+	}
+
+	// 密钥 id 走数字解析而不是当成字符串塞进 IN：列是整型，让 SQLite 逐个
+	// 做隐式转换虽然也判得对，但 "abc" 这种输入会静默变成"查不到"，
+	// 用户看到的是空列表而不是"你的筛选值不合法"。
+	keyIDs, err := parseUintCSV(authKeyID)
+	if err != nil {
+		common.BadRequest(c, "Invalid auth_key_id: "+err.Error())
+		return
+	}
+	if len(keyIDs) > 0 {
+		query = query.Where("auth_key_id IN ?", keyIDs)
+	}
+
+	if traceID != "" {
+		query = query.Where("trace_id = ?", traceID)
+	}
+
+	if sessionID != "" {
+		query = query.Where("session_id = ?", sessionID)
+	}
+
+	if logID != "" {
+		query = query.Where("id = ?", logID)
+	}
+
+	var logs []models.ChatLog
+	total, err := common.PaginateQuery(
+		query.Order("id DESC"),
+		params,
+		&logs,
+	)
+	if err != nil {
+		common.InternalServerError(c, "Failed to query logs: "+err.Error())
+		return
+	}
+
+	keys, err := gorm.G[models.AuthKey](models.DB).Where("id IN ?", lo.Map(logs, func(log models.ChatLog, _ int) uint { return log.AuthKeyID })).Find(c.Request.Context())
+	if err != nil {
+		common.InternalServerError(c, "Failed to query auth keys: "+err.Error())
+		return
+	}
+
+	keyMap := lo.KeyBy(keys, func(key models.AuthKey) uint { return key.ID })
+
+	wrapLogs := make([]WrapLog, 0)
+	for _, log := range logs {
+		var keyName string
+		if key, ok := keyMap[log.AuthKeyID]; ok {
+			keyName = key.Name
+		}
+		if log.AuthKeyID == 0 {
+			keyName = "admin"
+		}
+		wrapLogs = append(wrapLogs, WrapLog{
+			ChatLog: log,
+			KeyName: keyName,
+		})
+	}
+
+	response := common.NewPaginationResponse(wrapLogs, total, params)
+	common.Success(c, response)
+}
+
+func GetChatIO(c *gin.Context) {
+	id := c.Param("id")
+
+	chatIO, err := gorm.G[models.ChatIO](models.DB).Where("log_id = ?", id).First(c.Request.Context())
+	if err != nil {
+		common.NotFound(c, "ChatIO not found")
+		return
+	}
+
+	var style string
+	chatLog, err := gorm.G[models.ChatLog](models.DB).Where("id = ?", id).First(c.Request.Context())
+	if err == nil {
+		style = chatLog.Style
+	}
+
+	common.Success(c, gin.H{
+		"ID":        chatIO.ID,
+		"CreatedAt": chatIO.CreatedAt,
+		"UpdatedAt": chatIO.UpdatedAt,
+		"DeletedAt": chatIO.DeletedAt,
+		"LogId":     chatIO.LogId,
+		// 必须显式转成 string：Input 是 []byte 的具名类型，直接塞进 gin.H 会被
+		// encoding/json 当成二进制编成 base64，前端收到的就是一串乱码。
+		// 到这里为止 input 已经由 AfterFind 还原成原始请求体了。
+		"Input":         string(chatIO.Input),
+		"OfString":      chatIO.OfString,
+		"OfStringArray": chatIO.OfStringArray,
+		"Style":         style,
+	})
+}
+
+func GetUserAgents(c *gin.Context) {
+	var userAgents []string
+
+	if err := models.DB.Model(&models.ChatLog{}).
+		Where("user_agent IS NOT NULL AND user_agent != ''").
+		Distinct("user_agent").
+		Pluck("user_agent", &userAgents).
+		Error; err != nil {
+		common.InternalServerError(c, "Failed to query user agents: "+err.Error())
+		return
+	}
+
+	common.Success(c, userAgents)
+}
+
+// GetProviderModelList 获取所有不重复的上游模型名（chat_logs.provider_model）。
+//
+// 它和 /models/select 不是一回事：后者是本地配的别名表（请求名），
+// 这个是从历史日志里观测到的、真正发给上游的模型 id。日志页的"模型"筛选
+// 要按后者取值，否则筛选项和分组名对不上。同名可以跨提供商，所以这里
+// 只取模型名本身，不带上提供商——要按两者组合看走 /metrics/stats 的
+// byModelProvider 维度（那一维按**请求名**分组，不按上游模型名）。
+//
+// 与 GetUserAgents 同形：只取非空去重值，按字母序返回，下拉框里顺序稳定。
+func GetProviderModelList(c *gin.Context) {
+	var providerModels []string
+
+	if err := models.DB.Model(&models.ChatLog{}).
+		Where("provider_model IS NOT NULL AND provider_model != ''").
+		Distinct("provider_model").
+		Order("provider_model").
+		Pluck("provider_model", &providerModels).
+		Error; err != nil {
+		common.InternalServerError(c, "Failed to query provider models: "+err.Error())
+		return
+	}
+
+	common.Success(c, providerModels)
+}
+
+func CleanLogs(c *gin.Context) {
+	start := time.Now()
+	var req CleanLogsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	if req.Value <= 0 {
+		common.BadRequest(c, "Value must be greater than 0")
+		return
+	}
+
+	var deletedCount int64
+
+	switch req.Type {
+	case "count":
+		var minID uint
+		if err := models.DB.Model(&models.ChatLog{}).
+			Order("id DESC").
+			Limit(req.Value).
+			Pluck("id", &[]uint{}).
+			Scan(&minID).Error; err != nil {
+			common.InternalServerError(c, "Failed to query min ID: "+err.Error())
+			return
+		}
+
+		if minID == 0 {
+			common.Success(c, map[string]any{"deleted_count": 0})
+			return
+		}
+
+		if err := models.DB.Unscoped().Where("log_id IN (SELECT id FROM chat_logs WHERE id < ?)", minID).Delete(&models.ChatIO{}).Error; err != nil {
+			common.InternalServerError(c, "Failed to delete chat IO: "+err.Error())
+			return
+		}
+
+		result := models.DB.Unscoped().Where("id < ?", minID).Delete(&models.ChatLog{})
+		if result.Error != nil {
+			common.InternalServerError(c, "Failed to delete logs: "+result.Error.Error())
+			return
+		}
+		deletedCount = result.RowsAffected
+
+	case "days":
+		count, err := service.CleanLogsByDays(c.Request.Context(), req.Value)
+		if err != nil {
+			common.InternalServerError(c, "Failed to delete logs: "+err.Error())
+			return
+		}
+		deletedCount = count
+
+	default:
+		common.BadRequest(c, "Invalid type: must be 'count' or 'days'")
+		return
+	}
+
+	retentionDays := 0
+	if req.Type == "days" {
+		retentionDays = req.Value
+	}
+	record := models.LogCleanupRecord{
+		RetentionDays: retentionDays,
+		DeletedCount:  deletedCount,
+		DurationMs:    time.Since(start).Milliseconds(),
+		Source:        "manual",
+		Type:          req.Type,
+	}
+	if err := gorm.G[models.LogCleanupRecord](models.DB).Create(c.Request.Context(), &record); err != nil {
+		slog.Error("failed to save cleanup record", "error", err)
+	}
+
+	common.Success(c, map[string]any{"deleted_count": deletedCount})
+}
+
+func GetCleanupHistory(c *gin.Context) {
+	params, err := common.ParsePagination(c)
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+
+	query := models.DB.Model(&models.LogCleanupRecord{}).Order("id DESC")
+
+	var records []models.LogCleanupRecord
+	total, err := common.PaginateQuery(query, params, &records)
+	if err != nil {
+		common.InternalServerError(c, "Failed to query cleanup history: "+err.Error())
+		return
+	}
+
+	common.Success(c, common.NewPaginationResponse(records, total, params))
+}

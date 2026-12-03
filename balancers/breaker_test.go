@@ -2,6 +2,7 @@ package balancers
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,9 +39,9 @@ func (s *spyBalancer) Empty() bool { return false }
 
 func resetBreakerState(t *testing.T) {
 	t.Helper()
-	mu.Lock()
+	nodesMu.Lock()
 	nodes = make(map[uint]*Node)
-	mu.Unlock()
+	nodesMu.Unlock()
 }
 
 func withBreakerConfig(t *testing.T, maxFailures int, sleepWindow time.Duration, maxRequests int) {
@@ -63,12 +64,12 @@ func withBreakerConfig(t *testing.T, maxFailures int, sleepWindow time.Duration,
 // nodeState 要求节点已初始化。
 func nodeState(t *testing.T, key uint) State {
 	t.Helper()
-	mu.Lock()
-	defer mu.Unlock()
-	node, ok := nodes[key]
-	if !ok {
+	node := getNode(key)
+	if node == nil {
 		t.Fatalf("expected node for key %d to be initialized", key)
 	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
 	return node.state
 }
 
@@ -87,12 +88,12 @@ func TestBreakerPopInitializesNode(t *testing.T) {
 		t.Fatalf("Pop() key = %d, want %d", key, 42)
 	}
 
-	mu.Lock()
-	node, ok := nodes[42]
-	mu.Unlock()
-	if !ok {
+	node := getNode(42)
+	if node == nil {
 		t.Fatalf("expected node for key %d to be initialized", 42)
 	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
 	if node.state != StateClosed {
 		t.Fatalf("node.state = %v, want %v", node.state, StateClosed)
 	}
@@ -115,19 +116,22 @@ func TestBreakerDeleteTripsToOpen(t *testing.T) {
 	breaker.Delete(7)
 	breaker.Delete(7)
 
-	mu.Lock()
-	stateAfterTwo := nodes[7].state
-	mu.Unlock()
-	if stateAfterTwo != StateClosed {
-		t.Fatalf("after 2 failures, state = %v, want %v", stateAfterTwo, StateClosed)
+	{
+		n := getNode(7)
+		n.mu.Lock()
+		stateAfterTwo := n.state
+		n.mu.Unlock()
+		if stateAfterTwo != StateClosed {
+			t.Fatalf("after 2 failures, state = %v, want %v", stateAfterTwo, StateClosed)
+		}
 	}
 
 	beforeTrip := time.Now()
 	breaker.Delete(7)
 
-	mu.Lock()
-	node := nodes[7]
-	mu.Unlock()
+	node := getNode(7)
+	node.mu.Lock()
+	defer node.mu.Unlock()
 	if node.state != StateOpen {
 		t.Fatalf("after %d failures, state = %v, want %v", MaxFailures, node.state, StateOpen)
 	}
@@ -155,9 +159,9 @@ func TestBreakerWrapperDoesNotScan(t *testing.T) {
 			resetBreakerState(t)
 			withBreakerConfig(t, 3, 200*time.Millisecond, 2)
 
-			mu.Lock()
+			nodesMu.Lock()
 			nodes[1] = tc.node
-			mu.Unlock()
+			nodesMu.Unlock()
 
 			spy := &spyBalancer{nextKey: 1}
 			_ = BalancerWrapperBreaker(spy)
@@ -203,9 +207,9 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 		{
 			name: "open 未过期被跳过并移出本请求候选池",
 			seed: func(t *testing.T) {
-				mu.Lock()
-				defer mu.Unlock()
-				nodes[1] = new(Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)})
+				nodesMu.Lock()
+				defer nodesMu.Unlock()
+				nodes[1] = &Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)}
 			},
 			keys: []uint{1, 2},
 			verify: func(t *testing.T, spy *spyBalancer, key uint, err error) {
@@ -226,9 +230,9 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 		{
 			name: "open 未过期且候选耗尽时透传底层错误",
 			seed: func(t *testing.T) {
-				mu.Lock()
-				defer mu.Unlock()
-				nodes[1] = new(Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)})
+				nodesMu.Lock()
+				defer nodesMu.Unlock()
+				nodes[1] = &Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)}
 			},
 			keys:   []uint{1},
 			popErr: errNoItems,
@@ -247,9 +251,9 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 		{
 			name: "open 过期在 Pop 时惰性迁移 halfopen",
 			seed: func(t *testing.T) {
-				mu.Lock()
-				defer mu.Unlock()
-				nodes[1] = new(Node{state: StateOpen, expiry: time.Now().Add(-1 * time.Second)})
+				nodesMu.Lock()
+				defer nodesMu.Unlock()
+				nodes[1] = &Node{state: StateOpen, expiry: time.Now().Add(-1 * time.Second)}
 			},
 			keys: []uint{1},
 			verify: func(t *testing.T, spy *spyBalancer, key uint, err error) {
@@ -262,9 +266,9 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 				if len(spy.deletes) != 0 {
 					t.Fatalf("Delete calls = %v, want none", spy.deletes)
 				}
-				mu.Lock()
-				node := nodes[1]
-				mu.Unlock()
+				node := getNode(1)
+				node.mu.Lock()
+				defer node.mu.Unlock()
 				if node.state != StateHalfOpen {
 					t.Fatalf("node.state = %v, want %v", node.state, StateHalfOpen)
 				}
@@ -276,9 +280,9 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 		{
 			name: "halfopen 直接放行",
 			seed: func(t *testing.T) {
-				mu.Lock()
-				defer mu.Unlock()
-				nodes[1] = new(Node{state: StateHalfOpen})
+				nodesMu.Lock()
+				defer nodesMu.Unlock()
+				nodes[1] = &Node{state: StateHalfOpen}
 			},
 			keys: []uint{1},
 			verify: func(t *testing.T, spy *spyBalancer, key uint, err error) {
@@ -299,10 +303,11 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 		{
 			name: "底层重复给出同一 open 候选时终止循环",
 			seed: func(t *testing.T) {
-				mu.Lock()
-				defer mu.Unlock()
-				nodes[1] = new(Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)})
+				nodesMu.Lock()
+				defer nodesMu.Unlock()
+				nodes[1] = &Node{state: StateOpen, expiry: time.Now().Add(5 * time.Second)}
 			},
+			// keys 耗尽后
 			// keys 耗尽后 spy 退回 nextKey=1，模拟未按约定缩小候选池的 balancer
 			keys: []uint{1},
 			verify: func(t *testing.T, spy *spyBalancer, key uint, err error) {
@@ -333,6 +338,134 @@ func TestBreakerPopLazyTransitions(t *testing.T) {
 	}
 }
 
+func TestBreakerReduceTripsToOpen(t *testing.T) {
+	resetBreakerState(t)
+	withBreakerConfig(t, 3, 80*time.Millisecond, 2)
+
+	spy := &spyBalancer{nextKey: 7}
+	breaker := BalancerWrapperBreaker(spy)
+
+	if _, err := breaker.Pop(); err != nil {
+		t.Fatalf("Pop() unexpected error: %v", err)
+	}
+
+	breaker.Reduce(7)
+	breaker.Reduce(7)
+
+	{
+		n := getNode(7)
+		n.mu.Lock()
+		stateAfterTwo := n.state
+		n.mu.Unlock()
+		if stateAfterTwo != StateClosed {
+			t.Fatalf("after 2 reduces, state = %v, want %v", stateAfterTwo, StateClosed)
+		}
+	}
+
+	breaker.Reduce(7)
+
+	node := getNode(7)
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	if node.state != StateOpen {
+		t.Fatalf("after %d reduces, state = %v, want %v (429 限流风暴必须触发熔断)", MaxFailures, node.state, StateOpen)
+	}
+	if len(spy.reduces) != 3 {
+		t.Fatalf("underlying Reduce calls = %d, want %d", len(spy.reduces), 3)
+	}
+}
+
+// 非连续失败不得熔断：Closed 状态下成功一次必须把 failCount 归零。
+// 否则一个低错误率的供应商也会因历史累计失败被永久踢出。
+func TestBreakerSuccessResetsClosedFailCount(t *testing.T) {
+	resetBreakerState(t)
+	withBreakerConfig(t, 3, 200*time.Millisecond, 2)
+
+	spy := &spyBalancer{nextKey: 7}
+	breaker := BalancerWrapperBreaker(spy)
+
+	if _, err := breaker.Pop(); err != nil {
+		t.Fatalf("Pop() unexpected error: %v", err)
+	}
+
+	breaker.Delete(7)
+	breaker.Delete(7)
+	if state := nodeState(t, 7); state != StateClosed {
+		t.Fatalf("after 2 failures, state = %v, want %v", state, StateClosed)
+	}
+
+	breaker.Success(7)
+
+	breaker.Delete(7)
+	breaker.Delete(7)
+	node := getNode(7)
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	if node.state != StateClosed {
+		t.Fatalf("after interleaved success, state = %v, want %v (失败被成功打断后不应熔断)", node.state, StateClosed)
+	}
+	if node.failCount != 2 {
+		t.Fatalf("failCount = %d, want 2 (成功归零后只累计了后续 2 次)", node.failCount)
+	}
+}
+
+// 并发混合调用不得出现数据竞争；须以 go test -race 运行才有意义。
+func TestBreakerConcurrentMixedAccess(t *testing.T) {
+	resetBreakerState(t)
+	withBreakerConfig(t, 3, 20*time.Millisecond, 2)
+
+	keys := []uint{1, 2, 3, 4, 5, 6, 7, 8}
+	var wg sync.WaitGroup
+	for _, key := range keys {
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(key uint, i int) {
+				defer wg.Done()
+				balancer := NewLottery(map[uint]int{key: 1})
+				breaker := BalancerWrapperBreaker(balancer)
+				for j := 0; j < 50; j++ {
+					if k, err := breaker.Pop(); err == nil {
+						switch j % 3 {
+						case 0:
+							breaker.Delete(k)
+						case 1:
+							breaker.Reduce(k)
+						default:
+							breaker.Success(k)
+					}
+					}
+				}
+			}(key, i)
+		}
+	}
+	wg.Wait()
+}
+
+// 量化分片后热路径吞吐：8 个供应商节点 × 并发请求，每轮 Pop+Success。
+// 全局锁版本在此负载下会串行化所有请求。
+func BenchmarkBreakerPopSuccess(b *testing.B) {
+	nodesMu.Lock()
+	nodes = make(map[uint]*Node)
+	nodesMu.Unlock()
+
+	for k := uint(1); k <= 8; k++ {
+		initNode(k)
+	}
+
+	b.RunParallel(func(pb *testing.PB) {
+		// 每轮新建 balancer 模拟真实用法：每个请求持有自己的候选池，
+		// 而熔断节点状态全局共享（这正是分片前的争用面）。
+		for pb.Next() {
+			breaker := BalancerWrapperBreaker(NewLottery(map[uint]int{1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1}))
+			key, err := breaker.Pop()
+			if err != nil {
+				b.Fatalf("Pop() unexpected error: %v", err)
+			}
+			breaker.Success(key)
+		}
+	})
+}
+
 func TestBreakerHalfOpenTransitions(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -345,9 +478,9 @@ func TestBreakerHalfOpenTransitions(t *testing.T) {
 				before := time.Now()
 				breaker.Delete(7)
 
-				mu.Lock()
-				node := nodes[7]
-				mu.Unlock()
+				node := getNode(7)
+				node.mu.Lock()
+				defer node.mu.Unlock()
 				if node.state != StateOpen {
 					t.Fatalf("after half-open failure, state = %v, want %v", node.state, StateOpen)
 				}
@@ -370,9 +503,9 @@ func TestBreakerHalfOpenTransitions(t *testing.T) {
 				}
 
 				breaker.Success(7)
-				mu.Lock()
-				node := nodes[7]
-				mu.Unlock()
+				node := getNode(7)
+				node.mu.Lock()
+				defer node.mu.Unlock()
 				if node.state != StateClosed {
 					t.Fatalf("after %d successes, state = %v, want %v", MaxRequests, node.state, StateClosed)
 				}
@@ -393,9 +526,9 @@ func TestBreakerHalfOpenTransitions(t *testing.T) {
 			resetBreakerState(t)
 			withBreakerConfig(t, 3, 200*time.Millisecond, 2)
 
-			mu.Lock()
-			nodes[7] = new(Node{state: StateHalfOpen})
-			mu.Unlock()
+			nodesMu.Lock()
+			nodes[7] = &Node{state: StateHalfOpen}
+			nodesMu.Unlock()
 
 			spy := &spyBalancer{nextKey: 7}
 			breaker := BalancerWrapperBreaker(spy)

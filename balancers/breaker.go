@@ -15,6 +15,7 @@ const (
 )
 
 type Node struct {
+	mu           sync.Mutex
 	state        State     // 熔断状态
 	failCount    int       // 失败次数
 	successCount int       // 成功次数
@@ -28,12 +29,32 @@ func (n *Node) Reset(state State) {
 }
 
 var (
-	mu          sync.Mutex
-	nodes       = make(map[uint]*Node)
+	nodesMu sync.RWMutex
+	nodes   = make(map[uint]*Node)
+
 	MaxFailures = 5                // 最多失败次数
 	SleepWindow = 60 * time.Second // 冷却时间
 	MaxRequests = 2                // 在 HalfOpen 状态下, 如果请求成功次数超过此数值，熔断器关闭（恢复）；如果有一个失败，重新进入 Open 状态
 )
+
+// getNode 只做 map 读；节点存在时不再碰全局锁，竞争面收敛到单个节点。
+func getNode(key uint) *Node {
+	nodesMu.RLock()
+	defer nodesMu.RUnlock()
+	return nodes[key]
+}
+
+// initNode 竞争创建时双检，保证同一 key 全局只有一个 Node 实例。
+func initNode(key uint) *Node {
+	nodesMu.Lock()
+	defer nodesMu.Unlock()
+	if node, ok := nodes[key]; ok {
+		return node
+	}
+	node := &Node{state: StateClosed}
+	nodes[key] = node
+	return node
+}
 
 type Breaker struct {
 	Balancer
@@ -69,15 +90,14 @@ func (b *Breaker) Pop() (uint, error) {
 	}
 }
 
-// allow 在锁内完成该节点的惰性状态迁移。
+// allow 在节点锁内完成该节点的惰性状态迁移。
 func (b *Breaker) allow(key uint) bool {
-	mu.Lock()
-	defer mu.Unlock()
-	node, ok := nodes[key]
-	if !ok {
-		nodes[key] = new(Node{state: StateClosed})
-		return true
+	node := getNode(key)
+	if node == nil {
+		node = initNode(key)
 	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
 	if node.state == StateOpen && node.expiry.Before(time.Now()) {
 		node.Reset(StateHalfOpen)
 		return true
@@ -96,32 +116,37 @@ func (b *Breaker) Reduce(key uint) {
 }
 
 func (b *Breaker) failCountAdd(key uint) {
-	mu.Lock()
-	defer mu.Unlock()
-	if node, ok := nodes[key]; ok {
-		node.failCount += 1
-		if node.state == StateClosed && node.failCount >= MaxFailures {
-			node.Reset(StateOpen)
-			node.expiry = time.Now().Add(SleepWindow)
-		}
+	node := getNode(key)
+	if node == nil {
+		return
+	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	node.failCount += 1
+	if node.state == StateClosed && node.failCount >= MaxFailures {
+		node.Reset(StateOpen)
+		node.expiry = time.Now().Add(SleepWindow)
+	}
 
-		if node.state == StateHalfOpen {
-			node.Reset(StateOpen)
-			node.expiry = time.Now().Add(SleepWindow)
-		}
+	if node.state == StateHalfOpen {
+		node.Reset(StateOpen)
+		node.expiry = time.Now().Add(SleepWindow)
 	}
 }
 
 func (b *Breaker) Success(key uint) {
-	mu.Lock()
-	defer mu.Unlock()
-	if node, ok := nodes[key]; ok {
-		if node.state == StateHalfOpen {
+	if node := getNode(key); node != nil {
+		node.mu.Lock()
+		switch node.state {
+		case StateHalfOpen:
 			node.successCount += 1
 			if node.successCount >= MaxRequests {
 				node.Reset(StateClosed)
 			}
+		case StateClosed:
+			node.failCount = 0
 		}
+		node.mu.Unlock()
 	}
 	b.Balancer.Success(key)
 }
