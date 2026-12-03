@@ -47,11 +47,11 @@ func payloads(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
 	for _, ev := range events(t, raw) {
-		if ev.data == "[DONE]" {
+		if string(ev.data) == "[DONE]" {
 			continue
 		}
 		var payload map[string]any
-		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
+		if err := json.Unmarshal(ev.data, &payload); err != nil {
 			t.Fatalf("输出不是合法 JSON: %v\n%s", err, ev.data)
 		}
 		payload["__event"] = ev.name
@@ -90,7 +90,7 @@ func TestSSEDecoder(t *testing.T) {
 			t.Fatalf("半条事件不该吐出来: %v", got)
 		}
 		got := dec.Decode([]byte(":1}\n\n"))
-		if len(got) != 1 || got[0].name != "message_start" || got[0].data != `{"a":1}` {
+		if len(got) != 1 || got[0].name != "message_start" || string(got[0].data) != `{"a":1}` {
 			t.Fatalf("拼回来的事件不对: %v", got)
 		}
 	})
@@ -98,7 +98,7 @@ func TestSSEDecoder(t *testing.T) {
 	t.Run("CRLF 与多行 data", func(t *testing.T) {
 		var dec sseDecoder
 		got := dec.Decode([]byte("data: 第一行\r\ndata: 第二行\r\n\r\n"))
-		if len(got) != 1 || got[0].data != "第一行\n第二行" {
+		if len(got) != 1 || string(got[0].data) != "第一行\n第二行" {
 			t.Fatalf("多行 data 应当用换行拼起来: %v", got)
 		}
 	})
@@ -114,7 +114,7 @@ func TestSSEDecoder(t *testing.T) {
 		var dec sseDecoder
 		dec.Decode([]byte("data: {\"a\":1}"))
 		got := dec.Flush()
-		if len(got) != 1 || got[0].data != `{"a":1}` {
+		if len(got) != 1 || string(got[0].data) != `{"a":1}` {
 			t.Fatalf("Flush 应当取出手里那条: %v", got)
 		}
 		if again := dec.Flush(); again != nil {
@@ -128,7 +128,7 @@ func TestSSEDecoder(t *testing.T) {
 		var dec sseDecoder
 		dec.Decode([]byte("data: {\"a\":1}\r\n\r"))
 		got := dec.Flush()
-		if len(got) != 1 || got[0].data != `{"a":1}` {
+		if len(got) != 1 || string(got[0].data) != `{"a":1}` {
 			t.Fatalf("CR 结尾也应当认成事件结束: %v", got)
 		}
 	})
@@ -222,7 +222,7 @@ func TestOpenAIToAnthropicStreamToolCalls(t *testing.T) {
 	var sb strings.Builder
 	for _, ev := range events(t, out) {
 		var payload map[string]any
-		if json.Unmarshal([]byte(ev.data), &payload) != nil {
+		if json.Unmarshal(ev.data, &payload) != nil {
 			continue
 		}
 		if payload["type"] != "content_block_delta" {
@@ -430,7 +430,7 @@ func toolUseBlocks(t *testing.T, raw string) []map[string]any {
 	var out []map[string]any
 	for _, ev := range events(t, raw) {
 		var payload map[string]any
-		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
+		if err := json.Unmarshal(ev.data, &payload); err != nil {
 			continue
 		}
 		if payload["type"] != "content_block_start" {
@@ -901,3 +901,16 @@ type failingReader struct{}
 
 func (r *failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func (r *failingReader) Close() error             { return nil }
+
+func BenchmarkOpenAIToAnthropicStream(b *testing.B) {
+	chunk := []byte("data: {\"id\":\"x\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":null}\n\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := NewOpenAIToAnthropicStream("model-id")
+		for j := 0; j < 100; j++ {
+			s.Write(chunk)
+		}
+		s.Close()
+	}
+}

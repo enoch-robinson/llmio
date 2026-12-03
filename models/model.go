@@ -72,10 +72,11 @@ type ModelWithProvider struct {
 // 刻意不内嵌 gorm.Model：created_at 需要参与复合索引，内嵌结构的字段无法单独
 // 打标签；字段集合与 gorm.Model 等价，对外访问与 JSON 形态不变。
 // 索引按聚合的实际查询形态设计：created_at（范围/排序，标签必须留住）、
-// (status, created_at)、(auth_key_id, created_at)、(name, created_at)。
+// (status, created_at)、(auth_key_id, created_at)、(name, created_at)、
+// (provider_name, created_at)、(provider_model, created_at)、(user_agent, created_at)。
 type ChatLog struct {
 	ID        uint      `gorm:"primarykey"`
-	CreatedAt time.Time `gorm:"index;index:idx_chat_logs_status_created,priority:2;index:idx_chat_logs_key_created,priority:2;index:idx_chat_logs_name_created,priority:2"`
+	CreatedAt time.Time `gorm:"index;index:idx_chat_logs_status_created,priority:2;index:idx_chat_logs_key_created,priority:2;index:idx_chat_logs_name_created,priority:2;index:idx_chat_logs_provider_name_created,priority:2;index:idx_chat_logs_provider_model_created,priority:2;index:idx_chat_logs_ua_created,priority:2"`
 	UpdatedAt time.Time
 	// DeletedAt 保留这一列以兼容历史库，但**故意不建索引**：chat_logs 的每一条
 	// 删除路径都是 Unscoped 硬删除（定时清理、按 id 清理），这一列恒为 NULL。
@@ -84,12 +85,13 @@ type ChatLog struct {
 	// 存量库上的旧索引由 DropChatLogsDeletedAtIndex 在启动时摘掉。
 	DeletedAt gorm.DeletedAt
 
-	// Name / Status / AuthKeyID 不再带单列 index 标签：复合索引的最左前缀已覆盖
-	// 单列等值查询，存量库旧索引由 DropChatLogsPrefixRedundantIndexes 启动时摘掉。
+	// Name / Status / AuthKeyID / ProviderModel / ProviderName / UserAgent 不再带单列
+	// index 标签：复合索引的最左前缀已覆盖单列等值查询，存量库旧索引由
+	// DropChatLogsPrefixRedundantIndexes 启动时摘掉。
 	Name          string `gorm:"index:idx_chat_logs_name_created,priority:1"`
 	TraceID       string `gorm:"index"`
-	ProviderModel string `gorm:"index"`
-	ProviderName  string `gorm:"index"`
+	ProviderModel string `gorm:"index:idx_chat_logs_provider_model_created,priority:1"`
+	ProviderName  string `gorm:"index:idx_chat_logs_provider_name_created,priority:1"`
 	Status        string `gorm:"index:idx_chat_logs_status_created,priority:1"` // error or success
 	Style         string // 类型（客户端协议）
 	// UpstreamStyle 实际使用的上游协议。直连时与 Style 相同；不同即说明这次转发经过了
@@ -98,7 +100,7 @@ type ChatLog struct {
 	// BridgeNotes 这次协议翻译"改了什么"，逗号分隔的短码（见 bridge.Note）。
 	// 只作排查用：丢了哪个参数、补了什么默认值，客户端从响应里看不出来，这里留个线索。
 	BridgeNotes string `json:"bridge_notes,omitempty"`
-	UserAgent   string `gorm:"index"` // 用户代理
+	UserAgent   string `gorm:"index:idx_chat_logs_ua_created,priority:1"` // 用户代理
 	RemoteIP    string // 访问ip
 	AuthKeyID   uint   `gorm:"index:idx_chat_logs_key_created,priority:1"` // 使用的AuthKey ID
 	SessionID   string `gorm:"index"`                                      // 请求体中的session_id

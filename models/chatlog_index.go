@@ -26,9 +26,12 @@ func DropChatLogsDeletedAtIndex(ctx context.Context) error {
 // 同时建成单列 + 复合两条索引，单列等值查询走复合前缀完全等价，单列只是双倍
 // 写入期维护成本。标签已从 ChatLog 摘掉，存量库由下面的函数在启动时摘掉。
 var chatLogsPrefixRedundantColumns = map[string]bool{
-	"name":        true,
-	"status":      true,
-	"auth_key_id": true,
+	"name":           true,
+	"status":         true,
+	"auth_key_id":    true,
+	"provider_name":  true,
+	"provider_model": true,
+	"user_agent":     true,
 }
 
 // DropChatLogsPrefixRedundantIndexes 摘掉 chat_logs 上前缀冗余的单列索引。可重复调用。

@@ -362,15 +362,15 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 
 	t.Run("上游的索引还在，新增索引也建上了", func(t *testing.T) {
 		// 上游那批单列索引必须留住：升级不是"换成新的"，是"在旧的之上加"。
-		// 唯一的例外是 idx_chat_logs_deleted_at——chat_logs 的删除路径全是 Unscoped
+		// 例外一：idx_chat_logs_deleted_at——chat_logs 的删除路径全是 Unscoped
 		// 硬删除，这一列恒为 NULL，那条索引命中整张表却会被查询计划器优先选中
 		// （分析页取数因此从索引范围扫描退化成全表扫），升级时**有意摘掉**，
 		// 见 DropChatLogsDeletedAtIndex。
+		// 例外二：provider_model / provider_name / user_agent 的单列索引——本分支
+		// 为这三列建了复合索引 (col, created_at)，单列等值查询复合前缀已完全覆盖，
+		// 留着只是双倍写入期维护成本，同 name/status/auth_key_id 一并摘掉。
 		for _, idx := range []string{
 			"idx_chat_logs_trace_id",
-			"idx_chat_logs_provider_model",
-			"idx_chat_logs_provider_name",
-			"idx_chat_logs_user_agent",
 			"idx_chat_logs_session_id",
 		} {
 			if !indexExists(t, DB, idx) {
@@ -380,14 +380,15 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 		if indexExists(t, DB, "idx_chat_logs_deleted_at") {
 			t.Fatal("升级后 idx_chat_logs_deleted_at 还在：它会把分析页取数逼成全表扫描")
 		}
-		// name / status / auth_key_id 这三条单列与 deleted_at 同一批摘掉，但理由
-		// 不同：升级建出复合索引之后，它们成了最左前缀的重复品——单列等值查询
-		// 复合索引完全覆盖，留着只是双倍的写入期维护成本。见
-		// DropChatLogsPrefixRedundantIndexes。
+		// name / status / auth_key_id / provider_name / provider_model / user_agent
+		// 六条单列索引在升级建出各自复合索引之后成了最左前缀的重复品，统一摘掉。
 		for _, idx := range []string{
 			"idx_chat_logs_name",
 			"idx_chat_logs_status",
 			"idx_chat_logs_auth_key_id",
+			"idx_chat_logs_provider_model",
+			"idx_chat_logs_provider_name",
+			"idx_chat_logs_user_agent",
 		} {
 			if indexExists(t, DB, idx) {
 				t.Fatalf("升级后前缀冗余单列索引 %s 还在（复合索引已覆盖它）", idx)
@@ -397,10 +398,13 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 		// （丢掉 created_at 的标签就会这样），而那种索引对 `created_at >= ?`
 		// 这种范围过滤没有用处——名字对、列不对，比缺索引更难发现。
 		for index, wantCols := range map[string][]string{
-			"idx_chat_logs_created_at":     {"created_at"},
-			"idx_chat_logs_status_created": {"status", "created_at"},
-			"idx_chat_logs_key_created":    {"auth_key_id", "created_at"},
-			"idx_chat_logs_name_created":   {"name", "created_at"},
+			"idx_chat_logs_created_at":             {"created_at"},
+			"idx_chat_logs_status_created":         {"status", "created_at"},
+			"idx_chat_logs_key_created":            {"auth_key_id", "created_at"},
+			"idx_chat_logs_name_created":           {"name", "created_at"},
+			"idx_chat_logs_provider_name_created":  {"provider_name", "created_at"},
+			"idx_chat_logs_provider_model_created": {"provider_model", "created_at"},
+			"idx_chat_logs_ua_created":             {"user_agent", "created_at"},
 		} {
 			got := indexColumns(t, DB, index)
 			if strings.Join(got, ",") != strings.Join(wantCols, ",") {

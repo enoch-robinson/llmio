@@ -183,10 +183,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	// 收集重试过程中的err日志。容量按"每轮最多 1+MaxDrops 条"放大：自愈内层
 	// 每次失败也走 fail 推一条，通道打满会阻塞转发路径。
-	retryLog := make(chan retryLogEntry, providersWithMeta.MaxRetry*(1+SelfHealMaxDrops))
-	defer close(retryLog)
-
-	go RecordRetryLog(context.Background(), retryLog)
+	// 懒初始化：成功路径（常见情况）不分配通道、也不起 goroutine。
+	var retryLog chan retryLogEntry
+	defer func() {
+		if retryLog != nil {
+			close(retryLog)
+		}
+	}()
+	startRetryLog := func() {
+		if retryLog == nil {
+			retryLog = make(chan retryLogEntry, providersWithMeta.MaxRetry*(1+SelfHealMaxDrops))
+			go RecordRetryLog(context.Background(), retryLog)
+		}
+	}
 
 	// 主池与备用池各自独立构建：备用关联不参与日常轮询，
 	// 只有主池在本请求内被清空（所有主关联都失败出局）后才会接管，且只降不升。
@@ -236,6 +245,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 重试耗尽时跟着收尾错误一起透给客户端——没有它，客户端只看得到一句
 	// 无从下手的 "All retry failed"，真实原因要进库翻 chat_logs.error 才有。
 	lastErr := error(nil)
+
+	// fail 在重试循环外声明一次（闭包逐轮重建是无谓的分配）。当轮的 log 以值
+	// 传入：失败记录要按"这一家"快照——下一轮开头 bridgeNotes 会被清空，
+	// 而"这一家失败时我们丢了什么"正是排查重试时要看的东西。
+	// lastErr 一并收下：全部尝试耗尽后客户端只拿得到一句 "All retry failed"，
+	// 真实原因（预检拒绝的原文、上游的 400 报文）必须跟着透出去，否则排查
+	// 只能进库里翻 chat_logs.error。
+	fail := func(err error, currentLog models.ChatLog) {
+		lastErr = err
+		startRetryLog()
+		currentLog.BridgeNotes = bridgeNotes.String()
+		retryLog <- retryLogEntry{Log: currentLog.WithError(err), Raw: before.raw}
+	}
 
 	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话��，
 	// 避免重试期间会话漂移（随机兜底分支尤其需要）
@@ -334,16 +356,6 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				Currency:       modelWithProvider.Currency,
 				PeakPeriod:     peakPeriod,
 			}
-			// 这次尝试失败的记录。记账要在这里快照：下一次尝试开头会把盒子清空，
-			// 而"这一家失败时我们丢了什么"正是排查重试时要看的东西。
-			// lastErr 一并收下：全部尝试耗尽后客户端只拿得到一句 "All retry failed"，
-			// 真实原因（预检拒绝的原文、上游的 400 报文）必须跟着透出去，否则排查
-			// 只能进库里翻 chat_logs.error。
-			fail := func(err error) {
-				lastErr = err
-				log.BridgeNotes = bridgeNotes.String()
-				retryLog <- retryLogEntry{Log: log.WithError(err), Raw: before.raw}
-			}
 			// 根据请求原始请求头 是否透传请求头 自定义请求头 构建新的请求头
 			withHeader := lo.FromPtrOr(modelWithProvider.WithHeader, false)
 			headers := BuildHeaders(reqMeta.Header, withHeader, modelWithProvider.CustomerHeaders, before.Stream, HeaderVars{
@@ -364,7 +376,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if err != nil {
 					// 翻不过去 = 这家上游服务不了。与 BuildReq 失败同一条路：记账、
 					// 移出待选、换下一家
-					fail(fmt.Errorf("bridge request: %w", err))
+					fail(fmt.Errorf("bridge request: %w", err), log)
 					balancer.Delete(id)
 					continue
 				}
@@ -374,7 +386,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			rawBody, err := buildUpstreamBody(reqBody, modelWithProvider.ExtraBody)
 			if err != nil {
-				fail(err)
+				fail(err, log)
 				balancer.Delete(id)
 				continue
 			}
@@ -388,7 +400,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			if maxDrops <= 0 {
 				maxDrops = SelfHealMaxDrops
 			}
-			drops := map[string]bool{}
+			var drops map[string]bool
 			healed := 0
 			downgraded := false
 
@@ -408,7 +420,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 每次都重建请求：删参改的是 rawBody，BuildReq 必须带着新字节重打
 				req, err := chatModel.BuildReq(ctx, headers, modelWithProvider.ProviderModel, rawBody)
 				if err != nil {
-					fail(err)
+					fail(err, log)
 					// 构建请求失败 移除待选
 					balancer.Delete(id)
 					nextProvider = true
@@ -421,7 +433,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					// 请求 ctx 上的上游调用会被一并取消。打上阶段与归因后再落库，
 					// 否则日志里只剩下六个字母，看不出是客户端跑了还是上游没连上。
 					// 头阶段超时已被包装层区分为 errResponseHeaderTimeout（cancel 已在内部释放）。
-					fail(MarkStage(StageUpstreamRequest, ctx, err))
+					fail(MarkStage(StageUpstreamRequest, ctx, err), log)
 					// 请求失败 移除待选
 					balancer.Delete(id)
 					nextProvider = true
@@ -445,13 +457,16 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 自愈判定：判据三层全过（状态码 + 短语提取 + 四道闸）才删参
 				if selfHeal.Enabled && healed < maxDrops && healableStatusCodes[res.StatusCode] {
 					if path, ok := DetectParamComplaint(res.StatusCode, byteBody); ok && PlanDrop(rawBody, path, drops) {
+						if drops == nil {
+							drops = map[string]bool{}
+						}
 						drops[path] = true
 						healed++
 						rawBody = ApplyDrop(rawBody, path)
 						bridgeNotes.record([]bridge.Note{bridge.Note(SelfHealNotePrefix + path)})
 						// 自愈也是一次真实上游调用，失败行与最终成功行都如实计数
 						log.Retry = retry + healed
-						fail(fmt.Errorf("status: %d, body: %s (self-heal: dropped %s)", res.StatusCode, string(byteBody), path))
+						fail(fmt.Errorf("status: %d, body: %s (self-heal: dropped %s)", res.StatusCode, string(byteBody), path), log)
 						continue
 					}
 				}
@@ -468,12 +483,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 							bridgeNotes.record([]bridge.Note{bridge.NoteDroppedToolResultImage})
 						}
 						log.Retry = retry + healed + 1
-						fail(fmt.Errorf("status: %d, body: %s (downgrade: tool content to text, %d image(s) dropped)", res.StatusCode, string(byteBody), droppedImgs))
+						fail(fmt.Errorf("status: %d, body: %s (downgrade: tool content to text, %d image(s) dropped)", res.StatusCode, string(byteBody), droppedImgs), log)
 						continue
 					}
 				}
 
-				fail(fmt.Errorf("status: %d, body: %s", res.StatusCode, string(byteBody)))
+				fail(fmt.Errorf("status: %d, body: %s", res.StatusCode, string(byteBody)), log)
 
 				if res.StatusCode == http.StatusTooManyRequests {
 					// 达到RPM限制 降低权重
@@ -497,7 +512,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					// 只采样前 64KB：错误样本总在响应开头，全量读入徒增内存与复制
 					head, rerr := io.ReadAll(io.LimitReader(res.Body, errorMatcherSampleLimit))
 					if rerr != nil {
-						fail(fmt.Errorf("read body failed: %w", rerr))
+						fail(fmt.Errorf("read body failed: %w", rerr), log)
 						balancer.Delete(id)
 						res.Body.Close()
 						cancelAttempt(nil)
@@ -505,7 +520,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					}
 
 					if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched {
-						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, string(head)))
+						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, string(head)), log)
 						balancer.Delete(id)
 						res.Body.Close()
 						cancelAttempt(nil)
@@ -525,7 +540,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 客户端协议选的）
 			if translator != nil {
 				if err := bridgeResponse(translator, res, before.Stream, bridgeNotes); err != nil {
-					fail(fmt.Errorf("bridge response: %w", err))
+					fail(fmt.Errorf("bridge response: %w", err), log)
 					balancer.Delete(id)
 					res.Body.Close()
 					cancelAttempt(nil)
@@ -535,6 +550,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			balancer.Success(id)
 
+			// 成功返回前把累计的协议改写/自愈记账快照进 log：调用方可能
+			// 在 RecordLog 之外直接消费（RecordLog 读完全流后会再覆盖一次）。
+			log.BridgeNotes = bridgeNotes.String()
 			return res, &log, cancelAttempt, nil
 		}
 	}
@@ -816,7 +834,8 @@ var (
 )
 
 // ProvidersWithMetaBymodelsName 解析某模型在某协议下的候选路由，带 30s TTL 缓存。
-// 缓存存的是加载结果的**私有母本**，命中时每次返回深拷贝（原因见 deepCopyProvidersWithMeta）。
+// 缓存存的是加载结果；命中时仅复制 WeightItems/BackupWeightItems（原因见 deepCopyProvidersWithMeta），
+// ModelWithProviderMap 与 ProviderMap 是只读共享引用，不额外分配。
 func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Before) (*ProvidersWithMeta, error) {
 	key := modelRouteCacheKey{
 		style:            style,
@@ -867,28 +886,17 @@ func InvalidateModelRouteCache() {
 	modelRouteCacheMu.Unlock()
 }
 
-// deepCopyProvidersWithMeta 每次返回都要拷贝而不是共享，原因是存在真实 mutation 点：
-// balancers.NewLottery 会按引用持有 WeightItems/BackupWeightItems，并在转发路径上
-// Delete/Reduce 原地改写（balancers/balancers.go）。共享缓存的 map 会把一次请求里的
-// 候选淘汰永久写进母本，后续所有请求的候选池都被压缩。ModelWithProviderMap/ProviderMap
-// 及嵌套的 CustomerHeaders/ExtraBody 当前消费方只读，一并拷贝是防御性的，成本是几个
-// 小 map 的分配，远低于原来每请求 3 次查库。Peak 条款全链路按值传递只读，浅拷指针即可。
+// deepCopyProvidersWithMeta 只复制在转发路径上会被原地改写的字段：
+// balancers.NewLottery/NewRotor 按引用持有 WeightItems/BackupWeightItems，
+// balancer.Delete/Reduce 会原地改写——共享缓存会永久压缩候选池。
+// ModelWithProviderMap、ProviderMap 及其嵌套字段（CustomerHeaders/ExtraBody/Peak）
+// 在整条转发路径上只读，直接共享缓存引用，不额外分配。
 func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
-	modelWithProviderMap := make(map[uint]models.ModelWithProvider, len(meta.ModelWithProviderMap))
-	for id, row := range meta.ModelWithProviderMap {
-		row.CustomerHeaders = maps.Clone(row.CustomerHeaders)
-		row.ExtraBody = maps.Clone(row.ExtraBody)
-		if row.Peak != nil {
-			peak := *row.Peak
-			row.Peak = &peak
-		}
-		modelWithProviderMap[id] = row
-	}
 	return &ProvidersWithMeta{
-		ModelWithProviderMap: modelWithProviderMap,
+		ModelWithProviderMap: meta.ModelWithProviderMap,
 		WeightItems:          maps.Clone(meta.WeightItems),
 		BackupWeightItems:    maps.Clone(meta.BackupWeightItems),
-		ProviderMap:          maps.Clone(meta.ProviderMap),
+		ProviderMap:          meta.ProviderMap,
 		MaxRetry:             meta.MaxRetry,
 		TimeOut:              meta.TimeOut,
 		Strategy:             meta.Strategy,

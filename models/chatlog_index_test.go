@@ -87,6 +87,9 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 		{"idx_chat_logs_name", "name"},
 		{"idx_chat_logs_status", "status"},
 		{"idx_chat_logs_auth_key_id", "auth_key_id"},
+		{"idx_chat_logs_provider_name", "provider_name"},
+		{"idx_chat_logs_provider_model", "provider_model"},
+		{"idx_chat_logs_user_agent", "user_agent"},
 	}
 	for _, idx := range legacy {
 		if err := DB.Exec("CREATE INDEX " + idx.name + " ON chat_logs(" + idx.col + ")").Error; err != nil {
@@ -107,12 +110,15 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 			t.Fatalf("升级之后冗余单列索引 %s 还在：每次写入都要多付一份维护成本", idx.name)
 		}
 	}
-	// 复合索引与 created_at 单列索引必须原样留住（后者是三个复合索引的第二列）
+	// 复合索引与 created_at 单列索引必须原样留住（后者是复合索引的第二列）
 	want := map[string][]string{
-		"idx_chat_logs_created_at":     {"created_at"},
-		"idx_chat_logs_status_created": {"status", "created_at"},
-		"idx_chat_logs_key_created":    {"auth_key_id", "created_at"},
-		"idx_chat_logs_name_created":   {"name", "created_at"},
+		"idx_chat_logs_created_at":             {"created_at"},
+		"idx_chat_logs_status_created":         {"status", "created_at"},
+		"idx_chat_logs_key_created":            {"auth_key_id", "created_at"},
+		"idx_chat_logs_name_created":           {"name", "created_at"},
+		"idx_chat_logs_provider_name_created":  {"provider_name", "created_at"},
+		"idx_chat_logs_provider_model_created": {"provider_model", "created_at"},
+		"idx_chat_logs_ua_created":             {"user_agent", "created_at"},
 	}
 	for index, wantCols := range want {
 		if got := indexColumns(t, DB, index); strings.Join(got, ",") != strings.Join(wantCols, ",") {
@@ -140,6 +146,10 @@ func TestChatLogHotPathQueryPlansUseCompositeIndexes(t *testing.T) {
 		{"按模型下钻", `SELECT * FROM chat_logs WHERE name = 'gpt-4o' AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_name_created"},
 		{"趋势与成功率", `SELECT * FROM chat_logs WHERE status = 'success' AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_status_created"},
 		{"按 Key 下钻", `SELECT * FROM chat_logs WHERE auth_key_id = 1 AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_key_created"},
+		// 分析取数的七个筛选维度，各自的下钻形状都要命中复合索引而非单列扫描
+		{"按供应商下钻", `SELECT * FROM chat_logs WHERE provider_name = 'openai' AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_provider_name_created"},
+		{"按上游模型下钻", `SELECT * FROM chat_logs WHERE provider_model = 'gpt-4o' AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_provider_model_created"},
+		{"按 UA 下钻", `SELECT * FROM chat_logs WHERE user_agent = 'claude-cli/1.0' AND created_at >= '2026-01-01' ORDER BY created_at DESC`, "idx_chat_logs_ua_created"},
 		// 单列等值命中复合前缀，是摘单列索引的依据
 		{"纯单列等值", `SELECT * FROM chat_logs WHERE name = 'gpt-4o'`, "idx_chat_logs_name_created"},
 	}

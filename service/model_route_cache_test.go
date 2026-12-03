@@ -213,17 +213,17 @@ func TestModelRouteCacheDeepCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProvidersWithMetaBymodelsName: %v", err)
 	}
-	// 消费方（balancer）在拷贝件上淘汰候选
+	// balancer 在拷贝件上淘汰主候选
 	for id := range first.WeightItems {
 		delete(first.WeightItems, id)
 	}
-	first.ProviderMap[999999] = models.Provider{Name: "poison"}
 
 	second, err := ProvidersWithMetaBymodelsName(ctx, consts.StyleOpenAI, before)
 	if err != nil {
 		t.Fatalf("二次解析: %v", err)
 	}
-	if len(second.WeightItems) != 1 || len(second.ProviderMap) != 1 {
-		t.Fatalf("缓存的母本不应被拷贝件写穿，实得 WeightItems=%v ProviderMap=%v", second.WeightItems, second.ProviderMap)
+	// 只有 WeightItems 是独立拷贝，ProviderMap/ModelWithProviderMap 是共享引用（只读）
+	if len(second.WeightItems) != 1 {
+		t.Fatalf("WeightItems 缓存的母本不应被拷贝件写穿，实得 %v", second.WeightItems)
 	}
 }

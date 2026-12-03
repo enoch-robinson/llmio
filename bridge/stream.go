@@ -39,7 +39,7 @@ type Streamer interface {
 // sseEvent 一条 SSE 事件：event 名（OpenAI 的流里没有）与 data 内容。
 type sseEvent struct {
 	name string
-	data string
+	data []byte
 }
 
 // sseDecoder 把任意切分的字节流切成完整事件。
@@ -49,7 +49,7 @@ type sseEvent struct {
 type sseDecoder struct {
 	carry []byte
 	name  string
-	data  []string
+	data  [][]byte
 }
 
 func (d *sseDecoder) Decode(p []byte) []sseEvent {
@@ -76,7 +76,7 @@ func (d *sseDecoder) feedLine(line string) (sseEvent, bool) {
 		if len(d.data) == 0 {
 			return sseEvent{}, false
 		}
-		ev := sseEvent{name: d.name, data: strings.Join(d.data, "\n")}
+		ev := sseEvent{name: d.name, data: bytes.Join(d.data, []byte("\n"))}
 		d.name = ""
 		d.data = nil
 		return ev, true
@@ -90,8 +90,9 @@ func (d *sseDecoder) feedLine(line string) (sseEvent, bool) {
 
 // dataValue 取出一行 data 的值。规范只允许去掉一个前导空格，这里多去一个是沿用
 // 上游实现的宽松写法。
-func dataValue(line string) string {
-	return strings.TrimPrefix(strings.TrimPrefix(line[len("data:"):], " "), " ")
+func dataValue(line string) []byte {
+	s := strings.TrimPrefix(strings.TrimPrefix(line[len("data:"):], " "), " ")
+	return []byte(s)
 }
 
 // Flush 取出手里未结束的那条事件。上游没发结尾空行就断开时用得上。
@@ -108,7 +109,7 @@ func (d *sseDecoder) Flush() []sseEvent {
 	if len(d.data) == 0 {
 		return nil
 	}
-	ev := sseEvent{name: d.name, data: strings.Join(d.data, "\n")}
+	ev := sseEvent{name: d.name, data: bytes.Join(d.data, []byte("\n"))}
 	d.name = ""
 	d.data = nil
 	return []sseEvent{ev}
@@ -126,6 +127,133 @@ func encodeSSE(name, data string) string {
 func marshalSSE(name string, v any) string {
 	body, _ := json.Marshal(v)
 	return encodeSSE(name, string(body))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI → Anthropic: 输出侧用到的具名结构体
+//
+// 字段必须按 JSON key 的字母序排列，这样 json.Marshal 的输出与原来 map 版本字节一致。
+// ---------------------------------------------------------------------------
+
+var (
+	jsonEmptyArray  = json.RawMessage("[]")
+	jsonEmptyObject = json.RawMessage("{}")
+)
+
+// anthropicErrorEvent: {"error":<raw>,"type":"error"}
+type anthropicErrorEvent struct {
+	Error json.RawMessage `json:"error"`
+	Type  string          `json:"type"`
+}
+
+// anthropicStartUsage: {"input_tokens":0,"output_tokens":0}
+type anthropicStartUsage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// anthropicMessageStartBody: {"content":[],"id":"...","model":"...","role":"...","stop_reason":null,"stop_sequence":null,"type":"message","usage":{...}}
+type anthropicMessageStartBody struct {
+	Content      json.RawMessage     `json:"content"`
+	ID           string              `json:"id"`
+	Model        string              `json:"model"`
+	Role         string              `json:"role"`
+	StopReason   *string             `json:"stop_reason"`
+	StopSequence *string             `json:"stop_sequence"`
+	Type         string              `json:"type"`
+	Usage        anthropicStartUsage `json:"usage"`
+}
+
+// anthropicMessageStartEvent: {"message":{...},"type":"message_start"}
+type anthropicMessageStartEvent struct {
+	Message anthropicMessageStartBody `json:"message"`
+	Type    string                    `json:"type"`
+}
+
+// anthropicTextBlock: {"text":"","type":"text"}
+type anthropicTextBlock struct {
+	Text string `json:"text"`
+	Type string `json:"type"`
+}
+
+// anthropicContentBlockStartEvent: {"content_block":{...},"index":N,"type":"content_block_start"}
+type anthropicContentBlockStartEvent struct {
+	ContentBlock anthropicTextBlock `json:"content_block"`
+	Index        int                `json:"index"`
+	Type         string             `json:"type"`
+}
+
+// anthropicTextDelta: {"text":"...","type":"text_delta"}
+type anthropicTextDelta struct {
+	Text string `json:"text"`
+	Type string `json:"type"`
+}
+
+// anthropicTextDeltaEvent: {"delta":{...},"index":N,"type":"content_block_delta"}
+type anthropicTextDeltaEvent struct {
+	Delta anthropicTextDelta `json:"delta"`
+	Index int                `json:"index"`
+	Type  string             `json:"type"`
+}
+
+// anthropicBlockStopEvent: {"index":N,"type":"content_block_stop"}
+type anthropicBlockStopEvent struct {
+	Index int    `json:"index"`
+	Type  string `json:"type"`
+}
+
+// anthropicDeltaStop: {"stop_reason":"...","stop_sequence":null}
+type anthropicDeltaStop struct {
+	StopReason   string  `json:"stop_reason"`
+	StopSequence *string `json:"stop_sequence"`
+}
+
+// anthropicDeltaUsage: {"cache_read_input_tokens":N,"input_tokens":N,"output_tokens":N}
+// cache_read_input_tokens 带上了 omitempty：为零时省略，与原 map 版只在 >0 时写入的行为一致。
+type anthropicDeltaUsage struct {
+	CacheReadInputTokens int64 `json:"cache_read_input_tokens,omitempty"`
+	InputTokens          int64 `json:"input_tokens"`
+	OutputTokens         int64 `json:"output_tokens"`
+}
+
+// anthropicMessageDeltaEvent: {"delta":{...},"type":"message_delta","usage":{...}}
+type anthropicMessageDeltaEvent struct {
+	Delta anthropicDeltaStop  `json:"delta"`
+	Type  string              `json:"type"`
+	Usage anthropicDeltaUsage `json:"usage"`
+}
+
+// anthropicMessageStopEvent: {"type":"message_stop"}
+type anthropicMessageStopEvent struct {
+	Type string `json:"type"`
+}
+
+// anthropicToolUseBlock: {"id":"...","input":{},"name":"...","type":"tool_use"}
+type anthropicToolUseBlock struct {
+	ID    string          `json:"id"`
+	Input json.RawMessage `json:"input"`
+	Name  string          `json:"name"`
+	Type  string          `json:"type"`
+}
+
+// anthropicContentBlockStartToolEvent: {"content_block":{...},"index":N,"type":"content_block_start"}
+type anthropicContentBlockStartToolEvent struct {
+	ContentBlock anthropicToolUseBlock `json:"content_block"`
+	Index        int                   `json:"index"`
+	Type         string                `json:"type"`
+}
+
+// anthropicInputJSONDelta: {"partial_json":"...","type":"input_json_delta"}
+type anthropicInputJSONDelta struct {
+	PartialJSON string `json:"partial_json"`
+	Type        string `json:"type"`
+}
+
+// anthropicToolDeltaEvent: {"delta":{...},"index":N,"type":"content_block_delta"}
+type anthropicToolDeltaEvent struct {
+	Delta anthropicInputJSONDelta `json:"delta"`
+	Index int                     `json:"index"`
+	Type  string                  `json:"type"`
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +281,7 @@ type openAIStreamChunk struct {
 type OpenAIToAnthropicStream struct {
 	dec   sseDecoder
 	notes []Note
+	buf   strings.Builder
 
 	started    bool
 	textOpen   bool
@@ -188,41 +317,44 @@ type bufferedToolCall struct {
 }
 
 // NewOpenAIToAnthropicStream 起一条 OpenAI → Anthropic 的流。
-func NewOpenAIToAnthropicStream() *OpenAIToAnthropicStream {
-	return &OpenAIToAnthropicStream{tools: map[int]*bufferedToolCall{}}
+// 可选地传入一个初始 model 名（用于预填充，会被流中的 chunk.Model 覆盖）。
+func NewOpenAIToAnthropicStream(model ...string) *OpenAIToAnthropicStream {
+	s := &OpenAIToAnthropicStream{tools: map[int]*bufferedToolCall{}}
+	if len(model) > 0 {
+		s.model = model[0]
+	}
+	return s
 }
 
 func (s *OpenAIToAnthropicStream) Notes() []Note { return dedupeNotes(s.notes) }
 
 func (s *OpenAIToAnthropicStream) Write(p []byte) ([]byte, error) {
-	var out strings.Builder
+	s.buf.Reset()
 	for _, ev := range s.dec.Decode(p) {
-		if ev.data == "[DONE]" {
-			out.WriteString(s.finish())
+		if string(ev.data) == "[DONE]" {
+			s.finish(&s.buf)
 			continue
 		}
 		var chunk openAIStreamChunk
-		if err := json.Unmarshal([]byte(ev.data), &chunk); err != nil {
+		if err := json.Unmarshal(ev.data, &chunk); err != nil {
 			// 认不出的载荷直接跳过：SSE 流里常有厂商自己的心跳帧
 			s.notes = append(s.notes, NoteSkippedChunk)
 			continue
 		}
-		out.WriteString(s.handleChunk(chunk))
+		s.handleChunk(chunk, &s.buf)
 	}
-	return []byte(out.String()), nil
+	return []byte(s.buf.String()), nil
 }
 
-func (s *OpenAIToAnthropicStream) handleChunk(chunk openAIStreamChunk) string {
-	var out strings.Builder
-
+func (s *OpenAIToAnthropicStream) handleChunk(chunk openAIStreamChunk, sb *strings.Builder) {
 	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
 		// 上游在流中间报错：转成 Anthropic 的 error 事件，客户端才不会把半截回答当成完整的
 		s.errored = true
-		out.WriteString(marshalSSE("error", map[string]any{
-			"type":  "error",
-			"error": json.RawMessage(chunk.Error),
+		sb.WriteString(marshalSSE("error", anthropicErrorEvent{
+			Error: json.RawMessage(chunk.Error),
+			Type:  "error",
 		}))
-		return out.String()
+		return
 	}
 
 	if chunk.ID != "" {
@@ -234,10 +366,10 @@ func (s *OpenAIToAnthropicStream) handleChunk(chunk openAIStreamChunk) string {
 	if chunk.Usage != nil {
 		s.usage = anthropicUsage(chunk.Usage)
 	}
-	out.WriteString(s.start())
+	s.start(sb)
 
 	if len(chunk.Choices) == 0 {
-		return out.String()
+		return
 	}
 	choice := chunk.Choices[0]
 	delta := choice.Delta
@@ -247,11 +379,11 @@ func (s *OpenAIToAnthropicStream) handleChunk(chunk openAIStreamChunk) string {
 		s.notes = append(s.notes, NoteDroppedReasoning)
 	}
 	if delta.Content != "" {
-		out.WriteString(s.openText())
-		out.WriteString(marshalSSE("content_block_delta", map[string]any{
-			"type":  "content_block_delta",
-			"index": s.blockIndex,
-			"delta": map[string]string{"type": "text_delta", "text": delta.Content},
+		s.openText(sb)
+		sb.WriteString(marshalSSE("content_block_delta", anthropicTextDeltaEvent{
+			Delta: anthropicTextDelta{Text: delta.Content, Type: "text_delta"},
+			Index: s.blockIndex,
+			Type:  "content_block_delta",
 		}))
 	}
 	for _, call := range delta.ToolCalls {
@@ -260,60 +392,54 @@ func (s *OpenAIToAnthropicStream) handleChunk(chunk openAIStreamChunk) string {
 	if choice.FinishReason != "" {
 		s.finishReason = choice.FinishReason
 	}
-	return out.String()
 }
 
 // start 发 message_start。第一条被认出的载荷到达时才发，且只发一次。
-func (s *OpenAIToAnthropicStream) start() string {
+func (s *OpenAIToAnthropicStream) start(sb *strings.Builder) {
 	if s.started {
-		return ""
+		return
 	}
 	s.started = true
 	id := anthropicMessageID(s.id)
-	usage := map[string]int64{"input_tokens": 0, "output_tokens": 0}
-	return marshalSSE("message_start", map[string]any{
-		"type": "message_start",
-		"message": map[string]any{
-			"id":            id,
-			"type":          "message",
-			"role":          "assistant",
-			"model":         s.model,
-			"content":       []any{},
-			"stop_reason":   nil,
-			"stop_sequence": nil,
-			// 输入侧用量在 OpenAI 的流里通常只在最后一段给，开头给不出来：Anthropic 的
-			// 协议允许这里先报 0，客户端以 message_delta 里的数为准
-			"usage": usage,
+	sb.WriteString(marshalSSE("message_start", anthropicMessageStartEvent{
+		Message: anthropicMessageStartBody{
+			Content:      jsonEmptyArray,
+			ID:           id,
+			Model:        s.model,
+			Role:         "assistant",
+			StopReason:   nil,
+			StopSequence: nil,
+			Type:         "message",
+			Usage:        anthropicStartUsage{},
 		},
-	})
+		Type: "message_start",
+	}))
 }
 
-// openText 确保有一个打开的文本块，返回为此要发的事件（可能为空）。
-func (s *OpenAIToAnthropicStream) openText() string {
+// openText 确保有一个打开的文本块，写出为此要发的事件（可能为空）。
+func (s *OpenAIToAnthropicStream) openText(sb *strings.Builder) {
 	if s.textOpen {
-		return ""
+		return
 	}
-	var out strings.Builder
-	out.WriteString(s.closeBlock())
-	out.WriteString(marshalSSE("content_block_start", map[string]any{
-		"type":          "content_block_start",
-		"index":         s.blockIndex,
-		"content_block": map[string]any{"type": "text", "text": ""},
+	s.closeBlock(sb)
+	sb.WriteString(marshalSSE("content_block_start", anthropicContentBlockStartEvent{
+		ContentBlock: anthropicTextBlock{Text: "", Type: "text"},
+		Index:        s.blockIndex,
+		Type:         "content_block_start",
 	}))
 	s.textOpen = true
-	return out.String()
 }
 
 // closeBlock 关掉当前打开的内容块。
-func (s *OpenAIToAnthropicStream) closeBlock() string {
+func (s *OpenAIToAnthropicStream) closeBlock(sb *strings.Builder) {
 	if !s.textOpen {
-		return ""
+		return
 	}
 	s.textOpen = false
-	return marshalSSE("content_block_stop", map[string]any{
-		"type":  "content_block_stop",
-		"index": s.blockIndex,
-	})
+	sb.WriteString(marshalSSE("content_block_stop", anthropicBlockStopEvent{
+		Index: s.blockIndex,
+		Type:  "content_block_stop",
+	}))
 }
 
 // bufferToolCall 收下一段工具调用的参数。id 与 name 只在第一片里给，后面靠通道号认。
@@ -343,18 +469,17 @@ func (s *OpenAIToAnthropicStream) bufferToolCall(call OpenAIToolCall) {
 // stream_options.include_usage 的上游会把收尾拆成两段发：先是带 finish_reason、usage
 // 为空的那条，紧跟着才是 choices 为空、只带 usage 的那条。看见前一条就收尾的话，用量
 // 永远落在收尾之后被丢掉——而 llmio 记 Anthropic 用量只认 message_delta 这一条。
-func (s *OpenAIToAnthropicStream) finish() string {
+func (s *OpenAIToAnthropicStream) finish(sb *strings.Builder) {
 	if s.tailDone || s.errored {
-		return ""
+		return
 	}
 	s.tailDone = true
 
-	var out strings.Builder
 	// 一条载荷都没认出来就收尾（上游直接断流）：也得把 message_start 补上，
 	// 否则客户端收到的是半条流
-	out.WriteString(s.start())
-	out.WriteString(s.closeBlock())
-	out.WriteString(s.flushToolCalls())
+	s.start(sb)
+	s.closeBlock(sb)
+	s.flushToolCalls(sb)
 
 	stop := "end_turn"
 	if s.finishReason != "" {
@@ -364,28 +489,27 @@ func (s *OpenAIToAnthropicStream) finish() string {
 		// 见没见过工具调用是唯一能拿来推断的依据，不发 message_delta 客户端会一直等
 		stop = "tool_use"
 	}
+
 	// OpenAI 的用量可能直到收尾才出现；把完整累计快照放进 message_delta，
 	// 覆盖 message_start 中的占位值。
-	usage := map[string]int64{"input_tokens": 0, "output_tokens": 0}
+	var du anthropicDeltaUsage
 	if s.usage != nil {
-		usage["input_tokens"] = s.usage.InputTokens
-		usage["output_tokens"] = s.usage.OutputTokens
+		du.InputTokens = s.usage.InputTokens
+		du.OutputTokens = s.usage.OutputTokens
 		if s.usage.CacheReadInputTokens > 0 {
-			usage["cache_read_input_tokens"] = s.usage.CacheReadInputTokens
+			du.CacheReadInputTokens = s.usage.CacheReadInputTokens
 		}
 	}
-	out.WriteString(marshalSSE("message_delta", map[string]any{
-		"type":  "message_delta",
-		"delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
-		"usage": usage,
+	sb.WriteString(marshalSSE("message_delta", anthropicMessageDeltaEvent{
+		Delta: anthropicDeltaStop{StopReason: stop, StopSequence: nil},
+		Type:  "message_delta",
+		Usage: du,
 	}))
-	out.WriteString(marshalSSE("message_stop", map[string]any{"type": "message_stop"}))
-	return out.String()
+	sb.WriteString(marshalSSE("message_stop", anthropicMessageStopEvent{Type: "message_stop"}))
 }
 
 // flushToolCalls 把攒下的工具调用一次性发成 tool_use 块。
-func (s *OpenAIToAnthropicStream) flushToolCalls() string {
-	var out strings.Builder
+func (s *OpenAIToAnthropicStream) flushToolCalls(sb *strings.Builder) {
 	for _, idx := range s.order {
 		channel := s.tools[idx]
 		s.blockIndex++
@@ -393,47 +517,49 @@ func (s *OpenAIToAnthropicStream) flushToolCalls() string {
 		if id == "" {
 			id = "toolu_bridge_" + strconv.Itoa(idx)
 		}
-		out.WriteString(marshalSSE("content_block_start", map[string]any{
-			"type":  "content_block_start",
-			"index": s.blockIndex,
-			"content_block": map[string]any{
-				"type": "tool_use", "id": id, "name": channel.name, "input": map[string]any{},
+		sb.WriteString(marshalSSE("content_block_start", anthropicContentBlockStartToolEvent{
+			ContentBlock: anthropicToolUseBlock{
+				ID:    id,
+				Input: jsonEmptyObject,
+				Name:  channel.name,
+				Type:  "tool_use",
 			},
+			Index: s.blockIndex,
+			Type:  "content_block_start",
 		}))
 		args := channel.args.String()
 		if args == "" {
 			// 空参数是"无参数"的常见写法，落成空对象而不是空串（空串客户端解不出来）
 			args = "{}"
 		}
-		out.WriteString(marshalSSE("content_block_delta", map[string]any{
-			"type":  "content_block_delta",
-			"index": s.blockIndex,
-			"delta": map[string]string{"type": "input_json_delta", "partial_json": args},
+		sb.WriteString(marshalSSE("content_block_delta", anthropicToolDeltaEvent{
+			Delta: anthropicInputJSONDelta{PartialJSON: args, Type: "input_json_delta"},
+			Index: s.blockIndex,
+			Type:  "content_block_delta",
 		}))
-		out.WriteString(marshalSSE("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": s.blockIndex,
+		sb.WriteString(marshalSSE("content_block_stop", anthropicBlockStopEvent{
+			Index: s.blockIndex,
+			Type:  "content_block_stop",
 		}))
 	}
-	return out.String()
 }
 
 // Close 补齐收尾事件。上游没发 [DONE] 就断开时，这一步是唯一的补救。
 func (s *OpenAIToAnthropicStream) Close() ([]byte, error) {
-	var out strings.Builder
+	s.buf.Reset()
 	for _, ev := range s.dec.Flush() {
-		if ev.data == "[DONE]" {
-			out.WriteString(s.finish())
+		if string(ev.data) == "[DONE]" {
+			s.finish(&s.buf)
 			continue
 		}
 		var chunk openAIStreamChunk
-		if err := json.Unmarshal([]byte(ev.data), &chunk); err != nil {
+		if err := json.Unmarshal(ev.data, &chunk); err != nil {
 			continue
 		}
-		out.WriteString(s.handleChunk(chunk))
+		s.handleChunk(chunk, &s.buf)
 	}
-	out.WriteString(s.finish())
-	return []byte(out.String()), nil
+	s.finish(&s.buf)
+	return []byte(s.buf.String()), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +631,7 @@ type openAIStreamOut struct {
 type AnthropicToOpenAIStream struct {
 	dec   sseDecoder
 	notes []Note
+	buf   strings.Builder
 
 	started  bool
 	finished bool
@@ -531,25 +658,24 @@ func NewAnthropicToOpenAIStream() *AnthropicToOpenAIStream {
 func (s *AnthropicToOpenAIStream) Notes() []Note { return dedupeNotes(s.notes) }
 
 func (s *AnthropicToOpenAIStream) Write(p []byte) ([]byte, error) {
-	var out strings.Builder
+	s.buf.Reset()
 	for _, ev := range s.dec.Decode(p) {
-		out.WriteString(s.handleEvent(ev.name, ev.data))
+		s.handleEvent(ev.name, ev.data, &s.buf)
 	}
-	return []byte(out.String()), nil
+	return []byte(s.buf.String()), nil
 }
 
-func (s *AnthropicToOpenAIStream) handleEvent(name, data string) string {
+func (s *AnthropicToOpenAIStream) handleEvent(name string, data []byte, sb *strings.Builder) {
 	var ev anthropicStreamEvent
-	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+	if err := json.Unmarshal(data, &ev); err != nil {
 		s.notes = append(s.notes, NoteSkippedChunk)
-		return ""
+		return
 	}
 	kind := ev.Type
 	if kind == "" {
 		kind = name
 	}
 
-	var out strings.Builder
 	switch kind {
 	case "message_start":
 		s.id = ev.Message.ID
@@ -557,9 +683,9 @@ func (s *AnthropicToOpenAIStream) handleEvent(name, data string) string {
 		if ev.Message.Usage != nil {
 			s.usage = *ev.Message.Usage
 		}
-		out.WriteString(s.start())
+		s.start(sb)
 	case "content_block_start":
-		out.WriteString(s.start())
+		s.start(sb)
 		switch ev.ContentBlock.Type {
 		case blockToolUse:
 			idx := s.nextTool
@@ -567,20 +693,20 @@ func (s *AnthropicToOpenAIStream) handleEvent(name, data string) string {
 			s.toolIndex[ev.Index] = idx
 			call := openAIToolCallDelta{Index: idx, ID: ev.ContentBlock.ID, Type: "function"}
 			call.Function.Name = ev.ContentBlock.Name
-			out.WriteString(s.chunk(openAIStreamDelta{ToolCalls: []openAIToolCallDelta{call}}, nil))
+			s.chunk(openAIStreamDelta{ToolCalls: []openAIToolCallDelta{call}}, nil, sb)
 		case blockThinking, blockRedacted:
 			// 思考块没有对应物；它下面的 thinking_delta 也一并丢掉
 			s.notes = append(s.notes, NoteDroppedThinking)
 		}
 	case "content_block_delta":
-		out.WriteString(s.start())
+		s.start(sb)
 		switch ev.Delta.Type {
 		case "text_delta":
-			out.WriteString(s.chunk(openAIStreamDelta{Content: ev.Delta.Text}, nil))
+			s.chunk(openAIStreamDelta{Content: ev.Delta.Text}, nil, sb)
 		case "input_json_delta":
 			call := openAIToolCallDelta{Index: s.toolIndex[ev.Index]}
 			call.Function.Arguments = ev.Delta.PartialJSON
-			out.WriteString(s.chunk(openAIStreamDelta{ToolCalls: []openAIToolCallDelta{call}}, nil))
+			s.chunk(openAIStreamDelta{ToolCalls: []openAIToolCallDelta{call}}, nil, sb)
 		case "thinking_delta", "signature_delta":
 			// OpenAI 的响应里没有思考块，丢了
 			s.notes = append(s.notes, NoteDroppedThinking)
@@ -604,33 +730,32 @@ func (s *AnthropicToOpenAIStream) handleEvent(name, data string) string {
 			}
 		}
 		if ev.Delta.StopReason != "" {
-			out.WriteString(s.finish(ev.Delta.StopReason))
+			s.finish(ev.Delta.StopReason, sb)
 		}
 	case "message_stop":
-		out.WriteString(s.finish(""))
+		s.finish("", sb)
 	case "error":
 		// 流中间的错误必须原样送给客户端，否则它会把半截回答当成完整的
 		s.finished = true
-		out.WriteString(encodeSSE("", `{"error":`+string(ev.Error)+`}`))
+		sb.WriteString(encodeSSE("", `{"error":`+string(ev.Error)+`}`))
 	case "ping", "content_block_stop":
 		// 这两个在 OpenAI 的流里没有对应物，也没有信息量
 	default:
 		s.notes = append(s.notes, NoteDroppedUnknownEvent)
 	}
-	return out.String()
 }
 
 // start 发第一条 chunk。OpenAI 的流以一条带 role 的 delta 开头。
-func (s *AnthropicToOpenAIStream) start() string {
+func (s *AnthropicToOpenAIStream) start(sb *strings.Builder) {
 	if s.started {
-		return ""
+		return
 	}
 	s.started = true
-	return s.chunk(openAIStreamDelta{Role: "assistant", Content: ""}, nil)
+	s.chunk(openAIStreamDelta{Role: "assistant", Content: ""}, nil, sb)
 }
 
 // chunk 拼一条 OpenAI 的流式 chunk。
-func (s *AnthropicToOpenAIStream) chunk(delta openAIStreamDelta, finishReason *string) string {
+func (s *AnthropicToOpenAIStream) chunk(delta openAIStreamDelta, finishReason *string, sb *strings.Builder) {
 	out := openAIStreamOut{
 		ID:      s.openAIID(),
 		Object:  "chat.completion.chunk",
@@ -638,21 +763,20 @@ func (s *AnthropicToOpenAIStream) chunk(delta openAIStreamDelta, finishReason *s
 		Model:   s.model,
 		Choices: []openAIStreamChoice{{Index: 0, Delta: delta, FinishReason: finishReason}},
 	}
-	return marshalSSE("", out)
+	sb.WriteString(marshalSSE("", out))
 }
 
 // finish 发收尾 chunk 与 [DONE]。重复调用只生效一次。
-func (s *AnthropicToOpenAIStream) finish(stopReason string) string {
+func (s *AnthropicToOpenAIStream) finish(stopReason string, sb *strings.Builder) {
 	if s.finished {
-		return ""
+		return
 	}
 	s.finished = true
 
-	var out strings.Builder
-	out.WriteString(s.start())
+	s.start(sb)
 	reason := openAIFinishReason(stopReason, &s.notes)
 	// 用量放进收尾那一条：OpenAI 的流只在最后报 token，llmio 的用量统计也是从这条里取的
-	out.WriteString(marshalSSE("", openAIStreamOut{
+	sb.WriteString(marshalSSE("", openAIStreamOut{
 		ID:      s.openAIID(),
 		Object:  "chat.completion.chunk",
 		Created: s.created,
@@ -660,8 +784,7 @@ func (s *AnthropicToOpenAIStream) finish(stopReason string) string {
 		Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{}, FinishReason: &reason}},
 		Usage:   openAIUsage(&s.usage),
 	}))
-	out.WriteString(encodeSSE("", "[DONE]"))
-	return out.String()
+	sb.WriteString(encodeSSE("", "[DONE]"))
 }
 
 func (s *AnthropicToOpenAIStream) openAIID() string {
@@ -673,12 +796,12 @@ func (s *AnthropicToOpenAIStream) openAIID() string {
 
 // Close 补齐收尾。上游没发 message_stop 就断开时，这一步是唯一的补救。
 func (s *AnthropicToOpenAIStream) Close() ([]byte, error) {
-	var out strings.Builder
+	s.buf.Reset()
 	for _, ev := range s.dec.Flush() {
-		out.WriteString(s.handleEvent(ev.name, ev.data))
+		s.handleEvent(ev.name, ev.data, &s.buf)
 	}
-	out.WriteString(s.finish(""))
-	return []byte(out.String()), nil
+	s.finish("", &s.buf)
+	return []byte(s.buf.String()), nil
 }
 
 // ---------------------------------------------------------------------------
