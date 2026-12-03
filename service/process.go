@@ -34,7 +34,68 @@ var (
 	sseErrorKey     = []byte(`"error"`)
 	sseUsageKey     = []byte(`"usage"`)
 	sseUsageMetaKey = []byte(`"usageMetadata"`)
+
+	// 已知 SSE 事件名的字节形式，供 sseEventName 做零分配匹配。
+	sseEvtPing            = []byte("ping")
+	sseEvtError           = []byte("error")
+	sseEvtMessageStart    = []byte("message_start")
+	sseEvtMessageDelta    = []byte("message_delta")
+	sseEvtMessageStop     = []byte("message_stop")
+	sseEvtBlockStart      = []byte("content_block_start")
+	sseEvtBlockDelta      = []byte("content_block_delta")
+	sseEvtBlockStop       = []byte("content_block_stop")
+	sseEvtRespCreated     = []byte("response.created")
+	sseEvtRespInProgress  = []byte("response.in_progress")
+	sseEvtRespCompleted   = []byte("response.completed")
+	sseEvtRespFailed       = []byte("response.failed")
+	sseEvtRespIncomplete   = []byte("response.incomplete")
+	sseEvtRespOutputDelta  = []byte("response.output_text.delta")
+	sseEvtRespOutputDone   = []byte("response.output_text.done")
+	sseEvtRespRefusalDelta = []byte("response.refusal.delta")
 )
+
+// sseEventName 把事件名字节转成字符串，已知事件名零分配。
+//
+// 流式响应每个 chunk 都带一行 `event: <name>`，直接 string(after) 会为每个
+// chunk 分配一个字符串，而事件名只有十几种取值。bytes.Equal 对包级字节常量
+// 只做内容比较，不产生任何分配；未知名仍回退到 string(b)。
+func sseEventName(b []byte) string {
+	switch {
+	case bytes.Equal(b, sseEvtMessageStart):
+		return "message_start"
+	case bytes.Equal(b, sseEvtMessageDelta):
+		return "message_delta"
+	case bytes.Equal(b, sseEvtMessageStop):
+		return "message_stop"
+	case bytes.Equal(b, sseEvtBlockStart):
+		return "content_block_start"
+	case bytes.Equal(b, sseEvtBlockDelta):
+		return "content_block_delta"
+	case bytes.Equal(b, sseEvtBlockStop):
+		return "content_block_stop"
+	case bytes.Equal(b, sseEvtPing):
+		return "ping"
+	case bytes.Equal(b, sseEvtError):
+		return "error"
+	case bytes.Equal(b, sseEvtRespCreated):
+		return "response.created"
+	case bytes.Equal(b, sseEvtRespInProgress):
+		return "response.in_progress"
+	case bytes.Equal(b, sseEvtRespCompleted):
+		return "response.completed"
+	case bytes.Equal(b, sseEvtRespFailed):
+		return "response.failed"
+	case bytes.Equal(b, sseEvtRespIncomplete):
+		return "response.incomplete"
+	case bytes.Equal(b, sseEvtRespOutputDelta):
+		return "response.output_text.delta"
+	case bytes.Equal(b, sseEvtRespOutputDone):
+		return "response.output_text.done"
+	case bytes.Equal(b, sseEvtRespRefusalDelta):
+		return "response.refusal.delta"
+	}
+	return string(b)
+}
 
 // Processer 从响应流解析日志行与 token 用量；keepOutput=false（ioLog 关闭）时
 // 跳过响应体累积，只保留统计所需的部分。
@@ -161,7 +222,7 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 		}
 
 		if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
-			event = string(after)
+			event = sseEventName(after)
 			continue
 		}
 		content := bytes.TrimPrefix(chunk, sseDataPrefix)
@@ -233,7 +294,7 @@ func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start ti
 		}
 
 		if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
-			event = string(after)
+			event = sseEventName(after)
 			continue
 		}
 

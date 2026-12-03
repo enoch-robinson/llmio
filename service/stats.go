@@ -7,7 +7,6 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,12 +137,6 @@ type ErrorClass struct {
 // errorRawLimit 保留在归类结果中的原始错误文本长度上限。
 const errorRawLimit = 500
 
-// statusCodeRe 匹配 service/chat.go 写入的错误前缀 `status: <code>, body: ...`。
-//
-// 锚定行首是刻意的：上游响应体的 JSON 里出现的是 `"status":500`（引号在冒号前），
-// 不会命中本模式；而正文中若恰好写了散文式的 `status: 500` 也不会误命中。
-var statusCodeRe = regexp.MustCompile(`^status:\s*(\d{3})(?:\D|$)`)
-
 // statusClass 把可精确解析的 HTTP 状态码映射到类别。
 // 仅列出有独立运维含义的码；其余 4xx/5xx 走区间兜底。
 var statusClass = map[int]ErrorClass{
@@ -195,12 +188,26 @@ var (
 // 状态码按位累加而非 strconv：正则已保证恰好 3 位数字，因此不存在解析失败的分支，
 // 少一条不可能被测试覆盖的错误路径。
 func ParseStatusCode(raw string) (int, bool) {
-	m := statusCodeRe.FindStringSubmatch(strings.TrimSpace(raw))
-	if m == nil {
+	s := strings.TrimSpace(raw)
+	const prefix = "status:"
+	if !strings.HasPrefix(s, prefix) {
 		return 0, false
 	}
-	d := m[1]
-	return int(d[0]-'0')*100 + int(d[1]-'0')*10 + int(d[2]-'0'), true
+	i := len(prefix)
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
+		i++
+	}
+	if i+3 > len(s) {
+		return 0, false
+	}
+	d0, d1, d2 := s[i], s[i+1], s[i+2]
+	if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+		return 0, false
+	}
+	if i+3 < len(s) && s[i+3] >= '0' && s[i+3] <= '9' {
+		return 0, false
+	}
+	return int(d0-'0')*100 + int(d1-'0')*10 + int(d2-'0'), true
 }
 
 // ClassifyError 归类一条错误文本，并返回截断后的样本。
@@ -239,6 +246,11 @@ func ClassifyError(raw string) (ErrorClass, string) {
 func Truncate(s string, max int) string {
 	if max <= 0 {
 		return ""
+	}
+	// Byte count ≤ max implies rune count ≤ max (runes ≤ bytes), so skip the
+	// []rune conversion in the common case where the string is short.
+	if len(s) <= max {
+		return s
 	}
 	r := []rune(s)
 	if len(r) <= max {
@@ -1006,7 +1018,10 @@ func keyLabel(id uint) string {
 
 // groupAcc 是分组的累加器。
 type groupAcc struct {
-	items map[string]*groupItem
+	items      map[string]*groupItem
+	// jointCache 缓存 [2]string{model,provider} → 拼接好的行名，避免热路径上
+	// 每行都重新做字符串拼接（实测占 AggregateWithBucket 68% 的分配量）。
+	jointCache map[[2]string]string
 }
 
 // reservoirP95K 分组 P95 的采样容量：高基数分组（ua/joint）在 20 万行窗口下
@@ -1070,14 +1085,19 @@ func (a *groupAcc) add(name string, l models.ChatLog, cost float64) {
 // 字段仍叫 Model，是历史命名（前端 groupByModel 早已按"联合维度的第一个
 // 分量"读它，不吃字面含义）。
 func (a *groupAcc) addJoint(model, provider string, l models.ChatLog, cost float64) {
-	it := a.item(jointLabel(model, provider))
-	it.stat.Model, it.stat.Provider = dashIfEmpty(model), dashIfEmpty(provider)
+	m, p := dashIfEmpty(model), dashIfEmpty(provider)
+	key := [2]string{m, p}
+	label, ok := a.jointCache[key] // nil map 返回 "", false，不 panic
+	if !ok {
+		label = m + " · " + p
+		if a.jointCache == nil {
+			a.jointCache = make(map[[2]string]string, 8)
+		}
+		a.jointCache[key] = label
+	}
+	it := a.item(label)
+	it.stat.Model, it.stat.Provider = m, p
 	a.count(it, l, cost)
-}
-
-// jointLabel 是联合维度（请求名 × 提供商）的行名。
-func jointLabel(model, provider string) string {
-	return dashIfEmpty(model) + " · " + dashIfEmpty(provider)
 }
 
 // dashIfEmpty 与 add 里的兜底一致：空名统一显示成短横。

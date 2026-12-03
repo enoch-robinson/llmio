@@ -222,6 +222,37 @@ type SchedulePoint struct {
 	Workday    bool    `json:"workday"`    // 该段起始日是否为工作日
 }
 
+// resolveSchedulePoint 是 PreviewSchedule 的内部路径：一次 effectiveTime +
+// IsWorkday 同时算出乘数、时段名与工作日状态。分开调 ResolveMultiplier 和
+// IsWorkday 会让每分钟采样各跑一遍时区换算和 Format（每次分配一个字符串），
+// 30 天预览因此多出 4 万多次分配。
+func (r PeakResolver) resolveSchedulePoint(t time.Time) (multiplier float64, period string, workday bool) {
+	local := r.effectiveTime(t)
+	workday = r.IsWorkday(local)
+	if !r.terms.Enabled || len(r.clocks) == 0 {
+		return 1, "", workday
+	}
+	minutes := local.Hour()*60 + local.Minute()
+	wd := int(local.Weekday())
+	for i := range r.clocks {
+		rc := &r.clocks[i]
+		p := rc.period
+		if len(p.Days) > 0 && !containsInt(p.Days, wd) {
+			continue
+		}
+		if p.Workday != nil && *p.Workday != workday {
+			continue
+		}
+		if !rc.valid {
+			continue
+		}
+		if InClockWindow(minutes, rc.start, rc.end) {
+			return p.Multiplier, p.Name, workday
+		}
+	}
+	return 1, "", workday
+}
+
 // PreviewSchedule 从 start 起按分钟步进采样 days 天，把相邻同结果的采样
 // 合并为连续区间返回（逐分钟是 4 万多条，前端读不懂；合并后通常只剩十几段）。
 func PreviewSchedule(r PeakResolver, start time.Time, days int) []SchedulePoint {
@@ -237,9 +268,7 @@ func PreviewSchedule(r PeakResolver, start time.Time, days int) []SchedulePoint 
 	var cur *SchedulePoint
 
 	for t := local; t.Before(end); t = t.Add(step) {
-		multiplier, period := r.ResolveMultiplier(t)
-		localT := r.effectiveTime(t)
-		workday := r.IsWorkday(localT)
+		multiplier, period, workday := r.resolveSchedulePoint(t)
 		ms := t.UnixMilli()
 
 		if cur != nil && cur.Period == period && cur.Multiplier == multiplier && cur.Workday == workday {
