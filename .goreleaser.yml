@@ -8,6 +8,10 @@ builds:
     binary: llmio
     env:
       - CGO_ENABLED=0
+    # 与 Dockerfile 的 -tags 保持一致：Release 二进制和镜像里的必须是同一个程序，
+    # 否则"docker 里能跑、下载的包不能跑"会多出一整类只在特定分发渠道复现的问题。
+    flags:
+      - -tags=nomsgpack
     ldflags:
       - -s -w
       - -X github.com/atopos31/llmio/consts.Version={{ .Tag }}

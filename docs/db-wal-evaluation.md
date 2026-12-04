@@ -221,7 +221,8 @@ go test ./service/ -run TestWAL_RealCopyVacuumOnWAL -v -timeout 180m
 1. **`SQLITE_BUSY` 频次**（唯一直接指标）：开 `DB_WAL` 前后各跑一段真实流量，前后各数一次撞锁痕迹：
    `docker logs <容器> 2>&1 | grep -c "撞锁"`（chat io 撞锁退回明文的重试日志）。预期：开关打开后归零或只剩个位数。
 2. **p95 首包延迟**：状态页的延迟分布（`/api/metrics/stats`）在切换前后各取一个同长度时间窗对比。预期改善集中在「状态页轮询 + 迁移/回收并发」时段。
-3. **容器文件系统形态**（第 6 条）：`docker exec <容器> df -T /app/db`——必须是本地文件系统（ext4/xfs 等）；nfs/cifs/9p 上 `DB_WAL` 不能开。测试机上 `requireWALMode` 也会挡一道：进不了 WAL 的库会直接红。
+3. **容器文件系统形态**（第 6 条）：`findmnt -T <宿主上挂载给容器的 db 目录>`——必须是本地文件系统（ext4/xfs 等）；nfs/cifs/9p 上 `DB_WAL` 不能开。测试机上 `requireWALMode` 也会挡一道：进不了 WAL 的库会直接红。
+   > 镜像自 v0.10.4-enoch.3 起改用 distroless（无 shell），容器内不再有 `df`；请改从宿主按挂载点查。
 
 复跑本环境已有证据：
 

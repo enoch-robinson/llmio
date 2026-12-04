@@ -90,6 +90,15 @@ GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 ```
 The service will create `./db/llmio.db` in the current directory as the SQLite persistence file.
 
+> **Container image note (since v0.10.4-enoch.3).** The image is built on
+> `distroless/static-debian12` instead of Alpine. It is a single static binary with
+> no shell, so `docker exec -it <container> sh` no longer works — inspect it with
+> `docker logs`, the `/api/metrics/*` endpoints, or by mounting the `db` volume from
+> the host. The container still runs as root to keep existing bind mounts writable.
+> This is also why `docs/db-wal-evaluation.md` §7.2 item 3 requires checking the
+> filesystem type from the host (`findmnt -T <mounted db dir>`) rather than inside
+> the container.
+
 ## Environment Variables
 
 | Variable | Description | Default | Notes |

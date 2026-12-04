@@ -35,6 +35,10 @@ jobs:
       # 这里把"必须真的跑"打开，否则漏提交时这三条用例静默 skip、CI 全绿，
       # 而它们守的正是"改了帧格式/编解码，存量库就读不回来"这一类回归。
       LLMIO_REQUIRE_CORPUS: "1"
+      # 发布形态用 -tags nomsgpack 构建（见 Dockerfile 与 .goreleaser.yml），
+      # 测试必须跑在同一套 tag 下：否则 gin 的 msgpack 分支只在 CI 里可见、
+      # 发布二进制里不存在，覆盖率分母也把 ugorji 算进去，掩盖真实覆盖。
+      GOFLAGS: -tags=nomsgpack
     steps:
       - uses: actions/checkout@v4
 
