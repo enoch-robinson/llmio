@@ -38,7 +38,6 @@ type retryLogEntry struct {
 // 不能多：这些重试都跑在 RecordLog 的后台 goroutine 里，不占请求的连接。
 // 退避用 attempt 的线性倍数——撞锁通常是"另一笔写还没提交"，几十毫秒就够。
 const (
-	ioCreateAttempts   = 3
 	logUpdateAttempts  = 3
 	transientRetryBase = 150 * time.Millisecond
 )
@@ -68,57 +67,20 @@ func sleepBackoff(ctx context.Context, attempt int) {
 	}
 }
 
-// createChatIO 落一条 IO 记录。撞锁时**退回明文**重试。
-//
-// 压缩是优化、IO 记录是观测，两者都不该让一次成功的聊天变成失败：
-// 第一次按正常形态写（可能走块表），之后每次都带 SkipCompress——明文行没有块表
-// 写入，事务小得多，在锁竞争里活下来的概率高得多。丢掉的只是压缩率。
-//
-// 当压缩迁移开着（deferPackHotPath）时，正常形态也走明文：迁移的候选判据本来
-// 就是 typeof='text'（"这一列还没迁"），它会在一轮之内把行压好。这样分块、
-// 摘要、level-9 压缩、自检与块表写入都离开客户端可感知路径——本函数跑在
-// RecordLog 读 pipe **之前**，而 io.Pipe 是同步的，这些 CPU 直接挡首包。
-func createChatIO(ctx context.Context, logId uint, raw []byte) error {
-	var lastErr error
-	for attempt := 0; attempt < ioCreateAttempts; attempt++ {
-		if attempt > 0 {
-			sleepBackoff(ctx, attempt)
-		}
-		rec := &models.ChatIO{
-			Input:        models.BodyBytes(raw),
-			LogId:        logId,
-			SkipCompress: attempt > 0 || deferPackHotPath.Load(),
-		}
-		err := gorm.G[models.ChatIO](models.DB).Create(ctx, rec)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if !IsBusyErr(err) {
-			return err
-		}
-		slog.Warn("chat io 撞锁，退回明文重试", "attempt", attempt+1, "error", err)
-	}
-	return lastErr
-}
-
-// writeFailedIO 在 ioLog 开关打开时把请求体写进 chat_ios.input（不写响应）。
-// IO 记录是观测性功能，写入失败仅记日志，不传播为请求失败。
-func writeFailedIO(ctx context.Context, logId uint, raw []byte, ioLog bool) {
-	if !ioLog {
-		return
-	}
-	if err := createChatIO(ctx, logId, raw); err != nil {
-		slog.Error("save failed io error", "error", err)
-	}
-}
-
 // saveFailedLog 为"未进入 BalanceChat"的失败路径（模型不存在、无可用提供商）落一条
-// error 日志，并在 ioLog 开关打开时写 ChatIO.Input。返回新日志 ID。
+// error 日志，并在 ioLog 开关打开时一并写入 ChatIO.Input。返回新日志 ID。
+//
+// 这是一个"压缩过的完整请求"：没有在途阶段，直接一次落库（单事务）。
 func saveFailedLog(ctx context.Context, style string, before Before, errMsg string) (uint, error) {
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
-	logId, err := SaveChatLog(ctx, models.ChatLog{
+	id, err := allocLogID(ctx)
+	if err != nil {
+		return 0, err
+	}
+	log := models.ChatLog{
+		ID:        id,
+		CreatedAt: time.Now(),
 		Name:      before.Model,
 		Status:    consts.StatusError,
 		Style:     style,
@@ -126,12 +88,11 @@ func saveFailedLog(ctx context.Context, style string, before Before, errMsg stri
 		AuthKeyID: authKeyID,
 		ChatIO:    authKeyIOLog,
 		Error:     errMsg,
-	})
-	if err != nil {
-		return 0, err
 	}
-	writeFailedIO(ctx, logId, before.raw, authKeyIOLog)
-	return logId, nil
+	if ferr := FinishLog(ctx, log, authKeyIOLog, before.raw, nil); ferr != nil {
+		return 0, ferr
+	}
+	return id, nil
 }
 
 // errResponseHeaderTimeout 表示在预算时间内未收到上游响应头,
@@ -174,7 +135,7 @@ func doWithHeaderTimeout(ctx context.Context, client *http.Client, req *http.Req
 // BalanceChat 按负载均衡策略转发请求。
 // 返回的 cancel 与响应体生命周期一致,调用方在响应体消费完毕后必须调用,
 // 以释放按请求包装的上游 context。
-func BalanceChat(ctx context.Context, start time.Time, style string, before Before, providersWithMeta ProvidersWithMeta, reqMeta models.ReqMeta, bridgeNotes *BridgeNotes) (*http.Response, *models.ChatLog, context.CancelCauseFunc, error) {
+func BalanceChat(ctx context.Context, start time.Time, style string, before Before, providersWithMeta ProvidersWithMeta, reqMeta models.ReqMeta, bridgeNotes *BridgeNotes) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
 	// 每请求明细（本行与下面的 using provider / bridging protocols）都在 Debug 级：
 	// 生产默认看不见，排查路由问题时设 LOG_LEVEL=debug 临时打开，不必改代码重编。
 	slog.Debug("request", "model", before.Model, "stream", before.Stream, "tool_call", before.toolCall, "structured_output", before.structuredOutput, "image", before.image)
@@ -238,7 +199,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	traceID, err := token.GenerateRandomChars(10)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, 0, nil, err
 	}
 
 	// 最后一次失败的真实原因（由 fail 闭包在每轮失败时刷新）。轮询池空或
@@ -271,9 +232,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		case <-ctx.Done():
 			// 走到这里说明请求 context 已经取消：客户端断开，或中间代理掐了连接。
 			// 裸的 ctx.Err() 只有一句 "context canceled"，打上阶段再往上抛。
-			return nil, nil, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
+			return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
 		case <-timer.C:
-			return nil, nil, nil, errors.New("retry time out")
+			return nil, nil, 0, nil, errors.New("retry time out")
 		default:
 			// 主池已无可用候选（所有主关联在本请求内都失败出局）→ 降级到备用池。
 			// 429 只降权不移出，仍留在主池里继续消耗重试轮次，因此不算「不可用」。
@@ -292,7 +253,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
 					slog.Error("save failed log error", "error", lerr)
 				}
-				return nil, nil, nil, errors.New(msg)
+				return nil, nil, 0, nil, errors.New(msg)
 			}
 
 			modelWithProvider, ok := providersWithMeta.ModelWithProviderMap[id]
@@ -306,7 +267,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			chatModel, err := providers.New(provider.Type, provider.Config, provider.Proxy)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, 0, nil, err
 			}
 
 			client := providers.GetClient(provider.Proxy)
@@ -411,9 +372,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 自愈的多发也受总超时约束：timer 是全请求预算
 				select {
 				case <-ctx.Done():
-					return nil, nil, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
+					return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
 				case <-timer.C:
-					return nil, nil, nil, errors.New("retry time out")
+					return nil, nil, 0, nil, errors.New("retry time out")
 				default:
 				}
 
@@ -553,11 +514,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 成功返回前把累计的协议改写/自愈记账快照进 log：调用方可能
 			// 在 RecordLog 之外直接消费（RecordLog 读完全流后会再覆盖一次）。
 			log.BridgeNotes = bridgeNotes.String()
-			return res, &log, cancelAttempt, nil
+			// 这里就把 ID 定下来并登记在途。BeginLog 只是内存操作，不碰数据库——
+			// 客户端不必再等一次 INSERT 才能开始收流（旧路径里那是唯一致 500 的写）。
+			id, berr := BeginLog(log)
+			if berr != nil {
+				// 记录器已关闭（进程正在退出）：不记录这条，但仍把响应交给客户端。
+				// 服务正在收尾时"少一条日志"远好过"让在途请求失败"。
+				slog.Warn("日志记录器已关闭，本次请求不记录", "trace_id", log.TraceID, "error", berr)
+			}
+			return res, &log, id, cancelAttempt, nil
 		}
 	}
 
-	return nil, nil, nil, fmt.Errorf("All retry failed, trace ID: %s%s", traceID, lastErrorSuffix(lastErr)+backupHint())
+	return nil, nil, 0, nil, fmt.Errorf("All retry failed, trace ID: %s%s", traceID, lastErrorSuffix(lastErr)+backupHint())
 }
 
 // lastErrorSuffix 把最后一次失败的原因拼进收尾错误。截断 500 字符，与
@@ -600,146 +569,84 @@ func buildUpstreamBody(raw []byte, extraBody map[string]any) ([]byte, error) {
 func RecordRetryLog(ctx context.Context, retryLog chan retryLogEntry) {
 	for entry := range retryLog {
 		log := entry.Log
-		logId, err := SaveChatLog(ctx, log)
-		if err != nil {
+		// 失败重试的日志带 ChatIO 时把请求体一起落，仍是单事务。
+		if err := FinishLog(ctx, log, log.ChatIO, entry.Raw, nil); err != nil {
 			slog.Error("save chat log error", "error", err)
-			continue
 		}
-		writeFailedIO(ctx, logId, entry.Raw, log.ChatIO)
 	}
 }
 
-// RecordLog 是请求的**记录路径**：落 IO、读响应、把结果写回日志。
+// RecordLog 是请求的**记录路径**：读完响应、把终态写回日志。
 //
 // 它跑在 handler 起的后台 goroutine 里（context.Background），所以这里的任何失败
 // 都不该反过来影响已经发给客户端的响应。2026-10-17 线上教训：数据库被锁住时，
-// 这里在落 ChatIO 那一步就把错误抛给"把请求标成 error"的分支，于是**成功的聊天
-// 全被记成失败**；结束时的 UPDATE 又跟着失败，那些行就永远停在 running。
+// 这里把错误抛给"把请求标成 error"的分支，于是**成功的聊天全被记成失败**。
 //
-// 现在三条规矩：
-//  1. IO 记录失败只降级（createChatIO 内部先退回明文重试），不改请求结论；
-//  2. 只有"读响应真的失败"才把日志标 error；
-//  3. 落库失败按撞锁重试——日志宁可晚到，不要永远在途。
+// 现在只有**一次**落库：终端状态与 IO 一起、放进一个事务（见 FinishLog）。
+//  1. 读响应失败 → 落一条 error（仍然是一次事务，带 IO）；
+//  2. 读成功 → 落一条 success；
+//  3. 撞锁重试整笔事务——要么整条记录在，要么不在，不存在"状态写进去了、IO 没写"。
+//
+// IO 记录失败只降级（FinishLog 在重试轮次里退回明文），不改请求结论。
 func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, processer Processer, logId uint, before Before, ioLog bool, bridgeNotes *BridgeNotes) {
 	defer reader.Close()
 
-	ioStored := false
-	if ioLog {
-		// BodyBytes 不做拷贝：before.raw 由本请求独占，而 Create 是同步的，
-		// 等它读完才会继续往下走。真正的分块与压缩都在 BeforeCreate 里发生。
-		if err := createChatIO(ctx, logId, before.raw); err != nil {
-			slog.Warn("save chat io error（本次请求不记录 IO，请求本身不受影响）", "error", err)
-		} else {
-			ioStored = true
-		}
+	// 先取出在途记录：它带着 BeginLog 分配的 ID、CreatedAt 与路由快照。
+	inflight, ok := theRecorder.get(logId)
+	if !ok {
+		slog.Warn("请求日志已不在在途表（可能已被 shutdown 清理）", "log_id", logId)
+		inflight = models.ChatLog{ID: logId}
+	}
+	// CreatedAt/ID 正常都来自 BeginLog。极端情况下（记录器已关闭、BeginLog 没成功）
+	// 补一个时间，免得列表按 id/时间排序时出现零值行。
+	if inflight.CreatedAt.IsZero() {
+		inflight.CreatedAt = reqStart
 	}
 
-	log, output, err := processer(ctx, reader, before.Stream, reqStart, ioStored)
+	// keepOutput 跟 ioLog 走：ioLog 关闭时（auth key 默认不记 IO）不需要累积响应体，
+	// 省掉每个 chunk 的 string(chunk) 分配；ioLog 打开时保留下来，与日志在同一次事务里落库，
+	// 不再有"先建 IO 行、再把 output 回填"那一步。
+	log, output, err := processer(ctx, reader, before.Stream, reqStart, ioLog)
 	if err != nil {
-		// 这里的 err 多半已经被上层（handler 的 io.Copy）打过阶段标记，
-		// MarkStage 幂等会原样放行；只有 processer 自己新产生的错误
-		// （如上游 SSE 里的 error 字段）才会在这里被补上阶段前缀。
-		// 本 goroutine 拿的是 Background ctx，补不出客户端归因，所以前缀
-		// 必须由 handler 在转发失败时打好。
-		if uerr := updateChatLog(ctx, logId, models.ChatLog{
-			Status: consts.StatusError,
-			Error:  MarkStage(StageResponseStream, ctx, err).Error(),
-		}); uerr != nil {
-			slog.Error("record log error", "error", uerr)
+		inflight.Status = consts.StatusError
+		inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()
+		if ferr := FinishLog(ctx, inflight, ioLog, before.raw, nil); ferr != nil {
+			slog.Error("record log error", "log_id", logId, "error", ferr)
 		}
 		return
 	}
 
-	log.Status = consts.StatusSuccess
+	inflight.Status = consts.StatusSuccess
+	// processer 返回的是"这次的用量与体量"；把它覆盖进在途快照后再落库。
+	// 不能直接把 *log 整个赋过去：那会把 BeginLog 里定下的 ID、CreatedAt、
+	// 路由与计价快照冲掉——那些都是"请求开始那一刻"的事实。
+	mergeProcessedLog(&inflight, log)
 	// 协议互转的记账：响应侧要到流读完才完整，所以在这里（日志落库前）取
-	log.BridgeNotes = bridgeNotes.String()
-	if err := updateChatLog(ctx, logId, *log); err != nil {
-		// 连重试都撞锁：这次请求的"成功"结论没落库。**不能留在 running**——
-		// 界面上"一直显示在途"就是它；旧版本还会一直留到下次重启。
-		// 退一步写 error，并把原因写清楚：请求本身已经完成，只是状态没写进去。
-		// 兜底只试一次——前面已经撞满三次 busy_timeout，再久只会拖住这个 goroutine。
-		fallback := models.ChatLog{
-			Status: consts.StatusError,
-			// 落库失败也是一类失败，标上阶段让日志页能和上游/流错误分开。
-			Error: MarkStage(StageLogPersist, ctx,
-				fmt.Errorf("记录日志失败：请求已完成，但状态写入数据库时撞锁（%s）", err.Error())).Error(),
-		}
-		if uerr := updateChatLogN(ctx, logId, fallback, 1); uerr != nil {
-			slog.Error("record log error（日志仍停在 running，等重启收尾）", "log_id", logId, "error", uerr)
-		}
-		return
-	}
-	if ioStored && output != nil {
-		if err := updateChatIOOutput(ctx, logId, output); err != nil {
-			slog.Warn("record chat io output error", "log_id", logId, "error", err)
-		}
+	inflight.BridgeNotes = bridgeNotes.String()
+
+	if ferr := FinishLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {
+		slog.Error("record log error", "log_id", logId, "error", ferr)
 	}
 }
 
-// updateChatLog 更新一条日志，撞锁重试。
-func updateChatLog(ctx context.Context, logId uint, log models.ChatLog) error {
-	return updateChatLogN(ctx, logId, log, logUpdateAttempts)
+// mergeProcessedLog 把 processer 算出的用量/时延/体量合并进请求开始时的快照。
+//
+// 只合并"响应读完后才知道"的字段；ID、CreatedAt、路由、计价等属于请求开始时的事实，
+// 必须保留 BeginLog 里的值。
+func mergeProcessedLog(dst *models.ChatLog, processed *models.ChatLog) {
+	dst.FirstChunkTime = processed.FirstChunkTime
+	dst.ChunkTime = processed.ChunkTime
+	dst.Usage = processed.Usage
+	dst.Tps = processed.Tps
+	dst.Size = processed.Size
 }
 
-// updateChatLogN 是 updateChatLog 的可指定次数版本（兜底路径只需要一次）。
-func updateChatLogN(ctx context.Context, logId uint, log models.ChatLog, attempts int) error {
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 {
-			sleepBackoff(ctx, attempt)
-		}
-		if _, err := gorm.G[models.ChatLog](models.DB).Where("id = ?", logId).Updates(ctx, log); err != nil {
-			lastErr = err
-			if !IsBusyErr(err) {
-				return err
-			}
-			continue
-		}
-		return nil
-	}
-	return lastErr
-}
-
-// updateChatIOOutput 回填响应体，撞锁重试（条数少，一次成功即可）。
-func updateChatIOOutput(ctx context.Context, logId uint, output *models.OutputUnion) error {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			sleepBackoff(ctx, attempt)
-		}
-		if _, err := gorm.G[models.ChatIO](models.DB).Where("log_id = ?", logId).
-			Updates(ctx, models.ChatIO{OutputUnion: *output}); err != nil {
-			lastErr = err
-			if !IsBusyErr(err) {
-				return err
-			}
-			continue
-		}
-		return nil
-	}
-	return lastErr
-}
-
-// SaveChatLog 插入一条日志。撞锁重试：这条 INSERT 在响应发出**之前**同步执行，
-// 失败会直接把一次正常聊天打成 500。重试时重置 ID，避免失败那次的 LAST_INSERT_ID
-// 被带进第二次 INSERT（GORM 会把它当显式主键）。
-func SaveChatLog(ctx context.Context, log models.ChatLog) (uint, error) {
-	var lastErr error
-	for attempt := 0; attempt < logUpdateAttempts; attempt++ {
-		if attempt > 0 {
-			sleepBackoff(ctx, attempt)
-			log.ID = 0
-		}
-		if err := gorm.G[models.ChatLog](models.DB).Create(ctx, &log); err != nil {
-			lastErr = err
-			if !IsBusyErr(err) {
-				return 0, err
-			}
-			continue
-		}
-		return log.ID, nil
-	}
-	return 0, lastErr
+// get 取出在途记录（副本）。
+func (r *logRecorder) get(id uint) (models.ChatLog, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	log, ok := r.inflight[id]
+	return log, ok
 }
 
 func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]string, stream bool, vars HeaderVars) http.Header {

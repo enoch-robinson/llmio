@@ -4,16 +4,18 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
 
-// 钉住 createChatIO 的形态契约：
+// 钉住思路契约：请求末尾的一次落库（FinishLog）对 chat_ios 的形态选择——
 //   - 迁移关着（默认）→ 写即压，与压缩迁移上线前的行为一致；
 //   - 迁移开着 → 热路径落明文（压缩离开客户端首包路径），
 //     并由下一轮迁移压好、逐字节还原。
-func TestCreateChatIOPacksOrDefersWithMigrationState(t *testing.T) {
+func TestFinishLogPacksOrDefersWithMigrationState(t *testing.T) {
 	ctx := context.Background()
 	db := setupLogCompressTestDB(t)
 
@@ -29,23 +31,31 @@ func TestCreateChatIOPacksOrDefersWithMigrationState(t *testing.T) {
 		}
 		return typ
 	}
-	create := func() uint {
+	// finish 走真实落库路径：一次事务同时写 chat_logs 与 chat_ios，返回 IO 行的 id。
+	finish := func() uint {
 		t.Helper()
-		if err := createChatIO(ctx, 1, raw); err != nil {
-			t.Fatalf("createChatIO: %v", err)
+		id := mustLogID(t)
+		log := models.ChatLog{
+			ID:        id,
+			CreatedAt: time.Now(),
+			Name:      "plaintext-test",
+			Status:    consts.StatusSuccess,
 		}
-		var id uint
+		if err := FinishLog(ctx, log, true, raw, nil); err != nil {
+			t.Fatalf("FinishLog: %v", err)
+		}
+		var ioID uint
 		if err := db.WithContext(ctx).
-			Raw(`SELECT COALESCE(MAX(id), 0) FROM chat_ios`).Row().Scan(&id); err != nil {
-			t.Fatalf("max id: %v", err)
+			Raw(`SELECT id FROM chat_ios WHERE log_id = ?`, id).Row().Scan(&ioID); err != nil {
+			t.Fatalf("select chat_ios id: %v", err)
 		}
-		return id
+		return ioID
 	}
 
 	if deferPackHotPath.Load() {
 		t.Fatal("前置：热路径明文开关应为 false（迁移默认关闭）")
 	}
-	packed := create()
+	packed := finish()
 	if got := storedType(packed); got != "blob" {
 		t.Fatalf("默认形态 typeof(input) = %s, want blob", got)
 	}
@@ -57,7 +67,7 @@ func TestCreateChatIOPacksOrDefersWithMigrationState(t *testing.T) {
 	if !deferPackHotPath.Load() {
 		t.Fatal("SaveLogCompressPolicy(Enabled:true) 应立即使热路径开关生效")
 	}
-	deferred := create()
+	deferred := finish()
 	if got := storedType(deferred); got != "text" {
 		t.Fatalf("迁移在场时 typeof(input) = %s, want text", got)
 	}

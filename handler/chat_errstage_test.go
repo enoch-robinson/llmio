@@ -105,10 +105,15 @@ func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
 		ChatCompletionsHandler(c)
 	}()
 
-	// 等转发路径把 running 日志落库（SaveChatLog 同步发生在流式转发之前）
-	waitFor(t, "running 日志", func() bool {
-		n, err := gorm.G[models.ChatLog](models.DB).Where("status = ?", consts.StatusRunning).Count(context.Background(), "id")
-		return err == nil && n > 0
+	// 等转发路径把这次请求登记进在途表（BeginLog 是内存操作，在开始流式转发之前）。
+	// 现在 running 只活在内存里、不落库：数据库只写终态。
+	waitFor(t, "在途日志", func() bool {
+		for _, log := range service.RunningLogs() {
+			if log.Status == consts.StatusRunning {
+				return true
+			}
+		}
+		return false
 	})
 
 	cancel()

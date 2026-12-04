@@ -64,6 +64,12 @@ func main() {
 	// 默认两个开关都是关的，所以常态下这一句只是读一次 pragma。
 	service.PrepareStorage(context.Background())
 
+	// 日志 ID 分配器对齐到库里的 MAX(id)。**必须在监听之前**：ID 在请求开始时
+	// 由进程内分配器预分配（见 service/recorder.go），晚于第一批请求播种就会撞主键。
+	if err := service.InitLogRecorder(context.Background()); err != nil {
+		slog.Error("初始化日志 ID 分配器失败", "error", err)
+	}
+
 	// 策略类配置的种子：缺行时落默认值。**必须排在三个调度器之前**——
 	// 它们第一次读策略时如果还没有那一行，就要打一条 `record not found`，
 	// 而这三个调度是按周期读的，噪音会一直刷。见 models.EnsureConfigIfMissing。
@@ -82,6 +88,10 @@ func main() {
 	service.StartLogReclaimScheduler(context.Background())
 
 	router := gin.Default()
+	// 退出时关掉日志记录器的入队口：在途注册表随之清空（那些请求的中断见
+	// service.ShutdownLogRecorder 的说明——不写库，留空比写一条来历不明的
+	// error 更诚实）。这里没有、也刻意没有优雅退出：见那条注释。
+	defer service.ShutdownLogRecorder()
 	// gzip压缩
 	router.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{"/openai", "/anthropic", "/gemini", "/v1"})))
 	// 跨域

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"cmp"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/atopos31/llmio/common"
@@ -103,6 +105,24 @@ func GetRequestLogs(c *gin.Context) {
 	if err != nil {
 		common.InternalServerError(c, "Failed to query logs: "+err.Error())
 		return
+	}
+
+	// 在途请求只活在内存里、还没落库（见 service/recorder.go）。把它们并进**第一页**的
+	// 顶部：它们是最新发生的，且 id 一定大于所有已落库的行。其余页不受影响——分页
+	// 语义仍以持久化行为准，只是第一页多带几条"正在跑"的。
+	if params.Page == 1 {
+		running := service.RunningLogs()
+		if len(running) > 0 {
+			// 稳定的展示顺序：id 大的在前，与列表的 ORDER BY id DESC 一致。
+			slices.SortFunc(running, func(a, b models.ChatLog) int {
+				return cmp.Compare(b.ID, a.ID)
+			})
+			logs = append(running, logs...)
+			if len(logs) > params.PageSize {
+				logs = logs[:params.PageSize]
+			}
+			total += int64(len(running))
+		}
 	}
 
 	keys, err := gorm.G[models.AuthKey](models.DB).Where("id IN ?", lo.Map(logs, func(log models.ChatLog, _ int) uint { return log.AuthKeyID })).Find(c.Request.Context())

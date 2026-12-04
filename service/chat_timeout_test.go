@@ -184,7 +184,7 @@ func TestBalanceChatStreamEndToEnd(t *testing.T) {
 
 	before, meta := newBalanceChatFixture(t, 7, srv.URL+"/v1")
 
-	res, log, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
+	res, log, _, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
 	if err != nil {
 		t.Fatalf("BalanceChat: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestBalanceChatFailoverOnFastFailure(t *testing.T) {
 		TimeOut:  5,
 	}
 
-	res, log, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
+	res, log, _, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
 	if err != nil {
 		t.Fatalf("BalanceChat: %v", err)
 	}

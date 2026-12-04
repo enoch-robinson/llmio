@@ -81,7 +81,7 @@ func balanceTestMeta(primaryBaseURL, backupBaseURL string) ProvidersWithMeta {
 	}
 }
 
-func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, context.CancelCauseFunc, error) {
+func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
 	t.Helper()
 	before := Before{
 		Model:     "test-model",
@@ -103,7 +103,7 @@ func TestBalanceChatSkipsBackupWhenPrimaryHealthy(t *testing.T) {
 	primary, primaryCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
 	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
 
-	res, log, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
 	if err != nil {
 		t.Fatalf("BalanceChat() unexpected error: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestBalanceChatFallsBackAfterPrimaryExhausted(t *testing.T) {
 	primary, primaryCalls := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
 	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
 
-	res, log, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
 	if err != nil {
 		t.Fatalf("期望降级到备用后成功，实际 error: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestBalanceChatReportsBackupExhausted(t *testing.T) {
 	primary, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"primary boom"}`)
 	backup, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"backup boom"}`)
 
-	_, _, _, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+	_, _, _, _, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
 	if err == nil {
 		t.Fatal("主备全挂时应返回 error")
 	}
@@ -185,7 +185,7 @@ func TestBalanceChatWithoutBackupKeepsLegacyBehavior(t *testing.T) {
 	meta.BackupWeightItems = map[uint]int{}
 	delete(meta.ModelWithProviderMap, 102)
 
-	_, _, _, err := runBalanceChat(t, meta)
+	_, _, _, _, err := runBalanceChat(t, meta)
 	if err == nil {
 		t.Fatal("无备用关联且主关联失败时应返回 error")
 	}
@@ -197,21 +197,24 @@ func TestBalanceChatWithoutBackupKeepsLegacyBehavior(t *testing.T) {
 	}
 }
 
-// 备用标记必须能活到日志页：Backup 只在 BalanceChat 里随 insert 落库，
-// 之后 RecordLog 拿 processer 返回的空壳 log 做 struct Updates，
-// 全靠 GORM「跳过零值字段」的语义才没被擦成 false。这条测试守的就是整条链路。
+// 请求开始时定下的事实（路由、备用标记、计价快照）必须原样活到日志页。
+//
+// 旧实现的危险点是"先 insert 一条 running，再用 processer 返回的空壳 log 做
+// UPDATE"——全靠 GORM「跳过零值字段」的语义才没把 Backup 擦成 false。
+// 现在整条记录在请求结束时一次写出，这些字段来自 BeginLog 时登记的快照，
+// 结构上就不存在"被空壳覆盖"的可能。这条测试守的是那条链路。
 func TestRecordLogPreservesBackupFlag(t *testing.T) {
 	setupBalanceTestDB(t)
 	ctx := context.Background()
 
-	logId, err := SaveChatLog(ctx, models.ChatLog{
+	logId, err := BeginLog(models.ChatLog{
+		ID:           mustLogID(t),
 		Name:         "test-model",
 		ProviderName: "backup-provider",
 		Backup:       true,
-		Status:       consts.StatusRunning,
 	})
 	if err != nil {
-		t.Fatalf("SaveChatLog() error: %v", err)
+		t.Fatalf("BeginLog() error: %v", err)
 	}
 
 	processer := func(_ context.Context, _ io.Reader, _ bool, _ time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
@@ -224,15 +227,25 @@ func TestRecordLogPreservesBackupFlag(t *testing.T) {
 		t.Fatalf("回查日志失败: %v", err)
 	}
 	if !got.Backup {
-		t.Error("RecordLog 之后 Backup 被擦成 false：struct Updates 跳过零值字段的语义已不成立（或已被改成 Save / Select）")
+		t.Error("Backup 丢了：请求开始时的事实必须原样落库")
 	}
 	if got.ProviderName != "backup-provider" {
-		t.Errorf("ProviderName = %q, want backup-provider（零值字段不该覆盖已落库的值）", got.ProviderName)
+		t.Errorf("ProviderName = %q, want backup-provider", got.ProviderName)
 	}
 	if got.Status != consts.StatusSuccess {
 		t.Errorf("Status = %q, want %q", got.Status, consts.StatusSuccess)
 	}
 	if got.Size != 7 {
-		t.Errorf("Size = %d, want 7（非零字段应被正常更新）", got.Size)
+		t.Errorf("Size = %d, want 7", got.Size)
 	}
+}
+
+// mustLogID 取一个预分配 ID 供测试直接 BeginLog 用。
+func mustLogID(t *testing.T) uint {
+	t.Helper()
+	id, err := allocLogID(context.Background())
+	if err != nil {
+		t.Fatalf("allocLogID: %v", err)
+	}
+	return id
 }

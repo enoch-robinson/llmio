@@ -7,7 +7,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -200,5 +202,83 @@ func TestGetProviderModelList(t *testing.T) {
 	want := []string{"claude-3.5", "gpt-4o", "gpt-4o-mini"}
 	if !slices.Equal(env.Data, want) {
 		t.Fatalf("候选应为 %v（去重、排除空值、字母序），实得 %v", want, env.Data)
+	}
+}
+
+// 在途请求还没落库，但必须出现在第一页：它们是最新发生的，也是用户最想看到
+// "正在跑"的那几条。这里钉住：并进来、排在持久化行之前（id 更大）、总数被加进去。
+func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
+	setupLogsHandlerDB(t)
+
+	// 333 一定大于夹具里最大的历史 id(5)，模拟"比所有已落库行都新"。
+	const inflightID = 333
+	if err := service.BeginLogAt(inflightID, models.ChatLog{
+		Name:         "inflight-model",
+		ProviderName: "p-live",
+		Status:       consts.StatusRunning,
+	}); err != nil {
+		t.Fatalf("BeginLogAt: %v", err)
+	}
+	t.Cleanup(func() { service.AbandonLog(inflightID) })
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=10", nil)
+	GetRequestLogs(c)
+
+	var env struct {
+		Code int `json:"code"`
+		Data struct {
+			Data []struct {
+				ID     uint   `json:"ID"`
+				Status string `json:"Status"`
+			} `json:"data"`
+			Total int64 `json:"total"`
+		} `json:"data"`
+	}
+	decodeEnvelope(t, w, &env)
+
+	if len(env.Data.Data) == 0 {
+		t.Fatal("第一页为空，在途请求未被并入")
+	}
+	if env.Data.Data[0].ID != inflightID {
+		t.Fatalf("第一行应是 id 最大的在途请求(%d)，实得 %d", inflightID, env.Data.Data[0].ID)
+	}
+	if env.Data.Data[0].Status != string(consts.StatusRunning) {
+		t.Fatalf("在途行状态 = %q, want running", env.Data.Data[0].Status)
+	}
+	// 5 条历史 + 1 条在途
+	if env.Data.Total != 6 {
+		t.Fatalf("total = %d, want 6（历史 5 + 在途 1）", env.Data.Total)
+	}
+}
+
+// 第二页不受在途合并影响：分页仍以持久化行为准，避免翻页时行在页间漂移。
+func TestGetRequestLogsInflightOnlyOnFirstPage(t *testing.T) {
+	setupLogsHandlerDB(t)
+	if err := service.BeginLogAt(333, models.ChatLog{Name: "inflight-model", Status: consts.StatusRunning}); err != nil {
+		t.Fatalf("BeginLogAt: %v", err)
+	}
+	t.Cleanup(func() { service.AbandonLog(333) })
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=2&page_size=2", nil)
+	GetRequestLogs(c)
+
+	var env struct {
+		Data struct {
+			Data  []struct{ ID uint } `json:"data"`
+			Total int64               `json:"total"`
+		} `json:"data"`
+	}
+	decodeEnvelope(t, w, &env)
+	for _, row := range env.Data.Data {
+		if row.ID == 333 {
+			t.Fatal("在途请求不该出现在第二页")
+		}
+	}
+	if env.Data.Total != 5 {
+		t.Fatalf("第二页 total = %d, want 5（不含在途）", env.Data.Total)
 	}
 }
