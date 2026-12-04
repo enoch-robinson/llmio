@@ -3,6 +3,8 @@
 llmio.db
 llmio
 llmio.exe
+# go test -c 产出的测试二进制，误提交过一次 36 MB
+*.test
 api.md
 todo.md
 db
