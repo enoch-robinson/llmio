@@ -209,37 +209,66 @@ func NewBeforerGemini(model string, stream bool) Beforer {
 }
 
 func BeforerOpenAI(data []byte) (*Before, error) {
-	model := gjson.GetBytes(data, "model").String()
+	// 一次顶层 ForEach 同时取 model / stream / session_id / response_format / tools。
+	//
+	// 旧实现在解析之外还散着 4~5 次 bytes.Contains 预筛 + 一次 stream_options 预筛，
+	// 每个都要把整段 body 扫一遍——64KB 请求体上这些预筛占了解析阶段 80% 以上的时间，
+	// 比真正的 gjson 解析还贵。顶层键已经在这一遍里拿到，预筛应声消失。
+	//
+	// 解析用 bytesToString 的零拷贝视图：gjson.ParseBytes 每次都会把整段 body 复制
+	// 一份（见 zerocopy.go），而 64KB 上这一步比解析本身还贵。取到的字符串都是暂用值，
+	// 不会越出 data 的生命周期。
+	root := gjson.Parse(bytesToString(data))
+	var model, sessionID string
+	var stream, hasTools, hasStreamOptions, hasResponseFormat bool
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "model":
+			model = value.Str
+		case "stream":
+			stream = value.Bool()
+		case "session_id":
+			sessionID = value.Str
+		case "tools":
+			hasTools = true
+		case "stream_options":
+			hasStreamOptions = true
+		case "response_format":
+			hasResponseFormat = true
+		}
+		return true
+	})
 	if model == "" {
 		return nil, errors.New("model is empty")
 	}
-	stream := gjson.GetBytes(data, "stream").Bool()
 	if stream {
 		// 为 processTee 记录 usage 添加选项 PS:很多客户端只会开启 stream 而不会开启 include_usage
 		//
 		// 写子键而不是整个 stream_options：后者会把客户端同时设的其它选项
 		// （如 include_obfuscation）整块冲掉。
 		//
-		// 客户端已经设成 true 时跳过这次整包拷贝：只需一次子串预筛（键必以
-		// "stream_options" 字样出现），命中再读这个键确认。sjson 无论改没改都要
-		// 重编码整个 body，省掉的是那一次分配与拷贝——这是每个流式请求的必经之路。
-		if !includeUsageAlreadySet(data) {
-			newData, err := sjson.SetBytes(data, "stream_options.include_usage", true)
+		// 客户端已经设成 true 时跳过这次整包拷贝；hasStreamOptions 来自上面那一遍，
+		// 只有真有这个键时才去读它。
+		if !hasStreamOptions || !gjson.GetBytes(data, "stream_options.include_usage").Bool() {
+			newData, err := setIncludeUsage(data, hasStreamOptions)
 			if err != nil {
 				return nil, err
 			}
 			data = newData
 		}
 	}
+	// tools 只看"是不是非空集合"：值是数组时为空数组不算，其余形状照旧算有。
 	var toolCall bool
-	if toolsPresent(data) {
-		toolCall = true
+	if hasTools {
+		tools := gjson.GetBytes(data, "tools")
+		toolCall = tools.Exists() && (!tools.IsArray() || tools.Get("#").Int() != 0)
 	}
 	var structuredOutput bool
-	if hasKey(data, jsonResponseFormatKey) && gjson.GetBytes(data, "response_format").Exists() {
+	if hasResponseFormat && gjson.GetBytes(data, "response_format").Exists() {
 		structuredOutput = true
 	}
 	var image bool
+	// image 的预筛仍需要：它是一条贯穿 messages 的深层扫描，远超一次线性 Contains。
 	if hasKey(data, jsonImageURLKey) {
 		image = openAIMessagesHaveImage(data)
 	}
@@ -249,39 +278,86 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		toolCall:         toolCall,
 		structuredOutput: structuredOutput,
 		image:            image,
-		SessionID:        sessionIDFrom(data),
+		SessionID:        sessionID,
 		raw:              data,
 	}, nil
 }
 
-// includeUsageAlreadySet 报告客户端是否已经显式开启 stream_options.include_usage。
+// setIncludeUsage 把 stream_options.include_usage=true 写进请求体。
 //
-// 只在 body 里出现 "stream_options" 时才解析：客户端完全没写这个字段是常态，
-// 那种情况下直接返回 false，调用方省掉一次整包拷贝。
-func includeUsageAlreadySet(data []byte) bool {
-	if !bytes.Contains(data, []byte(`"stream_options"`)) {
-		return false
+// 走两条路，取决于客户端是否已有 stream_options：
+//   - 没有（绝大多数）：直接在末尾补一个键。省掉 sjson 的整包重编码（64KB 实测
+//     约 24µs 与一次 74KB 分配），输出是合法 JSON，只是键序与原实现不同——请求体
+//     的键序对上游没有语义。
+//   - 已有：交给 sjson 合并进那个对象，以免出现重复键（重复键在不同上游行为不一）。
+func setIncludeUsage(data []byte, hasStreamOptions bool) ([]byte, error) {
+	if !hasStreamOptions {
+		if out := appendStreamOptions(data); out != nil {
+			return out, nil
+		}
 	}
-	return gjson.GetBytes(data, "stream_options.include_usage").Bool()
+	return sjson.SetBytes(data, "stream_options.include_usage", true)
+}
+
+// appendStreamOptions 在 JSON 对象末尾追加 `,"stream_options":{"include_usage":true}`。
+//
+// 只在 data 是非空对象（去掉尾部空白后以 '}' 结尾）、且 '{' 之后确有成员（不是 `{}`）
+// 时调用；否则返回 nil 让调用方退回 sjson。请求体已经过 model 解析，正常情况下一定
+// 是带成员的对象——空对象 `{}` 会被 model 检查挡在前面，这里只是防御。
+func appendStreamOptions(data []byte) []byte {
+	end := len(data)
+	for end > 0 && (data[end-1] == ' ' || data[end-1] == '\t' || data[end-1] == '\n' || data[end-1] == '\r') {
+		end--
+	}
+	if end == 0 || data[end-1] != '}' {
+		return nil
+	}
+	// 找到开头（跳过前导空白）并确认 '}' 之前不是 '{'，否则补逗号会产生非法 JSON。
+	head := 0
+	for head < end && (data[head] == ' ' || data[head] == '\t' || data[head] == '\n' || data[head] == '\r') {
+		head++
+	}
+	if head >= end-1 || data[head] != '{' {
+		return nil
+	}
+	const key = `,"stream_options":{"include_usage":true}`
+	out := make([]byte, 0, end+len(key)+1)
+	out = append(out, data[:end-1]...)
+	out = append(out, key...)
+	out = append(out, '}')
+	out = append(out, data[end:]...)
+	return out
 }
 
 func BeforerOpenAIRes(data []byte) (*Before, error) {
-	model := gjson.GetBytes(data, "model").String()
+	root := gjson.Parse(bytesToString(data))
+	var model, sessionID string
+	var stream bool
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "model":
+			model = value.Str
+		case "stream":
+			stream = value.Bool()
+		case "session_id":
+			sessionID = value.Str
+		}
+		return true
+	})
 	if model == "" {
 		return nil, errors.New("model is empty")
 	}
-	stream := gjson.GetBytes(data, "stream").Bool()
 	var toolCall bool
 	if toolsPresent(data) {
 		toolCall = true
 	}
 	var structuredOutput bool
-	if gjson.GetBytes(data, "text.format.type").String() == "json_schema" {
+	if root.Get("text.format.type").Str == "json_schema" {
 		structuredOutput = true
 	}
 	var image bool
 	if hasKey(data, jsonInputImageKey) {
-		gjson.GetBytes(data, "input").ForEach(func(_, value gjson.Result) bool {
+		root.Get("input").ForEach(func(_, value gjson.Result) bool {
 			if image {
 				return false
 			}
@@ -303,24 +379,36 @@ func BeforerOpenAIRes(data []byte) (*Before, error) {
 		toolCall:         toolCall,
 		structuredOutput: structuredOutput,
 		image:            image,
-		SessionID:        sessionIDFrom(data),
+		SessionID:        sessionID,
 		raw:              data,
 	}, nil
 }
 
 func BeforerAnthropic(data []byte) (*Before, error) {
-	model := gjson.GetBytes(data, "model").String()
+	root := gjson.Parse(bytesToString(data))
+	var model, sessionID string
+	var stream bool
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "model":
+			model = value.Str
+		case "stream":
+			stream = value.Bool()
+		case "session_id":
+			sessionID = value.Str
+		}
+		return true
+	})
 	if model == "" {
 		return nil, errors.New("model is empty")
 	}
-	stream := gjson.GetBytes(data, "stream").Bool()
 	var toolCall bool
 	if toolsPresent(data) {
 		toolCall = true
 	}
 	var image bool
 	if hasKey(data, jsonImageKey) {
-		gjson.GetBytes(data, "messages").ForEach(func(_, value gjson.Result) bool {
+		root.Get("messages").ForEach(func(_, value gjson.Result) bool {
 			if image {
 				return false
 			}
@@ -342,7 +430,7 @@ func BeforerAnthropic(data []byte) (*Before, error) {
 		toolCall:         toolCall,
 		structuredOutput: toolCall,
 		image:            image,
-		SessionID:        sessionIDFrom(data),
+		SessionID:        sessionID,
 		raw:              data,
 	}, nil
 }

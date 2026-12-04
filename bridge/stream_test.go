@@ -47,11 +47,11 @@ func payloads(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
 	for _, ev := range events(t, raw) {
-		if string(ev.data) == "[DONE]" {
+		if ev.data == "[DONE]" {
 			continue
 		}
 		var payload map[string]any
-		if err := json.Unmarshal(ev.data, &payload); err != nil {
+		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
 			t.Fatalf("输出不是合法 JSON: %v\n%s", err, ev.data)
 		}
 		payload["__event"] = ev.name
@@ -222,7 +222,7 @@ func TestOpenAIToAnthropicStreamToolCalls(t *testing.T) {
 	var sb strings.Builder
 	for _, ev := range events(t, out) {
 		var payload map[string]any
-		if json.Unmarshal(ev.data, &payload) != nil {
+		if json.Unmarshal([]byte(ev.data), &payload) != nil {
 			continue
 		}
 		if payload["type"] != "content_block_delta" {
@@ -430,7 +430,7 @@ func toolUseBlocks(t *testing.T, raw string) []map[string]any {
 	var out []map[string]any
 	for _, ev := range events(t, raw) {
 		var payload map[string]any
-		if err := json.Unmarshal(ev.data, &payload); err != nil {
+		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
 			continue
 		}
 		if payload["type"] != "content_block_start" {

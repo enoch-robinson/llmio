@@ -115,3 +115,37 @@ func BenchmarkProcesserOpenAI(b *testing.B) {
 		}
 	})
 }
+
+// benchChatBody 造一个多轮对话请求体：messages 里很多条，但会话指纹只需要第一条 user。
+func benchChatBody(nMessages int) []byte {
+	var b strings.Builder
+	b.Grow(nMessages * 500)
+	b.WriteString(`{"model":"gpt-4o","stream":true,"messages":[`)
+	for i := 0; i < nMessages; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		b.WriteString(`{"role":"` + role + `","content":"`)
+		b.WriteString(strings.Repeat("the quick brown fox jumps over the lazy dog. ", 10))
+		b.WriteString(`"}`)
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
+}
+
+// BenchmarkConversationRoot 客户端没带会话线索时的"对话根哈希"提取。
+// 输入是 400 轮、约 180KB 的 messages；只需要第一段 user 文本。
+func BenchmarkConversationRoot(b *testing.B) {
+	raw := benchChatBody(400)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if conversationRoot(raw) == "" {
+			b.Fatal("应当能提取出对话根")
+		}
+	}
+}
