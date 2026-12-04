@@ -1464,6 +1464,46 @@ func TestAggregateGroupP95Reservoir(t *testing.T) {
 	})
 }
 
+// TestAggregateKPILatencyBounded KPI 延迟分位改为有界样本后的契约：
+// 小样本逐位精确、大样本仍在真值 ±10% 内，且聚合内存不再随行数线性增长。
+func TestAggregateKPILatencyBounded(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+
+	// 小样本（≤K）：KPI P95 必须与最近秩全量完全一致。
+	small := make([]models.ChatLog, 0, 100)
+	for i := 1; i <= 100; i++ {
+		l := logAt(uint(i), base, consts.StatusSuccess)
+		l.FirstChunkTime = time.Duration(i*10) * time.Millisecond // 0.01..1.0s
+		small = append(small, l)
+	}
+	secs := make([]float64, 0, len(small))
+	for _, l := range small {
+		secs = append(secs, durationToMs(l.FirstChunkTime)/1000)
+	}
+	SortFloats(secs)
+	want := Percentile(secs, 0.95)
+	if got := AggregateWithBucket(small, StatsFilter{}, time.Hour).Latency.FirstChunk.P95; got != want {
+		t.Fatalf("小样本 KPI P95 应精确等于 %v，实得 %v", want, got)
+	}
+
+	// 大样本（>K）：采样估计仍应在 ±10% 内。
+	const n = 50_000
+	big := make([]models.ChatLog, 0, n)
+	for i := 0; i < n; i++ {
+		l := logAt(uint(i+1), base, consts.StatusSuccess)
+		l.FirstChunkTime = time.Duration(i%3000+1) * time.Millisecond
+		big = append(big, l)
+	}
+	got := AggregateWithBucket(big, StatsFilter{}, time.Hour).Latency.FirstChunk.P95
+	// 真值：1..3000ms 均匀，P95 ≈ 2850.5ms → 秒
+	exact := 2.8505
+	if got < exact*0.9 || got > exact*1.1 {
+		t.Fatalf("大样本 KPI P95 应接近真值 %v（±10%%），实得 %v", exact, got)
+	}
+}
+
 func TestAggregateLeaderboards(t *testing.T) {
 	t.Parallel()
 

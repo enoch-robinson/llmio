@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
-	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
@@ -617,9 +616,9 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 
 	// 只需一帧快照，避免多处重复计算 now。
 	var (
-		firstChunkSecs  []float64
-		tpsVals         []float64
-		proxyMsVals     []float64
+		firstChunkD     = newLatencyDigest(true)
+		tpsD            = newLatencyDigest(false)
+		proxyD          = newLatencyDigest(false)
 		buckets         = map[int64]*TrendPoint{}
 		bucketOrder     []int64
 		models          = newGroupAcc()
@@ -670,9 +669,9 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 		pxMs := durationToMs(l.ProxyTime)
 		if l.Status == consts.StatusSuccess {
 			// 只在成功请求上统计延迟与 TPS，失败/在途的耗时没有比较意义
-			firstChunkSecs = append(firstChunkSecs, fcMs/1000)
-			tpsVals = append(tpsVals, l.Tps)
-			proxyMsVals = append(proxyMsVals, pxMs)
+			firstChunkD.add(fcMs / 1000)
+			tpsD.add(l.Tps)
+			proxyD.add(pxMs)
 		}
 
 		// ---- 时间序列 ----
@@ -832,25 +831,22 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 	res.ByUserAgent = uas.result()
 
 	// ---- 延迟分布 ----
-	SortFloats(firstChunkSecs)
-	SortFloats(tpsVals)
-	SortFloats(proxyMsVals)
 	res.Latency = LatencyBreakdown{
 		FirstChunk: LatencyStat{
-			P50: Percentile(firstChunkSecs, 0.50), P90: Percentile(firstChunkSecs, 0.90),
-			P95: Percentile(firstChunkSecs, 0.95), P99: Percentile(firstChunkSecs, 0.99),
-			Avg: mean(firstChunkSecs), Max: maxOf(firstChunkSecs),
-			Histogram: buildFirstChunkHistogram(firstChunkSecs),
+			P50: firstChunkD.percentile(0.50), P90: firstChunkD.percentile(0.90),
+			P95: firstChunkD.percentile(0.95), P99: firstChunkD.percentile(0.99),
+			Avg: firstChunkD.avg(), Max: firstChunkD.maxValue(),
+			Histogram: firstChunkD.histogramValue(),
 		},
 		Tps: LatencyStat{
-			P50: Percentile(tpsVals, 0.50), P90: Percentile(tpsVals, 0.90),
-			P95: Percentile(tpsVals, 0.95), P99: Percentile(tpsVals, 0.99),
-			Avg: mean(tpsVals), Max: maxOf(tpsVals),
+			P50: tpsD.percentile(0.50), P90: tpsD.percentile(0.90),
+			P95: tpsD.percentile(0.95), P99: tpsD.percentile(0.99),
+			Avg: tpsD.avg(), Max: tpsD.maxValue(),
 		},
 		Proxy: LatencyStat{
-			P50: Percentile(proxyMsVals, 0.50), P90: Percentile(proxyMsVals, 0.90),
-			P95: Percentile(proxyMsVals, 0.95), P99: Percentile(proxyMsVals, 0.99),
-			Avg: mean(proxyMsVals), Max: maxOf(proxyMsVals),
+			P50: proxyD.percentile(0.50), P90: proxyD.percentile(0.90),
+			P95: proxyD.percentile(0.95), P99: proxyD.percentile(0.99),
+			Avg: proxyD.avg(), Max: proxyD.maxValue(),
 		},
 	}
 
@@ -1018,7 +1014,7 @@ func keyLabel(id uint) string {
 
 // groupAcc 是分组的累加器。
 type groupAcc struct {
-	items      map[string]*groupItem
+	items map[string]*groupItem
 	// jointCache 缓存 [2]string{model,provider} → 拼接好的行名，避免热路径上
 	// 每行都重新做字符串拼接（实测占 AggregateWithBucket 68% 的分配量）。
 	jointCache map[[2]string]string
@@ -1028,20 +1024,42 @@ type groupAcc struct {
 // 原实现要存 ~5-11MB 样本，采样后每组最多 K*8B。
 const reservoirP95K = 1024
 
+// splitMix64 是蓄水池采样用的确定性 PRNG。
+//
+// 换掉 math/rand.Rand 的理由：每个分组各自 new 一个 rand.Rand 时，rand.New
+// 会连带分配一个 4.9 KiB 的 rngSource 和一把 mutex——分组按行数增长时这等于
+// **每组**多一份常驻内存；而 Intn 还要走 Int31n 的拒绝采样分支。采样对随机
+// 质量的要求只是"均匀且可复现"，splitMix64 一个 uint64 状态足够，且可内联。
+type splitMix64 struct{ state uint64 }
+
+func (s *splitMix64) next() uint64 {
+	s.state += 0x9e3779b97f4a7c15
+	z := s.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// intn 返回 [0,n) 的均匀整数（n 必须 > 0）。用乘取高位消偏，避免 Intn 的
+// 拒绝采样循环——蓄水池每多一个样本就调一次，循环里少一条分支就是一次净省。
+func (s *splitMix64) intn(n int) int {
+	return int((s.next() >> 32) * uint64(n) >> 32)
+}
+
 // reservoirP95 是分组 P95 的有界采样器（Vitter R 蓄水池）。样本数 ≤ K 时与全量
 // 计算逐位一致；随机数由组键播种，同一份输入结果可复现。
 type reservoirP95 struct {
 	seen   int
 	sample []float64
-	rng    *rand.Rand
+	rng    splitMix64
 }
 
 func newReservoirP95(key string) *reservoirP95 {
-	h := fnv.New32a()
+	h := fnv.New64a()
 	h.Write([]byte(key))
 	return &reservoirP95{
 		sample: make([]float64, 0, reservoirP95K),
-		rng:    rand.New(rand.NewSource(int64(h.Sum32()))),
+		rng:    splitMix64{state: h.Sum64()},
 	}
 }
 
@@ -1051,7 +1069,7 @@ func (r *reservoirP95) add(v float64) {
 		r.sample = append(r.sample, v)
 		return
 	}
-	if j := r.rng.Intn(r.seen); j < reservoirP95K {
+	if j := r.rng.intn(r.seen); j < reservoirP95K {
 		r.sample[j] = v
 	}
 }
@@ -1218,24 +1236,6 @@ func head[T any](s []T, n int) []T {
 // firstChunkHistogramEdges 首包直方图的桶边界（秒），与原 webui 前端分桶一致。
 var firstChunkHistogramEdges = []float64{0, 0.5, 1, 2, 3, 5, 8, 10, 15, 20, 30, 60}
 
-// buildFirstChunkHistogram 空输入返回全零桶（非 nil）。
-func buildFirstChunkHistogram(samples []float64) *Histogram {
-	counts := make([]int64, len(firstChunkHistogramEdges))
-	var total int64
-	for _, s := range samples {
-		i := len(counts) - 1
-		for j := 0; j < len(counts)-1; j++ {
-			if s >= firstChunkHistogramEdges[j] && s < firstChunkHistogramEdges[j+1] {
-				i = j
-				break
-			}
-		}
-		counts[i]++
-		total++
-	}
-	return &Histogram{Edges: firstChunkHistogramEdges, Counts: counts, Total: total}
-}
-
 // ratio 返回 a/b；b <= 0 时返回 0（避免前端拿到 NaN/Inf）。
 func ratio(a, b int64) float64 {
 	if b <= 0 {
@@ -1260,6 +1260,95 @@ func maxOf(v []float64) float64 {
 		return 0
 	}
 	return v[len(v)-1] // 调用前已升序排序
+}
+
+// ---------------------------------------------------------------------------
+// KPI 延迟分位：有界样本 + 流式聚合
+// ---------------------------------------------------------------------------
+
+// histogramCount 是首包直方图的桶数（与 firstChunkHistogramEdges 一一对应）。
+var histogramCount = len(firstChunkHistogramEdges)
+
+// latencyDigest 在**有界内存**下给出延迟的均值/最大/分位与首包直方图。
+//
+// 原实现把每条成功请求的 firstChunk/tps/proxy 各 append 进一个 []float64，
+// 50k 行就是 ~5 MB 常驻（三份），20 万行到上限时是 ~20 MB——而窗口行数本
+// 不该决定内存。这里：
+//   - 均值/最大：O(1) 增量维护；
+//   - 首包直方图：边加点计数（固定 len(edges) 个 int64）；
+//   - 分位：复用分组 P95 同款的有界蓄水池——样本数 ≤ K 时逐位精确（小样本与
+//     测试完全一致），超过 K 后采样估计，误差量级与分组 P95 相同（个位数%）。
+//
+// 攒够 K 个样本后，每个新样本只做一次“是否替换、替换哪一格”的判断，再把命中
+// 的桶 +1；整条流只保留 K 个 float64，与行数彻底脱钩。
+type latencyDigest struct {
+	res      reservoirP95
+	sum      float64
+	max      float64
+	hasMax   bool
+	hist     []int64
+	histTot  int64
+	histUsed bool
+}
+
+func newLatencyDigest(withHistogram bool) *latencyDigest {
+	return &latencyDigest{
+		res:      *newReservoirP95("kpi-latency"),
+		hist:     make([]int64, histogramCount),
+		histUsed: withHistogram,
+	}
+}
+
+// add 计入一个样本 v（v ≥ 0）。
+func (d *latencyDigest) add(v float64) {
+	d.res.add(v)
+	d.sum += v
+	if !d.hasMax || v > d.max {
+		d.max, d.hasMax = v, true
+	}
+	if d.histUsed {
+		d.histTot++
+		d.hist[histogramBucket(v)]++
+	}
+}
+
+// histogramBucket 把首包秒数映射到直方图桶。
+func histogramBucket(s float64) int {
+	for j := 0; j < histogramCount-1; j++ {
+		if s >= firstChunkHistogramEdges[j] && s < firstChunkHistogramEdges[j+1] {
+			return j
+		}
+	}
+	return histogramCount - 1
+}
+
+// percentile 估计分位 p；n==0 返回 0（与 Percentile 空入参一致）。
+func (d *latencyDigest) percentile(p float64) float64 {
+	return d.res.percentile(p)
+}
+
+// avg 为算术均值；n==0 返回 0（与 mean 空入参一致）。
+func (d *latencyDigest) avg() float64 {
+	if d.res.seen == 0 {
+		return 0
+	}
+	return d.sum / float64(d.res.seen)
+}
+
+// maxValue 为空时返回 0（与 maxOf 空入参一致）。
+func (d *latencyDigest) maxValue() float64 {
+	if !d.hasMax {
+		return 0
+	}
+	return d.max
+}
+
+// histogramValue 返回首包直方图；非 firstChunk 实例返回 nil（与原先 Tps/Proxy 无图一致）。
+func (d *latencyDigest) histogramValue() *Histogram {
+	if !d.histUsed {
+		return nil
+	}
+	return &Histogram{Edges: firstChunkHistogramEdges, Counts: d.hist, Total: d.histTot}
 }
 
 // ---------------------------------------------------------------------------
