@@ -432,7 +432,7 @@ func TestBreakerConcurrentMixedAccess(t *testing.T) {
 							breaker.Reduce(k)
 						default:
 							breaker.Success(k)
-					}
+						}
 					}
 				}
 			}(key, i)
