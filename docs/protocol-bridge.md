@@ -193,11 +193,13 @@ OpenAI → Anthropic：
 - 文本增量：若当前没有打开的文本块，先发 `content_block_start(index=0)`；再发
   `text_delta`
 - `delta.tool_calls[]`：每个 `index` 是一条**独立通道**（并发调用时会在多个 index 之间
-  交错出现，不能假设顺序）。**参数片段攒在各通道的缓冲里，直到收尾才一次性变成
-  `tool_use` 块 + `input_json_delta`**。Anthropic 的内容块一旦 `content_block_stop`
-  就不能重开，边收边发的话交错的那两路参数会被搅进同一个块，客户端拼出来的 JSON 直接
-  是坏的。代价是工具调用不是实时可见——客户端本来也要等 `finish_reason` 才去执行工具，
-  这点延迟不损失什么
+  交错出现，不能假设顺序）。**参数片段边收边发 `input_json_delta`**，工具块在头片
+  （带 `id`/`name`）到达时打开。换块只在当前工具块的参数已经成一个完整 JSON 值时
+  发生——Anthropic 的内容块一旦 `content_block_stop` 就不能重开，当前这路参数还没成完
+  就换块，它后半截片段会没地方放。所以交错到达时，后来的一路攒在各通道的缓冲里，
+  等当前这路成完（或收尾）再整块发出；上游按顺序发（OpenAI 官方如此）时逐片转发，
+  客户端实时看到参数流。判据"参数恒为一个 JSON 对象"由 `json.Valid` 把关：空参数
+  算没成完（它可能只是还没到），真的没参数时关块前补一个 `{}`
 - **`[DONE]` 前没有 `finish_reason`**（工具调用流里常见）→ 按"有没有见过 tool_call"
   推断 `tool_use` / `end_turn`，**不能什么都不发**：不发 `message_delta` 客户端会一直等
 - **收尾不在看见 `finish_reason` 的那一刻发生，而是等到 `[DONE]` 或上游断开**。开了

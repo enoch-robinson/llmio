@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -914,3 +915,146 @@ func BenchmarkOpenAIToAnthropicStream(b *testing.B) {
 		s.Close()
 	}
 }
+
+// ---------------------------------------------------------------------------
+// OpenAI → Anthropic：工具参数边收边发
+// ---------------------------------------------------------------------------
+
+// inputJSONDeltas 取出输出里所有 input_json_delta 的 partial_json，按出现顺序拼起来。
+func inputJSONDeltas(t *testing.T, raw string) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, ev := range events(t, raw) {
+		var payload struct {
+			Index int `json:"index"`
+			Delta struct {
+				Type        string `json:"type"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		if json.Unmarshal([]byte(ev.data), &payload) != nil || payload.Delta.Type != "input_json_delta" {
+			continue
+		}
+		sb.WriteString(payload.Delta.PartialJSON)
+	}
+	return sb.String()
+}
+
+// 顺序到达的参数片段必须在 [DONE] 之前就逐片发出：Claude Code 写大文件时参数流
+// 能持续几十秒，攒到收尾再发客户端看到的就是一条卡住的流。
+func TestOpenAIToAnthropicStreamToolArgsStreamedBeforeDone(t *testing.T) {
+	s := NewOpenAIToAnthropicStream()
+	var seen strings.Builder
+	frag := func(body string) {
+		got, err := s.Write([]byte(openAIChunk(t, body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen.Write(got)
+	}
+	frag(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":""}}]},"finish_reason":null}]}`)
+	for i := 0; i < 20; i++ {
+		frag(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"line` + smallItoa(i) + `\n"}}]},"finish_reason":null}]}`)
+	}
+	// 还没收尾，20 片参数应当都已经到了客户端
+	if got := inputJSONDeltas(t, seen.String()); got == "" {
+		t.Fatalf("收尾前一片参数都没发: %s", seen.String())
+	}
+	if !strings.Contains(seen.String(), `"line19\n"`) {
+		t.Fatalf("第 20 片参数应已发出（未收尾）: %q", inputJSONDeltas(t, seen.String()))
+	}
+	tailBytes, _ := s.Close()
+	tail := string(tailBytes)
+	if !strings.Contains(tail, `"stop_reason":"tool_use"`) || !strings.Contains(tail, `"type":"message_stop"`) {
+		t.Fatalf("收尾事件没发全: %s", tail)
+	}
+}
+
+// 交错到达：第一路参数没成完时第二路插进来，第二路攒着；第一路成完后第二路再开块。
+// 两路参数各归各，块只开关一次。
+func TestOpenAIToAnthropicStreamInterleavedToolArgsKeepChannels(t *testing.T) {
+	s := NewOpenAIToAnthropicStream()
+	out := feed(t, s,
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"x\":"}}]},"finish_reason":null}]}`),
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"y\":1}"}}]},"finish_reason":null}]}`),
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}`),
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":""}}]},"finish_reason":null}]}`),
+		openAIChunk(t, "[DONE]"),
+	)
+	var perBlock = map[int]string{}
+	for _, ev := range events(t, out) {
+		var payload struct {
+			Index int `json:"index"`
+			Delta struct {
+				Type        string `json:"type"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		if json.Unmarshal([]byte(ev.data), &payload) != nil || payload.Delta.Type != "input_json_delta" {
+			continue
+		}
+		perBlock[payload.Index] += payload.Delta.PartialJSON
+	}
+	if len(perBlock) != 2 || perBlock[0] != `{"x":1}` || perBlock[1] != `{"y":1}` {
+		t.Fatalf("两路参数应各自完整: %v", perBlock)
+	}
+	calls := toolUseBlocks(t, out)
+	if len(calls) != 2 || calls[0]["name"] != "a" || calls[1]["name"] != "b" {
+		t.Fatalf("工具块顺序或名字不对: %v", calls)
+	}
+	names := eventNames(t, out)
+	if strings.Count(strings.Join(names, ","), "content_block_stop") != 2 {
+		t.Fatalf("每个工具块只应关一次: %v", names)
+	}
+}
+
+// 工具参数没成完时来了正文：正文不能插队（块关了不能重开），攒到工具块关掉后
+// 作为独立文本块发出，顺序不乱。
+func TestOpenAIToAnthropicStreamTextDuringToolCallIsDeferred(t *testing.T) {
+	s := NewOpenAIToAnthropicStream()
+	out := feed(t, s,
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"p\":1}"}}]},"finish_reason":null}]}`),
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"content":"结果如下"},"finish_reason":null}]}`),
+		openAIChunk(t, "[DONE]"),
+	)
+	var text strings.Builder
+	for _, p := range payloads(t, out) {
+		if p["type"] == "content_block_delta" {
+			d, _ := p["delta"].(map[string]any)
+			if d["type"] == "text_delta" {
+				text.WriteString(d["text"].(string))
+			}
+		}
+	}
+	if text.String() != "结果如下" {
+		t.Fatalf("正文丢了或重复: %q", text.String())
+	}
+	names := eventNames(t, out)
+	want := []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("工具块先关、文本块再开:\n%v", names)
+	}
+}
+
+// 头片不带参数的工具后面紧跟另一个工具：第一路算没成完，第二路攒着；收尾时第一路
+// 补 {}、第二路整块发出。
+func TestOpenAIToAnthropicStreamEmptyArgsThenAnotherTool(t *testing.T) {
+	s := NewOpenAIToAnthropicStream()
+	out := feed(t, s,
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":""}}]},"finish_reason":null}]}`),
+		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"q\":2}"}}]},"finish_reason":null}]}`),
+		openAIChunk(t, "[DONE]"),
+	)
+	if !strings.Contains(out, `"partial_json":"{}"`) {
+		t.Fatalf("第一路空参数应补 {}: %s", out)
+	}
+	if !strings.Contains(out, `"partial_json":"{\"q\":2}"`) {
+		t.Fatalf("第二路攒下的参数应整块发出: %s", out)
+	}
+	calls := toolUseBlocks(t, out)
+	if len(calls) != 2 || calls[0]["name"] != "a" || calls[1]["name"] != "b" {
+		t.Fatalf("两路工具都应发出: %v", calls)
+	}
+}
+
+func smallItoa(i int) string { return strconv.Itoa(i) }

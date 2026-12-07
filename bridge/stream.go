@@ -19,8 +19,9 @@ import (
 // 两处最容易写错的地方，都在下面用注释标了：
 //   - 收尾事件**必须发**：上游在 `[DONE]` 前不给 finish_reason 是常事（纯工具调用流），
 //     少了 message_delta 客户端会一直等下去
-//   - 工具调用的参数片段要攒起来最后发：OpenAI 允许多个 tool_call 的片段交错（各自一条
-//     通道），而 Anthropic 的内容块一旦 stop 就不能重开，逐块转发会把参数搅在一起
+//   - 工具调用的参数片段要边收边发，但只在当前块能让位时才换块：OpenAI 允许 tool_call
+//     的片段交错（各自一条通道），而 Anthropic 的内容块一旦 stop 就不能重开，当前这路
+//     参数还没成完就换块会把它的后半截扔掉。上游按顺序发（常态）时逐片转发
 //
 // ---------------------------------------------------------------------------
 // 为什么这里不是"解析成 struct 再 json.Marshal"
@@ -286,9 +287,14 @@ type OpenAIToAnthropicStream struct {
 	notes []Note
 	buf   []byte
 
-	started    bool
-	textOpen   bool
-	blockIndex int
+	started bool
+	// 当前打开的内容块。Anthropic 的块按下标顺序开闭、关了不能重开，所以同一时刻
+	// 只有一个在开：blockKind 说它是文本块还是工具块，toolOpen 是工具块的通道号。
+	blockKind  int
+	blockIndex int // 最近一次开出的块下标，-1 起步
+	toolOpen   int
+	// pendingText 工具块参数还没成完时到达的正文：块关了才能轮到文本块，先攒着
+	pendingText []string
 
 	// tailDone 收尾事件（message_delta / message_stop）是否已经发过，只发一次。
 	tailDone bool
@@ -307,22 +313,40 @@ type OpenAIToAnthropicStream struct {
 	order []int
 }
 
+const (
+	openBlockNone = iota
+	openBlockText
+	openBlockTool
+)
+
 // bufferedToolCall 一路工具调用的参数攒在这里。
 //
-// 攒而不是边收边发，是因为 OpenAI 允许多路工具调用的参数片段交错到达，而 Anthropic 的
-// 内容块一旦关闭就不能重开：交错时只有两条路，要么把 A 的参数发进 B 的块里（客户端拼
-// 出来的 JSON 直接是坏的），要么在这里等它攒齐。工具参数通常只有几十个字节，客户端本来
-// 也要等 finish_reason 才会去执行工具，所以等这一会儿不损失什么。
+// 参数片段**边收边发**（input_json_delta），攒只发生在交错到达时，见 switchTool。
+// 攒而不发是旧实现：Claude Code 写大文件时参数流能持续几十秒，客户端看到的是
+// 一条卡住的流，然后一次性蹦出全部参数。
 type bufferedToolCall struct {
 	id   string
 	name string
+	// args 累计参数；sent 是其中已经以 input_json_delta 发出的字节数
 	args []byte
+	sent int
+	// block 开块时分配的内容块下标；opened / closed 记录块的状态
+	block  int
+	opened bool
+	closed bool
 }
+
+// complete 判定这一路的参数是否已经成一个完整的 JSON 值。
+//
+// OpenAI 不给"这一路发完了"的标记，但工具参数恒为一个 JSON 对象：凑成合法 JSON
+// 即视为发完。空参数也算没成完——交错到达时先到的那一路可能只有头片（id/name、
+// arguments 为空），此时不能断定它没参数；它真的没参数时收尾会补 {}。
+func (c *bufferedToolCall) complete() bool { return len(c.args) > 0 && json.Valid(c.args) }
 
 // NewOpenAIToAnthropicStream 起一条 OpenAI → Anthropic 的流。
 // 可选地传入一个初始 model 名（用于预填充，会被流中的 chunk.Model 覆盖）。
 func NewOpenAIToAnthropicStream(model ...string) *OpenAIToAnthropicStream {
-	s := &OpenAIToAnthropicStream{tools: map[int]*bufferedToolCall{}}
+	s := &OpenAIToAnthropicStream{tools: map[int]*bufferedToolCall{}, blockIndex: -1, toolOpen: -1}
 	if len(model) > 0 {
 		s.model = model[0]
 	}
@@ -437,7 +461,7 @@ func (s *OpenAIToAnthropicStream) handleChunk(data string) bool {
 		}
 		if hasToolCalls {
 			toolCalls.ForEach(func(_, call gjson.Result) bool {
-				s.bufferToolCall(call)
+				s.feedToolCall(call)
 				return true
 			})
 		}
@@ -456,14 +480,17 @@ func (s *OpenAIToAnthropicStream) handleChunk(data string) bool {
 // 对齐旧输出（见 zz_golden 快照），代价只是 23ns 对 11ns，相对 gjson 解析的
 // ~300ns 可以忽略。
 func (s *OpenAIToAnthropicStream) writeTextDelta(text string) {
-	s.openText()
-	s.buf = append(s.buf, evtContentBlockDelta...)
-	s.buf = append(s.buf, `{"delta":{"text":`...)
-	s.buf = appendJSONString(s.buf, text)
-	s.buf = append(s.buf, `,"type":"text_delta"},"index":`...)
-	s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-	s.buf = append(s.buf, `,"type":"content_block_delta"}`...)
-	s.buf = append(s.buf, sseDoubleNewline...)
+	if s.blockKind != openBlockText {
+		if s.blockKind == openBlockTool && !s.tools[s.toolOpen].complete() {
+			// 工具参数还没成完，文本块不能插队（Anthropic 的块关了不能重开，
+			// 插队等于扔掉这路工具后面的参数）；等它关了再一起发
+			s.pendingText = append(s.pendingText, text)
+			return
+		}
+		s.closeOpenBlock()
+		s.openTextBlock()
+	}
+	s.emitTextDelta(text)
 }
 
 // start 发 message_start。第一条被认出的载荷到达时才发，且只发一次。
@@ -482,31 +509,65 @@ func (s *OpenAIToAnthropicStream) start() {
 	s.buf = append(s.buf, sseDoubleNewline...)
 }
 
-// openText 确保有一个打开的文本块，写出为此要发的事件（可能为空）。
-func (s *OpenAIToAnthropicStream) openText() {
-	if s.textOpen {
-		return
-	}
-	s.closeBlock()
-	s.buf = append(s.buf, evtContentBlockStart...)
-	s.buf = append(s.buf, `{"content_block":{"text":"","type":"text"},"index":`...)
-	s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-	s.buf = append(s.buf, `,"type":"content_block_start"}`...)
-	s.buf = append(s.buf, sseDoubleNewline...)
-	s.textOpen = true
+// allocBlock 为下一个内容块分配下标（从 0 起递增）。
+func (s *OpenAIToAnthropicStream) allocBlock() int {
+	s.blockIndex++
+	return s.blockIndex
 }
 
-// closeBlock 关掉当前打开的内容块。
-func (s *OpenAIToAnthropicStream) closeBlock() {
-	if !s.textOpen {
-		return
-	}
-	s.textOpen = false
-	s.buf = append(s.buf, evtContentBlockStop...)
-	s.buf = append(s.buf, `{"index":`...)
-	s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-	s.buf = append(s.buf, `,"type":"content_block_stop"}`...)
+// openTextBlock 开一个文本块，并把攒着的正文一并发出。
+func (s *OpenAIToAnthropicStream) openTextBlock() {
+	idx := s.allocBlock()
+	s.buf = append(s.buf, evtContentBlockStart...)
+	s.buf = append(s.buf, `{"content_block":{"text":"","type":"text"},"index":`...)
+	s.buf = strconv.AppendInt(s.buf, int64(idx), 10)
+	s.buf = append(s.buf, `,"type":"content_block_start"}`...)
 	s.buf = append(s.buf, sseDoubleNewline...)
+	s.blockKind = openBlockText
+	for _, t := range s.pendingText {
+		s.emitTextDelta(t)
+	}
+	s.pendingText = nil
+}
+
+func (s *OpenAIToAnthropicStream) emitTextDelta(text string) {
+	s.buf = append(s.buf, evtContentBlockDelta...)
+	s.buf = append(s.buf, `{"delta":{"text":`...)
+	s.buf = appendJSONString(s.buf, text)
+	s.buf = append(s.buf, `,"type":"text_delta"},"index":`...)
+	s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
+	s.buf = append(s.buf, `,"type":"content_block_delta"}`...)
+	s.buf = append(s.buf, sseDoubleNewline...)
+}
+
+// closeOpenBlock 关掉当前打开的内容块。文本块随时可关；工具块关之前若一个参数
+// 片段都没发过，补一个 {}——空参数是"无参数"的常见写法，落成空对象而不是空串
+// （空串客户端解不出来），而块一关就没机会再发 delta 了。
+func (s *OpenAIToAnthropicStream) closeOpenBlock() {
+	switch s.blockKind {
+	case openBlockText:
+		s.buf = append(s.buf, evtContentBlockStop...)
+		s.buf = append(s.buf, `{"index":`...)
+		s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
+		s.buf = append(s.buf, `,"type":"content_block_stop"}`...)
+		s.buf = append(s.buf, sseDoubleNewline...)
+	case openBlockTool:
+		c := s.tools[s.toolOpen]
+		if len(c.args) == 0 {
+			s.buf = append(s.buf, evtContentBlockDelta...)
+			s.buf = append(s.buf, `{"delta":{"partial_json":"{}","type":"input_json_delta"},"index":`...)
+			s.buf = strconv.AppendInt(s.buf, int64(c.block), 10)
+			s.buf = append(s.buf, `,"type":"content_block_delta"}`...)
+			s.buf = append(s.buf, sseDoubleNewline...)
+		}
+		s.buf = append(s.buf, evtContentBlockStop...)
+		s.buf = append(s.buf, `{"index":`...)
+		s.buf = strconv.AppendInt(s.buf, int64(c.block), 10)
+		s.buf = append(s.buf, `,"type":"content_block_stop"}`...)
+		s.buf = append(s.buf, sseDoubleNewline...)
+		c.closed = true
+	}
+	s.blockKind = openBlockNone
 }
 
 // writeError 把上游的 error 对象原样包成 Anthropic 的 error 事件。
@@ -518,8 +579,9 @@ func (s *OpenAIToAnthropicStream) writeError(raw []byte) {
 	s.buf = append(s.buf, sseDoubleNewline...)
 }
 
-// bufferToolCall 收下一段工具调用的参数。id 与 name 只在第一片里给，后面靠通道号认。
-func (s *OpenAIToAnthropicStream) bufferToolCall(call gjson.Result) {
+// feedToolCall 收下一段工具调用。id 与 name 只在第一片里给，后面靠通道号认。
+// 参数片段立刻以 input_json_delta 发出；只有当前工具块的参数还没成完时才攒着。
+func (s *OpenAIToAnthropicStream) feedToolCall(call gjson.Result) {
 	idx := 0
 	if i := call.Get("index"); i.Exists() {
 		idx = int(i.Int())
@@ -536,12 +598,75 @@ func (s *OpenAIToAnthropicStream) bufferToolCall(call gjson.Result) {
 	if v := call.Get("function.name"); v.Type == gjson.String {
 		channel.name = v.String()
 	}
+	frag := ""
 	if v := call.Get("function.arguments"); v.Type == gjson.String {
-		channel.args = append(channel.args, v.Str...)
+		frag = v.Str
 	}
+
+	if !s.switchTool(idx) {
+		channel.args = append(channel.args, frag...)
+		return
+	}
+	channel.args = append(channel.args, frag...)
+	s.emitToolArgs(channel)
 }
 
-// finish 收尾：补上工具调用块、message_delta 与 message_stop。重复调用只生效一次。
+// switchTool 让 idx 的工具块成为当前块。返回 false 表示现在不能换：当前工具块的
+// 参数还没成完，而 Anthropic 的块关了不能重开——换过去等于把这一路后面的片段
+// 扔掉（OpenAI 允许多路工具调用的参数片段交错到达）。此时后来的那一路攒着，
+// 等当前这路成完再开。上游按顺序发（OpenAI 官方如此）时这里总是能让位。
+func (s *OpenAIToAnthropicStream) switchTool(idx int) bool {
+	if s.blockKind == openBlockTool && s.toolOpen == idx {
+		return true
+	}
+	if s.blockKind == openBlockTool && !s.tools[s.toolOpen].complete() {
+		return false
+	}
+	s.closeOpenBlock()
+	s.openToolBlock(idx)
+	return true
+}
+
+// openToolBlock 开一个 tool_use 块，并把这一路攒着的参数片段发出。
+func (s *OpenAIToAnthropicStream) openToolBlock(idx int) {
+	c := s.tools[idx]
+	c.block = s.allocBlock()
+	c.opened = true
+	id := c.id
+	if id == "" {
+		id = "toolu_bridge_" + strconv.Itoa(idx)
+	}
+	s.buf = append(s.buf, evtContentBlockStart...)
+	s.buf = append(s.buf, `{"content_block":{"id":`...)
+	s.buf = appendJSONString(s.buf, id)
+	s.buf = append(s.buf, `,"input":{},"name":`...)
+	s.buf = appendJSONString(s.buf, c.name)
+	s.buf = append(s.buf, `,"type":"tool_use"},"index":`...)
+	s.buf = strconv.AppendInt(s.buf, int64(c.block), 10)
+	s.buf = append(s.buf, `,"type":"content_block_start"}`...)
+	s.buf = append(s.buf, sseDoubleNewline...)
+	s.blockKind = openBlockTool
+	s.toolOpen = idx
+	s.emitToolArgs(c)
+}
+
+// emitToolArgs 把还没发过的参数片段以 input_json_delta 发出。
+func (s *OpenAIToAnthropicStream) emitToolArgs(c *bufferedToolCall) {
+	if c.sent >= len(c.args) {
+		return
+	}
+	s.buf = append(s.buf, evtContentBlockDelta...)
+	s.buf = append(s.buf, `{"delta":{"partial_json":`...)
+	s.buf = appendJSONString(s.buf, string(c.args[c.sent:]))
+	s.buf = append(s.buf, `,"type":"input_json_delta"},"index":`...)
+	s.buf = strconv.AppendInt(s.buf, int64(c.block), 10)
+	s.buf = append(s.buf, `,"type":"content_block_delta"}`...)
+	s.buf = append(s.buf, sseDoubleNewline...)
+	c.sent = len(c.args)
+}
+
+// finish 收尾：关掉开着的块、补上没开过块的工具调用，再发 message_delta 与
+// message_stop。重复调用只生效一次。
 //
 // 收尾**不在看见 finish_reason 的那一刻发生**，而是等到 [DONE] 或 Close。因为开了
 // stream_options.include_usage 的上游会把收尾拆成两段发：先是带 finish_reason、usage
@@ -556,7 +681,7 @@ func (s *OpenAIToAnthropicStream) finish() {
 	// 一条载荷都没认出来就收尾（上游直接断流）：也得把 message_start 补上，
 	// 否则客户端收到的是半条流
 	s.start()
-	s.closeBlock()
+	s.closeOpenBlock()
 	s.flushToolCalls()
 
 	stop := "end_turn"
@@ -596,43 +721,16 @@ func (s *OpenAIToAnthropicStream) finish() {
 	s.buf = append(s.buf, sseDoubleNewline...)
 }
 
-// flushToolCalls 把攒下的工具调用一次性发成 tool_use 块。
+// flushToolCalls 把还没开过块的工具调用（交错到达时攒下的那些）整块发出。
+// 已经流式发过的块在 closeOpenBlock 里关掉了。
 func (s *OpenAIToAnthropicStream) flushToolCalls() {
 	for _, idx := range s.order {
-		channel := s.tools[idx]
-		s.blockIndex++
-		id := channel.id
-		if id == "" {
-			id = "toolu_bridge_" + strconv.Itoa(idx)
+		c := s.tools[idx]
+		if c.opened {
+			continue
 		}
-		s.buf = append(s.buf, evtContentBlockStart...)
-		s.buf = append(s.buf, `{"content_block":{"id":`...)
-		s.buf = appendJSONString(s.buf, id)
-		s.buf = append(s.buf, `,"input":{},"name":`...)
-		s.buf = appendJSONString(s.buf, channel.name)
-		s.buf = append(s.buf, `,"type":"tool_use"},"index":`...)
-		s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-		s.buf = append(s.buf, `,"type":"content_block_start"}`...)
-		s.buf = append(s.buf, sseDoubleNewline...)
-
-		s.buf = append(s.buf, evtContentBlockDelta...)
-		s.buf = append(s.buf, `{"delta":{"partial_json":`...)
-		if len(channel.args) == 0 {
-			// 空参数是"无参数"的常见写法，落成空对象而不是空串（空串客户端解不出来）
-			s.buf = append(s.buf, `"{}"`...)
-		} else {
-			s.buf = appendJSONString(s.buf, string(channel.args))
-		}
-		s.buf = append(s.buf, `,"type":"input_json_delta"},"index":`...)
-		s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-		s.buf = append(s.buf, `,"type":"content_block_delta"}`...)
-		s.buf = append(s.buf, sseDoubleNewline...)
-
-		s.buf = append(s.buf, evtContentBlockStop...)
-		s.buf = append(s.buf, `{"index":`...)
-		s.buf = strconv.AppendInt(s.buf, int64(s.blockIndex), 10)
-		s.buf = append(s.buf, `,"type":"content_block_stop"}`...)
-		s.buf = append(s.buf, sseDoubleNewline...)
+		s.openToolBlock(idx)
+		s.closeOpenBlock()
 	}
 }
 
