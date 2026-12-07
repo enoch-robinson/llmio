@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -581,22 +582,148 @@ func buildUpstreamBodyKnown(raw []byte, extraBody map[string]any, hasSessionID b
 	return deleteSessionID(rawBody)
 }
 
-// applyExtraBody 把关联行配置的 extra_body 逐个写进请求体。
+// applyExtraBody 把关联行配置的 extra_body 写进请求体。
 //
-// 顺序与键序无关（每个键都是一次独立的 sjson.SetBytes）；extra_body 为空时
-// 原样返回，**不复制** body。
+// 旧实现每个 key 调一次 sjson.SetBytes，而 sjson 每次都会重新拼整份文档：
+// k 个 key 就是 k 次 O(n) 拷贝。常见配置（temperature/top_p 这类新顶层键）
+// 被合并成一次追加，只分配、复制一遍；只有已存在的键或嵌套路径才逐个退回 sjson。
+//
+// extra_body 为空时原样返回，**不复制** body。追加路径也不会改写传入的 raw：
+// 它分配新缓冲区，日志仍记录客户端原始请求体。
 func applyExtraBody(raw []byte, extraBody map[string]any) ([]byte, error) {
+	if len(extraBody) == 0 {
+		return raw, nil
+	}
+
 	rawBody := raw
-	if len(extraBody) > 0 {
-		for key, value := range extraBody {
-			var err error
-			rawBody, err = sjson.SetBytes(rawBody, key, value)
-			if err != nil {
-				slog.Warn("failed to set extra body key", "key", key, "error", err)
-			}
+	var appendKeys []string
+	var fragment []byte
+	var deferred []string
+	var existing []string
+	for key, value := range extraBody {
+		if !isSimpleExtraBodyKey(key) {
+			deferred = append(deferred, key)
+			continue
+		}
+		if existing == nil {
+			existing = topLevelKeys(rawBody)
+		}
+		if containsKey(existing, key) {
+			deferred = append(deferred, key)
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			deferred = append(deferred, key)
+			continue
+		}
+		if len(fragment) > 0 {
+			fragment = append(fragment, ',')
+		}
+		keyJSON, _ := json.Marshal(key)
+		fragment = append(fragment, keyJSON...)
+		fragment = append(fragment, ':')
+		fragment = append(fragment, encoded...)
+		appendKeys = append(appendKeys, key)
+	}
+
+	if len(fragment) > 0 {
+		if out, ok := appendTopLevelObject(rawBody, fragment); ok {
+			rawBody = out
+		} else {
+			// body 不是普通对象：把这一批也退回到 sjson，保持旧行为。
+			deferred = append(deferred, appendKeys...)
+		}
+	}
+
+	for _, key := range deferred {
+		var err error
+		rawBody, err = sjson.SetBytes(rawBody, key, extraBody[key])
+		if err != nil {
+			slog.Warn("failed to set extra body key", "key", key, "error", err)
 		}
 	}
 	return rawBody, nil
+}
+
+// isSimpleExtraBodyKey 判断 key 是否是 sjson/gjson 的普通顶层字段名。
+// 含路径/通配/转义字符的一律交给 sjson，避免把嵌套路径误当成新顶层键。
+func isSimpleExtraBodyKey(key string) bool {
+	if key == "" || key[0] == '@' || key[0] == '!' {
+		return false
+	}
+	return !strings.ContainsAny(key, ".:|\\#*?")
+}
+
+// topLevelKeys 一次扫描取回对象顶层出现过的键。
+//
+// 旧实现每个 extra_body key 都调一次 gjson.GetBytes，每次都要把整份 body
+// （最大 32 MB）扫一遍；键一多就成了 k 次全量扫描。这里只扫一遍。
+//
+// 不能用 Exists() 判断存在性：值为 null 时 Exists()==false，但 sjson.SetBytes
+// 会替换它，这里若当成"不存在"就会追加出重复键。顶层成员一定会被 ForEach
+// 枚举出来，包括 null。
+func topLevelKeys(raw []byte) []string {
+	var keys []string
+	// @keys 由 gjson 直接给出顶层键数组，不会像 ParseBytes 那样把整份 body
+	// 复制成 string（8 MB 请求那一次复制就是 8 MB 垃圾）。
+	gjson.GetBytes(raw, "@keys").ForEach(func(_, k gjson.Result) bool {
+		keys = append(keys, k.String())
+		return true
+	})
+	return keys
+}
+
+func containsKey(keys []string, key string) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// appendTopLevelObject 在 JSON 对象的 `}` 之前插入 fragment（形如 `"k":v`）。
+// 只读 raw，返回新切片；不是带成员的对象时返回 ok=false。
+func appendTopLevelObject(raw, fragment []byte) (out []byte, ok bool) {
+	end := len(raw)
+	for end > 0 && isJSONSpace(raw[end-1]) {
+		end--
+	}
+	if end == 0 || raw[end-1] != '}' {
+		return nil, false
+	}
+	head := 0
+	for head < end && isJSONSpace(raw[head]) {
+		head++
+	}
+	if head >= end-1 || raw[head] != '{' {
+		return nil, false
+	}
+	empty := true
+	for i := head + 1; i < end-1; i++ {
+		if !isJSONSpace(raw[i]) {
+			empty = false
+			break
+		}
+	}
+
+	extra := len(fragment)
+	if !empty {
+		extra++ // 逗号
+	}
+	out = make([]byte, 0, len(raw)+extra)
+	out = append(out, raw[:end-1]...)
+	if !empty {
+		out = append(out, ',')
+	}
+	out = append(out, fragment...)
+	out = append(out, raw[end-1:]...)
+	return out, true
 }
 
 // deleteSessionID 从上游请求体删掉 session_id。

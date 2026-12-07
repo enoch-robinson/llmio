@@ -1,7 +1,6 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,14 +17,16 @@ type Anthropic struct {
 }
 
 func (a *Anthropic) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
-	body, err := setModelIfChanged(rawBody, model)
+	body, contentLength, getBody, err := modelBody(rawBody, model)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/messages", a.BaseURL), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/messages", a.BaseURL), body)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = contentLength
+	req.GetBody = getBody
 	if header != nil {
 		req.Header = header
 	}

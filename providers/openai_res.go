@@ -1,7 +1,6 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,14 +16,16 @@ type OpenAIRes struct {
 }
 
 func (o *OpenAIRes) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
-	body, err := setModelIfChanged(rawBody, model)
+	body, contentLength, getBody, err := modelBody(rawBody, model)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/responses", o.BaseURL), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/responses", o.BaseURL), body)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = contentLength
+	req.GetBody = getBody
 	if header != nil {
 		req.Header = header
 	}

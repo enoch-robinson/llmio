@@ -1,7 +1,6 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,14 +15,16 @@ type OpenAI struct {
 }
 
 func (o *OpenAI) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
-	body, err := setModelIfChanged(rawBody, model)
+	body, contentLength, getBody, err := modelBody(rawBody, model)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/chat/completions", o.BaseURL), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/chat/completions", o.BaseURL), body)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = contentLength
+	req.GetBody = getBody
 	if header != nil {
 		req.Header = header
 	}
