@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -248,4 +249,60 @@ func mustLogID(t *testing.T) uint {
 		t.Fatalf("allocLogID: %v", err)
 	}
 	return id
+}
+
+// BalanceChat 返回时，重试日志协程必须已经写完。
+//
+// 它是请求自己派生的 goroutine，不能在响应返回后还去碰数据库：CI 上就见过
+// 测试结束、临时库已清空之后它才写库（"attempt to write a readonly database"
+// 与 TempDir 清理报 "directory not empty"），表现为随机失败的 TestBalanceChat*。
+//
+// 这里不靠"返回后立刻查库"来碰运气：给 chat_logs 的写入挂一个会阻塞的 GORM
+// 回调，只要 BalanceChat 在日志写完前返回，用例就会失败。
+func TestBalanceChatWaitsForRetryLogWrites(t *testing.T) {
+	setupBalanceTestDB(t)
+
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	models.DB.Callback().Create().Before("gorm:create").Register("test:block_retry_log", func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "ChatLog" {
+			return
+		}
+		once.Do(func() { close(blocked) })
+		<-release
+	})
+	t.Cleanup(func() { models.DB.Callback().Create().Remove("test:block_retry_log") })
+
+	primary, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
+	backup, _ := newUpstream(t, http.StatusOK, `{"ok":true}`)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, _, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+		if err != nil {
+			t.Errorf("期望降级到备用后成功，实际 error: %v", err)
+			return
+		}
+		cancel(nil)
+		_ = res.Body.Close()
+	}()
+
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("失败尝试的日志没有进入写库阶段")
+	}
+	select {
+	case <-done:
+		t.Fatal("BalanceChat 在重试日志写完前就返回了")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("释放写库后 BalanceChat 仍未返回")
+	}
 }

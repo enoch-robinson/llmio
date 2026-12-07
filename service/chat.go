@@ -147,15 +147,24 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 每次失败也走 fail 推一条，通道打满会阻塞转发路径。
 	// 懒初始化：成功路径（常见情况）不分配通道、也不起 goroutine。
 	var retryLog chan retryLogEntry
+	var retryLogDone chan struct{}
+	// 返回前等日志协程写完：它是本请求派生出来的，不该活过调用方。
+	// 不等待的话，HTTP 响应已经发出、DB 连接可能已被关闭（测试里就是关临时库），
+	// 那条 goroutine 还会晚一步去写库。
 	defer func() {
 		if retryLog != nil {
 			close(retryLog)
+			<-retryLogDone
 		}
 	}()
 	startRetryLog := func() {
 		if retryLog == nil {
 			retryLog = make(chan retryLogEntry, providersWithMeta.MaxRetry*(1+SelfHealMaxDrops))
-			go RecordRetryLog(context.Background(), retryLog)
+			retryLogDone = make(chan struct{})
+			go func() {
+				defer close(retryLogDone)
+				RecordRetryLog(context.Background(), retryLog)
+			}()
 		}
 	}
 
