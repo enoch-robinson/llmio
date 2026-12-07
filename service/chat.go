@@ -345,7 +345,15 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				reqBody = converted
 			}
 
-			rawBody, err := buildUpstreamBody(reqBody, modelWithProvider.ExtraBody)
+			// session_id 不能透给上游。before.hasSessionID 是解析请求体时顺手记下的，
+			// 省掉每次转发/自愈重发对整包 body 的重复扫描。两个前提必须同时成立：
+			//   1. 没有经过协议转换——翻译层的两个请求结构体都没有 session_id 字段，
+			//      转换产物里不可能还留着它（见 bridge/openai.go 与 anthropic.go）；
+			//   2. extra_body 为空——extra_body 可能把 session_id 重新加回来，此时
+			//      宁可退回到"交给 buildUpstreamBodyKnown 再判断一次"。
+			// 任一前提不成立都取保守值 true：多一次存在性扫描/删除，行为与旧代码一致。
+			hasSessionID := (before.hasSessionID && translator == nil) || len(modelWithProvider.ExtraBody) > 0
+			rawBody, err := buildUpstreamBodyKnown(reqBody, modelWithProvider.ExtraBody, hasSessionID)
 			if err != nil {
 				fail(err, log)
 				balancer.Delete(id)
@@ -539,7 +547,45 @@ func lastErrorSuffix(lastErr error) string {
 	return ", last error: " + Truncate(lastErr.Error(), 500)
 }
 
+// buildUpstreamBody 是给测试与"不知道 session_id 是否存在"的调用方用的版本：
+// 套完 extra_body 后自己扫一遍 body 判断。生产热路径走 buildUpstreamBodyKnown，
+// 用 Before 解析时顺手记下的 hasSessionID 省掉这次整包扫描。
 func buildUpstreamBody(raw []byte, extraBody map[string]any) ([]byte, error) {
+	rawBody, err := applyExtraBody(raw, extraBody)
+	if err != nil {
+		return nil, err
+	}
+	// 先判在不在：sjson.DeleteBytes 找不到键时不会重编码 body，但定位本身要扫
+	// 一遍；绝大多数请求根本没有这个键，扫是白扫。键不在时返回原切片（指针都不变）。
+	if !gjson.GetBytes(rawBody, "session_id").Exists() {
+		return rawBody, nil
+	}
+	return deleteSessionID(rawBody)
+}
+
+// buildUpstreamBodyKnown 与 buildUpstreamBody 相同，但由调用方提供 session_id
+// 是否存在，避免在每次重试/自愈重发时重复扫描整包 body。
+//
+// 正确性依据：hasSessionID 必须等于"套完 extra_body 之后 body 里是否存在
+// 顶层 session_id"。生产调用方按这个语义取值（见 chat.go 的说明）；即使取错，
+// 后果也只是多删一个不存在的键（无副作用）或漏删一个客户端显式传入的键——
+// 后者是契约问题，所以调用方在协议转换或 extra_body 非空时取保守值 true。
+func buildUpstreamBodyKnown(raw []byte, extraBody map[string]any, hasSessionID bool) ([]byte, error) {
+	rawBody, err := applyExtraBody(raw, extraBody)
+	if err != nil {
+		return nil, err
+	}
+	if !hasSessionID {
+		return rawBody, nil
+	}
+	return deleteSessionID(rawBody)
+}
+
+// applyExtraBody 把关联行配置的 extra_body 逐个写进请求体。
+//
+// 顺序与键序无关（每个键都是一次独立的 sjson.SetBytes）；extra_body 为空时
+// 原样返回，**不复制** body。
+func applyExtraBody(raw []byte, extraBody map[string]any) ([]byte, error) {
 	rawBody := raw
 	if len(extraBody) > 0 {
 		for key, value := range extraBody {
@@ -550,20 +596,16 @@ func buildUpstreamBody(raw []byte, extraBody map[string]any) ([]byte, error) {
 			}
 		}
 	}
-
-	// session_id 是客户端协议里的字段，不能透给上游。
-	//
-	// 先判在不在：sjson.DeleteBytes 无论找不找得到都要重编码整个 body（64 KB 实测
-	// 74 KB 分配），而绝大多数请求根本没有这个键。键不在时 DeleteBytes 的返回值
-	// 与原文逐字节相同（实测：坏 JSON、非 JSON 也一样），所以跳过不改变任何行为。
-	if gjson.GetBytes(rawBody, "session_id").Exists() {
-		deleted, err := sjson.DeleteBytes(rawBody, "session_id")
-		if err != nil {
-			return nil, fmt.Errorf("delete session_id from upstream body: %w", err)
-		}
-		rawBody = deleted
-	}
 	return rawBody, nil
+}
+
+// deleteSessionID 从上游请求体删掉 session_id。
+func deleteSessionID(raw []byte) ([]byte, error) {
+	deleted, err := sjson.DeleteBytes(raw, "session_id")
+	if err != nil {
+		return nil, fmt.Errorf("delete session_id from upstream body: %w", err)
+	}
+	return deleted, nil
 }
 
 func RecordRetryLog(ctx context.Context, retryLog chan retryLogEntry) {
@@ -607,6 +649,15 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 省掉每个 chunk 的 string(chunk) 分配；ioLog 打开时保留下来，与日志在同一次事务里落库，
 	// 不再有"先建 IO 行、再把 output 回填"那一步。
 	log, output, err := processer(ctx, reader, before.Stream, reqStart, ioLog)
+
+	// processer 可能提前返回：非流式只解析首行（pretty-print 的响应、或单行
+	// 超过 64 MB 被 Scanner 截断时）、流式遇到 error 帧时都会 break/return。
+	// 它一停止读取，转发侧对同一根 io.Pipe 的写就会阻塞；直接 Close 则会让
+	// TeeReader 的 Write 返回 ErrClosedPipe，客户端拿到的是**被截断的响应**。
+	// 因此在这里（落库之前）把剩余字节读完丢弃：既不截断响应，也不让日志写库
+	// 拖住正在传输的响应。日志内容仍只包含 processer 已消费的部分，与之前一致。
+	_, _ = io.Copy(io.Discard, reader)
+
 	if err != nil {
 		inflight.Status = consts.StatusError
 		inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()

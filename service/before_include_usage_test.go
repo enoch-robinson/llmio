@@ -80,3 +80,56 @@ func bytesCountKey(b []byte, key string) int {
 	}
 	return n
 }
+
+// appendStreamOptions 有两条路径：容量够时原地插入，不够时重新分配。
+// 两条路径必须逐字节产出同一份合法 JSON；原地路径还要求返回的切片仍指向入参。
+func TestAppendStreamOptionsBothPaths(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"无尾部空白", `{"model":"m"}`, `{"model":"m","stream_options":{"include_usage":true}}`},
+		{"有尾部空白", "{\"model\":\"m\"} \n\t", "{\"model\":\"m\",\"stream_options\":{\"include_usage\":true}} \n\t"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 无余量：走重新分配分支，且不得改动入参。
+			noRoom := []byte(tc.body)
+			got := appendStreamOptions(noRoom)
+			if string(got) != tc.want {
+				t.Fatalf("分配分支: %q, want %q", got, tc.want)
+			}
+			if string(noRoom) != tc.body {
+				t.Fatalf("分配分支不该改动入参: %q", noRoom)
+			}
+			if !json.Valid(got) {
+				t.Fatalf("分配分支输出不是合法 JSON: %q", got)
+			}
+
+			// 有余量：走原地分支，结果必须与分配分支逐字节相同。
+			room := make([]byte, len(tc.body), len(tc.body)+64)
+			copy(room, tc.body)
+			got = appendStreamOptions(room)
+			if string(got) != tc.want {
+				t.Fatalf("原地分支: %q, want %q", got, tc.want)
+			}
+			if &got[0] != &room[0] {
+				t.Fatal("有余量却重新分配了")
+			}
+			if !json.Valid(got) {
+				t.Fatalf("原地分支输出不是合法 JSON: %q", got)
+			}
+		})
+	}
+
+	if got := appendStreamOptions([]byte(`{}`)); got != nil {
+		t.Fatalf("空对象应返回 nil: %q", got)
+	}
+	if got := appendStreamOptions([]byte("{  \n\t}")); got != nil {
+		t.Fatalf("带空白的空对象应返回 nil: %q", got)
+	}
+	if got := appendStreamOptions([]byte(`[1,2]`)); got != nil {
+		t.Fatalf("非对象应返回 nil: %q", got)
+	}
+}

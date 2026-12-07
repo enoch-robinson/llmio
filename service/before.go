@@ -88,7 +88,15 @@ type Before struct {
 	structuredOutput bool
 	image            bool
 	SessionID        string
-	raw              []byte
+	// hasSessionID 记录请求体顶层是否真的有 session_id 键（与
+	// gjson.GetBytes(data,"session_id").Exists() 同义）。
+	//
+	// 它是给 buildUpstreamBody 用的：删除 session_id 之前的那次存在性检查
+	// 会在 32 MB body 上扫 6 ms，而顶层解析本来就要遍历一遍 body，顺手记下来
+	// 就省掉了每次转发/自愈重发的重复扫描。布尔值必须在解析时定下——转发时
+	// 拿到的 body 可能已被协议转换改写，不能再回头判断。
+	hasSessionID bool
+	raw          []byte
 }
 
 type Beforer func(data []byte) (*Before, error)
@@ -196,13 +204,15 @@ func NewBeforerGemini(model string, stream bool) Beforer {
 			})
 		}
 
+		session := gjson.GetBytes(data, "session_id")
 		return &Before{
 			Model:            model,
 			Stream:           stream,
 			toolCall:         toolCall,
 			structuredOutput: structuredOutput,
 			image:            image,
-			SessionID:        gjson.GetBytes(data, "session_id").String(),
+			SessionID:        session.String(),
+			hasSessionID:     session.Exists(),
 			raw:              data,
 		}, nil
 	}
@@ -220,7 +230,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 	// 不会越出 data 的生命周期。
 	root := gjson.Parse(bytesToString(data))
 	var model, sessionID string
-	var stream, hasTools, hasStreamOptions, hasResponseFormat bool
+	var stream, hasTools, hasStreamOptions, hasResponseFormat, hasSessionID bool
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
@@ -229,6 +239,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 			stream = value.Bool()
 		case "session_id":
 			sessionID = value.Str
+			hasSessionID = value.Exists()
 		case "tools":
 			hasTools = true
 		case "stream_options":
@@ -279,6 +290,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		structuredOutput: structuredOutput,
 		image:            image,
 		SessionID:        sessionID,
+		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil
 }
@@ -320,19 +332,51 @@ func appendStreamOptions(data []byte) []byte {
 	if head >= end-1 || data[head] != '{' {
 		return nil
 	}
+	// 空对象（`{}`、`{  }`）同样不能补逗号：`{, ...}` 不是合法 JSON。
+	// 扫描在第一个非空白字节处停下，正常请求体（`{"model":...`）只走一步。
+	i := head + 1
+	for i < end-1 && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+		i++
+	}
+	if i >= end-1 {
+		return nil
+	}
 	const key = `,"stream_options":{"include_usage":true}`
-	out := make([]byte, 0, end+len(key)+1)
-	out = append(out, data[:end-1]...)
-	out = append(out, key...)
-	out = append(out, '}')
-	out = append(out, data[end:]...)
-	return out
+	// 新文档 = 原 '}' 之前的内容 + key + '}' + 原 '}' 之后的尾部空白。
+	// 长度与"新建切片再 append"完全一致，只是多了一条容量足够时原地插入的快路径。
+	need := end - 1 + len(key) + 1 + len(data) - end
+
+	// 容量不够：保持旧实现（一次性分配精确容量）。
+	// 容量够：把尾部空白右移、原地写入 key 与新的 '}'。
+	//
+	// 原地写的**所有权前提**：调用方在拿到返回值后不再使用传入的 data（尤其是
+	// 不能再按原长度把它当成完整 JSON——原末尾的 '}' 已被逗号覆盖）。目前只有
+	// BeforerOpenAI 调用本函数，它随后只用返回的切片（before.raw 也是它），而
+	// handler 读完请求体后也不再碰 reqBody。readChatBody 会多留 chatBodyHeadroom，
+	// 使这条快路径在 Content-Length 已知时真正生效。
+	//
+	// 语义与"新建切片再 append"逐字节相同：原 '}' 之前的内容 + key + '}' + 尾部空白。
+	if cap(data) < need {
+		out := make([]byte, 0, need)
+		out = append(out, data[:end-1]...)
+		out = append(out, key...)
+		out = append(out, '}')
+		out = append(out, data[end:]...)
+		return out
+	}
+
+	tail := len(data) - end
+	data = data[:need]
+	copy(data[end-1+len(key)+1:], data[end:end+tail])
+	copy(data[end-1:], key)
+	data[end-1+len(key)] = '}'
+	return data
 }
 
 func BeforerOpenAIRes(data []byte) (*Before, error) {
 	root := gjson.Parse(bytesToString(data))
 	var model, sessionID string
-	var stream bool
+	var stream, hasSessionID bool
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
@@ -341,6 +385,7 @@ func BeforerOpenAIRes(data []byte) (*Before, error) {
 			stream = value.Bool()
 		case "session_id":
 			sessionID = value.Str
+			hasSessionID = value.Exists()
 		}
 		return true
 	})
@@ -380,6 +425,7 @@ func BeforerOpenAIRes(data []byte) (*Before, error) {
 		structuredOutput: structuredOutput,
 		image:            image,
 		SessionID:        sessionID,
+		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil
 }
@@ -387,7 +433,7 @@ func BeforerOpenAIRes(data []byte) (*Before, error) {
 func BeforerAnthropic(data []byte) (*Before, error) {
 	root := gjson.Parse(bytesToString(data))
 	var model, sessionID string
-	var stream bool
+	var stream, hasSessionID bool
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
@@ -396,6 +442,7 @@ func BeforerAnthropic(data []byte) (*Before, error) {
 			stream = value.Bool()
 		case "session_id":
 			sessionID = value.Str
+			hasSessionID = value.Exists()
 		}
 		return true
 	})
@@ -431,6 +478,7 @@ func BeforerAnthropic(data []byte) (*Before, error) {
 		structuredOutput: toolCall,
 		image:            image,
 		SessionID:        sessionID,
+		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil
 }
