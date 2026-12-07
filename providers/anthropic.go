@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"time"
-
-	"github.com/tidwall/sjson"
 )
 
 type Anthropic struct {
@@ -20,7 +18,7 @@ type Anthropic struct {
 }
 
 func (a *Anthropic) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
-	body, err := sjson.SetBytes(rawBody, "model", model)
+	body, err := setModelIfChanged(rawBody, model)
 	if err != nil {
 		return nil, err
 	}

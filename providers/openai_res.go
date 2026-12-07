@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"time"
-
-	"github.com/tidwall/sjson"
 )
 
 // openai responses api
@@ -19,7 +17,7 @@ type OpenAIRes struct {
 }
 
 func (o *OpenAIRes) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
-	body, err := sjson.SetBytes(rawBody, "model", model)
+	body, err := setModelIfChanged(rawBody, model)
 	if err != nil {
 		return nil, err
 	}
