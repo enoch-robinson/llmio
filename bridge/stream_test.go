@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -772,6 +773,46 @@ func TestAnthropicToOpenAIStreamPauseTurnAndUnknownStop(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 接到转发路径上
 // ---------------------------------------------------------------------------
+
+// countingReader 统计上游 Read 调用收到的缓冲大小。
+type countingReader struct {
+	sizes []int
+	data  []byte
+	eof   bool
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	r.sizes = append(r.sizes, len(p))
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+func (r *countingReader) Close() error { return nil }
+
+// TestBridgedBodyUpstreamBufferAligned：BridgedBody 给上游的读缓冲必须与转发侧的
+// 32 KiB 对齐，小于它时一个转发窗口需要多次 Read 轮转。
+func TestBridgedBodyUpstreamBufferAligned(t *testing.T) {
+	var upstream bytes.Buffer
+	for i := 0; i < 200; i++ {
+		upstream.WriteString(openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"你好世界，这是一段用于填满读缓冲的较长正文"},"finish_reason":null}]}`))
+	}
+	upstream.WriteString(openAIChunk(t, "[DONE]"))
+
+	src := &countingReader{data: upstream.Bytes()}
+	body := NewBridgedBody(io.NopCloser(src), NewOpenAIToAnthropicStream())
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+
+	for _, size := range src.sizes {
+		if size != bridgedBodyBufSize {
+			t.Fatalf("上游 Read 缓冲应为 %d 字节，实得 %d（首次与后续分配: %v）", bridgedBodyBufSize, size, src.sizes)
+		}
+	}
+}
 
 func TestBridgedBody(t *testing.T) {
 	// 上游一次只吐几个字节：适配层必须把半截事件攒住，且不能吞掉收尾事件

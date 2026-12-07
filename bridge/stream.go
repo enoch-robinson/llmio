@@ -1071,6 +1071,10 @@ func (s *AnthropicToOpenAIStream) Close() ([]byte, error) {
 // 接到转发路径上
 // ---------------------------------------------------------------------------
 
+// bridgedBodyBufSize 是 BridgedBody 读上游时使用的缓冲大小，与 handler 层的
+// copyBufPool（32 KiB）对齐，避免一个转发窗口需要多次 src.Read 轮转。
+const bridgedBodyBufSize = 32 << 10 // 32 KiB
+
 // BridgedBody 把上游响应体包成翻译后的响应体：读出来的是客户端协议，推送与记录都拿它。
 type BridgedBody struct {
 	src    io.ReadCloser
@@ -1103,7 +1107,7 @@ func (b *BridgedBody) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if b.buf == nil {
-			b.buf = make([]byte, 4096)
+			b.buf = make([]byte, bridgedBodyBufSize)
 		}
 		n, err := b.src.Read(b.buf)
 		if n > 0 {

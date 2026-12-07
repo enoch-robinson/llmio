@@ -9,9 +9,9 @@ import (
 // errorMatcherStreamBudget 流式响应上采样 ErrorMatcher 的等待上限。
 //
 // "200 但 body 是错误"的报文都是小而快的——上游已经把响应头发出来了，错误体
-// 紧跟其后，通常几十毫秒内到齐。给它 1 秒已经宽裕；再长只会让"上游正常流式、
-// 但 Content-Type 没写 text/event-stream"的那条流白等。
-const errorMatcherStreamBudget = time.Second
+// 紧跟其后，通常几十毫秒内到齐。再长只会让"上游正常流式、但 Content-Type 没写
+// text/event-stream"的那条流白等。
+const errorMatcherStreamBudget = 300 * time.Millisecond
 
 // prefixSampler 在有限时间内从响应体读一段前缀作为 ErrorMatcher 的样本。
 // 到点后不再等：已读到的字节作为样本，其余字节连同原 body 无损交给转发。

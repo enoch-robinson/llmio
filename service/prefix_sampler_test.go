@@ -190,6 +190,43 @@ func TestPrefixSamplerPropagatesReadError(t *testing.T) {
 	_ = s.Close()
 }
 
+// TestErrorMatcherStreamBudgetIsShort 断言 errorMatcherStreamBudget 的取值：
+// 正常流式上游（Content-Type 未设 text/event-stream）的等待上限为 300ms+settle。
+func TestErrorMatcherStreamBudgetIsShort(t *testing.T) {
+	const want = 300 * time.Millisecond
+	if errorMatcherStreamBudget != want {
+		t.Fatalf("errorMatcherStreamBudget 应为 %v，实为 %v", want, errorMatcherStreamBudget)
+	}
+}
+
+// TestErrorMatcherBudgetLimitsWaitOnNormalStream 端到端验证：正常流式上游（无错误体）
+// 经 prefixSampler 采样后，客户端等待时间不超过 budget+settle。
+func TestErrorMatcherBudgetLimitsWaitOnNormalStream(t *testing.T) {
+	chunks := make([][]byte, 5)
+	for i := range chunks {
+		chunks[i] = []byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+	}
+	body := &slowBody{chunks: chunks, gap: 150 * time.Millisecond}
+	s := newPrefixSampler(body, 64<<10)
+
+	t0 := time.Now()
+	head := s.Sample(errorMatcherStreamBudget, errorMatcherStreamSettle)
+	elapsed := time.Since(t0)
+
+	const maxWait = 700 * time.Millisecond
+	if elapsed > maxWait {
+		t.Fatalf("正常流等待时间过长：%v（上限 %v）", elapsed, maxWait)
+	}
+	// 流仍无损：剩余字节经 Read 全部拿到
+	rest, err := io.Copy(io.Discard, s)
+	if err != nil {
+		t.Fatalf("续读失败: %v", err)
+	}
+	_ = head
+	_ = rest
+	_ = s.Close()
+}
+
 type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
