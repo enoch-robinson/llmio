@@ -20,20 +20,114 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// flushWriter 包装 http.ResponseWriter，在每次 Write 后自动 Flush
-// 用于 SSE 流式响应，确保客户端实时收到数据
-type flushWriter struct {
-	w http.ResponseWriter
+// streamHeartbeatIdle 上游静默多久给客户端发一帧 SSE 注释。
+//
+// 推理模型思考几十秒才吐第一个 token 是常态；期间 llmio 对客户端一个字节都不发，
+// 中间的 nginx（proxy_read_timeout 默认 60s）/ 云负载均衡（常见 60~100s）会把
+// 连接当成空闲掐掉——用户看到的是"流断了"。注释帧（以 : 开头的行）是 SSE 规范
+// 定义的心跳，合规的解析器都忽略它。只在静默时发：忙着的流一个字节都不多。
+// 是 var 而非 const：测试会调小。
+var streamHeartbeatIdle = 15 * time.Second
+
+// streamHeartbeat 发给客户端的心跳帧。只发给客户端、不进日志管道——它不是上游说的话。
+var streamHeartbeat = []byte(": keep-alive\n\n")
+
+// pumpBuffer 上游读取领先转发侧的段数：转发侧写客户端期间上游还能再读一段，
+// 不至于每段都串行等待。
+const pumpBuffer = 2
+
+// streamChunk 上游读到的一段字节；err 是这一段之后的结束/错误（与 io.Reader 约定一致）。
+type streamChunk struct {
+	buf []byte
+	n   int
+	err error
 }
 
-func (fw *flushWriter) Write(p []byte) (n int, err error) {
-	n, err = fw.w.Write(p)
-	if n > 0 {
-		if flusher, ok := fw.w.(http.Flusher); ok {
-			flusher.Flush()
+// forwardResponse 把上游响应体转发给客户端，同时把字节抄送给日志管道。
+//
+// 读上游放在 goroutine 里（pump）：Read 本身不可超时，转发侧要在"有新字节"与
+// "心跳到点"之间 select，只能靠另一个 goroutine 读。stream 为真时上游静默超过
+// streamHeartbeatIdle 就给客户端写一帧注释；flush 为真时每段写出后立刻 Flush。
+func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool) error {
+	ch := make(chan streamChunk, pumpBuffer)
+	done := make(chan struct{})
+	defer close(done)
+	go pump(body, ch, done)
+
+	var idle *time.Timer
+	var idleC <-chan time.Time
+	if stream {
+		idle = time.NewTimer(streamHeartbeatIdle)
+		defer idle.Stop()
+		idleC = idle.C
+	}
+	write := func(b []byte) error {
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		if flush {
+			w.Flush()
+		}
+		return nil
+	}
+
+	for {
+		select {
+		case c := <-ch:
+			var werr error
+			if c.n > 0 {
+				werr = write(c.buf[:c.n])
+				// 先客户端后日志：日志侧卡住不能挡住这一段已经发出去的字节。
+				// 客户端写失败也照记——日志记的是上游说了什么，不是客户端收到了什么
+				_, _ = log.Write(c.buf[:c.n])
+			}
+			copyBufPool.Put(&c.buf)
+			if werr != nil {
+				return werr
+			}
+			if c.err != nil {
+				if errors.Is(c.err, io.EOF) {
+					return nil
+				}
+				return c.err
+			}
+			if idle != nil {
+				idle.Reset(streamHeartbeatIdle)
+			}
+		case <-idleC:
+			if err := write(streamHeartbeat); err != nil {
+				return err
+			}
+			idle.Reset(streamHeartbeatIdle)
 		}
 	}
-	return
+}
+
+// pump 读上游并把每段投进通道。转发侧退出后 done 关闭，pump 随之停止投递；
+// 还阻塞在 Read 里的那一次由调用方随后 Close body 解除。
+func pump(body io.Reader, ch chan<- streamChunk, done <-chan struct{}) {
+	for {
+		bufp := copyBufPool.Get().(*[]byte)
+		n, err := body.Read(*bufp)
+		if n == 0 && err == nil {
+			copyBufPool.Put(bufp)
+			continue
+		}
+		select {
+		case ch <- streamChunk{buf: *bufp, n: n, err: err}:
+		case <-done:
+			copyBufPool.Put(bufp)
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// isSSE 上游是否在以 SSE 形态吐字节。
+func isSSE(h http.Header) bool {
+	return strings.Contains(strings.ToLower(h.Get("Content-Type")), "text/event-stream")
 }
 
 // copyBufPool 复用转发用的 32 KiB 缓冲。
@@ -189,33 +283,30 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	defer cancelUpstream(nil)
 	defer res.Body.Close()
 
-	pr, pw := io.Pipe()
-	tee := io.TeeReader(res.Body, pw)
 	// 异步处理输出并记录 tokens
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 	if !authKeyIOLog {
 		before.ClearRaw()
 	}
 	slog.Debug("start recording log", "logId", logId, "authKeyIOLog", authKeyIOLog)
-	go service.RecordLog(context.Background(), startReq, service.WithSizeHint(pr, res.ContentLength), postProcessor, logId, *before, authKeyIOLog, bridgeNotes)
+	// 日志走有界通道而不是 io.Pipe：管道是逐块同步会合的，日志协程每慢一拍客户端
+	// 就晚一拍收到（见 service.LogPipe）。
+	logPipe := service.NewLogPipe()
+	go service.RecordLog(context.Background(), startReq, service.WithSizeHint(logPipe, res.ContentLength), postProcessor, logId, *before, authKeyIOLog, bridgeNotes)
 	writeHeader(c, before.Stream, res.Header)
 
-	// 流式响应使用 flushWriter 确保数据实时发送
-	var writer io.Writer = c.Writer
-	if before.Stream {
-		writer = &flushWriter{w: c.Writer}
-	}
-
-	if _, err := copyStream(writer, tee); err != nil {
+	// 客户端要流式、或上游本来就在流式吐：每段写出后 Flush。后者是给"客户端没要
+	// stream 但上游按 SSE 回"的形状兜底——不 Flush 的话 net/http 的 4KB 缓冲会把
+	// 帧攒成一团一团地到。
+	if err := forwardResponse(c.Writer, res.Body, logPipe, before.Stream, before.Stream || isSSE(res.Header)); err != nil {
 		// 转发给客户端失败（多半是客户端/中间代理断开）。这里离请求 ctx 最近，
 		// 由它负责打上阶段与「客户端断开」归因——错误经管道传给 RecordLog 落库，
 		// 那边拿到的已是 Background ctx，补不出归因。
-		pw.CloseWithError(service.MarkStage(service.StageResponseStream, c.Request.Context(), err))
+		logPipe.CloseWithError(service.MarkStage(service.StageResponseStream, c.Request.Context(), err))
 		slog.Error("io copy", "err:", err)
 		return
 	}
-
-	pw.Close()
+	logPipe.CloseWithError(nil)
 
 	// 这次转发改过什么（丢了参数、补了默认值）在这里提示一次：客户端从响应里看不出
 	// 差别，日志是唯一能对上号的地方。同协议路径没有记账，不会有这条

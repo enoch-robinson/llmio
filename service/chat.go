@@ -841,10 +841,9 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 
 	// processer 可能提前返回：非流式只解析首行（pretty-print 的响应、或单行
 	// 超过 64 MB 被 Scanner 截断时）、流式遇到 error 帧时都会 break/return。
-	// 它一停止读取，转发侧对同一根 io.Pipe 的写就会阻塞；直接 Close 则会让
-	// TeeReader 的 Write 返回 ErrClosedPipe，客户端拿到的是**被截断的响应**。
-	// 因此在这里（落库之前）把剩余字节读完丢弃：既不截断响应，也不让日志写库
-	// 拖住正在传输的响应。日志内容仍只包含 processer 已消费的部分，与之前一致。
+	// 它一停止读取，转发侧抄送进日志管道的字节就没人消费，攒满缓冲后 Write 阻塞。
+	// 因此在这里（落库之前）把剩余字节读完丢弃：日志写库不拖住正在传输的响应。
+	// 日志内容仍只包含 processer 已消费的部分，与之前一致。
 	_, _ = io.Copy(io.Discard, reader)
 
 	if err != nil {
