@@ -211,7 +211,7 @@ func NewBeforerGemini(model string, stream bool) Beforer {
 			toolCall:         toolCall,
 			structuredOutput: structuredOutput,
 			image:            image,
-			SessionID:        session.String(),
+			SessionID:        strings.Clone(session.String()),
 			hasSessionID:     session.Exists(),
 			raw:              data,
 		}, nil
@@ -284,12 +284,14 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		image = openAIMessagesHaveImage(data)
 	}
 	return &Before{
-		Model:            model,
+		// Model/SessionID 来自 gjson 的 body 子串。不复制出来的话，Go 字符串会
+		// 让整个请求体（可达 32 MB）跟着 ChatLog/路由缓存一起存活，ClearRaw 也救不回来。
+		Model:            strings.Clone(model),
 		Stream:           stream,
 		toolCall:         toolCall,
 		structuredOutput: structuredOutput,
 		image:            image,
-		SessionID:        sessionID,
+		SessionID:        strings.Clone(sessionID),
 		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil
@@ -419,12 +421,14 @@ func BeforerOpenAIRes(data []byte) (*Before, error) {
 		})
 	}
 	return &Before{
-		Model:            model,
+		// Model/SessionID 来自 gjson 的 body 子串。不复制出来的话，Go 字符串会
+		// 让整个请求体（可达 32 MB）跟着 ChatLog/路由缓存一起存活，ClearRaw 也救不回来。
+		Model:            strings.Clone(model),
 		Stream:           stream,
 		toolCall:         toolCall,
 		structuredOutput: structuredOutput,
 		image:            image,
-		SessionID:        sessionID,
+		SessionID:        strings.Clone(sessionID),
 		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil
@@ -472,12 +476,12 @@ func BeforerAnthropic(data []byte) (*Before, error) {
 		})
 	}
 	return &Before{
-		Model:            model,
+		Model:            strings.Clone(model),
 		Stream:           stream,
 		toolCall:         toolCall,
 		structuredOutput: toolCall,
 		image:            image,
-		SessionID:        sessionID,
+		SessionID:        strings.Clone(sessionID),
 		hasSessionID:     hasSessionID,
 		raw:              data,
 	}, nil

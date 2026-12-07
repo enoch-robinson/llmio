@@ -827,8 +827,12 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 			return nil, r.Err
 		}
 		meta := r.Val.(*ProvidersWithMeta)
+		// 缓存 key 会长期存活。before.Model 可能是请求体的子串（零拷贝解析），
+		// 直接入 map 会把整份 body 钉在缓存里；复制成独立字符串再存。
+		cacheKey := key
+		cacheKey.model = strings.Clone(cacheKey.model)
 		modelRouteCacheMu.Lock()
-		modelRouteCache[key] = modelRouteCacheEntry{meta: meta, at: time.Now()}
+		modelRouteCache[cacheKey] = modelRouteCacheEntry{meta: meta, at: time.Now()}
 		modelRouteCacheMu.Unlock()
 		return deepCopyProvidersWithMeta(meta), nil
 	case <-ctx.Done():
