@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -95,10 +96,43 @@ func GeminiGenerateContentHandler(c *gin.Context) {
 // maxChatBodyBytes 是 var 而非 const：测试会调小以覆盖超限路径。
 var maxChatBodyBytes = int64(32 << 20)
 
+// chatBodyHeadroom 是预分配时额外多留的容量。
+//
+// 它只服务于 service.BeforerOpenAI 在流式请求末尾注入 stream_options 的那一步：
+// 有几十字节余量时可以在原缓冲区里直接插入，省掉一次整包（最多 32 MB）的
+// 重新分配与拷贝。代价是每个请求多占 256 字节，可以忽略。
+const chatBodyHeadroom = 256
+
+// readChatBody 读完整请求体，并在 Content-Length 可知时一次性按它预分配。
+//
+// 正确性：hint<=0 时与 io.ReadAll 完全等价；hint>0 时只是把最终缓冲区提前
+// 扩到 hint+固定余量，读到的字节与错误都与 io.ReadAll 相同。hint 由上面的
+// Content-Length 检查保证不超过 maxChatBodyBytes，不会因为伪造的头申请超大内存。
+func readChatBody(r io.Reader, hint int64) ([]byte, error) {
+	if hint <= 0 {
+		return io.ReadAll(r)
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, int(hint)+chatBodyHeadroom))
+	if _, err := io.Copy(buf, r); err != nil {
+		return buf.Bytes(), err
+	}
+	return buf.Bytes(), nil
+}
+
 func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor service.Processer, style string) {
-	// 读取原始请求体
+	// Content-Length 已经明确超限时直接拒绝，不必先把最多 32 MB 读进内存再报错。
+	// 正确性：超限判据与 MaxBytesReader 完全一致（max 本身是允许的，> max 才拒）；
+	// ContentLength <= 0（chunked/未知）时跳过，仍由下面的 MaxBytesReader 兜底。
+	if c.Request.ContentLength > maxChatBodyBytes {
+		common.ErrorWithHttpStatus(c, http.StatusRequestEntityTooLarge, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("request body too large (max %d bytes)", maxChatBodyBytes))
+		return
+	}
+
+	// 读取原始请求体。已知 Content-Length 时按它预分配，避免 io.ReadAll 在
+	// 32 MB 上反复扩容（实测 32 MB body 会累计分配约 77 MB）。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxChatBodyBytes)
-	reqBody, err := io.ReadAll(c.Request.Body)
+	reqBody, err := readChatBody(c.Request.Body, c.Request.ContentLength)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

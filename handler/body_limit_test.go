@@ -3,14 +3,67 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 )
+
+// Content-Length 已超限时应在读 body 之前就拒绝，不能先读掉最多 32 MB 再报错。
+func TestChatHandlerRejectsDeclaredOversizedBodyWithoutReading(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fr := &readProbe{}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Body = io.NopCloser(fr)
+	c.Request.ContentLength = maxChatBodyBytes + 1
+
+	chatHandler(c, service.BeforerOpenAI, service.ProcesserOpenAI, consts.StyleOpenAI)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
+	}
+	if fr.read {
+		t.Fatal("声明超限后仍读取了请求体")
+	}
+}
+
+type readProbe struct{ read bool }
+
+func (r *readProbe) Read([]byte) (int, error) {
+	r.read = true
+	return 0, io.ErrUnexpectedEOF
+}
+
+// readChatBody 的预分配只是性能优化，读出的字节与错误必须与 io.ReadAll 相同。
+func TestReadChatBodyMatchesReadAll(t *testing.T) {
+	for _, size := range []int{0, 1, 4 << 10, 1 << 20} {
+		body := bytes.Repeat([]byte("x"), size)
+		for _, hint := range []int64{0, int64(size)} {
+			got, err := readChatBody(bytes.NewReader(body), hint)
+			if err != nil {
+				t.Fatalf("size=%d hint=%d: %v", size, hint, err)
+			}
+			if !bytes.Equal(got, body) {
+				t.Fatalf("size=%d hint=%d: 内容不一致", size, hint)
+			}
+		}
+	}
+
+	// 超限时错误必须仍是 *http.MaxBytesError，调用方靠 errors.As 判 413。
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat("x", 128)))
+	limited := http.MaxBytesReader(httptest.NewRecorder(), req.Body, 64)
+	if _, err := readChatBody(limited, req.ContentLength); err == nil {
+		t.Fatal("超限应返回错误")
+	} else if _, ok := err.(*http.MaxBytesError); !ok {
+		t.Fatalf("错误类型 = %T, want *http.MaxBytesError", err)
+	}
+}
 
 // 超限直接 413；不触库，无需初始化数据库。
 func TestChatHandlerRejectsOversizedBody(t *testing.T) {
