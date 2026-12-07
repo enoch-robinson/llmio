@@ -266,9 +266,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			provider := providerMap[modelWithProvider.ProviderID]
 
-			chatModel, err := providers.New(provider.Type, provider.Config, provider.Proxy)
-			if err != nil {
-				return nil, nil, 0, nil, err
+			// 解析后的 provider 随路由缓存一起复用：配置 JSON 只在缓存填充时解一次，
+			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
+			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
+			if !ok {
+				chatModel, err = providers.New(provider.Type, provider.Config, provider.Proxy)
+				if err != nil {
+					return nil, nil, 0, nil, err
+				}
 			}
 
 			client := providers.GetClient(provider.Proxy)
@@ -867,10 +872,14 @@ type ProvidersWithMeta struct {
 	// 仅当主池（WeightItems）在本请求内被清空后接管。可为空。
 	BackupWeightItems map[uint]int
 	ProviderMap       map[uint]models.Provider
-	MaxRetry          int
-	TimeOut           int
-	Strategy          string
-	Breaker           bool
+	// ParsedProviders 是 ProviderMap 中每一条配置解析后的实例，随路由缓存共享。
+	// 实例在转发路径上只读；解析失败的行不放入，调用方回退到 providers.New 以保留
+	// 原来的报错时机。
+	ParsedProviders map[uint]providers.Provider
+	MaxRetry        int
+	TimeOut         int
+	Strategy        string
+	Breaker         bool
 }
 
 // splitWeightItems 把过滤后的关联按主/备用拆成两个独立权重池。
@@ -986,6 +995,7 @@ func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
 		WeightItems:          maps.Clone(meta.WeightItems),
 		BackupWeightItems:    maps.Clone(meta.BackupWeightItems),
 		ProviderMap:          meta.ProviderMap,
+		ParsedProviders:      meta.ParsedProviders,
 		MaxRetry:             meta.MaxRetry,
 		TimeOut:              meta.TimeOut,
 		Strategy:             meta.Strategy,
@@ -1034,7 +1044,7 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 
 	modelWithProviderMap := lo.KeyBy(modelWithProviders, func(mp models.ModelWithProvider) uint { return mp.ID })
 
-	providers, err := gorm.G[models.Provider](models.DB).
+	providerRows, err := gorm.G[models.Provider](models.DB).
 		Where("id IN ?", lo.Map(modelWithProviders, func(mp models.ModelWithProvider, _ int) uint { return mp.ProviderID })).
 		Where("type IN ?", ServableTypes(style)).
 		Find(ctx)
@@ -1046,9 +1056,18 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 	// 转换只在该模型下"没人说客户端的话"时启用，行为可预期；现有部署（上游与客户端
 	// 同协议）的候选集也因此与转换功能上线前完全一致。
 	// 模型上可以把这条关掉（PreferDirect），关掉就是整池按权重摇
-	providers = poolFor(providers, style, model.PreferDirect)
+	providerRows = poolFor(providerRows, style, model.PreferDirect)
 
-	providerMap := lo.KeyBy(providers, func(p models.Provider) uint { return p.ID })
+	providerMap := lo.KeyBy(providerRows, func(p models.Provider) uint { return p.ID })
+
+	// 配置解析在这里做一次；请求路径直接复用指针。配置非法时不放入，
+	// BalanceChat 会回退到 providers.New 并按旧行为把错误暴露给这一家上游。
+	parsedProviders := make(map[uint]providers.Provider, len(providerRows))
+	for _, p := range providerRows {
+		if pm, err := providers.New(p.Type, p.Config, p.Proxy); err == nil {
+			parsedProviders[p.ID] = pm
+		}
+	}
 
 	weightItems, backupWeightItems := splitWeightItems(modelWithProviders, providerMap)
 
@@ -1057,6 +1076,7 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 		WeightItems:          weightItems,
 		BackupWeightItems:    backupWeightItems,
 		ProviderMap:          providerMap,
+		ParsedProviders:      parsedProviders,
 		MaxRetry:             model.MaxRetry,
 		TimeOut:              model.TimeOut,
 		Strategy:             model.Strategy,

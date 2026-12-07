@@ -7,6 +7,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/providers"
 	"gorm.io/gorm"
 )
 
@@ -63,6 +64,16 @@ func TestModelRouteCache(t *testing.T) {
 	}
 	if len(meta.ProviderMap) != 1 || len(meta.WeightItems) != 1 || len(meta.ModelWithProviderMap) != 1 {
 		t.Fatalf("首轮解析应拿到 1 家候选，实得 %+v", meta)
+	}
+	if len(meta.ParsedProviders) != 1 {
+		t.Fatalf("provider 配置应随路由解析一次，实得 %+v", meta.ParsedProviders)
+	}
+	var parsed providers.Provider
+	for _, pm := range meta.ParsedProviders {
+		parsed = pm
+	}
+	if _, ok := parsed.(*providers.OpenAI); !ok {
+		t.Fatalf("解析出的 provider 类型 = %T", parsed)
 	}
 
 	// 绕过失效钩子直接改库：TTL 内仍命中缓存，证明二次调用没打库
