@@ -31,6 +31,10 @@ var (
 	sseJSONArray   = []byte("[")
 	sseDoneFrame   = []byte("[DONE]")
 
+	// sseCommentPrefix SSE 注释行的首字节。以 : 开头的行是上游的心跳（如 OpenRouter
+	// 的 ": OPENROUTER PROCESSING"），按规范解析器必须忽略；ScannerToken 据此跳过。
+	sseCommentPrefix = byte(':')
+
 	// 子串预筛用的键名。见 ProcesserOpenAI 里的说明。
 	sseErrorKey     = []byte(`"error"`)
 	sseUsageKey     = []byte(`"usage"`)
@@ -589,11 +593,14 @@ func ProcesserGemini(ctx context.Context, pr io.Reader, stream bool, start time.
 // 而流式响应一个 chunk 就是一行——2000 个 chunk 的响应因此多出 2000 次分配
 // （实测 ~1 alloc/chunk）。代价是**返回值只在下一次 Scan 之前有效**：需要留存
 // 的地方必须自己转成 string（见各 Processer 里的 append）。
+//
+// 以 : 开头的注释行直接跳过。不跳的话上游的心跳会成为"第一个 chunk"：首字时延
+// 被记成心跳到达的时刻（而不是第一个 token），注释本身还会混进日志的输出里。
 func ScannerToken(reader *bufio.Scanner) iter.Seq2[[]byte, int] {
 	return func(yield func([]byte, int) bool) {
 		for reader.Scan() {
 			chunk := reader.Bytes()
-			if len(chunk) == 0 {
+			if len(chunk) == 0 || chunk[0] == sseCommentPrefix {
 				continue
 			}
 			if !yield(chunk, len(chunk)) {

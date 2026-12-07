@@ -268,6 +268,12 @@ func TestBridgeResponseNonStream(t *testing.T) {
 		if got := res.Header.Get("Content-Type"); got != "application/json" {
 			t.Fatalf("不该顺手把别的头也删了: %q", got)
 		}
+		// 字段也要跟上：下游拿 res.ContentLength 当日志缓冲的预分配提示，留着上游的
+		// 999 就是按错的长度分配。非流式翻译后长度已知，给精确值
+		raw, _ := io.ReadAll(res.Body)
+		if res.ContentLength != int64(len(raw)) {
+			t.Fatalf("ContentLength = %d, want %d（翻译后的实际字节数）", res.ContentLength, len(raw))
+		}
 	})
 
 	t.Run("流式也要作废 Content-Length", func(t *testing.T) {
@@ -278,6 +284,10 @@ func TestBridgeResponseNonStream(t *testing.T) {
 		}
 		if got := res.Header.Get("Content-Length"); got != "" {
 			t.Fatalf("Content-Length 还留着 %q", got)
+		}
+		// 流式翻译后长度未知：-1 表示未知，不能留上游那个数当日志预分配提示
+		if res.ContentLength != -1 {
+			t.Fatalf("流式 ContentLength 应为 -1（未知），实得 %d", res.ContentLength)
 		}
 		io.ReadAll(res.Body)
 	})

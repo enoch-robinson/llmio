@@ -197,6 +197,8 @@ func (b *bridgedBody) Close() error {
 func bridgeResponse(translator *bridge.Translator, res *http.Response, stream bool, notes *BridgeNotes) error {
 	if stream {
 		res.Body = &bridgedBody{BridgedBody: bridge.NewBridgedBody(res.Body, translator.Stream()), notes: notes}
+		// 翻译后的字节数与上游那份无关：流式长度未知，别拿上游的数字当日志侧的预分配提示
+		res.ContentLength = -1
 	} else {
 		raw, err := io.ReadAll(res.Body)
 		res.Body.Close()
@@ -209,6 +211,7 @@ func bridgeResponse(translator *bridge.Translator, res *http.Response, stream bo
 		}
 		notes.record(responseNotes)
 		res.Body = io.NopCloser(bytes.NewReader(converted))
+		res.ContentLength = int64(len(converted))
 	}
 	res.Header.Del("Content-Length")
 	return nil
