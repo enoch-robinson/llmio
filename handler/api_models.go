@@ -30,6 +30,18 @@ type ModelOrderRequest struct {
 	ModelIDs []uint `json:"model_ids"`
 }
 
+// validateModelLimits 拦住会让转发路径秒挂的 0：MaxRetry=0 一次都不试，TimeOut=0 的
+// 计时器立即到点（见 service.BalanceChat）。运行时对历史行另有兜底，这里是不让新的进来。
+func validateModelLimits(req ModelRequest) error {
+	if req.MaxRetry < 1 {
+		return fmt.Errorf("max_retry must be >= 1, got %d", req.MaxRetry)
+	}
+	if req.TimeOut < 1 {
+		return fmt.Errorf("time_out must be >= 1 (seconds), got %d", req.TimeOut)
+	}
+	return nil
+}
+
 func GetModels(c *gin.Context) {
 	params, err := common.ParsePagination(c)
 	if err != nil {
@@ -79,6 +91,10 @@ func CreateModel(c *gin.Context) {
 	var req ModelRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.BadRequest(c, "Invalid request body: "+err.Error())
+		return
+	}
+	if err := validateModelLimits(req); err != nil {
+		common.BadRequest(c, err.Error())
 		return
 	}
 
@@ -135,6 +151,10 @@ func UpdateModel(c *gin.Context) {
 	var req ModelRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.BadRequest(c, "Invalid request body: "+err.Error())
+		return
+	}
+	if err := validateModelLimits(req); err != nil {
+		common.BadRequest(c, err.Error())
 		return
 	}
 

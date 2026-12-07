@@ -7,8 +7,10 @@ import { createModel, updateModel, type Model } from "@/lib/api"
 export const modelEditSchema = z.object({
   name: z.string().min(1, { message: "模型名称不能为空" }),
   remark: z.string(),
-  max_retry: z.number().min(0, { message: "重试次数限制不能为负数" }),
-  time_out: z.number().min(0, { message: "超时时间不能为负数" }),
+  // 下限是 1 而不是 0：max_retry=0 一次都不试、time_out=0 的计时器立即到点，
+  // 两者都会让这个模型的每个请求秒挂（后端同样拒收，见 handler.validateModelLimits）
+  max_retry: z.number().min(1, { message: "重试次数至少为 1" }),
+  time_out: z.number().min(1, { message: "超时时间至少为 1 秒" }),
   strategy: z.enum(["lottery", "rotor"]),
   breaker: z.boolean(),
   prefer_direct: z.boolean(),

@@ -12,7 +12,9 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -189,3 +191,80 @@ func TestErrorMatcherStreamCatchesSplitErrorBody(t *testing.T) {
 	}
 }
 
+// sseFrame 一帧测试用的 OpenAI 风格 SSE。
+func sseFrame(i int) string {
+	return "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok " + itoa(i) + " \"},\"finish_reason\":null}]}\n\n"
+}
+
+// ---------------------------------------------------------------------------
+// TimeOut=0 / MaxRetry=0：历史行不再秒挂
+// ---------------------------------------------------------------------------
+
+func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model string) {
+	t.Helper()
+	path := t.TempDir() + "/model.db"
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	p := models.Provider{Name: "p", Type: consts.StyleOpenAI, Config: `{"base_url":"` + baseURL + `","api_key":"k"}`}
+	if err := db.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	m := models.Model{Name: model, MaxRetry: maxRetry, TimeOut: timeOut, Strategy: consts.BalancerDefault}
+	if err := db.Create(&m).Error; err != nil {
+		t.Fatal(err)
+	}
+	en := true
+	if err := db.Create(&models.ModelWithProvider{ModelID: m.ID, ProviderID: p.ID, ProviderModel: "u", Status: &en, Weight: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	prev := models.DB
+	models.DB = db
+	service.InvalidateModelRouteCache()
+	t.Cleanup(service.InvalidateModelRouteCache)
+	t.Cleanup(func() { models.DB = prev })
+}
+
+// 历史行里的 TimeOut=0 视为不限时：time.NewTimer(0) 会立即到点，旧实现 1ms 内 500。
+func TestTimeOutZeroMeansNoBudget(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		time.Sleep(300 * time.Millisecond) // 比 0 秒预算长得多
+		_, _ = w.Write([]byte(sseFrame(0) + "data: [DONE]\n\n"))
+	}))
+	t.Cleanup(upstream.Close)
+	setupModelDB(t, upstream.URL, 0, 1, "m-to0")
+
+	res, _ := streamRequest(t, serveLLMIO(t).URL, "/v1/chat/completions",
+		`{"model":"m-to0","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("TimeOut=0 应照常转发，实得 %d body=%.120q", res.StatusCode, body)
+	}
+	waitFor(t, "success 日志落库", func() bool {
+		n, err := countLogs(t, consts.StatusSuccess)
+		return err == nil && n > 0
+	})
+}
+
+// 历史行里的 MaxRetry=0 按一次尝试算：range 0 一次都不迭代，旧实现直接 "All retry failed"。
+func TestMaxRetryZeroIsSingleAttempt(t *testing.T) {
+	upstream := sseUpstream(t, "text/event-stream", 3, time.Millisecond)
+	setupModelDB(t, upstream.URL, 30, 0, "m-mr0")
+
+	res, _ := streamRequest(t, serveLLMIO(t).URL, "/v1/chat/completions",
+		`{"model":"m-mr0","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("MaxRetry=0 应至少试一次，实得 %d body=%.120q", res.StatusCode, body)
+	}
+	waitFor(t, "success 日志落库", func() bool {
+		n, err := countLogs(t, consts.StatusSuccess)
+		return err == nil && n > 0
+	})
+}

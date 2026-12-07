@@ -143,9 +143,20 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	providerMap := providersWithMeta.ProviderMap
 
-	// 收集重试过程中的err日志。容量按"每轮最多 1+MaxDrops 条"放大：自愈内层
-	// 每次失败也走 fail 推一条，通道打满会阻塞转发路径。
-	// 懒初始化：成功路径（常见情况）不分配通道、也不起 goroutine。
+	// 候选池的重试轮数。MaxRetry<=0（历史行或绕过校验写入的 0）按一轮算：
+	// range 0 一次都不迭代，整条请求会以 "All retry failed" 秒挂。
+	maxRetry := max(providersWithMeta.MaxRetry, 1)
+
+	// 自愈策略在重试循环外读一次；删参预算同时决定下面日志通道的容量。
+	selfHeal := GetSelfHealPolicy(ctx)
+	healDrops := selfHeal.MaxDrops
+	if healDrops <= 0 {
+		healDrops = SelfHealMaxDrops
+	}
+
+	// 收集重试过程中的err日志。容量见 retryLogCapacity：通道打满会阻塞转发路径
+	// （RecordRetryLog 是同步写库的）。懒初始化：成功路径（常见情况）不分配通道、
+	// 也不起 goroutine。
 	var retryLog chan retryLogEntry
 	var retryLogDone chan struct{}
 	// 返回前等日志协程写完：它是本请求派生出来的，不该活过调用方。
@@ -159,7 +170,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	}()
 	startRetryLog := func() {
 		if retryLog == nil {
-			retryLog = make(chan retryLogEntry, providersWithMeta.MaxRetry*(1+SelfHealMaxDrops))
+			retryLog = make(chan retryLogEntry, retryLogCapacity(maxRetry, healDrops))
 			retryLogDone = make(chan struct{})
 			go func() {
 				defer close(retryLogDone)
@@ -234,16 +245,21 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 避免重试期间会话漂移（随机兜底分支尤其需要）
 	sessionKey := ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, authKeyID, before.raw)
 
-	timer := time.NewTimer(time.Second * time.Duration(providersWithMeta.TimeOut))
-	defer timer.Stop()
-	selfHeal := GetSelfHealPolicy(ctx)
-	for retry := range providersWithMeta.MaxRetry {
+	// 重试预算：TimeOut<=0 视为不限时。time.NewTimer(0) 会立即到点，整条请求
+	// 1ms 内就以 "retry time out" 失败——那不是"不限时"的意思。
+	var timerC <-chan time.Time
+	if providersWithMeta.TimeOut > 0 {
+		timer := time.NewTimer(time.Second * time.Duration(providersWithMeta.TimeOut))
+		defer timer.Stop()
+		timerC = timer.C
+	}
+	for retry := range maxRetry {
 		select {
 		case <-ctx.Done():
 			// 走到这里说明请求 context 已经取消：客户端断开，或中间代理掐了连接。
 			// 裸的 ctx.Err() 只有一句 "context canceled"，打上阶段再往上抛。
 			return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
-		case <-timer.C:
+		case <-timerC:
 			return nil, nil, 0, nil, errors.New("retry time out")
 		default:
 			// 主池已无可用候选（所有主关联在本请求内都失败出局）→ 降级到备用池。
@@ -380,10 +396,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// extra_body（同一家上游的翻译产物是确定的）；drops 随本轮外层迭代
 			// 生命周期，不跨家携带——A 家不收的参数 B 家可能收，每家用一次 400
 			// 换判据，代价可接受。自愈成功不触发 Delete，不污染熔断计数。
-			maxDrops := selfHeal.MaxDrops
-			if maxDrops <= 0 {
-				maxDrops = SelfHealMaxDrops
-			}
+			maxDrops := healDrops
 			var drops map[string]bool
 			healed := 0
 			downgraded := false
@@ -396,7 +409,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				select {
 				case <-ctx.Done():
 					return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
-				case <-timer.C:
+				case <-timerC:
 					return nil, nil, 0, nil, errors.New("retry time out")
 				default:
 				}
@@ -765,6 +778,23 @@ func deleteSessionID(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("delete session_id from upstream body: %w", err)
 	}
 	return deleted, nil
+}
+
+// retryLogCapacity 重试日志通道的容量：整个请求最多 fail 这么多次，打满即阻塞。
+//
+// 每轮外层迭代最多 fail maxDrops+2 次——自愈内层每删一个参数推一条、工具内容
+// 降级一条、终局一条；建请求 / 发请求 / ErrorMatcher / bridge 失败这些分支一轮只
+// 可能发生其一，仍在这个上界内。旧实现按 MaxRetry*(1+SelfHealMaxDrops) 算，比
+// 实际需要少 MaxRetry 个位置：自愈与降级同时打满时最后一条要等日志协程写完库
+// 才能入队，转发路径在那一拍卡住。
+func retryLogCapacity(maxRetry, maxDrops int) int {
+	if maxRetry < 1 {
+		maxRetry = 1
+	}
+	if maxDrops < 1 {
+		maxDrops = SelfHealMaxDrops
+	}
+	return maxRetry * (maxDrops + 2)
 }
 
 func RecordRetryLog(ctx context.Context, retryLog chan retryLogEntry) {

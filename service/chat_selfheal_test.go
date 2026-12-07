@@ -354,3 +354,60 @@ func TestBalanceChat429NotSelfHealed(t *testing.T) {
 	}
 	waitForFailRows(t, "gpt-selfheal", 1)
 }
+
+// retryLogCapacity 要装得下最坏情况：每轮 maxDrops 次删参 + 1 次降级 + 1 次终判。
+// 旧容量 MaxRetry*(1+SelfHealMaxDrops) 少 MaxRetry 个位置。
+func TestRetryLogCapacityCoversWorstCase(t *testing.T) {
+	for _, tc := range []struct{ maxRetry, maxDrops int }{{1, 3}, {2, 3}, {5, 1}, {3, 0}, {0, 3}} {
+		retry := max(tc.maxRetry, 1)
+		drops := tc.maxDrops
+		if drops < 1 {
+			drops = SelfHealMaxDrops
+		}
+		if got, want := retryLogCapacity(tc.maxRetry, tc.maxDrops), retry*(drops+2); got != want {
+			t.Fatalf("retryLogCapacity(%d, %d) = %d, want %d", tc.maxRetry, tc.maxDrops, got, want)
+		}
+		if tc.maxRetry > 0 && tc.maxDrops == SelfHealMaxDrops {
+			if old := tc.maxRetry * (1 + SelfHealMaxDrops); retryLogCapacity(tc.maxRetry, tc.maxDrops) <= old {
+				t.Fatalf("容量应严格大于旧实现 %d", old)
+			}
+		}
+	}
+}
+
+// 最坏情况真的会发生：同一轮里 3 次删参 + 1 次降级 + 1 次终判 = 5 条失败日志，
+// 恰好是 retryLogCapacity(1, 3)。旧容量 4 装不下，第 5 条要等日志协程写完库才能入队。
+func TestBalanceChatWorstCaseFillsRetryLogCapacity(t *testing.T) {
+	setupSelfHealChatDB(t)
+	up := &pickyUpstream{errors: []string{
+		"Unrecognized request argument supplied: top_k",
+		"Unrecognized request argument supplied: logit_bias",
+		"Unrecognized request argument supplied: stop_sequences",
+		"Invalid type for 'content': expected a string, but got an array instead",
+		"Unrecognized request argument supplied: metadata", // 预算已尽：终判
+	}}
+	server := httptest.NewServer(http.HandlerFunc(up.handler))
+	t.Cleanup(server.Close)
+
+	meta, before := selfHealFixture(t, server)
+	before.raw = []byte(`{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"结果"}]}],"top_k":40,"logit_bias":{"a":1},"stop_sequences":["x"],"metadata":{"u":1}}`)
+	meta.MaxRetry = 1
+
+	_, _, _, _, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil || !strings.Contains(err.Error(), "All retry failed") {
+		t.Fatalf("预算耗尽后应以 All retry failed 收尾，实得 %v", err)
+	}
+	if up.requestCount() != 5 {
+		t.Fatalf("上游应收 5 发（3 删参 + 1 降级 + 1 终判），实得 %d", up.requestCount())
+	}
+	rows := waitChatLogs(t, "gpt-selfheal", retryLogCapacity(1, SelfHealMaxDrops))
+	var fails int
+	for _, r := range rows {
+		if r.Status == consts.StatusError {
+			fails++
+		}
+	}
+	if fails != 5 {
+		t.Fatalf("应有 5 条失败日志（一轮里），实得 %d", fails)
+	}
+}
