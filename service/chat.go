@@ -493,28 +493,46 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				contentType := strings.ToLower(res.Header.Get("Content-Type"))
 				// 流式正常返回通常是 text/event-stream，不提前消费响应体避免影响转发。
 				if !strings.Contains(contentType, "text/event-stream") {
-					// 只采样前 64KB：错误样本总在响应开头，全量读入徒增内存与复制
-					head, rerr := io.ReadAll(io.LimitReader(res.Body, errorMatcherSampleLimit))
-					if rerr != nil {
-						fail(fmt.Errorf("read body failed: %w", rerr), log)
-						balancer.Delete(id)
-						res.Body.Close()
-						cancelAttempt(nil)
-						continue
-					}
+					if before.Stream {
+						// 流式上游却没标 SSE：可能是"200 但 body 是错误"，也可能只是
+						// 上游没写对 Content-Type。前者小而快、后者慢而长，所以限时采样：
+						// 1 秒内读到什么就匹配什么，不憋流（旧路径按 64KB 读满，一条正常
+						// 的流要攒到够为止，客户端连响应头都拿不到）。见 prefixSampler。
+						sampler := newPrefixSampler(res.Body, errorMatcherSampleLimit)
+						head := sampler.Sample(errorMatcherStreamBudget, errorMatcherStreamSettle)
+						if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched {
+							fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, string(head)), log)
+							balancer.Delete(id)
+							sampler.Close()
+							cancelAttempt(nil)
+							continue
+						}
+						// 已采样字节在前、其余无损续上；Close 透传给原 body
+						res.Body = sampler
+					} else {
+						// 非流式：响应体本来就要整包读，只采样前 64KB——错误样本总在响应开头
+						head, rerr := io.ReadAll(io.LimitReader(res.Body, errorMatcherSampleLimit))
+						if rerr != nil {
+							fail(fmt.Errorf("read body failed: %w", rerr), log)
+							balancer.Delete(id)
+							res.Body.Close()
+							cancelAttempt(nil)
+							continue
+						}
 
-					if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched {
-						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, string(head)), log)
-						balancer.Delete(id)
-						res.Body.Close()
-						cancelAttempt(nil)
-						continue
-					}
+						if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched {
+							fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, string(head)), log)
+							balancer.Delete(id)
+							res.Body.Close()
+							cancelAttempt(nil)
+							continue
+						}
 
-					// 拼回无损转发；Close 必须转发给原 body，否则连接不复用也不释放
-					res.Body = readCloser{
-						Reader: io.MultiReader(bytes.NewReader(head), res.Body),
-						Closer: res.Body,
+						// 拼回无损转发；Close 必须转发给原 body，否则连接不复用也不释放
+						res.Body = readCloser{
+							Reader: io.MultiReader(bytes.NewReader(head), res.Body),
+							Closer: res.Body,
+						}
 					}
 				}
 			}
