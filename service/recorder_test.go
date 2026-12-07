@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"io"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
@@ -89,6 +91,38 @@ func TestFinishLogWritesTerminalRowAndIO(t *testing.T) {
 	if _, ok := theRecorder.get(id); ok {
 		t.Error("FinishLog 之后仍在途")
 	}
+}
+
+// RecordLog 的 processer 可能提前返回（非流式首行、流式 error 帧）。
+// 此时转发侧仍在往同一根 io.Pipe 写；RecordLog 必须把剩余字节排空再关，
+// 否则 TeeReader 的 Write 拿到 ErrClosedPipe，客户端响应被截断。
+func TestRecordLogDrainsPipeAfterProcesserReturns(t *testing.T) {
+	setupRecorderDB(t)
+	id := mustLogID(t)
+	if err := BeginLogAt(id, models.ChatLog{Name: "m"}); err != nil {
+		t.Fatalf("BeginLog: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	processer := func(context.Context, io.Reader, bool, time.Time, bool) (*models.ChatLog, *models.OutputUnion, error) {
+		close(started)
+		return &models.ChatLog{}, &models.OutputUnion{}, nil
+	}
+	go func() {
+		RecordLog(context.Background(), time.Now(), pr, processer, id, Before{}, false, nil)
+		close(done)
+	}()
+
+	<-started
+	// 此刻 processer 已返回、RecordLog 正在落库。写入必须一直成功——没有排空
+	// 的实现会在 Close 时让它返回 ErrClosedPipe。
+	if _, err := pw.Write([]byte("remaining bytes after early return")); err != nil {
+		t.Fatalf("剩余字节写失败（转发会被截断）：%v", err)
+	}
+	pw.Close()
+	<-done
 }
 
 // 在途注册表：Begin 之后可见，进程视角下它带着 running 与请求开始时的时间。

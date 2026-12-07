@@ -197,6 +197,30 @@ func PackBodies(ctx context.Context, tx *gorm.DB, plains [][]byte) ([][]byte, er
 	return p.Commit(ctx, tx)
 }
 
+// PrepareHotPathBody 把写路径上 chat_ios.input 的压缩 CPU 前置到事务之外。
+//
+// 背景：FinishLog 原来在事务里 tx.Create(&ChatIO{...})，BeforeCreate 钩子
+// （packBody）再调 PackBodies。分块、SHA-256、组压缩与解压自检全在写事务内，
+// 32 MB 的 body 会把 SQLite 的唯一写锁占住上百毫秒。现在调用方在**开事务之前**
+// 调本函数完成 CPU 与只读查库，拿到 PreparedBodies 后在事务内只做 Commit
+// （SQL）。这与迁移路径"PrepareBodies 在事务外、Commit 在事务内"是同一条拆分，
+// 写出的字节与 PackBodies 完全一致（见 block.PrepareBatch 的并发安全性说明：
+// CommitBatch 会在事务内重新查一次块表，期间别人插入同一批块也不会写坏）。
+//
+// 返回 nil 表示"没有需要提前准备的内容"：空 body、已经是帧、或压缩总开关关闭。
+// 调用方此时应把 SkipCompress 交回钩子按原逻辑处理（空/帧/关闭都不会重编码）。
+//
+// 调用方必须保证：
+//   - 只调一次 Commit，且在同一个写事务里；
+//   - 使用该计划时把 ChatIO.SkipCompress 置为 true，避免钩子在事务内再压一遍；
+//   - 若 Commit 失败，事务回滚后重试轮次应退回明文（与旧策略一致）。
+func PrepareHotPathBody(ctx context.Context, q *gorm.DB, plain []byte) (*PreparedBodies, error) {
+	if len(plain) == 0 || compress.LooksLikeFrame(plain) || !compressionEnabled() {
+		return nil, nil
+	}
+	return PrepareBodies(ctx, q, [][]byte{plain})
+}
+
 // PreparedBodies 是 PackBodies 的前半程产物：CPU 已算完，SQL 还没动。
 //
 // 它存在的理由只有一个：让迁移把分块、摘要、level-9 压帧与解压自检放到

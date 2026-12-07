@@ -107,6 +107,23 @@ func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput [
 
 	log.Status = terminalStatus(log.Status)
 
+	// 压缩是纯 CPU 的活：在事务外先算好，写事务里只做 Commit（SQL）。这样
+	// 32 MB 的 input 不会把 SQLite 的唯一写锁占住上百毫秒。deferPackHotPath
+	// 在这一刻取一次，后续准备与 SkipCompress 用同一个决定，避免策略在请求中途
+	// 翻转造成"准备了却不用"或"没准备却让钩子又压一遍"。
+	deferPack := deferPackHotPath.Load()
+	var prepared *models.PreparedBodies
+	if ioStored && !deferPack {
+		p, err := models.PrepareHotPathBody(ctx, models.DB, ioInput)
+		if err != nil {
+			// 预处理失败不应让日志整条丢失：退回原来的事务内压缩路径。
+			// 这里的错误多半是读块表撞锁，重试/明文兜底由下面的事务与重试轮次处理。
+			slog.Warn("chat_io 预处理失败，退回事务内处理", "log_id", log.ID, "error", err)
+		} else {
+			prepared = p
+		}
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < logUpdateAttempts; attempt++ {
 		if attempt > 0 {
@@ -128,7 +145,22 @@ func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput [
 				// 撞锁重试轮次退回明文；压缩迁移开启时热路径也先落明文
 				// （压缩离开客户端首包路径，由迁移逐行压好）。与旧 createChatIO
 				// 的策略一致：压缩是优化，IO 记录是观测。
-				SkipCompress: attempt > 0 || deferPackHotPath.Load(),
+				SkipCompress: attempt > 0 || deferPack,
+			}
+			// 首轮使用事务外算好的结果：Commit 只做 SQL，并会在事务内重新查
+			// 一次块表（并发写者插入同一批块也不会写坏，见 block.PrepareBatch）。
+			// SkipCompress 置 true 是必须的——否则 BeforeCreate 钩子会拿明文
+			// 再压一遍，既重复 CPU 又可能写回不同的形态。packed[0] 为 nil
+			// 表示"压不动、按明文存"，此时同样不让钩子重试。
+			if attempt == 0 && prepared != nil {
+				packed, err := prepared.Commit(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if len(packed) == 1 && packed[0] != nil {
+					rec.Input = packed[0]
+				}
+				rec.SkipCompress = true
 			}
 			if ioOutput != nil {
 				rec.OutputUnion = *ioOutput

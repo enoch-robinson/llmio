@@ -453,3 +453,63 @@ func TestChatIOInput_WorksWithoutGroupCache(t *testing.T) {
 		t.Fatal("无缓存时内容不对")
 	}
 }
+
+// PrepareHotPathBody + Commit 是 PackBodies 的"事务外 CPU / 事务内 SQL"拆分。
+// 两条路必须写出完全相同的字节：大 body 走块表引用序列，小 body 走逐行帧。
+func TestPrepareHotPathBodyMatchesPackBodies(t *testing.T) {
+	db := openCompressDB(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"large-block-refs", []byte(strings.Repeat(bigText(40), 30))},
+		{"small-row-frame", []byte(strings.Repeat(`{"role":"user","content":"你好"}`, 40))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := PackBodies(ctx, db, [][]byte{tc.body})
+			if err != nil {
+				t.Fatalf("PackBodies: %v", err)
+			}
+			plan, err := PrepareHotPathBody(ctx, db, tc.body)
+			if err != nil {
+				t.Fatalf("PrepareHotPathBody: %v", err)
+			}
+			if plan == nil {
+				t.Fatal("非空明文不应返回 nil plan")
+			}
+			got, err := plan.Commit(ctx, db)
+			if err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if !bytes.Equal(got[0], want[0]) {
+				t.Fatalf("拆分路径写出的字节与 PackBodies 不一致：got %d bytes, want %d bytes",
+					len(got[0]), len(want[0]))
+			}
+			if len(got[0]) == 0 {
+				t.Fatal("可压缩的 body 应当产出帧")
+			}
+		})
+	}
+}
+
+func TestPrepareHotPathBodySkipsEmptyAndFrames(t *testing.T) {
+	db := openCompressDB(t)
+	ctx := context.Background()
+
+	plan, err := PrepareHotPathBody(ctx, db, nil)
+	if err != nil || plan != nil {
+		t.Fatalf("空 body：plan=%v err=%v", plan, err)
+	}
+
+	frame, ok := compress.EncodeVerified([]byte(strings.Repeat("x", 4096)), compress.TypeRowFrame, compress.LevelWrite)
+	if !ok {
+		t.Fatal("造帧失败")
+	}
+	plan, err = PrepareHotPathBody(ctx, db, frame)
+	if err != nil || plan != nil {
+		t.Fatalf("已是帧：plan=%v err=%v", plan, err)
+	}
+}
