@@ -101,60 +101,81 @@ func sseEventName(b []byte) string {
 // 跳过响应体累积，只保留统计所需的部分。
 type Processer func(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error)
 
+// readNonStreamBody 把非流式响应整包读入，最多 MaxScannerBufferSize。
+//
+// 旧实现让 bufio.Scanner 去读非流式 body，并在第一行 break：
+//   - 紧凑 JSON（最常见）虽然能一次读完，但 Scanner 会为这一行反复扩容，
+//     8 MB 实测累计分配约 33 MB；
+//   - pretty-print / 多行 JSON 会在第一行就停下，usage 与 output 只记到 "{"；
+//   - 单行超过 64 MB 时 Scanner 报 ErrTooLong，进而让 RecordLog 提前关闭转发管道。
+//
+// 非流式响应本来就要被完整消费一次，直接读入语义更正确、分配也更少。
+// 上限沿用流式的单行上限：超过只截断**日志**，RecordLog 会把剩余字节排空，
+// 客户端响应不受影响。
+func readNonStreamBody(r io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, MaxScannerBufferSize))
+}
+
 func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {
 	// 首字时延
 	var firstChunkTime time.Duration
-	var once sync.Once
 
 	var usageStr string
 	var output models.OutputUnion
 	var size int
 
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
-	for chunk, chunkSize := range ScannerToken(scanner) {
-		size += chunkSize
-		once.Do(func() {
-			firstChunkTime = time.Since(start)
-		})
-		if !stream {
-			if keepOutput {
-				output.OfString = string(chunk)
-			}
-			usageStr = gjson.GetBytes(chunk, "usage").String()
-			break
+	if !stream {
+		body, err := readNonStreamBody(pr)
+		if err != nil {
+			return nil, nil, err
 		}
-		chunk = bytes.TrimPrefix(chunk, sseDataPrefix)
-		if bytes.Equal(chunk, sseDoneFrame) {
-			break
-		}
-		// 每个 chunk 都要问两件事：有没有 error、有没有 usage。gjson 每次都要从头
-		// 扫一遍整个对象（180 字节的 chunk 实测 ~114 ns/次），而绝大多数 chunk 两个
-		// 键都没有——白白扫两遍。先用 bytes.Contains 做子串预筛，命中才解析：
-		// 键在 JSON 里一定以 "error" / "usage" 的形式出现，所以不会漏；值里恰好
-		// 出现这两个词只会多一次无害的扫描。
-		//
-		// 流式过程中错误
-		if bytes.Contains(chunk, sseErrorKey) {
-			if errStr := gjson.GetBytes(chunk, "error"); errStr.Exists() {
-				return nil, nil, errors.New(errStr.String())
-			}
-		}
+		size = len(body)
+		firstChunkTime = time.Since(start)
 		if keepOutput {
-			output.OfStringArray = append(output.OfStringArray, string(chunk))
+			output.OfString = string(body)
 		}
+		usageStr = gjson.GetBytes(body, "usage").String()
+	} else {
+		var once sync.Once
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
+		for chunk, chunkSize := range ScannerToken(scanner) {
+			size += chunkSize
+			once.Do(func() {
+				firstChunkTime = time.Since(start)
+			})
+			chunk = bytes.TrimPrefix(chunk, sseDataPrefix)
+			if bytes.Equal(chunk, sseDoneFrame) {
+				break
+			}
+			// 每个 chunk 都要问两件事：有没有 error、有没有 usage。gjson 每次都要从头
+			// 扫一遍整个对象（180 字节的 chunk 实测 ~114 ns/次），而绝大多数 chunk 两个
+			// 键都没有——白白扫两遍。先用 bytes.Contains 做子串预筛，命中才解析：
+			// 键在 JSON 里一定以 "error" / "usage" 的形式出现，所以不会漏；值里恰好
+			// 出现这两个词只会多一次无害的扫描。
+			//
+			// 流式过程中错误
+			if bytes.Contains(chunk, sseErrorKey) {
+				if errStr := gjson.GetBytes(chunk, "error"); errStr.Exists() {
+					return nil, nil, errors.New(errStr.String())
+				}
+			}
+			if keepOutput {
+				output.OfStringArray = append(output.OfStringArray, string(chunk))
+			}
 
-		// OpenAI reports a final snapshot; compatible providers may repeat cumulative
-		// snapshots. Keep the latest explicit total, including zero, and ignore null.
-		if bytes.Contains(chunk, sseUsageKey) {
-			usage := gjson.GetBytes(chunk, "usage")
-			if usage.IsObject() && usage.Get("total_tokens").Exists() {
-				usageStr = usage.String()
+			// OpenAI reports a final snapshot; compatible providers may repeat cumulative
+			// snapshots. Keep the latest explicit total, including zero, and ignore null.
+			if bytes.Contains(chunk, sseUsageKey) {
+				usage := gjson.GetBytes(chunk, "usage")
+				if usage.IsObject() && usage.Get("total_tokens").Exists() {
+					usageStr = usage.String()
+				}
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
+		if err := scanner.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// token用量
@@ -199,45 +220,51 @@ type AnthropicUsage struct {
 func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {
 	// 首字时延
 	var firstChunkTime time.Duration
-	var once sync.Once
 
 	var usageStr string
 	var output models.OutputUnion
 	var size int
 
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
-	var event string
-	for chunk, chunkSize := range ScannerToken(scanner) {
-		size += chunkSize
-		once.Do(func() {
-			firstChunkTime = time.Since(start)
-		})
-		if !stream {
-			if keepOutput {
-				output.OfString = string(chunk)
-			}
-			usageStr = gjson.GetBytes(chunk, "usage").String()
-			break
+	if !stream {
+		body, err := readNonStreamBody(pr)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
-			event = sseEventName(after)
-			continue
-		}
-		content := bytes.TrimPrefix(chunk, sseDataPrefix)
-		if len(content) == 0 {
-			continue
-		}
+		size = len(body)
+		firstChunkTime = time.Since(start)
 		if keepOutput {
-			output.OfStringArray = append(output.OfStringArray, string(content))
+			output.OfString = string(body)
 		}
-		if event == "response.completed" {
-			usageStr = gjson.GetBytes(content, "response.usage").String()
+		usageStr = gjson.GetBytes(body, "usage").String()
+	} else {
+		var once sync.Once
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
+		var event string
+		for chunk, chunkSize := range ScannerToken(scanner) {
+			size += chunkSize
+			once.Do(func() {
+				firstChunkTime = time.Since(start)
+			})
+
+			if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
+				event = sseEventName(after)
+				continue
+			}
+			content := bytes.TrimPrefix(chunk, sseDataPrefix)
+			if len(content) == 0 {
+				continue
+			}
+			if keepOutput {
+				output.OfStringArray = append(output.OfStringArray, string(content))
+			}
+			if event == "response.completed" {
+				usageStr = gjson.GetBytes(content, "response.usage").String()
+			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
+		if err := scanner.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	var openAIResUsage OpenAIResUsage
@@ -269,7 +296,6 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {
 	// 首字时延
 	var firstChunkTime time.Duration
-	var once sync.Once
 
 	var usageStr string
 	var anthropicUsage AnthropicUsage
@@ -277,59 +303,64 @@ func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start ti
 	var output models.OutputUnion
 	var size int
 
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
-	var event string
-	for chunk, chunkSize := range ScannerToken(scanner) {
-		size += chunkSize
-		once.Do(func() {
-			firstChunkTime = time.Since(start)
-		})
-		if !stream {
-			if keepOutput {
-				output.OfString = string(chunk)
-			}
-			usageStr = gjson.GetBytes(chunk, "usage").String()
-			break
+	if !stream {
+		body, err := readNonStreamBody(pr)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
-			event = sseEventName(after)
-			continue
-		}
-
-		after, ok := bytes.CutPrefix(chunk, sseDataPrefix)
-		if !ok {
-			continue
-		}
-
+		size = len(body)
+		firstChunkTime = time.Since(start)
 		if keepOutput {
-			output.OfStringArray = append(output.OfStringArray, string(after))
+			output.OfString = string(body)
 		}
-		switch event {
-		case "message_start":
-			usageStr = gjson.GetBytes(after, "message.usage").String()
-		case "message_delta":
-			usageStr = gjson.GetBytes(after, "usage").String()
-		default:
-			continue
-		}
-		// Usage updates are cumulative and may omit the input/cache fields from
-		// message_start. Unmarshal into the current snapshot: absent fields stay,
-		// while explicit zeros replace previous values.
+		usageStr = gjson.GetBytes(body, "usage").String()
 		if usage := []byte(usageStr); json.Valid(usage) {
 			if err := json.Unmarshal(usage, &anthropicUsage); err != nil {
 				return nil, nil, err
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
-	}
+	} else {
+		var once sync.Once
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
+		var event string
+		for chunk, chunkSize := range ScannerToken(scanner) {
+			size += chunkSize
+			once.Do(func() {
+				firstChunkTime = time.Since(start)
+			})
 
-	usage := []byte(usageStr)
-	if !stream && json.Valid(usage) {
-		if err := json.Unmarshal(usage, &anthropicUsage); err != nil {
+			if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
+				event = sseEventName(after)
+				continue
+			}
+
+			after, ok := bytes.CutPrefix(chunk, sseDataPrefix)
+			if !ok {
+				continue
+			}
+
+			if keepOutput {
+				output.OfStringArray = append(output.OfStringArray, string(after))
+			}
+			switch event {
+			case "message_start":
+				usageStr = gjson.GetBytes(after, "message.usage").String()
+			case "message_delta":
+				usageStr = gjson.GetBytes(after, "usage").String()
+			default:
+				continue
+			}
+			// Usage updates are cumulative and may omit the input/cache fields from
+			// message_start. Unmarshal into the current snapshot: absent fields stay,
+			// while explicit zeros replace previous values.
+			if usage := []byte(usageStr); json.Valid(usage) {
+				if err := json.Unmarshal(usage, &anthropicUsage); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if err := scanner.Err(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -363,7 +394,7 @@ func ProcesserGemini(ctx context.Context, pr io.Reader, stream bool, start time.
 	var size int
 
 	if !stream {
-		bodyBytes, err := io.ReadAll(pr)
+		bodyBytes, err := readNonStreamBody(pr)
 		if err != nil {
 			return nil, nil, err
 		}

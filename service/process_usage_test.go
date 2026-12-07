@@ -202,3 +202,33 @@ func TestProcesserOpenAIUsage(t *testing.T) {
 		})
 	}
 }
+
+// 非流式响应必须整包解析：pretty-print / 多行 JSON 的 usage 在后面的行上，
+// 旧实现只读第一行会把它漏成 0；单行大 body 也不该再走 Scanner 的反复扩容。
+func TestProcesserNonStreamReadsWholeBody(t *testing.T) {
+	openaiPretty := "{\n" +
+		`  "id": "chatcmpl-1",` + "\n" +
+		`  "choices": [{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],` + "\n" +
+		`  "usage": {"prompt_tokens":11,"completion_tokens":8,"total_tokens":19}` + "\n" +
+		"}\n"
+	checkUsage(t, ProcesserOpenAI, openaiPretty, false, wantUsage(11, 8, 0))
+
+	anthropicPretty := "{\n" +
+		`  "type": "message",` + "\n" +
+		`  "content": [{"type":"text","text":"hi"}],` + "\n" +
+		`  "usage": {"input_tokens":11,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":8}` + "\n" +
+		"}\n"
+	checkUsage(t, ProcesserAnthropic, anthropicPretty, false, wantUsage(23, 8, 7))
+
+	// ioLog 关闭时不应累积完整响应，但 usage 仍要解析出来。
+	log, output, err := ProcesserOpenAI(context.Background(), strings.NewReader(openaiPretty), false, time.Now(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.OfString != "" {
+		t.Fatalf("keepOutput=false 不应累积输出，实得 %q", output.OfString)
+	}
+	if log.Usage != wantUsage(11, 8, 0) {
+		t.Fatalf("usage = %+v, want %+v", log.Usage, wantUsage(11, 8, 0))
+	}
+}
