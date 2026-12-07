@@ -20,3 +20,18 @@ func bytesToString(b []byte) string {
 	}
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
+
+// stringToBytes 是 bytesToString 的逆向零拷贝视图，供**只读、立即消费**的调用方使用。
+//
+// 安全前提与 bytesToString 对称：
+//   - 调用方不得修改返回的切片；
+//   - 切片的使用期不超过 s 的生命周期。
+//
+// 现有调用点只有会话键哈希：hash.Hash.Write 只读入参并把字节拷进内部块缓冲，
+// 不会保留切片，因此把 string 直接喂给它不会产生额外拷贝。
+func stringToBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}

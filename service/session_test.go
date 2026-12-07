@@ -1,7 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -90,6 +93,30 @@ func TestResolveSessionKeyFromConversationRootIsStable(t *testing.T) {
 	}
 	if diffModel := ResolveSessionKey(nil, "", "model-b", 7, raw1); diffModel == first {
 		t.Errorf("不同模型派生出了相同会话键: %q", diffModel)
+	}
+}
+
+// 新实现把三段直接写进同一个 sha256。等价性依据：SHA-256 是流式哈希，
+// H(a||b||c) 与三次 Write 的结果逐字节相同；数字用 AppendUint 与 fmt %d 同形。
+// 该用例把旧公式原样保留在测试里，钉住"会话键不因这次优化而漂移"。
+func TestConversationSessionKeyMatchesLegacyFormula(t *testing.T) {
+	cases := []struct {
+		id    uint
+		model string
+		root  string
+	}{
+		{1, "gpt-4o", "hello world"},
+		{0, "", ""},
+		{42, "model-a", strings.Repeat("粘贴的对话根 ", 1024)},
+		{7, "模型-带中文", "root|with|separator"},
+	}
+	for _, tc := range cases {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", tc.id, tc.model, tc.root)))
+		want := sessionKeyPrefix + hex.EncodeToString(sum[:8])
+		if got := conversationSessionKey(tc.id, tc.model, tc.root); got != want {
+			t.Fatalf("conversationSessionKey(%d,%q,%d bytes) = %q, want %q",
+				tc.id, tc.model, len(tc.root), got, want)
+		}
 	}
 }
 
