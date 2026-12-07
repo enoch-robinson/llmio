@@ -118,7 +118,7 @@ func CountTokens(c *gin.Context) {
 	}
 	c.Writer.Flush()
 
-	if _, err := io.Copy(c.Writer, res.Body); err != nil {
+	if _, err := copyStream(c.Writer, res.Body); err != nil {
 		common.InternalServerError(c, "Failed to read response: "+err.Error())
 		return
 	}

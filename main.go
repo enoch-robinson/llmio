@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -256,7 +257,27 @@ func main() {
 		api.GET("/test/count_tokens", handler.TestCountTokens)
 	}
 
-	router.Run(":" + listenerPort())
+	srv := newHTTPServer(":"+listenerPort(), router)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("http server stopped", "error", err)
+	}
+}
+
+// newHTTPServer 给代理服务补上读超时。
+//
+// 默认 http.Server 的读超时全是 0：慢客户端可以把请求头/请求体无限拖长，
+// 而 chat handler 在 Content-Length 已知时会按声明值预分配（最大 32 MB），
+// 慢速上传因此可以把内存和 goroutine 占用放大很久。
+//
+// WriteTimeout 刻意保持 0：SSE 流式响应可能持续数分钟，不能拿固定写超时砍断。
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
 
 // seedPolicyConfigs 把几个策略类配置的默认值落成库里的显式行。

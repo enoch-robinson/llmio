@@ -144,7 +144,63 @@ func (c *chunkCollector) Strings() []string {
 // 上限沿用流式的单行上限：超过只截断**日志**，RecordLog 会把剩余字节排空，
 // 客户端响应不受影响。
 func readNonStreamBody(r io.Reader) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(r, MaxScannerBufferSize))
+	var hint int64
+	if h, ok := r.(interface{ SizeHint() int64 }); ok {
+		hint = h.SizeHint()
+	}
+	return readAllWithHint(io.LimitReader(r, MaxScannerBufferSize), hint)
+}
+
+// readAllWithHint 与 io.ReadAll 语义相同，但知道上游 Content-Length 时提前分配。
+// 没有 hint 时直接走标准库；hint 只是容量提示，body 比它长会正常增长，
+// 比它短也不会截断。
+func readAllWithHint(r io.Reader, hint int64) ([]byte, error) {
+	if hint <= 0 || hint > MaxScannerBufferSize {
+		return io.ReadAll(r)
+	}
+	// 多留 512 字节：Reader 在最后一个 chunk 之后才会返回 EOF，
+	// 没有余量时扩容逻辑会先分配 2 倍容量再发现已经读完。
+	buf := make([]byte, 0, int(hint)+512)
+	for {
+		if len(buf) == cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap <= 0 || int64(newCap) > MaxScannerBufferSize {
+				newCap = MaxScannerBufferSize
+			}
+			if newCap <= cap(buf) {
+				// 已经到达上限：继续用当前容量读，由 LimitReader 收尾。
+				newCap = cap(buf) + 512
+			}
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+}
+
+// sizeHintReader 把上游 Content-Length 透传给 readNonStreamBody，不改变 Reader 语义。
+type sizeHintReader struct {
+	io.ReadCloser
+	hint int64
+}
+
+func (r *sizeHintReader) SizeHint() int64 { return r.hint }
+
+// WithSizeHint 给日志用的响应流附上长度提示（仅用于预分配）。
+// hint<=0 时原样返回，避免为未知长度的响应多包一层。
+func WithSizeHint(r io.ReadCloser, hint int64) io.ReadCloser {
+	if hint <= 0 || r == nil {
+		return r
+	}
+	return &sizeHintReader{ReadCloser: r, hint: hint}
 }
 
 func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {

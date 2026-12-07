@@ -98,10 +98,14 @@ var maxChatBodyBytes = int64(32 << 20)
 
 // chatBodyHeadroom 是预分配时额外多留的容量。
 //
-// 它只服务于 service.BeforerOpenAI 在流式请求末尾注入 stream_options 的那一步：
-// 有几十字节余量时可以在原缓冲区里直接插入，省掉一次整包（最多 32 MB）的
-// 重新分配与拷贝。代价是每个请求多占 256 字节，可以忽略。
-const chatBodyHeadroom = 256
+// 它服务两件事：
+//  1. 给 service.BeforerOpenAI 在流式请求末尾注入 stream_options：有几十字节
+//     余量时可以在原缓冲区里直接插入，省掉一次整包（最多 32 MB）的重新分配与拷贝。
+//  2. 1024 也大于 bytes.Buffer.ReadFrom 的 512 字节预读步长：这样即使最后一次
+//     网络 Read 恰好在剩余不足 512 字节时返回，也不会先扩到 2 倍容量再发现 EOF。
+//
+// 代价是每个请求多占 1 KiB 容量（不是长度），可以忽略。
+const chatBodyHeadroom = 1024
 
 // readChatBody 读完整请求体，并在 Content-Length 可知时一次性按它预分配。
 //
@@ -193,7 +197,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		before.ClearRaw()
 	}
 	slog.Debug("start recording log", "logId", logId, "authKeyIOLog", authKeyIOLog)
-	go service.RecordLog(context.Background(), startReq, pr, postProcessor, logId, *before, authKeyIOLog, bridgeNotes)
+	go service.RecordLog(context.Background(), startReq, service.WithSizeHint(pr, res.ContentLength), postProcessor, logId, *before, authKeyIOLog, bridgeNotes)
 	writeHeader(c, before.Stream, res.Header)
 
 	// 流式响应使用 flushWriter 确保数据实时发送

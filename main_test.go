@@ -2,8 +2,32 @@ package main
 
 import (
 	"log/slog"
+	"net/http"
 	"testing"
 )
+
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	h := http.NewServeMux()
+	srv := newHTTPServer(":0", h)
+	if srv.Handler != h {
+		t.Fatal("Handler 未透传")
+	}
+	if srv.ReadHeaderTimeout <= 0 {
+		t.Fatal("ReadHeaderTimeout 必须大于 0，避免慢头攻击")
+	}
+	if srv.ReadTimeout <= 0 {
+		t.Fatal("ReadTimeout 必须大于 0，避免慢 body 无限占住请求")
+	}
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout=%v，流式响应需要保持 0", srv.WriteTimeout)
+	}
+	if srv.IdleTimeout <= 0 {
+		t.Fatal("IdleTimeout 必须大于 0")
+	}
+	if srv.ReadTimeout <= srv.ReadHeaderTimeout {
+		t.Fatal("ReadTimeout 应覆盖整个请求体读取，需大于 ReadHeaderTimeout")
+	}
+}
 
 func TestLogLevelFromEnv(t *testing.T) {
 	cases := []struct {
