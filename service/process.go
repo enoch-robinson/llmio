@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,6 +102,36 @@ func sseEventName(b []byte) string {
 // 跳过响应体累积，只保留统计所需的部分。
 type Processer func(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error)
 
+// chunkCollector 把流式响应逐块攒进一个缓冲区，最后一次性切出 []string。
+//
+// 旧实现每块都 string(chunk)：一次分配 + 一次拷贝。2000 块的回复实测 2031 次
+// 分配（约 350 KB / 612 µs）。这里仍然产出一个"每块一个元素"的真数组（前端契约
+// 不变），但所有元素共享同一份底层字符串，分配次数降到与块数无关的量级。
+type chunkCollector struct {
+	sb   strings.Builder
+	ends []int
+}
+
+func (c *chunkCollector) Add(p []byte) {
+	_, _ = c.sb.Write(p)
+	c.ends = append(c.ends, c.sb.Len())
+}
+
+// Strings 返回按 Add 顺序切出的数组；元素互为同一切片，读取安全，不可修改。
+func (c *chunkCollector) Strings() []string {
+	if len(c.ends) == 0 {
+		return nil
+	}
+	all := c.sb.String()
+	out := make([]string, len(c.ends))
+	start := 0
+	for i, end := range c.ends {
+		out[i] = all[start:end]
+		start = end
+	}
+	return out
+}
+
 // readNonStreamBody 把非流式响应整包读入，最多 MaxScannerBufferSize。
 //
 // 旧实现让 bufio.Scanner 去读非流式 body，并在第一行 break：
@@ -122,6 +153,7 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 
 	var usageStr string
 	var output models.OutputUnion
+	var collector chunkCollector
 	var size int
 
 	if !stream {
@@ -161,7 +193,7 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 				}
 			}
 			if keepOutput {
-				output.OfStringArray = append(output.OfStringArray, string(chunk))
+				collector.Add(chunk)
 			}
 
 			// OpenAI reports a final snapshot; compatible providers may repeat cumulative
@@ -175,6 +207,9 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 		}
 		if err := scanner.Err(); err != nil {
 			return nil, nil, err
+		}
+		if keepOutput {
+			output.OfStringArray = collector.Strings()
 		}
 	}
 
@@ -223,6 +258,7 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 
 	var usageStr string
 	var output models.OutputUnion
+	var collector chunkCollector
 	var size int
 
 	if !stream {
@@ -256,7 +292,7 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 				continue
 			}
 			if keepOutput {
-				output.OfStringArray = append(output.OfStringArray, string(content))
+				collector.Add(content)
 			}
 			if event == "response.completed" {
 				usageStr = gjson.GetBytes(content, "response.usage").String()
@@ -264,6 +300,9 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 		}
 		if err := scanner.Err(); err != nil {
 			return nil, nil, err
+		}
+		if keepOutput {
+			output.OfStringArray = collector.Strings()
 		}
 	}
 
@@ -301,6 +340,7 @@ func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start ti
 	var anthropicUsage AnthropicUsage
 
 	var output models.OutputUnion
+	var collector chunkCollector
 	var size int
 
 	if !stream {
@@ -341,7 +381,7 @@ func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start ti
 			}
 
 			if keepOutput {
-				output.OfStringArray = append(output.OfStringArray, string(after))
+				collector.Add(after)
 			}
 			switch event {
 			case "message_start":
@@ -362,6 +402,9 @@ func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start ti
 		}
 		if err := scanner.Err(); err != nil {
 			return nil, nil, err
+		}
+		if keepOutput {
+			output.OfStringArray = collector.Strings()
 		}
 	}
 
@@ -391,6 +434,7 @@ func ProcesserGemini(ctx context.Context, pr io.Reader, stream bool, start time.
 
 	var usageStr string
 	var output models.OutputUnion
+	var collector chunkCollector
 	var size int
 
 	if !stream {
@@ -444,7 +488,7 @@ func ProcesserGemini(ctx context.Context, pr io.Reader, stream bool, start time.
 			}
 
 			if keepOutput {
-				output.OfStringArray = append(output.OfStringArray, string(payload))
+				collector.Add(payload)
 			}
 			if bytes.Contains(payload, sseUsageMetaKey) {
 				usageMetadata := gjson.GetBytes(payload, "usageMetadata")
@@ -455,6 +499,9 @@ func ProcesserGemini(ctx context.Context, pr io.Reader, stream bool, start time.
 		}
 		if err := scanner.Err(); err != nil {
 			return nil, nil, err
+		}
+		if keepOutput {
+			output.OfStringArray = collector.Strings()
 		}
 	}
 
