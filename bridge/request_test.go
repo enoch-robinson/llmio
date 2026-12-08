@@ -402,6 +402,25 @@ func TestOpenAIToAnthropicAcceptsHarmlessHints(t *testing.T) {
 	requireNote(t, notes, NoteDroppedUser)
 }
 
+func TestOpenAIToAnthropicNotesMessageName(t *testing.T) {
+	// Anthropic 的消息没有说话人标签位。name 是提示语义的一部分，丢掉要留痕；
+	// 内容本身必须原样翻过去，不能因为多了一个 name 就拒绝整条请求。
+	out, notes := toAnthropic(t, `{
+		"messages": [{"role": "user", "name": "alice", "content": "hi"}],
+		"max_tokens": 10
+	}`, Options{})
+
+	msgs := out["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("消息不该被丢: %v", out)
+	}
+	content := msgs[0].(map[string]any)["content"].([]any)
+	if content[0].(map[string]any)["text"] != "hi" {
+		t.Fatalf("正文没搬过去: %v", out)
+	}
+	requireNote(t, notes, NoteDroppedMessageName)
+}
+
 func TestOpenAIToAnthropicTopK(t *testing.T) {
 	// top_k 不是 OpenAI 官方参数，但兼容实现普遍照收。Anthropic 有同名的 top_k 且语义一致，
 	// 所以这里要**搬过去**：既有实现里它是被静默吞掉的（连字段都没声明），而"能搬却不搬"

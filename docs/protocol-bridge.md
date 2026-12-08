@@ -80,6 +80,8 @@ OpenCode 那类上游把这条路堵死了一半：
 | `presence_penalty` / `frequency_penalty` ≠ 0 | **拒绝** | Anthropic 无此参数 |
 | `logprobs:true` / `top_logprobs` | **拒绝** | 同上 |
 | `user` / `seed` / `top_logprobs:0` | （丢，记 `Note`） | 原则 2 |
+| `messages[].name` | （丢，记 `Note`） | Anthropic 的消息没有说话人标签位；值会影响提示语义，不能静默吞掉 |
+| `stream_options` | （丢） | Anthropic 的流式收尾**必然**带 `usage`，OpenAI 侧的 `include_usage` 诉求已被满足，不构成有损改写 |
 
 ### 3.2 tool_result 必须合并（最容易踩的一处）
 

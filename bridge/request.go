@@ -260,6 +260,10 @@ func openAIMessagesToAnthropic(msgs []OpenAIMessage, notes *[]Note) (string, []A
 	turns := make([]anthropicTurn, 0, len(msgs))
 
 	for i, m := range msgs {
+		if m.Name != "" {
+			// Anthropic 没有 speaker name 位。值影响提示语义，不能当扩展字段吞掉。
+			*notes = append(*notes, NoteDroppedMessageName)
+		}
 		switch m.Role {
 		case "system", "developer":
 			// developer 是 system 的新名字，语义相同

@@ -54,6 +54,10 @@ const (
 	NoteDroppedSeed Note = "dropped_seed"
 	// NoteDroppedUser 丢掉了 user（滥用追踪提示，无对应）。
 	NoteDroppedUser Note = "dropped_user"
+	// NoteDroppedMessageName 丢掉了 messages[].name（说话人标签）。Anthropic 的
+	// MessageParam 只有 role/content，没有对应的 name 位；它会影响模型对"谁在说"
+	// 的判断，属于软提示，丢掉要记一笔而不是静默吞掉。
+	NoteDroppedMessageName Note = "dropped_message_name"
 	// NoteDroppedTopK 丢掉了 top_k（Anthropic 专有，上游没有对应参数）。
 	NoteDroppedTopK Note = "dropped_top_k"
 	// NoteDroppedThinking 丢掉了 thinking 相关字段（上游协议里没有这一档）。
