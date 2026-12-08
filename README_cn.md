@@ -227,6 +227,8 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
 [docs/db-compression-phase7.md](docs/db-compression-phase7.md)（整库重整、自适应批量，以及重整
 期间写入请求的实测代价）、
 [docs/db-compression-safety.md](docs/db-compression-safety.md)（帧格式与安全边界）。
+“改用逐行标准 gzip”这一方案按实测体积评估后已否决，见
+[docs/db-compression-replacement-evaluation.md](docs/db-compression-replacement-evaluation.md)。
 
 ## 配额与余量
 

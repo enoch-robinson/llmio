@@ -299,6 +299,8 @@ reclamation), [docs/db-compression-phase6.md](docs/db-compression-phase6.md) (ba
 body columns), [docs/db-compression-phase7.md](docs/db-compression-phase7.md) (rebuild, adaptive
 reclamation batches, and what a rebuild costs concurrent write requests), and
 [docs/db-compression-safety.md](docs/db-compression-safety.md) (frame format and safety boundaries).
+A standard per-row gzip replacement was evaluated and rejected on measured storage cost; see
+[docs/db-compression-replacement-evaluation.md](docs/db-compression-replacement-evaluation.md).
 
 ## Quota & Balance
 
