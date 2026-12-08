@@ -53,6 +53,7 @@ func setupLogsHandlerDB(t *testing.T) {
 	t.Cleanup(func() {
 		models.DB = prev
 		// 先关连接再让 t.TempDir 清理（Windows 上文件被占用会导致清理失败）
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

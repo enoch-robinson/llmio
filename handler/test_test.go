@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,10 +14,25 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
+
+// flushAsyncLogs 在测试关库前把请求日志的异步写入器排空。
+//
+// 日志现在由进程级写入器落库；测试关掉临时库、t.TempDir 开始删目录时，
+// 它可能还在写最后一笔，SQLite 随即在目录里重建 journal，表现为
+// "TempDir RemoveAll cleanup: directory not empty"（与测试断言无关的假失败）。
+func flushAsyncLogs(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := service.FlushLogWriter(ctx); err != nil {
+		t.Logf("异步日志未在关库前排空: %v", err)
+	}
+}
 
 // 这一组测试钉住两处"测试端点与真实转发不是同一条路"的地方：
 //
@@ -83,6 +99,7 @@ func setupTestHandlerDB(t *testing.T, providerType, providerConfig, proxy string
 	models.DB = db
 	t.Cleanup(func() {
 		models.DB = prev
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

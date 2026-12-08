@@ -42,6 +42,11 @@ func setupRecorderDB(t *testing.T) *gorm.DB {
 // resetRecorderForTest 清空在途表并把分配器重新打开播种。
 // 包级状态会跨测试泄漏，必须显式复位，否则 id 会越界到上一个库的 MAX 之上。
 func resetRecorderForTest() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = theLogWriter.shutdown(ctx)
+	cancel()
+	theLogWriter = newLogWriter()
+
 	theRecorder.mu.Lock()
 	theRecorder.inflight = make(map[uint]models.ChatLog)
 	theRecorder.closed = false

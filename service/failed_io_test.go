@@ -37,6 +37,9 @@ func TestSaveFailedLogWritesIOWhenEnabled(t *testing.T) {
 	if logId == 0 {
 		t.Fatal("logId should be nonzero")
 	}
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatalf("FlushLogWriter: %v", err)
+	}
 
 	var cl models.ChatLog
 	if err := models.DB.First(&cl, logId).Error; err != nil {
@@ -83,6 +86,9 @@ func TestSaveFailedLogNoIOWhenDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("saveFailedLog: %v", err)
 	}
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatalf("FlushLogWriter: %v", err)
+	}
 
 	var cl models.ChatLog
 	if err := models.DB.First(&cl, logId).Error; err != nil {
@@ -101,7 +107,7 @@ func TestSaveFailedLogNoIOWhenDisabled(t *testing.T) {
 	}
 }
 
-func TestRecordRetryLogWritesIOWhenEnabled(t *testing.T) {
+func TestEnqueueFailedLogWritesIOWhenEnabled(t *testing.T) {
 	setupFailedIOTestDB(t)
 
 	ctx := context.Background()
@@ -115,11 +121,12 @@ func TestRecordRetryLogWritesIOWhenEnabled(t *testing.T) {
 	}
 	log = log.WithError(fmt.Errorf("upstream 500"))
 
-	ch := make(chan retryLogEntry, 1)
-	ch <- retryLogEntry{Log: log, Raw: raw}
-	close(ch)
-
-	RecordRetryLog(ctx, ch)
+	if err := enqueueLog(ctx, log, true, raw, nil); err != nil {
+		t.Fatalf("enqueueLog: %v", err)
+	}
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatalf("FlushLogWriter: %v", err)
+	}
 
 	var cl models.ChatLog
 	if err := models.DB.Where("name = ?", "claude-3").First(&cl).Error; err != nil {

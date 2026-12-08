@@ -188,7 +188,11 @@ func TestModelRouteCacheNotFound(t *testing.T) {
 	if _, err := ProvidersWithMetaBymodelsName(ctx, consts.StyleOpenAI, before); err == nil {
 		t.Fatal("负结果不缓存：二次调用仍应报错")
 	}
-	// 每次未命中都各落一条失败日志，行为与加缓存前一致
+	// 每次未命中都各落一条失败日志，行为与加缓存前一致。
+	// 失败日志现在是异步落库，先等队列排空再查。
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatalf("等待失败日志落库: %v", err)
+	}
 	failed, err := gorm.G[models.ChatLog](models.DB).Where("name = ?", "gpt-missing").Count(ctx, "id")
 	if err != nil {
 		t.Fatalf("Count: %v", err)

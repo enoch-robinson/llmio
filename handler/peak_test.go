@@ -42,6 +42,7 @@ func setupPeakHandlerDB(t *testing.T) {
 	t.Cleanup(func() {
 		models.DB = prev
 		service.InvalidatePeakCalendar()
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

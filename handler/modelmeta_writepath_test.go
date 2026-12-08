@@ -58,6 +58,7 @@ func setupWritePathDB(t *testing.T) {
 	models.DB = db
 	t.Cleanup(func() {
 		models.DB = prev
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

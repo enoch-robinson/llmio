@@ -61,6 +61,7 @@ func setupErrstageDB(t *testing.T, baseURL string) {
 	t.Cleanup(service.InvalidateModelRouteCache)
 	t.Cleanup(func() {
 		models.DB = prev
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

@@ -31,6 +31,7 @@ func setupCountTokensDB(t *testing.T) {
 	t.Cleanup(func() {
 		models.DB = prev
 		InvalidateCountTokensConfig()
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

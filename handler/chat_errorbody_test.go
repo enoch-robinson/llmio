@@ -62,6 +62,7 @@ func setupErrorBodyDB(t *testing.T, baseURL, errorMatcher string) {
 	t.Cleanup(service.InvalidateModelRouteCache)
 	t.Cleanup(func() {
 		models.DB = prev
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

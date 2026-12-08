@@ -103,7 +103,17 @@ func (r *logRecorder) begin(log models.ChatLog) (uint, bool) {
 // 重试；重试的那几轮把 IO 退回明文（SkipCompress），与旧 createChatIO 的策略一致——
 // "压缩是优化，IO 记录是观测"，不该因为压缩失败把整条记录拖挂。
 func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
+	return finishLogWithDB(ctx, models.DB, log, ioStored, ioInput, ioOutput)
+}
+
+// finishLogWithDB 是 FinishLog 的显式库句柄版本。异步写入器持有一个入队时的
+// 库快照：批次真正落库时，包级 models.DB 可能已经指向另一个库（测试换库），
+// 不能拿它兜底。
+func finishLogWithDB(ctx context.Context, db *gorm.DB, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
 	defer theRecorder.finish(log.ID)
+	if db == nil {
+		return errors.New("log recorder: no database")
+	}
 
 	log.Status = terminalStatus(log.Status)
 
@@ -114,7 +124,7 @@ func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput [
 	deferPack := deferPackHotPath.Load()
 	var prepared *models.PreparedBodies
 	if ioStored && !deferPack {
-		p, err := models.PrepareHotPathBody(ctx, models.DB, ioInput)
+		p, err := models.PrepareHotPathBody(ctx, db, ioInput)
 		if err != nil {
 			// 预处理失败不应让日志整条丢失：退回原来的事务内压缩路径。
 			// 这里的错误多半是读块表撞锁，重试/明文兜底由下面的事务与重试轮次处理。
@@ -129,7 +139,7 @@ func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput [
 		if attempt > 0 {
 			sleepBackoff(ctx, attempt)
 		}
-		err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			// ID 由 BeginLog 预分配，这里显式带上。Create 在 ID 已被使用时不会
 			// 失败（SQLite 直接报主键冲突）——这正是我们想要的：重复提交可见，
 			// 也保证了 id 与内存里那条在途记录是同一个。
@@ -291,10 +301,22 @@ func allocLogID(ctx context.Context) (uint, error) {
 // 只播种、不消费 ID。失败直接返回错误让 main 决定是否退出——带着一个会撞主键的
 // 分配器继续跑，只会制造静默丢日志。
 func InitLogRecorder(ctx context.Context) error {
-	return seedLogID(ctx)
+	if err := seedLogID(ctx); err != nil {
+		return err
+	}
+	theLogWriter.ensureStarted()
+	return nil
 }
 
-// ShutdownLogRecorder 停止接收新请求并清空在途注册表。
+// ShutdownLogRecorder 停止接收新请求、排空异步写入器，并清空在途注册表。
+//
+// 排空有上限：进程退出时不能为了几行观测把整个退出流程挂住。超时后仍未写完
+// 的日志随进程消失——这是"日志是观测"这条总原则的一部分。
 func ShutdownLogRecorder() {
 	theRecorder.finishAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := theLogWriter.shutdown(ctx); err != nil {
+		slog.Warn("日志写入器排空超时", "error", err)
+	}
 }

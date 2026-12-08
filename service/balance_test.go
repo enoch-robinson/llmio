@@ -222,6 +222,9 @@ func TestRecordLogPreservesBackupFlag(t *testing.T) {
 		return &models.ChatLog{FirstChunkTime: time.Second, Size: 7}, &models.OutputUnion{}, nil
 	}
 	RecordLog(ctx, time.Now(), io.NopCloser(strings.NewReader("data")), processer, logId, Before{}, false, NewBridgeNotes())
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatalf("等待日志落库: %v", err)
+	}
 
 	got, err := gorm.G[models.ChatLog](models.DB).Where("id = ?", logId).First(ctx)
 	if err != nil {
@@ -251,15 +254,11 @@ func mustLogID(t *testing.T) uint {
 	return id
 }
 
-// BalanceChat 返回时，重试日志协程必须已经写完。
+// BalanceChat 返回时，重试日志可以还在写库：日志是观测，不是请求的前置条件。
 //
-// 它是请求自己派生的 goroutine，不能在响应返回后还去碰数据库：CI 上就见过
-// 测试结束、临时库已清空之后它才写库（"attempt to write a readonly database"
-// 与 TempDir 清理报 "directory not empty"），表现为随机失败的 TestBalanceChat*。
-//
-// 这里不靠"返回后立刻查库"来碰运气：给 chat_logs 的写入挂一个会阻塞的 GORM
-// 回调，只要 BalanceChat 在日志写完前返回，用例就会失败。
-func TestBalanceChatWaitsForRetryLogWrites(t *testing.T) {
+// 给 chat_logs 的写入挂一个会阻塞的 GORM 回调，模拟"库写不动"。BalanceChat
+// 必须先返回；写入器晚一步再把这批日志落库。旧实现会卡在回调上等日志写完。
+func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 	setupBalanceTestDB(t)
 
 	blocked := make(chan struct{})
@@ -290,19 +289,17 @@ func TestBalanceChatWaitsForRetryLogWrites(t *testing.T) {
 	}()
 
 	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("BalanceChat 仍未返回")
+	}
+	select {
 	case <-blocked:
 	case <-time.After(5 * time.Second):
 		t.Fatal("失败尝试的日志没有进入写库阶段")
 	}
-	select {
-	case <-done:
-		t.Fatal("BalanceChat 在重试日志写完前就返回了")
-	case <-time.After(200 * time.Millisecond):
-	}
 	close(release)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("释放写库后 BalanceChat 仍未返回")
+	if err := FlushLogWriter(context.Background()); err != nil {
+		t.Fatalf("FlushLogWriter: %v", err)
 	}
 }

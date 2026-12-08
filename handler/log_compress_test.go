@@ -77,6 +77,7 @@ func setupCompressHandlerDB(t *testing.T) {
 		awaitReclaimIdle(t)
 		models.DB = prevDB
 		models.DBPath = prevPath
+		flushAsyncLogs(t)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

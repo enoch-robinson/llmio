@@ -122,11 +122,9 @@ func waitChatLogs(t *testing.T, name string, want int) []models.ChatLog {
 	return nil
 }
 
-// waitForFailRows 只等异步落库写完、不做内容断言。retryLog 的 channel 在
-// BalanceChat 返回前已关闭，见到期望行数即代表全部 SaveChatLog 完成、
-// goroutine 不会再碰库文件——不等到这一点，t.TempDir 的 RemoveAll 可能与
-// 最后一次写并发，Linux 上会以 "directory not empty" 把测试标成失败
-// （CI 实测：TestBalanceChat429NotSelfHealed 因此 flaky）。
+// waitForFailRows 只等异步落库写完、不做内容断言。失败日志由全局写入器落库，
+// 不等齐就关临时库会让写入器撞上已关闭的连接，Linux 上可能以
+// "directory not empty" 把测试标成失败。
 func waitForFailRows(t *testing.T, name string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -355,29 +353,9 @@ func TestBalanceChat429NotSelfHealed(t *testing.T) {
 	waitForFailRows(t, "gpt-selfheal", 1)
 }
 
-// retryLogCapacity 要装得下最坏情况：每轮 maxDrops 次删参 + 1 次降级 + 1 次终判。
-// 旧容量 MaxRetry*(1+SelfHealMaxDrops) 少 MaxRetry 个位置。
-func TestRetryLogCapacityCoversWorstCase(t *testing.T) {
-	for _, tc := range []struct{ maxRetry, maxDrops int }{{1, 3}, {2, 3}, {5, 1}, {3, 0}, {0, 3}} {
-		retry := max(tc.maxRetry, 1)
-		drops := tc.maxDrops
-		if drops < 1 {
-			drops = SelfHealMaxDrops
-		}
-		if got, want := retryLogCapacity(tc.maxRetry, tc.maxDrops), retry*(drops+2); got != want {
-			t.Fatalf("retryLogCapacity(%d, %d) = %d, want %d", tc.maxRetry, tc.maxDrops, got, want)
-		}
-		if tc.maxRetry > 0 && tc.maxDrops == SelfHealMaxDrops {
-			if old := tc.maxRetry * (1 + SelfHealMaxDrops); retryLogCapacity(tc.maxRetry, tc.maxDrops) <= old {
-				t.Fatalf("容量应严格大于旧实现 %d", old)
-			}
-		}
-	}
-}
-
-// 最坏情况真的会发生：同一轮里 3 次删参 + 1 次降级 + 1 次终判 = 5 条失败日志，
-// 恰好是 retryLogCapacity(1, 3)。旧容量 4 装不下，第 5 条要等日志协程写完库才能入队。
-func TestBalanceChatWorstCaseFillsRetryLogCapacity(t *testing.T) {
+// 最坏情况真的会发生：同一轮里 3 次删参 + 1 次降级 + 1 次终判 = 5 条失败日志。
+// 异步写入器一次全部收下，不靠"给 channel 留够容量"这种脆弱算式。
+func TestBalanceChatWorstCaseStillWritesAllFailRows(t *testing.T) {
 	setupSelfHealChatDB(t)
 	up := &pickyUpstream{errors: []string{
 		"Unrecognized request argument supplied: top_k",
@@ -400,7 +378,7 @@ func TestBalanceChatWorstCaseFillsRetryLogCapacity(t *testing.T) {
 	if up.requestCount() != 5 {
 		t.Fatalf("上游应收 5 发（3 删参 + 1 降级 + 1 终判），实得 %d", up.requestCount())
 	}
-	rows := waitChatLogs(t, "gpt-selfheal", retryLogCapacity(1, SelfHealMaxDrops))
+	rows := waitChatLogs(t, "gpt-selfheal", 5)
 	var fails int
 	for _, r := range rows {
 		if r.Status == consts.StatusError {

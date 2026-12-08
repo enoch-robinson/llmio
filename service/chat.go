@@ -26,13 +26,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// retryLogEntry 是失败重试日志的载体：除了 ChatLog 本身，还要把**这次请求的原始请求体**
-// 一并带上，以便在 ioLog 开关打开时把请求体写进 chat_ios.input（不写响应）。
-type retryLogEntry struct {
-	Log models.ChatLog
-	Raw []byte
-}
-
 // 撞锁重试的三个常数。
 //
 // 一次 SQLITE_BUSY 至少要等满驱动的 busy_timeout（5000ms）才会返回，所以次数
@@ -68,10 +61,11 @@ func sleepBackoff(ctx context.Context, attempt int) {
 	}
 }
 
-// saveFailedLog 为"未进入 BalanceChat"的失败路径（模型不存在、无可用提供商）落一条
+// saveFailedLog 为"未进入 BalanceChat"的失败路径（模型不存在、无可用提供商）登记一条
 // error 日志，并在 ioLog 开关打开时一并写入 ChatIO.Input。返回新日志 ID。
 //
-// 这是一个"压缩过的完整请求"：没有在途阶段，直接一次落库（单事务）。
+// 这是"压缩过的完整请求"：没有在途阶段，终态直接进异步写入队列。
+// 它绝不在请求路径上等数据库——失败日志不是失败响应的前置条件。
 func saveFailedLog(ctx context.Context, style string, before Before, errMsg string) (uint, error) {
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
@@ -90,7 +84,7 @@ func saveFailedLog(ctx context.Context, style string, before Before, errMsg stri
 		ChatIO:    authKeyIOLog,
 		Error:     errMsg,
 	}
-	if ferr := FinishLog(ctx, log, authKeyIOLog, before.raw, nil); ferr != nil {
+	if ferr := enqueueLog(ctx, log, authKeyIOLog, before.raw, nil); ferr != nil {
 		return 0, ferr
 	}
 	return id, nil
@@ -147,36 +141,11 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// range 0 一次都不迭代，整条请求会以 "All retry failed" 秒挂。
 	maxRetry := max(providersWithMeta.MaxRetry, 1)
 
-	// 自愈策略在重试循环外读一次；删参预算同时决定下面日志通道的容量。
+	// 自愈策略在重试循环外读一次；删参预算决定内层最多降级几次。
 	selfHeal := GetSelfHealPolicy(ctx)
 	healDrops := selfHeal.MaxDrops
 	if healDrops <= 0 {
 		healDrops = SelfHealMaxDrops
-	}
-
-	// 收集重试过程中的err日志。容量见 retryLogCapacity：通道打满会阻塞转发路径
-	// （RecordRetryLog 是同步写库的）。懒初始化：成功路径（常见情况）不分配通道、
-	// 也不起 goroutine。
-	var retryLog chan retryLogEntry
-	var retryLogDone chan struct{}
-	// 返回前等日志协程写完：它是本请求派生出来的，不该活过调用方。
-	// 不等待的话，HTTP 响应已经发出、DB 连接可能已被关闭（测试里就是关临时库），
-	// 那条 goroutine 还会晚一步去写库。
-	defer func() {
-		if retryLog != nil {
-			close(retryLog)
-			<-retryLogDone
-		}
-	}()
-	startRetryLog := func() {
-		if retryLog == nil {
-			retryLog = make(chan retryLogEntry, retryLogCapacity(maxRetry, healDrops))
-			retryLogDone = make(chan struct{})
-			go func() {
-				defer close(retryLogDone)
-				RecordRetryLog(context.Background(), retryLog)
-			}()
-		}
 	}
 
 	// 主池与备用池各自独立构建：备用关联不参与日常轮询，
@@ -234,11 +203,15 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// lastErr 一并收下：全部尝试耗尽后客户端只拿得到一句 "All retry failed"，
 	// 真实原因（预检拒绝的原文、上游的 400 报文）必须跟着透出去，否则排查
 	// 只能进库里翻 chat_logs.error。
+	// fail 只入队、不落库：失败日志的持久化不能反过来拖住"快速失败"。
+	// 入队失败（队列满/记录器关闭）只记一条错误；客户端的真实失败原因仍由
+	// lastErr 透出，不依赖日志是否写成功。
 	fail := func(err error, currentLog models.ChatLog) {
 		lastErr = err
-		startRetryLog()
 		currentLog.BridgeNotes = bridgeNotes.String()
-		retryLog <- retryLogEntry{Log: currentLog.WithError(err), Raw: before.raw}
+		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
+			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
+		}
 	}
 
 	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话��，
@@ -780,45 +753,16 @@ func deleteSessionID(raw []byte) ([]byte, error) {
 	return deleted, nil
 }
 
-// retryLogCapacity 重试日志通道的容量：整个请求最多 fail 这么多次，打满即阻塞。
-//
-// 每轮外层迭代最多 fail maxDrops+2 次——自愈内层每删一个参数推一条、工具内容
-// 降级一条、终局一条；建请求 / 发请求 / ErrorMatcher / bridge 失败这些分支一轮只
-// 可能发生其一，仍在这个上界内。旧实现按 MaxRetry*(1+SelfHealMaxDrops) 算，比
-// 实际需要少 MaxRetry 个位置：自愈与降级同时打满时最后一条要等日志协程写完库
-// 才能入队，转发路径在那一拍卡住。
-func retryLogCapacity(maxRetry, maxDrops int) int {
-	if maxRetry < 1 {
-		maxRetry = 1
-	}
-	if maxDrops < 1 {
-		maxDrops = SelfHealMaxDrops
-	}
-	return maxRetry * (maxDrops + 2)
-}
-
-func RecordRetryLog(ctx context.Context, retryLog chan retryLogEntry) {
-	for entry := range retryLog {
-		log := entry.Log
-		// 失败重试的日志带 ChatIO 时把请求体一起落，仍是单事务。
-		if err := FinishLog(ctx, log, log.ChatIO, entry.Raw, nil); err != nil {
-			slog.Error("save chat log error", "error", err)
-		}
-	}
-}
-
-// RecordLog 是请求的**记录路径**：读完响应、把终态写回日志。
+// RecordLog 是请求的**记录路径**：读完响应、把终态交给异步写入器。
 //
 // 它跑在 handler 起的后台 goroutine 里（context.Background），所以这里的任何失败
 // 都不该反过来影响已经发给客户端的响应。2026-10-17 线上教训：数据库被锁住时，
 // 这里把错误抛给"把请求标成 error"的分支，于是**成功的聊天全被记成失败**。
 //
-// 现在只有**一次**落库：终端状态与 IO 一起、放进一个事务（见 FinishLog）。
-//  1. 读响应失败 → 落一条 error（仍然是一次事务，带 IO）；
-//  2. 读成功 → 落一条 success；
-//  3. 撞锁重试整笔事务——要么整条记录在，要么不在，不存在"状态写进去了、IO 没写"。
+// 终态与 IO 一起入队，由 logWriter 放进同一个事务。请求协程只负责把响应读完
+// 并把记录交出去，不在自己的栈上等数据库。
 //
-// IO 记录失败只降级（FinishLog 在重试轮次里退回明文），不改请求结论。
+// IO 记录失败只降级（写入器的重试轮次会退回明文），不改请求结论。
 func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, processer Processer, logId uint, before Before, ioLog bool, bridgeNotes *BridgeNotes) {
 	defer reader.Close()
 
@@ -849,8 +793,8 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	if err != nil {
 		inflight.Status = consts.StatusError
 		inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()
-		if ferr := FinishLog(ctx, inflight, ioLog, before.raw, nil); ferr != nil {
-			slog.Error("record log error", "log_id", logId, "error", ferr)
+		if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, nil); ferr != nil {
+			slog.Error("enqueue log error", "log_id", logId, "error", ferr)
 		}
 		return
 	}
@@ -863,8 +807,8 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 协议互转的记账：响应侧要到流读完才完整，所以在这里（日志落库前）取
 	inflight.BridgeNotes = bridgeNotes.String()
 
-	if ferr := FinishLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {
-		slog.Error("record log error", "log_id", logId, "error", ferr)
+	if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {
+		slog.Error("enqueue log error", "log_id", logId, "error", ferr)
 	}
 }
 
