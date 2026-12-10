@@ -198,8 +198,8 @@ export async function getModels(params: ModelQuery = {}): Promise<PaginatedRespo
   return apiRequest<PaginatedResponse<Model>>(query ? `/models?${query}` : '/models');
 }
 
-export async function getModelOptions(): Promise<Model[]> {
-  return apiRequest<Model[]>('/models/select');
+export async function getModelOptions(type?: string): Promise<Model[]> {
+  return apiRequest<Model[]>(type ? `/models/select?type=${encodeURIComponent(type)}` : '/models/select');
 }
 
 export async function createModel(model: {

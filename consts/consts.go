@@ -3,10 +3,11 @@ package consts
 type Style = string
 
 const (
-	StyleOpenAI    Style = "openai"
-	StyleOpenAIRes Style = "openai-res"
-	StyleAnthropic Style = "anthropic"
-	StyleGemini    Style = "gemini"
+	StyleOpenAI          Style = "openai"
+	StyleOpenAIRes       Style = "openai-res"
+	StyleOpenAIDecisions Style = "openai-decisions"
+	StyleAnthropic       Style = "anthropic"
+	StyleGemini          Style = "gemini"
 )
 
 const (

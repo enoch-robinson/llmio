@@ -120,6 +120,8 @@ func ProviderTestHandler(c *gin.Context) {
 		testBody = []byte(testAnthropic)
 	case consts.StyleOpenAIRes:
 		testBody = []byte(testOpenAIRes)
+	case consts.StyleOpenAIDecisions:
+		testBody = []byte(`{"input":"The package arrived damaged.","questions":[{"name":"damage","type":"predicate","instructions":"Was the package damaged?"}]}`)
 	case consts.StyleGemini:
 		testBody = []byte(testGemini)
 	default:

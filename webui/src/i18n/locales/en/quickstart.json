@@ -11,6 +11,7 @@
     "api_format_placeholder": "Select format",
     "model": "Model",
     "model_placeholder": "Select model",
+    "no_decision_model": "Configure an OpenAI Decisions model route available to the selected key to see an example.",
     "base_url": "Base URL",
     "api_key": "API key",
     "api_key_placeholder": "Select API key",

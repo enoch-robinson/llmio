@@ -24,6 +24,7 @@ LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (o
 ![LLMIO 架构图](./docs/llmio.svg)
 
 ## 功能特性
+- **OpenAI Decisions**：通过 `POST /v1/decisions` 原生调用判断、分类和评分模型，保留逐题答案和概率。见[配置、接口及验收说明](docs/openai-decisions.md)。
 - **统一 API**：兼容 OpenAI Chat Completions、OpenAI Responses 、Gemini Native 与 Anthropic Messages 格式，支持透传流式与非流式响应。
 - **协议互转**：客户端协议与上游协议不一致时自动翻译（OpenAI ⇄ Anthropic，含流式事件），转换边界内的字段要么整体拒绝并换下一家、要么逐条记账，不会静默丢弃。详见[协议互转](#协议互转)。
 - **自定义请求头与会话键**：每个「模型 × 上游」关联可配置带 `{{...}}` 占位符的请求头，会话键按请求体、入站会话头、对话根哈希逐级派生并保证非空，因此强制要求会话头的上游（如 opencode）也能直接接入。详见[自定义请求头与会话键](#自定义请求头与会话键)。

@@ -7,6 +7,7 @@
     "note": "範例會使用你選擇的位址與金鑰。"
   },
   "controls": {
+    "no_decision_model": "請先設定目前金鑰可用的 OpenAI Decisions 模型路由，再查看呼叫範例。",
     "api_format": "API 格式",
     "api_format_placeholder": "選擇格式",
     "model": "模型",

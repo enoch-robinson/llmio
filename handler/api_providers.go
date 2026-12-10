@@ -41,6 +41,13 @@ var providerTemplates = []ProviderTemplate{
 		}`,
 	},
 	{
+		Type: "openai-decisions",
+		Template: `{
+			"base_url": "https://api.openai.com/v1",
+			"api_key": "YOUR_API_KEY"
+		}`,
+	},
+	{
 		Type: "openai-res",
 		Template: `{
 			"base_url": "https://api.openai.com/v1",

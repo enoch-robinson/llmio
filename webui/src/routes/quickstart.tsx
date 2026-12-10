@@ -27,7 +27,7 @@ SyntaxHighlighter.registerLanguage("bash", bash);
 SyntaxHighlighter.registerLanguage("typescript", typescript);
 SyntaxHighlighter.registerLanguage("python", python);
 
-type ApiFormat = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative";
+type ApiFormat = "openai-completions" | "openai-responses" | "openai-decisions" | "anthropic-messages" | "google-generative";
 type CodeLanguage = "curl" | "typescript" | "python";
 
 type SnippetInput = {
@@ -66,6 +66,19 @@ function buildSnippet({ apiFormat, language, model, baseUrl, apiKey, stream }: S
   const openaiRuntimeKey = `"${resolvedKey}"`;
   const anthropicRuntimeKey = `"${resolvedKey}"`;
   const geminiRuntimeKey = `"${resolvedKey}"`;
+
+  if (apiFormat === "openai-decisions") {
+    const input = "I was charged twice for one order.";
+    const questions = [{ type: "predicate", name: "duplicate_charge", instructions: "Does this ticket report a duplicate charge?" }];
+    const payload = JSON.stringify({ model, input, questions }, null, 2);
+    if (language === "curl") {
+      return `curl ${baseUrl}/decisions \\\n  -H "Authorization: Bearer ${resolvedKey}" \\\n  -H "Content-Type: application/json" \\\n  --data-binary @- <<'JSON'\n${payload}\nJSON`;
+    }
+    if (language === "python") {
+      return `from openai import OpenAI\n\nclient = OpenAI(base_url=${JSON.stringify(baseUrl)}, api_key=${JSON.stringify(resolvedKey)})\nresult = client.decisions.create(**${payload})\nprint(result.answers)`;
+    }
+    return `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: ${JSON.stringify(baseUrl)}, apiKey: ${JSON.stringify(resolvedKey)} });\nconst result = await client.decisions.create(${payload});\nconsole.log(result.answers);`;
+  }
 
   if (apiFormat === "openai-completions") {
     if (language === "curl") {
@@ -496,12 +509,13 @@ export default function Quickstart() {
   }, []);
 
   const didAutoSelectRef = useRef(false);
+  const decisions = apiFormat === "openai-decisions";
 
   useEffect(() => {
     let active = true;
     const loadModels = async () => {
       try {
-        const models = await getModelOptions();
+        const models = await getModelOptions(decisions ? "openai-decisions" : undefined);
         if (!active) return;
         const names = models
           .map((model) => model.Name)
@@ -529,7 +543,7 @@ export default function Quickstart() {
     return () => {
       active = false;
     };
-  }, [t]);
+  }, [t, decisions]);
 
   useEffect(() => {
     let active = true;
@@ -565,15 +579,15 @@ export default function Quickstart() {
   }, [apiKeyChoice, t]);
 
   const availableModels = useMemo(() => {
-    return remoteModels.length ? remoteModels : FALLBACK_MODELS;
-  }, [remoteModels]);
+    return remoteModels.length ? remoteModels : decisions ? [] : FALLBACK_MODELS;
+  }, [remoteModels, decisions]);
 
   const selectedKey = useMemo(() => {
     return availableKeys.find((item) => item.key === apiKeyChoice) ?? null;
   }, [availableKeys, apiKeyChoice]);
 
   const filteredModels = useMemo(() => {
-    if (!selectedKey || selectedKey.allowAll || !selectedKey.models?.length) {
+    if (!selectedKey || selectedKey.allowAll) {
       return availableModels;
     }
     return availableModels.filter((model) => selectedKey.models?.includes(model));
@@ -595,7 +609,9 @@ export default function Quickstart() {
     }
     return `${defaultOrigin}/gemini/v1beta`;
   }, [apiFormat, defaultOrigin]);
-  const currentModel = selectedModel || pickDefaultModel(filteredModels);
+  const currentModel = decisions
+    ? (filteredModels.includes(selectedModel) ? selectedModel : filteredModels[0] ?? "")
+    : selectedModel || pickDefaultModel(filteredModels);
 
   const resolvedApiKey = apiKeyChoice;
   const baseUrlDisplay = baseUrl;
@@ -603,6 +619,7 @@ export default function Quickstart() {
   const apiKeyCopyValue = apiKeyChoice;
 
   const snippet = useMemo(() => {
+    if (decisions && !currentModel) return t("controls.no_decision_model");
     return buildSnippet({
       apiFormat,
       language,
@@ -611,11 +628,12 @@ export default function Quickstart() {
       apiKey: resolvedApiKey,
       stream,
     });
-  }, [apiFormat, language, currentModel, baseUrl, resolvedApiKey, stream]);
+  }, [apiFormat, language, currentModel, baseUrl, resolvedApiKey, stream, decisions, t]);
 
   const formatOptions: Array<{ value: ApiFormat; label: string }> = [
     { value: "openai-completions", label: t("formats.openai_completions") },
     { value: "openai-responses", label: t("formats.openai_responses") },
+    { value: "openai-decisions", label: "OpenAI Decisions" },
     { value: "anthropic-messages", label: t("formats.anthropic_messages") },
     { value: "google-generative", label: t("formats.google_generative") },
   ];
@@ -698,8 +716,11 @@ export default function Quickstart() {
                     <Label className="text-[10px] sm:text-[11px] uppercase tracking-[0.2em] text-muted-foreground">
                       {t("controls.api_format")}
                     </Label>
-                    <Select value={apiFormat} onValueChange={(value) => setApiFormat(value as ApiFormat)}>
-                      <SelectTrigger className="h-8 sm:h-9 text-[10px] sm:text-xs">
+                    <Select value={apiFormat} onValueChange={(value) => {
+                      if ((value === "openai-decisions") !== decisions) setRemoteModels([]);
+                      setApiFormat(value as ApiFormat);
+                    }}>
+                      <SelectTrigger aria-label={t("controls.api_format")} className="h-8 sm:h-9 text-[10px] sm:text-xs">
                         <SelectValue placeholder={t("controls.api_format_placeholder")} />
                       </SelectTrigger>
                       <SelectContent>
@@ -742,7 +763,8 @@ export default function Quickstart() {
                     </Label>
                     <div className="flex h-8 sm:h-9 items-center">
                       <Switch
-                        checked={stream}
+                        disabled={decisions}
+                        checked={!decisions && stream}
                         onCheckedChange={setStream}
                       />
                     </div>

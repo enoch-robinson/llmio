@@ -375,6 +375,43 @@ func appendStreamOptions(data []byte) []byte {
 	return data
 }
 
+func BeforerOpenAIDecisions(data []byte) (*Before, error) {
+	if !gjson.ValidBytes(data) {
+		return nil, errors.New("invalid JSON")
+	}
+	root := gjson.Parse(bytesToString(data))
+	model := root.Get("model")
+	if model.Type != gjson.String || model.Str == "" {
+		return nil, errors.New("model must be a non-empty string")
+	}
+	input := root.Get("input")
+	if input.Type != gjson.String && !input.IsArray() {
+		return nil, errors.New("input must be a string or an array")
+	}
+	questions := root.Get("questions")
+	count := questions.Get("#").Int()
+	if !questions.IsArray() || count < 1 || count > 400 {
+		return nil, errors.New("questions must be an array of 1 to 400 questions")
+	}
+	if root.Get("stream").Exists() {
+		return nil, errors.New("stream is not supported for decisions")
+	}
+	session := root.Get("session_id")
+	before := &Before{Model: strings.Clone(model.Str), SessionID: strings.Clone(session.Str), hasSessionID: session.Exists(), raw: data}
+	// Only image parts are routing signals; arbitrary input_json evidence can
+	// itself contain keys like "type": "input_image".
+	if hasKey(data, jsonInputImageKey) {
+		input.ForEach(func(_, item gjson.Result) bool {
+			before.image = item.Get(`content.#(type=="input_image")`).Exists() || item.Get(`output.#(type=="input_image")`).Exists()
+			return !before.image
+		})
+		if !before.image {
+			before.image = questions.Get(`#(instructions.#(type=="input_image"))`).Exists()
+		}
+	}
+	return before, nil
+}
+
 func BeforerOpenAIRes(data []byte) (*Before, error) {
 	root := gjson.Parse(bytesToString(data))
 	var model, sessionID string

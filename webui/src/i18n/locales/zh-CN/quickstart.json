@@ -7,6 +7,7 @@
     "note": "示例将使用你选择的地址与密钥。"
   },
   "controls": {
+    "no_decision_model": "请先配置当前密钥可用的 OpenAI Decisions 模型路由，再查看调用示例。",
     "api_format": "API 格式",
     "api_format_placeholder": "选择格式",
     "model": "模型",

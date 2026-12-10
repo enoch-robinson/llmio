@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -157,6 +158,10 @@ func ResponsesHandler(c *gin.Context) {
 	chatHandler(c, service.BeforerOpenAIRes, service.ProcesserOpenAiRes, consts.StyleOpenAIRes)
 }
 
+func DecisionsHandler(c *gin.Context) {
+	chatHandler(c, service.BeforerOpenAIDecisions, service.ProcesserOpenAiRes, consts.StyleOpenAIDecisions)
+}
+
 func Messages(c *gin.Context) {
 	chatHandler(c, service.BeforerAnthropic, service.ProcesserAnthropic, consts.StyleAnthropic)
 }
@@ -245,6 +250,10 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	// 预处理、提取模型参数
 	before, err := preProcessor(reqBody)
 	if err != nil {
+		if style == consts.StyleOpenAIDecisions {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+			return
+		}
 		common.InternalServerError(c, err.Error())
 		return
 	}
@@ -277,6 +286,15 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		UserAgent: c.Request.UserAgent(),
 	}, bridgeNotes)
 	if err != nil {
+		var inputErr *service.DecisionInputError
+		if errors.As(err, &inputErr) {
+			if json.Valid(inputErr.Body) {
+				c.Data(inputErr.Status, "application/json", inputErr.Body)
+			} else {
+				c.JSON(inputErr.Status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "upstream rejected decision input"}})
+			}
+			return
+		}
 		common.InternalServerError(c, err.Error())
 		return
 	}

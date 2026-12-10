@@ -15,7 +15,8 @@ import (
 
 func OpenAIModelsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
-	models, err := service.ModelsByTypes(ctx, service.ServableTypes(consts.StyleOpenAI)...)
+	types := append(service.ServableTypes(consts.StyleOpenAI), consts.StyleOpenAIDecisions)
+	models, err := service.ModelsByTypes(ctx, types...)
 	if err != nil {
 		common.InternalServerError(c, err.Error())
 		return

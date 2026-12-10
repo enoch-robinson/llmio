@@ -28,12 +28,15 @@ type Provider interface {
 
 func New(Type, providerConfig, proxy string) (Provider, error) {
 	switch Type {
-	case consts.StyleOpenAI:
+	case consts.StyleOpenAI, consts.StyleOpenAIDecisions:
 		var openai OpenAI
 		if err := json.Unmarshal([]byte(providerConfig), &openai); err != nil {
 			return nil, errors.New("invalid openai config")
 		}
 		openai.Proxy = proxy
+		if Type == consts.StyleOpenAIDecisions {
+			return &OpenAIDecisions{openai}, nil
+		}
 		return &openai, nil
 	case consts.StyleOpenAIRes:
 		var openaiRes OpenAIRes

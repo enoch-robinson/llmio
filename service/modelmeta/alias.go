@@ -82,16 +82,18 @@ func hostAliasFor(host string) (hostAlias, bool) {
 // 候选序列的最后，并且只有在"这个上游里确实找到了这个模型"时才会被选中。
 var typeFallback = map[string]map[string]string{
 	SourceModelsDev: {
-		consts.StyleOpenAI:    "openai",
-		consts.StyleOpenAIRes: "openai",
-		consts.StyleAnthropic: "anthropic",
-		consts.StyleGemini:    "google",
+		consts.StyleOpenAI:          "openai",
+		consts.StyleOpenAIRes:       "openai",
+		consts.StyleOpenAIDecisions: "openai",
+		consts.StyleAnthropic:       "anthropic",
+		consts.StyleGemini:          "google",
 	},
 	SourceLiteLLM: {
-		consts.StyleOpenAI:    "openai",
-		consts.StyleOpenAIRes: "openai",
-		consts.StyleAnthropic: "anthropic",
-		consts.StyleGemini:    "gemini",
+		consts.StyleOpenAI:          "openai",
+		consts.StyleOpenAIRes:       "openai",
+		consts.StyleOpenAIDecisions: "openai",
+		consts.StyleAnthropic:       "anthropic",
+		consts.StyleGemini:          "gemini",
 	},
 }
 

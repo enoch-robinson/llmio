@@ -78,6 +78,15 @@ func GetModels(c *gin.Context) {
 }
 
 func GetModelList(c *gin.Context) {
+	if style := c.Query("type"); style != "" {
+		list, err := service.ModelsByTypes(c.Request.Context(), style)
+		if err != nil {
+			common.InternalServerError(c, err.Error())
+			return
+		}
+		common.Success(c, list)
+		return
+	}
 	modelsList, err := gorm.G[models.Model](models.DB).Order("id DESC").Find(c.Request.Context())
 	if err != nil {
 		common.InternalServerError(c, "Failed to get models: "+err.Error())

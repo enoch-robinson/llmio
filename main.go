@@ -114,6 +114,7 @@ func main() {
 			v1.GET("/models", handler.OpenAIModelsHandler)
 			v1.POST("/chat/completions", handler.ChatCompletionsHandler)
 			v1.POST("/responses", handler.ResponsesHandler)
+			v1.POST("/decisions", handler.DecisionsHandler)
 		}
 	}
 
@@ -147,6 +148,7 @@ func main() {
 		v1.GET("/models", authOpenAI, handler.OpenAIModelsHandler)
 		v1.POST("/chat/completions", authOpenAI, handler.ChatCompletionsHandler)
 		v1.POST("/responses", authOpenAI, handler.ResponsesHandler)
+		v1.POST("/decisions", authOpenAI, handler.DecisionsHandler)
 		v1.POST("/messages", authAnthropic, handler.Messages)
 		v1.POST("/messages/count_tokens", authAnthropic, handler.CountTokens)
 	}

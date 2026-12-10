@@ -15,11 +15,21 @@ type OpenAI struct {
 }
 
 func (o *OpenAI) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
+	return o.buildRequest(ctx, header, model, rawBody, "/chat/completions")
+}
+
+type OpenAIDecisions struct{ OpenAI }
+
+func (o *OpenAIDecisions) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
+	return o.buildRequest(ctx, header, model, rawBody, "/decisions")
+}
+
+func (o *OpenAI) buildRequest(ctx context.Context, header http.Header, model string, rawBody []byte, endpoint string) (*http.Request, error) {
 	body, contentLength, getBody, err := modelBody(rawBody, model)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/chat/completions", o.BaseURL), body)
+	req, err := http.NewRequestWithContext(ctx, "POST", o.BaseURL+endpoint, body)
 	if err != nil {
 		return nil, err
 	}

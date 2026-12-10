@@ -127,6 +127,16 @@ func doWithHeaderTimeout(ctx context.Context, client *http.Client, req *http.Req
 	return res, cancelAttempt, nil
 }
 
+// DecisionInputError retains the upstream validation status and JSON diagnostic.
+type DecisionInputError struct {
+	Status int
+	Body   []byte
+}
+
+func (e *DecisionInputError) Error() string {
+	return fmt.Sprintf("status: %d, body: %s", e.Status, e.Body)
+}
+
 // BalanceChat 按负载均衡策略转发请求。
 // 返回的 cancel 与响应体生命周期一致,调用方在响应体消费完毕后必须调用,
 // 以释放按请求包装的上游 context。
@@ -143,6 +153,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	// 自愈策略在重试循环外读一次；删参预算决定内层最多降级几次。
 	selfHeal := GetSelfHealPolicy(ctx)
+	// Decision questions and evidence must never be removed to make a retry pass.
+	canHeal := selfHeal.Enabled && style != consts.StyleOpenAIDecisions
 	healDrops := selfHeal.MaxDrops
 	if healDrops <= 0 {
 		healDrops = SelfHealMaxDrops
@@ -423,9 +435,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if rerr != nil {
 					slog.Error("read body error", "error", rerr)
 				}
+				if style == consts.StyleOpenAIDecisions && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
+					err := &DecisionInputError{Status: res.StatusCode, Body: byteBody}
+					fail(err, log)
+					return nil, nil, 0, nil, err
+				}
 
 				// 自愈判定：判据三层全过（状态码 + 短语提取 + 四道闸）才删参
-				if selfHeal.Enabled && healed < maxDrops && healableStatusCodes[res.StatusCode] {
+				if canHeal && healed < maxDrops && healableStatusCodes[res.StatusCode] {
 					if path, ok := DetectParamComplaint(res.StatusCode, byteBody); ok && PlanDrop(rawBody, path, drops) {
 						if drops == nil {
 							drops = map[string]bool{}
@@ -444,7 +461,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 工具内容数组的运行时降级：搬运过去的块数组被上游以类型错点名时，
 				// 压回纯文本（丢图、留文本）重发。与删参同一认识论——先发完整形状，
 				// 被点名拒收才降级且留痕；一条独立于删参预算（每家最多一次）
-				if selfHeal.Enabled && !downgraded && healableStatusCodes[res.StatusCode] &&
+				if canHeal && !downgraded && healableStatusCodes[res.StatusCode] &&
 					toolContentArrayPattern.MatchString(complaintText(byteBody)) {
 					if next, droppedImgs := FlattenToolContent(rawBody); droppedImgs >= 0 && !bytes.Equal(next, rawBody) {
 						downgraded = true

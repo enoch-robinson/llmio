@@ -42,6 +42,7 @@ type ModelProviderTestDialogProps = {
   testType: TestType;
   setTestType: (type: TestType) => void;
   selectedTestId: number | null;
+  supportsReactTest: boolean;
   testResults: Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
   reactTestResult: {
     loading: boolean;
@@ -59,6 +60,7 @@ export function ModelProviderTestDialog({
   testType,
   setTestType,
   selectedTestId,
+  supportsReactTest,
   testResults,
   reactTestResult,
   executeTest,
@@ -97,7 +99,7 @@ export function ModelProviderTestDialog({
             <p className="text-sm text-muted-foreground ml-6">{t('test_dialog.connectivity_desc')}</p>
 
             <div className="flex items-center space-x-2">
-              <RadioGroupItem value="react" id="react" />
+              <RadioGroupItem value="react" id="react" disabled={!supportsReactTest} />
               <Label htmlFor="react">{t('test_dialog.react')}</Label>
             </div>
             <p className="text-sm text-muted-foreground ml-6">{t('test_dialog.react_desc')}</p>

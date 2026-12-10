@@ -771,7 +771,17 @@ export default function LogChatPage() {
         </Card>
       )}
 
-      {!loadErrorMessage && chatIO && (
+      {!loadErrorMessage && chatIO?.Style === "openai-decisions" && (
+        <div className="space-y-6">
+          {([["chat_io.request_input", chatIO.Input], ["chat_io.response_output", chatIO.OfString]] as const).map(([label, raw]) => (
+            <Card key={label}>
+              <CardHeader><CardTitle>{t(label)}</CardTitle></CardHeader>
+              <CardContent>{raw ? <RawJsonPanel raw={raw} /> : t("chat_io.empty")}</CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+      {!loadErrorMessage && chatIO && chatIO.Style !== "openai-decisions" && (
         <div className="space-y-6">
           <InputSection chatIO={chatIO} style={style} />
           <OutputSection chatIO={chatIO} style={style} />

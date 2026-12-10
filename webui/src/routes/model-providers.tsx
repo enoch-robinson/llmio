@@ -534,6 +534,7 @@ export default function ModelProvidersPage() {
   });
 
   const modelPendingDelete = modelDeleteId ? models.find((model) => model.ID === modelDeleteId) ?? null : null;
+  const testProviderId = modelProviders.find(item => item.ID === selectedTestId)?.ProviderID;
 
   if (loading && models.length === 0 && providers.length === 0) return <Loading message="加载模型和提供商" />;
 
@@ -759,6 +760,7 @@ export default function ModelProvidersPage() {
         testType={testType}
         setTestType={setTestType}
         selectedTestId={selectedTestId}
+        supportsReactTest={providers.some(p => p.ID === testProviderId && p.Type === "openai")}
         testResults={testResults}
         reactTestResult={reactTestResult}
         executeTest={executeTest}
