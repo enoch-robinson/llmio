@@ -27,6 +27,7 @@ func TestServableTypes(t *testing.T) {
 		// Responses API 与 Gemini 不参与互转，一个都不多
 		{consts.StyleOpenAIRes, []string{consts.StyleOpenAIRes}},
 		{consts.StyleGemini, []string{consts.StyleGemini}},
+		{consts.StyleOpenAIDecisions, []string{consts.StyleOpenAIDecisions}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.style, func(t *testing.T) {

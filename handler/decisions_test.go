@@ -38,6 +38,14 @@ func TestDecisionsGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := gin.New()
+	router.GET("/v1/models", middleware.AuthOpenAI("gateway"), OpenAIModelsHandler)
+	listRequest := httptest.NewRequest("GET", "/v1/models", nil)
+	listRequest.Header.Set("Authorization", "Bearer gateway")
+	list := httptest.NewRecorder()
+	router.ServeHTTP(list, listRequest)
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "m-test") {
+		t.Fatalf("chat discovery returned decision-only model: %d %s", list.Code, list.Body)
+	}
 	router.POST("/v1/decisions", middleware.AuthOpenAI("gateway"), DecisionsHandler)
 	for _, tc := range []struct {
 		key, body string

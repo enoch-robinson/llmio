@@ -78,8 +78,8 @@ func GetModels(c *gin.Context) {
 }
 
 func GetModelList(c *gin.Context) {
-	if style := c.Query("type"); style != "" {
-		list, err := service.ModelsByTypes(c.Request.Context(), style)
+	if styles := c.QueryArray("type"); len(styles) > 0 {
+		list, err := service.ModelsByTypes(c.Request.Context(), styles...)
 		if err != nil {
 			common.InternalServerError(c, err.Error())
 			return

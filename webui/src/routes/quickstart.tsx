@@ -515,7 +515,9 @@ export default function Quickstart() {
     let active = true;
     const loadModels = async () => {
       try {
-        const models = await getModelOptions(decisions ? "openai-decisions" : undefined);
+        const models = decisions
+          ? await getModelOptions("openai-decisions")
+          : await getModelOptions("openai", "openai-res", "anthropic", "gemini");
         if (!active) return;
         const names = models
           .map((model) => model.Name)
@@ -609,9 +611,7 @@ export default function Quickstart() {
     }
     return `${defaultOrigin}/gemini/v1beta`;
   }, [apiFormat, defaultOrigin]);
-  const currentModel = decisions
-    ? (filteredModels.includes(selectedModel) ? selectedModel : filteredModels[0] ?? "")
-    : selectedModel || pickDefaultModel(filteredModels);
+  const currentModel = filteredModels.includes(selectedModel) ? selectedModel : filteredModels[0] ?? "";
 
   const resolvedApiKey = apiKeyChoice;
   const baseUrlDisplay = baseUrl;
