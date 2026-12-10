@@ -154,6 +154,20 @@
       "dropped_reasoning": "丢掉了思维链（reasoning）"
     }
   },
+  "decision": {
+    "title": "逐题决策结果",
+    "refusal": "该题拒答",
+    "probability": "成立概率",
+    "choice": "选中项",
+    "score": "评分",
+    "confidence": "置信度",
+    "distribution": "查看概率分布",
+    "unknown": "未识别的答案类型，请查看响应原文。",
+    "no_question": "没有可读取的题目。",
+    "no_answer": "该位置没有可读取的答案。",
+    "mismatch": "题目和答案不匹配，请核对原始 JSON。",
+    "empty": "没有可读取的题目或答案，请查看下方原始 JSON。"
+  },
   "chat_io": {
     "request_input": "请求输入",
     "response_output": "响应输出",

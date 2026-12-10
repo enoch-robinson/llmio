@@ -154,6 +154,20 @@
       "dropped_reasoning": "丟掉了思維鏈（reasoning）"
     }
   },
+  "decision": {
+    "title": "逐題決策結果",
+    "refusal": "該題拒答",
+    "probability": "成立機率",
+    "choice": "選中項目",
+    "score": "評分",
+    "confidence": "信心水準",
+    "distribution": "查看機率分布",
+    "unknown": "無法辨識答案類型，請查看回應原文。",
+    "no_question": "沒有可讀取的題目。",
+    "no_answer": "該位置沒有可讀取的答案。",
+    "mismatch": "題目與答案不符，請核對原始 JSON。",
+    "empty": "沒有可讀取的題目或答案，請查看下方原始 JSON。"
+  },
   "chat_io": {
     "request_input": "請求輸入",
     "response_output": "回應輸出",

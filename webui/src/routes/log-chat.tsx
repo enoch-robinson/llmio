@@ -15,6 +15,7 @@ import { copyToClipboard, cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Copy, Check, ChevronRight, ChevronDown, Code } from "lucide-react";
 import { seriesVar } from "@/lib/palette";
+import { DecisionResults } from "./decision-results";
 
 // ── Style coercion ──
 
@@ -147,6 +148,17 @@ function RawJsonButton({ show, toggle }: { show: boolean; toggle: () => void }) 
       <Code className="h-3.5 w-3.5" />
       {show ? t("chat_io.hide_raw_json") : t("chat_io.view_raw_json")}
     </Button>
+  );
+}
+
+function DecisionRawSection({ label, raw }: { label: string; raw?: string | null }) {
+  const [open, setOpen] = useState(false);
+  const { t } = useTranslation("logs");
+  return (
+    <details className="rounded-xl border bg-card p-4" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium">{label} · JSON</summary>
+      {open && <div className="mt-3">{raw ? <RawJsonPanel raw={raw} /> : t("chat_io.empty")}</div>}
+    </details>
   );
 }
 
@@ -773,11 +785,9 @@ export default function LogChatPage() {
 
       {!loadErrorMessage && chatIO?.Style === "openai-decisions" && (
         <div className="space-y-6">
+          <DecisionResults input={chatIO.Input} output={chatIO.OfString} />
           {([["chat_io.request_input", chatIO.Input], ["chat_io.response_output", chatIO.OfString]] as const).map(([label, raw]) => (
-            <Card key={label}>
-              <CardHeader><CardTitle>{t(label)}</CardTitle></CardHeader>
-              <CardContent>{raw ? <RawJsonPanel raw={raw} /> : t("chat_io.empty")}</CardContent>
-            </Card>
+            <DecisionRawSection key={label} label={t(label)} raw={raw} />
           ))}
         </div>
       )}

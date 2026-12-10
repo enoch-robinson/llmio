@@ -154,6 +154,20 @@
       "dropped_reasoning": "The reasoning content was dropped"
     }
   },
+  "decision": {
+    "title": "Decision results",
+    "refusal": "Declined to answer",
+    "probability": "Probability of true",
+    "choice": "Selected option",
+    "score": "Score",
+    "confidence": "Confidence",
+    "distribution": "Probability distribution",
+    "unknown": "Unrecognized answer type. See the response JSON.",
+    "no_question": "Question details unavailable.",
+    "no_answer": "No readable answer at this position.",
+    "mismatch": "Question and answer do not match. Check the original JSON.",
+    "empty": "No readable questions or answers. Check the original JSON below."
+  },
   "chat_io": {
     "request_input": "Request Input",
     "response_output": "Response Output",
