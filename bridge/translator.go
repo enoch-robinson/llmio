@@ -1,5 +1,12 @@
 package bridge
 
+import (
+	"errors"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+)
+
 // 一次转发要用的翻译器。
 //
 // 上层的路由决定"这次请求发给谁"，这里回答"发给它的东西要不要换个形状"。之所以要有
@@ -22,6 +29,19 @@ const (
 type Translator struct {
 	from Protocol
 	to   Protocol
+	// StrictResponses 在翻译丢掉错误字段或补齐流尾之前拒绝异常响应。
+	StrictResponses bool
+	// CheckResponse 在翻译重排工具索引、丢弃上游字段前核验原始响应。
+	// 第二个参数是 SSE 事件名，普通响应为空。
+	CheckResponse func(gjson.Result, string) bool
+}
+
+var ErrInvalidResponse = errors.New("bridge: invalid upstream response")
+
+func failedField(key, value gjson.Result) bool {
+	return key.Str == "error" && value.Type != gjson.Null ||
+		key.Str == "type" && value.Str == "error" ||
+		key.Str == "status" && value.Str == "failed"
 }
 
 // NewTranslator 返回两端之间的翻译器。两端相同、或有一端不认识时返回 false，意思是
@@ -50,6 +70,20 @@ func (t *Translator) Request(raw []byte, opts Options) ([]byte, []Note, error) {
 
 // Response 把上游的非流式响应体翻回客户端协议。
 func (t *Translator) Response(raw []byte) ([]byte, []Note, error) {
+	if t.StrictResponses {
+		root := gjson.ParseBytes(raw)
+		if !validJSONObject(root) || !utf8.Valid(raw) || t.CheckResponse != nil && !t.CheckResponse(root, "") {
+			return nil, nil, ErrInvalidResponse
+		}
+		var failed bool
+		root.ForEach(func(key, value gjson.Result) bool {
+			failed = failedField(key, value)
+			return !failed
+		})
+		if failed {
+			return nil, nil, ErrInvalidResponse
+		}
+	}
 	if t.from == ProtocolOpenAI {
 		return AnthropicResponseToOpenAI(raw)
 	}
@@ -59,7 +93,13 @@ func (t *Translator) Response(raw []byte) ([]byte, []Note, error) {
 // Stream 起一条把上游事件流翻回客户端协议的流。
 func (t *Translator) Stream() Streamer {
 	if t.from == ProtocolOpenAI {
-		return NewAnthropicToOpenAIStream()
+		s := NewAnthropicToOpenAIStream()
+		s.strict = t.StrictResponses
+		s.check = t.CheckResponse
+		return s
 	}
-	return NewOpenAIToAnthropicStream()
+	s := NewOpenAIToAnthropicStream()
+	s.strict = t.StrictResponses
+	s.check = t.CheckResponse
+	return s
 }

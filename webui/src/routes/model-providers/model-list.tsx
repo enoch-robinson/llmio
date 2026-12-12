@@ -1,3 +1,4 @@
+import { PrivacyButton } from "@/components/privacy-button"
 import { Copy, Link, ListCollapse, Pencil, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
@@ -166,6 +167,7 @@ export function ModelList({
                       <TableCell className="text-sm text-muted-foreground text-center">{renderStrategy(model.Strategy)}</TableCell>
                       <TableCell>
                         <div className="flex gap-2 justify-center">
+                          <PrivacyButton target={{ kind: 'models', id: model.ID, name: model.Name }} />
                           <Button
                             variant="outline"
                             size="icon"
@@ -265,6 +267,7 @@ export function ModelList({
                     <p className="text-[11px] text-muted-foreground">{t("model_table.model_id", { id: model.ID })}</p>
                   </div>
                   <div className="flex gap-1.5">
+                    <PrivacyButton target={{ kind: 'models', id: model.ID, name: model.Name }} />
                     <Button
                       variant="outline"
                       size="icon"

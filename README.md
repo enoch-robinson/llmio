@@ -104,6 +104,8 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 | Variable | Description | Default | Notes |
 |---|---|---|---|
 | `TOKEN` | Console login and API auth for `/openai` `/anthropic` `/gemini` `/v1` | None | Required for public access |
+| `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
+| `LLMIO_PRIVACY_SOCKET` | Optional local NER/OCR worker | Disabled | Unix socket path |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
 | `LLMIO_SERVER_PORT` | Server listen port | `7070` | Service listen port |
 | `TZ` | Timezone for logs and scheduling | Host default | Recommend explicit setting in containers (e.g. `Asia/Shanghai`) |
@@ -116,6 +118,10 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 | `LLMIO_QUOTA_ALLOW_WRITE` | Whether quota write endpoints are enabled | Writes allowed | Only the exact value `false` (case-sensitive) switches to read-only mode, where every write endpoint under `/api/quota` returns 403; test runs change no state and are unaffected |
 
 > For the full description, console entry point and admin endpoints, see [Database Compression & Space Reclamation](#database-compression--space-reclamation).
+
+## Gateway privacy
+
+Configure `TOKEN` and open **Privacy** to scope rules to API keys, model aliases, providers or model–provider links. Preview each route before publishing. Failover rechecks the original request under the selected route’s policies. Protection is off by default. Observe mode sends original values upstream; enforcement stores metadata only by default. See the [configuration and rollback guide](docs/gateway-privacy.md) and [validation results](docs/gateway-privacy-results.md) (Chinese), including missed detections, local worker latency under load and dropped logs when SQLite saturates.
 
 ## Protocol Bridge
 

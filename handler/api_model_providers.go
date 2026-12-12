@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"log/slog"
 	"slices"
 	"strconv"
 
@@ -166,7 +165,6 @@ func UpdateModelProvider(c *gin.Context) {
 		common.BadRequest(c, "Invalid request body: "+err.Error())
 		return
 	}
-	slog.Info("UpdateModelProvider", "req", req)
 
 	customerHeaders := req.CustomerHeaders
 	if customerHeaders == nil {
@@ -176,16 +174,6 @@ func UpdateModelProvider(c *gin.Context) {
 	extraBody := req.ExtraBody
 	if extraBody == nil {
 		extraBody = map[string]any{}
-	}
-
-	_, err = gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.NotFound(c, "Model-provider association not found")
-			return
-		}
-		common.InternalServerError(c, "Database error: "+err.Error())
-		return
 	}
 
 	updates := models.ModelWithProvider{
@@ -207,11 +195,17 @@ func UpdateModelProvider(c *gin.Context) {
 		Peak:             req.Peak,
 	}
 
-	if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {
-		common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())
+	if err := service.UpdateRoute(c.Request.Context(), uint(id), updates); err != nil {
+		switch err {
+		case gorm.ErrRecordNotFound:
+			common.NotFound(c, "Model-provider association not found")
+		case service.ErrBoundRoute:
+			common.BadRequest(c, err.Error())
+		default:
+			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())
+		}
 		return
 	}
-	service.InvalidateModelRouteCache()
 
 	// 结构体更新会跳过零值，指针为 nil 正是"没配峰谷"的表达，因此它会被
 	// 整条跳过——用户把峰谷关掉后旧条款仍留在库里，下次开启会拿回一份陈年配置。

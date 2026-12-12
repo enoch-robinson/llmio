@@ -23,6 +23,25 @@ import (
 	"gorm.io/gorm"
 )
 
+func diagnostic(err error) string {
+	if service.PrivacyEngine().Active() {
+		return "upstream request failed"
+	}
+	return err.Error()
+}
+func testClient(proxy string) *http.Client {
+	if service.PrivacyEngine().Active() {
+		return providers.ProtectedClient(proxy)
+	}
+	return providers.GetClient(proxy)
+}
+func testSource(c *gin.Context) http.Header {
+	if service.PrivacyEngine().Active() {
+		return service.SafeSource(c.Request.Header)
+	}
+	return c.Request.Header
+}
+
 const (
 	testOpenAI = `{
         "model": "gpt-4.1",
@@ -102,7 +121,7 @@ func ProviderTestHandler(c *gin.Context) {
 	// Create the provider instance
 	providerInstance, err := providers.New(chatModel.Type, chatModel.Config, chatModel.Proxy)
 	if err != nil {
-		common.BadRequest(c, "Failed to create provider: "+err.Error())
+		common.BadRequest(c, "Failed to create provider: "+diagnostic(err))
 		return
 	}
 
@@ -111,7 +130,7 @@ func ProviderTestHandler(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 360*time.Second)
 	defer cancel()
 
-	client := providers.GetClient(chatModel.Proxy)
+	client := testClient(chatModel.Proxy)
 	var testBody []byte
 	switch chatModel.Type {
 	case consts.StyleOpenAI:
@@ -132,7 +151,7 @@ func ProviderTestHandler(c *gin.Context) {
 	if chatModel.WithHeader != nil {
 		withHeader = *chatModel.WithHeader
 	}
-	header := service.BuildHeaders(c.Request.Header, withHeader, chatModel.CustomerHeaders, false, service.HeaderVars{
+	header := service.BuildHeaders(testSource(c), withHeader, chatModel.CustomerHeaders, false, service.HeaderVars{
 		// 连通性测试使用固定会话值：既满足强制要求会话头的上游（如 opencode），
 		// 也便于按该值检索测试流量
 		Session:       "llmio-connectivity-test",
@@ -141,19 +160,27 @@ func ProviderTestHandler(c *gin.Context) {
 	})
 	req, err := providerInstance.BuildReq(ctx, header, chatModel.Model, []byte(testBody))
 	if err != nil {
-		common.ErrorWithHttpStatus(c, http.StatusOK, 502, "Failed to connect to provider: "+err.Error())
+		common.ErrorWithHttpStatus(c, http.StatusOK, 502, "Failed to connect to provider: "+diagnostic(err))
 		return
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		common.ErrorWithHttpStatus(c, http.StatusOK, 502, "Failed to connect to provider: "+err.Error())
+		common.ErrorWithHttpStatus(c, http.StatusOK, 502, "Failed to connect to provider: "+diagnostic(err))
 		return
 	}
 	defer res.Body.Close()
 
+	if service.PrivacyEngine().Active() {
+		if res.StatusCode != 200 {
+			common.ErrorWithHttpStatus(c, 200, res.StatusCode, "upstream request failed")
+			return
+		}
+		common.SuccessWithMessage(c, "OK", nil)
+		return
+	}
 	content, err := io.ReadAll(res.Body)
 	if err != nil {
-		common.ErrorWithHttpStatus(c, http.StatusOK, res.StatusCode, "Failed to send request: "+err.Error())
+		common.ErrorWithHttpStatus(c, http.StatusOK, res.StatusCode, "Failed to send request: "+diagnostic(err))
 		return
 	}
 
@@ -197,7 +224,7 @@ func TestReactHandler(c *gin.Context) {
 	// 与连通性测试、真实转发走同一份头构造。此前这条路径只给 SDK 配了 base_url 与
 	// api_key，自定义头与代理都没带——于是"能力测试"在强制自定义头的上游（如 opencode）
 	// 上必然失败，而在配了代理的提供商上会绕过代理，测试结论与真实流量无关。
-	header := service.BuildHeaders(c.Request.Header, lo.FromPtrOr(chatModel.WithHeader, false), chatModel.CustomerHeaders, true, service.HeaderVars{
+	header := service.BuildHeaders(testSource(c), lo.FromPtrOr(chatModel.WithHeader, false), chatModel.CustomerHeaders, true, service.HeaderVars{
 		// 固定会话值：与连通性测试同一理由，便于按该值检索测试流量
 		Session:       "llmio-react-test",
 		Model:         chatModel.Model,
@@ -208,7 +235,7 @@ func TestReactHandler(c *gin.Context) {
 		option.WithBaseURL(config.BaseURL),
 		// 与真实转发共用按代理缓存的客户端；不设整体超时，流式才不会被截断
 		//（响应头超时由转发路径按请求控制）
-		option.WithHTTPClient(providers.GetClient(chatModel.Proxy)),
+		option.WithHTTPClient(testClient(chatModel.Proxy)),
 	}
 	for key, values := range header {
 		for _, value := range values {
@@ -255,7 +282,7 @@ func TestReactHandler(c *gin.Context) {
 		Model: model,
 	}, GetWeather) {
 		if err != nil {
-			c.SSEvent("error", err.Error())
+			c.SSEvent("error", diagnostic(err))
 			break
 		}
 		var res string
@@ -267,7 +294,7 @@ func TestReactHandler(c *gin.Context) {
 		case "toolcall":
 			data, err := json.Marshal(content.ToolCall.Function)
 			if err != nil {
-				c.SSEvent("error", err.Error())
+				c.SSEvent("error", diagnostic(err))
 				break
 			}
 			res = string(data)
@@ -288,7 +315,7 @@ func TestReactHandler(c *gin.Context) {
 		case "toolres":
 			data, err := json.Marshal(content.ToolRes)
 			if err != nil {
-				c.SSEvent("error", err.Error())
+				c.SSEvent("error", diagnostic(err))
 				break
 			}
 			res = string(data)

@@ -21,7 +21,7 @@ import (
 const balanceTestBody = `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
 
 // setupBalanceTestDB 起一个临时 SQLite 并写入包级 models.DB。
-// BalanceChat 的 retryLog 收集协程会落库（SaveChatLog），DB 为 nil 会 panic。
+// BalanceChat 的失败尝试异步落库，关闭临时库前必须等写入器排空。
 func setupBalanceTestDB(t *testing.T) {
 	t.Helper()
 	models.Init(context.Background(), filepath.Join(t.TempDir(), "llmio.db"))
@@ -31,6 +31,11 @@ func setupBalanceTestDB(t *testing.T) {
 	t.Cleanup(func() {
 		if models.DB == nil {
 			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := FlushLogWriter(ctx); err != nil {
+			t.Errorf("等待重试日志落库: %v", err)
 		}
 		// Windows 下文件被占用会导致 TempDir 清理失败，必须先关连接
 		if sqlDB, err := models.DB.DB(); err == nil {

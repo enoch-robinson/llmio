@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 )
@@ -283,9 +284,11 @@ type openAIStreamChunk struct {
 
 // OpenAIToAnthropicStream 把 OpenAI 的流式响应翻成 Anthropic 的事件流。
 type OpenAIToAnthropicStream struct {
-	dec   sseDecoder
-	notes []Note
-	buf   []byte
+	strict bool
+	check  func(gjson.Result, string) bool
+	dec    sseDecoder
+	notes  []Note
+	buf    []byte
 
 	started bool
 	// 当前打开的内容块。Anthropic 的块按下标顺序开闭、关了不能重开，所以同一时刻
@@ -363,6 +366,9 @@ func (s *OpenAIToAnthropicStream) Write(p []byte) ([]byte, error) {
 			continue
 		}
 		if !s.handleChunk(ev.data) {
+			if s.strict {
+				return s.buf, ErrInvalidResponse
+			}
 			// 认不出的载荷直接跳过：SSE 流里常有厂商自己的心跳帧
 			s.notes = append(s.notes, NoteSkippedChunk)
 		}
@@ -378,7 +384,7 @@ func (s *OpenAIToAnthropicStream) Write(p []byte) ([]byte, error) {
 //   - 先确认是 JSON 对象（gjson 对垃圾载荷会返回 Exists()==false），再照搬原语义。
 func (s *OpenAIToAnthropicStream) handleChunk(data string) bool {
 	root := gjson.Parse(data)
-	if !validJSONObject(root) {
+	if !validJSONObject(root) || s.strict && (!utf8.ValidString(data) || s.check != nil && !s.check(root, "")) {
 		return false
 	}
 
@@ -387,8 +393,13 @@ func (s *OpenAIToAnthropicStream) handleChunk(data string) bool {
 	var choices gjson.Result
 	var hasChoices bool
 	var errRaw string
+	var failed bool
 
 	root.ForEach(func(key, value gjson.Result) bool {
+		if s.strict && failedField(key, value) {
+			failed = true
+			return false
+		}
 		switch key.Str {
 		case "error":
 			if value.Exists() && value.Raw != "null" {
@@ -408,6 +419,9 @@ func (s *OpenAIToAnthropicStream) handleChunk(data string) bool {
 		return true
 	})
 
+	if failed {
+		return false
+	}
 	if errRaw != "" {
 		// 上游在流中间报错：转成 Anthropic 的 error 事件，客户端才不会把半截回答当成完整的
 		s.errored = true
@@ -742,7 +756,9 @@ func (s *OpenAIToAnthropicStream) Close() ([]byte, error) {
 			s.finish()
 			continue
 		}
-		s.handleChunk(ev.data)
+		if !s.handleChunk(ev.data) && s.strict {
+			return s.buf, ErrInvalidResponse
+		}
 	}
 	s.finish()
 	return s.buf, nil
@@ -786,9 +802,11 @@ type anthropicStreamEvent struct {
 
 // AnthropicToOpenAIStream 把 Anthropic 的事件流翻成 OpenAI 的流式响应。
 type AnthropicToOpenAIStream struct {
-	dec   sseDecoder
-	notes []Note
-	buf   []byte
+	strict bool
+	check  func(gjson.Result, string) bool
+	dec    sseDecoder
+	notes  []Note
+	buf    []byte
 
 	started  bool
 	finished bool
@@ -817,7 +835,9 @@ func (s *AnthropicToOpenAIStream) Notes() []Note { return dedupeNotes(s.notes) }
 func (s *AnthropicToOpenAIStream) Write(p []byte) ([]byte, error) {
 	s.buf = s.buf[:0]
 	for _, ev := range s.dec.Decode(p) {
-		s.handleEvent(ev.name, ev.data)
+		if err := s.handleEvent(ev.name, ev.data); err != nil {
+			return s.buf, err
+		}
 	}
 	return s.buf, nil
 }
@@ -826,16 +846,24 @@ func (s *AnthropicToOpenAIStream) Write(p []byte) ([]byte, error) {
 //
 // 正文 delta（text_delta / input_json_delta）是每个 token 一条：顶层与 delta 各用
 // 一次 ForEach 扫完，只取要用的字段；其余事件一条流一两次，退回 struct 解码。
-func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
+func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) error {
 	root := gjson.Parse(data)
-	if !validJSONObject(root) {
+	if !validJSONObject(root) || s.strict && (name == "error" || !utf8.ValidString(data) || s.check != nil && !s.check(root, name)) {
+		if s.strict {
+			return ErrInvalidResponse
+		}
 		s.notes = append(s.notes, NoteSkippedChunk)
-		return
+		return nil
 	}
 	var kind string
 	var delta gjson.Result
 	var hasDelta bool
+	var failed bool
 	root.ForEach(func(key, value gjson.Result) bool {
+		if s.strict && failedField(key, value) {
+			failed = true
+			return false
+		}
 		switch key.Str {
 		case "type":
 			kind = value.Str
@@ -844,6 +872,9 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 		}
 		return true
 	})
+	if failed {
+		return ErrInvalidResponse
+	}
 	if kind == "" {
 		kind = name
 	}
@@ -852,8 +883,11 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 	case "message_start", "content_block_start", "message_delta":
 		var ev anthropicStreamEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			if s.strict {
+				return ErrInvalidResponse
+			}
 			s.notes = append(s.notes, NoteSkippedChunk)
-			return
+			return nil
 		}
 		if kind == "message_start" {
 			s.id = ev.Message.ID
@@ -862,7 +896,7 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 				s.usage = *ev.Message.Usage
 			}
 			s.start()
-			return
+			return nil
 		}
 		if kind == "content_block_start" {
 			s.start()
@@ -876,7 +910,7 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 				// 思考块没有对应物；它下面的 thinking_delta 也一并丢掉
 				s.notes = append(s.notes, NoteDroppedThinking)
 			}
-			return
+			return nil
 		}
 		// message_delta
 		if ev.Usage != nil {
@@ -901,7 +935,7 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 		s.start()
 		if !hasDelta {
 			s.notes = append(s.notes, NoteDroppedUnknownEvent)
-			return
+			return nil
 		}
 		var dt, text, partialJSON string
 		var hasText, hasPartial bool
@@ -956,6 +990,7 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, data string) {
 	default:
 		s.notes = append(s.notes, NoteDroppedUnknownEvent)
 	}
+	return nil
 }
 
 // start 发第一条 chunk。OpenAI 的流以一条带 role 的 delta 开头。
@@ -1061,7 +1096,9 @@ func (s *AnthropicToOpenAIStream) openAIID() string {
 func (s *AnthropicToOpenAIStream) Close() ([]byte, error) {
 	s.buf = s.buf[:0]
 	for _, ev := range s.dec.Flush() {
-		s.handleEvent(ev.name, ev.data)
+		if err := s.handleEvent(ev.name, ev.data); err != nil {
+			return s.buf, err
+		}
 	}
 	s.finish("")
 	return s.buf, nil
@@ -1113,8 +1150,8 @@ func (b *BridgedBody) Read(p []byte) (int, error) {
 		if n > 0 {
 			chunk, cerr := b.stream.Write(b.buf[:n])
 			if cerr != nil {
-				b.done = true
-				return 0, cerr
+				// 同一次读取中的前几条事件仍有效，先交付再报告流中断。
+				err = cerr
 			}
 			// chunk 是 Streamer 内部缓冲的别名，下一次 Write 会覆盖它——
 			// 这里必须拷出来，不能 append 一个共享底层数组的切片。
@@ -1138,10 +1175,11 @@ func (b *BridgedBody) Read(p []byte) (int, error) {
 			continue
 		}
 		tail, cerr := b.stream.Close()
-		if cerr != nil {
-			return 0, cerr
-		}
 		b.out = append(b.out, tail...)
+		if cerr != nil {
+			b.err = cerr
+			continue
+		}
 		if len(b.out) == 0 {
 			return 0, io.EOF
 		}

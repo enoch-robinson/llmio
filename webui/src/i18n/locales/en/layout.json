@@ -7,6 +7,7 @@
     "models": "Models",
     "logs": "Request Logs",
     "auth_keys": "API Keys",
+    "privacy": "Privacy",
     "config": "System Config",
     "group_observe": "Observe",
     "group_config": "Configure",

@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -54,6 +57,16 @@ type logRecorder struct {
 }
 
 var theRecorder = &logRecorder{inflight: make(map[uint]models.ChatLog)}
+
+// NewLogTrace clusters contemporaneous inserts in both SQLite trace indexes.
+// The prefix is seconds, not an identity or a counter. The independent random
+// suffix still has 128 bits of entropy, even for callers sharing a timestamp.
+func NewLogTrace() string {
+	var id [20]byte
+	binary.BigEndian.PutUint32(id[:4], uint32(time.Now().Unix()))
+	rand.Read(id[4:])
+	return hex.EncodeToString(id[:])
+}
 
 // BeginLog 登记一条在途请求并返回它的日志 ID。
 //
@@ -117,76 +130,7 @@ func finishLogWithDB(ctx context.Context, db *gorm.DB, log models.ChatLog, ioSto
 
 	log.Status = terminalStatus(log.Status)
 
-	// 压缩是纯 CPU 的活：在事务外先算好，写事务里只做 Commit（SQL）。这样
-	// 32 MB 的 input 不会把 SQLite 的唯一写锁占住上百毫秒。deferPackHotPath
-	// 在这一刻取一次，后续准备与 SkipCompress 用同一个决定，避免策略在请求中途
-	// 翻转造成"准备了却不用"或"没准备却让钩子又压一遍"。
-	deferPack := deferPackHotPath.Load()
-	var prepared *models.PreparedBodies
-	if ioStored && !deferPack {
-		p, err := models.PrepareHotPathBody(ctx, db, ioInput)
-		if err != nil {
-			// 预处理失败不应让日志整条丢失：退回原来的事务内压缩路径。
-			// 这里的错误多半是读块表撞锁，重试/明文兜底由下面的事务与重试轮次处理。
-			slog.Warn("chat_io 预处理失败，退回事务内处理", "log_id", log.ID, "error", err)
-		} else {
-			prepared = p
-		}
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < logUpdateAttempts; attempt++ {
-		if attempt > 0 {
-			sleepBackoff(ctx, attempt)
-		}
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			// ID 由 BeginLog 预分配，这里显式带上。Create 在 ID 已被使用时不会
-			// 失败（SQLite 直接报主键冲突）——这正是我们想要的：重复提交可见，
-			// 也保证了 id 与内存里那条在途记录是同一个。
-			if err := tx.Create(&log).Error; err != nil {
-				return err
-			}
-			if !ioStored {
-				return nil
-			}
-			rec := &models.ChatIO{
-				LogId: log.ID,
-				Input: models.BodyBytes(ioInput),
-				// 撞锁重试轮次退回明文；压缩迁移开启时热路径也先落明文
-				// （压缩离开客户端首包路径，由迁移逐行压好）。与旧 createChatIO
-				// 的策略一致：压缩是优化，IO 记录是观测。
-				SkipCompress: attempt > 0 || deferPack,
-			}
-			// 首轮使用事务外算好的结果：Commit 只做 SQL，并会在事务内重新查
-			// 一次块表（并发写者插入同一批块也不会写坏，见 block.PrepareBatch）。
-			// SkipCompress 置 true 是必须的——否则 BeforeCreate 钩子会拿明文
-			// 再压一遍，既重复 CPU 又可能写回不同的形态。packed[0] 为 nil
-			// 表示"压不动、按明文存"，此时同样不让钩子重试。
-			if attempt == 0 && prepared != nil {
-				packed, err := prepared.Commit(ctx, tx)
-				if err != nil {
-					return err
-				}
-				if len(packed) == 1 && packed[0] != nil {
-					rec.Input = packed[0]
-				}
-				rec.SkipCompress = true
-			}
-			if ioOutput != nil {
-				rec.OutputUnion = *ioOutput
-			}
-			return tx.Create(rec).Error
-		})
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if !IsBusyErr(err) {
-			return err
-		}
-		slog.Warn("chat log 写入撞锁，重试", "attempt", attempt+1, "log_id", log.ID, "error", err)
-	}
-	return lastErr
+	return persistLogRows(ctx, db, []pendingLog{{log: log, ioStored: ioStored, input: ioInput, output: ioOutput}})
 }
 
 // terminalStatus 把意外为空的终态归到 error：一行落库时如果状态仍空着，

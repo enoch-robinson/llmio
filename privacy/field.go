@@ -1,0 +1,153 @@
+package privacy
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
+
+// FieldException binds one complete decoded string to a canonical JSON
+// Pointer. ID is stable across editing and reordering of a redacted draft.
+type FieldException struct {
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Value string `json:"value"`
+}
+type fieldMatch struct{ path, kind, value string }
+
+func validPointer(path string) bool {
+	if !strings.HasPrefix(path, "/") || len(path) > 1024 || strings.ContainsAny(path, "*\r\n\x00") {
+		return false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] == '~' {
+			i++
+			if i == len(path) || path[i] != '0' && path[i] != '1' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *compiled) compileFields() error {
+	if len(c.FieldAllow) == 0 {
+		return nil
+	}
+	ids := map[string]bool{}
+	c.fields = make(map[fieldMatch]bool, len(c.FieldAllow))
+	for _, x := range c.FieldAllow {
+		key := fieldMatch{x.Path, x.Kind, x.Value}
+		if !identifier.MatchString(x.ID) || ids[x.ID] || !identifier.MatchString(x.Kind) || !validPointer(x.Path) || x.Value == "" || len(x.Value) > 4096 || x.Value == "••••" || c.fields[key] {
+			return errors.New("invalid or duplicate field exception")
+		}
+		ids[x.ID] = true
+		c.fields[key] = true
+	}
+	return nil
+}
+
+func pointerChild(parent, key string) string {
+	if parent == "#" || len(parent)+len(key)+1 > 1024 {
+		return "#"
+	}
+	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
+func (s *scanner) child(key string, v gjson.Result, name string, sealed bool, nested, depth int, edits *[]patch) error {
+	parent := s.path
+	if s.plan.scoped && !s.projection {
+		s.path = pointerChild(parent, key)
+	}
+	err := s.walk(v, name, sealed, nested, depth, edits)
+	s.path = parent
+	return err
+}
+
+// A hit spanning two adjacent blocks can never use one block's exception.
+type textField struct{ start, end, index int }
+
+func (s *scanner) exactPath(start, end int) string {
+	if !s.plan.scoped || s.projection || start == end {
+		return ""
+	}
+	start += s.segmentStart
+	end += s.segmentStart
+	if len(s.blocks) > 0 {
+		for _, b := range s.blocks {
+			if b.start == start && b.end == end {
+				return pointerChild(s.path, strconv.Itoa(b.index)) + "/text"
+			}
+			if b.start > start {
+				break
+			}
+		}
+		return ""
+	}
+	if start == 0 && end == s.scalarBytes {
+		return s.path
+	}
+	return ""
+}
+
+func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
+	if len(c.fields) == 0 || s.projection {
+		return false
+	}
+	key := fieldMatch{s.exactPath(start, end), kind, value}
+	if !c.fields[key] {
+		return false
+	}
+	if c.Mode == "enforce" {
+		// Remember the value for same-value propagation, without granting
+		// restoration authority unless a non-exempt occurrence is actually masked.
+		s.plan.rememberLiteral(value, kind)
+	}
+	return true
+}
+
+// Do not issue a restoration tag until a literal actually needs masking.
+func (p *Plan) rememberLiteral(value, kind string) {
+	if p.propagate == nil {
+		p.propagate = make(map[string]string)
+	}
+	if prev := p.propagate[value]; prev != "" {
+		if prev != kind {
+			p.propagate[value] = "MIXED"
+		}
+		return
+	}
+	p.propagate[strings.Clone(value)] = kind
+}
+
+func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
+	if len(s.plan.propagate) == 0 || s.projection || s.plan.propagate[v] != kind || kind == "MIXED" {
+		return false
+	}
+	key := fieldMatch{s.exactPath(start, end), kind, v}
+	for _, c := range s.plan.policies {
+		if c.Mode == "enforce" && !c.fields[key] {
+			return false
+		}
+	}
+	return true
+}
+
+// PreviewDocument runs the input decision, including reroutes, then builds
+// a separate non-reversible view even for fields permitted in cleartext.
+func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) {
+	out, err := p.Inspect(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	if p.Route != "" {
+		if err = p.Include(ctx, p.Route, raw, &out); err != nil {
+			return nil, err
+		}
+	}
+	return p.Projection(ctx, raw)
+}

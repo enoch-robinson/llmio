@@ -167,7 +167,7 @@ func UpdateModel(c *gin.Context) {
 		return
 	}
 
-	_, err = gorm.G[models.Model](models.DB).Where("id = ?", id).First(c.Request.Context())
+	current, err := gorm.G[models.Model](models.DB).Where("id = ?", id).First(c.Request.Context())
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			common.NotFound(c, "Model not found")
@@ -177,6 +177,10 @@ func UpdateModel(c *gin.Context) {
 		return
 	}
 
+	if current.Name != req.Name && service.PrivacyEngine().ReferencesModel(current.Name) {
+		common.BadRequest(c, "Update the privacy policy before renaming this model")
+		return
+	}
 	strategy := req.Strategy
 	if strategy == "" {
 		strategy = consts.BalancerDefault
@@ -272,6 +276,17 @@ func DeleteModel(c *gin.Context) {
 		return
 	}
 
+	if e := service.PrivacyEngine(); e.Active() {
+		var m models.Model
+		if err := models.DB.WithContext(c.Request.Context()).Select("name").Where("id = ?", id).Limit(1).Find(&m).Error; err != nil {
+			common.InternalServerError(c, "Database error")
+			return
+		}
+		if e.ReferencesModel(m.Name) {
+			common.BadRequest(c, "Update the privacy policy before deleting this model")
+			return
+		}
+	}
 	result, err := gorm.G[models.Model](models.DB).Where("id = ?", id).Delete(c.Request.Context())
 	if err != nil {
 		common.InternalServerError(c, "Failed to delete model: "+err.Error())

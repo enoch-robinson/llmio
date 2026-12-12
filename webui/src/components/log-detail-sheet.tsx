@@ -1,3 +1,4 @@
+import { PrivacyButton } from "@/components/privacy-button"
 import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
@@ -87,6 +88,7 @@ export function LogDetailSheet({
               <StatusMark status={active.Status} label={t(`common:status.${statusKey(active.Status)}` as never)} />
               <span className="reading">{formatFull(new Date(active.CreatedAt).getTime())}</span>
               <span>{active.Name}</span>
+              {active.TraceID && <PrivacyButton target={{ kind: 'trace', name: active.TraceID }} text />}
             </SheetDescription>
           )}
         </SheetHeader>

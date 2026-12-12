@@ -1099,3 +1099,39 @@ func TestOpenAIToAnthropicStreamEmptyArgsThenAnotherTool(t *testing.T) {
 }
 
 func smallItoa(i int) string { return strconv.Itoa(i) }
+
+// One upstream read can contain good data followed by an error, including
+// a partial last event at EOF. Preserve only the completed prefix; never
+// synthesize a success trailer after rejection.
+func TestStrictBridgeStreamBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		client, upstream  Protocol
+		delta, stop, done string
+	}{
+		{ProtocolOpenAI, ProtocolAnthropic, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"accepted"}}`, `{"type":"message_stop"}`, "[DONE]"},
+		{ProtocolAnthropic, ProtocolOpenAI, `{"choices":[{"index":0,"delta":{"content":"accepted"}}]}`, "[DONE]", "message_stop"},
+	} {
+		t.Run(string(tc.client), func(t *testing.T) {
+			tr, _ := NewTranslator(tc.client, tc.upstream)
+			tr.StrictResponses = true
+			for _, end := range []struct {
+				name, tail string
+				success    bool
+			}{
+				{"normal", "data: " + tc.stop + "\n\n", true},
+				{"truncated", `data: {"error":{"message":"withheld`, false},
+				{"error", "data: {\"error\":{\"message\":\"withheld\"}}\n\n", false},
+				{"malformed", "data: {\"withheld\":\n\n", false},
+				{"failed", "data: {\"status\":\"failed\",\"detail\":\"withheld\"}\n\n", false},
+			} {
+				body := NewBridgedBody(io.NopCloser(strings.NewReader("data: "+tc.delta+"\n\n"+end.tail)), tr.Stream())
+				got, err := io.ReadAll(body)
+				body.Close()
+				if end.success && err != nil || !end.success && !errors.Is(err, ErrInvalidResponse) ||
+					bytes.Count(got, []byte("accepted")) != 1 || bytes.Contains(got, []byte("withheld")) || bytes.Contains(got, []byte(tc.done)) != end.success {
+					t.Errorf("%s: unexpected stream boundary, err=%v", end.name, err)
+				}
+			}
+		})
+	}
+}

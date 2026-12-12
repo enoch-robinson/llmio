@@ -94,6 +94,8 @@ GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 | 变量 | 说明 | 默认值 | 备注 |
 |------|------|--------|------|
 | `TOKEN` | 控制台登录与 `/openai` `/anthropic` `/gemini` `/v1` 等 API 鉴权凭证 | 无 | 公网访问必填 |
+| `LLMIO_PRIVACY_KEY_FILE` | 策略加密密钥文件 | 数据库旁的 `.privacy.key` | 32 字节二进制密钥，建议分卷保管 |
+| `LLMIO_PRIVACY_SOCKET` | 可选本地实体识别、OCR 服务 | 未启用 | Unix socket 路径 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |
 | `LLMIO_SERVER_PORT` | 服务监听端口 | `7070` | 服务监听端口 |
 | `TZ` | 时区设置，用于日志与任务调度 | 宿主机默认值 | 建议在容器环境中显式指定，如 `Asia/Shanghai` |
@@ -104,6 +106,10 @@ GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 | `LLMIO_QUOTA_ALLOW_WRITE` | 配额的写操作是否可用 | 允许写入 | 仅当取值恰为 `false`（区分大小写）时进入只读模式：`/api/quota` 下的写端点一律返回 403；试跑不改变任何状态，不受影响 |
 
 > 关于压缩与回收的完整说明、控制台入口与管理接口，见[数据库压缩与空间回收](#数据库压缩与空间回收)。
+
+## 隐私保护
+
+配置 `TOKEN` 后，在控制台「隐私保护」中按 Key、模型别名、提供商或模型关联设置检测、脱敏、可信域及日志留存。支持按线路试算；主备切换时按实际线路重新检查原始请求。默认关闭。观察模式仍会发送原文；保护模式默认只存元数据。先用合成样本试算，再发布到测试 Key。参见[配置、验证与回退](docs/gateway-privacy.md)。[验收记录](docs/gateway-privacy-results.md)列出了多语言漏检、共享负载下的检测延迟和 SQLite 饱和时的日志缺口。
 
 ## 协议互转
 

@@ -1,0 +1,759 @@
+import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import {
+  Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, RefreshCw, Route as RouteIcon,
+  ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
+} from 'lucide-react'
+import { Choice, DetectionSwitches, Help, ModeField, PrivacyConfirm, PrivacySection } from '@/components/privacy-controls'
+import { Badge } from '@/components/ui/badge'
+import { toast } from 'sonner'
+import { apiRequest } from '@/lib/api'
+import { PrivacyPicker } from '@/components/privacy-picker'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsList, TabsContent, TabsTrigger } from '@/components/ui/tabs'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import Loading from '@/components/loading'
+import { Inspector } from '@/components/privacy-inspector'
+import {
+  actions, isConditional, routeLabel, type Action, type Config, type Endpoint, type FieldException,
+  type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
+} from '@/lib/privacy'
+
+const list = (v: string) =>
+  v
+    .split(/[,，]/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+const label = 'grid gap-1.5 text-sm font-medium min-w-0'
+const muted = 'text-xs leading-relaxed text-muted-foreground'
+const columns = 'grid gap-4 sm:grid-cols-2'
+const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'DB_PASSWORD']
+
+function FieldExceptions({
+  entries,
+  update,
+}: {
+  entries: FieldException[]
+  update: (next: FieldException[]) => void
+}) {
+  const { t } = useTranslation('privacy')
+  const [kind, setKind] = useState('EMAIL')
+  const [path, setPath] = useState('')
+  const [value, setValue] = useState('')
+  return (
+    <PrivacySection icon={FileCheck} title={t('exceptions')} count={entries.length}>
+      <p className={muted}>{t('exceptionsHint')}</p>
+      {entries.map((item) => (
+        <div className="flex items-center gap-2 text-sm" key={item.id}>
+          <code className="min-w-0 flex-1 break-all">
+            {item.kind} · {item.path}
+          </code>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`${t('remove')} ${item.kind} ${item.path}`}
+            onClick={() => update(entries.filter((x) => x.id !== item.id))}
+          >
+            {t('remove')}
+          </Button>
+        </div>
+      ))}
+      <div className={columns}>
+        <label className={label}>
+          {t('kind')}
+          <Input value={kind} onChange={(e) => setKind(e.target.value)} />
+        </label>
+        <label className={label}>
+          {t('path')}
+          <Input value={path} placeholder="/messages/0/content" onChange={(e) => setPath(e.target.value)} />
+        </label>
+        <label className={label}>
+          {t('exactValue')}
+          <Input
+            autoComplete="off"
+            spellCheck={false}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+        </label>
+        <Button
+          variant="outline"
+          className="self-end"
+          disabled={!kind.trim() || !path.startsWith('/') || path.includes('*') || !value || value === '••••'}
+          onClick={() => {
+            const id = 'field_' + crypto.getRandomValues(new Uint32Array(3)).join('_')
+            update([...entries, { id, kind: kind.trim(), path, value }])
+            setPath('')
+            setValue('')
+          }}
+        >
+          <Plus />
+          {t('addException')}
+        </Button>
+      </div>
+    </PrivacySection>
+  )
+}
+function RouteBindings({ policy, routes, destinations, change }: {
+  policy: Policy
+  routes: Route[]
+  destinations: Endpoint[]
+  change: (v: Partial<Policy>) => void
+}) {
+  const { t } = useTranslation('privacy')
+  const { bind } = policy
+  const providers = new Map(routes.map((r) => [r.provider_id, r.provider]))
+  for (const d of destinations) {
+    if (d.provider_id && !providers.has(d.provider_id)) providers.set(d.provider_id, d.base_url)
+  }
+  const links = new Map(routes.map((r) => [r.id, routeLabel(r, t('backup'))]))
+  const field = (key: 'provider_ids' | 'association_ids', title: string, options: Map<number, string>) => {
+    const ids = bind[key] ?? []
+    const choices = new Map(Array.from(options, ([id, name]) => [String(id), '#' + id + ' · ' + name]))
+    const missing = ids.filter(id => !options.has(id))
+    return (
+      <div className="grid min-w-0 content-start gap-1">
+        <PrivacyPicker label={title} empty={key === 'provider_ids' ? t('allProviders') : t('allLinks')}
+          options={choices} values={ids.map(String)}
+          change={values => change({ bind: { ...bind, [key]: values.map(Number) } })} />
+        {!!missing.length && <p role="alert" className="text-xs text-destructive">{missing.join(', ')} · {t('missingRoute')}</p>}
+      </div>
+    )
+  }
+  const mismatch = bind.provider_ids?.length && routes.some((r) =>
+    bind.association_ids?.includes(r.id) && !bind.provider_ids?.includes(r.provider_id))
+  return (
+    <fieldset className="grid min-w-0 gap-2">
+      <legend className="sr-only">{t('routeBinding')}</legend>
+      <div className={columns}>
+        {field('provider_ids', t('bindProvider'), providers)}
+        {field('association_ids', t('bindLink'), links)}
+      </div>
+      {!!mismatch && <p role="alert" className="text-sm text-destructive">{t('mismatch')}</p>}
+      {isConditional(policy) && policy.route_to && (
+        <p role="alert" className="text-sm text-destructive">{t('routeConflict')}</p>
+      )}
+    </fieldset>
+  )
+}
+
+function PolicyEditor({
+  routes,
+  domains,
+  destinations,
+  policy: p,
+  change,
+  worker,
+}: {
+  policy: Policy
+  change: (v: Partial<Policy>) => void
+  worker: boolean
+  routes: Route[]
+  domains: Map<string, string>
+  destinations: Endpoint[]
+}) {
+  const { t } = useTranslation('privacy')
+  const rules = p.rules ?? []
+  const [word, setWord] = useState('')
+  const [kind, setKind] = useState('TERM')
+  const [method, setMethod] = useState<'word' | 'pattern'>('word')
+  const setAction = (k: string, a: Action) => change({ actions: { ...p.actions, [k]: a } })
+  return (
+    <Card className="gap-4 py-5">
+      <CardHeader className="px-4">
+        <CardTitle className="flex items-center gap-2"><ListFilter className="size-4 text-muted-foreground" />{t('scope')}<Help label={t('scopeHelp')}>{t('bindingHint')}</Help></CardTitle>
+      </CardHeader>
+      <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
+        <div className={columns}>
+          <label className={label}>
+            {t('name')}
+            <Input value={p.name} onChange={(e) => change({ name: e.target.value })} />
+          </label>
+          <ModeField mode={p.mode} change={mode => change({ mode })} />
+        </div>
+        {p.mode !== 'enforce' && <p className={muted}>{t(p.mode === 'off' ? 'offHint' : 'observeHint')}</p>}
+        <div className={columns}>
+          <PrivacyPicker label={t('keyName')} empty={t('allKeys')} source="keys" custom="id"
+            values={p.bind.auth_key_ids?.map(String) ?? []}
+            change={ids => change({ bind: { ...p.bind, auth_key_ids: ids.map(Number) } })} />
+          <PrivacyPicker label={t('model')} empty={t('allModels')} source="models" custom="name"
+            values={p.bind.models ?? []} change={models => change({ bind: { ...p.bind, models } })} />
+        </div>
+        <RouteBindings policy={p} routes={routes} destinations={destinations} change={change} />
+        <PrivacySection icon={RouteIcon} title={t('limits')} defaultOpen={!!p.route_to && isConditional(p)}
+          count={[p.domains?.length, p.association_ids?.length, p.route_to].filter(Boolean).length}>
+          <div className={columns}>
+            <PrivacyPicker label={t('domains')} empty={t('unrestricted')} options={domains} custom="name"
+              values={p.domains ?? []} change={domains => change({ domains })} />
+            <PrivacyPicker label={t('association')} empty={t('unrestricted')}
+              options={new Map(routes.map(r => [String(r.id), '#' + r.id + ' · ' + routeLabel(r, t('backup'))]))}
+              values={p.association_ids?.map(String) ?? []}
+              change={ids => change({ association_ids: ids.map(Number) })} />
+            <PrivacyPicker label={t('route')} empty={t('noRedirect')} source="models" custom="name" single
+              disabled={isConditional(p) && !p.route_to}
+              values={p.route_to ? [p.route_to] : []} change={([route_to]) => change({ route_to })} />
+          </div>
+        </PrivacySection>
+        <h3 className="flex items-center gap-2 border-t pt-4 font-semibold">
+          <ScanSearch className="size-4 text-muted-foreground" />{t('detect')}
+          <Help label={t('helpFor', { name: t('detect') })}>
+            <p>{t('personal')}: {t('personalHint')}</p>
+            <p>{t('infrastructure')}: {t('infrastructureHint')}</p>
+          </Help>
+        </h3>
+        <DetectionSwitches policy={p} change={change} logs />
+        <div className="grid min-w-0 grid-cols-1 gap-2">
+          <PrivacySection icon={ScanSearch} title={t('advancedDetection')}
+            count={[p.unlabeled_credentials, p.ocr, p.hex_credential_fields?.length, p.ner && p.ner !== 'off'].filter(Boolean).length}>
+            {(['unlabeled_credentials', 'ocr'] as const).map(k => (
+              <label key={k} className="flex items-center justify-between gap-4 text-sm">
+                {t(k)}
+                <Switch checked={!!p[k]} onCheckedChange={on => change({ [k]: on })} />
+              </label>
+            ))}
+            <label className={label}>
+              {t('hexFields')}
+              <Input
+                defaultValue={p.hex_credential_fields?.join(', ')}
+                placeholder="handoff, relay_ticket"
+                spellCheck={false}
+                onChange={(e) => change({ hex_credential_fields: list(e.target.value) })}
+              />
+              <span className={muted}>{t('hexFieldsHint')}</span>
+            </label>
+            <label className={label}>
+              {t('ner')}
+              <Choice label={t('ner')} value={p.ner || 'off'} onChange={ner => change({ ner })}
+                options={(['off', 'optional', 'required'] as const).map(k => [k, t(k)])} />
+            </label>
+            {p.ner && p.ner !== 'off' && (
+              <label className={label}>
+                {t('threshold')}
+                <Input
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  defaultValue={p.threshold ?? 0}
+                  onChange={(e) => change({ threshold: Number(e.target.value) })}
+                />
+              </label>
+            )}
+          </PrivacySection>
+          {!worker && (p.ocr || (p.ner && p.ner !== 'off')) && <p className={muted}>{t('worker')}</p>}
+          <PrivacySection icon={TextSearch} title={t('rule')} count={rules.length}>
+            {rules.map((r, i) => (
+              <div key={i} className="flex items-center gap-2 text-sm">
+                <code className="min-w-0 flex-1 break-all">
+                  {r.kind} · {r.word ?? r.pattern}
+                </code>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => change({ rules: rules.filter((_, n) => n !== i) })}
+                >
+                  {t('remove')}
+                </Button>
+              </div>
+            ))}
+            <div className={columns}>
+              <Input aria-label={t('kind')} value={kind} onChange={(e) => setKind(e.target.value)} />
+              <Choice label={t('rule')} value={method} options={[['word', t('word')], ['pattern', t('pattern')]]}
+                onChange={v => setMethod(v as 'word' | 'pattern')} />
+              <Input
+                aria-label={t(method)}
+                autoComplete="off"
+                value={word}
+                onChange={(e) => setWord(e.target.value)}
+              />
+              <Button
+                variant="outline"
+                disabled={!word || !kind}
+                onClick={() => {
+                  change({ rules: [...rules, { kind, [method]: word }] })
+                  setWord('')
+                }}
+              >
+                <Plus />
+                {t('newRule')}
+              </Button>
+            </div>
+          </PrivacySection>
+          <FieldExceptions entries={p.field_allow ?? []} update={(next) => change({ field_allow: next })} />
+          <PrivacySection icon={SlidersHorizontal} title={t('actions')} count={Object.keys(p.actions ?? {}).length}>
+            <div className="grid gap-2">
+              {[...new Set([...kinds, ...Object.keys(p.actions ?? {}), ...rules.map((r) => r.kind)])].map((k) => {
+                const a = p.actions?.[k] ?? { action: 'mask' }
+                return (
+                  <div key={k} className="grid grid-cols-2 items-center gap-2">
+                    <code className="break-all text-xs">{k}</code>
+                    <Choice label={k} value={a.action} options={actions.map(action => [action, t(action)])}
+                      onChange={action => setAction(k, { action: action as Action['action'] })} />
+                    {a.action === 'trusted_only' && (
+                      <div className="col-span-2">
+                        <PrivacyPicker label={t('domains')} empty={t('chooseDomain')} options={domains} custom="name"
+                          values={a.domains ?? []} change={domains => setAction(k, { ...a, domains })} />
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </PrivacySection>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function Activity({ lost }: { lost: number }) {
+  const { t } = useTranslation('privacy')
+  const [clearing, setClearing] = useState(false)
+  const filters: [string, string][] = [
+    ['trace', 'Trace ID'], ['key_id', t('key')], ['provider_id', t('providerId')], ['association_id', t('linkId')],
+    ['model', t('model')], ['domain', t('domain')], ['protocol', t('protocol')], ['outcome', t('result')],
+  ]
+  const [days, setDays] = useState('7')
+  const [filter, setFilter] = useState('')
+  const [field, setField] = useState('trace')
+  const [rows, setRows] = useState<Event[]>()
+  const [stats, setStats] = useState<Record<string, number>>()
+  const lostLogs = (stats?.log_queue_drops ?? 0) + (stats?.log_write_failures ?? 0)
+  const refresh = useCallback(async () => {
+    try {
+      const [r, s] = await Promise.all([
+        apiRequest<Event[]>(
+          '/privacy/events' + (filter ? '?' + field + '=' + encodeURIComponent(filter) : ''),
+        ),
+        apiRequest<Record<string, number>>('/privacy/stats?days=' + days),
+      ])
+      setRows(r)
+      setStats(s)
+    } catch {
+      toast.error(t('error'))
+    }
+  }, [days, field, filter, t])
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+  async function clear() {
+    try {
+      await apiRequest('/privacy/events', { method: 'DELETE' })
+      void refresh()
+    } catch {
+      toast.error(t('error'))
+    }
+  }
+  return (
+    <Card>
+      <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+        <CardTitle>{t('latest')}</CardTitle>
+        <div className="flex flex-wrap gap-2">
+          <Choice className="max-w-40" label={t('time')} value={days} onChange={setDays}
+            options={[7, 30].map(n => [String(n), t('period', { days: n })])} />
+          <Button variant="outline" onClick={refresh} aria-label={t('reload')}>
+            <RefreshCw />
+          </Button>
+          <PrivacyConfirm open={clearing} action={t('clear')} description={t('clearConfirm')}
+            cancel={() => setClearing(false)} confirm={clear} />
+          <Button variant="ghost" onClick={() => setClearing(true)}>
+            <Trash2 />
+            {t('clear')}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="grid min-w-0 grid-cols-1 gap-4 [&>[data-slot=table-container]]:overflow-x-auto">
+        <dl className="flex flex-wrap gap-x-8 gap-y-3 border-y py-4">
+          {(['checked', 'masked', 'blocked', 'partial', 'restored', 'lost'] as const).map((k) => (
+            <div key={k}>
+              <dt className={muted}>{t(k)}</dt>
+              <dd className="text-xl tabular-nums">
+                {k === 'lost' ? (stats?.audit_lost ?? lost) : (stats?.[k] ?? '—')}
+              </dd>
+            </div>
+          ))}
+        </dl>
+        {stats && stats.inspect_samples > 0 && (
+          <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm tabular-nums">
+            <span className={muted}>{t('recentLatency', { count: stats.inspect_samples })}</span>
+            {[50, 95, 99].map((q) => (
+              <span key={q}>
+                P{q} · {stats[`inspect_p${q}_us`]} µs
+              </span>
+            ))}
+          </div>
+        )}
+        {lostLogs > 0 && (
+          <p role="alert" className="text-sm text-destructive">
+            {t('billingLost', { count: lostLogs })}
+          </p>
+        )}
+        <div className={columns}>
+          <Choice label={t('filter')} value={field} options={filters}
+            onChange={v => { setField(v); setFilter('') }} />
+          <Input
+            className="max-w-sm"
+            value={filter}
+            aria-label={t('filter')}
+            placeholder={filters.find(([id]) => id === field)?.[1]}
+            onChange={(e) => setFilter(e.target.value.trim())}
+          />
+        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {(
+                [
+                  'time',
+                  'model',
+                  'key',
+                  'domain',
+                  'kind',
+                  'masked',
+                  'restored',
+                  'attempts',
+                  'missing',
+                  'elapsed',
+                  'result',
+                ] as const
+              ).map((k) => (
+                <TableHead key={k}>{t(k)}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows?.map((r) => (
+              <TableRow key={r.trace}>
+                <TableCell>
+                  {new Date(r.created_at).toLocaleString()}
+                  <Link className="block font-mono text-xs underline" to={'/logs?traceId=' + encodeURIComponent(r.trace)}>{r.trace}</Link>
+                </TableCell>
+                <TableCell>
+                  {r.model || '—'} · {r.protocol}
+                  {r.association_id && (
+                    <div className="text-xs text-muted-foreground">
+                      {t('providerId')} {r.provider_id} · {t('linkId')} {r.association_id}
+                    </div>
+                  )}
+                </TableCell>
+                <TableCell>{r.key_id || '—'}</TableCell>
+                <TableCell>{r.domain || '—'}</TableCell>
+                <TableCell>
+                  {Object.entries(JSON.parse(r.counts) || {})
+                    .map(([k, v]) => `${k} × ${v}`)
+                    .join(', ') || '—'}
+                </TableCell>
+                <TableCell>{r.masked}</TableCell>
+                <TableCell>{r.restored}</TableCell>
+                <TableCell>{r.attempts}</TableCell>
+                <TableCell>{r.missing}</TableCell>
+                <TableCell>{r.inspect_us} µs</TableCell>
+                <TableCell>
+                  {r.outcome} {r.partial && t('partial')} · v{r.version}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {rows?.length === 0 && <p className={muted}>{t('empty')}</p>}
+      </CardContent>
+    </Card>
+  )
+}
+
+function Advanced({ config, apply }: { config: Config; apply: (c: Config) => void }) {
+  const { t } = useTranslation('privacy')
+  const [text, setText] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  async function validate() {
+    setBusy(true)
+    try {
+      const config = JSON.parse(text!)
+      const { config: validated } = await apiRequest<{ config: Config }>('/privacy/validate', {
+        method: 'POST',
+        body: JSON.stringify({ config }),
+      })
+      apply(validated)
+      setText(undefined)
+    } catch {
+      toast.error(t('invalid'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <PrivacySection icon={Braces} title={t('advanced')}>
+      <p className={muted}>{t('json')}</p>
+      <Textarea
+        spellCheck={false}
+        className="mb-3 min-h-72 font-mono text-xs"
+        value={text ?? JSON.stringify(config, null, 2)}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <Button disabled={!text || busy} variant="secondary" onClick={validate}>
+        {t('apply')}
+      </Button>
+    </PrivacySection>
+  )
+}
+
+export default function PrivacyPage() {
+  const { t } = useTranslation('privacy')
+  const [restoreVersion, setRestoreVersion] = useState<number>()
+  const [snapshot, setSnapshot] = useState<Snapshot>()
+  const [health, setHealth] = useState<Health>()
+  const [config, setConfig] = useState<Config>()
+  const [index, setIndex] = useState(0)
+  const [generation, setGeneration] = useState(0)
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(async () => {
+    try {
+      const [s, h] = await Promise.all([
+        apiRequest<Snapshot>('/privacy/policies'),
+        apiRequest<Health>('/privacy/health'),
+      ])
+      setHealth(h)
+      setSnapshot(s)
+      setConfig(s.config)
+      const params = new URLSearchParams(window.location.search)
+      const requested = Number(params.get('index'))
+      setIndex(params.get('version') === String(s.version) && s.config.policies[requested] ? requested : 0)
+      setGeneration((n) => n + 1)
+      setFailed(false)
+    } catch {
+      setFailed(true)
+    }
+  }, [])
+  useEffect(() => {
+    void load()
+  }, [load])
+  async function publish(rollback?: number) {
+    setBusy(true)
+    try {
+      await apiRequest('/privacy/policies/current', {
+        method: 'PUT',
+        headers: { 'If-Match': `"${snapshot!.version}"` },
+        body: JSON.stringify(rollback ? { rollback } : { config }),
+      })
+      toast.success(t('saved'))
+      await load()
+    } catch (error) {
+      toast.error(t(error instanceof Error && error.message.includes('409') ? 'conflict' : 'error'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (failed)
+    return (
+      <div role="alert" className="grid justify-items-start gap-4 p-6">
+        {t('loadError')}
+        <Button variant="outline" onClick={load}>
+          {t('reload')}
+        </Button>
+      </div>
+    )
+  if (!snapshot || !config || !health) return <Loading />
+  const p = config.policies[index]
+  function selectDraft(c: Config) {
+    setConfig(c)
+    setIndex(0)
+    setGeneration((n) => n + 1)
+  }
+  function addPolicy() {
+    setIndex(config!.policies.length)
+    setConfig({
+      ...config!,
+      policies: [
+        ...config!.policies,
+        {
+          name: `policy-${config!.policies.length + 1}`,
+          mode: 'off',
+          bind: {},
+          secrets: true,
+          personal: true,
+        },
+      ],
+    })
+  }
+  return (
+    <div className="mx-auto grid w-full max-w-6xl min-w-0 gap-5">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
+            {t('title')}{' '}
+            <Badge variant="secondary">v{snapshot.version}</Badge>
+          </h1>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" aria-label={t('reload')} disabled={busy} onClick={load}>
+            <RefreshCw />
+          </Button>
+          <Button disabled={busy || snapshot.config === config} onClick={() => publish()}>
+            <ShieldCheck />
+            {t('publish')}
+          </Button>
+        </div>
+      </header>
+      <Tabs defaultValue="settings" className="min-w-0">
+        <TabsList className="max-w-full [&_svg]:max-sm:hidden">
+          {(['settings', 'events', 'history'] as const).map((k) => (
+            <TabsTrigger key={k} value={k}>
+              {k === 'settings' ? <SlidersHorizontal /> : k === 'events' ? <ClipboardList /> : <History />}
+              {t(k)}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+        <TabsContent
+          value="settings"
+          className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
+        >
+          <section className="grid min-w-0 grid-cols-1 gap-4">
+            <div className="flex flex-wrap gap-2">
+              <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
+                options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
+                onChange={v => setIndex(Number(v))} />
+              <Button variant="outline" onClick={addPolicy}>
+                <Plus />
+                {t('add')}
+              </Button>
+              <Button
+                variant="ghost"
+                aria-label={t('remove')}
+                disabled={config.policies.length < 2}
+                onClick={() =>
+                  selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
+                }
+              >
+                <Trash2 />
+              </Button>
+            </div>
+            <PolicyEditor
+              key={`${generation}-${index}`}
+              routes={snapshot.routes}
+              destinations={snapshot.destinations}
+              domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
+              policy={p}
+              worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
+              change={(patch) =>
+                setConfig((c) => ({
+                  ...c!,
+                  policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
+                }))
+              }
+            />
+            <Advanced key={generation} config={config} apply={selectDraft} />
+          </section>
+          <aside className="grid min-w-0 grid-cols-1 gap-4">
+            <Inspector config={config} routes={snapshot.routes} />
+            <Card className="gap-4 py-5">
+              <CardHeader className="px-4">
+                <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>
+              </CardHeader>
+              <CardContent className="grid grid-cols-1 gap-3 px-4">
+                {config.destinations
+                  ?.filter(
+                    (d) =>
+                      !snapshot.destinations.some(
+                        (s) =>
+                          s.provider_id === d.provider_id &&
+                          s.protocol === d.protocol &&
+                          s.proxy_hash === d.proxy_hash &&
+                          s.base_url === d.base_url,
+                      ),
+                  )
+                  .map((d) => (
+                    <div key={d.provider_id} className="text-sm text-destructive">
+                      #{d.provider_id} · {t('stale')}
+                      <Button
+                        variant="ghost"
+                        onClick={() =>
+                          setConfig({
+                            ...config,
+                            destinations: config.destinations!.filter((v) => v.provider_id !== d.provider_id),
+                          })
+                        }
+                      >
+                        {t('remove')}
+                      </Button>
+                    </div>
+                  ))}
+                {snapshot.destinations.map((d) => {
+                  const saved = config.destinations?.find((v) => v.provider_id === d.provider_id)
+                  const current =
+                    saved?.base_url === d.base_url &&
+                    saved?.protocol === d.protocol &&
+                    saved?.proxy_hash === d.proxy_hash
+                  return (
+                    <label key={d.provider_id} className={label}>
+                      <span className="break-all">
+                        #{d.provider_id} · {d.protocol} · {d.base_url}
+                      </span>
+                      <Input
+                        aria-label={t('domain') + ' #' + d.provider_id}
+                        placeholder={t('untrusted')}
+                        value={current ? (saved?.domain ?? '') : ''}
+                        onChange={(e) => {
+                          const rest = (config.destinations ?? []).filter(
+                            (v) => v.provider_id !== d.provider_id,
+                          )
+                          if (e.target.value) rest.push({ ...d, domain: e.target.value })
+                          setConfig({ ...config, destinations: rest })
+                        }}
+                      />
+                    </label>
+                  )
+                })}
+                <label className={label}>
+                  {t('days')}
+                  <Input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={config.retention_days}
+                    onChange={(e) => setConfig({ ...config, retention_days: Number(e.target.value) })}
+                  />
+                </label>
+              </CardContent>
+            </Card>
+          </aside>
+        </TabsContent>
+        <TabsContent value="events" className="min-w-0">
+          <Activity lost={health.audit_lost} />
+        </TabsContent>
+        <TabsContent value="history">
+          <Card>
+            <CardContent className="divide-y">
+              <PrivacyConfirm open={restoreVersion !== undefined} action={`${t('rollback')} v${restoreVersion ?? ''}`}
+                description={t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
+              {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
+              {snapshot.history.map((h) => (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+                  key={h.version}
+                >
+                  <span>
+                    v{h.version} · {new Date(h.created_at).toLocaleString()} · {t('settings')} {h.policies} ·{' '}
+                    {t('trusted')} {h.destinations} {h.rollback && `↩ v${h.rollback}`}
+                  </span>
+                  <Button
+                    variant="outline"
+                    disabled={busy || h.version === snapshot.version}
+                    onClick={() => setRestoreVersion(h.version)}
+                  >
+                    {t('rollback')}
+                  </Button>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}

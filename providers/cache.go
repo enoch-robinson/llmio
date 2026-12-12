@@ -27,7 +27,12 @@ var dialer = &net.Dialer{
 // GetClient returns an http.Client for the given proxy, cached per proxy URL.
 // 同一 proxy 共享一个 Transport 及其连接池;响应头阶段超时由调用方按请求控制
 // (见 service.BalanceChat),不再作为 Transport 配置,避免按超时值碎片化连接池。
-func GetClient(proxyURL string) *http.Client {
+func GetClient(proxyURL string) *http.Client { return cache.get(proxyURL, false) }
+
+var privateCache = clientCache{clients: make(map[string]*http.Client)}
+
+func ProtectedClient(proxyURL string) *http.Client { return privateCache.get(proxyURL, true) }
+func (cache *clientCache) get(proxyURL string, private bool) *http.Client {
 	cache.mu.RLock()
 	if client, exists := cache.clients[proxyURL]; exists {
 		cache.mu.RUnlock()
@@ -44,6 +49,9 @@ func GetClient(proxyURL string) *http.Client {
 	}
 
 	proxyFunc := http.ProxyFromEnvironment
+	if private {
+		proxyFunc = nil
+	}
 	if proxyURL != "" {
 		if u, err := url.Parse(proxyURL); err == nil {
 			proxyFunc = http.ProxyURL(u)
@@ -67,6 +75,9 @@ func GetClient(proxyURL string) *http.Client {
 	configureHTTP2(transport)
 
 	client := &http.Client{Transport: transport}
+	if private {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 
 	cache.clients[proxyURL] = client
 	return client

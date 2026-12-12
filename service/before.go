@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -82,6 +83,10 @@ func openAIMessagesHaveImage(data []byte) bool {
 }
 
 type Before struct {
+	prepared         *privacy.Body
+	original         []byte
+	plan             *privacy.Plan
+	protected        bool
 	Model            string
 	Stream           bool
 	toolCall         bool

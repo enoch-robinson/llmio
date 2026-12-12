@@ -83,6 +83,7 @@ func Init(ctx context.Context, path string) {
 	}
 	if err := db.AutoMigrate(
 		&Provider{},
+		&PrivacyRevision{}, &PrivacyEvent{},
 		&Model{},
 		&ModelWithProvider{},
 		&ChatLog{},
@@ -292,6 +293,7 @@ func newGormLoggerWith(out logger.Writer) logger.Interface {
 		SlowThreshold:             200 * time.Millisecond,
 		LogLevel:                  logger.Warn,
 		IgnoreRecordNotFoundError: true,
+		ParameterizedQueries:      true,
 		Colorful:                  false,
 	})
 }

@@ -1,3 +1,4 @@
+import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -554,6 +555,7 @@ export default function AuthKeysPage() {
                             </TableCell>
                             <TableCell>
                               <div className="flex gap-2">
+                                <PrivacyButton target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
                                 <Button
                                   variant="outline"
                                   size="icon"
@@ -670,6 +672,7 @@ export default function AuthKeysPage() {
                       </div>
                     </div>
                       <div className="flex flex-wrap justify-end gap-1.5">
+                        <PrivacyButton target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
                         <Button
                           variant="outline"
                           size="sm"

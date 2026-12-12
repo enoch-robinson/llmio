@@ -1,0 +1,751 @@
+package privacy
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/tidwall/gjson"
+)
+
+const Prefix = "[[lp1:"
+const maxBody = 32 << 20
+
+type secret struct {
+	Value, Kind string
+	exact       credentialSet
+}
+type Plan struct {
+	conditional               []*compiled
+	RouteDuration             time.Duration
+	ProviderID, AssociationID uint
+	scoped                    bool
+	propagate                 map[string]string // decoded aliases and field exceptions, for same-value masking
+	*Engine
+	Key                                         uint
+	Enforce, Store, RestoreText, OCR            bool
+	policies                                    []*compiled
+	constraints                                 [][]string
+	Counts                                      map[string]int
+	Route                                       string
+	Masked, Warned, Restored, Missing, Attempts int
+	Partial                                     bool
+	DomainUsed                                  string
+	Trace                                       string
+	salt                                        [32]byte
+	values                                      map[string]secret
+	known                                       map[string]string
+	sensitive                                   map[string]bool
+	sensitiveBytes, work                        int
+	active                                      map[string]secret
+	size                                        int
+	pixels                                      int
+	nerWindows                                  int
+	nerTime                                     time.Duration
+	nerDown                                     bool
+	safeImages                                  map[string]bool
+}
+type patch struct {
+	start, end int
+	value      []byte
+}
+
+func apply(raw []byte, edits []patch) ([]byte, error) {
+	if len(edits) == 0 {
+		return raw, nil
+	}
+	size := len(raw)
+	for _, m := range edits {
+		size += len(m.value) - (m.end - m.start)
+	}
+	if size > maxBody || size < 0 {
+		return nil, Limit
+	}
+	out := make([]byte, 0, size)
+	pos := 0
+	for _, m := range edits {
+		if m.start < pos || m.end > len(raw) {
+			return nil, Invalid
+		}
+		out = append(out, raw[pos:m.start]...)
+		out = append(out, m.value...)
+		pos = m.end
+	}
+	return append(out, raw[pos:]...), nil
+}
+
+// The view never outlives the immutable request bytes. Values retained for
+// response processing are separately cloned, including dictionary keys.
+func view(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
+func (s *scanner) tag(m match, v string) (string, error) {
+	kind := m.kind
+	p := s.plan
+	tag := "[REDACTED]"
+	if !s.projection && !s.recheck {
+		if p.values == nil {
+			rand.Read(p.salt[:])
+			p.values = make(map[string]secret)
+			p.known = make(map[string]string)
+		}
+		if existing := p.known[v]; existing != "" {
+			tag = existing
+			prev := p.values[tag]
+			if prev.Kind != kind || (!s.knownOnly && prev.exact != m.exact) {
+				if prev.Kind != kind {
+					prev.Kind = "MIXED"
+				}
+				// Propagating a known value is not a new classification.
+				if !s.knownOnly {
+					prev.exact = prev.exact.combine(m.exact)
+				}
+				p.values[tag] = prev
+			}
+		} else {
+			p.size += len(v)
+			if p.size > 1<<20 || len(p.values) >= 4096 {
+				return "", Limit
+			}
+			// Reuse only within this scan. Reset retains the per-request
+			// key, but discards all bytes of the previous message.
+			if s.tagMAC == nil {
+				s.tagMAC = hmac.New(sha256.New, p.salt[:])
+			} else {
+				s.tagMAC.Reset()
+			}
+			mac := s.tagMAC
+			mac.Write([]byte(kind))
+			mac.Write([]byte{0})
+			mac.Write([]byte(v))
+			// Encode directly into a stack buffer, avoiding the intermediate
+			// byte slice and string allocated by EncodeToString.
+			var encoded [22]byte
+			base64.RawURLEncoding.Encode(encoded[:], mac.Sum(nil)[:16])
+			tag = Prefix + kind + ":" + string(encoded[:]) + "]]"
+			if _, exists := p.values[tag]; exists {
+				return "", Unavailable
+			}
+			v = strings.Clone(v)
+			p.values[tag] = secret{Value: v, Kind: kind, exact: m.exact}
+			p.known[v] = tag
+		}
+		p.Masked++
+	}
+	return tag, nil
+}
+func merged(h []match) []match {
+	slices.SortFunc(h, func(a, b match) int {
+		if a.start == b.start {
+			return b.end - a.end
+		}
+		return a.start - b.start
+	})
+	ms := h[:0]
+	for i := 0; i < len(h); {
+		m := h[i]
+		m.exact = credentialClass(m.kind)
+		i++
+		for i < len(h) && h[i].start < m.end {
+			if m.start != h[i].start || m.end != h[i].end {
+				m.exact = 0
+			} else if m.kind != h[i].kind && m.exact != 0 {
+				m.exact = m.exact.combine(credentialClass(h[i].kind))
+			}
+			if m.kind != h[i].kind {
+				m.kind = "MIXED"
+			}
+			m.end = max(m.end, h[i].end)
+			i++
+		}
+
+		ms = append(ms, m)
+	}
+	return ms
+}
+func sortPatches(edits []patch) error {
+	slices.SortFunc(edits, func(a, b patch) int { return a.start - b.start })
+	for i := 1; i < len(edits); i++ {
+		if edits[i].start < edits[i-1].end {
+			return Opaque
+		}
+	}
+	return nil
+}
+func (s *scanner) replace(text string) (string, error) {
+	h := s.hits
+	s.hits = nil
+	if len(h) == 0 {
+		return text, nil
+	}
+	var out strings.Builder
+	pos := 0
+	for _, m := range merged(h) {
+		out.WriteString(text[pos:m.start])
+		tag, err := s.tag(m, text[m.start:m.end])
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(tag)
+		pos = m.end
+	}
+	out.WriteString(text[pos:])
+	return out.String(), nil
+}
+
+// Preserve offsets in the original string, even after skipping an existing
+// marker. Joined content uses these offsets for field scope and redistribution.
+func (s *scanner) scanText(text, key string) error {
+	// A table can span earlier replacements. Read its columns before
+	// splitting the text at markers for the ordinary scalar rules.
+	if !s.knownOnly && strings.Contains(text, "\n") && strings.ContainsAny(text, ",;\t") {
+		for _, p := range s.plan.policies {
+			if p.Secrets || p.Personal || s.projection {
+				if err := s.tableColumns(p, text); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if !(s.knownOnly || s.recheck || s.projection) || !strings.Contains(text, Prefix) {
+		return s.detect(text, key)
+	}
+	segment := func(start, end int) error {
+		n := len(s.hits)
+		s.segmentStart = start
+		err := s.detect(text[start:end], key)
+		s.segmentStart = 0
+		for i := n; i < len(s.hits); i++ {
+			s.hits[i].start += start
+			s.hits[i].end += start
+		}
+		return err
+	}
+	pos := 0
+	for {
+		a := strings.Index(text[pos:], Prefix)
+		if a < 0 {
+			break
+		}
+		a += pos
+		b := strings.Index(text[a:], "]]")
+		if b < 0 {
+			break
+		}
+		b += a + 2
+		if err := segment(pos, a); err != nil {
+			return err
+		}
+		if s.projection {
+			s.count++
+			if s.count > 4096 {
+				return Limit
+			}
+			s.hits = append(s.hits, match{start: a, end: b, kind: "REDACTED"})
+		} else if _, ok := s.plan.values[text[a:b]]; !ok {
+			return Opaque
+		}
+		pos = b
+	}
+	return segment(pos, len(text))
+}
+
+func (s *scanner) text(text, key string, immutable bool) (string, error) {
+	if err := s.scanText(text, key); err != nil {
+		return "", err
+	}
+	if immutable && len(s.hits) > 0 {
+		return "", Opaque
+	}
+	return s.replace(text)
+}
+
+// Inspect is called before route resolution. Only an exact marker emitted by
+// this pass can acquire a reverse mapping. Later, configuration-supplied data
+// is redacted irreversibly.
+func (p *Plan) Inspect(ctx context.Context, raw []byte) ([]byte, error) {
+	return p.inspect(ctx, raw, nil)
+}
+func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte, error) {
+	if b, ok, err := p.simple(ctx, raw, prepared); ok {
+		return b, err
+	}
+	s := scanner{ctx: ctx, plan: p}
+	out, err := s.document(raw, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.known) > 0 || len(p.propagate) > 0 {
+		s.knownOnly = true
+		out, err = s.document(out, 0)
+	}
+	return out, err
+}
+func (p *Plan) Recheck(ctx context.Context, raw []byte, domain string, association uint, model string) ([]byte, error) {
+	s := scanner{ctx: ctx, plan: p, recheck: true}
+	before := p.Route
+	b, err := s.document(raw, 0)
+	if err != nil {
+		return nil, err
+	}
+	// A translator or extra_body can repeat a context-dependent secret in
+	// an otherwise innocuous field. Never grant such copies reverse authority.
+	if len(p.known) > 0 || len(p.propagate) > 0 {
+		s.knownOnly = true
+		b, err = s.document(b, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !p.Permits(domain, association) || before != p.Route && p.Route != model {
+		return nil, Unavailable
+	}
+	return b, nil
+}
+func (p *Plan) Projection(ctx context.Context, b []byte) ([]byte, error) {
+	if p.Partial {
+		return nil, Unavailable
+	}
+	s := scanner{ctx: ctx, plan: p, projection: true}
+	out, err := s.document(b, 0)
+	if err != nil || len(p.sensitive) == 0 {
+		return out, err
+	}
+	s.knownOnly = true
+	return s.document(out, 0)
+}
+func (p *Plan) union(target string) *Plan {
+	dest := p.Engine.MatchRequest(p.Key, target)
+	if dest == nil {
+		return nil
+	}
+	src := p.policies
+	next := Plan{Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
+
+	for _, policy := range dest.policies {
+		if !slices.Contains(src, policy) {
+			next.policies = append(next.policies, policy)
+		}
+	}
+	next.conditional = slices.Clone(p.conditional)
+	for _, rule := range dest.conditional {
+		if !slices.Contains(p.conditional, rule) {
+			next.conditional = append(next.conditional, rule)
+		}
+	}
+	next.scoped = p.scoped || dest.scoped
+	next.Store = next.Store && dest.Store
+	next.OCR = next.OCR && dest.OCR
+	next.RestoreText = next.RestoreText && dest.RestoreText
+
+	return &next
+}
+func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
+	s := scanner{ctx: ctx, plan: p}
+	if _, err := s.text(text, "", false); err != nil {
+		return "", err
+	}
+	if p.Route != "" {
+		if next := p.union(p.Route); next != nil {
+			s = scanner{ctx: ctx, plan: next}
+			_, err := s.text(text, "", false)
+			*p = *next
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	safe := scanner{ctx: ctx, plan: p, projection: true}
+	out, err := safe.text(text, "", false)
+	if err != nil {
+		return "", err
+	}
+	safe.knownOnly = true
+	return safe.text(out, "", false)
+}
+func (p *Plan) Activate(sent []byte) {
+	p.Attempts++
+	p.active = nil
+	if len(p.values) == 0 {
+		return
+	}
+	p.active = make(map[string]secret, len(p.values))
+	for len(sent) > 0 {
+		i := bytes.Index(sent, []byte(Prefix))
+		if i < 0 {
+			break
+		}
+		sent = sent[i:]
+		j := bytes.Index(sent[:min(len(sent), 84)], []byte("]]"))
+		if j > 0 {
+			tag := view(sent[:j+2])
+			if v, ok := p.values[tag]; ok {
+				p.active[strings.Clone(tag)] = v
+			}
+		}
+		sent = sent[len(Prefix):]
+	}
+}
+func (p *Plan) Restricted() bool { return len(p.constraints) > 0 }
+func (p *Plan) HasMapping() bool { return p != nil && len(p.active) > 0 }
+
+func (s *scanner) document(raw []byte, depth int) ([]byte, error) {
+	if len(raw) > maxBody {
+		return nil, Limit
+	}
+	if depth > 8 || !utf8.Valid(raw) || !gjson.ValidBytes(raw) {
+		return nil, Invalid
+	}
+	root := gjson.Parse(view(raw))
+	if !root.IsObject() && (!root.IsArray() || depth == 0 && !s.projection) {
+		return nil, Invalid
+	}
+	var edits []patch
+	err := s.walk(root, "", false, depth, 0, &edits)
+	if err != nil {
+		return nil, err
+	}
+	return apply(raw, edits)
+}
+func dataURI(text string) bool {
+	text = strings.TrimLeft(text, " \r\n\t")
+	return len(text) >= 5 && strings.EqualFold(text[:5], "data:")
+}
+
+func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth int, edits *[]patch) error {
+	if depth > 128 {
+		return Limit
+	}
+	if s.plan.Enforce || s.projection {
+		if v.Type == gjson.String && dataURI(v.Str) && !strings.HasPrefix(v.Str, "data:image/") {
+			return Opaque
+		}
+		if key == "arguments" && v.Type == gjson.String && v.Str != "" && !gjson.Valid(v.Str) {
+			return Opaque
+		}
+	}
+	if (s.plan.Enforce || s.projection) && v.Type != gjson.Null {
+		switch key {
+		case "conversation", "previous_response_id", "cachedContent", "cached_content", "file_id", "fileUri", "file_uri", "fileData", "file_data", "encrypted_content", "audio", "input_audio", "video", "video_url", "container_id", "vector_store_ids", "prompt_id", "input_file", "file_url", "audio_url", "image_id", "remote_url", "encrypted_reasoning", "encryptedContent":
+			return Opaque
+		}
+	}
+	if v.Type == gjson.JSON {
+		obj := v.IsObject()
+		if obj {
+			switch v.Get("type").Str {
+			case "redacted_thinking", "refusal_encrypted":
+				if s.plan.Enforce || s.projection {
+					return Opaque
+				}
+			case "thinking", "reasoning":
+				sealed = true
+			case "input_file", "file", "audio", "input_audio", "document", "video", "input_video":
+				if s.plan.Enforce || s.projection {
+					return Opaque
+				}
+			}
+			if v.Get("thought").Bool() || v.Get("thoughtSignature").Exists() || v.Get("thought_signature").Exists() {
+				sealed = true
+			}
+		}
+		if s.projection && sealed {
+			return Opaque
+		}
+		var seen [12]string
+		var extra map[string]bool
+		n := 0
+		var err error
+		if v.IsArray() && (key == "content" || key == "parts" || key == "input" || key == "system") {
+			if handled, e := s.joinText(v, sealed, nested, depth, edits); handled || e != nil {
+				return e
+			}
+		}
+		v.ForEach(func(k, x gjson.Result) bool {
+			name := key
+			if obj {
+				name = k.Str
+				if depth == 0 && nested == 0 && name != "model" && strings.EqualFold(name, "model") {
+					err = Invalid
+					return false
+				}
+				if slices.Contains(seen[:min(n, len(seen))], name) || extra[name] {
+					err = Invalid
+					return false
+				}
+				if n < len(seen) {
+					seen[n] = name
+				} else {
+					if extra == nil {
+						extra = map[string]bool{}
+					}
+					extra[name] = true
+				}
+				n++
+				if n > 8192 || len(name) > 4096 {
+					err = Limit
+					return false
+				}
+				if _, err = s.text(name, "@key", true); err != nil {
+					return false
+				}
+			}
+			pathKey := name
+			if !obj && s.plan.scoped {
+				pathKey = k.String()
+			}
+			err = s.child(pathKey, x, name, sealed, nested, depth+1, edits)
+			return err == nil
+		})
+		return err
+	}
+	if v.Type == gjson.Number {
+		_, err := s.text(v.Raw, key, true)
+		return err
+	}
+	if v.Type != gjson.String || v.Str == "" {
+		return nil
+	}
+	text := v.Str
+	if strings.Contains(text, "\uFFFD") && strings.Contains(v.Raw, `\u`) {
+		return Invalid
+	}
+	immutable := sealed
+	var out string
+	var err error
+	switch key {
+	case "model", "id", "call_id", "name", "type", "role", "tool_call_id", "tool_use_id", "enum", "required", "signature", "thoughtSignature", "thought_signature", "finish_reason":
+		immutable = true
+	case "previous_response_id", "conversation", "cachedContent", "cached_content", "file_id", "fileUri", "file_uri", "encrypted_content", "image_url", "url", "data", "audio", "file_data":
+		if (s.plan.Enforce || s.projection) && !strings.HasPrefix(text, "data:image/") && key != "data" {
+			return Opaque
+		}
+	}
+	switch {
+	case strings.HasPrefix(text, "data:image/") || key == "data":
+		if s.projection {
+			out = "[IMAGE]"
+		} else if s.knownOnly || !s.plan.Enforce {
+			out = text
+		} else if sealed {
+			return Opaque
+		} else {
+			out, err = s.image(text)
+		}
+	case (key == "arguments" || key == "partial_json" || key == "output" || key == "content") && (strings.HasPrefix(strings.TrimSpace(text), "{") || strings.HasPrefix(strings.TrimSpace(text), "[")) && gjson.Valid(text):
+		if sealed {
+			_, err = s.text(text, key, true)
+			return err
+		}
+		var b []byte
+		b, err = s.document([]byte(text), nested+1)
+		if err == nil {
+			out = string(b)
+		}
+	default:
+		if !immutable && s.plan.scoped {
+			s.scalarBytes = len(text)
+		}
+		out, err = s.text(text, key, immutable)
+		s.scalarBytes = 0
+	}
+	if err != nil {
+		return err
+	}
+	if out != text {
+		b, _ := json.Marshal(out)
+		*edits = append(*edits, patch{v.Index, v.Index + len(v.Raw), b})
+	}
+	return nil
+}
+
+// Only adjacent text in the same logical message can form a sensitive
+// span. Keep unrelated blocks, and the non-matching parts of each block,
+// at their original positions.
+func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits *[]patch) (bool, error) {
+	var items []gjson.Result
+	var run int
+	joined := false
+	plainText := func(x gjson.Result) bool {
+		if x.Type != gjson.JSON || !x.IsObject() || x.Get("text").Type != gjson.String {
+			return false
+		}
+		switch x.Get("type").Str {
+		case "", "text", "input_text", "output_text":
+		default:
+			return false
+		}
+		return !x.Get("thoughtSignature").Exists() && !x.Get("thought_signature").Exists() && !x.Get("thought").Bool() && !x.Get("role").Exists()
+	}
+	var err error
+	v.ForEach(func(_, x gjson.Result) bool {
+		if len(items) >= 8192 {
+			err = Limit
+			return false
+		}
+		if plainText(x) {
+			run++
+			joined = joined || run > 1
+		} else {
+			run = 0
+		}
+		items = append(items, x)
+		return true
+	})
+	if err != nil || !joined {
+		return false, err
+	}
+	for i := 0; i < len(items); {
+		j := i
+		for j < len(items) && plainText(items[j]) {
+			j++
+		}
+		if j-i < 2 {
+			if err := s.child(strconv.Itoa(i), items[i], "", sealed, nested, depth+1, edits); err != nil {
+				return true, err
+			}
+			i++
+			continue
+		}
+		var b strings.Builder
+		for n, x := range items[i:j] {
+			start := b.Len()
+			b.WriteString(x.Get("text").Str)
+			if s.plan.scoped && !s.projection && !sealed {
+				s.blocks = append(s.blocks, textField{start, b.Len(), n + i})
+			}
+		}
+		text := b.String()
+		if (s.plan.Enforce || s.projection) && dataURI(text) {
+			return true, Opaque
+		}
+		if err := s.scanText(text, "text"); err != nil {
+			return true, err
+		}
+		s.blocks = nil
+		spans := merged(s.hits)
+		s.hits = nil
+		if sealed && len(spans) != 0 {
+			return true, Opaque
+		}
+		offset := 0
+		for n, x := range items[i:j] {
+			seen := map[string]bool{}
+			x.ForEach(func(k, val gjson.Result) bool {
+				if seen[k.Str] {
+					err = Invalid
+					return false
+				}
+				seen[k.Str] = true
+				if _, err = s.text(k.Str, "@key", true); err != nil {
+					return false
+				}
+				if k.Str != "text" {
+					parent := s.path
+					if s.plan.scoped {
+						s.path = pointerChild(parent, strconv.Itoa(n+i))
+					}
+					err = s.child(k.Str, val, k.Str, sealed, nested, depth+2, edits)
+					s.path = parent
+					return err == nil
+				}
+				end := offset + len(val.Str)
+				var buf strings.Builder
+				pos := offset
+				changed := false
+				for len(spans) > 0 && spans[0].start < end {
+					m := spans[0]
+					changed = true
+					if m.start >= offset {
+						buf.WriteString(val.Str[pos-offset : m.start-offset])
+
+						tag, e := s.tag(m, text[m.start:m.end])
+						if e != nil {
+							err = e
+							return false
+						}
+						buf.WriteString(tag)
+					}
+					pos = min(end, m.end)
+					if m.end > end {
+						break
+					}
+					spans = spans[1:]
+				}
+				if changed {
+					buf.WriteString(val.Str[pos-offset:])
+					enc, _ := json.Marshal(buf.String())
+					*edits = append(*edits, patch{val.Index, val.Index + len(val.Raw), enc})
+				}
+				offset = end
+				return true
+			})
+			if err != nil {
+				return true, err
+			}
+		}
+		i = j
+	}
+	return true, nil
+}
+
+// Re-evaluate the original caller bytes under the union of source and
+// destination policies. A second redirect is never followed.
+func (p *Plan) Include(ctx context.Context, target string, raw []byte, out *[]byte) error {
+	next := p.union(target)
+	if next == nil {
+		return nil
+	}
+	b, err := next.Inspect(ctx, raw)
+	if err != nil {
+		return err
+	}
+	if next.Route != target {
+		return Unavailable
+	}
+	*p = *next
+	*out = b
+	return nil
+}
+
+// ReleaseInput drops all references used only on the outbound leg. The
+// successful attempt's active dictionary remains available to the client.
+func (p *Plan) ReleaseInput() {
+	p.safeImages = nil
+	p.propagate = nil
+	p.known = nil
+	p.values = nil
+	clear(p.salt[:])
+}
+
+// An ambiguous model must not route around a model-specific binding when
+// the preprocessor and upstream disagree on first vs last duplicate keys.
+func UnambiguousModel(raw []byte, model string) bool {
+	if !gjson.ValidBytes(raw) || !utf8.Valid(raw) {
+		return false
+	}
+	root := gjson.Parse(view(raw))
+	if !root.IsObject() {
+		return false
+	}
+	count := 0
+	root.ForEach(func(k, v gjson.Result) bool {
+		if strings.EqualFold(k.Str, "model") {
+			if k.Str != "model" || v.Type != gjson.String || v.Str != model {
+				count = -1
+				return false
+			}
+			count++
+		}
+		return count < 2
+	})
+	return count == 1
+}

@@ -88,7 +88,13 @@ func main() {
 	// freelist 计数（一次 pragma，不带锁）。与上面两个一样挂在这里而不是 init()。
 	service.StartLogReclaimScheduler(context.Background())
 
-	router := gin.Default()
+	token := env.GetWithDefault("TOKEN", "")
+	if err := service.InitPrivacy(models.DB, token != ""); err != nil {
+		panic(err)
+	}
+	go service.ExpirePrivacy(context.Background())
+	router := gin.New()
+	router.Use(middleware.AccessLog())
 	// 退出时关掉日志记录器的入队口：在途注册表随之清空（那些请求的中断见
 	// service.ShutdownLogRecorder 的说明——不写库，留空比写一条来历不明的
 	// error 更诚实）。这里没有、也刻意没有优雅退出：见那条注释。
@@ -99,8 +105,6 @@ func main() {
 	router.Use(middleware.Cors())
 	// webui
 	setwebui(router)
-
-	token := env.GetWithDefault("TOKEN", "")
 
 	authOpenAI := middleware.AuthOpenAI(token)
 	authAnthropic := middleware.AuthAnthropic(token)
@@ -154,6 +158,7 @@ func main() {
 	}
 
 	api := router.Group("/api", middleware.Auth(token))
+	handler.RegisterPrivacy(api, token != "")
 	{
 		// Analytics aggregation. 单端点覆盖时间序列、多维下钻、延迟分布与错误分析，
 		// 保证一次请求对应一个时间切片（见 handler/stats.go 的说明）。

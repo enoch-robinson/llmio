@@ -1,6 +1,7 @@
 .openmcp
 .claude
 llmio.db
+*.privacy.key
 llmio
 llmio.exe
 # go test -c 产出的测试二进制，误提交过一次 36 MB

@@ -68,7 +68,7 @@ func EventLogging(c *gin.Context) {
 				fmt.Sprintf("request body too large (max %d bytes)", maxEventLoggingBodyBytes))
 			return
 		}
-		common.BadRequest(c, "Invalid request: "+err.Error())
+		common.BadRequest(c, "Invalid request")
 		return
 	}
 	rejected := 0

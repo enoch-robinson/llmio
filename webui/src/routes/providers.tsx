@@ -1,3 +1,4 @@
+import { PrivacyButton } from "@/components/privacy-button"
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -279,6 +280,7 @@ export default function ProvidersPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex flex-wrap gap-2">
+                            <PrivacyButton target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
                             <Button variant="outline" size="icon" onClick={() => openEditDialog(provider)}>
                               <Pencil className="h-4 w-4" />
                             </Button>
@@ -340,6 +342,7 @@ export default function ProvidersPage() {
                       </div>
                     </div>
                     <div className="flex flex-wrap justify-end gap-1.5">
+                      <PrivacyButton target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
                       <Button variant="outline" size="icon" className="h-7 w-7" onClick={() => openEditDialog(provider)}>
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>

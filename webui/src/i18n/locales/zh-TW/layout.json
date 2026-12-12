@@ -7,6 +7,7 @@
     "models": "模型管理",
     "logs": "請求日誌",
     "auth_keys": "金鑰管理",
+    "privacy": "隱私保護",
     "config": "系統設定",
     "group_observe": "觀察",
     "group_config": "設定",

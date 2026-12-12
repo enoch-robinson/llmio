@@ -12,13 +12,14 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/pkg/token"
+	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
@@ -65,8 +66,11 @@ func sleepBackoff(ctx context.Context, attempt int) {
 // error 日志，并在 ioLog 开关打开时一并写入 ChatIO.Input。返回新日志 ID。
 //
 // 这是"压缩过的完整请求"：没有在途阶段，终态直接进异步写入队列。
-// 它绝不在请求路径上等数据库——失败日志不是失败响应的前置条件。
+// 不在请求协程中写库；只有队列满时才需要等待空位。
 func saveFailedLog(ctx context.Context, style string, before Before, errMsg string) (uint, error) {
+	if before.plan != nil {
+		return 0, nil
+	}
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 	id, err := allocLogID(ctx)
@@ -199,9 +203,20 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 
-	traceID, err := token.GenerateRandomChars(10)
-	if err != nil {
-		return nil, nil, 0, nil, err
+	plan := before.plan
+	base := plan
+	if base != nil && base.HasRoutes() {
+		// Publish only the terminal attempt's grants and counters back to
+		// the handler, including on a pre-dispatch rejection.
+		defer func() { *base = *plan }()
+	}
+	var traceID string
+	if plan == nil {
+		traceID = NewLogTrace()
+	} else {
+		traceID = plan.Trace
+		authKeyIOLog = false
+		reqMeta = models.ReqMeta{Header: reqMeta.Header}
 	}
 
 	// 最后一次失败的真实原因（由 fail 闭包在每轮失败时刷新）。轮询池空或
@@ -215,12 +230,16 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// lastErr 一并收下：全部尝试耗尽后客户端只拿得到一句 "All retry failed"，
 	// 真实原因（预检拒绝的原文、上游的 400 报文）必须跟着透出去，否则排查
 	// 只能进库里翻 chat_logs.error。
-	// fail 只入队、不落库：失败日志的持久化不能反过来拖住"快速失败"。
-	// 入队失败（队列满/记录器关闭）只记一条错误；客户端的真实失败原因仍由
+	// fail 只入队、不直接写库；持续过载时入队也会等待。
+	// 入队失败（记录器关闭）只记一条错误；客户端的真实失败原因仍由
 	// lastErr 透出，不依赖日志是否写成功。
 	fail := func(err error, currentLog models.ChatLog) {
+		if plan != nil {
+			err = errors.New("protected upstream attempt failed")
+		} else {
+			currentLog.BridgeNotes = bridgeNotes.String()
+		}
 		lastErr = err
-		currentLog.BridgeNotes = bridgeNotes.String()
 		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
 			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
 		}
@@ -228,7 +247,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话��，
 	// 避免重试期间会话漂移（随机兜底分支尤其需要）
-	sessionKey := ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, authKeyID, before.raw)
+	sessionKey := ""
+	if plan == nil {
+		sessionKey = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, authKeyID, before.raw)
+	}
 
 	// 重试预算：TimeOut<=0 视为不限时。time.NewTimer(0) 会立即到点，整条请求
 	// 1ms 内就以 "retry time out" 失败——那不是"不限时"的意思。
@@ -247,18 +269,16 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		case <-timerC:
 			return nil, nil, 0, nil, errors.New("retry time out")
 		default:
-			// 主池已无可用候选（所有主关联在本请求内都失败出局）→ 降级到备用池。
-			// 429 只降权不移出，仍留在主池里继续消耗重试轮次，因此不算「不可用」。
-			// 降级只降不升：备用接管后即使主池重新有货也不回退（本请求内主池只会越来越空）。
-			if hasBackup && !usingBackup && balancer.Empty() {
+			// 熔断器在 Pop 时才剔除已熔断的节点，取完再判断主池是否耗尽。
+			// 跳过节点不消耗派发次数。仅降权的 429 仍留在主池。
+			id, err := balancer.Pop()
+			if err != nil && hasBackup && !usingBackup && balancer.Empty() {
 				balancer = backupBalancer
 				usingBackup = true
 				slog.Warn("all primary providers exhausted, falling back to backup providers",
 					"model", before.Model, "retry", retry, "traceID", traceID)
+				id, err = balancer.Pop()
 			}
-
-			// 加权负载均衡
-			id, err := balancer.Pop()
 			if err != nil {
 				msg := fmt.Sprintf("balancer pop err: %v, traceID: %s%s", err, traceID, lastErrorSuffix(lastErr)+backupHint())
 				if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
@@ -275,6 +295,13 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			}
 
 			provider := providerMap[modelWithProvider.ProviderID]
+			if base != nil && base.HasRoutes() {
+				err = before.prepareRoute(ctx, base, provider.ID, id)
+				plan = before.plan
+				if err != nil {
+					return nil, nil, 0, nil, err
+				}
+			}
 
 			// 解析后的 provider 随路由缓存一起复用：配置 JSON 只在缓存填充时解一次，
 			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
@@ -286,7 +313,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 			}
 
-			client := providers.GetClient(provider.Proxy)
+			var client *http.Client
+			if plan != nil {
+				client = providers.ProtectedClient(provider.Proxy)
+			} else {
+				client = providers.GetClient(provider.Proxy)
+			}
 
 			slog.Debug("using provider", "provider", provider.Name, "model", modelWithProvider.ProviderModel)
 
@@ -335,19 +367,44 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			}
 			// 根据请求原始请求头 是否透传请求头 自定义请求头 构建新的请求头
 			withHeader := lo.FromPtrOr(modelWithProvider.WithHeader, false)
-			headers := BuildHeaders(reqMeta.Header, withHeader, modelWithProvider.CustomerHeaders, before.Stream, HeaderVars{
-				Session:       sessionKey,
-				SessionID:     before.SessionID,
-				Model:         before.Model,
-				ProviderModel: modelWithProvider.ProviderModel,
-				TraceID:       traceID,
-				AuthKeyID:     authKeyID,
-			})
-
+			var headers http.Header
+			if plan == nil {
+				headers = BuildHeaders(reqMeta.Header, withHeader, modelWithProvider.CustomerHeaders, before.Stream, HeaderVars{
+					Session:       sessionKey,
+					SessionID:     before.SessionID,
+					Model:         before.Model,
+					ProviderModel: modelWithProvider.ProviderModel,
+					TraceID:       traceID,
+					AuthKeyID:     authKeyID,
+				})
+			} else {
+				headers = SafeSource(reqMeta.Header)
+				// Session templates may only receive an unlinkable alias. Never
+				// forward raw values or arbitrary configured identity templates.
+				for key, val := range modelWithProvider.CustomerHeaders {
+					switch http.CanonicalHeaderKey(key) {
+					case "X-Session-Id", "Session-Id", "X-Session":
+						if val == "{{session}}" || val == "{{session_id}}" {
+							headers.Set(key, newRandomID())
+						}
+					}
+				}
+			}
 			// 请求体：先按上游协议翻译，再套上关联行的 extra_body。
 			// 顺序不能反——extra_body 挂在这一条关联上，是按**上游协议**写的；先套再翻
 			// 的话，翻译层会把这些键当不认识的字段丢掉
 			reqBody := before.raw
+			segmented := before.prepared != nil && translator == nil && len(modelWithProvider.ExtraBody) == 0 && !before.hasSessionID
+			if before.prepared != nil {
+				if segmented {
+					reqBody = []byte(`{"model":""}`)
+				} else {
+					reqBody, err = before.prepared.Bytes()
+					if err != nil {
+						return nil, nil, 0, nil, err
+					}
+				}
+			}
 			if translator != nil {
 				converted, notes, err := translator.Request(reqBody, bridge.Options{})
 				if err != nil {
@@ -400,6 +457,20 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 
 				// 每次都重建请求：删参改的是 rawBody，BuildReq 必须带着新字节重打
+				if plan != nil {
+					plan.ProviderID, plan.AssociationID = provider.ID, id
+					domain := privacyDomain(plan, provider)
+					if !plan.Permits(domain, id) {
+						return nil, nil, 0, nil, privacy.Unavailable
+					}
+					if translator != nil || len(modelWithProvider.ExtraBody) > 0 || healed > 0 || downgraded {
+						rawBody, err = plan.Recheck(ctx, rawBody, domain, id, before.Model)
+						if err != nil {
+							return nil, nil, 0, nil, err
+						}
+					}
+					plan.DomainUsed = domain
+				}
 				req, err := chatModel.BuildReq(ctx, headers, modelWithProvider.ProviderModel, rawBody)
 				if err != nil {
 					fail(err, log)
@@ -409,6 +480,24 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					break
 				}
 
+				if plan != nil {
+					if providersWithMeta.generation != routeGeneration.Load() || plan.Engine != PrivacyEngine() || !safeEndpoint(req, provider, modelWithProvider.ProviderModel) {
+						return nil, nil, 0, nil, privacy.Unavailable
+					}
+					if segmented {
+						if err := before.prepared.Replay(req, modelWithProvider.ProviderModel); err != nil {
+							return nil, nil, 0, nil, err
+						}
+						plan.ActivatePrepared()
+					} else {
+						plan.Activate(rawBody)
+					}
+				}
+				if plan == nil {
+					if current := PrivacyEngine().MatchRequest(authKeyID, before.Model); current != nil && current.AppliesTo(provider.ID, id) {
+						return nil, nil, 0, nil, privacy.Unavailable
+					}
+				}
 				res, cancelAttempt, err = doWithHeaderTimeout(ctx, client, req, responseHeaderTimeout)
 				if err != nil {
 					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
@@ -432,7 +521,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 非 200 的每一次尝试到此终结——自愈重发或换下一家都会新开 attempt,
 				// 释放本次按请求包装的 context
 				cancelAttempt(nil)
-				if rerr != nil {
+				if rerr != nil && plan == nil {
 					slog.Error("read body error", "error", rerr)
 				}
 				if style == consts.StyleOpenAIDecisions && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
@@ -441,6 +530,13 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					return nil, nil, 0, nil, err
 				}
 
+				if segmented && canHeal && healableStatusCodes[res.StatusCode] {
+					rawBody, err = before.prepared.Bytes()
+					if err != nil {
+						return nil, nil, 0, nil, err
+					}
+					segmented = false
+				}
 				// 自愈判定：判据三层全过（状态码 + 短语提取 + 四道闸）才删参
 				if canHeal && healed < maxDrops && healableStatusCodes[res.StatusCode] {
 					if path, ok := DetectParamComplaint(res.StatusCode, byteBody); ok && PlanDrop(rawBody, path, drops) {
@@ -544,11 +640,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 客户端看到的和 ChatLog 记的都得是客户端协议（记录用的 processer 是按
 			// 客户端协议选的）
 			if translator != nil {
+				translator.StrictResponses = plan != nil
+				translator.CheckResponse = plan.ToolResponseGuard(before.Stream)
+				if plan != nil && !before.Stream {
+					res.Body = http.MaxBytesReader(nil, res.Body, 32<<20)
+				}
 				if err := bridgeResponse(translator, res, before.Stream, bridgeNotes); err != nil {
 					fail(fmt.Errorf("bridge response: %w", err), log)
 					balancer.Delete(id)
 					res.Body.Close()
 					cancelAttempt(nil)
+					if errors.Is(err, bridge.ErrInvalidResponse) {
+						return nil, nil, 0, nil, privacy.BadResponse
+					}
 					continue
 				}
 			}
@@ -557,7 +661,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			// 成功返回前把累计的协议改写/自愈记账快照进 log：调用方可能
 			// 在 RecordLog 之外直接消费（RecordLog 读完全流后会再覆盖一次）。
-			log.BridgeNotes = bridgeNotes.String()
+			if plan == nil {
+				log.BridgeNotes = bridgeNotes.String()
+			}
 			// 这里就把 ID 定下来并登记在途。BeginLog 只是内存操作，不碰数据库——
 			// 客户端不必再等一次 INSERT 才能开始收流（旧路径里那是唯一致 500 的写）。
 			id, berr := BeginLog(log)
@@ -795,6 +901,9 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 		inflight.CreatedAt = reqStart
 	}
 
+	if before.protected {
+		inflight.ChatIO = ioLog
+	}
 	// keepOutput 跟 ioLog 走：ioLog 关闭时（auth key 默认不记 IO）不需要累积响应体，
 	// 省掉每个 chunk 的 string(chunk) 分配；ioLog 打开时保留下来，与日志在同一次事务里落库，
 	// 不再有"先建 IO 行、再把 output 回填"那一步。
@@ -809,8 +918,15 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 
 	if err != nil {
 		inflight.Status = consts.StatusError
-		inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()
+		if before.protected {
+			ioLog = false
+			inflight.ChatIO = false
+			inflight.Error = "[response_stream] protected response failed"
+		} else {
+			inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()
+		}
 		if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, nil); ferr != nil {
+			AbandonLog(logId)
 			slog.Error("enqueue log error", "log_id", logId, "error", ferr)
 		}
 		return
@@ -822,9 +938,12 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 路由与计价快照冲掉——那些都是"请求开始那一刻"的事实。
 	mergeProcessedLog(&inflight, log)
 	// 协议互转的记账：响应侧要到流读完才完整，所以在这里（日志落库前）取
-	inflight.BridgeNotes = bridgeNotes.String()
+	if !before.protected {
+		inflight.BridgeNotes = bridgeNotes.String()
+	}
 
 	if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {
+		AbandonLog(logId)
 		slog.Error("enqueue log error", "log_id", logId, "error", ferr)
 	}
 }
@@ -883,6 +1002,8 @@ func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]
 }
 
 type ProvidersWithMeta struct {
+	generation           uint64
+	preferDirect         *bool
 	ModelWithProviderMap map[uint]models.ModelWithProvider
 	WeightItems          map[uint]int
 	// BackupWeightItems 是备用关联的独立权重池：不参与日常轮询，
@@ -925,6 +1046,8 @@ const modelRouteCacheTTL = 30 * time.Second
 // modelRouteCacheKey 覆盖 ProvidersWithMetaBymodelsName 的全部查询输入，
 // 缺一项就会把 A 配置解析出的路由当 B 的用。
 type modelRouteCacheKey struct {
+	generation       uint64
+	unfiltered       bool
 	style            string
 	model            string
 	toolCall         bool
@@ -938,6 +1061,7 @@ type modelRouteCacheEntry struct {
 }
 
 var (
+	routeGeneration   atomic.Uint64
 	modelRouteCacheMu sync.RWMutex
 	// modelRouteCache 只存成功解析：not-found 与查库失败不落缓存，
 	// 保证失败日志每请求都落、修复配置后下一次解析立即生效。
@@ -949,6 +1073,8 @@ var (
 // ModelWithProviderMap 与 ProviderMap 是只读共享引用，不额外分配。
 func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Before) (*ProvidersWithMeta, error) {
 	key := modelRouteCacheKey{
+		generation:       routeGeneration.Load(),
+		unfiltered:       before.plan != nil,
 		style:            style,
 		model:            before.Model,
 		toolCall:         before.toolCall,
@@ -959,16 +1085,16 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 	modelRouteCacheMu.RLock()
 	if entry, ok := modelRouteCache[key]; ok && time.Since(entry.at) < modelRouteCacheTTL {
 		modelRouteCacheMu.RUnlock()
-		return deepCopyProvidersWithMeta(entry.meta), nil
+		return routeForRequest(entry.meta, before.plan, style)
 	}
 	modelRouteCacheMu.RUnlock()
 
 	// 同 key 并发未命中只放一个进库，其余共享这一次结果
-	sfKey := fmt.Sprintf("model-route:%s|%s|%t|%t|%t", style, before.Model, before.toolCall, before.structuredOutput, before.image)
+	sfKey := fmt.Sprintf("model-route:%d|%s|%s|%t|%t|%t|%t", key.generation, style, before.Model, before.toolCall, before.structuredOutput, before.image, key.unfiltered)
 	ch := singleFlightGroup.DoChan(sfKey, func() (any, error) {
-		meta, err := loadProvidersWithMeta(ctx, style, before)
+		meta, err := loadProvidersWithMeta(ctx, key)
 		if err != nil {
-			// not-found 路径已落失败日志，负结果不缓存
+			// Only the caller can attribute a failure and decide what to retain.
 			return nil, err
 		}
 		return meta, nil
@@ -977,6 +1103,11 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 	select {
 	case r := <-ch:
 		if r.Err != nil {
+			if before.plan == nil && errors.Is(r.Err, errNoRoute) {
+				if _, err := saveFailedLog(ctx, style, before, r.Err.Error()); err != nil {
+					return nil, err
+				}
+			}
 			return nil, r.Err
 		}
 		meta := r.Val.(*ProvidersWithMeta)
@@ -985,9 +1116,11 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 		cacheKey := key
 		cacheKey.model = strings.Clone(cacheKey.model)
 		modelRouteCacheMu.Lock()
-		modelRouteCache[cacheKey] = modelRouteCacheEntry{meta: meta, at: time.Now()}
+		if key.generation == routeGeneration.Load() {
+			modelRouteCache[cacheKey] = modelRouteCacheEntry{meta: meta, at: time.Now()}
+		}
 		modelRouteCacheMu.Unlock()
-		return deepCopyProvidersWithMeta(meta), nil
+		return routeForRequest(meta, before.plan, style)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -997,8 +1130,12 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 // 增删改成功后调用（见 handler/api.go 各写路径）。
 func InvalidateModelRouteCache() {
 	modelRouteCacheMu.Lock()
+	routeGeneration.Add(1)
 	modelRouteCache = make(map[modelRouteCacheKey]modelRouteCacheEntry)
 	modelRouteCacheMu.Unlock()
+	if PrivacyEngine().Active() {
+		revokeDispatch()
+	}
 }
 
 // deepCopyProvidersWithMeta 只复制在转发路径上会被原地改写的字段：
@@ -1008,6 +1145,8 @@ func InvalidateModelRouteCache() {
 // 在整条转发路径上只读，直接共享缓存引用，不额外分配。
 func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
 	return &ProvidersWithMeta{
+		generation:           meta.generation,
+		preferDirect:         meta.preferDirect,
 		ModelWithProviderMap: meta.ModelWithProviderMap,
 		WeightItems:          maps.Clone(meta.WeightItems),
 		BackupWeightItems:    maps.Clone(meta.BackupWeightItems),
@@ -1021,14 +1160,24 @@ func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
 }
 
 // loadProvidersWithMeta 是路由解析的查库本体，无缓存；缓存语义见 ProvidersWithMetaBymodelsName。
-func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*ProvidersWithMeta, error) {
+var errNoRoute = errors.New("route unavailable")
+
+func routeForRequest(meta *ProvidersWithMeta, p *privacy.Plan, style string) (*ProvidersWithMeta, error) {
+	m := deepCopyProvidersWithMeta(meta)
+	if p != nil {
+		if err := restrictRoutes(m, p, style); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*ProvidersWithMeta, error) {
+	style := key.style
+	before := Before{Model: key.model, toolCall: key.toolCall, structuredOutput: key.structuredOutput, image: key.image}
 	model, err := gorm.G[models.Model](models.DB).Where("name = ?", before.Model).First(ctx)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if _, err := saveFailedLog(ctx, style, before, err.Error()); err != nil {
-				return nil, err
-			}
-			return nil, errors.New("not found model " + before.Model)
+			return nil, fmt.Errorf("not found model %s: %w", before.Model, errNoRoute)
 		}
 		return nil, err
 	}
@@ -1053,10 +1202,7 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 	}
 
 	if len(modelWithProviders) == 0 {
-		if _, err := saveFailedLog(ctx, style, before, "not provider for model "+before.Model); err != nil {
-			return nil, err
-		}
-		return nil, errors.New("not provider for model " + before.Model)
+		return nil, fmt.Errorf("not provider for model %s: %w", before.Model, errNoRoute)
 	}
 
 	modelWithProviderMap := lo.KeyBy(modelWithProviders, func(mp models.ModelWithProvider) uint { return mp.ID })
@@ -1073,7 +1219,9 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 	// 转换只在该模型下"没人说客户端的话"时启用，行为可预期；现有部署（上游与客户端
 	// 同协议）的候选集也因此与转换功能上线前完全一致。
 	// 模型上可以把这条关掉（PreferDirect），关掉就是整池按权重摇
-	providerRows = poolFor(providerRows, style, model.PreferDirect)
+	if !key.unfiltered {
+		providerRows = poolFor(providerRows, style, model.PreferDirect)
+	}
 
 	providerMap := lo.KeyBy(providerRows, func(p models.Provider) uint { return p.ID })
 
@@ -1089,6 +1237,8 @@ func loadProvidersWithMeta(ctx context.Context, style string, before Before) (*P
 	weightItems, backupWeightItems := splitWeightItems(modelWithProviders, providerMap)
 
 	return &ProvidersWithMeta{
+		generation:           key.generation,
+		preferDirect:         model.PreferDirect,
 		ModelWithProviderMap: modelWithProviderMap,
 		WeightItems:          weightItems,
 		BackupWeightItems:    backupWeightItems,

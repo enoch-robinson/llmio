@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,29 +36,24 @@ func TestLogWriterFillKeepsDequeuedEntries(t *testing.T) {
 	}
 }
 
-// 队列满时入队必须立刻返回，而不是等写入器腾位置。否则数据库卡住之后，
-// 失败路径最终还是会被日志拖住——只是换成了等内存队列。
-func TestLogWriterDropsInsteadOfBlockingWhenFull(t *testing.T) {
+// A new request can cancel admission before dispatch. An already accepted
+// producer blocked on a full queue must also be interruptible.
+func TestLogWriterCancelAtCapacity(t *testing.T) {
 	w := newLogWriterWithCapacity(1)
-	// 把 started 置真但不启协程：这个用例只验入队语义，不要让后台把队列抽空。
-	w.mu.Lock()
 	w.started = true
-	w.mu.Unlock()
-
-	if err := w.enqueue(context.Background(), pendingLog{log: models.ChatLog{ID: 1}}); err != nil {
-		t.Fatalf("第一次入队: %v", err)
+	if err := w.enqueue(t.Context(), pendingLog{}); err != nil {
+		t.Fatal(err)
 	}
-
-	start := time.Now()
-	err := w.enqueue(context.Background(), pendingLog{log: models.ChatLog{ID: 2}})
-	if !errors.Is(err, ErrLogQueueFull) {
-		t.Fatalf("队列满时应返回 ErrLogQueueFull，实得 %v", err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.waitForRoom(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("队列满时入队耗时 %s，应当立即返回", elapsed)
+	if err := w.enqueue(ctx, pendingLog{}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
-	if got := w.dropped.Load(); got != 1 {
-		t.Fatalf("dropped = %d, want 1", got)
+	if w.dropped.Load() != 1 || w.pending.Load() != 1 {
+		t.Fatal("incorrect canceled-send accounting")
 	}
 }
 
@@ -112,5 +109,243 @@ func TestLogWriterPersistsEveryEnqueuedLog(t *testing.T) {
 	}
 	if dup != 0 {
 		t.Fatalf("有 %d 个重复 ID", dup)
+	}
+}
+
+func TestPrivacyBatchKeepsBillingOnAuditFailure(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	w := newLogWriter()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	lost := AuditLost()
+	// Make each audit insert fail regardless of how the writer splits batches.
+	ev := models.PrivacyEvent{Trace: "duplicate", CreatedAt: time.Now()}
+	if err := db.Create(&ev).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := range 17 {
+		id, err := allocLogID(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.enqueue(ctx, pendingLog{db: db, event: &ev}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.enqueue(ctx, pendingLog{db: db, log: models.ChatLog{ID: id, Name: fmt.Sprintf("billing-%d", i), Status: consts.StatusSuccess, CreatedAt: time.Now()}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := db.Model(&models.ChatLog{}).Where("name LIKE ?", "billing-%").Count(&count).Error; err != nil || count != 17 || AuditLost()-lost != 17 || w.pending.Load() != 0 {
+		t.Fatalf("billing=%d lost=%d pending=%d err=%v", count, AuditLost()-lost, w.pending.Load(), err)
+	}
+}
+
+func TestPrivacyQueueIsolation(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	w := newLogWriterWithCapacity(1)
+	// Freeze the consumer so admission is deterministic.
+	w.started = true
+	event := &models.PrivacyEvent{Trace: "audit"}
+	audit := pendingLog{db: db, event: event}
+	bill := pendingLog{db: db, log: models.ChatLog{ID: 1, Name: "bill"}}
+	if err := w.enqueue(t.Context(), audit); err != nil {
+		t.Fatal(err)
+	}
+	full, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.enqueue(full, audit); !errors.Is(err, context.Canceled) {
+		t.Fatal("audit quota", err)
+	}
+	if err := w.enqueue(t.Context(), bill); err != nil {
+		t.Fatal("audit displaced billing", err)
+	}
+	if err := w.enqueue(full, bill); !errors.Is(err, context.Canceled) {
+		t.Fatal("billing quota", err)
+	}
+	go w.run()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := w.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"chat_logs", "privacy_events"} {
+		var n int64
+		if err := db.Table(table).Count(&n).Error; err != nil || n != 1 || w.pending.Load() != 0 {
+			t.Fatalf("%s: %d pending=%d err=%v", table, n, w.pending.Load(), err)
+		}
+	}
+}
+
+func TestPrivacyAuditBusy(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	lock, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if _, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.ExecContext(context.Background(), "ROLLBACK")
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=5"); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	before := AuditLost()
+	if err := theLogWriter.enqueue(ctx, pendingLog{db: db, event: &models.PrivacyEvent{Trace: "busy"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FlushLogWriter(ctx); err != nil || AuditLost() != before+1 {
+		t.Fatalf("lost=%d err=%v", AuditLost()-before, err)
+	}
+	if _, err = lock.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := theLogWriter.enqueue(ctx, pendingLog{db: db, event: &models.PrivacyEvent{Trace: "recovered"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FlushLogWriter(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var events []models.PrivacyEvent
+	if err := db.Find(&events).Error; err != nil || len(events) != 1 || events[0].Trace != "recovered" || AuditLost() != before+1 {
+		t.Fatal("did not recover", err)
+	}
+}
+
+// At capacity the writer must keep both outcomes. Simulate a producer
+// outrunning SQLite, then start the consumer and verify exact totals.
+func TestPrivacyWriterSaturation(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	w := newLogWriterWithCapacity(2)
+	w.started = true
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const n = 100
+	var group sync.WaitGroup
+	var failures atomic.Int64
+	for i := range n {
+		group.Go(func() {
+			for _, item := range []pendingLog{
+				{db: db, log: models.ChatLog{ID: uint(i + 1), Name: "bill", Status: consts.StatusSuccess, Usage: models.Usage{TotalTokens: int64(i + 1)}}},
+				{db: db, event: &models.PrivacyEvent{Trace: fmt.Sprint(i + 1), Masked: 1}},
+			} {
+				if err := w.enqueue(ctx, item); err != nil {
+					failures.Add(1)
+				}
+			}
+		})
+	}
+	for len(w.ch) < cap(w.ch) && ctx.Err() == nil {
+		runtime.Gosched()
+	}
+	go w.run()
+	group.Wait()
+	if err := w.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var logs, tokens, audits int64
+	if err := db.Raw("SELECT COUNT(*),COALESCE(SUM(total_tokens),0) FROM chat_logs").Row().Scan(&logs, &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.PrivacyEvent{}).Count(&audits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if logs != n || tokens != n*(n+1)/2 || audits != n || failures.Load() != 0 || w.dropped.Load() != 0 || w.pending.Load() != 0 {
+		t.Fatalf("logs=%d tokens=%d audits=%d failures=%d dropped=%d pending=%d", logs, tokens, audits, failures.Load(), w.dropped.Load(), w.pending.Load())
+	}
+}
+
+func TestPrivacyDuplicateAuditKeepsNeighbors(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	lost := AuditLost()
+	w := newLogWriter()
+	var entries []pendingLog
+	for _, trace := range []string{"first", "duplicate", "duplicate", "last"} {
+		entries = append(entries, pendingLog{db: db, event: &models.PrivacyEvent{Trace: trace}})
+	}
+	w.writeBatchDB(db, entries)
+	var total int64
+	if err := db.Model(&models.PrivacyEvent{}).Count(&total).Error; err != nil || total != 3 || AuditLost() != lost+1 {
+		t.Fatalf("rows=%d audit_lost=%d err=%v", total, AuditLost()-lost, err)
+	}
+}
+
+func TestLogWriterShutdownPreservesBlockedSend(t *testing.T) {
+	db := setupRecorderDB(t)
+	w := newLogWriterWithCapacity(1)
+	w.started = true
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := w.enqueue(ctx, pendingLog{db: db, log: models.ChatLog{ID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	send := make(chan error, 1)
+	go func() { send <- w.enqueue(ctx, pendingLog{db: db, log: models.ChatLog{ID: 2}}) }()
+	for w.pending.Load() != 2 && ctx.Err() == nil {
+		runtime.Gosched()
+	}
+	shut := make(chan error, 1)
+	go func() { shut <- w.shutdown(ctx) }()
+	if err := w.waitForRoom(ctx); !errors.Is(err, ErrLogWriterClosed) {
+		t.Fatalf("admission after shutdown: %v", err)
+	}
+	go w.run()
+	if err := <-send; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-shut; err != nil {
+		t.Fatal(err)
+	}
+	var n int64
+	if err := db.Model(&models.ChatLog{}).Count(&n).Error; err != nil || n != 2 || w.pending.Load() != 0 {
+		t.Fatalf("count=%d pending=%d err=%v", n, w.pending.Load(), err)
+	}
+}
+
+func TestLogWriterReportsPersistenceFailures(t *testing.T) {
+	db := setupRecorderDB(t)
+	w := newLogWriter()
+	if err := w.shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.waitForRoom(t.Context()); !errors.Is(err, ErrLogWriterClosed) {
+		t.Errorf("admit after close: %v", err)
+	}
+	if err := db.Exec("DROP TABLE chat_logs").Error; err != nil {
+		t.Fatal(err)
+	}
+	w.writeBatchDB(db, []pendingLog{{db: db, log: models.ChatLog{ID: 1}}})
+	if w.failed.Load() != 1 {
+		t.Fatal("missing write failure")
 	}
 }

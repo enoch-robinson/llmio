@@ -17,6 +17,7 @@ import (
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 )
@@ -50,6 +51,9 @@ type streamChunk struct {
 // "心跳到点"之间 select，只能靠另一个 goroutine 读。stream 为真时上游静默超过
 // streamHeartbeatIdle 就给客户端写一帧注释；flush 为真时每段写出后立刻 Flush。
 func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool) error {
+	return forwardChunks(w, body, log, stream, flush, nil)
+}
+func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool, restore *privacy.Stream) error {
 	ch := make(chan streamChunk, pumpBuffer)
 	done := make(chan struct{})
 	defer close(done)
@@ -77,7 +81,14 @@ func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe,
 		case c := <-ch:
 			var werr error
 			if c.n > 0 {
-				werr = write(c.buf[:c.n])
+				if restore != nil {
+					_, werr = restore.Write(c.buf[:c.n])
+					if werr == nil && w.Written() {
+						w.Flush()
+					}
+				} else {
+					werr = write(c.buf[:c.n])
+				}
 				// 先客户端后日志：日志侧卡住不能挡住这一段已经发出去的字节。
 				// 客户端写失败也照记——日志记的是上游说了什么，不是客户端收到了什么
 				_, _ = log.Write(c.buf[:c.n])
@@ -88,6 +99,9 @@ func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe,
 			}
 			if c.err != nil {
 				if errors.Is(c.err, io.EOF) {
+					if restore != nil {
+						return restore.Finish()
+					}
 					return nil
 				}
 				return c.err
@@ -182,7 +196,7 @@ func GeminiGenerateContentHandler(c *gin.Context) {
 	case "streamGenerateContent":
 		stream = true
 	default:
-		common.BadRequest(c, "Unsupported Gemini method: "+method)
+		common.BadRequest(c, "Unsupported Gemini method")
 		return
 	}
 
@@ -232,6 +246,11 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		return
 	}
 
+	if err := service.WaitForLogCapacity(c.Request.Context()); err != nil {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+
 	// 读取原始请求体。已知 Content-Length 时按它预分配，避免 io.ReadAll 在
 	// 32 MB 上反复扩容（实测 32 MB body 会累计分配约 77 MB）。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxChatBodyBytes)
@@ -250,6 +269,10 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	// 预处理、提取模型参数
 	before, err := preProcessor(reqBody)
 	if err != nil {
+		if service.PrivacyEngine().Active() {
+			privacyError(c, privacy.Invalid)
+			return
+		}
 		if style == consts.StyleOpenAIDecisions {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
 			return
@@ -262,20 +285,85 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	// 校验 authKey 是否有权限使用该模型
 	valid, err := validateAuthKey(ctx, before.Model)
 	if err != nil {
+		if service.PrivacyEngine().Active() {
+			privacyError(c, privacy.Unavailable)
+			return
+		}
 		common.InternalServerError(c, err.Error())
 		return
 	}
 	if !valid {
+		if service.PrivacyEngine().Active() {
+			privacyError(c, &privacy.Failure{Status: 403, Code: "model_forbidden"})
+			return
+		}
 		common.ErrorWithHttpStatus(c, http.StatusForbidden, http.StatusForbidden, fmt.Sprintf("auth key has no permission to use %s", before.Model))
 		return
 	}
+	key, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
+	plan := service.PrivacyEngine().MatchRequest(key, before.Model)
+	var providersWithMeta *service.ProvidersWithMeta
+	if plan != nil && !plan.HasBaseline() {
+		var applies bool
+		providersWithMeta, applies, err = before.ConditionalRoutes(ctx, style, plan)
+		if err == nil && !applies {
+			plan = nil
+		}
+	}
+	audit := beginInspection(c, style, plan)
+	if audit == nil && service.PrivacyEngine().Active() && style != consts.StyleGemini && !privacy.UnambiguousModel(reqBody, before.Model) {
+		privacyError(c, privacy.Invalid)
+		return
+	}
+	if audit != nil {
+		defer audit.finish()
+		if err != nil {
+			audit.fail(c, privacy.Unavailable)
+			return
+		}
+		if err := audit.reserve(len(reqBody)); err != nil {
+			audit.fail(c, err)
+			return
+		}
+		scoped, release, e := service.DispatchContext(ctx, audit.plan)
+		if e != nil {
+			audit.fail(c, e)
+			return
+		}
+		defer release()
+		ctx = scoped
+		c.Request = c.Request.WithContext(ctx)
+		if err := audit.inspect(ctx, before); err != nil {
+			audit.fail(c, err)
+			return
+		}
+		if target := audit.plan.Route; target != "" && target != before.Model {
+			if ok, _ := validateAuthKey(ctx, target); !ok {
+				audit.fail(c, &privacy.Failure{Status: 403, Code: "model_forbidden"})
+				return
+			}
+			if err := before.Reroute(ctx, target); err != nil {
+				audit.fail(c, err)
+				return
+			}
+		}
+	}
 	// 按模型获取可用 provider
-	providersWithMeta, err := service.ProvidersWithMetaBymodelsName(ctx, style, *before)
+	if providersWithMeta == nil {
+		providersWithMeta, err = service.ProvidersWithMetaBymodelsName(ctx, style, *before)
+	}
 	if err != nil {
+		if audit != nil {
+			audit.fail(c, privacy.Unavailable)
+			return
+		}
 		common.InternalServerError(c, err.Error())
 		return
 	}
 
+	if audit != nil {
+		audit.model = before.Model
+	}
 	startReq := time.Now()
 	// 协议互转的记账盒：转发路径往里写"改了什么"，日志落库时读
 	bridgeNotes := service.NewBridgeNotes()
@@ -286,6 +374,14 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		UserAgent: c.Request.UserAgent(),
 	}, bridgeNotes)
 	if err != nil {
+		if audit != nil {
+			audit.fail(c, err)
+			return
+		}
+		if errors.Is(err, privacy.Unavailable) {
+			privacyError(c, err)
+			return
+		}
 		var inputErr *service.DecisionInputError
 		if errors.As(err, &inputErr) {
 			if json.Valid(inputErr.Body) {
@@ -301,6 +397,10 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	defer cancelUpstream(nil)
 	defer res.Body.Close()
 
+	if audit != nil {
+		audit.forward(c, before, res, postProcessor, bridgeNotes, startReq, logId)
+		return
+	}
 	// 异步处理输出并记录 tokens
 	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 	if !authKeyIOLog {
@@ -343,7 +443,9 @@ func writeHeader(c *gin.Context, stream bool, header http.Header) {
 
 	if stream {
 		c.Header("Content-Type", "text/event-stream")
-		c.Header("Cache-Control", "no-cache")
+		if header.Get("Cache-Control") != "no-store" {
+			c.Header("Cache-Control", "no-cache")
+		}
 		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
 	}

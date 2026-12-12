@@ -1,3 +1,4 @@
+import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
@@ -584,6 +585,7 @@ export default function LogsPage() {
                               >
                                 <Eye className="size-3.5" />
                               </Button>
+                              {log.TraceID && <PrivacyButton target={{ kind: 'trace', name: log.TraceID }} />}
                               <Button
                                 variant="ghost"
                                 size="icon"
