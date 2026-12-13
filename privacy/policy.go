@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/bits"
 	"net/url"
 	"regexp"
 	"slices"
@@ -100,10 +101,36 @@ type compiled struct {
 	fields    map[fieldMatch]bool
 	rules     []compiledRule
 }
+
+// Compile caps enabled policies at 64. A bit retains its original position,
+// so intersections never change policy order or duplicate repeated bindings.
+type bindings[T comparable] struct {
+	any     uint64
+	byValue map[T]uint64
+}
+
+func (b *bindings[T]) add(values []T, bit uint64) {
+	if len(values) == 0 {
+		b.any |= bit
+		return
+	}
+	if b.byValue == nil {
+		b.byValue = make(map[T]uint64, len(values))
+	}
+	for _, v := range values {
+		b.byValue[v] |= bit
+	}
+}
+func (b *bindings[T]) mask(v T) uint64 { return b.any | b.byValue[v] }
+
 type Engine struct {
-	Version      uint
-	policies     []compiled
-	destinations map[uint]Destination
+	keys, providers, links bindings[uint]
+	models                 bindings[string]
+	direct                 map[string]uint64
+	enforcing              uint64
+	Version                uint
+	policies               []compiled
+	destinations           map[uint]Destination
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,47}$`)
@@ -112,7 +139,7 @@ func Compile(c Config, version uint) (*Engine, error) {
 	if len(c.Policies) == 0 || len(c.Policies) > 64 || c.RetentionDays < 1 || c.RetentionDays > 365 {
 		return nil, errors.New("require 1–64 policies and retention of 1–365 days")
 	}
-	e := &Engine{Version: version, destinations: map[uint]Destination{}}
+	e := &Engine{Version: version, direct: map[string]uint64{}, destinations: map[uint]Destination{}}
 	for _, d := range c.Destinations {
 		u, err := url.Parse(d.BaseURL)
 		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") || !identifier.MatchString(d.Domain) || d.Protocol == "" || e.destinations[d.Provider].Domain != "" {
@@ -244,6 +271,27 @@ func Compile(c Config, version uint) (*Engine, error) {
 			pc.rules = append(pc.rules, cr)
 		}
 		if p.Mode != "off" {
+			bit := uint64(1) << len(e.policies)
+			b := p.Bind
+			e.keys.add(b.Keys, bit)
+			e.providers.add(b.Providers, bit)
+			e.links.add(b.Associations, bit)
+			e.models.add(b.Models, bit)
+			if p.Mode == "enforce" {
+				e.enforcing |= bit
+			}
+			if len(b.Keys)+len(b.Models)+len(b.Providers)+len(b.Associations) == 1 {
+				switch {
+				case len(b.Keys) == 1:
+					e.direct["auth_key_ids"] |= bit
+				case len(b.Models) == 1:
+					e.direct["models"] |= bit
+				case len(b.Providers) == 1:
+					e.direct["provider_ids"] |= bit
+				case len(b.Associations) == 1:
+					e.direct["association_ids"] |= bit
+				}
+			}
 			e.policies = append(e.policies, pc)
 		}
 	}
@@ -289,15 +337,13 @@ func (e *Engine) match(key uint, model string, generation bool) *Plan {
 		return nil
 	}
 	var plan *Plan
-	for i := range e.policies {
-		p := &e.policies[i]
-		if len(p.Bind.Keys) > 0 && !slices.Contains(p.Bind.Keys, key) || len(p.Bind.Models) > 0 && !slices.Contains(p.Bind.Models, model) {
-			continue
-		}
+	mask := e.keys.mask(key) & e.models.mask(model)
+	if !generation {
+		mask &= e.providers.any & e.links.any
+	}
+	for ; mask != 0; mask &= mask - 1 {
+		p := &e.policies[bits.TrailingZeros64(mask)]
 		conditional := p.Bind.routeScoped()
-		if conditional && !generation {
-			continue
-		}
 		if plan == nil {
 			plan = e.newPlan(key)
 		}

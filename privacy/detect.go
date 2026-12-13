@@ -56,9 +56,9 @@ var (
 		`|passport(?:(?:[ _-]?|[ \t]*\r?\n[ \t]*)id[ _-]?number|[ _-]?(?:number|nummer|no\.?))?` +
 		`(?: associated with (?:the )?(?:order|account) is` +
 		`| of (?:the )?(?:primary driver|named insured|holder)(?: is)?| \(for [a-z ]{1,48}\)| is| of)?` +
-		`|护照\p{Han}{0,6}|パスポート(?:番号)?)[\s:=："'#>(,*]*` +
+		`|(?:护照|護照)\p{Han}{0,6}|パスポート(?:番号)?)[\s:=："'#>(,*]*` +
 		`(?:\|\d{1,5}=|means |(?:ad esempio|par exemple), )?([A-Z0-9]{6,12})\b` +
-		`|证件号码?[\s:=："']*([A-Z]\d{8})\b`)
+		`|(?:证件号码?|證件號碼?)[\s:=："']*([A-Z]\d{8})\b`)
 	birth = regexp.MustCompile(`(?i)(?:birthday|dob|生日)[\s:="']*(\d{4}[-./年]\d{1,2}[-./月]\d{1,2}日?)`)
 
 	iban      = regexp.MustCompile(`\b(?i:IBAN)\d{15,30}\b|\b(?i:IBAN)?[A-Za-z]{2}\d{2}(?: ?[0-9A-Za-z]){11,30}\b`)
@@ -200,18 +200,20 @@ func (s *scanner) ibans(p *compiled, text string, field bool) {
 // so a key cannot cause a second hit on a number already matched in prose.
 func (s *scanner) regionalField(p *compiled, key, raw string) {
 	text := strings.TrimSpace(raw)
-	if len(text) == 0 || len(text) > 64 {
+	if len(text) == 0 || len(text) > 256 {
 		return
 	}
 	var kind string
 	switch strings.ToLower(key) {
-	case "passport", "passport_number", "passportnumber", "passport_no":
+	case "address", "street_address", "streetaddress", "home_address", "homeaddress", "shipping_address", "shippingaddress", "billing_address", "billingaddress", "地址", "住址", "家庭住址", "收货地址", "收貨地址":
+		kind = "ADDRESS"
+	case "passport", "passport_number", "passportnumber", "passport_no", "passportno", "护照号", "护照号码", "護照號", "護照號碼", "パスポート番号", "여권번호":
 		kind = "PASSPORT"
-	case "phone", "phone_number", "phonenumber", "telephone", "mobile":
+	case "手机号", "手機號碼", "电话号码", "電話號碼", "電話番号", "phone", "phone_number", "phonenumber", "telephone", "mobile":
 		kind = "PHONE"
 	case "ssn", "social_security_number", "national_insurance_number", "codice_fiscale":
 		kind = "SSN"
-	case "card_number", "credit_card_number", "debit_card_number", "cardnumber":
+	case "银行卡号", "信用卡号", "信用卡號", "card_number", "credit_card_number", "debit_card_number", "cardnumber":
 		kind = "CARD"
 	default:
 		return
@@ -225,6 +227,9 @@ func (s *scanner) regionalField(p *compiled, key, raw string) {
 // JSON fields and tabular columns share value checks. The scalar scan
 // follows in either case; do not count a value twice if it can stand alone.
 func contextualValue(kind, v string) bool {
+	if kind == "ADDRESS" {
+		return len(v) <= 256 && streetAddress.MatchString(v)
+	}
 	if len(v) == 0 || len(v) > 64 {
 		return false
 	}

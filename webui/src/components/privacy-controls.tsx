@@ -1,5 +1,5 @@
-import { useId, type ReactNode } from 'react'
-import { ChevronDown, CircleHelp, Eye, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { AlertCircle, Check, ChevronDown, CircleHelp, Eye, RefreshCw, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import { presetOf, presets, type Policy } from '@/lib/privacy'
@@ -174,5 +174,185 @@ export function ProtectionPreset({ policy, change }: {
         onChange={v => { if (v in presets) change(presets[v as keyof typeof presets]) }} />
       {selected === 'strict' && <span className="text-xs text-muted-foreground">{t('strictHint')}</span>}
     </div>
+  )
+}
+
+const REFRESH_TURN_MS = 640
+const REFRESH_EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const REFRESH_RESULT_HOLD_MS = { success: 1200, error: 1500 } as const
+
+function prefersReducedMotion() {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+export type RefreshResult = 'idle' | 'success' | 'error'
+
+/**
+ * 36×36 图标刷新按钮（与默认 h-9 主按钮等高）。
+ * 请求在途时图标匀速旋转；返回后补完当前整圈并指数减速停稳，
+ * 随后以图标与状态色短暂提示结果，且不阻塞下一次立即点击。
+ */
+export function RefreshButton({
+  loading,
+  result = 'idle',
+  disabled = false,
+  label,
+  loadingLabel,
+  successLabel,
+  errorLabel,
+  onClick,
+}: {
+  loading: boolean
+  result?: RefreshResult
+  disabled?: boolean
+  label: string
+  loadingLabel?: string
+  successLabel?: string
+  errorLabel?: string
+  onClick: () => void
+}) {
+  const iconRef = useRef<SVGSVGElement>(null)
+  const spinRef = useRef<Animation | null>(null)
+  const settleRef = useRef<Animation | null>(null)
+  const timerRef = useRef<number | null>(null)
+  const resultRef = useRef<RefreshResult>(result)
+  const wasLoadingRef = useRef(false)
+  const [badge, setBadge] = useState<RefreshResult>('idle')
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }, [])
+
+  const showOutcome = useCallback((outcome: RefreshResult) => {
+    clearTimer()
+    if (outcome === 'idle') {
+      setBadge('idle')
+      return
+    }
+    setBadge(outcome)
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null
+      setBadge('idle')
+    }, REFRESH_RESULT_HOLD_MS[outcome])
+  }, [clearTimer])
+
+  useEffect(() => {
+    resultRef.current = result
+  }, [result])
+
+  useEffect(() => {
+    const icon = iconRef.current
+    const wasLoading = wasLoadingRef.current
+    wasLoadingRef.current = loading
+
+    if (loading) {
+      clearTimer()
+      setBadge('idle')
+      settleRef.current?.cancel()
+      settleRef.current = null
+      if (!icon || typeof icon.animate !== 'function' || prefersReducedMotion()) return
+      spinRef.current?.cancel()
+      spinRef.current = icon.animate(
+        [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
+        { duration: REFRESH_TURN_MS, iterations: Infinity, easing: 'linear' },
+      )
+      return
+    }
+
+    if (!wasLoading) return
+
+    const outcome = resultRef.current
+    const spin = spinRef.current
+    spinRef.current = null
+
+    if (spin && icon && typeof icon.animate === 'function' && !prefersReducedMotion()) {
+      const elapsed = typeof spin.currentTime === 'number' ? spin.currentTime : 0
+      const angle = ((elapsed % REFRESH_TURN_MS) / REFRESH_TURN_MS) * 360
+      spin.cancel()
+      const remaining = 360 - angle
+      const settleMs = remaining < 24
+        ? Math.max(90, (remaining / 360) * REFRESH_TURN_MS * 1.4)
+        : Math.min(480, Math.max(200, (remaining / 360) * REFRESH_TURN_MS * 1.2))
+      const settle = icon.animate(
+        [{ transform: `rotate(${angle}deg)` }, { transform: 'rotate(360deg)' }],
+        { duration: settleMs, easing: REFRESH_EASE_OUT },
+      )
+      settleRef.current = settle
+      settle.onfinish = () => {
+        if (settleRef.current !== settle) return
+        settleRef.current = null
+        showOutcome(resultRef.current)
+      }
+      return
+    }
+
+    spin?.cancel()
+    showOutcome(outcome)
+  }, [loading, clearTimer, showOutcome])
+
+  useEffect(() => () => {
+    spinRef.current?.cancel()
+    settleRef.current?.cancel()
+    clearTimer()
+  }, [clearTimer])
+
+  const state = loading ? 'loading' : badge
+  const statusText = state === 'loading'
+    ? (loadingLabel ?? label)
+    : state === 'success'
+      ? (successLabel ?? label)
+      : state === 'error'
+        ? (errorLabel ?? label)
+        : ''
+  const showResultIcon = state === 'success' || state === 'error'
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="icon"
+      aria-label={label}
+      aria-busy={loading || undefined}
+      title={statusText || label}
+      data-refresh-state={state}
+      disabled={disabled || loading}
+      onClick={onClick}
+      className={cn(
+        'transition-[transform,color,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.96] motion-reduce:active:scale-100',
+        loading && !disabled && 'disabled:opacity-100 border-primary/50 bg-accent/40 text-primary',
+        state === 'success' && 'border-status-good/45 text-status-good-ink hover:text-status-good-ink',
+        state === 'error' && 'border-status-critical/45 text-status-critical-ink hover:text-status-critical-ink',
+      )}
+    >
+      <span className="relative inline-flex size-4 items-center justify-center">
+        <RefreshCw
+          ref={iconRef}
+          aria-hidden="true"
+          className={cn(
+            'size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+            showResultIcon ? 'scale-[0.86] opacity-0 motion-reduce:scale-100' : 'scale-100 opacity-100',
+          )}
+        />
+        <Check
+          aria-hidden="true"
+          className={cn(
+            'absolute inset-0 size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+            state === 'success' ? 'scale-100 opacity-100' : 'scale-[0.86] opacity-0 motion-reduce:scale-100',
+          )}
+        />
+        <AlertCircle
+          aria-hidden="true"
+          className={cn(
+            'absolute inset-0 size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+            state === 'error' ? 'scale-100 opacity-100' : 'scale-[0.86] opacity-0 motion-reduce:scale-100',
+          )}
+        />
+      </span>
+      <span className="sr-only" aria-live="polite">{statusText}</span>
+    </Button>
   )
 }

@@ -105,6 +105,10 @@ func interchangeReference(text string, a, b int) bool {
 }
 
 func (s *scanner) emails(p *compiled, text string) {
+	// Cache only a complete ASCII grammar match within this scalar.
+	// Surrounding delimiters and policy decisions still run per occurrence.
+	var lastMailbox string
+	growAt := len(s.hits) + 32
 	inQuery := false
 	for start := 0; start < len(text); {
 		i := strings.IndexByte(text[start:], '@')
@@ -152,7 +156,28 @@ func (s *scanner) emails(p *compiled, text string) {
 		} else if strings.Contains(text[a:i], `\_`) || !asciiMailbox(text[a:i]) {
 			rx = extendedMailbox
 		}
+		if rx == email && lastMailbox != "" && text[a:b] == lastMailbox {
+			// Grow only after observing a dense run of actual masked matches.
+			if len(s.hits) == growAt && cap(s.hits) < 4096 && len(text)-a > 1024 {
+				n := min(4096-len(s.hits), strings.Count(text[a:], lastMailbox))
+				if n > 64 && len(s.hits)+n > cap(s.hits) {
+					hits := make([]match, len(s.hits), len(s.hits)+n)
+					copy(hits, s.hits)
+					s.hits = hits
+				}
+				growAt = -1
+			}
+			s.hit(p, text, "EMAIL", mailboxStart(text, a, i, b), b)
+			if s.err != nil {
+				return
+			}
+			start = i + 1
+			continue
+		}
 		pair := rx.FindStringIndex(text[a:b])
+		if rx == email && pair != nil && pair[0] == 0 && pair[1] == b-a {
+			lastMailbox = text[a:b]
+		}
 		if pair == nil && a < i {
 			pair = internalEmail.FindStringIndex(text[a:b])
 			if pair != nil && !emailField.MatchString(text[max(0, a+pair[0]-32):a+pair[0]]) {

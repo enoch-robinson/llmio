@@ -56,7 +56,7 @@ var (
 	// With no assignment separator, require a quoted password or a
 	// token-like value. An instruction such as "password is required"
 	// must not make the following word a secret.
-	passwordPrefix = `(?i)\b(?:password|passwort|wachtwoord|contraseña|mot de passe)(?: is(?: currently)?| ist| lautet)?[ \t]+`
+	passwordPrefix = `(?i)\b(?:password|passwort|wachtwoord|contraseña|mot de passe)(?: is(?: currently| now)?| (?:was|has been) (?:set|reset|changed) to| ist| lautet)?[ \t]+`
 	spokenPassword = regexp.MustCompile(passwordPrefix + quotedValue)
 	barePassword   = regexp.MustCompile(passwordPrefix + `([^"'\s,;<>]{8,})`)
 	spokenKey      = regexp.MustCompile(`(?i)\b(?:api[ _-]?(?:key|sleutel|schlüssel)|clé d['’]api|clave de api|chiave api)(?:` +
@@ -356,6 +356,11 @@ func (s *scanner) credentialField(r *ruleScan, key string) {
 		s.record(r, "TOKEN", 0, len(text))
 		return
 	}
+	switch key {
+	case "密码", "密碼", "登录密码", "登入密碼", "口令", "パスワード", "비밀번호":
+		s.record(r, "SECRET", 0, len(text))
+		return
+	}
 	if !secretName.MatchString(key) {
 		if keyName.MatchString(key) {
 			s.record(r, "API_KEY", 0, len(text))
@@ -399,7 +404,11 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	if !s.indexed && key != "" {
 		s.credentialField(r, key)
 	}
-	if flags&flagPEM != 0 && strings.Contains(text, "PRIVATE KEY") {
+	const localHints = flagDigit | flagUnicode | flagSecretPrefix
+	if flags&localHints == localHints {
+		s.localPasswords(r)
+	}
+	if flags&flagSecretPrefix != 0 && strings.Contains(text, "PRIVATE KEY") {
 		s.apply(r, "PRIVATE_KEY", pem, nil)
 	}
 	hasAPI := r.hinted(&apiHint)
@@ -588,13 +597,26 @@ func labelCandidate(c candidate) (int, int) {
 }
 
 func looksLikePassword(c candidate) (int, int) {
+	label := strings.TrimRight(c.text[c.fullStart:c.start], " \t")
+	reset := len(label) >= 3 && strings.EqualFold(label[len(label)-3:], " to") ||
+		len(label) >= 4 && strings.EqualFold(label[len(label)-4:], " now")
+	if reset && (strings.HasPrefix(c.value(), "https://") || strings.HasPrefix(c.value(), "http://")) {
+		return 0, 0
+	}
 	if c.text[c.end-1] == '.' {
 		c.end--
+	}
+	if strings.HasPrefix(c.value(), "“") && strings.HasSuffix(c.value(), "”") {
+		c.start += len("“")
+		c.end -= len("”")
 	}
 	if c.text[c.start] == '(' && c.text[c.end-1] == ')' {
 		c.start++
 		c.end--
 	}
 	v := c.value()
+	if reset && alphanumericPassword(v) {
+		return c.start, c.end
+	}
 	return c.keep(len(v) >= 8 && hasDigits(v, 1) && strings.ContainsAny(v, "!@#$%^&*_+()") && strings.ContainsAny(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
 }

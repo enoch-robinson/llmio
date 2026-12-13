@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -270,4 +271,120 @@ func TestPrivacyStatsRecentInspections(t *testing.T) {
 			t.Errorf("%s=%s want %d", k, s.Get(k), want)
 		}
 	}
+}
+
+func TestPrivacyAnalysis(t *testing.T) {
+	setupPrivacy(t, "http://localhost:1234")
+	r := gin.New()
+	RegisterPrivacy(r.Group("/api"), true)
+	get := func(path string) gjson.Result {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/"+path, nil))
+		if w.Code != 200 {
+			t.Fatal(path, w.Code)
+		}
+		return gjson.Get(w.Body.String(), "data")
+	}
+	now := time.Now().Add(-time.Minute)
+	rows := []models.PrivacyEvent{
+		{Trace: "old", Model: "m", CreatedAt: now.AddDate(0, 0, -9), Counts: `{"SECRET":12}`},
+		{Trace: "other", Model: "n", CreatedAt: now, InspectUS: 1300},
+	}
+	for i := range 101 {
+		rows = append(rows, models.PrivacyEvent{Trace: fmt.Sprint(i), CreatedAt: now, Model: "m", ProviderID: 3, KeyID: 2, AssociationID: 4, Counts: "{}", InspectUS: 100})
+	}
+	rows[2].Counts = `{"SECRET":3,"EMAIL":1}`
+	rows[2].InspectUS = 1000
+	rows[2].Outcome = "privacy_blocked"
+	rows[3].Counts = `{"EMAIL":3}`
+	rows[3].InspectUS = 99
+	if err := models.DB.CreateInBatches(rows, 32).Error; err != nil {
+		t.Fatal(err)
+	}
+	for group, label := range map[string]string{"model": "m", "provider_id": "3", "key_id": "2", "association_id": "4"} {
+		s := get("stats?model=m&group=" + group)
+		if s.Get("ranking.0.label").String() != label {
+			t.Fatal(s)
+		}
+		for k, want := range map[string]int64{"checked": 101, "sensitive": 2, "blocked": 1, "ranking.0.checked": 101, "kinds.0.hits": 4, "kinds.1.hits": 3, "fast": 1, "medium": 99, "slow": 1, "peak": 1000, "inspect_samples": 101} {
+			if s.Get(k).Int() != want {
+				t.Fatal(k, s)
+			}
+		}
+	}
+	if rank := get("stats?days=7&group=key_id&only=ranking"); rank.Get("0.checked").Int() != 101 || rank.Get("0.label").String() != "2" {
+		t.Fatal(rank)
+	}
+	page := get("events?days=7&model=m")
+	if page.Get("#").Int() != 100 || page.Get("99.trace").String() != "1" {
+		t.Fatal("unstable order")
+	}
+	if tail := get("events?days=7&model=m&before=1"); tail.Get("#").Int() != 1 || tail.Get("0.trace").String() != "0" {
+		t.Fatal(tail)
+	}
+	if s := get("stats?slow=1&model=m"); s.Get("checked").Int() != 1 || s.Get("inspect_p50_us").Int() != 1000 {
+		t.Fatal(s)
+	}
+	if s := get("stats?days=30&model=m&group=model"); s.Get("checked").Int() != 102 || s.Get("daily.#").Int() != 31 {
+		t.Fatal(s)
+	}
+}
+
+func TestAuditRollupMatchesSQL(t *testing.T) {
+	setupPrivacy(t, "http://localhost:1234")
+	r := gin.New()
+	RegisterPrivacy(r.Group("/api"), true)
+	now := time.Now().Truncate(time.Hour).Add(-100 * time.Minute)
+	write := func(id int, when time.Time) {
+		t.Helper()
+		ev := models.PrivacyEvent{Trace: fmt.Sprint(id), CreatedAt: when, Model: fmt.Sprint(id % 3), ProviderID: uint(id % 4), KeyID: uint(id % 31), AssociationID: uint(id % 25), Protocol: "test", Counts: `{"EMAIL":2,"SECRET":1}`, Partial: id%2 == 0, Masked: id % 7, Restored: id % 3, InspectUS: int64(id * 64)}
+		if id%3 == 0 {
+			ev.Counts = "null"
+			ev.Outcome = "privacy_blocked"
+		}
+		if err := models.DB.Create(&ev).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(q string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/stats?"+q, nil))
+		if w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		return gjson.Get(w.Body.String(), "data").Raw
+	}
+	compare := func(end time.Time) {
+		t.Helper()
+		for _, group := range []string{"model", "key_id", "association_id", "provider_id", ""} {
+			q := "days=7&group=" + group + "&until=" + url.QueryEscape(end.Format(time.RFC3339Nano))
+			// Every row has this protocol; an explicit filter forces the SQL path.
+			a, b := get(q), get(q+"&protocol=test")
+			if a != b {
+				t.Fatalf("%s: rollup differs from SQL\n%s\n%s", group, a, b)
+			}
+		}
+	}
+	for i := range 36 {
+		write(i, now.Add(-time.Minute))
+	}
+	write(41, now.AddDate(0, 0, -7))
+	compare(now)
+	compare(now.Add(time.Second))
+	write(42, now.Add(-time.Second))
+	write(43, now.Add(3*time.Minute))
+	compare(now.Add(2 * time.Minute))
+	compare(now.Add(4 * time.Minute))
+	compare(now.Add(-time.Second))
+	compare(now.Add(time.Hour))
+	if err := models.DB.Where("created_at <= ?", now.Add(-time.Minute)).Delete(&models.PrivacyEvent{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	compare(now.Add(time.Hour))
+	if err := models.DB.Where("1=1").Delete(&models.PrivacyEvent{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	compare(now.Add(time.Hour))
 }

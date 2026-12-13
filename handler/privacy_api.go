@@ -51,7 +51,8 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		common.Success(c, req)
 	})
 	r.GET("/events", privacyEvents)
-	r.GET("/stats", privacyStats)
+	cache := &auditCache{gate: make(chan struct{}, 1)}
+	r.GET("/stats", cache.stats)
 	r.DELETE("/events", func(c *gin.Context) {
 		if err := service.DeletePrivacyEvents(c.Request.Context(), models.DB, time.Now(), true); err != nil {
 			c.AbortWithStatus(500)
@@ -326,65 +327,4 @@ func previewPrivacy(c *gin.Context) {
 		result["masked_credentials"] = p.MaskedCredentialCounts()
 	}
 	common.Success(c, result)
-}
-func privacyEvents(c *gin.Context) {
-	var rows []models.PrivacyEvent
-	db := models.DB.WithContext(c.Request.Context())
-	for _, field := range []string{"key_id", "model", "domain", "trace", "outcome", "protocol", "provider_id", "association_id"} {
-		if v := c.Query(field); v != "" {
-			db = db.Where(field+" = ?", v)
-		}
-	}
-	if db.Order("created_at desc").Limit(100).Find(&rows).Error != nil {
-		c.AbortWithStatus(503)
-		return
-	}
-	common.Success(c, rows)
-}
-func privacyStats(c *gin.Context) {
-	var out struct {
-		Checked    int64  `json:"checked"`
-		Masked     int64  `json:"masked"`
-		Blocked    int64  `json:"blocked"`
-		Partial    int64  `json:"partial"`
-		Restored   int64  `json:"restored"`
-		AuditLost  uint64 `json:"audit_lost"`
-		LogDropped uint64 `json:"log_queue_drops"`
-		LogFailed  uint64 `json:"log_write_failures"`
-		Samples    int    `json:"inspect_samples"`
-		P50        *int64 `json:"inspect_p50_us,omitempty"`
-		P95        *int64 `json:"inspect_p95_us,omitempty"`
-		P99        *int64 `json:"inspect_p99_us,omitempty"`
-	}
-	days := 7
-	if c.Query("days") == "30" {
-		days = 30
-	}
-	db := models.DB.WithContext(c.Request.Context())
-	since := time.Now().AddDate(0, 0, -days)
-	err := db.Model(&models.PrivacyEvent{}).
-		Select(`COUNT(*) checked, COALESCE(SUM(masked),0) masked, COALESCE(SUM(outcome='privacy_blocked'),0) blocked, COALESCE(SUM(partial),0) partial, COALESCE(SUM(restored),0) restored`).
-		Where("created_at >= ?", since).Scan(&out).Error
-	if err != nil {
-		c.AbortWithStatus(503)
-		return
-	}
-	// Bound the percentile sample and sort on the management request only.
-	// No extra synchronization or allocations on the forwarding path.
-	var recent []int64
-	if err := db.Model(&models.PrivacyEvent{}).Where("created_at >= ?", since).
-		Order("created_at DESC, rowid DESC").Limit(4096).Pluck("inspect_us", &recent).Error; err != nil {
-		c.AbortWithStatus(503)
-		return
-	}
-	out.AuditLost = service.AuditLost()
-	out.LogDropped = service.LogQueueDrops()
-	out.LogFailed = service.LogWriteFailures()
-	out.Samples = len(recent)
-	if len(recent) > 0 {
-		slices.Sort(recent)
-		quantile := func(p int) *int64 { return new(recent[(p*len(recent)-1)/100]) }
-		out.P50, out.P95, out.P99 = quantile(50), quantile(95), quantile(99)
-	}
-	common.Success(c, out)
 }

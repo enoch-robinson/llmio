@@ -1,11 +1,15 @@
+import type { AuditStats } from '@/components/privacy-analysis'
 import { Link } from 'react-router-dom'
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  ArrowUpRight, Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, RefreshCw, Route as RouteIcon,
+  ArrowUpRight, Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, Route as RouteIcon,
   ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
 } from 'lucide-react'
-import { Choice, DetectionSwitches, ProtectionPreset, Help, ModeField, PrivacyConfirm, PrivacySection } from '@/components/privacy-controls'
+import {
+  Choice, DetectionSwitches, ProtectionPreset, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
+  type RefreshResult,
+} from '@/components/privacy-controls'
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
@@ -24,6 +28,8 @@ import {
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
+const RouteCoverage = lazy(() => import('@/components/privacy-analysis').then(m => ({ default: m.RouteCoverage })))
+const PrivacyAnalysis = lazy(() => import('@/components/privacy-analysis'))
 const list = (v: string) =>
   v
     .split(/[,，]/)
@@ -32,7 +38,7 @@ const list = (v: string) =>
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
-const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'DB_PASSWORD']
+const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'PASSPORT', 'ADDRESS', 'DB_PASSWORD']
 
 function FieldExceptions({
   entries,
@@ -312,36 +318,87 @@ function PolicyEditor({
   )
 }
 
-function Activity({ lost }: { lost: number }) {
+type AuditSelection = { days: string; field: string; filter: string; slow: boolean; until?: string }
+function Activity({ lost, overview, routes, selection, select, openAudit }: {
+  lost: number; overview?: boolean; routes: Route[]; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
+}) {
   const { t } = useTranslation('privacy')
   const [clearing, setClearing] = useState(false)
   const filters: [string, string][] = [
     ['trace', 'Trace ID'], ['key_id', t('key')], ['provider_id', t('providerId')], ['association_id', t('linkId')],
     ['model', t('model')], ['domain', t('domain')], ['protocol', t('protocol')], ['outcome', t('result')],
   ]
-  const [days, setDays] = useState('7')
-  const [filter, setFilter] = useState('')
-  const [field, setField] = useState('trace')
+  const { days, field, filter, slow, until } = selection
+  const [input, setInput] = useState(filter)
+  const [cursors, setCursors] = useState<string[]>([])
   const [rows, setRows] = useState<Event[]>()
-  const [stats, setStats] = useState<Record<string, number>>()
+  const [result, setResult] = useState<{ query: string; data: AuditStats }>()
+  const [failed, setFailed] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [refreshResult, setRefreshResult] = useState<RefreshResult>('idle')
+  const manualRefreshRef = useRef(false)
+  const params = new URLSearchParams({ days })
+  if (filter) params.set(field, filter)
+  if (slow) params.set('slow', '1')
+  if (until) params.set('until', until)
+  const query = params.toString()
+  const stats = result?.query === query ? result.data : undefined
+  const refreshing = !stats && !failed
   const lostLogs = (stats?.log_queue_drops ?? 0) + (stats?.log_write_failures ?? 0)
-  const refresh = useCallback(async () => {
-    try {
-      const [r, s] = await Promise.all([
-        apiRequest<Event[]>(
-          '/privacy/events' + (filter ? '?' + field + '=' + encodeURIComponent(filter) : ''),
-        ),
-        apiRequest<Record<string, number>>('/privacy/stats?days=' + days),
-      ])
-      setRows(r)
-      setStats(s)
-    } catch {
-      toast.error(t('error'))
-    }
-  }, [days, field, filter, t])
+  function refresh() {
+    manualRefreshRef.current = true
+    setRefreshResult('idle')
+    select({ ...selection, until: undefined })
+    setRevision(n => n + 1)
+  }
+  function drill(field: string, filter: string, slow = false) {
+    openAudit({ days, field, filter, slow, until: stats?.until })
+  }
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    if (input.trim() === filter) return
+    const timer = setTimeout(() => select({ ...selection, filter: input.trim() }), 300)
+    return () => clearTimeout(timer)
+  }, [input, filter, select, selection])
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    setResult(undefined)
+    setCursors([])
+    setFailed(false)
+    apiRequest<AuditStats>('/privacy/stats?' + query + (overview ? '&group=model' : ''), { signal })
+      .then(data => {
+        if (signal.aborted) return
+        setResult({ query, data })
+        if (manualRefreshRef.current) {
+          manualRefreshRef.current = false
+          setRefreshResult('success')
+        }
+      })
+      .catch(() => {
+        if (signal.aborted) return
+        setFailed(true)
+        if (manualRefreshRef.current) {
+          manualRefreshRef.current = false
+          setRefreshResult('error')
+        }
+      })
+    return () => controller.abort()
+  }, [query, overview, revision])
+  const cursor = cursors.at(-1)
+  useEffect(() => {
+    setRows(undefined)
+    if (overview || !stats?.checked) return
+    const controller = new AbortController()
+    const { signal } = controller
+    setFailed(false)
+    const page = new URLSearchParams(query)
+    page.set('until', stats.until)
+    if (cursor) page.set('before', cursor)
+    apiRequest<Event[]>('/privacy/events?' + page, { signal })
+      .then(data => { if (!signal.aborted) setRows(data) })
+      .catch(() => { if (!signal.aborted) setFailed(true) })
+    return () => controller.abort()
+  }, [cursor, stats, overview, query])
   async function clear() {
     try {
       await apiRequest('/privacy/events', { method: 'DELETE' })
@@ -353,28 +410,53 @@ function Activity({ lost }: { lost: number }) {
   return (
     <Card>
       <CardHeader className="flex flex-wrap items-center justify-between gap-3">
-        <CardTitle>{t('latest')}</CardTitle>
-        <div className="flex flex-wrap gap-2">
-          <Choice className="max-w-40" label={t('time')} value={days} onChange={setDays}
+        <CardTitle>{t(overview ? 'overview' : 'events')}</CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <Choice className="max-w-40" label={t('time')} value={days} onChange={days => select({ ...selection, days, until: undefined })}
             options={[7, 30].map(n => [String(n), t('period', { days: n })])} />
-          <Button variant="outline" onClick={refresh} aria-label={t('reload')}>
-            <RefreshCw />
-          </Button>
-          <PrivacyConfirm open={clearing} action={t('clear')} description={t('clearConfirm')}
+          <RefreshButton
+            loading={refreshing}
+            result={refreshResult}
+            label={t('reload')}
+            loadingLabel={t('reloading')}
+            successLabel={t('reloaded')}
+            errorLabel={t('reloadFailed')}
+            onClick={refresh}
+          />
+          {!overview && <><PrivacyConfirm open={clearing} action={t('clear')} description={t('clearConfirm')}
             cancel={() => setClearing(false)} confirm={clear} />
           <Button variant="ghost" onClick={() => setClearing(true)}>
             <Trash2 />
             {t('clear')}
-          </Button>
+          </Button></>}
         </div>
       </CardHeader>
       <CardContent className="grid min-w-0 grid-cols-1 gap-4 [&>[data-slot=table-container]]:overflow-x-auto">
+        {!overview && <>
+        <div className={columns}>
+          <Choice label={t('filter')} value={field} options={filters}
+            onChange={v => { setInput(''); select({ ...selection, field: v, filter: '' }) }} />
+          <Input
+            className="max-w-sm"
+            value={input}
+            aria-label={t('filter')}
+            placeholder={filters.find(([id]) => id === field)?.[1]}
+            onChange={(e) => setInput(e.target.value)}
+          />
+        </div>
+
+          {slow && <Button variant="outline" className="w-fit" onClick={() => select({ ...selection, slow: false })}>{t('showSlow')} ×</Button>}
+        </>}
+        {failed && <p role="alert" className="text-destructive">{t('error')}</p>}
+        {!failed && !stats && <Loading />}
+        {stats?.checked === 0 && <p className={muted}>{t('empty')}</p>}
         <dl className="flex flex-wrap gap-x-8 gap-y-3 border-y py-4">
-          {(['checked', 'masked', 'blocked', 'partial', 'restored', 'lost'] as const).map((k) => (
+          {(['checked', 'sensitive', 'masked', 'blocked', 'partial', 'restored', 'lost'] as const).map((k) => (
             <div key={k}>
               <dt className={muted}>{t(k)}</dt>
               <dd className="text-xl tabular-nums">
                 {k === 'lost' ? (stats?.audit_lost ?? lost) : (stats?.[k] ?? '—')}
+                {k === 'sensitive' && !!stats?.checked && <span className={muted}> · {(100 * stats.sensitive / stats.checked).toFixed(1)}%</span>}
               </dd>
             </div>
           ))}
@@ -382,7 +464,7 @@ function Activity({ lost }: { lost: number }) {
         {stats && stats.inspect_samples > 0 && (
           <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm tabular-nums">
             <span className={muted}>{t('recentLatency', { count: stats.inspect_samples })}</span>
-            {[50, 95, 99].map((q) => (
+            {([50, 95, 99] as const).map((q) => (
               <span key={q}>
                 P{q} · {stats[`inspect_p${q}_us`]} µs
               </span>
@@ -394,17 +476,10 @@ function Activity({ lost }: { lost: number }) {
             {t('billingLost', { count: lostLogs })}
           </p>
         )}
-        <div className={columns}>
-          <Choice label={t('filter')} value={field} options={filters}
-            onChange={v => { setField(v); setFilter('') }} />
-          <Input
-            className="max-w-sm"
-            value={filter}
-            aria-label={t('filter')}
-            placeholder={filters.find(([id]) => id === field)?.[1]}
-            onChange={(e) => setFilter(e.target.value.trim())}
-          />
-        </div>
+        {overview ? <Suspense fallback={<Loading />}>
+          {stats && stats.checked > 0 && <PrivacyAnalysis stats={stats} days={days} key={stats.until} drill={drill} />}
+          <RouteCoverage routes={routes} drill={drill} />
+        </Suspense> : stats && stats.checked > 0 && <>
         <Table>
           <TableHeader>
             <TableRow>
@@ -445,7 +520,7 @@ function Activity({ lost }: { lost: number }) {
                 <TableCell>{r.key_id || '—'}</TableCell>
                 <TableCell>{r.domain || '—'}</TableCell>
                 <TableCell>
-                  {Object.entries(JSON.parse(r.counts) || {})
+                  {Object.entries(JSON.parse(r.counts || '{}') || {})
                     .map(([k, v]) => `${k} × ${v}`)
                     .join(', ') || '—'}
                 </TableCell>
@@ -461,7 +536,14 @@ function Activity({ lost }: { lost: number }) {
             ))}
           </TableBody>
         </Table>
-        {rows?.length === 0 && <p className={muted}>{t('empty')}</p>}
+        {!rows && !failed && <Loading />}
+        <div className="flex items-center justify-end gap-3">
+          <Button variant="outline" size="sm" disabled={!cursors.length} onClick={() => setCursors(c => c.slice(0, -1))}>{t('previous')}</Button>
+          <span className={muted}>{cursors.length + 1} / {Math.ceil(stats.checked / 100)}</span>
+          <Button variant="outline" size="sm" disabled={!rows?.length || (cursors.length + 1) * 100 >= stats.checked}
+            onClick={() => setCursors(c => [...c, rows!.at(-1)!.trace])}>{t('next')}</Button>
+        </div>
+        </>}
       </CardContent>
     </Card>
   )
@@ -504,6 +586,9 @@ function Advanced({ config, apply }: { config: Config; apply: (c: Config) => voi
 }
 
 export default function PrivacyPage() {
+  const [tab, setTab] = useState('settings')
+  const [selection, setSelection] = useState<AuditSelection>({ days: '7', field: 'trace', filter: '', slow: false })
+  const openAudit = useCallback((next: AuditSelection) => { setSelection(next); setTab('events') }, [])
   const { t } = useTranslation('privacy')
   const [restoreVersion, setRestoreVersion] = useState<number>()
   const [snapshot, setSnapshot] = useState<Snapshot>()
@@ -516,12 +601,20 @@ export default function PrivacyPage() {
   const [generation, setGeneration] = useState(0)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
-  const load = useCallback(async () => {
+  const [reloading, setReloading] = useState(false)
+  const [reloadResult, setReloadResult] = useState<RefreshResult>('idle')
+  const hasSnapshotRef = useRef(false)
+  const load = useCallback(async (manual = false) => {
+    if (manual) {
+      setReloading(true)
+      setReloadResult('idle')
+    }
     try {
       const [s, h] = await Promise.all([
         apiRequest<Snapshot>('/privacy/policies'),
         apiRequest<Health>('/privacy/health'),
       ])
+      hasSnapshotRef.current = true
       setHealth(h)
       setSnapshot(s)
       setConfig(s.config)
@@ -530,10 +623,18 @@ export default function PrivacyPage() {
       setIndex(params.get('version') === String(s.version) && s.config.policies[requested] ? requested : 0)
       setGeneration((n) => n + 1)
       setFailed(false)
+      if (manual) setReloadResult('success')
     } catch {
-      setFailed(true)
+      if (manual && hasSnapshotRef.current) {
+        setReloadResult('error')
+        toast.error(t('error'))
+      } else {
+        setFailed(true)
+      }
+    } finally {
+      if (manual) setReloading(false)
     }
-  }, [])
+  }, [t])
   useEffect(() => {
     void load()
   }, [load])
@@ -557,7 +658,7 @@ export default function PrivacyPage() {
     return (
       <div role="alert" className="grid justify-items-start gap-4 p-6">
         {t('loadError')}
-        <Button variant="outline" onClick={load}>
+        <Button variant="outline" onClick={() => void load()}>
           {t('reload')}
         </Button>
       </div>
@@ -606,21 +707,28 @@ export default function PrivacyPage() {
             <Badge variant="secondary">v{snapshot.version}</Badge>
           </h1>
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" aria-label={t('reload')} disabled={busy} onClick={load}>
-            <RefreshCw />
-          </Button>
+        <div className="flex items-center gap-2">
+          <RefreshButton
+            loading={reloading}
+            result={reloadResult}
+            disabled={busy}
+            label={t('reload')}
+            loadingLabel={t('reloading')}
+            successLabel={t('reloaded')}
+            errorLabel={t('reloadFailed')}
+            onClick={() => void load(true)}
+          />
           <Button disabled={busy || snapshot.config === config} onClick={() => publish()}>
             <ShieldCheck />
             {t('publish')}
           </Button>
         </div>
       </header>
-      <Tabs defaultValue="settings" className="min-w-0">
+      <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false })) }} className="min-w-0">
         <TabsList className="max-w-full [&_svg]:max-sm:hidden">
-          {(['settings', 'events', 'history'] as const).map((k) => (
+          {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
             <TabsTrigger key={k} value={k}>
-              {k === 'settings' ? <SlidersHorizontal /> : k === 'events' ? <ClipboardList /> : <History />}
+              {k === 'settings' ? <SlidersHorizontal /> : k === 'overview' ? <ScanSearch /> : k === 'events' ? <ClipboardList /> : <History />}
               {t(k)}
             </TabsTrigger>
           ))}
@@ -781,8 +889,11 @@ export default function PrivacyPage() {
             </Card>}
           </aside>
         </TabsContent>
+        <TabsContent value="overview" className="min-w-0">
+          <Activity overview routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
+        </TabsContent>
         <TabsContent value="events" className="min-w-0">
-          <Activity lost={health.audit_lost} />
+          <Activity routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
         </TabsContent>
         <TabsContent value="history">
           <Card>

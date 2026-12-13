@@ -11,6 +11,18 @@ type prefixHint struct {
 	lower, upper []string
 }
 
+// Index the boundary between the first two UTF-8 characters. A suffix
+// like 令 also occurs in ordinary text such as 命令. Share the rare PEM
+// flag without sending these pairs through the ASCII trigram scanner.
+var localPassportLabels = []string{"护照", "護照", "证件号", "證件號", "パスポート"}
+var localPasswordLabels = []string{"密码", "密碼", "口令", "パスワード", "비밀번호"}
+
+func init() {
+	for _, label := range append(localPassportLabels, localPasswordLabels...) {
+		indexHint(prefixHint{flag: flagSecretPrefix, lower: []string{label[1:4]}})
+	}
+}
+
 var (
 	authHint     = foldedHint(flagScope, "aut")
 	tokenHint    = foldedHint(flagScope, "oke")
@@ -142,7 +154,8 @@ func (r *ruleScan) hinted(h *prefixHint) bool {
 }
 
 func (r *ruleScan) passportLabel() bool {
-	return r.flags&flagUnicode != 0 && has(r.text, "ſ", "护照", "证件号", "パスポート") || r.hinted(&passportHint)
+	return r.flags&flagUnicode != 0 && (strings.Contains(r.text, "ſ") ||
+		r.flags&flagSecretPrefix != 0 && has(r.text, localPassportLabels...)) || r.hinted(&passportHint)
 }
 
 func (r *ruleScan) passwordLabel() bool {
@@ -158,7 +171,7 @@ const (
 	flagWallet
 	flagSeparator
 	flagAt
-	flagPEM
+	flagSecretPrefix
 	flagScope
 	flagUnicode
 	flagMAC
@@ -188,7 +201,7 @@ var classes = func() (c [256]uint16) {
 	add(":=", flagSeparator)
 	add("\"'", flagQuote)
 	add("@", flagAt)
-	add("P", flagPEM)
+	add("P", flagSecretPrefix)
 	add(":-", flagMAC)
 	add("ABCDEFGHIJKLMNOPQRSTUVWXYZ", flagUpper)
 	return

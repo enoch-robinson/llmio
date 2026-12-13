@@ -193,12 +193,23 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 		if f.key == "model" || f.key == "role" {
 			return nil, true, Opaque
 		}
-		for _, m := range merged(s.hits) {
+		matches := merged(s.hits)
+		if len(edits) == 0 && len(matches) > 32 {
+			edits = make([]patch, 0, len(matches))
+		}
+		for _, m := range matches {
 			tag, err := s.tag(m, text[m.start:m.end])
 			if err != nil {
 				return nil, true, err
 			}
-			edits = append(edits, patch{f.start + m.start, f.start + m.end, []byte(tag)})
+			// Patches are immutable, including across GetBody retries.
+			var value []byte
+			if n := len(edits); n != 0 && string(edits[n-1].value) == tag {
+				value = edits[n-1].value
+			} else {
+				value = []byte(tag)
+			}
+			edits = append(edits, patch{f.start + m.start, f.start + m.end, value})
 		}
 		s.hits = nil
 	}
@@ -209,9 +220,20 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 		return nil, true, Limit
 	}
 	// Values found by context can occur before the finding as well.
+	// Original patches are ordered and disjoint. Each value visits its
+	// occurrences left to right; the cursor never has to move backwards.
+	original := len(edits)
+	first := 0
 	for _, f := range d.fields[:d.n] {
 		text := view(raw[f.start:f.end])
+		for first < original && edits[first].end <= f.start {
+			first++
+		}
+		extra := len(edits)
 		for v, tag := range p.known {
+			cursor := first
+			previous := edits[extra:]
+			var replacement []byte
 			for off := 0; off < len(text); {
 				j := indexKnown(text[off:], v)
 				if j < 0 {
@@ -223,11 +245,21 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 					return nil, true, Opaque
 				}
 				start := f.start + j
-				if !covered(edits, start, start+len(v)) {
+				for cursor < original && edits[cursor].end <= start {
+					cursor++
+				}
+				if cursor < original && edits[cursor].start <= start && start+len(v) <= edits[cursor].end {
+					continue
+				}
+				// Earlier values may have added overlapping spans in this field.
+				if !covered(previous, start, start+len(v)) {
 					if len(edits) >= 4096 {
 						return nil, true, Limit
 					}
-					edits = append(edits, patch{start, start + len(v), []byte(tag)})
+					if replacement == nil {
+						replacement = []byte(tag)
+					}
+					edits = append(edits, patch{start, start + len(v), replacement})
 					p.Masked++
 				}
 			}

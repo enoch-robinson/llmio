@@ -7,10 +7,10 @@ import (
 
 const (
 	keyColumn        = `api(?:[ -]|\\?_)?key`
-	secretColumn     = `cv[vc]2?|passcode|access[ _-]?code|password|passwd|passphrase|pwd|wachtwoord|passwort|contraseña|mot de passe|client[ _-]?secret|access[ _-]?token`
-	phoneColumn      = `phone(?:[ _-]?number)?|telephone|telefonnummer|téléphone|teléfono|telefono|telefoonnummer`
-	passportColumn   = `passport(?:[ _-]?number)?|passeport|passnummer|pasaporte`
-	cardColumn       = `(?:credit[ _-]?|debit[ _-]?)?card[ _-]?number|kredietkaartnummer|kreditkartennummer|numéro de carte de crédit|número de tarjeta`
+	secretColumn     = `密码|密碼|登录密码|登入密碼|パスワード|비밀번호|cv[vc]2?|passcode|access[ _-]?code|password|passwd|passphrase|pwd|wachtwoord|passwort|contraseña|mot de passe|client[ _-]?secret|access[ _-]?token`
+	phoneColumn      = `手机号|手機號碼|电话号码|電話號碼|電話番号|phone(?:[ _-]?number)?|telephone|telefonnummer|téléphone|teléfono|telefono|telefoonnummer`
+	passportColumn   = `护照号码?|護照號碼?|パスポート番号|여권번호|passport(?:[ _-]?number)?|passeport|passnummer|pasaporte`
+	cardColumn       = `银行卡号|信用卡号|信用卡號|(?:credit[ _-]?|debit[ _-]?)?card[ _-]?number|kredietkaartnummer|kreditkartennummer|numéro de carte de crédit|número de tarjeta`
 	ssnColumn        = `ssn|nss|social[ _-]?security[ _-]?number|codice fiscale`
 	personalColumn   = `(?:` + phoneColumn + `|` + passportColumn + `|` + cardColumn + `|` + ssnColumn + `)`
 	credentialColumn = `(?:` + keyColumn + `|` + secretColumn + `)`

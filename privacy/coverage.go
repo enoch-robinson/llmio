@@ -1,7 +1,5 @@
 package privacy
 
-import "slices"
-
 // Coverage counts configured generation routes, not content matches or
 // destination authorizations. Key-specific additions require a known key.
 type Coverage struct {
@@ -13,43 +11,38 @@ type Coverage struct {
 	Shared      bool `json:"shared"`
 }
 
+// KeyClass is an opaque set of policies within this engine snapshot. It
+// allows bulk-bound keys with identical permissions to share coverage.
+func (e *Engine) KeyClass(key uint) uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.keys.byValue[key]
+}
+
 func (e *Engine) AddRoute(c *Coverage, scope string, key uint, model string, provider, link uint) {
 	c.Total++
 	if !e.Active() {
 		return
 	}
-	enforce, observe, conditional := false, false, false
-	for i := range e.policies {
-		p := &e.policies[i]
-		b := p.Bind
-		if !b.matchesRoute(provider, link) || len(b.Models) > 0 && !slices.Contains(b.Models, model) {
-			continue
+	mask := e.models.mask(model) & e.providers.mask(provider) & e.links.mask(link)
+	if scope == "auth_key_ids" {
+		mask &= e.keys.mask(key)
+	} else {
+		if mask&^e.keys.any != 0 {
+			c.Conditional++
 		}
-		if len(b.Keys) > 0 {
-			if scope != "auth_key_ids" {
-				conditional = true
-				continue
-			}
-			if !slices.Contains(b.Keys, key) {
-				continue
-			}
-		}
-		only := len(b.Keys)+len(b.Models)+len(b.Providers)+len(b.Associations) == 1
-		if only && (scope == "models" && len(b.Models) == 1 || scope == "provider_ids" && len(b.Providers) == 1 || scope == "auth_key_ids" && len(b.Keys) == 1 ||
-			scope == "association_ids" && len(b.Associations) == 1) {
-			c.Direct = true
-		} else {
-			c.Shared = true
-		}
-		enforce = enforce || p.Mode == "enforce"
-		observe = observe || p.Mode == "observe"
+		mask &= e.keys.any
 	}
-	if conditional {
-		c.Conditional++
+	if mask == 0 {
+		return
 	}
-	if enforce {
+	direct := e.direct[scope]
+	c.Direct = c.Direct || mask&direct != 0
+	c.Shared = c.Shared || mask&^direct != 0
+	if mask&e.enforcing != 0 {
 		c.Enforce++
-	} else if observe {
+	} else {
 		c.Observe++
 	}
 }

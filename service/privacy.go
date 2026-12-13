@@ -221,40 +221,60 @@ func PrivacyRoutes(db *gorm.DB) ([]PrivacyRoute, error) {
 // Keys without dedicated bindings share one evaluation per route. Restricting
 // them to an allowlist only requires summing the corresponding model totals.
 func KeyCoverage(engine *privacy.Engine, routes []PrivacyRoute, keys []models.AuthKey) map[uint]privacy.Coverage {
-	bound := engine.BoundKeys()
-	var all privacy.Coverage
-	perModel := make(map[string]privacy.Coverage)
-	for _, r := range routes {
-		if !r.Enabled {
-			continue
-		}
-		var one privacy.Coverage
-		engine.AddRoute(&one, "auth_key_ids", 0, r.Model, r.ProviderID, r.ID)
-		all.Merge(one)
-		summary := perModel[r.Model]
-		summary.Merge(one)
-		perModel[r.Model] = summary
+	// Only unrestricted keys can reuse a whole-route result. For restricted
+	// keys compute each requested model once per class, including empty sets.
+	var byModel map[string][]int
+	type group struct {
+		all    *privacy.Coverage
+		models map[string]privacy.Coverage
 	}
+	classes := make(map[uint64]*group)
 	out := make(map[uint]privacy.Coverage, len(keys))
 	for _, k := range keys {
-		allowAll := k.AllowAll != nil && *k.AllowAll
+		class := engine.KeyClass(k.ID)
+		g := classes[class]
+		if g == nil {
+			g = &group{}
+			classes[class] = g
+		}
 		var summary privacy.Coverage
-		switch {
-		case bound[k.ID]:
-			for _, r := range routes {
-				if r.Enabled && (allowAll || slices.Contains(k.Models, r.Model)) {
-					engine.AddRoute(&summary, "auth_key_ids", k.ID, r.Model, r.ProviderID, r.ID)
+		if k.AllowAll != nil && *k.AllowAll {
+			if g.all == nil {
+				for _, r := range routes {
+					if r.Enabled {
+						engine.AddRoute(&summary, "auth_key_ids", k.ID, r.Model, r.ProviderID, r.ID)
+					}
+				}
+				g.all = new(summary)
+			}
+			summary = *g.all
+		} else {
+			if byModel == nil {
+				byModel = make(map[string][]int)
+				for i, r := range routes {
+					if r.Enabled {
+						byModel[r.Model] = append(byModel[r.Model], i)
+					}
 				}
 			}
-		case allowAll:
-			summary = all
-		default:
+			if g.models == nil {
+				g.models = make(map[string]privacy.Coverage)
+			}
 			seen := make(map[string]bool)
 			for _, name := range k.Models {
-				if !seen[name] {
-					summary.Merge(perModel[name])
-					seen[name] = true
+				if seen[name] {
+					continue
 				}
+				seen[name] = true
+				one, ok := g.models[name]
+				if !ok {
+					for _, i := range byModel[name] {
+						r := routes[i]
+						engine.AddRoute(&one, "auth_key_ids", k.ID, name, r.ProviderID, r.ID)
+					}
+					g.models[name] = one
+				}
+				summary.Merge(one)
 			}
 		}
 		out[k.ID] = summary

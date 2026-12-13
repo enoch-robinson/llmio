@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | 列表行与移动卡片操作 | [RowActions、ActionButton](row-actions.tsx) | [模型列表](../routes/model-providers/model-list.tsx) |
 | 隐私配置与审计 | [PrivacyButton](privacy-button.tsx) | `target` 指定对象，列表用 [usePrivacyCoverage](../lib/use-privacy-coverage.ts) 提供 `summary`，`text` 仅用于详情 |
+| 隐私概览与线路覆盖 | [PrivacyAnalysis、RouteCoverage](privacy-analysis.tsx) | [隐私保护](../routes/privacy.tsx) 按需加载；排行复用统计截止时间，线路覆盖取当前配置 |
 | 批量保护与创建后配置 | [BatchPrivacy、PrivacyAfterCreate](privacy-setup.tsx) | [模型管理](../routes/model-providers.tsx)，使用 `withPrivacyChoice` 读取创建选项 |
 | 保护预设与检测项 | [ProtectionPreset、DetectionSwitches](privacy-controls.tsx) | [全局默认](../routes/privacy.tsx) 与对象面板复用 |
 | 带搜索的隐私绑定 | [PrivacyPicker](privacy-picker.tsx) | [策略编辑](../routes/privacy.tsx) |
