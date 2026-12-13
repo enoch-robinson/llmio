@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -345,15 +346,22 @@ func (w *logWriter) writeBatch(entries []pendingLog) {
 	}
 }
 
+var auditRetries, billingRetries atomic.Uint64
+
 // Insert an entire audit batch as one SQLite statement. A duplicate trace
 // should leave all neighboring records intact. Retrying a busy statement
 // cannot roll back or duplicate a separate billing transaction.
 func writeAudits(db *gorm.DB, events []models.PrivacyEvent) {
+	ctx := sqlitex.Logging(db.Statement.Context)
 	for attempt := 0; attempt < logUpdateAttempts; attempt++ {
-		if attempt != 0 {
-			sleepBackoff(context.Background(), attempt)
+		if ctx.Err() != nil {
+			break
 		}
-		result := db.Session(&gorm.Session{SkipDefaultTransaction: true}).Clauses(clause.OnConflict{
+		if attempt != 0 {
+			auditRetries.Add(1)
+			sleepBackoff(ctx, attempt)
+		}
+		result := db.WithContext(ctx).Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "trace"}}, DoNothing: true,
 		}).Create(&events)
 		if result.Error == nil {
@@ -375,7 +383,7 @@ func (w *logWriter) writeBatchDB(db *gorm.DB, entries []pendingLog) {
 	if len(entries) == 0 {
 		return
 	}
-	ctx := context.Background()
+	ctx := sqlitex.Logging(context.Background())
 
 	// Audit records use the same single writer, but cannot roll back billing rows.
 	var events []models.PrivacyEvent
@@ -430,11 +438,11 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 
 	for attempt := 0; ; {
 		packFailed := false
+		logs := make([]models.ChatLog, len(entries))
+		for i, e := range entries {
+			logs[i] = e.log
+		}
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			logs := make([]models.ChatLog, len(entries))
-			for i, e := range entries {
-				logs[i] = e.log
-			}
 			if err := tx.Create(&logs).Error; err != nil {
 				return err
 			}
@@ -485,6 +493,7 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 			return err
 		}
 		attempt++
+		billingRetries.Add(1)
 		slog.Warn("chat log 写入撞锁，重试", "attempt", attempt, "entries", len(entries), "error", err)
 		sleepBackoff(ctx, attempt)
 	}

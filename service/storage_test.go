@@ -636,8 +636,8 @@ func TestReclaimBatchFreesExactlyOnePagePerStatement(t *testing.T) {
 
 	// 只放一半，好让"放掉的页数"和"删掉的全部页数"能分开看。
 	batch := int(before.freelist / 2)
-	if err := reclaimBatch(ctx, batch); err != nil {
-		t.Fatalf("回收这一批失败：%v", err)
+	if n, err := reclaimBatch(ctx, batch); err != nil || n != batch {
+		t.Fatalf("回收这一批失败：n=%d err=%v", n, err)
 	}
 	after, err := readStorageCounters()
 	if err != nil {

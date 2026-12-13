@@ -10,7 +10,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
+
 	"gorm.io/gorm"
 )
 
@@ -19,7 +19,7 @@ import (
 func setupRecorderDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "recorder.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := models.OpenSQLite(path, false)
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}

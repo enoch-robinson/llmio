@@ -22,6 +22,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
@@ -609,11 +610,39 @@ func RecordPrivacy(p *privacy.Plan, model, protocol, outcome string, duration ti
 		}
 	}
 }
+
+// DeletePrivacyEvents uses a fixed cutoff and commits each indexed prefix
+// separately, so cancellation leaves a resumable prefix deletion.
+func DeletePrivacyEvents(ctx context.Context, db *gorm.DB, cutoff time.Time, inclusive bool) error {
+	ctx = sqlitex.Maintenance(ctx)
+	predicate := "created_at < ?"
+	if inclusive {
+		predicate = "created_at <= ?"
+	}
+	const batch = 256
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ids := db.WithContext(ctx).Model(&models.PrivacyEvent{}).Select("rowid").Where(predicate, cutoff).Order("created_at").Limit(batch)
+		result := db.WithContext(ctx).Where("rowid IN (?)", ids).Delete(&models.PrivacyEvent{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected < batch {
+			return nil
+		}
+	}
+}
+
 func ExpirePrivacy(ctx context.Context) {
 	for {
 		c, _, err := readPolicy(models.DB.WithContext(ctx), 0)
 		if err == nil {
-			models.DB.WithContext(ctx).Where("created_at < ?", time.Now().AddDate(0, 0, -c.RetentionDays)).Delete(&models.PrivacyEvent{})
+			err = DeletePrivacyEvents(ctx, models.DB, time.Now().AddDate(0, 0, -c.RetentionDays), false)
+		}
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("privacy retention failed", "error", err)
 		}
 		select {
 		case <-ctx.Done():

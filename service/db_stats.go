@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 )
 
 // 本文件量"库的现状"，供状态页使用。两条规矩都是真机打出来的：
@@ -247,7 +248,7 @@ func readDBStatsWithRetry(ctx context.Context) (*DBStats, error) {
 func IsBusyErr(err error) bool {
 	var coder interface{ Code() int }
 	if errors.As(err, &coder) {
-		if code := coder.Code(); code == sqliteBusy || code == sqliteLocked {
+		if code := coder.Code() & 255; code == sqliteBusy || code == sqliteLocked {
 			return true
 		}
 	}
@@ -318,4 +319,40 @@ func readDBStatsOnce(ctx context.Context) (*DBStats, error) {
 		return nil, err
 	}
 	return stats, nil
+}
+
+// SQLiteStatus is sampled on the management path only. Do not run
+// wal_checkpoint(PASSIVE) here: even PASSIVE would perform actual writes.
+type SQLiteStatus struct {
+	sqlitex.WriteStats
+	Journal         string `json:"journal"`
+	WALBytes        int64  `json:"wal_bytes"`
+	AutoCheckpoint  int    `json:"auto_checkpoint_pages"`
+	Connections     int    `json:"connections"`
+	PoolWaits       int64  `json:"pool_waits"`
+	BillingQueue    int    `json:"billing_queue"`
+	AuditQueue      int    `json:"audit_queue"`
+	BillingFailures uint64 `json:"billing_failures"`
+	AuditLost       uint64 `json:"audit_lost"`
+	BillingRetries  uint64 `json:"billing_retries"`
+	AuditRetries    uint64 `json:"audit_retries"`
+}
+
+func ReadSQLiteStatus() SQLiteStatus {
+	out := SQLiteStatus{Journal: models.JournalMode, BillingQueue: len(theLogWriter.ch), AuditQueue: len(theLogWriter.audits), BillingFailures: LogWriteFailures(), AuditLost: AuditLost(), BillingRetries: billingRetries.Load(), AuditRetries: auditRetries.Load()}
+	if models.WALEnabled() {
+		out.AutoCheckpoint = models.WALAutoCheckpoint
+		if info, err := os.Stat(models.DBPath + "-wal"); err == nil {
+			out.WALBytes = info.Size()
+		}
+	}
+	if models.DB != nil {
+		if pool, err := models.DB.DB(); err == nil {
+			out.WriteStats = sqlitex.Stats(pool)
+			st := pool.Stats()
+			out.Connections = st.InUse
+			out.PoolWaits = st.WaitCount
+		}
+	}
+	return out
 }

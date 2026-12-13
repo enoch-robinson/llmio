@@ -386,6 +386,11 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 	if primaryCalls.Load() != 3 || proxyCalls.Load() != 3 || backupCalls.Load() != 3 {
 		t.Fatal("missing capture before blocking")
 	}
+	// Finish the prior phase before publishing a new policy. Lock contention
+	// is exercised separately by checkLockedWriterCancel.
+	if err := service.FlushLogWriter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	cfg.Policies[0].Actions = map[string]privacy.Action{"SECRET": {Action: "block"}}
 	publish(t, cfg)
 	blocked := send(false)

@@ -247,7 +247,7 @@ func UpdateModelOrder(c *gin.Context) {
 		return
 	}
 
-	if err := models.DB.Transaction(func(tx *gorm.DB) error {
+	if err := models.DB.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		total := len(modelIDs)
 		for idx, modelID := range modelIDs {
 			order := total - idx

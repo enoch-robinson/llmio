@@ -540,6 +540,28 @@ describe("系统配置页 · 数据库压缩", () => {
     expect(screen.getByText("进度")).toBeInTheDocument()
   })
 
+  it("库统计被阻塞时仍能区分写入排队、锁重试和实际丢失", async () => {
+    withCompression({
+      db: null,
+      sqlite: {
+        journal: "wal", wal_bytes: 1048576, auto_checkpoint_pages: 1000,
+        connections: 4, waiting: 3, billing_queue: 12, audit_queue: 7,
+        samples: 512, wait_p99_us: 1250, hold_p99_us: 8750,
+        busy: 2, retries: 1, billing_retries: 2, audit_retries: 1,
+        billing_failures: 0, audit_lost: 0,
+      },
+    })
+
+    renderPage()
+
+    expect(await screen.findByText("3 个事务等待中")).toBeInTheDocument()
+    expect(screen.getByText("待写入：计费 12 · 审计 7")).toBeInTheDocument()
+    expect(screen.getByText("1.25 / 8.75 ms")).toBeInTheDocument()
+    expect(screen.getByText("遇锁 2 · 重试 4")).toBeInTheDocument()
+    expect(screen.getByText("计费失败 0 · 审计丢失 0")).toBeInTheDocument()
+    expect(screen.getByText(/每 1000 页触发自动检查点/)).toBeInTheDocument()
+  })
+
   it("库的现状是上一次量到的时说清是几点量的", async () => {
     const at = new Date("2026-10-02T22:30:00").getTime()
     withCompression({

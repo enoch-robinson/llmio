@@ -88,7 +88,7 @@ Start:
 ```bash
 GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 ```
-The service will create `./db/llmio.db` in the current directory as the SQLite persistence file.
+The service will create `./db/llmio.db` in the current directory as the SQLite persistence file. See [SQLite concurrency and monitoring](docs/sqlite-concurrency.md) for write scheduling, queue metrics, and lock contention diagnostics.
 
 > **Container image note (since v0.10.4-enoch.3).** The image is built on
 > `distroless/static-debian12` instead of Alpine. It is a single static binary with

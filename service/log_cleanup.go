@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 	"gorm.io/gorm"
 )
 
@@ -133,7 +134,7 @@ func CleanLogsByDays(ctx context.Context, days int) (int64, error) {
 		// 一批一个事务：先删 chat_ios 再删 chat_logs，同一事务内两者同生共死。
 		batchStart := time.Now()
 		var rows int64
-		err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := models.DB.WithContext(sqlitex.Maintenance(ctx)).Transaction(func(tx *gorm.DB) error {
 			if err := tx.Unscoped().
 				Where("log_id IN ?", ids).
 				Delete(&models.ChatIO{}).Error; err != nil {
@@ -156,7 +157,8 @@ func CleanLogsByDays(ctx context.Context, days int) (int64, error) {
 		took := time.Since(batchStart)
 		deletedCount += rows
 		// 换代在前、记账在后：下一批的大小由这一批的实测耗时决定。
-		batchSize = nextBatchSize(batchSize, int(rows), took)
+		// Aim for short interactive pauses rather than the idle reclaim budget.
+		batchSize = sizeForTarget(batchSize, int(rows), took, 15*time.Millisecond)
 
 		// 不满额定量的批是尾巴——剩下的再一次选批就能确认清完，不值得再付
 		// 一次松手加等待。

@@ -13,7 +13,6 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -21,7 +20,7 @@ import (
 func setupErrstageDB(t *testing.T, baseURL string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "errstage-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := models.OpenSQLite(path, false)
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
@@ -60,8 +59,8 @@ func setupErrstageDB(t *testing.T, baseURL string) {
 	service.InvalidateModelRouteCache()
 	t.Cleanup(service.InvalidateModelRouteCache)
 	t.Cleanup(func() {
-		models.DB = prev
 		flushAsyncLogs(t)
+		models.DB = prev
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}

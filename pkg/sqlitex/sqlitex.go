@@ -16,12 +16,12 @@
 //     在这条连接上 Begin 直接报 "cannot start a transaction within a transaction
 //     (1)"——整库死锁，直到进程重启（重启时 SQLite 用残留的 -journal 回滚）。
 //
-// 这个包做的事只有两件：
+// 连接保护有两步：
 //  1. COMMIT 失败时**自己把事务回滚掉**（先驱动 Rollback，再退回 SQL ROLLBACK）。
 //  2. 回滚不掉时返回 driver.ErrBadConn，让 database/sql 丢弃这条连接（进程内关闭
 //     文件描述符、释放 fcntl 锁）——宁可换一条新连接，也不把脏连接放回池子。
 //
-// 用 DriverName + sqlite.Dialector{DriverName: sqlitex.DriverName} 启用，见 models.Init。
+// Open 还会按连接池协调写入，见 models.OpenSQLite；Register 只启用连接保护。
 package sqlitex
 
 import (
@@ -31,6 +31,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	gsqlite "github.com/glebarez/go-sqlite"
 )
@@ -51,7 +52,8 @@ func Register() {
 }
 
 type guardedDriver struct {
-	base driver.Driver
+	base   driver.Driver
+	writes *scheduler
 }
 
 func (d *guardedDriver) Open(name string) (driver.Conn, error) {
@@ -59,45 +61,56 @@ func (d *guardedDriver) Open(name string) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &guardedConn{Conn: conn}, nil
+	return &guardedConn{Conn: conn, writes: d.writes, ready: make(chan struct{}, 1)}, nil
 }
 
-// guardedConn 只做两件事：把 Begin/BeginTx 返回的事务包起来；其余能力一律透传。
+// guardedConn 在 Begin/BeginTx 处协调写事务，其余能力透传。
 //
 // 必须显式转发 database/sql 认的那几个可选接口：不转发的话，ExecContext /
 // QueryContext 会退化成"每条语句 Prepare 一次"，连接池也会失去 Ping/ResetSession
 // 这些语义。driver.ErrSkip 是这些接口约定的"我没实现，你退回去走通用路径"。
 type guardedConn struct {
 	driver.Conn
+	writes *scheduler
+	ready  chan struct{}
 }
 
 func (c *guardedConn) Begin() (driver.Tx, error) {
-	tx, err := c.Conn.Begin()
-	if err != nil {
-		return nil, err
-	}
-	return &guardedTx{Tx: tx, conn: c.Conn}, nil
+	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
 func (c *guardedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	beginner, ok := c.Conn.(driver.ConnBeginTx)
-	if !ok {
-		// 底层驱动没实现 ConnBeginTx：退回它自己的 Begin。
-		//
-		// **不能返回 driver.ErrSkip**：BeginTx 这条路径上 database/sql 不会替你
-		// 回退（ErrSkip 会被原样抛给调用方，表现为 "driver: skip fast-path"）。
-		// 这个分支只在包装别的驱动时出现（真实驱动实现了 ConnBeginTx）。
-		tx, err := c.Conn.Begin()
-		if err != nil {
+	var w *scheduler
+	var queued, started time.Time
+	if !opts.ReadOnly && c.writes != nil {
+		w = c.writes
+		queued = time.Now()
+		if err := w.acquire(ctx, c.ready); err != nil {
 			return nil, err
 		}
-		return &guardedTx{Tx: tx, conn: c.Conn}, nil
 	}
-	tx, err := beginner.BeginTx(ctx, opts)
+	var tx driver.Tx
+	var err error
+	if b, ok := c.Conn.(driver.ConnBeginTx); ok {
+		p, _ := ctx.Value(priorityKey{}).(priority)
+		if w != nil && p == interactive && ctx.Done() != nil {
+			tx, err = c.beginInteractive(ctx, b, opts)
+		} else {
+			tx, err = b.BeginTx(ctx, opts)
+		}
+	} else {
+		tx, err = c.Conn.Begin()
+	}
 	if err != nil {
+		if w != nil {
+			w.finish(queued, started, err)
+		}
 		return nil, err
 	}
-	return &guardedTx{Tx: tx, conn: c.Conn}, nil
+	if w != nil {
+		started = time.Now()
+	}
+	return &guardedTx{Tx: tx, conn: c.Conn, writes: w, queued: queued, started: started}, nil
 }
 
 func (c *guardedConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
@@ -152,12 +165,17 @@ func (c *guardedConn) CheckNamedValue(nv *driver.NamedValue) error {
 // guardedTx 在事务失败后负责把连接恢复成"没有未结束事务"的状态。
 type guardedTx struct {
 	driver.Tx
-	conn driver.Conn
+	conn            driver.Conn
+	writes          *scheduler
+	queued, started time.Time
 }
 
 // Commit 提交事务。失败时事务仍可能开着，必须收尾后才能把连接交还池子。
-func (t *guardedTx) Commit() error {
-	err := t.Tx.Commit()
+func (t *guardedTx) Commit() (err error) {
+	if t.writes != nil {
+		defer func() { t.writes.finish(t.queued, t.started, err) }()
+	}
+	err = t.Tx.Commit()
 	if err == nil {
 		return nil
 	}
@@ -169,8 +187,11 @@ func (t *guardedTx) Commit() error {
 }
 
 // Rollback 回滚事务。驱动回滚失败时同样兜底，保证连接不会带着事务回池。
-func (t *guardedTx) Rollback() error {
-	err := t.Tx.Rollback()
+func (t *guardedTx) Rollback() (err error) {
+	if t.writes != nil {
+		defer func() { t.writes.finish(t.queued, t.started, err) }()
+	}
+	err = t.Tx.Rollback()
 	if err == nil {
 		return nil
 	}

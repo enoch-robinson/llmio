@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,8 +15,22 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"gorm.io/gorm"
 )
+
+// Production takes its write lock at BEGIN IMMEDIATE, before any GORM
+// create callback. Observe the real driver error without faking a failure.
+type releaseOnBusyPool struct {
+	*sql.DB
+	release func()
+}
+
+func (p releaseOnBusyPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil && IsBusyErr(err) {
+		p.release()
+	}
+	return tx, err
+}
 
 // Stop the consumer at the real channel boundary so both pending records
 // can be checked before any SQLite hooks, serializers or compression.
@@ -99,7 +114,7 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 		t.Fatal("missing sanitized IO or audit")
 	}
 	// Delay packing as on a migration. Hold a second connection's write lock
-	// through the first real INSERT, then release on SQLITE_BUSY, without sleeps.
+	// through the first real BEGIN, then release on SQLITE_BUSY, without sleeps.
 	defer deferPackHotPath.Store(deferPackHotPath.Swap(true))
 	sqlDB, err := db.DB()
 	must(err)
@@ -114,13 +129,12 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	_, err = sqlDB.ExecContext(ctx, "PRAGMA busy_timeout = 5")
 	must(err)
 	busy := 0
-	must(db.Callback().Create().After("gorm:create").Register("test:release_busy", func(tx *gorm.DB) {
-		if tx.Error != nil && IsBusyErr(tx.Error) {
-			busy++
-			_, err := lock.ExecContext(ctx, "ROLLBACK")
-			must(err)
-		}
-	}))
+	bill.db = db.WithContext(context.Background())
+	bill.db.Statement.ConnPool = releaseOnBusyPool{sqlDB, func() {
+		busy++
+		_, err := lock.ExecContext(ctx, "ROLLBACK")
+		must(err)
+	}}
 	w.writeBatch([]pendingLog{bill})
 	w.writeBatch([]pendingLog{audit.entry()})
 	if busy != 1 || w.failed.Load() != 0 || w.dropped.Load() != 0 || w.pending.Load() != 0 || len(RunningLogs()) != 0 {

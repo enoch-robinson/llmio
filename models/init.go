@@ -42,8 +42,23 @@ const WALEnv = "DB_WAL"
 // 所以能信的只有库自己说的话。空字符串表示没量到，此时一律按非 WAL 处理。
 var JournalMode string
 
+// WALAutoCheckpoint is the page threshold reported by SQLite at startup.
+var WALAutoCheckpoint int
+
 // WALEnabled 报告当前库是否跑在 WAL 下。
 func WALEnabled() bool { return JournalMode == "wal" }
+
+// OpenSQLite creates an isolated pool with the production transaction
+// guard, writer scheduling and SQLite connection settings.
+func OpenSQLite(path string, wal bool) (*gorm.DB, error) {
+	pool := sqlitex.Open(sqliteDSN(path, wal))
+	db, err := gorm.Open(sqlite.Dialector{Conn: pool}, &gorm.Config{Logger: newGormLogger()})
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return db, nil
+}
 
 func Init(ctx context.Context, path string) {
 	if err := ensureDBFile(path); err != nil {
@@ -52,18 +67,20 @@ func Init(ctx context.Context, path string) {
 	// 受保护驱动：COMMIT 撞锁失败时必须把事务回滚掉再交还连接。
 	// 原生 driver + database/sql 不会做这件事，泄漏的写事务会把整库锁死到重启
 	// （2026-10-17 线上故障，见 pkg/sqlitex 的包注释）。
-	sqlitex.Register()
 	wal := env.GetWithDefault(WALEnv, false)
-	db, err := gorm.Open(sqlite.Dialector{
-		DriverName: sqlitex.DriverName,
-		DSN:        sqliteDSN(path, wal),
-	}, &gorm.Config{Logger: newGormLogger()})
+	db, err := OpenSQLite(path, wal)
 	if err != nil {
 		panic(err)
 	}
 	DB = db
 	DBPath = path
 	JournalMode = readJournalMode(db)
+	WALAutoCheckpoint = 0
+	if WALEnabled() {
+		if err := db.Raw("PRAGMA wal_autocheckpoint").Row().Scan(&WALAutoCheckpoint); err != nil {
+			slog.Warn("sqlite: read autocheckpoint threshold", "error", err)
+		}
+	}
 	if wal && !WALEnabled() {
 		// 开关开了却没生效：常见于网络文件系统（WAL 要共享内存，SMB/NFS 上
 		// 要么被拒绝、要么更糟——看起来成功而实际会写坏）。不放弃启动，

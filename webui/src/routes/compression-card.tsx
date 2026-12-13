@@ -832,7 +832,7 @@ function CompressionBody({
   reclaiming: boolean
 }) {
   const { t } = useTranslation(["config", "common"])
-  const { state, db, policy, backup, reclaim } = status
+  const { state, db, policy, backup, reclaim, sqlite } = status
 
   // db 可能是 null：**量不到库的现状不是错误**（迁移正在写库时这一读会撞锁，
   // 后端重试后仍失败就把它标成 null）。那时不画 0——`auto_vacuum=0` 与
@@ -985,6 +985,47 @@ function CompressionBody({
               hint={t("compression.blocks_hint", { size: formatBytes(db.block_group_bytes) })}
             />
           </div>
+        </div>
+      )}
+
+      {sqlite && (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <Reading
+            label="SQLite"
+            value={sqlite.journal.toUpperCase() || "—"}
+            hint={sqlite.journal === "wal"
+              ? t("compression.sqlite_wal", {
+                  size: formatBytes(sqlite.wal_bytes),
+                  pages: sqlite.auto_checkpoint_pages || "—",
+                })
+              : t("compression.sqlite_connections", { n: sqlite.connections })}
+          />
+          <Reading
+            label={t("compression.sqlite_queue")}
+            value={t("compression.sqlite_waiting", { n: sqlite.waiting })}
+            hint={t("compression.sqlite_backlog", {
+              logs: sqlite.billing_queue,
+              audits: sqlite.audit_queue,
+            })}
+          />
+          <Reading
+            label={t("compression.sqlite_latency")}
+            value={sqlite.samples
+              ? `${(sqlite.wait_p99_us / 1000).toFixed(2)} / ${(sqlite.hold_p99_us / 1000).toFixed(2)} ms`
+              : "—"}
+            hint={t("compression.sqlite_samples", { n: sqlite.samples })}
+          />
+          <Reading
+            label={t("compression.sqlite_busy")}
+            value={t("compression.sqlite_retries", {
+              busy: sqlite.busy,
+              retries: sqlite.retries + sqlite.billing_retries + sqlite.audit_retries,
+            })}
+            hint={t("compression.sqlite_failures", {
+              logs: sqlite.billing_failures,
+              audits: sqlite.audit_lost,
+            })}
+          />
         </div>
       )}
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/env"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 	"gorm.io/gorm"
 )
 
@@ -351,34 +352,40 @@ func enoughDisk(free, dbSize int64) bool {
 // VACUUM 不能在事务里跑，所以这里不用 Transaction，用 Connection（钉住一条
 // 连接，但不开会话事务）。
 func vacuumOnOneConnection(ctx context.Context, convert bool) error {
+	pool, err := models.DB.DB()
+	if err != nil {
+		return err
+	}
 	return models.DB.WithContext(ctx).Connection(func(tx *gorm.DB) error {
-		// VACUUM 要 EXCLUSIVE 锁：别的连接只要持着 SHARED（一次查询就够）它就得等。
-		// 启动期那条路没有并发，默认的 5 秒绰绰有余；但**运行时**那条路
-		// （用户在控制台点「立即重整」）聊天请求不断进来，5 秒往往不够——
-		// 而 VACUUM 抢不到锁是直接失败，不是变慢。所以这条连接上放宽到 60 秒：
-		// 它等的是一个正在返回的响应，不是一个永远不来的东西。
-		//
-		// 这是**等锁**的耐心，不是 VACUUM 本身的耗时。一旦拿到锁它就全程排他，
-		// 那段时间里别的写请求会按各自的 5 秒耐心失败——那是 VACUUM 的固有代价，
-		// 界面必须说清楚（见 handler.VacuumStorage）。
-		if err := tx.Exec(`PRAGMA busy_timeout = 60000`).Error; err != nil {
-			return fmt.Errorf("放宽 busy_timeout: %w", err)
-		}
-		// 这条连接**会回到连接池**：耐心必须改回去。等锁时别的连接全在排队，
-		// 一条带着 60 秒耐心的写请求会把一次锁风暴的窗口拉长到分钟级——而它
-		// 本来只需要撑过 VACUUM 这一次等锁。默认值 5000ms 与驱动一致。
-		defer func() {
-			_ = tx.Exec(`PRAGMA busy_timeout = 5000`).Error
-		}()
-		if convert {
-			if err := tx.Exec(`PRAGMA auto_vacuum = 2`).Error; err != nil {
-				return fmt.Errorf("设 auto_vacuum: %w", err)
+		return sqlitex.RunMaintenance(ctx, pool, func() error {
+			// VACUUM 要 EXCLUSIVE 锁：别的连接只要持着 SHARED（一次查询就够）它就得等。
+			// 启动期那条路没有并发，默认的 5 秒绰绰有余；但**运行时**那条路
+			// （用户在控制台点「立即重整」）聊天请求不断进来，5 秒往往不够——
+			// 而 VACUUM 抢不到锁是直接失败，不是变慢。所以这条连接上放宽到 60 秒：
+			// 它等的是一个正在返回的响应，不是一个永远不来的东西。
+			//
+			// 这是**等锁**的耐心，不是 VACUUM 本身的耗时。一旦拿到锁它就全程排他，
+			// 同池写事务会排队等待，外部写者仍可能超时——那是 VACUUM 的固有代价，
+			// 界面必须说清楚（见 handler.VacuumStorage）。
+			if err := tx.Exec(`PRAGMA busy_timeout = 60000`).Error; err != nil {
+				return fmt.Errorf("放宽 busy_timeout: %w", err)
 			}
-		}
-		if err := tx.Exec(`VACUUM`).Error; err != nil {
-			return fmt.Errorf("VACUUM: %w", err)
-		}
-		return nil
+			// 这条连接**会回到连接池**：耐心必须改回去。等锁时别的连接全在排队，
+			// 一条带着 60 秒耐心的写请求会把一次锁风暴的窗口拉长到分钟级——而它
+			// 本来只需要撑过 VACUUM 这一次等锁。默认值 5000ms 与驱动一致。
+			defer func() {
+				_ = tx.Exec(`PRAGMA busy_timeout = 5000`).Error
+			}()
+			if convert {
+				if err := tx.Exec(`PRAGMA auto_vacuum = 2`).Error; err != nil {
+					return fmt.Errorf("设 auto_vacuum: %w", err)
+				}
+			}
+			if err := tx.Exec(`VACUUM`).Error; err != nil {
+				return fmt.Errorf("VACUUM: %w", err)
+			}
+			return nil
+		})
 	})
 }
 
@@ -651,7 +658,7 @@ func reclaimFreePages(ctx context.Context, opts ReclaimOptions) (*models.LogRecl
 			// readStorageCounters、判据分开计时，否则量到的是"这一批 + 一次
 			// 全表 pragma 查询 + 等锁"，而自适应要的是批量的代价。
 			batchStart := time.Now()
-			err := reclaimBatch(ctx, batch)
+			completed, err := reclaimBatch(ctx, batch)
 			took := time.Since(batchStart)
 			if err != nil {
 				verdict = "failed"
@@ -660,8 +667,8 @@ func reclaimFreePages(ctx context.Context, opts ReclaimOptions) (*models.LogRecl
 				break
 			}
 			// 换代在前、记账在后：下一批的大小由这一批的实测耗时决定。
-			batchSize = nextBatchSize(batchSize, batch, took)
-			rec.Calls += batch
+			batchSize = nextBatchSize(batchSize, completed, took)
+			rec.Calls += completed
 			batches++
 
 			now, err := readStorageCounters()
@@ -824,10 +831,13 @@ func reclaimNextBatch(freelist int64, size int) int {
 //     而下一趟的开头就握着一个大得离谱的批。took <= 0 一并挡掉（时钟精度所限，
 //     小批量上真会量到 0）。
 func nextBatchSize(size, batch int, took time.Duration) int {
+	return sizeForTarget(size, batch, took, reclaimBatchTarget)
+}
+func sizeForTarget(size, batch int, took, target time.Duration) int {
 	if batch < size || took <= 0 {
 		return size
 	}
-	scaled := int(float64(batch) * float64(reclaimBatchTarget) / float64(took))
+	scaled := int(float64(batch) * float64(target) / float64(took))
 	scaled = min(max(scaled, size/2), size*3/2)
 	return min(max(scaled, reclaimBatchMin), reclaimBatchMax)
 }
@@ -867,15 +877,30 @@ func reclaimVerdict(freelistBefore, freelistAfter int64, elapsed time.Duration) 
 // 参数恒写 1 是刻意的：生产驱动忽略它、一条恰好放一页（同前），写 1 保证的是
 // **语义**——将来换了驱动、这个参数真被认了，这一批仍然恰好放 batch 页，
 // 而不是一次放掉 batch×batch 页。
-func reclaimBatch(ctx context.Context, batch int) error {
-	return models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// 有其他写者等待时按页让出，返回实际提交的页数。
+func reclaimBatch(ctx context.Context, batch int) (int, error) {
+	pool, err := models.DB.DB()
+	if err != nil {
+		return 0, err
+	}
+	completed := 0
+	err = models.DB.WithContext(sqlitex.Maintenance(ctx)).Transaction(func(tx *gorm.DB) error {
+		start := time.Now()
 		for i := 0; i < batch; i++ {
 			if err := tx.Exec(`PRAGMA incremental_vacuum(1)`).Error; err != nil {
 				return fmt.Errorf("第 %d 条 incremental_vacuum: %w", i+1, err)
 			}
+			completed++
+			if time.Since(start) >= 10*time.Millisecond && sqlitex.Waiting(pool) {
+				break
+			}
 		}
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return completed, nil
 }
 
 func finishReclaim(rec *models.LogReclaimState, before storageCounters) {

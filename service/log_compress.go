@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/pkg/sqlitex"
 	"gorm.io/gorm"
 )
 
@@ -580,7 +581,14 @@ func runCompressMode(ctx context.Context, mode compressMode, full bool) (*models
 			return state, nil
 		}
 
-		rows, err := fetchCompressCandidates(ctx, mode, policy, state.LastID, state.MaxID)
+		// A large offline batch should not monopolize the next write slot
+		// while billing or configuration writes are pending.
+		limits := *policy
+		if pool, err := models.DB.DB(); err == nil && (sqlitex.Waiting(pool) || theLogWriter.pending.Load() > 0) {
+			limits.BatchRows = min(limits.BatchRows, 16)
+			limits.BatchBytes = min(limits.BatchBytes, 4<<20)
+		}
+		rows, err := fetchCompressCandidates(ctx, mode, &limits, state.LastID, state.MaxID)
 		if err != nil {
 			return state, err
 		}
@@ -899,7 +907,7 @@ func applyCompressBatch(
 	defer maintenanceMu.Unlock()
 
 	next := *state // 值拷贝：提交成功才生效
-	err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := models.DB.WithContext(sqlitex.Maintenance(ctx)).Transaction(func(tx *gorm.DB) error {
 		patches, err := rewriteBodies(ctx, mode, tx, rows, plan)
 		if err != nil {
 			return err

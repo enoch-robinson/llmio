@@ -1023,6 +1023,24 @@ export interface CompressionStatus {
    * 而后端会把第二下挡掉（已有一轮在跑）——那就成了"点了没反应"。
    */
   reclaim_stopping: boolean;
+  sqlite?: {
+    journal: string;
+    wal_bytes: number;
+    auto_checkpoint_pages: number;
+    connections: number;
+    waiting: number;
+    billing_queue: number;
+    audit_queue: number;
+    samples: number;
+    wait_p99_us: number;
+    hold_p99_us: number;
+    busy: number;
+    retries: number;
+    billing_retries: number;
+    audit_retries: number;
+    billing_failures: number;
+    audit_lost: number;
+  };
   /** reclaim_policy 是空间回收的**自动推进**策略（定时回收），与迁移策略分开。 */
   reclaim_policy: ReclaimPolicy;
 }

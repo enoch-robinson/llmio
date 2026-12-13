@@ -53,7 +53,7 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 	r.GET("/events", privacyEvents)
 	r.GET("/stats", privacyStats)
 	r.DELETE("/events", func(c *gin.Context) {
-		if err := models.DB.WithContext(c.Request.Context()).Where("created_at <= ?", time.Now()).Delete(&models.PrivacyEvent{}).Error; err != nil {
+		if err := service.DeletePrivacyEvents(c.Request.Context(), models.DB, time.Now(), true); err != nil {
 			c.AbortWithStatus(500)
 			return
 		}

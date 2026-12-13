@@ -31,6 +31,7 @@ import (
 // 进度（State）与现状（DB）必须一起给：只看进度会以为"迁完了就完事了"，
 // 而文件其实一字节都没缩（auto_vacuum=0，迁移只把页还进 freelist）。
 type compressStatus struct {
+	SQLite          service.SQLiteStatus      `json:"sqlite"`
 	Policy          *models.LogCompressPolicy `json:"policy"`
 	State           *models.LogCompressState  `json:"state"`
 	DecompressState *models.LogCompressState  `json:"decompress_state"`
@@ -152,6 +153,7 @@ func buildCompressionStatus(ctx context.Context) (compressStatus, error) {
 	size, _ := service.DBFileSize()
 
 	return compressStatus{
+		SQLite:          service.ReadSQLiteStatus(),
 		Policy:          policy,
 		State:           state,
 		DecompressState: decompressState,
@@ -217,6 +219,7 @@ func cachedCompressionStatus() (compressStatus, bool) {
 		return compressStatus{}, false
 	}
 	out := *st
+	out.SQLite = service.ReadSQLiteStatus()
 	// 深拷：下面要往 DB 上写 Stale，不能改到快照本体。
 	if st.DB != nil {
 		db := *st.DB
