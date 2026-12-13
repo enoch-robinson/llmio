@@ -1,4 +1,7 @@
-import { Pencil, RefreshCw, Trash2, Zap } from "lucide-react"
+import { ActionButton, RowActions } from "@/components/row-actions"
+import { PrivacyButton } from "@/components/privacy-button"
+import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { RefreshCw } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import Loading from "@/components/loading"
@@ -12,7 +15,6 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
@@ -93,7 +95,7 @@ export function AssociationList({
   onConfirmDelete,
   onStatusToggle,
 }: Props) {
-  const { t } = useTranslation(["models", "common"])
+  const { t } = useTranslation(["models", "common", "privacy"])
 
   /** 四个能力列的取值方式一致：支持/不支持 */
   const capability = (ok: boolean) => (
@@ -113,10 +115,6 @@ export function AssociationList({
       total: statusBars.length,
     })
 
-  /**
-   * 删除确认的内容。桌面表格与手机卡片各挂一次（一个靠 Trigger 打开、
-   * 一个靠外层 open 控制），文案只此一份——原先两边各写一遍，改一处漏一处。
-   */
   const deleteConfirm = (
     <AlertDialogContent>
       <AlertDialogHeader>
@@ -130,8 +128,24 @@ export function AssociationList({
     </AlertDialogContent>
   )
 
+  const coverage = usePrivacyCoverage('association_ids', associations)
+  const renderPrivacy = (item: ModelWithProvider, provider?: Provider) => (
+    <PrivacyButton summary={coverage(item.ID)}
+      target={{ kind: 'association_ids', id: item.ID, name: [provider?.Name, item.ProviderModel].filter(Boolean).join(' · ') }} />
+  )
+  const renderActions = (item: ModelWithProvider) => (
+    <RowActions>
+      <ActionButton action="edit" label={t("common:actions.edit")} onClick={() => onEdit(item)} />
+      <ActionButton action="test" label={t("common:actions.test")} onClick={() => onTest(item.ID)} />
+      <ActionButton action="delete" label={t("common:actions.delete")} onClick={() => onOpenDelete(item.ID)} />
+    </RowActions>
+  )
+
   return (
     <div className="flex-1 min-h-0 border rounded-md bg-background shadow-sm">
+      <AlertDialog open={deleteId !== null} onOpenChange={open => !open && onCloseDelete()}>
+        {deleteConfirm}
+      </AlertDialog>
       {error ? (
         <div className="p-3">
           <ErrorState
@@ -180,6 +194,7 @@ export function AssociationList({
                         </Button>
                       </div>
                     </TableHead>
+                    <TableHead>{t("privacy:title")}</TableHead>
                     <TableHead>{t("association_table.actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -240,39 +255,8 @@ export function AssociationList({
                             )}
                           </div>
                         </TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap gap-2">
-                            <Button
-                              variant="outline"
-                              size="icon"
-                              aria-label={t("common:actions.edit")}
-                              onClick={() => onEdit(association)}
-                            >
-                              <Pencil className="h-4 w-4" aria-hidden="true" />
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="icon"
-                              aria-label={t("common:actions.test")}
-                              onClick={() => onTest(association.ID)}
-                            >
-                              <Zap className="h-4 w-4" aria-hidden="true" />
-                            </Button>
-                            <AlertDialog open={deleteId === association.ID} onOpenChange={(open) => !open && onCloseDelete()}>
-                              <AlertDialogTrigger asChild>
-                                <Button
-                                  variant="destructive"
-                                  size="icon"
-                                  aria-label={t("common:actions.delete")}
-                                  onClick={() => onOpenDelete(association.ID)}
-                                >
-                                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                                </Button>
-                              </AlertDialogTrigger>
-                              {deleteConfirm}
-                            </AlertDialog>
-                          </div>
-                        </TableCell>
+                        <TableCell>{renderPrivacy(association, provider)}</TableCell>
+                        <TableCell>{renderActions(association)}</TableCell>
                       </TableRow>
                     );
                   })}
@@ -283,7 +267,7 @@ export function AssociationList({
           <div className="sm:hidden flex-1 min-h-0 overflow-y-auto px-2 py-3 divide-y divide-border">
             {associations.map((association) => {
               const provider = providers.find(p => p.ID === association.ProviderID);
-              const isAssociationEnabled = association.Status ?? true;
+              const isAssociationEnabled = association.Status ?? false;
               const statusBars = providerStatus[association.ID];
               return (
                 <div key={association.ID} className="py-3 space-y-3">
@@ -361,37 +345,9 @@ export function AssociationList({
                       />
                     </div>
                   </div>
-                  <div className="flex flex-wrap justify-end gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      aria-label={t("common:actions.edit")}
-                      onClick={() => onEdit(association)}
-                    >
-                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      aria-label={t("common:actions.test")}
-                      onClick={() => onTest(association.ID)}
-                    >
-                      <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                    </Button>
-                    <AlertDialog open={deleteId === association.ID} onOpenChange={(open) => !open && onCloseDelete()}>
-                      <Button
-                        variant="destructive"
-                        size="icon"
-                        className="h-7 w-7"
-                        aria-label={t("common:actions.delete")}
-                        onClick={() => onOpenDelete(association.ID)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                      {deleteConfirm}
-                    </AlertDialog>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {renderPrivacy(association, provider)}
+                    {renderActions(association)}
                   </div>
                 </div>
               );

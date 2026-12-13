@@ -102,6 +102,46 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	}
 }
 
+func TestPrivacyCoverage(t *testing.T) {
+	cfg := setupPrivacy(t, "https://example.org")
+	db := models.DB
+	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []models.AuthKey{
+		{Key: "sensitive-key", AllowAll: new(true)},
+		{Key: "other", Models: []string{"other"}},
+		{Key: "shared", Models: []string{"m-test"}},
+	}
+	if err := db.Create(&keys).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policies[0].Bind.Keys = []uint{keys[0].ID}
+	publish(t, cfg)
+	r := gin.New()
+	RegisterPrivacy(r.Group("/api"), true)
+	for _, tc := range []struct {
+		scope, path string
+		want        int64
+	}{
+		{"auth_key_ids", "1.enforce", 1},
+		{"auth_key_ids", "2.total", 0},
+		{"auth_key_ids", "3.total", 1},
+		{"auth_key_ids", "3.enforce", 0},
+		{"models", "1.conditional", 1},
+		{"association_ids", "1.conditional", 1},
+		{"provider_ids", "1.enforce", 0},
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/coverage?scope="+tc.scope, nil))
+		body := w.Body.String()
+		v := gjson.Get(body, "data.items."+tc.path)
+		if w.Code != 200 || !v.Exists() || v.Int() != tc.want || strings.Contains(body, "sensitive-key") || strings.Contains(body, "sk-test") {
+			t.Errorf("%s/%s: HTTP %d, got %v", tc.scope, tc.path, w.Code, v)
+		}
+	}
+}
+
 func TestPrivacyRouteBinding(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +192,19 @@ func TestPrivacyRouteBinding(t *testing.T) {
 			t.Errorf("preview HTTP %d, action=%s want %s", w.Code, gjson.Get(w.Body.String(), "data.action").Str, action)
 		}
 	}
+	checkSettings := func(id uint, action string) {
+		t.Helper()
+		payload, _ := json.Marshal(gin.H{"config": cfg, "settings_only": true, "model": "m-test", "association_id": id})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		body := w.Body.String()
+		if w.Code != 200 || gjson.Get(body, "data.action").Str != action || gjson.Get(body, "data.masked").Exists() ||
+			(id != 0 && (gjson.Get(body, "data.restore_allowed").Type != gjson.False || gjson.Get(body, "data.policies.0").Str != p.Name)) {
+			t.Errorf("settings preview HTTP %d, action=%s", w.Code, gjson.Get(body, "data.action").Str)
+		}
+	}
+	checkSettings(0, "select_route")
+	checkSettings(link.ID, "enforce")
 	preview(0, "select_route")
 	preview(link.ID, "unavailable")
 	p.Actions = nil

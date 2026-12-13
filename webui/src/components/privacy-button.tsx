@@ -1,7 +1,10 @@
+import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
+import type { Coverage } from '@/lib/use-privacy-coverage'
+import { ActionButton } from './row-actions'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpRight, Layers, ShieldCheck } from 'lucide-react'
-import { Choice, DetectionSwitches, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
+import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
+import { Choice, DetectionSwitches, ProtectionPreset, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
 import { scopedPolicies, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
@@ -10,9 +13,64 @@ import { Badge } from '@/components/ui/badge'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { Inspector } from './privacy-inspector'
 
+type SummaryProps = {
+  coverage?: Coverage | null
+  failed: boolean
+  version?: number
+  refresh: () => void
+}
+
+function CoverageDetails({ coverage: c }: { coverage: Coverage }) {
+  const { t } = useTranslation('privacy')
+  return (
+    <>
+      <span>{t('routeCoverage', { ...c })}</span>
+      {c.conditional > 0 && <span>{t('keyDependent', { n: c.conditional })}</span>}
+      {(c.direct || c.shared) && <span>{[c.direct && t('dedicated'), c.shared && t('relatedTitle')].filter(Boolean).join(' · ')}</span>}
+    </>
+  )
+}
+
+function CoverageTrigger({ summary, label }: { summary: SummaryProps; label: string }) {
+  const { t } = useTranslation('privacy')
+  const { coverage: c, failed, version } = summary
+  const state = failed ? 'unknownCoverage' : c === undefined ? 'loadingPrivacy'
+    : !c?.total ? 'noRoutes'
+    : c.enforce === c.total ? 'configured'
+    : c.enforce ? 'partialCoverage'
+    : c.conditional ? 'conditionalCoverage'
+    : c.observe && c.observe < c.total ? 'partialObservation'
+    : c.observe ? 'observeOnly' : 'unconfigured'
+  const Icon = state === 'configured' ? ShieldCheck : state === 'observeOnly' || state === 'partialObservation' ? Eye
+    : state === 'partialCoverage' || state === 'conditionalCoverage' ? ShieldAlert
+    : state === 'unconfigured' ? ShieldOff : CircleHelp
+  const caption = t(state)
+  return (
+    <Tooltip delayDuration={300}>
+      <TooltipTrigger asChild>
+        <SheetTrigger asChild>
+          <Button type="button" size="sm" variant="ghost" data-action="privacy"
+            onClick={event => event.stopPropagation()} aria-label={`${label} · ${caption}`}
+            className={Icon === ShieldCheck ? 'text-status-good-ink' :
+              Icon === ShieldAlert || Icon === Eye ? 'text-status-warning-ink' : 'text-muted-foreground'}>
+            <Icon /><span className="sm:hidden">{t('title')} ·</span><span>{caption}</span>
+          </Button>
+        </SheetTrigger>
+      </TooltipTrigger>
+      <TooltipContent className="grid gap-1">
+        <strong>{caption}{version !== undefined && ` · v${version}`}</strong>
+        {!!c?.total && <>
+          <CoverageDetails coverage={c} />
+          <span>{t('configurationOnly')}</span>
+        </>}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 type Target = Scope | { kind: 'trace'; name: string }
 
-export function PrivacyButton({ target, text = false }: { target: Target; text?: boolean }) {
+export function PrivacyButton({ target, summary, text = false }: { target: Target; summary?: SummaryProps; text?: boolean }) {
   const { t } = useTranslation('privacy')
   const [open, setOpen] = useState(false)
   const audit = target.kind === 'trace'
@@ -21,14 +79,17 @@ export function PrivacyButton({ target, text = false }: { target: Target; text?:
   // Keep policy snapshots out of list rows. Fetch only for the open sheet.
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetTrigger asChild>
-        <Button type="button" variant={audit ? 'ghost' : 'outline'} size={text ? 'sm' : 'icon'}
-          className={text ? 'h-7 text-xs' : 'size-8'} title={title} aria-label={`${title} · ${label}`}
-          onClick={e => e.stopPropagation()}>
-          <ShieldCheck className="size-4" />
-          {text && title}
-        </Button>
-      </SheetTrigger>
+      {summary ? <CoverageTrigger summary={summary} label={`${title} · ${label}`} /> : (
+        <SheetTrigger asChild>
+          {text ? (
+            <Button type="button" variant="ghost" size="sm" aria-label={`${title} · ${label}`}>
+              <ShieldCheck />{title}
+            </Button>
+          ) : (
+            <ActionButton action={audit ? 'audit' : 'privacy'} label={`${title} · ${label}`} hint={title} />
+          )}
+        </SheetTrigger>
+      )}
       {open && (
         <SheetContent onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
           <SheetHeader>
@@ -36,7 +97,7 @@ export function PrivacyButton({ target, text = false }: { target: Target; text?:
             <SheetDescription className="break-all pr-6">{label}</SheetDescription>
           </SheetHeader>
           <SheetBody key={label}>
-            {target.kind === 'trace' ? <Audit trace={target.name} /> : <Settings scope={target} close={() => setOpen(false)} />}
+            {target.kind === 'trace' ? <Audit trace={target.name} /> : <Settings scope={target} summary={summary} close={() => { summary?.refresh(); setOpen(false) }} />}
           </SheetBody>
         </SheetContent>
       )}
@@ -70,10 +131,19 @@ function usePrivacy<T>(endpoint: string) {
   return { data, fallback, retry }
 }
 
-function Settings({ scope, close }: { scope: Scope; close: () => void }) {
+function Settings({ scope, summary, close }: { scope: Scope; summary?: SummaryProps; close: () => void }) {
   const { data, fallback, retry } = usePrivacy<Snapshot>('policies')
   if (!data) return fallback
-  return <Editor snapshot={data} scope={scope} close={close} reload={retry} />
+  return (
+    <>
+      {summary?.version === data.version && !!summary?.coverage?.total && (
+        <div className="mb-4 grid gap-1 rounded-md bg-muted p-3 text-xs">
+          <CoverageDetails coverage={summary.coverage} />
+        </div>
+      )}
+      <Editor snapshot={data} scope={scope} close={close} reload={retry} />
+    </>
+  )
 }
 
 function Editor({ snapshot, scope, close, reload }: {
@@ -89,7 +159,7 @@ function Editor({ snapshot, scope, close, reload }: {
   const [conflict, setConflict] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
   const toggles = ['secrets', 'personal', 'infrastructure', 'no_restore'] as const
-  const dirty = policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
+  const dirty = policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
   const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
     policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
@@ -149,9 +219,10 @@ function Editor({ snapshot, scope, close, reload }: {
             {t('advancedSettings')}<ArrowUpRight className="size-3.5" />
           </a>
         )}
-        <ModeField mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
-        {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'offHint' : 'observeHint')}</p>}
-        <DetectionSwitches policy={policy} change={changes => setPatch({ ...patch, ...changes })} />
+        <ModeField inherit mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
+        {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'inheritHint' : 'scopedObserveHint')}</p>}
+        {policy.mode === 'enforce' && <ProtectionPreset policy={policy} change={changes => setPatch({ ...patch, ...changes })} />}
+        {policy.mode !== 'off' && <DetectionSwitches policy={policy} change={changes => setPatch({ ...patch, ...changes })} />}
       </fieldset>
       {related.length > 0 && (
         <PrivacySection icon={Layers} title={t('relatedTitle')} count={related.length}>
@@ -210,5 +281,24 @@ function Audit({ trace }: { trace: string }) {
         ))}
       </dl>
     </div>
+  )
+}
+
+// The resource is created first. Publishing a dedicated rule is a separate,
+// version-checked operation; cancelling it leaves existing policies in force.
+export function CreatedPrivacy({ scope, close }: { scope: Scope; close: () => void }) {
+  const { t } = useTranslation('privacy')
+  return (
+    <Sheet open onOpenChange={open => { if (!open) close() }}>
+      <SheetContent>
+        <SheetHeader>
+          <SheetTitle>{t('title')}</SheetTitle>
+          <SheetDescription className="break-all">#{scope.id} · {scope.name}</SheetDescription>
+        </SheetHeader>
+        <SheetBody>
+          <Settings scope={scope} close={() => { window.dispatchEvent(new Event('privacy-published')); close() }} />
+        </SheetBody>
+      </SheetContent>
+    </Sheet>
   )
 }

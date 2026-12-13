@@ -2,10 +2,10 @@ import { Link } from 'react-router-dom'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, RefreshCw, Route as RouteIcon,
+  ArrowUpRight, Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, RefreshCw, Route as RouteIcon,
   ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
 } from 'lucide-react'
-import { Choice, DetectionSwitches, Help, ModeField, PrivacyConfirm, PrivacySection } from '@/components/privacy-controls'
+import { Choice, DetectionSwitches, ProtectionPreset, Help, ModeField, PrivacyConfirm, PrivacySection } from '@/components/privacy-controls'
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
@@ -20,7 +20,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  actions, isConditional, routeLabel, type Action, type Config, type Endpoint, type FieldException,
+  actions, isConditional, isGlobal, nextPolicyName, routeLabel, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
@@ -206,6 +206,7 @@ function PolicyEditor({
             <p>{t('infrastructure')}: {t('infrastructureHint')}</p>
           </Help>
         </h3>
+        {p.mode === 'enforce' && <ProtectionPreset policy={p} change={change} />}
         <DetectionSwitches policy={p} change={change} logs />
         <div className="grid min-w-0 grid-cols-1 gap-2">
           <PrivacySection icon={ScanSearch} title={t('advancedDetection')}
@@ -509,6 +510,9 @@ export default function PrivacyPage() {
   const [health, setHealth] = useState<Health>()
   const [config, setConfig] = useState<Config>()
   const [index, setIndex] = useState(0)
+  const [globalIndex, setGlobalIndex] = useState(0)
+  const [view, setView] = useState<'baseline' | 'objects' | 'expert'>(() =>
+    new URLSearchParams(window.location.search).has('index') ? 'expert' : 'baseline')
   const [generation, setGeneration] = useState(0)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -560,6 +564,18 @@ export default function PrivacyPage() {
     )
   if (!snapshot || !config || !health) return <Loading />
   const p = config.policies[index]
+  const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
+  const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
+  const base: Policy = baseIndex === undefined ? {
+    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, secrets: true, personal: true,
+  } : config.policies[baseIndex]
+  const updateBase = (patch: Partial<Policy>) => {
+    const policies = config.policies.slice()
+    const i = baseIndex ?? policies.length
+    policies[i] = { ...base, ...patch }
+    setGlobalIndex(i)
+    setConfig({ ...config, policies })
+  }
   function selectDraft(c: Config) {
     setConfig(c)
     setIndex(0)
@@ -572,7 +588,7 @@ export default function PrivacyPage() {
       policies: [
         ...config!.policies,
         {
-          name: `policy-${config!.policies.length + 1}`,
+          name: nextPolicyName(config!, `policy-${config!.policies.length + 1}`),
           mode: 'off',
           bind: {},
           secrets: true,
@@ -614,44 +630,86 @@ export default function PrivacyPage() {
           className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
         >
           <section className="grid min-w-0 grid-cols-1 gap-4">
-            <div className="flex flex-wrap gap-2">
-              <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
-                options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
-                onChange={v => setIndex(Number(v))} />
-              <Button variant="outline" onClick={addPolicy}>
-                <Plus />
-                {t('add')}
-              </Button>
-              <Button
-                variant="ghost"
-                aria-label={t('remove')}
-                disabled={config.policies.length < 2}
-                onClick={() =>
-                  selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
-                }
-              >
-                <Trash2 />
-              </Button>
-            </div>
-            <PolicyEditor
-              key={`${generation}-${index}`}
-              routes={snapshot.routes}
-              destinations={snapshot.destinations}
-              domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
-              policy={p}
-              worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
-              change={(patch) =>
-                setConfig((c) => ({
-                  ...c!,
-                  policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
-                }))
-              }
-            />
-            <Advanced key={generation} config={config} apply={selectDraft} />
+            <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
+              <TabsList className="grid h-auto w-full grid-cols-3">
+                {(['baseline', 'objects', 'expert'] as const).map(k => (
+                  <TabsTrigger className="min-w-0 whitespace-normal text-xs sm:text-sm" key={k} value={k}>{t(k)}</TabsTrigger>
+                ))}
+              </TabsList>
+              <TabsContent value="baseline" className="mt-2">
+                <Card className="gap-4 py-5">
+                  <CardHeader className="px-4">
+                    <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" />{t('baseline')}</CardTitle>
+                    <p className={muted}>{t('baselineHint')}</p>
+                  </CardHeader>
+                  <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
+                    {globals.length > 1 && (
+                      <Choice label={t('settings')} value={String(baseIndex)}
+                        options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
+                        onChange={v => setGlobalIndex(Number(v))} />
+                    )}
+                    <ModeField disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
+                    {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
+                    {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
+                    {base.mode === 'enforce' && <ProtectionPreset policy={base} change={updateBase} />}
+                    {base.mode !== 'off' && <DetectionSwitches policy={base} change={updateBase} logs />}
+                    {baseIndex !== undefined && (
+                      <Button variant="outline" onClick={() => { setIndex(baseIndex); setView('expert') }}>
+                        <SlidersHorizontal />{t('advancedSettings')} · <span className="truncate">{base.name}</span>
+                      </Button>
+                    )}
+                  </CardContent>
+                </Card>
+              </TabsContent>
+              <TabsContent value="objects" className="mt-2 grid gap-2">
+                <p className={muted}>{t('objectsHint')}</p>
+                {([['keyName', '/auth-keys'], ['model', '/models'], ['bindProvider', '/providers'], ['bindLink', '/models']] as const).map(([key, url]) => (
+                  <Button key={key} asChild variant="outline" className="h-auto justify-between py-3">
+                    <Link to={url} target={config === snapshot.config ? undefined : "_blank"} rel="noopener noreferrer">{t(key)}{key === 'bindLink' && <span className={muted}>{t('chooseModel')}</span>}<ArrowUpRight /></Link>
+                  </Button>
+                ))}
+              </TabsContent>
+              <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
+                <div className="flex flex-wrap gap-2">
+                  <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
+                    options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
+                    onChange={v => setIndex(Number(v))} />
+                  <Button variant="outline" disabled={config.policies.length >= 64} onClick={addPolicy}>
+                    <Plus />
+                    {t('add')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    aria-label={t('remove')}
+                    disabled={config.policies.length < 2}
+                    onClick={() =>
+                      selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
+                    }
+                  >
+                    <Trash2 />
+                  </Button>
+                </div>
+                <PolicyEditor
+                  key={`${generation}-${index}`}
+                  routes={snapshot.routes}
+                  destinations={snapshot.destinations}
+                  domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
+                  policy={p}
+                  worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
+                  change={(patch) =>
+                    setConfig((c) => ({
+                      ...c!,
+                      policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
+                    }))
+                  }
+                />
+                <Advanced key={generation} config={config} apply={selectDraft} />
+              </TabsContent>
+            </Tabs>
           </section>
           <aside className="grid min-w-0 grid-cols-1 gap-4">
             <Inspector config={config} routes={snapshot.routes} />
-            <Card className="gap-4 py-5">
+            {view === 'expert' && <Card className="gap-4 py-5">
               <CardHeader className="px-4">
                 <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>
               </CardHeader>
@@ -720,7 +778,7 @@ export default function PrivacyPage() {
                   />
                 </label>
               </CardContent>
-            </Card>
+            </Card>}
           </aside>
         </TabsContent>
         <TabsContent value="events" className="min-w-0">

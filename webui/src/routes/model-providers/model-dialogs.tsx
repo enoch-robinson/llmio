@@ -1,3 +1,5 @@
+import { withPrivacyChoice } from "@/lib/privacy"
+import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { useEffect } from "react"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useForm } from "react-hook-form"
@@ -47,7 +49,7 @@ type ModelFormDialogProps = {
   editingModel: Model | null
   saving: boolean
   onClose: () => void
-  onSubmit: (values: ModelFormValues) => void
+  onSubmit: (values: ModelFormValues, configure: boolean) => void
 }
 
 /**
@@ -71,7 +73,7 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
-      <DialogContent>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{editingModel ? t("model_form.edit_title") : t("model_form.add_title")}</DialogTitle>
           <DialogDescription>
@@ -79,7 +81,7 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4">
             <FormField
               control={form.control}
               name="name"
@@ -222,6 +224,7 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
               )}
             />
 
+            {!editingModel && <PrivacyAfterCreate />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
                 {t("model_form.cancel")}

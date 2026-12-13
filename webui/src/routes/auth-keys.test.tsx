@@ -10,6 +10,7 @@ import { getAuthKeys, getModelOptions, type AuthKey, type Model } from "@/lib/ap
 // 清单要完整（含对话框与表单用到的写入端点）——漏一个会让它在运行时是
 // undefined，而不是"没被调用"。
 vi.mock("@/lib/api", () => ({
+  apiRequest: vi.fn().mockResolvedValue({ items: {}, version: 0 }),
   createAuthKey: vi.fn(),
   deleteAuthKey: vi.fn(),
   getAuthKeys: vi.fn(),

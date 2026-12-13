@@ -1,9 +1,10 @@
+import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { AlertTriangle, ChevronLeft, ChevronRight, Columns3, Eye, GitCompareArrows, MessageSquare, RefreshCw, Search, Trash2, X } from "lucide-react"
+import { AlertTriangle, ChevronLeft, ChevronRight, Columns3, GitCompareArrows, RefreshCw, Search, Trash2, X } from "lucide-react"
 
 import { LogDetailSheet } from "@/components/log-detail-sheet"
 import { MultiSelectFilter, type FilterOption } from "@/components/multi-select-filter"
@@ -573,31 +574,15 @@ export default function LogsPage() {
                       }
                       if (col.id === "actions") {
                         return (
-                          <TableCell key={col.id} onClick={(e) => e.stopPropagation()}>
-                            <div className="flex gap-1">
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-7"
-                                onClick={() => setDetailLog(log)}
-                                aria-label={t("detail.title", { id: log.ID })}
-                                title={t("table.detail")}
-                              >
-                                <Eye className="size-3.5" />
-                              </Button>
+                          <TableCell key={col.id}>
+                            <RowActions compact>
+                              <ActionButton action="detail" label={t("detail.title", { id: log.ID })}
+                                hint={t("table.detail")} onClick={() => setDetailLog(log)} />
+                              <ActionButton action="io" label={t("table.view_io")} disabled={!canViewChatIO(log)}
+                                hint={canViewChatIO(log) ? t("table.view_io") : t("table.io_unavailable")}
+                                onClick={() => navigate(`/logs/${log.ID}/chat-io`)} />
                               {log.TraceID && <PrivacyButton target={{ kind: 'trace', name: log.TraceID }} />}
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-7"
-                                onClick={() => navigate(`/logs/${log.ID}/chat-io`)}
-                                disabled={!canViewChatIO(log)}
-                                aria-label={t("table.view_io")}
-                                title={canViewChatIO(log) ? t("table.view_io") : t("table.io_unavailable")}
-                              >
-                                <MessageSquare className="size-3.5" />
-                              </Button>
-                            </div>
+                            </RowActions>
                           </TableCell>
                         )
                       }

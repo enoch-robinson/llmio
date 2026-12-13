@@ -1,3 +1,6 @@
+import { BatchPrivacy } from "@/components/privacy-setup"
+import { CreatedPrivacy } from "@/components/privacy-button"
+import type { Scope } from "@/lib/privacy"
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
@@ -46,6 +49,7 @@ const messageOf = (err: unknown) => (err instanceof Error ? err.message : String
  * 有它时是那个模型的关联列表。切换即改地址栏，因此刷新和分享都停在原地。
  */
 export default function ModelProvidersPage() {
+  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['models', 'common']);
   const [modelProviders, setModelProviders] = useState<ModelWithProvider[]>([]);
   const [models, setModels] = useState<Model[]>([]);
@@ -540,11 +544,17 @@ export default function ModelProvidersPage() {
 
   return (
     <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <h2 className="text-2xl font-bold tracking-tight">{t('title')}</h2>
           </div>
+          {selectedModelId ? (
+            <BatchPrivacy key={selectedModelId} kind="association_ids" options={() => new Map(modelProviders.map(r => [String(r.ID), '#' + r.ID + ' · ' + (providers.find(p => p.ID === r.ProviderID)?.Name ?? r.ProviderID) + ' · ' + r.ProviderModel]))} />
+          ) : (
+            <BatchPrivacy key="models" kind="models" options={() => new Map(models.map(m => [m.Name, m.Name]))} />
+          )}
           {selectedModelId && (
             <div className="flex items-center gap-2">
               <Button variant="outline" className="h-8 text-xs" onClick={handleBackToModelCards}>
@@ -724,14 +734,14 @@ export default function ModelProvidersPage() {
         editingModel={modelEditor.editingModel}
         saving={modelEditor.saving}
         onClose={modelEditor.close}
-        onSubmit={modelEditor.submit}
+        onSubmit={(values, configure) => modelEditor.submit(values, configure ? setCreatedPrivacy : undefined)}
       />
 
       <ModelProviderFormDialog
         open={open}
         onOpenChange={setOpen}
         form={form}
-        onSubmit={submit}
+        onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
         editingAssociation={editingAssociation}
         models={models}
         providers={providers}

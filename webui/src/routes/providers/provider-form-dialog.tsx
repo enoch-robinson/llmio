@@ -1,3 +1,5 @@
+import { withPrivacyChoice } from "@/lib/privacy"
+import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { useTranslation } from "react-i18next";
 import type { UseFormReturn } from "react-hook-form";
 import {
@@ -35,7 +37,7 @@ type ProviderFormDialogProps = {
   structuredConfigEnabled: boolean;
   configFields: ConfigFieldMap;
   onConfigFieldChange: (key: string, value: string) => void;
-  onSubmit: (values: ProviderFormValues) => Promise<void>;
+  onSubmit: (values: ProviderFormValues, configure: boolean) => Promise<void>;
 };
 
 export function ProviderFormDialog({
@@ -63,7 +65,7 @@ export function ProviderFormDialog({
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4 min-w-0">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4 min-w-0">
             <FormField
               control={form.control}
               name="name"
@@ -243,6 +245,7 @@ export function ProviderFormDialog({
               )}
             />
 
+            {!editingProvider && <PrivacyAfterCreate />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 {t('common:actions.cancel')}

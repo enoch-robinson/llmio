@@ -1,3 +1,4 @@
+import type { Scope } from "@/lib/privacy"
 import { useCallback, useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useFieldArray, useForm } from "react-hook-form";
@@ -590,7 +591,7 @@ export const useModelProviderForm = ({
     setOpen(true);
   };
 
-  const submit = async (values: ModelProviderFormValues) => {
+  const submit = async (values: ModelProviderFormValues, configure?: (scope: Scope) => void) => {
     if (peakTerms) {
       const issues = validateTermsForm(peakTerms);
       if (issues.length > 0) {
@@ -606,7 +607,8 @@ export const useModelProviderForm = ({
         toast.success("关联管理更新成功");
         setEditingAssociation(null);
       } else {
-        await createModelProvider(buildPayload(values, peakTerms));
+        const created = await createModelProvider(buildPayload(values, peakTerms));
+        configure?.({ kind: 'association_ids', id: created.ID, name: created.ProviderModel })
         toast.success("关联管理创建成功");
       }
 

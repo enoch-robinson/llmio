@@ -15,6 +15,7 @@ import {
 // 子组件（表单对话框、模型列表对话框、useProviderForm）也从这里取函数，
 // 清单必须完整——漏一个会让它在运行时是 undefined 而不是"没被调用"。
 vi.mock("@/lib/api", () => ({
+  apiRequest: vi.fn().mockResolvedValue({ items: {}, version: 0 }),
   createProvider: vi.fn(),
   deleteProvider: vi.fn(),
   getProviderModels: vi.fn(),

@@ -35,6 +35,7 @@ import type { PeakTerms } from "@/lib/peak"
 // 子组件（表单对话框、连通性测试、两个自定义 hook、峰谷条款编辑器）也从这里
 // 取函数，因此清单必须完整——漏一个会让它在运行时是 undefined 而不是"没被调用"。
 vi.mock("@/lib/api", () => ({
+  apiRequest: vi.fn().mockResolvedValue({ items: {}, version: 0 }),
   // 自动填写：策略是个常量（不是函数），mock 工厂整个换掉这个模块，不给的话
   // 导入处就是 undefined，而它在 useState 的初值里被读到，会当场炸。
   defaultModelAutofillPolicy: {

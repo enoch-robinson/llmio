@@ -1,5 +1,7 @@
+import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
-import { Copy, Link, ListCollapse, Pencil, Trash2 } from "lucide-react"
+import { Copy } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import Loading from "@/components/loading"
@@ -73,7 +75,21 @@ export function ModelList({
   onAddAssociation,
   onDelete,
 }: Props) {
-  const { t } = useTranslation(["models", "common"])
+  const { t } = useTranslation(["models", "common", "privacy"])
+
+  const coverage = usePrivacyCoverage('models', models)
+  const renderPrivacy = (model: Model) => (
+    <PrivacyButton summary={coverage(model.ID)} target={{ kind: 'models', id: model.ID, name: model.Name }} />
+  )
+
+  const renderActions = (model: Model) => (
+    <RowActions align="center">
+      <ActionButton action="edit" label={t("model_form.edit_title")} onClick={() => onEdit(model)} />
+      <ActionButton action="associate" label={t("actions.add_association")} onClick={() => onAddAssociation(model.ID)} />
+      <ActionButton action="list" label={t("model_table.associations")} onClick={() => onSelect(model.ID)} />
+      <ActionButton action="delete" label={t("actions.delete_model")} onClick={() => onDelete(model.ID)} />
+    </RowActions>
+  )
 
   return (
     <div className="flex-1 min-h-0 border rounded-md bg-background shadow-sm">
@@ -110,6 +126,7 @@ export function ModelList({
                     <TableHead className="text-center">{t("model_table.max_retry")}</TableHead>
                     <TableHead className="text-center">{t("model_table.timeout")}</TableHead>
                     <TableHead className="text-center">{t("model_table.strategy")}</TableHead>
+                    <TableHead>{t('privacy:title')}</TableHead>
                     <TableHead className="text-center">{t("model_table.actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -165,61 +182,9 @@ export function ModelList({
                       <TableCell className="text-center">{model.MaxRetry}</TableCell>
                       <TableCell className="text-center">{model.TimeOut}</TableCell>
                       <TableCell className="text-sm text-muted-foreground text-center">{renderStrategy(model.Strategy)}</TableCell>
+                      <TableCell>{renderPrivacy(model)}</TableCell>
                       <TableCell>
-                        <div className="flex gap-2 justify-center">
-                          <PrivacyButton target={{ kind: 'models', id: model.ID, name: model.Name }} />
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            className="h-8 w-8"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onEdit(model);
-                            }}
-                            title={t("model_form.edit_title")}
-                            aria-label={t("model_form.edit_title")}
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            className="h-8 w-8"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onAddAssociation(model.ID);
-                            }}
-                            title={t("actions.add_association")}
-                            aria-label={t("actions.add_association")}
-                          >
-                            <Link className="h-4 w-4" />
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            className="h-8 w-8"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onSelect(model.ID);
-                            }}
-                            title={t("common:actions.search")}
-                            aria-label={t("common:actions.search")}
-                          >
-                            <ListCollapse className="h-4 w-4" />
-                          </Button>
-                          <Button
-                            variant="destructive"
-                            size="icon"
-                            className="h-8 w-8"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onDelete(model.ID);
-                            }}
-                            aria-label={t("actions.delete_model")}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </div>
+                        {renderActions(model)}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -266,49 +231,9 @@ export function ModelList({
                     </div>
                     <p className="text-[11px] text-muted-foreground">{t("model_table.model_id", { id: model.ID })}</p>
                   </div>
-                  <div className="flex gap-1.5">
-                    <PrivacyButton target={{ kind: 'models', id: model.ID, name: model.Name }} />
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => onEdit(model)}
-                      title={t("model_form.edit_title")}
-                      aria-label={t("model_form.edit_title")}
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => onAddAssociation(model.ID)}
-                      title={t("actions.add_association")}
-                      aria-label={t("actions.add_association")}
-                    >
-                      <Link className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => onSelect(model.ID)}
-                      title={t("common:actions.search")}
-                      aria-label={t("common:actions.search")}
-                    >
-                      <ListCollapse className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => onDelete(model.ID)}
-                      aria-label={t("actions.delete_model")}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
+                  {renderActions(model)}
                 </div>
+                {renderPrivacy(model)}
                 <div className="text-xs space-y-1">
                   <p className="text-[11px] text-muted-foreground uppercase tracking-wide">{t("mobile.remark")}</p>
                   <p className="break-words">{model.Remark || "-"}</p>

@@ -1,3 +1,8 @@
+import { BatchPrivacy } from "@/components/privacy-setup"
+import { CreatedPrivacy } from "@/components/privacy-button"
+import type { Scope } from "@/lib/privacy"
+import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -35,14 +40,15 @@ import {
 import type { Provider, ProviderTemplate, ProviderModel } from "@/lib/api";
 import { copyToClipboard } from "@/lib/utils";
 import { toast } from "sonner";
-import { ExternalLink, Pencil, Trash2, Boxes } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { ProviderFormDialog } from "@/routes/providers/provider-form-dialog";
 import { ProviderModelsDialog } from "@/routes/providers/provider-models-dialog";
 import { useProviderForm } from "@/routes/providers/use-provider-form";
 import { getConfigBaseUrl } from "@/routes/providers/provider-form-utils";
 
 export default function ProvidersPage() {
-  const { t } = useTranslation(['providers', 'common']);
+  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
+  const { t } = useTranslation(['providers', 'common', 'privacy']);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerTemplates, setProviderTemplates] = useState<ProviderTemplate[]>([]);
   const [loading, setLoading] = useState(true);
@@ -173,11 +179,43 @@ export default function ProvidersPage() {
 
   const hasFilter = nameFilter.trim() !== "" || typeFilter !== "all";
 
+  const coverage = usePrivacyCoverage('provider_ids', providers)
+  const renderPrivacy = (provider: Provider) => (
+    <PrivacyButton summary={coverage(provider.ID)} target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
+  )
+
+  const renderActions = (provider: Provider) => (
+    <RowActions>
+      <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => openEditDialog(provider)} />
+      <ActionButton action="models" label={t('models_dialog.title', { name: provider.Name })}
+        onClick={() => openModelsDialog(provider.ID)} />
+      <AlertDialog>
+        <AlertDialogTrigger asChild>
+          <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => openDeleteDialog(provider.ID)} />
+        </AlertDialogTrigger>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t('delete_dialog.description')}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
+            <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </RowActions>
+  );
+
   return (
     <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="mr-auto text-xl font-semibold tracking-tight">{t('title')}</h2>
+          <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
         </div>
       </div>
       <div className="flex flex-col gap-2 flex-shrink-0">
@@ -250,6 +288,7 @@ export default function ProvidersPage() {
                       <TableHead>{t('table.type')}</TableHead>
                       <TableHead>{t('table.config')}</TableHead>
                       <TableHead>{t('table.console')}</TableHead>
+                      <TableHead>{t('privacy:title')}</TableHead>
                       <TableHead>{t('table.actions')}</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -278,35 +317,9 @@ export default function ProvidersPage() {
                             </Button>
                           )}
                         </TableCell>
+                        <TableCell>{renderPrivacy(provider)}</TableCell>
                         <TableCell>
-                          <div className="flex flex-wrap gap-2">
-                            <PrivacyButton target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
-                            <Button variant="outline" size="icon" onClick={() => openEditDialog(provider)}>
-                              <Pencil className="h-4 w-4" />
-                            </Button>
-                            <Button variant="secondary" size="icon" onClick={() => openModelsDialog(provider.ID)}>
-                              <Boxes className="h-4 w-4" />
-                            </Button>
-                            <AlertDialog>
-                              <AlertDialogTrigger asChild>
-                                <Button variant="destructive" size="icon" onClick={() => openDeleteDialog(provider.ID)}>
-                                  <Trash2 className="h-4 w-4" />
-                                </Button>
-                              </AlertDialogTrigger>
-                              <AlertDialogContent>
-                                <AlertDialogHeader>
-                                  <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
-                                  <AlertDialogDescription>
-                                    {t('delete_dialog.description')}
-                                  </AlertDialogDescription>
-                                </AlertDialogHeader>
-                                <AlertDialogFooter>
-                                  <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
-                                  <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
-                                </AlertDialogFooter>
-                              </AlertDialogContent>
-                            </AlertDialog>
-                          </div>
+                          {renderActions(provider)}
                         </TableCell>
                       </TableRow>
                     ))}
@@ -341,35 +354,9 @@ export default function ProvidersPage() {
                         <p className="text-[11px] text-muted-foreground">{t('filters.type')}: {provider.Type || t('common:unknown')}</p>
                       </div>
                     </div>
-                    <div className="flex flex-wrap justify-end gap-1.5">
-                      <PrivacyButton target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
-                      <Button variant="outline" size="icon" className="h-7 w-7" onClick={() => openEditDialog(provider)}>
-                        <Pencil className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button variant="secondary" size="icon" className="h-7 w-7" onClick={() => openModelsDialog(provider.ID)}>
-                        <Boxes className="h-3.5 w-3.5" />
-                      </Button>
-                      <AlertDialog>
-                        <AlertDialogTrigger asChild>
-                          <Button variant="destructive" size="icon" className="h-7 w-7" onClick={() => openDeleteDialog(provider.ID)}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </AlertDialogTrigger>
-                        <AlertDialogContent>
-                          <AlertDialogHeader>
-                            <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
-                            <AlertDialogDescription>
-                              {t('delete_dialog.description')}
-                            </AlertDialogDescription>
-                          </AlertDialogHeader>
-                          <AlertDialogFooter>
-                            <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
-                            <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
-                          </AlertDialogFooter>
-                        </AlertDialogContent>
-                      </AlertDialog>
-                    </div>
+                    {renderActions(provider)}
                   </div>
+                  {renderPrivacy(provider)}
                 </div>
               ))}
             </div>
@@ -387,7 +374,7 @@ export default function ProvidersPage() {
         structuredConfigEnabled={structuredConfigEnabled}
         configFields={configFields}
         onConfigFieldChange={handleConfigFieldChange}
-        onSubmit={submit}
+        onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
       />
 
       <ProviderModelsDialog

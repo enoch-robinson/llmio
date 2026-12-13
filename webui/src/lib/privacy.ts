@@ -51,9 +51,11 @@ export type Snapshot = {
 }
 export type Health = { ner: boolean; ocr: boolean; enabled: boolean; detector_socket: boolean; audit_lost: number }
 export type Preview = {
+  restore_allowed?: boolean
+  sanitized_log_allowed?: boolean
   policies?: string[]
   restricted?: boolean
-  action: Action['action'] | 'off' | 'observe' | 'pass' | 'unavailable' | 'select_route'
+  action: Action['action'] | 'off' | 'enforce' | 'observe' | 'pass' | 'unavailable' | 'select_route'
   masked?: string
   counts?: Record<string, number>
   eligible?: number[]
@@ -83,7 +85,7 @@ export type PrivacyEvent = {
 }
 
 export type Scope =
-  { kind: 'auth_key_ids' | 'provider_ids' | 'models'; id: number; name: string }
+  { kind: 'auth_key_ids' | 'provider_ids' | 'association_ids' | 'models'; id: number; name: string }
 
 export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
   const { kind, name, id } = scope
@@ -91,7 +93,7 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
   const direct: Policy[] = []
   const related: Policy[] = []
   const routes = snapshot.routes.filter(r =>
-    kind === 'models' ? r.model === name : kind === 'provider_ids' ? r.provider_id === id : true)
+    kind === 'models' ? r.model === name : kind === 'provider_ids' ? r.provider_id === id : kind === 'association_ids' ? r.id === id : true)
   for (const p of snapshot.config.policies) {
     const b = p.bind
     const values: (string | number)[] = b[kind] ?? []
@@ -101,7 +103,7 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
       continue
     }
     if (p.mode === 'off') continue
-    if (kind !== 'auth_key_ids' && (isConditional(p) || (kind === 'provider_ids' && b.models?.length))) {
+    if (kind !== 'auth_key_ids' && (isConditional(p) || (kind !== 'models' && b.models?.length))) {
       if (!routes.some(r =>
         (!b.models?.length || b.models.includes(r.model)) &&
         (!b.provider_ids?.length || b.provider_ids.includes(r.provider_id)) &&
@@ -110,10 +112,54 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
     related.push(p)
   }
   const prefix = `${kind.replace(/s$/, '')}-${id}`
-  let next = prefix
-  for (let i = 2; snapshot.config.policies.some(p => p.name === next); i++) next = `${prefix}-${i}`
+  const next = nextPolicyName(snapshot.config, prefix)
   const draft: Policy = {
     name: next, mode: 'off', bind: { [kind]: [value] }, secrets: true, personal: true,
   }
   return { direct, related, draft, routes }
+}
+
+export const isGlobal = (policy: Policy) => !Object.values(policy.bind).some(values => values?.length)
+
+export const presets = {
+  basic: { secrets: true, personal: false, infrastructure: false, no_restore: false },
+  standard: { secrets: true, personal: true, infrastructure: false, no_restore: false },
+  developer: { secrets: true, personal: false, infrastructure: true, no_restore: false },
+  strict: { secrets: true, personal: true, infrastructure: true, no_restore: true, retention: 'metadata' },
+} satisfies Record<string, Partial<Policy>>
+
+export function presetOf(policy: Policy) {
+  return Object.entries(presets).find(([, preset]) =>
+    preset.secrets === policy.secrets && preset.personal === policy.personal &&
+    preset.infrastructure === !!policy.infrastructure && preset.no_restore === !!policy.no_restore &&
+    (!preset.no_restore || policy.retention !== 'sanitized'))?.[0] ?? 'customPreset'
+}
+
+export function nextPolicyName(config: Config, prefix: string) {
+  const names = new Set(config.policies.map(p => p.name))
+  let name = prefix
+  for (let i = 2; names.has(name); i++) name = `${prefix}-${i}`
+  return name
+}
+
+// Batch edits always append one shared rule. An empty binding would be global.
+export function batchDraft(config: Config, kind: Scope['kind'], values: string[], preset: keyof typeof presets) {
+  const unique = [...new Set(values)]
+  if (!unique.length || unique.some(v => !v.trim()) || config.policies.length >= 64) return
+  if (kind !== 'models' && unique.some(v => !/^[1-9]\d*$/.test(v) || !Number.isSafeInteger(Number(v)))) return
+  const policy: Policy = {
+    name: nextPolicyName(config, `batch-${kind}`), mode: 'enforce',
+    bind: { [kind]: kind === 'models' ? unique : unique.map(Number) },
+    ...presets[preset],
+  }
+  return { ...config, policies: [...config.policies, policy] }
+}
+
+/** Read the optional Radix switch from the submitting form, outside the resource payload. */
+export function withPrivacyChoice<T>(submit: (values: T, configure: boolean) => void | Promise<void>) {
+  return (values: T, event?: { target: unknown }) => {
+    const form = event?.target
+    const toggle = form instanceof HTMLFormElement ? form.elements.namedItem('configurePrivacy') : null
+    return submit(values, toggle instanceof HTMLInputElement && toggle.checked)
+  }
 }

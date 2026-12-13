@@ -39,7 +39,7 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
     ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true }],
   })
   expect(await screen.findByRole('alert')).toBeVisible()
-  expect(screen.getByRole('combobox')).toBeDisabled()
+  expect(mode).toBeDisabled()
   expect(request).toHaveBeenCalledTimes(2)
 })
 

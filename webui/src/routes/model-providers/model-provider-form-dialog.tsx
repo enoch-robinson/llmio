@@ -1,3 +1,5 @@
+import { withPrivacyChoice } from "@/lib/privacy"
+import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { FieldArrayWithId, UseFormReturn } from "react-hook-form";
@@ -28,7 +30,7 @@ type ModelProviderFormDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   form: UseFormReturn<ModelProviderFormValues>;
-  onSubmit: (values: ModelProviderFormValues) => Promise<void>;
+  onSubmit: (values: ModelProviderFormValues, configure: boolean) => Promise<void>;
   editingAssociation: ModelWithProvider | null;
   models: Model[];
   providers: Provider[];
@@ -130,7 +132,7 @@ export function ModelProviderFormDialog({
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4 flex-1 min-h-0">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex flex-col gap-4 flex-1 min-h-0">
             <div className="space-y-4 overflow-y-auto pr-1 sm:pr-2 max-h-[60vh] flex-1 min-h-0">
               <div className="grid grid-cols-2 gap-3">
                 <FormField
@@ -560,6 +562,7 @@ export function ModelProviderFormDialog({
               />
             </div>
 
+            {!editingAssociation && <PrivacyAfterCreate />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 {t('association_form.cancel')}

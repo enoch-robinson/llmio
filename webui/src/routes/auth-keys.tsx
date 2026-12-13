@@ -1,3 +1,9 @@
+import { withPrivacyChoice } from "@/lib/privacy"
+import { BatchPrivacy, PrivacyAfterCreate } from "@/components/privacy-setup"
+import { CreatedPrivacy } from "@/components/privacy-button"
+import type { Scope } from "@/lib/privacy"
+import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -49,8 +55,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Trash2,
-  Pencil,
   ChevronLeft,
   ChevronRight,
   ChevronDownIcon,
@@ -143,7 +147,8 @@ function ExpiryValue({ item }: { item: AuthKey }) {
 
 
 export default function AuthKeysPage() {
-  const { t } = useTranslation(['auth-keys', 'common']);
+  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
+  const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
   const [authKeys, setAuthKeys] = useState<AuthKey[]>([]);
   const [models, setModels] = useState<Model[]>([]);
   const [loading, setLoading] = useState(true);
@@ -286,7 +291,7 @@ export default function AuthKeysPage() {
     }
   };
 
-  const onSubmit = async (values: AuthKeyFormValues) => {
+  const onSubmit = async (values: AuthKeyFormValues, configure: boolean) => {
     setSaving(true);
     try {
       const payload = {
@@ -301,7 +306,8 @@ export default function AuthKeysPage() {
       if (editingKey) {
         await updateAuthKey(editingKey.ID, payload);
       } else {
-        await createAuthKey(payload);
+        const created = await createAuthKey(payload);
+        if (configure) setCreatedPrivacy({ kind: 'auth_key_ids', id: created.ID, name: created.Name });
       }
       handleDialogOpenChange(false);
       fetchAuthKeys();
@@ -384,16 +390,32 @@ export default function AuthKeysPage() {
   const hasFilter =
     searchInput.trim() !== "" || statusFilter !== "all" || allowAllFilter !== "all";
 
+  const coverage = usePrivacyCoverage('auth_key_ids', authKeys)
+  const renderPrivacy = (item: AuthKey) => (
+    <PrivacyButton summary={coverage(item.ID)} target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
+  )
+
+  const renderActions = (item: AuthKey) => (
+    <RowActions>
+      <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => handleEdit(item)} />
+      <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => setPendingDelete(item)} />
+    </RowActions>
+  );
+
   return (
     <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-xl font-semibold tracking-tight">{t('title')}</h2>
         </div>
-        <Button onClick={handleCreate} className="shrink-0 gap-1.5">
-          <Plus className="size-4" aria-hidden="true" />
-          {t('form.create_title')}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <BatchPrivacy kind="auth_key_ids" options={() => new Map(authKeys.map(k => [String(k.ID), k.Name]))} />
+          <Button onClick={handleCreate} className="shrink-0 gap-1.5">
+            <Plus className="size-4" aria-hidden="true" />
+            {t('form.create_title')}
+          </Button>
+        </div>
       </div>
 
       <div className="flex flex-col gap-2">
@@ -474,6 +496,7 @@ export default function AuthKeysPage() {
                           <TableHead>{t('table.usage_count')}</TableHead>
                           <TableHead>{t('table.last_used')}</TableHead>
                           <TableHead>{t('table.status')}</TableHead>
+                          <TableHead>{t('privacy:title')}</TableHead>
                           <TableHead>{t('table.actions')}</TableHead>
                         </TableRow>
                     </TableHeader>
@@ -553,27 +576,9 @@ export default function AuthKeysPage() {
                                 />
                               </div>
                             </TableCell>
+                            <TableCell>{renderPrivacy(item)}</TableCell>
                             <TableCell>
-                              <div className="flex gap-2">
-                                <PrivacyButton target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
-                                <Button
-                                  variant="outline"
-                                  size="icon"
-                                  onClick={() => handleEdit(item)}
-                                  aria-label={t('common:actions.edit')}
-                                >
-                                  <Pencil />
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="icon"
-                                  className="text-destructive"
-                                  onClick={() => setPendingDelete(item)}
-                                  aria-label={t('common:actions.delete')}
-                                >
-                                  <Trash2 />
-                                </Button>
-                              </div>
+                              {renderActions(item)}
                             </TableCell>
                           </TableRow>
                         );
@@ -671,25 +676,7 @@ export default function AuthKeysPage() {
                         />
                       </div>
                     </div>
-                      <div className="flex flex-wrap justify-end gap-1.5">
-                        <PrivacyButton target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => handleEdit(item)}
-                        >
-                          {t('common:actions.edit')}
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => setPendingDelete(item)}
-                        >
-                          {t('common:actions.delete')}
-                        </Button>
-                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">{renderPrivacy(item)}{renderActions(item)}</div>
                     </div>
                   );
                 })}
@@ -761,7 +748,7 @@ export default function AuthKeysPage() {
             <DialogTitle>{editingKey ? t('form.edit_title') : t('form.create_title')}</DialogTitle>
           </DialogHeader>
           <Form {...form}>
-            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+            <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4">
               <FormField
                 control={form.control}
                 name="name"
@@ -933,6 +920,7 @@ export default function AuthKeysPage() {
                 }}
               />
 
+              {!editingKey && <PrivacyAfterCreate />}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => handleDialogOpenChange(false)}>
                   {t('form.cancel')}

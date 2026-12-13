@@ -1,3 +1,4 @@
+import type { Scope } from "@/lib/privacy"
 import { useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
@@ -154,7 +155,7 @@ export const useProviderForm = ({
     setOpen(true);
   };
 
-  const submit = async (values: ProviderFormValues) => {
+  const submit = async (values: ProviderFormValues, configure?: (scope: Scope) => void) => {
     try {
       if (editingProvider) {
         await updateProvider(editingProvider.ID, {
@@ -168,7 +169,7 @@ export const useProviderForm = ({
         toast.success(`提供商 ${values.name} 更新成功`);
         setEditingProvider(null);
       } else {
-        await createProvider({
+        const created = await createProvider({
           name: values.name,
           type: values.type,
           config: values.config,
@@ -176,6 +177,7 @@ export const useProviderForm = ({
           proxy: values.proxy || "",
           error_matcher: values.error_matcher || "",
         });
+        configure?.({ kind: 'provider_ids', id: created.ID, name: created.Name })
         toast.success(`提供商 ${values.name} 创建成功`);
       }
 

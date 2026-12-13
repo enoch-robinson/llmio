@@ -1,3 +1,4 @@
+import type { Scope } from "@/lib/privacy"
 import { useState } from "react"
 import { toast } from "sonner"
 import { z } from "zod"
@@ -76,7 +77,7 @@ export function useModelEditor({ onUpdated, onCreated }: Options) {
     setSaving(false)
   }
 
-  const submit = async (values: ModelFormValues) => {
+  const submit = async (values: ModelFormValues, configure?: (scope: Scope) => void) => {
     setSaving(true)
     try {
       if (editingModel) {
@@ -102,6 +103,7 @@ export function useModelEditor({ onUpdated, onCreated }: Options) {
           prefer_direct: values.prefer_direct,
         })
         onCreated(created)
+        configure?.({ kind: 'models', id: created.ID, name: created.Name })
         toast.success(`模型: ${created.Name} 创建成功`)
       }
       close()

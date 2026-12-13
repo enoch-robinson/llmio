@@ -26,6 +26,7 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 			return
 		}
 	})
+	r.GET("/coverage", privacyCoverage)
 	r.GET("/policies", privacyPolicies)
 	r.PUT("/policies/current", savePrivacy)
 	r.POST("/preview", previewPrivacy)
@@ -63,6 +64,47 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		common.Success(c, gin.H{"enabled": service.PrivacyEngine().Active(), "detector_socket": ner || ocr, "ner": ner, "ocr": ocr, "audit_lost": service.AuditLost()})
 	})
 }
+
+func privacyCoverage(c *gin.Context) {
+	scope := c.Query("scope")
+	if scope != "models" && scope != "provider_ids" && scope != "auth_key_ids" && scope != "association_ids" {
+		c.AbortWithStatus(400)
+		return
+	}
+	db := models.DB.WithContext(c.Request.Context())
+	engine := service.PrivacyEngine()
+	routes, err := service.PrivacyRoutes(db)
+	if err != nil || engine == nil {
+		c.AbortWithStatus(503)
+		return
+	}
+	result := map[uint]privacy.Coverage{}
+	if scope == "auth_key_ids" {
+		var keys []models.AuthKey
+		if db.Select("id", "allow_all", "models").Find(&keys).Error != nil {
+			c.AbortWithStatus(503)
+			return
+		}
+		result = service.KeyCoverage(engine, routes, keys)
+	} else {
+		for _, route := range routes {
+			if !route.Enabled {
+				continue
+			}
+			id := route.ModelID
+			if scope == "provider_ids" {
+				id = route.ProviderID
+			} else if scope == "association_ids" {
+				id = route.ID
+			}
+			summary := result[id]
+			engine.AddRoute(&summary, scope, 0, route.Model, route.ProviderID, route.ID)
+			result[id] = summary
+		}
+	}
+	common.Success(c, gin.H{"version": engine.Version, "items": result})
+}
+
 func privacyPolicies(c *gin.Context) {
 	db := models.DB.WithContext(c.Request.Context())
 	cfg, v, err := service.PublicPrivacy(db)
@@ -138,12 +180,13 @@ func previewPrivacy(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Config      privacy.Config `json:"config"`
-		Key         uint           `json:"key_id"`
-		Model       string         `json:"model"`
-		Sample      string         `json:"sample"`
-		Document    bool           `json:"document"`
-		Association uint           `json:"association_id"`
+		Config       privacy.Config `json:"config"`
+		Key          uint           `json:"key_id"`
+		Model        string         `json:"model"`
+		Sample       string         `json:"sample"`
+		Document     bool           `json:"document"`
+		SettingsOnly bool           `json:"settings_only"`
+		Association  uint           `json:"association_id"`
 	}
 	if !privacyPayload(c, &req) {
 		return
@@ -158,6 +201,42 @@ func previewPrivacy(c *gin.Context) {
 	p := e.MatchRequest(req.Key, req.Model)
 	if p == nil {
 		common.Success(c, gin.H{"action": "off"})
+		return
+	}
+	// Resolve the draft without scanning content. Do not infer authorization
+	// or content-dependent routing from these settings.
+	if req.SettingsOnly {
+		if req.Model == "" {
+			c.AbortWithStatus(400)
+			return
+		}
+		if req.Association != 0 {
+			routes, err := service.PrivacyRoutes(db)
+			if err != nil {
+				c.AbortWithStatus(503)
+				return
+			}
+			i := slices.IndexFunc(routes, func(r service.PrivacyRoute) bool {
+				return r.Enabled && r.ID == req.Association && r.Model == req.Model
+			})
+			if i < 0 {
+				c.AbortWithStatus(400)
+				return
+			}
+			p = p.ForRoute(routes[i].ProviderID, req.Association)
+		} else if p.HasRoutes() {
+			common.Success(c, gin.H{"action": "select_route"})
+			return
+		}
+		if !p.HasBaseline() {
+			common.Success(c, gin.H{"action": "off"})
+			return
+		}
+		mode := "observe"
+		if p.Enforce {
+			mode = "enforce"
+		}
+		common.Success(c, gin.H{"action": mode, "policies": p.Sources(), "restore_allowed": p.RestoreText, "sanitized_log_allowed": p.Store})
 		return
 	}
 	inspect := func(plan *privacy.Plan) (string, error) {
@@ -242,6 +321,8 @@ func previewPrivacy(c *gin.Context) {
 	}
 	result := gin.H{"policies": p.Sources(), "action": decision, "masked": out, "counts": p.Counts, "route_to": p.Route, "partial": p.Partial, "restricted": p.Restricted(), "eligible": eligible}
 	if err == nil {
+		result["restore_allowed"] = p.RestoreText
+		result["sanitized_log_allowed"] = p.Store
 		result["masked_credentials"] = p.MaskedCredentialCounts()
 	}
 	common.Success(c, result)

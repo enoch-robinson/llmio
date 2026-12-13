@@ -2,7 +2,7 @@ import { useId, type ReactNode } from 'react'
 import { ChevronDown, CircleHelp, Eye, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import type { Policy } from '@/lib/privacy'
+import { presetOf, presets, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { Switch } from './ui/switch'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -55,13 +55,14 @@ export function ModeLabel({ mode }: { mode: Policy['mode'] }) {
   )
 }
 
-function ModeChoice({ mode, change, disabled }: {
+function ModeChoice({ mode, change, disabled, inherit }: {
+  inherit?: boolean
   mode: Policy['mode']; change: (mode: Policy['mode']) => void; disabled?: boolean
 }) {
   const { t } = useTranslation('privacy')
   return (
     <Choice label={t('mode')} value={mode} disabled={disabled}
-      options={(['off', 'observe', 'enforce'] as const).map(k => [k, <ModeLabel mode={k} />])}
+      options={(['off', 'observe', 'enforce'] as const).map(k => [k, inherit && k === 'off' ? t('inherit') : <ModeLabel mode={k} />])}
       onChange={v => change(v as Policy['mode'])} />
   )
 }
@@ -117,7 +118,8 @@ export function Help({ label, children }: { label: string; children: ReactNode }
   )
 }
 
-export function ModeField({ mode, change, disabled }: {
+export function ModeField({ mode, change, disabled, inherit }: {
+  inherit?: boolean
   mode: Policy['mode']; change: (mode: Policy['mode']) => void; disabled?: boolean
 }) {
   const { t } = useTranslation('privacy')
@@ -127,7 +129,7 @@ export function ModeField({ mode, change, disabled }: {
         {t('mode')}
         {mode === 'enforce' && <Help label={t('modeHelp')}>{t('enforceHint')}</Help>}
       </span>
-      <ModeChoice mode={mode} change={change} disabled={disabled} />
+      <ModeChoice inherit={inherit} mode={mode} change={change} disabled={disabled} />
     </div>
   )
 }
@@ -156,4 +158,21 @@ export function DetectionSwitches({ policy, change, logs = false }: {
           : { [key]: key === 'no_restore' ? !on : on })} />
     </div>
   ))
+}
+
+export function ProtectionPreset({ policy, change }: {
+  policy: Policy
+  change: (patch: Partial<Policy>) => void
+}) {
+  const { t } = useTranslation('privacy')
+  const selected = presetOf(policy)
+  return (
+    <div className="grid min-w-0 gap-1.5">
+      <span className="text-sm font-medium">{t('preset')}</span>
+      <Choice label={t('preset')} value={selected}
+        options={[...Object.keys(presets) as (keyof typeof presets)[], ...(selected === 'customPreset' ? [selected] as const : [])].map(k => [k, t(k)])}
+        onChange={v => { if (v in presets) change(presets[v as keyof typeof presets]) }} />
+      {selected === 'strict' && <span className="text-xs text-muted-foreground">{t('strictHint')}</span>}
+    </div>
+  )
 }

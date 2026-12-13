@@ -17,16 +17,17 @@ const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
 
 export function Inspector({ config, routes, scope }: { config: Config; routes: Route[]; scope?: Scope }) {
-  const [selectedLink, setLink] = useState(0)
-  const hasBindings = config.policies.some((p) => p.mode !== 'off' && isConditional(p))
+  const pinned = scope?.kind === 'association_ids' ? routes.find(r => r.id === scope.id) : undefined
+  const [selectedLink, setLink] = useState(pinned?.id ?? 0)
+  const hasBindings = !!pinned || config.policies.some((p) => p.mode !== 'off' && isConditional(p))
   const link = hasBindings && routes.some((r) => r.enabled && r.id === selectedLink) ? selectedLink : 0
   const { t } = useTranslation('privacy')
   const [documentMode, setDocumentMode] = useState(false)
   const [sample, setSample] = useState('')
-  const [model, setModel] = useState(scope?.kind === 'models' ? scope.name : '')
+  const [model, setModel] = useState(scope?.kind === 'models' ? scope.name : pinned?.model ?? '')
   const [key, setKey] = useState(scope?.kind === 'auth_key_ids' ? String(scope.id) : '')
   const [checked, setResult] = useState<
-    Preview & { draft: Config; documentMode: boolean; source: string; key: string; model: string; link: number }
+    Preview & { settingsOnly: boolean; draft: Config; documentMode: boolean; source: string; key: string; model: string; link: number }
   >()
   const result =
     checked?.draft === config &&
@@ -38,12 +39,13 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
       ? checked
       : undefined
   const [busy, setBusy] = useState(false)
-  async function preview() {
+  async function preview(settingsOnly = false) {
     setBusy(true)
     setResult(undefined)
     try {
       setResult({
         draft: config,
+        settingsOnly,
         documentMode,
         source: sample,
         link,
@@ -51,7 +53,7 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
         model,
         ...(await apiRequest<Preview>('/privacy/preview', {
           method: 'POST',
-          body: JSON.stringify({ config, key_id: Number(key), association_id: link, model, sample, document: documentMode }),
+          body: JSON.stringify({ config, key_id: Number(key), association_id: link, model, settings_only: settingsOnly, sample: settingsOnly ? undefined : sample, document: !settingsOnly && documentMode }),
         })),
       })
     } catch {
@@ -77,16 +79,16 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             options={scope?.kind === 'auth_key_ids' ? new Map([[String(scope.id), scope.name]]) : undefined}
             change={([value]) => { setKey(value ?? ''); setResult(undefined) }} />
           <PrivacyPicker label={t('model')} empty={t('unspecified')} source="models" single custom="name"
-            disabled={scope?.kind === 'models'} values={model ? [model] : []}
+            disabled={!!pinned || scope?.kind === 'models'} values={model ? [model] : []}
             change={([value]) => { setModel(value ?? ''); setLink(0); setResult(undefined) }} />
         </div>
         {hasBindings && (
           <label className={label}>
             {t('previewRoute')}
-            <Choice label={t('previewRoute')} value={String(link)}
+            <Choice disabled={!!pinned} label={t('previewRoute')} value={String(link)}
               options={[
                 ['0', t('select_route')],
-                ...routes.filter(r => r.enabled).map((r): [string, string] =>
+                ...routes.filter(r => r.enabled && (!model || r.model === model || scope?.kind === 'provider_ids')).map((r): [string, string] =>
                   [String(r.id), '#' + r.id + ' · ' + routeLabel(r, t('backup'))]),
               ]}
               onChange={value => {
@@ -98,6 +100,10 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             />
           </label>
         )}
+        <Button variant="outline" disabled={!model || busy || (scope?.kind === 'association_ids' && !link)}
+          onClick={() => preview(true)}>
+          <Layers />{t('viewSettings')}
+        </Button>
         <ToggleGroup type="single" variant="outline" size="sm" aria-label={t('documentMode')}
           value={documentMode ? 'json' : 'text'} onValueChange={value => {
             if (value) { setDocumentMode(value === 'json'); setResult(undefined) }
@@ -118,7 +124,8 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             setResult(undefined)
           }}
         />
-        <Button variant="outline" disabled={!sample.trim() || busy} onClick={preview}>
+        {scope?.kind === 'association_ids' && !link && <p className={muted}>{t('noRoutes')}</p>}
+        <Button variant="outline" disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
           <ScanSearch />{t('try')}
         </Button>
         {result && (
@@ -126,7 +133,14 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             <strong>
               {t(result.action)} {result.route_to} {result.partial && t('partial')}
             </strong>
+            {result.settingsOnly && <p className={muted}>{t("staticHint")}</p>}
             {result.restricted && <Badge variant="outline">{t('trusted_only')}</Badge>}
+            {result.restore_allowed !== undefined && (
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="outline">{t(result.restore_allowed ? 'restoreAllowed' : 'restoreDenied')}</Badge>
+                <Badge variant="outline">{t(result.sanitized_log_allowed ? 'logAllowed' : 'metadataOnly')}</Badge>
+              </div>
+            )}
             {result.masked && (
               <pre className="whitespace-pre-wrap break-all rounded-md bg-muted p-3">{result.masked}</pre>
             )}
@@ -137,6 +151,22 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
                   <Badge variant="secondary" key={k}>{k} × {v}</Badge>
                 ))}
               </div>
+            )}
+            {!!result.policies?.length && (
+              <PrivacySection icon={ScanSearch} title={t('effective')} defaultOpen>
+                {(['secrets', 'personal', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
+                  const sources = config.policies.filter(p => result.policies?.includes(p.name) &&
+                    (field === 'store' ? p.retention !== 'sanitized' : p[field]))
+                  if (!sources.length) return null
+                  return (
+                    <div key={field} className="grid gap-1">
+                      <span className="font-medium">{t(field === 'store' ? 'metadataOnly' : field === 'no_restore' ? 'restoreDenied' : field)}</span>
+                      {sources.map(p => <span key={p.name} className={muted}>{p.name} · {t(p.mode)}</span>)}
+                    </div>
+                  )
+                })}
+                <span className={muted}>{t('sourceHint')}</span>
+              </PrivacySection>
             )}
             {!!result.policies?.length && (
               <PrivacySection icon={Layers} title={t('subject')} count={result.policies.length}>

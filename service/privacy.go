@@ -198,6 +198,7 @@ func MergePrivate(c *privacy.Config, old privacy.Config) error {
 // PrivacyRoute is the small, non-secret projection used by the policy editor.
 // Never return the provider config, customer headers or extra_body.
 type PrivacyRoute struct {
+	ModelID    uint   `json:"-"`
 	ID         uint   `json:"id"`
 	ProviderID uint   `json:"provider_id"`
 	Provider   string `json:"provider"`
@@ -209,11 +210,55 @@ type PrivacyRoute struct {
 func PrivacyRoutes(db *gorm.DB) ([]PrivacyRoute, error) {
 	rows := []PrivacyRoute{}
 	err := db.Model(&models.ModelWithProvider{}).
-		Select("model_with_providers.id, provider_id, providers.name AS provider, models.name AS model, backup, status AS enabled").
+		Select("model_with_providers.id, model_id, provider_id, providers.name AS provider, models.name AS model, backup, status AS enabled").
 		Joins("JOIN models ON models.id = model_with_providers.model_id AND models.deleted_at IS NULL").
 		Joins("JOIN providers ON providers.id = model_with_providers.provider_id AND providers.deleted_at IS NULL").
 		Order("model_with_providers.id").Scan(&rows).Error
 	return rows, err
+}
+
+// Keys without dedicated bindings share one evaluation per route. Restricting
+// them to an allowlist only requires summing the corresponding model totals.
+func KeyCoverage(engine *privacy.Engine, routes []PrivacyRoute, keys []models.AuthKey) map[uint]privacy.Coverage {
+	bound := engine.BoundKeys()
+	var all privacy.Coverage
+	perModel := make(map[string]privacy.Coverage)
+	for _, r := range routes {
+		if !r.Enabled {
+			continue
+		}
+		var one privacy.Coverage
+		engine.AddRoute(&one, "auth_key_ids", 0, r.Model, r.ProviderID, r.ID)
+		all.Merge(one)
+		summary := perModel[r.Model]
+		summary.Merge(one)
+		perModel[r.Model] = summary
+	}
+	out := make(map[uint]privacy.Coverage, len(keys))
+	for _, k := range keys {
+		allowAll := k.AllowAll != nil && *k.AllowAll
+		var summary privacy.Coverage
+		switch {
+		case bound[k.ID]:
+			for _, r := range routes {
+				if r.Enabled && (allowAll || slices.Contains(k.Models, r.Model)) {
+					engine.AddRoute(&summary, "auth_key_ids", k.ID, r.Model, r.ProviderID, r.ID)
+				}
+			}
+		case allowAll:
+			summary = all
+		default:
+			seen := make(map[string]bool)
+			for _, name := range k.Models {
+				if !seen[name] {
+					summary.Merge(perModel[name])
+					seen[name] = true
+				}
+			}
+		}
+		out[k.ID] = summary
+	}
+	return out
 }
 
 // Validate on write, not on the forwarding path. A typo in a binding would
