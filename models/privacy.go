@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Policy revisions are immutable. No policy material goes through Config.
 type PrivacyRevision struct {
@@ -14,23 +17,28 @@ type PrivacyRevision struct {
 
 // PrivacyEvent is a projection, never a request, a header or an error string.
 type PrivacyEvent struct {
-	Trace         string    `gorm:"primaryKey" json:"trace"`
-	CreatedAt     time.Time `gorm:"index" json:"created_at"`
-	Version       uint      `json:"version"`
-	KeyID         uint      `json:"key_id"`
-	ProviderID    uint      `json:"provider_id,omitempty"`
-	AssociationID uint      `json:"association_id,omitempty"`
-	Model         string    `json:"model"`
-	Protocol      string    `json:"protocol"`
-	Domain        string    `json:"domain"`
-	Enforced      bool      `json:"enforced"`
-	Counts        string    `json:"counts"`
-	Masked        int       `json:"masked"`
-	Warned        int       `json:"warned"`
-	Restored      int       `json:"restored"`
-	Missing       int       `json:"missing"`
-	Attempts      int       `json:"attempts"`
-	Partial       bool      `json:"partial"`
-	Outcome       string    `json:"outcome"`
-	InspectUS     int64     `json:"inspect_us"`
+	OriginalCipher []byte          `json:"-"`
+	OriginalUntil  *time.Time      `gorm:"index" json:"original_until,omitempty"`
+	OriginalCount  int             `json:"original_count,omitempty"`
+	Details        json.RawMessage `gorm:"type:blob" json:"details,omitempty"`
+	DetailsUntil   *time.Time      `gorm:"index" json:"details_until,omitempty"`
+	Trace          string          `gorm:"primaryKey" json:"trace"`
+	CreatedAt      time.Time       `gorm:"index" json:"created_at"`
+	Version        uint            `json:"version"`
+	KeyID          uint            `json:"key_id"`
+	ProviderID     uint            `json:"provider_id,omitempty"`
+	AssociationID  uint            `json:"association_id,omitempty"`
+	Model          string          `json:"model"`
+	Protocol       string          `json:"protocol"`
+	Domain         string          `json:"domain"`
+	Enforced       bool            `json:"enforced"`
+	Counts         string          `json:"counts"`
+	Masked         int             `json:"masked"`
+	Warned         int             `json:"warned"`
+	Restored       int             `json:"restored"`
+	Missing        int             `json:"missing"`
+	Attempts       int             `json:"attempts"`
+	Partial        bool            `json:"partial"`
+	Outcome        string          `json:"outcome"`
+	InspectUS      int64           `json:"inspect_us"`
 }

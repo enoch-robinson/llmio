@@ -402,7 +402,9 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		}
 	}
 	if !s.indexed && key != "" {
+		s.auditRule = "credential_field"
 		s.credentialField(r, key)
+		s.auditRule = "credentials"
 	}
 	const localHints = flagDigit | flagUnicode | flagSecretPrefix
 	if flags&localHints == localHints {
@@ -413,6 +415,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	}
 	hasAPI := r.hinted(&apiHint)
 	if flags&flagSeparator != 0 && has(text, ":", "=") {
+		s.auditRule = "assignment"
 		if hasAPI {
 			if strings.Contains(text, "{") {
 				s.apply(r, "API_KEY", recordKey, nil)
@@ -438,6 +441,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 			s.applyAt(r, "PRIVATE_KEY", starts, wordsRule, nil)
 		}
 	}
+	s.auditRule = "credentials"
 	if flags&flagQuote != 0 && has(text, "\"", "'") {
 		s.apply(r, "SECRET", describedQuotedPassword, nil)
 		s.apply(r, "SECRET", spokenPassword, nil)
@@ -464,21 +468,26 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	}
 	cookieField := !s.indexed && (strings.EqualFold(key, "cookie") || strings.EqualFold(key, "set-cookie"))
 	if cookieField || flags&flagSeparator != 0 && (r.hinted(&cookieHint) || flags&flagUnicode != 0 && strings.Contains(text, "K")) {
+		s.auditRule = "cookie"
 		s.sessionCookies(r, cookieField)
 	}
 	if flags&flagUpper != 0 && strings.IndexByte(text, 'J') >= 0 && strings.Contains(text, "eyJ") {
+		s.auditRule = "jwt"
 		s.apply(r, "TOKEN", jwt, nil)
 		s.apply(r, "TOKEN", signedPair, signedPairCandidate)
 	}
 	if r.hinted(&bearerHint) {
+		s.auditRule = "bearer"
 		s.apply(r, "TOKEN", bearer, nil)
 		if flags&flagSeparator != 0 && len(text) >= 39 {
 			s.apply(r, "TOKEN", bearerField, hexField)
 		}
 	}
 	if flags&flagAPI != 0 && len(text) >= 11 && (has(text, "_", "-") || strings.Contains(text, "AKIA") || strings.Contains(text, "ASIA") || strings.Contains(text, "AIza") || strings.Contains(text, "SG.")) {
+		s.auditRule = "provider_key"
 		s.providerKeys(r)
 	}
+	s.auditRule = "credentials"
 	if len(text) >= 50 && flags&flagDigit != 0 && r.hinted(&credsHint) {
 		s.apply(r, "SECRET", rotatedCredential, hexField)
 	}

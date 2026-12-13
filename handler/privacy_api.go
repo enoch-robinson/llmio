@@ -16,6 +16,7 @@ import (
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/time/rate"
+	"gorm.io/gorm"
 )
 
 func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
@@ -51,6 +52,23 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		common.Success(c, req)
 	})
 	r.GET("/events", privacyEvents)
+	r.GET("/events/:trace/original/:index", func(c *gin.Context) {
+		index, err := strconv.Atoi(c.Param("index"))
+		if err != nil || index < 0 || index >= 100 {
+			c.AbortWithStatus(400)
+			return
+		}
+		item, err := service.PrivacyOriginal(models.DB.WithContext(c.Request.Context()), c.Param("trace"), index)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.AbortWithStatus(404)
+			return
+		}
+		if err != nil {
+			c.AbortWithStatus(503)
+			return
+		}
+		common.Success(c, item)
+	})
 	cache := &auditCache{gate: make(chan struct{}, 1)}
 	r.GET("/stats", cache.stats)
 	r.DELETE("/events", func(c *gin.Context) {

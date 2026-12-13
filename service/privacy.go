@@ -623,6 +623,12 @@ func AuditLost() uint64 { return auditLost.Load() }
 func RecordPrivacy(p *privacy.Plan, model, protocol, outcome string, duration time.Duration) {
 	counts, _ := json.Marshal(p.Counts)
 	ev := models.PrivacyEvent{Trace: p.Trace, CreatedAt: time.Now(), Version: p.Version, KeyID: p.Key, Model: model, Protocol: protocol, ProviderID: p.ProviderID, AssociationID: p.AssociationID, Domain: p.DomainUsed, Enforced: p.Enforce, Counts: string(counts), Masked: p.Masked, Warned: p.Warned, Restored: p.Restored, Missing: p.Missing, Attempts: p.Attempts, Partial: p.Partial, Outcome: outcome, InspectUS: duration.Microseconds()}
+	ev.Details, ev.DetailsUntil = p.AuditDetails(ev.CreatedAt)
+	if originals, ttl := p.TakeOriginals(); len(originals) > 0 {
+		if err := sealOriginals(&ev, originals, ttl); err != nil {
+			slog.Warn("privacy original encryption failed; only masked details saved")
+		}
+	}
 	if err := theLogWriter.enqueue(context.Background(), pendingLog{db: models.DB, event: &ev}); err != nil {
 		n := auditLost.Add(1)
 		if n == 1 || n%logDropLogEvery == 0 {
@@ -655,11 +661,37 @@ func DeletePrivacyEvents(ctx context.Context, db *gorm.DB, cutoff time.Time, inc
 	}
 }
 
+func expirePrivacyDetails(ctx context.Context, db *gorm.DB, now time.Time) error {
+	db = db.WithContext(sqlitex.Maintenance(ctx))
+	const batch = 256
+	for _, column := range []string{"original_until", "details_until"} {
+		clear := map[string]any{"original_cipher": nil, "original_until": nil, "original_count": 0}
+		if column == "details_until" {
+			clear["details"] = nil
+			clear["details_until"] = nil
+		}
+		for {
+			ids := db.Model(&models.PrivacyEvent{}).Select("rowid").Where(column+" <= ?", now).Order(column).Limit(batch)
+			result := db.Model(&models.PrivacyEvent{}).Where("rowid IN (?)", ids).Updates(clear)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected < batch {
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func ExpirePrivacy(ctx context.Context) {
 	for {
 		c, _, err := readPolicy(models.DB.WithContext(ctx), 0)
 		if err == nil {
 			err = DeletePrivacyEvents(ctx, models.DB, time.Now().AddDate(0, 0, -c.RetentionDays), false)
+		}
+		if err == nil {
+			err = expirePrivacyDetails(ctx, models.DB, time.Now())
 		}
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("privacy retention failed", "error", err)

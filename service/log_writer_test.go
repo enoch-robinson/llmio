@@ -349,3 +349,25 @@ func TestLogWriterReportsPersistenceFailures(t *testing.T) {
 		t.Fatal("missing write failure")
 	}
 }
+
+func TestExpirePrivacyDetails(t *testing.T) {
+	db := setupRecorderDB(t)
+	if err := db.AutoMigrate(&models.PrivacyEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	rows := []models.PrivacyEvent{
+		{Trace: "expired", Counts: `{"EMAIL":1}`, Details: []byte(`[{}]`), DetailsUntil: &now},
+		{Trace: "active", OriginalUntil: &now, OriginalCount: 1, OriginalCipher: []byte("encrypted"), Details: []byte(`[{}]`), DetailsUntil: new(now.Add(time.Hour))},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := expirePrivacyDetails(t.Context(), db, now); err != nil {
+		t.Fatal(err)
+	}
+	var got []models.PrivacyEvent
+	if err := db.Order("trace").Find(&got).Error; err != nil || len(got) != 2 || got[0].OriginalCount != 0 || got[0].OriginalCipher != nil || got[0].OriginalUntil != nil || got[0].Details == nil || got[1].Details != nil || got[1].DetailsUntil != nil || got[1].Counts != rows[0].Counts {
+		t.Fatal(err, got)
+	}
+}

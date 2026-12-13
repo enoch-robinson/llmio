@@ -1,0 +1,74 @@
+package service
+
+import (
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
+	"gorm.io/gorm"
+)
+
+// Separate the AEAD domain from policy revisions and bind the payload to its
+// trace and expiry. Moving the ciphertext or extending the TTL invalidates it.
+func originalAAD(ev *models.PrivacyEvent) []byte {
+	return []byte("audit-original:v1:" + ev.Trace + ":" + strconv.FormatInt(ev.OriginalUntil.UnixNano(), 10))
+}
+
+func sealOriginals(ev *models.PrivacyEvent, items []privacy.OriginalMatch, ttl time.Duration) error {
+	a, err := policyCipher(false)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	defer clear(data)
+	until := ev.CreatedAt.Add(ttl)
+	if ev.DetailsUntil.Before(until) {
+		until = *ev.DetailsUntil
+	}
+	ev.OriginalUntil = &until
+	ev.OriginalCipher = a.Seal(nil, nil, data, originalAAD(ev))
+	ev.OriginalCount = len(items)
+	return nil
+}
+
+// PrivacyOriginal reads a single entry for an explicit management request.
+func PrivacyOriginal(db *gorm.DB, trace string, index int) (privacy.OriginalMatch, error) {
+	var ev models.PrivacyEvent
+	var empty privacy.OriginalMatch
+	err := db.Select("trace", "original_cipher", "original_until", "details_until").Where("trace = ?", trace).Take(&ev).Error
+	if err != nil {
+		return empty, err
+	}
+	now := time.Now()
+	if ev.OriginalUntil == nil || ev.DetailsUntil == nil || !now.Before(*ev.OriginalUntil) || !now.Before(*ev.DetailsUntil) {
+		return empty, gorm.ErrRecordNotFound
+	}
+	a, err := policyCipher(false)
+	if err != nil {
+		return empty, err
+	}
+	if len(ev.OriginalCipher) < a.Overhead() {
+		return empty, errors.New("invalid audit ciphertext")
+	}
+	raw, err := a.Open(nil, nil, ev.OriginalCipher, originalAAD(&ev))
+	if err != nil {
+		return empty, err
+	}
+	defer clear(raw)
+	var items []json.RawMessage
+	if err = json.Unmarshal(raw, &items); err != nil {
+		return empty, err
+	}
+	if index < 0 || index >= len(items) {
+		return empty, gorm.ErrRecordNotFound
+	}
+	var item privacy.OriginalMatch
+	err = json.Unmarshal(items[index], &item)
+	return item, err
+}

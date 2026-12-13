@@ -52,3 +52,40 @@ it('never presents a different trace as the audit for the selected request', asy
   expect(request.mock.calls[0][0]).toBe('/privacy/events?trace=a%26b')
   expect(screen.queryByText('unrelated-model')).toBeNull()
 })
+
+it('expands grouped masked matches using only the trace audit', async () => {
+  const user = userEvent.setup()
+  request.mockReset().mockResolvedValueOnce([{
+    trace: 'audit-example', counts: '{"EMAIL":2}', details: [{
+      kind: 'EMAIL', rule: 'personal', action: 'observe', policy: 'team-policy', path: '/messages/2/content',
+      preview: '•••@•••', context: 'email=[EMAIL]', count: 2, value: 1, offset: 6,
+    }],
+  }])
+  render(<PrivacyButton target={{ kind: 'trace', name: 'audit-example' }} />)
+  await user.click(screen.getByRole('button'))
+  const category = await screen.findByText('EMAIL × 2')
+  expect(screen.queryByText('email=[EMAIL]')).toBeNull()
+  await user.click(category)
+  expect(screen.getByText('/messages/2/content')).toBeVisible()
+  expect(screen.getByText('email=[EMAIL]')).toBeVisible()
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/privacy/events?trace=audit-example'])
+})
+
+it('loads the requested original only on reveal and removes it on hide', async () => {
+  const user = userEvent.setup()
+  const hit = { rule: 'personal', action: 'observe', policy: 'team', path: '/input', count: 1, offset: 0 }
+  request.mockReset().mockResolvedValueOnce([{
+    trace: 'private', counts: '{"EMAIL":1,"SECRET":1}', original_count: 2,
+    original_until: new Date(Date.now() + 3600000).toISOString(),
+    details: [{ ...hit, kind: 'SECRET', value: 1 }, { ...hit, kind: 'EMAIL', value: 2 }],
+  }]).mockResolvedValueOnce({ before: 'Hello ', match: 'example@example.org', after: '!' })
+  render(<PrivacyButton target={{ kind: 'trace', name: 'private' }} />)
+  await user.click(screen.getByRole('button'))
+  await user.click(await screen.findByText('EMAIL × 1'))
+  expect(request).toHaveBeenCalledTimes(1)
+  await user.click(screen.getByRole('button', { name: /showOriginal|查看原文|Show original/ }))
+  expect((await screen.findByText('example@example.org')).tagName).toBe('MARK')
+  expect(request.mock.calls[1][0]).toBe('/privacy/events/private/original/1')
+  await user.click(screen.getByRole('button', { name: /hideOriginal|隐藏原文|Hide original/ }))
+  expect(screen.queryByText('example@example.org')).toBeNull()
+})

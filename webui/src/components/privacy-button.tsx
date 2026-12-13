@@ -1,3 +1,4 @@
+import { AuditHits } from './privacy-audit'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import type { Coverage } from '@/lib/use-privacy-coverage'
 import { ActionButton } from './row-actions'
@@ -261,18 +262,17 @@ function Audit({ trace }: { trace: string }) {
       <Button variant="outline" onClick={retry}>{t('reload')}</Button>
     </div>
   )
-  const counts = Object.entries(JSON.parse(row.counts || '{}') ?? {}).map(([k, v]) => `${k} × ${v}`).join(', ')
   const fields = [
     [t('result'), `${row.outcome} · v${row.version}`],
     [t('mode'), row.enforced ? t('enforce') : t('notEnforced')],
     [t('model'), row.model], [t('finalProvider'), row.provider_id], [t('finalLink'), row.association_id],
-    [t('attempts'), row.attempts], [t('hits'), counts || '—'], [t('masked'), row.masked],
+    [t('attempts'), row.attempts], [t('hits'), <AuditHits row={row} />], [t('masked'), row.masked],
     [t('restored'), row.restored], [t('missing'), row.missing], [t('elapsed'), `${row.inspect_us} µs`],
-  ]
+  ] as const
   return (
     <div className="space-y-3 text-sm">
       {row.partial && <p role="alert">{t('partial')}</p>}
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-3">
+      <dl className="grid grid-cols-[minmax(0,1fr)] gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-3">
         {fields.map(([key, value]) => (
           <div key={key} className="contents">
             <dt className="text-muted-foreground">{key}</dt>

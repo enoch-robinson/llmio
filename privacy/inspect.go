@@ -26,6 +26,7 @@ type secret struct {
 	exact       credentialSet
 }
 type Plan struct {
+	trail                     *auditTrail
 	conditional               []*compiled
 	RouteDuration             time.Duration
 	ProviderID, AssociationID uint
@@ -204,6 +205,9 @@ func (s *scanner) replace(text string) (string, error) {
 // Preserve offsets in the original string, even after skipping an existing
 // marker. Joined content uses these offsets for field scope and redistribution.
 func (s *scanner) scanText(text, key string) error {
+	s.auditField++
+	s.auditKey = key == "@key"
+	s.auditRule = "table"
 	// A table can span earlier replacements. Read its columns before
 	// splitting the text at markers for the ordinary scalar rules.
 	if !s.knownOnly && strings.Contains(text, "\n") && strings.ContainsAny(text, ",;\t") {
@@ -440,6 +444,14 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	}
 	if v.Type == gjson.JSON {
 		obj := v.IsObject()
+		if obj && s.tracking() && (key == "messages" || key == "contents" || key == "input") {
+			previous := s.auditRole
+			defer func() { s.auditRole = previous }()
+			switch role := v.Get("role").Str; role {
+			case "user", "assistant", "model", "system", "developer", "tool", "function":
+				s.auditRole = role
+			}
+		}
 		if obj {
 			switch v.Get("type").Str {
 			case "redacted_thinking", "refusal_encrypted":
@@ -502,7 +514,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 			if !obj && s.plan.scoped {
 				pathKey = k.String()
 			}
-			err = s.child(pathKey, x, name, sealed, nested, depth+1, edits)
+			err = s.child(pathKey, x, name, !obj, sealed, nested, depth+1, edits)
 			return err == nil
 		})
 		return err
@@ -609,7 +621,7 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 			j++
 		}
 		if j-i < 2 {
-			if err := s.child(strconv.Itoa(i), items[i], "", sealed, nested, depth+1, edits); err != nil {
+			if err := s.child(strconv.Itoa(i), items[i], "", true, sealed, nested, depth+1, edits); err != nil {
 				return true, err
 			}
 			i++
@@ -649,12 +661,17 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 					return false
 				}
 				if k.Str != "text" {
+					auditParent := s.auditPath
+					if s.tracking() {
+						s.auditPath = auditChild(auditParent, strconv.Itoa(n+i), true)
+					}
 					parent := s.path
 					if s.plan.scoped {
 						s.path = pointerChild(parent, strconv.Itoa(n+i))
 					}
-					err = s.child(k.Str, val, k.Str, sealed, nested, depth+2, edits)
+					err = s.child(k.Str, val, k.Str, false, sealed, nested, depth+2, edits)
 					s.path = parent
+					s.auditPath = auditParent
 					return err == nil
 				}
 				end := offset + len(val.Str)

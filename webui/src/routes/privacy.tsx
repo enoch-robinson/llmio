@@ -1,3 +1,5 @@
+import { AuditOptions } from '@/components/privacy-audit'
+import { PrivacyButton } from '@/components/privacy-button'
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
 import { Link } from 'react-router-dom'
@@ -521,6 +523,7 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
                 <TableCell>{r.key_id || '—'}</TableCell>
                 <TableCell>{r.domain || '—'}</TableCell>
                 <TableCell>
+                  <PrivacyButton target={{ kind: 'trace', name: r.trace }} />
                   {Object.entries(JSON.parse(r.counts || '{}') || {})
                     .map(([k, v]) => `${k} × ${v}`)
                     .join(', ') || '—'}
@@ -813,6 +816,7 @@ export default function PrivacyPage() {
             </section>
             <aside className="grid min-w-0 grid-cols-1 gap-4">
               <Inspector config={config} routes={snapshot.routes} />
+              <AuditOptions config={config} change={setConfig} />
               {view === 'expert' && <Card className="gap-4 py-5">
                 <CardHeader className="px-4">
                   <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>

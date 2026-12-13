@@ -5,6 +5,7 @@ import (
 	"hash"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -295,6 +296,10 @@ func has(s string, needles ...string) bool {
 }
 
 type scanner struct {
+	auditField                     int
+	auditRole                      string
+	auditPath, auditRule           string
+	auditKey                       bool
 	tagMAC                         hash.Hash
 	path                           string
 	scalarBytes, segmentStart      int
@@ -349,6 +354,9 @@ func (s *scanner) hit(policy *compiled, text, kind string, start, end int) {
 				p.Counts = map[string]int{}
 			}
 			p.Counts[kind]++
+			if s.tracking() {
+				s.auditMatch(policy, text, kind, start, end)
+			}
 		}
 		if policy.Mode == "enforce" {
 			if policy.RouteTo != "" {
@@ -478,6 +486,7 @@ func capturedSpan(pair []int) (int, int) {
 }
 
 func (s *scanner) rules(text, key string) error {
+	s.auditKey = key == "@key"
 	flags := s.flags
 	if !s.indexed {
 		// The full JSON walker has no byte index. Never exclude a rule
@@ -491,27 +500,34 @@ func (s *scanner) rules(text, key string) error {
 	for _, p := range s.plan.policies {
 		r := &ruleScan{policy: p, scalarIndex: &index}
 		if p.Secrets || s.projection {
+			s.auditRule = "credentials"
 			s.credentials(r, key)
 		}
 		if p.UnlabeledCredentials && s.err == nil {
+			s.auditRule = "log_key"
 			s.logKey(r, key)
 		}
 		if p.hexFields != nil && s.err == nil {
+			s.auditRule = "hex"
 			s.hexCredentials(r, key)
 		}
 		if r.scanUnlabeled() && s.err == nil {
+			s.auditRule = "unlabeled"
 			s.unlabeled(p, text, r.labeled)
 		}
 		if p.Personal || s.projection {
+			s.auditRule = "personal"
 			s.personal(r, key)
 		}
 		if p.Infrastructure {
+			s.auditRule = "infra"
 			s.apply(r, "INFRA", infra, nil)
 		}
 		if err := s.customRules(p, text); err != nil {
 			return err
 		}
 		if key != "@key" && (p.NER == "optional" || p.NER == "required") {
+			s.auditRule = "ner"
 			if err := s.entities(p, text); err != nil {
 				return err
 			}
@@ -525,7 +541,10 @@ func (s *scanner) customRules(p *compiled, text string) error {
 	if s.plan.work > 256<<20 {
 		return Limit
 	}
-	for _, r := range p.rules {
+	for i, r := range p.rules {
+		if s.tracking() {
+			s.auditRule = "custom:" + strconv.Itoa(i+1)
+		}
 		if s.err != nil {
 			return s.err
 		}

@@ -58,13 +58,18 @@ func pointerChild(parent, key string) string {
 	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
 }
 
-func (s *scanner) child(key string, v gjson.Result, name string, sealed bool, nested, depth int, edits *[]patch) error {
+func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
+	auditParent := s.auditPath
+	if s.tracking() {
+		s.auditPath = auditChild(auditParent, key, index)
+	}
 	parent := s.path
 	if s.plan.scoped && !s.projection {
 		s.path = pointerChild(parent, key)
 	}
 	err := s.walk(v, name, sealed, nested, depth, edits)
 	s.path = parent
+	s.auditPath = auditParent
 	return err
 }
 

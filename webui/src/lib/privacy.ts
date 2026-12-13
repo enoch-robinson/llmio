@@ -35,7 +35,15 @@ export type Policy = {
   route_to?: string
   retention?: string
 }
-export type Config = { policies: Policy[]; destinations: Endpoint[] | null; retention_days: number }
+export type AuditSettings = {
+  level?: 'counts' | 'details' | 'context' | 'original'
+  original_hours?: number
+  days?: number
+  limit?: number
+  context?: number
+  separate?: boolean
+}
+export type Config = { audit?: AuditSettings; policies: Policy[]; destinations: Endpoint[] | null; retention_days: number }
 export type Snapshot = {
   routes: Route[]
   config: Config
@@ -63,6 +71,22 @@ export type Preview = {
   route_to?: string
 }
 export type PrivacyEvent = {
+  original_until?: string
+  original_count?: number
+  details_until?: string
+  details?: {
+    kind: string
+    role?: string
+    rule: string
+    policy: string
+    action: Action['action'] | 'observe'
+    path: string
+    offset: number
+    value: number
+    preview: string
+    count: number
+    context?: string
+  }[]
   enforced: boolean
   warned: number
   missing: number

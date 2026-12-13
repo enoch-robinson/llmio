@@ -45,11 +45,28 @@ func privacyEvents(c *gin.Context) {
 	if trace := c.Query("before"); trace != "" {
 		db = db.Where("(created_at,rowid) < (SELECT created_at,rowid FROM privacy_events WHERE trace = ?)", trace)
 	}
+	if c.Query("trace") == "" {
+		db = db.Omit("details", "original_cipher", "original_count", "original_until")
+	} else {
+		db = db.Omit("original_cipher")
+	}
 	var rows []models.PrivacyEvent
 	if db.Order("created_at DESC, rowid DESC").Limit(100).Find(&rows).Error != nil {
 		c.AbortWithStatus(503)
 		return
 	}
+	now := time.Now()
+	for i := range rows {
+		if rows[i].DetailsUntil == nil || !now.Before(*rows[i].DetailsUntil) {
+			rows[i].Details = nil
+			rows[i].DetailsUntil = nil
+		}
+		if rows[i].DetailsUntil == nil || rows[i].OriginalUntil == nil || !now.Before(*rows[i].OriginalUntil) {
+			rows[i].OriginalUntil = nil
+			rows[i].OriginalCount = 0
+		}
+	}
+	c.Header("Cache-Control", "no-store")
 	common.Success(c, rows)
 }
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
@@ -387,4 +388,119 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	compare(now.Add(time.Hour))
+}
+
+func TestPrivacyDetailsWithoutIO(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(body, []byte(sampleAddress)) {
+			t.Error("observe changed input")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
+	}))
+	defer up.Close()
+	cfg := setupPrivacy(t, up.URL)
+	cfg.Policies[0].Mode = "observe"
+	cfg.Audit = privacy.AuditSettings{Level: "context"}
+	publish(t, cfg)
+	w := gatewayRequest(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), consts.ContextKeyAuthKeyIOLog, false))
+		ChatCompletionsHandler(c)
+	}, sampleChat)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	flushAsyncLogs(t)
+	var n int64
+	if err := models.DB.Model(&models.ChatIO{}).Count(&n).Error; err != nil || n != 0 {
+		t.Fatal(err, n)
+	}
+	var ev models.PrivacyEvent
+	if err := models.DB.First(&ev).Error; err != nil || bytes.Contains(ev.Details, []byte("alice")) || ev.Enforced {
+		t.Fatal(err, ev)
+	}
+	r := gin.New()
+	RegisterPrivacy(r.Group("/api"), true)
+	get := func(q string) gjson.Result {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/events"+q, nil))
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(w.Code)
+		}
+		return gjson.Get(w.Body.String(), "data.0")
+	}
+	q := "?trace=" + ev.Trace
+	if get("").Get("details").Exists() || get(q).Get("details.0.path").String() != "/messages/0/content" {
+		t.Fatal(get(q))
+	}
+	if err := models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row := get(q); row.Get("details").Exists() || !row.Get("counts").Exists() {
+		t.Fatal(row)
+	}
+}
+
+func TestPrivacyOriginal(t *testing.T) {
+	cfg := setupPrivacy(t, "http://localhost:1234")
+	cfg.Audit = privacy.AuditSettings{Level: "original", Context: 3, OriginalHours: 1}
+	publish(t, cfg)
+	p := service.PrivacyEngine().Match(42, "m-test")
+	p.Trace = "original-test"
+	raw := `{"messages":[{"role":"user","content":"这是邮箱 alice@example.org 请确认收到"},{"role":"user","content":"other@example.org"}]}`
+	out, err := p.Inspect(t.Context(), []byte(raw))
+	if err != nil || bytes.Contains(out, []byte("alice")) {
+		t.Fatal(err)
+	}
+	p.ReleaseInput()
+	service.RecordPrivacy(p, "m-test", "openai", "ok", time.Millisecond)
+	flushAsyncLogs(t)
+	var ev models.PrivacyEvent
+	if err = models.DB.First(&ev).Error; err != nil || ev.OriginalCount != 2 || len(ev.OriginalCipher) == 0 || bytes.Contains(ev.OriginalCipher, []byte("alice")) || bytes.Contains(ev.Details, []byte("alice")) {
+		t.Fatal("expected ciphertext and masked metadata", err)
+	}
+	if ev.OriginalUntil.Sub(ev.CreatedAt) != time.Hour {
+		t.Fatal(ev.OriginalUntil)
+	}
+	router := gin.New()
+	RegisterPrivacy(router.Group("/api", middleware.Auth("admin-test")), true)
+	get := func(path string, auth bool, code int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/privacy/events"+path, nil)
+		if auth {
+			req.Header.Set("Authorization", "Bearer admin-test")
+		}
+		router.ServeHTTP(w, req)
+		if w.Code != code || auth && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+		return w.Body.String()
+	}
+	path := "/original-test/original/"
+	for _, q := range []string{"", "?trace=original-test"} {
+		if strings.Contains(get(q, true, 200), "alice") {
+			t.Fatal("leaked original via event query")
+		}
+	}
+	get(path+"0", false, 401)
+	get(path+"2", true, 404)
+	response := get(path+"0", true, 200)
+	data := gjson.Get(response, "data")
+	if data.Get("before").Str != "邮箱 " || data.Get("match").Str != "alice@example.org" || data.Get("after").Str != " 请确" || strings.Contains(response, "other@example.org") {
+		t.Fatal("wrong snippet")
+	}
+	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(2*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	get(path+"0", true, 503)
+	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	get(path+"0", true, 404)
+	masked := get("?trace=original-test", true, 200)
+	if gjson.Get(masked, "data.0.original_count").Exists() || !gjson.Get(masked, "data.0.details.0").Exists() {
+		t.Fatal("expiry failed")
+	}
 }

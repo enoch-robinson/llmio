@@ -82,6 +82,7 @@ type Destination struct {
 	ProxyHash string `json:"proxy_hash,omitempty"`
 }
 type Config struct {
+	Audit         AuditSettings `json:"audit,omitzero"`
 	Policies      []Policy      `json:"policies"`
 	Destinations  []Destination `json:"destinations"`
 	RetentionDays int           `json:"retention_days"`
@@ -124,6 +125,7 @@ func (b *bindings[T]) add(values []T, bit uint64) {
 func (b *bindings[T]) mask(v T) uint64 { return b.any | b.byValue[v] }
 
 type Engine struct {
+	audit                  AuditSettings
 	keys, providers, links bindings[uint]
 	models                 bindings[string]
 	direct                 map[string]uint64
@@ -139,7 +141,10 @@ func Compile(c Config, version uint) (*Engine, error) {
 	if len(c.Policies) == 0 || len(c.Policies) > 64 || c.RetentionDays < 1 || c.RetentionDays > 365 {
 		return nil, errors.New("require 1–64 policies and retention of 1–365 days")
 	}
-	e := &Engine{Version: version, direct: map[string]uint64{}, destinations: map[uint]Destination{}}
+	if err := c.Audit.normalize(c.RetentionDays); err != nil {
+		return nil, err
+	}
+	e := &Engine{audit: c.Audit, Version: version, direct: map[string]uint64{}, destinations: map[uint]Destination{}}
 	for _, d := range c.Destinations {
 		u, err := url.Parse(d.BaseURL)
 		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") || !identifier.MatchString(d.Domain) || d.Protocol == "" || e.destinations[d.Provider].Domain != "" {
@@ -317,7 +322,7 @@ func (p *Plan) addPolicy(rule *compiled) {
 }
 
 func (e *Engine) newPlan(key uint) *Plan {
-	return &Plan{Engine: e, Key: key, Store: true, RestoreText: true, OCR: true}
+	return &Plan{Engine: e, scoped: e.audit.enabled(), Key: key, Store: true, RestoreText: true, OCR: true}
 }
 
 // Match resolves the request-wide policies, including for the independent
