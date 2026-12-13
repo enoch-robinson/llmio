@@ -1,5 +1,8 @@
 {
   "title": "模型管理",
+  "list_title": "模型列表",
+  "association_title": "模型關聯列表",
+  "visible_count": "顯示 {{total}} 筆",
   "loading_models": "載入模型列表",
   "loading_associations": "載入關聯資料",
   "no_models": "暫無可關聯模型",

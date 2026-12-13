@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -645,18 +646,18 @@ export default function Quickstart() {
   ];
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-4 p-1">
-      <div className="flex flex-col gap-2">
-        <h2 className="text-2xl font-bold tracking-tight">{t("title")}</h2>
+    <PageContainer>
+      <div className="flex shrink-0 flex-col gap-1">
+        <PageHeader title={t("title")} />
         <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto">
+      <PageContent>
         <div className="relative overflow-hidden rounded-xl sm:rounded-2xl lg:rounded-3xl border bg-card p-2 sm:p-4 md:p-6 shadow-lg">
           <div className="relative grid min-w-0 gap-3 sm:gap-5 lg:gap-6 lg:grid-cols-[minmax(260px,1fr)_minmax(360px,1.6fr)]">
             <div className="order-2 lg:order-1 flex min-w-0 flex-col gap-3 sm:gap-4 text-card-foreground">
               <div className="hidden lg:block">
-                <h3 className="text-lg md:text-xl font-semibold">{t("left.title")}</h3>
+                <h3 className="text-base font-semibold">{t("left.title")}</h3>
                 <p className="mt-2 text-sm text-muted-foreground leading-relaxed">{t("left.subtitle")}</p>
               </div>
 
@@ -681,7 +682,7 @@ export default function Quickstart() {
                       {t("controls.api_key")}
                     </Label>
                     <Select value={apiKeyChoice} onValueChange={setApiKeyChoice}>
-                      <SelectTrigger className="h-7 sm:h-8 w-[160px] sm:w-[190px] text-[10px] sm:text-[11px]">
+                      <SelectTrigger className="h-7 sm:h-8 w-[160px] sm:w-[190px] text-xs">
                         <SelectValue placeholder={t("controls.api_key_placeholder")} />
                       </SelectTrigger>
                       <SelectContent>
@@ -704,7 +705,7 @@ export default function Quickstart() {
                 </div>
               </div>
 
-              <div className="hidden lg:block mt-auto text-xs text-muted-foreground">
+              <div className="hidden lg:block text-xs text-muted-foreground">
                 {t("left.note")}
               </div>
             </div>
@@ -713,7 +714,7 @@ export default function Quickstart() {
               <div className="flex flex-col gap-2 sm:gap-4">
                 <div className="grid gap-2 sm:gap-4 grid-cols-2 sm:grid-cols-3">
                   <div className="flex flex-col gap-1.5 sm:gap-2">
-                    <Label className="text-[10px] sm:text-[11px] uppercase tracking-[0.2em] text-muted-foreground">
+                    <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                       {t("controls.api_format")}
                     </Label>
                     <Select value={apiFormat} onValueChange={(value) => {
@@ -734,7 +735,7 @@ export default function Quickstart() {
                   </div>
 
                   <div className="flex flex-col gap-1.5 sm:gap-2">
-                    <Label className="text-[10px] sm:text-[11px] uppercase tracking-[0.2em] text-muted-foreground">
+                    <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                       {t("controls.model")}
                     </Label>
                     <Select
@@ -758,7 +759,7 @@ export default function Quickstart() {
                   </div>
 
                   <div className="flex flex-col gap-1.5 sm:gap-2">
-                    <Label className="text-[10px] sm:text-[11px] uppercase tracking-[0.2em] text-muted-foreground">
+                    <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                       {t("controls.stream")}
                     </Label>
                     <div className="flex h-8 sm:h-9 items-center">
@@ -779,7 +780,7 @@ export default function Quickstart() {
                           key={option.value}
                           type="button"
                           onClick={() => setLanguage(option.value)}
-                          className={`rounded-full px-2.5 py-1 text-[10px] sm:text-[11px] font-semibold transition ${
+                          className={`rounded-full px-2.5 py-1 text-xs font-semibold transition ${
                             language === option.value
                               ? "bg-primary text-primary-foreground shadow-sm"
                               : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
@@ -817,7 +818,7 @@ export default function Quickstart() {
             </div>
           </div>
         </div>
-      </div>
-    </div>
+      </PageContent>
+    </PageContainer>
   );
 }

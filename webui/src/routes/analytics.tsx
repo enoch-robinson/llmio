@@ -1,3 +1,4 @@
+import { PageContainer, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { AlertTriangle, Loader2 } from "lucide-react"
@@ -378,7 +379,7 @@ export default function AnalyticsPage() {
     preset === "custom" ? t("analytics:range.custom") : t(`analytics:range.${preset}` as never)
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 p-1">
+    <PageContainer>
       <FilterRow
         preset={preset}
         onPreset={handlePreset}
@@ -461,7 +462,7 @@ export default function AnalyticsPage() {
 
       {/* 页面自己拥有滚动区：外壳不再滚（见 index.css 的说明），
           否则右边缘会出现两条并排的滚动条 */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <PageContent>
         {error ? (
           <ErrorState
             title={t("analytics:empty.error_title")}
@@ -526,8 +527,8 @@ export default function AnalyticsPage() {
             )}
           </div>
         )}
-      </div>
-    </div>
+      </PageContent>
+    </PageContainer>
   )
 }
 

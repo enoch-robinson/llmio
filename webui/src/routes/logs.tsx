@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback, useEffect, useMemo, useState } from "react"
@@ -292,10 +293,8 @@ export default function LogsPage() {
   const allOnPageSelected = logs.length > 0 && logs.filter(selectable).every((l) => selected.has(l.ID))
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 p-1">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto text-xl font-semibold tracking-tight">{t("title")}</h2>
-
+    <PageContainer>
+      <PageHeader title={t("title")}>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -323,7 +322,7 @@ export default function LogsPage() {
             className="h-8 w-44 pl-7 text-xs"
           />
         </div>
-      </div>
+      </PageHeader>
 
       {/* 筛选行在内容之上一整行，作用于其下的表格与分页。
           六个维度都是**多选**：看日志时的诉求多数是"这几个供应商/模型放在一起看"，
@@ -514,7 +513,7 @@ export default function LogsPage() {
       )}
 
       <div className="min-h-0 flex-1 rounded-md border border-border bg-background">
-        <div className="h-full overflow-auto">
+        <PageContent className="h-full overflow-auto">
           <Table className="min-w-[1400px]">
             <TableHeader className="sticky top-0 z-10 bg-muted">
               <TableRow className="hover:bg-muted">
@@ -651,7 +650,7 @@ export default function LogsPage() {
               )}
             </div>
           )}
-        </div>
+        </PageContent>
       </div>
 
       <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-2">
@@ -749,7 +748,7 @@ export default function LogsPage() {
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+    </PageContainer>
   )
 }
 

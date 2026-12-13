@@ -1,3 +1,4 @@
+import { Panel } from "@/components/panel"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
@@ -142,7 +143,12 @@ export function AssociationList({
   )
 
   return (
-    <div className="flex-1 min-h-0 border rounded-md bg-background shadow-sm">
+    <Panel
+      title={t("association_title")}
+      note={loading || error ? undefined : t("visible_count", { total: associations.length })}
+      className="min-h-0 flex-1"
+      bodyClassName="min-h-0 flex-1 p-0"
+    >
       <AlertDialog open={deleteId !== null} onOpenChange={open => !open && onCloseDelete()}>
         {deleteConfirm}
       </AlertDialog>
@@ -165,7 +171,7 @@ export function AssociationList({
         </div>
       ) : (
         <div className="h-full flex flex-col">
-          <div className="hidden sm:block flex-1 overflow-y-auto">
+          <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
             <div className="w-full">
               <Table className="min-w-[1200px]">
                 <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
@@ -355,6 +361,6 @@ export function AssociationList({
           </div>
         </div>
       )}
-    </div>
+    </Panel>
   )
 }

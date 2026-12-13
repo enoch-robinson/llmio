@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
 import { Link } from 'react-router-dom'
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
@@ -699,14 +700,8 @@ export default function PrivacyPage() {
     })
   }
   return (
-    <div className="mx-auto grid w-full max-w-6xl min-w-0 gap-5">
-      <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
-            {t('title')}{' '}
-            <Badge variant="secondary">v{snapshot.version}</Badge>
-          </h1>
-        </div>
+    <PageContainer>
+      <PageHeader title={<>{t('title')} <Badge variant="secondary">v{snapshot.version}</Badge></>}>
         <div className="flex items-center gap-2">
           <RefreshButton
             loading={reloading}
@@ -723,206 +718,208 @@ export default function PrivacyPage() {
             {t('publish')}
           </Button>
         </div>
-      </header>
-      <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false })) }} className="min-w-0">
-        <TabsList className="max-w-full [&_svg]:max-sm:hidden">
-          {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
-            <TabsTrigger key={k} value={k}>
-              {k === 'settings' ? <SlidersHorizontal /> : k === 'overview' ? <ScanSearch /> : k === 'events' ? <ClipboardList /> : <History />}
-              {t(k)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        <TabsContent
-          value="settings"
-          className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
-        >
-          <section className="grid min-w-0 grid-cols-1 gap-4">
-            <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
-              <TabsList className="grid h-auto w-full grid-cols-3">
-                {(['baseline', 'objects', 'expert'] as const).map(k => (
-                  <TabsTrigger className="min-w-0 whitespace-normal text-xs sm:text-sm" key={k} value={k}>{t(k)}</TabsTrigger>
-                ))}
-              </TabsList>
-              <TabsContent value="baseline" className="mt-2">
-                <Card className="gap-4 py-5">
-                  <CardHeader className="px-4">
-                    <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" />{t('baseline')}</CardTitle>
-                    <p className={muted}>{t('baselineHint')}</p>
-                  </CardHeader>
-                  <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
-                    {globals.length > 1 && (
-                      <Choice label={t('settings')} value={String(baseIndex)}
-                        options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
-                        onChange={v => setGlobalIndex(Number(v))} />
-                    )}
-                    <ModeField disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
-                    {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
-                    {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
-                    {base.mode === 'enforce' && <ProtectionPreset policy={base} change={updateBase} />}
-                    {base.mode !== 'off' && <DetectionSwitches policy={base} change={updateBase} logs />}
-                    {baseIndex !== undefined && (
-                      <Button variant="outline" onClick={() => { setIndex(baseIndex); setView('expert') }}>
-                        <SlidersHorizontal />{t('advancedSettings')} · <span className="truncate">{base.name}</span>
-                      </Button>
-                    )}
-                  </CardContent>
-                </Card>
-              </TabsContent>
-              <TabsContent value="objects" className="mt-2 grid gap-2">
-                <p className={muted}>{t('objectsHint')}</p>
-                {([['keyName', '/auth-keys'], ['model', '/models'], ['bindProvider', '/providers'], ['bindLink', '/models']] as const).map(([key, url]) => (
-                  <Button key={key} asChild variant="outline" className="h-auto justify-between py-3">
-                    <Link to={url} target={config === snapshot.config ? undefined : "_blank"} rel="noopener noreferrer">{t(key)}{key === 'bindLink' && <span className={muted}>{t('chooseModel')}</span>}<ArrowUpRight /></Link>
-                  </Button>
-                ))}
-              </TabsContent>
-              <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
-                <div className="flex flex-wrap gap-2">
-                  <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
-                    options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
-                    onChange={v => setIndex(Number(v))} />
-                  <Button variant="outline" disabled={config.policies.length >= 64} onClick={addPolicy}>
-                    <Plus />
-                    {t('add')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    aria-label={t('remove')}
-                    disabled={config.policies.length < 2}
-                    onClick={() =>
-                      selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
-                    }
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-                <PolicyEditor
-                  key={`${generation}-${index}`}
-                  routes={snapshot.routes}
-                  destinations={snapshot.destinations}
-                  domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
-                  policy={p}
-                  worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
-                  change={(patch) =>
-                    setConfig((c) => ({
-                      ...c!,
-                      policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
-                    }))
-                  }
-                />
-                <Advanced key={generation} config={config} apply={selectDraft} />
-              </TabsContent>
-            </Tabs>
-          </section>
-          <aside className="grid min-w-0 grid-cols-1 gap-4">
-            <Inspector config={config} routes={snapshot.routes} />
-            {view === 'expert' && <Card className="gap-4 py-5">
-              <CardHeader className="px-4">
-                <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>
-              </CardHeader>
-              <CardContent className="grid grid-cols-1 gap-3 px-4">
-                {config.destinations
-                  ?.filter(
-                    (d) =>
-                      !snapshot.destinations.some(
-                        (s) =>
-                          s.provider_id === d.provider_id &&
-                          s.protocol === d.protocol &&
-                          s.proxy_hash === d.proxy_hash &&
-                          s.base_url === d.base_url,
-                      ),
-                  )
-                  .map((d) => (
-                    <div key={d.provider_id} className="text-sm text-destructive">
-                      #{d.provider_id} · {t('stale')}
-                      <Button
-                        variant="ghost"
-                        onClick={() =>
-                          setConfig({
-                            ...config,
-                            destinations: config.destinations!.filter((v) => v.provider_id !== d.provider_id),
-                          })
-                        }
-                      >
-                        {t('remove')}
-                      </Button>
-                    </div>
+      </PageHeader>
+      <PageContent>
+        <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false })) }} className="min-w-0">
+          <TabsList className="h-auto max-w-full flex-wrap [&_svg]:max-sm:hidden">
+            {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
+              <TabsTrigger key={k} value={k}>
+                {k === 'settings' ? <SlidersHorizontal /> : k === 'overview' ? <ScanSearch /> : k === 'events' ? <ClipboardList /> : <History />}
+                {t(k)}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <TabsContent
+            value="settings"
+            className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
+          >
+            <section className="grid min-w-0 grid-cols-1 gap-4">
+              <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
+                <TabsList className="grid h-auto w-full grid-cols-3">
+                  {(['baseline', 'objects', 'expert'] as const).map(k => (
+                    <TabsTrigger className="min-w-0 whitespace-normal text-xs sm:text-sm" key={k} value={k}>{t(k)}</TabsTrigger>
                   ))}
-                {snapshot.destinations.map((d) => {
-                  const saved = config.destinations?.find((v) => v.provider_id === d.provider_id)
-                  const current =
-                    saved?.base_url === d.base_url &&
-                    saved?.protocol === d.protocol &&
-                    saved?.proxy_hash === d.proxy_hash
-                  return (
-                    <label key={d.provider_id} className={label}>
-                      <span className="break-all">
-                        #{d.provider_id} · {d.protocol} · {d.base_url}
-                      </span>
-                      <Input
-                        aria-label={t('domain') + ' #' + d.provider_id}
-                        placeholder={t('untrusted')}
-                        value={current ? (saved?.domain ?? '') : ''}
-                        onChange={(e) => {
-                          const rest = (config.destinations ?? []).filter(
-                            (v) => v.provider_id !== d.provider_id,
-                          )
-                          if (e.target.value) rest.push({ ...d, domain: e.target.value })
-                          setConfig({ ...config, destinations: rest })
-                        }}
-                      />
-                    </label>
-                  )
-                })}
-                <label className={label}>
-                  {t('days')}
-                  <Input
-                    type="number"
-                    min={1}
-                    max={365}
-                    value={config.retention_days}
-                    onChange={(e) => setConfig({ ...config, retention_days: Number(e.target.value) })}
+                </TabsList>
+                <TabsContent value="baseline" className="mt-2">
+                  <Card className="gap-4 py-5">
+                    <CardHeader className="px-4">
+                      <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" />{t('baseline')}</CardTitle>
+                      <p className={muted}>{t('baselineHint')}</p>
+                    </CardHeader>
+                    <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
+                      {globals.length > 1 && (
+                        <Choice label={t('settings')} value={String(baseIndex)}
+                          options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
+                          onChange={v => setGlobalIndex(Number(v))} />
+                      )}
+                      <ModeField disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
+                      {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
+                      {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
+                      {base.mode === 'enforce' && <ProtectionPreset policy={base} change={updateBase} />}
+                      {base.mode !== 'off' && <DetectionSwitches policy={base} change={updateBase} logs />}
+                      {baseIndex !== undefined && (
+                        <Button variant="outline" onClick={() => { setIndex(baseIndex); setView('expert') }}>
+                          <SlidersHorizontal />{t('advancedSettings')} · <span className="truncate">{base.name}</span>
+                        </Button>
+                      )}
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+                <TabsContent value="objects" className="mt-2 grid gap-2">
+                  <p className={muted}>{t('objectsHint')}</p>
+                  {([['keyName', '/auth-keys'], ['model', '/models'], ['bindProvider', '/providers'], ['bindLink', '/models']] as const).map(([key, url]) => (
+                    <Button key={key} asChild variant="outline" className="h-auto justify-between py-3">
+                      <Link to={url} target={config === snapshot.config ? undefined : "_blank"} rel="noopener noreferrer">{t(key)}{key === 'bindLink' && <span className={muted}>{t('chooseModel')}</span>}<ArrowUpRight /></Link>
+                    </Button>
+                  ))}
+                </TabsContent>
+                <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
+                  <div className="flex flex-wrap gap-2">
+                    <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
+                      options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
+                      onChange={v => setIndex(Number(v))} />
+                    <Button variant="outline" disabled={config.policies.length >= 64} onClick={addPolicy}>
+                      <Plus />
+                      {t('add')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      aria-label={t('remove')}
+                      disabled={config.policies.length < 2}
+                      onClick={() =>
+                        selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
+                      }
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
+                  <PolicyEditor
+                    key={`${generation}-${index}`}
+                    routes={snapshot.routes}
+                    destinations={snapshot.destinations}
+                    domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
+                    policy={p}
+                    worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
+                    change={(patch) =>
+                      setConfig((c) => ({
+                        ...c!,
+                        policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
+                      }))
+                    }
                   />
-                </label>
-              </CardContent>
-            </Card>}
-          </aside>
-        </TabsContent>
-        <TabsContent value="overview" className="min-w-0">
-          <Activity overview routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
-        </TabsContent>
-        <TabsContent value="events" className="min-w-0">
-          <Activity routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
-        </TabsContent>
-        <TabsContent value="history">
-          <Card>
-            <CardContent className="divide-y">
-              <PrivacyConfirm open={restoreVersion !== undefined} action={`${t('rollback')} v${restoreVersion ?? ''}`}
-                description={t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
-              {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
-              {snapshot.history.map((h) => (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
-                  key={h.version}
-                >
-                  <span>
-                    v{h.version} · {new Date(h.created_at).toLocaleString()} · {t('settings')} {h.policies} ·{' '}
-                    {t('trusted')} {h.destinations} {h.rollback && `↩ v${h.rollback}`}
-                  </span>
-                  <Button
-                    variant="outline"
-                    disabled={busy || h.version === snapshot.version}
-                    onClick={() => setRestoreVersion(h.version)}
+                  <Advanced key={generation} config={config} apply={selectDraft} />
+                </TabsContent>
+              </Tabs>
+            </section>
+            <aside className="grid min-w-0 grid-cols-1 gap-4">
+              <Inspector config={config} routes={snapshot.routes} />
+              {view === 'expert' && <Card className="gap-4 py-5">
+                <CardHeader className="px-4">
+                  <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>
+                </CardHeader>
+                <CardContent className="grid grid-cols-1 gap-3 px-4">
+                  {config.destinations
+                    ?.filter(
+                      (d) =>
+                        !snapshot.destinations.some(
+                          (s) =>
+                            s.provider_id === d.provider_id &&
+                            s.protocol === d.protocol &&
+                            s.proxy_hash === d.proxy_hash &&
+                            s.base_url === d.base_url,
+                        ),
+                    )
+                    .map((d) => (
+                      <div key={d.provider_id} className="text-sm text-destructive">
+                        #{d.provider_id} · {t('stale')}
+                        <Button
+                          variant="ghost"
+                          onClick={() =>
+                            setConfig({
+                              ...config,
+                              destinations: config.destinations!.filter((v) => v.provider_id !== d.provider_id),
+                            })
+                          }
+                        >
+                          {t('remove')}
+                        </Button>
+                      </div>
+                    ))}
+                  {snapshot.destinations.map((d) => {
+                    const saved = config.destinations?.find((v) => v.provider_id === d.provider_id)
+                    const current =
+                      saved?.base_url === d.base_url &&
+                      saved?.protocol === d.protocol &&
+                      saved?.proxy_hash === d.proxy_hash
+                    return (
+                      <label key={d.provider_id} className={label}>
+                        <span className="break-all">
+                          #{d.provider_id} · {d.protocol} · {d.base_url}
+                        </span>
+                        <Input
+                          aria-label={t('domain') + ' #' + d.provider_id}
+                          placeholder={t('untrusted')}
+                          value={current ? (saved?.domain ?? '') : ''}
+                          onChange={(e) => {
+                            const rest = (config.destinations ?? []).filter(
+                              (v) => v.provider_id !== d.provider_id,
+                            )
+                            if (e.target.value) rest.push({ ...d, domain: e.target.value })
+                            setConfig({ ...config, destinations: rest })
+                          }}
+                        />
+                      </label>
+                    )
+                  })}
+                  <label className={label}>
+                    {t('days')}
+                    <Input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={config.retention_days}
+                      onChange={(e) => setConfig({ ...config, retention_days: Number(e.target.value) })}
+                    />
+                  </label>
+                </CardContent>
+              </Card>}
+            </aside>
+          </TabsContent>
+          <TabsContent value="overview" className="min-w-0">
+            <Activity overview routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
+          </TabsContent>
+          <TabsContent value="events" className="min-w-0">
+            <Activity routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
+          </TabsContent>
+          <TabsContent value="history">
+            <Card>
+              <CardContent className="divide-y">
+                <PrivacyConfirm open={restoreVersion !== undefined} action={`${t('rollback')} v${restoreVersion ?? ''}`}
+                  description={t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
+                {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
+                {snapshot.history.map((h) => (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+                    key={h.version}
                   >
-                    {t('rollback')}
-                  </Button>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
-    </div>
+                    <span>
+                      v{h.version} · {new Date(h.created_at).toLocaleString()} · {t('settings')} {h.policies} ·{' '}
+                      {t('trusted')} {h.destinations} {h.rollback && `↩ v${h.rollback}`}
+                    </span>
+                    <Button
+                      variant="outline"
+                      disabled={busy || h.version === snapshot.version}
+                      onClick={() => setRestoreVersion(h.version)}
+                    >
+                      {t('rollback')}
+                    </Button>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      </PageContent>
+    </PageContainer>
   )
 }

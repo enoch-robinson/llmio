@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader } from "@/components/page"
 import { withPrivacyChoice } from "@/lib/privacy"
 import { BatchPrivacy, PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
@@ -403,12 +404,9 @@ export default function AuthKeysPage() {
   );
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+    <PageContainer>
       {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="text-xl font-semibold tracking-tight">{t('title')}</h2>
-        </div>
+      <PageHeader title={t('title')}>
         <div className="flex flex-wrap items-center gap-2">
           <BatchPrivacy kind="auth_key_ids" options={() => new Map(authKeys.map(k => [String(k.ID), k.Name]))} />
           <Button onClick={handleCreate} className="shrink-0 gap-1.5">
@@ -416,26 +414,26 @@ export default function AuthKeysPage() {
             {t('form.create_title')}
           </Button>
         </div>
-      </div>
+      </PageHeader>
 
       <div className="flex flex-col gap-2">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs lg:min-w-0">
-            <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.search')}</Label>
+            <Label className="text-xs text-muted-foreground">{t('filters.search')}</Label>
             <div className="relative">
               <Search className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={searchInput}
                 onChange={(event) => setSearchInput(event.target.value)}
                 placeholder={t('filters.search_placeholder')}
-                className="h-9 text-xs pl-8"
+                className="pl-8"
               />
             </div>
           </div>
           <div className="flex flex-col gap-1 text-xs lg:min-w-0">
-            <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.status')}</Label>
+            <Label className="text-xs text-muted-foreground">{t('filters.status')}</Label>
             <Select value={statusFilter} onValueChange={(value: "all" | "active" | "inactive") => setStatusFilter(value)}>
-              <SelectTrigger className="h-8 text-xs w-full px-2">
+              <SelectTrigger className="w-full">
                 <SelectValue placeholder={t('filters.status')} />
               </SelectTrigger>
               <SelectContent>
@@ -446,9 +444,9 @@ export default function AuthKeysPage() {
             </Select>
           </div>
           <div className="col-span-2 flex flex-col gap-1 text-xs lg:min-w-0 sm:col-span-1">
-            <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.scope')}</Label>
+            <Label className="text-xs text-muted-foreground">{t('filters.scope')}</Label>
             <Select value={allowAllFilter} onValueChange={(value: "all" | "allow" | "restricted") => setAllowAllFilter(value)}>
-              <SelectTrigger className="h-8 text-xs w-full px-2">
+              <SelectTrigger className="w-full">
                 <SelectValue placeholder={t('filters.scope')} />
               </SelectTrigger>
               <SelectContent>
@@ -483,7 +481,7 @@ export default function AuthKeysPage() {
             </div>
           ) : (
             <div className="h-full flex flex-col">
-              <div className="hidden sm:block flex-1 overflow-y-auto">
+              <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
                 <div className="w-full">
                   <Table className="min-w-[960px]">
                     <TableHeader className="z-10 sticky top-0 bg-secondary/90 backdrop-blur text-secondary-foreground">
@@ -611,7 +609,7 @@ export default function AuthKeysPage() {
                         </span>
                       </div>
                       <div className="rounded-md border bg-muted/20 px-3 py-2 space-y-2">
-                        <p className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('mobile.key_section')}</p>
+                        <p className="text-xs text-muted-foreground">{t('mobile.key_section')}</p>
                         <div className="flex items-start gap-2">
                           <div className="flex-1 min-w-0">
                             <p className="font-mono text-xs break-all">{displayKey}</p>
@@ -959,6 +957,6 @@ export default function AuthKeysPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </PageContainer>
   );
 }

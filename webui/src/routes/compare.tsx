@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
@@ -91,21 +92,18 @@ export default function ComparePage() {
   const prefixBreakdown = useMemo(() => describePrefix(prefixEntries), [prefixEntries])
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 p-1">
-      <div className="flex flex-wrap items-center gap-2">
+    <PageContainer>
+      <PageHeader title={t("title", { count: items.length })}>
         <Button variant="ghost" size="sm" className="h-8 gap-1 text-xs" asChild>
           <Link to="/logs">
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             {t("back")}
           </Link>
         </Button>
-        <h2 className="mr-auto text-xl font-semibold tracking-tight">
-          {t("title", { count: items.length })}
-        </h2>
         <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => void load()}>
           {t("reload")}
         </Button>
-      </div>
+      </PageHeader>
 
       {ids.length === 0 ? (
         <Card>
@@ -126,7 +124,7 @@ export default function ComparePage() {
           <div className="h-64 animate-pulse rounded-lg bg-muted" />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+        <PageContent className="space-y-3">
           {analyzable.length < items.length && (
             <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
@@ -255,9 +253,9 @@ export default function ComparePage() {
               <DivergenceCard key={item.id} item={item} prefixLen={prefixLen} />
             ))}
           </div>
-        </div>
+        </PageContent>
       )}
-    </div>
+    </PageContainer>
   )
 }
 

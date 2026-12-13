@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -212,15 +213,8 @@ export default function ConfigPage() {
   }
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-4 p-1">
-      <div className="flex flex-col gap-2 flex-shrink-0">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <h2 className="text-xl font-semibold tracking-tight">{t('title')}</h2>
-          </div>
-        </div>
-      </div>
-
+    <PageContainer>
+      <PageHeader title={t('title')} />
       {loadError ? (
         <div className="flex flex-wrap items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-2">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
@@ -235,7 +229,7 @@ export default function ConfigPage() {
         </div>
       ) : null}
 
-      <div className="flex-1 min-h-0 overflow-y-auto">
+      <PageContent>
         <Card>
           <CardHeader>
             <CardTitle className="text-sm font-medium">{t('anthropic.title')}</CardTitle>
@@ -350,7 +344,7 @@ export default function ConfigPage() {
         <div className="mt-4">
           <ModelAutofillCard />
         </div>
-      </div>
+      </PageContent>
 
       <Dialog open={anthropicOpen} onOpenChange={setAnthropicOpen}>
         <DialogContent className="max-w-2xl">
@@ -542,6 +536,6 @@ export default function ConfigPage() {
           )}
         </DialogContent>
       </Dialog>
-    </div>
+    </PageContainer>
   );
 }

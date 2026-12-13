@@ -1,3 +1,4 @@
+import { Panel } from "@/components/panel"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
@@ -92,7 +93,12 @@ export function ModelList({
   )
 
   return (
-    <div className="flex-1 min-h-0 border rounded-md bg-background shadow-sm">
+    <Panel
+      title={t("list_title")}
+      note={loading || error ? undefined : t("visible_count", { total: models.length })}
+      className="min-h-0 flex-1"
+      bodyClassName="min-h-0 flex-1 p-0"
+    >
       {/* 排序结果的播报：读屏软件念这一句，视觉上不占位置 */}
       <div aria-live="polite" aria-atomic="true" className="sr-only">{order.announcement}</div>
       {error ? (
@@ -114,7 +120,7 @@ export function ModelList({
         </div>
       ) : (
         <div className="h-full flex flex-col">
-          <div className="hidden sm:block flex-1 overflow-y-auto" data-model-rows>
+          <div className="hidden sm:block flex-1 overflow-y-auto pe-2" data-model-rows>
             <div className="w-full">
               <Table className="min-w-[1100px]">
                 <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
@@ -249,6 +255,6 @@ export function ModelList({
           </div>
         </div>
       )}
-    </div>
+    </Panel>
   )
 }

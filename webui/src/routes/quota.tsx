@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import {
@@ -362,11 +363,9 @@ export default function QuotaPage() {
   }, [load])
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 p-1">
+    <PageContainer>
       {/* ---- 标题行 ---- */}
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto text-xl font-semibold tracking-tight">{t("title")}</h2>
-
+      <PageHeader title={t("title")}>
         {/* 图表样式：切换的是同一视图的呈现参数，因此用分段控件而非 tabs */}
         <ToggleGroup
           type="single"
@@ -426,13 +425,13 @@ export default function QuotaPage() {
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-      </div>
+      </PageHeader>
 
       {/* ---- 只读提示 ---- */}
       {cfg && !cfg.writeEnabled && (
         <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" />
-          <span>{t("readonly_notice")}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{t("readonly_notice")}</span>
         </div>
       )}
 
@@ -500,7 +499,7 @@ export default function QuotaPage() {
       )}
 
       {/* ---- 内容 ---- */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <PageContent>
         {loading ? (
           /* 骨架对读屏等于空白：不声明 role="status"，"正在读取余量"与
              "还没有配置数据源"在无障碍树上就是同一件事 */
@@ -582,7 +581,7 @@ export default function QuotaPage() {
             )}
           </div>
         )}
-      </div>
+      </PageContent>
 
       {/* ---- 对话框 ---- */}
       {editorOpen && (
@@ -633,7 +632,7 @@ export default function QuotaPage() {
           onSaved={() => void load({ force: true })}
         />
       )}
-    </div>
+    </PageContainer>
   )
 }
 

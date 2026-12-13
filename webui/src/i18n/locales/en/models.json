@@ -1,5 +1,8 @@
 {
   "title": "Model Management",
+  "list_title": "Models",
+  "association_title": "Model associations",
+  "visible_count": "Showing {{total}}",
   "loading_models": "Loading models",
   "loading_associations": "Loading associations",
   "no_models": "No models available",

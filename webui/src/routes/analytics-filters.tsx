@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/page"
 import { useTranslation } from "react-i18next"
 import { RefreshCw, X } from "lucide-react"
 
@@ -120,9 +121,7 @@ export function FilterRow({
   const activeCount = activeFilterCount(filter)
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <h2 className="mr-auto text-xl font-semibold tracking-tight">{t("analytics:title")}</h2>
-
+    <PageHeader title={t("analytics:title")}>
       <ToggleGroup
         type="single"
         variant="outline"
@@ -261,6 +260,6 @@ export function FilterRow({
       >
         <RefreshCw className={cn("size-4", loading && "animate-spin")} aria-hidden="true" />
       </Button>
-    </div>
+    </PageHeader>
   )
 }

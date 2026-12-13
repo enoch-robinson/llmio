@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader } from "@/components/page"
 import { BatchPrivacy } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
 import type { Scope } from "@/lib/privacy"
@@ -210,29 +211,26 @@ export default function ProvidersPage() {
   );
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+    <PageContainer>
       {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
-      <div className="flex flex-col gap-2 flex-shrink-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="mr-auto text-xl font-semibold tracking-tight">{t('title')}</h2>
-          <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
-        </div>
-      </div>
+      <PageHeader title={t('title')}>
+        <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
+      </PageHeader>
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs">
-            <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.name')}</Label>
+            <Label className="text-xs text-muted-foreground">{t('filters.name')}</Label>
             <Input
               placeholder={t('filters.name_placeholder')}
               value={nameFilter}
               onChange={(e) => setNameFilter(e.target.value)}
-              className="h-8 w-full text-xs px-2"
+              className="w-full"
             />
           </div>
           <div className="flex flex-col gap-1 text-xs">
-            <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.type')}</Label>
+            <Label className="text-xs text-muted-foreground">{t('filters.type')}</Label>
             <Select value={typeFilter} onValueChange={setTypeFilter}>
-              <SelectTrigger className="h-8 w-full text-xs px-2">
+              <SelectTrigger className="w-full">
                 <SelectValue placeholder={t('filters.type_placeholder')} />
               </SelectTrigger>
               <SelectContent>
@@ -248,7 +246,7 @@ export default function ProvidersPage() {
           <div className="flex items-end col-span-2 sm:col-span-1 sm:justify-end">
             <Button
               onClick={openCreateDialog}
-              className="h-8 w-full text-xs sm:w-auto sm:ml-auto"
+              className="w-full sm:w-auto sm:ml-auto"
               disabled={providerTemplates.length === 0}
             >
               {t('actions.add')}
@@ -278,7 +276,7 @@ export default function ProvidersPage() {
             </div>
           ) : (
             <div className="h-full flex flex-col">
-            <div className="hidden sm:block flex-1 overflow-y-auto">
+            <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
               <div className="w-full">
                 <Table className="min-w-[1200px]">
                   <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
@@ -386,6 +384,6 @@ export default function ProvidersPage() {
         providerModels={providerModels}
         onCopyModelName={copyModelName}
       />
-    </div>
+    </PageContainer>
   );
 }

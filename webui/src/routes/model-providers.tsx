@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader } from "@/components/page"
 import { BatchPrivacy } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
 import type { Scope } from "@/lib/privacy"
@@ -543,13 +544,10 @@ export default function ModelProvidersPage() {
   if (loading && models.length === 0 && providers.length === 0) return <Loading message="加载模型和提供商" />;
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-2 p-1">
+    <PageContainer>
       {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
-      <div className="flex flex-col gap-2 flex-shrink-0">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <h2 className="text-2xl font-bold tracking-tight">{t('title')}</h2>
-          </div>
+      <div className="flex flex-col gap-3 flex-shrink-0">
+        <PageHeader title={t('title')}>
           {selectedModelId ? (
             <BatchPrivacy key={selectedModelId} kind="association_ids" options={() => new Map(modelProviders.map(r => [String(r.ID), '#' + r.ID + ' · ' + (providers.find(p => p.ID === r.ProviderID)?.Name ?? r.ProviderID) + ' · ' + r.ProviderModel]))} />
           ) : (
@@ -566,30 +564,30 @@ export default function ModelProvidersPage() {
               </Button>
             </div>
           )}
-        </div>
+        </PageHeader>
 
         {!selectedModelId && (
           <div className="flex flex-col gap-2">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 lg:gap-4">
               <div className="flex flex-col gap-1 text-xs lg:min-w-0 lg:col-span-2">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.search')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.search')}</Label>
                 <div className="relative">
                   <Search className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     placeholder={t('filters.search_placeholder')}
                     value={modelSearchInput}
                     onChange={(event) => setModelSearchInput(event.target.value)}
-                    className="h-8 pl-8 text-xs"
+                    className="pl-8"
                   />
                 </div>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.strategy')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.strategy')}</Label>
                 <Select
                   value={modelStrategyFilter}
                   onValueChange={(value) => setModelStrategyFilter(value as StrategyFilter)}
                 >
-                  <SelectTrigger className="h-8 w-full text-xs px-2">
+                  <SelectTrigger className="w-full">
                     <SelectValue placeholder={t('filters.strategy')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -600,13 +598,13 @@ export default function ModelProvidersPage() {
                 </Select>
               </div>
               <div className="flex items-end">
-                <Button onClick={modelEditor.openCreate} className="h-8 text-xs shrink-0">
+                <Button onClick={modelEditor.openCreate} className="shrink-0">
                   {t('actions.add_model')}
                 </Button>
               </div>
             </div>
             {/* 排序怎么操作；筛着的时候同一行位置改说为什么不能排序 */}
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               {hasModelOverviewFilter ? t('order.blocked_by_filter') : t('order.hint')}
             </p>
           </div>
@@ -616,21 +614,21 @@ export default function ModelProvidersPage() {
           <div className="flex flex-col gap-2 flex-shrink-0">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 lg:gap-4">
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.provider_search')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.provider_search')}</Label>
                 <div className="relative">
                   <Search className="size-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     placeholder={t('filters.provider_search_placeholder')}
                     value={providerSearchInput}
                     onChange={(event) => setProviderSearchInput(event.target.value)}
-                    className="h-8 pl-7 text-xs"
+                    className="pl-7"
                   />
                 </div>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.quick_switch')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.quick_switch')}</Label>
                 <Select value={selectedModelId?.toString() || ""} onValueChange={(value) => handleModelSelect(Number(value))}>
-                  <SelectTrigger className="h-8 w-full text-xs px-2">
+                  <SelectTrigger className="w-full">
                     <SelectValue placeholder={t('filters.model_placeholder')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -643,9 +641,9 @@ export default function ModelProvidersPage() {
                 </Select>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.provider_type')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.provider_type')}</Label>
                 <Select value={selectedProviderType} onValueChange={setSelectedProviderType}>
-                  <SelectTrigger className="h-8 w-full text-xs px-2">
+                  <SelectTrigger className="w-full">
                     <SelectValue placeholder={t('filters.provider_type_placeholder')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -659,9 +657,9 @@ export default function ModelProvidersPage() {
                 </Select>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('filters.weight_sort')}</Label>
+                <Label className="text-xs text-muted-foreground">{t('filters.weight_sort')}</Label>
                 <Select value={weightSortOrder} onValueChange={(value) => setWeightSortOrder(value as "asc" | "desc" | "none")}>
-                  <SelectTrigger className="h-8 w-full text-xs px-2">
+                  <SelectTrigger className="w-full">
                     <SelectValue placeholder={t('filters.weight_sort')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -775,6 +773,6 @@ export default function ModelProvidersPage() {
         reactTestResult={reactTestResult}
         executeTest={executeTest}
       />
-    </div>
+    </PageContainer>
   );
 }

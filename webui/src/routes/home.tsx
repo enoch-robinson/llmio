@@ -1,3 +1,4 @@
+import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
@@ -134,11 +135,9 @@ export default function Home() {
   )
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 p-1">
+    <PageContainer>
       {/* 筛选行在内容之上一整行：它作用于页面上所有图表，因此不能塞进某张卡片里 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto text-xl font-semibold tracking-tight">{t("home:title")}</h2>
-
+      <PageHeader title={t("home:title")}>
         <div
           role="radiogroup"
           aria-label={t("home:range.label")}
@@ -194,7 +193,7 @@ export default function Home() {
             {t("home:updated_at", { time: formatClockSeconds(updatedAt) })}
           </span>
         )}
-      </div>
+      </PageHeader>
 
       {stats?.truncated && (
         <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
@@ -218,7 +217,7 @@ export default function Home() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <PageContent>
         {loading && !stats ? (
           <div role="status" aria-busy="true" className="space-y-3">
             <span className="sr-only">{t("home:loading")}</span>
@@ -251,7 +250,7 @@ export default function Home() {
             {/* 趋势拆成三张单轴图。原实现把请求数与 Token 放一张图用双轴，
                 那会凭空造出数据里没有的相关性（规范里的头号禁项）。成本同样
                 独立成图——它又是一个量级。 */}
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
               <Panel title={t("home:trend.requests")}>
                 <RequestTrendChart data={stats!.trend} />
               </Panel>
@@ -259,10 +258,11 @@ export default function Home() {
                 <TokenTrendChart data={stats!.trend} />
               </Panel>
               <Panel
+                className="xl:col-span-2 2xl:col-span-1"
                 title={t("home:trend.cost")}
-                note={t("home:kpi.cost_hint")}
               >
                 <CostTrendChart data={stats!.trend} currency={stats!.kpi.currency} />
+                <p className="mt-1 text-center text-xs text-muted-foreground">{t("home:kpi.cost_hint")}</p>
               </Panel>
             </div>
 
@@ -314,8 +314,8 @@ export default function Home() {
             <span className="sr-only">{modelNames.join(",")}</span>
           </div>
         )}
-      </div>
-    </div>
+      </PageContent>
+    </PageContainer>
   )
 }
 
@@ -335,8 +335,8 @@ function HeroRow({
   inFlightHint: string
 }) {
   return (
-    <Card>
-      <CardContent className="flex flex-wrap items-end gap-x-8 gap-y-2 py-4">
+    <Card className="py-4">
+      <CardContent className="flex flex-wrap items-end gap-x-8 gap-y-2">
         <div>
           <div className="text-xs text-muted-foreground">{inFlightLabel}</div>
           {/* 比例数字而非 tnum：等宽数字在大号时看起来松散 */}
@@ -393,19 +393,19 @@ function KpiRow({ stats }: { stats: StatsResult }) {
   ]
 
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
+    <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-8">
       {items.map((it) => (
-        <Card key={it.label}>
-          <CardContent className="py-3">
-            <div className="truncate text-xs text-muted-foreground" title={it.label}>
+        <Card key={it.label} className="min-w-0 py-4">
+          <CardContent className="sm:px-4 [overflow-wrap:anywhere]">
+            <div className="text-xs text-muted-foreground">
               {it.label}
             </div>
             {/* 读数列用等宽数字，纵向对齐 */}
-            <div className="reading mt-1 truncate text-lg font-semibold" title={it.value}>
+            <div className="reading mt-1 text-lg font-semibold">
               {it.value}
             </div>
             {it.hint && (
-              <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={it.hint}>
+              <div className="mt-1 text-xs text-muted-foreground">
                 {it.hint}
               </div>
             )}
