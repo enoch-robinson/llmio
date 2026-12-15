@@ -22,6 +22,10 @@ func auditQuery(c *gin.Context, stats bool) (*gorm.DB, time.Time, int, bool) {
 			db = db.Where(field+" = ?", v)
 		}
 	}
+	if c.Query("partial") == "1" {
+		filtered = true
+		db = db.Where("partial = ?", true)
+	}
 	if c.Query("slow") == "1" {
 		filtered = true
 		db = db.Where("inspect_us >= ?", 1000)
@@ -71,23 +75,24 @@ func privacyEvents(c *gin.Context) {
 }
 
 type auditBucket struct {
-	Label        string `json:"label"`
-	Checked      int64  `json:"checked"`
-	Sensitive    int64  `json:"sensitive"`
-	Masked       int64  `json:"masked"`
-	Blocked      int64  `json:"blocked"`
-	Partial      int64  `json:"partial"`
-	Restored     int64  `json:"restored"`
-	InspectTotal int64  `json:"inspect_total"`
-	Peak         int64  `json:"peak"`
-	Fast         int64  `json:"fast"`
-	Medium       int64  `json:"medium"`
-	Slow         int64  `json:"slow"`
+	Uninspectable int64  `json:"uninspectable"`
+	Label         string `json:"label"`
+	Checked       int64  `json:"checked"`
+	Sensitive     int64  `json:"sensitive"`
+	Masked        int64  `json:"masked"`
+	Blocked       int64  `json:"blocked"`
+	Partial       int64  `json:"partial"`
+	Restored      int64  `json:"restored"`
+	InspectTotal  int64  `json:"inspect_total"`
+	Peak          int64  `json:"peak"`
+	Fast          int64  `json:"fast"`
+	Medium        int64  `json:"medium"`
+	Slow          int64  `json:"slow"`
 }
 
 const rankMetrics = `COUNT(*) checked,
  SUM(CASE WHEN counts NOT IN ('','null','{}') THEN 1 ELSE 0 END) sensitive,
- COALESCE(SUM(masked),0) masked, COALESCE(SUM(outcome='privacy_blocked'),0) blocked, COALESCE(SUM(inspect_us),0) inspect_total`
+ COALESCE(SUM(masked),0) masked, COALESCE(SUM(outcome='privacy_blocked'),0) blocked, COALESCE(SUM(outcome='privacy_uninspectable'),0) uninspectable, COALESCE(SUM(inspect_us),0) inspect_total`
 
 const auditMetrics = rankMetrics + `, COALESCE(SUM(partial),0) partial, COALESCE(SUM(restored),0) restored,
  COALESCE(MAX(inspect_us),0) peak,

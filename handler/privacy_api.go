@@ -339,6 +339,15 @@ func previewPrivacy(c *gin.Context) {
 		decision = "warn"
 	}
 	result := gin.H{"policies": p.Sources(), "action": decision, "masked": out, "counts": p.Counts, "route_to": p.Route, "partial": p.Partial, "restricted": p.Restricted(), "eligible": eligible}
+	if len(p.Issues) > 0 {
+		result["issues"] = p.Issues
+	}
+	var failure *privacy.Failure
+	if errors.As(err, &failure) {
+		result["error_code"] = failure.Code
+		result["http_status"] = failure.Status
+	}
+	result["replacements"] = p.Masked
 	if err == nil {
 		result["restore_allowed"] = p.RestoreText
 		result["sanitized_log_allowed"] = p.Store

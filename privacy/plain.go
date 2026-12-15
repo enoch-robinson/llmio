@@ -191,7 +191,8 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 			continue
 		}
 		if f.key == "model" || f.key == "role" {
-			return nil, true, Opaque
+			s.auditPath = "/" + f.key
+			return nil, true, s.reject("immutable")
 		}
 		matches := merged(s.hits)
 		if len(edits) == 0 && len(matches) > 32 {
@@ -242,7 +243,8 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 				j += off
 				off = j + len(v)
 				if f.key == "model" || f.key == "role" {
-					return nil, true, Opaque
+					s.auditPath = "/" + f.key
+					return nil, true, s.reject("immutable")
 				}
 				start := f.start + j
 				for cursor < original && edits[cursor].end <= start {

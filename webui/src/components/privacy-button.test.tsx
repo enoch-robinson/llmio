@@ -89,3 +89,26 @@ it('loads the requested original only on reveal and removes it on hide', async (
   await user.click(screen.getByRole('button', { name: /hideOriginal|隐藏原文|Hide original/ }))
   expect(screen.queryByText('example@example.org')).toBeNull()
 })
+
+it('publishes a scoped image exception and tests the same draft without publishing it first', async () => {
+  const user = userEvent.setup()
+  const policy = { ...base, name: 'pictures', bind: { auth_key_ids: [3] } }
+  const config = { policies: [policy], retention_days: 7, destinations: [] }
+  request.mockReset().mockResolvedValueOnce({ config, routes: [], version: 7 })
+    .mockResolvedValueOnce({ action: 'mask', partial: true, replacements: 1,
+      issues: [{ reason: 'image', stage: 'input', decision: 'partial', path: '/messages/0/content/1/image_url/url' }] })
+    .mockResolvedValueOnce({})
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
+  await user.click(screen.getByRole('button'))
+  await user.click(await screen.findByRole('button', { name: /unchecked|无法检查|Unchecked/ }))
+  await user.click(screen.getByRole('switch', { name: /reason.image|图片|Images/ }))
+  await user.click(screen.getByRole('button', { name: /example.picture|图片与邮箱|Image and email/ }))
+  expect(await screen.findByText('/messages/0/content/1/image_url/url')).toBeVisible()
+  const [url, options] = request.mock.calls[1]
+  expect(url).toBe('/privacy/preview')
+  const draft = JSON.parse(String(options?.body))
+  expect(draft).toMatchObject({ key_id: 3, document: true, config: { policies: [{ ...policy, allow_unchecked: ['image'] }] } })
+  expect(JSON.parse(draft.sample).messages[0].content[1].type).toBe('image_url')
+  await user.click(screen.getByRole('button', { name: /发布策略|Publish|publish/ }))
+  expect(JSON.parse(String(request.mock.calls[2][1]?.body)).config).toEqual(draft.config)
+})

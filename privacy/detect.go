@@ -296,6 +296,7 @@ func has(s string, needles ...string) bool {
 }
 
 type scanner struct {
+	container                      string
 	auditField                     int
 	auditRole                      string
 	auditPath, auditRule           string

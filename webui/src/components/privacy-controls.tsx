@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { AlertCircle, Check, ChevronDown, CircleHelp, Eye, RefreshCw, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import { presetOf, presets, type Policy } from '@/lib/privacy'
+import { presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { Switch } from './ui/switch'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -160,6 +160,45 @@ export function DetectionSwitches({ policy, change, logs = false }: {
   ))
 }
 
+function UncheckedContent({ policy, change }: {
+  policy: Policy
+  change: (patch: Partial<Policy>) => void
+}) {
+  const { t } = useTranslation('privacy')
+  const allowed = policy.allow_unchecked ?? []
+  return (
+    <PrivacySection icon={AlertCircle}
+      title={t('unchecked') + ' · ' + (allowed.length ? t('uncheckedCount', { count: allowed.length }) : t('rejectAll'))}>
+      <p className="text-xs leading-relaxed text-muted-foreground">{t('uncheckedHint')}</p>
+      {uncheckedKinds.map(kind => (
+        <label key={kind} className="flex cursor-pointer items-center justify-between gap-2 text-sm">
+          {t(`reason.${kind}`)}
+          <Switch checked={allowed.includes(kind)} onCheckedChange={on =>
+            change({ allow_unchecked: on ? [...allowed, kind] : allowed.filter(k => k !== kind) })} />
+        </label>
+      ))}
+      {!!allowed.length && <p className="mt-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">{t('uncheckedWarning')}</p>}
+    </PrivacySection>
+  )
+}
+
+export function InspectionIssues({ issues }: { issues?: InspectionIssue[] }) {
+  const { t } = useTranslation('privacy')
+  if (!issues?.length) return null
+  return (
+    <ul className="grid min-w-0 gap-2 rounded-md bg-muted p-3 text-sm">
+      {issues.map((issue, i) => (
+        <li key={i} className="grid gap-1 [overflow-wrap:anywhere]">
+          <span className="font-medium">{t(`decision.${issue.decision}`)} · {t(`reason.${issue.reason}`)}</span>
+          <code className="text-xs">{issue.path}</code>
+          <span className="text-xs text-muted-foreground">
+            {t(`stage.${issue.stage}`)}{issue.policy && ` · ${issue.policy}`}
+          </span>
+        </li>
+      ))}
+    </ul>
+  )
+}
 export function ProtectionPreset({ policy, change }: {
   policy: Policy
   change: (patch: Partial<Policy>) => void
@@ -173,6 +212,7 @@ export function ProtectionPreset({ policy, change }: {
         options={[...Object.keys(presets) as (keyof typeof presets)[], ...(selected === 'customPreset' ? [selected] as const : [])].map(k => [k, t(k)])}
         onChange={v => { if (v in presets) change(presets[v as keyof typeof presets]) }} />
       {selected === 'strict' && <span className="text-xs text-muted-foreground">{t('strictHint')}</span>}
+      <UncheckedContent policy={policy} change={change} />
     </div>
   )
 }

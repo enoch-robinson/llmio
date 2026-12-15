@@ -27,7 +27,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  actions, isConditional, isGlobal, nextPolicyName, routeLabel, type Action, type Config, type Endpoint, type FieldException,
+  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, routeLabel, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
@@ -321,7 +321,7 @@ function PolicyEditor({
   )
 }
 
-type AuditSelection = { days: string; field: string; filter: string; slow: boolean; until?: string }
+type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; until?: string }
 function Activity({ lost, overview, routes, selection, select, openAudit }: {
   lost: number; overview?: boolean; routes: Route[]; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
 }) {
@@ -342,6 +342,7 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
   const manualRefreshRef = useRef(false)
   const params = new URLSearchParams({ days })
   if (filter) params.set(field, filter)
+  if (selection.partial) params.set('partial', '1')
   if (slow) params.set('slow', '1')
   if (until) params.set('until', until)
   const query = params.toString()
@@ -448,17 +449,26 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
           />
         </div>
 
+          {selection.partial && <Button variant="outline" className="w-fit" onClick={() => select({ ...selection, partial: false })}>{t('partial')} ×</Button>}
           {slow && <Button variant="outline" className="w-fit" onClick={() => select({ ...selection, slow: false })}>{t('showSlow')} ×</Button>}
         </>}
         {failed && <p role="alert" className="text-destructive">{t('error')}</p>}
         {!failed && !stats && <Loading />}
         {stats?.checked === 0 && <p className={muted}>{t('empty')}</p>}
         <dl className="flex flex-wrap gap-x-8 gap-y-3 border-y py-4">
-          {(['checked', 'sensitive', 'masked', 'blocked', 'partial', 'restored', 'lost'] as const).map((k) => (
+          {(['checked', 'sensitive', 'masked', 'blocked', 'uninspectable', 'partial', 'restored', 'lost'] as const).map((k) => (
             <div key={k}>
               <dt className={muted}>{t(k)}</dt>
               <dd className="text-xl tabular-nums">
-                {k === 'lost' ? (stats?.audit_lost ?? lost) : (stats?.[k] ?? '—')}
+                {overview && (k === 'blocked' || k === 'uninspectable' || k === 'partial') && stats ? (
+                  <button type="button" className="cursor-pointer underline decoration-muted-foreground/50 underline-offset-4 hover:text-primary"
+                    aria-label={t('showEvents', { label: t(k) })}
+                    onClick={() => k === 'partial'
+                      ? openAudit({ days, field: 'trace', filter: '', partial: true, slow: false, until: stats.until })
+                      : drill('outcome', 'privacy_' + k)}>
+                    {stats[k] ?? '—'}
+                  </button>
+                ) : k === 'lost' ? (stats?.audit_lost ?? lost) : (stats?.[k] ?? '—')}
                 {k === 'sensitive' && !!stats?.checked && <span className={muted}> · {(100 * stats.sensitive / stats.checked).toFixed(1)}%</span>}
               </dd>
             </div>
@@ -469,7 +479,7 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
             <span className={muted}>{t('recentLatency', { count: stats.inspect_samples })}</span>
             {([50, 95, 99] as const).map((q) => (
               <span key={q}>
-                P{q} · {stats[`inspect_p${q}_us`]} µs
+                P{q} · {inspectionTime(stats[`inspect_p${q}_us`])}
               </span>
             ))}
           </div>
@@ -532,9 +542,9 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
                 <TableCell>{r.restored}</TableCell>
                 <TableCell>{r.attempts}</TableCell>
                 <TableCell>{r.missing}</TableCell>
-                <TableCell>{r.inspect_us} µs</TableCell>
+                <TableCell>{inspectionTime(r.inspect_us)}</TableCell>
                 <TableCell>
-                  {r.outcome} {r.partial && t('partial')} · v{r.version}
+                  {r.outcome} {r.issues?.[0] && t(`reason.${r.issues.find(i => i.decision === 'reject')?.reason ?? r.issues[0].reason}`)} {r.partial && t('partial')} · v{r.version}
                 </TableCell>
               </TableRow>
             ))}
@@ -723,7 +733,7 @@ export default function PrivacyPage() {
         </div>
       </PageHeader>
       <PageContent>
-        <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false })) }} className="min-w-0">
+        <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false, partial: false })) }} className="min-w-0">
           <TabsList className="h-auto max-w-full flex-wrap [&_svg]:max-sm:hidden">
             {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
               <TabsTrigger key={k} value={k}>

@@ -623,6 +623,9 @@ func AuditLost() uint64 { return auditLost.Load() }
 func RecordPrivacy(p *privacy.Plan, model, protocol, outcome string, duration time.Duration) {
 	counts, _ := json.Marshal(p.Counts)
 	ev := models.PrivacyEvent{Trace: p.Trace, CreatedAt: time.Now(), Version: p.Version, KeyID: p.Key, Model: model, Protocol: protocol, ProviderID: p.ProviderID, AssociationID: p.AssociationID, Domain: p.DomainUsed, Enforced: p.Enforce, Counts: string(counts), Masked: p.Masked, Warned: p.Warned, Restored: p.Restored, Missing: p.Missing, Attempts: p.Attempts, Partial: p.Partial, Outcome: outcome, InspectUS: duration.Microseconds()}
+	if len(p.Issues) > 0 {
+		ev.Issues, _ = json.Marshal(p.Issues)
+	}
 	ev.Details, ev.DetailsUntil = p.AuditDetails(ev.CreatedAt)
 	if originals, ttl := p.TakeOriginals(); len(originals) > 0 {
 		if err := sealOriginals(&ev, originals, ttl); err != nil {

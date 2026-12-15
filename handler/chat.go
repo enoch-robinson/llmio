@@ -316,6 +316,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		return
 	}
 	if audit != nil {
+		audit.model = before.Model
 		defer audit.finish()
 		if err != nil {
 			audit.fail(c, privacy.Unavailable)

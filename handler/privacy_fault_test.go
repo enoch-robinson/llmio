@@ -340,6 +340,9 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 	write := func(id int, when time.Time) {
 		t.Helper()
 		ev := models.PrivacyEvent{Trace: fmt.Sprint(id), CreatedAt: when, Model: fmt.Sprint(id % 3), ProviderID: uint(id % 4), KeyID: uint(id % 31), AssociationID: uint(id % 25), Protocol: "test", Counts: `{"EMAIL":2,"SECRET":1}`, Partial: id%2 == 0, Masked: id % 7, Restored: id % 3, InspectUS: int64(id * 64)}
+		if id%5 == 0 {
+			ev.Outcome = "privacy_uninspectable"
+		}
 		if id%3 == 0 {
 			ev.Counts = "null"
 			ev.Outcome = "privacy_blocked"

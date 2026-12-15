@@ -7,7 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Button } from '@/components/ui/button'
 import { Choice } from '@/components/privacy-controls'
 import { seriesVar } from '@/lib/palette'
-import { routeLabel, type Route } from '@/lib/privacy'
+import { inspectionTime, routeLabel, type Route } from '@/lib/privacy'
 import { usePrivacyCoverage } from '@/lib/use-privacy-coverage'
 
 type Bucket = {
@@ -16,6 +16,7 @@ type Bucket = {
   sensitive: number
   masked: number
   blocked: number
+  uninspectable: number
   restored: number
   partial: number
   inspect_total: number
@@ -105,7 +106,7 @@ export default function PrivacyAnalysis({ stats, days, drill }: {
   const dimensions: [string, string][] = [
     ['model', t('model')], ['provider_id', t('providerId')], ['key_id', t('key')], ['association_id', t('linkId')],
   ]
-  const series = metric === 'volume' ? ['checked', 'sensitive', 'blocked'] as const : ['mean'] as const
+  const series = metric === 'volume' ? ['checked', 'sensitive', 'blocked', 'uninspectable'] as const : ['mean'] as const
   const config = Object.fromEntries(series.map((k, i) => [k, { label: t(k), color: seriesVar(i) }]))
   return <>
     <div className="grid min-w-0 gap-4 lg:grid-cols-[2fr_1fr]">
@@ -133,7 +134,7 @@ export default function PrivacyAnalysis({ stats, days, drill }: {
     </div>
     <section className={panel}>
       <div className={header}>
-        <h3>{t('latency')} · {t('mean')} {average(stats)} · {t('peak')} {stats.peak} µs</h3>
+        <h3>{t('latency')} · {t('meanLabel')} {inspectionTime(average(stats))} · {t('peak')} {inspectionTime(stats.peak)}</h3>
         <Button variant="outline" size="sm" disabled={!stats.slow} onClick={() => drill('trace', '', true)}>{t('showSlow')}</Button>
       </div>
       <Distribution rows={[[ '< 100 µs', stats.fast ], ['100 – < 1,000 µs', stats.medium], ['≥ 1 ms', stats.slow]]} />
@@ -148,12 +149,12 @@ export default function PrivacyAnalysis({ stats, days, drill }: {
       <Table className="tabular-nums">
         <TableHeader><TableRow>
           <TableHead>{dimensions.find(([k]) => k === group)?.[1]}</TableHead>
-          {(['checked', 'sensitive', 'masked', 'blocked', 'mean'] as const).map(k => <TableHead key={k} className="text-right">{t(k)}</TableHead>)}
+          {(['checked', 'sensitive', 'masked', 'blocked', 'uninspectable', 'meanLabel'] as const).map(k => <TableHead key={k} className="text-right">{t(k)}</TableHead>)}
         </TableRow></TableHeader>
         <TableBody>{ranking?.map(b => <TableRow key={b.label}>
           <TableCell>{b.label ? <Button variant="link" className="h-auto max-w-64 justify-start truncate p-0"
             onClick={() => drill(group, b.label)}>{group === 'model' ? b.label : '#' + b.label}</Button> : '—'}</TableCell>
-          {[b.checked, b.sensitive, b.masked, b.blocked, average(b)].map((n, i) =>
+          {[b.checked, b.sensitive, b.masked, b.blocked, b.uninspectable, inspectionTime(average(b))].map((n, i) =>
             <TableCell key={i} className="text-right">{n?.toLocaleString()}</TableCell>)}
         </TableRow>)}</TableBody>
       </Table>

@@ -176,6 +176,7 @@ func privateCountTokens(c *gin.Context, upstream providers.Anthropic, generation
 	key, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	a := beginInspection(c, "count_tokens", snapshot.Match(key, model))
 	if a != nil {
+		a.model = model
 		defer a.finish()
 	}
 	if !service.ValidCountEndpoint(upstream.BaseURL) {

@@ -5,10 +5,10 @@ import { ActionButton } from './row-actions'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
-import { Choice, DetectionSwitches, ProtectionPreset, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
+import { Choice, InspectionIssues, DetectionSwitches, ProtectionPreset, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { scopedPolicies, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
+import { inspectionTime, scopedPolicies, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
@@ -160,7 +160,8 @@ function Editor({ snapshot, scope, close, reload }: {
   const [conflict, setConflict] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
   const toggles = ['secrets', 'personal', 'infrastructure', 'no_restore'] as const
-  const dirty = policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
+  const dirty = JSON.stringify(policy.allow_unchecked ?? []) !== JSON.stringify(original.allow_unchecked ?? []) ||
+    policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
   const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
     policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
@@ -267,10 +268,11 @@ function Audit({ trace }: { trace: string }) {
     [t('mode'), row.enforced ? t('enforce') : t('notEnforced')],
     [t('model'), row.model], [t('finalProvider'), row.provider_id], [t('finalLink'), row.association_id],
     [t('attempts'), row.attempts], [t('hits'), <AuditHits row={row} />], [t('masked'), row.masked],
-    [t('restored'), row.restored], [t('missing'), row.missing], [t('elapsed'), `${row.inspect_us} µs`],
+    [t('restored'), row.restored], [t('missing'), row.missing], [t('elapsed'), inspectionTime(row.inspect_us)],
   ] as const
   return (
     <div className="space-y-3 text-sm">
+      <InspectionIssues issues={row.issues} />
       {row.partial && <p role="alert">{t('partial')}</p>}
       <dl className="grid grid-cols-[minmax(0,1fr)] gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-3">
         {fields.map(([key, value]) => (

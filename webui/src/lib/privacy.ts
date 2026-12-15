@@ -5,6 +5,11 @@ export type Endpoint = {
   domain: string
   proxy_hash?: string
 }
+export function inspectionTime(us?: number | null) {
+  if (us == null) return '—'
+  if (us < 1000) return us + ' µs'
+  return us < 1_000_000 ? (us / 1000).toFixed(2) + ' ms' : (us / 1_000_000).toFixed(2) + ' s'
+}
 export type Route = { id: number; provider_id: number; provider: string; model: string; backup: boolean; enabled: boolean }
 export const routeLabel = (r: Route, backup: string) => `${r.model} → ${r.provider}${r.backup ? ' · ' + backup : ''}`
 export const isConditional = (p: Policy) => !!(p.bind.provider_ids?.length || p.bind.association_ids?.length)
@@ -12,7 +17,17 @@ export type Rule = { kind: string; word?: string; pattern?: string }
 export const actions = ['mask', 'block', 'warn', 'trusted_only'] as const
 export type Action = { action: (typeof actions)[number]; domains?: string[] }
 export type FieldException = { id: string; kind: string; path: string; value: string }
+export const uncheckedKinds = ['image', 'attachment', 'reference', 'encrypted', 'arguments'] as const
+type UncheckedKind = typeof uncheckedKinds[number]
+export type InspectionIssue = {
+  reason: UncheckedKind | 'unknown_data' | 'image_decode' | 'immutable' | 'table'
+  path: string
+  decision: 'partial' | 'reject' | 'observe'
+  policy?: string
+  stage: 'input' | 'recheck'
+}
 export type Policy = {
+  allow_unchecked?: UncheckedKind[]
   allow?: Record<string, string[]>
   tool_fields?: unknown[]
   field_allow?: FieldException[]
@@ -59,6 +74,10 @@ export type Snapshot = {
 }
 export type Health = { ner: boolean; ocr: boolean; enabled: boolean; detector_socket: boolean; audit_lost: number }
 export type Preview = {
+  issues?: InspectionIssue[]
+  replacements?: number
+  error_code?: string
+  http_status?: number
   restore_allowed?: boolean
   sanitized_log_allowed?: boolean
   policies?: string[]
@@ -71,6 +90,7 @@ export type Preview = {
   route_to?: string
 }
 export type PrivacyEvent = {
+  issues?: InspectionIssue[]
   original_until?: string
   original_count?: number
   details_until?: string

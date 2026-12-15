@@ -52,6 +52,7 @@ type Permission struct {
 	Kind string `json:"kind"`
 }
 type Policy struct {
+	AllowUnchecked       []string            `json:"allow_unchecked,omitempty"`
 	Name                 string              `json:"name"`
 	Mode                 string              `json:"mode"`
 	Bind                 Binding             `json:"bind"`
@@ -160,6 +161,15 @@ func Compile(c Config, version uint) (*Engine, error) {
 			return nil, fmt.Errorf("policy %d: invalid name or mode", i+1)
 		}
 		names[p.Name] = true
+		if len(p.AllowUnchecked) > len(optionalChecks) {
+			return nil, errors.New("too many unchecked content categories")
+		}
+		for _, kind := range p.AllowUnchecked {
+			if !slices.Contains(optionalChecks, kind) {
+				return nil, errors.New("invalid unchecked content category")
+			}
+		}
+		p.AllowUnchecked = slices.Clone(p.AllowUnchecked)
 		if !slices.Contains([]string{"", "off", "optional", "required"}, p.NER) || p.Threshold < 0 || p.Threshold > 1 || !slices.Contains([]string{"", "metadata", "sanitized"}, p.Retention) {
 			return nil, errors.New("invalid detector or retention")
 		}

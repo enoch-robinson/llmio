@@ -9,11 +9,21 @@ import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { isConditional, routeLabel, type Config, type Preview, type Route, type Scope } from '@/lib/privacy'
-import { Choice, Help, PrivacySection } from './privacy-controls'
+import { Choice, Help, InspectionIssues, PrivacySection } from './privacy-controls'
 import { Badge } from './ui/badge'
 
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
+const examples = {
+  email: 'Contact alice@example.org',
+  picture: JSON.stringify({ messages: [{ role: 'user', content: [
+    { type: 'text', text: 'Contact alice@example.org' },
+    { type: 'image_url', image_url: { url: 'https://example.org/sample.png' } },
+  ] }] }, null, 2),
+  tool: JSON.stringify({ messages: [{ role: 'assistant', tool_calls: [
+    { type: 'function', function: { name: 'fetch_page', arguments: JSON.stringify({ url: 'https://example.org/?email=alice@example.org' }) } },
+  ] }] }, null, 2),
+}
 const columns = 'grid gap-4 sm:grid-cols-2'
 
 export function Inspector({ config, routes, scope }: { config: Config; routes: Route[]; scope?: Scope }) {
@@ -39,21 +49,24 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
       ? checked
       : undefined
   const [busy, setBusy] = useState(false)
-  async function preview(settingsOnly = false) {
+  async function preview(settingsOnly = false, source = sample, json = documentMode) {
+    if (!settingsOnly && json) {
+      try { JSON.parse(source) } catch { toast.error(t('invalidSample')); return }
+    }
     setBusy(true)
     setResult(undefined)
     try {
       setResult({
         draft: config,
         settingsOnly,
-        documentMode,
-        source: sample,
+        documentMode: json,
+        source,
         link,
         key,
         model,
         ...(await apiRequest<Preview>('/privacy/preview', {
           method: 'POST',
-          body: JSON.stringify({ config, key_id: Number(key), association_id: link, model, settings_only: settingsOnly, sample: settingsOnly ? undefined : sample, document: !settingsOnly && documentMode }),
+          body: JSON.stringify({ config, key_id: Number(key), association_id: link, model, settings_only: settingsOnly, sample: settingsOnly ? undefined : source, document: !settingsOnly && json }),
         })),
       })
     } catch {
@@ -73,6 +86,7 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
         </span>
       </CardHeader>
       <CardContent className="grid min-w-0 grid-cols-1 gap-3 px-4">
+        <p className={muted}>{t('previewHint')}</p>
         <div className={columns}>
           <PrivacyPicker label={t('keyName')} empty={t('unspecified')} source="keys" single custom="id"
             disabled={scope?.kind === 'auth_key_ids'} values={key ? [key] : []}
@@ -104,6 +118,18 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
           onClick={() => preview(true)}>
           <Layers />{t('viewSettings')}
         </Button>
+        <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+          <span className={muted}>{t('runExample')}</span>
+          {(['email', 'picture', 'tool'] as const).map(kind => (
+            <Button key={kind} variant="secondary" size="sm" disabled={busy || (scope?.kind === 'association_ids' && !link)}
+              onClick={() => {
+                const source = examples[kind]
+                setSample(source)
+                setDocumentMode(kind !== 'email')
+                void preview(false, source, kind !== 'email')
+              }}>{t(`example.${kind}`)}</Button>
+          ))}
+        </div>
         <ToggleGroup type="single" variant="outline" size="sm" aria-label={t('documentMode')}
           value={documentMode ? 'json' : 'text'} onValueChange={value => {
             if (value) { setDocumentMode(value === 'json'); setResult(undefined) }
@@ -125,14 +151,20 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
           }}
         />
         {scope?.kind === 'association_ids' && !link && <p className={muted}>{t('noRoutes')}</p>}
-        <Button variant="outline" disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
+        <Button disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
           <ScanSearch />{t('try')}
         </Button>
         {result && (
           <div role="status" className="grid min-w-0 grid-cols-1 gap-2 border-t pt-3 text-sm [overflow-wrap:anywhere]">
-            <strong>
-              {t(result.action)} {result.route_to} {result.partial && t('partial')}
+            <strong className={result.error_code ? 'text-destructive' : undefined}>
+              {result.settingsOnly || result.action === 'enforce' || result.action === 'select_route' ? t(result.action) :
+                result.error_code ? t('wouldReject') : t(`verdict.${result.action}`)} {result.route_to}
             </strong>
+            {result.error_code && <code>{result.http_status} · {result.error_code}</code>}
+            {result.partial && <p className={muted}>{result.issues?.length ? t('uncheckedWarning') : t('partial')}</p>}
+            <InspectionIssues issues={result.issues} />
+            {!!result.replacements && !result.error_code && <span>{t('masked')} · {result.replacements}</span>}
+            {result.masked && <p className={muted}>{t('local')}</p>}
             {result.settingsOnly && <p className={muted}>{t("staticHint")}</p>}
             {result.restricted && <Badge variant="outline">{t('trusted_only')}</Badge>}
             {result.restore_allowed !== undefined && (

@@ -127,8 +127,8 @@
   "history": "Versions",
   "rollback": "Restore version",
   "confirm": "Replace all policies and publish a new version?",
-  "preview": "Preview",
-  "try": "Run preview",
+  "preview": "Test policy",
+  "try": "Test sample",
   "sample": "Enter test content",
   "local": "Gateway only. Preview hides matches; policies control what is sent.",
   "route": "Route matches to alias",
@@ -150,7 +150,7 @@
   "newRule": "Add rule",
   "checked": "Checked",
   "masked": "Replaced",
-  "blocked": "Blocked",
+  "blocked": "Rule blocks",
   "restored": "Restored",
   "partial": "Partial",
   "lost": "Missing audits (this process)",
@@ -242,8 +242,55 @@
   "readOnly": "Read only",
   "finalProvider": "Final provider ID",
   "finalLink": "Final link ID",
-  "localOnly": "Local only",
+  "localOnly": "No upstream call",
   "textMode": "Text",
   "eligibleHint": "Key permissions, protocol compatibility and route health are not checked.",
-  "noLinks": "No routes available"
+  "noLinks": "No routes available",
+  "previewHint": "Tests the draft on the gateway. Select the actual key, model and route to include their specific policies. This does not check upstream availability.",
+  "unchecked": "Unchecked content",
+  "rejectAll": "Reject all",
+  "uncheckedCount": "Allowed: {{count}}",
+  "uncheckedHint": "Enable a category to keep checking other fields instead of rejecting the request. All matching enforcement policies must agree. Limit exceptions to the keys, models or routes that need them.",
+  "uncheckedWarning": "Unchecked content may be sent unchanged. Request and response bodies are excluded from IO logs.",
+  "reason": {
+    "image": "Images (remote or OCR off)",
+    "attachment": "Files, audio and video",
+    "reference": "Conversation and external references",
+    "encrypted": "Encrypted content",
+    "arguments": "Non-JSON tool arguments (scan as text)",
+    "immutable": "Field cannot be modified",
+    "image_decode": "Image decoding or OCR failed",
+    "table": "Ambiguous table columns",
+    "unknown_data": "Unrecognized data field"
+  },
+  "stage": {
+    "input": "Request inspection",
+    "recheck": "Pre-dispatch check"
+  },
+  "decision": {
+    "observe": "Observed inspection gap",
+    "partial": "Partial inspection allowed",
+    "reject": "Rejected"
+  },
+  "showEvents": "View events: {{label}}",
+  "uninspectable": "Rejected as uninspectable",
+  "runExample": "Load and test",
+  "example": {
+    "email": "Email",
+    "picture": "Image and email",
+    "tool": "Tool URL"
+  },
+  "invalidSample": "Check the JSON syntax",
+  "wouldReject": "Request would be rejected",
+  "verdict": {
+    "pass": "Policy allows sending",
+    "mask": "Allowed after masking",
+    "off": "No matching policy. Check the scope.",
+    "observe": "Observe only: original may be sent",
+    "warn": "Warn only: original may be sent",
+    "trusted_only": "Trusted routes only",
+    "unavailable": "Could not complete inspection",
+    "block": "Request would be blocked"
+  },
+  "meanLabel": "Mean"
 }

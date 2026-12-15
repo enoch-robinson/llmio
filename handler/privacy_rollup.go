@@ -49,6 +49,7 @@ func (b *auditBucket) add(v *auditBucket) {
 	b.Sensitive += v.Sensitive
 	b.Masked += v.Masked
 	b.Blocked += v.Blocked
+	b.Uninspectable += v.Uninspectable
 	b.Partial += v.Partial
 	b.Restored += v.Restored
 	b.InspectTotal += v.InspectTotal
@@ -63,7 +64,7 @@ func (b *auditBucket) add(v *auditBucket) {
 // event count. Fall back to SQL for unusual legacy values.
 func (r *auditRollup) read(ctx context.Context, conn *sql.Conn, source string, args ...any) error {
 	rows, err := conn.QueryContext(ctx, `SELECT substr(created_at,1,10),model,key_id,provider_id,association_id,
- counts,masked,outcome='privacy_blocked',CAST(partial AS INTEGER),restored,inspect_us FROM privacy_events `+source, args...)
+ counts,masked,outcome='privacy_blocked',outcome='privacy_uninspectable',CAST(partial AS INTEGER),restored,inspect_us FROM privacy_events `+source, args...)
 	if err != nil {
 		return err
 	}
@@ -75,7 +76,7 @@ func (r *auditRollup) read(ctx context.Context, conn *sql.Conn, source string, a
 	var hits map[string]int64
 	for rows.Next() {
 		v = auditBucket{Checked: 1}
-		if err := rows.Scan(&day, &model, &key, &provider, &link, &counts, &v.Masked, &v.Blocked, &v.Partial, &v.Restored, &v.InspectTotal); err != nil {
+		if err := rows.Scan(&day, &model, &key, &provider, &link, &counts, &v.Masked, &v.Blocked, &v.Uninspectable, &v.Partial, &v.Restored, &v.InspectTotal); err != nil {
 			return errUseSQL
 		}
 		if len(model) > 512 || len(day) != 10 {
@@ -104,6 +105,7 @@ func (r *auditRollup) read(ctx context.Context, conn *sql.Conn, source string, a
 			b.Checked++
 			b.Sensitive += v.Sensitive
 			b.Masked += v.Masked
+			b.Uninspectable += v.Uninspectable
 			b.Blocked += v.Blocked
 			b.InspectTotal += v.InspectTotal
 		}

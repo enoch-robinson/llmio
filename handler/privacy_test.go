@@ -552,3 +552,53 @@ func TestPrivacyFieldExceptionLifecycle(t *testing.T) {
 		t.Fatalf("unsafe preview: %s", w.Body.String())
 	}
 }
+
+func TestPrivacyImageDecisionAudit(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(sampleAddress)) || !bytes.Contains(body, []byte("private.png")) {
+			t.Error("incorrect upstream body")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
+	}))
+	defer up.Close()
+	cfg := setupPrivacy(t, up.URL)
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("image", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"model":"m-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/private.png"}},{"type":"text","text":"alice@company.cn"}]}]}`
+	router := gin.New()
+	RegisterPrivacy(router.Group("/api"), true)
+	for _, allow := range []bool{false, true} {
+		if allow {
+			cfg.Policies[0].AllowUnchecked = []string{"image"}
+		}
+		payload, _ := json.Marshal(gin.H{"config": cfg, "document": true, "sample": raw, "model": "m-test"})
+		preview := httptest.NewRecorder()
+		router.ServeHTTP(preview, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		data := gjson.Get(preview.Body.String(), "data")
+		if data.Get("issues.0.reason").Str != "image" || data.Get("partial").Bool() != allow || (!allow && data.Get("http_status").Int() != 422) || (allow && data.Get("action").Str != "mask") || strings.Contains(preview.Body.String(), "private.png") || calls.Load() != 0 {
+			t.Fatal(preview.Body.String())
+		}
+		publish(t, cfg)
+		w := gatewayRequest(ChatCompletionsHandler, raw)
+		flushAsyncLogs(t)
+		var ev models.PrivacyEvent
+		if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&ev).Error; err != nil {
+			t.Fatal(err)
+		}
+		if ev.Model != "m-test" || ev.Partial != allow || gjson.GetBytes(ev.Issues, "0.reason").Str != "image" || bytes.Contains(ev.Issues, []byte("private.png")) {
+			t.Fatal(ev.Model, ev.Partial, string(ev.Issues))
+		}
+		if allow {
+			if w.Code != 200 || ev.Outcome != "ok" || calls.Load() != 1 {
+				t.Fatal(w.Code, w.Body.String(), ev.Outcome)
+			}
+		} else if w.Code != 422 || ev.Outcome != "privacy_uninspectable" || calls.Load() != 0 {
+			t.Fatal(w.Code, ev.Outcome)
+		}
+	}
+}

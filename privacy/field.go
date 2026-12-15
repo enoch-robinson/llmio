@@ -60,7 +60,7 @@ func pointerChild(parent, key string) string {
 
 func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
 	auditParent := s.auditPath
-	if s.tracking() {
+	if !s.projection && !s.knownOnly {
 		s.auditPath = auditChild(auditParent, key, index)
 	}
 	parent := s.path
@@ -154,5 +154,16 @@ func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) 
 			return nil, err
 		}
 	}
-	return p.Projection(ctx, raw)
+	// A skipped field cannot be safely displayed. Preserve the forwarding
+	// decision without exposing the sample or misreporting a projection failure.
+	if len(p.Issues) > 0 {
+		return nil, nil
+	}
+	safe, err := p.Projection(ctx, raw)
+	if err == Opaque {
+		// A stricter logging projection must not turn a pass into a rejection.
+		p.Store = false
+		return nil, nil
+	}
+	return safe, err
 }

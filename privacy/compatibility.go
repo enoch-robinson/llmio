@@ -1,0 +1,128 @@
+package privacy
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
+
+// InspectionIssue contains only fixed codes, configured policy names and
+// sanitized paths. Never copy request keys or values into the diagnostics.
+type InspectionIssue struct {
+	Reason   string `json:"reason"`
+	Path     string `json:"path"`
+	Decision string `json:"decision"`
+	Policy   string `json:"policy,omitempty"`
+	Stage    string `json:"stage"`
+}
+
+var optionalChecks = []string{"image", "attachment", "reference", "encrypted", "arguments"}
+
+// All enforcing policies must agree. Exceptions apply to individual fields,
+// never to the request or a failure in a detector, a limit or a block rule.
+func (s *scanner) gap(reason string) error {
+	if s.projection {
+		return Opaque
+	}
+	p := s.plan
+	if s.knownOnly {
+		return nil
+	}
+	issue := InspectionIssue{Reason: reason, Decision: "partial"}
+	if !p.Enforce {
+		issue.Decision = "observe"
+	}
+	for _, rule := range p.policies {
+		if rule.Mode == "enforce" && !slices.Contains(rule.AllowUnchecked, reason) {
+			issue.Decision = "reject"
+			issue.Policy = rule.Name
+			break
+		}
+	}
+	s.noteIssue(issue)
+	if issue.Decision == "reject" {
+		return Opaque
+	}
+	p.Partial = true
+	p.Store = false
+	return nil
+}
+
+func (s *scanner) noteIssue(issue InspectionIssue) {
+	if s.projection {
+		return
+	}
+	p := s.plan
+	issue.Path = s.auditPath
+	if issue.Path == "" {
+		issue.Path = "/"
+	}
+	issue.Stage = "input"
+	if s.recheck {
+		issue.Stage = "recheck"
+	}
+	if slices.Contains(p.Issues, issue) {
+		return
+	}
+	if len(p.Issues) < 8 {
+		p.Issues = append(p.Issues, issue)
+	} else if issue.Decision == "reject" {
+		p.Issues[7] = issue
+	}
+}
+
+func (s *scanner) reject(reason string) error {
+	s.noteIssue(InspectionIssue{Reason: reason, Decision: "reject"})
+	return Opaque
+}
+
+func opaqueBlock(kind string) string {
+	switch kind {
+	case "redacted_thinking", "refusal_encrypted":
+		return "encrypted"
+	case "input_file", "file", "audio", "input_audio", "document", "video", "input_video":
+		return "attachment"
+	}
+	return ""
+}
+
+// A tool's ordinary url parameter is inspectable text. Only a media locator
+// references content that cannot be inspected from the request itself.
+func (s *scanner) opaqueField(key string, v gjson.Result) string {
+	if v.Type == gjson.Null {
+		return ""
+	}
+	switch key {
+	case "conversation", "previous_response_id", "cachedContent", "cached_content", "container_id", "vector_store_ids", "prompt_id":
+		return "reference"
+	case "encrypted_content", "encrypted_reasoning", "encryptedContent":
+		return "encrypted"
+	case "file_id", "fileUri", "file_uri", "fileData", "file_data", "audio", "input_audio", "video", "video_url", "input_file", "file_url", "audio_url", "remote_url":
+		return "attachment"
+	case "image_id":
+		return "image"
+	}
+	if v.Type != gjson.String || v.Str == "" {
+		return ""
+	}
+	if key == "arguments" && !gjson.Valid(v.Str) {
+		return "arguments"
+	}
+	if key == "data" && s.container != "" && s.container != "image" {
+		return s.container
+	}
+	if strings.HasPrefix(v.Str, "data:image/") {
+		return ""
+	}
+	if key == "image_url" || key == "url" && s.container == "image" {
+		return "image"
+	}
+	if key == "url" && s.container == "attachment" {
+		return "attachment"
+	}
+	if dataURI(v.Str) {
+		return "attachment"
+	}
+	return ""
+}

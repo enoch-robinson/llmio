@@ -26,6 +26,7 @@ type secret struct {
 	exact       credentialSet
 }
 type Plan struct {
+	Issues                    []InspectionIssue
 	trail                     *auditTrail
 	conditional               []*compiled
 	RouteDuration             time.Duration
@@ -214,6 +215,9 @@ func (s *scanner) scanText(text, key string) error {
 		for _, p := range s.plan.policies {
 			if p.Secrets || p.Personal || s.projection {
 				if err := s.tableColumns(p, text); err != nil {
+					if err == Opaque {
+						return s.reject("table")
+					}
 					return err
 				}
 			}
@@ -267,7 +271,7 @@ func (s *scanner) text(text, key string, immutable bool) (string, error) {
 		return "", err
 	}
 	if immutable && len(s.hits) > 0 {
-		return "", Opaque
+		return "", s.reject("immutable")
 	}
 	return s.replace(text)
 }
@@ -428,18 +432,19 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	if depth > 128 {
 		return Limit
 	}
-	if s.plan.Enforce || s.projection {
-		if v.Type == gjson.String && dataURI(v.Str) && !strings.HasPrefix(v.Str, "data:image/") {
-			return Opaque
-		}
-		if key == "arguments" && v.Type == gjson.String && v.Str != "" && !gjson.Valid(v.Str) {
-			return Opaque
-		}
+	// URL parameters are inspectable, but may carry opaque query values.
+	// Keep the existing metadata-only fallback for retained IO.
+	if s.projection && key == "url" && v.Type == gjson.String && v.Str != "" {
+		return Opaque
 	}
-	if (s.plan.Enforce || s.projection) && v.Type != gjson.Null {
-		switch key {
-		case "conversation", "previous_response_id", "cachedContent", "cached_content", "file_id", "fileUri", "file_uri", "fileData", "file_data", "encrypted_content", "audio", "input_audio", "video", "video_url", "container_id", "vector_store_ids", "prompt_id", "input_file", "file_url", "audio_url", "image_id", "remote_url", "encrypted_reasoning", "encryptedContent":
-			return Opaque
+	if reason := s.opaqueField(key, v); reason != "" {
+		if err := s.gap(reason); err != nil {
+			return err
+		}
+		// Non-JSON arguments can still be scanned as text. Traverse containers
+		// so an opaque reference never exempts sibling text or nested block rules.
+		if v.Type != gjson.JSON && reason != "arguments" {
+			return nil
 		}
 	}
 	if v.Type == gjson.JSON {
@@ -453,17 +458,26 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 			}
 		}
 		if obj {
-			switch v.Get("type").Str {
-			case "redacted_thinking", "refusal_encrypted":
-				if s.plan.Enforce || s.projection {
-					return Opaque
+			kind := v.Get("type").Str
+			parent := s.container
+			defer func() { s.container = parent }()
+			if reason := opaqueBlock(kind); reason != "" {
+				if err := s.gap(reason); err != nil {
+					return err
 				}
-			case "thinking", "reasoning":
+				s.container = reason
+			} else if key == "inlineData" || key == "inline_data" {
+				s.container = "attachment"
+				if strings.HasPrefix(v.Get("mimeType").Str, "image/") || strings.HasPrefix(v.Get("mime_type").Str, "image/") {
+					s.container = "image"
+				}
+			} else if key == "image_url" || kind == "image" || kind == "image_url" || kind == "input_image" || kind == "output_image" {
+				s.container = "image"
+			} else if key != "source" && key != "input_audio" && key != "video_url" && key != "fileData" {
+				s.container = ""
+			}
+			if kind == "thinking" || kind == "reasoning" {
 				sealed = true
-			case "input_file", "file", "audio", "input_audio", "document", "video", "input_video":
-				if s.plan.Enforce || s.projection {
-					return Opaque
-				}
 			}
 			if v.Get("thought").Bool() || v.Get("thoughtSignature").Exists() || v.Get("thought_signature").Exists() {
 				sealed = true
@@ -511,7 +525,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 				}
 			}
 			pathKey := name
-			if !obj && s.plan.scoped {
+			if !obj && !s.projection {
 				pathKey = k.String()
 			}
 			err = s.child(pathKey, x, name, !obj, sealed, nested, depth+1, edits)
@@ -536,21 +550,25 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	switch key {
 	case "model", "id", "call_id", "name", "type", "role", "tool_call_id", "tool_use_id", "enum", "required", "signature", "thoughtSignature", "thought_signature", "finish_reason":
 		immutable = true
-	case "previous_response_id", "conversation", "cachedContent", "cached_content", "file_id", "fileUri", "file_uri", "encrypted_content", "image_url", "url", "data", "audio", "file_data":
-		if (s.plan.Enforce || s.projection) && !strings.HasPrefix(text, "data:image/") && key != "data" {
-			return Opaque
-		}
 	}
 	switch {
 	case strings.HasPrefix(text, "data:image/") || key == "data":
 		if s.projection {
 			out = "[IMAGE]"
-		} else if s.knownOnly || !s.plan.Enforce {
+		} else if s.knownOnly {
 			out = text
+		} else if !s.plan.Enforce || !s.plan.OCR {
+			if key == "data" && s.container == "" && !strings.HasPrefix(text, "data:image/") {
+				return s.gap("unknown_data")
+			}
+			return s.gap("image")
 		} else if sealed {
-			return Opaque
+			return s.reject("immutable")
 		} else {
 			out, err = s.image(text)
+			if err == Opaque {
+				return s.reject("image_decode")
+			}
 		}
 	case (key == "arguments" || key == "partial_json" || key == "output" || key == "content") && (strings.HasPrefix(strings.TrimSpace(text), "{") || strings.HasPrefix(strings.TrimSpace(text), "[")) && gjson.Valid(text):
 		if sealed {
@@ -646,7 +664,7 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 		spans := merged(s.hits)
 		s.hits = nil
 		if sealed && len(spans) != 0 {
-			return true, Opaque
+			return true, s.reject("immutable")
 		}
 		offset := 0
 		for n, x := range items[i:j] {
@@ -662,7 +680,7 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 				}
 				if k.Str != "text" {
 					auditParent := s.auditPath
-					if s.tracking() {
+					if !s.projection && !s.knownOnly {
 						s.auditPath = auditChild(auditParent, strconv.Itoa(n+i), true)
 					}
 					parent := s.path
@@ -723,6 +741,7 @@ func (p *Plan) Include(ctx context.Context, target string, raw []byte, out *[]by
 	}
 	b, err := next.Inspect(ctx, raw)
 	if err != nil {
+		p.Issues = next.Issues
 		return err
 	}
 	if next.Route != target {
