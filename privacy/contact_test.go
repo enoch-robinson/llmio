@@ -8,9 +8,94 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestDevelopmentOutputPrivacy(t *testing.T) {
+	for _, mode := range []string{"personal", "infrastructure", "both"} {
+		cfg := policy()
+		cfg.Personal = mode != "infrastructure"
+		cfg.Infrastructure = mode != "personal"
+		e := engineFor(t, cfg)
+		for _, text := range []string{
+			"only in CI via taiki-e `cargo-deny@0.20.2`); license/advisory",
+			"with:\n  tool: cargo-nextest@0.9.140\n  fallback: non",
+			"pkg@1.2.3 pkg@1.2.3 @scope/lib@2.4.0-rc.1",
+			"go install example.org/module@v1.12.3",
+			"date-fns-jalali@4.1.0-0",
+			"npm install react@18.2.0-canary.123 pkg@1.2.x",
+			"uses: actions/checkout@v4",
+			"uses: taiki-e/install-action@stable",
+			"github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod",
+			"go/pkg/mod/golang.org/x/tools@v0.20.1-0.20240517120000-abcdef123456",
+			"sha256:aa:bb:cc:dd:ee:ff:00:11",
+			"timestamp_ms=1765800000009",
+			"created_at: 1765800000000006",
+			"UnixNano: 1765800000000000009",
+			"file_size=13800138000",
+			`{"request_id":"1923000000000000002"}`,
+			`build_id=20261215000005`,
+			"http_requests_total 1 1765800000007",
+			"cpu_seconds_count{job=\"worker\"} 1 1765800000007\n",
+			"queue_size_bytes 1.25\t1765800000009",
+			"0.7 279848 154988 ? R 07:31 0:32 worker",
+			"root  841336 94.1  0.7 279848 154988 ?    R 07:31 0:12 worker",
+			"dev  178  1.0  0.7 279848 154988 pts/2 Sl 09:33 0:03 build",
+		} {
+			p := e.Match(1, "m")
+			raw, _ := json.Marshal(map[string]string{"role": "tool", "content": text})
+			if out := inspect(t, p, string(raw)); len(p.Counts) != 0 || !bytes.Equal(raw, out) {
+				t.Errorf("%s %q: %v", mode, text, p.Counts)
+			}
+		}
+	}
+}
+
+func TestNumericContextAndIndependentEvidence(t *testing.T) {
+	cfg := policy()
+	cfg.Infrastructure = true
+	e := engineFor(t, cfg)
+	for _, raw := range []string{
+		`{"file_size":13800138000,"size":13800138000,"timestamp_ms":1765800000009}`,
+		`{"size":"13800138000","timestamp_ns":"1765800000000000009"}`,
+		`{"requestId":1923000000000000002,"buildId":20261215000005}`,
+	} {
+		if got := inspect(t, e.Match(1, "m"), raw); string(got) != raw {
+			t.Errorf("unexpected mask: %s", got)
+		}
+	}
+	for _, raw := range []string{
+		`{"content":"timestamp_ms=1765800000009","card_number":"1765800000009"}`,
+		`{"size":"13800138000","phone":"13800138000"}`,
+		`{"content":"timestamp_ms=4111111111111111"}`,
+		`{"content":"request_id=4111111111111111110"}`,
+		`{"content":"order_id=1923000000000000002"}`,
+		`{"content":"build_id=20260230000008"}`,
+		`{"content":"build_id=20261215250006"}`,
+		`{"content":"http_requests_total 1 1765800000007 extra"}`,
+		`{"content":"card 1 1765800000007"}`,
+		`{"content":"ssh admin@v1.2"}`,
+		`{"content":"ssh admin@10.0.0.1"}`,
+		`{"content":"email: user@v1.2"}`,
+		`{"content":"mac: aa:bb:cc:dd:ee:ff"}`,
+		`{"content":"mac:aa:bb:cc:dd:ee:ff"}`,
+	} {
+		p := e.Match(1, "m")
+		got := inspect(t, p, raw)
+		if p.Masked == 0 || bytes.Contains(got, []byte("1765800000009")) || bytes.Contains(got, []byte("13800138000")) {
+			t.Errorf("missing mask: %s", got)
+		}
+	}
+}
+
 func TestPrivacyContactBoundaries(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, tc := range []struct{ kind, before, value, after string }{
+		{"EMAIL", "tool: pkg@0.9.140 contact: ", "cargo-deny@0.20.example.org", ""},
+		{"EMAIL", "", "user@v1.2.3.dev", ""},
+		{"EMAIL", "", "user@192.0.2.1", ""},
+		{"EMAIL", "", "dev@123.io", ""},
+		{"CARD", "root 841336 94.1 0.7 279848 154988 ? R 07:31 0:12 card: ", "4111 1111 1111 1111", ""},
+		{"CARD", "Card: ", "7 279848 154988", ""},
+		{"CARD", "http_requests_total 1 ", "4111111111111111", ""},
+		{"CARD", "数量 1 ", "4111111111111111", " 元"},
 		{"EMAIL", "email: `", "user@example.org", "`"},
 		{"EMAIL", "Email: ", `alex\_team@example.org`, "."},
 		{"EMAIL", "Contact: ", "élise.test@example.org", "."},

@@ -1,0 +1,6 @@
+{"text":"build_id=20261215000005","gold":{"CARD":[]}}
+{"text":"http_requests_total 1 1765800000007","gold":{"CARD":[]}}
+{"text":"数量 1 4111111111111111 元","gold":{"CARD":["4111111111111111"]}}
+{"text":"const token=process.env.APP_TOKEN||\"test-only\";","gold":{"CREDENTIAL":["test-only"]}}
+{"text":"request_id=1923000000000000002","gold":{"CARD":[]}}
+{"text":"String password = System.getProperty(\"db.password\");","gold":{"CREDENTIAL":[]}}

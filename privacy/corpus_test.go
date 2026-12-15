@@ -7,7 +7,45 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 )
+
+// Check values independently of the scanner. Do not search object keys or
+// join unrelated fields. A tool result may itself be JSON encoded as a string.
+func corpusValues(raw []byte) []string {
+	var values []string
+	var visit func(gjson.Result, int)
+	visit = func(v gjson.Result, depth int) {
+		switch v.Type {
+		case gjson.JSON:
+			v.ForEach(func(_, child gjson.Result) bool {
+				visit(child, depth)
+				return true
+			})
+		case gjson.String:
+			text := strings.TrimSpace(v.Str)
+			if depth < 8 && (strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[")) && gjson.Valid(text) {
+				visit(gjson.Parse(text), depth+1)
+			} else {
+				values = append(values, v.Str)
+			}
+		case gjson.Number:
+			values = append(values, v.Raw)
+		}
+	}
+	visit(gjson.ParseBytes(raw), 0)
+	return values
+}
+
+func corpusContains(values []string, target string) bool {
+	for _, value := range values {
+		if strings.Contains(value, target) {
+			return true
+		}
+	}
+	return false
+}
 
 // TestPrivacyCorpus scores externally labeled synthetic documents without
 // printing any input or predicted value. See tools/privacy/evaluate.py.
@@ -33,15 +71,25 @@ func TestPrivacyCorpus(t *testing.T) {
 	for lines.Scan() {
 		n++
 		var row struct {
-			Text string
-			Gold map[string][]string
+			Text    string
+			Request json.RawMessage
+			Gold    map[string][]string
 		}
-		if err := json.Unmarshal(lines.Bytes(), &row); err != nil || row.Text == "" || len(row.Gold) == 0 {
+		if err := json.Unmarshal(lines.Bytes(), &row); err != nil || (row.Text == "") == (row.Request == nil) || len(row.Gold) == 0 {
 			t.Fatalf("invalid corpus row %d", n)
 		}
-		raw, err := json.Marshal(map[string]string{"text": row.Text})
-		if err != nil {
-			t.Fatal(err)
+		raw := row.Request
+		if raw == nil {
+			raw, _ = json.Marshal(map[string]string{"text": row.Text})
+		} else {
+			input := corpusValues(raw)
+			for _, labels := range row.Gold {
+				for _, label := range labels {
+					if label == "" || !corpusContains(input, label) {
+						t.Fatalf("invalid request annotation at row %d", n)
+					}
+				}
+			}
 		}
 		p := e.Match(1, "m")
 		body, err := p.Prepare(t.Context(), raw)
@@ -53,10 +101,10 @@ func TestPrivacyCorpus(t *testing.T) {
 				row.Gold["API_KEY_EXACT"] = values
 			}
 		}
-		var sent struct{ Text string }
+		var sent []string
 		foundValues := p.values
 		switch {
-		case err == Opaque && credentialSet:
+		case err == Opaque && (credentialSet || row.Request != nil):
 			// The request was rejected. Give no detection credit, even
 			// for partial matches, and don't count unsent values as leaks.
 			foundValues = nil
@@ -67,8 +115,14 @@ func TestPrivacyCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(out, &sent); err != nil {
-				t.Fatal(err)
+			if row.Request != nil {
+				out, err = p.Recheck(t.Context(), out, "", 1, "m")
+				if err != nil {
+					t.Fatalf("request recheck failed at row %d: %v", n, err)
+				}
+				sent = corpusValues(out)
+			} else {
+				sent = []string{gjson.GetBytes(out, "text").Str}
 			}
 		}
 		type counts struct {
@@ -83,7 +137,7 @@ func TestPrivacyCorpus(t *testing.T) {
 			}
 			expected := make(map[string]bool, len(values))
 			for _, v := range values {
-				if !expected[v] && strings.Contains(sent.Text, v) {
+				if !expected[v] && corpusContains(sent, v) {
 					score.Visible++
 				}
 				expected[v] = true

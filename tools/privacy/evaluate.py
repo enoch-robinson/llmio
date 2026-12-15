@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Score pinned, local synthetic PII benchmarks. Never emit sample text or matched values."""
+"""Score local labeled PII benchmarks. Never emit sample text or matched values."""
 import argparse
 import ast
 from collections import Counter, defaultdict
@@ -147,15 +147,72 @@ def interval(success, total):
     return f"{100*p:.2f} [{max(0, center-delta)*scale:.2f}, {(center+delta)*scale:.2f}]"
 
 
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate object key")
+    return obj
+
+
+def local_corpus(paths, output):
+    """One text or request per row. Only explicitly annotated categories are scored."""
+    allowed = set(ZH.values()) | set(FINANCE.values()) | {"CREDENTIAL", "TOKEN", "PRIVATE_KEY", "PASSWORD", "MAC"}
+    sources = []
+    seen = set()
+    for index, path in enumerate(paths, 1):
+        group = f"local-{index}"
+        with path.open(encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                try:
+                    row = json.loads(line, object_pairs_hook=unique_object)
+                    gold = row["gold"]
+                    if ("text" in row) == ("request" in row) or not isinstance(gold, dict) or not gold:
+                        raise ValueError
+                    if "request" in row:
+                        request = row["request"]
+                        if not isinstance(request, dict) or not request:
+                            raise ValueError
+                        text = json.dumps(request, ensure_ascii=False, allow_nan=False)
+                        normalized = dict(request=request, gold=gold)
+                    else:
+                        text = row["text"]
+                        if not isinstance(text, str) or not text:
+                            raise ValueError
+                        normalized = dict(text=text, gold=gold)
+                    # The Go scorer checks request labels against decoded scalar
+                    # values, including nested JSON inside tool arguments.
+                    for kind, values in gold.items():
+                        if kind not in allowed or not isinstance(values, list) or any(
+                            not isinstance(v, str) or not v or ("text" in row and v not in text) for v in values
+                        ):
+                            raise ValueError
+                    digest = sha256(text.encode()).digest()
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    raise SystemExit(f"Invalid local annotation at {group}:{n}") from None
+                identity = ("request" in row, digest)
+                if identity in seen:
+                    raise SystemExit(f"Duplicate document at {group}:{n}")
+                seen.add(identity)
+                print(json.dumps(normalized, sort_keys="text" in row), file=output)
+                sources.append((group, n, len(text.splitlines()), group))
+    return sources
+
+
+ERROR_METRICS = ("FP", "FN", "Visible", "Rejected", "false_documents")
+
+
 def check_regression(baseline, current):
     if baseline["input"] != current["input"] or baseline["scores"].keys() != current["scores"].keys():
         raise SystemExit("Incompatible corpus, categories or detection settings")
     regressions = []
-    for group, scores in current["scores"].items():
-        old = baseline["scores"][group]
-        for metric in ("FP", "FN", "Visible", "Rejected", "false_documents"):
-            if scores.get(metric, 0) > old.get(metric, 0):
-                regressions.append(f"{group} {metric}: {old.get(metric, 0)} -> {scores[metric]}")
+    for section in ("scores", "documents"):
+        if (section in baseline) != (section in current):
+            raise SystemExit("Incompatible per-document settings")
+        for group, scores in current.get(section, {}).items():
+            old = baseline[section].get(group, {})
+            for metric in ERROR_METRICS:
+                if scores.get(metric, 0) > old.get(metric, 0):
+                    regressions.append(f"{group} {metric}: {old.get(metric, 0)} -> {scores[metric]}")
     if regressions:
         raise SystemExit("Detection regressions:\n" + "\n".join(regressions))
 
@@ -163,28 +220,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
     pinned = parser.add_mutually_exclusive_group()
+    pinned.add_argument("--local", action="store_true", help="score local JSONL with text or request and gold category lists")
     pinned.add_argument("--bastion", action="store_true", help="score the pinned v0.2 synthetic log test split")
     pinned.add_argument("--egemma", choices=["dev", "holdout", "reserve"], help="score the pinned credential files")
     parser.add_argument("--misses", type=Path, help="record only source row numbers and missed classes")
     parser.add_argument("--select", help="only score documents matching this local regex; keep original row numbers")
     parser.add_argument("--unlabeled-credentials", action="store_true", help="enable the optional unlabeled credential detector")
     parser.add_argument("--hex-fields", default="", help="comma-separated business fields for 32-digit hex credentials")
+    parser.add_argument("--per-document", action="store_true", help="also gate each document by input position")
     gate = parser.add_mutually_exclusive_group()
     gate.add_argument("--write-baseline", type=Path, help="save aggregate regression counts, never sample values")
     gate.add_argument("--baseline", type=Path, help="fail on additional errors by source and category")
     args = parser.parse_args()
+    if args.per_document and not (args.write_baseline or args.baseline):
+        parser.error("--per-document requires --write-baseline or --baseline")
     try:
         select = re.compile(args.select) if args.select is not None else None
     except re.error as err:
         parser.error(f"invalid --select: {err}")
     totals = defaultdict(Counter)
+    documents = {}
     misses = []
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "input.jsonl"
         with path.open("w") as f:
-            if (args.egemma or args.bastion) and select:
-                parser.error("do not select individual examples from the fixed split")
-            if args.bastion:
+            if (args.egemma or args.bastion or args.local) and select:
+                parser.error("--select is only supported for the multilingual corpus")
+            if args.local:
+                sources = local_corpus(args.paths, f)
+            elif args.bastion:
                 sources = log_corpus(args.paths, f)
             elif args.egemma:
                 sources = credential_corpus(args.paths, f, args.egemma)
@@ -210,9 +274,13 @@ def main():
         if run.returncode:
             raise SystemExit(run.stdout[-1000:])
         scores = (json.loads(row[6:]) for row in run.stdout.splitlines() if row.startswith("SCORE "))
-        for (source, n, lines, group), result in zip(sources, scores, strict=True):
+        for position, ((source, n, lines, group), result) in enumerate(zip(sources, scores, strict=True), 1):
             for kind, score in result.items():
                 negative = not (score["TP"] or score["FN"] or score.get("Rejected"))
+                if args.per_document:
+                    errors = {metric: score[metric] for metric in ERROR_METRICS if score.get(metric)}
+                    if errors:
+                        documents[f"{group}#{position}/{kind}"] = errors
                 totals[group, kind].update(score, documents=1, lines=lines, negatives=int(negative),
                                            false_documents=int(negative and score["FP"] > 0))
                 if score["FN"]:
@@ -226,14 +294,16 @@ def main():
             if kind == "CREDENTIAL":
                 print(f"{source}: {c['Rejected']} rejected / {c['documents']} documents")
         print()
-    print("| 来源 | 文档 | 类别 | TP | FP | FN | 原值可见 | 精确率 % [95% CI] | 召回率 % [95% CI] | FP/千行 | 误报文档/负样本 |")
-    print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| 来源 | 文档 | 类别 | TP | FP | FN | 原值可见 | 拒绝 | 精确率 % [95% CI] | 召回率 % [95% CI] | FP/千行 | 误报文档/负样本 |")
+    print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for (source, kind), c in sorted(totals.items()):
         tp, fp, fn = c["TP"], c["FP"], c["FN"]
-        print(f"| {source} | {c['documents']} | {kind} | {tp} | {fp} | {fn} | {c['Visible']} |",
+        print(f"| {source} | {c['documents']} | {kind} | {tp} | {fp} | {fn} | {c['Visible']} | {c['Rejected']} |",
               interval(tp, tp+fp), "|", interval(tp, tp+fn), "|", f"{1000*fp/c['lines']:.2f} |",
               f"{c['false_documents']}/{c['negatives']} |")
     report = dict(input=identity, scores={f"{g}/{k}": c for (g, k), c in totals.items()})
+    if args.per_document:
+        report["documents"] = documents
     if args.write_baseline:
         args.write_baseline.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     if args.baseline:

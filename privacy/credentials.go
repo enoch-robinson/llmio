@@ -19,12 +19,13 @@ var (
 	// Match query assignments before the free-form alternatives so the
 	// next parameter remains visible to the same rule, even for repeats.
 	queryAPI         = `(?i)[?&]api[_-]?key=([^&#"'\s,;{}<>]+)`
-	queryToken       = `(?i)[?&](?:(?:(?:access|refresh)_)?token|access[_-]?key|(?:(?:client|api)[_-]?)?secret|password|passwd|passphrase|pwd)=([^&#"'\s,;{}<>]+)`
+	queryToken       = `(?i)[?&](?:(?:(?:access|refresh)_)?token|access[_-]?key|(?:(?:client|api)[_-]?)?secret|password|passwd|db[_-]pass|passphrase|pwd)=([^&#"'\s,;{}<>]+)`
 	basicAuth        = regexp.MustCompile(`(?i)\Aauthorization[ \t]*:[ \t]*basic[ \t]+([a-z0-9+/]{4,}={0,2})(?:[\s"';,]|\z)`)
 	envReference     = regexp.MustCompile(`\A\$\{[A-Za-z_][A-Za-z0-9_]*\}(?:[\s;,]|\z)`)
 	envDefault       = regexp.MustCompile(`\A\$\{[A-Za-z_][A-Za-z0-9_]*:?-(?:` + quotedValue + `|([^{}"']+))\}`)
-	secretName       = regexp.MustCompile(`(?i)(?:^|[._-])(?:cv[vc]2?|api[_-]?key|access[_-]?key|private[_-]?key|(?:client[_-]?)?secret|secret[_-]key|token|password|passwd|passphrase|passcode|access[_-]?code|pwd|credential|authorization|mnemonic|seed)$`)
-	assignmentName   = `(?i)(?:api[_-]?key|access[_-]?key|private[_-]?key|(?:\b|_)secret[_-]key|secret|token|password|passwd|passphrase|pwd|credential|authorization|mnemonic|seed|密码|密钥|助记词)`
+	envDefaultPrefix = regexp.MustCompile(`\A\$\{[A-Za-z_][A-Za-z0-9_]*:?-["']?\z`)
+	secretName       = regexp.MustCompile(`(?i)(?:^|[._-])(?:cv[vc]2?|api[_-]?key|access[_-]?key|private[_-]?key|(?:client[_-]?)?secret|secret[_-]key|token|password|passwd|db[_-]pass|passphrase|passcode|access[_-]?code|pwd|credential|authorization|mnemonic|seed)$`)
+	assignmentName   = `(?i)(?:api[_-]?key|access[_-]?key|private[_-]?key|(?:\b|_)secret[_-]key|secret|token|password|passwd|db[_-]pass|passphrase|pwd|credential|authorization|mnemonic|seed|密码|密钥|助记词)`
 	assignmentPrefix = assignmentName + `["']?\s*(?::=|[:=])\s*`
 	assignmentEnd    = regexp.MustCompile(assignmentName + `\z`)
 	assignment       = regexp.MustCompile(queryAPI + "|" + queryToken + "|" + assignmentPrefix + `["']?(?:Bearer\s+)?([^"'\s,;{}]+)`)
@@ -63,9 +64,10 @@ var (
 		` (?:is|ist)[ \t]+` + quotedValue + `|` +
 		`(?: is| ist)?[ \t]+["'(]?([a-z0-9_./+=-]{15,}[a-z0-9_=/-]))`)
 	// An HTTP scheme and its credential must be on the same line.
-	apiScheme = `(?i)apikey[ \t]+(?:` + quotedValue + `|([^"'\s,;{}<>]+))`
-	authKey   = regexp.MustCompile(`(?i)authorization[ \t]*[:=][ \t]*` + apiScheme)
-	authValue = regexp.MustCompile(`\A[ \t]*` + apiScheme)
+	apiScheme   = `(?i)apikey[ \t]+(?:` + quotedValue + `|([^"'\s,;{}<>]+))`
+	authKey     = regexp.MustCompile(`(?i)authorization[ \t]*[:=][ \t]*` + apiScheme)
+	authValue   = regexp.MustCompile(`\A[ \t]*` + apiScheme)
+	authPayload = regexp.MustCompile(`(?i)\A[ \t]*(?:(?:bearer|basic)[ \t]+([a-z0-9._~+/-]+=*)|` + apiScheme + `)[ \t]*\z`)
 	// An explicit access code is often much shorter than an API key.
 	accessCodePrefix = `(?i)\b(?:passcode|access[ _-]?code)(?: is)?["']?[\s:=]+`
 	quotedCode       = regexp.MustCompile(accessCodePrefix + quotedValue)
@@ -385,6 +387,23 @@ func (s *scanner) credentialField(r *ruleScan, key string) {
 		if pair := authValue.FindStringSubmatchIndex(text); pair != nil {
 			s.recordPair(r, "API_KEY", pair, 0, nil)
 		}
+		// Keep the whole-field SECRET decision and its exceptions. Merging
+		// overlapping hits otherwise loses the bare value for later copies.
+		before := len(s.hits)
+		s.record(r, "SECRET", 0, len(text))
+		if pair := authPayload.FindStringSubmatchIndex(text); pair != nil {
+			a, b := capturedSpan(pair)
+			if s.width != nil && s.width.view != nil {
+				view := s.width.view
+				text, a, b = view.raw, view.offset(a), view.offset(b)
+			}
+			s.rememberSensitive(text[a:b])
+			if !s.projection && len(s.hits) > before {
+				// A copy does not acquire a single-category tool permission.
+				s.plan.rememberLiteral(text[a:b], "MIXED")
+			}
+		}
+		return
 	case "db_password":
 		k = "DB_PASSWORD"
 	case "private_key", "privatekey":
@@ -545,7 +564,12 @@ func shellValue(c candidate) (int, int) {
 		return c.start, c.end
 	}
 	suffix := c.text[c.start:]
-	if envReference.MatchString(suffix) {
+	if strings.HasPrefix(suffix, "${{") {
+		if a, b, ok := workflowValue(c.text, c.start); ok {
+			return a, b
+		}
+	}
+	if envReference.MatchString(suffix) || envDefaultPrefix.MatchString(suffix) {
 		return 0, 0
 	}
 	if pair := envDefault.FindStringSubmatchIndex(suffix); pair != nil {

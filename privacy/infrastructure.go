@@ -7,7 +7,10 @@ import (
 
 // Preserve both decisions if the categories have independent actions,
 // exceptions or tool permissions. Only identical default spans collapse.
-func (s *scanner) mailbox(r *ruleScan, a, b int) {
+func (s *scanner) mailbox(r *ruleScan, a, at, b int) {
+	if r.versionReference(a, at, b) {
+		return
+	}
 	p := r.policy
 	s.hit(p, r.text, "EMAIL", a, b)
 	if p.Infrastructure && p.Personal && len(p.Tools) == 0 && len(p.fields) == 0 && len(p.Allow) == 0 &&
@@ -69,8 +72,8 @@ func (s *scanner) infrastructure(r *ruleScan) {
 		if c.start != c.fullStart {
 			return c.start, c.end
 		}
-		if strings.Contains(c.value(), "@") {
-			return c.keep(!r.mailboxes[[2]int{c.start, c.end}])
+		if i := strings.IndexByte(c.value(), '@'); i >= 0 {
+			return c.keep(!r.mailboxes[[2]int{c.start, c.end}] && !r.versionReference(c.start, c.start+i, c.end))
 		}
 		addr, err := netip.ParseAddr(c.value())
 		return c.keep(err == nil && addr.Is4() && !mapped[c.start])

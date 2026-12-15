@@ -54,6 +54,38 @@ func TestRegionalEvidence(t *testing.T) {
 	}
 }
 
+func TestServiceKeyContext(t *testing.T) {
+	const value = "tN3vgW0cSaxv4HKet25Gz8Mm"
+	cfg := policy()
+	cfg.UnlabeledCredentials = true
+	e := engineFor(t, cfg)
+	// A base62 suffix of a longer quoted secret must not turn the exact
+	// assignment into a partial, overlapping credential hit.
+	p := e.Match(1, "m")
+	inspect(t, p, `{"text":"{\"service_api_key\": \"=zrpk2gtmbxvqhf90nryoetwlpm73n5hjxtcrnvu\"}"}`)
+	if p.MaskedCredentialCounts()["API_KEY"] != 1 {
+		t.Error("lost exact assignment evidence", p.Counts)
+	}
+	for _, input := range []string{
+		`{"content":"export WIDGET_KEY=` + value + `"}`,
+		`{"content":"{\"widget_key\": \"` + value + `\"}"}`,
+		`{"widget_key":"` + value + `"}`,
+		`{"content":"widget_key=g7bhtkjr8dxq5n0stwek7xzv"}`,
+	} {
+		p := e.Match(1, "m")
+		out := inspect(t, p, input)
+		if !bytes.Contains(out, []byte(Prefix+"API_KEY:")) || p.Counts["API_KEY"] != 1 {
+			t.Errorf("missing service key: %v", p.Counts)
+		}
+	}
+	for _, field := range []string{"trace_id", "cache_key", "public_key", "public-key", "partition_key", "primary_key", "sort_key", "object_key", "key_id"} {
+		raw := `{"content":"` + field + `=` + value + `"}`
+		if string(inspect(t, e.Match(1, "m"), raw)) != raw {
+			t.Error(field)
+		}
+	}
+}
+
 func TestEntropyFallback(t *testing.T) {
 	const token = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZ"
 	raw := contextPayload(t, "signing_key: "+token)

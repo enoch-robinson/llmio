@@ -8,9 +8,11 @@ import (
 // One policy, one scalar. Explicit matches must stay local to this policy:
 // warn, observe and field exceptions may all leave scanner.hits empty.
 type ruleScan struct {
-	policy    *compiled
-	labeled   map[match]bool
-	mailboxes map[[2]int]bool
+	key            string
+	checkUnlabeled bool
+	policy         *compiled
+	labeled        map[match]bool
+	mailboxes      map[[2]int]bool
 	*scalarIndex
 }
 
@@ -30,13 +32,9 @@ type scalarIndex struct {
 	indexedAssignments bool
 }
 
-func (r *ruleScan) scanUnlabeled() bool {
-	return r.policy.UnlabeledCredentials && r.flags&flagDigit != 0 && r.flags&flagUpper != 0 && len(r.text) >= 8
-}
-
 func (s *scanner) record(r *ruleScan, kind string, a, b int) {
 	s.hit(r.policy, r.text, kind, a, b)
-	if (kind == "SECRET" || kind == "API_KEY") && b-a >= 8 && r.scanUnlabeled() {
+	if (kind == "SECRET" || kind == "API_KEY") && b-a >= 8 && r.checkUnlabeled {
 		if r.labeled == nil {
 			r.labeled = make(map[match]bool)
 		}
@@ -127,7 +125,7 @@ func (s *scanner) personal(r *ruleScan, key string) {
 		s.postalAddresses(r)
 	}
 	if flags&flagMAC != 0 && len(text) >= 17 && macHint(text) {
-		s.apply(r, "MAC", mac, nil)
+		s.apply(r, "MAC", mac, macCandidate)
 	}
 }
 
@@ -155,11 +153,11 @@ func (s *scanner) numbers(r *ruleScan, key string) {
 	}
 	dense, bank := numericCandidates(text)
 	if dense && hasDigits(text, 8) {
-		s.apply(r, "PHONE", phone, phoneCandidate)
+		s.apply(r, "PHONE", phone, r.phoneCandidate)
 		if has(text, "(0", "-") {
 			s.apply(r, "PHONE", recordPhone, completePhoneField)
 		}
-		s.apply(r, "CARD", card, validCard)
+		s.apply(r, "CARD", card, r.validCard)
 		if strings.Contains(text, "62") && len(text) >= 35 {
 			s.adjacentCards(r.policy, text)
 		}
@@ -194,11 +192,28 @@ func (s *scanner) numbers(r *ruleScan, key string) {
 	}
 }
 
-func phoneCandidate(c candidate) (int, int) {
+func (r *ruleScan) phoneCandidate(c candidate) (int, int) {
+	if len(c.value()) == 11 && c.value()[0] == '1' && hasDigits(c.value(), 11) {
+		switch c.numericField(r.key) {
+		case "size", "file_size", "filesize", "size_bytes", "content-length", "content_length":
+			return 0, 0
+		}
+	}
 	return c.keep(!interchangeReference(c.text, c.start, c.end))
 }
 func validIdentity(c candidate) (int, int) { return c.keep(idCheck(c.value())) }
-func validCard(c candidate) (int, int)     { return c.keep(luhn(c.value())) }
+
+func (r *ruleScan) validCard(c candidate) (int, int) {
+	if !luhn(c.value()) {
+		// A preceding quantity may be consumed by the grouped-card regexp.
+		// Recover a complete 16-digit PAN rather than masking the quantity.
+		if _, tail, ok := strings.Cut(c.value(), " "); ok && len(tail) == 16 && hasDigits(tail, 16) && luhn(tail) {
+			return c.end - 16, c.end
+		}
+		return 0, 0
+	}
+	return c.keep(!c.processMemory() && !c.moduleTimestamp() && !c.numericMetadata(r.key))
+}
 
 // Avoid double counting a card already found by the generic Luhn rule.
 func unmatchedCard(c candidate) (int, int) { return c.keep(!luhn(c.value())) }

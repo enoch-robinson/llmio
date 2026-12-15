@@ -210,11 +210,22 @@
 - 相邻的 XML `<name>`、`<value>`（含命名空间）可提供 API Key、密码和护照的字段上下文；中间有其他元素时，不把后面的值当作该字段。`{12:API_KEY}`、`{12:PHONE}` 等报文标签也可触发检查。单段域名的邮箱需要明确的 `Email:` 等标签。
 - 对粘连的银行报文账号，按完整字段、已知国家长度和 IBAN 校验和判断；无标签的常规意大利税号（`SSN`）还要求编码日期和校验字母有效。表格若缺一个单元格，仅在最后一列表头明确为卡号、末值具有完整分组且未标为其他敏感列时，尝试补识别错位的卡号。
 
+### 代码和工具输出中的上下文
+
+- 代码中区分声明、变量引用和硬编码值。例如 `token = await getSecret() ?? 'test-only'` 保护默认值，`token: ${{ secrets.CI_TOKEN }}` 中的引用不作为密钥。`DB_PASS` 按密码字段处理。结构化字符串、带引号的密码和 URL 查询参数不能仅因内容是 `null` 或 `string` 而放行。
+- 依赖版本、工作流 `uses:` 引用和 Go 伪版本会结合边界判断。`cargo-deny@0.20.2` 不作为邮箱或远程主机，但明确的邮箱字段、SSH 目标和 IPv4 地址仍需检查。
+- 数字候选结合相邻字段、时间单位和进程表列判断。例如 `ps aux` 的内存列、常见 Prometheus 指标行末的毫秒时间戳，即使拼成通过校验的数字，也不应当作卡号。`build_id` 中的 14 位日期时间需通过日历校验。对 `request_id`、`snowflake_id` 中以 1 开头的 19 位连续数字按请求标识处理，这是启发式判断，不验证 ID 来源。普通 `id` 和 `order_id` 不享受这一例外。其他字段确认的敏感值仍会触发同值保护。
+- 环境变量查找支持常见的 `process.env["APP_TOKEN"]`、Python `os.getenv(..., default=...)` 和 Java `System.getProperty`。链式 `||`、`??` 和 `or` 查找会继续检查后面的硬编码默认值，共用 12 步解析上限。
+
+这些判断只覆盖常见语法，不能完整解析任意代码。建议试算时同时放入工具输出和真实值的合成替身，核对实际替换范围。
+
 ### 识别无标签的疑似凭据
 
 策略中的「识别无标签的疑似密钥和密码」（`unlabeled_credentials`）默认关闭，可独立于「密钥、凭据与密码」启用。它根据 ASCII 串的长度、字符种类、大小写切换、数字和符号等特征判定：长混合大小写十六进制串或复杂令牌按 `API_KEY` 处理，短复杂密码按 `SECRET` 处理。沿用这些类别的动作、例外和恢复权限。
 
 无标签模式还会单独检查 `shpat_`、`sk_ant_`、`sk_test_`、`tok_`、`api_`、`secret_` 后的值。仅前缀不够，后缀需满足长度、数字、大小写和字符变化要求。
+
+对于 `服务名_key`、`服务名-key` 这类不明确的字段，完整赋值可作为额外证据，补充识别 24–64 位、含小写字母和数字且字符分布足够分散的字母数字串。`cache_key`、`public_key` 等业务键不提供这项证据。独立命中的显式凭据仍按策略处理。
 
 分享、重置和授权链接中的短码可能只在特定用途下才是凭据。无标签模式会对 `share`、`reset`、`callback`、`authorize` 路径末段下的 `access`、`code`、`k`、`t` 参数检查复杂度，向前最多查看 512 字节。参数名和相邻字段不计入复杂度。
 
@@ -293,7 +304,26 @@ python3 -B tools/privacy/evaluate.py --bastion "$d/test.jsonl" --unlabeled-crede
 python3 -B tools/privacy/evaluate.py --bastion "$d/test.jsonl" --unlabeled-credentials --baseline "$d/baseline.json"
 ```
 
-基线保存归一化输入的 SHA-256、检测选项和分来源、类别的计数，不写入样本或命中原值。数据或选项不一致、任一来源和类别的 FP、FN、完整原值可见数、拒绝数或负样本误报文档数增加时，命令以非零状态退出。负样本仅指该类别没有标注且未被拒绝的文档。该检查比较分组计数；同一组内部增减相抵时仍需复核差异。基础模式与增强模式需分别保存基线。
+基线保存归一化输入的 SHA-256、检测选项和分来源、类别的计数，不写入样本或命中原值。数据或选项不一致、任一来源和类别的 FP、FN、完整原值可见数、拒绝数或负样本误报文档数增加时，命令以非零状态退出。负样本仅指该类别没有标注且未被拒绝的文档。基础模式与增强模式需分别保存基线。
+
+两次命令都加 `--per-document` 可防止同组内不同文档的错误增减相抵。此时基线另存有错误的文档序号、类别和错误计数。序号从 1 开始，按归一化输入顺序计算。单份文档内部仍按类别计数，不比较具体命中位置。
+
+本地业务场景可用 `--local` 输入 JSONL，每行一个独立文本 `text` 或请求对象 `request`，二选一。用保留原格式的合成替身标注，包括应保留原样的负例：
+
+```jsonl
+{"text":"http_requests_total 1 1765800000007","gold":{"CARD":[]}}
+{"text":"const token = process.env.FIRST || process.env.SECOND || 'demo-only'","gold":{"CREDENTIAL":["demo-only"]}}
+{"request":{"messages":[{"role":"tool","content":"{\"password\":\"demo-only\"}"}],"metadata":{"ref":"demo-only"}},"gold":{"CREDENTIAL":["demo-only"],"CARD":[]}}
+```
+
+```sh
+python3 -B tools/privacy/evaluate.py --local "$d/cases.jsonl" --per-document --write-baseline "$d/local-base.json"
+python3 -B tools/privacy/evaluate.py --local "$d/cases.jsonl" --per-document --baseline "$d/local-base.json"
+```
+
+仅评分 `gold` 写明的类别，空数组表示该类没有敏感值。标注值必须在正文或解码后的单个标量值中完整出现，相同输入不能重复。`CREDENTIAL` 同时生成 `CREDENTIAL_EXACT` 统计。各文件按参数顺序命名为 `local-1`、`local-2` 等。
+
+`request` 模式对整个 JSON 对象执行隐私检查和转发前复查，不调用外部供应商或协议转换器。标注和可见性检查会解码工具参数、返回值里的嵌套 JSON 字符串（最多 8 层），不拼接不同字段。同一标注值在请求内只计一次，任一副本完整可见即记为可见。因不可改写字段而被拒绝的请求单列，既不计检测成功，也不计为原值可见。可直接运行 `python3 -B tools/privacy/evaluate.py --local tools/privacy/requests.jsonl`。
 
 ### 大词典与正则预筛选
 

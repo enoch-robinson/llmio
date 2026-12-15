@@ -171,7 +171,7 @@ func (s *scanner) emails(r *ruleScan) {
 				}
 				growAt = -1
 			}
-			s.mailbox(r, mailboxStart(text, a, i, b), b)
+			s.mailbox(r, mailboxStart(text, a, i, b), i, b)
 			if s.err != nil {
 				return
 			}
@@ -193,7 +193,7 @@ func (s *scanner) emails(r *ruleScan) {
 		}
 		if pair != nil {
 			left, right := a+pair[0], a+pair[1]
-			s.mailbox(r, mailboxStart(text, left, i, right), right)
+			s.mailbox(r, mailboxStart(text, left, i, right), i, right)
 		}
 		start = i + 1
 		if s.err != nil {

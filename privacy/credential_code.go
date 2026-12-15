@@ -9,8 +9,9 @@ import (
 // Unknown syntax uses the original credential rule. No whole code block,
 // language or message role ever becomes exempt.
 type expression struct {
-	text string
-	pos  int
+	text  string
+	pos   int
+	steps int
 }
 
 func (x *expression) rest() string { return x.text[x.pos:] }
@@ -45,9 +46,9 @@ func (x *expression) reference(ok bool) (int, int, bool) {
 		return 0, 0, false
 	}
 	x.space()
-	if x.take("??") || x.take("||") || x.take("or ") {
-		x.space()
-		return x.literal()
+	if x.take("??") || x.take("||") || x.take("or ") || x.take("or\t") {
+		// Chained lookups share the same step limit as nested calls.
+		return x.value()
 	}
 	return 0, 0, x.pos == len(x.text) || strings.IndexByte("\r\n,;)}", x.text[x.pos]) >= 0 || x.take("//") || x.take("#")
 }
@@ -71,7 +72,7 @@ func (x *expression) declaration() bool {
 		return false
 	}
 	x.space()
-	return x.pos < len(x.text) && strings.IndexByte(",;})=", x.text[x.pos]) >= 0
+	return x.pos == len(x.text) || strings.IndexByte(",;})=\r\n", x.text[x.pos]) >= 0
 }
 
 func (x *expression) envName() bool {
@@ -88,6 +89,25 @@ func (x *expression) envName() bool {
 
 var codeLiteral = regexp.MustCompile(`\A` + quotedValue)
 
+// Only a complete lookup is syntax. Keep unknown arguments eligible for
+// credential detection, including the second argument of a header lookup.
+var headerLookup = regexp.MustCompile(`\A(?:"[a-zA-Z0-9_-]{1,80}"|'[a-zA-Z0-9_-]{1,80}')`)
+var propertyLookup = regexp.MustCompile(`\A"[a-zA-Z_][a-zA-Z0-9_.-]{0,127}"`)
+var workflowLookup = regexp.MustCompile(`\A\$\{\{[ \t]*(?:secrets|env|vars|inputs|github)\.[A-Za-z_][A-Za-z0-9_]*[ \t]*`)
+
+func workflowValue(text string, start int) (int, int, bool) {
+	pair := workflowLookup.FindStringIndex(text[start:])
+	if pair == nil {
+		return 0, 0, false
+	}
+	x := expression{text: text, pos: start + pair[1]}
+	if x.take("||") {
+		x.space()
+		return x.literal()
+	}
+	return x.reference(x.take("}}"))
+}
+
 // Return the exact source span, preserving escapes and call punctuation.
 // An existing redaction marker splits a recheck just after an opening quote.
 func (x *expression) literal() (int, int, bool) {
@@ -103,7 +123,8 @@ func (x *expression) literal() (int, int, bool) {
 
 func (x *expression) value() (int, int, bool) {
 	// Bound nested constructors and chained calls independently of body size.
-	for range 12 {
+	for x.steps < 12 {
+		x.steps++
 		x.space()
 		if x.pos == len(x.text) {
 			break
@@ -120,6 +141,9 @@ func (x *expression) value() (int, int, bool) {
 		if first == "" {
 			break
 		}
+		if first == "await" && (x.take(" ") || x.take("\t")) {
+			continue
+		}
 		last := first
 		for x.take(".") || x.take("::") {
 			last = x.ident()
@@ -128,7 +152,11 @@ func (x *expression) value() (int, int, bool) {
 			}
 		}
 		name := x.text[start:x.pos]
-		if name == "os.environ" && x.take("[") {
+		if (name == "None" || name == "null" || name == "nil") &&
+			(x.pos == len(x.text) || strings.IndexByte(" \t\r\n,;)}", x.text[x.pos]) >= 0) {
+			return x.reference(true)
+		}
+		if (name == "os.environ" || name == "process.env") && x.take("[") {
 			return x.reference(x.envName() && x.take("]"))
 		}
 		if !x.take("(") {
@@ -146,13 +174,36 @@ func (x *expression) value() (int, int, bool) {
 			break
 		}
 		x.space()
+		lookup := false
 		switch name {
+		case "System.getProperty":
+			if pair := propertyLookup.FindStringIndex(x.rest()); pair != nil {
+				x.pos += pair[1]
+				lookup = true
+			}
 		case "getenv", "os.getenv", "os.Getenv", "os.environ.get", "System.getenv", "env::var", "std::env::var":
-			if !x.envName() {
+			lookup = x.envName()
+			if !lookup {
 				return 0, 0, false
 			}
+		case "headers.get", "request.headers.get", "context.request.headers.get", "req.headers.get":
+			if pair := headerLookup.FindStringIndex(x.rest()); pair != nil {
+				x.pos += pair[1]
+				lookup = true
+			}
+		}
+		if lookup {
 			x.space()
 			if x.take(",") {
+				if name == "os.getenv" {
+					x.space()
+					if x.take("default") {
+						x.space()
+						if !x.take("=") {
+							return 0, 0, false
+						}
+					}
+				}
 				continue
 			}
 		}
@@ -179,6 +230,23 @@ func codeAssignment(c candidate) (int, int, bool) {
 	x := expression{text: c.text, pos: c.start}
 	switch prefix[len(prefix)-1] {
 	case ':':
+		// ${TOKEN:-value} is also seen as an inner "TOKEN: -value"
+		// assignment. Both matches must refer to the same literal, never
+		// the '-' operator left behind when rechecking a masked value.
+		if strings.HasPrefix(x.rest(), "-") {
+			left := max(0, c.fullStart-96)
+			i := strings.LastIndex(c.text[left:c.fullStart], "${")
+			if i >= 0 && envDefaultPrefix.MatchString(c.text[left+i:c.start+1]) {
+				base := left + i
+				if x.rest() == "-" {
+					return 0, 0, true
+				}
+				if pair := envDefault.FindStringSubmatchIndex(c.text[base:]); pair != nil {
+					a, b := capturedSpan(pair)
+					return base + a, base + b, true
+				}
+			}
+		}
 		// RE2 may backtrack to ':' when a Go := value is already masked.
 		if c.value() == "=" && len(prefix) == len(left) {
 			return 0, 0, true
@@ -196,7 +264,10 @@ func codeAssignment(c candidate) (int, int, bool) {
 	case '=':
 		// Compact dotenv values can themselves contain dots and parentheses.
 		if len(prefix) == len(left) && !strings.HasSuffix(prefix, " =") && !strings.HasSuffix(prefix, ":=") &&
-			!strings.HasPrefix(x.rest(), "os.environ.get(") && !strings.HasPrefix(x.rest(), "os.getenv(") {
+			!strings.HasPrefix(x.rest(), "os.environ.get(") && !strings.HasPrefix(x.rest(), "os.getenv(") &&
+			!strings.HasPrefix(x.rest(), "os.environ[") && !strings.HasPrefix(x.rest(), "process.env[") &&
+			!strings.HasPrefix(x.rest(), "process.env.") && !strings.HasPrefix(x.rest(), "System.getProperty(") &&
+			!strings.HasPrefix(x.rest(), "await ") {
 			return 0, 0, false
 		}
 	default:

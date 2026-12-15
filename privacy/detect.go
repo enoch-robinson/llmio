@@ -603,6 +603,8 @@ func (index *scalarIndex) init(text string, flags uint16) {
 }
 
 func (s *scanner) builtins(r *ruleScan, key string) {
+	r.key = key
+	r.checkUnlabeled = r.shouldScanUnlabeled()
 	p := r.policy
 	var start time.Time
 	credentials := p.Secrets || p.UnlabeledCredentials || p.hexFields != nil
@@ -621,7 +623,7 @@ func (s *scanner) builtins(r *ruleScan, key string) {
 		s.auditRule = "hex"
 		s.hexCredentials(r, key)
 	}
-	if r.scanUnlabeled() && s.err == nil {
+	if r.checkUnlabeled && s.err == nil {
 		s.auditRule = "unlabeled"
 		s.unlabeled(p, r.text, key, r.labeled)
 	}

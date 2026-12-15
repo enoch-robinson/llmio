@@ -15,19 +15,30 @@ var credentialBytes = func() (table [256]bool) {
 	return
 }()
 
+func (r *ruleScan) shouldScanUnlabeled() bool {
+	if !r.policy.UnlabeledCredentials || r.flags&flagDigit == 0 || len(r.text) < 8 {
+		return false
+	}
+	// Lowercase base36 service keys can lack capitals even in the field name.
+	return r.flags&flagUpper != 0 || len(r.text) >= 24 &&
+		(serviceKeyLabel(strings.ToLower(r.key)) || has(r.text, "_key", "-key"))
+}
+
 func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]bool) {
-	for i := 0; i < len(text); {
+	for i := 0; i < len(text); i++ {
 		if !credentialBytes[text[i]] {
-			i++
 			continue
 		}
 		if text[i] == '-' || text[i] == 's' || text[i] == 'e' {
 			if n := publicEncoding(text[i:]); n > 0 {
-				i += n
+				i += n - 1
 				continue
 			}
 		}
 		start := i
+		// The first byte was checked above. The loop increment consumes
+		// the delimiter after the run, keeping i as the exclusive end.
+		i++
 		for i < len(text) && credentialBytes[text[i]] {
 			i++
 		}
@@ -80,9 +91,15 @@ func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]boo
 			kind = "API_KEY"
 		}
 		if kind == "" {
-			if why := randomEvidence(v); why.score() >= evidenceThreshold &&
+			if why := randomEvidence(v); why&entropyEvidence != 0 &&
 				!labeled[match{start: start, end: end, kind: "SECRET"}] && !labeled[match{start: start, end: end, kind: "API_KEY"}] {
-				if cue := credentialCue(text, key, start, end); cue != 0 {
+				var cue evidence
+				if len(v) >= 32 && why&variationEvidence != 0 {
+					cue = credentialCue(text, key, start, end)
+				} else if serviceKeyAssignment(text, key, start, end) {
+					cue = labelEvidence
+				}
+				if cue != 0 {
 					s.assess(p, text, "API_KEY", "random_token", start, end, why|cue)
 				}
 				if s.err != nil {
@@ -287,11 +304,10 @@ var entropyMass = func() (mass [65]float64) {
 	return
 }()
 
-// Only consider additional base62 candidates missed by the existing shapes.
-// High entropy alone is not sufficient: require frequent class changes and
-// exclude obvious identifiers, digest alphabets and sequential test strings.
+// Only consider base62 candidates missed by the existing shapes. Short or
+// lowercase tokens require a complete service key assignment at the caller.
 func randomEvidence(v string) evidence {
-	if len(v) < 32 || len(v) > 64 {
+	if len(v) < 24 || len(v) > 64 {
 		return 0
 	}
 	var freq [128]uint8
@@ -338,14 +354,20 @@ func randomEvidence(v string) evidence {
 		}
 		repeated += entropyMass[n] - entropyMass[n-1]
 	}
-	if hex || upper < 6 || lower < 6 || digits < 3 {
+	if hex || lower < 6 || digits < 3 {
 		return 0
 	}
 	why := formatEvidence
-	if changes*2 >= len(v) {
+	if upper >= 6 && changes*2 >= len(v) {
 		why |= variationEvidence
 	}
-	if entropyMass[len(v)]-repeated >= 4.5*float64(len(v)) {
+	minEntropy := 4.5
+	if upper == 0 {
+		minEntropy = 4.0
+	} else if len(v) < 32 {
+		minEntropy = 4.2
+	}
+	if entropyMass[len(v)]-repeated >= minEntropy*float64(len(v)) {
 		why |= entropyEvidence
 	}
 	return why
@@ -375,11 +397,41 @@ func identifierLabel(label string) bool {
 	if strings.HasSuffix(label, "_id") || strings.HasSuffix(label, "-id") {
 		return true
 	}
+	if strings.HasSuffix(label, "-key") {
+		label = label[:len(label)-4] + "_key"
+	}
 	switch label {
-	case "id", "traceid", "requestid", "orderid", "spanid", "buildid", "checksum", "digest", "sha1", "sha256", "sha384", "sha512", "commit", "uuid", "etag", "md5", "fingerprint", "wallet_address", "ssh-ed25519", "ssh-rsa":
+	case "id", "traceid", "requestid", "orderid", "spanid", "buildid", "checksum", "digest", "sha1", "sha256", "sha384", "sha512", "commit", "uuid", "etag", "md5", "fingerprint", "wallet_address", "ssh-ed25519", "ssh-rsa", "cache_key", "public_key", "partition_key", "primary_key", "sort_key", "object_key":
 		return true
 	}
 	return false
+}
+
+func serviceKeyLabel(label string) bool {
+	return (strings.HasSuffix(label, "_key") || strings.HasSuffix(label, "-key")) && !identifierLabel(label)
+}
+
+func serviceKeyAssignment(text, key string, start, end int) bool {
+	if start == 0 && end == len(text) {
+		return serviceKeyLabel(strings.ToLower(key))
+	}
+	left := text[max(0, start-64):start]
+	if len(left) > 0 && (left[len(left)-1] == '"' || left[len(left)-1] == '\'') {
+		if end == len(text) || text[end] != left[len(left)-1] {
+			return false
+		}
+		left = left[:len(left)-1]
+	} else if !tokenBoundary(candidate{text: text, end: end}) {
+		return false
+	}
+	left = strings.TrimRight(left, " \t")
+	if len(left) < 2 || (left[len(left)-1] != '=' && left[len(left)-1] != ':') {
+		return false
+	}
+	name := strings.TrimRight(left[:len(left)-1], " \t")
+	name = strings.TrimSuffix(strings.TrimSuffix(name, `"`), `'`)
+	name = name[strings.LastIndexAny(name, " \t\r\n,{\"'")+1:]
+	return len(name) > 4 && serviceKeyLabel(strings.ToLower(name))
 }
 
 func credentialCue(text, key string, start, end int) evidence {

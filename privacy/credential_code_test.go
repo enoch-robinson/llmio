@@ -17,6 +17,20 @@ func TestCredentialCodeExpressions(t *testing.T) {
 		cfg.Actions = map[string]Action{"SECRET": {Action: "block"}, "API_KEY": {Action: "block"}}
 		e := engineFor(t, cfg)
 		for _, text := range []string{
+			"const secret = await getSecret();\nconst data = await fetch(url);",
+			"token: string\nname: string",
+			"password: &str\ntoken: Option<String>",
+			"password = null\nfoo = null",
+			"token = None",
+			"token: ${{ secrets.CI_TOKEN }}\nrun: echo $HOME",
+			"Authorization: Bearer ${{ secrets.API_KEY }}",
+			`token = context.request.headers.get('Authorization')`,
+			`const apiKey = await request.headers.get("X-API-Key");`,
+			`DB_PASS=${PGPASSWORD}`,
+			`DB_PASS = os.getenv("DB_PASS")`,
+			`const token = process.env["APP_TOKEN"];`,
+			`const token = process.env.FIRST || process.env.SECOND;`,
+			`String password = System.getProperty("db.password");`,
 			`struct CredentialInput { api_key: String, secret: String, }`,
 			`let mut credential = seeded_state();`,
 			`let token = config.token;`,
@@ -59,6 +73,32 @@ func TestCredentialCodeExpressions(t *testing.T) {
 func TestCredentialCodeLiterals(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, tc := range []struct{ before, value, after string }{
+		{`token = await getSecret() ?? '`, `test-only`, `'`},
+		{`const token = process.env["APP_TOKEN"] ?? "`, `test-only`, `";`},
+		{`const token=process.env.APP_TOKEN||"`, `test-only`, `";`},
+		{`password=os.environ["DB_PASS"] or "`, `test-only`, `"`},
+		{`password = os.getenv("DB_PASS", default = "`, `test-only`, `")`},
+		{`const token = process.env.FIRST || process.env.SECOND || "`, `test-only`, `";`},
+		{`password = os.getenv("DB_PASS", default="`, `test-only`, `")`},
+		{`String password = System.getProperty("db.password", "`, `test-only`, `");`},
+		{`password = os.getenv("DB_PASS") or os.getenv("PASS") or "`, `test-only`, `"`},
+		{`api_key=await getSecret() || "`, `fallback-246`, `"`},
+		{`password = await lookup("`, `demo456!pass`, `")`},
+		{`token = request.headers.get('Authorization', '`, `test-only`, `')`},
+		{`token = request.headers.get('Authorization') or '`, `fallback-123`, `'`},
+		{`token: ${{ secrets.CI_TOKEN || '`, `fallback-246`, `' }}`},
+		{`token = "`, `await`, `"`},
+		{`password = "`, `null`, `"`},
+		{`token: "`, `string`, `"`},
+		{`password=`, `None`, ``},
+		{`password = `, `null#2026`, ``},
+		{`https://example.org/?db_pass=`, `test-only`, `&limit=9`},
+		{`https://example.org/?token=`, `null`, `&limit=9`},
+		{`DB_PASS="`, `test-only`, `"`},
+		{`DB_PASS=${DB_PASS:-`, `fallback-246`, `}`},
+		{`token=${TOKEN:-`, `fallback-246`, `}`},
+		{`db_pass = os.getenv("DB_PASS", "`, `test-only`, `")`},
+		{`password = `, `await`, ``},
 		{`mut().unwrap().secret = TextEdit::new("`, `test-secret`, `");`},
 		{`let secret = Some(String::from("`, `demo456!pass`, `"));`},
 		{`token = std::env::var("TOKEN").unwrap_or("`, `fallback-123`, `");`},
@@ -107,6 +147,9 @@ func TestCredentialToolCodeAndPolicy(t *testing.T) {
 	for _, input := range []string{
 		strings.Replace(raw, "test-secret", "another-value", 1),
 		`{"secret":"seeded_state()"}`,
+		`{"db_pass":"short"}`,
+		`{"token":"string"}`,
+		`{"password":"null"}`,
 		`{"messages":[{"role":"tool","content":"let password = \"get_password()\";"}]}`,
 	} {
 		if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(input)); err != Blocked {
