@@ -169,3 +169,73 @@ func TestHistoryBudgetAndExpiration(t *testing.T) {
 		t.Fatal(profile, err)
 	}
 }
+
+func TestHistoryLongObjectGuards(t *testing.T) {
+	e := engineFor(t, policy())
+	for _, field := range []string{
+		`"type":"redacted_thinking"`, `"\u0074ype":"input_file"`,
+		`"thought":true`, `"th\u006fught":true`,
+		`"thoughtSignature":"signed"`, `"thought_signature":"signed"`,
+		`"thought\u0053ignature":"signed"`, `"\u0074hought_signature":"signed"`,
+	} {
+		for _, size := range []int{0, 512, 4000} {
+			raw := fmt.Sprintf(`{"messages":[{"content":"%salice@example.org",%s}]}`, strings.Repeat(" ", size), field)
+			p := e.Match(1, "m")
+			if _, err := p.Inspect(t.Context(), []byte(raw)); err != Opaque {
+				t.Fatalf("%s size %d: %v", field, size, err)
+			}
+		}
+	}
+}
+
+func TestHistoryShortSegments(t *testing.T) {
+	e := engineFor(t, policy())
+	p := e.Match(1, "m")
+	raw := `{"messages":[{"role":"user","content":"password = \"example-919\""}]}`
+	out := inspect(t, p, raw)
+	tag := p.known["example-919"]
+	if tag == "" {
+		t.Fatal("expected mapping")
+	}
+	// A repeated safe prefix must not exempt new bytes after a marker
+	// or an unknown marker in the next message.
+	msg := fmt.Sprintf(`{"content":"password = \"%s\""}`, tag)
+	repeated := `{"messages":[` + strings.Repeat(msg+`,`, 8) + `{"content":"password = \"` + tag + `\" token = \"different-777\""}]}`
+	checked, err := p.Recheck(t.Context(), []byte(repeated), "", 1, "m")
+	if err != nil || p.Profile.Local == 0 || strings.Contains(string(checked), "different-777") || strings.Count(string(checked), tag) != 9 {
+		t.Fatal(err, p.Profile)
+	}
+	if _, err = p.Recheck(t.Context(), []byte(strings.Replace(string(out), tag, Prefix+"unknown]]", 1)), "", 1, "m"); err != Opaque {
+		t.Fatal("unverified marker", err)
+	}
+}
+
+func TestPropagationFilter(t *testing.T) {
+	p := engineFor(t, policy()).Match(1, "m")
+	s := scanner{ctx: t.Context(), plan: p, knownOnly: true}
+	for i := range 32 {
+		v := fmt.Sprintf("value%02d.example", i)
+		if _, err := s.tag(match{kind: "SECRET"}, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clean := strings.Repeat("other words ", 200)
+	if err := s.detect(clean, "content"); err != nil || len(s.hits) != 0 || p.work != 32*len(clean) {
+		t.Fatal(err, p.work)
+	}
+	if err := s.detect(clean+"value23.example", "content"); err != nil || len(s.hits) != 1 || s.hits[0].start != len(clean) {
+		t.Fatal(err, s.hits)
+	}
+	// Dictionary growth must invalidate both length and shared suffix.
+	if _, err := s.tag(match{kind: "SECRET"}, "tiny"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.detect("tiny", "content"); err != nil || len(s.hits) != 2 {
+		t.Fatal(err, s.hits)
+	}
+	s.literals = literalFilter{}
+	p.work = (256 << 20) - 1
+	if err := s.detect("x", "content"); err != Limit {
+		t.Fatal("work budget", err)
+	}
+}

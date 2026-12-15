@@ -297,7 +297,11 @@ func has(s string, needles ...string) bool {
 }
 
 type scanner struct {
+	width                          *widthMatches
 	history                        historyScan
+	shortClean                     [8]cleanScalar
+	nextClean                      int
+	literals                       literalFilter
 	cleanText, cleanKey            string
 	cleanCount                     int
 	container                      string
@@ -338,12 +342,29 @@ func (s *scanner) rememberSensitive(value string) {
 }
 
 func (s *scanner) hit(policy *compiled, text, kind string, start, end int) {
+	s.hitWithEvidence(policy, text, kind, start, end, 0)
+}
+func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, end int, why evidence) {
 	if s.err != nil || start >= end {
 		return
 	}
 	p := s.plan
+	if w := s.width; w != nil {
+		if v := w.view; v != nil {
+			text, start, end = v.raw, v.offset(start), v.offset(end)
+			if w.seen[match{start: start, end: end, kind: kind}] {
+				return
+			}
+		} else {
+			if len(w.seen) >= 4096 {
+				s.err = Limit
+				return
+			}
+			w.seen[match{start: start, end: end, kind: kind}] = true
+		}
+	}
 	if s.history.pending != nil {
-		s.rememberMatch(policy, kind, start, end)
+		s.rememberMatch(policy, kind, start, end, why)
 	}
 	s.rememberSensitive(text[start:end])
 	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
@@ -363,7 +384,7 @@ func (s *scanner) hit(policy *compiled, text, kind string, start, end int) {
 			}
 			p.Counts[kind]++
 			if s.tracking() {
-				s.auditMatch(policy, text, kind, start, end)
+				s.auditMatch(policy, text, kind, start, end, why)
 			}
 		}
 		if policy.Mode == "enforce" {
@@ -416,12 +437,23 @@ func (s *scanner) detect(text, key string) error {
 				}
 			}
 		}
+		if n := len(s.plan.known); n >= 16 && s.literals.excludes(text, s.plan.known) {
+			// Keep the same virtual work budget as individual searches.
+			if n > ((256<<20)-s.plan.work)/len(text) {
+				return Limit
+			}
+			s.plan.work += n * len(text)
+			return nil
+		}
 		for v, tag := range s.plan.known {
 			if err := s.known(text, v, s.plan.values[tag].Kind); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	if !s.indexed && !s.projection && len(text) <= 128 && (s.recheck || key == "@key" || key == "role") {
+		return s.shortRules(text, key)
 	}
 	if s.canIndex(text) {
 		return s.historyRules(text, key)
@@ -504,69 +536,111 @@ func (s *scanner) rules(text, key string) error {
 		// on the basis of missing index information.
 		flags = ^uint16(0)
 	}
-	index := scalarIndex{text: text, flags: flags}
-	if len(text) < sparseMin || flags&flagUnicode != 0 && has(text, "K", "ſ", "’", "'") {
-		index.api.n = -1
+	var index scalarIndex
+	index.init(text, flags)
+	var folded *widthView
+	var alternate *scalarIndex
+	alternateKey := key
+	if flags&flagUnicode != 0 {
+		folded = foldWidth(text)
+	}
+	if !s.indexed && len(key) >= 3 {
+		if k := foldWidth(key); k != nil {
+			alternateKey = k.text
+			if folded == nil {
+				folded = &widthView{raw: text, text: text}
+			}
+		}
+	}
+	if folded != nil {
+		alternate = new(scalarIndex)
+		alternate.init(folded.text, ^uint16(0))
 	}
 	for _, p := range s.plan.policies {
-		r := &ruleScan{policy: p, scalarIndex: &index}
-		var start time.Time
-		credentials := p.Secrets || p.UnlabeledCredentials || p.hexFields != nil
-		if !s.projection && credentials {
-			start = time.Now()
+		if folded != nil {
+			s.width = &widthMatches{seen: make(map[match]bool)}
 		}
-		if p.Secrets || s.projection {
-			s.auditRule = "credentials"
-			s.credentials(r, key)
-		}
-		if p.UnlabeledCredentials && s.err == nil {
-			s.auditRule = "log_key"
-			s.logKey(r, key)
-		}
-		if p.hexFields != nil && s.err == nil {
-			s.auditRule = "hex"
-			s.hexCredentials(r, key)
-		}
-		if r.scanUnlabeled() && s.err == nil {
-			s.auditRule = "unlabeled"
-			s.unlabeled(p, text, r.labeled)
-		}
-		if !s.projection && (credentials || p.Personal) {
-			now := time.Now()
-			if credentials {
-				s.plan.Profile.Credentials += now.Sub(start)
+		s.builtins(&ruleScan{policy: p, scalarIndex: &index}, key)
+		if folded != nil {
+			s.width.view = folded
+			if s.err == nil {
+				s.builtins(&ruleScan{policy: p, scalarIndex: alternate}, alternateKey)
 			}
-			start = now
+			s.width = nil
 		}
-		if p.Personal || s.projection {
-			s.auditRule = "personal"
-			s.personal(r, key)
+		if s.err != nil {
+			return s.err
 		}
-		if !s.projection && p.Personal {
-			s.plan.Profile.Personal += time.Since(start)
-		}
-		if !p.Infrastructure && len(p.rules) == 0 && p.NER != "optional" && p.NER != "required" {
-			if s.err != nil {
-				return s.err
+		if len(p.rules) > 0 || p.NER == "optional" || p.NER == "required" {
+			if err := s.otherRules(p, text, key); err != nil {
+				return err
 			}
-			continue
-		}
-		if err := s.otherRules(r, key); err != nil {
-			return err
 		}
 	}
 	return s.err
 }
 
-func (s *scanner) otherRules(r *ruleScan, key string) error {
+func (index *scalarIndex) init(text string, flags uint16) {
+	index.text, index.flags = text, flags
+	if len(text) < sparseMin || flags&flagUnicode != 0 && has(text, "K", "ſ", "’", "'") {
+		index.api.n = -1
+	}
+}
+
+func (s *scanner) builtins(r *ruleScan, key string) {
+	p := r.policy
+	var start time.Time
+	credentials := p.Secrets || p.UnlabeledCredentials || p.hexFields != nil
+	if !s.projection && credentials {
+		start = time.Now()
+	}
+	if p.Secrets || s.projection {
+		s.auditRule = "credentials"
+		s.credentials(r, key)
+	}
+	if p.UnlabeledCredentials && s.err == nil {
+		s.auditRule = "log_key"
+		s.logKey(r, key)
+	}
+	if p.hexFields != nil && s.err == nil {
+		s.auditRule = "hex"
+		s.hexCredentials(r, key)
+	}
+	if r.scanUnlabeled() && s.err == nil {
+		s.auditRule = "unlabeled"
+		s.unlabeled(p, r.text, key, r.labeled)
+	}
+	if !s.projection && (credentials || p.Personal) {
+		now := time.Now()
+		if credentials {
+			s.plan.Profile.Credentials += now.Sub(start)
+		}
+		start = now
+	}
+	if p.Personal || s.projection {
+		s.auditRule = "personal"
+		s.personal(r, key)
+	}
+	if !s.projection && p.Personal {
+		s.plan.Profile.Personal += time.Since(start)
+	}
+
+	if p.Infrastructure && s.err == nil {
+		if !s.projection {
+			start = time.Now()
+		}
+		s.auditRule = "infra"
+		s.infrastructure(r)
+		if !s.projection {
+			s.plan.Profile.Other += time.Since(start)
+		}
+	}
+}
+
+func (s *scanner) otherRules(p *compiled, text, key string) error {
 	if !s.projection {
 		start := time.Now()
 		defer func() { s.plan.Profile.Other += time.Since(start) }()
-	}
-	p, text := r.policy, r.text
-	if p.Infrastructure {
-		s.auditRule = "infra"
-		s.apply(r, "INFRA", infra, nil)
 	}
 	if err := s.customRules(p, text); err != nil {
 		return err
@@ -585,12 +659,20 @@ func (s *scanner) customRules(p *compiled, text string) error {
 	if s.plan.work > 256<<20 {
 		return Limit
 	}
+	var candidates ruleBits
+	indexed := p.dictionary != nil && len(text) >= 256
+	if indexed {
+		candidates = p.dictionary.candidates(text)
+	}
 	for i, r := range p.rules {
-		if s.tracking() {
-			s.auditRule = "custom:" + strconv.Itoa(i+1)
-		}
 		if s.err != nil {
 			return s.err
+		}
+		if (indexed && !candidates.has(i)) || (!indexed && !r.possible(text)) {
+			continue
+		}
+		if s.tracking() {
+			s.auditRule = "custom:" + strconv.Itoa(i+1)
 		}
 		if r.re != nil {
 			pairs := r.re.FindAllStringIndex(text, 4097-s.count)

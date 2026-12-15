@@ -22,7 +22,22 @@
   "byteOffset": "字节偏移 {{n}}",
   "detailOmitted": "已达明细上限，另有 {{n}} 次命中仅计入统计。",
   "detailLegend": "同一请求中，相同编号表示相同值。* 表示隐藏字段名。合并后显示首次位置。动作来自各条策略，实际替换数见下方。",
+  "evidenceScore": "证据分 {{score}}（阈值 4）",
+  "evidence": {
+    "format": "格式匹配",
+    "label": "明确标签",
+    "delivery": "配送语境",
+    "unit": "地址细节",
+    "checksum": "校验码有效",
+    "entropy": "高信息熵",
+    "variation": "字符类型频繁切换"
+  },
   "detector": {
+    "cn_name": "中文姓名",
+    "cn_plate": "中国大陆车牌",
+    "cn_uscc": "统一社会信用代码",
+    "random_token": "高随机性凭据",
+    "address_context": "地址语境",
     "table": "表格列",
     "cookie": "会话 Cookie",
     "provider_key": "供应商密钥特征",

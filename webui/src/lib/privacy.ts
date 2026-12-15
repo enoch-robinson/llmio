@@ -106,6 +106,8 @@ export type PrivacyEvent = {
   details?: {
     kind: string
     role?: string
+    score?: number
+    evidence?: string[]
     rule: string
     policy: string
     action: Action['action'] | 'observe'

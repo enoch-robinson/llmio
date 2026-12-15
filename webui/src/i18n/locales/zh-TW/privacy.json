@@ -22,7 +22,22 @@
   "byteOffset": "位元組偏移 {{n}}",
   "detailOmitted": "已達明細上限，另有 {{n}} 次命中僅計入統計。",
   "detailLegend": "同一請求中，相同編號表示相同值。* 表示隱藏欄位名。合併後顯示首次位置。動作來自各條策略，實際替換數見下方。",
+  "evidenceScore": "證據分數 {{score}}（門檻 4）",
+  "evidence": {
+    "format": "格式相符",
+    "label": "明確標籤",
+    "delivery": "配送語境",
+    "unit": "地址細節",
+    "checksum": "校驗碼有效",
+    "entropy": "高資訊熵",
+    "variation": "字元類型頻繁切換"
+  },
   "detector": {
+    "cn_name": "中文姓名",
+    "cn_plate": "中國大陸車牌",
+    "cn_uscc": "統一社會信用代碼",
+    "random_token": "高隨機性憑證",
+    "address_context": "地址語境",
     "table": "表格欄位",
     "cookie": "工作階段 Cookie",
     "provider_key": "供應商金鑰特徵",

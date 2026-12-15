@@ -22,7 +22,22 @@
   "byteOffset": "Byte offset {{n}}",
   "detailOmitted": "{{n}} more hits counted beyond the detail limit.",
   "detailLegend": "Matching numbers identify the same value within this request. * hides a field name. Groups show the first position. Actions are per policy; see actual replacements below.",
+  "evidenceScore": "Evidence score {{score}} (threshold 4)",
+  "evidence": {
+    "format": "Format match",
+    "label": "Explicit label",
+    "delivery": "Delivery context",
+    "unit": "Address details",
+    "checksum": "Valid checksum",
+    "entropy": "High entropy",
+    "variation": "Frequent character class changes"
+  },
   "detector": {
+    "cn_name": "Chinese name",
+    "cn_plate": "Mainland China license plate",
+    "cn_uscc": "Unified social credit code",
+    "random_token": "High-entropy credential",
+    "address_context": "Postal address context",
     "table": "Table column",
     "cookie": "Session cookie",
     "provider_key": "Provider key signature",

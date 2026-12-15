@@ -52,18 +52,21 @@ func (a AuditSettings) enabled() bool {
 }
 
 type auditHit struct {
-	field   int    // keep distinct fields separate even when their names are hidden
-	Role    string `json:"role,omitempty"`
-	Kind    string `json:"kind"`
-	Rule    string `json:"rule"`
-	Policy  string `json:"policy"`
-	Action  string `json:"action"`
-	Path    string `json:"path"`
-	Offset  int    `json:"offset"`
-	Value   int    `json:"value"`
-	Preview string `json:"preview"`
-	Context string `json:"context,omitempty"`
-	Count   int    `json:"count"`
+	Score    int      `json:"score,omitempty"`
+	Evidence []string `json:"evidence,omitempty"`
+	why      evidence
+	field    int    // keep distinct fields separate even when their names are hidden
+	Role     string `json:"role,omitempty"`
+	Kind     string `json:"kind"`
+	Rule     string `json:"rule"`
+	Policy   string `json:"policy"`
+	Action   string `json:"action"`
+	Path     string `json:"path"`
+	Offset   int    `json:"offset"`
+	Value    int    `json:"value"`
+	Preview  string `json:"preview"`
+	Context  string `json:"context,omitempty"`
+	Count    int    `json:"count"`
 }
 
 // OriginalMatch never enters the public audit projection.
@@ -161,7 +164,7 @@ func sketch(text string) string {
 	return b.String()
 }
 
-func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int) {
+func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int, why evidence) {
 	p := s.plan
 	cfg := p.audit
 	if p.trail == nil {
@@ -194,7 +197,7 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 	}
 	if id != 0 && !cfg.Separate {
 		for i, h := range a.hits {
-			if h.field == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule {
+			if h.field == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule && h.why == why {
 				a.hits[i].Count++
 				return
 			}
@@ -214,6 +217,7 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 		action = "mask"
 	}
 	h := auditHit{
+		why: why, Score: why.score(), Evidence: why.reasons(),
 		field: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: action,
 		Path: path, Offset: offset, Value: id, Preview: maskedShape(value), Count: 1,
 	}

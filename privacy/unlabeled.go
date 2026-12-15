@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"math"
 	"math/bits"
 	"strings"
 )
@@ -14,7 +15,7 @@ var credentialBytes = func() (table [256]bool) {
 	return
 }()
 
-func (s *scanner) unlabeled(p *compiled, text string, labeled map[match]bool) {
+func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]bool) {
 	for i := 0; i < len(text); {
 		if !credentialBytes[text[i]] {
 			i++
@@ -67,17 +68,25 @@ func (s *scanner) unlabeled(p *compiled, text string, labeled map[match]bool) {
 		if kind == "" && prefixedCredential(v) {
 			kind = "API_KEY"
 		}
-		if kind != "" {
-			// Do not extend an explicit label over its surrounding punctuation.
-			if labeled[match{start: start, end: end, kind: kind}] ||
-				text[end-1] == ')' && labeled[match{start: start, end: end - 1, kind: kind}] ||
-				text[start] == '*' && labeled[match{start: start + 1, end: end, kind: kind}] {
-				continue
+		if kind == "" {
+			if why := randomEvidence(v); why.score() >= evidenceThreshold && !identifierContext(text, key, start) &&
+				!labeled[match{start: start, end: end, kind: "SECRET"}] && !labeled[match{start: start, end: end, kind: "API_KEY"}] {
+				s.assess(p, text, "API_KEY", "random_token", start, end, why)
+				if s.err != nil {
+					return
+				}
 			}
-			s.hit(p, text, kind, start, end)
-			if s.err != nil {
-				return
-			}
+			continue
+		}
+		// Do not extend an explicit label over its surrounding punctuation.
+		if labeled[match{start: start, end: end, kind: kind}] ||
+			text[end-1] == ')' && labeled[match{start: start, end: end - 1, kind: kind}] ||
+			text[start] == '*' && labeled[match{start: start + 1, end: end, kind: kind}] {
+			continue
+		}
+		s.hit(p, text, kind, start, end)
+		if s.err != nil {
+			return
 		}
 	}
 }
@@ -255,4 +264,96 @@ func credentialLink(text string, equals int) bool {
 	}
 	endpoint := path[slash+1:]
 	return strings.EqualFold(endpoint, "reset") || strings.EqualFold(endpoint, "share") || strings.EqualFold(endpoint, "callback") || strings.EqualFold(endpoint, "authorize")
+}
+
+// Precompute x*log2(x) to avoid logarithms in the request path.
+var entropyMass = func() (mass [65]float64) {
+	for n := 1; n < len(mass); n++ {
+		mass[n] = float64(n) * math.Log2(float64(n))
+	}
+	return
+}()
+
+// Only consider additional base62 candidates missed by the existing shapes.
+// High entropy alone is not sufficient: require frequent class changes and
+// exclude obvious identifiers, digest alphabets and sequential test strings.
+func randomEvidence(v string) evidence {
+	if len(v) < 32 || len(v) > 64 {
+		return 0
+	}
+	var freq [128]uint8
+	var upper, lower, digits, changes, run int
+	var previous byte
+	hex := true
+	var repeated float64
+	for i := range len(v) {
+		b := v[i]
+		var class byte
+		switch {
+		case decimal(b):
+			digits++
+			class = '0'
+		case b >= 'a' && b <= 'z':
+			lower++
+			class = 'a'
+			hex = hex && b <= 'f'
+		case b >= 'A' && b <= 'Z':
+			upper++
+			class = 'A'
+			hex = hex && b <= 'F'
+		default:
+			return 0
+		}
+		if i > 0 {
+			if previous != class {
+				changes++
+			}
+			if b == v[i-1]+1 || b+1 == v[i-1] {
+				run++
+				if run >= 5 {
+					return 0
+				}
+			} else {
+				run = 0
+			}
+		}
+		previous = class
+		freq[b]++
+		n := freq[b]
+		if n > 4 {
+			return 0
+		}
+		repeated += entropyMass[n] - entropyMass[n-1]
+	}
+	if hex || upper < 6 || lower < 6 || digits < 3 {
+		return 0
+	}
+	why := formatEvidence
+	if changes*2 >= len(v) {
+		why |= variationEvidence
+	}
+	if entropyMass[len(v)]-repeated >= 4.5*float64(len(v)) {
+		why |= entropyEvidence
+	}
+	return why
+}
+
+func identifierContext(text, key string, start int) bool {
+	if start > 0 && (start > 48 || strings.TrimSpace(text[:start]) != "") {
+		left := strings.TrimRight(text[max(0, start-48):start], " \t\"'")
+		if left == "" || !strings.ContainsAny(left[len(left)-1:], ":=") {
+			return false
+		}
+		left = strings.TrimRight(left[:len(left)-1], " \t\"'")
+		key = left[strings.LastIndexAny(left, " \t\r\n,{?&\"'")+1:]
+	}
+	key = strings.ToLower(key)
+	if strings.HasSuffix(key, "_id") || strings.HasSuffix(key, "-id") {
+		return true
+	}
+	switch key {
+	case "id", "traceid", "requestid", "orderid", "spanid", "buildid", "checksum", "digest", "sha256", "commit", "uuid":
+		return true
+	}
+	return false
 }

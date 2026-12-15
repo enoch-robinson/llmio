@@ -21,7 +21,10 @@ var (
 	interchangePrefix = regexp.MustCompile(`^UNB\+UNO[A-Z]:[0-9]{1,3}(?:\+[0-9]{1,35}(?::[0-9]{1,8})?){0,4}$`)
 	// The label is part of the match, but only the phone value is tagged.
 	// Explicit group sizes avoid treating dates as phone numbers.
-	internationalGroups = `\+\d{2} \d{2} \d{3} \d{2} \d{2}|\+\d{2} \d{2}-\d{2} \d{2} \d{2}|` +
+	// Printed mobile numbers sometimes include the domestic trunk prefix.
+	trunkMobile = `\+(?:81 ?\(0\) ?[789]0[ -]\d{4}[ -]\d{4}|82 ?\(0\) ?10[ -]\d{4}[ -]\d{4}|` +
+		`(?:61 ?\(0\) ?4|886 ?\(0\) ?9)\d{2}[ -]\d{3}[ -]\d{3})`
+	internationalGroups = trunkMobile + `|\+\d{2} \d{2} \d{3} \d{2} \d{2}|\+\d{2} \d{2}-\d{2} \d{2} \d{2}|` +
 		`\+\d{2} ?\(0\) ?(?:\d{1,4} \d{3,5} \d{2,3} \d{2}|\d{2,4} \d{5} \d{2}|\d{9,10})`
 	localGroups = `\[\+\d{2}\] (?:\d{2}-\d{7}|\d{5} \d{6})|\d{2} \d{3} \d{3} \d{2}|\d{2}(?: \d{2}){3} \d|` +
 		`\d{3}-\d{3}-\d{3}-\d{4}(?:x\d{1,6})?|\d{4}-\d{2}-\d{7}|\d-\d{3}-\d{3}-\d{3}`
@@ -104,7 +107,8 @@ func interchangeReference(text string, a, b int) bool {
 	return false
 }
 
-func (s *scanner) emails(p *compiled, text string) {
+func (s *scanner) emails(r *ruleScan) {
+	text := r.text
 	// Cache only a complete ASCII grammar match within this scalar.
 	// Surrounding delimiters and policy decisions still run per occurrence.
 	var lastMailbox string
@@ -167,7 +171,7 @@ func (s *scanner) emails(p *compiled, text string) {
 				}
 				growAt = -1
 			}
-			s.hit(p, text, "EMAIL", mailboxStart(text, a, i, b), b)
+			s.mailbox(r, mailboxStart(text, a, i, b), b)
 			if s.err != nil {
 				return
 			}
@@ -189,7 +193,7 @@ func (s *scanner) emails(p *compiled, text string) {
 		}
 		if pair != nil {
 			left, right := a+pair[0], a+pair[1]
-			s.hit(p, text, "EMAIL", mailboxStart(text, left, i, right), right)
+			s.mailbox(r, mailboxStart(text, left, i, right), right)
 		}
 		start = i + 1
 		if s.err != nil {

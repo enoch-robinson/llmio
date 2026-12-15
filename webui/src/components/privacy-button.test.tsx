@@ -57,9 +57,12 @@ it('expands grouped masked matches using only the trace audit', async () => {
   const user = userEvent.setup()
   request.mockReset().mockResolvedValueOnce([{
     profile: { credentials_ns: 1200000, personal_ns: 24000, other_ns: 0, reused: 3, eligible: 5, reused_bytes: 8192, local: 0 },
-    trace: 'audit-example', counts: '{"EMAIL":2}', details: [{
+    trace: 'audit-example', counts: '{"EMAIL":2,"USCC":1}', details: [{
       kind: 'EMAIL', rule: 'personal', action: 'observe', policy: 'team-policy', path: '/messages/2/content',
       preview: '•••@•••', context: 'email=[EMAIL]', count: 2, value: 1, offset: 6,
+    }, {
+      kind: 'USCC', rule: 'cn_uscc', action: 'mask', policy: 'team-policy', path: '/input',
+      score: 6, evidence: ['format', 'label', 'checksum'], preview: '•••', count: 1, value: 2, offset: 0,
     }],
   }])
   render(<PrivacyButton target={{ kind: 'trace', name: 'audit-example' }} />)
@@ -72,6 +75,9 @@ it('expands grouped masked matches using only the trace audit', async () => {
   await user.click(category)
   expect(screen.getByText('/messages/2/content')).toBeVisible()
   expect(screen.getByText('email=[EMAIL]')).toBeVisible()
+  await user.click(screen.getByText('USCC × 1'))
+  expect(screen.getByText('evidenceScore')).toBeVisible()
+  expect(screen.getByText('checksum')).toBeVisible()
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/privacy/events?trace=audit-example'])
 })
 

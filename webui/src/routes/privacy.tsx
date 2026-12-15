@@ -41,7 +41,7 @@ const list = (v: string) =>
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
-const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'PASSPORT', 'ADDRESS', 'DB_PASSWORD']
+const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'PASSPORT', 'ADDRESS', 'PERSON', 'PLATE', 'USCC', 'DB_PASSWORD']
 
 function FieldExceptions({
   entries,

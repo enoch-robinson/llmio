@@ -44,6 +44,7 @@ type historyEntry struct {
 }
 
 type historyMatch struct {
+	why        evidence
 	policy     uint8
 	kind, rule string
 	start, end int
@@ -101,7 +102,7 @@ func (s *scanner) historyRules(text, key string) error {
 		s.auditKey = false
 		for _, m := range entry.matches {
 			s.auditRule = m.rule
-			s.hit(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end)
+			s.hitWithEvidence(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end, m.why)
 			if s.err != nil {
 				return s.err
 			}
@@ -120,13 +121,13 @@ func (s *scanner) historyRules(text, key string) error {
 
 // Capture only built-in rule identifiers and byte ranges. Replaying hit
 // derives audit role/path, original excerpts and actions from this request.
-func (s *scanner) rememberMatch(p *compiled, kind string, start, end int) {
+func (s *scanner) rememberMatch(p *compiled, kind string, start, end int, why evidence) {
 	entry := s.history.pending
 	if len(entry.matches) >= 8 {
 		s.history.pending = nil
 		return
 	}
-	entry.matches = append(entry.matches, historyMatch{p.index, kind, s.auditRule, start, end})
+	entry.matches = append(entry.matches, historyMatch{policy: p.index, kind: kind, rule: s.auditRule, start: start, end: end, why: why})
 }
 
 func (s *scanner) cacheableRules() bool {
@@ -140,4 +141,61 @@ func (s *scanner) cacheableRules() bool {
 
 func (s *scanner) canIndex(text string) bool {
 	return !s.indexed && !s.projection && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
+}
+
+// The complete marker changes per request, but the short segments either
+// side of it, JSON keys and roles often recur hundreds of times in one walk.
+type cleanScalar struct {
+	text, key string
+	count     int
+}
+
+func (s *scanner) shortRules(text, key string) error {
+	current := cleanScalar{text, key, s.count}
+	for _, entry := range s.shortClean {
+		if entry == current {
+			s.plan.Profile.Local++
+			return nil
+		}
+	}
+	if err := s.rules(text, key); err != nil {
+		return err
+	}
+	if s.count == current.count && s.cacheableRules() {
+		s.shortClean[s.nextClean] = current
+		s.nextClean = (s.nextClean + 1) % len(s.shortClean)
+	}
+	return nil
+}
+
+// During propagation the dictionary can grow when overlapping spans merge.
+// Any match needs both enough bytes and the suffix shared by every literal.
+// A short suffix lets strings.Contains use the platform's vectorized search.
+type literalFilter struct {
+	count, shortest int
+	suffix          string
+}
+
+func (f *literalFilter) excludes(text string, known map[string]string) bool {
+	if len(known) != f.count {
+		// Fall back after growth rather than repeatedly rebuilding the filter.
+		if f.count != 0 {
+			return false
+		}
+		f.count = len(known)
+		f.shortest = maxBody
+		first := true
+		for v := range known {
+			f.shortest = min(f.shortest, len(v))
+			if first {
+				first = false
+				f.suffix = v[max(0, len(v)-4):]
+			} else {
+				for !strings.HasSuffix(v, f.suffix) {
+					f.suffix = f.suffix[1:]
+				}
+			}
+		}
+	}
+	return len(text) < f.shortest || !strings.Contains(text, f.suffix)
 }

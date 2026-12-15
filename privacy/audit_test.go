@@ -88,7 +88,7 @@ func TestOriginalBounds(t *testing.T) {
 	text := "前" + strings.Repeat("测", 1500) + "后"
 	for i := range 10 {
 		sc := scanner{plan: p, auditField: i}
-		sc.auditMatch(p.policies[0], text, "SECRET", len("前"), len(text)-len("后"))
+		sc.auditMatch(p.policies[0], text, "SECRET", len("前"), len(text)-len("后"), 0)
 	}
 	items, ttl := p.TakeOriginals()
 	if len(items) != 7 || len(p.trail.hits) != 10 || ttl != 24*time.Hour {

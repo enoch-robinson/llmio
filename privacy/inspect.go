@@ -470,6 +470,10 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	}
 	if v.Type == gjson.JSON {
 		obj := v.IsObject()
+		// Get scans the whole object for absent fields, including every
+		// descendant string. On long objects, prove absence with byte
+		// searches. JSON can encode ASCII key letters as Unicode escapes.
+		plainKeys := obj && len(v.Raw) >= 512 && !strings.Contains(v.Raw, `\u`)
 		if obj && s.tracking() && (key == "messages" || key == "contents" || key == "input") {
 			previous := s.auditRole
 			defer func() { s.auditRole = previous }()
@@ -479,7 +483,10 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 			}
 		}
 		if obj {
-			kind := v.Get("type").Str
+			var kind string
+			if !plainKeys || strings.Contains(v.Raw, `"type"`) {
+				kind = v.Get("type").Str
+			}
 			parent := s.container
 			defer func() { s.container = parent }()
 			if reason := opaqueBlock(kind); reason != "" {
@@ -500,7 +507,8 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 			if kind == "thinking" || kind == "reasoning" {
 				sealed = true
 			}
-			if v.Get("thought").Bool() || v.Get("thoughtSignature").Exists() || v.Get("thought_signature").Exists() {
+			if (!plainKeys || strings.Contains(v.Raw, `"thought`)) &&
+				(v.Get("thought").Bool() || v.Get("thoughtSignature").Exists() || v.Get("thought_signature").Exists()) {
 				sealed = true
 			}
 		}

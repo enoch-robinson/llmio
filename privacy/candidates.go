@@ -85,7 +85,9 @@ func (r *ruleScan) beforeParen(word string) bool {
 			return false
 		}
 		text = strings.TrimLeft(text[i+len(word):], " \t")
-		if strings.HasPrefix(text, "(") {
+		// All three parenthesized forms require at least seven
+		// payload bytes and a closing ')'. Empty calls are common in code.
+		if len(text) >= 9 && text[0] == '(' && !strings.ContainsAny(text[1:8], ") \t\r\n") {
 			return true
 		}
 	}

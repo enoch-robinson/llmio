@@ -76,8 +76,50 @@ func localizedPasswordCandidate(c candidate) (int, int) {
 	return c.keep(len(v) >= 6 && hasDigits(v, 1) && strings.ContainsAny(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*_+"))
 }
 
-// Only inspect explicitly named postal fields. A field called "address"
-// can also contain a network address, URL or identifier.
+// Shared by explicit postal fields and contextual address candidates.
 var streetAddress = regexp.MustCompile(`(?i)^(?:` +
 	`[\p{Han}0-9]{2,48}(?:路|街|胡同|巷|道|弄|里|村|段)[0-9]{1,6}(?:号|號)[\p{Han}0-9A-Za-z -]*` +
 	`|[0-9]{1,6}[a-z]? +[a-z0-9.' -]{1,64} +(?:street|st|road|rd|avenue|ave|lane|ln|boulevard|blvd|drive|dr|court|ct|way|parkway|pkwy|place|pl)\.?(?:[ ,]+[a-z0-9.#' -][a-z0-9.,#' -]*)?)$`)
+
+// Only score new prose candidates. Existing field matches never depend on
+// these cues. Require a complete value up to a line or record delimiter.
+var addressLine = regexp.MustCompile(`(?i)(?:(?:\b(?:shipping |billing |home |postal |street )?address|地址|住址)[ \t]*[:：=][ \t]*|` +
+	`(?:\bship to|\bdeliver to|寄到|送到)[ \t:：]*)([^\r\n;；。<>"|]{1,256})(?:[\r\n;；。<>"|]|$)`)
+var addressDetail = regexp.MustCompile(`(?i)(?:\b(?:unit|suite|apt)\.? +[a-z0-9]|[市区區县縣].*[路街巷里]|[0-9][室楼樓幢])`)
+
+func (s *scanner) postalAddresses(r *ruleScan) {
+	text := r.text
+	if !has(text, "地址", "住址", "寄到", "送到") {
+		// Reuse the shared trigram index for address, ship to and deliver to.
+		if !r.hinted(&addressHint) || !r.possible("address", "ship to", "deliver to") {
+			return
+		}
+	}
+	remaining := 4097 - s.count
+	pairs := addressLine.FindAllStringSubmatchIndex(text, remaining)
+	if len(pairs) >= remaining {
+		s.err = Limit
+		return
+	}
+	for _, pair := range pairs {
+		a, b := pair[2], pair[3]
+		v := strings.TrimRight(text[a:b], " \t")
+		if !contextualValue("ADDRESS", v) {
+			continue
+		}
+		label := text[pair[0]:a]
+		why := formatEvidence
+		if has(label, "地址", "住址") || strings.Contains(strings.ToLower(label), "address") {
+			why |= labelEvidence
+		} else {
+			why |= deliveryEvidence
+			if addressDetail.MatchString(v) {
+				why |= unitEvidence
+			}
+		}
+		s.assess(r.policy, text, "ADDRESS", "address_context", a, a+len(v), why)
+		if s.err != nil {
+			return
+		}
+	}
+}

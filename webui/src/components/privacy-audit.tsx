@@ -142,6 +142,14 @@ export function AuditHits({ row }: { row: PrivacyEvent }) {
                   {hit.role && <span>{hit.role} · </span>}
                   <code dir="ltr">{hit.path}</code> · {t('byteOffset', { n: hit.offset })}
                 </div>
+                {hit.score != null && hit.evidence?.length ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="tabular-nums">{t('evidenceScore', { score: hit.score })}</span>
+                    {hit.evidence.map(reason => (
+                      <Badge key={reason} variant="outline">{t(`evidence.${reason}`, { defaultValue: reason })}</Badge>
+                    ))}
+                  </div>
+                ) : null}
                 {hit.context && <code className="whitespace-pre-wrap rounded bg-muted p-2 text-xs">{hit.context}</code>}
                 {row.original_until && index < (row.original_count ?? 0) &&
                   <Original trace={row.trace} index={index} until={row.original_until} />}

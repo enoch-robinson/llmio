@@ -24,6 +24,8 @@ func init() {
 }
 
 var (
+	usccHint     = foldedHint(flagScope, "scc")
+	addressHint  = foldedHint(flagScope, "ddr", "hip", "liv")
 	authHint     = foldedHint(flagScope, "aut")
 	tokenHint    = foldedHint(flagScope, "oke")
 	scopeHint    = foldedHint(flagScope, "for")
@@ -69,7 +71,7 @@ func gramIndex(a, b, c byte) uint16 {
 }
 
 var gramHints = func() (table [1 << 15]uint16) {
-	for i, h := range []*prefixHint{&codeHint, &bearerHint, &apiHint, &passportHint, &passwordHint, &xprvHint, &walletLabel, &cookieHint, &tokenHint, &scopeHint, &keyHint, &credsHint, &authHint} {
+	for i, h := range []*prefixHint{&codeHint, &bearerHint, &apiHint, &passportHint, &passwordHint, &xprvHint, &walletLabel, &cookieHint, &tokenHint, &scopeHint, &keyHint, &credsHint, &authHint, &addressHint, &usccHint} {
 		if i >= 16 {
 			panic("privacy: widen trigram bitset before adding hints")
 		}

@@ -23,6 +23,8 @@ func TestDenseCandidatesMatchShortInput(t *testing.T) {
 		`api_key := "test-developer-value"`,
 		"password = 'sample secret'",
 		"token\t (aBcD1234567890)",
+		"fetch_token(); token() token(sk-Abcd)",
+		"api_key() secret_key() secret_key(sk-Abcd)",
 		"secret_key   (ghp_ABC12345)",
 		`credential = String::from("value-with-dashes")`,
 		`API key: Bearer sk-12345678`,

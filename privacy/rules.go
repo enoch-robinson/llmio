@@ -8,8 +8,9 @@ import (
 // One policy, one scalar. Explicit matches must stay local to this policy:
 // warn, observe and field exceptions may all leave scanner.hits empty.
 type ruleScan struct {
-	policy  *compiled
-	labeled map[match]bool
+	policy    *compiled
+	labeled   map[match]bool
+	mailboxes map[[2]int]bool
 	*scalarIndex
 }
 
@@ -94,8 +95,11 @@ func containsDigit(c candidate) (int, int) { return c.keep(hasDigits(c.value(), 
 
 func (s *scanner) personal(r *ruleScan, key string) {
 	text, flags := r.text, r.flags
+	if flags&flagUnicode != 0 || flags&flagDigit != 0 {
+		s.chineseIdentifiers(r, key)
+	}
 	if flags&flagAt != 0 {
-		s.emails(r.policy, text)
+		s.emails(r)
 	}
 	if !s.indexed && flags&flagDigit != 0 && key != "" {
 		s.regionalField(r.policy, key, text)
@@ -108,6 +112,9 @@ func (s *scanner) personal(r *ruleScan, key string) {
 		if strings.Contains(text, ":") && has(text, "vo", "Vo", "vO", "VO") {
 			s.apply(r, "PASSPORT", passportExample, nil)
 		}
+	}
+	if flags&flagDigit != 0 && len(text) >= 12 {
+		s.postalAddresses(r)
 	}
 	if flags&flagMAC != 0 && len(text) >= 17 && macHint(text) {
 		s.apply(r, "MAC", mac, nil)

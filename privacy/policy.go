@@ -96,14 +96,16 @@ func Default() Config {
 
 type compiledRule struct {
 	Rule
-	re *regexp.Regexp
+	re     *regexp.Regexp
+	prefix string
 }
 type compiled struct {
 	index uint8
 	Policy
-	hexFields map[string]bool
-	fields    map[fieldMatch]bool
-	rules     []compiledRule
+	hexFields  map[string]bool
+	fields     map[fieldMatch]bool
+	rules      []compiledRule
+	dictionary *dictionary
 }
 
 // Compile caps enabled policies at 64. A bit retains its original position,
@@ -271,7 +273,7 @@ func Compile(c Config, version uint) (*Engine, error) {
 			if !identifier.MatchString(r.Kind) || (r.Word == "") == (r.Pattern == "") || len(r.Pattern)+len(r.Word) > 512 {
 				return nil, fmt.Errorf("policy %d rule %d: use one word or RE2 pattern", i+1, j+1)
 			}
-			cr := compiledRule{Rule: r}
+			cr := compiledRule{Rule: r, prefix: r.Word}
 			if r.Pattern != "" || r.IgnoreCase {
 				pattern := r.Pattern
 				if r.Word != "" {
@@ -285,10 +287,12 @@ func Compile(c Config, version uint) (*Engine, error) {
 					return nil, fmt.Errorf("policy %d rule %d: invalid or empty match", i+1, j+1)
 				}
 				cr.re = re
+				cr.prefix, _ = re.LiteralPrefix()
 			}
 			pc.rules = append(pc.rules, cr)
 		}
 		if p.Mode != "off" {
+			pc.dictionary = buildDictionary(pc.rules)
 			pc.index = uint8(len(e.policies))
 			bit := uint64(1) << len(e.policies)
 			b := p.Bind
