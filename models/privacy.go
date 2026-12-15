@@ -17,6 +17,7 @@ type PrivacyRevision struct {
 
 // PrivacyEvent is a projection, never a request, a header or an error string.
 type PrivacyEvent struct {
+	Profile        json.RawMessage `gorm:"type:blob" json:"profile,omitempty"`
 	Issues         json.RawMessage `gorm:"type:blob" json:"issues,omitempty"`
 	OriginalCipher []byte          `json:"-"`
 	OriginalUntil  *time.Time      `gorm:"index" json:"original_until,omitempty"`

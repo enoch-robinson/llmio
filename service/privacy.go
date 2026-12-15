@@ -537,6 +537,7 @@ func (b *Before) prepareRoute(ctx context.Context, base *privacy.Plan, provider,
 	start := time.Now()
 	prev := b.plan
 	b.plan = base.ForRoute(provider, link)
+	b.plan.Profile = prev.Profile
 	b.plan.Attempts = prev.Attempts
 	if prev.Attempts > 0 {
 		// Do not archive content under a weaker policy after failover.
@@ -623,6 +624,9 @@ func AuditLost() uint64 { return auditLost.Load() }
 func RecordPrivacy(p *privacy.Plan, model, protocol, outcome string, duration time.Duration) {
 	counts, _ := json.Marshal(p.Counts)
 	ev := models.PrivacyEvent{Trace: p.Trace, CreatedAt: time.Now(), Version: p.Version, KeyID: p.Key, Model: model, Protocol: protocol, ProviderID: p.ProviderID, AssociationID: p.AssociationID, Domain: p.DomainUsed, Enforced: p.Enforce, Counts: string(counts), Masked: p.Masked, Warned: p.Warned, Restored: p.Restored, Missing: p.Missing, Attempts: p.Attempts, Partial: p.Partial, Outcome: outcome, InspectUS: duration.Microseconds()}
+	if p.Profile != (privacy.ScanProfile{}) {
+		ev.Profile, _ = json.Marshal(p.Profile)
+	}
 	if len(p.Issues) > 0 {
 		ev.Issues, _ = json.Marshal(p.Issues)
 	}

@@ -75,7 +75,7 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 			}
 			pos += len(line) + 1
 			line = strings.TrimSuffix(line, "\r")
-			if !strings.ContainsAny(line, ",;\t") {
+			if !possibleHeader(line) {
 				continue
 			}
 			var header string
@@ -184,6 +184,24 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 		}
 	}
 	return nil
+}
+
+// None of the column names allow assignment or function punctuation.
+// Reject whole lines of source without invoking both header regexes.
+func possibleHeader(line string) bool {
+	found, possible := false, true
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ',', ';', '\t':
+			if possible && i > 0 && !separator(line[i-1]) {
+				return true
+			}
+			found, possible = true, true
+		case ':', '=', '(', ')', '{', '}', '[', ']', '.':
+			possible = false
+		}
+	}
+	return found && possible && len(line) > 0 && !separator(line[len(line)-1])
 }
 
 func separator(b byte) bool { return b == ',' || b == ';' || b == '\t' }

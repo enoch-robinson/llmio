@@ -263,12 +263,19 @@ function Audit({ trace }: { trace: string }) {
       <Button variant="outline" onClick={retry}>{t('reload')}</Button>
     </div>
   )
+  const profile = row.profile
+  const ruleTime = (ns: number) => ns < 1000 ? '<1 µs' : inspectionTime(Math.round(ns / 1000))
   const fields = [
     [t('result'), `${row.outcome} · v${row.version}`],
     [t('mode'), row.enforced ? t('enforce') : t('notEnforced')],
     [t('model'), row.model], [t('finalProvider'), row.provider_id], [t('finalLink'), row.association_id],
     [t('attempts'), row.attempts], [t('hits'), <AuditHits row={row} />], [t('masked'), row.masked],
     [t('restored'), row.restored], [t('missing'), row.missing], [t('elapsed'), inspectionTime(row.inspect_us)],
+    ...(profile?.credentials_ns ? [[t('credentialTime'), ruleTime(profile.credentials_ns)]] : []),
+    ...(profile?.personal_ns ? [[t('personalTime'), ruleTime(profile.personal_ns)]] : []),
+    ...(profile?.other_ns ? [[t('otherTime'), ruleTime(profile.other_ns)]] : []),
+    ...(profile?.eligible ? [[t('historyReuse'), `${profile.reused} / ${profile.eligible} · ${(profile.reused_bytes / 1024).toFixed(1)} KiB`]] : []),
+    ...(profile?.local ? [[t('localReuse'), profile.local]] : []),
   ] as const
   return (
     <div className="space-y-3 text-sm">

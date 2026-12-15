@@ -56,6 +56,7 @@ it('never presents a different trace as the audit for the selected request', asy
 it('expands grouped masked matches using only the trace audit', async () => {
   const user = userEvent.setup()
   request.mockReset().mockResolvedValueOnce([{
+    profile: { credentials_ns: 1200000, personal_ns: 24000, other_ns: 0, reused: 3, eligible: 5, reused_bytes: 8192, local: 0 },
     trace: 'audit-example', counts: '{"EMAIL":2}', details: [{
       kind: 'EMAIL', rule: 'personal', action: 'observe', policy: 'team-policy', path: '/messages/2/content',
       preview: '•••@•••', context: 'email=[EMAIL]', count: 2, value: 1, offset: 6,
@@ -64,6 +65,9 @@ it('expands grouped masked matches using only the trace audit', async () => {
   render(<PrivacyButton target={{ kind: 'trace', name: 'audit-example' }} />)
   await user.click(screen.getByRole('button'))
   const category = await screen.findByText('EMAIL × 2')
+  expect(screen.getByText('1.20 ms')).toBeVisible()
+  expect(screen.getByText('24 µs')).toBeVisible()
+  expect(screen.getByText('3 / 5 · 8.0 KiB')).toBeVisible()
   expect(screen.queryByText('email=[EMAIL]')).toBeNull()
   await user.click(category)
   expect(screen.getByText('/messages/2/content')).toBeVisible()

@@ -90,6 +90,15 @@ export type Preview = {
   route_to?: string
 }
 export type PrivacyEvent = {
+  profile?: {
+    credentials_ns: number
+    personal_ns: number
+    other_ns: number
+    eligible: number
+    reused: number
+    reused_bytes: number
+    local: number
+  }
   issues?: InspectionIssue[]
   original_until?: string
   original_count?: number

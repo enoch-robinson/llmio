@@ -25,26 +25,41 @@ func anchored(rx *regexp.Regexp) anchoredRule {
 }
 
 const (
-	sparseMin = 4096
+	sparseMin = 2048
 	// The shortest provider prefixes are three bytes (sk-, SG., hf_).
 	minKeyPayload  = 8
 	minProviderKey = 3 + minKeyPayload
 )
 
-// A negative count requests the original full scan. The fixed storage
-// bounds setup work without changing the maximum number of detections.
+// A negative count requests the original full scan. Keep small lists inline;
+// dense source fields can grow up to the existing candidate limit.
 type candidateStarts struct {
 	offsets [64]int
+	dense   []int
 	n       int
 }
 
 func (a *candidateStarts) add(i int) {
-	if a.n < 0 || a.n == len(a.offsets) {
+	if a.n < 0 || a.n == 4096 {
 		a.n = -1
 		return
 	}
-	a.offsets[a.n] = i
+	if a.n < len(a.offsets) {
+		a.offsets[a.n] = i
+	} else {
+		if a.dense == nil {
+			a.dense = append(make([]int, 0, 128), a.offsets[:]...)
+		}
+		a.dense = append(a.dense, i)
+	}
 	a.n++
+}
+
+func (a *candidateStarts) positions() []int {
+	if a.dense != nil {
+		return a.dense
+	}
+	return a.offsets[:a.n]
 }
 
 // The unquoted English alternatives start at a word-initial "api".
@@ -64,15 +79,27 @@ func (a *candidateStarts) addLabel(text string, i int) {
 	a.add(i)
 }
 
-// Only the direct assignment rule can match when the separator
-// immediately follows "key". addLabel already checked the word boundary.
+// Return the value offset only if the separator excludes both prose
+// alternatives. addLabel already checked the word boundary.
 func directKey(text string, start int) int {
 	i := start + 3
 	if i < len(text) && (text[i] == ' ' || text[i] == '_' || text[i] == '-') {
 		i++
 	}
-	if i+3 < len(text) && (text[i+3] == ':' || text[i+3] == '=') && strings.EqualFold(text[i:i+3], "key") {
-		return i + 4
+	if i+3 >= len(text) || !strings.EqualFold(text[i:i+3], "key") {
+		return 0
+	}
+	end := i + 3
+	if text[end] == ':' || text[end] == '=' {
+		return end + 1
+	}
+	// With whitespace, a bare "=value" can also be conversational.
+	// Only skip the prose rules if the equals sign is a separate token.
+	for end < len(text) && (text[end] == ' ' || text[end] == '\t') {
+		end++
+	}
+	if end < len(text) && (text[end] == ':' || text[end] == '=' && end+1 < len(text) && text[end+1] == ' ') {
+		return end + 1
 	}
 	return 0
 }
@@ -155,7 +182,7 @@ func (s *scanner) applyAt(r *ruleScan, kind string, starts *candidateStarts, rul
 		return
 	}
 	end := 0
-	for _, start := range starts.offsets[:starts.n] {
+	for _, start := range starts.positions() {
 		if s.err != nil {
 			return
 		}
@@ -178,6 +205,9 @@ func (s *scanner) applyAt(r *ruleScan, kind string, starts *candidateStarts, rul
 				end = stop
 				continue
 			}
+		}
+		if (rule.full == assignment || rule.full == quotedAssignment || rule.full == keyLabel) && syntaxOnly(r.text, start, rule) {
+			continue
 		}
 		if pair := rule.at.FindStringSubmatchIndex(r.text[start:]); pair != nil {
 			end = start + pair[1]
@@ -218,6 +248,11 @@ func (p *providerTokens) add(text string, at int) {
 		start--
 	}
 	if end-start < minProviderKey {
+		return
+	}
+	// All provider formats require a contiguous eight-byte payload
+	// (escaped underscores only increase the encoded length).
+	if !providerPayload(text[at+1 : end]) {
 		return
 	}
 	if p.n == len(p.spans) {

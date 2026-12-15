@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -296,6 +297,9 @@ func has(s string, needles ...string) bool {
 }
 
 type scanner struct {
+	history                        historyScan
+	cleanText, cleanKey            string
+	cleanCount                     int
 	container                      string
 	auditField                     int
 	auditRole                      string
@@ -338,6 +342,9 @@ func (s *scanner) hit(policy *compiled, text, kind string, start, end int) {
 		return
 	}
 	p := s.plan
+	if s.history.pending != nil {
+		s.rememberMatch(policy, kind, start, end)
+	}
 	s.rememberSensitive(text[start:end])
 	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
 		return
@@ -415,6 +422,9 @@ func (s *scanner) detect(text, key string) error {
 			}
 		}
 		return nil
+	}
+	if s.canIndex(text) {
+		return s.historyRules(text, key)
 	}
 	return s.rules(text, key)
 }
@@ -495,11 +505,16 @@ func (s *scanner) rules(text, key string) error {
 		flags = ^uint16(0)
 	}
 	index := scalarIndex{text: text, flags: flags}
-	if len(text) < sparseMin || flags&(flagQuote|flagUnicode) != 0 {
+	if len(text) < sparseMin || flags&flagUnicode != 0 && has(text, "K", "ſ", "’", "'") {
 		index.api.n = -1
 	}
 	for _, p := range s.plan.policies {
 		r := &ruleScan{policy: p, scalarIndex: &index}
+		var start time.Time
+		credentials := p.Secrets || p.UnlabeledCredentials || p.hexFields != nil
+		if !s.projection && credentials {
+			start = time.Now()
+		}
 		if p.Secrets || s.projection {
 			s.auditRule = "credentials"
 			s.credentials(r, key)
@@ -516,22 +531,50 @@ func (s *scanner) rules(text, key string) error {
 			s.auditRule = "unlabeled"
 			s.unlabeled(p, text, r.labeled)
 		}
+		if !s.projection && (credentials || p.Personal) {
+			now := time.Now()
+			if credentials {
+				s.plan.Profile.Credentials += now.Sub(start)
+			}
+			start = now
+		}
 		if p.Personal || s.projection {
 			s.auditRule = "personal"
 			s.personal(r, key)
 		}
-		if p.Infrastructure {
-			s.auditRule = "infra"
-			s.apply(r, "INFRA", infra, nil)
+		if !s.projection && p.Personal {
+			s.plan.Profile.Personal += time.Since(start)
 		}
-		if err := s.customRules(p, text); err != nil {
+		if !p.Infrastructure && len(p.rules) == 0 && p.NER != "optional" && p.NER != "required" {
+			if s.err != nil {
+				return s.err
+			}
+			continue
+		}
+		if err := s.otherRules(r, key); err != nil {
 			return err
 		}
-		if key != "@key" && (p.NER == "optional" || p.NER == "required") {
-			s.auditRule = "ner"
-			if err := s.entities(p, text); err != nil {
-				return err
-			}
+	}
+	return s.err
+}
+
+func (s *scanner) otherRules(r *ruleScan, key string) error {
+	if !s.projection {
+		start := time.Now()
+		defer func() { s.plan.Profile.Other += time.Since(start) }()
+	}
+	p, text := r.policy, r.text
+	if p.Infrastructure {
+		s.auditRule = "infra"
+		s.apply(r, "INFRA", infra, nil)
+	}
+	if err := s.customRules(p, text); err != nil {
+		return err
+	}
+	if key != "@key" && (p.NER == "optional" || p.NER == "required") {
+		s.auditRule = "ner"
+		if err := s.entities(p, text); err != nil {
+			return err
 		}
 	}
 	return s.err

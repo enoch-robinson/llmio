@@ -25,7 +25,7 @@ var (
 	envDefault       = regexp.MustCompile(`\A\$\{[A-Za-z_][A-Za-z0-9_]*:?-(?:` + quotedValue + `|([^{}"']+))\}`)
 	secretName       = regexp.MustCompile(`(?i)(?:^|[._-])(?:cv[vc]2?|api[_-]?key|access[_-]?key|private[_-]?key|(?:client[_-]?)?secret|secret[_-]key|token|password|passwd|passphrase|passcode|access[_-]?code|pwd|credential|authorization|mnemonic|seed)$`)
 	assignmentName   = `(?i)(?:api[_-]?key|access[_-]?key|private[_-]?key|(?:\b|_)secret[_-]key|secret|token|password|passwd|passphrase|pwd|credential|authorization|mnemonic|seed|密码|密钥|助记词)`
-	assignmentPrefix = assignmentName + `["']?\s*[:=]\s*`
+	assignmentPrefix = assignmentName + `["']?\s*(?::=|[:=])\s*`
 	assignmentEnd    = regexp.MustCompile(assignmentName + `\z`)
 	assignment       = regexp.MustCompile(queryAPI + "|" + queryToken + "|" + assignmentPrefix + `["']?(?:Bearer\s+)?([^"'\s,;{}]+)`)
 	quotedAssignment = regexp.MustCompile(assignmentPrefix + quotedValue)
@@ -47,7 +47,7 @@ var (
 	// Additional explicit labels do not require a provider-specific prefix.
 	apiField = regexp.MustCompile(`(?i)(?:^|[._-])api[_-]?key$`)
 	keyLabel = regexp.MustCompile(queryAPI + "|" + `(?i)(?:(?:\b|_)api[_-]?key|\b(?:api +key|api\\_key|api[- ](?:sleutel|schlüssel)|clé d['’]api|clave de api|chiave api))` +
-		`(?: suivante| is| for integration)?["']?\s*[:=]\s*(?:` + quotedValue + `|["']?(?:Bearer[ \t]+)?([^"'\s,;{}<>]+))`)
+		`(?: suivante| is| for integration)?["']?\s*(?::=|[:=])\s*(?:` + quotedValue + `|["']?(?:Bearer[ \t]+)?([^"'\s,;{}<>]+))`)
 	noteField   = regexp.MustCompile(`(?:^|[\r\n])NTE\|[0-9]{1,4}\|(?:[A-Z]?\|)?[ \t]*$`)
 	xmlKey      = regexp.MustCompile(`(?i)(?:<(?:[a-z0-9_-]+:)?api[_-]?key>|` + xmlName + `api[ _-]?key` + xmlValue + `)\s*([^<>\s]+)`)
 	recordKey   = regexp.MustCompile(`(?i)\{\d{1,5}:api[ _-]?key\}[ \t]*([^\s{}<>;,]+)`)
@@ -211,7 +211,7 @@ func (s *scanner) serviceCredentials(r *ruleScan) {
 	kelvin := r.flags&flagUnicode != 0 && strings.Contains(r.text, "K")
 	token := r.hinted(&tokenHint) || kelvin
 	key := r.hinted(&keyHint) || kelvin
-	if token {
+	if token && r.possible(" is", "\tis", "invalid") {
 		s.apply(r, "TOKEN", serviceToken, serviceCandidate)
 	}
 	if r.flags&flagSeparator != 0 && r.hinted(&scopeHint) {
@@ -225,23 +225,23 @@ func (s *scanner) serviceCredentials(r *ruleScan) {
 	if r.flags&(flagUpper|flagDigit) == 0 {
 		return
 	}
-	if token {
+	if token && r.possible("access") {
 		s.apply(r, "TOKEN", accessToken, accessCandidate)
 	}
-	if key && (!r.indexedHints || r.keySpace || kelvin) {
+	if key && (!r.indexedHints || r.keySpace || kelvin) && r.possible("my", "your", "set") {
 		s.apply(r, "API_KEY", keyInstruction, proseCandidate)
 	}
-	if r.hinted(&credsHint) {
+	if r.hinted(&credsHint) && r.possible("the", "my", "your") {
 		s.apply(r, "SECRET", secretInstruction, proseCandidate)
 	}
 	if r.hinted(&authHint) {
 		s.apply(r, "SECRET", authenticateWith, proseCandidate)
 	}
 	if (key || token) && strings.IndexByte(r.text, '(') >= 0 {
-		if token {
+		if token && r.beforeParen("token") {
 			s.apply(r, "TOKEN", parenthesizedToken, proseCandidate)
 		}
-		if key {
+		if key && r.beforeParen("key") {
 			s.apply(r, "API_KEY", parenthesizedKey, proseCandidate)
 			s.apply(r, "SECRET", parenthesizedSecret, proseCandidate)
 		}
@@ -289,13 +289,23 @@ func (a *candidateStarts) indexAssignments(text string) {
 				continue
 			}
 			checks++
-			if checks > 8+len(text)/128 {
+			if checks > 8+len(text)/8 {
 				a.n = -1
 				return
 			}
 			if len(text) < sparseMin {
 				if assignmentEnd.MatchString(text[start:end]) {
 					a.n = -1
+					return
+				}
+				continue
+			}
+			// Fast path for unambiguous, complete identifiers. Suffixes,
+			// alternate spellings and Unicode use the full assignment grammar.
+			switch text[start:end] {
+			case "token", "secret", "password", "api_key", "apiKey", "credential":
+				a.add(start)
+				if a.n < 0 {
 					return
 				}
 				continue
@@ -310,7 +320,7 @@ func (a *candidateStarts) indexAssignments(text string) {
 	}
 	// We visited colons and equals signs separately. Restore source order
 	// before consuming overlapping matches.
-	slices.Sort(a.offsets[:a.n])
+	slices.Sort(a.positions())
 }
 
 func (r *ruleScan) walletHint() bool {
@@ -417,7 +427,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	if flags&flagSeparator != 0 && has(text, ":", "=") {
 		s.auditRule = "assignment"
 		if hasAPI {
-			if strings.Contains(text, "{") {
+			if strings.Contains(text, "{") && strings.Contains(text, "}") {
 				s.apply(r, "API_KEY", recordKey, nil)
 			}
 			s.applyAt(r, "API_KEY", &r.api, labelRule, keyLabelCandidate)
@@ -431,18 +441,20 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		}
 		starts := &r.assignments
 		if starts.n != 0 {
-			if hasAPI {
+			if hasAPI && r.hinted(&authHint) {
 				s.applyAt(r, "API_KEY", starts, authRule, nil)
 			}
 			if flags&flagQuote != 0 {
 				s.applyAt(r, "SECRET", starts, quotedRule, nil)
 			}
 			s.applyAt(r, "SECRET", starts, assignmentRule, assignmentCandidate)
-			s.applyAt(r, "PRIVATE_KEY", starts, wordsRule, nil)
+			if r.possible("mnemonic", "seed", "助记词") {
+				s.applyAt(r, "PRIVATE_KEY", starts, wordsRule, nil)
+			}
 		}
 	}
 	s.auditRule = "credentials"
-	if flags&flagQuote != 0 && has(text, "\"", "'") {
+	if flags&flagQuote != 0 && r.passwordLabel() && has(text, "\"", "'") {
 		s.apply(r, "SECRET", describedQuotedPassword, nil)
 		s.apply(r, "SECRET", spokenPassword, nil)
 	}
@@ -453,7 +465,11 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		s.applyAt(r, "API_KEY", &r.api, spokenRule, spokenKeyCandidate)
 	}
 	if len(text) >= 20 && flags&flagDigit != 0 && hasAPI {
-		s.applyAt(r, "API_KEY", &r.api, describedRule, containsDigit)
+		if flags&flagQuote != 0 && has(text, "\"", "'") && r.possible(" is the", " indica l") {
+			s.apply(r, "API_KEY", describedKey, containsDigit)
+		} else {
+			s.applyAt(r, "API_KEY", &r.api, describedRule, containsDigit)
+		}
 	}
 	if flags&flagDigit != 0 && len(text) >= 15 && r.passwordLabel() {
 		s.apply(r, "SECRET", barePassword, looksLikePassword)
@@ -488,7 +504,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		s.providerKeys(r)
 	}
 	s.auditRule = "credentials"
-	if len(text) >= 50 && flags&flagDigit != 0 && r.hinted(&credsHint) {
+	if len(text) >= 50 && flags&flagDigit != 0 && r.hinted(&credsHint) && r.possible("rotated", "issued", "generated") {
 		s.apply(r, "SECRET", rotatedCredential, hexField)
 	}
 	s.serviceCredentials(r)
@@ -542,6 +558,9 @@ func shellValue(c candidate) (int, int) {
 // The generic assignment rule also covers API keys. Both hits must
 // agree on the value span without trimming punctuation from passwords.
 func assignmentCandidate(c candidate) (int, int) {
+	if a, b, ok := codeAssignment(c); ok {
+		return a, b
+	}
 	if c.value() == "$" {
 		return shellValue(c)
 	}
@@ -563,12 +582,19 @@ func assignmentCandidate(c candidate) (int, int) {
 		}
 	}
 	if strings.EqualFold(c.text[c.fullStart:c.fullStart+3], "api") {
-		return keyLabelCandidate(c)
+		return keyLabelValue(c)
 	}
 	return c.start, c.end
 }
 
 func keyLabelCandidate(c candidate) (int, int) {
+	if a, b, ok := codeAssignment(c); ok {
+		return a, b
+	}
+	return keyLabelValue(c)
+}
+
+func keyLabelValue(c candidate) (int, int) {
 	if c.value() == "$" {
 		return shellValue(c)
 	}

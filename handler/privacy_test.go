@@ -131,7 +131,7 @@ func TestPrivacyGateway(t *testing.T) {
 			waitFor(t, "logs", func() bool { return len(service.RunningLogs()) == 0 })
 			flushAsyncLogs(t)
 			var ev models.PrivacyEvent
-			if err := models.DB.First(&ev).Error; err != nil || ev.Outcome != "ok" || ev.Attempts != 1 || ev.Masked != 1 || ev.KeyID != 42 {
+			if err := models.DB.First(&ev).Error; err != nil || ev.Outcome != "ok" || ev.Attempts != 1 || ev.Masked != 1 || ev.KeyID != 42 || gjson.GetBytes(ev.Profile, "personal_ns").Int() <= 0 {
 				t.Fatalf("audit %+v %v", ev, err)
 			}
 			var logs []models.ChatLog

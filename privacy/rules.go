@@ -17,6 +17,7 @@ type ruleScan struct {
 // can be shared; actions, exceptions and labeled spans are policy-local.
 type scalarIndex struct {
 	text               string
+	lower              string
 	flags              uint16
 	grams              uint16
 	indexedHints       bool
@@ -102,7 +103,7 @@ func (s *scanner) personal(r *ruleScan, key string) {
 	if flags&flagDigit != 0 && len(text) >= 8 && r.hasNumericPair() {
 		s.numbers(r, key)
 	}
-	if flags&flagDigit != 0 && len(text) >= 6 && r.passportLabel() {
+	if flags&flagDigit != 0 && len(text) >= 6 && r.passportLabel() && r.possible("pass.", "passport", "pasaport", "passeport", "passaporto", "reisepass", "reisdocument", "paspoort", "passnummer", "护照", "護照", "パスポート", "证件号", "證件號") {
 		s.apply(r, "PASSPORT", passport, containsDigit)
 		if strings.Contains(text, ":") && has(text, "vo", "Vo", "vO", "VO") {
 			s.apply(r, "PASSPORT", passportExample, nil)
@@ -135,7 +136,8 @@ func (s *scanner) numbers(r *ruleScan, key string) {
 	if len(text) >= sparseMin && onlyHexAssignments(text) {
 		return
 	}
-	if hasDigits(text, 8) {
+	dense, bank := numericCandidates(text)
+	if dense && hasDigits(text, 8) {
 		s.apply(r, "PHONE", phone, phoneCandidate)
 		if has(text, "(0", "-") {
 			s.apply(r, "PHONE", recordPhone, completePhoneField)
@@ -161,16 +163,16 @@ func (s *scanner) numbers(r *ruleScan, key string) {
 			s.apply(r, "ID", personalID, nil)
 		}
 	}
-	if hasDigits(text, 6) || strings.Contains(text, "**") {
+	if dense || strings.Contains(text, "*") && (strings.Contains(text, "**") || hasDigits(text, 6)) {
 		s.apply(r, "SSN", ssn, ssnCandidate)
 	}
-	if len(text) >= 15 {
+	if bank && len(text) >= 15 {
 		s.ibans(r.policy, text, strings.EqualFold(key, "iban"))
 		if flags&flagSeparator != 0 && strings.Contains(text, ":") {
 			s.apply(r, "IBAN", bankRecord, joinedAccount)
 		}
 	}
-	if flags&flagSeparator != 0 || flags&flagMAC != 0 || flags&flagUnicode != 0 || has(text, ".", "/") {
+	if dense && (flags&flagSeparator != 0 || flags&flagMAC != 0 || flags&flagUnicode != 0 || has(text, ".", "/")) {
 		s.apply(r, "BIRTHDAY", birth, nil)
 	}
 }

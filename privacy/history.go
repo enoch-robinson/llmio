@@ -1,0 +1,143 @@
+package privacy
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// ScanProfile aggregates rule execution across input and forwarding checks.
+// Store durations in nanoseconds so short fields accumulate before rounding.
+type ScanProfile struct {
+	Credentials time.Duration `json:"credentials_ns"`
+	Personal    time.Duration `json:"personal_ns"`
+	Other       time.Duration `json:"other_ns"`
+	Eligible    int           `json:"eligible"`
+	Reused      int           `json:"reused"`
+	ReusedBytes int           `json:"reused_bytes"`
+	Local       int           `json:"local"`
+}
+
+// One bounded index per compiled engine. Entries never retain source strings,
+// replacements, restored values or policy decisions. Collisions only evict.
+// Expiry limits reuse; publishing or rolling back creates a fresh engine.
+type historyIndex struct {
+	secret [32]byte
+	slots  [4096]atomic.Pointer[historyEntry]
+}
+
+func newHistoryIndex() *historyIndex {
+	h := new(historyIndex)
+	rand.Read(h.secret[:])
+	return h
+}
+
+type historyEntry struct {
+	digest  [32]byte
+	expires time.Time
+	matches []historyMatch
+}
+
+type historyMatch struct {
+	policy     uint8
+	kind, rule string
+	start, end int
+}
+
+type historyScan struct {
+	mac     hash.Hash
+	scratch []byte
+	pending *historyEntry
+}
+
+// Include all inputs to the deterministic rules, including policy order and
+// the consumed match budget. Protocol walking, table decoding, known-value
+// propagation, field exceptions and IO projections are never memoized.
+func (s *scanner) historyRules(text, key string) error {
+	switch key {
+	case "content", "text", "input", "output", "system", "instructions":
+	default:
+		return s.rules(text, key)
+	}
+	p := s.plan
+	if p.Engine == nil || p.history == nil || p.Key == 0 || len(p.policies) == 0 || !s.cacheableRules() {
+		return s.rules(text, key)
+	}
+	h := p.history()
+	if s.history.mac == nil {
+		s.history.scratch = make([]byte, 4096)
+		s.history.mac = hmac.New(sha256.New, h.secret[:])
+	}
+	mac := s.history.mac
+	mac.Reset()
+	var header [76]byte
+	binary.LittleEndian.PutUint64(header[:], uint64(p.Key))
+	binary.LittleEndian.PutUint16(header[8:], uint16(s.count))
+	header[10] = byte(len(p.policies))
+	header[11] = byte(len(key))
+	for i, r := range p.policies {
+		header[12+i] = r.index
+	}
+	mac.Write(header[:12+len(p.policies)])
+	mac.Write([]byte(key))
+	// Reuse one request-local buffer rather than copying each full scalar.
+	for rest := text; len(rest) > 0; {
+		n := copy(s.history.scratch, rest)
+		mac.Write(s.history.scratch[:n])
+		rest = rest[n:]
+	}
+	var digest [32]byte
+	mac.Sum(digest[:0])
+	slot := &h.slots[int(binary.LittleEndian.Uint16(digest[:]))%len(h.slots)]
+	p.Profile.Eligible++
+	if entry := slot.Load(); entry != nil && entry.digest == digest && time.Now().Before(entry.expires) {
+		p.Profile.Reused++
+		p.Profile.ReusedBytes += len(text)
+		s.auditKey = false
+		for _, m := range entry.matches {
+			s.auditRule = m.rule
+			s.hit(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end)
+			if s.err != nil {
+				return s.err
+			}
+		}
+		return nil
+	}
+	s.history.pending = &historyEntry{digest: digest}
+	err := s.rules(text, key)
+	if entry := s.history.pending; err == nil && entry != nil {
+		entry.expires = time.Now().Add(5 * time.Minute)
+		slot.Store(entry)
+	}
+	s.history.pending = nil
+	return err
+}
+
+// Capture only built-in rule identifiers and byte ranges. Replaying hit
+// derives audit role/path, original excerpts and actions from this request.
+func (s *scanner) rememberMatch(p *compiled, kind string, start, end int) {
+	entry := s.history.pending
+	if len(entry.matches) >= 8 {
+		s.history.pending = nil
+		return
+	}
+	entry.matches = append(entry.matches, historyMatch{p.index, kind, s.auditRule, start, end})
+}
+
+func (s *scanner) cacheableRules() bool {
+	for _, p := range s.plan.policies {
+		if len(p.rules) != 0 || len(p.fields) != 0 || len(p.Allow) != 0 || p.NER == "optional" || p.NER == "required" {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *scanner) canIndex(text string) bool {
+	return !s.indexed && !s.projection && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
+}

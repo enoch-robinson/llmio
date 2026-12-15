@@ -26,6 +26,7 @@ type secret struct {
 	exact       credentialSet
 }
 type Plan struct {
+	Profile                   ScanProfile
 	Issues                    []InspectionIssue
 	trail                     *auditTrail
 	conditional               []*compiled
@@ -208,6 +209,26 @@ func (s *scanner) replace(text string) (string, error) {
 func (s *scanner) scanText(text, key string) error {
 	s.auditField++
 	s.auditKey = key == "@key"
+	// Reuse only a proven negative, within this one walk and at the same
+	// candidate budget. Never skip propagation or path-dependent exceptions.
+	if !s.knownOnly && len(text) >= 512 && s.count == s.cleanCount && key == s.cleanKey && s.cleanText == text {
+		if s.ctx.Err() != nil {
+			return Unavailable
+		}
+		if !s.projection {
+			s.plan.Profile.Local++
+		}
+		return nil
+	}
+	before := s.count
+	err := s.scanField(text, key)
+	if err == nil && !s.knownOnly && len(text) >= 512 && before == s.count && s.cacheableRules() {
+		s.cleanText, s.cleanKey, s.cleanCount = text, key, before
+	}
+	return err
+}
+
+func (s *scanner) scanField(text, key string) error {
 	s.auditRule = "table"
 	// A table can span earlier replacements. Read its columns before
 	// splitting the text at markers for the ordinary scalar rules.
@@ -336,7 +357,7 @@ func (p *Plan) union(target string) *Plan {
 		return nil
 	}
 	src := p.policies
-	next := Plan{Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
+	next := Plan{Profile: p.Profile, Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
 
 	for _, policy := range dest.policies {
 		if !slices.Contains(src, policy) {
@@ -741,6 +762,7 @@ func (p *Plan) Include(ctx context.Context, target string, raw []byte, out *[]by
 	}
 	b, err := next.Inspect(ctx, raw)
 	if err != nil {
+		p.Profile = next.Profile
 		p.Issues = next.Issues
 		return err
 	}

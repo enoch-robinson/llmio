@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type Failure struct {
@@ -98,6 +99,7 @@ type compiledRule struct {
 	re *regexp.Regexp
 }
 type compiled struct {
+	index uint8
 	Policy
 	hexFields map[string]bool
 	fields    map[fieldMatch]bool
@@ -126,6 +128,7 @@ func (b *bindings[T]) add(values []T, bit uint64) {
 func (b *bindings[T]) mask(v T) uint64 { return b.any | b.byValue[v] }
 
 type Engine struct {
+	history                func() *historyIndex
 	audit                  AuditSettings
 	keys, providers, links bindings[uint]
 	models                 bindings[string]
@@ -145,7 +148,7 @@ func Compile(c Config, version uint) (*Engine, error) {
 	if err := c.Audit.normalize(c.RetentionDays); err != nil {
 		return nil, err
 	}
-	e := &Engine{audit: c.Audit, Version: version, direct: map[string]uint64{}, destinations: map[uint]Destination{}}
+	e := &Engine{history: sync.OnceValue(newHistoryIndex), audit: c.Audit, Version: version, direct: map[string]uint64{}, destinations: map[uint]Destination{}}
 	for _, d := range c.Destinations {
 		u, err := url.Parse(d.BaseURL)
 		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") || !identifier.MatchString(d.Domain) || d.Protocol == "" || e.destinations[d.Provider].Domain != "" {
@@ -286,6 +289,7 @@ func Compile(c Config, version uint) (*Engine, error) {
 			pc.rules = append(pc.rules, cr)
 		}
 		if p.Mode != "off" {
+			pc.index = uint8(len(e.policies))
 			bit := uint64(1) << len(e.policies)
 			b := p.Bind
 			e.keys.add(b.Keys, bit)
