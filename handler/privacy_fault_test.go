@@ -437,10 +437,29 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	if get("").Get("details").Exists() || get(q).Get("details.0.path").String() != "/messages/0/content" {
 		t.Fatal(get(q))
 	}
+	mark := func(index int, value bool, code int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("PUT", fmt.Sprintf("/api/privacy/events/%s/feedback/%d", ev.Trace, index), strings.NewReader(fmt.Sprintf(`{"false_positive":%t}`, value))))
+		if w.Code != code || bytes.Contains(w.Body.Bytes(), []byte("alice")) {
+			t.Fatal(w.Code)
+		}
+	}
+	mark(100, true, 400)
+	mark(0, true, 200)
+	if !get(q).Get("false_positives.0").Exists() || get("?feedback=1").Get("trace").String() != ev.Trace {
+		t.Fatal("missing feedback")
+	}
+	mark(0, false, 200)
+	if get("?feedback=1").Exists() {
+		t.Fatal("feedback not removed")
+	}
+	mark(0, true, 200)
 	if err := models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error; err != nil {
 		t.Fatal(err)
 	}
-	if row := get(q); row.Get("details").Exists() || !row.Get("counts").Exists() {
+	mark(0, false, 404)
+	if row := get(q); row.Get("false_positives").Exists() || row.Get("details").Exists() || !row.Get("counts").Exists() {
 		t.Fatal(row)
 	}
 }

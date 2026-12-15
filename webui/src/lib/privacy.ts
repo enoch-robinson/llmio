@@ -75,7 +75,9 @@ export type Snapshot = {
   destinations: Endpoint[]
 }
 export type Health = { ner: boolean; ocr: boolean; enabled: boolean; detector_socket: boolean; audit_lost: number }
+type PreviewAction = Action['action'] | 'observe' | 'exempt'
 export type Preview = {
+  decisions?: { kind: string; action: PreviewAction | 'display_only' | 'mixed'; sources?: { policy: string; action: PreviewAction }[] }[]
   issues?: InspectionIssue[]
   replacements?: number
   error_code?: string
@@ -92,6 +94,7 @@ export type Preview = {
   route_to?: string
 }
 export type PrivacyEvent = {
+  false_positives?: number[]
   profile?: {
     credentials_ns: number
     personal_ns: number

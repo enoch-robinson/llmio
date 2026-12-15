@@ -61,7 +61,7 @@ it('expands grouped masked matches using only the trace audit', async () => {
   const user = userEvent.setup()
   request.mockReset().mockResolvedValueOnce([{
     profile: { credentials_ns: 1200000, personal_ns: 24000, other_ns: 0, reused: 3, eligible: 5, reused_bytes: 8192, local: 0 },
-    trace: 'audit-example', counts: '{"EMAIL":2,"USCC":1}', details: [{
+    trace: 'audit-example', details_until: '2099-01-01', counts: '{"EMAIL":2,"USCC":1}', details: [{
       kind: 'EMAIL', rule: 'personal', action: 'observe', policy: 'team-policy', path: '/messages/2/content',
       preview: '•••@•••', context: 'email=[EMAIL]', count: 2, value: 1, offset: 6,
     }, {
@@ -83,6 +83,11 @@ it('expands grouped masked matches using only the trace audit', async () => {
   expect(screen.getByText('evidenceScore')).toBeVisible()
   expect(screen.getByText('checksum')).toBeVisible()
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/privacy/events?trace=audit-example'])
+  await user.click(screen.getAllByText('markFeedback')[1])
+  expect(request.mock.calls[1]).toEqual(['/privacy/events/audit-example/feedback/1',
+    { method: 'PUT', body: '{"false_positive":true}' }])
+  await user.click(await screen.findByText('undoFeedback'))
+  expect(request.mock.calls[2][1]?.body).toBe('{"false_positive":false}')
 })
 
 it('loads the requested original only on reveal and removes it on hide', async () => {
@@ -125,4 +130,24 @@ it('publishes a scoped image exception and tests the same draft without publishi
   expect(JSON.parse(draft.sample).messages[0].content[1].type).toBe('image_url')
   await user.click(screen.getByRole('button', { name: /发布策略|Publish|publish/ }))
   expect(JSON.parse(String(request.mock.calls[2][1]?.body)).config).toEqual(draft.config)
+})
+
+it('shows preview-only redactions separately and invalidates results on edits', async () => {
+  const user = userEvent.setup()
+  const config = { policies: [{ ...base, name: 'team', bind: { auth_key_ids: [3] } }], retention_days: 7, destinations: [] }
+  request.mockReset().mockResolvedValueOnce({ config, routes: [], version: 7 })
+    .mockResolvedValueOnce({ action: 'mask', replacements: 1, decisions: [
+      { kind: 'PERSON', action: 'display_only' },
+      { kind: 'ADDRESS', action: 'display_only' },
+      { kind: 'EMAIL', action: 'mask', sources: [{ policy: 'team', action: 'mask' }] },
+    ] })
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
+  await user.click(screen.getByRole('button'))
+  await user.click(await screen.findByRole('button', { name: /example.contact|姓名与地址|Name and address/ }))
+  expect(await screen.findAllByText('sending.display_only')).toHaveLength(2)
+  expect(screen.getByText('combinedHint')).toBeVisible()
+  expect(screen.getByText('team · mask')).toBeVisible()
+  expect(JSON.parse(String(request.mock.calls[1][1]?.body)).document).toBe(false)
+  await user.clear(screen.getByRole('textbox', { name: 'sample' }))
+  expect(screen.queryByText('sending.display_only')).toBeNull()
 })

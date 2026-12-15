@@ -15,6 +15,7 @@ import { Badge } from './ui/badge'
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const examples = {
+  contact: '姓名：张三。地址：示例路12号。邮箱：alice@example.org',
   email: 'Contact alice@example.org',
   picture: JSON.stringify({ messages: [{ role: 'user', content: [
     { type: 'text', text: 'Contact alice@example.org' },
@@ -25,6 +26,35 @@ const examples = {
   ] }] }, null, 2),
 }
 const columns = 'grid gap-4 sm:grid-cols-2'
+
+function DecisionSummary({ rows }: { rows: NonNullable<Preview['decisions']> }) {
+  const { t } = useTranslation('privacy')
+  const exposed = rows.filter(row => row.action !== 'mask' && row.action !== 'block')
+  const combined = exposed.some(row => ['PERSON', 'ADDRESS'].includes(row.kind)) &&
+    exposed.filter(row => ['PERSON', 'ADDRESS', 'PHONE', 'EMAIL', 'ID', 'CARD', 'PASSPORT'].includes(row.kind)).length >= 2
+  return (
+    <div className="grid min-w-0 gap-2">
+      <h4 className="font-medium">{t('sendingDecision')}</h4>
+      <p className={muted}>{t('sendingHint')}</p>
+      {combined && <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('combinedHint')}</p>}
+      <ul className="divide-y rounded-md border px-3">
+        {rows.map(({ kind, action, sources }) => (
+          <li key={kind} className="grid min-w-0 gap-1 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">{t(`category.${kind}`, { defaultValue: kind })}</span>
+              <Badge variant={action === 'mask' ? 'secondary' : 'outline'} className="whitespace-normal">
+                {t(`sending.${action}`)}
+              </Badge>
+            </div>
+            <div className={muted}>
+              {sources?.map(s => `${s.policy} · ${t(s.action)}`).join(' / ') || t('displayOnlyHint')}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
 
 export function Inspector({ config, routes, scope }: { config: Config; routes: Route[]; scope?: Scope }) {
   const pinned = scope?.kind === 'association_ids' ? routes.find(r => r.id === scope.id) : undefined
@@ -120,13 +150,14 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
         </Button>
         <div className="flex flex-wrap items-center gap-2 border-t pt-3">
           <span className={muted}>{t('runExample')}</span>
-          {(['email', 'picture', 'tool'] as const).map(kind => (
+          {(['contact', 'email', 'picture', 'tool'] as const).map(kind => (
             <Button key={kind} variant="secondary" size="sm" disabled={busy || (scope?.kind === 'association_ids' && !link)}
               onClick={() => {
                 const source = examples[kind]
                 setSample(source)
-                setDocumentMode(kind !== 'email')
-                void preview(false, source, kind !== 'email')
+                const json = kind === 'picture' || kind === 'tool'
+                setDocumentMode(json)
+                void preview(false, source, json)
               }}>{t(`example.${kind}`)}</Button>
           ))}
         </div>
@@ -163,8 +194,8 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             {result.error_code && <code>{result.http_status} · {result.error_code}</code>}
             {result.partial && <p className={muted}>{result.issues?.length ? t('uncheckedWarning') : t('partial')}</p>}
             <InspectionIssues issues={result.issues} />
-            {!!result.replacements && !result.error_code && <span>{t('masked')} · {result.replacements}</span>}
-            {result.masked && <p className={muted}>{t('local')}</p>}
+            {result.replacements !== undefined && !result.error_code && <span>{t('masked')} · {result.replacements}</span>}
+            {!!result.decisions?.length && <DecisionSummary rows={result.decisions} />}
             {result.settingsOnly && <p className={muted}>{t("staticHint")}</p>}
             {result.restricted && <Badge variant="outline">{t('trusted_only')}</Badge>}
             {result.restore_allowed !== undefined && (
@@ -174,7 +205,10 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
               </div>
             )}
             {result.masked && (
-              <pre className="whitespace-pre-wrap break-all rounded-md bg-muted p-3">{result.masked}</pre>
+              <div className="grid gap-1.5">
+                <p className={muted}>{t('local')}</p>
+                <pre className="whitespace-pre-wrap break-all rounded-md bg-muted p-3">{result.masked}</pre>
+              </div>
             )}
             {!!Object.keys(result.counts ?? {}).length && (
               <div className="flex flex-wrap items-center gap-2">

@@ -74,12 +74,19 @@ type Target = Scope | { kind: 'trace'; name: string }
 export function PrivacyButton({ target, summary, text = false }: { target: Target; summary?: SummaryProps; text?: boolean }) {
   const { t } = useTranslation('privacy')
   const [open, setOpen] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [discard, setDiscard] = useState(false)
   const audit = target.kind === 'trace'
   const title = audit ? t('requestAudit') : t('title')
   const label = audit ? target.name : `#${target.id} · ${target.name}`
   // Keep policy snapshots out of list rows. Fetch only for the open sheet.
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open} onOpenChange={next => {
+      if (!next && dirty) setDiscard(true)
+      else setOpen(next)
+    }}>
+      <PrivacyConfirm open={discard} action={t('leaveDraft')} description={t('discardDraft')}
+        cancel={() => setDiscard(false)} confirm={() => { setDirty(false); setDiscard(false); setOpen(false) }} />
       {summary ? <CoverageTrigger summary={summary} label={`${title} · ${label}`} /> : (
         <SheetTrigger asChild>
           {text ? (
@@ -98,7 +105,7 @@ export function PrivacyButton({ target, summary, text = false }: { target: Targe
             <SheetDescription className="break-all pr-6">{label}</SheetDescription>
           </SheetHeader>
           <SheetBody key={label}>
-            {target.kind === 'trace' ? <Audit trace={target.name} /> : <Settings scope={target} summary={summary} close={() => { summary?.refresh(); setOpen(false) }} />}
+            {target.kind === 'trace' ? <Audit trace={target.name} /> : <Settings scope={target} summary={summary} onDirty={setDirty} close={() => { setDirty(false); summary?.refresh(); setOpen(false) }} />}
           </SheetBody>
         </SheetContent>
       )}
@@ -132,7 +139,7 @@ function usePrivacy<T>(endpoint: string) {
   return { data, fallback, retry }
 }
 
-function Settings({ scope, summary, close }: { scope: Scope; summary?: SummaryProps; close: () => void }) {
+function Settings({ scope, summary, close, onDirty }: { scope: Scope; summary?: SummaryProps; close: () => void; onDirty: (dirty: boolean) => void }) {
   const { data, fallback, retry } = usePrivacy<Snapshot>('policies')
   if (!data) return fallback
   return (
@@ -142,12 +149,13 @@ function Settings({ scope, summary, close }: { scope: Scope; summary?: SummaryPr
           <CoverageDetails coverage={summary.coverage} />
         </div>
       )}
-      <Editor snapshot={data} scope={scope} close={close} reload={retry} />
+      <Editor onDirty={onDirty} snapshot={data} scope={scope} close={close} reload={retry} />
     </>
   )
 }
 
-function Editor({ snapshot, scope, close, reload }: {
+function Editor({ snapshot, scope, close, reload, onDirty }: {
+  onDirty: (dirty: boolean) => void
   snapshot: Snapshot; scope: Scope; close: () => void; reload: () => void
 }) {
   const { t } = useTranslation('privacy')
@@ -158,10 +166,18 @@ function Editor({ snapshot, scope, close, reload }: {
   const [patch, setPatch] = useState<Partial<Policy>>({})
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
+  const [confirmReload, setConfirmReload] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
   const toggles = ['secrets', 'personal', 'omit_names', 'omit_addresses', 'infrastructure', 'no_restore'] as const
   const dirty = JSON.stringify(policy.allow_unchecked ?? []) !== JSON.stringify(original.allow_unchecked ?? []) ||
     policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
+  useEffect(() => {
+    onDirty(dirty)
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty, onDirty])
   const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
     policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
@@ -240,7 +256,9 @@ function Editor({ snapshot, scope, close, reload }: {
       {conflict ? (
         <div role="alert">
           <p>{t('conflict')}</p>
-          <Button variant="outline" onClick={reload}>{t('reload')}</Button>
+          <Button variant="outline" onClick={() => setConfirmReload(true)}>{t('reload')}</Button>
+          <PrivacyConfirm open={confirmReload} action={t('reload')} description={t('discardDraft')}
+            cancel={() => setConfirmReload(false)} confirm={() => { onDirty(false); reload() }} />
         </div>
       ) : (
         <Button disabled={!dirty || busy || (!direct.length && policy.mode === 'off')} onClick={publish}>
@@ -297,15 +315,19 @@ function Audit({ trace }: { trace: string }) {
 // version-checked operation; cancelling it leaves existing policies in force.
 export function CreatedPrivacy({ scope, close }: { scope: Scope; close: () => void }) {
   const { t } = useTranslation('privacy')
+  const [dirty, setDirty] = useState(false)
+  const [discard, setDiscard] = useState(false)
   return (
-    <Sheet open onOpenChange={open => { if (!open) close() }}>
+    <Sheet open onOpenChange={open => { if (!open) { if (dirty) setDiscard(true); else close() } }}>
+      <PrivacyConfirm open={discard} action={t('leaveDraft')} description={t('discardDraft')}
+        cancel={() => setDiscard(false)} confirm={close} />
       <SheetContent>
         <SheetHeader>
           <SheetTitle>{t('title')}</SheetTitle>
           <SheetDescription className="break-all">#{scope.id} · {scope.name}</SheetDescription>
         </SheetHeader>
         <SheetBody>
-          <Settings scope={scope} close={() => { window.dispatchEvent(new Event('privacy-published')); close() }} />
+          <Settings scope={scope} onDirty={setDirty} close={() => { window.dispatchEvent(new Event('privacy-published')); close() }} />
         </SheetBody>
       </SheetContent>
     </Sheet>

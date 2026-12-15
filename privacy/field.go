@@ -145,6 +145,7 @@ func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
 // PreviewDocument runs the input decision, including reroutes, then builds
 // a separate non-reversible view even for fields permitted in cleartext.
 func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) {
+	p.preview = make(previewTrace)
 	out, err := p.Inspect(ctx, raw)
 	if err != nil {
 		return nil, err

@@ -2,7 +2,7 @@ import { AuditOptions } from '@/components/privacy-audit'
 import { PrivacyButton } from '@/components/privacy-button'
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
-import { Link } from 'react-router-dom'
+import { Link, useBeforeUnload, useBlocker } from 'react-router-dom'
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -321,7 +321,7 @@ function PolicyEditor({
   )
 }
 
-type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; until?: string }
+type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; feedback?: boolean; until?: string }
 function Activity({ lost, overview, routes, selection, select, openAudit }: {
   lost: number; overview?: boolean; routes: Route[]; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
 }) {
@@ -342,6 +342,7 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
   const manualRefreshRef = useRef(false)
   const params = new URLSearchParams({ days })
   if (filter) params.set(field, filter)
+  if (selection.feedback) params.set('feedback', '1')
   if (selection.partial) params.set('partial', '1')
   if (slow) params.set('slow', '1')
   if (until) params.set('until', until)
@@ -449,6 +450,10 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
           />
         </div>
 
+          <Button variant={selection.feedback ? 'secondary' : 'outline'} className="w-fit"
+            aria-pressed={!!selection.feedback} onClick={() => select({ ...selection, feedback: !selection.feedback, until: undefined })}>
+            {t('feedbackOnly')}
+          </Button>
           {selection.partial && <Button variant="outline" className="w-fit" onClick={() => select({ ...selection, partial: false })}>{t('partial')} ×</Button>}
           {slow && <Button variant="outline" className="w-fit" onClick={() => select({ ...selection, slow: false })}>{t('showSlow')} ×</Button>}
         </>}
@@ -563,22 +568,27 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
   )
 }
 
-function Advanced({ config, apply }: { config: Config; apply: (c: Config) => void }) {
+function Advanced({ config, apply, text, setText }: { config: Config; apply: (c: Config) => void; text?: string; setText: (value?: string) => void }) {
   const { t } = useTranslation('privacy')
-  const [text, setText] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const validation = useRef<AbortController | null>(null)
+  useEffect(() => () => validation.current?.abort(), [])
   async function validate() {
     setBusy(true)
+    const controller = new AbortController()
+    validation.current = controller
     try {
       const config = JSON.parse(text!)
       const { config: validated } = await apiRequest<{ config: Config }>('/privacy/validate', {
+        signal: controller.signal,
         method: 'POST',
         body: JSON.stringify({ config }),
       })
+      if (controller.signal.aborted) return
       apply(validated)
       setText(undefined)
     } catch {
-      toast.error(t('invalid'))
+      if (!controller.signal.aborted) toast.error(t('invalid'))
     } finally {
       setBusy(false)
     }
@@ -589,12 +599,14 @@ function Advanced({ config, apply }: { config: Config; apply: (c: Config) => voi
       <Textarea
         spellCheck={false}
         className="mb-3 min-h-72 font-mono text-xs"
+        disabled={busy}
         value={text ?? JSON.stringify(config, null, 2)}
         onChange={(e) => setText(e.target.value)}
       />
       <Button disabled={!text || busy} variant="secondary" onClick={validate}>
         {t('apply')}
       </Button>
+      {text !== undefined && <Button variant="ghost" disabled={busy} onClick={() => setText()}>{t('resetJson')}</Button>}
     </PrivacySection>
   )
 }
@@ -617,6 +629,18 @@ export default function PrivacyPage() {
   const [busy, setBusy] = useState(false)
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<RefreshResult>('idle')
+  const [jsonDraft, setJsonDraft] = useState<string>()
+  const [confirmReload, setConfirmReload] = useState(false)
+  const [confirmPublish, setConfirmPublish] = useState(false)
+  const dirty = !!snapshot && !!config && JSON.stringify(snapshot.config) !== JSON.stringify(config)
+  const pending = dirty || jsonDraft !== undefined
+  const blocker = useBlocker(pending)
+  useBeforeUnload(useCallback(event => {
+    if (pending) {
+      event.preventDefault()
+      event.returnValue = true
+    }
+  }, [pending]))
   const hasSnapshotRef = useRef(false)
   const load = useCallback(async (manual = false) => {
     if (manual) {
@@ -632,6 +656,7 @@ export default function PrivacyPage() {
       setHealth(h)
       setSnapshot(s)
       setConfig(s.config)
+      setJsonDraft(undefined)
       const params = new URLSearchParams(window.location.search)
       const requested = Number(params.get('index'))
       setIndex(params.get('version') === String(s.version) && s.config.policies[requested] ? requested : 0)
@@ -650,7 +675,7 @@ export default function PrivacyPage() {
     }
   }, [t])
   useEffect(() => {
-    void load()
+    if (!hasSnapshotRef.current) void load()
   }, [load])
   async function publish(rollback?: number) {
     setBusy(true)
@@ -678,6 +703,16 @@ export default function PrivacyPage() {
       </div>
     )
   if (!snapshot || !config || !health) return <Loading />
+  const changed = config.policies.filter(policy => !snapshot.config.policies.some(previous =>
+    previous.name === policy.name && JSON.stringify(previous) === JSON.stringify(policy)))
+    .map(policy => `${policy.name} (${t(policy.mode)})`)
+  for (const previous of snapshot.config.policies) {
+    if (!config.policies.some(p => p.name === previous.name)) changed.push(`${t('remove')}: ${previous.name}`)
+  }
+  if (JSON.stringify(config.audit) !== JSON.stringify(snapshot.config.audit) ||
+    config.retention_days !== snapshot.config.retention_days) changed.push(t('events'))
+  if (JSON.stringify(config.destinations) !== JSON.stringify(snapshot.config.destinations)) changed.push(t('trusted'))
+  if (!changed.length) changed.push(t('settings'))
   const p = config.policies[index]
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
@@ -713,6 +748,13 @@ export default function PrivacyPage() {
   }
   return (
     <PageContainer>
+      <PrivacyConfirm open={blocker.state === 'blocked'} action={t('leaveDraft')} description={t('discardDraft')}
+        cancel={() => blocker.reset?.()} confirm={() => blocker.proceed?.()} />
+      <PrivacyConfirm open={confirmReload} action={t('reload')} description={t('discardDraft')}
+        cancel={() => setConfirmReload(false)} confirm={() => { setConfirmReload(false); void load(true) }} />
+      <PrivacyConfirm open={confirmPublish} action={t('publish')}
+        description={t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })}
+        cancel={() => setConfirmPublish(false)} confirm={() => { setConfirmPublish(false); void publish() }} />
       <PageHeader title={<>{t('title')} <Badge variant="secondary">v{snapshot.version}</Badge></>}>
         <div className="flex items-center gap-2">
           <RefreshButton
@@ -723,16 +765,21 @@ export default function PrivacyPage() {
             loadingLabel={t('reloading')}
             successLabel={t('reloaded')}
             errorLabel={t('reloadFailed')}
-            onClick={() => void load(true)}
+            onClick={() => pending ? setConfirmReload(true) : void load(true)}
           />
-          <Button disabled={busy || snapshot.config === config} onClick={() => publish()}>
+          <Button disabled={busy || reloading || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
             <ShieldCheck />
             {t('publish')}
           </Button>
         </div>
       </PageHeader>
       <PageContent>
-        <Tabs value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false, partial: false })) }} className="min-w-0">
+        {pending && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2 text-sm">
+          <Badge variant="outline">{t('unsaved')}</Badge>
+          {jsonDraft !== undefined ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
+            : <span className="min-w-0 break-words">{changed.join(' · ')}</span>}
+        </div>}
+        <Tabs inert={busy || reloading} value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false, partial: false, feedback: false })) }} className="min-w-0">
           <TabsList className="h-auto max-w-full flex-wrap [&_svg]:max-sm:hidden">
             {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
               <TabsTrigger key={k} value={k}>
@@ -819,7 +866,7 @@ export default function PrivacyPage() {
                       }))
                     }
                   />
-                  <Advanced key={generation} config={config} apply={selectDraft} />
+                  <Advanced text={jsonDraft} setText={setJsonDraft} key={generation} config={config} apply={selectDraft} />
                 </TabsContent>
               </Tabs>
             </section>
@@ -908,7 +955,7 @@ export default function PrivacyPage() {
             <Card>
               <CardContent className="divide-y">
                 <PrivacyConfirm open={restoreVersion !== undefined} action={`${t('rollback')} v${restoreVersion ?? ''}`}
-                  description={t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
+                  description={pending ? t('confirm') + ' ' + t('discardDraft') : t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
                 {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
                 {snapshot.history.map((h) => (
                   <div

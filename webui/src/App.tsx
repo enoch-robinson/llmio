@@ -1,4 +1,4 @@
-import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
+import { createBrowserRouter, createRoutesFromElements, RouterProvider, Route } from 'react-router-dom';
 import { Suspense, lazy } from 'react';
 import { ThemeProvider } from "@/components/theme-provider"
 import Loading from "@/components/loading"
@@ -28,6 +28,27 @@ const PageLoader = () => (
   </div>
 );
 
+const router = createBrowserRouter(createRoutesFromElements(
+  <>
+    <Route path="/login" element={<LoginPage />} />
+    <Route path="/" element={<Layout />}>
+      <Route index element={<Home />} />
+      <Route path="analytics" element={<AnalyticsPage />} />
+      <Route path="quickstart" element={<Quickstart />} />
+      <Route path="providers" element={<ProvidersPage />} />
+      <Route path="models" element={<ModelProvidersPage />} />
+      <Route path="model-providers" element={<ModelProvidersPage />} />
+      <Route path="logs" element={<LogsPage />} />
+      <Route path="logs/:logId/chat-io" element={<LogChatPage />} />
+      <Route path="compare" element={<ComparePage />} />
+      <Route path="quota" element={<QuotaPage />} />
+      <Route path="privacy" element={<PrivacyPage />} />
+      <Route path="config" element={<ConfigPage />} />
+      <Route path="auth-keys" element={<AuthKeysPage />} />
+    </Route>
+  </>
+));
+
 function App() {
   // 不显式传 storageKey：让 ThemeProvider 用 @/lib/theme 里的默认键，
   // 与 index.html 中首屏内联脚本读取的键保持同一真相来源。
@@ -38,28 +59,9 @@ function App() {
   // src/lib/design-tokens.test.ts 的断言守住。
   return (
     <ThemeProvider defaultTheme="system">
-      <Router>
-        <Suspense fallback={<PageLoader />}>
-          <Routes>
-            <Route path="/login" element={<LoginPage />} />
-            <Route path="/" element={<Layout />}>
-              <Route index element={<Home />} />
-              <Route path="analytics" element={<AnalyticsPage />} />
-              <Route path="quickstart" element={<Quickstart />} />
-              <Route path="providers" element={<ProvidersPage />} />
-              <Route path="models" element={<ModelProvidersPage />} />
-              <Route path="model-providers" element={<ModelProvidersPage />} />
-              <Route path="logs" element={<LogsPage />} />
-              <Route path="logs/:logId/chat-io" element={<LogChatPage />} />
-              <Route path="compare" element={<ComparePage />} />
-              <Route path="quota" element={<QuotaPage />} />
-              <Route path="privacy" element={<PrivacyPage />} />
-              <Route path="config" element={<ConfigPage />} />
-              <Route path="auth-keys" element={<AuthKeysPage />} />
-            </Route>
-          </Routes>
-        </Suspense>
-      </Router>
+      <Suspense fallback={<PageLoader />}>
+        <RouterProvider router={router} />
+      </Suspense>
       <Toaster richColors position='top-center' />
     </ThemeProvider>
   );

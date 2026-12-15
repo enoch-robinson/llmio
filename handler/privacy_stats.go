@@ -22,6 +22,10 @@ func auditQuery(c *gin.Context, stats bool) (*gorm.DB, time.Time, int, bool) {
 			db = db.Where(field+" = ?", v)
 		}
 	}
+	if c.Query("feedback") == "1" {
+		filtered = true
+		db = db.Where("false_positives IS NOT NULL AND details_until > ?", time.Now())
+	}
 	if c.Query("partial") == "1" {
 		filtered = true
 		db = db.Where("partial = ?", true)
@@ -50,7 +54,7 @@ func privacyEvents(c *gin.Context) {
 		db = db.Where("(created_at,rowid) < (SELECT created_at,rowid FROM privacy_events WHERE trace = ?)", trace)
 	}
 	if c.Query("trace") == "" {
-		db = db.Omit("profile", "details", "original_cipher", "original_count", "original_until")
+		db = db.Omit("profile", "false_positives", "details", "original_cipher", "original_count", "original_until")
 	} else {
 		db = db.Omit("original_cipher")
 	}
@@ -63,6 +67,7 @@ func privacyEvents(c *gin.Context) {
 	for i := range rows {
 		if rows[i].DetailsUntil == nil || !now.Before(*rows[i].DetailsUntil) {
 			rows[i].Details = nil
+			rows[i].FalsePositives = nil
 			rows[i].DetailsUntil = nil
 		}
 		if rows[i].DetailsUntil == nil || rows[i].OriginalUntil == nil || !now.Before(*rows[i].OriginalUntil) {

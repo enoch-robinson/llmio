@@ -26,6 +26,7 @@ type secret struct {
 	exact       credentialSet
 }
 type Plan struct {
+	preview                   previewTrace
 	Profile                   ScanProfile
 	Issues                    []InspectionIssue
 	trail                     *auditTrail
@@ -359,6 +360,9 @@ func (p *Plan) union(target string) *Plan {
 	src := p.policies
 	next := Plan{Profile: p.Profile, Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
 
+	if p.preview != nil {
+		next.preview = make(previewTrace)
+	}
 	for _, policy := range dest.policies {
 		if !slices.Contains(src, policy) {
 			next.policies = append(next.policies, policy)
@@ -378,6 +382,7 @@ func (p *Plan) union(target string) *Plan {
 	return &next
 }
 func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
+	p.preview = make(previewTrace)
 	s := scanner{ctx: ctx, plan: p}
 	if _, err := s.text(text, "", false); err != nil {
 		return "", err

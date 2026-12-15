@@ -675,6 +675,7 @@ func expirePrivacyDetails(ctx context.Context, db *gorm.DB, now time.Time) error
 		clear := map[string]any{"original_cipher": nil, "original_until": nil, "original_count": 0}
 		if column == "details_until" {
 			clear["details"] = nil
+			clear["false_positives"] = nil
 			clear["details_until"] = nil
 		}
 		for {

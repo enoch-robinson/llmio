@@ -212,3 +212,27 @@ func TestIdentifierEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicEncodingContext(t *testing.T) {
+	cfg := policy()
+	cfg.UnlabeledCredentials = true
+	e := engineFor(t, cfg)
+	const v = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZB3XF0p1R7jQ9mkZt"
+	for _, text := range []string{
+		"-----BEGIN CERTIFICATE-----\n" + v + "\n" + v + "\n-----END CERTIFICATE-----",
+		"-----BEGIN PUBLIC KEY-----\n" + v + v + "\n-----END PUBLIC KEY-----",
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA/" + v + " example",
+	} {
+		p := e.Match(1, "m")
+		inspect(t, p, string(contextPayload(t, text+"\npassword = \"fallback-2468\"")))
+		if p.Counts["API_KEY"] != 0 || p.known["fallback-2468"] == "" {
+			t.Error(p.Counts)
+		}
+	}
+	for _, text := range []string{"-----BEGIN PUBLIC KEY-----\n" + v + "\n-----END CERTIFICATE-----", "-----BEGIN PRIVATE KEY-----\n" + v + "\n-----END PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----\npassword = \"" + v + "\"\n-----END CERTIFICATE-----"} {
+		p := e.Match(1, "m")
+		if bytes.Contains(inspect(t, p, string(contextPayload(t, text))), []byte(v)) {
+			t.Error("lost detection")
+		}
+	}
+}

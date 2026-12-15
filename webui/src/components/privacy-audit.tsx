@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiRequest } from '@/lib/api'
 import { Button } from './ui/button'
-import { ClipboardList, Eye, EyeOff, ScanSearch } from 'lucide-react'
+import { ClipboardList, Eye, EyeOff, Flag, ScanSearch } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { AuditSettings, Config, PrivacyEvent } from '@/lib/privacy'
 import { Choice, PrivacySection } from './privacy-controls'
@@ -110,6 +110,37 @@ function Original({ trace, index, until }: { trace: string; index: number; until
   )
 }
 
+function Feedback({ trace, index, marked }: { trace: string; index: number; marked: boolean }) {
+  const { t } = useTranslation('privacy')
+  const [flag, setFlag] = useState(marked)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  async function toggle() {
+    setBusy(true)
+    setFailed(false)
+    try {
+      await apiRequest(`/privacy/events/${encodeURIComponent(trace)}/feedback/${index}`, {
+        method: 'PUT', body: JSON.stringify({ false_positive: !flag }),
+      })
+      setFlag(!flag)
+    } catch {
+      setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="grid min-w-0 gap-1">
+      <Button type="button" variant="outline" size="sm" className="justify-self-start"
+        disabled={busy} aria-pressed={flag} onClick={toggle}>
+        <Flag />{t(flag ? 'undoFeedback' : 'markFeedback')}
+      </Button>
+      {failed && <p role="alert" className="text-xs text-destructive">{t('feedbackError')}</p>}
+      {flag && <p role="status" className="text-xs text-muted-foreground">{t('feedbackHint')}</p>}
+    </div>
+  )
+}
+
 export function AuditHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
   const counts: Record<string, number> = JSON.parse(row.counts || '{}') ?? {}
@@ -151,6 +182,7 @@ export function AuditHits({ row }: { row: PrivacyEvent }) {
                   </div>
                 ) : null}
                 {hit.context && <code className="whitespace-pre-wrap rounded bg-muted p-2 text-xs">{hit.context}</code>}
+                {row.details_until && <Feedback trace={row.trace} index={index} marked={row.false_positives?.includes(index) ?? false} />}
                 {row.original_until && index < (row.original_count ?? 0) &&
                   <Original trace={row.trace} index={index} until={row.original_until} />}
               </div>

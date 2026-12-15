@@ -11,6 +11,7 @@ import (
 func TestPrivacyContactBoundaries(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, tc := range []struct{ kind, before, value, after string }{
+		{"EMAIL", "email: `", "user@example.org", "`"},
 		{"EMAIL", "Email: ", `alex\_team@example.org`, "."},
 		{"EMAIL", "Contact: ", "élise.test@example.org", "."},
 		{"EMAIL", "邮箱：", "user@[Example Company].com", "。"},

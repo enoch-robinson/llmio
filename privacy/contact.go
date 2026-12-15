@@ -206,7 +206,7 @@ func mailboxStart(text string, left, i, right int) int {
 	// Keep paired Markdown/quote delimiters outside the address.
 	// Apostrophes, plus signs and equals signs inside a mailbox are legal.
 	after := right
-	for left+1 < i && after < len(text) && text[left] == text[after] && (text[left] == '*' || text[left] == '\'' || text[left] == '_') {
+	for left+1 < i && after < len(text) && text[left] == text[after] && (text[left] == '*' || text[left] == '\'' || text[left] == '_' || text[left] == '`') {
 		left++
 		after++
 	}

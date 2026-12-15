@@ -52,6 +52,7 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		common.Success(c, req)
 	})
 	r.GET("/events", privacyEvents)
+	r.PUT("/events/:trace/feedback/:index", privacyFeedback)
 	r.GET("/events/:trace/original/:index", func(c *gin.Context) {
 		index, err := strconv.Atoi(c.Param("index"))
 		if err != nil || index < 0 || index >= 100 {
@@ -148,6 +149,71 @@ func privacyPolicies(c *gin.Context) {
 	}
 	c.Header("ETag", `"`+strconv.Itoa(int(v))+`"`)
 	common.Success(c, gin.H{"version": v, "config": cfg, "destinations": destinations, "routes": routes, "history": rows})
+}
+
+// Feedback stores only indices into immutable, expiring masked detail rows.
+// It never changes policy actions or requests the encrypted originals.
+func privacyFeedback(c *gin.Context) {
+	i, err := strconv.Atoi(c.Param("index"))
+	if err != nil || i < 0 || i >= 100 {
+		c.AbortWithStatus(400)
+		return
+	}
+	var req struct {
+		FalsePositive *bool `json:"false_positive"`
+	}
+	if !privacyPayload(c, &req) {
+		return
+	}
+	if req.FalsePositive == nil {
+		c.AbortWithStatus(400)
+		return
+	}
+	db := models.DB.WithContext(c.Request.Context())
+	var ev models.PrivacyEvent
+	err = db.Select("trace", "details", "false_positives").Where("trace = ? AND details_until > ?", c.Param("trace"), time.Now()).Take(&ev).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.AbortWithStatus(404)
+		return
+	}
+	var hits []json.RawMessage
+	var marks []int
+	if err != nil || json.Unmarshal(ev.Details, &hits) != nil || len(ev.FalsePositives) > 0 && json.Unmarshal(ev.FalsePositives, &marks) != nil {
+		c.AbortWithStatus(503)
+		return
+	}
+	if i >= len(hits) {
+		c.AbortWithStatus(400)
+		return
+	}
+	pos, found := slices.BinarySearch(marks, i)
+	if found != *req.FalsePositive {
+		if found {
+			marks = slices.Delete(marks, pos, pos+1)
+		} else {
+			marks = slices.Insert(marks, pos, i)
+		}
+		var next any
+		if len(marks) > 0 {
+			next, _ = json.Marshal(marks)
+		}
+		q := db.Model(&ev).Where("details_until > ?", time.Now())
+		if ev.FalsePositives == nil {
+			q = q.Where("false_positives IS NULL")
+		} else {
+			q = q.Where("false_positives = ?", []byte(ev.FalsePositives))
+		}
+		result := q.Update("false_positives", next)
+		if result.Error != nil {
+			c.AbortWithStatus(503)
+			return
+		}
+		if result.RowsAffected != 1 {
+			c.AbortWithStatus(409)
+			return
+		}
+	}
+	common.Success(c, gin.H{"false_positive": *req.FalsePositive})
 }
 func privacyPayload(c *gin.Context, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10))
@@ -352,6 +418,9 @@ func previewPrivacy(c *gin.Context) {
 		result["restore_allowed"] = p.RestoreText
 		result["sanitized_log_allowed"] = p.Store
 		result["masked_credentials"] = p.MaskedCredentialCounts()
+		if !p.Partial {
+			result["decisions"] = p.PreviewDecisions()
+		}
 	}
 	common.Success(c, result)
 }

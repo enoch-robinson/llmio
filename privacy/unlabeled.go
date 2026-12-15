@@ -21,6 +21,12 @@ func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]boo
 			i++
 			continue
 		}
+		if text[i] == '-' || text[i] == 's' || text[i] == 'e' {
+			if n := publicEncoding(text[i:]); n > 0 {
+				i += n
+				continue
+			}
+		}
 		start := i
 		for i < len(text) && credentialBytes[text[i]] {
 			i++
@@ -414,4 +420,64 @@ func credentialCue(text, key string, start, end int) evidence {
 		return contextEvidence
 	}
 	return 0
+}
+
+// Only the weak random-token scanner skips a complete, delimited public
+// encoding. The private-key, provider, assignment and custom rules still run.
+func publicEncoding(text string) int {
+	if strings.HasPrefix(text, "ssh-") || strings.HasPrefix(text, "ecdsa-") {
+		alg, rest, ok := strings.Cut(text[:min(48, len(text))], " ")
+		if !ok {
+			return 0
+		}
+		switch alg {
+		case "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+		default:
+			return 0
+		}
+		if !strings.HasPrefix(rest, "AAAA") {
+			return 0
+		}
+		start := len(alg) + 1
+		n := base64Span(text[start:], false)
+		if n >= 48 {
+			return start + n
+		}
+		return 0
+	}
+	if !strings.HasPrefix(text, "-----BEGIN ") {
+		return 0
+	}
+	for _, label := range []string{"PUBLIC KEY", "RSA PUBLIC KEY", "CERTIFICATE", "CERTIFICATE REQUEST"} {
+		head := "-----BEGIN " + label + "-----"
+		if !strings.HasPrefix(text, head) {
+			continue
+		}
+		body := text[len(head):]
+		n := base64Span(body, true)
+		tail := "-----END " + label + "-----"
+		if n >= 48 && strings.HasPrefix(body[n:], tail) {
+			return len(head) + n + len(tail)
+		}
+	}
+	return 0
+}
+
+func base64Span(text string, lines bool) int {
+	padding := 0
+	for i := 0; i < len(text); i++ {
+		if i >= 64<<10 {
+			return 0
+		}
+		c := text[i]
+		switch {
+		case lines && (c == '\r' || c == '\n'):
+		case c == '=' && padding < 2:
+			padding++
+		case padding == 0 && (asciiLetter(c) || decimal(c) || c == '+' || c == '/'):
+		default:
+			return i
+		}
+	}
+	return len(text)
 }

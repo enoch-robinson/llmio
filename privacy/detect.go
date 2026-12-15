@@ -368,6 +368,9 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 	}
 	s.rememberSensitive(text[start:end])
 	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
+		if p.preview != nil {
+			p.preview.record(policy, kind, "exempt")
+		}
 		return
 	}
 	s.count++
@@ -377,6 +380,18 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 	}
 	act := policy.Actions[kind]
 	mask := s.projection
+	if p.preview != nil && !s.knownOnly && !s.recheck {
+		action := act.Action
+		switch {
+		case s.projection:
+			action = "display_only"
+		case policy.Mode == "observe":
+			action = "observe"
+		case action == "":
+			action = "mask"
+		}
+		p.preview.record(policy, kind, action)
+	}
 	if !s.projection {
 		if !s.recheck {
 			if p.Counts == nil {
