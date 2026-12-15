@@ -220,7 +220,7 @@ func (s *scanner) regionalField(p *compiled, key, raw string) {
 	default:
 		return
 	}
-	if contextualValue(kind, text) {
+	if s.includesPersonal(p, kind) && contextualValue(kind, text) {
 		start := strings.Index(raw, text)
 		s.hit(p, raw, kind, start, start+len(text))
 	}

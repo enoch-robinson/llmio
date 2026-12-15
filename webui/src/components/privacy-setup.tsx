@@ -92,7 +92,9 @@ function BatchEditor({ kind, options, close }: {
       <Choice label={t('preset')} value={preset} options={(Object.keys(presets) as (keyof typeof presets)[]).map(k => [k, t(k)])}
         onChange={v => { setPreset(v as keyof typeof presets); setSnapshot(undefined); setConflict(false) }} />
       <p className="text-muted-foreground">
-        {[t('secrets'), plan.personal && t('personal'), plan.infrastructure && t('infrastructure'),
+        {[t('secrets'), plan.personal && t('personal'),
+          plan.personal && !plan.omit_names && t('names'), plan.personal && !plan.omit_addresses && t('addresses'),
+          plan.infrastructure && t('infrastructure'),
           plan.no_restore && t('restoreDenied'), t('metadataOnly')].filter(Boolean).join(' · ')}
       </p>
       {conflict && <p role="alert">{t('conflict')}</p>}

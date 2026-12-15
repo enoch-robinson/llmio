@@ -27,7 +27,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, routeLabel, type Action, type Config, type Endpoint, type FieldException,
+  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, presets, routeLabel, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
@@ -682,7 +682,7 @@ export default function PrivacyPage() {
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
   const base: Policy = baseIndex === undefined ? {
-    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, secrets: true, personal: true,
+    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, ...presets.standard,
   } : config.policies[baseIndex]
   const updateBase = (patch: Partial<Policy>) => {
     const policies = config.policies.slice()
@@ -706,8 +706,7 @@ export default function PrivacyPage() {
           name: nextPolicyName(config!, `policy-${config!.policies.length + 1}`),
           mode: 'off',
           bind: {},
-          secrets: true,
-          personal: true,
+          ...presets.standard,
         },
       ],
     })

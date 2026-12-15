@@ -14,9 +14,12 @@ func TestRegionalEvidence(t *testing.T) {
 	cfg := policy()
 	e := engineFor(t, cfg)
 	for _, tc := range []struct{ key, label, value, kind string }{
+		{"姓名", "联系人 姓名：", "李明", "PERSON"},
 		{"姓名", "姓名：", "张三", "PERSON"},
+		{"联系人", "联系人：", "王小明", "PERSON"},
 		{"收件人", "收件人: ", "欧阳明", "PERSON"},
 		{"真實姓名", "真實姓名：", "陳小明", "PERSON"},
+		{"uscc", "统一社会信用代码 ", "91110108MA0123456G", "USCC"},
 		{"uscc", "统一社会信用代码：", "91310115MA1ABC123Q", "USCC"},
 		{"unified_social_credit_code", "USCC: ", "91110108MA0123456G", "USCC"},
 		{"车牌号", "车牌号：", "粤B12345", "PLATE"},
@@ -42,7 +45,7 @@ func TestRegionalEvidence(t *testing.T) {
 			t.Error(tc.key, p.Counts)
 		}
 	}
-	for _, sample := range []string{"姓名：请输入姓名", "真实姓名: 未填写", "姓名：测试", "张三", "收件人: 项目组", "车牌: 京I12345", "车牌：粤B123456", "USCC: 91310115MA1ABC123A", "统一社会信用代码：91310115MA1ABC123QX", "姓名：这是一段说明", "USCC: 91310115MA1ABC123I"} {
+	for _, sample := range []string{"姓名：必填", "姓名：字符串", "姓名：待确认", "姓名：请填写", "收件人：客服中心", "收件人：技术支持", "姓名：请输入姓名", "真实姓名: 未填写", "姓名：测试", "张三", "收件人: 项目组", "车牌: 京I12345", "车牌：粤B123456", "USCC: 91310115MA1ABC123A", "统一社会信用代码：91310115MA1ABC123QX", "姓名：这是一段说明", "USCC: 91310115MA1ABC123I"} {
 		p := e.Match(1, "m")
 		inspect(t, p, string(contextPayload(t, sample)))
 		if len(p.Counts) != 0 {
@@ -53,7 +56,7 @@ func TestRegionalEvidence(t *testing.T) {
 
 func TestEntropyFallback(t *testing.T) {
 	const token = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZ"
-	raw := contextPayload(t, "value: "+token)
+	raw := contextPayload(t, "signing_key: "+token)
 	if !bytes.Equal(inspect(t, engineFor(t, policy()).Match(1, "m"), string(raw)), raw) {
 		t.Fatal("opt-in")
 	}
@@ -64,6 +67,13 @@ func TestEntropyFallback(t *testing.T) {
 	inspect(t, p, string(raw))
 	if p.Counts["API_KEY"] != 1 || p.known[token] == "" {
 		t.Fatal(p.Counts)
+	}
+	for _, label := range []string{"my service token is ", "new key pair: "} {
+		p = e.Match(1, "m")
+		inspect(t, p, string(contextPayload(t, label+token)))
+		if p.MaskedCredentialCounts()["API_KEY"] != 1 {
+			t.Errorf("lost API key evidence: %s %v", label, p.Counts)
+		}
 	}
 	for _, field := range []string{"request_id", "traceId", "customer-id", "sha256"} {
 		raw := `{"` + field + `":"` + token + `"}`
@@ -85,6 +95,8 @@ func TestScoredAuditReplay(t *testing.T) {
 	cfg.Audit = AuditSettings{Level: "details", Days: 1}
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Policies[0].UnlabeledCredentials = true
+	cfg.Policies[0].OmitNames = false
+	cfg.Policies[0].OmitAddresses = false
 	e, err := Compile(cfg, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +109,7 @@ func TestScoredAuditReplay(t *testing.T) {
 		{"统一社会信用代码：", "91110108MA0123456G", "cn_uscc", 6, []string{"format", "label", "checksum"}},
 		{"姓名：", "张三", "cn_name", 4, []string{"format", "label"}},
 		{"送到", "西湖区示例路12号", "address_context", 4, []string{"format", "delivery", "unit"}},
-		{"ref: ", "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZ", "random_token", 4, []string{"format", "entropy", "variation"}},
+		{"signing_key: ", "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZ", "random_token", 6, []string{"format", "label", "entropy", "variation"}},
 	} {
 		text := strings.Repeat("ordinary text\n", 180) + tc.label + tc.value
 		raw := contextPayload(t, text)
@@ -141,6 +153,62 @@ func TestRegionalPhoneSpans(t *testing.T) {
 			if p.known[number] == "" || p.Counts["PHONE"] != 1 || gjson.GetBytes(out, "content").Str != label+p.known[number]+"。" {
 				t.Error(number, p.Counts)
 			}
+		}
+	}
+}
+
+func TestOptionalPersonalScope(t *testing.T) {
+	const raw = `{"姓名":"张三","address":"123 Example Street","content":"姓名：李明。地址：示例路12号。alice@example.org"}`
+	for _, tc := range []struct{ names, addresses bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
+		cfg := policy()
+		cfg.OmitNames, cfg.OmitAddresses = !tc.names, !tc.addresses
+		p := engineFor(t, cfg).Match(1, "m")
+		out := inspect(t, p, raw)
+		if (p.Counts["PERSON"] == 2) != tc.names || (p.Counts["ADDRESS"] == 2) != tc.addresses || p.Counts["EMAIL"] != 1 {
+			t.Error(tc, p.Counts)
+		}
+		for v, want := range map[string]bool{"张三": tc.names, "李明": tc.names, "123 Example Street": tc.addresses, "示例路12号": tc.addresses} {
+			if bytes.Contains(out, []byte(v)) == want {
+				t.Error(tc, v)
+			}
+		}
+		safe, err := p.Projection(t.Context(), []byte(raw))
+		if err != nil || bytes.Contains(safe, []byte("张三")) || bytes.Contains(safe, []byte("123 Example Street")) {
+			t.Error(tc, err)
+		}
+	}
+	cfg := Default().Policies[0]
+	cfg.Mode = "enforce"
+	if !cfg.OmitNames || !cfg.OmitAddresses {
+		t.Fatal("new standard")
+	}
+	cfg.Actions = map[string]Action{"PERSON": {Action: "block"}}
+	if _, err := engineFor(t, cfg).Match(1, "m").Inspect(t.Context(), []byte(raw)); err != Blocked {
+		t.Fatal("explicit action", err)
+	}
+	cfg.Actions = nil
+	cfg.Rules = []Rule{{Kind: "PERSON", Word: "张三"}}
+	p := engineFor(t, cfg).Match(1, "m")
+	if bytes.Contains(inspect(t, p, raw), []byte("张三")) {
+		t.Fatal("custom detector")
+	}
+}
+
+func TestIdentifierEvidence(t *testing.T) {
+	cfg := policy()
+	cfg.UnlabeledCredentials = true
+	e := engineFor(t, cfg)
+	const token = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZB3XF0p1R7jQ9mkZt"
+	for _, raw := range []string{`{"trace_id":"` + token + `"}`, `{"content":"request_id: \"` + token + `\""}`, `{"content":"ssh-ed25519 ` + token + `"}`, `{"content":"trace_id: ` + token + `"}`, `{"content":"request-id=` + token + `"}`, `{"content":"value: ` + token[:32] + `"}`} {
+		if out := inspect(t, e.Match(1, "m"), raw); string(out) != raw {
+			t.Errorf("identifier masked: %s", out)
+		}
+	}
+	for _, raw := range []string{`{"content":"trace_id: ` + token + ` token = \"` + token + `\""}`, `{"content":"token = \"` + token + `\""}`} {
+		if out := inspect(t, e.Match(1, "m"), raw); bytes.Contains(out, []byte(token)) {
+			t.Error("credential or duplicate leaked")
 		}
 	}
 }

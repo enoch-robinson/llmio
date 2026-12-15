@@ -120,7 +120,7 @@ func (s *scanner) entities(p *compiled, text string) error {
 			if e.Start < 0 || e.End <= e.Start || e.End > end-start || !entityKind.MatchString(e.Kind) || e.Score < 0 || e.Score > 1 || !utf8.ValidString(text[start+e.Start:start+e.End]) {
 				return Unavailable
 			}
-			if e.Score >= p.Threshold {
+			if e.Score >= p.Threshold && s.includesPersonal(p, e.Kind) {
 				s.hit(p, text, e.Kind, start+e.Start, start+e.End)
 			}
 		}

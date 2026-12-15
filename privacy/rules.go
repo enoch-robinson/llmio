@@ -93,6 +93,16 @@ func (s *scanner) recordPair(r *ruleScan, kind string, pair []int, base int, acc
 
 func containsDigit(c candidate) (int, int) { return c.keep(hasDigits(c.value(), 1)) }
 
+// Omission is local to built-in detectors. Explicit actions, custom rules,
+// other policies and the sanitized log projection remain authoritative.
+func (s *scanner) includesPersonal(p *compiled, kind string) bool {
+	omitted := kind == "PERSON" && p.OmitNames || kind == "ADDRESS" && p.OmitAddresses
+	if s.projection || !omitted {
+		return true
+	}
+	return p.Actions[kind].Action != ""
+}
+
 func (s *scanner) personal(r *ruleScan, key string) {
 	text, flags := r.text, r.flags
 	if flags&flagUnicode != 0 || flags&flagDigit != 0 {
@@ -113,7 +123,7 @@ func (s *scanner) personal(r *ruleScan, key string) {
 			s.apply(r, "PASSPORT", passportExample, nil)
 		}
 	}
-	if flags&flagDigit != 0 && len(text) >= 12 {
+	if flags&flagDigit != 0 && len(text) >= 12 && s.includesPersonal(r.policy, "ADDRESS") {
 		s.postalAddresses(r)
 	}
 	if flags&flagMAC != 0 && len(text) >= 17 && macHint(text) {

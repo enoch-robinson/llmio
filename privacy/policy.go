@@ -61,6 +61,8 @@ type Policy struct {
 	UnlabeledCredentials bool                `json:"unlabeled_credentials,omitempty"`
 	HexCredentialFields  []string            `json:"hex_credential_fields,omitempty"`
 	Personal             bool                `json:"personal"`
+	OmitNames            bool                `json:"omit_names,omitempty"`
+	OmitAddresses        bool                `json:"omit_addresses,omitempty"`
 	Infrastructure       bool                `json:"infrastructure"`
 	Rules                []Rule              `json:"rules,omitempty"`
 	FieldAllow           []FieldException    `json:"field_allow,omitempty"`
@@ -91,7 +93,7 @@ type Config struct {
 }
 
 func Default() Config {
-	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, Personal: true, Retention: "metadata"}}, RetentionDays: 30}
+	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, Personal: true, OmitNames: true, OmitAddresses: true, Retention: "metadata"}}, RetentionDays: 30}
 }
 
 type compiledRule struct {

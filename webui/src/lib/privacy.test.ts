@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { batchDraft, isGlobal, presetOf, presets, scopedPolicies, type Config, type Snapshot } from './privacy'
+import { includesPersonal, batchDraft, isGlobal, presetOf, presets, scopedPolicies, type Config, type Snapshot } from './privacy'
 
 const config: Config = {
   policies: [{ name: 'default', bind: {}, mode: 'enforce', ...presets.strict }],
@@ -16,6 +16,16 @@ it('never turns a missing batch selection into a global rule and leaves the base
   expect(draft.policies[1].bind).toEqual({ models: ['chat', 'code'] })
   expect(isGlobal(draft.policies[1])).toBe(false)
   expect(presetOf({ ...config.policies[0], retention: 'sanitized' })).toBe('customPreset')
+})
+
+it('keeps legacy coverage and distinguishes the optional personal categories', () => {
+  const policy = { ...config.policies[0], ...presets.standard }
+  expect(presetOf(policy)).toBe('standard')
+  expect(includesPersonal(policy, 'names')).toBe(false)
+  expect(includesPersonal(policy, 'addresses')).toBe(false)
+  expect(presetOf({ ...policy, omit_names: undefined, omit_addresses: undefined })).toBe('extended')
+  expect(presetOf({ ...policy, omit_addresses: false })).toBe('customPreset')
+  expect(includesPersonal({ ...policy, actions: { PERSON: { action: 'block' } } }, 'names')).toBe(true)
 })
 
 it('limits a link editor to its own rule and excludes incompatible scopes', () => {

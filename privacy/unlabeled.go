@@ -62,6 +62,11 @@ func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]boo
 		}
 		v := text[start:end]
 		kind := credentialShape(v, 0)
+		// Negative context applies only to weak shape guesses. Explicit labels,
+		// provider prefixes, link rules and independently matched values still win.
+		if kind != "" && identifierLabel(adjacentLabel(text, key, start)) {
+			kind = ""
+		}
 		if kind == "" && query && credentialLink(text, start-1) && credentialShape(v, 10) != "" {
 			kind = "SECRET"
 		}
@@ -69,9 +74,11 @@ func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]boo
 			kind = "API_KEY"
 		}
 		if kind == "" {
-			if why := randomEvidence(v); why.score() >= evidenceThreshold && !identifierContext(text, key, start) &&
+			if why := randomEvidence(v); why.score() >= evidenceThreshold &&
 				!labeled[match{start: start, end: end, kind: "SECRET"}] && !labeled[match{start: start, end: end, kind: "API_KEY"}] {
-				s.assess(p, text, "API_KEY", "random_token", start, end, why)
+				if cue := credentialCue(text, key, start, end); cue != 0 {
+					s.assess(p, text, "API_KEY", "random_token", start, end, why|cue)
+				}
 				if s.err != nil {
 					return
 				}
@@ -338,22 +345,73 @@ func randomEvidence(v string) evidence {
 	return why
 }
 
-func identifierContext(text, key string, start int) bool {
-	if start > 0 && (start > 48 || strings.TrimSpace(text[:start]) != "") {
-		left := strings.TrimRight(text[max(0, start-48):start], " \t\"'")
-		if left == "" || !strings.ContainsAny(left[len(left)-1:], ":=") {
-			return false
+// Read only the adjacent label. A nearby identifier must not suppress a
+// credential in the next field, and quoted JSON and raw logs share the rule.
+func adjacentLabel(text, key string, start int) string {
+	left := strings.TrimRight(text[max(0, start-64):start], " \t\"'`")
+	if left == "" {
+		if start <= 64 {
+			return strings.ToLower(key)
 		}
-		left = strings.TrimRight(left[:len(left)-1], " \t\"'")
-		key = left[strings.LastIndexAny(left, " \t\r\n,{?&\"'")+1:]
+		return ""
 	}
-	key = strings.ToLower(key)
-	if strings.HasSuffix(key, "_id") || strings.HasSuffix(key, "-id") {
+	left = strings.TrimRight(strings.TrimSuffix(left, "："), " :=\t\"'`")
+	idx := strings.LastIndexAny(left, " \t\r\n,{?&\"'`|[") + 1
+	label := strings.ToLower(left[idx:])
+	// A bare ID field is structural; "ID" in a prose phrase is ambiguous.
+	if label == "id" && idx > 0 && left[idx-1] == ' ' {
+		return ""
+	}
+	return label
+}
+
+func identifierLabel(label string) bool {
+	if strings.HasSuffix(label, "_id") || strings.HasSuffix(label, "-id") {
 		return true
 	}
-	switch key {
-	case "id", "traceid", "requestid", "orderid", "spanid", "buildid", "checksum", "digest", "sha256", "commit", "uuid":
+	switch label {
+	case "id", "traceid", "requestid", "orderid", "spanid", "buildid", "checksum", "digest", "sha1", "sha256", "sha384", "sha512", "commit", "uuid", "etag", "md5", "fingerprint", "wallet_address", "ssh-ed25519", "ssh-rsa":
 		return true
 	}
 	return false
+}
+
+func credentialCue(text, key string, start, end int) evidence {
+	label := adjacentLabel(text, key, start)
+	if identifierLabel(label) {
+		return 0
+	}
+	switch label {
+	case "bearer", "auth", "apikey", "key", "signingkey", "密钥", "密鑰", "令牌", "凭据", "憑證":
+		return labelEvidence
+	}
+	if secretName.MatchString(label) || strings.HasSuffix(label, "_key") || strings.HasSuffix(label, "-key") {
+		return labelEvidence
+	}
+	// A standalone pasted literal or a pair of credentials is stronger
+	// evidence than a token embedded in prose. Keep both windows bounded.
+	if start <= 16 && len(text)-end <= 16 && strings.TrimSpace(text[:start]) == "`" && strings.TrimSpace(text[end:]) == "`" {
+		return contextEvidence
+	}
+	// A quoted high-entropy configuration literal can lack an explicit
+	// credential label. Require the longer token shape and a matching quote.
+	if end-start >= 40 && label != "" && start > 0 && end < len(text) &&
+		(text[start-1] == '"' || text[start-1] == '\'') && text[start-1] == text[end] {
+		before := strings.TrimRight(text[max(0, start-16):start-1], " \t")
+		if strings.HasSuffix(before, ":") || strings.HasSuffix(before, "=") {
+			return contextEvidence
+		}
+	}
+	left := strings.ToLower(text[max(0, start-128):start])
+	if label == "is" {
+		prefix := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(left), "is"))
+		if secretName.MatchString(prefix[strings.LastIndexAny(prefix, " \t\r\n")+1:]) {
+			return labelEvidence
+		}
+	}
+	if has(left, "key pair", "keypair", "token pair", "credential pair") ||
+		strings.Contains(left, "pair") && has(left, "rotate", "secret", "credential", " key") {
+		return contextEvidence
+	}
+	return 0
 }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { AlertCircle, Check, ChevronDown, CircleHelp, Eye, RefreshCw, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import { presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
+import { includesPersonal, optionalPersonal, presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { Switch } from './ui/switch'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -141,23 +141,41 @@ export function DetectionSwitches({ policy, change, logs = false }: {
   const id = useId()
   const items = [
     ['secrets', undefined],
-    ['personal', undefined],
+    ['personal', t('personalHint')],
+    ...(policy.personal || policy.ner === 'optional' || policy.ner === 'required'
+      ? [['names', t('optionalHint')], ['addresses', t('optionalHint')]] as const : []),
     ['infrastructure', undefined],
     ['no_restore', t('restoreHint')],
     ...(logs ? [['store', t('storeHint')] as const] : []),
   ] as const
-  return items.map(([key, help]) => (
-    <div key={key} className="flex items-center justify-between gap-3 text-sm">
-      <span className="flex items-center gap-1">
-        <label htmlFor={id + key} className="cursor-pointer">{t(key)}</label>
-        {help && <Help label={t('helpFor', { name: t(key) })}>{help}</Help>}
-      </span>
-      <Switch id={id + key}
-        checked={key === 'store' ? policy.retention === 'sanitized' : key === 'no_restore' ? !policy.no_restore : !!policy[key]}
-        onCheckedChange={on => change(key === 'store' ? { retention: on ? 'sanitized' : 'metadata' }
-          : { [key]: key === 'no_restore' ? !on : on })} />
-    </div>
-  ))
+  return items.map(([key, help]) => {
+    if (key === 'names' || key === 'addresses') {
+      const { kind, field } = optionalPersonal[key]
+      const fixed = !!policy.actions?.[kind]?.action
+      return (
+        <div key={key} className="flex items-center justify-between gap-3 border-l pl-4 text-sm">
+          <span className="flex items-center gap-1">
+            <label htmlFor={id + key}>{t(key)}</label>
+            <Help label={t('helpFor', { name: t(key) })}>{fixed ? t('actionOverride', { kind }) : help}</Help>
+          </span>
+          <Switch id={id + key} disabled={fixed} checked={includesPersonal(policy, key)}
+            onCheckedChange={on => change({ [field]: !on })} />
+        </div>
+      )
+    }
+    return (
+      <div key={key} className="flex items-center justify-between gap-3 text-sm">
+        <span className="flex items-center gap-1">
+          <label htmlFor={id + key} className="cursor-pointer">{t(key)}</label>
+          {help && <Help label={t('helpFor', { name: t(key) })}>{help}</Help>}
+        </span>
+        <Switch id={id + key}
+          checked={key === 'store' ? policy.retention === 'sanitized' : key === 'no_restore' ? !policy.no_restore : !!policy[key]}
+          onCheckedChange={on => change(key === 'store' ? { retention: on ? 'sanitized' : 'metadata' }
+            : { [key]: key === 'no_restore' ? !on : on })} />
+      </div>
+    )
+  })
 }
 
 function UncheckedContent({ policy, change }: {

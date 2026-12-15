@@ -147,6 +147,18 @@ def interval(success, total):
     return f"{100*p:.2f} [{max(0, center-delta)*scale:.2f}, {(center+delta)*scale:.2f}]"
 
 
+def check_regression(baseline, current):
+    if baseline["input"] != current["input"] or baseline["scores"].keys() != current["scores"].keys():
+        raise SystemExit("Incompatible corpus, categories or detection settings")
+    regressions = []
+    for group, scores in current["scores"].items():
+        old = baseline["scores"][group]
+        for metric in ("FP", "FN", "Visible", "Rejected", "false_documents"):
+            if scores.get(metric, 0) > old.get(metric, 0):
+                regressions.append(f"{group} {metric}: {old.get(metric, 0)} -> {scores[metric]}")
+    if regressions:
+        raise SystemExit("Detection regressions:\n" + "\n".join(regressions))
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
@@ -157,6 +169,9 @@ def main():
     parser.add_argument("--select", help="only score documents matching this local regex; keep original row numbers")
     parser.add_argument("--unlabeled-credentials", action="store_true", help="enable the optional unlabeled credential detector")
     parser.add_argument("--hex-fields", default="", help="comma-separated business fields for 32-digit hex credentials")
+    gate = parser.add_mutually_exclusive_group()
+    gate.add_argument("--write-baseline", type=Path, help="save aggregate regression counts, never sample values")
+    gate.add_argument("--baseline", type=Path, help="fail on additional errors by source and category")
     args = parser.parse_args()
     try:
         select = re.compile(args.select) if args.select is not None else None
@@ -185,6 +200,8 @@ def main():
             print("Unlabeled credential detection enabled.\n")
         if args.hex_fields:
             print("Configured hex credential fields (policy-specific results).\n")
+        identity = dict(sha256=sha256(path.read_bytes()).hexdigest(), unlabeled=args.unlabeled_credentials,
+                        hex_fields=args.hex_fields)
         run = subprocess.run(["go", "test", "-count=1", "-v", "./privacy", "-run", "^TestPrivacyCorpus$"],
                              env=dict(os.environ, LLMIO_TEST_PRIVACY_CORPUS=str(path),
                                       LLMIO_TEST_HEX_FIELDS=args.hex_fields,
@@ -195,7 +212,9 @@ def main():
         scores = (json.loads(row[6:]) for row in run.stdout.splitlines() if row.startswith("SCORE "))
         for (source, n, lines, group), result in zip(sources, scores, strict=True):
             for kind, score in result.items():
-                totals[group, kind].update(score, documents=1, lines=lines)
+                negative = not (score["TP"] or score["FN"] or score.get("Rejected"))
+                totals[group, kind].update(score, documents=1, lines=lines, negatives=int(negative),
+                                           false_documents=int(negative and score["FP"] > 0))
                 if score["FN"]:
                     misses.append(dict(source=source, row=n, kind=kind, missed=score["FN"]))
     if args.misses:
@@ -207,12 +226,18 @@ def main():
             if kind == "CREDENTIAL":
                 print(f"{source}: {c['Rejected']} rejected / {c['documents']} documents")
         print()
-    print("| 来源 | 文档 | 类别 | TP | FP | FN | 原值可见 | 精确率 % [95% CI] | 召回率 % [95% CI] | FP/千行 |")
-    print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| 来源 | 文档 | 类别 | TP | FP | FN | 原值可见 | 精确率 % [95% CI] | 召回率 % [95% CI] | FP/千行 | 误报文档/负样本 |")
+    print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for (source, kind), c in sorted(totals.items()):
         tp, fp, fn = c["TP"], c["FP"], c["FN"]
         print(f"| {source} | {c['documents']} | {kind} | {tp} | {fp} | {fn} | {c['Visible']} |",
-              interval(tp, tp+fp), "|", interval(tp, tp+fn), "|", f"{1000*fp/c['lines']:.2f} |")
+              interval(tp, tp+fp), "|", interval(tp, tp+fn), "|", f"{1000*fp/c['lines']:.2f} |",
+              f"{c['false_documents']}/{c['negatives']} |")
+    report = dict(input=identity, scores={f"{g}/{k}": c for (g, k), c in totals.items()})
+    if args.write_baseline:
+        args.write_baseline.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    if args.baseline:
+        check_regression(json.loads(args.baseline.read_text()), report)
 
 
 if __name__ == "__main__":

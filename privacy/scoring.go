@@ -14,6 +14,7 @@ const (
 	checksumEvidence
 	entropyEvidence
 	variationEvidence
+	contextEvidence
 )
 const evidenceThreshold = 4
 
@@ -24,7 +25,7 @@ func (e evidence) score() int {
 
 func (e evidence) reasons() []string {
 	var result []string
-	for i, code := range [...]string{"format", "label", "delivery", "unit", "checksum", "entropy", "variation"} {
+	for i, code := range [...]string{"format", "label", "delivery", "unit", "checksum", "entropy", "variation", "credential_context"} {
 		if e&(1<<i) != 0 {
 			result = append(result, code)
 		}

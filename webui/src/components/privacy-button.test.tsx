@@ -30,13 +30,17 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
   const restore = screen.getByRole('switch', { name: /no_restore|回复还原|Restore reply text/ })
   expect(restore).toBeChecked()
   await user.click(restore)
+  const names = screen.getByRole('switch', { name: /names|姓名|Names/ })
+  expect(names).toBeChecked()
+  await user.click(names)
+  expect(screen.getByRole('switch', { name: /addresses|街道/ })).toBeChecked()
   const publish = screen.getByRole('button', { name: /发布策略|Publish|publish/ })
   await user.click(publish)
   const [url, options] = request.mock.calls[1]
   expect(url).toBe('/privacy/policies/current')
   expect(options?.headers).toEqual({ 'If-Match': '"7"' })
   expect(JSON.parse(String(options?.body)).config).toEqual({
-    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true }],
+    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true, omit_names: true }],
   })
   expect(await screen.findByRole('alert')).toBeVisible()
   expect(mode).toBeDisabled()

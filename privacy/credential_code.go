@@ -137,6 +137,8 @@ func (x *expression) value() (int, int, bool) {
 			}
 			switch first {
 			case "env", "process":
+				// TypeScript postfix assertion. Still inspect any fallback.
+				x.take("!")
 				return x.reference((name == "env."+last || name == "process.env."+last) && last == strings.ToUpper(last))
 			case "cfg", "config", "settings", "args", "opts", "options", "self", "this", "state":
 				return x.reference(secretName.MatchString(last))
@@ -156,6 +158,9 @@ func (x *expression) value() (int, int, bool) {
 		}
 		if !x.take(")") {
 			continue
+		}
+		if name == "std::env::var" || name == "env::var" {
+			x.take("?")
 		}
 		if x.take(".") {
 			continue
@@ -190,7 +195,8 @@ func codeAssignment(c candidate) (int, int, bool) {
 		x.pos = c.start
 	case '=':
 		// Compact dotenv values can themselves contain dots and parentheses.
-		if len(prefix) == len(left) && !strings.HasSuffix(prefix, " =") && !strings.HasSuffix(prefix, ":=") {
+		if len(prefix) == len(left) && !strings.HasSuffix(prefix, " =") && !strings.HasSuffix(prefix, ":=") &&
+			!strings.HasPrefix(x.rest(), "os.environ.get(") && !strings.HasPrefix(x.rest(), "os.getenv(") {
 			return 0, 0, false
 		}
 	default:

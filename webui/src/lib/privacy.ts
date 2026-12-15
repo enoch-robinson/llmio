@@ -38,6 +38,8 @@ export type Policy = {
   unlabeled_credentials?: boolean
   hex_credential_fields?: string[]
   personal: boolean
+  omit_names?: boolean
+  omit_addresses?: boolean
   infrastructure?: boolean
   no_restore?: boolean
   ner?: string
@@ -169,23 +171,36 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
   const prefix = `${kind.replace(/s$/, '')}-${id}`
   const next = nextPolicyName(snapshot.config, prefix)
   const draft: Policy = {
-    name: next, mode: 'off', bind: { [kind]: [value] }, secrets: true, personal: true,
+    name: next, mode: 'off', bind: { [kind]: [value] }, ...presets.standard,
   }
   return { direct, related, draft, routes }
 }
 
 export const isGlobal = (policy: Policy) => !Object.values(policy.bind).some(values => values?.length)
 
+export const optionalPersonal = {
+  names: { field: 'omit_names', kind: 'PERSON' },
+  addresses: { field: 'omit_addresses', kind: 'ADDRESS' },
+} as const
+
+export function includesPersonal(policy: Policy, key: keyof typeof optionalPersonal) {
+  const { field, kind } = optionalPersonal[key]
+  return (policy.personal || policy.ner === 'optional' || policy.ner === 'required') &&
+    (!policy[field] || !!policy.actions?.[kind]?.action)
+}
+
 export const presets = {
   basic: { secrets: true, personal: false, infrastructure: false, no_restore: false },
-  standard: { secrets: true, personal: true, infrastructure: false, no_restore: false },
+  standard: { secrets: true, personal: true, omit_names: true, omit_addresses: true, infrastructure: false, no_restore: false },
+  extended: { secrets: true, personal: true, omit_names: false, omit_addresses: false, infrastructure: false, no_restore: false },
   developer: { secrets: true, personal: false, infrastructure: true, no_restore: false },
-  strict: { secrets: true, personal: true, infrastructure: true, no_restore: true, retention: 'metadata' },
+  strict: { secrets: true, personal: true, omit_names: false, omit_addresses: false, infrastructure: true, no_restore: true, retention: 'metadata' },
 } satisfies Record<string, Partial<Policy>>
 
 export function presetOf(policy: Policy) {
   return Object.entries(presets).find(([, preset]) =>
     preset.secrets === policy.secrets && preset.personal === policy.personal &&
+    (!preset.personal || (preset.omit_names === !!policy.omit_names && preset.omit_addresses === !!policy.omit_addresses)) &&
     preset.infrastructure === !!policy.infrastructure && preset.no_restore === !!policy.no_restore &&
     (!preset.no_restore || policy.retention !== 'sanitized'))?.[0] ?? 'customPreset'
 }

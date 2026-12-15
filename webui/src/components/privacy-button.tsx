@@ -159,7 +159,7 @@ function Editor({ snapshot, scope, close, reload }: {
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
-  const toggles = ['secrets', 'personal', 'infrastructure', 'no_restore'] as const
+  const toggles = ['secrets', 'personal', 'omit_names', 'omit_addresses', 'infrastructure', 'no_restore'] as const
   const dirty = JSON.stringify(policy.allow_unchecked ?? []) !== JSON.stringify(original.allow_unchecked ?? []) ||
     policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
   const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||

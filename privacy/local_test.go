@@ -67,6 +67,11 @@ func TestPrivacyLocalDetectors(t *testing.T) {
 	cfg := policy()
 	cfg.NER = "required"
 	cfg.Threshold = .8
+	cfg.OmitNames = true
+	if out := inspect(t, engineFor(t, cfg).Match(1, "m"), `{"text":"李明"}`); !bytes.Contains(out, []byte("李明")) {
+		t.Fatal("optional NER result masked")
+	}
+	cfg.OmitNames = false
 	cfg.OCR = true
 	p := engineFor(t, cfg).Match(1, "m")
 	img := image.NewRGBA(image.Rect(0, 0, 24, 24))
