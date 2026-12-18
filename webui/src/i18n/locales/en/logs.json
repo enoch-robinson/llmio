@@ -231,5 +231,32 @@
   "role": {
     "primary": "Primary",
     "backup": "Backup"
+  },
+  "sessionInsights": {
+    "open": "Session insights",
+    "title": "Session insights",
+    "description": "Groups only current-page logs that have a non-empty SessionID and an explicit numeric AuthKeyID (0 included); the same SessionID under different AuthKeyIDs stays separate. This is a current-page sample, not the complete task; no IO is read and no network request is made.",
+    "empty": "No current-page logs have both a non-empty SessionID and an explicit AuthKeyID to group.",
+    "sampleNote": "The groups below are current-page samples, not the complete task or a full session.",
+    "latestLog": "Latest log #{{id}}",
+    "range": "Time range",
+    "attempts": "Attempts",
+    "requests": "Distinct requests",
+    "failedAttempts": "Failed attempts",
+    "retries": "Retries",
+    "successTokens": "Success tokens (input/output/cached)",
+    "tokensValue": "{{input}} / {{output}} / {{cached}}",
+    "cost": "Success cost",
+    "costUnavailableMixed": "Mixed currencies; no total",
+    "costUnavailableUnknown": "Unknown currency; no total",
+    "contextGrowth": "Context growth clue",
+    "contextGrowthValue": "First/last input {{first}} → {{last}} ({{delta}})",
+    "contextInsufficient": "Insufficient samples",
+    "copy": "Copy summary",
+    "copied": "Session summary copied",
+    "copyFailed": "Copy failed",
+    "unknown": "Unknown",
+    "summaryTitle": "Session summary · {{alias}}",
+    "summaryNote": "Current-page sample, not the complete task; based only on loaded log metadata on this page. No IO was read and no network request was made."
   }
 }

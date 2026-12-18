@@ -231,5 +231,32 @@
   "role": {
     "primary": "主關聯",
     "backup": "備用關聯"
+  },
+  "sessionInsights": {
+    "open": "會話洞察",
+    "title": "會話洞察",
+    "description": "只依目前頁面日誌分組：需非空 SessionID 且 AuthKeyID 為明確數值（含 0）；相同 SessionID 的不同 AuthKeyID 分開。這裡只是目前頁面樣本，不等於完整任務，不讀取 IO，也不發起網路請求。",
+    "empty": "目前頁面沒有同時具備非空 SessionID 與明確 AuthKeyID 的日誌，無法分組。",
+    "sampleNote": "以下是目前頁面樣本，不等於完整任務或完整會話。",
+    "latestLog": "最新日誌 #{{id}}",
+    "range": "時間範圍",
+    "attempts": "嘗試數",
+    "requests": "去重請求數",
+    "failedAttempts": "失敗嘗試",
+    "retries": "重試",
+    "successTokens": "成功 Token（輸入/輸出/快取）",
+    "tokensValue": "{{input}} / {{output}} / {{cached}}",
+    "cost": "成功成本",
+    "costUnavailableMixed": "混幣，不輸出合計",
+    "costUnavailableUnknown": "未知幣種，不輸出合計",
+    "contextGrowth": "上下文成長線索",
+    "contextGrowthValue": "首末輸入 {{first}} → {{last}}（{{delta}}）",
+    "contextInsufficient": "樣本不足",
+    "copy": "複製摘要",
+    "copied": "已複製會話摘要",
+    "copyFailed": "複製失敗",
+    "unknown": "未知",
+    "summaryTitle": "會話摘要 · {{alias}}",
+    "summaryNote": "目前頁面樣本，不等於完整任務；僅基於目前頁面已載入日誌中繼資料，未讀取 IO，未發起網路請求。"
   }
 }

@@ -1,15 +1,16 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { AlertTriangle, ChevronLeft, ChevronRight, Columns3, GitCompareArrows, RefreshCw, Search, Trash2, X } from "lucide-react"
+import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, Columns3, GitCompareArrows, RefreshCw, Search, Trash2, X } from "lucide-react"
 
 import { LogDetailSheet } from "@/components/log-detail-sheet"
 import { MultiSelectFilter, type FilterOption } from "@/components/multi-select-filter"
 import { RefreshSelect } from "@/components/refresh-select"
+import { SessionInsights } from "@/components/session-insights"
 import { StatusMark } from "@/components/status-mark"
 import { ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
@@ -20,6 +21,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { readAnalysisState } from "@/lib/analysis-navigation"
 import {
   cleanLogs,
   getAuthKeysList,
@@ -33,7 +35,7 @@ import {
   type Model,
   type Provider,
 } from "@/lib/api"
-import { compactNumber } from "@/lib/format"
+import { compactNumber, formatFull } from "@/lib/format"
 import {
   activeMultiCount,
   canViewChatIO,
@@ -73,14 +75,18 @@ function statusKey(status: string): "success" | "error" | "running" | "unknown" 
 }
 
 export default function LogsPage() {
-  const { t } = useTranslation(["logs", "common"])
+  const { t } = useTranslation(["logs", "common", "layout"])
   const navigate = useNavigate()
+  const location = useLocation()
+  const analysis = useMemo(() => readAnalysisState(location.state), [location.state])
 
   const [logs, setLogs] = useState<ChatLog[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [total, setTotal] = useState(0)
   const [pages, setPages] = useState(0)
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
   const [providers, setProviders] = useState<Provider[]>([])
   const [models, setModels] = useState<Model[]>([])
   // 上游模型名候选来自历史日志（区别于 models 那份本地别名表）
@@ -119,10 +125,10 @@ export default function LogsPage() {
           }
           return next
         },
-        { replace: true }
+        { replace: true, state: location.state }
       )
     },
-    [setSearchParams]
+    [setSearchParams, location.state]
   )
 
   /** 任一筛选变化都回到第 1 页——否则会停在一个可能已不存在的页码上。 */
@@ -145,10 +151,10 @@ export default function LogsPage() {
           const next = new URLSearchParams(prev)
           return applyMultiFilter(next, key, toggleMulti(readMultiValue((k) => next.get(k), key), value))
         },
-        { replace: true }
+        { replace: true, state: location.state }
       )
     },
-    [setSearchParams]
+    [setSearchParams, location.state]
   )
 
   const hasActiveFilter =
@@ -158,8 +164,8 @@ export default function LogsPage() {
     idFilter !== ""
 
   const clearFilters = useCallback(() => {
-    setSearchParams(new URLSearchParams(), { replace: true })
-  }, [setSearchParams])
+    setSearchParams(new URLSearchParams(), { replace: true, state: location.state })
+  }, [setSearchParams, location.state])
 
   // 详情抽屉
   const [detailLog, setDetailLog] = useState<ChatLog | null>(null)
@@ -203,46 +209,80 @@ export default function LogsPage() {
     if (tpl.status === "fulfilled") setAvailableStyles(tpl.value.map((x) => x.type))
   }, [])
 
+  const analysisQuery = useMemo(() => {
+    if (!analysis) return null
+    const f = analysis.filter
+    return {
+      from: String(analysis.range.from),
+      to: String(analysis.range.to),
+      ua: f.ua.join(","),
+      providerName: f.provider.join(","),
+      providerModel: f.model.join(","),
+      name: f.name.join(","),
+      authKeyId: f.key.join(","),
+      status: analysis.view === "errors" ? "error" : f.status.join(","),
+    }
+  }, [analysis])
+
+  const logsFilters = useMemo(
+    () => analysisQuery ?? {
+      // 空列表即"没筛"：拼出来是空串，于是这个参数根本不发
+      providerName: joinMulti(multiFilter.providerName) || undefined,
+      name: joinMulti(multiFilter.requestName) || undefined,
+      providerModel: joinMulti(multiFilter.providerModel) || undefined,
+      status: joinMulti(multiFilter.status) || undefined,
+      style: joinMulti(multiFilter.style) || undefined,
+      authKeyId: joinMulti(multiFilter.authKey) || undefined,
+      traceId: traceIdFilter.trim() || undefined,
+      sessionId: sessionIdFilter.trim() || undefined,
+      id: idFilter.trim() || undefined,
+    },
+    [analysisQuery, multiFilter, traceIdFilter, sessionIdFilter, idFilter]
+  )
+  const queryKey = useMemo(
+    () => JSON.stringify([page, pageSize, logsFilters]),
+    [page, pageSize, logsFilters]
+  )
+
   const fetchLogs = useCallback(
     async (silent = false) => {
+      const requestId = ++requestIdRef.current
+      const keyAtStart = queryKey
       if (!silent) setLoading(true)
       try {
-        const result = await getLogs(page, pageSize, {
-          // 空列表即"没筛"：拼出来是空串，于是这个参数根本不发
-          providerName: joinMulti(multiFilter.providerName) || undefined,
-          name: joinMulti(multiFilter.requestName) || undefined,
-          providerModel: joinMulti(multiFilter.providerModel) || undefined,
-          status: joinMulti(multiFilter.status) || undefined,
-          style: joinMulti(multiFilter.style) || undefined,
-          authKeyId: joinMulti(multiFilter.authKey) || undefined,
-          traceId: traceIdFilter.trim() || undefined,
-          sessionId: sessionIdFilter.trim() || undefined,
-          id: idFilter.trim() || undefined,
-        })
+        const result = await getLogs(page, pageSize, logsFilters)
+        if (requestIdRef.current !== requestId) return
         setLogs(result.data)
         setTotal(result.total)
         setPages(result.pages)
+        setLoadedQueryKey(keyAtStart)
         setLoadError(null)
         // 静默刷新（自动刷新）失败不落成页面上的错误：一次网络瞬断就把整页
         // 换成失败态，比保留上一次的结果更打扰人。手动的取数失败则必须说出来。
       } catch (err) {
+        if (requestIdRef.current !== requestId) return
         if (!silent) {
           setLoadError(err instanceof Error ? err.message : String(err))
         }
       } finally {
-        if (!silent) setLoading(false)
+        if (requestIdRef.current === requestId) setLoading(false)
       }
     },
-    [page, pageSize, multiFilter, traceIdFilter, sessionIdFilter, idFilter]
+    [page, pageSize, logsFilters, queryKey]
   )
 
   useEffect(() => {
+    if (analysis) return
     void fetchOptions()
-  }, [fetchOptions])
+  }, [analysis, fetchOptions])
 
   useEffect(() => {
     void fetchLogs()
   }, [fetchLogs])
+
+  useEffect(() => () => {
+    requestIdRef.current += 1
+  }, [])
 
   // 自动刷新走静默取数：不闪骨架、失败不落错误条
   useAutoRefresh(refreshSec, () => {
@@ -291,90 +331,171 @@ export default function LogsPage() {
   /** 只有成功请求可参与对比——失败请求没有可比较的输出内容。 */
   const selectable = (log: ChatLog) => log.Status === "success"
   const allOnPageSelected = logs.length > 0 && logs.filter(selectable).every((l) => selected.has(l.ID))
+  const freshLogs = loadedQueryKey === queryKey && loadError === null ? logs : []
+
+  const analysisFilterEntries = useMemo(() => {
+    if (!analysis) return []
+    const f = analysis.filter
+    const entries: [keyof typeof f, string][] = []
+    if (f.provider.length) entries.push(["provider", f.provider.join(", ")])
+    if (f.model.length) entries.push(["model", f.model.join(", ")])
+    if (f.name.length) entries.push(["name", f.name.join(", ")])
+    if (f.key.length) entries.push(["key", f.key.join(", ")])
+    if (f.status.length) entries.push(["status", f.status.join(", ")])
+    if (f.ua.length) entries.push(["ua", f.ua.join(", ")])
+    return entries
+  }, [analysis])
+
+  const backToAnalysis = () => {
+    if (!analysis) return
+    navigate("/analytics", { state: { analysis } })
+  }
+  const exitAnalysisScope = () => {
+    navigate("/logs", { replace: true, state: null })
+  }
 
   return (
     <PageContainer>
       <PageHeader title={t("title")}>
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder={t("id_placeholder")}
-            value={idFilter}
-            onChange={(e) => setFilter("id", e.target.value)}
-            className="h-8 w-40 pl-7 text-xs"
-          />
-        </div>
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder={t("trace_id_placeholder")}
-            value={traceIdFilter}
-            onChange={(e) => setFilter("traceId", e.target.value)}
-            className="h-8 w-44 pl-7 text-xs"
-          />
-        </div>
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder={t("session_id_placeholder")}
-            value={sessionIdFilter}
-            onChange={(e) => setFilter("sessionId", e.target.value)}
-            className="h-8 w-44 pl-7 text-xs"
-          />
-        </div>
+        {!analysis && (
+          <>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder={t("id_placeholder")}
+                value={idFilter}
+                onChange={(e) => setFilter("id", e.target.value)}
+                className="h-8 w-40 pl-7 text-xs"
+              />
+            </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder={t("trace_id_placeholder")}
+                value={traceIdFilter}
+                onChange={(e) => setFilter("traceId", e.target.value)}
+                className="h-8 w-44 pl-7 text-xs"
+              />
+            </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder={t("session_id_placeholder")}
+                value={sessionIdFilter}
+                onChange={(e) => setFilter("sessionId", e.target.value)}
+                className="h-8 w-44 pl-7 text-xs"
+              />
+            </div>
+          </>
+        )}
       </PageHeader>
+
+      {analysis && (
+        <div
+          role="region"
+          aria-label={t("layout:drilldown.title")}
+          className="grid min-w-0 gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="font-medium">{t("layout:drilldown.title")}</span>
+            <span className="min-w-0 break-words text-muted-foreground">
+              {t("layout:drilldown.note")}
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={backToAnalysis}>
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                {t("layout:drilldown.backToAnalytics")}
+              </Button>
+              <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={exitAnalysisScope}>
+                <X className="size-3.5" aria-hidden="true" />
+                {t("layout:drilldown.exitScope")}
+              </Button>
+            </div>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+            <span>
+              <span className="text-muted-foreground">{t("layout:drilldown.range")}: </span>
+              <span className="tabular-nums">
+                {`${formatFull(analysis.range.from)} – ${formatFull(analysis.range.to)}`}
+              </span>
+            </span>
+            {analysisFilterEntries.length === 0 ? (
+              <span className="text-muted-foreground">
+                {t("layout:drilldown.filters")}: {t("layout:drilldown.none")}
+              </span>
+            ) : (
+              analysisFilterEntries.map(([key, value]) => (
+                <span
+                  key={key}
+                  className="min-w-0 max-w-full break-all rounded-md border px-1.5 py-0.5 tabular-nums"
+                >
+                  {t(`layout:drilldown.filterLabels.${key}` as never)}: {value}
+                </span>
+              ))
+            )}
+            {analysis.view === "errors" && (
+              <span className="text-status-warning-ink">{t("layout:drilldown.errorsOnly")}</span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 筛选行在内容之上一整行，作用于其下的表格与分页。
           六个维度都是**多选**：看日志时的诉求多数是"这几个供应商/模型放在一起看"，
           单选时代只能一个一个来回切，切一次还得重看一遍上下文。 */}
       <div className="flex flex-wrap items-center gap-2">
-        {/*
-          两个"名字"维度必须分开：请求名是客户端请求体里写的（本地别名表），
-          模型是真正发给上游的 id（取自历史日志）。同名可跨提供商，
-          两者的取值集合不同源，混在一个下拉里就会筛到对不上的东西。
-        */}
-        <DimensionFilter
-          label={t("filters.request_name")}
-          selected={multiFilter.requestName}
-          onToggle={(v) => toggleMultiFilter("requestName", v)}
-          options={models.map((m) => ({ value: m.Name, label: m.Name }))}
-        />
-        <DimensionFilter
-          label={t("filters.provider_model")}
-          selected={multiFilter.providerModel}
-          onToggle={(v) => toggleMultiFilter("providerModel", v)}
-          options={providerModels.map((m) => ({ value: m, label: m }))}
-        />
-        <DimensionFilter
-          label={t("filters.project")}
-          selected={multiFilter.authKey}
-          onToggle={(v) => toggleMultiFilter("authKey", v)}
-          options={authKeys.map((k) => ({ value: String(k.id), label: k.name }))}
-        />
-        <DimensionFilter
-          label={t("filters.status")}
-          selected={multiFilter.status}
-          onToggle={(v) => toggleMultiFilter("status", v)}
-          options={[
-            { value: "success", label: t("common:status.success") },
-            { value: "running", label: t("common:status.running") },
-            { value: "error", label: t("common:status.error") },
-          ]}
-        />
-        <DimensionFilter
-          label={t("filters.type")}
-          selected={multiFilter.style}
-          onToggle={(v) => toggleMultiFilter("style", v)}
-          options={availableStyles.map((s) => ({ value: s, label: s }))}
-        />
-        <DimensionFilter
-          label={t("filters.provider")}
-          selected={multiFilter.providerName}
-          onToggle={(v) => toggleMultiFilter("providerName", v)}
-          options={providers.map((p) => ({ value: p.Name, label: p.Name }))}
-        />
+        {!analysis && (
+          <>
+            {/*
+              两个"名字"维度必须分开：请求名是客户端请求体里写的（本地别名表），
+              模型是真正发给上游的 id（取自历史日志）。同名可跨提供商，
+              两者的取值集合不同源，混在一个下拉里就会筛到对不上的东西。
+            */}
+            <DimensionFilter
+              label={t("filters.request_name")}
+              selected={multiFilter.requestName}
+              onToggle={(v) => toggleMultiFilter("requestName", v)}
+              options={models.map((m) => ({ value: m.Name, label: m.Name }))}
+            />
+            <DimensionFilter
+              label={t("filters.provider_model")}
+              selected={multiFilter.providerModel}
+              onToggle={(v) => toggleMultiFilter("providerModel", v)}
+              options={providerModels.map((m) => ({ value: m, label: m }))}
+            />
+            <DimensionFilter
+              label={t("filters.project")}
+              selected={multiFilter.authKey}
+              onToggle={(v) => toggleMultiFilter("authKey", v)}
+              options={authKeys.map((k) => ({ value: String(k.id), label: k.name }))}
+            />
+            <DimensionFilter
+              label={t("filters.status")}
+              selected={multiFilter.status}
+              onToggle={(v) => toggleMultiFilter("status", v)}
+              options={[
+                { value: "success", label: t("common:status.success") },
+                { value: "running", label: t("common:status.running") },
+                { value: "error", label: t("common:status.error") },
+              ]}
+            />
+            <DimensionFilter
+              label={t("filters.type")}
+              selected={multiFilter.style}
+              onToggle={(v) => toggleMultiFilter("style", v)}
+              options={availableStyles.map((s) => ({ value: s, label: s }))}
+            />
+            <DimensionFilter
+              label={t("filters.provider")}
+              selected={multiFilter.providerName}
+              onToggle={(v) => toggleMultiFilter("providerName", v)}
+              options={providers.map((p) => ({ value: p.Name, label: p.Name }))}
+            />
+          </>
+        )}
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <SessionInsights logs={freshLogs} />
           <RefreshSelect
             value={refreshSec}
             options={LOGS_REFRESH_SECONDS}
@@ -425,7 +546,7 @@ export default function LogsPage() {
             </PopoverContent>
           </Popover>
 
-          {hasActiveFilter && (
+          {!analysis && hasActiveFilter && (
             <Button variant="ghost" size="sm" className="h-8 gap-1 text-xs" onClick={clearFilters}>
               <X className="size-3.5" aria-hidden="true" />
               {t("filters.clear")}
@@ -442,16 +563,18 @@ export default function LogsPage() {
           >
             <RefreshCw className="size-4" />
           </Button>
-          <Button
-            onClick={() => setIsCleanDialogOpen(true)}
-            variant="outline"
-            size="icon"
-            className="size-8"
-            aria-label={t("clean.tooltip")}
-            title={t("clean.tooltip")}
-          >
-            <Trash2 className="size-4" />
-          </Button>
+          {!analysis && (
+            <Button
+              onClick={() => setIsCleanDialogOpen(true)}
+              variant="outline"
+              size="icon"
+              className="size-8"
+              aria-label={t("clean.tooltip")}
+              title={t("clean.tooltip")}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          )}
         </div>
       </div>
 
@@ -496,7 +619,7 @@ export default function LogsPage() {
               </span>
             ))}
           </div>
-          <div className="ml-auto flex gap-2">
+          <div className="ml-auto flex flex-wrap gap-2">
             <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setSelected(new Map())}>
               {t("compare.clear")}
             </Button>
@@ -587,6 +710,7 @@ export default function LogsPage() {
                       }
                       const value = col.value?.(log) ?? ""
                       const titleAttr = col.cellClass?.includes("truncate") ? value || undefined : undefined
+                      const wrapsLong = col.id === "request_name" || col.id === "user_agent"
                       if (col.kind === "status") {
                         return (
                           <TableCell key={col.id} className={cn(col.cellClass)}>
@@ -614,7 +738,11 @@ export default function LogsPage() {
                         )
                       }
                       return (
-                        <TableCell key={col.id} className={cn(col.cellClass)} title={titleAttr}>
+                        <TableCell
+                          key={col.id}
+                          className={cn(col.cellClass, wrapsLong && "whitespace-normal break-all")}
+                          title={titleAttr}
+                        >
                           {value}
                         </TableCell>
                       )
@@ -643,9 +771,13 @@ export default function LogsPage() {
           {!loading && !loadError && logs.length === 0 && (
             <div className="flex flex-col items-center gap-1 p-16 text-center">
               <p className="text-sm font-medium">{t("no_data")}</p>
-              {hasActiveFilter && (
-                <button type="button" className="text-xs text-primary underline-offset-2 hover:underline" onClick={clearFilters}>
-                  {t("filters.clear")}
+              {(analysis || hasActiveFilter) && (
+                <button
+                  type="button"
+                  className="text-xs text-primary underline-offset-2 hover:underline"
+                  onClick={analysis ? exitAnalysisScope : clearFilters}
+                >
+                  {analysis ? t("layout:drilldown.exitScope") : t("filters.clear")}
                 </button>
               )}
             </div>
@@ -670,7 +802,7 @@ export default function LogsPage() {
               ))}
             </SelectContent>
           </Select>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               variant="outline"
               size="icon"
@@ -695,7 +827,7 @@ export default function LogsPage() {
         </div>
       </div>
 
-      <LogDetailSheet log={detailLog} onClose={() => setDetailLog(null)} />
+      <LogDetailSheet log={detailLog} peers={freshLogs} onClose={() => setDetailLog(null)} />
 
       <Dialog open={isCleanDialogOpen} onOpenChange={setIsCleanDialogOpen}>
         {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
@@ -734,7 +866,7 @@ export default function LogsPage() {
               </span>
             </div>
           </div>
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" onClick={() => setIsCleanDialogOpen(false)}>
               {t("clean.cancel")}
             </Button>

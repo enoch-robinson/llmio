@@ -42,5 +42,107 @@
     "contains_prefix": "该请求完整包含公共前缀，没有分叉。",
     "no_content": "该请求没有记录请求内容（需成功且开启 IO 记录）。",
     "share": "与其余请求共享前 {{n}} 项，共 {{total}} 项；以下是从分叉处开始的条目。"
+  },
+  "diagnostic": {
+    "copy": "复制诊断",
+    "copied": "已复制诊断",
+    "copyFailed": "复制失败",
+    "title": "请求诊断",
+    "compareTitle": "请求对比诊断",
+    "task": "请根据下列脱敏数据分析问题，区分观测与推断；数据不足时明确说明限制，不要补全未提供的信息。",
+    "safety": "严格白名单：仅含非标识数值、已知状态与结构计数；不含名称、原文、凭据、错误文本、URL、trace/session 或原始 ID。",
+    "truncated": "摘要达到上限，已截断",
+    "limitations": {
+      "metadataOnly": "单条日志诊断只使用元数据，不读取请求 IO，不推断公共前缀；前缀分析见请求对比。",
+      "peerUnavailable": "当前页没有相同请求名/模型的可用成功样本，无法对照延迟与 Token；未发起新的网络请求。",
+      "insufficientIO": "有效 IO 不足 2 条，不推断公共前缀或分叉。"
+    },
+    "sections": {
+      "sample": "样本元数据",
+      "peer": "成功样本对照",
+      "prefix": "公共前缀",
+      "requests": "请求列表",
+      "issues": "分析问题"
+    },
+    "labels": {
+      "status": "状态",
+      "io": "记录 IO",
+      "retry": "重试次数",
+      "backup": "备用关联",
+      "bridged": "协议转换",
+      "size": "响应大小",
+      "promptTokens": "输入 Token",
+      "cachedTokens": "缓存 Token",
+      "completionTokens": "输出 Token",
+      "totalTokens": "Token 合计",
+      "cacheRate": "缓存命中率",
+      "proxy": "代理耗时",
+      "firstChunk": "首包耗时",
+      "chunk": "完成耗时",
+      "tps": "TPS",
+      "requests": "请求数",
+      "validIO": "有效 IO",
+      "missingIO": "缺失 IO",
+      "loadFailed": "加载失败",
+      "prefixLength": "公共前缀条目数",
+      "prefixComposition": "其中 工具 {{tools}} · 系统提示 {{system}} · 消息 {{messages}}",
+      "structure": "结构计数",
+      "structureValue": "工具 {{tools}} · 系统提示 {{system}} · 消息 {{messages}}",
+      "divergence": "分叉位置",
+      "peerSample": "成功样本",
+      "delta": "差值（样本 - 成功样本）"
+    },
+    "values": {
+      "yes": "是",
+      "no": "否",
+      "unknown": "未知",
+      "missing": "缺失",
+      "ms": "{{value}} ms",
+      "bytes": "{{value}} B",
+      "percent": "{{value}}%",
+      "pp": "{{value}} 个百分点",
+      "diverges": "第 {{n}} 项起（{{kind}}）",
+      "contained": "完整包含公共前缀，无分叉",
+      "unavailable": "无有效 IO，无法判断",
+      "insufficient": "有效 IO 不足，无法判断"
+    },
+    "kinds": {
+      "tool": "工具",
+      "system": "系统提示",
+      "message": "消息"
+    },
+    "status": {
+      "success": "成功",
+      "error": "失败",
+      "running": "运行中",
+      "unknown": "未知"
+    },
+    "prefix": {
+      "none": "有效 IO 至少两条，但第一个条目就不同，没有公共前缀。"
+    },
+    "peer": {
+      "available": "当前页提供同请求名/模型的最近成功样本，仅比较元数据，不读取其 IO。",
+      "deltaLine": "代理 {{proxy}} · 首包 {{firstChunk}} · 完成 {{chunk}} · Token {{tokens}} · 缓存命中 {{cacheRate}} · TPS {{tps}} · 重试 {{retry}}"
+    },
+    "issues": {
+      "none": "没有额外提示",
+      "statusError": "请求状态为失败（已省略原始错误文本）。",
+      "statusRunning": "请求仍在运行中。",
+      "missingIO": "未记录请求 IO，无法分析请求体结构。",
+      "retries": "发生 {{value}} 次重试。",
+      "cacheMiss": "输入 Token 大于 0 但缓存命中为 0，缓存可能未生效。",
+      "cacheUnknown": "输入 Token 为 0，缓存命中率未知。",
+      "backupUsed": "本次请求由备用关联提供。",
+      "bridged": "本次请求经过协议转换。",
+      "peerUnavailable": "没有相同请求名/模型的可用成功样本对照；未发起网络请求。",
+      "insufficientIO": "只有 {{valid}} 条有效 IO（共 {{total}} 条请求），不推断公共前缀或分叉。",
+      "missingIOCount": "共有 {{value}} 条请求缺少有效 IO。",
+      "loadFailedCount": "共有 {{value}} 条请求加载失败。",
+      "noSharedPrefix": "有效 IO 至少两条，但第一个条目就不同，没有公共前缀。",
+      "failedRequests": "共有 {{value}} 条失败请求。",
+      "totalRetries": "请求合计重试 {{value}} 次。",
+      "cacheMissCount": "共有 {{value}} 条请求输入 Token 大于 0 但缓存命中为 0。",
+      "cacheUnknownCount": "共有 {{value}} 条请求输入 Token 为 0，缓存命中率未知。"
+    }
   }
 }

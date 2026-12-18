@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import LogsPage from "@/routes/logs"
@@ -15,6 +15,7 @@ import {
   type LogsResponse,
   type Model,
 } from "@/lib/api"
+import type { AnalyticsFilter, AnalyticsView } from "@/lib/analytics"
 
 vi.mock("@/lib/api", () => ({
   getLogs: vi.fn(),
@@ -26,6 +27,11 @@ vi.mock("@/lib/api", () => ({
   getAuthKeysList: vi.fn(),
   getProviderTemplates: vi.fn(),
   cleanLogs: vi.fn(),
+}))
+vi.mock("@/components/session-insights", () => ({
+  SessionInsights: ({ logs }: { logs: unknown[] }) => (
+    <div data-testid="session-insights" data-count={logs.length} />
+  ),
 }))
 
 const mocked = {
@@ -161,6 +167,7 @@ describe("日志页 · 错误", () => {
     renderPage()
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
 
     mocked.getLogs.mockRejectedValue(new Error("数据库忙"))
     await user.click(screen.getByRole("button", { name: "刷新" }))
@@ -169,6 +176,7 @@ describe("日志页 · 错误", () => {
     // 旧行仍在，但读者已经知道它不是这次取回来的
     expect(screen.getByText("deepseek-chat")).toBeInTheDocument()
     expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "0")
   })
 
   it.todo("自动刷新（静默）失败不落成页面上的错误态——未覆盖，见文件头说明")
@@ -364,5 +372,220 @@ describe("日志页 · 协议转换", () => {
     expect(await screen.findByText("brand_new_note")).toBeInTheDocument()
     expect(screen.getByText("未知条目")).toBeInTheDocument()
     expect(screen.queryByText(/logs:bridge\.notes/)).not.toBeInTheDocument()
+  })
+})
+
+describe("日志页 · 分析下钻", () => {
+  interface AnalysisState {
+    range: { from: number; to: number }
+    filter: AnalyticsFilter
+    view: AnalyticsView
+    granularity: string
+  }
+
+  function analysisState(over: Partial<AnalysisState> = {}): AnalysisState {
+    return {
+      range: { from: 1_759_996_400_000, to: 1_760_000_000_000 },
+      filter: {
+        provider: ["scnet", "other"],
+        model: ["deepseek-chat-v3"],
+        key: ["7"],
+        name: ["deepseek-chat"],
+        ua: ["curl/8.0", "ua-2"],
+        status: ["success", "error"],
+      },
+      view: "breakdown",
+      granularity: "auto",
+      ...over,
+    }
+  }
+
+  function LocationEcho() {
+    const location = useLocation()
+    return (
+      <div
+        data-testid="location-echo"
+        data-search={location.search}
+        data-state={JSON.stringify(location.state ?? null)}
+      />
+    )
+  }
+
+  function renderWithAnalysis(analysis: AnalysisState) {
+    return render(
+      <MemoryRouter initialEntries={[{ pathname: "/logs", state: { analysis } }]}>
+        <Routes>
+          <Route path="/logs" element={<><LogsPage /><LocationEcho /></>} />
+          <Route path="/analytics" element={<LocationEcho />} />
+        </Routes>
+      </MemoryRouter>
+    )
+  }
+
+  it("maps analysis range and filters into getLogs without writing them to the URL", async () => {
+    const analysis = analysisState()
+    renderWithAnalysis(analysis)
+
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+    expect(mocked.getLogs).toHaveBeenCalledWith(1, 20, {
+      from: String(analysis.range.from),
+      to: String(analysis.range.to),
+      ua: "curl/8.0,ua-2",
+      providerName: "scnet,other",
+      providerModel: "deepseek-chat-v3",
+      name: "deepseek-chat",
+      authKeyId: "7",
+      status: "success,error",
+    })
+    const echo = screen.getByTestId("location-echo")
+    expect(echo.dataset.search).toBe("")
+    expect(echo.dataset.search).not.toContain("scnet")
+    const region = screen.getByRole("region", { name: "来自分析下钻" })
+    expect(region).toHaveTextContent("时间范围")
+    expect(region).toHaveTextContent("提供商: scnet, other")
+    expect(region).toHaveTextContent("请求名: deepseek-chat")
+    expect(region).toHaveTextContent("User-Agent: curl/8.0, ua-2")
+    expect(region.querySelector(".break-all")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "请求名" })).not.toBeInTheDocument()
+    expect(screen.queryByPlaceholderText("ID 搜索...")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "清理日志" })).not.toBeInTheDocument()
+    for (const fn of [
+      mocked.getProviders,
+      mocked.getModelOptions,
+      mocked.getObservedProviderModels,
+      mocked.getAuthKeysList,
+      mocked.getProviderTemplates,
+    ]) {
+      expect(fn).not.toHaveBeenCalled()
+    }
+  })
+
+  it("fixes status to error in the errors view without rewriting the received filter", async () => {
+    const analysis = analysisState({
+      view: "errors",
+      filter: { ...analysisState().filter, status: ["success"] },
+    })
+    const user = userEvent.setup()
+    renderWithAnalysis(analysis)
+
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+    expect(mocked.getLogs).toHaveBeenLastCalledWith(
+      1, 20, expect.objectContaining({ status: "error" })
+    )
+    const region = screen.getByRole("region", { name: "来自分析下钻" })
+    expect(region).toHaveTextContent("状态: success")
+    expect(region).toHaveTextContent("错误视图：固定仅看失败请求")
+
+    await user.click(screen.getByRole("button", { name: "返回分析" }))
+    await waitFor(() => {
+      const state = JSON.parse(screen.getByTestId("location-echo").dataset.state ?? "null")
+      expect(state.analysis.filter.status).toEqual(["success"])
+      expect(state.analysis.view).toBe("errors")
+    })
+  })
+
+  it("keeps analysis conditions across pagination and refresh", async () => {
+    mocked.getLogs.mockResolvedValue({ ...response(), total: 2, pages: 2 })
+    const analysis = analysisState()
+    const user = userEvent.setup()
+    renderWithAnalysis(analysis)
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await waitFor(() => {
+      const last = mocked.getLogs.mock.calls.at(-1)
+      expect(last?.[0]).toBe(2)
+      expect(last?.[2]).toMatchObject({
+        from: String(analysis.range.from),
+        to: String(analysis.range.to),
+        providerName: "scnet,other",
+        status: "success,error",
+      })
+    })
+    const echo = screen.getByTestId("location-echo")
+    expect(echo.dataset.search).toBe("?page=2")
+    expect(JSON.parse(echo.dataset.state ?? "null").analysis).toMatchObject({
+      view: "breakdown", granularity: "auto",
+    })
+
+    const callsBeforeRefresh = mocked.getLogs.mock.calls.length
+    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await waitFor(() => expect(mocked.getLogs.mock.calls.length).toBe(callsBeforeRefresh + 1))
+    const refreshed = mocked.getLogs.mock.calls.at(-1)
+    expect(refreshed?.[0]).toBe(2)
+    expect(refreshed?.[2]).toMatchObject({ from: String(analysis.range.from) })
+  })
+
+  it("returns to analytics with the analysis state and exits the scoped range", async () => {
+    const analysis = analysisState()
+    const user = userEvent.setup()
+    const first = renderWithAnalysis(analysis)
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "返回分析" }))
+    await waitFor(() => {
+      const state = JSON.parse(screen.getByTestId("location-echo").dataset.state ?? "null")
+      expect(state.analysis).toMatchObject({ view: "breakdown", granularity: "auto" })
+    })
+    first.unmount()
+
+    renderWithAnalysis(analysis)
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "退出范围" }))
+    await waitFor(() => {
+      const echo = screen.getByTestId("location-echo")
+      expect(echo.dataset.state).toBe("null")
+      const last = mocked.getLogs.mock.calls.at(-1)
+      expect(last?.[2]).not.toHaveProperty("from")
+      expect(last?.[2]).not.toHaveProperty("ua")
+    })
+    await waitFor(() => {
+      for (const fn of [
+        mocked.getProviders,
+        mocked.getModelOptions,
+        mocked.getObservedProviderModels,
+        mocked.getAuthKeysList,
+        mocked.getProviderTemplates,
+      ]) {
+        expect(fn).toHaveBeenCalledTimes(1)
+      }
+    })
+    expect(screen.queryByRole("region", { name: "来自分析下钻" })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "清理日志" })).toBeInTheDocument()
+  })
+
+  it("discards stale responses and does not expose stale logs to SessionInsights", async () => {
+    const pending = new Map<number, (value: LogsResponse) => void>()
+    mocked.getLogs.mockImplementation((page = 1) => {
+      if (page === 1) {
+        return Promise.resolve({ ...response([log({ ID: 1, Name: "page-one" })]), total: 3, pages: 3 })
+      }
+      return new Promise<LogsResponse>((resolve) => { pending.set(page, resolve) })
+    })
+    const analysis = analysisState()
+    const user = userEvent.setup()
+    renderWithAnalysis(analysis)
+    expect(await screen.findByText("page-one")).toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
+
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await waitFor(() => expect(pending.has(2)).toBe(true))
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "0")
+
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await waitFor(() => expect(pending.has(3)).toBe(true))
+
+    await act(async () => {
+      pending.get(3)?.({ ...response([log({ ID: 3, Name: "page-three" })]), total: 3, pages: 3 })
+    })
+    expect(await screen.findByText("page-three")).toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
+
+    await act(async () => {
+      pending.get(2)?.({ ...response([log({ ID: 2, Name: "stale-page" })]), total: 3, pages: 3 })
+    })
+    expect(screen.queryByText("stale-page")).not.toBeInTheDocument()
+    expect(screen.getByText("page-three")).toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
   })
 })

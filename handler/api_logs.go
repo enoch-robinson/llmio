@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"log/slog"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/atopos31/llmio/common"
@@ -41,35 +42,70 @@ func GetRequestLogs(c *gin.Context) {
 	sessionID := c.Query("session_id")
 	logID := c.Query("id")
 
+	var (
+		from, to       time.Time
+		fromSet, toSet bool
+	)
+	if raw, ok := c.GetQuery("from"); ok {
+		t, err := parseFlexibleTime(raw)
+		if err != nil {
+			common.BadRequest(c, "Invalid from: "+err.Error())
+			return
+		}
+		from, fromSet = t, true
+	}
+	if raw, ok := c.GetQuery("to"); ok {
+		t, err := parseFlexibleTime(raw)
+		if err != nil {
+			common.BadRequest(c, "Invalid to: "+err.Error())
+			return
+		}
+		to, toSet = t, true
+	}
+	if fromSet && toSet && !from.Before(to) {
+		common.BadRequest(c, "from must be earlier than to")
+		return
+	}
+
 	query := models.DB.Model(&models.ChatLog{})
 
-	// 前六个维度是**多值**的：逗号分隔表示"任一命中"，与 /api/metrics/stats
+	// 这些维度是**多值**的：逗号分隔表示"任一命中"，与 /api/metrics/stats
 	// 的口径一致（那里也是 splitCSV + IN）。维度本身就是一组取值
-	// （上游模型名、请求名、供应商、状态、协议、密钥），看日志时最常见的
+	// （上游模型名、请求名、供应商、状态、协议、密钥、UA），看日志时最常见的
 	// 诉求是"这几个一起看"。
 	//
 	// trace_id / session_id / id 保持精确匹配：它们是"某一次具体请求"的标识，
 	// 多选没有语义；它们各自的取值也长，拼成查询串不便于人写。
-	if values := splitCSV(providerName); len(values) > 0 {
-		query = query.Where("provider_name IN ?", values)
+	providerNames := splitCSV(providerName)
+	if len(providerNames) > 0 {
+		query = query.Where("provider_name IN ?", providerNames)
 	}
 
 	// provider_model 是真正发给上游的模型 id。前端很早就在发这个参数（按模型
 	// 下钻时用），后端一直不认，等于静默丢弃——现在补上，与 name 同形。
-	if values := splitCSV(providerModel); len(values) > 0 {
-		query = query.Where("provider_model IN ?", values)
+	providerModels := splitCSV(providerModel)
+	if len(providerModels) > 0 {
+		query = query.Where("provider_model IN ?", providerModels)
 	}
 
-	if values := splitCSV(name); len(values) > 0 {
-		query = query.Where("name IN ?", values)
+	names := splitCSV(name)
+	if len(names) > 0 {
+		query = query.Where("name IN ?", names)
 	}
 
-	if values := splitCSV(status); len(values) > 0 {
-		query = query.Where("status IN ?", values)
+	statuses := splitCSV(status)
+	if len(statuses) > 0 {
+		query = query.Where("status IN ?", statuses)
 	}
 
-	if values := splitCSV(style); len(values) > 0 {
-		query = query.Where("style IN ?", values)
+	styles := splitCSV(style)
+	if len(styles) > 0 {
+		query = query.Where("style IN ?", styles)
+	}
+
+	userAgents := splitCSV(c.Query("ua"))
+	if len(userAgents) > 0 {
+		query = query.Where("user_agent IN ?", userAgents)
 	}
 
 	// 密钥 id 走数字解析而不是当成字符串塞进 IN：列是整型，让 SQLite 逐个
@@ -96,6 +132,49 @@ func GetRequestLogs(c *gin.Context) {
 		query = query.Where("id = ?", logID)
 	}
 
+	if fromSet {
+		query = query.Where("created_at >= ?", from)
+	}
+	if toSet {
+		query = query.Where("created_at < ?", to)
+	}
+
+	// 无时间窗口的第一页才要并入在途请求；有窗口时只取持久化行，与 stats 口径一致。
+	// 在途请求同样要过一遍上面所有筛选条件，否则按 id/session/ua 等取数会被它顶掉。
+	matchesInflight := func(log models.ChatLog) bool {
+		if len(providerNames) > 0 && !slices.Contains(providerNames, log.ProviderName) {
+			return false
+		}
+		if len(providerModels) > 0 && !slices.Contains(providerModels, log.ProviderModel) {
+			return false
+		}
+		if len(names) > 0 && !slices.Contains(names, log.Name) {
+			return false
+		}
+		if len(statuses) > 0 && !slices.Contains(statuses, log.Status) {
+			return false
+		}
+		if len(styles) > 0 && !slices.Contains(styles, log.Style) {
+			return false
+		}
+		if len(userAgents) > 0 && !slices.Contains(userAgents, log.UserAgent) {
+			return false
+		}
+		if len(keyIDs) > 0 && !slices.Contains(keyIDs, log.AuthKeyID) {
+			return false
+		}
+		if traceID != "" && log.TraceID != traceID {
+			return false
+		}
+		if sessionID != "" && log.SessionID != sessionID {
+			return false
+		}
+		if logID != "" && strconv.FormatUint(uint64(log.ID), 10) != logID {
+			return false
+		}
+		return true
+	}
+
 	var logs []models.ChatLog
 	total, err := common.PaginateQuery(
 		query.Order("id DESC"),
@@ -110,8 +189,13 @@ func GetRequestLogs(c *gin.Context) {
 	// 在途请求只活在内存里、还没落库（见 service/recorder.go）。把它们并进**第一页**的
 	// 顶部：它们是最新发生的，且 id 一定大于所有已落库的行。其余页不受影响——分页
 	// 语义仍以持久化行为准，只是第一页多带几条"正在跑"的。
-	if params.Page == 1 {
+	if params.Page == 1 && !fromSet && !toSet {
 		running := service.RunningLogs()
+		if len(running) > 0 {
+			running = slices.DeleteFunc(running, func(log models.ChatLog) bool {
+				return !matchesInflight(log)
+			})
+		}
 		if len(running) > 0 {
 			// 稳定的展示顺序：id 大的在前，与列表的 ORDER BY id DESC 一致。
 			slices.SortFunc(running, func(a, b models.ChatLog) int {

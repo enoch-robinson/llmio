@@ -750,6 +750,8 @@ export interface ChatLog {
   Name: string;
   TraceID: string;
   SessionID?: string;
+  /** 后端 PascalCase；0 表示管理台 TOKEN，缺省时不得默认成 0 */
+  AuthKeyID?: number;
   ProviderModel: string;
   ProviderName: string;
   Status: string;
@@ -835,6 +837,9 @@ export async function getLogs(
     traceId?: string;
     sessionId?: string;
     id?: string;
+    from?: string;
+    to?: string;
+    ua?: string;
   } = {}
 ): Promise<LogsResponse> {
   const params = new URLSearchParams();
@@ -850,6 +855,9 @@ export async function getLogs(
   if (filters.traceId) params.append("trace_id", filters.traceId);
   if (filters.sessionId) params.append("session_id", filters.sessionId);
   if (filters.id) params.append("id", filters.id);
+  if (filters.from) params.append("from", filters.from);
+  if (filters.to) params.append("to", filters.to);
+  if (filters.ua) params.append("ua", filters.ua);
 
   return apiRequest<LogsResponse>(`/logs?${params.toString()}`);
 }

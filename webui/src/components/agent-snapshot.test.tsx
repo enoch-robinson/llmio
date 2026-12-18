@@ -8,6 +8,9 @@ import type { AnalyticsFilter } from "@/lib/analytics"
 import { copyToClipboard } from "@/lib/utils"
 
 vi.mock("@/lib/api", () => ({ getStats: vi.fn() }))
+vi.mock("@/components/snapshot-history", () => ({
+  SnapshotHistory: () => <div data-testid="snapshot-history" />,
+}))
 vi.mock("@/lib/utils", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/utils")>()
   return { ...actual, copyToClipboard: vi.fn() }
@@ -258,6 +261,91 @@ describe("AgentSnapshot", () => {
     expect(currentB.id).toBe(previousB.id)
     expect(currentB.id).not.toBe(currentA.id)
     expect(mockedCopy.mock.calls[0][0]).not.toContain("SECRET_FILTER_PROVIDER")
+  })
+
+  it("renders collapsible anonymous contributions and snapshot history after previous load", async () => {
+    const current = fixture({
+      kpi: { ...fixture().kpi, total: 1000, success: 915, failed: 85 },
+      byProvider: [
+        group("SECRET_A", { total: 800, success: 720, error: 80, totalTokens: 8000, cost: 0.8 }),
+        group("SECRET_B", { total: 200, success: 198, error: 2, totalTokens: 2000, cost: 0.2 }),
+      ],
+    })
+    const previous = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, total: 1000, success: 972, failed: 28 },
+      byProvider: [
+        group("SECRET_B", { total: 800, success: 792, error: 8, totalTokens: 8000, cost: 0.8 }),
+        group("SECRET_A", { total: 200, success: 180, error: 20, totalTokens: 2000, cost: 0.2 }),
+      ],
+    })
+    mockedGetStats.mockResolvedValue(previous)
+    const user = userEvent.setup()
+    render(
+      <AgentSnapshot
+        stats={current}
+        filter={{ ...filter, status: ["success", "error"] }}
+        view="trend"
+      />
+    )
+
+    await user.click(screen.getByRole("button", { name: "对比上一周期" }))
+    await waitFor(() => expect(mockedGetStats).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.queryByText("尚未加载上一周期（不会自动发起请求）")).not.toBeInTheDocument())
+    await openDetails(user)
+    expect(screen.getByTestId("snapshot-history")).toBeInTheDocument()
+
+    await user.click(screen.getByText("上一期增长贡献"))
+    const text = document.body.textContent ?? ""
+    for (const label of ["上一期增长贡献", "失败次数", "Token", "同币成本", "供应商 1", "流量", "失败率变化影响", "其他（差额）"]) {
+      expect(text).toContain(label)
+    }
+    for (const secret of SECRETS) expect(text).not.toContain(secret)
+
+    await user.click(screen.getByRole("button", { name: "复制 Markdown" }))
+    await waitFor(() => expect(mockedCopy).toHaveBeenCalledTimes(1))
+    const markdown = mockedCopy.mock.calls[0][0]
+    expect(markdown).toContain("上一期增长贡献")
+    expect(markdown).toContain("其他（差额）")
+    expect(markdown).toContain("流量")
+    expect(markdown).not.toContain("SECRET_")
+
+    await user.click(screen.getByRole("button", { name: "复制 JSON" }))
+    await waitFor(() => expect(mockedCopy).toHaveBeenCalledTimes(2))
+    const parsed = JSON.parse(mockedCopy.mock.calls[1][0])
+    expect(parsed.contributions.failed).toMatchObject({ reason: null, totalDelta: 57, otherDelta: 3 })
+    expect(parsed.contributions.failed.increases[0]).toMatchObject({ aliasIndex: 1, delta: 60, traffic: 60, rate: 0 })
+    expect(mockedCopy.mock.calls[1][0]).not.toContain("SECRET_")
+  })
+
+  it("notes missing failure denominators when the status filter is incomplete", async () => {
+    const current = fixture({
+      kpi: { ...fixture().kpi, total: 20, success: 0, failed: 20, finished: 20 },
+      byProvider: [group("SECRET_A", { total: 20, success: 0, error: 20 })],
+    })
+    const previous = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, total: 10, success: 0, failed: 10, finished: 10 },
+      byProvider: [group("SECRET_A", { total: 10, success: 0, error: 10 })],
+    })
+    mockedGetStats.mockResolvedValue(previous)
+    const user = userEvent.setup()
+    render(<AgentSnapshot stats={current} filter={filter} view="trend" />)
+
+    await user.click(screen.getByRole("button", { name: "对比上一周期" }))
+    await waitFor(() => expect(mockedGetStats).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.queryByText("尚未加载上一周期（不会自动发起请求）")).not.toBeInTheDocument())
+    await openDetails(user)
+    await user.click(screen.getByText("上一期增长贡献"))
+    expect(document.body.textContent).toContain("分母缺失")
+
+    await user.click(screen.getByRole("button", { name: "复制 JSON" }))
+    await waitFor(() => expect(mockedCopy).toHaveBeenCalledTimes(1))
+    const parsed = JSON.parse(mockedCopy.mock.calls[0][0])
+    expect(parsed.contributions.failedSplitReason).toBe("status_filter")
+    expect(parsed.contributions.failed.increases[0]).toMatchObject({
+      aliasIndex: 1, delta: 10, traffic: null, rate: null, rateDelta: null,
+    })
   })
 
   it("handles previous-period failure without leaking the raw error and retries", async () => {

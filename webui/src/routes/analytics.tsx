@@ -1,10 +1,12 @@
 import { PageContainer, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useLocation, useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
-import { AlertTriangle, Loader2 } from "lucide-react"
+import { AlertTriangle, ArrowUpRight, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { AgentSnapshot } from "@/components/agent-snapshot"
+import { SnapshotHistory } from "@/components/snapshot-history"
 import { CostTrendChart, RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
 import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
@@ -36,6 +38,11 @@ import {
   type ModelSortKey,
 } from "@/lib/analytics"
 import {
+  logsFilterForView,
+  readAnalysisState,
+  toLocalInputSeconds,
+} from "@/lib/analysis-navigation"
+import {
   ANALYTICS_CACHE_TTL_MS,
   ANALYTICS_STATS_CACHE_LIMIT,
   ANALYTICS_UNIVERSE_CACHE_LIMIT,
@@ -53,6 +60,7 @@ import {
   type AuthKeyItem,
   type StatsResult,
 } from "@/lib/api"
+import { buildAgentSnapshot } from "@/lib/agent-snapshot"
 import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
 
 /**
@@ -112,20 +120,28 @@ function settle<T>(
  * 这种由多次请求的时间窗漂移造成的假矛盾。
  */
 export default function AnalyticsPage() {
-  const { t } = useTranslation(["analytics", "common"])
+  const { t } = useTranslation(["analytics", "common", "home"])
+  const navigate = useNavigate()
+  const location = useLocation()
+  const [initial] = useState(() => readAnalysisState(location.state))
 
-  const [preset, setPreset] = useState<RangeKey>("last_24h")
+  const [preset, setPreset] = useState<RangeKey>(() => initial ? "custom" : "last_24h")
   /**
    * 自定义范围的起止，`datetime-local` 的本地时间字符串。
    *
    * 与 `preset` 分开存：切回预设再切回自定义时，用户刚填的两端不该丢。
+   * 从路由状态初始化时保留秒，不能用只到分钟的 toLocalInput。
    */
-  const [customFrom, setCustomFrom] = useState("")
-  const [customTo, setCustomTo] = useState("")
-  const [granularity, setGranularity] = useState("auto")
+  const [customFrom, setCustomFrom] = useState(
+    () => initial ? toLocalInputSeconds(initial.range.from) : ""
+  )
+  const [customTo, setCustomTo] = useState(
+    () => initial ? toLocalInputSeconds(initial.range.to) : ""
+  )
+  const [granularity, setGranularity] = useState(() => initial?.granularity ?? "auto")
   const [granularities, setGranularities] = useState<string[]>([])
-  const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER)
-  const [view, setView] = useState<AnalyticsView>("trend")
+  const [filter, setFilter] = useState<AnalyticsFilter>(() => initial?.filter ?? EMPTY_FILTER)
+  const [view, setView] = useState<AnalyticsView>(() => initial?.view ?? "trend")
   const [dimension, setDimension] = useState<DimensionKey>("model")
   /**
    * 模型性能表的排序。与 `view` / `dimension` 一样只存在组件内，不进 URL：
@@ -559,6 +575,47 @@ export default function AnalyticsPage() {
     hasData,
   })
 
+  // 空切片仍可本地对比历史快照：沿用同一套过期/失败/非法区间守卫，只放开 hasData。
+  const historyReady = canRenderSnapshot({
+    queryKey: currentQueryKey,
+    loadedQueryKey: snapshot?.queryKey ?? null,
+    phase,
+    error,
+    canceled,
+    hasData: true,
+  })
+  const historyData = useMemo(
+    () => historyReady && !hasData && stats ? buildAgentSnapshot({ stats, filter, view }) : null,
+    [historyReady, hasData, stats, filter, view]
+  )
+  const analysisForHistory = useMemo(() => {
+    if (!snapshotReady || !stats) return null
+    return {
+      range: { from: stats.range.from, to: stats.range.to },
+      filter,
+      view,
+      granularity,
+    }
+  }, [snapshotReady, stats, filter, view, granularity])
+  const analysisHistoryKey = useMemo(
+    () => analysisForHistory ? JSON.stringify(analysisForHistory) : "",
+    [analysisForHistory]
+  )
+  const syncedHistoryKey = useRef<string | null>(null)
+  useEffect(() => {
+    if (!analysisForHistory || syncedHistoryKey.current === analysisHistoryKey) return
+    syncedHistoryKey.current = analysisHistoryKey
+    navigate(location.pathname, { replace: true, state: { analysis: analysisForHistory } })
+  }, [analysisForHistory, analysisHistoryKey, location.pathname, navigate])
+
+  // 错误视图若与已有状态筛选冲突只阻止跳转；跳转状态始终保留原筛选，
+  // 仅错误日志在请求处固定为 error，回到分析页后筛选不被改写。
+  const logsConflict = logsFilterForView(filter, view) === null
+  const goLogs = () => {
+    if (!analysisForHistory || logsConflict) return
+    navigate("/logs", { state: { analysis: analysisForHistory } })
+  }
+
   return (
     <PageContainer>
       <FilterRow
@@ -665,7 +722,27 @@ export default function AnalyticsPage() {
           否则右边缘会出现两条并排的滚动条 */}
       <PageContent>
         {snapshotReady && stats && (
-          <div className="mb-3">
+          <div className="mb-3 grid min-w-0 gap-1.5">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {logsConflict && (
+                <span className="text-[11px] text-status-warning-ink">
+                  {t("home:view_logs_blocked")}
+                </span>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={logsConflict}
+                title={logsConflict ? t("home:view_logs_blocked") : undefined}
+                aria-label={t("home:view_logs")}
+                onClick={goLogs}
+              >
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                <span>{t("home:view_logs")}</span>
+              </Button>
+            </div>
             <AgentSnapshot stats={stats} filter={filter} view={view} />
           </div>
         )}
@@ -707,7 +784,10 @@ export default function AnalyticsPage() {
             </Button>
           </div>
         ) : !hasData ? (
-          <EmptyState title={t("analytics:empty.title")} hint={t("analytics:empty.hint")} />
+          <div className="grid min-w-0 gap-3">
+            <EmptyState title={t("analytics:empty.title")} hint={t("analytics:empty.hint")} />
+            {historyData && <SnapshotHistory data={historyData} />}
+          </div>
         ) : (
           <div className="space-y-3 pb-1">
             {view === "trend" && <TrendView stats={stats!} />}

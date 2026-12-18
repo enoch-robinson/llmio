@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AnalyticsPage from "@/routes/analytics"
@@ -17,6 +17,7 @@ import {
   canRenderSnapshot,
   TtlLruCache,
 } from "@/lib/analytics-snapshot"
+import { toLocalInputSeconds } from "@/lib/analysis-navigation"
 
 // 页面的三个数据来源全部来自这一个模块，在这里切断即断开了页面的全部 IO。
 // api.ts 的其余导出（类型与别的端点）保持真实——类型在运行时不存在，
@@ -45,6 +46,11 @@ vi.mock("@/components/agent-snapshot", () => ({
       data-filter={JSON.stringify(filter)}
       data-view={view}
     />
+  ),
+}))
+vi.mock("@/components/snapshot-history", () => ({
+  SnapshotHistory: ({ data }: { data: { keyData: { total: number } } }) => (
+    <div data-testid="snapshot-history" data-total={data.keyData.total} />
   ),
 }))
 
@@ -174,6 +180,31 @@ function renderPage() {
   )
 }
 
+function LocationProbe() {
+  const location = useLocation()
+  return (
+    <output
+      data-testid="location-probe"
+      data-path={location.pathname}
+      data-state={JSON.stringify(location.state ?? null)}
+    />
+  )
+}
+
+function LogsProbe() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  return (
+    <div>
+      <output
+        data-testid="logs-probe"
+        data-state={JSON.stringify(location.state ?? null)}
+      />
+      <button type="button" onClick={() => navigate(-1)}>back</button>
+    </div>
+  )
+}
+
 /**
  * 已发出的所有查询串。
  *
@@ -229,6 +260,29 @@ describe("分析页 · 空", () => {
     expect(screen.getByText("换个时间范围，或清除筛选条件")).toBeInTheDocument()
     // 没有数据就不该出现视图切换器——切了也无内容可看
     expect(screen.queryByRole("radiogroup", { name: "视图" })).not.toBeInTheDocument()
+    // 原有无数据禁用 Agent 导出的约定不变，但本地历史快照仍独立可用于对比
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    expect(screen.getByTestId("snapshot-history")).toHaveAttribute("data-total", "0")
+  })
+
+  it("空态下的历史快照入口仍受失败与非法范围守卫约束", async () => {
+    mocked.getStats.mockRejectedValueOnce(new Error("网络不可达"))
+    const user = userEvent.setup()
+    renderPage()
+    await screen.findByText("数据加载失败")
+    expect(screen.queryByTestId("snapshot-history")).not.toBeInTheDocument()
+
+    mocked.getStats.mockResolvedValue(
+      fixture({ kpi: { ...fixture().kpi, total: 0, success: 0, failed: 0 } })
+    )
+    await user.click(screen.getByRole("button", { name: "重试" }))
+    await screen.findByText("所选范围内没有请求")
+    expect(screen.getByTestId("snapshot-history")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("radio", { name: "自定义" }))
+    fireEvent.change(screen.getByLabelText("结束时间"), { target: { value: "2000-01-01T00:00:00" } })
+    expect(await screen.findByText("起始必须早于结束")).toBeInTheDocument()
+    expect(screen.queryByTestId("snapshot-history")).not.toBeInTheDocument()
   })
 })
 
@@ -1222,5 +1276,185 @@ describe("分析页 · 空闲缓存清理", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("分析页 · 路由状态与日志交接", () => {
+  const FILTER = {
+    provider: ["prov-a"], model: ["gpt-test"], key: ["3"], name: ["dev"],
+    ua: ["curl/8.0"], status: ["error"],
+  }
+  const EMPTY = { provider: [], model: [], key: [], name: [], ua: [], status: [] }
+
+  it("从路由状态初始化固定范围、筛选与视图，并保留自定义输入的秒", async () => {
+    const from = new Date(2026, 8, 28, 8, 0, 5).getTime()
+    const to = new Date(2026, 8, 28, 9, 7, 9).getTime()
+    const state = {
+      analysis: { range: { from, to }, filter: FILTER, view: "errors", granularity: "1h" },
+    }
+    mocked.getStats.mockResolvedValue(fixture({ range: { from, to } }))
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/analytics", state }]}>
+        <AnalyticsPage />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText("失败分类")).toBeInTheDocument()
+    const fromInput = screen.getByLabelText("起始时间") as HTMLInputElement
+    const toInput = screen.getByLabelText("结束时间") as HTMLInputElement
+    expect(fromInput).toHaveAttribute("step", "1")
+    expect(toInput).toHaveAttribute("step", "1")
+    expect(fromInput.value.startsWith("2026-09-28T08:00:05")).toBe(true)
+    expect(toLocalInputSeconds(from)).toBe("2026-09-28T08:00:05")
+    expect(toInput.value.startsWith("2026-09-28T09:07:09")).toBe(true)
+    expect(toLocalInputSeconds(to)).toBe("2026-09-28T09:07:09")
+
+    const expectedFrom = String(Math.floor(from / 1000))
+    const expectedTo = String(Math.floor(to / 1000))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalled())
+    expect(queries().every((q) => q.from === expectedFrom && q.to === expectedTo))
+      .toBe(true)
+    expect(queries().every((q) => q.granularity === "1h")).toBe(true)
+    expect(queries().some((q) =>
+      q.provider === "prov-a" && q.model === "gpt-test" && q.key_id === "3" &&
+      q.name === "dev" && q.ua === "curl/8.0" && q.status === "error"
+    )).toBe(true)
+  })
+
+  it("查看对应日志按 stats.range 毫秒与全部筛选生成路由状态", async () => {
+    const statsRange = { from: 1_760_123_456_789, to: 1_760_127_000_000 }
+    const state = {
+      analysis: {
+        range: { from: 1_760_000_000_123, to: 1_760_003_600_456 },
+        filter: { ...FILTER, status: ["error"] },
+        view: "trend",
+        granularity: "auto",
+      },
+    }
+    mocked.getStats.mockResolvedValue(fixture({ range: statsRange }))
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/analytics", state }]}>
+        <Routes>
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/logs" element={<LogsProbe />} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    await user.click(await screen.findByRole("button", { name: "查看对应日志" }))
+    const logs = await screen.findByTestId("logs-probe")
+    expect(JSON.parse(logs.getAttribute("data-state") ?? "null")).toEqual({
+      analysis: {
+        range: statsRange,
+        filter: { ...FILTER, status: ["error"] },
+        view: "trend",
+        granularity: "auto",
+      },
+    })
+  })
+
+  it("错误视图冲突时阻止跳转，跳转始终传原筛选", async () => {
+    const range = { from: 1_760_000_000_000, to: 1_760_000_100_000 }
+    mocked.getStats.mockResolvedValue(fixture({ range }))
+    const allowed = render(
+      <MemoryRouter initialEntries={[{
+        pathname: "/analytics",
+        state: {
+          analysis: {
+            range, filter: { ...EMPTY, provider: ["prov-a"] }, view: "errors", granularity: "auto",
+          },
+        },
+      }]}>
+        <AnalyticsPage />
+        <LocationProbe />
+      </MemoryRouter>
+    )
+    const user = userEvent.setup()
+    const allowedButton = await screen.findByRole("button", { name: "查看对应日志" })
+    await waitFor(() => expect(allowedButton).toBeEnabled())
+    await user.click(allowedButton)
+    const allowedProbe = screen.getByTestId("location-probe")
+    expect(allowedProbe).toHaveAttribute("data-path", "/logs")
+    const allowedState = JSON.parse(allowedProbe.getAttribute("data-state") ?? "null")
+    expect(allowedState.analysis.filter).toEqual({
+      provider: ["prov-a"], model: [], key: [], name: [], ua: [], status: [],
+    })
+    allowed.unmount()
+
+    mocked.getStats.mockClear()
+    render(
+      <MemoryRouter initialEntries={[{
+        pathname: "/analytics",
+        state: {
+          analysis: {
+            range, filter: { ...EMPTY, provider: ["prov-a"], status: ["success"] },
+            view: "errors", granularity: "auto",
+          },
+        },
+      }]}>
+        <AnalyticsPage />
+        <LocationProbe />
+      </MemoryRouter>
+    )
+    const blockedButton = await screen.findByRole("button", { name: "查看对应日志" })
+    await waitFor(() => expect(blockedButton).toBeDisabled())
+    expect(screen.getByText("当前状态筛选不含错误，无法转到错误日志")).toBeInTheDocument()
+    await user.click(blockedButton)
+    const blockedProbe = screen.getByTestId("location-probe")
+    expect(blockedProbe).toHaveAttribute("data-path", "/analytics")
+    expect(JSON.parse(blockedProbe.getAttribute("data-state") ?? "null").analysis.filter.status)
+      .toEqual(["success"])
+  })
+
+  it("去日志后浏览器后退恢复当时筛选视图，同步 history state 不触发重复取数", async () => {
+    const statsRange = { from: 1_760_123_456_789, to: 1_760_127_000_000 }
+    mocked.getStats.mockResolvedValue(fixture({ range: statsRange }))
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={["/analytics"]}>
+        <Routes>
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/logs" element={<LogsProbe />} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    expect(mocked.getStats).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole("button", { name: "提供商" }))
+    await user.click(await screen.findByRole("checkbox", { name: "prov-a" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(2))
+
+    await user.click(screen.getByRole("radio", { name: "错误" }))
+    expect(await screen.findByText("失败分类")).toBeInTheDocument()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(mocked.getStats).toHaveBeenCalledTimes(2)
+
+    await user.click(await screen.findByRole("button", { name: "查看对应日志" }))
+    const logs = await screen.findByTestId("logs-probe")
+    const logState = JSON.parse(logs.getAttribute("data-state") ?? "null")
+    expect(logState.analysis).toEqual({
+      range: statsRange,
+      filter: { provider: ["prov-a"], model: [], key: [], name: [], ua: [], status: [] },
+      view: "errors",
+      granularity: "auto",
+    })
+
+    await user.click(screen.getByRole("button", { name: "back" }))
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "错误" })).toHaveAttribute("aria-checked", "true")
+    )
+    expect(await screen.findByText("失败分类")).toBeInTheDocument()
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(4))
+    const expectedFrom = String(Math.floor(statsRange.from / 1000))
+    const expectedTo = String(Math.floor(statsRange.to / 1000))
+    await waitFor(() => expect(queries().some((q) =>
+      q.provider === "prov-a" && q.from === expectedFrom && q.to === expectedTo
+    )).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(mocked.getStats).toHaveBeenCalledTimes(4)
   })
 })

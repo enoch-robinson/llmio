@@ -39,5 +39,23 @@
     "no_changelog": "暂无更新说明",
     "snooze": "稍后提醒",
     "view_detail": "查看详情"
+  },
+  "drilldown": {
+    "title": "来自分析下钻",
+    "note": "当前按分析页传入的时间和筛选条件查询；冲突筛选已暂时收起，条件不会写入 URL。",
+    "range": "时间范围",
+    "filters": "筛选条件",
+    "none": "无附加筛选",
+    "backToAnalytics": "返回分析",
+    "exitScope": "退出范围",
+    "errorsOnly": "错误视图：固定仅看失败请求",
+    "filterLabels": {
+      "provider": "提供商",
+      "model": "模型",
+      "name": "请求名",
+      "key": "密钥",
+      "status": "状态",
+      "ua": "User-Agent"
+    }
   }
 }

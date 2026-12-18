@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import HomePage from "@/routes/home"
@@ -178,6 +178,17 @@ function renderPage() {
     <MemoryRouter>
       <HomePage />
     </MemoryRouter>
+  )
+}
+
+function LocationProbe() {
+  const location = useLocation()
+  return (
+    <output
+      data-testid="location-probe"
+      data-path={location.pathname}
+      data-state={JSON.stringify(location.state ?? null)}
+    />
   )
 }
 
@@ -631,6 +642,33 @@ describe("总览页 · 错误样本抽屉", () => {
     await screen.findByText("上游 5xx")
     expect(screen.queryByRole("button", { name: /upstream/ })).not.toBeInTheDocument()
     expect(mocked.getLogById).not.toHaveBeenCalled()
+  })
+
+  it("查看全部错误带已加载精确毫秒窗口、空筛选与错误视图进入分析", async () => {
+    const range = { from: 1_760_001_234_567, to: 1_760_004_765_432 }
+    mocked.getStats.mockResolvedValue(stats({ range, errors: [errorGroup()] }))
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <HomePage />
+        <LocationProbe />
+      </MemoryRouter>
+    )
+
+    const link = await screen.findByRole("link", { name: "查看全部错误" })
+    expect(link).toHaveAttribute("href", "/analytics")
+    await user.click(link)
+
+    const probe = screen.getByTestId("location-probe")
+    expect(probe).toHaveAttribute("data-path", "/analytics")
+    expect(JSON.parse(probe.getAttribute("data-state") ?? "null")).toEqual({
+      analysis: {
+        range,
+        filter: { provider: [], model: [], key: [], name: [], ua: [], status: [] },
+        view: "errors",
+        granularity: "auto",
+      },
+    })
   })
 })
 

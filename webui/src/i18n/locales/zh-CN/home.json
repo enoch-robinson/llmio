@@ -60,7 +60,8 @@
     "count": "{{count}} 次",
     "affected_providers": "受影响供应商",
     "affected_models": "受影响模型",
-    "samples": "样本"
+    "samples": "样本",
+    "view_all": "查看全部错误"
   },
   "breakdown": {
     "title": "分布",
@@ -110,5 +111,7 @@
     "model_counts": "获取模型调用统计失败: {{message}}",
     "project_counts": "获取项目调用统计失败: {{message}}"
   },
+  "view_logs": "查看对应日志",
+  "view_logs_blocked": "当前状态筛选不含错误，无法转到错误日志",
   "retry": "重试"
 }

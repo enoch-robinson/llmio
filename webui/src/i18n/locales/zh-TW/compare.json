@@ -42,5 +42,107 @@
     "contains_prefix": "該請求完整包含公共前綴，沒有分叉。",
     "no_content": "該請求沒有記錄請求內容（需成功且開啟 IO 記錄）。",
     "share": "與其餘請求共享前 {{n}} 項，共 {{total}} 項；以下是從分叉處開始的條目。"
+  },
+  "diagnostic": {
+    "copy": "複製診斷",
+    "copied": "已複製診斷",
+    "copyFailed": "複製失敗",
+    "title": "請求診斷",
+    "compareTitle": "請求對比診斷",
+    "task": "請根據下列脫敏資料分析問題，區分觀測與推斷；資料不足時明確說明限制，不要補全未提供的資訊。",
+    "safety": "嚴格白名單：僅含非識別數值、已知狀態與結構計數；不含名稱、原文、憑據、錯誤文本、URL、trace/session 或原始 ID。",
+    "truncated": "摘要達到上限，已截斷",
+    "limitations": {
+      "metadataOnly": "單條日誌診斷只使用中繼資料，不讀取請求 IO，不推斷公共前綴；前綴分析見請求對比。",
+      "peerUnavailable": "目前頁面沒有相同請求名/模型的可用成功樣本，無法對照延遲與 Token；未發起新的網路請求。",
+      "insufficientIO": "有效 IO 不足 2 條，不推斷公共前綴或分叉。"
+    },
+    "sections": {
+      "sample": "樣本中繼資料",
+      "peer": "成功樣本對照",
+      "prefix": "公共前綴",
+      "requests": "請求列表",
+      "issues": "分析問題"
+    },
+    "labels": {
+      "status": "狀態",
+      "io": "記錄 IO",
+      "retry": "重試次數",
+      "backup": "備用關聯",
+      "bridged": "協議轉換",
+      "size": "回應大小",
+      "promptTokens": "輸入 Token",
+      "cachedTokens": "快取 Token",
+      "completionTokens": "輸出 Token",
+      "totalTokens": "Token 合計",
+      "cacheRate": "快取命中率",
+      "proxy": "代理耗時",
+      "firstChunk": "首包耗時",
+      "chunk": "完成耗時",
+      "tps": "TPS",
+      "requests": "請求數",
+      "validIO": "有效 IO",
+      "missingIO": "缺失 IO",
+      "loadFailed": "載入失敗",
+      "prefixLength": "公共前綴條目數",
+      "prefixComposition": "其中 工具 {{tools}} · 系統提示 {{system}} · 訊息 {{messages}}",
+      "structure": "結構計數",
+      "structureValue": "工具 {{tools}} · 系統提示 {{system}} · 訊息 {{messages}}",
+      "divergence": "分叉位置",
+      "peerSample": "成功樣本",
+      "delta": "差值（樣本 - 成功樣本）"
+    },
+    "values": {
+      "yes": "是",
+      "no": "否",
+      "unknown": "未知",
+      "missing": "缺失",
+      "ms": "{{value}} ms",
+      "bytes": "{{value}} B",
+      "percent": "{{value}}%",
+      "pp": "{{value}} 個百分點",
+      "diverges": "第 {{n}} 項起（{{kind}}）",
+      "contained": "完整包含公共前綴，無分叉",
+      "unavailable": "無有效 IO，無法判斷",
+      "insufficient": "有效 IO 不足，無法判斷"
+    },
+    "kinds": {
+      "tool": "工具",
+      "system": "系統提示",
+      "message": "訊息"
+    },
+    "status": {
+      "success": "成功",
+      "error": "失敗",
+      "running": "運行中",
+      "unknown": "未知"
+    },
+    "prefix": {
+      "none": "有效 IO 至少兩條，但第一個條目就不同，沒有公共前綴。"
+    },
+    "peer": {
+      "available": "目前頁面提供相同請求名/模型的最近成功樣本，僅比較中繼資料，不讀取其 IO。",
+      "deltaLine": "代理 {{proxy}} · 首包 {{firstChunk}} · 完成 {{chunk}} · Token {{tokens}} · 快取命中 {{cacheRate}} · TPS {{tps}} · 重試 {{retry}}"
+    },
+    "issues": {
+      "none": "沒有額外提示",
+      "statusError": "請求狀態為失敗（已省略原始錯誤文本）。",
+      "statusRunning": "請求仍在運行中。",
+      "missingIO": "未記錄請求 IO，無法分析請求體結構。",
+      "retries": "發生 {{value}} 次重試。",
+      "cacheMiss": "輸入 Token 大於 0 但快取命中為 0，快取可能未生效。",
+      "cacheUnknown": "輸入 Token 為 0，快取命中率未知。",
+      "backupUsed": "本次請求由備用關聯提供。",
+      "bridged": "本次請求經過協議轉換。",
+      "peerUnavailable": "沒有相同請求名/模型的可用成功樣本對照；未發起網路請求。",
+      "insufficientIO": "只有 {{valid}} 條有效 IO（共 {{total}} 條請求），不推斷公共前綴或分叉。",
+      "missingIOCount": "共有 {{value}} 條請求缺少有效 IO。",
+      "loadFailedCount": "共有 {{value}} 條請求載入失敗。",
+      "noSharedPrefix": "有效 IO 至少兩條，但第一個條目就不同，沒有公共前綴。",
+      "failedRequests": "共有 {{value}} 條失敗請求。",
+      "totalRetries": "請求合計重試 {{value}} 次。",
+      "cacheMissCount": "共有 {{value}} 條請求輸入 Token 大於 0 但快取命中為 0。",
+      "cacheUnknownCount": "共有 {{value}} 條請求輸入 Token 為 0，快取命中率未知。"
+    }
   }
 }

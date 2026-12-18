@@ -273,6 +273,162 @@ describe("agent snapshot", () => {
     expect(markdown).not.toContain("SECRET_")
   })
 
+  it("hands off anonymous provider contributions in markdown/json within the cap", () => {
+    const names = ["alpha", "bravo", "charlie", "delta", "echo"]
+    const current = fixture({
+      kpi: { ...fixture().kpi, total: 300, success: 250, failed: 50, totalTokens: 3100, cost: 1.6 },
+      byProvider: [
+        group(`SECRET_${names[0]}`, { total: 100, success: 80, error: 20, totalTokens: 1000, cost: 0.5 }),
+        group(`SECRET_${names[1]}`, { total: 80, success: 75, error: 5, totalTokens: 800, cost: 0.4 }),
+        group(`SECRET_${names[2]}`, { total: 60, success: 50, error: 10, totalTokens: 600, cost: 0.3 }),
+        group(`SECRET_${names[3]}`, { total: 40, success: 40, error: 0, totalTokens: 400, cost: 0.2 }),
+        group(`SECRET_${names[4]}`, { total: 20, success: 15, error: 5, totalTokens: 200, cost: 0.1 }),
+      ],
+    })
+    const previous = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, total: 300, success: 270, failed: 30, totalTokens: 3200, cost: 1.55 },
+      byProvider: [
+        group(`SECRET_${names[0]}`, { total: 80, success: 72, error: 8, totalTokens: 900, cost: 0.45 }),
+        group(`SECRET_${names[1]}`, { total: 80, success: 70, error: 10, totalTokens: 800, cost: 0.4 }),
+        group(`SECRET_${names[2]}`, { total: 70, success: 60, error: 10, totalTokens: 700, cost: 0.35 }),
+        group(`SECRET_${names[3]}`, { total: 30, success: 30, error: 0, totalTokens: 300, cost: 0.15 }),
+        group(`SECRET_${names[4]}`, { total: 40, success: 38, error: 2, totalTokens: 400, cost: 0.2 }),
+      ],
+    })
+    const snapshot = buildAgentSnapshot({
+      stats: current, filter, view: "trend",
+      previous: { status: "ready", stats: previous, range: PREV_RANGE },
+    })
+    const json = renderAgentSnapshotJson(snapshot)
+    const markdown = renderAgentSnapshotMarkdown(snapshot, t)
+    expect(json.length).toBeLessThanOrEqual(AGENT_SNAPSHOT_MAX_CHARS)
+    expect(markdown.length).toBeLessThanOrEqual(AGENT_SNAPSHOT_MAX_CHARS)
+    expect(json).not.toContain("SECRET_")
+    expect(markdown).not.toContain("SECRET_")
+    const parsed = JSON.parse(json)
+    expect(parsed.contributions.failed).toMatchObject({ reason: null, totalDelta: 20, otherDelta: 10 })
+    expect(parsed.contributions.failed.increases).toContainEqual({
+      aliasIndex: expect.any(Number), delta: 12, traffic: 2, rate: 10, rateDelta: 10,
+    })
+    expect(parsed.contributions.tokens.totalDelta).toBe(-100)
+    expect(parsed.contributions.tokens.otherDelta).toBe(0)
+    expect(parsed.contributions.cost).toMatchObject({ reason: null, totalDelta: 0.05, otherDelta: 0.1 })
+    expect(markdown).toContain("Previous-period growth contributions")
+    expect(markdown).toContain("Total change")
+    expect(markdown).toContain("Other (residual)")
+    expect(markdown).toContain("Traffic")
+    expect(markdown).toContain("Provider rate change")
+  })
+
+  it("keeps the failure delta but omits split fields when the status filter lacks complete denominators", () => {
+    const statusFilter: AnalyticsFilter = { ...filter, status: ["error"] }
+    const current = fixture({
+      kpi: { ...fixture().kpi, total: 20, success: 0, failed: 20, finished: 20 },
+      byProvider: [group("A", { total: 20, success: 0, error: 20 })],
+    })
+    const previous = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, total: 10, success: 0, failed: 10, finished: 10 },
+      byProvider: [group("A", { total: 10, success: 0, error: 10 })],
+    })
+    const snapshot = buildAgentSnapshot({
+      stats: current, filter: statusFilter, view: "breakdown",
+      previous: { status: "ready", stats: previous, range: PREV_RANGE },
+    })
+    expect(snapshot.contributions?.failedSplitReason).toBe("status_filter")
+    expect(snapshot.contributions?.failed).toMatchObject({ reason: null, totalDelta: 10 })
+    expect(snapshot.contributions?.failed.increases).toEqual([
+      expect.objectContaining({ aliasIndex: 1, delta: 10, traffic: null, rate: null, rateDelta: null }),
+    ])
+    const parsed = JSON.parse(renderAgentSnapshotJson(snapshot))
+    expect(parsed.contributions.failedSplitReason).toBe("status_filter")
+    const markdown = renderAgentSnapshotMarkdown(snapshot, t)
+    expect(markdown).toContain("Status filter does not include both success and error")
+  })
+
+  it("excludes gateway '-' and blank provider rows from aliases and keeps their delta in other", () => {
+    const current = fixture({
+      kpi: { ...fixture().kpi, total: 130, success: 110, failed: 20, totalTokens: 1300, cost: 1.3 },
+      byProvider: [
+        group("A", { total: 100, success: 90, error: 10, totalTokens: 1000, cost: 1 }),
+        group("-", { total: 20, success: 12, error: 8, totalTokens: 200, cost: 0.2 }),
+        group("  ", { total: 10, success: 8, error: 2, totalTokens: 100, cost: 0.1 }),
+      ],
+    })
+    const previous = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, total: 120, success: 113, failed: 7, totalTokens: 1200, cost: 1.2 },
+      byProvider: [
+        group("A", { total: 100, success: 95, error: 5, totalTokens: 1000, cost: 1 }),
+        group("", { total: 10, success: 9, error: 1, totalTokens: 100, cost: 0.1 }),
+        group(" - ", { total: 10, success: 9, error: 1, totalTokens: 100, cost: 0.1 }),
+      ],
+    })
+    const snapshot = buildAgentSnapshot({
+      stats: current, filter, view: "trend",
+      previous: { status: "ready", stats: previous, range: PREV_RANGE },
+    })
+    expect(snapshot.providerGroups).toHaveLength(1)
+    expect(snapshot.providerGroups[0]).toMatchObject({ aliasIndex: 1, failed: 10 })
+    expect(snapshot.providerCount).toBe(1)
+    expect(snapshot.providerGroupsOmitted).toBe(0)
+    expect(snapshot.previous.providerGroups).toHaveLength(1)
+    expect(snapshot.contributions?.failed).toMatchObject({ totalDelta: 13, otherDelta: 8 })
+    expect(snapshot.contributions?.failed.increases).toEqual([
+      expect.objectContaining({ aliasIndex: 1, delta: 5 }),
+    ])
+    expect(snapshot.contributions?.tokens).toMatchObject({ totalDelta: 100, otherDelta: 100 })
+    expect(snapshot.contributions?.cost).toMatchObject({ totalDelta: 0.1, otherDelta: 0.1 })
+    const json = renderAgentSnapshotJson(snapshot)
+    const markdown = renderAgentSnapshotMarkdown(snapshot, t)
+    expect(json).not.toContain('"aliasIndex":2')
+    expect(markdown).not.toContain("Provider 2")
+  })
+
+  it("keeps five named previous providers through periodStats when a gateway row leads", () => {
+    const names = ["A", "B", "C", "D", "E"]
+    const previousRaw = fixture({
+      range: PREV_RANGE,
+      kpi: { ...fixture().kpi, totalTokens: 9000 },
+      byProvider: [group("-"), ...names.map((name) => group(name))],
+    })
+    const prior = periodStats(previousRaw)
+    expect(prior.byProvider.map((item) => item.name)).toEqual(names)
+    expect(prior.providerCount).toBe(5)
+
+    const current = fixture({
+      kpi: { ...fixture().kpi, totalTokens: 10000 },
+      byProvider: [group("-"), ...names.map((name) => group(name, name === "E" ? { totalTokens: 2500 } : {}))],
+    })
+    const snapshot = buildAgentSnapshot({
+      stats: current, filter, view: "trend",
+      previous: { status: "ready", stats: prior },
+    })
+    expect(snapshot.previous.providerGroups.map((item) => item.aliasIndex)).toEqual([1, 2, 3, 4, 5])
+    expect(snapshot.previous.providerCount).toBe(5)
+    expect(snapshot.previous.providerGroupsOmitted).toBe(0)
+    expect(snapshot.contributions?.unmatchedProviders).toBe(0)
+    expect(snapshot.contributions?.tokens).toMatchObject({ totalDelta: 1000, otherDelta: 0 })
+    expect(snapshot.contributions?.tokens.increases).toEqual([{ aliasIndex: 5, delta: 1000 }])
+  })
+
+  it("does not let a gateway row consume one of the five anonymous provider aliases", () => {
+    const snapshot = buildAgentSnapshot({
+      stats: fixture({
+        byProvider: [
+          group("-", { total: 50, success: 40, error: 10 }),
+          group("P1"), group("P2"), group("P3"), group("P4"), group("P5"), group("P6"),
+        ],
+      }),
+      filter, view: "trend",
+    })
+    expect(snapshot.providerGroups.map((item) => item.aliasIndex)).toEqual([1, 2, 3, 4, 5])
+    expect(snapshot.providerGroups).toHaveLength(AGENT_SNAPSHOT_MAX_PROVIDERS)
+    expect(snapshot.providerGroupsOmitted).toBe(1)
+    expect(snapshot.providerCount).toBe(6)
+  })
+
   it("reports unknown instead of a fake zero when denominators are missing", () => {
     const snapshot = buildAgentSnapshot({
       stats: fixture({

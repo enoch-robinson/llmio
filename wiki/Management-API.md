@@ -279,10 +279,14 @@ curl -X POST http://localhost:7070/api/auth-keys \
 | `status` | 状态，逗号分隔多值。 |
 | `style` | 客户端协议，逗号分隔多值。 |
 | `auth_key_id` | AuthKey ID，逗号分隔多值。 |
+| `ua` | User-Agent，逗号分隔多值，精确匹配。 |
+| `from` / `to` | 可分别指定，格式同 `/api/metrics/stats`，按 `created_at` 左闭右开筛选；不传则不限制时间。 |
 | `trace_id` | 精确匹配。 |
 | `session_id` | 精确匹配。 |
 | `id` | 精确匹配。 |
 | `page` / `page_size` | 分页。 |
+
+任一时间边界存在时只返回已落库日志，与分析页口径一致。不带时间范围时，第一页还会纳入符合筛选的内存在途请求。
 
 手动清理：
 

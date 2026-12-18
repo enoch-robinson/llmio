@@ -183,5 +183,29 @@
       "pct": "變化率",
       "providers": "上一週期匿名供應商分組"
     }
+  },
+  "snapshotHistory": {
+    "title": "歷史快照",
+    "description": "僅匯出本期聚合快照（時間、篩選計數、截斷與聚合值），不含分組、識別或原文；可下載或唯讀載入本機檔案對比，不儲存也不上傳。",
+    "download": "下載安全 JSON",
+    "load": "載入歷史檔案",
+    "fileLabel": "選擇歷史快照檔案",
+    "remove": "移除",
+    "notRestored": "僅對比已儲存的聚合值；不會還原原篩選值或時間視窗，目前條件可能不同。",
+    "windowDiff": "視窗長度不同或未知，不計算總量差。",
+    "truncatedBlock": "掃描截斷，不計算總量差。",
+    "filterCounts": "篩選計數：本期 {{current}} / 歷史 {{history}}",
+    "current": "本期",
+    "history": "歷史",
+    "delta": "變化",
+    "notComputed": "不計算",
+    "currencyDiff": "幣種不同，不比較成本",
+    "errors": {
+      "tooLarge": "檔案過大",
+      "invalidJson": "不是有效的 JSON",
+      "unsupportedVersion": "不支援的歷史快照版本",
+      "invalidSchema": "檔案內容不符合歷史快照格式",
+      "readFailed": "讀取檔案失敗"
+    }
   }
 }

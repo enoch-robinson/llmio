@@ -42,5 +42,107 @@
     "contains_prefix": "This request fully contains the shared prefix; it does not diverge.",
     "no_content": "No body recorded for this request (requires success and IO logging enabled).",
     "share": "Shares the first {{n}} of {{total}} entries; entries from the divergence point follow."
+  },
+  "diagnostic": {
+    "copy": "Copy diagnosis",
+    "copied": "Diagnosis copied",
+    "copyFailed": "Copy failed",
+    "title": "Request diagnosis",
+    "compareTitle": "Request comparison diagnosis",
+    "task": "Analyze the issue from the sanitized data below, separating observation from inference; state limitations explicitly when data is missing instead of filling gaps.",
+    "safety": "Strict allowlist: non-identifying numbers, known statuses and structural counts only; no names, raw content, credentials, error text, URLs, trace/session, or raw IDs.",
+    "truncated": "Summary reached the limit and was truncated",
+    "limitations": {
+      "metadataOnly": "Single-log diagnosis uses metadata only; it does not read request IO or infer a shared prefix. See request comparison for prefix analysis.",
+      "peerUnavailable": "No comparable successful sample with the same request name/model is available on the current page; latency and tokens cannot be compared. No new network request was made.",
+      "insufficientIO": "Fewer than 2 requests have valid IO; shared prefix and divergence are not inferred."
+    },
+    "sections": {
+      "sample": "Sample metadata",
+      "peer": "Successful sample reference",
+      "prefix": "Shared prefix",
+      "requests": "Requests",
+      "issues": "Analysis issues"
+    },
+    "labels": {
+      "status": "Status",
+      "io": "IO recorded",
+      "retry": "Retries",
+      "backup": "Backup association",
+      "bridged": "Protocol conversion",
+      "size": "Response size",
+      "promptTokens": "Prompt tokens",
+      "cachedTokens": "Cached tokens",
+      "completionTokens": "Completion tokens",
+      "totalTokens": "Total tokens",
+      "cacheRate": "Cache hit rate",
+      "proxy": "Proxy time",
+      "firstChunk": "First chunk time",
+      "chunk": "Completion time",
+      "tps": "TPS",
+      "requests": "Requests",
+      "validIO": "Valid IO",
+      "missingIO": "Missing IO",
+      "loadFailed": "Load failed",
+      "prefixLength": "Shared prefix entries",
+      "prefixComposition": "of which tools {{tools}} · system {{system}} · messages {{messages}}",
+      "structure": "Structure counts",
+      "structureValue": "tools {{tools}} · system {{system}} · messages {{messages}}",
+      "divergence": "Divergence",
+      "peerSample": "Successful sample",
+      "delta": "Delta (sample - successful sample)"
+    },
+    "values": {
+      "yes": "Yes",
+      "no": "No",
+      "unknown": "Unknown",
+      "missing": "Missing",
+      "ms": "{{value}} ms",
+      "bytes": "{{value}} B",
+      "percent": "{{value}}%",
+      "pp": "{{value}} pp",
+      "diverges": "from entry {{n}} ({{kind}})",
+      "contained": "Fully contains the shared prefix; no divergence",
+      "unavailable": "No valid IO; cannot determine",
+      "insufficient": "Not enough valid IO; cannot determine"
+    },
+    "kinds": {
+      "tool": "tool",
+      "system": "system",
+      "message": "message"
+    },
+    "status": {
+      "success": "Success",
+      "error": "Failed",
+      "running": "Running",
+      "unknown": "Unknown"
+    },
+    "prefix": {
+      "none": "At least two requests have valid IO, but the very first entry differs, so there is no shared prefix."
+    },
+    "peer": {
+      "available": "A recent successful sample with the same request name/model is provided on the current page; only metadata is compared and its IO is not read.",
+      "deltaLine": "proxy {{proxy}} · first chunk {{firstChunk}} · completion {{chunk}} · tokens {{tokens}} · cache hit {{cacheRate}} · TPS {{tps}} · retries {{retry}}"
+    },
+    "issues": {
+      "none": "No extra notes",
+      "statusError": "Request status is failed (raw error text omitted).",
+      "statusRunning": "Request is still running.",
+      "missingIO": "Request IO was not recorded, so body structure cannot be analyzed.",
+      "retries": "Retried {{value}} time(s).",
+      "cacheMiss": "Prompt tokens are greater than 0 but cached tokens are 0; caching may not be effective.",
+      "cacheUnknown": "Prompt tokens are 0, so cache hit rate is unknown.",
+      "backupUsed": "This request was served by a backup association.",
+      "bridged": "This request went through protocol conversion.",
+      "peerUnavailable": "No comparable successful sample with the same request name/model is available; no network request was made.",
+      "insufficientIO": "Only {{valid}} of {{total}} requests have valid IO; shared prefix and divergence are not inferred.",
+      "missingIOCount": "{{value}} request(s) lack valid IO.",
+      "loadFailedCount": "{{value}} request(s) failed to load.",
+      "noSharedPrefix": "At least two requests have valid IO, but the very first entry differs, so there is no shared prefix.",
+      "failedRequests": "{{value}} request(s) failed.",
+      "totalRetries": "{{value}} retry attempt(s) in total.",
+      "cacheMissCount": "{{value}} request(s) have prompt tokens greater than 0 with 0 cached tokens.",
+      "cacheUnknownCount": "{{value}} request(s) have 0 prompt tokens, so cache hit rate is unknown."
+    }
   }
 }

@@ -154,6 +154,7 @@ export function FilterRow({
               不参与压缩——写死宽度会切掉右端的日历图标，而压缩它同样会切掉 */}
           <Input
             type="datetime-local"
+            step={1}
             value={customFrom}
             onChange={(e) => onCustomFrom(e.target.value)}
             aria-label={t("analytics:range.custom_from")}
@@ -165,6 +166,7 @@ export function FilterRow({
           </span>
           <Input
             type="datetime-local"
+            step={1}
             value={customTo}
             onChange={(e) => onCustomTo(e.target.value)}
             aria-label={t("analytics:range.custom_to")}

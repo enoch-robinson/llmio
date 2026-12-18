@@ -231,5 +231,32 @@
   "role": {
     "primary": "主关联",
     "backup": "备用关联"
+  },
+  "sessionInsights": {
+    "open": "会话洞察",
+    "title": "会话洞察",
+    "description": "只按当前页日志分组：需非空 SessionID 且 AuthKeyID 为明确数值（含 0）；同一 SessionID 的不同 AuthKeyID 分开。这里只是当前页样本，不等于完整任务，不读取 IO，也不发起网络请求。",
+    "empty": "当前页没有同时具备非空 SessionID 与明确 AuthKeyID 的日志，无法分组。",
+    "sampleNote": "以下是当前页样本，不等于完整任务或完整会话。",
+    "latestLog": "最新日志 #{{id}}",
+    "range": "时间范围",
+    "attempts": "尝试数",
+    "requests": "去重请求数",
+    "failedAttempts": "失败尝试",
+    "retries": "重试",
+    "successTokens": "成功 Token（输入/输出/缓存）",
+    "tokensValue": "{{input}} / {{output}} / {{cached}}",
+    "cost": "成功成本",
+    "costUnavailableMixed": "混币，不输出合计",
+    "costUnavailableUnknown": "未知币种，不输出合计",
+    "contextGrowth": "上下文增长线索",
+    "contextGrowthValue": "首末输入 {{first}} → {{last}}（{{delta}}）",
+    "contextInsufficient": "样本不足",
+    "copy": "复制摘要",
+    "copied": "已复制会话摘要",
+    "copyFailed": "复制失败",
+    "unknown": "未知",
+    "summaryTitle": "会话摘要 · {{alias}}",
+    "summaryNote": "当前页样本，不等于完整任务；仅基于当前页已加载日志元数据，未读取 IO，未发起网络请求。"
   }
 }

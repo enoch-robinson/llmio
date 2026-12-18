@@ -162,5 +162,30 @@
       "totalTokens": "Token"
     },
     "note_model": "模型指發給上游的模型 id（同名可能來自不同供應商），同一個請求名也可以被路由到幾家上游——要看一個請求名走了哪幾家、誰快誰慢，切到「請求名 × 供應商」。點欄頭排序，再點一次換方向；沒有成功樣本的模型（TPS 或首包為 0）一律排在最後，不會被當成最快。"
+  },
+  "contributions": {
+    "title": "上一期增長貢獻",
+    "note": "僅匹配兩期已載入的前 5 組匿名別名；top5 缺席不視為零，未匹配組（{{unmatched}}）與省略組（{{omitted}}）及差額保留在「其他」。正負分開列出；失敗次數拆分為流量變化與失敗率變化影響（負值表示改善）；相關不代表根因。",
+    "metrics": {
+      "failed": "失敗次數",
+      "tokens": "Token",
+      "cost": "同幣成本"
+    },
+    "totalDelta": "總變化",
+    "increase": "增加",
+    "decrease": "減少",
+    "other": "其他（差額）",
+    "noChange": "無增減",
+    "traffic": "流量",
+    "rateEffect": "失敗率變化影響",
+    "rateDelta": "失敗率",
+    "missingDenominator": "狀態篩選未同時包含成功與失敗，分母缺失：僅保留失敗次數差額，不做流量與失敗率變化影響拆解。",
+    "reasons": {
+      "not_ready": "尚未載入上一週期，無法歸因。",
+      "truncated": "掃描截斷，不做貢獻歸因。",
+      "mixed_currency": "存在多種幣別，不做成本歸因。",
+      "currency_mismatch": "兩期幣別不同，不做成本歸因。",
+      "cost_unavailable": "缺少可比成本，不做成本歸因。"
+    }
   }
 }

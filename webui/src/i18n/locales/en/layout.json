@@ -39,5 +39,23 @@
     "no_changelog": "No release notes available",
     "snooze": "Remind Me Later",
     "view_detail": "View Details"
+  },
+  "drilldown": {
+    "title": "From analytics drilldown",
+    "note": "Querying with the time range and filters passed from analytics; conflicting filters are collapsed and not written to the URL.",
+    "range": "Time range",
+    "filters": "Filters",
+    "none": "No additional filters",
+    "backToAnalytics": "Back to analytics",
+    "exitScope": "Exit scope",
+    "errorsOnly": "Errors view: failed requests only",
+    "filterLabels": {
+      "provider": "Provider",
+      "model": "Model",
+      "name": "Request name",
+      "key": "API key",
+      "status": "Status",
+      "ua": "User-Agent"
+    }
   }
 }

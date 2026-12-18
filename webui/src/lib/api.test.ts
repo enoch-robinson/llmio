@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { checkLatestRelease, getVersion } from "@/lib/api"
+import { checkLatestRelease, getLogs, getVersion } from "@/lib/api"
 
 /**
  * api 客户端核心行为测试。
@@ -116,6 +116,40 @@ describe("apiRequest · 响应处理", () => {
     fetchMock.mockResolvedValue(jsonResponse({ code: 401, message: "expired" }, 401))
 
     await expect(getVersion()).rejects.toThrow("Unauthorized")
+  })
+})
+
+describe("getLogs · 查询串序列化", () => {
+  it("from/to/ua 原样传入查询串", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ code: 200, data: { data: [], total: 0, page: 1, page_size: 20, pages: 0 } })
+    )
+
+    await getLogs(1, 20, {
+      from: "2026-01-01T00:00:00Z",
+      to: "2026-01-02 03:04:05",
+      ua: "ua-1,ua-2",
+    })
+
+    const url = new URL(fetchMock.mock.calls[0][0], "http://localhost")
+    expect(url.pathname).toBe("/api/logs")
+    expect(url.searchParams.get("from")).toBe("2026-01-01T00:00:00Z")
+    expect(url.searchParams.get("to")).toBe("2026-01-02 03:04:05")
+    expect(url.searchParams.get("ua")).toBe("ua-1,ua-2")
+  })
+
+  it("未传 from/to/ua 时不附加这些参数", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ code: 200, data: { data: [], total: 0, page: 1, page_size: 20, pages: 0 } })
+    )
+
+    await getLogs(1, 20, { name: "alpha" })
+
+    const url = new URL(fetchMock.mock.calls[0][0], "http://localhost")
+    expect(url.searchParams.has("from")).toBe(false)
+    expect(url.searchParams.has("to")).toBe(false)
+    expect(url.searchParams.has("ua")).toBe(false)
+    expect(url.searchParams.get("name")).toBe("alpha")
   })
 })
 

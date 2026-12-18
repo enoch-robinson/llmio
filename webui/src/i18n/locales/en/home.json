@@ -60,7 +60,8 @@
     "count": "{{count}}x",
     "affected_providers": "Providers affected",
     "affected_models": "Models affected",
-    "samples": "Samples"
+    "samples": "Samples",
+    "view_all": "View all errors"
   },
   "breakdown": {
     "title": "Breakdown",
@@ -110,5 +111,7 @@
     "model_counts": "Failed to load model counts: {{message}}",
     "project_counts": "Failed to load project counts: {{message}}"
   },
+  "view_logs": "View matching logs",
+  "view_logs_blocked": "Current status filter excludes errors; cannot open matching error logs",
   "retry": "Retry"
 }

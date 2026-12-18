@@ -1,6 +1,7 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
+import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
 
 import { CostTrendChart, FirstChunkHistogram, RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
@@ -13,7 +14,7 @@ import { EmptyState, ErrorState } from "@/components/state-views"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
 import { getStats, type StatsResult } from "@/lib/api"
-import { statsRowNames } from "@/lib/analytics"
+import { EMPTY_FILTER, statsRowNames } from "@/lib/analytics"
 import {
   compactNumber,
   formatClockSeconds,
@@ -534,6 +535,22 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
           </li>
         ))}
       </ul>
+
+      <Link
+        to="/analytics"
+        state={{
+          analysis: {
+            range: { from: stats.range.from, to: stats.range.to },
+            filter: EMPTY_FILTER,
+            view: "errors",
+            granularity: "auto",
+          },
+        }}
+        className="mt-3 inline-flex items-center gap-1 text-xs text-primary underline-offset-2 hover:underline"
+      >
+        {t("home:errors.view_all")}
+        <ArrowUpRight className="size-3" aria-hidden="true" />
+      </Link>
 
       <LogDetailSheet logId={sampleId} onClose={() => setSampleId(null)} />
     </>

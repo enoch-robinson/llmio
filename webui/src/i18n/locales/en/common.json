@@ -183,5 +183,29 @@
       "pct": "Change %",
       "providers": "Previous period anonymous provider groups"
     }
+  },
+  "snapshotHistory": {
+    "title": "Snapshot history",
+    "description": "Exports only this period's aggregate snapshot (time, filter counts, truncation and aggregates), with no groups, identifiers or raw text. Download it or load a local file read-only to compare; nothing is stored or uploaded.",
+    "download": "Download safe JSON",
+    "load": "Load history file",
+    "fileLabel": "Select history snapshot file",
+    "remove": "Remove",
+    "notRestored": "Only saved aggregates are compared; original filters or the time window are not restored, and current conditions may differ.",
+    "windowDiff": "Window lengths differ or are unknown; total deltas are not computed.",
+    "truncatedBlock": "Scan was truncated; total deltas are not computed.",
+    "filterCounts": "Filter counts: current {{current}} / history {{history}}",
+    "current": "Current",
+    "history": "History",
+    "delta": "Delta",
+    "notComputed": "Not computed",
+    "currencyDiff": "Different currencies: cost not compared",
+    "errors": {
+      "tooLarge": "File is too large",
+      "invalidJson": "Not valid JSON",
+      "unsupportedVersion": "Unsupported history snapshot version",
+      "invalidSchema": "File does not match the history snapshot schema",
+      "readFailed": "Failed to read file"
+    }
   }
 }

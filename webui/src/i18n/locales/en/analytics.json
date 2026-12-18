@@ -162,5 +162,30 @@
       "totalTokens": "Tokens"
     },
     "note_model": "Model is the upstream model id actually sent to the provider — the same name can come from different providers, and one request name can be routed to several of them. Switch to “Request name × provider” to see which providers a request name went to and how they compare. Click a column header to sort; click again to flip the direction. Models with no successful sample (TPS or first chunk of 0) always sort last — they are never treated as the fastest."
+  },
+  "contributions": {
+    "title": "Previous-period growth contributions",
+    "note": "Matches only the first 5 loaded anonymous groups from each period; absence from top 5 is not treated as zero, so unmatched groups ({{unmatched}}), omitted groups ({{omitted}}) and any residual stay under Other. Increases and decreases are listed separately; failures are split into traffic change and single-provider failure-rate change; correlation is not root cause.",
+    "metrics": {
+      "failed": "Failures",
+      "tokens": "Tokens",
+      "cost": "Same-currency cost"
+    },
+    "totalDelta": "Total change",
+    "increase": "Increase",
+    "decrease": "Decrease",
+    "other": "Other (residual)",
+    "noChange": "No change",
+    "traffic": "Traffic",
+    "rateEffect": "Provider rate change",
+    "rateDelta": "Failure rate",
+    "missingDenominator": "Status filter does not include both success and error; denominators are incomplete, so only the failure-count delta is kept and traffic/failure-rate splits are omitted.",
+    "reasons": {
+      "not_ready": "Previous period is not loaded; attribution unavailable.",
+      "truncated": "Stats are truncated; no contribution attribution.",
+      "mixed_currency": "Multiple currencies detected; no cost attribution.",
+      "currency_mismatch": "Currencies differ between periods; no cost attribution.",
+      "cost_unavailable": "Comparable cost is unavailable; no cost attribution."
+    }
   }
 }

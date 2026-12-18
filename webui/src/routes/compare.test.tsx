@@ -1,18 +1,34 @@
-import { render, screen } from "@testing-library/react"
+import { render, screen, waitFor } from "@testing-library/react"
+import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import ComparePage from "@/routes/compare"
 import { getChatIO, getLogById, type ChatIO, type ChatLog } from "@/lib/api"
+import { buildCompareDiagnostic, renderCompareDiagnosticMarkdown } from "@/lib/log-diagnostic"
+import { copyToClipboard } from "@/lib/utils"
 
 vi.mock("@/lib/api", () => ({
   getLogById: vi.fn(),
   getChatIO: vi.fn(),
 }))
+vi.mock("@/lib/log-diagnostic", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/log-diagnostic")>()
+  return {
+    ...actual,
+    buildCompareDiagnostic: vi.fn(actual.buildCompareDiagnostic),
+    renderCompareDiagnosticMarkdown: vi.fn(actual.renderCompareDiagnosticMarkdown),
+  }
+})
+vi.mock("@/lib/utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/utils")>()
+  return { ...actual, copyToClipboard: vi.fn() }
+})
 
 const mocked = {
   getLogById: vi.mocked(getLogById),
   getChatIO: vi.mocked(getChatIO),
+  copyToClipboard: vi.mocked(copyToClipboard),
 }
 
 /**
@@ -78,6 +94,7 @@ beforeEach(async () => {
   vi.clearAllMocks()
   mocked.getLogById.mockResolvedValue(log())
   mocked.getChatIO.mockResolvedValue(io())
+  mocked.copyToClipboard.mockReset().mockResolvedValue(undefined)
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
@@ -164,5 +181,82 @@ describe("对比页 · 逐条失败", () => {
     expect(await screen.findByText(/网关超时/)).toBeInTheDocument()
     // 没失败的那条：仍然画出来了（分叉表与条目清单里各出现一次）
     expect(screen.getAllByText("#2").length).toBeGreaterThan(0)
+  })
+})
+
+describe("对比页 · 复制诊断", () => {
+  it("一键复制脱敏 Markdown 诊断包，且不触发新的网络请求", async () => {
+    const user = userEvent.setup()
+    mocked.getLogById
+      .mockResolvedValueOnce(
+        log({
+          ID: 424242,
+          Name: "SECRET_NAME",
+          ProviderName: "SECRET_PROVIDER",
+          TraceID: "SECRET_TRACE",
+          SessionID: "SECRET_SESSION",
+          UserAgent: "SECRET_UA",
+          key_name: "SECRET_KEY",
+          Error: "",
+        })
+      )
+      .mockResolvedValueOnce(
+        log({
+          ID: 555555,
+          Name: "SECRET_NAME",
+          ProviderName: "SECRET_PROVIDER",
+          TraceID: "SECRET_TRACE",
+          SessionID: "SECRET_SESSION",
+          UserAgent: "SECRET_UA",
+          key_name: "SECRET_KEY",
+          Error: "",
+        })
+      )
+    renderPage("424242,555555")
+    await screen.findByText("缓存公共前缀")
+
+    const logCalls = mocked.getLogById.mock.calls.length
+    const ioCalls = mocked.getChatIO.mock.calls.length
+    expect(buildCompareDiagnostic).not.toHaveBeenCalled()
+    expect(renderCompareDiagnosticMarkdown).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+
+    expect(markdown).toContain("# 请求对比诊断")
+    expect(markdown).toContain("公共前缀条目数")
+    expect(markdown).toContain("request_1")
+    expect(markdown).not.toContain("SECRET_NAME")
+    expect(markdown).not.toContain("SECRET_PROVIDER")
+    expect(markdown).not.toContain("SECRET_TRACE")
+    expect(markdown).not.toContain("SECRET_SESSION")
+    expect(markdown).not.toContain("SECRET_UA")
+    expect(markdown).not.toContain("SECRET_KEY")
+    expect(markdown).not.toContain("424242")
+    expect(markdown).not.toContain("555555")
+    expect(markdown).not.toContain("diagnostic.")
+    expect(mocked.getLogById).toHaveBeenCalledTimes(logCalls)
+    expect(mocked.getChatIO).toHaveBeenCalledTimes(ioCalls)
+    expect(buildCompareDiagnostic).toHaveBeenCalledTimes(1)
+    expect(renderCompareDiagnosticMarkdown).toHaveBeenCalledTimes(1)
+  })
+
+  it("只有一条有效 IO 时，复制的诊断不推断公共前缀或分叉", async () => {
+    const user = userEvent.setup()
+    mocked.getChatIO
+      .mockResolvedValueOnce(io())
+      .mockResolvedValueOnce(io({ Input: "" }))
+    renderPage("1,2")
+    await screen.findByText(/不足两条/)
+
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+
+    expect(markdown).toContain("有效 IO 不足 2 条")
+    expect(markdown).toContain("共有 1 条请求缺少有效 IO")
+    expect(markdown).not.toContain("公共前缀条目数")
+    expect(markdown).not.toContain("分叉位置: 第")
+    expect(markdown).not.toContain("diagnostic.")
   })
 })

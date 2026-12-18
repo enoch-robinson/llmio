@@ -39,5 +39,23 @@
     "no_changelog": "暫無更新說明",
     "snooze": "稍後提醒",
     "view_detail": "查看詳情"
+  },
+  "drilldown": {
+    "title": "來自分析下鑽",
+    "note": "目前按分析頁傳入的時間與篩選條件查詢；衝突篩選已暫時收起，條件不會寫入 URL。",
+    "range": "時間範圍",
+    "filters": "篩選條件",
+    "none": "無附加篩選",
+    "backToAnalytics": "返回分析",
+    "exitScope": "退出範圍",
+    "errorsOnly": "錯誤檢視：固定僅看失敗請求",
+    "filterLabels": {
+      "provider": "供應商",
+      "model": "模型",
+      "name": "請求名稱",
+      "key": "金鑰",
+      "status": "狀態",
+      "ua": "User-Agent"
+    }
   }
 }

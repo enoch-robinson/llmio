@@ -60,7 +60,8 @@
     "count": "{{count}} 次",
     "affected_providers": "受影響供應商",
     "affected_models": "受影響模型",
-    "samples": "樣本"
+    "samples": "樣本",
+    "view_all": "查看全部錯誤"
   },
   "breakdown": {
     "title": "分佈",
@@ -110,5 +111,7 @@
     "model_counts": "取得模型呼叫統計失敗: {{message}}",
     "project_counts": "取得專案呼叫統計失敗: {{message}}"
   },
+  "view_logs": "查看對應日誌",
+  "view_logs_blocked": "目前狀態篩選不含錯誤，無法轉到錯誤日誌",
   "retry": "重試"
 }

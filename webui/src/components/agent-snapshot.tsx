@@ -6,6 +6,8 @@ import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { SnapshotHistory } from "@/components/snapshot-history"
 import { getStats, type StatsResult } from "@/lib/api"
 import {
   buildAgentSnapshot,
@@ -54,6 +56,7 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
   const [previous, setPrevious] = useState<AgentSnapshotPreviousInput>(NOT_REQUESTED)
   const [open, setOpen] = useState(false)
   const [preview, setPreview] = useState(false)
+  const [contributionsOpen, setContributionsOpen] = useState(false)
 
   useEffect(() => {
     if (lastKeyRef.current === comparisonKey) return
@@ -160,6 +163,32 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
   const previousReady = prev.status === "ready" && prevKey !== null
   const isRetry = prev.status === "failed" || prev.status === "canceled"
 
+  const contributionSigned = (value: number | null, digits: number, suffix = "") =>
+    value === null ? unknown : `${value > 0 ? "+" : ""}${value.toFixed(digits)}${suffix}`
+  const contributions = data.contributions
+  const contributionDelta = (kind: "failed" | "tokens" | "cost", value: number | null) => {
+    if (value === null) return unknown
+    const digits = kind === "cost" ? 4 : 0
+    const text = contributionSigned(value, digits)
+    return kind === "cost" && contributions?.currency ? `${text} ${contributions.currency}` : text
+  }
+  const contributionItem = (
+    kind: "failed" | "tokens" | "cost",
+    item: { aliasIndex: number; delta: number; traffic?: number | null; rate?: number | null; rateDelta?: number | null }
+  ) => {
+    const showBreakdown = kind === "failed" && (item.traffic != null || item.rate != null)
+    return (
+      <span key={`${kind}_${item.aliasIndex}`} className="rounded border px-1 tabular-nums">
+        {translate("agentSnapshot.providerAnonymous", { index: item.aliasIndex })}{" "}
+        {contributionDelta(kind, item.delta)}
+        {showBreakdown && ` (${[
+          `${translate("analytics:contributions.traffic")} ${contributionSigned(item.traffic ?? null, 2)}`,
+          `${translate("analytics:contributions.rateEffect")} ${contributionSigned(item.rate ?? null, 2)}`,
+          `${translate("analytics:contributions.rateDelta")} ${contributionSigned(item.rateDelta ?? null, 1, "pp")}`,
+        ].join(" · ")})`}
+      </span>
+    )
+  }
   const providerList = (
     groups: AgentSnapshotProviderGroup[],
     omitted: number,
@@ -369,6 +398,92 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
             {previousReady && providerList(
               prev.providerGroups, prev.providerGroupsOmitted, prev.providerCount, t("agentSnapshot.previous.providers")
             )}
+
+            {previousReady && contributions && (
+              <Collapsible
+                open={contributionsOpen}
+                onOpenChange={setContributionsOpen}
+                className="min-w-0 rounded-md border"
+              >
+                <CollapsibleTrigger className="flex w-full items-center px-2 py-1 text-start text-[11px] font-medium text-muted-foreground hover:bg-accent">
+                  {translate("analytics:contributions.title")}
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <div className="grid min-w-0 gap-1.5 border-t px-2 py-1.5 text-[11px]">
+                  {(["failed", "tokens", "cost"] as const).map((kind) => {
+                    const metric = kind === "failed" ? contributions.failed
+                      : kind === "tokens" ? contributions.tokens : contributions.cost
+                    const label = translate(`analytics:contributions.metrics.${kind}`)
+                    if (metric.reason !== null) {
+                      return (
+                        <p key={kind} className="min-w-0 break-words text-muted-foreground">
+                          {label}: {translate(`analytics:contributions.reasons.${metric.reason}`)}
+                        </p>
+                      )
+                    }
+                    const hasOther = metric.otherDelta !== null && metric.otherDelta !== 0
+                    return (
+                      <section key={kind} className="grid min-w-0 gap-0.5">
+                        <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                          <span className="font-medium">{label}</span>
+                          <span className="text-muted-foreground">
+                            {translate("analytics:contributions.totalDelta")}
+                          </span>
+                          <span className="tabular-nums">
+                            {contributionDelta(kind, metric.totalDelta)}
+                          </span>
+                        </div>
+                        {metric.increases.length > 0 && (
+                          <div className="flex min-w-0 flex-wrap items-center gap-1">
+                            <span className="text-muted-foreground">
+                              {translate("analytics:contributions.increase")}
+                            </span>
+                            {metric.increases.map((item) => contributionItem(kind, item))}
+                          </div>
+                        )}
+                        {metric.decreases.length > 0 && (
+                          <div className="flex min-w-0 flex-wrap items-center gap-1">
+                            <span className="text-muted-foreground">
+                              {translate("analytics:contributions.decrease")}
+                            </span>
+                            {metric.decreases.map((item) => contributionItem(kind, item))}
+                          </div>
+                        )}
+                        {hasOther && (
+                          <div className="flex min-w-0 flex-wrap items-center gap-1">
+                            <span className="text-muted-foreground">
+                              {translate("analytics:contributions.other")}
+                            </span>
+                            <span className="rounded border px-1 tabular-nums">
+                              {contributionDelta(kind, metric.otherDelta)}
+                            </span>
+                          </div>
+                        )}
+                        {metric.increases.length === 0 && metric.decreases.length === 0 && !hasOther && (
+                          <p className="text-muted-foreground">
+                            {translate("analytics:contributions.noChange")}
+                          </p>
+                        )}
+                        {kind === "failed" && contributions.failedSplitReason !== null && (
+                          <p className="min-w-0 break-words text-status-warning-ink">
+                            {translate("analytics:contributions.missingDenominator")}
+                          </p>
+                        )}
+                      </section>
+                    )
+                  })}
+                  <p className="min-w-0 break-words text-muted-foreground">
+                    {translate("analytics:contributions.note", {
+                      omitted: contributions.omittedProviders,
+                      unmatched: contributions.unmatchedProviders,
+                    })}
+                  </p>
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+
+            <SnapshotHistory data={data} />
 
             <section className="grid min-w-0 gap-1">
               <h4 className="text-[11px] font-medium text-muted-foreground">{t("agentSnapshot.definitions")}</h4>

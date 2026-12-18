@@ -1,8 +1,9 @@
 import { PrivacyButton } from "@/components/privacy-button"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
-import { ExternalLink, MessageSquare } from "lucide-react"
+import { toast } from "sonner"
+import { Copy, ExternalLink, MessageSquare } from "lucide-react"
 
 import { StatusMark } from "@/components/status-mark"
 import { ListSkeleton } from "@/components/state-views"
@@ -10,8 +11,13 @@ import { Button } from "@/components/ui/button"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { getLogById, type ChatLog } from "@/lib/api"
 import { formatBytes, formatCost, formatDurationNs, formatFull, formatNumber } from "@/lib/format"
+import {
+  buildLogDiagnostic,
+  renderLogDiagnosticMarkdown,
+  type DiagnosticTranslate,
+} from "@/lib/log-diagnostic"
 import { canViewChatIO } from "@/lib/logs"
-import { cn } from "@/lib/utils"
+import { cn, copyToClipboard } from "@/lib/utils"
 
 /** 这条日志是不是走了一层协议转换：直连时后端写入的 upstream_style 与 Style 相同，转换时才分叉。 */
 function isBridged(log: ChatLog): boolean {
@@ -36,10 +42,13 @@ function statusKey(status: string): "success" | "error" | "running" | "unknown" 
 export function LogDetailSheet({
   log,
   logId,
+  peers,
   onClose,
 }: {
   log?: ChatLog | null
   logId?: number | null
+  /** 当前日志列表页的同页样本，仅用于失败样本的成功元数据对照，不发请求。 */
+  peers?: ChatLog[]
   onClose: () => void
 }) {
   const { t } = useTranslation(["logs", "common"])
@@ -101,16 +110,34 @@ export function LogDetailSheet({
               {fetched.error && <span className="mt-1 block break-words text-xs">{fetched.error}</span>}
             </p>
           )}
-          {active && <DetailBody log={active} />}
+          {active && <DetailBody log={active} peers={peers} />}
         </SheetBody>
       </SheetContent>
     </Sheet>
   )
 }
 
-function DetailBody({ log }: { log: ChatLog }) {
+function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
   const { t } = useTranslation(["logs", "common"])
+  const { t: tCompare } = useTranslation("compare")
+  const translate = useCallback<DiagnosticTranslate>(
+    (key, options) =>
+      options
+        ? String(tCompare(key as never, options as never))
+        : String(tCompare(key as never)),
+    [tCompare]
+  )
   const navigate = useNavigate()
+  const copyDiagnostic = async () => {
+    try {
+      // 只有点击复制时才构造诊断包，列表刷新/打开详情不预先渲染 Markdown。
+      const diagnostic = renderLogDiagnosticMarkdown(buildLogDiagnostic(log, peers), translate)
+      await copyToClipboard(diagnostic)
+      toast.success(tCompare("diagnostic.copied" as never))
+    } catch {
+      toast.error(tCompare("diagnostic.copyFailed" as never))
+    }
+  }
   const cached = log.prompt_tokens_details?.cached_tokens ?? 0
   const hasPricing = (log.input_price ?? 0) > 0 || (log.output_price ?? 0) > 0
   const bridged = isBridged(log)
@@ -236,17 +263,23 @@ function DetailBody({ log }: { log: ChatLog }) {
         </div>
       </Section>
 
-      {canViewChatIO(log) ? (
-        <Button variant="outline" size="sm" className="w-full" onClick={() => navigate(`/logs/${log.ID}/chat-io`)}>
-          <MessageSquare className="mr-1.5 size-3.5" aria-hidden="true" />
-          {t("logs:table.view_io")}
+      <div className="grid gap-2">
+        {canViewChatIO(log) ? (
+          <Button variant="outline" size="sm" className="w-full" onClick={() => navigate(`/logs/${log.ID}/chat-io`)}>
+            <MessageSquare className="mr-1.5 size-3.5" aria-hidden="true" />
+            {t("logs:table.view_io")}
+          </Button>
+        ) : (
+          <Button variant="outline" size="sm" className="w-full" onClick={() => navigate(`/logs?id=${log.ID}`)}>
+            <ExternalLink className="mr-1.5 size-3.5" aria-hidden="true" />
+            {t("logs:detail.open_in_logs")}
+          </Button>
+        )}
+        <Button variant="outline" size="sm" className="w-full" onClick={() => void copyDiagnostic()}>
+          <Copy className="mr-1.5 size-3.5" aria-hidden="true" />
+          {tCompare("diagnostic.copy" as never)}
         </Button>
-      ) : (
-        <Button variant="outline" size="sm" className="w-full" onClick={() => navigate(`/logs?id=${log.ID}`)}>
-          <ExternalLink className="mr-1.5 size-3.5" aria-hidden="true" />
-          {t("logs:detail.open_in_logs")}
-        </Button>
-      )}
+      </div>
     </>
   )
 }

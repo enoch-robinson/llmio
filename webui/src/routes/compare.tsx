@@ -2,7 +2,8 @@ import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
-import { AlertTriangle, ArrowLeft, CircleDot, FileJson, Wrench } from "lucide-react"
+import { toast } from "sonner"
+import { AlertTriangle, ArrowLeft, CircleDot, Copy, FileJson, Wrench } from "lucide-react"
 
 import { StatusMark } from "@/components/status-mark"
 import { Badge } from "@/components/ui/badge"
@@ -20,7 +21,12 @@ import {
   type PromptStructure,
 } from "@/lib/compare"
 import { formatDurationNs, formatNumber, formatPercent, formatFull } from "@/lib/format"
-import { cn } from "@/lib/utils"
+import {
+  buildCompareDiagnostic,
+  renderCompareDiagnosticMarkdown,
+  type DiagnosticTranslate,
+} from "@/lib/log-diagnostic"
+import { cn, copyToClipboard } from "@/lib/utils"
 
 /** 对比上限。与日志页的 MAX_COMPARE 保持一致。 */
 const MAX_COMPARE = 6
@@ -36,6 +42,11 @@ type Item = {
 
 export default function ComparePage() {
   const { t } = useTranslation(["compare", "common"])
+  const translate = useCallback<DiagnosticTranslate>(
+    (key, options) =>
+      options ? String(t(key as never, options as never)) : String(t(key as never)),
+    [t]
+  )
   const [searchParams] = useSearchParams()
 
   const ids = useMemo(() => {
@@ -103,6 +114,26 @@ export default function ComparePage() {
     [analyzable, prefixLen]
   )
   const prefixBreakdown = useMemo(() => describePrefix(prefixEntries), [prefixEntries])
+  const copyDiagnostic = async () => {
+    try {
+      // 只有点击复制时才构造诊断包，避免页面加载/重载就预先渲染 Markdown。
+      const diagnosticMarkdown = renderCompareDiagnosticMarkdown(
+        buildCompareDiagnostic(
+          items.map((item) => ({
+            log: item.log,
+            io: item.io,
+            structure: item.structure,
+            failed: item.error !== null,
+          }))
+        ),
+        translate
+      )
+      await copyToClipboard(diagnosticMarkdown)
+      toast.success(t("diagnostic.copied"))
+    } catch {
+      toast.error(t("diagnostic.copyFailed"))
+    }
+  }
 
   return (
     <PageContainer>
@@ -112,6 +143,16 @@ export default function ComparePage() {
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             {t("back")}
           </Link>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 gap-1 text-xs"
+          disabled={loading || ids.length === 0}
+          onClick={() => void copyDiagnostic()}
+        >
+          <Copy className="size-3.5" aria-hidden="true" />
+          {t("diagnostic.copy")}
         </Button>
         <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => void load()}>
           {t("reload")}

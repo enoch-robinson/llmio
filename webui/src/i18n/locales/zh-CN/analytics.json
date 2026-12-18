@@ -162,5 +162,30 @@
       "totalTokens": "Token"
     },
     "note_model": "模型指发给上游的模型 id（同名可能来自不同提供商），同一个请求名也可以被路由到几家上游——要看一家请求名走了哪几家、谁快谁慢，切到「请求名 × 提供商」。点列头排序，再点一次换方向；没有成功样本的模型（TPS 或首包为 0）始终排在最后，不会被当成最快。"
+  },
+  "contributions": {
+    "title": "上一期增长贡献",
+    "note": "仅匹配两期已加载的前 5 组匿名别名；top5 缺席不按零处理，未匹配组（{{unmatched}}）与省略组（{{omitted}}）及差额保留在「其他」。正负分开列出；失败次数拆分为流量变化与失败率变化影响（负值表示改善）；相关不代表根因。",
+    "metrics": {
+      "failed": "失败次数",
+      "tokens": "Token",
+      "cost": "同币成本"
+    },
+    "totalDelta": "总变化",
+    "increase": "增加",
+    "decrease": "减少",
+    "other": "其他（差额）",
+    "noChange": "无增减",
+    "traffic": "流量",
+    "rateEffect": "失败率变化影响",
+    "rateDelta": "失败率",
+    "missingDenominator": "状态筛选未同时包含成功与失败，分母缺失：仅保留失败次数差额，不做流量与失败率变化影响拆解。",
+    "reasons": {
+      "not_ready": "尚未加载上一周期，无法归因。",
+      "truncated": "扫描截断，不做贡献归因。",
+      "mixed_currency": "存在多种币种，不做成本归因。",
+      "currency_mismatch": "两期币种不同，不做成本归因。",
+      "cost_unavailable": "缺少可比成本，不做成本归因。"
+    }
   }
 }

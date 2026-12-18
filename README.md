@@ -405,10 +405,28 @@ chart styles are kept per source and per item in the browser, not on the server.
 - **Previous period**: fetch the immediately preceding interval of equal duration with the same filters
   on demand. For example, 00:00–10:00 today compares with 14:00 yesterday–00:00 today, not all of
   yesterday. Truncated windows do not represent full-period totals.
+- **Contributions**: expand snapshot details after loading the previous period. Failure counts, tokens
+  and comparable costs use matched providers from each period's top five. Residual changes go to Other.
+  Traffic effects use the previous failure rate; rate effects use current completed attempts. When status
+  filters exclude successes or failures, only count changes are available. This arithmetic breakdown
+  does not establish causality.
+- **Snapshot files**: download the versioned JSON in details and load it locally to compare with the
+  current window. It contains current aggregates and filter counts, not filter values. This is a different
+  format from the JSON copied for agents. Nothing is uploaded; removing a comparison leaves the file on disk.
+- **Drill down**: open all errors from the dashboard, then view matching logs from Analytics. The window
+  and filters travel in navigation state, not the page link. The errors view limits logs to failures.
+  Return to Analytics to resume the original filters or exit the scope for the regular log view.
 - **Billing**: when `kpi.mixedCurrency` is `true`, ignore all `cost` fields in the response. Legacy
   numbers are preserved for compatibility, not converted. Filter to a single currency before comparing costs.
 - **Detail limit**: at most 200,000 logs are loaded per request; when the limit is hit, the page shows a
   truncation notice at the top.
+- **Request diagnostics**: copy a redacted report from log details. A failed request can be paired with
+  a success on the current page with the same request name and upstream model, not necessarily the same
+  workload. Request comparison needs two distinct recorded inputs to identify a prefix divergence.
+- **Session insights**: groups on the current page require both a key ID and an explicit request body
+  `session_id`. Attempts sharing a trace count as one request with the largest retry index; rows without
+  a trace count individually. Usage and cost cover successes only. Changes in input size are clues, not
+  evidence of an entire session or task outcome.
 
 ## Development
 

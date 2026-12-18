@@ -1,6 +1,13 @@
 import type { GroupStat, StatsQuery, StatsResult } from "@/lib/api"
 import { buildStatsQuery, VIEWS, type AnalyticsFilter, type AnalyticsView } from "@/lib/analytics"
 import { canonicalFilterKey } from "@/lib/analytics-snapshot"
+import {
+  buildContributions,
+  type AgentSnapshotContributions,
+  type ContributionDelta,
+  type ContributionMetric,
+  type FailedContributionDelta,
+} from "@/lib/contributions"
 import { formatCost } from "@/lib/format"
 
 export const AGENT_SNAPSHOT_MAX_CHARS = 8000
@@ -48,7 +55,8 @@ export interface AgentSnapshotData {
   statsTruncated: boolean; outputTruncated: boolean; truncated: boolean
   filter: AgentSnapshotFilterCounts; keyData: AgentSnapshotKeyData
   providerCount: number; providerGroupsOmitted: number; providerGroups: AgentSnapshotProviderGroup[]
-  issues: AgentSnapshotIssue[]; previous: AgentSnapshotPrevious; definitions: AgentSnapshotDefinition[]
+  issues: AgentSnapshotIssue[]; previous: AgentSnapshotPrevious; contributions?: AgentSnapshotContributions
+  definitions: AgentSnapshotDefinition[]
 }
 // 上期只保留摘要所需字段，避免把原始错误、UA、密钥和所有分组常驻在组件内。
 type PeriodStats = Pick<StatsResult, "kpi" | "range" | "truncated" | "latency" | "byProvider"> & {
@@ -57,10 +65,11 @@ type PeriodStats = Pick<StatsResult, "kpi" | "range" | "truncated" | "latency" |
 }
 export function periodStats(stats: StatsResult): PeriodStats {
   const { kpi, range, truncated, latency, errors, byProvider } = stats
+  const providers = collectProviderGroups(byProvider)
   return {
     kpi, range, truncated, latency, errors: { length: errors?.length ?? 0 },
-    providerCount: byProvider?.length ?? 0,
-    byProvider: byProvider?.slice(0, AGENT_SNAPSHOT_MAX_PROVIDERS) ?? [],
+    providerCount: providers.count,
+    byProvider: providers.groups,
   }
 }
 export interface AgentSnapshotPreviousInput {
@@ -180,12 +189,31 @@ export function buildKeyData(stats: PeriodStats): AgentSnapshotKeyData {
 }
 
 const providerName = (group: GroupStat): string =>
-  typeof group?.name === "string" ? group.name : "-"
+  typeof group?.name === "string" ? group.name : ""
+
+/** 网关自身失败没有上游 provider；空值或 "-" 不能被当作某家匿名供应商。 */
+const isGatewayProvider = (name: string): boolean => {
+  const trimmed = name.trim()
+  return trimmed === "" || trimmed === "-"
+}
+
+/** 排除网关失败后，一次遍历统计命名供应商数并只保留前 5 个，避免复制全量分组。 */
+function collectProviderGroups(groups: GroupStat[] | undefined): { groups: GroupStat[]; count: number } {
+  const top: GroupStat[] = []
+  let count = 0
+  if (!Array.isArray(groups)) return { groups: top, count }
+  for (const group of groups) {
+    if (isGatewayProvider(providerName(group))) continue
+    count += 1
+    if (top.length < AGENT_SNAPSHOT_MAX_PROVIDERS) top.push(group)
+  }
+  return { groups: top, count }
+}
 
 function buildAliases(statsList: (PeriodStats | undefined)[]): Map<string, number> {
   const names = new Set<string>()
   for (const stats of statsList) {
-    for (const group of stats?.byProvider?.slice(0, AGENT_SNAPSHOT_MAX_PROVIDERS) ?? []) {
+    for (const group of collectProviderGroups(stats?.byProvider).groups) {
       names.add(providerName(group))
     }
   }
@@ -200,28 +228,26 @@ function safeProviderGroups(
   key: Pick<AgentSnapshotKeyData, "mixedCurrency" | "currency">,
   aliases: Map<string, number>
 ) {
-  const raw = Array.isArray(stats.byProvider) ? stats.byProvider : []
   // groupAcc.result 已按请求数降序排列，不再复制、排序全部分组。
-  const groups = raw
-    .slice(0, AGENT_SNAPSHOT_MAX_PROVIDERS)
-    .map((group, index): AgentSnapshotProviderGroup => {
-      const total = count(group.total)
-      const success = count(group.success)
-      const failed = count(group.error)
-      const aliasIndex = aliases.get(providerName(group)) ?? index + 1
-      const rawCost = finite(group.cost)
-      return {
-        id: `provider_${aliasIndex}`, aliasIndex, rank: index + 1,
-        total, finished: success + failed, success, failed,
-        successRate: rate(success, success + failed), totalTokens: count(group.totalTokens),
-        cacheHitRate: rate(count(group.cached), count(group.prompt)),
-        retries: count(group.retries),
-        avgTps: success > 0 ? round(finite(group.avgTps) ?? 0, 2) : null,
-        p95FirstChunkMs: success > 0 ? round(finite(group.p95FirstChunkMs) ?? 0, 2) : null,
-        cost: !key.mixedCurrency && key.currency !== null && rawCost !== null ? round(rawCost, 6) : null,
-      }
-    })
-  const total = count(stats.providerCount ?? raw.length)
+  const providers = collectProviderGroups(stats.byProvider)
+  const total = Math.max(providers.count, count(stats.providerCount ?? providers.count))
+  const groups = providers.groups.map((group, index): AgentSnapshotProviderGroup => {
+    const total = count(group.total)
+    const success = count(group.success)
+    const failed = count(group.error)
+    const aliasIndex = aliases.get(providerName(group)) ?? index + 1
+    const rawCost = finite(group.cost)
+    return {
+      id: `provider_${aliasIndex}`, aliasIndex, rank: index + 1,
+      total, finished: success + failed, success, failed,
+      successRate: rate(success, success + failed), totalTokens: count(group.totalTokens),
+      cacheHitRate: rate(count(group.cached), count(group.prompt)),
+      retries: count(group.retries),
+      avgTps: success > 0 ? round(finite(group.avgTps) ?? 0, 2) : null,
+      p95FirstChunkMs: success > 0 ? round(finite(group.p95FirstChunkMs) ?? 0, 2) : null,
+      cost: !key.mixedCurrency && key.currency !== null && rawCost !== null ? round(rawCost, 6) : null,
+    }
+  })
   return { groups, count: total, omitted: Math.max(0, total - groups.length) }
 }
 
@@ -301,11 +327,18 @@ export function buildAgentSnapshot(input: BuildAgentSnapshotInput): AgentSnapsho
   if (previous.status === "failed") issues.push("previousFailed")
   if (previous.status === "canceled") issues.push("previousCanceled")
   if (previous.status === "ready" && previous.truncated) issues.push("previousTruncated")
+  const statusFilter = Array.isArray(filter?.status) ? filter.status : []
+  const canSplitFailures =
+    statusFilter.length === 0 || (statusFilter.includes("success") && statusFilter.includes("error"))
+  const contributions = buildContributions({
+    statsTruncated, keyData, providerGroups: providers.groups,
+    providerGroupsOmitted: providers.omitted, previous, canSplitFailures,
+  })
   return {
     generatedAt: generatedMs, range, view: safeView(view), statsTruncated, outputTruncated,
     truncated: statsTruncated || previous.truncated || outputTruncated, filter: filterDimensionCounts(filter), keyData,
     providerCount: providers.count, providerGroupsOmitted: providers.omitted,
-    providerGroups: providers.groups, issues, previous, definitions: [...SNAPSHOT_DEFINITIONS],
+    providerGroups: providers.groups, issues, previous, contributions, definitions: [...SNAPSHOT_DEFINITIONS],
   }
 }
 
@@ -354,6 +387,81 @@ function providerLine(group: AgentSnapshotProviderGroup, t: SnapshotTranslate): 
     [t("agentSnapshot.metrics.totalRetries"), group.retries],
     [t("agentSnapshot.metrics.avgTps"), numText(group.avgTps, t)],
   ])}`
+}
+
+function contributionItemText(
+  item: ContributionDelta | FailedContributionDelta,
+  kind: "failed" | "tokens" | "cost",
+  currency: string | null,
+  t: SnapshotTranslate
+): string {
+  const label = t("agentSnapshot.providerAnonymous", { index: item.aliasIndex })
+  const delta = kind === "cost"
+    ? `${signedText(item.delta, 4, t)}${currency ? ` ${currency}` : ""}`
+    : signedText(item.delta, 0, t)
+  if (kind !== "failed") return `${label} ${delta}`
+  const failed = item as FailedContributionDelta
+  const effect = (value: number | null, digits: number, suffix = "") =>
+    value === null ? t("agentSnapshot.unknown") : `${signedText(value, digits, t)}${suffix}`
+  return `${label} ${delta} (${kv([
+    [t("analytics:contributions.traffic"), effect(failed.traffic, 2)],
+    [t("analytics:contributions.rateEffect"), effect(failed.rate, 2)],
+    [t("analytics:contributions.rateDelta"), effect(failed.rateDelta, 1, "pp")],
+  ])})`
+}
+
+function contributionLine(
+  kind: "failed" | "tokens" | "cost",
+  metric: ContributionMetric<ContributionDelta> | ContributionMetric<FailedContributionDelta>,
+  currency: string | null,
+  t: SnapshotTranslate
+): string | null {
+  if (metric.reason !== null) return null
+  const label = t(`analytics:contributions.metrics.${kind}`)
+  const total = kind === "cost"
+    ? `${signedText(metric.totalDelta, 4, t)}${currency ? ` ${currency}` : ""}`
+    : signedText(metric.totalDelta, 0, t)
+  const items = (list: ContributionDelta[]) =>
+    list.map((item) => contributionItemText(item, kind, currency, t)).join(", ")
+  const parts: string[] = []
+  if (metric.increases.length) {
+    parts.push(`${t("analytics:contributions.increase")}: ${items(metric.increases)}`)
+  }
+  if (metric.decreases.length) {
+    parts.push(`${t("analytics:contributions.decrease")}: ${items(metric.decreases)}`)
+  }
+  if (metric.otherDelta !== null && metric.otherDelta !== 0) {
+    const other = kind === "cost"
+      ? `${signedText(metric.otherDelta, 4, t)}${currency ? ` ${currency}` : ""}`
+      : signedText(metric.otherDelta, 0, t)
+    parts.push(`${t("analytics:contributions.other")}: ${other}`)
+  }
+  if (parts.length === 0) parts.push(t("analytics:contributions.noChange"))
+  return `- ${label} (${t("analytics:contributions.totalDelta")} ${total}): ${parts.join(" · ")}`
+}
+
+function contributionMarkdownLines(data: AgentSnapshotData, t: SnapshotTranslate): string[] {
+  if (data.previous.status !== "ready" || !data.contributions) return []
+  const c = data.contributions
+  const lines = ["", `## ${t("analytics:contributions.title")}`]
+  for (const kind of ["failed", "tokens", "cost"] as const) {
+    const metric = kind === "failed" ? c.failed : kind === "tokens" ? c.tokens : c.cost
+    if (metric.reason !== null) {
+      lines.push(`- ${t(`analytics:contributions.metrics.${kind}`)}: ${
+        t(`analytics:contributions.reasons.${metric.reason}`)
+      }`)
+      continue
+    }
+    const line = contributionLine(kind, metric, c.currency, t)
+    if (line) lines.push(line)
+  }
+  if (c.failedSplitReason !== null) {
+    lines.push(`- ${t("analytics:contributions.missingDenominator")}`)
+  }
+  lines.push(`- ${t("analytics:contributions.note", {
+    omitted: c.omittedProviders, unmatched: c.unmatchedProviders,
+  })}`)
+  return lines
 }
 
 export function renderAgentSnapshotMarkdown(
@@ -455,6 +563,7 @@ export function renderAgentSnapshotMarkdown(
           ] : []),
         ]
       : []),
+    ...contributionMarkdownLines(data, t),
     "",
     `## ${t("agentSnapshot.definitions")}`,
     ...data.definitions.map((definition) => `- ${t(`agentSnapshot.definitionItems.${definition}`)}`),
