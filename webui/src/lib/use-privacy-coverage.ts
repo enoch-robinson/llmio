@@ -11,15 +11,38 @@ export type Coverage = {
   shared: boolean
 }
 type Summary = { items: Record<number, Coverage>; version: number }
+type CoverageRow = {
+  ID: number
+  Name?: string
+  Status?: boolean | null
+  AllowAll?: boolean | null
+  Models?: string[] | null
+  ProviderID?: number
+}
+
+// Only fields that can change a summary belong in this stable key. A new rows
+// array with the same entries (e.g. routes.map in RouteCoverage) must not loop.
+function rowsKey(scope: Scope['kind'], rows: CoverageRow[]) {
+  const entries = rows.map(r => {
+    if (scope === 'association_ids') {
+      return `${r.ID}:${r.Status ?? ''}:${r.ProviderID ?? ''}:${r.Name ?? ''}`
+    }
+    if (scope === 'auth_key_ids') {
+      return `${r.ID}:${r.AllowAll ?? ''}:${(r.Models ?? []).join('\u0000')}`
+    }
+    if (scope === 'models') return `${r.ID}:${r.Name ?? ''}`
+    return String(r.ID)
+  })
+  return entries.sort().join('\u0001')
+}
 
 // One projection per list, shared by mobile cards and desktop rows.
-export function usePrivacyCoverage(scope: Scope['kind'], rows: { ID: number }[]) {
+export function usePrivacyCoverage(scope: Scope['kind'], rows: CoverageRow[], refreshKey: string | number = 0) {
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<Summary>()
   const [failed, setFailed] = useState(false)
   const enabled = rows.length > 0
-  const routeState = scope === 'association_ids' ? rows.map(r => r.ID + ':' + ('Status' in r && r.Status)).join() : ''
-  const keyRows = scope === 'auth_key_ids' ? rows : undefined
+  const key = rowsKey(scope, rows)
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
@@ -36,7 +59,7 @@ export function usePrivacyCoverage(scope: Scope['kind'], rows: { ID: number }[])
       window.removeEventListener('focus', refresh)
       window.removeEventListener('privacy-published', refresh)
     }
-  }, [enabled, scope, revision, keyRows, routeState])
+  }, [enabled, scope, revision, refreshKey, key])
   return (id: number) => ({
     coverage: result ? result.items[id] ?? null : undefined,
     failed,

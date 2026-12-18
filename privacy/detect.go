@@ -518,16 +518,22 @@ func (s *scanner) known(text, v, kind string) error {
 			break
 		}
 		i += offset
-		if s.exemptKnown(v, kind, i, i+len(v)) {
-			offset = i + len(v)
-			continue
+		if !s.exemptKnown(v, kind, i, i+len(v)) {
+			s.count++
+			if s.count > 4096 {
+				return Limit
+			}
+			s.hits = append(s.hits, match{start: i, end: i + len(v), kind: kind})
 		}
-		s.count++
-		if s.count > 4096 {
-			return Limit
+		// Overlapping copies can start one byte after the previous hit.
+		// Count the bytes rechecked by the next search against the budget.
+		offset = i + 1
+		if len(v) > 1 {
+			s.plan.work += len(v) - 1
+			if s.plan.work > 256<<20 {
+				return Limit
+			}
 		}
-		s.hits = append(s.hits, match{start: i, end: i + len(v), kind: kind})
-		offset = i + len(v)
 	}
 	return nil
 }
@@ -541,6 +547,10 @@ func capturedSpan(pair []int) (int, int) {
 		}
 	}
 	return pair[0], pair[1]
+}
+
+func nerEnabled(p *compiled) bool {
+	return p.NER == "optional" || p.NER == "required"
 }
 
 func (s *scanner) rules(text, key string) error {
@@ -571,7 +581,8 @@ func (s *scanner) rules(text, key string) error {
 		alternate = new(scalarIndex)
 		alternate.init(folded.text, ^uint16(0))
 	}
-	for _, p := range s.plan.policies {
+	var ner *nerCache
+	for i, p := range s.plan.policies {
 		if folded != nil {
 			s.width = &widthMatches{seen: make(map[match]bool)}
 		}
@@ -586,8 +597,11 @@ func (s *scanner) rules(text, key string) error {
 		if s.err != nil {
 			return s.err
 		}
-		if len(p.rules) > 0 || p.NER == "optional" || p.NER == "required" {
-			if err := s.otherRules(p, text, key); err != nil {
+		if len(p.rules) > 0 || nerEnabled(p) {
+			if ner == nil && key != "@key" && nerEnabled(p) && slices.ContainsFunc(s.plan.policies[i+1:], nerEnabled) {
+				ner = new(nerCache)
+			}
+			if err := s.otherRules(p, text, key, ner); err != nil {
 				return err
 			}
 		}
@@ -654,7 +668,7 @@ func (s *scanner) builtins(r *ruleScan, key string) {
 	}
 }
 
-func (s *scanner) otherRules(p *compiled, text, key string) error {
+func (s *scanner) otherRules(p *compiled, text, key string, ner *nerCache) error {
 	if !s.projection {
 		start := time.Now()
 		defer func() { s.plan.Profile.Other += time.Since(start) }()
@@ -662,9 +676,9 @@ func (s *scanner) otherRules(p *compiled, text, key string) error {
 	if err := s.customRules(p, text); err != nil {
 		return err
 	}
-	if key != "@key" && (p.NER == "optional" || p.NER == "required") {
+	if key != "@key" && nerEnabled(p) {
 		s.auditRule = "ner"
-		if err := s.entities(p, text); err != nil {
+		if err := s.entities(p, text, ner); err != nil {
 			return err
 		}
 	}

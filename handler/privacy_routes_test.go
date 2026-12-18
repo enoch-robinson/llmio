@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
@@ -255,7 +257,7 @@ func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("target-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 2 {
+		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("target-only")) || bytes.Contains(raw, []byte("alias-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 3 {
 			t.Error("reroute lost a source or destination policy")
 		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, gjson.GetBytes(raw, "messages.0.content").Str)
@@ -271,15 +273,93 @@ func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 	cfg.Policies = append(cfg.Policies, privacy.Policy{
 		Name: "destination", Mode: "enforce", Bind: privacy.Binding{Models: []string{"m-test"}, Providers: []uint{link.ProviderID}},
 		Rules: []privacy.Rule{{Kind: "SPECIAL", Word: "target-only"}},
+	}, privacy.Policy{
+		// alias 改投 m-test 时，源模型的 conditional 仍按实际线路的关联生效；
+		// 这里关联属于 m-test，Bind.Models 写 alias 是合法的，不应被发布校验拒绝。
+		Name: "source-route", Mode: "enforce", Bind: privacy.Binding{Models: []string{"alias"}, Associations: []uint{link.ID}},
+		Rules: []privacy.Rule{{Kind: "SPECIAL", Word: "alias-only"}},
 	})
 	publish(t, cfg)
-	raw := strings.NewReplacer("m-test", "alias", sampleAddress, sampleAddress+" target-only").Replace(sampleChat)
+	raw := strings.NewReplacer("m-test", "alias", sampleAddress, sampleAddress+" target-only alias-only").Replace(sampleChat)
 	w := gatewayRequest(ChatCompletionsHandler, raw)
-	if w.Code != 200 || calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != sampleAddress+" target-only" {
+	if w.Code != 200 || calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != sampleAddress+" target-only alias-only" {
 		t.Fatalf("rerouted HTTP %d, calls=%d", w.Code, calls.Load())
 	}
 	cfg.Policies[1].RouteTo = "alias"
 	if _, err := service.PublishPrivacy(models.DB, cfg, 1, 0); err == nil {
 		t.Error("route-bound redirect allowed")
+	}
+}
+
+func TestModelOrderPreservesProtectedStream(t *testing.T) {
+	proceed := make(chan struct{})
+	releaseUpstream := sync.OnceFunc(func() { close(proceed) })
+
+	arrived := make(chan struct{})
+	var arrivedOnce sync.Once
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		tag := gjson.GetBytes(raw, "messages.0.content").Str
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"first "},"finish_reason":null}]}`+"\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		arrivedOnce.Do(func() { close(arrived) })
+		select {
+		case <-proceed:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprintf(w, `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":%q},"finish_reason":"stop"}]}`+"\n\n", tag)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer up.Close()
+	defer releaseUpstream()
+
+	cfg := setupPrivacy(t, up.URL)
+	publish(t, cfg)
+	db := models.DB
+	var link models.ModelWithProvider
+	if err := db.First(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	other := models.Model{Name: "m-order-other", MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	raw := strings.Replace(sampleChat, `"model":"m-test"`, `"model":"m-test","stream":true`, 1)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- gatewayRequest(ChatCompletionsHandler, raw) }()
+
+	select {
+	case <-arrived:
+	case resp := <-done:
+		t.Fatalf("request ended before reaching upstream: HTTP %d", resp.Code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for upstream")
+	}
+	router := gin.New()
+	router.PATCH("/models/order", UpdateModelOrder)
+	payload, _ := json.Marshal(ModelOrderRequest{ModelIDs: []uint{other.ID, link.ModelID}})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, "/models/order", bytes.NewReader(payload)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("order update HTTP %d: %s", w.Code, w.Body.String())
+	}
+	releaseUpstream()
+	resp := <-done
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "first ") || !strings.Contains(resp.Body.String(), sampleAddress) || strings.Contains(resp.Body.String(), privacy.Prefix) {
+		t.Fatalf("order update interrupted protected stream: HTTP %d, body=%s", resp.Code, resp.Body.String())
+	}
+	var ordered []models.Model
+	if err := db.Order("display_order DESC").Find(&ordered).Error; err != nil || len(ordered) < 2 || ordered[0].ID != other.ID || ordered[1].ID != link.ModelID {
+		t.Fatalf("display order not saved: %v, %v", ordered, err)
 	}
 }

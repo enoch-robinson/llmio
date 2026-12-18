@@ -19,6 +19,7 @@ import (
 )
 
 const Prefix = "[[lp1:"
+const maxTagScan = 84
 const maxBody = 32 << 20
 
 type secret struct {
@@ -115,6 +116,13 @@ func (s *scanner) tag(m match, v string) (string, error) {
 				p.values[tag] = prev
 			}
 		} else {
+			exact := m.exact
+			// A value assembled by overlapping propagation matches is not a
+			// single recognized credential class.
+			if s.knownOnly && p.known[v] == "" && p.propagate[v] == "" {
+				kind = "MIXED"
+				exact = 0
+			}
 			p.size += len(v)
 			if p.size > 1<<20 || len(p.values) >= 4096 {
 				return "", Limit
@@ -139,7 +147,7 @@ func (s *scanner) tag(m match, v string) (string, error) {
 				return "", Unavailable
 			}
 			v = strings.Clone(v)
-			p.values[tag] = secret{Value: v, Kind: kind, exact: m.exact}
+			p.values[tag] = secret{Value: v, Kind: kind, exact: exact}
 			p.known[v] = tag
 		}
 		p.Masked++
@@ -229,6 +237,19 @@ func (s *scanner) scanText(text, key string) error {
 	return err
 }
 
+// Scan an unmasked segment and translate matches back to the input offsets.
+func (s *scanner) detectSegment(text, key string, start, end int) error {
+	n := len(s.hits)
+	s.segmentStart = start
+	err := s.detect(text[start:end], key)
+	s.segmentStart = 0
+	for i := n; i < len(s.hits); i++ {
+		s.hits[i].start += start
+		s.hits[i].end += start
+	}
+	return err
+}
+
 func (s *scanner) scanField(text, key string) error {
 	s.auditRule = "table"
 	// A table can span earlier replacements. Read its columns before
@@ -248,17 +269,6 @@ func (s *scanner) scanField(text, key string) error {
 	if !(s.knownOnly || s.recheck || s.projection) || !strings.Contains(text, Prefix) {
 		return s.detect(text, key)
 	}
-	segment := func(start, end int) error {
-		n := len(s.hits)
-		s.segmentStart = start
-		err := s.detect(text[start:end], key)
-		s.segmentStart = 0
-		for i := n; i < len(s.hits); i++ {
-			s.hits[i].start += start
-			s.hits[i].end += start
-		}
-		return err
-	}
 	pos := 0
 	for {
 		a := strings.Index(text[pos:], Prefix)
@@ -271,7 +281,7 @@ func (s *scanner) scanField(text, key string) error {
 			break
 		}
 		b += a + 2
-		if err := segment(pos, a); err != nil {
+		if err := s.detectSegment(text, key, pos, a); err != nil {
 			return err
 		}
 		if s.projection {
@@ -285,7 +295,7 @@ func (s *scanner) scanField(text, key string) error {
 		}
 		pos = b
 	}
-	return segment(pos, len(text))
+	return s.detectSegment(text, key, pos, len(text))
 }
 
 func (s *scanner) text(text, key string, immutable bool) (string, error) {
@@ -418,7 +428,7 @@ func (p *Plan) Activate(sent []byte) {
 			break
 		}
 		sent = sent[i:]
-		j := bytes.Index(sent[:min(len(sent), 84)], []byte("]]"))
+		j := bytes.Index(sent[:min(len(sent), maxTagScan)], []byte("]]"))
 		if j > 0 {
 			tag := view(sent[:j+2])
 			if v, ok := p.values[tag]; ok {

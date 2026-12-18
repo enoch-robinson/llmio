@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -138,13 +139,138 @@ func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, p
 	// For SSE, store the safe input only. Individual output fragments are not
 	// safe to archive in isolation: one sensitive value may span many events.
 	process := func(ctx context.Context, r io.Reader, stream bool, at time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
+		var sse *protectedSSEStream
+		if stream {
+			sse = newProtectedSSEStream(r)
+			r = sse
+		}
 		info, _, err := proc(ctx, r, stream, at, false)
+		if sse != nil && info != nil {
+			info.Size = sse.size
+			if !sse.first.IsZero() {
+				first := sse.first.Sub(at)
+				info.ChunkTime += info.FirstChunkTime - first
+				info.FirstChunkTime = first
+			}
+		}
 		if len(projection) > 0 {
 			return info, &models.OutputUnion{OfString: string(projection)}, err
 		}
 		return info, nil, err
 	}
 	service.RecordLog(context.Background(), start, body, process, id, b, logIO, notes)
+}
+
+// Only the protected accounting path needs this adapter. Processers consume
+// one JSON object per line; the upstream may split it across SSE data fields.
+const maxProtectedSSEFrame = 1 << 20
+
+type protectedSSEStream struct {
+	scanner *bufio.Scanner
+	event   []byte
+	out     []byte
+	pending []byte
+	size    int
+	first   time.Time
+}
+
+func newProtectedSSEStream(r io.Reader) *protectedSSEStream {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, service.InitScannerBufferSize), maxProtectedSSEFrame+1)
+	// Keep the line ending to charge the same frame budget as privacy.Stream.
+	// Resume at the previous boundary, even on byte-at-a-time reads.
+	offset := 0
+	scanner.Split(func(b []byte, eof bool) (int, []byte, error) {
+		i := bytes.IndexAny(b[offset:], "\r\n")
+		if i < 0 {
+			if eof && len(b) > 0 {
+				return 0, nil, privacy.BadResponse
+			}
+			offset = len(b)
+			return 0, nil, nil
+		}
+		n := offset + i + 1
+		if b[n-1] == '\r' {
+			if n == len(b) && !eof {
+				offset = n - 1
+				return 0, nil, nil
+			}
+			if n < len(b) && b[n] == '\n' {
+				n++
+			}
+		}
+		offset = 0
+		return n, b[:n], nil
+	})
+	return &protectedSSEStream{scanner: scanner}
+}
+
+func (s *protectedSSEStream) Read(p []byte) (int, error) {
+	if len(s.pending) == 0 && len(p) > 0 {
+		if err := s.next(); err != nil {
+			return 0, err
+		}
+		s.pending = s.out
+		if len(s.event) > 0 {
+			s.event = append(s.event, s.out...)
+			s.pending = s.event
+		}
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
+func (s *protectedSSEStream) next() error {
+	s.out = s.out[:0]
+	s.event = s.event[:0]
+	frame := 0
+	for s.scanner.Scan() {
+		raw := s.scanner.Bytes()
+		frame += len(raw)
+		if frame > maxProtectedSSEFrame {
+			return privacy.Limit
+		}
+		line := bytes.TrimRight(raw, "\r\n")
+		if len(line) == 0 {
+			if len(s.out) > 0 {
+				s.out = append(s.out, '\n')
+				return nil
+			}
+			frame = 0
+			s.event = s.event[:0]
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		if s.first.IsZero() {
+			s.first = time.Now()
+		}
+		s.size += len(line)
+		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			// A physical newline in valid JSON is whitespace, never string data.
+			if len(s.out) == 0 {
+				s.out = append(s.out, "data:"...)
+			}
+			s.out = append(s.out, ' ')
+			s.out = append(s.out, bytes.TrimPrefix(value, []byte(" "))...)
+		} else if value, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			s.event = append(s.event[:0], "event: "...)
+			s.event = append(s.event, bytes.TrimPrefix(value, []byte(" "))...)
+			s.event = append(s.event, '\n')
+		}
+	}
+	if err := s.scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return privacy.Limit
+		}
+		return err
+	}
+	if frame != 0 {
+		return privacy.BadResponse
+	}
+	return io.EOF
 }
 
 func privateCountTokens(c *gin.Context, upstream providers.Anthropic, generation uint64) {

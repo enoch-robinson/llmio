@@ -199,71 +199,50 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 			edits = make([]patch, 0, len(matches))
 		}
 		for _, m := range matches {
-			tag, err := s.tag(m, text[m.start:m.end])
+			m.start += f.start
+			m.end += f.start
+			var err error
+			edits, err = s.tagPatch(raw, edits, m)
 			if err != nil {
 				return nil, true, err
 			}
-			// Patches are immutable, including across GetBody retries.
-			var value []byte
-			if n := len(edits); n != 0 && string(edits[n-1].value) == tag {
-				value = edits[n-1].value
-			} else {
-				value = []byte(tag)
-			}
-			edits = append(edits, patch{f.start + m.start, f.start + m.end, value})
 		}
 		s.hits = nil
 	}
 	if len(edits) == 0 {
 		return raw, true, nil
 	}
-	if len(raw)*len(p.known) > 256<<20 {
-		return nil, true, Limit
-	}
 	// Values found by context can occur before the finding as well.
-	// Original patches are ordered and disjoint. Each value visits its
-	// occurrences left to right; the cursor never has to move backwards.
-	original := len(edits)
-	first := 0
+	// Original patches are ordered and disjoint. Scan only the text outside
+	// them, merge overlapping known spans and tag the merged value like the
+	// full walker does around its markers.
+	s.knownOnly = true
+	original := edits
+	text := view(raw)
 	for _, f := range d.fields[:d.n] {
-		text := view(raw[f.start:f.end])
-		for first < original && edits[first].end <= f.start {
-			first++
+		if len(p.known) > (256<<20)/len(raw) {
+			return nil, true, Limit
 		}
-		extra := len(edits)
-		for v, tag := range p.known {
-			cursor := first
-			previous := edits[extra:]
-			var replacement []byte
-			for off := 0; off < len(text); {
-				j := indexKnown(text[off:], v)
-				if j < 0 {
-					break
-				}
-				j += off
-				off = j + len(v)
-				if f.key == "model" || f.key == "role" {
-					s.auditPath = "/" + f.key
-					return nil, true, s.reject("immutable")
-				}
-				start := f.start + j
-				for cursor < original && edits[cursor].end <= start {
-					cursor++
-				}
-				if cursor < original && edits[cursor].start <= start && start+len(v) <= edits[cursor].end {
-					continue
-				}
-				// Earlier values may have added overlapping spans in this field.
-				if !covered(previous, start, start+len(v)) {
-					if len(edits) >= 4096 {
-						return nil, true, Limit
-					}
-					if replacement == nil {
-						replacement = []byte(tag)
-					}
-					edits = append(edits, patch{start, start + len(v), replacement})
-					p.Masked++
-				}
+		s.hits = s.hits[:0]
+		pos := f.start
+		for len(original) > 0 && original[0].start < f.end {
+			if err := s.detectSegment(text, f.key, pos, original[0].start); err != nil {
+				return nil, true, err
+			}
+			pos, original = original[0].end, original[1:]
+		}
+		if err := s.detectSegment(text, f.key, pos, f.end); err != nil {
+			return nil, true, err
+		}
+		if len(s.hits) > 0 && (f.key == "model" || f.key == "role") {
+			s.auditPath = "/" + f.key
+			return nil, true, s.reject("immutable")
+		}
+		for _, m := range merged(s.hits) {
+			var err error
+			edits, err = s.tagPatch(raw, edits, m)
+			if err != nil {
+				return nil, true, err
 			}
 		}
 	}
@@ -277,11 +256,21 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	b, err := apply(raw, edits)
 	return b, true, err
 }
-func covered(edits []patch, a, b int) bool {
-	for _, e := range edits {
-		if e.start <= a && b <= e.end {
-			return true
-		}
+
+func (s *scanner) tagPatch(raw []byte, edits []patch, m match) ([]patch, error) {
+	if len(edits) >= 4096 {
+		return nil, Limit
 	}
-	return false
+	tag, err := s.tag(m, view(raw[m.start:m.end]))
+	if err != nil {
+		return nil, err
+	}
+	// Patches are immutable, including across GetBody retries.
+	var value []byte
+	if n := len(edits); n != 0 && string(edits[n-1].value) == tag {
+		value = edits[n-1].value
+	} else {
+		value = []byte(tag)
+	}
+	return append(edits, patch{m.start, m.end, value}), nil
 }

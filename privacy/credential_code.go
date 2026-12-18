@@ -221,6 +221,82 @@ func (x *expression) value() (int, int, bool) {
 	return 0, 0, false
 }
 
+func comparisonSpace(b byte) bool { return b == ' ' || b == '\t' }
+
+// Non-whitespace comparisons need an explicit source boundary so compact
+// configuration and URL query values keep their existing handling.
+func comparisonBoundary(c candidate, end int) bool {
+	left := strings.TrimRight(c.text[:c.fullStart], " \t")
+	if left == "" || strings.IndexByte("([{,;!&|?:", left[len(left)-1]) < 0 {
+		return false
+	}
+	rest := strings.TrimLeft(c.text[end:], " \t")
+	if rest == "" {
+		return strings.IndexByte("([{", left[len(left)-1]) >= 0
+	}
+	return strings.IndexByte(")]};,?:", rest[0]) >= 0 ||
+		strings.HasPrefix(rest, "&&") || strings.HasPrefix(rest, "||")
+}
+
+// The assignment regexp consumed the first '='. Recognize only == and ===,
+// then reuse the expression lexer so determinable literals stay protected.
+func comparisonCandidate(c candidate, x expression) (int, int, bool) {
+	if c.start <= 0 || c.start > len(c.text) || c.text[c.start-1] != '=' {
+		return 0, 0, false
+	}
+	if c.fullStart < len(c.text) && (c.text[c.fullStart] == '?' || c.text[c.fullStart] == '&') ||
+		c.fullStart > 0 && (c.text[c.fullStart-1] == '?' || c.text[c.fullStart-1] == '&') {
+		return 0, 0, false
+	}
+	if !(x.take("==") || x.take("=")) || x.pos < len(x.text) && x.text[x.pos] == '=' {
+		return 0, 0, false
+	}
+	spaced := c.start >= 2 && comparisonSpace(c.text[c.start-2]) &&
+		x.pos < len(x.text) && comparisonSpace(x.text[x.pos])
+	accept := func(end int) bool { return spaced || comparisonBoundary(c, end) }
+	x.space()
+	for spaced && x.pos < len(x.text) && strings.IndexByte("(!", x.text[x.pos]) >= 0 {
+		x.pos++
+		x.space()
+	}
+	var a, b, end int
+	if x.pos < len(x.text) && decimal(x.text[x.pos]) {
+		a = x.pos
+		for x.pos < len(x.text) && decimal(x.text[x.pos]) {
+			x.pos++
+		}
+		if x.pos < len(x.text) && (asciiLetter(x.text[x.pos]) || x.text[x.pos] == '_') {
+			return 0, 0, false
+		}
+		b, end = x.pos, x.pos
+	} else {
+		saved := x
+		if la, lb, ok := x.value(); ok {
+			a, b, end = la, lb, x.pos
+			if a < b {
+				end = b + 1
+			}
+			if a == b && x.pos < len(x.text) && (x.text[x.pos] == '"' || x.text[x.pos] == '\'') {
+				return 0, 0, true
+			}
+		} else {
+			x = saved
+			if x.ident() != "" {
+				for x.take(".") && x.ident() != "" {
+				}
+			}
+			end = x.pos
+		}
+	}
+	if !accept(end) {
+		return 0, 0, false
+	}
+	if a < b {
+		return a, b, true
+	}
+	return 0, 0, true
+}
+
 // The indexed label may start in the middle of a camelCase identifier.
 // Recover the destination field, including JavaScript private members.
 func (x expression) memberCopy(eq int) (int, int, bool) {
@@ -482,6 +558,9 @@ func codeAssignment(c candidate) (int, int, bool) {
 		}
 		x.pos = c.start
 	case '=':
+		if a, b, ok := comparisonCandidate(c, x); ok {
+			return a, b, true
+		}
 		if a, b, ok := x.memberCopy(c.fullStart + len(prefix) - 1); ok {
 			return a, b, true
 		}

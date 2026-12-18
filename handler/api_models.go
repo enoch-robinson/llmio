@@ -262,7 +262,8 @@ func UpdateModelOrder(c *gin.Context) {
 		common.InternalServerError(c, "Failed to update model order: "+err.Error())
 		return
 	}
-	service.InvalidateModelRouteCache()
+	// display_order 只影响模型展示顺序，路由解析、隐私绑定与缓存 key 均不读取；
+	// 这里失效路由缓存会触发 revokeDispatch，取消正在进行的受保护请求。
 
 	slog.Info("UpdateModelOrder", "count", len(modelIDs))
 	common.Success(c, map[string]any{"updated": len(modelIDs)})

@@ -79,7 +79,87 @@ func local(ctx context.Context, path string, data []byte, out any) error {
 	}
 	return nil
 }
-func (s *scanner) entities(p *compiled, text string) error {
+
+// Validated raw NER results may be shared by policies scanning the same scalar.
+// Entries live only for one rules call; exceeding the budget disables reuse so
+// later policies fall back to independent RPCs.
+const (
+	nerCacheBudget = 1 << 20
+	// A window entry holds a slice header plus slice bookkeeping.
+	nerWindowOverhead = 24
+	// An entity slot stores Start/End (2 words), the Kind string header
+	// (2 words) and Score (1 word): 40 bytes on 64-bit, rounded to 48 for
+	// alignment/allocator slack. Kind backing bytes are added separately.
+	nerEntityOverhead = 48
+)
+
+type nerCache struct {
+	windows  [][]entity
+	bytes    int
+	disabled bool
+}
+
+func (c *nerCache) get(i int) ([]entity, bool) {
+	if c == nil || c.disabled || i < 0 || i >= len(c.windows) {
+		return nil, false
+	}
+	return c.windows[i], true
+}
+
+func (c *nerCache) put(i int, entities []entity) {
+	if c == nil || c.disabled || i != len(c.windows) {
+		return
+	}
+	cost := nerWindowOverhead + cap(entities)*nerEntityOverhead
+	for _, e := range entities {
+		cost += len(e.Kind)
+	}
+	if c.bytes+cost > nerCacheBudget {
+		c.windows = nil
+		c.bytes = 0
+		c.disabled = true
+		return
+	}
+	c.windows = append(c.windows, entities)
+	c.bytes += cost
+}
+
+// A complete response always contains a non-nil slice (possibly empty).
+// A nil slice without an error means optional detection was unavailable.
+func (s *scanner) fetchEntities(p *compiled, text string) ([]entity, error) {
+	var result struct {
+		Entities []entity
+		Complete bool
+	}
+	// A long input or many tiny JSON fields must not create an
+	// unbounded series of individually time-limited RPCs.
+	err := error(Unavailable)
+	if s.plan.nerWindows < 256 && s.plan.nerTime < 10*time.Second {
+		s.plan.nerWindows++
+		at := time.Now()
+		err = local(s.ctx, "ner", []byte(text), &result)
+		s.plan.nerTime += time.Since(at)
+	}
+	if err != nil || !result.Complete || result.Entities == nil {
+		if p.NER == "required" || s.projection {
+			return nil, Unavailable
+		}
+		s.plan.Partial = true
+		s.plan.nerDown = true
+		return nil, nil
+	}
+	if len(result.Entities) > 4096 {
+		return nil, Limit
+	}
+	for _, e := range result.Entities {
+		if e.Start < 0 || e.End <= e.Start || e.End > len(text) || !entityKind.MatchString(e.Kind) || e.Score < 0 || e.Score > 1 || !utf8.ValidString(text[e.Start:e.End]) {
+			return nil, Unavailable
+		}
+	}
+	return result.Entities, nil
+}
+
+func (s *scanner) entities(p *compiled, text string, cache *nerCache) error {
 	if s.plan.nerDown && p.NER == "optional" {
 		if s.projection {
 			return Unavailable
@@ -87,39 +167,24 @@ func (s *scanner) entities(p *compiled, text string) error {
 		s.plan.Partial = true
 		return nil
 	}
-	for start := 0; start < len(text); {
+	for start, window := 0, 0; start < len(text); window++ {
 		end := min(start+1024, len(text))
 		for end < len(text) && !utf8.RuneStart(text[end]) {
 			end--
 		}
-		var result struct {
-			Entities []entity
-			Complete bool
+		if s.ctx.Err() != nil {
+			return Unavailable
 		}
-		// A long input or many tiny JSON fields must not create an
-		// unbounded series of individually time-limited RPCs.
-		err := error(Unavailable)
-		if s.plan.nerWindows < 256 && s.plan.nerTime < 10*time.Second {
-			s.plan.nerWindows++
-			at := time.Now()
-			err = local(s.ctx, "ner", []byte(text[start:end]), &result)
-			s.plan.nerTime += time.Since(at)
-		}
-		if err != nil || !result.Complete || result.Entities == nil {
-			if p.NER == "required" || s.projection {
-				return Unavailable
+		entities, cached := cache.get(window)
+		if !cached {
+			var err error
+			entities, err = s.fetchEntities(p, text[start:end])
+			if err != nil || entities == nil {
+				return err
 			}
-			s.plan.Partial = true
-			s.plan.nerDown = true
-			return nil
+			cache.put(window, entities)
 		}
-		if len(result.Entities) > 4096 {
-			return Limit
-		}
-		for _, e := range result.Entities {
-			if e.Start < 0 || e.End <= e.Start || e.End > end-start || !entityKind.MatchString(e.Kind) || e.Score < 0 || e.Score > 1 || !utf8.ValidString(text[start+e.Start:start+e.End]) {
-				return Unavailable
-			}
+		for _, e := range entities {
 			if e.Score >= p.Threshold && s.includesPersonal(p, e.Kind) {
 				s.hit(p, text, e.Kind, start+e.Start, start+e.End)
 			}

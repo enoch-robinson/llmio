@@ -3,6 +3,7 @@ package privacy
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 
@@ -88,6 +89,95 @@ func TestCredentialAssignmentSemantics(t *testing.T) {
 					return
 				}
 				got := gjson.GetBytes(out, "messages.0.content").String()
+				if tag := p.known[tc.sensitive]; tag == "" || got != strings.Replace(tc.text, tc.sensitive, tag, 1) {
+					t.Error("wrong masking span")
+				}
+				if checked, err := p.Recheck(t.Context(), out, "", 1, "m"); err != nil || !bytes.Equal(checked, out) {
+					t.Errorf("recheck changed payload: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestCredentialSourceComparisons(t *testing.T) {
+	long := strings.Repeat("line\n", 500)
+	for _, mode := range []string{"observe", "enforce"} {
+		cfg := policy()
+		cfg.Mode = mode
+		e, err := Compile(Config{
+			Policies: []Policy{cfg}, RetentionDays: 30,
+			Audit: AuditSettings{Level: "details", Days: 1},
+		}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name      string
+			text      string
+			sensitive string
+			counts    map[string]int
+		}{
+			{"short equality", "if (password === undefined) return;", "", nil},
+			{"short loose equality", "if (password == undefined) return;", "", nil},
+			{"apiKey comparison", "if (apiKey === undefined) return;", "", nil},
+			{"unspaced condition", "if(password===undefined)return;", "", nil},
+			{"python comparison", "if password == None:\n    return", "", nil},
+			{"property comparison", "if (config.password === expected.password) return;", "", nil},
+			{"long indexed", long + "if (password === undefined) return;", "", nil},
+			{"long apiKey", long + "if (apiKey === undefined) return;", "", nil},
+			{"fullwidth", "ｉｆ (ｐａｓｓｗｏｒｄ ＝＝＝ ｕｎｄｅｆｉｎｅｄ) return;", "", nil},
+			{"long fullwidth", long + "ｉｆ (ｐａｓｓｗｏｒｄ ＝＝＝ ｕｎｄｅｆｉｎｅｄ) return;", "", nil},
+			{"literal equality", `if (password === "hardcoded-secret") return;`, "hardcoded-secret", map[string]int{"SECRET": 1}},
+			{"literal loose equality", `if (password == 'hardcoded-secret') return;`, "hardcoded-secret", map[string]int{"SECRET": 1}},
+			{"literal no spaces", `if(password==="hardcoded-secret")return;`, "hardcoded-secret", map[string]int{"SECRET": 1}},
+			{"numeric equality", `if(password===123456)return;`, "123456", map[string]int{"SECRET": 1}},
+			{"numeric loose equality", `if (password == 123456) return;`, "123456", map[string]int{"SECRET": 1}},
+			{"numeric punctuation", `if (password === (123456)) return;`, "123456", map[string]int{"SECRET": 1}},
+			{"long numeric", long + `if (password == 123456) return;`, "123456", map[string]int{"SECRET": 1}},
+			{"fullwidth numeric", `if (ｐａｓｓｗｏｒｄ ＝＝＝ １２３４５６) return;`, "１２３４５６", map[string]int{"SECRET": 1}},
+			{"long literal", long + `if (password === "hardcoded-secret") return;`, "hardcoded-secret", map[string]int{"SECRET": 1}},
+			{"fullwidth literal", `if (ｐａｓｓｗｏｒｄ ＝＝＝ "hardcoded-secret") return;`, "hardcoded-secret", map[string]int{"SECRET": 1}},
+			{"fullwidth literal value", `if (ｐａｓｓｗｏｒｄ ＝＝＝ "ｓｅｃｒｅｔ１２３") return;`, "ｓｅｃｒｅｔ１２３", map[string]int{"SECRET": 1}},
+			{"apiKey literal", `if (apiKey === "hardcoded-secret") return;`, "hardcoded-secret", map[string]int{"API_KEY": 1, "SECRET": 1}},
+			{"independent bearer", `if (token === "Bearer abcdefghijklmnop") return;`, "Bearer abcdefghijklmnop", map[string]int{"SECRET": 1, "TOKEN": 1}},
+			{"independent provider key", `if (password === sk-1234567890abcdef) return;`, "sk-1234567890abcdef", map[string]int{"API_KEY": 1}},
+			{"comparison fallback", `if (password === config.password ?? "backup value") return;`, "backup value", map[string]int{"SECRET": 1}},
+			{"compact config", `TOKEN==abc`, "=abc", map[string]int{"SECRET": 1}},
+			{"compact numeric", `TOKEN==123456`, "=123456", map[string]int{"SECRET": 1}},
+			{"long compact config", long + `TOKEN==abc`, "=abc", map[string]int{"SECRET": 1}},
+			{"url query", `https://example.test/?token==abc`, "=abc", map[string]int{"SECRET": 1}},
+			{"url query plain", `https://example.test/?token=abc123`, "abc123", map[string]int{"SECRET": 1}},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				raw := contextPayload(t, tc.text)
+				p := e.Match(1, "m")
+				out := inspect(t, p, string(raw))
+				if !maps.Equal(p.Counts, tc.counts) {
+					t.Errorf("counts = %v, want %v", p.Counts, tc.counts)
+				}
+				if tc.sensitive == "" {
+					if p.trail != nil || !bytes.Equal(raw, out) {
+						t.Error("unexpected detection or change")
+					}
+					return
+				}
+				offset := strings.Index(tc.text, tc.sensitive)
+				if offset < 0 {
+					t.Fatalf("sensitive value %q missing from fixture", tc.sensitive)
+				}
+				if len(tc.counts) == 1 && tc.counts["SECRET"] == 1 {
+					if p.trail == nil || len(p.trail.hits) != 1 || p.trail.hits[0].Count != 1 || p.trail.hits[0].Offset != offset {
+						t.Error("expected a single audit hit at the literal value")
+					}
+				}
+				if mode == "observe" {
+					if !bytes.Equal(raw, out) {
+						t.Error("observe changed payload")
+					}
+					return
+				}
+				got := gjson.GetBytes(out, "content").String()
 				if tag := p.known[tc.sensitive]; tag == "" || got != strings.Replace(tc.text, tc.sensitive, tag, 1) {
 					t.Error("wrong masking span")
 				}

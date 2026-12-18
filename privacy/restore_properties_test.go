@@ -468,3 +468,74 @@ func TestRestoreSSELimitAndEOF(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreStreamMissingCounts(t *testing.T) {
+	const (
+		value   = "alice@example.org"
+		unknown = Prefix + "NOPE:complete]]"
+		partial = Prefix + "NOPE:partial"
+	)
+	shapes := []struct{ lane, prefix string }{{"c0", "A " + value + " "}, {"c0r", "R "}, {"c1", "B " + value + " "}}
+	want := map[string]string{}
+	for _, s := range shapes {
+		want[s.lane] = s.prefix + unknown + " " + partial
+	}
+	build := func(ta string) (map[string]string, string, string) {
+		masked, prefix := map[string]string{}, map[string]string{}
+		for _, s := range shapes {
+			prefix[s.lane] = strings.Replace(s.prefix, value, ta, 1)
+			masked[s.lane] = prefix[s.lane] + unknown + " " + partial
+		}
+		payload := fmt.Sprintf(`{"choices":[{"index":0,"message":{"content":%q,"refusal":%q}},{"index":1,"message":{"content":%q}}]}`, masked["c0"], masked["c0r"], masked["c1"])
+		half := len(unknown) / 2
+		stream := fmt.Sprintf(`data: {"choices":[{"index":0,"delta":{"content":%q,"refusal":%q}},{"index":1,"delta":{"content":%q}}]}`+"\n\n"+
+			`data: {"choices":[{"index":0,"delta":{"content":%q,"refusal":%q},"finish_reason":"stop"},{"index":1,"delta":{"content":%q},"finish_reason":"stop"}]}`+"\n\n"+`data: [DONE]`+"\n\n",
+			prefix["c0"]+unknown[:half], prefix["c0r"]+unknown[:half], prefix["c1"]+unknown[:half],
+			unknown[half:]+" "+partial, unknown[half:]+" "+partial, unknown[half:]+" "+partial)
+		return masked, payload, stream
+	}
+	t.Run("stream equals ordinary", func(t *testing.T) {
+		p, ta := terminalPlan(t)
+		_, payload, stream := build(ta)
+		p.Restored, p.Missing = 0, 0
+		restored, err := p.Restore([]byte(payload))
+		if err != nil || gjson.GetBytes(restored, "choices.0.message.content").Str != want["c0"] || p.Restored != 2 || p.Missing != 3 {
+			t.Fatalf("ordinary err=%v restored=%d missing=%d out=%s", err, p.Restored, p.Missing, restored)
+		}
+		p.Restored, p.Missing = 0, 0
+		lanes := parseSSELanes(terminalStream(t, p, stream))
+		for lane, text := range want {
+			if lanes[lane] != text {
+				t.Fatalf("lane %s = %q, want %q", lane, lanes[lane], text)
+			}
+		}
+		if p.Restored != 2 || p.Missing != 3 {
+			t.Fatalf("stream restored=%d missing=%d, want 2/3", p.Restored, p.Missing)
+		}
+	})
+	t.Run("no restore", func(t *testing.T) {
+		p, ta := terminalPlan(t)
+		masked, payload, stream := build(ta)
+		p.RestoreText = false
+		p.Restored, p.Missing = 0, 0
+		if _, err := p.Restore([]byte(payload)); err != nil || p.Restored != 0 || p.Missing != 0 {
+			t.Fatalf("ordinary no_restore err=%v restored=%d missing=%d", err, p.Restored, p.Missing)
+		}
+		lanes := parseSSELanes(terminalStream(t, p, stream))
+		for lane, text := range masked {
+			if lanes[lane] != text {
+				t.Fatalf("no_restore lane %s = %q, want %q", lane, lanes[lane], text)
+			}
+		}
+		if p.Restored != 0 || p.Missing != 0 {
+			t.Fatalf("stream no_restore restored=%d missing=%d", p.Restored, p.Missing)
+		}
+	})
+	t.Run("incomplete tail at end", func(t *testing.T) {
+		p, _ := terminalPlan(t)
+		out := terminalStream(t, p, sseChoice(0, "content", "keep "+partial, "\n")+"data: [DONE]\n\n")
+		if got := parseSSELanes(out)["c0"]; got != "keep "+partial || p.Missing != 0 {
+			t.Fatalf("c0=%q missing=%d", got, p.Missing)
+		}
+	})
+}

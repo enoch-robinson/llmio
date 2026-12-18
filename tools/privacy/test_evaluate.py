@@ -55,3 +55,23 @@ class RegressionTest(unittest.TestCase):
                 path.write_text(json.dumps(dict(row, gold=invalid)))
                 with self.assertRaisesRegex(SystemExit, "^Invalid local annotation at local-1:1$"):
                     local_corpus([path], io.StringIO())
+
+    def test_local_categories_match_go_builtins(self):
+        valid = {
+            "ADDRESS", "API_KEY", "BIRTHDAY", "CARD", "CREDENTIAL", "DB_PASSWORD",
+            "EMAIL", "IBAN", "ID", "MAC", "PASSPORT", "PASSWORD", "PERSON",
+            "PHONE", "PLATE", "PRIVATE_KEY", "SECRET", "SSN", "TOKEN", "USCC",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "categories.jsonl"
+            for kind in sorted(valid):
+                row = {"text": "demo", "gold": {kind: []}}
+                path.write_text(json.dumps(row))
+                normalized = io.StringIO()
+                self.assertEqual(local_corpus([path], normalized), [("local-1", 1, 1, "local-1")], kind)
+                self.assertEqual(json.loads(normalized.getvalue()), row)
+            for kind in ("INFRA", "MIXED", "REDACTED", "CREDENTAL", "CARD_TYPE",
+                         "CREDENTIAL_EXACT", "API_KEY_EXACT", ""):
+                path.write_text(json.dumps({"text": "demo", "gold": {kind: []}}))
+                with self.assertRaisesRegex(SystemExit, "^Invalid local annotation at local-1:1$"):
+                    local_corpus([path], io.StringIO())

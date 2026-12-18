@@ -43,6 +43,16 @@ const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
 const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'PASSPORT', 'ADDRESS', 'PERSON', 'PLATE', 'USCC', 'DB_PASSWORD']
 
+// Policy names are unique in a published config. Keep the selected policy by
+// name when reloading; version-matched deep links remain the initial fallback.
+function selectPolicyIndex(policies: Policy[], currentName: string | undefined, search: string, version: number) {
+  const params = new URLSearchParams(search)
+  const requested = Number(params.get('index'))
+  const linked = params.get('version') === String(version) && policies[requested] ? requested : -1
+  const named = currentName === undefined ? -1 : policies.findIndex(policy => policy.name === currentName)
+  return named >= 0 ? named : linked >= 0 ? linked : 0
+}
+
 function FieldExceptions({
   entries,
   update,
@@ -322,8 +332,8 @@ function PolicyEditor({
 }
 
 type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; feedback?: boolean; until?: string }
-function Activity({ lost, overview, routes, selection, select, openAudit }: {
-  lost: number; overview?: boolean; routes: Route[]; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
+function Activity({ lost, overview, routes, version, selection, select, openAudit }: {
+  lost: number; overview?: boolean; routes: Route[]; version?: number; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
 }) {
   const { t } = useTranslation('privacy')
   const [clearing, setClearing] = useState(false)
@@ -496,7 +506,7 @@ function Activity({ lost, overview, routes, selection, select, openAudit }: {
         )}
         {overview ? <Suspense fallback={<Loading />}>
           {stats && stats.checked > 0 && <PrivacyAnalysis stats={stats} days={days} key={stats.until} drill={drill} />}
-          <RouteCoverage routes={routes} drill={drill} />
+          <RouteCoverage routes={routes} drill={drill} refreshKey={`${version ?? ''}:${revision}`} />
         </Suspense> : stats && stats.checked > 0 && <>
         <Table>
           <TableHeader>
@@ -642,7 +652,8 @@ export default function PrivacyPage() {
     }
   }, [pending]))
   const hasSnapshotRef = useRef(false)
-  const load = useCallback(async (manual = false) => {
+  const publishedName = snapshot?.config.policies[index]?.name
+  const load = useCallback(async (manual = false, preferredName?: string) => {
     if (manual) {
       setReloading(true)
       setReloadResult('idle')
@@ -657,9 +668,7 @@ export default function PrivacyPage() {
       setSnapshot(s)
       setConfig(s.config)
       setJsonDraft(undefined)
-      const params = new URLSearchParams(window.location.search)
-      const requested = Number(params.get('index'))
-      setIndex(params.get('version') === String(s.version) && s.config.policies[requested] ? requested : 0)
+      setIndex(selectPolicyIndex(s.config.policies, preferredName, window.location.search, s.version))
       setGeneration((n) => n + 1)
       setFailed(false)
       if (manual) setReloadResult('success')
@@ -686,7 +695,7 @@ export default function PrivacyPage() {
         body: JSON.stringify(rollback ? { rollback } : { config }),
       })
       toast.success(t('saved'))
-      await load()
+      await load(false, rollback ? publishedName : config?.policies[index]?.name)
     } catch (error) {
       toast.error(t(error instanceof Error && error.message.includes('409') ? 'conflict' : 'error'))
     } finally {
@@ -697,7 +706,7 @@ export default function PrivacyPage() {
     return (
       <div role="alert" className="grid justify-items-start gap-4 p-6">
         {t('loadError')}
-        <Button variant="outline" onClick={() => void load()}>
+        <Button variant="outline" onClick={() => void load(false, publishedName)}>
           {t('reload')}
         </Button>
       </div>
@@ -751,7 +760,7 @@ export default function PrivacyPage() {
       <PrivacyConfirm open={blocker.state === 'blocked'} action={t('leaveDraft')} description={t('discardDraft')}
         cancel={() => blocker.reset?.()} confirm={() => blocker.proceed?.()} />
       <PrivacyConfirm open={confirmReload} action={t('reload')} description={t('discardDraft')}
-        cancel={() => setConfirmReload(false)} confirm={() => { setConfirmReload(false); void load(true) }} />
+        cancel={() => setConfirmReload(false)} confirm={() => { setConfirmReload(false); void load(true, publishedName) }} />
       <PrivacyConfirm open={confirmPublish} action={t('publish')}
         description={t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })}
         cancel={() => setConfirmPublish(false)} confirm={() => { setConfirmPublish(false); void publish() }} />
@@ -765,7 +774,7 @@ export default function PrivacyPage() {
             loadingLabel={t('reloading')}
             successLabel={t('reloaded')}
             errorLabel={t('reloadFailed')}
-            onClick={() => pending ? setConfirmReload(true) : void load(true)}
+            onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}
           />
           <Button disabled={busy || reloading || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
             <ShieldCheck />
@@ -946,7 +955,7 @@ export default function PrivacyPage() {
             </aside>
           </TabsContent>
           <TabsContent value="overview" className="min-w-0">
-            <Activity overview routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
+            <Activity overview routes={snapshot.routes} version={snapshot.version} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
           </TabsContent>
           <TabsContent value="events" className="min-w-0">
             <Activity routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />

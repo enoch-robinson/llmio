@@ -59,9 +59,12 @@ function Distribution({ rows }: { rows: [string, number][] }) {
 
 type Drill = (field: string, value: string, slow?: boolean) => void
 
-export function RouteCoverage({ routes, drill }: { routes: Route[]; drill: Drill }) {
+export function RouteCoverage({ routes, drill, refreshKey }: {
+  routes: Route[]; drill: Drill; refreshKey?: string | number
+}) {
   const { t } = useTranslation('privacy')
-  const coverage = usePrivacyCoverage('association_ids', routes.map(r => ({ ID: r.id, Status: r.enabled })))
+  const coverage = usePrivacyCoverage('association_ids',
+    routes.map(r => ({ ID: r.id, Name: r.model, Status: r.enabled, ProviderID: r.provider_id })), refreshKey)
   const enabled = routes.filter(r => r.enabled)
   const missing = enabled.filter(r => !coverage(r.id).coverage?.enforce)
   const failed = enabled.some(r => coverage(r.id).failed)

@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -134,4 +135,81 @@ func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 	if textDelta.String() != textWant {
 		t.Fatalf("text delta concatenation = %q, want %q", textDelta.String(), textWant)
 	}
+}
+
+func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
+	const email, tool, callID = "responses.space@example.org", "send", "call_space_1"
+	quote := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	setup := func(t *testing.T) (*Plan, string) {
+		cfg := policy()
+		cfg.Tools = []Permission{{Tool: tool, Path: "/address", Kind: "EMAIL"}}
+		plan := engineFor(t, cfg).Match(1, "m")
+		return plan, gjson.GetBytes(inspect(t, plan, fmt.Sprintf(`{"text":%q}`, email)), "text").Str
+	}
+	added := fmt.Sprintf(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":""}}`, callID, callID, tool)
+	delta := func(text string) string {
+		return fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":%q,"delta":%s}`, callID, quote(text))
+	}
+	done := func(args string) string {
+		return fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q,"arguments":%s}`, callID, tool, quote(args))
+	}
+	run := func(plan *Plan, events ...string) (string, error) {
+		out, _, err := runSSE(plan, func(s *Stream) error {
+			_, err := s.Write([]byte("data: " + strings.Join(events, "\n\ndata: ") + "\n\n"))
+			return err
+		})
+		return out, err
+	}
+	argsOf := func(tag string) string { return fmt.Sprintf(`{"address":%q}`, tag) }
+	replace := func(s, old, new string) string { return strings.Replace(s, old, new, 1) }
+	missing := fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q}`, callID, tool)
+	t.Run("trailing JSON whitespace", func(t *testing.T) {
+		plan, tag := setup(t)
+		args := argsOf(tag)
+		out, err := run(plan, added, delta(args), delta(" \n\t"), done(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames := parseResponsesSSE(t, out)
+		want := argsOf(email)
+		got := frames[1].Get("delta").Str + frames[2].Get("delta").Str
+		if len(frames) != 4 || got != want+" \n\t" || frames[3].Get("arguments").Str != want || !gjson.Valid(got) || gjson.Get(got, "address").Str != email {
+			t.Fatalf("frames=%d delta=%q out=%s", len(frames), got, out)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		events func(string) []string
+	}{
+		{"missing arguments", func(string) []string { return []string{added, missing} }},
+		{"whitespace only", func(args string) []string { return []string{added, delta(" \n\t"), done(args)} }},
+		{"whitespace done", func(string) []string { return []string{added, done(" \n\t")} }},
+		{"non-JSON whitespace", func(args string) []string { return []string{added, delta(args), delta("\v")} }},
+		{"invalid JSON", func(args string) []string { return []string{added, delta(`{"address":`), done(args)} }},
+		{"identity conflict", func(args string) []string { return []string{added, replace(delta(args), callID, "call_other")} }},
+		{"name conflict", func(args string) []string {
+			return []string{added, delta(args), replace(done(args), `"name":"`+tool+`"`, `"name":"other"`)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, tag := setup(t)
+			if _, err := run(plan, tc.events(argsOf(tag))...); err != BadResponse {
+				t.Fatalf("err=%v, want BadResponse", err)
+			}
+		})
+	}
+	t.Run("whitespace byte limit", func(t *testing.T) {
+		plan, tag := setup(t)
+		chunk := strings.Repeat(" ", 800<<10)
+		if _, err := run(plan, added, delta(argsOf(tag)), delta(chunk), delta(chunk), delta(chunk)); err != Limit {
+			t.Fatalf("err=%v, want Limit", err)
+		}
+	})
+	t.Run("tools disabled passthrough", func(t *testing.T) {
+		plan, _ := terminalPlan(t)
+		tail := `{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":"msg_pass","delta":"end["}`
+		if _, err := run(plan, tail, missing); err != nil {
+			t.Fatalf("tools disabled rejected passthrough: %v", err)
+		}
+	})
 }
