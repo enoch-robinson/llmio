@@ -40,13 +40,25 @@ func (p *Plan) expand(text string) (string, error) {
 			}
 			b.WriteString(v.Value)
 			p.Restored++
-		} else {
-			b.WriteString(text[:j])
-			p.Missing++
+			text = text[j:]
+			continue
 		}
+		// Preserve unknown text without letting an unfinished lookalike
+		// swallow a complete active tag nested before its first "]]".
+		if next := strings.Index(text[len(Prefix):j], Prefix); next >= 0 {
+			next += len(Prefix)
+			b.WriteString(text[:next])
+			text = text[next:]
+			continue
+		}
+		b.WriteString(text[:j])
+		p.Missing++
 		text = text[j:]
 	}
 	b.WriteString(text)
+	if b.Len() > maxBody {
+		return "", Limit
+	}
 	return b.String(), nil
 }
 func (p *Plan) Restore(body []byte) ([]byte, error) {
@@ -384,7 +396,7 @@ type Stream struct {
 	line, frame         []byte
 	tails, names, items map[string]string
 	tools               toolBindings
-	done                bool
+	done, pendingCR     bool
 	args                map[string]*strings.Builder
 	bytes               int
 	events              int
@@ -506,29 +518,61 @@ func (s *Stream) flushTails() error {
 	}
 	return nil
 }
+func (s *Stream) endLine() error {
+	blank := bytes.Equal(s.line, []byte("\n")) || bytes.Equal(s.line, []byte("\r")) || bytes.Equal(s.line, []byte("\r\n"))
+	s.frame = append(s.frame, s.line...)
+	s.line = s.line[:0]
+	if blank {
+		if err := s.emit(); err != nil {
+			return err
+		}
+		s.frame = s.frame[:0]
+	}
+	return nil
+}
 func (s *Stream) Write(data []byte) (int, error) {
 	n := len(data)
 	for len(data) > 0 {
-		i := bytes.IndexByte(data, '\n')
-		if i < 0 {
-			i = len(data) - 1
-		}
-		if len(s.frame)+len(s.line)+i >= 1<<20 {
-			return 0, Limit
-		}
-		s.line = append(s.line, data[:i+1]...)
-		data = data[i+1:]
-		if s.line[len(s.line)-1] != '\n' {
-			continue
-		}
-		blank := bytes.Equal(s.line, []byte("\n")) || bytes.Equal(s.line, []byte("\r\n"))
-		s.frame = append(s.frame, s.line...)
-		s.line = s.line[:0]
-		if blank {
-			if err := s.emit(); err != nil {
+		if s.pendingCR {
+			s.pendingCR = false
+			if data[0] == '\n' {
+				if len(s.frame)+len(s.line) >= 1<<20 {
+					return 0, Limit
+				}
+				s.line = append(s.line, '\n')
+				data = data[1:]
+			}
+			if err := s.endLine(); err != nil {
 				return 0, err
 			}
-			s.frame = s.frame[:0]
+			continue
+		}
+		i := bytes.IndexAny(data, "\r\n")
+		if i < 0 {
+			if len(s.frame)+len(s.line)+len(data)-1 >= 1<<20 {
+				return 0, Limit
+			}
+			s.line = append(s.line, data...)
+			break
+		}
+		k := i + 1
+		if data[i] == '\r' {
+			if i+1 < len(data) && data[i+1] == '\n' {
+				k++
+			} else if i+1 == len(data) {
+				s.pendingCR = true
+			}
+		}
+		if len(s.frame)+len(s.line)+k-1 >= 1<<20 {
+			return 0, Limit
+		}
+		s.line = append(s.line, data[:k]...)
+		data = data[k:]
+		if s.pendingCR {
+			break
+		}
+		if err := s.endLine(); err != nil {
+			return 0, err
 		}
 	}
 	return n, nil
@@ -536,8 +580,20 @@ func (s *Stream) Write(data []byte) (int, error) {
 func (s *Stream) emit() error {
 	var data, other []byte
 	var multi bool
-	for line := range bytes.SplitSeq(s.frame, []byte("\n")) {
-		line = bytes.TrimSuffix(line, []byte("\r"))
+	frame := s.frame
+	for len(frame) > 0 {
+		i := bytes.IndexAny(frame, "\r\n")
+		line := frame
+		if i < 0 {
+			frame = nil
+		} else {
+			line = frame[:i]
+			if frame[i] == '\r' && i+1 < len(frame) && frame[i+1] == '\n' {
+				frame = frame[i+2:]
+			} else {
+				frame = frame[i+1:]
+			}
+		}
 		if b, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			if data != nil {
 				if !multi {
@@ -604,6 +660,12 @@ func (s *Stream) emit() error {
 	return err
 }
 func (s *Stream) Finish() error {
+	if s.pendingCR {
+		s.pendingCR = false
+		if err := s.endLine(); err != nil {
+			return err
+		}
+	}
 	if s.events == 0 || len(s.line) > 0 || len(s.frame) > 0 || len(s.args) > 0 {
 		return BadResponse
 	}
