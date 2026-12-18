@@ -38,12 +38,7 @@ func TestEnhancedRecognition(t *testing.T) {
 				p := e.Match(1, "m")
 				out := inspect(t, p, string(raw))
 				tag := p.known[tc.value]
-				want := 1
-				// Preserve the two existing assignment rules on quoted values.
-				if tc.before == `token = "` {
-					want = 2
-				}
-				if tag == "" || p.Counts[tc.kind] != want || len(p.Counts) != 1 || gjson.GetBytes(out, "content").Str != pad+tc.before+tag+tc.after {
+				if tag == "" || p.Counts[tc.kind] != 1 || len(p.Counts) != 1 || gjson.GetBytes(out, "content").Str != pad+tc.before+tag+tc.after {
 					t.Errorf("%s: %v (%d bytes)", tc.value, p.Counts, len(text))
 					break
 				}

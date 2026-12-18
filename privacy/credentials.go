@@ -463,10 +463,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 			if hasAPI && r.hinted(&authHint) {
 				s.applyAt(r, "API_KEY", starts, authRule, nil)
 			}
-			if flags&flagQuote != 0 {
-				s.applyAt(r, "SECRET", starts, quotedRule, nil)
-			}
-			s.applyAt(r, "SECRET", starts, assignmentRule, assignmentCandidate)
+			s.credentialAssignments(r, starts)
 			if r.possible("mnemonic", "seed", "助记词") {
 				s.applyAt(r, "PRIVATE_KEY", starts, wordsRule, nil)
 			}

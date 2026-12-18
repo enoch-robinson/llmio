@@ -221,6 +221,226 @@ func (x *expression) value() (int, int, bool) {
 	return 0, 0, false
 }
 
+// The indexed label may start in the middle of a camelCase identifier.
+// Recover the destination field, including JavaScript private members.
+func (x expression) memberCopy(eq int) (int, int, bool) {
+	left := strings.TrimRight(x.text[:eq], " \t")
+	i := len(left)
+	for i > 0 && (asciiLetter(left[i-1]) || decimal(left[i-1]) || left[i-1] == '_') {
+		i--
+	}
+	if i == len(left) || decimal(left[i]) {
+		return 0, 0, false
+	}
+	field := left[i:]
+	private := i > 0 && left[i-1] == '#'
+	if private {
+		i--
+	}
+	if i < 2 || left[i-1] != '.' || !(asciiLetter(left[i-2]) || left[i-2] == '_' || decimal(left[i-2])) {
+		return 0, 0, false
+	}
+	dot := i - 1
+	receiverStart := dot
+	for receiverStart > 0 {
+		b := left[receiverStart-1]
+		if asciiLetter(b) || decimal(b) || b == '_' || b == '$' || b == '#' || b == '.' {
+			receiverStart--
+			continue
+		}
+		break
+	}
+	receiver := left[receiverStart:dot]
+	if receiver == "" || receiver[0] == '.' || receiver[len(receiver)-1] == '.' {
+		return 0, 0, false
+	}
+	// Matching field names alone also occur in dotted configuration.
+	// Require an expression boundary with independent evidence of code.
+	if x.ident() == "" || !x.take(".") {
+		return 0, 0, false
+	}
+	for {
+		x.take("#")
+		part := x.ident()
+		if part == "" {
+			return 0, 0, false
+		}
+		if !x.take(".") {
+			if part != field {
+				return 0, 0, false
+			}
+			break
+		}
+	}
+	x.space()
+	rest := x.rest()
+	semicolon := strings.HasPrefix(rest, ";") || strings.HasPrefix(rest, "??") || strings.HasPrefix(rest, "||")
+	if !private && !semicolon {
+		if x.pos < len(x.text) && strings.IndexByte("\r\n})//#", x.text[x.pos]) < 0 {
+			return 0, 0, false
+		}
+		// Dotted configuration can also copy the same field name. Without
+		// a terminator, require an explicit spaced assignment plus either a
+		// multi-segment camelCase sensitive member or local source context.
+		if !spacedAssignment(x.text, eq) || !(camelSensitiveMember(field) || memberSourceContext(x.text, eq, receiver)) {
+			return 0, 0, false
+		}
+	}
+	return x.reference(true)
+}
+
+func spacedAssignment(text string, eq int) bool {
+	return eq > 0 && eq+1 < len(text) &&
+		(text[eq-1] == ' ' || text[eq-1] == '\t') &&
+		(text[eq+1] == ' ' || text[eq+1] == '\t')
+}
+
+func camelSensitiveMember(field string) bool {
+	transition := false
+	for i := 1; i < len(field); i++ {
+		if field[i] >= 'A' && field[i] <= 'Z' &&
+			(field[i-1] >= 'a' && field[i-1] <= 'z' || decimal(field[i-1])) {
+			transition = true
+			break
+		}
+	}
+	return transition && assignmentEnd.MatchString(field)
+}
+
+func assignmentLineBounds(text string, eq int) (start, end int) {
+	start = strings.LastIndexByte(text[:eq], '\n') + 1
+	end = len(text)
+	if i := strings.IndexByte(text[eq:], '\n'); i >= 0 {
+		end = eq + i
+	}
+	return start, end
+}
+
+func leadingIndent(line string) int {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+var memberFuncHeader = regexp.MustCompile(`\A(?:` +
+	`(?:(?:export|default|async)[ \t]+)*function\b[^{}]*\{` +
+	`|(?:export[ \t]+)?(?:const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(?:async[ \t]+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=>[^{}]*\{` +
+	`|(?:(?:public|private|protected|static|async|get|set|override)[ \t]+)*[A-Za-z_$][A-Za-z0-9_$]*[ \t]*\([^)]*\)[ \t]*(?::[^{}]+)?\{` +
+	`)\z`)
+
+func functionHeader(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "async def ") {
+		if i := strings.IndexByte(trimmed, '#'); i >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:i])
+		}
+		return strings.HasSuffix(trimmed, ":")
+	}
+	for _, kw := range []string{"if", "for", "while", "switch", "catch", "with"} {
+		if strings.HasPrefix(trimmed, kw) {
+			if rest := strings.TrimLeft(trimmed[len(kw):], " \t"); strings.HasPrefix(rest, "(") {
+				return false
+			}
+		}
+	}
+	return memberFuncHeader.MatchString(trimmed)
+}
+
+func previousLine(text string, lineStart int) (string, int, bool) {
+	if lineStart == 0 {
+		return "", 0, false
+	}
+	end := lineStart - 1
+	if end > 0 && text[end-1] == '\r' {
+		end--
+	}
+	limit := max(0, end-512)
+	j := strings.LastIndexByte(text[limit:end], '\n')
+	if j < 0 {
+		if limit > 0 {
+			return "", 0, false
+		}
+		line := text[:end]
+		return line, leadingIndent(line), true
+	}
+	line := text[limit+j+1 : end]
+	return line, leadingIndent(line), true
+}
+
+var constructionCall = regexp.MustCompile(`\A[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*[ \t]*\(`)
+
+func declaresReceiver(line, receiver string) bool {
+	line = strings.TrimSpace(line)
+	if receiver == "" || line == "" {
+		return false
+	}
+	for _, kw := range []string{"export ", "const ", "let ", "var "} {
+		if strings.HasPrefix(line, kw) {
+			line = strings.TrimSpace(line[len(kw):])
+			break
+		}
+	}
+	if !strings.HasPrefix(line, receiver) {
+		return false
+	}
+	rest := line[len(receiver):]
+	if rest == "" {
+		return false
+	}
+	switch rest[0] {
+	case ' ', '\t', ':', '=':
+	default:
+		return false
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	switch {
+	case strings.HasPrefix(rest, "=="):
+		return false
+	case strings.HasPrefix(rest, "="):
+		rest = rest[1:]
+	case strings.HasPrefix(rest, ":"):
+		rest = rest[1:]
+		eq := strings.IndexByte(rest, '=')
+		if eq < 0 || strings.HasPrefix(rest[eq:], "==") {
+			return false
+		}
+		rest = rest[eq+1:]
+	default:
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return false
+	}
+	if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") ||
+		strings.HasPrefix(rest, "new ") || strings.HasPrefix(rest, "await ") {
+		return true
+	}
+	return constructionCall.MatchString(rest)
+}
+
+func memberSourceContext(text string, eq int, receiver string) bool {
+	start, end := assignmentLineBounds(text, eq)
+	prev, prevIndent, ok := previousLine(text, start)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(prev)
+	if trimmed == "" {
+		return false
+	}
+	curIndent := leadingIndent(text[start:end])
+	if curIndent > 0 && curIndent > prevIndent && functionHeader(trimmed) {
+		return true
+	}
+	return declaresReceiver(trimmed, receiver)
+}
+
 func codeAssignment(c candidate) (int, int, bool) {
 	left := c.text[c.fullStart:c.start]
 	prefix := strings.TrimRight(left, " \t")
@@ -262,6 +482,9 @@ func codeAssignment(c candidate) (int, int, bool) {
 		}
 		x.pos = c.start
 	case '=':
+		if a, b, ok := x.memberCopy(c.fullStart + len(prefix) - 1); ok {
+			return a, b, true
+		}
 		// Compact dotenv values can themselves contain dots and parentheses.
 		if len(prefix) == len(left) && !strings.HasSuffix(prefix, " =") && !strings.HasSuffix(prefix, ":=") &&
 			!strings.HasPrefix(x.rest(), "os.environ.get(") && !strings.HasPrefix(x.rest(), "os.getenv(") &&

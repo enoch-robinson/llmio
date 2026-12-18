@@ -374,6 +374,50 @@ func TestAuthorizationValuePropagation(t *testing.T) {
 	}
 }
 
+func TestQuotedBearerProtectionBoundary(t *testing.T) {
+	const value = "syntheticBearerValue42"
+	text := value + ` password: "Bearer ` + value + `" ` + value
+	raw, _ := json.Marshal(map[string]string{"content": text})
+	full := "Bearer " + value
+
+	cfg := policy()
+	cfg.Actions = map[string]Action{"TOKEN": {Action: "warn"}}
+	p := engineFor(t, cfg).Match(1, "m")
+	out := inspect(t, p, string(raw))
+	if tag := p.known[full]; tag == "" || bytes.Contains(out, []byte(full)) {
+		t.Fatalf("quoted Bearer escaped masking: %s", out)
+	}
+
+	cfg.Allow = map[string][]string{"SECRET": {full}}
+	p = engineFor(t, cfg).Match(1, "m")
+	out = inspect(t, p, string(raw))
+	inner := p.known[value]
+	if inner == "" || p.values[inner].Kind != "SECRET" {
+		t.Fatalf("allowed full value exposed inner value: %s", out)
+	}
+	if got, want := gjson.GetBytes(out, "content").Str, strings.ReplaceAll(text, value, inner); got != want {
+		t.Fatalf("inner value did not propagate to copies: %s", out)
+	}
+
+	// The quoted span can be exactly one block, even though it is only a
+	// substring of the concatenated message. An exception for that block
+	// must not apply to the inner value.
+	cfg.Allow = nil
+	cfg.FieldAllow = []FieldException{{"header", "SECRET", "/content/1/text", full}}
+	blocks := `{"content":[{"text":"password: \""},{"text":"` + full + `"},{"text":"\""}]}`
+	p = engineFor(t, cfg).Match(1, "m")
+	out = inspect(t, p, blocks)
+	if tag := p.known[value]; tag == "" || gjson.GetBytes(out, "content.1.text").Str != "Bearer "+tag {
+		t.Error("whole-block exception changed inner credential protection")
+	}
+
+	cfg = policy()
+	cfg.Actions = map[string]Action{"TOKEN": {Action: "block"}}
+	if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+		t.Fatalf("independent TOKEN block lost: %v", err)
+	}
+}
+
 func TestPrivacyAPIKeySchemePolicies(t *testing.T) {
 	for _, kind := range []string{"SECRET", "API_KEY"} {
 		cfg := policy()
