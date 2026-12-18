@@ -52,6 +52,9 @@ const RANGE_HOURS: Record<HomeRange, number | "today"> = {
  */
 const HOME_REFRESH_SECONDS = [0, 10, 30, 60, 300]
 
+/** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
+const DASH = "—"
+
 /** 范围 → 后端接受的秒级时间戳。 */
 function rangeToQuery(key: HomeRange): { from: string; to: string } {
   const now = new Date()
@@ -247,9 +250,16 @@ export default function Home() {
 
             <KpiRow stats={stats!} />
 
+            {stats!.kpi.mixedCurrency && (
+              <div className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-sm">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
+                <span className="text-status-warning-ink">{t("home:kpi.cost_mixed")}</span>
+              </div>
+            )}
+
             {/* 趋势拆成三张单轴图。原实现把请求数与 Token 放一张图用双轴，
                 那会凭空造出数据里没有的相关性（规范里的头号禁项）。成本同样
-                独立成图——它又是一个量级。 */}
+                独立成图——它又是一个量级。混币时成本不可合计，整张图隐藏。 */}
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
               <Panel title={t("home:trend.requests")}>
                 <RequestTrendChart data={stats!.trend} />
@@ -257,13 +267,15 @@ export default function Home() {
               <Panel title={t("home:trend.tokens")}>
                 <TokenTrendChart data={stats!.trend} />
               </Panel>
-              <Panel
-                className="xl:col-span-2 2xl:col-span-1"
-                title={t("home:trend.cost")}
-              >
-                <CostTrendChart data={stats!.trend} currency={stats!.kpi.currency} />
-                <p className="mt-1 text-center text-xs text-muted-foreground">{t("home:kpi.cost_hint")}</p>
-              </Panel>
+              {!stats!.kpi.mixedCurrency && (
+                <Panel
+                  className="xl:col-span-2 2xl:col-span-1"
+                  title={t("home:trend.cost")}
+                >
+                  <CostTrendChart data={stats!.trend} currency={stats!.kpi.currency} />
+                  <p className="mt-1 text-center text-xs text-muted-foreground">{t("home:kpi.cost_hint")}</p>
+                </Panel>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
@@ -354,12 +366,17 @@ function HeroRow({
 function KpiRow({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation("home")
   const k = stats.kpi
+  // 成功率的分母是 success + failed（不含在途）；没有已完成请求时不写成 0%。
+  const hasFinished = k.finished > 0 && k.success + k.failed > 0
+  // 延迟与吞吐只在成功请求上统计；没有成功样本时不写成 0s / 0.0。
+  const hasSuccess = k.success > 0
+  const hasPrompt = k.promptTokens > 0
 
   const items: { label: string; value: string; hint?: string }[] = [
     { label: t("kpi.requests"), value: formatNumber(k.total) },
     {
       label: t("kpi.success_rate"),
-      value: formatPercent(k.successRate),
+      value: hasFinished ? formatPercent(k.successRate) : DASH,
       hint: t("kpi.success_rate_hint"),
     },
     {
@@ -372,7 +389,7 @@ function KpiRow({ stats }: { stats: StatsResult }) {
     },
     {
       label: t("kpi.cache_hit"),
-      value: formatPercent(k.cacheHitRate),
+      value: hasPrompt ? formatPercent(k.cacheHitRate) : DASH,
       hint: t("kpi.cache_hit_hint", {
         cached: formatNumber(k.cachedTokens),
         prompt: formatNumber(k.promptTokens),
@@ -383,13 +400,22 @@ function KpiRow({ stats }: { stats: StatsResult }) {
       value: formatNumber(k.totalRetries),
       hint: t("kpi.retries_hint", { avg: k.avgRetries.toFixed(2) }),
     },
-    { label: t("kpi.avg_tps"), value: stats.latency.tps.avg.toFixed(1) },
-    { label: t("kpi.first_chunk_p50"), value: formatSeconds(stats.latency.firstChunk.p50) },
+    { label: t("kpi.avg_tps"), value: hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH },
     {
-      label: t("kpi.cost"),
-      value: formatCost(k.cost, k.currency),
-      hint: t("kpi.cost_hint"),
+      label: t("kpi.first_chunk_p50"),
+      value: hasSuccess ? formatSeconds(stats.latency.firstChunk.p50) : DASH,
     },
+    // 混币时 cost 仍保留 API 兼容的原始数值，但不是可用金额（也不是被置 0）：
+    // 各币种不可相加，不展示金额，只留上方提示。
+    ...(k.mixedCurrency
+      ? []
+      : [
+          {
+            label: t("kpi.cost"),
+            value: formatCost(k.cost, k.currency),
+            hint: t("kpi.cost_hint"),
+          },
+        ]),
   ]
 
   return (
@@ -419,6 +445,7 @@ function KpiRow({ stats }: { stats: StatsResult }) {
 function PercentileRow({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation("home")
   const l = stats.latency.firstChunk
+  const hasSuccess = stats.kpi.success > 0
   const cells = [
     { label: t("latency.p50"), v: l.p50 },
     { label: t("latency.p90"), v: l.p90 },
@@ -430,7 +457,9 @@ function PercentileRow({ stats }: { stats: StatsResult }) {
       {cells.map((c) => (
         <div key={c.label}>
           <div className="text-[11px] text-muted-foreground">{c.label}</div>
-          <div className="reading text-sm font-medium">{formatSeconds(c.v)}</div>
+          <div className="reading text-sm font-medium">
+            {hasSuccess ? formatSeconds(c.v) : DASH}
+          </div>
         </div>
       ))}
     </div>

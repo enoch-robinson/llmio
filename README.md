@@ -396,9 +396,17 @@ chart styles are kept per source and per item in the browser, not on the server.
   request name / User-Agent), latency (first-chunk distribution and percentiles, TPS and proxy time, TPS
   and slowest leaderboards), errors (grouped by category with the affected upstreams, models and samples),
   and model performance (nine sortable columns, switchable between model / provider / model × provider).
-- **Filters**: provider, model, key, request name, User-Agent and status; status and key match exactly,
-  the rest by substring. Filter options are fetched once for the same window and do not change with the
-  current selection.
+- **Filters**: provider, upstream model, key ID, request name, User-Agent and status all match exactly.
+  Options come from the unfiltered window.
+- **Agent handoff**: copy a Markdown summary of the loaded results or preview and copy JSON. The browser
+  generates the summary without sending it to a model. It includes aggregates, timestamps and anonymous
+  groups, not request bodies, raw errors or filter values. Review before sharing: volume and cost can
+  themselves be sensitive.
+- **Previous period**: fetch the immediately preceding interval of equal duration with the same filters
+  on demand. For example, 00:00–10:00 today compares with 14:00 yesterday–00:00 today, not all of
+  yesterday. Truncated windows do not represent full-period totals.
+- **Billing**: when `kpi.mixedCurrency` is `true`, ignore all `cost` fields in the response. Legacy
+  numbers are preserved for compatibility, not converted. Filter to a single currency before comparing costs.
 - **Detail limit**: at most 200,000 logs are loaded per request; when the limit is hit, the page shows a
   truncation notice at the top.
 

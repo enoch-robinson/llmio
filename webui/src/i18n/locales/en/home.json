@@ -30,7 +30,8 @@
     "avg_tps": "Avg TPS",
     "first_chunk_p50": "First chunk P50",
     "cost": "Cost",
-    "cost_hint": "Summed from per-request price snapshots"
+    "cost_hint": "Summed from per-request price snapshots",
+    "cost_mixed": "Costs span multiple currencies and cannot be summed; filter to a single currency to view them"
   },
   "trend": {
     "title": "Trend",

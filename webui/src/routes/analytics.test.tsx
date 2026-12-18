@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -12,6 +12,11 @@ import {
   type StatsResult,
 } from "@/lib/api"
 import type { StatsQuery } from "@/lib/api"
+import {
+  ANALYTICS_CACHE_TTL_MS,
+  canRenderSnapshot,
+  TtlLruCache,
+} from "@/lib/analytics-snapshot"
 
 // 页面的三个数据来源全部来自这一个模块，在这里切断即断开了页面的全部 IO。
 // api.ts 的其余导出（类型与别的端点）保持真实——类型在运行时不存在，
@@ -20,6 +25,27 @@ vi.mock("@/lib/api", () => ({
   getStats: vi.fn(),
   getStatsGranularities: vi.fn(),
   getAuthKeysList: vi.fn(),
+}))
+
+// 交接组件由自己的测试覆盖；这里只需要断言页面在什么条件下把它挂上来、
+// 传进去的 stats/filter/view 是否是当前快照。
+vi.mock("@/components/agent-snapshot", () => ({
+  AgentSnapshot: ({
+    stats,
+    filter,
+    view,
+  }: {
+    stats: { kpi: { total: number } }
+    filter: unknown
+    view: string
+  }) => (
+    <div
+      data-testid="agent-snapshot"
+      data-total={stats.kpi.total}
+      data-filter={JSON.stringify(filter)}
+      data-view={view}
+    />
+  ),
 }))
 
 const mocked = {
@@ -242,6 +268,41 @@ describe("分析页 · 有数据", () => {
     expect(screen.getByText(/\$0\.1200/)).toBeInTheDocument()
   })
 
+  it("输入 Token 为 0 时缓存命中率显示不适用占位，而不是 0%", async () => {
+    mocked.getStats.mockResolvedValue(
+      fixture({
+        kpi: {
+          ...fixture().kpi,
+          promptTokens: 0,
+          cachedTokens: 0,
+          cacheHitRate: 0,
+        },
+      })
+    )
+    renderPage()
+
+    expect(await screen.findByText("Token 趋势")).toBeInTheDocument()
+    const note = screen.getByText(/输入 0 · 输出/)
+    expect(note).toHaveTextContent("· —")
+    expect(note).not.toHaveTextContent("0.0%")
+  })
+
+  it("混币时隐藏成本趋势图与金额，改为不可合计提示", async () => {
+    mocked.getStats.mockResolvedValue(
+      fixture({ kpi: { ...fixture().kpi, mixedCurrency: true } })
+    )
+    renderPage()
+
+    expect(await screen.findByText("请求趋势")).toBeInTheDocument()
+    expect(screen.getByText("Token 趋势")).toBeInTheDocument()
+    expect(screen.queryByText("成本趋势")).not.toBeInTheDocument()
+    expect(screen.queryByText(/按请求时的价格快照累计/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/\$0\.1200/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText("成本包含多个币种，不可合计；请筛选为单一币种后查看")
+    ).toBeInTheDocument()
+  })
+
   it("截断时明确告知数字可能不完整", async () => {
     mocked.getStats.mockResolvedValue(fixture({ truncated: true }))
     renderPage()
@@ -291,10 +352,10 @@ describe("分析页 · 有数据", () => {
     await user.click(screen.getByRole("radio", { name: "下钻" }))
     await user.click(await screen.findByRole("button", { name: "gpt-test" }))
 
-    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(3))
-    // 一次带筛选、一次不带；顺序不保证（并行发出），因此只看集合
+    // 首屏无筛选的结果本身就是同窗口的 universe，可直接复用：只多取一次带筛选的切片
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(2))
     expect(queries().filter((q) => q.model === "gpt-test")).toHaveLength(1)
-    expect(queries().filter((q) => q.model === undefined)).toHaveLength(2)
+    expect(queries().filter((q) => q.model === undefined)).toHaveLength(1)
   })
 
   it("自定义范围：切过来时预填当前预设的窗口，改了就按新窗口取数", async () => {
@@ -709,5 +770,457 @@ describe("分析页 · 短加载不闪", () => {
 
     expect(await screen.findByText(/正在统计/, {}, { timeout: 3000 })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "取消" })).toBeInTheDocument()
+  })
+})
+
+describe("分析页 · 快照身份与 Agent 交接", () => {
+  const withTotal = (n: number) => fixture({ kpi: { ...fixture().kpi, total: n } })
+
+  it("成功加载后按当前 stats/filter/view 渲染；切换视图不重新取数", async () => {
+    renderPage()
+    const snap = await screen.findByTestId("agent-snapshot")
+    expect(snap).toHaveAttribute("data-total", "10")
+    expect(JSON.parse(snap.getAttribute("data-filter")!)).toEqual({
+      provider: [],
+      model: [],
+      key: [],
+      name: [],
+      ua: [],
+      status: [],
+    })
+    expect(snap).toHaveAttribute("data-view", "trend")
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("radio", { name: "下钻" }))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-view", "breakdown")
+    )
+    expect(mocked.getStats).toHaveBeenCalledTimes(1)
+  })
+
+  it("切换窗口刷新中隐藏快照，成功后随新结果与新身份出现", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    let release: (value: StatsResult) => void = () => {}
+    mocked.getStats.mockImplementationOnce(
+      () =>
+        new Promise<StatsResult>((resolve) => {
+          release = resolve
+        })
+    )
+    const user = userEvent.setup()
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    await user.click(screen.getByRole("radio", { name: "近 30 天" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(2))
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    // 旧图仍在刷新语义下可见，但不能被交接组件当成新窗口的快照
+    expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
+
+    release(withTotal(222))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+    )
+    expect(screen.getByText(/共 222 次/)).toBeInTheDocument()
+  })
+
+  it("缓存命中先出旧图时仍在刷新，不把缓存当成当前快照", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    mocked.getStats.mockResolvedValueOnce(withTotal(222))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("radio", { name: "近 30 天" }))
+    expect(await screen.findByText(/共 222 次/)).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+    )
+
+    mocked.getStats.mockReturnValue(new Promise(() => {}))
+    await user.click(screen.getByRole("radio", { name: "近 24 小时" }))
+    expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    )
+  })
+
+  it("自定义范围非法时不渲染快照、不发请求且保留旧图", async () => {
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("radio", { name: "自定义" }))
+    // 预填范围合法，会取一次数并让快照属于自定义窗口
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+
+    mocked.getStats.mockClear()
+    fireEvent.change(screen.getByLabelText("结束时间"), {
+      target: { value: "2000-01-01T00:00" },
+    })
+    expect(await screen.findByText("起始必须早于结束")).toBeInTheDocument()
+    expect(mocked.getStats).not.toHaveBeenCalled()
+    expect(screen.getByText("请求趋势")).toBeInTheDocument()
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+  })
+
+  it("进入非法范围会取消在途请求，旧响应晚到也不会让快照复活", async () => {
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    let release: (value: StatsResult) => void = () => {}
+    mocked.getStats.mockImplementationOnce(
+      () =>
+        new Promise<StatsResult>((resolve) => {
+          release = resolve
+        })
+    )
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(2))
+    const pendingSignal = mocked.getStats.mock.calls[1][1] as AbortSignal
+
+    mocked.getStats.mockImplementationOnce(() => new Promise<StatsResult>(() => {}))
+    await user.click(screen.getByRole("radio", { name: "自定义" }))
+    fireEvent.change(screen.getByLabelText("结束时间"), {
+      target: { value: "2000-01-01T00:00" },
+    })
+    expect(pendingSignal.aborted).toBe(true)
+
+    release(withTotal(999))
+    await waitFor(() =>
+      expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    )
+    expect(screen.queryByText(/999/)).not.toBeInTheDocument()
+  })
+
+  it("刷新失败且仍是同一条件时保留旧图、注明过期并可重试", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    mocked.getStats.mockRejectedValueOnce(new Error("连接中断"))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("button", { name: "刷新" }))
+
+    expect(await screen.findByText(/可能已过期/)).toHaveTextContent("连接中断")
+    expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
+    expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    // 旧图仍可继续查看
+    expect(screen.getByRole("radio", { name: "下钻" })).toBeInTheDocument()
+
+    mocked.getStats.mockResolvedValueOnce(withTotal(222))
+    await user.click(screen.getByRole("button", { name: "重试" }))
+    expect(await screen.findByText(/共 222 次/)).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+    )
+    expect(screen.queryByText(/可能已过期/)).not.toBeInTheDocument()
+  })
+
+  it("换了条件后失败不拿旧图充当当前结果，显示错误态且不渲染快照", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+
+    mocked.getStats.mockRejectedValueOnce(new Error("窗口失败"))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    expect(await screen.findByText("数据加载失败")).toBeInTheDocument()
+    expect(screen.getByText("窗口失败")).toBeInTheDocument()
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    expect(screen.queryByText(/共 111 次/)).not.toBeInTheDocument()
+  })
+
+  it("取消刷新后不渲染快照，旧图仍保留", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    mocked.getStats.mockReturnValue(new Promise(() => {}))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await user.click(
+      await screen.findByRole("button", { name: "取消" }, { timeout: 3000 })
+    )
+    expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
+    expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+    expect(screen.queryByText(/可能已过期/)).not.toBeInTheDocument()
+  })
+})
+
+describe("分析页 · 请求预算与缓存", () => {
+  const withTotal = (n: number) => fixture({ kpi: { ...fixture().kpi, total: n } })
+
+  it("同一窗口连续筛选复用 universe；换窗口与手动刷新会更新", async () => {
+    mocked.getStats.mockResolvedValue(fixture())
+    const user = userEvent.setup()
+    renderPage()
+    await screen.findByText("请求趋势")
+    expect(mocked.getStats).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole("radio", { name: "下钻" }))
+    await user.click(await screen.findByRole("button", { name: "gpt-test" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(2))
+    expect(queries().filter((q) => q.model === "gpt-test")).toHaveLength(1)
+    expect(queries().filter((q) => q.model === undefined)).toHaveLength(1)
+
+    await user.click(screen.getByRole("button", { name: "提供商" }))
+    await user.click(await screen.findByRole("checkbox", { name: "prov-a" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(3))
+    expect(queries().filter((q) => q.model === undefined)).toHaveLength(1)
+
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(5))
+    expect(queries().filter((q) => q.model === undefined)).toHaveLength(2)
+
+    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(7))
+    expect(queries().filter((q) => q.model === undefined)).toHaveLength(3)
+  })
+
+  it("同窗口 universe 超过缓存 TTL 后不复用旧数据", async () => {
+    let clock = 1_700_000_000_000
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock)
+    try {
+      mocked.getStats.mockResolvedValue(fixture())
+      const user = userEvent.setup()
+      renderPage()
+      expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "10")
+
+      clock += ANALYTICS_CACHE_TTL_MS + 1
+      await user.click(screen.getByRole("radio", { name: "下钻" }))
+      await user.click(await screen.findByRole("button", { name: "gpt-test" }))
+      await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(3))
+      expect(queries().filter((q) => q.model === "gpt-test")).toHaveLength(1)
+      expect(queries().filter((q) => q.model === undefined)).toHaveLength(2)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it("选项切片请求失败只降级，不遮挡主数据也不进入错误态", async () => {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    mocked.getStats.mockResolvedValueOnce(withTotal(222))
+    const user = userEvent.setup()
+    renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    await user.click(screen.getByRole("radio", { name: "下钻" }))
+    await user.click(await screen.findByRole("button", { name: "gpt-test" }))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+    )
+
+    mocked.getStats.mockImplementation((q) =>
+      q?.model === "gpt-test"
+        ? Promise.resolve(withTotal(333))
+        : Promise.reject(new Error("选项请求失败"))
+    )
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(4))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
+    )
+    await user.click(screen.getByRole("radio", { name: "趋势" }))
+    expect(await screen.findByText(/共 333 次/)).toBeInTheDocument()
+    expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
+    expect(screen.queryByText(/可能已过期/)).not.toBeInTheDocument()
+  })
+
+  it("粒度与密钥选项请求失败只降级，不遮挡主数据", async () => {
+    mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
+    mocked.getAuthKeysList.mockRejectedValue(new Error("keys 失败"))
+    renderPage()
+
+    expect(await screen.findByText("请求趋势")).toBeInTheDocument()
+    expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
+    expect(screen.getByTestId("agent-snapshot")).toBeInTheDocument()
+    expect(screen.queryByLabelText("分桶粒度")).not.toBeInTheDocument()
+  })
+})
+
+describe("分析页 · 缓存边界", () => {
+  it("TtlLruCache 有条目上限，按最近最少使用淘汰", () => {
+    const cache = new TtlLruCache<number>(2, 1000)
+    cache.set("a", 1, 0)
+    cache.set("b", 2, 0)
+    expect(cache.get("a", 10)?.value).toBe(1) // a 变为最近使用
+    cache.set("c", 3, 20)
+    expect(cache.size).toBe(2)
+    expect(cache.get("b", 20)).toBeNull()
+    expect(cache.get("a", 20)?.value).toBe(1)
+    expect(cache.get("c", 20)?.value).toBe(3)
+  })
+
+  it("TtlLruCache 丢弃过期条目，不返回过期值", () => {
+    const cache = new TtlLruCache<number>(3, 1000)
+    cache.set("x", 1, 0)
+    expect(cache.get("x", 999)?.value).toBe(1)
+    expect(cache.get("x", 1000)).toBeNull()
+    expect(cache.size).toBe(0)
+  })
+
+  it("快照渲染判定覆盖无效范围、刷新/失败/取消/无数据与身份错配", () => {
+    const ok = {
+      queryKey: "q",
+      loadedQueryKey: "q",
+      phase: "idle" as const,
+      error: null,
+      canceled: false,
+      hasData: true,
+    }
+    expect(canRenderSnapshot(ok)).toBe(true)
+    expect(canRenderSnapshot({ ...ok, queryKey: null })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, loadedQueryKey: null })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, loadedQueryKey: "other" })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, phase: "loading" })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, phase: "refreshing" })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, error: "boom" })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, canceled: true })).toBe(false)
+    expect(canRenderSnapshot({ ...ok, hasData: false })).toBe(false)
+  })
+})
+
+describe("分析页 · 慢选项请求", () => {
+  const withTotal = (n: number) => fixture({ kpi: { ...fixture().kpi, total: n } })
+
+  async function startSlowUniverse() {
+    mocked.getStats.mockResolvedValueOnce(withTotal(111))
+    mocked.getStats.mockResolvedValueOnce(withTotal(222))
+    const user = userEvent.setup()
+    const view = renderPage()
+    expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+    // 用状态筛选保证主数据带筛选，而选项切片仍是不带筛选的请求
+    await user.click(screen.getByRole("button", { name: "状态" }))
+    await user.click(await screen.findByRole("checkbox", { name: "成功" }))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+    )
+
+    let releaseUniverse: (value: StatsResult) => void = () => {}
+    let universeSignal: AbortSignal | undefined
+    mocked.getStats.mockImplementation((q, signal) => {
+      if (q?.status === "success") return Promise.resolve(withTotal(333))
+      universeSignal = signal
+      return new Promise<StatsResult>((resolve) => {
+        releaseUniverse = resolve
+      })
+    })
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
+    )
+    const firstRelease = releaseUniverse
+    const firstSignal = universeSignal
+    return {
+      user,
+      view,
+      release: firstRelease,
+      signal: () => firstSignal,
+    }
+  }
+
+  it("慢选项不阻塞主数据，迟到结果只补全同一快照的选项", async () => {
+    const slow = await startSlowUniverse()
+    expect(mocked.getStats).toHaveBeenCalledTimes(4)
+    expect(slow.signal()?.aborted).toBe(false)
+    // 选项请求还没回来，主视图与交接快照已经可用
+    expect(screen.getByText(/共 333 次/)).toBeInTheDocument()
+    expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
+
+    slow.release(fixture({ byProvider: [group("late-provider")] }))
+    await slow.user.click(screen.getByRole("button", { name: "提供商" }))
+    expect(await screen.findByRole("checkbox", { name: "late-provider" })).toBeInTheDocument()
+    expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
+  })
+
+  it("慢选项未归时切换查询会取消它，晚到结果不污染新快照", async () => {
+    const slow = await startSlowUniverse()
+    const oldSignal = slow.signal()
+    expect(oldSignal?.aborted).toBe(false)
+
+    await slow.user.click(screen.getByRole("radio", { name: "近 30 天" }))
+    await waitFor(() => expect(oldSignal?.aborted).toBe(true))
+
+    slow.release(fixture({ byProvider: [group("stale-provider")] }))
+    await slow.user.click(screen.getByRole("button", { name: "提供商" }))
+    expect(await screen.findByRole("checkbox", { name: "prov-a" })).toBeInTheDocument()
+    expect(screen.queryByRole("checkbox", { name: "stale-provider" })).not.toBeInTheDocument()
+  })
+
+  it("慢选项未归时卸载页面会取消它，迟到结果不再落屏", async () => {
+    const slow = await startSlowUniverse()
+    const oldSignal = slow.signal()
+    expect(oldSignal?.aborted).toBe(false)
+
+    slow.view.unmount()
+    expect(oldSignal?.aborted).toBe(true)
+    slow.release(fixture({ byProvider: [group("late-provider")] }))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+})
+
+describe("分析页 · 空闲缓存清理", () => {
+  const withTotal = (n: number) => fixture({ kpi: { ...fixture().kpi, total: n } })
+
+  async function flush() {
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    })
+  }
+
+  it("空闲超过 TTL 后清空缓存，不轮询且不会命中旧缓存", async () => {
+    vi.useFakeTimers()
+    try {
+      mocked.getStats.mockResolvedValueOnce(withTotal(111))
+      const view = renderPage()
+      await flush()
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+
+      mocked.getStats.mockResolvedValueOnce(withTotal(222))
+      fireEvent.click(screen.getByRole("radio", { name: "近 30 天" }))
+      await flush()
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
+
+      // 取数结束后只留一个空闲清理 timer；到 TTL 触发后归零，不会轮询
+      expect(vi.getTimerCount()).toBe(1)
+      await act(async () => {
+        vi.advanceTimersByTime(ANALYTICS_CACHE_TTL_MS)
+      })
+      expect(vi.getTimerCount()).toBe(0)
+      await act(async () => {
+        vi.advanceTimersByTime(ANALYTICS_CACHE_TTL_MS * 3)
+      })
+      expect(vi.getTimerCount()).toBe(0)
+      expect(mocked.getStats).toHaveBeenCalledTimes(2)
+
+      // 缓存已清：切回 24h 时不能立即拿旧 111 上屏
+      mocked.getStats.mockReturnValue(new Promise(() => {}))
+      fireEvent.click(screen.getByRole("radio", { name: "近 24 小时" }))
+      await flush()
+      expect(mocked.getStats).toHaveBeenCalledTimes(3)
+      expect(screen.getByText(/共 222 次/)).toBeInTheDocument()
+      expect(screen.queryByText(/共 111 次/)).not.toBeInTheDocument()
+      expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
+      view.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("卸载页面时清除空闲清理 timer", async () => {
+    vi.useFakeTimers()
+    try {
+      mocked.getStats.mockResolvedValueOnce(withTotal(111))
+      const view = renderPage()
+      await flush()
+      expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "111")
+      expect(vi.getTimerCount()).toBe(1)
+      view.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

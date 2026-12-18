@@ -30,7 +30,8 @@
     "avg_tps": "平均 TPS",
     "first_chunk_p50": "首包 P50",
     "cost": "成本",
-    "cost_hint": "依請求時的價格快照累計"
+    "cost_hint": "依請求時的價格快照累計",
+    "cost_mixed": "成本包含多種幣別，不可合計；請篩選為單一幣別後檢視"
   },
   "trend": {
     "title": "趨勢",

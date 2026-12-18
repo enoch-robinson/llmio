@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -601,6 +604,100 @@ func TestAggregateKPI(t *testing.T) {
 	// 币种取首条非空值（首条为空则顺延到第二条）
 	if res.KPI.Currency != "CNY" {
 		t.Fatalf("Currency want CNY, got %q", res.KPI.Currency)
+	}
+}
+
+// TestAggregateMixedCurrency 表驱动钉住混币判定：不同非空币种（含非零未知币种），
+// 以及空币种且 Cost != 0 的行遇到任意非空币种均标记 mixedCurrency；同时兼容旧客户端，
+// 保留既有 Currency（首个非空值）与 Cost，除 mixedCurrency 外其余字段保持不变。
+func TestAggregateMixedCurrency(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	mk := func(id uint, cur string, priced bool) models.ChatLog {
+		l := logAt(id, base.Add(time.Duration(id)*time.Hour), consts.StatusSuccess)
+		l.Currency = cur
+		l.Name = fmt.Sprintf("alias-%d", id)
+		l.ProviderName = fmt.Sprintf("prov-%d", id%2)
+		l.ProviderModel = fmt.Sprintf("model-%d", id%2)
+		l.UserAgent = fmt.Sprintf("ua-%d", id%2)
+		l.AuthKeyID = id % 2
+		if priced {
+			l.PromptTokens = 1000
+			l.CompletionTokens = 200
+			l.TotalTokens = 1200
+			l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 100}
+			l.InputPrice = 3
+			l.CacheReadPrice = 0.3
+			l.OutputPrice = 15
+			l.Tps = 12
+			l.FirstChunkTime = 150 * time.Millisecond
+		}
+		return l
+	}
+
+	cases := []struct {
+		name         string
+		logs         []models.ChatLog
+		wantMixed    bool
+		wantCurrency string
+	}{
+		{"全空零成本", []models.ChatLog{mk(1, "", false), mk(2, "", false)}, false, ""},
+		{"全空但有非零成本仍不混币且 Currency 为空", []models.ChatLog{mk(1, "", true), mk(2, "", false)}, false, ""},
+		{"空串零成本不影响同币种判断", []models.ChatLog{mk(1, "", false), mk(2, "CNY", true)}, false, "CNY"},
+		{"同一非空币种不混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "CNY", true)}, false, "CNY"},
+		{"空串非零成本在前遇 CNY 标记混币", []models.ChatLog{mk(1, "", true), mk(2, "CNY", true)}, true, "CNY"},
+		{"USD 在前遇空串非零成本标记混币", []models.ChatLog{mk(1, "USD", true), mk(2, "", true)}, true, "USD"},
+		{"不同已知币种标记混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "USD", true), mk(3, "CNY", true)}, true, "CNY"},
+		{"未知非零币种与已知混用标记混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "JPY", true)}, true, "CNY"},
+		{"单一未知非零币种不混币", []models.ChatLog{mk(1, "JPY", true), mk(2, "JPY", true)}, false, "JPY"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := AggregateWithBucket(tc.logs, StatsFilter{}, time.Hour)
+			if res.KPI.MixedCurrency != tc.wantMixed {
+				t.Fatalf("MixedCurrency want %v, got %v", tc.wantMixed, res.KPI.MixedCurrency)
+			}
+			if res.KPI.Currency != tc.wantCurrency {
+				t.Fatalf("Currency want %q, got %q", tc.wantCurrency, res.KPI.Currency)
+			}
+			var wantCost float64
+			for _, l := range tc.logs {
+				wantCost += Cost(l)
+			}
+			if diff := res.KPI.Cost - wantCost; diff > 1e-12 || diff < -1e-12 {
+				t.Fatalf("KPI.Cost 应保留既有数值 %v，实得 %v", wantCost, res.KPI.Cost)
+			}
+
+			// 兼容检查：把参考日志统一为期望币种后，除 mixedCurrency 外所有字段必须一致。
+			refLogs := append([]models.ChatLog(nil), tc.logs...)
+			for i := range refLogs {
+				refLogs[i].Currency = tc.wantCurrency
+			}
+			ref := AggregateWithBucket(refLogs, StatsFilter{}, time.Hour)
+			if ref.KPI.MixedCurrency {
+				t.Fatalf("参考样本不应标记混币：%+v", ref.KPI)
+			}
+			res.GeneratedAt = 0
+			ref.GeneratedAt = 0
+			res.KPI.MixedCurrency = false
+			if !reflect.DeepEqual(res, ref) {
+				t.Fatalf("除 mixedCurrency 外字段不得变化\nres=%+v\nref=%+v", res, ref)
+			}
+		})
+	}
+}
+
+func TestKPIMixedCurrencyJSONTag(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(KPI{MixedCurrency: true})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"mixedCurrency":true`) {
+		t.Fatalf("KPI JSON 应包含 mixedCurrency 字段：%s", b)
 	}
 }
 

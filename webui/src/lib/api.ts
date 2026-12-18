@@ -481,6 +481,11 @@ export interface StatsKPI {
   cacheHitRate: number;
   cost: number;
   currency: string;
+  /**
+   * 当前切片包含多个币种时为 true：cost 等仍保留 API 兼容的原始数值，
+   * 但不是可用金额，也不是被置 0；不能跨币种合计、展示或排序。
+   */
+  mixedCurrency?: boolean;
   totalRetries: number;
   /** 平均每请求重试次数。不是比率——该值可以大于 1 */
   avgRetries: number;

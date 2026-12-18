@@ -7,12 +7,13 @@
     "no_ids": "No requests selected for comparison",
     "go_logs": "Pick some on the logs page"
   },
-  "partial": "{{ok}} of {{total}} requests have no recorded body; prefix analysis uses only those that do.",
+  "partial": "{{missing}} of {{total}} requests have no recorded body; prefix analysis uses only those that do.",
   "prefix": {
     "title": "Shared cache prefix",
     "length": "Shared prefix entries",
     "composition": "of which tools {{tools}} · system {{system}} · messages {{messages}}",
     "none": "These requests share no prefix at all - the very first entry differs, so nothing can be reused.",
+    "insufficient": "Fewer than two requests with recorded bodies; shared prefix and divergence cannot be determined.",
     "note": "The prefix follows the cache's actual render order: tools, then system, then messages. Any change inside the prefix invalidates everything after it."
   },
   "diverge": {

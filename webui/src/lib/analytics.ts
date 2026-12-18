@@ -310,7 +310,7 @@ export function observedOptions(groups: GroupStat[]): string[] {
  * 没有 id 就构造不出可用的筛选条件，给一个选了没反应的选项更糟。
  */
 export function keyFilterOptions(
-  observed: GroupStat[],
+  observed: Pick<GroupStat, "name">[],
   keys: AuthKeyItem[]
 ): { value: string; label: string }[] {
   const names = new Set(observed.map((g) => g.name))

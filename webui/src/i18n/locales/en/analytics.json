@@ -12,6 +12,7 @@
   },
   "refresh": "Refresh",
   "load_failed": "Failed to load: {{message}}",
+  "stale_warning": "Refresh failed. Showing the last successfully loaded data, which may be stale: {{message}}",
   "retry": "Retry",
   "truncated_warning": "The window is wide enough to hit the scan limit — the numbers below may be incomplete. Narrow the range or add filters for exact values.",
   "empty": {
@@ -61,7 +62,8 @@
     "tokens": "Token trend",
     "tokens_note": "{{prompt}} input · {{completion}} output, {{cached}} of the input served from cache",
     "cost": "Cost trend",
-    "cost_note": "Accumulated from price snapshots taken at request time"
+    "cost_note": "Accumulated from price snapshots taken at request time",
+    "cost_mixed": "Costs span multiple currencies and cannot be summed; filter to a single currency to view them"
   },
   "breakdown": {
     "dimension_label": "Breakdown dimension",

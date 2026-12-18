@@ -94,11 +94,64 @@ describe("对比页 · 加载", () => {
 
 describe("对比页 · 有数据", () => {
   it("给出缓存前缀结论与逐条分叉", async () => {
-    renderPage()
+    renderPage("1,2")
 
     expect(await screen.findByText("缓存公共前缀")).toBeInTheDocument()
+    expect(screen.getByText("公共前缀条目数")).toBeInTheDocument()
+    expect(screen.getAllByText("完全包含公共前缀").length).toBeGreaterThan(0)
+    expect(screen.queryByText(/不足两条/)).not.toBeInTheDocument()
     // 分叉表与条目清单各出现一次，因此数量断言而不是唯一匹配
     expect(screen.getAllByText("#1").length).toBeGreaterThan(0)
+  })
+
+  it("只有一条有效请求时不给公共前缀或分叉结论", async () => {
+    renderPage("1")
+
+    expect(await screen.findByText("缓存公共前缀")).toBeInTheDocument()
+    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
+    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expect(
+      screen.queryByText("该请求完整包含公共前缀，没有分叉。")
+    ).not.toBeInTheDocument()
+    expect(screen.getAllByText("#1").length).toBeGreaterThan(0)
+  })
+
+  it("两条都缺少请求内容时不出结论，并修正缺失计数", async () => {
+    mocked.getChatIO.mockResolvedValue(io({ Input: "" }))
+    renderPage("1,2")
+
+    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/共 2 条请求，其中 2 条缺少请求内容记录/)
+    ).toBeInTheDocument()
+    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
+    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+  })
+
+  it("一条缺失一条有效时按实际缺失条数提示，且不出结论", async () => {
+    mocked.getChatIO
+      .mockResolvedValueOnce(io())
+      .mockRejectedValueOnce(new Error("请求内容不可用"))
+    renderPage("1,2")
+
+    expect(
+      await screen.findByText(/共 2 条请求，其中 1 条缺少请求内容记录/)
+    ).toBeInTheDocument()
+    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
+    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+  })
+
+  it("重复 id 只算一条有效样本，不据此给出前缀或分叉结论", async () => {
+    renderPage("1,1")
+
+    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    expect(screen.getByText("请求对比（1 条）")).toBeInTheDocument()
+    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
+    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expect(mocked.getLogById).toHaveBeenCalledTimes(1)
+    expect(mocked.getChatIO).toHaveBeenCalledTimes(1)
   })
 })
 

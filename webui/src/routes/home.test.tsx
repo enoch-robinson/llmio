@@ -269,6 +269,82 @@ describe("总览页 · 有数据", () => {
 
     expect(await screen.findByText(/统计可能不完整/)).toBeInTheDocument()
   })
+
+  it("混币时隐藏成本金额与成本趋势，并提示不可合计", async () => {
+    const base = stats()
+    mocked.getStats.mockResolvedValue(
+      stats({ kpi: { ...base.kpi, mixedCurrency: true } })
+    )
+    renderPage()
+
+    expect(await screen.findByText("请求数")).toBeInTheDocument()
+    expect(screen.queryByText("成本趋势")).not.toBeInTheDocument()
+    expect(screen.queryByText("成本")).not.toBeInTheDocument()
+    expect(screen.queryByText("¥0.1200")).not.toBeInTheDocument()
+    expect(screen.getByText(/不可合计/)).toBeInTheDocument()
+  })
+
+  it("无分母的成功率与缓存命中率显示 —，不写成 0%", async () => {
+    const base = stats()
+    mocked.getStats.mockResolvedValue(
+      stats({
+        kpi: {
+          ...base.kpi,
+          total: 3,
+          success: 0,
+          failed: 0,
+          running: 3,
+          finished: 0,
+          successRate: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          cachedTokens: 0,
+          cacheHitRate: 0,
+        },
+        latency: {
+          firstChunk: latency([]),
+          tps: latency([]),
+          proxyMs: latency([]),
+        },
+      })
+    )
+    renderPage()
+
+    expect(await screen.findByText("请求数")).toBeInTheDocument()
+    expect(screen.getByText("成功率").nextElementSibling).toHaveTextContent("—")
+    expect(screen.getByText("缓存命中率").nextElementSibling).toHaveTextContent("—")
+    expect(screen.getByText("首包 P50").nextElementSibling).toHaveTextContent("—")
+    expect(screen.getByText("平均 TPS").nextElementSibling).toHaveTextContent("—")
+    expect(screen.getByText("P50").nextElementSibling).toHaveTextContent("—")
+  })
+
+  it("全部失败时成功率仍为 0%，无成功样本的首包与 TPS 显示 —", async () => {
+    const base = stats()
+    mocked.getStats.mockResolvedValue(
+      stats({
+        kpi: {
+          ...base.kpi,
+          total: 2,
+          success: 0,
+          failed: 2,
+          finished: 2,
+          successRate: 0,
+        },
+        latency: {
+          firstChunk: latency([]),
+          tps: latency([]),
+          proxyMs: latency([]),
+        },
+      })
+    )
+    renderPage()
+
+    expect(await screen.findByText("请求数")).toBeInTheDocument()
+    expect(screen.getByText("成功率").nextElementSibling).toHaveTextContent("0.0%")
+    expect(screen.getByText("首包 P50").nextElementSibling).toHaveTextContent("—")
+    expect(screen.getByText("P50").nextElementSibling).toHaveTextContent("—")
+  })
 })
 
 /**

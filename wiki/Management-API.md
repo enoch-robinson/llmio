@@ -96,7 +96,13 @@ Authorization: Bearer <TOKEN>
 | `ua` | User-Agent，逗号分隔多值。 |
 | `key_id` | AuthKey ID，逗号分隔多值。 |
 
-不传 `from` / `to` 时默认回看 7 天。
+不传 `from` / `to` 时默认回看 7 天。查询区间为 `[from, to)`，响应的 `range.from`、`range.to` 和 `generatedAt` 都是 Unix 毫秒。
+
+消费统计结果时请先检查：
+
+- `truncated`：为 `true` 时只统计了时间窗内最近一批请求，不要据此推算完整周期增减。
+- `kpi.mixedCurrency`：为 `true` 时该窗口没有统一计价单位。`kpi.currency` 及 KPI、趋势、分组中的 `cost` 保留原有接口值以兼容旧客户端，未进行汇率换算，不能用于展示或计算总价。可按模型与提供商进一步筛选。旧版服务缺少此标志，无法据此判断是否混币。
+- `kpi.finished`：成功率的分母，不计在途请求。为 0 时成功率不可用；无成功请求时延迟分位数也不可用。
 
 ## 提供商
 

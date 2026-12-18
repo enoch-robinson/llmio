@@ -12,6 +12,7 @@
   },
   "refresh": "刷新",
   "load_failed": "加载失败：{{message}}",
+  "stale_warning": "刷新失败，以下为上次成功加载的数据，可能已过期：{{message}}",
   "retry": "重试",
   "truncated_warning": "时间窗过宽，扫描已达上限，下列数字可能不完整——缩小范围或加筛选条件可得到准确值。",
   "empty": {
@@ -61,7 +62,8 @@
     "tokens": "Token 趋势",
     "tokens_note": "输入 {{prompt}} · 输出 {{completion}}，其中命中缓存 {{cached}}",
     "cost": "成本趋势",
-    "cost_note": "按请求时的价格快照累计"
+    "cost_note": "按请求时的价格快照累计",
+    "cost_mixed": "成本包含多个币种，不可合计；请筛选为单一币种后查看"
   },
   "breakdown": {
     "dimension_label": "下钻维度",

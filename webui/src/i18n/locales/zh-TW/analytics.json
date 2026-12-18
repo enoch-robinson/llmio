@@ -12,6 +12,7 @@
   },
   "refresh": "重新整理",
   "load_failed": "載入失敗：{{message}}",
+  "stale_warning": "重新整理失敗，以下為上次成功載入的資料，可能已過期：{{message}}",
   "retry": "重試",
   "truncated_warning": "時間窗過寬，掃描已達上限，下列數字可能不完整——縮小範圍或加上篩選條件可得到準確值。",
   "empty": {
@@ -61,7 +62,8 @@
     "tokens": "Token 趨勢",
     "tokens_note": "輸入 {{prompt}} · 輸出 {{completion}}，其中命中快取 {{cached}}",
     "cost": "成本趨勢",
-    "cost_note": "按請求時的價格快照累計"
+    "cost_note": "按請求時的價格快照累計",
+    "cost_mixed": "成本包含多種幣別，不可合計；請篩選為單一幣別後檢視"
   },
   "breakdown": {
     "dimension_label": "下鑽維度",

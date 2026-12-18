@@ -34,6 +34,7 @@ import {
   logPath,
   groupByRequestName,
   groupByProvider,
+  DEFAULT_MODEL_SORT,
   MODEL_DIMENSIONS,
   MODEL_SORT_KEYS,
   modelDimensionGroups,
@@ -57,6 +58,14 @@ import {
   formatTps,
 } from "@/lib/format"
 import type { ErrorGroup, GroupStat, StatsResult, StatsLogRow } from "@/lib/api"
+
+/** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
+const DASH = "—"
+
+/** 成功率的分母是 success + error（不含在途），无分母时返回占位。 */
+function formatSuccessRate(g: Pick<GroupStat, "success" | "error" | "successRate">): string {
+  return g.success + g.error > 0 ? formatPercent(g.successRate) : DASH
+}
 
 // ---------------------------------------------------------------------------
 // 下钻
@@ -151,6 +160,8 @@ export function BreakdownView({
                 {groups.map((g) => {
                   const isSelected = selected.includes(g.name)
                   const shown = dimension === "ua" ? shortenLabel(g.name) : g.name
+                  // 延迟/吞吐只在成功请求上统计；无成功样本时是"不适用"，不是 0
+                  const hasSuccess = g.success > 0
                   return (
                     <TableRow key={g.name}>
                       <TableCell className="max-w-[220px]">
@@ -173,20 +184,24 @@ export function BreakdownView({
                       </TableCell>
                       <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
                       <TableCell className="reading text-right">
-                        {formatPercent(g.successRate)}
-                      </TableCell>
-                      <TableCell className="reading text-right">{g.avgTps.toFixed(1)}</TableCell>
-                      <TableCell className="reading text-right">{g.maxTps.toFixed(1)}</TableCell>
-                      <TableCell className="reading text-right">
-                        {formatDurationMs(g.avgFirstChunkMs)}
+                        {formatSuccessRate(g)}
                       </TableCell>
                       <TableCell className="reading text-right">
-                        {formatDurationMs(g.p95FirstChunkMs)}
+                        {hasSuccess ? g.avgTps.toFixed(1) : DASH}
+                      </TableCell>
+                      <TableCell className="reading text-right">
+                        {hasSuccess ? g.maxTps.toFixed(1) : DASH}
+                      </TableCell>
+                      <TableCell className="reading text-right">
+                        {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
+                      </TableCell>
+                      <TableCell className="reading text-right">
+                        {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
                       </TableCell>
                       {/* 缓存命中率的分母是 prompt（后端口径），因此列名用"缓存命中"
                           而不是"缓存率"——它说的是输入的哪一部分来自缓存 */}
                       <TableCell className="reading text-right">
-                        {formatPercent(g.cacheHitRate)}
+                        {g.prompt > 0 ? formatPercent(g.cacheHitRate) : DASH}
                       </TableCell>
                       <TableCell
                         className="reading text-right"
@@ -199,7 +214,7 @@ export function BreakdownView({
                       </TableCell>
                       <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
                       <TableCell className="reading text-right">
-                        {formatDurationMs(g.avgProxyMs)}
+                        {hasSuccess ? formatDurationMs(g.avgProxyMs) : DASH}
                       </TableCell>
                     </TableRow>
                   )
@@ -229,14 +244,16 @@ export function BreakdownView({
 export function LatencyView({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation("analytics")
   const fc = stats.latency.firstChunk
+  // 延迟与吞吐只在成功请求上统计；无成功样本时不把占位 0 当成读数
+  const hasSuccess = stats.kpi.success > 0
 
   const percentiles: { label: string; value: string }[] = [
-    { label: t("latency.p50"), value: formatSeconds(fc.p50) },
-    { label: t("latency.p90"), value: formatSeconds(fc.p90) },
-    { label: t("latency.p95"), value: formatSeconds(fc.p95) },
-    { label: t("latency.p99"), value: formatSeconds(fc.p99) },
-    { label: t("latency.avg"), value: formatSeconds(fc.avg) },
-    { label: t("latency.max"), value: formatSeconds(fc.max) },
+    { label: t("latency.p50"), value: hasSuccess ? formatSeconds(fc.p50) : DASH },
+    { label: t("latency.p90"), value: hasSuccess ? formatSeconds(fc.p90) : DASH },
+    { label: t("latency.p95"), value: hasSuccess ? formatSeconds(fc.p95) : DASH },
+    { label: t("latency.p99"), value: hasSuccess ? formatSeconds(fc.p99) : DASH },
+    { label: t("latency.avg"), value: hasSuccess ? formatSeconds(fc.avg) : DASH },
+    { label: t("latency.max"), value: hasSuccess ? formatSeconds(fc.max) : DASH },
   ]
 
   return (
@@ -264,10 +281,10 @@ export function LatencyView({ stats }: { stats: StatsResult }) {
         <Panel title={t("latency.tps_title")}>
           <StatRow
             items={[
-              { label: t("latency.avg"), value: stats.latency.tps.avg.toFixed(1) },
-              { label: t("latency.p50"), value: stats.latency.tps.p50.toFixed(1) },
-              { label: t("latency.p95"), value: stats.latency.tps.p95.toFixed(1) },
-              { label: t("latency.max"), value: stats.latency.tps.max.toFixed(1) },
+              { label: t("latency.avg"), value: hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH },
+              { label: t("latency.p50"), value: hasSuccess ? stats.latency.tps.p50.toFixed(1) : DASH },
+              { label: t("latency.p95"), value: hasSuccess ? stats.latency.tps.p95.toFixed(1) : DASH },
+              { label: t("latency.max"), value: hasSuccess ? stats.latency.tps.max.toFixed(1) : DASH },
             ]}
             unit={t("latency.tps_unit")}
           />
@@ -278,11 +295,11 @@ export function LatencyView({ stats }: { stats: StatsResult }) {
             items={[
               {
                 label: t("latency.avg"),
-                value: formatDurationMs(stats.latency.proxyMs.avg),
+                value: hasSuccess ? formatDurationMs(stats.latency.proxyMs.avg) : DASH,
               },
               {
                 label: t("latency.p95"),
-                value: formatDurationMs(stats.latency.proxyMs.p95),
+                value: hasSuccess ? formatDurationMs(stats.latency.proxyMs.p95) : DASH,
               },
             ]}
           />
@@ -584,7 +601,9 @@ function sharePercent(count: number, total: number): string {
  * （均值只统计成功请求、p95 为最近秩），前端只排序与呈现，不重新聚合。
  *
  * 成本列必须带上 `kpi.currency`：`formatCost` 没有默认币种，漏传会把金额
- * 显示成没有符号的裸数字，读者分不清是美元还是人民币。
+ * 显示成没有符号的裸数字，读者分不清是美元还是人民币。混币时各行 cost
+ * 仍保留 API 兼容的原始数值，但不是可用金额，也不是被置 0：整列显示占位符，
+ * 并禁用成本列排序；若当前排序状态仍是成本排序则回落默认排序。
  */
 export function ModelsView({
   stats,
@@ -602,6 +621,14 @@ export function ModelsView({
   const { t } = useTranslation("analytics")
   const groups = modelDimensionGroups(stats, dimension)
   const currency = stats.kpi.currency
+  const mixedCurrency = stats.kpi.mixedCurrency === true
+  // 混币时成本不是可用金额：不能按成本排序；已有状态若停在成本列，回落默认排序
+  const effectiveSort =
+    mixedCurrency && sort.key === "cost" ? DEFAULT_MODEL_SORT : sort
+  const handleSort = (key: ModelSortKey) => {
+    if (mixedCurrency && key === "cost") return
+    onSort(key)
+  }
 
   /**
    * 维度切换。
@@ -642,16 +669,21 @@ export function ModelsView({
     )
   }
 
-  const rows = sortModelGroups(groups, sort)
-  // 联合维度按**未排序**的原数组归组：组内次序由渲染时那次 sortModelGroups
-  // 负责（见下），组间次序由归组函数按各行合计现算。若改成先排序
-  // 再归组，组内次序会被"归组时顺带带进来"，下面那行排序就成了永远等效的
-  // 多余动作——一处真排序比两处互相掩盖的排序可信。
+  // 两条路径各只做所需计算：普通维度只排序全表，不需要归组；联合维度
+  // 只按**未排序**的原数组归组，再在渲染时排组内行，不需要先排全表。
+  // 组间次序由归组函数按各行合计现算；若改成先排序再归组，组内次序会被
+  // "归组时顺带带进来"，下面那次组内排序就成了永远等效的多余动作。
   //
   // 两个联合维度的组头不是同一种东西（A × B 里 A 当组头、B 当行，与
   // 「请求名 × 提供商」的既有读法一致）：modelProvider 按请求名归组、
   // 行是各家提供商；providerModel 按提供商归组、行是各个上游模型。
-  const joint = dimension === "providerModel" ? groupByProvider(groups) : groupByRequestName(groups)
+  const flat = dimension === "model" || dimension === "provider"
+  const rows = flat ? sortModelGroups(groups, effectiveSort) : []
+  const joint = flat
+    ? []
+    : dimension === "providerModel"
+      ? groupByProvider(groups)
+      : groupByRequestName(groups)
   // 首列的表头跟着维度走：装的是**行**那一侧的名字——modelProvider 的行是
   // 提供商，providerModel 的行是上游模型（组头那侧已经升到分组行上去了）
   const nameColumn =
@@ -664,24 +696,38 @@ export function ModelsView({
    * `sub` 标记联合维度的成员行：比组头缩进两个汉字宽，层级一眼可读——
    * 组头与成员行都是同一列的文字，不缩进的话谁属于谁只能靠背景色猜。
    */
-  const row = (g: GroupStat, label: string, sub = false) => (
-    <TableRow key={g.name}>
-      <TableCell className="max-w-[220px]">
-        <span className={`block truncate${sub ? " pl-8" : ""}`} title={label}>
-          {label}
-        </span>
-      </TableCell>
-      <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
-      <TableCell className="reading text-right">{formatPercent(g.successRate)}</TableCell>
-      <TableCell className="reading text-right">{formatTps(g.avgTps)}</TableCell>
-      <TableCell className="reading text-right">{formatTps(g.maxTps)}</TableCell>
-      <TableCell className="reading text-right">{formatDurationMs(g.avgFirstChunkMs)}</TableCell>
-      <TableCell className="reading text-right">{formatDurationMs(g.p95FirstChunkMs)}</TableCell>
-      <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
-      <TableCell className="reading text-right">{formatCost(g.cost, currency)}</TableCell>
-      <TableCell className="reading text-right">{formatNumber(g.totalTokens)}</TableCell>
-    </TableRow>
-  )
+  const row = (g: GroupStat, label: string, sub = false) => {
+    // 延迟/吞吐只在成功请求上统计；无成功样本时不把占位 0 当成读数
+    const hasSuccess = g.success > 0
+    return (
+      <TableRow key={g.name}>
+        <TableCell className="max-w-[220px]">
+          <span className={`block truncate${sub ? " pl-8" : ""}`} title={label}>
+            {label}
+          </span>
+        </TableCell>
+        <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
+        <TableCell className="reading text-right">{formatSuccessRate(g)}</TableCell>
+        <TableCell className="reading text-right">
+          {hasSuccess ? formatTps(g.avgTps) : DASH}
+        </TableCell>
+        <TableCell className="reading text-right">
+          {hasSuccess ? formatTps(g.maxTps) : DASH}
+        </TableCell>
+        <TableCell className="reading text-right">
+          {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
+        </TableCell>
+        <TableCell className="reading text-right">
+          {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
+        </TableCell>
+        <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
+        <TableCell className="reading text-right">
+          {mixedCurrency ? DASH : formatCost(g.cost, currency)}
+        </TableCell>
+        <TableCell className="reading text-right">{formatNumber(g.totalTokens)}</TableCell>
+      </TableRow>
+    )
+  }
 
   return (
     <Panel
@@ -706,7 +752,13 @@ export function ModelsView({
             <TableRow>
               <TableHead>{nameColumn}</TableHead>
               {MODEL_SORT_KEYS.map((key) => (
-                <SortableHead key={key} column={key} sort={sort} onSort={onSort} />
+                <SortableHead
+                  key={key}
+                  column={key}
+                  sort={effectiveSort}
+                  onSort={handleSort}
+                  disabled={mixedCurrency && key === "cost"}
+                />
               ))}
             </TableRow>
           </TableHeader>
@@ -720,7 +772,7 @@ export function ModelsView({
               底下每一行才会被读成"属于某个组"，否则那一列只剩
               孤零零的行名，读不出它在跟谁比。
             */}
-            {dimension === "model" || dimension === "provider" ? (
+            {flat ? (
               rows.map((g) => row(g, g.name))
             ) : (
               joint.map((grp) => (
@@ -736,7 +788,7 @@ export function ModelsView({
                       </span>
                     </TableHead>
                   </TableRow>
-                  {sortModelGroups(grp.rows, sort).map((g) =>
+                  {sortModelGroups(grp.rows, effectiveSort).map((g) =>
                     row(
                       g,
                       dimension === "providerModel" ? (g.model ?? g.name) : (g.provider ?? g.name),
@@ -767,24 +819,31 @@ function SortableHead({
   column,
   sort,
   onSort,
+  disabled = false,
 }: {
   column: ModelSortKey
   sort: ModelSort
   onSort: (key: ModelSortKey) => void
+  disabled?: boolean
 }) {
   const { t } = useTranslation("analytics")
-  const active = sort.key === column
+  const active = !disabled && sort.key === column
   const ariaSort = active ? (sort.dir === "asc" ? "ascending" : "descending") : "none"
   const label = t(`models.columns.${column}` as never)
-  const hint = t(active ? `models.sort.${sort.dir}` : "models.sort.none", { column: label })
+  const hint = disabled
+    ? label
+    : t(active ? `models.sort.${sort.dir}` : "models.sort.none", { column: label })
 
   return (
     <TableHead aria-sort={ariaSort} className="text-right">
       <button
         type="button"
-        onClick={() => onSort(column)}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) onSort(column)
+        }}
         title={hint}
-        className="ml-auto inline-flex items-center gap-1 rounded-sm px-1 hover:bg-accent"
+        className="ml-auto inline-flex items-center gap-1 rounded-sm px-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
       >
         {label}
         {active ? (

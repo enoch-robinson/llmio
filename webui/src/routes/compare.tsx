@@ -40,11 +40,17 @@ export default function ComparePage() {
 
   const ids = useMemo(() => {
     const raw = searchParams.get("ids") ?? ""
-    return raw
-      .split(",")
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n > 0)
-      .slice(0, MAX_COMPARE)
+    const seen = new Set<number>()
+    const unique: number[] = []
+    for (const part of raw.split(",")) {
+      const n = Number(part.trim())
+      // 重复 id 不是独立样本：去重后再计有效请求数，避免同一条请求被算两次
+      if (!Number.isInteger(n) || n <= 0 || seen.has(n)) continue
+      seen.add(n)
+      unique.push(n)
+      if (unique.length >= MAX_COMPARE) break
+    }
+    return unique
   }, [searchParams])
 
   const [items, setItems] = useState<Item[]>([])
@@ -81,12 +87,19 @@ export default function ComparePage() {
 
   // 只对有内容的请求做前缀分析：一条没记录 IO 的请求会把前缀误算成 0
   const analyzable = useMemo(() => items.filter((i) => toEntries(i.structure).length > 0), [items])
+  // 公共前缀与分叉至少要有两条有效请求才有意义：单条请求会把自己的全长
+  // 误报成"公共前缀"，并得出"没有分叉"的结论。
+  const enoughToCompare = analyzable.length >= 2
+  const missingCount = items.length - analyzable.length
   const prefixLen = useMemo(
-    () => commonPrefixEntries(analyzable.map((i) => i.structure)),
+    () => (analyzable.length >= 2 ? commonPrefixEntries(analyzable.map((i) => i.structure)) : 0),
     [analyzable]
   )
   const prefixEntries = useMemo(
-    () => (analyzable[0] ? toEntries(analyzable[0].structure).slice(0, prefixLen) : []),
+    () =>
+      analyzable.length >= 2 && analyzable[0]
+        ? toEntries(analyzable[0].structure).slice(0, prefixLen)
+        : [],
     [analyzable, prefixLen]
   )
   const prefixBreakdown = useMemo(() => describePrefix(prefixEntries), [prefixEntries])
@@ -125,10 +138,10 @@ export default function ComparePage() {
         </div>
       ) : (
         <PageContent className="space-y-3">
-          {analyzable.length < items.length && (
+          {missingCount > 0 && (
             <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
-              <span>{t("partial", { ok: analyzable.length, total: items.length })}</span>
+              <span>{t("partial", { missing: missingCount, total: items.length })}</span>
             </div>
           )}
 
@@ -138,7 +151,9 @@ export default function ComparePage() {
               <CardTitle className="text-sm font-medium">{t("prefix.title")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              {prefixLen === 0 ? (
+              {!enoughToCompare ? (
+                <p className="text-sm text-muted-foreground">{t("prefix.insufficient")}</p>
+              ) : prefixLen === 0 ? (
                 <p className="text-sm text-muted-foreground">{t("prefix.none")}</p>
               ) : (
                 <>
@@ -183,6 +198,7 @@ export default function ComparePage() {
                 </thead>
                 <tbody>
                   {items.map((item) => {
+                    const entries = toEntries(item.structure)
                     const d = divergenceOf(item.structure, prefixLen)
                     const rate =
                       item.log && cacheHitRate(item.log.prompt_tokens ?? 0, item.log.prompt_tokens_details?.cached_tokens ?? 0)
@@ -209,6 +225,8 @@ export default function ComparePage() {
                         <td className="py-1.5 pr-3 text-xs">
                           {item.error ? (
                             <span className="text-status-critical-ink">{t("table.load_failed")}</span>
+                          ) : !enoughToCompare || entries.length === 0 ? (
+                            <span className="text-muted-foreground">—</span>
                           ) : d.divergesAt === null ? (
                             <span className="text-status-good-ink">{t("table.no_diverge")}</span>
                           ) : (
@@ -250,7 +268,12 @@ export default function ComparePage() {
           {/* 逐条列出分叉之后的条目，方便直接看出差在哪 */}
           <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
             {items.map((item) => (
-              <DivergenceCard key={item.id} item={item} prefixLen={prefixLen} />
+              <DivergenceCard
+                key={item.id}
+                item={item}
+                prefixLen={prefixLen}
+                compareable={enoughToCompare}
+              />
             ))}
           </div>
         </PageContent>
@@ -307,7 +330,15 @@ function preview(e: PromptEntry): string {
   return body.replace(/\s+/g, " ").slice(0, 120)
 }
 
-function DivergenceCard({ item, prefixLen }: { item: Item; prefixLen: number }) {
+function DivergenceCard({
+  item,
+  prefixLen,
+  compareable,
+}: {
+  item: Item
+  prefixLen: number
+  compareable: boolean
+}) {
   const { t } = useTranslation("compare")
   const entries = toEntries(item.structure)
   const d = divergenceOf(item.structure, prefixLen)
@@ -331,6 +362,8 @@ function DivergenceCard({ item, prefixLen }: { item: Item; prefixLen: number }) 
           <p className="text-xs text-status-critical-ink">{item.error}</p>
         ) : entries.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t("detail.no_content")}</p>
+        ) : !compareable ? (
+          <p className="text-xs text-muted-foreground">—</p>
         ) : d.divergesAt === null ? (
           <p className="text-xs text-status-good-ink">{t("detail.contains_prefix")}</p>
         ) : (

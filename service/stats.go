@@ -372,7 +372,12 @@ type KPI struct {
 	CacheHitRate     float64 `json:"cacheHitRate"`
 	Cost             float64 `json:"cost"`
 	Currency         string  `json:"currency"`
-	TotalRetries     int64   `json:"totalRetries"`
+	// MixedCurrency 为 true 表示同一窗口出现多个不同的非空币种（含非零未知币种），
+	// 或空币种但 Cost != 0 的行与非空币种同窗。为兼容旧客户端，Currency 仍保留
+	// 首个非空币种、Cost 仍保留既有相加结果；二者此时不代表真实总价，UI/导出应据
+	// 本标记忽略混币成本。
+	MixedCurrency bool  `json:"mixedCurrency"`
+	TotalRetries  int64 `json:"totalRetries"`
 	// AvgRetries 是"平均每请求重试次数"，**不是比率**。
 	//
 	// 原实现把它命名为 retryRate 并以百分比呈现，但 ChatLog.Retry 是
@@ -396,7 +401,8 @@ type TrendPoint struct {
 	// 而缓存命中正是本项目的观测重点（见 KPI 的 CacheHitRate）。
 	Cached int64 `json:"cached"`
 	// Cost 该桶的成本。口径同 KPI.Cost（见 Cost）：三档价 × 三类 token / 1e6，
-	// 价格取请求时快照。单位由 StatsResult.KPI.Currency 决定，桶内不带币种。
+	// 价格取请求时快照。单位由 StatsResult.KPI.Currency 决定，桶内不带币种；
+	// KPI.MixedCurrency 为 true 时仅作为旧客户端兼容字段保留，不可解读为真实总价。
 	Cost            float64 `json:"cost"`
 	AvgTps          float64 `json:"avgTps"`
 	AvgFirstChunkMs float64 `json:"avgFirstChunkMs"`
@@ -635,6 +641,8 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 		leaderTps       = newLeaderTopK(leaderboardLimit)
 		leaderSlow      = newLeaderTopK(leaderboardLimit)
 		leaderRecentErr = newLeaderTopK(leaderboardLimit)
+
+		emptyNonZeroCostSeen bool
 	)
 
 	for l, ok := next(); ok; l, ok = next() {
@@ -659,9 +667,25 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 		res.KPI.TotalRetries += int64(l.Retry)
 		cost := Cost(l)
 		res.KPI.Cost += cost
-		// 币种取首条非空值：单价是快照，同一批数据通常同一币种。
-		if res.KPI.Currency == "" && l.Currency != "" {
-			res.KPI.Currency = l.Currency
+		// 币种取首条非空值并保持不变以兼容旧客户端；不同非空币种（含非零未知
+		// 币种），或空币种但 Cost != 0 的行遇到任意非空币种，均标记混币；混币时
+		// 不再改写 Currency/Cost。
+		if l.Currency == "" {
+			if cost != 0 {
+				emptyNonZeroCostSeen = true
+				if res.KPI.Currency != "" {
+					res.KPI.MixedCurrency = true
+				}
+			}
+		} else {
+			if res.KPI.Currency == "" {
+				res.KPI.Currency = l.Currency
+			} else if l.Currency != res.KPI.Currency {
+				res.KPI.MixedCurrency = true
+			}
+			if emptyNonZeroCostSeen {
+				res.KPI.MixedCurrency = true
+			}
 		}
 
 		// ---- 延迟样本 ----
@@ -1024,6 +1048,11 @@ type groupAcc struct {
 // 原实现要存 ~5-11MB 样本，采样后每组最多 K*8B。
 const reservoirP95K = 1024
 
+// reservoirLazyCap 是蓄水池按需扩容阶段的上限。高基数分组大量只有个位数样本，
+// 一上来就 make(cap=K) 会让每个分组固定占 8 KiB；先在 ≤16 条内按 1→4→16
+// 按需扩容，超过后一次性扩容到 K，既压下小分组内存，又避免大组多次扩容累积临时分配。
+const reservoirLazyCap = 16
+
 // splitMix64 是蓄水池采样用的确定性 PRNG。
 //
 // 换掉 math/rand.Rand 的理由：每个分组各自 new 一个 rand.Rand 时，rand.New
@@ -1054,24 +1083,38 @@ type reservoirP95 struct {
 	rng    splitMix64
 }
 
-func newReservoirP95(key string) *reservoirP95 {
+func newReservoirP95(key string) reservoirP95 {
 	h := fnv.New64a()
 	h.Write([]byte(key))
-	return &reservoirP95{
-		sample: make([]float64, 0, reservoirP95K),
-		rng:    splitMix64{state: h.Sum64()},
-	}
+	return reservoirP95{rng: splitMix64{state: h.Sum64()}}
 }
 
 func (r *reservoirP95) add(v float64) {
 	r.seen++
 	if len(r.sample) < reservoirP95K {
+		if len(r.sample) == cap(r.sample) {
+			r.growSample()
+		}
 		r.sample = append(r.sample, v)
 		return
 	}
 	if j := r.rng.intn(r.seen); j < reservoirP95K {
 		r.sample[j] = v
 	}
+}
+
+// growSample 按需扩到 reservoirLazyCap 以内的小容量，超过后一次扩到 K。
+func (r *reservoirP95) growSample() {
+	n := cap(r.sample) * 4
+	if n < 1 {
+		n = 1
+	}
+	if n > reservoirLazyCap {
+		n = reservoirP95K
+	}
+	next := make([]float64, len(r.sample), n)
+	copy(next, r.sample)
+	r.sample = next
 }
 
 // percentile 无样本时返回 0（与 Percentile 空入参行为一致）。
@@ -1083,7 +1126,7 @@ func (r *reservoirP95) percentile(p float64) float64 {
 type groupItem struct {
 	stat        GroupStat
 	tpsSum      float64
-	p95Samples  *reservoirP95
+	p95Samples  reservoirP95
 	proxySum    float64
 	firstSum    float64
 	successSeen int64
@@ -1293,7 +1336,7 @@ type latencyDigest struct {
 
 func newLatencyDigest(withHistogram bool) *latencyDigest {
 	return &latencyDigest{
-		res:      *newReservoirP95("kpi-latency"),
+		res:      newReservoirP95("kpi-latency"),
 		hist:     make([]int64, histogramCount),
 		histUsed: withHistogram,
 	}

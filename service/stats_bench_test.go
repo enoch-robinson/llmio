@@ -69,6 +69,39 @@ func BenchmarkGroupP95(b *testing.B) {
 	}
 }
 
+// BenchmarkAggregateHighCardinality 模拟高基数分组：大量请求名/UA 只有 1-4 条样本。
+// 用来衡量每个分组无条件预分配满蓄水池（K×8B）的固定内存开销。
+func BenchmarkAggregateHighCardinality(b *testing.B) {
+	const n = 2_000
+	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	logs := make([]models.ChatLog, 0, n)
+	for i := 0; i < n; i++ {
+		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)
+		l.ProviderName = fmt.Sprintf("prov-%d", i%5)
+		l.ProviderModel = fmt.Sprintf("model-%d", i%500)
+		l.Name = fmt.Sprintf("alias-%d", i)
+		l.UserAgent = fmt.Sprintf("ua-%d", i)
+		l.AuthKeyID = uint(i % 8)
+		l.FirstChunkTime = time.Duration(i%1500) * time.Millisecond
+		l.PromptTokens = int64(200 + i%1000)
+		l.CompletionTokens = int64(100 + i%500)
+		l.TotalTokens = l.PromptTokens + l.CompletionTokens
+		l.Currency = "CNY"
+		logs = append(logs, l)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+		if res.KPI.Total != n {
+			b.Fatalf("聚合行数不符：%d != %d", res.KPI.Total, n)
+		}
+		if len(res.ByName) != n || len(res.ByUserAgent) != n {
+			b.Fatalf("高基数分组行数不符：byName=%d byUa=%d", len(res.ByName), len(res.ByUserAgent))
+		}
+	}
+}
+
 // BenchmarkAggregateWithBucket 排行榜有界化前后的内存对照基准。
 func BenchmarkAggregateWithBucket(b *testing.B) {
 	logs := buildBenchLogs(benchmarkRows)
