@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 )
 
@@ -63,6 +64,27 @@ func TestSelectiveInspection(t *testing.T) {
 	compatible.Actions = map[string]Action{"EMAIL": {Action: "block"}}
 	if _, err := engineFor(t, compatible).Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
 		t.Fatal("bypassed explicit block", err)
+	}
+}
+
+func TestIssueLimitPreservesNonImageObservations(t *testing.T) {
+	p := &Plan{}
+	s := scanner{plan: p}
+	for i := range 8 {
+		s.auditPath = "/content/" + strconv.Itoa(i)
+		s.noteIssue(InspectionIssue{Reason: "image", Decision: "observe"})
+	}
+	s.auditPath = "/content/8"
+	s.noteIssue(InspectionIssue{Reason: "attachment", Decision: "observe"})
+	s.auditPath = "/content/9"
+	s.noteIssue(InspectionIssue{Reason: "image_decode", Decision: "observe"})
+	if len(p.Issues) != 8 || p.Issues[5].Path != "/content/5" || p.Issues[6].Reason != "image_decode" || p.Issues[7].Reason != "attachment" {
+		t.Fatal(p.Issues)
+	}
+	s.noteIssue(InspectionIssue{Reason: "image", Decision: "reject"})
+	s.noteIssue(InspectionIssue{Reason: "reference", Decision: "observe"})
+	if len(p.Issues) != 8 || p.Issues[5].Reason != "reference" || p.Issues[7].Decision != "reject" {
+		t.Fatal(p.Issues)
 	}
 }
 

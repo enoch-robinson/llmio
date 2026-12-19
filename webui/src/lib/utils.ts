@@ -30,14 +30,18 @@ export async function copyToClipboard(text: string): Promise<void> {
   textarea.style.position = "fixed";
   textarea.style.opacity = "0";
   textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.focus();
-  textarea.select();
+  // Keep temporary focus inside the active Radix focus trap.
+  const previous = document.activeElement;
+  const host = previous?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body;
+  host.appendChild(textarea);
   try {
-    if (!document.execCommand("copy")) {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    if (document.activeElement !== textarea || !document.execCommand("copy")) {
       throw new Error("execCommand copy failed");
     }
   } finally {
-    document.body.removeChild(textarea);
+    textarea.remove();
+    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
   }
 }

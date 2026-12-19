@@ -26,6 +26,9 @@ export type InspectionIssue = {
   policy?: string
   stage: 'input' | 'recheck'
 }
+export function visibleAuditIssues(issues?: InspectionIssue[]) {
+  return issues?.filter(issue => issue.reason !== 'image' || issue.decision !== 'observe') ?? []
+}
 export type Policy = {
   allow_unchecked?: UncheckedKind[]
   allow?: Record<string, string[]>

@@ -39,36 +39,51 @@ func sealOriginals(ev *models.PrivacyEvent, items []privacy.OriginalMatch, ttl t
 
 // PrivacyOriginal reads a single entry for an explicit management request.
 func PrivacyOriginal(db *gorm.DB, trace string, index int) (privacy.OriginalMatch, error) {
+	items, err := PrivacyOriginals(db, trace, []int{index})
+	if err != nil {
+		return privacy.OriginalMatch{}, err
+	}
+	return items[0], nil
+}
+
+// PrivacyOriginals returns only the requested entries, in request order, or none on error.
+func PrivacyOriginals(db *gorm.DB, trace string, indices []int) ([]privacy.OriginalMatch, error) {
 	var ev models.PrivacyEvent
-	var empty privacy.OriginalMatch
 	err := db.Select("trace", "original_cipher", "original_until", "details_until").Where("trace = ?", trace).Take(&ev).Error
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	now := time.Now()
-	if ev.OriginalUntil == nil || ev.DetailsUntil == nil || !now.Before(*ev.OriginalUntil) || !now.Before(*ev.DetailsUntil) {
-		return empty, gorm.ErrRecordNotFound
+	if len(ev.OriginalCipher) == 0 || ev.OriginalUntil == nil || ev.DetailsUntil == nil || !now.Before(*ev.OriginalUntil) || !now.Before(*ev.DetailsUntil) {
+		return nil, gorm.ErrRecordNotFound
 	}
 	a, err := policyCipher(false)
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	if len(ev.OriginalCipher) < a.Overhead() {
-		return empty, errors.New("invalid audit ciphertext")
+		return nil, errors.New("invalid audit ciphertext")
 	}
 	raw, err := a.Open(nil, nil, ev.OriginalCipher, originalAAD(&ev))
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	defer clear(raw)
 	var items []json.RawMessage
 	if err = json.Unmarshal(raw, &items); err != nil {
-		return empty, err
+		return nil, err
 	}
-	if index < 0 || index >= len(items) {
-		return empty, gorm.ErrRecordNotFound
+	selected := make([]privacy.OriginalMatch, len(indices))
+	for i, index := range indices {
+		if index < 0 || index >= len(items) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		if err := json.Unmarshal(items[index], &selected[i]); err != nil {
+			return nil, err
+		}
+		if selected[i].Match == "" {
+			return nil, gorm.ErrRecordNotFound
+		}
 	}
-	var item privacy.OriginalMatch
-	err = json.Unmarshal(items[index], &item)
-	return item, err
+	return selected, nil
 }

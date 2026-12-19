@@ -27,7 +27,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, presets, routeLabel, type Action, type Config, type Endpoint, type FieldException,
+  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
@@ -399,6 +399,11 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
       })
     return () => controller.abort()
   }, [query, overview, revision])
+  function auditReason(row: Event) {
+    const issues = visibleAuditIssues(row.issues)
+    const issue = issues.find(i => i.decision === 'reject') ?? issues[0]
+    return issue && t(`reason.${issue.reason}`)
+  }
   const cursor = cursors.at(-1)
   useEffect(() => {
     setRows(undefined)
@@ -559,7 +564,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
                 <TableCell>{r.missing}</TableCell>
                 <TableCell>{inspectionTime(r.inspect_us)}</TableCell>
                 <TableCell>
-                  {r.outcome} {r.issues?.[0] && t(`reason.${r.issues.find(i => i.decision === 'reject')?.reason ?? r.issues[0].reason}`)} {r.partial && t('partial')} · v{r.version}
+                  {r.outcome} {auditReason(r)} {r.partial && t('partial')} · v{r.version}
                 </TableCell>
               </TableRow>
             ))}

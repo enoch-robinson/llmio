@@ -39,6 +39,10 @@ func (x *expression) ident() string {
 	return x.text[start:x.pos]
 }
 
+func (x *expression) atBoundary() bool {
+	return x.pos == len(x.text) || strings.IndexByte("\r\n,;)}", x.text[x.pos]) >= 0
+}
+
 // A reference can have a hardcoded fallback even when the lookup
 // itself has no sensitive value (Python or, JS ?? and ||).
 func (x *expression) reference(ok bool) (int, int, bool) {
@@ -50,7 +54,7 @@ func (x *expression) reference(ok bool) (int, int, bool) {
 		// Chained lookups share the same step limit as nested calls.
 		return x.value()
 	}
-	return 0, 0, x.pos == len(x.text) || strings.IndexByte("\r\n,;)}", x.text[x.pos]) >= 0 || x.take("//") || x.take("#")
+	return 0, 0, x.atBoundary() || x.take("//") || x.take("#")
 }
 
 // A type must end at a declaration delimiter. For a typed default, inspect
@@ -517,6 +521,23 @@ func memberSourceContext(text string, eq int, receiver string) bool {
 	return declaresReceiver(trimmed, receiver)
 }
 
+var (
+	rustTokenType = regexp.MustCompile(`\b[A-Z][A-Za-z0-9]*[a-z]Token:\z`)
+	localBinding  = regexp.MustCompile(`\b(?:const|let|var)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(?::[ \t]*string[ \t]*)?=\z`)
+)
+
+// A Ref.current read needs a local declaration, not just a dotted value.
+// Keep the caller's cursor intact if this isn't a complete reference.
+func (x expression) localRef(eqEnd int) (int, int, bool) {
+	x.space()
+	name := x.ident()
+	if len(name) <= 3 || !strings.HasSuffix(name, "Ref") || !(x.take(".current") || x.take("?.current")) {
+		return 0, 0, false
+	}
+	x.take("!") // TypeScript non-null assertion
+	return x.reference(localBinding.MatchString(x.text[max(0, eqEnd-128):eqEnd]))
+}
+
 func codeAssignment(c candidate) (int, int, bool) {
 	left := c.text[c.fullStart:c.start]
 	prefix := strings.TrimRight(left, " \t")
@@ -526,6 +547,13 @@ func codeAssignment(c candidate) (int, int, bool) {
 	x := expression{text: c.text, pos: c.start}
 	switch prefix[len(prefix)-1] {
 	case ':':
+		// The label can be the tail of a Rust type, with the first colon
+		// of :: consumed as an assignment. Only accept an empty constructor.
+		ctor := x
+		if ctor.take(":new()") && rustTokenType.MatchString(c.text[max(0, c.start-128):c.start]) {
+			ctor.space()
+			return 0, 0, ctor.atBoundary()
+		}
 		// ${TOKEN:-value} is also seen as an inner "TOKEN: -value"
 		// assignment. Both matches must refer to the same literal, never
 		// the '-' operator left behind when rechecking a masked value.
@@ -551,6 +579,9 @@ func codeAssignment(c candidate) (int, int, bool) {
 			if !x.take("=") {
 				return 0, 0, true
 			}
+			if a, b, ok := x.localRef(x.pos); ok {
+				return a, b, true
+			}
 			return x.value()
 		}
 		if len(prefix) == len(left) {
@@ -562,6 +593,9 @@ func codeAssignment(c candidate) (int, int, bool) {
 			return a, b, true
 		}
 		if a, b, ok := x.memberCopy(c.fullStart + len(prefix) - 1); ok {
+			return a, b, true
+		}
+		if a, b, ok := x.localRef(c.fullStart + len(prefix)); ok {
 			return a, b, true
 		}
 		// Compact dotenv values can themselves contain dots and parentheses.
@@ -608,6 +642,11 @@ func syntaxOnly(text string, start int, rule anchoredRule) bool {
 	// The indexed API start can also introduce a conversational prefix.
 	// A Bearer prefix changes the value start, so defer to the matcher.
 	if i+6 <= len(text) && strings.EqualFold(text[i:i+6], "bearer") {
+		return false
+	}
+	// A redaction marker can split a constructor at its opening quote.
+	// Let the full assignment consume the nested Token: label on recheck.
+	if strings.HasSuffix(text[i:], `::new("`) || strings.HasSuffix(text[i:], `::new('`) {
 		return false
 	}
 	a, b, ok := codeAssignment(candidate{text: text, fullStart: start, start: i, end: i})

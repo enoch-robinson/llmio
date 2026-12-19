@@ -57,6 +57,36 @@ it('never presents a different trace as the audit for the selected request', asy
   expect(screen.queryByText('unrelated-model')).toBeNull()
 })
 
+it('keeps partial status without alerts or paths for observed images alone', async () => {
+  const user = userEvent.setup()
+  request.mockReset().mockResolvedValueOnce([{
+    trace: 'pictures', partial: true,
+    issues: ['/first', '/second'].map(path => ({ reason: 'image', decision: 'observe', stage: 'input', path })),
+  }])
+  render(<PrivacyButton target={{ kind: 'trace', name: 'pictures' }} />)
+  await user.click(screen.getByRole('button'))
+  expect(await screen.findByText('partial')).toBeVisible()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByRole('list')).toBeNull()
+})
+
+it('keeps image failures, rejections and allowed partial checks in mixed audits', async () => {
+  const user = userEvent.setup()
+  request.mockReset().mockResolvedValueOnce([{
+    trace: 'mixed', partial: true, enforced: true, issues: [
+      { reason: 'image', decision: 'observe', stage: 'input', path: '/quiet' },
+      { reason: 'image_decode', decision: 'observe', stage: 'input', path: '/decode' },
+      { reason: 'image', decision: 'partial', stage: 'input', path: '/allowed' },
+      { reason: 'image', decision: 'reject', stage: 'recheck', path: '/blocked' },
+    ],
+  }])
+  render(<PrivacyButton target={{ kind: 'trace', name: 'mixed' }} />)
+  await user.click(screen.getByRole('button'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('partial')
+  expect(screen.queryByText('/quiet')).toBeNull()
+  for (const path of ['/decode', '/allowed', '/blocked']) expect(screen.getByText(path)).toBeVisible()
+})
+
 it('expands grouped masked matches using only the trace audit', async () => {
   const user = userEvent.setup()
   request.mockReset().mockResolvedValueOnce([{

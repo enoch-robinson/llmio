@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiRequest } from '@/lib/api'
 import { Button } from './ui/button'
-import { ClipboardList, Eye, EyeOff, Flag, ScanSearch } from 'lucide-react'
+import { ChevronDown, ClipboardList, Copy, Eye, EyeOff, Flag, ScanSearch } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { AuditSettings, Config, PrivacyEvent } from '@/lib/privacy'
+import { copyAudit, groupHits, type Selection, type Snippet } from '@/lib/privacy-audit-copy'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible'
 import { Choice, PrivacySection } from './privacy-controls'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { Switch } from './ui/switch'
@@ -59,8 +61,6 @@ export function AuditOptions({ config, change }: { config: Config; change: (next
   )
 }
 
-type Snippet = { before: string; match: string; after: string; truncated?: boolean }
-
 function Original({ trace, index, until }: { trace: string; index: number; until: string }) {
   const { t } = useTranslation('privacy')
   const [open, setOpen] = useState(false)
@@ -110,9 +110,8 @@ function Original({ trace, index, until }: { trace: string; index: number; until
   )
 }
 
-function Feedback({ trace, index, marked }: { trace: string; index: number; marked: boolean }) {
+function Feedback({ trace, index, flag, onChange }: { trace: string; index: number; flag: boolean; onChange: () => void }) {
   const { t } = useTranslation('privacy')
-  const [flag, setFlag] = useState(marked)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   async function toggle() {
@@ -122,7 +121,7 @@ function Feedback({ trace, index, marked }: { trace: string; index: number; mark
       await apiRequest(`/privacy/events/${encodeURIComponent(trace)}/feedback/${index}`, {
         method: 'PUT', body: JSON.stringify({ false_positive: !flag }),
       })
-      setFlag(!flag)
+      onChange()
     } catch {
       setFailed(true)
     } finally {
@@ -142,56 +141,134 @@ function Feedback({ trace, index, marked }: { trace: string; index: number; mark
 }
 
 export function AuditHits({ row }: { row: PrivacyEvent }) {
+  return <RecordHits key={row.trace} row={row} />
+}
+
+function RecordHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
+  const [marked, setMarked] = useState(row.false_positives ?? [])
+  const active = useRef<AbortController | null>(null)
+  type Message = Awaited<ReturnType<typeof copyAudit>> | 'copyBusy' | 'copyFailed'
+  const [notice, setNotice] = useState<{ id: string; message: Message }>()
+  useEffect(() => () => active.current?.abort(), [])
+
+  async function copy(id: string, selection: Selection) {
+    if (active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    setNotice({ id, message: 'copyBusy' })
+    try {
+      const message = await copyAudit(row, selection, marked, t('agentPrompt'), controller.signal)
+      if (!controller.signal.aborted) setNotice({ id, message })
+    } catch {
+      if (!controller.signal.aborted) {
+        controller.abort()
+        setNotice({ id, message: 'copyFailed' })
+      }
+    } finally {
+      active.current = null
+    }
+  }
+
+  function copyButton(id: string, label: string, selection: Selection) {
+    const message = notice?.id === id ? notice.message : undefined
+    return (
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <Button type="button" size="sm" variant="outline" aria-disabled={notice?.message === 'copyBusy'}
+          className="h-auto min-h-8 max-w-full whitespace-normal break-normal py-1 aria-disabled:opacity-50"
+          onClick={() => copy(id, selection)}>
+          <Copy />{label}
+        </Button>
+        {message && <span role={message === 'copyFailed' ? 'alert' : 'status'}
+          className={`text-xs break-normal ${message === 'copyFailed' ? 'text-destructive' : 'text-muted-foreground'}`}>
+          {t(message)}
+        </span>}
+      </div>
+    )
+  }
+
+  function location({ hit, index }: Selection['entries'][number]) {
+    return (
+      <div key={index} className="grid min-w-0 gap-1.5 not-first:border-t not-first:pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <code>#{hit.value} {hit.preview}</code>
+          {hit.count > 1 && <span>× {hit.count}</span>}
+          <Badge variant="secondary">{t(hit.action)}</Badge>
+        </div>
+        <div className="text-xs">{hit.policy} · {hit.rule.startsWith('custom:')
+          ? t('auditCustom', { n: hit.rule.slice(7) })
+          : t(`detector.${hit.rule}`, { defaultValue: hit.rule })}</div>
+        <div className="text-xs text-muted-foreground">
+          {hit.role && <span>{hit.role} · </span>}
+          <code dir="ltr">{hit.path}</code> · {t('byteOffset', { n: hit.offset })}
+        </div>
+        {hit.score != null && hit.evidence?.length ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="tabular-nums">{t('evidenceScore', { score: hit.score })}</span>
+            {hit.evidence.map(reason => (
+              <Badge key={reason} variant="outline">{t(`evidence.${reason}`, { defaultValue: reason })}</Badge>
+            ))}
+          </div>
+        ) : null}
+        {hit.context && <code className="whitespace-pre-wrap rounded bg-muted p-2 text-xs">{hit.context}</code>}
+        <div className="flex flex-wrap items-start gap-2">
+          {copyButton(`hit:${index}`, t('copyOneAgent'), {
+            scope: 'single', counts: { [hit.kind]: hit.count }, entries: [{ hit, index }],
+          })}
+          {row.details_until && <Feedback trace={row.trace} index={index} flag={marked.includes(index)}
+            onChange={() => setMarked(prev => prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index])} />}
+        </div>
+        {row.original_until && index < (row.original_count ?? 0) &&
+          <Original trace={row.trace} index={index} until={row.original_until} />}
+      </div>
+    )
+  }
+
   const counts: Record<string, number> = JSON.parse(row.counts || '{}') ?? {}
-  const hits = row.details ?? []
-  if (!Object.keys(counts).length) return <>—</>
-  if (!hits.length) return (
-    <>
-      {Object.entries(counts).map(([kind, n]) => `${kind} × ${n}`).join(', ')}
-      <p className="mt-1 text-xs text-muted-foreground">{t('noDetails')}</p>
-    </>
-  )
+  const hasHits = Object.keys(counts).length > 0
+  const entries = hasHits ? (row.details ?? []).map((hit, index) => ({ hit, index })) : []
   return (
     <div className="grid min-w-0 gap-2">
-      {Object.entries(counts).map(([kind, n]) => {
-        const group = hits.flatMap((hit, index) => hit.kind === kind ? [{ hit, index }] : [])
+      <p className="text-xs leading-relaxed break-normal text-muted-foreground">{t('copyAgentHint')}</p>
+      {copyButton('all', t(entries.length ? 'copyAllAgent' : 'copySummaryAgent'), { scope: 'all', counts, entries })}
+      {!hasHits ? <span>—</span> : !entries.length ? <>
+        {Object.entries(counts).map(([kind, n]) => `${kind} × ${n}`).join(', ')}
+        <p className="mt-1 text-xs text-muted-foreground">{t('noDetails')}</p>
+      </> : Object.entries(counts).map(([kind, n]) => {
+        const group = entries.filter(({ hit }) => hit.kind === kind)
         const missing = n - group.reduce((total, { hit }) => total + hit.count, 0)
         return (
           <PrivacySection key={kind} icon={ScanSearch} title={`${kind} × ${n}`}>
-            {group.map(({ hit, index }) => (
-              <div key={index} className="grid min-w-0 gap-1.5 not-first:border-t not-first:pt-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <code>#{hit.value} {hit.preview}</code>
-                  {hit.count > 1 && <span>× {hit.count}</span>}
-                  <Badge variant="secondary">{t(hit.action)}</Badge>
+            {copyButton(`kind:${kind}`, t('copyKindAgent'), { scope: 'category', counts: { [kind]: n }, entries: group })}
+            {groupHits(group).map(({ entries: members, count }) => {
+              const [first, ...rest] = members
+              const flags = rest.filter(({ index }) => marked.includes(index)).length
+              return (
+                <div key={first.index} className="grid min-w-0 gap-2 border-t pt-3">
+                  {rest.length > 0 && <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge variant="secondary">{t('groupTotal', { n: count })}</Badge>
+                    {flags > 0 && <span>{t('moreMarked', { n: flags })}</span>}
+                  </div>}
+                  {location(first)}
+                  {rest.length > 0 && <Collapsible>
+                    <CollapsibleTrigger asChild>
+                      <Button type="button" size="sm" variant="ghost" className="group">
+                        <ChevronDown className="group-data-[state=open]:rotate-180" />
+                        {t('moreLocations', { n: rest.length })}
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="grid min-w-0 gap-3 pt-2">
+                      {rest.map(location)}
+                    </CollapsibleContent>
+                  </Collapsible>}
                 </div>
-                <div className="text-xs">{hit.policy} · {hit.rule.startsWith('custom:')
-                  ? t('auditCustom', { n: hit.rule.slice(7) })
-                  : t(`detector.${hit.rule}`, { defaultValue: hit.rule })}</div>
-                <div className="text-xs text-muted-foreground">
-                  {hit.role && <span>{hit.role} · </span>}
-                  <code dir="ltr">{hit.path}</code> · {t('byteOffset', { n: hit.offset })}
-                </div>
-                {hit.score != null && hit.evidence?.length ? (
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <span className="tabular-nums">{t('evidenceScore', { score: hit.score })}</span>
-                    {hit.evidence.map(reason => (
-                      <Badge key={reason} variant="outline">{t(`evidence.${reason}`, { defaultValue: reason })}</Badge>
-                    ))}
-                  </div>
-                ) : null}
-                {hit.context && <code className="whitespace-pre-wrap rounded bg-muted p-2 text-xs">{hit.context}</code>}
-                {row.details_until && <Feedback trace={row.trace} index={index} marked={row.false_positives?.includes(index) ?? false} />}
-                {row.original_until && index < (row.original_count ?? 0) &&
-                  <Original trace={row.trace} index={index} until={row.original_until} />}
-              </div>
-            ))}
+              )
+            })}
             {missing > 0 && <p className="border-t p-3 text-xs text-muted-foreground">{t('detailOmitted', { n: missing })}</p>}
           </PrivacySection>
         )
       })}
-      <p className="text-xs leading-relaxed text-muted-foreground">{t('detailLegend')}</p>
+      {!!entries.length && <p className="text-xs leading-relaxed text-muted-foreground">{t('detailLegend')}</p>}
     </div>
   )
 }

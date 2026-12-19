@@ -301,6 +301,17 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 `type` 为 `count` 或 `days`。
 
+## 隐私审计原文
+
+以下接口要求管理端鉴权，响应禁止缓存。普通事件列表不包含原文。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/privacy/events/:trace/original/:index` | 查看一条命中的原文片段。 |
+| `POST /api/privacy/events/:trace/originals` | 按指定索引批量读取同一事件的原文，用于[复制给 Agent 分析误报](../docs/gateway-privacy.md#复制给-agent-分析误报)。不修改记录。 |
+
+批量请求示例：`{"indices":[2,0]}`。索引对应完整 `details` 数组，从 0 开始，不是类别内的序号。一次传入 1–100 个不重复的索引，取值 0–99。`data` 按请求顺序返回片段数组，每项包含 `before`、`match`、`after`，`truncated: true` 表示命中原文已截断。非法索引参数返回 400；原文或明细过期、所选片段不存在返回 404，不返回部分结果。
+
 ## 数据库压缩
 
 | 路径 | 方法 | 功能 |

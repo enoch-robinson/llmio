@@ -69,6 +69,14 @@ func (s *scanner) noteIssue(issue InspectionIssue) {
 		p.Issues = append(p.Issues, issue)
 	} else if issue.Decision == "reject" {
 		p.Issues[7] = issue
+	} else if issue.Decision == "observe" && issue.Reason != "image" {
+		// Audit views omit observed images; keep other gaps visible at the limit.
+		for i, prior := range slices.Backward(p.Issues) {
+			if prior.Decision == "observe" && prior.Reason == "image" {
+				p.Issues[i] = issue
+				break
+			}
+		}
 	}
 }
 

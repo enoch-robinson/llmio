@@ -49,6 +49,33 @@ function calls(endpoint: string) {
   }).length
 }
 
+it('skips observed images when choosing audit reasons but keeps partial status and prioritizes rejection', async () => {
+  const user = userEvent.setup()
+  const image = { reason: 'image', decision: 'observe' }
+  const decode = { reason: 'image_decode', decision: 'observe' }
+  const events = [
+    { trace: 'pictures', partial: true, issues: [image] },
+    { trace: 'decode', issues: [image, decode] },
+    { trace: 'allowed', partial: true, issues: [{ reason: 'image', decision: 'partial' }] },
+    { trace: 'blocked', issues: [image, decode, { reason: 'image', decision: 'reject' }] },
+  ]
+  request.mockImplementation(async (url: string) => {
+    if (url === '/privacy/policies') return snapshot(1, ['default'])
+    if (url === '/privacy/health') return health
+    if (url.startsWith('/privacy/stats?')) return { ...stats, checked: events.length }
+    if (url.startsWith('/privacy/events?')) return events.map(event => ({ ...event, outcome: 'result', version: 1 }))
+    throw new Error('unexpected ' + url)
+  })
+  renderPage()
+  await user.click(await screen.findByRole('tab', { name: '审计记录' }))
+  await screen.findByText('pictures')
+  const row = (name: string) => screen.getByRole('row', { name: new RegExp(name) })
+  expect(row('pictures')).toHaveTextContent('result 部分检查 · v1')
+  expect(row('decode')).toHaveTextContent('result 图片解析或 OCR 结果异常 · v1')
+  expect(row('allowed')).toHaveTextContent('result 图片（远程或未启用 OCR） 部分检查 · v1')
+  expect(row('blocked')).toHaveTextContent('result 图片（远程或未启用 OCR） · v1')
+})
+
 it('keeps the selected policy by name across reload and honors a version-matched deep link', async () => {
   const user = userEvent.setup()
   let current = snapshot(3, ['default', 'beta', 'alpha'])

@@ -60,16 +60,9 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 			return
 		}
 		item, err := service.PrivacyOriginal(models.DB.WithContext(c.Request.Context()), c.Param("trace"), index)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.AbortWithStatus(404)
-			return
-		}
-		if err != nil {
-			c.AbortWithStatus(503)
-			return
-		}
-		common.Success(c, item)
+		privacyOriginalResponse(c, item, err)
 	})
+	r.POST("/events/:trace/originals", privacyOriginals)
 	cache := &auditCache{gate: make(chan struct{}, 1)}
 	r.GET("/stats", cache.stats)
 	r.DELETE("/events", func(c *gin.Context) {
@@ -83,6 +76,42 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		ner, ocr := privacy.DetectorHealth(c.Request.Context())
 		common.Success(c, gin.H{"enabled": service.PrivacyEngine().Active(), "detector_socket": ner || ocr, "ner": ner, "ocr": ocr, "audit_lost": service.AuditLost()})
 	})
+}
+
+func privacyOriginalResponse(c *gin.Context, data any, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.AbortWithStatus(404)
+		return
+	}
+	if err != nil {
+		c.AbortWithStatus(503)
+		return
+	}
+	common.Success(c, data)
+}
+
+func privacyOriginals(c *gin.Context) {
+	var req struct {
+		Indices []*int `json:"indices"` // Reject null rather than treating it as index zero.
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	var seen [100]bool
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Indices) == 0 || len(req.Indices) > len(seen) {
+		c.AbortWithStatus(400)
+		return
+	}
+	indices := make([]int, len(req.Indices))
+	for i, index := range req.Indices {
+		if index == nil || *index < 0 || *index >= len(seen) || seen[*index] {
+			c.AbortWithStatus(400)
+			return
+		}
+		seen[*index] = true
+		indices[i] = *index
+	}
+	items, err := service.PrivacyOriginals(models.DB.WithContext(c.Request.Context()), c.Param("trace"), indices)
+	privacyOriginalResponse(c, items, err)
 }
 
 func privacyCoverage(c *gin.Context) {

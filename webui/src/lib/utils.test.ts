@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { cn, copyToClipboard } from "@/lib/utils"
+import { cn, copyToClipboard, toggleValue } from "@/lib/utils"
+
+it("toggleValue 添加或移除指定值且不改变原列表", () => {
+  const values = ["a", "b"]
+  expect(toggleValue(values, "a")).toEqual(["b"])
+  expect(toggleValue(values, "c")).toEqual(["a", "b", "c"])
+  expect(values).toEqual(["a", "b"])
+})
 
 describe("cn", () => {
   it("合并类名", () => {
@@ -114,6 +121,38 @@ describe("copyToClipboard", () => {
     document.execCommand = vi.fn().mockReturnValue(false)
 
     await expect(copyToClipboard("x")).rejects.toThrow(/copy failed/)
+  })
+
+  it("在模态框内临时选中文本，失败后也恢复按钮焦点", async () => {
+    setClipboard(undefined)
+    const dialog = document.createElement("div")
+    dialog.role = "dialog"
+    const trigger = document.createElement("button")
+    document.body.appendChild(dialog).appendChild(trigger)
+    try {
+      trigger.focus()
+      document.execCommand = vi.fn(() => {
+        const input = dialog.querySelector("textarea")
+        expect(input).toHaveFocus()
+        expect(input?.selectionEnd).toBe(7)
+        return false
+      })
+      await expect(copyToClipboard("payload")).rejects.toThrow(/copy failed/)
+      expect(document.execCommand).toHaveBeenCalledWith("copy")
+      expect(trigger).toHaveFocus()
+      expect(dialog.querySelector("textarea")).toBeNull()
+    } finally {
+      dialog.remove()
+    }
+  })
+
+  it("临时节点无法获得焦点时不复制其他选区", async () => {
+    setClipboard(undefined)
+    document.execCommand = vi.fn()
+    vi.spyOn(document, "activeElement", "get").mockReturnValue(null)
+    await expect(copyToClipboard("payload")).rejects.toThrow(/copy failed/)
+    expect(document.execCommand).not.toHaveBeenCalled()
+    expect(document.querySelector("textarea")).toBeNull()
   })
 
   it("execCommand 抛错时仍清理临时节点", async () => {

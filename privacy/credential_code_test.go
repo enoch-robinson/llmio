@@ -73,6 +73,36 @@ func TestCredentialCodeExpressions(t *testing.T) {
 func TestCredentialCodeLiterals(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, tc := range []struct{ before, value, after string }{
+		{`const token = requestTokenRef.current ?? "`, `fallback-123`, `";`},
+		{`const token = requestTokenRef.current! || "`, `fallback-123`, `";`},
+		{`const token = requestTokenRef?.current ?? '`, `fallback-123`, `';`},
+		{`const token: string = requestTokenRef.current ?? "`, `fallback-123`, `";`},
+		{`const token: string = "`, `requestTokenRef.current`, `";`},
+		{`const token = "`, `requestTokenRef?.current`, `";`},
+		{`TOKEN=`, `requestTokenRef.current!`, ``},
+		{`token = `, `requestTokenRef?.current`, `;`},
+		{`this.token = `, `requestTokenRef.current!`, `;`},
+		{`const token = `, `abc?.current`, `;`},
+		{`const token = `, `requestTokenRef.current!suffix`, `;`},
+		{`const token = "`, `requestTokenRef.current`, `";`},
+		{`const token = "`, `CancelToken::new()`, `";`},
+		{`const token = `, `abc.current`, `;`},
+		{`token = `, `requestTokenRef.current`, `;`},
+		{`TOKEN=`, `requestTokenRef.current`, ``},
+		{`https://example.org/?token=`, `requestTokenRef.current`, `&a=1`},
+		{`token:`, `:new()`, `,`},
+		{`CancelToken:`, `:new(abc123)`, `,`},
+		{`CancelToken:`, `:new()suffix`, ``},
+		{`CancelToken:`, `:new().with_value(abc123)`, ``},
+		{`cancelToken:`, `:new()`, ``},
+		{`TOKEN=`, `CancelToken::new()`, ``},
+		{`https://example.org/?token=`, `CancelToken::new()`, ``},
+		{`let token = CancelToken::new("`, `demo456!pass`, `")`},
+		{`let token = CancelToken::new('`, `demo456!pass`, `')`},
+		{"CancelToken::new()\ntoken = \"", `demo456!pass`, `"`},
+		{`const token = `, `requestTokenRef.current.extra`, `;`},
+		{`const token = `, `sk-1234567890abcdef`, `;`},
+		{"let cancel = CancelToken::new();\nconst token = requestTokenRef.current;\n", `sk-1234567890abcdef`, ``},
 		{`token = await getSecret() ?? '`, `test-only`, `'`},
 		{`const token = process.env["APP_TOKEN"] ?? "`, `test-only`, `";`},
 		{`const token=process.env.APP_TOKEN||"`, `test-only`, `";`},
@@ -129,6 +159,31 @@ func TestCredentialCodeLiterals(t *testing.T) {
 			tag := p.known[tc.value]
 			if tag == "" || gjson.GetBytes(out, "content").Str != fill+tc.before+tag+tc.after {
 				t.Errorf("wrong span for %s (%d): %v", tc.before, len(fill), p.Counts)
+			}
+		}
+	}
+}
+
+func TestCredentialToolReferences(t *testing.T) {
+	e := engineFor(t, policy())
+	for _, text := range []string{
+		`let cancel = CancelToken::new();`,
+		`CancelToken::new(),`,
+		`CancelToken::new()`,
+		"fn cancel() -> CancelToken {\n    CancelToken::new() \r\n}",
+		"CancelToken::new()\nnext()",
+		`fn cancel() -> CancelToken { CancelToken::new() }`,
+		`Some(CancelToken::new())`,
+		`const token = requestTokenRef.current;`,
+		`const token = requestTokenRef.current!;`,
+		`const token = requestTokenRef?.current;`,
+		`const token: string = requestTokenRef.current;`,
+	} {
+		for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
+			raw := fmt.Sprintf(`{"messages":[{"role":"tool","content":%q}]}`, fill+text)
+			p := e.Match(1, "m")
+			if out := inspect(t, p, raw); string(out) != raw || len(p.Counts) != 0 {
+				t.Errorf("%s (%d): %v", text, len(fill), p.Counts)
 			}
 		}
 	}

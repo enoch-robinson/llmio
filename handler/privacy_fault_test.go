@@ -470,7 +470,7 @@ func TestPrivacyOriginal(t *testing.T) {
 	publish(t, cfg)
 	p := service.PrivacyEngine().Match(42, "m-test")
 	p.Trace = "original-test"
-	raw := `{"messages":[{"role":"user","content":"这是邮箱 alice@example.org 请确认收到"},{"role":"user","content":"other@example.org"}]}`
+	raw := `{"messages":[{"role":"user","content":"这是邮箱 alice@example.org 请确认收到"},{"role":"user","content":"other@example.org"},{"role":"user","content":"third@example.org"}]}`
 	out, err := p.Inspect(t.Context(), []byte(raw))
 	if err != nil || bytes.Contains(out, []byte("alice")) {
 		t.Fatal(err)
@@ -479,7 +479,7 @@ func TestPrivacyOriginal(t *testing.T) {
 	service.RecordPrivacy(p, "m-test", "openai", "ok", time.Millisecond)
 	flushAsyncLogs(t)
 	var ev models.PrivacyEvent
-	if err = models.DB.First(&ev).Error; err != nil || ev.OriginalCount != 2 || len(ev.OriginalCipher) == 0 || bytes.Contains(ev.OriginalCipher, []byte("alice")) || bytes.Contains(ev.Details, []byte("alice")) {
+	if err = models.DB.First(&ev).Error; err != nil || ev.OriginalCount != 3 || len(ev.OriginalCipher) == 0 || bytes.Contains(ev.OriginalCipher, []byte("alice")) || bytes.Contains(ev.Details, []byte("alice")) {
 		t.Fatal("expected ciphertext and masked metadata", err)
 	}
 	if ev.OriginalUntil.Sub(ev.CreatedAt) != time.Hour {
@@ -507,20 +507,62 @@ func TestPrivacyOriginal(t *testing.T) {
 		}
 	}
 	get(path+"0", false, 401)
-	get(path+"2", true, 404)
+	get(path+"3", true, 404)
 	response := get(path+"0", true, 200)
 	data := gjson.Get(response, "data")
 	if data.Get("before").Str != "邮箱 " || data.Get("match").Str != "alice@example.org" || data.Get("after").Str != " 请确" || strings.Contains(response, "other@example.org") {
 		t.Fatal("wrong snippet")
 	}
+	post := func(body string, auth bool, code int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/privacy/events/original-test/originals", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if auth {
+			req.Header.Set("Authorization", "Bearer admin-test")
+		}
+		router.ServeHTTP(w, req)
+		if w.Code != code || auth && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("batch: got %d (cache %q), want %d", w.Code, w.Header().Get("Cache-Control"), code)
+		}
+		if code != 200 && strings.Contains(w.Body.String(), "@example.org") {
+			t.Fatal("partial originals returned on failure")
+		}
+		return w.Body.String()
+	}
+	const batch = `{"indices":[2,0]}`
+	post(batch, false, 401)
+	for _, body := range []string{
+		``, `{}`, `{"indices":[]}`, `{"indices":[null]}`, `{"indices":[1,1]}`,
+		`{"indices":[-1]}`, `{"indices":[100]}`, `{"indices":[0.5]}`, `{"indices":["0"]}`,
+		`{"indices":[0],"extra":true}`, batch + `{}`, batch + strings.Repeat(" ", 4096),
+		`{"indices":[` + strings.Repeat("0,", 100) + `1]}`,
+	} {
+		post(body, true, 400)
+	}
+	post(`{"indices":[0,99]}`, true, 404)
+	selected := post(batch, true, 200)
+	items := gjson.Get(selected, "data").Array()
+	if len(items) != 2 || items[0].Get("match").Str != "third@example.org" || items[1].Raw != data.Raw || strings.Contains(selected, "other@example.org") {
+		t.Fatal("wrong original selection or order")
+	}
+	if err = models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	post(batch, true, 404)
+	if err = models.DB.Model(&ev).Update("details_until", time.Now().Add(time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(2*time.Hour)).Error; err != nil {
 		t.Fatal(err)
 	}
 	get(path+"0", true, 503)
+	post(batch, true, 503)
 	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(-time.Minute)).Error; err != nil {
 		t.Fatal(err)
 	}
 	get(path+"0", true, 404)
+	post(batch, true, 404)
 	masked := get("?trace=original-test", true, 200)
 	if gjson.Get(masked, "data.0.original_count").Exists() || !gjson.Get(masked, "data.0.details.0").Exists() {
 		t.Fatal("expiry failed")

@@ -8,7 +8,7 @@ import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, Shield
 import { Choice, InspectionIssues, DetectionSwitches, ProtectionPreset, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { inspectionTime, scopedPolicies, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
+import { inspectionTime, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
@@ -282,6 +282,8 @@ function Audit({ trace }: { trace: string }) {
     </div>
   )
   const profile = row.profile
+  const issues = visibleAuditIssues(row.issues)
+  const onlyObservedImages = !!row.issues?.length && !issues.length
   const ruleTime = (ns: number) => ns < 1000 ? '<1 µs' : inspectionTime(Math.round(ns / 1000))
   const fields = [
     [t('result'), `${row.outcome} · v${row.version}`],
@@ -297,8 +299,8 @@ function Audit({ trace }: { trace: string }) {
   ] as const
   return (
     <div className="space-y-3 text-sm">
-      <InspectionIssues issues={row.issues} />
-      {row.partial && <p role="alert">{t('partial')}</p>}
+      <InspectionIssues issues={issues} />
+      {row.partial && <p role={onlyObservedImages ? undefined : 'alert'}>{t('partial')}</p>}
       <dl className="grid grid-cols-[minmax(0,1fr)] gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-3">
         {fields.map(([key, value]) => (
           <div key={key} className="contents">
