@@ -1,22 +1,30 @@
 package privacy
 
 import (
+	"encoding/json"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-// Parse each grammar once, then apply each participating policy independently.
+// Parse each enabled scope once, then apply its policies independently.
 // Only the parsers supply spans. Syntax preconditions below can skip work,
 // but cannot produce a finding or switch to a legacy detector.
 func (s *scanner) parsed(text, key string) error {
 	// Display scans must still cover credentials and personal data even
 	// when the corresponding request-side policy switches are off.
-	secrets, personal, infra := s.projection, s.projection, false
+	expanded, focused, personal, infra := s.projection, false, s.projection, false
 	for _, p := range s.plan.policies {
-		secrets = secrets || p.Secrets
+		if p.Secrets && !s.projection {
+			if p.CredentialScope == "focused" {
+				focused = true
+			} else {
+				expanded = true
+			}
+		}
 		personal = personal || p.Personal
 		infra = infra || p.Infrastructure
 	}
@@ -25,30 +33,33 @@ func (s *scanner) parsed(text, key string) error {
 	if s.indexed && s.flags&(flagAt|flagDigit|flagSeparator) == 0 {
 		personal = false
 	}
-	var seen map[match]bool
+	var pass struct {
+		seen    map[match]bool
+		focused bool
+	}
 	dispatch := func(kind, rule string, start, end int) {
 		if s.err != nil {
 			return
 		}
 		m := match{start: start, end: end, kind: kind}
-		if seen[m] {
+		if pass.seen[m] {
 			return
 		}
-		if len(seen) >= 4096 {
+		if len(pass.seen) >= 4096 {
 			s.err = Limit
 			return
 		}
-		if seen == nil {
-			seen = make(map[match]bool)
+		if pass.seen == nil {
+			pass.seen = make(map[match]bool)
 		}
-		seen[m] = true
+		pass.seen[m] = true
 		s.auditRule = rule
 		for _, p := range s.plan.policies {
 			if s.projection {
 				s.hit(p, text, kind, start, end)
 				return
 			}
-			enabled := p.Secrets
+			enabled := p.Secrets && (p.CredentialScope == "focused") == pass.focused
 			switch rule {
 			case "ip_address":
 				enabled = p.Infrastructure
@@ -71,6 +82,8 @@ func (s *scanner) parsed(text, key string) error {
 				if tag.start >= end {
 					break
 				}
+				// Fragments around a marker are not independent literals.
+				s.embeddedLiteral = false
 				if start < tag.start {
 					dispatch(kind, rule, start, tag.start)
 				}
@@ -81,11 +94,32 @@ func (s *scanner) parsed(text, key string) error {
 			}
 		}
 	}
-	if secrets {
+	if expanded || focused {
 		at := time.Now()
-		parseCredentials(s.credentialInput(text), key, emit)
-		if s.err == nil && strings.Contains(text, "=") && strings.ContainsAny(text, "\"'`") {
-			parseCode(text, emit)
+		input := s.credentialInput(text)
+		code := strings.Contains(text, "=") && strings.ContainsAny(text, "\"'`")
+		if expanded {
+			parseCredentials(input, key, emit)
+			if code && s.err == nil {
+				parseCode(text, emit)
+			}
+		}
+		if focused && s.err == nil {
+			pass.focused = true
+			clear(pass.seen)
+			// Only the grammar can attest an escaped literal.
+			literal := emit
+			if strings.Contains(text, `\`) {
+				literal = func(kind, rule string, start, end int) {
+					s.embeddedLiteral = true
+					emit(kind, rule, start, end)
+					s.embeddedLiteral = false
+				}
+			}
+			parseScopedCredentials(input, key, emit, literal)
+			if code && s.err == nil {
+				parseScopedCode(text, emit, literal)
+			}
 		}
 		s.plan.Profile.Credentials += time.Since(at)
 	}
@@ -99,6 +133,37 @@ func (s *scanner) parsed(text, key string) error {
 		}
 	}
 	return s.err
+}
+
+// Embedded literals retain their escapes for restoration. Reconstruct the
+// decoded alias on each hit (also on history replay), never in the index.
+func (s *scanner) rememberLiteralAlias(text string, start, end int) {
+	if start == 0 || end == len(text) || !strings.Contains(text[start:end], `\`) {
+		return
+	}
+	raw := text[start:end]
+	var value string
+	switch s.auditRule {
+	case "code_literal":
+		if text[start-1] == '`' {
+			return
+		}
+		v, err := strconv.Unquote(text[start-1 : end+1])
+		if err != nil {
+			return
+		}
+		value = v
+	case "structured_field", "http_auth", "jwt_structure", "private_key", "url_credential":
+		if json.Unmarshal([]byte(`"`+raw+`"`), &value) != nil {
+			return
+		}
+	default:
+		return
+	}
+	if value != "" && value != raw && utf8.ValidString(value) {
+		s.rememberSensitive(value)
+		s.plan.rememberMixed(value, true)
+	}
 }
 
 // Brackets in a gateway marker are illegal in URL userinfo. Keep the
@@ -146,7 +211,7 @@ func (s *scanner) credentialInput(text string) string {
 // parseCredentialURL emits only two component types: a password after the
 // userinfo colon and a query value after '='. Only the latter maps '+' to
 // space. Decode the original span once, never a surrounding URL or alias.
-func (s *scanner) rememberURLAlias(text string, start, end int) {
+func (s *scanner) rememberURLAlias(text string, start, end int, focused bool) {
 	raw := text[start:end]
 	if start == 0 || !strings.ContainsAny(raw, "%+") {
 		return
@@ -166,6 +231,6 @@ func (s *scanner) rememberURLAlias(text string, start, end int) {
 	}
 	s.rememberSensitive(value)
 	if !s.projection {
-		s.plan.rememberMixed(value)
+		s.plan.rememberMixed(value, focused)
 	}
 }

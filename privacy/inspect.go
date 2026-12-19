@@ -28,7 +28,7 @@ type secret struct {
 	exact       credentialSet
 }
 type Plan struct {
-	preview                   previewTrace
+	preview                   *previewTrace
 	Profile                   ScanProfile
 	Issues                    []InspectionIssue
 	trail                     *auditTrail
@@ -37,6 +37,7 @@ type Plan struct {
 	ProviderID, AssociationID uint
 	scoped                    bool
 	propagate                 map[string]string // decoded aliases and field exceptions, for same-value masking
+	bounded                   map[string]bool   // true only when all masking sources require word boundaries
 	*Engine
 	Key                                         uint
 	Enforce, Store, RestoreText, OCR            bool
@@ -107,6 +108,7 @@ func (s *scanner) tag(m match, v string) (string, error) {
 		if existing := p.known[v]; existing != "" {
 			tag = existing
 			prev := p.values[tag]
+			v = prev.Value
 			if prev.Kind != kind || (!s.knownOnly && prev.exact != m.exact) {
 				if prev.Kind != kind {
 					prev.Kind = "MIXED"
@@ -152,11 +154,27 @@ func (s *scanner) tag(m match, v string) (string, error) {
 			p.values[tag] = secret{Value: v, Kind: kind, exact: exact}
 			p.known[v] = tag
 		}
+		// An overlap can create a new literal on the propagation pass. It
+		// must not become an unbounded substring on subsequent fields.
+		if !s.knownOnly || m.focused {
+			p.recordCopyScope(v, m.focused)
+		}
 		p.Masked++
+		if p.preview != nil {
+			origin := "parsed"
+			if s.knownOnly {
+				origin = "copy"
+			}
+			p.preview.change(s.auditPath, kind, origin)
+		}
 	}
 	return tag, nil
 }
 func merged(h []match) []match {
+	return mergeHits(h, nil, "")
+}
+
+func mergeHits(h []match, s *scanner, text string) []match {
 	slices.SortFunc(h, func(a, b match) int {
 		if a.start == b.start {
 			return b.end - a.end
@@ -170,12 +188,24 @@ func merged(h []match) []match {
 		i++
 		for i < len(h) && h[i].start < m.end {
 			if m.start != h[i].start || m.end != h[i].end {
+				// An expanded field can cover several independently masked
+				// protocol payloads. Keep those copies without tool grants.
+				if s != nil && !s.knownOnly && !m.focused && h[i].focused && h[i].end <= m.end {
+					s.plan.rememberMixed(text[h[i].start:h[i].end], true)
+				}
 				m.exact = 0
 			} else if m.kind != h[i].kind && m.exact != 0 {
 				m.exact = m.exact.combine(credentialClass(h[i].kind))
 			}
 			if m.kind != h[i].kind {
 				m.kind = "MIXED"
+			}
+			if s != nil && s.knownOnly {
+				// A synthesized copy cannot widen either component. An
+				// independently masked expanded value keeps its own scope.
+				m.focused = m.focused || h[i].focused
+			} else {
+				m.focused = m.focused && h[i].focused
 			}
 			m.end = max(m.end, h[i].end)
 			i++
@@ -202,7 +232,7 @@ func (s *scanner) replace(text string) (string, error) {
 	}
 	var out strings.Builder
 	pos := 0
-	for _, m := range merged(h) {
+	for _, m := range mergeHits(h, s, text) {
 		out.WriteString(text[pos:m.start])
 		tag, err := s.tag(m, text[m.start:m.end])
 		if err != nil {
@@ -329,8 +359,11 @@ func (p *Plan) Inspect(ctx context.Context, raw []byte) ([]byte, error) {
 	return p.inspect(ctx, raw, nil)
 }
 func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte, error) {
-	if b, ok, err := p.simple(ctx, raw, prepared); ok {
-		return b, err
+	// The fast index has no paths. Preview needs them on both walks.
+	if p.preview == nil {
+		if b, ok, err := p.simple(ctx, raw, prepared); ok {
+			return b, err
+		}
 	}
 	s := scanner{ctx: ctx, plan: p}
 	out, err := s.document(raw, 0)
@@ -419,7 +452,7 @@ func (p *Plan) union(target string) *Plan {
 	next := Plan{Profile: p.Profile, Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
 
 	if p.preview != nil {
-		next.preview = make(previewTrace)
+		next.preview = new(previewTrace)
 	}
 	for _, policy := range dest.policies {
 		if !slices.Contains(src, policy) {
@@ -439,16 +472,27 @@ func (p *Plan) union(target string) *Plan {
 
 	return &next
 }
-func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
-	p.preview = make(previewTrace)
+
+// A plain sample is one scalar. As in Inspect, propagate only through the
+// gaps between verified request markers, before building the display view.
+func (p *Plan) inspectPreviewText(ctx context.Context, text string) error {
 	s := scanner{ctx: ctx, plan: p}
-	if _, err := s.text(text, "", false); err != nil {
+	out, err := s.text(text, "", false)
+	if err == nil && (len(p.known) > 0 || len(p.propagate) > 0) {
+		s.knownOnly = true
+		_, err = s.text(out, "", false)
+	}
+	return err
+}
+
+func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
+	p.preview = new(previewTrace)
+	if err := p.inspectPreviewText(ctx, text); err != nil {
 		return "", err
 	}
 	if p.Route != "" {
 		if next := p.union(p.Route); next != nil {
-			s = scanner{ctx: ctx, plan: next}
-			_, err := s.text(text, "", false)
+			err := next.inspectPreviewText(ctx, text)
 			*p = *next
 			if err != nil {
 				return "", err
@@ -760,7 +804,7 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 			return true, err
 		}
 		s.blocks = nil
-		spans := merged(s.hits)
+		spans := mergeHits(s.hits, s, text)
 		s.hits = nil
 		if sealed && len(spans) != 0 {
 			return true, s.reject("immutable")
@@ -779,7 +823,7 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 				}
 				if k.Str != "text" {
 					auditParent := s.auditPath
-					if !s.projection && !s.knownOnly {
+					if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
 						s.auditPath = auditChild(auditParent, strconv.Itoa(n+i), true)
 					}
 					parent := s.path
@@ -857,6 +901,7 @@ func (p *Plan) Include(ctx context.Context, target string, raw []byte, out *[]by
 func (p *Plan) ReleaseInput() {
 	p.safeImages = nil
 	p.propagate = nil
+	p.bounded = nil
 	p.known = nil
 	p.values = nil
 	clear(p.salt[:])

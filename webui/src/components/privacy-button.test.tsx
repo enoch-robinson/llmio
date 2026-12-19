@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { apiRequest } from '@/lib/api'
@@ -23,13 +23,14 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
   render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
   expect(request).not.toHaveBeenCalled()
   await user.click(screen.getByRole('button'))
-  const mode = await screen.findByRole('combobox')
+  const mode = await screen.findByRole('combobox', { name: /mode|执行方式|Mode/ })
   expect(mode).toHaveTextContent(/observe|观察|Observe/)
   await user.click(mode)
   await user.click(await screen.findByRole('option', { name: /enforce|保护|Enforce/ }))
   const restore = screen.getByRole('switch', { name: /no_restore|回复还原|Restore reply text/ })
   expect(restore).toBeChecked()
   await user.click(restore)
+  await user.click(screen.getByRole('button', { name: /logOnly|仅日志或显示|Logs and display/ }))
   const names = screen.getByRole('switch', { name: /names|姓名|Names/ })
   expect(names).toBeChecked()
   await user.click(names)
@@ -45,6 +46,46 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
   expect(await screen.findByRole('alert')).toBeVisible()
   expect(mode).toBeDisabled()
   expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('starts a dedicated rule with explicit credentials, metadata and no unchecked exemptions', async () => {
+  const user = userEvent.setup()
+  const config = { policies: [shared], retention_days: 7, destinations: [] }
+  request.mockReset().mockResolvedValueOnce({ config, destinations: [], routes: [], version: 1 }).mockResolvedValueOnce({})
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
+  await user.click(screen.getByRole('button'))
+  await user.click(await screen.findByRole('combobox', { name: 'mode' }))
+  await user.click(await screen.findByRole('option', { name: 'enforce' }))
+  expect(screen.getByRole('combobox', { name: 'preset' })).toHaveTextContent('recommended')
+  expect(screen.getByRole('button', { name: 'domains' })).toBeDisabled()
+  expect(screen.getByText('registerFirst')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'publish' }))
+  const { policies } = JSON.parse(String(request.mock.calls[1][1]?.body)).config
+  expect(policies[0]).toEqual(shared)
+  expect(policies[1]).toMatchObject({ credential_scope: 'focused', retention: 'metadata', personal: false, secrets: true, infrastructure: false })
+  expect(policies[1]).not.toHaveProperty('allow_unchecked')
+})
+
+it('requires a separate publish confirmation for a scoped gap losing its trusted domain', async () => {
+  const user = userEvent.setup()
+  const policy = { ...own, mode: 'enforce', unchecked_domains: ['team'], allow_unchecked: ['image'] }
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  const config = { policies: [policy], retention_days: 7, destinations }
+  request.mockReset().mockResolvedValueOnce({ config, destinations, routes: [], version: 7 }).mockResolvedValueOnce({})
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
+  await user.click(screen.getByRole('button'))
+  await user.click(await screen.findByRole('button', { name: /unchecked.*team/ }))
+  await user.click(screen.getByRole('button', { name: 'uncheckedDomains' }))
+  await user.click(screen.getByRole('button', { name: 'noExtraLimit' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'removeLimit' }))
+  await user.click(screen.getByRole('button', { name: 'publish' }))
+  const confirmation = within(screen.getByRole('alertdialog'))
+  expect(confirmation.getByText('uncheckedRisk')).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(1)
+  await user.click(confirmation.getByRole('button', { name: 'publish' }))
+  expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+    config: { ...config, policies: [{ ...policy, unchecked_domains: [] }] }, supports_unchecked_domains: true,
+  })
 })
 
 it('never presents a different trace as the audit for the selected request', async () => {

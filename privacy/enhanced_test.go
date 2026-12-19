@@ -162,6 +162,7 @@ func TestWideFieldAndExplicitActions(t *testing.T) {
 func TestWidthOriginalAndPolicy(t *testing.T) {
 	const mail = "ａｌｉｃｅ＠ｅｘａｍｐｌｅ．ｏｒｇ"
 	cfg := Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Audit = AuditSettings{Level: "original", Days: 1}
 	e, err := Compile(cfg, 1)

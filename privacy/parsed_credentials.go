@@ -15,10 +15,16 @@ type credentialEmitter = func(kind, rule string, start, end int)
 
 // key is a decoded field name, never a path or a fragment of surrounding text.
 func parseCredentials(text, key string, emit credentialEmitter) {
+	parseScopedCredentials(text, key, emit, nil)
+}
+
+// Only focused requests distinguish escaped literals from scalar bytes.
+func parseScopedCredentials(text, key string, emit, literal credentialEmitter) {
 	if text == "" || emit == nil {
 		return
 	}
-	if emitCredentialField(text, text, key, 0, emit) {
+	focused := literal != nil
+	if emitCredentialField(text, text, key, 0, focused, emit) {
 		return
 	}
 	doc := strings.TrimSpace(text)
@@ -27,12 +33,19 @@ func parseCredentials(text, key string, emit credentialEmitter) {
 	}
 	if doc[0] == '{' || doc[0] == '[' {
 		if utf8.ValidString(text) && json.Valid([]byte(text)) {
-			parseCredentialJSON(text, emit)
+			if focused {
+				emit = literal
+			}
+			parseCredentialJSON(text, focused, emit)
 		}
 		return
 	}
 
-	// Only complete protocol records, not substrings of arbitrary prose.
+	parseCredentialRecords(text, emit)
+}
+
+// Only complete protocol records, not substrings of arbitrary prose.
+func parseCredentialRecords(text string, emit credentialEmitter) {
 	begin := -1
 	var label string
 	for pos := 0; pos < len(text); {
@@ -95,9 +108,20 @@ func credentialSchema(name string) string {
 	return ""
 }
 
-func emitCredentialField(raw, decoded, key string, start int, emit credentialEmitter) bool {
+// Generic names describe many non-credential values (for instance, parser
+// tokens or random seeds). Scope is a property of the parsed field, never
+// of the literal. A complete protocol record is independent evidence.
+func ambiguousCredential(name string) bool {
+	switch strings.ToLower(name) {
+	case "token", "seed", "secret", "credential", "pwd", "mnemonic":
+		return true
+	}
+	return false
+}
+
+func emitCredentialField(raw, decoded, key string, start int, focused bool, emit credentialEmitter) bool {
 	kind := credentialSchema(key)
-	if raw == "" || kind == "" {
+	if raw == "" || kind == "" || focused && ambiguousCredential(key) {
 		return false
 	}
 	emit(kind, "structured_field", start, start+len(raw))
@@ -132,31 +156,37 @@ func authJSONOffset(raw string, decoded int) int {
 
 // The entire document has already passed json.Valid. Token offsets preserve
 // escapes and duplicate members; decoding into a map would lose both.
-func parseCredentialJSON(text string, emit credentialEmitter) {
+func parseCredentialJSON(text string, focused bool, emit credentialEmitter) {
 	d := json.NewDecoder(strings.NewReader(text))
 	d.UseNumber()
 	var stack []json.Delim
 	for {
+		start := int(d.InputOffset())
 		token, err := d.Token()
 		if err != nil {
 			return
 		}
+		var key string
 		if len(stack) > 0 && stack[len(stack)-1] == '{' && token != json.Delim('}') {
-			key, ok := token.(string)
+			var ok bool
+			key, ok = token.(string)
 			if !ok {
 				return
 			}
-			start := int(d.InputOffset())
+			start = int(d.InputOffset())
 			token, err = d.Token()
 			if err != nil {
 				return
 			}
-			if decoded, ok := token.(string); ok {
-				end := int(d.InputOffset()) - 1
-				for text[start] != '"' {
-					start++
-				}
-				emitCredentialField(text[start+1:end], decoded, key, start+1, emit)
+		}
+		if decoded, ok := token.(string); ok {
+			end := int(d.InputOffset()) - 1
+			for text[start] != '"' {
+				start++
+			}
+			raw := text[start+1 : end]
+			if !emitCredentialField(raw, decoded, key, start+1, focused, emit) && focused {
+				parseLiteralRecords(raw, decoded, start+1, emit)
 			}
 		}
 		if delim, ok := token.(json.Delim); ok {
@@ -168,6 +198,50 @@ func parseCredentialJSON(text string, emit credentialEmitter) {
 			}
 		}
 	}
+}
+
+func parseLiteralRecords(raw, decoded string, offset int, emit credentialEmitter) {
+	// Record offsets are monotone, except for a payload inside a complete
+	// ApiKey header. Map from the start of the last span, not its end.
+	var source, pos int
+	advance := func(i, j, target int) int {
+		for j < target {
+			if raw[i] != '\\' {
+				i++
+				j++
+				continue
+			}
+			switch raw[i+1] {
+			case 'u', 'U':
+				_, n := utf8.DecodeRuneInString(decoded[j:])
+				if raw[i+1] == 'U' {
+					i += 10
+				} else if n == 4 {
+					i += 12 // JSON surrogate pair
+				} else {
+					i += 6
+				}
+				j += n
+			case 'x', '0', '1', '2', '3':
+				i += 4
+				j++
+			default:
+				i += 2
+				j++
+			}
+		}
+		return i
+	}
+	parseCredentialRecords(decoded, func(kind, rule string, a, b int) {
+		if raw != decoded {
+			if a < pos {
+				source, pos = 0, 0
+			}
+			source, pos = advance(source, pos, a), a
+			a, b = source, advance(source, pos, b)
+		}
+		emit(kind, rule, offset+a, offset+b)
+	})
 }
 
 func emitHTTPAuth(value string, offset int, structured bool, emit credentialEmitter) bool {

@@ -44,10 +44,11 @@ type historyEntry struct {
 }
 
 type historyMatch struct {
-	why        evidence
-	policy     uint8
-	kind, rule string
-	start, end int
+	why             evidence
+	policy          uint8
+	embeddedLiteral bool
+	kind, rule      string
+	start, end      int
 }
 
 type historyScan struct {
@@ -102,7 +103,9 @@ func (s *scanner) historyRules(text, key string) error {
 		s.auditKey = false
 		for _, m := range entry.matches {
 			s.auditRule = m.rule
+			s.embeddedLiteral = m.embeddedLiteral
 			s.hitWithEvidence(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end, m.why)
+			s.embeddedLiteral = false
 			if s.err != nil {
 				return s.err
 			}
@@ -127,7 +130,7 @@ func (s *scanner) rememberMatch(p *compiled, kind string, start, end int, why ev
 		s.history.pending = nil
 		return
 	}
-	entry.matches = append(entry.matches, historyMatch{policy: p.index, kind: kind, rule: s.auditRule, start: start, end: end, why: why})
+	entry.matches = append(entry.matches, historyMatch{policy: p.index, kind: kind, rule: s.auditRule, start: start, end: end, why: why, embeddedLiteral: s.embeddedLiteral})
 }
 
 func (s *scanner) cacheableRules() bool {

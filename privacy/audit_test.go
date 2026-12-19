@@ -17,6 +17,8 @@ func TestAuditDetails(t *testing.T) {
 			t.Run(mode+"/"+level, func(t *testing.T) {
 				c := Default()
 				c.Policies[0].Mode = mode
+				c.Policies[0].Personal = true
+				c.Policies[0].CredentialScope = "expanded"
 				c.Audit = AuditSettings{Level: level, Days: 2}
 				e, err := Compile(c, 7)
 				if err != nil {
@@ -63,6 +65,8 @@ func TestAuditDetails(t *testing.T) {
 
 func TestAuditCrossKindField(t *testing.T) {
 	cfg := Default()
+	cfg.Policies[0].Personal = true
+	cfg.Policies[0].CredentialScope = "expanded"
 	cfg.Policies[0].Mode = "observe"
 	cfg.Policies[0].Rules = []Rule{{Kind: "PROJECT", Word: "alice@example.org"}}
 	cfg.Audit = AuditSettings{Level: "details"}
@@ -80,6 +84,7 @@ func TestAuditCrossKindField(t *testing.T) {
 
 func TestAuditHistoryMetadata(t *testing.T) {
 	cfg := Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "observe"
 	cfg.Audit = AuditSettings{Level: "details"}
 	e, err := Compile(cfg, 793)
@@ -140,6 +145,7 @@ func TestAuditExplanation(t *testing.T) {
 
 func TestAuditLimits(t *testing.T) {
 	cfg := Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "observe"
 	cfg.Policies[0].Rules = []Rule{{Kind: "PROJECT", Word: "sample"}}
 	cfg.Audit = AuditSettings{Level: "details", Limit: 2, Separate: true}

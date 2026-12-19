@@ -2,13 +2,13 @@ import { AuditHits } from './privacy-audit'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import type { Coverage } from '@/lib/use-privacy-coverage'
 import { ActionButton } from './row-actions'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
-import { Choice, InspectionIssues, DetectionSwitches, ProtectionPreset, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
+import { Choice, InspectionIssues, PolicyControls, PolicyResult, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { inspectionTime, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
+import { inspectionTime, invalidDomains, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
@@ -160,6 +160,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
 }) {
   const { t } = useTranslation('privacy')
   const { direct, related, draft, routes } = useMemo(() => scopedPolicies(snapshot, scope), [snapshot, scope])
+  const inspector = useId()
   const [pending, setPending] = useState<number>()
   const [index, setIndex] = useState(0)
   const original = direct[index] ?? draft
@@ -167,10 +168,11 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
   const [confirmReload, setConfirmReload] = useState(false)
+  const [confirmPublish, setConfirmPublish] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
-  const toggles = ['secrets', 'personal', 'omit_names', 'omit_addresses', 'infrastructure', 'no_restore'] as const
-  const dirty = JSON.stringify(policy.allow_unchecked ?? []) !== JSON.stringify(original.allow_unchecked ?? []) ||
-    policy.retention !== original.retention || policy.mode !== original.mode || toggles.some(k => !!policy[k] !== !!original[k])
+  const dirty = JSON.stringify(policy) !== JSON.stringify(original)
+  const domains = registeredDomains(snapshot.config, snapshot.destinations)
+  const invalid = invalidDomains(policy, domains)
   useEffect(() => {
     onDirty(dirty)
     if (!dirty) return
@@ -191,13 +193,10 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   }, [snapshot, direct, policy, original])
 
   async function publish() {
+    if (busy || conflict || invalid) return
     setBusy(true)
     try {
-      await apiRequest('/privacy/policies/current', {
-        method: 'PUT',
-        headers: { 'If-Match': `"${snapshot.version}"` },
-        body: JSON.stringify({ config }),
-      })
+      await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, { config }))
       toast.success(t('saved'))
       close()
     } catch (error) {
@@ -230,18 +229,19 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
             {!direct.length && <Badge variant="secondary">{t('newPolicy')}</Badge>}
           </div>
         )}
-        {!!advanced && (
+        {!!advanced && !!direct.length && (
           <a className="inline-flex w-fit items-center gap-1 text-xs text-primary hover:underline"
             href={'/privacy?version=' + snapshot.version + '&index=' + snapshot.config.policies.indexOf(original)}
             target="_blank" rel="noopener noreferrer">
             {t('advancedSettings')}<ArrowUpRight className="size-3.5" />
           </a>
         )}
-        <p className="text-sm text-muted-foreground">{t('parserHint')}</p>
-        <ModeField inherit mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
+        {snapshot.config.audit?.level === 'original' && <p className="text-xs text-status-warning-ink">{t('originalHint')}</p>}
+        <ModeField inherit inspector={inspector} mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
         {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'inheritHint' : 'scopedObserveHint')}</p>}
-        {policy.mode === 'enforce' && <ProtectionPreset policy={policy} change={changes => setPatch({ ...patch, ...changes })} />}
-        {policy.mode !== 'off' && <DetectionSwitches policy={policy} change={changes => setPatch({ ...patch, ...changes })} />}
+        {policy.mode === 'off' && <PolicyResult policy={policy} />}
+        {policy.mode !== 'off' && <PolicyControls key={index} policy={policy} domains={domains} change={changes => setPatch({ ...patch, ...changes })} />}
+        {invalid && <p role="alert" className="text-xs text-destructive">{t('invalidDomains')}</p>}
       </fieldset>
       {related.length > 0 && (
         <PrivacySection icon={Layers} title={t('relatedTitle')} count={related.length}>
@@ -262,11 +262,16 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
             cancel={() => setConfirmReload(false)} confirm={() => { onDirty(false); reload() }} />
         </div>
       ) : (
-        <Button disabled={!dirty || busy || (!direct.length && policy.mode === 'off')} onClick={publish}>
+        <Button disabled={!dirty || invalid || busy || (!direct.length && policy.mode === 'off')}
+          onClick={() => removedGapLimits(snapshot.config, config).length ? setConfirmPublish(true) : void publish()}>
           <ShieldCheck />{t('publish')}
         </Button>
       )}
-      <Inspector scope={scope} config={config} routes={routes} />
+      <PrivacyConfirm open={confirmPublish} action={t('publish')} description={t('uncheckedRisk', { names: policy.name })}
+        cancel={() => setConfirmPublish(false)} confirm={() => { setConfirmPublish(false); void publish() }} />
+      <section id={inspector} tabIndex={-1} aria-label={t('preview')} className="min-w-0 rounded-lg focus-visible:outline-ring">
+        <Inspector scope={scope} config={config} routes={routes} allRoutes={snapshot.routes} />
+      </section>
     </div>
   )
 }

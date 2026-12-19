@@ -58,6 +58,7 @@ func BenchmarkIncrementalHistory(b *testing.B) {
 
 func TestHistoryReplaysInCurrentContext(t *testing.T) {
 	cfg := Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Audit = AuditSettings{Level: "context", Days: 1}
 	e, err := Compile(cfg, 1)

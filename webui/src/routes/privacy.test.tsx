@@ -63,7 +63,7 @@ async function markedPage() {
     if (url.startsWith('/privacy/events?')) {
       if (!url.includes('feedback=1')) return [{ trace: 'ordinary' }]
       if (url.includes('before=')) return [{ trace: 'last' }]
-      return Array.from({ length: 11 }, (_, i) => ({ trace: `trace-${i}` }))
+      return Array.from({ length: 11 }, (_, i) => ({ trace: `trace-${i}`, details_until: '2099-01-01' }))
     }
     throw new Error('unexpected ' + url)
   })
@@ -90,10 +90,29 @@ it('copies only explicit marked selections, limits them to ten and reports clipb
   vi.mocked(copyMarkedAudits).mockResolvedValueOnce('copyMasked').mockRejectedValueOnce(new Error('clipboard'))
   await user.click(copy)
   expect(copyMarkedAudits).toHaveBeenCalledWith(
-    [0, 2, 3, 4, 5, 6, 7, 8, 9].map(i => `trace-${i}`), expect.stringContaining('请分析隐私审计命中'), expect.any(AbortSignal))
+    [0, 2, 3, 4, 5, 6, 7, 8, 9].map(i => `trace-${i}`), expect.stringContaining('请分析隐私审计命中'), expect.any(AbortSignal), false)
   await screen.findByText('已复制，仅含脱敏信息。')
   await user.click(copy)
   await screen.findByText(/复制失败。/)
+})
+
+it('requires separate one-time consent for batch originals and resets consent when the selection changes', async () => {
+  const { user, boxes } = await markedPage()
+  const choice = () => screen.queryByRole('checkbox', { name: '下次复制包含可用原文' })
+  expect(choice()).toBeNull()
+  await user.click(boxes[0])
+  await user.click(choice()!)
+  expect(screen.getByText(/命中原文和上下文可能包含密钥/)).toBeVisible()
+  await user.click(boxes[1])
+  expect(choice()).not.toBeChecked()
+  await user.click(choice()!)
+  const copy = screen.getByRole('button', { name: '复制所选误报（2）' })
+  vi.mocked(copyMarkedAudits).mockResolvedValueOnce('copyOriginalDone').mockResolvedValueOnce('copyMasked')
+  await user.click(copy)
+  expect(copyMarkedAudits).toHaveBeenLastCalledWith(['trace-0', 'trace-1'], expect.any(String), expect.any(AbortSignal), true)
+  expect(choice()).not.toBeChecked()
+  await user.click(copy)
+  expect(copyMarkedAudits).toHaveBeenLastCalledWith(['trace-0', 'trace-1'], expect.any(String), expect.any(AbortSignal), false)
 })
 
 it('cancels pending copies and forgets selections on refresh, pagination, filtering and close', async () => {
@@ -186,9 +205,10 @@ it('retains legacy settings but only warns about an unavailable worker for OCR',
     throw new Error('unexpected ' + url)
   })
   renderPage()
+  await user.click(await screen.findByRole('button', { name: /仅日志或显示/ }))
   expect(await screen.findByText(/包括已有策略.*不回退.*NER 已停用/)).toBeVisible()
   await user.click(screen.getByRole('tab', { name: '高级策略' }))
-  await user.click(screen.getByRole('button', { name: /OCR 与日志保护/ }))
+  await user.click(screen.getByRole('button', { name: /图片文字识别（OCR）/ }))
   expect(screen.queryByRole('combobox', { name: /实体识别|NER/ })).toBeNull()
   expect(screen.queryByText(/OCR 服务未配置/)).toBeNull()
   await user.click(screen.getByRole('switch', { name: /图片 OCR/ }))
@@ -197,6 +217,152 @@ it('retains legacy settings but only warns about an unavailable worker for OCR',
   await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '发布策略' }))
   const put = request.mock.calls.find(([url]) => url === '/privacy/policies/current')
   expect(JSON.parse(String(put?.[1]?.body)).config.policies[0]).toMatchObject({ ...legacy, ocr: true })
+})
+
+it('keeps a conflicting draft until the latest version is successfully loaded with confirmation', async () => {
+  const user = userEvent.setup()
+  let failReload = false
+  request.mockImplementation(async url => {
+    if (url === '/privacy/health') return health
+    if (url === '/privacy/policies' && !failReload) return snapshot(calls('/privacy/policies'), ['default'])
+    if (url === '/privacy/policies/current') throw new Error('API request failed: 409 Conflict')
+    throw new Error('offline')
+  })
+  renderPage()
+  const personal = await screen.findByRole('switch', { name: '个人信息' })
+  await user.click(personal)
+  const publish = screen.getByRole('button', { name: '发布策略' })
+  await user.click(publish)
+  await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '发布策略' }))
+  const reload = await screen.findByRole('button', { name: '载入最新版本' })
+  expect(publish).toBeDisabled()
+  await user.click(reload)
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(calls('/privacy/policies')).toBe(1)
+  for (const fail of [true, false]) {
+    failReload = fail
+    await user.click(reload)
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '重新加载' }))
+    if (fail) {
+      expect(reload).toBeVisible()
+      expect(personal).not.toBeChecked()
+      expect(publish).toBeDisabled()
+    }
+  }
+  expect(await screen.findByText('v3')).toBeVisible()
+  expect(screen.getByRole('switch', { name: '个人信息' })).toBeChecked()
+  expect(screen.queryByText('载入最新版本')).toBeNull()
+})
+
+it('edits a legacy credential scope explicitly and never loses an existing unregistered choice', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(3, ['default'])
+  Object.assign(current.config.policies[0], { domains: ['office'] })
+  const endpoint = { provider_id: 3, protocol: 'chat', base_url: 'https://example.org' }
+  request.mockResolvedValueOnce({ ...current, destinations: [endpoint] }).mockResolvedValueOnce(health)
+    .mockRejectedValueOnce(new Error('409'))
+  renderPage()
+  const scope = await screen.findByRole('combobox', { name: '凭据识别范围' })
+  expect(scope).toHaveTextContent('扩展凭据识别')
+  await user.click(scope)
+  await user.click(screen.getByRole('option', { name: '仅明确凭据' }))
+  expect(screen.getByRole('button', { name: '允许的域' })).toHaveTextContent('office')
+  expect(screen.getByText(/未登记或端点已变化：office/)).toBeVisible()
+  const publish = screen.getByRole('button', { name: '发布策略' })
+  expect(publish).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: '可信目标' }))
+  await user.type(screen.getByRole('textbox', { name: '可信域 #3' }), 'office')
+  expect(publish).toBeEnabled()
+  await user.click(screen.getByRole('button', { name: '测试策略' }))
+  expect(screen.getByRole('region', { name: '测试策略' })).toHaveFocus()
+  await user.click(publish)
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '发布策略' }))
+  expect(JSON.parse(String(request.mock.calls[2][1]?.body)).config).toEqual({
+    ...current.config, policies: [{ ...current.config.policies[0], credential_scope: 'focused' }],
+    destinations: [{ ...endpoint, domain: 'office' }],
+  })
+})
+
+it('separates malformed JSON, rejected configuration and a failed validation request', async () => {
+  const user = userEvent.setup()
+  request.mockResolvedValueOnce(snapshot(1, ['default'])).mockResolvedValueOnce(health)
+    .mockRejectedValueOnce(new Error('API request failed: 400 Bad Request')).mockRejectedValueOnce(new Error('offline'))
+  renderPage()
+  await user.click(await screen.findByRole('tab', { name: '高级策略' }))
+  await user.click(screen.getByRole('button', { name: 'JSON 编辑器' }))
+  const editor = screen.getByRole('textbox', { name: 'JSON 编辑器' })
+  const apply = screen.getByRole('button', { name: '应用到草稿' })
+  await user.clear(editor)
+  await user.type(editor, '{{')
+  await user.click(apply)
+  expect(screen.getByRole('alert')).toHaveTextContent('JSON 语法错误')
+  expect(calls('/privacy/validate')).toBe(0)
+  await user.type(editor, '}')
+  await user.click(apply)
+  expect(screen.getByRole('alert')).toHaveTextContent('服务器未接受配置')
+  await user.click(apply)
+  expect(screen.getByRole('alert')).toHaveTextContent('未能完成服务器校验')
+  expect(editor).toHaveValue('{}')
+})
+
+it('restricts registered destinations and explicitly allowed gaps independently, without dropping the last selection', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(1, ['default'])
+  const destinations = ['office', 'internal'].map((domain, i) =>
+    ({ provider_id: i + 1, protocol: 'chat', base_url: 'https://example.org', domain }))
+  request.mockResolvedValueOnce({ ...current, destinations, config: { ...current.config, destinations } })
+    .mockResolvedValueOnce(health).mockRejectedValueOnce(new Error('409'))
+  renderPage()
+  const allowed = await screen.findByRole('button', { name: '允许的域' })
+  await user.click(allowed)
+  await user.click(screen.getByRole('button', { name: 'office' }))
+  await user.keyboard('{Escape}')
+  await user.click(allowed)
+  await user.click(screen.getByRole('button', { name: '不限制' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(allowed).toHaveTextContent('office')
+  await user.click(screen.getByRole('button', { name: /无法检查的内容/ }))
+  const gaps = screen.getByRole('button', { name: /出现已允许/ })
+  await user.click(gaps)
+  await user.click(screen.getByRole('button', { name: 'internal' }))
+  await user.keyboard('{Escape}')
+  for (const name of [/图片（远程/, /文件、音频/, /历史会话/, /加密内容/, /非 JSON 工具参数/]) {
+    expect(screen.getByRole('switch', { name })).not.toBeChecked()
+  }
+  const image = screen.getByRole('switch', { name: /图片（远程/ })
+  await user.click(image)
+  await user.click(image)
+  expect(gaps).toHaveTextContent('internal')
+  await user.click(image)
+  await user.click(screen.getByRole('button', { name: '发布策略' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '发布策略' }))
+  const body = JSON.parse(String(request.mock.calls[2][1]?.body))
+  expect(body).not.toHaveProperty('supports_unchecked_domains')
+  expect(body.config.policies[0]).toEqual({ ...current.config.policies[0], domains: ['office'], unchecked_domains: ['internal'], allow_unchecked: ['image'] })
+})
+
+it('warns before publishing removal of the last unchecked domain and marks the versioned write', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(8, ['default'])
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  Object.assign(current.config.policies[0], { allow_unchecked: ['image'], unchecked_domains: ['team'] })
+  request.mockResolvedValueOnce({ ...current, destinations, config: { ...current.config, destinations } })
+    .mockResolvedValueOnce(health).mockRejectedValueOnce(new Error('409'))
+  renderPage()
+  await user.click(await screen.findByRole('button', { name: /无法检查的内容.*team/ }))
+  await user.click(screen.getByRole('button', { name: /出现已允许/ }))
+  await user.click(screen.getByRole('button', { name: '不额外限制目标' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消此域限制' }))
+  await user.click(screen.getByRole('button', { name: '发布策略' }))
+  const confirmation = within(screen.getByRole('alertdialog'))
+  expect(confirmation.getByText(/取消未检查内容的专用域限制：default.*原样发往原可信域以外/)).toBeVisible()
+  expect(calls('/privacy/policies/current')).toBe(0)
+  await user.click(confirmation.getByRole('button', { name: '发布策略' }))
+  const options = request.mock.calls[2][1]
+  expect(options?.headers).toEqual({ 'If-Match': '"8"' })
+  expect(JSON.parse(String(options?.body))).toMatchObject({
+    config: { policies: [{ allow_unchecked: ['image'], unchecked_domains: [] }] }, supports_unchecked_domains: true,
+  })
 })
 
 it('publishes and selects the renamed draft policy by its draft name', async () => {

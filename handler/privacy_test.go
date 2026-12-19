@@ -59,6 +59,8 @@ func setupPrivacy(t *testing.T, url string) privacy.Config {
 		InvalidateCountTokensConfig()
 	})
 	cfg := privacy.Default()
+	cfg.Policies[0].Personal = true
+	cfg.Policies[0].CredentialScope = "expanded"
 	cfg.Policies[0].Mode = "enforce"
 	return cfg
 }

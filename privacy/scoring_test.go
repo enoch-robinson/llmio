@@ -135,6 +135,8 @@ func TestEntropyFallback(t *testing.T) {
 
 func TestScoredAuditReplay(t *testing.T) {
 	cfg := Default()
+	cfg.Policies[0].Personal = true
+	cfg.Policies[0].CredentialScope = "expanded"
 	cfg.Audit = AuditSettings{Level: "details", Days: 1}
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Policies[0].UnlabeledCredentials = true
@@ -228,6 +230,7 @@ func TestOptionalPersonalScope(t *testing.T) {
 		}
 	}
 	cfg := Default().Policies[0]
+	cfg.Personal = true
 	cfg.Mode = "enforce"
 	if !cfg.OmitNames || !cfg.OmitAddresses {
 		t.Fatal("new standard")

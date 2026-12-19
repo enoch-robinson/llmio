@@ -45,6 +45,18 @@ func (s *scanner) gap(reason string) error {
 	if issue.Decision == "reject" {
 		return Opaque
 	}
+	// All accepted gaps in a policy share the same domain set. Keep one
+	// constraint per set, including across preflight and outbound rechecks.
+	for _, rule := range p.policies {
+		if rule.Mode != "enforce" || len(rule.UncheckedDomains) == 0 {
+			continue
+		}
+		if !slices.ContainsFunc(p.constraints, func(d []string) bool {
+			return slices.Equal(d, rule.UncheckedDomains)
+		}) {
+			p.constraints = append(p.constraints, rule.UncheckedDomains)
+		}
+	}
 	p.Partial = true
 	p.Store = false
 	return nil

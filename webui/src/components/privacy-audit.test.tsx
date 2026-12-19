@@ -42,6 +42,60 @@ function copied() {
   return JSON.parse(text.slice(text.indexOf('\n')))
 }
 
+function optIn() {
+  const calls = request.mock.calls.length
+  const choice = screen.getByRole('checkbox', { name: 'copyWithOriginal' })
+  expect(choice).not.toBeChecked()
+  fireEvent.click(choice)
+  expect(choice).toBeChecked()
+  expect(screen.getByText('copyOriginalRisk')).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(calls)
+  return choice
+}
+
+it.each(['copyAllAgent', 'copyMarkedAgent', 'copyKindAgent', 'copyOneAgent'])(
+  'copies masked data by default without reading originals: %s', async label => {
+    render(<AuditHits row={row} />)
+    fireEvent.click(screen.getByText('EMAIL × 4'))
+    expect(screen.getByRole('checkbox', { name: 'copyWithOriginal' })).not.toBeChecked()
+    fireEvent.click(screen.getByText(label))
+    await screen.findByText('copyMasked')
+    expect(request).not.toHaveBeenCalled()
+    expect(copied().includes_originals).toBe(false)
+    expect(copied().groups[0].locations[0].original).toBeNull()
+  },
+)
+
+it('consumes opt-in once, even on failure, and forgets it on feedback and trace changes', async () => {
+  const view = render(<AuditHits row={row} />)
+  const choice = optIn()
+  expect(request).not.toHaveBeenCalled()
+  request.mockRejectedValueOnce(new Error('unavailable'))
+  fireEvent.click(screen.getByText('copyAllAgent'))
+  expect(choice).not.toBeChecked()
+  await screen.findByText('copyUnavailable')
+  fireEvent.click(screen.getByText('copyAllAgent'))
+  await screen.findByText('copyMasked')
+  expect(request).toHaveBeenCalledTimes(1)
+  optIn()
+  request.mockResolvedValueOnce({})
+  fireEvent.click(screen.getByText('EMAIL × 4'))
+  fireEvent.click(screen.getByText('markFeedback'))
+  await screen.findByText('undoFeedback')
+  expect(choice).not.toBeChecked()
+  optIn()
+  view.rerender(<AuditHits row={{ ...row, trace: 'other' }} />)
+  expect(screen.getByRole('checkbox', { name: 'copyWithOriginal' })).not.toBeChecked()
+})
+
+it('revalidates feedback but never requests originals by default for a batch', async () => {
+  request.mockResolvedValueOnce([row])
+  expect(await copyMarkedAudits([row.trace], 'agentPrompt', new AbortController().signal)).toBe('copyMasked')
+  expect(request.mock.calls.map(([url]) => url)).toEqual(['/privacy/events?trace=t%2F1'])
+  expect(copied().reports).toMatchObject([{ trace: row.trace, includes_originals: false,
+    groups: [{ locations: [{ index: 2, marked_false_positive: true, original: null }] }] }])
+})
+
 it('reads only on click, groups repeats and keeps original indices, samples and confirmed feedback', async () => {
   render(<AuditHits row={row} />)
   fireEvent.click(screen.getByText('EMAIL × 4'))
@@ -54,6 +108,7 @@ it('reads only on click, groups repeats and keeps original indices, samples and 
   fireEvent.click(screen.getByText('markFeedback'))
   await screen.findByText('undoFeedback')
   expect(request).toHaveBeenCalledTimes(1)
+  optIn()
   fireEvent.click(screen.getByText('copyKindAgent'))
   await screen.findByText('copyPartial')
   expect(request.mock.calls[1]).toEqual(['/privacy/events/t%2F1/originals', expect.objectContaining({
@@ -71,6 +126,7 @@ it('reads only on click, groups repeats and keeps original indices, samples and 
   fireEvent.click(screen.getByText('moreLocations'))
   expect(screen.getByText('label')).toBeVisible()
   request.mockResolvedValueOnce([sample])
+  optIn()
   fireEvent.click(screen.getAllByText('copyOneAgent')[1])
   await screen.findByText('copyOriginalDone')
   expect(request.mock.calls[2][1]?.body).toBe('{"indices":[2]}')
@@ -88,6 +144,7 @@ it('reads only on click, groups repeats and keeps original indices, samples and 
 it('references identical samples within groups and linked categories, not unrelated rules', async () => {
   render(<AuditHits row={{ ...row, original_count: 4, details: [...row.details!, { ...hit, count: 1, rule: 'custom:1' }] }} />)
   request.mockResolvedValueOnce([sample, sample, sample, sample])
+  optIn()
   fireEvent.click(screen.getByText('copyAllAgent'))
   await screen.findByText('copyOriginalDone')
   expect(copied().groups).toMatchObject([
@@ -113,6 +170,7 @@ it('shows one specific location, copies all its evidence and keeps independent f
   expect(screen.getByText('SECRET')).toBeVisible()
   expect(screen.getByText('copyMarkedAgent')).toBeDisabled()
   request.mockResolvedValueOnce([sample, sample])
+  optIn()
   fireEvent.click(screen.getByText('copyOneAgent'))
   await screen.findByText('copyOriginalDone')
   expect(copied()).toMatchObject({
@@ -150,6 +208,7 @@ it('cancels marked copy when the last flag is removed during original loading', 
   request.mockReturnValueOnce(new Promise(done => { resolve = done })).mockResolvedValueOnce({})
   render(<AuditHits row={{ ...linked, false_positives: [2] }} />)
   fireEvent.click(screen.getByText('API_KEY × 2'))
+  optIn()
   fireEvent.click(screen.getByText('copyMarkedAgent'))
   expect(request.mock.calls[0][1]?.body).toBe('{"indices":[2]}')
   fireEvent.click(screen.getByText('undoFeedback'))
@@ -163,7 +222,7 @@ it('revalidates only chosen traces and copies one mixed report with per-trace or
   const second = { ...linked, trace: 't&2', original_count: 0, false_positives: [0, 2] }
   request.mockResolvedValueOnce([row]).mockResolvedValueOnce([second]).mockResolvedValueOnce([sample])
   const signal = new AbortController().signal
-  expect(await copyMarkedAudits([row.trace, second.trace], 'agentPrompt', signal)).toBe('copyPartial')
+  expect(await copyMarkedAudits([row.trace, second.trace], 'agentPrompt', signal, true)).toBe('copyPartial')
   expect(request.mock.calls.map(call => call[0])).toEqual([
     '/privacy/events?trace=t%2F1', '/privacy/events?trace=t%262', '/privacy/events/t%2F1/originals',
   ])
@@ -189,7 +248,7 @@ it.each(['copyPartial', 'copyMasked', 'copyMarkedEmpty'] as const)(
           clock.mockReturnValue(Date.parse(deadline))
           return [{ ...sample, match: 'later sample' }]
         })
-      const status = await copyMarkedAudits([first.trace, second.trace], 'agentPrompt', new AbortController().signal)
+      const status = await copyMarkedAudits([first.trace, second.trace], 'agentPrompt', new AbortController().signal, true)
       expect(request).toHaveBeenCalledTimes(4)
       expect(status).toBe(expected)
       if (expected === 'copyMarkedEmpty') {
@@ -210,13 +269,13 @@ it.each(['copyPartial', 'copyMasked', 'copyMarkedEmpty'] as const)(
 it('refuses stale, unmarked, ambiguous and out-of-range batches before requesting originals', async () => {
   const signal = new AbortController().signal
   for (const traces of [[], [''], ['a', 'a'], Array.from({ length: 11 }, (_, i) => String(i))]) {
-    expect(await copyMarkedAudits(traces, 'agentPrompt', signal)).toBe('copyMarkedEmpty')
+    expect(await copyMarkedAudits(traces, 'agentPrompt', signal, true)).toBe('copyMarkedEmpty')
   }
   expect(request).not.toHaveBeenCalled()
   const second = { ...row, trace: 'next' }
   for (const result of [[], [row], [second, second], [{ ...second, false_positives: [] }], [{ ...second, false_positives: [99] }]]) {
     request.mockResolvedValueOnce([row]).mockResolvedValueOnce(result)
-    expect(await copyMarkedAudits([row.trace, 'next'], 'agentPrompt', signal)).toBe('copyMarkedEmpty')
+    expect(await copyMarkedAudits([row.trace, 'next'], 'agentPrompt', signal, true)).toBe('copyMarkedEmpty')
   }
   expect(request.mock.calls.every(([url]) => url.startsWith('/privacy/events?trace='))).toBe(true)
   expect(writeText).not.toHaveBeenCalled()
@@ -225,20 +284,21 @@ it('refuses stale, unmarked, ambiguous and out-of-range batches before requestin
 it('aborts a batch without copying and reports fully masked and fully original batches', async () => {
   const controller = new AbortController()
   request.mockResolvedValueOnce([row])
-  const result = copyMarkedAudits([row.trace], 'agentPrompt', controller.signal)
+  const result = copyMarkedAudits([row.trace], 'agentPrompt', controller.signal, true)
   controller.abort()
   await expect(result).rejects.toMatchObject({ name: 'AbortError' })
   expect(writeText).not.toHaveBeenCalled()
   const signal = new AbortController().signal
   request.mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error('expired'))
-  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal)).toBe('copyMasked')
+  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal, true)).toBe('copyMasked')
   request.mockResolvedValueOnce([row]).mockResolvedValueOnce([sample])
-  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal)).toBe('copyOriginalDone')
+  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal, true)).toBe('copyOriginalDone')
 })
 
 it('exports only selected indices, counts and links, even with repeated same-kind locations', async () => {
   render(<AuditHits row={{ ...linked, details: [secret, secret, key], false_positives: [0, 2] }} />)
   request.mockResolvedValueOnce([sample, sample])
+  optIn()
   fireEvent.click(screen.getByText('copyMarkedAgent'))
   await screen.findByText('copyOriginalDone')
   expect(request.mock.calls[0][1]?.body).toBe('{"indices":[0,2]}')
@@ -268,6 +328,7 @@ it('exports only visible inspection issues and summary metadata for zero hits', 
 it('limits originals by stored count and preserves all locations even when original slots are missing', async () => {
   render(<AuditHits row={{ ...row, original_count: 2 }} />)
   request.mockResolvedValueOnce([sample, null])
+  optIn()
   fireEvent.click(screen.getByText('copyAllAgent'))
   await screen.findByText('copyPartial')
   expect(request.mock.calls[0][1]?.body).toBe('{"indices":[0,1]}')
@@ -278,12 +339,14 @@ it('limits originals by stored count and preserves all locations even when origi
 
 it('copies counts only without details, and never requests expired originals', async () => {
   const view = render(<AuditHits row={{ ...row, details: [] }} />)
+  expect(screen.queryByRole('checkbox')).toBeNull()
   fireEvent.click(screen.getByText('copySummaryAgent'))
   await screen.findByText('copySummaryDone')
   expect(copied()).toMatchObject({ counts: { EMAIL: 4, OTHER: 1 }, groups: [] })
   view.rerender(<AuditHits row={{ ...row, original_until: '2020-01-01' }} />)
+  expect(screen.queryByRole('checkbox')).toBeNull()
   fireEvent.click(screen.getByText('copyAllAgent'))
-  await screen.findByText('copyUnavailable')
+  await screen.findByText('copyMasked')
   expect(copied().includes_originals).toBe(false)
   expect(request).not.toHaveBeenCalled()
 })
@@ -292,6 +355,7 @@ it('reports masked fallback on API failure or misaligned results, but does not b
   render(<AuditHits row={row} />)
   request.mockRejectedValueOnce(new Error('gone')).mockResolvedValueOnce([sample])
   for (let i = 0; i < 2; i++) {
+    optIn()
     fireEvent.click(screen.getByText('copyAllAgent'))
     await screen.findByText('copyUnavailable')
     expect(copied().includes_originals).toBe(false)
@@ -307,6 +371,7 @@ it.each(['switch', 'unmount'])('cancels on %s and ignores duplicate clicks', asy
   let resolve!: (value: unknown) => void
   request.mockReturnValueOnce(new Promise(done => { resolve = done }))
   const view = render(<AuditHits row={row} />)
+  optIn()
   fireEvent.click(screen.getByText('copyAllAgent'))
   fireEvent.click(screen.getByText('copyAllAgent'))
   expect(request).toHaveBeenCalledTimes(1)
@@ -326,13 +391,14 @@ it('starts WebKit clipboard write synchronously before loading originals', async
   clipboard({ write })
   request.mockResolvedValueOnce([sample, sample, sample])
   render(<AuditHits row={row} />)
+  optIn()
   fireEvent.click(screen.getByText('copyAllAgent'))
   expect(write).toHaveBeenCalledTimes(1)
   expect(request).not.toHaveBeenCalled()
   await screen.findByText('copyPartial')
   expect(await write.mock.calls[0][0][0].data['text/plain']).toBeInstanceOf(Blob)
   request.mockResolvedValueOnce([row]).mockResolvedValueOnce([sample])
-  const batch = copyMarkedAudits([row.trace], 'agentPrompt', new AbortController().signal)
+  const batch = copyMarkedAudits([row.trace], 'agentPrompt', new AbortController().signal, true)
   expect(write).toHaveBeenCalledTimes(2)
   expect(request).toHaveBeenCalledTimes(1)
   expect(await batch).toBe('copyOriginalDone')

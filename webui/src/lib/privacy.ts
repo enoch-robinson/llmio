@@ -31,6 +31,8 @@ export function visibleAuditIssues(issues?: InspectionIssue[]) {
 }
 export type Policy = {
   allow_unchecked?: UncheckedKind[]
+  unchecked_domains?: string[]
+  credential_scope?: 'focused' | 'expanded'
   allow?: Record<string, string[]>
   tool_fields?: unknown[]
   field_allow?: FieldException[]
@@ -80,6 +82,8 @@ export type Snapshot = {
 export type Health = { ner: boolean; ocr: boolean; enabled: boolean; detector_socket: boolean; audit_lost: number }
 type PreviewAction = Action['action'] | 'observe' | 'exempt'
 export type Preview = {
+  changes?: { path: string; kind: string; origin: 'parsed' | 'copy' | 'image'; count: number }[]
+  changes_omitted?: number
   decisions?: { kind: string; action: PreviewAction | 'display_only' | 'mixed'; sources?: { policy: string; action: PreviewAction }[] }[]
   issues?: InspectionIssue[]
   replacements?: number
@@ -181,7 +185,7 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
   const prefix = `${kind.replace(/s$/, '')}-${id}`
   const next = nextPolicyName(snapshot.config, prefix)
   const draft: Policy = {
-    name: next, mode: 'off', bind: { [kind]: [value] }, ...presets.standard,
+    name: next, mode: 'off', bind: { [kind]: [value] }, ...presets.recommended,
   }
   return { direct, related, draft, routes }
 }
@@ -199,12 +203,18 @@ export function includesPersonal(policy: Policy, key: keyof typeof optionalPerso
     (!policy[field] || !!policy.actions?.[kind]?.action)
 }
 
+const basic = {
+  secrets: true, credential_scope: 'expanded', personal: false, omit_names: true, omit_addresses: true,
+  infrastructure: false, no_restore: false, retention: 'metadata',
+} as const
+const extended = { ...basic, personal: true, omit_names: false, omit_addresses: false }
 export const presets = {
-  basic: { secrets: true, personal: false, infrastructure: false, no_restore: false },
-  standard: { secrets: true, personal: true, omit_names: true, omit_addresses: true, infrastructure: false, no_restore: false },
-  extended: { secrets: true, personal: true, omit_names: false, omit_addresses: false, infrastructure: false, no_restore: false },
-  developer: { secrets: true, personal: false, infrastructure: true, no_restore: false },
-  strict: { secrets: true, personal: true, omit_names: false, omit_addresses: false, infrastructure: true, no_restore: true, retention: 'metadata' },
+  recommended: { ...basic, credential_scope: 'focused' },
+  basic,
+  standard: { ...basic, personal: true },
+  extended,
+  developer: { ...basic, infrastructure: true },
+  strict: { ...extended, infrastructure: true, no_restore: true },
 } satisfies Record<string, Partial<Policy>>
 
 export function presetOf(policy: Policy) {
@@ -212,7 +222,44 @@ export function presetOf(policy: Policy) {
     preset.secrets === policy.secrets && preset.personal === policy.personal &&
     (!preset.personal || (preset.omit_names === !!policy.omit_names && preset.omit_addresses === !!policy.omit_addresses)) &&
     preset.infrastructure === !!policy.infrastructure && preset.no_restore === !!policy.no_restore &&
-    (!preset.no_restore || policy.retention !== 'sanitized'))?.[0] ?? 'customPreset'
+    preset.credential_scope === (policy.credential_scope || 'expanded') &&
+    policy.retention !== 'sanitized')?.[0] ?? 'customPreset'
+}
+
+export function registeredDomains(config: Config, endpoints: Endpoint[]) {
+  return new Map((config.destinations ?? []).filter(d =>
+    /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(d.domain) && endpoints.some(e =>
+      e.provider_id === d.provider_id && e.protocol === d.protocol &&
+      e.proxy_hash === d.proxy_hash && e.base_url === d.base_url))
+    .map(d => [d.domain, d.domain]))
+}
+
+export function invalidDomains(policy: Policy, domains: Map<string, string>) {
+  const missing = (values?: string[]) => values?.some(v => !domains.has(v))
+  return missing(policy.domains) || missing(policy.unchecked_domains) ||
+    Object.values(policy.actions ?? {}).some(a => a.action === 'trusted_only' && (!a.domains?.length || missing(a.domains)))
+}
+
+export function privacyPublishOptions(snapshot: Snapshot, payload: { config: Config } | { rollback: number }) {
+  // Older gateways reject unknown fields. Signal support based on the version
+  // being replaced, including when the draft removes its last restriction.
+  const restricted = snapshot.config.policies.some(p => p.unchecked_domains?.length)
+  return {
+    method: 'PUT',
+    headers: { 'If-Match': `"${snapshot.version}"` },
+    body: JSON.stringify(restricted ? { ...payload, supports_unchecked_domains: true } : payload),
+  }
+}
+
+export function removedGapLimits(before: Config, after: Config) {
+  const removed = before.policies.filter(p => p.unchecked_domains?.length &&
+    !after.policies.some(next => next.name === p.name && next.unchecked_domains?.length))
+  // A JSON edit may rename and reorder rules at once. Include new names when
+  // an old restricted policy disappears, rather than relying on array indices.
+  const renamed = removed.some(p => !after.policies.some(next => next.name === p.name))
+  return after.policies.filter(p => p.allow_unchecked?.length && !p.unchecked_domains?.length &&
+    (removed.some(old => old.name === p.name) || (renamed && !before.policies.some(old => old.name === p.name))))
+    .map(p => p.name)
 }
 
 export function nextPolicyName(config: Config, prefix: string) {

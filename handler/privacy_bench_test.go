@@ -51,6 +51,7 @@ func benchmarkGateway(b *testing.B, mode string) {
 	}
 	service.InvalidateModelRouteCache()
 	cfg := privacy.Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = mode
 	if _, err := service.PublishPrivacy(models.DB, cfg, 0, 0); err != nil {
 		b.Fatal(err)
@@ -182,6 +183,7 @@ func BenchmarkGatewayFirstFlush(b *testing.B) {
 	for _, mode := range []string{"off", "enforce"} {
 		b.Run(mode, func(b *testing.B) {
 			cfg := privacy.Default()
+			cfg.Policies[0].Personal = true
 			cfg.Policies[0].Mode = "enforce"
 			e, err := privacy.Compile(cfg, 1)
 			if err != nil {

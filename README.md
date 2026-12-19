@@ -121,9 +121,11 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 
 ## Gateway privacy
 
-**Before upgrading:** All policies, including existing ones, switch to local request parsers with no fallback. Rolling back a policy does not restore legacy detection. Bare keys, names, addresses, custom keywords, regexes and entropy alone no longer trigger blocking or masking. Card and phone numbers require designated JSON fields. Values hidden in logs or previews may still reach providers unchanged. Verify affected routes with synthetic data before sending live traffic.
+**Off by default.** Set `TOKEN` and open **Privacy**. First restrict destinations to trusted endpoints, then choose what to mask and what to retain. New drafts recommend `secrets: true` with `credential_scope: "focused"`; enable personal data and IP checks as needed. Existing policies with omitted scope or `expanded` keep broader credential matching.
 
-Configure `TOKEN` and open **Privacy** to scope rules to API keys, model aliases, providers or model–provider links. Preview each route before publishing. Failover rechecks the original request under the selected route’s policies. Protection is off by default. Observe mode sends original values upstream; enforcement stores metadata only by default. See the [configuration and rollback guide](docs/gateway-privacy.md) and [validation results](docs/gateway-privacy-results.md) (Chinese), including missed detections, local worker latency under load and dropped logs when SQLite saturates.
+**Check what can leave unchanged.** In focused mode, names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. Real secrets in those fields or embedded in words may reach providers. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals; a masked preview is not proof of masking upstream.
+
+Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. IO defaults to metadata only under protection; audit originals are a separate setting. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
 
 ## Protocol Bridge
 

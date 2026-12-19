@@ -305,17 +305,30 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 以下接口使用管理员 `TOKEN`。`GET /api/privacy/policies` 读取配置和版本，`POST /api/privacy/validate` 校验 `{"config": ...}`。`PUT /api/privacy/policies/current` 带 `If-Match: "3"` 提交 `{"config": ...}` 或 `{"rollback": 2}`，版本冲突返回 409。校验通过只说明配置合法，不证明某种内容能被识别。
 
+**兼容要求**：检查 GET 返回的 `data.config.policies`。只要当前已发布版本有任一非空 `unchecked_domains`（含关闭策略），发布和回滚均须在 PUT 请求体顶层声明 `supports_unchecked_domains: true`，例如 `{"rollback":2,"supports_unchecked_domains":true}`。以当前版本而非目标版本为准，首次引入限制时不强制。缺少有效 `If-Match` 或版本匹配但未声明支持时返回 428。请升级客户端、重新读取并核对域限制，不要盲目补标志；校验和试算请求不传此字段。旧二进制不能读取含该限制的修订，参见[安全降级](../docs/gateway-privacy.md#安全降级)。
+
+每条策略分别配置：
+
+- **发给谁**：保护模式的 `domains` 限制所有匹配流量，比依赖命中更可靠。`"allow_unchecked":["image"],"unchecked_domains":["internal"]` 允许未检查图片且仅在出现允许的缺口时追加域限制。所有匹配保护策略都须允许该类别，域须已登记，各项约束取交集。只列域不放行，只列类别不额外限域。
+- **改什么**：默认关闭。新草稿推荐 `"secrets":true,"credential_scope":"focused"`，`personal`、`infrastructure` 按需开启。`focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等名称判断，也不向词内传播凭据副本，真实秘密可能原样发送。`password=synthetic-example` 不是带引号的字符串字面量，不保证遮盖。省略范围、空字符串或 `expanded` 保留扩展识别；同值若也被扩展保护要求遮盖，按扩展范围传播。
+- **留下什么**：保护模式默认 `retention: "metadata"`，允许未检查缺口时不存 IO 正文；全局 `audit` 独立，`level: "original"` 可留存加密原文片段。
+
 **升级即对新旧策略统一生效，恢复历史配置也不切换检测器。** 请求仅由本地解析器识别凭据、个人信息和 IP。旧 `rules`、`unlabeled_credentials`、`hex_credential_fields` 不能凭关键词、正则、前缀、熵或自定义字符串触发请求动作。NER 停用，`ner: "required"` 不再构成外发门槛。可选 OCR 只提取文字，仍按相同语法解析。精确例外 `allow`、`field_allow`、同值传播、还原授权和结构检查保留。完整范围和升级风险见[网关隐私保护](../docs/gateway-privacy.md#升级前先核对覆盖范围)。
 
 `POST /api/privacy/preview` 使用传入的草稿，不访问模型供应商：
 
 - `config`、`model`、可选的 `key_id` 与 `association_id` 指定策略和线路。`settings_only: true` 只查询合并配置，不检测样本。
 - 试算时 `sample` 为字符串；`document: true` 表示按 JSON 请求体检查。例如传 `"sample":"{\"metadata\":{\"phone\":\"13800138000\"}}"` 并开启个人信息保护，区别于纯文本 `phone: 13800138000`。后者没有对应 JSON 字段，不会单凭标签命中 `PHONE`。
-- 结合 `data` 中的 `counts`、`replacements`、`action`、`partial` 和模拟错误 `http_status`、`error_code` 判断结果。仅检查完整且成功时返回 `decisions`。`masked` 是安全展示副本，不是实际出站报文。旧文本检测可在预览和脱敏 IO 日志中额外隐藏内容；`display_only` 不计作请求命中，也不能阻止原文外发。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
+- 保持草稿、密钥、模型和合成样本不变，分别传主备 `association_id`，比较 `eligible`、`action`、`partial`、`sanitized_log_allowed` 和模拟错误 `http_status`、`error_code`。管理请求成功不代表模拟转发成功。仅检查完整且成功时返回 `decisions`。`masked` 是安全展示副本，`display_only` 不计作请求命中，也不能阻止原文外发。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
+- 成功试算有改写时，`data.changes` 形如 `[{"path":"/messages/0/content","kind":"TOKEN","origin":"parsed","count":1}]`。`origin` 为 `parsed`（直接识别）、`copy`（同值副本）或 `image`（图片改写）。按脱敏路径、类别和来源最多列 32 组，不含原值或替换值。`sum(changes[].count) + changes_omitted = replacements`，缺省按空数组或 0 计。`changes_omitted` 是未列出的改写次数，不是组数。`counts` 是命中次数，重叠合并、同值传播均可使两者不同。
+
+实际调用被拒时按 `error.type` 判断，`error.hint`、`error.reason` 可选。可将 `error.trace_id` 提供给管理员，不要提交原文。参见[拒绝指引](../docs/gateway-privacy.md#遇到拒绝怎么办)。
 
 ## 隐私审计原文
 
 以下接口要求管理端鉴权，响应禁止缓存。普通事件列表不包含原文。
+
+控制台复制单条、分类、全部、已标记或批量误报，默认只复制脱敏信息，不请求 `/originals`。显式选择「下次复制包含可用原文」仅对下一次复制生效。原文和前后文可能包含其他秘密，分享前请核对剪贴板内容。
 
 `GET /api/privacy/events?trace=…` 的 `version` 是策略版本，不是程序版本。新记录的 `details[]` 还提供 `detector_version`（网关构建版本）、`field_index`（本次请求内的扫描字段序号）及可选的 `match_basis`（识别依据）、`context_type`（推测语境）。后两者只使用固定标识，不含用户输入。旧记录可能不含这些字段。
 

@@ -189,7 +189,7 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 			s.auditPath = "/" + f.key
 			return nil, true, s.reject("immutable")
 		}
-		matches := merged(s.hits)
+		matches := mergeHits(s.hits, &s, text)
 		if len(edits) == 0 && len(matches) > 32 {
 			edits = make([]patch, 0, len(matches))
 		}
@@ -233,7 +233,7 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 			s.auditPath = "/" + f.key
 			return nil, true, s.reject("immutable")
 		}
-		for _, m := range merged(s.hits) {
+		for _, m := range mergeHits(s.hits, &s, text) {
 			var err error
 			edits, err = s.tagPatch(raw, edits, m)
 			if err != nil {

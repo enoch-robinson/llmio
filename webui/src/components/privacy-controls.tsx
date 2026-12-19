@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { AlertCircle, Check, ChevronDown, CircleHelp, Eye, RefreshCw, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, CircleHelp, Database, Eye, FlaskConical, LockKeyhole, RefreshCw, ScanSearch, ShieldCheck, ShieldOff, TextSearch, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import { includesPersonal, optionalPersonal, presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
+import { PrivacyPicker } from './privacy-picker'
 import { Switch } from './ui/switch'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Badge } from './ui/badge'
@@ -74,7 +75,7 @@ export function PrivacySection({ icon: Icon, title, count, children, defaultOpen
     <Collapsible defaultOpen={defaultOpen} className="min-w-0 rounded-lg border bg-card text-card-foreground">
       <CollapsibleTrigger className="group flex w-full items-center gap-2.5 rounded-lg px-3 py-3 text-start text-sm font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
         <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-        <span className="flex-1">{title}</span>
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{title}</span>
         {!!count && <Badge variant="secondary" className="tabular-nums">{count}</Badge>}
         <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-data-[state=open]:rotate-180" />
       </CollapsibleTrigger>
@@ -118,35 +119,39 @@ export function Help({ label, children }: { label: string; children: ReactNode }
   )
 }
 
-export function ModeField({ mode, change, disabled, inherit }: {
+export function ModeField({ mode, change, disabled, inherit, inspector }: {
   inherit?: boolean
+  inspector?: string
   mode: Policy['mode']; change: (mode: Policy['mode']) => void; disabled?: boolean
 }) {
   const { t } = useTranslation('privacy')
   return (
     <div className="grid min-w-0 content-start gap-1.5 text-sm font-medium">
-      <span className="flex h-5 items-center gap-1">
+      <span className="flex min-h-5 flex-wrap items-center gap-1">
         {t('mode')}
         {mode === 'enforce' && <Help label={t('modeHelp')}>{t('enforceHint')}</Help>}
+        {inspector && <Button type="button" variant="link" size="sm" className="ml-auto h-auto px-1 py-0"
+          onClick={() => document.getElementById(inspector)?.focus()}>
+          <FlaskConical aria-hidden />{t('preview')}
+        </Button>}
       </span>
       <ModeChoice inherit={inherit} mode={mode} change={change} disabled={disabled} />
     </div>
   )
 }
 
-export function DetectionSwitches({ policy, change, logs = false }: {
-  policy: Policy; change: (patch: Partial<Policy>) => void; logs?: boolean
-}) {
+type PolicyFields = { policy: Policy; change: (patch: Partial<Policy>) => void }
+
+export function DetectionSwitches({ policy, change, logs = false }: PolicyFields & { logs?: boolean }) {
   const { t } = useTranslation('privacy')
   const id = useId()
-  const items = [
+  const items = logs ? [
+    ['names', t('optionalHint')], ['addresses', t('optionalHint')],
+  ] as const : [
     ['secrets', undefined],
     ['personal', t('personalHint')],
-    ...(policy.personal
-      ? [['names', t('optionalHint')], ['addresses', t('optionalHint')]] as const : []),
     ['infrastructure', t('infrastructureHint')],
     ['no_restore', t('restoreHint')],
-    ...(logs ? [['store', t('storeHint')] as const] : []),
   ] as const
   return items.map(([key, help]) => {
     if (key === 'names' || key === 'addresses') {
@@ -164,29 +169,63 @@ export function DetectionSwitches({ policy, change, logs = false }: {
       )
     }
     return (
-      <div key={key} className="flex items-center justify-between gap-3 text-sm">
-        <span className="flex items-center gap-1">
-          <label htmlFor={id + key} className="cursor-pointer">{t(key)}</label>
-          {help && <Help label={t('helpFor', { name: t(key) })}>{help}</Help>}
-        </span>
-        <Switch id={id + key}
-          checked={key === 'store' ? policy.retention === 'sanitized' : key === 'no_restore' ? !policy.no_restore : !!policy[key]}
-          onCheckedChange={on => change(key === 'store' ? { retention: on ? 'sanitized' : 'metadata' }
-            : { [key]: key === 'no_restore' ? !on : on })} />
+      <div key={key} className="grid min-w-0 gap-2 text-sm">
+        <div className="flex items-center justify-between gap-3">
+          <span className="flex items-center gap-1">
+            <label htmlFor={id + key} className="cursor-pointer">{t(key)}</label>
+            {help && <Help label={t('helpFor', { name: t(key) })}>{help}</Help>}
+          </span>
+          <Switch id={id + key}
+            checked={key === 'no_restore' ? !policy.no_restore : !!policy[key]}
+            onCheckedChange={on => change({ [key]: key === 'no_restore' ? !on : on })} />
+        </div>
+        {key === 'secrets' && policy.secrets && (
+          <div className="grid min-w-0 gap-1.5 border-l pl-3">
+            <Choice label={t('credentialScope')} value={policy.credential_scope || 'expanded'}
+              options={[['focused', t('focused')], ['expanded', t('expanded')]]}
+              onChange={v => change({ credential_scope: v as Policy['credential_scope'] })} />
+            <p className={hint}>{t(policy.credential_scope === 'focused' ? 'focusedHint' : 'expandedHint')}</p>
+          </div>
+        )}
       </div>
     )
   })
 }
 
-function UncheckedContent({ policy, change }: {
-  policy: Policy
-  change: (patch: Partial<Policy>) => void
+const hint = 'text-xs leading-relaxed text-muted-foreground'
+
+export function DomainPicker({ domains, values = [], change, mode }: {
+  domains: Map<string, string>; values?: string[]; change: (next: string[]) => void
+  mode: 'domains' | 'uncheckedDomains' | 'trusted_only'
 }) {
+  const { t } = useTranslation('privacy')
+  const [clear, setClear] = useState(false)
+  const required = mode === 'trusted_only'
+  const missing = values.filter(v => !domains.has(v))
+  return (
+    <div className="grid min-w-0 gap-1.5">
+      <PrivacyPicker label={t(mode)} empty={t(required ? 'chooseDomain' : mode === 'domains' ? 'unrestricted' : 'noExtraLimit')}
+        options={domains} values={values} disabled={!domains.size && !values.length}
+        change={next => {
+          if (next.length) change(next)
+          else if (values.length && !required) setClear(true)
+        }} />
+      <PrivacyConfirm open={clear} action={t('removeLimit')} description={t('removeLimitHint')}
+        cancel={() => setClear(false)} confirm={() => { setClear(false); change([]) }} />
+      {!domains.size && <p className={hint}>{t('registerFirst')}</p>}
+      {!!missing.length && <p role="alert" className="break-all text-xs text-destructive">{t('missingDomain', { names: missing.join(', ') })}</p>}
+      {required && !values.length && <p role="alert" className="text-xs text-destructive">{t('chooseDomain')}</p>}
+    </div>
+  )
+}
+
+function UncheckedContent({ policy, change, domains }: PolicyFields & { domains: Map<string, string> }) {
   const { t } = useTranslation('privacy')
   const allowed = policy.allow_unchecked ?? []
   return (
     <PrivacySection icon={AlertCircle}
-      title={t('unchecked') + ' · ' + (allowed.length ? t('uncheckedCount', { count: allowed.length }) : t('rejectAll'))}>
+      title={[t('unchecked'), allowed.length ? t('uncheckedCount', { count: allowed.length }) : t('rejectAll'),
+        allowed.length ? policy.unchecked_domains?.join(', ') || t('noExtraLimit') : null].filter(Boolean).join(' · ')}>
       <p className="text-xs leading-relaxed text-muted-foreground">{t('uncheckedHint')}</p>
       {uncheckedKinds.map(kind => (
         <label key={kind} className="flex cursor-pointer items-center justify-between gap-2 text-sm">
@@ -195,7 +234,10 @@ function UncheckedContent({ policy, change }: {
             change({ allow_unchecked: on ? [...allowed, kind] : allowed.filter(k => k !== kind) })} />
         </label>
       ))}
-      {!!allowed.length && <p className="mt-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">{t('uncheckedWarning')}</p>}
+      <DomainPicker mode="uncheckedDomains" domains={domains} values={policy.unchecked_domains}
+        change={unchecked_domains => change({ unchecked_domains })} />
+      <p className={hint}>{t('uncheckedDomainHint')}</p>
+      {!!allowed.length && <p className="text-xs leading-relaxed text-status-warning-ink">{t('uncheckedWarning')}</p>}
     </PrivacySection>
   )
 }
@@ -230,7 +272,68 @@ export function ProtectionPreset({ policy, change }: {
         options={[...Object.keys(presets) as (keyof typeof presets)[], ...(selected === 'customPreset' ? [selected] as const : [])].map(k => [k, t(k)])}
         onChange={v => { if (v in presets) change(presets[v as keyof typeof presets]) }} />
       {selected === 'strict' && <span className="text-xs text-muted-foreground">{t('strictHint')}</span>}
-      <UncheckedContent policy={policy} change={change} />
+      <p className={hint}>{t('presetHint')}</p>
+    </div>
+  )
+}
+
+export function PolicyControls({ policy, change, domains, children, expert }: PolicyFields & {
+  domains: Map<string, string>; children?: ReactNode; expert?: boolean
+}) {
+  const { t } = useTranslation('privacy')
+  const enforce = policy.mode === 'enforce'
+  const heading = 'flex items-center gap-2 border-t pt-4 text-sm font-semibold [&_svg]:size-4 [&_svg]:text-muted-foreground'
+  return (
+    <>
+      {(enforce || expert) && <>
+        <h3 className={heading}><LockKeyhole aria-hidden />{t('sendTo')}</h3>
+        <DomainPicker mode="domains" domains={domains} values={policy.domains} change={domains => change({ domains })} />
+        <p className={hint}>{t('domainHint')}</p>
+        <UncheckedContent policy={policy} domains={domains} change={change} />
+        {!enforce && <p className={hint}>{t('enforceOnly')}</p>}
+      </>}
+      <h3 className={heading}><ScanSearch aria-hidden />{t('modify')}</h3>
+      {enforce && <ProtectionPreset policy={policy} change={change} />}
+      <DetectionSwitches policy={policy} change={change} />
+      <h3 className={heading}><Database aria-hidden />{t('keep')}</h3>
+      <Choice label={t('keep')} value={policy.retention || 'metadata'}
+        options={[['metadata', t('metadataOnly')], ['sanitized', t('logAllowed')]]}
+        onChange={retention => change({ retention })} />
+      <p className={hint}>{t(policy.retention === 'sanitized' ? 'storeHint' : 'metadataHint')}</p>
+      {(policy.personal || children) && <PrivacySection icon={TextSearch} title={t('logOnly')}
+        count={(policy.rules?.length ?? 0) + Number(!!policy.unlabeled_credentials) + (policy.hex_credential_fields?.length ?? 0)}>
+        <p className={hint}>{t('parserHint')}</p>
+        {policy.personal && <DetectionSwitches policy={policy} change={change} logs />}
+        {children}
+      </PrivacySection>}
+      {enforce && <PolicyResult policy={policy} />}
+    </>
+  )
+}
+
+export function PolicyResult({ policy }: { policy: Policy }) {
+  const { t } = useTranslation('privacy')
+  const result = [
+    policy.secrets && t(policy.credential_scope === 'focused' ? 'focused' : 'expanded'),
+    policy.personal && t('personal'), policy.infrastructure && t('infrastructure'),
+    policy.ocr && 'OCR',
+  ].filter(Boolean).join(' · ')
+  const actions = Object.entries(policy.actions ?? {})
+  return (
+    <div className="grid gap-1 rounded-md bg-muted p-3 text-sm [overflow-wrap:anywhere]" aria-live="polite">
+      <strong>{t(policy.mode === 'off' ? 'ifEnforced' : 'policyResult')}</strong>
+      <p>{t('sendTo')} · {t('domains')}: {policy.domains?.join(', ') || t('unrestricted')}</p>
+      {!!policy.association_ids?.length && <p>{t('association')} · {policy.association_ids.join(', ')}</p>}
+      {policy.route_to && <p>{t('route')} · {policy.route_to}</p>}
+      <p>{t('unchecked')} · {policy.allow_unchecked?.length
+        ? `${policy.allow_unchecked.map(k => t(`reason.${k}`)).join(', ')} → ${policy.unchecked_domains?.join(', ') || t('noExtraLimit')}`
+        : t('rejectAll')}</p>
+      <p>{t('modify')} · {result || t('noDetection')}</p>
+      {!!actions.length && <p>{t('actions')} · {actions.map(([k, a]) =>
+        `${k}: ${t(a.action)}${a.action === 'trusted_only' ? ` (${a.domains?.join(', ') || t('chooseDomain')})` : ''}`).join(' · ')}</p>}
+      <p>{t('keep')} · {t(policy.retention === 'sanitized' ? 'logAllowed' : 'metadataOnly')}</p>
+      <p>{t(policy.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
+      <p className={hint}>{t('stackHint')}</p>
     </div>
   )
 }

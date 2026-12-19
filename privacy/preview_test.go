@@ -9,6 +9,7 @@ import (
 func TestPreviewDecisions(t *testing.T) {
 	sample := "姓名：张三。地址：示例路12号。邮箱：alice@example.org。项目 AlphaX RX123"
 	std := Default().Policies[0]
+	std.Personal = true
 	std.Mode = "enforce"
 	ext := policy()
 	ext.Name = "extended"

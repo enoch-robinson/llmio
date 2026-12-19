@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -31,6 +32,7 @@ import (
 var engine atomic.Pointer[privacy.Engine]
 var policyMu sync.Mutex
 var ErrRevision = errors.New("privacy version conflict")
+var ErrUncheckedDomainsRequired = errors.New("update the client to support unchecked domain restrictions and send supports_unchecked_domains: true")
 
 func PrivacyEngine() *privacy.Engine { return engine.Load() }
 
@@ -64,6 +66,28 @@ func policyCipher(create bool) (cipher.AEAD, error) {
 	}
 	return cipher.NewGCMWithRandomNonce(block)
 }
+
+// A non-JSON prefix inside the sealed payload makes older JSON-only readers
+// fail closed instead of silently treating a restricted exception as global.
+const domainPolicyPrefix = "LLMIO-PRIVACY/2\n"
+
+func needsDomainFormat(c privacy.Config) bool {
+	return slices.ContainsFunc(c.Policies, func(p privacy.Policy) bool {
+		return len(p.UncheckedDomains) != 0
+	})
+}
+
+func decodePolicy(raw []byte) (privacy.Config, error) {
+	body, versioned := bytes.CutPrefix(raw, []byte(domainPolicyPrefix))
+	var c privacy.Config
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(body) || decoder.Decode(&c) != nil || len(c.Policies) == 0 || needsDomainFormat(c) != versioned {
+		return privacy.Config{}, errors.New("invalid or unsupported privacy policy format")
+	}
+	return c, nil
+}
+
 func readPolicy(db *gorm.DB, version uint) (privacy.Config, uint, error) {
 	def := privacy.Default()
 	var row models.PrivacyRevision
@@ -86,9 +110,12 @@ func readPolicy(db *gorm.DB, version uint) (privacy.Config, uint, error) {
 		return def, 0, err
 	}
 	raw, err := a.Open(nil, nil, row.Payload, []byte(strconv.Itoa(int(row.Version))))
-	var cfg privacy.Config
-	if err != nil || json.Unmarshal(raw, &cfg) != nil {
+	if err != nil {
 		return def, 0, errors.New("privacy policy cannot be decrypted")
+	}
+	cfg, err := decodePolicy(raw)
+	if err != nil {
+		return def, 0, err
 	}
 	return cfg, row.Version, nil
 }
@@ -286,8 +313,17 @@ func KeyCoverage(engine *privacy.Engine, routes []PrivacyRoute, keys []models.Au
 // otherwise silently leave the intended route unprotected.
 func validateBindings(db *gorm.DB, c privacy.Config) error {
 	providers := map[uint]bool{}
+	domains := map[string]bool{}
+	for _, d := range c.Destinations {
+		domains[d.Domain] = true
+	}
 	hasLinks := false
 	for _, p := range c.Policies {
+		for _, d := range p.UncheckedDomains {
+			if !domains[d] {
+				return errors.New("unknown unchecked domain")
+			}
+		}
 		for _, id := range p.Bind.Providers {
 			providers[id] = true
 		}
@@ -360,6 +396,10 @@ func PreviewEngine(db *gorm.DB, c privacy.Config) (*privacy.Engine, error) {
 	return privacy.Compile(c, v)
 }
 func PublishPrivacy(db *gorm.DB, c privacy.Config, expect, rollback uint) (uint, error) {
+	return PublishPrivacyForClient(db, c, expect, rollback, true)
+}
+
+func PublishPrivacyForClient(db *gorm.DB, c privacy.Config, expect, rollback uint, supportsUncheckedDomains bool) (uint, error) {
 	policyMu.Lock()
 	defer policyMu.Unlock()
 	old, v, err := readPolicy(db, 0)
@@ -368,6 +408,9 @@ func PublishPrivacy(db *gorm.DB, c privacy.Config, expect, rollback uint) (uint,
 	}
 	if v != expect {
 		return 0, ErrRevision
+	}
+	if !supportsUncheckedDomains && needsDomainFormat(old) {
+		return 0, ErrUncheckedDomainsRequired
 	}
 	if rollback != 0 {
 		c, _, err = readPolicy(db, rollback)
@@ -409,6 +452,9 @@ func PublishPrivacy(db *gorm.DB, c privacy.Config, expect, rollback uint) (uint,
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return 0, err
+	}
+	if needsDomainFormat(c) {
+		raw = append([]byte(domainPolicyPrefix), raw...)
 	}
 	row := models.PrivacyRevision{Version: next, Payload: a.Seal(nil, nil, raw, []byte(strconv.Itoa(int(next))))}
 	row.Policies = len(c.Policies)

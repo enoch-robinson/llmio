@@ -3,7 +3,7 @@ import { Layers, ShieldPlus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { batchDraft, presets, type Scope, type Snapshot } from '@/lib/privacy'
+import { batchDraft, presets, privacyPublishOptions, type Scope, type Snapshot } from '@/lib/privacy'
 import { Choice } from './privacy-controls'
 import { PrivacyPicker } from './privacy-picker'
 import { Button } from './ui/button'
@@ -46,7 +46,7 @@ function BatchEditor({ kind, options, close }: {
 }) {
   const { t } = useTranslation('privacy')
   const [values, setValues] = useState<string[]>([])
-  const [preset, setPreset] = useState<keyof typeof presets>('standard')
+  const [preset, setPreset] = useState<keyof typeof presets>('recommended')
   const [snapshot, setSnapshot] = useState<Snapshot>()
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
@@ -69,10 +69,7 @@ function BatchEditor({ kind, options, close }: {
     if (!snapshot || !draft || busy || conflict) return
     setBusy(true)
     try {
-      await apiRequest('/privacy/policies/current', {
-        method: 'PUT', headers: { 'If-Match': `"${snapshot.version}"` },
-        body: JSON.stringify({ config: draft }),
-      })
+      await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, { config: draft }))
       window.dispatchEvent(new Event('privacy-published'))
       toast.success(t('saved'))
       close()
@@ -86,18 +83,20 @@ function BatchEditor({ kind, options, close }: {
   const plan = presets[preset]
   return (
     <fieldset disabled={busy} className="grid min-w-0 grid-cols-1 gap-4 text-sm">
-      <p className="text-muted-foreground">{t('parserHint')}</p>
       <PrivacyPicker label={t(label[kind])} empty={t('pickTargets')} values={values} options={options}
         source={source} change={v => { setValues(v); setSnapshot(undefined); setConflict(false) }} />
       <span className="-mb-2 font-medium">{t('preset')}</span>
       <Choice label={t('preset')} value={preset} options={(Object.keys(presets) as (keyof typeof presets)[]).map(k => [k, t(k)])}
         onChange={v => { setPreset(v as keyof typeof presets); setSnapshot(undefined); setConflict(false) }} />
+      <p className="text-xs text-muted-foreground">{t(plan.credential_scope === 'focused' ? 'focusedHint' : 'expandedHint')}</p>
       <p className="text-muted-foreground">
         {[t('secrets'), plan.personal && t('personal'),
           plan.personal && !plan.omit_names && t('names'), plan.personal && !plan.omit_addresses && t('addresses'),
           plan.infrastructure && t('infrastructure'),
           plan.no_restore && t('restoreDenied'), t('metadataOnly')].filter(Boolean).join(' · ')}
       </p>
+      <p className="text-xs text-muted-foreground">{t('stackHint')}</p>
+      {snapshot?.config.audit?.level === 'original' && <p className="text-xs text-status-warning-ink">{t('originalHint')}</p>}
       {conflict && <p role="alert">{t('conflict')}</p>}
       {snapshot && !conflict && (draft ? (
         <div className="grid gap-2 rounded-md border p-3">

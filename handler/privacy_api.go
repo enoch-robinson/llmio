@@ -260,15 +260,20 @@ func savePrivacy(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Config   privacy.Config `json:"config"`
-		Rollback uint           `json:"rollback"`
+		Config                   privacy.Config `json:"config"`
+		Rollback                 uint           `json:"rollback"`
+		SupportsUncheckedDomains bool           `json:"supports_unchecked_domains"`
 	}
 	if !privacyPayload(c, &req) {
 		return
 	}
-	v, err := service.PublishPrivacy(models.DB.WithContext(c.Request.Context()), req.Config, uint(version), req.Rollback)
+	v, err := service.PublishPrivacyForClient(models.DB.WithContext(c.Request.Context()), req.Config, uint(version), req.Rollback, req.SupportsUncheckedDomains)
 	if errors.Is(err, service.ErrRevision) {
 		c.AbortWithStatus(409)
+		return
+	}
+	if errors.Is(err, service.ErrUncheckedDomainsRequired) {
+		c.AbortWithStatusJSON(http.StatusPreconditionRequired, gin.H{"message": service.ErrUncheckedDomainsRequired.Error()})
 		return
 	}
 	if err != nil {
@@ -444,6 +449,13 @@ func previewPrivacy(c *gin.Context) {
 	}
 	result["replacements"] = p.Masked
 	if err == nil {
+		changes, omitted := p.PreviewChanges()
+		if len(changes) > 0 {
+			result["changes"] = changes
+		}
+		if omitted > 0 {
+			result["changes_omitted"] = omitted
+		}
 		result["restore_allowed"] = p.RestoreText
 		result["sanitized_log_allowed"] = p.Store
 		result["masked_credentials"] = p.MaskedCredentialCounts()

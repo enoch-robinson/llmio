@@ -17,6 +17,7 @@ type match struct {
 	start, end int
 	kind       string
 	exact      credentialSet
+	focused    bool
 }
 
 var (
@@ -286,6 +287,15 @@ func boundary(s string, start, end int) bool {
 	return !word(before) && !word(after)
 }
 
+func copyBoundary(s string, start, end int) bool {
+	word := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.Pc, r)
+	}
+	before, _ := utf8.DecodeLastRuneInString(s[:start])
+	after, _ := utf8.DecodeRuneInString(s[end:])
+	return !word(before) && !word(after)
+}
+
 func has(s string, needles ...string) bool {
 	for _, n := range needles {
 		if strings.Contains(s, n) {
@@ -308,6 +318,7 @@ type scanner struct {
 	auditRole                      string
 	auditPath, auditRule           string
 	auditKey                       bool
+	embeddedLiteral                bool
 	tagMAC                         hash.Hash
 	path                           string
 	scalarBytes, segmentStart      int
@@ -367,11 +378,15 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		s.rememberMatch(policy, kind, start, end, why)
 	}
 	s.rememberSensitive(text[start:end])
+	focused := !s.projection && policy.CredentialScope == "focused" && credentialClass(kind) != 0
 	// The enclosing authorization value has already been dispatched.
 	// Its actual mask protects copies even if the payload's own policy
 	// only warns or permits it.
-	if n := len(s.hits); !s.projection && s.auditRule == "http_auth" && n > 0 && s.hits[n-1].start < start && s.hits[n-1].end >= end {
-		p.rememberMixed(text[start:end])
+	if n := len(s.hits); !s.projection && s.auditRule == "http_auth" && n > 0 {
+		outer := s.hits[n-1]
+		if outer.focused == focused && outer.start < start && outer.end >= end {
+			p.rememberMixed(text[start:end], focused)
+		}
 	}
 	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
 		if p.preview != nil {
@@ -432,21 +447,24 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		}
 	}
 	if mask {
+		if focused && s.embeddedLiteral {
+			s.rememberLiteralAlias(text, start, end)
+		}
 		if s.auditRule == "url_credential" {
-			s.rememberURLAlias(text, start, end)
+			s.rememberURLAlias(text, start, end, focused)
 		}
 		if s.recheck && text[start:end] != "[REDACTED]" {
 			// Forwarding-only values never receive a reversible tag.
-			p.rememberLiteral(text[start:end], kind)
+			p.rememberScopedLiteral(text[start:end], kind, focused)
 		}
-		s.hits = append(s.hits, match{start: start, end: end, kind: kind})
+		s.hits = append(s.hits, match{start: start, end: end, kind: kind, focused: focused})
 	}
 }
 
 // An alias or nested payload is not a single-category restoration grant,
 // even when an earlier scalar already created a tag for the same bytes.
-func (p *Plan) rememberMixed(value string) {
-	p.rememberLiteral(value, "MIXED")
+func (p *Plan) rememberMixed(value string, focused bool) {
+	p.rememberScopedLiteral(value, "MIXED", focused)
 	if tag := p.known[value]; tag != "" {
 		prev := p.values[tag]
 		prev.Kind, prev.exact = "MIXED", 0
@@ -537,18 +555,19 @@ func (s *scanner) known(text, v, kind string) error {
 	if s.plan.work > 256<<20 {
 		return Limit
 	}
+	bounded := s.plan.bounded[v]
 	for offset := 0; offset < len(text); {
 		i := indexKnown(text[offset:], v)
 		if i < 0 {
 			break
 		}
 		i += offset
-		if !s.exemptKnown(v, kind, i, i+len(v)) {
+		if (!bounded || copyBoundary(text, i, i+len(v))) && !s.exemptKnown(v, kind, i, i+len(v)) {
 			s.count++
 			if s.count > 4096 {
 				return Limit
 			}
-			s.hits = append(s.hits, match{start: i, end: i + len(v), kind: kind})
+			s.hits = append(s.hits, match{start: i, end: i + len(v), kind: kind, focused: bounded})
 		}
 		// Overlapping copies can start one byte after the previous hit.
 		// Count the bytes rechecked by the next search against the budget.

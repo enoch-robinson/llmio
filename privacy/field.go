@@ -60,7 +60,7 @@ func pointerChild(parent, key string) string {
 
 func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
 	auditParent := s.auditPath
-	if !s.projection && !s.knownOnly {
+	if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
 		s.auditPath = auditChild(auditParent, key, index)
 	}
 	parent := s.path
@@ -110,23 +110,43 @@ func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
 	if c.Mode == "enforce" {
 		// Remember the value for same-value propagation, without granting
 		// restoration authority unless a non-exempt occurrence is actually masked.
-		s.plan.rememberLiteral(value, kind)
+		s.plan.rememberScopedLiteral(value, kind, c.CredentialScope == "focused" && credentialClass(kind) != 0)
 	}
 	return true
 }
 
 // Do not issue a restoration tag until a literal actually needs masking.
 func (p *Plan) rememberLiteral(value, kind string) {
+	p.rememberScopedLiteral(value, kind, false)
+}
+
+// The supplied key must already be owned by the plan. A single expanded
+// mask wins, irrespective of policy order or where a copy was found.
+func (p *Plan) recordCopyScope(value string, focused bool) {
+	if p.bounded == nil {
+		p.bounded = make(map[string]bool)
+	}
+	if prior, ok := p.bounded[value]; !ok || prior && !focused {
+		p.bounded[value] = focused
+	}
+}
+
+func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
 	if p.propagate == nil {
 		p.propagate = make(map[string]string)
 	}
 	if prev := p.propagate[value]; prev != "" {
+		if !focused && p.bounded[value] {
+			p.bounded[strings.Clone(value)] = false
+		}
 		if prev != kind {
 			p.propagate[value] = "MIXED"
 		}
 		return
 	}
-	p.propagate[strings.Clone(value)] = kind
+	value = strings.Clone(value)
+	p.propagate[value] = kind
+	p.recordCopyScope(value, focused)
 }
 
 func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
@@ -145,7 +165,7 @@ func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
 // PreviewDocument runs the input decision, including reroutes, then builds
 // a separate non-reversible view even for fields permitted in cleartext.
 func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) {
-	p.preview = make(previewTrace)
+	p.preview = new(previewTrace)
 	out, err := p.Inspect(ctx, raw)
 	if err != nil {
 		return nil, err

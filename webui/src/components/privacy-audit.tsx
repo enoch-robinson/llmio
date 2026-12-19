@@ -9,6 +9,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collap
 import { Choice, PrivacySection } from './privacy-controls'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { Switch } from './ui/switch'
+import { Checkbox } from './ui/checkbox'
 import { Badge } from './ui/badge'
 
 export function AuditOptions({ config, change }: { config: Config; change: (next: Config) => void }) {
@@ -140,13 +141,43 @@ function Feedback({ trace, index, flag, onChange }: { trace: string; index: numb
   )
 }
 
+export function OriginalCopyChoice({ until, checked, disabled, change }: {
+  until: number; checked: boolean; disabled: boolean; change: (value: boolean) => void
+}) {
+  const { t } = useTranslation('privacy')
+  const [expired, setExpired] = useState(false)
+  useEffect(() => {
+    let timer: number
+    function check() {
+      const remaining = until - Date.now()
+      setExpired(!(remaining > 0))
+      if (remaining > 0) timer = window.setTimeout(check, Math.min(remaining, 2_147_483_647))
+      else change(false)
+    }
+    check()
+    return () => window.clearTimeout(timer)
+  }, [until, change])
+  if (expired || !(until > Date.now())) return null
+  return (
+    <div className="grid min-w-0 gap-1 text-sm">
+      <label className="flex cursor-pointer items-center gap-2">
+        <Checkbox checked={checked} disabled={disabled} onCheckedChange={value => change(value === true)} />
+        {t('copyWithOriginal')}
+      </label>
+      {checked && <p role="status" className="text-xs leading-relaxed text-status-warning-ink">{t('copyOriginalRisk')}</p>}
+    </div>
+  )
+}
+
 export function AuditHits({ row }: { row: PrivacyEvent }) {
-  return <RecordHits key={row.trace} row={row} />
+  return <RecordHits key={JSON.stringify([row.trace, row.false_positives, row.original_until, row.original_count, row.details_until])} row={row} />
 }
 
 function RecordHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
   const [marked, setMarked] = useState(row.false_positives ?? [])
+  const [includeOriginals, setIncludeOriginals] = useState(false)
+  const until = Math.min(Date.parse(row.original_until ?? ''), row.details_until ? Date.parse(row.details_until) : Infinity)
   const active = useRef<{ controller: AbortController; id: string } | null>(null)
   type Message = Awaited<ReturnType<typeof copyAudit>> | 'copyBusy' | 'copyFailed' | 'copyCancelled'
   const [notice, setNotice] = useState<{ id: string; message: Message }>()
@@ -156,9 +187,10 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
     if (active.current) return
     const controller = new AbortController()
     active.current = { controller, id }
+    setIncludeOriginals(false)
     setNotice({ id, message: 'copyBusy' })
     try {
-      const message = await copyAudit(row, selection, marked, t('agentPrompt'), controller.signal)
+      const message = await copyAudit(row, selection, marked, t('agentPrompt'), controller.signal, includeOriginals)
       if (!controller.signal.aborted) setNotice({ id, message })
     } catch {
       if (!controller.signal.aborted) {
@@ -179,6 +211,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
           className="h-auto min-h-8 max-w-full whitespace-normal break-normal py-1 aria-disabled:opacity-50"
           onClick={() => copy(id, selection)}>
           <Copy />{label}
+          {includeOriginals && <span className="text-status-warning-ink">{t('copyOriginalTag')}</span>}
         </Button>
         {message && <span role={message === 'copyFailed' ? 'alert' : 'status'}
           className={`text-xs break-normal ${message === 'copyFailed' ? 'text-destructive' : 'text-muted-foreground'}`}>
@@ -220,6 +253,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
           {copyButton(`hit:${index}`, t('copyOneAgent'), selectHits('single', [{ hit, index }, ...others]))}
           {row.details_until && <Feedback trace={row.trace} index={index} flag={marked.includes(index)}
             onChange={() => {
+              setIncludeOriginals(false)
               setMarked(prev => prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index])
               if (active.current?.id === 'marked') {
                 active.current.controller.abort()
@@ -253,6 +287,8 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
   return (
     <div className="grid min-w-0 gap-2">
       <p className="text-xs leading-relaxed break-normal text-muted-foreground">{t('copyAgentHint')}</p>
+      {!!entries.length && (row.original_count ?? 0) > 0 && <OriginalCopyChoice until={until}
+        checked={includeOriginals} disabled={notice?.message === 'copyBusy'} change={setIncludeOriginals} />}
       {copyButton('all', t(entries.length ? 'copyAllAgent' : 'copySummaryAgent'), { scope: 'all', counts, entries })}
       {!!entries.length && copyButton('marked', t('copyMarkedAgent', { n: selected.length }), selectHits('false_positives', selected))}
       {!hasHits ? <span>—</span> : !entries.length ? <>

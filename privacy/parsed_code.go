@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"strings"
 	lex "text/scanner"
 )
@@ -20,13 +21,38 @@ func codeBindingKind(name string) string {
 }
 
 func parseCode(text string, emit func(kind, rule string, start, end int)) {
+	parseScopedCode(text, emit, nil)
+}
+
+func parseScopedCode(text string, emit, literal credentialEmitter) {
 	// Never truncate into a comment, literal or unfinished expression.
 	if len(text) == 0 || len(text) > 64<<10 || emit == nil {
 		return
 	}
-	bind := func(name string, start, end int) {
-		if kind := codeBindingKind(name); kind != "" && end-start > 2 {
-			emit(kind, "code_literal", start+1, end-1)
+	focused := literal != nil
+	bind := func(name string, start, end int, envFallback bool) {
+		if end-start <= 2 {
+			return
+		}
+		kind := codeBindingKind(name)
+		send := emit
+		if focused && text[start] != '`' {
+			send = literal
+		}
+		if kind != "" && (!focused || !ambiguousCredential(name) || kind == "TOKEN" && envFallback) {
+			send(kind, "code_literal", start+1, end-1)
+		} else if focused {
+			raw := text[start+1 : end-1]
+			decoded := raw
+			if text[start] != '`' && strings.Contains(raw, `\`) {
+				if v, err := strconv.Unquote(text[start:end]); err == nil {
+					decoded = v
+				}
+			}
+			if raw == decoded {
+				send = emit
+			}
+			parseLiteralRecords(raw, decoded, start+1, send)
 		}
 	}
 	// Parse files and statement lists without accepting Go's error-recovery AST.
@@ -60,10 +86,12 @@ func parseCode(text string, emit func(kind, rule string, start, end int)) {
 		// JS || with double quotes can also be a syntactically valid Go
 		// expression. Require every earlier operand to be a reference.
 		binary, fallback := expr.(*ast.BinaryExpr)
+		envFallback := false
 		if fallback {
-			if binary.Op != token.LOR || !codeReferences(binary.X) {
+			if binary.Op != token.LOR || !codeReferences(binary.X, codeReference) {
 				return
 			}
+			envFallback = focused && codeReferences(binary.X, environmentReference)
 			expr = binary.Y
 		}
 		lit, ok := expr.(*ast.BasicLit)
@@ -79,7 +107,7 @@ func parseCode(text string, emit func(kind, rule string, start, end int)) {
 			}
 			end = start + 2 + strings.IndexByte(text[start+1:], '`')
 		}
-		bind(id.Name, start, end)
+		bind(id.Name, start, end, envFallback)
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch stmt := n.(type) {
@@ -104,18 +132,31 @@ func parseCode(text string, emit func(kind, rule string, start, end int)) {
 	})
 }
 
-func codeReferences(expr ast.Expr) bool {
+func codeReferences(expr ast.Expr, valid func(ast.Expr) bool) bool {
 	for {
 		switch n := expr.(type) {
 		case *ast.BinaryExpr:
-			if n.Op != token.LOR || !codeReference(n.Y) {
+			if n.Op != token.LOR || !valid(n.Y) {
 				return false
 			}
 			expr = n.X
 		default:
-			return codeReference(expr)
+			return valid(expr)
 		}
 	}
+}
+
+func environmentReference(expr ast.Expr) bool {
+	member, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	env, ok := member.X.(*ast.SelectorExpr)
+	if !ok || env.Sel.Name != "env" {
+		return false
+	}
+	root, ok := env.X.(*ast.Ident)
+	return ok && root.Name == "process"
 }
 
 func codeReference(expr ast.Expr) bool {
@@ -137,9 +178,14 @@ type codeToken struct {
 	pos  int
 }
 
+type codeBinding struct {
+	name, value codeToken
+	envFallback bool
+}
+
 // Narrow Rust/JS statement grammar. Parentheses and brackets suppress bindings
 // in argument lists; a nested closure body starts its own statement list.
-func parseCodeStatements(text string, bind func(string, int, int)) {
+func parseCodeStatements(text string, bind func(string, int, int, bool)) {
 	var s lex.Scanner
 	s.Init(strings.NewReader(text))
 	s.Mode = lex.ScanIdents | lex.ScanStrings | lex.ScanRawStrings | lex.ScanComments | lex.SkipComments
@@ -147,7 +193,7 @@ func parseCodeStatements(text string, bind func(string, int, int)) {
 	s.Error = func(*lex.Scanner, string) { invalid = true }
 	var stack []rune
 	var stmt []codeToken
-	var bindings [][2]codeToken
+	var bindings []codeBinding
 	for {
 		k := s.Scan()
 		if invalid || len(stack) > 128 {
@@ -193,15 +239,15 @@ func parseCodeStatements(text string, bind func(string, int, int)) {
 			stmt = stmt[:0]
 		case ';', lex.EOF:
 			if top == 0 || top == '{' {
-				if name, value, ok := codeStatement(stmt); ok {
-					bindings = append(bindings, [2]codeToken{name, value})
+				if binding, ok := codeStatement(stmt); ok {
+					bindings = append(bindings, binding)
 				}
 				stmt = stmt[:0]
 			}
 			if k == lex.EOF {
 				if top == 0 && !invalid {
 					for _, b := range bindings {
-						bind(b[0].text, b[1].pos, b[1].pos+len(b[1].text))
+						bind(b.name.text, b.value.pos, b.value.pos+len(b.value.text), b.envFallback)
 					}
 				}
 				return
@@ -218,26 +264,31 @@ func parseCodeStatements(text string, bind func(string, int, int)) {
 
 const maxCodeStatement = 128
 
-func codeStatement(ts []codeToken) (name, value codeToken, ok bool) {
+func codeStatement(ts []codeToken) (binding codeBinding, ok bool) {
 	if len(ts) < 3 || len(ts) > maxCodeStatement || ts[len(ts)-1].kind != lex.String {
 		return
 	}
-	value = ts[len(ts)-1]
+	value := ts[len(ts)-1]
 	// Consume (reference op)* backwards from the final literal. The two
 	// punctuation tokens of each operator must be adjacent; JS forbids
 	// mixing || and ?? without parentheses.
 	ts = ts[:len(ts)-1]
 	var op rune
+	allEnvironment := true
 	for len(ts) >= 3 && (ts[len(ts)-1].kind == '|' || ts[len(ts)-1].kind == '?') {
 		right, left := ts[len(ts)-1], ts[len(ts)-2]
 		if left.kind != right.kind || left.pos+1 != right.pos || op != 0 && op != right.kind || ts[len(ts)-3].kind != lex.Ident {
 			return
 		}
 		op = right.kind
+		refEnd := len(ts) - 2
+		original := ts
 		ts = ts[:len(ts)-3]
 		for len(ts) >= 2 && ts[len(ts)-1].kind == '.' && ts[len(ts)-2].kind == lex.Ident {
 			ts = ts[:len(ts)-2]
 		}
+		ref := original[len(ts):refEnd]
+		allEnvironment = allEnvironment && len(ref) == 5 && ref[0].text == "process" && ref[2].text == "env"
 	}
 	if len(ts) < 2 || ts[len(ts)-1].kind != '=' {
 		return
@@ -261,7 +312,7 @@ func codeStatement(ts []codeToken) (name, value codeToken, ok bool) {
 		}
 	}
 	if len(ts) == 1 && ts[0].kind == lex.Ident {
-		return ts[0], value, true
+		return codeBinding{ts[0], value, op != 0 && allEnvironment}, true
 	}
 	return
 }

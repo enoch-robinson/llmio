@@ -3,14 +3,39 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
-    from .evaluate import check_regression, local_corpus
+    from .evaluate import check_regression, local_corpus, main
 else:
-    from evaluate import check_regression, local_corpus
+    from evaluate import check_regression, local_corpus, main
 
 
 class RegressionTest(unittest.TestCase):
+    def test_credential_scope_reports(self):
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run") as run:
+            path = Path(directory) / "cases.jsonl"
+            path.write_text('{"text":"demo","gold":{"CREDENTIAL":[]}}\n')
+            report = Path(directory) / "report.json"
+            run.return_value.returncode = 0
+            run.return_value.stdout = 'SCORE {"CREDENTIAL":{"TP":0,"FP":0,"FN":0,"Visible":0}}\n'
+            reports = {}
+            for scope in (None, "expanded", "focused"):
+                argv = ["evaluate.py", "--local", str(path), "--write-baseline", str(report)]
+                if scope:
+                    argv.extend(["--credential-scope", scope])
+                with patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO) as output:
+                    main()
+                expected = scope or "expanded"
+                self.assertIn(f"credential_scope={expected}, personal=true", output.getvalue())
+                self.assertEqual(run.call_args.kwargs["env"]["LLMIO_TEST_CREDENTIAL_SCOPE"], expected)
+                reports[scope] = json.loads(report.read_text())
+            self.assertEqual(reports[None], reports["expanded"])
+            self.assertEqual(set(reports[None]["input"]), {"sha256", "unlabeled", "hex_fields"})
+            self.assertEqual(reports["focused"]["input"], dict(reports[None]["input"], credential_scope="focused"))
+            with self.assertRaisesRegex(SystemExit, "Incompatible"):
+                check_regression(reports[None], reports["focused"])
+
     def test_request_keeps_structure_and_order(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "requests.jsonl"

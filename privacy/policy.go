@@ -54,10 +54,12 @@ type Permission struct {
 }
 type Policy struct {
 	AllowUnchecked       []string            `json:"allow_unchecked,omitempty"`
+	UncheckedDomains     []string            `json:"unchecked_domains,omitempty"`
 	Name                 string              `json:"name"`
 	Mode                 string              `json:"mode"`
 	Bind                 Binding             `json:"bind"`
 	Secrets              bool                `json:"secrets"`
+	CredentialScope      string              `json:"credential_scope,omitempty"`
 	UnlabeledCredentials bool                `json:"unlabeled_credentials,omitempty"`
 	HexCredentialFields  []string            `json:"hex_credential_fields,omitempty"`
 	Personal             bool                `json:"personal"`
@@ -93,7 +95,7 @@ type Config struct {
 }
 
 func Default() Config {
-	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, Personal: true, OmitNames: true, OmitAddresses: true, Retention: "metadata"}}, RetentionDays: 30}
+	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, CredentialScope: "focused", OmitNames: true, OmitAddresses: true, Retention: "metadata"}}, RetentionDays: 30}
 }
 
 type compiledRule struct {
@@ -168,6 +170,9 @@ func Compile(c Config, version uint) (*Engine, error) {
 			return nil, fmt.Errorf("policy %d: invalid name or mode", i+1)
 		}
 		names[p.Name] = true
+		if !slices.Contains([]string{"", "expanded", "focused"}, p.CredentialScope) {
+			return nil, errors.New("invalid credential scope")
+		}
 		if len(p.AllowUnchecked) > len(optionalChecks) {
 			return nil, errors.New("too many unchecked content categories")
 		}
@@ -177,6 +182,12 @@ func Compile(c Config, version uint) (*Engine, error) {
 			}
 		}
 		p.AllowUnchecked = slices.Clone(p.AllowUnchecked)
+		for _, d := range p.UncheckedDomains {
+			if !identifier.MatchString(d) {
+				return nil, errors.New("invalid unchecked domain")
+			}
+		}
+		p.UncheckedDomains = slices.Clone(p.UncheckedDomains)
 		if !slices.Contains([]string{"", "off", "optional", "required"}, p.NER) || p.Threshold < 0 || p.Threshold > 1 || !slices.Contains([]string{"", "metadata", "sanitized"}, p.Retention) {
 			return nil, errors.New("invalid detector or retention")
 		}
@@ -400,7 +411,7 @@ func (p *Plan) AppliesTo(provider, association uint) bool {
 // that can change the candidate set require an earlier content decision.
 func (p *Plan) NeedsPreflight() bool {
 	for _, rule := range p.policies {
-		if rule.RouteTo != "" {
+		if rule.RouteTo != "" || rule.Mode == "enforce" && len(rule.AllowUnchecked) > 0 && len(rule.UncheckedDomains) > 0 {
 			return true
 		}
 		for _, action := range rule.Actions {
@@ -419,6 +430,7 @@ func (p *Plan) ForRoute(provider, association uint) *Plan {
 	next.Trace, next.Route = p.Trace, p.Route
 	next.ProviderID, next.AssociationID = provider, association
 	next.constraints = slices.Clone(p.constraints)
+	next.Store = p.Store
 	for _, rule := range p.policies {
 		next.addPolicy(rule)
 	}

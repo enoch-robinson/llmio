@@ -1,4 +1,4 @@
-import { AuditOptions } from '@/components/privacy-audit'
+import { AuditOptions, OriginalCopyChoice } from '@/components/privacy-audit'
 import { PrivacyButton } from '@/components/privacy-button'
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
@@ -10,7 +10,7 @@ import {
   ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
 } from 'lucide-react'
 import {
-  Choice, DetectionSwitches, ProtectionPreset, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
+  Choice, DomainPicker, PolicyControls, PolicyResult, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
   type RefreshResult,
 } from '@/components/privacy-controls'
 import { Badge } from '@/components/ui/badge'
@@ -29,7 +29,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  actions, inspectionTime, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
+  privacyPublishOptions, removedGapLimits,
+  actions, inspectionTime, invalidDomains, registeredDomains, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
 } from '@/lib/privacy'
 
@@ -207,10 +208,8 @@ function PolicyEditor({
         </div>
         <RouteBindings policy={p} routes={routes} destinations={destinations} change={change} />
         <PrivacySection icon={RouteIcon} title={t('limits')} defaultOpen={!!p.route_to && isConditional(p)}
-          count={[p.domains?.length, p.association_ids?.length, p.route_to].filter(Boolean).length}>
+          count={[p.association_ids?.length, p.route_to].filter(Boolean).length}>
           <div className={columns}>
-            <PrivacyPicker label={t('domains')} empty={t('unrestricted')} options={domains} custom="name"
-              values={p.domains ?? []} change={domains => change({ domains })} />
             <PrivacyPicker label={t('association')} empty={t('unrestricted')}
               options={new Map(routes.map(r => [String(r.id), '#' + r.id + ' · ' + routeLabel(r, t('backup'))]))}
               values={p.association_ids?.map(String) ?? []}
@@ -220,24 +219,11 @@ function PolicyEditor({
               values={p.route_to ? [p.route_to] : []} change={([route_to]) => change({ route_to })} />
           </div>
         </PrivacySection>
-        <h3 className="flex items-center gap-2 border-t pt-4 font-semibold">
-          <ScanSearch className="size-4 text-muted-foreground" />{t('detect')}
-          <Help label={t('helpFor', { name: t('detect') })}>
-            <p>{t('personal')}: {t('personalHint')}</p>
-            <p>{t('infrastructure')}: {t('infrastructureHint')}</p>
-          </Help>
-        </h3>
-        {p.mode === 'enforce' && <ProtectionPreset policy={p} change={change} />}
-        <DetectionSwitches policy={p} change={change} logs />
-        <div className="grid min-w-0 grid-cols-1 gap-2">
-          <PrivacySection icon={ScanSearch} title={t('advancedDetection')}
-            count={[p.unlabeled_credentials, p.ocr, p.hex_credential_fields?.length].filter(Boolean).length}>
-            {(['unlabeled_credentials', 'ocr'] as const).map(k => (
-              <label key={k} className="flex items-center justify-between gap-4 text-sm">
-                {t(k)}
-                <Switch checked={!!p[k]} onCheckedChange={on => change({ [k]: on })} />
-              </label>
-            ))}
+        <PolicyControls expert policy={p} change={change} domains={domains}>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              {t('unlabeled_credentials')}
+              <Switch checked={!!p.unlabeled_credentials} onCheckedChange={on => change({ unlabeled_credentials: on })} />
+            </label>
             <label className={label}>
               {t('hexFields')}
               <Input
@@ -248,8 +234,6 @@ function PolicyEditor({
               />
               <span className={muted}>{t('hexFieldsHint')}</span>
             </label>
-          </PrivacySection>
-          {!worker && p.ocr && <p className={muted}>{t('worker')}</p>}
           <PrivacySection icon={TextSearch} title={t('rule')} count={rules.length}>
             {rules.map((r, i) => (
               <div key={i} className="flex items-center gap-2 text-sm">
@@ -288,6 +272,15 @@ function PolicyEditor({
               </Button>
             </div>
           </PrivacySection>
+        </PolicyControls>
+        <div className="grid min-w-0 grid-cols-1 gap-2">
+          <PrivacySection icon={ScanSearch} title={t('advancedDetection')} count={Number(!!p.ocr)}>
+            <label className="flex items-center justify-between gap-4 text-sm">
+              {t('ocr')}
+              <Switch checked={!!p.ocr} onCheckedChange={on => change({ ocr: on })} />
+            </label>
+          </PrivacySection>
+          {!worker && p.ocr && <p className={muted}>{t('worker')}</p>}
           <FieldExceptions entries={p.field_allow ?? []} update={(next) => change({ field_allow: next })} />
           <PrivacySection icon={SlidersHorizontal} title={t('actions')} count={Object.keys(p.actions ?? {}).length}>
             <div className="grid gap-2">
@@ -301,7 +294,7 @@ function PolicyEditor({
                       onChange={action => setAction(k, { action: action as Action['action'] })} />
                     {a.action === 'trusted_only' && (
                       <div className="col-span-2">
-                        <PrivacyPicker label={t('domains')} empty={t('chooseDomain')} options={domains} custom="name"
+                        <DomainPicker mode="trusted_only" domains={domains}
                           values={a.domains ?? []} change={domains => setAction(k, { ...a, domains })} />
                       </div>
                     )}
@@ -392,11 +385,17 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   }
   const cursor = cursors.at(-1)
   const [selected, setSelected] = useState<string[]>([])
+  const [includeOriginals, setIncludeOriginals] = useState(false)
   const copying = useRef<AbortController | null>(null)
   const [notice, setNotice] = useState<Awaited<ReturnType<typeof copyMarkedAudits>> | 'copyBusy' | 'copyFailed'>()
   const selectable = selection.feedback && !!rows?.length && input.trim() === filter
+  // The list omits original_count and original_until. Only selected, unexpired
+  // details could have originals; the copy helper revalidates each trace.
+  const possibleUntil = Math.max(0, ...(rows ?? []).filter(r => selected.includes(r.trace) && r.original_count !== 0)
+    .map(r => Math.min(Date.parse(r.details_until ?? ''), r.original_until ? Date.parse(r.original_until) : Infinity) || 0))
   useEffect(() => {
     setSelected([])
+    setIncludeOriginals(false)
     setNotice(undefined)
     return () => {
       copying.current?.abort()
@@ -407,9 +406,10 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     if (!selectable || !selected.length || copying.current) return
     const controller = new AbortController()
     copying.current = controller
+    setIncludeOriginals(false)
     setNotice('copyBusy')
     try {
-      const result = await copyMarkedAudits(selected, t('agentPrompt'), controller.signal)
+      const result = await copyMarkedAudits(selected, t('agentPrompt'), controller.signal, includeOriginals && possibleUntil > Date.now())
       if (!controller.signal.aborted) setNotice(result)
     } catch {
       if (!controller.signal.aborted) {
@@ -530,6 +530,8 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
         </Suspense> : stats && stats.checked > 0 && <>
         {selectable && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {possibleUntil > 0 && <OriginalCopyChoice until={possibleUntil} checked={includeOriginals}
+              disabled={notice === 'copyBusy'} change={setIncludeOriginals} />}
             <Button size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal py-1"
               disabled={!selected.length || notice === 'copyBusy'} onClick={copySelected}>
               {t('copyMarkedAudits', { n: selected.length })}
@@ -569,6 +571,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
                       checked={selected.includes(r.trace)}
                       disabled={notice === 'copyBusy' || (selected.length >= 10 && !selected.includes(r.trace))}
                       onCheckedChange={checked => {
+                        setIncludeOriginals(false)
                         setNotice(undefined)
                         setSelected(current => checked ? [...current, r.trace] : current.filter(trace => trace !== r.trace))
                       }} />
@@ -620,42 +623,52 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
 function Advanced({ config, apply, text, setText }: { config: Config; apply: (c: Config) => void; text?: string; setText: (value?: string) => void }) {
   const { t } = useTranslation('privacy')
   const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<'invalid' | 'invalidPolicy' | 'validationFailed'>()
   const validation = useRef<AbortController | null>(null)
   useEffect(() => () => validation.current?.abort(), [])
   async function validate() {
     setBusy(true)
     const controller = new AbortController()
     validation.current = controller
+    let parsed: unknown
     try {
-      const config = JSON.parse(text!)
+      parsed = JSON.parse(text!)
+    } catch {
+      setFailure('invalid')
+      setBusy(false)
+      return
+    }
+    try {
       const { config: validated } = await apiRequest<{ config: Config }>('/privacy/validate', {
         signal: controller.signal,
         method: 'POST',
-        body: JSON.stringify({ config }),
+        body: JSON.stringify({ config: parsed }),
       })
       if (controller.signal.aborted) return
       apply(validated)
       setText(undefined)
-    } catch {
-      if (!controller.signal.aborted) toast.error(t('invalid'))
+    } catch (error) {
+      if (!controller.signal.aborted) setFailure(error instanceof Error && /\b400\b/.test(error.message) ? 'invalidPolicy' : 'validationFailed')
     } finally {
       setBusy(false)
     }
   }
   return (
-    <PrivacySection icon={Braces} title={t('advanced')}>
+    <PrivacySection icon={Braces} title={t('advanced')} defaultOpen={text !== undefined}>
       <p className={muted}>{t('json')}</p>
       <Textarea
+        aria-label={t('advanced')}
         spellCheck={false}
         className="mb-3 min-h-72 font-mono text-xs"
         disabled={busy}
         value={text ?? JSON.stringify(config, null, 2)}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => { setFailure(undefined); setText(e.target.value) }}
       />
+      {failure && <p role="alert" className="text-sm text-destructive">{t(failure)}</p>}
       <Button disabled={!text || busy} variant="secondary" onClick={validate}>
         {t('apply')}
       </Button>
-      {text !== undefined && <Button variant="ghost" disabled={busy} onClick={() => setText()}>{t('resetJson')}</Button>}
+      {text !== undefined && <Button variant="ghost" disabled={busy} onClick={() => { setFailure(undefined); setText() }}>{t('resetJson')}</Button>}
     </PrivacySection>
   )
 }
@@ -681,6 +694,7 @@ export default function PrivacyPage() {
   const [jsonDraft, setJsonDraft] = useState<string>()
   const [confirmReload, setConfirmReload] = useState(false)
   const [confirmPublish, setConfirmPublish] = useState(false)
+  const [conflict, setConflict] = useState(false)
   const dirty = !!snapshot && !!config && JSON.stringify(snapshot.config) !== JSON.stringify(config)
   const pending = dirty || jsonDraft !== undefined
   const blocker = useBlocker(pending)
@@ -707,6 +721,7 @@ export default function PrivacyPage() {
       setSnapshot(s)
       setConfig(s.config)
       setJsonDraft(undefined)
+      setConflict(false)
       setIndex(selectPolicyIndex(s.config.policies, preferredName, window.location.search, s.version))
       setGeneration((n) => n + 1)
       setFailed(false)
@@ -726,17 +741,15 @@ export default function PrivacyPage() {
     if (!hasSnapshotRef.current) void load()
   }, [load])
   async function publish(rollback?: number) {
+    if (!snapshot || !config || busy || conflict || reloading) return
     setBusy(true)
     try {
-      await apiRequest('/privacy/policies/current', {
-        method: 'PUT',
-        headers: { 'If-Match': `"${snapshot!.version}"` },
-        body: JSON.stringify(rollback ? { rollback } : { config }),
-      })
+      await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, rollback !== undefined ? { rollback } : { config }))
       toast.success(t('saved'))
       await load(false, rollback ? publishedName : config?.policies[index]?.name)
     } catch (error) {
-      toast.error(t(error instanceof Error && error.message.includes('409') ? 'conflict' : 'error'))
+      if (error instanceof Error && /\b409\b/.test(error.message)) setConflict(true)
+      else toast.error(t(error instanceof Error && /\b400\b/.test(error.message) ? 'invalidPolicy' : 'error'))
     } finally {
       setBusy(false)
     }
@@ -762,10 +775,13 @@ export default function PrivacyPage() {
   if (JSON.stringify(config.destinations) !== JSON.stringify(snapshot.config.destinations)) changed.push(t('trusted'))
   if (!changed.length) changed.push(t('settings'))
   const p = config.policies[index]
+  const domains = registeredDomains(config, snapshot.destinations)
+  const invalid = config.policies.filter(policy => invalidDomains(policy, domains))
+  const relaxed = removedGapLimits(snapshot.config, config)
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
   const base: Policy = baseIndex === undefined ? {
-    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, ...presets.standard,
+    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, ...presets.recommended,
   } : config.policies[baseIndex]
   const updateBase = (patch: Partial<Policy>) => {
     const policies = config.policies.slice()
@@ -789,7 +805,7 @@ export default function PrivacyPage() {
           name: nextPolicyName(config!, `policy-${config!.policies.length + 1}`),
           mode: 'off',
           bind: {},
-          ...presets.standard,
+          ...presets.recommended,
         },
       ],
     })
@@ -801,7 +817,8 @@ export default function PrivacyPage() {
       <PrivacyConfirm open={confirmReload} action={t('reload')} description={t('discardDraft')}
         cancel={() => setConfirmReload(false)} confirm={() => { setConfirmReload(false); void load(true, publishedName) }} />
       <PrivacyConfirm open={confirmPublish} action={t('publish')}
-        description={t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })}
+        description={[relaxed.length ? t('uncheckedRisk', { names: relaxed.join(', ') }) : '',
+          t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })].filter(Boolean).join(' ')}
         cancel={() => setConfirmPublish(false)} confirm={() => { setConfirmPublish(false); void publish() }} />
       <PageHeader title={<>{t('title')} <Badge variant="secondary">v{snapshot.version}</Badge></>}>
         <div className="flex items-center gap-2">
@@ -815,13 +832,18 @@ export default function PrivacyPage() {
             errorLabel={t('reloadFailed')}
             onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}
           />
-          <Button disabled={busy || reloading || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
+          <Button disabled={busy || reloading || conflict || !!invalid.length || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
             <ShieldCheck />
             {t('publish')}
           </Button>
         </div>
       </PageHeader>
       <PageContent>
+        {conflict && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-status-warning p-3 text-sm">
+          <span>{t('conflict')}</span>
+          <Button variant="outline" disabled={busy || reloading} onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}>{t('reloadLatest')}</Button>
+        </div>}
+        {!!invalid.length && <p role="alert" className="mb-3 break-all text-sm text-destructive">{t('invalidDomains')} · {invalid.map(p => p.name).join(', ')}</p>}
         {pending && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2 text-sm">
           <Badge variant="outline">{t('unsaved')}</Badge>
           {jsonDraft !== undefined ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
@@ -841,7 +863,7 @@ export default function PrivacyPage() {
             className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
           >
             <section className="grid min-w-0 grid-cols-1 gap-4">
-              <p className="rounded-md bg-muted px-3 py-2 text-sm leading-relaxed">{t('parserHint')}</p>
+              {config.audit?.level === 'original' && <p className="text-xs leading-relaxed text-status-warning-ink">{t('originalHint')}</p>}
               <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
                 <TabsList className="grid h-auto w-full grid-cols-3">
                   {(['baseline', 'objects', 'expert'] as const).map(k => (
@@ -849,7 +871,7 @@ export default function PrivacyPage() {
                   ))}
                 </TabsList>
                 <TabsContent value="baseline" className="mt-2">
-                  <Card className="gap-4 py-5">
+                  <Card inert={jsonDraft !== undefined} className="gap-4 py-5">
                     <CardHeader className="px-4">
                       <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" />{t('baseline')}</CardTitle>
                       <p className={muted}>{t('baselineHint')}</p>
@@ -860,11 +882,12 @@ export default function PrivacyPage() {
                           options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
                           onChange={v => setGlobalIndex(Number(v))} />
                       )}
-                      <ModeField disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
+                      <ModeField inspector="privacy-preview" disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
                       {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
                       {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
-                      {base.mode === 'enforce' && <ProtectionPreset policy={base} change={updateBase} />}
-                      {base.mode !== 'off' && <DetectionSwitches policy={base} change={updateBase} logs />}
+                      {base.mode === 'off' && <p className={muted}>{t('offHint')}</p>}
+                      {base.mode === 'off' && <PolicyResult policy={base} />}
+                      {base.mode !== 'off' && <PolicyControls key={`${generation}-${baseIndex}`} policy={base} change={updateBase} domains={domains} />}
                       {baseIndex !== undefined && (
                         <Button variant="outline" onClick={() => { setIndex(baseIndex); setView('expert') }}>
                           <SlidersHorizontal />{t('advancedSettings')} · <span className="truncate">{base.name}</span>
@@ -882,6 +905,7 @@ export default function PrivacyPage() {
                   ))}
                 </TabsContent>
                 <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
+                  <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-4">
                   <div className="flex flex-wrap gap-2">
                     <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
                       options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
@@ -905,7 +929,7 @@ export default function PrivacyPage() {
                     key={`${generation}-${index}`}
                     routes={snapshot.routes}
                     destinations={snapshot.destinations}
-                    domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
+                    domains={domains}
                     policy={p}
                     worker={health.ocr}
                     change={(patch) =>
@@ -915,18 +939,19 @@ export default function PrivacyPage() {
                       }))
                     }
                   />
+                  </div>
                   <Advanced text={jsonDraft} setText={setJsonDraft} key={generation} config={config} apply={selectDraft} />
                 </TabsContent>
               </Tabs>
             </section>
             <aside className="grid min-w-0 grid-cols-1 gap-4">
-              <Inspector config={config} routes={snapshot.routes} />
-              <AuditOptions config={config} change={setConfig} />
-              {view === 'expert' && <Card className="gap-4 py-5">
-                <CardHeader className="px-4">
-                  <CardTitle className="flex items-center gap-2"><LockKeyhole className="size-4 text-muted-foreground" />{t('trusted')}<Help label={t('trustHelp')}>{t('trustHint')}</Help></CardTitle>
-                </CardHeader>
-                <CardContent className="grid grid-cols-1 gap-3 px-4">
+              <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} className="min-w-0 rounded-lg focus-visible:outline-ring">
+                <Inspector config={config} routes={snapshot.routes} />
+              </section>
+              <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-3">
+                <PrivacySection icon={LockKeyhole} title={t('trusted')} count={domains.size}>
+                  <p className={muted}>{t('trustHint')}</p>
+                  {!snapshot.destinations.length && <p className={muted}>{t('noTargets')}</p>}
                   {config.destinations
                     ?.filter(
                       (d) =>
@@ -980,6 +1005,9 @@ export default function PrivacyPage() {
                       </label>
                     )
                   })}
+                </PrivacySection>
+                <PrivacySection icon={ClipboardList} title={t('auditSettings')}>
+                  <AuditOptions config={config} change={setConfig} />
                   <label className={label}>
                     {t('days')}
                     <Input
@@ -990,8 +1018,8 @@ export default function PrivacyPage() {
                       onChange={(e) => setConfig({ ...config, retention_days: Number(e.target.value) })}
                     />
                   </label>
-                </CardContent>
-              </Card>}
+                </PrivacySection>
+              </div>
             </aside>
           </TabsContent>
           <TabsContent value="overview" className="min-w-0">
@@ -1017,7 +1045,7 @@ export default function PrivacyPage() {
                     </span>
                     <Button
                       variant="outline"
-                      disabled={busy || h.version === snapshot.version}
+                      disabled={busy || conflict || h.version === snapshot.version}
                       onClick={() => setRestoreVersion(h.version)}
                     >
                       {t('rollback')}

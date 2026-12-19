@@ -84,7 +84,7 @@ async function originals(row: PrivacyEvent, selection: Selection, signal: AbortS
   return samples
 }
 
-function report(row: PrivacyEvent, selection: Selection, marked: number[], samples: Map<number, Snippet>) {
+function report(row: PrivacyEvent, selection: Selection, marked: number[], samples: Map<number, Snippet>, includeOriginals: boolean) {
   const { trace, model, provider_id, association_id, version, outcome, partial, enforced } = row
   const { scope, counts, entries } = selection
   const { protocol, attempts, masked, warned, created_at } = row
@@ -127,7 +127,7 @@ function report(row: PrivacyEvent, selection: Selection, marked: number[], sampl
   const incomplete = samples.size < entries.length || [...samples.values()].some(s => s.truncated)
     || Object.values(omitted).some(n => n > 0)
   const status = !entries.length ? 'copySummaryDone' : !samples.size
-    ? row.original_count ? 'copyUnavailable' : 'copyMasked'
+    ? includeOriginals && row.original_count ? 'copyUnavailable' : 'copyMasked'
     : incomplete ? 'copyPartial' : 'copyOriginalDone'
   return {
     status,
@@ -163,19 +163,19 @@ async function writeReport<T extends string>(prepare: () => Promise<{ status: T;
   return status
 }
 
-export function copyAudit(row: PrivacyEvent, selection: Selection, marked: number[], prompt: string, signal: AbortSignal) {
+export function copyAudit(row: PrivacyEvent, selection: Selection, marked: number[], prompt: string, signal: AbortSignal, includeOriginals = false) {
   return writeReport(async () => {
     signal.throwIfAborted()
-    const samples = await originals(row, selection, signal)
+    const samples = includeOriginals ? await originals(row, selection, signal) : new Map<number, Snippet>()
     signal.throwIfAborted()
-    const { status, data } = report(row, selection, marked, samples)
+    const { status, data } = report(row, selection, marked, samples, includeOriginals)
     return { status, text: `${prompt}\n${JSON.stringify(data, null, 2)}` }
   }, signal)
 }
 
 class SelectionChanged extends Error {}
 
-export async function copyMarkedAudits(traces: string[], prompt: string, signal: AbortSignal):
+export async function copyMarkedAudits(traces: string[], prompt: string, signal: AbortSignal, includeOriginals = false):
   Promise<'copyOriginalDone' | 'copyMasked' | 'copyPartial' | 'copyMarkedEmpty'> {
   signal.throwIfAborted()
   if (!traces.length || traces.length > 10 || new Set(traces).size !== traces.length ||
@@ -201,7 +201,7 @@ export async function copyMarkedAudits(traces: string[], prompt: string, signal:
       const loaded = []
       for (const item of selected) {
         signal.throwIfAborted()
-        const samples = await originals(item.row, item.selection, signal)
+        const samples = includeOriginals ? await originals(item.row, item.selection, signal) : new Map<number, Snippet>()
         signal.throwIfAborted()
         loaded.push({ ...item, samples })
       }
@@ -210,7 +210,7 @@ export async function copyMarkedAudits(traces: string[], prompt: string, signal:
       const results = loaded.map(({ row, marked, selection, samples }) => {
         if (!detailsAvailable(row, now)) throw new SelectionChanged()
         if (!unexpired(row, now)) samples.clear()
-        return report(row, selection, marked, samples)
+        return report(row, selection, marked, samples, includeOriginals)
       })
       const reports = results.map(result => result.data)
       const status = results.every(result => result.status === 'copyOriginalDone') ? 'copyOriginalDone'

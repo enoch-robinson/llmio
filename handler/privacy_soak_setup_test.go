@@ -16,6 +16,7 @@ func soakAuditLost() uint64 { return service.AuditLost() }
 func configureSoak(t *testing.T, mode string) {
 	t.Helper()
 	cfg := privacy.Default()
+	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = mode
 	if _, err := service.PublishPrivacy(models.DB, cfg, 0, 0); err != nil {
 		t.Fatal(err)

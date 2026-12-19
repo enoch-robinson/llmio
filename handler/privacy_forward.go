@@ -19,7 +19,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func privacyError(c *gin.Context, err error) {
+func privacyError(c *gin.Context, err error, issues ...privacy.InspectionIssue) {
 	var failure *privacy.Failure
 	if !errors.As(err, &failure) {
 		failure = privacy.Unavailable
@@ -29,7 +29,39 @@ func privacyError(c *gin.Context, err error) {
 		failure = &privacy.Failure{Status: input.Status, Code: "upstream_rejected_input"}
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(failure.Status, gin.H{"error": gin.H{"type": failure.Code, "message": failure.Code, "trace_id": c.Writer.Header().Get("X-LLMIO-Trace")}})
+	detail := gin.H{"type": failure.Code, "message": failure.Code, "trace_id": c.Writer.Header().Get("X-LLMIO-Trace")}
+	switch failure {
+	case privacy.Blocked:
+		detail["hint"] = "Remove sensitive content or ask your administrator to review the trace ID."
+	case privacy.Limit:
+		detail["hint"] = "Reduce the request size or split it into smaller requests."
+	case privacy.Opaque:
+		for _, issue := range issues {
+			if issue.Decision == "reject" {
+				detail["reason"], detail["hint"] = rejectionGuidance(issue.Reason)
+				break
+			}
+		}
+	}
+	c.JSON(failure.Status, gin.H{"error": detail})
+}
+
+// Never forward issue fields or unrecognized detector codes to callers.
+func rejectionGuidance(reason string) (string, string) {
+	switch reason {
+	case "image", "image_decode":
+		return reason, "Replace the image with a text description or ask your administrator to review the trace ID."
+	case "attachment", "encrypted", "unknown_data":
+		return reason, "Remove the unsupported content or provide a non-sensitive text summary."
+	case "reference":
+		return reason, "Replace the external reference with the necessary non-sensitive text."
+	case "arguments":
+		return reason, "Send tool arguments as valid JSON."
+	case "immutable":
+		return reason, "Remove sensitive content from identifiers and other fixed fields."
+	default:
+		return "unsupported", "Ask your administrator to review the trace ID."
+	}
 }
 
 type inspection struct {
@@ -53,10 +85,12 @@ func (a *inspection) finish() {
 }
 func (a *inspection) fail(c *gin.Context, err error) {
 	var f *privacy.Failure
+	var issues []privacy.InspectionIssue
 	if a != nil && errors.As(err, &f) {
 		a.outcome = f.Code
+		issues = a.plan.Issues
 	}
-	privacyError(c, err)
+	privacyError(c, err, issues...)
 }
 func (a *inspection) inspect(ctx context.Context, b *service.Before) error {
 	start := time.Now()

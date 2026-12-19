@@ -132,6 +132,11 @@ func (s *scanner) image(text string) (string, error) {
 	}
 	blackout := func(r box) {
 		s.plan.Masked += len(s.hits)
+		if s.plan.preview != nil {
+			for _, hit := range s.hits {
+				s.plan.preview.change(s.auditPath, hit.kind, "image")
+			}
+		}
 		s.hits = nil
 		draw.Draw(dst, image.Rect(r.X-3, r.Y-3, r.X+r.W+3, r.Y+r.H+3), image.NewUniform(color.Black), image.Point{}, draw.Src)
 	}
@@ -153,7 +158,7 @@ func (s *scanner) image(text string) (string, error) {
 		for _, m := range s.hits {
 			value := r.Text[m.start:m.end]
 			literals[value] = struct{}{}
-			s.plan.rememberMixed(value)
+			s.plan.rememberMixed(value, m.focused)
 		}
 		blackout(r)
 	}

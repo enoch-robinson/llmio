@@ -18,14 +18,56 @@ type PreviewSource struct {
 	Action string `json:"action"`
 }
 
-type previewTrace map[string]map[PreviewSource]bool
+// PreviewChange groups actual outbound replacements, not detector hits.
+// Path is a sanitized protocol path, never an input JSON pointer.
+type PreviewChange struct {
+	Path   string `json:"path"`
+	Kind   string `json:"kind"`
+	Origin string `json:"origin"`
+	Count  int    `json:"count"`
+}
 
-func (t previewTrace) record(p *compiled, kind, action string) {
-	if t[kind] == nil {
-		t[kind] = make(map[PreviewSource]bool)
+type previewTrace struct {
+	decisions map[string]map[PreviewSource]bool
+	changes   []PreviewChange
+	omitted   int
+}
+
+func (t *previewTrace) change(path, kind, origin string) {
+	if path == "" {
+		path = "/"
+	}
+	for i, row := range t.changes {
+		if row.Path == path && row.Kind == kind && row.Origin == origin {
+			t.changes[i].Count++
+			return
+		}
+	}
+	if len(t.changes) == 32 {
+		t.omitted++
+		return
+	}
+	t.changes = append(t.changes, PreviewChange{path, kind, origin, 1})
+}
+
+// PreviewChanges returns up to 32 groups and the number of replacements
+// not represented in them. Ordinary forwarding does not collect a trace.
+func (p *Plan) PreviewChanges() ([]PreviewChange, int) {
+	if p.preview == nil {
+		return nil, 0
+	}
+	return slices.Clone(p.preview.changes), p.preview.omitted
+}
+
+func (t *previewTrace) record(p *compiled, kind, action string) {
+	if t.decisions == nil {
+		t.decisions = make(map[string]map[PreviewSource]bool)
+	}
+	if t.decisions[kind] == nil {
+		t.decisions[kind] = make(map[PreviewSource]bool)
 	}
 	if action != "display_only" {
-		t[kind][PreviewSource{p.Name, action}] = true
+		t.decisions[kind][PreviewSource{p.Name, action}] = true
 	}
 }
 
@@ -33,7 +75,10 @@ func (t previewTrace) record(p *compiled, kind, action string) {
 // exception can coexist with masked occurrences of the same category.
 func (p *Plan) PreviewDecisions() []PreviewDecision {
 	var rows []PreviewDecision
-	for kind, sources := range p.preview {
+	if p.preview == nil {
+		return nil
+	}
+	for kind, sources := range p.preview.decisions {
 		row := PreviewDecision{Kind: kind, Action: "display_only"}
 		exempt := false
 		for _, action := range []string{"exempt", "observe", "warn", "trusted_only", "mask", "block"} {
