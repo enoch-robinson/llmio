@@ -55,7 +55,7 @@ export function MultiSelectFilter({
           aria-label={ariaLabel ?? label}
           className={cn(
             "h-8 gap-1 px-2 text-xs font-normal",
-            active && "border-primary text-foreground"
+            active && "text-foreground"
           )}
         >
           {label}

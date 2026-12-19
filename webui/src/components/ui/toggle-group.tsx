@@ -65,7 +65,7 @@ function ToggleGroupItem({
         // 而且它同时被 aria-pressed 表达，不依赖颜色单独承载。
         "data-[state=on]:bg-primary data-[state=on]:text-primary-foreground data-[state=on]:hover:bg-primary",
         size === "sm" ? "h-7 px-2 text-xs" : "h-8 px-2.5 text-sm",
-        variant === "outline" && "rounded-sm data-[state=on]:shadow-xs",
+        variant === "outline" && "rounded-sm",
         "[&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4",
         className
       )}

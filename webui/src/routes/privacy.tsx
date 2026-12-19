@@ -519,7 +519,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
           />}
         </div>
 
-          <Button variant={selection.feedback ? 'secondary' : 'outline'} className="w-fit"
+          <Button variant={selection.feedback ? 'secondary' : 'outline'} className="w-fit border dark:border-input"
             aria-pressed={!!selection.feedback} onClick={() => select({ ...selection, feedback: !selection.feedback, until: undefined })}>
             {t('feedbackOnly')}
           </Button>

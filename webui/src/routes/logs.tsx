@@ -842,8 +842,9 @@ export default function LogsPage() {
                 <Button
                   key={type}
                   variant={cleanType === type ? "default" : "outline"}
+                  aria-pressed={cleanType === type}
                   size="sm"
-                  className="flex-1"
+                  className="flex-1 border dark:border-input"
                   onClick={() => {
                     setCleanType(type)
                     setCleanValue(type === "count" ? "1000" : "30")

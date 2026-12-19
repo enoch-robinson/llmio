@@ -779,10 +779,11 @@ export default function Quickstart() {
                         <button
                           key={option.value}
                           type="button"
+                          aria-pressed={language === option.value}
                           onClick={() => setLanguage(option.value)}
                           className={`rounded-full px-2.5 py-1 text-xs font-semibold transition ${
                             language === option.value
-                              ? "bg-primary text-primary-foreground shadow-sm"
+                              ? "bg-primary text-primary-foreground"
                               : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                           }`}
                         >

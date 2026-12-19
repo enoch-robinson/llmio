@@ -197,6 +197,23 @@ describe("禁止的设计模式", () => {
     }
     expect(offenders).toEqual([])
   })
+
+  it("选中或激活态不靠高亮边框、轮廓或阴影强调", () => {
+    const selected = /(?:^|:)(?:data-\[state=(?:active|checked|on|selected)\]|aria-(?:pressed|selected|checked)|checked):/
+    const offenders: string[] = []
+    for (const file of collectSourceFiles(root + "src")) {
+      const text = stripComments(readFileSync(file, "utf-8"))
+      for (const cls of text.split(/[\s"'`;]+/)) {
+        if (!selected.test(cls) || /(?:^|:)(?:focus-visible|aria-invalid):/.test(cls)) continue
+        // 只检查显式选中变体的工具类，允许清除边框和阴影。
+        const utility = cls.slice(cls.lastIndexOf(":") + 1).replace(/^!|!$/g, "")
+        if (/^(?:border|ring|outline|shadow)(?:-|$)/.test(utility) && !/-(?:0|none|transparent)$/.test(utility)) {
+          offenders.push(`${file}: ${cls}`)
+        }
+      }
+    }
+    expect(offenders).toEqual([])
+  })
 })
 
 describe("字体自托管", () => {
