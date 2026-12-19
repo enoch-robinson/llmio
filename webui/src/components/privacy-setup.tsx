@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
 import { batchDraft, presets, privacyPublishOptions, type Scope, type Snapshot } from '@/lib/privacy'
-import { Choice } from './privacy-controls'
+import { Choice, Help } from './privacy-controls'
 import { PrivacyPicker } from './privacy-picker'
 import { Button } from './ui/button'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from './ui/sheet'
@@ -88,21 +88,28 @@ function BatchEditor({ kind, options, close }: {
       <span className="-mb-2 font-medium">{t('preset')}</span>
       <Choice label={t('preset')} value={preset} options={(Object.keys(presets) as (keyof typeof presets)[]).map(k => [k, t(k)])}
         onChange={v => { setPreset(v as keyof typeof presets); setSnapshot(undefined); setConflict(false) }} />
-      <p className="text-xs text-muted-foreground">{t(plan.credential_scope === 'focused' ? 'focusedHint' : 'expandedHint')}</p>
-      <p className="text-muted-foreground">
-        {[t('secrets'), plan.personal && t('personal'),
-          plan.personal && !plan.omit_names && t('names'), plan.personal && !plan.omit_addresses && t('addresses'),
-          plan.infrastructure && t('infrastructure'),
-          plan.no_restore && t('restoreDenied'), t('metadataOnly')].filter(Boolean).join(' · ')}
-      </p>
-      <p className="text-xs text-muted-foreground">{t('stackHint')}</p>
-      {snapshot?.config.audit?.level === 'original' && <p className="text-xs text-status-warning-ink">{t('originalHint')}</p>}
+      <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        {t(plan.credential_scope === 'focused' ? 'focusedHint' : 'expandedHint')}
+        <Help label={t('helpFor', { name: t('credentialScope') })}>
+          {t(plan.credential_scope === 'focused' ? 'focusedDetail' : 'expandedDetail')}
+        </Help>
+      </div>
+      <p className="text-muted-foreground">{t(plan.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
+      {plan.personal && (!plan.omit_names || !plan.omit_addresses) &&
+        <p className="text-xs text-muted-foreground">
+          {[!plan.omit_names && t('names'), !plan.omit_addresses && t('addresses')].filter(Boolean).join(' · ')}
+        </p>}
       {conflict && <p role="alert">{t('conflict')}</p>}
       {snapshot && !conflict && (draft ? (
-        <div className="grid gap-2 rounded-md border p-3">
+        <div className="grid min-w-0 gap-2 rounded-md border p-3 [overflow-wrap:anywhere]">
           <strong>{t('batchSummary', { n: values.length })} · v{snapshot.version}</strong>
-          <span className="max-h-40 overflow-y-auto break-all">{values.map(v => options.get(v) ?? v).join(', ')}</span>
-          <span>{draft.policies.at(-1)?.name} · {t(preset)}</span>
+          <span className="max-h-40 overflow-y-auto break-all">{t(label[kind])} · {values.map(v => options.get(v) ?? v).join(', ')}</span>
+          <span>{draft.policies.at(-1)?.name} · {t('enforce')} · {t(preset)}</span>
+          <span>{t('unchecked')} · {t('rejectAll')}</span>
+          <span>{t('keep')} · {t('metadataOnly')}</span>
+          {snapshot.config.audit?.level === 'original'
+            ? <p className="text-xs text-status-warning-ink">{t('originalAuditActive')}</p>
+            : <p className="text-xs text-muted-foreground">{t('metadataHint')}</p>}
         </div>
       ) : <p role="alert">{t('policyLimit')}</p>)}
       {snapshot && !conflict

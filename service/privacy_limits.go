@@ -4,9 +4,17 @@ import "gorm.io/gorm"
 
 // Keep the rollback comparison independent of private policy and endpoint fields.
 type revisionLimits struct {
-	Version      uint               `json:"version"`
-	Policies     []policyLimits     `json:"policies"`
-	Destinations []destinationLimit `json:"destinations"`
+	Version       uint               `json:"version"`
+	RetentionDays int                `json:"retention_days"`
+	Audit         auditLimits        `json:"audit"`
+	Policies      []policyLimits     `json:"policies"`
+	Destinations  []destinationLimit `json:"destinations"`
+}
+
+type auditLimits struct {
+	Level         string `json:"level"`
+	Days          int    `json:"days"`
+	OriginalHours int    `json:"original_hours"`
 }
 
 type policyLimits struct {
@@ -50,7 +58,13 @@ func PrivacyRevisionLimits(db *gorm.DB, version uint) (revisionLimits, error) {
 		return revisionLimits{}, err
 	}
 	result := revisionLimits{
-		Version:      v,
+		Version:       v,
+		RetentionDays: cfg.RetentionDays,
+		Audit: auditLimits{
+			Level:         cfg.Audit.Level,
+			Days:          cfg.Audit.Days,
+			OriginalHours: cfg.Audit.OriginalHours,
+		},
 		Policies:     make([]policyLimits, 0, len(cfg.Policies)),
 		Destinations: make([]destinationLimit, 0, len(cfg.Destinations)),
 	}

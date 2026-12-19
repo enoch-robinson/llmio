@@ -238,9 +238,11 @@ export function presetOf(policy: Policy) {
     policy.retention !== 'sanitized')?.[0] ?? 'customPreset'
 }
 
+export const validDomain = (domain: string) => /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(domain)
+
 export function registeredDomains(config: Config, endpoints: Endpoint[]) {
   return new Map((config.destinations ?? []).filter(d =>
-    /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(d.domain) && endpoints.some(e =>
+    validDomain(d.domain) && endpoints.some(e =>
       e.provider_id === d.provider_id && e.protocol === d.protocol &&
       e.proxy_hash === d.proxy_hash && e.base_url === d.base_url))
     .map(d => [d.domain, d.domain]))
@@ -266,7 +268,28 @@ export function privacyPublishOptions(snapshot: Snapshot, payload: { config: Con
 type LimitPolicy = Pick<Policy, 'name' | 'mode' | 'bind' | 'domains' | 'unchecked_domains' |
   'allow_unchecked' | 'association_ids' | 'actions'> & Partial<Pick<Policy, 'secrets' | 'personal' | 'infrastructure'>>
 type Limits = { policies: LimitPolicy[]; destinations: Pick<Endpoint, 'provider_id' | 'domain'>[] | null }
-export type VersionLimits = Limits & { version: number }
+export type VersionLimits = Limits & {
+  version: number
+  retention_days?: number
+  audit?: { level?: AuditSettings['level'] | ''; days?: number; original_hours?: number }
+}
+
+// The current config omits zero values. New revision summaries include them
+// explicitly so an incomplete response cannot be mistaken for counts-only.
+export function auditRetention(config: Config | VersionLimits) {
+  const { audit, retention_days: retention } = config
+  if (!retention || !Number.isInteger(retention) || retention < 1 || retention > 365) return
+  if ('version' in config && (typeof audit?.level !== 'string' ||
+    !Number.isInteger(audit.days) || !Number.isInteger(audit.original_hours))) return
+  const level = audit?.level || 'counts'
+  const detailDays = audit?.days ?? 0
+  const originalHours = audit?.original_hours ?? 0
+  if (!['counts', 'details', 'context', 'original'].includes(level) ||
+    detailDays < 0 || detailDays > 365 || originalHours < 0 || originalHours > 168) return
+  const days = level === 'counts' ? 0 : Math.min(retention, detailDays || 7)
+  const hours = level === 'original' ? Math.min(days * 24, originalHours || 24) : 0
+  return { level, retention, days, hours }
+}
 
 const bindingKeys = ['models', 'auth_key_ids', 'provider_ids', 'association_ids'] as const
 

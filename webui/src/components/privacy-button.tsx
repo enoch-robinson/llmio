@@ -5,7 +5,7 @@ import { ActionButton } from './row-actions'
 import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
-import { Choice, InspectionIssues, PolicyControls, PolicyResult, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
+import { Choice, InspectionIssues, PolicyControls, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
 import { inspectionTime, invalidDomains, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
@@ -21,18 +21,20 @@ type SummaryProps = {
   refresh: () => void
 }
 
-function CoverageDetails({ coverage: c }: { coverage: Coverage }) {
+function CoverageDetails({ coverage: c, forKey }: { coverage: Coverage; forKey: boolean }) {
   const { t } = useTranslation('privacy')
+  const uncovered = c.total - c.enforce - c.observe
   return (
     <>
       <span>{t('routeCoverage', { ...c })}</span>
+      {uncovered > 0 && <span>{t(forKey ? 'noKeyCoverage' : 'noBaselineCoverage', { n: uncovered })}</span>}
       {c.conditional > 0 && <span>{t('keyDependent', { n: c.conditional })}</span>}
       {(c.direct || c.shared) && <span>{[c.direct && t('dedicated'), c.shared && t('relatedTitle')].filter(Boolean).join(' · ')}</span>}
     </>
   )
 }
 
-function CoverageTrigger({ summary, label }: { summary: SummaryProps; label: string }) {
+function CoverageTrigger({ summary, label, forKey }: { summary: SummaryProps; label: string; forKey: boolean }) {
   const { t } = useTranslation('privacy')
   const { coverage: c, failed, version } = summary
   const state = failed ? 'unknownCoverage' : c === undefined ? 'loadingPrivacy'
@@ -61,7 +63,7 @@ function CoverageTrigger({ summary, label }: { summary: SummaryProps; label: str
       <TooltipContent className="grid gap-1">
         <strong>{caption}{version !== undefined && ` · v${version}`}</strong>
         {!!c?.total && <>
-          <CoverageDetails coverage={c} />
+          <CoverageDetails coverage={c} forKey={forKey} />
           <span>{t('configurationOnly')}</span>
         </>}
       </TooltipContent>
@@ -87,7 +89,7 @@ export function PrivacyButton({ target, summary, text = false }: { target: Targe
     }}>
       <PrivacyConfirm open={discard} action={t('leaveDraft')} description={t('discardDraft')}
         cancel={() => setDiscard(false)} confirm={() => { setDirty(false); setDiscard(false); setOpen(false) }} />
-      {summary ? <CoverageTrigger summary={summary} label={`${title} · ${label}`} /> : (
+      {summary ? <CoverageTrigger summary={summary} forKey={target.kind === 'auth_key_ids'} label={`${title} · ${label}`} /> : (
         <SheetTrigger asChild>
           {text ? (
             <Button type="button" variant="ghost" size="sm" aria-label={`${title} · ${label}`}>
@@ -140,13 +142,18 @@ function usePrivacy<T>(endpoint: string) {
 }
 
 function Settings({ scope, summary, close, onDirty }: { scope: Scope; summary?: SummaryProps; close: () => void; onDirty: (dirty: boolean) => void }) {
+  const { t } = useTranslation('privacy')
   const { data, fallback, retry } = usePrivacy<Snapshot>('policies')
   if (!data) return fallback
   return (
     <>
-      {summary?.version === data.version && !!summary?.coverage?.total && (
+      {summary?.coverage && summary.version === data.version && (
         <div className="mb-4 grid gap-1 rounded-md bg-muted p-3 text-xs">
-          <CoverageDetails coverage={summary.coverage} />
+          <strong>{t('publishedCoverage')} · v{data.version}</strong>
+          {summary.coverage.total
+            ? <CoverageDetails coverage={summary.coverage} forKey={scope.kind === 'auth_key_ids'} />
+            : <span>{t('noRoutes')}</span>}
+          <span className="text-muted-foreground">{t('configurationOnly')}</span>
         </div>
       )}
       <Editor onDirty={onDirty} snapshot={data} scope={scope} close={close} reload={retry} />
@@ -164,6 +171,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   const [pending, setPending] = useState<number>()
   const [index, setIndex] = useState(0)
   const original = direct[index] ?? draft
+  const others = [...direct.filter(p => p !== original && p.mode !== 'off'), ...related]
   const [patch, setPatch] = useState<Partial<Policy>>({})
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
@@ -180,7 +188,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
   }, [dirty, onDirty])
-  const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
+  const advanced = invalid || policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
     policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
     policy.unlabeled_credentials || policy.hex_credential_fields?.length || policy.retention === 'sanitized'
@@ -236,17 +244,17 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
             {t('advancedSettings')}<ArrowUpRight className="size-3.5" />
           </a>
         )}
-        {snapshot.config.audit?.level === 'original' && <p className="text-xs text-status-warning-ink">{t('originalHint')}</p>}
         <ModeField inherit inspector={inspector} mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
         {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'inheritHint' : 'scopedObserveHint')}</p>}
-        {policy.mode === 'off' && <PolicyResult policy={policy} />}
-        {policy.mode !== 'off' && <PolicyControls key={index} policy={policy} domains={domains} change={changes => setPatch({ ...patch, ...changes })} />}
+        <PolicyControls key={index} policy={policy} domains={domains} audit={snapshot.config.audit}
+          change={changes => setPatch({ ...patch, ...changes })} />
         {invalid && <p role="alert" className="text-xs text-destructive">{t('invalidDomains')}</p>}
       </fieldset>
-      {related.length > 0 && (
-        <PrivacySection icon={Layers} title={t('relatedTitle')} count={related.length}>
+      {others.length > 0 && (
+        <PrivacySection icon={Layers} title={t('activeOtherPolicies')} count={others.length}>
           <Badge variant="secondary">{t('readOnly')}</Badge>
-          {related.map(p => (
+          <p className="text-xs text-muted-foreground">{t('sourceHint')}</p>
+          {others.map(p => (
             <div key={p.name} className="flex items-center justify-between gap-3 text-sm">
               <span className="min-w-0 break-all">{p.name}</span>
               <span className="shrink-0 text-xs"><ModeLabel mode={p.mode} /></span>
@@ -292,7 +300,7 @@ function Audit({ trace }: { trace: string }) {
   const onlyObservedImages = !!row.issues?.length && !issues.length
   const ruleTime = (ns: number) => ns < 1000 ? '<1 µs' : inspectionTime(Math.round(ns / 1000))
   const fields = [
-    [t('result'), `${row.outcome} · v${row.version}`],
+    [t('result'), `${t(`outcomes.${row.outcome}`, { defaultValue: row.outcome })} · v${row.version}`],
     [t('mode'), row.enforced ? t('enforce') : t('notEnforced')],
     [t('model'), row.model], [t('finalProvider'), row.provider_id], [t('finalLink'), row.association_id],
     [t('attempts'), row.attempts], [t('hits'), <AuditHits row={row} />], [t('masked'), row.masked],

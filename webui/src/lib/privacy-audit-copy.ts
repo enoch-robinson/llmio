@@ -176,7 +176,7 @@ export function copyAudit(row: PrivacyEvent, selection: Selection, marked: numbe
 class SelectionChanged extends Error {}
 
 export async function copyMarkedAudits(traces: string[], prompt: string, signal: AbortSignal, includeOriginals = false):
-  Promise<'copyOriginalDone' | 'copyMasked' | 'copyPartial' | 'copyMarkedEmpty'> {
+  Promise<'copyOriginalDone' | 'copyMasked' | 'copyUnavailable' | 'copyPartial' | 'copyMarkedEmpty'> {
   signal.throwIfAborted()
   if (!traces.length || traces.length > 10 || new Set(traces).size !== traces.length ||
     traces.some(trace => !trace.trim())) return 'copyMarkedEmpty'
@@ -214,7 +214,8 @@ export async function copyMarkedAudits(traces: string[], prompt: string, signal:
       })
       const reports = results.map(result => result.data)
       const status = results.every(result => result.status === 'copyOriginalDone') ? 'copyOriginalDone'
-        : reports.some(data => data.includes_originals) ? 'copyPartial' : 'copyMasked'
+        : reports.some(data => data.includes_originals) ? 'copyPartial'
+        : includeOriginals ? 'copyUnavailable' : 'copyMasked'
       return { status, text: `${prompt}\n${JSON.stringify({ reports }, null, 2)}` } as const
     }, signal)
   } catch (error) {

@@ -21,6 +21,8 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	}
 	dest[0].Domain = "internal"
 	cfg.Destinations = dest
+	cfg.RetentionDays = 17
+	cfg.Audit = privacy.AuditSettings{Level: "original", Days: 3, OriginalHours: 12, Limit: 5, Context: 10, Separate: true}
 	p := &cfg.Policies[0]
 	p.Bind = privacy.Binding{Providers: []uint{1}, Associations: []uint{1}, Keys: []uint{42}, Models: []string{"m-test"}}
 	p.Domains = []string{"internal", "partner"}
@@ -86,7 +88,8 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 			t.Fatalf("version %s: response does not match exact limits allowlist", version)
 		}
 	}
-	check("1", `{"code":200,"message":"success","data":{"version":1,"policies":[{
+	check("1", `{"code":200,"message":"success","data":{"version":1,
+		"retention_days":17,"audit":{"level":"original","days":3,"original_hours":12},"policies":[{
 		"name":"default","mode":"enforce","secrets":true,"personal":true,
 		"bind":{"provider_ids":[1],"association_ids":[1],"auth_key_ids":[42],"models":["m-test"]},
 		"domains":["internal","partner"],"association_ids":[1,2],
@@ -94,6 +97,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 		"actions":{"EMAIL":{"action":"trusted_only","domains":["partner"]}}
 	}],"destinations":[{"provider_id":1,"domain":"internal"}]}}`)
 	const second = `{"code":200,"message":"success","data":{"version":2,
+		"retention_days":30,"audit":{"level":"","days":0,"original_hours":0},
 		"policies":[{"name":"default","mode":"enforce","bind":{},"infrastructure":true,
 			"actions":{"EMAIL":{"action":"trusted_only","domains":["partner"]}}},
 			{"name":"credentials","mode":"off","bind":{},"secrets":true}],"destinations":[]}}`

@@ -10,7 +10,7 @@ import {
   ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
 } from 'lucide-react'
 import {
-  Choice, DomainPicker, PolicyControls, PolicyResult, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
+  Choice, DomainPicker, PolicyControls, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
   type RefreshResult,
 } from '@/components/privacy-controls'
 import { Badge } from '@/components/ui/badge'
@@ -29,7 +29,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  detectsKind, parsedKinds, privacyPublishOptions, removedGapLimits,
+  auditRetention, detectsKind, parsedKinds, privacyPublishOptions, removedGapLimits, validDomain,
   actions, inspectionTime, invalidDomains, registeredDomains, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot, type VersionLimits,
 } from '@/lib/privacy'
@@ -49,7 +49,7 @@ const columns = 'grid gap-4 sm:grid-cols-2'
 function selectPolicyIndex(policies: Policy[], currentName: string | undefined, search: string, version: number) {
   const params = new URLSearchParams(search)
   const named = currentName === undefined ? -1 : policies.findIndex(policy => policy.name === currentName)
-  if (named >= 0) return named
+  if (currentName !== undefined) return named
   if (!params.has('index') && !params.has('version')) return 0
   const raw = params.get('index') ?? ''
   if (params.getAll('index').length !== 1 || params.getAll('version').length !== 1 ||
@@ -59,9 +59,11 @@ function selectPolicyIndex(policies: Policy[], currentName: string | undefined, 
 
 function FieldExceptions({
   entries,
+  kindLabel,
   update,
 }: {
   entries: FieldException[]
+  kindLabel: (kind: string) => string
   update: (next: FieldException[]) => void
 }) {
   const { t } = useTranslation('privacy')
@@ -74,12 +76,12 @@ function FieldExceptions({
       {entries.map((item) => (
         <div className="flex items-center gap-2 text-sm" key={item.id}>
           <code className="min-w-0 flex-1 break-all">
-            {item.kind} · {item.path}
+            {kindLabel(item.kind)} · {item.path}
           </code>
           <Button
             variant="ghost"
             size="sm"
-            aria-label={`${t('remove')} ${item.kind} ${item.path}`}
+            aria-label={`${t('remove')} ${kindLabel(item.kind)} ${item.path}`}
             onClick={() => update(entries.filter((x) => x.id !== item.id))}
           >
             {t('remove')}
@@ -152,7 +154,7 @@ function RouteBindings({ policy, routes, destinations, change }: {
     bind.association_ids?.includes(r.id) && !bind.provider_ids?.includes(r.provider_id))
   return (
     <fieldset className="grid min-w-0 gap-2">
-      <legend className="sr-only">{t('routeBinding')}</legend>
+      <legend className="mb-2 text-sm font-medium">{t('routeBinding')}</legend>
       <div className={columns}>
         {field('provider_ids', t('bindProvider'), providers)}
         {field('association_ids', t('bindLink'), links)}
@@ -165,7 +167,23 @@ function RouteBindings({ policy, routes, destinations, change }: {
   )
 }
 
+function focusSection(id: 'privacy-trusted' | 'privacy-audit') {
+  const trigger = document.getElementById(id)
+  if (!trigger) return
+  if (trigger.dataset.state === 'closed') trigger.click()
+  trigger.focus()
+  requestAnimationFrame(() => {
+    if (document.activeElement === trigger && trigger.dataset.state === 'open') {
+      trigger.scrollIntoView?.({ block: 'center' })
+    }
+  })
+}
+
+const onRegister = () => focusSection('privacy-trusted')
+const onAudit = () => focusSection('privacy-audit')
+
 function PolicyEditor({
+  audit,
   routes,
   domains,
   destinations,
@@ -173,6 +191,7 @@ function PolicyEditor({
   change,
   worker,
 }: {
+  audit: Config['audit']
   policy: Policy
   change: (v: Partial<Policy>) => void
   worker: boolean
@@ -186,6 +205,10 @@ function PolicyEditor({
   const [kind, setKind] = useState('TERM')
   const [method, setMethod] = useState<'word' | 'pattern'>('word')
   const setAction = (k: string, a: Action) => change({ actions: { ...p.actions, [k]: a } })
+  function kindLabel(code: string) {
+    const name = t(`category.${code}`, { defaultValue: code })
+    return name === code ? code : `${name} (${code})`
+  }
   return (
     <Card className="gap-4 py-5">
       <CardHeader className="px-4">
@@ -220,7 +243,7 @@ function PolicyEditor({
               values={p.route_to ? [p.route_to] : []} change={([route_to]) => change({ route_to })} />
           </div>
         </PrivacySection>
-        <PolicyControls expert policy={p} change={change} domains={domains}>
+        <PolicyControls expert policy={p} change={change} domains={domains} audit={audit} onRegister={onRegister} onAudit={onAudit}>
             <label className="flex items-center justify-between gap-4 text-sm">
               {t('unlabeled_credentials')}
               <Switch checked={!!p.unlabeled_credentials} onCheckedChange={on => change({ unlabeled_credentials: on })} />
@@ -282,22 +305,23 @@ function PolicyEditor({
             </label>
           </PrivacySection>
           {!worker && p.ocr && <p className={muted}>{t('worker')}</p>}
-          <FieldExceptions entries={p.field_allow ?? []} update={(next) => change({ field_allow: next })} />
+          <FieldExceptions entries={p.field_allow ?? []} kindLabel={kindLabel} update={(next) => change({ field_allow: next })} />
           <PrivacySection icon={SlidersHorizontal} title={t('actions')} count={Object.keys(p.actions ?? {}).length}>
             <div className="grid gap-2">
               <p className={muted}>{t('actionsHint')}</p>
               {[...new Set([...parsedKinds.keys(), ...Object.keys(p.actions ?? {})])].map((k) => {
                 const a = p.actions?.[k] ?? { action: 'mask' }
+                const title = kindLabel(k)
                 return (
                   <div key={k} className="grid grid-cols-2 items-center gap-2">
-                    <span className="break-all text-xs"><code>{k}</code>
+                    <span className="break-all text-xs"><code>{title}</code>
                       {!detectsKind(p, k) && <span className="ml-2 text-status-warning-ink">{t('inactiveAction')}</span>}
                     </span>
-                    <Choice label={k} value={a.action} options={actions.map(action => [action, t(action)])}
+                    <Choice label={title} value={a.action} options={actions.map(action => [action, t(action)])}
                       onChange={action => setAction(k, { action: action as Action['action'] })} />
                     {a.action === 'trusted_only' && (
                       <div className="col-span-2">
-                        <DomainPicker mode="trusted_only" domains={domains}
+                        <DomainPicker mode="trusted_only" domains={domains} onRegister={onRegister}
                           values={a.domains ?? []} change={domains => setAction(k, { ...a, domains })} />
                       </div>
                     )}
@@ -313,6 +337,8 @@ function PolicyEditor({
 }
 
 type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; feedback?: boolean; until?: string }
+const outcomeCodes = ['ok', 'failed', 'privacy_blocked', 'privacy_invalid', 'privacy_uninspectable',
+  'privacy_limit', 'privacy_unavailable', 'privacy_restore_failed', 'stream_failed'] as const
 function Activity({ lost, overview, routes, version, selection, select, openAudit, reloading }: {
   reloading?: boolean
   lost: number; overview?: boolean; routes: Route[]; version?: number; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
@@ -327,6 +353,10 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   const [input, setInput] = useState(filter)
   const [cursors, setCursors] = useState<string[]>([])
   const [rows, setRows] = useState<Event[]>()
+  const outcomes = new Map<string, string>(outcomeCodes.map(code => [code, t(`outcomes.${code}`)] as const))
+  for (const code of [field === 'outcome' ? filter : '', ...(rows ?? []).map(row => row.outcome)]) {
+    if (code && !outcomes.has(code)) outcomes.set(code, code)
+  }
   const [result, setResult] = useState<{ query: string; data: AuditStats }>()
   const [failed, setFailed] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -352,10 +382,10 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     openAudit({ days, field, filter, slow, until: stats?.until })
   }
   useEffect(() => {
-    if (input.trim() === filter) return
+    if (field === 'outcome' || input.trim() === filter) return
     const timer = setTimeout(() => select({ ...selection, filter: input.trim() }), 300)
     return () => clearTimeout(timer)
-  }, [input, filter, select, selection])
+  }, [field, input, filter, select, selection])
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
@@ -474,13 +504,19 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
         <div className={columns}>
           <Choice label={t('filter')} value={field} options={filters}
             onChange={v => { setInput(''); select({ ...selection, field: v, filter: '' }) }} />
-          <Input
+          {field === 'outcome' ? <Choice label={t('result')} value={filter ? `code:${filter}` : 'all'}
+            options={[['all', t('allOutcomes')], ...Array.from(outcomes, ([code, name]): [string, string] => [`code:${code}`, name])]}
+            onChange={value => {
+              const code = value === 'all' ? '' : value.slice('code:'.length)
+              setInput(code)
+              select({ ...selection, filter: code })
+            }} /> : <Input
             className="max-w-sm"
             value={input}
             aria-label={t('filter')}
             placeholder={filters.find(([id]) => id === field)?.[1]}
             onChange={(e) => setInput(e.target.value)}
-          />
+          />}
         </div>
 
           <Button variant={selection.feedback ? 'secondary' : 'outline'} className="w-fit"
@@ -604,7 +640,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
                 <TableCell>{r.missing}</TableCell>
                 <TableCell>{inspectionTime(r.inspect_us)}</TableCell>
                 <TableCell>
-                  {r.outcome} {auditReason(r)} {r.partial && t('partial')} · v{r.version}
+                  {outcomes.get(r.outcome) ?? r.outcome} {auditReason(r)} {r.partial && t('partial')} · v{r.version}
                 </TableCell>
               </TableRow>
             ))}
@@ -676,6 +712,42 @@ function Advanced({ config, apply, text, setText }: { config: Config; apply: (c:
   )
 }
 
+function RollbackImpact({ published, target, pending }: { published: Snapshot; target: VersionLimits; pending: boolean }) {
+  const { t } = useTranslation('privacy')
+  const before = auditRetention(published.config)
+  const after = auditRetention(target)
+  const levels = { counts: t('auditCounts'), details: t('auditDetails'), context: t('auditContext'), original: t('auditOriginal') }
+  const days = (n: number) => n ? t('durationDays', { n }) : '—'
+  const hours = (n: number) => n ? t('durationHours', { n }) : '—'
+  const relaxed = removedGapLimits(published.config, target)
+  const unrestricted = target.policies.filter(p => p.mode === 'enforce' && p.allow_unchecked?.length &&
+    !p.domains?.length && !p.unchecked_domains?.length).map(p => p.name)
+  return (
+    <span className="grid gap-3 text-start">
+      <span>{t('confirm')}</span>
+      <span className="grid gap-1 rounded-md bg-muted p-3">
+        <strong className="text-foreground">v{published.version} → v{target.version}</strong>
+        <span>{t('settings')} · {published.config.policies.length} → {target.policies.length}</span>
+        <span>{t('trusted')} · {published.config.destinations?.length ?? 0} → {target.destinations?.length ?? 0}</span>
+        <strong className="mt-1 text-foreground">{t('rollbackAudit')}</strong>
+        {before && after ? <>
+          <span>{t('auditLevel')} · {levels[before.level]} → {levels[after.level]}</span>
+          <span>{t('days')} · {days(before.retention)} → {days(after.retention)}</span>
+          {!!(before.days || after.days) && <span>{t('detailDays')} · {days(before.days)} → {days(after.days)}</span>}
+          {!!(before.hours || after.hours) && <span>{t('originalHoursLabel')} · {hours(before.hours)} → {hours(after.hours)}</span>}
+        </> : <span className="text-status-warning-ink">{t('rollbackUnknown')}</span>}
+      </span>
+      {after?.level === 'original' && <span className="text-status-warning-ink">
+        {before?.level !== 'original' && <strong className="block">{t('rollbackOriginal')}</strong>}
+        {t('originalHint')}
+      </span>}
+      {!!relaxed.length && <span className="text-status-warning-ink">{t('uncheckedRisk', { names: relaxed.join(', ') })}</span>}
+      {!!unrestricted.length && <span className="text-status-warning-ink">{t('rollbackUnchecked', { names: unrestricted.join(', ') })}</span>}
+      {pending && <strong className="text-destructive">{t('discardPending')}</strong>}
+    </span>
+  )
+}
+
 export default function PrivacyPage() {
   const [tab, setTab] = useState('settings')
   const [selection, setSelection] = useState<AuditSelection>({ days: '7', field: 'trace', filter: '', slow: false })
@@ -687,6 +759,8 @@ export default function PrivacyPage() {
   const [health, setHealth] = useState<Health>()
   const [config, setConfig] = useState<Config>()
   const [index, setIndex] = useState(0)
+  // Track the published identity through draft renames and deletions, never in the payload.
+  const [originalNames, setOriginalNames] = useState<string[]>([])
   const [globalIndex, setGlobalIndex] = useState(0)
   const [view, setView] = useState<'baseline' | 'objects' | 'expert'>(() => {
     const params = new URLSearchParams(window.location.search)
@@ -711,7 +785,7 @@ export default function PrivacyPage() {
     }
   }, [pending]))
   const hasSnapshotRef = useRef(false)
-  const publishedName = snapshot?.config.policies[index]?.name
+  const publishedName = originalNames[index] ?? ''
   const load = useCallback(async (manual = false, preferredName?: string) => {
     if (manual) {
       setReloading(true)
@@ -726,6 +800,7 @@ export default function PrivacyPage() {
       setHealth(h)
       setSnapshot(s)
       setConfig(s.config)
+      setOriginalNames(s.config.policies.map(p => p.name))
       setRestore(undefined)
       setLimitsFailed(false)
       setJsonDraft(undefined)
@@ -748,6 +823,12 @@ export default function PrivacyPage() {
   useEffect(() => {
     if (!hasSnapshotRef.current) void load()
   }, [load])
+  const loaded = !!snapshot
+  useEffect(() => {
+    if (!loaded) return
+    const section = window.location.hash.slice(1)
+    if (section === 'privacy-trusted' || section === 'privacy-audit') focusSection(section)
+  }, [loaded])
   async function checkRollback(version: number) {
     if (busy || reloading || conflict || restore) return
     setBusy(true)
@@ -783,7 +864,7 @@ export default function PrivacyPage() {
     return (
       <div role="alert" className="grid justify-items-start gap-4 p-6">
         {t('loadError')}
-        <Button variant="outline" onClick={() => void load(false, publishedName)}>
+        <Button variant="outline" onClick={() => void (snapshot ? load(false, publishedName) : load(false))}>
           {t('reload')}
         </Button>
       </div>
@@ -801,11 +882,11 @@ export default function PrivacyPage() {
   if (!changed.length) changed.push(t('settings'))
   const p = config.policies[index]
   const domains = registeredDomains(config, snapshot.destinations)
+  const badLabel = config.destinations?.find(d => !validDomain(d.domain))
+  const enablingOriginal = config.audit?.level === 'original' && snapshot.config.audit?.level !== 'original'
+  const retention = enablingOriginal ? auditRetention(config) : undefined
   const invalid = config.policies.filter(policy => invalidDomains(policy, domains))
   const relaxed = removedGapLimits(snapshot.config, config)
-  const rollbackRisk = restore ? removedGapLimits(snapshot.config, restore) : []
-  const unrestricted = restore?.policies.filter(p => p.mode === 'enforce' && p.allow_unchecked?.length &&
-    !p.domains?.length && !p.unchecked_domains?.length).map(p => p.name) ?? []
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
   const base: Policy = baseIndex === undefined ? {
@@ -818,8 +899,9 @@ export default function PrivacyPage() {
     setGlobalIndex(i)
     setConfig({ ...config, policies })
   }
-  function selectDraft(c: Config) {
+  function selectDraft(c: Config, names = c.policies.map(p => p.name)) {
     setConfig(c)
+    setOriginalNames(names)
     setIndex(0)
     setGeneration((n) => n + 1)
   }
@@ -845,8 +927,14 @@ export default function PrivacyPage() {
       <PrivacyConfirm open={confirmReload} action={t('reload')} description={t('discardDraft')}
         cancel={() => setConfirmReload(false)} confirm={() => { setConfirmReload(false); void load(true, publishedName) }} />
       <PrivacyConfirm open={confirmPublish} action={t('publish')}
-        description={[relaxed.length ? t('uncheckedRisk', { names: relaxed.join(', ') }) : '',
-          t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })].filter(Boolean).join(' ')}
+        description={<span className="grid gap-2 text-start">
+          <span>{t('publishChanges', { version: snapshot.version, changes: changed.join(' · ') })}</span>
+          {!!relaxed.length && <span className="text-status-warning-ink">{t('uncheckedRisk', { names: relaxed.join(', ') })}</span>}
+          {enablingOriginal && <span className="text-status-warning-ink">
+            {retention && <strong className="block">{t('originalHoursLabel')} · {t('durationHours', { n: retention.hours })}</strong>}
+            {t('originalHint')}
+          </span>}
+        </span>}
         cancel={() => setConfirmPublish(false)} confirm={() => { setConfirmPublish(false); void publish() }} />
       <PageHeader title={<>{t('title')} <Badge variant="secondary">v{snapshot.version}</Badge></>}>
         <div className="flex items-center gap-2">
@@ -860,7 +948,7 @@ export default function PrivacyPage() {
             errorLabel={t('reloadFailed')}
             onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}
           />
-          <Button disabled={busy || reloading || conflict || !!invalid.length || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
+          <Button disabled={busy || reloading || conflict || !!badLabel || !!invalid.length || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
             <ShieldCheck />
             {t('publish')}
           </Button>
@@ -872,6 +960,17 @@ export default function PrivacyPage() {
           <Button variant="outline" disabled={busy || reloading} onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}>{t('reloadLatest')}</Button>
         </div>}
         {!!invalid.length && <p role="alert" className="mb-3 break-all text-sm text-destructive">{t('invalidDomains')} · {invalid.map(p => p.name).join(', ')}</p>}
+        {badLabel && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-destructive">
+          <Button variant="link" className="h-auto p-0" disabled={busy || reloading || jsonDraft !== undefined}
+            onClick={() => {
+              if (tab === 'settings') onRegister()
+              else {
+                setTab('settings')
+                requestAnimationFrame(onRegister)
+              }
+            }}>{t('domain')} #{badLabel.provider_id}</Button>
+          <span id="privacy-domain-format">{t('domainFormat')}</span>
+        </div>}
         {pending && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2 text-sm">
           <Badge variant="outline">{t('unsaved')}</Badge>
           {jsonDraft !== undefined ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
@@ -891,7 +990,6 @@ export default function PrivacyPage() {
             className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
           >
             <section className="grid min-w-0 grid-cols-1 gap-4">
-              {config.audit?.level === 'original' && <p className="text-xs leading-relaxed text-status-warning-ink">{t('originalHint')}</p>}
               <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
                 <TabsList className="grid h-auto w-full grid-cols-3">
                   {(['baseline', 'objects', 'expert'] as const).map(k => (
@@ -901,7 +999,6 @@ export default function PrivacyPage() {
                 <TabsContent value="baseline" className="mt-2">
                   <Card inert={jsonDraft !== undefined} className="gap-4 py-5">
                     <CardHeader className="px-4">
-                      <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" />{t('baseline')}</CardTitle>
                       <p className={muted}>{t('baselineHint')}</p>
                     </CardHeader>
                     <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
@@ -914,8 +1011,8 @@ export default function PrivacyPage() {
                       {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
                       {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
                       {base.mode === 'off' && <p className={muted}>{t('offHint')}</p>}
-                      {base.mode === 'off' && <PolicyResult policy={base} />}
-                      {base.mode !== 'off' && <PolicyControls key={`${generation}-${baseIndex}`} policy={base} change={updateBase} domains={domains} />}
+                      <PolicyControls key={`${generation}-${baseIndex}`} policy={base} change={updateBase}
+                        domains={domains} audit={config.audit} onRegister={onRegister} onAudit={onAudit} />
                       {baseIndex !== undefined && (
                         <Button variant="outline" onClick={() => { setIndex(baseIndex); setView('expert') }}>
                           <SlidersHorizontal />{t('advancedSettings')} · <span className="truncate">{base.name}</span>
@@ -948,7 +1045,8 @@ export default function PrivacyPage() {
                       aria-label={t('remove')}
                       disabled={!p || config.policies.length < 2}
                       onClick={() =>
-                        selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
+                        selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) },
+                          originalNames.filter((_, i) => i !== index))
                       }
                     >
                       <Trash2 />
@@ -959,6 +1057,7 @@ export default function PrivacyPage() {
                     routes={snapshot.routes}
                     destinations={snapshot.destinations}
                     domains={domains}
+                    audit={config.audit}
                     policy={p}
                     worker={health.ocr}
                     change={(patch) =>
@@ -974,12 +1073,14 @@ export default function PrivacyPage() {
               </Tabs>
             </section>
             <aside className="grid min-w-0 grid-cols-1 gap-4">
-              <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} className="min-w-0 rounded-lg focus-visible:outline-ring">
+              <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} hidden={jsonDraft !== undefined}
+                inert={jsonDraft !== undefined} className="min-w-0 rounded-lg focus-visible:outline-ring">
                 <Inspector config={config} routes={snapshot.routes} />
               </section>
               <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-3">
-                <PrivacySection icon={LockKeyhole} title={t('trusted')} count={domains.size}>
+                <PrivacySection id="privacy-trusted" icon={LockKeyhole} title={t('trusted')} count={domains.size}>
                   <p className={muted}>{t('trustHint')}</p>
+                  {!!snapshot.destinations.length && !badLabel && <p id="privacy-domain-format" className={muted}>{t('domainFormat')}</p>}
                   {!snapshot.destinations.length && <p className={muted}>{t('noTargets')}</p>}
                   {config.destinations
                     ?.filter(
@@ -1021,7 +1122,9 @@ export default function PrivacyPage() {
                         </span>
                         <Input
                           aria-label={t('domain') + ' #' + d.provider_id}
-                          placeholder={t('untrusted')}
+                          placeholder={t('domainExample')}
+                          aria-describedby="privacy-domain-format"
+                          aria-invalid={current && !validDomain(saved?.domain ?? '')}
                           value={current ? (saved?.domain ?? '') : ''}
                           onChange={(e) => {
                             const rest = (config.destinations ?? []).filter(
@@ -1035,7 +1138,7 @@ export default function PrivacyPage() {
                     )
                   })}
                 </PrivacySection>
-                <PrivacySection icon={ClipboardList} title={t('auditSettings')}>
+                <PrivacySection id="privacy-audit" icon={ClipboardList} title={t('auditSettings')}>
                   <AuditOptions config={config} change={setConfig} />
                   <label className={label}>
                     {t('days')}
@@ -1061,10 +1164,8 @@ export default function PrivacyPage() {
             <Card>
               <CardContent className="divide-y">
                 {limitsFailed && <p role="alert" className="py-3 text-sm text-destructive">{t('limitsFailed')}</p>}
-                <PrivacyConfirm open={!!restore} action={`${t('rollback')} v${restore?.version ?? ''}`}
-                  description={[rollbackRisk.length ? t('uncheckedRisk', { names: rollbackRisk.join(', ') }) : '',
-                    unrestricted.length ? t('rollbackUnchecked', { names: unrestricted.join(', ') }) : '',
-                    t('confirm'), pending && t('discardDraft')].filter(Boolean).join(' ')}
+                <PrivacyConfirm open={!!restore} action={t('rollbackPublish', { version: restore?.version })}
+                  description={restore && <RollbackImpact published={snapshot} target={restore} pending={pending} />}
                   cancel={() => setRestore(undefined)} confirm={() => { if (restore) void publish(restore.version) }} />
                 {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
                 {snapshot.history.map((h) => (

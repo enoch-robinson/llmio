@@ -136,7 +136,6 @@ function Feedback({ trace, index, flag, onChange }: { trace: string; index: numb
         <Flag />{t(flag ? 'undoFeedback' : 'markFeedback')}
       </Button>
       {failed && <p role="alert" className="text-xs text-destructive">{t('feedbackError')}</p>}
-      {flag && <p role="status" className="text-xs text-muted-foreground">{t('feedbackHint')}</p>}
     </div>
   )
 }
@@ -175,6 +174,7 @@ export function AuditHits({ row }: { row: PrivacyEvent }) {
 
 function RecordHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
+  const category = (kind: string) => t(`category.${kind}`, { defaultValue: kind })
   const [marked, setMarked] = useState(row.false_positives ?? [])
   const [includeOriginals, setIncludeOriginals] = useState(false)
   const until = Math.min(Date.parse(row.original_until ?? ''), row.details_until ? Date.parse(row.details_until) : Infinity)
@@ -229,7 +229,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
     return (
       <div key={index} className="grid min-w-0 gap-1.5 not-first:border-t not-first:pt-3">
         <div className="flex flex-wrap items-center gap-2">
-          {secondary ? <Badge variant="outline">{hit.kind}</Badge> : <code>#{hit.value} {hit.preview}</code>}
+          {secondary ? <Badge variant="outline">{category(hit.kind)}</Badge> : <code>#{hit.value} {hit.preview}</code>}
           {hit.count > 1 && <span>× {hit.count}</span>}
           <Badge variant="secondary">{t(hit.action)}</Badge>
         </div>
@@ -270,7 +270,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
               <ChevronDown className="group-data-[state=open]:rotate-180" />
               {t('relatedHits')}
               {others.map(entry => <Badge key={entry.index} variant="outline">
-                {marked.includes(entry.index) && <Flag />}{entry.hit.kind}
+                {marked.includes(entry.index) && <Flag />}{category(entry.hit.kind)}
               </Badge>)}
             </Button>
           </CollapsibleTrigger>
@@ -291,8 +291,9 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
         checked={includeOriginals} disabled={notice?.message === 'copyBusy'} change={setIncludeOriginals} />}
       {copyButton('all', t(entries.length ? 'copyAllAgent' : 'copySummaryAgent'), { scope: 'all', counts, entries })}
       {!!entries.length && copyButton('marked', t('copyMarkedAgent', { n: selected.length }), selectHits('false_positives', selected))}
+      {!!selected.length && <p role="status" className="text-xs text-muted-foreground">{t('feedbackHint')}</p>}
       {!hasHits ? <span>—</span> : !entries.length ? <>
-        {Object.entries(counts).map(([kind, n]) => `${kind} × ${n}`).join(', ')}
+        {Object.entries(counts).map(([kind, n]) => `${category(kind)} × ${n}`).join(', ')}
         <p className="mt-1 text-xs text-muted-foreground">{t('noDetails')}</p>
       </> : Object.entries(counts).map(([kind, n]) => {
         const group = entries.filter(({ hit }) => hit.kind === kind)
@@ -303,10 +304,10 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
         }))
         const missing = n - group.reduce((total, { hit }) => total + hit.count, 0)
         return (
-          <PrivacySection key={kind} icon={ScanSearch} title={`${kind} × ${n}`}>
+          <PrivacySection key={kind} icon={ScanSearch} title={`${category(kind)} × ${n}`}>
             {copyButton(`kind:${kind}`, t('copyKindAgent'), { scope: 'category', counts: { [kind]: n }, entries: group })}
             {!!elsewhere.size && <p className="text-xs text-muted-foreground">
-              {t('linkedUnder', { kinds: [...elsewhere].join(', ') })}
+              {t('linkedUnder', { kinds: [...elsewhere].map(category).join(', ') })}
             </p>}
             {groupHits(primary).map(({ entries: members, count }) => {
               const [first, ...rest] = members

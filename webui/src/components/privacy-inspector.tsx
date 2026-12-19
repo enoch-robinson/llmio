@@ -34,16 +34,17 @@ const examples = {
 }
 const columns = 'grid gap-4 sm:grid-cols-2'
 
+function combinedExposure(rows: NonNullable<Preview['decisions']>) {
+  const exposed = rows.filter(row => row.action !== 'mask' && row.action !== 'block')
+  return exposed.some(row => ['PERSON', 'ADDRESS'].includes(row.kind)) &&
+    exposed.filter(row => ['PERSON', 'ADDRESS', 'PHONE', 'EMAIL', 'ID', 'CARD', 'PASSPORT'].includes(row.kind)).length >= 2
+}
+
 function DecisionSummary({ rows }: { rows: NonNullable<Preview['decisions']> }) {
   const { t } = useTranslation('privacy')
-  const exposed = rows.filter(row => row.action !== 'mask' && row.action !== 'block')
-  const combined = exposed.some(row => ['PERSON', 'ADDRESS'].includes(row.kind)) &&
-    exposed.filter(row => ['PERSON', 'ADDRESS', 'PHONE', 'EMAIL', 'ID', 'CARD', 'PASSPORT'].includes(row.kind)).length >= 2
   return (
     <div className="grid min-w-0 gap-2">
-      <h4 className="font-medium">{t('sendingDecision')}</h4>
       <p className={muted}>{t('sendingHint')}</p>
-      {combined && <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('combinedHint')}</p>}
       <ul className="divide-y rounded-md border px-3">
         {rows.map(({ kind, action, sources }) => (
           <li key={kind} className="grid min-w-0 gap-1 py-2">
@@ -74,10 +75,10 @@ function RewriteLocations({ result }: { result: Preview }) {
       <ul className="max-h-64 divide-y overflow-y-auto rounded-md border px-3">
         {result.changes?.map(({ path, kind, origin, count }, i) => (
           <li key={i} className="grid min-w-0 gap-1 py-2">
-            <code className="text-xs">{path || '/'}</code>
+            <code dir="ltr" className="text-xs font-medium">{path || '/'}</code>
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant={origin === 'copy' ? 'secondary' : 'outline'}>{t(`outbound.origin.${origin}`)}</Badge>
-              <span className={muted}>{kind} × {count}</span>
+              <span className={muted}>{t(`category.${kind}`, { defaultValue: kind })} × {count}</span>
             </div>
           </li>
         ))}
@@ -93,10 +94,10 @@ function useRouteName() {
     `#${route.id} · ${route.backup ? t('backup') : t('outbound.primary')} · ${route.model} → ${route.provider}`
 }
 
-function MissingConditions({ keyId, model, link }: { keyId: string; model: string; link: number }) {
+function MissingConditions({ keyId, model }: { keyId: string; model: string }) {
   const { t } = useTranslation('privacy')
-  const missing = [!keyId && t('keyName'), !model && t('model'), !link && t('previewRoute')].filter(Boolean)
-  return missing.length ? <p className={muted}>{t('outbound.example')} {missing.join(' / ')}</p> : null
+  const missing = [!keyId && t('outbound.missingKey'), !model && t('outbound.missingModel')].filter(Boolean)
+  return missing.length ? <p className={muted}>{t('outbound.missing', { fields: missing.join(' / ') })}</p> : null
 }
 
 type Draft = { config: Config; routes: Route[]; allRoutes: Route[] }
@@ -111,12 +112,13 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
   const [sample, setSample] = useState('')
   const [model, setModel] = useState(scope?.kind === 'models' ? scope.name : pinned?.model ?? '')
   const [key, setKey] = useState(scope?.kind === 'auth_key_ids' ? String(scope.id) : '')
-  const [checks, setChecks] = useState<Draft & { request: Check; redirected?: Check; comparison?: Check }>()
+  const [checks, setChecks] = useState<Draft & { request: Check; resolved?: Check; comparison?: Check }>()
   const matches = (draft?: Draft) => draft?.config === config && draft.routes === routes && draft.allRoutes === allRoutes
   const current = matches(checks) ? checks : undefined
-  const base = current?.redirected ?? current?.request
+  const base = current?.resolved ?? current?.request
   const discovery = current?.request.result
   const redirect = discovery?.route_to && discovery.route_to !== model ? discovery.route_to : undefined
+  const needsRoute = !current?.resolved && (!!redirect || discovery?.action === 'select_route')
   const [pending, setPending] = useState<Draft>()
   const active = useRef<AbortController | undefined>(undefined)
   const busy = matches(pending)
@@ -150,10 +152,10 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
       // The gateway's display projection may retain arbitrary unrecognized input.
       const masked = Object.values(examples).includes(source) ? result.masked : undefined
       const check = { result: { ...result, masked }, link: target, settingsOnly }
-      // A redirected route resolves the original request, not a new model request.
+      // A requested or redirected route resolves the original request.
       // Keep the initial candidate list: subsequent responses only describe one route.
       if (!compare || !current) setChecks({ config, routes, allRoutes, request: check })
-      else if (redirect && !current.redirected) setChecks({ ...current, redirected: check })
+      else if (needsRoute) setChecks({ ...current, resolved: check })
       else setChecks({ ...current, comparison: check })
     } catch {
       if (!controller.signal.aborted) toast.error(t('error'))
@@ -165,8 +167,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
     }
   }
   const targetModel = redirect || model
-  const candidates = redirect && !(link && discovery?.action === 'unavailable' && !discovery.eligible?.length)
-    ? discovery?.eligible : undefined
+  const retryRedirect = link && discovery?.action === 'unavailable' && !discovery.eligible?.length
+  const candidates = discovery?.action === 'select_route' || (redirect && !retryRedirect) ? discovery?.eligible : undefined
   const alternatives = base && !base.settingsOnly && targetModel
     ? (redirect ? allRoutes : routes).filter(r => r.enabled && r.model === targetModel && r.id !== base.link &&
       (!candidates || candidates.includes(r.id))) : []
@@ -196,7 +198,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
             {t('previewRoute')}
             <Choice disabled={!!pinned} label={t('previewRoute')} value={String(link)}
               options={[
-                ['0', t('select_route')],
+                ['0', t('outbound.unselectedRoute')],
                 ...routes.filter(r => r.enabled && (!model || r.model === model || scope?.kind === 'provider_ids')).map((r): [string, string] =>
                   [String(r.id), routeName(r)]),
               ]}
@@ -209,11 +211,16 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
             />
           </label>
         )}
-        <MissingConditions keyId={key} model={model} link={link} />
+        <MissingConditions keyId={key} model={model} />
         <Button variant="outline" disabled={!model || busy || (scope?.kind === 'association_ids' && !link)}
           onClick={() => preview(true)}>
           <Layers />{t('viewSettings')}
         </Button>
+        {base?.settingsOnly && (
+          <div role="status" className="min-w-0 text-sm [overflow-wrap:anywhere]">
+            <Outcome check={base} routes={allRoutes} config={config} model={model} heading={t('subject')} />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 border-t pt-3">
           <span className={muted}>{t('runExample')}</span>
           {(['development', 'contact', 'email', 'picture', 'tool'] as const).map(kind => (
@@ -252,28 +259,29 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
         <Button disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
           <ScanSearch />{t('try')}
         </Button>
+        {busy && <p role="status" className={muted}>{t('outbound.checking')}</p>}
+        {current && base && !base.settingsOnly && (
+          <div role="status" className="grid min-w-0 grid-cols-1 gap-3 border-t pt-3 text-sm [overflow-wrap:anywhere]">
+            <div className={`grid min-w-0 grid-cols-1 items-start gap-3 ${current.comparison ? '@2xl:grid-cols-2' : ''}`}>
+              {[base, current.comparison].map((check, index) => check && (
+                <Outcome key={check.link} check={check} routes={allRoutes} config={config} model={model}
+                  heading={t(index ? 'outbound.comparison' : check.link ? 'outbound.baseline' : 'outbound.scopeResult')} />
+              ))}
+            </div>
+            <p className={muted}><span>{t('outbound.unsent')}</span> · {t('eligibleHint')}</p>
+            <p className={muted}>{t('outbound.logHint')}</p>
+          </div>
+        )}
         {!!alternatives.length && (
           <div className="grid min-w-0 grid-cols-1 gap-2">
-            <span className={muted}>{t('outbound.compareHint')}</span>
+            {!needsRoute && <span className={muted}>{t('outbound.compareHint')}</span>}
             <div className="flex max-h-40 flex-wrap gap-2 overflow-y-auto">
               {alternatives.map(route => (
                 <Button key={route.id} variant="outline" size="sm" disabled={busy}
                   className="h-auto max-w-full justify-start whitespace-normal py-2 text-start [overflow-wrap:anywhere]"
                   onClick={() => preview(false, sample, documentMode, route.id)}>
-                  <RouteIcon />{t('outbound.compare')} · {routeName(route)}
+                  <RouteIcon />{t(needsRoute ? 'select_route' : 'outbound.compare')} · {routeName(route)}
                 </Button>
-              ))}
-            </div>
-          </div>
-        )}
-        {busy && <p role="status" className={muted}>{t('outbound.checking')}</p>}
-        {current && base && (
-          <div role="status" className="grid min-w-0 grid-cols-1 gap-3 border-t pt-3 text-sm [overflow-wrap:anywhere]">
-            {!base.settingsOnly && <p className={muted}>{t('outbound.safe')}</p>}
-            <div className={`grid min-w-0 grid-cols-1 items-start gap-3 ${current.comparison ? '@2xl:grid-cols-2' : ''}`}>
-              {[base, current.comparison].map((check, index) => check && (
-                <Outcome key={check.link} check={check} routes={allRoutes} config={config} model={model} keyId={key}
-                  heading={t(index ? 'outbound.comparison' : 'outbound.baseline')} />
               ))}
             </div>
           </div>
@@ -283,8 +291,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
   )
 }
 
-function Outcome({ check, routes, config, model, keyId, heading }: {
-  check: Check; routes: Route[]; config: Config; model: string; keyId: string; heading: string
+function Outcome({ check, routes, config, model, heading }: {
+  check: Check; routes: Route[]; config: Config; model: string; heading: string
 }) {
   const { t } = useTranslation('privacy')
   const routeName = useRouteName()
@@ -292,91 +300,103 @@ function Outcome({ check, routes, config, model, keyId, heading }: {
   const selected = routes.find(r => r.id === link)
   const { action, eligible } = result
   const rejected = action === 'block' || action === 'unavailable' || !!result.error_code
-  const noCandidate = !rejected && !!model && eligible?.length === 0
+  const rewrites = !rejected && action === 'mask' && (result.replacements ?? 0) > 0
+  const noCandidate = !settingsOnly && !rejected && !!(result.route_to || model) && eligible?.length === 0
+  const counts = Object.entries(result.counts ?? {})
+  const decisions = result.decisions ?? []
+  function decision() {
+    if (settingsOnly) return t(action === 'off' ? 'verdict.off' : action)
+    if (action === 'block') return t('verdict.block')
+    if (result.error_code) return t('outbound.rejected')
+    if (action === 'unavailable') return t('verdict.unavailable')
+    if (action === 'select_route') return t(result.route_to || model ? 'outbound.chooseRoute' : 'outbound.chooseModel')
+    if (action === 'off') return t('outbound.noMatch')
+    if (rewrites) return t('outbound.expectedReplacements', { count: result.replacements })
+    if (action === 'pass') return t('outbound.noRewrite')
+    return t(`outbound.action.${action}`)
+  }
+  const summary = decision()
   const level = config.audit?.level || 'counts'
   const audit = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2 rounded-md border p-3">
-      <h3 className="font-semibold">{heading} · {selected ? routeName(selected) : model || t('unspecified')}</h3>
-      <MissingConditions keyId={keyId} model={model} link={link} />
+      <h3 className={`text-base font-semibold ${rejected || noCandidate ? 'text-destructive' : ''}`}>
+        {noCandidate ? t('outbound.noCandidate') : summary}
+      </h3>
+      <p className={muted}>{heading} · {selected ? routeName(selected) : model || t('unspecified')}</p>
       {settingsOnly ? (
         <>
-          <strong>{t(action)}</strong>
+          {!!result.policies?.length && <span>{result.policies.join(' / ')}</span>}
           <p className={muted}>{t('staticHint')}</p>
         </>
       ) : (
         <>
-          <h4 className="font-medium">{t('outbound.destination')}</h4>
-          {result.route_to && <span>{t('outbound.redirect')} → {result.route_to}</span>}
-          {action === 'unavailable' && <strong className="text-destructive">{t('verdict.unavailable')}</strong>}
-          {(action === 'block' || result.error_code) && <strong className="text-destructive">{t('wouldReject')}</strong>}
           {result.error_code && <code>{result.http_status} · {result.error_code}</code>}
-          {noCandidate && <strong className="text-destructive">{t('outbound.noCandidate')}</strong>}
-          {!rejected && !noCandidate && !eligible?.length && <span>{t('outbound.unknown')}</span>}
-          {!!eligible?.length && (
-            <ul className="grid gap-1">
-              {eligible.map(id => {
-                const route = routes.find(r => r.id === id)
-                return <li key={id}>{route ? routeName(route) : '#' + id}</li>
-              })}
-            </ul>
-          )}
-          {result.restricted && <Badge variant="outline">{t('trusted_only')}</Badge>}
-          <p className={muted}>{t('eligibleHint')}</p>
-          {!rejected && <h4 className="border-t pt-2 font-medium">{t('outbound.changes')}</h4>}
-          {!rejected && <span>{t(`outbound.action.${action}`)}</span>}
+          {noCandidate && action !== 'select_route' && <span>{summary}</span>}
+          {result.route_to && result.route_to !== model && <span>{t('outbound.redirect')} → {result.route_to}</span>}
+          {result.restricted && action !== 'trusted_only' && <Badge variant="outline">{t('trusted_only')}</Badge>}
           {result.partial && <p>{!rejected && result.issues?.length ? t('uncheckedWarning') : t('partial')}</p>}
           <InspectionIssues issues={result.issues} />
-          {result.replacements !== undefined && !rejected && <span>{t('masked')} · {result.replacements}</span>}
-          {!rejected && <RewriteLocations result={result} />}
-          {!!Object.keys(result.counts ?? {}).length && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className={muted}>{t('hits')}</span>
-              {Object.entries(result.counts ?? {}).map(([k, v]) => (
-                <Badge variant="secondary" key={k}>{k} × {v}</Badge>
-              ))}
+          {combinedExposure(decisions) && <p className="rounded-md bg-muted px-3 py-2">{t('combinedHint')}</p>}
+          {rewrites && <RewriteLocations result={result} />}
+          {!rejected && !noCandidate && action !== 'select_route' && !eligible?.length && <span>{t('outbound.unknown')}</span>}
+          {!!eligible?.length && (
+            <div className="grid gap-1">
+              <h4 className="font-medium">{t('outbound.destination')}</h4>
+              <ul className="grid max-h-32 gap-1 overflow-y-auto">
+                {eligible.map(id => {
+                  const route = routes.find(r => r.id === id)
+                  return <li key={id}>{route ? routeName(route) : '#' + id}</li>
+                })}
+              </ul>
             </div>
-          )}
-          {!!result.decisions?.length && <DecisionSummary rows={result.decisions} />}
-          {!rejected && result.masked && (
-            <PrivacySection icon={ScanSearch} title={t('outbound.maskedExample')}>
-              <p className={muted}>{t('local')}</p>
-              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{result.masked}</pre>
-            </PrivacySection>
           )}
         </>
       )}
-      {result.restore_allowed !== undefined && <span>{t(result.restore_allowed ? 'restoreAllowed' : 'restoreDenied')}</span>}
       <h4 className="border-t pt-2 font-medium">{t('outbound.logs')}</h4>
       <span>IO · {t(result.sanitized_log_allowed === undefined ? 'outbound.unknownLog' : result.sanitized_log_allowed ? 'logAllowed' : 'metadataOnly')}</span>
       <span>{t('auditLevel')} · {t(audit[level])}</span>
-      <p className={muted}>{t('outbound.logHint')}</p>
-      {!!result.policies?.length && <Sources config={config} policies={result.policies} />}
+      {result.restore_allowed !== undefined && <span>{t(result.restore_allowed ? 'restoreAllowed' : 'restoreDenied')}</span>}
+      {settingsOnly && <p className={muted}>{t('outbound.logHint')}</p>}
+      {!settingsOnly && (!!counts.length || !!decisions.length) && (
+        <PrivacySection icon={ScanSearch} title={t('outbound.details')}>
+          {!!counts.length && <div className="flex flex-wrap items-center gap-2">
+            <span className={muted}>{t('hits')}</span>
+            {counts.map(([kind, count]) => (
+              <Badge variant="secondary" key={kind}>{t(`category.${kind}`, { defaultValue: kind })} × {count}</Badge>
+            ))}
+          </div>}
+          {!!decisions.length && <DecisionSummary rows={decisions} />}
+        </PrivacySection>
+      )}
+      {!!result.policies?.length && <Sources config={config} policies={result.policies} showNames={!settingsOnly} />}
+      {!settingsOnly && !rejected && result.masked && (
+        <PrivacySection icon={ScanSearch} title={t('outbound.maskedExample')}>
+          <p className={muted}>{t('outbound.safe')}</p>
+          <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{result.masked}</pre>
+        </PrivacySection>
+      )}
     </section>
   )
 }
 
-function Sources({ config, policies }: { config: Config; policies: string[] }) {
+function Sources({ config, policies, showNames }: { config: Config; policies: string[]; showNames: boolean }) {
   const { t } = useTranslation('privacy')
   return (
-    <>
-      <PrivacySection icon={ScanSearch} title={t('effective')} defaultOpen>
-        {(['secrets', 'personal', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
-          const sources = config.policies.filter(p => policies.includes(p.name) &&
-            (field === 'store' ? p.retention !== 'sanitized' : p[field]))
-          if (!sources.length) return null
-          return (
-            <div key={field} className="grid gap-1">
-              <span className="font-medium">{t(field === 'store' ? 'metadataOnly' : field === 'no_restore' ? 'restoreDenied' : field)}</span>
-              {sources.map(p => <span key={p.name} className={muted}>{p.name} · {t(p.mode)}</span>)}
-            </div>
-          )
-        })}
-        <span className={muted}>{t('sourceHint')}</span>
-      </PrivacySection>
-      <PrivacySection icon={Layers} title={t('subject')} count={policies.length}>
-        {policies.map(name => <span key={name}>{name}</span>)}
-      </PrivacySection>
-    </>
+    <PrivacySection icon={Layers} title={t('effective')} count={policies.length}>
+      {showNames && <span>{policies.join(' / ')}</span>}
+      {(['secrets', 'personal', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
+        const sources = config.policies.filter(p => policies.includes(p.name) &&
+          (field === 'store' ? p.retention !== 'sanitized' : p[field]))
+        if (!sources.length) return null
+        return (
+          <div key={field} className="grid gap-1">
+            <span className="font-medium">{t(field === 'store' ? 'metadataOnly' : field === 'no_restore' ? 'restoreDenied' : field)}</span>
+            {sources.map(p => <span key={p.name} className={muted}>{p.name} · {t(p.mode)}</span>)}
+          </div>
+        )
+      })}
+      <span className={muted}>{t('sourceHint')}</span>
+    </PrivacySection>
   )
 }

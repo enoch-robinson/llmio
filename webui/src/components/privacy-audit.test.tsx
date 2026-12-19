@@ -6,6 +6,13 @@ import { copyMarkedAudits, linkedHits } from '@/lib/privacy-audit-copy'
 import { AuditHits } from './privacy-audit'
 
 vi.mock('@/lib/api', () => ({ apiRequest: vi.fn() }))
+vi.mock('react-i18next', () => ({ useTranslation: () => ({
+  t: (key: string, options?: { defaultValue?: string; kinds?: string }) => {
+    if (key === 'category.SECRET') return '凭据'
+    if (key === 'category.API_KEY') return '接口密钥'
+    return options?.kinds ?? options?.defaultValue ?? key
+  },
+}) }))
 const request = vi.mocked(apiRequest)
 const writeText = vi.fn<(text: string) => Promise<void>>()
 const hit = {
@@ -161,13 +168,24 @@ const linked = {
   details: [secret, { ...hit, path: '/other' }, key],
 }
 
+it('translates counts without details and shows the feedback explanation once for multiple flags', () => {
+  const { rerender } = render(<AuditHits row={{ ...row, counts: '{"SECRET":1,"OTHER":1}', details: [] }} />)
+  expect(screen.getByText('凭据 × 1, OTHER × 1')).toBeVisible()
+  rerender(<AuditHits row={{ ...linked, false_positives: [0, 2] }} />)
+  fireEvent.click(screen.getByText('接口密钥 × 2'))
+  fireEvent.click(screen.getByText('relatedHits'))
+  expect(screen.getAllByText('undoFeedback')).toHaveLength(2)
+  expect(screen.getByText('feedbackHint')).toBeVisible()
+})
+
 it('shows one specific location, copies all its evidence and keeps independent feedback', async () => {
   render(<AuditHits row={linked} />)
-  fireEvent.click(screen.getByText('SECRET × 1'))
+  fireEvent.click(screen.getByText('凭据 × 1'))
+  expect(screen.getByText('接口密钥')).toBeVisible()
   expect(screen.queryByText('detailOmitted')).toBeNull()
   expect(screen.queryByText('markFeedback')).toBeNull()
-  fireEvent.click(screen.getByText('API_KEY × 2'))
-  expect(screen.getByText('SECRET')).toBeVisible()
+  fireEvent.click(screen.getByText('接口密钥 × 2'))
+  expect(screen.getByText('凭据')).toBeVisible()
   expect(screen.getByText('copyMarkedAgent')).toBeDisabled()
   request.mockResolvedValueOnce([sample, sample])
   optIn()
@@ -207,7 +225,7 @@ it('cancels marked copy when the last flag is removed during original loading', 
   let resolve!: (value: unknown) => void
   request.mockReturnValueOnce(new Promise(done => { resolve = done })).mockResolvedValueOnce({})
   render(<AuditHits row={{ ...linked, false_positives: [2] }} />)
-  fireEvent.click(screen.getByText('API_KEY × 2'))
+  fireEvent.click(screen.getByText('接口密钥 × 2'))
   optIn()
   fireEvent.click(screen.getByText('copyMarkedAgent'))
   expect(request.mock.calls[0][1]?.body).toBe('{"indices":[2]}')
@@ -235,14 +253,14 @@ it('revalidates only chosen traces and copies one mixed report with per-trace or
   expect(copied().reports[0]).not.toHaveProperty('detector_version')
 })
 
-it.each(['copyPartial', 'copyMasked', 'copyMarkedEmpty'] as const)(
+it.each(['copyPartial', 'copyUnavailable', 'copyMarkedEmpty'] as const)(
   'rechecks earlier expiry after the last original request: %s', async expected => {
     const deadline = '2030-01-01T00:00:00Z'
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(deadline) - 1)
     try {
       const first = { ...row, original_until: deadline,
         details_until: expected === 'copyMarkedEmpty' ? deadline : row.details_until }
-      const second = { ...row, trace: 'next', original_until: expected === 'copyMasked' ? deadline : row.original_until }
+      const second = { ...row, trace: 'next', original_until: expected === 'copyUnavailable' ? deadline : row.original_until }
       request.mockResolvedValueOnce([first]).mockResolvedValueOnce([second])
         .mockResolvedValueOnce([sample]).mockImplementationOnce(async () => {
           clock.mockReturnValue(Date.parse(deadline))
@@ -290,7 +308,8 @@ it('aborts a batch without copying and reports fully masked and fully original b
   expect(writeText).not.toHaveBeenCalled()
   const signal = new AbortController().signal
   request.mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error('expired'))
-  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal, true)).toBe('copyMasked')
+  expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal, true)).toBe('copyUnavailable')
+  expect(copied().reports).toMatchObject([{ includes_originals: false }])
   request.mockResolvedValueOnce([row]).mockResolvedValueOnce([sample])
   expect(await copyMarkedAudits([row.trace], 'agentPrompt', signal, true)).toBe('copyOriginalDone')
 })

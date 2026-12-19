@@ -132,7 +132,7 @@ export default function PrivacyAnalysis({ stats, days, drill }: {
       </section>
       <section className={panel}>
         <h3 className={header}>{t('kindHits')}</h3>
-        <Distribution rows={(stats.kinds ?? []).map(k => [k.kind, k.hits])} />
+        <Distribution rows={(stats.kinds ?? []).map(({ kind, hits }) => [t(`category.${kind}`, { defaultValue: kind }), hits])} />
       </section>
     </div>
     <section className={panel}>

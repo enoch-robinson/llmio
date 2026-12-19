@@ -1,10 +1,24 @@
 import { expect, it } from 'vitest'
-import { includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
+import { auditRetention, validDomain, includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
 
 const config: Config = {
   policies: [{ name: 'default', bind: {}, mode: 'enforce', ...presets.strict }],
   destinations: [], retention_days: 7,
 }
+
+it('uses effective retention caps and distinguishes old summaries from published defaults', () => {
+  expect(auditRetention(config)).toEqual({ level: 'counts', retention: 7, days: 0, hours: 0 })
+  expect(auditRetention({ ...config, version: 1 })).toBeUndefined()
+  expect(auditRetention({ ...config, version: 1, audit: { level: 'original' } })).toBeUndefined()
+  expect(auditRetention({ ...config, audit: { level: 'original' } })).toEqual({ level: 'original', retention: 7, days: 7, hours: 24 })
+  expect(auditRetention({ ...config, retention_days: 2, audit: { level: 'original', days: 3, original_hours: 72 } }))
+    .toEqual({ level: 'original', retention: 2, days: 2, hours: 48 })
+})
+
+it('validates domain labels before registration', () => {
+  expect(validDomain('A_1-' + 'x'.repeat(44))).toBe(true)
+  for (const value of ['', 'a'.repeat(49), '1team', 'a.b', 'a b']) expect(validDomain(value)).toBe(false)
+})
 
 it('never turns a missing batch selection into a global rule and leaves the baseline intact', () => {
   expect(batchDraft(config, 'models', [], 'standard')).toBeUndefined()
