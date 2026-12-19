@@ -376,6 +376,22 @@ func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte,
 	}
 	return out, err
 }
+
+// SnapshotPreflight returns a one-shot reset for the next provider. Recheck
+// can narrow grants and add aliases, but never adds reversible tags. Keep
+// audit findings, display redactions, storage vetoes and scan budgets cumulative.
+func (p *Plan) SnapshotPreflight() func() {
+	route, constraints := p.Route, slices.Clip(p.constraints)
+	values, propagate := maps.Clone(p.values), maps.Clone(p.propagate)
+	bounded, safeImages := maps.Clone(p.bounded), maps.Clone(p.safeImages)
+	return func() {
+		p.Route, p.constraints = route, constraints
+		p.values, p.propagate = values, propagate
+		p.bounded, p.safeImages = bounded, safeImages
+		p.active, p.DomainUsed = nil, ""
+	}
+}
+
 func (p *Plan) Recheck(ctx context.Context, raw []byte, domain string, association uint, model string) ([]byte, error) {
 	s := scanner{ctx: ctx, plan: p, recheck: true}
 	before := p.Route

@@ -29,9 +29,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  privacyPublishOptions, removedGapLimits,
+  detectsKind, parsedKinds, privacyPublishOptions, removedGapLimits,
   actions, inspectionTime, invalidDomains, registeredDomains, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
-  type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot,
+  type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot, type VersionLimits,
 } from '@/lib/privacy'
 
 const RouteCoverage = lazy(() => import('@/components/privacy-analysis').then(m => ({ default: m.RouteCoverage })))
@@ -44,16 +44,17 @@ const list = (v: string) =>
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
-const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'PASSWORD', 'DB_PASSWORD', 'EMAIL', 'PHONE', 'CARD', 'ID', 'INFRA']
 
-// Policy names are unique in a published config. Keep the selected policy by
-// name when reloading; version-matched deep links remain the initial fallback.
+// A link identifies an array position in one version only. Reload by name.
 function selectPolicyIndex(policies: Policy[], currentName: string | undefined, search: string, version: number) {
   const params = new URLSearchParams(search)
-  const requested = Number(params.get('index'))
-  const linked = params.get('version') === String(version) && policies[requested] ? requested : -1
   const named = currentName === undefined ? -1 : policies.findIndex(policy => policy.name === currentName)
-  return named >= 0 ? named : linked >= 0 ? linked : 0
+  if (named >= 0) return named
+  if (!params.has('index') && !params.has('version')) return 0
+  const raw = params.get('index') ?? ''
+  if (params.getAll('index').length !== 1 || params.getAll('version').length !== 1 ||
+    params.get('version') !== String(version) || !/^(0|[1-9]\d*)$/.test(raw)) return -1
+  return policies[Number(raw)] ? Number(raw) : -1
 }
 
 function FieldExceptions({
@@ -285,11 +286,13 @@ function PolicyEditor({
           <PrivacySection icon={SlidersHorizontal} title={t('actions')} count={Object.keys(p.actions ?? {}).length}>
             <div className="grid gap-2">
               <p className={muted}>{t('actionsHint')}</p>
-              {[...new Set([...kinds, ...Object.keys(p.actions ?? {})])].map((k) => {
+              {[...new Set([...parsedKinds.keys(), ...Object.keys(p.actions ?? {})])].map((k) => {
                 const a = p.actions?.[k] ?? { action: 'mask' }
                 return (
                   <div key={k} className="grid grid-cols-2 items-center gap-2">
-                    <code className="break-all text-xs">{k}</code>
+                    <span className="break-all text-xs"><code>{k}</code>
+                      {!detectsKind(p, k) && <span className="ml-2 text-status-warning-ink">{t('inactiveAction')}</span>}
+                    </span>
                     <Choice label={k} value={a.action} options={actions.map(action => [action, t(action)])}
                       onChange={action => setAction(k, { action: action as Action['action'] })} />
                     {a.action === 'trusted_only' && (
@@ -678,14 +681,17 @@ export default function PrivacyPage() {
   const [selection, setSelection] = useState<AuditSelection>({ days: '7', field: 'trace', filter: '', slow: false })
   const openAudit = useCallback((next: AuditSelection) => { setSelection(next); setTab('events') }, [])
   const { t } = useTranslation('privacy')
-  const [restoreVersion, setRestoreVersion] = useState<number>()
+  const [restore, setRestore] = useState<VersionLimits>()
+  const [limitsFailed, setLimitsFailed] = useState(false)
   const [snapshot, setSnapshot] = useState<Snapshot>()
   const [health, setHealth] = useState<Health>()
   const [config, setConfig] = useState<Config>()
   const [index, setIndex] = useState(0)
   const [globalIndex, setGlobalIndex] = useState(0)
-  const [view, setView] = useState<'baseline' | 'objects' | 'expert'>(() =>
-    new URLSearchParams(window.location.search).has('index') ? 'expert' : 'baseline')
+  const [view, setView] = useState<'baseline' | 'objects' | 'expert'>(() => {
+    const params = new URLSearchParams(window.location.search)
+    return params.has('index') || params.has('version') ? 'expert' : 'baseline'
+  })
   const [generation, setGeneration] = useState(0)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -720,6 +726,8 @@ export default function PrivacyPage() {
       setHealth(h)
       setSnapshot(s)
       setConfig(s.config)
+      setRestore(undefined)
+      setLimitsFailed(false)
       setJsonDraft(undefined)
       setConflict(false)
       setIndex(selectPolicyIndex(s.config.policies, preferredName, window.location.search, s.version))
@@ -740,6 +748,23 @@ export default function PrivacyPage() {
   useEffect(() => {
     if (!hasSnapshotRef.current) void load()
   }, [load])
+  async function checkRollback(version: number) {
+    if (busy || reloading || conflict || restore) return
+    setBusy(true)
+    setLimitsFailed(false)
+    try {
+      const limits = await apiRequest<VersionLimits>(`/privacy/policies/${version}/limits`)
+      if (limits.version !== version || !Array.isArray(limits.policies) || !Array.isArray(limits.destinations)) {
+        setLimitsFailed(true)
+        return
+      }
+      setRestore(limits)
+    } catch {
+      setLimitsFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
   async function publish(rollback?: number) {
     if (!snapshot || !config || busy || conflict || reloading) return
     setBusy(true)
@@ -778,6 +803,9 @@ export default function PrivacyPage() {
   const domains = registeredDomains(config, snapshot.destinations)
   const invalid = config.policies.filter(policy => invalidDomains(policy, domains))
   const relaxed = removedGapLimits(snapshot.config, config)
+  const rollbackRisk = restore ? removedGapLimits(snapshot.config, restore) : []
+  const unrestricted = restore?.policies.filter(p => p.mode === 'enforce' && p.allow_unchecked?.length &&
+    !p.domains?.length && !p.unchecked_domains?.length).map(p => p.name) ?? []
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
   const base: Policy = baseIndex === undefined ? {
@@ -906,8 +934,9 @@ export default function PrivacyPage() {
                 </TabsContent>
                 <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
                   <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-4">
+                  {index < 0 && <p role="alert" className="text-sm text-status-warning-ink">{t('expiredLink')}</p>}
                   <div className="flex flex-wrap gap-2">
-                    <Choice className="min-w-32 flex-1" label={t('settings')} value={String(index)}
+                    <Choice className="min-w-32 flex-1" label={t('settings')} value={index < 0 ? '' : String(index)}
                       options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
                       onChange={v => setIndex(Number(v))} />
                     <Button variant="outline" disabled={config.policies.length >= 64} onClick={addPolicy}>
@@ -917,7 +946,7 @@ export default function PrivacyPage() {
                     <Button
                       variant="ghost"
                       aria-label={t('remove')}
-                      disabled={config.policies.length < 2}
+                      disabled={!p || config.policies.length < 2}
                       onClick={() =>
                         selectDraft({ ...config, policies: config.policies.filter((_, i) => i !== index) })
                       }
@@ -925,7 +954,7 @@ export default function PrivacyPage() {
                       <Trash2 />
                     </Button>
                   </div>
-                  <PolicyEditor
+                  {p && <PolicyEditor
                     key={`${generation}-${index}`}
                     routes={snapshot.routes}
                     destinations={snapshot.destinations}
@@ -938,7 +967,7 @@ export default function PrivacyPage() {
                         policies: c!.policies.map((v, i) => (i === index ? { ...v, ...patch } : v)),
                       }))
                     }
-                  />
+                  />}
                   </div>
                   <Advanced text={jsonDraft} setText={setJsonDraft} key={generation} config={config} apply={selectDraft} />
                 </TabsContent>
@@ -1031,8 +1060,12 @@ export default function PrivacyPage() {
           <TabsContent value="history">
             <Card>
               <CardContent className="divide-y">
-                <PrivacyConfirm open={restoreVersion !== undefined} action={`${t('rollback')} v${restoreVersion ?? ''}`}
-                  description={pending ? t('confirm') + ' ' + t('discardDraft') : t('confirm')} cancel={() => setRestoreVersion(undefined)} confirm={() => publish(restoreVersion)} />
+                {limitsFailed && <p role="alert" className="py-3 text-sm text-destructive">{t('limitsFailed')}</p>}
+                <PrivacyConfirm open={!!restore} action={`${t('rollback')} v${restore?.version ?? ''}`}
+                  description={[rollbackRisk.length ? t('uncheckedRisk', { names: rollbackRisk.join(', ') }) : '',
+                    unrestricted.length ? t('rollbackUnchecked', { names: unrestricted.join(', ') }) : '',
+                    t('confirm'), pending && t('discardDraft')].filter(Boolean).join(' ')}
+                  cancel={() => setRestore(undefined)} confirm={() => { if (restore) void publish(restore.version) }} />
                 {snapshot.history.length === 0 && <p className={muted}>{t('empty')}</p>}
                 {snapshot.history.map((h) => (
                   <div
@@ -1045,8 +1078,8 @@ export default function PrivacyPage() {
                     </span>
                     <Button
                       variant="outline"
-                      disabled={busy || conflict || h.version === snapshot.version}
-                      onClick={() => setRestoreVersion(h.version)}
+                      disabled={busy || reloading || conflict || h.version === snapshot.version}
+                      onClick={() => void checkRollback(h.version)}
                     >
                       {t('rollback')}
                     </Button>

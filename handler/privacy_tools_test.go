@@ -20,6 +20,12 @@ import (
 // 同一个标签同时出现在两个工具、多个字段中。只有 send.to 是整值且
 // 工具、路径和类别都获授权；URL 即使误配为允许也必须保持遮盖。
 func TestPrivacyCrossProviderTools(t *testing.T) {
+	for _, scope := range []string{"expanded", "focused"} {
+		t.Run(scope, func(t *testing.T) { checkCrossProviderTools(t, scope) })
+	}
+}
+
+func checkCrossProviderTools(t *testing.T, scope string) {
 	for _, route := range exitRoutes() {
 		if route.client.style == route.upstream.style {
 			continue
@@ -60,7 +66,7 @@ func TestPrivacyCrossProviderTools(t *testing.T) {
 				writeToolReply(w, route.upstream.style, tag, gjson.GetBytes(raw, "stream").Bool(), attempt == 3)
 			}))
 			defer backup.Close()
-			cfg := setupPrivacy(t, primary.URL)
+			cfg := setupPrivacyScope(t, primary.URL, scope)
 			db := models.DB
 			var link models.ModelWithProvider
 			must(db.First(&link).Error)

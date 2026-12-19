@@ -50,6 +50,8 @@
 
 主页面在重新加载、离开及回滚前提示放弃未发布的修改，发布确认显示基准版本和变更项。高级 JSON 必须先应用或放弃。草稿只存在于当前页面内存中。对象专属策略抽屉也会在关闭前提示放弃修改。
 
+管理台会提示未生效或解析器无法确认的设置；策略链接失效时请重新选择策略。发布和回滚前注意可能放宽域限制的提示。选择回滚时才读取目标版本的限制摘要，读取失败需重试；若目标保护策略允许未检查内容且自身未设常规域或专用域，也会单独提示。这些提示不是后端通用授权检查，也不精确模拟多策略合并和实际选路。
+
 打开审计记录的命中明细，可标记、撤销误报，或使用「仅看已标记误报」筛选事件。`PUT /api/privacy/events/:trace/feedback/:index` 接收 `{"false_positive":true}` 或 `false`，下标从 0 开始，对应完整 `details` 数组。`GET /api/privacy/events?feedback=1` 和统计接口使用同一筛选。标记仅保存明细序号，随明细过期；仅统计模式没有可供标记的明细。标记不读取原文、不自动加入训练集或放行策略。确需例外时请按策略、类别和字段路径缩小范围，并用合成样本试算。
 
 ## 让图片请求通过，同时继续检查文本
@@ -74,6 +76,8 @@ OCR 默认关闭。审计列表和详情不再逐条提示观察模式下的远�
 | `arguments` | 非 JSON 工具参数，继续按文本检查 |
 
 未检查的部分可能原样发送。发生上述检查缺口时不保存请求和响应 IO 正文；可检查字段的命中明细仍遵循独立的审计设置。显式拦截、不可修改字段冲突、OCR 解析失败和资源上限不能通过这些开关放行。观察模式只记录缺口，不保证切换为保护后可通过。
+
+例如，只有主线路的 `extra_body` 添加了 `previous_response_id`，重试时不把该引用的专用域限制带到没有此引用的备路。调用方原始请求自带的引用仍受限。即使备路成功，整次请求仍不留 IO 正文，审计保留 `partial`、`reference` 缺口和实际派发次数，线路归属记成功的备路。
 
 `GET /api/privacy/events?outcome=privacy_uninspectable` 查询无法检查而拒绝的事件，`?partial=1` 查询部分检查。统计接口的 `uninspectable` 与 `blocked` 分开计算。新事件的 `issues` 最多记录 8 条诊断，包含原因、处理方式、检查阶段、脱敏路径及适用时的拒绝策略名，不保存字段值。历史事件可按已有结果统计，不能补出诊断。测试结果中的 `http_status` 和 `error_code` 指模拟请求的错误；无法安全展示的样本会省略预览正文。
 
@@ -108,9 +112,10 @@ OCR 默认关闭。审计列表和详情不再逐条提示观察模式下的远�
 源码只支持部分语法。`const password = "synthetic-example";` 有完整字符串字面量；`password=synthetic-example` 等无引号裸赋值没有，不保证遮罩。
 
 - **仅明确凭据 `focused`**：不单凭 JSON 字段名或源码变量名 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 推断秘密。它们可能真是访问令牌、密码、钱包种子或助记词，**值仍可能原样外发**。普通 `let token = "demo-only";` 不因此命中，但完整授权头、带凭据的绝对 URL、JWT 等独立证据仍可命中。
+- **绝对 URL 查询参数**：与 `6dee457` 相比，`focused` 不再仅因 `https://example.test/?seed=42` 中的 `seed` 命中，真实秘密也可能明文外发。解码后的值本身是完整 JWT 等独立凭据时仍可命中。`token`、`pwd`、`secret` 等指定查询参数仍检查；`expanded` 和缺省范围对 `seed` 的处理不变。
 - **JavaScript 回退值例外**：完整的 `token` 或 `TOKEN` 初始化中，若回退链只用 `||` 或只用 `??`，前置项全是 `process.env.<标识符>`，`focused` 也保护末尾字符串字面量，例如 `const TOKEN = process.env.API_TOKEN || process.env.BACKUP || "demo-only";`。仅有 `token = "demo-only"` 或夹有 `cfg.token` 不满足此例外。
 - **扩展识别 `expanded` 或省略范围**：上述通用名也参与识别。支持的源码语法包括 `let token = "demo-only";` 和 `const token = first || cfg.token || "demo-only";` 的末尾字面量。变量引用本身、函数实参或 `CancelToken::new()` 不因此成为凭据。
-- **副本取舍**：如果 `password` 的值是 `if`，`focused` 遮盖同一请求中独立的 `if`，不在 `diff`、`gift`、`_if` 或 `if2` 内传播。紧邻 Unicode 字母、数字、组合标记或连接标点均不算独立边界。这能少改代码，也可能放过拼接的真实秘密；`expanded` 仍可改写词内副本。不同编码或格式不保证关联。
+- **副本取舍**：如果 `password` 的值是 `if`，`focused` 遮盖同一请求中独立的 `if`，不在 `diff`、`gift`、`_if` 或 `if2` 内传播。紧邻 Unicode 字母、数字、组合标记或连接标点均不算独立边界。这能少改代码，也可能放过拼接的真实秘密；`expanded` 仍可改写词内副本。支持的源码字面量可识别 `\u0069f` 等转义并关联解码后的副本，但不保证关联所有编码或格式。
 - **混合策略**：逐条识别并合并要求，不按顺序覆盖。只要有扩展保护要求遮盖同一值，该值就按扩展范围传播；仅观察的扩展策略不会扩大改写。精确例外不能抵消其他策略。结构检查、目的地授权、上限及还原限制独立生效。
 
 在列表中选择「批量保护」，搜索并勾选对象，选好方案后点击「预览变更」。确认对象和策略版本后发布，新增一条绑定所选对象的策略，不覆盖原规则。多对象规则在高级策略中维护。空选择不能发布；版本冲突时需重新预览。
@@ -328,6 +333,7 @@ GOPROXY=off python3 -B tools/privacy/evaluate.py --local tools/privacy/developme
 | 请求 | 作用 |
 | --- | --- |
 | `GET /policies` | 当前配置、版本、可选目标、模型关联 `routes`、最近 20 个版本摘要 |
+| `GET /policies/:version/limits` | 仅返回指定版本号、策略名称和模式、绑定条件、检测开关 `secrets`、`personal`、`infrastructure`（仅返回 `true`，省略表示 `false`）、常规域、未检查内容类别及专用域、允许的关联 ID、`trusted_only` 动作及其域、目标提供商 ID 与域。不返回私密规则或端点地址。版本号无效 400、版本不存在 404、读取失败 503。不能替代发布或回滚所需的 `If-Match` 和适用的能力声明 |
 | `POST /validate` | `{ "config": ... }` 验证编辑中的配置 |
 | `GET /coverage` | 按 `scope` 返回配置版本及启用线路摘要，不返回策略正文 |
 | `POST /preview` | `settings_only: true` 按 `config`、`model`、可选 `key_id` 与 `association_id` 查询合并配置，不扫描样本 |

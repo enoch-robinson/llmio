@@ -111,7 +111,7 @@ GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 
 **默认关闭。** 配置 `TOKEN` 后打开「隐私保护」，先用可信域限制发给谁，再选改什么、留下什么。全新草稿推荐 `secrets: true` 和 `credential_scope: "focused"`，个人信息和 IP 按需开启。旧策略省略范围或使用 `expanded` 时保留扩展凭据识别。
 
-**哪些原文可能外发？** `focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等名称判断，字段中的真实秘密和嵌在词内的副本可能照发。所有策略仅用本地解析器，裸密钥、姓名、地址、关键词、正则和熵本身不触发保护，卡号和电话须在指定 JSON 字段中。观察模式发送原文；预览打码不证明出站已替换。
+**哪些原文可能外发？** `focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等 JSON 字段名或变量名判断。绝对 URL 中仍检查 `token`、`pwd`、`secret` 等查询参数，但 `seed` 参数名不再单独触发保护。未命中的真实秘密和嵌在词内的副本可能明文外发。所有策略仅用本地解析器，裸密钥、姓名、地址、关键词、正则和熵本身不触发保护，卡号和电话须在指定 JSON 字段中。观察模式发送原文；预览打码不证明出站已替换。
 
 发布前用合成样本对比主备线路。切换线路时重新检查原始请求。保护模式下 IO 默认只留元数据，审计原文另设。旧二进制无法读取 `unchecked_domains` 非空的版本，降级前请看[配置、验证与安全回退](docs/gateway-privacy.md)。另见[历史验收记录](docs/gateway-privacy-results.md)。
 

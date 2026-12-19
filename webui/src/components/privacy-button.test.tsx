@@ -66,6 +66,24 @@ it('starts a dedicated rule with explicit credentials, metadata and no unchecked
   expect(policies[1]).not.toHaveProperty('allow_unchecked')
 })
 
+it('does not claim custom blocking and confirms switching the only restricted rule to observe', async () => {
+  const user = userEvent.setup()
+  const policy = { ...own, personal: false, mode: 'enforce', actions: { CUSTOM: { action: 'block' } },
+    unchecked_domains: ['team'], allow_unchecked: ['image'] }
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  const config = { policies: [policy], retention_days: 7, destinations }
+  request.mockReset().mockResolvedValueOnce({ config, destinations, routes: [], version: 7 })
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
+  await user.click(screen.getByRole('button'))
+  expect(await screen.findByText('inactiveSettings')).toBeVisible()
+  expect(screen.queryByText(/CUSTOM: block/)).toBeNull()
+  await user.click(screen.getByRole('combobox', { name: 'mode' }))
+  await user.click(await screen.findByRole('option', { name: 'observe' }))
+  await user.click(screen.getByRole('button', { name: 'publish' }))
+  expect(within(screen.getByRole('alertdialog')).getByText('uncheckedRisk')).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(1)
+})
+
 it('requires a separate publish confirmation for a scoped gap losing its trusted domain', async () => {
   const user = userEvent.setup()
   const policy = { ...own, mode: 'enforce', unchecked_domains: ['team'], allow_unchecked: ['image'] }

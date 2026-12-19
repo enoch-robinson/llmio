@@ -29,6 +29,7 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 	})
 	r.GET("/coverage", privacyCoverage)
 	r.GET("/policies", privacyPolicies)
+	r.GET("/policies/:version/limits", privacyRevisionLimits)
 	r.PUT("/policies/current", savePrivacy)
 	r.POST("/preview", previewPrivacy)
 	r.POST("/validate", func(c *gin.Context) {
@@ -152,6 +153,24 @@ func privacyCoverage(c *gin.Context) {
 		}
 	}
 	common.Success(c, gin.H{"version": engine.Version, "items": result})
+}
+
+func privacyRevisionLimits(c *gin.Context) {
+	version, err := strconv.ParseUint(c.Param("version"), 10, strconv.IntSize-1)
+	if err != nil || version == 0 {
+		c.AbortWithStatus(400)
+		return
+	}
+	limits, err := service.PrivacyRevisionLimits(models.DB.WithContext(c.Request.Context()), uint(version))
+	if errors.Is(err, service.ErrRevision) {
+		c.AbortWithStatus(404)
+		return
+	}
+	if err != nil {
+		c.AbortWithStatus(503)
+		return
+	}
+	common.Success(c, limits)
 }
 
 func privacyPolicies(c *gin.Context) {

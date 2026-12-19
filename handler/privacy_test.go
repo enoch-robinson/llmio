@@ -25,6 +25,11 @@ import (
 
 func setupPrivacy(t *testing.T, url string) privacy.Config {
 	t.Helper()
+	return setupPrivacyScope(t, url, "expanded")
+}
+
+func setupPrivacyScope(t *testing.T, url, scope string) privacy.Config {
+	t.Helper()
 	setupErrstageDB(t, url)
 	db := models.DB
 	if err := db.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}); err != nil {
@@ -59,8 +64,12 @@ func setupPrivacy(t *testing.T, url string) privacy.Config {
 		InvalidateCountTokensConfig()
 	})
 	cfg := privacy.Default()
-	cfg.Policies[0].Personal = true
-	cfg.Policies[0].CredentialScope = "expanded"
+	if scope == "expanded" {
+		cfg.Policies[0].Personal = true
+		cfg.Policies[0].CredentialScope = scope
+	} else if scope != "focused" || cfg.Policies[0].CredentialScope != scope || cfg.Policies[0].Personal {
+		t.Fatalf("unexpected default privacy scope: %q personal=%t", cfg.Policies[0].CredentialScope, cfg.Policies[0].Personal)
+	}
 	cfg.Policies[0].Mode = "enforce"
 	return cfg
 }
@@ -402,17 +411,29 @@ func TestPrivacyExtraBodyAndRedirect(t *testing.T) {
 }
 
 func TestPrivacyHealingDropsAuthority(t *testing.T) {
+	t.Run("expanded", func(t *testing.T) {
+		checkHealingDropsAuthority(t, "expanded", sampleAddress, "deleted@company.cn", "deleted@")
+	})
+	t.Run("focused", func(t *testing.T) {
+		checkHealingDropsAuthority(t, "focused", exitAuth+exitTicket, exitAuth+"removed-token", "removed-token")
+	})
+}
+
+func checkHealingDropsAuthority(t *testing.T, scope, kept, removed, forbidden string) {
 	service.InvalidateSelfHealPolicy()
 	defer service.InvalidateSelfHealPolicy()
 	var attempts atomic.Int32
 	var previous atomic.Value
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte("@")) {
+		if bytes.Contains(raw, []byte("@")) || bytes.Contains(raw, []byte(exitTicket)) || bytes.Contains(raw, []byte(forbidden)) {
 			t.Errorf("sensitive data: %s", raw)
 		}
 		if attempts.Add(1) == 1 {
 			previous.Store(gjson.GetBytes(raw, "top_k").Str)
+			if !strings.Contains(gjson.GetBytes(raw, "top_k").Str, privacy.Prefix) {
+				t.Error("missing initial parameter marker")
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"message":"Unrecognized request argument supplied: top_k"}}`)
 			return
@@ -423,10 +444,11 @@ func TestPrivacyHealingDropsAuthority(t *testing.T) {
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s %s"}}],"usage":{"total_tokens":3}}`, gjson.GetBytes(raw, "messages.0.content").Str, previous.Load())
 	}))
 	defer up.Close()
-	cfg := setupPrivacy(t, up.URL)
+	cfg := setupPrivacyScope(t, up.URL, scope)
 	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"top_k":"deleted@company.cn","model"`, 1))
-	if w.Code != 200 || attempts.Load() != 2 || !strings.Contains(w.Body.String(), sampleAddress) || !strings.Contains(w.Body.String(), privacy.Prefix) || strings.Contains(w.Body.String(), "deleted@") {
+	body := fmt.Sprintf(exitMessages, kept)
+	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(body, `"model"`, fmt.Sprintf(`"top_k":%q,"model"`, removed), 1))
+	if w.Code != 200 || attempts.Load() != 2 || !strings.Contains(w.Body.String(), kept) || !strings.Contains(w.Body.String(), privacy.Prefix) || strings.Contains(w.Body.String(), forbidden) {
 		t.Fatalf("unexpected authority: %d %d %s", attempts.Load(), w.Code, w.Body.String())
 	}
 }

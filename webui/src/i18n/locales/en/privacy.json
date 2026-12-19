@@ -1,5 +1,8 @@
 {
-  "uncheckedRisk": "These policies will lose their extra domain limits for unchecked content: {{names}}. Allowed unchecked content may be sent unchanged outside previously trusted domains. Other domain limits still apply.",
+  "uncheckedRisk": "Domain limits may be relaxed or removed for these policies: {{names}}. Allowed unchecked content may be sent unchanged outside previously trusted domains.",
+  "rollbackUnchecked": "In the target version, these policies allow unchecked content to be sent unchanged without imposing a domain limit: {{names}}.",
+  "limitsFailed": "Could not verify domain limits for the target version. Try restoring it again.",
+  "expiredLink": "This policy link is no longer valid. Select a policy to edit.",
   "outbound": {
     "primary": "Primary",
     "example": "Example only. Not specified:",
@@ -176,7 +179,10 @@
   "credentialScope": "Credential detection scope",
   "focused": "Explicit credentials only",
   "expanded": "Expanded credentials (legacy behavior)",
-  "focusedHint": "Detect explicit passwords, API keys, authorization schemes and copies with clear boundaries. Variable or field names like token, seed, secret, credential, pwd and mnemonic alone are not enough. These values and unquoted assignments may be sent unchanged.",
+  "inactiveSettings": "Requests use local parsers only. Inactive or unconfirmed settings: {{items}}.",
+  "unconfirmedKind": "{{kind}} (not confirmed by the parser)",
+  "inactiveAction": "Detection off or unconfirmed",
+  "focusedHint": "Detect explicit passwords, API keys, authorization schemes and copies with clear boundaries. Variable or field names like token, seed, secret, credential, pwd and mnemonic alone are not enough. These values and unquoted assignments may be sent unchanged. Authentication parameters like token and pwd in full URLs are still protected.",
   "expandedHint": "Also infer credentials from variable and field names like token, seed, secret, credential and pwd. This can change ordinary application values.",
   "presetHint": "Changing presets resets detection, reply restoration and I/O retention. Domains, unchecked content, actions and exceptions stay as configured.",
   "sendTo": "Who receives requests",

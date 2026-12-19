@@ -205,6 +205,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 	plan := before.plan
 	base := plan
+	var restorePreflight func()
 	if base != nil && base.HasRoutes() {
 		// Publish only the terminal attempt's grants and counters back to
 		// the handler, including on a pre-dispatch rejection.
@@ -301,6 +302,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if err != nil {
 					return nil, nil, 0, nil, err
 				}
+			} else if restorePreflight != nil {
+				restorePreflight()
+				restorePreflight = nil
 			}
 
 			// 解析后的 provider 随路由缓存一起复用：配置 JSON 只在缓存填充时解一次，
@@ -464,6 +468,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						return nil, nil, 0, nil, privacy.Unavailable
 					}
 					if translator != nil || len(modelWithProvider.ExtraBody) > 0 || healed > 0 || downgraded {
+						if !base.HasRoutes() && restorePreflight == nil && retry+1 < maxRetry {
+							restorePreflight = plan.SnapshotPreflight()
+						}
 						rawBody, err = plan.Recheck(ctx, rawBody, domain, id, before.Model)
 						if err != nil {
 							return nil, nil, 0, nil, err

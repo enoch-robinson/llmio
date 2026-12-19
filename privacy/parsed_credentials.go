@@ -41,11 +41,11 @@ func parseScopedCredentials(text, key string, emit, literal credentialEmitter) {
 		return
 	}
 
-	parseCredentialRecords(text, emit)
+	parseCredentialRecords(text, focused, emit)
 }
 
 // Only complete protocol records, not substrings of arbitrary prose.
-func parseCredentialRecords(text string, emit credentialEmitter) {
+func parseCredentialRecords(text string, focused bool, emit credentialEmitter) {
 	begin := -1
 	var label string
 	for pos := 0; pos < len(text); {
@@ -53,9 +53,8 @@ func parseCredentialRecords(text string, emit credentialEmitter) {
 		start := pos
 		pos += len(line) + 1
 		line = strings.TrimSuffix(line, "\r")
-		switch line {
-		case "-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN EC PRIVATE KEY-----":
-			begin, label = start, line[11:len(line)-5]
+		if keyLabel := privateKeyLabel(line); keyLabel != "" {
+			begin, label = start, keyLabel
 			continue
 		}
 		if begin >= 0 && line == "-----END "+label+"-----" {
@@ -80,7 +79,7 @@ func parseCredentialRecords(text string, emit credentialEmitter) {
 		}
 		start += len(line) - len(strings.TrimLeft(line, " \t"))
 		if ok {
-			parseCredentialURL(raw, start, emit)
+			parseCredentialURL(raw, start, focused, emit)
 		} else if parsedJWT(raw) {
 			emit("TOKEN", "jwt_structure", start, start+len(raw))
 		}
@@ -232,7 +231,8 @@ func parseLiteralRecords(raw, decoded string, offset int, emit credentialEmitter
 		}
 		return i
 	}
-	parseCredentialRecords(decoded, func(kind, rule string, a, b int) {
+	// Nested protocol records are only parsed in focused scope.
+	parseCredentialRecords(decoded, true, func(kind, rule string, a, b int) {
 		if raw != decoded {
 			if a < pos {
 				source, pos = 0, 0
@@ -293,7 +293,44 @@ func emitHTTPAuth(value string, offset int, structured bool, emit credentialEmit
 	return true
 }
 
-func parseCredentialURL(raw string, offset int, emit credentialEmitter) {
+func privateKeyLabel(line string) string {
+	switch line {
+	case "-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN EC PRIVATE KEY-----":
+		return line[11 : len(line)-5]
+	}
+	return ""
+}
+
+func parseCredentialURL(raw string, offset int, focused bool, emit credentialEmitter) {
+	if focused {
+		parseURLComponents(raw, offset, seedProtocol, emit)
+		return
+	}
+	parseURLComponents(raw, offset, nil, emit)
+}
+
+// A rendering seed is not a credential by name. Preserve whole-value URL
+// protection for an independently valid record, without following seed chains.
+func seedProtocol(value string) bool {
+	if parsedJWT(value) {
+		return true
+	}
+	name, payload, ok := strings.Cut(value, ":")
+	if !ok {
+		first, _, _ := strings.Cut(value, "\n")
+		label := privateKeyLabel(strings.TrimSuffix(first, "\r"))
+		return label != "" && parsedPrivateKey(value, label)
+	}
+	found := false
+	record := func(string, string, int, int) { found = true }
+	if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Proxy-Authorization") {
+		return emitHTTPAuth(payload, 0, false, record)
+	}
+	parseURLComponents(value, 0, func(string) bool { return false }, record)
+	return found
+}
+
+func parseURLComponents(raw string, offset int, acceptSeed func(string) bool, emit credentialEmitter) {
 	if strings.ContainsAny(raw, " \t\r\n") {
 		return
 	}
@@ -335,7 +372,8 @@ func parseCredentialURL(raw string, offset int, emit credentialEmitter) {
 			case "token", "access_token", "refresh_token", "id_token":
 				kind = "TOKEN"
 			}
-			if _, err := url.QueryUnescape(value); err == nil {
+			decoded, err := url.QueryUnescape(value)
+			if err == nil && (acceptSeed == nil || !strings.EqualFold(field, "seed") || acceptSeed(decoded)) {
 				emit(kind, "url_credential", start, start+len(value))
 			}
 		}

@@ -192,6 +192,18 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
 
 export const isGlobal = (policy: Policy) => !Object.values(policy.bind).some(values => values?.length)
 
+// Request parsers in privacy/parsed.go dispatch each kind to one detector.
+export const parsedKinds = new Map<string, 'secrets' | 'personal' | 'infrastructure'>([
+  ['API_KEY', 'secrets'], ['SECRET', 'secrets'], ['PRIVATE_KEY', 'secrets'], ['TOKEN', 'secrets'],
+  ['PASSWORD', 'secrets'], ['DB_PASSWORD', 'secrets'], ['EMAIL', 'personal'], ['PHONE', 'personal'],
+  ['CARD', 'personal'], ['ID', 'personal'], ['INFRA', 'infrastructure'],
+])
+
+export function detectsKind(policy: Partial<Policy>, kind: string) {
+  const detector = parsedKinds.get(kind)
+  return !!detector && !!policy[detector]
+}
+
 export const optionalPersonal = {
   names: { field: 'omit_names', kind: 'PERSON' },
   addresses: { field: 'omit_addresses', kind: 'ADDRESS' },
@@ -251,15 +263,50 @@ export function privacyPublishOptions(snapshot: Snapshot, payload: { config: Con
   }
 }
 
-export function removedGapLimits(before: Config, after: Config) {
-  const removed = before.policies.filter(p => p.unchecked_domains?.length &&
-    !after.policies.some(next => next.name === p.name && next.unchecked_domains?.length))
-  // A JSON edit may rename and reorder rules at once. Include new names when
-  // an old restricted policy disappears, rather than relying on array indices.
-  const renamed = removed.some(p => !after.policies.some(next => next.name === p.name))
-  return after.policies.filter(p => p.allow_unchecked?.length && !p.unchecked_domains?.length &&
-    (removed.some(old => old.name === p.name) || (renamed && !before.policies.some(old => old.name === p.name))))
-    .map(p => p.name)
+type LimitPolicy = Pick<Policy, 'name' | 'mode' | 'bind' | 'domains' | 'unchecked_domains' |
+  'allow_unchecked' | 'association_ids' | 'actions'> & Partial<Pick<Policy, 'secrets' | 'personal' | 'infrastructure'>>
+type Limits = { policies: LimitPolicy[]; destinations: Pick<Endpoint, 'provider_id' | 'domain'>[] | null }
+export type VersionLimits = Limits & { version: number }
+
+const bindingKeys = ['models', 'auth_key_ids', 'provider_ids', 'association_ids'] as const
+
+function covers(policy: LimitPolicy, old: LimitPolicy) {
+  return bindingKeys.every(k => {
+    const bound: (number | string)[] = policy.bind?.[k] ?? []
+    const previous = old.bind?.[k]
+    return !bound.length || (previous?.length && previous.every(value => bound.includes(value)))
+  })
+}
+
+export function removedGapLimits(before: Config, after: Config | VersionLimits) {
+  const added = after.policies.filter(p => !before.policies.some(old => old.name === p.name))
+  const missing = before.policies.filter(p => !after.policies.some(next => next.name === p.name))
+  const newDomains = new Set(after.destinations?.filter(d => !before.destinations?.some(old =>
+    old.provider_id === d.provider_id && old.domain === d.domain)).map(d => d.domain))
+  return before.policies.flatMap(old => {
+    if (old.mode !== 'enforce') return []
+    const next = after.policies.find(p => p.name === old.name) ??
+      (missing.length === 1 && added.length === 1 && covers(added[0], old) && covers(old, added[0]) ? added[0] : undefined)
+    const changedScope = !next || next.mode !== 'enforce' ||
+      !covers(next, old) || !covers(old, next) ||
+      (old.association_ids?.length ?? 0) !== (next.association_ids?.length ?? 0) ||
+      old.association_ids?.some(id => !next.association_ids?.includes(id))
+    const relaxed = (domains?: string[], replacement?: string[]) => !!domains?.length &&
+      (changedScope || !replacement?.length || replacement.some(d => !domains.includes(d) || newDomains.has(d)))
+    const risk = relaxed(old.domains, next?.domains) ||
+      // Warn on an explicit relaxation. If the policy disappears, gaps
+      // can still pass unless a covering enforcement rejects them.
+      (relaxed(old.unchecked_domains, next?.unchecked_domains) &&
+        old.allow_unchecked?.some(k => (next?.mode === 'enforce' && next.allow_unchecked?.includes(k)) ||
+          !after.policies.some(p => p.mode === 'enforce' && !p.allow_unchecked?.includes(k) && covers(p, old)))) ||
+      Object.entries(old.actions ?? {}).some(([kind, action]) => {
+        const replacement = next?.actions?.[kind]
+        const enabled = next && detectsKind(next, kind)
+        return action.action === 'trusted_only' && detectsKind(old, kind) && relaxed(action.domains,
+          enabled && replacement?.action === 'trusted_only' ? replacement.domains : undefined)
+      })
+    return risk ? [next?.name ?? old.name] : []
+  })
 }
 
 export function nextPolicyName(config: Config, prefix: string) {

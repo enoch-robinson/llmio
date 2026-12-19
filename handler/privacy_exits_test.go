@@ -154,51 +154,61 @@ func exitRoutes() []exitRoute {
 // Capture real process descriptors, including output from the router, database
 // and background writer. Never change the parent's global logger or file handles.
 func TestPrivacyExitMatrix(t *testing.T) {
-	if os.Getenv("LLMIO_TEST_EXIT_CHILD") != "1" {
-		// This watchdog covers all nine serial SQLite fixtures, including
-		// migrations. Individual network and cancellation checks time out
-		// separately; slow fsyncs must not consume the whole matrix budget.
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrivacyExitMatrix$", "-test.v")
-		cmd.Env = append(os.Environ(), "LLMIO_TEST_EXIT_CHILD=1")
-		output, err := cmd.CombinedOutput()
-		checkPrivateExit(t, "stdout/stderr", string(output))
-		if ctx.Err() != nil {
-			t.Fatalf("exit matrix child exceeded its total budget: %v", ctx.Err())
+	scope := os.Getenv("LLMIO_TEST_EXIT_CHILD")
+	if scope == "" {
+		for _, mode := range []string{"expanded", "focused"} {
+			t.Run(mode, func(t *testing.T) { captureExitMatrix(t, mode) })
 		}
-		if err != nil || !bytes.Contains(output, []byte("falling back to backup")) || !bytes.Contains(output, []byte("/v1/chat/completions")) {
-			if t.Failed() {
-				t.Fatal("child failed; output withheld")
-			}
-			t.Fatalf("incomplete capture: %v\n%s", err, output)
-		}
-		for _, tc := range exitRoutes() {
-			if !bytes.Contains(output, []byte(tc.client.route)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/"+tc.name+" ")) {
-				t.Fatal("missing child capture", tc.name)
-			}
-			t.Logf("%s: proxy, primary, backup, client, inflight, process logs, decoded IO and management clean", tc.name)
-		}
-		if !bytes.Contains(output, []byte(countExitRoute)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/count_tokens ")) {
-			t.Fatal("missing count capture")
-		}
-		if !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/locked_writer_cancel ")) {
-			t.Fatal("missing concurrent fault capture")
-		}
-		t.Log("slow reader canceled under SQLite lock; busy=1 pack_errors=1 billing=2 audit=2 sanitized TEXT=1")
-		t.Log("count_tokens: count-only response, malformed upstream, redirect, block, revocation and audit clean")
 		return
 	}
 	gin.SetMode(gin.ReleaseMode)
 	t.Setenv("DB_COMPRESS", "true")
 	for _, tc := range exitRoutes() {
-		t.Run(tc.name, func(t *testing.T) { checkGenerationExits(t, tc.client, tc.upstream) })
+		t.Run(tc.name, func(t *testing.T) { checkGenerationExits(t, tc.client, tc.upstream, scope) })
 	}
-	t.Run("count_tokens", checkCountExits)
-	t.Run("locked_writer_cancel", checkLockedWriterCancel)
+	if scope == "expanded" {
+		t.Run("count_tokens", checkCountExits)
+		t.Run("locked_writer_cancel", checkLockedWriterCancel)
+	}
 }
 
-func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
+func captureExitMatrix(t *testing.T, scope string) {
+	// Each scope has its own watchdog for serial SQLite migrations.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPrivacyExitMatrix$", "-test.v")
+	cmd.Env = append(os.Environ(), "LLMIO_TEST_EXIT_CHILD="+scope)
+	output, err := cmd.CombinedOutput()
+	checkPrivateExit(t, "stdout/stderr", string(output))
+	if ctx.Err() != nil {
+		t.Fatalf("exit matrix child exceeded its total budget: %v", ctx.Err())
+	}
+	if err != nil || !bytes.Contains(output, []byte("falling back to backup")) || !bytes.Contains(output, []byte("/v1/chat/completions")) {
+		if t.Failed() {
+			t.Fatal("child failed; output withheld")
+		}
+		t.Fatalf("incomplete capture: %v\n%s", err, output)
+	}
+	for _, tc := range exitRoutes() {
+		if !bytes.Contains(output, []byte(tc.client.route)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/"+tc.name+" ")) {
+			t.Fatal("missing child capture", tc.name)
+		}
+		t.Logf("%s: proxy, primary, backup, client, inflight, process logs, decoded IO and management clean", tc.name)
+	}
+	if scope == "focused" {
+		return
+	}
+	if !bytes.Contains(output, []byte(countExitRoute)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/count_tokens ")) {
+		t.Fatal("missing count capture")
+	}
+	if !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/locked_writer_cancel ")) {
+		t.Fatal("missing concurrent fault capture")
+	}
+	t.Log("slow reader canceled under SQLite lock; busy=1 pack_errors=1 billing=2 audit=2 sanitized TEXT=1")
+	t.Log("count_tokens: count-only response, malformed upstream, redirect, block, revocation and audit clean")
+}
+
+func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	bridged := tc.style != up.style
 	var primaryCalls, proxyCalls, backupCalls atomic.Int32
 	var rateLimited atomic.Bool
@@ -290,7 +300,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 		fmt.Fprintf(w, up.reply, exitInput(body, up.inputPath))
 	}))
 	defer backup.Close()
-	cfg := setupPrivacy(t, primary.URL)
+	cfg := setupPrivacyScope(t, primary.URL, scope)
 	db := models.DB
 	must := func(err error) {
 		t.Helper()

@@ -1,5 +1,8 @@
 {
-  "uncheckedRisk": "以下策略將取消未檢查內容的專用網域限制：{{names}}。允許的未檢查內容可能原樣送往原可信網域以外的目標。其他網域限制仍然生效。",
+  "uncheckedRisk": "以下策略可能放寬網域限制或取消未檢查內容的專用網域限制：{{names}}。允許的未檢查內容可能原樣送往原可信網域以外的目標。",
+  "rollbackUnchecked": "目標版本中，以下策略允許未檢查內容原樣送出，且本身未限制目標網域：{{names}}。",
+  "limitsFailed": "無法核對目標版本的網域限制。請重試還原操作。",
+  "expiredLink": "策略連結已失效，請重新選擇要編輯的策略。",
   "outbound": {
     "primary": "主線路",
     "example": "結果僅供示例。未指定：",
@@ -176,7 +179,10 @@
   "credentialScope": "憑證辨識範圍",
   "focused": "僅明確憑證",
   "expanded": "擴大憑證辨識（相容舊策略）",
-  "focusedHint": "辨識明確的密碼、API Key、授權協定等憑證及邊界完整的副本。不依 token、seed、secret、credential、pwd、mnemonic 等變數或欄位名稱推測。這些值和未加引號的直接賦值可能原樣送出。",
+  "inactiveSettings": "請求僅使用本機解析器。未生效或無法確認的設定：{{items}}。",
+  "unconfirmedKind": "{{kind}}（解析器無法確認）",
+  "inactiveAction": "偵測已關閉或無法確認",
+  "focusedHint": "辨識明確的密碼、API Key、授權協定等憑證及邊界完整的副本。不依 token、seed、secret、credential、pwd、mnemonic 等變數或欄位名稱推測。這些值和未加引號的直接賦值可能原樣送出。完整 URL 中的 token、pwd 等驗證參數仍受保護。",
   "expandedHint": "除了明確憑證，也依 token、seed、secret、credential、pwd 等變數或欄位名稱辨識，可能改動一般業務值。",
   "presetHint": "切換方案會重設偵測項目、回覆還原與 IO 保留設定。信任網域、未檢查內容、處理規則與例外不變。",
   "sendTo": "送給誰",

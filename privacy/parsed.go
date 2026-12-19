@@ -10,6 +10,24 @@ import (
 	"unicode/utf8"
 )
 
+// Nested records retain their protocol rule independently of the grammar
+// that decoded the enclosing literal.
+type literalSource uint8
+
+const (
+	literalNone literalSource = iota
+	literalJSON
+	literalCode
+)
+
+func (s *scanner) literalEmitter(emit credentialEmitter, source literalSource) credentialEmitter {
+	return func(kind, rule string, start, end int) {
+		s.literalSource = source
+		emit(kind, rule, start, end)
+		s.literalSource = literalNone
+	}
+}
+
 // Parse each enabled scope once, then apply its policies independently.
 // Only the parsers supply spans. Syntax preconditions below can skip work,
 // but cannot produce a finding or switch to a legacy detector.
@@ -83,7 +101,7 @@ func (s *scanner) parsed(text, key string) error {
 					break
 				}
 				// Fragments around a marker are not independent literals.
-				s.embeddedLiteral = false
+				s.literalSource = literalNone
 				if start < tag.start {
 					dispatch(kind, rule, start, tag.start)
 				}
@@ -108,17 +126,16 @@ func (s *scanner) parsed(text, key string) error {
 			pass.focused = true
 			clear(pass.seen)
 			// Only the grammar can attest an escaped literal.
-			literal := emit
+			jsonLiteral, codeLiteral := emit, emit
 			if strings.Contains(text, `\`) {
-				literal = func(kind, rule string, start, end int) {
-					s.embeddedLiteral = true
-					emit(kind, rule, start, end)
-					s.embeddedLiteral = false
+				jsonLiteral = s.literalEmitter(emit, literalJSON)
+				if code {
+					codeLiteral = s.literalEmitter(emit, literalCode)
 				}
 			}
-			parseScopedCredentials(input, key, emit, literal)
+			parseScopedCredentials(input, key, emit, jsonLiteral)
 			if code && s.err == nil {
-				parseScopedCode(text, emit, literal)
+				parseScopedCode(text, emit, codeLiteral)
 			}
 		}
 		s.plan.Profile.Credentials += time.Since(at)
@@ -154,7 +171,13 @@ func (s *scanner) rememberLiteralAlias(text string, start, end int) {
 		}
 		value = v
 	case "structured_field", "http_auth", "jwt_structure", "private_key", "url_credential":
-		if json.Unmarshal([]byte(`"`+raw+`"`), &value) != nil {
+		if s.literalSource == literalCode {
+			v, err := strconv.Unquote(`"` + raw + `"`)
+			if err != nil {
+				return
+			}
+			value = v
+		} else if json.Unmarshal([]byte(`"`+raw+`"`), &value) != nil {
 			return
 		}
 	default:

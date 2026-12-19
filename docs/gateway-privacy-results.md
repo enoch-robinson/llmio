@@ -27,7 +27,9 @@
 - [网关出口回归](../handler/privacy_agent_test.go)使用本地模拟上游，检查开发历史和工具参数不变、密码出站遮盖、正文还原而未授权工具不还原；纯文本走主路，未检查图片仅走可信备路，备路失败或停用返回 503，不转发至主路。
 - Chromium 桌面 1440×900、移动视口 390×844 使用**合成 API 响应**验证设置、409 冲突、改投和审计复制。两端各完成 18 次剪贴板断言，覆盖默认脱敏、显式选择一次原文及随后恢复脱敏。
 
-仓库内复核：见[检测回归命令](gateway-privacy.md#检测回归门禁)、[凭据范围](../privacy/focused_test.go)、[试算改写](../handler/privacy_preview_changes_test.go)和[审计复制](../webui/src/components/privacy-audit.test.tsx)。运行 `go test ./handler -count=1 -v -run '^TestPrivacy(Agent|Guidance|PreviewChanges)'`；逐文档命令分别加 `--credential-scope expanded`、`--credential-scope focused`。这些回归不包含临时的 13 任务对照工具。
+仓库内复核：见[检测回归命令](gateway-privacy.md#检测回归门禁)、[凭据范围](../privacy/focused_test.go)、[试算改写](../handler/privacy_preview_changes_test.go)和[审计复制](../webui/src/components/privacy-audit.test.tsx)。运行 `go test ./handler -count=1 -v -run '^TestPrivacy(Agent|Guidance|PreviewChanges)'`；逐文档命令分别加 `--credential-scope expanded`、`--credential-scope focused`。
+
+后续补入的 [13 任务合成回放脚本](../tools/privacy/replay_development.py)可在仓库根目录运行：`python3 -B tools/privacy/replay_development.py`（需缓存 Go 依赖）。仅比较当前代码在 `personal=false` 下的 `focused` 与 `expanded`，不重跑历史版本或个人信息开启组。上表保留当时实测值，不代表当前版本验收结果。
 
 ## 2026-12-12 · 历史验收（以下结论仅适用于当时版本）
 

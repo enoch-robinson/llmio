@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	encodingpem "encoding/pem"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -89,6 +90,73 @@ func TestFocusedHistoryAndForwarding(t *testing.T) {
 	}
 }
 
+func TestFocusedURLQueryScope(t *testing.T) {
+	for _, scope := range []string{"focused", "expanded", ""} {
+		cfg := policy()
+		cfg.CredentialScope = scope
+		e := engineFor(t, cfg)
+		for _, field := range []string{"seed", "mnemonic", "credential", "secret", "%53eed", "token", "pwd"} {
+			raw := `{"text":"https://example.test/render?` + field + `=test","note":"test"}`
+			p := e.Match(1, "m")
+			out := inspect(t, p, raw)
+			if scope == "focused" && (field == "seed" || field == "%53eed") {
+				if string(out) != raw {
+					t.Errorf("%q %s: %s", scope, field, out)
+				}
+			} else if tag := p.known["test"]; tag == "" || string(out) != strings.ReplaceAll(raw, "test", tag) {
+				t.Errorf("%q %s: %s", scope, field, out)
+			}
+		}
+	}
+}
+
+func TestFocusedURLSeedProtocol(t *testing.T) {
+	for _, value := range []string{"https://example.test/?seed=Authorization%3A+Bearer+if", "not Authorization: Bearer if"} {
+		raw := `{"text":"https://example.test/?seed=` + url.QueryEscape(value) + `","note":"if"}`
+		p := engineFor(t, focusedPolicy()).Match(1, "m")
+		if out := inspect(t, p, raw); string(out) != raw {
+			t.Errorf("accepted nested or partial protocol: %s", out)
+		}
+	}
+	for _, value := range []string{
+		"Authorization: Bearer protocolOnly",
+		"https://alice:protocolOnly@example.test",
+		"eyJhbGciOiJIUzI1NiJ9.e30.YWJj",
+	} {
+		raw := `{"text":"https://example.test/?seed=` + url.QueryEscape(value) + `","note":"copy ` + value + `"}`
+		p := engineFor(t, focusedPolicy()).Match(1, "m")
+		out := inspect(t, p, raw)
+		if bytes.Contains(out, []byte(url.QueryEscape(value))) || bytes.Contains(out, []byte(value)) {
+			t.Errorf("missed seed protocol: %s", out)
+		}
+	}
+}
+
+func TestFocusedCodeProtocolAlias(t *testing.T) {
+	for _, literal := range []string{`\x69f`, `\u0069f`} {
+		src := strings.Repeat(" ", 2100) + `const token = "Authorization: Bearer ` + literal + `";`
+		raw, err := json.Marshal(map[string]string{"text": src, "note": "if"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := engineFor(t, focusedPolicy())
+		for i := range 2 {
+			p := e.Match(1, "m")
+			out := inspect(t, p, string(raw))
+			tag := p.known["if"]
+			if p.Profile.Reused != i || tag == "" || p.values[tag].Kind != "MIXED" || gjson.GetBytes(out, "note").Str != tag ||
+				gjson.GetBytes(out, "text").Str != strings.Replace(src, literal, p.known[literal], 1) || p.known[literal] == "" {
+				t.Errorf("%s replay=%d note=%q masks=%d", literal, i, gjson.GetBytes(out, "note").Str, p.Masked)
+			}
+		}
+		p := e.Match(1, "m")
+		out, err := p.Recheck(t.Context(), raw, "", 1, "m")
+		if err != nil || gjson.GetBytes(out, "note").Str != "[REDACTED]" || gjson.GetBytes(out, "text").Str != strings.Replace(src, literal, "[REDACTED]", 1) || len(p.values) != 0 {
+			t.Errorf("%s recheck=%v note=%q", literal, err, gjson.GetBytes(out, "note").Str)
+		}
+	}
+}
+
 func TestFocusedAliases(t *testing.T) {
 	for _, src := range []string{
 		`https://user:%69f@example.test`,
@@ -145,6 +213,7 @@ func TestFocusedNoAliasFromMarkerFragment(t *testing.T) {
 	for _, src := range []string{
 		`{"password":"\u0069f` + tag + `suffix"}`,
 		`{"password":"prefix` + tag + `\u0069f"}`,
+		`const token="https://h/?api_key=prefix` + tag + `\u0069f";`,
 	} {
 		raw, err := json.Marshal(map[string]string{"text": src, "note": "if"})
 		if err != nil {

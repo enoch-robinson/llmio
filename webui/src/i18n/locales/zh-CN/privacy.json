@@ -1,5 +1,8 @@
 {
-  "uncheckedRisk": "以下策略将取消未检查内容的专用域限制：{{names}}。允许的未检查内容可能原样发往原可信域以外的目标。其他域限制仍然生效。",
+  "uncheckedRisk": "以下策略可能放宽域限制或取消未检查内容的专用域限制：{{names}}。允许的未检查内容可能原样发往原可信域以外的目标。",
+  "rollbackUnchecked": "目标版本中，以下策略允许未检查内容原样外发，且自身未限制目标域：{{names}}。",
+  "limitsFailed": "无法核对目标版本的域限制。请重试恢复操作。",
+  "expiredLink": "策略链接已失效，请重新选择要编辑的策略。",
   "outbound": {
     "primary": "主线路",
     "example": "结果仅作示例。未指定：",
@@ -176,7 +179,10 @@
   "credentialScope": "凭据识别范围",
   "focused": "仅明确凭据",
   "expanded": "扩展凭据识别（兼容旧策略）",
-  "focusedHint": "识别明确的密码、API Key、授权协议等凭据及边界完整的副本。不凭 token、seed、secret、credential、pwd、mnemonic 等变量名或字段名推测。这些值和无引号的裸赋值可能原样外发。",
+  "inactiveSettings": "请求仅使用本地解析器。未生效或无法确认的设置：{{items}}。",
+  "unconfirmedKind": "{{kind}}（解析器无法确认）",
+  "inactiveAction": "检测已关闭或无法确认",
+  "focusedHint": "识别明确的密码、API Key、授权协议等凭据及边界完整的副本。不凭 token、seed、secret、credential、pwd、mnemonic 等变量名或字段名推测。这些值和无引号的裸赋值可能原样外发。完整 URL 中的 token、pwd 等认证参数仍受保护。",
   "expandedHint": "除明确凭据外，也根据 token、seed、secret、credential、pwd 等变量名或字段名识别，可能改动普通业务值。",
   "presetHint": "切换方案会重设检测项、回复还原和 IO 留存。可信域、未检查内容、处理规则与例外不变。",
   "sendTo": "发给谁",

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { AlertCircle, Check, ChevronDown, CircleHelp, Database, Eye, FlaskConical, LockKeyhole, RefreshCw, ScanSearch, ShieldCheck, ShieldOff, TextSearch, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import { includesPersonal, optionalPersonal, presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
+import { detectsKind, includesPersonal, optionalPersonal, parsedKinds, presetOf, presets, uncheckedKinds, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { PrivacyPicker } from './privacy-picker'
 import { Switch } from './ui/switch'
@@ -92,7 +92,7 @@ export function PrivacyConfirm({ open, action, description, cancel, confirm }: {
   const { t } = useTranslation('common')
   return (
     <AlertDialog open={open} onOpenChange={value => { if (!value) cancel() }}>
-      <AlertDialogContent>
+      <AlertDialogContent className="max-h-[90dvh] overflow-y-auto [overflow-wrap:anywhere]">
         <AlertDialogHeader>
           <AlertDialogTitle>{action}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
@@ -306,9 +306,24 @@ export function PolicyControls({ policy, change, domains, children, expert }: Po
         {policy.personal && <DetectionSwitches policy={policy} change={change} logs />}
         {children}
       </PrivacySection>}
-      {enforce && <PolicyResult policy={policy} />}
+      {enforce ? <PolicyResult policy={policy} /> : <InactiveSettings policy={policy} />}
     </>
   )
+}
+
+function InactiveSettings({ policy }: { policy: Policy }) {
+  const { t } = useTranslation('privacy')
+  const items = [
+    !!policy.rules?.length && t('rule'),
+    policy.ner && policy.ner !== 'off' && 'NER',
+    policy.unlabeled_credentials && t('unlabeled_credentials'),
+    !!policy.hex_credential_fields?.length && t('hexFields'),
+    ...Object.keys(policy.actions ?? {}).filter(kind => !detectsKind(policy, kind))
+      .map(kind => parsedKinds.has(kind) ? kind : t('unconfirmedKind', { kind })),
+  ].filter(Boolean)
+  return items.length ? <p className="text-xs text-status-warning-ink [overflow-wrap:anywhere]">
+    {t('inactiveSettings', { items: items.join(' · ') })}
+  </p> : null
 }
 
 export function PolicyResult({ policy }: { policy: Policy }) {
@@ -318,7 +333,7 @@ export function PolicyResult({ policy }: { policy: Policy }) {
     policy.personal && t('personal'), policy.infrastructure && t('infrastructure'),
     policy.ocr && 'OCR',
   ].filter(Boolean).join(' · ')
-  const actions = Object.entries(policy.actions ?? {})
+  const actions = Object.entries(policy.actions ?? {}).filter(([kind]) => detectsKind(policy, kind))
   return (
     <div className="grid gap-1 rounded-md bg-muted p-3 text-sm [overflow-wrap:anywhere]" aria-live="polite">
       <strong>{t(policy.mode === 'off' ? 'ifEnforced' : 'policyResult')}</strong>
@@ -329,6 +344,7 @@ export function PolicyResult({ policy }: { policy: Policy }) {
         ? `${policy.allow_unchecked.map(k => t(`reason.${k}`)).join(', ')} → ${policy.unchecked_domains?.join(', ') || t('noExtraLimit')}`
         : t('rejectAll')}</p>
       <p>{t('modify')} · {result || t('noDetection')}</p>
+      <InactiveSettings policy={policy} />
       {!!actions.length && <p>{t('actions')} · {actions.map(([k, a]) =>
         `${k}: ${t(a.action)}${a.action === 'trusted_only' ? ` (${a.domains?.join(', ') || t('chooseDomain')})` : ''}`).join(' · ')}</p>}
       <p>{t('keep')} · {t(policy.retention === 'sanitized' ? 'logAllowed' : 'metadataOnly')}</p>

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot } from './privacy'
+import { includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
 
 const config: Config = {
   policies: [{ name: 'default', bind: {}, mode: 'enforce', ...presets.strict }],
@@ -58,6 +58,60 @@ it('negotiates support against the published snapshot for replacements, batch ap
   expect(removedGapLimits(restricted, { ...config, policies: [
     { ...restricted.policies[1], name: 'renamed', unchecked_domains: [] }, config.policies[0],
   ] })).toEqual(['renamed'])
+})
+
+it('tracks restrictions across stacked policies, scope changes and domain remapping', () => {
+  const a: Config['policies'][number] = { ...config.policies[0], name: 'A', allow_unchecked: ['image'] }
+  const b = { ...a, name: 'B', unchecked_domains: ['internal'] }
+  const before = { ...config, policies: [a, b] }
+  for (const patch of [{ unchecked_domains: [] }, { mode: 'observe' }, { mode: 'off' },
+    { unchecked_domains: ['office'] }, { unchecked_domains: ['internal', 'external'] },
+    { bind: { models: ['chat'] } }] as Partial<typeof b>[]) {
+    expect(removedGapLimits(before, { ...config, policies: [a, { ...b, ...patch }] })).toEqual(['B'])
+  }
+  expect(removedGapLimits(before, { ...config, policies: [a] })).toEqual(['B'])
+  expect(removedGapLimits(before, { ...config, policies: [b, a] })).toEqual([])
+  const ordinary = { ...a, domains: ['internal', 'office'] }
+  const limits = { ...config, policies: [ordinary] }
+  expect(removedGapLimits(limits, { ...config, policies: [a] })).toEqual(['A'])
+  expect(removedGapLimits(limits, { ...config, policies: [{ ...ordinary, domains: ['office'] }] })).toEqual([])
+  expect(removedGapLimits(limits, { ...limits, destinations: [
+    { provider_id: 9, domain: 'office', protocol: 'chat', base_url: 'https://example.org' },
+  ] })).toEqual(['A'])
+})
+
+it('warns when the last enforcing limit disappears unless a covering policy rejects the gap', () => {
+  const b: Config['policies'][number] = { ...config.policies[0], name: 'B', bind: { models: ['chat', 'code'] },
+    unchecked_domains: ['internal'], allow_unchecked: ['image'] }
+  const only = { ...config, policies: [b] }
+  for (const policies of [[], [{ ...b, mode: 'off' as const }], [{ ...b, mode: 'observe' as const }],
+    [{ ...b, bind: { models: ['chat'] } }], [{ ...config.policies[0], bind: { models: ['other'] } }]]) {
+    expect(removedGapLimits(only, { ...config, policies })).toEqual(['B'])
+  }
+  expect(removedGapLimits(only, config)).toEqual([])
+  expect(removedGapLimits(only, { ...config, policies: [{ ...b, allow_unchecked: [], unchecked_domains: [] }] })).toEqual([])
+})
+
+it('checks active trusted actions when a detector is switched off', () => {
+  const p: Config['policies'][number] = { ...config.policies[0], actions: {
+    EMAIL: { action: 'trusted_only', domains: ['internal'] },
+    CUSTOM: { action: 'trusted_only', domains: ['internal'] },
+  } }
+  const before = { ...config, policies: [p] }
+  const after = { ...config, policies: [{ ...p, personal: false }] }
+  expect(removedGapLimits(before, after)).toEqual(['default'])
+  expect(removedGapLimits(after, config)).toEqual([])
+})
+
+it('warns when rollback keeps TOKEN trusted_only but omits the disabled secrets detector', () => {
+  const actions = { TOKEN: { action: 'trusted_only' as const, domains: ['internal'] } }
+  const before = { ...config, policies: [{ ...config.policies[0], actions }] }
+  const target: VersionLimits = { version: 5, destinations: [], policies: [
+    { name: 'default', mode: 'enforce', bind: {}, actions },
+  ] }
+  expect(removedGapLimits(before, target)).toEqual(['default'])
+  target.policies[0].secrets = true
+  expect(removedGapLimits(before, target)).toEqual([])
 })
 
 it('does not authorize stale, missing or empty trusted destinations', () => {

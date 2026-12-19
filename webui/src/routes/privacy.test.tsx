@@ -170,6 +170,22 @@ it('skips observed images when choosing audit reasons but keeps partial status a
   expect(row('blocked')).toHaveTextContent('result 图片（远程或未启用 OCR） · v1')
 })
 
+it.each(['version=2&index=1', 'version=3&index=', 'version=3&index=2', 'version=3&index=0.0'])(
+  'requires manual selection for an invalid policy link: %s', async query => {
+    const user = userEvent.setup()
+    const entry = '/privacy?' + query
+    window.history.replaceState({}, '', entry)
+    request.mockResolvedValueOnce(snapshot(3, ['default', 'beta'])).mockResolvedValueOnce(health)
+    renderPage(entry)
+    const select = await screen.findByRole('combobox', { name: '策略' })
+    expect(screen.getByRole('alert')).toHaveTextContent(/链接已失效.*重新选择/)
+    expect(screen.queryByRole('textbox', { name: '策略名称' })).toBeNull()
+    await user.click(select)
+    await user.click(await screen.findByRole('option', { name: /beta/ }))
+    expect(screen.getByRole('textbox', { name: '策略名称' })).toHaveValue('beta')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
 it('keeps the selected policy by name across reload and honors a version-matched deep link', async () => {
   const user = userEvent.setup()
   let current = snapshot(3, ['default', 'beta', 'alpha'])
@@ -188,6 +204,22 @@ it('keeps the selected policy by name across reload and honors a version-matched
   await user.click(screen.getByRole('button', { name: '重新加载' }))
   await waitFor(() => expect(calls('/privacy/policies')).toBe(2))
   await waitFor(() => expect(screen.getByRole('combobox', { name: '策略' })).toHaveTextContent('beta · 保护'))
+})
+
+it('separates inactive request settings from parsed actions in global and advanced views', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(3, ['default'])
+  Object.assign(current.config.policies[0], {
+    personal: false, ner: 'optional', rules: [{ kind: 'CUSTOM', word: 'sample' }, { kind: 'TOKEN', word: 'test' }],
+    actions: Object.fromEntries(['CUSTOM', 'PERSON', 'EMAIL', 'INFRA', 'TOKEN', 'FUTURE'].map(k => [k, { action: 'block' }])),
+  })
+  request.mockResolvedValueOnce(current).mockResolvedValueOnce(health)
+  renderPage()
+  for (const advanced of [false, true]) {
+    if (advanced) await user.click(screen.getByRole('tab', { name: '高级策略' }))
+    expect(await screen.findByText(/TOKEN: 拦截/)).not.toHaveTextContent(/CUSTOM|PERSON|EMAIL|INFRA/)
+    expect(screen.getByText(/请求.*未生效.*自定义.*NER.*CUSTOM.*PERSON.*EMAIL.*INFRA.*FUTURE.*无法确认/)).toBeVisible()
+  }
 })
 
 it('retains legacy settings but only warns about an unavailable worker for OCR', async () => {
@@ -339,6 +371,83 @@ it('restricts registered destinations and explicitly allowed gaps independently,
   const body = JSON.parse(String(request.mock.calls[2][1]?.body))
   expect(body).not.toHaveProperty('supports_unchecked_domains')
   expect(body.config.policies[0]).toEqual({ ...current.config.policies[0], domains: ['office'], unchecked_domains: ['internal'], allow_unchecked: ['image'] })
+})
+
+it('warns about a removed stacked limit in a validated JSON draft', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(8, ['A', 'B'])
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  Object.assign(current.config.policies[0], { allow_unchecked: ['image'] })
+  Object.assign(current.config.policies[1], { allow_unchecked: ['image'], domains: ['team'] })
+  const config = { ...current.config, policies: [current.config.policies[0]], destinations: null }
+  request.mockResolvedValueOnce({ ...current, destinations, config: { ...current.config, destinations } })
+    .mockResolvedValueOnce(health).mockResolvedValueOnce({ config })
+  renderPage()
+  await user.click(await screen.findByRole('tab', { name: '高级策略' }))
+  await user.click(screen.getByRole('button', { name: 'JSON 编辑器' }))
+  const editor = screen.getByRole('textbox', { name: 'JSON 编辑器' })
+  await user.clear(editor)
+  await user.paste(JSON.stringify(config))
+  await user.click(screen.getByRole('button', { name: '应用到草稿' }))
+  await user.click(screen.getByRole('button', { name: '发布策略' }))
+  expect(await screen.findByRole('alertdialog')).toHaveTextContent(/放宽域限制.*B.*原样/)
+  expect(calls('/privacy/policies/current')).toBe(0)
+})
+
+it('does not warn for identical rollback limits and blocks duplicate checks', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(8, ['A'])
+  Object.assign(current.config.policies[0], { domains: ['team'] })
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  const target = { version: 5, policies: [{ name: 'A', mode: 'enforce', bind: {}, domains: ['team'] }],
+    destinations: [{ provider_id: 3, domain: 'team' }] }
+  let resolve!: (value: typeof target) => void
+  const pending = new Promise<typeof target>(done => { resolve = done })
+  request.mockResolvedValueOnce({ ...current, destinations, config: { ...current.config, destinations }, history: [
+    { version: 5, created_at: '2026-01-01', policies: 1, destinations: 1 },
+  ] }).mockResolvedValueOnce(health).mockReturnValueOnce(pending)
+  renderPage()
+  await user.click(await screen.findByRole('tab', { name: '历史版本' }))
+  const restore = screen.getByRole('button', { name: '恢复此版本' })
+  await user.click(restore)
+  expect(restore).toBeDisabled()
+  expect(screen.getByRole('button', { name: '重新加载' })).toBeDisabled()
+  resolve(target)
+  expect(await screen.findByRole('alertdialog')).not.toHaveTextContent(/放宽|原样/)
+  expect(calls('/privacy/policies/5/limits')).toBe(1)
+})
+
+it('checks the requested rollback against published limits, retries safely and preserves the draft warning', async () => {
+  const user = userEvent.setup()
+  const current = snapshot(8, ['A', 'B'])
+  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
+  Object.assign(current.config.policies[0], { allow_unchecked: ['image'] })
+  Object.assign(current.config.policies[1], { allow_unchecked: ['image'], unchecked_domains: ['team'] })
+  const target = { version: 5, policies: [{ name: 'A', mode: 'enforce', bind: {}, allow_unchecked: ['image'] }], destinations: [] }
+  request.mockResolvedValueOnce({ ...current, destinations, config: { ...current.config, destinations }, history: [
+    { version: 5, created_at: '2026-01-01', policies: 1, destinations: 0 },
+  ] }).mockResolvedValueOnce(health).mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ ...target, version: 6 }).mockResolvedValueOnce(target).mockRejectedValueOnce(new Error('409'))
+  renderPage()
+  await user.click(await screen.findByRole('tab', { name: '高级策略' }))
+  await user.click(screen.getByRole('button', { name: '添加策略' }))
+  await user.click(screen.getByRole('tab', { name: '历史版本' }))
+  const restore = screen.getByRole('button', { name: '恢复此版本' })
+  expect(calls('/privacy/policies/5/limits')).toBe(0)
+  for (let i = 1; i <= 2; i++) {
+    await user.click(restore)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/无法核对.*重试/)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(calls('/privacy/policies/5/limits')).toBe(i)
+  }
+  await user.click(restore)
+  const dialog = await screen.findByRole('alertdialog')
+  expect(dialog).toHaveTextContent(/B.*原样.*A.*未发布的修改/)
+  expect(calls('/privacy/policies/5/limits')).toBe(3)
+  await user.click(within(dialog).getByRole('button', { name: '恢复此版本 v5' }))
+  const put = request.mock.calls.find(([url]) => url === '/privacy/policies/current')!
+  expect(put[1]?.headers).toEqual({ 'If-Match': '"8"' })
+  expect(JSON.parse(String(put[1]?.body))).toEqual({ rollback: 5, supports_unchecked_domains: true })
 })
 
 it('warns before publishing removal of the last unchecked domain and marks the versioned write', async () => {

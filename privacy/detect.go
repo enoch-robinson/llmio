@@ -318,7 +318,7 @@ type scanner struct {
 	auditRole                      string
 	auditPath, auditRule           string
 	auditKey                       bool
-	embeddedLiteral                bool
+	literalSource                  literalSource
 	tagMAC                         hash.Hash
 	path                           string
 	scalarBytes, segmentStart      int
@@ -447,7 +447,7 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		}
 	}
 	if mask {
-		if focused && s.embeddedLiteral {
+		if focused && s.literalSource != literalNone {
 			s.rememberLiteralAlias(text, start, end)
 		}
 		if s.auditRule == "url_credential" {
