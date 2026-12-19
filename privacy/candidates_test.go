@@ -3,13 +3,12 @@ package privacy
 import (
 	"bytes"
 	"encoding/json"
-	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// An index may reject impossible matches only. Compare actual detected
-// values and counts, not the randomized tags or the order of map iteration.
+// An index may reject impossible matches only. Compare every span and kind.
 func TestDenseCandidatesMatchShortInput(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, sample := range []string{
@@ -36,23 +35,20 @@ func TestDenseCandidatesMatchShortInput(t *testing.T) {
 		`birthday: 2000年1月2日`,
 		"name,api_key\nQA,abc-987654",
 	} {
-		base := e.Match(1, "m")
-		inspect(t, base, string(contextPayload(t, sample)))
-		if len(base.known) == 0 {
+		base := personalDisplayHits(t, e.Match(1, "m"), sample, "content")
+		if len(base) == 0 {
 			t.Errorf("empty reference result for %s", sample)
 			continue
 		}
 		for _, n := range []int{64, 65, 160} {
 			prefix := strings.Repeat("let credential = seeded_state(); api_key: String, token = config.token;\n", n)
-			p := e.Match(1, "m")
-			inspect(t, p, string(contextPayload(t, prefix+sample)))
-			if !maps.Equal(p.Counts, base.Counts) || len(p.known) != len(base.known) {
-				t.Errorf("%s n=%d counts %v vs %v", sample, n, p.Counts, base.Counts)
+			hits := personalDisplayHits(t, e.Match(1, "m"), prefix+sample, "content")
+			for i := range hits {
+				hits[i].start -= len(prefix)
+				hits[i].end -= len(prefix)
 			}
-			for value := range base.known {
-				if p.known[value] == "" {
-					t.Errorf("lost span for %s", sample)
-				}
+			if !slices.Equal(hits, base) {
+				t.Errorf("%s n=%d spans %+v vs %+v", sample, n, hits, base)
 			}
 		}
 	}

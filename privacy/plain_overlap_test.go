@@ -47,24 +47,24 @@ func TestPlainOverlappingCopies(t *testing.T) {
 		masked             int
 		counts, creds      map[string]int
 	}{
-		{name: "copy_after", fields: `"content":"password='abcdefg' password='efgijkl'","instructions":"abcdefgijkl"`,
-			want: `"content":"password='[SECRET:abcdefg]' password='[SECRET:efgijkl]'","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
-		{name: "copy_before", fields: `"content":"abcdefgijkl","instructions":"password='abcdefg' password='efgijkl'"`,
-			want: `"content":"[MIXED:abcdefgijkl]","instructions":"password='[SECRET:abcdefg]' password='[SECRET:efgijkl]'"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
-		{name: "reversed_hits", fields: `"content":"password='efgijkl' password='abcdefg'","instructions":"abcdefgijkl"`,
-			want: `"content":"password='[SECRET:efgijkl]' password='[SECRET:abcdefg]'","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
-		{name: "contained_copy", fields: `"content":"password='abcdefg' password='bcdef'","instructions":"abcdefg"`,
-			want: `"content":"password='[SECRET:abcdefg]' password='[SECRET:bcdef]'","instructions":"[SECRET:abcdefg]"`, concat: "abcdefg", exact: credentialClass("SECRET"), masked: 3},
-		{name: "adjacent_not_merged", fields: `"content":"password='abcdefg' password='efgijkl'","instructions":"abcdefgefgijkl"`,
-			want: `"content":"password='[SECRET:abcdefg]' password='[SECRET:efgijkl]'","instructions":"[SECRET:abcdefg][SECRET:efgijkl]"`, concat: "efgijkl", exact: credentialClass("SECRET"), masked: 4},
-		{name: "multiple_copies", fields: `"content":"password='abcdefg' password='efgijkl'","instructions":"abcdefgijkl x abcdefgijkl"`,
-			want: `"content":"password='[SECRET:abcdefg]' password='[SECRET:efgijkl]'","instructions":"[MIXED:abcdefgijkl] x [MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 4},
-		{name: "cross_class_overlap", fields: `"content":"url https://u:abcdefg@localhost password='efgijkl'","instructions":"abcdefgijkl"`,
-			want: `"content":"url https://u:[PASSWORD:abcdefg]@localhost password='[SECRET:efgijkl]'","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3, counts: map[string]int{"PASSWORD": 1, "SECRET": 1}, creds: map[string]int{"PASSWORD": 1, "SECRET": 1}},
+		{name: "copy_after", fields: `"content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl"`,
+			want: `"content":"password='[SECRET:abcdefg]'; password='[SECRET:efgijkl]'","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
+		{name: "copy_before", fields: `"content":"abcdefgijkl","instructions":"password='abcdefg'; password='efgijkl'"`,
+			want: `"content":"[MIXED:abcdefgijkl]","instructions":"password='[SECRET:abcdefg]'; password='[SECRET:efgijkl]'"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
+		{name: "reversed_hits", fields: `"content":"password='efgijkl'; password='abcdefg'","instructions":"abcdefgijkl"`,
+			want: `"content":"password='[SECRET:efgijkl]'; password='[SECRET:abcdefg]'","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3},
+		{name: "contained_copy", fields: `"content":"password='abcdefg'; password='bcdef'","instructions":"abcdefg"`,
+			want: `"content":"password='[SECRET:abcdefg]'; password='[SECRET:bcdef]'","instructions":"[SECRET:abcdefg]"`, concat: "abcdefg", exact: credentialClass("SECRET"), masked: 3},
+		{name: "adjacent_not_merged", fields: `"content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgefgijkl"`,
+			want: `"content":"password='[SECRET:abcdefg]'; password='[SECRET:efgijkl]'","instructions":"[SECRET:abcdefg][SECRET:efgijkl]"`, concat: "efgijkl", exact: credentialClass("SECRET"), masked: 4},
+		{name: "multiple_copies", fields: `"content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl x abcdefgijkl"`,
+			want: `"content":"password='[SECRET:abcdefg]'; password='[SECRET:efgijkl]'","instructions":"[MIXED:abcdefgijkl] x [MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 4},
+		{name: "cross_class_overlap", fields: `"content":"https://u:abcdefg@localhost?secret=efgijkl","instructions":"abcdefgijkl"`,
+			want: `"content":"https://u:[PASSWORD:abcdefg]@localhost?secret=[SECRET:efgijkl]","instructions":"[MIXED:abcdefgijkl]"`, concat: "abcdefgijkl", kind: "MIXED", masked: 3, counts: map[string]int{"PASSWORD": 1, "SECRET": 1}, creds: map[string]int{"PASSWORD": 1, "SECRET": 1}},
 		{name: "self_overlap", fields: `"content":"password='abcabc'","instructions":"abcabcabc"`,
 			want: `"content":"password='[SECRET:abcabc]'","instructions":"[MIXED:abcabcabc]"`, concat: "abcabcabc", kind: "MIXED", masked: 2, counts: map[string]int{"SECRET": 1}, creds: map[string]int{"SECRET": 1}},
-		{name: "self_overlap_after_mask", fields: `"content":"password='0a0a'","instructions":"call 13800138000a0a0a"`,
-			want: `"content":"password='[SECRET:0a0a]'","instructions":"call [PHONE:13800138000]a[SECRET:0a0a]"`, concat: "0a0a", exact: credentialClass("SECRET"), masked: 3, counts: map[string]int{"PHONE": 1, "SECRET": 1}, creds: map[string]int{"SECRET": 1}},
+		{name: "self_overlap_after_mask", fields: `"content":"password='0#0#'","instructions":"https://test.invalid?password=abc0#0#0#"`,
+			want: `"content":"password='[SECRET:0#0#]'","instructions":"https://test.invalid?password=[PASSWORD:abc0]#[SECRET:0#0#]"`, concat: "0#0#", exact: credentialClass("SECRET"), masked: 3, counts: map[string]int{"PASSWORD": 1, "SECRET": 1}, creds: map[string]int{"SECRET": 1, "PASSWORD": 1}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,7 +157,7 @@ func TestKnownOverlapLimits(t *testing.T) {
 func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 	cfg := policy()
 	cfg.Tools = []Permission{{Tool: "send", Path: "/address", Kind: "SECRET"}}
-	raw := `{"model":"alias","content":"password='abcdefg' password='efgijkl'","instructions":"abcdefgijkl"}`
+	raw := `{"model":"alias","content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl"}`
 	p := engineFor(t, cfg).Match(1, "m")
 	body, err := p.Prepare(t.Context(), []byte(raw))
 	plainRequire(t, err)

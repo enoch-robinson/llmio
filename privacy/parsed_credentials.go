@@ -1,0 +1,317 @@
+package privacy
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	encodingpem "encoding/pem"
+	"net/url"
+	"strings"
+	"unicode/utf8"
+)
+
+type credentialEmitter = func(kind, rule string, start, end int)
+
+// key is a decoded field name, never a path or a fragment of surrounding text.
+func parseCredentials(text, key string, emit credentialEmitter) {
+	if text == "" || emit == nil {
+		return
+	}
+	if emitCredentialField(text, text, key, 0, emit) {
+		return
+	}
+	doc := strings.TrimSpace(text)
+	if doc == "" {
+		return
+	}
+	if doc[0] == '{' || doc[0] == '[' {
+		if utf8.ValidString(text) && json.Valid([]byte(text)) {
+			parseCredentialJSON(text, emit)
+		}
+		return
+	}
+
+	// Only complete protocol records, not substrings of arbitrary prose.
+	begin := -1
+	var label string
+	for pos := 0; pos < len(text); {
+		line, _, _ := strings.Cut(text[pos:], "\n")
+		start := pos
+		pos += len(line) + 1
+		line = strings.TrimSuffix(line, "\r")
+		switch line {
+		case "-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN EC PRIVATE KEY-----":
+			begin, label = start, line[11:len(line)-5]
+			continue
+		}
+		if begin >= 0 && line == "-----END "+label+"-----" {
+			end := start + len(line)
+			if end-begin <= 64<<10 && parsedPrivateKey(text[begin:end], label) {
+				emit("PRIVATE_KEY", "private_key", begin, end)
+			}
+			begin = -1
+			continue
+		}
+		if len(line) > 64<<10 {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if ok && (strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Proxy-Authorization")) {
+			emitHTTPAuth(value, start+len(name)+1, false, emit)
+			continue
+		}
+		raw := strings.Trim(line, " \t")
+		if raw == "" {
+			continue
+		}
+		start += len(line) - len(strings.TrimLeft(line, " \t"))
+		if ok {
+			parseCredentialURL(raw, start, emit)
+		} else if parsedJWT(raw) {
+			emit("TOKEN", "jwt_structure", start, start+len(raw))
+		}
+	}
+}
+
+func credentialSchema(name string) string {
+	switch strings.ToLower(name) {
+	case "api_key", "api-key", "apikey", "api key", `api\_key`, "x-api-key":
+		return "API_KEY"
+	case "db_password":
+		return "DB_PASSWORD"
+	case "password", "passwd", "pwd", "passphrase", "db_pass", "db-pass", "dbpass",
+		"密码", "密碼", "登录密码", "登入密碼", "口令", "パスワード", "비밀번호",
+		"wachtwoord", "passwort", "contraseña", "mot de passe",
+		"token", "access_token", "access-token", "accesstoken", "access token", "refresh_token", "id_token",
+		"secret", "client_secret", "client-secret", "clientsecret", "client secret", "api_secret", "api-secret", "apisecret",
+		"secret_key", "secret-key", "secretkey", "access_key", "access-key", "accesskey", "access_key_secret",
+		"authorization", "proxy-authorization", "credential", "mnemonic", "seed", "private-key",
+		"cvv", "cvc", "cvv2", "cvc2", "passcode", "access_code", "access-code", "accesscode", "access code":
+		return "SECRET"
+	case "private_key", "privatekey":
+		return "PRIVATE_KEY"
+	}
+	return ""
+}
+
+func emitCredentialField(raw, decoded, key string, start int, emit credentialEmitter) bool {
+	kind := credentialSchema(key)
+	if raw == "" || kind == "" {
+		return false
+	}
+	emit(kind, "structured_field", start, start+len(raw))
+	// Preserve the field policy and separately identify the payload for
+	// copy protection before the caller merges overlapping spans.
+	if strings.EqualFold(key, "authorization") || strings.EqualFold(key, "proxy-authorization") {
+		emitHTTPAuth(decoded, 0, true, func(kind, rule string, a, b int) {
+			if len(raw) != len(decoded) {
+				a, b = authJSONOffset(raw, a), authJSONOffset(raw, b)
+			}
+			emit(kind, rule, start+a, start+b)
+		})
+	}
+	return true
+}
+
+// An accepted HTTP authorization value is ASCII. Each decoded byte
+// consumes one literal byte, a two-byte escape or a six-byte JSON escape.
+func authJSONOffset(raw string, decoded int) int {
+	i := 0
+	for range decoded {
+		if raw[i] != '\\' {
+			i++
+		} else if raw[i+1] == 'u' {
+			i += 6
+		} else {
+			i += 2
+		}
+	}
+	return i
+}
+
+// The entire document has already passed json.Valid. Token offsets preserve
+// escapes and duplicate members; decoding into a map would lose both.
+func parseCredentialJSON(text string, emit credentialEmitter) {
+	d := json.NewDecoder(strings.NewReader(text))
+	d.UseNumber()
+	var stack []json.Delim
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == '{' && token != json.Delim('}') {
+			key, ok := token.(string)
+			if !ok {
+				return
+			}
+			start := int(d.InputOffset())
+			token, err = d.Token()
+			if err != nil {
+				return
+			}
+			if decoded, ok := token.(string); ok {
+				end := int(d.InputOffset()) - 1
+				for text[start] != '"' {
+					start++
+				}
+				emitCredentialField(text[start+1:end], decoded, key, start+1, emit)
+			}
+		}
+		if delim, ok := token.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				stack = append(stack, delim)
+			default:
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+}
+
+func emitHTTPAuth(value string, offset int, structured bool, emit credentialEmitter) bool {
+	v := strings.Trim(value, " \t")
+	scheme, rest, ok := strings.Cut(v, " ")
+	payload := strings.TrimLeft(rest, " ")
+	if !ok || payload == "" || len(payload) > 64<<10 {
+		return false
+	}
+	apiKey := len(scheme) == 6 && strings.EqualFold(scheme, "ApiKey")
+	switch {
+	case apiKey, len(scheme) == 6 && strings.EqualFold(scheme, "Bearer"):
+		body := strings.TrimRight(payload, "=")
+		if body == "" {
+			return false
+		}
+		for i := range len(body) {
+			c := body[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-._~+/", c) >= 0) {
+				return false
+			}
+		}
+	case len(scheme) == 5 && strings.EqualFold(scheme, "Basic"):
+		if strings.ContainsAny(payload, "\r\n") {
+			return false
+		}
+		data, err := base64.StdEncoding.Strict().DecodeString(payload)
+		if err != nil || bytes.IndexByte(data, ':') < 0 {
+			return false
+		}
+		for _, c := range data {
+			if c < 32 || c == 127 {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	end := offset + len(strings.TrimRight(value, " \t"))
+	kind := "TOKEN"
+	if apiKey {
+		kind = "API_KEY"
+		// Structured authorization fields already emitted a whole-value SECRET.
+		if !structured {
+			emit("SECRET", "http_auth", end-len(v), end)
+		}
+	}
+	emit(kind, "http_auth", end-len(payload), end)
+	return true
+}
+
+func parseCredentialURL(raw string, offset int, emit credentialEmitter) {
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Hostname() == "" {
+		return
+	}
+	// Split the original authority and query, never u.String() or User.String().
+	beforeFragment, _, _ := strings.Cut(raw, "#")
+	main, query, _ := strings.Cut(beforeFragment, "?")
+	if u.User != nil {
+		authority, _, _ := strings.Cut(main[len(u.Scheme)+3:], "/")
+		at := strings.LastIndexByte(authority, '@')
+		if at >= 0 {
+			userinfo := authority[:at]
+			colon := strings.IndexByte(userinfo, ':')
+			base := offset + len(u.Scheme) + 3
+			if colon >= 0 && colon+1 < at {
+				emit("PASSWORD", "url_credential", base+colon+1, base+at)
+			}
+		}
+	}
+	pos := offset + len(main) + 1
+	for part := range strings.SplitSeq(query, "&") {
+		name, value, ok := strings.Cut(part, "=")
+		start := pos + len(name) + 1
+		pos += len(part) + 1
+		if !ok || value == "" || strings.IndexByte(part, ';') >= 0 {
+			continue
+		}
+		field, err := url.QueryUnescape(name)
+		if err != nil {
+			continue
+		}
+		if kind := credentialSchema(field); kind != "" {
+			switch strings.ToLower(field) {
+			case "password", "passwd", "pwd", "passphrase":
+				kind = "PASSWORD"
+			case "token", "access_token", "refresh_token", "id_token":
+				kind = "TOKEN"
+			}
+			if _, err := url.QueryUnescape(value); err == nil {
+				emit(kind, "url_credential", start, start+len(value))
+			}
+		}
+	}
+}
+
+// Structural recognition only: no assertion about signature authenticity.
+func parsedJWT(raw string) bool {
+	h, rest, ok := strings.Cut(raw, ".")
+	p, s, complete := strings.Cut(rest, ".")
+	if !ok || !complete || s == "" || strings.IndexByte(s, '.') >= 0 {
+		return false
+	}
+	if strings.IndexByte(raw, '\r') >= 0 || strings.IndexByte(raw, '\n') >= 0 {
+		return false
+	}
+	enc := base64.RawURLEncoding.Strict()
+	header, err := enc.DecodeString(h)
+	if err != nil || !utf8.Valid(header) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	var alg string
+	if json.Unmarshal(header, &fields) != nil || json.Unmarshal(fields["alg"], &alg) != nil || strings.TrimSpace(alg) == "" || alg == "none" {
+		return false
+	}
+	payload, err := enc.DecodeString(p)
+	var claims map[string]json.RawMessage
+	if err != nil || !utf8.Valid(payload) || json.Unmarshal(payload, &claims) != nil || claims == nil {
+		return false
+	}
+	_, err = enc.DecodeString(s)
+	return err == nil
+}
+
+func parsedPrivateKey(raw, label string) bool {
+	block, rest := encodingpem.Decode([]byte(raw))
+	if block == nil || len(rest) != 0 || block.Type != label {
+		return false
+	}
+	var err error
+	switch label {
+	case "PRIVATE KEY":
+		_, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+	case "RSA PRIVATE KEY":
+		_, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "EC PRIVATE KEY":
+		_, err = x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return false
+	}
+	return err == nil
+}

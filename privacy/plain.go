@@ -170,11 +170,6 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	if p.scoped || len(raw) > maxBody || !utf8.Valid(raw) {
 		return nil, false, nil
 	}
-	for _, pol := range p.policies {
-		if len(pol.rules) > 0 || pol.NER == "required" || pol.NER == "optional" {
-			return nil, false, nil
-		}
-	}
 	d := plain{b: raw}
 	if d.peek() != '{' || !d.value("", 0) || d.peek() != 0 || d.at != len(raw) {
 		return nil, false, nil

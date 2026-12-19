@@ -523,8 +523,28 @@ func memberSourceContext(text string, eq int, receiver string) bool {
 
 var (
 	rustTokenType = regexp.MustCompile(`\b[A-Z][A-Za-z0-9]*[a-z]Token:\z`)
+	rustBinding   = regexp.MustCompile(`\blet[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=\z`)
 	localBinding  = regexp.MustCompile(`\b(?:const|let|var)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(?::[ \t]*string[ \t]*)?=\z`)
 )
+
+// Only the Option receiver and closure opener are syntax. The body remains
+// visible to the normal credential rules, including assignments inside it.
+func (x expression) rustOption(eqEnd int) bool {
+	name := x.ident()
+	if name == "" || !x.take(".ok_or_else(") {
+		return false
+	}
+	x.space()
+	if !x.take("||") {
+		return false
+	}
+	x.space()
+	if !x.take("{") {
+		return false
+	}
+	binding := rustBinding.FindStringSubmatch(x.text[max(0, eqEnd-128):eqEnd])
+	return binding != nil && binding[1] == name
+}
 
 // A Ref.current read needs a local declaration, not just a dotted value.
 // Keep the caller's cursor intact if this isn't a complete reference.
@@ -589,6 +609,9 @@ func codeAssignment(c candidate) (int, int, bool) {
 		}
 		x.pos = c.start
 	case '=':
+		if x.rustOption(c.fullStart + len(prefix)) {
+			return 0, 0, true
+		}
 		if a, b, ok := comparisonCandidate(c, x); ok {
 			return a, b, true
 		}
@@ -642,6 +665,11 @@ func syntaxOnly(text string, start int, rule anchoredRule) bool {
 	// The indexed API start can also introduce a conversational prefix.
 	// A Bearer prefix changes the value start, so defer to the matcher.
 	if i+6 <= len(text) && strings.EqualFold(text[i:i+6], "bearer") {
+		return false
+	}
+	// Let the outer assignment consume Credential:: before the index sees
+	// its first colon as a second assignment. value checks the arguments.
+	if strings.HasPrefix(text[i:], "Credential::") {
 		return false
 	}
 	// A redaction marker can split a constructor at its opening quote.

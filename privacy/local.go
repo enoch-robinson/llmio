@@ -14,17 +14,15 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // The optional detector protocol is local only: no redirects, ambient HTTP
 // proxy, uploads to provider APIs or implicit downloads on the gateway.
 var (
 	imageSlots  = make(chan struct{}, 2)
-	nerSlots    = make(chan struct{}, 4)
+	healthSlots = make(chan struct{}, 4)
 	ocrSlots    = make(chan struct{}, 2)
 	localClient = &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -32,14 +30,8 @@ var (
 			return (&net.Dialer{}).DialContext(ctx, "unix", os.Getenv("LLMIO_PRIVACY_SOCKET"))
 		}, DisableKeepAlives: true},
 	}
-	entityKind = regexp.MustCompile(`^[A-Z][A-Z_]{0,31}$`)
 )
 
-type entity struct {
-	Start, End int
-	Kind       string
-	Score      float64
-}
 type box struct {
 	X, Y, W, H int
 	Text       string
@@ -49,9 +41,11 @@ func local(ctx context.Context, path string, data []byte, out any) error {
 	if os.Getenv("LLMIO_PRIVACY_SOCKET") == "" {
 		return Unavailable
 	}
-	timeout, slots := 2*time.Second, nerSlots
+	timeout, slots := 2*time.Second, healthSlots
 	if path == "ocr" {
 		timeout, slots = 5*time.Second, ocrSlots
+	} else if path != "health" {
+		return Unavailable
 	}
 	select {
 	case slots <- struct{}{}:
@@ -80,125 +74,6 @@ func local(ctx context.Context, path string, data []byte, out any) error {
 	return nil
 }
 
-// Validated raw NER results may be shared by policies scanning the same scalar.
-// Entries live only for one rules call; exceeding the budget disables reuse so
-// later policies fall back to independent RPCs.
-const (
-	nerCacheBudget = 1 << 20
-	// A window entry holds a slice header plus slice bookkeeping.
-	nerWindowOverhead = 24
-	// An entity slot stores Start/End (2 words), the Kind string header
-	// (2 words) and Score (1 word): 40 bytes on 64-bit, rounded to 48 for
-	// alignment/allocator slack. Kind backing bytes are added separately.
-	nerEntityOverhead = 48
-)
-
-type nerCache struct {
-	windows  [][]entity
-	bytes    int
-	disabled bool
-}
-
-func (c *nerCache) get(i int) ([]entity, bool) {
-	if c == nil || c.disabled || i < 0 || i >= len(c.windows) {
-		return nil, false
-	}
-	return c.windows[i], true
-}
-
-func (c *nerCache) put(i int, entities []entity) {
-	if c == nil || c.disabled || i != len(c.windows) {
-		return
-	}
-	cost := nerWindowOverhead + cap(entities)*nerEntityOverhead
-	for _, e := range entities {
-		cost += len(e.Kind)
-	}
-	if c.bytes+cost > nerCacheBudget {
-		c.windows = nil
-		c.bytes = 0
-		c.disabled = true
-		return
-	}
-	c.windows = append(c.windows, entities)
-	c.bytes += cost
-}
-
-// A complete response always contains a non-nil slice (possibly empty).
-// A nil slice without an error means optional detection was unavailable.
-func (s *scanner) fetchEntities(p *compiled, text string) ([]entity, error) {
-	var result struct {
-		Entities []entity
-		Complete bool
-	}
-	// A long input or many tiny JSON fields must not create an
-	// unbounded series of individually time-limited RPCs.
-	err := error(Unavailable)
-	if s.plan.nerWindows < 256 && s.plan.nerTime < 10*time.Second {
-		s.plan.nerWindows++
-		at := time.Now()
-		err = local(s.ctx, "ner", []byte(text), &result)
-		s.plan.nerTime += time.Since(at)
-	}
-	if err != nil || !result.Complete || result.Entities == nil {
-		if p.NER == "required" || s.projection {
-			return nil, Unavailable
-		}
-		s.plan.Partial = true
-		s.plan.nerDown = true
-		return nil, nil
-	}
-	if len(result.Entities) > 4096 {
-		return nil, Limit
-	}
-	for _, e := range result.Entities {
-		if e.Start < 0 || e.End <= e.Start || e.End > len(text) || !entityKind.MatchString(e.Kind) || e.Score < 0 || e.Score > 1 || !utf8.ValidString(text[e.Start:e.End]) {
-			return nil, Unavailable
-		}
-	}
-	return result.Entities, nil
-}
-
-func (s *scanner) entities(p *compiled, text string, cache *nerCache) error {
-	if s.plan.nerDown && p.NER == "optional" {
-		if s.projection {
-			return Unavailable
-		}
-		s.plan.Partial = true
-		return nil
-	}
-	for start, window := 0, 0; start < len(text); window++ {
-		end := min(start+1024, len(text))
-		for end < len(text) && !utf8.RuneStart(text[end]) {
-			end--
-		}
-		if s.ctx.Err() != nil {
-			return Unavailable
-		}
-		entities, cached := cache.get(window)
-		if !cached {
-			var err error
-			entities, err = s.fetchEntities(p, text[start:end])
-			if err != nil || entities == nil {
-				return err
-			}
-			cache.put(window, entities)
-		}
-		for _, e := range entities {
-			if e.Score >= p.Threshold && s.includesPersonal(p, e.Kind) {
-				s.hit(p, text, e.Kind, start+e.Start, start+e.End)
-			}
-		}
-		if end == len(text) {
-			break
-		}
-		start = end - 96
-		for !utf8.RuneStart(text[start]) {
-			start++
-		}
-	}
-	return nil
-}
 func (s *scanner) image(text string) (string, error) {
 	if s.recheck && s.plan.safeImages[text] {
 		return text, nil
@@ -255,17 +130,44 @@ func (s *scanner) image(text string) (string, error) {
 		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
 		draw.Draw(dst, dst.Bounds(), src, image.Point{}, draw.Over)
 	}
+	blackout := func(r box) {
+		s.plan.Masked += len(s.hits)
+		s.hits = nil
+		draw.Draw(dst, image.Rect(r.X-3, r.Y-3, r.X+r.W+3, r.Y+r.H+3), image.NewUniform(color.Black), image.Point{}, draw.Src)
+	}
+	// Only actual masks in this image may seed copy protection. Keep
+	// unmasked boxes for an order-independent pass over the same OCR result.
+	literals := make(map[string]struct{})
+	pending := reply.Boxes[:0]
 	for _, r := range reply.Boxes {
 		if r.W <= 0 || r.H <= 0 || r.X < 0 || r.Y < 0 || r.W > cfg.Width || r.H > cfg.Height || r.X > cfg.Width-r.W || r.Y > cfg.Height-r.H || r.Text == "" {
 			return "", Opaque
 		}
-		if err := s.detect(r.Text, ""); err != nil {
+		if err := s.scanText(r.Text, ""); err != nil {
 			return "", err
 		}
+		if len(s.hits) == 0 {
+			pending = append(pending, r)
+			continue
+		}
+		for _, m := range s.hits {
+			value := r.Text[m.start:m.end]
+			literals[value] = struct{}{}
+			s.plan.rememberMixed(value)
+		}
+		blackout(r)
+	}
+	for _, r := range pending {
+		if s.ctx.Err() != nil {
+			return "", Unavailable
+		}
+		for value := range literals {
+			if err := s.known(r.Text, value, "MIXED"); err != nil {
+				return "", err
+			}
+		}
 		if len(s.hits) > 0 {
-			s.plan.Masked += len(s.hits)
-			s.hits = nil
-			draw.Draw(dst, image.Rect(r.X-3, r.Y-3, r.X+r.W+3, r.Y+r.H+3), image.NewUniform(color.Black), image.Point{}, draw.Src)
+			blackout(r)
 		}
 	}
 	var out bytes.Buffer
@@ -291,9 +193,9 @@ func (s *scanner) image(text string) (string, error) {
 func DetectorHealth(ctx context.Context) (ner, ocr bool) {
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
-	var h struct{ NER, OCR bool }
+	var h struct{ OCR bool }
 	if local(ctx, "health", []byte("{}"), &h) != nil {
 		return false, false
 	}
-	return h.NER, h.OCR
+	return false, h.OCR
 }

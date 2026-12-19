@@ -86,6 +86,7 @@ function BatchEditor({ kind, options, close }: {
   const plan = presets[preset]
   return (
     <fieldset disabled={busy} className="grid min-w-0 grid-cols-1 gap-4 text-sm">
+      <p className="text-muted-foreground">{t('parserHint')}</p>
       <PrivacyPicker label={t(label[kind])} empty={t('pickTargets')} values={values} options={options}
         source={source} change={v => { setValues(v); setSnapshot(undefined); setConflict(false) }} />
       <span className="-mb-2 font-medium">{t('preset')}</span>

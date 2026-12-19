@@ -112,7 +112,7 @@ func TestDenseCopiesKeepContextAndBoundaries(t *testing.T) {
 		}
 	}
 	p := e.Match(1, "m")
-	raw := `{"model":"m","messages":[{"content":"Alpha7!xyz me@internal me@example.org"},{"content":"密码是Alpha7!xyz，me@example.org me@internal"}]}`
+	raw := `{"model":"m","messages":[{"content":"Alpha7!xyz me@internal me@example.org"},{"密码":"Alpha7!xyz","content":"me@example.org me@internal"}]}`
 	out := string(inspect(t, p, raw))
 	if strings.Contains(out, "Alpha7!xyz") || strings.Contains(out, "me@example.org") || strings.Count(out, "me@internal") != 2 || p.Masked != 4 {
 		t.Fatal("context or propagation changed")

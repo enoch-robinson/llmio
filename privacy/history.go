@@ -132,7 +132,7 @@ func (s *scanner) rememberMatch(p *compiled, kind string, start, end int, why ev
 
 func (s *scanner) cacheableRules() bool {
 	for _, p := range s.plan.policies {
-		if len(p.rules) != 0 || len(p.fields) != 0 || len(p.Allow) != 0 || p.NER == "optional" || p.NER == "required" {
+		if len(p.fields) != 0 || len(p.Allow) != 0 {
 			return false
 		}
 	}

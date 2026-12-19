@@ -2,8 +2,8 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,11 +34,11 @@ func TestPrivacySparseIdentifiers(t *testing.T) {
 		{"PASSPORT", "Passport: ", "ABC123456DE", "."},
 	} {
 		text := filler + " API Key: " + key + ". " + tc.before + tc.value + tc.after + filler + " " + key
-		raw, _ := json.Marshal(map[string]string{"content": text})
 		p := e.Match(1, "m")
-		out := inspect(t, p, string(raw))
-		if p.Counts[tc.kind] == 0 || p.known[tc.value] == "" || bytes.Contains(out, []byte(tc.value)) || bytes.Contains(out, []byte(key)) {
-			t.Errorf("missed %s %q, counts=%v", tc.kind, tc.before, p.Counts)
+		out := credentialProjection(t, p, contextPayload(t, text))
+		hits := credentialDisplayHits(t, p, text, "content")
+		if !slices.ContainsFunc(hits, func(h match) bool { return h.kind == tc.kind && text[h.start:h.end] == tc.value }) || bytes.Contains(out, []byte(tc.value)) || bytes.Contains(out, []byte(key)) {
+			t.Errorf("missed %s %q, hits=%v", tc.kind, tc.before, hits)
 		}
 	}
 }
@@ -81,25 +81,19 @@ func TestPrivacySparseKeyBoundaries(t *testing.T) {
 		{strings.Repeat("API key: test1234 ", 100) + "api key: last12345", "last12345"},
 		{strings.Repeat("ghp_demo12345 ", 100) + "sk-last12345", "sk-last12345"},
 	} {
-		// An unknown JSON field forces the full walker. Compare value spans,
-		// categories and counts, ignoring the per-request random tag bytes.
-		var baseline map[string]int
-		var output string
-		for _, field := range []string{"text", "content"} {
-			raw, _ := json.Marshal(map[string]string{field: tc.text + " " + filler + tc.text})
-			p := e.Match(1, "m")
-			out := gjson.GetBytes(inspect(t, p, string(raw)), field).Str
-			for tag, v := range p.values {
-				out = strings.ReplaceAll(out, tag, "["+v.Kind+":"+v.Value+"]")
+		text := tc.text + " " + filler + tc.text
+		p := e.Match(1, "m")
+		hits := credentialDisplayHits(t, p, text, "content")
+		if !slices.Equal(hits, credentialDisplayHits(t, p, text, "text")) {
+			t.Errorf("display field scans disagree for %.40q", tc.text)
+		}
+		out := gjson.GetBytes(credentialProjection(t, p, contextPayload(t, text)), "content").Str
+		if tc.value == "" {
+			if len(hits) != 0 || out != text {
+				t.Errorf("unexpected display mask %.40q", tc.text)
 			}
-			if tc.value != "" && p.known[tc.value] == "" || tc.value == "" && p.Masked != 0 {
-				t.Errorf("%s: incorrect detection %.40q: %v", field, tc.text, p.Counts)
-			}
-			if field == "text" {
-				baseline, output = p.Counts, out
-			} else if !maps.Equal(baseline, p.Counts) || output != out {
-				t.Errorf("indexed and full scans disagree for %.40q: %v vs %v", tc.text, p.Counts, baseline)
-			}
+		} else if !slices.ContainsFunc(merged(hits), func(h match) bool { return text[h.start:h.end] == tc.value }) || strings.Contains(out, tc.value) {
+			t.Errorf("incorrect detection %.40q: %v", tc.text, hits)
 		}
 	}
 }
@@ -114,14 +108,22 @@ func TestPrivacySparsePolicyAndLimits(t *testing.T) {
 	strict.Actions = map[string]Action{"API_KEY": {Action: "block"}}
 	e := engineFor(t, cfg, strict)
 	for _, text := range []string{filler + v, filler + "API Key: short123", filler + "api_key=short123", filler + strings.Repeat("API Key: short123 ", 65)} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
+		raw := contextPayload(t, text)
+		p := e.Match(1, "m")
+		checkCredentialRequestUnchanged(t, p, raw)
+		if !bytes.Contains(credentialProjection(t, p, raw), []byte("[REDACTED]")) {
+			t.Fatal("missing display hit")
+		}
+		raw = contextPayload(t, text+"\nhttps://example.test/?api_key="+v)
 		if _, err := e.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
 			t.Fatalf("missed block: %v", err)
 		}
 	}
 	// A single whitespace-free token may still contain many distinct matches.
-	raw, _ := json.Marshal(map[string]string{"content": filler + strings.Repeat("sk-12345678!", 4097)})
-	if _, err := engineFor(t, policy()).Match(1, "m").Prepare(t.Context(), raw); err != Limit {
+	raw := contextPayload(t, filler+strings.Repeat("sk-12345678!", 4097))
+	p := engineFor(t, policy()).Match(1, "m")
+	checkCredentialRequestUnchanged(t, p, raw)
+	if _, err := p.Projection(t.Context(), raw); err != Limit {
 		t.Fatalf("candidate cap: %v", err)
 	}
 }
@@ -141,12 +143,13 @@ func TestPrivacySparseAssignments(t *testing.T) {
 		{"mnemonic: one two three four five six seven eight nine ten eleven twelve", []string{"one two three four five six seven eight nine ten eleven twelve"}},
 		{strings.Repeat("token=a1 ", 66) + " password=tail", []string{"a1", "tail"}},
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": fill + tc.text})
 		p := e.Match(1, "m")
-		inspect(t, p, string(raw))
+		text := fill + tc.text
+		hits := merged(credentialDisplayHits(t, p, text, "content"))
+		out := credentialProjection(t, p, contextPayload(t, text))
 		for _, v := range tc.values {
-			if p.known[v] == "" {
-				t.Errorf("missed assignment %q: %v", v, p.Counts)
+			if !slices.ContainsFunc(hits, func(h match) bool { return text[h.start:h.end] == v }) || bytes.Contains(out, []byte(v)) {
+				t.Errorf("missed assignment %q: %v", v, hits)
 			}
 		}
 	}
@@ -177,17 +180,22 @@ func TestPrivacyAPIKeyCandidateOverlap(t *testing.T) {
 		var reference map[string]int
 		for _, size := range []int{0, 4096, 4097} {
 			text := strings.Repeat(" ", size) + tc.text
-			raw, _ := json.Marshal(map[string]string{"content": text})
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
+			out := credentialProjection(t, p, contextPayload(t, text))
+			hits := credentialDisplayHits(t, p, text, "content")
+			counts := map[string]int{}
+			for _, hit := range hits {
+				counts[hit.kind]++
+			}
+			spans := merged(hits)
 			if size == 0 {
-				reference = p.Counts
+				reference = counts
 			}
-			if p.Counts["API_KEY"] != tc.hits || !maps.Equal(reference, p.Counts) || len(p.known) != len(tc.keys) {
-				t.Errorf("wrong hits for %.45q, size %d: %v, output %.120s", tc.text, size, p.Counts, bytes.TrimSpace(out))
+			if counts["API_KEY"] != tc.hits || !maps.Equal(reference, counts) || len(spans) != len(tc.keys) {
+				t.Errorf("wrong hits for %.45q, size %d: %v, output %.120s", tc.text, size, counts, bytes.TrimSpace(out))
 			}
-			for _, key := range tc.keys {
-				if p.known[key] == "" || bytes.Contains(out, []byte(key)) {
+			for i, key := range tc.keys {
+				if i >= len(spans) || text[spans[i].start:spans[i].end] != key || bytes.Contains(out, []byte(key)) {
 					t.Errorf("bad span for %.45q size %d", tc.text, size)
 				}
 			}

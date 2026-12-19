@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -318,6 +317,7 @@ type scanner struct {
 	indexed                        bool
 	ctx                            context.Context
 	hits                           []match
+	markers                        []match
 	count                          int
 	projection, recheck, knownOnly bool
 	err                            error
@@ -325,7 +325,7 @@ type scanner struct {
 
 func (s *scanner) rememberSensitive(value string) {
 	p := s.plan
-	if (s.projection || p.Store) && !p.sensitive[value] {
+	if (s.projection || p.Store || p.preview != nil) && !p.sensitive[value] {
 		if p.sensitive == nil {
 			p.sensitive = make(map[string]bool)
 		}
@@ -367,6 +367,12 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		s.rememberMatch(policy, kind, start, end, why)
 	}
 	s.rememberSensitive(text[start:end])
+	// The enclosing authorization value has already been dispatched.
+	// Its actual mask protects copies even if the payload's own policy
+	// only warns or permits it.
+	if n := len(s.hits); !s.projection && s.auditRule == "http_auth" && n > 0 && s.hits[n-1].start < start && s.hits[n-1].end >= end {
+		p.rememberMixed(text[start:end])
+	}
 	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
 		if p.preview != nil {
 			p.preview.record(policy, kind, "exempt")
@@ -426,9 +432,28 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		}
 	}
 	if mask {
+		if s.auditRule == "url_credential" {
+			s.rememberURLAlias(text, start, end)
+		}
+		if s.recheck && text[start:end] != "[REDACTED]" {
+			// Forwarding-only values never receive a reversible tag.
+			p.rememberLiteral(text[start:end], kind)
+		}
 		s.hits = append(s.hits, match{start: start, end: end, kind: kind})
 	}
 }
+
+// An alias or nested payload is not a single-category restoration grant,
+// even when an earlier scalar already created a tag for the same bytes.
+func (p *Plan) rememberMixed(value string) {
+	p.rememberLiteral(value, "MIXED")
+	if tag := p.known[value]; tag != "" {
+		prev := p.values[tag]
+		prev.Kind, prev.exact = "MIXED", 0
+		p.values[tag] = prev
+	}
+}
+
 func (s *scanner) detect(text, key string) error {
 	if text == "" {
 		return nil
@@ -549,12 +574,18 @@ func capturedSpan(pair []int) (int, int) {
 	return pair[0], pair[1]
 }
 
-func nerEnabled(p *compiled) bool {
-	return p.NER == "optional" || p.NER == "required"
-}
-
 func (s *scanner) rules(text, key string) error {
 	s.auditKey = key == "@key"
+	if !s.projection {
+		return s.parsed(text, key)
+	}
+	if err := s.parsed(text, key); err != nil {
+		return err
+	}
+	return s.displayRules(text, key)
+}
+
+func (s *scanner) displayRules(text, key string) error {
 	flags := s.flags
 	if !s.indexed {
 		// The full JSON walker has no byte index. Never exclude a rule
@@ -581,8 +612,7 @@ func (s *scanner) rules(text, key string) error {
 		alternate = new(scalarIndex)
 		alternate.init(folded.text, ^uint16(0))
 	}
-	var ner *nerCache
-	for i, p := range s.plan.policies {
+	for _, p := range s.plan.policies {
 		if folded != nil {
 			s.width = &widthMatches{seen: make(map[match]bool)}
 		}
@@ -597,11 +627,8 @@ func (s *scanner) rules(text, key string) error {
 		if s.err != nil {
 			return s.err
 		}
-		if len(p.rules) > 0 || nerEnabled(p) {
-			if ner == nil && key != "@key" && nerEnabled(p) && slices.ContainsFunc(s.plan.policies[i+1:], nerEnabled) {
-				ner = new(nerCache)
-			}
-			if err := s.otherRules(p, text, key, ner); err != nil {
+		if len(p.rules) > 0 {
+			if err := s.customRules(p, text); err != nil {
 				return err
 			}
 		}
@@ -620,15 +647,7 @@ func (s *scanner) builtins(r *ruleScan, key string) {
 	r.key = key
 	r.checkUnlabeled = r.shouldScanUnlabeled()
 	p := r.policy
-	var start time.Time
-	credentials := p.Secrets || p.UnlabeledCredentials || p.hexFields != nil
-	if !s.projection && credentials {
-		start = time.Now()
-	}
-	if p.Secrets || s.projection {
-		s.auditRule = "credentials"
-		s.credentials(r, key)
-	}
+	s.credentials(r, key)
 	if p.UnlabeledCredentials && s.err == nil {
 		s.auditRule = "log_key"
 		s.logKey(r, key)
@@ -641,48 +660,12 @@ func (s *scanner) builtins(r *ruleScan, key string) {
 		s.auditRule = "unlabeled"
 		s.unlabeled(p, r.text, key, r.labeled)
 	}
-	if !s.projection && (credentials || p.Personal) {
-		now := time.Now()
-		if credentials {
-			s.plan.Profile.Credentials += now.Sub(start)
-		}
-		start = now
-	}
-	if p.Personal || s.projection {
-		s.auditRule = "personal"
+	if s.err == nil {
 		s.personal(r, key)
 	}
-	if !s.projection && p.Personal {
-		s.plan.Profile.Personal += time.Since(start)
-	}
-
 	if p.Infrastructure && s.err == nil {
-		if !s.projection {
-			start = time.Now()
-		}
-		s.auditRule = "infra"
 		s.infrastructure(r)
-		if !s.projection {
-			s.plan.Profile.Other += time.Since(start)
-		}
 	}
-}
-
-func (s *scanner) otherRules(p *compiled, text, key string, ner *nerCache) error {
-	if !s.projection {
-		start := time.Now()
-		defer func() { s.plan.Profile.Other += time.Since(start) }()
-	}
-	if err := s.customRules(p, text); err != nil {
-		return err
-	}
-	if key != "@key" && nerEnabled(p) {
-		s.auditRule = "ner"
-		if err := s.entities(p, text, ner); err != nil {
-			return err
-		}
-	}
-	return s.err
 }
 
 func (s *scanner) customRules(p *compiled, text string) error {

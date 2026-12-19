@@ -14,14 +14,14 @@ func TestPrivacyExactCredentialEvidence(t *testing.T) {
 		name, doc string
 		want      map[string]int
 	}{
-		{"fast", `{"content":"api_key=` + key + `"}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
-		{"same literal", `{"a":"` + key + `","b":"api_key=` + key + `","copy":"` + key + `"}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
-		{"two categories across fields", `{"content":"my key is Zt72XpLn","input":"use Zt72XpLn to authenticate"}`, map[string]int{"SECRET": 1, "API_KEY": 1}},
-		{"joined", `{"content":[{"type":"text","text":"api_key=ghp_mY"},{"type":"text","text":"k9rZnuQ9"}]}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
-		{"three kinds", `{"content":"api_key=` + key + ` access token is ` + key + `"}`, map[string]int{"API_KEY": 1, "SECRET": 1, "TOKEN": 1}},
-		{"partial", `{"content":"password: ` + key + `."}`, nil},
-		{"personal", `{"content":"api_key: person@example.com"}`, nil},
-		{"conflict before", `{"password":"person@example.com","input":"api_key: person@example.com"}`, nil},
+		{"fast", `{"content":"api_key='` + key + `'; password='` + key + `'"}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
+		{"same literal", `{"a":"` + key + `","api_key":"` + key + `","password":"` + key + `","copy":"` + key + `"}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
+		{"two categories across fields", `{"password":"Zt72XpLn","api_key":"Zt72XpLn"}`, map[string]int{"SECRET": 1, "API_KEY": 1}},
+		{"joined", `{"content":[{"type":"text","text":"api_key='ghp_mY"},{"type":"text","text":"k9rZnuQ9'; password='` + key + `'"}]}`, map[string]int{"API_KEY": 1, "SECRET": 1}},
+		{"three kinds", `{"api_key":"` + key + `","password":"` + key + `","content":"Authorization: Bearer ` + key + `"}`, map[string]int{"API_KEY": 1, "SECRET": 1, "TOKEN": 1}},
+		{"partial", `{"authorization":"Bearer ` + key + `"}`, nil},
+		{"personal", `{"api_key":"person@example.com"}`, nil},
+		{"conflict before", `{"password":"person@example.com","api_key":"person@example.com"}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := engineFor(t, cfg).Match(1, "m")
@@ -51,7 +51,7 @@ func TestPrivacyExactCredentialExceptions(t *testing.T) {
 	cfg.Allow = map[string][]string{"SECRET": {"sample123"}}
 	cfg.Actions = map[string]Action{"TOKEN": {Action: "warn"}}
 	p := engineFor(t, cfg).Match(1, "m")
-	inspect(t, p, `{"content":"api_key=sample123 access token is ghp_D2t9men8kLx4"}`)
+	inspect(t, p, `{"password":"sample123","api_key":"sample123","content":"Authorization: Bearer ghp_D2t9men8kLx4","other":{"api_key":"ghp_D2t9men8kLx4"}}`)
 	if got := p.MaskedCredentialCounts(); !maps.Equal(got, map[string]int{"API_KEY": 2}) {
 		t.Errorf("included exempt or warn-only hit: %v", got)
 	}

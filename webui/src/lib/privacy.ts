@@ -116,6 +116,10 @@ export type PrivacyEvent = {
     role?: string
     score?: number
     evidence?: string[]
+    field_index?: number
+    detector_version?: string
+    match_basis?: string
+    context_type?: string
     rule: string
     policy: string
     action: Action['action'] | 'observe'

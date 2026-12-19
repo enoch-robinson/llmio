@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,13 +52,11 @@ type Plan struct {
 	values                                      map[string]secret
 	known                                       map[string]string
 	sensitive                                   map[string]bool
+	displayValues                               map[string]bool // committed log findings, never used by request scans
 	sensitiveBytes, work                        int
 	active                                      map[string]secret
 	size                                        int
 	pixels                                      int
-	nerWindows                                  int
-	nerTime                                     time.Duration
-	nerDown                                     bool
 	safeImages                                  map[string]bool
 }
 type patch struct {
@@ -97,6 +96,9 @@ func (s *scanner) tag(m match, v string) (string, error) {
 	p := s.plan
 	tag := "[REDACTED]"
 	if !s.projection && !s.recheck {
+		if p.propagate[v] == "MIXED" {
+			kind, m.exact = "MIXED", 0
+		}
 		if p.values == nil {
 			rand.Read(p.salt[:])
 			p.values = make(map[string]secret)
@@ -251,23 +253,25 @@ func (s *scanner) detectSegment(text, key string, start, end int) error {
 }
 
 func (s *scanner) scanField(text, key string) error {
-	s.auditRule = "table"
 	// A table can span earlier replacements. Read its columns before
 	// splitting the text at markers for the ordinary scalar rules.
-	if !s.knownOnly && strings.Contains(text, "\n") && strings.ContainsAny(text, ",;\t") {
+	if s.projection && !s.knownOnly && strings.Contains(text, "\n") && strings.ContainsAny(text, ",;\t") {
 		for _, p := range s.plan.policies {
-			if p.Secrets || p.Personal || s.projection {
-				if err := s.tableColumns(p, text); err != nil {
-					if err == Opaque {
-						return s.reject("table")
-					}
-					return err
-				}
+			if err := s.tableColumns(p, text); err != nil {
+				return err
 			}
 		}
 	}
 	if !(s.knownOnly || s.recheck || s.projection) || !strings.Contains(text, Prefix) {
 		return s.detect(text, key)
+	}
+	// Splitting a quoted literal at a marker invalidates the enclosing
+	// program. Validate markers first, then exclude their bytes from the
+	// parser's findings, not from its input. Literal propagation and log
+	// projection still operate on the gaps between markers.
+	whole := s.recheck && !s.knownOnly
+	if whole {
+		defer func() { s.markers = s.markers[:0] }()
 	}
 	pos := 0
 	for {
@@ -281,8 +285,10 @@ func (s *scanner) scanField(text, key string) error {
 			break
 		}
 		b += a + 2
-		if err := s.detectSegment(text, key, pos, a); err != nil {
-			return err
+		if !whole {
+			if err := s.detectSegment(text, key, pos, a); err != nil {
+				return err
+			}
 		}
 		if s.projection {
 			s.count++
@@ -292,8 +298,16 @@ func (s *scanner) scanField(text, key string) error {
 			s.hits = append(s.hits, match{start: a, end: b, kind: "REDACTED"})
 		} else if _, ok := s.plan.values[text[a:b]]; !ok {
 			return Opaque
+		} else if whole {
+			if len(s.markers) >= 4096 {
+				return Limit
+			}
+			s.markers = append(s.markers, match{start: a, end: b})
 		}
 		pos = b
+	}
+	if whole {
+		return s.detect(text, key)
 	}
 	return s.detectSegment(text, key, pos, len(text))
 }
@@ -350,17 +364,51 @@ func (p *Plan) Recheck(ctx context.Context, raw []byte, domain string, associati
 	}
 	return b, nil
 }
+
+// Display-only rules get their own budget and dictionary. Request findings
+// can flow into the display, never back into a later forwarding check.
+func (p *Plan) displayScanner(ctx context.Context) *scanner {
+	// preview.record only adds display_only categories for projection hits.
+	display := &Plan{Engine: p.Engine, policies: p.policies, sensitive: maps.Clone(p.sensitive), sensitiveBytes: p.sensitiveBytes, preview: p.preview}
+	s := &scanner{ctx: ctx, plan: display, projection: true}
+	for value := range p.displayValues {
+		s.rememberSensitive(value)
+		if s.err != nil {
+			break
+		}
+	}
+	return s
+}
+
 func (p *Plan) Projection(ctx context.Context, b []byte) ([]byte, error) {
+	out, err := p.project(ctx, b)
+	if p.preview != nil && err != nil && ctx.Err() == nil {
+		// PreviewDocument treats an unavailable display as metadata only.
+		return nil, Opaque
+	}
+	return out, err
+}
+
+func (p *Plan) project(ctx context.Context, b []byte) ([]byte, error) {
 	if p.Partial {
 		return nil, Unavailable
 	}
-	s := scanner{ctx: ctx, plan: p, projection: true}
+	s := p.displayScanner(ctx)
+	if s.err != nil {
+		return nil, s.err
+	}
 	out, err := s.document(b, 0)
-	if err != nil || len(p.sensitive) == 0 {
+	if err != nil || len(s.plan.sensitive) == 0 {
 		return out, err
 	}
 	s.knownOnly = true
-	return s.document(out, 0)
+	out, err = s.document(out, 0)
+	if err == nil {
+		// Publish only after both passes succeed. A later response can
+		// repeat a display-only value without its original context.
+		p.displayValues = s.plan.sensitive
+	}
+	return out, err
 }
 func (p *Plan) union(target string) *Plan {
 	dest := p.Engine.MatchRequest(p.Key, target)
@@ -407,13 +455,20 @@ func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
 			}
 		}
 	}
-	safe := scanner{ctx: ctx, plan: p, projection: true}
-	out, err := safe.text(text, "", false)
-	if err != nil {
-		return "", err
+	if p.Partial {
+		return "", nil
 	}
-	safe.knownOnly = true
-	return safe.text(out, "", false)
+	safe := p.displayScanner(ctx)
+	out, err := safe.text(text, "", false)
+	if err == nil {
+		safe.knownOnly = true
+		out, err = safe.text(out, "", false)
+	}
+	if err != nil && ctx.Err() == nil {
+		p.Store = false
+		return "", nil
+	}
+	return out, err
 }
 func (p *Plan) Activate(sent []byte) {
 	p.Attempts++
@@ -460,8 +515,8 @@ func (s *scanner) document(raw []byte, depth int) ([]byte, error) {
 	return apply(raw, edits)
 }
 func dataURI(text string) bool {
-	text = strings.TrimLeft(text, " \r\n\t")
-	return len(text) >= 5 && strings.EqualFold(text[:5], "data:")
+	_, ok := parseDataURI(text)
+	return ok
 }
 
 func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth int, edits *[]patch) error {
@@ -596,13 +651,13 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 		immutable = true
 	}
 	switch {
-	case strings.HasPrefix(text, "data:image/") || key == "data":
+	case imageDataURI(text) || key == "data":
 		if s.projection {
 			out = "[IMAGE]"
 		} else if s.knownOnly {
 			out = text
 		} else if !s.plan.Enforce || !s.plan.OCR {
-			if key == "data" && s.container == "" && !strings.HasPrefix(text, "data:image/") {
+			if key == "data" && s.container == "" && !imageDataURI(text) {
 				return s.gap("unknown_data")
 			}
 			return s.gap("image")

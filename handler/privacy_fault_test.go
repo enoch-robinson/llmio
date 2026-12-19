@@ -72,7 +72,9 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	}
 }
 
-func TestPrivacyWorkerDisconnect(t *testing.T) {
+func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
+	const legacy = "confidential-omega project-4821 sk-example-0123456789 password is synthetic"
+	body := fmt.Sprintf(exitMessages, legacy+" "+sampleAddress)
 	path := filepath.Join(t.TempDir(), "detector")
 	socket, err := net.Listen("unix", path)
 	if err != nil {
@@ -97,35 +99,42 @@ func TestPrivacyWorkerDisconnect(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sent.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) {
-			t.Error("rule check bypassed")
+		if bytes.Contains(raw, []byte(sampleAddress)) || !strings.HasPrefix(gjson.GetBytes(raw, "messages.0.content").Str, legacy+" "+privacy.Prefix) {
+			t.Error("expected only the parsed mailbox to be masked")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 	}))
 	defer up.Close()
 	cfg := setupPrivacy(t, up.URL)
+	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}, {Kind: "CASE", Pattern: `project-[0-9]+`}}
+	cfg.Policies[0].Actions = map[string]privacy.Action{"PROJECT": {Action: "block"}, "CASE": {Action: "block"}}
 	cfg.Policies[0].NER = "required"
 	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 503 || sent.Load() != 0 || calls.Load() == 0 {
-		t.Fatal("required NER did not fail closed", w.Code)
+	w := gatewayRequest(ChatCompletionsHandler, body)
+	if w.Code != 200 || sent.Load() != 1 || calls.Load() != 0 {
+		t.Fatal("legacy required NER affected dispatch", w.Code)
 	}
 	cfg.Policies[0].NER = "optional"
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
-	w = gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 200 || sent.Load() != 1 {
+	w = gatewayRequest(ChatCompletionsHandler, body)
+	if w.Code != 200 || sent.Load() != 2 || calls.Load() != 0 {
 		t.Fatal("optional NER", w.Code)
 	}
 	waitFor(t, "optional processing", func() bool { return len(service.RunningLogs()) == 0 })
 	flushAsyncLogs(t)
 	var event models.PrivacyEvent
-	var rows int64
-	if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&event).Error; err != nil || !event.Partial {
-		t.Fatal("partial missing", err)
+	if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&event).Error; err != nil || event.Partial || event.Masked != 1 || gjson.Get(event.Counts, "EMAIL").Int() != 1 {
+		t.Fatal("unexpected parsed audit", err)
 	}
-	if err := models.DB.Model(&models.ChatIO{}).Count(&rows).Error; err != nil || rows != 0 {
-		t.Fatal("stored incomplete projection", err)
+	var rows []models.ChatIO
+	if err := models.DB.Find(&rows).Error; err != nil || len(rows) != 1 {
+		t.Fatal("missing sanitized projection", err)
+	}
+	for _, raw := range []string{"confidential-omega", "project-4821", "sk-example-0123456789", sampleAddress, privacy.Prefix} {
+		if bytes.Contains(rows[0].Input, []byte(raw)) {
+			t.Error("sensitive data in stored projection")
+		}
 	}
 }
 

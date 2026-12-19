@@ -8,7 +8,7 @@ import { PrivacyPicker } from './privacy-picker'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { includesPersonal, isConditional, routeLabel, type Config, type Preview, type Route, type Scope } from '@/lib/privacy'
+import { isConditional, routeLabel, type Config, type Preview, type Route, type Scope } from '@/lib/privacy'
 import { Choice, Help, InspectionIssues, PrivacySection } from './privacy-controls'
 import { Badge } from './ui/badge'
 
@@ -220,9 +220,9 @@ export function Inspector({ config, routes, scope }: { config: Config; routes: R
             )}
             {!!result.policies?.length && (
               <PrivacySection icon={ScanSearch} title={t('effective')} defaultOpen>
-                {(['secrets', 'personal', 'names', 'addresses', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
+                {(['secrets', 'personal', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
                   const sources = config.policies.filter(p => result.policies?.includes(p.name) &&
-                    (field === 'names' || field === 'addresses' ? includesPersonal(p, field) : field === 'store' ? p.retention !== 'sanitized' : p[field]))
+                    (field === 'store' ? p.retention !== 'sanitized' : p[field]))
                   if (!sources.length) return null
                   return (
                     <div key={field} className="grid gap-1">

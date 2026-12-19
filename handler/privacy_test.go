@@ -198,19 +198,20 @@ func TestPrivacyManagement(t *testing.T) {
 	}
 	run("GET", "policies", "", "not-admin", 401)
 	b, _ := json.Marshal(map[string]any{"config": cfg, "sample": "confidential-omega"})
-	if !strings.Contains(run("POST", "preview", string(b), "admin", 200), "REDACTED") {
-		t.Error("preview")
-	}
-	b, _ = json.Marshal(map[string]any{"config": cfg, "sample": "api_key=ghp_mYk9rZnuQ9 api_key=ghp_mYk9rZnuQ9"})
 	preview := run("POST", "preview", string(b), "admin", 200)
-	if strings.Contains(preview, "ghp_mYk9rZnuQ9") || gjson.Get(preview, "data.masked_credentials.API_KEY").Int() != 1 || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 1 {
+	if !strings.Contains(preview, "REDACTED") || gjson.Get(preview, "data.action").Str != "pass" {
+		t.Error("legacy word must only affect display")
+	}
+	b, _ = json.Marshal(map[string]any{"config": cfg, "sample": `[{"api_key":"ghp_mYk9rZnuQ9","password":"synthetic-password"},{"api_key":"ghp_mYk9rZnuQ9"}]`})
+	preview = run("POST", "preview", string(b), "admin", 200)
+	if strings.Contains(preview, "ghp_mYk9rZnuQ9") || strings.Contains(preview, "synthetic-password") || gjson.Get(preview, "data.masked_credentials.API_KEY").Int() != 1 || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 1 {
 		t.Error("preview lost exact credential categories or exposed a value")
 	}
 	const ticket = "e15d0f79be7927c512bbcd0d71ea420c"
 	b, _ = json.Marshal(map[string]any{"config": cfg, "sample": "ticket=" + ticket})
 	preview = run("POST", "preview", string(b), "admin", 200)
-	if strings.Contains(preview, ticket) || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 1 {
-		t.Error("configured credential field missing from preview")
+	if strings.Contains(preview, ticket) || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 0 || gjson.Get(preview, "data.action").Str != "pass" {
+		t.Error("legacy hex field must only affect display")
 	}
 	b, _ = json.Marshal(map[string]any{"config": cfg})
 	run("PUT", "policies/current", string(b), "admin", 200)
@@ -228,8 +229,8 @@ func TestPrivacyManagement(t *testing.T) {
 		t.Fatal("rollback", err)
 	}
 	plan := service.PrivacyEngine().Match(1, "test")
-	if out, err := plan.Inspect(t.Context(), []byte(`{"ticket":"`+ticket+`"}`)); err != nil || bytes.Contains(out, []byte(ticket)) {
-		t.Fatal("rollback lost credential field", err)
+	if out, err := plan.Inspect(t.Context(), []byte(`{"ticket":"`+ticket+`","password":"private-value"}`)); err != nil || gjson.GetBytes(out, "ticket").Str != ticket || !strings.HasPrefix(gjson.GetBytes(out, "password").Str, privacy.Prefix) || bytes.Contains(out, []byte("private-value")) {
+		t.Fatal("rollback did not apply parser-only policy", err)
 	}
 }
 
@@ -273,7 +274,7 @@ func TestPrivacyTrustedBridgeAndBackup(t *testing.T) {
 	}
 	cfg.Policies[0].Actions = map[string]privacy.Action{"EMAIL": {Action: "trusted_only", Domains: []string{"internal"}}}
 	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, sampleAddress, sampleAddress+" sk-example-0123456789", 1))
+	w := gatewayRequest(ChatCompletionsHandler, fmt.Sprintf(exitMessages, sampleAddress+"\nAuthorization: Bearer sk-example-0123456789"))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "sk-example-0123456789") || attempts.Load() != 2 || forbidden.Load() != 0 {
 		t.Fatalf("%d %s attempts=%d unauthorized=%d", w.Code, w.Body.String(), attempts.Load(), forbidden.Load())
 	}
@@ -318,10 +319,11 @@ func TestPrivacyRerouteAndRevocation(t *testing.T) {
 	defer up.Close()
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Bind.Models = []string{"external"}
+	cfg.Policies[0].Secrets = false
 	cfg.Policies[0].RouteTo = "m-test"
-	cfg.Policies = append(cfg.Policies, privacy.Policy{Name: "target", Mode: "enforce", Bind: privacy.Binding{Models: []string{"m-test"}}, Rules: []privacy.Rule{{Kind: "TICKET", Word: "private-ticket"}}})
+	cfg.Policies = append(cfg.Policies, privacy.Policy{Name: "target", Mode: "enforce", Bind: privacy.Binding{Models: []string{"m-test"}}, Secrets: true})
 	publish(t, cfg)
-	raw := strings.Replace(strings.Replace(sampleChat, "m-test", "external", 1), sampleAddress, sampleAddress+" private-ticket", 1)
+	raw := strings.Replace(fmt.Sprintf(exitMessages, sampleAddress+"\nAuthorization: Bearer private-ticket"), "m-test", "external", 1)
 	w := gatewayRequest(ChatCompletionsHandler, raw)
 	if w.Code != 200 || calls.Load() != 1 {
 		t.Fatalf("%d %s", w.Code, w.Body.String())

@@ -16,8 +16,10 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
+import { copyMarkedAudits } from '@/lib/privacy-audit-copy'
 import { PrivacyPicker } from '@/components/privacy-picker'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
@@ -41,7 +43,7 @@ const list = (v: string) =>
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-4 sm:grid-cols-2'
-const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'EMAIL', 'PHONE', 'CARD', 'ID', 'PASSPORT', 'ADDRESS', 'PERSON', 'PLATE', 'USCC', 'DB_PASSWORD']
+const kinds = ['API_KEY', 'SECRET', 'PRIVATE_KEY', 'TOKEN', 'PASSWORD', 'DB_PASSWORD', 'EMAIL', 'PHONE', 'CARD', 'ID', 'INFRA']
 
 // Policy names are unique in a published config. Keep the selected policy by
 // name when reloading; version-matched deep links remain the initial fallback.
@@ -229,7 +231,7 @@ function PolicyEditor({
         <DetectionSwitches policy={p} change={change} logs />
         <div className="grid min-w-0 grid-cols-1 gap-2">
           <PrivacySection icon={ScanSearch} title={t('advancedDetection')}
-            count={[p.unlabeled_credentials, p.ocr, p.hex_credential_fields?.length, p.ner && p.ner !== 'off'].filter(Boolean).length}>
+            count={[p.unlabeled_credentials, p.ocr, p.hex_credential_fields?.length].filter(Boolean).length}>
             {(['unlabeled_credentials', 'ocr'] as const).map(k => (
               <label key={k} className="flex items-center justify-between gap-4 text-sm">
                 {t(k)}
@@ -246,26 +248,8 @@ function PolicyEditor({
               />
               <span className={muted}>{t('hexFieldsHint')}</span>
             </label>
-            <label className={label}>
-              {t('ner')}
-              <Choice label={t('ner')} value={p.ner || 'off'} onChange={ner => change({ ner })}
-                options={(['off', 'optional', 'required'] as const).map(k => [k, t(k)])} />
-            </label>
-            {p.ner && p.ner !== 'off' && (
-              <label className={label}>
-                {t('threshold')}
-                <Input
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  defaultValue={p.threshold ?? 0}
-                  onChange={(e) => change({ threshold: Number(e.target.value) })}
-                />
-              </label>
-            )}
           </PrivacySection>
-          {!worker && (p.ocr || (p.ner && p.ner !== 'off')) && <p className={muted}>{t('worker')}</p>}
+          {!worker && p.ocr && <p className={muted}>{t('worker')}</p>}
           <PrivacySection icon={TextSearch} title={t('rule')} count={rules.length}>
             {rules.map((r, i) => (
               <div key={i} className="flex items-center gap-2 text-sm">
@@ -307,7 +291,8 @@ function PolicyEditor({
           <FieldExceptions entries={p.field_allow ?? []} update={(next) => change({ field_allow: next })} />
           <PrivacySection icon={SlidersHorizontal} title={t('actions')} count={Object.keys(p.actions ?? {}).length}>
             <div className="grid gap-2">
-              {[...new Set([...kinds, ...Object.keys(p.actions ?? {}), ...rules.map((r) => r.kind)])].map((k) => {
+              <p className={muted}>{t('actionsHint')}</p>
+              {[...new Set([...kinds, ...Object.keys(p.actions ?? {})])].map((k) => {
                 const a = p.actions?.[k] ?? { action: 'mask' }
                 return (
                   <div key={k} className="grid grid-cols-2 items-center gap-2">
@@ -332,7 +317,8 @@ function PolicyEditor({
 }
 
 type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; feedback?: boolean; until?: string }
-function Activity({ lost, overview, routes, version, selection, select, openAudit }: {
+function Activity({ lost, overview, routes, version, selection, select, openAudit, reloading }: {
+  reloading?: boolean
   lost: number; overview?: boolean; routes: Route[]; version?: number; selection: AuditSelection; select: (s: AuditSelection) => void; openAudit: (s: AuditSelection) => void
 }) {
   const { t } = useTranslation('privacy')
@@ -405,6 +391,35 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     return issue && t(`reason.${issue.reason}`)
   }
   const cursor = cursors.at(-1)
+  const [selected, setSelected] = useState<string[]>([])
+  const copying = useRef<AbortController | null>(null)
+  const [notice, setNotice] = useState<Awaited<ReturnType<typeof copyMarkedAudits>> | 'copyBusy' | 'copyFailed'>()
+  const selectable = selection.feedback && !!rows?.length && input.trim() === filter
+  useEffect(() => {
+    setSelected([])
+    setNotice(undefined)
+    return () => {
+      copying.current?.abort()
+      copying.current = null
+    }
+  }, [query, field, input, cursor, revision, reloading])
+  async function copySelected() {
+    if (!selectable || !selected.length || copying.current) return
+    const controller = new AbortController()
+    copying.current = controller
+    setNotice('copyBusy')
+    try {
+      const result = await copyMarkedAudits(selected, t('agentPrompt'), controller.signal)
+      if (!controller.signal.aborted) setNotice(result)
+    } catch {
+      if (!controller.signal.aborted) {
+        controller.abort()
+        setNotice('copyFailed')
+      }
+    } finally {
+      if (copying.current === controller) copying.current = null
+    }
+  }
   useEffect(() => {
     setRows(undefined)
     if (overview || !stats?.checked) return
@@ -513,6 +528,16 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
           {stats && stats.checked > 0 && <PrivacyAnalysis stats={stats} days={days} key={stats.until} drill={drill} />}
           <RouteCoverage routes={routes} drill={drill} refreshKey={`${version ?? ''}:${revision}`} />
         </Suspense> : stats && stats.checked > 0 && <>
+        {selectable && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal py-1"
+              disabled={!selected.length || notice === 'copyBusy'} onClick={copySelected}>
+              {t('copyMarkedAudits', { n: selected.length })}
+            </Button>
+            <span className={muted}>{t('copyMarkedLimit')}</span>
+            {notice && <span role="status" className={muted}>{t(notice)}</span>}
+          </div>
+        )}
         <Table>
           <TableHeader>
             <TableRow>
@@ -539,6 +564,15 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
             {rows?.map((r) => (
               <TableRow key={r.trace}>
                 <TableCell>
+                  {selectable && (
+                    <Checkbox aria-label={t('selectMarkedAudit', { trace: r.trace })} className="mr-2 align-middle"
+                      checked={selected.includes(r.trace)}
+                      disabled={notice === 'copyBusy' || (selected.length >= 10 && !selected.includes(r.trace))}
+                      onCheckedChange={checked => {
+                        setNotice(undefined)
+                        setSelected(current => checked ? [...current, r.trace] : current.filter(trace => trace !== r.trace))
+                      }} />
+                  )}
                   {new Date(r.created_at).toLocaleString()}
                   <Link className="block font-mono text-xs underline" to={'/logs?traceId=' + encodeURIComponent(r.trace)}>{r.trace}</Link>
                 </TableCell>
@@ -807,6 +841,7 @@ export default function PrivacyPage() {
             className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
           >
             <section className="grid min-w-0 grid-cols-1 gap-4">
+              <p className="rounded-md bg-muted px-3 py-2 text-sm leading-relaxed">{t('parserHint')}</p>
               <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
                 <TabsList className="grid h-auto w-full grid-cols-3">
                   {(['baseline', 'objects', 'expert'] as const).map(k => (
@@ -872,7 +907,7 @@ export default function PrivacyPage() {
                     destinations={snapshot.destinations}
                     domains={new Map((config.destinations ?? []).filter(d => d.domain).map(d => [d.domain, d.domain]))}
                     policy={p}
-                    worker={(!p.ocr || health.ocr) && (!p.ner || p.ner === 'off' || health.ner)}
+                    worker={health.ocr}
                     change={(patch) =>
                       setConfig((c) => ({
                         ...c!,
@@ -963,7 +998,7 @@ export default function PrivacyPage() {
             <Activity overview routes={snapshot.routes} version={snapshot.version} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
           </TabsContent>
           <TabsContent value="events" className="min-w-0">
-            <Activity routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
+            <Activity reloading={reloading} routes={snapshot.routes} selection={selection} select={setSelection} openAudit={openAudit} lost={health.audit_lost} />
           </TabsContent>
           <TabsContent value="history">
             <Card>

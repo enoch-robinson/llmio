@@ -42,7 +42,7 @@ func TestPrivacyCrossProviderTools(t *testing.T) {
 			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempt := backupCalls.Add(1)
 				raw := captureExitRequest(t, "backup tool request", r, "messages.0.content")
-				tag := strings.TrimPrefix(exitInput(raw, "messages.0.content"), "ticket=")
+				tag := strings.TrimPrefix(exitInput(raw, "messages.0.content"), exitAuth)
 				if len(tag) < 12 || attempt > 3 {
 					t.Error("unexpected backup request")
 					w.WriteHeader(500)
@@ -72,11 +72,10 @@ func TestPrivacyCrossProviderTools(t *testing.T) {
 			must(db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", ToolCall: new(true), StructuredOutput: new(true), Status: new(true), Weight: 1, Backup: new(true)}).Error)
 			p := &cfg.Policies[0]
 			p.Retention = "sanitized"
-			p.HexCredentialFields = []string{"ticket"}
 			p.Tools = []privacy.Permission{
-				{Tool: "send", Path: "/to", Kind: "SECRET"},
+				{Tool: "send", Path: "/to", Kind: "TOKEN"},
 				{Tool: "send", Path: "/wrong", Kind: "EMAIL"},
-				{Tool: "send", Path: "/url", Kind: "SECRET"},
+				{Tool: "send", Path: "/url", Kind: "TOKEN"},
 			}
 			publish(t, cfg)
 			router := exitRouter(route.client.route, route.client.handler)
@@ -84,7 +83,7 @@ func TestPrivacyCrossProviderTools(t *testing.T) {
 			if route.client.style == consts.StyleOpenAI {
 				schema = `{"type":"function","function":{"name":%q,"parameters":{"type":"object"}}}`
 			}
-			request := fmt.Sprintf(exitMessages, "ticket="+exitTicket)
+			request := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
 			request = request[:len(request)-1] + `,"tools":[` + fmt.Sprintf(schema, "send") + `,` + fmt.Sprintf(schema, "preview") + `]`
 			var prior string
 			var streamLog uint

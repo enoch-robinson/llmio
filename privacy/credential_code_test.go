@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/tidwall/gjson"
 )
 
 func TestCredentialCodeExpressions(t *testing.T) {
@@ -62,6 +60,7 @@ func TestCredentialCodeExpressions(t *testing.T) {
 		} {
 			p := e.Match(1, "m")
 			raw := contextPayload(t, text)
+			checkCredentialDisplay(t, p, text, "", "")
 			out, err := p.Inspect(t.Context(), raw)
 			if err != nil || len(p.Counts) != 0 || !bytes.Equal(out, raw) {
 				t.Errorf("%s %s: %v %v", mode, text, p.Counts, err)
@@ -73,6 +72,19 @@ func TestCredentialCodeExpressions(t *testing.T) {
 func TestCredentialCodeLiterals(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, tc := range []struct{ before, value, after string }{
+		{`credential: "`, `Credential::dev_fixture()`, `",`},
+		{`credential: Credential::dev_fixture("`, `sample-pass-44`, `"),`},
+		{`CREDENTIAL=`, `Credential::dev_fixture()`, ``},
+		{`https://example.org/?credential=`, `Credential::dev_fixture()`, ``},
+		{`https://example.org/?token=`, `Credential::dev_fixture()`, `&limit=1`},
+		{`API_KEY=`, `api_key.ok_or_else(||`, ` {`},
+		{`let api_key = "`, `api_key.ok_or_else(|| {})?`, `";`},
+		{`https://example.org/?api_key=`, `api_key.ok_or_else(||`, `&limit=1`},
+		{`let api_key = `, `other.ok_or_else(||`, ` {`},
+		{"credential: Credential::dev_fixture(),\nlet token = \"", `sample-pass-44`, `";`},
+		{"let api_key = api_key.ok_or_else(|| {\n let secret = \"", `sample-pass-44`, "\";\n anyhow::anyhow!(\"missing\")\n})?;"},
+		{`let api_key = api_key.ok_or_else(|| { anyhow::anyhow!("`, `sk-1234567890abcdef`, `") })?;`},
+		{"let api_key = api_key.ok_or_else(|| {\n anyhow::anyhow!(\"missing\")\n})?;\napi_key = \"", `sample-pass-44`, `";`},
 		{`const token = requestTokenRef.current ?? "`, `fallback-123`, `";`},
 		{`const token = requestTokenRef.current! || "`, `fallback-123`, `";`},
 		{`const token = requestTokenRef?.current ?? '`, `fallback-123`, `';`},
@@ -149,16 +161,30 @@ func TestCredentialCodeLiterals(t *testing.T) {
 		{`token = `, `sk-1234567890abcdef`, `;`},
 	} {
 		for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
-			raw := contextPayload(t, fill+tc.before+tc.value+tc.after)
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			checked, err := p.Recheck(t.Context(), out, "", 1, "m")
-			if err != nil || !bytes.Equal(checked, out) {
-				t.Errorf("recheck changed %s: %v", tc.before, err)
-			}
-			tag := p.known[tc.value]
-			if tag == "" || gjson.GetBytes(out, "content").Str != fill+tc.before+tag+tc.after {
-				t.Errorf("wrong span for %s (%d): %v", tc.before, len(fill), p.Counts)
+			checkCredentialDisplay(t, p, fill+tc.before+tc.value+tc.after, tc.value, "")
+		}
+	}
+}
+
+func TestCredentialRustToolReferences(t *testing.T) {
+	for _, mode := range []string{"observe", "enforce"} {
+		cfg := policy()
+		cfg.Mode = mode
+		cfg.Actions = map[string]Action{"SECRET": {Action: "block"}, "API_KEY": {Action: "block"}}
+		e := engineFor(t, cfg)
+		for _, text := range []string{
+			`credential: Credential::dev_fixture(),`,
+			"let api_key = api_key.ok_or_else(|| {\n anyhow::anyhow!(\"missing\")\n})?;",
+		} {
+			for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
+				raw := fmt.Sprintf(`{"messages":[{"role":"tool","content":%q}]}`, fill+text)
+				p := e.Match(1, "m")
+				checkCredentialDisplay(t, p, fill+text, "", "")
+				out, err := p.Inspect(t.Context(), []byte(raw))
+				if err != nil || string(out) != raw || len(p.Counts) != 0 {
+					t.Errorf("%s %s (%d): %v %v", mode, text, len(fill), p.Counts, err)
+				}
 			}
 		}
 	}
@@ -182,6 +208,7 @@ func TestCredentialToolReferences(t *testing.T) {
 		for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
 			raw := fmt.Sprintf(`{"messages":[{"role":"tool","content":%q}]}`, fill+text)
 			p := e.Match(1, "m")
+			checkCredentialDisplay(t, p, fill+text, "", "")
 			if out := inspect(t, p, raw); string(out) != raw || len(p.Counts) != 0 {
 				t.Errorf("%s (%d): %v", text, len(fill), p.Counts)
 			}
@@ -195,12 +222,17 @@ func TestCredentialToolCodeAndPolicy(t *testing.T) {
 	cfg.Allow = map[string][]string{"SECRET": {"test-secret"}}
 	e := engineFor(t, cfg)
 	raw := `{"messages":[{"role":"tool","content":"struct Input {\n api_key: String,\n secret: String,\n}\nlet mut credential = seeded_state();\ncredential.secret = TextEdit::new(\"test-secret\");"}]}`
-	p := e.Match(1, "m")
-	if out := inspect(t, p, raw); string(out) != raw || len(p.Counts) != 0 {
-		t.Fatalf("unexpected code hit: %v", p.Counts)
+	for _, value := range []string{"test-secret", "another-value"} {
+		input := []byte(strings.Replace(raw, "test-secret", value, 1))
+		p := e.Match(1, "m")
+		if got := credentialProjection(t, p, input); !bytes.Equal(got, bytes.Replace(input, []byte(value), []byte("[REDACTED]"), 1)) {
+			t.Fatalf("wrong tool projection: %s", got)
+		}
+		checkCredentialRequestUnchanged(t, p, input)
 	}
+	checkCredentialRequestUnchanged(t, e.Match(1, "m"), contextPayload(t, `const secret = "test-secret";`))
 	for _, input := range []string{
-		strings.Replace(raw, "test-secret", "another-value", 1),
+		`{"messages":[{"role":"tool","content":"const secret = \"another-value\";"}]}`,
 		`{"secret":"seeded_state()"}`,
 		`{"db_pass":"short"}`,
 		`{"token":"string"}`,
@@ -231,7 +263,10 @@ func BenchmarkCodeHistory(b *testing.B) {
 			}
 			messages = append(messages, map[string]string{"role": "tool", "content": part.String()})
 		}
-		raw, _ := json.Marshal(map[string]any{"messages": messages})
+		raw, err := json.Marshal(map[string]any{"messages": messages})
+		if err != nil {
+			b.Fatal(err)
+		}
 		b.Run(variant, func(b *testing.B) {
 			b.SetBytes(int64(len(raw)))
 			b.ReportAllocs()
@@ -267,11 +302,7 @@ func TestCredentialExpressionPairs(t *testing.T) {
 			for _, prefix := range []string{"", strings.Repeat("let credential = seeded_state();\n", 145)} {
 				text := prefix + label + " = " + pair.ref + ";\n" + label + " = " + pair.literal + ";"
 				p := e.Match(1, "m")
-				out := inspect(t, p, string(contextPayload(t, text)))
-				tag := p.known["sample-pass-44"]
-				if tag == "" || len(p.known) != 1 || gjson.GetBytes(out, "content").Str != strings.Replace(text, "sample-pass-44", tag, 1) {
-					t.Errorf("%s %s length %d: %v", label, pair.literal, len(text), p.Counts)
-				}
+				checkCredentialDisplay(t, p, text, "sample-pass-44", "")
 			}
 		}
 	}

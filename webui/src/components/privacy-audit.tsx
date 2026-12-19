@@ -4,7 +4,7 @@ import { Button } from './ui/button'
 import { ChevronDown, ClipboardList, Copy, Eye, EyeOff, Flag, ScanSearch } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { AuditSettings, Config, PrivacyEvent } from '@/lib/privacy'
-import { copyAudit, groupHits, type Selection, type Snippet } from '@/lib/privacy-audit-copy'
+import { copyAudit, groupHits, linkedHits, selectHits, type Selection, type Snippet } from '@/lib/privacy-audit-copy'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible'
 import { Choice, PrivacySection } from './privacy-controls'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
@@ -147,15 +147,15 @@ export function AuditHits({ row }: { row: PrivacyEvent }) {
 function RecordHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
   const [marked, setMarked] = useState(row.false_positives ?? [])
-  const active = useRef<AbortController | null>(null)
-  type Message = Awaited<ReturnType<typeof copyAudit>> | 'copyBusy' | 'copyFailed'
+  const active = useRef<{ controller: AbortController; id: string } | null>(null)
+  type Message = Awaited<ReturnType<typeof copyAudit>> | 'copyBusy' | 'copyFailed' | 'copyCancelled'
   const [notice, setNotice] = useState<{ id: string; message: Message }>()
-  useEffect(() => () => active.current?.abort(), [])
+  useEffect(() => () => active.current?.controller.abort(), [])
 
   async function copy(id: string, selection: Selection) {
     if (active.current) return
     const controller = new AbortController()
-    active.current = controller
+    active.current = { controller, id }
     setNotice({ id, message: 'copyBusy' })
     try {
       const message = await copyAudit(row, selection, marked, t('agentPrompt'), controller.signal)
@@ -166,7 +166,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
         setNotice({ id, message: 'copyFailed' })
       }
     } finally {
-      active.current = null
+      if (active.current?.controller === controller) active.current = null
     }
   }
 
@@ -174,7 +174,8 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
     const message = notice?.id === id ? notice.message : undefined
     return (
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <Button type="button" size="sm" variant="outline" aria-disabled={notice?.message === 'copyBusy'}
+        <Button type="button" size="sm" variant="outline" aria-disabled={notice?.message === 'copyBusy' || undefined}
+          disabled={selection.scope === 'false_positives' && !selection.entries.length}
           className="h-auto min-h-8 max-w-full whitespace-normal break-normal py-1 aria-disabled:opacity-50"
           onClick={() => copy(id, selection)}>
           <Copy />{label}
@@ -187,21 +188,25 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
     )
   }
 
+  const links = linkedHits(row)
   function location({ hit, index }: Selection['entries'][number]) {
+    const members = links.get(index)
+    const secondary = members && members[0].index !== index
+    const others = secondary ? [] : members?.slice(1) ?? []
     return (
       <div key={index} className="grid min-w-0 gap-1.5 not-first:border-t not-first:pt-3">
         <div className="flex flex-wrap items-center gap-2">
-          <code>#{hit.value} {hit.preview}</code>
+          {secondary ? <Badge variant="outline">{hit.kind}</Badge> : <code>#{hit.value} {hit.preview}</code>}
           {hit.count > 1 && <span>× {hit.count}</span>}
           <Badge variant="secondary">{t(hit.action)}</Badge>
         </div>
         <div className="text-xs">{hit.policy} · {hit.rule.startsWith('custom:')
           ? t('auditCustom', { n: hit.rule.slice(7) })
           : t(`detector.${hit.rule}`, { defaultValue: hit.rule })}</div>
-        <div className="text-xs text-muted-foreground">
+        {!secondary && <div className="text-xs text-muted-foreground">
           {hit.role && <span>{hit.role} · </span>}
           <code dir="ltr">{hit.path}</code> · {t('byteOffset', { n: hit.offset })}
-        </div>
+        </div>}
         {hit.score != null && hit.evidence?.length ? (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="tabular-nums">{t('evidenceScore', { score: hit.score })}</span>
@@ -212,14 +217,31 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
         ) : null}
         {hit.context && <code className="whitespace-pre-wrap rounded bg-muted p-2 text-xs">{hit.context}</code>}
         <div className="flex flex-wrap items-start gap-2">
-          {copyButton(`hit:${index}`, t('copyOneAgent'), {
-            scope: 'single', counts: { [hit.kind]: hit.count }, entries: [{ hit, index }],
-          })}
+          {copyButton(`hit:${index}`, t('copyOneAgent'), selectHits('single', [{ hit, index }, ...others]))}
           {row.details_until && <Feedback trace={row.trace} index={index} flag={marked.includes(index)}
-            onChange={() => setMarked(prev => prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index])} />}
+            onChange={() => {
+              setMarked(prev => prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index])
+              if (active.current?.id === 'marked') {
+                active.current.controller.abort()
+                active.current = null
+                setNotice({ id: 'marked', message: 'copyCancelled' })
+              } else setNotice(prev => prev?.id === 'marked' ? undefined : prev)
+            }} />}
         </div>
         {row.original_until && index < (row.original_count ?? 0) &&
           <Original trace={row.trace} index={index} until={row.original_until} />}
+        {!!others.length && <Collapsible>
+          <CollapsibleTrigger asChild>
+            <Button type="button" size="sm" variant="ghost" className="group h-auto max-w-full flex-wrap whitespace-normal">
+              <ChevronDown className="group-data-[state=open]:rotate-180" />
+              {t('relatedHits')}
+              {others.map(entry => <Badge key={entry.index} variant="outline">
+                {marked.includes(entry.index) && <Flag />}{entry.hit.kind}
+              </Badge>)}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="grid min-w-0 gap-3 pt-2">{others.map(location)}</CollapsibleContent>
+        </Collapsible>}
       </div>
     )
   }
@@ -227,22 +249,32 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
   const counts: Record<string, number> = JSON.parse(row.counts || '{}') ?? {}
   const hasHits = Object.keys(counts).length > 0
   const entries = hasHits ? (row.details ?? []).map((hit, index) => ({ hit, index })) : []
+  const selected = entries.filter(entry => marked.includes(entry.index))
   return (
     <div className="grid min-w-0 gap-2">
       <p className="text-xs leading-relaxed break-normal text-muted-foreground">{t('copyAgentHint')}</p>
       {copyButton('all', t(entries.length ? 'copyAllAgent' : 'copySummaryAgent'), { scope: 'all', counts, entries })}
+      {!!entries.length && copyButton('marked', t('copyMarkedAgent', { n: selected.length }), selectHits('false_positives', selected))}
       {!hasHits ? <span>—</span> : !entries.length ? <>
         {Object.entries(counts).map(([kind, n]) => `${kind} × ${n}`).join(', ')}
         <p className="mt-1 text-xs text-muted-foreground">{t('noDetails')}</p>
       </> : Object.entries(counts).map(([kind, n]) => {
         const group = entries.filter(({ hit }) => hit.kind === kind)
+        const primary = group.filter(({ index }) => !links.has(index) || links.get(index)?.[0].index === index)
+        const elsewhere = new Set(group.flatMap(({ index }) => {
+          const first = links.get(index)?.[0]
+          return first && first.index !== index ? [first.hit.kind] : []
+        }))
         const missing = n - group.reduce((total, { hit }) => total + hit.count, 0)
         return (
           <PrivacySection key={kind} icon={ScanSearch} title={`${kind} × ${n}`}>
             {copyButton(`kind:${kind}`, t('copyKindAgent'), { scope: 'category', counts: { [kind]: n }, entries: group })}
-            {groupHits(group).map(({ entries: members, count }) => {
+            {!!elsewhere.size && <p className="text-xs text-muted-foreground">
+              {t('linkedUnder', { kinds: [...elsewhere].join(', ') })}
+            </p>}
+            {groupHits(primary).map(({ entries: members, count }) => {
               const [first, ...rest] = members
-              const flags = rest.filter(({ index }) => marked.includes(index)).length
+              const flags = rest.flatMap(entry => links.get(entry.index) ?? [entry]).filter(({ index }) => marked.includes(index)).length
               return (
                 <div key={first.index} className="grid min-w-0 gap-2 border-t pt-3">
                   {rest.length > 0 && <div className="flex flex-wrap items-center gap-2 text-xs">

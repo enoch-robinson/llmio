@@ -49,14 +49,13 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	cfg := privacy.Default()
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Policies[0].Retention = "sanitized"
-	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
 	engine, err := privacy.Compile(cfg, 1)
 	must(err)
 	p := engine.Match(42, "alias")
 	p.Trace = NewLogTrace()
 	const ticket = "d7966e5b234f1f02b7abc88fe6d13744"
 	const email = "private@synthetic.example"
-	input := []byte(`{"model":"alias","messages":[{"role":"user","content":"ticket=` + ticket + `"}]}`)
+	input := []byte(`{"model":"alias","messages":[{"role":"user","content":"Authorization: Bearer ` + ticket + `"}]}`)
 	before, err := BeforerOpenAI(input)
 	must(err)
 	must(before.Protect(ctx, p))

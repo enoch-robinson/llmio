@@ -40,9 +40,9 @@ func inspect(t testing.TB, plan *Plan, raw string) []byte {
 }
 func TestMaskedClasses(t *testing.T) {
 	for _, tc := range []struct{ field, secret string }{
-		{"content", "user@company.cn"}, {"text", "13800138000"}, {"text", "sk-test-1234567890"},
-		{"content", "4111 1111 1111 1111"}, {"note", "11010519491231002X"}, {"api_key", "abcd1234"},
-		{"message", "ghp_abcdef123456789"}, {"password", `'"<\>&你好`}, {"content", "GB82 WEST 1234 5698 7654 32"},
+		{"content", "user@company.cn"}, {"phone", "13800138000"}, {"api_key", "sk-test-1234567890"},
+		{"card", "4111 1111 1111 1111"}, {"note", "11010519491231002X"}, {"api_key", "abcd1234"},
+		{"token", "ghp_abcdef123456789"}, {"password", `'"<\>&你好`}, {"secret", "GB82 WEST 1234 5698 7654 32"},
 	} {
 		p := engineFor(t, policy()).Match(10, "m")
 		v, _ := json.Marshal(tc.secret)
@@ -275,9 +275,9 @@ func TestPrivacyAmbiguousToolAndText(t *testing.T) {
 		t.Errorf("ambiguous tool name allowed: %s", b)
 	}
 	for _, input := range []string{
-		`{"text":"password=\"many private words\"."}`,
-		`{"text":"password='many private words'."}`,
-		`{"text":"password = many","note":"many"}`,
+		`{"text":"password=\"many private words\";"}`,
+		`{"text":"password='many private words';"}`,
+		`{"text":"password = 'many'","note":"many"}`,
 	} {
 		p = engineFor(t, policy()).Match(1, "m")
 		b := inspect(t, p, input)
@@ -382,11 +382,14 @@ func TestPrivacySnapshotAndToolOverlap(t *testing.T) {
 	if e.Match(10, "m") == nil || e.Match(11, "m") != nil {
 		t.Error("published key binding changed")
 	}
-	if _, err := p.Inspect(t.Context(), []byte(`{"text":"13800138000"}`)); err != Blocked {
+	if _, err := p.Inspect(t.Context(), []byte(`{"phone":"13800138000"}`)); err != Blocked {
 		t.Error("published action changed")
 	}
 	p = engineFor(t, cfg).Match(11, "m")
-	tag := gjson.GetBytes(inspect(t, p, `{"text":"sample@example.org"}`), "text").Str
+	tag := gjson.GetBytes(inspect(t, p, `{"password":"sample@example.org"}`), "password").Str
+	if p.values[tag].Kind != "MIXED" || p.Counts["ACCOUNT"] != 0 {
+		t.Fatal(p.Counts, p.values)
+	}
 	raw := []byte(`{"content":[{"type":"tool_use","name":"send","input":{"field":"` + tag + `"}}]}`)
 	if b, err := p.Restore(raw); err != nil || !bytes.Equal(raw, b) {
 		t.Errorf("one permission bypassed multiple classes: %s", b)
@@ -490,10 +493,10 @@ func BenchmarkFirstVisibleDelta(b *testing.B) {
 func TestPrivacyDigitBoundaries(t *testing.T) {
 	e := engineFor(t, policy())
 	for _, v := range []string{"13800138000", "11010519491231002X"} {
-		raw := `{"text":"` + v + `ext"}`
+		raw := `{"phone":"` + v + `ext"}`
 		p := e.Match(1, "m")
 		b := inspect(t, p, raw)
-		if bytes.Contains(b, []byte(v)) || !strings.HasSuffix(gjson.GetBytes(b, "text").Str, "]]ext") {
+		if string(b) != raw || len(p.Counts) != 0 {
 			t.Errorf("adjacent suffix %s", b)
 		}
 	}
@@ -520,17 +523,12 @@ func TestPrivacyLocalizedIdentifiers(t *testing.T) {
 			raw, _ := json.Marshal(map[string]string{"text": test.prefix + test.value + "。"})
 			p := e.Match(1, "m")
 			b := inspect(t, p, string(raw))
-			if p.Counts[test.kind] != 1 || len(p.values) != 1 {
-				t.Fatalf("wrong category: %v", p.Counts)
-			}
-			for _, s := range p.values {
-				if s.Value != test.value {
-					t.Fatalf("wrong boundaries: %s", b)
-				}
+			if !bytes.Equal(raw, b) || len(p.values) != 0 || len(p.Counts) != 0 {
+				t.Fatalf("legacy %s heuristic triggered: %s %v", test.kind, b, p.Counts)
 			}
 		})
 	}
-	for _, s := range []string{"order 4111111111111112", "Passport number required", "请出示证件号：12345678", "订单号 138-0013-80001", "batch 110105 19491231 0020"} {
+	for _, s := range []string{"sk-test-1234567890", "ghp_abcdef123456789", "13800138000", "4111 1111 1111 1111", "GB82 WEST 1234 5698 7654 32", "order 4111111111111112", "Passport number required", "请出示证件号：12345678", "订单号 138-0013-80001", "batch 110105 19491231 0020"} {
 		raw, _ := json.Marshal(map[string]string{"text": s})
 		p := e.Match(1, "m")
 		if b := inspect(t, p, string(raw)); !bytes.Equal(raw, b) {
@@ -574,21 +572,20 @@ func TestPrivacyInternationalFormats(t *testing.T) {
 		raw, _ := json.Marshal(map[string]string{"text": tc.prefix + tc.value + " EUR"})
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
-		if p.values[p.known[tc.value]].Kind != tc.kind || bytes.Contains(out, []byte(tc.value)) {
-			t.Errorf("incorrect %s boundary for %s: %s", tc.kind, tc.prefix, out)
+		if !bytes.Equal(out, raw) || len(p.values) != 0 || len(p.Counts) != 0 {
+			t.Errorf("legacy %s heuristic triggered for %s: %s", tc.kind, tc.prefix, out)
 		}
 	}
 	p := e.Match(1, "m")
-	inspect(t, p, `{"text":"110105194912310003 银行卡 6212345678901234"}`)
+	inspect(t, p, `{"text":"11010519491231002X","银行卡号":"4111111111111111"}`)
 	if p.Counts["CARD"] != 1 || p.Counts["ID"] != 1 {
 		t.Fatalf("ambiguous neighboring fields: %v", p.Counts)
 	}
 	for _, text := range []string{"6212345678901234 测试的银行卡", "11010519491231002X/6212345678901234ext", "银行卡号: 6212345678901234end"} {
 		raw, _ := json.Marshal(map[string]string{"text": text})
 		p := e.Match(1, "m")
-		inspect(t, p, string(raw))
-		if p.values[p.known["6212345678901234"]].Kind != "CARD" {
-			t.Errorf("unmasked contextual card: %s", text)
+		if out := inspect(t, p, string(raw)); !bytes.Equal(out, raw) || len(p.Counts) != 0 {
+			t.Errorf("contextual card triggered: %s", text)
 		}
 	}
 	for _, text := range []string{"order 6212345678901234", "api key required", "Wachtwoord resetten", "report 2026-12-12", "checksum NL91 ABNA 0417 1643 01", "订单 110105194912310020/6212345678901234"} {

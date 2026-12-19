@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -32,15 +33,27 @@ func TestEnhancedRecognition(t *testing.T) {
 		{"", "alice@example.org", "", "EMAIL"},
 	} {
 		for _, pad := range []string{"", strings.Repeat("x ", 1300)} {
-			text := pad + tc.before + tc.value + tc.after
-			raw := contextPayload(t, text)
 			for range 2 {
 				p := e.Match(1, "m")
+				// A parsed token can share the same span with a display SECRET.
+				text := pad + tc.before + tc.value + tc.after
+				s := p.displayScanner(t.Context())
+				if err := s.displayRules(text, "content"); err != nil {
+					t.Fatal(err)
+				}
+				projected := personalProjection(t, p, string(contextPayload(t, text)))
+				if len(s.hits) != 1 || s.hits[0].kind != tc.kind || s.hits[0].start != len(pad+tc.before) || text[s.hits[0].start:s.hits[0].end] != tc.value || gjson.GetBytes(projected, "content").Str != pad+tc.before+"[REDACTED]"+tc.after {
+					t.Fatalf("%s: %+v", tc.value, s.hits)
+				}
+				// Use a complete field for reversible masking, independent of display labels.
+				raw, err := json.Marshal(map[string]string{"content": pad, "password": tc.value})
+				if err != nil {
+					t.Fatal(err)
+				}
 				out := inspect(t, p, string(raw))
 				tag := p.known[tc.value]
-				if tag == "" || p.Counts[tc.kind] != 1 || len(p.Counts) != 1 || gjson.GetBytes(out, "content").Str != pad+tc.before+tag+tc.after {
-					t.Errorf("%s: %v (%d bytes)", tc.value, p.Counts, len(text))
-					break
+				if tag == "" || gjson.GetBytes(out, "password").Str != tag || p.Masked != 1 {
+					t.Fatalf("structured %s: %v", tc.value, p.Counts)
 				}
 				checked, err := p.Recheck(t.Context(), out, "", 1, "m")
 				if err != nil || !bytes.Equal(checked, out) {
@@ -55,9 +68,8 @@ func TestEnhancedRecognition(t *testing.T) {
 	}
 	for _, text := range []string{"999.999.999.999", "v1.2.3.4", "std::env::var()", "12:33:44", "地址：订单 123", "address: 192.999.0.1", "123 Example Street"} {
 		p := e.Match(1, "m")
-		inspect(t, p, string(contextPayload(t, text)))
-		if len(p.Counts) > 0 {
-			t.Errorf("unexpected %s: %v", text, p.Counts)
+		if h := personalDisplayHits(t, p, text, "content"); len(h) != 0 {
+			t.Errorf("unexpected %s: %+v", text, h)
 		}
 	}
 }
@@ -82,8 +94,7 @@ func BenchmarkPolicyDictionary(b *testing.B) {
 				p := engineFor(b, cfg).Match(1, "m")
 				b.ReportAllocs()
 				for b.Loop() {
-					p.work = 0
-					s := scanner{ctx: b.Context(), plan: p}
+					s := p.displayScanner(b.Context())
 					if err := s.customRules(p.policies[0], text); err != nil || (len(s.hits) > 0) != hits {
 						b.Fatal(err)
 					}
@@ -114,7 +125,7 @@ func TestDictionaryEquivalence(t *testing.T) {
 			var previous []match
 			for i, engine := range []*Engine{original, e} {
 				p := engine.Match(1, "m")
-				s := scanner{ctx: t.Context(), plan: p}
+				s := p.displayScanner(t.Context())
 				if err := s.customRules(p.policies[0], pad+text); err != nil {
 					t.Fatal(err)
 				}
@@ -127,9 +138,9 @@ func TestDictionaryEquivalence(t *testing.T) {
 	}
 	cfg.Actions = map[string]Action{"PREFIX": {Action: "block"}}
 	p := engineFor(t, cfg).Match(1, "m")
-	if _, err := p.Inspect(t.Context(), contextPayload(t, strings.Repeat("z", 1024)+" internal-system-42")); err != Blocked {
-		t.Fatal(err)
-	}
+	prefix := strings.Repeat("z", 1024) + " "
+	checkPersonalSpan(t, p, "PREFIX", prefix, "internal-system-42", "")
+	personalRequestUnchanged(t, p, contextPayload(t, prefix+"internal-system-42"))
 }
 
 func TestWideFieldAndExplicitActions(t *testing.T) {
@@ -137,9 +148,15 @@ func TestWideFieldAndExplicitActions(t *testing.T) {
 	rule.Actions = map[string]Action{"SECRET": {Action: "block"}}
 	e := engineFor(t, rule)
 	for _, raw := range []string{`{"ｐａｓｓｗｏｒｄ":"sample-value"}`, `{"content":"ｐａｓｓｗｏｒｄ＝sample-value"}`} {
-		if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(raw)); err != Blocked {
-			t.Error(err)
+		p := e.Match(1, "m")
+		personalRequestUnchanged(t, p, []byte(raw))
+		got := personalProjection(t, p, raw)
+		if bytes.Contains(got, []byte("sample-value")) || bytes.Count(got, []byte("[REDACTED]")) != 1 {
+			t.Errorf("wide password: %s", got)
 		}
+	}
+	if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(`{"password":"sample-value"}`)); err != Blocked {
+		t.Error(err)
 	}
 }
 func TestWidthOriginalAndPolicy(t *testing.T) {
@@ -153,9 +170,14 @@ func TestWidthOriginalAndPolicy(t *testing.T) {
 	}
 	for _, size := range []int{0, 1, 62, 63, 64, 65, 127, 128, 2048} {
 		prefix := strings.Repeat("ｘ", size) + " 甲："
-		raw := contextPayload(t, prefix+mail+" <bob@example.org>")
+		text := prefix + mail + " <bob@example.org>"
+		raw := contextPayload(t, prefix+"alice@example.org bob@example.org")
 		for range 2 {
 			p := e.Match(1, "m")
+			h := personalDisplayHits(t, p, text, "content")
+			if len(h) != 2 || h[0].kind != "EMAIL" || h[1].kind != "EMAIL" || h[0].start != len(prefix) || text[h[0].start:h[0].end] != mail || text[h[1].start:h[1].end] != "bob@example.org" {
+				t.Fatalf("original offsets: %d %+v", size, h)
+			}
 			inspect(t, p, string(raw))
 			if p.Counts["EMAIL"] != 2 || p.trail == nil || len(p.trail.hits) != 2 {
 				t.Fatal(size, p.Counts)
@@ -163,7 +185,7 @@ func TestWidthOriginalAndPolicy(t *testing.T) {
 			originals, _ := p.TakeOriginals()
 			found := false
 			for i, orig := range originals {
-				if orig.Match == mail && p.trail.hits[i].Offset == len(prefix) {
+				if orig.Match == "alice@example.org" && p.trail.hits[i].Offset == len(prefix) {
 					found = true
 				}
 			}
@@ -173,23 +195,34 @@ func TestWidthOriginalAndPolicy(t *testing.T) {
 		}
 	}
 	rule := policy()
-	rule.FieldAllow = []FieldException{{"public", "EMAIL", "/content", mail}}
+	const parsedMail = "alice@example.org"
+	rule.FieldAllow = []FieldException{{"public", "EMAIL", "/content", parsedMail}}
 	p := engineFor(t, rule).Match(1, "m")
-	raw := contextPayload(t, mail)
+	raw := contextPayload(t, parsedMail)
 	if !bytes.Equal(inspect(t, p, string(raw)), raw) {
 		t.Fatal("raw exception lost")
 	}
-	if out, err := p.Recheck(t.Context(), []byte(`{"system":"`+mail+`"}`), "", 1, "m"); err != nil || bytes.Contains(out, []byte(mail)) {
+	if out, err := p.Recheck(t.Context(), []byte(`{"system":"`+parsedMail+`"}`), "", 1, "m"); err != nil || bytes.Contains(out, []byte(parsedMail)) {
 		t.Fatal("scope leaked", err)
 	}
 	rule = policy()
 	rule.Infrastructure = true
 	rule.Actions = map[string]Action{"INFRA": {Action: "block"}}
 	e = engineFor(t, rule)
-	for _, value := range []string{mail, "alice@example.org", "[2001:db8::8]"} {
-		if _, err := e.Match(1, "m").Inspect(t.Context(), contextPayload(t, value)); err != Blocked {
-			t.Fatal(value, err)
+	for _, value := range []string{mail, "[2001:db8::8]"} {
+		p := e.Match(1, "m")
+		personalRequestUnchanged(t, p, contextPayload(t, value))
+		if out := personalProjection(t, p, string(contextPayload(t, value))); !bytes.Contains(out, []byte("[REDACTED]")) {
+			t.Fatal(value)
 		}
+	}
+	p = e.Match(1, "m")
+	inspect(t, p, string(contextPayload(t, parsedMail)))
+	if p.Counts["EMAIL"] != 1 || p.Counts["INFRA"] != 0 {
+		t.Fatal(p.Counts)
+	}
+	if _, err := e.Match(1, "m").Inspect(t.Context(), contextPayload(t, "2001:db8::8")); err != Blocked {
+		t.Fatal(err)
 	}
 }
 
@@ -204,9 +237,15 @@ func TestAddressEvidence(t *testing.T) {
 		{"地址：示例路12号", 1}, {"shipping address: example@example.org", 0},
 	} {
 		p := e.Match(1, "m")
-		inspect(t, p, string(contextPayload(t, tc.text)))
-		if p.Counts["ADDRESS"] != tc.hits {
-			t.Error(tc.text, p.Counts)
+		h := personalDisplayHits(t, p, tc.text, "content")
+		count := 0
+		for _, m := range h {
+			if m.kind == "ADDRESS" {
+				count++
+			}
+		}
+		if count != tc.hits {
+			t.Error(tc.text, h)
 		}
 	}
 }

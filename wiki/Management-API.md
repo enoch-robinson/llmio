@@ -301,9 +301,25 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 `type` 为 `count` 或 `days`。
 
+## 隐私策略与试算
+
+以下接口使用管理员 `TOKEN`。`GET /api/privacy/policies` 读取配置和版本，`POST /api/privacy/validate` 校验 `{"config": ...}`。`PUT /api/privacy/policies/current` 带 `If-Match: "3"` 提交 `{"config": ...}` 或 `{"rollback": 2}`，版本冲突返回 409。校验通过只说明配置合法，不证明某种内容能被识别。
+
+**升级即对新旧策略统一生效，恢复历史配置也不切换检测器。** 请求仅由本地解析器识别凭据、个人信息和 IP。旧 `rules`、`unlabeled_credentials`、`hex_credential_fields` 不能凭关键词、正则、前缀、熵或自定义字符串触发请求动作。NER 停用，`ner: "required"` 不再构成外发门槛。可选 OCR 只提取文字，仍按相同语法解析。精确例外 `allow`、`field_allow`、同值传播、还原授权和结构检查保留。完整范围和升级风险见[网关隐私保护](../docs/gateway-privacy.md#升级前先核对覆盖范围)。
+
+`POST /api/privacy/preview` 使用传入的草稿，不访问模型供应商：
+
+- `config`、`model`、可选的 `key_id` 与 `association_id` 指定策略和线路。`settings_only: true` 只查询合并配置，不检测样本。
+- 试算时 `sample` 为字符串；`document: true` 表示按 JSON 请求体检查。例如传 `"sample":"{\"metadata\":{\"phone\":\"13800138000\"}}"` 并开启个人信息保护，区别于纯文本 `phone: 13800138000`。后者没有对应 JSON 字段，不会单凭标签命中 `PHONE`。
+- 结合 `data` 中的 `counts`、`replacements`、`action`、`partial` 和模拟错误 `http_status`、`error_code` 判断结果。仅检查完整且成功时返回 `decisions`。`masked` 是安全展示副本，不是实际出站报文。旧文本检测可在预览和脱敏 IO 日志中额外隐藏内容；`display_only` 不计作请求命中，也不能阻止原文外发。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
+
 ## 隐私审计原文
 
 以下接口要求管理端鉴权，响应禁止缓存。普通事件列表不包含原文。
+
+`GET /api/privacy/events?trace=…` 的 `version` 是策略版本，不是程序版本。新记录的 `details[]` 还提供 `detector_version`（网关构建版本）、`field_index`（本次请求内的扫描字段序号）及可选的 `match_basis`（识别依据）、`context_type`（推测语境）。后两者只使用固定标识，不含用户输入。旧记录可能不含这些字段。
+
+`field_index` 用于区分显示路径相同的不同字段，**不能用作原文或反馈接口的索引**。同处多类别命中仍保留多个 `details` 条目，`false_positives` 指向原数组下标。`GET /api/privacy/events?feedback=1` 可筛选仍有有效误报标记的事件。
 
 | 接口 | 用途 |
 | --- | --- |

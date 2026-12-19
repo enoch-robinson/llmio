@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/atopos31/llmio/consts"
 )
 
 // AuditSettings is independent of IO retention. A missing level is counts only.
@@ -52,21 +54,24 @@ func (a AuditSettings) enabled() bool {
 }
 
 type auditHit struct {
-	Score    int      `json:"score,omitempty"`
-	Evidence []string `json:"evidence,omitempty"`
-	why      evidence
-	field    int    // keep distinct fields separate even when their names are hidden
-	Role     string `json:"role,omitempty"`
-	Kind     string `json:"kind"`
-	Rule     string `json:"rule"`
-	Policy   string `json:"policy"`
-	Action   string `json:"action"`
-	Path     string `json:"path"`
-	Offset   int    `json:"offset"`
-	Value    int    `json:"value"`
-	Preview  string `json:"preview"`
-	Context  string `json:"context,omitempty"`
-	Count    int    `json:"count"`
+	Score           int      `json:"score,omitempty"`
+	Evidence        []string `json:"evidence,omitempty"`
+	why             evidence
+	FieldIndex      int    `json:"field_index"` // keep distinct fields separate even when their names are hidden
+	DetectorVersion string `json:"detector_version"`
+	MatchBasis      string `json:"match_basis,omitempty"`
+	ContextType     string `json:"context_type,omitempty"`
+	Role            string `json:"role,omitempty"`
+	Kind            string `json:"kind"`
+	Rule            string `json:"rule"`
+	Policy          string `json:"policy"`
+	Action          string `json:"action"`
+	Path            string `json:"path"`
+	Offset          int    `json:"offset"`
+	Value           int    `json:"value"`
+	Preview         string `json:"preview"`
+	Context         string `json:"context,omitempty"`
+	Count           int    `json:"count"`
 }
 
 // OriginalMatch never enters the public audit projection.
@@ -197,7 +202,7 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 	}
 	if id != 0 && !cfg.Separate {
 		for i, h := range a.hits {
-			if h.field == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule && h.why == why {
+			if h.FieldIndex == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule && h.why == why {
 				a.hits[i].Count++
 				return
 			}
@@ -218,8 +223,10 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 	}
 	h := auditHit{
 		why: why, Score: why.score(), Evidence: why.reasons(),
-		field: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: action,
-		Path: path, Offset: offset, Value: id, Preview: maskedShape(value), Count: 1,
+		FieldIndex: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: action,
+		DetectorVersion: consts.Version, MatchBasis: auditBasis(s.auditRule, kind, value),
+		ContextType: auditContextType(s.auditRule, s.auditRole, text, start),
+		Path:        path, Offset: offset, Value: id, Preview: maskedShape(value), Count: 1,
 	}
 	if cfg.Level == "context" || cfg.Level == "original" {
 		l, r := start, end

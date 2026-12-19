@@ -39,14 +39,8 @@ func TestPrivacyLogCredentials(t *testing.T) {
 			start := strings.Repeat(" ", n) + tc.before
 			raw := contextPayload(t, start+tc.value+tc.after)
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.Counts[tc.kind] != 1 || gjson.GetBytes(out, "content").Str != start+tag+tc.after {
-				t.Errorf("span or category %q at %d: %v", tc.before, n, p.Counts)
-			}
-			if _, err := block.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-				t.Errorf("missed %s block: %v", tc.kind, err)
-			}
+			checkCredentialDisplay(t, p, start+tc.value+tc.after, tc.value, tc.kind)
+			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
 		}
 	}
 }
@@ -61,6 +55,7 @@ func TestPrivacyLogCredentialNegatives(t *testing.T) {
 			texts = append(texts, "key="+logHex)
 		}
 		for _, s := range texts {
+			checkCredentialDisplay(t, e.Match(1, "m"), s, "", "")
 			raw := contextPayload(t, s)
 			if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
 				t.Errorf("unexpected mask %q (opt=%v)", s, opt)
@@ -79,21 +74,24 @@ func TestPrivacyLogQueryBoundaries(t *testing.T) {
 		text := before + key + "&tag=ok&client_secret=" + logHex + "&ACCESS_KEY=" + signedPairValue + "&reply_to=" + mailbox + "&final=1 HTTP/1.1"
 		raw := contextPayload(t, text)
 		p := engineFor(t, cfg).Match(1, "m")
-		out := inspect(t, p, string(raw))
+		out := credentialProjection(t, p, raw)
 		want := text
 		for _, v := range []string{key, logHex, signedPairValue, mailbox} {
-			tag := p.known[v]
-			if tag == "" {
-				t.Errorf("missing exact mapping for %s (%d): %v", v, n, p.Counts)
-			}
-			want = strings.ReplaceAll(want, v, tag)
+			want = strings.ReplaceAll(want, v, "[REDACTED]")
 		}
-		if gjson.GetBytes(out, "content").Str != want || p.Counts["SECRET"] != 2 {
-			t.Errorf("query not preserved at %d: %v", n, p.Counts)
+		var secrets []string
+		for _, hit := range credentialDisplayHits(t, p, text, "content") {
+			if hit.kind == "SECRET" {
+				secrets = append(secrets, text[hit.start:hit.end])
+			}
+		}
+		if gjson.GetBytes(out, "content").Str != want || len(secrets) != 2 || secrets[0] != logHex || secrets[1] != signedPairValue {
+			t.Errorf("query not preserved at %d: %v", n, secrets)
 		}
 		cfg.Allow = map[string][]string{"SECRET": {logHex}}
 		cfg.Actions = map[string]Action{"SECRET": {Action: "block"}}
-		if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+		absolute := contextPayload(t, strings.Repeat(" ", n)+"https://example.test/log?client_secret="+logHex+"&ACCESS_KEY="+signedPairValue)
+		if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), absolute); err != Blocked {
 			t.Errorf("second parameter not blocked: %v", err)
 		}
 	}
@@ -107,10 +105,7 @@ func TestPrivacyLogQueryBoundaries(t *testing.T) {
 		{"Contact ", "part?x=name&part=y@company.test", ""},
 	} {
 		p := e.Match(1, "m")
-		out := inspect(t, p, string(contextPayload(t, tc.prefix+tc.value+tc.after)))
-		if tag := p.known[tc.value]; tag == "" || gjson.GetBytes(out, "content").Str != tc.prefix+tag+tc.after {
-			t.Error("wrong assignment boundary:", tc.prefix)
-		}
+		checkCredentialDisplay(t, p, tc.prefix+tc.value+tc.after, tc.value, "")
 	}
 }
 
@@ -122,7 +117,8 @@ func TestPrivacyLogCredentialFields(t *testing.T) {
 		for _, name := range []string{"key", "BeArEr", "cache_key", "meta"} {
 			p := e.Match(1, "m")
 			raw := `{"` + name + `":"` + logHex + `"}`
-			out := inspect(t, p, raw)
+			out := credentialProjection(t, p, []byte(raw))
+			checkCredentialRequestUnchanged(t, p, []byte(raw))
 			expected := name == "BeArEr" || (name == "key" && opt)
 			if bytes.Contains(out, []byte(logHex)) == expected {
 				t.Errorf("field %q opt=%v: %v", name, opt, p.Counts)
@@ -136,13 +132,9 @@ func TestPrivacyLogQueryMultipleMailboxes(t *testing.T) {
 	cfg.UnlabeledCredentials = true
 	p := engineFor(t, cfg).Match(1, "m")
 	text := "GET /v2?notify=ops@company.test&ref=ghp_mYk9rZnuQ9&next=qa+1@company.test&tag=ok HTTP/1.1"
-	out := inspect(t, p, string(contextPayload(t, text)))
+	out := credentialProjection(t, p, contextPayload(t, text))
 	for _, v := range []string{"ops@company.test", "ghp_mYk9rZnuQ9", "qa+1@company.test"} {
-		tag := p.known[v]
-		if tag == "" {
-			t.Fatalf("lost parameter boundaries %v", p.Counts)
-		}
-		text = strings.Replace(text, v, tag, 1)
+		text = strings.Replace(text, v, "[REDACTED]", 1)
 	}
 	if gjson.GetBytes(out, "content").Str != text {
 		t.Error("changed request target")
@@ -171,15 +163,12 @@ func TestPrivacyLogLinkParameter(t *testing.T) {
 		} {
 			raw := contextPayload(t, tc.before+value+tc.after)
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[value]
+			checkCredentialRequestUnchanged(t, p, raw)
+			want := ""
 			if opt && tc.sensitive {
-				if tag == "" || gjson.GetBytes(out, "content").Str != tc.before+tag+tc.after {
-					t.Errorf("missed link %q%q", tc.before, tc.after)
-				}
-			} else if !bytes.Equal(out, raw) {
-				t.Errorf("unexpected match %q opt=%v", tc.before, opt)
+				want = value
 			}
+			checkCredentialDisplay(t, p, tc.before+value+tc.after, want, "")
 		}
 	}
 }

@@ -29,14 +29,7 @@ func TestLocalizedPasswordEvidence(t *testing.T) {
 		{"密码是", "Alpha7!xyz", ", 请保密"},
 	} {
 		for _, prefix := range []string{tc.prefix, " " + tc.prefix, strings.Repeat("正常文本 ", 600) + tc.prefix, strings.Repeat("x", 4097) + " " + tc.prefix} {
-			raw, _ := json.Marshal(map[string]string{"content": prefix + tc.value + tc.suffix})
-			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != "SECRET" || gjson.GetBytes(out, "content").Str != prefix+tag+tc.suffix {
-				t.Errorf("incorrect boundary or category for %q (%d bytes): %v", tc.prefix, len(raw), p.Counts)
-				break
-			}
+			checkPersonalSpan(t, e.Match(1, "m"), "SECRET", prefix, tc.value, tc.suffix)
 		}
 	}
 	for _, text := range []string{
@@ -46,7 +39,7 @@ func TestLocalizedPasswordEvidence(t *testing.T) {
 		"password is “required”", "パスワードは未設定です。", "비밀번호는 필수입니다.",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
+		if out := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
 			t.Errorf("false positive: %s", text)
 		}
 	}
@@ -67,7 +60,8 @@ func TestLocalizedPasswordFields(t *testing.T) {
 func TestLocalizedPasswordPolicy(t *testing.T) {
 	cfg := policy()
 	cfg.Actions = map[string]Action{"SECRET": {Action: "block"}}
-	raw := []byte(`{"content":"密码是Alpha7!xyz。"}`)
+	personalRequestUnchanged(t, engineFor(t, cfg).Match(1, "m"), []byte(`{"content":"密码是Alpha7!xyz。"}`))
+	raw := []byte(`{"登录密码":"Alpha7!xyz"}`)
 	if _, err := engineFor(t, cfg).Match(1, "m").Inspect(context.Background(), raw); err != Blocked {
 		t.Fatalf("SECRET block: %v", err)
 	}
@@ -119,16 +113,14 @@ func TestLocalizedPersonalFields(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(map[string]string{tc.key: "  " + tc.value + " "})
 		p := e.Match(1, "m")
-		out := inspect(t, p, string(raw))
+		out := personalProjection(t, p, string(raw))
+		h := personalDisplayHits(t, p, "  "+tc.value+" ", tc.key)
 		if tc.kind == "" {
-			if !bytes.Equal(raw, out) {
-				t.Errorf("%s %q: false positive %v", tc.key, tc.value, p.Counts)
+			if len(h) != 0 || !bytes.Equal(raw, out) {
+				t.Errorf("%s %q: false positive %+v", tc.key, tc.value, h)
 			}
-			continue
-		}
-		tag := p.known[tc.value]
-		if tag == "" || p.values[tag].Kind != tc.kind || gjson.GetBytes(out, tc.key).Str != "  "+tag+" " || p.Counts[tc.kind] != 1 {
-			t.Errorf("%s: wrong span or category %v", tc.key, p.Counts)
+		} else if len(h) != 1 || h[0].kind != tc.kind || gjson.GetBytes(out, tc.key).Str != "  [REDACTED] " {
+			t.Errorf("%s: wrong span or category %+v %s", tc.key, h, out)
 		}
 	}
 }
@@ -138,14 +130,16 @@ func TestLocalizedTablesAndLimits(t *testing.T) {
 	for _, text := range []string{"姓名,密码,护照号码\n甲,example-word,EC3810274\n", "姓名\t密碼\t護照號碼\n乙\texample-word\tEC3810274\n"} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
 		p := e.Match(1, "m")
-		masked := inspect(t, p, string(raw))
-		if bytes.Contains(masked, []byte("example-word")) || bytes.Contains(masked, []byte("EC3810274")) || p.Counts["SECRET"] != 1 || p.Counts["PASSPORT"] != 1 {
-			t.Fatal(p.Counts)
+		masked := personalProjection(t, p, string(raw))
+		h := personalDisplayHits(t, p, text, "content")
+		if bytes.Contains(masked, []byte("example-word")) || bytes.Contains(masked, []byte("EC3810274")) || len(h) != 2 || h[0].kind != "SECRET" || h[1].kind != "PASSPORT" {
+			t.Fatal(h)
 		}
 	}
 	// Repeated labels in a single bare value must not rescan every suffix.
 	raw, _ := json.Marshal(map[string]string{"content": strings.Repeat("密码是", 4096) + "7"})
-	if _, err := e.Match(1, "m").Inspect(context.Background(), raw); err != Limit {
+	personalRequestUnchanged(t, e.Match(1, "m"), raw)
+	if _, err := e.Match(1, "m").Projection(t.Context(), raw); err != Limit {
 		t.Fatalf("overlapping work: %v", err)
 	}
 }

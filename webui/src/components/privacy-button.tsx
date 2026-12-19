@@ -180,7 +180,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   }, [dirty, onDirty])
   const advanced = policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
-    policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
+    policy.association_ids?.length || policy.route_to || policy.ocr ||
     policy.unlabeled_credentials || policy.hex_credential_fields?.length || policy.retention === 'sanitized'
   const config = useMemo(() => {
     const { config } = snapshot
@@ -237,6 +237,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
             {t('advancedSettings')}<ArrowUpRight className="size-3.5" />
           </a>
         )}
+        <p className="text-sm text-muted-foreground">{t('parserHint')}</p>
         <ModeField inherit mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
         {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'inheritHint' : 'scopedObserveHint')}</p>}
         {policy.mode === 'enforce' && <ProtectionPreset policy={policy} change={changes => setPatch({ ...patch, ...changes })} />}

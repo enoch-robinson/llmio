@@ -25,7 +25,7 @@ const (
 	roundtripPassphrase = `silver \'heron\' lane 73`
 	roundtripText       = "function sync(client, account) {\n" +
 		"  client.password = account.password;\n" +
-		"  this.#csrfToken = session.csrfToken;\n" +
+		"  this.csrfToken = session.csrfToken;\n" +
 		"  const password = \"" + roundtripPassword + "\";\n" +
 		"  const passphrase = '" + roundtripPassphrase + "';\n" +
 		"}"
@@ -118,7 +118,7 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 					!strings.Contains(content, `const passphrase = '`+privacy.Prefix) {
 					t.Errorf("unexpected masked payload: %q", content)
 				}
-				for _, ref := range []string{"client.password = account.password;", "this.#csrfToken = session.csrfToken;"} {
+				for _, ref := range []string{"client.password = account.password;", "this.csrfToken = session.csrfToken;"} {
 					if !strings.Contains(content, ref) {
 						t.Errorf("source reference changed: %q in %q", ref, content)
 					}

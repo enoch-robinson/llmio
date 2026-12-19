@@ -131,7 +131,7 @@ func TestRestorePolicyMatrixOrderAndIntersections(t *testing.T) {
 					t.Fatalf("order %v: text=%v tool=%v api=%v mixed allowed", order, plan.RestoreText,
 						plan.AllowsTool(matrixToolName, matrixToolPath, "EMAIL"), plan.AllowsTool(matrixToolName, matrixToolPath, "API_KEY"))
 				}
-				masked := inspect(t, plan, fmt.Sprintf(`{"content":"contact %s and api_key=%s"}`, matrixEmail, matrixMixedKey))
+				masked := inspect(t, plan, fmt.Sprintf(`{"content":"contact %[1]s","api_key":"%[2]s","password":"%[2]s"}`, matrixEmail, matrixMixedKey))
 				if bytes.Contains(masked, []byte(matrixEmail)) || bytes.Contains(masked, []byte(matrixMixedKey)) {
 					t.Fatalf("order %v: request not masked: %s", order, masked)
 				}

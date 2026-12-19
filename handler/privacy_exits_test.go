@@ -28,6 +28,7 @@ import (
 
 const (
 	exitTicket = "d7966e5b234f1f02b7abc88fe6d13744"
+	exitAuth   = "Authorization: Bearer "
 	exitCaller = "caller-only-41d7"
 	exitError  = "upstream-only-8adc"
 )
@@ -121,7 +122,7 @@ func captureExitRequest(t *testing.T, where string, r *http.Request, field strin
 		t.Error(err)
 	}
 	checkPrivateExit(t, where, fmt.Sprint(r.Method, r.Host, r.RequestURI, r.Header, string(raw), r.Trailer))
-	if !strings.Contains(exitInput(raw, field), "ticket="+privacy.Prefix) {
+	if !strings.Contains(exitInput(raw, field), exitAuth+privacy.Prefix) {
 		t.Errorf("missing marker at %s (%s)", where, field)
 	}
 	return raw
@@ -264,7 +265,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 				t.Error("stream lost during failover")
 			}
 			// End in a partial error after a valid marker split across two events.
-			_, tag, ok := strings.Cut(exitInput(body, up.inputPath), "ticket=")
+			_, tag, ok := strings.Cut(exitInput(body, up.inputPath), exitAuth)
 			if !ok || len(tag) < 10 {
 				t.Error("missing split marker")
 				return
@@ -305,14 +306,13 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 	alt := models.Provider{Name: "backup", Type: up.style, Config: `{"base_url":"` + backup.URL + `","api_key":"sk-test"}`}
 	must(db.Create(&alt).Error)
 	must(db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", Weight: 1, Status: new(true), Backup: new(true)}).Error)
-	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 
 	router := exitRouter(tc.route, tc.handler)
 	send := func(stream bool) *httptest.ResponseRecorder {
 		path := tc.route
-		raw := fmt.Sprintf(tc.request, strings.Repeat("safe filler ", 160)+"ticket="+exitTicket)
+		raw := fmt.Sprintf(tc.request, strings.Repeat("safe filler ", 160)+"\n"+exitAuth+exitTicket)
 		if tc.style == consts.StyleGemini {
 			action := "generateContent"
 			if stream {
@@ -348,7 +348,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 		return <-done
 	}
 	success := sendChecked(false, !bridged)
-	if success.Code != 200 || strings.Count(success.Body.String(), exitTicket) != 1 || !strings.HasSuffix(gjson.Get(success.Body.String(), tc.outputPath).Str, "ticket="+exitTicket) || strings.Contains(success.Body.String(), privacy.Prefix) {
+	if success.Code != 200 || strings.Count(success.Body.String(), exitTicket) != 1 || !strings.HasSuffix(gjson.Get(success.Body.String(), tc.outputPath).Str, exitAuth+exitTicket) || strings.Contains(success.Body.String(), privacy.Prefix) {
 		t.Fatal("missing authorized restoration", success.Code)
 	}
 	checkPrivateExit(t, "authorized response", fmt.Sprint(success.Header(), strings.ReplaceAll(success.Body.String(), exitTicket, "")))
@@ -391,7 +391,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol) {
 	if err := service.FlushLogWriter(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Policies[0].Actions = map[string]privacy.Action{"SECRET": {Action: "block"}}
+	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	blocked := send(false)
 	checkPrivateExit(t, "blocked response", fmt.Sprint(blocked.Header(), blocked.Body.String()))
@@ -550,13 +550,12 @@ func checkCountExits(t *testing.T) {
 	t.Cleanup(InvalidateCountTokensConfig)
 	cfg.Destinations = []privacy.Destination{{Protocol: "count_tokens", BaseURL: up.URL, Domain: "counter"}}
 	cfg.Policies[0].Domains = []string{"counter"}
-	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 	router := exitRouter(countExitRoute, CountTokens)
 	check := func(name string, code int, outcome string, attempts int) {
 		t.Helper()
-		w := exitRequest(router, countExitRoute, fmt.Sprintf(exitMessages, "ticket="+exitTicket))
+		w := exitRequest(router, countExitRoute, fmt.Sprintf(exitMessages, exitAuth+exitTicket))
 		checkPrivateExit(t, name, fmt.Sprint(w.Header(), w.Body.String()))
 		trace := w.Header().Get("X-LLMIO-Trace")
 		if trace == "" || w.Code != code || strings.Contains(w.Body.String(), privacy.Prefix) {
@@ -575,7 +574,7 @@ func checkCountExits(t *testing.T) {
 	for _, tc := range cases {
 		check(tc.name, tc.code, tc.outcome, 1)
 	}
-	cfg.Policies[0].Actions = map[string]privacy.Action{"SECRET": {Action: "block"}}
+	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	check("blocked", 400, "privacy_blocked", 0)
 	cfg.Policies[0].Actions = nil
@@ -643,7 +642,6 @@ func checkLockedWriterCancel(t *testing.T) {
 	defer up.Close()
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Retention = "sanitized"
-	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
 	publish(t, cfg)
 	db := models.DB
 	must(db.AutoMigrate(&models.BlockGroup{}, &models.Block{}))
@@ -672,7 +670,7 @@ func checkLockedWriterCancel(t *testing.T) {
 	defer gw.Close()
 	clientCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	payload := fmt.Sprintf(exitMessages, "ticket="+exitTicket)
+	payload := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
 	req, err := http.NewRequestWithContext(clientCtx, "POST", gw.URL+route, strings.NewReader(`{"stream":true,`+payload[1:]))
 	must(err)
 	res, err := gw.Client().Do(req)
@@ -697,10 +695,10 @@ func checkLockedWriterCancel(t *testing.T) {
 	defer lock.ExecContext(context.Background(), "ROLLBACK")
 	_, err = pool.ExecContext(ctx, "PRAGMA busy_timeout=5")
 	must(err)
-	fill := strings.Repeat("safe filler ", 1024)
-	ok := exitRequest(router, route, fmt.Sprintf(exitMessages, fill+"ticket="+exitTicket))
+	fill := strings.Repeat("safe filler ", 1024) + "\n"
+	ok := exitRequest(router, route, fmt.Sprintf(exitMessages, fill+exitAuth+exitTicket))
 	okTrace := ok.Header().Get("X-LLMIO-Trace")
-	if ok.Code != 200 || okTrace == "" || streamTrace == "" || okTrace == streamTrace || gjson.Get(ok.Body.String(), "choices.0.message.content").Str != fill+"ticket="+exitTicket {
+	if ok.Code != 200 || okTrace == "" || streamTrace == "" || okTrace == streamTrace || gjson.Get(ok.Body.String(), "choices.0.message.content").Str != fill+exitAuth+exitTicket {
 		t.Fatal("missing successful response while locked", ok.Code)
 	}
 	await(busy, "SQLITE_BUSY")
@@ -760,7 +758,9 @@ func checkLockedWriterCancel(t *testing.T) {
 	var storage, input string
 	var groups, blocks int
 	must(db.Raw("SELECT typeof(input),input,(SELECT count(*) FROM block_groups),(SELECT count(*) FROM blocks) FROM chat_ios").Row().Scan(&storage, &input, &groups, &blocks))
-	if storage != "text" || groups != 0 || blocks != 0 || gjson.Get(input, "messages.0.content").Str != fill+"ticket=[REDACTED]" || gjson.Get(ios[0].OfString, "choices.0.message.content").Str != fill+"ticket=[REDACTED]" {
+	// 日志投影还会遮盖 Authorization 后的认证方案，出站请求只替换令牌。
+	wantText := fill + "Authorization: [REDACTED] [REDACTED]"
+	if storage != "text" || groups != 0 || blocks != 0 || gjson.Get(input, "messages.0.content").Str != wantText || gjson.Get(ios[0].OfString, "choices.0.message.content").Str != wantText {
 		t.Fatalf("incorrect fallback: storage=%s groups=%d blocks=%d", storage, groups, blocks)
 	}
 	raw, err = json.Marshal([]any{logs, events})

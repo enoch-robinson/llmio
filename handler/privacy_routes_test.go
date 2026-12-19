@@ -24,7 +24,7 @@ import (
 // Capture real outbound bytes on each side of a protocol-changing retry.
 // A failed provider's tag must be useless even when it names the same value.
 func TestPrivacyRouteFailover(t *testing.T) {
-	const text = "common-marker alice@company.cn link-marker"
+	const text = "192.0.2.1 alice@company.cn\nAuthorization: Bearer link-marker"
 	var primaryCalls, backupCalls atomic.Int32
 	var failedTag atomic.Value
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +32,7 @@ func TestPrivacyRouteFailover(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		msg := gjson.GetBytes(raw, "messages.0.content").Str
 		tag, rest, _ := strings.Cut(msg, " ")
-		if !strings.HasPrefix(tag, privacy.Prefix) || rest != "alice@company.cn link-marker" {
+		if !strings.HasPrefix(tag, privacy.Prefix) || rest != "alice@company.cn\nAuthorization: Bearer link-marker" {
 			t.Error("primary did not apply exactly the baseline")
 		}
 		failedTag.Store(tag)
@@ -44,7 +44,7 @@ func TestPrivacyRouteFailover(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		msg := exitInput(raw, "messages.0.content")
 		prev, _ := failedTag.Load().(string)
-		if prev == "" || strings.Contains(msg, prev) || strings.Count(msg, privacy.Prefix) != 3 || strings.Contains(msg, "marker") || strings.Contains(msg, sampleAddress) {
+		if prev == "" || strings.Contains(msg, prev) || strings.Count(msg, privacy.Prefix) != 3 || strings.Contains(msg, "192.0.2.1") || strings.Contains(msg, "marker") || strings.Contains(msg, sampleAddress) {
 			t.Error("backup received caller data or reused the failed mapping")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -67,12 +67,12 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	other := models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "target", Weight: 1, Status: new(true), Backup: new(true)}
 	must(db.Create(&other).Error)
 	cfg.Policies = []privacy.Policy{
-		{Name: "baseline", Mode: "enforce", Rules: []privacy.Rule{{Kind: "PROJECT", Word: "common-marker"}}},
-		{Name: "provider", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{alt.ID}, Keys: []uint{42}}, Personal: true, Rules: []privacy.Rule{{Kind: "PROJECT", Word: "common-marker"}}, Actions: map[string]privacy.Action{"PROJECT": {Action: "warn"}}},
-		{Name: "link", Mode: "enforce", Bind: privacy.Binding{Associations: []uint{other.ID}, Models: []string{"m-test"}}, Rules: []privacy.Rule{{Kind: "CASE", Word: "link-marker"}}},
+		{Name: "baseline", Mode: "enforce", Infrastructure: true},
+		{Name: "provider", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{alt.ID}, Keys: []uint{42}}, Personal: true, Infrastructure: true, Actions: map[string]privacy.Action{"INFRA": {Action: "warn"}}},
+		{Name: "link", Mode: "enforce", Bind: privacy.Binding{Associations: []uint{other.ID}, Models: []string{"m-test"}}, Secrets: true},
 	}
 	publish(t, cfg)
-	raw := strings.Replace(sampleChat, sampleAddress, text, 1)
+	raw := fmt.Sprintf(exitMessages, text)
 	w := gatewayRequest(ChatCompletionsHandler, raw)
 	prev, _ := failedTag.Load().(string)
 	if w.Code != 200 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != text+" "+prev {
@@ -90,7 +90,7 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	}
 	check(w, "ok", 2, 3)
 	// The new backup policy must take effect even with a warm route cache.
-	cfg.Policies[2].Actions = map[string]privacy.Action{"CASE": {Action: "block"}}
+	cfg.Policies[2].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	w = gatewayRequest(ChatCompletionsHandler, raw)
 	if w.Code != 400 || primaryCalls.Load() != 2 || backupCalls.Load() != 1 {
@@ -253,11 +253,12 @@ func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 }
 
 func TestPrivacyRouteRerouteAndScope(t *testing.T) {
+	const text = sampleAddress + " 192.0.2.2\nAuthorization: Bearer alias-only"
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("target-only")) || bytes.Contains(raw, []byte("alias-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 3 {
+		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("192.0.2.2")) || bytes.Contains(raw, []byte("alias-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 3 {
 			t.Error("reroute lost a source or destination policy")
 		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, gjson.GetBytes(raw, "messages.0.content").Str)
@@ -269,20 +270,21 @@ func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Policies[0].Bind.Models = []string{"alias"}
+	cfg.Policies[0].Secrets = false
 	cfg.Policies[0].RouteTo = "m-test"
 	cfg.Policies = append(cfg.Policies, privacy.Policy{
 		Name: "destination", Mode: "enforce", Bind: privacy.Binding{Models: []string{"m-test"}, Providers: []uint{link.ProviderID}},
-		Rules: []privacy.Rule{{Kind: "SPECIAL", Word: "target-only"}},
+		Infrastructure: true,
 	}, privacy.Policy{
 		// alias 改投 m-test 时，源模型的 conditional 仍按实际线路的关联生效；
 		// 这里关联属于 m-test，Bind.Models 写 alias 是合法的，不应被发布校验拒绝。
 		Name: "source-route", Mode: "enforce", Bind: privacy.Binding{Models: []string{"alias"}, Associations: []uint{link.ID}},
-		Rules: []privacy.Rule{{Kind: "SPECIAL", Word: "alias-only"}},
+		Secrets: true,
 	})
 	publish(t, cfg)
-	raw := strings.NewReplacer("m-test", "alias", sampleAddress, sampleAddress+" target-only alias-only").Replace(sampleChat)
+	raw := strings.Replace(fmt.Sprintf(exitMessages, text), "m-test", "alias", 1)
 	w := gatewayRequest(ChatCompletionsHandler, raw)
-	if w.Code != 200 || calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != sampleAddress+" target-only alias-only" {
+	if w.Code != 200 || calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != text {
 		t.Fatalf("rerouted HTTP %d, calls=%d", w.Code, calls.Load())
 	}
 	cfg.Policies[1].RouteTo = "alias"

@@ -76,7 +76,7 @@ func TestHistoryReplaysInCurrentContext(t *testing.T) {
 	if first.Profile.Eligible != 1 || first.Profile.Reused != 0 || second.Profile.Reused != 1 || second.Profile.ReusedBytes != len(text) || second.Counts["EMAIL"] != 1 || second.Masked != 1 || strings.Contains(string(out), "alice@") || first.known["alice@example.org"] == second.known["alice@example.org"] {
 		t.Fatal(first.Profile, second.Profile, second.Counts)
 	}
-	if second.trail == nil || len(second.trail.hits) != 1 || second.trail.hits[0].Role != "user" || second.trail.hits[0].Rule != "personal" {
+	if second.trail == nil || len(second.trail.hits) != 1 || second.trail.hits[0].Role != "user" || second.trail.hits[0].Rule != "mailbox" {
 		t.Fatal("stale audit context")
 	}
 	other := e.Match(2, "m")
@@ -84,7 +84,7 @@ func TestHistoryReplaysInCurrentContext(t *testing.T) {
 	if other.Profile.Reused != 0 {
 		t.Fatal("shared across keys")
 	}
-	changed, err := second.Recheck(t.Context(), []byte(raw("user", text+"\npassword = \"other-secret-44\"")), "", 1, "m")
+	changed, err := second.Recheck(t.Context(), []byte(raw("user", text+"\nAuthorization: Bearer other-secret-44")), "", 1, "m")
 	if err != nil || strings.Contains(string(changed), "other-secret-44") || second.Profile.Reused != 1 {
 		t.Fatal("stale forwarding result", err)
 	}
@@ -200,7 +200,7 @@ func TestHistoryShortSegments(t *testing.T) {
 	// A repeated safe prefix must not exempt new bytes after a marker
 	// or an unknown marker in the next message.
 	msg := fmt.Sprintf(`{"content":"password = \"%s\""}`, tag)
-	repeated := `{"messages":[` + strings.Repeat(msg+`,`, 8) + `{"content":"password = \"` + tag + `\" token = \"different-777\""}]}`
+	repeated := `{"messages":[` + strings.Repeat(msg+`,`, 8) + `{"content":"password = \"` + tag + `\"\nAuthorization: Bearer different-777"}]}`
 	checked, err := p.Recheck(t.Context(), []byte(repeated), "", 1, "m")
 	if err != nil || p.Profile.Local == 0 || strings.Contains(string(checked), "different-777") || strings.Count(string(checked), tag) != 9 {
 		t.Fatal(err, p.Profile)

@@ -2,9 +2,12 @@ package privacy
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/atopos31/llmio/consts"
 )
 
 func TestAuditDetails(t *testing.T) {
@@ -41,8 +44,11 @@ func TestAuditDetails(t *testing.T) {
 					}
 				}
 				hits := p.trail.hits
-				if len(hits) != 3 || hits[0].Role != "user" || hits[0].Count != 2 || hits[0].Value == hits[1].Value || hits[0].Path != "/messages/0/content" || hits[2].Path != "/*/password" || hits[2].Rule != "credential_field" || (hits[0].Context != "") != (level == "context") {
+				if len(hits) != 3 || hits[0].Role != "user" || hits[0].Count != 2 || hits[0].Value == hits[1].Value || hits[0].Path != "/messages/0/content" || hits[2].Path != "/*/password" || hits[2].Rule != "structured_field" || (hits[0].Context != "") != (level == "context") {
 					t.Fatalf("%s", data)
+				}
+				if hits[2].MatchBasis != "structured_field" || hits[2].ContextType != "structured" || hits[2].FieldIndex == hits[0].FieldIndex {
+					t.Fatalf("field metadata: %s", data)
 				}
 				if _, err = p.Projection(t.Context(), raw); err != nil {
 					t.Fatal(err)
@@ -51,6 +57,83 @@ func TestAuditDetails(t *testing.T) {
 					t.Fatal("projection changed audit")
 				}
 			})
+		}
+	}
+}
+
+func TestAuditCrossKindField(t *testing.T) {
+	cfg := Default()
+	cfg.Policies[0].Mode = "observe"
+	cfg.Policies[0].Rules = []Rule{{Kind: "PROJECT", Word: "alice@example.org"}}
+	cfg.Audit = AuditSettings{Level: "details"}
+	e, err := Compile(cfg, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.Match(1, "m")
+	inspect(t, p, `{"password":"alice@example.org"}`)
+	hits := p.trail.hits
+	if len(hits) != 2 || hits[0].Kind != "SECRET" || hits[1].Kind != "EMAIL" || hits[0].FieldIndex != hits[1].FieldIndex || hits[0].Offset != hits[1].Offset {
+		t.Fatal(hits)
+	}
+}
+
+func TestAuditHistoryMetadata(t *testing.T) {
+	cfg := Default()
+	cfg.Policies[0].Mode = "observe"
+	cfg.Audit = AuditSettings{Level: "details"}
+	e, err := Compile(cfg, 793)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, role := range []string{"tool", "user"} {
+		p := e.Match(1, "m")
+		text := strings.Repeat("privateNote\n", 220) + "alice@example.org"
+		raw, err := json.Marshal(map[string]any{"messages": []map[string]string{{"role": role, "content": text}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspect(t, p, string(raw))
+		data, _ := p.AuditDetails(time.Now())
+		var hits []struct {
+			Detector string `json:"detector_version"`
+			Field    *int   `json:"field_index"`
+			Context  string `json:"context_type"`
+		}
+		if err := json.Unmarshal(data, &hits); err != nil {
+			t.Fatal(err)
+		}
+		if e.Version != 793 || p.Profile.Reused != i || len(hits) != 1 {
+			t.Fatal(p.Profile, string(data))
+		}
+		h := hits[0]
+		if h.Field == nil || h.Detector != consts.Version || h.Context != []string{"tool_output", ""}[i] {
+			t.Fatal(string(data))
+		}
+		if bytes.Contains(data, []byte("privateNote")) || bytes.Contains(data, []byte("alice")) || !bytes.Contains(data, []byte(`"match_basis":"mailbox"`)) {
+			t.Fatal("unexpected detail", string(data))
+		}
+	}
+}
+
+func TestAuditExplanation(t *testing.T) {
+	for _, tc := range []struct{ rule, kind, prefix, value, basis, context string }{
+		{"provider_key", "API_KEY", `const privateVar = "`, "sk-privateNote", "provider_prefix", "code"},
+		{"assignment", "SECRET", "$ export PASSWORD=", "privateNote", "credential_assignment", "terminal"},
+		{"bearer", "TOKEN", "Authorization: Bearer ", "privateNote", "bearer_scheme", "http"},
+		{"bearer", "TOKEN", "Bearer ", "privateNote", "bearer_scheme", ""},
+		{"bearer", "TOKEN", `const header = "Bearer `, "privateNote", "bearer_scheme", "code"},
+		{"personal", "CARD", "My card is ", "4111-1111 1111-1111", "card_checksum", "prose"},
+		{"personal", "CARD", `{"privateVar":"`, "4111111111111112", "card_pattern", "structured"},
+		{"personal", "CARD", "", "411111111111111;", "card_pattern", ""},
+		{"custom:1", "CARD", "/home/privateDir/", "4111111111111111", "", "file_path"},
+		{"personal", "EMAIL", "const privateVar = 1\n", "privateNote", "", ""},
+	} {
+		if got := auditBasis(tc.rule, tc.kind, tc.value); got != tc.basis {
+			t.Errorf("%s basis %q, want %q", tc.rule, got, tc.basis)
+		}
+		if got := auditContextType(tc.rule, "user", tc.prefix+tc.value, len(tc.prefix)); got != tc.context {
+			t.Errorf("%s context %q, want %q", tc.rule, got, tc.context)
 		}
 	}
 }
@@ -65,8 +148,8 @@ func TestAuditLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := e.Match(1, "m")
-	_, err = p.Inspect(t.Context(), []byte(`{"input":"sample sample sample"}`))
-	if err != nil || p.Counts["PROJECT"] != 3 || len(p.trail.hits) != 2 || p.trail.hits[1].Offset != 7 || p.trail.hits[1].Rule != "custom:1" || p.trail.hits[1].Value != 1 {
+	_, err = p.Inspect(t.Context(), []byte(`{"input":"a@b.co a@b.co a@b.co sample"}`))
+	if err != nil || p.Counts["PROJECT"] != 0 || p.Counts["EMAIL"] != 3 || len(p.trail.hits) != 2 || p.trail.hits[1].Offset != 7 || p.trail.hits[1].Rule != "mailbox" || p.trail.hits[1].Value != 1 {
 		t.Fatalf("%v %#v", err, p.trail)
 	}
 	cfg.Audit.Limit = 101

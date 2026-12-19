@@ -39,11 +39,13 @@ var (
 		`(?:[a-zA-Z0-9_./+=-]|\\_){8,})`)
 	// Short English compounds such as "risk-adjusted" contain a spurious
 	// sk- prefix. Only disambiguate this handful of whole-word stems.
-	compound = regexp.MustCompile(`^(?:[Rr]i|[Dd]i|[Tt]a|[Mm]a|[Dd]e)sk-[A-Za-z][a-z]{7,14}$`)
-	jwt      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
-	bearer   = regexp.MustCompile(`(?i)\bbearer[ \t]+([A-Za-z0-9._~+/=-]+)`)
-	wallet   = regexp.MustCompile(`\b(?:[5KL][1-9A-HJ-NP-Za-km-z]{50,51}|xprv[1-9A-HJ-NP-Za-km-z]{100,110}|(?:suiprivkey1|nsec1|ed25519:|ed25519-priv-0x)[a-zA-Z0-9]{32,})\b`)
-	uriPass  = regexp.MustCompile(`://[^/\s:@]+:([^/\s@]+)@`)
+	compound          = regexp.MustCompile(`^(?:[Rr]i|[Dd]i|[Tt]a|[Mm]a|[Dd]e)sk-[A-Za-z][a-z]{7,14}$`)
+	buildLog          = regexp.MustCompile(`^x?task-[a-z]{2,12}-[0-9]{1,3}\.log$`)
+	jwt               = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	bearer            = regexp.MustCompile(`(?i)\bbearer[ \t]+([A-Za-z0-9._~+/=-]+)`)
+	bearerDescription = regexp.MustCompile(`(?i)(?:\(|(?:\A|\n)[ \t]{0,16}(?://|#|/\*))[ \t]{0,16}(?:synthetic|mock|test)[ \t]{1,16}\z`)
+	wallet            = regexp.MustCompile(`\b(?:[5KL][1-9A-HJ-NP-Za-km-z]{50,51}|xprv[1-9A-HJ-NP-Za-km-z]{100,110}|(?:suiprivkey1|nsec1|ed25519:|ed25519-priv-0x)[a-zA-Z0-9]{32,})\b`)
+	uriPass           = regexp.MustCompile(`://[^/\s:@]+:([^/\s@]+)@`)
 
 	// Additional explicit labels do not require a provider-specific prefix.
 	apiField = regexp.MustCompile(`(?i)(?:^|[._-])api[_-]?key$`)
@@ -510,7 +512,7 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	}
 	if r.hinted(&bearerHint) {
 		s.auditRule = "bearer"
-		s.apply(r, "TOKEN", bearer, nil)
+		s.apply(r, "TOKEN", bearer, bearerCandidate)
 		if flags&flagSeparator != 0 && len(text) >= 39 {
 			s.apply(r, "TOKEN", bearerField, hexField)
 		}
@@ -638,10 +640,39 @@ func keyLabelValue(c candidate) (int, int) {
 	return labelCandidate(c)
 }
 
+func bearerCandidate(c candidate) (int, int) {
+	// Technical nouns can themselves be short tokens. Require a modified
+	// noun phrase in parentheses or a comment, not just a scheme and word.
+	v := c.value()
+	if !strings.EqualFold(v, "identity") && !strings.EqualFold(v, "identities") &&
+		!strings.EqualFold(v, "credentials") && !strings.EqualFold(v, "tokens") {
+		return c.start, c.end
+	}
+	tail := strings.TrimLeft(c.text[c.end:], " \t")
+	if tail != "" && tail[0] != ')' && tail[0] != '\n' && !strings.HasPrefix(tail, "\r\n") && !strings.HasPrefix(tail, "*/") {
+		return c.start, c.end
+	}
+	return c.keep(!bearerDescription.MatchString(c.text[max(0, c.fullStart-64):c.fullStart]))
+}
+
 func apiCandidate(c candidate) (int, int) {
 	c.end = providerEnd(c)
-	return c.keep(!(c.start >= 2 && len(c.value()) <= 18 && strings.HasPrefix(c.value(), "sk-") &&
-		compound.MatchString(c.text[c.start-2:c.end]) && boundary(c.text, c.start-2, c.end)))
+	const maxBuildKey = len("sk-") + 12 + len("-") + 3
+	if c.start < 2 || len(c.value()) > maxBuildKey || !strings.HasPrefix(c.value(), "sk-") {
+		return c.start, c.end
+	}
+	// The sk- match ends before .log. Require the complete build basename
+	// and a short run number; paths can still contain actual provider keys.
+	start, end := c.start-2, c.end+len(".log")
+	if start > 0 && c.text[start-1] == 'x' {
+		start--
+	}
+	if end <= len(c.text) &&
+		(start == 0 || c.text[start-1] <= ' ' || c.text[start-1] == '/') &&
+		(end == len(c.text) || c.text[end] <= ' ') && buildLog.MatchString(c.text[start:end]) {
+		return 0, 0
+	}
+	return c.keep(!(compound.MatchString(c.text[c.start-2:c.end]) && boundary(c.text, c.start-2, c.end)))
 }
 
 func labelCandidate(c candidate) (int, int) {

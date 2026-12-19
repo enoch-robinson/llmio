@@ -7,23 +7,25 @@ import (
 )
 
 func TestPreviewDecisions(t *testing.T) {
-	sample := "姓名：张三。地址：示例路12号。邮箱：alice@example.org"
+	sample := "姓名：张三。地址：示例路12号。邮箱：alice@example.org。项目 AlphaX RX123"
 	std := Default().Policies[0]
 	std.Mode = "enforce"
 	ext := policy()
 	ext.Name = "extended"
+	ext.Rules = []Rule{{Kind: "PROJECT", Word: "AlphaX"}, {Kind: "REFERENCE", Pattern: `RX\d+`}}
 	obs := ext
 	obs.Name = "monitor"
 	obs.Mode = "observe"
 	for _, tc := range []struct {
-		policies      []Policy
-		masked        int
-		person, email string
+		policies []Policy
+		masked   int
+		email    string
+		custom   string
 	}{
-		{[]Policy{std}, 1, "display_only", "mask"},
-		{[]Policy{ext}, 3, "mask", "mask"},
-		{[]Policy{obs}, 0, "observe", "observe"},
-		{[]Policy{std, obs}, 1, "observe", "mask"},
+		{[]Policy{std}, 1, "mask", ""},
+		{[]Policy{ext}, 1, "mask", "display_only"},
+		{[]Policy{obs}, 0, "observe", "display_only"},
+		{[]Policy{std, obs}, 1, "mask", "display_only"},
 	} {
 		for _, jsonMode := range []bool{false, true} {
 			p := engineFor(t, tc.policies...).Match(1, "m")
@@ -41,11 +43,11 @@ func TestPreviewDecisions(t *testing.T) {
 			for _, row := range rows {
 				got[row.Kind] = row.Action
 			}
-			if got["PERSON"] != tc.person || got["ADDRESS"] != tc.person || got["EMAIL"] != tc.email {
+			if got["PERSON"] != "display_only" || got["ADDRESS"] != "display_only" || got["EMAIL"] != tc.email || got["PROJECT"] != tc.custom || got["REFERENCE"] != tc.custom {
 				t.Fatal(rows)
 			}
 			b, _ := json.Marshal(rows)
-			if strings.Contains(string(b), "alice") || strings.Contains(string(b), "张三") {
+			if strings.Contains(string(b), "alice") || strings.Contains(string(b), "张三") || strings.Contains(string(b), "AlphaX") || strings.Contains(string(b), "RX123") {
 				t.Fatal("exposed raw value")
 			}
 		}

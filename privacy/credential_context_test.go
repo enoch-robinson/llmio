@@ -45,13 +45,7 @@ func TestPrivacyCredentialBoundaries(t *testing.T) {
 		{"signing key ", "whsec_abcDEF87654321AbcDef98", " today", "API_KEY"},
 	} {
 		for _, fill := range []string{"", strings.Repeat("just text ", 430)} {
-			raw := contextPayload(t, fill+tc.before+tc.value+tc.after)
-			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || gjson.GetBytes(out, "content").Str != fill+tc.before+tag+tc.after {
-				t.Errorf("%s length=%d: wrong value or category: %v", tc.before, len(fill), p.Counts)
-			}
+			checkCredentialDisplay(t, e.Match(1, "m"), fill+tc.before+tc.value+tc.after, tc.value, tc.kind)
 		}
 	}
 }
@@ -64,23 +58,26 @@ func TestPrivacyCredentialNonValues(t *testing.T) {
 		"Cookie: theme=light; lang=en; remember_me=1", "Set-Cookie: sid=; Max-Age=0",
 		"request id=AB12CD34", "use the same identifier as the API key header", "sk_test_short", "whsec_short",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
-			t.Errorf("%q: unexpected mask", text)
-		}
+		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
+		checkCredentialRequestUnchanged(t, e.Match(1, "m"), contextPayload(t, text))
 	}
 }
 
 func TestPrivacyCredentialQueryActions(t *testing.T) {
 	for _, fill := range []string{"", strings.Repeat("plain ", 700)} {
 		const url = "/v1?api_key=first123&api_key=next456&token=last789&lang=zh"
-		raw := contextPayload(t, fill+url)
 		p := engineFor(t, policy()).Match(1, "m")
+		relative := contextPayload(t, fill+url)
+		if got := gjson.GetBytes(credentialProjection(t, p, relative), "content").Str; got != fill+"/v1?api_key=[REDACTED]&api_key=[REDACTED]&token=[REDACTED]&lang=zh" {
+			t.Error("wrong display query spans")
+		}
+		checkCredentialRequestUnchanged(t, p, relative)
+		raw := contextPayload(t, fill+"\nhttps://example.test"+url)
 		out := inspect(t, p, string(raw))
 		if len(p.known) != 3 || p.known["first123"] == "" || p.known["next456"] == "" || p.known["last789"] == "" || !strings.HasSuffix(gjson.GetBytes(out, "content").Str, "&lang=zh") {
 			t.Errorf("wrong query spans %v", p.Counts)
 		}
-		for _, kind := range []string{"API_KEY", "SECRET"} {
+		for _, kind := range []string{"API_KEY", "TOKEN"} {
 			cfg := policy()
 			cfg.Allow = map[string][]string{kind: {"first123"}}
 			cfg.Actions = map[string]Action{kind: {Action: "block"}}
@@ -100,16 +97,36 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 		`{"Set-Cookie":"__Host-session=quoted42; Secure"}`,
 		`{"content":"coOKie: theme=dark; SID=session42; lang=en"}`,
 	} {
-		if _, err := e.Match(1, "m").Prepare(t.Context(), []byte(raw)); err != Blocked {
-			t.Errorf("%s: %v", raw, err)
+		p := e.Match(1, "m")
+		if !bytes.Contains(credentialProjection(t, p, []byte(raw)), []byte("[REDACTED]")) {
+			t.Error("missing cookie mask", raw)
 		}
+		checkCredentialRequestUnchanged(t, p, []byte(raw))
+	}
+	if _, err := e.Match(1, "m").Prepare(t.Context(), contextPayload(t, "Authorization: Bearer session42")); err != Blocked {
+		t.Fatal(err)
 	}
 	cfg = policy()
 	cfg.Actions = map[string]Action{"API_KEY": {Action: "block"}}
 	e = engineFor(t, cfg)
 	for _, text := range []string{"API_KEY=${CONFIG:-demo456}", `API_KEY=${KEY-"abc xyz"}`, `API_KEY="${KEY}"`, "API_KEY=YES"} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if _, err := e.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+		raw := contextPayload(t, text)
+		p := e.Match(1, "m")
+		if !bytes.Contains(credentialProjection(t, p, raw), []byte("[REDACTED]")) {
+			t.Error("missing display mask", text)
+		}
+		if text == `API_KEY="${KEY}"` {
+			if _, err := p.Prepare(t.Context(), raw); err != Blocked {
+				t.Errorf("parsed quoted literal: %v", err)
+			}
+		} else {
+			checkCredentialRequestUnchanged(t, p, raw)
+		}
+		parsed, err := json.Marshal(map[string]string{"api_key": text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Match(1, "m").Prepare(t.Context(), parsed); err != Blocked {
 			t.Errorf("missed block: %s", text)
 		}
 	}
@@ -128,20 +145,15 @@ func TestPrivacyServiceCredentials(t *testing.T) {
 			cfg := policy()
 			raw := contextPayload(t, fill+tc.before+tc.value+tc.after)
 			p := engineFor(t, cfg).Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || gjson.GetBytes(out, "content").Str != fill+tc.before+tag+tc.after {
-				t.Errorf("wrong capture: %q: %v", tc.before, p.Counts)
-			}
+			checkCredentialDisplay(t, p, fill+tc.before+tc.value+tc.after, tc.value, tc.kind)
 			cfg.Actions = map[string]Action{tc.kind: {Action: "block"}}
-			if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-				t.Errorf("missed block for %q: %v", tc.before, err)
-			}
+			checkCredentialRequestUnchanged(t, engineFor(t, cfg).Match(1, "m"), raw)
 		}
 	}
 	e := engineFor(t, policy())
 	for _, v := range []string{"The token is invalid", "key for account: invalid", "invalid token received from client", "my token is 2026-10-12", "credentials for test: https://docs.example.com", "key for status: see_documentation", "invalid token abc123", "token is 1234567890123456", "somekey for release: draftVersion17", "a token is automatically renewed"} {
 		raw := contextPayload(t, v)
+		checkCredentialDisplay(t, e.Match(1, "m"), v, "", "")
 		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
 			t.Errorf("unexpected %q", v)
 		}
@@ -174,14 +186,8 @@ func TestPrivacyCredentialProse(t *testing.T) {
 			prefix := strings.Repeat(" ", n) + tc.before
 			raw := contextPayload(t, prefix+tc.value+tc.after)
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || p.Counts[tc.kind] != 1 || gjson.GetBytes(out, "content").Str != prefix+tag+tc.after {
-				t.Errorf("%q length=%d: wrong span or class %v", tc.before, n, p.Counts)
-			}
-			if _, err := block.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-				t.Errorf("%q length=%d missing block: %v", tc.before, n, err)
-			}
+			checkCredentialDisplay(t, p, prefix+tc.value+tc.after, tc.value, tc.kind)
+			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
 		}
 	}
 	e := engineFor(t, policy())
@@ -194,13 +200,20 @@ func TestPrivacyCredentialProse(t *testing.T) {
 		"my key is AbCdEf32@domain", "my key is rp_Qm9Ak!continued", "my key is rp_Qm9Ak.example/status?view",
 	} {
 		raw := contextPayload(t, text)
+		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
 		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
 			t.Errorf("unexpected mask: %q", text)
 		}
 	}
 	cfg := policy()
 	cfg.Actions = map[string]Action{"SECRET": {Action: "block"}}
-	if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), []byte(`{"shop_secret_key":"abc123"}`)); err != Blocked {
+	p := engineFor(t, cfg).Match(1, "m")
+	legacy := []byte(`{"shop_secret_key":"abc123"}`)
+	if bytes.Contains(credentialProjection(t, p, legacy), []byte("abc123")) {
+		t.Error("missing display secret")
+	}
+	checkCredentialRequestUnchanged(t, p, legacy)
+	if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), []byte(`{"secret_key":"abc123"}`)); err != Blocked {
 		t.Errorf("missing JSON secret_key block: %v", err)
 	}
 }
@@ -217,17 +230,14 @@ func TestPrivacyCredentialProseOverlap(t *testing.T) {
 		cfg := policy()
 		cfg.Tools = []Permission{{"lookup", "/value", tc.kind}, {"lookup", "/value", "API_KEY"}}
 		p := engineFor(t, cfg).Match(1, "m")
-		out := inspect(t, p, string(raw))
-		tag := p.known[key]
-		if tag == "" || !bytes.Contains(out, []byte(tag)) || p.values[tag].Kind != "MIXED" ||
-			p.AllowsTool("lookup", "/value", p.values[tag].Kind) || p.Counts[tc.kind] != 1 || p.Counts["API_KEY"] != 1 {
-			t.Errorf("wrong overlap: %s %v", tc.text, p.Counts)
+		checkCredentialDisplay(t, p, tc.text, key, "MIXED")
+		hits := credentialDisplayHits(t, p, tc.text, "content")
+		if len(hits) != 2 || !(hits[0].kind == tc.kind && hits[1].kind == "API_KEY" || hits[1].kind == tc.kind && hits[0].kind == "API_KEY") || p.AllowsTool("lookup", "/value", merged(hits)[0].kind) {
+			t.Errorf("wrong overlap: %s %v", tc.text, hits)
 		}
 		for _, kind := range []string{"API_KEY", tc.kind} {
 			cfg.Actions = map[string]Action{kind: {Action: "block"}}
-			if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-				t.Errorf("%s missed %s block: %v", tc.text, kind, err)
-			}
+			checkCredentialRequestUnchanged(t, engineFor(t, cfg).Match(1, "m"), raw)
 		}
 	}
 }
@@ -252,14 +262,8 @@ func TestPrivacyShortCredentialContext(t *testing.T) {
 			before := strings.Repeat(" ", n) + tc.before
 			raw := contextPayload(t, before+tc.value+tc.after)
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || gjson.GetBytes(out, "content").Str != before+tag+tc.after {
-				t.Errorf("incorrect %s %s at %d: %v", tc.before, tc.value, n, p.Counts)
-			}
-			if _, err := block.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-				t.Errorf("missed block: %v", err)
-			}
+			checkCredentialDisplay(t, p, before+tc.value+tc.after, tc.value, tc.kind)
+			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
 		}
 	}
 	e := engineFor(t, policy())
@@ -270,6 +274,7 @@ func TestPrivacyShortCredentialContext(t *testing.T) {
 		"access token is utf-8", "my key is api_K9qA@domain", "use sso_Login to authenticate",
 	} {
 		raw := contextPayload(t, text)
+		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
 		if !bytes.Equal(inspect(t, e.Match(1, "m"), string(raw)), raw) {
 			t.Errorf("unexpected match %s", text)
 		}
@@ -287,13 +292,13 @@ func TestPrivacyOptInPrefixedCredentials(t *testing.T) {
 			t.Error("not opt-in", v)
 		}
 		p := opt.Match(1, "m")
-		out := inspect(t, p, string(raw))
-		if p.known[v] == "" || bytes.Contains(out, []byte(v)) {
-			t.Error("missed", v)
-		}
+		checkCredentialDisplay(t, standard.Match(1, "m"), "see `"+v+"`.", "", "")
+		checkCredentialDisplay(t, p, "see `"+v+"`.", v, "")
+		checkCredentialRequestUnchanged(t, p, raw)
 	}
 	for _, text := range []string{"api_ReleaseNotes2026", "api_ClientV2Handler", "secret_EXAMPLE_VALUE1", "tok_123456789012", "sk_ant_sample01", "shpat_Example1", "pk_live_Example2", "sku_aY2mRx83QbKn", "/api_aY2mRx83QbKn"} {
 		raw := contextPayload(t, text)
+		checkCredentialDisplay(t, opt.Match(1, "m"), text, "", "")
 		if !bytes.Equal(inspect(t, opt.Match(1, "m"), string(raw)), raw) {
 			t.Error("unexpected", text)
 		}

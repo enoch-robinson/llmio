@@ -155,6 +155,10 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 					end = start + len(trimmed)
 					value = trimmed
 					valid = contextualValue(kind, value)
+					// Zero masks pass Luhn but no longer match the bare rule.
+					if kind == "CARD" && zeroCard(value) && cardValue.MatchString(value) {
+						valid = true
+					}
 				}
 				_, tagged := s.plan.values[value]
 				if valid && (!s.recheck || !tagged) {

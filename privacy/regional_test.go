@@ -35,13 +35,7 @@ func TestPrivacyRegionalContext(t *testing.T) {
 		{"API_KEY", "API-Schlüssel ", "synthetic00123456789", "."},
 	} {
 		t.Run(tc.kind+"/"+tc.prefix, func(t *testing.T) {
-			p := e.Match(1, "m")
-			raw, _ := json.Marshal(map[string]string{"content": tc.prefix + tc.value + tc.suffix})
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || p.Counts[tc.kind] != 1 || bytes.Contains(out, []byte(tc.value)) {
-				t.Fatalf("wrong boundaries or category: %s %v", out, p.Counts)
-			}
+			checkPersonalSpan(t, e.Match(1, "m"), tc.kind, tc.prefix, tc.value, tc.suffix)
 		})
 	}
 	for _, text := range []string{
@@ -50,7 +44,7 @@ func TestPrivacyRegionalContext(t *testing.T) {
 		"API-Schlüssel beantragen", "Phone: 2026-12-12", "Phone: 12345678901234567890",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
+		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
 			t.Errorf("false positive: %s", got)
 		}
 	}
@@ -58,12 +52,20 @@ func TestPrivacyRegionalContext(t *testing.T) {
 
 func TestPrivacyKnownValueAfterDecoys(t *testing.T) {
 	const v = "not-an-email@internal"
-	// Only the assignment is a direct rule hit. Earlier unlabelled
-	// occurrences must use the same mapping even after many near matches.
+	// Earlier unlabelled occurrences must use the same mapping even after
+	// many near matches. Only the display scan recognizes a prose assignment.
+	e := engineFor(t, policy())
 	for _, n := range []int{0, 1, 16, 128} {
 		prefix := strings.Repeat("not-an-email@internaZ ", n) + strings.Repeat("u", 2000)
-		raw, _ := json.Marshal(map[string]string{"model": "m", "content": prefix + v + v + " password=" + v})
-		p := engineFor(t, policy()).Match(1, "m")
+		prose := contextPayload(t, prefix+v+v+" password="+v)
+		p := e.Match(1, "m")
+		personalRequestUnchanged(t, p, prose)
+		display := personalProjection(t, p, string(prose))
+		if bytes.Contains(display, []byte(v)) || !bytes.Contains(display, []byte(prefix+"[REDACTED][REDACTED] password=[REDACTED]")) {
+			t.Errorf("decoys=%d: display propagation lost", n)
+		}
+		raw, _ := json.Marshal(map[string]string{"model": "m", "content": prefix + v + v, "password": v})
+		p = e.Match(1, "m")
 		out := inspect(t, p, string(raw))
 		if p.Masked != 3 || len(p.active) != 1 || bytes.Contains(out, []byte(v)) || !bytes.Contains(out, []byte(prefix)) {
 			t.Errorf("decoys=%d: masked=%d active=%d", n, p.Masked, len(p.active))
@@ -77,9 +79,10 @@ func TestPrivacyAdjacentBankAccounts(t *testing.T) {
 	for _, text := range []string{first + " " + second, "Ref AB12 " + first + " " + second + " EUR"} {
 		p := engineFor(t, policy()).Match(1, "m")
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		out := inspect(t, p, string(raw))
-		if p.known[first] == "" || p.known[second] == "" || p.Counts["IBAN"] != 2 {
-			t.Errorf("wrong IBAN boundaries: %s %v", out, p.Counts)
+		out := personalProjection(t, p, string(raw))
+		h := personalDisplayHits(t, p, text, "content")
+		if len(h) != 2 || h[0].kind != "IBAN" || h[1].kind != "IBAN" || text[h[0].start:h[0].end] != first || text[h[1].start:h[1].end] != second || bytes.Count(out, []byte("[REDACTED]")) != 2 {
+			t.Errorf("wrong IBAN boundaries: %s %v", out, h)
 		}
 	}
 }
@@ -95,10 +98,19 @@ func TestPrivacyRegionalFields(t *testing.T) {
 		for _, field := range []string{value, " \t" + value + "\n"} {
 			raw, _ := json.Marshal(map[string]string{key: field, "note": value})
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			if bytes.Contains(out, []byte(value)) || p.Masked != 2 || len(p.active) != 1 {
+			personalRequestUnchanged(t, p, raw)
+			out := personalProjection(t, p, string(raw))
+			if bytes.Contains(out, []byte(value)) || bytes.Count(out, []byte("[REDACTED]")) != 2 {
 				t.Errorf("%s: unprotected field or duplicate %s", key, out)
 			}
+		}
+	}
+	for key, value := range map[string]string{"phone_number": "2025550142", "credit_card_number": "4111 1111 1111 1111"} {
+		raw, _ := json.Marshal(map[string]string{key: value, "note": value})
+		p := e.Match(1, "m")
+		out := inspect(t, p, string(raw))
+		if bytes.Contains(out, []byte(value)) || p.Masked != 2 || len(p.active) != 1 {
+			t.Errorf("%s: unprotected parsed field or duplicate %s", key, out)
 		}
 	}
 	if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(`{"phone":2025550142}`)); err != Opaque {
@@ -111,8 +123,8 @@ func TestPrivacyShortReferencesBeforeIBAN(t *testing.T) {
 	refs := strings.Repeat("AB12, ", 4100)
 	raw, _ := json.Marshal(map[string]string{"content": refs + account})
 	p := engineFor(t, policy()).Match(1, "m")
-	out := inspect(t, p, string(raw))
-	if !bytes.Contains(out, []byte(refs)) || p.known[account] == "" || p.Masked != 1 {
+	out := personalProjection(t, p, string(raw))
+	if !bytes.Contains(out, []byte(refs+"[REDACTED]")) || bytes.Contains(out, []byte(account)) || bytes.Count(out, []byte("[REDACTED]")) != 1 {
 		t.Fatal("short references must not consume the IBAN match budget")
 	}
 }
@@ -169,13 +181,7 @@ func TestPrivacyLabelBoundaries(t *testing.T) {
 		{"EMAIL", "contact ", "o'hara=team+box@example.org", "."},
 	} {
 		t.Run(tc.kind+"/"+tc.prefix, func(t *testing.T) {
-			p := e.Match(1, "m")
-			raw, _ := json.Marshal(map[string]string{"content": tc.prefix + tc.value + tc.suffix})
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.values[tag].Kind != tc.kind || bytes.Contains(out, []byte(tc.value)) {
-				t.Errorf("wrong %s boundaries: %s %v", tc.kind, out, p.Counts)
-			}
+			checkPersonalSpan(t, e.Match(1, "m"), tc.kind, tc.prefix, tc.value, tc.suffix)
 		})
 	}
 	for _, text := range []string{
@@ -186,7 +192,7 @@ func TestPrivacyLabelBoundaries(t *testing.T) {
 		"Risk-Adjusted Returns", "risk-management report", "disk-encryption status",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
+		if out := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
 			t.Errorf("false positive: %s", out)
 		}
 	}
@@ -217,8 +223,9 @@ func TestPrivacyPrefixAlignment(t *testing.T) {
 			plain := strings.Repeat(" ", i) + tc.label + tc.value
 			raw, _ := json.Marshal(map[string]string{"content": plain})
 			p := e.Match(1, "m")
-			out := inspect(t, p, string(raw))
-			if p.known[tc.value] == "" || bytes.Contains(out, []byte(tc.value)) {
+			out := personalProjection(t, p, string(raw))
+			h := personalDisplayHits(t, p, plain, "content")
+			if len(h) != 1 || plain[h[0].start:h[0].end] != tc.value || bytes.Contains(out, []byte(tc.value)) {
 				t.Fatalf("prefix=%s offset=%d missed", tc.label, i)
 			}
 		}

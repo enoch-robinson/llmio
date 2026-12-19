@@ -207,17 +207,24 @@ func (r *ruleScan) validCard(c candidate) (int, int) {
 	if !luhn(c.value()) {
 		// A preceding quantity may be consumed by the grouped-card regexp.
 		// Recover a complete 16-digit PAN rather than masking the quantity.
-		if _, tail, ok := strings.Cut(c.value(), " "); ok && len(tail) == 16 && hasDigits(tail, 16) && luhn(tail) {
+		if _, tail, ok := strings.Cut(c.value(), " "); ok && len(tail) == 16 && hasDigits(tail, 16) && luhn(tail) && !zeroCard(tail) {
 			return c.end - 16, c.end
 		}
 		return 0, 0
 	}
-	return c.keep(!c.processMemory() && !c.moduleTimestamp() && !c.numericMetadata(r.key))
+	if c.unmarkedZeroCard() {
+		cardField := cardName.MatchString(r.key) || strings.EqualFold(r.key, "card") || strings.EqualFold(r.key, "pan")
+		return c.keep(cardField && strings.TrimSpace(c.text) == c.value())
+	}
+	return c.keep(!c.developmentNumber() && !c.processMemory() && !c.moduleTimestamp() && !c.numericMetadata(r.key))
 }
 
 // Avoid double counting a card already found by the generic Luhn rule.
-func unmatchedCard(c candidate) (int, int) { return c.keep(!luhn(c.value())) }
+func unmatchedCard(c candidate) (int, int) { return c.keep(!luhn(c.value()) || c.unmarkedZeroCard()) }
 func labeledCardCandidate(c candidate) (int, int) {
 	// A trailing ASCII letter hides even valid cards from the bare rule.
-	return c.keep(c.fullEnd > c.end || !luhn(c.value()))
+	if c.fullEnd > c.end {
+		return c.start, c.end
+	}
+	return unmatchedCard(c)
 }

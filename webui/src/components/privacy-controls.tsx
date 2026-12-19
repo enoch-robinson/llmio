@@ -142,9 +142,9 @@ export function DetectionSwitches({ policy, change, logs = false }: {
   const items = [
     ['secrets', undefined],
     ['personal', t('personalHint')],
-    ...(policy.personal || policy.ner === 'optional' || policy.ner === 'required'
+    ...(policy.personal
       ? [['names', t('optionalHint')], ['addresses', t('optionalHint')]] as const : []),
-    ['infrastructure', undefined],
+    ['infrastructure', t('infrastructureHint')],
     ['no_restore', t('restoreHint')],
     ...(logs ? [['store', t('storeHint')] as const] : []),
   ] as const

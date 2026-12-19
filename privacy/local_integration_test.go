@@ -15,15 +15,15 @@ import (
 )
 
 // The regular suite uses a deterministic fake. This opt-in check exercises
-// the deployed worker, including its real weights, UTF-8 spans and image I/O.
+// the deployed OCR worker, including its real weights and image I/O.
 // It only accepts the synthetic fixture documented in docs/gateway-privacy.md.
 func TestPrivacyInstalledWorker(t *testing.T) {
 	socket := os.Getenv("LLMIO_TEST_PRIVACY_SOCKET")
 	if socket == "" {
-		t.Skip("requires a local worker with English NER and OCR")
+		t.Skip("requires a local OCR worker")
 	}
 	t.Setenv("LLMIO_PRIVACY_SOCKET", socket)
-	if ner, ocr := DetectorHealth(t.Context()); !ner || !ocr {
+	if ner, ocr := DetectorHealth(t.Context()); ner || !ocr {
 		t.Fatalf("detector health: ner=%t ocr=%t", ner, ocr)
 	}
 	t.Run("NER", func(t *testing.T) {
@@ -32,8 +32,8 @@ func TestPrivacyInstalledWorker(t *testing.T) {
 		text := strings.Repeat("Alice Johnson moved from London to New York City in September. ", 16)
 		raw := []byte(`{"text":"` + text + strings.Repeat(" ", 1024-len(text)) + `"}`)
 		exerciseWorker(t, cfg, raw, 100, func(p *Plan, out []byte) {
-			if p.Counts["PERSON"] < 16 || bytes.Contains(out, []byte("Alice Johnson")) {
-				t.Fatal("unmasked name")
+			if len(p.Counts) != 0 || p.Partial || !bytes.Equal(out, raw) {
+				t.Fatal("disabled NER affected text")
 			}
 		})
 	})

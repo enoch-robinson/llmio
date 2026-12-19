@@ -3,6 +3,7 @@ package privacy
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -37,13 +38,7 @@ func TestPrivacyExplicitFinancialFields(t *testing.T) {
 		{"SECRET", "Your exclusive access code is: ", "A12345678", "."},
 		{"SECRET", "use of the passcode \"", "123456789", "\"."},
 	} {
-		p := e.Match(1, "m")
-		raw, _ := json.Marshal(map[string]string{"content": tc.before + tc.value + tc.after})
-		got := inspect(t, p, string(raw))
-		tag := p.known[tc.value]
-		if tag == "" || p.values[tag].Kind != tc.kind || p.Counts[tc.kind] != 1 || gjson.GetBytes(got, "content").Str != tc.before+tag+tc.after {
-			t.Errorf("%s %q: %s %v", tc.kind, tc.before, got, p.Counts)
-		}
+		checkPersonalSpan(t, e.Match(1, "m"), tc.kind, tc.before, tc.value, tc.after)
 	}
 	for _, text := range []string{
 		"order DE00 1234 5678 9012 3456 7890", "IBAN: XX00 1234 5678 9012 3456 7890",
@@ -53,7 +48,7 @@ func TestPrivacyExplicitFinancialFields(t *testing.T) {
 		"PASS.GB|ref=123456789", "PASS.GB|002=required",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
+		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
 			t.Errorf("spurious match: %s", got)
 		}
 	}
@@ -64,8 +59,10 @@ func TestPrivacyStructuredPassport(t *testing.T) {
 	cfg.Actions = map[string]Action{"PASSPORT": {Action: "block"}}
 	e := engineFor(t, cfg)
 	for _, raw := range []string{`{"passport_number":" A1BCDE "}`, `{"passportNumber":"E00000000"}`, `{"passport":"123456789"}`} {
-		if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(raw)); err != Blocked {
-			t.Errorf("passport not blocked: %v", err)
+		p := e.Match(1, "m")
+		personalRequestUnchanged(t, p, []byte(raw))
+		if got := personalProjection(t, p, raw); bytes.Count(got, []byte("[REDACTED]")) != 1 {
+			t.Errorf("passport not projected: %s", got)
 		}
 	}
 }
@@ -103,13 +100,7 @@ func TestPrivacyRecordBoundaries(t *testing.T) {
 		{"IBAN", "\n:25:1234567890 ", "NL00TEST1234567890", "\n"},
 		{"EMAIL", "Email: ", "alex@intranet", "."},
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": tc.before + tc.value + tc.after})
-		p := e.Match(1, "m")
-		got := inspect(t, p, string(raw))
-		tag := p.known[tc.value]
-		if tag == "" || p.values[tag].Kind != tc.kind || p.Counts[tc.kind] != 1 || gjson.GetBytes(got, "content").Str != tc.before+tag+tc.after {
-			t.Errorf("bad %s boundary %q: %s %v", tc.kind, tc.before, got, p.Counts)
-		}
+		checkPersonalSpan(t, e.Match(1, "m"), tc.kind, tc.before, tc.value, tc.after)
 	}
 	for _, text := range []string{
 		"<name>Passport Number</name><note>missing</note><value>A12345678</value>",
@@ -124,7 +115,7 @@ func TestPrivacyRecordBoundaries(t *testing.T) {
 		"Paspoortnummer: onbekend.\nVoorbeeld: A12345678",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
+		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
 			t.Errorf("unexpected mask %s", got)
 		}
 	}
@@ -135,20 +126,32 @@ func TestPrivacyRecordIsolation(t *testing.T) {
 	cfg.Actions = map[string]Action{"API_KEY": {Action: "block"}}
 	e := engineFor(t, cfg)
 	for _, text := range []string{"<name>API_KEY</name><value>AB12CD34</value>", "{01:API_KEY}AB12CD34"} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if _, err := e.Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
-			t.Errorf("key not blocked: %v", err)
+		p := e.Match(1, "m")
+		personalRequestUnchanged(t, p, contextPayload(t, text))
+		before, after, _ := strings.Cut(text, "AB12CD34")
+		checkPersonalSpan(t, p, "API_KEY", before, "AB12CD34", after)
+	}
+	if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(`{"api_key":"AB12CD34"}`)); err != Blocked {
+		t.Errorf("structured API key: %v", err)
+	}
+	for _, tc := range []struct {
+		text, kind, want string
+		count            int
+	}{
+		{"(01234) 56789\n(01234) 98765\n012-34 56 78|01-234 56 78", "PHONE", "[REDACTED]\n[REDACTED]\n[REDACTED]|[REDACTED]", 4},
+		{"Paspoortnummer: A12345678. Voorbeeld: B12345678", "PASSPORT", "Paspoortnummer: [REDACTED]. Voorbeeld: [REDACTED]", 2},
+	} {
+		p := e.Match(1, "m")
+		h := personalDisplayHits(t, p, tc.text, "content")
+		got := personalProjection(t, p, string(contextPayload(t, tc.text)))
+		if len(h) != tc.count || gjson.GetBytes(got, "content").Str != tc.want {
+			t.Errorf("adjacent spans: %+v %s", h, got)
 		}
-	}
-	p := e.Match(1, "m")
-	got := inspect(t, p, `{"content":"(01234) 56789\n(01234) 98765\n012-34 56 78|01-234 56 78"}`)
-	if p.Counts["PHONE"] != 4 || gjson.GetBytes(got, "content").Str != p.known["(01234) 56789"]+"\n"+p.known["(01234) 98765"]+"\n"+p.known["012-34 56 78"]+"|"+p.known["01-234 56 78"] {
-		t.Errorf("missed adjacent phone: %s", got)
-	}
-	p = e.Match(1, "m")
-	got = inspect(t, p, `{"content":"Paspoortnummer: A12345678. Voorbeeld: B12345678"}`)
-	if p.Counts["PASSPORT"] != 2 {
-		t.Errorf("example swallowed original: %s", got)
+		for _, m := range h {
+			if m.kind != tc.kind {
+				t.Errorf("unexpected kind: %s", m.kind)
+			}
+		}
 	}
 }
 
@@ -164,13 +167,7 @@ func TestPrivacyValidatedFinancialIdentifiers(t *testing.T) {
 		{"SSN", "id,codice fiscale\n1,", "RSSMRA80A01H501Z", "\n"},
 		{"SSN", "<partyIdentification>", "abcdef00b69x111y", "</partyIdentification>"},
 	} {
-		p := e.Match(1, "m")
-		raw, _ := json.Marshal(map[string]string{"content": tc.before + tc.value + tc.after})
-		out := inspect(t, p, string(raw))
-		tag := p.known[tc.value]
-		if tag == "" || p.values[tag].Kind != tc.kind || p.Counts[tc.kind] != 1 || gjson.GetBytes(out, "content").Str != tc.before+tag+tc.after {
-			t.Errorf("wrong %s match %q: %s %v", tc.kind, tc.before, out, p.Counts)
-		}
+		checkPersonalSpan(t, e.Match(1, "m"), tc.kind, tc.before, tc.value, tc.after)
 	}
 	for _, text := range []string{
 		":25:1234567890NL91ABNA0417164301", ":23B:GB82WEST12345698765433DEUTDEFFXXX",
@@ -179,7 +176,7 @@ func TestPrivacyValidatedFinancialIdentifiers(t *testing.T) {
 		"ABCDEF01B69X111Z", "ABCDEF00B71X111E", "ABCDEF80A40X111V", "ABCDEF80Z15X111A",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
+		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
 			t.Errorf("invalid match %s", got)
 		}
 	}
@@ -187,7 +184,7 @@ func TestPrivacyValidatedFinancialIdentifiers(t *testing.T) {
 
 func TestPrivacyAdjacentEmptyColumn(t *testing.T) {
 	raw := `{"content":"Name,Reference,Card Number\nLee,1234-5678-9012-345,"}`
-	if got := inspect(t, engineFor(t, policy()).Match(1, "m"), raw); string(got) != raw {
+	if got := personalProjection(t, engineFor(t, policy()).Match(1, "m"), raw); string(got) != raw {
 		t.Errorf("empty card column: %s", got)
 	}
 }
@@ -206,9 +203,10 @@ func TestPrivacyBareIBANRegion(t *testing.T) {
 		{"ref=", "nl91abna0417164300", true},
 	} {
 		p := e.Match(1, "m")
-		inspect(t, p, string(contextPayload(t, tc.prefix+tc.value)))
-		if (p.Counts["IBAN"] == 1) != tc.match {
-			t.Errorf("%q %q: %v", tc.prefix, tc.value, p.Counts)
+		if tc.match {
+			checkPersonalSpan(t, p, "IBAN", tc.prefix, tc.value, "")
+		} else if h := personalDisplayHits(t, p, tc.prefix+tc.value, "content"); len(h) != 0 {
+			t.Errorf("unexpected IBAN %q %+v", tc.value, h)
 		}
 	}
 }

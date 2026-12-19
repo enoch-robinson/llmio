@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"mime"
 	"slices"
 	"strings"
 
@@ -95,6 +96,47 @@ func opaqueBlock(kind string) string {
 	return ""
 }
 
+// Parse only the data URI header. Payload validation belongs to the decoder;
+// even an empty or corrupt payload must retain the applicable inspection policy.
+func parseDataURI(text string) (image, ok bool) {
+	text = strings.TrimLeft(text, " \r\n\t")
+	const scheme = "data:"
+	if len(text) < len(scheme) || !strings.EqualFold(text[:len(scheme)], scheme) {
+		return false, false
+	}
+	header, _, found := strings.Cut(text[len(scheme):], ",")
+	if !found {
+		return false, false
+	}
+	const flag = ";base64"
+	if n := len(header) - len(flag); n >= 0 && strings.EqualFold(header[n:], flag) {
+		header = header[:n]
+	}
+	if header == "" {
+		return false, true
+	}
+	// ParseMediaType also accepts bare dispositions and trailing semicolons.
+	media, _, _ := strings.Cut(header, ";")
+	if strings.HasSuffix(strings.TrimSpace(header), ";") {
+		return false, false
+	}
+	if media == "" {
+		header = "text/plain" + header
+	} else if !strings.Contains(media, "/") || strings.TrimSpace(media) != media {
+		return false, false
+	}
+	kind, _, err := mime.ParseMediaType(header)
+	if err != nil {
+		return false, false
+	}
+	return strings.HasPrefix(kind, "image/"), true
+}
+
+func imageDataURI(text string) bool {
+	image, _ := parseDataURI(text)
+	return image
+}
+
 // A tool's ordinary url parameter is inspectable text. Only a media locator
 // references content that cannot be inspected from the request itself.
 func (s *scanner) opaqueField(key string, v gjson.Result) string {
@@ -120,7 +162,8 @@ func (s *scanner) opaqueField(key string, v gjson.Result) string {
 	if key == "data" && s.container != "" && s.container != "image" {
 		return s.container
 	}
-	if strings.HasPrefix(v.Str, "data:image/") {
+	image, uri := parseDataURI(v.Str)
+	if image {
 		return ""
 	}
 	if key == "image_url" || key == "url" && s.container == "image" {
@@ -129,7 +172,7 @@ func (s *scanner) opaqueField(key string, v gjson.Result) string {
 	if key == "url" && s.container == "attachment" {
 		return "attachment"
 	}
-	if dataURI(v.Str) {
+	if uri {
 		return "attachment"
 	}
 	return ""
