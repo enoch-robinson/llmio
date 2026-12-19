@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import type { TFunction } from "i18next";
@@ -5,8 +6,13 @@ import type { TFunction } from "i18next";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { formatNumber } from "@/lib/format";
-import type { ModelMetadataCandidate } from "@/lib/api";
-import type { AutofillFailureReason, AutofillField } from "@/lib/model-autofill";
+import type { ModelMetadataCandidate, ModelMetadataSuggestion } from "@/lib/api";
+import {
+  referencePriceReason,
+  type AutofillFailureReason,
+  type AutofillField,
+  type ReferencePriceReason,
+} from "@/lib/model-autofill";
 import type { ModelAutofillState } from "./use-model-provider-form";
 
 /**
@@ -26,7 +32,7 @@ import type { ModelAutofillState } from "./use-model-provider-form";
 
 type Props = {
   state: ModelAutofillState;
-  /** 上游与上游模型都填好了才让点「重新填写」——否则这次查询无从发起 */
+  /** 上游与上游模型都填好了才让点「重新识别」——否则这次查询无从发起 */
   canRefresh: boolean;
   onRefresh: () => void;
   onAdopt: (candidate: ModelMetadataCandidate) => void;
@@ -60,8 +66,81 @@ function reasonText(t: TFunction<"models">, failure: AutofillFailureReason): str
   }
 }
 
+function referenceReasonText(t: TFunction<"models">, reason: ReferencePriceReason): string {
+  switch (reason) {
+    case "provider_match":
+      return t("association_form.autofill.reference_reason.provider_match");
+    case "model_diff":
+      return t("association_form.autofill.reference_reason.model_diff");
+    case "provider_quotes":
+      return t("association_form.autofill.reference_reason.provider_quotes");
+    default:
+      return t("association_form.autofill.reference_reason.variable");
+  }
+}
+
+/** 0 照常显示为 0；null、负数或非有限数都当作未知，不把坏数据展示成报价。 */
+function formatPriceValue(value: number | null | undefined, unknown: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) {
+    return unknown;
+  }
+  return String(value);
+}
+
+function formatCurrency(currency: string | undefined, unknown: string): string {
+  const normalized = (currency ?? "").trim().toUpperCase();
+  return normalized === "CNY" || normalized === "USD" ? normalized : unknown;
+}
+
+type PriceFields = Pick<
+  ModelMetadataSuggestion,
+  "input_price" | "cache_read_price" | "output_price" | "currency"
+>;
+
+function PriceQuote({ prices, t }: { prices: PriceFields; t: TFunction<"models"> }) {
+  const unknown = t("association_form.autofill.unknown");
+  return (
+    <p className="text-[11px] text-muted-foreground">
+      {t("association_form.autofill.price_line", {
+        input: formatPriceValue(prices.input_price, unknown),
+        cache_read: formatPriceValue(prices.cache_read_price, unknown),
+        output: formatPriceValue(prices.output_price, unknown),
+        currency: formatCurrency(prices.currency, unknown),
+      })}
+    </p>
+  );
+}
+
+/**
+ * 「采用参考价」用的候选：能力字段全部置 null，并带显式仅价格标记。
+ *
+ * 复用候选的 `onAdopt` 手动通道，但源没给的（这里主动写成 null 的）能力
+ * 不会被写入，只有价格在用户确认后落到表单里。
+ */
+function priceOnlyCandidate(suggestion: ModelMetadataSuggestion): ModelMetadataCandidate {
+  const candidate = {
+    source: suggestion.source ?? "",
+    provider: suggestion.provider ?? "",
+    provider_name: suggestion.provider_name ?? "",
+    model: suggestion.model ?? "",
+    tool_call: null,
+    structured_output: null,
+    image: null,
+    input_price: suggestion.input_price,
+    cache_read_price: suggestion.cache_read_price,
+    output_price: suggestion.output_price,
+    currency: suggestion.currency ?? "",
+    context_limit: suggestion.context_limit,
+    output_limit: suggestion.output_limit,
+    same_protocol: true,
+    price_only: true,
+  };
+  return candidate;
+}
+
 export function ModelAutofillPanel({ state, canRefresh, onRefresh, onAdopt }: Props) {
   const { t } = useTranslation(["models"]);
+  const [showAllCandidates, setShowAllCandidates] = useState(false);
 
   /**
    * 字段名到界面标签。用界面上的说法（`image` 在界面上叫「视觉」），
@@ -79,8 +158,22 @@ export function ModelAutofillPanel({ state, canRefresh, onRefresh, onAdopt }: Pr
 
   const report = state.report;
   const candidates = state.suggestion?.candidates ?? [];
+  const candidateSetKey = candidates.map(candidateKey).join("\u0001");
   const providerLabel =
     state.suggestion?.provider_name || state.suggestion?.provider || t("association_form.autofill.this_provider");
+  const visibleCandidates = showAllCandidates ? candidates : candidates.slice(0, 1);
+  const unknown = t("association_form.autofill.unknown");
+  const filledFields = report ? report.result.fill.map((item) => item.field) : [];
+  const keptSkipped = report
+    ? report.result.skipped.filter((item) => item.reason === "existing" || item.reason === "edited")
+    : [];
+  const invalidSkipped = report
+    ? report.result.skipped.filter((item) => item.reason === "invalid")
+    : [];
+
+  useEffect(() => {
+    setShowAllCandidates(false);
+  }, [candidateSetKey]);
 
   return (
     <div className="space-y-2 rounded-md border bg-muted/30 p-3">
@@ -93,9 +186,15 @@ export function ModelAutofillPanel({ state, canRefresh, onRefresh, onAdopt }: Pr
           type="button"
           variant="outline"
           size="sm"
-          onClick={onRefresh}
-          disabled={!canRefresh || state.loading}
-          title={t("association_form.autofill.refill_hint")}
+          onClick={() => {
+            if (state.enabled) onRefresh();
+          }}
+          disabled={!state.enabled || !canRefresh || state.loading}
+          title={
+            state.enabled
+              ? t("association_form.autofill.refill_hint")
+              : t("association_form.autofill.disabled")
+          }
         >
           <RefreshCw className="size-3.5" aria-hidden="true" />
           {t("association_form.autofill.refill")}
@@ -118,49 +217,105 @@ export function ModelAutofillPanel({ state, canRefresh, onRefresh, onAdopt }: Pr
               : reasonText(t, state.failure)}
           </p>
           {candidates.length > 0 ? (
-            <ul className="space-y-1.5">
-              {candidates.map((candidate) => (
-                <li
-                  key={candidateKey(candidate)}
-                  className="flex items-start justify-between gap-2 rounded border bg-background px-2 py-1.5"
+            <>
+              <ul className="space-y-1.5">
+                {visibleCandidates.map((candidate) => (
+                  <li
+                    key={candidateKey(candidate)}
+                    className="flex items-start justify-between gap-2 rounded border bg-background px-2 py-1.5"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="break-all text-xs">
+                        <span className="font-medium">{candidate.provider_name || candidate.provider}</span>
+                        <span className="text-muted-foreground"> · </span>
+                        <code className="break-all text-[11px]">{candidate.model}</code>
+                      </p>
+                      <PriceQuote prices={candidate} t={t} />
+                      <p className="text-[11px] text-muted-foreground">
+                        {[
+                          candidate.same_protocol ? t("association_form.autofill.candidates.same_protocol") : null,
+                          candidate.context_limit
+                            ? t("association_form.autofill.candidates.context", {
+                                value: formatNumber(candidate.context_limit),
+                              })
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => onAdopt(candidate)}>
+                      {t("association_form.autofill.candidates.adopt")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+              {candidates.length > 1 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setShowAllCandidates((prev) => !prev)}
                 >
-                  <div className="min-w-0 space-y-0.5">
-                    <p className="truncate text-xs">
-                      <span className="font-medium">{candidate.provider_name || candidate.provider}</span>
-                      <span className="text-muted-foreground"> · </span>
-                      <code className="text-[11px]">{candidate.model}</code>
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      {[
-                        candidate.same_protocol ? t("association_form.autofill.candidates.same_protocol") : null,
-                        candidate.context_limit
-                          ? t("association_form.autofill.candidates.context", {
-                              value: formatNumber(candidate.context_limit),
-                            })
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  </div>
-                  <Button type="button" size="sm" variant="outline" onClick={() => onAdopt(candidate)}>
-                    {t("association_form.autofill.candidates.adopt")}
-                  </Button>
-                </li>
-              ))}
-            </ul>
+                  {showAllCandidates
+                    ? t("association_form.autofill.candidates.less")
+                    : t("association_form.autofill.candidates.more", { count: candidates.length - 1 })}
+                </Button>
+              ) : null}
+              <p className="text-[11px] text-muted-foreground">
+                {t("association_form.autofill.candidates.note")}
+              </p>
+            </>
           ) : null}
         </div>
       ) : report ? (
-        <div className="space-y-0.5 text-xs text-muted-foreground">
-          <p>
-            {report.result.fill.length > 0
-              ? t("association_form.autofill.filled", {
-                  count: report.result.fill.length,
-                  fields: listFields(report.result.fill.map((f) => f.field)),
-                })
-              : t("association_form.autofill.nothing_filled")}
-          </p>
+        <div className="space-y-1 text-xs text-muted-foreground">
+          {report.providerLabel || report.modelLabel || report.suggestion.source ? (
+            <p className="break-all text-[11px]">
+              {t("association_form.autofill.source_line", {
+                source: report.suggestion.source || unknown,
+                provider: report.providerLabel || t("association_form.autofill.this_provider"),
+                model: report.modelLabel || unknown,
+              })}
+            </p>
+          ) : null}
+          {!report.result.priceReferenceUnavailable ? (
+            <PriceQuote prices={report.suggestion} t={t} />
+          ) : null}
+          {filledFields.length > 0 ? (
+            <p>
+              {report.result.priceOnlyAdoption
+                ? t("association_form.autofill.adopted_reference", {
+                    count: filledFields.length,
+                    fields: listFields(filledFields),
+                  })
+                : state.manual
+                  ? t("association_form.autofill.adopted", {
+                      count: filledFields.length,
+                      fields: listFields(filledFields),
+                    })
+                  : t("association_form.autofill.filled", {
+                      count: filledFields.length,
+                      fields: listFields(filledFields),
+                    })}
+            </p>
+          ) : null}
+          {report.result.consistent.length > 0 ? (
+            <p>
+              {t("association_form.autofill.consistent", {
+                count: report.result.consistent.length,
+                fields: listFields(report.result.consistent),
+              })}
+            </p>
+          ) : null}
+          {keptSkipped.length > 0 ? (
+            <p>
+              {t("association_form.autofill.kept", {
+                count: keptSkipped.length,
+                fields: listFields(keptSkipped.map((item) => item.field)),
+              })}
+            </p>
+          ) : null}
           {report.result.missing.length > 0 ? (
             <p>
               {t("association_form.autofill.missing", {
@@ -169,24 +324,40 @@ export function ModelAutofillPanel({ state, canRefresh, onRefresh, onAdopt }: Pr
               })}
             </p>
           ) : null}
-          {report.result.skipped.length > 0 ? (
+          {invalidSkipped.length > 0 ? (
             <p>
-              {t("association_form.autofill.skipped", {
-                count: report.result.skipped.length,
-                fields: listFields(report.result.skipped.map((s) => s.field)),
+              {t("association_form.autofill.invalid_price", {
+                count: invalidSkipped.length,
+                fields: listFields(invalidSkipped.map((item) => item.field)),
               })}
-              {state.overwrite ? null : ` ${t("association_form.autofill.skipped_hint")}`}
             </p>
           ) : null}
-          {/* 本次是按哪个上游查的、命中了源里哪个模型 id：
-              上游对齐有可能靠协议类型兜底，对齐错了模型名再准也会取到别家的价格。 */}
-          {report.providerLabel ? (
-            <p className="text-[11px]">
-              {t("association_form.autofill.source_line", {
-                provider: report.providerLabel,
-                model: report.modelLabel,
+          {report.result.currencyConflict ? (
+            <p className="text-status-warning-ink">
+              {t("association_form.autofill.currency_conflict", {
+                currency: formatCurrency(report.suggestion.currency, unknown),
               })}
             </p>
+          ) : null}
+          {report.result.reference.length > 0 || report.result.priceReferenceUnavailable ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p>
+                {referenceReasonText(
+                  t,
+                  referencePriceReason(report.suggestion, report.result.priceReferenceUnavailable),
+                )}
+              </p>
+              {report.result.reference.length > 0 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onAdopt(priceOnlyCandidate(report.suggestion))}
+                >
+                  {t("association_form.autofill.adopt_reference_price")}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : (

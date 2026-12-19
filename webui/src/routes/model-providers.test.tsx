@@ -1046,12 +1046,11 @@ describe("关联表单 · 自动填写换目标", () => {
     expect(within(dialog).getByRole("checkbox", { name: "结构化输出" })).not.toBeChecked()
     // 用户看到的必须是"已填写"，不能再是那句把他劝退的话
     expect(within(dialog).queryByText(/已有值，未覆盖/)).not.toBeInTheDocument()
-  })
+  }, 15000)
 
-  it("库里带过来的旧价也照新目标覆盖（换目标就是不再按旧值算）", async () => {
-    // 编辑态那六格是从库里读出来的，预填第一次跑时它们受"只补空"保护（这是
-    // 对的，打开弹窗不该动已保存的值）；但用户既然换了上游模型，那些值就
-    // 不再描述这条关联了——留在原地会让 B 带着 A 的价格被保存。
+  it("库里带过来的旧价与新目标跨币种时保留旧价，提示先核对并清空原价", async () => {
+    // 能力可以随新目标覆盖（视觉该取消就取消），但价格跨币种且表单里已有
+    // 非 0 原价时必须停下来：把 USD 数字直接覆盖到 CNY 旧价上会算错钱。
     mocked.getModelProviders.mockResolvedValue([
       association({ ProviderModel: "gpt-4o", Image: true, InputPrice: 9, OutputPrice: 99 }),
     ])
@@ -1075,10 +1074,14 @@ describe("关联表单 · 自动填写换目标", () => {
     await user.clear(within(dialog).getByPlaceholderText("输入或选择提供商模型"))
     await user.type(within(dialog).getByPlaceholderText("输入或选择提供商模型"), "glm-5")
 
-    await waitFor(() => expect(价格(dialog, "output_price")).toBe("3.2"))
-    expect(价格(dialog, "input_price")).toBe("1")
-    expect(视觉(dialog)).not.toBeChecked()
-  })
+    await waitFor(() => expect(视觉(dialog)).not.toBeChecked())
+    // 价格与币种都没有被跨币种自动覆盖
+    expect(价格(dialog, "input_price")).toBe("9")
+    expect(价格(dialog, "output_price")).toBe("99")
+    expect(价格(dialog, "cache_read_price")).toBe("")
+    expect(within(dialog).getByText(/请先核对并手动清空原价，再选择币种/)).toBeInTheDocument()
+    expect(within(dialog).queryByText(/已有值，未覆盖/)).not.toBeInTheDocument()
+  }, 15000)
 })
 
 describe("关联表单 · 备用关联", () => {

@@ -279,6 +279,124 @@ func TestModelsDevFetch(t *testing.T) {
 	}
 }
 
+// TestModelsDevTieredPricingReferenceOnly：带阶梯定价（cost.tiers /
+// cost.context_over_200k）的条目不能把基础价当固定自动价，但同时保留基础价
+// 供用户确认；普通条目以及只有 cache_write 的条目不受影响。
+func TestModelsDevTieredPricingReferenceOnly(t *testing.T) {
+	cat := modelsDevCatalog(t)
+	gpt := entryOf(t, cat, "openai", "gpt-5.4")
+	if !gpt.PriceReferenceOnly {
+		t.Error("gpt-5.4 带 cost.tiers / context_over_200k，PriceReferenceOnly 期望 true")
+	}
+	// 基础三档价仍保留给用户核对。
+	if got := floatValue(t, gpt.InputPrice); got != 2.5 {
+		t.Errorf("gpt-5.4 InputPrice = %v，期望保留基础价 2.5", got)
+	}
+	if got := floatValue(t, gpt.CacheReadPrice); got != 0.25 {
+		t.Errorf("gpt-5.4 CacheReadPrice = %v，期望保留基础价 0.25", got)
+	}
+	if got := floatValue(t, gpt.OutputPrice); got != 15 {
+		t.Errorf("gpt-5.4 OutputPrice = %v，期望保留基础价 15", got)
+	}
+	// 反例：普通价格（哪怕带 cache_write）不是阶梯定价。
+	if entryOf(t, cat, "anthropic", "claude-sonnet-4-5").PriceReferenceOnly {
+		t.Error("claude-sonnet-4-5 价格不是阶梯，PriceReferenceOnly 期望 false")
+	}
+
+	cases := []struct {
+		name string
+		cost string
+		want bool
+	}{
+		{
+			name: "tiers 非空",
+			cost: `{"input":1,"output":2,"tiers":[{"input":3}]}`,
+			want: true,
+		},
+		{
+			name: "context_over_200k 非空",
+			cost: `{"input":1,"output":2,"context_over_200k":{"input":3}}`,
+			want: true,
+		},
+		{
+			name: "tiers 为空数组不算",
+			cost: `{"input":1,"output":2,"tiers":[]}`,
+			want: false,
+		},
+		{
+			name: "context_over_200k 为 null 不算",
+			cost: `{"input":1,"output":2,"context_over_200k":null}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw map[string]modelsDevProvider
+			payload := `{"acme":{"id":"acme","name":"Acme","models":{"m1":{"cost":` + tc.cost + `}}}}`
+			if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+				t.Fatalf("解内联载荷: %v", err)
+			}
+			e := entryOf(t, parseModelsDev(raw, testFetchedAt), "acme", "m1")
+			if e.PriceReferenceOnly != tc.want {
+				t.Errorf("PriceReferenceOnly = %v，期望 %v", e.PriceReferenceOnly, tc.want)
+			}
+		})
+	}
+}
+
+// TestModelsDevFreeAndMissingSinglePrice：显式 0 是免费（非 nil），缺档仍是
+// nil；两者都不能被误判成阶梯参考价。
+func TestModelsDevFreeAndMissingSinglePrice(t *testing.T) {
+	var raw map[string]modelsDevProvider
+	payload := `{
+		"acme": {
+			"id": "acme", "name": "Acme",
+			"models": {
+				"free": {"cost": {"input": 0, "output": 0, "cache_read": 0}},
+				"partial": {"cost": {"input": 1.5}},
+				"missing_output": {"cost": {"cache_read": 0.1}}
+			}
+		}
+	}`
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("解内联载荷: %v", err)
+	}
+	cat := parseModelsDev(raw, testFetchedAt)
+
+	free := entryOf(t, cat, "acme", "free")
+	for name, ptr := range map[string]*float64{
+		"InputPrice": free.InputPrice, "OutputPrice": free.OutputPrice, "CacheReadPrice": free.CacheReadPrice,
+	} {
+		if ptr == nil {
+			t.Errorf("free %s 期望非 nil 的 0", name)
+		} else if *ptr != 0 {
+			t.Errorf("free %s = %v，期望 0", name, *ptr)
+		}
+	}
+	if free.PriceReferenceOnly {
+		t.Error("free 不是阶梯定价，PriceReferenceOnly 期望 false")
+	}
+
+	partial := entryOf(t, cat, "acme", "partial")
+	if got := floatValue(t, partial.InputPrice); got != 1.5 {
+		t.Errorf("partial InputPrice = %v，期望 1.5", got)
+	}
+	if partial.OutputPrice != nil || partial.CacheReadPrice != nil {
+		t.Error("partial 缺失的输出 / 缓存读单价必须保持 nil")
+	}
+	if partial.PriceReferenceOnly {
+		t.Error("partial PriceReferenceOnly 期望 false")
+	}
+
+	missing := entryOf(t, cat, "acme", "missing_output")
+	if missing.InputPrice != nil || missing.OutputPrice != nil {
+		t.Error("missing_output 缺失的输入 / 输出单价必须保持 nil")
+	}
+	if got := floatValue(t, missing.CacheReadPrice); got != 0.1 {
+		t.Errorf("missing_output CacheReadPrice = %v，期望 0.1", got)
+	}
+}
+
 func TestModelsDevFetchErrors(t *testing.T) {
 	t.Run("状态码不是 200", func(t *testing.T) {
 		doer := &stubDoer{status: 503, body: []byte(`{}`)}

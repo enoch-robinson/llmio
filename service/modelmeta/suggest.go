@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/atopos31/llmio/models"
 )
@@ -101,10 +104,14 @@ type Suggestion struct {
 	InputPrice     *float64 `json:"input_price"`
 	CacheReadPrice *float64 `json:"cache_read_price"`
 	OutputPrice    *float64 `json:"output_price"`
-	// Currency 是上面三档价格的单位。两个源都是 USD / 每百万 token。
+	// Currency 是上面三档价格的单位。所有源都是 USD / 每百万 token。
 	// 前端只有在**确实写了至少一档价格**时才连带写币种，否则会把一个
 	// 没改过价格的关联的币种也翻成 USD（§3.6）。
 	Currency string `json:"currency,omitempty"`
+
+	// PriceReferenceOnly 表示价格只作参考：来自弱匹配、复杂计费，或官方目录
+	// 失败后的聚合源回退。前端不应把它静默当作可直接填写的确定性价格。
+	PriceReferenceOnly bool `json:"price_reference_only,omitempty"`
 
 	ContextLimit int `json:"context_limit,omitempty"`
 	OutputLimit  int `json:"output_limit,omitempty"`
@@ -123,42 +130,76 @@ type Suggestion struct {
 func (m *Manager) Suggest(ctx context.Context, q Query, policy models.ModelAutofillPolicy) Suggestion {
 	policy = normalizePolicy(policy)
 	baseURL := baseURLFromConfig(q.ProviderConfig)
+	baseHost := hostOf(baseURL)
 
 	var candidates []Candidate
+	var weak *Suggestion
 	unavailable := false
 	alignedAny := false
+	officialFallback := false
 
 	for _, name := range policy.Sources {
+		// 新官方目录只在各自官方主机上查询：普通渠道、以及用户自填的其他
+		// 主机都不会在这里触发任何额外请求。
+		if !sourceEligibleForHost(name, baseHost) {
+			continue
+		}
+		isOfficial := isOfficialHostSource(name)
+
 		cat, err := m.Catalog(ctx, name)
 		if err != nil {
 			// 首次抓取还没跑完、或抓取一直失败。两种都是"这次没查成"，
 			// 与"查了但没有"必须分开——前者稍后重试就能好。
 			//
 			// ErrUnknownSource **不算**"没查成"：那是"这个管理器里没有注册
-			// 这个源"，属于配置问题而不是临时状况。把它也算进去，会让一个
-			// 还在正常工作的源给出的答案被另一个源的名字拼错扣住，
-			// 而症状是"数据还没准备好，请稍后重试"——一句永远等不好的提示。
+			// 这个源"，属于配置问题而不是临时状况。但如果缺的是当前渠道的
+			// 官方源，回退到聚合源时仍要标参考。
 			if errors.Is(err, ErrCatalogPreparing) {
+				failed := m.sourceError(name) != nil
+				if isOfficial && !failed {
+					// 第一优先的官方目录仍在准备：不要静默抢用后备，
+					// 也不要顺手去请求后面的无关目录。
+					return Suggestion{Matched: false, Reason: ReasonCatalogUnavailable}
+				}
+				if isOfficial {
+					officialFallback = true
+				}
 				unavailable = true
+				continue
 			}
+			if errors.Is(err, ErrUnknownSource) {
+				if isOfficial {
+					officialFallback = true
+					unavailable = true
+				}
+				continue
+			}
+			unavailable = true
 			continue
 		}
 
 		refs := alignProviders(cat, q.ProviderType, baseURL)
 		if len(refs) == 0 {
+			if isOfficial {
+				officialFallback = true
+			}
 			continue
 		}
 		alignedAny = true
 
-		idx, ref, rule, ok := cat.findInProviders(refs, q.ProviderModel)
+		idx, ref, rule, modelWeak, ok := cat.findInProvidersDetailed(refs, q.ProviderModel)
 		if !ok {
+			if isOfficial {
+				officialFallback = true
+			}
 			candidates = append(candidates, cat.candidatesFor(q, refs, policy)...)
 			continue
 		}
 
 		entry := cat.entries[idx]
+		strong := ref.Rule != ProviderRuleTypeFallback && !modelWeak
 		if entry.Status == "deprecated" && !policy.AllowDeprecated {
-			return Suggestion{
+			dep := Suggestion{
 				Matched:           false,
 				Reason:            ReasonDeprecatedModel,
 				Source:            cat.Source,
@@ -168,8 +209,34 @@ func (m *Manager) Suggest(ctx context.Context, q Query, policy models.ModelAutof
 				Model:             entry.Model,
 				Status:            entry.Status,
 			}
+			if strong {
+				return dep
+			}
+			if weak == nil {
+				weak = &dep
+			}
+			if isOfficial {
+				officialFallback = true
+			}
+			continue
 		}
-		return filledSuggestion(cat, entry, ref, rule)
+
+		s := filledSuggestion(cat, entry, ref, rule, officialFallback || modelWeak)
+		if strong {
+			return s
+		}
+		if isOfficial {
+			officialFallback = true
+		}
+		// 弱匹配保留作参考，但继续找后面是否有更精确的命中。
+		if weak == nil {
+			saved := s
+			weak = &saved
+		}
+	}
+
+	if weak != nil {
+		return *weak
 	}
 
 	out := Suggestion{Matched: false}
@@ -182,7 +249,7 @@ func (m *Manager) Suggest(ctx context.Context, q Query, policy models.ModelAutof
 	default:
 		out.Reason = ReasonNoModelMatch
 	}
-	out.Candidates = orderCandidates(candidates, q.ProviderType)
+	out.Candidates = orderCandidatesForModel(candidates, q.ProviderType, q.ProviderModel)
 	return out
 }
 
@@ -191,25 +258,29 @@ func Suggest(ctx context.Context, q Query) Suggestion {
 	return Default().Suggest(ctx, q, LoadPolicy(ctx))
 }
 
-func filledSuggestion(cat *Catalog, e Entry, ref providerRef, rule string) Suggestion {
+func filledSuggestion(cat *Catalog, e Entry, ref providerRef, rule string, forceReference bool) Suggestion {
+	priceReferenceOnly := forceReference ||
+		e.PriceReferenceOnly ||
+		ref.Rule == ProviderRuleTypeFallback
 	return Suggestion{
-		Matched:           true,
-		Source:            cat.Source,
-		Provider:          ref.ID,
-		ProviderName:      cat.providerName(ref.ID),
-		ProviderMatchRule: ref.Rule,
-		Model:             e.Model,
-		MatchRule:         rule,
-		Status:            e.Status,
-		ToolCall:          e.ToolCall,
-		StructuredOutput:  e.StructuredOutput,
-		Image:             e.Image,
-		InputPrice:        e.InputPrice,
-		CacheReadPrice:    e.CacheReadPrice,
-		OutputPrice:       e.OutputPrice,
-		Currency:          e.Currency,
-		ContextLimit:      e.ContextLimit,
-		OutputLimit:       e.OutputLimit,
+		Matched:            true,
+		Source:             cat.Source,
+		Provider:           ref.ID,
+		ProviderName:       cat.providerName(ref.ID),
+		ProviderMatchRule:  ref.Rule,
+		Model:              e.Model,
+		MatchRule:          rule,
+		Status:             e.Status,
+		ToolCall:           e.ToolCall,
+		StructuredOutput:   e.StructuredOutput,
+		Image:              e.Image,
+		InputPrice:         e.InputPrice,
+		CacheReadPrice:     e.CacheReadPrice,
+		OutputPrice:        e.OutputPrice,
+		Currency:           e.Currency,
+		PriceReferenceOnly: priceReferenceOnly,
+		ContextLimit:       e.ContextLimit,
+		OutputLimit:        e.OutputLimit,
 	}
 }
 
@@ -248,10 +319,13 @@ func (c *Catalog) candidatesFor(q Query, refs []providerRef, policy models.Model
 }
 
 // orderCandidates 把候选排成前端要的顺序并截断。
-//
-// 排序只有一条规则：**同协议的排前面**（§4.1.1）。不按"哪个更像"排——
-// 那是替用户做判断。候选按名称完全一致筛出来的，彼此之间没有优劣。
 func orderCandidates(in []Candidate, providerType string) []Candidate {
+	return orderCandidatesForModel(in, providerType, "")
+}
+
+// orderCandidatesForModel 在原有"同协议优先"契约之上，把完整同名与有输入
+// 输出价的候选排前，并优先排除 :free/:batch 这类不同计费后缀的默认推荐。
+func orderCandidatesForModel(in []Candidate, providerType, queryModel string) []Candidate {
 	if len(in) == 0 {
 		return nil
 	}
@@ -259,7 +333,12 @@ func orderCandidates(in []Candidate, providerType string) []Candidate {
 	other := make([]Candidate, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, c := range in {
-		key := c.Source + "\x00" + c.Provider + "\x00" + c.Model
+		// 计费后缀不一致（例如查询基础模型却推荐 :free/:batch）直接去掉，
+		// 不让它落在完整同名的不同协议候选前面成为默认推荐。
+		if queryModel != "" && billingSuffixMismatch(queryModel, c.Model) {
+			continue
+		}
+		key := candidateDedupKey(c)
 		if seen[key] {
 			continue
 		}
@@ -270,11 +349,82 @@ func orderCandidates(in []Candidate, providerType string) []Candidate {
 			other = append(other, c)
 		}
 	}
+	sortCandidateGroup(same, queryModel)
+	sortCandidateGroup(other, queryModel)
 	out := append(same, other...)
 	if len(out) > maxCandidates {
 		out = out[:maxCandidates]
 	}
 	return out
+}
+
+// candidateDedupKey 只折叠确定重复：同一 provider/model、同样三档报价、
+// 币种和能力。不同来源给出的完全一样的一条不该重复占 5 个名额。
+func candidateDedupKey(c Candidate) string {
+	return c.Provider + "\x00" + c.Model + "\x00" + c.Currency + "\x00" +
+		priceKey(c.InputPrice) + "\x00" + priceKey(c.CacheReadPrice) + "\x00" + priceKey(c.OutputPrice) + "\x00" +
+		boolKey(c.ToolCall) + "\x00" + boolKey(c.StructuredOutput) + "\x00" + boolKey(c.Image)
+}
+
+func priceKey(p *float64) string {
+	if p == nil {
+		return "n"
+	}
+	return "v:" + strconv.FormatFloat(*p, 'g', -1, 64)
+}
+
+func boolKey(p *bool) string {
+	if p == nil {
+		return "n"
+	}
+	if *p {
+		return "t"
+	}
+	return "f"
+}
+
+func sortCandidateGroup(list []Candidate, queryModel string) {
+	if len(list) < 2 {
+		return
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return candidateBetter(list[i], list[j], queryModel)
+	})
+}
+
+func candidateBetter(a, b Candidate, queryModel string) bool {
+	if queryModel != "" {
+		aExact := strings.EqualFold(a.Model, queryModel)
+		bExact := strings.EqualFold(b.Model, queryModel)
+		if aExact != bExact {
+			return aExact
+		}
+		aBadSuffix := billingSuffixMismatch(queryModel, a.Model)
+		bBadSuffix := billingSuffixMismatch(queryModel, b.Model)
+		if aBadSuffix != bBadSuffix {
+			return !aBadSuffix
+		}
+	}
+	aPriced := a.InputPrice != nil && a.OutputPrice != nil
+	bPriced := b.InputPrice != nil && b.OutputPrice != nil
+	if aPriced != bPriced {
+		return aPriced
+	}
+	return false
+}
+
+func billingSuffixMismatch(queryModel, candidateModel string) bool {
+	return billingSuffix(queryModel) != billingSuffix(candidateModel)
+}
+
+func billingSuffix(model string) string {
+	lower := strings.ToLower(model)
+	for _, suffix := range knownSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return suffix
+		}
+	}
+	return ""
 }
 
 // baseURLFromConfig 从上游配置里取 base_url。

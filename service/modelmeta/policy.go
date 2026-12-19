@@ -55,11 +55,13 @@ func LoadPolicy(ctx context.Context) models.ModelAutofillPolicy {
 // 在两条路上是同一套判定。
 func normalizePolicy(policy models.ModelAutofillPolicy) models.ModelAutofillPolicy {
 	known := make(map[string]bool, len(DefaultSources)+1)
-	// 认识的来源就是 Manager 里注册的那几个；用 DefaultSources 加两个常量
-	// 足够——这个包只有这两个源，多写一个不存在的名字没有意义。
+	// 认识的来源就是 Manager 里注册的那几个。OpenRouter 不是直连来源，
+	// 它继续经 models.dev / litellm 的目录匹配，所以这里不认它。
 	for _, s := range DefaultSources {
 		known[s] = true
 	}
+	known[SourceVercel] = true
+	known[SourceHuggingFace] = true
 	known[SourceModelsDev] = true
 	known[SourceLiteLLM] = true
 

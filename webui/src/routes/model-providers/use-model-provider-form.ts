@@ -59,6 +59,12 @@ export type ModelAutofillState = {
 /** 预填会写的格子：六个能力/价格字段，外带跟着价格一起改的币种。 */
 type AutofillWritableField = AutofillField | "currency";
 
+const AUTOFILL_PRICE_FIELDS: readonly AutofillField[] = [
+  "input_price",
+  "cache_read_price",
+  "output_price",
+];
+
 const emptyAutofill = (enabled: boolean, overwrite: boolean): ModelAutofillState => ({
   enabled,
   overwrite,
@@ -110,7 +116,9 @@ export const useModelProviderForm = ({
   loadProviderModels,
   onReload,
 }: UseModelProviderFormParams) => {
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [editingAssociation, setEditingAssociation] = useState<ModelWithProvider | null>(null);
   const [showProviderModels, setShowProviderModels] = useState(false);
   /**
@@ -179,6 +187,12 @@ export const useModelProviderForm = ({
     emptyAutofill(defaultModelAutofillPolicy.enabled, defaultModelAutofillPolicy.overwrite),
   );
   const [policyLoaded, setPolicyLoaded] = useState(false);
+  /** 策略请求真正落定（成功、空值、解析失败或网络失败）后才允许自动预填 */
+  const [policyReady, setPolicyReady] = useState(false);
+  const policyReadyRef = useRef(false);
+  policyReadyRef.current = policyReady;
+  const autofillEnabledRef = useRef(autofillPolicy.enabled);
+  autofillEnabledRef.current = autofillPolicy.enabled;
   /** 已经预填过的「上游 + 模型名」，同一组不重复拉 */
   const filledTargetRef = useRef("");
   /**
@@ -190,6 +204,26 @@ export const useModelProviderForm = ({
    * 而表单里的值已经是上一组的了。
    */
   const seenTargetRef = useRef("");
+  /** 当前表单对应的有效目标（空串表示上游或模型名还没填全） */
+  const currentTargetRef = useRef("");
+  /** 当前目标是否是从另一个目标切换过来的（重试时也要保留这个判定） */
+  const targetChangedRef = useRef(false);
+  /** 请求代号：每次目标变化、关闭、手动刷新或重新采用都推进，旧响应据此丢弃 */
+  const requestSeqRef = useRef(0);
+  /** 防抖定时器；手动刷新 / 采用 / 关闭时必须能立刻取消 */
+  const debounceTimerRef = useRef<number | null>(null);
+  /** catalog_unavailable 的自动重试定时器；换目标 / 关闭后必须取消 */
+  const retryTimerRef = useRef<number | null>(null);
+  /** 用户在这次弹窗里真正手工改过的字段，不依赖会回退的 dirty */
+  const editedFieldsRef = useRef<Set<AutofillField>>(new Set());
+  /** 用户是否手工改过币种，不依赖会回退的 dirty */
+  const currencyEditedRef = useRef(false);
+  /** 本轮手动采用实际落下的字段：只保护当前目标，换目标即失效 */
+  const adoptedFieldsRef = useRef<Set<AutofillField>>(new Set());
+  /** 手动采用实际落下的币种：同样只保护当前目标 */
+  const adoptedCurrencyRef = useRef(false);
+  /** 预填自己写表单时置位，避免被误记成用户手工修改 */
+  const applyingAutofillRef = useRef(false);
   /**
    * 预填自己写过的格子，以及**写之前**它长什么样。
    *
@@ -203,6 +237,73 @@ export const useModelProviderForm = ({
   const autofillRetryRef = useRef(0);
   /** 重试计数器的自增位：让下面那个 effect 重新跑一次 */
   const [autofillRetry, setAutofillRetry] = useState(0);
+
+  const clearDebounceTimer = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  const clearAutofillTimers = useCallback(() => {
+    clearDebounceTimer();
+    clearRetryTimer();
+  }, [clearDebounceTimer, clearRetryTimer]);
+
+  const invalidateAutofill = useCallback(() => {
+    requestSeqRef.current += 1;
+    clearAutofillTimers();
+  }, [clearAutofillTimers]);
+
+  const setOpen = useCallback(
+    (value: boolean | ((previous: boolean) => boolean)) => {
+      const next = typeof value === "function" ? value(openRef.current) : value;
+      openRef.current = next;
+      if (!next) invalidateAutofill();
+      setOpenState(next);
+    },
+    [invalidateAutofill],
+  );
+
+  const getCurrentTarget = useCallback(() => {
+    const providerId = Number(form.getValues("provider_id") ?? 0);
+    const providerModel = String(form.getValues("provider_name") ?? "").trim();
+    if (!providerId || providerId <= 0 || !providerModel) return "";
+    return `${providerId}\u0000${providerModel}`;
+  }, [form]);
+
+  /**
+   * 记住用户真正改过哪些字段。
+   *
+   * dirtyFields 是"当前值是否等于默认值"，用户把价格改回 0（或清空）后会
+   * 重新变成 false；那样自动预填会把用户刚刚清掉的价格又填回来。这里用
+   * form.watch 捕捉非预填写入的变化并累积，预填自己的 setValue 由
+   * applyingAutofillRef 排除。
+   */
+  useEffect(() => {
+    const subscription = form.watch((_values, info) => {
+      if (applyingAutofillRef.current) return;
+      const name = info.name;
+      if (!name) return;
+      if (name === "currency") {
+        currencyEditedRef.current = true;
+        return;
+      }
+      if ((AUTOFILL_FIELDS as readonly string[]).includes(name)) {
+        editedFieldsRef.current.add(name as AutofillField);
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  useEffect(() => () => invalidateAutofill(), [invalidateAutofill]);
 
   /**
    * 读三个能力与三档价格的当前值。
@@ -233,8 +334,39 @@ export const useModelProviderForm = ({
    */
   const readEditedFields = useCallback((): Set<AutofillField> => {
     const dirty = form.formState.dirtyFields as Record<string, unknown>;
-    return new Set(AUTOFILL_FIELDS.filter((field) => Boolean(dirty[field])));
+    return new Set(
+      AUTOFILL_FIELDS.filter(
+        (field) =>
+          Boolean(dirty[field]) ||
+          editedFieldsRef.current.has(field) ||
+          adoptedFieldsRef.current.has(field),
+      ),
+    );
   }, [form]);
+
+  const readCurrencyEdited = useCallback((): boolean => {
+    const dirty = form.formState.dirtyFields as Record<string, unknown>;
+    return Boolean(dirty.currency) || currencyEditedRef.current || adoptedCurrencyRef.current;
+  }, [form]);
+
+  const isAutofillFieldEdited = useCallback(
+    (field: AutofillWritableField): boolean => {
+      const dirty = form.formState.dirtyFields as Record<string, unknown>;
+      if (field === "currency") {
+        return (
+          Boolean(dirty.currency) ||
+          currencyEditedRef.current ||
+          adoptedCurrencyRef.current
+        );
+      }
+      return (
+        Boolean(dirty[field]) ||
+        editedFieldsRef.current.has(field) ||
+        adoptedFieldsRef.current.has(field)
+      );
+    },
+    [form],
+  );
 
   /**
    * 读某一格当前的值，缺省按表单的默认（能力 false / 价格 0 / 币种 CNY）。
@@ -264,19 +396,24 @@ export const useModelProviderForm = ({
         if (!written.has(field)) written.set(field, readAutofillField(field));
       };
 
-      for (const { field, value } of result.fill) {
-        remember(field);
-        // 分两支是为了让 setValue 的类型收窄到具体字段名；写成一句会用
-        // 联合类型的 setter，TS 解不出来。
-        if (field === "tool_call" || field === "structured_output" || field === "image") {
-          form.setValue(field, value as boolean);
-        } else {
-          form.setValue(field, value as number);
+      applyingAutofillRef.current = true;
+      try {
+        for (const { field, value } of result.fill) {
+          remember(field);
+          // 分两支是为了让 setValue 的类型收窄到具体字段名；写成一句会用
+          // 联合类型的 setter，TS 解不出来。
+          if (field === "tool_call" || field === "structured_output" || field === "image") {
+            form.setValue(field, value as boolean);
+          } else {
+            form.setValue(field, value as number);
+          }
         }
-      }
-      if (result.currency) {
-        remember("currency");
-        form.setValue("currency", result.currency as "CNY" | "USD");
+        if (result.currency) {
+          remember("currency");
+          form.setValue("currency", result.currency as "CNY" | "USD");
+        }
+      } finally {
+        applyingAutofillRef.current = false;
       }
     },
     [form, readAutofillField],
@@ -291,19 +428,29 @@ export const useModelProviderForm = ({
   const rollbackWritten = useCallback(() => {
     const written = writtenRef.current;
     if (written.size === 0) return;
-    const dirty = form.formState.dirtyFields as Record<string, unknown>;
-    written.forEach((value, field) => {
-      if (dirty[field]) return;
-      if (field === "currency") {
-        form.setValue("currency", value as "CNY" | "USD");
-      } else if (field === "tool_call" || field === "structured_output" || field === "image") {
-        form.setValue(field, value as boolean);
-      } else {
-        form.setValue(field, value as number);
-      }
-    });
-    written.clear();
-  }, [form]);
+    // 如果用户手改过某一档价格并因此被保留，它带着的币种也必须保留：
+    // 否则会出现"USD 金额被标成 CNY"的计价错误。
+    const keepsEditedPrice = AUTOFILL_PRICE_FIELDS.some(
+      (field) => isAutofillFieldEdited(field) && Number(readAutofillField(field)) !== 0,
+    );
+    applyingAutofillRef.current = true;
+    try {
+      written.forEach((value, field) => {
+        if (isAutofillFieldEdited(field)) return;
+        if (field === "currency" && keepsEditedPrice) return;
+        if (field === "currency") {
+          form.setValue("currency", value as "CNY" | "USD");
+        } else if (field === "tool_call" || field === "structured_output" || field === "image") {
+          form.setValue(field, value as boolean);
+        } else {
+          form.setValue(field, value as number);
+        }
+      });
+      written.clear();
+    } finally {
+      applyingAutofillRef.current = false;
+    }
+  }, [form, isAutofillFieldEdited, readAutofillField]);
 
   /**
    * 按一份建议预填。自动与手动走的是同一条路，区别只在 `trigger`。
@@ -324,6 +471,7 @@ export const useModelProviderForm = ({
         policy: autofillPolicy,
         trigger,
         targetChanged,
+        currencyEdited: readCurrencyEdited(),
       });
       applyAutofillResult(result);
       return {
@@ -333,7 +481,7 @@ export const useModelProviderForm = ({
         modelLabel: suggestion.model || "",
       };
     },
-    [applyAutofillResult, autofillPolicy, readAutofillSnapshot, readEditedFields],
+    [applyAutofillResult, autofillPolicy, readAutofillSnapshot, readCurrencyEdited, readEditedFields],
   );
 
   const runAutofill = useCallback(
@@ -343,13 +491,25 @@ export const useModelProviderForm = ({
       trigger: "auto" | "manual",
       targetChanged = false,
     ) => {
-      // 换了目标就先撤痕迹，再去查新的：这一步与查询结果无关，所以放在这里
-      // 而不是"查到之后再撤"。若新目标查不到东西，表单留给用户的应该是
-      // "关于它我们什么都不知道"，而不是上一个目标的值。
+      const seq = requestSeqRef.current + 1;
+      requestSeqRef.current = seq;
+      clearAutofillTimers();
+      const target = `${providerId}\u0000${providerModel}`;
+      // 换了目标就先撤痕迹，再去查新的：这一步与查询结果无关。正常情况下
+      // 目标切换的 effect 已经同步撤过；这里再兜一次（例如重试路径）。
       if (targetChanged) rollbackWritten();
       setAutofill((prev) => ({ ...prev, loading: true, error: null }));
       try {
         const suggestion = await getModelMetadata(providerId, providerModel);
+        // 旧目标、已关闭、或被更新的请求（手动刷新 / 采用 / 新目标）取代：
+        // 这份响应不能写进当前表单，也不能动 loading / 报告。
+        if (seq !== requestSeqRef.current) return;
+        if (!openRef.current || getCurrentTarget() !== target) return;
+        // 策略尚未落定或已禁用时，进行中的响应也不得写表单。
+        if (!policyReadyRef.current || !autofillEnabledRef.current) {
+          setAutofill((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+          return;
+        }
         if (!isUsable(suggestion)) {
           const failure = classifyFailure(suggestion);
           setAutofill((prev) => ({
@@ -364,17 +524,27 @@ export const useModelProviderForm = ({
             manual: trigger === "manual",
           }));
           // 数据源还在准备：等一会儿自己再试，试满上限就停在这个提示上。
-          if (failure === "catalog_unavailable" && autofillRetryRef.current < AUTOFILL_MAX_RETRIES) {
+          if (
+            failure === "catalog_unavailable" &&
+            autofillRetryRef.current < AUTOFILL_MAX_RETRIES
+          ) {
             autofillRetryRef.current += 1;
-            window.setTimeout(() => {
+            const timer = window.setTimeout(() => {
+              if (retryTimerRef.current === timer) retryTimerRef.current = null;
+              if (!openRef.current) return;
+              if (seq !== requestSeqRef.current) return;
+              if (!policyReadyRef.current || !autofillEnabledRef.current) return;
+              if (getCurrentTarget() !== target) return;
               filledTargetRef.current = "";
               setAutofillRetry((n) => n + 1);
             }, AUTOFILL_RETRY_MS);
+            retryTimerRef.current = timer;
           }
           return;
         }
         autofillRetryRef.current = 0;
         const report = applySuggestion(suggestion, trigger, targetChanged);
+        if (trigger === "auto") targetChangedRef.current = false;
         setAutofill((prev) => ({
           ...prev,
           loading: false,
@@ -385,6 +555,12 @@ export const useModelProviderForm = ({
           manual: trigger === "manual",
         }));
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        if (!openRef.current || getCurrentTarget() !== target) return;
+        if (!policyReadyRef.current || !autofillEnabledRef.current) {
+          setAutofill((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+          return;
+        }
         // 失败不阻塞保存：自动填写是便利功能，不能成为保存的前置条件（§5.2）。
         console.error("自动填写查询失败：", err);
         setAutofill((prev) => ({
@@ -398,7 +574,12 @@ export const useModelProviderForm = ({
         }));
       }
     },
-    [applySuggestion, rollbackWritten],
+    [
+      applySuggestion,
+      clearAutofillTimers,
+      getCurrentTarget,
+      rollbackWritten,
+    ],
   );
 
   /**
@@ -427,6 +608,9 @@ export const useModelProviderForm = ({
       })
       .catch((err) => {
         console.warn("读取自动填写策略失败，按默认策略处理：", err);
+      })
+      .finally(() => {
+        setPolicyReady(true);
       });
   }, [open, policyLoaded]);
 
@@ -440,41 +624,120 @@ export const useModelProviderForm = ({
    * 用户改一个字符这里就看得出来。
    */
   useEffect(() => {
-    if (!open || !autofillPolicy.enabled) return;
-    const model = (watchedProviderModel || "").trim();
-    if (!selectedProviderId || selectedProviderId <= 0 || !model) return;
+    if (!open) {
+      invalidateAutofill();
+      return;
+    }
+    // 配置还没落定前不能按默认值抢先预填：真实策略可能是禁用。
+    if (!policyReady) return;
 
-    const target = `${selectedProviderId}\u0000${model}`;
+    const model = (watchedProviderModel || "").trim();
+    const validTarget = selectedProviderId > 0 && model !== "";
+    const target = validTarget ? `${selectedProviderId}\u0000${model}` : "";
+    const previousCurrent = currentTargetRef.current;
+    const previousSeen = seenTargetRef.current;
+
+    if (target !== previousCurrent) {
+      // 目标一变（含清空上游模型名）：先让旧请求和定时重试作废，并在此刻
+      // 立即撤回旧预填，不等 400ms 防抖，也不等新响应。用户人工改过的字段
+      // 不受影响（rollbackWritten 会跳过 edited）；手动采用的保护只属于旧目标，
+      // 换目标后不再把旧报价当成新上游的手输价。
+      invalidateAutofill();
+      autofillRetryRef.current = 0;
+      filledTargetRef.current = "";
+      adoptedFieldsRef.current.clear();
+      adoptedCurrencyRef.current = false;
+      if (previousSeen !== "" && target !== previousSeen) {
+        rollbackWritten();
+        setAutofill((prev) => ({
+          ...emptyAutofill(prev.enabled, prev.overwrite),
+        }));
+      }
+      currentTargetRef.current = target;
+      if (target !== "") {
+        targetChangedRef.current = previousSeen !== "" && previousSeen !== target;
+        seenTargetRef.current = target;
+      } else {
+        targetChangedRef.current = false;
+      }
+    }
+
+    if (!autofillPolicy.enabled) {
+      invalidateAutofill();
+      return;
+    }
+    if (!validTarget) return;
     if (filledTargetRef.current === target) return;
 
-    // 换没换目标看的是上一次**显示**的是哪一组，不是上一次查的是哪一组：
-    // 用户在第一次查询落地前就把模型名改掉时，`filledTargetRef` 还是空的。
-    // 空串（弹窗刚打开、上游或模型名被清空）不算换目标——那时表单里没有任何
-    // 一组值可以作废。
-    const switched = seenTargetRef.current !== "" && seenTargetRef.current !== target;
-    seenTargetRef.current = target;
-
     const timer = window.setTimeout(() => {
+      if (debounceTimerRef.current === timer) debounceTimerRef.current = null;
+      if (!openRef.current) return;
+      if (!policyReadyRef.current || !autofillEnabledRef.current) return;
+      if (getCurrentTarget() !== target) return;
       filledTargetRef.current = target;
-      void runAutofill(selectedProviderId, model, "auto", switched);
+      void runAutofill(selectedProviderId, model, "auto", targetChangedRef.current);
     }, AUTOFILL_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [open, autofillPolicy.enabled, selectedProviderId, watchedProviderModel, autofillRetry, runAutofill]);
+    debounceTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (debounceTimerRef.current === timer) debounceTimerRef.current = null;
+    };
+  }, [
+    open,
+    policyReady,
+    autofillPolicy.enabled,
+    selectedProviderId,
+    watchedProviderModel,
+    autofillRetry,
+    runAutofill,
+    invalidateAutofill,
+    rollbackWritten,
+    getCurrentTarget,
+  ]);
 
-  /** 「重新填写」：用户的显式动作，因此不看 Overwrite 与"改过"这两道门。 */
+  /**
+   * 「重新填写」：用户的显式动作，但仍走受保护的自动查询（trigger=auto）——
+   * 不强制覆盖已有值，也不越过用户改过的字段；只负责重新发一次请求。
+   */
   const refreshAutofill = useCallback(() => {
+    // 策略未落定或已禁用时，刷新也不能发请求或写表单。
+    if (!policyReadyRef.current || !autofillEnabledRef.current) return;
     const model = (form.getValues("provider_name") || "").trim();
     const providerId = form.getValues("provider_id");
     if (!providerId || providerId <= 0 || !model) return;
     filledTargetRef.current = `${providerId}\u0000${model}`;
     autofillRetryRef.current = 0;
-    void runAutofill(providerId, model, "manual");
+    void runAutofill(providerId, model, "auto");
   }, [form, runAutofill]);
 
   /** 「采用」某条跨上游候选：到这一步用户已经明确要按那家上游填（§4.1.1）。 */
   const adoptCandidate = useCallback(
     (candidate: ModelMetadataCandidate) => {
-      const report = applySuggestion(suggestionFromCandidate(candidate), "manual");
+      // 手动采用是用户明确的最终选择：先让旧自动请求与定时重试全部失效。
+      invalidateAutofill();
+      autofillRetryRef.current = 0;
+      adoptedFieldsRef.current.clear();
+      adoptedCurrencyRef.current = false;
+      const currentTarget = getCurrentTarget();
+      if (currentTarget) {
+        filledTargetRef.current = currentTarget;
+        currentTargetRef.current = currentTarget;
+        seenTargetRef.current = currentTarget;
+        targetChangedRef.current = false;
+      }
+      const adopted = suggestionFromCandidate(candidate);
+      const report = applySuggestion(adopted, "manual");
+      // 只保护真的被采纳的字段（写入的与本就一致的）；被币种冲突 / 非法值
+      // 拒绝的字段和币种没有落地，不能残留成人工标记。
+      const acceptedFields = new Set<AutofillField>();
+      for (const { field } of report.result.fill) {
+        acceptedFields.add(field);
+      }
+      for (const field of report.result.consistent) {
+        acceptedFields.add(field);
+      }
+      adoptedFieldsRef.current = acceptedFields;
+      adoptedCurrencyRef.current = Boolean(report.result.currency);
       setAutofill((prev) => ({
         ...prev,
         loading: false,
@@ -485,18 +748,25 @@ export const useModelProviderForm = ({
         manual: true,
       }));
     },
-    [applySuggestion],
+    [applySuggestion, getCurrentTarget, invalidateAutofill],
   );
 
   const resetAutofill = useCallback(() => {
+    invalidateAutofill();
     filledTargetRef.current = "";
     seenTargetRef.current = "";
+    currentTargetRef.current = "";
+    targetChangedRef.current = false;
     autofillRetryRef.current = 0;
+    editedFieldsRef.current.clear();
+    currencyEditedRef.current = false;
+    adoptedFieldsRef.current.clear();
+    adoptedCurrencyRef.current = false;
     // 这次弹窗的痕迹不带到下一次：留着的话，下一个弹窗里第一次预填会被当成
     // "换了目标"，刚填好的值立刻又被撤回。
     writtenRef.current.clear();
     setAutofill((prev) => ({ ...emptyAutofill(prev.enabled, prev.overwrite), loading: false }));
-  }, []);
+  }, [invalidateAutofill]);
 
   const buildPayload = (values: ModelProviderFormValues, peak: PeakTermsForm | null) => {
     const headers: Record<string, string> = {};

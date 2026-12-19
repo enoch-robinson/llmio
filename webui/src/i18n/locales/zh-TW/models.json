@@ -159,19 +159,31 @@
     "output_price": "輸出價格",
     "autofill": {
       "title": "自動填寫",
-      "refill": "重新填寫",
-      "refill_hint": "依目前選擇的提供商與模型重新查詢資料來源並填寫",
+      "refill": "重新識別",
+      "refill_hint": "依目前選擇的提供商與模型重新識別，自動補入空白項，保留已有或人工填寫的內容",
       "idle": "選定提供商與提供商模型後，將自動依公開模型資料庫填寫能力與價格。",
       "disabled": "自動填寫已在系統設定中關閉。",
       "query_failed": "本次查詢未完成：{{message}}",
-      "filled": "已填寫 {{count}} 項：{{fields}}",
-      "nothing_filled": "資料來源提供的內容與目前表單一致，沒有需要變更的地方。",
+      "filled": "自動補入 {{count}} 項：{{fields}}",
       "missing": "資料來源未提供 {{count}} 項：{{fields}}",
-      "skipped": "已有值，未覆寫 {{count}} 項：{{fields}}",
-      "skipped_hint": "可在系統設定中開啟「覆寫已有值」後重試。",
-      "source_line": "資料來源：依「{{provider}}」查詢，命中 {{model}}",
-      "note": "自動填寫的資料來自公開模型資料庫，可能落後於上游實際能力。可在「系統設定」→「模型能力與價格自動填寫」中調整預設填寫行為。",
+      "source_line": "來源：{{source}} · {{provider}} · 模型 {{model}}",
+      "note": "公開報價可能與實際帳單不同",
       "this_provider": "目前提供商",
+      "consistent": "與目前表單一致 {{count}} 項：{{fields}}",
+      "kept": "已有或人工保留 {{count}} 項：{{fields}}",
+      "invalid_price": "來源價格缺少幣種、不合法或為負，未寫入 {{count}} 項：{{fields}}",
+      "currency_conflict": "價格與幣種未寫入：建議幣種為 {{currency}}，目前已有非 0 價格或價格／幣種已被編輯。請先核對並手動清空原價，再選擇幣種。",
+      "adopt_reference_price": "採用參考價",
+      "adopted": "已採用 {{count}} 項：{{fields}}",
+      "adopted_reference": "已採用參考價 {{count}} 項：{{fields}}",
+      "price_line": "報價（每百萬 Token）：輸入 {{input}} · 快取讀取 {{cache_read}} · 輸出 {{output}} · 幣種 {{currency}}",
+      "unknown": "未知",
+      "reference_reason": {
+        "provider_match": "僅協議相同，價格僅供參考。",
+        "model_diff": "型號有差異，價格僅供參考。",
+        "provider_quotes": "不同推理商的報價不一致或不可用，未自動填價。可指定推理商或手動填寫。",
+        "variable": "參考報價，可能隨用量或渠道變化。"
+      },
       "reason": {
         "no_provider_match": "資料來源中沒有這個提供商，無法自動填寫。",
         "no_model_match": "資料來源中沒有這個模型，無法自動填寫。",
@@ -180,10 +192,13 @@
         "unknown": "未取得可用的模型資料。"
       },
       "candidates": {
-        "title": "未在「{{provider}}」中找到該模型。資料來源在下列提供商下有同名模型，採用後依其能力與價格填寫：",
+        "title": "未在「{{provider}}」中找到該模型。資料來源在下列提供商下有同名模型，可採用其能力與價格：",
         "adopt": "採用",
         "same_protocol": "同協定",
-        "context": "上下文 {{value}}"
+        "context": "上下文 {{value}}",
+        "more": "展開其餘 {{count}} 個候選",
+        "less": "收起其餘候選",
+        "note": "其他提供商的同名模型僅供參考，採用只填寫目前關聯的能力與價格，不會切換路由的上游。"
       }
     },
     "backup": "備用關聯",

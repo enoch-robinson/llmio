@@ -173,7 +173,7 @@ export function AssociationList({
         <div className="h-full flex flex-col">
           <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
             <div className="w-full">
-              <Table className="min-w-[1200px]">
+              <Table className="min-w-[1100px]">
                 <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
                   <TableRow>
                     <TableHead>{t("association_table.id")}</TableHead>

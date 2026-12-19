@@ -20,6 +20,24 @@ const fetchTimeout = 30 * time.Second
 // 区分开，避免后台刷新把网络抖动误判成别的原因。
 var errFetchHeaderTimeout = errors.New("timeout waiting for response headers")
 
+// maxResponseBytes 是单个上游目录响应的上限。当前最大的一份约 5.3 MB，
+// 16 MiB 留了增长余量，同时不让异常上游把内存吃穿。读取时多读一个字节，
+// 用来区分"刚好达到上限"与"确实超限"。
+const maxResponseBytes = 16 << 20
+
+var errResponseTooLarge = errors.New("response body too large")
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errResponseTooLarge
+	}
+	return body, nil
+}
+
 // httpDoer 让两个 Source 的抓取可以被测试换掉。
 type httpDoer interface {
 	Do(req *http.Request) (*http.Response, error)

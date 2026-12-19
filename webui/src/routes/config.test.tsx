@@ -33,6 +33,7 @@ import {
   type CompressionStatus,
   type LogCleanupPolicy,
   type LogCleanupRecord,
+  type ModelAutofillPolicy,
   type ReclaimState,
 } from "@/lib/api"
 
@@ -50,7 +51,7 @@ vi.mock("@/lib/api", () => ({
     enabled: true,
     overwrite: false,
     allow_deprecated: false,
-    sources: ["models.dev", "litellm"],
+    sources: ["vercel", "huggingface", "models.dev", "litellm"],
   },
   getCleanupHistory: vi.fn(),
   testCountTokens: vi.fn(),
@@ -239,13 +240,18 @@ function dbStats(over: Partial<CompressionDBStats> = {}): CompressionDBStats {
   return { ...db, ...over }
 }
 
-/** 让两个 getConfig 分别返回给定值；不传即"未配置" */
+/** 让三个 getConfig 分别返回给定值；不传即"未配置" */
 function configReplies(
   anthropic: AnthropicCountTokens | "" = "",
-  cleanup: Partial<LogCleanupPolicy> | "" = ""
+  cleanup: Partial<LogCleanupPolicy> | "" = "",
+  modelAutofill: Partial<ModelAutofillPolicy> | "" = ""
 ) {
   mocked.getConfig.mockImplementation(async (key: string) =>
-    key === "anthropic_count_tokens" ? config(anthropic) : config(cleanup)
+    key === "anthropic_count_tokens"
+      ? config(anthropic)
+      : key === "model_autofill_policy"
+        ? config(modelAutofill)
+        : config(cleanup)
   )
 }
 
@@ -1457,6 +1463,182 @@ describe("系统配置页 · 有数据", () => {
         base_url: "https://new.example.com",
         api_key: "sk-ant-api03-secret",
         version: "2023-06-01",
+      })
+    )
+  })
+
+  it("自动填写未配置时展示推荐来源摘要，高级来源默认折叠", async () => {
+    const user = userEvent.setup()
+    configReplies()
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+
+    expect(within(dialog).getByText("推荐来源（自动匹配）")).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(
+        "Vercel AI Gateway 与 Hugging Face 优先使用各自平台报价（分别仅官方主机生效），其他提供商自动查询通用目录。"
+      )
+    ).toBeInTheDocument()
+    expect(within(dialog).queryByRole("button", { name: "使用推荐来源" })).not.toBeInTheDocument()
+    expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole("button", { name: "展开高级来源顺序" }))
+    const input = within(dialog).getByLabelText("来源顺序（逗号分隔）")
+    expect(input).toHaveValue("vercel, huggingface, models.dev, litellm")
+    expect(
+      within(dialog).getByText(/合法标识按推荐顺序为 vercel、huggingface、models\.dev、litellm/)
+    ).toBeInTheDocument()
+  })
+
+  it("保留旧配置的显式来源顺序，使用推荐来源只改表单，保存后才提交", async () => {
+    const user = userEvent.setup()
+    configReplies("", "", {
+      enabled: true,
+      overwrite: false,
+      allow_deprecated: false,
+      sources: ["litellm", "models.dev"],
+    })
+    mocked.updateConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+
+    expect(within(dialog).getByText("当前自定义来源顺序")).toBeInTheDocument()
+    expect(within(dialog).getByText("按当前顺序尝试：litellm → models.dev")).toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "展开高级来源顺序" }))
+    expect(within(dialog).getByLabelText("来源顺序（逗号分隔）")).toHaveValue(
+      "litellm, models.dev"
+    )
+
+    await user.click(within(dialog).getByRole("button", { name: "使用推荐来源" }))
+    expect(within(dialog).getByText("推荐来源（自动匹配）")).toBeInTheDocument()
+    expect(mocked.updateConfig).not.toHaveBeenCalled()
+
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    await waitFor(() =>
+      expect(mocked.updateConfig).toHaveBeenCalledWith("model_autofill_policy", {
+        enabled: true,
+        overwrite: false,
+        allow_deprecated: false,
+        sources: ["vercel", "huggingface", "models.dev", "litellm"],
+      })
+    )
+  })
+
+  it("不改动旧配置的显式来源顺序直接保存时原样提交", async () => {
+    const user = userEvent.setup()
+    configReplies("", "", {
+      enabled: true,
+      overwrite: false,
+      allow_deprecated: false,
+      sources: ["litellm", "models.dev"],
+    })
+    mocked.updateConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+
+    await waitFor(() =>
+      expect(mocked.updateConfig).toHaveBeenCalledWith("model_autofill_policy", {
+        enabled: true,
+        overwrite: false,
+        allow_deprecated: false,
+        sources: ["litellm", "models.dev"],
+      })
+    )
+  })
+
+  it("高级来源支持中文逗号并去重，保存时按去重后的顺序提交", async () => {
+    const user = userEvent.setup()
+    configReplies()
+    mocked.updateConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+    await user.click(within(dialog).getByRole("button", { name: "展开高级来源顺序" }))
+    const input = within(dialog).getByLabelText("来源顺序（逗号分隔）")
+    await user.clear(input)
+    await user.type(input, "litellm， models.dev, litellm")
+
+    expect(within(dialog).getByText("按当前顺序尝试：litellm → models.dev")).toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    await waitFor(() =>
+      expect(mocked.updateConfig).toHaveBeenCalledWith("model_autofill_policy", {
+        enabled: true,
+        overwrite: false,
+        allow_deprecated: false,
+        sources: ["litellm", "models.dev"],
+      })
+    )
+  })
+
+  it("编辑来源为不支持的名称时提示并阻止提交，修正后可保存", async () => {
+    const user = userEvent.setup()
+    configReplies()
+    mocked.updateConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+    await user.click(within(dialog).getByRole("button", { name: "展开高级来源顺序" }))
+    const input = within(dialog).getByLabelText("来源顺序（逗号分隔）")
+    await user.clear(input)
+    await user.type(input, "openrouter，models.dev")
+
+    const alert = within(dialog).getByRole("alert")
+    expect(alert).toHaveTextContent("不支持的数据源：openrouter")
+    expect(input).toHaveAttribute("aria-invalid", "true")
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    expect(mocked.updateConfig).not.toHaveBeenCalled()
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+
+    await user.clear(input)
+    await user.type(input, "vercel，models.dev，models.dev")
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    await waitFor(() =>
+      expect(mocked.updateConfig).toHaveBeenCalledWith("model_autofill_policy", {
+        enabled: true,
+        overwrite: false,
+        allow_deprecated: false,
+        sources: ["vercel", "models.dev"],
+      })
+    )
+  })
+
+  it("旧配置含不识别来源且未改 sources 时不强迫迁移", async () => {
+    const user = userEvent.setup()
+    configReplies("", "", {
+      enabled: true,
+      overwrite: false,
+      allow_deprecated: false,
+      sources: ["legacy", "models.dev"],
+    })
+    mocked.updateConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    renderPage()
+    await screen.findAllByText("未配置")
+
+    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    await waitFor(() =>
+      expect(mocked.updateConfig).toHaveBeenCalledWith("model_autofill_policy", {
+        enabled: true,
+        overwrite: false,
+        allow_deprecated: false,
+        sources: ["legacy", "models.dev"],
       })
     )
   })

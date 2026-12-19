@@ -1,12 +1,14 @@
 package modelmeta
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -40,6 +42,8 @@ type liteLLMEntry struct {
 	InputCostPerToken       *float64 `json:"input_cost_per_token"`
 	OutputCostPerToken      *float64 `json:"output_cost_per_token"`
 	CacheReadInputTokenCost *float64 `json:"cache_read_input_token_cost"`
+	// 部分条目只有旧的 cache_hit 字段；作为缓存读单价的后备，显式 0 优先。
+	InputCostPerTokenCacheHit *float64 `json:"input_cost_per_token_cache_hit"`
 
 	SupportsFunctionCalling *bool `json:"supports_function_calling"`
 	// 结构化输出的正确字段是 supports_response_schema。
@@ -111,24 +115,83 @@ func parseLiteLLM(raw map[string]json.RawMessage, fetchedAt time.Time) *Catalog 
 		if e.LiteLLMProvider == "" || !slices.Contains(liteLLMChatModes, e.Mode) {
 			continue
 		}
+		cacheReadCost := e.CacheReadInputTokenCost
+		if cacheReadCost == nil {
+			cacheReadCost = e.InputCostPerTokenCacheHit
+		}
 		entries = append(entries, Entry{
-			Source:           SourceLiteLLM,
-			Provider:         e.LiteLLMProvider,
-			ProviderName:     e.LiteLLMProvider, // LiteLLM 没有显示名，用 id 顶
-			Model:            key,
-			Status:           liteLLMStatus(e),
-			ToolCall:         e.SupportsFunctionCalling,
-			StructuredOutput: e.SupportsResponseSchema,
-			Image:            e.SupportsVision,
-			InputPrice:       scaleCost(e.InputCostPerToken),
-			OutputPrice:      scaleCost(e.OutputCostPerToken),
-			CacheReadPrice:   scaleCost(e.CacheReadInputTokenCost),
-			Currency:         CurrencyUSD,
-			ContextLimit:     intOrZero(e.MaxInputTokens),
-			OutputLimit:      intOrZero(e.MaxOutputTokens),
+			Source:             SourceLiteLLM,
+			Provider:           e.LiteLLMProvider,
+			ProviderName:       e.LiteLLMProvider, // LiteLLM 没有显示名，用 id 顶
+			Model:              key,
+			Status:             liteLLMStatus(e),
+			ToolCall:           e.SupportsFunctionCalling,
+			StructuredOutput:   e.SupportsResponseSchema,
+			Image:              e.SupportsVision,
+			InputPrice:         scaleCost(e.InputCostPerToken),
+			OutputPrice:        scaleCost(e.OutputCostPerToken),
+			CacheReadPrice:     scaleCost(cacheReadCost),
+			PriceReferenceOnly: hasLiteLLMContextTierPricing(raw[key]),
+			Currency:           CurrencyUSD,
+			ContextLimit:       intOrZero(e.MaxInputTokens),
+			OutputLimit:        intOrZero(e.MaxOutputTokens),
 		})
 	}
 	return buildCatalog(SourceLiteLLM, fetchedAt, entries, nil)
+}
+
+// 实际上下文阶梯键的前缀：只认输入、输出、缓存读三档的 `*_above_*_tokens`。
+// 仅 batch / flex / priority / 缓存写费用（cache_creation_*）都不是上下文阶梯；
+// 前缀之后仍要求出现 "tokens"（如 above_200k_tokens），避免匹配到 above_1hr。
+var liteLLMContextTierPrefixes = [...]string{
+	"input_cost_per_token_above_",
+	"output_cost_per_token_above_",
+	"cache_read_input_token_cost_above_",
+}
+
+func isLiteLLMContextTierPricingKey(key string) bool {
+	for _, prefix := range liteLLMContextTierPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			// 只认基础上下文阶梯（above_*_tokens）；*_tokens_batches 是批处理
+			// 变体，不能单独视为基础阶梯。
+			return strings.HasSuffix(key[len(prefix):], "_tokens")
+		}
+	}
+	return false
+}
+
+// hasLiteLLMContextTierPricing 用 Token + RawMessage 扫描一层对象键，
+// 不把整条额外字段反序列化成 map[string]any（嵌套对象 / 数组只按原样跳过）。
+// 绝大多数条目没有任何 *_above_ 字段，先按原始字节快速判无，避免每条都
+// 再走一遍 decoder。
+func hasLiteLLMContextTierPricing(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, []byte("_above_")) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyTok.(string)
+		if ok && isLiteLLMContextTierPricingKey(key) {
+			return true
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // liteLLMStatus 把 deprecation_date 折成 status。
@@ -157,10 +220,25 @@ func scaleCost(perToken *float64) *float64 {
 	if perToken == nil {
 		return nil
 	}
-	v := *perToken * perTokenToPerMillion
+	raw := *perToken
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 {
+		return nil
+	}
+	// 显式 0 表示免费，必须保留为 0；正数折算后舍入到 0 则是精度丢失，
+	// 不能伪装成免费。
+	if raw == 0 {
+		return new(0.0)
+	}
+	scaled := raw * perTokenToPerMillion
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) {
+		return nil
+	}
 	scale := math.Pow10(costDecimals)
-	v = math.Round(v*scale) / scale
-	return &v
+	rounded := math.Round(scaled*scale) / scale
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded == 0 {
+		return nil
+	}
+	return new(rounded)
 }
 
 func intOrZero(v *int) int {

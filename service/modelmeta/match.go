@@ -40,6 +40,22 @@ const (
 	ProviderRuleTypeFallback = "type_fallback"
 )
 
+// isWeakModelRule 表示模型匹配用了非确定性或会改变计费语义的归一化。
+// 这类结果可以保留作参考，但不能静默当作可自动填写的基础价格。
+func isWeakModelRule(rule string) bool {
+	switch rule {
+	case RuleIDPrefix, RuleSuffixStrip, RuleDateStrip, RuleDotDash:
+		return true
+	default:
+		return false
+	}
+}
+
+// isWeakMatch 是上游对齐或模型 id 任一侧为弱匹配。
+func isWeakMatch(providerRule, modelRule string) bool {
+	return providerRule == ProviderRuleTypeFallback || isWeakModelRule(modelRule)
+}
+
 // 归一化只认得这两个后缀。计划里点名的是 :free / :batch；
 // 其余带冒号的形态（如 :thinking）在源里是**另一个模型**，不是同一个模型的
 // 变体，去掉冒号会把它们混成一谈。
@@ -220,8 +236,22 @@ func alignProviders(cat *Catalog, providerType, baseURL string) []providerRef {
 // 其余各步都只查小写表——从 case 那一步开始的形态都是小写的（normalizeForms
 // 保证）。为什么第一步也要兜底，见下面那段注释。
 func (c *Catalog) lookupInProvider(providerID, model string) (int, string, bool) {
+	idx, rule, _, ok := c.lookupInProviderDetailed(providerID, model)
+	return idx, rule, ok
+}
+
+func (c *Catalog) lookupInProviderDetailed(providerID, model string) (int, string, bool, bool) {
 	byProviderExact := c.exact[providerID]
 	byProviderLower := c.lower[providerID]
+	if c.fullIDOnly {
+		// 新官方目录只接受原始完整 ID（org/model 或 org/model:provider），
+		// 不做尾名、后缀、日期、点横线等归一化，避免跨命名空间碰撞。
+		hit, ok := byProviderExact[model]
+		if !ok {
+			return 0, "", false, false
+		}
+		return hit.idx, RuleExact, false, true
+	}
 	for _, f := range normalizeForms(model) {
 		var hit indexHit
 		var ok bool
@@ -249,21 +279,31 @@ func (c *Catalog) lookupInProvider(providerID, model string) (int, string, bool)
 			continue
 		}
 		if hit.aliased {
-			return hit.idx, RuleIDPrefix, true
+			return hit.idx, RuleIDPrefix, hit.weakAlias || isWeakModelRule(rule), true
 		}
-		return hit.idx, rule, true
+		return hit.idx, rule, false, true
 	}
-	return 0, "", false
+	return 0, "", false, false
 }
 
 // findInProviders 依次在候选上游里找，返回第一个命中的结论。
 func (c *Catalog) findInProviders(refs []providerRef, model string) (int, providerRef, string, bool) {
+	idx, ref, rule, _, ok := c.findInProvidersDetailed(refs, model)
+	return idx, ref, rule, ok
+}
+
+// findInProvidersDetailed 额外返回模型侧是否为弱匹配（例如去后缀/去日期）。
+func (c *Catalog) findInProvidersDetailed(refs []providerRef, model string) (int, providerRef, string, bool, bool) {
 	for _, ref := range refs {
-		if idx, rule, ok := c.lookupInProvider(ref.ID, model); ok {
-			return idx, ref, rule, true
+		if idx, rule, weakAlias, ok := c.lookupInProviderDetailed(ref.ID, model); ok {
+			modelWeak := isWeakModelRule(rule)
+			if rule == RuleIDPrefix {
+				modelWeak = weakAlias
+			}
+			return idx, ref, rule, modelWeak, true
 		}
 	}
-	return 0, providerRef{}, "", false
+	return 0, providerRef{}, "", false, false
 }
 
 // crossProviderCandidates 找**同名**的跨上游条目（§3.4.2）。

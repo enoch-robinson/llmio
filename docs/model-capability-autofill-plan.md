@@ -4,6 +4,26 @@
 > 分支：`feat/model-capability-autofill`（基于上游 `atopos31/llmio` master `18dbe47`）
 > 前置阅读：[model-metadata-sources-research.md](model-metadata-sources-research.md)（聚合源横向对比）、[model-metadata-native-endpoints.md](model-metadata-native-endpoints.md)（原生接口逐家核实）
 
+## 2026-12-19：价格来源与填写策略修订
+
+以下是对原拟稿的增量修订。下文第 1 节起保留原设计背景；来源、匹配和填写规则有差异时，以本节和[使用说明](../wiki/Providers-and-Models.md#模型能力与价格自动填写)为准。价格归属于“模型 × 提供商”关联，不以相同模型 ID 推断不同渠道结算价相同。默认不要求用户在多个源中挑选。
+
+| 来源 | 适配结论 |
+|---|---|
+| [Vercel AI Gateway](https://vercel.com/docs/ai-gateway/models-and-providers) | 官方主机按需使用[公开模型列表](https://ai-gateway.vercel.sh/v1/models)。仅处理语言模型，`pricing.input`、`input_cache_read`、`output` 为美元/Token，统一乘 10⁶。分档、区域及按供应商浮动的价格不能解释为统一结算价。目录仅运行时获取，不在仓库分发。 |
+| [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers/hub-api) | [公开模型列表](https://router.huggingface.co/v1/models) 按 `providers[]` 分列报价，单位已是美元/百万 Token。显式指定 `组织/模型:推理商` 时取对应报价；未指定且各家价格不同时不选第一家或最低价。只在对应主机下使用，不能当作与上游独立的第二份证明。 |
+| [models.dev](https://models.dev/) / [LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) | 保留通用覆盖。前者按百万 Token，后者按单 Token；不跨来源拼接三档价格。 |
+| [OpenRouter](https://openrouter.ai/docs/api-reference/list-available-models) | 接口可提供公开报价，但可访问不等于允许复制目录。沿用 §1.1 的项目决定，经通用源识别，不新增直连。区分 `:free`、`:batch` 与基础型号。 |
+| [DeepSeek](https://api-docs.deepseek.com/api/list-models) / [硅基流动](https://api-docs.siliconflow.cn/docs/api/models-get) | 标准模型列表需要鉴权且没有三档报价。参考[深度求索价格页](https://api-docs.deepseek.com/quick_start/pricing)与[硅基流动价格页](https://www.siliconflow.cn/pricing)，不从网页猜测分时或阶梯价格。 |
+| [阿里云百炼原生模型列表](https://www.alibabacloud.com/help/en/model-studio/list-models) / [Together AI](https://docs.together.ai/reference/models) | 原生模型列表有价格信息，需鉴权。留待可安全复用本渠道现有模型列表响应、验证价格单位与计费条件后再接；不为报价自动传递提供商密钥。 |
+| [火山方舟](https://www.volcengine.com/docs/82379/1099320) / [百炼报价页](https://help.aliyun.com/zh/model-studio/model-pricing) | 官方文档含地域、推理模式、批量、分时或用量阶梯等条件。未核实到满足当前范围的免密结构化目录，不把网页中的最低档转成统一价格。 |
+
+**现场抽样**：2026-12-19 无凭据请求公开目录，Vercel 返回 553 条记录，其中 328 条为语言模型、274 条含缓存读取价；Hugging Face 返回 105 个模型、457 条在线推理商记录，402 条含缓存读取价。二者存在重叠，不相加计算覆盖率，也不等同于可自动填写的数量。
+
+**默认路径**：新安装使用 `vercel → huggingface → models.dev → litellm`，前两项只在各自官方主机上查询。已有显式来源保持不变，可在系统配置中一次切换到推荐来源。重新识别不再等于强制覆盖。协议兜底或非等价型号推测只展示参考价，用户主动采用后才写入。跨币种不得通过补一档价格重标整组金额。
+
+**验收重点**：普通渠道不触发附加目录下载；异步查询、重试、换目标与关闭重开不串价；候选先展示一项且可展开；价格缺失与明确的零报价在建议中可区分。现有存储把未配置和零都记为 0，本次不推断旧记录是否确认为免费，不修改历史账单。
+
 ## 1. 目标与范围
 
 在「模型 × 上游」关联的创建/编辑弹窗里，自动填写**三项能力**与**三档价格**，并提供一个总开关控制默认填写行为。

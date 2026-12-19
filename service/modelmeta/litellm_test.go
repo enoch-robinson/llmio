@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -299,6 +300,190 @@ func TestLiteLLMNoProviderSkipped(t *testing.T) {
 	}
 }
 
+func parseLiteLLMPayload(t *testing.T, payload string) *Catalog {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("解内联载荷: %v", err)
+	}
+	return parseLiteLLM(raw, testFetchedAt)
+}
+
+// TestLiteLLMContextTierPricingReferenceOnly：有输入 / 输出 / 缓存读上下文
+// 阶梯键时保留基础价但标 PriceReferenceOnly；只有 batch、flex、priority 或
+// 缓存写费用、cache_hit 字段的条目不能算阶梯。
+func TestLiteLLMContextTierPricingReferenceOnly(t *testing.T) {
+	cat := liteLLMCatalog(t)
+	sonnet := entryOf(t, cat, "anthropic", "claude-sonnet-4-5")
+	if !sonnet.PriceReferenceOnly {
+		t.Error("claude-sonnet-4-5 带 *_above_200k_tokens，PriceReferenceOnly 期望 true")
+	}
+	if got := floatValue(t, sonnet.InputPrice); got != 3 {
+		t.Errorf("claude-sonnet-4-5 InputPrice = %v，期望保留基础价 3", got)
+	}
+	if got := floatValue(t, sonnet.CacheReadPrice); got != 0.3 {
+		t.Errorf("claude-sonnet-4-5 CacheReadPrice = %v，期望保留基础价 0.3", got)
+	}
+	if got := floatValue(t, sonnet.OutputPrice); got != 15 {
+		t.Errorf("claude-sonnet-4-5 OutputPrice = %v，期望保留基础价 15", got)
+	}
+
+	// 反例：opus 只有 batch 变体与缓存写费用（cache_creation_*），不是上下文阶梯。
+	if entryOf(t, cat, "anthropic", "claude-opus-4-5-20251101").PriceReferenceOnly {
+		t.Error("claude-opus 仅 batch / 缓存写费用，PriceReferenceOnly 期望 false")
+	}
+	// gemini 只有 batch / flex / priority / 音频 / 缓存 batch 字段，没有上下文阶梯。
+	if entryOf(t, cat, "gemini", "gemini/gemini-2.5-flash").PriceReferenceOnly {
+		t.Error("gemini-2.5-flash 没有上下文阶梯键，PriceReferenceOnly 期望 false")
+	}
+	// deepseek-chat 带 cache_hit 字段但不是阶梯。
+	if entryOf(t, cat, "deepseek", "deepseek/deepseek-chat").PriceReferenceOnly {
+		t.Error("deepseek/deepseek-chat PriceReferenceOnly 期望 false")
+	}
+
+	cases := []struct {
+		name  string
+		extra string
+		want  bool
+	}{
+		{
+			name:  "输入上下文阶梯",
+			extra: `"input_cost_per_token_above_200k_tokens": 2e-6`,
+			want:  true,
+		},
+		{
+			name:  "输出上下文阶梯",
+			extra: `"output_cost_per_token_above_200k_tokens": 2e-6`,
+			want:  true,
+		},
+		{
+			name:  "缓存读上下文阶梯",
+			extra: `"cache_read_input_token_cost_above_200k_tokens": 2e-7`,
+			want:  true,
+		},
+		{
+			name:  "仅 batch 定价不算",
+			extra: `"input_cost_per_token_batches": 1e-6, "output_cost_per_token_batches": 1e-6, "cache_read_input_token_cost_batches": 1e-7`,
+			want:  false,
+		},
+		{
+			name:  "仅缓存写上下文阶梯不算",
+			extra: `"cache_creation_input_token_cost_above_200k_tokens": 7.5e-6, "cache_creation_input_token_cost_batches": 1.8e-6`,
+			want:  false,
+		},
+		{
+			name:  "仅 cache_hit 不算",
+			extra: `"input_cost_per_token_cache_hit": 2e-7`,
+			want:  false,
+		},
+		{
+			name:  "仅有上下文阶梯的 batch 变体不算基础阶梯",
+			extra: `"input_cost_per_token_above_200k_tokens_batches": 2e-6, "output_cost_per_token_above_200k_tokens_batches": 3e-6, "cache_read_input_token_cost_above_200k_tokens_batches": 2e-7`,
+			want:  false,
+		},
+		{
+			name:  "值里出现 _above_ 但键不是阶梯不算",
+			extra: `"source": "https://example.com/pricing_above_200k_tokens"`,
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"acme/m1":{"mode":"chat","litellm_provider":"acme","input_cost_per_token":1e-6,` + tc.extra + `}}`
+			e := entryOf(t, parseLiteLLMPayload(t, payload), "acme", "acme/m1")
+			if e.PriceReferenceOnly != tc.want {
+				t.Errorf("PriceReferenceOnly = %v，期望 %v", e.PriceReferenceOnly, tc.want)
+			}
+		})
+	}
+}
+
+// TestLiteLLMCacheReadFallback：cache_read_input_token_cost 缺失时回退到
+// input_cost_per_token_cache_hit；显式 0 不能被后备覆盖；两者都缺才是 nil。
+func TestLiteLLMCacheReadFallback(t *testing.T) {
+	payload := `{
+		"acme/fallback": {
+			"mode": "chat", "litellm_provider": "acme",
+			"input_cost_per_token": 1e-6,
+			"input_cost_per_token_cache_hit": 2e-7
+		},
+		"acme/explicit-zero": {
+			"mode": "chat", "litellm_provider": "acme",
+			"input_cost_per_token": 1e-6,
+			"cache_read_input_token_cost": 0,
+			"input_cost_per_token_cache_hit": 2e-7
+		},
+		"acme/no-cache": {
+			"mode": "chat", "litellm_provider": "acme",
+			"input_cost_per_token": 1e-6
+		}
+	}`
+	cat := parseLiteLLMPayload(t, payload)
+
+	fallback := entryOf(t, cat, "acme", "acme/fallback")
+	if got := floatValue(t, fallback.CacheReadPrice); got != 0.2 {
+		t.Errorf("fallback CacheReadPrice = %v，期望 0.2（2e-7 * 1e6）", got)
+	}
+	if fallback.PriceReferenceOnly {
+		t.Error("fallback 不是阶梯定价，PriceReferenceOnly 期望 false")
+	}
+
+	zero := entryOf(t, cat, "acme", "acme/explicit-zero")
+	if zero.CacheReadPrice == nil {
+		t.Fatal("explicit-zero CacheReadPrice 期望非 nil 的 0")
+	}
+	if *zero.CacheReadPrice != 0 {
+		t.Errorf("explicit-zero CacheReadPrice = %v，显式 0 不能被 cache_hit 覆盖", *zero.CacheReadPrice)
+	}
+
+	missing := entryOf(t, cat, "acme", "acme/no-cache")
+	if missing.CacheReadPrice != nil {
+		t.Errorf("no-cache CacheReadPrice = %v，期望 nil", *missing.CacheReadPrice)
+	}
+}
+
+// TestLiteLLMFreeAndMissingSinglePrice：显式 0 是免费（非 nil），缺档仍是 nil。
+func TestLiteLLMFreeAndMissingSinglePrice(t *testing.T) {
+	payload := `{
+		"acme/free": {
+			"mode": "chat", "litellm_provider": "acme",
+			"input_cost_per_token": 0,
+			"output_cost_per_token": 0,
+			"cache_read_input_token_cost": 0
+		},
+		"acme/partial": {
+			"mode": "chat", "litellm_provider": "acme",
+			"input_cost_per_token": 1e-6
+		}
+	}`
+	cat := parseLiteLLMPayload(t, payload)
+
+	free := entryOf(t, cat, "acme", "acme/free")
+	for name, ptr := range map[string]*float64{
+		"InputPrice": free.InputPrice, "OutputPrice": free.OutputPrice, "CacheReadPrice": free.CacheReadPrice,
+	} {
+		if ptr == nil {
+			t.Errorf("free %s 期望非 nil 的 0", name)
+		} else if *ptr != 0 {
+			t.Errorf("free %s = %v，期望 0", name, *ptr)
+		}
+	}
+	if free.PriceReferenceOnly {
+		t.Error("free PriceReferenceOnly 期望 false")
+	}
+
+	partial := entryOf(t, cat, "acme", "acme/partial")
+	if got := floatValue(t, partial.InputPrice); got != 1 {
+		t.Errorf("partial InputPrice = %v，期望 1", got)
+	}
+	if partial.OutputPrice != nil || partial.CacheReadPrice != nil {
+		t.Error("partial 缺失的输出 / 缓存读单价必须保持 nil")
+	}
+	if partial.PriceReferenceOnly {
+		t.Error("partial PriceReferenceOnly 期望 false")
+	}
+}
+
 func TestScaleCostNil(t *testing.T) {
 	if got := scaleCost(nil); got != nil {
 		t.Errorf("scaleCost(nil) = %v，期望 nil", *got)
@@ -308,6 +493,40 @@ func TestScaleCostNil(t *testing.T) {
 		t.Fatal("0 要保住 0，不能折成 nil")
 	} else if *got != 0 {
 		t.Errorf("scaleCost(0) = %v，期望 0", *got)
+	}
+}
+
+func TestScaleCostBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		in   float64
+		want *float64
+	}{
+		{name: "正常六位", in: 3.2e-6, want: new(3.2)},
+		{name: "显式零", in: 0, want: new(0.0)},
+		{name: "负数", in: -1e-6, want: nil},
+		{name: "NaN", in: math.NaN(), want: nil},
+		{name: "正无穷", in: math.Inf(1), want: nil},
+		{name: "负无穷", in: math.Inf(-1), want: nil},
+		{name: "乘法溢出", in: 1e308, want: nil},
+		{name: "正数舍入到零", in: 1e-15, want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scaleCost(&tc.in)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("scaleCost(%v) = %v，期望 nil", tc.in, *got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("scaleCost(%v) = nil，期望 %v", tc.in, *tc.want)
+			}
+			if *got != *tc.want {
+				t.Errorf("scaleCost(%v) = %v，期望 %v", tc.in, *got, *tc.want)
+			}
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package modelmeta
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -58,6 +59,28 @@ type modelsDevCost struct {
 	Input     *float64 `json:"input"`
 	Output    *float64 `json:"output"`
 	CacheRead *float64 `json:"cache_read"`
+	// 阶梯定价不在固定三档结构里：用 RawMessage 只判"有没有"，不展开内容。
+	// 有阶梯时基础价仍保留供确认，但必须标记 PriceReferenceOnly，不能把基础价
+	// 当成固定自动价写进表单。
+	Tiers           json.RawMessage `json:"tiers"`
+	ContextOver200k json.RawMessage `json:"context_over_200k"`
+}
+
+func rawJSONPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	return !bytes.Equal(trimmed, []byte("null")) &&
+		!bytes.Equal(trimmed, []byte("[]")) &&
+		!bytes.Equal(trimmed, []byte("{}"))
+}
+
+func (c *modelsDevCost) hasTieredPricing() bool {
+	if c == nil {
+		return false
+	}
+	return rawJSONPresent(c.Tiers) || rawJSONPresent(c.ContextOver200k)
 }
 
 type modelsDevModel struct {
@@ -145,6 +168,7 @@ func parseModelsDev(raw map[string]modelsDevProvider, fetchedAt time.Time) *Cata
 				e.InputPrice = m.Cost.Input
 				e.OutputPrice = m.Cost.Output
 				e.CacheReadPrice = m.Cost.CacheRead
+				e.PriceReferenceOnly = m.Cost.hasTieredPricing()
 			}
 			entries = append(entries, e)
 		}

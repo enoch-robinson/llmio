@@ -13,18 +13,48 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
 )
 
-// 两个来源的名字。取值定义在 consts（那里是"谁都要用的词汇"），
+// 来源的名字。取值定义在 consts（那里是"谁都要用的词汇"），
 // 这里只是本包内的短别名。
 const (
-	SourceModelsDev = consts.ModelMetaSourceModelsDev
-	SourceLiteLLM   = consts.ModelMetaSourceLiteLLM
+	SourceVercel      = consts.ModelMetaSourceVercel
+	SourceHuggingFace = consts.ModelMetaSourceHuggingFace
+	SourceModelsDev   = consts.ModelMetaSourceModelsDev
+	SourceLiteLLM     = consts.ModelMetaSourceLiteLLM
 )
+
+// 两个只在官方主机精确匹配时才查询的来源主机。
+const (
+	vercelOfficialHost      = "ai-gateway.vercel.sh"
+	huggingFaceOfficialHost = "router.huggingface.co"
+)
+
+var sourceOfficialHosts = map[string]string{
+	SourceVercel:      vercelOfficialHost,
+	SourceHuggingFace: huggingFaceOfficialHost,
+}
+
+func isOfficialHostSource(name string) bool {
+	_, ok := sourceOfficialHosts[name]
+	return ok
+}
+
+// sourceEligibleForHost 是"新官方目录只在其官方主机上查询"的闸门。
+// 普通渠道不会触发这些目录的抓取；用户自填的其他主机也绝不会被拿去
+// 请求外部数据，因为这两个来源始终请求各自的固定地址。
+func sourceEligibleForHost(name, host string) bool {
+	official, ok := sourceOfficialHosts[name]
+	if !ok {
+		return true
+	}
+	return host != "" && host == official
+}
 
 // DefaultSources 是按序尝试的来源。策略里 Sources 留空时用它。
 var DefaultSources = consts.ModelMetaDefaultSources
@@ -70,6 +100,10 @@ type Entry struct {
 	// llmio 的关联表还没有这两列，见 §7。
 	ContextLimit int
 	OutputLimit  int
+
+	// PriceReferenceOnly 表示这个条目的价格只能作参考，不应被静默当作
+	// 可直接填写的确定性价格（例如复杂分档计费，或多渠道报价不一致）。
+	PriceReferenceOnly bool
 }
 
 // indexHit 是索引里的一格。
@@ -79,6 +113,10 @@ type Entry struct {
 type indexHit struct {
 	idx     int
 	aliased bool
+	// weakAlias 表示这是去尾名的别名（可能跨命名空间歧义或丢掉计费后缀）。
+	// 去掉 LiteLLM 冗余的 `<provider>/` 前缀、仍保留完整 vendor/model 的
+	// 别名不算弱匹配。
+	weakAlias bool
 }
 
 // Catalog 是一次抓取结果建成的内存索引。查询只读它，不再碰网络。
@@ -107,6 +145,10 @@ type Catalog struct {
 	// providerStyle 是上游 id -> llmio 协议风格，只用于跨上游候选的排序。
 	// 折不出来就没有这个键（不是空串键）。
 	providerStyle map[string]string
+
+	// fullIDOnly 表示这个目录只接受原始完整模型 id，不做尾名别名、
+	// 后缀/日期/点横线等归一化。新官方目录用它避免跨命名空间尾名碰撞。
+	fullIDOnly bool
 }
 
 // ProviderInfo 是源在模型条目之外提供的上游信息。
@@ -147,6 +189,7 @@ func buildCatalog(source string, fetchedAt time.Time, entries []Entry, infos map
 		providerByURL:  make(map[string]string, 64),
 		providerByHost: make(map[string]string, 64),
 		providerStyle:  make(map[string]string, 64),
+		fullIDOnly:     source == SourceVercel || source == SourceHuggingFace,
 	}
 	for i, e := range entries {
 		hit := indexHit{idx: i}
@@ -161,25 +204,113 @@ func buildCatalog(source string, fetchedAt time.Time, entries []Entry, infos map
 		canon := canonicalID(e.Model)
 		c.byModel[canon] = append(c.byModel[canon], i)
 
-		// 路径尾名别名。LiteLLM 的键带 `<上游>/` 命名空间（zai 的 16 条全是
-		// `zai/glm-5` 这种形态），而用户在 llmio 里填的是上游自己的名字
-		// （`glm-5`）。不做这层别名，LiteLLM 对这批上游一条也匹配不上。
-		if tail := pathTail(e.Model); tail != e.Model {
-			alias := indexHit{idx: i, aliased: true}
-			putIfAbsent(c.exact[e.Provider], tail, alias)
-			putIfAbsent(c.lower[e.Provider], lowerID(tail), alias)
-			tailCanon := canonicalID(tail)
-			if tailCanon != canon {
-				c.byModel[tailCanon] = append(c.byModel[tailCanon], i)
-			}
-		}
-
 		if e.ProviderName != "" {
 			if _, ok := c.providerNames[e.Provider]; !ok {
 				c.providerNames[e.Provider] = e.ProviderName
 			}
 		}
 	}
+
+	if !c.fullIDOnly {
+		// 别名在完整 id 之后统一建，并且显式处理冲突：同一上游里如果有
+		// 两个不同完整 id 的尾名相同（例如 `alpha/shared` 与 `beta/shared`），
+		// 尾名别名是**歧义**的，不能按排序结果静默选一个。完整 id 仍可查。
+		type aliasSlot struct {
+			idx      int
+			weak     bool
+			conflict bool
+		}
+		type providerAliases struct {
+			exact map[string]*aliasSlot
+			lower map[string]*aliasSlot
+		}
+		aliases := make(map[string]*providerAliases, len(c.exact))
+		addAlias := func(provider, alias string, idx int, weak bool) {
+			if provider == "" || alias == "" {
+				return
+			}
+			pa := aliases[provider]
+			if pa == nil {
+				pa = &providerAliases{
+					exact: make(map[string]*aliasSlot),
+					lower: make(map[string]*aliasSlot),
+				}
+				aliases[provider] = pa
+			}
+			add := func(m map[string]*aliasSlot, key string) {
+				if slot, ok := m[key]; ok {
+					// 同一条模型的大小写重复键（如 acme/BAAI/m1 与
+					// acme/baai/m1）是确定性重复，保留先写排序者即可；
+					// 只有完整 id 不同的尾名碰撞才算歧义。
+					if slot.idx != idx && lowerID(entries[slot.idx].Model) != lowerID(entries[idx].Model) {
+						slot.conflict = true
+					}
+					return
+				}
+				m[key] = &aliasSlot{idx: idx, weak: weak}
+			}
+			add(pa.exact, alias)
+			add(pa.lower, lowerID(alias))
+		}
+
+		for i, e := range entries {
+			seen := make(map[string]bool, 2)
+			fullCanon := canonicalID(e.Model)
+			register := func(alias string, weak bool) {
+				if alias == "" || alias == e.Model || seen[alias] {
+					return
+				}
+				seen[alias] = true
+				addAlias(e.Provider, alias, i, weak)
+				if aliasCanon := canonicalID(alias); aliasCanon != fullCanon {
+					c.byModel[aliasCanon] = append(c.byModel[aliasCanon], i)
+				}
+			}
+			// 路径尾名别名。LiteLLM 的键带 `<上游>/` 命名空间
+			// （`zai/glm-5`），而用户在 llmio 里填的是上游自己的名字。
+			if tail := pathTail(e.Model); tail != e.Model {
+				register(tail, true)
+			}
+			// LiteLLM 的 OpenRouter 键是 `openrouter/<vendor>/<model>`，
+			// 而 OpenRouter 渠道实际填写的是 `<vendor>/<model>`。去掉一层
+			// 与上游 id 相同的前缀，保留完整的 vendor/model；这种仍保持
+			// vendor/model 形状的别名属于完整 ID 匹配，不是弱尾名。
+			if prefix := e.Provider + "/"; strings.HasPrefix(e.Model, prefix) {
+				remainder := strings.TrimPrefix(e.Model, prefix)
+				register(remainder, !strings.Contains(remainder, "/"))
+			}
+		}
+
+		for provider, pa := range aliases {
+			for alias, slot := range pa.exact {
+				if slot.conflict {
+					continue
+				}
+				lowerAlias := lowerID(alias)
+				if ls := pa.lower[lowerAlias]; ls == nil || ls.conflict || ls.idx != slot.idx {
+					continue
+				}
+				// 已有完整键（含大小写变体）时，完整条目永远优先。
+				if _, ok := c.exact[provider][alias]; ok {
+					continue
+				}
+				if _, ok := c.lower[provider][lowerAlias]; ok {
+					continue
+				}
+				c.exact[provider][alias] = indexHit{idx: slot.idx, aliased: true, weakAlias: slot.weak}
+			}
+			for lowerAlias, slot := range pa.lower {
+				if slot.conflict {
+					continue
+				}
+				if _, ok := c.lower[provider][lowerAlias]; ok {
+					continue
+				}
+				c.lower[provider][lowerAlias] = indexHit{idx: slot.idx, aliased: true, weakAlias: slot.weak}
+			}
+		}
+	}
+
 	for id, info := range infos {
 		if info.API != "" {
 			// 两张表都用 preferProvider 选赢家。info 是从 map 里迭代出来的，
@@ -250,11 +381,16 @@ type Manager struct {
 	lastErr  map[string]error
 }
 
-// NewManager 建一个管理器。不传 source 时用默认的两个。
+// NewManager 建一个管理器。不传 source 时用默认的四个。
 func NewManager(sources ...Source) *Manager {
 	if len(sources) == 0 {
 		client := defaultHTTPClient()
-		sources = []Source{newModelsDevSource(client), newLiteLLMSource(client)}
+		sources = []Source{
+			newVercelSource(client),
+			newHuggingFaceSource(client),
+			newModelsDevSource(client),
+			newLiteLLMSource(client),
+		}
 	}
 	m := &Manager{
 		sources:  make(map[string]Source, len(sources)),
@@ -361,6 +497,14 @@ func (m *Manager) kick(name string) {
 			slog.Warn("modelmeta: 后台抓取失败", "source", name, "error", err)
 		}
 	}()
+}
+
+// sourceError 返回某个来源最近一次抓取错误；成功后会被清空。
+// 用来区分"首次抓取还在准备"与"确实抓失败了"。
+func (m *Manager) sourceError(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastErr[name]
 }
 
 // Invalidate 丢掉某个来源的缓存，下一次查询会重新抓。

@@ -407,6 +407,8 @@ export interface ModelMetadataCandidate {
 
 export interface ModelMetadataSuggestion {
   matched: boolean;
+  /** 仅作为渠道参考报价，须用户明确采用，不自动写入价格。 */
+  price_reference_only?: boolean;
   /** matched=false 时才有：no_provider_match / no_model_match / catalog_unavailable / deprecated_model */
   reason?: string;
   /** 本次是按数据源里的哪个上游查的 */
@@ -716,7 +718,13 @@ export interface ModelAutofillPolicy {
   overwrite: boolean;
   /** 是否给已废弃（deprecated）的模型建议。默认 false */
   allow_deprecated: boolean;
-  /** 按序尝试的数据源；留空用 ["models.dev", "litellm"] */
+  /**
+   * 按序尝试的数据源；留空用推荐值
+   * ["vercel", "huggingface", "models.dev", "litellm"]。
+   * 项目规定不直连 OpenRouter，仍经由现有聚合目录获取；vercel 与 huggingface
+   * 仅在各自官方主机按需直查专属公开源，其余渠道不会因此增加请求。
+   * 旧库已保存的显式顺序保持原样，不会被重排。
+   */
   sources: string[];
 }
 
@@ -724,7 +732,7 @@ export const defaultModelAutofillPolicy: ModelAutofillPolicy = {
   enabled: true,
   overwrite: false,
   allow_deprecated: false,
-  sources: ["models.dev", "litellm"],
+  sources: ["vercel", "huggingface", "models.dev", "litellm"],
 };
 
 export interface ConfigResponse {

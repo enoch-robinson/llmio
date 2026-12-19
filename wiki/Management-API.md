@@ -182,6 +182,8 @@ curl -X POST http://localhost:7070/api/models \
 | `/api/model-providers/:id/status` | PATCH | 启用或停用。 |
 | `/api/model-providers/:id` | DELETE | 删除。 |
 
+`GET /api/model-providers/metadata` 是只读建议。`matched` 表示匹配到模型，并不意味着可直接采用报价。`price_reference_only: true` 表示价格只供参考，客户端不应自动写入；该字段为假时可省略。`source` 表示实际使用的目录，`provider_match_rule` 和 `match_rule` 分别说明提供商和模型的匹配依据。`input_price`、`cache_read_price`、`output_price` 为每百万 Token 价格，`null` 表示缺失，不能用 0 替代。`candidates` 需要用户明确采用。
+
 创建示例：
 
 ```bash

@@ -5,7 +5,10 @@ import {
   AUTOFILL_FIELDS,
   classifyFailure,
   computeAutofill,
+  hasPriceOnlyMarker,
+  isPriceReferenceOnly,
   isUsable,
+  referencePriceReason,
   suggestionFromCandidate,
   type AutofillField,
   type AutofillResult,
@@ -130,7 +133,7 @@ describe("自动填写 · 不打断输入", () => {
     // 输入框里有半截数字时最忌讳被后台的预填覆盖：那个数字是用户敲的。
     const current = { ...emptySnapshot(), input_price: 1.5 }
     const result = computeAutofill({
-      suggestion: suggestion({ input_price: 3, output_price: 15 }),
+      suggestion: suggestion({ input_price: 3, output_price: 15, currency: "CNY" }),
       current,
       edited: new Set<AutofillField>(["input_price"]),
       policy: KEEP_ONLY,
@@ -188,7 +191,7 @@ describe("自动填写 · 已有值只补空", () => {
   it("已有非 0 价格不动", () => {
     const current = { ...emptySnapshot(), input_price: 2.5 }
     const result = computeAutofill({
-      suggestion: suggestion({ input_price: 3, output_price: 15 }),
+      suggestion: suggestion({ input_price: 3, output_price: 15, currency: "CNY" }),
       current,
       edited: NO_EDIT,
       policy: KEEP_ONLY,
@@ -225,7 +228,7 @@ describe("自动填写 · 已有值只补空", () => {
   it("只有打开 Overwrite 才会改已有值", () => {
     const current = { ...emptySnapshot(), tool_call: true, input_price: 2.5 }
     const result = computeAutofill({
-      suggestion: suggestion({ tool_call: false, input_price: 3, currency: "USD" }),
+      suggestion: suggestion({ tool_call: false, input_price: 3, currency: "CNY" }),
       current,
       edited: NO_EDIT,
       policy: OVERWRITE,
@@ -237,7 +240,7 @@ describe("自动填写 · 已有值只补空", () => {
       { field: "input_price", value: 3 },
     ])
     expect(result.skipped).toEqual([])
-    expect(result.currency).toBe("USD")
+    expect(result.currency).toBe("CNY")
   })
 })
 
@@ -279,8 +282,9 @@ describe("自动填写 · 换了目标就不是「已有值」", () => {
     })
 
     expect(result.fill).toEqual([])
+    // tool_call 源值 true 与表单一致：是"一致"，不该说成"已有值未覆盖"
+    expect(result.consistent).toEqual(["tool_call"])
     expect(result.skipped.map((item) => item.field)).toEqual([
-      "tool_call",
       "image",
       "input_price",
       "cache_read_price",
@@ -403,7 +407,7 @@ describe("自动填写 · 币种只在真的写了价格时跟着改", () => {
   it("价格被跳过时也不写币种（没写价格就没有币种的事）", () => {
     const current = { ...emptySnapshot(), input_price: 2.5 }
     const result = computeAutofill({
-      suggestion: suggestion({ input_price: 3, currency: "USD" }),
+      suggestion: suggestion({ input_price: 3, currency: "CNY" }),
       current,
       edited: NO_EDIT,
       policy: KEEP_ONLY,
@@ -414,7 +418,7 @@ describe("自动填写 · 币种只在真的写了价格时跟着改", () => {
     expect(result.currency).toBeNull()
   })
 
-  it("源没给币种时不写，价格照样填", () => {
+  it("源没给币种时不写任何价格", () => {
     const result = computeAutofill({
       suggestion: suggestion({ input_price: 3 }),
       current: emptySnapshot(),
@@ -423,7 +427,8 @@ describe("自动填写 · 币种只在真的写了价格时跟着改", () => {
       trigger: "auto",
     })
 
-    expect(filledFields(result)).toEqual(["input_price"])
+    expect(filledFields(result)).toEqual([])
+    expect(result.skipped).toEqual([{ field: "input_price", reason: "invalid" }])
     expect(result.currency).toBeNull()
   })
 })
@@ -432,7 +437,7 @@ describe("自动填写 · fill 只装真正要改的", () => {
   it("值没变的不进 fill，也就不会出现在「已填写 N 项」里", () => {
     const current = { ...emptySnapshot(), tool_call: true, output_price: 15 }
     const result = computeAutofill({
-      suggestion: suggestion({ tool_call: true, output_price: 15, image: true }),
+      suggestion: suggestion({ tool_call: true, output_price: 15, image: true, currency: "CNY" }),
       current,
       edited: NO_EDIT,
       policy: OVERWRITE,
@@ -440,20 +445,347 @@ describe("自动填写 · fill 只装真正要改的", () => {
     })
 
     expect(result.fill).toEqual([{ field: "image", value: true }])
+    expect(result.consistent).toEqual(["tool_call", "output_price"])
   })
 
   it("六个字段在 fill / missing / skipped 里恰好各出现一次，一个不漏也不重", () => {
     const result = computeAutofill({
-      suggestion: suggestion({ tool_call: true, input_price: 3 }),
+      suggestion: suggestion({ tool_call: true, input_price: 3, currency: "CNY" }),
       current: { ...emptySnapshot(), image: true },
       edited: new Set<AutofillField>(["output_price"]),
       policy: KEEP_ONLY,
       trigger: "auto",
     })
 
-    const seen = [...filledFields(result), ...result.missing, ...result.skipped.map((item) => item.field)]
+    const seen = [
+      ...filledFields(result),
+      ...result.missing,
+      ...result.skipped.map((item) => item.field),
+      ...result.consistent,
+      ...result.reference,
+    ]
     expect([...seen].sort()).toEqual([...AUTOFILL_FIELDS].sort())
   })
+})
+
+
+describe("自动填写 · 跨币种安全保护", () => {
+  it("空白初始 CNY 且没有任何已填价格：允许自动整组填 USD 并切换币种", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        input_price: 3,
+        cache_read_price: 0.3,
+        output_price: 15,
+        currency: "USD",
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(filledFields(result)).toEqual(["input_price", "cache_read_price", "output_price"])
+    expect(result.currency).toBe("USD")
+    expect(result.currencyConflict).toBe(false)
+  })
+
+  it("跨币种且已有任一非 0 价：自动与手动都不写任何价格/币种，并提示冲突", () => {
+    const current = { ...emptySnapshot(), input_price: 9, currency: "CNY" }
+    for (const trigger of ["auto", "manual"] as const) {
+      const result = computeAutofill({
+        suggestion: suggestion({
+          tool_call: true,
+          input_price: 1,
+          cache_read_price: 0.2,
+          output_price: 3.2,
+          currency: "USD",
+        }),
+        current,
+        edited: NO_EDIT,
+        policy: OVERWRITE,
+        trigger,
+      })
+
+      expect(filledFields(result)).toEqual(["tool_call"])
+      expect(result.skipped).toEqual([
+        { field: "input_price", reason: "currency_conflict" },
+        { field: "cache_read_price", reason: "currency_conflict" },
+        { field: "output_price", reason: "currency_conflict" },
+      ])
+      expect(result.currencyConflict).toBe(true)
+      expect(result.currency).toBeNull()
+    }
+  })
+
+  it("跨币种即使换目标也不能绕过冲突保护", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({ input_price: 1, output_price: 3, currency: "USD" }),
+      current: { ...emptySnapshot(), input_price: 9, currency: "CNY" },
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+      targetChanged: true,
+    })
+
+    expect(result.fill).toEqual([])
+    expect(result.currencyConflict).toBe(true)
+    expect(result.currency).toBeNull()
+  })
+
+  it("跨币种且价格被编辑：即使当前价格全为 0，也自动与手动都不写", () => {
+    for (const trigger of ["auto", "manual"] as const) {
+      const result = computeAutofill({
+        suggestion: suggestion({ input_price: 3, currency: "USD" }),
+        current: emptySnapshot(),
+        edited: new Set<AutofillField>(["input_price"]),
+        policy: KEEP_ONLY,
+        trigger,
+      })
+
+      expect(result.fill).toEqual([])
+      expect(result.currencyConflict).toBe(true)
+      expect(result.currency).toBeNull()
+    }
+  })
+
+  it("跨币种且币种被编辑（currencyEdited）：自动与手动都不写价格/币种", () => {
+    for (const trigger of ["auto", "manual"] as const) {
+      const result = computeAutofill({
+        suggestion: suggestion({ input_price: 3, output_price: 15, currency: "USD" }),
+        current: emptySnapshot(),
+        edited: NO_EDIT,
+        policy: OVERWRITE,
+        trigger,
+        currencyEdited: true,
+      })
+
+      expect(result.fill).toEqual([])
+      expect(result.skipped.map((item) => item.reason)).toEqual([
+        "currency_conflict",
+        "currency_conflict",
+      ])
+      expect(result.currencyConflict).toBe(true)
+      expect(result.currency).toBeNull()
+    }
+  })
+
+  it("同币种时 currencyEdited 不触发跨币种冲突", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({ input_price: 3, currency: "CNY" }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+      currencyEdited: true,
+    })
+
+    expect(filledFields(result)).toEqual(["input_price"])
+    expect(result.currencyConflict).toBe(false)
+    expect(result.currency).toBe("CNY")
+  })
+})
+
+describe("自动填写 · 价格有效性", () => {
+  it.each([
+    ["负数", -1],
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+  ])("%s 不写入，也不进 fill 或币种", (_label, bad) => {
+    const result = computeAutofill({
+      suggestion: suggestion({ input_price: bad, output_price: 5, currency: "USD" }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.fill).toEqual([{ field: "output_price", value: 5 }])
+    expect(result.skipped).toEqual([{ field: "input_price", reason: "invalid" }])
+    expect(result.currency).toBe("USD")
+  })
+
+  it("币种不受支持（CNY/USD 之外）时所有价格都不写", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({ input_price: 3, output_price: 15, currency: "EUR" }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.fill).toEqual([])
+    expect(result.skipped.map((item) => item.reason)).toEqual(["invalid", "invalid"])
+    expect(result.currency).toBeNull()
+  })
+
+  it("0 是合法价格，照常写入并与未知区分", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({ input_price: 0, output_price: 5, currency: "USD" }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.fill).toEqual([{ field: "output_price", value: 5 }])
+    expect(result.consistent).toEqual(["input_price"])
+    expect(result.currency).toBe("USD")
+  })
+})
+
+describe("自动填写 · 低可信匹配的价格仅供参考", () => {
+  const referenceSuggestions: [string, Partial<ModelMetadataSuggestion>][] = [
+    ["price_reference_only 标记", { price_reference_only: true }],
+    ["provider_match_rule=type_fallback", { provider_match_rule: "type_fallback" }],
+    ["match_rule=suffix_strip", { match_rule: "suffix_strip" }],
+    ["match_rule=date_strip", { match_rule: "date_strip" }],
+    ["match_rule=dot_dash", { match_rule: "dot_dash" }],
+  ]
+
+  it.each(referenceSuggestions)("%s：自动保留能力填写，价格仅列为参考不写入", (_label, over) => {
+    const suggestionItem = suggestion({
+      tool_call: true,
+      input_price: 3,
+      cache_read_price: 0.3,
+      output_price: 15,
+      currency: "USD",
+      ...over,
+    })
+    expect(isPriceReferenceOnly(suggestionItem)).toBe(true)
+
+    const result = computeAutofill({
+      suggestion: suggestionItem,
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.fill).toEqual([{ field: "tool_call", value: true }])
+    expect(result.reference).toEqual(["input_price", "cache_read_price", "output_price"])
+    expect(result.currency).toBeNull()
+    expect(result.missing).toEqual(["structured_output", "image"])
+  })
+
+  it("精确匹配仍自动写入价格", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        match_rule: "exact",
+        provider_match_rule: "base_url",
+        input_price: 3,
+        currency: "USD",
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.fill).toEqual([{ field: "input_price", value: 3 }])
+    expect(result.reference).toEqual([])
+    expect(result.currency).toBe("USD")
+  })
+
+  it("用户确认（手动采用）后才写入参考价格", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        price_reference_only: true,
+        tool_call: true,
+        input_price: 3,
+        output_price: 15,
+        currency: "USD",
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "manual",
+    })
+
+    expect(filledFields(result)).toEqual(["tool_call", "input_price", "output_price"])
+    expect(result.currency).toBe("USD")
+    expect(result.reference).toEqual([])
+  })
+
+  it("price_reference_only 但三档价格全空（多推理商报价不一致）：不列参考价，给统一不可用提示", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        price_reference_only: true,
+        tool_call: true,
+        input_price: null,
+        cache_read_price: null,
+        output_price: null,
+        currency: "USD",
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(filledFields(result)).toEqual(["tool_call"])
+    expect(result.reference).toEqual([])
+    expect(result.priceReferenceUnavailable).toBe(true)
+    // 价格不再逐项报"缺失"，否则界面上会和不可用提示重复
+    expect(result.missing).toEqual(["structured_output", "image"])
+    expect(result.skipped).toEqual([])
+    expect(result.currency).toBeNull()
+  })
+
+  it("参考价有数值但缺少币种：不展示无效的采用操作，统一按不可用处理", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        price_reference_only: true,
+        input_price: 3,
+        output_price: 15,
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.reference).toEqual([])
+    expect(result.priceReferenceUnavailable).toBe(true)
+    expect(result.skipped).toEqual([])
+    expect(result.missing).toEqual(["tool_call", "structured_output", "image"])
+  })
+
+  it("参考价缺少币种或为负时不列为参考，记为无效", () => {
+    const result = computeAutofill({
+      suggestion: suggestion({
+        price_reference_only: true,
+        input_price: 3,
+        output_price: -5,
+        currency: "USD",
+      }),
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "auto",
+    })
+
+    expect(result.reference).toEqual(["input_price"])
+    expect(result.skipped).toEqual([{ field: "output_price", reason: "invalid" }])
+  })
+})
+
+describe("自动填写 · 参考价原因", () => {
+  it.each([
+    [{ provider_match_rule: "type_fallback" }, false, "provider_match"],
+    [{ match_rule: "suffix_strip" }, false, "model_diff"],
+    [{ match_rule: "date_strip" }, false, "model_diff"],
+    [{ match_rule: "dot_dash" }, false, "model_diff"],
+    [{ source: "huggingface", price_reference_only: true }, true, "provider_quotes"],
+    [{ source: "models.dev", price_reference_only: true }, true, "variable"],
+    [{ source: "vercel", price_reference_only: true }, false, "variable"],
+    [{ source: "huggingface", price_reference_only: true, input_price: 3 }, false, "variable"],
+    [{ price_reference_only: true }, false, "variable"],
+  ] as [Partial<ModelMetadataSuggestion>, boolean, ReturnType<typeof referencePriceReason>][])(
+    "%j unavailable=%s -> %s",
+    (over, unavailable, expected) => {
+      expect(referencePriceReason(suggestion(over), unavailable)).toBe(expected)
+    },
+  )
 })
 
 describe("自动填写 · 未命中原因", () => {
@@ -526,5 +858,32 @@ describe("自动填写 · 采用候选", () => {
     })
 
     expect(result.missing).toEqual(["tool_call", "cache_read_price", "output_price"])
+  })
+
+  it("仅价格候选带显式标记：手动采用后不把刻意留空的能力报成缺失", () => {
+    const priceOnly = {
+      ...candidate,
+      tool_call: null,
+      structured_output: null,
+      image: null,
+      price_only: true,
+    }
+    expect(hasPriceOnlyMarker(priceOnly)).toBe(true)
+
+    const adopted = suggestionFromCandidate(priceOnly)
+    expect(hasPriceOnlyMarker(adopted)).toBe(true)
+
+    const result = computeAutofill({
+      suggestion: adopted,
+      current: emptySnapshot(),
+      edited: NO_EDIT,
+      policy: KEEP_ONLY,
+      trigger: "manual",
+    })
+
+    expect(result.priceOnlyAdoption).toBe(true)
+    expect(result.missing).toEqual([])
+    expect(filledFields(result)).toEqual(["input_price", "cache_read_price", "output_price"])
+    expect(result.currency).toBe("USD")
   })
 })

@@ -53,41 +53,75 @@ type ModelProviderFormDialogProps = {
   onAdoptCandidate: (candidate: ModelMetadataCandidate) => void;
 };
 
-function PriceInput({ value, onChange, onBlur, name }: {
+const PRICE_PRECISION = 1_000_000;
+
+function roundPrice(value: number): number {
+  const rounded = Math.round(value * PRICE_PRECISION) / PRICE_PRECISION;
+  return rounded === 0 ? 0 : rounded;
+}
+
+function formatPrice(value: number): string {
+  return value === 0 ? "" : String(value);
+}
+
+export function PriceInput({ value, onChange, onBlur, name }: {
   value: number;
   onChange: (val: number) => void;
   onBlur?: () => void;
   name?: string;
 }) {
-  const [display, setDisplay] = useState(value === 0 ? "" : String(value));
-  const isFocused = useRef(false);
+  const [display, setDisplay] = useState(() => formatPrice(value));
+  const editedSinceFocus = useRef(false);
+  const lastEmitted = useRef(value);
 
-  // 仅在外部重置（非用户输入）时同步 display
+  // 外部值（自动预填 / 重置 / 手动采用）变化时同步显示。自己刚 emit 出去的值
+  // 不算外部变化，以免把用户正在输入的 "1." 立刻改写成规范化数字；外部覆盖
+  // 则无条件同步（包括聚焦期间），否则界面显示旧值、提交却是新值。
   useEffect(() => {
-    if (!isFocused.current) {
-      setDisplay(value === 0 ? "" : String(value));
-    }
+    if (value === lastEmitted.current) return;
+    lastEmitted.current = value;
+    setDisplay(formatPrice(value));
+    editedSinceFocus.current = false;
   }, [value]);
 
   return (
     <Input
       type="number"
-      step="0.25"
+      step="any"
       name={name}
       onInvalid={(e) => e.preventDefault()}
       value={display}
-      onFocus={() => { isFocused.current = true; }}
+      onFocus={() => { editedSinceFocus.current = false; }}
       onChange={(e) => {
-        setDisplay(e.target.value);
-        const val = parseFloat(e.target.value);
-        if (!isNaN(val)) onChange(Math.round(val * 1000) / 1000);
+        const raw = e.target.value;
+        setDisplay(raw);
+        editedSinceFocus.current = true;
+        const trimmed = raw.trim();
+        const parsed = trimmed === "" ? 0 : Number(trimmed);
+        if (!Number.isFinite(parsed)) return;
+        const next = roundPrice(parsed);
+        lastEmitted.current = next;
+        onChange(next);
       }}
       onBlur={() => {
-        isFocused.current = false;
-        const val = parseFloat(display);
-        const final = isNaN(val) ? 0 : Math.round(val * 1000) / 1000;
-        onChange(final);
-        setDisplay(final === 0 ? "" : String(final));
+        if (editedSinceFocus.current) {
+          editedSinceFocus.current = false;
+          const trimmed = display.trim();
+          const parsed = trimmed === "" ? 0 : Number(trimmed);
+          if (Number.isFinite(parsed)) {
+            const final = roundPrice(parsed);
+            if (final !== lastEmitted.current) {
+              lastEmitted.current = final;
+              onChange(final);
+            }
+            setDisplay(formatPrice(final));
+          } else {
+            setDisplay(formatPrice(value));
+          }
+        } else {
+          // 聚焦期间没有输入：外部值已经同步过，失焦不能拿旧 display 写回。
+          setDisplay(formatPrice(value));
+        }
         onBlur?.();
       }}
     />
@@ -134,12 +168,12 @@ export function ModelProviderFormDialog({
         <Form {...form}>
           <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex flex-col gap-4 flex-1 min-h-0">
             <div className="space-y-4 overflow-y-auto pr-1 sm:pr-2 max-h-[60vh] flex-1 min-h-0">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <FormField
                   control={form.control}
                   name="model_id"
                   render={({ field }) => (
-                    <FormItem className="min-w-0">
+                    <FormItem className="grid-cols-1 min-w-0">
                         <FormLabel>{t('association_form.model_label')}</FormLabel>
                       <Select
                         value={field.value.toString()}
@@ -168,7 +202,7 @@ export function ModelProviderFormDialog({
                   control={form.control}
                   name="provider_id"
                   render={({ field }) => (
-                    <FormItem className="min-w-0">
+                    <FormItem className="grid-cols-1 min-w-0">
                         <FormLabel>{t('association_form.provider_label')}</FormLabel>
                       <Select
                         value={field.value ? field.value.toString() : ""}
@@ -201,7 +235,7 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="provider_name"
                 render={({ field }) => (
-                  <FormItem className="space-y-2">
+                  <FormItem className="grid-cols-1 space-y-2">
                     <FormLabel>{t('association_form.provider_model_label')}</FormLabel>
                     <FormControl>
                       <div className="relative">

@@ -34,20 +34,34 @@ export type AutofillFill = {
   value: boolean | number
 }
 
-/** 没被填的原因。界面上两种说法不同，所以这里不能只记一个"跳过"。 */
+/** 没被填的原因。界面上几种说法不同，所以这里不能只记一个"跳过"。 */
 export type AutofillSkipReason =
   /** 表单里已经有值了（能力为 true / 价格为非 0），不覆盖 */
   | "existing"
   /** 用户在这次弹窗里手工改过这个字段 */
   | "edited"
+  /** 跨币种且已有价格或用户改过价格/币种：先核对并手动清空原价 */
+  | "currency_conflict"
+  /** 源值不合法、为负，或缺少可用币种，不写入 */
+  | "invalid"
 
 export type AutofillResult = {
   /** 要写进表单的字段。只含真正要改的（值没变的不进这里） */
   fill: AutofillFill[]
   /** 源没有提供，因此不动 */
   missing: AutofillField[]
-  /** 有值或用户改过，因此不动；以及原因 */
+  /** 有值、用户改过、跨币种冲突或源值无效，因此不动；以及原因 */
   skipped: { field: AutofillField; reason: AutofillSkipReason }[]
+  /** 源给出的值与当前表单相同，无需改动（与"被跳过"分开提示） */
+  consistent: AutofillField[]
+  /** 仅供参考、未自动写入的价格字段；只可能出现在自动触发的低可信匹配里 */
+  reference: AutofillField[]
+  /** 低可信匹配本应只给参考价，但没有任何可用数值（如多推理商报价不一致） */
+  priceReferenceUnavailable: boolean
+  /** 用户确认采用参考价：能力是刻意留空，不是源缺失 */
+  priceOnlyAdoption: boolean
+  /** 跨币种冲突：这次没有写任何价格或币种，需要用户先核对并清空原价 */
+  currencyConflict: boolean
   /**
    * 要一并写进表单的币种；没写任何价格时为 null。
    *
@@ -79,6 +93,63 @@ function hasValue(field: AutofillField, current: boolean | number): boolean {
 function valueOf(suggestion: ModelMetadataSuggestion, field: AutofillField): boolean | number | null {
   const raw: boolean | number | null | undefined = suggestion[field]
   return raw ?? null
+}
+
+const REFERENCE_PRICE_MATCH_RULES: ReadonlySet<string> = new Set([
+  "suffix_strip",
+  "date_strip",
+  "dot_dash",
+])
+
+/** 这条建议里的价格是否只能作为参考、不能自动写入。 */
+export function isPriceReferenceOnly(suggestion: ModelMetadataSuggestion): boolean {
+  if (suggestion.price_reference_only === true) return true
+  if (suggestion.provider_match_rule === "type_fallback") return true
+  return suggestion.match_rule != null && REFERENCE_PRICE_MATCH_RULES.has(suggestion.match_rule)
+}
+
+export type ReferencePriceReason =
+  | "provider_match"
+  | "model_diff"
+  | "provider_quotes"
+  | "variable"
+
+/** 参考价状态的一句话原因：只挑最关键的那条，避免叠多句解释。 */
+export function referencePriceReason(
+  suggestion: ModelMetadataSuggestion,
+  unavailable = false,
+): ReferencePriceReason {
+  if (
+    unavailable &&
+    suggestion.price_reference_only === true &&
+    (suggestion.source ?? "").toLowerCase() === "huggingface"
+  ) {
+    return "provider_quotes"
+  }
+  if (suggestion.provider_match_rule === "type_fallback") return "provider_match"
+  if (suggestion.match_rule != null && REFERENCE_PRICE_MATCH_RULES.has(suggestion.match_rule)) {
+    return "model_diff"
+  }
+  return "variable"
+}
+
+/** 采用参考价时挂的显式标记，经候选传到建议上，反馈时据此区分。 */
+export function hasPriceOnlyMarker(value: unknown): boolean {
+  return typeof value === "object" && value !== null && "price_only" in value && value.price_only === true
+}
+
+function normalizeCurrency(currency: string | undefined): string {
+  return (currency ?? "").trim().toUpperCase()
+}
+
+/** 表单只支持 CNY / USD；其他币种不写，避免把数字套到错误的计价单位上。 */
+function supportedCurrency(currency: string | undefined): string {
+  const normalized = normalizeCurrency(currency)
+  return normalized === "CNY" || normalized === "USD" ? normalized : ""
+}
+
+function isUsablePrice(value: boolean | number | null): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 
 /**
@@ -113,9 +184,43 @@ export function computeAutofill(args: {
    * 用户手改过的字段（edited）仍然不动——那是他本人刚写下的值，与目标无关。
    */
   targetChanged?: boolean
+  /** 用户在这次弹窗里手工改过币种 */
+  currencyEdited?: boolean
 }): AutofillResult {
-  const { suggestion, current, edited, policy, trigger, targetChanged = false } = args
-  const result: AutofillResult = { fill: [], missing: [], skipped: [], currency: null }
+  const {
+    suggestion,
+    current,
+    edited,
+    policy,
+    trigger,
+    targetChanged = false,
+    currencyEdited = false,
+  } = args
+  const result: AutofillResult = {
+    fill: [],
+    missing: [],
+    skipped: [],
+    consistent: [],
+    reference: [],
+    priceReferenceUnavailable: false,
+    priceOnlyAdoption: false,
+    currencyConflict: false,
+    currency: null,
+  }
+
+  const requestedCurrency = supportedCurrency(suggestion.currency)
+  const currentCurrency = normalizeCurrency(current.currency)
+  const hasPriceSuggestion = PRICE_FIELDS.some((field) => valueOf(suggestion, field) !== null)
+  const priceEdited = currencyEdited || PRICE_FIELDS.some((field) => edited.has(field))
+  const hasExistingPrice = PRICE_FIELDS.some((field) => current[field] !== 0)
+  const crossCurrency = requestedCurrency !== "" && requestedCurrency !== currentCurrency
+  const currencyConflict =
+    crossCurrency && hasPriceSuggestion && (hasExistingPrice || priceEdited)
+  const referenceOnly = trigger === "auto" && isPriceReferenceOnly(suggestion)
+  const priceOnlyAdoption = trigger === "manual" && hasPriceOnlyMarker(suggestion)
+
+  result.currencyConflict = currencyConflict
+  result.priceOnlyAdoption = priceOnlyAdoption
 
   for (const field of AUTOFILL_FIELDS) {
     const value = valueOf(suggestion, field)
@@ -123,25 +228,66 @@ export function computeAutofill(args: {
       result.missing.push(field)
       continue
     }
-    if (trigger === "auto") {
-      if (edited.has(field)) {
-        result.skipped.push({ field, reason: "edited" })
+
+    if (PRICE_FIELDS.includes(field)) {
+      if (currencyConflict) {
+        result.skipped.push({ field, reason: "currency_conflict" })
         continue
       }
-      if (!policy.overwrite && !targetChanged && hasValue(field, current[field])) {
-        result.skipped.push({ field, reason: "existing" })
+      if (referenceOnly) {
+        if (requestedCurrency !== "" && isUsablePrice(value)) {
+          result.reference.push(field)
+        } else {
+          result.skipped.push({ field, reason: "invalid" })
+        }
+        continue
+      }
+      if (requestedCurrency === "" || !isUsablePrice(value)) {
+        result.skipped.push({ field, reason: "invalid" })
         continue
       }
     }
-    // 值没变就不进 fill：它不该出现在"已填写 N 项"里，那会让人以为
-    // 刚才动过什么
-    if (current[field] !== value) {
-      result.fill.push({ field, value })
+
+    if (trigger === "auto" && edited.has(field)) {
+      result.skipped.push({ field, reason: "edited" })
+      continue
     }
+    // 源给出的值已经与表单一致：既不该算进 fill，也不该说成"已有值未覆盖"
+    if (current[field] === value) {
+      result.consistent.push(field)
+      continue
+    }
+    if (
+      trigger === "auto" &&
+      !policy.overwrite &&
+      !targetChanged &&
+      hasValue(field, current[field])
+    ) {
+      result.skipped.push({ field, reason: "existing" })
+      continue
+    }
+    result.fill.push({ field, value })
   }
 
-  if (result.fill.some((f) => PRICE_FIELDS.includes(f.field)) && suggestion.currency) {
-    result.currency = suggestion.currency
+  if (referenceOnly && !currencyConflict && result.reference.length === 0) {
+    // 没有任何可采用的参考价（例如多推理商报价不一致时后端只标了
+    // price_reference_only、三档价格全空）：价格不再逐项报"缺失/无效"，
+    // 统一给一句说明，界面也不展示无效的「采用参考价」按钮。
+    result.priceReferenceUnavailable = true
+    result.missing = result.missing.filter((field) => !PRICE_FIELDS.includes(field))
+    result.skipped = result.skipped.filter((item) => !PRICE_FIELDS.includes(item.field))
+  }
+  if (priceOnlyAdoption) {
+    // 仅价格候选刻意把能力留空，不能把这三格说成"源未提供"。
+    result.missing = result.missing.filter((field) => !CAPABILITY_FIELDS.includes(field))
+  }
+
+  if (
+    !currencyConflict &&
+    requestedCurrency !== "" &&
+    result.fill.some((f) => PRICE_FIELDS.includes(f.field))
+  ) {
+    result.currency = requestedCurrency
   }
 
   return result
@@ -197,7 +343,7 @@ export function isUsable(suggestion: ModelMetadataSuggestion): boolean {
  * 让候选有机会走上自动预填那条路，正是 §4.1.1 要防的事。
  */
 export function suggestionFromCandidate(candidate: ModelMetadataCandidate): ModelMetadataSuggestion {
-  return {
+  const suggestion: ModelMetadataSuggestion = {
     matched: true,
     source: candidate.source,
     provider: candidate.provider,
@@ -213,4 +359,7 @@ export function suggestionFromCandidate(candidate: ModelMetadataCandidate): Mode
     context_limit: candidate.context_limit,
     output_limit: candidate.output_limit,
   }
+  if (!hasPriceOnlyMarker(candidate)) return suggestion
+  const marked = { ...suggestion, price_only: true }
+  return marked
 }

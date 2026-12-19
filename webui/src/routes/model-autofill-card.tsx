@@ -7,6 +7,7 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -52,14 +53,29 @@ const toForm = (policy: ModelAutofillPolicy): FormValues => ({
   sources: (policy.sources ?? []).join(", "),
 });
 
+const parseSources = (value: string): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const name of value.split(/[,，]/)) {
+    const trimmed = name.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+};
+
+const unsupportedSources = (sources: string[]): string[] =>
+  sources.filter((name) => !defaultModelAutofillPolicy.sources.includes(name));
+
+const sameSources = (left: string[], right: string[]): boolean =>
+  left.length === right.length && left.every((name, index) => name === right[index]);
+
 const toPolicy = (values: FormValues): ModelAutofillPolicy => ({
   enabled: values.enabled,
   overwrite: values.overwrite,
   allow_deprecated: values.allow_deprecated,
-  sources: values.sources
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean),
+  sources: parseSources(values.sources),
 });
 
 export function ModelAutofillCard() {
@@ -67,6 +83,10 @@ export function ModelAutofillCard() {
   const [policy, setPolicy] = useState<ModelAutofillPolicy>(defaultModelAutofillPolicy);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [baselineSources, setBaselineSources] = useState(
+    () => toForm(defaultModelAutofillPolicy).sources
+  );
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -101,12 +121,21 @@ export function ModelAutofillCard() {
   }, [load]);
 
   const openDialog = () => {
-    form.reset(toForm(policy));
+    const nextForm = toForm(policy);
+    setBaselineSources(nextForm.sources);
+    form.reset(nextForm);
+    setAdvancedOpen(false);
     setOpen(true);
   };
 
   const onSubmit = async (values: FormValues) => {
-    const next = toPolicy(values);
+    const sources = parseSources(values.sources);
+    // 已有旧配置里的未知值若不改 sources 就不强迫迁移；用户实际改过才拦住。
+    if (values.sources !== baselineSources && unsupportedSources(sources).length > 0) {
+      setAdvancedOpen(true);
+      return;
+    }
+    const next: ModelAutofillPolicy = { ...toPolicy(values), sources };
     try {
       await configAPI.updateConfig(CONFIG_KEY, next);
       setPolicy(next);
@@ -213,15 +242,86 @@ export function ModelAutofillCard() {
               <FormField
                 control={form.control}
                 name="sources"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t("model_autofill.sources")}</FormLabel>
-                    <FormControl>
-                      <Input placeholder="models.dev, litellm" {...field} />
-                    </FormControl>
-                    <p className="text-xs text-muted-foreground">{t("model_autofill.sources_help")}</p>
-                  </FormItem>
-                )}
+                render={({ field }) => {
+                  const sources = parseSources(field.value);
+                  const isRecommended =
+                    sources.length === 0 ||
+                    sameSources(sources, defaultModelAutofillPolicy.sources);
+                  const unsupported = unsupportedSources(sources);
+                  const showUnsupported =
+                    field.value !== baselineSources && unsupported.length > 0;
+                  return (
+                    <div className="space-y-2">
+                      <Label>{t("model_autofill.sources")}</Label>
+                      <div className="rounded-lg border p-4">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="break-words text-sm font-medium">
+                              {isRecommended
+                                ? t("model_autofill.sources_recommended")
+                                : t("model_autofill.sources_custom")}
+                            </p>
+                            <p className="break-words text-xs text-muted-foreground">
+                              {isRecommended
+                                ? t("model_autofill.sources_recommended_help")
+                                : t("model_autofill.sources_custom_summary", {
+                                    sources: sources.join(" → "),
+                                  })}
+                            </p>
+                          </div>
+                          {!isRecommended ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="shrink-0"
+                              onClick={() =>
+                                field.onChange(defaultModelAutofillPolicy.sources.join(", "))
+                              }
+                            >
+                              {t("model_autofill.sources_use_recommended")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                      {showUnsupported ? (
+                        <p role="alert" className="break-words text-xs text-status-warning-ink">
+                          {t("model_autofill.sources_unsupported", {
+                            names: unsupported.join(", "),
+                          })}
+                        </p>
+                      ) : null}
+                      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                        <CollapsibleTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="justify-start px-0 text-xs"
+                          >
+                            {advancedOpen
+                              ? t("model_autofill.sources_advanced_hide")
+                              : t("model_autofill.sources_advanced_show")}
+                          </Button>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className="space-y-2 pt-2">
+                          <Label htmlFor="model-autofill-sources">
+                            {t("model_autofill.sources_advanced_label")}
+                          </Label>
+                          <Input
+                            id="model-autofill-sources"
+                            aria-invalid={showUnsupported}
+                            placeholder={defaultModelAutofillPolicy.sources.join(", ")}
+                            {...field}
+                          />
+                          <p className="break-words text-xs text-muted-foreground">
+                            {t("model_autofill.sources_help")}
+                          </p>
+                        </CollapsibleContent>
+                      </Collapsible>
+                    </div>
+                  );
+                }}
               />
 
               <DialogFooter>

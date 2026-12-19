@@ -70,9 +70,11 @@ LLMIO 的配置分三层：
 | 自动填写 | 开启 | 关闭后关联弹窗不再预填。 |
 | 覆盖已有值 | 关闭 | 关闭时只补空值。 |
 | 为已废弃模型提供建议 | 关闭 | 开启后，数据源标记为废弃的模型也会给出建议。 |
-| 数据源 | `models.dev`、`litellm` | 按顺序尝试。 |
+| 数据源 | 推荐来源 | Vercel AI Gateway 和 Hugging Face 仅在各自官方主机启用；通用目录是 `models.dev` 和 `litellm`。 |
 
-自动填写只发生在关联弹窗内，保存前可以逐项修改。保存路径不会在服务端补值。
+新安装无需选择报价来源。已有配置中的非空来源列表不会被自动改写。若原来只配置了 `models.dev` 和 `litellm`，在这里编辑配置，选择「使用推荐来源」并保存，即可启用渠道目录。需要固定来源顺序时再展开高级设置。
+
+自动填写只发生在关联弹窗内，保存前可以逐项修改。保存路径不会在服务端补值。更改来源不会批量改价或重算历史费用。
 
 ![模型能力与价格自动填写](images/console-config-autofill.png)
 
@@ -85,7 +87,7 @@ LLMIO 的配置分三层：
 | `log_cleanup_policy` | `{"enabled":false,"retention_days":30}` | 日志定时清理。 |
 | `log_compress_policy` | `{"enabled":false,"batch_rows":64,"batch_bytes":33554432,"quiesce_sec":60,"batch_interval_ms":0}` | 数据库压缩迁移策略。 |
 | `log_reclaim_policy` | `{"enabled":false,"min_bytes":268435456,"check_interval_sec":3600}` | 空间回收自动推进。 |
-| `model_autofill_policy` | `{"enabled":true,"overwrite":false,"allow_deprecated":false,"sources":["models.dev","litellm"]}` | 模型能力与价格自动填写。 |
+| `model_autofill_policy` | `{"enabled":true,"overwrite":false,"allow_deprecated":false,"sources":["vercel","huggingface","models.dev","litellm"]}` | 模型能力与价格自动填写。 |
 | `self_heal_policy` | `{"enabled":true,"max_drops":3}` | 上游点名参数时的删参自愈。 |
 | `anthropic_count_tokens` | 无 | Anthropic Token 计数连接。 |
 | `peak_calendar` | 默认日历 | 峰谷工作日日历。 |

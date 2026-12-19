@@ -84,7 +84,7 @@ type ModelAutofillPolicy struct {
 	// AllowDeprecated 是否给已废弃的模型建议。默认 false。
 	// models.dev 的 8,389 个模型里有 261 个 deprecated、71 个 beta。
 	AllowDeprecated bool `json:"allow_deprecated"`
-	// Sources 是按序尝试的来源，留空用默认 ["models.dev", "litellm"]。
+	// Sources 留空使用 consts.ModelMetaDefaultSources；渠道专属目录只匹配对应主机。
 	Sources []string `json:"sources"`
 }
 

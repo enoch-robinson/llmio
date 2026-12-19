@@ -159,6 +159,8 @@ type suggestion struct {
 	OutputPrice    *float64 `json:"output_price"`
 	Currency       string   `json:"currency"`
 
+	PriceReferenceOnly bool `json:"price_reference_only"`
+
 	ContextLimit int `json:"context_limit"`
 	OutputLimit  int `json:"output_limit"`
 
@@ -437,6 +439,66 @@ func TestGetModelProviderMetadataIsReadOnly(t *testing.T) {
 	}
 	if before != after {
 		t.Errorf("上游数从 %d 变成 %d：这个端点不该写任何表", before, after)
+	}
+}
+
+// TestGetModelProviderMetadataTypeFallbackPriceReferenceContract 走真实
+// HTTP JSON 契约：自建网关改成 Anthropic 协议后，协议兜底能命中官方同款
+// 并带回价格，但必须显式标 price_reference_only:true；官方精确渠道的同款
+// 价格可以自动填写，且响应省略该标记（前端按 false 兼容）。
+func TestGetModelProviderMetadataTypeFallbackPriceReferenceContract(t *testing.T) {
+	setupModelMetaHandler(t)
+
+	// 共享 fixture 里自建网关的 Type 为空；只在用例内把这条更新成 Anthropic。
+	if err := models.DB.Model(&models.Provider{}).Where("id = ?", 2).Update("type", "anthropic").Error; err != nil {
+		t.Fatalf("更新自建网关协议: %v", err)
+	}
+
+	_, fallbackEnv := callMetadata(t, "provider_id=2&provider_model=claude-sonnet-4-5")
+	fallback := decodeSuggestion(t, fallbackEnv.Data)
+	if !fallback.Matched {
+		t.Fatalf("协议兜底期望命中，得到 reason=%q", fallback.Reason)
+	}
+	if fallback.ProviderMatchRule != modelmeta.ProviderRuleTypeFallback {
+		t.Errorf("provider_match_rule = %q，期望 %q", fallback.ProviderMatchRule, modelmeta.ProviderRuleTypeFallback)
+	}
+	if fallback.InputPrice == nil || *fallback.InputPrice != 3 ||
+		fallback.CacheReadPrice == nil || *fallback.CacheReadPrice != 0.3 ||
+		fallback.OutputPrice == nil || *fallback.OutputPrice != 15 {
+		t.Errorf("价格 = (%v, %v, %v)，期望 (3, 0.3, 15)",
+			fallback.InputPrice, fallback.CacheReadPrice, fallback.OutputPrice)
+	}
+	if !fallback.PriceReferenceOnly {
+		t.Error("协议兜底返回的价格必须标 price_reference_only=true")
+	}
+	var fallbackRaw map[string]json.RawMessage
+	if err := json.Unmarshal(fallbackEnv.Data, &fallbackRaw); err != nil {
+		t.Fatalf("解协议兜底原始响应: %v", err)
+	}
+	if string(fallbackRaw["price_reference_only"]) != "true" {
+		t.Errorf("协议兜底 JSON price_reference_only = %s，期望 true", fallbackRaw["price_reference_only"])
+	}
+
+	_, officialEnv := callMetadata(t, "provider_id=1&provider_model=claude-sonnet-4-5")
+	official := decodeSuggestion(t, officialEnv.Data)
+	if !official.Matched {
+		t.Fatalf("官方渠道期望命中，得到 reason=%q", official.Reason)
+	}
+	if official.InputPrice == nil || *official.InputPrice != 3 ||
+		official.CacheReadPrice == nil || *official.CacheReadPrice != 0.3 ||
+		official.OutputPrice == nil || *official.OutputPrice != 15 {
+		t.Errorf("官方价格 = (%v, %v, %v)，期望 (3, 0.3, 15)",
+			official.InputPrice, official.CacheReadPrice, official.OutputPrice)
+	}
+	if official.PriceReferenceOnly {
+		t.Error("官方精确同型号价格应可自动填写，不该带参考标记")
+	}
+	var officialRaw map[string]json.RawMessage
+	if err := json.Unmarshal(officialEnv.Data, &officialRaw); err != nil {
+		t.Fatalf("解官方原始响应: %v", err)
+	}
+	if _, ok := officialRaw["price_reference_only"]; ok {
+		t.Error("官方精确命中应省略 price_reference_only（省略即 false）")
 	}
 }
 

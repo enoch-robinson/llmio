@@ -159,19 +159,31 @@
     "output_price": "输出价格",
     "autofill": {
       "title": "自动填写",
-      "refill": "重新填写",
-      "refill_hint": "按当前选择的提供商与模型重新查询数据源并填写",
+      "refill": "重新识别",
+      "refill_hint": "按当前选择的提供商与模型重新识别，自动补入空项，保留已有或人工填写的内容",
       "idle": "选定提供商与提供商模型后，将自动按公开模型数据库填写能力与价格。",
       "disabled": "自动填写已在系统配置中关闭。",
       "query_failed": "本次查询未完成：{{message}}",
-      "filled": "已填写 {{count}} 项：{{fields}}",
-      "nothing_filled": "数据源给出的内容与当前表单一致，没有需要改动的地方。",
+      "filled": "自动补入 {{count}} 项：{{fields}}",
       "missing": "数据源未提供 {{count}} 项：{{fields}}",
-      "skipped": "已有值，未覆盖 {{count}} 项：{{fields}}",
-      "skipped_hint": "可在系统配置中打开「覆盖已有值」后重试。",
-      "source_line": "数据来源：按「{{provider}}」查询，命中 {{model}}",
-      "note": "自动填写的数据来自公开模型数据库，可能滞后于上游实际能力。可在「系统配置」→「模型能力与价格自动填写」中调整默认填写行为。",
+      "source_line": "来源：{{source}} · {{provider}} · 模型 {{model}}",
+      "note": "公开报价可能与实际账单不同",
       "this_provider": "当前提供商",
+      "consistent": "与当前表单一致 {{count}} 项：{{fields}}",
+      "kept": "已有或人工保留 {{count}} 项：{{fields}}",
+      "invalid_price": "源价格缺少币种、不合法或为负，未写入 {{count}} 项：{{fields}}",
+      "currency_conflict": "价格与币种未写入：建议币种为 {{currency}}，当前已有非 0 价格或价格/币种已被编辑。请先核对并手动清空原价，再选择币种。",
+      "adopt_reference_price": "采用参考价",
+      "adopted": "已采用 {{count}} 项：{{fields}}",
+      "adopted_reference": "已采用参考价 {{count}} 项：{{fields}}",
+      "price_line": "报价（每百万 Token）：输入 {{input}} · 缓存读 {{cache_read}} · 输出 {{output}} · 币种 {{currency}}",
+      "unknown": "未知",
+      "reference_reason": {
+        "provider_match": "仅协议相同，价格仅供参考。",
+        "model_diff": "型号有差异，价格仅供参考。",
+        "provider_quotes": "不同推理商的报价不一致或不可用，未自动填价。可指定推理商或手动填写。",
+        "variable": "参考报价，可能随用量或渠道变化。"
+      },
       "reason": {
         "no_provider_match": "数据源中没有这个提供商，无法自动填写。",
         "no_model_match": "数据源中没有这个模型，无法自动填写。",
@@ -180,10 +192,13 @@
         "unknown": "未取得可用的模型数据。"
       },
       "candidates": {
-        "title": "未在「{{provider}}」中找到该模型。数据源在下列提供商下存在同名模型，采用后按其能力与价格填写：",
+        "title": "未在「{{provider}}」中找到该模型。数据源在下列提供商下存在同名模型，可采用其能力与价格：",
         "adopt": "采用",
         "same_protocol": "同协议",
-        "context": "上下文 {{value}}"
+        "context": "上下文 {{value}}",
+        "more": "展开其余 {{count}} 个候选",
+        "less": "收起其余候选",
+        "note": "其他提供商的同名模型仅供参考，采用只填写当前关联的能力与价格，不会切换路由的上游。"
       }
     },
     "backup": "备用关联",
