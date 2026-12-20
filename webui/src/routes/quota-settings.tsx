@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
@@ -42,12 +42,6 @@ export function QuotaSettingsDialog({
   const [warning, setWarning] = useState(config.config.warningAt)
   const [saving, setSaving] = useState(false)
 
-  useEffect(() => {
-    if (!open) return
-    setRefresh(config.config.refreshInterval)
-    setWarning(config.config.warningAt)
-  }, [open, config])
-
   const save = async () => {
     setSaving(true)
     try {
@@ -81,6 +75,7 @@ export function QuotaSettingsDialog({
               {t("settings.refresh_interval")}
             </span>
             <Input
+              aria-label={t("settings.refresh_interval")}
               type="number"
               min={10}
               className="w-32"
@@ -97,6 +92,7 @@ export function QuotaSettingsDialog({
               {t("settings.warning_at")}
             </span>
             <Input
+              aria-label={t("settings.warning_at")}
               type="number"
               min={1}
               max={100}

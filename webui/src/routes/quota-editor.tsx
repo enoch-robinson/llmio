@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
@@ -99,6 +99,7 @@ function EnvField({
   return (
     <Field label={t("editor.env")} hint={hint}>
       <Textarea
+        aria-label={t("editor.env")}
         rows={4}
         className="reading text-xs"
         value={value}
@@ -228,14 +229,6 @@ export function QuotaEditorDialog({
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
 
-  useEffect(() => {
-    if (!open) return
-    setForm(initial(source))
-    setTexts(textsOf(source))
-    setTest(null)
-    setAdvanced(false)
-  }, [open, source])
-
   const setText = (key: keyof ReturnType<typeof textsOf>, value: string) =>
     setTexts((t) => ({ ...t, [key]: value }))
 
@@ -354,6 +347,7 @@ export function QuotaEditorDialog({
           <Field label={t("editor.name")}>
             <div className="flex flex-wrap items-center gap-3">
               <Input
+                aria-label={t("editor.name")}
                 value={form.name}
                 placeholder={t("editor.name_placeholder")}
                 onChange={(e) => patch({ name: e.target.value })}
@@ -368,7 +362,7 @@ export function QuotaEditorDialog({
 
           <Field label={t("editor.type")}>
             <Select value={form.type} onValueChange={(v) => patch({ type: v as QuotaSourceType })}>
-              <SelectTrigger className="w-52">
+              <SelectTrigger aria-label={t("editor.type")} className="w-52 max-w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -381,6 +375,7 @@ export function QuotaEditorDialog({
 
           <Field label={t("editor.id")} hint={t("editor.id_hint")}>
             <Input
+              aria-label={t("editor.id")}
               value={form.id}
               disabled={!isNew}
               placeholder={t("editor.id_placeholder")}
@@ -397,7 +392,7 @@ export function QuotaEditorDialog({
                   value={form.builtin ?? ""}
                   onValueChange={(v) => patch({ builtin: v })}
                 >
-                  <SelectTrigger className="w-72">
+                  <SelectTrigger aria-label={t("editor.builtin")} className="w-72 max-w-full">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -412,6 +407,7 @@ export function QuotaEditorDialog({
               </Field>
               <Field label={t("editor.base_url")}>
                 <Input
+                  aria-label={t("editor.base_url")}
                   value={form.baseUrl ?? ""}
                   placeholder={curBuiltin?.defaultBaseUrl}
                   onChange={(e) => patch({ baseUrl: e.target.value })}
@@ -419,6 +415,7 @@ export function QuotaEditorDialog({
               </Field>
               <Field label={t("editor.path")} hint={t("editor.path_hint")}>
                 <Input
+                  aria-label={t("editor.path")}
                   value={form.path ?? ""}
                   placeholder={curBuiltin?.defaultPath ?? "/v1/usage"}
                   onChange={(e) => patch({ path: e.target.value })}
@@ -426,6 +423,7 @@ export function QuotaEditorDialog({
               </Field>
               <Field label={t("editor.api_key")}>
                 <Input
+                  aria-label={t("editor.api_key")}
                   type="password"
                   value={form.apiKey ?? ""}
                   placeholder={t("editor.api_key_placeholder")}
@@ -448,6 +446,7 @@ export function QuotaEditorDialog({
             <>
               <Field label={t("editor.url")}>
                 <Input
+                  aria-label={t("editor.url")}
                   value={form.url ?? ""}
                   placeholder={t("editor.url_placeholder")}
                   onChange={(e) => patch({ url: e.target.value })}
@@ -459,7 +458,7 @@ export function QuotaEditorDialog({
                     value={form.auth?.type ?? "none"}
                     onValueChange={(v) => patch({ auth: v === "none" ? undefined : { type: v } })}
                   >
-                    <SelectTrigger className="w-36">
+                    <SelectTrigger aria-label={t("editor.auth")} className="w-36">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -475,6 +474,7 @@ export function QuotaEditorDialog({
                           服务端只会把 user 拼成空串发出去，谁也看不出哪里不对 */}
                       {form.auth.type === "basic" && (
                         <Input
+                          aria-label={t("editor.auth_user_placeholder")}
                           className="max-w-44"
                           value={form.auth.user ?? ""}
                           placeholder={t("editor.auth_user_placeholder")}
@@ -487,6 +487,7 @@ export function QuotaEditorDialog({
                           摆一个改了不生效的输入框比不摆更费解 */}
                       {form.auth.type !== "basic" && (
                         <Input
+                          aria-label={`${t("editor.auth")} · ${t("editor.headers")}`}
                           className="max-w-44"
                           value={form.auth.header ?? ""}
                           placeholder={t("editor.auth_header_placeholder")}
@@ -496,6 +497,7 @@ export function QuotaEditorDialog({
                         />
                       )}
                       <Input
+                        aria-label={t("editor.auth_secret_placeholder")}
                         type="password"
                         className="max-w-56"
                         value={form.apiKey ?? ""}
@@ -508,6 +510,7 @@ export function QuotaEditorDialog({
               </Field>
               <Field label={t("editor.body")}>
                 <Textarea
+                  aria-label={t("editor.body")}
                   rows={3}
                   value={texts.body}
                   placeholder={t("editor.body_placeholder")}
@@ -522,6 +525,7 @@ export function QuotaEditorDialog({
               <Field label={t("editor.script_source")} hint={t("editor.script_hint")}>
                 <div className="flex flex-col gap-2">
                   <Textarea
+                    aria-label={t("editor.script_source")}
                     rows={14}
                     spellCheck={false}
                     className="reading text-xs"
@@ -545,6 +549,7 @@ export function QuotaEditorDialog({
               />
               <label className="flex items-start gap-2 text-sm">
                 <Switch
+                  aria-label={t("editor.allow_fetch")}
                   checked={!!form.allowFetch}
                   onCheckedChange={(v) => patch({ allowFetch: v })}
                 />
@@ -569,7 +574,7 @@ export function QuotaEditorDialog({
               <CollapsibleContent className="flex flex-col gap-4 pt-3">
                 <Field label={t("editor.method")}>
                   <Select value={form.method || "GET"} onValueChange={(v) => patch({ method: v })}>
-                    <SelectTrigger className="w-28">
+                    <SelectTrigger aria-label={t("editor.method")} className="w-28">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -580,6 +585,7 @@ export function QuotaEditorDialog({
                 </Field>
                 <Field label={t("editor.query")} hint={t("editor.query_hint")}>
                   <Input
+                    aria-label={t("editor.query")}
                     value={texts.query}
                     placeholder={t("editor.query_placeholder")}
                     onChange={(e) => setText("query", e.target.value)}
@@ -587,6 +593,7 @@ export function QuotaEditorDialog({
                 </Field>
                 <Field label={t("editor.headers")} hint={t("editor.headers_hint")}>
                   <Textarea
+                    aria-label={t("editor.headers")}
                     rows={3}
                     className="reading text-xs"
                     value={texts.headers}
@@ -596,6 +603,7 @@ export function QuotaEditorDialog({
                 </Field>
                 <Field label={t("editor.items_path")}>
                   <Input
+                    aria-label={t("editor.items_path")}
                     value={form.itemsPath ?? ""}
                     placeholder={t("editor.items_path_placeholder")}
                     onChange={(e) => patch({ itemsPath: e.target.value })}
@@ -603,6 +611,7 @@ export function QuotaEditorDialog({
                 </Field>
                 <Field label={t("editor.map")} hint={t("editor.map_hint")}>
                   <Textarea
+                    aria-label={t("editor.map")}
                     rows={5}
                     className="reading text-xs"
                     value={texts.map}
@@ -613,6 +622,7 @@ export function QuotaEditorDialog({
                 {form.type === "http" && (
                   <Field label={t("editor.constants")}>
                     <Textarea
+                      aria-label={t("editor.constants")}
                       rows={2}
                       className="reading text-xs"
                       value={texts.constants}
@@ -628,6 +638,7 @@ export function QuotaEditorDialog({
           <div className="flex flex-wrap gap-4">
             <Field label={t("editor.timeout")} hint={t("editor.timeout_hint")}>
               <Input
+                aria-label={t("editor.timeout")}
                 type="number"
                 min={0}
                 className="w-24"
@@ -637,6 +648,7 @@ export function QuotaEditorDialog({
             </Field>
             <Field label={t("editor.warning_at")} hint={t("editor.warning_at_hint")}>
               <Input
+                aria-label={t("editor.warning_at")}
                 type="number"
                 min={0}
                 max={100}
@@ -649,6 +661,7 @@ export function QuotaEditorDialog({
 
           <Field label={t("editor.note")}>
             <Input
+              aria-label={t("editor.note")}
               value={form.note ?? ""}
               placeholder={t("editor.note_placeholder")}
               onChange={(e) => patch({ note: e.target.value })}

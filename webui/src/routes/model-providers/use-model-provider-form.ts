@@ -2,6 +2,7 @@ import type { Scope } from "@/lib/privacy"
 import { useCallback, useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useFieldArray, useForm } from "react-hook-form";
+import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { configAPI, createModelProvider, defaultModelAutofillPolicy, getModelMetadata, updateModelProvider } from "@/lib/api";
 import type { Model, ModelAutofillPolicy, ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider, ProviderModel } from "@/lib/api";
@@ -18,6 +19,16 @@ import type { PeakTermsForm } from "@/lib/peak";
 import { toast } from "sonner";
 
 const AUTOFILL_CONFIG_KEY = "model_autofill_policy";
+
+function parseExtraBody(text?: string): Record<string, unknown> | null {
+  if (!text?.trim()) return {};
+  try {
+    const body = JSON.parse(text);
+    return body !== null && typeof body === "object" && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 自动预填的防抖时长。
@@ -116,6 +127,7 @@ export const useModelProviderForm = ({
   loadProviderModels,
   onReload,
 }: UseModelProviderFormParams) => {
+  const { t } = useTranslation("models");
   const [open, setOpenState] = useState(false);
   const openRef = useRef(false);
   openRef.current = open;
@@ -777,14 +789,8 @@ export const useModelProviderForm = ({
       }
     });
 
-    let extraBody: Record<string, unknown> = {};
-    if (values.extra_body && values.extra_body.trim()) {
-      try {
-        extraBody = JSON.parse(values.extra_body);
-      } catch {
-        // ignore parse errors, send empty object
-      }
-    }
+    const extraBody = parseExtraBody(values.extra_body);
+    if (extraBody === null) return null;
 
     return {
       model_id: values.model_id,
@@ -872,12 +878,20 @@ export const useModelProviderForm = ({
       }
     }
     try {
+      const payload = buildPayload(values, peakTerms);
+      if (!payload) {
+        form.setError("extra_body", {
+          type: "validate",
+          message: t("association_form.extra_body_invalid"),
+        }, { shouldFocus: true });
+        return;
+      }
       if (editingAssociation) {
-        await updateModelProvider(editingAssociation.ID, buildPayload(values, peakTerms));
+        await updateModelProvider(editingAssociation.ID, payload);
         toast.success("关联管理更新成功");
         setEditingAssociation(null);
       } else {
-        const created = await createModelProvider(buildPayload(values, peakTerms));
+        const created = await createModelProvider(payload);
         configure?.({ kind: 'association_ids', id: created.ID, name: created.ProviderModel })
         toast.success("关联管理创建成功");
       }

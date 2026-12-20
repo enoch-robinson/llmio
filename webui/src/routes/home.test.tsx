@@ -200,6 +200,22 @@ beforeEach(async () => {
 })
 
 describe("总览页 · 加载", () => {
+  it("切换时间范围后，迟到的旧统计不能覆盖最新结果", async () => {
+    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
+    const user = userEvent.setup()
+    let finish!: (data: StatsResult) => void
+    mocked.getStats.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    mocked.getStats.mockResolvedValue(stats({ liveInFlight: 4 }))
+    renderPage()
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await screen.findByText("请求数")
+
+    await act(async () => finish(stats({ liveInFlight: 99, kpi: { ...stats().kpi, total: 999 } })))
+    expect(screen.getByText("请求数").nextElementSibling).toHaveTextContent("10")
+    expect(screen.getByText("在途请求").nextElementSibling).toHaveTextContent("4")
+    expect(screen.getByRole("button", { name: "刷新概览" })).toBeEnabled()
+  })
+
   it("请求未落地时说正在加载，不说这里没有请求", () => {
     mocked.getStats.mockReturnValue(new Promise(() => {}))
     renderPage()
@@ -210,6 +226,20 @@ describe("总览页 · 加载", () => {
 })
 
 describe("总览页 · 空", () => {
+  it("没有落库记录时也显示实时在途数，不把在途算进历史", async () => {
+    mocked.getStats.mockResolvedValue({
+      ...stats(),
+      liveInFlight: 17,
+      kpi: { ...stats().kpi, total: 0, success: 0, failed: 0 },
+    })
+    renderPage()
+
+    expect(await screen.findByText("在途请求")).toBeInTheDocument()
+    expect(screen.getByText("17")).toBeInTheDocument()
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument()
+    expect(screen.queryByText("请求数")).not.toBeInTheDocument()
+  })
+
   it("确实没有流量时才说没有请求，并给出去处", async () => {
     mocked.getStats.mockResolvedValue(
       stats({ kpi: { ...stats().kpi, total: 0, success: 0, failed: 0 } })

@@ -149,6 +149,7 @@
     "header_value_placeholder": "Header Value",
     "cancel": "取消",
     "extra_body": "額外請求體參數",
+    "extra_body_invalid": "請輸入有效的 JSON 物件，或留空以清除。",
     "extra_body_placeholder": "{\"chat_template_kwargs\": {\"enable_thinking\": false}}",
     "extra_body_hint": "將 JSON 中的鍵值對注入到發往 provider 的請求體中，覆蓋用戶請求中的同名參數",
     "billing_section": "計費設定",

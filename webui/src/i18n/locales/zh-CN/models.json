@@ -149,6 +149,7 @@
     "header_value_placeholder": "Header Value",
     "cancel": "取消",
     "extra_body": "额外请求体参数",
+    "extra_body_invalid": "请输入有效的 JSON 对象，或留空以清除。",
     "extra_body_placeholder": "{\"chat_template_kwargs\": {\"enable_thinking\": false}}",
     "extra_body_hint": "将 JSON 中的键值对注入到发往 provider 的请求体中，覆盖用户请求中的同名参数",
     "billing_section": "计费配置",

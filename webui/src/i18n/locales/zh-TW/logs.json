@@ -9,6 +9,10 @@
     "stale": "這次沒取到，下面是上一次的結果"
   },
   "no_data": "暫無請求日誌",
+  "history_pages": "歷史 {{total}} 筆，第 {{page}} / {{pages}} 頁",
+  "history_empty": "歷史 0 筆",
+  "inflight": "另有在途 {{total}} 筆",
+  "inflight_limited": "另有在途 {{total}} 筆，僅顯示最新 {{shown}} 筆，可縮小篩選範圍查看更多",
   "clean": {
     "tooltip": "清理日誌",
     "title": "清理日誌",
@@ -22,7 +26,11 @@
     "confirm": "確定清理",
     "confirming": "清理中...",
     "success": "已清理 {{count}} 筆日誌",
-    "failed": "清理失敗"
+    "scope": "全域清理所有專案的日誌，不受目前篩選影響。刪除日誌時會一併刪除相關 IO，此操作無法復原。",
+    "keep_count": "僅保留最近 {{value}} 筆日誌。",
+    "keep_days": "僅保留最近 {{value}} 天的日誌。",
+    "invalid": "請輸入 1 至 {{max}} 的整數，僅限數字且不能以 0 開頭。",
+    "failed": "清理失敗。請檢查連線並重新整理日誌，確認清理結果後再重試。"
   },
   "filters": {
     "request_name": "請求名稱",
@@ -78,6 +86,7 @@
     "type": "類型"
   },
   "detail": {
+    "snapshot": "目前頁面沒有這筆記錄的最新資料，顯示上次取得的快照。",
     "title": "日誌詳情: {{id}}",
     "loading": "讀取這條日誌",
     "not_found": "這條記錄不存在，或已被清理。",
@@ -219,7 +228,8 @@
     "empty": "(空)"
   },
   "compare": {
-    "select_all": "全選本頁可比較項",
+    "select_all": "選取本頁成功請求（跨頁最多對比 {{max}} 項）",
+    "clear_page": "清除本頁對比選取項目",
     "select_row": "選擇 #{{id}} 用於對比",
     "selected": "已選 {{count}}/{{max}} 項",
     "limit": "最多對比 {{max}} 項",

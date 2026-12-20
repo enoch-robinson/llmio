@@ -9,6 +9,10 @@
     "stale": "这次没取到，下面是上一次的结果"
   },
   "no_data": "暂无请求日志",
+  "history_pages": "历史 {{total}} 条，第 {{page}} / {{pages}} 页",
+  "history_empty": "历史 0 条",
+  "inflight": "另有在途 {{total}} 条",
+  "inflight_limited": "另有在途 {{total}} 条，仅展示最新 {{shown}} 条，可缩小筛选范围查看更多",
   "clean": {
     "tooltip": "清理日志",
     "title": "清理日志",
@@ -22,7 +26,11 @@
     "confirm": "确定清理",
     "confirming": "清理中...",
     "success": "已清理 {{count}} 条日志",
-    "failed": "清理失败"
+    "scope": "全局清理所有项目的日志，不受当前筛选影响。删除日志时会一并删除相关 IO，此操作不可撤销。",
+    "keep_count": "仅保留最近 {{value}} 条日志。",
+    "keep_days": "仅保留最近 {{value}} 天的日志。",
+    "invalid": "请输入 1 至 {{max}} 的整数，仅限数字且不能以 0 开头。",
+    "failed": "清理失败。请检查连接并刷新日志，确认清理结果后再重试。"
   },
   "filters": {
     "request_name": "请求名",
@@ -78,6 +86,7 @@
     "type": "类型"
   },
   "detail": {
+    "snapshot": "当前页没有这条记录的最新数据，显示上次获取的快照。",
     "title": "日志详情: {{id}}",
     "loading": "读取这条日志",
     "not_found": "这条记录不存在，或已被清理。",
@@ -219,7 +228,8 @@
     "empty": "(空)"
   },
   "compare": {
-    "select_all": "全选本页可比较项",
+    "select_all": "选择本页成功请求（跨页最多对比 {{max}} 项）",
+    "clear_page": "清除本页对比选择",
     "select_row": "选择 #{{id}} 用于对比",
     "selected": "已选 {{count}}/{{max}} 项",
     "limit": "最多对比 {{max}} 项",

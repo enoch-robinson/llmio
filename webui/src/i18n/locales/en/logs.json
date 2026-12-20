@@ -9,6 +9,10 @@
     "stale": "This refresh failed — showing the previous result"
   },
   "no_data": "No request logs",
+  "history_pages": "History: {{total}} logs, page {{page}} of {{pages}}",
+  "history_empty": "History: 0 logs",
+  "inflight": "Plus {{total}} in flight",
+  "inflight_limited": "Plus {{total}} in flight. Only the latest {{shown}} are shown. Narrow the filters to see more.",
   "clean": {
     "tooltip": "Clean Logs",
     "title": "Clean Logs",
@@ -22,7 +26,11 @@
     "confirm": "Confirm Clean",
     "confirming": "Cleaning...",
     "success": "Cleaned {{count}} log(s)",
-    "failed": "Clean failed"
+    "scope": "Cleanup applies to all projects, regardless of the current filters. Deleted logs and their associated IO cannot be recovered.",
+    "keep_count": "Keep only the latest {{value}} log entries.",
+    "keep_days": "Keep only logs from the last {{value}} days.",
+    "invalid": "Enter an integer from 1 to {{max}} using digits only, with no leading zeros.",
+    "failed": "Cleanup failed. Check your connection and refresh the logs to verify the result before retrying."
   },
   "filters": {
     "request_name": "Request name",
@@ -78,6 +86,7 @@
     "type": "Type"
   },
   "detail": {
+    "snapshot": "No current data for this record on this page. Showing the last saved snapshot.",
     "title": "Log Detail: {{id}}",
     "loading": "Loading this log",
     "not_found": "This log does not exist or has already been cleaned up.",
@@ -219,7 +228,8 @@
     "empty": "(empty)"
   },
   "compare": {
-    "select_all": "Select all comparable rows on this page",
+    "select_all": "Select successful requests on this page (up to {{max}} across all pages)",
+    "clear_page": "Clear comparison selections on this page",
     "select_row": "Select #{{id}} for comparison",
     "selected": "{{count}}/{{max}} selected",
     "limit": "You can compare at most {{max}}",

@@ -3,5 +3,9 @@
   "description": "Enter your access token to access the system",
   "token_label": "Access Token",
   "token_placeholder": "Enter your access token",
-  "submit": "Login"
+  "submit": "Login",
+  "checking": "Verifying…",
+  "invalid": "Invalid access token. Check your token and try again.",
+  "unavailable": "Unable to verify the token. Check your connection and try again.",
+  "storage": "Unable to save the token. Allow site storage and try again."
 }

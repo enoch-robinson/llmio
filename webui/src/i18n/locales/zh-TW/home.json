@@ -5,7 +5,7 @@
   "loading": "正在載入系統總覽",
   "loading_chart": "正在載入圖表...",
   "in_flight": "在途請求",
-  "in_flight_hint": "此刻仍在處理中的請求",
+  "in_flight_hint": "重新整理時閘道正在處理的請求，不受時間範圍限制",
   "range": {
     "label": "時間範圍",
     "today": "今天",
@@ -88,6 +88,7 @@
     "tokens": "輸出 Token"
   },
   "empty": {
+    "no_history": "此時間範圍內尚無已記錄的請求",
     "no_data": "此時間範圍內沒有請求",
     "no_data_hint": "換一個時間範圍，或確認閘道是否已有流量"
   },

@@ -1,10 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AuthKeysPage from "@/routes/auth-keys"
-import { getAuthKeys, getModelOptions, type AuthKey, type Model } from "@/lib/api"
+import { getAuthKeys, getModelOptions, toggleAuthKeyStatus, type AuthKey, type Model } from "@/lib/api"
 
 // 这一页的数据全部经过 api.ts，切断它就断开了本页的全部 IO。
 // 清单要完整（含对话框与表单用到的写入端点）——漏一个会让它在运行时是
@@ -98,6 +98,40 @@ beforeEach(async () => {
 })
 
 describe("密钥页 · 加载", () => {
+  it("筛选器可按名称操作，旧查询不能覆盖新的空结果", async () => {
+    const user = userEvent.setup()
+    let finish!: (value: ReturnType<typeof page>) => void
+    mocked.getAuthKeys.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    mocked.getAuthKeys.mockResolvedValue(page([]))
+    renderPage()
+    expect(screen.getByRole("textbox", { name: "搜索" })).toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "访问范围" })).toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "条数" })).toBeInTheDocument()
+    await user.click(screen.getByRole("combobox", { name: "状态" }))
+    await user.click(screen.getByRole("option", { name: "禁用" }))
+    await screen.findByText("没有符合筛选条件的 API Key")
+
+    await act(async () => finish(page([key()])))
+    expect(screen.getByText("没有符合筛选条件的 API Key")).toBeInTheDocument()
+    expect(screen.queryByRole("table")).not.toBeInTheDocument()
+  })
+
+  it("启用筛选下禁用密钥后，按当前筛选同步列表和条数", async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await table()
+    await user.click(screen.getByRole("combobox", { name: "状态" }))
+    await user.click(screen.getByRole("option", { name: "启用" }))
+    const list = await table()
+    vi.mocked(toggleAuthKeyStatus).mockResolvedValueOnce(key({ Status: false }))
+    mocked.getAuthKeys.mockResolvedValue(page([], { pages: 0 }))
+    await user.click(within(list).getByRole("switch", { name: "切换启用状态" }))
+
+    expect(await screen.findByText("没有符合筛选条件的 API Key")).toBeInTheDocument()
+    expect(screen.getByText("共 0 个")).toBeInTheDocument()
+    expect(mocked.getAuthKeys).toHaveBeenLastCalledWith(expect.objectContaining({ status: "active" }))
+  })
+
   it("请求未落地时声明正在加载，不说没有数据", async () => {
     mocked.getAuthKeys.mockReturnValue(new Promise(() => {}))
 

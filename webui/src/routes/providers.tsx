@@ -219,8 +219,9 @@ export default function ProvidersPage() {
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs">
-            <Label className="text-xs text-muted-foreground">{t('filters.name')}</Label>
+            <Label htmlFor="provider-name-filter" className="text-xs text-muted-foreground">{t('filters.name')}</Label>
             <Input
+              id="provider-name-filter"
               placeholder={t('filters.name_placeholder')}
               value={nameFilter}
               onChange={(e) => setNameFilter(e.target.value)}
@@ -228,9 +229,9 @@ export default function ProvidersPage() {
             />
           </div>
           <div className="flex flex-col gap-1 text-xs">
-            <Label className="text-xs text-muted-foreground">{t('filters.type')}</Label>
+            <Label htmlFor="provider-type-filter" className="text-xs text-muted-foreground">{t('filters.type')}</Label>
             <Select value={typeFilter} onValueChange={setTypeFilter}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger id="provider-type-filter" className="w-full">
                 <SelectValue placeholder={t('filters.type_placeholder')} />
               </SelectTrigger>
               <SelectContent>

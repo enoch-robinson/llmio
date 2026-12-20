@@ -6,18 +6,51 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 
+// apiRequest uses the stored token and redirects on 401. Keep this check local
+// so a rejected candidate never replaces a session or clears the form.
+async function verifyToken(token: string): Promise<"invalid" | "unavailable" | null> {
+  try {
+    const response = await fetch("/api/version", {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (response.status === 401 || response.status === 403) return "invalid";
+    if (!response.ok) return "unavailable";
+    const result = await response.json();
+    return result?.code === 200 && typeof result.data === "string" ? null : "unavailable";
+  } catch {
+    return "unavailable";
+  }
+}
+
 export default function LoginPage() {
   const { t } = useTranslation('login');
   const [token, setToken] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<"invalid" | "unavailable" | "storage" | null>(null);
   const navigate = useNavigate();
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (token.trim()) {
-      localStorage.setItem("authToken", token);
-      // Redirect to home page after login
-      navigate("/");
+    const candidate = token.trim();
+    if (checking || !candidate) return;
+    setChecking(true);
+    setError(null);
+    const failure = await verifyToken(candidate);
+    setChecking(false);
+    if (failure) {
+      setError(failure);
+      return;
     }
+    try {
+      localStorage.setItem("authToken", candidate);
+    } catch {
+      setError("storage");
+      return;
+    }
+    navigate("/");
   };
 
   return (
@@ -40,14 +73,23 @@ export default function LoginPage() {
                 id="token"
                 type="password"
                 value={token}
-                onChange={(e) => setToken(e.target.value)}
+                readOnly={checking}
+                aria-invalid={error === "invalid"}
+                aria-describedby={error ? "login-error" : undefined}
+                onChange={(e) => {
+                  setToken(e.target.value);
+                  setError(null);
+                }}
                 placeholder={t('token_placeholder')}
                 required
               />
+              {error && <p id="login-error" role="alert" className="text-sm text-destructive">{t(error)}</p>}
             </div>
           </CardContent>
           <CardFooter>
-            <Button className="w-full mt-5" type="submit">{t('submit')}</Button>
+            <Button className="w-full mt-5" type="submit" disabled={checking || !token.trim()}>
+              {t(checking ? "checking" : "submit")}
+            </Button>
           </CardFooter>
         </form>
       </Card>

@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
+import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -509,9 +509,9 @@ export function ModelProviderFormDialog({
                         rows={3}
                       />
                     </FormControl>
-                    <p className="text-xs text-muted-foreground">
+                    <FormDescription className="text-xs">
                       {t('association_form.extra_body_hint')}
-                    </p>
+                    </FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}

@@ -6,7 +6,7 @@ import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useForm } from "react-hook-form";
@@ -194,36 +194,39 @@ export default function AuthKeysPage() {
     }
   }, []);
 
-  // 列表取数：依赖项就是查询条件本身。用 useCallback 收口，下面的副作用
-  // 才能如实声明"条件变了就重取"，而不是把整套条件藏进空依赖里。
-  const fetchAuthKeys = useCallback(async () => {
+  // 写入完成时可能已经换了筛选条件。触发当前查询，而不是重放提交时的查询。
+  const [revision, refreshList] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => {
+    let current = true;
     setLoading(true);
-    try {
-      setLoadError(null);
-      const response = await getAuthKeys({
-        page,
-        page_size: pageSize,
-        status: statusFilter === "all" ? undefined : statusFilter,
-        allow_all:
-          allowAllFilter === "all"
-            ? undefined
-            : allowAllFilter === "allow"
-              ? "true"
-              : "false",
-        search: searchTerm || undefined,
-      });
+    setLoadError(null);
+    void getAuthKeys({
+      page,
+      page_size: pageSize,
+      status: statusFilter === "all" ? undefined : statusFilter,
+      allow_all: allowAllFilter === "all" ? undefined : allowAllFilter === "allow" ? "true" : "false",
+      search: searchTerm || undefined,
+    }).then(response => {
+      if (!current) return;
+      const lastPage = Math.max(response.pages, 1);
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
       setAuthKeys(response.data);
       setTotal(response.total);
       setPages(response.pages);
-    } catch (error) {
+      setLoading(false);
+    }).catch(error => {
+      if (!current) return;
       // 失败要留在面板上。原先只 console.error，正文照旧显示"暂无 API Key"—
       // 于是"一个 Key 都没有"和"没取到"在页面上长得一模一样
       console.error(error);
       setLoadError(error instanceof Error ? error.message : String(error));
-    } finally {
       setLoading(false);
-    }
-  }, [page, pageSize, statusFilter, allowAllFilter, searchTerm]);
+    });
+    return () => { current = false; };
+  }, [page, pageSize, statusFilter, allowAllFilter, searchTerm, revision]);
 
   useEffect(() => {
     fetchModels();
@@ -240,11 +243,6 @@ export default function AuthKeysPage() {
   useEffect(() => {
     setPage(1);
   }, [statusFilter, allowAllFilter]);
-
-  useEffect(() => {
-    fetchAuthKeys();
-  }, [fetchAuthKeys]);
-
 
   const filteredModels = useMemo(() => {
     if (!modelSearch) return models;
@@ -311,7 +309,7 @@ export default function AuthKeysPage() {
         if (configure) setCreatedPrivacy({ kind: 'auth_key_ids', id: created.ID, name: created.Name });
       }
       handleDialogOpenChange(false);
-      fetchAuthKeys();
+      refreshList();
     } catch (error) {
       console.error(error);
       const message = error instanceof Error ? error.message : t('common:unknown');
@@ -341,6 +339,7 @@ export default function AuthKeysPage() {
           key.ID === item.ID ? updated : key
         )
       );
+      refreshList();
     } catch (error) {
       // 失败时回滚到之前的状态
       setAuthKeys(prev =>
@@ -362,7 +361,7 @@ export default function AuthKeysPage() {
     try {
       await deleteAuthKey(pendingDelete.ID);
       toast.success(t('toast.delete_success'));
-      fetchAuthKeys();
+      refreshList();
     } catch (error) {
       console.error(error);
       const message = error instanceof Error ? error.message : t('common:unknown');
@@ -419,10 +418,11 @@ export default function AuthKeysPage() {
       <div className="flex flex-col gap-2">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs lg:min-w-0">
-            <Label className="text-xs text-muted-foreground">{t('filters.search')}</Label>
+            <Label htmlFor="key-search" className="text-xs text-muted-foreground">{t('filters.search')}</Label>
             <div className="relative">
               <Search className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
               <Input
+                id="key-search"
                 value={searchInput}
                 onChange={(event) => setSearchInput(event.target.value)}
                 placeholder={t('filters.search_placeholder')}
@@ -431,9 +431,9 @@ export default function AuthKeysPage() {
             </div>
           </div>
           <div className="flex flex-col gap-1 text-xs lg:min-w-0">
-            <Label className="text-xs text-muted-foreground">{t('filters.status')}</Label>
+            <Label htmlFor="key-status" className="text-xs text-muted-foreground">{t('filters.status')}</Label>
             <Select value={statusFilter} onValueChange={(value: "all" | "active" | "inactive") => setStatusFilter(value)}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger id="key-status" className="w-full">
                 <SelectValue placeholder={t('filters.status')} />
               </SelectTrigger>
               <SelectContent>
@@ -444,9 +444,9 @@ export default function AuthKeysPage() {
             </Select>
           </div>
           <div className="col-span-2 flex flex-col gap-1 text-xs lg:min-w-0 sm:col-span-1">
-            <Label className="text-xs text-muted-foreground">{t('filters.scope')}</Label>
+            <Label htmlFor="key-scope" className="text-xs text-muted-foreground">{t('filters.scope')}</Label>
             <Select value={allowAllFilter} onValueChange={(value: "all" | "allow" | "restricted") => setAllowAllFilter(value)}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger id="key-scope" className="w-full">
                 <SelectValue placeholder={t('filters.scope')} />
               </SelectTrigger>
               <SelectContent>
@@ -464,7 +464,7 @@ export default function AuthKeysPage() {
             title={t('load_failed')}
             message={loadError}
             retryLabel={t('retry')}
-            onRetry={() => void fetchAuthKeys()}
+            onRetry={refreshList}
           />
         ) : (
         <Panel
@@ -691,7 +691,7 @@ export default function AuthKeysPage() {
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Select value={String(pageSize)} onValueChange={(value) => handlePageSizeChange(Number(value))}>
-              <SelectTrigger className="h-8 text-xs">
+              <SelectTrigger className="h-8 text-xs" aria-label={t('common:pagination.per_page')}>
                 <SelectValue placeholder={t('common:pagination.per_page')} />
               </SelectTrigger>
               <SelectContent>

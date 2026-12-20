@@ -47,7 +47,7 @@ export function LogDetailSheet({
 }: {
   log?: ChatLog | null
   logId?: number | null
-  /** 当前日志列表页的同页样本，仅用于失败样本的成功元数据对照，不发请求。 */
+  /** 当前页样本，用于标识离页快照和对照成功元数据，不发请求。 */
   peers?: ChatLog[]
   onClose: () => void
 }) {
@@ -97,6 +97,9 @@ export function LogDetailSheet({
               <StatusMark status={active.Status} label={t(`common:status.${statusKey(active.Status)}` as never)} />
               <span className="reading">{formatFull(new Date(active.CreatedAt).getTime())}</span>
               <span>{active.Name}</span>
+              {log && peers && !peers.some((peer) => peer.ID === log.ID) && (
+                <span className="basis-full text-status-warning-ink">{t("logs:detail.snapshot")}</span>
+              )}
               {active.TraceID && <PrivacyButton target={{ kind: 'trace', name: active.TraceID }} text />}
             </SheetDescription>
           )}

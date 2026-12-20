@@ -5,7 +5,7 @@
   "loading": "正在加载系统概览",
   "loading_chart": "正在加载图表...",
   "in_flight": "在途请求",
-  "in_flight_hint": "此刻仍在处理中的请求",
+  "in_flight_hint": "刷新时网关正在处理的请求，不受时间范围限制",
   "range": {
     "label": "时间范围",
     "today": "今天",
@@ -88,6 +88,7 @@
     "tokens": "输出 Token"
   },
   "empty": {
+    "no_history": "该时间范围内暂无已记录的请求",
     "no_data": "该时间范围内没有请求",
     "no_data_hint": "换一个时间范围，或确认网关是否已有流量"
   },

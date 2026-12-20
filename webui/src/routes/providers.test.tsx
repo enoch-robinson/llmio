@@ -141,6 +141,13 @@ describe("供应商页 · 错误", () => {
 })
 
 describe("供应商页 · 有数据", () => {
+  it("按可见标签定位名称与类型筛选框", async () => {
+    renderPage()
+    await table()
+    expect(screen.getByRole("textbox", { name: "提供商名称" })).toBeVisible()
+    expect(screen.getByRole("combobox", { name: "类型" })).toBeVisible()
+  })
+
   it("列出提供商，并在面板上交代这是几条", async () => {
     renderPage()
 

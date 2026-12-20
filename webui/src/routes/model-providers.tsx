@@ -137,6 +137,7 @@ export default function ModelProvidersPage() {
               TimeOut: updated.TimeOut,
               Strategy: updated.Strategy,
               Breaker: updated.Breaker,
+              PreferDirect: updated.PreferDirect,
             }
             : model
         )
@@ -570,10 +571,11 @@ export default function ModelProvidersPage() {
           <div className="flex flex-col gap-2">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 lg:gap-4">
               <div className="flex flex-col gap-1 text-xs lg:min-w-0 lg:col-span-2">
-                <Label className="text-xs text-muted-foreground">{t('filters.search')}</Label>
+                <Label htmlFor="model-search" className="text-xs text-muted-foreground">{t('filters.search')}</Label>
                 <div className="relative">
                   <Search className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
                   <Input
+                    id="model-search"
                     placeholder={t('filters.search_placeholder')}
                     value={modelSearchInput}
                     onChange={(event) => setModelSearchInput(event.target.value)}
@@ -582,12 +584,12 @@ export default function ModelProvidersPage() {
                 </div>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-xs text-muted-foreground">{t('filters.strategy')}</Label>
+                <Label htmlFor="model-strategy" className="text-xs text-muted-foreground">{t('filters.strategy')}</Label>
                 <Select
                   value={modelStrategyFilter}
                   onValueChange={(value) => setModelStrategyFilter(value as StrategyFilter)}
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id="model-strategy" className="w-full">
                     <SelectValue placeholder={t('filters.strategy')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -614,10 +616,11 @@ export default function ModelProvidersPage() {
           <div className="flex flex-col gap-2 flex-shrink-0">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 lg:gap-4">
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-xs text-muted-foreground">{t('filters.provider_search')}</Label>
+                <Label htmlFor="association-search" className="text-xs text-muted-foreground">{t('filters.provider_search')}</Label>
                 <div className="relative">
                   <Search className="size-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
                   <Input
+                    id="association-search"
                     placeholder={t('filters.provider_search_placeholder')}
                     value={providerSearchInput}
                     onChange={(event) => setProviderSearchInput(event.target.value)}
@@ -626,9 +629,9 @@ export default function ModelProvidersPage() {
                 </div>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-xs text-muted-foreground">{t('filters.quick_switch')}</Label>
+                <Label htmlFor="association-model" className="text-xs text-muted-foreground">{t('filters.quick_switch')}</Label>
                 <Select value={selectedModelId?.toString() || ""} onValueChange={(value) => handleModelSelect(Number(value))}>
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id="association-model" className="w-full">
                     <SelectValue placeholder={t('filters.model_placeholder')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -641,9 +644,9 @@ export default function ModelProvidersPage() {
                 </Select>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-xs text-muted-foreground">{t('filters.provider_type')}</Label>
+                <Label htmlFor="association-provider-type" className="text-xs text-muted-foreground">{t('filters.provider_type')}</Label>
                 <Select value={selectedProviderType} onValueChange={setSelectedProviderType}>
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id="association-provider-type" className="w-full">
                     <SelectValue placeholder={t('filters.provider_type_placeholder')} />
                   </SelectTrigger>
                   <SelectContent>
@@ -657,9 +660,9 @@ export default function ModelProvidersPage() {
                 </Select>
               </div>
               <div className="flex flex-col gap-1 text-xs">
-                <Label className="text-xs text-muted-foreground">{t('filters.weight_sort')}</Label>
+                <Label htmlFor="association-weight-sort" className="text-xs text-muted-foreground">{t('filters.weight_sort')}</Label>
                 <Select value={weightSortOrder} onValueChange={(value) => setWeightSortOrder(value as "asc" | "desc" | "none")}>
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id="association-weight-sort" className="w-full">
                     <SelectValue placeholder={t('filters.weight_sort')} />
                   </SelectTrigger>
                   <SelectContent>

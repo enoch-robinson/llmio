@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react"
 import { Controller } from "react-hook-form"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import "@/i18n"
 import {
   configAPI,
   createModelProvider,
@@ -240,6 +241,29 @@ async function setTarget(providerId: number, providerModel: string) {
 function values(): ModelProviderFormValues {
   return currentHook.form.getValues()
 }
+
+describe("关联表单 hook · 新建关联", () => {
+  it("额外请求体不是对象时不创建，清空后可提交", async () => {
+    vi.clearAllMocks()
+    mocked.getConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+    mocked.createModelProvider.mockResolvedValue(association())
+    await openCreate()
+    await setTarget(11, "model-a")
+    await act(async () => {
+      currentHook.form.setValue("extra_body", "[]")
+      await currentHook.submit(values())
+    })
+    expect(mocked.createModelProvider).not.toHaveBeenCalled()
+    expect(currentHook.open).toBe(true)
+    expect(values().extra_body).toBe("[]")
+    await act(async () => {
+      currentHook.form.setValue("extra_body", "")
+      await currentHook.submit(values())
+    })
+    expect(mocked.createModelProvider).toHaveBeenCalledWith(expect.objectContaining({ extra_body: {} }))
+    expect(currentHook.open).toBe(false)
+  })
+})
 
 describe("关联表单 hook · 自动填写竞态回归", () => {
   beforeEach(() => {

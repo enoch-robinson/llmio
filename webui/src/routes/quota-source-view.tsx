@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { Button } from "@/components/ui/button"
@@ -58,26 +58,24 @@ export function QuotaSourceViewDialog({
   onReset: () => void
 }) {
   const { t } = useTranslation(["quota", "common"])
-  const [name, setName] = useState(override.name ?? "")
-  const [note, setNote] = useState(override.note ?? "")
-
-  useEffect(() => {
-    if (!open) return
-    setName(override.name ?? "")
-    setNote(override.note ?? "")
-  }, [open, override])
+  const [draft, setDraft] = useState(() => ({
+    name: override.name ?? "",
+    note: override.note ?? "",
+    chartStyle: override.chartStyle ?? null,
+    hidden: !!override.hidden,
+  }))
 
   // 空串表示"清除这条覆盖"，与 applyOverride 的规则一致
   const commit = () => {
-    onChange({ name, note })
+    onChange(draft)
     onOpenChange(false)
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{t("source_view.title")}</DialogTitle>
+          <DialogTitle className="px-5 leading-snug sm:ps-0">{t("source_view.title")}</DialogTitle>
           <DialogDescription>{t("source_view.hint")}</DialogDescription>
         </DialogHeader>
 
@@ -88,20 +86,21 @@ export function QuotaSourceViewDialog({
 
           <Row label={t("source_view.display_name")}>
             <Input
-              value={name}
+              aria-label={t("source_view.display_name")}
+              value={draft.name}
               placeholder={t("source_view.display_name_placeholder")}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
             />
           </Row>
 
           <Row label={t("source_view.chart_style")}>
             <Select
-              value={override.chartStyle ?? "__inherit"}
+              value={draft.chartStyle ?? "__inherit"}
               onValueChange={(v) =>
-                onChange({ chartStyle: v === "__inherit" ? null : (v as QuotaChartStyle) })
+                setDraft({ ...draft, chartStyle: v === "__inherit" ? null : (v as QuotaChartStyle) })
               }
             >
-              <SelectTrigger className="w-48">
+              <SelectTrigger aria-label={t("source_view.chart_style")} className="w-full sm:max-w-48">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -125,16 +124,18 @@ export function QuotaSourceViewDialog({
 
           <Row label={t("source_view.note")}>
             <Input
-              value={note}
+              aria-label={t("source_view.note")}
+              value={draft.note}
               placeholder={t("source_view.note_placeholder")}
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => setDraft({ ...draft, note: e.target.value })}
             />
           </Row>
 
           <Row label={t("source_view.hidden")}>
             <Switch
-              checked={!!override.hidden}
-              onCheckedChange={(v) => onChange({ hidden: v })}
+              aria-label={t("source_view.hidden")}
+              checked={draft.hidden}
+              onCheckedChange={(hidden) => setDraft({ ...draft, hidden })}
             />
           </Row>
         </div>
@@ -145,7 +146,6 @@ export function QuotaSourceViewDialog({
             className="text-status-critical-ink"
             onClick={() => {
               // 清除该源的全部覆盖（含 :: 条目级的），否则"重置"会留下一半
-              onChange({ name: "", note: "", chartStyle: null, hidden: false })
               onReset()
               onOpenChange(false)
             }}
@@ -166,7 +166,7 @@ export function QuotaSourceViewDialog({
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[7rem_1fr] items-center gap-3">
+    <div className="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3">
       <span className="text-xs font-medium text-muted-foreground">{label}</span>
       <div className="min-w-0">{children}</div>
     </div>

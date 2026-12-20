@@ -3,5 +3,9 @@
   "description": "输入您的访问令牌以访问系统",
   "token_label": "访问令牌",
   "token_placeholder": "输入您的访问令牌",
-  "submit": "登录"
+  "submit": "登录",
+  "checking": "正在验证…",
+  "invalid": "访问令牌无效，请核对令牌后重试。",
+  "unavailable": "暂时无法验证令牌，请检查网络连接后重试。",
+  "storage": "无法保存令牌，请允许此网站存储数据后重试。"
 }

@@ -3,6 +3,10 @@ import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import QuotaPage from "@/routes/quota"
+import { QuotaEditorDialog } from "@/routes/quota-editor"
+import { QuotaItemDialog } from "@/routes/quota-item-dialog"
+import { QuotaSettingsDialog } from "@/routes/quota-settings"
+import { QuotaSourceViewDialog } from "@/routes/quota-source-view"
 import { getQuotaConfig, runQuotaSources, updateQuotaSource } from "@/lib/api"
 import {
   QUOTA_VIEW_STORAGE_KEY,
@@ -113,6 +117,101 @@ beforeEach(async () => {
   mocked.runQuotaSources.mockResolvedValue(runResult([source()]))
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
+})
+
+describe.each(["条目", "数据源"])("%s展示草稿", (kind) => {
+  function setup() {
+    const onChange = vi.fn()
+    const onReset = vi.fn()
+    const onOpenChange = vi.fn()
+    const dialog = () => {
+      const props = { open: true, source: source(), override: {}, onChange, onOpenChange }
+      return kind === "条目"
+        ? <QuotaItemDialog {...props} item={item()} />
+        : <QuotaSourceViewDialog {...props} onReset={onReset} />
+    }
+    const { rerender } = render(dialog())
+    return { onChange, onReset, onOpenChange, refresh: () => rerender(dialog()) }
+  }
+
+  it("切换隐藏和后台刷新都保留输入，取消不写入", async () => {
+    const user = userEvent.setup()
+    const { onChange, onReset, onOpenChange, refresh } = setup()
+    const name = screen.getByPlaceholderText(kind === "条目" ? "套餐" : "留空用原名称")
+    await user.type(name, "新标题")
+    await user.click(screen.getByRole("switch"))
+    refresh()
+    expect(name).toHaveValue("新标题")
+    expect(screen.getByRole("switch", { name: /^隐藏/ })).toBeChecked()
+    await user.click(screen.getByRole("button", { name: "取消" }))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onReset).not.toHaveBeenCalled()
+  })
+
+  it("保存一次提交全部字段", async () => {
+    const user = userEvent.setup()
+    const { onChange } = setup()
+    await user.type(screen.getByRole("textbox", { name: "显示名称" }), "新标题")
+    await user.type(screen.getByRole("textbox", { name: /显示格式|卡片备注/ }), "内容")
+    await user.click(screen.getByRole("combobox", { name: "图表样式" }))
+    await user.click(screen.getByRole("option", { name: "用量环" }))
+    await user.click(screen.getByRole("switch"))
+    expect(onChange).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button", { name: "保存" }))
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange).toHaveBeenCalledWith({
+      ...(kind === "条目" ? { label: "新标题", format: "内容" } : { name: "新标题", note: "内容" }),
+      chartStyle: "ring",
+      hidden: true,
+    })
+  })
+
+  it("明确重置只走一次对应的清除动作", async () => {
+    const { onChange, onReset } = setup()
+    await userEvent.setup().click(screen.getByRole("button", { name: /^清除/ }))
+    if (kind === "条目") {
+      expect(onChange).toHaveBeenCalledTimes(1)
+      expect(onChange).toHaveBeenCalledWith({ label: "", format: "", chartStyle: null, hidden: false })
+    } else {
+      expect(onChange).not.toHaveBeenCalled()
+      expect(onReset).toHaveBeenCalledTimes(1)
+    }
+  })
+})
+
+describe("后台刷新配置", () => {
+  it("保留全局设置草稿", async () => {
+    const user = userEvent.setup()
+    const dialog = () => <QuotaSettingsDialog open config={config()} onOpenChange={vi.fn()} onSaved={vi.fn()} />
+    const { rerender } = render(dialog())
+    const refresh = screen.getByDisplayValue("60")
+    await user.clear(refresh)
+    await user.type(refresh, "45")
+    rerender(dialog())
+    expect(refresh).toHaveValue(45)
+    expect(refresh).toHaveAccessibleName("后端缓存（秒）")
+    expect(screen.getByRole("spinbutton", { name: "告警阈值（%）" })).toHaveValue(80)
+  })
+
+  it("保留编辑器表单和多行文本", async () => {
+    const user = userEvent.setup()
+    const dialog = () => (
+      <QuotaEditorDialog
+        open source={{ id: "s1", type: "http", name: "源", enabled: true }}
+        builtins={[]} defaults={{ refresh: 60, warning: 80 }} onOpenChange={vi.fn()} onSaved={vi.fn()}
+      />
+    )
+    const { rerender } = render(dialog())
+    await user.type(screen.getByDisplayValue("源"), "草稿")
+    await user.type(screen.getByPlaceholderText("JSON 请求体"), "123")
+    rerender(dialog())
+    expect(screen.getByDisplayValue("源草稿")).toHaveAccessibleName("数据源名称")
+    expect(screen.getByDisplayValue("123")).toHaveAccessibleName("请求体")
+    for (const role of ["combobox", "spinbutton", "switch"]) {
+      for (const control of screen.getAllByRole(role)) expect(control).toHaveAccessibleName()
+    }
+  })
 })
 
 describe("额度页 · 加载", () => {

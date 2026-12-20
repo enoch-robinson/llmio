@@ -163,6 +163,13 @@ func AbandonLog(id uint) {
 	theRecorder.finish(id)
 }
 
+// RunningLogCount 只读实时数量，避免概览刷新时复制整个在途列表。
+func RunningLogCount() int {
+	theRecorder.mu.RLock()
+	defer theRecorder.mu.RUnlock()
+	return len(theRecorder.inflight)
+}
+
 // RunningLogs 返回此刻仍在处理中的请求（快照）。
 //
 // 供 /api/logs 把在途请求并进第一页。返回的是副本：调用方随后会补 KeyName 之类的

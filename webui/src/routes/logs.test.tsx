@@ -1,10 +1,12 @@
-import { act, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { toast } from "sonner"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import LogsPage from "@/routes/logs"
 import {
+  cleanLogs,
   getAuthKeysList,
   getLogs,
   getModelOptions,
@@ -107,7 +109,7 @@ function renderPage() {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  mocked.getLogs.mockResolvedValue(response())
+  mocked.getLogs.mockReset().mockResolvedValue(response())
   mocked.getProviders.mockResolvedValue([])
   mocked.getModelOptions.mockResolvedValue([])
   mocked.getObservedProviderModels.mockResolvedValue([])
@@ -115,6 +117,123 @@ beforeEach(async () => {
   mocked.getProviderTemplates.mockResolvedValue([])
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
+})
+
+describe("日志页 · 全局清理", () => {
+  it("拒绝非正整数字符串和不安全整数，不截断输入", async () => {
+    renderPage()
+    await userEvent.click(await screen.findByRole("button", { name: "清理日志" }))
+    const input = screen.getByPlaceholderText("输入保留条数")
+    const confirm = screen.getByRole("button", { name: "确定清理" })
+    for (const value of ["1e3", "1.2", "+1", "-1", "0", "01", " 2", "2x", "", "9007199254740992"]) {
+      fireEvent.change(input, { target: { value } })
+      expect(confirm, value).toBeDisabled()
+    }
+    expect(cleanLogs).not.toHaveBeenCalled()
+    fireEvent.change(input, { target: { value: "9007199254740991" } })
+    expect(confirm).toBeEnabled()
+    await userEvent.click(screen.getByRole("button", { name: "保留天数" }))
+    fireEvent.change(input, { target: { value: "9007199254740991" } })
+    expect(confirm).toBeDisabled()
+  })
+
+  it("清理后不再使用跨页缓存的已删除记录进行对比", async () => {
+    const user = userEvent.setup()
+    vi.mocked(cleanLogs).mockResolvedValueOnce({ deleted_count: 20 })
+    mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
+      .mockResolvedValueOnce({ ...response([log({ ID: 1 })]), total: 21, pages: 2 })
+    renderPage()
+    await user.click(await screen.findByRole("checkbox", { name: "选择 #42 用于对比" }))
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await user.click(await screen.findByRole("checkbox", { name: "选择 #1 用于对比" }))
+    await user.click(screen.getByRole("button", { name: "清理日志" }))
+    fireEvent.change(screen.getByPlaceholderText("输入保留条数"), { target: { value: "1" } })
+    await user.click(screen.getByRole("button", { name: "确定清理" }))
+    await screen.findByText(/历史 1 条，第 1 \/ 1 页/)
+    expect(screen.queryByText("已选 2/6 项")).not.toBeInTheDocument()
+  })
+
+  it("说明全局范围和保留值，失败保留输入，重试成功才关闭", async () => {
+    vi.mocked(cleanLogs).mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce({ deleted_count: 4 })
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button", { name: "清理日志" }))
+    const dialog = screen.getByRole("dialog")
+    expect(dialog).toHaveTextContent(/所有项目.*不受.*筛选.*IO.*不可撤销/)
+    expect(dialog).toHaveTextContent("保留最近 1000 条")
+    await user.click(screen.getByRole("button", { name: "保留天数" }))
+    const input = screen.getByPlaceholderText("输入保留天数")
+    fireEvent.change(input, { target: { value: "17" } })
+    expect(dialog).toHaveTextContent("保留最近 17 天")
+    const confirm = screen.getByRole("button", { name: "确定清理" })
+    await user.click(confirm)
+    expect(cleanLogs).toHaveBeenCalledWith({ type: "days", value: 17 })
+    expect(await screen.findByRole("alert")).toHaveTextContent(/清理失败.*重试/)
+    expect(input).toHaveValue("17")
+    await user.click(confirm)
+    expect(cleanLogs).toHaveBeenCalledTimes(2)
+    expect(dialog).not.toBeInTheDocument()
+  })
+})
+
+describe("日志页 · 刷新和对比", () => {
+  it("在途截断时展示完整计数与当前样本量，不影响历史分页", async () => {
+    mocked.getLogs.mockResolvedValue({ ...response([log({ ID: 1, Status: "running" }), log()]),
+      total: 25, pages: 2, inflight_total: 101 })
+    renderPage()
+    await screen.findAllByText("deepseek-chat")
+    expect(screen.getByText(/历史 25 条，第 1 \/ 2 页/)).toBeInTheDocument()
+    expect(screen.getByText(/在途 101 条.*仅展示最新 1 条.*缩小筛选/)).toBeInTheDocument()
+  })
+
+  it("详情随同 ID 更新，离页后显示最后一次快照", async () => {
+    mocked.getLogs.mockResolvedValueOnce(response([log({ Status: "running" })]))
+      .mockResolvedValueOnce(response([log({ Name: "completed" })]))
+      .mockResolvedValueOnce(response([log({ ID: 99 })]))
+    renderPage()
+    const refresh = screen.getByRole("button", { name: "刷新" })
+    await userEvent.click(await screen.findByRole("button", { name: "日志详情: 42" }))
+    const sheet = screen.getByRole("dialog")
+    expect(sheet).toHaveAccessibleDescription(/在途/)
+    fireEvent.click(refresh)
+    await waitFor(() => expect(sheet).toHaveAccessibleDescription(/成功.*completed/))
+    fireEvent.click(refresh)
+    await waitFor(() => expect(sheet).toHaveAccessibleDescription(/completed.*快照/))
+  })
+
+  it("仅在途时仍展示行，历史为零且表头禁用未选中", async () => {
+    mocked.getLogs.mockResolvedValue({ ...response([]), data: [log({ Status: "running" })] })
+    renderPage()
+    await screen.findByText("deepseek-chat")
+    const header = within(screen.getAllByRole("row")[0]).getByRole("checkbox")
+    expect(header).not.toBeChecked()
+    expect(header).toBeDisabled()
+    expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()
+    expect(screen.getByText(/历史 0 条/)).toBeInTheDocument()
+    expect(screen.getByText(/在途 1 条/)).toBeInTheDocument()
+    expect(screen.queryByText(/1\s*\/\s*0/)).not.toBeInTheDocument()
+  })
+
+  it("跨页最多选六条，部分选中时表头只清除本页", async () => {
+    const warning = vi.spyOn(toast, "warning")
+    const user = userEvent.setup()
+    mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
+      .mockResolvedValueOnce({ ...response(Array.from({ length: 7 }, (_, ID) => log({ ID: ID + 1 }))), total: 21, pages: 2 })
+    renderPage()
+    await user.click(await screen.findByRole("checkbox", { name: "选择 #42 用于对比" }))
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await screen.findByRole("checkbox", { name: "选择 #1 用于对比" })
+    const header = within(screen.getAllByRole("row")[0]).getByRole("checkbox")
+    await user.click(header)
+    expect(screen.getByText("已选 6/6 项")).toBeInTheDocument()
+    expect(warning).toHaveBeenCalledWith("最多对比 6 项")
+    expect(header).toBePartiallyChecked()
+    expect(header).toHaveAccessibleName(/清除本页/)
+    await user.click(header)
+    expect(screen.getByText("已选 1/6 项")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "移除 #42" })).toBeInTheDocument()
+    warning.mockRestore()
+  })
 })
 
 describe("日志页 · 加载", () => {
@@ -133,6 +252,7 @@ describe("日志页 · 空", () => {
     renderPage()
 
     expect(await screen.findByText(NO_DATA)).toBeInTheDocument()
+    expect(screen.queryByText(/1\s*\/\s*0/)).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "清空筛选" })).not.toBeInTheDocument()
   })
 })
@@ -173,6 +293,7 @@ describe("日志页 · 错误", () => {
     await user.click(screen.getByRole("button", { name: "刷新" }))
 
     expect(await screen.findByText("这次没取到，下面是上一次的结果")).toBeInTheDocument()
+    expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeDisabled()
     // 旧行仍在，但读者已经知道它不是这次取回来的
     expect(screen.getByText("deepseek-chat")).toBeInTheDocument()
     expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()

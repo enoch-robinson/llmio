@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { Button } from "@/components/ui/button"
@@ -63,14 +63,14 @@ export function QuotaItemDialog({
   onChange: (patch: QuotaOverridePatch) => void
 }) {
   const { t } = useTranslation(["quota", "common"])
-  const [label, setLabel] = useState(override.label ?? "")
-  const [format, setFormat] = useState(override.format ?? "")
-
-  useEffect(() => {
-    if (!open) return
-    setLabel(override.label ?? "")
-    setFormat(override.format ?? "")
-  }, [open, override])
+  const [draft, setDraft] = useState(() => ({
+    label: override.label ?? "",
+    format: override.format ?? "",
+    chartStyle: override.chartStyle ?? null,
+    hidden: !!override.hidden,
+  }))
+  const { label, format } = draft
+  const setFormat = (format: string) => setDraft({ ...draft, format })
 
   // 预览里的名称也要反映正在编辑的值，否则改了名字预览不动，很困惑
   const previewItem: QuotaItem = { ...item, label: label || item.label }
@@ -78,9 +78,9 @@ export function QuotaItemDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{t("item.title")}</DialogTitle>
+          <DialogTitle className="px-5 leading-snug sm:ps-0">{t("item.title")}</DialogTitle>
           <DialogDescription>
             {source.name} · {item.label}
           </DialogDescription>
@@ -89,9 +89,10 @@ export function QuotaItemDialog({
         <div className="flex flex-col gap-4 py-2">
           <Row label={t("item.display_name")}>
             <Input
+              aria-label={t("item.display_name")}
               value={label}
               placeholder={item.label}
-              onChange={(e) => setLabel(e.target.value)}
+              onChange={(e) => setDraft({ ...draft, label: e.target.value })}
             />
           </Row>
 
@@ -100,6 +101,7 @@ export function QuotaItemDialog({
               {t("item.format")}
             </span>
             <Input
+              aria-label={t("item.format")}
               className="reading"
               value={format}
               placeholder={item.format || defaultFormat(item)}
@@ -117,7 +119,7 @@ export function QuotaItemDialog({
                     "hover:bg-accent focus-visible:ring-ring/50 focus-visible:ring-[3px] focus-visible:outline-none"
                   )}
                   title={t(`item.token_${tok.key}` as never, { defaultValue: tok.token })}
-                  onClick={() => setFormat((f) => f + tok.token)}
+                  onClick={() => setFormat(format + tok.token)}
                 >
                   {tok.token}
                 </button>
@@ -126,7 +128,7 @@ export function QuotaItemDialog({
               <button
                 type="button"
                 className="reading rounded-sm border border-border px-1.5 py-0.5 text-[11px] hover:bg-accent"
-                onClick={() => setFormat((f) => f + "{used:2}")}
+                onClick={() => setFormat(format + "{used:2}")}
               >
                 {"{used:2}"}
               </button>
@@ -146,12 +148,12 @@ export function QuotaItemDialog({
           */}
           <Row label={t("item.chart_style")}>
             <Select
-              value={override.chartStyle ?? "__inherit"}
+              value={draft.chartStyle ?? "__inherit"}
               onValueChange={(v) =>
-                onChange({ chartStyle: v === "__inherit" ? null : (v as QuotaChartStyle) })
+                setDraft({ ...draft, chartStyle: v === "__inherit" ? null : (v as QuotaChartStyle) })
               }
             >
-              <SelectTrigger className="w-48">
+              <SelectTrigger aria-label={t("item.chart_style")} className="w-full sm:max-w-48">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -168,8 +170,9 @@ export function QuotaItemDialog({
           <Row label={t("item.hidden")}>
             <div className="flex items-center gap-2">
               <Switch
-                checked={!!override.hidden}
-                onCheckedChange={(v) => onChange({ hidden: v })}
+                aria-label={t("item.hidden")}
+                checked={draft.hidden}
+                onCheckedChange={(hidden) => setDraft({ ...draft, hidden })}
               />
               <span className="text-[11px] text-muted-foreground">
                 {t("item.hidden_hint")}
@@ -199,7 +202,7 @@ export function QuotaItemDialog({
             </Button>
             <Button
               onClick={() => {
-                onChange({ label, format })
+                onChange(draft)
                 onOpenChange(false)
               }}
             >
@@ -214,7 +217,7 @@ export function QuotaItemDialog({
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[7rem_1fr] items-center gap-3">
+    <div className="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3">
       <span className="text-xs font-medium text-muted-foreground">{label}</span>
       <div className="min-w-0">{children}</div>
     </div>

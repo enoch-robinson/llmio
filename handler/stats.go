@@ -38,7 +38,11 @@ func Stats(c *gin.Context) {
 		common.InternalServerError(c, "Failed to compute stats: "+err.Error())
 		return
 	}
-	common.Success(c, res)
+	// 独立的实时读数，不受历史窗口或筛选影响，也不改变 KPI、趋势和下钻口径。
+	common.Success(c, struct {
+		*service.StatsResult
+		LiveInFlight int `json:"liveInFlight"`
+	}{StatsResult: res, LiveInFlight: service.RunningLogCount()})
 }
 
 // StatsGranularities 返回受支持的分桶档位，供前端下拉使用。

@@ -583,7 +583,7 @@ export default function QuotaPage() {
         )}
       </PageContent>
 
-      {/* ---- 对话框 ---- */}
+      {/* 每次打开时挂载并初始化草稿；后台刷新替换配置对象不应重置编辑内容。 */}
       {editorOpen && (
         <QuotaEditorDialog
           open

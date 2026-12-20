@@ -186,9 +186,9 @@ func GetRequestLogs(c *gin.Context) {
 		return
 	}
 
-	// 在途请求只活在内存里、还没落库（见 service/recorder.go）。把它们并进**第一页**的
-	// 顶部：它们是最新发生的，且 id 一定大于所有已落库的行。其余页不受影响——分页
-	// 语义仍以持久化行为准，只是第一页多带几条"正在跑"的。
+	// page_size、total 和 pages 只描述已落库的日志。第一页额外附带在途预览，
+	// 不挤掉下一页 OFFSET 会跳过的历史行；高并发时限制预览大小，保留真实计数。
+	inflightTotal := 0
 	if params.Page == 1 && !fromSet && !toSet {
 		running := service.RunningLogs()
 		if len(running) > 0 {
@@ -201,11 +201,8 @@ func GetRequestLogs(c *gin.Context) {
 			slices.SortFunc(running, func(a, b models.ChatLog) int {
 				return cmp.Compare(b.ID, a.ID)
 			})
-			logs = append(running, logs...)
-			if len(logs) > params.PageSize {
-				logs = logs[:params.PageSize]
-			}
-			total += int64(len(running))
+			inflightTotal = len(running)
+			logs = append(running[:min(inflightTotal, common.MaxPageSize)], logs...)
 		}
 	}
 
@@ -232,8 +229,13 @@ func GetRequestLogs(c *gin.Context) {
 		})
 	}
 
-	response := common.NewPaginationResponse(wrapLogs, total, params)
-	common.Success(c, response)
+	common.Success(c, struct {
+		common.PaginationResponse
+		InflightTotal int `json:"inflight_total"`
+	}{
+		PaginationResponse: common.NewPaginationResponse(wrapLogs, total, params),
+		InflightTotal:      inflightTotal,
+	})
 }
 
 func GetChatIO(c *gin.Context) {
@@ -324,11 +326,12 @@ func CleanLogs(c *gin.Context) {
 
 	switch req.Type {
 	case "count":
+		// 只查第 N 新的 ID。少于 N 条时查不到阈值，无需把整批 ID 读入内存。
 		var minID uint
 		if err := models.DB.Model(&models.ChatLog{}).
+			Select("id").
 			Order("id DESC").
-			Limit(req.Value).
-			Pluck("id", &[]uint{}).
+			Offset(req.Value - 1).Limit(1).
 			Scan(&minID).Error; err != nil {
 			common.InternalServerError(c, "Failed to query min ID: "+err.Error())
 			return
@@ -352,6 +355,11 @@ func CleanLogs(c *gin.Context) {
 		deletedCount = result.RowsAffected
 
 	case "days":
+		// 限制手动清理的日期偏移，避免极大整数在 AddDate 中回绕。
+		if req.Value > 365000 {
+			common.BadRequest(c, "Retention must not exceed 365000 days")
+			return
+		}
 		count, err := service.CleanLogsByDays(c.Request.Context(), req.Value)
 		if err != nil {
 			common.InternalServerError(c, "Failed to delete logs: "+err.Error())

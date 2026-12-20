@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
@@ -96,6 +98,45 @@ func queryLogPage(t *testing.T, rawQuery string) ([]uint, int64, int) {
 	}
 	slices.Sort(ids)
 	return ids, env.Data.Total, env.Code
+}
+
+func TestCleanLogsRetention(t *testing.T) {
+	setupLogsHandlerDB(t)
+	if err := models.DB.AutoMigrate(&models.ChatIO{}, &models.LogCleanupRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.DB.Exec("INSERT INTO chat_ios (log_id) SELECT id FROM chat_logs").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body    string
+		code    int
+		wantIDs []uint
+	}{
+		{`{"type":"days","value":9007199254740991}`, 400, []uint{1, 2, 3, 4, 5}},
+		{`{"type":"count","value":1000}`, 200, []uint{1, 2, 3, 4, 5}},
+		{`{"type":"count","value":3}`, 200, []uint{3, 4, 5}},
+		{`{"type":"count","value":1}`, 200, []uint{5}},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/logs/cleanup", strings.NewReader(tc.body))
+		CleanLogs(c)
+		var env struct{ Code int }
+		decodeEnvelope(t, w, &env)
+		if env.Code != tc.code {
+			t.Errorf("%s: code=%d, want %d", tc.body, env.Code, tc.code)
+		}
+		for table, column := range map[string]string{"chat_logs": "id", "chat_ios": "log_id"} {
+			var ids []uint
+			if err := models.DB.Table(table).Order(column).Pluck(column, &ids).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(ids, tc.wantIDs) {
+				t.Fatalf("%s: %s=%v, want %v", tc.body, table, ids, tc.wantIDs)
+			}
+		}
+	}
 }
 
 func TestGetRequestLogsFilters(t *testing.T) {
@@ -303,7 +344,7 @@ func TestGetProviderModelList(t *testing.T) {
 }
 
 // 在途请求还没落库，但必须出现在第一页：它们是最新发生的，也是用户最想看到
-// "正在跑"的那几条。这里钉住：并进来、排在持久化行之前（id 更大）、总数被加进去。
+// "正在跑"的那几条。它们单独计数，不占用历史分页名额。
 func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
 	setupLogsHandlerDB(t)
 
@@ -320,7 +361,7 @@ func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=10", nil)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=2", nil)
 	GetRequestLogs(c)
 
 	var env struct {
@@ -330,7 +371,9 @@ func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
 				ID     uint   `json:"ID"`
 				Status string `json:"Status"`
 			} `json:"data"`
-			Total int64 `json:"total"`
+			Total         int64 `json:"total"`
+			Pages         int64 `json:"pages"`
+			InflightTotal int   `json:"inflight_total"`
 		} `json:"data"`
 	}
 	decodeEnvelope(t, w, &env)
@@ -344,9 +387,42 @@ func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
 	if env.Data.Data[0].Status != string(consts.StatusRunning) {
 		t.Fatalf("在途行状态 = %q, want running", env.Data.Data[0].Status)
 	}
-	// 5 条历史 + 1 条在途
-	if env.Data.Total != 6 {
-		t.Fatalf("total = %d, want 6（历史 5 + 在途 1）", env.Data.Total)
+	if len(env.Data.Data) != 3 || env.Data.Data[1].ID != 5 || env.Data.Data[2].ID != 4 {
+		t.Fatalf("第一页应包含在途行及完整历史页，实得 %v", env.Data.Data)
+	}
+	if env.Data.Total != 5 || env.Data.Pages != 3 || env.Data.InflightTotal != 1 {
+		t.Fatalf("历史分页与在途数量应分开统计，实得 %+v", env.Data)
+	}
+	ids, total, _ := queryLogPage(t, "page=2&page_size=2")
+	if !slices.Equal(ids, []uint{2, 3}) || total != 5 {
+		t.Fatalf("翻页后不应漏行或改变总数：%v total=%d", ids, total)
+	}
+}
+
+func TestGetRequestLogsBoundsInflightPreview(t *testing.T) {
+	setupLogsHandlerDB(t)
+	for i := range common.MaxPageSize + 1 {
+		id := uint(1000 + i)
+		if err := service.BeginLogAt(id, models.ChatLog{}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { service.AbandonLog(id) })
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page_size=1&status=running", nil)
+	GetRequestLogs(c)
+	var env struct {
+		Data struct {
+			Data          []struct{ ID uint } `json:"data"`
+			InflightTotal int                 `json:"inflight_total"`
+			Total         int64               `json:"total"`
+		} `json:"data"`
+	}
+	decodeEnvelope(t, w, &env)
+	if env.Data.Total != 0 || env.Data.InflightTotal != common.MaxPageSize+1 ||
+		len(env.Data.Data) != common.MaxPageSize || env.Data.Data[0].ID != 1000+common.MaxPageSize {
+		t.Fatalf("仅预览最新在途行，但保留精确计数：%+v", env.Data)
 	}
 }
 
@@ -449,8 +525,8 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 			if want := []uint{inflightID}; !slices.Equal(ids, want) {
 				t.Fatalf("结果应为 %v，实得 %v", want, ids)
 			}
-			if total != 1 {
-				t.Fatalf("total = %d, want 1", total)
+			if total != 0 {
+				t.Fatalf("仅命中在途时历史 total = %d, want 0", total)
 			}
 		})
 	}

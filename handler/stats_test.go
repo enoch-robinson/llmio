@@ -374,6 +374,34 @@ func TestStatsHandler(t *testing.T) {
 	}
 }
 
+func TestStatsLiveCountIndependentOfHistory(t *testing.T) {
+	setupHandlerDB(t)
+	const id = 333
+	if err := service.BeginLogAt(id, models.ChatLog{Name: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.AbandonLog(id) })
+
+	for _, want := range []int{1, 0} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/metrics/stats?from=1&to=60", nil)
+		Stats(c)
+		var env struct {
+			Data struct {
+				LiveInFlight *int        `json:"liveInFlight"`
+				KPI          service.KPI `json:"kpi"`
+			} `json:"data"`
+		}
+		decodeEnvelope(t, w, &env)
+		if env.Data.LiveInFlight == nil || *env.Data.LiveInFlight != want ||
+			env.Data.KPI.Total != 0 || env.Data.KPI.Running != 0 {
+			t.Fatalf("期望实时在途 %d 且历史为空，实得 %s", want, w.Body.String())
+		}
+		service.AbandonLog(id)
+	}
+}
+
 func TestStatsHandlerBadRequest(t *testing.T) {
 	setupHandlerDB(t)
 

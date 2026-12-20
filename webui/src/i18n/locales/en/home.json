@@ -5,7 +5,7 @@
   "loading": "Loading overview",
   "loading_chart": "Loading chart...",
   "in_flight": "In flight",
-  "in_flight_hint": "Requests still being processed right now",
+  "in_flight_hint": "Active requests across the gateway at last refresh, regardless of time range",
   "range": {
     "label": "Time range",
     "today": "Today",
@@ -88,6 +88,7 @@
     "tokens": "Output tokens"
   },
   "empty": {
+    "no_history": "No requests recorded in this range yet",
     "no_data": "No requests in this range",
     "no_data_hint": "Try another range, or check whether the gateway has traffic yet"
   },

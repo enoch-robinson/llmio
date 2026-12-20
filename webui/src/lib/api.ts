@@ -591,6 +591,8 @@ export interface StatsLogRow {
 }
 
 export interface StatsResult {
+  /** 网关当前的在途数量，独立于历史窗口与筛选。旧服务端不返回此字段。 */
+  liveInFlight?: number;
   generatedAt: number;
   bucketMs: number;
   /** 命中单次扫描上限时为 true，说明时间窗太宽，数字可能不完整 */
@@ -811,7 +813,10 @@ export interface ChatIO {
 }
 
 export interface LogsResponse {
+  /** 无时间范围的第一页会额外前置至多 100 条在途记录，不计入历史分页。 */
   data: ChatLog[];
+  /** 符合条件的在途总数（仅在第一页无时间范围时统计）。 */
+  inflight_total?: number;
   total: number;
   page: number;
   page_size: number;

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -204,6 +204,24 @@ beforeEach(async () => {
   mocked.getConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
+})
+
+describe("模型路由页 · 筛选标签", () => {
+  it("模型列表按可见标签定位搜索与策略", async () => {
+    renderPage()
+    await table()
+    expect(screen.getByRole("textbox", { name: "搜索" })).toBeVisible()
+    expect(screen.getByRole("combobox", { name: "负载策略" })).toBeVisible()
+  })
+
+  it("关联列表按可见标签定位搜索与三个下拉框", async () => {
+    renderPage("/model-providers?modelId=1")
+    await table()
+    expect(screen.getByRole("textbox", { name: "搜索提供商" })).toBeVisible()
+    for (const name of ["快速切换模型", "提供商类型", "权重排序"]) {
+      expect(screen.getByRole("combobox", { name })).toBeVisible()
+    }
+  })
 })
 
 describe("模型路由页 · 加载", () => {
@@ -634,6 +652,23 @@ describe("模型表单 · 优先同协议", () => {
     )
   })
 
+  it("关掉并保存后再次编辑，仍然关闭且不会改回开启", async () => {
+    mocked.updateModel.mockResolvedValue(model({ PreferDirect: false }))
+    renderPage()
+    const user = await openEdit()
+    await user.click(await screen.findByRole("checkbox", { name: SWITCH }))
+    await user.click(screen.getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(mocked.updateModel).toHaveBeenCalledWith(1, expect.objectContaining({ prefer_direct: false }))
+
+    const next = await openEdit()
+    expect(await screen.findByRole("checkbox", { name: SWITCH })).not.toBeChecked()
+    await next.click(screen.getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModel).toHaveBeenNthCalledWith(
+      2, 1, expect.objectContaining({ prefer_direct: false })
+    ))
+  })
+
   it("明确关掉过的模型：打开时没勾，原样跟着 false 提交", async () => {
     mocked.getModelOptions.mockResolvedValue([model({ PreferDirect: false })])
     mocked.updateModel.mockResolvedValue(model())
@@ -646,6 +681,40 @@ describe("模型表单 · 优先同协议", () => {
     await waitFor(() =>
       expect(mocked.updateModel).toHaveBeenCalledWith(1, expect.objectContaining({ prefer_direct: false }))
     )
+  })
+})
+
+describe("关联表单 · 额外请求体参数", () => {
+  it("拒绝无效 JSON 和非对象，保留草稿，修正后提交对象", async () => {
+    mocked.getModelProviders.mockResolvedValue([association()])
+    mocked.updateModelProvider.mockResolvedValue(association())
+    const { user, dialog } = await openAssociationDialog()
+    const field = within(dialog).getByLabelText("额外请求体参数")
+    const save = within(dialog).getByRole("button", { name: "更新" })
+    for (const draft of ['{"a":', "[]", "null", "false", "1", '"abc"']) {
+      fireEvent.change(field, { target: { value: draft } })
+      await user.click(save)
+      expect(mocked.updateModelProvider).not.toHaveBeenCalled()
+      expect(field).toHaveValue(draft)
+      expect(field).toBeInvalid()
+      expect(within(dialog).getByText("请输入有效的 JSON 对象，或留空以清除。")).toBeVisible()
+    }
+    fireEvent.change(field, { target: { value: '{"a":[false,1]}' } })
+    await user.click(save)
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledWith(
+      101, expect.objectContaining({ extra_body: { a: [false, 1] } })
+    ))
+  })
+
+  it("留空可清除已有参数", async () => {
+    mocked.getModelProviders.mockResolvedValue([association({ ExtraBody: { a: true } })])
+    mocked.updateModelProvider.mockResolvedValue(association())
+    const { user, dialog } = await openAssociationDialog()
+    fireEvent.change(within(dialog).getByLabelText("额外请求体参数"), { target: { value: "  " } })
+    await user.click(within(dialog).getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledWith(
+      101, expect.objectContaining({ extra_body: {} })
+    ))
   })
 })
 

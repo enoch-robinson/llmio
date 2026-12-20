@@ -15,7 +15,7 @@ import { StatusMark } from "@/components/status-mark"
 import { ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -84,6 +84,7 @@ export default function LogsPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [total, setTotal] = useState(0)
+  const [inflightTotal, setInflightTotal] = useState<number>()
   const [pages, setPages] = useState(0)
   const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null)
   const requestIdRef = useRef(0)
@@ -175,6 +176,10 @@ export default function LogsPage() {
   const [cleanValue, setCleanValue] = useState("1000")
   const [isCleanDialogOpen, setIsCleanDialogOpen] = useState(false)
   const [cleanLoading, setCleanLoading] = useState(false)
+  const [cleanFailed, setCleanFailed] = useState(false)
+  const retention = /^[1-9][0-9]*$/.test(cleanValue) ? Number(cleanValue) : NaN
+  const retentionLimit = cleanType === "days" ? 365000 : Number.MAX_SAFE_INTEGER
+  const validRetention = Number.isSafeInteger(retention) && retention <= retentionLimit
 
   /**
    * 对比选中项。用 Map 而非 Set 保存整条记录：
@@ -253,7 +258,9 @@ export default function LogsPage() {
         const result = await getLogs(page, pageSize, logsFilters)
         if (requestIdRef.current !== requestId) return
         setLogs(result.data)
+        setDetailLog((current) => current && (result.data.find((log) => log.ID === current.ID) ?? current))
         setTotal(result.total)
+        setInflightTotal(result.inflight_total)
         setPages(result.pages)
         setLoadedQueryKey(keyAtStart)
         setLoadError(null)
@@ -289,49 +296,50 @@ export default function LogsPage() {
     void fetchLogs(true)
   })
 
-  const toggleSelect = useCallback(
-    (log: ChatLog) => {
-      setSelected((prev) => {
-        const next = new Map(prev)
-        if (next.has(log.ID)) {
-          next.delete(log.ID)
-          return next
-        }
-        if (next.size >= MAX_COMPARE) {
-          // 达到上限时明确告知，而不是静默忽略点击
-          toast.warning(t("compare.limit", { max: MAX_COMPARE }))
-          return prev
-        }
-        next.set(log.ID, log)
-        return next
-      })
-    },
-    [t]
-  )
+  const isCurrentPage = loadedQueryKey === queryKey && loadError === null
+  const freshLogs = isCurrentPage ? logs : []
+  const runningShown = freshLogs.filter((log) => log.Status === "running").length
+  const runningTotal = inflightTotal ?? runningShown
+  const selectableLogs = freshLogs.filter((log) => log.Status === "success")
+  const selectedOnPage = selectableLogs.filter((log) => selected.has(log.ID)).length
+  const partiallySelected = selectedOnPage > 0 && selectedOnPage < selectableLogs.length
+  const pageSelectionLabel = selectedOnPage
+    ? t("compare.clear_page")
+    : t("compare.select_all", { max: MAX_COMPARE })
+
+  const toggleSelection = (rows: ChatLog[], clear: boolean) => {
+    const next = new Map(selected)
+    for (const log of rows) {
+      if (clear) next.delete(log.ID)
+      else if (next.size < MAX_COMPARE) next.set(log.ID, log)
+      else {
+        toast.warning(t("compare.limit", { max: MAX_COMPARE }))
+        break
+      }
+    }
+    setSelected(next)
+  }
 
   const compareIds = useMemo(() => [...selected.keys()].join(","), [selected])
 
   const handleCleanLogs = async () => {
-    const value = parseInt(cleanValue, 10)
-    if (Number.isNaN(value) || value <= 0) return
+    if (!validRetention || cleanLoading) return
 
+    setCleanFailed(false)
     setCleanLoading(true)
     try {
-      const result = await cleanLogs({ type: cleanType, value })
+      const result = await cleanLogs({ type: cleanType, value: retention })
       toast.success(t("clean.success", { count: result.deleted_count }))
-      void fetchLogs()
+      setIsCleanDialogOpen(false)
+      if (result.deleted_count > 0) setSelected(new Map())
+      if (page > 1 && result.deleted_count > 0) patchParams({ page: 1 })
+      else void fetchLogs()
     } catch {
-      toast.error(t("clean.failed"))
+      setCleanFailed(true)
     } finally {
       setCleanLoading(false)
-      setIsCleanDialogOpen(false)
     }
   }
-
-  /** 只有成功请求可参与对比——失败请求没有可比较的输出内容。 */
-  const selectable = (log: ChatLog) => log.Status === "success"
-  const allOnPageSelected = logs.length > 0 && logs.filter(selectable).every((l) => selected.has(l.ID))
-  const freshLogs = loadedQueryKey === queryKey && loadError === null ? logs : []
 
   const analysisFilterEntries = useMemo(() => {
     if (!analysis) return []
@@ -565,7 +573,10 @@ export default function LogsPage() {
           </Button>
           {!analysis && (
             <Button
-              onClick={() => setIsCleanDialogOpen(true)}
+              onClick={() => {
+                setCleanFailed(false)
+                setIsCleanDialogOpen(true)
+              }}
               variant="outline"
               size="icon"
               className="size-8"
@@ -611,7 +622,7 @@ export default function LogsPage() {
                 <button
                   type="button"
                   className="rounded-sm text-muted-foreground hover:text-foreground"
-                  onClick={() => toggleSelect(l)}
+                  onClick={() => toggleSelection([l], true)}
                   aria-label={t("compare.remove", { id: l.ID })}
                 >
                   <X className="size-3" aria-hidden="true" />
@@ -644,25 +655,11 @@ export default function LogsPage() {
                   <TableHead key={col.id} className={cn(col.headClass)}>
                     {col.id === "select" ? (
                       <Checkbox
-                        checked={allOnPageSelected}
-                        onCheckedChange={(v) => {
-                          if (v) {
-                            setSelected((prev) => {
-                              const next = new Map(prev)
-                              for (const l of logs) {
-                                if (selectable(l) && next.size < MAX_COMPARE) next.set(l.ID, l)
-                              }
-                              return next
-                            })
-                          } else {
-                            setSelected((prev) => {
-                              const next = new Map(prev)
-                              for (const l of logs) next.delete(l.ID)
-                              return next
-                            })
-                          }
-                        }}
-                        aria-label={t("compare.select_all")}
+                        checked={partiallySelected ? "indeterminate" : selectedOnPage > 0}
+                        disabled={selectableLogs.length === 0}
+                        onCheckedChange={() => toggleSelection(selectableLogs, selectedOnPage > 0)}
+                        aria-label={pageSelectionLabel}
+                        title={pageSelectionLabel}
                       />
                     ) : col.labelKey ? (
                       t(col.labelKey as never)
@@ -687,8 +684,8 @@ export default function LogsPage() {
                           <TableCell key={col.id} onClick={(e) => e.stopPropagation()}>
                             <Checkbox
                               checked={isSelected}
-                              disabled={!selectable(log)}
-                              onCheckedChange={() => toggleSelect(log)}
+                              disabled={!isCurrentPage || log.Status !== "success"}
+                              onCheckedChange={() => toggleSelection([log], isSelected)}
                               aria-label={t("compare.select_row", { id: log.ID })}
                             />
                           </TableCell>
@@ -786,8 +783,17 @@ export default function LogsPage() {
       </div>
 
       <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-2">
-        <div className="text-sm whitespace-nowrap text-muted-foreground">
-          {t("common:pagination.summary", { total, page, pages })}
+        <div className="flex flex-wrap gap-x-3 text-sm text-muted-foreground">
+          {isCurrentPage && (
+            <>
+              <span>{pages > 0 ? t("history_pages", { total, page, pages }) : t("history_empty")}</span>
+              {runningTotal > 0 && (
+                <span>{runningTotal > runningShown
+                  ? t("inflight_limited", { total: runningTotal, shown: runningShown })
+                  : t("inflight", { total: runningTotal })}</span>
+              )}
+            </>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <Select value={String(pageSize)} onValueChange={(v) => patchParams({ pageSize: Number(v), page: 1 })}>
@@ -829,23 +835,24 @@ export default function LogsPage() {
 
       <LogDetailSheet log={detailLog} peers={freshLogs} onClose={() => setDetailLog(null)} />
 
-      <Dialog open={isCleanDialogOpen} onOpenChange={setIsCleanDialogOpen}>
-        {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
-            在控制台告警，而告警多了就没人看了。 */}
-        <DialogContent className="w-[92vw] sm:max-w-md" aria-describedby={undefined}>
+      <Dialog open={isCleanDialogOpen} onOpenChange={(open) => !cleanLoading && setIsCleanDialogOpen(open)}>
+        <DialogContent className="w-[92vw] sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("clean.title")}</DialogTitle>
+            <DialogDescription>{t("clean.scope")}</DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="flex gap-2">
               {(["count", "days"] as const).map((type) => (
                 <Button
                   key={type}
+                  disabled={cleanLoading}
                   variant={cleanType === type ? "default" : "outline"}
                   aria-pressed={cleanType === type}
                   size="sm"
                   className="flex-1 border dark:border-input"
                   onClick={() => {
+                    setCleanFailed(false)
                     setCleanType(type)
                     setCleanValue(type === "count" ? "1000" : "30")
                   }}
@@ -856,25 +863,36 @@ export default function LogsPage() {
             </div>
             <div className="flex items-center gap-2">
               <Input
-                type="number"
-                min="1"
+                inputMode="numeric"
+                disabled={cleanLoading}
+                aria-invalid={!validRetention}
+                aria-label={cleanType === "count" ? t("clean.by_count") : t("clean.by_days")}
                 value={cleanValue}
-                onChange={(e) => setCleanValue(e.target.value)}
+                onChange={(e) => {
+                  setCleanFailed(false)
+                  setCleanValue(e.target.value)
+                }}
                 placeholder={cleanType === "count" ? t("clean.count_placeholder") : t("clean.days_placeholder")}
               />
               <span className="text-sm whitespace-nowrap text-muted-foreground">
                 {cleanType === "count" ? t("clean.count_unit") : t("clean.days_unit")}
               </span>
             </div>
+            <p aria-live="polite" className={cn("text-sm", !validRetention && "text-status-critical-ink")}>
+              {validRetention
+                ? t(cleanType === "count" ? "clean.keep_count" : "clean.keep_days", { value: cleanValue })
+                : t("clean.invalid", { max: retentionLimit })}
+            </p>
+            {cleanFailed && <p role="alert" className="text-sm text-status-critical-ink">{t("clean.failed")}</p>}
           </div>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" onClick={() => setIsCleanDialogOpen(false)}>
+            <Button variant="outline" disabled={cleanLoading} onClick={() => setIsCleanDialogOpen(false)}>
               {t("clean.cancel")}
             </Button>
             <Button
               variant="destructive"
               onClick={handleCleanLogs}
-              disabled={cleanLoading || !cleanValue || parseInt(cleanValue, 10) <= 0}
+              disabled={cleanLoading || !validRetention}
             >
               {cleanLoading ? t("clean.confirming") : t("clean.confirm")}
             </Button>

@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
@@ -75,9 +75,12 @@ export default function Home() {
   const [prefs, setPrefs] = useState(() => readUiPrefs())
   const range = prefs.homeRange
   const sec = refreshSecFor(prefs, "home", HOME_REFRESH_SECONDS)
-  const [stats, setStats] = useState<StatsResult | null>(null)
+  const [snapshot, setSnapshot] = useState<{ range: HomeRange; stats: StatsResult } | null>(null)
+  const request = useRef<AbortController | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  // 新时间窗请求尚未完成时，不将上一个窗口的数据当作当前结果展示。
+  const stats = snapshot?.range === range || (loadError && !loading) ? snapshot?.stats : undefined
   /**
    * "有没有一次取数在飞"与"上次取到是什么时候"。
    *
@@ -96,15 +99,21 @@ export default function Home() {
 
   const load = useCallback(
     async (silent = false) => {
-      // 静默取数也要置位：轮询的那一次同样在飞，图标该转
+      // 轮询不抢占用户查询；切换范围则取消之前的请求，连迟到的错误也丢弃。
+      if (silent && request.current) return
+      request.current?.abort()
+      const controller = new AbortController()
+      request.current = controller
       setRefreshing(true)
       if (!silent) setLoading(true)
       try {
-        const data = await getStats(rangeToQuery(range))
-        setStats(data)
+        const data = await getStats(rangeToQuery(range), controller.signal)
+        if (controller.signal.aborted) return
+        setSnapshot({ range, stats: data })
         setLoadError(null)
         setUpdatedAt(Date.now())
       } catch (err) {
+        if (controller.signal.aborted) return
         // 失败必须留在页面上。原先只弹一条会自己消失的 toast，而 stats 仍是 null，
         // 于是 hasData 为假、页面显示"该时间范围内没有请求"——把"没取到"说成了
         // "确实没有"，而这是打开控制台的第一屏。
@@ -112,8 +121,11 @@ export default function Home() {
         // 比保留上一次的结果更打扰人（与日志页 fetchLogs(silent) 同一口径）。
         if (!silent) setLoadError(err instanceof Error ? err.message : String(err))
       } finally {
-        setRefreshing(false)
-        if (!silent) setLoading(false)
+        if (request.current === controller) {
+          request.current = null
+          setRefreshing(false)
+          setLoading(false)
+        }
       }
     },
     [range]
@@ -121,6 +133,7 @@ export default function Home() {
 
   useEffect(() => {
     void load()
+    return () => request.current?.abort()
   }, [load])
 
   // 自动刷新走静默取数：不闪骨架、不落成错误条
@@ -128,8 +141,7 @@ export default function Home() {
     void load(true)
   })
 
-  const kpi = stats?.kpi
-  const hasData = (kpi?.total ?? 0) > 0
+  const hasData = (stats?.kpi.total ?? 0) > 0
 
   // 按实体的稳定全集分配颜色。这里用 stats.byModel 的**全部**名称（而非
   // 图表里出现的子集）作为 universe，保证筛选后颜色不漂移。
@@ -145,7 +157,7 @@ export default function Home() {
         <div
           role="radiogroup"
           aria-label={t("home:range.label")}
-          className="flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5"
+          className="grid w-full grid-cols-2 items-center gap-0.5 rounded-md border border-border bg-background p-0.5 min-[380px]:flex min-[380px]:w-auto"
         >
           {HOME_RANGES.map((key) => {
             const active = range === key
@@ -192,7 +204,7 @@ export default function Home() {
           stats 是全量聚合，10 秒档下同一份数据来回滚动很常见，分钟粒度下
           根本看不出这一轮有没有取成。
         */}
-        {updatedAt > 0 && (
+        {stats && updatedAt > 0 && (
           <span className="text-xs text-muted-foreground">
             {t("home:updated_at", { time: formatClockSeconds(updatedAt) })}
           </span>
@@ -222,7 +234,14 @@ export default function Home() {
       )}
 
       <PageContent>
-        {loading && !stats ? (
+        {stats && (hasData || !!stats.liveInFlight) && (
+          <HeroRow
+            inFlight={stats.liveInFlight}
+            inFlightLabel={t("home:in_flight")}
+            inFlightHint={t("home:in_flight_hint")}
+          />
+        )}
+        {!stats && !loadError ? (
           <div role="status" aria-busy="true" className="space-y-3">
             <span className="sr-only">{t("home:loading")}</span>
             <div className="h-20 animate-pulse rounded-lg bg-muted" />
@@ -235,6 +254,8 @@ export default function Home() {
             retryLabel={t("home:retry")}
             onRetry={() => void load()}
           />
+        ) : !hasData && stats?.liveInFlight ? (
+          <EmptyState title={t("home:empty.no_history")} />
         ) : !hasData ? (
           <EmptyState
             title={t("home:empty.no_data")}
@@ -242,13 +263,6 @@ export default function Home() {
           />
         ) : (
           <div className="space-y-3">
-            {/* 主视觉数字。全页仅此一个 ≥48px 的数字，用比例数字（tabular 会让它显松） */}
-            <HeroRow
-              inFlight={kpi!.running}
-              inFlightLabel={t("home:in_flight")}
-              inFlightHint={t("home:in_flight_hint")}
-            />
-
             <KpiRow stats={stats!} />
 
             {stats!.kpi.mixedCurrency && (
@@ -343,18 +357,18 @@ function HeroRow({
   inFlightLabel,
   inFlightHint,
 }: {
-  inFlight: number
+  inFlight: number | undefined
   inFlightLabel: string
   inFlightHint: string
 }) {
   return (
-    <Card className="py-4">
+    <Card className="mb-3 py-4">
       <CardContent className="flex flex-wrap items-end gap-x-8 gap-y-2">
         <div>
           <div className="text-xs text-muted-foreground">{inFlightLabel}</div>
           {/* 比例数字而非 tnum：等宽数字在大号时看起来松散 */}
           <div className="text-5xl font-semibold leading-none tracking-tight">
-            {formatNumber(inFlight)}
+            {inFlight === undefined ? DASH : formatNumber(inFlight)}
           </div>
           <div className="mt-1 text-xs text-muted-foreground">{inFlightHint}</div>
         </div>

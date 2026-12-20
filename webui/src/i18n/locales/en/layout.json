@@ -17,6 +17,7 @@
   },
   "sidebar": {
     "collapse": "Collapse Menu",
+    "expand": "Expand Menu",
     "open": "Open navigation",
     "close": "Close navigation"
   },

@@ -100,6 +100,7 @@ Authorization: Bearer <TOKEN>
 
 消费统计结果时请先检查：
 
+- `liveInFlight`：响应时本网关实例内存中的在途请求数，不受历史时间范围或筛选条件影响，不要将它加进 `kpi.total`。旧版服务没有此字段，不能用历史统计 `kpi.running` 替代。
 - `truncated`：为 `true` 时只统计了时间窗内最近一批请求，不要据此推算完整周期增减。
 - `kpi.mixedCurrency`：为 `true` 时该窗口没有统一计价单位。`kpi.currency` 及 KPI、趋势、分组中的 `cost` 保留原有接口值以兼容旧客户端，未进行汇率换算，不能用于展示或计算总价。可按模型与提供商进一步筛选。旧版服务缺少此标志，无法据此判断是否混币。
 - `kpi.finished`：成功率的分母，不计在途请求。为 0 时成功率不可用；无成功请求时延迟分位数也不可用。
@@ -288,7 +289,7 @@ curl -X POST http://localhost:7070/api/auth-keys \
 | `id` | 精确匹配。 |
 | `page` / `page_size` | 分页。 |
 
-任一时间边界存在时只返回已落库日志，与分析页口径一致。不带时间范围时，第一页还会纳入符合筛选的内存在途请求。
+`total`、`pages` 和 `page_size` 只描述已落库日志。任一时间边界存在时只返回已落库日志，与分析页口径一致。不带时间范围时，第一页在 `data` 数组开头额外附带至多 100 条匹配的在途请求（ID 降序），不占历史分页名额；`inflight_total` 是匹配的在途总数，其余页和指定时间范围时为 0。请按 `pages` 翻页，而不是按数组长度判断下一页。
 
 手动清理：
 
@@ -299,7 +300,7 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
   -d '{"type": "days", "value": 30}'
 ```
 
-`type` 为 `count` 或 `days`。
+`value` 为正整数。`type: "count"` 按 ID 降序保留最新的 `value` 条日志；`type: "days"` 保留最近 `value` 天（最多 365000 天）。清理作用于所有项目，忽略列表筛选，并删除对应 IO，不可撤销。
 
 ## 隐私策略与试算
 
