@@ -3,7 +3,7 @@ name: test
 # 与另外三条 workflow 的分工（db-compat.yml 顶部有同一份清单）：
 #   test.yml      每次 push 与 PR 都跑——lint、单测、覆盖率门禁、构建自检
 #   releaser.yml  仅 tag 触发——goreleaser 发 Release
-#   cicd.yml      仅 tag 触发——构建并推送 Docker 镜像
+#   cicd.yml      从 main 手动构建或发布，也支持版本 tag 发布；先检查 main 同 SHA 的 push 测试
 #   db-compat.yml 只在动到数据库层时跑——用每个历史 tag 自己的代码建库，再用当前代码升级它
 #                 （测试本身在 models/compat_db_test.go，未设置 LLMIO_COMPAT_DB 时自动 skip）
 on:

@@ -26,6 +26,7 @@
 - 如果可用 `gopls` MCP，每次代码编写完成后运行一次 `gopls` 检查，确保无诊断错误。
 
 ## 提交与 PR 指南
+- 本 Fork 在 `main` 开发，`master` 只快进同步 `upstream/master`。同步上游、清理分支或发布前先读 [维护流程](docs/fork-maintenance.md)。使用 `main` 上的 `cicd.yml`，不要创建临时构建分支。提交、推送和发布分别确认授权。
 - 沿用 Conventional Commits 前缀，如 `feat:` `fix:` `refactor:` ，必要时追加模块范围（例如 `feat(webui): adjust theme`）。
 - 每个提交聚焦单一问题，关联 Issue 或需求编号，可使用中文或英文摘要但需明确意图。
 - PR 描述应包含背景、主要变更点、验证命令输出（`go test` `pnpm run build`），前端改动附截图或录屏，并邀请相关维护者审阅。
