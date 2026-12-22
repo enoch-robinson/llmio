@@ -1,11 +1,14 @@
 package modelmeta
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"testing"
+	"time"
 )
 
 // 这一组钉的是 LiteLLM 解析器。它比 models.dev 那边多两处独有的坑：
@@ -164,6 +167,101 @@ func TestLiteLLMMissingFieldsStayNil(t *testing.T) {
 	}
 	if got := floatValue(t, e.OutputPrice); got != 3.2 {
 		t.Errorf("OutputPrice = %v，期望 3.2", got)
+	}
+}
+
+func TestLiteLLMReasoningAndPDFCapabilities(t *testing.T) {
+	cat := liteLLMCatalog(t)
+
+	sonnet := entryOf(t, cat, "anthropic", "claude-sonnet-4-5")
+	if !boolValue(t, sonnet.Reasoning) {
+		t.Error("claude-sonnet-4-5 Reasoning 期望 true（supports_reasoning）")
+	}
+	if !boolValue(t, sonnet.PDF) {
+		t.Error("claude-sonnet-4-5 PDF 期望 true（supports_pdf_input）")
+	}
+	if sonnet.ReasoningEfforts != nil || sonnet.DefaultReasoningEffort != "" {
+		t.Errorf("源未给出等级/默认值时不应猜测：efforts=%v default=%q",
+			sonnet.ReasoningEfforts, sonnet.DefaultReasoningEffort)
+	}
+
+	// 字段缺失保持 nil，不能折成 false。
+	deepseek := entryOf(t, cat, "deepseek", "deepseek-chat")
+	if deepseek.Reasoning != nil || deepseek.PDF != nil {
+		t.Errorf("缺失字段应为 nil：reasoning=%v pdf=%v", deepseek.Reasoning, deepseek.PDF)
+	}
+
+	// 只有 supports_reasoning，没有 supports_pdf_input。
+	zai := entryOf(t, cat, "zai", "zai/glm-5")
+	if !boolValue(t, zai.Reasoning) {
+		t.Error("zai/glm-5 Reasoning 期望 true")
+	}
+	if zai.PDF != nil {
+		t.Errorf("zai/glm-5 PDF = %v，缺失应为 nil", zai.PDF)
+	}
+}
+
+func TestLiteLLMReasoningExplicitLevelsAndBadTypes(t *testing.T) {
+	payload := `{
+		"acme/m1": {
+			"mode": "chat", "litellm_provider": "acme",
+			"supports_function_calling": true,
+			"supports_reasoning": false,
+			"supports_pdf_input": true,
+			"reasoning_efforts": ["low", "high"],
+			"default_reasoning_effort": "low"
+		},
+		"acme/bad": {
+			"mode": "chat", "litellm_provider": "acme",
+			"supports_vision": true,
+			"supports_reasoning": "yes",
+			"supports_pdf_input": {"x": 1},
+			"reasoning_efforts": "low",
+			"default_reasoning_effort": 123
+		},
+		"acme/supported": {
+			"mode": "chat", "litellm_provider": "acme",
+			"supported_reasoning_efforts": ["minimal", "medium"],
+			"default_reasoning_effort": "medium"
+		}
+	}`
+	cat := parseLiteLLMPayload(t, payload)
+	if cat.EntryCount != 3 {
+		t.Fatalf("EntryCount = %d，新增字段类型异常不该跳过条目", cat.EntryCount)
+	}
+
+	m1 := entryOf(t, cat, "acme", "acme/m1")
+	if m1.Reasoning == nil || *m1.Reasoning {
+		t.Errorf("acme/m1 Reasoning = %v，期望明确 false", m1.Reasoning)
+	}
+	if !boolValue(t, m1.PDF) {
+		t.Error("acme/m1 PDF 期望 true")
+	}
+	if !reflect.DeepEqual(m1.ReasoningEfforts, []string{"low", "high"}) {
+		t.Errorf("acme/m1 ReasoningEfforts = %v，期望 [low high]", m1.ReasoningEfforts)
+	}
+	if m1.DefaultReasoningEffort != "low" {
+		t.Errorf("acme/m1 DefaultReasoningEffort = %q，期望 low", m1.DefaultReasoningEffort)
+	}
+	if !boolValue(t, m1.ToolCall) {
+		t.Error("acme/m1 既有能力应保留")
+	}
+
+	bad := entryOf(t, cat, "acme", "acme/bad")
+	if bad.Reasoning != nil || bad.PDF != nil || bad.ReasoningEfforts != nil || bad.DefaultReasoningEffort != "" {
+		t.Errorf("类型异常的新字段应按未知处理：reasoning=%v pdf=%v efforts=%v default=%q",
+			bad.Reasoning, bad.PDF, bad.ReasoningEfforts, bad.DefaultReasoningEffort)
+	}
+	if !boolValue(t, bad.Image) {
+		t.Error("坏的新字段不该导致同一条目的既有能力丢失")
+	}
+
+	supported := entryOf(t, cat, "acme", "acme/supported")
+	if !reflect.DeepEqual(supported.ReasoningEfforts, []string{"minimal", "medium"}) {
+		t.Errorf("acme/supported ReasoningEfforts = %v，期望 [minimal medium]", supported.ReasoningEfforts)
+	}
+	if supported.DefaultReasoningEffort != "medium" {
+		t.Errorf("acme/supported DefaultReasoningEffort = %q，期望 medium", supported.DefaultReasoningEffort)
 	}
 }
 
@@ -539,6 +637,11 @@ func TestLiteLLMFetch(t *testing.T) {
 	if doer.gotURL != liteLLMURL {
 		t.Errorf("请求 URL = %q，期望 %q", doer.gotURL, liteLLMURL)
 	}
+	if doer.gotDeadline.IsZero() {
+		t.Error("Fetch 应给整个请求设置总 timeout deadline")
+	} else if remaining := time.Until(doer.gotDeadline); remaining <= 0 || remaining > fetchTotalTimeout {
+		t.Errorf("总 timeout 剩余 = %v，期望在 (0, %v] 内", remaining, fetchTotalTimeout)
+	}
 	if cat.EntryCount != 6 {
 		t.Errorf("EntryCount = %d，期望 6", cat.EntryCount)
 	}
@@ -568,4 +671,44 @@ func TestLiteLLMFetchErrors(t *testing.T) {
 			t.Fatal("期望报错")
 		}
 	})
+	t.Run("响应体超过上限", func(t *testing.T) {
+		doer := &stubDoer{body: bytes.Repeat([]byte(" "), maxResponseBytes+1)}
+		_, err := newLiteLLMSource(doer).Fetch(context.Background())
+		if !errors.Is(err, errResponseTooLarge) {
+			t.Fatalf("err = %v，期望 errResponseTooLarge", err)
+		}
+	})
+	t.Run("总超时覆盖响应体读取", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := newLiteLLMSource(ctxBodyDoer{}).Fetch(ctx)
+		if err == nil {
+			t.Fatal("响应体阻塞到总超时后应报错")
+		}
+	})
+}
+
+func TestLiteLLMRefreshFailureKeepsStaleCatalog(t *testing.T) {
+	stale := liteLLMCatalog(t)
+	stale.FetchedAt = testFetchedAt.Add(-72 * time.Hour)
+
+	src := newLiteLLMSource(&stubDoer{body: bytes.Repeat([]byte(" "), maxResponseBytes+1)})
+	m := NewManager(src)
+	m.now = func() time.Time { return stale.FetchedAt.Add(time.Hour) }
+	m.SetCatalog(stale)
+
+	got, err := m.Refresh(context.Background(), SourceLiteLLM)
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Fatalf("Refresh err = %v，期望 errResponseTooLarge", err)
+	}
+	if got != stale {
+		t.Fatalf("Refresh 返回 %v，期望保留陈旧快照", got)
+	}
+	cached, err := m.Catalog(context.Background(), SourceLiteLLM)
+	if err != nil || cached != stale {
+		t.Fatalf("异常抓取覆盖了陈旧可用目录：cat=%v err=%v", cached, err)
+	}
+	if m.sourceError(SourceLiteLLM) == nil {
+		t.Error("异常抓取应记录 lastErr 供状态区分")
+	}
 }

@@ -3,8 +3,11 @@ package handler
 import (
 	"fmt"
 	"log/slog"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
@@ -24,6 +27,8 @@ type ModelRequest struct {
 	// PreferDirect 优先匹配相同协议。指针是为了区分"没传"（nil，按开处理，老客户端
 	// 不改行为）与"明确关掉"（false）
 	PreferDirect *bool `json:"prefer_direct"`
+	// Discovery 可选公开模型元数据。nil（省略或 null）表示不改原值；显式 {} 清空可选项。
+	Discovery *models.ModelDiscovery `json:"discovery"`
 }
 
 type ModelOrderRequest struct {
@@ -38,6 +43,63 @@ func validateModelLimits(req ModelRequest) error {
 	}
 	if req.TimeOut < 1 {
 		return fmt.Errorf("time_out must be >= 1 (seconds), got %d", req.TimeOut)
+	}
+	return nil
+}
+
+const (
+	maxDiscoveryDisplayNameRunes = 100
+	maxDiscoveryDescriptionRunes = 2000
+	// 上限按 token 计，远高于当前公开模型的上下文窗口，只拦明显溢出的异常值。
+	maxDiscoveryTokenLimit = 100_000_000
+	// 报价单位为 USD / 百万 token；上限只拦明显非真实报价。
+	maxDiscoveryPriceUSDPerMillion = 1_000_000.0
+)
+
+// validateModelDiscovery 校验公开元数据的长度、非负范围与有限报价。
+// nil 表示请求未提供该字段，不做任何校验。
+func validateModelDiscovery(discovery *models.ModelDiscovery) error {
+	if discovery == nil {
+		return nil
+	}
+	if n := utf8.RuneCountInString(discovery.DisplayName); n > maxDiscoveryDisplayNameRunes {
+		return fmt.Errorf("discovery.display_name is too long: %d characters (max %d)", n, maxDiscoveryDisplayNameRunes)
+	}
+	if n := utf8.RuneCountInString(discovery.Description); n > maxDiscoveryDescriptionRunes {
+		return fmt.Errorf("discovery.description is too long: %d characters (max %d)", n, maxDiscoveryDescriptionRunes)
+	}
+	if discovery.ContextLimit < 0 || discovery.ContextLimit > maxDiscoveryTokenLimit {
+		return fmt.Errorf("discovery.context_limit must be between 0 and %d tokens, got %d", maxDiscoveryTokenLimit, discovery.ContextLimit)
+	}
+	if discovery.OutputLimit < 0 || discovery.OutputLimit > maxDiscoveryTokenLimit {
+		return fmt.Errorf("discovery.output_limit must be between 0 and %d tokens, got %d", maxDiscoveryTokenLimit, discovery.OutputLimit)
+	}
+	if discovery.Reasoning != nil && !*discovery.Reasoning && len(discovery.ReasoningEfforts) != 0 {
+		return fmt.Errorf("discovery.reasoning_efforts requires reasoning")
+	}
+	for i, effort := range discovery.ReasoningEfforts {
+		if !models.ValidReasoningEffort(effort) || slices.Contains(discovery.ReasoningEfforts[:i], effort) {
+			return fmt.Errorf("discovery.reasoning_efforts must contain unique supported levels")
+		}
+	}
+	if discovery.DefaultReasoningEffort != "" && !slices.Contains(discovery.ReasoningEfforts, discovery.DefaultReasoningEffort) {
+		return fmt.Errorf("discovery.default_reasoning_effort must be one of discovery.reasoning_efforts")
+	}
+	for _, price := range []struct {
+		name  string
+		value *float64
+	}{
+		{"input_price", discovery.InputPrice},
+		{"output_price", discovery.OutputPrice},
+		{"cache_read_price", discovery.CacheReadPrice},
+	} {
+		if price.value == nil {
+			continue
+		}
+		v := *price.value
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxDiscoveryPriceUSDPerMillion {
+			return fmt.Errorf("discovery.%s must be between 0 and %.0f USD per million tokens, got %v", price.name, maxDiscoveryPriceUSDPerMillion, v)
+		}
 	}
 	return nil
 }
@@ -106,6 +168,10 @@ func CreateModel(c *gin.Context) {
 		common.BadRequest(c, err.Error())
 		return
 	}
+	if err := validateModelDiscovery(req.Discovery); err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
 
 	count, err := gorm.G[models.Model](models.DB).Where("name = ?", req.Name).Count(c.Request.Context(), "id")
 	if err != nil {
@@ -138,6 +204,7 @@ func CreateModel(c *gin.Context) {
 		Breaker:      &req.Breaker,
 		PreferDirect: req.PreferDirect,
 		DisplayOrder: maxDisplayOrder + 1,
+		Discovery:    req.Discovery,
 	}
 
 	if err := gorm.G[models.Model](models.DB).Create(c.Request.Context(), &model); err != nil {
@@ -163,6 +230,10 @@ func UpdateModel(c *gin.Context) {
 		return
 	}
 	if err := validateModelLimits(req); err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	if err := validateModelDiscovery(req.Discovery); err != nil {
 		common.BadRequest(c, err.Error())
 		return
 	}
@@ -194,6 +265,7 @@ func UpdateModel(c *gin.Context) {
 		Strategy:     strategy,
 		Breaker:      &req.Breaker,
 		PreferDirect: req.PreferDirect,
+		Discovery:    req.Discovery,
 	}
 
 	if _, err := gorm.G[models.Model](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {

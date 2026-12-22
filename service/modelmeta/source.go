@@ -1,5 +1,5 @@
 // Package modelmeta 从公开的聚合模型数据库取「模型能力」与「每百万 token 价格」，
-// 为「模型 × 上游」关联弹窗生成预填建议。
+// 为「模型 × 上游」关联弹窗生成预填建议，也为对外模型发现提供只读的能力快照。
 //
 // 为什么统一走聚合源、不走逐家原生接口，见
 // docs/model-capability-autofill-plan.md §1.1：原生接口的字段名互不相同，
@@ -74,7 +74,7 @@ var ErrUnknownSource = errors.New("unknown model metadata source")
 
 // Entry 是一条模型元数据。
 //
-// 三个能力字段与三档价格一律用**指针**：源里没有这个字段时是 nil，
+// 布尔能力字段与三档价格一律用**指针**：源里没有这个字段时是 nil，
 // 不是 false / 0。这条区分是整个包的地基（§3.5）——models.dev 有 44% 的模型
 // 没有 structured_output，LiteLLM 的 supports_vision 只覆盖 42% 的对话条目，
 // 把"源没提供"当成"不支持"会凭空给人断言。
@@ -89,15 +89,21 @@ type Entry struct {
 	ToolCall         *bool
 	StructuredOutput *bool
 	Image            *bool
+	Reasoning        *bool
+	PDF              *bool
+
+	// ReasoningEfforts / DefaultReasoningEffort 只在源明确给出支持等级/默认值时
+	// 才有值；缺失或空列表保持 nil / ""，不能从模型名或类型猜测。
+	ReasoningEfforts       []string
+	DefaultReasoningEffort string
 
 	InputPrice     *float64
 	CacheReadPrice *float64
 	OutputPrice    *float64
 	Currency       string
 
-	// ContextLimit / OutputLimit 只用于跨上游候选的提示文案
-	// （"数据源在「Google」下存在同名模型 gemini-2.0-flash（上下文 1,048,576）"）。
-	// llmio 的关联表还没有这两列，见 §7。
+	// ContextLimit / OutputLimit 用于候选提示及模型发现。0 表示未知，
+	// 只有可信的上游和模型匹配才能作为自动声明的依据。
 	ContextLimit int
 	OutputLimit  int
 

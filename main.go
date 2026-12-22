@@ -87,18 +87,26 @@ func main() {
 	// 空间回收的定时推进。默认策略 Enabled=false，此时它每个周期只读一次
 	// freelist 计数（一次 pragma，不带锁）。与上面两个一样挂在这里而不是 init()。
 	service.StartLogReclaimScheduler(context.Background())
+	go service.RunDiscoveryRefresh(context.Background())
 
 	token := env.GetWithDefault("TOKEN", "")
 	if err := service.InitPrivacy(models.DB, token != ""); err != nil {
 		panic(err)
 	}
 	go service.ExpirePrivacy(context.Background())
-	router := gin.New()
-	router.Use(middleware.AccessLog())
 	// 退出时关掉日志记录器的入队口：在途注册表随之清空（那些请求的中断见
 	// service.ShutdownLogRecorder 的说明——不写库，留空比写一条来历不明的
 	// error 更诚实）。这里没有、也刻意没有优雅退出：见那条注释。
 	defer service.ShutdownLogRecorder()
+	srv := newHTTPServer(":"+listenerPort(), newRouter(token))
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("http server stopped", "error", err)
+	}
+}
+
+func newRouter(token string) *gin.Engine {
+	router := gin.New()
+	router.Use(middleware.AccessLog())
 	// gzip压缩
 	router.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{"/openai", "/anthropic", "/gemini", "/v1"})))
 	// 跨域
@@ -110,17 +118,20 @@ func main() {
 	authAnthropic := middleware.AuthAnthropic(token)
 	authGemini := middleware.AuthGemini(token)
 
-	// openai
-	openai := router.Group("/openai")
-	{
-		v1 := openai.Group("/v1", authOpenAI)
-		{
-			v1.GET("/models", handler.OpenAIModelsHandler)
-			v1.POST("/chat/completions", handler.ChatCompletionsHandler)
-			v1.POST("/responses", handler.ResponsesHandler)
-			v1.POST("/decisions", handler.DecisionsHandler)
-		}
+	// OpenAI、OpenRouter 和 LiteLLM 共用网关凭据和逻辑模型 ID。
+	for _, prefix := range []string{"/openai/v1", "/v1"} {
+		v1 := router.Group(prefix, authOpenAI)
+		v1.GET("/models", handler.OpenAIModelsHandler)
+		v1.GET("/models/*id", handler.OpenAIModelsHandler)
+		v1.GET("/model/info", handler.LiteLLMModelInfoHandler)
+		v1.GET("/model/:author/*id", handler.OpenRouterModelHandler)
+		v1.POST("/chat/completions", handler.ChatCompletionsHandler)
+		v1.POST("/responses", handler.ResponsesHandler)
+		v1.POST("/decisions", handler.DecisionsHandler)
 	}
+	// OpenRouter 的原生发现路径，不经过管理台 /api 的管理员鉴权。
+	router.GET("/api/v1/models", authOpenAI, handler.OpenAIModelsHandler)
+	router.GET("/api/v1/model/*id", authOpenAI, handler.OpenRouterModelHandler)
 
 	// anthropic
 	anthropic := router.Group("/anthropic")
@@ -131,6 +142,7 @@ func main() {
 		v1 := anthropic.Group("/v1", authAnthropic)
 		{
 			v1.GET("/models", handler.AnthropicModelsHandler)
+			v1.GET("/models/*id", handler.AnthropicModelsHandler)
 			v1.POST("/messages", handler.Messages)
 			v1.POST("/messages/count_tokens", handler.CountTokens)
 		}
@@ -142,6 +154,7 @@ func main() {
 		v1beta := gemini.Group("/v1beta", authGemini)
 		{
 			v1beta.GET("/models", handler.GeminiModelsHandler)
+			v1beta.GET("/models/*id", handler.GeminiModelsHandler)
 			v1beta.POST("/models/*modelAction", handler.GeminiGenerateContentHandler)
 		}
 	}
@@ -149,10 +162,6 @@ func main() {
 	// 兼容性保留
 	v1 := router.Group("/v1")
 	{
-		v1.GET("/models", authOpenAI, handler.OpenAIModelsHandler)
-		v1.POST("/chat/completions", authOpenAI, handler.ChatCompletionsHandler)
-		v1.POST("/responses", authOpenAI, handler.ResponsesHandler)
-		v1.POST("/decisions", authOpenAI, handler.DecisionsHandler)
 		v1.POST("/messages", authAnthropic, handler.Messages)
 		v1.POST("/messages/count_tokens", authAnthropic, handler.CountTokens)
 	}
@@ -264,10 +273,7 @@ func main() {
 		api.GET("/test/count_tokens", handler.TestCountTokens)
 	}
 
-	srv := newHTTPServer(":"+listenerPort(), router)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("http server stopped", "error", err)
-	}
+	return router
 }
 
 // newHTTPServer 给代理服务补上读超时。

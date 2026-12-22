@@ -7,8 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/atopos31/llmio/models"
 )
+
+// fetchTotalTimeout 限制目录下载时间，覆盖响应头和完整响应体读取。
+// http.go 的 fetchTimeout 只覆盖等待响应头；后台定时刷新还需要给失控的慢响应体
+// 一个明确上界，避免一次刷新永久占住后台 goroutine。
+const fetchTotalTimeout = 90 * time.Second
 
 // modelsDevURL 是全量端点。
 //
@@ -90,9 +98,123 @@ type modelsDevModel struct {
 	Limit            *modelsDevLimit      `json:"limit"`
 	Cost             *modelsDevCost       `json:"cost"`
 	Status           string               `json:"status"`
+
+	// 新能力字段先按 RawMessage 接收再宽松解释：某个模型把这些字段写成
+	// 意外类型时只把该字段视为未知，不能让整份 models.dev 目录解码失败。
+	Reasoning              json.RawMessage `json:"reasoning"`
+	ReasoningOptions       json.RawMessage `json:"reasoning_options"`
+	ReasoningEfforts       json.RawMessage `json:"reasoning_efforts"`
+	DefaultReasoningEffort json.RawMessage `json:"default_reasoning_effort"`
+}
+
+// parseRawBool 只接受明确的 JSON true/false；缺失、null 或类型异常都保持
+// 未知（nil），对应条目里的三态约定。
+func parseRawBool(raw json.RawMessage) *bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return nil
+	}
+	return &v
+}
+
+func parseRawString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func parseStringList(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var values []string
+	if err := json.Unmarshal(trimmed, &values); err != nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, v := range values {
+		if !models.ValidReasoningEffort(v) || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// parseReasoningOptions 从 models.dev 的 reasoning_options 中只取明确标为
+// effort 的支持等级，以及 option 自己明确给出的 default/default_effort。
+// toggle、budget_tokens 等不会凭空折算成 effort 等级。
+func parseReasoningOptions(raw json.RawMessage) ([]string, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, ""
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, ""
+	}
+	var efforts []string
+	seen := make(map[string]bool, 8)
+	var defaultEffort string
+	for _, item := range items {
+		var option struct {
+			Type          json.RawMessage `json:"type"`
+			Values        json.RawMessage `json:"values"`
+			Default       json.RawMessage `json:"default"`
+			DefaultEffort json.RawMessage `json:"default_effort"`
+		}
+		if err := json.Unmarshal(item, &option); err != nil {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(parseRawString(option.Type)), "effort") {
+			continue
+		}
+		for _, v := range parseStringList(option.Values) {
+			if !seen[v] {
+				seen[v] = true
+				efforts = append(efforts, v)
+			}
+		}
+		if defaultEffort == "" {
+			defaultEffort = parseRawString(option.Default)
+			if defaultEffort == "" {
+				defaultEffort = parseRawString(option.DefaultEffort)
+			}
+		}
+	}
+	return efforts, defaultEffort
+}
+
+func extractModelsDevReasoning(m modelsDevModel) (*bool, []string, string) {
+	efforts := parseStringList(m.ReasoningEfforts)
+	defaultEffort := parseRawString(m.DefaultReasoningEffort)
+	optionEfforts, optionDefault := parseReasoningOptions(m.ReasoningOptions)
+	if len(efforts) == 0 {
+		efforts = optionEfforts
+	}
+	if defaultEffort == "" {
+		defaultEffort = optionDefault
+	}
+	return parseRawBool(m.Reasoning), efforts, defaultEffort
 }
 
 func (s modelsDevSource) Fetch(ctx context.Context) (*Catalog, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTotalTimeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsDevURL, nil)
 	if err != nil {
 		return nil, err
@@ -109,14 +231,19 @@ func (s modelsDevSource) Fetch(ctx context.Context) (*Catalog, error) {
 		return nil, fmt.Errorf("models.dev: status code %d", res.StatusCode)
 	}
 
+	body, err := readBoundedBody(res.Body, maxResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("models.dev: read body: %w", err)
+	}
 	var raw map[string]modelsDevProvider
-	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("models.dev: decode: %w", err)
 	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("models.dev: empty payload")
+	catalog := parseModelsDev(raw, time.Now())
+	if len(catalog.entries) == 0 {
+		return nil, fmt.Errorf("models.dev: empty model catalog")
 	}
-	return parseModelsDev(raw, time.Now()), nil
+	return catalog, nil
 }
 
 // parseModelsDev 把解出来的 JSON 折成 Catalog。
@@ -155,11 +282,13 @@ func parseModelsDev(raw map[string]modelsDevProvider, fetchedAt time.Time) *Cata
 				StructuredOutput: m.StructuredOutput,
 				Currency:         CurrencyUSD,
 			}
-			// 视觉是从 modalities.input 里有没有 "image" 折出来的——
-			// 它没有一个独立的布尔字段。整块缺失时是 nil 而不是 false。
-			if m.Modalities != nil {
-				e.Image = boolPtr(slices.Contains(m.Modalities.Input, "image"))
+			// 视觉和 PDF 是从 modalities.input 里有没有 "image" / "pdf"
+			// 折出来的——它们没有独立的布尔字段。整块缺失时是 nil 而不是 false。
+			if m.Modalities != nil && m.Modalities.Input != nil {
+				e.Image = new(slices.Contains(m.Modalities.Input, "image"))
+				e.PDF = new(slices.Contains(m.Modalities.Input, "pdf"))
 			}
+			e.Reasoning, e.ReasoningEfforts, e.DefaultReasoningEffort = extractModelsDevReasoning(m)
 			if m.Limit != nil {
 				e.ContextLimit = m.Limit.Context
 				e.OutputLimit = m.Limit.Output

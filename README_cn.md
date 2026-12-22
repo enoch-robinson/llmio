@@ -98,6 +98,7 @@ GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
 | `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用（NER 已停用） | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |
 | `LLMIO_SERVER_PORT` | 服务监听端口 | `7070` | 服务监听端口 |
+| `LLMIO_DISCOVERY_AUTO` | 自动补充公开模型能力 | `true` | 遵守模型自动填写策略。设为 `false` 停止模型发现的后台目录下载和自动补充，不影响关联表单或手工覆盖 |
 | `TZ` | 时区设置，用于日志与任务调度 | 宿主机默认值 | 建议在容器环境中显式指定，如 `Asia/Shanghai` |
 | `DB_COMPRESS` | 新写入的请求正文是否以压缩形态存储 | `true` | 设为 `false` 只影响新写入的行，历史压缩行仍可正常读取 |
 | `DB_VACUUM` | 启动时执行一次 SQLite VACUUM | 不执行 | 设置为 `true` 启用。VACUUM 独占写入，需要约 2 倍库大小的空闲磁盘 |
@@ -369,21 +370,72 @@ LLMIO 提供多供应商兼容的 REST API，支持以下端点：
 
 | 供应商 | 端点路径 | 方法 | 功能 | 认证方式 |
 |--------|----------|------|------|----------|
-| OpenAI | `/openai/v1/models` | GET | 获取可用模型列表 | Bearer Token |
+| OpenAI / OpenRouter | `/openai/v1/models`、`/openai/v1/models/{id}` | GET | 模型列表、详情及 OpenRouter 能力字段 | Bearer Token |
+| OpenRouter | `/api/v1/models`、`/api/v1/model/{id}` | GET | 模型列表、单模型（`data` 包装） | Bearer Token |
+| LiteLLM | `/v1/model/info`、`/openai/v1/model/info` | GET | 模型能力与公开报价，支持 `?model={id}` | Bearer Token |
 | OpenAI | `/openai/v1/chat/completions` | POST | 创建聊天完成 | Bearer Token |
 | OpenAI | `/openai/v1/responses` | POST | 创建响应 | Bearer Token |
-| Anthropic | `/anthropic/v1/models` | GET | 获取可用模型列表 | x-api-key 或 Bearer Token |
+| Anthropic | `/anthropic/v1/models`、`/anthropic/v1/models/{id}` | GET | 模型列表与详情 | x-api-key 或 Bearer Token |
 | Anthropic | `/anthropic/v1/messages` | POST | 创建消息 | x-api-key 或 Bearer Token |
 | Anthropic | `/anthropic/v1/messages/count_tokens` | POST | 计算Token数量 | x-api-key 或 Bearer Token |
 | Anthropic | `/anthropic/api/event_logging/batch` | POST | 接收 Claude Code 的批量事件上报并确认（不保存内容） | 无鉴权 |
-| Gemini | `/gemini/v1beta/models` | GET | 获取可用模型列表 | x-goog-api-key |
+| Gemini | `/gemini/v1beta/models`、`/gemini/v1beta/models/{id}` | GET | 模型列表与详情 | x-goog-api-key |
 | Gemini | `/gemini/v1beta/models/{model}:generateContent` | POST | 生成内容 | x-goog-api-key |
 | Gemini | `/gemini/v1beta/models/{model}:streamGenerateContent` | POST | 流式生成内容 | x-goog-api-key |
-| 通用 | `/v1/models` | GET | 获取模型列表（兼容） | Bearer Token |
+| 通用 | `/v1/models`、`/v1/models/{id}` | GET | 同 `/openai/v1/models` 列表与详情 | Bearer Token |
 | 通用 | `/v1/chat/completions` | POST | 创建聊天完成（兼容） | Bearer Token |
 | 通用 | `/v1/responses` | POST | 创建响应（兼容） | Bearer Token |
 | 通用 | `/v1/messages` | POST | 创建消息（兼容） | x-api-key 或 Bearer Token |
 | 通用 | `/v1/messages/count_tokens` | POST | 计算Token数量（兼容） | x-api-key 或 Bearer Token |
+
+### 模型发现
+
+OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/openai/v1`。同一个 `/models` 响应保留 OpenAI 字段，并提供 OpenRouter 的 `architecture`、`supported_parameters`、`endpoints` 和可选的 `context_length`、`top_provider`、`pricing`。支持选择发现格式的客户端可选 `openrouter` 读取这些字段，或选 `litellm` 读取 `/model/info`。`/api/v1` 只提供 OpenRouter 发现别名，不是推理入口。`org/model` 这类 ID 也可通过 `/v1/model/org/model` 或 `/openai/v1/model/org/model` 查询。Claude Code 使用 `ANTHROPIC_BASE_URL=http://localhost:7070/anthropic` 并开启 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`；客户端还会自行过滤 ID。
+
+发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。如果 Responses 关联也可能进入 Chat 候选池，其限制会纳入 Chat 的自动聚合，但不会据此新增 Chat 功能。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
+
+**OpenCode V2**：给自定义提供商配置 `discovery` 即可，不必逐个登记模型。以下是 `opencode.json` 的片段，`LLMIO_KEY` 是有权访问所需模型的网关密钥。
+
+```json
+{
+  "providers": {
+    "llmio": {
+      "name": "LLMIO",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["LLMIO_KEY"],
+      "settings": {"baseURL": "http://localhost:7070/v1"},
+      "discovery": {"format": "openrouter"}
+    }
+  }
+}
+```
+
+实测 OpenCode v2.6.7 的 `openrouter` 和 `litellm` 格式均识别工具、图片、PDF、上下文、输出上限及公开报价。需要自定义推理等级时推荐 `openrouter`：配置 `high/xhigh` 时，它识别了这两个等级；换成 `litellm` 后客户端根据 `supports_reasoning` 生成 `low/medium/high`，未采用自定义列表。等级、默认值和端点只是发现信息，不会自动修改客户端请求或转换协议。
+
+`openai` 格式适合只读取模型 ID。对客户端不认识的逻辑 ID，实测它忽略了 `/models` 返回的 72,000 上下文和 7,000 输出上限，显示的是客户端默认值 200,000 和 32,000。若网关没有声明上限，其他两种格式也可能显示客户端默认值。
+
+**自动识别与覆盖**
+
+- 默认在启动时及每 15 分钟检查一次：有启用关联、且开启模型能力自动填写时，按 `model_autofill_policy.sources` 后台获取已选择的 models.dev / LiteLLM 公共全量目录，不上传模型名或凭据。缓存 24 小时，刷新失败保留旧目录。首次加载期间先返回路由能力与手工声明。设置 `LLMIO_DISCOVERY_AUTO=false` 可单独禁用发现的预热和自动补充，不影响关联表单。
+- 仅在上游地址和模型 ID 都可靠匹配时自动补充。多条启用关联（含备用）的上下文和输出上限分别取最小值，有未知值时不自动声明该项；PDF、推理、推理等级取共同支持项，默认等级须一致。协议转换不自动声明 PDF 或推理。工具、视觉、结构化输出以实际路由开关为准，优先选择能同时满足工具、视觉、结构化输出的组合；冲突时依次优先工具、视觉、结构化输出。这些信息不代表实时健康检查。
+- 在管理台新建或编辑模型时展开「公开元数据」，填写的字段优先，清空恢复自动值。`reasoning_efforts` 可选 `none/minimal/low/medium/high/xhigh/max`，设置等级即表示支持推理，默认等级必须在列表中。关闭推理时不能同时声明等级。
+
+默认返回全部。OpenAI 可传 `limit`、`after`，Anthropic 可传 `limit` 和 `after_id` 或 `before_id`，Gemini 使用 `pageSize`、`pageToken` 和返回的 `nextPageToken`。页大小为 1–1000。
+
+管理员也可在 `POST /api/models` 或 `PUT /api/models/{id}` 的正常请求体中加入下面的 **公开** 字段（示例为创建请求）。更新时 `discovery` 对象整体替换，省略或 `null` 保留原值，`{}` 清空覆盖。显示名默认为逻辑 ID。上下文和输出上限以 token 为单位，0 表示不覆盖。仅公开手工填写的报价，不公开内部备注、上游 ID 或采购价。报价单位为美元/百万 token，返回时转成美元/token；不填表示未知，显式 0 表示免费。这些声明不修改实际路由、计费或限额。
+
+```json
+{
+  "name": "org/chat", "max_retry": 3, "time_out": 60,
+  "discovery": {
+    "display_name": "Chat", "description": "通用对话",
+    "context_limit": 64000, "output_limit": 8192, "reasoning": true,
+    "supports_pdf_input": true, "reasoning_efforts": ["high", "xhigh"],
+    "default_reasoning_effort": "high",
+    "input_price": 2.5, "output_price": 7, "cache_read_price": 0.5
+  }
+}
+```
 
 ### 认证方式
 

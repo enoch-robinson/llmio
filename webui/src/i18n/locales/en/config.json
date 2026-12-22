@@ -263,11 +263,11 @@
   },
   "model_autofill": {
     "title": "Model capability and price auto-fill",
-    "desc": "Configure how the model × provider dialog fills in capabilities and prices. Filling happens only inside the dialog, and every item can be changed before saving.",
+    "desc": "Pre-fill capabilities and prices in the association form. Model discovery also downloads selected models.dev and LiteLLM catalogs in the background to fill in capabilities. Only manually entered public prices are shared.",
     "enabled": "Auto-fill",
     "enabled_on": "Enabled — fills automatically",
     "enabled_off": "Disabled — no auto-fill",
-    "enabled_help": "When off, the association dialog no longer fills in capabilities and prices.",
+    "enabled_help": "Turning this off stops form auto-fill, discovery downloads and automatic capability detection. Manual public metadata still applies.",
     "overwrite": "Overwrite existing values",
     "overwrite_on": "Overwrite",
     "overwrite_off": "Do not overwrite; fill blanks only",

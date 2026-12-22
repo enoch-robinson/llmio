@@ -138,6 +138,7 @@ export default function ModelProvidersPage() {
               Strategy: updated.Strategy,
               Breaker: updated.Breaker,
               PreferDirect: updated.PreferDirect,
+              discovery: updated.discovery,
             }
             : model
         )

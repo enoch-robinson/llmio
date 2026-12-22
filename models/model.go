@@ -24,6 +24,39 @@ type AnthropicConfig struct {
 	Version string `json:"version"`
 }
 
+// ModelDiscovery 是模型面向客户端的公开元数据，与内部备注（Remark）和采购成本
+// （ModelWithProvider 的计价字段）分开保存，避免内部信息被模型发现接口直接带出。
+//
+// 单位约定：
+//   - ContextLimit / OutputLimit 单位是 token，0 表示未提供；
+//   - InputPrice / OutputPrice / CacheReadPrice 单位是 USD / 百万 token，
+//     仅表示显式对外报价，nil 表示未提供，指针指向 0 表示明确免费；
+//   - Reasoning nil 表示未知，false 表示明确不支持。
+//
+// 字符串字段限制在管理端写入时校验，JSON 使用 snake_case，空的可选项省略。
+type ModelDiscovery struct {
+	DisplayName            string   `json:"display_name,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	ContextLimit           int      `json:"context_limit,omitempty"`
+	OutputLimit            int      `json:"output_limit,omitempty"`
+	Reasoning              *bool    `json:"reasoning,omitempty"`
+	ReasoningEfforts       []string `json:"reasoning_efforts,omitempty"`
+	DefaultReasoningEffort string   `json:"default_reasoning_effort,omitempty"`
+	PDF                    *bool    `json:"supports_pdf_input,omitempty"`
+	InputPrice             *float64 `json:"input_price,omitempty"`
+	OutputPrice            *float64 `json:"output_price,omitempty"`
+	CacheReadPrice         *float64 `json:"cache_read_price,omitempty"`
+}
+
+// ValidReasoningEffort is the allowlist for both administrator input and external catalogs.
+func ValidReasoningEffort(value string) bool {
+	switch value {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
 type Model struct {
 	gorm.Model
 	Name         string
@@ -38,6 +71,9 @@ type Model struct {
 	// nil 表示没配过（迁移上来的老行），按**开**处理——转换功能上线前候选池只有
 	// 本协议的，这样老模型的行为不会因为多出一列而改变。
 	PreferDirect *bool
+	// Discovery 可选的公开模型元数据。nil 表示未配置（老行迁移后也是 nil）；
+	// 显式空对象 {} 表示清空全部可选项。列可空，AutoMigrate 只加列，不改存量行。
+	Discovery *ModelDiscovery `gorm:"serializer:json" json:"discovery,omitempty"`
 }
 
 type ModelWithProvider struct {

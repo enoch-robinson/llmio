@@ -62,14 +62,12 @@ type SelfHealPolicy struct {
 
 // ModelAutofillPolicy 是「模型 × 上游」关联弹窗里自动填写模型能力与价格的策略。
 //
-// **Enabled 默认 true**（默认启用）。这不是随手定的：与 LogReclaimPolicy 那类
-// 「默认关闭」不同，自动填写是**纯前端的、幂等的、可在表单里逐项复核的**动作
-// ——它只往用户正看着的表单里预填值，不落库、不占锁、不改变运行中的服务，
-// 用户点保存前始终有机会改。回收/VACUUM 那种「一开就占写锁」的动作才需要
-// 默认关。理由与配套的三条约束见 docs/model-capability-autofill-plan.md §4.3。
+// Enabled 默认 true。关联表单的预填仍由用户确认后才保存。对外模型发现
+// 也遵守此开关和来源顺序，自动补充只在读取时生效，可单独通过
+// LLMIO_DISCOVERY_AUTO=false 禁止发现使用和预热目录。
 //
 // **保存路径完全不读这个策略**：写入永远沿用既有的 Create/UpdateModelProvider，
-// 服务端不做任何补值（§4.2）。所以这里的 Enabled 只管"弹窗要不要预填"。
+// 服务端不做任何补值（§4.2）。
 type ModelAutofillPolicy struct {
 	// Enabled 是总开关：关闭后关联弹窗不再自动预填。
 	Enabled bool `json:"enabled"`

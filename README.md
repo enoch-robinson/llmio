@@ -108,6 +108,7 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 | `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker only (NER disabled) | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
 | `LLMIO_SERVER_PORT` | Server listen port | `7070` | Service listen port |
+| `LLMIO_DISCOVERY_AUTO` | Automatically enrich public model capabilities | `true` | Follows the model auto-fill policy. Set to `false` to disable discovery downloads and enrichment without changing form auto-fill or manual overrides |
 | `TZ` | Timezone for logs and scheduling | Host default | Recommend explicit setting in containers (e.g. `Asia/Shanghai`) |
 | `LOG_LEVEL` | Minimum level for application logs (`debug` `info` `warn` `error`) | `info` | Per-request details (request routing, provider selection) are logged at debug; set to `debug` temporarily while troubleshooting |
 | `DB_COMPRESS` | Store newly written request bodies in compressed form | `true` | Setting it to `false` affects new rows only; previously compressed rows remain readable |
@@ -476,21 +477,72 @@ LLMIO provides a multi‑provider REST API with the following endpoints:
 
 | Provider | Path | Method | Description | Auth |
 |---|---|---|---|---|
-| OpenAI | `/openai/v1/models` | GET | List available models | Bearer Token |
+| OpenAI / OpenRouter | `/openai/v1/models`, `/openai/v1/models/{id}` | GET | List or retrieve models with OpenRouter capability fields | Bearer Token |
+| OpenRouter | `/api/v1/models`, `/api/v1/model/{id}` | GET | List or retrieve a model (`data` envelope) | Bearer Token |
+| LiteLLM | `/v1/model/info`, `/openai/v1/model/info` | GET | Capabilities and public prices, optionally `?model={id}` | Bearer Token |
 | OpenAI | `/openai/v1/chat/completions` | POST | Create chat completion | Bearer Token |
 | OpenAI | `/openai/v1/responses` | POST | Create response | Bearer Token |
-| Anthropic | `/anthropic/v1/models` | GET | List available models | x-api-key or Bearer Token |
+| Anthropic | `/anthropic/v1/models`, `/anthropic/v1/models/{id}` | GET | List or retrieve models | x-api-key or Bearer Token |
 | Anthropic | `/anthropic/v1/messages` | POST | Create message | x-api-key or Bearer Token |
 | Anthropic | `/anthropic/v1/messages/count_tokens` | POST | Count tokens | x-api-key or Bearer Token |
 | Anthropic | `/anthropic/api/event_logging/batch` | POST | Accept Claude Code batch event reports and acknowledge them (contents are not stored) | No auth |
-| Gemini | `/gemini/v1beta/models` | GET | List available models | x-goog-api-key |
+| Gemini | `/gemini/v1beta/models`, `/gemini/v1beta/models/{id}` | GET | List or retrieve models | x-goog-api-key |
 | Gemini | `/gemini/v1beta/models/{model}:generateContent` | POST | Generate content | x-goog-api-key |
 | Gemini | `/gemini/v1beta/models/{model}:streamGenerateContent` | POST | Stream content | x-goog-api-key |
-| Generic | `/v1/models` | GET | List models (compat) | Bearer Token |
+| Generic | `/v1/models`, `/v1/models/{id}` | GET | Same list and details as `/openai/v1/models` | Bearer Token |
 | Generic | `/v1/chat/completions` | POST | Create chat completion (compat) | Bearer Token |
 | Generic | `/v1/responses` | POST | Create response (compat) | Bearer Token |
 | Generic | `/v1/messages` | POST | Create message (compat) | x-api-key or Bearer Token |
 | Generic | `/v1/messages/count_tokens` | POST | Count tokens (compat) | x-api-key or Bearer Token |
+
+### Model discovery
+
+Set an OpenAI-compatible base URL to `http://localhost:7070/v1` or `/openai/v1`. The same `/models` response includes OpenAI fields plus OpenRouter's `architecture`, `supported_parameters`, `endpoints` and optional `context_length`, `top_provider` and `pricing`. Where supported, select discovery format `openrouter` to read these fields or `litellm` for `/model/info`. `/api/v1` is an OpenRouter discovery alias only, not an inference base URL. Namespaced IDs also work at `/v1/model/org/model` and `/openai/v1/model/org/model`. For Claude Code, set `ANTHROPIC_BASE_URL=http://localhost:7070/anthropic` and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; the client applies its own ID filters.
+
+Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. Responses routes that can enter the Chat pool constrain its automatic limits without adding Chat features. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
+
+**OpenCode V2**: configure a custom provider in `opencode.json` without listing individual models. Set `LLMIO_KEY` to a gateway key that can access the models.
+
+```json
+{
+  "providers": {
+    "llmio": {
+      "name": "LLMIO",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["LLMIO_KEY"],
+      "settings": {"baseURL": "http://localhost:7070/v1"},
+      "discovery": {"format": "openrouter"}
+    }
+  }
+}
+```
+
+OpenCode v2.6.7 recognized tools, images, PDF, limits and published prices with both `openrouter` and `litellm`. For custom reasoning levels, prefer `openrouter`: it recognized the configured `high/xhigh` pair in testing. With `litellm` the same client generated `low/medium/high` from `supports_reasoning` instead. Advertising efforts, defaults and endpoints does not change client requests or translate protocols.
+
+Use `openai` for ID-only discovery. For an unfamiliar logical ID, this format ignored the 72,000 context and 7,000 output limits returned by `/models` and displayed client defaults of 200,000 and 32,000. The other two formats may also display client defaults when the gateway omits limits.
+
+**Automatic metadata and overrides**
+
+- At startup and every 15 minutes, when routes are enabled and model autofill is on, LLMIO checks the models.dev and LiteLLM sources selected in `model_autofill_policy.sources`. It fetches full public catalogs in the background without sending model names or credentials. Snapshots are cached for 24 hours and retained on refresh failure. Cold starts serve configured capabilities and overrides immediately. Set `LLMIO_DISCOVERY_AUTO=false` to disable discovery prefetch and enrichment independently of the association form.
+- Only strong provider and model matches qualify. For enabled routes including backups, take the smallest context and output limits independently; an unknown value prevents an automatic claim for that limit. PDF, reasoning and efforts require common support, defaults must agree, and translated protocols do not automatically advertise PDF or reasoning. Tools, vision and structured output follow route settings, favoring combinations on a single route in that order. Discovery is not a live health check.
+- Expand public discovery settings in the model editor to override individual fields. Clear a field to restore automatic values. `reasoning_efforts` accepts `none/minimal/low/medium/high/xhigh/max`; a nonempty list implies reasoning and must include the default, if given. Do not specify efforts with reasoning disabled.
+
+Lists default to all results. Use `limit` and `after` for OpenAI, `limit` and either `after_id` or `before_id` for Anthropic, or `pageSize` and `pageToken` from `nextPageToken` for Gemini. Page sizes range from 1 to 1000.
+
+Admins can also include **public** metadata in the usual `POST /api/models` or `PUT /api/models/{id}` body (create example below). Supplying `discovery` replaces the entire object; omit it or send `null` to preserve it, or `{}` to clear overrides. Display names default to the logical ID. Internal remarks, upstream IDs and purchase costs are not published. Limits are tokens (0 means no override). Only manually declared prices are published, configured in USD per million tokens and returned as USD per token; omitted means unknown and explicit zero means free. These declarations do not change routing, billing or limits.
+
+```json
+{
+  "name": "org/chat", "max_retry": 3, "time_out": 60,
+  "discovery": {
+    "display_name": "Chat", "description": "General chat",
+    "context_limit": 64000, "output_limit": 8192, "reasoning": true,
+    "supports_pdf_input": true, "reasoning_efforts": ["high", "xhigh"],
+    "default_reasoning_effort": "high",
+    "input_price": 2.5, "output_price": 7, "cache_read_price": 0.5
+  }
+}
+```
 
 ### Authentication
 

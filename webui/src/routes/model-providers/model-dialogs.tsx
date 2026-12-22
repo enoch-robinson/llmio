@@ -1,8 +1,8 @@
 import { withPrivacyChoice } from "@/lib/privacy"
 import { PrivacyAfterCreate } from "@/components/privacy-setup"
-import { useEffect } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useForm } from "react-hook-form"
+import { useForm, type FieldErrors } from "react-hook-form"
 import { useTranslation } from "react-i18next"
 
 import { Button } from "@/components/ui/button"
@@ -37,11 +37,12 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import type { Model } from "@/lib/api"
 import {
+  createModelEditSchema,
   emptyModelForm,
-  modelEditSchema,
   toFormValues,
   type ModelFormValues,
 } from "@/routes/model-providers/use-model-editor"
+import { ModelDiscoveryFields } from "@/routes/model-providers/model-discovery-fields"
 
 type ModelFormDialogProps = {
   open: boolean
@@ -62,14 +63,24 @@ type ModelFormDialogProps = {
  */
 export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit }: ModelFormDialogProps) {
   const { t } = useTranslation(["models", "common"])
+  const { t: tModels } = useTranslation("models")
+  const schema = useMemo(() => createModelEditSchema(tModels), [tModels])
+  const [discoveryOpen, setDiscoveryOpen] = useState(false)
   const form = useForm<ModelFormValues>({
-    resolver: zodResolver(modelEditSchema),
+    resolver: zodResolver(schema),
     defaultValues: emptyModelForm,
   })
 
   useEffect(() => {
-    if (open) form.reset(editingModel ? toFormValues(editingModel) : emptyModelForm)
+    if (open) {
+      form.reset(editingModel ? toFormValues(editingModel) : emptyModelForm)
+      setDiscoveryOpen(false)
+    }
   }, [open, editingModel, form])
+
+  const handleInvalid = (errors: FieldErrors<ModelFormValues>) => {
+    if (errors.discovery) setDiscoveryOpen(true)
+  }
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
@@ -81,7 +92,7 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit), handleInvalid)} className="space-y-4">
             <FormField
               control={form.control}
               name="name"
@@ -223,6 +234,8 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
                 </FormItem>
               )}
             />
+
+            <ModelDiscoveryFields open={discoveryOpen} onOpenChange={setDiscoveryOpen} />
 
             {!editingModel && <PrivacyAfterCreate />}
             <DialogFooter>

@@ -52,6 +52,14 @@ type liteLLMEntry struct {
 	SupportsResponseSchema *bool `json:"supports_response_schema"`
 	SupportsVision         *bool `json:"supports_vision"`
 
+	// 新增能力字段按 RawMessage 接，类型异常只让该字段保持未知，
+	// 不会导致整条对话模型被 Unmarshal 失败而跳过。
+	SupportsReasoning         json.RawMessage `json:"supports_reasoning"`
+	SupportsPDFInput          json.RawMessage `json:"supports_pdf_input"`
+	ReasoningEfforts          json.RawMessage `json:"reasoning_efforts"`
+	SupportedReasoningEfforts json.RawMessage `json:"supported_reasoning_efforts"`
+	DefaultReasoningEffort    json.RawMessage `json:"default_reasoning_effort"`
+
 	DeprecationDate *string `json:"deprecation_date"`
 
 	MaxInputTokens  *int `json:"max_input_tokens"`
@@ -59,6 +67,9 @@ type liteLLMEntry struct {
 }
 
 func (s liteLLMSource) Fetch(ctx context.Context) (*Catalog, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTotalTimeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, liteLLMURL, nil)
 	if err != nil {
 		return nil, err
@@ -75,18 +86,23 @@ func (s liteLLMSource) Fetch(ctx context.Context) (*Catalog, error) {
 		return nil, fmt.Errorf("litellm: status code %d", res.StatusCode)
 	}
 
+	body, err := readBoundedBody(res.Body, maxResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("litellm: read body: %w", err)
+	}
 	// 先解成 RawMessage 再逐条解：顶层除了模型条目还有两个**必须排除**的键
 	// （sample_spec 是文档占位符、fallback_generalizations 是正则规则表），
 	// 它们与模型条目共用一个命名空间，逐条解才能既跳过它们又不因为某一条
 	// 形态意外而整包失败。
 	var raw map[string]json.RawMessage
-	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("litellm: decode: %w", err)
 	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("litellm: empty payload")
+	catalog := parseLiteLLM(raw, time.Now())
+	if len(catalog.entries) == 0 {
+		return nil, fmt.Errorf("litellm: empty model catalog")
 	}
-	return parseLiteLLM(raw, time.Now()), nil
+	return catalog, nil
 }
 
 // parseLiteLLM 折成 Catalog。
@@ -119,22 +135,30 @@ func parseLiteLLM(raw map[string]json.RawMessage, fetchedAt time.Time) *Catalog 
 		if cacheReadCost == nil {
 			cacheReadCost = e.InputCostPerTokenCacheHit
 		}
+		efforts := parseStringList(e.ReasoningEfforts)
+		if len(efforts) == 0 {
+			efforts = parseStringList(e.SupportedReasoningEfforts)
+		}
 		entries = append(entries, Entry{
-			Source:             SourceLiteLLM,
-			Provider:           e.LiteLLMProvider,
-			ProviderName:       e.LiteLLMProvider, // LiteLLM 没有显示名，用 id 顶
-			Model:              key,
-			Status:             liteLLMStatus(e),
-			ToolCall:           e.SupportsFunctionCalling,
-			StructuredOutput:   e.SupportsResponseSchema,
-			Image:              e.SupportsVision,
-			InputPrice:         scaleCost(e.InputCostPerToken),
-			OutputPrice:        scaleCost(e.OutputCostPerToken),
-			CacheReadPrice:     scaleCost(cacheReadCost),
-			PriceReferenceOnly: hasLiteLLMContextTierPricing(raw[key]),
-			Currency:           CurrencyUSD,
-			ContextLimit:       intOrZero(e.MaxInputTokens),
-			OutputLimit:        intOrZero(e.MaxOutputTokens),
+			Source:                 SourceLiteLLM,
+			Provider:               e.LiteLLMProvider,
+			ProviderName:           e.LiteLLMProvider, // LiteLLM 没有显示名，用 id 顶
+			Model:                  key,
+			Status:                 liteLLMStatus(e),
+			ToolCall:               e.SupportsFunctionCalling,
+			StructuredOutput:       e.SupportsResponseSchema,
+			Image:                  e.SupportsVision,
+			Reasoning:              parseRawBool(e.SupportsReasoning),
+			PDF:                    parseRawBool(e.SupportsPDFInput),
+			ReasoningEfforts:       efforts,
+			DefaultReasoningEffort: parseRawString(e.DefaultReasoningEffort),
+			InputPrice:             scaleCost(e.InputCostPerToken),
+			OutputPrice:            scaleCost(e.OutputCostPerToken),
+			CacheReadPrice:         scaleCost(cacheReadCost),
+			PriceReferenceOnly:     hasLiteLLMContextTierPricing(raw[key]),
+			Currency:               CurrencyUSD,
+			ContextLimit:           intOrZero(e.MaxInputTokens),
+			OutputLimit:            intOrZero(e.MaxOutputTokens),
 		})
 	}
 	return buildCatalog(SourceLiteLLM, fetchedAt, entries, nil)

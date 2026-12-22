@@ -21,6 +21,21 @@ export interface Provider {
   ErrorMatcher: string;
 }
 
+/** 模型对外公开的可选元数据；未出现的字段表示自动识别或不公开。 */
+export interface ModelDiscovery {
+  display_name?: string;
+  description?: string;
+  context_limit?: number;
+  output_limit?: number;
+  reasoning?: boolean;
+  supports_pdf_input?: boolean;
+  input_price?: number;
+  output_price?: number;
+  cache_read_price?: number;
+  reasoning_efforts?: string[];
+  default_reasoning_effort?: string;
+}
+
 export interface Model {
   ID: number;
   Name: string;
@@ -33,6 +48,8 @@ export interface Model {
   // 后端按"开"处理
   PreferDirect?: boolean | null;
   DisplayOrder?: number;
+  /** 公开元数据；后端 JSON 键为小写 discovery，null/undefined 表示未配置，{} 表示显式清空。 */
+  discovery?: ModelDiscovery | null;
 }
 
 export interface ModelWithProvider {
@@ -212,6 +229,7 @@ export async function createModel(model: {
   strategy: string;
   breaker: boolean;
   prefer_direct: boolean;
+  discovery?: ModelDiscovery;
 }): Promise<Model> {
   return apiRequest<Model>('/models', {
     method: 'POST',
@@ -227,6 +245,7 @@ export async function updateModel(id: number, model: {
   strategy?: string;
   breaker?: boolean;
   prefer_direct?: boolean;
+  discovery?: ModelDiscovery;
 }): Promise<Model> {
   return apiRequest<Model>(`/models/${id}`, {
     method: 'PUT',

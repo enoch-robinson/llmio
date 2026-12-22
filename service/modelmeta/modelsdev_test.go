@@ -1,6 +1,7 @@
 package modelmeta
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,6 +124,121 @@ func TestModelsDevMissingModalitiesStaysNil(t *testing.T) {
 	}
 	if e.ContextLimit != 0 || e.OutputLimit != 0 {
 		t.Error("limit 整块缺失时两个上限都该是 0")
+	}
+}
+
+func TestModelsDevReasoningAndPDFCapabilities(t *testing.T) {
+	cat := modelsDevCatalog(t)
+
+	opus := entryOf(t, cat, "anthropic", "claude-opus-4-5")
+	if !boolValue(t, opus.Reasoning) {
+		t.Error("claude-opus-4-5 Reasoning 期望 true")
+	}
+	if !boolValue(t, opus.PDF) {
+		t.Error("claude-opus-4-5 PDF 期望 true（modalities.input 含 pdf）")
+	}
+	if !reflect.DeepEqual(opus.ReasoningEfforts, []string{"low", "medium", "high"}) {
+		t.Errorf("claude-opus-4-5 ReasoningEfforts = %v，期望 [low medium high]", opus.ReasoningEfforts)
+	}
+	if opus.DefaultReasoningEffort != "" {
+		t.Errorf("claude-opus-4-5 DefaultReasoningEffort = %q，源未给出时应为空", opus.DefaultReasoningEffort)
+	}
+
+	// 只有 budget_tokens / toggle，没有 effort 支持等级：不能猜出一个等级列表。
+	sonnet := entryOf(t, cat, "anthropic", "claude-sonnet-4-5")
+	if sonnet.ReasoningEfforts != nil {
+		t.Errorf("claude-sonnet-4-5 ReasoningEfforts = %v，期望 nil", sonnet.ReasoningEfforts)
+	}
+	if !boolValue(t, sonnet.PDF) || !boolValue(t, sonnet.Reasoning) {
+		t.Error("claude-sonnet-4-5 PDF / Reasoning 期望 true")
+	}
+
+	gpt := entryOf(t, cat, "openai", "gpt-5.4")
+	if !reflect.DeepEqual(gpt.ReasoningEfforts, []string{"none", "low", "medium", "high", "xhigh"}) {
+		t.Errorf("gpt-5.4 ReasoningEfforts = %v，期望保留源里的完整 effort 等级", gpt.ReasoningEfforts)
+	}
+
+	// modalities 存在但不含 pdf 是明确的 false，不是 nil。
+	step := entryOf(t, cat, "deepinfra", "stepfun-ai/Step-3.7-Flash")
+	if step.PDF == nil {
+		t.Fatal("Step-3.7-Flash PDF 期望非 nil 的 false（modalities 存在且不含 pdf）")
+	}
+	if *step.PDF {
+		t.Error("Step-3.7-Flash PDF 期望 false")
+	}
+	if step.ReasoningEfforts != nil {
+		t.Errorf("Step-3.7-Flash ReasoningEfforts = %v，空 reasoning_options 不应产出等级", step.ReasoningEfforts)
+	}
+
+	qiniu := entryOf(t, cat, "qiniu-ai", "gemini-2.0-flash")
+	if qiniu.Reasoning == nil {
+		t.Fatal("qiniu gemini-2.0-flash Reasoning 期望明确 false")
+	}
+	if *qiniu.Reasoning {
+		t.Error("qiniu gemini-2.0-flash Reasoning 期望 false")
+	}
+	if qiniu.PDF == nil || *qiniu.PDF {
+		t.Errorf("qiniu gemini-2.0-flash PDF = %v，期望明确 false", qiniu.PDF)
+	}
+}
+
+func TestModelsDevMalformedNewFieldsDoNotBreakCatalog(t *testing.T) {
+	var raw map[string]modelsDevProvider
+	payload := `{
+		"acme": {
+			"id": "acme", "name": "Acme",
+			"models": {
+				"good": {
+					"tool_call": true,
+					"reasoning": true,
+					"modalities": {"input": ["text", "pdf"]},
+					"reasoning_options": [
+						{"type": "effort", "values": ["low", "high"], "default": "low"}
+					]
+				},
+				"bad_types": {
+					"tool_call": true,
+					"reasoning": "yes",
+					"modalities": {"input": ["text", "pdf"]},
+					"reasoning_options": {"type": "effort"},
+					"reasoning_efforts": "low",
+					"default_reasoning_effort": 123
+				},
+				"plain": {"tool_call": true}
+			}
+		}
+	}`
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("解内联载荷: %v", err)
+	}
+	cat := parseModelsDev(raw, testFetchedAt)
+	if cat.EntryCount != 3 {
+		t.Fatalf("EntryCount = %d，新字段类型异常不该让已有目录丢条目", cat.EntryCount)
+	}
+
+	good := entryOf(t, cat, "acme", "good")
+	if !boolValue(t, good.Reasoning) || !boolValue(t, good.PDF) || !boolValue(t, good.ToolCall) {
+		t.Error("good 条目的既有能力与新增能力应正常解析")
+	}
+	if !reflect.DeepEqual(good.ReasoningEfforts, []string{"low", "high"}) {
+		t.Errorf("good ReasoningEfforts = %v，期望 [low high]", good.ReasoningEfforts)
+	}
+	if good.DefaultReasoningEffort != "low" {
+		t.Errorf("good DefaultReasoningEffort = %q，期望 low", good.DefaultReasoningEffort)
+	}
+
+	bad := entryOf(t, cat, "acme", "bad_types")
+	if bad.Reasoning != nil || bad.ReasoningEfforts != nil || bad.DefaultReasoningEffort != "" {
+		t.Errorf("类型异常的 reasoning 字段必须按未知处理：reasoning=%v efforts=%v default=%q",
+			bad.Reasoning, bad.ReasoningEfforts, bad.DefaultReasoningEffort)
+	}
+	if !boolValue(t, bad.ToolCall) || !boolValue(t, bad.PDF) {
+		t.Error("坏的新字段不应导致同一模型的既有能力丢失")
+	}
+
+	plain := entryOf(t, cat, "acme", "plain")
+	if plain.Reasoning != nil || plain.PDF != nil || plain.ReasoningEfforts != nil || plain.DefaultReasoningEffort != "" {
+		t.Error("源里缺失的新字段应保持未知（nil / 空），不能折成 false")
 	}
 }
 
@@ -269,6 +385,11 @@ func TestModelsDevFetch(t *testing.T) {
 	}
 	if doer.gotAccept != "application/json" {
 		t.Errorf("Accept = %q，期望 application/json", doer.gotAccept)
+	}
+	if doer.gotDeadline.IsZero() {
+		t.Error("Fetch 应给整个请求设置总 timeout deadline")
+	} else if remaining := time.Until(doer.gotDeadline); remaining <= 0 || remaining > fetchTotalTimeout {
+		t.Errorf("总 timeout 剩余 = %v，期望在 (0, %v] 内", remaining, fetchTotalTimeout)
 	}
 	if cat.EntryCount != 11 {
 		t.Errorf("EntryCount = %d，期望 11", cat.EntryCount)
@@ -427,4 +548,46 @@ func TestModelsDevFetchErrors(t *testing.T) {
 			t.Fatal("期望报错")
 		}
 	})
+
+	t.Run("响应体超过上限", func(t *testing.T) {
+		doer := &stubDoer{body: bytes.Repeat([]byte(" "), maxResponseBytes+1)}
+		_, err := newModelsDevSource(doer).Fetch(context.Background())
+		if !errors.Is(err, errResponseTooLarge) {
+			t.Fatalf("err = %v，期望 errResponseTooLarge", err)
+		}
+	})
+
+	t.Run("总超时覆盖响应体读取", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := newModelsDevSource(ctxBodyDoer{}).Fetch(ctx)
+		if err == nil {
+			t.Fatal("响应体阻塞到总超时后应报错")
+		}
+	})
+}
+
+func TestModelsDevRefreshFailureKeepsStaleCatalog(t *testing.T) {
+	stale := modelsDevCatalog(t)
+	stale.FetchedAt = testFetchedAt.Add(-72 * time.Hour)
+
+	src := newModelsDevSource(&stubDoer{body: bytes.Repeat([]byte(" "), maxResponseBytes+1)})
+	m := NewManager(src)
+	m.now = func() time.Time { return stale.FetchedAt.Add(time.Hour) }
+	m.SetCatalog(stale)
+
+	got, err := m.Refresh(context.Background(), SourceModelsDev)
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Fatalf("Refresh err = %v，期望 errResponseTooLarge", err)
+	}
+	if got != stale {
+		t.Fatalf("Refresh 返回 %v，期望保留陈旧快照", got)
+	}
+	cached, err := m.Catalog(context.Background(), SourceModelsDev)
+	if err != nil || cached != stale {
+		t.Fatalf("异常抓取覆盖了陈旧可用目录：cat=%v err=%v", cached, err)
+	}
+	if m.sourceError(SourceModelsDev) == nil {
+		t.Error("异常抓取应记录 lastErr 供状态区分")
+	}
 }

@@ -92,15 +92,17 @@ type stubDoer struct {
 	body   []byte
 	err    error
 
-	gotURL     string
-	gotAccept  string
-	gotHeaders http.Header
+	gotURL      string
+	gotAccept   string
+	gotHeaders  http.Header
+	gotDeadline time.Time
 }
 
 func (s *stubDoer) Do(req *http.Request) (*http.Response, error) {
 	s.gotURL = req.URL.String()
 	s.gotAccept = req.Header.Get("Accept")
 	s.gotHeaders = req.Header.Clone()
+	s.gotDeadline, _ = req.Context().Deadline()
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -111,6 +113,29 @@ func (s *stubDoer) Do(req *http.Request) (*http.Response, error) {
 	return &http.Response{
 		StatusCode: status,
 		Body:       io.NopCloser(bytes.NewReader(s.body)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+// ctxBlockingBody 模拟"响应头已返回但响应体永远不结束"的上游；Read 只等请求
+// context 被取消，用来证明总 timeout 覆盖完整响应体读取阶段。
+type ctxBlockingBody struct {
+	ctx context.Context
+}
+
+func (b *ctxBlockingBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *ctxBlockingBody) Close() error { return nil }
+
+type ctxBodyDoer struct{}
+
+func (ctxBodyDoer) Do(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       &ctxBlockingBody{ctx: req.Context()},
 		Header:     make(http.Header),
 	}, nil
 }

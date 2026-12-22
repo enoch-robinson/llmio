@@ -1,0 +1,57 @@
+package service
+
+import (
+	"testing"
+	"time"
+
+	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service/modelmeta"
+)
+
+// 枚举两个直连、一个可转换、一个 Responses 上游的能力组合。独立按请求
+// 过滤后调用真实 poolFor，包含客户端无视发现结果而发送的能力组合。
+func TestDiscoveryMixedPoolLimits(t *testing.T) {
+	manager := modelmeta.NewManager()
+	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), []modelmeta.Entry{
+		{Provider: "openai", Model: "chat", ContextLimit: 64000},
+		{Provider: "openai", Model: "responses", ContextLimit: 16000},
+	}, nil))
+	policy := models.ModelAutofillPolicy{Enabled: true, Sources: []string{modelmeta.SourceModelsDev}}
+	route := func(style, model string, bits int) discoveryRoute {
+		return discoveryRoute{
+			ProviderType: style, ProviderModel: model, ProviderConfig: `{"base_url":"https://api.openai.com/v1"}`,
+			ToolCall: bits&1 != 0, Image: bits&2 != 0, StructuredOutput: bits&4 != 0,
+		}
+	}
+	for _, prefer := range []bool{true, false} {
+		for combination := range 8 * 8 * 8 * 8 {
+			routes := []discoveryRoute{
+				route(consts.StyleOpenAI, "chat", combination),
+				route(consts.StyleOpenAI, "chat", combination>>3),
+				route(consts.StyleAnthropic, "chat", combination>>6),
+				route(consts.StyleOpenAIRes, "responses", combination>>9),
+			}
+			routes[0].PreferDirect = new(prefer)
+			want := 64000
+			for request := range 8 {
+				var eligible []models.Provider
+				for _, r := range routes {
+					if (request&1 != 0 && !r.ToolCall) || (request&2 != 0 && !r.Image) || (request&4 != 0 && !r.StructuredOutput) {
+						continue
+					}
+					eligible = append(eligible, models.Provider{Type: r.ProviderType})
+				}
+				for _, p := range poolFor(eligible, consts.StyleOpenAI, &prefer) {
+					if p.Type == consts.StyleOpenAIRes {
+						want = 16000
+					}
+				}
+			}
+			got := aggregateDiscovery(routes, consts.StyleOpenAI, manager, policy)
+			if got.ContextLimit != want {
+				t.Fatalf("routes=%04o prefer_direct=%t: context=%d, want %d", combination, prefer, got.ContextLimit, want)
+			}
+		}
+	}
+}
