@@ -111,7 +111,7 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 }
 
 func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport) (*http.Response, error) {
-	token, err := m.token(req.Context(), id, "")
+	token, err := m.token(req.Context(), id, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +164,7 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		}
 		res.Body.Close()
 		if res.StatusCode == 401 && attempt == 0 {
-			token, err = m.token(req.Context(), id, token)
+			token, err = m.token(req.Context(), id, token, false)
 			if err != nil {
 				return nil, err
 			}

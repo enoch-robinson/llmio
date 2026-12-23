@@ -405,6 +405,41 @@ func TestRestrictionWhileAcquiringToken(t *testing.T) {
 	}
 }
 
+func TestRefreshBackoff(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	m.refresh = func(context.Context, siwc.Credentials) (siwc.Credentials, error) {
+		return siwc.Credentials{}, ErrUnavailable
+	}
+	for _, delay := range []time.Duration{30, 60, 120, 240, 480, 900, 900} {
+		m.refreshAfter = time.Time{}
+		before := time.Now()
+		if m.Refresh(t.Context()) == nil || m.refreshAfter.Before(before.Add(delay*time.Second)) ||
+			m.refreshAfter.After(time.Now().Add(delay*time.Second)) {
+			t.Fatalf("expected cooldown %ds, got %s", delay, time.Until(m.refreshAfter))
+		}
+	}
+	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+		return c, nil
+	}
+	if m.Refresh(t.Context()) == nil {
+		t.Fatal("immediate retry bypassed cooldown")
+	}
+	m.refreshAfter = m.refreshAfter.Add(-time.Minute)
+	if _, err := m.token(t.Context(), m.data.View.ProviderID, "secret-access", false); err == nil {
+		t.Fatal("automatic retry bypassed backoff")
+	}
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.refresh = func(context.Context, siwc.Credentials) (siwc.Credentials, error) {
+		return siwc.Credentials{}, ErrUnavailable
+	}
+	if m.Refresh(t.Context()) == nil || time.Until(m.refreshAfter) > 30*time.Second {
+		t.Fatal("successful refresh did not reset backoff")
+	}
+}
+
 func TestConcurrentRefreshAndPersistentFailure(t *testing.T) {
 	m := testManager(t)
 	connect(t, m)
@@ -421,7 +456,7 @@ func TestConcurrentRefreshAndPersistentFailure(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 24 {
 		wg.Go(func() {
-			if tok, err := m.token(t.Context(), id, "secret-access"); err != nil || tok != "next" {
+			if tok, err := m.token(t.Context(), id, "secret-access", false); err != nil || tok != "next" {
 				t.Error("failed refresh")
 			}
 		})
@@ -473,6 +508,9 @@ func TestCatalogAndTransport(t *testing.T) {
 	catalog = "!"
 	if m.Sync(t.Context()) == nil || len(m.Status().Models) != 1 {
 		t.Fatal("lost cached models")
+	}
+	if s.SyncedAt.IsZero() || !m.Status().SyncedAt.Equal(s.SyncedAt) {
+		t.Fatal("failed sync must retain the last successful catalog timestamp")
 	}
 	tr := bindTest(t, m, 1)
 	send := func() error {

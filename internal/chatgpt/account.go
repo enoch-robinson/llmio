@@ -51,6 +51,7 @@ type Status struct {
 	PairingStarted bool      `json:"pairing_started"`
 	LocalPending   bool      `json:"local_pending"`
 	Syncing        bool      `json:"syncing"`
+	SyncedAt       time.Time `json:"synced_at,omitzero"`
 	AuthorizedAt   time.Time `json:"authorized_at"`
 	ProviderID     uint      `json:"provider_id"`
 	Email          string    `json:"email"`
@@ -96,6 +97,7 @@ type Manager struct {
 	pending      *pair
 	refresh      func(context.Context, siwc.Credentials) (siwc.Credentials, error)
 	refreshAfter time.Time
+	refreshDelay time.Duration
 	slots        chan struct{}
 	queue        chan struct{}
 	queueTimeout time.Duration
@@ -278,6 +280,7 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	s := m.data.status()
 	s.KeyMode = m.keyMode
+	s.SyncedAt = m.data.Synced
 	s.Pairing = m.pending != nil && time.Now().Before(m.pending.until)
 	s.PairingStarted = s.Pairing && m.pending.attempt != nil
 	s.LocalPending = s.Pairing && m.pending.stopLocal != nil
@@ -310,7 +313,7 @@ func (a account) status() Status {
 
 // Token refresh is serialized with reauthorization and logout. The caller's
 // observed token prevents a burst of stale 401s from rotating credentials twice.
-func (m *Manager) token(ctx context.Context, id uint, rejected string) (string, error) {
+func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bool) (string, error) {
 	if m == nil {
 		return "", ErrUnavailable
 	}
@@ -331,7 +334,12 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string) (string, 
 	if rejected != c.AccessToken && time.Until(c.ExpiresAt) > 2*time.Minute {
 		return c.AccessToken, nil
 	}
-	if time.Now().Before(m.refreshAfter) {
+	after := m.refreshAfter
+	if manual && m.refreshDelay > 30*time.Second {
+		// Keep the original manual retry guard, even during a long outage.
+		after = after.Add(30*time.Second - m.refreshDelay)
+	}
+	if time.Now().Before(after) {
 		return "", ErrUnavailable
 	}
 	// A client disconnect must not lose a newly rotated refresh token.
@@ -342,7 +350,8 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string) (string, 
 	m.mu.Lock()
 	a = m.data
 	if err != nil {
-		m.refreshAfter = time.Now().Add(30 * time.Second)
+		m.refreshDelay = min(15*time.Minute, max(30*time.Second, 2*m.refreshDelay))
+		m.refreshAfter = time.Now().Add(m.refreshDelay)
 		a.View.Status = "refresh_failed"
 		if errors.Is(err, siwc.ErrReauthorize) {
 			a.View.Status = "reauthorize"
@@ -353,6 +362,7 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string) (string, 
 		}
 		return "", ErrUnavailable
 	}
+	m.refreshAfter, m.refreshDelay = time.Time{}, 0
 	a.Credentials = next
 	a.View.ExpiresAt = next.ExpiresAt
 	a.View.LastRefresh = time.Now().UTC()
@@ -373,7 +383,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	m.mu.Lock()
 	id, old := m.data.View.ProviderID, m.data.Credentials.AccessToken
 	m.mu.Unlock()
-	_, err := m.token(ctx, id, old)
+	_, err := m.token(ctx, id, old, true)
 	return err
 }
 
@@ -424,7 +434,7 @@ func (m *Manager) Run(ctx context.Context) {
 			if time.Since(synced) > 6*time.Hour {
 				_ = m.syncCatalog(ctx, false)
 			} else if time.Until(s.ExpiresAt) < 2*time.Minute {
-				_, _ = m.token(ctx, s.ProviderID, "")
+				_, _ = m.token(ctx, s.ProviderID, "", false)
 			}
 		}
 		select {

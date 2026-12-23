@@ -41,6 +41,8 @@ export interface ChatgptStatus {
   local_pending?: boolean;
   /** True while the model catalog sync is still running. */
   syncing: boolean;
+  /** Last successful model catalog sync, independent of token rotation. */
+  synced_at?: string;
   provider_id: number;
   email: string;
   /** Last successful authorization time; Go zero value means "never". */
