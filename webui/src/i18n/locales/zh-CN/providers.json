@@ -74,17 +74,17 @@
       "disconnected": "未连接",
       "connected": "已连接",
       "reauthorize": "需要重新授权",
-      "limited": "额度受限",
+      "limited": "请求受限",
       "restricted": "账号受限",
       "refresh_failed": "刷新失败",
       "sync_failed": "同步失败"
     },
     "disabled_hint": "未启用 ChatGPT OAuth。请检查服务端配置后重启。",
     "reauthorize_hint": "当前授权已失效或需要重新确认，请重新连接 ChatGPT 账号。",
-    "limited_hint": "当前 ChatGPT 账号额度受限，请稍后重试。",
+    "limited_hint": "ChatGPT 暂时限制了请求，请稍后重试。",
     "restricted_hint": "当前账号不符合 ChatGPT OAuth 使用资格或受策略限制，请勿重复登录；请先核对账号资格，恢复后再手动同步模型重新检查。",
-    "refresh_failed_hint": "自动刷新凭据失败，可手动重试。",
-    "sync_failed_hint": "授权已完成，但同步可用模型失败；请确认授权有效后点击“同步模型”重试。",
+    "refresh_failed_hint": "自动刷新凭据失败。距上次失败满 30 秒后可手动重试。",
+    "sync_failed_hint": "模型列表未更新。点击「同步模型」重试。",
     "syncing_hint": "正在同步可用模型，状态会自动刷新…",
     "connect": "连接 ChatGPT",
     "reauthorize": "重新授权",
@@ -114,15 +114,10 @@
       "restart_hint": "助手已收到一次性配对码。请在浏览器中打开终端显示的本机链接完成授权。如果授权失败，请重新发起授权。"
     },
     "fields": {
-      "email": "账号",
-      "provider": "关联供应商",
-      "provider_id": "供应商 ID {{id}}",
-      "authorized_at": "最后授权时间",
-      "expires_at": "凭据过期时间",
-      "last_refresh": "上次刷新",
-      "retry_at": "下次重试"
+      "retry_at": "下次重试：{{time}}"
     },
     "actions": {
+      "more": "更多操作",
       "refresh": "刷新凭据",
       "refreshing": "刷新中...",
       "sync": "同步模型",
@@ -136,12 +131,10 @@
       "confirming": "解除中..."
     },
     "models": {
-      "title": "可用模型",
-      "empty": "授权同步后显示可用模型"
-    },
-    "events": {
-      "title": "授权事件",
-      "empty": "暂无授权事件"
+      "title": "账号模型",
+      "synced": "上次同步：{{time}}",
+      "hint": "同步只更新列表。接入客户端需先创建模型与密钥。",
+      "empty": "账号暂未返回模型，请稍后点击「同步模型」。"
     },
     "provider": {
       "edit_disabled": "ChatGPT OAuth 供应商由授权自动管理，不能在此编辑。",
@@ -204,9 +197,6 @@
     },
     "quick_setup": {
       "open": "快速创建模型与密钥"
-    },
-    "details": {
-      "title": "详细信息"
     },
     "links": {
       "usage": "官方用量",
