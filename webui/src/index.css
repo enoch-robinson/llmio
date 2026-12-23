@@ -52,7 +52,7 @@
          [data-slot="select-item"], [data-slot^="dropdown-menu-"], [data-slot="popover-content"],
          [data-slot="dialog-content"], [data-slot="alert-dialog-content"],
          [data-slot="tabs-list"], [data-slot="tabs-trigger"], [data-slot="toggle-group"],
-         [data-slot="toggle-group-item"], .inset-surface):not(.rounded-full) {
+         [data-slot="toggle-group-item"], .inset-surface, .inset-menu, .inset-option):not(.rounded-full) {
     corner-shape: squircle;
   }
   /* Match the 3px inset along the diagonal too. For radius R and
@@ -63,7 +63,7 @@
            [data-slot="toggle-group"][data-variant="outline"] > [data-slot="toggle-group-item"],
            [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
            [data-slot="dropdown-menu-checkbox-item"], [data-slot="dropdown-menu-sub-trigger"],
-           .inset-menu .ui-button, .segment-frame > [role="radio"]):not(.rounded-full) {
+           .inset-menu :is(.ui-button, .inset-option), .segment-frame > [role="radio"]):not(.rounded-full) {
       corner-shape: superellipse(2.84);
     }
   }

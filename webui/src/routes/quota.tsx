@@ -429,7 +429,7 @@ export default function QuotaPage() {
 
       {/* ---- 只读提示 ---- */}
       {cfg && !cfg.writeEnabled && (
-        <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
+        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" />
           <span className="min-w-0 [overflow-wrap:anywhere]">{t("readonly_notice")}</span>
         </div>

@@ -83,45 +83,48 @@ export function ModelProviderTestDialog({
   };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto sm:max-w-2xl">
+        <DialogHeader className="shrink-0">
           <DialogTitle>{t('test_dialog.title')}</DialogTitle>
           <DialogDescription>
             {t('test_dialog.desc')}
           </DialogDescription>
         </DialogHeader>
 
-        <RadioGroup value={testType} onValueChange={(value: string) => setTestType(value as TestType)} className="space-y-4">
-          <div className="flex items-center space-x-2">
-            <RadioGroupItem value="connectivity" id="connectivity" />
+        <RadioGroup value={testType} onValueChange={(value: string) => setTestType(value as TestType)} className="shrink-0 gap-3">
+          <div className="grid gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <RadioGroupItem value="connectivity" id="connectivity" />
               <Label htmlFor="connectivity">{t('test_dialog.connectivity')}</Label>
             </div>
-            <p className="text-sm text-muted-foreground ml-6">{t('test_dialog.connectivity_desc')}</p>
-
-            <div className="flex items-center space-x-2">
+            <p className="text-sm text-muted-foreground ps-6">{t('test_dialog.connectivity_desc')}</p>
+          </div>
+          <div className="grid gap-1.5">
+            <div className="flex items-center gap-1.5">
               <RadioGroupItem value="react" id="react" disabled={!supportsReactTest} />
               <Label htmlFor="react">{t('test_dialog.react')}</Label>
             </div>
-            <p className="text-sm text-muted-foreground ml-6">{t('test_dialog.react_desc')}</p>
+            <p className="text-sm text-muted-foreground ps-6">{t('test_dialog.react_desc')}</p>
+          </div>
         </RadioGroup>
 
         {testType === "connectivity" && (
-          <div className="mt-4">
+          <div className="min-h-12 min-w-0 overflow-y-auto [overflow-wrap:anywhere]">
             {selectedTestId && testResults[selectedTestId]?.loading ? (
               <TestingIndicator label={t('test_dialog.testing')} />
             ) : selectedTestId && testResults[selectedTestId] ? (
               testResults[selectedTestId].result?.error ? (
-                <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 max-w-full overflow-hidden">
+                <div className="inset-surface rounded-md border border-destructive/40 bg-destructive/10 p-3">
                   <p className="text-xs text-destructive uppercase tracking-wide mb-1">{t('test_dialog.error_title')}</p>
                   <div className="text-destructive whitespace-pre-wrap break-all text-sm max-w-full">
                     {formatErrorText(testResults[selectedTestId].result?.error)}
                   </div>
                 </div>
               ) : (
-                <div className="rounded-md border border-status-good/40 bg-status-good/5 p-4 text-status-good-ink">
+                <div className="inset-surface rounded-md border border-status-good/40 bg-status-good/5 p-3 text-status-good-ink">
                   <p>{t('test_dialog.test_success')}</p>
                   {testResults[selectedTestId].result?.message && (
-                    <p className="mt-2 whitespace-pre-wrap break-words">{testResults[selectedTestId].result.message}</p>
+                    <p className="mt-1.5 whitespace-pre-wrap">{testResults[selectedTestId].result.message}</p>
                   )}
                 </div>
               )
@@ -132,13 +135,13 @@ export function ModelProviderTestDialog({
         )}
 
         {testType === "react" && (
-          <div className="mt-4 max-h-96 min-w-0">
+          <div className="min-h-12 min-w-0 space-y-3 overflow-y-auto empty:hidden">
             {reactTestResult.loading ? (
               <TestingIndicator label={t('test_dialog.testing')} />
             ) : (
               <>
                 {reactTestResult.error ? (
-                  <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 max-w-full overflow-hidden">
+                  <div className="inset-surface rounded-md border border-destructive/40 bg-destructive/10 p-3">
                     <p className="text-xs text-destructive uppercase tracking-wide mb-1">{t('test_dialog.error_title')}</p>
                     <div className="text-destructive whitespace-pre-wrap break-all text-sm max-w-full">
                       {formatErrorText(reactTestResult.error)}
@@ -146,7 +149,7 @@ export function ModelProviderTestDialog({
                   </div>
                 ) : reactTestResult.success !== null ? (
                   <div
-                    className={`rounded-md border p-4 ${
+                    className={`inset-surface rounded-md border p-3 ${
                       reactTestResult.success
                         ? "border-status-good/40 bg-status-good/5 text-status-good-ink"
                         : "border-status-critical/40 bg-status-critical/5 text-status-critical-ink"
@@ -161,7 +164,7 @@ export function ModelProviderTestDialog({
             {reactTestResult.messages && (
               <Textarea
                 name="logs"
-                className="mt-4 max-h-50 resize-none whitespace-pre overflow-x-auto"
+                className="max-h-48 resize-none whitespace-pre overflow-auto"
                 readOnly
                 value={reactTestResult.messages}
               />
@@ -169,7 +172,7 @@ export function ModelProviderTestDialog({
           </div>
         )}
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={onClose}>
             {t('test_dialog.close')}
           </Button>

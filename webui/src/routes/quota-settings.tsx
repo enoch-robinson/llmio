@@ -64,12 +64,12 @@ export function QuotaSettingsDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
           在控制台告警，而告警多了就没人看了。 */}
-      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
+      <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>{t("settings.title")}</DialogTitle>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4 py-2">
+        <div className="flex flex-col gap-3">
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-muted-foreground">
               {t("settings.refresh_interval")}
@@ -109,7 +109,7 @@ export function QuotaSettingsDialog({
             <span className="text-xs font-medium text-muted-foreground">
               {t("settings.config_path")}
             </span>
-            <code className="reading rounded-sm border border-border bg-muted/40 px-2 py-1 text-xs break-all">
+            <code className="inset-surface reading rounded-sm border border-border bg-muted/40 px-3 py-1.5 text-xs break-all">
               {config.configPath}
             </code>
             <span className="text-[11px] text-muted-foreground">{t("source_file")}</span>

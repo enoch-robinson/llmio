@@ -373,7 +373,7 @@ export default function LogsPage() {
                 placeholder={t("id_placeholder")}
                 value={idFilter}
                 onChange={(e) => setFilter("id", e.target.value)}
-                className="h-8 w-40 pl-7 text-xs"
+                className="h-(--control-sm) w-40 pl-7.5 text-xs"
               />
             </div>
             <div className="relative">
@@ -382,7 +382,7 @@ export default function LogsPage() {
                 placeholder={t("trace_id_placeholder")}
                 value={traceIdFilter}
                 onChange={(e) => setFilter("traceId", e.target.value)}
-                className="h-8 w-44 pl-7 text-xs"
+                className="h-(--control-sm) w-44 pl-7.5 text-xs"
               />
             </div>
             <div className="relative">
@@ -391,7 +391,7 @@ export default function LogsPage() {
                 placeholder={t("session_id_placeholder")}
                 value={sessionIdFilter}
                 onChange={(e) => setFilter("sessionId", e.target.value)}
-                className="h-8 w-44 pl-7 text-xs"
+                className="h-(--control-sm) w-44 pl-7.5 text-xs"
               />
             </div>
           </>
@@ -402,25 +402,25 @@ export default function LogsPage() {
         <div
           role="region"
           aria-label={t("layout:drilldown.title")}
-          className="grid min-w-0 gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs"
+          className="inset-surface grid min-w-0 gap-1.5 rounded-md border border-border bg-muted/40 p-3 text-xs"
         >
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span className="font-medium">{t("layout:drilldown.title")}</span>
             <span className="min-w-0 break-words text-muted-foreground">
               {t("layout:drilldown.note")}
             </span>
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={backToAnalysis}>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <Button type="button" variant="outline" size="sm" className="gap-1.5 text-xs" onClick={backToAnalysis}>
                 <ArrowLeft className="size-3.5" aria-hidden="true" />
                 {t("layout:drilldown.backToAnalytics")}
               </Button>
-              <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={exitAnalysisScope}>
+              <Button type="button" variant="ghost" size="sm" className="gap-1.5 text-xs" onClick={exitAnalysisScope}>
                 <X className="size-3.5" aria-hidden="true" />
                 {t("layout:drilldown.exitScope")}
               </Button>
             </div>
           </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]">
             <span>
               <span className="text-muted-foreground">{t("layout:drilldown.range")}: </span>
               <span className="tabular-nums">
@@ -435,7 +435,7 @@ export default function LogsPage() {
               analysisFilterEntries.map(([key, value]) => (
                 <span
                   key={key}
-                  className="min-w-0 max-w-full break-all rounded-md border px-1.5 py-0.5 tabular-nums"
+                  className="min-w-0 max-w-full break-all rounded-md border px-1.5 py-(--space-micro) tabular-nums"
                 >
                   {t(`layout:drilldown.filterLabels.${key}` as never)}: {value}
                 </span>
@@ -451,7 +451,7 @@ export default function LogsPage() {
       {/* 筛选行在内容之上一整行，作用于其下的表格与分页。
           六个维度都是**多选**：看日志时的诉求多数是"这几个供应商/模型放在一起看"，
           单选时代只能一个一个来回切，切一次还得重看一遍上下文。 */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         {!analysis && (
           <>
             {/*
@@ -502,7 +502,7 @@ export default function LogsPage() {
           </>
         )}
 
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <SessionInsights logs={freshLogs} />
           <RefreshSelect
             value={refreshSec}
@@ -512,12 +512,12 @@ export default function LogsPage() {
 
           <Popover>
             <PopoverTrigger asChild>
-              <Button variant="outline" size="icon" className="size-8" aria-label={t("table.columns")} title={t("table.columns")}>
+              <Button variant="outline" size="icon" className="size-(--control-sm)" aria-label={t("table.columns")} title={t("table.columns")}>
                 <Columns3 className="size-4" />
               </Button>
             </PopoverTrigger>
-            <PopoverContent className="w-64 p-3" align="end">
-              <div className="mb-2 flex items-center justify-between">
+            <PopoverContent className="max-h-(--radix-popover-content-available-height) w-63 overflow-y-auto p-3" align="end">
+              <div className="mb-3 flex items-center justify-between">
                 <span className="text-xs font-medium">{t("table.columns")}</span>
                 <button
                   type="button"
@@ -527,13 +527,13 @@ export default function LogsPage() {
                   {t("table.reset_columns")}
                 </button>
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 {LOG_COLUMNS.filter((c) => !c.always && c.labelKey).map((c) => {
                   const checked = uiPrefs.logsColumns.length === 0
                     ? c.defaultVisible === true
                     : uiPrefs.logsColumns.includes(c.id)
                   return (
-                    <label key={c.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                    <label key={c.id} className="flex items-center gap-1.5 text-sm cursor-pointer">
                       <Checkbox
                         checked={checked}
                         onCheckedChange={(v) => {
@@ -555,7 +555,7 @@ export default function LogsPage() {
           </Popover>
 
           {!analysis && hasActiveFilter && (
-            <Button variant="ghost" size="sm" className="h-8 gap-1 text-xs" onClick={clearFilters}>
+            <Button variant="ghost" size="sm" className="gap-1.5 text-xs" onClick={clearFilters}>
               <X className="size-3.5" aria-hidden="true" />
               {t("filters.clear")}
             </Button>
@@ -565,7 +565,7 @@ export default function LogsPage() {
             onClick={() => void fetchLogs()}
             variant="outline"
             size="icon"
-            className="size-8"
+            className="size-(--control-sm)"
             aria-label={t("common:actions.refresh")}
             title={t("common:actions.refresh")}
           >
@@ -579,7 +579,7 @@ export default function LogsPage() {
               }}
               variant="outline"
               size="icon"
-              className="size-8"
+              className="size-(--control-sm)"
               aria-label={t("clean.tooltip")}
               title={t("clean.tooltip")}
             >
@@ -592,20 +592,20 @@ export default function LogsPage() {
       {/* 已经有行时失败不清屏——保留上一次的结果，但要说清"这次没取到"，
           否则翻页失败后页码变了、行还是上一页的，读者会以为那是新一页。 */}
       {loadError && logs.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-status-critical/40 bg-status-critical/5 px-3 py-2 text-sm">
+        <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3 text-sm">
           <AlertTriangle className="size-4 shrink-0 text-status-critical-ink" aria-hidden="true" />
           <span className="text-status-critical-ink">{t("error.stale")}</span>
           <span className="reading min-w-0 flex-1 truncate text-xs text-muted-foreground" title={loadError}>
             {loadError}
           </span>
-          <Button variant="outline" size="sm" className="h-7" onClick={() => void fetchLogs()}>
+          <Button variant="outline" size="sm" onClick={() => void fetchLogs()}>
             {t("retry")}
           </Button>
         </div>
       )}
 
       {selected.size > 0 && (
-        <div className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-accent/40 px-3 py-2">
+        <div className="inset-surface flex flex-wrap items-center gap-3 rounded-md border border-border bg-accent/40 p-3">
           <span className="text-sm">
             {t("compare.selected", { count: selected.size, max: MAX_COMPARE })}
           </span>
@@ -613,7 +613,7 @@ export default function LogsPage() {
             {[...selected.values()].map((l) => (
               <span
                 key={l.ID}
-                className="inline-flex items-center gap-1 rounded-sm bg-background px-1.5 py-0.5 text-xs"
+                className="inline-flex items-center gap-1.5 rounded-sm bg-background px-1.5 py-(--space-micro) text-xs"
               >
                 <span className="reading text-muted-foreground">#{l.ID}</span>
                 <span className="max-w-[120px] truncate" title={l.Name}>
@@ -630,13 +630,13 @@ export default function LogsPage() {
               </span>
             ))}
           </div>
-          <div className="ml-auto flex flex-wrap gap-2">
-            <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setSelected(new Map())}>
+          <div className="ml-auto flex flex-wrap gap-1.5">
+            <Button variant="ghost" size="sm" className="text-xs" onClick={() => setSelected(new Map())}>
               {t("compare.clear")}
             </Button>
             <Button
               size="sm"
-              className="h-8 gap-1.5 text-xs"
+              className="gap-1.5 text-xs"
               onClick={() => navigate(`/compare?ids=${compareIds}`)}
             >
               <GitCompareArrows className="size-3.5" aria-hidden="true" />
@@ -646,7 +646,7 @@ export default function LogsPage() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 rounded-md border border-border bg-background">
+      <div className="inset-surface min-h-0 flex-1 rounded-md border border-border bg-background">
         <PageContent className="h-full overflow-auto">
           <Table className="min-w-[1400px]">
             <TableHeader className="sticky top-0 z-10 bg-muted">
@@ -751,7 +751,7 @@ export default function LogsPage() {
           </Table>
 
           {loading && (
-            <div role="status" aria-busy="true" className="p-8 text-center text-sm text-muted-foreground">
+            <div role="status" aria-busy="true" className="p-(--space-section) text-center text-sm text-muted-foreground">
               {t("loading")}
             </div>
           )}
@@ -766,7 +766,7 @@ export default function LogsPage() {
             />
           )}
           {!loading && !loadError && logs.length === 0 && (
-            <div className="flex flex-col items-center gap-1 p-16 text-center">
+            <div className="flex flex-col items-center gap-1.5 p-(--space-page) text-center">
               <p className="text-sm font-medium">{t("no_data")}</p>
               {(analysis || hasActiveFilter) && (
                 <button
@@ -782,7 +782,7 @@ export default function LogsPage() {
         </PageContent>
       </div>
 
-      <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-2">
+      <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
         <div className="flex flex-wrap gap-x-3 text-sm text-muted-foreground">
           {isCurrentPage && (
             <>
@@ -797,7 +797,7 @@ export default function LogsPage() {
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <Select value={String(pageSize)} onValueChange={(v) => patchParams({ pageSize: Number(v), page: 1 })}>
-            <SelectTrigger className="h-8 w-[92px] text-xs" aria-label={t("common:pagination.per_page")}>
+            <SelectTrigger size="sm" className="w-24 text-xs" aria-label={t("common:pagination.per_page")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -808,11 +808,11 @@ export default function LogsPage() {
               ))}
             </SelectContent>
           </Select>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-1.5">
             <Button
               variant="outline"
               size="icon"
-              className="size-8"
+              className="size-(--control-sm)"
               onClick={() => patchParams({ page: page - 1 })}
               disabled={page <= 1}
               aria-label={t("common:pagination.prev")}
@@ -822,7 +822,7 @@ export default function LogsPage() {
             <Button
               variant="outline"
               size="icon"
-              className="size-8"
+              className="size-(--control-sm)"
               onClick={() => patchParams({ page: page + 1 })}
               disabled={page >= pages}
               aria-label={t("common:pagination.next")}
@@ -836,7 +836,7 @@ export default function LogsPage() {
       <LogDetailSheet log={detailLog} peers={freshLogs} onClose={() => setDetailLog(null)} />
 
       <Dialog open={isCleanDialogOpen} onOpenChange={(open) => !cleanLoading && setIsCleanDialogOpen(open)}>
-        <DialogContent className="w-[92vw] sm:max-w-md">
+        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("clean.title")}</DialogTitle>
             <DialogDescription>{t("clean.scope")}</DialogDescription>

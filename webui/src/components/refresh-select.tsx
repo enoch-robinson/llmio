@@ -38,7 +38,8 @@ export function RefreshSelect({
       <RefreshCw className={cn("size-3.5 text-muted-foreground", pending && "animate-spin")} aria-hidden="true" />
       <Select value={String(value)} onValueChange={(v) => onChange(Number(v))}>
         <SelectTrigger
-          className={cn("h-8 w-[104px] text-xs", className)}
+          size="sm"
+          className={cn("w-27 text-xs", className)}
           aria-label={t("auto_refresh.label")}
         >
           <SelectValue />

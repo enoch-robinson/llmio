@@ -89,31 +89,31 @@ export function PrivacyPicker({ label, empty, values, options, source, custom, s
             <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-[max(15rem,var(--radix-popover-trigger-width))] max-w-[90vw] p-1">
-          <div className="flex items-center gap-2 border-b px-2 focus-within:border-ring">
+        <PopoverContent align="start" className="inset-menu flex max-h-(--radix-popover-content-available-height) w-[max(15rem,var(--radix-popover-trigger-width))] max-w-[calc(100vw-var(--space-block))] flex-col p-(--frame-pad)">
+          <div className="flex shrink-0 items-center gap-1.5 border-b px-3 focus-within:border-ring">
             <Search aria-hidden="true" className="size-4 text-muted-foreground" />
             <Input value={query} onChange={e => setQuery(e.target.value)} autoComplete="off"
               className="min-w-0 border-0 px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
               placeholder={t('search')} aria-label={t('search')} />
           </div>
-          <div className="max-h-[min(16rem,45vh)] overflow-y-auto py-1">
+          <div className="mt-(--space-micro) max-h-[min(16.5rem,45dvh)] overflow-y-auto">
             {!term && (
-              <Button type="button" variant="ghost" className="w-full justify-between text-muted-foreground"
+              <Button type="button" variant="ghost" className="w-full justify-between rounded-(--inner-radius) px-3 text-muted-foreground focus-visible:ring-inset"
                 onClick={() => { change([]); toggle(false) }}>
                 {empty}{!values.length && <Check />}
               </Button>
             )}
-            {failed && <p role="alert" className="p-2 text-xs text-destructive">{t('catalogFailed')}</p>}
-            {source && !names && !failed && <p role="status" className="p-2 text-xs">{t('loadingPrivacy')}</p>}
+            {failed && <p role="alert" className="p-3 text-xs text-destructive">{t('catalogFailed')}</p>}
+            {source && !names && !failed && <p role="status" className="p-3 text-xs">{t('loadingPrivacy')}</p>}
             {matches.map(([value, name]) => (
               <Button key={value} type="button" variant="ghost" aria-pressed={values.includes(value)}
-                className="h-auto w-full justify-between py-2 text-start font-normal aria-pressed:bg-accent"
+                className="h-auto min-h-(--control-md) w-full justify-between rounded-(--inner-radius) px-3 py-1.5 text-start font-normal focus-visible:ring-inset aria-pressed:bg-accent"
                 onClick={() => choose(value)}>
                 <span className="min-w-0 whitespace-normal break-all">{name}</span>
                 {values.includes(value) && <Check className="text-primary" />}
               </Button>
             ))}
-            {!matches.length && (!source || names) && <p className="p-2 text-xs text-muted-foreground">{t('empty')}</p>}
+            {!matches.length && (!source || names) && <p className="p-3 text-xs text-muted-foreground">{t('empty')}</p>}
           </div>
         </PopoverContent>
       </Popover>

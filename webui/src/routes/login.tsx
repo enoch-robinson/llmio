@@ -58,7 +58,7 @@ export default function LoginPage() {
     // 登录页在外壳之外，因此它得自己管滚动：文档被锁死了（见 index.css）。
     // 竖直居中用卡片上的 my-auto 而不是容器的 items-center——内容比视口高时，
     // items-center 会把顶部切掉且滚不到，auto 外边距则会退化成 0。
-    <div className="flex h-dvh justify-center overflow-y-auto bg-background p-5">
+    <div className="flex h-dvh justify-center overflow-y-auto bg-background p-(--space-related) sm:p-(--space-block)">
       <Card className="my-auto w-full max-w-sm">
         <CardHeader>
           <CardTitle className="text-2xl">{t('title')}</CardTitle>
@@ -67,8 +67,8 @@ export default function LoginPage() {
           </CardDescription>
         </CardHeader>
         <form onSubmit={handleLogin}>
-          <CardContent className="grid gap-4">
-            <div className="grid gap-2">
+          <CardContent className="grid gap-3">
+            <div className="grid gap-1.5">
               <Label htmlFor="token">{t('token_label')}</Label>
               <Input
                 id="token"
@@ -87,8 +87,8 @@ export default function LoginPage() {
               {error && <p id="login-error" role="alert" className="text-sm text-destructive">{t(error)}</p>}
             </div>
           </CardContent>
-          <CardFooter>
-            <Button className="w-full mt-5" type="submit" disabled={checking || !token.trim()}>
+          <CardFooter className="pt-3">
+            <Button className="w-full" type="submit" disabled={checking || !token.trim()}>
               {t(checking ? "checking" : "submit")}
             </Button>
           </CardFooter>

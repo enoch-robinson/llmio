@@ -191,7 +191,7 @@ export default function Home() {
         <Button
           variant="outline"
           size="icon"
-          className="size-8"
+          className="size-(--control-sm)"
           onClick={() => void load()}
           disabled={refreshing}
           aria-label={t("home:refresh")}

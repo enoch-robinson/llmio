@@ -483,6 +483,7 @@ describe("模型路由页 · 测试对话框", () => {
     await user.click(within(t).getAllByRole("button", { name: "测试" })[0])
 
     const dialog = await screen.findByRole("dialog")
+    expect(dialog).toHaveClass("max-h-[90dvh]", "overflow-y-auto")
     await user.click(within(dialog).getByRole("button", { name: "执行测试" }))
 
     expect(within(dialog).getByRole("status")).toHaveTextContent("测试中")

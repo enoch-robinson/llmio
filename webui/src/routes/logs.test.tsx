@@ -119,6 +119,18 @@ beforeEach(async () => {
   await i18n.changeLanguage("zh-CN")
 })
 
+it("列选择器按可用高度滚动，Escape 返回触发按钮", async () => {
+  const user = userEvent.setup({ delay: null })
+  renderPage()
+  const trigger = await screen.findByRole("button", { name: "列" })
+  await user.click(trigger)
+  const picker = await screen.findByRole("dialog")
+  expect(picker).toHaveClass("max-h-(--radix-popover-content-available-height)", "overflow-y-auto")
+  expect(within(picker).getAllByRole("checkbox").length).toBeGreaterThan(1)
+  await user.keyboard("{Escape}")
+  await waitFor(() => expect(trigger).toHaveFocus())
+})
+
 describe("日志页 · 全局清理", () => {
   it("拒绝非正整数字符串和不安全整数，不截断输入", async () => {
     renderPage()

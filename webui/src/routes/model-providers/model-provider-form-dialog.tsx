@@ -158,7 +158,7 @@ export function ModelProviderFormDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
           在控制台告警，而告警多了就没人看了。 */}
-      <DialogContent className="max-h-[85vh] flex flex-col" aria-describedby={undefined}>
+      <DialogContent className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
             {editingAssociation ? t('association_form.edit_title') : t('association_form.add_title')}
@@ -166,8 +166,8 @@ export function ModelProviderFormDialog({
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex flex-col gap-4 flex-1 min-h-0">
-            <div className="space-y-4 overflow-y-auto pr-1 sm:pr-2 max-h-[60vh] flex-1 min-h-0">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <FormField
                   control={form.control}
@@ -235,7 +235,7 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="provider_name"
                 render={({ field }) => (
-                  <FormItem className="grid-cols-1 space-y-2">
+                  <FormItem className="grid-cols-1 gap-1.5">
                     <FormLabel>{t('association_form.provider_model_label')}</FormLabel>
                     <FormControl>
                       <div className="relative">
@@ -250,12 +250,12 @@ export function ModelProviderFormDialog({
                           }}
                         />
                         {showProviderModels && (providerModelsMap[selectedProviderId] || []).length > 0 && (
-                          <div className="absolute z-10 mt-1 w-full rounded-md border bg-popover text-popover-foreground shadow-sm max-h-52 overflow-y-auto">
+                          <div className="inset-menu absolute z-10 mt-1.5 max-h-54 w-full overflow-y-auto rounded-md border bg-popover p-(--frame-pad) text-popover-foreground shadow-sm">
                             {sortProviderModels(selectedProviderId, field.value || "").map((model) => (
                               <button
                                 key={model.id}
                                 type="button"
-                                className="w-full text-left px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground"
+                                className="inset-option block w-full rounded-(--inner-radius) px-3 py-1.5 text-start text-sm [overflow-wrap:anywhere] hover:bg-accent hover:text-accent-foreground"
                                 onMouseDown={(e) => {
                                   e.preventDefault();
                                   field.onChange(model.id);
@@ -316,14 +316,14 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="tool_call"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-start space-x-3 space-y-0 rounded-md border p-4">
+                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
                     <FormControl>
                       <Checkbox
                         checked={field.value}
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
-                    <div className="space-y-1 leading-none">
+                    <div className="space-y-1.5 leading-none">
                       <FormLabel>
                         {t('association_form.tool_call')}
                       </FormLabel>
@@ -336,14 +336,14 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="structured_output"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-start space-x-3 space-y-0 rounded-md border p-4">
+                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
                     <FormControl>
                       <Checkbox
                         checked={field.value}
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
-                    <div className="space-y-1 leading-none">
+                    <div className="space-y-1.5 leading-none">
                       <FormLabel>
                         {t('association_form.structured_output')}
                       </FormLabel>
@@ -356,14 +356,14 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="image"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-start space-x-3 space-y-0 rounded-md border p-4">
+                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
                     <FormControl>
                       <Checkbox
                         checked={field.value}
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
-                    <div className="space-y-1 leading-none">
+                    <div className="space-y-1.5 leading-none">
                       <FormLabel>
                         {t('association_form.vision')}
                       </FormLabel>
@@ -389,14 +389,14 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="with_header"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-start space-x-3 space-y-0 rounded-md border p-4">
+                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
                     <FormControl>
                       <Checkbox
                         checked={field.value}
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
-                    <div className="space-y-1 leading-none">
+                    <div className="space-y-1.5 leading-none">
                       <FormLabel>
                         {t('association_form.with_header')}
                       </FormLabel>
@@ -414,14 +414,14 @@ export function ModelProviderFormDialog({
                 control={form.control}
                 name="backup"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-start space-x-3 space-y-0 rounded-md border p-4">
+                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
                     <FormControl>
                       <Checkbox
                         checked={field.value ?? false}
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
-                    <div className="space-y-1 leading-none">
+                    <div className="space-y-1.5 leading-none">
                       <FormLabel>
                         {t('association_form.backup')}
                       </FormLabel>
@@ -446,12 +446,12 @@ export function ModelProviderFormDialog({
                           {t('association_form.add_header')}
                         </Button>
                       </div>
-                      <div className="space-y-2">
+                      <div className="space-y-1.5">
                         {headerFields.map((header, index) => {
                           const errorMsg = form.formState.errors.customer_headers?.[index]?.key?.message;
                           return (
-                            <div key={header.id} className="space-y-1">
-                              <div className="flex gap-2 items-center">
+                            <div key={header.id} className="space-y-1.5">
+                              <div className="flex gap-1.5 items-center">
                                 <div className="flex-1">
                                     <Input
                                       placeholder={t('association_form.header_key_placeholder')}
@@ -504,7 +504,7 @@ export function ModelProviderFormDialog({
                     <FormControl>
                       <textarea
                         {...field}
-                        className="flex min-h-[80px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inset-surface flex min-h-21 w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                         placeholder={t('association_form.extra_body_placeholder')}
                         rows={3}
                       />

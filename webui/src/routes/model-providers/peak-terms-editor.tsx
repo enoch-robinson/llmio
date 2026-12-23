@@ -190,8 +190,8 @@ export function PeakTermsEditor({
         <p className="text-xs text-muted-foreground">{t("terms_section_desc")}</p>
       </div>
 
-      <label className="flex items-start justify-between gap-3 rounded-lg border p-3">
-        <span className="space-y-0.5">
+      <label className="inset-surface flex items-start justify-between gap-3 rounded-md border p-3">
+        <span className="space-y-(--space-micro)">
           <span className="block text-sm font-medium">{t("enabled")}</span>
           <span className="block text-[11px] text-muted-foreground">{t("enabled_hint")}</span>
         </span>
@@ -203,16 +203,16 @@ export function PeakTermsEditor({
         />
       </label>
 
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-1.5">
         <span className="text-xs font-medium text-muted-foreground">{t("period_list")}</span>
         <ul aria-label={t("period_list")} className="flex flex-col gap-3">
           {value.periods.map((p, index) => (
-            <li key={index} className="flex flex-col gap-3 rounded-lg border p-3">
-              <div className="flex items-center gap-2">
+            <li key={index} className="inset-surface flex flex-col gap-3 rounded-md border p-3">
+              <div className="flex items-center gap-1.5">
                 <span className="text-xs font-medium text-muted-foreground">
                   {t("period_index", { index: index + 1 })}
                 </span>
-                <div className="ms-auto flex items-center gap-1">
+                <div className="ms-auto flex items-center gap-(--space-micro)">
                   <Button
                     type="button"
                     variant="ghost"
@@ -250,7 +250,7 @@ export function PeakTermsEditor({
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("period_name")}</span>
                   <Input
                     value={p.name}
@@ -259,7 +259,7 @@ export function PeakTermsEditor({
                     onChange={(e) => patchPeriod(index, { name: e.target.value })}
                   />
                 </label>
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("period_start")}</span>
                   {/*
                     用文本输入而不是 <input type="time">：后者的最大值是 23:59，
@@ -278,7 +278,7 @@ export function PeakTermsEditor({
                     onChange={(e) => patchPeriod(index, { start: e.target.value })}
                   />
                 </label>
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("period_end")}</span>
                   <Input
                     inputMode="numeric"
@@ -289,7 +289,7 @@ export function PeakTermsEditor({
                     onChange={(e) => patchPeriod(index, { end: e.target.value })}
                   />
                 </label>
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("multiplier")}</span>
                   <Input
                     type="number"
@@ -305,13 +305,14 @@ export function PeakTermsEditor({
                 {t("period_time_hint")} {t("multiplier_hint")}
               </p>
 
-              <div className="flex flex-wrap items-end gap-4">
-                <div className="flex flex-col gap-1">
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="flex w-full max-w-72 flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("days")}</span>
                   <ToggleGroup
                     type="multiple"
                     variant="outline"
                     size="sm"
+                    className="grid w-full grid-cols-7"
                     value={p.days.map(String)}
                     onValueChange={(v) =>
                       patchPeriod(index, { days: v.map(Number).sort((a, b) => a - b) })
@@ -319,19 +320,20 @@ export function PeakTermsEditor({
                     aria-label={`${t("period_index", { index: index + 1 })} ${t("days")}`}
                   >
                     {WEEKDAY_DISPLAY_ORDER.map((d) => (
-                      <ToggleGroupItem key={d} value={String(d)} size="sm" className="px-2">
+                      <ToggleGroupItem key={d} value={String(d)} size="sm" className="px-0">
                         {t(weekdayKey(d) as never) as string}
                       </ToggleGroupItem>
                     ))}
                   </ToggleGroup>
                 </div>
 
-                <div className="flex flex-col gap-1">
+                <div className="flex max-w-full flex-col gap-1.5">
                   <span className="text-[11px] text-muted-foreground">{t("workday")}</span>
                   <ToggleGroup
                     type="single"
                     variant="outline"
                     size="sm"
+                    className="max-w-full flex-wrap"
                     value={p.workday}
                     // single 型允许再点一次清空，而"不限"本身就是那个空位，
                     // 因此空值要落回 any
@@ -340,13 +342,13 @@ export function PeakTermsEditor({
                     }
                     aria-label={`${t("period_index", { index: index + 1 })} ${t("workday")}`}
                   >
-                    <ToggleGroupItem value="any" size="sm" className="px-2">
+                    <ToggleGroupItem value="any" size="sm" className="px-1.5">
                       {t("workday_any")}
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="work" size="sm" className="px-2">
+                    <ToggleGroupItem value="work" size="sm" className="px-1.5">
                       {t("workday_work")}
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="rest" size="sm" className="px-2">
+                    <ToggleGroupItem value="rest" size="sm" className="px-1.5">
                       {t("workday_rest")}
                     </ToggleGroupItem>
                   </ToggleGroup>
@@ -374,7 +376,7 @@ export function PeakTermsEditor({
         "谁先命中"而不是"请修改"，是因为这两段同时存在本身就是一种合法表达。
       */}
       {conflicts.length > 0 && (
-        <ul className="flex flex-col gap-1 rounded-md border border-status-warning/40 bg-status-warning/5 p-3">
+        <ul className="inset-surface flex flex-col gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3">
           {conflicts.map(([a, b]) => (
             <li key={`${a}-${b}`} className="text-xs text-status-warning-ink">
               {t("warn_conflict", { a: a + 1, b: b + 1 })}
@@ -384,13 +386,13 @@ export function PeakTermsEditor({
       )}
 
       {value.enabled && value.periods.length === 0 && (
-        <p className="rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-xs text-status-warning-ink">
+        <p className="inset-surface rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-xs text-status-warning-ink">
           {t("warn_no_periods")}
         </p>
       )}
 
       {showIssues && (
-        <div className="flex flex-col gap-1 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
+        <div className="inset-surface flex flex-col gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
           <p className="text-xs font-medium text-status-critical-ink">
             {t("errors_title", { n: issues.length })}
           </p>
@@ -408,8 +410,8 @@ export function PeakTermsEditor({
       )}
 
       {/* ---- 预览 ---- */}
-      <div className="flex flex-col gap-2 rounded-lg border p-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="inset-surface flex flex-col gap-1.5 rounded-md border p-3">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-xs font-medium text-muted-foreground">{t("preview")}</span>
           <ToggleGroup
             type="single"
@@ -443,7 +445,7 @@ export function PeakTermsEditor({
         <span className="text-[11px] text-muted-foreground">{t("calendar_note")}</span>
 
         {previewError && (
-          <div className="flex flex-wrap items-center gap-2 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
+          <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
             <span className="text-xs font-medium text-status-critical-ink">
               {t("preview_failed")}
             </span>

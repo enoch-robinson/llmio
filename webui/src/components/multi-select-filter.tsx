@@ -54,28 +54,28 @@ export function MultiSelectFilter({
           size="sm"
           aria-label={ariaLabel ?? label}
           className={cn(
-            "h-8 gap-1 px-2 text-xs font-normal",
+            "gap-1.5 px-2.25 text-xs font-normal",
             active && "text-foreground"
           )}
         >
           {label}
           {active && (
-            <span className="reading rounded-sm bg-primary px-1 text-[10px] text-primary-foreground">
+            <span className="reading rounded-sm bg-primary px-1.5 text-[10px] text-primary-foreground">
               {selected.length}
             </span>
           )}
           <ChevronDown className="size-3 opacity-60" aria-hidden="true" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-60 p-1">
+      <PopoverContent align="start" className="inset-menu w-60 max-w-[calc(100vw-var(--space-block))] p-(--frame-pad)">
         {options.length === 0 ? (
-          <p className="px-2 py-3 text-xs text-muted-foreground">{emptyText}</p>
+          <p className="p-3 text-xs text-muted-foreground">{emptyText}</p>
         ) : (
           // 选项可能上百条（UA、请求名），因此列表自己滚动并限高
-          <ul className="max-h-64 overflow-y-auto">
+          <ul className="max-h-[min(16.5rem,calc(var(--radix-popover-content-available-height)-var(--space-tight)))] overflow-y-auto">
             {options.map((o) => (
               <li key={o.value}>
-                <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-accent">
+                <label className="inset-option flex cursor-pointer items-center gap-1.5 rounded-(--inner-radius) px-3 py-1.5 text-xs hover:bg-accent">
                   <Checkbox
                     checked={selected.includes(o.value)}
                     onCheckedChange={() => onToggle(o.value)}

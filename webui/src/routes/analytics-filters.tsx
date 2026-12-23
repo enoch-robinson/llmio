@@ -136,11 +136,11 @@ export function FilterRow({
         className="flex-wrap"
       >
         {RANGE_PRESETS.map((p) => (
-          <ToggleGroupItem key={p} value={p} size="sm" className="px-2">
+          <ToggleGroupItem key={p} value={p} size="sm" className="px-2.25">
             {t(`analytics:range.${p}` as never)}
           </ToggleGroupItem>
         ))}
-        <ToggleGroupItem value="custom" size="sm" className="px-2">
+        <ToggleGroupItem value="custom" size="sm" className="px-2.25">
           {t("analytics:range.custom")}
         </ToggleGroupItem>
       </ToggleGroup>
@@ -159,7 +159,7 @@ export function FilterRow({
             onChange={(e) => onCustomFrom(e.target.value)}
             aria-label={t("analytics:range.custom_from")}
             aria-invalid={customError !== null}
-            className="h-8 w-auto shrink-0 px-2 text-xs"
+            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
           />
           <span className="text-xs text-muted-foreground" aria-hidden="true">
             –
@@ -171,7 +171,7 @@ export function FilterRow({
             onChange={(e) => onCustomTo(e.target.value)}
             aria-label={t("analytics:range.custom_to")}
             aria-invalid={customError !== null}
-            className="h-8 w-auto shrink-0 px-2 text-xs"
+            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
           />
           {/* 非法时说明**不动数据**：正在编辑的半截输入不该把已有视图清空 */}
           {customError && (
@@ -184,7 +184,7 @@ export function FilterRow({
 
       {granularities.length > 0 && (
         <Select value={granularity} onValueChange={onGranularity}>
-          <SelectTrigger className="h-8 w-[104px] px-2 text-xs" aria-label={t("analytics:granularity.label")}>
+          <SelectTrigger size="sm" className="w-27 px-2.25 text-xs" aria-label={t("analytics:granularity.label")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -242,7 +242,7 @@ export function FilterRow({
           type="button"
           variant="ghost"
           size="sm"
-          className="h-8 gap-1 px-2 text-xs font-normal text-muted-foreground"
+          className="gap-1.5 px-2.25 text-xs font-normal text-muted-foreground"
           onClick={onClear}
         >
           <X className="size-3" aria-hidden="true" />
@@ -254,7 +254,7 @@ export function FilterRow({
         type="button"
         variant="outline"
         size="icon"
-        className="size-8"
+        className="size-(--control-sm)"
         onClick={onRefresh}
         disabled={loading}
         aria-label={t("analytics:refresh")}

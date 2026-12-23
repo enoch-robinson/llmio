@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import ProvidersPage from "@/routes/providers"
 import {
   createProvider,
+  getProviderModels,
   getProviders,
   getProviderTemplates,
   updateProvider,
@@ -122,6 +123,24 @@ beforeEach(async () => {
 })
 
 describe("供应商页 · 加载", () => {
+  it("长模型列表在弹窗内滚动，筛选后仍可定位复制按钮和关闭操作", async () => {
+    const user = userEvent.setup({ delay: null })
+    vi.mocked(getProviderModels).mockResolvedValueOnce(
+      Array.from({ length: 20 }, (_, i) => ({ id: `model-${i}`, object: "model", created: 0, owned_by: "demo" }))
+    )
+    renderPage()
+    await user.click(within(await table()).getByRole("button", { name: /模型列表$/ }))
+    const dialog = await screen.findByRole("dialog")
+    expect(dialog).toHaveClass("max-h-[90dvh]", "overflow-y-auto")
+    expect(dialog).not.toHaveClass("max-w-2xl")
+    const search = await within(dialog).findByRole("textbox", { name: "搜索模型 ID" })
+    await user.type(search, "MODEL-19")
+    expect(within(dialog).queryByText("model-0")).not.toBeInTheDocument()
+    expect(within(dialog).getByRole("button", { name: "复制 model-19" })).toBeEnabled()
+    await user.click(within(dialog).getByRole("button", { name: "关闭" }))
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+
   it("请求未落地时声明正在加载，不说没有数据", async () => {
     mocked.getProviders.mockReturnValue(new Promise(() => {}))
 

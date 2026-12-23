@@ -662,7 +662,7 @@ export default function AnalyticsPage() {
             type="button"
             variant="outline"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className="gap-1.5 px-2.25 text-xs"
             asChild
           >
             <Link to="/analytics/chatgpt">
@@ -677,13 +677,13 @@ export default function AnalyticsPage() {
           快请求什么都不显示，免得闪一下 */}
       {phase === "refreshing" && busy && (
         <div
-          className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+          className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
           role="status"
           aria-live="polite"
         >
           <div className="h-0.5 min-w-16 flex-1 animate-pulse rounded bg-primary/40" />
           <span>{t("analytics:refreshing", { seconds: elapsedSec })}</span>
-          <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={cancel}>
+          <Button size="sm" variant="ghost" className="px-2.25 text-xs" onClick={cancel}>
             {t("analytics:cancel")}
           </Button>
         </div>
@@ -691,12 +691,11 @@ export default function AnalyticsPage() {
 
       {/* 慢窗口的出口：与其让人干等，不如给一个"先看 24 小时"的按钮 */}
       {slow && preset !== "last_24h" && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
+        <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
           <span>{t("analytics:slow_hint", { range: rangeLabel, seconds: elapsedSec })}</span>
           <Button
             size="sm"
             variant="outline"
-            className="h-7"
             onClick={() => handlePreset("last_24h")}
           >
             {t("analytics:view_last_24h")}
@@ -705,7 +704,7 @@ export default function AnalyticsPage() {
       )}
 
       {stats?.truncated && (
-        <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
+        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
           <span>{t("analytics:truncated_warning")}</span>
         </div>
@@ -713,7 +712,7 @@ export default function AnalyticsPage() {
 
       {staleError !== null && (
         <div
-          className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm"
+          className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm"
           role="status"
         >
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
@@ -723,7 +722,6 @@ export default function AnalyticsPage() {
           <Button
             size="sm"
             variant="outline"
-            className="h-7"
             onClick={() => void load()}
           >
             {t("analytics:retry")}
@@ -759,7 +757,7 @@ export default function AnalyticsPage() {
       <PageContent>
         {snapshotReady && stats && (
           <div className="mb-3 grid min-w-0 gap-1.5">
-            <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
               {logsConflict && (
                 <span className="text-[11px] text-status-warning-ink">
                   {t("home:view_logs_blocked")}
@@ -769,7 +767,7 @@ export default function AnalyticsPage() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 gap-1 px-2 text-xs"
+                className="gap-1.5 px-2.25 text-xs"
                 disabled={logsConflict}
                 title={logsConflict ? t("home:view_logs_blocked") : undefined}
                 aria-label={t("home:view_logs")}
@@ -801,7 +799,7 @@ export default function AnalyticsPage() {
                 <span className="text-sm text-muted-foreground">
                   {t("analytics:loading_window", { range: rangeLabel, seconds: elapsedSec })}
                 </span>
-                <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={cancel}>
+                <Button size="sm" variant="ghost" className="px-2.25 text-xs" onClick={cancel}>
                   {t("analytics:cancel")}
                 </Button>
               </div>
@@ -899,7 +897,7 @@ function TrendView({ stats }: { stats: StatsResult }) {
           按模型/提供商/Key/请求名/UA 切片，不需要给每个分组单独开趋势接口。
           混币时各币种金额不可相加，cost 只是占位值：隐藏图表与合计，只留提示 */}
       {k.mixedCurrency ? (
-        <div className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-sm">
+        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
           <span className="text-status-warning-ink">{t("trend.cost_mixed")}</span>
         </div>
