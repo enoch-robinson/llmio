@@ -10,14 +10,17 @@ LLMIO is a Go-based LLM proxy service that provides unified API access to multip
 
 ### Backend Development
 ```bash
-# Run the application (formats, tidies, creates db dir, then starts)
-TOKEN=<YOUR_TOKEN> make run
+# See AGENTS.md for scoped checks and docs/fork-maintenance.md before publishing.
+make doctor
+make setup
+make dev       # loopback API + Vite, separate development database
+make preview   # disposable demo data
 
 # Build the binary
-go build -o llmio .
+make build
 
 # Run all tests
-go test ./...
+make ci
 
 # Run a single package's tests
 go test ./balancers/...
@@ -37,7 +40,7 @@ go mod tidy
 cd webui
 
 # Install dependencies
-pnpm install
+pnpm install --frozen-lockfile
 
 # Run development server (proxies /api to localhost:7070)
 pnpm run dev
@@ -45,8 +48,8 @@ pnpm run dev
 # Build for production
 pnpm run build
 
-# Build frontend and embed into Go binary
-make webui
+# Check types without bundling
+pnpm typecheck
 
 # Run linting
 pnpm run lint
@@ -65,7 +68,7 @@ docker-compose up -d
 
 The application follows a layered architecture:
 
-1. **Handlers** (`/handler`) — HTTP request processing and routing. Each API area gets its own file: `chat.go` (LLM completion endpoints), `api.go` (management APIs), `models.go` (model CRUD), `auth_keys.go` (API key management), `event_logging.go` (Claude Code event ingestion), `stats.go` (analytics aggregation), `count_tokens.go` (Anthropic token counting), `test.go` (provider connectivity and capability tests), `version.go`. Static file serving is not a handler: the React build is embedded in `main.go` via `//go:embed webui/dist`.
+1. **Handlers** (`/handler`) — HTTP request processing. Start at `main.go` for routes, `chat.go` for inference, `api_models.go` for model catalogs and `auth_keys.go` for device keys. `webui_embed.go` embeds built assets by default; `-tags devui` is for local development with Vite only.
 
 2. **Services** (`/service`) — Business logic layer.
    - `chat.go` — Core chat processing: balancing, request dispatch, retry orchestration

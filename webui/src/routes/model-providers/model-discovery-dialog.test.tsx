@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { useState } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -72,6 +72,12 @@ async function openDialog(initialModel: Model | null = null) {
   )
   const dialog = await screen.findByRole("dialog")
   return { user, dialog }
+}
+
+// Validation depends on submitted values, not intermediate keystrokes. Keep
+// real clicks for the comboboxes, disclosure, submit and focus assertions.
+function setField(dialog: HTMLElement, label: string, value: string) {
+  fireEvent.change(within(dialog).getByLabelText(label), { target: { value } })
 }
 
 async function expandDiscovery(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
@@ -189,7 +195,7 @@ describe("模型表单 · 公开元数据", () => {
     mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "gpt-new" }))
     const { user, dialog } = await openDialog()
 
-    await user.type(within(dialog).getByLabelText("名称"), "gpt-new")
+    setField(dialog, "名称", "gpt-new")
     await expandDiscovery(user, dialog)
     await user.click(within(dialog).getByRole("button", { name: "high" }))
     expect(within(dialog).getByRole("combobox", { name: "推理能力" })).toHaveTextContent("明确支持")
@@ -198,9 +204,9 @@ describe("模型表单 · 公开元数据", () => {
     expect(within(dialog).getByRole("button", { name: "high" })).toBeDisabled()
     expect(within(dialog).getByRole("button", { name: "high" })).toHaveAttribute("aria-pressed", "false")
     await choose(user, dialog, "PDF 输入", "明确不支持")
-    await user.type(within(dialog).getByLabelText("输入价格"), "0")
-    await user.type(within(dialog).getByLabelText("输出价格"), "0")
-    await user.type(within(dialog).getByLabelText("缓存读取价格"), "0")
+    setField(dialog, "输入价格", "0")
+    setField(dialog, "输出价格", "0")
+    setField(dialog, "缓存读取价格", "0")
     await user.click(within(dialog).getByRole("button", { name: "创建" }))
 
     await waitFor(() => expect(mocked.createModel).toHaveBeenCalledTimes(1))
@@ -220,10 +226,10 @@ describe("模型表单 · 公开元数据", () => {
     mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "gpt-new" }))
     const { user, dialog } = await openDialog()
 
-    await user.type(within(dialog).getByLabelText("名称"), "gpt-new")
+    setField(dialog, "名称", "gpt-new")
     await expandDiscovery(user, dialog)
-    await user.type(within(dialog).getByLabelText("上下文上限"), "0")
-    await user.type(within(dialog).getByLabelText("输入价格"), "1000000.01")
+    setField(dialog, "上下文上限", "0")
+    setField(dialog, "输入价格", "1000000.01")
     await choose(user, dialog, "默认推理等级", "high")
     await user.click(within(dialog).getByRole("button", { name: "low" }))
     await user.click(within(dialog).getByRole("button", { name: "创建" }))
@@ -235,10 +241,8 @@ describe("模型表单 · 公开元数据", () => {
     expect(within(dialog).getByText(/对外报价应在 0 到 1000000 之间/)).toBeVisible()
     expect(within(dialog).getByText("默认推理等级必须包含在已选推理等级中")).toBeVisible()
 
-    await user.clear(within(dialog).getByLabelText("上下文上限"))
-    await user.type(within(dialog).getByLabelText("上下文上限"), "100000000")
-    await user.clear(within(dialog).getByLabelText("输入价格"))
-    await user.type(within(dialog).getByLabelText("输入价格"), "0")
+    setField(dialog, "上下文上限", "100000000")
+    setField(dialog, "输入价格", "0")
     await choose(user, dialog, "默认推理等级", "low")
     await user.click(within(dialog).getByRole("button", { name: "创建" }))
 

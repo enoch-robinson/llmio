@@ -1,36 +1,68 @@
+.DEFAULT_GOAL := help
+.PHONY: help doctor setup dev preview run webui build check fmt-check fmt tidy mkdb test test-full test-race cover ci
+
+help:
+	@echo 'Setup: make doctor | setup'
+	@echo 'Run:   make dev | preview | run | build'
+	@echo 'Check: make check | test | test-full | test-race | ci'
+
+doctor:
+	@go version
+	@node -e 'const [major, minor] = process.versions.node.split(".").map(Number); console.log("Node",process.version); if (major !== +require("fs").readFileSync(".node-version","utf8") || minor < 12) { console.error("Use Node 22.12+ (22.x)"); process.exit(1) }'
+	@cd webui && version=$$(pnpm --version) && echo pnpm $$version && test "pnpm@$$version" = "$$(node -p 'require("./package.json").packageManager')"
+
+setup: doctor
+	go mod download
+	cd webui && pnpm install --frozen-lockfile
+
+dev preview:
+	bash scripts/dev.sh $@
+
 mkdb:
 	mkdir -p db
+
+run:
+	go run .
+
+webui:
+	cd webui && pnpm install --frozen-lockfile && pnpm run build
+
+build: webui
+	CGO_ENABLED=0 go build -tags=nomsgpack -o llmio .
+
+fmt:
+	go fmt -tags=devui ./...
 
 tidy:
 	go mod tidy
 
-fmt:
-	go fmt ./...
+fmt-check:
+	@files=$$(git ls-files -z --cached --others --exclude-standard '*.go' | xargs -0 gofmt -l) || exit 1; \
+	if test -n "$$files"; then echo "$$files"; exit 1; fi
 
-run: fmt tidy mkdb
-	go run .
+# Fast local feedback. No frontend bundle, installation or source writes.
+check:
+	cd webui && pnpm run lint && pnpm run typecheck
+	go vet -tags=devui ./...
 
-add: fmt tidy
-	git add .
+test:
+	go test -tags=devui ./...
+	cd webui && pnpm test
 
-# Go 覆盖率门禁：基线 72.7%（2026-10-15），阈值取 70%。
-# 阈值 = min(70%, 基线向下取整)：70% 是硬底，基线向下取整是防止代码量
-# 增大但覆盖率不变时悄悄跌破底线。改动包不足即红。
-COVER_THRESHOLD ?= 70.0
+RACE_PACKAGES ?= ./internal/chatgpt ./internal/planbridge ./service ./handler
+test-race:
+	go test -race -tags=devui $(RACE_PACKAGES)
 
+# Keep the threshold in one place. A missing or malformed total fails closed.
 cover:
-	go test -coverprofile=coverage.out ./...
-	@go tool cover -func=coverage.out | tail -1
-	@COV=$$(go tool cover -func=coverage.out | tail -1 | awk '{print $$NF}' | tr -d '%'); \
-	if awk "BEGIN { exit !($$COV+0 < $$COVER_THRESHOLD+0) }"; then \
-		echo "覆盖率 $$COV%% 低于阈值 $$COVER_THRESHOLD%%"; \
-		exit 1; \
-	else \
-		echo "覆盖率 $$COV%% 达标（阈值 $$COVER_THRESHOLD%%）"; \
-	fi
-	@rm -f coverage.out
+	@mkdir -p .artifacts
+	go test -count=1 -coverprofile=.artifacts/coverage.out ./...
+	go tool cover -func=.artifacts/coverage.out >.artifacts/coverage.txt
+	@awk '$$1=="total:" && $$NF~/^[0-9]+([.][0-9]+)?%$$/ {print; pass=($$NF+0>=70)} END {if (!pass) {print "Go coverage missing or below 70%"; exit 1}}' .artifacts/coverage.txt
 
-.PHONY: webui cover
+test-full:
+	cd webui && pnpm run test:coverage
+	LLMIO_REQUIRE_CORPUS=1 GOFLAGS=-tags=nomsgpack,devui $(MAKE) cover
 
-webui:
-	cd webui && pnpm install && pnpm run build
+ci:
+	bash scripts/ci.sh

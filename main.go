@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"embed"
 	"errors"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,12 +23,8 @@ import (
 	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
-func init() {
-	// 沙箱子进程模式：主程序被 re-exec 成脚本沙箱时走这里。
-	//
-	// **必须放在 init() 的最前面**：init 会在 main() 之前跑，
-	// 而沙箱子进程不该初始化数据库、不该挂日志清理调度、更不该监听端口。
-	// 判据是隐藏子命令参数（quota.SandboxCommand），由 quota.RunScript 拼上。
+func main() {
+	// 沙箱子进程必须在任何数据库、网络和调度器初始化之前退出。
 	for _, a := range os.Args[1:] {
 		if a == quota.SandboxCommand {
 			os.Exit(quota.SandboxMain())
@@ -49,9 +43,7 @@ func init() {
 		demoSeed(ctx)
 	}
 	slog.Info("TZ", "time.Local", time.Local.String())
-}
 
-func main() {
 	// 上一次进程留下的"在途"日志收尾。进程重启后那些请求的 goroutine 已经不在，
 	// 它们的日志不可能再被更新——不清理的话界面会永远显示"一直有请求在跑"。
 	// 只在启动路径做：此刻没有任何在途请求，判"被中断"是事实而不是猜测。
@@ -83,11 +75,9 @@ func main() {
 	service.StartLogCleanupScheduler(context.Background())
 	// 历史行的形态迁移。默认策略 Enabled=false，所以它平时只是每 30 秒
 	// 空看一眼（水位≈maxID 时那两条查询扫到 0 行就返回）。
-	// 它挂在这里而不是 init()：沙箱子进程不该起后台任务，
-	// 而且它要读写 DB，得等 models.Init 落定（init() 里已经做了）。
 	service.StartLogCompressScheduler(context.Background())
 	// 空间回收的定时推进。默认策略 Enabled=false，此时它每个周期只读一次
-	// freelist 计数（一次 pragma，不带锁）。与上面两个一样挂在这里而不是 init()。
+	// freelist 计数（一次 pragma，不带锁）。
 	service.StartLogReclaimScheduler(context.Background())
 	go service.RunDiscoveryRefresh(context.Background())
 
@@ -112,7 +102,7 @@ func main() {
 	// service.ShutdownLogRecorder 的说明——不写库，留空比写一条来历不明的
 	// error 更诚实）。这里没有、也刻意没有优雅退出：见那条注释。
 	defer service.ShutdownLogRecorder()
-	srv := newHTTPServer(":"+listenerPort(), newRouter(token))
+	srv := newHTTPServer(listenHost+":"+listenerPort(), newRouter(token))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("http server stopped", "error", err)
 	}
@@ -359,19 +349,8 @@ func logLevelFromEnv(value string) slog.Level {
 	}
 }
 
-//go:embed webui/dist
-var distFiles embed.FS
-
-//go:embed webui/dist/index.html
-var indexHTML []byte
-
 func setwebui(r *gin.Engine) {
-	subFS, err := fs.Sub(distFiles, "webui/dist/assets")
-	if err != nil {
-		panic(err)
-	}
-
-	r.StaticFS("/assets", http.FS(subFS))
+	mountAssets(r)
 
 	r.NoRoute(func(c *gin.Context) {
 		if c.Request.Method == http.MethodGet && !strings.HasPrefix(c.Request.URL.Path, "/api/") && !strings.HasPrefix(c.Request.URL.Path, "/v1/") {

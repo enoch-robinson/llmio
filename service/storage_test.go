@@ -1042,18 +1042,14 @@ func TestStorage_ReclaimSchedulerWakesOnPolicySave(t *testing.T) {
 	models.Init(context.Background(), filepath.Join(t.TempDir(), "sched.db"))
 	t.Cleanup(closeTestDB)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	defer cancel()
 
 	// reclaimWake 是包级的，前面的用例存过策略，里面可能还留着一个提醒。
 	// 不清掉的话，调度器的**第一轮**就会立刻返回——这条测试会在什么都没证明的
 	// 情况下变绿（它要证的恰恰是"第二轮起跑前的那一下叫醒"）。
 	drainReclaimWake(t)
 
-	// 造一个洞：删行之后 freelist 非空，门槛 0 ⇒ 一定过 reclaimDue 那三条。
-	seedPlaintextRows(t, ctx, rowBodies(64, 16<<10), time.Hour)
-	if err := models.DB.WithContext(ctx).Exec(`DELETE FROM chat_ios`).Error; err != nil {
-		t.Fatalf("删行失败：%v", err)
-	}
+	// 门槛为 0 时，空库也会启动并写回执。这里验证唤醒，不重复测多批回收。
 	// 起点策略：开着，但周期是上界（24 小时）。
 	if err := SaveLogReclaimPolicy(ctx, &models.LogReclaimPolicy{
 		Enabled: true, MinBytes: 0, CheckIntervalSec: reclaimMaxCheckSec,
@@ -1061,13 +1057,19 @@ func TestStorage_ReclaimSchedulerWakesOnPolicySave(t *testing.T) {
 		t.Fatalf("存策略失败：%v", err)
 	}
 
-	StartLogReclaimScheduler(ctx)
+	done := startLogReclaimScheduler(ctx)
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		// StartReclaim 独立于调度器的取消信号。换库前必须等它交还库句柄。
+		waitUntil(t, 10*time.Second, func() bool { return !ReclaimRunning() }, "回收未退出")
+	})
 
 	// 刚才那一下存策略本身就带一个提醒，先让它跑完——顺便证明调度器是活的
 	// （它要是连这一下都不理，下面那条会绿得毫无意义）。
 	waitUntil(t, 10*time.Second, func() bool {
 		got, err := GetLogReclaimState(ctx)
-		return err == nil && got.Source == "scheduled"
+		return err == nil && got.Source == "scheduled" && !ReclaimRunning()
 	}, "起跑那一下的叫醒都没接住，调度器根本没在跑")
 
 	// 把回执换成一条"手动"的。下面的绿灯因此**只可能**来自新的一趟，

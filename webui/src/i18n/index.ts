@@ -2,7 +2,7 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
 
-// zh-CN
+// zh-CN 是回退语言，始终随入口打包，保证回退与首屏同步可用。
 import zhCNCommon from './locales/zh-CN/common.json';
 import zhCNLayout from './locales/zh-CN/layout.json';
 import zhCNHome from './locales/zh-CN/home.json';
@@ -19,40 +19,6 @@ import zhCNAnalytics from './locales/zh-CN/analytics.json';
 import zhCNPeak from './locales/zh-CN/peak.json';
 import zhCNPrivacy from './locales/zh-CN/privacy.json';
 
-// zh-TW
-import zhTWCommon from './locales/zh-TW/common.json';
-import zhTWLayout from './locales/zh-TW/layout.json';
-import zhTWHome from './locales/zh-TW/home.json';
-import zhTWQuickstart from './locales/zh-TW/quickstart.json';
-import zhTWLogin from './locales/zh-TW/login.json';
-import zhTWProviders from './locales/zh-TW/providers.json';
-import zhTWModels from './locales/zh-TW/models.json';
-import zhTWLogs from './locales/zh-TW/logs.json';
-import zhTWAuthKeys from './locales/zh-TW/auth-keys.json';
-import zhTWConfig from './locales/zh-TW/config.json';
-import zhTWCompare from './locales/zh-TW/compare.json';
-import zhTWQuota from './locales/zh-TW/quota.json';
-import zhTWAnalytics from './locales/zh-TW/analytics.json';
-import zhTWPeak from './locales/zh-TW/peak.json';
-import zhTWPrivacy from './locales/zh-TW/privacy.json';
-
-// en
-import enCommon from './locales/en/common.json';
-import enLayout from './locales/en/layout.json';
-import enHome from './locales/en/home.json';
-import enQuickstart from './locales/en/quickstart.json';
-import enLogin from './locales/en/login.json';
-import enProviders from './locales/en/providers.json';
-import enModels from './locales/en/models.json';
-import enLogs from './locales/en/logs.json';
-import enAuthKeys from './locales/en/auth-keys.json';
-import enConfig from './locales/en/config.json';
-import enCompare from './locales/en/compare.json';
-import enQuota from './locales/en/quota.json';
-import enAnalytics from './locales/en/analytics.json';
-import enPeak from './locales/en/peak.json';
-import enPrivacy from './locales/en/privacy.json';
-
 export const SUPPORTED_LANGUAGES = [
   { code: 'zh-CN', label: '简体中文' },
   { code: 'zh-TW', label: '繁體中文' },
@@ -61,16 +27,96 @@ export const SUPPORTED_LANGUAGES = [
 
 export type SupportedLanguage = typeof SUPPORTED_LANGUAGES[number]['code'];
 
+type LazyLanguage = Exclude<SupportedLanguage, 'zh-CN'>;
+type LocaleBundle = Record<string, Record<string, unknown>>;
+
+const lazyLoaders: Record<LazyLanguage, () => Promise<{ default: LocaleBundle }>> = {
+  'zh-TW': () => import('./locale-zh-TW'),
+  'en-US': () => import('./locale-en-US'),
+};
+
+const bundleCache = new Map<LazyLanguage, Promise<LocaleBundle>>();
+
+function loadBundle(language: LazyLanguage): Promise<LocaleBundle> {
+  const cached = bundleCache.get(language);
+  if (cached) return cached;
+  const pending = lazyLoaders[language]()
+    .then((mod) => mod.default)
+    .catch((error: unknown) => {
+      // 失败不缓存，之后切到该语言或重试仍有机会重新加载
+      bundleCache.delete(language);
+      throw error;
+    });
+  bundleCache.set(language, pending);
+  return pending;
+}
+
+/**
+ * 按语言拆分的资源加载器。
+ *
+ * 非当前语言不再随入口静态打包：只有切到该语言（或回退到它）时才会
+ * 下载并注册对应语言包。zh-CN 已经内联在 resources 里，backend 不会重复请求。
+ */
+const lazyBackend = {
+  type: 'backend' as const,
+  init() {},
+  read(
+    language: string,
+    namespace: string,
+    callback: (error: Error | null, data?: Record<string, unknown> | null) => void,
+  ) {
+    if (!(language in lazyLoaders)) {
+      callback(null, null);
+      return;
+    }
+    loadBundle(language as LazyLanguage)
+      .then((bundle) => callback(null, bundle[namespace] ?? null))
+      .catch((error: unknown) =>
+        callback(error instanceof Error ? error : new Error(String(error))),
+      );
+  },
+};
+
+/**
+ * 按现有 detection 配置（localStorage → navigator）同步挑出首个候选语言。
+ *
+ * 显式把结果传给 init，一是让首屏在挂载前就能等待当前语言包就绪，
+ * 二是避免初始化加载与测试中的 changeLanguage 竞争 languageChanged 事件。
+ */
+function detectInitialLanguage(): string {
+  try {
+    const stored = typeof window !== 'undefined'
+      ? window.localStorage.getItem('llmio-language')
+      : null;
+    if (stored) return stored;
+  } catch {
+    // 存储不可用时回退到 navigator
+  }
+  if (typeof navigator !== 'undefined') {
+    const nav = navigator as Navigator & { userLanguage?: string };
+    const candidates = [
+      ...(nav.languages ?? []),
+      nav.userLanguage,
+      nav.language,
+    ];
+    const first = candidates.find((value) => typeof value === 'string' && value.length > 0);
+    if (first) return first;
+  }
+  return 'zh-CN';
+}
+
 i18n.on('languageChanged', (language) => {
   if (typeof document !== 'undefined') {
     document.documentElement.lang = i18n.resolvedLanguage ?? language;
   }
 });
 
-void i18n
+export const i18nReady = i18n
   .use(LanguageDetector)
+  .use(lazyBackend)
   .use(initReactI18next)
   .init({
+    lng: detectInitialLanguage(),
     resources: {
       'zh-CN': {
         common: zhCNCommon,
@@ -89,41 +135,8 @@ void i18n
         peak: zhCNPeak,
         privacy: zhCNPrivacy,
       },
-      'zh-TW': {
-        common: zhTWCommon,
-        layout: zhTWLayout,
-        home: zhTWHome,
-        quickstart: zhTWQuickstart,
-        login: zhTWLogin,
-        providers: zhTWProviders,
-        models: zhTWModels,
-        logs: zhTWLogs,
-        'auth-keys': zhTWAuthKeys,
-        config: zhTWConfig,
-        compare: zhTWCompare,
-        quota: zhTWQuota,
-        analytics: zhTWAnalytics,
-        peak: zhTWPeak,
-        privacy: zhTWPrivacy,
-      },
-      'en-US': {
-        common: enCommon,
-        layout: enLayout,
-        home: enHome,
-        quickstart: enQuickstart,
-        login: enLogin,
-        providers: enProviders,
-        models: enModels,
-        logs: enLogs,
-        'auth-keys': enAuthKeys,
-        config: enConfig,
-        compare: enCompare,
-        quota: enQuota,
-        analytics: enAnalytics,
-        peak: enPeak,
-        privacy: enPrivacy,
-      },
     },
+    partialBundledLanguages: true,
     fallbackLng: 'zh-CN',
     defaultNS: 'common',
     ns: ['common', 'layout', 'home', 'quickstart', 'login', 'providers', 'models', 'logs', 'auth-keys', 'config', 'compare', 'quota', 'analytics', 'peak', 'privacy'],

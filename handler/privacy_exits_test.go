@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -658,6 +659,10 @@ func checkLockedWriterCancel(t *testing.T) {
 	// 在组插入之后拒绝块索引，连同已经写入的组一并回滚。
 	must(db.Exec(`CREATE TRIGGER fail_compressed_index BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT,'injected block failure'); END`).Error)
 	busy, resume := make(chan struct{}), make(chan struct{})
+	// A deadline should fail the test, not release the blocked writer before
+	// the assertions. Always unblock it on early exits, before fixture cleanup.
+	resumeWriter := sync.OnceFunc(func() { close(resume) })
+	defer resumeWriter()
 	var busyCount, packErrors atomic.Int32
 	must(db.Callback().Create().After("gorm:create").Register("test:compression_busy", func(tx *gorm.DB) {
 		if tx.Error == nil {
@@ -668,10 +673,7 @@ func checkLockedWriterCancel(t *testing.T) {
 		}
 		if service.IsBusyErr(tx.Error) && busyCount.Add(1) == 1 {
 			close(busy)
-			select {
-			case <-resume:
-			case <-ctx.Done():
-			}
+			<-resume
 		}
 	}))
 	const route = "/v1/chat/completions"
@@ -721,15 +723,20 @@ func checkLockedWriterCancel(t *testing.T) {
 		return protectedTraffic.used == 0 && len(protectedTraffic.keys) == 0
 	})
 	running := service.RunningLogs()
-	if len(running) != 2 {
-		t.Fatalf("inflight while locked=%d", len(running))
+	inflight := make(map[string]bool)
+	for _, row := range running {
+		inflight[row.TraceID] = true
+	}
+	if len(running) != 2 || !inflight[streamTrace] || !inflight[okTrace] || ctx.Err() != nil {
+		t.Fatalf("inflight while locked=%d stream=%s:%t completed=%s:%t busy=%d ctx=%v",
+			len(running), streamTrace, inflight[streamTrace], okTrace, inflight[okTrace], busyCount.Load(), ctx.Err())
 	}
 	raw, err := json.Marshal(running)
 	must(err)
 	checkPrivateExit(t, "locked writer inflight", string(raw))
 	_, err = lock.ExecContext(ctx, "ROLLBACK")
 	must(err)
-	close(resume)
+	resumeWriter()
 	must(service.FlushLogWriter(ctx))
 	var logs []models.ChatLog
 	var events []models.PrivacyEvent

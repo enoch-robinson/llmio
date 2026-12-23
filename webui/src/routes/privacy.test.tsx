@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -54,7 +54,7 @@ function calls(endpoint: string) {
   }).length
 }
 
-async function markedPage() {
+async function markedPage(count = 2) {
   const user = userEvent.setup()
   request.mockImplementation(async (url: string) => {
     if (url === '/privacy/policies') return snapshot(1, ['default'])
@@ -63,7 +63,7 @@ async function markedPage() {
     if (url.startsWith('/privacy/events?')) {
       if (!url.includes('feedback=1')) return [{ trace: 'ordinary' }]
       if (url.includes('before=')) return [{ trace: 'last' }]
-      return Array.from({ length: 11 }, (_, i) => ({ trace: `trace-${i}`, details_until: '2099-01-01' }))
+      return Array.from({ length: count }, (_, i) => ({ trace: `trace-${i}`, details_until: '2099-01-01' }))
     }
     throw new Error('unexpected ' + url)
   })
@@ -78,10 +78,13 @@ async function markedPage() {
 }
 
 it('copies only explicit marked selections, limits them to ten and reports clipboard results', async () => {
-  const { user, boxes } = await markedPage()
+  const { user, boxes } = await markedPage(11)
   const copy = screen.getByRole('button', { name: '复制所选误报（0）' })
   expect(copy).toBeDisabled()
-  for (const box of boxes.slice(0, 10)) await user.click(box)
+  for (const box of boxes.slice(0, 10)) {
+    expect(box).toBeEnabled()
+    fireEvent.click(box)
+  }
   expect(boxes[10]).toBeDisabled()
   await user.click(boxes[1])
   expect(boxes[10]).toBeEnabled()
@@ -654,8 +657,7 @@ it('publishes and selects the renamed draft policy by its draft name', async () 
 
   const name = await screen.findByRole('textbox', { name: '策略名称' })
   expect(name).toHaveValue('beta')
-  await user.clear(name)
-  await user.type(name, 'beta-renamed')
+  fireEvent.change(name, { target: { value: 'beta-renamed' } })
   await user.click(screen.getByRole('button', { name: '发布策略' }))
   const dialog = await screen.findByRole('alertdialog')
   await user.click(within(dialog).getByRole('button', { name: '发布策略' }))

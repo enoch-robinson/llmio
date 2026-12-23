@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import { describe, expect, it } from "vitest"
 
 import { arrayFrom, argsOf, isNum, isObj, parseArgs, str, toChunk } from "./util"

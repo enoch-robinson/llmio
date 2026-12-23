@@ -6,8 +6,10 @@
   "packageManager": "pnpm@10.34.6",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc -b",
     "build": "tsc -b && vite build",
-    "lint": "eslint .",
+    "lint": "eslint . --cache --cache-strategy content --cache-location node_modules/.cache/eslint",
+    "lint:changed": "node scripts/lint-changed.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",

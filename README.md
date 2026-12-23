@@ -58,7 +58,7 @@ services:
       - ./db:/app/db
     environment:
       - GIN_MODE=release
-      - TOKEN=<YOUR_TOKEN>
+      - TOKEN=${TOKEN:?Set the admin token first}
       - TZ=Asia/Shanghai
 ```
 ```bash
@@ -72,7 +72,7 @@ docker run -d \
   -p 7070:7070 \
   -v $(pwd)/db:/app/db \
   -e GIN_MODE=release \
-  -e TOKEN=<YOUR_TOKEN> \
+  -e TOKEN="${TOKEN:?Set the admin token first}" \
   -e TZ=Asia/Shanghai \
   ghcr.io/enoch-robinson/llmio:latest
 ```
@@ -88,7 +88,7 @@ tar -xzf ./llmio_0.10.4-enoch.6_linux_amd64.tar.gz
 ```
 Start:
 ```bash
-GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
+GIN_MODE=release TOKEN="${TOKEN:?Set the admin token first}" ./llmio
 ```
 The service will create `./db/llmio.db` in the current directory as the SQLite persistence file. See [SQLite concurrency and monitoring](docs/sqlite-concurrency.md) for write scheduling, queue metrics, and lock contention diagnostics.
 
@@ -442,20 +442,19 @@ Clone:
 git clone https://github.com/enoch-robinson/llmio.git
 cd llmio
 ```
-Build frontend (pnpm required):
+Use Go from go.mod, Node 22 (≥22.12) and the pnpm version in webui/package.json:
 ```bash
-make webui
+make setup
+make dev
 ```
-Run backend (Go >= 1.26.1):
-```bash
-TOKEN=<YOUR_TOKEN> make run
-```
-Web UI: `http://localhost:7070/`
+Open `http://127.0.0.1:5173/`. The loopback API uses port 17070 and `.artifacts/dev.db`.
+Use `make preview` for a disposable demo (enter `preview` at login), `make build` for
+the production binary, or `make run` with an existing bundle and the real database.
 
 Tests
 ```bash
-go test ./...
-cd webui && pnpm run test:coverage
+make check
+make ci  # full source gates; see .artifacts/checks.jsonl
 python e2e/run_matrix.py --upstream stub
 ```
 

@@ -1144,7 +1144,13 @@ func reclaimDue(policy *models.LogReclaimPolicy, autoVacuum int64, freelistBytes
 // 它起的回收**总是持续模式**：定时回收的意义就是"没人守着也把洞收干净"，
 // 一次只收 90 秒的话，一个 5 GiB 的洞要十个周期——那还不如不自动。
 func StartLogReclaimScheduler(ctx context.Context) {
+	startLogReclaimScheduler(ctx)
+}
+
+func startLogReclaimScheduler(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			policy, err := GetLogReclaimPolicy(ctx)
 			if err != nil {
@@ -1191,4 +1197,5 @@ func StartLogReclaimScheduler(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }

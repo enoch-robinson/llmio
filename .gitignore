@@ -17,3 +17,4 @@ todo.md
 db
 .gocache/
 node_modules/
+/.artifacts/

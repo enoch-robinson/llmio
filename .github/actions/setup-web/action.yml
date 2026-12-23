@@ -1,0 +1,16 @@
+name: Install webui
+description: Use the repository Node major and the exact packageManager in webui/package.json
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+      with:
+        package_json_file: webui/package.json
+    - uses: actions/setup-node@v4
+      with:
+        node-version-file: .node-version
+        cache: pnpm
+        cache-dependency-path: webui/pnpm-lock.yaml
+    - run: pnpm install --frozen-lockfile
+      working-directory: webui
+      shell: bash

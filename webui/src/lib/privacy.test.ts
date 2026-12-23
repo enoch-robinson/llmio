@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import { expect, it } from 'vitest'
 import { auditRetention, validDomain, includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
 

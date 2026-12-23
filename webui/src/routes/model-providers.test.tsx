@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -179,7 +179,7 @@ function table(): Promise<HTMLElement> {
 
 /** 打开某条关联的编辑对话框（表格那一套实现；卡片列表是同一份逻辑的另一处渲染） */
 async function openAssociationDialog(providerModel = "gpt-4o") {
-  const user = userEvent.setup()
+  const user = userEvent.setup({ delay: null })
   renderPage("/model-providers?modelId=1")
   const t = await table()
   await within(t).findByText(providerModel)
@@ -249,17 +249,25 @@ describe("模型路由页 · 空", () => {
   })
 
   it("筛选筛空与本来就没有，说法不同", async () => {
-    const user = userEvent.setup()
     mocked.getModelOptions.mockResolvedValue([model()])
 
     renderPage()
     await within(await table()).findByText("gpt-test")
 
-    await user.type(screen.getByPlaceholderText("按名称搜索"), "不存在的名字")
-
-    // 防抖 300ms 后才生效，断言最终态即可
-    expect(await screen.findByText("没有符合筛选条件的模型")).toBeInTheDocument()
-    expect(screen.queryByText("暂无可关联模型")).not.toBeInTheDocument()
+    // 防抖 300ms 后用假时钟拨过去，避免真实等待
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(screen.getByPlaceholderText("按名称搜索"), {
+        target: { value: "不存在的名字" },
+      })
+      act(() => {
+        vi.advanceTimersByTime(300)
+      })
+      expect(screen.getByText("没有符合筛选条件的模型")).toBeInTheDocument()
+      expect(screen.queryByText("暂无可关联模型")).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -282,7 +290,7 @@ describe("模型路由页 · 有数据", () => {
   })
 
   it("点一行进入该模型的关联列表，并把模型 ID 带进地址栏", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     const list = await table()
 
@@ -294,7 +302,7 @@ describe("模型路由页 · 有数据", () => {
   })
 
   it("点复制按钮把模型名写进剪贴板，且不触发行点击进关联", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const writeText = vi.fn().mockResolvedValue(undefined)
     // jsdom 默认非安全上下文且没有 clipboard，补上才能走 utils 里的异步复制路径
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true })
@@ -322,7 +330,7 @@ describe("模型路由页 · 有数据", () => {
   })
 
   it("返回列表时不再显示关联表", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage("/model-providers?modelId=1")
     await screen.findByRole("button", { name: /返回模型列表/ })
     await within(await table()).findByText("gpt-4o")
@@ -345,7 +353,7 @@ describe("模型路由页 · 关联列表的空", () => {
   })
 
   it("筛选筛空与确实没有，说法不同", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage("/model-providers?modelId=1")
     await screen.findByRole("button", { name: /返回模型列表/ })
     await within(await table()).findByText("gpt-4o")
@@ -383,7 +391,7 @@ describe("模型路由页 · 错误", () => {
   })
 
   it("重试把两个来源一起重取，成功后就地恢复成列表", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     mocked.getModelOptions.mockRejectedValueOnce(new Error("连接被拒绝"))
     renderPage()
     await screen.findByText("模型与提供商加载失败")
@@ -405,7 +413,7 @@ describe("模型路由页 · 错误", () => {
   })
 
   it("关联取数失败后重试，恢复成关联表", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     mocked.getModelProviders.mockRejectedValue(new Error("500 internal error"))
     renderPage("/model-providers?modelId=1")
     await screen.findByText("关联列表加载失败")
@@ -464,7 +472,7 @@ describe("模型路由页 · 近期成败的读法", () => {
  */
 describe("模型路由页 · 测试对话框", () => {
   it("连通性测试进行中声明正在测试，而不是一片空白", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     // 永不落地的 Promise：把界面钉在"进行中"这一刻
     vi.mocked(testModelProvider).mockReturnValue(new Promise(() => {}))
     renderPage("/model-providers?modelId=1")
@@ -519,7 +527,7 @@ describe("模型路由页 · 键盘排序", () => {
   }
 
   it("Alt+↓ 把焦点所在的那一行下移一位，并就地保存新顺序", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     twoModels()
     renderPage()
     const first = await rowOf("gpt-test")
@@ -536,7 +544,7 @@ describe("模型路由页 · 键盘排序", () => {
   })
 
   it("移到列表尽头时只说明到了尽头，不做多余的保存", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     mocked.getModelOptions.mockResolvedValue([model({ ID: 1, Name: "gpt-test" })])
     renderPage()
 
@@ -549,17 +557,25 @@ describe("模型路由页 · 键盘排序", () => {
   })
 
   it("筛选中拒绝排序，并说明是筛选挡着而不是没反应", async () => {
-    const user = userEvent.setup()
     twoModels()
     renderPage()
     await screen.findByRole("row", { name: /gpt-test/ })
 
     // 筛选有 300ms 防抖，没等它生效就按键，测的会是"没筛"的那条路径
-    await user.type(screen.getByPlaceholderText("按名称搜索"), "gpt")
-    await waitFor(() =>
-      expect(screen.getByText("筛选状态下不能调整顺序，请先清空筛选")).toBeInTheDocument()
-    )
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(screen.getByPlaceholderText("按名称搜索"), {
+        target: { value: "gpt" },
+      })
+      act(() => {
+        vi.advanceTimersByTime(300)
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(screen.getByText("筛选状态下不能调整顺序，请先清空筛选")).toBeInTheDocument()
 
+    const user = userEvent.setup({ delay: null })
     const row = await rowOf("gpt-test")
     row.focus()
     await user.keyboard("{Alt>}{ArrowDown}{/Alt}")
@@ -569,7 +585,7 @@ describe("模型路由页 · 键盘排序", () => {
   })
 
   it("移完之后焦点仍在同一行，可以接着往下移", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     twoModels()
     mocked.getModelOptions.mockResolvedValue([
       model({ ID: 1, Name: "gpt-test", DisplayOrder: 3 }),
@@ -613,14 +629,14 @@ describe("模型表单 · 优先同协议", () => {
 
   /** 打开某一行（表格里那一个按钮）的编辑对话框 */
   async function openEdit() {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     await within(await table()).findByText("gpt-test")
     await user.click(within(await table()).getByRole("button", { name: "编辑模型" }))
     return user
   }
 
   it("新建时默认勾上，并随请求一起提交", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     mocked.createModel.mockResolvedValue(model())
     renderPage()
     await table()
@@ -824,7 +840,7 @@ describe("关联表单 · 峰谷条款", () => {
   })
 
   it("新建关联默认不带条款（未配置就是按基础价）", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage("/model-providers?modelId=1")
     await within(await table()).findByText("gpt-4o")
 

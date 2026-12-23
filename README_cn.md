@@ -52,14 +52,14 @@ LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (o
 ```yaml
 services:
   llmio:
-    image: atopos31/llmio:latest
+    image: ghcr.io/enoch-robinson/llmio:latest
     ports:
       - 7070:7070
     volumes:
       - ./db:/app/db
     environment:
       - GIN_MODE=release
-      - TOKEN=<YOUR_TOKEN>
+      - TOKEN=${TOKEN:?请先设置管理密钥 TOKEN}
       - TZ=Asia/Shanghai
 ```
 ```bash
@@ -73,23 +73,16 @@ docker run -d \
   -p 7070:7070 \
   -v $(pwd)/db:/app/db \
   -e GIN_MODE=release \
-  -e TOKEN=<YOUR_TOKEN> \
+  -e TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" \
   -e TZ=Asia/Shanghai \
-  atopos31/llmio:latest
+  ghcr.io/enoch-robinson/llmio:latest
 ```
 
 ### 本地运行
-前往 [releases](https://github.com/atopos31/llmio/releases) 下载对应操作系统及cpu架构的压缩包(版本大于0.5.13)，这里以 linux amd64 为例。
-```bash
-wget https://github.com/atopos31/llmio/releases/download/v0.5.13/llmio_0.5.13_linux_amd64.tar.gz
-```
-解压
-```bash
-tar -xzf ./llmio_0.5.13_linux_amd64.tar.gz
-```
+从 [本 Fork 的 Releases](https://github.com/enoch-robinson/llmio/releases) 下载并解压对应平台的二进制。若没有目标版本，使用上方 GHCR 镜像，或按下方开发步骤执行 `make build`。
 启动
 ```bash
-GIN_MODE=release TOKEN=<YOUR_TOKEN> ./llmio
+GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 ```
 运行后会自动在当前目录下创建 `./db/llmio.db` 作为 `sqlite` 持久化数据文件。
 
@@ -344,29 +337,26 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
 
 克隆项目
    ```bash
-   git clone https://github.com/atopos31/llmio.git
+   git clone https://github.com/enoch-robinson/llmio.git
    cd llmio
    ```
-编译前端(需要 pnpm 环境)
+使用 go.mod 指定的 Go、Node 22.12+（22.x）和 webui/package.json 指定的 pnpm：
    ```bash
-   make webui
+   make setup
+   make dev
    ```
-运行后端(需要 go 版本 >= 1.26.1)
-   ```bash
-   TOKEN=<YOUR_TOKEN> make run
-   ```
-访问入口webui：`http://localhost:7070/`
+访问 `http://127.0.0.1:5173/`。开发后端默认监听 `127.0.0.1:17070`，数据库为 `.artifacts/dev.db`。`make preview` 改用一次性演示库（登录输入 `preview`），停止后删除。`make build` 构建内嵌管理台的正式二进制；`make run` 需要已有前端产物，默认使用实际库。
 
 测试
    ```bash
-   go test ./...
-   cd webui && pnpm run test:coverage
+   make check  # lint、类型检查与 vet
+   make ci     # 完整源码门禁，报告在 .artifacts/checks.jsonl
    python e2e/run_matrix.py --upstream stub
    ```
 
 - `go test ./...` 跑后端单测；前端单测与覆盖率门禁由 `pnpm run test:coverage` 执行，阈值写在 `webui/vitest.config.ts`，低于阈值即失败。
 - `e2e/run_matrix.py` 是协议互转的端到端验收车，默认使用本地桩上游，不依赖外部凭据；加 `--upstream opencode` 可对真实上游跑小矩阵（会消耗用量）。`e2e/check_compression.py` 不信任接口自报的数，直接打开库文件核对压缩形态与 `auto_vacuum` 是否真的落在磁盘上。`e2e/check_vacuum.py` 量的是重整对并发流量的代价：复制一份库、删行造出空洞、重整，再数期间有多少写请求失败、最长等了多久。它拒绝指向仓库目录下的库，一切写入只落在自己的副本上；`--leave` 会备好一个"洞还没收"的实例交人手点。
-- 持续集成见 `.github/workflows/test.yml`：每次 push 与 PR 依次执行前端 lint、前端单测与覆盖率门禁、前端构建、`gofmt` 检查、`go vet`、`go test` 与单二进制构建自检。
+- `.github/workflows/test.yml` 并行执行前端 lint 与测试、生产资源构建与 Go 检查。Go 全仓测试一次生成覆盖率，仍要求 ≥70%。
 
 ## API 端点
 

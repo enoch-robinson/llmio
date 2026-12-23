@@ -47,12 +47,12 @@ export default defineConfig({
     }
   },
   server: {
-    proxy: {
-      '/api': {
-        target: 'http://localhost:7070',
-        changeOrigin: true,
-        secure: false,
-      }
-    }
+    host: "127.0.0.1",
+    strictPort: true,
+    proxy: Object.fromEntries(
+      ["/api", "/v1", "/openai", "/anthropic", "/gemini"].map(prefix => [
+        prefix, `http://127.0.0.1:${process.env.LLMIO_SERVER_PORT || "7070"}`,
+      ])
+    ),
   }
 })

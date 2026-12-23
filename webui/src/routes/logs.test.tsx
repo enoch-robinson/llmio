@@ -138,7 +138,7 @@ describe("日志页 · 全局清理", () => {
   })
 
   it("清理后不再使用跨页缓存的已删除记录进行对比", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(cleanLogs).mockResolvedValueOnce({ deleted_count: 20 })
     mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
       .mockResolvedValueOnce({ ...response([log({ ID: 1 })]), total: 21, pages: 2 })
@@ -155,7 +155,7 @@ describe("日志页 · 全局清理", () => {
 
   it("说明全局范围和保留值，失败保留输入，重试成功才关闭", async () => {
     vi.mocked(cleanLogs).mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce({ deleted_count: 4 })
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     await user.click(await screen.findByRole("button", { name: "清理日志" }))
     const dialog = screen.getByRole("dialog")
@@ -216,7 +216,7 @@ describe("日志页 · 刷新和对比", () => {
 
   it("跨页最多选六条，部分选中时表头只清除本页", async () => {
     const warning = vi.spyOn(toast, "warning")
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
       .mockResolvedValueOnce({ ...response(Array.from({ length: 7 }, (_, ID) => log({ ID: ID + 1 }))), total: 21, pages: 2 })
     renderPage()
@@ -270,7 +270,7 @@ describe("日志页 · 错误", () => {
 
   it("重试后就地恢复成表", async () => {
     mocked.getLogs.mockRejectedValueOnce(new Error("数据库忙"))
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
 
     await screen.findByText("读取日志失败")
@@ -283,7 +283,7 @@ describe("日志页 · 错误", () => {
   })
 
   it("已有行时刷新失败不清屏，但说清下面是上一次的结果", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
@@ -326,7 +326,7 @@ describe("日志页 · 多选筛选", () => {
 
   it("同一维度上勾两个取值，请求里带上逗号拼接的那串", async () => {
     mocked.getModelOptions.mockResolvedValue(modelOptions())
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     await screen.findByText("deepseek-chat")
 
@@ -347,7 +347,7 @@ describe("日志页 · 多选筛选", () => {
 
   it("全部取消后这个维度不再发送（回到不过滤，而不是筛一个空值）", async () => {
     mocked.getModelOptions.mockResolvedValue(modelOptions())
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     await screen.findByText("deepseek-chat")
 
@@ -372,7 +372,7 @@ describe("日志页 · 多选筛选", () => {
     // 这一支是「按模型下钻显示无数据」的复现路径：分组按上游模型名，
     // 筛选就必须按同一列。参数名错了后端静默丢弃，表现是"点什么都没反应"。
     mocked.getObservedProviderModels.mockResolvedValue(["deepseek-chat-v3", "deepseek-chat-v3.1"])
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     await screen.findByText("deepseek-chat")
 
@@ -439,7 +439,7 @@ describe("日志页 · 多选筛选", () => {
 describe("日志页 · 协议转换", () => {
   /** 打开唯一一行的详情抽屉 */
   async function openDetail() {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     await user.click(await screen.findByRole("button", { name: "日志详情: 42" }))
     return user
   }
@@ -586,7 +586,7 @@ describe("日志页 · 分析下钻", () => {
       view: "errors",
       filter: { ...analysisState().filter, status: ["success"] },
     })
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderWithAnalysis(analysis)
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
@@ -608,7 +608,7 @@ describe("日志页 · 分析下钻", () => {
   it("keeps analysis conditions across pagination and refresh", async () => {
     mocked.getLogs.mockResolvedValue({ ...response(), total: 2, pages: 2 })
     const analysis = analysisState()
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderWithAnalysis(analysis)
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
 
@@ -639,7 +639,7 @@ describe("日志页 · 分析下钻", () => {
 
   it("returns to analytics with the analysis state and exits the scoped range", async () => {
     const analysis = analysisState()
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const first = renderWithAnalysis(analysis)
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
 
@@ -684,7 +684,7 @@ describe("日志页 · 分析下钻", () => {
       return new Promise<LogsResponse>((resolve) => { pending.set(page, resolve) })
     })
     const analysis = analysisState()
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderWithAnalysis(analysis)
     expect(await screen.findByText("page-one")).toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")

@@ -3,6 +3,11 @@ node_modules
 webui/node_modules
 webui/.vite
 webui/dist
+webui/coverage
+.artifacts/
+.gocache/
+/llmio
+/llmio.exe
 
 # Test files
 *_test.go

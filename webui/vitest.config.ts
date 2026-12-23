@@ -11,6 +11,9 @@ export default defineConfig({
     },
   },
   test: {
+    // Avoid scheduling every heavy jsdom page at once on many-core hosts.
+    minWorkers: 1,
+    maxWorkers: 2,
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.{test,spec}.{ts,tsx}"],

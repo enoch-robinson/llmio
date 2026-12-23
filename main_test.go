@@ -4,7 +4,15 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+
+	"github.com/atopos31/llmio/models"
 )
+
+func TestNoStartupDatabaseInTests(t *testing.T) {
+	if models.DB != nil || models.DBPath != "" {
+		t.Fatal("root package initialization opened the application database")
+	}
+}
 
 func TestNewHTTPServerTimeouts(t *testing.T) {
 	h := http.NewServeMux()
