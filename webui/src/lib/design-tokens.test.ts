@@ -48,6 +48,39 @@ function blockAfter(source: string, marker: string): string {
   throw new Error(`标记 ${marker} 的块未闭合`)
 }
 
+describe("嵌套间距", () => {
+  it.each(["components/theme-toggle", "routes/home"])("%s 分段框与选项共用内缩规则", (path) => {
+    const source = read(`src/${path}.tsx`)
+    expect(source).toMatch(/role="radiogroup"[^>]*\bsegment-frame\b/)
+  })
+
+  it("普通圆角也有内缩，连续圆角同时覆盖分段框和选项", () => {
+    const selector = '.segment-frame > [role="radio"]'
+    const enhanced = blockAfter(css, "@supports (corner-shape: squircle)")
+    expect(blockAfter(css, selector)).toContain("border-radius: var(--inner-radius)")
+    expect(enhanced).toContain(selector)
+    expect(enhanced.split("@supports")[0]).toContain(".segment-frame")
+    expect(enhanced).not.toContain("border-radius:")
+  })
+
+  it("全宽列表仅在首末列内缩，移动首尾行不重复留白", () => {
+    for (const [edge, side] of [["first", "start"], ["last", "end"]]) {
+      expect(blockAfter(css, `.panel-table > :is(thead, tbody, tfoot) > tr > :${edge}-child`))
+        .toContain(`padding-inline-${side}: var(--card-inset)`)
+      expect(blockAfter(css, `.panel-rows > :${edge}-child`)).toContain(`padding-block-${side}: 0`)
+    }
+    expect(blockAfter(css, ".panel-rows {")).toContain("padding-inline: var(--card-inset)")
+  })
+
+  it.each(["providers", "auth-keys", "model-providers/model-list", "model-providers/association-list"])(
+    "%s 的表格与移动行共用卡片边线", (path) => {
+      const source = read(`src/routes/${path}.tsx`)
+      expect(source).toMatch(/<Table className="[^"]*\bpanel-table\b/)
+      expect(source).toMatch(/className="[^"]*\bpanel-rows\b/)
+    }
+  )
+})
+
 describe("主题机制", () => {
   it("dark 变体以 data-theme 为键，而不是已废弃的 .dark 类", () => {
     // 这条守的是一个真实存在过的缺陷：@custom-variant 声明匹配 [data-theme=dark]，

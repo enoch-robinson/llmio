@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import AuthKeysPage from "@/routes/auth-keys"
 
 import { createAuthKey, updateAuthKey } from "@/lib/api"
+import { formatNumber } from "@/lib/format"
+import { copyToClipboard } from "@/lib/utils"
 import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"
 import {
   getAuthKeys,
@@ -30,10 +32,16 @@ vi.mock("@/lib/api", () => ({
   updateAuthKey: vi.fn(),
 }))
 
+vi.mock("@/lib/utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/utils")>()
+  return { ...actual, copyToClipboard: vi.fn() }
+})
+
 const mocked = {
   getAuthKeys: vi.mocked(getAuthKeys),
   getModelOptions: vi.mocked(getModelOptions),
   getOpenCodeModels: vi.mocked(getOpenCodeModels),
+  copyToClipboard: vi.mocked(copyToClipboard),
 }
 
 /**
@@ -101,8 +109,25 @@ function table(): Promise<HTMLElement> {
   return screen.findByRole("table")
 }
 
+function desktopMaskedKey(list: HTMLElement): HTMLElement {
+  const node = list.querySelector<HTMLElement>('[data-slot="masked-key"]')
+  if (!node) throw new Error("missing desktop masked key")
+  return node
+}
+
+function mobileMaskedKey(list: HTMLElement): HTMLElement {
+  const nodes = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-slot="masked-key"]'),
+  ).filter((node) => !list.contains(node))
+  if (nodes.length !== 1) {
+    throw new Error(`expected 1 mobile masked key, got ${nodes.length}`)
+  }
+  return nodes[0]
+}
+
 beforeEach(async () => {
   vi.clearAllMocks()
+  mocked.copyToClipboard.mockReset().mockResolvedValue(undefined)
   mocked.getAuthKeys.mockResolvedValue(page([key()]))
   mocked.getModelOptions.mockResolvedValue([model()])
   mocked.getOpenCodeModels.mockResolvedValue({
@@ -148,6 +173,20 @@ describe("密钥页 · 加载", () => {
     expect(mocked.getAuthKeys).toHaveBeenLastCalledWith(expect.objectContaining({ status: "active" }))
   })
 
+  it("禁用失败时恢复原状态和操作能力，不刷新列表", async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const list = await table()
+    const toggle = within(list).getByRole("switch", { name: "切换启用状态" })
+    vi.mocked(toggleAuthKeyStatus).mockRejectedValueOnce(new Error("无法保存"))
+    const count = mocked.getAuthKeys.mock.calls.length
+    await user.click(toggle)
+    expect(toggleAuthKeyStatus).toHaveBeenCalledWith(7)
+    await waitFor(() => expect(toggle).toBeChecked())
+    expect(toggle).toBeEnabled()
+    expect(mocked.getAuthKeys).toHaveBeenCalledTimes(count)
+  })
+
   it("请求未落地时声明正在加载，不说没有数据", async () => {
     mocked.getAuthKeys.mockReturnValue(new Promise(() => {}))
 
@@ -174,7 +213,7 @@ describe("密钥页 · 空", () => {
     await within(await table()).findByText("team-a")
 
     mocked.getAuthKeys.mockResolvedValue(page([]))
-    await user.type(screen.getByPlaceholderText("名称或 Key"), "没有这个")
+    await user.type(screen.getByPlaceholderText("名称或 API Key"), "没有这个")
 
     // 搜索有 400ms 防抖，没等它落地就断言，测的是"没筛"的那条路径
     expect(await screen.findByText("没有符合筛选条件的 API Key", {}, { timeout: 2000 })).toBeInTheDocument()
@@ -234,6 +273,8 @@ describe("密钥页 · 错误", () => {
     await user.click(screen.getByRole("button", { name: "新建 API Key" }))
     const dialog = await screen.findByRole("dialog")
     await within(dialog).findByText("模型列表加载失败")
+    // A tall form must scroll inside the viewport, including the retry state.
+    expect(dialog).toHaveClass("max-h-[90dvh]", "overflow-y-auto")
 
     // 新 Key 默认"无限制"，那一区是 pointer-events-none，先解开再点重试
     expect(within(dialog).getByText(/ChatGPT 订阅额度/)).toBeInTheDocument()
@@ -248,13 +289,188 @@ describe("密钥页 · 错误", () => {
 })
 
 describe("密钥页 · 有数据", () => {
-  it("列表里只出现 Key 的尾部，整串要显式点开", async () => {
+  it("列表里只显示经遮蔽的 Key，整串要显式点开", async () => {
+    const secret = "sk-abcdef123456"
     renderPage()
 
     const list = await table()
     // 整串不在列表里：肩窥一眼就是一把可用的钥匙
-    expect(within(list).getByText("...123456")).toBeInTheDocument()
-    expect(screen.queryByText("sk-abcdef123456")).not.toBeInTheDocument()
+    expect(desktopMaskedKey(list).textContent).toBe("sk••••••56")
+    expect(mobileMaskedKey(list).textContent).toBe("sk••••56")
+    expect(screen.queryByText(secret)).not.toBeInTheDocument()
+  })
+
+  it("长密钥桌面显示前 8 后 6，手机显示前 6 后 4，且任何提示都不泄露整串", async () => {
+    const user = userEvent.setup()
+    const secret = "sk-1234567890abcdefghij"
+    mocked.getAuthKeys.mockResolvedValue(page([key({ Key: secret })]))
+    renderPage()
+
+    const list = await table()
+    const desktop = desktopMaskedKey(list)
+    expect(desktop.textContent).toBe(
+      `${secret.slice(0, 8)}••••••${secret.slice(-6)}`,
+    )
+    expect(desktop).toHaveClass("font-mono", "whitespace-nowrap")
+    const dots = desktop.querySelector<HTMLElement>('[data-slot="key-dots"]')
+    expect(dots).toHaveTextContent("••••••")
+    expect(dots).toHaveClass("text-muted-foreground/60")
+
+    const mobile = mobileMaskedKey(list)
+    expect(mobile.textContent).toBe(
+      `${secret.slice(0, 6)}••••${secret.slice(-4)}`,
+    )
+    expect(document.body.textContent).not.toContain(secret)
+    for (const element of Array.from(document.querySelectorAll<HTMLElement>("*"))) {
+      expect(element.getAttribute("title") ?? "").not.toContain(secret)
+      expect(element.getAttribute("aria-label") ?? "").not.toContain(secret)
+    }
+
+    await user.hover(within(list).getByRole("button", { name: "复制 Key" }))
+    const tooltip = await screen.findByRole("tooltip")
+    expect(tooltip).not.toHaveTextContent(secret)
+  })
+
+  it("长度 20 开始使用长格式", async () => {
+    const long = "0123456789abcdefghij"
+    mocked.getAuthKeys.mockResolvedValue(page([key({ Key: long })]))
+    renderPage()
+    const list = await table()
+    expect(desktopMaskedKey(list).textContent).toBe(
+      `${long.slice(0, 8)}••••••${long.slice(-6)}`,
+    )
+  })
+
+  it("长度 19 仍按短密钥充分遮蔽", async () => {
+    const short = "0123456789abcdefghij".slice(0, 19)
+    mocked.getAuthKeys.mockResolvedValue(page([key({ Key: short })]))
+    renderPage()
+    const list = await table()
+    expect(desktopMaskedKey(list).textContent).toBe(
+      `${short.slice(0, 2)}••••••${short.slice(-2)}`,
+    )
+  })
+
+  it.each([
+    ["abcdefghijkl", "ab••••••kl", "ab••••kl"],
+    ["abcdefghi", "a••••••i", "a••••i"],
+    ["abcdef", "••••••", "••••"],
+    ["z", "••••••", "••••"],
+  ])("短密钥 %s 充分遮蔽，极短全部隐藏", async (secret, desktopExpected, mobileExpected) => {
+    mocked.getAuthKeys.mockResolvedValue(page([key({ Key: secret })]))
+    renderPage()
+
+    const list = await table()
+    expect(desktopMaskedKey(list).textContent).toBe(desktopExpected)
+    expect(mobileMaskedKey(list).textContent).toBe(mobileExpected)
+    expect(within(list).queryByText(secret)).not.toBeInTheDocument()
+  })
+
+  it("查看弹窗保留完整 Key，复制完整值；成功短暂显示 Check，失败不误报", async () => {
+    const user = userEvent.setup()
+    const secret = "sk-abcdef123456"
+    renderPage()
+    const list = await table()
+
+    const showKey = within(list).getByRole("button", { name: "显示 Key" })
+    await user.click(showKey)
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(secret)).toBeInTheDocument()
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(showKey).toHaveFocus())
+
+    await user.click(within(list).getByRole("button", { name: "复制 Key" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledWith(secret))
+    const copied = within(list).getByRole("button", { name: "已复制 Key" })
+    expect(copied.querySelector('[class*="lucide-check"]')).not.toBeNull()
+
+    await waitFor(
+      () =>
+        expect(
+          within(list).getByRole("button", { name: "复制 Key" }),
+        ).toBeInTheDocument(),
+      { timeout: 2500 },
+    )
+
+    mocked.copyToClipboard.mockRejectedValueOnce(new Error("clipboard denied"))
+    await user.click(within(list).getByRole("button", { name: "复制 Key" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(2))
+    expect(
+      within(list).queryByRole("button", { name: "已复制 Key" }),
+    ).not.toBeInTheDocument()
+    expect(within(list).getByRole("button", { name: "复制 Key" })).toBeInTheDocument()
+  })
+
+  it("表头与筛选统一名称、API Key 和访问范围，并说明 IO 记录的真实含义", async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const list = await table()
+
+    expect(within(list).getByRole("columnheader", { name: "名称" })).toBeInTheDocument()
+    expect(within(list).getByRole("columnheader", { name: "API Key" })).toBeInTheDocument()
+    expect(within(list).getByRole("columnheader", { name: "访问范围" })).toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "访问范围" })).toBeInTheDocument()
+    expect(screen.getByPlaceholderText("名称或 API Key")).toBeInTheDocument()
+
+    await user.click(within(list).getByRole("button", { name: "了解 IO 记录" }))
+    expect(await screen.findByText(/全局隐私策略/)).toBeInTheDocument()
+    expect(screen.getByText(/失败的尝试可能保存请求体/)).toBeInTheDocument()
+  })
+
+  it("使用次数按本地数字格式显示，最后使用默认省秒并可查看完整时间", async () => {
+    const user = userEvent.setup()
+    const lastUsedAt = "2026-06-15T10:30:45.000Z"
+    mocked.getAuthKeys.mockResolvedValue(
+      page([key({ UsageCount: 1234, LastUsedAt: lastUsedAt })], { total: 1234 }),
+    )
+    renderPage()
+    const list = await table()
+
+    expect(screen.getByText(`共 ${formatNumber(1234)} 个`)).toBeInTheDocument()
+    expect(
+      screen.getByText(`共 ${formatNumber(1234)} 条，第 1 / 1 页`),
+    ).toBeInTheDocument()
+    const logLink = within(list).getByRole("link", {
+      name: new RegExp(`${formatNumber(1234)} 次`),
+    })
+    expect(logLink).toHaveTextContent(formatNumber(1234))
+
+    const date = new Date(lastUsedAt)
+    const short = date.toLocaleString(undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    const full = date.toLocaleString(undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })
+    const shown = within(list).getByText(short)
+    expect(shown.tagName).toBe("TIME")
+    expect(shown.textContent).toBe(short)
+    expect(shown.textContent).not.toBe(full)
+    const trigger = shown.closest("button")
+    expect(trigger).not.toBeNull()
+    expect(trigger).toHaveAttribute("aria-label", full)
+
+    await user.click(shown)
+    expect(await screen.findByText(full)).toBeInTheDocument()
+  })
+
+  it("从未使用的 Key 明确说明从未使用", async () => {
+    mocked.getAuthKeys.mockResolvedValue(page([key({ LastUsedAt: null })]))
+    renderPage()
+
+    const list = await table()
+    expect(within(list).getByText("从未使用")).toBeInTheDocument()
+    expect(screen.getAllByText("从未使用")).toHaveLength(2)
   })
 
   it("面板交代条数口径，分页另说页码", async () => {
@@ -372,7 +588,7 @@ describe("密钥页 · 有数据", () => {
     await within(await table()).findByText("team-a")
     mocked.getAuthKeys.mockClear()
 
-    await user.type(screen.getByPlaceholderText("名称或 Key"), "abc")
+    await user.type(screen.getByPlaceholderText("名称或 API Key"), "abc")
 
     await waitFor(
       () =>

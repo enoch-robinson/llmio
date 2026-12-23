@@ -9,7 +9,7 @@
   "no_data": "暫無 API Key",
   "filters": {
     "search": "搜尋",
-    "search_placeholder": "名稱或 Key",
+    "search_placeholder": "名稱或 API Key",
     "status": "狀態",
     "status_active": "啟用",
     "status_inactive": "停用",
@@ -18,9 +18,9 @@
     "scope_restricted": "指定模型"
   },
   "table": {
-    "project": "專案",
-    "key": "Key",
-    "scope": "使用範圍",
+    "project": "名稱",
+    "key": "API Key",
+    "scope": "存取範圍",
     "io_log": "IO 記錄",
     "io_log_on": "開啟",
     "io_log_off": "關閉",
@@ -32,12 +32,14 @@
     "all_models": "全部模型",
     "specified_models": "指定模型",
     "never_expire": "永久有效",
-    "not_used": "未使用",
-    "expired": "已過期"
+    "not_used": "從未使用",
+    "expired": "已過期",
+    "io_log_help_label": "瞭解 IO 記錄",
+    "io_log_help": "開啟後，使用此 Key 的請求會在請求日誌中儲存請求主體與成功的回應主體，方便在日誌詳情檢視內容；關閉時只保留請求中繼資料。失敗的嘗試可能儲存請求主體，不會儲存回應主體；全域隱私策略仍可能限制或去識別化儲存內容。"
   },
   "mobile": {
-    "key_section": "Key",
-    "scope": "使用範圍",
+    "key_section": "API Key",
+    "scope": "存取範圍",
     "io_log": "IO 記錄",
     "expires_at": "有效期至",
     "usage_count": "使用次數",
@@ -74,7 +76,8 @@
     "show_key": "顯示 Key",
     "copy_key": "複製 Key",
     "toggle_status": "切換啟用狀態",
-    "view_logs": "查看該 Key 的請求日誌（{{count}} 次）"
+    "view_logs": "查看該 Key 的請求日誌（{{uses}} 次）",
+    "copied_key": "已複製 Key"
   },
   "toast": {
     "copy_success": "已複製到剪貼簿",

@@ -9,7 +9,7 @@
   "no_data": "暂无 API Key",
   "filters": {
     "search": "搜索",
-    "search_placeholder": "名称或 Key",
+    "search_placeholder": "名称或 API Key",
     "status": "状态",
     "status_active": "启用",
     "status_inactive": "禁用",
@@ -18,9 +18,9 @@
     "scope_restricted": "指定模型"
   },
   "table": {
-    "project": "项目",
-    "key": "Key",
-    "scope": "使用范围",
+    "project": "名称",
+    "key": "API Key",
+    "scope": "访问范围",
     "io_log": "IO 记录",
     "io_log_on": "开启",
     "io_log_off": "关闭",
@@ -32,12 +32,14 @@
     "all_models": "全部模型",
     "specified_models": "指定模型",
     "never_expire": "永久有效",
-    "not_used": "未使用",
-    "expired": "已过期"
+    "not_used": "从未使用",
+    "expired": "已过期",
+    "io_log_help_label": "了解 IO 记录",
+    "io_log_help": "开启后，使用此 Key 的请求会在请求日志中保存请求体和成功的响应体，方便在日志详情查看正文；关闭时只保留请求元数据。失败的尝试可能保存请求体，不会保存响应体；全局隐私策略仍可能限制或脱敏保存内容。"
   },
   "mobile": {
-    "key_section": "Key",
-    "scope": "使用范围",
+    "key_section": "API Key",
+    "scope": "访问范围",
     "io_log": "IO 记录",
     "expires_at": "有效期至",
     "usage_count": "使用次数",
@@ -74,7 +76,8 @@
     "show_key": "显示 Key",
     "copy_key": "复制 Key",
     "toggle_status": "切换启用状态",
-    "view_logs": "查看该 Key 的请求日志（{{count}} 次）"
+    "view_logs": "查看该 Key 的请求日志（{{uses}} 次）",
+    "copied_key": "已复制 Key"
   },
   "toast": {
     "copy_success": "已复制到剪贴板",

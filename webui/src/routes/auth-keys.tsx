@@ -6,10 +6,12 @@ import { BatchPrivacy, PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
 import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
+import { HelpPopover } from "@/components/help-popover"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog"
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useForm } from "react-hook-form";
@@ -55,6 +57,7 @@ import {
   AlertDialogTitle
 } from "@/components/ui/alert-dialog";
 import {
+  Check,
   Copy,
   Plus,
   RefreshCw,
@@ -69,6 +72,7 @@ import { ErrorState, ListSkeleton } from "@/components/state-views";
 import { MobileInfoItem } from "@/components/mobile-info-item";
 import { toast } from "sonner";
 import { cn, copyToClipboard } from "@/lib/utils";
+import { formatNumber } from "@/lib/format";
 import { Calendar } from "@/components/ui/calendar";
 import {
   getAuthKeys,
@@ -83,6 +87,7 @@ import {
   type OpenCodeModels
 } from "@/lib/api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const formSchema = z.object({
   name: z.string().min(1),
@@ -121,9 +126,144 @@ function describeKey(item: AuthKey) {
     /** 只列前三个，其余折成 +N */
     overflow: Math.max(models.length - 3, 0),
     expired: item.ExpiresAt ? new Date(item.ExpiresAt) < new Date() : false,
-    /** 只留尾部六位：整串 Key 不在列表里展示，要看请点"显示" */
-    displayKey: item.Key.length > 6 ? `...${item.Key.slice(-6)}` : item.Key,
   };
+}
+
+type KeyMaskLayout = "desktop" | "mobile";
+
+const KEY_MASK = {
+  desktop: { prefix: 8, suffix: 6, dots: 6 },
+  mobile: { prefix: 6, suffix: 4, dots: 4 },
+} as const;
+
+/**
+ * Key 遮蔽边界：
+ * - 长度 <= 6：全部隐藏，任何字符都不露出（原实现长度 <= 6 时会泄露整串）
+ * - 长度 7–10：只露首尾各 1 位
+ * - 长度 11–19：只露首尾各 2 位
+ * - 长度 >= 20：桌面露前 8 后 6，手机露前 6 后 4，中间用圆点弱化
+ * 20 的门槛保证长格式至少遮住 6 个字符，不会把半截 Key 当成"长密钥"露出去。
+ */
+function maskKey(key: string, layout: KeyMaskLayout) {
+  const spec = KEY_MASK[layout];
+  const dots = "•".repeat(spec.dots);
+  if (!key) return { prefix: "", dots: "", suffix: "" };
+  if (key.length <= 6) return { prefix: "", dots, suffix: "" };
+  if (key.length <= 10) return { prefix: key.slice(0, 1), dots, suffix: key.slice(-1) };
+  if (key.length < 20) return { prefix: key.slice(0, 2), dots, suffix: key.slice(-2) };
+  return {
+    prefix: key.slice(0, spec.prefix),
+    dots,
+    suffix: key.slice(-spec.suffix),
+  };
+}
+
+function MaskedKey({
+  value,
+  layout,
+  className,
+}: {
+  value: string;
+  layout: KeyMaskLayout;
+  className?: string;
+}) {
+  const { prefix, dots, suffix } = maskKey(value, layout);
+  return (
+    <span
+      data-slot="masked-key"
+      className={cn(
+        "inline-flex min-w-0 items-center font-mono leading-5 whitespace-nowrap",
+        className,
+      )}
+    >
+      {prefix && <span>{prefix}</span>}
+      {dots && (
+        <span
+          data-slot="key-dots"
+          className="mx-px text-muted-foreground/60 select-none"
+        >
+          {dots}
+        </span>
+      )}
+      {suffix && <span>{suffix}</span>}
+    </span>
+  );
+}
+
+function IoLogHelp() {
+  const { t } = useTranslation('auth-keys');
+  return (
+    <HelpPopover label={t('table.io_log_help_label')}>{t('table.io_log_help')}</HelpPopover>
+  );
+}
+
+function formatMoment(value: string, withSeconds: boolean): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(withSeconds ? { second: "2-digit" } : {}),
+  });
+}
+
+function LastUsedValue({ value }: { value: string | null }) {
+  const { t } = useTranslation('auth-keys');
+  if (!value) return <span>{t('table.not_used')}</span>;
+  if (Number.isNaN(new Date(value).getTime())) return <span>{value}</span>;
+  const short = formatMoment(value, false);
+  const full = formatMoment(value, true);
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={full}
+          className="rounded-sm text-left tabular-nums underline decoration-muted-foreground/40 decoration-dotted underline-offset-2 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
+        >
+          <time dateTime={value}>{short}</time>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent className="w-auto p-3 text-sm tabular-nums">
+        {full}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function KeyIconButton({
+  label,
+  tooltip,
+  onClick,
+  active = false,
+  children,
+}: {
+  label: string;
+  tooltip: string;
+  onClick: () => void;
+  active?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip delayDuration={300}>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className={cn("size-8 shrink-0", active && "text-status-good-ink")}
+          onClick={onClick}
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{tooltip}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 
@@ -177,6 +317,10 @@ export default function AuthKeysPage() {
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [previewKey, setPreviewKey] = useState<AuthKey | null>(null);
+  const previewFocus = useDialogReturnFocus();
+  const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyRequest = useRef(0);
   const [openCodeKey, setOpenCodeKey] = useState<AuthKey | null>(null);
   const [openCodeModels, setOpenCodeModels] = useState<OpenCodeModels>({ responses: [], chat: [] });
   const [openCodeError, setOpenCodeError] = useState<string | null>(null);
@@ -257,6 +401,11 @@ export default function AuthKeysPage() {
     fetchModels();
   }, [fetchModels]);
 
+  useEffect(() => () => {
+    copyRequest.current += 1;
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setSearchTerm(searchInput.trim());
@@ -305,13 +454,27 @@ export default function AuthKeysPage() {
     setDialogOpen(true);
   };
 
-  const handleCopyKey = async (keyValue: string) => {
+  const handleCopyKey = async (item: AuthKey) => {
+    const request = ++copyRequest.current;
+    if (copyTimer.current) {
+      clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+    setCopiedKeyId(null);
     try {
-      await copyToClipboard(keyValue);
+      await copyToClipboard(item.Key);
       toast.success(t('toast.copy_success'));
+      if (request !== copyRequest.current) return;
+      setCopiedKeyId(item.ID);
+      copyTimer.current = setTimeout(() => {
+        if (request !== copyRequest.current) return;
+        setCopiedKeyId(current => (current === item.ID ? null : current));
+        copyTimer.current = null;
+      }, 1500);
     } catch (error) {
       console.error(error);
       toast.error(t('toast.copy_failed'));
+      if (request === copyRequest.current) setCopiedKeyId(null);
     }
   };
 
@@ -431,11 +594,38 @@ export default function AuthKeysPage() {
     </RowActions>
   );
 
+  const renderKeyControls = (item: AuthKey) => {
+    const copied = copiedKeyId === item.ID;
+    return (
+      <div className="flex shrink-0 items-center gap-1.5">
+        <KeyIconButton
+          label={t('aria.show_key')}
+          tooltip={t('aria.show_key')}
+          onClick={() => setPreviewKey(item)}
+        >
+          <Eye className="size-4" aria-hidden="true" />
+        </KeyIconButton>
+        <KeyIconButton
+          label={copied ? t('aria.copied_key') : t('aria.copy_key')}
+          tooltip={copied ? t('aria.copied_key') : t('aria.copy_key')}
+          onClick={() => void handleCopyKey(item)}
+          active={copied}
+        >
+          {copied ? (
+            <Check className="size-4" aria-hidden="true" />
+          ) : (
+            <Copy className="size-4" aria-hidden="true" />
+          )}
+        </KeyIconButton>
+      </div>
+    );
+  };
+
   return (
     <PageContainer>
       {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
       <PageHeader title={t('title')}>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <BatchPrivacy kind="auth_key_ids" options={() => new Map(authKeys.map(k => [String(k.ID), k.Name]))} />
           <Button onClick={handleCreate} className="shrink-0 gap-1.5">
             <Plus className="size-4" aria-hidden="true" />
@@ -444,9 +634,9 @@ export default function AuthKeysPage() {
         </div>
       </PageHeader>
 
-      <div className="flex flex-col gap-2">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4">
-          <div className="flex flex-col gap-1 text-xs lg:min-w-0">
+      <div className="flex flex-col gap-1.5">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="flex flex-col gap-1.5 text-xs lg:min-w-0">
             <Label htmlFor="key-search" className="text-xs text-muted-foreground">{t('filters.search')}</Label>
             <div className="relative">
               <Search className="size-4 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
@@ -459,7 +649,7 @@ export default function AuthKeysPage() {
               />
             </div>
           </div>
-          <div className="flex flex-col gap-1 text-xs lg:min-w-0">
+          <div className="flex flex-col gap-1.5 text-xs lg:min-w-0">
             <Label htmlFor="key-status" className="text-xs text-muted-foreground">{t('filters.status')}</Label>
             <Select value={statusFilter} onValueChange={(value: "all" | "active" | "inactive") => setStatusFilter(value)}>
               <SelectTrigger id="key-status" className="w-full">
@@ -472,7 +662,7 @@ export default function AuthKeysPage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="col-span-2 flex flex-col gap-1 text-xs lg:min-w-0 sm:col-span-1">
+          <div className="col-span-2 flex flex-col gap-1.5 text-xs lg:min-w-0 sm:col-span-1">
             <Label htmlFor="key-scope" className="text-xs text-muted-foreground">{t('filters.scope')}</Label>
             <Select value={allowAllFilter} onValueChange={(value: "all" | "allow" | "restricted") => setAllowAllFilter(value)}>
               <SelectTrigger id="key-scope" className="w-full">
@@ -498,7 +688,7 @@ export default function AuthKeysPage() {
         ) : (
         <Panel
           title={t('list_title')}
-          note={t('count', { total })}
+          note={t('count', { total: formatNumber(total) })}
           className="flex min-h-0 flex-1 flex-col"
           bodyClassName="flex min-h-0 flex-1 flex-col p-0"
         >
@@ -510,15 +700,20 @@ export default function AuthKeysPage() {
             </div>
           ) : (
             <div className="h-full flex flex-col">
-              <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
+              <div className="hidden sm:block flex-1 overflow-auto">
                 <div className="w-full">
-                  <Table className="min-w-[960px]">
+                  <Table className="min-w-[960px] panel-table [&_td]:px-1.5 [&_th]:px-1.5">
                     <TableHeader className="z-10 sticky top-0 bg-secondary/90 backdrop-blur text-secondary-foreground">
                       <TableRow>
                           <TableHead>{t('table.project')}</TableHead>
-                          <TableHead className="min-w-64">{t('table.key')}</TableHead>
+                          <TableHead className="w-[320px] min-w-[288px]">{t('table.key')}</TableHead>
                           <TableHead>{t('table.scope')}</TableHead>
-                          <TableHead>{t('table.io_log')}</TableHead>
+                          <TableHead>
+                            <span className="inline-flex items-center gap-(--space-micro)">
+                              {t('table.io_log')}
+                              <IoLogHelp />
+                            </span>
+                          </TableHead>
                           <TableHead>{t('table.expires_at')}</TableHead>
                           <TableHead>{t('table.usage_count')}</TableHead>
                           <TableHead>{t('table.last_used')}</TableHead>
@@ -529,43 +724,30 @@ export default function AuthKeysPage() {
                     </TableHeader>
                     <TableBody>
                       {authKeys.map((item) => {
-                        const { displayKey, models, overflow } = describeKey(item);
+                        const { models, overflow } = describeKey(item);
                         const toggleDisabled = toggleLoadingId === item.ID;
                         return (
                           <TableRow key={item.ID}>
                             <TableCell>
-                              <div className="flex flex-col gap-1">
+                              <div className="flex flex-col gap-(--space-micro)">
                                 <span className="font-medium">{item.Name}</span>
                               </div>
                             </TableCell>
-                            <TableCell className="align-top">
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-sm break-all">{displayKey}</span>
-                                <Button
-                                  size="icon"
-                                  variant="ghost"
-                                  className="size-8"
-                                  onClick={() => setPreviewKey(item)}
-                                  aria-label={t('aria.show_key')}
-                                >
-                                  <Eye className="size-4" />
-                                </Button>
-                                <Button
-                                  size="icon"
-                                  variant="ghost"
-                                  className="size-8"
-                                  onClick={() => handleCopyKey(item.Key)}
-                                  aria-label={t('aria.copy_key')}
-                                >
-                                  <Copy className="size-4" />
-                                </Button>
+                            <TableCell className="w-[320px] min-w-[288px]">
+                              <div className="flex min-w-0 items-center justify-between gap-3">
+                                <MaskedKey
+                                  value={item.Key}
+                                  layout="desktop"
+                                  className="min-w-0 flex-1 text-sm"
+                                />
+                                {renderKeyControls(item)}
                               </div>
                             </TableCell>
                             <TableCell>
                               {item.AllowAll ? (
                                 <Badge>{t('table.all_models')}</Badge>
                               ) : (
-                                <div>
+                                <div className="flex max-w-56 flex-wrap gap-(--space-micro)">
                                   {models.slice(0, 3).map((model) => (
                                     <Badge key={model} variant="outline">
                                       {model}
@@ -589,18 +771,18 @@ export default function AuthKeysPage() {
                               <div className="flex flex-col">
                                 <Link
                                   to={`/logs?authKey=${item.ID}`}
-                                  aria-label={t('aria.view_logs', { count: item.UsageCount })}
-                                  className="text-primary underline-offset-4 hover:underline"
+                                  aria-label={t('aria.view_logs', { uses: formatNumber(item.UsageCount) })}
+                                  className="text-primary tabular-nums underline-offset-4 hover:underline"
                                 >
-                                  {item.UsageCount}
+                                  {formatNumber(item.UsageCount)}
                                 </Link>
                               </div>
                             </TableCell>
-                            <TableCell>
-                              {item.LastUsedAt ? new Date(item.LastUsedAt).toLocaleString() : t('table.not_used')}
+                            <TableCell className="max-2xl:[&_time]:block max-2xl:[&_time]:max-w-24 max-2xl:[&_time]:whitespace-normal">
+                              <LastUsedValue value={item.LastUsedAt} />
                             </TableCell>
                             <TableCell>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5">
                                 <Switch
                                   checked={item.Status}
                                   disabled={toggleDisabled}
@@ -620,14 +802,14 @@ export default function AuthKeysPage() {
                   </Table>
                 </div>
               </div>
-              <div className="sm:hidden flex-1 min-h-0 overflow-y-auto px-2 py-3 divide-y divide-border">
+              <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
                 {authKeys.map((item) => {
-                  const { displayKey, models, overflow } = describeKey(item);
+                  const { models, overflow } = describeKey(item);
                   const toggleDisabled = toggleLoadingId === item.ID;
 
                   return (
                     <div key={item.ID} className="py-3 space-y-3">
-                      <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
                           <h3 className="font-semibold text-sm truncate">{item.Name}</h3>
                           <p className="text-[11px] text-muted-foreground">ID: {item.ID}</p>
@@ -643,32 +825,15 @@ export default function AuthKeysPage() {
                           {item.Status ? t('filters.status_active') : t('filters.status_inactive')}
                         </span>
                       </div>
-                      <div className="rounded-md border bg-muted/20 px-3 py-2 space-y-2">
+                      <div className="inset-surface rounded-md border bg-muted/20 p-3 space-y-1.5">
                         <p className="text-xs text-muted-foreground">{t('mobile.key_section')}</p>
-                        <div className="flex items-start gap-2">
-                          <div className="flex-1 min-w-0">
-                            <p className="font-mono text-xs break-all">{displayKey}</p>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="size-8"
-                              onClick={() => setPreviewKey(item)}
-                              aria-label={t('aria.show_key')}
-                            >
-                              <Eye className="size-4" />
-                            </Button>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="size-8"
-                              onClick={() => handleCopyKey(item.Key)}
-                              aria-label={t('aria.copy_key')}
-                            >
-                              <Copy className="size-4" />
-                            </Button>
-                          </div>
+                        <div className="flex min-w-0 items-center justify-between gap-1.5">
+                          <MaskedKey
+                            value={item.Key}
+                            layout="mobile"
+                            className="min-w-0 flex-1 text-xs"
+                          />
+                          {renderKeyControls(item)}
                         </div>
                       </div>
                       <div className="grid grid-cols-2 gap-3 text-xs">
@@ -676,10 +841,15 @@ export default function AuthKeysPage() {
                           label={t('mobile.scope')}
                           value={item.AllowAll ? <Badge>{t('table.all_models')}</Badge> : <Badge variant="outline">{t('table.specified_models')}</Badge>}
                         />
-                        <MobileInfoItem
-                          label={t('mobile.io_log')}
-                          value={<Badge variant={item.IOLog ? "default" : "outline"}>{item.IOLog ? t('table.io_log_on') : t('table.io_log_off')}</Badge>}
-                        />
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-(--space-micro)">
+                            <p className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('mobile.io_log')}</p>
+                            <IoLogHelp />
+                          </div>
+                          <div className="text-sm font-medium break-words">
+                            <Badge variant={item.IOLog ? "default" : "outline"}>{item.IOLog ? t('table.io_log_on') : t('table.io_log_off')}</Badge>
+                          </div>
+                        </div>
                         <MobileInfoItem
                           label={t('mobile.expires_at')}
                           value={<ExpiryValue item={item} />}
@@ -689,14 +859,14 @@ export default function AuthKeysPage() {
                           value={
                             <Link
                               to={`/logs?authKey=${item.ID}`}
-                              aria-label={t('aria.view_logs', { count: item.UsageCount })}
-                              className="text-primary underline-offset-4 hover:underline"
+                              aria-label={t('aria.view_logs', { uses: formatNumber(item.UsageCount) })}
+                              className="text-primary tabular-nums underline-offset-4 hover:underline"
                             >
-                              {item.UsageCount}
+                              {formatNumber(item.UsageCount)}
                             </Link>
                           }
                         />
-                        <MobileInfoItem label={t('mobile.last_used')} value={item.LastUsedAt ? new Date(item.LastUsedAt).toLocaleString() : t('table.not_used')} />
+                        <MobileInfoItem label={t('mobile.last_used')} value={<LastUsedValue value={item.LastUsedAt} />} />
                       </div>
                       {!item.AllowAll && models.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
@@ -708,9 +878,9 @@ export default function AuthKeysPage() {
                           {overflow > 0 && <Badge variant="outline">+{overflow}</Badge>}
                         </div>
                       )}
-                      <div className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-2">
+                      <div className="inset-surface flex items-center justify-between rounded-md border bg-muted/30 px-3 py-1.5">
                         <p className="text-xs text-muted-foreground">{t('mobile.enable_status')}</p>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5">
                                 <span className="text-sm font-medium">{item.Status ? t('filters.status_active') : t('filters.status_inactive')}</span>
                         <Switch
                           checked={item.Status}
@@ -720,7 +890,7 @@ export default function AuthKeysPage() {
                         />
                       </div>
                     </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">{renderPrivacy(item)}{renderActions(item)}</div>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">{renderPrivacy(item)}{renderActions(item)}</div>
                     </div>
                   );
                 })}
@@ -730,12 +900,12 @@ export default function AuthKeysPage() {
         </Panel>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 flex-shrink-0 border-t pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 flex-shrink-0 border-t pt-1.5">
           <div className="text-sm text-muted-foreground whitespace-nowrap">
-              {t('common:pagination.summary', { total, page, pages: Math.max(pages, 1) })}
+              {t('common:pagination.summary', { total: formatNumber(total), page, pages: Math.max(pages, 1) })}
           </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Select value={String(pageSize)} onValueChange={(value) => handlePageSizeChange(Number(value))}>
               <SelectTrigger className="h-8 text-xs" aria-label={t('common:pagination.per_page')}>
                 <SelectValue placeholder={t('common:pagination.per_page')} />
@@ -749,7 +919,7 @@ export default function AuthKeysPage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="flex gap-2">
+          <div className="flex gap-1.5">
             <Button
               variant="outline"
               size="icon"
@@ -774,11 +944,11 @@ export default function AuthKeysPage() {
 
       <Dialog open={previewKey !== null} onOpenChange={(open) => !open && setPreviewKey(null)}>
         {/* 只有标题没有说明文字，显式声明"没有描述"，否则 Radix 会在控制台告警 */}
-        <DialogContent className="max-w-xl" aria-describedby={undefined}>
+        <DialogContent {...previewFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-xl" aria-describedby={undefined}>
           <DialogHeader>
-            <DialogTitle>{previewKey?.Name}</DialogTitle>
+            <DialogTitle className="[overflow-wrap:anywhere]">{previewKey?.Name}</DialogTitle>
           </DialogHeader>
-          <div className="rounded-md border bg-muted/20 px-3 py-3">
+          <div className="inset-surface rounded-md border bg-muted/20 p-3">
             <p className="font-mono text-sm break-all">{previewKey?.Key}</p>
           </div>
         </DialogContent>
@@ -808,12 +978,12 @@ export default function AuthKeysPage() {
       <Dialog open={dialogOpen} onOpenChange={handleDialogOpenChange}>
         {/* 这个对话框只有标题没有说明文字，显式声明"没有描述"。
             不写的话 Radix 会在控制台告警，而告警多了就没人看了。 */}
-        <DialogContent className="max-w-2xl" aria-describedby={undefined}>
+        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
           <DialogHeader>
             <DialogTitle>{editingKey ? t('form.edit_title') : t('form.create_title')}</DialogTitle>
           </DialogHeader>
           <Form {...form}>
-            <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4">
+            <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="min-w-0 space-y-3">
               <FormField
                 control={form.control}
                 name="name"
@@ -832,9 +1002,10 @@ export default function AuthKeysPage() {
                 control={form.control}
                 name="io_log"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
+                  <FormItem className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
+                    <div className="flex items-center gap-1.5">
                       <FormLabel>{t('form.io_log_label')}</FormLabel>
+                      <IoLogHelp />
                     </div>
                     <FormControl>
                       <Switch checked={field.value} onCheckedChange={field.onChange} />
@@ -855,7 +1026,7 @@ export default function AuthKeysPage() {
                         name="allow_all"
                         render={({ field: allowAllField }) => (
                           <FormControl>
-                            <div className="flex items-center gap-2 text-sm">
+                            <div className="flex items-center gap-1.5 text-sm">
                               <span className="text-muted-foreground">{t('form.allow_all_label')}</span>
                               <Checkbox
                                 aria-label={t('form.allow_all_label')}
@@ -882,13 +1053,13 @@ export default function AuthKeysPage() {
                           disabled={allowAll}
                         />
                         <div className={cn(
-                          "border rounded-md p-3 h-48 overflow-y-auto space-y-2",
+                          "inset-surface border rounded-md p-3 h-48 overflow-y-auto space-y-1.5",
                           allowAll ? "opacity-50 pointer-events-none" : ""
                         )}>
                           {modelsError ? (
                             // 取模型失败时说"无匹配模型"是把失败说成了没有，
                             // 而且这里正等着勾选，更不能让人以为自己没找到
-                            <div className="flex flex-col items-start gap-2">
+                            <div className="flex flex-col items-start gap-1.5">
                               <p className="text-sm text-status-critical-ink">{t('form.models_load_failed')}</p>
                               <p className="reading break-all text-xs text-muted-foreground">{modelsError}</p>
                               <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => void fetchModels()}>
@@ -902,7 +1073,7 @@ export default function AuthKeysPage() {
                             filteredModels.map((model) => {
                               const checked = field.value.includes(model.Name);
                               return (
-                                <label key={model.ID} className="flex items-center gap-2 text-sm cursor-pointer">
+                                <label key={model.ID} className="flex items-center gap-1.5 text-sm cursor-pointer">
                                   <Checkbox
                                     checked={checked}
                                     onCheckedChange={(checkedState) => {
@@ -939,17 +1110,17 @@ export default function AuthKeysPage() {
                   const selected = field.value ? new Date(field.value) : undefined;
                   const isValidDate = selected && !Number.isNaN(selected.getTime()) ? selected : undefined;
                   return (
-                    <FormItem className="grid gap-2">
+                    <FormItem className="grid gap-1.5">
                       <FormLabel>{t('form.expires_label')}</FormLabel>
                       <FormControl>
                         <div className="flex flex-col gap-3">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5">
                             <Popover open={open} onOpenChange={setOpen} modal={true}>
                               <PopoverTrigger asChild>
                                 <Button
                                   variant="outline"
                                   id="date"
-                                  className="w-48 justify-between font-normal"
+                                  className="min-w-0 max-w-48 flex-1 justify-between font-normal"
                                 >
                                   {isValidDate ? isValidDate.toLocaleDateString() : t('form.select_date')}
                                   <ChevronDownIcon />
