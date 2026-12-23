@@ -5,6 +5,9 @@ llmio.db
 /llmio.key
 /llmio-auth
 /llmio-auth.exe
+.credential.key
+.credential.key-*.tmp
+/helpers/
 llmio
 llmio.exe
 # go test -c 产出的测试二进制，误提交过一次 36 MB

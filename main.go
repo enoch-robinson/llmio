@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -91,7 +92,11 @@ func main() {
 	go service.RunDiscoveryRefresh(context.Background())
 
 	token := env.GetWithDefault("TOKEN", "")
-	account, err := chatgpt.Open(models.DB, token != "")
+	keyDir := filepath.Dir(models.DBPath)
+	if demoSeedEnabled() {
+		keyDir = ""
+	}
+	account, err := chatgpt.OpenManaged(models.DB, chatGPTAdmin(token), keyDir)
 	if err != nil {
 		slog.Error("ChatGPT OAuth disabled", "error", err)
 	}
@@ -111,6 +116,10 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("http server stopped", "error", err)
 	}
+}
+
+func chatGPTAdmin(token string) bool {
+	return strings.TrimSpace(token) != "" && token != "<YOUR_TOKEN>"
 }
 
 func newRouter(token string) *gin.Engine {
@@ -176,7 +185,7 @@ func newRouter(token string) *gin.Engine {
 	}
 
 	api := router.Group("/api", middleware.Auth(token))
-	handler.RegisterChatGPT(router, api, token != "")
+	handler.RegisterChatGPT(router, api, chatGPTAdmin(token))
 	handler.RegisterPrivacy(api, token != "")
 	{
 		// Analytics aggregation. 单端点覆盖时间序列、多维下钻、延迟分布与错误分析，

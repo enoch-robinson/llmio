@@ -34,6 +34,9 @@ db/
 *.privacy.key
 /llmio-auth
 /llmio-auth.exe
+**/.credential.key
+**/.credential.key-*.tmp
+/helpers/
 
 # Temporary files
 tmp/

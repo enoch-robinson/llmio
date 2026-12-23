@@ -80,7 +80,7 @@
       "refresh_failed": "Refresh failed",
       "sync_failed": "Sync failed"
     },
-    "disabled_hint": "ChatGPT OAuth is not enabled. Set TOKEN and LLMIO_CREDENTIAL_ENCRYPTION_KEY on the server and restart.",
+    "disabled_hint": "ChatGPT OAuth is not enabled. Check the server configuration and restart.",
     "disconnected_hint": "Connect your ChatGPT account to use your ChatGPT subscription allowance. A dedicated ChatGPT OAuth provider will be created automatically.",
     "reauthorize_hint": "The authorization has expired or needs review. Reconnect your ChatGPT account.",
     "limited_hint": "This account is currently limited by ChatGPT. Try again later.",
@@ -140,7 +140,7 @@
     "provider": {
       "edit_disabled": "ChatGPT OAuth provider is managed by the authorization and cannot be edited here.",
       "delete_disabled": "Disconnect ChatGPT OAuth before deleting this provider.",
-      "delete_disabled_restore_key": "ChatGPT OAuth is not enabled, so the linked authorization cannot be disconnected. Restore the LLMIO_CREDENTIAL_ENCRYPTION_KEY encryption configuration and restart, then disconnect before deleting this provider."
+      "delete_disabled_restore_key": "ChatGPT OAuth is not enabled, so the linked authorization cannot be disconnected. First restore the encryption key (LLMIO_CREDENTIAL_ENCRYPTION_KEY for custom mode, or .credential.key next to the database for automatic mode) and restart, then disconnect before deleting this provider."
     },
     "toast": {
       "connected": "ChatGPT account connected",
@@ -153,7 +153,71 @@
       "disconnect_success": "ChatGPT OAuth disconnected",
       "disconnect_failed": "Failed to disconnect: {{message}}",
       "copy_success": "Copied",
-      "copy_failed": "Copy failed"
+      "copy_failed": "Copy failed",
+      "local_failed": "Failed to start local authorization: {{message}}",
+      "local_invalid_url": "The server returned an invalid authorization URL; refusing to open it."
+    },
+    "encryption": {
+      "label": "Credential encryption",
+      "auto": "Automatic",
+      "custom": "Custom",
+      "auto_hint": "The server generates and stores the encryption key at .credential.key next to the database; no manual key is required. Back up both the database and this file. If the key is lost, restore that file first; you cannot simply reauthorize.",
+      "custom_hint": "A custom encryption key is in use. Back up LLMIO_CREDENTIAL_ENCRYPTION_KEY; if the key is lost, restore the original key first—you cannot simply reauthorize."
+    },
+    "disabled_reasons": {
+      "admin_required": "An administrator token is required to configure ChatGPT OAuth. If TOKEN is not configured on the server, set TOKEN and restart.",
+      "configuration": "ChatGPT OAuth could not start. Check the server logs. If the key is missing, restore .credential.key next to the database or restore the original custom key, then restart. Do not replace it with a new key.",
+      "disabled": "ChatGPT OAuth is currently disabled. Check the server configuration and restart."
+    },
+    "local": {
+      "title": "Waiting for local authorization",
+      "desc": "Open the verified official authorization URL in a new browser tab and sign in; status refreshes automatically.",
+      "open_link": "Open official authorization in a new tab",
+      "waiting": "Waiting for authorization to finish; status refreshes automatically...",
+      "connect": "Authorize on this device",
+      "connecting": "Preparing local authorization...",
+      "reauthorize_local": "Reauthorize on this device",
+      "domain": "Official authorization domain: {{domain}}"
+    },
+    "use_helper": "Use the command-line helper",
+    "helper": {
+      "title": "Command-line helper",
+      "os_label": "OS",
+      "arch_label": "Architecture",
+      "os_windows": "Windows",
+      "os_darwin": "macOS",
+      "os_linux": "Linux",
+      "arch_amd64": "amd64",
+      "arch_arm64": "arm64",
+      "download": "Download helper",
+      "downloading": "Downloading...",
+      "missing": "The server does not provide {{name}}. Build llmio-auth from source and run the command below (on macOS/Linux run chmod +x first; on Windows PowerShell use the .\\ prefix).",
+      "download_failed": "Failed to download helper: {{message}}"
+    },
+    "quick_setup": {
+      "open": "Quick setup",
+      "title": "Quick setup for an OpenCode device",
+      "description": "Choose an upstream model and create a dedicated device key. The new key is shown only in this dialog and cleared when closed.",
+      "upstream_label": "Upstream model",
+      "upstream_placeholder": "Select an upstream model",
+      "upstream_hint": "From the currently synced ChatGPT model catalog.",
+      "model_label": "Logical model name",
+      "model_hint": "Defaults to personal-code; other new devices can reuse the same logical model.",
+      "device_label": "Device identifier",
+      "device_hint": "Defaults to opencode; each new device gets its own key.",
+      "required": "Enter an upstream model, logical model name, and device identifier.",
+      "key_label": "Device key ({{model}} / {{device}})",
+      "copy_key": "Copy key",
+      "key_clear_hint": "The device key is shown only in this dialog's memory, never written to browser storage or the OpenCode config preview, and cleared when the dialog closes.",
+      "create_and_copy": "Create and copy device key",
+      "creating": "Creating...",
+      "create_success": "Device key created and copied",
+      "create_failed": "Failed to create device key: {{message}}",
+      "generate_config": "Generate OpenCode config",
+      "loading_models": "Loading model visibility...",
+      "load_models_failed": "Failed to load OpenCode models: {{message}}",
+      "key_name": "{{model}} · {{device}}",
+      "close": "Close"
     }
   }
 }

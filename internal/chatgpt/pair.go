@@ -13,14 +13,25 @@ import (
 )
 
 type pair struct {
-	until   time.Time
-	code    string
-	attempt *siwc.Attempt
+	until     time.Time
+	code      string
+	attempt   *siwc.Attempt
+	stopLocal func()
+}
+
+// The callback listener belongs only to this attempt. Closing the listener
+// stops new connections without interrupting an already accepted callback.
+func (m *Manager) clearPairLocked() {
+	if m.pending != nil && m.pending.stopLocal != nil {
+		m.pending.stopLocal()
+	}
+	m.pending = nil
 }
 
 func (m *Manager) Pair() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.clearPairLocked()
 	m.pending = &pair{until: time.Now().Add(5 * time.Minute), code: rand.Text()}
 	return m.pending.code
 }
@@ -28,7 +39,7 @@ func (m *Manager) Pair() string {
 func (m *Manager) Cancel() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pending = nil
+	m.clearPairLocked()
 }
 
 func (m *Manager) matches(code string) bool {
@@ -41,6 +52,22 @@ func (m *Manager) Start(code string, port uint16) (string, string, error) {
 	if !m.matches(code) || port < 1024 || m.pending.attempt != nil {
 		return "", "", ErrUnavailable
 	}
+	return m.startLocked(port)
+}
+
+func (m *Manager) StartLocal(port uint16, stop func()) (string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clearPairLocked()
+	m.pending = &pair{until: time.Now().Add(5 * time.Minute), stopLocal: stop}
+	u, secret, err := m.startLocked(port)
+	if err != nil {
+		m.clearPairLocked()
+	}
+	return u, secret, err
+}
+
+func (m *Manager) startLocked(port uint16) (string, string, error) {
 	var previous *siwc.Credentials
 	if m.data.View.Connected {
 		// Never expose a retained ID token in a browser URL or helper output.
@@ -75,7 +102,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	if err != nil {
 		m.mu.Lock()
 		if m.pending == p {
-			m.pending = nil
+			m.clearPairLocked()
 		}
 		m.mu.Unlock()
 		return ErrUnavailable
@@ -89,7 +116,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	if err = m.beginMutation(ctx); err != nil {
 		m.mu.Lock()
 		if m.pending == p {
-			m.pending = nil
+			m.clearPairLocked()
 		}
 		m.mu.Unlock()
 		return err
@@ -100,7 +127,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	if m.pending != p {
 		return ErrUnavailable
 	}
-	m.pending = nil
+	m.clearPairLocked()
 	if time.Now().After(p.until) {
 		return ErrUnavailable
 	}

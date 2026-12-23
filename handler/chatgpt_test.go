@@ -38,21 +38,27 @@ func (f planMock) RoundTrip(req *http.Request) (*http.Response, error) { return 
 func TestChatGPTGateway(t *testing.T) {
 	// The real middleware starts a process-wide key usage flusher that outlives
 	// temporary handler databases. Isolate it and the mock default transport.
-	if os.Getenv("LLMIO_TEST_CHATGPT_CHILD") != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChatGPTGateway$")
-		cmd.Env = append(os.Environ(), "LLMIO_TEST_CHATGPT_CHILD=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("gateway subprocess: %v\n%s", err, output)
+	if os.Getenv("LLMIO_TEST_CHATGPT_CHILD") == "" {
+		for _, mode := range []string{"1", "local"} {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChatGPTGateway$")
+			cmd.Env = append(os.Environ(), "LLMIO_TEST_CHATGPT_CHILD="+mode)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("gateway subprocess %s: %v\n%s", mode, err, output)
+			}
 		}
 		return
 	}
+	local := os.Getenv("LLMIO_TEST_CHATGPT_CHILD") == "local"
 	setupModelDB(t, "https://example.invalid", 30, 1, "personal")
 	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
-	m, err := chatgpt.Open(models.DB, true)
+	if local {
+		t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", "")
+	}
+	m, err := chatgpt.OpenManaged(models.DB, true, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,12 +67,17 @@ func TestChatGPTGateway(t *testing.T) {
 	chatgpt.Default = m
 	router := gin.New()
 	RegisterChatGPT(router, router.Group("/api", middleware.Auth("administrator")), true)
+	router.GET("/api/models/opencode/:id", middleware.Auth("administrator"), GetOpenCodeModels)
 	router.POST("/v1/responses", middleware.AuthOpenAI("administrator"), ResponsesHandler)
 	router.GET("/v1/models", middleware.AuthOpenAI("administrator"), OpenAIModelsHandler)
 	router.POST("/v1/chat/completions", middleware.AuthOpenAI("administrator"), ChatCompletionsHandler)
 	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
 		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		if local {
+			r.Host = "127.0.0.1:7070"
+			r.RemoteAddr = "127.0.0.1:45678"
+		}
 		r.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			r.Header.Set("Authorization", "Bearer "+key)
@@ -79,8 +90,10 @@ func TestChatGPTGateway(t *testing.T) {
 		return w
 	}
 	for _, key := range []string{"", "device"} {
-		if w := request("POST", "/api/chatgpt/pair", key, nil); w.Code != 401 {
-			t.Fatalf("unauthorized pairing: %d", w.Code)
+		for _, path := range []string{"pair", "local", "setup"} {
+			if w := request("POST", "/api/chatgpt/"+path, key, nil); w.Code != 401 {
+				t.Fatalf("unauthorized %s: %d", path, w.Code)
+			}
 		}
 	}
 	post := func(path, key string, body any) map[string]string {
@@ -91,8 +104,20 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 		return out.Data
 	}
-	code := post("/api/chatgpt/pair", "administrator", nil)["code"]
-	start := post("/oauth/chatgpt/start", "", gin.H{"code": code, "port": 1455})
+	var start map[string]string
+	if local {
+		start = post("/api/chatgpt/local", "administrator", nil)
+		status := request("GET", "/api/chatgpt", "administrator", nil).Body.String()
+		if !strings.Contains(status, `"key_mode":"auto"`) || !strings.Contains(status, `"local_pending":true`) || start["secret"] != "" {
+			t.Fatal("unsafe or unavailable local login")
+		}
+	} else {
+		if request("POST", "/api/chatgpt/local", "administrator", nil).Code != 403 {
+			t.Fatal("remote loopback start")
+		}
+		code := post("/api/chatgpt/pair", "administrator", nil)["code"]
+		start = post("/oauth/chatgpt/start", "", gin.H{"code": code, "port": 1455})
+	}
 	u, err := url.Parse(start["url"])
 	if err != nil {
 		t.Fatal(err)
@@ -159,6 +184,60 @@ func TestChatGPTGateway(t *testing.T) {
 		return &http.Response{Request: req, StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	query := url.Values{"client_id": {issued}, "code": {"test-code"}, "state": {u.Query().Get("state")}}
+	if local {
+		failSync = false
+		callback := u.Query().Get("redirect_uri")
+		if !strings.HasPrefix(callback, "http://127.0.0.1:") || !strings.HasSuffix(callback, "/auth/callback") {
+			t.Fatal("non-loopback callback")
+		}
+		client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+		for _, tc := range []struct {
+			query string
+			code  int
+		}{{"state=incorrect", 404}, {query.Encode(), 200}} {
+			res, err := client.Get(callback + "?" + tc.query)
+			if err != nil {
+				t.Fatal("callback failed")
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			if res.StatusCode != tc.code || res.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("local callback HTTP %d", res.StatusCode)
+			}
+		}
+		s := m.Status()
+		if s.Pairing || !s.Connected || len(s.Models) != 1 {
+			t.Fatal("local login or auto-sync failed")
+		}
+		payload := gin.H{"upstream": "upstream", "model": "personal-code", "device": "opencode", "authorized_at": s.AuthorizedAt.Add(-time.Second)}
+		if w := request("POST", "/api/chatgpt/setup", "administrator", payload); !strings.Contains(w.Body.String(), `"code":400`) {
+			t.Fatal("stale grant accepted")
+		}
+		payload["authorized_at"] = s.AuthorizedAt
+		w := request("POST", "/api/chatgpt/setup", "administrator", payload)
+		var out struct {
+			Data struct {
+				Key string
+				ID  uint `json:"key_id"`
+			}
+		}
+		if json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Data.Key == "" || out.Data.ID == 0 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("device setup failed")
+		}
+		catalog := request("GET", "/api/models/opencode/"+strconv.Itoa(int(out.Data.ID)), "administrator", nil).Body.String()
+		if strings.Count(catalog, `"personal-code"`) != 2 || strings.Contains(catalog, out.Data.Key) {
+			t.Fatal("bad device catalog")
+		}
+		if w := request("POST", "/v1/responses", out.Data.Key, gin.H{"model": "personal-code", "input": "hello"}); w.Code != 200 || calls != 1 {
+			t.Fatalf("new device request HTTP %d", w.Code)
+		}
+		if w := request("POST", "/v1/responses", out.Data.Key, gin.H{"model": "personal", "input": "hello"}); w.Code == 200 || calls != 1 {
+			t.Fatal("new key has unrelated permissions")
+		}
+		waitFor(t, "new device success log", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 1 })
+		flushAsyncLogs(t)
+		return
+	}
 	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
 	post("/oauth/chatgpt/finish", "", finish)
 	if s := m.Status(); !s.Connected || s.Syncing || s.Status != "sync_failed" || len(s.Models) != 0 {

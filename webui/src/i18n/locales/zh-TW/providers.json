@@ -80,7 +80,7 @@
       "refresh_failed": "重新整理失敗",
       "sync_failed": "同步失敗"
     },
-    "disabled_hint": "未啟用 ChatGPT OAuth。請在服務端設定 TOKEN 和 LLMIO_CREDENTIAL_ENCRYPTION_KEY 後重新啟動。",
+    "disabled_hint": "未啟用 ChatGPT OAuth。請檢查伺服器設定後重新啟動。",
     "disconnected_hint": "連線後將使用本人 ChatGPT 訂閱額度，並自動建立名為 ChatGPT OAuth 的獨立供應商。",
     "reauthorize_hint": "目前授權已失效或需要重新確認，請重新連線 ChatGPT 帳號。",
     "limited_hint": "目前 ChatGPT 帳號額度受限，請稍後重試；請前往官方設定查看實際用量。",
@@ -140,7 +140,7 @@
     "provider": {
       "edit_disabled": "ChatGPT OAuth 供應商由授權自動管理，不能在此編輯。",
       "delete_disabled": "請先解除 ChatGPT OAuth 授權後再刪除該供應商。",
-      "delete_disabled_restore_key": "ChatGPT OAuth 未啟用，目前無法解除關聯授權；請先恢復 LLMIO_CREDENTIAL_ENCRYPTION_KEY 加密設定並重新啟動，解除授權後再刪除該供應商。"
+      "delete_disabled_restore_key": "ChatGPT OAuth 未啟用，目前無法解除關聯授權；請先還原加密金鑰（自訂模式為 LLMIO_CREDENTIAL_ENCRYPTION_KEY，自動模式為資料庫同目錄的 .credential.key）並重新啟動，解除授權後再刪除該供應商。"
     },
     "toast": {
       "connected": "ChatGPT 帳號已連線",
@@ -153,7 +153,71 @@
       "disconnect_success": "已解除 ChatGPT OAuth 授權",
       "disconnect_failed": "解除授權失敗：{{message}}",
       "copy_success": "已複製",
-      "copy_failed": "複製失敗"
+      "copy_failed": "複製失敗",
+      "local_failed": "發起本機授權失敗：{{message}}",
+      "local_invalid_url": "伺服器回傳的授權網址無效，已拒絕開啟。"
+    },
+    "encryption": {
+      "label": "憑證加密",
+      "auto": "自動加密",
+      "custom": "自訂加密",
+      "auto_hint": "由伺服器自動產生並儲存在資料庫同目錄的 .credential.key，無需手動設定。請同時備份資料庫與該檔案；金鑰遺失後必須先還原該檔案，不能直接重新授權。",
+      "custom_hint": "正在使用自訂加密金鑰，請妥善備份 LLMIO_CREDENTIAL_ENCRYPTION_KEY；金鑰遺失後必須先還原原始金鑰，不能直接重新授權。"
+    },
+    "disabled_reasons": {
+      "admin_required": "需要管理員 Token 才能設定 ChatGPT OAuth；若伺服器未設定 TOKEN，請在伺服器設定 TOKEN 後重新啟動。",
+      "configuration": "ChatGPT OAuth 初始化失敗，請查看伺服器日誌。若金鑰遺失，請還原資料庫同目錄的 .credential.key 或原自訂金鑰後重新啟動，不要用新金鑰覆蓋。",
+      "disabled": "ChatGPT OAuth 目前未啟用。請檢查伺服器設定後重新啟動。"
+    },
+    "local": {
+      "title": "等待完成本機授權",
+      "desc": "在瀏覽器新分頁開啟以下官方授權網址完成登入，狀態會自動重新整理。",
+      "open_link": "在新分頁開啟官方授權",
+      "waiting": "等待授權完成，狀態會自動重新整理…",
+      "connect": "本機直接授權",
+      "connecting": "正在準備本機授權...",
+      "reauthorize_local": "重新直接授權",
+      "domain": "官方授權網域：{{domain}}"
+    },
+    "use_helper": "使用命令列助手授權",
+    "helper": {
+      "title": "命令列助手",
+      "os_label": "系統",
+      "arch_label": "架構",
+      "os_windows": "Windows",
+      "os_darwin": "macOS",
+      "os_linux": "Linux",
+      "arch_amd64": "amd64",
+      "arch_arm64": "arm64",
+      "download": "下載助手",
+      "downloading": "下載中...",
+      "missing": "伺服器未提供 {{name}}，請從原始碼建置 llmio-auth 後使用下方指令（macOS/Linux 需先 chmod +x，Windows 在 PowerShell 使用 .\\ 前綴）。",
+      "download_failed": "下載助手失敗：{{message}}"
+    },
+    "quick_setup": {
+      "open": "快速設定",
+      "title": "快速設定 OpenCode 裝置",
+      "description": "選擇上游模型並建立獨立裝置金鑰；新金鑰僅在本對話框內顯示，關閉後清除。",
+      "upstream_label": "上游模型",
+      "upstream_placeholder": "選擇上游模型",
+      "upstream_hint": "來自目前同步的 ChatGPT 可用模型目錄。",
+      "model_label": "邏輯模型名稱",
+      "model_hint": "預設 personal-code；同一邏輯模型可給其他新裝置使用。",
+      "device_label": "裝置識別",
+      "device_hint": "預設 opencode；每個新裝置會取得獨立金鑰。",
+      "required": "請填寫上游模型、邏輯模型名稱與裝置識別。",
+      "key_label": "裝置金鑰（{{model}} / {{device}}）",
+      "copy_key": "複製金鑰",
+      "key_clear_hint": "裝置金鑰僅在本對話框記憶體中顯示，不會寫入瀏覽器儲存，也不會出現在 OpenCode 設定預覽中；關閉對話框後清除。",
+      "create_and_copy": "一鍵建立並複製裝置金鑰",
+      "creating": "正在建立...",
+      "create_success": "裝置金鑰已建立並複製",
+      "create_failed": "建立裝置金鑰失敗：{{message}}",
+      "generate_config": "產生 OpenCode 設定",
+      "loading_models": "正在載入模型可見性...",
+      "load_models_failed": "載入 OpenCode 模型失敗：{{message}}",
+      "key_name": "{{model}} · {{device}}",
+      "close": "關閉"
     }
   }
 }

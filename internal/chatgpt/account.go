@@ -49,6 +49,7 @@ type Status struct {
 	Connected      bool      `json:"connected"`
 	Pairing        bool      `json:"pairing"`
 	PairingStarted bool      `json:"pairing_started"`
+	LocalPending   bool      `json:"local_pending"`
 	Syncing        bool      `json:"syncing"`
 	AuthorizedAt   time.Time `json:"authorized_at"`
 	ProviderID     uint      `json:"provider_id"`
@@ -56,6 +57,7 @@ type Status struct {
 	ExpiresAt      time.Time `json:"expires_at"`
 	LastRefresh    time.Time `json:"last_refresh"`
 	Status         string    `json:"status"`
+	KeyMode        string    `json:"key_mode,omitempty"`
 	Models         []Model   `json:"models"`
 	Events         []Event   `json:"events"`
 	RetryAt        time.Time `json:"retry_at"`
@@ -87,6 +89,7 @@ func (a *account) note(action string) {
 type Manager struct {
 	db           *gorm.DB
 	key          cipher.AEAD
+	keyMode      string
 	mu           sync.Mutex
 	data         account
 	version      uint64
@@ -110,7 +113,20 @@ type Manager struct {
 var Default *Manager
 
 func Open(db *gorm.DB, admin bool) (*Manager, error) {
+	return open(db, admin, "", false)
+}
+
+// OpenManaged enables automatic local key management when no explicit key is
+// configured. An empty dir keeps automatic key generation disabled.
+func OpenManaged(db *gorm.DB, admin bool, dir string) (*Manager, error) {
+	return open(db, admin, dir, true)
+}
+
+func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	const env = "LLMIO_CREDENTIAL_ENCRYPTION_KEY"
+	if !admin || strings.EqualFold(strings.TrimSpace(os.Getenv("LLMIO_CHATGPT_DISABLED")), "true") {
+		return nil, nil
+	}
 	key := os.Getenv(env)
 	if path := os.Getenv(env + "_FILE"); path != "" {
 		b, err := os.ReadFile(path)
@@ -118,13 +134,34 @@ func Open(db *gorm.DB, admin bool) (*Manager, error) {
 			return nil, errors.New("invalid ChatGPT key file configuration")
 		}
 		key = strings.TrimSpace(string(b))
+		if key == "" && auto {
+			return nil, errors.New("invalid ChatGPT key file configuration")
+		}
 	}
-	if key == "" || !admin {
+	mode := ""
+	var raw []byte
+	if key != "" {
+		var err error
+		raw, err = base64.StdEncoding.DecodeString(key)
+		if err != nil || len(raw) != 32 {
+			return nil, errors.New("ChatGPT key must be 32 base64-encoded bytes")
+		}
+		mode = keyModeCustom
+	} else if auto && dir != "" {
+		if err := validateKeyDir(dir); err != nil {
+			return nil, err
+		}
+		existing, err := hasCredentialRecord(db)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = ensureAutoKey(dir, existing)
+		if err != nil {
+			return nil, err
+		}
+		mode = keyModeAuto
+	} else {
 		return nil, nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(key)
-	if err != nil || len(raw) != 32 {
-		return nil, errors.New("ChatGPT key must be 32 base64-encoded bytes")
 	}
 	if err := db.AutoMigrate(&record{}); err != nil {
 		return nil, err
@@ -139,9 +176,10 @@ func Open(db *gorm.DB, admin bool) (*Manager, error) {
 			limits[i] = n
 		}
 	}
-	m := &Manager{db: db, mutations: make(chan struct{}, 1), refresh: siwc.Refresh, slots: make(chan struct{}, limits[0]), queue: make(chan struct{}, limits[1]),
+	m := &Manager{db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh, slots: make(chan struct{}, limits[0]), queue: make(chan struct{}, limits[1]),
 		queueTimeout: time.Duration(limits[2]) * time.Second, perDevice: limits[3], devices: make(map[uint]int)}
 	m.session, m.endSession = context.WithCancel(context.Background())
+	var err error
 	m.key, err = newCipher(raw)
 	if err != nil {
 		return nil, err
@@ -239,8 +277,10 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.data.status()
+	s.KeyMode = m.keyMode
 	s.Pairing = m.pending != nil && time.Now().Before(m.pending.until)
 	s.PairingStarted = s.Pairing && m.pending.attempt != nil
+	s.LocalPending = s.Pairing && m.pending.stopLocal != nil
 	// The helper's finish handler starts the initial sync just after saving
 	// the grant. Keep polling across that gap, including after a restart.
 	s.Syncing = m.syncing || (s.Connected && s.Status == "connected" && m.data.Synced.IsZero())
@@ -343,7 +383,7 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	}
 	defer m.endMutation()
 	m.mu.Lock()
-	m.pending = nil
+	m.clearPairLocked()
 	old := m.data
 	a := account{Host: old.Host, View: Status{Enabled: true, Status: "disconnected", Events: old.View.Events}}
 	a.note("disconnected")
@@ -377,7 +417,7 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 		s, synced := m.data.status(), m.data.Synced
 		if m.pending != nil && time.Now().After(m.pending.until) {
-			m.pending = nil
+			m.clearPairLocked()
 		}
 		m.mu.Unlock()
 		if s.Connected && s.Status != "reauthorize" && s.Status != "restricted" && !s.RetryAt.After(time.Now()) {

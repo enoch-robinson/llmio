@@ -258,8 +258,9 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
 
     await user.hover(deleteButton)
     expect(
-      (await screen.findAllByText(/恢复 LLMIO_CREDENTIAL_ENCRYPTION_KEY/)).length
+      (await screen.findAllByText(/恢复加密密钥/)).length
     ).toBeGreaterThan(0)
+    expect(screen.getAllByText(/\.credential\.key/).length).toBeGreaterThan(0)
 
     await user.click(deleteButton)
     expect(screen.queryByText("确定要删除这个提供商吗？")).not.toBeInTheDocument()

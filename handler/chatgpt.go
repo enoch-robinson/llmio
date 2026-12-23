@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"context"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/internal/chatgpt"
@@ -16,12 +19,29 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 	}
 	api.GET("/chatgpt", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
-		common.Success(c, m.Status())
+		var reason string
+		switch {
+		case !admin:
+			reason = "admin_required"
+		case m == nil && (strings.EqualFold(strings.TrimSpace(os.Getenv("LLMIO_CHATGPT_DISABLED")), "true") || os.Getenv("VERCEL") != "" || os.Getenv("LLMIO_DEMO_SEED") != ""):
+			reason = "disabled"
+		case m == nil:
+			reason = "configuration"
+		}
+		common.Success(c, struct {
+			chatgpt.Status
+			DisabledReason string   `json:"disabled_reason,omitempty"`
+			LocalLogin     bool     `json:"local_login"`
+			Helpers        []string `json:"helpers"`
+		}{m.Status(), reason, m != nil && directLoopback(c.Request), availableHelpers(m != nil)})
 	})
 	if m == nil {
 		return
 	}
 	group := api.Group("/chatgpt", func(c *gin.Context) { c.Header("Cache-Control", "no-store") })
+	group.GET("/helpers/:name", downloadHelper)
+	group.POST("/local", localLogin(m))
+	group.POST("/setup", SetupChatGPT(m))
 	group.POST("/pair", func(c *gin.Context) { common.Success(c, gin.H{"code": m.Pair()}) })
 	group.DELETE("/pair", func(c *gin.Context) { m.Cancel(); common.Success(c, nil) })
 	for path, action := range map[string]func(*gin.Context) error{
@@ -73,8 +93,14 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 			c.AbortWithStatus(403)
 			return
 		}
-		service.InvalidateModelRouteCache()
-		_ = m.Sync(c.Request.Context())
+		syncAuthorizedAccount(c.Request.Context(), m)
 		common.Success(c, nil)
 	})
+}
+
+func syncAuthorizedAccount(ctx context.Context, m *chatgpt.Manager) {
+	service.InvalidateModelRouteCache()
+	// Closing the callback tab must not interrupt first catalog retrieval.
+	// Manager.Sync applies its own timeout and observes session cancellation.
+	_ = m.Sync(context.WithoutCancel(ctx))
 }

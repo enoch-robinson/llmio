@@ -6,7 +6,7 @@
 
 LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (openclaw / claude code / codex / gemini cli / cherry studio / open webui ) 提供统一的 REST API、权重调度、可观测性与现代化管理界面，帮助你在一个服务中整合 OpenAI、Anthropic、Gemini 等不同模型能力。
 
-个人自托管实验功能：[ChatGPT OAuth 授权与 OpenCode 多设备配置](docs/chatgpt-oauth.md)（默认关闭，启用前请确认适用条件）。
+个人自托管实验功能：[ChatGPT OAuth 授权与 OpenCode 多设备配置](docs/chatgpt-oauth.md)。设置管理员 `TOKEN` 后可在「供应商」连接，默认自动管理加密密钥。使用前请确认适用条件；不需要时可设置 `LLMIO_CHATGPT_DISABLED=true`。
 
 **QQ 群：1083599685**
 

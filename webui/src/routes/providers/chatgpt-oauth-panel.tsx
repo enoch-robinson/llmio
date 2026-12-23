@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Copy, ExternalLink, RefreshCw, RefreshCcw, Unlink } from "lucide-react";
+import { Copy, Download, ExternalLink, RefreshCw, RefreshCcw, Unlink, Zap } from "lucide-react";
 import { toast } from "sonner";
 import { Panel } from "@/components/panel";
 import { StatusMark } from "@/components/status-mark";
 import { ErrorState } from "@/components/state-views";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import {
   AlertDialog,
@@ -23,23 +31,95 @@ import { copyToClipboard } from "@/lib/utils";
 import {
   CHATGPT_USAGE_URL,
   cancelChatgptPairing,
+  createChatgptLocalLogin,
   createChatgptPairing,
   disconnectChatgpt,
+  fetchChatgptHelper,
   getChatgptStatus,
   refreshChatgpt,
   syncChatgpt,
   type ChatgptStatus,
 } from "./chatgpt-api";
+import { ChatgptQuickSetupDialog } from "./chatgpt-quick-setup";
 
 const PAIR_POLL_MS = 2000;
 
-type BusyAction = "pair" | "cancel" | "refresh" | "sync" | "disconnect" | null;
+type BusyAction =
+  | "pair"
+  | "local"
+  | "cancel"
+  | "refresh"
+  | "sync"
+  | "disconnect"
+  | "helper"
+  | null;
 
 type PairingState = {
   code: string;
   authorizedAt: string;
   started: boolean;
 };
+
+type LocalLoginState = {
+  url: string;
+  authorizedAt: string;
+};
+
+type HelperOs = "windows" | "darwin" | "linux";
+type HelperArch = "amd64" | "arm64";
+
+const HELPER_OS: HelperOs[] = ["windows", "darwin", "linux"];
+const HELPER_ARCH: HelperArch[] = ["amd64", "arm64"];
+
+function detectHelperOs(): HelperOs {
+  if (typeof navigator === "undefined") return "linux";
+  const probe = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  if (probe.includes("mac") || probe.includes("darwin")) return "darwin";
+  if (probe.includes("win")) return "windows";
+  return "linux";
+}
+
+function detectHelperArch(): HelperArch {
+  if (typeof navigator === "undefined") return "amd64";
+  const probe = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  return /arm64|aarch64/.test(probe) ? "arm64" : "amd64";
+}
+
+function helperFileName(os: HelperOs, arch: HelperArch): string {
+  return `llmio-auth-${os}-${arch}${os === "windows" ? ".exe" : ""}`;
+}
+
+/** Accept only helper names from the server's fixed naming contract. */
+function controlledHelpers(helpers: string[] | undefined): string[] {
+  const result: string[] = [];
+  for (const name of helpers ?? []) {
+    const match = /^llmio-auth-(windows|darwin|linux)-(amd64|arm64)(\.exe)?$/.exec(name);
+    if (!match) continue;
+    const windows = match[1] === "windows";
+    if (windows !== Boolean(match[3])) continue;
+    result.push(name);
+  }
+  return result;
+}
+
+/** Only accept an absolute HTTPS URL on OpenAI's official authorization host. */
+function officialAuthUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (
+      url.protocol !== "https:" ||
+      url.hostname !== "auth.openai.com" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      (url.port !== "" && url.port !== "443")
+    ) {
+      return null;
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
 
 type ChatGptOAuthPanelProps = {
   onStatusChange?: (status: ChatgptStatus | null) => void;
@@ -75,18 +155,28 @@ export function ChatGptOAuthPanel({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pairing, setPairing] = useState<PairingState | null>(null);
+  const [localLogin, setLocalLogin] = useState<LocalLoginState | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [helperOs, setHelperOs] = useState<HelperOs>(detectHelperOs);
+  const [helperArch, setHelperArch] = useState<HelperArch>(detectHelperArch);
 
   const onStatusChangeRef = useRef(onStatusChange);
   const onProvidersChangedRef = useRef(onProvidersChanged);
   const requestSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
   const pairingRef = useRef<PairingState | null>(null);
+  const localLoginRef = useRef<LocalLoginState | null>(null);
 
   const setPairingState = useCallback((next: PairingState | null) => {
     pairingRef.current = next;
     setPairing(next);
+  }, []);
+
+  const setLocalLoginState = useCallback((next: LocalLoginState | null) => {
+    localLoginRef.current = next;
+    setLocalLogin(next);
   }, []);
 
   useEffect(() => {
@@ -133,11 +223,11 @@ export function ChatGptOAuthPanel({
       if (!applyStatus(next, seq)) return;
 
       const current = pairingRef.current;
-      if (!current) return;
-      if (next.pairing_started && !current.started) {
+      const currentLocal = localLoginRef.current;
+      if (current && next.pairing_started && !current.started) {
         setPairingState({ ...current, started: true });
       }
-      if (!next.pairing) {
+      if (current && !next.pairing && !next.local_pending) {
         const baselineAuthorizedAt = authorizedAtValue(current.authorizedAt);
         const nextAuthorizedAt = authorizedAtValue(next.authorized_at ?? "");
         const authorizedChanged =
@@ -150,10 +240,23 @@ export function ChatGptOAuthPanel({
           toast.error(t("chatgpt.pairing.not_completed"));
         }
       }
+      if (currentLocal && !next.pairing && !next.local_pending) {
+        const baselineAuthorizedAt = authorizedAtValue(currentLocal.authorizedAt);
+        const nextAuthorizedAt = authorizedAtValue(next.authorized_at ?? "");
+        const authorizedChanged =
+          nextAuthorizedAt !== "" && nextAuthorizedAt !== baselineAuthorizedAt;
+        setLocalLoginState(null);
+        if (authorizedChanged) {
+          toast.success(t("chatgpt.toast.connected"));
+          await onProvidersChangedRef.current?.();
+        } else {
+          toast.error(t("chatgpt.pairing.not_completed"));
+        }
+      }
     } catch {
       // A transient poll failure should not drop the pairing prompt.
     }
-  }, [applyStatus, setPairingState, t]);
+  }, [applyStatus, setLocalLoginState, setPairingState, t]);
 
   // Poll while pairing, and keep polling until an in-progress model sync
   // finishes (including the first sync after authorization) so status does
@@ -161,7 +264,9 @@ export function ChatGptOAuthPanel({
   // `connected: true`, so success requires `pairing` to end AND a new
   // non-zero `authorized_at`; a cancel or expiry ends pairing without that
   // timestamp change and must not be reported as success.
-  const shouldPoll = Boolean(pairing || status?.pairing || status?.syncing);
+  const shouldPoll = Boolean(
+    pairing || localLogin || status?.pairing || status?.local_pending || status?.syncing
+  );
   useEffect(() => {
     if (!shouldPoll) return;
     let cancelled = false;
@@ -191,16 +296,59 @@ export function ChatGptOAuthPanel({
     }
   };
 
+  const startLocalLogin = async () => {
+    setBusyAction("local");
+    try {
+      const result = await createChatgptLocalLogin();
+      const url = officialAuthUrl(result.url);
+      if (!url) {
+        toast.error(t("chatgpt.toast.local_invalid_url"));
+        return;
+      }
+      setLocalLoginState({
+        url,
+        authorizedAt: status?.authorized_at ?? "",
+      });
+    } catch (err) {
+      toast.error(t("chatgpt.toast.local_failed", { message: errorMessage(err) }));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const cancelPairing = async () => {
     setBusyAction("cancel");
     try {
       await cancelChatgptPairing();
       setPairingState(null);
+      setLocalLoginState(null);
     } catch (err) {
       toast.error(t("chatgpt.toast.cancel_failed", { message: errorMessage(err) }));
     } finally {
       const next = await loadStatus(true);
-      if (next && !next.pairing) setPairingState(null);
+      if (next && !next.pairing && !next.local_pending) {
+        setPairingState(null);
+        setLocalLoginState(null);
+      }
+      setBusyAction(null);
+    }
+  };
+
+  const downloadHelper = async (name: string) => {
+    setBusyAction("helper");
+    try {
+      const blob = await fetchChatgptHelper(name);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = name;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(t("chatgpt.helper.download_failed", { message: errorMessage(err) }));
+    } finally {
       setBusyAction(null);
     }
   };
@@ -255,7 +403,10 @@ export function ChatGptOAuthPanel({
     }
     try {
       const next = await loadStatus(true);
-      if (next && !next.pairing) setPairingState(null);
+      if (next && !next.pairing && !next.local_pending) {
+        setPairingState(null);
+        setLocalLoginState(null);
+      }
       await onProvidersChangedRef.current?.();
       if (failed) {
         toast.error(t("chatgpt.toast.disconnect_failed", { message: errorMessage(failed) }));
@@ -369,12 +520,103 @@ export function ChatGptOAuthPanel({
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const command = `llmio-auth -server ${origin}`;
   const models = status.models ?? [];
   const events = status.events ?? [];
   const actionDisabled = busyAction !== null;
+  const localLoginEnabled = Boolean(status.local_login);
+  const hasValidCatalog =
+    hasAccount &&
+    status.connected &&
+    statusValue !== "restricted" &&
+    statusValue !== "reauthorize" &&
+    statusValue !== "disconnected" &&
+    models.length > 0;
+  const encryptionMode = status.key_mode === "auto" || status.key_mode === "custom"
+    ? status.key_mode
+    : null;
+  const disabledReason = status.disabled_reason === "admin_required" ||
+    status.disabled_reason === "configuration" ||
+    status.disabled_reason === "disabled"
+    ? status.disabled_reason
+    : "disabled";
+
+  const helperList = controlledHelpers(status.helpers);
+  const helperName = helperFileName(helperOs, helperArch);
+  const helperAvailable = helperList.includes(helperName);
+  const helperPath = `${helperOs === "windows" ? ".\\" : "./"}${helperName}`;
+  const command = helperAvailable
+    ? helperOs === "windows"
+      ? `${helperPath} -server ${origin}`
+      : `chmod +x ${helperPath} && ${helperPath} -server ${origin}`
+    : `llmio-auth -server ${origin}`;
+
+  const helperTools = (
+    <div className="space-y-2 rounded-md border bg-background/60 p-2.5">
+      <p className="text-xs font-medium">{t("chatgpt.helper.title")}</p>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="space-y-1">
+          <Label htmlFor="chatgpt-helper-os" className="text-xs text-muted-foreground">
+            {t("chatgpt.helper.os_label")}
+          </Label>
+          <Select value={helperOs} onValueChange={(value) => setHelperOs(value as HelperOs)}>
+            <SelectTrigger id="chatgpt-helper-os" size="sm" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {HELPER_OS.map((value) => (
+                <SelectItem key={value} value={value}>
+                  {t(`chatgpt.helper.os_${value}`)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="chatgpt-helper-arch" className="text-xs text-muted-foreground">
+            {t("chatgpt.helper.arch_label")}
+          </Label>
+          <Select value={helperArch} onValueChange={(value) => setHelperArch(value as HelperArch)}>
+            <SelectTrigger id="chatgpt-helper-arch" size="sm" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {HELPER_ARCH.map((value) => (
+                <SelectItem key={value} value={value}>
+                  {t(`chatgpt.helper.arch_${value}`)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        {helperAvailable ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={actionDisabled}
+            onClick={() => void downloadHelper(helperName)}
+          >
+            {busyAction === "helper" ? (
+              <Spinner aria-label={t("chatgpt.helper.downloading")} />
+            ) : (
+              <Download className="size-3.5" aria-hidden="true" />
+            )}
+            {busyAction === "helper"
+              ? t("chatgpt.helper.downloading")
+              : t("chatgpt.helper.download")}
+          </Button>
+        ) : null}
+      </div>
+      {!helperAvailable ? (
+        <p className="text-xs text-muted-foreground">
+          {t("chatgpt.helper.missing", { name: helperName })}
+        </p>
+      ) : null}
+    </div>
+  );
 
   return (
+    <>
     <Panel title={t("chatgpt.title")} note={t("chatgpt.disclaimer")}>
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -384,6 +626,15 @@ export function ChatGptOAuthPanel({
           ) : null}
         </div>
 
+        {encryptionMode ? (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            <Badge variant="outline">
+              {t("chatgpt.encryption.label")}: {t(`chatgpt.encryption.${encryptionMode}`)}
+            </Badge>
+            <span>{t(`chatgpt.encryption.${encryptionMode}_hint`)}</span>
+          </div>
+        ) : null}
+
         {!disabled && status.syncing ? (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Spinner aria-label={t("chatgpt.syncing_hint")} />
@@ -392,10 +643,49 @@ export function ChatGptOAuthPanel({
         ) : null}
 
         {disabled ? (
-          <p className="text-sm text-muted-foreground">{t("chatgpt.disabled_hint")}</p>
+          <p className="text-sm text-muted-foreground">
+            {t(`chatgpt.disabled_reasons.${disabledReason}`)}
+          </p>
         ) : (
           <p className="text-xs text-muted-foreground">{t("chatgpt.auth_key_hint")}</p>
         )}
+
+        {localLogin ? (
+          <div className="space-y-3 rounded-md border bg-muted/40 p-3">
+            <div className="flex items-start gap-2">
+              <Spinner aria-label={t("chatgpt.local.waiting")} className="mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-sm font-medium">{t("chatgpt.local.title")}</p>
+                <p className="text-xs text-muted-foreground">{t("chatgpt.local.desc")}</p>
+              </div>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <p className="text-xs text-muted-foreground">
+                {t("chatgpt.local.domain", { domain: "auth.openai.com" })}
+              </p>
+              <Button type="button" variant="outline" size="sm" asChild>
+                <a href={localLogin.url} target="_blank" rel="noopener noreferrer">
+                  <ExternalLink className="size-3.5" aria-hidden="true" />
+                  {t("chatgpt.local.open_link")}
+                </a>
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p role="status" className="text-xs text-muted-foreground">
+                {t("chatgpt.local.waiting")}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busyAction === "cancel"}
+                onClick={() => void cancelPairing()}
+              >
+                {t("chatgpt.pairing.cancel")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
 
         {pairing ? (
           <div className="space-y-3 rounded-md border bg-muted/40 p-3">
@@ -444,6 +734,7 @@ export function ChatGptOAuthPanel({
                 </div>
               </div>
             </div>
+            {helperTools}
             {pairing.started ? (
               <p className="text-xs text-muted-foreground">{t("chatgpt.pairing.restart_hint")}</p>
             ) : null}
@@ -464,26 +755,67 @@ export function ChatGptOAuthPanel({
           </div>
         ) : null}
 
-        {!disabled && canConnect && !pairing ? (
-          <div>
-            <Button
-              type="button"
-              size="sm"
-              disabled={actionDisabled}
-              onClick={() => void startPairing()}
-            >
-              {busyAction === "pair" ? (
-                <>
-                  <Spinner aria-label={t("chatgpt.connecting")} />
-                  {t("chatgpt.connecting")}
-                </>
-              ) : statusValue === "reauthorize" ? (
-                t("chatgpt.reauthorize")
-              ) : (
-                t("chatgpt.connect")
-              )}
-            </Button>
-          </div>
+        {!disabled && canConnect && !pairing && !localLogin ? (
+          localLoginEnabled ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={actionDisabled}
+                  onClick={() => void startLocalLogin()}
+                >
+                  {busyAction === "local" ? (
+                    <>
+                      <Spinner aria-label={t("chatgpt.local.connecting")} />
+                      {t("chatgpt.local.connecting")}
+                    </>
+                  ) : statusValue === "reauthorize" ? (
+                    t("chatgpt.local.reauthorize_local")
+                  ) : (
+                    t("chatgpt.local.connect")
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={actionDisabled}
+                  onClick={() => void startPairing()}
+                >
+                  {busyAction === "pair" ? (
+                    <>
+                      <Spinner aria-label={t("chatgpt.connecting")} />
+                      {t("chatgpt.connecting")}
+                    </>
+                  ) : (
+                    t("chatgpt.use_helper")
+                  )}
+                </Button>
+              </div>
+              {helperTools}
+            </div>
+          ) : (
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                disabled={actionDisabled}
+                onClick={() => void startPairing()}
+              >
+                {busyAction === "pair" ? (
+                  <>
+                    <Spinner aria-label={t("chatgpt.connecting")} />
+                    {t("chatgpt.connecting")}
+                  </>
+                ) : statusValue === "reauthorize" ? (
+                  t("chatgpt.reauthorize")
+                ) : (
+                  t("chatgpt.connect")
+                )}
+              </Button>
+            </div>
+          )
         ) : null}
 
         {hasAccount ? (
@@ -522,6 +854,17 @@ export function ChatGptOAuthPanel({
             </dl>
 
             <div className="flex flex-wrap items-center gap-2">
+              {hasValidCatalog ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={actionDisabled}
+                  onClick={() => setSetupOpen(true)}
+                >
+                  <Zap className="size-3.5" aria-hidden="true" />
+                  {t("chatgpt.quick_setup.open")}
+                </Button>
+              ) : null}
               {canRefresh ? (
                 <Button
                   type="button"
@@ -642,5 +985,13 @@ export function ChatGptOAuthPanel({
         ) : null}
       </div>
     </Panel>
+    {hasValidCatalog ? (
+      <ChatgptQuickSetupDialog
+        open={setupOpen}
+        status={status}
+        onOpenChange={setSetupOpen}
+      />
+    ) : null}
+    </>
   );
 }

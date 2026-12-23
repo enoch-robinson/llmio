@@ -2,6 +2,17 @@ version: 2
 
 project_name: llmio
 
+# Keep helpers/ next to the server executable when extracting a release.
+before:
+  hooks:
+    - sh scripts/build-auth-helpers.sh helpers
+
+archives:
+  - files:
+      - LICENSE
+      - README*
+      - helpers/llmio-auth-*
+
 builds:
   - id: llmio
     main: .
