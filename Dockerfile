@@ -13,15 +13,6 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --froze
 COPY webui/ .
 RUN pnpm run build
 
-# Build once on the native builder, shared by both server architectures.
-FROM --platform=$BUILDPLATFORM golang:1.26.11 AS helper-build
-WORKDIR /src
-COPY go.mod go.sum ./
-COPY cmd/llmio-auth/ ./cmd/llmio-auth/
-COPY scripts/build-auth-helpers.sh ./scripts/
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    sh scripts/build-auth-helpers.sh /helpers
-
 # Build stage for the backend
 # 同样跑在原生平台：Go 可直接交叉编译出目标架构的二进制，
 # 无需在 QEMU 模拟环境中执行
@@ -61,7 +52,9 @@ WORKDIR /app
 
 # Copy the binary from backend build stage
 COPY --from=backend-build /app/llmio .
-COPY --from=helper-build /helpers ./helpers
+
+# Prefer a read-only /app/helpers mount. Fetch a pinned asset only on demand.
+ENV LLMIO_AUTH_HELPER_DOWNLOAD=1
 
 EXPOSE 7070
 

@@ -60,6 +60,24 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Require the pinned public helper assets before publishing
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          manifest="$PWD/handler/auth-helpers.sha256"
+          version=$(head -1 "$manifest" | cut -d' ' -f2)
+          [[ $version =~ ^auth-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd "$(mktemp -d)"
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              name=llmio-auth-$os-$arch
+              if [[ $os == windows ]]; then name+=.exe; fi
+              curl -fsSL --proto '=https' --retry 2 --max-time 60 --max-filesize 10485760 \
+                "https://github.com/enoch-robinson/llmio/releases/download/$version/$name" -o "$name"
+            done
+          done
+          sha256sum --strict --check "$manifest"
+
       - name: Login to GHCR
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v4
@@ -84,7 +102,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUBLISH == 'true' }}
+          outputs: type=image,push=${{ env.PUBLISH }},oci-mediatypes=true,compression=zstd,compression-level=19,force-compression=true
           tags: ${{ steps.source.outputs.image }}:${{ steps.source.outputs.tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -118,6 +136,9 @@ jobs:
             part=$(jq -er --arg arch "$arch" \
               '[.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch)]
                | select(length==1) | .[0].digest' <<< "$index")
+            # The last filesystem layer is the server executable.
+            docker buildx imagetools inspect "$IMAGE@$part" --raw |
+              jq -e '.layers[-1].mediaType == "application/vnd.oci.image.layer.v1.tar+zstd"'
             docker buildx imagetools inspect "$IMAGE@$part" --format '{{json .Image}}' |
               jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" --arg arch "$arch" \
                 '.os=="linux" and .architecture==$arch and

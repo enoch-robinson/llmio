@@ -47,6 +47,8 @@ how the deployment is put together and why it is demo-only.
 
 ## Deployment
 
+GHCR images use OCI Zstd layers. Check that your runtime and registry proxy support them before upgrading. The gateway downloads a pinned ChatGPT OAuth helper only when requested and verifies its SHA256. For offline installs, mount trusted helpers at `/app/helpers:ro` and set `LLMIO_AUTH_HELPER_DOWNLOAD=0`.
+
 ### Docker Compose (Recommended)
 ```yaml
 services:

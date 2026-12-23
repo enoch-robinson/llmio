@@ -11,7 +11,22 @@
 
    **自定义密钥优先。** 旧部署保留原配置。若需分离存储或文件系统不支持硬链接，可在首次启动前配置 `LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE`（如 Docker Secret `/run/secrets/llmio_key`）或 `LLMIO_CREDENTIAL_ENCRYPTION_KEY`，二选一。新部署可在私有目录执行 `umask 077; set -C; openssl rand -base64 32 > llmio.key`。勿复用管理员 `TOKEN`。已有加密记录时更改密钥必须走轮换流程。
 3. 重启服务。将管理和推理端口限制在自己的设备间，远程必须用 HTTPS。反向代理须保留 `/api/chatgpt` 和 `/oauth/chatgpt/` 路径，不记录请求体、响应体或认证头，不缓存；推理路径关闭缓冲。不要将管理端 `TOKEN` 分发给设备。服务器必须能够直连 `auth.openai.com` 和 `api.openai.com`；授权、刷新与订阅推理不使用环境代理或供应商自定义代理。
-4. Docker 镜像内置助手，使用原生发行包时保留服务端程序旁的 `helpers/`。自行构建服务端时可执行 `sh scripts/build-auth-helpers.sh helpers`，将产物放到服务端可执行文件同目录下的 `helpers/`，不要放入数据卷。仅需单个平台时也可在浏览器电脑上运行 `go build -o llmio-auth ./cmd/llmio-auth`。
+4. **授权助手**：优先使用服务端可执行文件旁 `helpers/` 中的文件。Docker 镜像不再内置助手，默认设置 `LLMIO_AUTH_HELPER_DOWNLOAD=1`。仅在管理员点击下载且本地缺少对应文件时，网关才从 GitHub Release 获取该平台的助手，并依据内嵌的[版本与 SHA256 清单](../handler/auth-helpers.sha256)校验。启动、查询状态和本机直接授权不需要访问 GitHub。下载失败时检查网关能否访问 `github.com` 和 `release-assets.githubusercontent.com`，或按下方方式部署本地助手。原生发行包仍保留 `helpers/`，默认不联网获取助手。
+
+   远端下载使用 HTTPS 直连，不读取 `HTTP_PROXY` 或 `HTTPS_PROXY`，上游超时 30 秒。每个实例最多同时向两个客户端提供远端助手；建议在反向代理为下载路径设置发送超时，避免慢连接长时间占用名额。
+
+   **无 GitHub 网络的部署**：在可信机器上从对应版本的 `auth-v*` Release 获取助手，并用对应网关源码中的 `handler/auth-helpers.sha256` 核对文件；也可运行 `sh scripts/build-auth-helpers.sh helpers` 从可信源码构建。只需放入浏览器所在系统和架构的文件，保留原文件名。挂载目录需由管理员维护，不要使用数据库卷、符号链接或不可信文件。本地挂载是受信任的覆盖，不依赖远端清单。合并以下设置到现有 Compose 服务，保留原有环境变量和数据库挂载：
+
+   ```yaml
+   services:
+     llmio:
+       volumes:
+         - ./helpers:/app/helpers:ro
+       environment:
+         - LLMIO_AUTH_HELPER_DOWNLOAD=0
+   ```
+
+   禁止下载助手不影响本机直接授权；登录与推理仍需访问 OpenAI。
 
 ## 授权与连接
 

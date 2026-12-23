@@ -48,6 +48,8 @@ LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (o
 
 ## 部署
 
+GHCR 镜像使用 OCI Zstd 压缩层，请确认容器运行时和镜像代理支持该格式。ChatGPT 授权助手不再打包进镜像，点击下载时由网关按需获取并校验；不能访问 GitHub 时可[只读挂载本地助手](docs/chatgpt-oauth.md#设置服务)。
+
 ### Docker Compose (推荐)
 ```yaml
 services:

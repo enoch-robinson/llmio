@@ -21,9 +21,21 @@ git switch main
 
 同步镜像不会更新产品。要引入上游变更，从最新 `origin/main` 创建 `sync/<版本或日期>`，合并 `origin/master`，核对定制功能、鉴权、数据库迁移和发布工作流，测试后向本仓库 `main` 提 PR。
 
+## 独立发布授权助手
+
+助手版本和六个文件的 SHA256 固定在 `handler/auth-helpers.sha256`，与应用版本独立。首次切换到精简镜像或更新助手时，先用 `go.mod` 指定的 Go 版本在干净目录构建并核对清单。升级时首行换成未使用的 `# auth-vX.Y.Z`，之后是 `sha256sum` 输出；不要修改旧标签或替换旧附件。更新示例（在仓库根目录执行，先审查输出再更新清单）：
+
+```bash
+out=$(mktemp -d)
+GOTOOLCHAIN="go$(awk '$1 == "go" {print $2}' go.mod)" sh scripts/build-auth-helpers.sh "$out" &&
+  (cd "$out" && export LC_ALL=C && sha256sum llmio-auth-*)
+```
+
+在清单随源码推送、`main` 的 push 测试通过且获准发布助手之后，运行 `gh workflow run auth-helpers.yml -R enoch-robinson/llmio --ref main`。工作流重新构建并对照清单，生成独立的 GitHub 预发布版本，不更新应用的 Latest Release，也不触发 `v*.*.*` 工作流。保留旧版本供已部署网关使用。助手未变时直接复用，不必重复发布。
+
 ## 发布 GHCR 镜像
 
-只使用 `main` 的固定工作流。先确认 `main` 顶端的 `test.yml` **push** 运行成功，PR 检查不能替代。手动操作二选一：
+只使用 `main` 的固定工作流。先确认 `main` 顶端的 `test.yml` **push** 运行成功，PR 检查不能替代。发布前会从公开下载地址校验固定版本的全部助手，缺失或摘要不符会阻止推送。镜像使用 BuildKit 的 OCI Zstd 输出（级别 19）；发布时两种架构的主程序层都必须是 Zstd 才能更新 `latest`。请先确认目标运行时和镜像代理支持 Zstd；不支持时保留上一份 gzip 镜像摘要。手动操作二选一：
 
 ```bash
 # 仅构建，不推送镜像

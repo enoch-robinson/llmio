@@ -200,7 +200,7 @@
       "download": "下载助手",
       "downloading": "下载中...",
       "missing": "服务端未提供 {{name}}，请从源码构建 llmio-auth 后使用下方命令（macOS/Linux 需先 chmod +x，Windows 在 PowerShell 使用 .\\ 前缀）。",
-      "download_failed": "下载助手失败：{{message}}"
+      "download_failed": "下载助手失败：{{message}}。请检查网关能否访问 GitHub，或在服务端提供本地 helpers 目录。"
     },
     "quick_setup": {
       "open": "快速创建模型与密钥"

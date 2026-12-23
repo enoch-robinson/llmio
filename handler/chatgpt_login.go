@@ -7,9 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -97,58 +94,4 @@ func localLogin(m *chatgpt.Manager) gin.HandlerFunc {
 		}()
 		common.Success(c, gin.H{"url": link})
 	}
-}
-
-var helperNames = []string{
-	"llmio-auth-windows-amd64.exe", "llmio-auth-windows-arm64.exe",
-	"llmio-auth-darwin-arm64", "llmio-auth-darwin-amd64",
-	"llmio-auth-linux-amd64", "llmio-auth-linux-arm64",
-}
-
-// Only distribute the fixed set of build products shipped next to the
-// executable. Never look for executables on the writable database volume.
-func helperPath(name string) string {
-	if !slices.Contains(helperNames, name) {
-		return ""
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	return checkedHelper(filepath.Join(filepath.Dir(exe), "helpers"), name)
-}
-
-func checkedHelper(dir, name string) string {
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return ""
-	}
-	path := filepath.Join(dir, name)
-	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return ""
-	}
-	return path
-}
-
-func availableHelpers(enabled bool) []string {
-	names := []string{}
-	if enabled {
-		for _, name := range helperNames {
-			if helperPath(name) != "" {
-				names = append(names, name)
-			}
-		}
-	}
-	return names
-}
-
-func downloadHelper(c *gin.Context) {
-	name := c.Param("name")
-	path := helperPath(name)
-	if path == "" {
-		c.AbortWithStatus(http.StatusNotFound)
-		return
-	}
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Content-Type", "application/octet-stream")
-	c.FileAttachment(path, name)
 }

@@ -1,0 +1,59 @@
+name: Publish OAuth helpers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-auth-helpers
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'enoch-robinson/llmio'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a successful push test on this main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          result=$(gh run list -R "$GITHUB_REPOSITORY" --workflow test.yml --event push \
+            --branch main --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')
+          test "$result" = success
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Reproduce the pinned binaries
+        run: |
+          set -euo pipefail
+          sh scripts/build-auth-helpers.sh "$RUNNER_TEMP/helpers"
+          cd "$RUNNER_TEMP/helpers"
+          sha256sum --strict --check "$GITHUB_WORKSPACE/handler/auth-helpers.sha256"
+
+      - name: Publish a new helper version without changing the application release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(head -1 handler/auth-helpers.sha256 | cut -d' ' -f2)
+          [[ $version =~ ^auth-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$version" \
+            --jq '.[].ref')
+          if grep -Fxq "refs/tags/$version" <<< "$refs"; then
+            echo "::error::Helper tags are immutable. Use a new version."
+            exit 1
+          fi
+          gh release create "$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "llmio-auth $version" \
+            --notes "Standalone OAuth helpers for LLMIO. Check the SHA256 manifest before use." \
+            "$RUNNER_TEMP"/helpers/llmio-auth-* handler/auth-helpers.sha256

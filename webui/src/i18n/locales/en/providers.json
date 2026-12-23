@@ -200,7 +200,7 @@
       "download": "Download helper",
       "downloading": "Downloading...",
       "missing": "The server does not provide {{name}}. Build llmio-auth from source and run the command below (on macOS/Linux run chmod +x first; on Windows PowerShell use the .\\ prefix).",
-      "download_failed": "Failed to download helper: {{message}}"
+      "download_failed": "Helper download failed: {{message}}. Check the gateway’s access to GitHub or provide a local helpers directory on the server."
     },
     "quick_setup": {
       "open": "Quick setup: model and key"
