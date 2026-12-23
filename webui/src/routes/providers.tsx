@@ -334,9 +334,9 @@ export default function ProvidersPage() {
             </div>
           ) : (
             <div className="h-full flex flex-col">
-            <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
+            <div className="hidden sm:block flex-1 overflow-y-auto">
               <div className="w-full">
-                <Table className="min-w-[1200px]">
+                <Table className="min-w-[1200px] panel-table">
                   <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
                     <TableRow>
                       <TableHead>{t('table.id')}</TableHead>
@@ -383,12 +383,12 @@ export default function ProvidersPage() {
                 </Table>
               </div>
             </div>
-            <div className="sm:hidden flex-1 min-h-0 overflow-y-auto px-2 py-3 divide-y divide-border">
+            <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
               {providers.map((provider) => (
                 <div key={provider.ID} className="py-3 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start justify-between gap-1.5">
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-(--space-micro)">
                         <h3 className="font-semibold text-sm truncate">{provider.Name}</h3>
                         {provider.Console ? (
                           <Button
@@ -405,7 +405,7 @@ export default function ProvidersPage() {
                           </Button>
                         )}
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5">
                         <p className="text-[11px] text-muted-foreground">ID: {provider.ID}</p>
                         <p className="text-[11px] text-muted-foreground">{t('filters.type')}: {provider.Type || t('common:unknown')}</p>
                       </div>

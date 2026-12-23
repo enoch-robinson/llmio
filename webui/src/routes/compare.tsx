@@ -180,7 +180,7 @@ export default function ComparePage() {
       ) : (
         <PageContent className="space-y-3">
           {missingCount > 0 && (
-            <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
+            <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 px-3 py-1.5 text-sm">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
               <span>{t("partial", { missing: missingCount, total: items.length })}</span>
             </div>
@@ -188,7 +188,7 @@ export default function ComparePage() {
 
           {/* 头条结论：缓存前缀到底有多长、由什么构成 */}
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="text-sm font-medium">{t("prefix.title")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -220,7 +220,7 @@ export default function ComparePage() {
 
           {/* 每条请求的分叉点 + 缓存命中率 */}
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="text-sm font-medium">{t("diverge.title")}</CardTitle>
             </CardHeader>
             <CardContent className="overflow-x-auto">
@@ -345,7 +345,7 @@ function EntryList({ entries, max }: { entries: PromptEntry[]; max: number }) {
   const { t } = useTranslation("compare")
   const shown = entries.slice(0, max)
   return (
-    <ol className="space-y-1">
+    <ol className="space-y-1.5">
       {shown.map((e, i) => (
         <li key={`${e.kind}-${e.label}-${i}`} className="flex items-center gap-2 text-xs">
           <span className="reading w-6 shrink-0 text-muted-foreground">{i + 1}</span>
@@ -387,7 +387,7 @@ function DivergenceCard({
 
   return (
     <Card className="min-w-0">
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2 text-sm font-medium">
           <span className="reading">#{item.id}</span>
           {item.log && <span className="truncate font-normal text-muted-foreground">{item.log.Name}</span>}
@@ -398,7 +398,7 @@ function DivergenceCard({
           )}
         </CardTitle>
       </CardHeader>
-      <CardContent className="min-w-0 space-y-2">
+      <CardContent className="min-w-0 space-y-3">
         {item.error ? (
           <p className="text-xs text-status-critical-ink">{item.error}</p>
         ) : entries.length === 0 ? (
@@ -412,7 +412,7 @@ function DivergenceCard({
             <p className="text-xs text-muted-foreground">
               {t("detail.share", { n: d.divergesAt, total: entries.length })}
             </p>
-            <ol className="space-y-1 border-l border-border pl-3">
+            <ol className="space-y-1.5 border-l border-border pl-3">
               {tail.slice(0, 12).map((e, i) => (
                 <li key={`${e.kind}-${e.label}-${i}`} className={cn("flex items-center gap-2 text-xs")}>
                   <span className="reading w-6 shrink-0 text-muted-foreground">{prefixLen + i + 1}</span>

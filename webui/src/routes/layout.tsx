@@ -291,7 +291,7 @@ export default function Layout() {
 
   const langSelect = (
     <Select value={i18n.resolvedLanguage} onValueChange={(v) => handleLanguageChange(v as SupportedLanguage)}>
-      <SelectTrigger className="!h-7 w-[84px] px-2 text-xs" aria-label={t("header.language_label")}>
+      <SelectTrigger className="!h-(--control-sm) w-[84px] px-1.5 text-xs" aria-label={t("header.language_label")}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
@@ -327,7 +327,7 @@ export default function Layout() {
                     to={item.to}
                     title={!labelsVisible ? label : undefined}
                     aria-current={isActive ? "page" : undefined}
-                    className={`group mx-2 flex h-9 items-center overflow-hidden whitespace-nowrap rounded-md transition-colors ${
+                    className={`inset-surface group mx-1.5 flex h-9 items-center overflow-hidden whitespace-nowrap rounded-md transition-colors ${
                       isActive
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:bg-sidebar-accent hover:text-accent-foreground"
@@ -371,7 +371,7 @@ export default function Layout() {
         {t("header.skip_to_content")}
       </a>
 
-      <header className="z-20 flex flex-shrink-0 items-center gap-1.5 border-b border-border bg-background px-2 py-2 sm:gap-2 md:px-3">
+      <header className="z-20 flex flex-shrink-0 items-center gap-1.5 border-b border-border bg-background px-3 py-1.5 md:px-6">
         {isMobile && (
           <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
             <SheetTrigger asChild>
@@ -388,7 +388,7 @@ export default function Layout() {
                 WIDTH_DRAWER
               )}
             >
-              <div className="flex items-center justify-between gap-2 px-3 pt-2">
+              <div className="flex items-center justify-between gap-1.5 px-3 pt-3">
                 <SheetTitle className="pr-0 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   {t("nav.primary_label")}
                 </SheetTitle>
@@ -399,7 +399,7 @@ export default function Layout() {
                 </SheetClose>
               </div>
               {navigation}
-              <div className="mx-2 flex items-center justify-between gap-2 border-t border-border py-2 sm:hidden">
+              <div className="mx-3 flex items-center justify-between gap-1.5 border-t border-border py-1.5 sm:hidden">
                 {versionChip}
                 {langSelect}
               </div>
@@ -411,7 +411,7 @@ export default function Layout() {
           LLMIO
         </Link>
 
-        <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+        <div className="ml-auto flex items-center gap-1.5">
           <span className="hidden sm:inline-flex">{versionChip}</span>
           <span className="hidden sm:block">{langSelect}</span>
           <ThemeToggle />
@@ -477,7 +477,7 @@ export default function Layout() {
         <main
           id="main-content"
           tabIndex={-1}
-          className="min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/20 p-2 md:p-4"
+          className="min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/20 p-(--space-related) md:p-(--space-block)"
         >
           <div className="mx-auto h-full min-w-0 max-w-full">
             <Outlet />
@@ -499,11 +499,11 @@ export default function Layout() {
           <div className="space-y-4">
             <div>
               <h4 className="mb-2 font-semibold">{t("update_dialog.changelog")}</h4>
-              <div className="max-h-96 overflow-y-auto whitespace-pre-wrap rounded-md bg-muted p-4 text-sm">
+              <div className="inset-surface max-h-96 overflow-y-auto whitespace-pre-wrap rounded-md bg-muted p-3 text-sm">
                 {latestRelease?.body || t("update_dialog.no_changelog")}
               </div>
             </div>
-            <div className="flex justify-end gap-2">
+            <div className="flex justify-end gap-3">
               <Button variant="outline" onClick={handleSnoozeUpdate}>
                 {t("update_dialog.snooze")}
               </Button>

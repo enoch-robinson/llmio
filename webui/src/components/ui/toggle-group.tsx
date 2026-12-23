@@ -2,6 +2,7 @@ import * as React from "react"
 import * as ToggleGroupPrimitive from "@radix-ui/react-toggle-group"
 
 import { cn } from "@/lib/utils"
+import { SelectionIndicator } from "./selection-indicator"
 
 /**
  * 分段控件。
@@ -29,14 +30,15 @@ function ToggleGroup({
       data-variant={variant}
       data-size={size}
       className={cn(
-        "group/toggle-group flex w-fit items-center gap-1",
+        "group/toggle-group flex w-fit items-center gap-(--space-micro)",
+        props.type === "single" && "relative isolate",
         variant === "outline" &&
-          "gap-0 rounded-md border border-border bg-background p-0.5 shadow-xs",
+          "gap-0 rounded-md border border-border bg-background p-(--frame-pad) shadow-xs",
         className
       )}
       {...props}
     >
-      {children}
+      {props.type === "single" && !props.asChild ? <>{children}<SelectionIndicator /></> : children}
     </ToggleGroupPrimitive.Root>
   )
 }
@@ -64,7 +66,8 @@ function ToggleGroupItem({
         // 选中态用实底而不是浅色底：分段控件的"当前档位"要一眼可辨，
         // 而且它同时被 aria-pressed 表达，不依赖颜色单独承载。
         "data-[state=on]:bg-primary data-[state=on]:text-primary-foreground data-[state=on]:hover:bg-primary",
-        size === "sm" ? "h-7 px-2 text-xs" : "h-8 px-2.5 text-sm",
+        size === "sm" ? "h-(--control-sm) px-2 text-xs" : "h-(--control-md) px-3 text-sm",
+        "group-data-[variant=outline]/toggle-group:rounded-(--inner-radius)",
         variant === "outline" && "rounded-sm",
         "[&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4",
         className

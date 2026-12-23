@@ -2,6 +2,123 @@
 @import "tw-animate-css";
 @import "./assets/fonts/fonts.css";
 
+@layer components {
+  [data-slot="card"] {
+    --card-inset: var(--space-related);
+    @media (min-width: 40rem) {
+      --card-inset: var(--space-inset);
+    }
+  }
+
+  /* In tightly nested frames the border consumes part of the inset. */
+  :where([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="outline"],
+      [data-slot="dropdown-menu-content"], [data-slot="dropdown-menu-sub-content"],
+      [data-slot="select-content"], .inset-menu, .segment-frame) {
+    --frame-border: 1px;
+    --frame-pad: calc(var(--space-micro) - var(--frame-border));
+    --inner-radius: max(0px, calc(var(--radius) - var(--frame-border) - var(--frame-pad)));
+  }
+  [data-slot="tabs-list"] { --frame-border: 0px; }
+  .segment-frame {
+    padding: var(--frame-pad);
+    gap: var(--space-micro);
+    border-radius: var(--radius);
+  }
+}
+
+@layer utilities {
+  .segment-frame > [role="radio"]:not(.rounded-full, .rounded-none) {
+    border-radius: var(--inner-radius);
+  }
+
+  /* Full-width panel bodies keep separators full bleed. Inset only the
+     outer cells, not cells in nested tables or intermediate columns. */
+  .panel-table > :is(thead, tbody, tfoot) > tr > :first-child {
+    padding-inline-start: var(--card-inset);
+  }
+  .panel-table > :is(thead, tbody, tfoot) > tr > :last-child {
+    padding-inline-end: var(--card-inset);
+  }
+  .panel-rows {
+    padding-inline: var(--card-inset);
+  }
+  .panel-rows > :first-child { padding-block-start: 0; }
+  .panel-rows > :last-child { padding-block-end: 0; }
+}
+
+@supports (corner-shape: squircle) {
+  :where([data-slot="card"], .ui-button, [data-slot="input"], [data-slot="checkbox"], .segment-frame,
+         [data-slot="textarea"], [data-slot="select-trigger"], [data-slot="select-content"],
+         [data-slot="select-item"], [data-slot^="dropdown-menu-"], [data-slot="popover-content"],
+         [data-slot="dialog-content"], [data-slot="alert-dialog-content"],
+         [data-slot="tabs-list"], [data-slot="tabs-trigger"], [data-slot="toggle-group"],
+         [data-slot="toggle-group-item"], .inset-surface):not(.rounded-full) {
+    corner-shape: squircle;
+  }
+  /* Match the 3px inset along the diagonal too. For radius R and
+     superellipse(k), the diagonal cut on each axis is R*(1-2^(-1/2^k)).
+     R=9, k=2 outside → R=6, k≈2.84 inside. */
+  @supports (corner-shape: superellipse(2.84)) {
+    :where([data-slot="tabs-trigger"], [data-slot="select-item"],
+           [data-slot="toggle-group"][data-variant="outline"] > [data-slot="toggle-group-item"],
+           [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
+           [data-slot="dropdown-menu-checkbox-item"], [data-slot="dropdown-menu-sub-trigger"],
+           .inset-menu .ui-button, .segment-frame > [role="radio"]):not(.rounded-full) {
+      corner-shape: superellipse(2.84);
+    }
+  }
+  [data-slot="selection-indicator"]::before {
+    corner-shape: var(--indicator-shape, squircle);
+  }
+}
+
+/* One floating fill for single-selection controls. The inset moves both edges
+   independently, preserving the corner radius and the labels' natural width. */
+[data-slot="selection-indicator"] {
+  visibility: hidden;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  contain: strict;
+}
+
+/* The moving surface needs a real radius: clip-path: inset(... round ...)
+   would cut circular corners even when the control uses a superellipse. */
+[data-slot="selection-indicator"]::before {
+  content: "";
+  position: absolute;
+  inset: var(--indicator-inset, 0);
+  border-radius: var(--indicator-radius, 0);
+  background-color: var(--primary);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  [data-indicator] > [data-slot="selection-indicator"] {
+    visibility: visible;
+  }
+  [data-indicator][data-slot="tabs-list"] > [data-slot="selection-indicator"]::before {
+    background-color: var(--background);
+  }
+  [data-indicator] > :is([data-state="on"], [data-state="active"]):disabled ~ [data-slot="selection-indicator"] {
+    opacity: .5;
+  }
+  [data-indicator] > [data-slot="tabs-trigger"][data-state="active"],
+  [data-indicator] > [data-slot="toggle-group-item"][data-state="on"] {
+    background-color: transparent;
+  }
+  [data-indicator] > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) {
+    transition-duration: 100ms;
+    transition-property: color;
+  }
+  [data-indicator="slide"] > [data-slot="selection-indicator"]::before {
+    transition: inset 220ms cubic-bezier(.2, .76, .22, 1);
+    /* Critically damped step response 1 − (1 + 8t) exp(−8t), no overshoot. */
+    transition-timing-function: linear(0, .09, .264, .442, .594, .713, .801, .864,
+      .908, .939, .96, .973, .983, .989, .993, .995, 1);
+  }
+}
+
 /* ---------------------------------------------------------------------------
    设计系统 · 见 .impeccable.md
    气质：仪器感 / 有生命 / 不喧哗。科幻感来自精密与实时，不来自霓虹与发光。
@@ -27,11 +144,10 @@
   --font-mono: "Azeret Mono", ui-monospace, "Cascadia Code", Consolas,
     "Courier New", monospace;
 
-  /* 半径：仪器感的界面用较紧的圆角，圆角越大越像消费级应用 */
-  --radius-sm: calc(var(--radius) - 2px);
+  --radius-sm: var(--space-tight);
   --radius-md: var(--radius);
-  --radius-lg: calc(var(--radius) + 2px);
-  --radius-xl: calc(var(--radius) + 6px);
+  --radius-lg: var(--space-related);
+  --radius-xl: var(--space-inset);
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -96,7 +212,18 @@
 --------------------------------------------------------------------------- */
 :root {
   color-scheme: light;
-  --radius: 0.5rem;
+  /* 6px grid at the default root size. Keep Tailwind's global scale intact. */
+  --space-micro: .1875rem;
+  --space-tight: calc(2 * var(--space-micro));
+  --space-related: calc(2 * var(--space-tight));
+  --space-inset: calc(3 * var(--space-tight));
+  --space-block: calc(4 * var(--space-tight));
+  --space-section: calc(6 * var(--space-tight));
+  --space-page: calc(8 * var(--space-tight));
+  --control-sm: calc(5 * var(--space-tight));
+  --control-md: calc(6 * var(--space-tight));
+  --control-lg: calc(7 * var(--space-tight));
+  --radius: calc(3 * var(--space-micro));
 
   --background: oklch(0.984 0.003 274);
   --foreground: oklch(0.235 0.018 274);

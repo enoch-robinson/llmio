@@ -104,10 +104,10 @@ interface CollapsibleSectionProps {
 function CollapsibleSection({ title, subtitle, badge, defaultOpen = false, children }: CollapsibleSectionProps) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="border rounded-lg overflow-hidden">
+    <div className="inset-surface border rounded-md overflow-hidden">
       <button
         type="button"
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted/50 transition-colors"
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
         onClick={() => setOpen(!open)}
       >
         {open ? <ChevronDown className="h-4 w-4 shrink-0" /> : <ChevronRight className="h-4 w-4 shrink-0" />}
@@ -115,7 +115,7 @@ function CollapsibleSection({ title, subtitle, badge, defaultOpen = false, child
         {badge && <Badge variant="secondary" className="text-xs">{badge}</Badge>}
         {subtitle && <span className="text-xs text-muted-foreground truncate ml-auto">{subtitle}</span>}
       </button>
-      {open && <div className="border-t px-3 py-2">{children}</div>}
+      {open && <div className="border-t px-3 py-1.5">{children}</div>}
     </div>
   );
 }
@@ -155,7 +155,7 @@ function DecisionRawSection({ label, raw }: { label: string; raw?: string | null
   const [open, setOpen] = useState(false);
   const { t } = useTranslation("logs");
   return (
-    <details className="rounded-xl border bg-card p-4" onToggle={event => setOpen(event.currentTarget.open)}>
+    <details className="inset-surface rounded-lg border bg-card p-3 sm:p-(--space-inset)" onToggle={event => setOpen(event.currentTarget.open)}>
       <summary className="cursor-pointer font-medium">{label} · JSON</summary>
       {open && <div className="mt-3">{raw ? <RawJsonPanel raw={raw} /> : t("chat_io.empty")}</div>}
     </details>
@@ -174,8 +174,8 @@ function RawJsonPanel({ raw }: { raw: string }) {
   // 原始面板刻意**不折叠**：它的用途就是"整段可框选复制"，
   // 树形视图会让选择跨层级变得困难。格式化失败时原样展示。
   return (
-    <div className="relative w-full overflow-x-auto rounded-md border border-border bg-muted/30">
-      <div className="absolute top-2 right-2 z-10">
+    <div className="inset-surface relative w-full overflow-x-auto rounded-md border border-border bg-muted/30">
+      <div className="absolute top-1.5 right-1.5 z-10">
         <CopyButton text={raw} />
       </div>
       <pre className="p-3 font-mono text-xs leading-relaxed whitespace-pre">{formatted}</pre>
@@ -209,7 +209,7 @@ function ToolCallCard({ call }: { call: ToolCall }) {
   const parseError = call.parseError || parsedArgs.error;
 
   return (
-    <div className="border rounded-md p-2 space-y-1.5">
+    <div className="inset-surface border rounded-md p-1.5 space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
         <KindBadge name={t("chat_io.function")} slot={7} variant="muted" />
         <span className="text-sm font-mono font-medium">{call.name || t("chat_io.unknown")}</span>
@@ -234,7 +234,7 @@ function ToolCallCard({ call }: { call: ToolCall }) {
 function ToolResultCard({ result }: { result: { callId: string; content: unknown; toolCall?: string } }) {
   const { t } = useTranslation("logs");
   return (
-    <div className="border rounded-md p-2 space-y-1.5">
+    <div className="inset-surface border rounded-md p-1.5 space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
         <KindBadge name={t("chat_io.tool_result")} slot={4} variant="muted" />
         {result.toolCall && (
@@ -269,15 +269,15 @@ function ToolResultCard({ result }: { result: { callId: string; content: unknown
 function ThinkingCard({ text, index }: { text: string; index?: number }) {
   const { t } = useTranslation("logs");
   return (
-    <div className="border rounded-md">
-      <div className="flex items-center gap-2 px-2 py-1.5 border-b bg-muted/30">
+    <div className="inset-surface border rounded-md">
+      <div className="flex items-center gap-1.5 px-1.5 py-1.5 border-b bg-muted/30">
         <KindBadge name={t("chat_io.thinking")} slot={2} variant="muted" />
         {index !== undefined && <span className="text-xs text-muted-foreground">#{index + 1}</span>}
         <span className="text-xs text-muted-foreground ml-auto truncate max-w-[240px]">
           {truncate(text.replace(/\s+/g, " ").trim(), 80)}
         </span>
       </div>
-      <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words px-2 py-1.5">{text}</pre>
+      <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words px-1.5 py-1.5">{text}</pre>
     </div>
   );
 }
@@ -302,7 +302,7 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
     case "image": {
       const url = part.url ?? part.data;
       return (
-        <div className="border rounded-md p-2 space-y-1">
+        <div className="inset-surface border rounded-md p-1.5 space-y-1">
           <div className="flex items-center gap-2">
             <KindBadge name={part.label ?? t("chat_io.image")} slot={3} variant="muted" />
             {part.mimeType && (
@@ -319,7 +319,7 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
     }
     case "audio": {
       return (
-        <div className="border rounded-md p-2 space-y-1">
+        <div className="inset-surface border rounded-md p-1.5 space-y-1">
           <div className="flex items-center gap-2">
             <KindBadge name={part.label ?? t("chat_io.audio")} slot={3} variant="muted" />
             {part.mimeType && (
@@ -337,7 +337,7 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
     default: {
       const u = part as Extract<ContentPart, { type: "unknown" }>;
       return (
-        <div className="border rounded-md p-2 space-y-1">
+        <div className="inset-surface border rounded-md p-1.5 space-y-1">
           <div className="flex items-center gap-2">
             <KindBadge name={u.name ?? t("chat_io.unknown")} slot={8} variant="muted" />
             {u.mimeType && (
@@ -373,10 +373,10 @@ function MessageView({ msg }: { msg: Message }) {
   const thinkingNos = msg.parts.map((p) => (p.type === "thinking" ? ++thinkingSeen : undefined));
 
   return (
-    <div className="border rounded-lg overflow-hidden">
+    <div className="inset-surface border rounded-md overflow-hidden">
       <button
         type="button"
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted/50 transition-colors"
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
         onClick={() => setOpen(!open)}
       >
         {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
@@ -387,7 +387,7 @@ function MessageView({ msg }: { msg: Message }) {
         {preview && <span className="text-xs text-muted-foreground truncate">{truncate(preview, 100)}</span>}
       </button>
       {open && (
-        <div className="border-t px-3 py-2 space-y-2">
+        <div className="border-t px-3 py-1.5 space-y-1.5">
           {msg.parts.length === 0 ? (
             <span className="text-xs text-muted-foreground">(empty)</span>
           ) : (
@@ -406,10 +406,10 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="border rounded-lg overflow-hidden">
+    <div className="inset-surface border rounded-md overflow-hidden">
       <button
         type="button"
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted/50 transition-colors"
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
         onClick={() => setOpen(!open)}
       >
         {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
@@ -420,7 +420,7 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
         )}
       </button>
       {open && (
-        <div className="border-t px-3 py-2 space-y-2">
+        <div className="border-t px-3 py-1.5 space-y-1.5">
           {tool.description && (
             <p className="text-sm text-muted-foreground">{tool.description}</p>
           )}
@@ -466,7 +466,7 @@ function UsageTable({ usage }: { usage: unknown }) {
   if (entries.length === 0) return <JsonViewer data={usage} />;
 
   return (
-    <div className="border rounded-md overflow-hidden">
+    <div className="inset-surface border rounded-md overflow-hidden">
       <table className="w-full text-sm">
         <tbody>
           {entries.map(([k, v]) => (
@@ -498,7 +498,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
   if (!hasRaw && !hasBody) {
     return (
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between pb-3">
+        <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">{t("chat_io.request_input")}</CardTitle>
         </CardHeader>
         <CardContent>
@@ -514,7 +514,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between pb-3">
+      <CardHeader className="flex flex-row items-center justify-between">
         <div className="flex items-center gap-2">
           <CardTitle className="text-base">{t("chat_io.request_input")}</CardTitle>
           {parsed && <Badge variant="outline" className="text-xs font-mono">{parsed.protocol}</Badge>}
@@ -529,13 +529,13 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
         </div>
         {hasRaw && <RawJsonButton show={rawToggle.show} toggle={rawToggle.toggle} />}
       </CardHeader>
-      <CardContent className="space-y-2">
+      <CardContent className="space-y-3">
         {rawToggle.show && hasRaw ? (
           <RawJsonPanel raw={raw} />
         ) : (
           <>
             {errors.map((err, i) => (
-              <p key={i} className="text-xs text-destructive bg-destructive/10 border border-destructive/30 rounded-md px-2 py-1.5">
+              <p key={i} className="inset-surface text-xs text-destructive bg-destructive/10 border border-destructive/30 rounded-md px-3 py-1.5">
                 {err.message}
               </p>
             ))}
@@ -546,7 +546,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
             )}
             {parsed && parsed.messages.length > 0 && (
               <CollapsibleSection title={t("chat_io.messages")} badge={`${parsed.messages.length}`} defaultOpen={true}>
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {parsed.messages.map((msg, i) => (
                     <MessageView key={i} msg={msg} />
                   ))}
@@ -555,7 +555,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
             )}
             {parsed && parsed.tools.length > 0 && (
               <CollapsibleSection title={t("chat_io.tools")} badge={`${parsed.tools.length}`}>
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {parsed.tools.map((tool, i) => (
                     <ToolDeclarationItem key={i} tool={tool} />
                   ))}
@@ -597,7 +597,7 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between pb-3">
+      <CardHeader className="flex flex-row items-center justify-between">
         <div className="flex items-center gap-2">
           <CardTitle className="text-base">{t("chat_io.response_output")}</CardTitle>
           <Badge variant={parsed.stream ? "default" : "secondary"} className="text-xs">
@@ -682,9 +682,9 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
 
             {parsed.stream && parsed.chunks.length > 0 && (
               <CollapsibleSection title={t("chat_io.stream_chunks")} badge={`${parsed.chunks.length}`}>
-                <div className="space-y-1 max-h-96 overflow-y-auto">
+                <div className="space-y-1.5 max-h-96 overflow-y-auto">
                   {parsed.chunks.map((chunk, i) => (
-                    <div key={i} className="text-xs font-mono bg-muted/30 rounded px-2 py-1 border break-all">
+                    <div key={i} className="inset-surface text-xs font-mono bg-muted/30 rounded px-2 py-1 border break-all">
                       <span className="text-muted-foreground mr-2">#{i + 1}</span>
                       {typeof chunk === "string" ? chunk : JSON.stringify(chunk)}
                     </div>
@@ -776,7 +776,7 @@ export default function LogChatPage() {
           <CardHeader>
             <CardTitle>{t("chat_io.load_failed")}</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-2">
+          <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">{loadErrorMessage}</p>
             <Button onClick={() => navigate(-1)}>{t("common:actions.back")}</Button>
           </CardContent>

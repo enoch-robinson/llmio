@@ -67,8 +67,8 @@ export function QuotaCard({
   const hiddenCount = allItems.length - visibleItems.length
 
   return (
-    <Card className="flex min-w-0 flex-col gap-2 py-3">
-      <CardHeader className="gap-1.5 px-3">
+    <Card className="flex min-w-0 flex-col [--card-inset:var(--space-related)]">
+      <CardHeader className="gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className={cn("size-2 shrink-0 rounded-full", dotClass(source.status))} />
           <span className="min-w-0 truncate text-sm font-semibold" title={srcName}>
@@ -140,9 +140,9 @@ export function QuotaCard({
         </div>
       </CardHeader>
 
-      <CardContent className="flex flex-col gap-2.5 px-3">
+      <CardContent className="flex flex-col gap-3">
         {!source.ok ? (
-          <div className="rounded-md border border-status-critical/40 bg-status-critical/5 p-2">
+          <div className="inset-surface rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
             <p className="text-sm text-status-critical-ink">
               {firstLine(source.error) || t("error.load")}
             </p>
@@ -229,9 +229,9 @@ export function QuotaDisabledCard({
   return (
     <Card
       data-slot="quota-disabled-card"
-      className="flex min-w-0 flex-col gap-2 border-dashed py-3"
+      className="flex min-w-0 flex-col border-dashed [--card-inset:var(--space-related)]"
     >
-      <CardHeader className="gap-1.5 px-3">
+      <CardHeader className="gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span
             className="min-w-0 truncate text-sm font-semibold text-muted-foreground"
@@ -279,7 +279,7 @@ export function QuotaDisabledCard({
         </div>
       </CardHeader>
 
-      <CardContent className="flex flex-col gap-2 px-3">
+      <CardContent className="flex flex-col gap-3">
         <p className="text-xs text-muted-foreground">{t("card.disabled_hint")}</p>
         {source.note && (
           <p className="border-t border-dashed border-border pt-1.5 text-xs text-muted-foreground">

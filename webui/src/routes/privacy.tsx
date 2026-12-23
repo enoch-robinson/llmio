@@ -43,7 +43,7 @@ const list = (v: string) =>
     .filter(Boolean)
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
-const columns = 'grid gap-4 sm:grid-cols-2'
+const columns = 'grid gap-3 sm:grid-cols-2'
 
 // A link identifies an array position in one version only. Reload by name.
 function selectPolicyIndex(policies: Policy[], currentName: string | undefined, search: string, version: number) {
@@ -210,11 +210,11 @@ function PolicyEditor({
     return name === code ? code : `${name} (${code})`
   }
   return (
-    <Card className="gap-4 py-5">
-      <CardHeader className="px-4">
+    <Card>
+      <CardHeader>
         <CardTitle className="flex items-center gap-2"><ListFilter className="size-4 text-muted-foreground" />{t('scope')}<Help label={t('scopeHelp')}>{t('bindingHint')}</Help></CardTitle>
       </CardHeader>
-      <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
+      <CardContent className="grid min-w-0 grid-cols-1 gap-3">
         <div className={columns}>
           <label className={label}>
             {t('name')}
@@ -244,7 +244,7 @@ function PolicyEditor({
           </div>
         </PrivacySection>
         <PolicyControls expert policy={p} change={change} domains={domains} audit={audit} onRegister={onRegister} onAudit={onAudit}>
-            <label className="flex items-center justify-between gap-4 text-sm">
+            <label className="flex items-center justify-between gap-3 text-sm">
               {t('unlabeled_credentials')}
               <Switch checked={!!p.unlabeled_credentials} onCheckedChange={on => change({ unlabeled_credentials: on })} />
             </label>
@@ -297,9 +297,9 @@ function PolicyEditor({
             </div>
           </PrivacySection>
         </PolicyControls>
-        <div className="grid min-w-0 grid-cols-1 gap-2">
+        <div className="grid min-w-0 grid-cols-1 gap-3">
           <PrivacySection icon={ScanSearch} title={t('advancedDetection')} count={Number(!!p.ocr)}>
-            <label className="flex items-center justify-between gap-4 text-sm">
+            <label className="flex items-center justify-between gap-3 text-sm">
               {t('ocr')}
               <Switch checked={!!p.ocr} onCheckedChange={on => change({ ocr: on })} />
             </label>
@@ -499,7 +499,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
           </Button></>}
         </div>
       </CardHeader>
-      <CardContent className="grid min-w-0 grid-cols-1 gap-4 [&>[data-slot=table-container]]:overflow-x-auto">
+      <CardContent className="grid min-w-0 grid-cols-1 gap-3 [&>[data-slot=table-container]]:overflow-x-auto">
         {!overview && <>
         <div className={columns}>
           <Choice label={t('filter')} value={field} options={filters}
@@ -529,7 +529,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
         {failed && <p role="alert" className="text-destructive">{t('error')}</p>}
         {!failed && !stats && <Loading />}
         {stats?.checked === 0 && <p className={muted}>{t('empty')}</p>}
-        <dl className="flex flex-wrap gap-x-8 gap-y-3 border-y py-4">
+        <dl className="flex flex-wrap gap-x-9 gap-y-3 border-y py-3">
           {(['checked', 'sensitive', 'masked', 'blocked', 'uninspectable', 'partial', 'restored', 'lost'] as const).map((k) => (
             <div key={k}>
               <dt className={muted}>{t(k)}</dt>
@@ -725,7 +725,7 @@ function RollbackImpact({ published, target, pending }: { published: Snapshot; t
   return (
     <span className="grid gap-3 text-start">
       <span>{t('confirm')}</span>
-      <span className="grid gap-1 rounded-md bg-muted p-3">
+      <span className="inset-surface grid gap-1 rounded-md bg-muted p-3">
         <strong className="text-foreground">v{published.version} → v{target.version}</strong>
         <span>{t('settings')} · {published.config.policies.length} → {target.policies.length}</span>
         <span>{t('trusted')} · {published.config.destinations?.length ?? 0} → {target.destinations?.length ?? 0}</span>
@@ -862,7 +862,7 @@ export default function PrivacyPage() {
   }
   if (failed)
     return (
-      <div role="alert" className="grid justify-items-start gap-4 p-6">
+      <div role="alert" className="grid justify-items-start gap-3 p-6">
         {t('loadError')}
         <Button variant="outline" onClick={() => void (snapshot ? load(false, publishedName) : load(false))}>
           {t('reload')}
@@ -955,7 +955,7 @@ export default function PrivacyPage() {
         </div>
       </PageHeader>
       <PageContent>
-        {conflict && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-status-warning p-3 text-sm">
+        {conflict && <div role="alert" className="inset-surface mb-3 flex flex-wrap items-center gap-2 rounded-md border border-status-warning p-3 text-sm">
           <span>{t('conflict')}</span>
           <Button variant="outline" disabled={busy || reloading} onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}>{t('reloadLatest')}</Button>
         </div>}
@@ -971,7 +971,7 @@ export default function PrivacyPage() {
             }}>{t('domain')} #{badLabel.provider_id}</Button>
           <span id="privacy-domain-format">{t('domainFormat')}</span>
         </div>}
-        {pending && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2 text-sm">
+        {pending && <div role="status" className="inset-surface mb-3 flex flex-wrap items-center gap-1.5 rounded-md bg-muted px-3 py-1.5 text-sm">
           <Badge variant="outline">{t('unsaved')}</Badge>
           {jsonDraft !== undefined ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
             : <span className="min-w-0 break-words">{changed.join(' · ')}</span>}
@@ -987,9 +987,9 @@ export default function PrivacyPage() {
           </TabsList>
           <TabsContent
             value="settings"
-            className="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
+            className="grid min-w-0 grid-cols-1 items-start gap-(--space-block) lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
           >
-            <section className="grid min-w-0 grid-cols-1 gap-4">
+            <section className="grid min-w-0 grid-cols-1 gap-3">
               <Tabs value={view} onValueChange={v => setView(v as typeof view)}>
                 <TabsList className="grid h-auto w-full grid-cols-3">
                   {(['baseline', 'objects', 'expert'] as const).map(k => (
@@ -997,11 +997,11 @@ export default function PrivacyPage() {
                   ))}
                 </TabsList>
                 <TabsContent value="baseline" className="mt-2">
-                  <Card inert={jsonDraft !== undefined} className="gap-4 py-5">
-                    <CardHeader className="px-4">
+                  <Card inert={jsonDraft !== undefined}>
+                    <CardHeader>
                       <p className={muted}>{t('baselineHint')}</p>
                     </CardHeader>
-                    <CardContent className="grid min-w-0 grid-cols-1 gap-4 px-4">
+                    <CardContent className="grid min-w-0 grid-cols-1 gap-3">
                       {globals.length > 1 && (
                         <Choice label={t('settings')} value={String(baseIndex)}
                           options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
@@ -1029,8 +1029,8 @@ export default function PrivacyPage() {
                     </Button>
                   ))}
                 </TabsContent>
-                <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-4">
-                  <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-4">
+                <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-3">
+                  <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-3">
                   {index < 0 && <p role="alert" className="text-sm text-status-warning-ink">{t('expiredLink')}</p>}
                   <div className="flex flex-wrap gap-2">
                     <Choice className="min-w-32 flex-1" label={t('settings')} value={index < 0 ? '' : String(index)}
@@ -1072,7 +1072,7 @@ export default function PrivacyPage() {
                 </TabsContent>
               </Tabs>
             </section>
-            <aside className="grid min-w-0 grid-cols-1 gap-4">
+            <aside className="grid min-w-0 grid-cols-1 gap-3">
               <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} hidden={jsonDraft !== undefined}
                 inert={jsonDraft !== undefined} className="min-w-0 rounded-lg focus-visible:outline-ring">
                 <Inspector config={config} routes={snapshot.routes} />

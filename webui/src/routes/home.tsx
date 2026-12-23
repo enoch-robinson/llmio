@@ -157,7 +157,7 @@ export default function Home() {
         <div
           role="radiogroup"
           aria-label={t("home:range.label")}
-          className="grid w-full grid-cols-2 items-center gap-0.5 rounded-md border border-border bg-background p-0.5 min-[380px]:flex min-[380px]:w-auto"
+          className="segment-frame grid w-full grid-cols-2 items-center border border-border bg-background min-[380px]:flex min-[380px]:w-auto"
         >
           {HOME_RANGES.map((key) => {
             const active = range === key
@@ -171,8 +171,8 @@ export default function Home() {
                 size="sm"
                 className={
                   active
-                    ? "h-7 bg-accent px-2.5 text-xs text-accent-foreground"
-                    : "h-7 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                    ? "bg-accent px-2.25 text-xs text-accent-foreground"
+                    : "px-2.25 text-xs text-muted-foreground hover:text-foreground"
                 }
                 onClick={() => setPref(withHomeRange(prefs, key))}
               >
@@ -212,7 +212,7 @@ export default function Home() {
       </PageHeader>
 
       {stats?.truncated && (
-        <div className="flex items-start gap-2 rounded-md border border-border bg-accent/40 px-3 py-2 text-sm">
+        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
           <span>{t("home:truncated_warning")}</span>
         </div>
@@ -221,7 +221,7 @@ export default function Home() {
       {/* 已经有数据时失败不清屏：下面画的仍是上一次的结果，因此要说清这件事，
           而不是让用户以为看到的是刚切过去的那个时间范围。 */}
       {loadError && stats && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-status-critical/40 bg-status-critical/5 px-3 py-2 text-sm">
+        <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3 text-sm">
           <AlertTriangle className="size-4 shrink-0 text-status-critical-ink" aria-hidden="true" />
           <span className="text-status-critical-ink">{t("home:error.stale")}</span>
           <span className="reading min-w-0 flex-1 truncate text-xs text-muted-foreground" title={loadError}>
@@ -266,7 +266,7 @@ export default function Home() {
             <KpiRow stats={stats!} />
 
             {stats!.kpi.mixedCurrency && (
-              <div className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-sm">
+              <div className="inset-surface flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-sm">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
                 <span className="text-status-warning-ink">{t("home:kpi.cost_mixed")}</span>
               </div>
@@ -362,8 +362,8 @@ function HeroRow({
   inFlightHint: string
 }) {
   return (
-    <Card className="mb-3 py-4">
-      <CardContent className="flex flex-wrap items-end gap-x-8 gap-y-2">
+    <Card className="mb-3">
+      <CardContent className="flex flex-wrap items-end gap-x-6 gap-y-3">
         <div>
           <div className="text-xs text-muted-foreground">{inFlightLabel}</div>
           {/* 比例数字而非 tnum：等宽数字在大号时看起来松散 */}
@@ -436,8 +436,8 @@ function KpiRow({ stats }: { stats: StatsResult }) {
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-8">
       {items.map((it) => (
-        <Card key={it.label} className="min-w-0 py-4">
-          <CardContent className="sm:px-4 [overflow-wrap:anywhere]">
+        <Card key={it.label} className="min-w-0">
+          <CardContent className="[overflow-wrap:anywhere]">
             <div className="text-xs text-muted-foreground">
               {it.label}
             </div>
@@ -468,7 +468,7 @@ function PercentileRow({ stats }: { stats: StatsResult }) {
     { label: t("latency.p99"), v: l.p99 },
   ]
   return (
-    <div className="mt-3 grid grid-cols-4 gap-2 border-t border-border pt-3">
+    <div className="mt-3 grid grid-cols-4 gap-1.5 border-t border-border pt-3">
       {cells.map((c) => (
         <div key={c.label}>
           <div className="text-[11px] text-muted-foreground">{c.label}</div>
@@ -505,7 +505,7 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
       <ul className="space-y-3">
         {stats.errors.slice(0, 5).map((g) => (
           <li key={g.code}>
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline justify-between gap-1.5">
               <span className="flex items-center gap-1.5 text-sm font-medium">
                 <StatusMark status="error" label={g.type} />
               </span>
@@ -513,7 +513,7 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
                 {t("home:errors.count", { count: g.count })}
               </span>
             </div>
-            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted-foreground">
+            <div className="mt-(--space-micro) flex flex-wrap gap-x-3 gap-y-(--space-micro) text-[11px] text-muted-foreground">
               {g.providers.length > 0 && (
                 <span>
                   {t("home:errors.affected_providers")}：
@@ -534,7 +534,7 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
                     <button
                       type="button"
                       onClick={() => setSampleId(s.id)}
-                      className="flex w-full items-baseline gap-2 rounded-sm text-left text-[11px] text-muted-foreground underline-offset-2 hover:underline"
+                      className="flex w-full items-baseline gap-1.5 rounded-sm text-left text-[11px] text-muted-foreground underline-offset-2 hover:underline"
                     >
                       <span className="reading shrink-0">{formatDateTime(s.createdAt)}</span>
                       <span className="truncate" title={s.error}>
@@ -560,7 +560,7 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
             granularity: "auto",
           },
         }}
-        className="mt-3 inline-flex items-center gap-1 text-xs text-primary underline-offset-2 hover:underline"
+        className="mt-3 inline-flex items-center gap-1.5 text-xs text-primary underline-offset-2 hover:underline"
       >
         {t("home:errors.view_all")}
         <ArrowUpRight className="size-3" aria-hidden="true" />
@@ -601,7 +601,7 @@ function LeaderboardCard({
   return (
     <Panel title={title}>
       {rows.length === 0 ? (
-        <p className="py-4 text-center text-xs text-muted-foreground">{empty}</p>
+        <p className="py-(--space-inset) text-center text-xs text-muted-foreground">{empty}</p>
       ) : (
         <ul className="space-y-1.5">
           {rows.map((r) => {
@@ -616,7 +616,7 @@ function LeaderboardCard({
                 <button
                   type="button"
                   onClick={() => setLogId(r.id)}
-                  className="flex w-full items-baseline justify-between gap-2 rounded-sm px-1 py-0.5 text-left text-xs hover:bg-accent"
+                  className="inset-surface flex w-full items-baseline justify-between gap-1.5 rounded-sm px-1.5 py-(--space-micro) text-left text-xs hover:bg-accent"
                 >
                   {/* 左列吃掉剩余宽度并截断，右列按内容宽度但不许`shrink-0`。
                       右列装的是错误原文（等宽字体，可达 300px 以上），

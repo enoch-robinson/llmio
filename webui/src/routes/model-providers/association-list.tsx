@@ -171,9 +171,9 @@ export function AssociationList({
         </div>
       ) : (
         <div className="h-full flex flex-col">
-          <div className="hidden sm:block flex-1 overflow-y-auto pe-2">
+          <div className="hidden sm:block flex-1 overflow-y-auto">
             <div className="w-full">
-              <Table className="min-w-[1100px]">
+              <Table className="min-w-[1100px] panel-table">
                 <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
                   <TableRow>
                     <TableHead>{t("association_table.id")}</TableHead>
@@ -270,14 +270,14 @@ export function AssociationList({
               </Table>
             </div>
           </div>
-          <div className="sm:hidden flex-1 min-h-0 overflow-y-auto px-2 py-3 divide-y divide-border">
+          <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
             {associations.map((association) => {
               const provider = providers.find(p => p.ID === association.ProviderID);
               const isAssociationEnabled = association.Status ?? false;
               const statusBars = providerStatus[association.ID];
               return (
                 <div key={association.ID} className="py-3 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start justify-between gap-1.5">
                     <div className="min-w-0 flex-1">
                       <h3 className="font-semibold text-sm truncate">{provider?.Name ?? t("association_table.unknown_provider")}</h3>
                       <p className="text-[11px] text-muted-foreground">{t("association_table.mobile.provider_type")}: {association.ProviderModel}</p>

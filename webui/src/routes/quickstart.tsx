@@ -399,7 +399,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       variant="ghost"
       size="icon"
       onClick={handleCopy}
-      className="h-7 w-7 text-muted-foreground hover:text-foreground hover:bg-accent"
+      className="size-(--control-sm) text-muted-foreground hover:text-foreground hover:bg-accent"
       aria-label={label}
       title={label}
     >
@@ -536,7 +536,7 @@ export default function Quickstart() {
 
   return (
     <PageContainer>
-      <div className="flex shrink-0 flex-col gap-1">
+      <div className="flex shrink-0 flex-col gap-1.5">
         <PageHeader title={t("title")} />
         <p className="text-sm text-muted-foreground">{t("subtitle")}</p>
       </div>
@@ -546,7 +546,7 @@ export default function Quickstart() {
           <div
             role="status"
             aria-busy="true"
-            className="rounded-xl border bg-card p-6 text-sm text-muted-foreground shadow-lg"
+            className="inset-surface rounded-lg border bg-card p-3 text-sm text-muted-foreground shadow-sm sm:p-(--space-inset)"
           >
             {t("state.loading_keys")}
           </div>
@@ -568,24 +568,24 @@ export default function Quickstart() {
             }
           />
         ) : (
-          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl lg:rounded-3xl border bg-card p-2 sm:p-4 md:p-6 shadow-lg">
-            <div className="relative grid min-w-0 gap-3 sm:gap-5 lg:gap-6 lg:grid-cols-[minmax(260px,1fr)_minmax(360px,1.6fr)]">
-              <div className="order-2 lg:order-1 flex min-w-0 flex-col gap-3 sm:gap-4 text-card-foreground">
+          <div className="inset-surface relative overflow-hidden rounded-lg border bg-card p-(--space-related) shadow-sm sm:p-(--space-inset) md:p-(--space-block)">
+            <div className="relative grid min-w-0 gap-3 sm:gap-(--space-inset) lg:grid-cols-[minmax(260px,1fr)_minmax(360px,1.6fr)] lg:gap-(--space-block)">
+              <div className="order-2 lg:order-1 flex min-w-0 flex-col gap-3 sm:gap-(--space-inset) text-card-foreground">
                 <h3 className="hidden text-base font-semibold lg:block">{t("left.title")}</h3>
 
-                <div className="space-y-2 sm:space-y-4">
-                  <div className="flex flex-col gap-1.5 sm:gap-2">
+                <div className="space-y-3">
+                  <div className="flex flex-col gap-1.5">
                     <Label className="text-[10px] sm:text-xs uppercase tracking-wide text-muted-foreground">
                       {t("controls.base_url")}
                     </Label>
-                    <div className="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2 text-[11px] sm:text-xs text-foreground/80">
+                    <div className="inset-surface flex items-center justify-between rounded-md border bg-muted/30 px-3 py-1.5 text-[11px] sm:text-xs text-foreground/80">
                       <span className="truncate">{baseUrl}</span>
                       <CopyButton text={baseUrl} label={`${t("common:actions.copy")} Base URL`} />
                     </div>
                   </div>
 
-                  <div className="flex flex-col gap-1.5 sm:gap-2">
-                    <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
                       <Label className="text-[10px] sm:text-xs uppercase tracking-wide text-muted-foreground">
                         {t("controls.api_key")}
                       </Label>
@@ -595,7 +595,8 @@ export default function Quickstart() {
                       >
                         <SelectTrigger
                           aria-label={t("controls.api_key")}
-                          className="h-7 sm:h-8 w-[160px] sm:w-[190px] text-xs"
+                          size="sm"
+                          className="w-42 max-w-full text-xs sm:w-48 [&_[data-slot=select-value]]:truncate"
                         >
                           <SelectValue placeholder={t("controls.api_key_placeholder")} />
                         </SelectTrigger>
@@ -608,7 +609,7 @@ export default function Quickstart() {
                         </SelectContent>
                       </Select>
                     </div>
-                    <div className="rounded-lg border bg-muted/30 px-3 py-2 text-[11px] sm:text-xs text-muted-foreground">
+                    <div className="inset-surface rounded-md border bg-muted/30 px-3 py-1.5 text-[11px] sm:text-xs text-muted-foreground">
                       {t("controls.api_key_env_hint", { env: API_KEY_ENV })}
                     </div>
                   </div>
@@ -616,15 +617,15 @@ export default function Quickstart() {
 
               </div>
 
-              <div className="order-1 lg:order-2 min-w-0 rounded-xl sm:rounded-2xl border bg-muted/20 p-2 sm:p-4 backdrop-blur">
-                <div className="flex flex-col gap-2 sm:gap-4">
-                  <div className="grid gap-2 sm:gap-4 grid-cols-2 sm:grid-cols-3">
-                    <div className="flex flex-col gap-1.5 sm:gap-2">
+              <div className="inset-surface order-1 lg:order-2 min-w-0 rounded-md border bg-muted/20 p-3 backdrop-blur sm:p-(--space-inset)">
+                <div className="@container flex flex-col gap-3">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 @md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                    <div className="col-span-full flex min-w-0 flex-col gap-1.5 @md:col-span-1">
                       <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                         {t("controls.api_format")}
                       </Label>
                       <Select value={apiFormat} onValueChange={(value) => setApiFormat(value as ApiFormat)}>
-                        <SelectTrigger aria-label={t("controls.api_format")} className="h-8 sm:h-9 text-[10px] sm:text-xs">
+                        <SelectTrigger aria-label={t("controls.api_format")} className="w-full text-xs [&_[data-slot=select-value]]:truncate">
                           <SelectValue placeholder={t("controls.api_format_placeholder")} />
                         </SelectTrigger>
                         <SelectContent>
@@ -637,7 +638,7 @@ export default function Quickstart() {
                       </Select>
                     </div>
 
-                    <div className="flex flex-col gap-1.5 sm:gap-2">
+                    <div className="flex flex-col gap-1.5">
                       <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                         {t("controls.model")}
                       </Label>
@@ -645,7 +646,7 @@ export default function Quickstart() {
                         <SelectTrigger
                           aria-label={t("controls.model")}
                           disabled={modelsStatus !== "ready" || formatModels.length === 0}
-                          className="h-8 sm:h-9 text-[10px] sm:text-xs"
+                          className="w-full text-xs [&_[data-slot=select-value]]:truncate"
                         >
                           <SelectValue placeholder={t("controls.model_placeholder")} />
                         </SelectTrigger>
@@ -659,11 +660,11 @@ export default function Quickstart() {
                       </Select>
                     </div>
 
-                    <div className="flex flex-col gap-1.5 sm:gap-2">
+                    <div className="flex flex-col gap-1.5">
                       <Label className="text-xs uppercase tracking-[0.2em] text-muted-foreground">
                         {t("controls.stream")}
                       </Label>
-                      <div className="flex h-8 sm:h-9 items-center">
+                      <div className="flex h-(--control-md) items-center">
                         <Switch
                           disabled={decisions}
                           checked={!decisions && stream}
@@ -677,7 +678,7 @@ export default function Quickstart() {
                     <div
                       role="status"
                       aria-busy="true"
-                      className="rounded-lg border bg-muted/30 p-4 text-xs text-muted-foreground sm:rounded-xl sm:p-5"
+                      className="inset-surface rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground"
                     >
                       {t("state.loading_models")}
                     </div>
@@ -699,8 +700,8 @@ export default function Quickstart() {
                       }
                     />
                   ) : (
-                    <div className="min-w-0 rounded-lg sm:rounded-xl border bg-muted/30 p-2 sm:p-3">
-                      <div className="mb-2 sm:mb-3 flex items-center justify-between">
+                    <div className="inset-surface min-w-0 rounded-md border bg-muted/30 p-3">
+                      <div className="mb-3 flex items-center justify-between">
                         <div className="flex flex-wrap gap-1.5">
                           {languageOptions.map((option) => (
                             <button

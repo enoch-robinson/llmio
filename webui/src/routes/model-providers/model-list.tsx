@@ -120,9 +120,9 @@ export function ModelList({
         </div>
       ) : (
         <div className="h-full flex flex-col">
-          <div className="hidden sm:block flex-1 overflow-y-auto pe-2" data-model-rows>
+          <div className="hidden sm:block flex-1 overflow-y-auto" data-model-rows>
             <div className="w-full">
-              <Table className="min-w-[1100px]">
+              <Table className="min-w-[1100px] panel-table">
                 <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
                   <TableRow>
                     <TableHead>{t("model_table.id")}</TableHead>
@@ -198,7 +198,7 @@ export function ModelList({
               </Table>
             </div>
           </div>
-          <div className="sm:hidden flex-1 min-h-0 overflow-y-auto px-2 py-3 divide-y divide-border" data-model-rows>
+          <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border" data-model-rows>
             {models.map((model) => (
               <div
                 key={model.ID}
@@ -220,9 +220,9 @@ export function ModelList({
                   order.dragOverModelId === model.ID && order.draggingModelId !== model.ID ? "bg-accent/20 rounded-md" : ""
                 }`}
               >
-                <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start justify-between gap-1.5">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-(--space-micro)">
                       <h3 className="font-semibold text-sm truncate min-w-0">{model.Name}</h3>
                       <Button
                         variant="ghost"

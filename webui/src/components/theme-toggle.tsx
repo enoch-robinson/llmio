@@ -36,7 +36,7 @@ export function ThemeToggle() {
     <div
       role="radiogroup"
       aria-label={t("header.theme_label")}
-      className="flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5"
+      className="segment-frame flex items-center border border-border bg-background"
     >
       {OPTIONS.map(({ value, icon: Icon, labelKey }, index) => {
         const active = theme === value
@@ -52,7 +52,7 @@ export function ThemeToggle() {
                 variant="ghost"
                 size="icon"
                 className={cn(
-                  "size-7 rounded-sm",
+                  "size-(--control-sm)",
                   active
                     ? "bg-accent text-accent-foreground"
                     : "text-muted-foreground hover:text-foreground"

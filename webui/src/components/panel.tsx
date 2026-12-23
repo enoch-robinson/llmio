@@ -24,7 +24,7 @@ export function Panel({
 }) {
   return (
     <Card className={cn("min-w-0", className)}>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-sm font-medium">{title}</CardTitle>
         {note && <p className="text-[11px] text-muted-foreground">{note}</p>}
       </CardHeader>
