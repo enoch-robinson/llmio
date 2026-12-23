@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -41,49 +41,150 @@ beforeEach(async () => {
 })
 
 describe("OpenCode 配置对话框", () => {
-  it("只列出 Key 允许的逻辑模型，并在预览中引用环境变量", () => {
-    renderDialog()
-
-    expect(screen.getByRole("checkbox", { name: "allowed-a" })).toBeInTheDocument()
-    expect(screen.getByRole("checkbox", { name: "allowed-b" })).toBeInTheDocument()
-    expect(screen.queryByRole("checkbox", { name: "other-model" })).not.toBeInTheDocument()
-
-    const text = preview()
-    expect(text).toContain('"$schema": "https://opencode.ai/config.json"')
-    expect(text).toContain('"env": [')
-    expect(text).toContain('"LLMIO_API_KEY"')
-    expect(text).toContain('"baseURL": "')
-    expect(text).toContain('"allowed-a": {}')
-    expect(text).toContain('"allowed-b": {}')
-    expect(text).toContain('"model": "llmio/allowed-a"')
-    expect(text).not.toContain("other-model")
-  })
-
-  it("切换协议会切换 OpenCode 运行时 package", async () => {
+  it("下载合并副本只使用本地 Blob，不把原配置发往服务器", async () => {
     const user = userEvent.setup()
     renderDialog()
+    const network = vi.spyOn(globalThis, "fetch")
+    const xhr = vi.spyOn(XMLHttpRequest.prototype, "send")
+    const create = vi.fn(() => "blob:opencode-test")
+    let download = ""
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      download = this.download
+    })
+    const NativeURL = URL
+    vi.stubGlobal("URL", class extends NativeURL {
+      static createObjectURL = create
+      static revokeObjectURL = vi.fn()
+    })
+    try {
+      await user.click(screen.getByText(/在本地合并已有配置/))
+      const source = '{"model":"old/old","providers":{"old":{"apiKey":"fixture-private"}}}'
+      const file = new File([source], "opencode.json")
+      Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode(source).buffer })
+      await user.upload(screen.getByLabelText(/在本地合并已有配置/), file)
+      await user.click(await screen.findByRole("button", { name: "确认并下载合并副本" }))
+      expect(create).toHaveBeenCalledWith(expect.any(Blob))
+      expect(download).toBe("opencode.merged.jsonc")
+      expect(network).not.toHaveBeenCalled()
+      expect(xhr).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      network.mockRestore()
+      xhr.mockRestore()
+      click.mockRestore()
+    }
+  })
+  it("本地合并只预览新增项，改选协议后丢弃旧副本，同名时拒绝覆盖", async () => {
+    const user = userEvent.setup()
+    renderDialog()
+    const select = async (source: string) => {
+      await user.click(screen.getByText(/在本地合并已有配置/))
+      const file = new File([source], "opencode.jsonc")
+      Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode(source).buffer })
+      await user.upload(screen.getByLabelText(/在本地合并已有配置/), file)
+    }
+    await select('{"providers":{"existing":{"apiKey":"dummy-key"}}}')
+    expect(await screen.findByText(/仅新增 providers.llmio-team-a/)).toBeVisible()
+    expect(screen.queryByText(/dummy-key/)).toBeNull()
+    await user.click(screen.getByRole("radio", { name: "Chat Completions" }))
+    expect(screen.queryByText(/确认并下载/)).toBeNull()
+    await select('{"providers":{"llmio-team-a":{}}}')
+    expect(await screen.findByRole("alert")).toHaveTextContent("已存在 llmio-team-a")
+    expect(screen.queryByText(/确认并下载/)).toBeNull()
+  })
 
-    expect(preview()).toContain("@opencode/ai/providers/openai-compatible/responses")
+  it("默认使用 Key 名称和建议 ID，生成单个提供商片段且引用环境变量", () => {
+    renderDialog()
+
+    expect(screen.getByLabelText("提供商名称")).toHaveValue("team-a")
+    expect(screen.getByLabelText("提供商 ID")).toHaveValue("llmio-team-a")
+
+    const text = preview()
+    expect(text).toContain('"llmio-team-a":')
+    expect(text).toContain('"name": "team-a"')
+    expect(text).toContain('"LLMIO_TEAM_A_API_KEY"')
+    expect(text).toContain('"baseURL": "')
+    expect(text).toContain('"format": "litellm"')
+    expect(text).not.toContain("sk-")
+    expect(screen.getByText(/不要覆盖同名的提供商 ID/)).toBeInTheDocument()
+    expect(screen.getByText(/\/connect/)).toBeInTheDocument()
+    expect(screen.getByText(/\/models/)).toBeInTheDocument()
+  })
+
+  it("只读列出 Key 允许的模型名和数量，可展开查看", async () => {
+    const user = userEvent.setup()
+    renderDialog({ availableModels: {
+      responses: ["allowed-a", "allowed-b", "other-model"], chat: [],
+      metadata: { chat: {}, responses: {
+        "allowed-a": { context: 128000, output: 8192, tools: true, efforts: ["low", "high"], default_effort: "high" },
+      } },
+    } })
+
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(screen.queryByText("allowed-a")).not.toBeInTheDocument()
+    expect(screen.queryByText("other-model")).not.toBeInTheDocument()
+
+    const toggle = screen.getByRole("button", { name: "2 个模型" })
+    await user.click(toggle)
+
+    expect(await screen.findByText("allowed-a")).toBeInTheDocument()
+    expect(screen.getByText(/上下文 128000 · 输出 8192 · 工具调用 · low \/ high \(默认\)/)).toBeVisible()
+    expect(screen.getByText("allowed-b")).toBeInTheDocument()
+    expect(screen.queryByText("other-model")).not.toBeInTheDocument()
+  })
+
+  it("修改名称会更新建议 ID，手动修改 ID 后保持独立", async () => {
+    const user = userEvent.setup()
+    renderDialog()
+    const name = screen.getByLabelText("提供商名称")
+    const id = screen.getByLabelText("提供商 ID")
+
+    await user.clear(name)
+    await user.type(name, "Team B")
+    expect(id).toHaveValue("llmio-team-b")
+
+    await user.clear(id)
+    await user.type(id, "llmio-custom")
+    await user.type(name, " 2")
+    expect(id).toHaveValue("llmio-custom")
+  })
+
+  it("切换协议会切换提供商片段适配器和发现路径", async () => {
+    const user = userEvent.setup()
+    renderDialog()
+    const before = preview()
 
     await user.click(screen.getByRole("radio", { name: "Chat Completions" }))
 
-    await waitFor(() =>
-      expect(preview()).not.toContain("/responses")
-    )
+    await waitFor(() => expect(preview()).not.toBe(before))
+    expect(preview()).toContain("@opencode/ai/providers/openai-compatible")
+    expect(preview()).not.toContain("/responses")
+    expect(preview()).toContain("/discovery/chat/model/info")
   })
 
-  it("取消勾选默认模型后，从剩余模型中选择默认模型", async () => {
+  it("拒绝无效 ID 和包含花括号的名称，并禁用复制", async () => {
     const user = userEvent.setup()
     renderDialog()
+    const id = screen.getByLabelText("提供商 ID")
 
-    await user.click(screen.getByRole("checkbox", { name: "allowed-a" }))
+    await user.clear(id)
+    await user.type(id, "OpenAI")
+    expect(await screen.findByRole("alert")).toHaveTextContent("提供商 ID 必须是 llmio")
+    expect(id).toHaveAttribute("aria-invalid", "true")
+    expect(screen.getByRole("dialog").querySelector("pre")).toBeNull()
+    expect(screen.getByRole("button", { name: /复制提供商片段/ })).toBeDisabled()
 
-    await waitFor(() => expect(preview()).not.toContain('"allowed-a": {}'))
-    expect(preview()).toContain('"allowed-b": {}')
-    expect(preview()).toContain('"model": "llmio/allowed-b"')
+    await user.clear(id)
+    await user.type(id, "llmio-ok")
+    const name = screen.getByLabelText("提供商名称")
+    await user.clear(name)
+    fireEvent.change(name, { target: { value: "bad{env:KEY}" } })
+    expect(await screen.findByRole("alert")).toHaveTextContent("提供商名称须为")
+    expect(name).toHaveAttribute("aria-invalid", "true")
+    expect(screen.getByRole("button", { name: /复制提供商片段/ })).toBeDisabled()
   })
 
-  it("拒绝 URL 内嵌凭证，并禁用复制和下载", async () => {
+  it("拒绝 URL 内嵌凭证，并禁用复制", async () => {
     const user = userEvent.setup()
     renderDialog()
 
@@ -94,47 +195,20 @@ describe("OpenCode 配置对话框", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("访问地址不能包含用户名或密码")
     expect(input).toHaveAttribute("aria-invalid", "true")
     expect(screen.getByRole("dialog").querySelector("pre")).toBeNull()
-    expect(screen.getByRole("button", { name: /复制配置/ })).toBeDisabled()
-    expect(screen.getByRole("button", { name: /下载配置/ })).toBeDisabled()
+    expect(screen.getByRole("button", { name: /复制提供商片段/ })).toBeDisabled()
   })
 
-  it("复制和下载使用生成的配置文本", async () => {
+  it("复制提供商片段使用生成的片段文本", async () => {
     const user = userEvent.setup()
-    const createObjectURL = vi.fn(() => "blob:opencode")
-    const revokeObjectURL = vi.fn()
-    const originalCreate = URL.createObjectURL
-    const originalRevoke = URL.revokeObjectURL
-    Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true })
-    Object.defineProperty(URL, "revokeObjectURL", { value: revokeObjectURL, configurable: true })
-    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {})
-
     renderDialog()
     const expected = preview()
 
-    await user.click(screen.getByRole("button", { name: /复制配置/ }))
-    await waitFor(() =>
-      expect(copyToClipboard).toHaveBeenCalledWith(expected)
-    )
-
-    await user.click(screen.getByRole("button", { name: /下载配置/ }))
-    expect(createObjectURL).toHaveBeenCalledWith(expect.any(Blob))
-    expect(clickSpy).toHaveBeenCalled()
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:opencode")
-
-    clickSpy.mockRestore()
-    Object.defineProperty(URL, "createObjectURL", { value: originalCreate, configurable: true })
-    Object.defineProperty(URL, "revokeObjectURL", { value: originalRevoke, configurable: true })
+    await user.click(screen.getByRole("button", { name: /复制提供商片段/ }))
+    await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(expected))
+    expect(screen.queryByRole("button", { name: /下载/ })).not.toBeInTheDocument()
   })
 
-  it("全部允许的 Key 可以选择所有可用模型", () => {
-    renderDialog({ allowAll: true, keyModels: null })
-
-    expect(screen.getByRole("checkbox", { name: "allowed-a" })).toBeInTheDocument()
-    expect(screen.getByRole("checkbox", { name: "other-model" })).toBeInTheDocument()
-    expect(within(screen.getByRole("dialog")).getAllByRole("checkbox")).toHaveLength(3)
-  })
-
-  it("按当前协议选用对应的模型发现结果，切换协议同步更新", async () => {
+  it("全部允许的 Key 列出所有模型，分批按协议更新数量", async () => {
     const user = userEvent.setup()
     renderDialog({
       allowAll: true,
@@ -145,23 +219,25 @@ describe("OpenCode 配置对话框", () => {
       },
     })
 
-    expect(screen.getByRole("checkbox", { name: "responses-only" })).toBeInTheDocument()
-    expect(screen.getByRole("checkbox", { name: "shared" })).toBeInTheDocument()
-    expect(screen.queryByRole("checkbox", { name: "chat-only" })).not.toBeInTheDocument()
-    expect(preview()).toContain('"responses-only": {}')
-    expect(preview()).toContain('"shared": {}')
-    expect(preview()).not.toContain("chat-only")
+    const openToggle = async (name: string) => {
+      const button = await screen.findByRole("button", { name })
+      await user.click(button)
+      return button
+    }
+
+    await openToggle("2 个模型")
+    expect(screen.getByText("responses-only")).toBeInTheDocument()
+    expect(screen.getByText("shared")).toBeInTheDocument()
+    expect(screen.queryByText("chat-only")).not.toBeInTheDocument()
 
     await user.click(screen.getByRole("radio", { name: "Chat Completions" }))
-
-    expect(await screen.findByRole("checkbox", { name: "chat-only" })).toBeInTheDocument()
-    expect(screen.queryByRole("checkbox", { name: "responses-only" })).not.toBeInTheDocument()
-    // 共同模型保留选择；仅在旧选择完全失效时才回退到全部新候选
-    await waitFor(() => expect(preview()).toContain('"shared": {}'))
-    expect(preview()).not.toContain("responses-only")
+    expect(await screen.findByRole("button", { name: "2 个模型" })).toBeInTheDocument()
+    expect(await screen.findByText("chat-only")).toBeInTheDocument()
+    expect(screen.queryByText("responses-only")).not.toBeInTheDocument()
   })
 
-  it("设备白名单仍限制协议清单里出现的模型", () => {
+  it("设备白名单仍限制协议清单里出现的模型", async () => {
+    const user = userEvent.setup()
     renderDialog({
       allowAll: false,
       keyModels: ["allowed-a"],
@@ -171,27 +247,38 @@ describe("OpenCode 配置对话框", () => {
       },
     })
 
-    expect(screen.getByRole("checkbox", { name: "allowed-a" })).toBeInTheDocument()
-    expect(screen.queryByRole("checkbox", { name: "other-model" })).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "1 个模型" }))
+    expect(await screen.findByText("allowed-a")).toBeInTheDocument()
+    expect(screen.queryByText("other-model")).not.toBeInTheDocument()
   })
 
-  it("所选协议没有可用模型时禁止导出", async () => {
+  it("加载中显示状态，不说没有模型", () => {
+    renderDialog({ modelsLoading: true, availableModels: { responses: [], chat: [] } })
+
+    expect(screen.getByRole("status")).toHaveTextContent("正在加载模型列表")
+    expect(screen.queryByText("当前 Key 没有可用的逻辑模型。")).not.toBeInTheDocument()
+  })
+
+  it("加载失败显示错误并可重试", async () => {
     const user = userEvent.setup()
+    const retry = vi.fn()
     renderDialog({
-      allowAll: true,
-      keyModels: null,
-      availableModels: {
-        responses: ["responses-only"],
-        chat: [],
-      },
+      availableModels: { responses: [], chat: [] },
+      modelsError: "模型服务不可用",
+      onRetryModels: retry,
     })
-    expect(preview()).toContain('"responses-only": {}')
 
-    await user.click(screen.getByRole("radio", { name: "Chat Completions" }))
+    expect(screen.getByText("模型列表加载失败")).toBeInTheDocument()
+    expect(screen.getByText("模型服务不可用")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /重试/ }))
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
 
-    expect(await screen.findByText("当前 Key 没有可用的逻辑模型。")).toBeInTheDocument()
-    expect(screen.getByRole("dialog").querySelector("pre")).toBeNull()
-    expect(screen.getByRole("button", { name: /复制配置/ })).toBeDisabled()
-    expect(screen.getByRole("button", { name: /下载配置/ })).toBeDisabled()
+  it("空模型仍保留可复制的提供商片段", () => {
+    renderDialog({ availableModels: { responses: [], chat: [] } })
+
+    expect(screen.getByText("当前 Key 没有可用的逻辑模型。")).toBeInTheDocument()
+    expect(preview()).toContain('"llmio-team-a":')
+    expect(screen.getByRole("button", { name: /复制提供商片段/ })).toBeEnabled()
   })
 })

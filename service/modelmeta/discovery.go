@@ -41,6 +41,7 @@ func (m *Manager) LookupDiscovery(q Query, policy models.ModelAutofillPolicy) (E
 
 	var merged Entry
 	found := false
+	reasoningLocked := false
 	for _, snapshot := range snapshots {
 		if !sourceEligibleForHost(snapshot.name, baseHost) {
 			continue
@@ -53,12 +54,21 @@ func (m *Manager) LookupDiscovery(q Query, policy models.ModelAutofillPolicy) (E
 		if !ok {
 			continue
 		}
+		entryLocked := applyOfficialReasoning(&entry, q.ProviderType)
 		if !found {
 			merged = cloneEntry(entry)
 			found = true
+			reasoningLocked = entryLocked
 			continue
 		}
+		if reasoningLocked {
+			// 已按协议约束，后续来源只能补其他字段。
+			entry.Reasoning, entry.ReasoningEfforts, entry.DefaultReasoningEffort = nil, nil, ""
+		}
 		fillMissingEntry(&merged, entry)
+		if entryLocked {
+			reasoningLocked = true
+		}
 	}
 	return merged, found
 }

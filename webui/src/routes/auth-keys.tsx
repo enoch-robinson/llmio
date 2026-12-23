@@ -157,9 +157,6 @@ export default function AuthKeysPage() {
   const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
   const [authKeys, setAuthKeys] = useState<AuthKey[]>([]);
   const [models, setModels] = useState<Model[]>([]);
-  const modelLimits = useMemo(() => new Map(models.map(model => [
-    model.Name, { context: model.discovery?.context_limit, output: model.discovery?.output_limit },
-  ])), [models]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -183,11 +180,13 @@ export default function AuthKeysPage() {
   const [openCodeKey, setOpenCodeKey] = useState<AuthKey | null>(null);
   const [openCodeModels, setOpenCodeModels] = useState<OpenCodeModels>({ responses: [], chat: [] });
   const [openCodeError, setOpenCodeError] = useState<string | null>(null);
+  const [openCodeLoading, setOpenCodeLoading] = useState(false);
   const openCodeRequest = useRef(0);
   const loadOpenCodeModels = useCallback(async (keyId: number) => {
     const request = ++openCodeRequest.current;
     setOpenCodeError(null);
     setOpenCodeModels({ responses: [], chat: [] });
+    setOpenCodeLoading(true);
     try {
       const result = await getOpenCodeModels(keyId);
       if (request !== openCodeRequest.current) return;
@@ -195,6 +194,8 @@ export default function AuthKeysPage() {
     } catch (error) {
       if (request !== openCodeRequest.current) return;
       setOpenCodeError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (request === openCodeRequest.current) setOpenCodeLoading(false);
     }
   }, []);
 
@@ -790,6 +791,7 @@ export default function AuthKeysPage() {
           onOpenChange={(nextOpen) => {
             if (!nextOpen) {
               openCodeRequest.current += 1;
+              setOpenCodeLoading(false);
               setOpenCodeKey(null);
             }
           }}
@@ -797,7 +799,7 @@ export default function AuthKeysPage() {
           allowAll={openCodeKey.AllowAll}
           keyModels={openCodeKey.Models}
           availableModels={openCodeModels}
-          limits={modelLimits}
+          modelsLoading={openCodeLoading}
           modelsError={openCodeError}
           onRetryModels={() => loadOpenCodeModels(openCodeKey.ID)}
         />

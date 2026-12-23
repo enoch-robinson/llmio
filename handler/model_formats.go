@@ -103,6 +103,9 @@ func liteLLMModel(m service.PublicModel) gin.H {
 	if len(m.ReasoningEfforts) > 0 {
 		info["reasoning_efforts"] = m.ReasoningEfforts
 	}
+	if m.ReasoningEfforts != nil {
+		info["reasoning_effort_levels"] = m.ReasoningEfforts
+	}
 	if m.DefaultReasoningEffort != "" {
 		info["default_reasoning_effort"] = m.DefaultReasoningEffort
 	}

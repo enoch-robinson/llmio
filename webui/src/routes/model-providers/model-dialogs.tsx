@@ -43,6 +43,8 @@ import {
   type ModelFormValues,
 } from "@/routes/model-providers/use-model-editor"
 import { ModelDiscoveryFields } from "@/routes/model-providers/model-discovery-fields"
+import { useModelMetadataPreview } from "@/routes/model-providers/use-model-metadata-preview"
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 
 type ModelFormDialogProps = {
   open: boolean
@@ -65,11 +67,14 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
   const { t } = useTranslation(["models", "common"])
   const { t: tModels } = useTranslation("models")
   const schema = useMemo(() => createModelEditSchema(tModels), [tModels])
+  const returnFocus = useDialogReturnFocus()
   const [discoveryOpen, setDiscoveryOpen] = useState(false)
   const form = useForm<ModelFormValues>({
     resolver: zodResolver(schema),
     defaultValues: emptyModelForm,
   })
+  const watchedName = form.watch("name")
+  const metadataPreview = useModelMetadataPreview(open, watchedName)
 
   useEffect(() => {
     if (open) {
@@ -84,7 +89,7 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto">
+      <DialogContent {...returnFocus} className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{editingModel ? t("model_form.edit_title") : t("model_form.add_title")}</DialogTitle>
           <DialogDescription>
@@ -235,7 +240,11 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
               )}
             />
 
-            <ModelDiscoveryFields open={discoveryOpen} onOpenChange={setDiscoveryOpen} />
+            <ModelDiscoveryFields
+              open={discoveryOpen}
+              onOpenChange={setDiscoveryOpen}
+              metadata={metadataPreview}
+            />
 
             {!editingModel && <PrivacyAfterCreate />}
             <DialogFooter>

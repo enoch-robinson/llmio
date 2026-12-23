@@ -504,28 +504,29 @@ Set an OpenAI-compatible base URL to `http://localhost:7070/v1` or `/openai/v1`.
 
 Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. Responses routes that can enter the Chat pool constrain its automatic limits without adding Chat features. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
 
-**OpenCode V2**: configure a custom provider in `opencode.json` without listing individual models. Set `LLMIO_KEY` to a gateway key that can access the models.
+**OpenCode V2**: in API key management, copy the OpenCode provider fragment into the existing `providers` object. Use an unused ID; don't replace your file. Alternatively, select `opencode.json` or `opencode.jsonc` for a local browser merge. The downloaded copy retains existing credentials; keep it private. Set the environment variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) and choose a model in `/models` without changing your configured default.
 
 ```json
 {
   "providers": {
     "llmio": {
       "name": "LLMIO",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "env": ["LLMIO_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible/responses",
+      "env": ["LLMIO_API_KEY"],
       "settings": {"baseURL": "http://localhost:7070/v1"},
-      "discovery": {"format": "openrouter"}
+      "discovery": {"format": "litellm", "path": "/v1/discovery/responses/model/info"}
     }
   }
 }
 ```
 
-OpenCode v2.6.7 recognized tools, images, PDF, limits and published prices with both `openrouter` and `litellm`. For custom reasoning levels, prefer `openrouter`: it recognized the configured `high/xhigh` pair in testing. With `litellm` the same client generated `low/medium/high` from `supports_reasoning` instead. Advertising efforts, defaults and endpoints does not change client requests or translate protocols.
+For Chat Completions use `@opencode/ai/providers/openai-compatible` and `/v1/discovery/chat/model/info`. The path is host-relative; include any reverse proxy prefix. Both endpoints filter by key and protocol. OpenCode 2.6.7 recognized context and output limits and `reasoning_effort_levels`. Model changes require no config edits, but [periodic refresh](https://opencode.ai/docs/providers#gateway-model-discovery) can lag. Static `models` entries take precedence, so use a new provider ID and a dedicated environment variable when migrating. Only use trusted gateway URLs.
 
 Use `openai` for ID-only discovery. For an unfamiliar logical ID, this format ignored the 72,000 context and 7,000 output limits returned by `/models` and displayed client defaults of 200,000 and 32,000. The other two formats may also display client defaults when the gateway omits limits.
 
 **Automatic metadata and overrides**
 
+- When adding or editing a model, the console previews reference capabilities by name via `POST /api/model-meta/resolve`. It uses enabled general catalogs and verified model rules. Previews never become manual overrides or published prices. Unrecognized aliases are still allowed. Actual discovery depends on routes, protocol and manual overrides. The OpenCode endpoints explicitly return an empty effort list when no levels can be advertised, suppressing generic client variants.
 - At startup and every 15 minutes, when routes are enabled and model autofill is on, LLMIO checks the models.dev and LiteLLM sources selected in `model_autofill_policy.sources`. It fetches full public catalogs in the background without sending model names or credentials. Snapshots are cached for 24 hours and retained on refresh failure. Cold starts serve configured capabilities and overrides immediately. Set `LLMIO_DISCOVERY_AUTO=false` to disable discovery prefetch and enrichment independently of the association form.
 - Only strong provider and model matches qualify. For enabled routes including backups, take the smallest context and output limits independently; an unknown value prevents an automatic claim for that limit. PDF, reasoning and efforts require common support, defaults must agree, and translated protocols do not automatically advertise PDF or reasoning. Tools, vision and structured output follow route settings, favoring combinations on a single route in that order. Discovery is not a live health check.
 - Expand public discovery settings in the model editor to override individual fields. Clear a field to restore automatic values. `reasoning_efforts` accepts `none/minimal/low/medium/high/xhigh/max`; a nonempty list implies reasoning and must include the default, if given. Do not specify efforts with reasoning disabled.

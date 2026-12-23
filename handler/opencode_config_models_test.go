@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +16,69 @@ import (
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
+
+func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
+	setupOpenCodeModelsDB(t)
+	for _, name := range []string{"chat", "responses", "hidden"} {
+		style := consts.StyleOpenAIRes
+		if name == "chat" {
+			style = consts.StyleOpenAI
+		}
+		m := seedOpenCodeModel(t, name, 1)
+		if err := models.DB.Model(&m).Update("discovery", `{"reasoning_efforts":["low","high"],"default_reasoning_effort":"high"}`).Error; err != nil {
+			t.Fatal(err)
+		}
+		seedOpenCodeRoute(t, m.ID, seedOpenCodeProvider(t, name, style).ID, "internal-only", true)
+	}
+	for _, mode := range []string{"chat", "responses"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		ctx := context.WithValue(context.Background(), consts.ContextKeyAllowAllModel, false)
+		ctx = context.WithValue(ctx, consts.ContextKeyAllowModels, []string{"chat", "responses"})
+		c.Request = httptest.NewRequestWithContext(ctx, "GET", "/?endpoints=responses", nil)
+		OpenCodeDiscovery(mode == "responses")(c)
+		var result struct {
+			Data []struct {
+				Name string `json:"model_name"`
+				Info struct {
+					Mode   string   `json:"mode"`
+					Levels []string `json:"reasoning_effort_levels"`
+				} `json:"model_info"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Data) != 1 ||
+			result.Data[0].Name != mode || result.Data[0].Info.Mode != mode ||
+			!slices.Equal(result.Data[0].Info.Levels, []string{"low", "high"}) ||
+			strings.Contains(w.Body.String(), "internal-only") || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("%s: %s", mode, w.Body.String())
+		}
+	}
+	key := seedOpenCodeAuthKey(t, "preview", "preview-secret", true, nil, false, []string{"chat", "responses"})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = gin.Params{{Key: "id", Value: uintString(key.ID)}}
+	c.Request = httptest.NewRequest("GET", "/?details=1", nil)
+	GetOpenCodeModels(c)
+	var preview struct {
+		Data struct {
+			Metadata map[string]map[string]struct {
+				Efforts []string `json:"efforts"`
+				Tools   bool     `json:"tools"`
+			} `json:"metadata"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil ||
+		strings.Contains(w.Body.String(), "hidden") || strings.Contains(w.Body.String(), "secret") ||
+		strings.Contains(w.Body.String(), "internal-only") {
+		t.Fatalf("unsafe or invalid preview: %s", w.Body.String())
+	}
+	for _, mode := range []string{"chat", "responses"} {
+		details := preview.Data.Metadata[mode]
+		if len(details) != 1 || !details[mode].Tools || !slices.Equal(details[mode].Efforts, []string{"low", "high"}) {
+			t.Fatalf("wrong preview for %s: %s", mode, w.Body.String())
+		}
+	}
+}
 
 type openCodeModelsResponse struct {
 	Code    int    `json:"code"`

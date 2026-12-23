@@ -390,28 +390,29 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 
 发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。如果 Responses 关联也可能进入 Chat 候选池，其限制会纳入 Chat 的自动聚合，但不会据此新增 Chat 功能。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
 
-**OpenCode V2**：给自定义提供商配置 `discovery` 即可，不必逐个登记模型。以下是 `opencode.json` 的片段，`LLMIO_KEY` 是有权访问所需模型的网关密钥。
+**OpenCode V2**：在「密钥管理 → OpenCode 配置」复制单个提供商片段，加入现有 `providers`，不要覆盖同名项或替换整个文件。也可在浏览器本地选择 `opencode.json` 或 `opencode.jsonc`，检查新增项后下载合并副本；副本保留原文件中的凭据，不要分享。为 OpenCode 服务设置片段中 `env` 指定的环境变量（下例为 `LLMIO_API_KEY`，若 ID 是 `llmio-hk` 则为 `LLMIO_HK_API_KEY`），在 `/models` 中选择模型，不必修改默认模型。
 
 ```json
 {
   "providers": {
     "llmio": {
       "name": "LLMIO",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "env": ["LLMIO_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible/responses",
+      "env": ["LLMIO_API_KEY"],
       "settings": {"baseURL": "http://localhost:7070/v1"},
-      "discovery": {"format": "openrouter"}
+      "discovery": {"format": "litellm", "path": "/v1/discovery/responses/model/info"}
     }
   }
 }
 ```
 
-实测 OpenCode v2.6.7 的 `openrouter` 和 `litellm` 格式均识别工具、图片、PDF、上下文、输出上限及公开报价。需要自定义推理等级时推荐 `openrouter`：配置 `high/xhigh` 时，它识别了这两个等级；换成 `litellm` 后客户端根据 `supports_reasoning` 生成 `low/medium/high`，未采用自定义列表。等级、默认值和端点只是发现信息，不会自动修改客户端请求或转换协议。
+使用 Chat Completions 时将 `package` 改为 `@opencode/ai/providers/openai-compatible`，`path` 改为 `/v1/discovery/chat/model/info`。`path` 从域名根目录起算，反向代理前缀也要包含在内。两个接口按当前网关密钥和协议过滤，实测 OpenCode 2.6.7 可识别上下文、输出上限和 `reasoning_effort_levels`，添加或移除模型无需修改配置。[客户端定期刷新](https://opencode.ai/docs/providers#gateway-model-discovery)，列表可能短暂滞后。已有静态 `models` 优先于发现结果，迁移时建议用新 ID 和独立环境变量。不要将网关密钥发送给不信任的地址。
 
 `openai` 格式适合只读取模型 ID。对客户端不认识的逻辑 ID，实测它忽略了 `/models` 返回的 72,000 上下文和 7,000 输出上限，显示的是客户端默认值 200,000 和 32,000。若网关没有声明上限，其他两种格式也可能显示客户端默认值。
 
 **自动识别与覆盖**
 
+- 添加或编辑逻辑模型时，管理台通过 `POST /api/model-meta/resolve` 按名称预览参考能力。预览使用已启用的通用目录和已核实的型号规则，不会将识别结果写成手动覆盖，也不复制报价。自定义别名无法匹配时仍可创建；接入后以实际线路、协议和手工覆盖为准。OpenCode 专用发现接口会显式返回空等级列表，避免客户端为没有可靠等级的模型补出通用档位。
 - 默认在启动时及每 15 分钟检查一次：有启用关联、且开启模型能力自动填写时，按 `model_autofill_policy.sources` 后台获取已选择的 models.dev / LiteLLM 公共全量目录，不上传模型名或凭据。缓存 24 小时，刷新失败保留旧目录。首次加载期间先返回路由能力与手工声明。设置 `LLMIO_DISCOVERY_AUTO=false` 可单独禁用发现的预热和自动补充，不影响关联表单。
 - 仅在上游地址和模型 ID 都可靠匹配时自动补充。多条启用关联（含备用）的上下文和输出上限分别取最小值，有未知值时不自动声明该项；PDF、推理、推理等级取共同支持项，默认等级须一致。协议转换不自动声明 PDF 或推理。工具、视觉、结构化输出以实际路由开关为准，优先选择能同时满足工具、视觉、结构化输出的组合；冲突时依次优先工具、视觉、结构化输出。这些信息不代表实时健康检查。
 - 在管理台新建或编辑模型时展开「公开元数据」，填写的字段优先，清空恢复自动值。`reasoning_efforts` 可选 `none/minimal/low/medium/high/xhigh/max`，设置等级即表示支持推理，默认等级必须在列表中。关闭推理时不能同时声明等级。

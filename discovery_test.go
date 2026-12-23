@@ -99,6 +99,29 @@ func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Resul
 	}
 }
 
+func TestGatewayOpenCodeDiscovery(t *testing.T) {
+	get := discoveryFixture(t)
+	for _, prefix := range []string{"/v1", "/openai/v1"} {
+		for _, mode := range []string{"chat", "responses"} {
+			path := prefix + "/discovery/" + mode + "/model/info"
+			get(path, "", 401)
+			get(path, "unknown-key", 401)
+			if got := get(path, "empty", 200).Get("data").Raw; got != "[]" {
+				t.Fatalf("empty key got %s", got)
+			}
+			list := get(path, "limited", 200).Get("data").Array()
+			if len(list) != 1 || list[0].Get("model_name").String() != "org/chat" {
+				t.Fatalf("%s: wrong inventory %v", path, list)
+			}
+			info := list[0].Get("model_info")
+			if info.Get("mode").String() != mode || info.Get("supported_endpoints.#").Int() != 1 ||
+				info.Get("reasoning_effort_levels").Raw != "[]" || info.Get("supports_function_calling").Bool() != (mode == "chat") {
+				t.Fatalf("%s: wrong adapter metadata %s", path, info)
+			}
+		}
+	}
+}
+
 func TestGatewayDiscoveryFormats(t *testing.T) {
 	get := discoveryFixture(t)
 	for _, tc := range []struct {

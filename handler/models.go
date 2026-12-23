@@ -2,6 +2,7 @@ package handler
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"log/slog"
 	"net/http"
@@ -168,9 +169,50 @@ func LiteLLMModelInfoHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
+	writeModelInfo(c, list)
+}
+
+func writeModelInfo(c *gin.Context, list []service.PublicModel) {
 	data := make([]gin.H, 0, len(list))
 	for _, m := range list {
 		data = append(data, liteLLMModel(m))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+// OpenCode imports every returned deployment regardless of its mode. Bind the
+// inventory to the configured adapter, not to user-supplied query parameters.
+func OpenCodeDiscovery(responses bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "private, no-store")
+		list, err := openCodeInventory(c.Request.Context(), responses)
+		if err != nil {
+			discoveryError(c, consts.StyleOpenAI, http.StatusInternalServerError)
+			return
+		}
+		writeModelInfo(c, list)
+	}
+}
+
+func openCodeInventory(ctx context.Context, responses bool) ([]service.PublicModel, error) {
+	style := consts.StyleOpenAI
+	if responses {
+		style = consts.StyleOpenAIRes
+	}
+	list, err := service.DiscoverModels(ctx, style, "")
+	if err != nil {
+		return nil, err
+	}
+	if !responses {
+		list = slices.DeleteFunc(list, func(m service.PublicModel) bool { return !m.Chat })
+	}
+	for i := range list {
+		list[i].Chat, list[i].Responses = !responses, responses
+		// An omitted list invites the client to invent variants for unknown
+		// or mixed deployments. An explicit empty array suppresses inference.
+		if list[i].ReasoningEfforts == nil {
+			list[i].ReasoningEfforts = []string{}
+		}
+	}
+	return list, nil
 }

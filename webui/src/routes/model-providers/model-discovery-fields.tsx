@@ -1,8 +1,10 @@
+import { useEffect, useState } from "react"
 import { useFormContext } from "react-hook-form"
 import { useTranslation } from "react-i18next"
 import { ChevronDown } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import {
   FormControl,
@@ -21,25 +23,157 @@ import {
   type ModelDiscoveryFormValues,
 } from "@/lib/model-discovery"
 import type { ModelFormValues } from "@/routes/model-providers/use-model-editor"
+import type { ModelMetadataPreviewState } from "@/routes/model-providers/use-model-metadata-preview"
 
 type Props = {
   open: boolean
   onOpenChange: (open: boolean) => void
+  metadata?: ModelMetadataPreviewState
 }
 
 const AUTO_EFFORT_VALUE = "__auto__"
 
-export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
+function AutoMetadataPreview({ metadata }: { metadata: ModelMetadataPreviewState }) {
+  const { t } = useTranslation(["models"])
+  const { loading, result, error } = metadata
+  const matched = result?.matched === true
+  const details: string[] = []
+
+  if (matched && result) {
+    if (result.context_limit) {
+      details.push(t("model_form.discovery.auto.context_limit", { value: result.context_limit }))
+    }
+    if (result.output_limit) {
+      details.push(t("model_form.discovery.auto.output_limit", { value: result.output_limit }))
+    }
+    if (result.reasoning === true) {
+      details.push(t("model_form.discovery.auto.reasoning_true"))
+    } else if (result.reasoning === false) {
+      details.push(t("model_form.discovery.auto.reasoning_false"))
+    }
+    if (result.supports_pdf_input === true) {
+      details.push(t("model_form.discovery.auto.supports_pdf_true"))
+    } else if (result.supports_pdf_input === false) {
+      details.push(t("model_form.discovery.auto.supports_pdf_false"))
+    }
+    if (result.reasoning !== false) {
+      if (result.reasoning_efforts?.length) {
+        details.push(
+          t("model_form.discovery.auto.reasoning_efforts", {
+            levels: result.reasoning_efforts.join(" / "),
+          }),
+        )
+      }
+      if (result.default_reasoning_effort) {
+        details.push(
+          t("model_form.discovery.auto.default_reasoning_effort", {
+            value: result.default_reasoning_effort,
+          }),
+        )
+      }
+    }
+  }
+
+  const reason = result?.reason
+  const failureText =
+    reason === "catalog_unavailable"
+      ? t("model_form.discovery.auto.unavailable")
+      : reason === "deprecated_model"
+        ? t("model_form.discovery.auto.deprecated")
+        : reason === "conflict"
+          ? t("model_form.discovery.auto.conflict")
+          : reason === "disabled"
+            ? t("model_form.discovery.auto.disabled")
+            : t("model_form.discovery.auto.not_found")
+
+  return (
+    <div className="rounded-lg border bg-muted/30 px-3 py-2 text-xs">
+      <p className="font-medium">{t("model_form.discovery.auto.title")}</p>
+      {loading ? (
+        <p className="mt-1 text-muted-foreground">{t("model_form.discovery.auto.loading")}</p>
+      ) : error ? (
+        <p className="mt-1 text-muted-foreground">
+          {t("model_form.discovery.auto.failed", { message: error })}
+        </p>
+      ) : matched && result ? (
+        <div className="mt-1 space-y-1">
+          <p className="text-muted-foreground">
+            {t("model_form.discovery.auto.source_line", {
+              source: result.source || t("model_form.discovery.auto.unknown"),
+              model: result.model || t("model_form.discovery.auto.unknown"),
+            })}
+          </p>
+          {details.length > 0 ? (
+            <p className="text-foreground">{details.join("；")}</p>
+          ) : (
+            <p className="text-muted-foreground">
+              {t("model_form.discovery.auto.matched_no_fields")}
+            </p>
+          )}
+          <p className="text-[11px] text-muted-foreground">
+            {t("model_form.discovery.auto.preview_only")}
+          </p>
+        </div>
+      ) : result ? (
+        <p className="mt-1 text-muted-foreground">{failureText}</p>
+      ) : (
+        <p className="mt-1 text-muted-foreground">{t("model_form.discovery.auto.idle")}</p>
+      )}
+    </div>
+  )
+}
+
+export function ModelDiscoveryFields({ open, onOpenChange, metadata }: Props) {
   const { t } = useTranslation(["models"])
   const form = useFormContext<ModelFormValues>()
   const discovery = form.watch("discovery") as ModelDiscoveryFormValues
   const reasoning = discovery.reasoning
   const reasoningEfforts = discovery.reasoning_efforts
+  const defaultEffort = discovery.default_reasoning_effort
   const levelsDisabled = reasoning === "false"
   const configuredCount = discoveryConfiguredCount(discovery)
+  const matchedResult = metadata?.result?.matched === true ? metadata.result : null
+  const reportedEfforts =
+    matchedResult && matchedResult.reasoning !== false ? matchedResult.reasoning_efforts : undefined
+  const matchedEfforts =
+    reportedEfforts && reportedEfforts.length > 0
+      ? REASONING_EFFORTS.filter((effort) => reportedEfforts.includes(effort))
+      : []
+  const matchedEffortsKey = matchedEfforts.join("|")
+  const [showAllEfforts, setShowAllEfforts] = useState(false)
+
+  useEffect(() => {
+    setShowAllEfforts(false)
+  }, [matchedEffortsKey])
+
+  const manuallyChosen = new Set<string>([
+    ...reasoningEfforts,
+    ...(defaultEffort ? [defaultEffort] : []),
+  ])
+  const useMatchedEfforts = matchedEfforts.length > 0 && !showAllEfforts
+  const visibleEfforts = useMatchedEfforts
+    ? REASONING_EFFORTS.filter(
+        (effort) => matchedEfforts.includes(effort) || manuallyChosen.has(effort),
+      )
+    : [...REASONING_EFFORTS]
+  const canToggleEfforts =
+    matchedEfforts.length > 0 &&
+    matchedEfforts.length < REASONING_EFFORTS.length &&
+    !levelsDisabled
+
+  const autoContextPlaceholder =
+    matchedResult?.context_limit
+      ? t("model_form.discovery.auto.placeholder", { value: matchedResult.context_limit })
+      : t("model_form.discovery.auto_placeholder")
+  const autoOutputPlaceholder =
+    matchedResult?.output_limit
+      ? t("model_form.discovery.auto.placeholder", { value: matchedResult.output_limit })
+      : t("model_form.discovery.auto_placeholder")
 
   return (
-    <Collapsible open={open} onOpenChange={onOpenChange} className="rounded-lg border">
+    <>
+      {metadata ? <AutoMetadataPreview metadata={metadata} /> : null}
+      <Collapsible open={open} onOpenChange={onOpenChange} className="rounded-lg border">
       <CollapsibleTrigger className="group flex w-full items-start gap-2.5 rounded-lg px-4 py-3 text-start hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
         <ChevronDown
           aria-hidden="true"
@@ -117,7 +251,7 @@ export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
                   <Input
                     {...field}
                     inputMode="numeric"
-                    placeholder={t("model_form.discovery.auto_placeholder")}
+                    placeholder={autoContextPlaceholder}
                   />
                 </FormControl>
                 <FormMessage />
@@ -134,7 +268,7 @@ export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
                   <Input
                     {...field}
                     inputMode="numeric"
-                    placeholder={t("model_form.discovery.auto_placeholder")}
+                    placeholder={autoOutputPlaceholder}
                   />
                 </FormControl>
                 <FormMessage />
@@ -223,13 +357,26 @@ export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
                   aria-label={t("model_form.discovery.reasoning_efforts")}
                   className="flex flex-wrap justify-start gap-1"
                 >
-                  {REASONING_EFFORTS.map((effort) => (
+                  {visibleEfforts.map((effort) => (
                     <ToggleGroupItem key={effort} value={effort} disabled={levelsDisabled}>
                       {effort}
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
               </FormControl>
+              {canToggleEfforts ? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="h-auto self-start px-0 text-xs"
+                  onClick={() => setShowAllEfforts((value) => !value)}
+                >
+                  {showAllEfforts
+                    ? t("model_form.discovery.reasoning_efforts_show_recommended")
+                    : t("model_form.discovery.reasoning_efforts_show_all")}
+                </Button>
+              ) : null}
               <p className="text-xs text-muted-foreground">
                 {levelsDisabled
                   ? t("model_form.discovery.reasoning_false_levels_hint")
@@ -244,8 +391,15 @@ export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
           control={form.control}
           name="discovery.default_reasoning_effort"
           render={({ field }) => {
-            const availableEfforts: string[] =
-              reasoningEfforts.length > 0 ? [...reasoningEfforts] : [...REASONING_EFFORTS]
+            let availableEfforts: string[]
+            if (matchedEfforts.length > 0) {
+              availableEfforts = showAllEfforts
+                ? [...REASONING_EFFORTS]
+                : [...visibleEfforts]
+            } else {
+              availableEfforts =
+                reasoningEfforts.length > 0 ? [...reasoningEfforts] : [...REASONING_EFFORTS]
+            }
             if (field.value && !availableEfforts.includes(field.value)) {
               availableEfforts.push(field.value)
             }
@@ -347,5 +501,6 @@ export function ModelDiscoveryFields({ open, onOpenChange }: Props) {
         </div>
       </CollapsibleContent>
     </Collapsible>
+    </>
   )
 }

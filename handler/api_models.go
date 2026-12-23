@@ -189,6 +189,29 @@ func GetOpenCodeModels(c *gin.Context) {
 		return
 	}
 
+	if c.Query("details") == "1" {
+		metadata := gin.H{}
+		result := gin.H{"metadata": metadata}
+		for _, mode := range []string{"responses", "chat"} {
+			list, err := openCodeInventory(authCtx, mode == "responses")
+			if err != nil {
+				common.InternalServerError(c, "Failed to discover models")
+				return
+			}
+			names := make([]string, 0, len(list))
+			details := gin.H{}
+			for _, m := range list {
+				names = append(names, m.Name)
+				details[m.Name] = gin.H{
+					"context": m.ContextLimit, "output": m.OutputLimit, "tools": m.ToolCall,
+					"efforts": m.ReasoningEfforts, "default_effort": m.DefaultReasoningEffort,
+				}
+			}
+			result[mode], metadata[mode] = names, details
+		}
+		common.Success(c, result)
+		return
+	}
 	names, err := service.DiscoverModelNames(authCtx, consts.StyleOpenAIRes, consts.StyleOpenAI)
 	if err != nil {
 		common.InternalServerError(c, "Failed to discover models")

@@ -229,10 +229,17 @@ export async function getModelOptions(...types: string[]): Promise<Model[]> {
 export interface OpenCodeModels {
   responses: string[];
   chat: string[];
+  metadata?: Record<"responses" | "chat", Record<string, {
+    context: number;
+    output: number;
+    tools: boolean;
+    efforts: string[];
+    default_effort: string;
+  }>>;
 }
 
 export async function getOpenCodeModels(id: number): Promise<OpenCodeModels> {
-  return apiRequest<OpenCodeModels>(`/models/opencode/${id}`);
+  return apiRequest<OpenCodeModels>(`/models/opencode/${id}?details=1`);
 }
 
 export async function createModel(model: {
