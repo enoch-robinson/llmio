@@ -221,6 +221,16 @@ export async function getModelOptions(...types: string[]): Promise<Model[]> {
   return apiRequest<Model[]>(types.length ? `/models/select?${query}` : '/models/select');
 }
 
+/** 按指定 Auth Key 的实际模型发现结果分协议列出逻辑模型名。 */
+export interface OpenCodeModels {
+  responses: string[];
+  chat: string[];
+}
+
+export async function getOpenCodeModels(id: number): Promise<OpenCodeModels> {
+  return apiRequest<OpenCodeModels>(`/models/opencode/${id}`);
+}
+
 export async function createModel(model: {
   name: string;
   remark: string;

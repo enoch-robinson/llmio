@@ -84,5 +84,43 @@
   "validation": {
     "name_required": "项目名称不能为空",
     "model_required": "请选择至少一个允许的模型"
+  },
+  "opencode": {
+    "action": "OpenCode 配置",
+    "title": "OpenCode 配置",
+    "title_with_name": "OpenCode 配置 · {{name}}",
+    "description": "按当前 Key 的模型权限生成 OpenCode V2 自定义提供商配置。配置只引用环境变量 LLMIO_API_KEY，不会写入真实密钥。",
+    "base_url_label": "访问地址",
+    "base_url_hint": "填写网关的 OpenAI 兼容地址，通常以 /v1 结尾；不能包含用户名、密码、查询参数或片段。",
+    "protocol_label": "协议",
+    "protocol_responses": "Responses",
+    "protocol_chat_completions": "Chat Completions",
+    "protocol_hint": "Responses 使用 /v1/responses，Chat Completions 使用 /v1/chat/completions。",
+    "models_label": "允许的模型",
+    "models_hint": "只列出当前 Key 有权使用的逻辑模型，勾选要写入配置的模型。",
+    "no_allowed_models": "当前 Key 没有可用的逻辑模型。",
+    "models_load_failed": "模型列表加载失败",
+    "default_model_label": "默认模型",
+    "default_model_placeholder": "选择默认模型",
+    "env_hint": "在启动 OpenCode 前设置环境变量 LLMIO_API_KEY；不要把密钥写入配置文件。",
+    "preview_label": "opencode.json 预览",
+    "preview_unavailable": "修正上方输入后生成配置。",
+    "copy": "复制配置",
+    "download": "下载配置",
+    "close": "关闭",
+    "copy_success": "已复制 OpenCode 配置",
+    "copy_failed": "复制 OpenCode 配置失败",
+    "download_failed": "下载 OpenCode 配置失败",
+    "errors": {
+      "base_url_required": "访问地址不能为空",
+      "base_url_invalid": "访问地址不是有效的绝对 URL",
+      "base_url_protocol": "请使用 HTTPS。仅本机回环地址允许使用 HTTP。",
+      "base_url_credentials": "访问地址不能包含用户名或密码",
+      "base_url_query": "访问地址不能包含查询参数或片段",
+      "unsupported_protocol": "不支持的协议",
+      "models_required": "至少选择一个允许的模型",
+      "default_model_not_selected": "默认模型必须在已选模型中",
+      "unknown": "配置生成失败"
+    }
   }
 }

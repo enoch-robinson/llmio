@@ -376,7 +376,19 @@ func UpdateRoute(ctx context.Context, id uint, updates models.ModelWithProvider)
 	if moving && PrivacyEngine().ReferencesAssociation(id) {
 		return ErrBoundRoute
 	}
-	if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(ctx, updates); err != nil {
+	if err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := gorm.G[models.ModelWithProvider](tx).Where("id = ?", id).Updates(ctx, updates); err != nil {
+			return err
+		}
+		if !moving {
+			return nil
+		}
+		modelID := updates.ModelID
+		if modelID == 0 {
+			modelID = current.ModelID
+		}
+		return checkSubscriptionRoutes(tx, modelID)
+	}); err != nil {
 		return err
 	}
 	InvalidateModelRouteCache()

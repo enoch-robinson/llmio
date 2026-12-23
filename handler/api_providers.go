@@ -4,6 +4,8 @@ import (
 	"strconv"
 
 	"github.com/atopos31/llmio/common"
+	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/atopos31/llmio/service"
@@ -94,6 +96,19 @@ func GetProviderModels(c *gin.Context) {
 		common.InternalServerError(c, err.Error())
 		return
 	}
+	if provider.Type == consts.StyleChatGPT {
+		s := chatgpt.Default.Status()
+		if !s.Connected || s.ProviderID != provider.ID || s.Status == "restricted" || s.Status == "reauthorize" {
+			common.BadRequest(c, "ChatGPT is not connected")
+			return
+		}
+		list := make([]providers.Model, 0, len(s.Models))
+		for _, model := range s.Models {
+			list = append(list, providers.Model{ID: model.ID, Object: "model", OwnedBy: "openai"})
+		}
+		common.Success(c, list)
+		return
+	}
 	chatModel, err := providers.New(provider.Type, provider.Config, provider.Proxy)
 	if err != nil {
 		common.InternalServerError(c, "Failed to get models: "+err.Error())
@@ -114,6 +129,10 @@ func CreateProvider(c *gin.Context) {
 		return
 	}
 
+	if req.Type == consts.StyleChatGPT {
+		common.BadRequest(c, "Use ChatGPT authorization")
+		return
+	}
 	count, err := gorm.G[models.Provider](models.DB).Where("name = ?", req.Name).Count(c.Request.Context(), "id")
 	if err != nil {
 		common.InternalServerError(c, "Database error: "+err.Error())
@@ -157,7 +176,8 @@ func UpdateProvider(c *gin.Context) {
 		return
 	}
 
-	if _, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).First(c.Request.Context()); err != nil {
+	existing, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).First(c.Request.Context())
+	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			common.NotFound(c, "Provider not found")
 			return
@@ -166,6 +186,10 @@ func UpdateProvider(c *gin.Context) {
 		return
 	}
 
+	if req.Type == consts.StyleChatGPT || existing.Type == consts.StyleChatGPT {
+		common.BadRequest(c, "Use ChatGPT authorization")
+		return
+	}
 	updates := models.Provider{
 		Name:         req.Name,
 		Type:         req.Type,
@@ -198,6 +222,24 @@ func DeleteProvider(c *gin.Context) {
 		return
 	}
 
+	if chatgpt.Default == nil {
+		// A disabled or undecryptable integration may still own this provider.
+		n, err := gorm.G[models.Provider](models.DB).Where("id = ? AND type = ?", id, consts.StyleChatGPT).Count(c.Request.Context(), "id")
+		if err != nil {
+			common.InternalServerError(c, "Failed to check provider binding")
+			return
+		}
+		if n != 0 {
+			common.BadRequest(c, "Restore ChatGPT configuration and disconnect before deleting")
+			return
+		}
+	}
+	release, ok := chatgpt.Default.GuardRemoval(uint(id))
+	if !ok {
+		common.BadRequest(c, "Disconnect ChatGPT first")
+		return
+	}
+	defer release()
 	result, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).Delete(c.Request.Context())
 	if err != nil {
 		common.InternalServerError(c, "Failed to delete provider: "+err.Error())

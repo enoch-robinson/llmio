@@ -10,12 +10,14 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
@@ -375,12 +377,55 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		UserAgent: c.Request.UserAgent(),
 	}, bridgeNotes)
 	if err != nil {
+		if errors.Is(err, chatgpt.ErrLimited) {
+			if wait := time.Until(chatgpt.Default.Status().RetryAt); wait > 0 {
+				c.Header("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+			}
+		}
 		if audit != nil {
+			switch {
+			case errors.Is(err, chatgpt.ErrRestricted):
+				err = &privacy.Failure{Status: 403, Code: "subscription_restricted"}
+			case errors.Is(err, chatgpt.ErrResponse):
+				err = &privacy.Failure{Status: 502, Code: "upstream_response_failed"}
+			case errors.Is(err, chatgpt.ErrLimited):
+				err = &privacy.Failure{Status: 429, Code: "subscription_limited"}
+			case errors.Is(err, chatgpt.ErrForbidden):
+				err = &privacy.Failure{Status: 403, Code: "model_forbidden"}
+			case errors.Is(err, chatgpt.ErrInvalid):
+				err = &privacy.Failure{Status: 400, Code: "invalid_request"}
+			case errors.Is(err, chatgpt.ErrUnavailable):
+				err = &privacy.Failure{Status: 503, Code: "subscription_unavailable"}
+			}
 			audit.fail(c, err)
 			return
 		}
 		if errors.Is(err, privacy.Unavailable) {
 			privacyError(c, err)
+			return
+		}
+		if errors.Is(err, chatgpt.ErrRestricted) {
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "subscription_restricted", "message": chatgpt.ErrRestricted.Error()}})
+			return
+		}
+		if errors.Is(err, chatgpt.ErrResponse) {
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": chatgpt.ErrResponse.Error()}})
+			return
+		}
+		if errors.Is(err, chatgpt.ErrForbidden) {
+			common.ErrorWithHttpStatus(c, 403, 403, chatgpt.ErrForbidden.Error())
+			return
+		}
+		if errors.Is(err, chatgpt.ErrInvalid) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return
+		}
+		if errors.Is(err, chatgpt.ErrLimited) {
+			common.ErrorWithHttpStatus(c, 429, 429, chatgpt.ErrLimited.Error())
+			return
+		}
+		if errors.Is(err, chatgpt.ErrUnavailable) {
+			common.ErrorWithHttpStatus(c, 503, 503, chatgpt.ErrUnavailable.Error())
 			return
 		}
 		var inputErr *service.DecisionInputError

@@ -5,6 +5,7 @@ type Style = string
 const (
 	StyleOpenAI          Style = "openai"
 	StyleOpenAIRes       Style = "openai-res"
+	StyleChatGPT         Style = "chatgpt-oauth"
 	StyleOpenAIDecisions Style = "openai-decisions"
 	StyleAnthropic       Style = "anthropic"
 	StyleGemini          Style = "gemini"

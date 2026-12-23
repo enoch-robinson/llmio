@@ -6,7 +6,8 @@ import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog"
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useForm } from "react-hook-form";
@@ -74,8 +75,10 @@ import {
   deleteAuthKey,
   toggleAuthKeyStatus,
   getModelOptions,
+  getOpenCodeModels,
   type AuthKey,
-  type Model
+  type Model,
+  type OpenCodeModels
 } from "@/lib/api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
@@ -152,6 +155,9 @@ export default function AuthKeysPage() {
   const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
   const [authKeys, setAuthKeys] = useState<AuthKey[]>([]);
   const [models, setModels] = useState<Model[]>([]);
+  const modelLimits = useMemo(() => new Map(models.map(model => [
+    model.Name, { context: model.discovery?.context_limit, output: model.discovery?.output_limit },
+  ])), [models]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -172,7 +178,23 @@ export default function AuthKeysPage() {
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [previewKey, setPreviewKey] = useState<AuthKey | null>(null);
-
+  const [openCodeKey, setOpenCodeKey] = useState<AuthKey | null>(null);
+  const [openCodeModels, setOpenCodeModels] = useState<OpenCodeModels>({ responses: [], chat: [] });
+  const [openCodeError, setOpenCodeError] = useState<string | null>(null);
+  const openCodeRequest = useRef(0);
+  const loadOpenCodeModels = useCallback(async (keyId: number) => {
+    const request = ++openCodeRequest.current;
+    setOpenCodeError(null);
+    setOpenCodeModels({ responses: [], chat: [] });
+    try {
+      const result = await getOpenCodeModels(keyId);
+      if (request !== openCodeRequest.current) return;
+      setOpenCodeModels(result);
+    } catch (error) {
+      if (request !== openCodeRequest.current) return;
+      setOpenCodeError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
 
   const form = useForm<AuthKeyFormValues>({
     resolver: zodResolver(formSchema),
@@ -398,6 +420,10 @@ export default function AuthKeysPage() {
   const renderActions = (item: AuthKey) => (
     <RowActions>
       <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => handleEdit(item)} />
+      <ActionButton action="list" label={t('opencode.action')} onClick={() => {
+        setOpenCodeKey(item);
+        void loadOpenCodeModels(item.ID);
+      }} />
       <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => setPendingDelete(item)} />
     </RowActions>
   );
@@ -737,6 +763,26 @@ export default function AuthKeysPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {openCodeKey && (
+        <OpenCodeConfigDialog
+          key={openCodeKey.ID}
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) {
+              openCodeRequest.current += 1;
+              setOpenCodeKey(null);
+            }
+          }}
+          keyName={openCodeKey.Name}
+          allowAll={openCodeKey.AllowAll}
+          keyModels={openCodeKey.Models}
+          availableModels={openCodeModels}
+          limits={modelLimits}
+          modelsError={openCodeError}
+          onRetryModels={() => loadOpenCodeModels(openCodeKey.ID)}
+        />
+      )}
 
       <Dialog open={dialogOpen} onOpenChange={handleDialogOpenChange}>
         {/* 这个对话框只有标题没有说明文字，显式声明"没有描述"。

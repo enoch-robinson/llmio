@@ -46,6 +46,11 @@ import { ProviderFormDialog } from "@/routes/providers/provider-form-dialog";
 import { ProviderModelsDialog } from "@/routes/providers/provider-models-dialog";
 import { useProviderForm } from "@/routes/providers/use-provider-form";
 import { getConfigBaseUrl } from "@/routes/providers/provider-form-utils";
+import { ChatGptOAuthPanel } from "@/routes/providers/chatgpt-oauth-panel";
+import {
+  CHATGPT_OAUTH_PROVIDER_TYPE,
+  type ChatgptStatus,
+} from "@/routes/providers/chatgpt-api";
 
 export default function ProvidersPage() {
   const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
@@ -59,6 +64,7 @@ export default function ProvidersPage() {
   const [modelsOpenId, setModelsOpenId] = useState<number | null>(null);
   const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [chatgptStatus, setChatgptStatus] = useState<ChatgptStatus | null>(null);
 
   // 筛选条件。名称有 300ms 防抖：不防抖就是每敲一个字符发一次请求
   const [nameFilter, setNameFilter] = useState<string>("");
@@ -185,30 +191,69 @@ export default function ProvidersPage() {
     <PrivacyButton summary={coverage(provider.ID)} target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
   )
 
-  const renderActions = (provider: Provider) => (
-    <RowActions>
-      <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => openEditDialog(provider)} />
-      <ActionButton action="models" label={t('models_dialog.title', { name: provider.Name })}
-        onClick={() => openModelsDialog(provider.ID)} />
-      <AlertDialog>
-        <AlertDialogTrigger asChild>
-          <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => openDeleteDialog(provider.ID)} />
-        </AlertDialogTrigger>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('delete_dialog.description')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </RowActions>
-  );
+  const chatgptStatusValue = (status: ChatgptStatus | null) =>
+    status ? status.status || (status.connected ? "connected" : "disconnected") : null;
+
+  const isChatgptDeleteLocked = (provider: Provider) => {
+    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return false;
+    const statusValue = chatgptStatusValue(chatgptStatus);
+    if (statusValue === null) return true;
+    return statusValue !== "disconnected";
+  };
+
+  const chatgptDeleteHint = (provider: Provider) => {
+    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return t('common:actions.delete');
+    if (!chatgptStatus) return t('chatgpt.provider.delete_disabled');
+    const statusValue = chatgptStatusValue(chatgptStatus);
+    if (statusValue === "disabled" || !chatgptStatus.enabled) {
+      return t('chatgpt.provider.delete_disabled_restore_key');
+    }
+    if (statusValue !== "disconnected") {
+      return t('chatgpt.provider.delete_disabled');
+    }
+    return t('common:actions.delete');
+  };
+
+  const renderActions = (provider: Provider) => {
+    const managed = provider.Type === CHATGPT_OAUTH_PROVIDER_TYPE;
+    const deleteLocked = isChatgptDeleteLocked(provider);
+    return (
+      <RowActions>
+        <ActionButton
+          action="edit"
+          label={t('common:actions.edit')}
+          hint={managed ? t('chatgpt.provider.edit_disabled') : t('common:actions.edit')}
+          disabled={managed}
+          onClick={() => openEditDialog(provider)}
+        />
+        <ActionButton action="models" label={t('models_dialog.title', { name: provider.Name })}
+          onClick={() => openModelsDialog(provider.ID)} />
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <ActionButton
+              action="delete"
+              label={t('common:actions.delete')}
+              hint={chatgptDeleteHint(provider)}
+              disabled={deleteLocked}
+              onClick={() => openDeleteDialog(provider.ID)}
+            />
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {t('delete_dialog.description')}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
+              <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </RowActions>
+    );
+  };
 
   return (
     <PageContainer>
@@ -216,6 +261,10 @@ export default function ProvidersPage() {
       <PageHeader title={t('title')}>
         <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
       </PageHeader>
+      <ChatGptOAuthPanel
+        onStatusChange={setChatgptStatus}
+        onProvidersChanged={() => fetchProviders()}
+      />
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs">

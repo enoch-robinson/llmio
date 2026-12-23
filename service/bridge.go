@@ -55,6 +55,9 @@ func TranslatorFor(clientStyle, upstreamStyle string) *bridge.Translator {
 // 互转，原样返回。
 func ServableTypes(style string) []string {
 	types := []string{style}
+	if style == consts.StyleOpenAI || style == consts.StyleOpenAIRes {
+		types = append(types, consts.StyleChatGPT)
+	}
 	// openai 客户端的模型列表一直与 openai-res 共用（见 handler.OpenAIModelsHandler）
 	if style == consts.StyleOpenAI {
 		types = append(types, consts.StyleOpenAIRes)

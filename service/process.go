@@ -39,6 +39,8 @@ var (
 	sseErrorKey     = []byte(`"error"`)
 	sseUsageKey     = []byte(`"usage"`)
 	sseUsageMetaKey = []byte(`"usageMetadata"`)
+	sseTypeKey      = []byte(`"type"`)
+	sseFailedMarker = []byte(`"response.failed"`)
 
 	// 已知 SSE 事件名的字节形式，供 sseEventName 做零分配匹配。
 	sseEvtPing             = []byte("ping")
@@ -212,6 +214,8 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 	var firstChunkTime time.Duration
 
 	var usageStr string
+	var hasUsage bool
+	var streamErr error
 	var output models.OutputUnion
 	var collector chunkCollector
 	var size int
@@ -231,13 +235,26 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 		var once sync.Once
 		scanner := bufio.NewScanner(pr)
 		scanner.Buffer(make([]byte, 0, InitScannerBufferSize), MaxScannerBufferSize)
+		var event string
 		for chunk, chunkSize := range ScannerToken(scanner) {
 			size += chunkSize
 			once.Do(func() {
 				firstChunkTime = time.Since(start)
 			})
-			chunk = bytes.TrimPrefix(chunk, sseDataPrefix)
-			if bytes.Equal(chunk, sseDoneFrame) {
+			if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
+				event = sseEventName(after)
+				continue
+			}
+			content := chunk
+			if after, ok := bytes.CutPrefix(chunk, sseDataPrefix); ok {
+				content = after
+			} else if len(chunk) == 0 || (chunk[0] != '{' && chunk[0] != '[') {
+				continue
+			}
+			if len(content) == 0 {
+				continue
+			}
+			if bytes.Equal(content, sseDoneFrame) {
 				break
 			}
 			// 每个 chunk 都要问两件事：有没有 error、有没有 usage。gjson 每次都要从头
@@ -246,23 +263,38 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 			// 键在 JSON 里一定以 "error" / "usage" 的形式出现，所以不会漏；值里恰好
 			// 出现这两个词只会多一次无害的扫描。
 			//
-			// 流式过程中错误
-			if bytes.Contains(chunk, sseErrorKey) {
-				if errStr := gjson.GetBytes(chunk, "error"); errStr.Exists() {
-					return nil, nil, errors.New(errStr.String())
-				}
-			}
-			if keepOutput {
-				collector.Add(chunk)
-			}
-
 			// OpenAI reports a final snapshot; compatible providers may repeat cumulative
 			// snapshots. Keep the latest explicit total, including zero, and ignore null.
-			if bytes.Contains(chunk, sseUsageKey) {
-				usage := gjson.GetBytes(chunk, "usage")
-				if usage.IsObject() && usage.Get("total_tokens").Exists() {
+			if bytes.Contains(content, sseUsageKey) {
+				usage := gjson.GetBytes(content, "usage")
+				if usage.IsObject() && (usage.Get("total_tokens").Exists() ||
+					usage.Get("prompt_tokens").Exists() || usage.Get("completion_tokens").Exists()) {
 					usageStr = usage.String()
+					hasUsage = true
 				}
+			}
+			// 流式过程中错误：event 名、data.type 与顶层 error 对象都算显式失败。
+			if event == "error" || event == "response.failed" {
+				streamErr = errors.New("upstream error")
+				break
+			}
+			if bytes.Contains(content, sseErrorKey) {
+				if errStr := gjson.GetBytes(content, "error"); errStr.Exists() {
+					streamErr = errors.New(errStr.String())
+				} else if typ := gjson.GetBytes(content, "type").String(); typ == "error" || typ == "response.failed" {
+					streamErr = errors.New("upstream error")
+				}
+			}
+			if streamErr == nil && bytes.Contains(content, sseFailedMarker) {
+				if typ := gjson.GetBytes(content, "type").String(); typ == "response.failed" {
+					streamErr = errors.New("upstream response failed")
+				}
+			}
+			if streamErr != nil {
+				break
+			}
+			if keepOutput {
+				collector.Add(content)
 			}
 		}
 		if err := scanner.Err(); err != nil {
@@ -281,16 +313,25 @@ func ProcesserOpenAI(ctx context.Context, pr io.Reader, stream bool, start time.
 			return nil, nil, err
 		}
 	}
+	if openaiUsage.TotalTokens == 0 {
+		openaiUsage.TotalTokens = openaiUsage.PromptTokens + openaiUsage.CompletionTokens
+	}
 
 	chunkTime := time.Since(start) - firstChunkTime
-
-	return &models.ChatLog{
+	log := &models.ChatLog{
 		FirstChunkTime: firstChunkTime,
 		ChunkTime:      chunkTime,
 		Usage:          openaiUsage,
 		Tps:            float64(openaiUsage.CompletionTokens) / time.Since(start).Seconds(),
 		Size:           size,
-	}, &output, nil
+	}
+	if streamErr != nil {
+		if !hasUsage {
+			return nil, nil, streamErr
+		}
+		return log, &output, streamErr
+	}
+	return log, &output, nil
 }
 
 type OpenAIResUsage struct {
@@ -317,6 +358,8 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 	var firstChunkTime time.Duration
 
 	var usageStr string
+	var hasUsage bool
+	var streamErr error
 	var output models.OutputUnion
 	var collector chunkCollector
 	var size int
@@ -343,19 +386,50 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 				firstChunkTime = time.Since(start)
 			})
 
-			if after, ok := bytes.CutPrefix(chunk, sseEventPrefix); ok {
-				event = sseEventName(after)
+			if after, ok := bytes.CutPrefix(chunk, sseEventColon); ok {
+				event = sseEventName(bytes.TrimSpace(after))
 				continue
 			}
-			content := bytes.TrimPrefix(chunk, sseDataPrefix)
+			content := chunk
+			if after, ok := bytes.CutPrefix(chunk, []byte("data:")); ok {
+				content = bytes.TrimSpace(after)
+			} else if len(chunk) == 0 || (chunk[0] != '{' && chunk[0] != '[') {
+				continue
+			}
 			if len(content) == 0 {
+				continue
+			}
+			if bytes.Equal(content, sseDoneFrame) {
+				// A Chat sentinel is not a Responses completion. A truncated
+				// subscription stream may still be followed by an error event.
 				continue
 			}
 			if keepOutput {
 				collector.Add(content)
 			}
-			if event == "response.completed" {
-				usageStr = gjson.GetBytes(content, "response.usage").String()
+			if bytes.Contains(content, sseUsageKey) {
+				usage := gjson.GetBytes(content, "response.usage")
+				if !usage.Exists() {
+					usage = gjson.GetBytes(content, "usage")
+				}
+				if usage.IsObject() && (usage.Get("total_tokens").Exists() ||
+					usage.Get("input_tokens").Exists() || usage.Get("output_tokens").Exists()) {
+					usageStr = usage.String()
+					hasUsage = true
+				}
+			}
+			dataType := ""
+			if bytes.Contains(content, sseTypeKey) {
+				dataType = gjson.GetBytes(content, "type").String()
+			}
+			if event == "response.failed" || dataType == "response.failed" ||
+				((event == "response.completed" || dataType == "response.completed") && gjson.GetBytes(content, "response.status").String() == "failed") {
+				streamErr = errors.New("upstream response failed")
+				break
+			}
+			if event == "error" || dataType == "error" {
+				streamErr = errors.New("upstream error")
+				break
 			}
 		}
 		if err := scanner.Err(); err != nil {
@@ -373,23 +447,33 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 			return nil, nil, err
 		}
 	}
+	totalTokens := openAIResUsage.TotalTokens
+	if totalTokens == 0 {
+		totalTokens = openAIResUsage.InputTokens + openAIResUsage.OutputTokens
+	}
 
 	chunkTime := time.Since(start) - firstChunkTime
-
-	return &models.ChatLog{
+	log := &models.ChatLog{
 		FirstChunkTime: firstChunkTime,
 		ChunkTime:      chunkTime,
 		Usage: models.Usage{
 			PromptTokens:     openAIResUsage.InputTokens,
 			CompletionTokens: openAIResUsage.OutputTokens,
-			TotalTokens:      openAIResUsage.TotalTokens,
+			TotalTokens:      totalTokens,
 			PromptTokensDetails: models.PromptTokensDetails{
 				CachedTokens: openAIResUsage.InputTokensDetails.CachedTokens,
 			},
 		},
 		Tps:  float64(openAIResUsage.OutputTokens) / time.Since(start).Seconds(),
 		Size: size,
-	}, &output, nil
+	}
+	if streamErr != nil {
+		if !hasUsage {
+			return nil, nil, streamErr
+		}
+		return log, &output, streamErr
+	}
+	return log, &output, nil
 }
 
 func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {

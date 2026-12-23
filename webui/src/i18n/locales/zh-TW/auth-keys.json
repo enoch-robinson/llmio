@@ -84,5 +84,43 @@
   "validation": {
     "name_required": "專案名稱不能為空",
     "model_required": "請至少選擇一個允許的模型"
+  },
+  "opencode": {
+    "action": "OpenCode 設定",
+    "title": "OpenCode 設定",
+    "title_with_name": "OpenCode 設定 · {{name}}",
+    "description": "依目前 Key 的模型權限產生 OpenCode V2 自訂供應商設定。設定只引用環境變數 LLMIO_API_KEY，不會寫入真實金鑰。",
+    "base_url_label": "存取位址",
+    "base_url_hint": "填寫閘道的 OpenAI 相容位址，通常以 /v1 結尾；不能包含使用者名稱、密碼、查詢參數或片段。",
+    "protocol_label": "協定",
+    "protocol_responses": "Responses",
+    "protocol_chat_completions": "Chat Completions",
+    "protocol_hint": "Responses 使用 /v1/responses，Chat Completions 使用 /v1/chat/completions。",
+    "models_label": "允許的模型",
+    "models_hint": "只列出目前 Key 有權使用的邏輯模型，勾選要寫入設定的模型。",
+    "no_allowed_models": "目前 Key 沒有可用的邏輯模型。",
+    "models_load_failed": "模型列表載入失敗",
+    "default_model_label": "預設模型",
+    "default_model_placeholder": "選擇預設模型",
+    "env_hint": "啟動 OpenCode 前設定環境變數 LLMIO_API_KEY；不要把金鑰寫入設定檔。",
+    "preview_label": "opencode.json 預覽",
+    "preview_unavailable": "修正上方輸入後產生設定。",
+    "copy": "複製設定",
+    "download": "下載設定",
+    "close": "關閉",
+    "copy_success": "已複製 OpenCode 設定",
+    "copy_failed": "複製 OpenCode 設定失敗",
+    "download_failed": "下載 OpenCode 設定失敗",
+    "errors": {
+      "base_url_required": "存取位址不能為空",
+      "base_url_invalid": "存取位址不是有效的絕對 URL",
+      "base_url_protocol": "請使用 HTTPS。僅本機回送位址允許使用 HTTP。",
+      "base_url_credentials": "存取位址不能包含使用者名稱或密碼",
+      "base_url_query": "存取位址不能包含查詢參數或片段",
+      "unsupported_protocol": "不支援的協定",
+      "models_required": "至少選擇一個允許的模型",
+      "default_model_not_selected": "預設模型必須在已選模型中",
+      "unknown": "設定產生失敗"
+    }
   }
 }

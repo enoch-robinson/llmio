@@ -33,7 +33,7 @@ func setupPeakHandlerDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}); err != nil {
+	if err := db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}, &models.Provider{}); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	prev := models.DB

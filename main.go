@@ -13,6 +13,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/atopos31/llmio/handler"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/env"
@@ -90,6 +91,14 @@ func main() {
 	go service.RunDiscoveryRefresh(context.Background())
 
 	token := env.GetWithDefault("TOKEN", "")
+	account, err := chatgpt.Open(models.DB, token != "")
+	if err != nil {
+		slog.Error("ChatGPT OAuth disabled", "error", err)
+	}
+	if err == nil && account != nil {
+		chatgpt.Default = account
+		go account.Run(context.Background())
+	}
 	if err := service.InitPrivacy(models.DB, token != ""); err != nil {
 		panic(err)
 	}
@@ -167,6 +176,7 @@ func newRouter(token string) *gin.Engine {
 	}
 
 	api := router.Group("/api", middleware.Auth(token))
+	handler.RegisterChatGPT(router, api, token != "")
 	handler.RegisterPrivacy(api, token != "")
 	{
 		// Analytics aggregation. 单端点覆盖时间序列、多维下钻、延迟分布与错误分析，
@@ -184,6 +194,7 @@ func newRouter(token string) *gin.Engine {
 		// Model management
 		api.GET("/models", handler.GetModels)
 		api.GET("/models/select", handler.GetModelList)
+		api.GET("/models/opencode/:id", handler.GetOpenCodeModels)
 		api.POST("/models", handler.CreateModel)
 		api.PATCH("/models/order", handler.UpdateModelOrder)
 		api.PUT("/models/:id", handler.UpdateModel)

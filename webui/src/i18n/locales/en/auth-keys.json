@@ -84,5 +84,43 @@
   "validation": {
     "name_required": "Project name is required",
     "model_required": "Please select at least one allowed model"
+  },
+  "opencode": {
+    "action": "OpenCode config",
+    "title": "OpenCode Config",
+    "title_with_name": "OpenCode Config · {{name}}",
+    "description": "Generate an OpenCode V2 custom provider config from this key's model permissions. The config references the LLMIO_API_KEY environment variable and never includes the real key.",
+    "base_url_label": "Base URL",
+    "base_url_hint": "Enter the gateway's OpenAI-compatible URL, usually ending in /v1. It must not contain a username, password, query string or fragment.",
+    "protocol_label": "Protocol",
+    "protocol_responses": "Responses",
+    "protocol_chat_completions": "Chat Completions",
+    "protocol_hint": "Responses uses /v1/responses; Chat Completions uses /v1/chat/completions.",
+    "models_label": "Allowed models",
+    "models_hint": "Only logical models allowed by this key are listed. Select the models to include in the config.",
+    "no_allowed_models": "This key has no available logical models.",
+    "models_load_failed": "Failed to load models",
+    "default_model_label": "Default model",
+    "default_model_placeholder": "Select a default model",
+    "env_hint": "Set the LLMIO_API_KEY environment variable before starting OpenCode; do not write the key into the config file.",
+    "preview_label": "opencode.json preview",
+    "preview_unavailable": "Fix the fields above to generate the config.",
+    "copy": "Copy config",
+    "download": "Download config",
+    "close": "Close",
+    "copy_success": "OpenCode config copied",
+    "copy_failed": "Failed to copy OpenCode config",
+    "download_failed": "Failed to download OpenCode config",
+    "errors": {
+      "base_url_required": "Base URL is required",
+      "base_url_invalid": "Base URL must be a valid absolute URL",
+      "base_url_protocol": "Use HTTPS. HTTP is only allowed on loopback addresses.",
+      "base_url_credentials": "Base URL must not contain a username or password",
+      "base_url_query": "Base URL must not contain a query string or fragment",
+      "unsupported_protocol": "Unsupported protocol",
+      "models_required": "Select at least one allowed model",
+      "default_model_not_selected": "Default model must be one of the selected models",
+      "unknown": "Failed to generate config"
+    }
   }
 }

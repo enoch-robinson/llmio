@@ -29,6 +29,11 @@ Dockerfile
 .env
 .env.local
 .env.production
+llmio.key
+db/
+*.privacy.key
+/llmio-auth
+/llmio-auth.exe
 
 # Temporary files
 tmp/

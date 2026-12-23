@@ -63,5 +63,97 @@
     "copy_model": "Copied model name: {{name}}",
     "copy_failed": "Copy failed",
     "fetch_model_failed": "Failed to fetch provider models: {{message}}"
+  },
+  "chatgpt": {
+    "title": "ChatGPT OAuth",
+    "disclaimer": "Personal self-hosted use only. Uses your own ChatGPT subscription allowance; no estimated remaining quota is shown.",
+    "loading": "Loading ChatGPT OAuth status",
+    "load_failed": "Failed to load ChatGPT OAuth status",
+    "retry": "Retry",
+    "status": {
+      "disabled": "Not enabled",
+      "disconnected": "Not connected",
+      "connected": "Connected",
+      "reauthorize": "Reauthorization required",
+      "limited": "Usage limited",
+      "restricted": "Account restricted",
+      "refresh_failed": "Refresh failed",
+      "sync_failed": "Sync failed"
+    },
+    "disabled_hint": "ChatGPT OAuth is not enabled. Set TOKEN and LLMIO_CREDENTIAL_ENCRYPTION_KEY on the server and restart.",
+    "disconnected_hint": "Connect your ChatGPT account to use your ChatGPT subscription allowance. A dedicated ChatGPT OAuth provider will be created automatically.",
+    "reauthorize_hint": "The authorization has expired or needs review. Reconnect your ChatGPT account.",
+    "limited_hint": "This account is currently limited by ChatGPT. Try again later.",
+    "restricted_hint": "This account is not eligible for ChatGPT OAuth or is restricted by policy. Do not sign in repeatedly; verify account eligibility first, then sync models manually to recheck after eligibility is restored.",
+    "refresh_failed_hint": "Automatic credential refresh failed. Retry the refresh manually.",
+    "sync_failed_hint": "Authorization succeeded, but syncing available models failed. Confirm authorization is valid and retry with “Sync models”.",
+    "syncing_hint": "Syncing available models; status refreshes automatically...",
+    "auth_key_hint": "On the device, use a dedicated Auth Key restricted to the required models. Do not use the admin token or an AllowAll key.",
+    "connect": "Connect ChatGPT account",
+    "reauthorize": "Reauthorize",
+    "connecting": "Starting authorization...",
+    "pairing": {
+      "title": "Waiting for authorization",
+      "desc": "On the computer running the browser, run llmio-auth, choose this gateway, and enter the one-time pairing code (valid for 5 minutes) when prompted.",
+      "code_label": "One-time pairing code",
+      "command_label": "Command",
+      "copy_code": "Copy code",
+      "copy_command": "Copy command",
+      "waiting": "Waiting for authorization to finish; status refreshes automatically...",
+      "cancel": "Cancel authorization",
+      "cancelling": "Cancelling...",
+      "not_completed": "Authorization was not completed (cancelled or expired). Start authorization again.",
+      "restart_hint": "The one-time pairing code has been claimed by the helper. If authorization does not finish, start authorization again to get a new code."
+    },
+    "fields": {
+      "email": "Account",
+      "provider": "Linked provider",
+      "provider_id": "Provider ID {{id}}",
+      "authorized_at": "Last authorized",
+      "expires_at": "Credential expiry",
+      "last_refresh": "Last refresh",
+      "retry_at": "Next retry"
+    },
+    "actions": {
+      "refresh": "Refresh credentials",
+      "refreshing": "Refreshing...",
+      "sync": "Sync models",
+      "syncing": "Syncing...",
+      "disconnect": "Disconnect",
+      "open_usage": "View usage in ChatGPT settings"
+    },
+    "disconnect_dialog": {
+      "title": "Disconnect ChatGPT OAuth?",
+      "description": "After disconnecting, the current ChatGPT account subscription allowance will no longer be used. The dedicated provider can be deleted afterwards.",
+      "confirm": "Disconnect",
+      "confirming": "Disconnecting..."
+    },
+    "models": {
+      "title": "Available models",
+      "empty": "Models appear after authorization syncs",
+      "hint": "Configure model associations in Model Management using the existing UI."
+    },
+    "events": {
+      "title": "Authorization events",
+      "empty": "No authorization events yet"
+    },
+    "provider": {
+      "edit_disabled": "ChatGPT OAuth provider is managed by the authorization and cannot be edited here.",
+      "delete_disabled": "Disconnect ChatGPT OAuth before deleting this provider.",
+      "delete_disabled_restore_key": "ChatGPT OAuth is not enabled, so the linked authorization cannot be disconnected. Restore the LLMIO_CREDENTIAL_ENCRYPTION_KEY encryption configuration and restart, then disconnect before deleting this provider."
+    },
+    "toast": {
+      "connected": "ChatGPT account connected",
+      "pair_failed": "Failed to start authorization: {{message}}",
+      "cancel_failed": "Failed to cancel authorization: {{message}}",
+      "refresh_success": "ChatGPT credentials refreshed",
+      "refresh_failed": "Failed to refresh ChatGPT credentials: {{message}}",
+      "sync_success": "ChatGPT models synced",
+      "sync_failed": "Failed to sync ChatGPT models: {{message}}",
+      "disconnect_success": "ChatGPT OAuth disconnected",
+      "disconnect_failed": "Failed to disconnect: {{message}}",
+      "copy_success": "Copied",
+      "copy_failed": "Copy failed"
+    }
   }
 }

@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/atopos31/llmio/common"
@@ -137,6 +140,67 @@ func GetModels(c *gin.Context) {
 
 	response := common.NewPaginationResponse(list, total, params)
 	common.Success(c, response)
+}
+
+// GetOpenCodeModels 按 Auth Key 的数据库 ID 返回该设备在当前授权下、
+// 按协议实际可发现的逻辑模型。响应不包含密钥，也不复用管理台无授权的
+// ModelsByTypes；发现逻辑与推理入口共用 DiscoverModels。
+func GetOpenCodeModels(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		common.BadRequest(c, "Invalid ID format")
+		return
+	}
+	ctx := c.Request.Context()
+	authKey, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.NotFound(c, "Auth key not found")
+			return
+		}
+		common.InternalServerError(c, "Failed to load auth key: "+err.Error())
+		return
+	}
+	if authKey.Status == nil || !*authKey.Status {
+		common.BadRequest(c, "Auth key is disabled")
+		return
+	}
+	if authKey.ExpiresAt != nil && authKey.ExpiresAt.Before(time.Now()) {
+		common.BadRequest(c, "Auth key has expired")
+		return
+	}
+
+	allowAll := authKey.AllowAll != nil && *authKey.AllowAll
+	authCtx := context.WithValue(ctx, consts.ContextKeyAllowAllModel, allowAll)
+	if !allowAll {
+		authCtx = context.WithValue(authCtx, consts.ContextKeyAllowModels, authKey.Models)
+	}
+	authCtx = context.WithValue(authCtx, consts.ContextKeyAuthKeyID, authKey.ID)
+	authCtx = context.WithValue(authCtx, consts.ContextKeyAuthKeyIOLog, authKey.IOLog != nil && *authKey.IOLog)
+
+	responses, err := service.DiscoverModels(authCtx, consts.StyleOpenAIRes, "")
+	if err != nil {
+		common.InternalServerError(c, "Failed to discover responses models: "+err.Error())
+		return
+	}
+	chat, err := service.DiscoverModels(authCtx, consts.StyleOpenAI, "")
+	if err != nil {
+		common.InternalServerError(c, "Failed to discover chat models: "+err.Error())
+		return
+	}
+
+	responseNames := make([]string, 0, len(responses))
+	for _, model := range responses {
+		responseNames = append(responseNames, model.Name)
+	}
+	chatNames := make([]string, 0, len(chat))
+	for _, model := range chat {
+		if model.Chat {
+			chatNames = append(chatNames, model.Name)
+		}
+	}
+	common.Success(c, gin.H{"responses": responseNames, "chat": chatNames})
 }
 
 func GetModelList(c *gin.Context) {

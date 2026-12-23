@@ -63,5 +63,97 @@
     "copy_model": "已复制模型名称: {{name}}",
     "copy_failed": "复制失败",
     "fetch_model_failed": "获取提供商模型失败: {{message}}"
+  },
+  "chatgpt": {
+    "title": "ChatGPT OAuth",
+    "disclaimer": "仅用于个人自托管，使用本人 ChatGPT 订阅额度；不展示估算的剩余额度。",
+    "loading": "加载 ChatGPT OAuth 状态",
+    "load_failed": "ChatGPT OAuth 状态加载失败",
+    "retry": "重试",
+    "status": {
+      "disabled": "未启用",
+      "disconnected": "未连接",
+      "connected": "已连接",
+      "reauthorize": "需要重新授权",
+      "limited": "额度受限",
+      "restricted": "账号受限",
+      "refresh_failed": "刷新失败",
+      "sync_failed": "同步失败"
+    },
+    "disabled_hint": "未启用 ChatGPT OAuth。请在服务端配置 TOKEN 和 LLMIO_CREDENTIAL_ENCRYPTION_KEY 后重启。",
+    "disconnected_hint": "连接后将使用本人 ChatGPT 订阅额度，并自动创建名为 ChatGPT OAuth 的独立供应商。",
+    "reauthorize_hint": "当前授权已失效或需要重新确认，请重新连接 ChatGPT 账号。",
+    "limited_hint": "当前 ChatGPT 账号额度受限，请稍后重试；请前往官方设置查看实际用量。",
+    "restricted_hint": "当前账号不符合 ChatGPT OAuth 使用资格或受策略限制，请勿重复登录；请先核对账号资格，恢复后再手动同步模型重新检查。",
+    "refresh_failed_hint": "自动刷新凭据失败，可手动重试。",
+    "sync_failed_hint": "授权已完成，但同步可用模型失败；请确认授权有效后点击“同步模型”重试。",
+    "syncing_hint": "正在同步可用模型，状态会自动刷新…",
+    "auth_key_hint": "设备端请使用仅允许所需模型的独立 Auth Key，不能使用管理员 Token 或 AllowAll Key。",
+    "connect": "连接 ChatGPT 账号",
+    "reauthorize": "重新授权",
+    "connecting": "正在发起授权...",
+    "pairing": {
+      "title": "等待完成授权",
+      "desc": "在浏览器所在电脑运行 llmio-auth，选择当前网关地址，并按提示输入一次性配对码（5 分钟内有效），助手会引导完成官方授权。",
+      "code_label": "一次性配对码",
+      "command_label": "运行命令",
+      "copy_code": "复制配对码",
+      "copy_command": "复制命令",
+      "waiting": "等待授权完成，状态会自动刷新…",
+      "cancel": "取消授权",
+      "cancelling": "取消中...",
+      "not_completed": "授权未完成（已取消或已过期），请重新发起授权。",
+      "restart_hint": "一次性配对码已被助手领取；如授权未完成或失败，请重新发起授权获取新的配对码。"
+    },
+    "fields": {
+      "email": "账号",
+      "provider": "关联供应商",
+      "provider_id": "供应商 ID {{id}}",
+      "authorized_at": "最后授权时间",
+      "expires_at": "凭据过期时间",
+      "last_refresh": "上次刷新",
+      "retry_at": "下次重试"
+    },
+    "actions": {
+      "refresh": "刷新凭据",
+      "refreshing": "刷新中...",
+      "sync": "同步模型",
+      "syncing": "同步中...",
+      "disconnect": "解除授权",
+      "open_usage": "在 ChatGPT 设置中查看用量"
+    },
+    "disconnect_dialog": {
+      "title": "解除 ChatGPT OAuth 授权？",
+      "description": "解除后将停止使用当前 ChatGPT 账号的订阅额度。关联的独立供应商可在解除后从列表中删除。",
+      "confirm": "确认解除",
+      "confirming": "解除中..."
+    },
+    "models": {
+      "title": "可用模型",
+      "empty": "授权同步后显示可用模型",
+      "hint": "模型关联请在模型管理中沿用原有界面配置。"
+    },
+    "events": {
+      "title": "授权事件",
+      "empty": "暂无授权事件"
+    },
+    "provider": {
+      "edit_disabled": "ChatGPT OAuth 供应商由授权自动管理，不能在此编辑。",
+      "delete_disabled": "请先解除 ChatGPT OAuth 授权后再删除该供应商。",
+      "delete_disabled_restore_key": "ChatGPT OAuth 未启用，当前无法解除关联授权；请先恢复 LLMIO_CREDENTIAL_ENCRYPTION_KEY 加密配置并重启，解除授权后再删除该供应商。"
+    },
+    "toast": {
+      "connected": "ChatGPT 账号已连接",
+      "pair_failed": "发起授权失败：{{message}}",
+      "cancel_failed": "取消授权失败：{{message}}",
+      "refresh_success": "已刷新 ChatGPT 凭据",
+      "refresh_failed": "刷新 ChatGPT 凭据失败：{{message}}",
+      "sync_success": "已同步 ChatGPT 模型",
+      "sync_failed": "同步 ChatGPT 模型失败：{{message}}",
+      "disconnect_success": "已解除 ChatGPT OAuth 授权",
+      "disconnect_failed": "解除授权失败：{{message}}",
+      "copy_success": "已复制",
+      "copy_failed": "复制失败"
+    }
   }
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/atopos31/llmio/service"
@@ -118,6 +119,21 @@ func ProviderTestHandler(c *gin.Context) {
 		return
 	}
 
+	if chatModel.Type == consts.StyleChatGPT {
+		m := chatgpt.Default
+		if m == nil || m.Sync(ctx) != nil {
+			common.BadRequest(c, "ChatGPT model discovery failed")
+			return
+		}
+		for _, model := range m.Status().Models {
+			if model.ID == chatModel.Model {
+				common.SuccessWithMessage(c, "ChatGPT catalog: model available (no inference)", nil)
+				return
+			}
+		}
+		common.BadRequest(c, "ChatGPT model not available")
+		return
+	}
 	// Create the provider instance
 	providerInstance, err := providers.New(chatModel.Type, chatModel.Config, chatModel.Proxy)
 	if err != nil {

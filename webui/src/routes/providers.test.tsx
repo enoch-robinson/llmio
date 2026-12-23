@@ -10,6 +10,7 @@ import {
   type Provider,
   type ProviderTemplate,
 } from "@/lib/api"
+import { getChatgptStatus, type ChatgptStatus } from "@/routes/providers/chatgpt-api"
 
 // 这一页的数据全部经过 api.ts，切断它就断开了本页的全部 IO。
 // 子组件（表单对话框、模型列表对话框、useProviderForm）也从这里取函数，
@@ -24,9 +25,21 @@ vi.mock("@/lib/api", () => ({
   updateProvider: vi.fn(),
 }))
 
+vi.mock("@/routes/providers/chatgpt-api", () => ({
+  CHATGPT_OAUTH_PROVIDER_TYPE: "chatgpt-oauth",
+  CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
+  getChatgptStatus: vi.fn(),
+  createChatgptPairing: vi.fn(),
+  cancelChatgptPairing: vi.fn(),
+  refreshChatgpt: vi.fn(),
+  syncChatgpt: vi.fn(),
+  disconnectChatgpt: vi.fn(),
+}))
+
 const mocked = {
   getProviders: vi.mocked(getProviders),
   getProviderTemplates: vi.mocked(getProviderTemplates),
+  getChatgptStatus: vi.mocked(getChatgptStatus),
 }
 
 /**
@@ -52,6 +65,26 @@ function provider(over: Partial<Provider> = {}): Provider {
   }
 }
 
+function chatgptStatus(over: Partial<ChatgptStatus> = {}): ChatgptStatus {
+  return {
+    enabled: true,
+    connected: false,
+    pairing: false,
+    pairing_started: false,
+    syncing: false,
+    provider_id: 0,
+    email: "",
+    authorized_at: "",
+    expires_at: "",
+    last_refresh: "",
+    status: "disconnected",
+    models: [],
+    events: [],
+    retry_at: "",
+    ...over,
+  }
+}
+
 function template(over: Partial<ProviderTemplate> = {}): ProviderTemplate {
   return { type: "openai", name: "OpenAI", config: {}, ...over } as ProviderTemplate
 }
@@ -73,6 +106,7 @@ beforeEach(async () => {
   vi.clearAllMocks()
   mocked.getProviders.mockResolvedValue([provider()])
   mocked.getProviderTemplates.mockResolvedValue([template()])
+  mocked.getChatgptStatus.mockResolvedValue(chatgptStatus({ enabled: false, status: "disabled" }))
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
@@ -168,5 +202,66 @@ describe("供应商页 · 有数据", () => {
 
     await waitFor(() => expect(mocked.getProviders).toHaveBeenCalledWith({ name: "abc", type: undefined }))
     expect(mocked.getProviders).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("供应商页 · ChatGPT OAuth 供应商", () => {
+  it("禁用通用编辑和删除，保留模型列表入口", async () => {
+    mocked.getProviders.mockResolvedValue([
+      provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
+    ])
+    mocked.getChatgptStatus.mockResolvedValue(
+      chatgptStatus({ connected: true, provider_id: 11, status: "connected" })
+    )
+
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("ChatGPT OAuth")
+    expect(within(list).getByRole("button", { name: "编辑" })).toBeDisabled()
+    expect(within(list).getByRole("button", { name: "删除" })).toBeDisabled()
+    expect(within(list).getByRole("button", { name: "ChatGPT OAuth 模型列表" })).toBeEnabled()
+  })
+
+  it("解除授权后允许删除该供应商", async () => {
+    mocked.getProviders.mockResolvedValue([
+      provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
+    ])
+    mocked.getChatgptStatus.mockResolvedValue(chatgptStatus({ status: "disconnected" }))
+
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("ChatGPT OAuth")
+    await waitFor(() =>
+      expect(within(list).getByRole("button", { name: "删除" })).toBeEnabled()
+    )
+    expect(within(list).getByRole("button", { name: "编辑" })).toBeDisabled()
+  })
+
+  it("集成禁用时仍锁定删除，并提示恢复加密配置后解除授权", async () => {
+    const user = userEvent.setup()
+    mocked.getProviders.mockResolvedValue([
+      provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
+    ])
+    mocked.getChatgptStatus.mockResolvedValue(
+      chatgptStatus({ enabled: false, status: "disabled" })
+    )
+
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("ChatGPT OAuth")
+    const deleteButton = within(list).getByRole("button", { name: "删除" })
+    expect(deleteButton).toBeDisabled()
+    expect(within(list).getByRole("button", { name: "编辑" })).toBeDisabled()
+
+    await user.hover(deleteButton)
+    expect(
+      (await screen.findAllByText(/恢复 LLMIO_CREDENTIAL_ENCRYPTION_KEY/)).length
+    ).toBeGreaterThan(0)
+
+    await user.click(deleteButton)
+    expect(screen.queryByText("确定要删除这个提供商吗？")).not.toBeInTheDocument()
   })
 })

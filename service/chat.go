@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,8 @@ import (
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
+	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
@@ -310,18 +313,32 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 解析后的 provider 随路由缓存一起复用：配置 JSON 只在缓存填充时解一次，
 			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
 			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
-			if !ok {
+			subscription := provider.Type == consts.StyleChatGPT
+			var client *http.Client
+			if subscription {
+				allowed, _ := ctx.Value(consts.ContextKeyAllowModels).([]string)
+				if authKeyID == 0 || !slices.Contains(allowed, before.Model) {
+					return nil, nil, 0, nil, chatgpt.ErrForbidden
+				}
+				transport, bindErr := chatgpt.Default.Bind(provider.ID, authKeyID, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, before.Stream)
+				if bindErr != nil {
+					return nil, nil, 0, nil, bindErr
+				}
+				client = &http.Client{Transport: transport}
+				chatModel = &providers.OpenAIRes{BaseURL: chatgpt.Base}
+			} else if !ok {
 				chatModel, err = providers.New(provider.Type, provider.Config, provider.Proxy)
 				if err != nil {
 					return nil, nil, 0, nil, err
 				}
 			}
 
-			var client *http.Client
-			if plan != nil {
-				client = providers.ProtectedClient(provider.Proxy)
-			} else {
-				client = providers.GetClient(provider.Proxy)
+			if !subscription {
+				if plan != nil {
+					client = providers.ProtectedClient(provider.Proxy)
+				} else {
+					client = providers.GetClient(provider.Proxy)
+				}
 			}
 
 			slog.Debug("using provider", "provider", provider.Name, "model", modelWithProvider.ProviderModel)
@@ -347,6 +364,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				lo.FromPtrOr(modelWithProvider.OutputPrice, 0),
 			)
 
+			if subscription {
+				inputPrice, cacheReadPrice, outputPrice = 0, 0, 0
+			}
 			log := models.ChatLog{
 				Name:           before.Model,
 				TraceID:        traceID,
@@ -398,7 +418,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 顺序不能反——extra_body 挂在这一条关联上，是按**上游协议**写的；先套再翻
 			// 的话，翻译层会把这些键当不认识的字段丢掉
 			reqBody := before.raw
-			segmented := before.prepared != nil && translator == nil && len(modelWithProvider.ExtraBody) == 0 && !before.hasSessionID
+			segmented := !subscription && before.prepared != nil && translator == nil && len(modelWithProvider.ExtraBody) == 0 && !before.hasSessionID
 			if before.prepared != nil {
 				if segmented {
 					reqBody = []byte(`{"model":""}`)
@@ -437,6 +457,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				continue
 			}
 
+			if subscription {
+				rawBody, err = planbridge.Prepare(rawBody, modelWithProvider.ProviderModel, style == consts.StyleOpenAI)
+				if err != nil {
+					fail(err, log)
+					return nil, nil, 0, nil, fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
+				}
+			}
+
 			// ---- 内层自愈闭环（计划 §3.5）：上游点名"不认识的参数"时，从实发
 			// 请求体删掉该参数、同一家立即重发。改的是实发字节，不重跑翻译与
 			// extra_body（同一家上游的翻译产物是确定的）；drops 随本轮外层迭代
@@ -467,7 +495,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					if !plan.Permits(domain, id) {
 						return nil, nil, 0, nil, privacy.Unavailable
 					}
-					if translator != nil || len(modelWithProvider.ExtraBody) > 0 || healed > 0 || downgraded {
+					if subscription || translator != nil || len(modelWithProvider.ExtraBody) > 0 || healed > 0 || downgraded {
 						if !base.HasRoutes() && restorePreflight == nil && retry+1 < maxRetry {
 							restorePreflight = plan.SnapshotPreflight()
 						}
@@ -512,12 +540,36 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					// 否则日志里只剩下六个字母，看不出是客户端跑了还是上游没连上。
 					// 头阶段超时已被包装层区分为 errResponseHeaderTimeout（cancel 已在内部释放）。
 					fail(MarkStage(StageUpstreamRequest, ctx, err), log)
+					if subscription {
+						return nil, nil, 0, nil, err
+					}
 					// 请求失败 移除待选
 					balancer.Delete(id)
 					nextProvider = true
 					break
 				}
 
+				if subscription && !before.Stream && res.StatusCode == http.StatusOK {
+					// Upstream always streams. Wait for a valid terminal event after
+					// stopping the header timer but before committing a downstream 200.
+					body, aggregateErr := planbridge.CheckAggregate(res.Body)
+					if aggregateErr != nil {
+						res.Body.Close()
+						cancelAttempt(nil)
+						var failure *planbridge.AggregateError
+						if errors.As(aggregateErr, &failure) && failure.Usage != nil {
+							u := failure.Usage
+							log.Usage = models.Usage{
+								PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens,
+								TotalTokens:         u.TotalTokens,
+								PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens},
+							}
+						}
+						fail(MarkStage(StageResponseStream, ctx, chatgpt.ErrResponse), log)
+						return nil, nil, 0, nil, chatgpt.ErrResponse
+					}
+					res.Body = body
+				}
 				if res.StatusCode == http.StatusOK {
 					break
 				}
@@ -925,6 +977,9 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 
 	if err != nil {
 		inflight.Status = consts.StatusError
+		if log != nil {
+			mergeProcessedLog(&inflight, log)
+		}
 		if before.protected {
 			ioLog = false
 			inflight.ChatIO = false
@@ -1190,6 +1245,12 @@ func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*Provid
 	}
 
 	modelWithProviderChain := gorm.G[models.ModelWithProvider](models.DB).Where("model_id = ?", model.ID).Where("status = ?", true)
+	if err := checkSubscriptionRoutes(models.DB.WithContext(ctx), model.ID); err != nil {
+		if errors.Is(err, ErrMixedSubscription) {
+			return nil, fmt.Errorf("%w: %w", err, errNoRoute)
+		}
+		return nil, err
+	}
 
 	if before.toolCall {
 		modelWithProviderChain = modelWithProviderChain.Where("tool_call = ?", true)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service/modelmeta"
 )
@@ -70,9 +71,21 @@ func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, err
 		visible = visible.Where("name = ?", name)
 	}
 	q := db.Model(&models.Model{}).Where("models.id IN (?)", visible).
+		Where("models.id NOT IN (?)", mixedSubscriptionIDs(db)).
 		Joins("JOIN model_with_providers AS mp ON mp.model_id = models.id AND mp.deleted_at IS NULL").
 		Joins("JOIN providers AS p ON p.id = mp.provider_id AND p.deleted_at IS NULL").
 		Where("mp.status = ? AND p.type IN ?", true, ServableTypes(style))
+	if all || chatgpt.Default == nil {
+		q = q.Where("p.type <> ?", consts.StyleChatGPT)
+	} else if s := chatgpt.Default.Status(); !s.Connected || s.Status == "reauthorize" || s.Status == "restricted" || len(s.Models) == 0 {
+		q = q.Where("p.type <> ?", consts.StyleChatGPT)
+	} else {
+		ids := make([]string, 0, len(s.Models))
+		for _, model := range s.Models {
+			ids = append(ids, model.ID)
+		}
+		q = q.Where("(p.type <> ? OR (p.id = ? AND mp.provider_model IN ?))", consts.StyleChatGPT, s.ProviderID, ids)
+	}
 
 	// 一次查出所有启用关联。只提取匹配目录需要的 base_url，不读取凭据或采购价。
 	var rows []discoveryRoute
@@ -109,7 +122,7 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	}
 	direct := false
 	for _, r := range routes {
-		m.Responses = m.Responses || r.ProviderType == consts.StyleOpenAIRes
+		m.Responses = m.Responses || r.ProviderType == consts.StyleOpenAIRes || r.ProviderType == consts.StyleChatGPT
 		m.Chat = m.Chat || r.ProviderType != consts.StyleOpenAIRes
 		direct = direct || r.ProviderType == style
 	}

@@ -1,0 +1,418 @@
+package handler
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
+	"github.com/atopos31/llmio/middleware"
+	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
+	"github.com/atopos31/llmio/service"
+	"github.com/gin-gonic/gin"
+)
+
+type planMock func(*http.Request) (*http.Response, error)
+
+func (f planMock) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// Exercise both independent authentication boundaries and the real routing
+// stack. No network, saved user login, or live subscription is used.
+func TestChatGPTGateway(t *testing.T) {
+	// The real middleware starts a process-wide key usage flusher that outlives
+	// temporary handler databases. Isolate it and the mock default transport.
+	if os.Getenv("LLMIO_TEST_CHATGPT_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChatGPTGateway$")
+		cmd.Env = append(os.Environ(), "LLMIO_TEST_CHATGPT_CHILD=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("gateway subprocess: %v\n%s", err, output)
+		}
+		return
+	}
+	setupModelDB(t, "https://example.invalid", 30, 1, "personal")
+	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
+	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
+	m, err := chatgpt.Open(models.DB, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, transport := chatgpt.Default, http.DefaultTransport
+	t.Cleanup(func() { chatgpt.Default, http.DefaultTransport = old, transport; service.InvalidateAuthKeyCache() })
+	chatgpt.Default = m
+	router := gin.New()
+	RegisterChatGPT(router, router.Group("/api", middleware.Auth("administrator")), true)
+	router.POST("/v1/responses", middleware.AuthOpenAI("administrator"), ResponsesHandler)
+	router.GET("/v1/models", middleware.AuthOpenAI("administrator"), OpenAIModelsHandler)
+	router.POST("/v1/chat/completions", middleware.AuthOpenAI("administrator"), ChatCompletionsHandler)
+	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if strings.Contains(w.Body.String(), "fake-access") || strings.Contains(w.Body.String(), "fake-refresh") {
+			t.Fatal("credential returned")
+		}
+		return w
+	}
+	for _, key := range []string{"", "device"} {
+		if w := request("POST", "/api/chatgpt/pair", key, nil); w.Code != 401 {
+			t.Fatalf("unauthorized pairing: %d", w.Code)
+		}
+	}
+	post := func(path, key string, body any) map[string]string {
+		w := request("POST", path, key, body)
+		var out struct{ Data map[string]string }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s failed: %d", path, w.Code)
+		}
+		return out.Data
+	}
+	code := post("/api/chatgpt/pair", "administrator", nil)["code"]
+	start := post("/oauth/chatgpt/start", "", gin.H{"code": code, "port": 1455})
+	u, err := url.Parse(start["url"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	const issued = "oaiapp_1234567890abcdef"
+	now := time.Now()
+	claims, _ := json.Marshal(gin.H{"iss": "https://auth.openai.com", "aud": issued, "sub": "person", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": u.Query().Get("nonce")})
+	parts := encode([]byte(`{"alg":"RS256","kid":"test"}`)) + "." + encode(claims)
+	hash := sha256.Sum256([]byte(parts))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, signing, crypto.SHA256, hash[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	var failure string
+	restricted := false
+	failSync := true
+	rateLimited := false
+	http.DefaultTransport = planMock(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.String() {
+		case "https://auth.openai.com/api/accounts/oauth/token":
+			challenge := sha256.Sum256([]byte(req.PostFormValue("code_verifier")))
+			if encode(challenge[:]) != u.Query().Get("code_challenge") {
+				t.Fatal("PKCE mismatch")
+			}
+			body = `{"access_token":"fake-access","refresh_token":"fake-refresh","expires_in":3600,"scope":"openid email profile offline_access resource.invoke chatgpt.tokens.use.direct","token_type":"Bearer","id_token":"` + parts + "." + encode(sig) + `"}`
+		case "https://auth.openai.com/.well-known/jwks.json":
+			body = `{"keys":[{"kid":"test","alg":"RS256","kty":"RSA","use":"sig","n":"` + encode(signing.N.Bytes()) + `","e":"AQAB"}]}`
+		case chatgpt.Base + "/models":
+			if failSync {
+				return &http.Response{StatusCode: 503, Header: make(http.Header), Body: http.NoBody}, nil
+			}
+			body = `{"models":[{"slug":"upstream","visibility":"list"}]}`
+		case chatgpt.Base + "/responses":
+			calls++
+			raw, _ := io.ReadAll(req.Body)
+			var data map[string]any
+			if json.Unmarshal(raw, &data) != nil || data["store"] != false || data["stream"] != true || data["model"] != "upstream" || req.Header.Get("Authorization") != "Bearer fake-access" {
+				t.Fatal("invalid upstream inference")
+			}
+			if rateLimited {
+				if bytes.Contains(raw, []byte(sampleAddress)) {
+					t.Fatal("personal information reached upstream")
+				}
+				return &http.Response{Request: req, StatusCode: 429, Header: http.Header{"Retry-After": {"120"}}, Body: http.NoBody}, nil
+			}
+			if restricted {
+				return &http.Response{Request: req, StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"subscription_sharing_user_not_eligible","message":"private"}}`))}, nil
+			}
+			body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+			if failure != "" {
+				body = failure
+			}
+		case "https://auth.openai.com/api/accounts/oauth/revoke":
+		default:
+			t.Fatalf("unexpected network destination: %s", req.URL.Host)
+		}
+		return &http.Response{Request: req, StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	query := url.Values{"client_id": {issued}, "code": {"test-code"}, "state": {u.Query().Get("state")}}
+	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
+	post("/oauth/chatgpt/finish", "", finish)
+	if s := m.Status(); !s.Connected || s.Syncing || s.Status != "sync_failed" || len(s.Models) != 0 {
+		t.Fatal("authorization and catalog failure not distinguished")
+	}
+	failSync = false
+	if w := request("POST", "/api/chatgpt/sync", "administrator", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"connected"`) {
+		t.Fatal("manual synchronization did not restore the catalog")
+	}
+	if w := request("POST", "/oauth/chatgpt/finish", "", finish); w.Code != 403 {
+		t.Fatal("callback replay")
+	}
+	s := m.Status()
+	if !s.Connected || len(s.Models) != 1 {
+		t.Fatal("authorization or sync failed")
+	}
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Updates(map[string]any{"provider_id": s.ProviderID, "provider_model": "upstream", "tool_call": true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"device", "second", "broad"} {
+		if err := models.DB.Create(&models.AuthKey{Name: key, Key: key, Models: []string{"personal"}, Status: new(true), AllowAll: new(key == "broad")}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	service.InvalidateAuthKeyCache()
+	input := gin.H{"model": "personal", "input": "hi", "stream": true}
+	for _, key := range []string{"administrator", "broad"} {
+		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
+			t.Fatal("subscription visible to broad key")
+		}
+		if w := request("POST", "/v1/responses", key, input); w.Code != 403 {
+			t.Fatal("not explicitly authorized")
+		}
+	}
+	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi", "previous_response_id": "private-id"}); w.Code != 400 || strings.Contains(w.Body.String(), "private-id") || calls != 0 {
+		t.Fatal("unsupported stored conversation should fail before dispatch")
+	}
+	for _, key := range []string{"device", "second"} {
+		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
+			t.Fatalf("model discovery: %d %.140s", w.Code, w.Body.String())
+		}
+		w := request("POST", "/v1/responses", key, input)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
+			t.Fatalf("device %s: %d: %.150s", key, w.Code, w.Body.String())
+		}
+	}
+	waitFor(t, "two device logs", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 2 })
+	var usageRows []models.ChatLog
+	if err := models.DB.Where("status=?", consts.StatusSuccess).Find(&usageRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range usageRows {
+		if row.Usage.PromptTokens != 1 || row.Usage.CompletionTokens != 2 || row.Usage.TotalTokens != 3 {
+			t.Errorf("missing device usage for key %d", row.AuthKeyID)
+		}
+	}
+	w := request("POST", "/v1/chat/completions", "second", gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}})
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"choices"`) {
+		t.Fatalf("chat aggregation failed: %d %.150s", w.Code, w.Body.String())
+	}
+	// A paid association on a different protocol cannot become an implicit
+	// fallback even if the plan association is disabled or lacks a capability.
+	paid := models.ModelWithProvider{ModelID: 1, ProviderID: 1, ProviderModel: "paid", Status: new(true), Weight: 1, ToolCall: new(true)}
+	if err := models.DB.Create(&paid).Error; err != nil {
+		t.Fatal(err)
+	}
+	service.InvalidateModelRouteCache()
+	for _, key := range []string{"device", "broad", "administrator"} {
+		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
+			t.Errorf("mixed model advertised to %s", key)
+		}
+	}
+	if list, err := service.ModelsByTypes(t.Context(), consts.StyleOpenAI); err != nil || len(list) != 0 {
+		t.Errorf("mixed model in configuration options: count=%d err=%v", len(list), err)
+	}
+	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != 3 {
+		t.Fatal("mixed route must fail closed")
+	}
+	if err := models.DB.Delete(&paid).Error; err != nil {
+		t.Fatal(err)
+	}
+	service.InvalidateModelRouteCache()
+	if w := request("GET", "/v1/models", "device", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
+		t.Fatal("subscription not restored after removing paid association")
+	}
+	if list, err := service.ModelsByTypes(t.Context(), consts.StyleChatGPT); err != nil || len(list) != 1 || list[0].Name != "personal" {
+		t.Fatal("standalone subscription missing from configuration options", err)
+	}
+	waitFor(t, "three successes", func() bool { n, _ := countLogs(t, consts.StatusSuccess); return n == 3 })
+	flushAsyncLogs(t)
+	beforeErrors, _ := countLogs(t, consts.StatusError)
+	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"usage":{"input_tokens":13,"output_tokens":2}}}` + "\n\n"
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+		payload := gin.H{"model": "personal", "input": "hi"}
+		if path == "/v1/chat/completions" {
+			payload = gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}}
+		}
+		if w := request("POST", path, "device", payload); w.Code != 502 {
+			t.Errorf("%s failed aggregate HTTP %d", path, w.Code)
+		}
+	}
+	if w := request("POST", "/v1/responses", "device", input); !strings.Contains(w.Body.String(), "response.failed") {
+		t.Error("lost streamed failure")
+	}
+	waitFor(t, "terminal logs", func() bool {
+		n, _ := countLogs(t, consts.StatusSuccess)
+		e, _ := countLogs(t, consts.StatusError)
+		return n+e >= beforeErrors+6
+	})
+	if n, _ := countLogs(t, consts.StatusSuccess); n != 3 {
+		t.Errorf("false successes: %d", n-3)
+	}
+	var failedRows []models.ChatLog
+	if err := models.DB.Where("status = ?", consts.StatusError).Find(&failedRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	metered := 0
+	for _, row := range failedRows {
+		if row.Usage.PromptTokens == 13 && row.Usage.CompletionTokens == 2 && row.Usage.TotalTokens == 15 {
+			metered++
+		}
+	}
+	if metered != 3 {
+		t.Errorf("failed responses with usage: %d, want 3", metered)
+	}
+	// A failed aggregate must release the subscription slot. Verify that
+	// conversion can still deliver a subsequent successful tool call.
+	failure = `data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","output":[{"id":"fc_1","type":"function_call","name":"list_files","call_id":"call_real","arguments":"{}"}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}` + "\n\n"
+	toolRequest := gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "list"}}, "tools": []gin.H{{"type": "function", "function": gin.H{"name": "list_files", "parameters": gin.H{"type": "object"}}}}}
+	if w := request("POST", "/v1/chat/completions", "device", toolRequest); w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"call_real"`) || !strings.Contains(w.Body.String(), `"finish_reason":"tool_calls"`) {
+		t.Fatalf("tool call after failed aggregate: HTTP %d %.150s", w.Code, w.Body.String())
+	}
+	failure = ""
+	restricted = true
+	beforeDenied := calls
+	for range 2 {
+		if w := request("POST", "/v1/responses", "device", input); w.Code != 403 || strings.Contains(w.Body.String(), "private") {
+			t.Errorf("restriction HTTP %d", w.Code)
+		}
+	}
+	if calls != beforeDenied+1 || m.Status().Status != "restricted" {
+		t.Error("restriction not enforced")
+	}
+	if w := request("GET", "/v1/models", "device", nil); strings.Contains(w.Body.String(), "personal") {
+		t.Error("restricted model still advertised")
+	}
+	restricted = false
+	if err := m.Sync(t.Context()); err != nil || m.Status().Status != "connected" {
+		t.Fatal("manual recovery failed", err)
+	}
+	if err := models.DB.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "privacy.key")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{8}, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LLMIO_PRIVACY_KEY_FILE", path)
+	if err := service.InitPrivacy(models.DB, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg := privacy.Default()
+	cfg.Policies[0].Mode = "enforce"
+	cfg.Policies[0].Personal = true
+	publish(t, cfg)
+	failure = "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"private\"}\n\n"
+	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": sampleAddress}); w.Code != 502 || strings.Contains(w.Body.String(), "private") || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("protected terminal failure: %d", w.Code)
+	}
+	failure = ""
+	beforeLimit := calls
+	rateLimited = true
+	input["input"] = sampleAddress
+	for _, tc := range []struct {
+		key    string
+		status int
+	}{{"broad", 403}, {"device", 429}, {"second", 429}} {
+		if w := request("POST", "/v1/responses", tc.key, input); w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || tc.status == 429 && w.Header().Get("Retry-After") == "" {
+			t.Fatalf("privacy %s: %d %.160s", tc.key, w.Code, w.Body.String())
+		}
+	}
+	if w := request("DELETE", "/api/chatgpt", "administrator", nil); w.Code != 200 {
+		t.Fatal("logout failed")
+	}
+	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != beforeLimit+1 {
+		t.Fatal("request after disconnect")
+	}
+}
+
+func TestDisabledSubscriptionRemoval(t *testing.T) {
+	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary")
+	old := chatgpt.Default
+	chatgpt.Default = nil
+	defer func() { chatgpt.Default = old }()
+	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
+	if err := models.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   uint
+		code string
+	}{{p.ID, `"code":400`}, {1, `"code":200`}} {
+		c, w := jsonCtx(t, http.MethodDelete, "/api/providers", nil)
+		c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(tc.id))}}
+		DeleteProvider(c)
+		if !strings.Contains(w.Body.String(), tc.code) {
+			t.Errorf("provider %d: %s", tc.id, w.Body.String())
+		}
+	}
+	var n int64
+	if err := models.DB.Model(&models.Provider{}).Where("id=?", p.ID).Count(&n).Error; err != nil || n != 1 {
+		t.Error("disabled subscription was deleted")
+	}
+}
+
+func TestMixedRouteWrites(t *testing.T) {
+	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary")
+	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
+	if err := models.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Disabled associations must still prevent accidental paid fallback.
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("status", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"model_id": 1, "provider_id": p.ID, "provider_name": "plan-model", "weight": 1}
+	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
+	CreateModelProvider(c)
+	if !strings.Contains(w.Body.String(), `"code":400`) {
+		t.Error("mixed create not rejected")
+	}
+	plan := models.Model{Name: "plan-only"}
+	if err := models.DB.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	route := models.ModelWithProvider{ModelID: plan.ID, ProviderID: p.ID, ProviderModel: "plan-model", Status: new(true)}
+	if err := service.CreateRoute(t.Context(), &route); err != nil {
+		t.Fatal(err)
+	}
+	c, w = jsonCtx(t, http.MethodPut, "/api/model-providers", body)
+	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(route.ID))}}
+	UpdateModelProvider(c)
+	if !strings.Contains(w.Body.String(), `"code":400`) {
+		t.Error("mixed move not rejected")
+	}
+	var n int64
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=?", p.ID).Count(&n).Error; err != nil || n != 0 {
+		t.Fatalf("mixed associations persisted: %d err=%v", n, err)
+	}
+	backup := models.ModelWithProvider{ModelID: plan.ID, ProviderID: 1, ProviderModel: "paid", Backup: new(true)}
+	if err := service.CreateRoute(t.Context(), &backup); err != service.ErrMixedSubscription {
+		t.Fatalf("paid backup on subscription: %v", err)
+	}
+	if err := service.UpdateRoute(t.Context(), route.ID, models.ModelWithProvider{ModelID: 1, ProviderID: 1}); err != nil {
+		t.Fatalf("ordinary provider move failed: %v", err)
+	}
+}

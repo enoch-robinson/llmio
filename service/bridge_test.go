@@ -22,10 +22,10 @@ func TestServableTypes(t *testing.T) {
 	}{
 		// Anthropic 上游只支持 OpenAI 协议时，OpenAI 客户端的模型列表里也得有它，
 		// 否则客户端根本发现不了这个模型
-		{consts.StyleOpenAI, []string{consts.StyleOpenAI, consts.StyleOpenAIRes, consts.StyleAnthropic}},
+		{consts.StyleOpenAI, []string{consts.StyleOpenAI, consts.StyleChatGPT, consts.StyleOpenAIRes, consts.StyleAnthropic}},
 		{consts.StyleAnthropic, []string{consts.StyleAnthropic, consts.StyleOpenAI}},
-		// Responses API 与 Gemini 不参与互转，一个都不多
-		{consts.StyleOpenAIRes, []string{consts.StyleOpenAIRes}},
+		// 订阅供应商原生支持 Responses，普通 Chat 上游仍不参与互转。
+		{consts.StyleOpenAIRes, []string{consts.StyleOpenAIRes, consts.StyleChatGPT}},
 		{consts.StyleGemini, []string{consts.StyleGemini}},
 		{consts.StyleOpenAIDecisions, []string{consts.StyleOpenAIDecisions}},
 	}
