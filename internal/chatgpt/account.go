@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
@@ -107,6 +108,14 @@ type Manager struct {
 	mutations chan struct{}
 	unsaved   bool
 	syncing   bool
+
+	// Lock order: mu before quotaMu. Quota/diagnostic observation only takes
+	// quotaMu so it never waits for a credential save holding mu during SQLite I/O.
+	quotaMu       sync.Mutex
+	quotaGrant    time.Time
+	quota         quotaCache
+	diagnostics   quotaDiagnosticsState
+	diagnosticsOn atomic.Bool
 }
 
 // Default is initialized once at startup, before routes are served.
@@ -194,6 +203,7 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	}
 	m.version = r.Version
 	if m.load(r, m.key) {
+		m.syncQuotaGrant(m.data.View.AuthorizedAt, false)
 		return m, nil
 	}
 	// Offline rotation: provide the previous key for one restart only.
@@ -241,9 +251,25 @@ func (m *Manager) save(a account) error {
 		m.syncing = false
 		m.session, m.endSession = context.WithCancel(context.Background())
 	}
+	grantChanged := m.data.View.Connected != a.View.Connected || !m.data.View.AuthorizedAt.Equal(a.View.AuthorizedAt)
 	m.version, m.data = v, a
+	m.syncQuotaGrant(a.View.AuthorizedAt, grantChanged)
 	m.unsaved = false
 	return nil
+}
+
+// syncQuotaGrant publishes the current authorization session to the short
+// quota lock and clears stale observations on session changes.
+func (m *Manager) syncQuotaGrant(authorizedAt time.Time, force bool) {
+	m.quotaMu.Lock()
+	defer m.quotaMu.Unlock()
+	if !force && m.quotaGrant.Equal(authorizedAt) {
+		return
+	}
+	m.quotaGrant = authorizedAt
+	m.quota.clear()
+	m.diagnostics.clear()
+	m.diagnosticsOn.Store(false)
 }
 
 func (m *Manager) beginMutation(ctx context.Context) error {

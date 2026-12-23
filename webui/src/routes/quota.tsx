@@ -12,6 +12,8 @@ import {
 import { toast } from "sonner"
 
 import { QuotaCard, QuotaDisabledCard, QuotaStatusBadge } from "@/routes/quota-card"
+import { ChatgptQuotaCard } from "@/routes/quota-chatgpt"
+import { useChatgptQuota } from "@/hooks/use-chatgpt-quota"
 import { QuotaEditorDialog } from "@/routes/quota-editor"
 import { QuotaItemDialog } from "@/routes/quota-item-dialog"
 import { QuotaSettingsDialog } from "@/routes/quota-settings"
@@ -73,6 +75,7 @@ const QUOTA_REFRESH_SECONDS = [0, 60, 120, 300, 600]
 
 export default function QuotaPage() {
   const { t } = useTranslation("quota")
+  const { snapshot, reload, failed } = useChatgptQuota()
 
   const [cfg, setCfg] = useState<QuotaConfigResponse | null>(null)
   const [sources, setSources] = useState<QuotaSourceResult[]>([])
@@ -138,6 +141,7 @@ export default function QuotaPage() {
    */
   const load = useCallback(
     async (opts: { force?: boolean; silent?: boolean; quiet?: boolean } = {}) => {
+      void reload()
       if (opts.force) setRefreshing(true)
       else if (!opts.quiet) setLoading(true)
       try {
@@ -168,7 +172,7 @@ export default function QuotaPage() {
         setRefreshing(false)
       }
     },
-    [persist, t]
+    [persist, reload, t]
   )
 
   useEffect(() => {
@@ -494,12 +498,16 @@ export default function QuotaPage() {
       {/* 一个启用的源都没有时，摘要条整条不出现（0/0 个数据源正常没有意义）。
           但"没有可比数字"不等于"什么都没发生"：这页上有停用源，就得说出来，
           否则用户看到的是一片空，而空态又只在真的一个源都没配时才该出现。 */}
-      {!loading && !loadError && sources.length === 0 && disabledCount > 0 && (
+      {!loading && !loadError && !snapshot && sources.length === 0 && disabledCount > 0 && (
         <p className="text-sm text-muted-foreground">{t("all_disabled")}</p>
       )}
 
       {/* ---- 内容 ---- */}
       <PageContent>
+        {failed && <p className="text-sm text-status-warning-ink">ChatGPT · {t("error.load")}</p>}
+        {snapshot && (loading || (loadError && !sources.length)) && (
+          <ChatgptQuotaCard snapshot={snapshot} reload={reload} prefs={prefs} />
+        )}
         {loading ? (
           /* 骨架对读屏等于空白：不声明 role="status"，"正在读取余量"与
              "还没有配置数据源"在无障碍树上就是同一件事 */
@@ -518,7 +526,7 @@ export default function QuotaPage() {
             retryLabel={t("refresh")}
             onRetry={() => void load({ force: true })}
           />
-        ) : entries.length === 0 ? (
+        ) : entries.length === 0 && !snapshot && !failed ? (
           /* 空态的门槛是"一个源都没有"，而不是"一张卡都没有"：只剩停用源时
              这一页仍然有东西可看、有事可做（把它们打开），给一句"还没有配置
              数据源"会让人以为配置丢了——他明明刚把它关掉。 */
@@ -537,6 +545,7 @@ export default function QuotaPage() {
         ) : (
           <div className="flex flex-col gap-3">
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {snapshot && <ChatgptQuotaCard snapshot={snapshot} reload={reload} prefs={prefs} />}
               {visible.map((entry) =>
                 entry.kind === "result" ? (
                   <QuotaCard

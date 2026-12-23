@@ -104,7 +104,9 @@ func (r *logRecorder) begin(log models.ChatLog) (uint, bool) {
 	}
 	// CreatedAt 必须在请求开始时定下来：落库推迟到请求结束，若不显式赋值，
 	// GORM 会用**结束时刻**，列表的 id/时间排序就会与实际发起顺序错位。
-	log.CreatedAt = time.Now()
+	if log.UpstreamStyle != consts.StyleChatGPT || log.CreatedAt.IsZero() {
+		log.CreatedAt = time.Now()
+	}
 	log.Status = consts.StatusRunning
 	r.inflight[log.ID] = log
 	return log.ID, true

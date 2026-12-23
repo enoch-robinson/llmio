@@ -8,6 +8,7 @@ import { Toaster } from './components/ui/sonner';
 const Layout = lazy(() => import('./routes/layout'));
 const Home = lazy(() => import('./routes/home'));
 const AnalyticsPage = lazy(() => import('./routes/analytics'));
+const AnalyticsChatgptPage = lazy(() => import('./routes/analytics-chatgpt'));
 const Quickstart = lazy(() => import('./routes/quickstart'));
 const ProvidersPage = lazy(() => import('./routes/providers'));
 const ModelProvidersPage = lazy(() => import('./routes/model-providers'));
@@ -34,6 +35,7 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="/" element={<Layout />}>
       <Route index element={<Home />} />
       <Route path="analytics" element={<AnalyticsPage />} />
+      <Route path="analytics/chatgpt" element={<AnalyticsChatgptPage />} />
       <Route path="quickstart" element={<Quickstart />} />
       <Route path="providers" element={<ProvidersPage />} />
       <Route path="models" element={<ModelProvidersPage />} />

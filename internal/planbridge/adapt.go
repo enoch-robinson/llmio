@@ -40,8 +40,8 @@ var (
 // Adapt wraps an upstream subscription Responses SSE body and presents it in
 // the shape the client asked for.
 //
-//   - chat=false, stream=true: the Responses SSE stream is passed through
-//     byte-for-byte; only an abnormal EOF appends a fixed error event.
+//   - chat=false, stream=true: suppress quota events and preserve the original
+//     bytes of ordinary Responses SSE events. Stream failures can append an error.
 //   - chat=true, stream=true: Responses SSE is converted to Chat Completions
 //     chunks (including reasoning_content, tool_calls and usage).
 //   - stream=false: the stream is aggregated into one JSON response, either
@@ -50,14 +50,30 @@ var (
 // Close closes the underlying body, which cancels an in-flight upstream
 // request. Read never exposes upstream payload bytes in an error message.
 func Adapt(body io.ReadCloser, chat, stream bool) io.ReadCloser {
+	return AdaptWithObserver(body, chat, stream, nil)
+}
+
+// Observer receives protocol metadata while Adapt parses an upstream stream.
+// OnEvent fires once for every complete SSE event in all modes. OnQuota fires
+// only for a codex.rate_limits event carrying at least one valid window. Raw
+// upstream data is never passed to the observer.
+type Observer struct {
+	OnEvent func()
+	OnQuota func([]QuotaWindow)
+}
+
+// AdaptWithObserver is Adapt with an optional metadata observer. Quota events
+// are always suppressed from passthrough Responses output.
+func AdaptWithObserver(body io.ReadCloser, chat, stream bool, observer *Observer) io.ReadCloser {
 	if body == nil {
 		body = io.NopCloser(bytes.NewReader(nil))
 	}
 	a := &adapter{
-		src:    body,
-		chat:   chat,
-		stream: stream,
-		buf:    make([]byte, 32<<10),
+		src:      body,
+		chat:     chat,
+		stream:   stream,
+		buf:      make([]byte, 32<<10),
+		observer: observer,
 	}
 	a.parser.maxEvent = maxSSEEventBytes
 	a.lp.maxLine = maxSSELineBytes
@@ -167,10 +183,11 @@ const (
 )
 
 type adapter struct {
-	src    io.ReadCloser
-	chat   bool
-	stream bool
-	mode   adapterMode
+	src      io.ReadCloser
+	chat     bool
+	stream   bool
+	mode     adapterMode
+	observer *Observer
 
 	lp     lineParser
 	parser sseParser
@@ -187,6 +204,8 @@ type adapter struct {
 	ptTerminal bool
 	ptTail     [4]byte
 	ptTailN    int
+	ptMode     uint8
+	ptRaw      []byte
 	cs         *chatStream
 	agg        *aggregateState
 	aggErr     error
@@ -251,7 +270,7 @@ type lineParser struct {
 	line    []byte
 }
 
-func (lp *lineParser) feed(data []byte, onLine func([]byte) error) error {
+func (lp *lineParser) feed(data []byte, onLine func(line, raw []byte) error) error {
 	for len(data) > 0 {
 		idx := bytes.IndexByte(data, '\n')
 		if idx < 0 {
@@ -261,46 +280,48 @@ func (lp *lineParser) feed(data []byte, onLine func([]byte) error) error {
 			lp.line = append(lp.line, data...)
 			return nil
 		}
-		chunk := data[:idx]
-		if len(lp.line)+len(chunk) > lp.maxLine {
+		segment := data[:idx]
+		if len(lp.line)+len(segment) > lp.maxLine {
 			return errLineTooLong
 		}
 		if len(lp.line) == 0 {
-			line := chunk
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
-			if err := onLine(line); err != nil {
+			raw := data[:idx+1]
+			line := trimLineEnding(segment)
+			if err := onLine(line, raw); err != nil {
 				return err
 			}
-		} else {
-			lp.line = append(lp.line, chunk...)
-			line := lp.line
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
-			err := onLine(line)
-			lp.line = lp.line[:0]
-			if err != nil {
-				return err
-			}
+			data = data[idx+1:]
+			continue
+		}
+		lp.line = append(lp.line, segment...)
+		lp.line = append(lp.line, '\n')
+		line := trimLineEnding(lp.line[:len(lp.line)-1])
+		err := onLine(line, lp.line)
+		lp.line = lp.line[:0]
+		if err != nil {
+			return err
 		}
 		data = data[idx+1:]
 	}
 	return nil
 }
 
-func (lp *lineParser) flush(onLine func([]byte) error) error {
+func (lp *lineParser) flush(onLine func(line, raw []byte) error) error {
 	if len(lp.line) == 0 {
 		return nil
 	}
-	line := lp.line
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
-	err := onLine(line)
+	raw := lp.line
+	line := trimLineEnding(raw)
+	err := onLine(line, raw)
 	lp.line = lp.line[:0]
 	return err
+}
+
+func trimLineEnding(line []byte) []byte {
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		return line[:len(line)-1]
+	}
+	return line
 }
 
 type sseEvent struct {
@@ -480,13 +501,12 @@ func (a *adapter) readPassthrough() {
 	for !a.done {
 		n, err := a.src.Read(a.buf)
 		if n > 0 {
-			a.pending = append(a.pending, a.buf[:n]...)
-			a.notePTTail(a.buf[:n])
-			if ferr := a.lp.feed(a.buf[:n], a.handlePassthroughLine); ferr != nil {
+			if ferr := a.lp.feed(a.buf[:n], a.handlePassthroughRawLine); ferr != nil {
 				if errors.Is(ferr, errStop) {
 					return
 				}
 				if !a.closed.Load() {
+					a.flushPassthroughRaw()
 					a.failPassthrough(adaptErrorMessage(ferr))
 				}
 				return
@@ -497,16 +517,19 @@ func (a *adapter) readPassthrough() {
 		}
 		if err != nil {
 			if a.closed.Load() {
+				a.ptRaw = a.ptRaw[:0]
 				a.done = true
 				return
 			}
 			if errors.Is(err, io.EOF) {
-				if ferr := a.lp.flush(a.handlePassthroughLine); ferr != nil {
+				if ferr := a.lp.flush(a.handlePassthroughRawLine); ferr != nil {
 					if !errors.Is(ferr, errStop) && !a.closed.Load() {
+						a.flushPassthroughRaw()
 						a.failPassthrough(adaptErrorMessage(ferr))
 					}
 					return
 				}
+				a.flushPassthroughRaw()
 				if a.ptTerminal {
 					a.done = true
 					return
@@ -514,6 +537,7 @@ func (a *adapter) readPassthrough() {
 				a.failPassthrough(errMsgEOF)
 				return
 			}
+			a.flushPassthroughRaw()
 			a.failPassthrough(errMsgRead)
 			return
 		}
@@ -523,18 +547,163 @@ func (a *adapter) readPassthrough() {
 	}
 }
 
-func (a *adapter) handlePassthroughLine(line []byte) error {
+const (
+	ptBuffer uint8 = iota
+	ptStream
+	ptDrop
+)
+
+func maxPassthroughEventBytes() int {
+	return maxSSEEventBytes*4 + maxSSELineBytes
+}
+
+func (a *adapter) appendPassRaw(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	a.pending = append(a.pending, data...)
+	a.notePTTail(data)
+}
+
+func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
+	isQuota, _ := a.observeEvent(ev)
+	if isTerminalEvent(ev.name, ev.data) {
+		a.ptTerminal = true
+	}
+	return isQuota
+}
+
+func (a *adapter) feedPassthroughLineOnly(line []byte) error {
 	ev, err := a.parser.feedLine(line)
 	if err != nil {
 		return err
 	}
-	if ev == nil {
-		return nil
-	}
-	if isTerminalEvent(ev.name, ev.data) {
-		a.ptTerminal = true
+	if ev != nil {
+		a.observePassthroughEvent(ev)
 	}
 	return nil
+}
+
+func (a *adapter) startPassthroughStream(raw, line []byte) error {
+	if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
+		a.ptRaw = a.ptRaw[:0]
+		a.ptMode = ptDrop
+		return errEventTooLarge
+	}
+	a.ptRaw = append(a.ptRaw, raw...)
+	a.appendPassRaw(a.ptRaw)
+	a.ptRaw = a.ptRaw[:0]
+	a.ptMode = ptStream
+	return a.feedPassthroughLineOnly(line)
+}
+
+func (a *adapter) handlePassthroughRawLine(line, raw []byte) error {
+	switch a.ptMode {
+	case ptStream:
+		a.appendPassRaw(raw)
+		ev, err := a.parser.feedLine(line)
+		if err != nil {
+			return err
+		}
+		if len(line) == 0 {
+			if ev != nil {
+				a.observePassthroughEvent(ev)
+			}
+			a.ptMode = ptBuffer
+		}
+		return nil
+	case ptDrop:
+		ev, err := a.parser.feedLine(line)
+		if err != nil {
+			return err
+		}
+		if len(line) == 0 {
+			if ev != nil {
+				a.observePassthroughEvent(ev)
+			}
+			a.ptMode = ptBuffer
+			a.ptRaw = a.ptRaw[:0]
+		}
+		return nil
+	}
+	if len(line) == 0 {
+		if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
+			a.ptRaw = a.ptRaw[:0]
+			a.ptMode = ptDrop
+			return errEventTooLarge
+		}
+		a.ptRaw = append(a.ptRaw, raw...)
+		ev, err := a.parser.feedLine(line)
+		if err != nil {
+			return err
+		}
+		if ev != nil && a.observePassthroughEvent(ev) {
+			a.ptRaw = a.ptRaw[:0]
+			return nil
+		}
+		a.appendPassRaw(a.ptRaw)
+		a.ptRaw = a.ptRaw[:0]
+		return nil
+	}
+	field, value := splitSSEField(line)
+	switch field {
+	case "event":
+		name := string(value)
+		if name == "codex.rate_limits" {
+			a.ptRaw = a.ptRaw[:0]
+			a.ptMode = ptDrop
+			return a.feedPassthroughLineOnly(line)
+		}
+		if name != "" && name != "message" {
+			return a.startPassthroughStream(raw, line)
+		}
+	}
+	// A data line can start with a nested object. Only classify the joined
+	// payload at the event boundary, never the continuation line in isolation.
+	if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
+		a.ptRaw = a.ptRaw[:0]
+		a.ptMode = ptDrop
+		return errEventTooLarge
+	}
+	a.ptRaw = append(a.ptRaw, raw...)
+	_, err := a.parser.feedLine(line)
+	if err != nil {
+		a.ptRaw = a.ptRaw[:0]
+	}
+	return err
+}
+
+// flushPassthroughRaw forwards a final event truncated by EOF, unless it is
+// already identifiable as quota metadata.
+func (a *adapter) flushPassthroughRaw() {
+	if a.ptMode == ptStream || a.ptMode == ptDrop {
+		a.ptRaw = a.ptRaw[:0]
+		return
+	}
+	if len(a.ptRaw) == 0 {
+		return
+	}
+	if a.passthroughBufferIsQuota() {
+		a.ptRaw = a.ptRaw[:0]
+		return
+	}
+	a.appendPassRaw(a.ptRaw)
+	a.ptRaw = a.ptRaw[:0]
+}
+
+func (a *adapter) passthroughBufferIsQuota() bool {
+	if a.parser.eventName == "codex.rate_limits" {
+		return true
+	}
+	if a.parser.eventName != "" && a.parser.eventName != "message" {
+		return false
+	}
+	ev := sseEvent{name: a.parser.eventName, data: a.parser.data}
+	if isQuota, _ := parseCodexRateLimitsEvent(&ev); isQuota {
+		return true
+	}
+	isQuota, _ := quotaDataKind(a.parser.data)
+	return isQuota
 }
 
 func (a *adapter) notePTTail(data []byte) {
@@ -1419,7 +1588,7 @@ func (a *adapter) readChatStream() {
 	}
 }
 
-func (a *adapter) handleChatLine(line []byte) error {
+func (a *adapter) handleChatLine(line, _ []byte) error {
 	ev, err := a.parser.feedLine(line)
 	if err != nil {
 		return err
@@ -1427,6 +1596,7 @@ func (a *adapter) handleChatLine(line []byte) error {
 	if ev == nil {
 		return nil
 	}
+	a.observeEvent(ev)
 	if err := a.cs.handleEvent(ev.name, ev.data); err != nil {
 		return err
 	}
@@ -1794,7 +1964,7 @@ func (a *adapter) aggregateOnce() {
 	}
 }
 
-func (a *adapter) handleAggregateLine(line []byte) error {
+func (a *adapter) handleAggregateLine(line, _ []byte) error {
 	ev, err := a.parser.feedLine(line)
 	if err != nil {
 		return err
@@ -1802,6 +1972,7 @@ func (a *adapter) handleAggregateLine(line []byte) error {
 	if ev == nil {
 		return nil
 	}
+	a.observeEvent(ev)
 	if err := a.agg.handleEvent(ev.name, ev.data); err != nil {
 		return err
 	}

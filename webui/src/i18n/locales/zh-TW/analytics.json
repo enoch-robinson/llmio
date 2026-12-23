@@ -163,6 +163,36 @@
     },
     "note_model": "模型指發給上游的模型 id（同名可能來自不同供應商），同一個請求名也可以被路由到幾家上游——要看一個請求名走了哪幾家、誰快誰慢，切到「請求名 × 供應商」。點欄頭排序，再點一次換方向；沒有成功樣本的模型（TPS 或首包為 0）一律排在最後，不會被當成最快。"
   },
+  "chatgpt": {
+    "entry": "ChatGPT 閘道用量",
+    "title": "ChatGPT 閘道用量",
+    "back": "返回分析",
+    "refresh": "更新",
+    "refreshing": "更新中…",
+    "retry": "重試",
+    "loading": "載入閘道用量",
+    "load_failed": "載入閘道用量失敗",
+    "overview": "用量概覽",
+    "total_tokens": "總 Token",
+    "input": "輸入",
+    "output": "輸出",
+    "cache_ratio": "輸入快取占比",
+    "cache_detail": "快取 {{cached}} / 輸入 {{input}}",
+    "reported_requests": "已記錄 / 請求",
+    "empty_period": "該時段暫無閘道用量",
+    "period": {
+      "label": "時間範圍",
+      "hours_5": "近 5 小時",
+      "hours_7d": "近 7 天"
+    },
+    "models": {
+      "title": "前五模型",
+      "empty": "該時段暫無模型資料",
+      "unknown": "未知模型",
+      "requests": "{{n}} 次",
+      "share": "占 Token {{percent}}"
+    }
+  },
   "contributions": {
     "title": "上一期增長貢獻",
     "note": "僅匹配兩期已載入的前 5 組匿名別名；top5 缺席不視為零，未匹配組（{{unmatched}}）與省略組（{{omitted}}）及差額保留在「其他」。正負分開列出；失敗次數拆分為流量變化與失敗率變化影響（負值表示改善）；相關不代表根因。",

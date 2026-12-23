@@ -315,11 +315,15 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
 			subscription := provider.Type == consts.StyleChatGPT
 			var client *http.Client
+			var subscriptionStart time.Time
 			if subscription {
 				allowed, _ := ctx.Value(consts.ContextKeyAllowModels).([]string)
 				if authKeyID == 0 || !slices.Contains(allowed, before.Model) {
 					return nil, nil, 0, nil, chatgpt.ErrForbidden
 				}
+				// Attribute even slow/failed calls to the authorization at dispatch,
+				// not to a replacement account connected while waiting for the body.
+				subscriptionStart = time.Now()
 				transport, bindErr := chatgpt.Default.Bind(provider.ID, authKeyID, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, before.Stream)
 				if bindErr != nil {
 					return nil, nil, 0, nil, bindErr
@@ -368,6 +372,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				inputPrice, cacheReadPrice, outputPrice = 0, 0, 0
 			}
 			log := models.ChatLog{
+				CreatedAt:      subscriptionStart,
 				Name:           before.Model,
 				TraceID:        traceID,
 				ProviderModel:  modelWithProvider.ProviderModel,

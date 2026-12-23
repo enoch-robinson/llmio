@@ -297,7 +297,7 @@ export function QuotaDisabledCard({
  * 图表一律**不把颜色当作唯一编码**：每条同时给出名称与数值文本；
  * 填充色只承载严重度，且与状态徽标（图标 + 文字）配对出现。
  */
-function QuotaChart({
+export function QuotaChart({
   style,
   items,
   showMeta,

@@ -3,6 +3,7 @@ import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import QuotaPage from "@/routes/quota"
+import { getChatgptQuota, setChatgptDiagnostics } from "@/routes/providers/chatgpt-api"
 import { QuotaEditorDialog } from "@/routes/quota-editor"
 import { QuotaItemDialog } from "@/routes/quota-item-dialog"
 import { QuotaSettingsDialog } from "@/routes/quota-settings"
@@ -31,6 +32,12 @@ vi.mock("@/lib/api", () => ({
   updateQuotaSource: vi.fn(),
   deleteQuotaSource: vi.fn(),
   testQuotaSource: vi.fn(),
+}))
+
+vi.mock("@/routes/providers/chatgpt-api", () => ({
+  getChatgptQuota: vi.fn(),
+  setChatgptDiagnostics: vi.fn(),
+  CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
 }))
 
 const mocked = {
@@ -111,12 +118,60 @@ function runResult(sources: QuotaSourceResult[]): QuotaRunResult {
 
 beforeEach(async () => {
   vi.clearAllMocks()
+  vi.mocked(getChatgptQuota).mockResolvedValue({ authorized_at: null, quota: { windows: [] } })
   // 展示偏好存在 localStorage 里，用例之间不清会互相串味
   localStorage.clear()
   mocked.getQuotaConfig.mockResolvedValue(config())
   mocked.runQuotaSources.mockResolvedValue(runResult([source()]))
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
+})
+
+describe("ChatGPT 订阅余量", () => {
+  it("没有其他源也能查看真实窗口，更新后不保留已失效的额度", async () => {
+    const user = userEvent.setup()
+    const now = new Date().toISOString()
+    mocked.runQuotaSources.mockResolvedValue(runResult([]))
+    vi.mocked(getChatgptQuota).mockResolvedValue({
+      authorized_at: now,
+      quota: { windows: [
+        { minutes: 10080, used_percent: 36.2, observed_at: now, source: "sse" },
+        { minutes: 300, used_percent: 0, observed_at: now, source: "header" },
+      ] },
+    })
+    render(<QuotaPage />)
+    expect(await screen.findByText("剩余 63.8%")).toBeVisible()
+    expect(screen.getByText("剩余 100%")).toBeVisible()
+    expect(screen.getByRole("link", { name: "官方用量" })).toHaveAttribute("href", "https://chatgpt.com/settings/usage")
+    const priorRuns = mocked.runQuotaSources.mock.calls.length
+    vi.mocked(getChatgptQuota).mockResolvedValue({ authorized_at: now, quota: { windows: [] } })
+    await user.click(screen.getByRole("button", { name: "更新 ChatGPT 本地快照" }))
+    await waitFor(() => expect(screen.queryByText("剩余 63.8%")).toBeNull())
+    expect(mocked.runQuotaSources).toHaveBeenCalledTimes(priorRuns)
+  })
+
+  it("缺失窗口不画进度条，诊断绑定本次授权，不调用配置源", async () => {
+    const user = userEvent.setup()
+    const now = new Date().toISOString()
+    mocked.runQuotaSources.mockResolvedValue(runResult([]))
+    vi.mocked(getChatgptQuota).mockResolvedValue({ authorized_at: now, quota: { windows: [] } })
+    render(<QuotaPage />)
+    await user.click(await screen.findByText("额度诊断"))
+    expect(screen.queryByRole("meter")).toBeNull()
+    vi.mocked(getChatgptQuota).mockResolvedValueOnce({ authorized_at: now, quota: {
+      windows: [], diagnostics: {
+        expires_at: new Date(Date.now() + 300000).toISOString(),
+        responses: 2, header_hits: 1, events: 14, sse_hits: 0,
+      },
+    } })
+    await user.click(screen.getByRole("button", { name: "开始诊断（5 分钟）" }))
+    expect(await screen.findByText("0 / 14")).toBeVisible()
+    await user.click(screen.getByRole("button", { name: "停止诊断" }))
+    expect(vi.mocked(setChatgptDiagnostics).mock.calls).toEqual([
+      [{ authorized_at: now, enabled: true }], [{ authorized_at: now, enabled: false }],
+    ])
+    expect(mocked.runQuotaSources).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe.each(["条目", "数据源"])("%s展示草稿", (kind) => {

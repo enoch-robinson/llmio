@@ -163,6 +163,36 @@
     },
     "note_model": "模型指发给上游的模型 id（同名可能来自不同提供商），同一个请求名也可以被路由到几家上游——要看一家请求名走了哪几家、谁快谁慢，切到「请求名 × 提供商」。点列头排序，再点一次换方向；没有成功样本的模型（TPS 或首包为 0）始终排在最后，不会被当成最快。"
   },
+  "chatgpt": {
+    "entry": "ChatGPT 网关用量",
+    "title": "ChatGPT 网关用量",
+    "back": "返回分析",
+    "refresh": "更新",
+    "refreshing": "更新中…",
+    "retry": "重试",
+    "loading": "加载网关用量",
+    "load_failed": "加载网关用量失败",
+    "overview": "用量概览",
+    "total_tokens": "总 Token",
+    "input": "输入",
+    "output": "输出",
+    "cache_ratio": "输入缓存占比",
+    "cache_detail": "缓存 {{cached}} / 输入 {{input}}",
+    "reported_requests": "已记录 / 请求",
+    "empty_period": "该时段暂无网关用量",
+    "period": {
+      "label": "时间范围",
+      "hours_5": "近 5 小时",
+      "hours_7d": "近 7 天"
+    },
+    "models": {
+      "title": "前五模型",
+      "empty": "该时段暂无模型数据",
+      "unknown": "未知模型",
+      "requests": "{{n}} 次",
+      "share": "占 Token {{percent}}"
+    }
+  },
   "contributions": {
     "title": "上一期增长贡献",
     "note": "仅匹配两期已加载的前 5 组匿名别名；top5 缺席不按零处理，未匹配组（{{unmatched}}）与省略组（{{omitted}}）及差额保留在「其他」。正负分开列出；失败次数拆分为流量变化与失败率变化影响（负值表示改善）；相关不代表根因。",

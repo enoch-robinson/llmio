@@ -1,6 +1,6 @@
 import { PageContainer, PageContent } from "@/components/page"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useLocation, useNavigate } from "react-router-dom"
+import { Link, useLocation, useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { AlertTriangle, ArrowUpRight, Loader2 } from "lucide-react"
 import { toast } from "sonner"
@@ -62,6 +62,7 @@ import {
 } from "@/lib/api"
 import { buildAgentSnapshot } from "@/lib/agent-snapshot"
 import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
+import { getChatgptQuota } from "@/routes/providers/chatgpt-api"
 
 /**
  * 判断一个错误是不是"请求被主动取消"。
@@ -191,6 +192,24 @@ export default function AnalyticsPage() {
    */
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** 仅已连接 ChatGPT 网关时展示入口；查询失败只隐藏入口，不影响分析页。 */
+  const [chatgptConnected, setChatgptConnected] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    const check = async () => {
+      try {
+        const quota = await getChatgptQuota()
+        if (active && quota?.authorized_at) setChatgptConnected(true)
+      } catch {
+        // 未连接或接口不可用时保持隐藏
+      }
+    }
+    void check()
+    return () => {
+      active = false
+    }
+  }, [])
 
   const hasFilter = activeFilterCount(filter) > 0
   const customError = preset === "custom" ? customRangeError(customFrom, customTo) : null
@@ -636,6 +655,23 @@ export default function AnalyticsPage() {
         onRefresh={() => void load({ force: true })}
         loading={loading}
       />
+
+      {chatgptConnected && (
+        <div className="flex shrink-0 justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            asChild
+          >
+            <Link to="/analytics/chatgpt">
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              <span>{t("analytics:chatgpt.entry")}</span>
+            </Link>
+          </Button>
+        </div>
+      )}
 
       {/* 刷新时旧数据还在：慢过 2 秒才给细进度条 + 已用时间 + 取消，而不是把整页换成骨架。
           快请求什么都不显示，免得闪一下 */}

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/internal/chatgpt"
@@ -35,10 +36,48 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 			Helpers        []string `json:"helpers"`
 		}{m.Status(), reason, m != nil && directLoopback(c.Request), availableHelpers(m != nil)})
 	})
+	api.GET("/chatgpt/quota", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		at, snapshot := m.CurrentQuota()
+		common.Success(c, gin.H{"authorized_at": at, "quota": snapshot})
+	})
 	if m == nil {
 		return
 	}
 	group := api.Group("/chatgpt", func(c *gin.Context) { c.Header("Cache-Control", "no-store") })
+	group.GET("/usage", func(c *gin.Context) {
+		s := m.Status()
+		if !s.Connected || s.AuthorizedAt.IsZero() {
+			common.BadRequest(c, "ChatGPT is not connected")
+			return
+		}
+		now := time.Now().UTC()
+		periods, err := service.ChatGPTUsage(c.Request.Context(), s.AuthorizedAt, now)
+		if err != nil {
+			common.InternalServerError(c, "Could not load ChatGPT usage")
+			return
+		}
+		if current := m.Status(); !current.Connected || !current.AuthorizedAt.Equal(s.AuthorizedAt) {
+			common.BadRequest(c, "ChatGPT authorization changed")
+			return
+		}
+		common.Success(c, gin.H{
+			"authorized_at": s.AuthorizedAt, "as_of": now, "periods": periods,
+		})
+	})
+	group.POST("/diagnostics", func(c *gin.Context) {
+		var req struct {
+			AuthorizedAt time.Time `json:"authorized_at"`
+			Enabled      *bool     `json:"enabled"`
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
+		if c.ShouldBindJSON(&req) != nil || req.AuthorizedAt.IsZero() || req.Enabled == nil ||
+			!m.SetDiagnostics(req.AuthorizedAt, *req.Enabled) {
+			common.BadRequest(c, "Invalid diagnostics request or authorization changed")
+			return
+		}
+		common.Success(c, nil)
+	})
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))

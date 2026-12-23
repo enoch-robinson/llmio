@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AnalyticsPage from "@/routes/analytics"
+import { getChatgptQuota } from "@/routes/providers/chatgpt-api"
 import {
   getAuthKeysList,
   getStats,
@@ -26,6 +27,10 @@ vi.mock("@/lib/api", () => ({
   getStats: vi.fn(),
   getStatsGranularities: vi.fn(),
   getAuthKeysList: vi.fn(),
+}))
+
+vi.mock("@/routes/providers/chatgpt-api", () => ({
+  getChatgptQuota: vi.fn(),
 }))
 
 // 交接组件由自己的测试覆盖；这里只需要断言页面在什么条件下把它挂上来、
@@ -58,6 +63,7 @@ const mocked = {
   getStats: vi.mocked(getStats),
   getStatsGranularities: vi.mocked(getStatsGranularities),
   getAuthKeysList: vi.mocked(getAuthKeysList),
+  getChatgptQuota: vi.mocked(getChatgptQuota),
 }
 
 /**
@@ -235,6 +241,7 @@ beforeEach(async () => {
   mocked.getStats.mockResolvedValue(fixture())
   mocked.getStatsGranularities.mockResolvedValue(["5m", "1h", "1d"])
   mocked.getAuthKeysList.mockResolvedValue([{ id: 3, name: "dev-key" }])
+  mocked.getChatgptQuota.mockResolvedValue({ authorized_at: null, quota: { windows: [] } })
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
@@ -246,6 +253,29 @@ describe("分析页 · 加载", () => {
 
     expect(screen.getByRole("status")).toHaveTextContent("加载中")
     expect(screen.queryByText("所选范围内没有请求")).not.toBeInTheDocument()
+  })
+})
+
+describe("分析页 · ChatGPT 网关入口", () => {
+  it("仅已连接时展示入口并指向 ChatGPT 网关用量页", async () => {
+    mocked.getChatgptQuota.mockResolvedValue({
+      authorized_at: "2026-12-22T04:00:00Z",
+      quota: { windows: [] },
+    })
+    renderPage()
+
+    const link = await screen.findByRole("link", { name: "ChatGPT 网关用量" })
+    expect(link).toHaveAttribute("href", "/analytics/chatgpt")
+  })
+
+  it("未连接或查询失败时不展示入口，也不影响分析页", async () => {
+    mocked.getChatgptQuota.mockRejectedValue(new Error("quota 不可用"))
+    renderPage()
+
+    expect(await screen.findByText("请求趋势")).toBeInTheDocument()
+    await waitFor(() => expect(mocked.getChatgptQuota).toHaveBeenCalled())
+    expect(screen.queryByRole("link", { name: "ChatGPT 网关用量" })).not.toBeInTheDocument()
+    expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
   })
 })
 

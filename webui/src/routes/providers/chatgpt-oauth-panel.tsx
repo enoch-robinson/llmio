@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Copy, Download, ExternalLink, RefreshCw, RefreshCcw, Unlink, Zap } from "lucide-react";
+import { Copy, Download, ExternalLink, Info, RefreshCw, RefreshCcw, Unlink, Zap } from "lucide-react";
 import { toast } from "sonner";
-import { Panel } from "@/components/panel";
 import { StatusMark } from "@/components/status-mark";
 import { ErrorState } from "@/components/state-views";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -29,7 +36,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { copyToClipboard } from "@/lib/utils";
 import {
-  CHATGPT_USAGE_URL,
   cancelChatgptPairing,
   createChatgptLocalLogin,
   createChatgptPairing,
@@ -122,6 +128,9 @@ function officialAuthUrl(raw: string): string | null {
 }
 
 type ChatGptOAuthPanelProps = {
+  /** When provided, the panel renders inside a controlled dialog. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onStatusChange?: (status: ChatgptStatus | null) => void;
   onProvidersChanged?: () => void | Promise<void>;
 };
@@ -147,6 +156,8 @@ function authorizedAtValue(value: string): string {
 }
 
 export function ChatGptOAuthPanel({
+  open,
+  onOpenChange,
   onStatusChange,
   onProvidersChanged,
 }: ChatGptOAuthPanelProps) {
@@ -159,6 +170,7 @@ export function ChatGptOAuthPanel({
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [helperOs, setHelperOs] = useState<HelperOs>(detectHelperOs);
   const [helperArch, setHelperArch] = useState<HelperArch>(detectHelperArch);
 
@@ -168,6 +180,7 @@ export function ChatGptOAuthPanel({
   const appliedSeqRef = useRef(0);
   const pairingRef = useRef<PairingState | null>(null);
   const localLoginRef = useRef<LocalLoginState | null>(null);
+  const previousOpenRef = useRef(open);
 
   const setPairingState = useCallback((next: PairingState | null) => {
     pairingRef.current = next;
@@ -215,6 +228,14 @@ export function ChatGptOAuthPanel({
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    const previous = previousOpenRef.current;
+    previousOpenRef.current = open;
+    if (open === true && previous === false) {
+      void loadStatus(true);
+    }
+  }, [open, loadStatus]);
 
   const pollStatus = useCallback(async () => {
     const seq = ++requestSeqRef.current;
@@ -427,19 +448,31 @@ export function ChatGptOAuthPanel({
     }
   };
 
-  if (loading && !status) {
+  const wrapContent = (content: ReactNode) => {
+    if (typeof open !== "boolean") return content;
     return (
-      <Panel title={t("chatgpt.title")}>
-        <div role="status" aria-busy="true" className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
-          <Spinner aria-label={t("chatgpt.loading")} />
-          <span>{t("chatgpt.loading")}</span>
-        </div>
-      </Panel>
+      <Dialog open={open} onOpenChange={(next) => onOpenChange?.(next)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("chatgpt.title")}</DialogTitle>
+          </DialogHeader>
+          {content}
+        </DialogContent>
+      </Dialog>
+    );
+  };
+
+  if (loading && !status) {
+    return wrapContent(
+      <div role="status" aria-busy="true" className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
+        <Spinner aria-label={t("chatgpt.loading")} />
+        <span>{t("chatgpt.loading")}</span>
+      </div>
     );
   }
 
   if (loadError && !status) {
-    return (
+    return wrapContent(
       <ErrorState
         title={t("chatgpt.load_failed")}
         message={loadError}
@@ -449,7 +482,7 @@ export function ChatGptOAuthPanel({
     );
   }
 
-  if (!status) return null;
+  if (!status) return wrapContent(null);
 
   const statusValue = status.status || (status.connected ? "connected" : "disconnected");
   const disabled = !status.enabled || statusValue === "disabled";
@@ -498,9 +531,6 @@ export function ChatGptOAuthPanel({
   let stateHint: string | null = null;
   if (!disabled) {
     switch (statusValue) {
-      case "disconnected":
-        stateHint = t("chatgpt.disconnected_hint");
-        break;
       case "reauthorize":
         stateHint = t("chatgpt.reauthorize_hint");
         break;
@@ -615,40 +645,30 @@ export function ChatGptOAuthPanel({
     </div>
   );
 
-  return (
-    <>
-    <Panel title={t("chatgpt.title")} note={t("chatgpt.disclaimer")}>
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusMark status={markStatus} label={statusLabel} />
-          {stateHint ? (
-            <p className="text-xs text-muted-foreground">{stateHint}</p>
-          ) : null}
-        </div>
-
-        {encryptionMode ? (
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-            <Badge variant="outline">
-              {t("chatgpt.encryption.label")}: {t(`chatgpt.encryption.${encryptionMode}`)}
-            </Badge>
-            <span>{t(`chatgpt.encryption.${encryptionMode}_hint`)}</span>
-          </div>
+  const body = (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusMark status={markStatus} label={statusLabel} />
+        {hasAccount && status.email ? (
+          <span className="break-all text-sm font-medium">{status.email}</span>
         ) : null}
+      </div>
+      {stateHint ? (
+        <p className="text-xs text-muted-foreground">{stateHint}</p>
+      ) : null}
 
-        {!disabled && status.syncing ? (
-          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Spinner aria-label={t("chatgpt.syncing_hint")} />
-            <span>{t("chatgpt.syncing_hint")}</span>
-          </p>
-        ) : null}
+      {!disabled && status.syncing ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Spinner aria-label={t("chatgpt.syncing_hint")} />
+          <span>{t("chatgpt.syncing_hint")}</span>
+        </p>
+      ) : null}
 
-        {disabled ? (
-          <p className="text-sm text-muted-foreground">
-            {t(`chatgpt.disabled_reasons.${disabledReason}`)}
-          </p>
-        ) : (
-          <p className="text-xs text-muted-foreground">{t("chatgpt.auth_key_hint")}</p>
-        )}
+      {disabled ? (
+        <p className="text-sm text-muted-foreground">
+          {t(`chatgpt.disabled_reasons.${disabledReason}`)}
+        </p>
+      ) : null}
 
         {localLogin ? (
           <div className="space-y-3 rounded-md border bg-muted/40 p-3">
@@ -818,180 +838,224 @@ export function ChatGptOAuthPanel({
           )
         ) : null}
 
-        {hasAccount ? (
-          <>
-            <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
-              <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.email")}</dt>
-                <dd className="break-all">{status.email || "—"}</dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.provider")}</dt>
-                <dd>
-                  {status.provider_id
-                    ? t("chatgpt.fields.provider_id", { id: status.provider_id })
-                    : "—"}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.authorized_at")}</dt>
-                <dd>{formatTimestamp(status.authorized_at)}</dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.expires_at")}</dt>
-                <dd>{formatTimestamp(status.expires_at)}</dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.last_refresh")}</dt>
-                <dd>{formatTimestamp(status.last_refresh)}</dd>
-              </div>
-              {status.retry_at ? (
-                <div className="min-w-0">
-                  <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.retry_at")}</dt>
-                  <dd>{formatTimestamp(status.retry_at)}</dd>
-                </div>
-              ) : null}
-            </dl>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {hasValidCatalog ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={actionDisabled}
-                  onClick={() => setSetupOpen(true)}
-                >
-                  <Zap className="size-3.5" aria-hidden="true" />
-                  {t("chatgpt.quick_setup.open")}
-                </Button>
-              ) : null}
-              {canRefresh ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={actionDisabled}
-                  onClick={() => void handleRefresh()}
-                >
-                  {busyAction === "refresh" ? (
-                    <Spinner aria-label={t("chatgpt.actions.refreshing")} />
-                  ) : (
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
-                  )}
-                  {busyAction === "refresh"
-                    ? t("chatgpt.actions.refreshing")
-                    : t("chatgpt.actions.refresh")}
-                </Button>
-              ) : null}
-              {canSync ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={actionDisabled}
-                  onClick={() => void handleSync()}
-                >
-                  {busyAction === "sync" ? (
-                    <Spinner aria-label={t("chatgpt.actions.syncing")} />
-                  ) : (
-                    <RefreshCcw className="size-3.5" aria-hidden="true" />
-                  )}
-                  {busyAction === "sync"
-                    ? t("chatgpt.actions.syncing")
-                    : t("chatgpt.actions.sync")}
-                </Button>
-              ) : null}
-              <Button type="button" variant="outline" size="sm" asChild>
-                <a href={CHATGPT_USAGE_URL} target="_blank" rel="noopener noreferrer">
-                  <ExternalLink className="size-3.5" aria-hidden="true" />
-                  {t("chatgpt.actions.open_usage")}
-                </a>
+      {hasAccount ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {hasValidCatalog ? (
+            <Button
+              type="button"
+              size="sm"
+              disabled={actionDisabled}
+              onClick={() => setSetupOpen(true)}
+            >
+              <Zap className="size-3.5" aria-hidden="true" />
+              {t("chatgpt.quick_setup.open")}
+            </Button>
+          ) : null}
+          {canRefresh ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={actionDisabled}
+              onClick={() => void handleRefresh()}
+            >
+              {busyAction === "refresh" ? (
+                <Spinner aria-label={t("chatgpt.actions.refreshing")} />
+              ) : (
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+              )}
+              {busyAction === "refresh"
+                ? t("chatgpt.actions.refreshing")
+                : t("chatgpt.actions.refresh")}
+            </Button>
+          ) : null}
+          {canSync ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={actionDisabled}
+              onClick={() => void handleSync()}
+            >
+              {busyAction === "sync" ? (
+                <Spinner aria-label={t("chatgpt.actions.syncing")} />
+              ) : (
+                <RefreshCcw className="size-3.5" aria-hidden="true" />
+              )}
+              {busyAction === "sync"
+                ? t("chatgpt.actions.syncing")
+                : t("chatgpt.actions.sync")}
+            </Button>
+          ) : null}
+          <AlertDialog open={disconnectOpen} onOpenChange={setDisconnectOpen}>
+            <AlertDialogTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={actionDisabled}
+                className="text-destructive hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/15"
+              >
+                <Unlink className="size-3.5" aria-hidden="true" />
+                {t("chatgpt.actions.disconnect")}
               </Button>
-              {hasAccount ? (
-                <AlertDialog open={disconnectOpen} onOpenChange={setDisconnectOpen}>
-                  <AlertDialogTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={actionDisabled}
-                      className="text-destructive hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/15"
-                    >
-                      <Unlink className="size-3.5" aria-hidden="true" />
-                      {t("chatgpt.actions.disconnect")}
-                    </Button>
-                  </AlertDialogTrigger>
-                  <AlertDialogContent>
-                    <AlertDialogHeader>
-                      <AlertDialogTitle>{t("chatgpt.disconnect_dialog.title")}</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        {t("chatgpt.disconnect_dialog.description")}
-                      </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                      <AlertDialogCancel disabled={busyAction === "disconnect"}>
-                        {t("common:actions.cancel")}
-                      </AlertDialogCancel>
-                      <AlertDialogAction
-                        disabled={busyAction === "disconnect"}
-                        className="bg-destructive hover:bg-destructive/90"
-                        onClick={() => void handleDisconnect()}
-                      >
-                        {busyAction === "disconnect"
-                          ? t("chatgpt.disconnect_dialog.confirming")
-                          : t("chatgpt.disconnect_dialog.confirm")}
-                      </AlertDialogAction>
-                    </AlertDialogFooter>
-                  </AlertDialogContent>
-                </AlertDialog>
-              ) : null}
-            </div>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("chatgpt.disconnect_dialog.title")}</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {t("chatgpt.disconnect_dialog.description")}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={busyAction === "disconnect"}>
+                  {t("common:actions.cancel")}
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  disabled={busyAction === "disconnect"}
+                  className="bg-destructive hover:bg-destructive/90"
+                  onClick={() => void handleDisconnect()}
+                >
+                  {busyAction === "disconnect"
+                    ? t("chatgpt.disconnect_dialog.confirming")
+                    : t("chatgpt.disconnect_dialog.confirm")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </div>
+      ) : null}
 
-            <div className="grid gap-4 border-t pt-3 md:grid-cols-2">
-              <section className="min-w-0 space-y-1.5">
-                <h3 className="text-xs font-medium text-muted-foreground">{t("chatgpt.models.title")}</h3>
-                {models.length > 0 ? (
-                  <ul className="flex flex-wrap gap-1.5">
-                    {models.map((model) => (
-                      <li key={model.id}>
-                        <Badge variant="secondary" title={model.id} className="max-w-full">
-                          <span className="truncate">{model.name || model.id}</span>
-                        </Badge>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-xs text-muted-foreground">{t("chatgpt.models.empty")}</p>
-                )}
-                <p className="text-[11px] text-muted-foreground">{t("chatgpt.models.hint")}</p>
-              </section>
-              <section className="min-w-0 space-y-1.5">
-                <h3 className="text-xs font-medium text-muted-foreground">{t("chatgpt.events.title")}</h3>
-                {events.length > 0 ? (
-                  <ul className="max-h-32 space-y-1 overflow-y-auto text-xs">
-                    {events.map((event, index) => (
-                      <li key={`${event.time}-${event.action}-${index}`} className="flex flex-wrap gap-x-2">
-                        <span className="text-muted-foreground">{formatTimestamp(event.time)}</span>
-                        <span className="break-words">{event.action}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-xs text-muted-foreground">{t("chatgpt.events.empty")}</p>
-                )}
-              </section>
-            </div>
-          </>
-        ) : null}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+        <a href="/quota" className="text-primary underline-offset-4 hover:underline">
+          {t("chatgpt.links.quota")}
+        </a>
+        <a href="/analytics/chatgpt" className="text-primary underline-offset-4 hover:underline">
+          {t("chatgpt.links.analytics")}
+        </a>
       </div>
-    </Panel>
-    {hasValidCatalog ? (
-      <ChatgptQuickSetupDialog
-        open={setupOpen}
-        status={status}
-        onOpenChange={setSetupOpen}
-      />
-    ) : null}
+
+      {hasAccount || encryptionMode ? (
+        <Collapsible
+          open={detailsOpen}
+          onOpenChange={setDetailsOpen}
+          className="rounded-md border bg-muted/20 px-3 py-2"
+        >
+          <CollapsibleTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-xs font-medium text-muted-foreground"
+            >
+              {t("chatgpt.details.title")}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="mt-2 space-y-3">
+            {encryptionMode ? (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <Badge variant="outline">
+                  {t("chatgpt.encryption.label")}: {t(`chatgpt.encryption.${encryptionMode}`)}
+                </Badge>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="sm" className="h-6 gap-1 px-1.5 text-xs">
+                      <Info className="size-3.5" aria-hidden="true" />
+                      {t("chatgpt.encryption.backup_help")}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="start"
+                    className="w-80 max-w-[calc(100vw-2rem)] text-xs text-muted-foreground"
+                  >
+                    {t(`chatgpt.encryption.${encryptionMode}_hint`)}
+                  </PopoverContent>
+                </Popover>
+              </div>
+            ) : null}
+
+            {hasAccount ? (
+              <>
+                <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="min-w-0">
+                    <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.provider")}</dt>
+                    <dd>
+                      {status.provider_id
+                        ? t("chatgpt.fields.provider_id", { id: status.provider_id })
+                        : "—"}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.authorized_at")}</dt>
+                    <dd>{formatTimestamp(status.authorized_at)}</dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.expires_at")}</dt>
+                    <dd>{formatTimestamp(status.expires_at)}</dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.last_refresh")}</dt>
+                    <dd>{formatTimestamp(status.last_refresh)}</dd>
+                  </div>
+                  {status.retry_at ? (
+                    <div className="min-w-0">
+                      <dt className="text-xs text-muted-foreground">{t("chatgpt.fields.retry_at")}</dt>
+                      <dd>{formatTimestamp(status.retry_at)}</dd>
+                    </div>
+                  ) : null}
+                </dl>
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <section className="min-w-0 space-y-1.5">
+                    <h3 className="text-xs font-medium text-muted-foreground">{t("chatgpt.models.title")}</h3>
+                    {models.length > 0 ? (
+                      <ul className="flex flex-wrap gap-1.5">
+                        {models.map((model) => (
+                          <li key={model.id}>
+                            <Badge variant="secondary" title={model.id} className="max-w-full">
+                              <span className="truncate">{model.name || model.id}</span>
+                            </Badge>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">{t("chatgpt.models.empty")}</p>
+                    )}
+                  </section>
+                  <section className="min-w-0 space-y-1.5">
+                    <h3 className="text-xs font-medium text-muted-foreground">{t("chatgpt.events.title")}</h3>
+                    {events.length > 0 ? (
+                      <ul className="max-h-32 space-y-1 overflow-y-auto text-xs">
+                        {events.map((event, index) => (
+                          <li key={`${event.time}-${event.action}-${index}`} className="flex flex-wrap gap-x-2">
+                            <span className="text-muted-foreground">{formatTimestamp(event.time)}</span>
+                            <span className="break-words">{event.action}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">{t("chatgpt.events.empty")}</p>
+                    )}
+                  </section>
+                </div>
+              </>
+            ) : null}
+          </CollapsibleContent>
+        </Collapsible>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <>
+      {wrapContent(body)}
+      {hasValidCatalog ? (
+        <ChatgptQuickSetupDialog
+          open={setupOpen}
+          status={status}
+          onOpenChange={setSetupOpen}
+        />
+      ) : null}
     </>
   );
 }

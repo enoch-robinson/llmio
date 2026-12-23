@@ -65,6 +65,7 @@ export default function ProvidersPage() {
   const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [chatgptStatus, setChatgptStatus] = useState<ChatgptStatus | null>(null);
+  const [chatgptOpen, setChatgptOpen] = useState(false);
 
   // 筛选条件。名称有 300ms 防抖：不防抖就是每敲一个字符发一次请求
   const [nameFilter, setNameFilter] = useState<string>("");
@@ -128,8 +129,11 @@ export default function ProvidersPage() {
   const fetchProviderTemplates = async () => {
     try {
       const data = await getProviderTemplates();
-      setProviderTemplates(data);
-      const types = data.map((template) => template.type);
+      const templates = data.some((template) => template.type === CHATGPT_OAUTH_PROVIDER_TYPE)
+        ? data
+        : [...data, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }];
+      setProviderTemplates(templates);
+      const types = templates.map((template) => template.type);
       setAvailableTypes(types);
     } catch (err) {
       console.error("fetch provider templates failed", err);
@@ -219,6 +223,14 @@ export default function ProvidersPage() {
     const deleteLocked = isChatgptDeleteLocked(provider);
     return (
       <RowActions>
+        {managed ? (
+          <ActionButton
+            action="detail"
+            label={t('chatgpt.provider.manage')}
+            hint={t('chatgpt.provider.manage')}
+            onClick={() => setChatgptOpen(true)}
+          />
+        ) : null}
         <ActionButton
           action="edit"
           label={t('common:actions.edit')}
@@ -261,10 +273,6 @@ export default function ProvidersPage() {
       <PageHeader title={t('title')}>
         <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
       </PageHeader>
-      <ChatGptOAuthPanel
-        onStatusChange={setChatgptStatus}
-        onProvidersChanged={() => fetchProviders()}
-      />
       <div className="flex flex-col gap-2 flex-shrink-0">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
           <div className="flex flex-col gap-1 text-xs">
@@ -423,6 +431,14 @@ export default function ProvidersPage() {
         configFields={configFields}
         onConfigFieldChange={handleConfigFieldChange}
         onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
+        onManageChatgpt={() => setChatgptOpen(true)}
+      />
+
+      <ChatGptOAuthPanel
+        open={chatgptOpen}
+        onOpenChange={setChatgptOpen}
+        onStatusChange={setChatgptStatus}
+        onProvidersChanged={() => fetchProviders()}
       />
 
       <ProviderModelsDialog

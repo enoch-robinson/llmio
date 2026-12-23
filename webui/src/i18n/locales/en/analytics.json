@@ -163,6 +163,36 @@
     },
     "note_model": "Model is the upstream model id actually sent to the provider — the same name can come from different providers, and one request name can be routed to several of them. Switch to “Request name × provider” to see which providers a request name went to and how they compare. Click a column header to sort; click again to flip the direction. Models with no successful sample (TPS or first chunk of 0) always sort last — they are never treated as the fastest."
   },
+  "chatgpt": {
+    "entry": "ChatGPT gateway usage",
+    "title": "ChatGPT gateway usage",
+    "back": "Back to analytics",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing…",
+    "retry": "Retry",
+    "loading": "Loading gateway usage",
+    "load_failed": "Failed to load gateway usage",
+    "overview": "Usage summary",
+    "total_tokens": "Total tokens",
+    "input": "Input",
+    "output": "Output",
+    "cache_ratio": "Input cached",
+    "cache_detail": "{{cached}} cached of {{input}} input",
+    "reported_requests": "Recorded / requests",
+    "empty_period": "No gateway usage in this window",
+    "period": {
+      "label": "Time window",
+      "hours_5": "Last 5 hours",
+      "hours_7d": "Last 7 days"
+    },
+    "models": {
+      "title": "Top 5 models",
+      "empty": "No model breakdown in this window",
+      "unknown": "Unknown model",
+      "requests": "{{n}} req",
+      "share": "{{percent}} of tokens"
+    }
+  },
   "contributions": {
     "title": "Previous-period growth contributions",
     "note": "Matches only the first 5 loaded anonymous groups from each period; absence from top 5 is not treated as zero, so unmatched groups ({{unmatched}}), omitted groups ({{omitted}}) and any residual stay under Other. Increases and decreases are listed separately; failures are split into traffic change and single-provider failure-rate change; correlation is not root cause.",

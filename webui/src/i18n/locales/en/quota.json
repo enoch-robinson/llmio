@@ -1,5 +1,21 @@
 {
   "title": "Quota",
+  "chatgpt": {
+    "days": "{{n}} days",
+    "hours": "{{n}} hours",
+    "minutes": "{{n}} min",
+    "remaining": "{{n}}% left",
+    "reset": "Resets {{time}}",
+    "official": "ChatGPT usage",
+    "refresh": "Refresh local ChatGPT snapshot",
+    "diagnostics": "Quota diagnostics",
+    "until": "Until {{time}}",
+    "headers": "Header matches / responses",
+    "events": "Event matches / SSE events",
+    "start": "Start 5-minute check",
+    "stop": "Stop check",
+    "failed": "Could not change diagnostics. Try again."
+  },
   "subtitle_none": "No data sources configured",
   "loading": "Reading quota…",
   "refresh": "Refresh",

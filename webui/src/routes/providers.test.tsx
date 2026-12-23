@@ -1,16 +1,21 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import ProvidersPage from "@/routes/providers"
 import {
+  createProvider,
   getProviders,
   getProviderTemplates,
+  updateProvider,
   type Provider,
   type ProviderTemplate,
 } from "@/lib/api"
-import { getChatgptStatus, type ChatgptStatus } from "@/routes/providers/chatgpt-api"
+import {
+  getChatgptStatus,
+  type ChatgptStatus,
+} from "@/routes/providers/chatgpt-api"
 
 // 这一页的数据全部经过 api.ts，切断它就断开了本页的全部 IO。
 // 子组件（表单对话框、模型列表对话框、useProviderForm）也从这里取函数，
@@ -27,18 +32,22 @@ vi.mock("@/lib/api", () => ({
 
 vi.mock("@/routes/providers/chatgpt-api", () => ({
   CHATGPT_OAUTH_PROVIDER_TYPE: "chatgpt-oauth",
-  CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
   getChatgptStatus: vi.fn(),
   createChatgptPairing: vi.fn(),
+  createChatgptLocalLogin: vi.fn(),
   cancelChatgptPairing: vi.fn(),
   refreshChatgpt: vi.fn(),
   syncChatgpt: vi.fn(),
   disconnectChatgpt: vi.fn(),
+  fetchChatgptHelper: vi.fn(),
+  setupChatgpt: vi.fn(),
 }))
 
 const mocked = {
+  createProvider: vi.mocked(createProvider),
   getProviders: vi.mocked(getProviders),
   getProviderTemplates: vi.mocked(getProviderTemplates),
+  updateProvider: vi.mocked(updateProvider),
   getChatgptStatus: vi.mocked(getChatgptStatus),
 }
 
@@ -206,7 +215,7 @@ describe("供应商页 · 有数据", () => {
 })
 
 describe("供应商页 · ChatGPT OAuth 供应商", () => {
-  it("禁用通用编辑和删除，保留模型列表入口", async () => {
+  it("禁用通用编辑和删除，保留模型列表入口与账号管理入口", async () => {
     mocked.getProviders.mockResolvedValue([
       provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
     ])
@@ -221,6 +230,111 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     expect(within(list).getByRole("button", { name: "编辑" })).toBeDisabled()
     expect(within(list).getByRole("button", { name: "删除" })).toBeDisabled()
     expect(within(list).getByRole("button", { name: "ChatGPT OAuth 模型列表" })).toBeEnabled()
+    expect(within(list).getByRole("button", { name: "管理账号" })).toBeEnabled()
+  })
+
+  it("添加提供商类型选择包含 ChatGPT，选中后不开放普通创建、阻止 Enter 提交并可打开账号管理", async () => {
+    const user = userEvent.setup()
+    mocked.getChatgptStatus.mockResolvedValue(chatgptStatus({ status: "disconnected" }))
+
+    renderPage()
+    await table()
+    await user.click(screen.getByRole("button", { name: "添加提供商" }))
+    const formDialog = await screen.findByRole("dialog")
+    expect(within(formDialog).queryByText("ChatGPT OAuth")).not.toBeInTheDocument()
+    await user.click(within(formDialog).getByText("ChatGPT"))
+
+    expect(within(formDialog).queryByLabelText("名称")).not.toBeInTheDocument()
+    expect(within(formDialog).queryByLabelText("配置")).not.toBeInTheDocument()
+    expect(within(formDialog).queryByRole("button", { name: "创建" })).not.toBeInTheDocument()
+
+    const form = formDialog.querySelector("form")
+    expect(form).not.toBeNull()
+    fireEvent.submit(form!)
+    await waitFor(() => expect(mocked.createProvider).not.toHaveBeenCalled())
+    expect(mocked.updateProvider).not.toHaveBeenCalled()
+
+    await user.click(within(formDialog).getByRole("button", { name: "管理账号" }))
+    expect(await screen.findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+  })
+
+  it("普通提供商编辑不出现 ChatGPT 类型选项", async () => {
+    const user = userEvent.setup()
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("prov-a")
+    await user.click(within(list).getByRole("button", { name: "编辑" }))
+    const formDialog = await screen.findByRole("dialog")
+    expect(within(formDialog).queryByText("ChatGPT")).not.toBeInTheDocument()
+    expect(within(formDialog).getByText("openai")).toBeInTheDocument()
+  })
+
+  it("列表行管理打开账号弹窗，展示主要入口与简洁跳转", async () => {
+    const user = userEvent.setup()
+    mocked.getProviders.mockResolvedValue([
+      provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
+    ])
+    mocked.getChatgptStatus.mockResolvedValue(
+      chatgptStatus({
+        connected: true,
+        provider_id: 11,
+        status: "connected",
+        email: "a***@example.com",
+        models: [{ id: "gpt-5", name: "GPT-5" }],
+      })
+    )
+
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("ChatGPT OAuth")
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "连接 ChatGPT" })).not.toBeInTheDocument()
+
+    await user.click(within(list).getByRole("button", { name: "管理账号" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("a***@example.com")).toBeInTheDocument()
+    expect(within(dialog).getByRole("button", { name: "快速配置" })).toBeInTheDocument()
+    expect(within(dialog).getByRole("link", { name: "查看额度" })).toHaveAttribute("href", "/quota")
+    expect(within(dialog).getByRole("link", { name: "用量分析" })).toHaveAttribute(
+      "href",
+      "/analytics/chatgpt"
+    )
+  })
+
+  it("关闭弹窗后状态获取仍有效，重新打开会刷新状态", async () => {
+    const user = userEvent.setup()
+    mocked.getProviders.mockResolvedValue([
+      provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
+    ])
+    mocked.getChatgptStatus.mockResolvedValue(chatgptStatus({ status: "disconnected" }))
+
+    renderPage()
+
+    const list = await table()
+    await within(list).findByText("ChatGPT OAuth")
+    await waitFor(() => expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(1))
+    await user.click(within(list).getByRole("button", { name: "管理账号" }))
+    expect(await screen.findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
+    expect(screen.queryByText(/连接后将使用/)).not.toBeInTheDocument()
+    await waitFor(() => expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(2))
+
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+
+    mocked.getChatgptStatus.mockResolvedValue(
+      chatgptStatus({
+        connected: true,
+        provider_id: 11,
+        status: "connected",
+        email: "a***@example.com",
+      })
+    )
+    await user.click(within(list).getByRole("button", { name: "管理账号" }))
+    expect(await screen.findByText("a***@example.com")).toBeInTheDocument()
+    expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(3)
   })
 
   it("解除授权后允许删除该供应商", async () => {
@@ -239,7 +353,7 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     expect(within(list).getByRole("button", { name: "编辑" })).toBeDisabled()
   })
 
-  it("集成禁用时仍锁定删除，并提示恢复加密配置后解除授权", async () => {
+  it("集成禁用时仍锁定删除，并提示恢复加密配置后解除授权与未配置原因", async () => {
     const user = userEvent.setup()
     mocked.getProviders.mockResolvedValue([
       provider({ Name: "ChatGPT OAuth", Type: "chatgpt-oauth" }),
@@ -264,5 +378,8 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
 
     await user.click(deleteButton)
     expect(screen.queryByText("确定要删除这个提供商吗？")).not.toBeInTheDocument()
+
+    await user.click(within(list).getByRole("button", { name: "管理账号" }))
+    expect(await screen.findByText(/ChatGPT OAuth 当前未启用/)).toBeInTheDocument()
   })
 })

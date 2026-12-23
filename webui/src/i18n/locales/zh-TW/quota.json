@@ -1,5 +1,21 @@
 {
   "title": "套餐餘量",
+  "chatgpt": {
+    "days": "{{n}} 天",
+    "hours": "{{n}} 小時",
+    "minutes": "{{n}} 分鐘",
+    "remaining": "剩餘 {{n}}%",
+    "reset": "{{time}} 重設",
+    "official": "官方用量",
+    "refresh": "更新 ChatGPT 本機快照",
+    "diagnostics": "額度診斷",
+    "until": "截至 {{time}}",
+    "headers": "回應標頭命中 / 回應數",
+    "events": "事件命中 / SSE 事件數",
+    "start": "開始診斷（5 分鐘）",
+    "stop": "停止診斷",
+    "failed": "無法切換診斷，請重試"
+  },
   "subtitle_none": "還沒有設定資料來源",
   "loading": "正在讀取餘量…",
   "refresh": "重新整理",

@@ -90,7 +90,12 @@ func TestChatGPTGateway(t *testing.T) {
 		return w
 	}
 	for _, key := range []string{"", "device"} {
-		for _, path := range []string{"pair", "local", "setup"} {
+		for _, path := range []string{"usage", "quota"} {
+			if w := request("GET", "/api/chatgpt/"+path, key, nil); w.Code != 401 {
+				t.Fatalf("unauthorized %s: %d", path, w.Code)
+			}
+		}
+		for _, path := range []string{"pair", "local", "setup", "diagnostics"} {
 			if w := request("POST", "/api/chatgpt/"+path, key, nil); w.Code != 401 {
 				t.Fatalf("unauthorized %s: %d", path, w.Code)
 			}
@@ -173,15 +178,23 @@ func TestChatGPTGateway(t *testing.T) {
 			if restricted {
 				return &http.Response{Request: req, StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"subscription_sharing_user_not_eligible","message":"private"}}`))}, nil
 			}
-			body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+			body = `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":1},"output_tokens":2}}}` + "\n\n"
 			if failure != "" {
 				body = failure
+			} else {
+				body = "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"window_minutes\":300,\"used_percent\":0}}}\r\n\r\n" + body
 			}
 		case "https://auth.openai.com/api/accounts/oauth/revoke":
 		default:
 			t.Fatalf("unexpected network destination: %s", req.URL.Host)
 		}
-		return &http.Response{Request: req, StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		header := make(http.Header)
+		if req.URL.String() == chatgpt.Base+"/responses" {
+			header.Set("X-Codex-Secondary-Window-Minutes", "10080")
+			header.Set("X-Codex-Secondary-Used-Percent", "36.2")
+			header.Set("X-Codex-Secondary-Reset-At", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		}
+		return &http.Response{Request: req, StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	query := url.Values{"client_id": {issued}, "code": {"test-code"}, "state": {u.Query().Get("state")}}
 	if local {
@@ -264,6 +277,30 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	service.InvalidateAuthKeyCache()
 	input := gin.H{"model": "personal", "input": "hi", "stream": true}
+	readReport := func(path string) string {
+		t.Helper()
+		w := request("GET", "/api/chatgpt/"+path, "administrator", nil)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("usage: %d %s", w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	if body := readReport("quota"); !strings.Contains(body, `"windows":[]`) || strings.Contains(body, `"diagnostics"`) {
+		t.Fatalf("unexpected initial snapshot: %s", body)
+	}
+	for _, bad := range []gin.H{{"authorized_at": s.AuthorizedAt}, {"authorized_at": time.Now().Add(-time.Hour), "enabled": true}} {
+		if w := request("POST", "/api/chatgpt/diagnostics", "administrator", bad); !strings.Contains(w.Body.String(), `"code":400`) {
+			t.Fatal("accepted invalid diagnostics request")
+		}
+	}
+	diagnostics := func(enabled bool) {
+		t.Helper()
+		w := request("POST", "/api/chatgpt/diagnostics", "administrator", gin.H{"authorized_at": s.AuthorizedAt, "enabled": enabled})
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"code":200`) {
+			t.Fatalf("diagnostics: %s", w.Body)
+		}
+	}
+	diagnostics(true)
 	for _, key := range []string{"administrator", "broad"} {
 		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
 			t.Fatal("subscription visible to broad key")
@@ -280,11 +317,50 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Fatalf("model discovery: %d %.140s", w.Code, w.Body.String())
 		}
 		w := request("POST", "/v1/responses", key, input)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") ||
+			strings.Contains(w.Body.String(), "rate_limits") || w.Header().Get("X-Codex-Secondary-Used-Percent") != "" {
 			t.Fatalf("device %s: %d: %.150s", key, w.Code, w.Body.String())
 		}
 	}
 	waitFor(t, "two device logs", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 2 })
+	checkUsage := func(reported, input, output, cached int64) {
+		t.Helper()
+		var result struct {
+			Data struct {
+				Periods []service.ChatGPTPeriod `json:"periods"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(readReport("usage")), &result); err != nil || len(result.Data.Periods) != 2 {
+			t.Fatalf("cannot load both periods: %v", err)
+		}
+		for _, p := range result.Data.Periods {
+			if p.Reported != reported || p.Input != input || p.Output != output || p.Cached != cached ||
+				len(p.Models) != 1 || p.Models[0].Tokens != input+output {
+				t.Fatalf("unexpected gateway totals: %+v", p)
+			}
+		}
+	}
+	checkUsage(2, 2, 4, 2)
+	var snapshot struct {
+		Data struct {
+			Quota chatgpt.QuotaSnapshot `json:"quota"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(readReport("quota")), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	quota := snapshot.Data.Quota
+	if len(quota.Windows) != 2 || quota.Windows[0].Minutes != 300 || quota.Windows[0].UsedPercent != 0 ||
+		quota.Windows[1].Minutes != 10080 || quota.Windows[1].UsedPercent != 36.2 {
+		t.Fatalf("unexpected quota: %+v", quota.Windows)
+	}
+	if d := quota.Diagnostics; d == nil || d.Responses != 2 || d.HeaderHits != 2 || d.Events != 4 || d.SSEHits != 2 {
+		t.Fatalf("unexpected diagnostic counters: %+v", d)
+	}
+	diagnostics(false)
+	if body := readReport("quota"); strings.Contains(body, `"diagnostics"`) || calls != 2 {
+		t.Fatalf("diagnostics persisted or unexpected inference: %s", body)
+	}
 	var usageRows []models.ChatLog
 	if err := models.DB.Where("status=?", consts.StatusSuccess).Find(&usageRows).Error; err != nil {
 		t.Fatal(err)
@@ -363,6 +439,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if metered != 3 {
 		t.Errorf("failed responses with usage: %d, want 3", metered)
 	}
+	checkUsage(6, 42, 12, 3)
 	// A failed aggregate must release the subscription slot. Verify that
 	// conversion can still deliver a subsequent successful tool call.
 	failure = `data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","output":[{"id":"fc_1","type":"function_call","name":"list_files","call_id":"call_real","arguments":"{}"}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}` + "\n\n"
@@ -421,6 +498,9 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	if w := request("DELETE", "/api/chatgpt", "administrator", nil); w.Code != 200 {
 		t.Fatal("logout failed")
+	}
+	if body := readReport("usage"); !strings.Contains(body, `"code":400`) || !strings.Contains(readReport("quota"), `"authorized_at":null`) {
+		t.Fatal("usage visible after disconnect")
 	}
 	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != beforeLimit+1 {
 		t.Fatal("request after disconnect")

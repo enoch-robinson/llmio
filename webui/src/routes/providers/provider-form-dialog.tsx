@@ -1,3 +1,4 @@
+import type { FormEvent } from "react";
 import { withPrivacyChoice } from "@/lib/privacy"
 import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { useTranslation } from "react-i18next";
@@ -25,6 +26,7 @@ import {
 } from "@/components/ui/form";
 import { Label } from "@/components/ui/label";
 import type { Provider, ProviderTemplate } from "@/lib/api";
+import { CHATGPT_OAUTH_PROVIDER_TYPE } from "./chatgpt-api";
 import type { ConfigFieldMap } from "./provider-form-utils";
 import type { ProviderFormValues } from "./use-provider-form";
 
@@ -38,6 +40,7 @@ type ProviderFormDialogProps = {
   configFields: ConfigFieldMap;
   onConfigFieldChange: (key: string, value: string) => void;
   onSubmit: (values: ProviderFormValues, configure: boolean) => Promise<void>;
+  onManageChatgpt?: () => void;
 };
 
 export function ProviderFormDialog({
@@ -50,8 +53,21 @@ export function ProviderFormDialog({
   configFields,
   onConfigFieldChange,
   onSubmit,
+  onManageChatgpt,
 }: ProviderFormDialogProps) {
   const { t } = useTranslation(['providers', 'common']);
+  const chatgptSelected = form.watch("type") === CHATGPT_OAUTH_PROVIDER_TYPE;
+  const availableTemplates =
+    editingProvider && editingProvider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE
+      ? providerTemplates.filter((template) => template.type !== CHATGPT_OAUTH_PROVIDER_TYPE)
+      : providerTemplates;
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    if (chatgptSelected) {
+      event.preventDefault();
+      return;
+    }
+    void form.handleSubmit(withPrivacyChoice(onSubmit))(event);
+  };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -65,45 +81,47 @@ export function ProviderFormDialog({
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="space-y-4 min-w-0">
-            <FormField
-              control={form.control}
-              name="name"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('form.name_label')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+          <form onSubmit={handleSubmit} className="space-y-4 min-w-0">
+            {!chatgptSelected ? (
+              <FormField
+                control={form.control}
+                name="name"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('form.name_label')}</FormLabel>
+                    <FormControl>
+                      <Input {...field} />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            ) : null}
 
             <FormField
               control={form.control}
               name="type"
               render={({ field }) => {
                 const currentValue = field.value ?? "";
-                const hasCurrentValue = providerTemplates.some(
+                const hasCurrentValue = availableTemplates.some(
                   (template) => template.type === currentValue
                 );
                 const templateOptions =
                   !hasCurrentValue && currentValue
                     ? [
-                      ...providerTemplates,
+                      ...availableTemplates,
                       {
                         type: currentValue,
                         template: "",
                       } as ProviderTemplate,
                     ]
-                    : providerTemplates;
+                    : availableTemplates;
 
                 return (
                   <FormItem>
                     <FormLabel>{t('form.type_label')}</FormLabel>
                     <FormControl>
-                      {providerTemplates.length === 0 ? (
+                      {availableTemplates.length === 0 ? (
                         <p className="text-sm text-muted-foreground">
                           {t('form.no_types')}
                         </p>
@@ -133,7 +151,11 @@ export function ProviderFormDialog({
                                   tabIndex={-1}
                                   className="pointer-events-none"
                                 />
-                                <span className="select-none">{template.type}</span>
+                                <span className="select-none">
+                                  {template.type === CHATGPT_OAUTH_PROVIDER_TYPE
+                                    ? t('chatgpt.type_label')
+                                    : template.type}
+                                </span>
                               </label>
                             );
                           })}
@@ -151,6 +173,8 @@ export function ProviderFormDialog({
               }}
             />
 
+            {!chatgptSelected && (
+              <>
             <FormField
               control={form.control}
               name="config"
@@ -243,13 +267,24 @@ export function ProviderFormDialog({
             />
 
             {!editingProvider && <PrivacyAfterCreate />}
+              </>
+            )}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 {t('common:actions.cancel')}
               </Button>
-              <Button type="submit">
-                {editingProvider ? t('common:actions.update') : t('common:actions.create')}
-              </Button>
+              {chatgptSelected ? (
+                <Button type="button" onClick={() => {
+                  onOpenChange(false);
+                  onManageChatgpt?.();
+                }}>
+                  {t('chatgpt.provider.manage')}
+                </Button>
+              ) : (
+                <Button type="submit">
+                  {editingProvider ? t('common:actions.update') : t('common:actions.create')}
+                </Button>
+              )}
             </DialogFooter>
           </form>
         </Form>

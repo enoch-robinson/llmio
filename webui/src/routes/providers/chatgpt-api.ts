@@ -85,10 +85,86 @@ export interface ChatgptSetupResponse {
   device: string;
 }
 
+export interface ChatgptUsageModel {
+  name: string;
+  requests: number;
+  tokens: number;
+}
+
+export interface ChatgptUsagePeriod {
+  /** 5 or 168 hours. */
+  hours: number;
+  since: string;
+  requests: number;
+  /** Number of requests that carried a usage record. */
+  reported: number;
+  input: number;
+  output: number;
+  /** Subset of input tokens. */
+  cached: number;
+  models: ChatgptUsageModel[];
+}
+
+export interface ChatgptQuotaWindow {
+  minutes: number;
+  used_percent: number;
+  reset_at?: string;
+  observed_at: string;
+  source: "header" | "sse";
+}
+
+export interface ChatgptUsageDiagnostics {
+  expires_at: string;
+  responses: number;
+  events: number;
+  header_hits: number;
+  sse_hits: number;
+}
+
+export interface ChatgptUsage {
+  authorized_at: string;
+  as_of: string;
+  periods: ChatgptUsagePeriod[];
+}
+
+export interface ChatgptQuota {
+  authorized_at: string | null;
+  quota: {
+    windows: ChatgptQuotaWindow[];
+    diagnostics?: ChatgptUsageDiagnostics;
+  };
+}
+
+export function getChatgptQuota(): Promise<ChatgptQuota> {
+  return apiRequest<ChatgptQuota>("/chatgpt/quota", {
+    signal: AbortSignal.timeout(10000),
+  });
+}
+
+export interface ChatgptDiagnosticsPayload {
+  authorized_at: string;
+  enabled: boolean;
+}
+
 export function getChatgptStatus(): Promise<ChatgptStatus> {
   // Polling may overlap a slow request. Bound the number of pending fetches
   // even if the gateway goes offline during pairing.
   return apiRequest<ChatgptStatus>("/chatgpt", { signal: AbortSignal.timeout(10000) });
+}
+
+export function getChatgptUsage(): Promise<ChatgptUsage> {
+  return apiRequest<ChatgptUsage>("/chatgpt/usage", {
+    signal: AbortSignal.timeout(10000),
+  });
+}
+
+export async function setChatgptDiagnostics(
+  payload: ChatgptDiagnosticsPayload
+): Promise<void> {
+  await apiRequest<null>("/chatgpt/diagnostics", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function createChatgptPairing(): Promise<ChatgptPairResponse> {

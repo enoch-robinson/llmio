@@ -54,7 +54,7 @@ func connect(t *testing.T, m *Manager) {
 	}
 	a := m.data
 	a.Credentials = siwc.Credentials{AccessToken: "secret-access", RefreshToken: "secret-refresh", ClientID: "oaiapp_123456789", IDToken: "secret-identity", Subject: "example", ExpiresAt: time.Now().Add(time.Hour)}
-	a.View = Status{ProviderID: id, Status: "connected", Connected: true, Enabled: true, Models: []Model{{ID: "visible"}}}
+	a.View = Status{ProviderID: id, Status: "connected", Connected: true, Enabled: true, AuthorizedAt: time.Now().UTC(), Models: []Model{{ID: "visible"}}}
 	if err := m.save(a); err != nil {
 		t.Fatal(err)
 	}
