@@ -32,6 +32,7 @@ vi.mock("@/lib/api", () => ({
 
 vi.mock("@/routes/providers/chatgpt-api", () => ({
   CHATGPT_OAUTH_PROVIDER_TYPE: "chatgpt-oauth",
+  CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
   getChatgptStatus: vi.fn(),
   createChatgptPairing: vi.fn(),
   createChatgptLocalLogin: vi.fn(),
@@ -311,7 +312,10 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText("a***@example.com")).toBeInTheDocument()
     expect(within(dialog).getByRole("button", { name: "快速创建模型与密钥" })).toBeInTheDocument()
-    expect(within(dialog).getByRole("link", { name: "查看额度" })).toHaveAttribute("href", "/quota")
+    expect(within(dialog).getByRole("link", { name: "官方用量" })).toHaveAttribute(
+      "href",
+      "https://chatgpt.com/settings/usage"
+    )
     expect(within(dialog).getByRole("link", { name: "用量分析" })).toHaveAttribute(
       "href",
       "/analytics/chatgpt"

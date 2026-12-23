@@ -3,10 +3,7 @@ import { redirectToLogin } from "@/lib/login-return";
 
 export const CHATGPT_OAUTH_PROVIDER_TYPE = "chatgpt-oauth";
 
-/**
- * Official ChatGPT usage page (per OpenAI profiles-and-sessions). Never
- * display an estimated remaining quota in the UI.
- */
+/** Official ChatGPT usage page (per OpenAI profiles-and-sessions). */
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
 export type ChatgptStatusValue =
@@ -108,45 +105,10 @@ export interface ChatgptUsagePeriod {
   models: ChatgptUsageModel[];
 }
 
-export interface ChatgptQuotaWindow {
-  minutes: number;
-  used_percent: number;
-  reset_at?: string;
-  observed_at: string;
-  source: "header" | "sse";
-}
-
-export interface ChatgptUsageDiagnostics {
-  expires_at: string;
-  responses: number;
-  events: number;
-  header_hits: number;
-  sse_hits: number;
-}
-
 export interface ChatgptUsage {
   authorized_at: string;
   as_of: string;
   periods: ChatgptUsagePeriod[];
-}
-
-export interface ChatgptQuota {
-  authorized_at: string | null;
-  quota: {
-    windows: ChatgptQuotaWindow[];
-    diagnostics?: ChatgptUsageDiagnostics;
-  };
-}
-
-export function getChatgptQuota(): Promise<ChatgptQuota> {
-  return apiRequest<ChatgptQuota>("/chatgpt/quota", {
-    signal: AbortSignal.timeout(10000),
-  });
-}
-
-export interface ChatgptDiagnosticsPayload {
-  authorized_at: string;
-  enabled: boolean;
 }
 
 export function getChatgptStatus(): Promise<ChatgptStatus> {
@@ -158,15 +120,6 @@ export function getChatgptStatus(): Promise<ChatgptStatus> {
 export function getChatgptUsage(): Promise<ChatgptUsage> {
   return apiRequest<ChatgptUsage>("/chatgpt/usage", {
     signal: AbortSignal.timeout(10000),
-  });
-}
-
-export async function setChatgptDiagnostics(
-  payload: ChatgptDiagnosticsPayload
-): Promise<void> {
-  await apiRequest<null>("/chatgpt/diagnostics", {
-    method: "POST",
-    body: JSON.stringify(payload),
   });
 }
 

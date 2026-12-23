@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-func TestQuotaEventObservedInAllModesAndNotLeaked(t *testing.T) {
-	const secret = "QUOTA_SECRET_MARKER"
+func TestRateLimitsEventFilteredInAllModesWithoutLeaking(t *testing.T) {
+	const secret = "RATE_LIMITS_SECRET_MARKER"
 	const quotaData = `{"type":"codex.rate_limits","secret":"` + secret + `","rate_limits":{"primary":{"used_percent":0,"window_minutes":300,"reset_at":4102444800},"secondary":{"used_percent":36.2,"window_minutes":10080}}}`
 	created := sse("response.created", `{"type":"response.created","response":{"id":"resp_q","created_at":1700000000,"status":"in_progress","model":"m","output":[]}}`)
 	completed := sse("response.completed", `{"type":"response.completed","response":{"id":"resp_q","created_at":1700000000,"status":"completed","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)
@@ -27,91 +27,89 @@ func TestQuotaEventObservedInAllModesAndNotLeaked(t *testing.T) {
 		{"chat_nonstream", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var events, quotas int
-			var got []QuotaWindow
-			obs := &Observer{
-				OnEvent: func() { events++ },
-				OnQuota: func(w []QuotaWindow) { quotas++; got = append([]QuotaWindow(nil), w...) },
-			}
-			out := AdaptWithObserver(io.NopCloser(strings.NewReader(withQuota)), tc.chat, tc.stream, obs)
-			raw, err := io.ReadAll(out)
+			raw, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(withQuota)), tc.chat, tc.stream))
 			if err != nil {
 				t.Fatalf("ReadAll: %v", err)
 			}
 			if strings.Contains(string(raw), secret) || strings.Contains(string(raw), "codex.rate_limits") || strings.Contains(string(raw), "used_percent") {
-				t.Fatalf("quota leaked to device: %s", raw)
+				t.Fatalf("rate limits leaked to device: %s", raw)
 			}
-			if events != 3 || quotas != 1 || len(got) != 2 {
-				t.Fatalf("events=%d quotas=%d windows=%+v", events, quotas, got)
-			}
-			if got[0].Minutes != 300 || got[0].UsedPercent != 0 {
-				t.Fatalf("primary = %+v", got[0])
-			}
-			if got[1].Minutes != 10080 || got[1].UsedPercent != 36.2 || got[1].ResetAt != nil {
-				t.Fatalf("secondary = %+v", got[1])
-			}
-			if got[0].ResetAt == nil || got[0].ResetAt.Unix() != 4102444800 {
-				t.Fatalf("primary reset = %v", got[0].ResetAt)
-			}
-
-			ref := Adapt(io.NopCloser(strings.NewReader(base)), tc.chat, tc.stream)
-			want, err := io.ReadAll(ref)
+			ref, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(base)), tc.chat, tc.stream))
 			if err != nil {
 				t.Fatalf("reference ReadAll: %v", err)
 			}
-			if string(raw) != string(want) {
-				t.Fatalf("quota event changed normal output\nwant %q\ngot  %q", want, raw)
+			if string(raw) != string(ref) {
+				t.Fatalf("rate limit event changed normal output\nwant %q\ngot  %q", ref, raw)
+			}
+			if !strings.Contains(string(raw), `"usage"`) || !strings.Contains(string(raw), `1`) || !strings.Contains(string(raw), `2`) {
+				t.Fatalf("token usage missing from output: %s", raw)
 			}
 		})
 	}
 }
 
-func TestQuotaDataOnlyAndNamedScopes(t *testing.T) {
+func TestRateLimitsDataOnlyNamedScopesAndMalformed(t *testing.T) {
 	cases := []struct {
-		name       string
-		eventName  string
-		payload    string
-		wantWindow int
-		wantUsed   float64
+		name      string
+		eventName string
+		payload   string
+		wantQuota bool
 	}{
-		{"data_only", "", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":0,"window_minutes":300}}}`, 1, 0},
-		{"reset_rfc3339", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":12.5,"window_minutes":300,"reset_at":"2100-01-01T00:00:00Z"}}}`, 1, 12.5},
-		{"primary_invalid_secondary_valid", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":-1,"window_minutes":300},"secondary":{"used_percent":5,"window_minutes":10080}}}`, 1, 5},
-		{"limit_name_skipped", "codex.rate_limits", `{"type":"codex.rate_limits","limit_name":"model-x","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`, 0, 0},
-		{"metered_limit_name_skipped", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"metered_limit_name":"model-y","primary":{"used_percent":5,"window_minutes":300}}}`, 0, 0},
-		{"missing_used_percent", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"window_minutes":300}}}`, 0, 0},
-		{"string_used_percent", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":"5","window_minutes":300}}}`, 0, 0},
-		{"over_100", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":101,"window_minutes":300}}}`, 0, 0},
-		{"zero_minutes", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":0}}}`, 0, 0},
-		{"fractional_minutes", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300.5}}}`, 0, 0},
-		{"invalid_reset", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300,"reset_at":"soon"}}}`, 0, 0},
-		{"zero_reset", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300,"reset_at":0}}}`, 0, 0},
-		{"other_limit_ignored", "rate_limit", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`, 0, 0},
+		{"data_only", "", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":0,"window_minutes":300}}}`, true},
+		{"reset_rfc3339", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":12.5,"window_minutes":300,"reset_at":"2100-01-01T00:00:00Z"}}}`, true},
+		{"primary_invalid_secondary_valid", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":-1,"window_minutes":300},"secondary":{"used_percent":5,"window_minutes":10080}}}`, true},
+		{"limit_name_skipped", "codex.rate_limits", `{"type":"codex.rate_limits","limit_name":"model-x","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`, true},
+		{"metered_limit_name_skipped", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"metered_limit_name":"model-y","primary":{"used_percent":5,"window_minutes":300}}}`, true},
+		{"missing_used_percent", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"window_minutes":300}}}`, true},
+		{"string_used_percent", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":"5","window_minutes":300}}}`, true},
+		{"over_100", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":101,"window_minutes":300}}}`, true},
+		{"zero_minutes", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":0}}}`, true},
+		{"fractional_minutes", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300.5}}}`, true},
+		{"invalid_reset", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300,"reset_at":"soon"}}}`, true},
+		{"zero_reset", "codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300,"reset_at":0}}}`, true},
+		{"other_limit_ignored", "rate_limit", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`, false},
+		{"message_named", "message", `{"type":"codex.rate_limits","secret":"x"}`, true},
+		{"malformed_named", "codex.rate_limits", `{"type":"codex.rate_limits",`, true},
+		{"malformed_data_after_type", "", `{"type":"codex.rate_limits","secret":`, true},
+		{"malformed_data_before_type", "", `{"secret":,"type":"codex.rate_limits"}`, true},
+		{"wrong_type_field", "", `{"type":123,"limit_name":"codex.rate_limits"}`, false},
+		{"other_type", "", `{"type":"response.created"}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ev := &sseEvent{name: tc.eventName, data: []byte(tc.payload)}
-			isQuota, parsed := parseCodexRateLimitsEvent(ev)
-			if tc.wantWindow > 0 && (!isQuota || len(parsed) != tc.wantWindow || parsed[0].UsedPercent != tc.wantUsed) {
-				t.Fatalf("parsed = (%t, %+v)", isQuota, parsed)
-			}
-			if tc.wantWindow == 0 && len(parsed) != 0 {
-				t.Fatalf("unexpected windows = %+v", parsed)
+			if got := isCodexRateLimitsEvent(ev); got != tc.wantQuota {
+				t.Fatalf("isCodexRateLimitsEvent = %t, want %t", got, tc.wantQuota)
 			}
 		})
 	}
 
-	// Named independent limits stay suppressed in passthrough but do not hit.
-	raw := sse("codex.rate_limits", `{"type":"codex.rate_limits","limit_name":"model-x","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`) +
-		sse("response.completed", `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
-	obs := &Observer{OnQuota: func([]QuotaWindow) { t.Fatal("named scope produced quota hit") }}
-	out := AdaptWithObserver(io.NopCloser(strings.NewReader(raw)), false, true, obs)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatal(err)
+	// Named independent limits stay suppressed in passthrough.
+	for _, payload := range []string{
+		`{"type":"codex.rate_limits","limit_name":"model-x","rate_limits":{"primary":{"used_percent":5,"window_minutes":300}}}`,
+		`{"type":"codex.rate_limits","limit_name":123}`,
+		`{"type":"other","limit_name":"model-x"}`,
+	} {
+		raw := sse("codex.rate_limits", payload) +
+			sse("response.completed", `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
+		got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), false, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") || strings.Contains(string(got), "model-x") {
+			t.Fatalf("named rate limit leaked: %s", got)
+		}
 	}
-	if strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
-		t.Fatalf("named quota leaked: %s", got)
+}
+
+func TestPassthroughDropsUnclassifiableRateLimitPayload(t *testing.T) {
+	for _, name := range []string{"", "message"} {
+		completed := crlfSSE("response.completed", `{"type":"response.completed","response":{"status":"completed"}}`)
+		raw := crlfSSE(name, `{"secret":,"type":"codex.rate_limits"}`) + completed
+		got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), false, true))
+		if err != nil || string(got) != completed {
+			t.Fatalf("name=%q: unexpected passthrough %q, %v", name, got, err)
+		}
 	}
 }
 
@@ -122,7 +120,7 @@ func crlfSSE(name, data string) string {
 	return "event: " + name + "\r\ndata: " + data + "\r\n\r\n"
 }
 
-func TestPassthroughQuotaFilteringCRLFAndChunks(t *testing.T) {
+func TestPassthroughRateLimitsFilteringCRLFAndChunks(t *testing.T) {
 	created := crlfSSE("response.created", `{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`)
 	quota := crlfSSE("codex.rate_limits", `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":7,"window_minutes":300,"reset_at":4102444800}}}`)
 	completed := crlfSSE("response.completed", `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
@@ -131,22 +129,17 @@ func TestPassthroughQuotaFilteringCRLFAndChunks(t *testing.T) {
 	want := created + completed
 
 	for _, size := range []int{0, 1, 2, 7, 64} {
-		var got []QuotaWindow
-		obs := &Observer{OnQuota: func(w []QuotaWindow) { got = append(got, w...) }}
 		body := io.NopCloser(strings.NewReader(raw))
 		if size > 0 {
 			body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
 		}
-		out := AdaptWithObserver(body, false, true, obs)
+		out := Adapt(body, false, true)
 		data, err := io.ReadAll(out)
 		if err != nil {
 			t.Fatalf("size %d ReadAll: %v", size, err)
 		}
 		if string(data) != want {
 			t.Fatalf("size %d changed passthrough\nwant %q\ngot  %q", size, want, data)
-		}
-		if len(got) != 2 || got[0].Minutes != 300 || got[0].UsedPercent != 7 || got[1].Minutes != 10080 || got[1].UsedPercent != 8 {
-			t.Fatalf("size %d windows = %+v", size, got)
 		}
 	}
 }

@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { copyToClipboard } from "@/lib/utils";
 import {
+  CHATGPT_USAGE_URL,
   cancelChatgptPairing,
   createChatgptLocalLogin,
   createChatgptPairing,
@@ -859,8 +860,13 @@ export function ChatGptOAuthPanel({
 
       {hasAccount ? (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-          <a href="/quota" className="text-primary underline-offset-4 hover:underline">
-            {t("chatgpt.links.quota")}
+          <a
+            href={CHATGPT_USAGE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-primary underline-offset-4 hover:underline"
+          >
+            {t("chatgpt.links.usage")}
           </a>
           <a href="/analytics/chatgpt" className="text-primary underline-offset-4 hover:underline">
             {t("chatgpt.links.analytics")}

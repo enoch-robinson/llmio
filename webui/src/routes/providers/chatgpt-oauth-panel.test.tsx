@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/routes/providers/chatgpt-api", () => ({
   CHATGPT_OAUTH_PROVIDER_TYPE: "chatgpt-oauth",
+  CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
   getChatgptStatus: vi.fn(),
   createChatgptPairing: vi.fn(),
   createChatgptLocalLogin: vi.fn(),
@@ -214,7 +215,10 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
     expect(screen.getByRole("button", { name: "刷新凭据" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "同步模型" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "解除授权" })).toBeInTheDocument()
-    expect(screen.getByRole("link", { name: "查看额度" })).toHaveAttribute("href", "/quota")
+    const usageLink = screen.getByRole("link", { name: "官方用量" })
+    expect(usageLink).toHaveAttribute("href", "https://chatgpt.com/settings/usage")
+    expect(usageLink).toHaveAttribute("target", "_blank")
+    expect(usageLink).toHaveAttribute("rel", "noopener noreferrer")
     expect(screen.getByRole("link", { name: "用量分析" })).toHaveAttribute(
       "href",
       "/analytics/chatgpt"
@@ -1258,11 +1262,11 @@ describe("ChatGPT OAuth 面板 · 配对步骤与倒计时", () => {
     expect(screen.queryByText(/即将过期/)).not.toBeInTheDocument()
   })
 
-  it("首次未连接时隐藏额度与用量分析入口", async () => {
+  it("首次未连接时隐藏官方用量与用量分析入口", async () => {
     render(<ChatGptOAuthPanel />)
 
     expect(await screen.findByText("未连接")).toBeInTheDocument()
-    expect(screen.queryByRole("link", { name: "查看额度" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "官方用量" })).not.toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "用量分析" })).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
   })

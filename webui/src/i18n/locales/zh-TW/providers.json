@@ -81,7 +81,7 @@
     },
     "disabled_hint": "未啟用 ChatGPT OAuth。請檢查伺服器設定後重新啟動。",
     "reauthorize_hint": "目前授權已失效或需要重新確認，請重新連線 ChatGPT 帳號。",
-    "limited_hint": "目前 ChatGPT 帳號額度受限，請稍後重試；請前往官方設定查看實際用量。",
+    "limited_hint": "目前 ChatGPT 帳號額度受限，請稍後重試。",
     "restricted_hint": "目前帳號不符合 ChatGPT OAuth 使用資格或受策略限制，請勿重複登入；請先核對帳號資格，恢復後再手動同步模型重新檢查。",
     "refresh_failed_hint": "自動重新整理憑證失敗，可手動重試。",
     "sync_failed_hint": "授權已完成，但同步可用模型失敗；請確認授權有效後點擊「同步模型」重試。",
@@ -209,7 +209,7 @@
       "title": "詳細資訊"
     },
     "links": {
-      "quota": "查看額度",
+      "usage": "官方用量",
       "analytics": "用量分析"
     },
     "type_label": "ChatGPT"

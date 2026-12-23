@@ -62,7 +62,7 @@ import {
 } from "@/lib/api"
 import { buildAgentSnapshot } from "@/lib/agent-snapshot"
 import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
-import { getChatgptQuota } from "@/routes/providers/chatgpt-api"
+import { getChatgptStatus } from "@/routes/providers/chatgpt-api"
 
 /**
  * 判断一个错误是不是"请求被主动取消"。
@@ -199,8 +199,8 @@ export default function AnalyticsPage() {
     let active = true
     const check = async () => {
       try {
-        const quota = await getChatgptQuota()
-        if (active && quota?.authorized_at) setChatgptConnected(true)
+        const status = await getChatgptStatus()
+        if (active && status?.connected) setChatgptConnected(true)
       } catch {
         // 未连接或接口不可用时保持隐藏
       }

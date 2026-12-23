@@ -81,7 +81,7 @@
     },
     "disabled_hint": "未启用 ChatGPT OAuth。请检查服务端配置后重启。",
     "reauthorize_hint": "当前授权已失效或需要重新确认，请重新连接 ChatGPT 账号。",
-    "limited_hint": "当前 ChatGPT 账号额度受限，请稍后重试；请前往官方设置查看实际用量。",
+    "limited_hint": "当前 ChatGPT 账号额度受限，请稍后重试。",
     "restricted_hint": "当前账号不符合 ChatGPT OAuth 使用资格或受策略限制，请勿重复登录；请先核对账号资格，恢复后再手动同步模型重新检查。",
     "refresh_failed_hint": "自动刷新凭据失败，可手动重试。",
     "sync_failed_hint": "授权已完成，但同步可用模型失败；请确认授权有效后点击“同步模型”重试。",
@@ -209,7 +209,7 @@
       "title": "详细信息"
     },
     "links": {
-      "quota": "查看额度",
+      "usage": "官方用量",
       "analytics": "用量分析"
     },
     "type_label": "ChatGPT"

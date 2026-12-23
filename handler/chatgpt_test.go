@@ -71,6 +71,8 @@ func TestChatGPTGateway(t *testing.T) {
 	router.GET("/api/models/quickstart/:id", middleware.Auth("administrator"), GetQuickstartModels)
 	router.POST("/v1/responses", middleware.AuthOpenAI("administrator"), ResponsesHandler)
 	router.GET("/v1/models", middleware.AuthOpenAI("administrator"), OpenAIModelsHandler)
+	router.GET("/v1/discovery/responses/model/info", middleware.AuthOpenAI("administrator"), OpenCodeDiscovery(true))
+	router.GET("/v1/discovery/chat/model/info", middleware.AuthOpenAI("administrator"), OpenCodeDiscovery(false))
 	router.POST("/v1/chat/completions", middleware.AuthOpenAI("administrator"), ChatCompletionsHandler)
 	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
@@ -91,12 +93,10 @@ func TestChatGPTGateway(t *testing.T) {
 		return w
 	}
 	for _, key := range []string{"", "device"} {
-		for _, path := range []string{"usage", "quota"} {
-			if w := request("GET", "/api/chatgpt/"+path, key, nil); w.Code != 401 {
-				t.Fatalf("unauthorized %s: %d", path, w.Code)
-			}
+		if w := request("GET", "/api/chatgpt/usage", key, nil); w.Code != 401 {
+			t.Fatalf("unauthorized usage: %d", w.Code)
 		}
-		for _, path := range []string{"pair", "local", "setup", "diagnostics"} {
+		for _, path := range []string{"pair", "local", "setup"} {
 			if w := request("POST", "/api/chatgpt/"+path, key, nil); w.Code != 401 {
 				t.Fatalf("unauthorized %s: %d", path, w.Code)
 			}
@@ -294,6 +294,15 @@ func TestChatGPTGateway(t *testing.T) {
 		keyIDs[key] = authKey.ID
 	}
 	service.InvalidateAuthKeyCache()
+	for _, mode := range []string{"responses", "chat"} {
+		for _, key := range []string{"device", "broad", "other", "administrator"} {
+			list := request("GET", "/v1/discovery/"+mode+"/model/info", key, nil)
+			want := key == "device" || key == "broad"
+			if list.Code != 200 || strings.Contains(list.Body.String(), `"model_name":"personal"`) != want {
+				t.Fatalf("subscription discovery for %s (%s): %d %s", key, mode, list.Code, list.Body)
+			}
+		}
+	}
 	for _, key := range []string{"device", "broad", "other"} {
 		openCode := request("GET", "/api/models/opencode/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
 		quickstart := request("GET", "/api/models/quickstart/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
@@ -319,22 +328,17 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	if body := readReport("quota"); !strings.Contains(body, `"windows":[]`) || strings.Contains(body, `"diagnostics"`) {
-		t.Fatalf("unexpected initial snapshot: %s", body)
-	}
-	for _, bad := range []gin.H{{"authorized_at": s.AuthorizedAt}, {"authorized_at": time.Now().Add(-time.Hour), "enabled": true}} {
-		if w := request("POST", "/api/chatgpt/diagnostics", "administrator", bad); !strings.Contains(w.Body.String(), `"code":400`) {
-			t.Fatal("accepted invalid diagnostics request")
+	for _, removed := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/chatgpt/quota", nil},
+		{"POST", "/api/chatgpt/diagnostics", gin.H{"authorized_at": s.AuthorizedAt, "enabled": true}},
+	} {
+		if w := request(removed.method, removed.path, "administrator", removed.body); w.Code != http.StatusNotFound {
+			t.Fatalf("removed endpoint %s %s: %d", removed.method, removed.path, w.Code)
 		}
 	}
-	diagnostics := func(enabled bool) {
-		t.Helper()
-		w := request("POST", "/api/chatgpt/diagnostics", "administrator", gin.H{"authorized_at": s.AuthorizedAt, "enabled": enabled})
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `"code":200`) {
-			t.Fatalf("diagnostics: %s", w.Body)
-		}
-	}
-	diagnostics(true)
 	const forbiddenMessage = "ChatGPT requires an API key with full or explicit model access"
 	if w := request("GET", "/v1/models", "administrator", nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
 		t.Fatal("subscription visible to admin token")
@@ -403,25 +407,8 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 	}
 	checkUsage(3, 3, 6, 3)
-	var snapshot struct {
-		Data struct {
-			Quota chatgpt.QuotaSnapshot `json:"quota"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(readReport("quota")), &snapshot); err != nil {
-		t.Fatal(err)
-	}
-	quota := snapshot.Data.Quota
-	if len(quota.Windows) != 2 || quota.Windows[0].Minutes != 300 || quota.Windows[0].UsedPercent != 0 ||
-		quota.Windows[1].Minutes != 10080 || quota.Windows[1].UsedPercent != 36.2 {
-		t.Fatalf("unexpected quota: %+v", quota.Windows)
-	}
-	if d := quota.Diagnostics; d == nil || d.Responses != 3 || d.HeaderHits != 3 || d.Events != 6 || d.SSEHits != 3 {
-		t.Fatalf("unexpected diagnostic counters: %+v", d)
-	}
-	diagnostics(false)
-	if body := readReport("quota"); strings.Contains(body, `"diagnostics"`) || calls != 3 {
-		t.Fatalf("diagnostics persisted or unexpected inference: %s", body)
+	if calls != 3 {
+		t.Fatalf("unexpected inference count after quota removal: %d", calls)
 	}
 	var usageRows []models.ChatLog
 	if err := models.DB.Where("status=?", consts.StatusSuccess).Find(&usageRows).Error; err != nil {
@@ -568,7 +555,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("DELETE", "/api/chatgpt", "administrator", nil); w.Code != 200 {
 		t.Fatal("logout failed")
 	}
-	if body := readReport("usage"); !strings.Contains(body, `"code":400`) || !strings.Contains(readReport("quota"), `"authorized_at":null`) {
+	if body := readReport("usage"); !strings.Contains(body, `"code":400`) {
 		t.Fatal("usage visible after disconnect")
 	}
 	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != beforeLimit+1 {

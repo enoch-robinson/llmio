@@ -151,9 +151,6 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			return nil, ErrUnavailable
 		}
 		if res.StatusCode == http.StatusOK {
-			if inference != nil {
-				m.observeResponse(inference.authorizedAt, res.Header)
-			}
 			res.Request = r
 			return res, nil
 		}
@@ -226,7 +223,6 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 type boundTransport struct {
 	manager      *Manager
 	session      context.Context
-	authorizedAt time.Time
 	model        string
 	ProviderID   uint
 	DeviceID     uint
@@ -242,7 +238,7 @@ func (m *Manager) Bind(providerID, deviceID uint, model string, chat, stream boo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	t := boundTransport{manager: m, session: m.session, authorizedAt: m.data.View.AuthorizedAt, model: model, ProviderID: providerID, DeviceID: deviceID, Chat: chat, Stream: stream}
+	t := boundTransport{manager: m, session: m.session, model: model, ProviderID: providerID, DeviceID: deviceID, Chat: chat, Stream: stream}
 	if err := t.checkLocked(); err != nil {
 		return nil, err
 	}
@@ -355,10 +351,6 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.Stream {
 		res.Header.Set("Content-Type", "text/event-stream")
 	}
-	observer := &planbridge.Observer{
-		OnEvent: func() { m.observeSSEEvent(t.authorizedAt) },
-		OnQuota: func(windows []planbridge.QuotaWindow) { m.observeSSEQuota(t.authorizedAt, windows) },
-	}
-	res.Body = &heldBody{planbridge.AdaptWithObserver(res.Body, t.Chat, t.Stream, observer), release}
+	res.Body = &heldBody{planbridge.Adapt(res.Body, t.Chat, t.Stream), release}
 	return res, nil
 }

@@ -33,8 +33,7 @@ function errorMessage(err: unknown): string {
 /**
  * ChatGPT 网关用量分析。
  *
- * 这里只读本地网关日志聚合的用量（输入/输出、缓存、前五模型），
- * 订阅额度与诊断归套餐余量页。
+ * 这里只读本地网关日志聚合的用量（输入/输出、缓存、前五模型）。
  */
 export default function AnalyticsChatgptPage() {
   const { t } = useTranslation("analytics")

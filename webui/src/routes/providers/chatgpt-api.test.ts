@@ -7,8 +7,6 @@ vi.mock("@/lib/api", () => ({
 import { apiRequest } from "@/lib/api"
 import {
   getChatgptUsage,
-  getChatgptQuota,
-  setChatgptDiagnostics,
   type ChatgptUsage,
 } from "@/routes/providers/chatgpt-api"
 
@@ -36,27 +34,4 @@ describe("ChatGPT 用量 API", () => {
     )
   })
 
-  it("仅加载订阅快照", async () => {
-    const payload = { authorized_at: null, quota: { windows: [] } }
-    mocked.apiRequest.mockResolvedValue(payload)
-    await expect(getChatgptQuota()).resolves.toEqual(payload)
-    expect(mocked.apiRequest).toHaveBeenCalledWith("/chatgpt/quota", expect.anything())
-  })
-
-  it("提交 5 分钟诊断开关", async () => {
-    mocked.apiRequest.mockResolvedValue(null)
-
-    await setChatgptDiagnostics({
-      authorized_at: "2026-12-22T09:00:00Z",
-      enabled: true,
-    })
-
-    expect(mocked.apiRequest).toHaveBeenCalledWith("/chatgpt/diagnostics", {
-      method: "POST",
-      body: JSON.stringify({
-        authorized_at: "2026-12-22T09:00:00Z",
-        enabled: true,
-      }),
-    })
-  })
 })

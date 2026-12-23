@@ -40,8 +40,8 @@ var (
 // Adapt wraps an upstream subscription Responses SSE body and presents it in
 // the shape the client asked for.
 //
-//   - chat=false, stream=true: suppress quota events and preserve the original
-//     bytes of ordinary Responses SSE events. Stream failures can append an error.
+//   - chat=false, stream=true: suppress rate-limit metadata events and preserve
+//     the original bytes of ordinary Responses SSE events. Stream failures can append an error.
 //   - chat=true, stream=true: Responses SSE is converted to Chat Completions
 //     chunks (including reasoning_content, tool_calls and usage).
 //   - stream=false: the stream is aggregated into one JSON response, either
@@ -50,30 +50,14 @@ var (
 // Close closes the underlying body, which cancels an in-flight upstream
 // request. Read never exposes upstream payload bytes in an error message.
 func Adapt(body io.ReadCloser, chat, stream bool) io.ReadCloser {
-	return AdaptWithObserver(body, chat, stream, nil)
-}
-
-// Observer receives protocol metadata while Adapt parses an upstream stream.
-// OnEvent fires once for every complete SSE event in all modes. OnQuota fires
-// only for a codex.rate_limits event carrying at least one valid window. Raw
-// upstream data is never passed to the observer.
-type Observer struct {
-	OnEvent func()
-	OnQuota func([]QuotaWindow)
-}
-
-// AdaptWithObserver is Adapt with an optional metadata observer. Quota events
-// are always suppressed from passthrough Responses output.
-func AdaptWithObserver(body io.ReadCloser, chat, stream bool, observer *Observer) io.ReadCloser {
 	if body == nil {
 		body = io.NopCloser(bytes.NewReader(nil))
 	}
 	a := &adapter{
-		src:      body,
-		chat:     chat,
-		stream:   stream,
-		buf:      make([]byte, 32<<10),
-		observer: observer,
+		src:    body,
+		chat:   chat,
+		stream: stream,
+		buf:    make([]byte, 32<<10),
 	}
 	a.parser.maxEvent = maxSSEEventBytes
 	a.lp.maxLine = maxSSELineBytes
@@ -183,11 +167,10 @@ const (
 )
 
 type adapter struct {
-	src      io.ReadCloser
-	chat     bool
-	stream   bool
-	mode     adapterMode
-	observer *Observer
+	src    io.ReadCloser
+	chat   bool
+	stream bool
+	mode   adapterMode
 
 	lp     lineParser
 	parser sseParser
@@ -565,8 +548,28 @@ func (a *adapter) appendPassRaw(data []byte) {
 	a.notePTTail(data)
 }
 
+// Named response events stream immediately. For data-only and message
+// events, suppress rate limits and malformed JSON objects that cannot be
+// classified safely. Non-object markers such as [DONE] pass through.
+func isCodexRateLimitsEvent(ev *sseEvent) bool {
+	if ev.name != "" && ev.name != "message" {
+		return ev.name == "codex.rate_limits"
+	}
+	data := bytes.TrimSpace(ev.data)
+	if len(data) == 0 || data[0] != '{' {
+		return false
+	}
+	var envelope struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return !json.Valid(data)
+	}
+	return envelope.Type == "codex.rate_limits"
+}
+
 func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
-	isQuota, _ := a.observeEvent(ev)
+	isQuota := isCodexRateLimitsEvent(ev)
 	if isTerminalEvent(ev.name, ev.data) {
 		a.ptTerminal = true
 	}
@@ -673,8 +676,7 @@ func (a *adapter) handlePassthroughRawLine(line, raw []byte) error {
 	return err
 }
 
-// flushPassthroughRaw forwards a final event truncated by EOF, unless it is
-// already identifiable as quota metadata.
+// Never flush unclassified JSON metadata on EOF.
 func (a *adapter) flushPassthroughRaw() {
 	if a.ptMode == ptStream || a.ptMode == ptDrop {
 		a.ptRaw = a.ptRaw[:0]
@@ -683,27 +685,12 @@ func (a *adapter) flushPassthroughRaw() {
 	if len(a.ptRaw) == 0 {
 		return
 	}
-	if a.passthroughBufferIsQuota() {
+	if isCodexRateLimitsEvent(&sseEvent{name: a.parser.eventName, data: a.parser.data}) {
 		a.ptRaw = a.ptRaw[:0]
 		return
 	}
 	a.appendPassRaw(a.ptRaw)
 	a.ptRaw = a.ptRaw[:0]
-}
-
-func (a *adapter) passthroughBufferIsQuota() bool {
-	if a.parser.eventName == "codex.rate_limits" {
-		return true
-	}
-	if a.parser.eventName != "" && a.parser.eventName != "message" {
-		return false
-	}
-	ev := sseEvent{name: a.parser.eventName, data: a.parser.data}
-	if isQuota, _ := parseCodexRateLimitsEvent(&ev); isQuota {
-		return true
-	}
-	isQuota, _ := quotaDataKind(a.parser.data)
-	return isQuota
 }
 
 func (a *adapter) notePTTail(data []byte) {
@@ -1596,7 +1583,6 @@ func (a *adapter) handleChatLine(line, _ []byte) error {
 	if ev == nil {
 		return nil
 	}
-	a.observeEvent(ev)
 	if err := a.cs.handleEvent(ev.name, ev.data); err != nil {
 		return err
 	}
@@ -1972,7 +1958,6 @@ func (a *adapter) handleAggregateLine(line, _ []byte) error {
 	if ev == nil {
 		return nil
 	}
-	a.observeEvent(ev)
 	if err := a.agg.handleEvent(ev.name, ev.data); err != nil {
 		return err
 	}

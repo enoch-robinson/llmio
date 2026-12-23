@@ -36,11 +36,6 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 			Helpers        []string `json:"helpers"`
 		}{m.Status(), reason, m != nil && directLoopback(c.Request), availableHelpers(m != nil)})
 	})
-	api.GET("/chatgpt/quota", func(c *gin.Context) {
-		c.Header("Cache-Control", "no-store")
-		at, snapshot := m.CurrentQuota()
-		common.Success(c, gin.H{"authorized_at": at, "quota": snapshot})
-	})
 	if m == nil {
 		return
 	}
@@ -64,19 +59,6 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 		common.Success(c, gin.H{
 			"authorized_at": s.AuthorizedAt, "as_of": now, "periods": periods,
 		})
-	})
-	group.POST("/diagnostics", func(c *gin.Context) {
-		var req struct {
-			AuthorizedAt time.Time `json:"authorized_at"`
-			Enabled      *bool     `json:"enabled"`
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
-		if c.ShouldBindJSON(&req) != nil || req.AuthorizedAt.IsZero() || req.Enabled == nil ||
-			!m.SetDiagnostics(req.AuthorizedAt, *req.Enabled) {
-			common.BadRequest(c, "Invalid diagnostics request or authorization changed")
-			return
-		}
-		common.Success(c, nil)
 	})
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
