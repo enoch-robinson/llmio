@@ -1,4 +1,6 @@
 import { PageContainer, PageHeader } from "@/components/page"
+import { Link } from "react-router-dom"
+import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"
 import { withPrivacyChoice } from "@/lib/privacy"
 import { BatchPrivacy, PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
@@ -135,7 +137,7 @@ function ExpiryValue({ item }: { item: AuthKey }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
       <span className={cn("text-sm", expired && "font-medium text-status-critical-ink")}>
-        {item.ExpiresAt ? new Date(item.ExpiresAt).toLocaleDateString() : t('table.never_expire')}
+        {item.ExpiresAt ? formatExpiryMoment(item.ExpiresAt) : t('table.never_expire')}
       </span>
       {expired && (
         <Badge
@@ -584,7 +586,13 @@ export default function AuthKeysPage() {
                             </TableCell>
                             <TableCell>
                               <div className="flex flex-col">
-                                <span>{item.UsageCount}</span>
+                                <Link
+                                  to={`/logs?authKey=${item.ID}`}
+                                  aria-label={t('aria.view_logs', { count: item.UsageCount })}
+                                  className="text-primary underline-offset-4 hover:underline"
+                                >
+                                  {item.UsageCount}
+                                </Link>
                               </div>
                             </TableCell>
                             <TableCell>
@@ -675,7 +683,18 @@ export default function AuthKeysPage() {
                           label={t('mobile.expires_at')}
                           value={<ExpiryValue item={item} />}
                         />
-                        <MobileInfoItem label={t('mobile.usage_count')} value={item.UsageCount} />
+                        <MobileInfoItem
+                          label={t('mobile.usage_count')}
+                          value={
+                            <Link
+                              to={`/logs?authKey=${item.ID}`}
+                              aria-label={t('aria.view_logs', { count: item.UsageCount })}
+                              className="text-primary underline-offset-4 hover:underline"
+                            >
+                              {item.UsageCount}
+                            </Link>
+                          }
+                        />
                         <MobileInfoItem label={t('mobile.last_used')} value={item.LastUsedAt ? new Date(item.LastUsedAt).toLocaleString() : t('table.not_used')} />
                       </div>
                       {!item.AllowAll && models.length > 0 && (
@@ -936,7 +955,7 @@ export default function AuthKeysPage() {
                                   disabled={{ before: new Date(new Date().setDate(new Date().getDate() + 1)) }}
                                   endMonth={new Date(new Date().getFullYear() + 10, 11, 31)}
                                   onSelect={(date) => {
-                                    field.onChange(date ? date.toISOString() : null);
+                                    field.onChange(date ? localEndOfDayIso(date) : null);
                                     setOpen(false);
                                   }}
                                 />
@@ -956,6 +975,7 @@ export default function AuthKeysPage() {
                               {t('common:actions.reset')}
                             </Button>
                           </div>
+                          <p className="text-xs text-muted-foreground">{t('form.expires_hint')}</p>
                         </div>
                       </FormControl>
                       <FormMessage />

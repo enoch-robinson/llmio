@@ -65,6 +65,7 @@ export function ChatgptQuotaCard({ snapshot, reload, prefs }: {
         </Button>
       </CardHeader>
       <CardContent className="space-y-2 px-3">
+        {!items.length && <p className="text-xs text-muted-foreground">{t("chatgpt.pending")}</p>}
         {items.length > 0 && (
           <QuotaChart items={items} style={prefs.chartStyle} prefs={prefs} sourceId=":siwc"
             editable={false} showMeta={false} onEditItem={() => {}} />

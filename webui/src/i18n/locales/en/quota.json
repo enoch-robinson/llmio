@@ -7,6 +7,7 @@
     "remaining": "{{n}}% left",
     "reset": "Resets {{time}}",
     "official": "ChatGPT usage",
+    "pending": "No current quota data from ChatGPT yet",
     "refresh": "Refresh local ChatGPT snapshot",
     "diagnostics": "Quota diagnostics",
     "until": "Until {{time}}",

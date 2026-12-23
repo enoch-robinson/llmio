@@ -1,13 +1,10 @@
 {
   "title": "開發者快速開始",
-  "subtitle": "幾分鐘內完成你的第一個 API 請求，快速了解 LLMIO 網關。",
+  "subtitle": "選擇金鑰和 API 格式，查看可用模型。",
   "left": {
-    "title": "連線設定",
-    "subtitle": "",
-    "note": "範例會使用你選擇的位址與金鑰。"
+    "title": "連線設定"
   },
   "controls": {
-    "no_decision_model": "請先設定目前金鑰可用的 OpenAI Decisions 模型路由，再查看呼叫範例。",
     "api_format": "API 格式",
     "api_format_placeholder": "選擇格式",
     "model": "模型",
@@ -15,7 +12,7 @@
     "base_url": "Base URL",
     "api_key": "API Key",
     "api_key_placeholder": "選擇 API Key",
-    "api_key_empty": "未選擇 API Key",
+    "api_key_env_hint": "執行範例前，將環境變數 {{env}} 設為所選金鑰。",
     "stream": "串流輸出"
   },
   "formats": {
@@ -29,10 +26,21 @@
     "typescript": "TypeScript",
     "python": "Python"
   },
+  "state": {
+    "loading_keys": "正在載入 API Key...",
+    "loading_models": "正在載入目前金鑰可用的模型...",
+    "keys_failed": "API Key 載入失敗",
+    "models_failed": "模型載入失敗",
+    "retry": "重試",
+    "no_keys_title": "沒有可用的 API Key",
+    "no_keys_hint": "請先在 API Key 頁面建立或啟用未過期的金鑰，再查看呼叫範例。",
+    "manage_keys": "管理 API Key",
+    "no_models_title": "目前格式沒有可用模型",
+    "no_models_hint": "請為所選 API Key 設定可服務該協定且已啟用的模型關聯，或切換其他格式。",
+    "manage_models": "管理模型"
+  },
   "toast": {
     "copy_success": "已複製到剪貼簿",
-    "copy_failed": "複製失敗",
-    "load_models_failed": "模型載入失敗，已使用預設清單。",
-    "load_keys_failed": "API Key 載入失敗。"
+    "copy_failed": "複製失敗"
   }
 }

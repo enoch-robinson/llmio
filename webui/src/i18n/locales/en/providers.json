@@ -27,7 +27,7 @@
   },
   "delete_dialog": {
     "title": "Delete this provider?",
-    "description": "This action cannot be undone. The provider will be permanently deleted."
+    "description": "This action cannot be undone. Provider {{name}} will be permanently deleted, and all model routes linked to this provider will be removed."
   },
   "form": {
     "add_title": "Add Provider",

@@ -212,6 +212,20 @@ describe("供应商页 · 有数据", () => {
     await waitFor(() => expect(mocked.getProviders).toHaveBeenCalledWith({ name: "abc", type: undefined }))
     expect(mocked.getProviders).toHaveBeenCalledTimes(1)
   })
+
+  it("删除前说明会同时移除该提供商关联的模型路由", async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const list = await table()
+    await within(list).findByText("prov-a")
+
+    await user.click(within(list).getByRole("button", { name: "删除" }))
+    const dialog = await screen.findByRole("alertdialog")
+
+    expect(within(dialog).getByText(/prov-a/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/关联/)).toHaveTextContent(/模型路由/)
+    await user.click(within(dialog).getByRole("button", { name: "取消" }))
+  })
 })
 
 describe("供应商页 · ChatGPT OAuth 供应商", () => {

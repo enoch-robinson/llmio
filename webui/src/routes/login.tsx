@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { takeLoginReturn } from "@/lib/login-return";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -50,7 +51,7 @@ export default function LoginPage() {
       setError("storage");
       return;
     }
-    navigate("/");
+    navigate(takeLoginReturn(), { replace: true });
   };
 
   return (

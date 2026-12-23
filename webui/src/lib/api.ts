@@ -1,4 +1,5 @@
 // API client for interacting with the backend
+import { redirectToLogin } from "./login-return";
 
 import type {
   QuotaConfig,
@@ -127,13 +128,16 @@ export async function apiRequest<T>(endpoint: string, options: RequestInit = {})
 
   // Handle 401 Unauthorized response
   if (response.status === 401) {
-    // Redirect to login page
-    window.location.href = '/login';
+    redirectToLogin();
     throw new Error('Unauthorized');
   }
 
   if (!response.ok) {
-    throw new Error(`API request failed: ${response.status} ${response.statusText}`);
+    const body = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json().catch(() => null) : null;
+    const reason = body?.error?.message ?? body?.message;
+    const detail = typeof reason === "string" ? reason.slice(0, 300) : response.statusText;
+    throw new Error(`API request failed: ${response.status} ${detail}`);
   }
 
   const data = await response.json();
@@ -311,8 +315,10 @@ export interface AuthKeyItem {
   name: string;
 }
 
-export async function getAuthKeysList(): Promise<AuthKeyItem[]> {
-  return apiRequest<AuthKeyItem[]>("/auth-keys/list");
+export async function getAuthKeysList(params: { usable?: boolean } = {}): Promise<AuthKeyItem[]> {
+  return apiRequest<AuthKeyItem[]>(
+    params.usable ? "/auth-keys/list?usable=true" : "/auth-keys/list"
+  );
 }
 
 export async function createAuthKey(payload: AuthKeyPayload): Promise<AuthKey> {
@@ -1501,7 +1507,7 @@ export async function syncPeakHolidays(year: number): Promise<PeakHolidaySyncRes
   });
 
   if (response.status === 401) {
-    window.location.href = '/login';
+    redirectToLogin();
     throw new Error('Unauthorized');
   }
 

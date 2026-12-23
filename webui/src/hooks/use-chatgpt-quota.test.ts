@@ -13,7 +13,7 @@ afterEach(() => {
   read.mockReset()
 })
 
-it("窗口、诊断和无重置时间的快照分别到期，不额外请求", async () => {
+it("仅在诊断有效时刷新本地快照，各窗口独立到期", async () => {
   vi.useFakeTimers()
   const { result } = renderHook(useChatgptQuota)
   read.mockResolvedValue({
@@ -23,18 +23,21 @@ it("窗口、诊断和无重置时间的快照分别到期，不额外请求", a
         { minutes: 300, used_percent: 45, observed_at: at(0), reset_at: at(1000), source: "header" },
         { minutes: 10080, used_percent: 20, observed_at: at(0), source: "sse" },
       ],
-      diagnostics: { expires_at: at(300000), responses: 2, events: 3, header_hits: 1, sse_hits: 1 },
+      diagnostics: { expires_at: at(21000), responses: 2, events: 3, header_hits: 1, sse_hits: 1 },
     },
   })
   await act(result.current.reload)
   act(() => { vi.advanceTimersByTime(1000) })
   expect(result.current.snapshot?.quota.windows.map(w => w.minutes)).toEqual([10080])
   expect(result.current.snapshot?.quota.diagnostics?.responses).toBe(2)
-  act(() => { vi.advanceTimersByTime(299000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+  expect(read).toHaveBeenCalledTimes(2)
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
   expect(result.current.snapshot?.quota.diagnostics).toBeUndefined()
-  act(() => { vi.advanceTimersByTime(600000) })
+  const stopped = read.mock.calls.length
+  act(() => { vi.advanceTimersByTime(879000) })
   expect(result.current.snapshot?.quota.windows).toEqual([])
-  expect(read).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledTimes(stopped)
 })
 
 it("忽略旧请求的成功与失败，最新请求失败时清空快照", async () => {

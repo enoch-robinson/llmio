@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "@/i18n/index"
 import { Link, Outlet, useNavigate, useLocation } from "react-router-dom"
@@ -33,6 +33,7 @@ import {
 import { toast } from "sonner"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { getVersion, checkLatestRelease, type GitHubRelease } from "@/lib/api"
+import { isNewerForkRelease, parseForkVersion } from "@/routes/layout-version"
 import { cn } from "@/lib/utils"
 import {
   Dialog,
@@ -168,6 +169,7 @@ export default function Layout() {
   const [version, setVersion] = useState("dev")
   const [latestRelease, setLatestRelease] = useState<GitHubRelease | null>(null)
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
+  const updateCheckRef = useRef<string | null>(null)
   const navigate = useNavigate()
   const location = useLocation()
 
@@ -201,12 +203,16 @@ export default function Layout() {
   // 改成角标 + 一次轻提示，用户想看点角标即可。
   useEffect(() => {
     if (location.pathname !== "/") return
+    // dev、镜像 sha 与预发布标签不可比较：既不请求 GitHub，也不显示更新提示。
+    if (!parseForkVersion(version)) return
+    // 同一版本的检查只做一次，避免切换页面/语言时重复请求。
+    if (updateCheckRef.current === version) return
+    updateCheckRef.current = version
 
     const checkForUpdates = async () => {
       try {
-        if (version === "dev") return
-        const release = await checkLatestRelease("atopos31", "llmio")
-        if (!release || release.tag_name === version) return
+        const release = await checkLatestRelease("enoch-robinson", "llmio")
+        if (!release || !isNewerForkRelease(version, release.tag_name)) return
 
         setLatestRelease(release)
         const snoozeUntil = localStorage.getItem("updateReminderSnoozeUntil")

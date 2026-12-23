@@ -25,9 +25,21 @@ export const useModelProviderTesting = () => {
   const [testType, setTestType] = useState<"connectivity" | "react">("connectivity");
   const [reactTestResult, setReactTestResult] = useState<ReactTestState>(defaultReactTestState);
   const currentControllerRef = useRef<AbortController | null>(null);
+  const connectivitySeqRef = useRef(0);
+  const reactSeqRef = useRef(0);
 
   const openTestDialog = (id: number) => {
     currentControllerRef.current?.abort();
+    currentControllerRef.current = null;
+    connectivitySeqRef.current += 1;
+    reactSeqRef.current += 1;
+    // 重新打开时清掉该提供商上一次的成功/失败，旧的在途请求也不再写回。
+    setTestResults((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setSelectedTestId(id);
     setTestType("connectivity");
     setTestDialogOpen(true);
@@ -36,10 +48,14 @@ export const useModelProviderTesting = () => {
 
   const closeTestDialog = () => {
     currentControllerRef.current?.abort();
+    currentControllerRef.current = null;
+    connectivitySeqRef.current += 1;
+    reactSeqRef.current += 1;
     setTestDialogOpen(false);
   };
 
   const handleConnectivityTest = async (id: number) => {
+    const seq = ++connectivitySeqRef.current;
     try {
       setTestResults((prev) => ({
         ...prev,
@@ -47,29 +63,31 @@ export const useModelProviderTesting = () => {
       }));
 
       const result = await testModelProvider(id);
+      if (seq !== connectivitySeqRef.current) return result;
       setTestResults((prev) => ({
         ...prev,
         [id]: { loading: false, result },
       }));
       return result;
     } catch (err) {
+      const failure = { error: `测试失败${err}` };
+      if (seq !== connectivitySeqRef.current) return failure;
       setTestResults((prev) => ({
         ...prev,
-        [id]: { loading: false, result: { error: `测试失败${err}` } },
+        [id]: { loading: false, result: failure },
       }));
       console.error(err);
-      return { error: `测试失败${err}` };
+      return failure;
     }
   };
 
   const handleReactTest = async (id: number) => {
-    setReactTestResult((prev) => ({
-      ...prev,
-      messages: "",
+    currentControllerRef.current?.abort();
+    const seq = ++reactSeqRef.current;
+    setReactTestResult({
+      ...defaultReactTestState,
       loading: true,
-      success: null,
-      error: null,
-    }));
+    });
 
     try {
       const token = localStorage.getItem("authToken");
@@ -83,6 +101,7 @@ export const useModelProviderTesting = () => {
         },
         signal: controller.signal,
         onmessage(event) {
+          if (seq !== reactSeqRef.current) return;
           setReactTestResult((prev) => {
             if (event.event === "start") {
               return {
@@ -128,22 +147,26 @@ export const useModelProviderTesting = () => {
           });
         },
         onclose() {
+          if (seq !== reactSeqRef.current) return;
           setReactTestResult((prev) => ({
             ...prev,
             loading: false,
           }));
         },
         onerror(err) {
-          setReactTestResult((prev) => ({
-            ...prev,
-            loading: false,
-            error: err.message || "测试过程中发生错误",
-            success: false,
-          }));
+          if (seq === reactSeqRef.current) {
+            setReactTestResult((prev) => ({
+              ...prev,
+              loading: false,
+              error: err.message || "测试过程中发生错误",
+              success: false,
+            }));
+          }
           throw err;
         },
       });
     } catch (err) {
+      if (seq !== reactSeqRef.current) return;
       setReactTestResult((prev) => ({
         ...prev,
         loading: false,

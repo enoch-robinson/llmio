@@ -27,7 +27,7 @@
   },
   "delete_dialog": {
     "title": "確定要刪除這個供應商嗎？",
-    "description": "此操作無法復原。這將永久刪除該供應商。"
+    "description": "刪除「{{name}}」將同時移除與它關聯的所有模型路由。此操作無法復原。"
   },
   "form": {
     "add_title": "新增供應商",

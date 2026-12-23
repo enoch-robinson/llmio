@@ -305,8 +305,8 @@ func TestChatGPTGateway(t *testing.T) {
 		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
 			t.Fatal("subscription visible to broad key")
 		}
-		if w := request("POST", "/v1/responses", key, input); w.Code != 403 {
-			t.Fatal("not explicitly authorized")
+		if w := request("POST", "/v1/responses", key, input); w.Code != 403 || !strings.Contains(w.Body.String(), `"type":"model_forbidden"`) || !strings.Contains(w.Body.String(), `"code":403`) || strings.Contains(w.Body.String(), `"trace_id":""`) {
+			t.Fatalf("expected compatible permission error, got %d %.150s", w.Code, w.Body.String())
 		}
 	}
 	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi", "previous_response_id": "private-id"}); w.Code != 400 || strings.Contains(w.Body.String(), "private-id") || calls != 0 {

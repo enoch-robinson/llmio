@@ -268,11 +268,18 @@ func ToggleAuthKeyStatus(c *gin.Context) {
 	common.Success(c, authKey)
 }
 
-// GetAuthKeysList 获取所有项目（AuthKey）的简化列表（ID 和 Name）
+// GetAuthKeysList 获取所有项目（AuthKey）的简化列表（ID 和 Name）。
+// usable=true 时仅返回启用且未过期的密钥，不附带合成的 admin 项；默认行为不变。
 func GetAuthKeysList(c *gin.Context) {
 	ctx := c.Request.Context()
+	usableOnly := strings.TrimSpace(c.Query("usable")) == "true"
 
-	keys, err := gorm.G[models.AuthKey](models.DB).Select("id", "name").Find(ctx)
+	c.Header("Cache-Control", "private, no-store")
+	query := gorm.G[models.AuthKey](models.DB).Select("id", "name", "expires_at")
+	if usableOnly {
+		query = query.Where("status = ?", true)
+	}
+	keys, err := query.Find(ctx)
 	if err != nil {
 		common.InternalServerError(c, "Failed to query auth keys: "+err.Error())
 		return
@@ -284,14 +291,19 @@ func GetAuthKeysList(c *gin.Context) {
 		Name string `json:"name"`
 	}
 
-	result := make([]KeyItem, len(keys))
-	for i, key := range keys {
-		result[i] = KeyItem{
-			ID:   key.ID,
-			Name: key.Name,
+	now := time.Now()
+	result := make([]KeyItem, 0, len(keys))
+	for _, key := range keys {
+		// SQLite stores offsets in the timestamp text. Compare instants, as
+		// the gateway does, not the wall-clock strings from different zones.
+		if usableOnly && key.ExpiresAt != nil && key.ExpiresAt.Before(now) {
+			continue
 		}
+		result = append(result, KeyItem{ID: key.ID, Name: key.Name})
 	}
-	result = append(result, KeyItem{ID: 0, Name: "admin"})
+	if !usableOnly {
+		result = append(result, KeyItem{ID: 0, Name: "admin"})
+	}
 
 	common.Success(c, result)
 }

@@ -1,21 +1,18 @@
 {
   "title": "Developer quickstart",
-  "subtitle": "Make your first API request in minutes. Learn the basics of the LLMIO gateway.",
+  "subtitle": "Choose a key and API format to see available models.",
   "left": {
-    "title": "Connection",
-    "subtitle": "",
-    "note": "Examples use the base URL and key you select."
+    "title": "Connection"
   },
   "controls": {
     "api_format": "API format",
     "api_format_placeholder": "Select format",
     "model": "Model",
     "model_placeholder": "Select model",
-    "no_decision_model": "Configure an OpenAI Decisions model route available to the selected key to see an example.",
     "base_url": "Base URL",
     "api_key": "API key",
     "api_key_placeholder": "Select API key",
-    "api_key_empty": "No API key selected",
+    "api_key_env_hint": "Set {{env}} to the selected key before running the example.",
     "stream": "Stream"
   },
   "formats": {
@@ -29,10 +26,21 @@
     "typescript": "TypeScript",
     "python": "Python"
   },
+  "state": {
+    "loading_keys": "Loading API keys...",
+    "loading_models": "Loading models available to this key...",
+    "keys_failed": "Failed to load API keys",
+    "models_failed": "Failed to load models",
+    "retry": "Retry",
+    "no_keys_title": "No usable API key",
+    "no_keys_hint": "Create or enable an unexpired API key on the API Keys page to see a request example.",
+    "manage_keys": "Manage API keys",
+    "no_models_title": "No models available for this format",
+    "no_models_hint": "Configure an enabled model route that can serve this protocol for the selected API key, or switch to another format.",
+    "manage_models": "Manage models"
+  },
   "toast": {
     "copy_success": "Copied to clipboard",
-    "copy_failed": "Copy failed",
-    "load_models_failed": "Failed to load models. Using defaults.",
-    "load_keys_failed": "Failed to load API keys."
+    "copy_failed": "Copy failed"
   }
 }

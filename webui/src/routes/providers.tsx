@@ -254,7 +254,7 @@ export default function ProvidersPage() {
             <AlertDialogHeader>
               <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
               <AlertDialogDescription>
-                {t('delete_dialog.description')}
+                {t('delete_dialog.description', { name: provider.Name })}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

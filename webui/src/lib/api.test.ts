@@ -90,11 +90,16 @@ describe("apiRequest · 响应处理", () => {
     await expect(getVersion()).rejects.toThrow(/500/)
   })
 
+  it("保留 JSON 错误原因以及 HTTP 状态", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: { message: "route disabled" } }, 403))
+    await expect(getVersion()).rejects.toThrow(/403.*route disabled/)
+  })
+
   it("401 时跳转登录页并抛 Unauthorized", async () => {
     // jsdom 不允许直接赋值 location.href，用 defineProperty 替换整个 location
     const replace = vi.fn()
     Object.defineProperty(window, "location", {
-      value: { href: "", replace },
+      value: { href: "", pathname: "/logs", search: "?page=3", replace },
       configurable: true,
       writable: true,
     })
@@ -105,6 +110,8 @@ describe("apiRequest · 响应处理", () => {
     // 后端必须返回真实 HTTP 401 才会走到这里，这也是它用 ErrorWithHttpStatus
     // 而非统一信封的原因
     expect(window.location.href).toBe("/login")
+    expect(sessionStorage.getItem("loginReturn")).toBe("/logs?page=3")
+    sessionStorage.removeItem("loginReturn")
   })
 
   it("401 优先于业务码判断", async () => {

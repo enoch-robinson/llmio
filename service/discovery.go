@@ -10,6 +10,7 @@ import (
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service/modelmeta"
+	"gorm.io/gorm"
 )
 
 // PublicModel 只包含可以交给调用者的逻辑模型信息，不含上游 ID、配置、成本或备注。
@@ -49,9 +50,9 @@ func (r discoveryRoute) capabilityMask() int {
 	return mask
 }
 
-// DiscoverModels 与管理台 ModelsByTypes 不同：先按凭据、协议和启用状态筛选，
-// 再聚合。只查本地数据库，不向上游或元数据服务发送任何请求。
-func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, error) {
+// Both the public metadata API and the console's name-only catalog must
+// filter the same live routes, including the current SIWC authorization.
+func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
 	all, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
 	if !ok {
 		return nil, errors.New("missing model authorization")
@@ -74,7 +75,7 @@ func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, err
 		Where("models.id NOT IN (?)", mixedSubscriptionIDs(db)).
 		Joins("JOIN model_with_providers AS mp ON mp.model_id = models.id AND mp.deleted_at IS NULL").
 		Joins("JOIN providers AS p ON p.id = mp.provider_id AND p.deleted_at IS NULL").
-		Where("mp.status = ? AND p.type IN ?", true, ServableTypes(style))
+		Where("mp.status = ?", true)
 	if all || chatgpt.Default == nil {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)
 	} else if s := chatgpt.Default.Status(); !s.Connected || s.Status == "reauthorize" || s.Status == "restricted" || len(s.Models) == 0 {
@@ -87,14 +88,54 @@ func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, err
 		q = q.Where("(p.type <> ? OR (p.id = ? AND mp.provider_model IN ?))", consts.StyleChatGPT, s.ProviderID, ids)
 	}
 
+	return q.Order("models.display_order DESC, models.id, mp.id"), nil
+}
+
+// DiscoverModelNames builds multiple protocol menus from one snapshot, without
+// reading provider configuration or computing unused capability metadata.
+func DiscoverModelNames(ctx context.Context, styles ...string) (map[string][]string, error) {
+	q, err := discoveryQuery(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	var routes []struct{ Name, ProviderType string }
+	if err := q.Select("models.name, p.type AS provider_type").Scan(&routes).Error; err != nil {
+		return nil, err
+	}
+	result := make(map[string][]string, len(styles))
+	for _, style := range styles {
+		types := ServableTypes(style)
+		names := []string{}
+		for _, r := range routes {
+			// The public OpenAI list also includes Responses-only routes.
+			if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
+				continue
+			}
+			if slices.Contains(types, r.ProviderType) && (len(names) == 0 || names[len(names)-1] != r.Name) {
+				names = append(names, r.Name)
+			}
+		}
+		result[style] = names
+	}
+	return result, nil
+}
+
+// DiscoverModels 与管理台 ModelsByTypes 不同：先按凭据、协议和启用状态筛选，
+// 再聚合。只查本地数据库，不向上游或元数据服务发送任何请求。
+func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, error) {
+	q, err := discoveryQuery(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	q = q.Where("p.type IN ?", ServableTypes(style))
 	// 一次查出所有启用关联。只提取匹配目录需要的 base_url，不读取凭据或采购价。
 	var rows []discoveryRoute
-	err := q.Select(`models.name, models.created_at, models.discovery, models.prefer_direct,
+	err = q.Select(`models.name, models.created_at, models.discovery, models.prefer_direct,
 		p.type AS provider_type, mp.provider_model,
 		CASE WHEN json_valid(p.config) THEN json_object('base_url',json_extract(p.config,'$.base_url')) ELSE '{}' END AS provider_config,
 		COALESCE(mp.image,0) AS image, COALESCE(mp.tool_call,0) AS tool_call,
 		COALESCE(mp.structured_output,0) AS structured_output`).
-		Order("models.display_order DESC, models.id, mp.id").Scan(&rows).Error
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

@@ -142,33 +142,32 @@ func GetModels(c *gin.Context) {
 	common.Success(c, response)
 }
 
-// GetOpenCodeModels 按 Auth Key 的数据库 ID 返回该设备在当前授权下、
-// 按协议实际可发现的逻辑模型。响应不包含密钥，也不复用管理台无授权的
-// ModelsByTypes；发现逻辑与推理入口共用 DiscoverModels。
-func GetOpenCodeModels(c *gin.Context) {
+// authKeyDiscoveryContext 按 Auth Key 的数据库 ID 验证密钥当前可用，并构造发现模型
+// 所需的授权上下文。校验失败时已写入响应；成功时返回带授权信息的 context。
+func authKeyDiscoveryContext(c *gin.Context) (context.Context, bool) {
 	c.Header("Cache-Control", "private, no-store")
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil {
 		common.BadRequest(c, "Invalid ID format")
-		return
+		return nil, false
 	}
 	ctx := c.Request.Context()
 	authKey, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			common.NotFound(c, "Auth key not found")
-			return
+			return nil, false
 		}
 		common.InternalServerError(c, "Failed to load auth key: "+err.Error())
-		return
+		return nil, false
 	}
 	if authKey.Status == nil || !*authKey.Status {
 		common.BadRequest(c, "Auth key is disabled")
-		return
+		return nil, false
 	}
 	if authKey.ExpiresAt != nil && authKey.ExpiresAt.Before(time.Now()) {
 		common.BadRequest(c, "Auth key has expired")
-		return
+		return nil, false
 	}
 
 	allowAll := authKey.AllowAll != nil && *authKey.AllowAll
@@ -178,29 +177,45 @@ func GetOpenCodeModels(c *gin.Context) {
 	}
 	authCtx = context.WithValue(authCtx, consts.ContextKeyAuthKeyID, authKey.ID)
 	authCtx = context.WithValue(authCtx, consts.ContextKeyAuthKeyIOLog, authKey.IOLog != nil && *authKey.IOLog)
+	return authCtx, true
+}
 
-	responses, err := service.DiscoverModels(authCtx, consts.StyleOpenAIRes, "")
-	if err != nil {
-		common.InternalServerError(c, "Failed to discover responses models: "+err.Error())
+// GetOpenCodeModels 按 Auth Key 的数据库 ID 返回该设备在当前授权下、
+// 按协议实际可发现的逻辑模型。响应不包含密钥，也不复用管理台无授权的
+// ModelsByTypes；与公开模型列表共用授权查询。
+func GetOpenCodeModels(c *gin.Context) {
+	authCtx, ok := authKeyDiscoveryContext(c)
+	if !ok {
 		return
 	}
-	chat, err := service.DiscoverModels(authCtx, consts.StyleOpenAI, "")
+
+	names, err := service.DiscoverModelNames(authCtx, consts.StyleOpenAIRes, consts.StyleOpenAI)
 	if err != nil {
-		common.InternalServerError(c, "Failed to discover chat models: "+err.Error())
+		common.InternalServerError(c, "Failed to discover models")
 		return
 	}
+	common.Success(c, gin.H{"responses": names[consts.StyleOpenAIRes], "chat": names[consts.StyleOpenAI]})
+}
 
-	responseNames := make([]string, 0, len(responses))
-	for _, model := range responses {
-		responseNames = append(responseNames, model.Name)
+// GetQuickstartModels exposes only names, not credentials or provider details.
+func GetQuickstartModels(c *gin.Context) {
+	ctx, ok := authKeyDiscoveryContext(c)
+	if !ok {
+		return
 	}
-	chatNames := make([]string, 0, len(chat))
-	for _, model := range chat {
-		if model.Chat {
-			chatNames = append(chatNames, model.Name)
-		}
+	names, err := service.DiscoverModelNames(ctx, consts.StyleOpenAI, consts.StyleOpenAIRes,
+		consts.StyleOpenAIDecisions, consts.StyleAnthropic, consts.StyleGemini)
+	if err != nil {
+		common.InternalServerError(c, "Failed to discover models")
+		return
 	}
-	common.Success(c, gin.H{"responses": responseNames, "chat": chatNames})
+	common.Success(c, gin.H{
+		"openai-completions": names[consts.StyleOpenAI],
+		"openai-responses":   names[consts.StyleOpenAIRes],
+		"openai-decisions":   names[consts.StyleOpenAIDecisions],
+		"anthropic-messages": names[consts.StyleAnthropic],
+		"google-generative":  names[consts.StyleGemini],
+	})
 }
 
 func GetModelList(c *gin.Context) {

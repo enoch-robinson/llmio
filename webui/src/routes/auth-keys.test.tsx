@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AuthKeysPage from "@/routes/auth-keys"
+import { createAuthKey, updateAuthKey } from "@/lib/api"
+import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"
 import {
   getAuthKeys,
   getModelOptions,
@@ -281,6 +283,84 @@ describe("密钥页 · 有数据", () => {
     await table()
     expect(screen.getAllByText("永久有效").length).toBeGreaterThan(0)
     expect(screen.queryByText("已过期")).not.toBeInTheDocument()
+  })
+
+  it("列表显示精确到期时刻，而不只是日期", async () => {
+    const expiresAt = "2026-06-15T10:30:45.000Z"
+    mocked.getAuthKeys.mockResolvedValue(page([key({ ExpiresAt: expiresAt })]))
+
+    renderPage()
+
+    const list = await table()
+    expect(within(list).getByText(formatExpiryMoment(expiresAt))).toBeInTheDocument()
+    expect(screen.getAllByText(formatExpiryMoment(expiresAt)).length).toBeGreaterThan(0)
+  })
+
+  it("使用次数链接到按 Key ID 过滤的日志，不把 Key 写进地址", async () => {
+    renderPage()
+    const list = await table()
+    const link = within(list).getByRole("link", { name: /查看该 Key 的请求日志/ })
+
+    expect(link).toHaveAttribute("href", "/logs?authKey=7")
+    expect(link).toHaveTextContent("3")
+    expect(link).toHaveAccessibleName(/3 次/)
+    expect(link.getAttribute("href")).not.toContain("sk-abcdef123456")
+    expect(link).not.toHaveTextContent("sk-abcdef123456")
+  })
+
+  it("编辑未修改日期时保留原有到期时刻", async () => {
+    const user = userEvent.setup()
+    const expiresAt = "2026-06-15T10:30:45.000Z"
+    mocked.getAuthKeys.mockResolvedValue(page([key({ ExpiresAt: expiresAt })]))
+    renderPage()
+    const list = await table()
+    const row = within(list).getByText("team-a").closest("tr")!
+    await user.click(within(row).getByRole("button", { name: "编辑" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(/23:59:59/)).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+
+    await waitFor(() =>
+      expect(updateAuthKey).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({ expires_at: expiresAt }),
+      ),
+    )
+  })
+
+  it("新选择日期时按本地日末保存到期时刻", async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await table()
+    await user.click(screen.getByRole("button", { name: "新建 API Key" }))
+    const dialog = await screen.findByRole("dialog")
+    await user.type(within(dialog).getByLabelText("项目名称"), "new-key")
+    await user.click(within(dialog).getByRole("button", { name: /选择日期/ }))
+
+    const cells = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="gridcell"][data-day]'),
+    ).filter(
+      (cell) =>
+        !cell.hasAttribute("data-disabled") &&
+        !cell.hasAttribute("data-hidden") &&
+        !cell.hasAttribute("data-outside"),
+    )
+    const cell = cells[0]
+    expect(cell).toBeDefined()
+    const [year, month, day] = cell.dataset.day!.split("-").map(Number)
+    const expected = localEndOfDayIso(new Date(year, month - 1, day))
+    const dayButton = cell.querySelector("button")
+    expect(dayButton).not.toBeNull()
+    await user.click(dayButton!)
+
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+
+    await waitFor(() =>
+      expect(createAuthKey).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "new-key", expires_at: expected }),
+      ),
+    )
   })
 
   it("搜索按防抖后的词取数，连打三个字符只发一次请求", async () => {

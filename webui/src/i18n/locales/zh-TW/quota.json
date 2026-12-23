@@ -7,6 +7,7 @@
     "remaining": "剩餘 {{n}}%",
     "reset": "{{time}} 重設",
     "official": "官方用量",
+    "pending": "上游暫未傳回有效額度",
     "refresh": "更新 ChatGPT 本機快照",
     "diagnostics": "額度診斷",
     "until": "截至 {{time}}",

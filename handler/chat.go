@@ -238,6 +238,15 @@ func readChatBody(r io.Reader, hint int64) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// Preserve the top-level fields for existing gateway clients while exposing
+// the same failure to SDKs that only read error.type and error.message.
+func subscriptionError(c *gin.Context, status int, kind string, reason error) {
+	c.JSON(status, gin.H{
+		"code": status, "message": reason.Error(),
+		"error": gin.H{"type": kind, "message": reason.Error()},
+	})
+}
+
 func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor service.Processer, style string) {
 	// Content-Length 已经明确超限时直接拒绝，不必先把最多 32 MB 读进内存再报错。
 	// 正确性：超限判据与 MaxBytesReader 完全一致（max 本身是允许的，> max 才拒）；
@@ -413,7 +422,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 			return
 		}
 		if errors.Is(err, chatgpt.ErrForbidden) {
-			common.ErrorWithHttpStatus(c, 403, 403, chatgpt.ErrForbidden.Error())
+			subscriptionError(c, 403, "model_forbidden", chatgpt.ErrForbidden)
 			return
 		}
 		if errors.Is(err, chatgpt.ErrInvalid) {
@@ -421,11 +430,11 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 			return
 		}
 		if errors.Is(err, chatgpt.ErrLimited) {
-			common.ErrorWithHttpStatus(c, 429, 429, chatgpt.ErrLimited.Error())
+			subscriptionError(c, 429, "subscription_limited", chatgpt.ErrLimited)
 			return
 		}
 		if errors.Is(err, chatgpt.ErrUnavailable) {
-			common.ErrorWithHttpStatus(c, 503, 503, chatgpt.ErrUnavailable.Error())
+			subscriptionError(c, 503, "subscription_unavailable", chatgpt.ErrUnavailable)
 			return
 		}
 		var inputErr *service.DecisionInputError

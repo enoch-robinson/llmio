@@ -919,7 +919,7 @@ describe("ChatGPT OAuth 面板 · 本机直接授权", () => {
     }
   })
 
-  it("本机模式保留命令行助手备选与下载", async () => {
+  it("本机模式只呈现本机入口与助手备选，进入助手授权后才展开下载", async () => {
     vi.useFakeTimers()
     try {
       mocked.getChatgptStatus.mockResolvedValueOnce(
@@ -934,6 +934,12 @@ describe("ChatGPT OAuth 面板 · 本机直接授权", () => {
 
       expect(screen.getByRole("button", { name: "本机直接授权" })).toBeInTheDocument()
       expect(screen.getByRole("button", { name: /命令行助手授权/ })).toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: "下载助手" })).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: /命令行助手授权/ }))
+      await act(async () => {})
+      expect(screen.getByText("PAIR-1")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "下载助手" })).toBeInTheDocument()
       fireEvent.click(screen.getByRole("button", { name: "下载助手" }))
       await act(async () => {})
       expect(mocked.fetchChatgptHelper).toHaveBeenCalledWith("llmio-auth-linux-amd64")

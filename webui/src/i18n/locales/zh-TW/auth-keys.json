@@ -58,7 +58,8 @@
     "saving": "儲存中...",
     "save": "儲存",
     "cancel": "取消",
-    "models_load_failed": "模型列表載入失敗"
+    "models_load_failed": "模型列表載入失敗",
+    "expires_hint": "選擇日期後，Key 將在本地時間當天 23:59:59 到期；不修改日期時保留原有到期時刻。"
   },
   "delete_dialog": {
     "title": "確認刪除這個 API Key？",
@@ -71,7 +72,8 @@
     "hide_key": "隱藏 Key",
     "show_key": "顯示 Key",
     "copy_key": "複製 Key",
-    "toggle_status": "切換啟用狀態"
+    "toggle_status": "切換啟用狀態",
+    "view_logs": "查看該 Key 的請求日誌（{{count}} 次）"
   },
   "toast": {
     "copy_success": "已複製到剪貼簿",

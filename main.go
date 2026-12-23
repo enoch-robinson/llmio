@@ -194,6 +194,7 @@ func newRouter(token string) *gin.Engine {
 		api.GET("/models", handler.GetModels)
 		api.GET("/models/select", handler.GetModelList)
 		api.GET("/models/opencode/:id", handler.GetOpenCodeModels)
+		api.GET("/models/quickstart/:id", handler.GetQuickstartModels)
 		api.POST("/models", handler.CreateModel)
 		api.PATCH("/models/order", handler.UpdateModelOrder)
 		api.PUT("/models/:id", handler.UpdateModel)

@@ -1,12 +1,38 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
-import { afterEach, expect, it, vi } from "vitest"
+import { toast } from "sonner"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { ThemeProvider } from "@/components/theme-provider"
 import i18n from "@/i18n"
+import type { GitHubRelease } from "@/lib/api"
 import Layout from "./layout"
 
-vi.mock("@/lib/api", () => ({ getVersion: async () => "dev" }))
+const mockedApi = vi.hoisted(() => ({
+  getVersion: vi.fn<() => Promise<string>>(),
+  checkLatestRelease: vi.fn(),
+}))
+
+vi.mock("@/lib/api", () => mockedApi)
+vi.mock("sonner", () => ({ toast: vi.fn() }))
+
+function release(over: Partial<GitHubRelease> = {}): GitHubRelease {
+  return {
+    tag_name: "v0.10.4-enoch.10",
+    name: "v0.10.4-enoch.10",
+    published_at: "2026-12-23T00:00:00Z",
+    html_url: "https://github.com/enoch-robinson/llmio/releases/tag/v0.10.4-enoch.10",
+    body: "notes",
+    ...over,
+  }
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  mockedApi.getVersion.mockResolvedValue("dev")
+  mockedApi.checkLatestRelease.mockResolvedValue(null)
+  localStorage.clear()
+})
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -21,7 +47,7 @@ async function renderLayout(mobile: boolean) {
 }
 
 it("reflects the initial language and subsequent changes on the document", async () => {
-  expect(document.documentElement.lang).toBe(i18n.resolvedLanguage)
+  await waitFor(() => expect(document.documentElement.lang).toBe(i18n.resolvedLanguage))
   await i18n.changeLanguage("zh-TW")
   expect(document.documentElement.lang).toBe("zh-TW")
   await i18n.changeLanguage("en-US")
@@ -67,4 +93,56 @@ it("keeps navigation open when Escape dismisses the language picker, then closes
   await waitFor(() => expect(language).toHaveFocus())
   await user.click(within(drawer).getByRole("link", { name: "Dashboard" }))
   await waitFor(() => expect(drawer).not.toBeInTheDocument())
+})
+
+it.each(["dev", "sha-0123456789ab"])(
+  "版本 %s 不请求更新检查，也不显示新版本提示",
+  async (version) => {
+    mockedApi.getVersion.mockResolvedValue(version)
+    await renderLayout(false)
+
+    await waitFor(() => expect(mockedApi.getVersion).toHaveBeenCalledTimes(1))
+    await act(async () => { await Promise.resolve() })
+
+    expect(mockedApi.checkLatestRelease).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
+    expect(screen.queryByText(/New version/)).not.toBeInTheDocument()
+  },
+)
+
+it("只有查到 Fork 仓库中真正更新的正式版本才提示", async () => {
+  mockedApi.getVersion.mockResolvedValue("v0.10.4-enoch.9")
+  mockedApi.checkLatestRelease.mockResolvedValue(release({ tag_name: "v0.10.4-enoch.10" }))
+  const user = await renderLayout(false)
+
+  await waitFor(() =>
+    expect(mockedApi.checkLatestRelease).toHaveBeenCalledWith("enoch-robinson", "llmio"),
+  )
+  await waitFor(() =>
+    expect(toast).toHaveBeenCalledWith(
+      "New version v0.10.4-enoch.10 available",
+      expect.objectContaining({ action: expect.anything() }),
+    ),
+  )
+
+  await user.click(screen.getByRole("button", { name: /v0.10.4-enoch\.9/ }))
+  expect(await screen.findByText("New Version Available: v0.10.4-enoch.10")).toBeInTheDocument()
+})
+
+it.each([
+  ["v0.10.4-enoch.9", "v0.10.4-enoch.9"],
+  ["v0.10.4-enoch.10", "v0.10.4-enoch.9"],
+])("当前 %s、最新 %s 不视为有更新也不提示", async (current, latest) => {
+  mockedApi.getVersion.mockResolvedValue(current)
+  mockedApi.checkLatestRelease.mockResolvedValue(release({ tag_name: latest }))
+  await renderLayout(false)
+
+  await waitFor(() =>
+    expect(mockedApi.checkLatestRelease).toHaveBeenCalledWith("enoch-robinson", "llmio"),
+  )
+  await act(async () => { await Promise.resolve() })
+
+  expect(toast).not.toHaveBeenCalled()
+  expect(screen.queryByText(/New version/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/New Version Available/)).not.toBeInTheDocument()
 })

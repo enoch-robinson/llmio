@@ -813,7 +813,6 @@ export function ChatGptOAuthPanel({
                   )}
                 </Button>
               </div>
-              {helperTools}
             </div>
           ) : (
             <div>

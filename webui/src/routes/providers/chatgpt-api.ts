@@ -1,4 +1,5 @@
 import { apiRequest } from "@/lib/api";
+import { redirectToLogin } from "@/lib/login-return";
 
 export const CHATGPT_OAUTH_PROVIDER_TYPE = "chatgpt-oauth";
 
@@ -221,7 +222,7 @@ export async function fetchChatgptHelper(name: string): Promise<Blob> {
   });
 
   if (response.status === 401) {
-    window.location.href = "/login";
+    redirectToLogin();
     throw new Error("Unauthorized");
   }
   if (!response.ok) {

@@ -14,6 +14,7 @@ beforeEach(async () => {
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/" element={<h1>Home</h1>} />
+        <Route path="/logs" element={<h1>Logs</h1>} />
       </Routes>
     </MemoryRouter>
   )
@@ -27,6 +28,14 @@ function submit() {
   fireEvent.click(screen.getByRole("button", { name: "Login" }))
   return input
 }
+
+it.each([["/logs?page=3", "Logs"], ["//external.invalid", "Home"], ["/\\external.invalid", "Home"]])("restores only local pages: %s", async (target, heading) => {
+  sessionStorage.setItem("loginReturn", target)
+  request.mockResolvedValue(Response.json({ code: 200, data: "dev" }))
+  submit()
+  expect(await screen.findByText(heading)).toBeInTheDocument()
+  expect(sessionStorage.getItem("loginReturn")).toBeNull()
+})
 
 it("keeps rejected input for correction without saving or navigating", async () => {
   request.mockResolvedValue(new Response(null, { status: 401 }))

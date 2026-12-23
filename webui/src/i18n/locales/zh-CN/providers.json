@@ -27,7 +27,7 @@
   },
   "delete_dialog": {
     "title": "确定要删除这个提供商吗？",
-    "description": "此操作无法撤销。这将永久删除该提供商。"
+    "description": "删除「{{name}}」将同时移除与它关联的所有模型路由。此操作无法撤销。"
   },
   "form": {
     "add_title": "添加提供商",

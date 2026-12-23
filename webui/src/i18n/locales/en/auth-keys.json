@@ -58,7 +58,8 @@
     "saving": "Saving...",
     "save": "Save",
     "cancel": "Cancel",
-    "models_load_failed": "Failed to load models"
+    "models_load_failed": "Failed to load models",
+    "expires_hint": "After choosing a date, the key expires at 23:59:59 local time on that day. If you leave the date unchanged, the existing expiry time is kept."
   },
   "delete_dialog": {
     "title": "Delete this API Key?",
@@ -71,7 +72,8 @@
     "hide_key": "Hide Key",
     "show_key": "Show Key",
     "copy_key": "Copy Key",
-    "toggle_status": "Toggle Status"
+    "toggle_status": "Toggle Status",
+    "view_logs": "View request logs for this key ({{count}} uses)"
   },
   "toast": {
     "copy_success": "Copied to clipboard",

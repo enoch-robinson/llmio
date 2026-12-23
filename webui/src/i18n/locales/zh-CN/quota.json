@@ -7,6 +7,7 @@
     "remaining": "剩余 {{n}}%",
     "reset": "{{time}} 重置",
     "official": "官方用量",
+    "pending": "上游暂未返回有效额度",
     "refresh": "更新 ChatGPT 本地快照",
     "diagnostics": "额度诊断",
     "until": "截至 {{time}}",

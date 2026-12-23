@@ -157,6 +157,7 @@ describe("ChatGPT 订阅余量", () => {
     vi.mocked(getChatgptQuota).mockResolvedValue({ authorized_at: now, quota: { windows: [] } })
     render(<QuotaPage />)
     await user.click(await screen.findByText("额度诊断"))
+    expect(screen.getByText("上游暂未返回有效额度")).toBeVisible()
     expect(screen.queryByRole("meter")).toBeNull()
     vi.mocked(getChatgptQuota).mockResolvedValueOnce({ authorized_at: now, quota: {
       windows: [], diagnostics: {

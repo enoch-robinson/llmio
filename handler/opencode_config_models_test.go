@@ -42,7 +42,13 @@ func setupOpenCodeModelsDB(t *testing.T) {
 	}
 	prev := models.DB
 	models.DB = db
-	t.Cleanup(func() { models.DB = prev })
+	t.Cleanup(func() {
+		models.DB = prev
+		sqlDB, err := db.DB()
+		if err == nil {
+			sqlDB.Close()
+		}
+	})
 }
 
 func seedOpenCodeProvider(t *testing.T, name, typ string) models.Provider {
@@ -88,19 +94,24 @@ func seedOpenCodeRoute(t *testing.T, modelID, providerID uint, providerModel str
 	return route
 }
 
-func requestOpenCodeModels(t *testing.T, id string) (*httptest.ResponseRecorder, openCodeModelsResponse) {
+func requestCatalog(t *testing.T, id string, handler gin.HandlerFunc, response any) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: id}}
 	c.Request = httptest.NewRequest("GET", "/api/models/opencode/"+id, nil)
-	GetOpenCodeModels(c)
-
-	var resp openCodeModelsResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+	handler(c)
+	if err := json.Unmarshal(w.Body.Bytes(), response); err != nil {
 		t.Fatalf("decode response: %v; body=%s", err, w.Body.String())
 	}
+	return w
+}
+
+func requestOpenCodeModels(t *testing.T, id string) (*httptest.ResponseRecorder, openCodeModelsResponse) {
+	t.Helper()
+	var resp openCodeModelsResponse
+	w := requestCatalog(t, id, GetOpenCodeModels, &resp)
 	return w, resp
 }
 
@@ -196,7 +207,12 @@ func TestGetOpenCodeModelsRejectsUnavailableKeys(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			var quickstart openCodeModelsResponse
+			q := requestCatalog(t, tc.id, GetQuickstartModels, &quickstart)
 			w, resp := requestOpenCodeModels(t, tc.id)
+			if quickstart.Code != resp.Code || quickstart.Message != resp.Message || strings.Contains(q.Body.String(), "sk-") {
+				t.Fatal("quickstart must reject the same unavailable keys without returning secrets")
+			}
 			if resp.Code == 200 {
 				t.Fatalf("expected rejection, body=%s", w.Body.String())
 			}
@@ -207,6 +223,42 @@ func TestGetOpenCodeModelsRejectsUnavailableKeys(t *testing.T) {
 				t.Fatalf("rejection must not leak secret: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+func TestGetQuickstartModels(t *testing.T) {
+	setupOpenCodeModelsDB(t)
+	for i, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes, consts.StyleAnthropic,
+		consts.StyleGemini, consts.StyleOpenAIDecisions, consts.StyleChatGPT} {
+		p := seedOpenCodeProvider(t, style, style)
+		m := seedOpenCodeModel(t, style, 10-i)
+		seedOpenCodeRoute(t, m.ID, p.ID, style, true)
+	}
+	all := seedOpenCodeAuthKey(t, "all", "sk-all", true, nil, true, nil)
+	device := seedOpenCodeAuthKey(t, "device", "sk-device", true, nil, false, []string{consts.StyleOpenAI})
+	for _, key := range []models.AuthKey{all, device} {
+		var resp struct {
+			Code int
+			Data map[string][]string
+		}
+		w := requestCatalog(t, uintString(key.ID), GetQuickstartModels, &resp)
+		if resp.Code != 200 || len(resp.Data) != 5 || strings.Contains(w.Body.String(), "sk-") || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("unexpected catalog for %s", key.Name)
+		}
+		for format, want := range map[string][]string{
+			"openai-completions": {consts.StyleOpenAI, consts.StyleAnthropic},
+			"openai-responses":   {consts.StyleOpenAIRes},
+			"openai-decisions":   {consts.StyleOpenAIDecisions},
+			"anthropic-messages": {consts.StyleOpenAI, consts.StyleAnthropic},
+			"google-generative":  {consts.StyleGemini},
+		} {
+			if key.ID == device.ID {
+				want = slices.DeleteFunc(want, func(s string) bool { return s != consts.StyleOpenAI })
+			}
+			if got := resp.Data[format]; got == nil || !slices.Equal(got, want) {
+				t.Errorf("%s %s: got %v, want %v", key.Name, format, got, want)
+			}
+		}
 	}
 }
 
