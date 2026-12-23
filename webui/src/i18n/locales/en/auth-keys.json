@@ -51,6 +51,7 @@
     "io_log_label": "Record IO",
     "models_label": "Model Permissions",
     "allow_all_label": "Unrestricted",
+    "allow_all_hint": "This key can use all current and future models, including those that consume ChatGPT subscription limits.",
     "search_model_placeholder": "Search models",
     "no_model_match": "No matching models",
     "expires_label": "Expires At (optional)",

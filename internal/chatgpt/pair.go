@@ -29,11 +29,17 @@ func (m *Manager) clearPairLocked() {
 }
 
 func (m *Manager) Pair() string {
+	code, _ := m.PairWithExpiry()
+	return code
+}
+
+// PairWithExpiry returns the deadline of this exact pairing attempt.
+func (m *Manager) PairWithExpiry() (string, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.clearPairLocked()
 	m.pending = &pair{until: time.Now().Add(5 * time.Minute), code: rand.Text()}
-	return m.pending.code
+	return m.pending.code, m.pending.until
 }
 
 func (m *Manager) Cancel() {

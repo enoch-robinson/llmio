@@ -15,7 +15,7 @@ import (
 )
 
 var ErrLimited = errors.New("ChatGPT subscription rate limited")
-var ErrForbidden = errors.New("ChatGPT requires a device key with explicit model access")
+var ErrForbidden = errors.New("ChatGPT requires an API key with full or explicit model access")
 var ErrInvalid = errors.New("invalid ChatGPT request")
 var ErrRestricted = errors.New("ChatGPT plan access restricted; check account eligibility and workspace policy")
 var ErrResponse = errors.New("ChatGPT upstream response failed")

@@ -856,6 +856,8 @@ export default function AuthKeysPage() {
                             <div className="flex items-center gap-2 text-sm">
                               <span className="text-muted-foreground">{t('form.allow_all_label')}</span>
                               <Checkbox
+                                aria-label={t('form.allow_all_label')}
+                                aria-describedby={allowAll ? "all-models-hint" : undefined}
                                 checked={allowAllField.value}
                                 onCheckedChange={(checked) => allowAllField.onChange(checked === true)}
                               />
@@ -864,6 +866,11 @@ export default function AuthKeysPage() {
                         )}
                       />
                     </div>
+                    {allowAll && (
+                      <p id="all-models-hint" className="text-xs text-muted-foreground">
+                        {t("form.allow_all_hint")}
+                      </p>
+                    )}
                     <FormControl>
                       <div className="space-y-3">
                         <Input

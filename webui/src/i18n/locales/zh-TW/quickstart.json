@@ -1,5 +1,24 @@
 {
   "title": "開發者快速開始",
+  "setup": {
+    "title": "快速建立模型與金鑰",
+    "description": "建立或重用 ChatGPT 模型對應，為用戶端產生獨立的 API Key。",
+    "upstream": "上游模型",
+    "alias": "對外模型名稱",
+    "alias_hint": "用戶端請求時填寫的名稱，預設使用上游模型 ID。",
+    "name": "金鑰名稱",
+    "duplicate": "已有同名金鑰，請換一個名稱。",
+    "permission": "新金鑰僅允許存取此模型。",
+    "conflict": "同名模型已有其他設定，請更換對外模型名稱。",
+    "failed": "建立失敗：{{message}}",
+    "create": "建立模型與金鑰",
+    "success": "建立成功",
+    "protocols": "將以下資訊填入用戶端。建議使用 OpenAI Responses，也支援 Chat Completions 相容模式。",
+    "save": "請妥善保存金鑰。關閉視窗後會清除此處顯示的金鑰。",
+    "show": "顯示金鑰",
+    "hide": "隱藏金鑰",
+    "done": "完成"
+  },
   "subtitle": "選擇金鑰和 API 格式，查看可用模型。",
   "left": {
     "title": "連線設定"

@@ -1,5 +1,24 @@
 {
   "title": "开发者快速开始",
+  "setup": {
+    "title": "快速创建模型与密钥",
+    "description": "创建或复用 ChatGPT 模型映射，为客户端生成独立的 API Key。",
+    "upstream": "上游模型",
+    "alias": "对外模型名",
+    "alias_hint": "客户端请求时填写的名称，默认使用上游模型 ID。",
+    "name": "密钥名称",
+    "duplicate": "已有同名密钥，请换一个名称。",
+    "permission": "新密钥仅允许访问此模型。",
+    "conflict": "同名模型已有其他配置，请更换对外模型名。",
+    "failed": "创建失败：{{message}}",
+    "create": "创建模型与密钥",
+    "success": "创建成功",
+    "protocols": "将以下信息填入客户端。推荐使用 OpenAI Responses，也支持 Chat Completions 兼容模式。",
+    "save": "请妥善保存密钥。关闭窗口后会清除本次显示的密钥。",
+    "show": "显示密钥",
+    "hide": "隐藏密钥",
+    "done": "完成"
+  },
   "subtitle": "选择密钥和 API 格式，查看可用模型。",
   "left": {
     "title": "连接配置"

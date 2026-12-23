@@ -91,16 +91,27 @@
     "connecting": "正在發起授權...",
     "pairing": {
       "title": "等待完成授權",
-      "desc": "在瀏覽器所在電腦執行 llmio-auth，選擇目前閘道位址，並依提示輸入一次性配對碼（5 分鐘內有效），助手會引導完成官方授權。",
-      "code_label": "一次性配對碼",
-      "command_label": "執行指令",
+      "desc": "請在目前瀏覽器所在的電腦上操作。已有助手可略過下載。",
+      "step_download": "1. 下載命令列助手",
+      "step_command": "2. 執行指令",
+      "step_code": "3. 輸入配對碼",
+      "copied": "已複製",
+      "expired_title": "配對碼已過期",
+      "expired_desc": "未確認到新的授權，請重新發起授權取得新的配對碼。",
+      "expired": "配對碼已過期，請重新發起授權。",
+      "retry": "重新發起授權",
+      "expires_in": "配對碼剩餘有效時間：{{time}}",
+      "expiring_soon": "配對碼即將過期：{{time}}",
+      "not_completed_claimed": "授權未完成，請重新發起授權。",
+      "command_hint": "在下載目錄開啟終端機（Windows 使用 PowerShell），執行以下指令。",
+      "code_hint": "依提示輸入配對碼，再用瀏覽器開啟終端機顯示的本機連結，完成 ChatGPT 授權。",
       "copy_code": "複製配對碼",
       "copy_command": "複製指令",
-      "waiting": "等待授權完成，狀態會自動重新整理…",
+      "waiting": "授權成功後，頁面會自動重新整理。",
       "cancel": "取消授權",
       "cancelling": "取消中...",
       "not_completed": "授權未完成（已取消或已過期），請重新發起授權。",
-      "restart_hint": "一次性配對碼已由助手領取；如授權未完成或失敗，請重新發起授權取得新的配對碼。"
+      "restart_hint": "助手已收到一次性配對碼。請在瀏覽器中開啟終端機顯示的本機連結完成授權。如果授權失敗，請重新發起授權。"
     },
     "fields": {
       "email": "帳號",
@@ -192,29 +203,7 @@
       "download_failed": "下載助手失敗：{{message}}"
     },
     "quick_setup": {
-      "open": "快速設定",
-      "title": "快速設定 OpenCode 裝置",
-      "description": "選擇上游模型並建立獨立裝置金鑰；新金鑰僅在本對話框內顯示，關閉後清除。",
-      "upstream_label": "上游模型",
-      "upstream_placeholder": "選擇上游模型",
-      "upstream_hint": "來自目前同步的 ChatGPT 可用模型目錄。",
-      "model_label": "邏輯模型名稱",
-      "model_hint": "預設 personal-code；同一邏輯模型可給其他新裝置使用。",
-      "device_label": "裝置識別",
-      "device_hint": "預設 opencode；每個新裝置會取得獨立金鑰。",
-      "required": "請填寫上游模型、邏輯模型名稱與裝置識別。",
-      "key_label": "裝置金鑰（{{model}} / {{device}}）",
-      "copy_key": "複製金鑰",
-      "key_clear_hint": "裝置金鑰僅在本對話框記憶體中顯示，不會寫入瀏覽器儲存，也不會出現在 OpenCode 設定預覽中；關閉對話框後清除。",
-      "create_and_copy": "一鍵建立並複製裝置金鑰",
-      "creating": "正在建立...",
-      "create_success": "裝置金鑰已建立並複製",
-      "create_failed": "建立裝置金鑰失敗：{{message}}",
-      "generate_config": "產生 OpenCode 設定",
-      "loading_models": "正在載入模型可見性...",
-      "load_models_failed": "載入 OpenCode 模型失敗：{{message}}",
-      "key_name": "{{model}} · {{device}}",
-      "close": "關閉"
+      "open": "快速建立模型與金鑰"
     },
     "details": {
       "title": "詳細資訊"

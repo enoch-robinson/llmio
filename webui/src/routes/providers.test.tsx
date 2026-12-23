@@ -310,7 +310,7 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     await user.click(within(list).getByRole("button", { name: "管理账号" }))
     const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText("a***@example.com")).toBeInTheDocument()
-    expect(within(dialog).getByRole("button", { name: "快速配置" })).toBeInTheDocument()
+    expect(within(dialog).getByRole("button", { name: "快速创建模型与密钥" })).toBeInTheDocument()
     expect(within(dialog).getByRole("link", { name: "查看额度" })).toHaveAttribute("href", "/quota")
     expect(within(dialog).getByRole("link", { name: "用量分析" })).toHaveAttribute(
       "href",

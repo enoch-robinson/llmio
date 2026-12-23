@@ -1,36 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Copy, KeyRound } from "lucide-react";
+import { Copy, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 
-import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { getOpenCodeModels, type OpenCodeModels } from "@/lib/api";
+import { getAuthKeysList } from "@/lib/api";
 import { copyToClipboard } from "@/lib/utils";
-
-import {
-  setupChatgpt,
-  type ChatgptSetupResponse,
-  type ChatgptStatus,
-} from "./chatgpt-api";
+import { setupChatgpt, type ChatgptSetupResponse, type ChatgptStatus } from "./chatgpt-api";
 
 type Props = {
   open: boolean;
@@ -38,323 +23,152 @@ type Props = {
   onOpenChange: (open: boolean) => void;
 };
 
-type OpenCodeState = {
-  keyId: number;
-  keyName: string;
-  keyModels: string[];
-  models: OpenCodeModels;
-  error: string | null;
-};
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+export function ChatgptQuickSetupDialog({ open, status, onOpenChange }: Props) {
+  // Unmount on close or account change so a late response cannot reveal an old key.
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      {open && <SetupContent key={status.authorized_at} status={status} onClose={() => onOpenChange(false)} />}
+    </Dialog>
+  );
 }
 
-export function ChatgptQuickSetupDialog({ open, status, onOpenChange }: Props) {
-  const { t } = useTranslation("providers");
-  const models = useMemo(() => status.models ?? [], [status.models]);
-
-  const [upstream, setUpstream] = useState("");
-  const [model, setModel] = useState("personal-code");
-  const [device, setDevice] = useState("opencode");
+function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () => void }) {
+  const { t } = useTranslation(["quickstart", "common"]);
+  const models = status.models ?? [];
+  const [selected, setSelected] = useState("");
+  const upstream = models.find((item) => item.id === selected)?.id ?? models[0]?.id ?? "";
+  const [alias, setAlias] = useState<string>();
+  const model = (alias ?? upstream).trim();
+  const [names, setNames] = useState<Set<string>>();
+  const [device, setDevice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ChatgptSetupResponse | null>(null);
-  const [configBusy, setConfigBusy] = useState(false);
-  const [openCode, setOpenCode] = useState<OpenCodeState | null>(null);
-
-  const setupSeqRef = useRef(0);
-  const configSeqRef = useRef(0);
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
-
-  const resetSetupState = useCallback(() => {
-    setupSeqRef.current += 1;
-    setResult(null);
-    setError(null);
-    setBusy(false);
-    setConfigBusy(false);
-  }, []);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<ChatgptSetupResponse>();
 
   useEffect(() => {
-    if (open) {
-      setupSeqRef.current += 1;
-      configSeqRef.current += 1;
-      setModel("personal-code");
-      setDevice("opencode");
-      setUpstream(modelsRef.current[0]?.id ?? "");
-      setResult(null);
-      setError(null);
-      setBusy(false);
-      setConfigBusy(false);
-    } else {
-      setupSeqRef.current += 1;
-      configSeqRef.current += 1;
-      setResult(null);
-      setError(null);
-      setBusy(false);
-      setConfigBusy(false);
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    if (!models.some((item) => item.id === upstream)) {
-      setUpstream(models[0]?.id ?? "");
-    }
-  }, [open, models, upstream]);
-
-  useEffect(() => () => {
-    setupSeqRef.current += 1;
-    configSeqRef.current += 1;
-  }, []);
-
-  const loadConfigModels = useCallback(async (keyId: number, keyName: string, keyModels: string[]) => {
-    const seq = ++configSeqRef.current;
-    setConfigBusy(true);
-    try {
-      const nextModels = await getOpenCodeModels(keyId);
-      if (seq !== configSeqRef.current) return;
-      setOpenCode({ keyId, keyName, keyModels, models: nextModels, error: null });
-      setupSeqRef.current += 1;
-      setResult(null);
-      onOpenChange(false);
-    } catch (err) {
-      if (seq !== configSeqRef.current) return;
-      const message = errorMessage(err);
-      setError(t("chatgpt.quick_setup.load_models_failed", { message }));
-      toast.error(t("chatgpt.quick_setup.load_models_failed", { message }));
-    } finally {
-      if (seq === configSeqRef.current) setConfigBusy(false);
-    }
-  }, [onOpenChange, t]);
-
-  const handleCreate = async () => {
-    if (busy || configBusy || result) return;
-    const nextUpstream = upstream.trim();
-    const nextModel = model.trim();
-    const nextDevice = device.trim();
-    if (!nextUpstream || !nextModel || !nextDevice) {
-      setError(t("chatgpt.quick_setup.required"));
-      return;
-    }
-
-    const seq = ++setupSeqRef.current;
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    try {
-      const created = await setupChatgpt({
-        upstream: nextUpstream,
-        model: nextModel,
-        device: nextDevice,
-        authorized_at: status.authorized_at,
-      });
-      if (seq !== setupSeqRef.current) return;
-      setResult(created);
-      try {
-        await copyToClipboard(created.key);
-        if (seq === setupSeqRef.current) {
-          toast.success(t("chatgpt.quick_setup.create_success"));
-        }
-      } catch {
-        if (seq === setupSeqRef.current) {
-          toast.error(t("chatgpt.toast.copy_failed"));
-        }
-      }
-    } catch (err) {
-      if (seq !== setupSeqRef.current) return;
-      const message = errorMessage(err);
-      setError(t("chatgpt.quick_setup.create_failed", { message }));
-      toast.error(t("chatgpt.quick_setup.create_failed", { message }));
-    } finally {
-      if (seq === setupSeqRef.current) setBusy(false);
-    }
-  };
-
-  const handleCopyKey = async () => {
-    if (!result) return;
-    try {
-      await copyToClipboard(result.key);
-      toast.success(t("chatgpt.toast.copy_success"));
-    } catch {
-      toast.error(t("chatgpt.toast.copy_failed"));
-    }
-  };
-
-  const handleGenerateConfig = () => {
-    if (!result || configBusy) return;
-    void loadConfigModels(
-      result.key_id,
-      t("chatgpt.quick_setup.key_name", {
-        model: result.model,
-        device: result.device,
-      }),
-      [result.model]
-    );
-  };
-
-  const retryConfigModels = useCallback(() => {
-    if (!openCode) return;
-    const seq = ++configSeqRef.current;
-    setOpenCode((current) => current ? { ...current, error: null } : current);
-    void getOpenCodeModels(openCode.keyId).then((nextModels) => {
-      if (seq !== configSeqRef.current) return;
-      setOpenCode((current) => current && current.keyId === openCode.keyId
-        ? { ...current, models: nextModels, error: null }
-        : current);
-    }).catch((err) => {
-      if (seq !== configSeqRef.current) return;
-      const message = errorMessage(err);
-      setOpenCode((current) => current && current.keyId === openCode.keyId
-        ? { ...current, error: message }
-        : current);
+    let active = true;
+    void getAuthKeysList().then((keys) => {
+      if (!active) return;
+      const existing = new Set(keys.map((key) => key.name));
+      setNames(existing);
+      let index = 1;
+      const candidate = () => `ChatGPT-${String(index).padStart(2, "0")}`;
+      while (existing.has(candidate())) index++;
+      setDevice(candidate());
+    }).catch(() => {
+      // Names are labels, not credentials. Allow manual entry if suggestions fail.
+      if (active) setNames(new Set());
     });
-  }, [openCode]);
+    return () => { active = false; };
+  }, []);
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) {
-      resetSetupState();
-      configSeqRef.current += 1;
+  const duplicate = names?.has(device.trim());
+  const canCreate = upstream && model && device.trim() && !duplicate && !busy;
+  async function create() {
+    if (!canCreate) return;
+    setBusy(true);
+    setError("");
+    try {
+      setResult(await setupChatgpt({
+        upstream, model, device: device.trim(), authorized_at: status.authorized_at,
+      }));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message.includes("Model conflicts with existing configuration")
+        ? t("setup.conflict") : t("setup.failed", { message }));
+    } finally {
+      setBusy(false);
     }
-    onOpenChange(nextOpen);
-  };
+  }
 
   return (
-    <>
-      <Dialog open={open} onOpenChange={handleOpenChange}>
-        <DialogContent className="grid-cols-1 sm:max-w-lg [overflow-wrap:anywhere]">
-          <DialogHeader>
-            <DialogTitle>{t("chatgpt.quick_setup.title")}</DialogTitle>
-            <DialogDescription>{t("chatgpt.quick_setup.description")}</DialogDescription>
-          </DialogHeader>
-
-          <div className="min-w-0 space-y-4">
-            <div className="space-y-1">
-              <Label htmlFor="chatgpt-setup-upstream">{t("chatgpt.quick_setup.upstream_label")}</Label>
-              <Select value={upstream} onValueChange={setUpstream}>
-                <SelectTrigger id="chatgpt-setup-upstream" className="w-full">
-                  <SelectValue placeholder={t("chatgpt.quick_setup.upstream_placeholder")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {models.map((item) => (
-                    <SelectItem key={item.id} value={item.id}>
-                      {item.name || item.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">{t("chatgpt.quick_setup.upstream_hint")}</p>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="chatgpt-setup-model">{t("chatgpt.quick_setup.model_label")}</Label>
-                <Input
-                  id="chatgpt-setup-model"
-                  value={model}
-                  onChange={(event) => setModel(event.target.value)}
-                  className="font-mono"
-                />
-                <p className="text-xs text-muted-foreground">{t("chatgpt.quick_setup.model_hint")}</p>
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="chatgpt-setup-device">{t("chatgpt.quick_setup.device_label")}</Label>
-                <Input
-                  id="chatgpt-setup-device"
-                  value={device}
-                  onChange={(event) => setDevice(event.target.value)}
-                  className="font-mono"
-                />
-                <p className="text-xs text-muted-foreground">{t("chatgpt.quick_setup.device_hint")}</p>
-              </div>
-            </div>
-
-            {error ? (
-              <p role="alert" className="text-sm text-status-critical-ink">{error}</p>
-            ) : null}
-
-            {result ? (
-              <div className="space-y-2 rounded-md border bg-muted/20 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-medium text-muted-foreground">
-                    {t("chatgpt.quick_setup.key_label", { model: result.model, device: result.device })}
-                  </p>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleCopyKey()}
-                  >
-                    <Copy className="size-3.5" aria-hidden="true" />
-                    {t("chatgpt.quick_setup.copy_key")}
-                  </Button>
-                </div>
-                <code className="block break-all rounded bg-background px-2 py-1 font-mono text-xs">
-                  {result.key}
-                </code>
-                <p className="text-xs text-muted-foreground">{t("chatgpt.quick_setup.key_clear_hint")}</p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={configBusy || busy}
-                  onClick={handleGenerateConfig}
-                >
-                  {configBusy ? (
-                    <Spinner aria-label={t("chatgpt.quick_setup.loading_models")} />
-                  ) : (
-                    <KeyRound className="size-3.5" aria-hidden="true" />
-                  )}
-                  {configBusy
-                    ? t("chatgpt.quick_setup.loading_models")
-                    : t("chatgpt.quick_setup.generate_config")}
-                </Button>
-              </div>
-            ) : null}
-          </div>
-
+    <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]">
+      <DialogHeader>
+        <DialogTitle>{t(result ? "setup.success" : "setup.title")}</DialogTitle>
+        <DialogDescription>{t(result ? "setup.protocols" : "setup.description")}</DialogDescription>
+      </DialogHeader>
+      {result ? (
+        <>
+          <ConnectionField label="Base URL" value={`${window.location.origin}/v1`} />
+          <ConnectionField label="API Key" value={result.key} secret />
+          <ConnectionField label={t("controls.model")} value={result.model} />
+          <p className="text-sm text-muted-foreground">{t("setup.save")}</p>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
-              {t("chatgpt.quick_setup.close")}
-            </Button>
-            <Button
-              type="button"
-              disabled={
-                busy || configBusy || result !== null ||
-                !upstream || !model.trim() || !device.trim()
-              }
-              onClick={() => void handleCreate()}
-            >
-              {busy ? (
-                <Spinner aria-label={t("chatgpt.quick_setup.creating")} />
-              ) : (
-                <Copy className="size-3.5" aria-hidden="true" />
-              )}
-              {busy ? t("chatgpt.quick_setup.creating") : t("chatgpt.quick_setup.create_and_copy")}
-            </Button>
+            <Button asChild variant="outline"><a href="/models">{t("state.manage_models")}</a></Button>
+            <Button asChild variant="outline"><a href="/auth-keys">{t("state.manage_keys")}</a></Button>
+            <Button onClick={onClose}>{t("setup.done")}</Button>
           </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </>
+      ) : (
+        <>
+          <div className="space-y-2">
+            <Label htmlFor="setup-upstream">{t("setup.upstream")}</Label>
+            <Select value={upstream} disabled={busy} onValueChange={(id) => {
+              setSelected(id);
+              setError("");
+            }}>
+              <SelectTrigger id="setup-upstream" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {models.map(({ id, name }) => <SelectItem key={id} value={id}>{name || id}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="setup-model">{t("setup.alias")}</Label>
+            <Input id="setup-model" value={alias ?? upstream} disabled={busy}
+              onChange={(event) => { setAlias(event.target.value); setError(""); }} />
+            <p className="text-xs text-muted-foreground">{t("setup.alias_hint")}</p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="setup-key">{t("setup.name")}</Label>
+            <Input id="setup-key" value={device} disabled={!names || busy}
+              placeholder={!names ? t("state.loading_keys") : "ChatGPT-01"}
+              onChange={(event) => { setDevice(event.target.value); setError(""); }} />
+            {duplicate && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.duplicate")}</p>}
+          </div>
+          <div className="space-y-1 rounded-md border bg-muted/20 p-3 text-sm">
+            <p className="font-mono">{model || "—"} → {upstream}</p>
+            <p className="text-muted-foreground">{t("setup.permission")}</p>
+          </div>
+          {error && <p role="alert" className="text-sm text-status-critical-ink">{error}</p>}
+          <DialogFooter>
+            <Button variant="outline" onClick={onClose}>{t("common:actions.cancel")}</Button>
+            <Button disabled={!canCreate} onClick={create}>{busy && <Spinner />}{t("setup.create")}</Button>
+          </DialogFooter>
+        </>
+      )}
+    </DialogContent>
+  );
+}
 
-      {openCode ? (
-        <OpenCodeConfigDialog
-          key={openCode.keyId}
-          open
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) {
-              configSeqRef.current += 1;
-              setOpenCode(null);
-            }
-          }}
-          keyName={openCode.keyName}
-          allowAll={false}
-          keyModels={openCode.keyModels}
-          availableModels={openCode.models}
-          modelsError={openCode.error}
-          onRetryModels={retryConfigModels}
-        />
-      ) : null}
-    </>
+function ConnectionField({ label, value, secret }: { label: string; value: string; secret?: boolean }) {
+  const { t } = useTranslation(["quickstart", "common"]);
+  const [visible, setVisible] = useState(false);
+  async function copy() {
+    try {
+      await copyToClipboard(value);
+      toast.success(t("toast.copy_success"));
+    } catch {
+      toast.error(t("toast.copy_failed"));
+    }
+  }
+  return (
+    <div className="space-y-1.5">
+      <p className="text-sm font-medium">{label}</p>
+      <div className="flex items-center rounded-md border bg-muted/20 px-2 py-1">
+        <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-sm">
+          {secret && !visible ? "••••••••••••" : value}
+        </code>
+        {secret && (
+          <Button variant="ghost" size="icon" aria-label={t(visible ? "setup.hide" : "setup.show")}
+            onClick={() => setVisible(!visible)}>
+            {visible ? <EyeOff /> : <Eye />}
+          </Button>
+        )}
+        <Button variant="ghost" size="icon" aria-label={`${t("common:actions.copy")} ${label}`} onClick={copy}>
+          <Copy />
+        </Button>
+      </div>
+    </div>
   );
 }

@@ -81,7 +81,10 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))
-	group.POST("/pair", func(c *gin.Context) { common.Success(c, gin.H{"code": m.Pair()}) })
+	group.POST("/pair", func(c *gin.Context) {
+		code, expiresAt := m.PairWithExpiry()
+		common.Success(c, gin.H{"code": code, "expires_at": expiresAt})
+	})
 	group.DELETE("/pair", func(c *gin.Context) { m.Cancel(); common.Success(c, nil) })
 	for path, action := range map[string]func(*gin.Context) error{
 		"/sync":    func(c *gin.Context) error { return m.Sync(c.Request.Context()) },

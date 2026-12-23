@@ -235,7 +235,9 @@ describe("密钥页 · 错误", () => {
     await within(dialog).findByText("模型列表加载失败")
 
     // 新 Key 默认"无限制"，那一区是 pointer-events-none，先解开再点重试
-    await user.click(within(dialog).getByRole("checkbox"))
+    expect(within(dialog).getByText(/ChatGPT 订阅额度/)).toBeInTheDocument()
+    await user.click(within(dialog).getByRole("checkbox", { name: "无限制" }))
+    expect(within(dialog).queryByText(/ChatGPT 订阅额度/)).not.toBeInTheDocument()
     mocked.getModelOptions.mockResolvedValue([model()])
     await user.click(within(dialog).getByRole("button", { name: /重试/ }))
 

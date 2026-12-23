@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { toast } from "sonner"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -13,11 +13,6 @@ vi.mock("@/routes/providers/chatgpt-api", () => ({
   syncChatgpt: vi.fn(),
   disconnectChatgpt: vi.fn(),
   fetchChatgptHelper: vi.fn(),
-  setupChatgpt: vi.fn(),
-}))
-
-vi.mock("@/lib/api", () => ({
-  getOpenCodeModels: vi.fn(),
 }))
 
 vi.mock("@/lib/utils", async (importOriginal) => {
@@ -32,7 +27,6 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }))
 
-import { getOpenCodeModels } from "@/lib/api"
 import { copyToClipboard } from "@/lib/utils"
 import { ChatGptOAuthPanel } from "@/routes/providers/chatgpt-oauth-panel"
 import {
@@ -43,7 +37,6 @@ import {
   fetchChatgptHelper,
   getChatgptStatus,
   refreshChatgpt,
-  setupChatgpt,
   syncChatgpt,
   type ChatgptStatus,
 } from "@/routes/providers/chatgpt-api"
@@ -57,8 +50,6 @@ const mocked = {
   syncChatgpt: vi.mocked(syncChatgpt),
   disconnectChatgpt: vi.mocked(disconnectChatgpt),
   fetchChatgptHelper: vi.mocked(fetchChatgptHelper),
-  setupChatgpt: vi.mocked(setupChatgpt),
-  getOpenCodeModels: vi.mocked(getOpenCodeModels),
   copyToClipboard: vi.mocked(copyToClipboard),
 }
 
@@ -109,16 +100,6 @@ beforeEach(async () => {
   mocked.syncChatgpt.mockResolvedValue(undefined)
   mocked.disconnectChatgpt.mockResolvedValue(undefined)
   mocked.fetchChatgptHelper.mockResolvedValue(new Blob(["helper"]))
-  mocked.setupChatgpt.mockResolvedValue({
-    key_id: 9,
-    key: "sk-device-secret",
-    model: "personal-code",
-    device: "opencode",
-  })
-  mocked.getOpenCodeModels.mockResolvedValue({
-    responses: ["personal-code"],
-    chat: ["personal-code"],
-  })
   mocked.copyToClipboard.mockResolvedValue(undefined)
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
@@ -229,7 +210,7 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
 
     expect(await screen.findByText("已连接")).toBeInTheDocument()
     expect(screen.getByText("a***@example.com")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "快速配置" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "快速创建模型与密钥" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "刷新凭据" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "同步模型" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "解除授权" })).toBeInTheDocument()
@@ -403,7 +384,9 @@ describe("ChatGPT OAuth 面板 · 弹窗", () => {
         />
       )
       await act(async () => {})
-      expect(screen.getByRole("dialog")).toBeInTheDocument()
+      const dialog = screen.getByRole("dialog")
+      expect(dialog).toBeInTheDocument()
+      expect(dialog).toHaveClass("grid-cols-1")
       expect(screen.getByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
 
       fireEvent.click(screen.getByRole("button", { name: "连接 ChatGPT" }))
@@ -822,6 +805,7 @@ describe("ChatGPT OAuth 面板 · 本机直接授权", () => {
       fireEvent.click(screen.getByRole("button", { name: "本机直接授权" }))
       await act(async () => {})
 
+      expect(screen.queryByText("未连接")).not.toBeInTheDocument()
       expect(mocked.createChatgptLocalLogin).toHaveBeenCalledTimes(1)
       const link = screen.getByRole("link", { name: "在新标签页打开官方授权" })
       expect(link).toHaveAttribute(
@@ -1037,56 +1021,7 @@ describe("ChatGPT OAuth 面板 · 助手下载与平台命令", () => {
   })
 })
 
-describe("ChatGPT OAuth 面板 · 快速配置", () => {
-  it("一键创建设备密钥并复制，密钥不写入本地存储，关闭后清理", async () => {
-    const user = userEvent.setup()
-    mocked.getChatgptStatus.mockResolvedValue(
-      status({
-        connected: true,
-        provider_id: 42,
-        status: "connected",
-        authorized_at: "2026-12-22T09:00:00Z",
-        models: [{ id: "gpt-5", name: "GPT-5" }],
-      })
-    )
-    render(<ChatGptOAuthPanel />)
-
-    await user.click(await screen.findByRole("button", { name: "快速配置" }))
-    const dialog = await screen.findByRole("dialog")
-    expect(within(dialog).getByLabelText("逻辑模型名")).toHaveValue("personal-code")
-    expect(within(dialog).getByLabelText("设备标识")).toHaveValue("opencode")
-
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem")
-    try {
-      await user.click(within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ }))
-      await waitFor(() =>
-        expect(mocked.setupChatgpt).toHaveBeenCalledWith({
-          upstream: "gpt-5",
-          model: "personal-code",
-          device: "opencode",
-          authorized_at: "2026-12-22T09:00:00Z",
-        })
-      )
-      await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledWith("sk-device-secret"))
-      expect(await within(dialog).findByText("sk-device-secret")).toBeInTheDocument()
-      expect(screen.getByText(/仅在本对话框内存中展示/)).toBeInTheDocument()
-      const createButton = within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ })
-      expect(createButton).toBeDisabled()
-      await user.click(createButton)
-      expect(mocked.setupChatgpt).toHaveBeenCalledTimes(1)
-      expect(
-        setItemSpy.mock.calls.some(([, value]) => String(value).includes("sk-device-secret"))
-      ).toBe(false)
-
-      await user.click(within(dialog).getByRole("button", { name: "关闭" }))
-      await waitFor(() => {
-        expect(screen.queryByText("sk-device-secret")).not.toBeInTheDocument()
-      })
-    } finally {
-      setItemSpy.mockRestore()
-    }
-  })
-
+describe("ChatGPT OAuth 面板 · 快速配置入口", () => {
   it.each([
     ["disconnected", false],
     ["restricted", true],
@@ -1103,135 +1038,274 @@ describe("ChatGPT OAuth 面板 · 快速配置", () => {
     )
     render(<ChatGptOAuthPanel />)
 
-    await screen.findByText(statusValue === "disconnected" ? "未连接" : statusValue === "restricted" ? "账号受限" : "需要重新授权")
-    expect(screen.queryByRole("button", { name: "快速配置" })).not.toBeInTheDocument()
+    await screen.findByText(
+      statusValue === "disconnected"
+        ? "未连接"
+        : statusValue === "restricted"
+          ? "账号受限"
+          : "需要重新授权"
+    )
+    expect(
+      screen.queryByRole("button", { name: "快速创建模型与密钥" })
+    ).not.toBeInTheDocument()
   })
+})
 
-  it("生成 OpenCode 配置读取可见性且预览不包含设备密钥", async () => {
+describe("ChatGPT OAuth 面板 · 配对步骤与倒计时", () => {
+  it("配对步骤按下载助手、运行命令、输入配对码纵向排列，平台可切换，命令横滚不折词并显示复制反馈", async () => {
     const user = userEvent.setup()
     mocked.getChatgptStatus.mockResolvedValue(
       status({
-        connected: true,
-        provider_id: 42,
-        status: "connected",
-        authorized_at: "2026-12-22T09:00:00Z",
-        models: [{ id: "gpt-5", name: "GPT-5" }],
+        status: "disconnected",
+        helpers: ["llmio-auth-linux-amd64", "llmio-auth-darwin-amd64"],
       })
     )
-    mocked.getOpenCodeModels.mockResolvedValue({
-      responses: ["personal-code", "other-model"],
-      chat: ["personal-code", "other-model"],
-    })
     render(<ChatGptOAuthPanel />)
 
-    await user.click(await screen.findByRole("button", { name: "快速配置" }))
-    const dialog = await screen.findByRole("dialog")
-    await user.click(within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ }))
-    await within(dialog).findByText("sk-device-secret")
+    await user.click(await screen.findByRole("button", { name: "连接 ChatGPT" }))
 
-    await user.click(within(dialog).getByRole("button", { name: "生成 OpenCode 配置" }))
-    await waitFor(() => expect(mocked.getOpenCodeModels).toHaveBeenCalledWith(9))
-    const configDialog = await screen.findByRole("dialog")
-    const preview = configDialog.querySelector("pre")?.textContent ?? ""
-    expect(preview).toContain("LLMIO_API_KEY")
-    expect(preview).toContain('"personal-code": {}')
-    expect(preview).not.toContain("other-model")
-    expect(within(configDialog).queryByRole("checkbox", { name: "other-model" })).not.toBeInTheDocument()
-    expect(preview).not.toContain("sk-device-secret")
-    expect(screen.queryByText("sk-device-secret")).not.toBeInTheDocument()
+    expect(screen.queryByText("未连接")).not.toBeInTheDocument()
+    const steps = screen.getAllByText(/^[123]\. /)
+    expect(steps.map((node) => node.textContent)).toEqual([
+      "1. 下载命令行助手",
+      "2. 运行命令",
+      "3. 输入配对码",
+    ])
+
+    const linuxCommand = `chmod +x ./llmio-auth-linux-amd64 && ./llmio-auth-linux-amd64 -server ${window.location.origin}`
+    const command = screen.getByText(linuxCommand)
+    expect(command).toHaveClass("overflow-x-auto")
+    expect(command).toHaveClass("whitespace-nowrap")
+    expect(command).not.toHaveClass("break-all")
+
+    await user.click(screen.getByRole("button", { name: "复制命令" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledWith(linuxCommand))
+    expect(
+      await screen.findByRole("button", { name: "已复制" })
+    ).toBeInTheDocument()
+
+    await user.click(screen.getByRole("combobox", { name: "系统" }))
+    await user.click(await screen.findByRole("option", { name: "macOS" }))
+    const macCommand = `chmod +x ./llmio-auth-darwin-amd64 && ./llmio-auth-darwin-amd64 -server ${window.location.origin}`
+    expect(await screen.findByText(macCommand)).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "下载助手" }))
+    await waitFor(() =>
+      expect(mocked.fetchChatgptHelper).toHaveBeenCalledWith("llmio-auth-darwin-amd64")
+    )
   })
 
-  it("创建设备密钥失败时显示错误且不保留密钥", async () => {
-    const user = userEvent.setup()
-    mocked.getChatgptStatus.mockResolvedValue(
-      status({
-        connected: true,
-        provider_id: 42,
-        status: "connected",
-        authorized_at: "2026-12-22T09:00:00Z",
-        models: [{ id: "gpt-5", name: "GPT-5" }],
+  it("按 expires_at 倒计时，最后 60 秒提醒，到期做最终确认后保留过期重试", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date("2026-12-23T10:00:00Z"))
+      mocked.getChatgptStatus.mockResolvedValueOnce(status({ status: "disconnected" }))
+      mocked.getChatgptStatus.mockResolvedValue(
+        status({ status: "disconnected", pairing: true })
+      )
+      mocked.createChatgptPairing.mockResolvedValueOnce({
+        code: "PAIR-1",
+        expires_at: "2026-12-23T10:01:05Z",
       })
-    )
-    mocked.setupChatgpt.mockRejectedValueOnce(new Error("setup failed"))
-    render(<ChatGptOAuthPanel />)
 
-    await user.click(await screen.findByRole("button", { name: "快速配置" }))
-    const dialog = await screen.findByRole("dialog")
-    await user.click(within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ }))
+      render(<ChatGptOAuthPanel />)
+      await act(async () => {})
+      fireEvent.click(screen.getByRole("button", { name: "连接 ChatGPT" }))
+      await act(async () => {})
 
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("setup failed")
-    expect(mocked.copyToClipboard).not.toHaveBeenCalled()
+      expect(screen.getByText("配对码剩余有效时间：1:05")).toBeInTheDocument()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+      })
+      expect(screen.getByText("配对码即将过期：0:55")).toBeInTheDocument()
+
+      mocked.getChatgptStatus.mockClear()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      await act(async () => {})
+
+      expect(mocked.getChatgptStatus).toHaveBeenCalled()
+      expect(screen.getByText("配对码已过期")).toBeInTheDocument()
+      expect(screen.queryByText("等待完成授权")).not.toBeInTheDocument()
+      expect(screen.queryByText("授权成功后，页面会自动刷新。")).not.toBeInTheDocument()
+      expect(screen.getByText("配对码已过期，请重新发起授权。")).toBeInTheDocument()
+
+      mocked.createChatgptPairing.mockResolvedValueOnce({
+        code: "PAIR-2",
+        expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
+      fireEvent.click(screen.getByRole("button", { name: "重新发起授权" }))
+      await act(async () => {})
+
+      expect(screen.getByText("PAIR-2")).toBeInTheDocument()
+      expect(screen.getByText("配对码剩余有效时间：5:00")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it("关闭对话框后晚到的创建响应不会复制或显示密钥", async () => {
-    const user = userEvent.setup()
-    const pending = deferred<{
-      key_id: number
-      key: string
-      model: string
-      device: string
-    }>()
-    mocked.getChatgptStatus.mockResolvedValue(
-      status({
-        connected: true,
-        provider_id: 42,
-        status: "connected",
-        authorized_at: "2026-12-22T09:00:00Z",
-        models: [{ id: "gpt-5", name: "GPT-5" }],
+  it("倒计时到零时的最终确认能接住临近到期的授权成功", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date("2026-12-23T10:00:00Z"))
+      const oldAuthorizedAt = "2026-01-01T00:00:00Z"
+      const onProvidersChanged = vi.fn()
+      mocked.getChatgptStatus
+        .mockResolvedValueOnce(
+          status({
+            connected: true,
+            provider_id: 42,
+            status: "reauthorize",
+            authorized_at: oldAuthorizedAt,
+          })
+        )
+        .mockResolvedValueOnce(
+          status({
+            connected: true,
+            pairing: true,
+            provider_id: 42,
+            status: "connected",
+            authorized_at: oldAuthorizedAt,
+          })
+        )
+        .mockResolvedValueOnce(
+          status({
+            connected: true,
+            pairing: false,
+            provider_id: 42,
+            status: "connected",
+            authorized_at: "2026-12-23T10:00:03Z",
+            email: "a***@example.com",
+          })
+        )
+      mocked.createChatgptPairing.mockResolvedValueOnce({
+        code: "PAIR-1",
+        expires_at: "2026-12-23T10:00:03Z",
       })
-    )
-    mocked.setupChatgpt.mockReturnValueOnce(pending.promise)
-    render(<ChatGptOAuthPanel />)
 
-    await user.click(await screen.findByRole("button", { name: "快速配置" }))
-    const dialog = await screen.findByRole("dialog")
-    await user.click(within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ }))
-    await waitFor(() => expect(mocked.setupChatgpt).toHaveBeenCalledTimes(1))
-    await user.click(within(dialog).getByRole("button", { name: "关闭" }))
+      render(<ChatGptOAuthPanel onProvidersChanged={onProvidersChanged} />)
+      await act(async () => {})
+      fireEvent.click(screen.getByRole("button", { name: "重新授权" }))
+      await act(async () => {})
 
-    await act(async () => {
-      pending.resolve({
-        key_id: 9,
-        key: "sk-late-secret",
-        model: "personal-code",
-        device: "opencode",
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000)
       })
-    })
-    await act(async () => {})
+      expect(screen.getByText("PAIR-1")).toBeInTheDocument()
+      expect(onProvidersChanged).not.toHaveBeenCalled()
 
-    expect(mocked.copyToClipboard).not.toHaveBeenCalled()
-    expect(screen.queryByText("sk-late-secret")).not.toBeInTheDocument()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000)
+      })
+      await act(async () => {})
+
+      expect(screen.queryByText("PAIR-1")).not.toBeInTheDocument()
+      expect(screen.queryByText("配对码已过期")).not.toBeInTheDocument()
+      expect(screen.getByText("a***@example.com")).toBeInTheDocument()
+      expect(toast.success).toHaveBeenCalledWith("ChatGPT 账号已连接")
+      expect(toast.error).not.toHaveBeenCalledWith(
+        "授权未完成（已取消或已过期），请重新发起授权。"
+      )
+      expect(onProvidersChanged).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it("加载 OpenCode 模型期间关闭对话框不会误开配置或显示旧密钥", async () => {
+  it("领取配对码后不再显示倒计时或过期提示", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date("2026-12-23T10:00:00Z"))
+      mocked.getChatgptStatus.mockResolvedValueOnce(status({ status: "disconnected" }))
+      mocked.getChatgptStatus.mockResolvedValue(
+        status({ status: "disconnected", pairing: true, pairing_started: true })
+      )
+      mocked.createChatgptPairing.mockResolvedValueOnce({
+        code: "PAIR-1",
+        expires_at: "2026-12-23T10:00:02Z",
+      })
+
+      render(<ChatGptOAuthPanel />)
+      await act(async () => {})
+      fireEvent.click(screen.getByRole("button", { name: "连接 ChatGPT" }))
+      await act(async () => {})
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000)
+      })
+      expect(screen.queryByText("PAIR-1")).not.toBeInTheDocument()
+      expect(screen.getByText(/请重新发起授权/)).toBeInTheDocument()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+      expect(screen.queryByText(/过期/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/剩余有效时间/)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("未提供 expires_at 时不显示倒计时", async () => {
     const user = userEvent.setup()
-    const pendingModels = deferred<{ responses: string[]; chat: string[] }>()
-    mocked.getChatgptStatus.mockResolvedValue(
-      status({
+    render(<ChatGptOAuthPanel />)
+
+    await user.click(await screen.findByRole("button", { name: "连接 ChatGPT" }))
+    expect(await screen.findByText("PAIR-1")).toBeInTheDocument()
+    expect(screen.queryByText(/剩余有效时间/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/即将过期/)).not.toBeInTheDocument()
+  })
+
+  it("首次未连接时隐藏额度与用量分析入口", async () => {
+    render(<ChatGptOAuthPanel />)
+
+    expect(await screen.findByText("未连接")).toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "查看额度" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "用量分析" })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
+  })
+
+  it("重复轮询相同状态时不重复通知状态变更", async () => {
+    vi.useFakeTimers()
+    try {
+      const onStatusChange = vi.fn()
+      const active = status({
         connected: true,
         provider_id: 42,
         status: "connected",
-        authorized_at: "2026-12-22T09:00:00Z",
-        models: [{ id: "gpt-5", name: "GPT-5" }],
+        syncing: true,
       })
-    )
-    mocked.getOpenCodeModels.mockReturnValueOnce(pendingModels.promise)
-    render(<ChatGptOAuthPanel />)
+      const done = status({
+        connected: true,
+        provider_id: 42,
+        status: "connected",
+        syncing: false,
+      })
+      mocked.getChatgptStatus
+        .mockResolvedValueOnce(active)
+        .mockResolvedValueOnce(active)
+        .mockResolvedValueOnce(active)
+        .mockResolvedValueOnce(done)
 
-    await user.click(await screen.findByRole("button", { name: "快速配置" }))
-    const dialog = await screen.findByRole("dialog")
-    await user.click(within(dialog).getByRole("button", { name: /一键创建并复制设备密钥/ }))
-    await within(dialog).findByText("sk-device-secret")
-    await user.click(within(dialog).getByRole("button", { name: "生成 OpenCode 配置" }))
-    await waitFor(() => expect(mocked.getOpenCodeModels).toHaveBeenCalledWith(9))
-    await user.click(within(dialog).getByRole("button", { name: "关闭" }))
+      render(<ChatGptOAuthPanel onStatusChange={onStatusChange} />)
+      await act(async () => {})
+      expect(onStatusChange).toHaveBeenCalledTimes(1)
 
-    await act(async () => {
-      pendingModels.resolve({ responses: ["personal-code"], chat: ["personal-code"] })
-    })
-    await act(async () => {})
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000)
+      })
+      expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(3)
+      expect(onStatusChange).toHaveBeenCalledTimes(1)
 
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
-    expect(screen.queryByText("sk-device-secret")).not.toBeInTheDocument()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000)
+      })
+      expect(onStatusChange).toHaveBeenCalledTimes(2)
+      expect(onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({ syncing: false }))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

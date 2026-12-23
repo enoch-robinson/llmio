@@ -91,16 +91,27 @@
     "connecting": "Starting authorization...",
     "pairing": {
       "title": "Waiting for authorization",
-      "desc": "On the computer running the browser, run llmio-auth, choose this gateway, and enter the one-time pairing code (valid for 5 minutes) when prompted.",
-      "code_label": "One-time pairing code",
-      "command_label": "Command",
+      "desc": "Use the computer running this browser. Skip the download if you already have the helper.",
+      "step_download": "1. Download the command-line helper",
+      "step_command": "2. Run the command",
+      "step_code": "3. Enter the pairing code",
+      "copied": "Copied",
+      "expired_title": "Pairing code expired",
+      "expired_desc": "No new authorization was confirmed. Start authorization again to get a new pairing code.",
+      "expired": "The pairing code has expired. Start authorization again.",
+      "retry": "Start authorization again",
+      "expires_in": "Pairing code expires in {{time}}",
+      "expiring_soon": "Pairing code expiring soon: {{time}}",
+      "not_completed_claimed": "Authorization was not completed. Start authorization again.",
+      "command_hint": "Open a terminal in the download folder (PowerShell on Windows) and run this command.",
+      "code_hint": "Enter the code when prompted, then open the local link printed in the terminal to authorize ChatGPT in your browser.",
       "copy_code": "Copy code",
       "copy_command": "Copy command",
-      "waiting": "Waiting for authorization to finish; status refreshes automatically...",
+      "waiting": "This page refreshes automatically after authorization.",
       "cancel": "Cancel authorization",
       "cancelling": "Cancelling...",
       "not_completed": "Authorization was not completed (cancelled or expired). Start authorization again.",
-      "restart_hint": "The one-time pairing code has been claimed by the helper. If authorization does not finish, start authorization again to get a new code."
+      "restart_hint": "The helper received the one-time code. Open the local link printed in the terminal to finish authorization in your browser. If authorization fails, start again."
     },
     "fields": {
       "email": "Account",
@@ -192,29 +203,7 @@
       "download_failed": "Failed to download helper: {{message}}"
     },
     "quick_setup": {
-      "open": "Quick setup",
-      "title": "Quick setup for an OpenCode device",
-      "description": "Choose an upstream model and create a dedicated device key. The new key is shown only in this dialog and cleared when closed.",
-      "upstream_label": "Upstream model",
-      "upstream_placeholder": "Select an upstream model",
-      "upstream_hint": "From the currently synced ChatGPT model catalog.",
-      "model_label": "Logical model name",
-      "model_hint": "Defaults to personal-code; other new devices can reuse the same logical model.",
-      "device_label": "Device identifier",
-      "device_hint": "Defaults to opencode; each new device gets its own key.",
-      "required": "Enter an upstream model, logical model name, and device identifier.",
-      "key_label": "Device key ({{model}} / {{device}})",
-      "copy_key": "Copy key",
-      "key_clear_hint": "The device key is shown only in this dialog's memory, never written to browser storage or the OpenCode config preview, and cleared when the dialog closes.",
-      "create_and_copy": "Create and copy device key",
-      "creating": "Creating...",
-      "create_success": "Device key created and copied",
-      "create_failed": "Failed to create device key: {{message}}",
-      "generate_config": "Generate OpenCode config",
-      "loading_models": "Loading model visibility...",
-      "load_models_failed": "Failed to load OpenCode models: {{message}}",
-      "key_name": "{{model}} · {{device}}",
-      "close": "Close"
+      "open": "Quick setup: model and key"
     },
     "details": {
       "title": "Details"

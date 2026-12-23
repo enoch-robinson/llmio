@@ -50,6 +50,26 @@ func (r discoveryRoute) capabilityMask() int {
 	return mask
 }
 
+// subscriptionAllowed 判断请求上下文对应的 API Key 是否能使用 ChatGPT 订阅模型。
+// 管理员 Token 和未配置 Token 的访问只设置 AllowAllModel、没有 AuthKeyID，仍被
+// 禁止；全模型 API Key（AllowAllModel=true 且 AuthKeyID 非零）与显式授权了该模型
+// 的 API Key 均可访问。
+func subscriptionAllowed(ctx context.Context, model string) bool {
+	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
+	if authKeyID == 0 {
+		return false
+	}
+	all, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
+	if !ok {
+		return false
+	}
+	if all {
+		return true
+	}
+	allowed, ok := ctx.Value(consts.ContextKeyAllowModels).([]string)
+	return ok && slices.Contains(allowed, model)
+}
+
 // Both the public metadata API and the console's name-only catalog must
 // filter the same live routes, including the current SIWC authorization.
 func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
@@ -76,7 +96,8 @@ func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
 		Joins("JOIN model_with_providers AS mp ON mp.model_id = models.id AND mp.deleted_at IS NULL").
 		Joins("JOIN providers AS p ON p.id = mp.provider_id AND p.deleted_at IS NULL").
 		Where("mp.status = ?", true)
-	if all || chatgpt.Default == nil {
+	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
+	if authKeyID == 0 || chatgpt.Default == nil {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)
 	} else if s := chatgpt.Default.Status(); !s.Connected || s.Status == "reauthorize" || s.Status == "restricted" || len(s.Models) == 0 {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)

@@ -1,5 +1,24 @@
 {
   "title": "Developer quickstart",
+  "setup": {
+    "title": "Quick setup: model and key",
+    "description": "Create or reuse a ChatGPT model mapping and issue an API key for your client.",
+    "upstream": "Upstream model",
+    "alias": "Public model name",
+    "alias_hint": "Use this name in client requests. Defaults to the upstream model ID.",
+    "name": "Key name",
+    "duplicate": "This key name is already in use. Choose another.",
+    "permission": "The new key can only access this model.",
+    "conflict": "A different mapping uses this name. Choose another public model name.",
+    "failed": "Setup failed: {{message}}",
+    "create": "Create model and key",
+    "success": "Setup complete",
+    "protocols": "Enter these values in your client. Use OpenAI Responses (recommended) or Chat Completions compatibility mode.",
+    "save": "Save your key securely. Closing this dialog clears the displayed key.",
+    "show": "Show key",
+    "hide": "Hide key",
+    "done": "Done"
+  },
   "subtitle": "Choose a key and API format to see available models.",
   "left": {
     "title": "Connection"

@@ -66,6 +66,8 @@ export interface ChatgptStatus {
 
 export interface ChatgptPairResponse {
   code: string;
+  /** Pairing deadline from the server; omit to hide the countdown. */
+  expires_at?: string;
 }
 
 export interface ChatgptLocalLoginResponse {

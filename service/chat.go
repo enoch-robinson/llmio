@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -317,8 +316,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			var client *http.Client
 			var subscriptionStart time.Time
 			if subscription {
-				allowed, _ := ctx.Value(consts.ContextKeyAllowModels).([]string)
-				if authKeyID == 0 || !slices.Contains(allowed, before.Model) {
+				if !subscriptionAllowed(ctx, before.Model) {
 					return nil, nil, 0, nil, chatgpt.ErrForbidden
 				}
 				// Attribute even slow/failed calls to the authorization at dispatch,

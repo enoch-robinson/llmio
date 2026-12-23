@@ -51,6 +51,7 @@
     "io_log_label": "记录 IO",
     "models_label": "模型权限",
     "allow_all_label": "无限制",
+    "allow_all_hint": "此密钥可访问当前及今后新增的所有模型，包括会消耗 ChatGPT 订阅额度的模型。",
     "search_model_placeholder": "搜索模型",
     "no_model_match": "无匹配模型",
     "expires_label": "有效期至（可选）",

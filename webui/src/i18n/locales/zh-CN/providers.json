@@ -91,16 +91,27 @@
     "connecting": "正在发起授权...",
     "pairing": {
       "title": "等待完成授权",
-      "desc": "在浏览器所在电脑运行 llmio-auth，选择当前网关地址，并按提示输入一次性配对码（5 分钟内有效），助手会引导完成官方授权。",
-      "code_label": "一次性配对码",
-      "command_label": "运行命令",
+      "desc": "请在当前浏览器所在的电脑上操作。已有助手可跳过下载。",
+      "step_download": "1. 下载命令行助手",
+      "step_command": "2. 运行命令",
+      "step_code": "3. 输入配对码",
+      "copied": "已复制",
+      "expired_title": "配对码已过期",
+      "expired_desc": "未确认到新的授权，请重新发起授权获取新的配对码。",
+      "expired": "配对码已过期，请重新发起授权。",
+      "retry": "重新发起授权",
+      "expires_in": "配对码剩余有效时间：{{time}}",
+      "expiring_soon": "配对码即将过期：{{time}}",
+      "not_completed_claimed": "授权未完成，请重新发起授权。",
+      "command_hint": "在下载目录打开终端（Windows 使用 PowerShell），执行以下命令。",
+      "code_hint": "按提示输入配对码，再用浏览器打开终端显示的本机链接，完成 ChatGPT 授权。",
       "copy_code": "复制配对码",
       "copy_command": "复制命令",
-      "waiting": "等待授权完成，状态会自动刷新…",
+      "waiting": "授权成功后，页面会自动刷新。",
       "cancel": "取消授权",
       "cancelling": "取消中...",
       "not_completed": "授权未完成（已取消或已过期），请重新发起授权。",
-      "restart_hint": "一次性配对码已被助手领取；如授权未完成或失败，请重新发起授权获取新的配对码。"
+      "restart_hint": "助手已收到一次性配对码。请在浏览器中打开终端显示的本机链接完成授权。如果授权失败，请重新发起授权。"
     },
     "fields": {
       "email": "账号",
@@ -192,29 +203,7 @@
       "download_failed": "下载助手失败：{{message}}"
     },
     "quick_setup": {
-      "open": "快速配置",
-      "title": "快速配置 OpenCode 设备",
-      "description": "选择上游模型并创建独立设备密钥；新密钥仅在本对话框内展示，关闭后清除。",
-      "upstream_label": "上游模型",
-      "upstream_placeholder": "选择上游模型",
-      "upstream_hint": "来自当前已同步的 ChatGPT 可用模型目录。",
-      "model_label": "逻辑模型名",
-      "model_hint": "默认 personal-code；同一逻辑模型可给其他新设备使用。",
-      "device_label": "设备标识",
-      "device_hint": "默认 opencode；每个新设备会获得独立密钥。",
-      "required": "请填写上游模型、逻辑模型名和设备标识。",
-      "key_label": "设备密钥（{{model}} / {{device}}）",
-      "copy_key": "复制密钥",
-      "key_clear_hint": "设备密钥仅在本对话框内存中展示，不会写入浏览器存储，也不会出现在 OpenCode 配置预览中；关闭对话框后清除。",
-      "create_and_copy": "一键创建并复制设备密钥",
-      "creating": "正在创建...",
-      "create_success": "设备密钥已创建并复制",
-      "create_failed": "创建设备密钥失败：{{message}}",
-      "generate_config": "生成 OpenCode 配置",
-      "loading_models": "正在加载模型可见性...",
-      "load_models_failed": "加载 OpenCode 模型失败：{{message}}",
-      "key_name": "{{model}} · {{device}}",
-      "close": "关闭"
+      "open": "快速创建模型与密钥"
     },
     "details": {
       "title": "详细信息"

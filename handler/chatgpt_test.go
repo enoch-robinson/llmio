@@ -68,6 +68,7 @@ func TestChatGPTGateway(t *testing.T) {
 	router := gin.New()
 	RegisterChatGPT(router, router.Group("/api", middleware.Auth("administrator")), true)
 	router.GET("/api/models/opencode/:id", middleware.Auth("administrator"), GetOpenCodeModels)
+	router.GET("/api/models/quickstart/:id", middleware.Auth("administrator"), GetQuickstartModels)
 	router.POST("/v1/responses", middleware.AuthOpenAI("administrator"), ResponsesHandler)
 	router.GET("/v1/models", middleware.AuthOpenAI("administrator"), OpenAIModelsHandler)
 	router.POST("/v1/chat/completions", middleware.AuthOpenAI("administrator"), ChatCompletionsHandler)
@@ -120,7 +121,12 @@ func TestChatGPTGateway(t *testing.T) {
 		if request("POST", "/api/chatgpt/local", "administrator", nil).Code != 403 {
 			t.Fatal("remote loopback start")
 		}
-		code := post("/api/chatgpt/pair", "administrator", nil)["code"]
+		pair := post("/api/chatgpt/pair", "administrator", nil)
+		expiresAt, err := time.Parse(time.RFC3339Nano, pair["expires_at"])
+		if err != nil || expiresAt.Before(time.Now().Add(4*time.Minute)) || expiresAt.After(time.Now().Add(6*time.Minute)) {
+			t.Fatalf("pair expiry is not about five minutes ahead: %q (%v)", pair["expires_at"], err)
+		}
+		code := pair["code"]
 		start = post("/oauth/chatgpt/start", "", gin.H{"code": code, "port": 1455})
 	}
 	u, err := url.Parse(start["url"])
@@ -270,12 +276,40 @@ func TestChatGPTGateway(t *testing.T) {
 	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Updates(map[string]any{"provider_id": s.ProviderID, "provider_model": "upstream", "tool_call": true}).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"device", "second", "broad"} {
-		if err := models.DB.Create(&models.AuthKey{Name: key, Key: key, Models: []string{"personal"}, Status: new(true), AllowAll: new(key == "broad")}).Error; err != nil {
+	keyIDs := map[string]uint{}
+	for _, key := range []string{"device", "second", "broad", "other"} {
+		var allowed []string
+		switch key {
+		case "broad":
+			// Full-model keys have no explicit model allowlist.
+		case "other":
+			allowed = []string{"unrelated"}
+		default:
+			allowed = []string{"personal"}
+		}
+		authKey := models.AuthKey{Name: key, Key: key, Models: allowed, Status: new(true), AllowAll: new(key == "broad")}
+		if err := models.DB.Create(&authKey).Error; err != nil {
 			t.Fatal(err)
 		}
+		keyIDs[key] = authKey.ID
 	}
 	service.InvalidateAuthKeyCache()
+	for _, key := range []string{"device", "broad", "other"} {
+		openCode := request("GET", "/api/models/opencode/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
+		quickstart := request("GET", "/api/models/quickstart/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
+		if openCode.Code != 200 || quickstart.Code != 200 {
+			t.Fatalf("%s catalog unavailable: %d %d", key, openCode.Code, quickstart.Code)
+		}
+		if key == "other" {
+			if strings.Contains(openCode.Body.String(), `"personal"`) || strings.Contains(quickstart.Body.String(), `"personal"`) {
+				t.Fatalf("restricted key discovered unrelated subscription: %s %s", openCode.Body.String(), quickstart.Body.String())
+			}
+			continue
+		}
+		if strings.Count(openCode.Body.String(), `"personal"`) != 2 || !strings.Contains(quickstart.Body.String(), `"personal"`) {
+			t.Fatalf("%s catalog missing subscription: %s %s", key, openCode.Body.String(), quickstart.Body.String())
+		}
+	}
 	input := gin.H{"model": "personal", "input": "hi", "stream": true}
 	readReport := func(path string) string {
 		t.Helper()
@@ -301,16 +335,44 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 	}
 	diagnostics(true)
-	for _, key := range []string{"administrator", "broad"} {
-		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
-			t.Fatal("subscription visible to broad key")
-		}
-		if w := request("POST", "/v1/responses", key, input); w.Code != 403 || !strings.Contains(w.Body.String(), `"type":"model_forbidden"`) || !strings.Contains(w.Body.String(), `"code":403`) || strings.Contains(w.Body.String(), `"trace_id":""`) {
-			t.Fatalf("expected compatible permission error, got %d %.150s", w.Code, w.Body.String())
-		}
+	const forbiddenMessage = "ChatGPT requires an API key with full or explicit model access"
+	if w := request("GET", "/v1/models", "administrator", nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
+		t.Fatal("subscription visible to admin token")
+	}
+	if w := request("POST", "/v1/responses", "administrator", input); w.Code != 403 || !strings.Contains(w.Body.String(), `"type":"model_forbidden"`) || !strings.Contains(w.Body.String(), `"code":403`) || !strings.Contains(w.Body.String(), forbiddenMessage) || strings.Contains(w.Body.String(), `"trace_id":""`) {
+		t.Fatalf("expected compatible permission error, got %d %.150s", w.Code, w.Body.String())
+	}
+	openRouter := gin.New()
+	openRouter.GET("/v1/models", middleware.AuthOpenAI(""), OpenAIModelsHandler)
+	openRouter.POST("/v1/responses", middleware.AuthOpenAI(""), ResponsesHandler)
+	noKey := func(method, path string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		openRouter.ServeHTTP(w, r)
+		return w
+	}
+	if w := noKey("GET", "/v1/models", nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
+		t.Fatal("subscription visible without an API key")
+	}
+	if w := noKey("POST", "/v1/responses", input); w.Code != 403 || !strings.Contains(w.Body.String(), forbiddenMessage) {
+		t.Fatalf("no-key subscription access: %d %.150s", w.Code, w.Body.String())
+	}
+	if w := request("GET", "/v1/models", "other", nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
+		t.Fatal("restricted key discovered unrelated subscription")
+	}
+	if w := request("POST", "/v1/responses", "other", input); w.Code != 403 || calls != 0 {
+		t.Fatalf("restricted key called unrelated subscription: %d %.150s", w.Code, w.Body.String())
+	}
+	if w := request("GET", "/v1/models", "broad", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
+		t.Fatalf("full-model key cannot discover subscription: %d %.150s", w.Code, w.Body.String())
 	}
 	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi", "previous_response_id": "private-id"}); w.Code != 400 || strings.Contains(w.Body.String(), "private-id") || calls != 0 {
 		t.Fatal("unsupported stored conversation should fail before dispatch")
+	}
+	if w := request("POST", "/v1/responses", "broad", input); w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") || strings.Contains(w.Body.String(), "rate_limits") {
+		t.Fatalf("full-model key cannot call subscription: %d %.150s", w.Code, w.Body.String())
 	}
 	for _, key := range []string{"device", "second"} {
 		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
@@ -322,7 +384,7 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Fatalf("device %s: %d: %.150s", key, w.Code, w.Body.String())
 		}
 	}
-	waitFor(t, "two device logs", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 2 })
+	waitFor(t, "three device logs", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 3 })
 	checkUsage := func(reported, input, output, cached int64) {
 		t.Helper()
 		var result struct {
@@ -340,7 +402,7 @@ func TestChatGPTGateway(t *testing.T) {
 			}
 		}
 	}
-	checkUsage(2, 2, 4, 2)
+	checkUsage(3, 3, 6, 3)
 	var snapshot struct {
 		Data struct {
 			Quota chatgpt.QuotaSnapshot `json:"quota"`
@@ -354,11 +416,11 @@ func TestChatGPTGateway(t *testing.T) {
 		quota.Windows[1].Minutes != 10080 || quota.Windows[1].UsedPercent != 36.2 {
 		t.Fatalf("unexpected quota: %+v", quota.Windows)
 	}
-	if d := quota.Diagnostics; d == nil || d.Responses != 2 || d.HeaderHits != 2 || d.Events != 4 || d.SSEHits != 2 {
+	if d := quota.Diagnostics; d == nil || d.Responses != 3 || d.HeaderHits != 3 || d.Events != 6 || d.SSEHits != 3 {
 		t.Fatalf("unexpected diagnostic counters: %+v", d)
 	}
 	diagnostics(false)
-	if body := readReport("quota"); strings.Contains(body, `"diagnostics"`) || calls != 2 {
+	if body := readReport("quota"); strings.Contains(body, `"diagnostics"`) || calls != 3 {
 		t.Fatalf("diagnostics persisted or unexpected inference: %s", body)
 	}
 	var usageRows []models.ChatLog
@@ -389,7 +451,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if list, err := service.ModelsByTypes(t.Context(), consts.StyleOpenAI); err != nil || len(list) != 0 {
 		t.Errorf("mixed model in configuration options: count=%d err=%v", len(list), err)
 	}
-	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != 3 {
+	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != 4 {
 		t.Fatal("mixed route must fail closed")
 	}
 	if err := models.DB.Delete(&paid).Error; err != nil {
@@ -402,7 +464,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if list, err := service.ModelsByTypes(t.Context(), consts.StyleChatGPT); err != nil || len(list) != 1 || list[0].Name != "personal" {
 		t.Fatal("standalone subscription missing from configuration options", err)
 	}
-	waitFor(t, "three successes", func() bool { n, _ := countLogs(t, consts.StatusSuccess); return n == 3 })
+	waitFor(t, "four successes", func() bool { n, _ := countLogs(t, consts.StatusSuccess); return n == 4 })
 	flushAsyncLogs(t)
 	beforeErrors, _ := countLogs(t, consts.StatusError)
 	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"usage":{"input_tokens":13,"output_tokens":2}}}` + "\n\n"
@@ -421,10 +483,10 @@ func TestChatGPTGateway(t *testing.T) {
 	waitFor(t, "terminal logs", func() bool {
 		n, _ := countLogs(t, consts.StatusSuccess)
 		e, _ := countLogs(t, consts.StatusError)
-		return n+e >= beforeErrors+6
+		return n >= 4 && e >= beforeErrors+3
 	})
-	if n, _ := countLogs(t, consts.StatusSuccess); n != 3 {
-		t.Errorf("false successes: %d", n-3)
+	if n, _ := countLogs(t, consts.StatusSuccess); n != 4 {
+		t.Errorf("false successes: %d", n-4)
 	}
 	var failedRows []models.ChatLog
 	if err := models.DB.Where("status = ?", consts.StatusError).Find(&failedRows).Error; err != nil {
@@ -439,7 +501,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if metered != 3 {
 		t.Errorf("failed responses with usage: %d, want 3", metered)
 	}
-	checkUsage(6, 42, 12, 3)
+	checkUsage(7, 43, 14, 4)
 	// A failed aggregate must release the subscription slot. Verify that
 	// conversion can still deliver a subsequent successful tool call.
 	failure = `data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","output":[{"id":"fc_1","type":"function_call","name":"list_files","call_id":"call_real","arguments":"{}"}],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}` + "\n\n"
@@ -458,12 +520,19 @@ func TestChatGPTGateway(t *testing.T) {
 	if calls != beforeDenied+1 || m.Status().Status != "restricted" {
 		t.Error("restriction not enforced")
 	}
-	if w := request("GET", "/v1/models", "device", nil); strings.Contains(w.Body.String(), "personal") {
-		t.Error("restricted model still advertised")
+	for _, key := range []string{"device", "broad"} {
+		if w := request("GET", "/v1/models", key, nil); strings.Contains(w.Body.String(), "personal") {
+			t.Errorf("restricted model still advertised to %s", key)
+		}
 	}
 	restricted = false
 	if err := m.Sync(t.Context()); err != nil || m.Status().Status != "connected" {
 		t.Fatal("manual recovery failed", err)
+	}
+	for _, key := range []string{"device", "broad"} {
+		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
+			t.Errorf("recovered model not advertised to %s", key)
+		}
 	}
 	if err := models.DB.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}); err != nil {
 		t.Fatal(err)
@@ -491,7 +560,7 @@ func TestChatGPTGateway(t *testing.T) {
 	for _, tc := range []struct {
 		key    string
 		status int
-	}{{"broad", 403}, {"device", 429}, {"second", 429}} {
+	}{{"broad", 429}, {"device", 429}, {"second", 429}} {
 		if w := request("POST", "/v1/responses", tc.key, input); w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || tc.status == 429 && w.Header().Get("Retry-After") == "" {
 			t.Fatalf("privacy %s: %d %.160s", tc.key, w.Code, w.Body.String())
 		}
