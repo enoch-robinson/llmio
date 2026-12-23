@@ -4,7 +4,7 @@
   "load_failed_hint": "下方顯示的可能不是已儲存的值，儲存前請先重試讀取。",
   "retry": "重試",
   "anthropic": {
-    "title": "Anthropic 權杖計數設定",
+    "title": "Anthropic 權杖計數",
     "desc": "設定 Anthropic API 用於權杖計數功能的連線資訊",
     "base_url": "Base URL",
     "api_key": "API Key",
@@ -12,12 +12,17 @@
     "not_configured": "未設定",
     "edit": "編輯設定",
     "test": "檢測設定",
-    "testing": "檢測中...",
+    "testing": "測試中…",
     "edit_title": "編輯 Anthropic 設定",
     "edit_desc": "修改 Anthropic API 連線資訊",
     "base_url_validation": "Base URL 不能為空",
     "api_key_validation": "API Key 不能為空",
-    "version_validation": "Version 不能為空"
+    "version_validation": "Version 不能為空",
+    "configured": "已設定",
+    "configured_host": "已設定 · {{host}}",
+    "test_connection": "測試連線",
+    "help": "缺少用量資料時，呼叫 Anthropic 介面計算權杖數。「已設定」僅表示已儲存連線資訊。",
+    "help_label": "Anthropic 權杖計數說明"
   },
   "log_cleanup": {
     "title": "日誌定時清理",
@@ -27,7 +32,7 @@
     "enabled_off": "未啟用",
     "retention_days": "保留天數",
     "retention_days_value": "保留最近 {{days}} 天",
-    "edit": "編輯設定",
+    "edit": "編輯清理",
     "edit_title": "編輯日誌定時清理設定",
     "edit_desc": "修改日誌自動清理開關與日誌保留天數",
     "retention_days_validation": "保留天數必須大於 0",
@@ -42,7 +47,10 @@
     "history_duration": "耗時",
     "source_scheduled": "定時清理",
     "source_manual": "手動清理",
-    "history_load_failed": "清理歷史載入失敗"
+    "history_load_failed": "清理歷史載入失敗",
+    "help": "啟用後服務會依天定時刪除早於保留期的請求日誌，刪除後無法復原；清理歷史可檢視每次執行記錄。",
+    "help_label": "日誌定時清理說明",
+    "delete_note": "啟用後，早於保留天數的請求日誌會被永久刪除，無法復原。"
   },
   "compression": {
     "title": "資料庫壓縮",
@@ -60,10 +68,18 @@
     "progress_label": "遷移進度 {{percent}}%",
     "skipped_value": "其中 {{n}} 列無需改動",
     "failed_after": "連續失敗 {{n}} 次後停止",
+    "progress_pending": "尚未開始遷移：待遷移 {{rows}} 列",
+    "progress_none": "無待遷移的歷史列",
+    "progress_start_note": "執行「開始遷移」後，新日誌將直接壓縮儲存。",
+    "progress_unreadable": "資料庫狀態暫時無法讀取，尚無法判斷是否有待遷移列",
+    "progress_measuring": "正在統計待遷移列…",
+    "progress_unknown_paused": "已暫停，尚無進度資料",
+    "progress_done_empty": "已完成：本輪沒有需要改寫的列",
+    "progress_failed_unknown": "上次遷移失敗，尚無進度資料",
     "original": "原始請求體",
     "original_hint": "全表原文合計，遷移起跑時量一次",
-    "original_unmeasured": "還沒量過：點一次「開始遷移」即可量出（只讀記錄頭，不改資料）",
-    "stored": "實際佔用",
+    "original_unmeasured": "原始大小尚未測量。遷移會統計原始大小並改寫歷史請求內容。",
+    "stored": "資料庫佔用",
     "stored_hint": "資料庫檔案在磁碟上實際佔用的大小（含尚未回收的空洞，見「可回收空間」）",
     "ratio": "壓縮比",
     "ratio_hint": "原始 ÷ 實際佔用",
@@ -90,6 +106,13 @@
     "sqlite_failures": "計費失敗 {{logs}} · 稽核遺失 {{audits}}",
     "db_unavailable_short": "資料庫現況暫時量不到，會自動重新整理",
     "db_stale": "資料庫現況量於 {{time}}（此刻繁忙，量不動）",
+    "diagnostics": {
+      "title": "執行診斷",
+      "hint": "SQLite、佇列延遲、分塊表與上次回收紀錄",
+      "reclaim_history": "上次回收紀錄",
+      "backlog_summary": "寫入積壓：等待中 {{waiting}} · 待寫入 計費 {{logs}} / 稽核 {{audits}}",
+      "failure_summary": "寫入失敗：計費 {{logs}} · 稽核遺失 {{audits}}"
+    },
     "reclaim": {
       "label": "空間回收：",
       "never": "尚未執行過回收",
@@ -100,6 +123,7 @@
       "button": "回收 {{size}}",
       "button_bare": "回收空間",
       "cost": "回收期間資料庫的寫入會被阻塞：寫入請求將排隊等待，超過 5 秒仍未取得寫入權限的請求會失敗；讀取請求不受影響。每輪最長執行 90 秒，剩餘部分留待下次繼續。",
+      "risk_short": "回收：寫入排隊超過 5 秒會失敗。",
       "title": "回收資料庫中的空閒頁",
       "desc": "將資料庫檔案中已釋放的空間頁歸還給檔案系統。此操作不修改資料，可以重複執行，也可以中斷。",
       "flow_title": "執行過程",
@@ -122,6 +146,7 @@
       "stopping": "正在停止…",
       "auto_on": "自動回收：可回收空間超過 {{size}} 時，每 {{min}} 分鐘檢查一次",
       "policy_edit": "回收策略",
+      "policy_off": "定時回收：未啟用",
       "policy_title": "空間回收策略",
       "policy_desc": "設定服務是否在背景自動回收空間。預設關閉——回收期間資料庫的寫入會被阻塞，屬於可被感知的操作，何時允許佔用資料庫由你決定。",
       "policy_switch": "背景自動回收",
@@ -162,6 +187,7 @@
       "button": "立即重整",
       "running": "重整中",
       "cost": "重整期間資料庫完全無法使用（讀寫都進不來），實測 7 GiB 的資料庫約 57 秒。",
+      "risk_short": "重整：暫停讀寫，開始後無法中止。",
       "how": "觸發方式：{{source}} · 結束原因：{{reason}} · 耗時 {{duration}}",
       "title": "重整資料庫（VACUUM）",
       "desc": "把整個資料庫重寫一遍，一次把所有空閒頁歸還給檔案系統。資料內容不變，但每一頁都會被重寫（含索引與區塊表）。",
@@ -177,7 +203,7 @@
       "confirm": "開始重整",
       "blocked": {
         "no_stats": "目前無法讀取資料庫狀態，無法確認磁碟空間是否夠用。",
-        "no_space": "可用磁碟空間不夠這一次重整：它需要 2 倍於資料庫檔案大小的可用空間（外加少量餘量）。請先清理磁碟，或改用「回收」——那條路不需要額外的空間。"
+        "no_space": "重整空間不足。請預留資料庫大小的兩倍以上，再重試。"
       }
     },
     "backup": {
@@ -185,13 +211,15 @@
       "manual": "已找到可用備份",
       "stale": "偵測到的備份小於目前資料庫，可能是遷移前的舊備份——用它還原會遺失資料",
       "missing": "未找到備份",
-      "forced": "經操作員確認後，在無備份狀態下執行"
+      "forced": "經操作員確認後，在無備份狀態下執行",
+      "help": "備份偵測說明"
     },
-    "policy_enabled": "背景自動推進：已啟用",
-    "policy_disabled": "背景自動推進：未啟用（仍可手動執行）",
+    "policy_enabled": "自動遷移：已啟用",
+    "policy_disabled": "自動遷移：未啟用",
     "policy_batch": "每批 {{rows}} 列 / {{bytes}}",
     "policy_interval": "批間停 {{ms}} ms",
     "edit_policy": "調整策略",
+    "more_actions": "更多操作",
     "start": "開始遷移",
     "running": "遷移中…",
     "pause": "暫停",
@@ -265,12 +293,12 @@
     "title": "模型能力與價格自動填寫",
     "desc": "為關聯表單預填能力與價格。模型探索也會依此策略在背景下載所選的 models.dev 和 LiteLLM 目錄來補充能力，但只公開手動填寫的報價。",
     "enabled": "自動填寫",
-    "enabled_on": "已啟用，自動預填",
-    "enabled_off": "已關閉，不自動預填",
+    "enabled_on": "已啟用",
+    "enabled_off": "已關閉",
     "enabled_help": "關閉後，關聯表單停止預填，模型探索也會停止下載目錄和自動補充能力。手動填寫的公開中繼資料仍然生效。",
     "overwrite": "覆寫已有值",
-    "overwrite_on": "覆寫",
-    "overwrite_off": "不覆寫，只補空",
+    "overwrite_on": "覆寫現有值",
+    "overwrite_off": "僅補充空值",
     "overwrite_help": "開啟後，資料來源的值會改寫表單中已有的值；關閉時只填寫還沒有值的那幾項。預設為關閉。",
     "allow_deprecated": "為已廢棄模型提供建議",
     "allow_deprecated_help": "開啟後，資料來源標記為廢棄的模型也會給出建議。預設為關閉。",
@@ -290,6 +318,16 @@
     "edit_desc": "調整關聯彈窗中自動填寫模型能力與價格的預設行為。",
     "status_on": "目前狀態：已啟用。建立關聯時將自動填寫模型能力與價格，可在儲存前逐項修改。",
     "status_off": "目前狀態：已關閉。關聯彈窗不會自動填寫，需要手動勾選能力並填寫價格。",
-    "load_failed": "讀取自動填寫策略失敗：{{message}}"
-  }
+    "load_failed": "讀取自動填寫策略失敗：{{message}}",
+    "help": "新增模型關聯時預填能力與參考價格，儲存前可修改。模型探索也會從所選目錄補充能力，只公開手動填寫的報價。",
+    "help_label": "模型自動填寫說明",
+    "sources_recommended_short": "推薦來源",
+    "sources_short": "自訂來源：{{sources}}",
+    "field_help_label": "{{field}}說明"
+  },
+  "groups": {
+    "billing": "模型與計費",
+    "storage": "資料與儲存"
+  },
+  "load_unknown": "讀取失敗，狀態未知"
 }

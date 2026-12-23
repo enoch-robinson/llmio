@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
+import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { PeakCalendarCard } from "@/routes/peak-calendar"
@@ -54,7 +55,11 @@ const 已同步日历: PeakCalendar = {
 }
 
 function renderCard() {
-  return render(<PeakCalendarCard />)
+  return render(
+    <MemoryRouter>
+      <PeakCalendarCard />
+    </MemoryRouter>
+  )
 }
 
 /** 打开编辑器并等它回填完成 */
@@ -85,17 +90,40 @@ describe("工作日日历卡片 · 加载", () => {
 })
 
 describe("工作日日历卡片 · 空（后端返回默认日历）", () => {
-  it("未配置过时摆出服务端的默认日历，并说清没有覆盖意味着什么", async () => {
+  it("未配置过时摆出服务端的默认日历与具体星期，并按需解释未同步行为", async () => {
+    const user = userEvent.setup()
     renderCard()
 
     // 后端对未配置返回的是默认日历而不是空值，因此"空态"就是"默认时区 + 默认工作日"
     expect(await screen.findByText("Asia/Shanghai")).toBeInTheDocument()
-    expect(screen.getByText("5 天")).toBeInTheDocument()
+    expect(screen.getByText("周一至周五")).toBeInTheDocument()
     expect(screen.getByText("无")).toBeInTheDocument()
     expect(screen.getByText("从未同步")).toBeInTheDocument()
+    expect(screen.queryByText(/未同步节假日时/)).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "峰谷工作日日历说明" }))
     expect(
-      screen.getByText(/还没有按日期的覆盖：法定节假日与调休无法由星期几推出/)
+      await screen.findByText(/未同步节假日时，不会自动包含法定节假日与调休/)
     ).toBeInTheDocument()
+  })
+
+  it("给出指向模型关联页面的入口", async () => {
+    renderCard()
+    await screen.findByText("Asia/Shanghai")
+
+    const link = screen.getByRole("link", { name: /配置模型 × 上游时段/ })
+    expect(link).toHaveAttribute("href", "/models")
+  })
+
+  it("自定义工作日显示具体星期而不是只报天数", async () => {
+    mocked.get.mockResolvedValue({
+      ...默认日历,
+      weekdays: [1, 3, 6],
+    })
+
+    renderCard()
+
+    expect(await screen.findByText("周一、周三、周六")).toBeInTheDocument()
   })
 })
 

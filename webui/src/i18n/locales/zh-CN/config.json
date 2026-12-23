@@ -4,7 +4,7 @@
   "load_failed_hint": "下面显示的可能不是已保存的值，保存前请先重试读取。",
   "retry": "重试",
   "anthropic": {
-    "title": "Anthropic 令牌计数配置",
+    "title": "Anthropic 令牌计数",
     "desc": "配置 Anthropic API 用于令牌计数功能的连接信息",
     "base_url": "Base URL",
     "api_key": "API Key",
@@ -12,12 +12,17 @@
     "not_configured": "未配置",
     "edit": "编辑配置",
     "test": "检测配置",
-    "testing": "检测中...",
+    "testing": "测试中…",
     "edit_title": "编辑 Anthropic 配置",
     "edit_desc": "修改 Anthropic API 连接信息",
     "base_url_validation": "Base URL 不能为空",
     "api_key_validation": "API Key 不能为空",
-    "version_validation": "Version 不能为空"
+    "version_validation": "Version 不能为空",
+    "configured": "已配置",
+    "configured_host": "已配置 · {{host}}",
+    "test_connection": "测试连接",
+    "help": "缺少用量数据时，调用 Anthropic 接口计算令牌数。「已配置」仅表示已保存连接信息。",
+    "help_label": "Anthropic 令牌计数说明"
   },
   "log_cleanup": {
     "title": "日志定时清理",
@@ -27,7 +32,7 @@
     "enabled_off": "未启用",
     "retention_days": "保留天数",
     "retention_days_value": "保留最近 {{days}} 天",
-    "edit": "编辑配置",
+    "edit": "编辑清理",
     "edit_title": "编辑日志定时清理配置",
     "edit_desc": "修改日志自动清理开关和日志保留天数",
     "retention_days_validation": "保留天数必须大于 0",
@@ -42,7 +47,10 @@
     "history_duration": "耗时",
     "source_scheduled": "定时清理",
     "source_manual": "手动清理",
-    "history_load_failed": "清理历史加载失败"
+    "history_load_failed": "清理历史加载失败",
+    "help": "启用后服务会按天定时删除早于保留期的请求日志，删除后无法恢复；清理历史可查看每次执行记录。",
+    "help_label": "日志定时清理说明",
+    "delete_note": "启用后，早于保留天数的请求日志会被永久删除，无法恢复。"
   },
   "compression": {
     "title": "数据库压缩",
@@ -60,10 +68,18 @@
     "progress_label": "迁移进度 {{percent}}%",
     "skipped_value": "其中 {{n}} 行无需改动",
     "failed_after": "连续失败 {{n}} 次后停止",
+    "progress_pending": "尚未开始迁移：待迁移 {{rows}} 行",
+    "progress_none": "无待迁移的历史行",
+    "progress_start_note": "执行「开始迁移」后，新日志将直接压缩保存。",
+    "progress_unreadable": "数据库状态暂时无法读取，尚不能判断是否有待迁移行",
+    "progress_measuring": "正在统计待迁移行…",
+    "progress_unknown_paused": "已暂停，尚无进度数据",
+    "progress_done_empty": "已完成：本轮没有需要改写的行",
+    "progress_failed_unknown": "上次迁移失败，尚无进度数据",
     "original": "原始请求体",
     "original_hint": "全表原始请求体的合计大小，在迁移开始时测量一次",
-    "original_unmeasured": "尚未测量：点击一次「开始迁移」即可测出（只读取记录头部，不修改数据）",
-    "stored": "实际占用",
+    "original_unmeasured": "原始大小尚未测量。迁移会统计原始大小并改写历史请求体。",
+    "stored": "数据库占用",
     "stored_hint": "库文件在磁盘上实际占用的大小（含尚未回收的空洞，见「可回收空间」）",
     "ratio": "压缩比",
     "ratio_hint": "原始大小 ÷ 实际占用",
@@ -90,6 +106,13 @@
     "sqlite_failures": "计费失败 {{logs}} · 审计丢失 {{audits}}",
     "db_unavailable_short": "数据库状态暂时无法读取，系统会自动重试",
     "db_stale": "数据库状态为 {{time}} 的读数（当前数据库繁忙，暂时无法重新读取）",
+    "diagnostics": {
+      "title": "运行诊断",
+      "hint": "SQLite、队列延迟、分块表与上次回收记录",
+      "reclaim_history": "上次回收记录",
+      "backlog_summary": "写入积压：等待中 {{waiting}} · 待写入 计费 {{logs}} / 审计 {{audits}}",
+      "failure_summary": "写入失败：计费 {{logs}} · 审计丢失 {{audits}}"
+    },
     "reclaim": {
       "label": "空间回收：",
       "never": "尚未执行过回收",
@@ -100,6 +123,7 @@
       "button": "回收 {{size}}",
       "button_bare": "回收空间",
       "cost": "回收期间数据库的写入会被阻塞：写入请求将排队等待，超过 5 秒仍未获得写入权限的请求会失败；读取请求不受影响。每轮最长运行 90 秒，剩余部分留待下次继续。",
+      "risk_short": "回收：写入排队超过 5 秒会失败。",
       "title": "回收数据库中的空闲页",
       "desc": "将数据库文件中已释放的空闲页归还给文件系统。此操作不修改数据，可以重复执行，也可以中断。",
       "flow_title": "执行过程",
@@ -122,6 +146,7 @@
       "stopping": "正在停止…",
       "auto_on": "自动回收：可回收空间超过 {{size}} 时，每 {{min}} 分钟检查一次",
       "policy_edit": "回收策略",
+      "policy_off": "定时回收：未启用",
       "policy_title": "空间回收策略",
       "policy_desc": "设置服务是否在后台自动回收空间。默认关闭——回收期间数据库的写入会被阻塞，属于可被感知的操作，何时允许占用数据库由你决定。",
       "policy_switch": "后台自动回收",
@@ -162,6 +187,7 @@
       "button": "立即重整",
       "running": "重整中",
       "cost": "重整期间数据库完全不可用（读写都进不来），实测 7 GiB 的库约 57 秒。",
+      "risk_short": "重整：暂停读写，开始后无法中止。",
       "how": "触发方式：{{source}} · 结束原因：{{reason}} · 耗时 {{duration}}",
       "title": "重整数据库（VACUUM）",
       "desc": "把整个数据库重写一遍，一次把所有空闲页归还给文件系统。数据内容不变，但每一页都会被重写（含索引与块表）。",
@@ -177,7 +203,7 @@
       "confirm": "开始重整",
       "blocked": {
         "no_stats": "暂时无法读取数据库状态，无法确认磁盘空间是否够用。",
-        "no_space": "可用磁盘空间不够这一次重整：它需要 2 倍于库文件大小的可用空间（外加少量余量）。请先清理磁盘，或改用「回收」——那条路不需要额外的空间。"
+        "no_space": "重整空间不足。请预留数据库大小的两倍以上，再重试。"
       }
     },
     "backup": {
@@ -185,13 +211,15 @@
       "manual": "已找到可用备份",
       "stale": "检测到的备份小于当前数据库，可能是迁移前的旧备份——用它还原会丢失数据",
       "missing": "未找到备份",
-      "forced": "经操作员确认后，在无备份状态下运行"
+      "forced": "经操作员确认后，在无备份状态下运行",
+      "help": "备份检测说明"
     },
-    "policy_enabled": "后台自动推进：已启用",
-    "policy_disabled": "后台自动推进：未启用（仍可手动执行）",
+    "policy_enabled": "自动迁移：已启用",
+    "policy_disabled": "自动迁移：未启用",
     "policy_batch": "每批 {{rows}} 行 / {{bytes}}",
     "policy_interval": "批间暂停 {{ms}} 毫秒",
     "edit_policy": "调整策略",
+    "more_actions": "更多操作",
     "start": "开始迁移",
     "running": "迁移中…",
     "pause": "暂停",
@@ -265,12 +293,12 @@
     "title": "模型能力与价格自动填写",
     "desc": "为关联表单预填能力与价格。模型发现也会按此策略在后台下载所选的 models.dev 和 LiteLLM 目录来补充能力，但只公开手工填写的报价。",
     "enabled": "自动填写",
-    "enabled_on": "已启用，自动预填",
-    "enabled_off": "已关闭，不自动预填",
+    "enabled_on": "已启用",
+    "enabled_off": "已关闭",
     "enabled_help": "关闭后，关联表单停止预填，模型发现也会停止下载目录和自动补充能力。手工填写的公开元数据仍然生效。",
     "overwrite": "覆盖已有值",
-    "overwrite_on": "覆盖",
-    "overwrite_off": "不覆盖，只补空",
+    "overwrite_on": "覆盖已有值",
+    "overwrite_off": "仅补充空值",
     "overwrite_help": "开启后，数据源的值会改写表单里已有的值；关闭时只填写还没有值的那几项。默认为关闭。",
     "allow_deprecated": "为已废弃模型提供建议",
     "allow_deprecated_help": "开启后，数据源标记为废弃的模型也会给出建议。默认为关闭。",
@@ -290,6 +318,16 @@
     "edit_desc": "调整关联弹窗里自动填写模型能力与价格的默认行为。",
     "status_on": "当前状态：已启用。新建关联时将自动填写模型能力与价格，可在保存前逐项修改。",
     "status_off": "当前状态：已关闭。关联弹窗不会自动填写，需要手工勾选能力并填写价格。",
-    "load_failed": "读取自动填写策略失败：{{message}}"
-  }
+    "load_failed": "读取自动填写策略失败：{{message}}",
+    "help": "新建模型关联时预填能力与参考价格，保存前可修改。模型发现也会从所选目录补充能力，只公开手工填写的报价。",
+    "help_label": "模型自动填写说明",
+    "sources_recommended_short": "推荐来源",
+    "sources_short": "自定义来源：{{sources}}",
+    "field_help_label": "{{field}}说明"
+  },
+  "groups": {
+    "billing": "模型与计费",
+    "storage": "数据与存储"
+  },
+  "load_unknown": "读取失败，状态未知"
 }

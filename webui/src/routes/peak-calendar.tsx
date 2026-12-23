@@ -1,18 +1,10 @@
 import { useCallback, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { Loader2, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { Link } from "react-router-dom"
+import { AlertTriangle, ArrowUpRight, Loader2, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
-import { ErrorState, ListSkeleton } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
 import {
   Dialog,
   DialogContent,
@@ -22,6 +14,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { HelpPopover } from "@/components/help-popover"
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
+import { Skeleton } from "@/components/ui/skeleton"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { getPeakCalendar, syncPeakHolidays, updatePeakCalendar } from "@/lib/api"
 import {
@@ -37,24 +32,58 @@ import {
 } from "@/lib/peak"
 
 /**
- * 工作日日历的界面：一张入口卡片 + 一个编辑对话框。
+ * 工作日日历的界面：一条设置行 + 一个编辑对话框。
  *
  * **只有日历，没有时段**。时段与乘数是上游的商务条款，住在「模型 × 上游」的
  * 关联编辑器里（见 routes/model-providers/peak-terms-editor.tsx）；而"哪天算
  * 工作日、按哪个时区算今天"对所有上游是同一个答案，搁在这里由一处维护——
  * 每个关联各存一份的话，同步一次节假日要写 N 遍，N 份之间还会不一致。
  *
- * 卡片自己取数（而不是让配置页把它的配置一起拉回来）：这一页的其余两张卡
+ * 卡片自己取数（而不是让配置页把它的配置一起拉回来）：这一页的其余配置
  * 走的是通用 config 端点，而峰谷日历是独立的 /peak-calendar 端点，失败与
  * 加载的粒度也不同——混进配置页那一次 Promise.all，一处读失败就会把整页
- * 说成"读取现有配置失败"，而这页上的另外两张卡其实是好的。
+ * 说成"读取现有配置失败"，而这页上的另外几项其实是好的。
  *
- * 四态因此落在卡片自己身上：加载中 / 读取失败 / 有数据 / 空态（没有覆盖表、
- * 从未同步，但时区与工作日仍是有效配置）。
+ * 四态因此落在自己身上：加载中 / 读取失败 / 有数据 / 空态（没有覆盖表、
+ * 从未同步，但时区与工作日仍是有效配置）。失败不摆默认日历，也不给编辑入口。
  */
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+const DEFAULT_WEEKDAYS = [1, 2, 3, 4, 5]
+
+/**
+ * 把工作日数组显示成具体星期。空数组与后端默认一致（周一至周五）。
+ * 连续三天以上折叠为「周一至周五」，其余按显示顺序列出。
+ */
+function formatWeekdays(
+  days: number[] | undefined,
+  label: (day: number) => string,
+  range: (from: string, to: string) => string,
+  join: string
+): string {
+  const selected = new Set(
+    (days?.length ? days : DEFAULT_WEEKDAYS).filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+  )
+  const ordered = WEEKDAY_DISPLAY_ORDER.filter((day) => selected.has(day))
+  if (ordered.length === 0) return ""
+
+  const parts: string[] = []
+  let index = 0
+  while (index < ordered.length) {
+    let end = index
+    while (end + 1 < ordered.length && ordered[end + 1] === ordered[end] + 1) end += 1
+    const run = ordered.slice(index, end + 1)
+    if (run.length >= 3) {
+      parts.push(range(label(run[0]), label(run[run.length - 1])))
+    } else {
+      parts.push(...run.map(label))
+    }
+    index = end + 1
+  }
+  return parts.join(join)
 }
 
 export function PeakCalendarCard() {
@@ -72,6 +101,7 @@ export function PeakCalendarCard() {
       // 就是"默认时区 + 默认工作日"，这里不需要自己拼一份默认值
       setConfig(await getPeakCalendar())
     } catch (err) {
+      setConfig(null)
       setLoadError(errorText(err))
     } finally {
       setLoading(false)
@@ -83,71 +113,90 @@ export function PeakCalendarCard() {
   }, [load])
 
   const overrideCount = Object.keys(config?.dateOverrides ?? {}).length
+  const weekdaysText = config
+    ? formatWeekdays(
+        config.weekdays,
+        (day) => String(t(weekdayKey(day) as never)),
+        (from, to) => t("weekday_range", { from, to }),
+        t("weekday_join")
+      )
+    : ""
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-sm font-medium">{t("calendar_title")}</CardTitle>
-        <CardDescription className="text-[11px]">{t("calendar_desc")}</CardDescription>
-      </CardHeader>
+    <div className="flex flex-col gap-3 p-(--card-inset) sm:flex-row sm:items-center sm:justify-between">
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-1">
+          <h3 className="text-sm font-medium">{t("calendar_title")}</h3>
+          <HelpPopover label={t("help_label")}>
+            <p>{t("help")}</p>
+          </HelpPopover>
+        </div>
 
-      <CardContent className="space-y-4">
         {loading ? (
-          <ListSkeleton label={t("common:loading")} rows={3} />
+          <div role="status" aria-busy="true" className="space-y-1.5">
+            <span className="sr-only">{t("common:loading")}</span>
+            <Skeleton className="h-4 w-48 max-w-full" />
+            <Skeleton className="h-3 w-64 max-w-full" />
+          </div>
         ) : loadError ? (
-          <ErrorState
-            title={t("load_failed")}
-            message={loadError}
-            retryLabel={t("retry")}
-            onRetry={() => void load()}
-          />
+          <div className="inset-surface flex flex-wrap items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-1.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <p className="text-xs font-medium text-status-warning-ink">{t("load_failed")}</p>
+              <p className="reading break-all text-xs text-muted-foreground">{loadError}</p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              {t("retry")}
+            </Button>
+          </div>
         ) : config ? (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-muted-foreground">{t("timezone")}</span>
-              <p className="text-sm">{config.timezone || t("timezone_server")}</p>
+          <dl className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
+            <div className="flex min-w-0 items-baseline gap-1">
+              <dt className="shrink-0 text-muted-foreground">{t("timezone")}</dt>
+              <dd className="break-all">{config.timezone || t("timezone_server")}</dd>
             </div>
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-muted-foreground">{t("weekdays")}</span>
-              <p className="text-sm">
-                {config.weekdays?.length
-                  ? t("weekdays_value", { n: config.weekdays.length })
-                  : t("weekdays_default")}
-              </p>
+            <div className="flex min-w-0 items-baseline gap-1">
+              <dt className="shrink-0 text-muted-foreground">{t("weekdays")}</dt>
+              <dd className="break-words">{weekdaysText}</dd>
             </div>
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-muted-foreground">{t("overrides")}</span>
-              <p className="text-sm">
-                {overrideCount === 0
-                  ? t("overrides_none")
-                  : t("overrides_value", { n: overrideCount })}
-              </p>
-            </div>
-            <div className="space-y-2">
-              <span className="text-xs font-medium text-muted-foreground">{t("holiday")}</span>
-              <p className="text-sm text-muted-foreground">
+            <div className="flex min-w-0 items-baseline gap-1">
+              <dt className="shrink-0 text-muted-foreground">{t("holiday")}</dt>
+              <dd className="reading break-words">
                 {config.holidaySyncedAt
                   ? t("holiday_synced", {
                       time: new Date(config.holidaySyncedAt * 1000).toLocaleString(),
                       source: config.holidaySource || t("common:unknown"),
                     })
                   : t("holiday_never")}
-              </p>
+              </dd>
             </div>
-            {overrideCount === 0 && (
-              <p className="text-xs text-muted-foreground md:col-span-2">
-                {t("overrides_empty_hint")}
-              </p>
-            )}
-          </div>
+            <div className="flex min-w-0 items-baseline gap-1">
+              <dt className="shrink-0 text-muted-foreground">{t("overrides")}</dt>
+              <dd>
+                {overrideCount === 0
+                  ? t("overrides_none")
+                  : t("overrides_value", { n: overrideCount })}
+              </dd>
+            </div>
+          </dl>
         ) : null}
-      </CardContent>
+      </div>
 
-      <CardFooter>
-        <Button disabled={loading || !config} onClick={() => setOpen(true)}>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
+        <Button asChild variant="outline" size="sm">
+          <Link to="/models">
+            {t("manage_link")}
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </Link>
+        </Button>
+        <Button
+          size="sm"
+          disabled={loading || !!loadError || !config}
+          onClick={() => setOpen(true)}
+        >
           {t("edit")}
         </Button>
-      </CardFooter>
+      </div>
 
       {config && (
         <PeakCalendarDialog
@@ -157,7 +206,7 @@ export function PeakCalendarCard() {
           onConfigChange={setConfig}
         />
       )}
-    </Card>
+    </div>
   )
 }
 
@@ -186,6 +235,7 @@ export function PeakCalendarDialog({
   onConfigChange: (next: PeakCalendar) => void
 }) {
   const { t } = useTranslation(["peak", "common"])
+  const dialogFocus = useDialogReturnFocus()
 
   const [form, setForm] = useState<PeakCalendarForm>(() => calendarToForm(config))
   /**
@@ -290,13 +340,13 @@ export function PeakCalendarDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent {...dialogFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("edit_title")}</DialogTitle>
           <DialogDescription>{t("edit_desc")}</DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-5 py-2">
+        <div className="flex flex-col gap-3">
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-muted-foreground">{t("timezone")}</span>
             <Input
@@ -315,6 +365,7 @@ export function PeakCalendarDialog({
               type="multiple"
               variant="outline"
               size="sm"
+              className="grid w-full max-w-72 grid-cols-7"
               value={form.weekdays.map(String)}
               onValueChange={(v) =>
                 setForm((f) => ({ ...f, weekdays: v.map(Number).sort((a, b) => a - b) }))
@@ -322,7 +373,7 @@ export function PeakCalendarDialog({
               aria-label={t("weekdays")}
             >
               {WEEKDAY_DISPLAY_ORDER.map((d) => (
-                <ToggleGroupItem key={d} value={String(d)} size="sm" className="px-2">
+                <ToggleGroupItem key={d} value={String(d)} size="sm" className="px-0">
                   {t(weekdayKey(d) as never) as string}
                 </ToggleGroupItem>
               ))}
@@ -332,7 +383,7 @@ export function PeakCalendarDialog({
 
           {/* ---- 本地校验结果 ---- */}
           {showIssues && (
-            <div className="flex flex-col gap-1 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
+            <div className="inset-surface flex flex-col gap-1 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
               <p className="text-xs font-medium text-status-critical-ink">
                 {t("errors_title", { n: issues.length })}
               </p>
@@ -350,9 +401,9 @@ export function PeakCalendarDialog({
           )}
 
           {/* ---- 节假日 ---- */}
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-3">
             <span className="text-xs font-medium text-muted-foreground">{t("holiday_rows")}</span>
-            <div className="flex flex-wrap items-end gap-2">
+            <div className="flex flex-wrap items-end gap-1.5">
               <label className="flex flex-col gap-1">
                 <span className="text-[11px] text-muted-foreground">{t("holiday_year")}</span>
                 <Input
@@ -387,7 +438,7 @@ export function PeakCalendarDialog({
             </div>
 
             {syncError && (
-              <div className="flex flex-wrap items-center gap-2 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
+              <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3">
                 <span className="text-xs font-medium text-status-critical-ink">
                   {t("holiday_sync_failed")}
                 </span>
@@ -409,9 +460,9 @@ export function PeakCalendarDialog({
             {form.holidays.length === 0 ? (
               <p className="text-xs text-muted-foreground">{t("holiday_empty")}</p>
             ) : (
-              <ul aria-label={t("holiday_rows")} className="flex flex-col gap-2">
+              <ul aria-label={t("holiday_rows")} className="flex flex-col gap-1.5">
                 {form.holidays.map((h, index) => (
-                  <li key={index} className="flex flex-wrap items-center gap-2">
+                  <li key={index} className="flex flex-wrap items-center gap-1.5">
                     {/* 日期用原生的 date 控件：它的值格式恰好就是后端要的 YYYY-MM-DD，
                         既不用自己拼也没有解析歧义 */}
                     <Input
@@ -464,7 +515,7 @@ export function PeakCalendarDialog({
           </div>
         </div>
 
-        <DialogFooter className="gap-2 sm:justify-end">
+        <DialogFooter>
           {saveError && (
             <span className="reading min-w-0 flex-1 break-all text-xs text-status-critical-ink">
               {saveError}

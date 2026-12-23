@@ -4,9 +4,9 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { toast } from "sonner";
+import { AlertTriangle } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Dialog,
@@ -19,19 +19,21 @@ import {
 import { Form, FormControl, FormField, FormItem, FormLabel } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { HelpPopover } from "@/components/help-popover";
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { configAPI, defaultModelAutofillPolicy } from "@/lib/api";
 import type { ModelAutofillPolicy } from "@/lib/api";
 
 /**
- * 「模型能力与价格自动填写」配置卡（§5.3）。
+ * 「模型能力与价格自动填写」设置行。
  *
- * 自带取数，与峰谷日历、数据库压缩两张卡同样处理：并进配置页那次
- * Promise.all 的话，它读失败会把整页说成"读取现有配置失败"，而另外几张卡
- * 其实好着。
+ * 自带取数，与峰谷日历、数据库压缩一样：并进配置页那次 Promise.all 的话，
+ * 它读失败会把整页说成"读取现有配置失败"，而另外几项其实好着。
  *
- * 卡片上必须有一句说明**当前行为**：Enabled 默认是**开**，所以"没配过"
- * 在界面上看起来应该是"已启用"，否则用户会以为默认是关的、去找开关。
+ * 读失败时不摆默认策略（默认是"已启用"），也不允许编辑——否则保存会把
+ * 未知的已存配置整份覆盖成默认值。
  */
 
 const CONFIG_KEY = "model_autofill_policy";
@@ -78,11 +80,17 @@ const toPolicy = (values: FormValues): ModelAutofillPolicy => ({
   sources: parseSources(values.sources),
 });
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function ModelAutofillCard() {
   const { t } = useTranslation(["config", "common"]);
   const [policy, setPolicy] = useState<ModelAutofillPolicy>(defaultModelAutofillPolicy);
+  const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const dialogFocus = useDialogReturnFocus();
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [baselineSources, setBaselineSources] = useState(
     () => toForm(defaultModelAutofillPolicy).sources
@@ -92,10 +100,12 @@ export function ModelAutofillCard() {
     resolver: zodResolver(schema),
     defaultValues: toForm(defaultModelAutofillPolicy),
   });
+  const enabled = form.watch("enabled");
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
     try {
-      setLoadError(null);
       const response = await configAPI.getConfig(CONFIG_KEY);
       if (!response.value) {
         // 这一行是新装时还没有：默认策略就是"开"，不是"没配过"。
@@ -109,10 +119,11 @@ export function ModelAutofillCard() {
         sources: parsed.sources?.length ? parsed.sources : defaultModelAutofillPolicy.sources,
       });
     } catch (error) {
-      // 失败不能静默：卡片上那时显示的是默认值，而默认值是"已启用"——等于
-      // 替一个未知状态作了断言。说清楚"下面显示的可能不是已保存的值"。
+      // 失败不能静默，更不能把默认值当成已保存的状态
       console.error("读取自动填写策略失败：", error);
-      setLoadError(error instanceof Error ? error.message : String(error));
+      setLoadError(errorText(error));
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -129,13 +140,13 @@ export function ModelAutofillCard() {
   };
 
   const onSubmit = async (values: FormValues) => {
-    const sources = parseSources(values.sources);
+    // Disabling hides advanced fields. Do not submit or validate hidden drafts.
+    const next = values.enabled ? toPolicy(values) : { ...policy, enabled: false };
     // 已有旧配置里的未知值若不改 sources 就不强迫迁移；用户实际改过才拦住。
-    if (values.sources !== baselineSources && unsupportedSources(sources).length > 0) {
+    if (values.enabled && values.sources !== baselineSources && unsupportedSources(next.sources).length > 0) {
       setAdvancedOpen(true);
       return;
     }
-    const next: ModelAutofillPolicy = { ...toPolicy(values), sources };
     try {
       await configAPI.updateConfig(CONFIG_KEY, next);
       setPolicy(next);
@@ -147,58 +158,81 @@ export function ModelAutofillCard() {
     }
   };
 
+  const isRecommendedSources =
+    policy.sources.length === 0 || sameSources(policy.sources, defaultModelAutofillPolicy.sources);
+  const sourcesSummary = isRecommendedSources
+    ? t("model_autofill.sources_recommended_short")
+    : t("model_autofill.sources_short", { sources: policy.sources.join(" → ") });
+  const summary = policy.enabled
+    ? [
+        t("model_autofill.enabled_on"),
+        policy.overwrite ? t("model_autofill.overwrite_on") : t("model_autofill.overwrite_off"),
+        sourcesSummary,
+      ].join(" · ")
+    : t("model_autofill.enabled_off");
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-sm font-medium">{t("model_autofill.title")}</CardTitle>
-        <CardDescription className="text-[11px]">{t("model_autofill.desc")}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {loadError ? (
-          <p className="text-xs text-status-warning-ink">
-            {t("model_autofill.load_failed", { message: loadError })}
-          </p>
-        ) : null}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div className="space-y-2">
-            <Label>{t("model_autofill.enabled")}</Label>
-            <p className="text-sm text-muted-foreground">
-              {policy.enabled ? t("model_autofill.enabled_on") : t("model_autofill.enabled_off")}
-            </p>
-          </div>
-          <div className="space-y-2">
-            <Label>{t("model_autofill.overwrite")}</Label>
-            <p className="text-sm text-muted-foreground">
-              {policy.overwrite ? t("model_autofill.overwrite_on") : t("model_autofill.overwrite_off")}
-            </p>
-          </div>
+    <div className="flex flex-col gap-3 p-(--card-inset) sm:flex-row sm:items-center sm:justify-between">
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-1">
+          <h3 className="text-sm font-medium">{t("model_autofill.title")}</h3>
+          <HelpPopover label={t("model_autofill.help_label")}>
+            <p>{t("model_autofill.help")}</p>
+          </HelpPopover>
         </div>
-        {/* 当前行为的陈述句。Enabled 默认是开，"没配过"看起来就是"已启用"。 */}
-        <p className="text-xs text-muted-foreground">
-          {policy.enabled ? t("model_autofill.status_on") : t("model_autofill.status_off")}
-        </p>
-      </CardContent>
-      <CardFooter>
-        <Button onClick={openDialog}>{t("model_autofill.edit")}</Button>
-      </CardFooter>
+
+        {loading ? (
+          <div role="status" aria-busy="true" className="space-y-1.5">
+            <span className="sr-only">{t("common:loading")}</span>
+            <Skeleton className="h-4 w-56 max-w-full" />
+          </div>
+        ) : loadError ? (
+          <div className="inset-surface flex flex-wrap items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-1.5">
+            <AlertTriangle
+              className="mt-0.5 size-4 shrink-0 text-status-warning-ink"
+              aria-hidden="true"
+            />
+            <p role="alert" className="reading min-w-0 flex-1 break-all text-xs text-status-warning-ink">
+              {t("model_autofill.load_failed", { message: loadError })}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              {t("retry")}
+            </Button>
+          </div>
+        ) : (
+          <p className="break-words text-xs text-muted-foreground">{summary}</p>
+        )}
+      </div>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
+        <Button size="sm" disabled={loading || !!loadError} onClick={openDialog}>
+          {t("model_autofill.edit")}
+        </Button>
+      </div>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-xl">
+        <DialogContent {...dialogFocus} className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{t("model_autofill.edit_title")}</DialogTitle>
             <DialogDescription>{t("model_autofill.edit_desc")}</DialogDescription>
           </DialogHeader>
 
           <Form {...form}>
-            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-3">
               <FormField
                 control={form.control}
                 name="enabled"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
+                  <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
+                    <div className="flex min-w-0 items-center gap-1">
                       <FormLabel>{t("model_autofill.enabled")}</FormLabel>
-                      <p className="text-xs text-muted-foreground">{t("model_autofill.enabled_help")}</p>
+                      <HelpPopover
+                        label={t("model_autofill.field_help_label", {
+                          field: t("model_autofill.enabled"),
+                        })}
+                      >
+                        <p>{t("model_autofill.enabled_help")}</p>
+                      </HelpPopover>
                     </div>
                     <FormControl>
                       <Switch checked={field.value} onCheckedChange={field.onChange} />
@@ -207,122 +241,145 @@ export function ModelAutofillCard() {
                 )}
               />
 
-              <FormField
-                control={form.control}
-                name="overwrite"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
-                      <FormLabel>{t("model_autofill.overwrite")}</FormLabel>
-                      <p className="text-xs text-muted-foreground">{t("model_autofill.overwrite_help")}</p>
-                    </div>
-                    <FormControl>
-                      <Switch checked={field.value} onCheckedChange={field.onChange} />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="allow_deprecated"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
-                      <FormLabel>{t("model_autofill.allow_deprecated")}</FormLabel>
-                      <p className="text-xs text-muted-foreground">{t("model_autofill.allow_deprecated_help")}</p>
-                    </div>
-                    <FormControl>
-                      <Switch checked={field.value} onCheckedChange={field.onChange} />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="sources"
-                render={({ field }) => {
-                  const sources = parseSources(field.value);
-                  const isRecommended =
-                    sources.length === 0 ||
-                    sameSources(sources, defaultModelAutofillPolicy.sources);
-                  const unsupported = unsupportedSources(sources);
-                  const showUnsupported =
-                    field.value !== baselineSources && unsupported.length > 0;
-                  return (
-                    <div className="space-y-2">
-                      <Label>{t("model_autofill.sources")}</Label>
-                      <div className="rounded-lg border p-4">
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <p className="break-words text-sm font-medium">
-                              {isRecommended
-                                ? t("model_autofill.sources_recommended")
-                                : t("model_autofill.sources_custom")}
-                            </p>
-                            <p className="break-words text-xs text-muted-foreground">
-                              {isRecommended
-                                ? t("model_autofill.sources_recommended_help")
-                                : t("model_autofill.sources_custom_summary", {
-                                    sources: sources.join(" → "),
-                                  })}
-                            </p>
-                          </div>
-                          {!isRecommended ? (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="shrink-0"
-                              onClick={() =>
-                                field.onChange(defaultModelAutofillPolicy.sources.join(", "))
-                              }
-                            >
-                              {t("model_autofill.sources_use_recommended")}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-                      {showUnsupported ? (
-                        <p role="alert" className="break-words text-xs text-status-warning-ink">
-                          {t("model_autofill.sources_unsupported", {
-                            names: unsupported.join(", "),
-                          })}
-                        </p>
-                      ) : null}
-                      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-                        <CollapsibleTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="justify-start px-0 text-xs"
+              {enabled ? (
+                <>
+                  <FormField
+                    control={form.control}
+                    name="overwrite"
+                    render={({ field }) => (
+                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <FormLabel>{t("model_autofill.overwrite")}</FormLabel>
+                          <HelpPopover
+                            label={t("model_autofill.field_help_label", {
+                              field: t("model_autofill.overwrite"),
+                            })}
                           >
-                            {advancedOpen
-                              ? t("model_autofill.sources_advanced_hide")
-                              : t("model_autofill.sources_advanced_show")}
-                          </Button>
-                        </CollapsibleTrigger>
-                        <CollapsibleContent className="space-y-2 pt-2">
-                          <Label htmlFor="model-autofill-sources">
-                            {t("model_autofill.sources_advanced_label")}
-                          </Label>
-                          <Input
-                            id="model-autofill-sources"
-                            aria-invalid={showUnsupported}
-                            placeholder={defaultModelAutofillPolicy.sources.join(", ")}
-                            {...field}
-                          />
-                          <p className="break-words text-xs text-muted-foreground">
-                            {t("model_autofill.sources_help")}
-                          </p>
-                        </CollapsibleContent>
-                      </Collapsible>
-                    </div>
-                  );
-                }}
-              />
+                            <p>{t("model_autofill.overwrite_help")}</p>
+                          </HelpPopover>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name="allow_deprecated"
+                    render={({ field }) => (
+                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <FormLabel>{t("model_autofill.allow_deprecated")}</FormLabel>
+                          <HelpPopover
+                            label={t("model_autofill.field_help_label", {
+                              field: t("model_autofill.allow_deprecated"),
+                            })}
+                          >
+                            <p>{t("model_autofill.allow_deprecated_help")}</p>
+                          </HelpPopover>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name="sources"
+                    render={({ field }) => {
+                      const sources = parseSources(field.value);
+                      const isRecommended =
+                        sources.length === 0 ||
+                        sameSources(sources, defaultModelAutofillPolicy.sources);
+                      const unsupported = unsupportedSources(sources);
+                      const showUnsupported =
+                        field.value !== baselineSources && unsupported.length > 0;
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-1">
+                            <Label>{t("model_autofill.sources")}</Label>
+                            <HelpPopover
+                              label={t("model_autofill.field_help_label", {
+                                field: t("model_autofill.sources"),
+                              })}
+                            >
+                              <p>{t("model_autofill.sources_recommended_help")}</p>
+                              <p className="mt-2">{t("model_autofill.sources_help")}</p>
+                            </HelpPopover>
+                          </div>
+                          <div className="inset-surface rounded-md border p-3">
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <p className="break-words text-sm font-medium">
+                                  {isRecommended
+                                    ? t("model_autofill.sources_recommended")
+                                    : t("model_autofill.sources_custom")}
+                                </p>
+                                {!isRecommended ? (
+                                  <p className="break-words text-xs text-muted-foreground">
+                                    {t("model_autofill.sources_custom_summary", {
+                                      sources: sources.join(" → "),
+                                    })}
+                                  </p>
+                                ) : null}
+                              </div>
+                              {!isRecommended ? (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="shrink-0"
+                                  onClick={() =>
+                                    field.onChange(defaultModelAutofillPolicy.sources.join(", "))
+                                  }
+                                >
+                                  {t("model_autofill.sources_use_recommended")}
+                                </Button>
+                              ) : null}
+                            </div>
+                          </div>
+                          {showUnsupported ? (
+                            <p role="alert" className="break-words text-xs text-status-warning-ink">
+                              {t("model_autofill.sources_unsupported", {
+                                names: unsupported.join(", "),
+                              })}
+                            </p>
+                          ) : null}
+                          <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                            <CollapsibleTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="justify-start px-0 text-xs"
+                              >
+                                {advancedOpen
+                                  ? t("model_autofill.sources_advanced_hide")
+                                  : t("model_autofill.sources_advanced_show")}
+                              </Button>
+                            </CollapsibleTrigger>
+                            <CollapsibleContent className="space-y-3 pt-3">
+                              <Label htmlFor="model-autofill-sources">
+                                {t("model_autofill.sources_advanced_label")}
+                              </Label>
+                              <Input
+                                id="model-autofill-sources"
+                                aria-invalid={showUnsupported}
+                                placeholder={defaultModelAutofillPolicy.sources.join(", ")}
+                                {...field}
+                              />
+                            </CollapsibleContent>
+                          </Collapsible>
+                        </div>
+                      );
+                    }}
+                  />
+                </>
+              ) : null}
 
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setOpen(false)}>
@@ -334,6 +391,6 @@ export function ModelAutofillCard() {
           </Form>
         </DialogContent>
       </Dialog>
-    </Card>
+    </div>
   );
 }

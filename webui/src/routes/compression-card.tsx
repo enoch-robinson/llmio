@@ -3,10 +3,12 @@ import { useTranslation } from "react-i18next"
 import {
   AlertTriangle,
   CircleHelp,
+  ChevronDown,
   Database,
   HardDrive,
   Loader2,
   Minimize2,
+  MoreHorizontal,
   Pause,
   Play,
   RotateCcw,
@@ -15,16 +17,21 @@ import {
 import { toast } from "sonner"
 
 import { ErrorState, ListSkeleton } from "@/components/state-views"
+import { HelpPopover } from "@/components/help-popover"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
   CardContent,
-  CardDescription,
   CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible"
 import {
   Dialog,
   DialogContent,
@@ -154,7 +161,7 @@ function ActionDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{desc}</DialogDescription>
@@ -187,7 +194,7 @@ function ActionDialog({
           {choice}
 
           {warning && (
-            <div className={cn("flex items-start gap-2 rounded-md border px-3 py-2", tone.box)}>
+            <div className={cn("inset-surface flex items-start gap-1.5 rounded-md border px-3 py-1.5", tone.box)}>
               <AlertTriangle className={cn("mt-0.5 size-4 shrink-0", tone.ink)} aria-hidden="true" />
               <div className="min-w-0 space-y-1 text-xs">{warning}</div>
             </div>
@@ -280,12 +287,16 @@ function HelpHint({ label, text }: { label: string; text: string }) {
           onBlur={() => {
             vetoFocusOpen.current = false
           }}
-          className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
+          onClick={(event) => {
+            event.preventDefault()
+            setOpen(!open)
+          }}
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
         >
           <CircleHelp className="size-3.5" aria-hidden="true" />
         </button>
       </TooltipTrigger>
-      <TooltipContent side="top" className="max-w-xs leading-relaxed">
+      <TooltipContent side="top" className="max-w-[min(20rem,85vw)] leading-relaxed">
         {text}
       </TooltipContent>
     </Tooltip>
@@ -322,6 +333,7 @@ export function CompressionCard() {
   const [reclaimOpen, setReclaimOpen] = useState(false)
   const [vacuumOpen, setVacuumOpen] = useState(false)
   const [reclaimPolicyOpen, setReclaimPolicyOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
   /**
    * 回收弹窗里那个「持续到放完」开关。默认**打开**：
    *
@@ -559,15 +571,37 @@ export function CompressionCard() {
 
   return (
     <Card>
-      <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <CardTitle className="text-sm font-medium">{t("compression.title")}</CardTitle>
-          {status && <StatusBadge status={status} />}
+      <CardHeader className="gap-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle className="text-sm font-medium">{t("compression.title")}</CardTitle>
+            <HelpPopover label={t("compression.title")}>{t("compression.desc")}</HelpPopover>
+            {status && (status.running || status.state.status !== "idle") && <StatusBadge status={status} />}
+          </div>
+          {status && !loadError && (
+            <div className="flex flex-wrap items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => setEditOpen(true)}
+              >
+                {t("compression.edit_policy")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => setReclaimPolicyOpen(true)}
+              >
+                {t("compression.reclaim.policy_edit")}
+              </Button>
+            </div>
+          )}
         </div>
-        <CardDescription className="text-[11px]">{t("compression.desc")}</CardDescription>
       </CardHeader>
 
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-3">
         {loading ? (
           <ListSkeleton label={t("common:loading")} rows={3} />
         ) : loadError ? (
@@ -580,60 +614,77 @@ export function CompressionCard() {
         ) : status ? (
           <CompressionBody
             status={status}
-            onEdit={() => setEditOpen(true)}
             reclaiming={watchingReclaim || status.reclaiming}
             onReclaim={() => setReclaimOpen(true)}
             onVacuum={() => setVacuumOpen(true)}
             vacuumBlocked={vacuumBlocked}
             onStop={() => void onStopReclaim()}
-            onEditPolicy={() => setReclaimPolicyOpen(true)}
           />
         ) : null}
       </CardContent>
 
       {status && !loadError && (
-        <CardFooter className="flex flex-wrap gap-2">
-          <Button
-            // **总是**先弹确认，有备份也不例外。原先有备份就直接跑——那是拿
-            // "备份存在"当成了"用户知道会发生什么"，而这两件事没有关系。
-            // 没有备份时这个窗会多出一段警告、确认按钮变红，并把本次执行以
-            // "无备份"记入存证（后端也有一份同样的门，没确认就是 400）。
-            onClick={() => setRunOpen(true)}
-            disabled={busy || status.running}
-          >
-            {status.running ? (
-              <>
-                <Loader2 className="size-4 animate-spin" />
-                {t("compression.running")}
-              </>
-            ) : (
-              <>
-                <Play className="size-4" />
-                {t("compression.start")}
-              </>
+        <CardFooter className="flex flex-col items-stretch gap-3">
+          <div className="flex flex-wrap items-center gap-2 max-sm:[&>button]:grow">
+            <Button
+              // **总是**先弹确认，有备份也不例外。原先有备份就直接跑——那是拿
+              // "备份存在"当成了"用户知道会发生什么"，而这两件事没有关系。
+              // 没有备份时这个窗会多出一段警告、确认按钮变红，并把本次执行以
+              // "无备份"记入存证（后端也有一份同样的门，没确认就是 400）。
+              onClick={() => setRunOpen(true)}
+              disabled={busy || status.running}
+            >
+              {status.running ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  {t("compression.running")}
+                </>
+              ) : (
+                <>
+                  <Play className="size-4" />
+                  {t("compression.start")}
+                </>
+              )}
+            </Button>
+
+            {status.running && (
+              <Button
+                variant="outline"
+                onClick={onPause}
+                disabled={busy}
+              >
+                <Pause className="size-4" />
+                {t("compression.pause")}
+              </Button>
             )}
-          </Button>
 
-          <Button
-            variant="outline"
-            onClick={onPause}
-            disabled={busy || !status.running}
-          >
-            <Pause className="size-4" />
-            {t("compression.pause")}
-          </Button>
-
-          <Button
-            variant="outline"
-            className="ml-auto text-status-critical-ink"
-            onClick={() => setRollbackOpen(true)}
-            disabled={
-              busy || status.running || (status.db !== null && status.db.framed_rows === 0)
-            }
-          >
-            <RotateCcw className="size-4" />
-            {t("compression.rollback")}
-          </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="sm:ml-auto"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              <MoreHorizontal className="size-4" />
+              {t("compression.more_actions")}
+            </Button>
+          </div>
+          {moreOpen && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-border pt-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-status-critical-ink"
+                onClick={() => setRollbackOpen(true)}
+                disabled={
+                  busy || status.running || (status.db !== null && status.db.framed_rows === 0)
+                }
+              >
+                <RotateCcw className="size-4" />
+                {t("compression.rollback")}
+              </Button>
+            </div>
+          )}
         </CardFooter>
       )}
 
@@ -748,7 +799,7 @@ export function CompressionCard() {
         choice={
           // 两档的区别**不是凶不凶，而是写请求会不会失败**，所以这个开关必须
           // 把两边的代价都写在旁边——只写"持续到放完"会让人以为它更激进。
-          <div className="flex items-start justify-between gap-3 rounded-lg border p-3">
+          <div className="inset-surface flex items-start justify-between gap-3 rounded-md border p-3">
             <div className="space-y-1">
               <div className="flex items-center gap-1.5">
                 <Label htmlFor="reclaim-continuous">{t("compression.reclaim.continuous")}</Label>
@@ -813,22 +864,18 @@ export function CompressionCard() {
 
 function CompressionBody({
   status,
-  onEdit,
   onReclaim,
   onVacuum,
   vacuumBlocked,
   onStop,
-  onEditPolicy,
   reclaiming,
 }: {
   status: CompressionStatus
-  onEdit: () => void
   onReclaim: () => void
   onVacuum: () => void
   /** 重整点不动的原因（null = 可以点）。理由由调用方算，见那边。 */
   vacuumBlocked: string | null
   onStop: () => void
-  onEditPolicy: () => void
   reclaiming: boolean
 }) {
   const { t } = useTranslation(["config", "common"])
@@ -836,44 +883,18 @@ function CompressionBody({
 
   // db 可能是 null：**量不到库的现状不是错误**（迁移正在写库时这一读会撞锁，
   // 后端重试后仍失败就把它标成 null）。那时不画 0——`auto_vacuum=0` 与
-  // `freelist_count=0` 都是有确切含义的值（前者意味着文件永不缩，界面据此
-  // 画警告线），拿 0 顶替"不知道"会把结论画反。整块如实说"没量到"。
-  //
-  // 「实际占用」= **库文件大小**，不是"三列字节相加"。
-  //
-  // 相加那个口径在这里存在过，为的是修一件真事：响应体两列与请求体列在同一张
-  // 表上，体量一度盖过其余全部——真机 1.47 GiB 的库，这两列明文占 1.36 GiB，
-  // 而这一栏当时只报 62 MB（它只算请求体列 + 分组表 + 块表索引），用户据此得出的
-  // 结论是"压缩效果很好"，而实际几乎没有省。
-  //
-  // 但相加**必须读载荷**（`sum(length(CAST(列 AS BLOB)))`），而这份状态在迁移
-  // 期间每 2 秒被轮询一次；库跑在 `journal_mode=delete` 下，读事务挡写——真机上
-  // 一次 4.24 秒的长读就把聊天请求全打成了 500。文件大小是常数级的 os.Stat，
-  // 而且比相加**更准**：块表索引、freelist、别的表它一起算。
-  // "界面少报 1.4 GiB"那件事由它直接回答。
+  // `freelist_count=0` 都是有确切含义的值，拿 0 顶替"不知道"会把结论画反。
+  // 整块如实说"没量到"，详细原因收在「实际占用」的帮助里。
   const storedBytes = db ? db.file_size : null
 
   // 压缩比的分子是 **state.bytes_total**（全表原文合计，起跑时量一次）。
-  //
-  // 这里原先的门是 `pending_rows === 0`：理由是 bytes_before 只覆盖扫过的行，
-  // 拿它配全表的分母会算出一个看起来很专业的错数——那个顾虑是对的，但门开错了
-  // 地方。**该判的是"分子与分母盖的是不是同一批行"，不是"还有没有明文行"**：
-  // 而 pending_rows 永远到不了 0，因为**压不动的行**（帧比原文还大）会被迁移
-  // 有意留成明文，真机上就有 15 行。于是这个比值一次都没显示过。
-  //
-  // 换成 bytes_total 之后两个数盖的都是全表，中途报的也是真数——而且它会随着
-  // 行改形态**一路往上爬**（起跑时约 1.0×），这正是"实时"该有的样子。
+  // 分母是库文件本身（file_size），一次 stat 就拿到。
   const ratio =
     state.bytes_total > 0 && storedBytes !== null && storedBytes > 0
       ? state.bytes_total / storedBytes
       : null
   // 还在推进时这个数只会涨，得说出来，否则那个初始的 1.0× 会被当成"压了没用"。
   const climbing = status.running || state.status === "running"
-
-  // 进度分母：本轮要扫的总行数。没有候选行时（稳态）说"已完成"而不是 0/0。
-  const total = state.total_rows
-  const done = state.scanned
-  const progress = total > 0 ? Math.min((done / total) * 100, 100) : 100
 
   // freelist 里那些页是"删了/改了但还没还给文件系统"的量。它就是
   // "省了这么多但文件没缩"的那段距离，所以拿它和文件大小并排说。
@@ -894,75 +915,52 @@ function CompressionBody({
           ? "nothing"
           : null
 
-  return (
-    <div className="space-y-4">
-      {/* 进度 */}
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
-          <span className="text-muted-foreground">{t("compression.progress")}</span>
-          <span className="reading font-medium">
-            {t("compression.progress_value", { done: done.toLocaleString(), total: total.toLocaleString() })}
-          </span>
-          {state.skipped > 0 && (
-            <span className="text-muted-foreground">
-              {t("compression.skipped_value", { n: state.skipped.toLocaleString() })}
-            </span>
-          )}
-        </div>
-        <Meter
-          value={progress}
-          trackLabel={t("compression.progress_label", { percent: Math.round(progress) })}
-        />
-        {state.status === "failed" && state.last_error && (
-          <p className="reading text-xs break-all text-status-critical-ink">
-            {t("compression.failed_after", { n: state.attempts })}: {state.last_error}
-          </p>
-        )}
-      </div>
+  const backlogVisible =
+    !!sqlite &&
+    (sqlite.waiting > 0 || sqlite.billing_queue > 0 || sqlite.audit_queue > 0)
+  const failureVisible =
+    !!sqlite && (sqlite.billing_failures > 0 || sqlite.audit_lost > 0)
 
-      {/* 两个口径的账 */}
+  const idle = !climbing && state.status === "idle"
+  const noPending = idle && db?.pending_rows === 0
+
+  const noBackup = backup.source !== "manual"
+  const backupText = t(`compression.backup.${backup.source}` as never, {
+    defaultValue: backup.source,
+  })
+  const backupHelp = [
+    backupText,
+    backup.path,
+    noBackup ? t("compression.no_backup_hint") : "",
+  ]
+    .filter(Boolean)
+    .join(" · ")
+
+  return (
+    <div className="space-y-3">
+      {!noPending && <CompressionProgress state={state} db={db} running={climbing} />}
+
+      {/* 这一组数带 5 秒冷却（见 service/db_stats.go）：迁移期间每 2 秒轮询
+          一次全表聚合，等于自己给自己造锁竞争。所以它**可能是上一次的**，
+          说清楚是几点量到的，而不是让人以为这是此刻的。 */}
+      {db?.stale && (
+        <p className="text-xs text-status-warning-ink">
+          {t("compression.db_stale", { time: new Date(db.stats_at).toLocaleTimeString() })}
+        </p>
+      )}
+
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        <Reading
-          label={t("compression.original")}
-          value={state.bytes_total > 0 ? formatBytes(state.bytes_total) : "—"}
-          hint={
-            state.bytes_total > 0
-              ? t("compression.original_hint")
-              : t("compression.original_unmeasured")
-          }
-        />
         <Reading
           label={t("compression.stored")}
           value={storedBytes !== null ? formatBytes(storedBytes) : "—"}
-          hint={
-            storedBytes !== null ? t("compression.stored_hint") : t("compression.db_unavailable")
-          }
+          help={db ? t("compression.stored_hint") : t("compression.db_unavailable")}
         />
-        <Reading
-          label={t("compression.ratio")}
-          value={ratio ? `${ratio.toFixed(1)}×` : "—"}
-          hint={climbing ? t("compression.ratio_running") : t("compression.ratio_hint")}
-        />
-      </div>
-
-      {/* 库的现状 */}
-      {db === null ? (
-        <p className="text-xs text-muted-foreground">{t("compression.db_unavailable_short")}</p>
-      ) : (
-        <div className="space-y-1.5">
-          {/* 这一组数带 5 秒冷却（见 service/db_stats.go）：迁移期间每 2 秒轮询
-              一次全表聚合，等于自己给自己造锁竞争。所以它**可能是上一次的**，
-              说清楚是几点量到的，而不是让人以为这是此刻的。 */}
-          {db.stale && (
-            <p className="text-xs text-status-warning-ink">
-              {t("compression.db_stale", { time: new Date(db.stats_at).toLocaleTimeString() })}
-            </p>
-          )}
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {db && (
+          <>
             <Reading
               label={t("compression.reclaimable")}
               value={formatBytes(freelistBytes ?? 0)}
-              hint={
+              help={
                 db.auto_vacuum === 0
                   ? t("compression.reclaimable_hint_off")
                   : t("compression.reclaimable_hint_on")
@@ -970,68 +968,62 @@ function CompressionBody({
             />
             <Reading
               label={t("compression.rows")}
-              value={t("compression.rows_value", {
+              value={noPending && !db.framed_rows ? t("compression.progress_none") : t("compression.rows_value", {
                 pending: db.pending_rows.toLocaleString(),
                 framed: db.framed_rows.toLocaleString(),
               })}
-              hint={t("compression.rows_hint")}
+              help={t("compression.rows_hint")}
             />
+          </>
+        )}
+      </div>
+
+      {idle && db && (noPending || state.bytes_total === 0) && (
+        <p className="text-xs text-muted-foreground">
+          {noPending ? t("compression.progress_start_note") : t("compression.original_unmeasured")}
+        </p>
+      )}
+
+      {state.bytes_total > 0 && (
+        <div className={cn("grid grid-cols-1 gap-3", ratio && "md:grid-cols-2")}>
+          <Reading
+            label={t("compression.original")}
+            value={formatBytes(state.bytes_total)}
+            help={t("compression.original_hint")}
+          />
+          {ratio && (
             <Reading
-              label={t("compression.blocks")}
-              value={t("compression.blocks_value", {
-                blocks: db.block_rows.toLocaleString(),
-                groups: db.block_group_rows.toLocaleString(),
-              })}
-              hint={t("compression.blocks_hint", { size: formatBytes(db.block_group_bytes) })}
+              label={t("compression.ratio")}
+              value={`${ratio.toFixed(1)}×`}
+              help={t("compression.ratio_hint")}
+              hint={climbing ? t("compression.ratio_running") : undefined}
             />
-          </div>
+          )}
         </div>
       )}
 
-      {sqlite && (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <Reading
-            label="SQLite"
-            value={sqlite.journal.toUpperCase() || "—"}
-            hint={sqlite.journal === "wal"
-              ? t("compression.sqlite_wal", {
-                  size: formatBytes(sqlite.wal_bytes),
-                  pages: sqlite.auto_checkpoint_pages || "—",
-                })
-              : t("compression.sqlite_connections", { n: sqlite.connections })}
-          />
-          <Reading
-            label={t("compression.sqlite_queue")}
-            value={t("compression.sqlite_waiting", { n: sqlite.waiting })}
-            hint={t("compression.sqlite_backlog", {
-              logs: sqlite.billing_queue,
-              audits: sqlite.audit_queue,
-            })}
-          />
-          <Reading
-            label={t("compression.sqlite_latency")}
-            value={sqlite.samples
-              ? `${(sqlite.wait_p99_us / 1000).toFixed(2)} / ${(sqlite.hold_p99_us / 1000).toFixed(2)} ms`
-              : "—"}
-            hint={t("compression.sqlite_samples", { n: sqlite.samples })}
-          />
-          <Reading
-            label={t("compression.sqlite_busy")}
-            value={t("compression.sqlite_retries", {
-              busy: sqlite.busy,
-              retries: sqlite.retries + sqlite.billing_retries + sqlite.audit_retries,
-            })}
-            hint={t("compression.sqlite_failures", {
-              logs: sqlite.billing_failures,
-              audits: sqlite.audit_lost,
-            })}
-          />
-        </div>
+      {backlogVisible && sqlite && (
+        <p className="text-[11px] text-status-warning-ink">
+          {t("compression.diagnostics.backlog_summary", {
+            waiting: sqlite.waiting,
+            logs: sqlite.billing_queue,
+            audits: sqlite.audit_queue,
+          })}
+        </p>
+      )}
+      {failureVisible && sqlite && (
+        <p className="text-[11px] text-status-critical-ink">
+          {t("compression.diagnostics.failure_summary", {
+            logs: sqlite.billing_failures,
+            audits: sqlite.audit_lost,
+          })}
+        </p>
       )}
 
       {/* 空间回收：把 freelist 里的页还给文件系统。
           它与上面那个「可回收」读数是同一件事的两半，所以挨着放——
-          隔着半屏的话，用户看到"可回收 5 GiB"会不知道下一步该干什么。 */}
+          隔着半屏的话，用户看到"可回收 5 GiB"会不知道下一步该干什么。
+          上次回收的回执属于诊断信息，收在下方折叠里。 */}
       <ReclaimBlock
         reclaim={reclaim}
         policy={status.reclaim_policy}
@@ -1044,47 +1036,103 @@ function CompressionBody({
         onReclaim={onReclaim}
         onVacuum={onVacuum}
         onStop={onStop}
-        onEditPolicy={onEditPolicy}
       />
 
-      {/* 备份探测结论 */}
-      <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-border pt-2 text-xs">
+      {/* 备份探测结论：常显的是风险一句话，路径与做法收在帮助里。 */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-dashed border-border pt-2 text-xs">
         <span className="text-muted-foreground">{t("compression.backup.label")}</span>
         <span
           className={cn(
             "reading break-all",
-            backup.source === "manual" ? "text-status-good-ink" : "text-status-warning-ink"
+            noBackup ? "text-status-warning-ink" : "text-status-good-ink"
           )}
         >
-          {t(`compression.backup.${backup.source}` as never, { defaultValue: backup.source })}
+          {backupText}
         </span>
-        {backup.path && (
-          <span className="reading break-all text-muted-foreground">{backup.path}</span>
-        )}
-      </div>
-
-      {/* 策略 */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-dashed border-border pt-2 text-xs text-muted-foreground">
-        <span>
+        <HelpPopover label={t("compression.backup.help")}>
+          <p className="break-words">{backupHelp}</p>
+        </HelpPopover>
+        <span className="text-muted-foreground sm:ml-auto">
           {policy.enabled ? t("compression.policy_enabled") : t("compression.policy_disabled")}
         </span>
-        <span className="reading">
-          {t("compression.policy_batch", {
-            rows: policy.batch_rows,
-            bytes: formatBytes(policy.batch_bytes),
-          })}
-        </span>
-        {/* 只在非 0 时露出来：默认（0）不占位置，而一旦有人调过它，
-            迁移变慢就有了看得见的解释——否则那个旋钮会被忘在那儿。 */}
-        {policy.batch_interval_ms > 0 && (
-          <span className="reading">
-            {t("compression.policy_interval", { ms: policy.batch_interval_ms })}
+      </div>
+
+      <CompressionDiagnostics db={db} sqlite={sqlite} reclaim={reclaim} />
+    </div>
+  )
+}
+
+function CompressionProgress({
+  state,
+  db,
+  running,
+}: {
+  state: CompressionStatus["state"]
+  db: CompressionStatus["db"]
+  running: boolean
+}) {
+  const { t } = useTranslation("config")
+  const effectiveStatus = running ? "running" : state.status
+  const total = state.total_rows
+  const done = state.scanned
+  const hasProgress =
+    total > 0 &&
+    (effectiveStatus === "running" ||
+      effectiveStatus === "paused" ||
+      effectiveStatus === "failed" ||
+      effectiveStatus === "done")
+  const percent = hasProgress ? Math.min(Math.round((done / total) * 100), 100) : 0
+
+  let text = ""
+  if (!hasProgress) {
+    if (effectiveStatus === "running") {
+      text = t("compression.progress_measuring")
+    } else if (effectiveStatus === "paused") {
+      text = t("compression.progress_unknown_paused")
+    } else if (effectiveStatus === "failed") {
+      text = t("compression.progress_failed_unknown")
+    } else if (effectiveStatus === "done") {
+      text = t("compression.progress_done_empty")
+    } else if (db === null) {
+      text = t("compression.progress_unreadable")
+    } else if (db.pending_rows > 0) {
+      text = t("compression.progress_pending", { rows: db.pending_rows.toLocaleString() })
+    } else {
+      text = t("compression.progress_none")
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
+        <span className="text-muted-foreground">{t("compression.progress")}</span>
+        {hasProgress ? (
+          <span className="reading font-medium">
+            {t("compression.progress_value", {
+              done: done.toLocaleString(),
+              total: total.toLocaleString(),
+            })}
+          </span>
+        ) : (
+          <span className="text-muted-foreground">{text}</span>
+        )}
+        {hasProgress && state.skipped > 0 && (
+          <span className="text-muted-foreground">
+            {t("compression.skipped_value", { n: state.skipped.toLocaleString() })}
           </span>
         )}
-        <Button variant="link" size="sm" className="h-auto px-0 text-xs" onClick={onEdit}>
-          {t("compression.edit_policy")}
-        </Button>
       </div>
+      {hasProgress && (
+        <Meter
+          value={percent}
+          trackLabel={t("compression.progress_label", { percent })}
+        />
+      )}
+      {effectiveStatus === "failed" && state.last_error && (
+        <p className="reading text-xs break-all text-status-critical-ink">
+          {t("compression.failed_after", { n: state.attempts })}: {state.last_error}
+        </p>
+      )}
     </div>
   )
 }
@@ -1093,33 +1141,30 @@ function Reading({
   label,
   value,
   hint,
+  help,
 }: {
   label: string
   value: string
-  hint: string
+  hint?: string
+  help?: string
 }) {
   return (
     <div className="space-y-0.5">
-      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <div className="flex items-center gap-1.5">
+        <span className="text-xs font-medium text-muted-foreground">{label}</span>
+        {help && <HelpHint label={label} text={help} />}
+      </div>
       <p className="reading text-sm font-semibold">{value}</p>
-      <p className="text-[11px] text-muted-foreground">{hint}</p>
+      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
     </div>
   )
 }
 
 /**
- * 空间回收那一块：上一次回收的结论 + 触发按钮。
+ * 空间回收那一块：触发按钮、不能点的原因、以及按钮旁的短风险提示。
  *
- * ## 为什么"上一次为什么停的"要当正文显示
- *
- * 因为 `no_auto_vacuum` 这一个值，是"点了按钮、瞬间完成、什么都没变"
- * 与"这个库得先转一次"之间的全部区别。后端如实记了它，界面就有义务说出来。
- *
- * ## 为什么按钮会灰
- *
- * 每种灰都有理由，而且都写在按钮下面（见调用方算的 `blocked`）。一个不写
- * 原因的灰按钮会被当成故障——尤其 `no_auto_vacuum` 这一种，它不是"暂时不行"，
- * 是这个库的形态决定了这条路走不通，得换一条路。
+ * 上次回收的回执（放了多少、为什么停的、跑了几批）收在「运行诊断」折叠里；
+ * 运行中、报错与禁用原因仍留在外面，不能让一个灰按钮没有解释。
  */
 function ReclaimBlock({
   reclaim,
@@ -1133,7 +1178,6 @@ function ReclaimBlock({
   onReclaim,
   onVacuum,
   onStop,
-  onEditPolicy,
 }: {
   reclaim: CompressionStatus["reclaim"]
   policy: ReclaimPolicy
@@ -1147,16 +1191,8 @@ function ReclaimBlock({
   onReclaim: () => void
   onVacuum: () => void
   onStop: () => void
-  onEditPolicy: () => void
 }) {
   const { t } = useTranslation("config")
-  const ran = reclaim.status === "done" || reclaim.status === "failed"
-  // 换过多少：只有真放过页才说得出这个数。启动期的转换/VACUUM 也记了，
-  // 所以它同时是"上次启动时做过什么"的回执。
-  const shrank =
-    ran && reclaim.file_size_before > 0 && reclaim.file_size_after > 0
-      ? reclaim.file_size_after < reclaim.file_size_before
-      : false
 
   /**
    * 正在跑的是哪一趟。**必须分开说**，因为两条路的界面行为不一样：
@@ -1169,27 +1205,12 @@ function ReclaimBlock({
    */
   const vacuuming = reclaiming && reclaimKind === "vacuum"
   const reclaimingNow = reclaiming && !vacuuming
-  // 回执那一行按 kind 分两套说法：重整没有"执行了几条语句"这回事（它是整库重写），
-  // 而回收那套里的批量读数正是它的诊断价值所在。老记录没有 kind，按回收看待。
-  const lastWasVacuum = reclaim.kind === "vacuum"
 
   return (
     <div className="space-y-2 border-t border-dashed border-border pt-2">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
-            <span className="font-medium text-muted-foreground">
-              {t("compression.reclaim.label")}
-            </span>
-            {ran ? (
-              <span className="reading">
-                {t("compression.reclaim.freed", {
-                  size: formatBytes(reclaim.freed_bytes),
-                })}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">{t("compression.reclaim.never")}</span>
-            )}
             {reclaiming && (
               <span className="flex items-center gap-1 text-status-good-ink">
                 <Loader2 className="size-3 animate-spin" />
@@ -1202,57 +1223,15 @@ function ReclaimBlock({
             )}
             {/* 定时回收开着就挂个小标：它是**后台自己会动**的状态，不显示的话
                 用户只能从"我没点过，它怎么跑过了"里反推出来。 */}
-            {policy.enabled && (
-              <span className="text-[11px] text-muted-foreground">
-                {t("compression.reclaim.auto_on", {
-                  size: formatBytes(policy.min_bytes),
-                  min: Math.round(policy.check_interval_sec / 60),
-                })}
-              </span>
-            )}
-          </div>
-          {ran && (
-            <p className="reading text-[11px] break-all text-muted-foreground">
-              {lastWasVacuum
-                ? t("compression.vacuum.how", {
-                    reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
-                      defaultValue: reclaim.stop_reason,
-                    }),
-                    source: t(`compression.reclaim.source.${reclaim.source}` as never, {
-                      defaultValue: reclaim.source,
-                    }),
-                    duration: formatDurationMs(reclaim.duration_ms),
+            <span className="text-[11px] text-muted-foreground">
+              {policy.enabled
+                ? t("compression.reclaim.auto_on", {
+                    size: formatBytes(policy.min_bytes),
+                    min: Math.round(policy.check_interval_sec / 60),
                   })
-                : t("compression.reclaim.how", {
-                    reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
-                      defaultValue: reclaim.stop_reason,
-                    }),
-                    source: t(`compression.reclaim.source.${reclaim.source}` as never, {
-                      defaultValue: reclaim.source,
-                    }),
-                    duration: formatDurationMs(reclaim.duration_ms),
-                    calls: reclaim.calls,
-                  })}
-              {/* 持续那一趟要额外说"几轮"：同一个库，`1 轮` 和 `37 轮` 是两次
-                  完全不同的运维动作，光看耗时看不出来（一次是到点收工，
-                  一次是一路放到底）。 */}
-              {!lastWasVacuum &&
-                reclaim.continuous &&
-                " · " +
-                  t("compression.reclaim.rounds", { rounds: reclaim.rounds.toLocaleString() })}
-              {/* 批量是**诊断读数**：它由后端按每批实测耗时自己收敛（16–512），
-                  而这个数直接决定"这个洞要收几轮"。真机上正是它把 8.9 秒一批
-                  的库收了回来，所以值得露出来一个数。 */}
-              {!lastWasVacuum && reclaim.batch_size > 0 &&
-                " · " + t("compression.reclaim.batch", { size: reclaim.batch_size })}
-              {shrank &&
-                " · " +
-                  t("compression.reclaim.file_change", {
-                    before: formatBytes(reclaim.file_size_before),
-                    after: formatBytes(reclaim.file_size_after),
-                  })}
-            </p>
-          )}
+                : t("compression.reclaim.policy_off")}
+            </span>
+          </div>
           {/* 有 last_error 就显示，不只在 failed 时：`stalled` 是 done 但要带话说清
               为什么提前收工——那一句在收工理由里指了过来说"细节见下方报错"。 */}
           {reclaim.last_error && (
@@ -1277,12 +1256,9 @@ function ReclaimBlock({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {/* 「停止」只在真有一趟**能停的**在跑时出现。持续回收可能跑十几分钟，
-              没有这个按钮，用户唯一能做的就是等——而它偏偏是"我现在不想让它
-              继续占库了"这种最常见的念头。
-              重整那一趟**不画它**：VACUUM 是一条语句，没有批间这个时机，后端也会
-              明确拒绝。画一个按下去必然报错的按钮，不如不画。 */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* 「停止」只在真有一趟**能停的**在跑时出现。重整那一趟**不画它**：
+              VACUUM 是一条语句，没有批间这个时机，后端也会明确拒绝。 */}
           {reclaimingNow && (
             <Button variant="outline" size="sm" onClick={onStop} disabled={stopping}>
               {stopping ? <Loader2 className="size-4 animate-spin" /> : <Square className="size-4" />}
@@ -1309,11 +1285,6 @@ function ReclaimBlock({
               </>
             )}
           </Button>
-          {/* 「立即重整」与「回收」并排，因为它们是同一个目标的**两条路**：
-              大的空洞走它（一次还干净，代价是 2 倍磁盘 + 一个排他窗口），
-              小的、经常性的那部分走回收。只用其中一个的话，第一条路上的用户
-              面对一个 6 GB 的 freelist 只能按 57 页/秒慢慢等。
-              它的禁用判据**独立于回收**：那一条要求开了 auto_vacuum，这一条不要求。 */}
           <Button
             variant="outline"
             size="sm"
@@ -1338,17 +1309,188 @@ function ReclaimBlock({
         {/* 只在这一轮确实有东西可放时说代价。没东西可放时的警告是噪音，
             而噪音会让真正的警告失效。 */}
         {blocked === null && freelistBytes !== null && freelistBytes > 0 && (
-          <span className="text-status-warning-ink">{t("compression.reclaim.cost")}</span>
+          <span className="text-status-warning-ink">{t("compression.reclaim.risk_short")}</span>
         )}
         {/* 重整那一条是**更重的一档**（连读都进不来），所以用更重的颜色。
             两条并排不是重复：它们说的是一件事的两种代价，用户要据此选一条。 */}
         {vacuumBlocked === null && freelistBytes !== null && freelistBytes > 0 && (
-          <span className="text-status-critical-ink">{t("compression.vacuum.cost")}</span>
+          <span className="text-status-critical-ink">{t("compression.vacuum.risk_short")}</span>
         )}
-        <Button variant="link" size="sm" className="h-auto px-0 text-[11px]" onClick={onEditPolicy}>
-          {t("compression.reclaim.policy_edit")}
-        </Button>
       </div>
+    </div>
+  )
+}
+
+function CompressionDiagnostics({
+  db,
+  sqlite,
+  reclaim,
+}: {
+  db: CompressionStatus["db"]
+  sqlite: CompressionStatus["sqlite"]
+  reclaim: CompressionStatus["reclaim"]
+}) {
+  const { t } = useTranslation("config")
+  const [open, setOpen] = useState(false)
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="inset-surface rounded-md border border-dashed border-border p-3"
+    >
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          className="flex w-full flex-wrap items-center justify-between gap-2 rounded-sm text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          <span className="flex items-center gap-1.5 text-xs font-medium">
+            <ChevronDown
+              className={cn("size-3.5 transition-transform", open && "rotate-180")}
+              aria-hidden="true"
+            />
+            {t("compression.diagnostics.title")}
+          </span>
+          <span className="text-[11px] text-muted-foreground">
+            {t("compression.diagnostics.hint")}
+          </span>
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="space-y-3 pt-3">
+        {sqlite && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Reading
+              label="SQLite"
+              value={sqlite.journal.toUpperCase() || "—"}
+              hint={
+                sqlite.journal === "wal"
+                  ? t("compression.sqlite_wal", {
+                      size: formatBytes(sqlite.wal_bytes),
+                      pages: sqlite.auto_checkpoint_pages || "—",
+                    })
+                  : t("compression.sqlite_connections", { n: sqlite.connections })
+              }
+            />
+            <Reading
+              label={t("compression.sqlite_queue")}
+              value={t("compression.sqlite_waiting", { n: sqlite.waiting })}
+              hint={t("compression.sqlite_backlog", {
+                logs: sqlite.billing_queue,
+                audits: sqlite.audit_queue,
+              })}
+            />
+            <Reading
+              label={t("compression.sqlite_latency")}
+              value={
+                sqlite.samples
+                  ? `${(sqlite.wait_p99_us / 1000).toFixed(2)} / ${(sqlite.hold_p99_us / 1000).toFixed(2)} ms`
+                  : "—"
+              }
+              hint={t("compression.sqlite_samples", { n: sqlite.samples })}
+            />
+            <Reading
+              label={t("compression.sqlite_busy")}
+              value={t("compression.sqlite_retries", {
+                busy: sqlite.busy,
+                retries: sqlite.retries + sqlite.billing_retries + sqlite.audit_retries,
+              })}
+              hint={t("compression.sqlite_failures", {
+                logs: sqlite.billing_failures,
+                audits: sqlite.audit_lost,
+              })}
+            />
+          </div>
+        )}
+
+        {db && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Reading
+              label={t("compression.blocks")}
+              value={t("compression.blocks_value", {
+                blocks: db.block_rows.toLocaleString(),
+                groups: db.block_group_rows.toLocaleString(),
+              })}
+              help={t("compression.blocks_hint", { size: formatBytes(db.block_group_bytes) })}
+            />
+          </div>
+        )}
+
+        <ReclaimRecord reclaim={reclaim} />
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function ReclaimRecord({ reclaim }: { reclaim: CompressionStatus["reclaim"] }) {
+  const { t } = useTranslation("config")
+  const ran = reclaim.status === "done" || reclaim.status === "failed"
+  // 换过多少：只有真放过页才说得出这个数。启动期的转换/VACUUM 也记了，
+  // 所以它同时是"上次启动时做过什么"的回执。
+  const shrank =
+    ran && reclaim.file_size_before > 0 && reclaim.file_size_after > 0
+      ? reclaim.file_size_after < reclaim.file_size_before
+      : false
+  // 回执那一行按 kind 分两套说法：重整没有"执行了几条语句"这回事（它是整库重写），
+  // 而回收那套里的批量读数正是它的诊断价值所在。老记录没有 kind，按回收看待。
+  const lastWasVacuum = reclaim.kind === "vacuum"
+
+  return (
+    <div className="space-y-1 border-t border-dashed border-border pt-2">
+      <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
+        <span className="font-medium text-muted-foreground">
+          {t("compression.diagnostics.reclaim_history")}
+        </span>
+        {ran ? (
+          <span className="reading">
+            {t("compression.reclaim.freed", {
+              size: formatBytes(reclaim.freed_bytes),
+            })}
+          </span>
+        ) : (
+          <span className="text-muted-foreground">{t("compression.reclaim.never")}</span>
+        )}
+      </div>
+      {ran && (
+        <p className="reading text-[11px] break-all text-muted-foreground">
+          {lastWasVacuum
+            ? t("compression.vacuum.how", {
+                reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
+                  defaultValue: reclaim.stop_reason,
+                }),
+                source: t(`compression.reclaim.source.${reclaim.source}` as never, {
+                  defaultValue: reclaim.source,
+                }),
+                duration: formatDurationMs(reclaim.duration_ms),
+              })
+            : t("compression.reclaim.how", {
+                reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
+                  defaultValue: reclaim.stop_reason,
+                }),
+                source: t(`compression.reclaim.source.${reclaim.source}` as never, {
+                  defaultValue: reclaim.source,
+                }),
+                duration: formatDurationMs(reclaim.duration_ms),
+                calls: reclaim.calls,
+              })}
+          {/* 持续那一趟要额外说"几轮"：同一个库，`1 轮` 和 `37 轮` 是两次
+              完全不同的运维动作，光看耗时看不出来（一次是到点收工，
+              一次是一路放到底）。 */}
+          {!lastWasVacuum &&
+            reclaim.continuous &&
+            " · " +
+              t("compression.reclaim.rounds", { rounds: reclaim.rounds.toLocaleString() })}
+          {/* 批量是**诊断读数**：它由后端按每批实测耗时自己收敛（16–512），
+              而这个数直接决定"这个洞要收几轮"。 */}
+          {!lastWasVacuum && reclaim.batch_size > 0 &&
+            " · " + t("compression.reclaim.batch", { size: reclaim.batch_size })}
+          {shrank &&
+            " · " +
+              t("compression.reclaim.file_change", {
+                before: formatBytes(reclaim.file_size_before),
+                after: formatBytes(reclaim.file_size_after),
+              })}
+        </p>
+      )}
     </div>
   )
 }
@@ -1434,15 +1576,15 @@ function PolicyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("compression.edit_title")}</DialogTitle>
           <DialogDescription>{t("compression.edit_desc")}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4">
-          <div className="flex flex-row items-center justify-between rounded-lg border p-4">
-            <div className="space-y-0.5 pr-4">
+        <div className="space-y-3">
+          <div className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
+            <div className="space-y-0.5 pr-3">
               <div className="flex items-center gap-1.5">
                 <Label>{t("compression.policy_switch")}</Label>
                 <HelpHint
@@ -1455,7 +1597,7 @@ function PolicyDialog({
             <Switch checked={enabled} onCheckedChange={setEnabled} />
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div className="space-y-2">
               <FieldLabel
                 htmlFor="comp-batch-rows"
@@ -1603,15 +1745,15 @@ function ReclaimPolicyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("compression.reclaim.policy_title")}</DialogTitle>
           <DialogDescription>{t("compression.reclaim.policy_desc")}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4">
-          <div className="flex flex-row items-center justify-between rounded-lg border p-4">
-            <div className="space-y-0.5 pr-4">
+        <div className="space-y-3">
+          <div className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
+            <div className="space-y-0.5 pr-3">
               <div className="flex items-center gap-1.5">
                 <Label>{t("compression.reclaim.policy_switch")}</Label>
                 <HelpHint
@@ -1626,7 +1768,7 @@ function ReclaimPolicyDialog({
             <Switch checked={enabled} onCheckedChange={setEnabled} />
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div className="space-y-2">
               <FieldLabel
                 htmlFor="reclaim-min-bytes"

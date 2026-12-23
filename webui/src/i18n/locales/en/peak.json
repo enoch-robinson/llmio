@@ -12,7 +12,7 @@
   "overrides_value": "{{n}} days",
   "overrides_none": "None",
   "overrides_empty_hint": "No date overrides yet: public holidays and shifted workdays cannot be derived from weekdays, so days without an override fall back to the weekly workday setting.",
-  "holiday": "Holiday sync",
+  "holiday": "Holidays",
   "holiday_never": "Never synced",
   "holiday_synced": "{{time}}, from {{source}}",
   "edit": "Edit calendar",
@@ -97,5 +97,10 @@
     "4": "Thu",
     "5": "Fri",
     "6": "Sat"
-  }
+  },
+  "help": "The time zone used to evaluate windows and which days count as workdays apply to every provider. Without a holiday sync, public holidays and shifted workdays are not included automatically; dates without an override fall back to the weekly workday setting. Sync or add dates in the calendar editor.",
+  "help_label": "About the peak workday calendar",
+  "manage_link": "Set peak hours",
+  "weekday_range": "{{from}}–{{to}}",
+  "weekday_join": ", "
 }

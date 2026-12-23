@@ -4,7 +4,7 @@
   "load_failed_hint": "What is shown below may not be the saved values. Retry before saving.",
   "retry": "Retry",
   "anthropic": {
-    "title": "Anthropic Token Counting Config",
+    "title": "Anthropic token counting",
     "desc": "Configure the Anthropic API connection for token counting",
     "base_url": "Base URL",
     "api_key": "API Key",
@@ -12,12 +12,17 @@
     "not_configured": "Not configured",
     "edit": "Edit Config",
     "test": "Test Config",
-    "testing": "Testing...",
+    "testing": "Testing…",
     "edit_title": "Edit Anthropic Config",
     "edit_desc": "Update Anthropic API connection settings",
     "base_url_validation": "Base URL is required",
     "api_key_validation": "API Key is required",
-    "version_validation": "Version is required"
+    "version_validation": "Version is required",
+    "configured": "Configured",
+    "configured_host": "Configured · {{host}}",
+    "test_connection": "Test connection",
+    "help": "Uses Anthropic to count tokens when usage data is missing. Configured means the connection details are saved, not tested.",
+    "help_label": "About Anthropic token counting"
   },
   "log_cleanup": {
     "title": "Scheduled Log Cleanup",
@@ -26,8 +31,8 @@
     "enabled_on": "Enabled",
     "enabled_off": "Disabled",
     "retention_days": "Retention Days",
-    "retention_days_value": "Keep the latest {{days}} day(s)",
-    "edit": "Edit Config",
+    "retention_days_value": "Retention: {{days}} days",
+    "edit": "Edit cleanup",
     "edit_title": "Edit Scheduled Log Cleanup",
     "edit_desc": "Update the automatic cleanup toggle and log retention days",
     "retention_days_validation": "Retention days must be greater than 0",
@@ -42,7 +47,10 @@
     "history_duration": "Duration",
     "source_scheduled": "Scheduled",
     "source_manual": "Manual",
-    "history_load_failed": "Failed to load cleanup history"
+    "history_load_failed": "Failed to load cleanup history",
+    "help": "When enabled, request logs older than the retention period are deleted on a daily schedule and cannot be recovered; cleanup history shows each run.",
+    "help_label": "About scheduled log cleanup",
+    "delete_note": "When enabled, request logs older than the retention period are permanently deleted and cannot be recovered."
   },
   "compression": {
     "title": "Database Compression",
@@ -60,10 +68,18 @@
     "progress_label": "Migration progress {{percent}}%",
     "skipped_value": "{{n}} needed no change",
     "failed_after": "Halted after {{n}} consecutive failures",
+    "progress_pending": "Not started yet: {{rows}} rows pending migration",
+    "progress_none": "No historical rows pending migration",
+    "progress_start_note": "Select “Start migration” to compress new logs as they are written.",
+    "progress_unreadable": "Database stats are temporarily unreadable; cannot tell whether any rows are pending",
+    "progress_measuring": "Counting pending rows…",
+    "progress_unknown_paused": "Paused, no progress measured yet",
+    "progress_done_empty": "Completed: no rows needed rewriting this run",
+    "progress_failed_unknown": "Last run failed, no progress measured yet",
     "original": "Original bodies",
     "original_hint": "Total original bytes across the table, measured once when a run starts",
-    "original_unmeasured": "Not measured yet: one \"Start migration\" measures it (reads record headers only, changes nothing)",
-    "stored": "Actual usage",
+    "original_unmeasured": "Original size not measured yet. Migration measures it and rewrites historical request bodies.",
+    "stored": "Database size",
     "stored_hint": "Size the database file actually occupies on disk (including not-yet-reclaimed free space — see \"Reclaimable\")",
     "ratio": "Ratio",
     "ratio_hint": "Original ÷ actual usage",
@@ -90,6 +106,13 @@
     "sqlite_failures": "Billing failures: {{logs}} · Lost audits: {{audits}}",
     "db_unavailable_short": "Database stats are temporarily unavailable; they refresh automatically",
     "db_stale": "Database stats measured at {{time}} (too busy to measure right now)",
+    "diagnostics": {
+      "title": "Runtime diagnostics",
+      "hint": "SQLite, queue latency, chunk tables and last reclaim record",
+      "reclaim_history": "Last reclaim record",
+      "backlog_summary": "Write backlog: {{waiting}} waiting · pending billing {{logs}} / audit {{audits}}",
+      "failure_summary": "Write failures: billing {{logs}} · lost audits {{audits}}"
+    },
     "reclaim": {
       "label": "Reclaim:",
       "never": "Has never been run",
@@ -100,6 +123,7 @@
       "button": "Reclaim {{size}}",
       "button_bare": "Reclaim space",
       "cost": "Reclaim blocks writes to the database for its whole duration: write requests queue, and any that cannot get write access within 5 seconds fail. Reads are unaffected. Each round runs for at most 90 seconds; the remainder is left for next time.",
+      "risk_short": "Writes queue during reclaim; requests still waiting after 5s fail.",
       "title": "Reclaim free pages in the database",
       "desc": "Return the free pages already released inside the database file to the filesystem. This does not modify data; it can be run repeatedly and can be interrupted.",
       "flow_title": "What it does",
@@ -122,6 +146,7 @@
       "stopping": "Stopping…",
       "auto_on": "Auto reclaim: when reclaimable space exceeds {{size}}, checked every {{min}} minutes",
       "policy_edit": "Reclaim policy",
+      "policy_off": "Scheduled reclaim: off",
       "policy_title": "Space reclaim policy",
       "policy_desc": "Whether the service reclaims space automatically in the background. Off by default — reclaim blocks writes to the database while it runs, which users can notice, so when the database may be occupied is your decision.",
       "policy_switch": "Background reclaim",
@@ -162,6 +187,7 @@
       "button": "Compact now",
       "running": "Compacting",
       "cost": "The database is completely unavailable during compaction (no reads, no writes); measured at about 57 seconds for a 7 GiB database.",
+      "risk_short": "Compaction blocks reads and writes and cannot be stopped.",
       "how": "Triggered by: {{source}} · Stopped because: {{reason}} · Took {{duration}}",
       "title": "Compact the database (VACUUM)",
       "desc": "Rewrite the whole database once, returning every free page to the filesystem in one go. The data itself does not change, but every page is rewritten, including indexes and block tables.",
@@ -177,7 +203,7 @@
       "confirm": "Start compaction",
       "blocked": {
         "no_stats": "The database status cannot be read right now, so it cannot be confirmed that there is enough disk space.",
-        "no_space": "There is not enough free disk space for this compaction: it needs twice the size of the database file (plus a small margin). Free up some space, or use reclaim instead — that route needs no extra space."
+        "no_space": "Not enough space for compaction. Free up more than twice the database size and try again."
       }
     },
     "backup": {
@@ -185,13 +211,15 @@
       "manual": "A usable backup was found",
       "stale": "The backup detected is smaller than the current database and may be a stale pre-migration backup — restoring it would lose data",
       "missing": "No backup found",
-      "forced": "Run without a backup after operator confirmation"
+      "forced": "Run without a backup after operator confirmation",
+      "help": "About backup detection"
     },
-    "policy_enabled": "Automatic progress: on",
-    "policy_disabled": "Automatic progress: off (manual runs still work)",
+    "policy_enabled": "Automatic migration: on",
+    "policy_disabled": "Automatic migration: off",
     "policy_batch": "{{rows}} rows / {{bytes}} per batch",
     "policy_interval": "{{ms}} ms between batches",
     "edit_policy": "Adjust policy",
+    "more_actions": "More actions",
     "start": "Start migration",
     "running": "Migrating…",
     "pause": "Pause",
@@ -262,15 +290,15 @@
     "save_failed": "Failed to save config"
   },
   "model_autofill": {
-    "title": "Model capability and price auto-fill",
+    "title": "Auto-fill capabilities and prices",
     "desc": "Pre-fill capabilities and prices in the association form. Model discovery also downloads selected models.dev and LiteLLM catalogs in the background to fill in capabilities. Only manually entered public prices are shared.",
     "enabled": "Auto-fill",
-    "enabled_on": "Enabled — fills automatically",
-    "enabled_off": "Disabled — no auto-fill",
+    "enabled_on": "Enabled",
+    "enabled_off": "Disabled",
     "enabled_help": "Turning this off stops form auto-fill, discovery downloads and automatic capability detection. Manual public metadata still applies.",
     "overwrite": "Overwrite existing values",
-    "overwrite_on": "Overwrite",
-    "overwrite_off": "Do not overwrite; fill blanks only",
+    "overwrite_on": "Overwrite existing values",
+    "overwrite_off": "Fill blanks only",
     "overwrite_help": "When on, values from the data sources replace values already in the form. When off, only items that have no value yet are filled. Defaults to off.",
     "allow_deprecated": "Suggest deprecated models",
     "allow_deprecated_help": "When on, models the data source marks as deprecated are suggested too. Defaults to off.",
@@ -290,6 +318,16 @@
     "edit_desc": "Change the default behaviour of filling model capabilities and prices in the association dialog.",
     "status_on": "Current state: enabled. New associations are filled with capabilities and prices, all editable before saving.",
     "status_off": "Current state: disabled. The association dialog does not fill anything; capabilities and prices must be entered by hand.",
-    "load_failed": "Failed to read the auto-fill policy: {{message}}"
-  }
+    "load_failed": "Failed to read the auto-fill policy: {{message}}",
+    "help": "Pre-fills capabilities and reference prices for new model associations. You can edit them before saving. Discovery also uses these catalogs for capabilities. Only manual prices are published.",
+    "help_label": "About model auto-fill",
+    "sources_recommended_short": "Recommended sources",
+    "sources_short": "Custom sources: {{sources}}",
+    "field_help_label": "About {{field}}"
+  },
+  "groups": {
+    "billing": "Models & billing",
+    "storage": "Data & storage"
+  },
+  "load_unknown": "Failed to load; status unknown"
 }

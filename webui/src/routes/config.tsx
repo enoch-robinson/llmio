@@ -14,7 +14,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import {
   Form,
   FormControl,
@@ -25,9 +24,11 @@ import {
 } from '@/components/ui/form';
 import Loading from '@/components/loading';
 import { ErrorState, ListSkeleton } from '@/components/state-views';
-import { AlertTriangle } from 'lucide-react';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
+import { AlertTriangle, Loader2 } from 'lucide-react';
+import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
+import { HelpPopover } from '@/components/help-popover';
+import { useDialogReturnFocus } from '@/hooks/use-dialog-return-focus';
 import { configAPI, type AnthropicCountTokens, type LogCleanupPolicy, type LogCleanupRecord, getCleanupHistory, testCountTokens } from '@/lib/api';
 import { PeakCalendarCard } from '@/routes/peak-calendar';
 import { CompressionCard } from '@/routes/compression-card';
@@ -62,6 +63,18 @@ const defaultLogCleanupConfig: LogCleanupPolicy = {
   retention_days: 30,
 };
 
+/** 只取安全的主机名，不带协议、路径、查询参数或凭据。 */
+function safeHostname(baseUrl?: string): string | null {
+  if (!baseUrl) return null;
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.host || null;
+  } catch {
+    return null;
+  }
+}
+
 export default function ConfigPage() {
   const { t } = useTranslation(['config', 'common']);
   const [loading, setLoading] = useState(true);
@@ -72,6 +85,7 @@ export default function ConfigPage() {
   const [logCleanupConfig, setLogCleanupConfig] = useState<LogCleanupPolicy>(defaultLogCleanupConfig);
   const [testing, setTesting] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const dialogFocus = useDialogReturnFocus();
   const [history, setHistory] = useState<LogCleanupRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -100,8 +114,8 @@ export default function ConfigPage() {
    * ——那时界面上的"未配置"是在替一个未知状态作断言。原先两者共用同一个 catch
    * 且都不出声，等于把失败说成了"没配过"。
    *
-   * 这里不把整页换成失败态：卡片上显示的是默认值，编辑与保存本身不依赖这次读取，
-   * 因此失败只作提示——但必须说清"下面显示的可能不是已保存的值"。
+   * 这里不把整页换成失败态：编辑与保存本身不依赖这次读取，因此失败只作提示——
+   * 但必须说清"下面显示的可能不是已保存的值"，并把两项的状态显示为未知而非默认值。
    */
   const loadConfig = useCallback(async () => {
     try {
@@ -115,6 +129,8 @@ export default function ConfigPage() {
       if (anthropicResponse.value) {
         const nextAnthropicConfig = JSON.parse(anthropicResponse.value) as AnthropicCountTokens;
         setAnthropicConfig(nextAnthropicConfig);
+      } else {
+        setAnthropicConfig(null);
       }
 
       if (logCleanupResponse.value) {
@@ -208,6 +224,24 @@ export default function ConfigPage() {
     }
   };
 
+  const anthropicConfigured = Boolean(
+    anthropicConfig?.base_url && anthropicConfig?.api_key && anthropicConfig?.version
+  );
+  const anthropicHost = anthropicConfigured ? safeHostname(anthropicConfig?.base_url) : null;
+  const anthropicSummary = loadError
+    ? t('load_unknown')
+    : anthropicConfigured
+      ? anthropicHost
+        ? t('anthropic.configured_host', { host: anthropicHost })
+        : t('anthropic.configured')
+      : t('anthropic.not_configured');
+
+  const logCleanupSummary = loadError
+    ? t('load_unknown')
+    : logCleanupConfig.enabled
+      ? `${t('log_cleanup.enabled_on')} · ${t('log_cleanup.retention_days_value', { days: logCleanupConfig.retention_days })}`
+      : t('log_cleanup.enabled_off');
+
   if (loading) {
     return <Loading message={t('common:loading')} />;
   }
@@ -216,7 +250,7 @@ export default function ConfigPage() {
     <PageContainer>
       <PageHeader title={t('title')} />
       {loadError ? (
-        <div className="flex flex-wrap items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-2">
+        <div className="inset-surface flex flex-wrap items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-1.5">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
           <div className="min-w-0 flex-1 space-y-0.5">
             <p className="text-sm font-medium text-status-warning-ink">{t('load_failed')}</p>
@@ -229,134 +263,106 @@ export default function ConfigPage() {
         </div>
       ) : null}
 
-      <PageContent>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium">{t('anthropic.title')}</CardTitle>
-              <CardDescription className="text-[11px]">
-                {t('anthropic.desc')}
-              </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label>{t('anthropic.base_url')}</Label>
-                <p className="text-sm text-muted-foreground break-all">
-                  {anthropicConfig?.base_url || t('anthropic.not_configured')}
-                </p>
+      <PageContent className="space-y-(--space-block)">
+        <section className="space-y-3" aria-labelledby="config-group-billing">
+          <h2 id="config-group-billing" className="text-sm font-semibold">{t('groups.billing')}</h2>
+          <Card className="gap-0 overflow-hidden py-0">
+            <div className="divide-y divide-border">
+              <div className="flex flex-col gap-3 p-(--card-inset) sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <h3 className="text-sm font-medium">{t('anthropic.title')}</h3>
+                    <HelpPopover label={t('anthropic.help_label')}>
+                      <p>{t('anthropic.help')}</p>
+                    </HelpPopover>
+                  </div>
+                  <p className="break-words text-xs text-muted-foreground">{anthropicSummary}</p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
+                  {anthropicConfigured && !loadError ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={testConfig}
+                      disabled={testing}
+                    >
+                      {testing ? (
+                        <>
+                          <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                          {t('anthropic.testing')}
+                        </>
+                      ) : (
+                        t('anthropic.test_connection')
+                      )}
+                    </Button>
+                  ) : null}
+                  <Button size="sm" onClick={openAnthropicDialog}>
+                    {t('anthropic.edit')}
+                  </Button>
+                </div>
               </div>
-              <div className="space-y-2">
-                <Label>{t('anthropic.api_key')}</Label>
-                <p className="text-sm text-muted-foreground">
-                  {anthropicConfig?.api_key ? (
-                    <span className="font-mono">
-                      {anthropicConfig.api_key.substring(0, 8)}...
-                    </span>
-                  ) : (
-                    t('anthropic.not_configured')
-                  )}
-                </p>
+
+              <ModelAutofillCard />
+
+              {/*
+                峰谷的工作日日历自带一个端点与四种状态，因此它是一行自带取数的设置，
+                而不是并进上面 loadConfig 的那一次 Promise.all——并进去的话，它读失败
+                会把整页说成"读取现有配置失败"，而另外两项其实好着。
+                时段与乘数不在这里：那是每条上游自己的商务条款，配在「模型 × 上游」。
+              */}
+              <PeakCalendarCard />
+            </div>
+          </Card>
+        </section>
+
+        <section className="space-y-3" aria-labelledby="config-group-storage">
+          <h2 id="config-group-storage" className="text-sm font-semibold">{t('groups.storage')}</h2>
+
+          <Card className="gap-0 overflow-hidden py-0">
+            <div className="flex flex-col gap-3 p-(--card-inset) sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1">
+                  <h3 className="text-sm font-medium">{t('log_cleanup.title')}</h3>
+                  <HelpPopover label={t('log_cleanup.help_label')}>
+                    <p>{t('log_cleanup.help')}</p>
+                  </HelpPopover>
+                </div>
+                <p className="break-words text-xs text-muted-foreground">{logCleanupSummary}</p>
               </div>
-              <div className="space-y-2">
-                <Label>{t('anthropic.version')}</Label>
-                <p className="text-sm text-muted-foreground">
-                  {anthropicConfig?.version || t('anthropic.not_configured')}
-                </p>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    fetchHistory(1);
+                    setHistoryOpen(true);
+                  }}
+                >
+                  {t('log_cleanup.view_history')}
+                </Button>
+                <Button size="sm" onClick={openLogCleanupDialog}>
+                  {t('log_cleanup.edit')}
+                </Button>
               </div>
             </div>
-          </CardContent>
+          </Card>
 
-          <CardFooter className="flex justify-between">
-            <Button onClick={openAnthropicDialog}>{t('anthropic.edit')}</Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={testConfig}
-              disabled={!anthropicConfig?.api_key || testing}
-            >
-              {testing ? (
-                <>
-                  <span className="inline-block w-4 h-4 mr-2 border-2 border-current border-t-transparent rounded-full animate-spin"></span>
-                  {t('anthropic.testing')}
-                </>
-              ) : (
-                t('anthropic.test')
-              )}
-            </Button>
-          </CardFooter>
-        </Card>
-
-        <Card className="mt-4">
-          <CardHeader>
-            <CardTitle className="text-sm font-medium">{t('log_cleanup.title')}</CardTitle>
-            <CardDescription className="text-[11px]">{t('log_cleanup.desc')}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label>{t('log_cleanup.enabled')}</Label>
-                <p className="text-sm text-muted-foreground">
-                  {logCleanupConfig.enabled ? t('log_cleanup.enabled_on') : t('log_cleanup.enabled_off')}
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label>{t('log_cleanup.retention_days')}</Label>
-                <p className="text-sm text-muted-foreground">
-                  {t('log_cleanup.retention_days_value', { days: logCleanupConfig.retention_days })}
-                </p>
-              </div>
-            </div>
-          </CardContent>
-          <CardFooter className="flex gap-2">
-            <Button onClick={openLogCleanupDialog}>{t('log_cleanup.edit')}</Button>
-            <Button variant="outline" onClick={() => { fetchHistory(1); setHistoryOpen(true); }}>
-              {t('log_cleanup.view_history')}
-            </Button>
-          </CardFooter>
-        </Card>
-
-        {/*
-          峰谷的工作日日历自带一个端点与四种状态，因此它是一张自带取数的卡片，
-          而不是并进上面 loadConfig 的那一次 Promise.all——并进去的话，它读失败
-          会把整页说成"读取现有配置失败"，而另外两张卡其实好着。
-          时段与乘数不在这里：那是每条上游自己的商务条款，配在「模型 × 上游」。
-        */}
-        <div className="mt-4">
-          <PeakCalendarCard />
-        </div>
-
-        {/*
-          数据库压缩。与上面两张卡一样是一张自带取数的卡片，而且理由更硬：
-          它的状态接口里有一个全表扫 typeof 的读数（还没迁的行数），
-          并进 loadConfig 那次 Promise.all 就等于让配置页每次打开都打一遍全表。
-          要 VACUUM 才能真正把空间还给磁盘这件事也必须在这一页说清楚——
-          否则用户看完"省了 5.6 GiB"再去看文件还是 7 GiB，会以为功能是坏的。
-        */}
-        <div className="mt-4">
           <CompressionCard />
-        </div>
-
-        {/*
-          模型能力与价格自动填写。同样是自带取数的卡片，理由与上面两张一致。
-          放在这一页的底部而不是并进 loadConfig：这块配置只影响「模型 × 上游」
-          弹窗里的预填行为，与上面的日志清理、令牌计数不是一回事。
-        */}
-        <div className="mt-4">
-          <ModelAutofillCard />
-        </div>
+        </section>
       </PageContent>
 
       <Dialog open={anthropicOpen} onOpenChange={setAnthropicOpen}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent {...dialogFocus} className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>{t('anthropic.edit_title')}</DialogTitle>
-              <DialogDescription>
-                {t('anthropic.edit_desc')}
-              </DialogDescription>
+            <DialogDescription>
+              {t('anthropic.edit_desc')}
+            </DialogDescription>
           </DialogHeader>
 
           <Form {...anthropicForm}>
-            <form onSubmit={anthropicForm.handleSubmit(onSubmitAnthropic)} className="space-y-4">
+            <form onSubmit={anthropicForm.handleSubmit(onSubmitAnthropic)} className="space-y-3">
               <FormField
                 control={anthropicForm.control}
                 name="base_url"
@@ -411,19 +417,19 @@ export default function ConfigPage() {
       </Dialog>
 
       <Dialog open={logCleanupOpen} onOpenChange={setLogCleanupOpen}>
-        <DialogContent className="max-w-xl">
+        <DialogContent {...dialogFocus} className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{t('log_cleanup.edit_title')}</DialogTitle>
             <DialogDescription>{t('log_cleanup.edit_desc')}</DialogDescription>
           </DialogHeader>
 
           <Form {...logCleanupForm}>
-            <form onSubmit={logCleanupForm.handleSubmit(onSubmitLogCleanup)} className="space-y-4">
+            <form onSubmit={logCleanupForm.handleSubmit(onSubmitLogCleanup)} className="space-y-3">
               <FormField
                 control={logCleanupForm.control}
                 name="enabled"
                 render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
+                  <FormItem className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
                     <div className="space-y-0.5">
                       <FormLabel>{t('log_cleanup.enabled')}</FormLabel>
                     </div>
@@ -448,6 +454,7 @@ export default function ConfigPage() {
                         onChange={(event) => field.onChange(Number(event.target.value))}
                       />
                     </FormControl>
+                    <p className="text-xs text-muted-foreground">{t('log_cleanup.delete_note')}</p>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -465,7 +472,7 @@ export default function ConfigPage() {
       </Dialog>
 
       <Dialog open={historyOpen} onOpenChange={setHistoryOpen}>
-        <DialogContent className="!max-w-4xl max-h-[80vh] flex flex-col">
+        <DialogContent {...dialogFocus} className="sm:max-w-4xl max-h-[80vh] flex flex-col">
           <DialogHeader>
             <DialogTitle>{t('log_cleanup.history_title')}</DialogTitle>
             <DialogDescription>{t('log_cleanup.history_desc')}</DialogDescription>
@@ -482,7 +489,7 @@ export default function ConfigPage() {
                 onRetry={() => void fetchHistory(historyPage)}
               />
             ) : history.length === 0 ? (
-              <p className="text-center text-muted-foreground py-8">{t('common:no_data')}</p>
+              <p className="text-center text-muted-foreground py-6">{t('common:no_data')}</p>
             ) : (
               <Table>
                 <TableHeader>
@@ -520,7 +527,7 @@ export default function ConfigPage() {
           </div>
 
           {historyTotal > 10 && (
-            <div className="flex items-center justify-between pt-2 border-t">
+            <div className="flex items-center justify-between pt-3 border-t">
               <span className="text-sm text-muted-foreground">
                 {t('common:pagination.summary', { total: historyTotal, page: historyPage, pages: Math.ceil(historyTotal / 10) })}
               </span>

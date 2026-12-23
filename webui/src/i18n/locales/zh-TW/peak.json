@@ -12,7 +12,7 @@
   "overrides_value": "{{n}} 天",
   "overrides_none": "無",
   "overrides_empty_hint": "還沒有依日期的覆蓋：法定節假日與調休無法由星期幾推出，未覆蓋的日子只能依每週工作日判定。",
-  "holiday": "節假日同步",
+  "holiday": "節假日",
   "holiday_never": "從未同步",
   "holiday_synced": "{{time}} 同步自 {{source}}",
   "edit": "編輯日曆",
@@ -97,5 +97,10 @@
     "4": "週四",
     "5": "週五",
     "6": "週六"
-  }
+  },
+  "help": "判定時段所用的時區與哪幾天算工作日對所有上游生效。未同步節假日時，不會自動包含法定節假日與調休；未覆蓋的日期依每週工作日判定，可在編輯日曆中同步或手動新增。",
+  "help_label": "峰谷工作日日曆說明",
+  "manage_link": "設定模型 × 上游時段",
+  "weekday_range": "{{from}}至{{to}}",
+  "weekday_join": "、"
 }
