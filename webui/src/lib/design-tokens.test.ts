@@ -72,6 +72,17 @@ describe("嵌套间距", () => {
     expect(enhanced).not.toContain("border-radius:")
   })
 
+  it("分段选项与外框使用同一曲线，移动背景沿用选项曲线", () => {
+    const enhanced = blockAfter(css, "@supports (corner-shape: squircle)")
+    const [shared, overrides] = enhanced.split("@supports")
+    for (const selector of ['[data-slot="toggle-group-item"]', '[data-slot="tabs-trigger"]', '.segment-frame > [role="radio"]']) {
+      expect(shared).toContain(selector)
+      expect(overrides ?? "").not.toContain(selector)
+    }
+    expect(blockAfter(enhanced, '[data-slot="selection-indicator"]::before'))
+      .toContain("corner-shape: var(--indicator-shape, squircle)")
+  })
+
   it("全宽列表仅在首末列内缩，移动首尾行不重复留白", () => {
     for (const [edge, side] of [["first", "start"], ["last", "end"]]) {
       expect(blockAfter(css, `.panel-table > :is(thead, tbody, tfoot) > tr > :${edge}-child`))

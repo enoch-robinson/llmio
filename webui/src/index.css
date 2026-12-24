@@ -52,18 +52,19 @@
          [data-slot="select-item"], [data-slot^="dropdown-menu-"], [data-slot="popover-content"],
          [data-slot="dialog-content"], [data-slot="alert-dialog-content"],
          [data-slot="tabs-list"], [data-slot="tabs-trigger"], [data-slot="toggle-group"],
-         [data-slot="toggle-group-item"], .inset-surface, .inset-menu, .inset-option):not(.rounded-full) {
+         [data-slot="toggle-group-item"], .segment-frame > [role="radio"],
+         .inset-surface, .inset-menu, .inset-option):not(.rounded-full) {
     corner-shape: squircle;
   }
-  /* Match the 3px inset along the diagonal too. For radius R and
+  /* Keep segmented fills on the frame's curve. Only menu items use
+     diagonal inset compensation. For radius R and
      superellipse(k), the diagonal cut on each axis is R*(1-2^(-1/2^k)).
      R=9, k=2 outside → R=6, k≈2.84 inside. */
   @supports (corner-shape: superellipse(2.84)) {
-    :where([data-slot="tabs-trigger"], [data-slot="select-item"],
-           [data-slot="toggle-group"][data-variant="outline"] > [data-slot="toggle-group-item"],
+    :where([data-slot="select-item"],
            [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
            [data-slot="dropdown-menu-checkbox-item"], [data-slot="dropdown-menu-sub-trigger"],
-           .inset-menu :is(.ui-button, .inset-option), .segment-frame > [role="radio"]):not(.rounded-full) {
+           .inset-menu :is(.ui-button, .inset-option)):not(.rounded-full) {
       corner-shape: superellipse(2.84);
     }
   }
