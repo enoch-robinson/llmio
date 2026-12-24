@@ -45,6 +45,14 @@ func TestBuildHeadersStripsAcceptEncoding(t *testing.T) {
 	src.Set("Accept", "application/json")
 	src.Set("X-Trace", "keep-me")
 
+	t.Run("隐私模式只保留安全来源头", func(t *testing.T) {
+		src.Set("Accept", "application/json")
+		h := SafeSource(src)
+		if len(h) != 1 || h.Get("Accept") != "application/json" {
+			t.Fatal("unexpected private source headers")
+		}
+	})
+
 	t.Run("透传模式下剔除且保留其他头", func(t *testing.T) {
 		header := BuildHeaders(src, true, nil, false, HeaderVars{})
 		if got := header.Get("Accept-Encoding"); got != "" {
@@ -154,4 +162,39 @@ func TestBuildHeadersKeepsGzipResponseReadable(t *testing.T) {
 	if log.TotalTokens != 33 {
 		t.Errorf("TotalTokens = %d, want 33（usage 解析失败会导致 token 统计为 0）", log.TotalTokens)
 	}
+}
+
+func TestBuildHeadersStripsAdminTokenHeader(t *testing.T) {
+	src := http.Header{}
+	src.Set("Authorization", "Bearer client-token")
+	src.Set("X-Api-Key", "anthropic-token")
+	src.Set("X-Goog-Api-Key", "gemini-token")
+	src.Set("x-llmio-admin-token", "console-admin-secret")
+	src.Set("X-Trace", "keep-me")
+
+	t.Run("透传模式下剔除管理令牌专用头", func(t *testing.T) {
+		header := BuildHeaders(src, true, nil, false, HeaderVars{})
+		for _, name := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "X-LLMIO-Admin-Token"} {
+			if got := header.Get(name); got != "" {
+				t.Errorf("%s = %q, want empty", name, got)
+			}
+		}
+		if got := header.Get("X-Trace"); got != "keep-me" {
+			t.Errorf("X-Trace = %q, want keep-me", got)
+		}
+	})
+
+	t.Run("非透传模式下不包含管理令牌专用头", func(t *testing.T) {
+		header := BuildHeaders(src, false, nil, false, HeaderVars{})
+		if got := header.Get("X-LLMIO-Admin-Token"); got != "" {
+			t.Errorf("X-LLMIO-Admin-Token = %q, want empty", got)
+		}
+	})
+
+	t.Run("自定义头无法重新引入管理令牌专用头", func(t *testing.T) {
+		header := BuildHeaders(src, true, map[string]string{"X-LLMIO-Admin-Token": "reintroduced"}, false, HeaderVars{})
+		if got := header.Get("X-LLMIO-Admin-Token"); got != "" {
+			t.Errorf("X-LLMIO-Admin-Token = %q, want empty even when set via customer headers", got)
+		}
+	})
 }

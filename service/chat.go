@@ -1062,6 +1062,8 @@ func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]
 	// Transport 就不再透明解压上游响应，压缩后的字节会被原样记录进 ChatIO（乱码），
 	// 同时 usage 解析失败导致 token 统计为 0。放在自定义头之后删除，避免配置重新引入该问题。
 	header.Del("Accept-Encoding")
+	// 管理专用头也不能由自定义请求头重新引入。
+	header.Del("X-LLMIO-Admin-Token")
 
 	return header
 }

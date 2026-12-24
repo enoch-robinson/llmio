@@ -16,6 +16,17 @@ type Anthropic struct {
 	Proxy   string `json:"-"`
 }
 
+// CountTokens can receive the original client headers, bypassing BuildHeaders.
+func anthropicHeaders(header http.Header) http.Header {
+	cloned := header.Clone()
+	cloned.Del("Authorization")
+	cloned.Del("X-Api-Key")
+	cloned.Del("X-Goog-Api-Key")
+	cloned.Del("X-LLMIO-Admin-Token")
+	cloned.Del("Accept-Encoding")
+	return cloned
+}
+
 func (a *Anthropic) BuildReq(ctx context.Context, header http.Header, model string, rawBody []byte) (*http.Request, error) {
 	body, contentLength, getBody, err := modelBody(rawBody, model)
 	if err != nil {
@@ -28,7 +39,7 @@ func (a *Anthropic) BuildReq(ctx context.Context, header http.Header, model stri
 	req.ContentLength = contentLength
 	req.GetBody = getBody
 	if header != nil {
-		req.Header = header
+		req.Header = anthropicHeaders(header)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-api-key", a.APIKey)
@@ -92,7 +103,7 @@ func (a *Anthropic) BuildCountTokensReq(ctx context.Context, header http.Header,
 		return nil, err
 	}
 	if header != nil {
-		req.Header = header
+		req.Header = anthropicHeaders(header)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-api-key", a.APIKey)
