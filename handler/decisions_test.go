@@ -38,7 +38,8 @@ func TestDecisionsGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	router.GET("/v1/models", middleware.AuthOpenAI("gateway"), OpenAIModelsHandler)
+	auth := middleware.AuthOpenAI(middleware.AuthConfig{AdminToken: "gateway", AllowAdminTokenInference: true})
+	router.GET("/v1/models", auth, OpenAIModelsHandler)
 	listRequest := httptest.NewRequest("GET", "/v1/models", nil)
 	listRequest.Header.Set("Authorization", "Bearer gateway")
 	list := httptest.NewRecorder()
@@ -46,7 +47,7 @@ func TestDecisionsGateway(t *testing.T) {
 	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "m-test") {
 		t.Fatalf("chat discovery returned decision-only model: %d %s", list.Code, list.Body)
 	}
-	router.POST("/v1/decisions", middleware.AuthOpenAI("gateway"), DecisionsHandler)
+	router.POST("/v1/decisions", auth, DecisionsHandler)
 	for _, tc := range []struct {
 		key, body string
 		code      int

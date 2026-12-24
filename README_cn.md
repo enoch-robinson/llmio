@@ -92,7 +92,8 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 | 变量 | 说明 | 默认值 | 备注 |
 |------|------|--------|------|
-| `TOKEN` | 控制台登录与 `/openai` `/anthropic` `/gemini` `/v1` 等 API 鉴权凭证 | 无 | 公网访问必填 |
+| `TOKEN` | 管理令牌。留空会关闭管理和推理鉴权 | 无 | 公网访问必填 |
+| `LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE` | 先将客户端迁移至独立 AuthKey，再设为 `false` 禁止管理令牌推理（同值 AuthKey 也会拒绝） | `true` | 显式空值或非法值按 `false` 处理 |
 | `LLMIO_PRIVACY_KEY_FILE` | 策略加密密钥文件 | 数据库旁的 `.privacy.key` | 32 字节二进制密钥，建议分卷保管 |
 | `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用（NER 已停用） | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |

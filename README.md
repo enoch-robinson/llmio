@@ -107,7 +107,8 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 
 | Variable | Description | Default | Notes |
 |---|---|---|---|
-| `TOKEN` | Console login and API auth for `/openai` `/anthropic` `/gemini` `/v1` | None | Required for public access |
+| `TOKEN` | Admin token. Empty disables management and inference authentication | None | Required for public access |
+| `LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE` | Migrate clients to separate AuthKeys before setting `false` to block inference with the admin token, even as an identical AuthKey | `true` | Empty or invalid values mean `false` |
 | `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
 | `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker only (NER disabled) | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |

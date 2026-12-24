@@ -82,6 +82,11 @@ func main() {
 	go service.RunDiscoveryRefresh(context.Background())
 
 	token := env.GetWithDefault("TOKEN", "")
+	if token == "" {
+		slog.Warn("TOKEN is not set; management and inference endpoints are unauthenticated")
+	} else {
+		service.WarnIfAdminTokenRegisteredAsAuthKey(context.Background(), token)
+	}
 	keyDir := filepath.Dir(models.DBPath)
 	if demoSeedEnabled() {
 		keyDir = ""
@@ -122,9 +127,14 @@ func newRouter(token string) *gin.Engine {
 	// webui
 	setwebui(router)
 
-	authOpenAI := middleware.AuthOpenAI(token)
-	authAnthropic := middleware.AuthAnthropic(token)
-	authGemini := middleware.AuthGemini(token)
+	config := middleware.AuthConfig{
+		AdminToken:               token,
+		AllowAdminTokenInference: middleware.LoadAllowAdminTokenInference(),
+	}
+	slog.Info("admin token inference policy", "allowed", config.AllowAdminTokenInference)
+	authOpenAI := middleware.AuthOpenAI(config)
+	authAnthropic := middleware.AuthAnthropic(config)
+	authGemini := middleware.AuthGemini(config)
 
 	// OpenAI、OpenRouter 和 LiteLLM 共用网关凭据和逻辑模型 ID。
 	for _, prefix := range []string{"/openai/v1", "/v1"} {

@@ -69,11 +69,12 @@ func TestChatGPTGateway(t *testing.T) {
 	RegisterChatGPT(router, router.Group("/api", middleware.Auth("administrator")), true)
 	router.GET("/api/models/opencode/:id", middleware.Auth("administrator"), GetOpenCodeModels)
 	router.GET("/api/models/quickstart/:id", middleware.Auth("administrator"), GetQuickstartModels)
-	router.POST("/v1/responses", middleware.AuthOpenAI("administrator"), ResponsesHandler)
-	router.GET("/v1/models", middleware.AuthOpenAI("administrator"), OpenAIModelsHandler)
-	router.GET("/v1/discovery/responses/model/info", middleware.AuthOpenAI("administrator"), OpenCodeDiscovery(true))
-	router.GET("/v1/discovery/chat/model/info", middleware.AuthOpenAI("administrator"), OpenCodeDiscovery(false))
-	router.POST("/v1/chat/completions", middleware.AuthOpenAI("administrator"), ChatCompletionsHandler)
+	auth := middleware.AuthOpenAI(middleware.AuthConfig{AdminToken: "administrator", AllowAdminTokenInference: true})
+	router.POST("/v1/responses", auth, ResponsesHandler)
+	router.GET("/v1/models", auth, OpenAIModelsHandler)
+	router.GET("/v1/discovery/responses/model/info", auth, OpenCodeDiscovery(true))
+	router.GET("/v1/discovery/chat/model/info", auth, OpenCodeDiscovery(false))
+	router.POST("/v1/chat/completions", auth, ChatCompletionsHandler)
 	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
 		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
@@ -347,8 +348,8 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatalf("expected compatible permission error, got %d %.150s", w.Code, w.Body.String())
 	}
 	openRouter := gin.New()
-	openRouter.GET("/v1/models", middleware.AuthOpenAI(""), OpenAIModelsHandler)
-	openRouter.POST("/v1/responses", middleware.AuthOpenAI(""), ResponsesHandler)
+	openRouter.GET("/v1/models", middleware.AuthOpenAI(middleware.AuthConfig{}), OpenAIModelsHandler)
+	openRouter.POST("/v1/responses", middleware.AuthOpenAI(middleware.AuthConfig{}), ResponsesHandler)
 	noKey := func(method, path string, payload any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
 		r := httptest.NewRequest(method, path, bytes.NewReader(raw))

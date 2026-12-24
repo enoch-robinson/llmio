@@ -10,6 +10,7 @@ import (
 	"github.com/atopos31/llmio/models"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 var singleFlightGroup singleflight.Group
@@ -49,9 +50,16 @@ func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 	}
 	authKeyCacheMu.RUnlock()
 
+	// 进入 singleflight 前固定本次查询的 DB 句柄，异步函数体内不再读全局 models.DB。
+	db := models.DB
 	ch := singleFlightGroup.DoChan(key, func() (any, error) {
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authKeyLookupBudget)
 		defer cancel()
+
+		// 鉴权查询里绑定的是提交上来的令牌。GORM 默认日志会把参数渲染进 SQL，
+		// 命中 ErrRecordNotFound 时正好把无效令牌写进日志；这里静默 GORM 日志，
+		// 真正的库错误由调用方记录（不带令牌）。
+		lookupDB := db.Session(&gorm.Session{Logger: logger.Discard})
 
 		var lastErr error
 		for attempt := range authKeyLookupAttempts {
@@ -59,7 +67,7 @@ func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 				sleepBackoff(lookupCtx, attempt)
 			}
 			start := time.Now()
-			authKey, err := gorm.G[models.AuthKey](models.DB).Where("key = ?", key).Where("status = ?", true).First(lookupCtx)
+			authKey, err := gorm.G[models.AuthKey](lookupDB).Where("key = ?", key).Where("status = ?", true).First(lookupCtx)
 			if err == nil {
 				return &authKey, nil
 			}
@@ -93,6 +101,34 @@ func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 	}
 }
 
+// WarnIfAdminTokenRegisteredAsAuthKey 在启动时检查是否存在与管理令牌同值的 AuthKey。
+//
+// 同值时推理请求会按管理令牌处理（关闭管理令牌推理时直接拒绝），AuthKey 实际不可用，
+// 因此记录 Warn 提示管理员为推理单独创建 AuthKey。日志中不包含任何令牌值。
+// 检测使用短超时且静默 GORM 日志；失败只记录日志，不阻止启动。
+func WarnIfAdminTokenRegisteredAsAuthKey(ctx context.Context, adminToken string) {
+	if adminToken == "" || models.DB == nil {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	var count int64
+	err := models.DB.WithContext(lookupCtx).
+		Session(&gorm.Session{Logger: logger.Discard}).
+		Model(&models.AuthKey{}).
+		Where("key = ?", adminToken).
+		Count(&count).Error
+	if err != nil {
+		slog.Error("failed to check whether the admin TOKEN is registered as an AuthKey", "error", err)
+		return
+	}
+	if count > 0 {
+		slog.Warn("the admin TOKEN is also registered as an AuthKey; inference requests using it are treated as the admin TOKEN. Create a separate AuthKey for inference",
+			"auth_keys_with_same_value", count)
+	}
+}
+
 // InvalidateAuthKeyCache 清空鉴权 Key 缓存，供 AuthKey 增删改后调用。
 func InvalidateAuthKeyCache() {
 	authKeyCacheMu.Lock()
@@ -108,16 +144,22 @@ type KeyUpdateItem struct {
 	UsedAt time.Time
 }
 
+type keyUpdateKey struct {
+	db *gorm.DB
+	id uint
+}
+
 var (
-	updateCounts = make(map[uint]KeyUpdateItem)
+	updateCounts = make(map[keyUpdateKey]KeyUpdateItem)
 	mu           sync.Mutex
 	startOnce    sync.Once
 )
 
 func KeyUpdate(keyID uint, usedAt time.Time) {
 	mu.Lock()
-	updateCounts[keyID] = KeyUpdateItem{
-		Count:  updateCounts[keyID].Count + 1,
+	key := keyUpdateKey{db: models.DB, id: keyID}
+	updateCounts[key] = KeyUpdateItem{
+		Count:  updateCounts[key].Count + 1,
 		UsedAt: usedAt,
 	}
 	mu.Unlock()
@@ -128,22 +170,33 @@ func KeyUpdate(keyID uint, usedAt time.Time) {
 	})
 }
 
+func flushKeyUpdates(ctx context.Context) {
+	mu.Lock()
+	if len(updateCounts) == 0 {
+		mu.Unlock()
+		return
+	}
+	// 只在锁内做快照交换，DB 写放到锁外：mu 同时被每个请求路径上的 KeyUpdate
+	// 争用，持锁写库会让全站鉴权在磁盘慢或撞 SQLite 写锁时排队秒级延迟。
+	pending := updateCounts
+	updateCounts = make(map[keyUpdateKey]KeyUpdateItem)
+	mu.Unlock()
+
+	for target, item := range pending {
+		if target.db == nil {
+			continue
+		}
+		if err := target.db.Model(&models.AuthKey{}).WithContext(ctx).Where("id = ?", target.id).Updates(map[string]any{
+			"usage_count":  gorm.Expr("usage_count + ?", item.Count),
+			"last_used_at": item.UsedAt,
+		}).Error; err != nil {
+			slog.Error("Failed to update auth key usage count", "error", err)
+		}
+	}
+}
+
 func backgroundFlush() {
 	for range time.Tick(10 * time.Second) {
-		ctx := context.Background()
-		// 只在锁内做快照交换，DB 写放到锁外：mu 同时被每个请求路径上的 KeyUpdate
-		// 争用，持锁写库会让全站鉴权在磁盘慢或撞 SQLite 写锁时排队秒级延迟。
-		mu.Lock()
-		pending := updateCounts
-		updateCounts = make(map[uint]KeyUpdateItem) // 清空计数
-		mu.Unlock()
-		for keyID, item := range pending {
-			if err := models.DB.Model(&models.AuthKey{}).WithContext(ctx).Where("id = ?", keyID).Updates(map[string]any{
-				"usage_count":  gorm.Expr(fmt.Sprintf("usage_count + %d", item.Count)),
-				"last_used_at": item.UsedAt,
-			}).Error; err != nil {
-				slog.Error("Failed to update auth key usage count", "error", err)
-			}
-		}
+		flushKeyUpdates(context.Background())
 	}
 }
