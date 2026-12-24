@@ -72,13 +72,17 @@ describe("嵌套间距", () => {
     expect(enhanced).not.toContain("border-radius:")
   })
 
-  it("分段选项与外框使用同一曲线，移动背景沿用选项曲线", () => {
+  it("分段控件和下拉菜单的选项沿用外框曲线，移动背景沿用选项曲线", () => {
     const enhanced = blockAfter(css, "@supports (corner-shape: squircle)")
-    const [shared, overrides] = enhanced.split("@supports")
-    for (const selector of ['[data-slot="toggle-group-item"]', '[data-slot="tabs-trigger"]', '.segment-frame > [role="radio"]']) {
+    const shared = enhanced.slice(0, enhanced.indexOf("{"))
+    for (const selector of [
+      '[data-slot="toggle-group-item"]', '[data-slot="tabs-trigger"]', '.segment-frame > [role="radio"]',
+      '[data-slot="select-content"]', '[data-slot="select-item"]', '[data-slot^="dropdown-menu-"]',
+      ".inset-menu", ".inset-option", ".ui-button",
+    ]) {
       expect(shared).toContain(selector)
-      expect(overrides ?? "").not.toContain(selector)
     }
+    expect(enhanced).not.toMatch(/corner-shape:\s*superellipse\(/)
     expect(blockAfter(enhanced, '[data-slot="selection-indicator"]::before'))
       .toContain("corner-shape: var(--indicator-shape, squircle)")
   })
