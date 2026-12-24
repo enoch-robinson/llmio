@@ -1,4 +1,4 @@
-import { apiRequest } from "@/lib/api";
+import { adminFetch, apiRequest, rateLimitError } from "@/lib/api";
 import { redirectToLogin } from "@/lib/login-return";
 
 export const CHATGPT_OAUTH_PROVIDER_TYPE = "chatgpt-oauth";
@@ -173,14 +173,14 @@ export function setupChatgpt(payload: ChatgptSetupPayload): Promise<ChatgptSetup
  * `apiRequest` (which expects the JSON envelope). No query parameters are sent.
  */
 export async function fetchChatgptHelper(name: string): Promise<Blob> {
-  const token = localStorage.getItem("authToken");
-  const response = await fetch(`/api/chatgpt/helpers/${encodeURIComponent(name)}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const response = await adminFetch(`/api/chatgpt/helpers/${encodeURIComponent(name)}`);
 
   if (response.status === 401) {
     redirectToLogin();
     throw new Error("Unauthorized");
+  }
+  if (response.status === 429) {
+    throw rateLimitError(response);
   }
   if (!response.ok) {
     throw new Error(`API request failed: ${response.status} ${response.statusText}`);

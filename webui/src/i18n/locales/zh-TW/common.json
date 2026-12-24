@@ -207,5 +207,7 @@
       "invalidSchema": "檔案內容不符合歷史快照格式",
       "readFailed": "讀取檔案失敗"
     }
-  }
+  },
+  "rate_limited": "失敗次數過多，請在 {{seconds}} 秒後重試",
+  "rate_limited_unknown": "失敗次數過多，請稍後重試"
 }

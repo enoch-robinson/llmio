@@ -1,6 +1,13 @@
 import { useRef, useState } from "react";
 import { fetchEventSource } from "@microsoft/fetch-event-source";
-import { testModelProvider, type ConnectivityTestResult } from "@/lib/api";
+import i18n from "@/i18n";
+import {
+  adminAuthHeaders,
+  getRetryAfterSeconds,
+  testModelProvider,
+  type ConnectivityTestResult,
+} from "@/lib/api";
+import { redirectToLogin } from "@/lib/login-return";
 
 type TestResultState = Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
 
@@ -90,16 +97,46 @@ export const useModelProviderTesting = () => {
     });
 
     try {
-      const token = localStorage.getItem("authToken");
       const controller = new AbortController();
       currentControllerRef.current = controller;
 
       await fetchEventSource(`/api/test/react/${id}`, {
         method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        headers: adminAuthHeaders(),
+        redirect: "error",
         signal: controller.signal,
+        async onopen(response) {
+          if (seq !== reactSeqRef.current) return;
+          const fail = (message: string) => {
+            setReactTestResult((prev) => ({
+              ...prev,
+              loading: false,
+              error: message,
+              success: false,
+            }));
+            throw new Error(message);
+          };
+          if (response.status === 401) {
+            redirectToLogin();
+            fail("Unauthorized");
+          }
+          if (response.status === 429) {
+            const seconds = getRetryAfterSeconds(response);
+            fail(
+              seconds
+                ? i18n.t("models:test_dialog.rate_limited", { seconds })
+                : i18n.t("models:test_dialog.rate_limited_unknown")
+            );
+          }
+          const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+          if (!response.ok || mediaType !== "text/event-stream") {
+            fail(
+              i18n.t("models:test_dialog.test_failed_prefix", {
+                error: `HTTP ${response.status}`,
+              })
+            );
+          }
+        },
         onmessage(event) {
           if (seq !== reactSeqRef.current) return;
           setReactTestResult((prev) => {
@@ -170,7 +207,7 @@ export const useModelProviderTesting = () => {
       setReactTestResult((prev) => ({
         ...prev,
         loading: false,
-        error: "测试失败",
+        error: prev.error ?? "测试失败",
         success: false,
       }));
       console.error(err);

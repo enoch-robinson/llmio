@@ -287,6 +287,8 @@
     "test_success_excl": "Test passed!",
     "test_failed": "Test failed",
     "test_failed_prefix": "Test failed: {{error}}",
+    "rate_limited": "Too many requests. Retry in {{seconds}} seconds.",
+    "rate_limited_unknown": "Too many requests. Retry later.",
     "close": "Close",
     "execute": "Run Test"
   },

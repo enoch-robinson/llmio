@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { adminFetch, getRetryAfterSeconds } from "@/lib/api";
 import { takeLoginReturn } from "@/lib/login-return";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -7,17 +8,31 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 
+type VerifyFailure =
+  | "invalid"
+  | "unavailable"
+  | { key: "rate_limited"; seconds: number }
+  | { key: "rate_limited_unknown" };
+
+type LoginError = VerifyFailure | "storage";
+
 // apiRequest uses the stored token and redirects on 401. Keep this check local
 // so a rejected candidate never replaces a session or clears the form.
-async function verifyToken(token: string): Promise<"invalid" | "unavailable" | null> {
+async function verifyToken(token: string): Promise<VerifyFailure | null> {
   try {
-    const response = await fetch("/api/version", {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(15000),
-    });
+    const response = await adminFetch(
+      "/api/version",
+      {
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
+      },
+      token
+    );
     if (response.status === 401 || response.status === 403) return "invalid";
+    if (response.status === 429) {
+      const seconds = getRetryAfterSeconds(response);
+      return seconds ? { key: "rate_limited", seconds } : { key: "rate_limited_unknown" };
+    }
     if (!response.ok) return "unavailable";
     const result = await response.json();
     return result?.code === 200 && typeof result.data === "string" ? null : "unavailable";
@@ -30,17 +45,24 @@ export default function LoginPage() {
   const { t } = useTranslation('login');
   const [token, setToken] = useState("");
   const [checking, setChecking] = useState(false);
-  const [error, setError] = useState<"invalid" | "unavailable" | "storage" | null>(null);
+  const [error, setError] = useState<LoginError | null>(null);
+  const checkingRef = useRef(false);
   const navigate = useNavigate();
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate = token.trim();
-    if (checking || !candidate) return;
+    if (checkingRef.current || !candidate) return;
+    checkingRef.current = true;
     setChecking(true);
     setError(null);
-    const failure = await verifyToken(candidate);
-    setChecking(false);
+    let failure: VerifyFailure | null;
+    try {
+      failure = await verifyToken(candidate);
+    } finally {
+      checkingRef.current = false;
+      setChecking(false);
+    }
     if (failure) {
       setError(failure);
       return;
@@ -84,7 +106,15 @@ export default function LoginPage() {
                 placeholder={t('token_placeholder')}
                 required
               />
-              {error && <p id="login-error" role="alert" className="text-sm text-destructive">{t(error)}</p>}
+              {error && (
+                <p id="login-error" role="alert" className="text-sm text-destructive">
+                  {typeof error === "string"
+                    ? t(error)
+                    : error.key === "rate_limited"
+                      ? t("rate_limited", { seconds: error.seconds })
+                      : t("rate_limited_unknown")}
+                </p>
+              )}
             </div>
           </CardContent>
           <CardFooter className="pt-3">

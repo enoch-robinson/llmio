@@ -207,5 +207,7 @@
       "invalidSchema": "File does not match the history snapshot schema",
       "readFailed": "Failed to read file"
     }
-  }
+  },
+  "rate_limited": "Too many failed authentication attempts. Retry after {{seconds}} second(s).",
+  "rate_limited_unknown": "Too many failed authentication attempts. Retry later."
 }

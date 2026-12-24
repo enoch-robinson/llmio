@@ -7,5 +7,7 @@
   "checking": "正在驗證…",
   "invalid": "存取權杖無效，請確認權杖後重試。",
   "unavailable": "暫時無法驗證權杖，請檢查網路連線後重試。",
-  "storage": "無法儲存權杖，請允許此網站儲存資料後重試。"
+  "storage": "無法儲存權杖，請允許此網站儲存資料後重試。",
+  "rate_limited": "失敗次數過多，請在 {{seconds}} 秒後重試",
+  "rate_limited_unknown": "失敗次數過多，請稍後重試"
 }

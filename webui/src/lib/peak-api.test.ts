@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import i18n from "@/i18n"
 import { getPeakCalendar, previewPeakTerms, syncPeakHolidays, updatePeakCalendar } from "@/lib/api"
 import type { PeakCalendar, PeakHolidaySyncResult, PeakTerms } from "@/lib/peak"
 
@@ -41,11 +42,12 @@ const 条款: PeakTerms = {
 }
 
 /** 造一个响应；`json` 抛错用来模拟网关返回的非 JSON 响应体。 */
-function 响应(status: number, body: unknown, statusText = "OK") {
+function 响应(status: number, body: unknown, statusText = "OK", headers: Record<string, string> = {}) {
   return {
     status,
     ok: status >= 200 && status < 300,
     statusText,
+    headers: new Headers(headers),
     json: async () => {
       if (body instanceof Error) throw body
       return body
@@ -55,10 +57,11 @@ function 响应(status: number, body: unknown, statusText = "OK") {
 
 const fetchMock = vi.fn()
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubGlobal("fetch", fetchMock)
   fetchMock.mockClear()
   localStorage.setItem("authToken", "t-1")
+  await i18n.changeLanguage("en-US")
 })
 
 afterEach(() => {
@@ -75,7 +78,9 @@ describe("syncPeakHolidays", () => {
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe("/api/peak-calendar/holidays/sync?year=2026")
     expect(init.method).toBe("POST")
-    expect(init.headers.Authorization).toBe("Bearer t-1")
+    expect(init.redirect).toBe("error")
+    expect(init.headers["X-LLMIO-Admin-Token"]).toBe("t-1")
+    expect(init.headers.Authorization).toBeUndefined()
   })
 
   it("HTTP 502 时抛出的是 body 里的原因，不是「502 Bad Gateway」", async () => {
@@ -109,7 +114,7 @@ describe("syncPeakHolidays", () => {
   it("401 跳登录页，不把未授权说成同步失败", async () => {
     // jsdom 不允许直接赋值 location.href，用 defineProperty 替换整个 location
     Object.defineProperty(window, "location", {
-      value: { href: "" },
+      value: { href: "", pathname: "/config", search: "" },
       configurable: true,
       writable: true,
     })
@@ -117,6 +122,38 @@ describe("syncPeakHolidays", () => {
 
     await expect(syncPeakHolidays(2026)).rejects.toThrow("Unauthorized")
     expect(window.location.href).toBe("/login")
+    expect(sessionStorage.getItem("loginReturn")).toBe("/config")
+    sessionStorage.removeItem("loginReturn")
+  })
+
+  it("429 读取 Retry-After 抛出可读错误且不跳转登录页", async () => {
+    Object.defineProperty(window, "location", {
+      value: { href: "/config", pathname: "/config", search: "" },
+      configurable: true,
+      writable: true,
+    })
+    fetchMock.mockResolvedValue(
+      响应(429, { code: 429, message: "Too many failed authentication attempts, retry later" }, "Too Many Requests", {
+        "Retry-After": "17",
+      })
+    )
+
+    await expect(syncPeakHolidays(2026)).rejects.toThrow("Retry after 17 second(s)")
+    expect(window.location.href).toBe("/config")
+    expect(sessionStorage.getItem("loginReturn")).toBeNull()
+  })
+
+  it("429 缺少 Retry-After 时给出兜底可读错误", async () => {
+    Object.defineProperty(window, "location", {
+      value: { href: "/config", pathname: "/config", search: "" },
+      configurable: true,
+      writable: true,
+    })
+    fetchMock.mockResolvedValue(响应(429, { code: 429, message: "rate limited" }, "Too Many Requests"))
+
+    await expect(syncPeakHolidays(2026)).rejects.toThrow("Retry later")
+    expect(window.location.href).toBe("/config")
+    expect(sessionStorage.getItem("loginReturn")).toBeNull()
   })
 })
 

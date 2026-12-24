@@ -7,5 +7,7 @@
   "checking": "正在验证…",
   "invalid": "访问令牌无效，请核对令牌后重试。",
   "unavailable": "暂时无法验证令牌，请检查网络连接后重试。",
-  "storage": "无法保存令牌，请允许此网站存储数据后重试。"
+  "storage": "无法保存令牌，请允许此网站存储数据后重试。",
+  "rate_limited": "失败次数过多，请在 {{seconds}} 秒后重试",
+  "rate_limited_unknown": "失败次数过多，请稍后重试"
 }

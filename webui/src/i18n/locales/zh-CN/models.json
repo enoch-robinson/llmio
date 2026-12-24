@@ -287,6 +287,8 @@
     "test_success_excl": "测试成功！",
     "test_failed": "测试失败",
     "test_failed_prefix": "测试失败: {{error}}",
+    "rate_limited": "请求过于频繁，请在 {{seconds}} 秒后重试",
+    "rate_limited_unknown": "请求过于频繁，请稍后重试",
     "close": "关闭",
     "execute": "执行测试"
   },
