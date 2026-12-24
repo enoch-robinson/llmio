@@ -158,11 +158,13 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 	err := forwardChunks(c.Writer, res.Body, pipe, true, true, restore)
 	if err != nil {
 		pipe.CloseWithError(privacy.BadResponse)
+		a.outcome = "stream_failed"
 		if !c.Writer.Written() {
 			c.Header("Content-Type", "application/json")
 			privacyError(c, privacy.BadResponse)
+		} else {
+			abortRelay(c)
 		}
-		a.outcome = "stream_failed"
 		return
 	}
 	pipe.CloseWithError(nil)

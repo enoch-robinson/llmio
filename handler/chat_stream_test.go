@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,7 @@ func serveLLMIO(t *testing.T) *httptest.Server {
 	t.Helper()
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	r.Use(middleware.AccessLog())
 	r.Use(func(c *gin.Context) {
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), consts.ContextKeyAllowAllModel, true))
 		c.Next()
@@ -139,8 +141,13 @@ func TestErrorMatcherStreamDoesNotStall(t *testing.T) {
 	if first > 800*time.Millisecond {
 		t.Fatalf("首字节应随采样窗口（≈200ms）到达，实得 %v", first)
 	}
-	if !strings.Contains(total, "data: [DONE]") || !strings.Contains(total, "tok 59 ") {
-		t.Fatalf("流应完整转发，实得 %d 字节", len(total))
+	var want strings.Builder
+	for i := range 60 {
+		want.WriteString(sseFrame(i))
+	}
+	want.WriteString("data: [DONE]\n\n")
+	if total != want.String() {
+		t.Fatalf("流应逐字节完整转发，期望 %d 字节，实得 %d 字节", want.Len(), len(total))
 	}
 	// RecordLog 是后台协程且用包级 DB，等它落库完成再让 Cleanup 收走临时库
 	waitFor(t, "success 日志落库", func() bool {

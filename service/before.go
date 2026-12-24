@@ -266,7 +266,8 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		// 客户端已经设成 true 时跳过这次整包拷贝；hasStreamOptions 来自上面那一遍，
 		// 只有真有这个键时才去读它。
 		if !hasStreamOptions || !gjson.GetBytes(data, "stream_options.include_usage").Bool() {
-			newData, err := setIncludeUsage(data, hasStreamOptions)
+			// 隐私策略可能在预处理之后才启用。限制容量，保证原始 JSON 始终可校验。
+			newData, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
 			if err != nil {
 				return nil, err
 			}
@@ -353,14 +354,12 @@ func appendStreamOptions(data []byte) []byte {
 	// 长度与"新建切片再 append"完全一致，只是多了一条容量足够时原地插入的快路径。
 	need := end - 1 + len(key) + 1 + len(data) - end
 
-	// 容量不够：保持旧实现（一次性分配精确容量）。
-	// 容量够：把尾部空白右移、原地写入 key 与新的 '}'。
+	// 容量不够（或调用方要求保留原始数据）：一次性分配精确容量。
+	// 容量够且允许原地：把尾部空白右移、原地写入 key 与新的 '}'。
 	//
 	// 原地写的**所有权前提**：调用方在拿到返回值后不再使用传入的 data（尤其是
-	// 不能再按原长度把它当成完整 JSON——原末尾的 '}' 已被逗号覆盖）。目前只有
-	// BeforerOpenAI 调用本函数，它随后只用返回的切片（before.raw 也是它），而
-	// handler 读完请求体后也不再碰 reqBody。readChatBody 会多留 chatBodyHeadroom，
-	// 使这条快路径在 Content-Length 已知时真正生效。
+	// 不能再按原长度把它当成完整 JSON——原末尾的 '}' 已被逗号覆盖）。
+	// BeforerOpenAI 不拥有原始请求，因此预先限制切片容量。
 	//
 	// 语义与"新建切片再 append"逐字节相同：原 '}' 之前的内容 + key + '}' + 尾部空白。
 	if cap(data) < need {
