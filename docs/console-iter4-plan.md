@@ -268,7 +268,7 @@ interface ParsedResponse { protocol; model?; stream: boolean; text: string
 
 ```
 GOCACHE=$PWD/.gocache go test -count=1 ./...     # 跑完删 .gocache
-cd webui && pnpm run lint && pnpm run test:coverage && pnpm run build
+cd webui && bun run lint && bun run test:coverage && bun run build
 ```
 
 ### 集测
@@ -279,7 +279,7 @@ cd webui && pnpm run lint && pnpm run test:coverage && pnpm run build
 ### 真机调试（2026-10-17 完成）
 
 ```
-cd webui && pnpm run build
+cd webui && bun run build
 LLMIO_DB_PATH=E:\Projects\llmio\db\llmio.db.back TOKEN=test-token go run main.go
 ```
 
@@ -342,7 +342,7 @@ handler 级测试（`handler/logs_test.go`）覆盖：`/api/logs?provider_model=
 待用户执行。命令：
 
 ```
-cd webui && pnpm run build
+cd webui && bun run build
 LLMIO_DB_PATH=<真实库的拷贝> TOKEN=<token> go run main.go
 ```
 
@@ -405,7 +405,7 @@ LLMIO_DB_PATH=<真实库的拷贝> TOKEN=<token> go run main.go
 
 ### 本轮验证
 
-- **Go**：`go test ./...` 全绿；`go vet ./...` 干净（前置：`pnpm run build` 重建 `webui/dist`，否则 `//go:embed` 直接编译失败）。
+- **Go**：`go test ./...` 全绿；`go vet ./...` 干净（前置：`bun run build` 重建 `webui/dist`，否则 `//go:embed` 直接编译失败）。
 - **前端**：`corepack pnpm run lint` 干净；`test:coverage` **1084 passed**（39 个文件，1 todo），A 层纯逻辑 100% statements / branches / functions / lines；`pnpm run build` 通过。
 - **真机**：起 7171 端口、`LLMIO_DB_PATH` 指向真实库的**子集抽取**（源库尾部有坏页，逐块读到 25000 行即停；`chat_ios` 整表不可读故不带），时间戳整体平移到近 10 天让默认时间窗有数据。逐条走查：
   - 档位选「每 10 秒」→ 写进 `llmio-ui-prefs-v1` → 刷新页面后档位仍在；「更新于 HH:MM:SS」在两次轮询间往前走（15:19:56 → 15:20:46）；手动点刷新按钮的瞬间，工具栏两个 `RefreshCw` 同时挂上 `animate-spin`、按钮置灰，取数结束后恢复。

@@ -476,7 +476,7 @@ type ModelAutofillPolicy struct {
 ### 6.3 真机
 
 - `go run main.go` 起服务，配一个真实上游（DeepSeek 或 Zhipu，二者 base_url 能命中别名表），走一遍：打开弹窗 → 点自动填写 → 保存 → 回读确认落库值。
-- 前端 `pnpm run build` + `pnpm run lint` 通过。
+- 前端 `bun run build` + `bun run lint` 通过。
 - 网络受限场景验证：断网时端点返回 `catalog_unavailable` 而非 500，且沿用旧缓存。
 
 ### 6.4 用户实测

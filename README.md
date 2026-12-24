@@ -454,7 +454,8 @@ Clone:
 git clone https://github.com/enoch-robinson/llmio.git
 cd llmio
 ```
-Use Go from go.mod, Node 22 (≥22.12) and the pnpm version in webui/package.json:
+Use Go from go.mod, Node 22 (≥22.12) and the Bun version in webui/package.json.
+Install from `webui/bun.lock` with lifecycle scripts disabled. Keep the Radix layer and scroll lock overrides to avoid duplicate modal state. Use `bun run test` to run Vitest rather than Bun's built-in test runner.
 ```bash
 make setup
 make dev
@@ -472,7 +473,7 @@ python e2e/run_matrix.py --upstream stub
 ```
 
 - `go test ./...` runs the backend suite; frontend tests and the coverage gate run through
-  `pnpm run test:coverage`, with the threshold in `webui/vitest.config.ts` — below it the run fails.
+  `bun run test:coverage`, with the threshold in `webui/vitest.config.ts` — below it the run fails.
 - `e2e/run_matrix.py` is the end-to-end acceptance run for protocol bridging. It uses a local stub
   upstream by default and needs no external credentials; `--upstream opencode` runs a smaller matrix
   against a real upstream (consuming quota). `e2e/check_compression.py` does not trust what the API reports

@@ -35,7 +35,7 @@
 | 直方图边界前后端漂移 | 低 | 边界只在 Go 定义、随响应下发 edges，前端不再持有常量 |
 | reservoir 随机性导致 P95 不可复现 | 中 | FNV(组键) 固定播种；小组（≤K）精确等于旧值 |
 | ErrorMatcher 只见前 64KB 漏配超长尾部标记 | 低 | 常见错误标记都在响应前部；注释与测试写明边界 |
-| pnpm build 环境不可用 | 低 | node_modules 已存在；失败则报告并退回 go 侧验证 + 手动说明 |
+| bun run build 环境不可用 | 低 | node_modules 已存在；失败则报告并退回 go 侧验证 + 手动说明 |
 | tzLocation 进程级缓存不感知 IANA 时区规则更新 | 极低 | 进程生命周期内时区规则变更概率≈0；需感知时重启即可 |
 | count_tokens/峰谷 TTL 缓存使绕过 API 的直接改库延迟可见 | 低 | 与既有 peak/authkey 缓存同一范式与 TTL 量级；管理台写路径已挂失效钩子 |
 

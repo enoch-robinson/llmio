@@ -7,8 +7,8 @@
 | 工具 | 版本 |
 |---|---|
 | Go | 1.26.6（以 `go.mod` 为准） |
-| Node.js | 20 或更高 |
-| pnpm | 10.34.6（以 `webui/package.json` 的 `packageManager` 为准） |
+| Node.js | 22.12+（22.x） |
+| Bun | 1.5.0（以 `webui/package.json` 的 `packageManager` 为准） |
 | SQLite | 不需要单独安装。项目使用纯 Go 驱动。 |
 
 ## 目录结构
@@ -44,14 +44,14 @@ TOKEN=dev-token make run
 
 服务监听 `http://localhost:7070`。数据库在 `./db/llmio.db`。
 
-首次运行前必须先构建前端。`main.go` 使用 `//go:embed webui/dist` 嵌入页面资源；`webui/dist` 不在版本库中，缺失时 `go build` / `go run` 会直接失败。先执行一次 `make webui` 生成 `webui/dist`；之后日常改前端时再使用 `pnpm run dev`。
+首次运行前必须先构建前端。`main.go` 使用 `//go:embed webui/dist` 嵌入页面资源；`webui/dist` 不在版本库中，缺失时 `go build` / `go run` 会直接失败。先执行一次 `make webui` 生成 `webui/dist`；之后日常改前端时再使用 `bun run dev`。
 
 ### 前端开发服务器
 
 ```bash
 cd webui
-pnpm install
-pnpm run dev
+bun install --frozen-lockfile --ignore-scripts
+bun run dev
 ```
 
 Vite 开发服务器会把 `/api` 代理到 `http://localhost:7070`。页面支持热更新。
@@ -66,8 +66,8 @@ make webui
 
 ```bash
 cd webui
-pnpm install
-pnpm run build
+bun install --frozen-lockfile --ignore-scripts
+bun run build
 ```
 
 产物在 `webui/dist`，会被 Go 的 `//go:embed` 嵌入二进制。
@@ -120,9 +120,9 @@ GOCACHE=$PWD/.gocache go test ./...
 
 ```bash
 cd webui
-pnpm run lint
-pnpm run test
-pnpm run test:coverage
+bun run lint
+bun run test
+bun run test:coverage
 ```
 
 `test:coverage` 的阈值写在 `webui/vitest.config.ts`，低于阈值即失败。
@@ -224,6 +224,6 @@ docs(protocol): describe max_tokens default
 
 - 一个提交只解决一个问题。
 - 提交前确认没有密钥、Token 或请求正文进入版本库。
-- 前端改动至少通过 `pnpm run build` 或 `pnpm run preview` 验证。
+- 前端改动至少通过 `bun run build` 或 `bun run preview` 验证。
 - 后端改动通过 `go test ./...`。
 - PR 描述包含背景、变更点、验证命令与前端截图（如有界面变化）。

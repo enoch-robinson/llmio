@@ -7,7 +7,7 @@ const changed = new Set([
   ...files("diff", "--relative", "--name-only", "--diff-filter=ACMRT", "-z", "HEAD", "--", "."),
   ...files("ls-files", "--others", "--exclude-standard", "-z", "--", "."),
 ])
-const full = [...changed].some(f => /^(eslint\.config\.|package\.json|pnpm-|tsconfig)/.test(f))
+const full = [...changed].some(f => /^(?:eslint\.config\.|package\.json|bunfig\.toml$|bun\.lockb?$|tsconfig)/.test(f))
 const targets = full ? ["."] : [...changed].filter(f => /\.[cm]?[jt]sx?$/.test(f))
 if (targets.length) {
   const eslint = new ESLint({ globInputPaths: false })

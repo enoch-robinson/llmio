@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Local equivalent of both test.yml jobs, after `make setup`.
 set -eu
+if ! command -v bun >/dev/null 2>&1 && [ -n "${HOME:-}" ] && [ -x "$HOME/.bun/bin/bun" ]; then
+  PATH="$HOME/.bun/bin${PATH:+:$PATH}"
+  export PATH
+fi
+if ! command -v bun >/dev/null 2>&1; then
+  echo "找不到 Bun，请运行 make doctor" >&2
+  exit 1
+fi
 export GOFLAGS=-tags=nomsgpack LLMIO_REQUIRE_CORPUS=1
 mkdir -p .artifacts
 report=.artifacts/checks.jsonl
@@ -17,9 +25,9 @@ check() {
   fi
 }
 check format make fmt-check
-check lint pnpm --dir webui run lint
-check web-build pnpm --dir webui run build
+check lint bun run --cwd webui lint
+check web-build bun run --cwd webui build
 check vet go vet ./...
-check web-tests pnpm --dir webui run test:coverage
+check web-tests bun run --cwd webui test:coverage
 check go-tests make cover
 check build env CGO_ENABLED=0 go build -o .artifacts/llmio .

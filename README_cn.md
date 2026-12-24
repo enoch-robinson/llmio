@@ -352,7 +352,9 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
    git clone https://github.com/enoch-robinson/llmio.git
    cd llmio
    ```
-使用 go.mod 指定的 Go、Node 22.12+（22.x）和 webui/package.json 指定的 pnpm：
+使用 go.mod 指定的 Go、Node 22.12+（22.x）和 webui/package.json 指定的 Bun：
+
+前端使用 `webui/bun.lock` 冻结安装，依赖安装脚本默认禁用。`overrides` 将 Radix 弹层和滚动锁依赖各固定为一个版本，避免关闭菜单后页面无法点击或滚动。测试请用 `bun run test` 调用 Vitest，不要使用 Bun 内置测试器。
    ```bash
    make setup
    make dev
@@ -367,7 +369,7 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
    python e2e/run_matrix.py --upstream stub
    ```
 
-- `go test ./...` 跑后端单测；前端单测与覆盖率门禁由 `pnpm run test:coverage` 执行，阈值写在 `webui/vitest.config.ts`，低于阈值即失败。
+- `go test ./...` 跑后端单测；前端单测与覆盖率门禁由 `bun run test:coverage` 执行，阈值写在 `webui/vitest.config.ts`，低于阈值即失败。
 - `e2e/run_matrix.py` 是协议互转的端到端验收车，默认使用本地桩上游，不依赖外部凭据；加 `--upstream opencode` 可对真实上游跑小矩阵（会消耗用量）。`e2e/check_compression.py` 不信任接口自报的数，直接打开库文件核对压缩形态与 `auto_vacuum` 是否真的落在磁盘上。`e2e/check_vacuum.py` 量的是重整对并发流量的代价：复制一份库、删行造出空洞、重整，再数期间有多少写请求失败、最长等了多久。它拒绝指向仓库目录下的库，一切写入只落在自己的副本上；`--leave` 会备好一个"洞还没收"的实例交人手点。
 - `.github/workflows/test.yml` 并行执行前端 lint 与测试、生产资源构建与 Go 检查。Go 全仓测试一次生成覆盖率，仍要求 ≥70%。
 

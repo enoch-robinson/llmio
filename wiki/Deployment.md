@@ -87,14 +87,14 @@ GIN_MODE=release TOKEN=<TOKEN> ./llmio
 要求：
 
 - Go 1.26.6 或兼容版本（以 `go.mod` 为准）。
-- Node.js 20 与 pnpm（仅构建前端时需要）。
+- Node.js 22.12+（22.x）与 Bun（仅构建前端时需要）。
 
 构建前端资源：
 
 ```bash
 cd webui
-pnpm install
-pnpm run build
+bun install --frozen-lockfile --ignore-scripts
+bun run build
 cd ..
 ```
 

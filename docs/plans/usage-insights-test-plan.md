@@ -92,7 +92,7 @@ run_matrix 既有回归：24/24 ✓（C7 改用例 11 并新增 11b）
 
 ## 五、功能 A / B：浏览器走查预计
 
-测试机 = 真实库备份 + `LLMIO_DB_PATH` 指过去 + `pnpm run build` 后 `go run main.go`。
+测试机 = 真实库备份 + `LLMIO_DB_PATH` 指过去 + `bun run build` 后 `go run main.go`。
 走查项（实现前均为"不存在该列 / 该图"，实现后按下列判定）：
 
 1. **下钻 Token 列**：分析页 → 下钻任一维度 → 表头出现「Token」列，数值为精确

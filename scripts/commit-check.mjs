@@ -71,14 +71,16 @@ export function affected(files, list) {
 
 function prepareWeb() {
   const { packageManager } = JSON.parse(readFileSync('webui/package.json', 'utf8'))
-  const version = packageManager.split('@')[1]
-  const home = process.env.PNPM_HOME || join(homedir(), '.local/share/pnpm')
-  const bin = join(home, '.tools/pnpm', version, 'bin')
-  if (/^\d+\.\d+\.\d+$/.test(version) && existsSync(join(bin, 'pnpm'))) {
-    process.env.PATH = bin + delimiter + process.env.PATH
+  const match = /^bun@(\d+\.\d+\.\d+)$/.exec(packageManager ?? '')
+  if (!match) {
+    throw new Error(`webui/package.json 的 packageManager 需要 bun@<version>，当前为 ${packageManager}，请运行 make doctor`)
   }
-  if (output('pnpm', '--dir', 'webui', '--version').trim() !== version) {
-    throw new Error(`需要 ${packageManager}，请运行 make doctor`)
+  const bin = join(homedir(), '.bun', 'bin')
+  process.env.PATH = [process.env.PATH, bin].filter(Boolean).join(delimiter)
+  let version = ''
+  try { version = output('bun', '--version').trim() } catch {}
+  if (version !== match[1]) {
+    throw new Error(`需要 ${packageManager}，当前 bun ${version || '未知'}，请运行 make doctor`)
   }
 }
 
@@ -146,9 +148,9 @@ function check() {
       run('go', 'test', '-tags=devui', ...packages)
     }
     if (plan.web.length) {
-      run('pnpm', '--dir', 'webui', 'run', 'lint:changed')
-      run('pnpm', '--dir', 'webui', 'run', 'typecheck', '--incremental')
-      run('pnpm', '--dir', 'webui', 'exec', 'vitest', 'related', '--run', '--passWithNoTests=false', ...related)
+      run('bun', 'run', '--cwd', 'webui', 'lint:changed')
+      run('bun', 'run', '--cwd', 'webui', 'typecheck', '--incremental')
+      run('bun', 'run', '--cwd', 'webui', 'vitest', 'related', '--run', '--passWithNoTests=false', ...related)
     }
   }
   verifySnapshot()

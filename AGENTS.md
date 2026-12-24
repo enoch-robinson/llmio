@@ -7,9 +7,9 @@
 - 运维说明存放在 `docs/`，`balancers/` 封装调度策略；`internal/chatgpt/` 管理订阅账号，`internal/planbridge/` 适配协议。
 
 ## 构建、测试与开发命令
-- 首次开发：`make doctor` 检查 go.mod、Node 22.12+（22.x）与 webui/package.json 指定的 pnpm；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
+- 首次开发：`make doctor` 检查 go.mod、Node 22.12+（22.x）与 webui/package.json 指定的 Bun；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
 - `make build` 构建正式二进制。已有 `webui/dist` 才能 `make run`（`go run .`，默认打开实际库）。启动和检查不做 fmt、tidy 或 git add。
-- 开发中按范围验证：`go test -tags=devui ./handler -run 'Test名称'` 不依赖 dist；在 `webui/` 用 `pnpm lint:changed`、`pnpm test <文件>`、`pnpm typecheck`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 `docs/db-compat-ci.md`。
+- 开发中按范围验证：`go test -tags=devui ./handler -run 'Test名称'` 不依赖 dist；在 `webui/` 用 `bun run lint:changed`、`bun run test <文件>`、`bun run typecheck`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 `docs/db-compat-ci.md`。
 - 普通提交先核对暂存差异和敏感信息，在仓库根执行 `make commit-check`。仅提交检查过的暂存内容，不用 `git commit -a` 或路径参数。检查失败先解决，不能顺带暂存或清理他人的改动。分流、隔离和复用条件见 [本地检查](docs/commit-check.md)。
 - 同一会话已通过 `make commit-check` 且 HEAD、暂存树、工作区输入、依赖和环境均未变时，复用结果。鉴权、隐私、流式和数据库仍需上面的专项验证；影响不明时执行 `make ci`。
 - Push / PR 由 `test.yml` 跑全量检查。正式发布前必须执行 `make ci`，不复用增量结果。失败看 `.artifacts/checks.jsonl` 指向的当次日志，勿上传凭据或完整敏感日志。
@@ -31,7 +31,7 @@
 - 本 Fork 在 `main` 开发，`master` 只快进同步 `upstream/master`。同步上游、清理分支或发布前先读 [维护流程](docs/fork-maintenance.md)。使用 `main` 上的 `cicd.yml`，不要创建临时构建分支。提交、推送和发布分别确认授权。
 - 沿用 Conventional Commits 前缀，如 `feat:` `fix:` `refactor:` ，必要时追加模块范围（例如 `feat(webui): adjust theme`）。
 - 每个提交聚焦单一问题，关联 Issue 或需求编号，可使用中文或英文摘要但需明确意图。
-- PR 描述应包含背景、主要变更点、验证命令输出（`go test` `pnpm run build`），前端改动附截图或录屏，并邀请相关维护者审阅。
+- PR 描述应包含背景、主要变更点、验证命令输出（`go test` `bun run build`），前端改动附截图或录屏，并邀请相关维护者审阅。
 - 在提交前确认未泄露 API Key、Token 等敏感信息，必要时使用 `.env` 或 Secrets 管理。
 
 ## 安全与配置提示

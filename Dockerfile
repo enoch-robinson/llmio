@@ -5,13 +5,11 @@
 # 避免在 arm64 目标下经由 QEMU 模拟重复构建一遍
 FROM --platform=$BUILDPLATFORM node:22 AS frontend-build
 WORKDIR /app
-# pnpm-workspace.yaml 定义 ignoredBuiltDependencies，必须与 lockfile 一起拷贝，
-# 否则 pnpm 会因未批准的构建脚本而中断安装
-COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml ./
+COPY webui/package.json webui/bun.lock ./
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile --ignore-scripts
 COPY webui/ .
-RUN pnpm run build
+RUN bun run build
 
 # Build stage for the backend
 # 同样跑在原生平台：Go 可直接交叉编译出目标架构的二进制，

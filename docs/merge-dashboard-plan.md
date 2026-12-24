@@ -233,7 +233,7 @@ LANGS / resolveCommand / writeTemp）。§3.4 定下「goja 替换 spawn」后�
    各自包的 Context 上——两份拷贝既不共享集合、又共享变量：菜单先开记下 `""`，
    对话框再开时在 body 已是 none 的情况下记下 `none`，于是关闭时按自己那份快照把
    `none` 写回去。`react-remove-scroll` 是同一类问题（模块级 `idCounter` / `lockStack`，
-   两份会让上方那份误判自己是最后一个滚动锁）。在 `pnpm-workspace.yaml` 里 override 成
+   两份会让上方那份误判自己是最后一个滚动锁）。在 `webui/package.json` 里 override 成
    单一版本根治
 3. **默认格式在缺 total 时的脏输出**。见上「后端补齐」第三条——这条是 TS 镜像的测试
    先报出来的（默认模板渲染成 `42 /  tokens`），回头发现 Go 侧同样如此
@@ -304,7 +304,7 @@ LANGS / resolveCommand / writeTemp）。§3.4 定下「goja 替换 spawn」后�
 - 死代码：删掉从未被 import 过的 `ui/scroll-area.tsx`（连同 `@radix-ui/react-scroll-area`
   与 lockfile 条目）；密钥页与模型路由页逐字重复的 `MobileInfoItem` 提成共用组件
   （密钥页那份多出的 `mono` 参数从未被传过）
-- `pnpm run lint` 归零，且不是整体关规则：`ui/` 只点名放行 shadcn 按设计同时导出的
+- `bun run lint` 归零，且不是整体关规则：`ui/` 只点名放行 shadcn 按设计同时导出的
   三个常量，`main.tsx` 单独关（入口不导出组件）；密钥页取数收进 `useCallback`，
   依赖项就是查询条件
 - `CLAUDE.md` 两处与代码不符的说法已改：handler 清单去掉 `home.go` 并说明静态文件由
@@ -1214,7 +1214,7 @@ go tool cover -html=cover.out -o cover.html  # 人工看缺口
 
 **起手**：S1 + S2 并行。S2 的主题机制修复是**所有页面的前置**——不改它，新 token 无处安放；S1 是纯后端、无依赖，且一旦就位就能对照 dashboard 的真实输出逐字段验证聚合正确性——**在动前端之前先把数字对齐**，能避开"图对了但数错了"这类最难查的问题。此外 S1 的聚合原语正好落在 A 层 100% 覆盖范围内，起手就能把测试基线立起来。
 
-**提交规范**：沿用 `AGENTS.md` 的 Conventional Commits（如 `feat(api): 新增聚合统计端点`）。每次提交前跑 `go test ./...`（前端就位后加 `pnpm run test`）。
+**提交规范**：沿用 `AGENTS.md` 的 Conventional Commits（如 `feat(api): 新增聚合统计端点`）。每次提交前跑 `go test ./...`（前端就位后加 `bun run test`）。
 
 
 ---
@@ -1266,7 +1266,7 @@ go tool cover -html=cover.out -o cover.html  # 人工看缺口
 
 **交付**
 - `CGO_ENABLED=0` 单二进制构建通过，前端已 embed
-- `go test ./...` 通过；`pnpm run lint` 与 `pnpm run build` 通过
+- `go test ./...` 通过；`bun run lint` 与 `bun run build` 通过
 - `CLAUDE.md` 中 SWR 与 `handler/home.go` 两处描述已更正
 - `llmio_dashboard` 已存档 —— **未完成**：该目录不是 git 仓库，无可打的标签也无可提交的
   历史，此动作留给用户（见「S6 交付内容与偏差」的偏差一节）

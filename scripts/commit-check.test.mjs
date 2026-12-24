@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { affected, select } from './commit-check.mjs'
@@ -14,7 +14,7 @@ test('Markdown, mixed code, unknown, deletion, protected paths', () => {
   assert.equal(plan.full, false)
   assert.deepEqual(plan.web, ['src/routes/logs.tsx'])
   assert.deepEqual(plan.go, ['balancers/breaker.go'])
-  for (const file of ['go.sum', 'webui/pnpm-lock.yaml', 'scripts/ci.sh', 'webui/src/test/setup.ts',
+  for (const file of ['go.sum', 'webui/bun.lock', 'webui/bunfig.toml', 'scripts/ci.sh', 'webui/src/test/setup.ts',
     'webui/src/components/ui/button.tsx', 'webui/src/lib/api.ts', 'webui/src/index.css', '.impeccable.md', 'unknown']) {
     assert.equal(select([change(file)]).full, true, file)
   }
@@ -75,12 +75,11 @@ test('staged checks do not modify the index or print credentials; full fallback 
   assert.match(result.stderr, /package\.json/)
 
   mkdirSync(join(cwd, 'webui'))
-  writeFileSync(join(cwd, 'webui/package.json'), '{"packageManager":"pnpm@10.34.6"}')
-  writeFileSync(join(cwd, 'pnpm'), '#!/bin/sh\necho 10.34.6\n', { mode: 0o755 })
+  writeFileSync(join(cwd, 'webui/package.json'), '{"packageManager":"bun@1.5.0"}')
+  writeFileSync(join(cwd, 'bun'), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.0; fi\n', { mode: 0o755 })
   env.PATH = `${cwd}:${env.PATH}`
-  env.PNPM_HOME = cwd
   writeFileSync(join(cwd, 'makefile'), 'ci:\n\t@exit 1\n')
-  git('add', 'webui', 'pnpm', 'makefile')
+  git('add', 'webui', 'bun', 'makefile')
   const failed = check()
   assert.match(failed.stdout, /\+ make ci/)
   assert.notEqual(failed.status, 0)
@@ -98,8 +97,48 @@ test('staged checks do not modify the index or print credentials; full fallback 
   git('add', 'webui')
   const web = check()
   assert.equal(web.status, 0)
-  assert.match(web.stdout, /typecheck --incremental/)
+  assert.match(web.stdout, /\+ bun run --cwd webui lint:changed/)
+  assert.match(web.stdout, /\+ bun run --cwd webui typecheck --incremental/)
   assert.match(web.stdout, /vitest related --run --passWithNoTests=false .*example\.test\.ts/)
   assert.match(web.stdout, /vitest related .*src\/lib\/design-tokens\.test\.ts/)
   assert.doesNotMatch(web.stdout, /\+ make ci/)
+})
+
+test('Bun lookup falls back to $HOME/.bun/bin and rejects version drift', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'commit-check-bun-'))
+  const home = mkdtempSync(join(tmpdir(), 'commit-check-home-'))
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true })
+  })
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+  const bin = join(home, '.bun', 'bin')
+  mkdirSync(bin, { recursive: true })
+  const bun = join(bin, 'bun')
+  const writeBun = body => writeFileSync(bun, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  writeBun('if [ "$1" = "--version" ]; then echo 1.5.0; fi')
+  env.HOME = home
+  env.PATH = (env.PATH || '').split(delimiter)
+    .filter(dir => dir && !existsSync(join(dir, 'bun')) && !existsSync(join(dir, 'bun.exe')))
+    .join(delimiter)
+  const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' })
+  const script = fileURLToPath(new URL('./commit-check.mjs', import.meta.url))
+  const check = () => spawnSync(process.execPath, [script], { cwd, env, encoding: 'utf8' })
+  mkdirSync(join(cwd, 'webui/src/routes'), { recursive: true })
+  writeFileSync(join(cwd, 'webui/package.json'), '{"packageManager":"bun@1.5.0"}')
+  writeFileSync(join(cwd, 'webui/src/routes/example.ts'), 'export const value = 1\n')
+  writeFileSync(join(cwd, 'webui/src/routes/example.test.ts'), '// test\n')
+  git('init', '-q')
+  git('add', 'webui')
+  git('-c', 'user.name=test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'fixture')
+  writeFileSync(join(cwd, 'webui/src/routes/example.ts'), 'export const value = 2\n')
+  git('add', 'webui/src/routes/example.ts')
+  const ok = check()
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.match(ok.stdout, /\+ bun run --cwd webui lint:changed/)
+  writeBun('echo 0.0.0')
+  const mismatch = check()
+  assert.notEqual(mismatch.status, 0)
+  assert.match(mismatch.stderr, /需要 bun@1\.5\.0/)
 })

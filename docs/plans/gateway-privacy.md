@@ -233,7 +233,7 @@ GOPROXY=off GOMAXPROCS=1 go test -mod=readonly -p 1 ./service ./handler ./bridge
 | T3 覆盖所有协议 | T2 | Messages、双向桥接、Responses、Gemini、Decisions、count_tokens、可信改道与自愈；跑协议/主备/自愈矩阵并核账 |
 | T4 管理台与审计 | T1，预览依赖 T2 | 配置、试算、生效范围、版本、健康、日志下钻；浏览器验证策略冲突、无权限、无明文持久化和缺口提示 |
 | T5 本机增强 | T2，集成依赖 T3 | NER/OCR、阈值、预算和隔离；离线金标、进程故障、图像边界、资源争抢及规则通道延迟分别达标 |
-| T6 发布 | T3–T5 | 完成 §10 全矩阵、迁移/回滚验证、`go test ./...`、`go vet ./...`、竞态与前端 `pnpm run lint`、`pnpm test`、`pnpm run build`，附测量报告与覆盖清单 |
+| T6 发布 | T3–T5 | 完成 §10 全矩阵、迁移/回滚验证、`go test ./...`、`go vet ./...`、竞态与前端 `bun run lint`、`bun run test`、`bun run build`，附测量报告与覆盖清单 |
 
 灰度顺序：离线回放 → 隔离测试 Key → 小批强制保护 Key → 逐别名扩展。只允许原本可明文发送的数据进入观察模式。任何越域、错误还原或日志泄漏立即停止受影响路由；恢复上一份满足最低约束的签名/版本化配置，不自动退成关闭。数据库新增结构采用增量迁移，旧二进制不认识策略，回退旧版前必须在入口隔离强制保护流量。
 

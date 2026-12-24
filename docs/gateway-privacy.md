@@ -299,7 +299,7 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "$api/policies" |
 ```sh
 go test ./privacy -count=1 -v -run '^TestParsed'
 go test ./privacy ./service ./handler -count=1 -v -run '^Test(Focused|TrustedGap|PreviewChanges|PrivacyAgent|PrivacyGuidance)'
-(cd webui && pnpm test privacy)
+(cd webui && bun run test privacy)
 ```
 
 用同一批样本和顺序，在基准版本写入基线、候选版本比对。`--per-document` 防止不同文档的错误增减相抵。对照旧版本时，逐项复核新增漏检和完整原值可见项，不要把旧版增强模式当作当前请求能力。

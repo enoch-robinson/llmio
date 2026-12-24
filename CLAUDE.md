@@ -40,19 +40,19 @@ go mod tidy
 cd webui
 
 # Install dependencies
-pnpm install --frozen-lockfile
+bun install --frozen-lockfile --ignore-scripts
 
 # Run development server (proxies /api to localhost:7070)
-pnpm run dev
+bun run dev
 
 # Build for production
-pnpm run build
+bun run build
 
 # Check types without bundling
-pnpm typecheck
+bun run typecheck
 
 # Run linting
-pnpm run lint
+bun run lint
 ```
 
 ### Docker Development

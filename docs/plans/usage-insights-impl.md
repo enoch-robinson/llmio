@@ -48,7 +48,7 @@
   断言表头出现「Token」、单元格显示千分位精确值、`title` 含「输入 … / 输出 …」；
 - `totalTokens=0` → 显示 `0`（0 是真实读数，不是缺值，不隐藏）。
 
-**验证**：`cd webui && corepack pnpm run lint && corepack pnpm run test:coverage && corepack pnpm run build`。
+**验证**：`cd webui && bun run lint && bun run test:coverage && bun run build`。
 后端零改动，无 Go 步骤。
 
 ---
@@ -158,7 +158,7 @@ export function CostTrendChart({ data, currency }: { data: TrendPoint[]; currenc
   断言「成本趋势」Panel 出现；`trend` 为空数组 → 不渲染图（四态惯例的空态）；
 - `currency=""` → 图仍渲染、轴为裸数字（钉住兜底路径）。
 
-**验证**：`cd webui && corepack pnpm run lint && corepack pnpm run test:coverage && corepack pnpm run build`，
+**验证**：`cd webui && bun run lint && bun run test:coverage && bun run build`，
 然后 `GOCACHE=$PWD/.gocache go test -count=1 ./...`（`//go:embed` 要 dist 就绪）。
 
 ---
@@ -293,7 +293,7 @@ func ApplyDrop(raw []byte, path string) []byte {
 | 负例短语 | `Invalid type for 'top_k'`（值类型错）、`maximum context length`、`max_tokens is too large`、`body is not json`、`桩上游：这个模型就是坏的`（e2e boom 措辞）——全部 `ok=false` |
 
 **验证**：`GOCACHE=$PWD/.gocache go test -count=1 ./service/ -run TestSelfHeal -v && rm -rf .gocache`；
-`go vet ./...`（前置 `pnpm run build`）。
+`go vet ./...`（前置 `bun run build`）。
 
 ---
 
@@ -712,7 +712,7 @@ go fmt ./... && go vet ./...
 GOCACHE=$PWD/.gocache go test -count=1 ./...
 
 # 前端（改到 webui 的步：1、3）
-cd webui && corepack pnpm run lint && corepack pnpm run test:coverage && corepack pnpm run build
+cd webui && bun run lint && bun run test:coverage && bun run build
 
 # e2e（改到转发/桥接的步：6、7、8、9、10）
 python e2e/run_matrix.py --upstream stub          # 既有 23+ 条不回退

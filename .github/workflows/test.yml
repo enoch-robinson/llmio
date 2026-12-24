@@ -22,10 +22,10 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: 前端 lint
         working-directory: webui
-        run: pnpm run lint
+        run: bun run lint
       - name: 前端单测 + 覆盖率门禁
         working-directory: webui
-        run: pnpm run test:coverage
+        run: bun run test:coverage
 
   test:
     runs-on: ubuntu-latest
@@ -43,7 +43,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: 类型检查及前端构建
         working-directory: webui
-        run: pnpm run build
+        run: bun run build
       - name: go vet
         run: go vet ./...
       - name: Go 全量测试及覆盖率门禁

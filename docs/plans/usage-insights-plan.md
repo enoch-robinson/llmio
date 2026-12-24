@@ -507,8 +507,8 @@ Anthropic 侧有原生结构化输出后，O→A 的 `response_format: json_sche
 
 ```
 GOCACHE=$PWD/.gocache go test -count=1 ./...        # 跑完删 .gocache
-cd webui && corepack pnpm run lint && corepack pnpm run test:coverage && corepack pnpm run build
-go vet ./...                                        # 前置：先 pnpm build（//go:embed）
+cd webui && bun run lint && bun run test:coverage && bun run build
+go vet ./...                                        # 前置：先 bun run build（//go:embed）
 python e2e/run_matrix.py --upstream stub
 python e2e/selfheal_check.py                        # 功能 C 的可执行验收车（12 条用例）
 ```
