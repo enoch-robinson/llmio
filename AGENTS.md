@@ -10,19 +10,21 @@
 - 首次开发：`make doctor` 检查 go.mod、Node 22.12+（22.x）与 webui/package.json 指定的 pnpm；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
 - `make build` 构建正式二进制。已有 `webui/dist` 才能 `make run`（`go run .`，默认打开实际库）。启动和检查不做 fmt、tidy 或 git add。
 - 开发中按范围验证：`go test -tags=devui ./handler -run 'Test名称'` 不依赖 dist；在 `webui/` 用 `pnpm lint:changed`、`pnpm test <文件>`、`pnpm typecheck`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 `docs/db-compat-ci.md`。
-- 提交前 `make ci`，包含正式资源、前端 lint 与覆盖率、Go 全仓测试和覆盖率、vet、构建。失败看 `.artifacts/checks.jsonl` 指向的当次日志，勿上传凭据或完整敏感日志。
+- 普通提交先核对暂存差异和敏感信息，在仓库根执行 `make commit-check`。仅提交检查过的暂存内容，不用 `git commit -a` 或路径参数。检查失败先解决，不能顺带暂存或清理他人的改动。分流、隔离和复用条件见 [本地检查](docs/commit-check.md)。
+- 同一会话已通过 `make commit-check` 且 HEAD、暂存树、工作区输入、依赖和环境均未变时，复用结果。鉴权、隐私、流式和数据库仍需上面的专项验证；影响不明时执行 `make ci`。
+- Push / PR 由 `test.yml` 跑全量检查。正式发布前必须执行 `make ci`，不复用增量结果。失败看 `.artifacts/checks.jsonl` 指向的当次日志，勿上传凭据或完整敏感日志。
 - 使用 `go test ./...` 若遇到权限不足，请在当前目录下设置 `GOCACHE=$PWD/.gocache` 后重试，测试结束立刻删除 `.gocache` 目录。
 
 ## 代码风格与命名约定
 - Go 代码统一使用 `go fmt` 和 tab 缩进；导出符号使用 UpperCamelCase ，局部变量使用 lowerCamelCase ，JSON 标签使用 snake_case。
 - 当前项目使用 Go 1.26；需要创建指针值时优先使用新版 `new(...)` 语法（例如 `new(true)` `new(false)` `new(ioLog)`），不要再引入 `boolPtr` 之类的辅助函数。
 - 错误处理遵循 `if err != nil` 模式，返回具备上下文的 `fmt.Errorf` 消息。
-- `webui/src/` 中 React 组件采用 PascalCase 文件和组件名，目录建议 kebab-case；提交前执行 `pnpm run lint` 保持 ESLint + TypeScript 规范。
+- `webui/src/` 中 React 组件采用 PascalCase 文件和组件名，目录建议 kebab-case。
 
 ## 测试指南
 - Go 测试文件与实现同目录，文件名追加 `_test.go` ，函数命名 `Test<Feature>` 并优先采用表驱动验证路由、限流与供应商切换逻辑。
 - 增量功能需补充针对中间件（鉴权、速率限制、流式响应）的覆盖；出现 bug 时先写回归测试再修复。
-- 前端改动至少通过 `pnpm run build` 或 `pnpm run preview` 做冒烟验证，并在 PR 中记录手动检查步骤。
+- 前端界面变更做一次构建或预览冒烟验证，在 PR 中记录手动检查步骤；相同版本提交时不重复。
 - 如果可用 `gopls` MCP，每次代码编写完成后运行一次 `gopls` 检查，确保无诊断错误。
 
 ## 提交与 PR 指南

@@ -456,6 +456,7 @@ the production binary, or `make run` with an existing bundle and the real databa
 Tests
 ```bash
 make check
+make commit-check  # staged changes only; see docs/commit-check.md
 make ci  # full source gates; see .artifacts/checks.jsonl
 python e2e/run_matrix.py --upstream stub
 ```

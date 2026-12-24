@@ -352,6 +352,7 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
 测试
    ```bash
    make check  # lint、类型检查与 vet
+   make commit-check  # 按暂存内容分流，见 docs/commit-check.md
    make ci     # 完整源码门禁，报告在 .artifacts/checks.jsonl
    python e2e/run_matrix.py --upstream stub
    ```

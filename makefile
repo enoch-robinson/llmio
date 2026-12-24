@@ -1,10 +1,10 @@
 .DEFAULT_GOAL := help
-.PHONY: help doctor setup dev preview run webui build check fmt-check fmt tidy mkdb test test-full test-race cover ci
+.PHONY: help doctor setup dev preview run webui build check commit-check fmt-check fmt tidy mkdb test test-full test-race cover ci
 
 help:
 	@echo 'Setup: make doctor | setup'
 	@echo 'Run:   make dev | preview | run | build'
-	@echo 'Check: make check | test | test-full | test-race | ci'
+	@echo 'Check: make check | commit-check (staged) | test | test-full | test-race | ci'
 
 doctor:
 	@go version
@@ -63,6 +63,9 @@ cover:
 test-full:
 	cd webui && pnpm run test:coverage
 	LLMIO_REQUIRE_CORPUS=1 GOFLAGS=-tags=nomsgpack,devui $(MAKE) cover
+
+commit-check:
+	@node scripts/commit-check.mjs
 
 ci:
 	bash scripts/ci.sh
