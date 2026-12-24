@@ -6,10 +6,38 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/tidwall/gjson"
 )
+
+func TestPrivacyRelayRevocationAbortsTransfer(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseFrame(0))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("upstream was not canceled on revocation")
+		}
+	}))
+	defer up.Close()
+	publish(t, setupPrivacy(t, up.URL))
+	res, _ := streamRequest(t, serveLLMIO(t).URL, "/v1/chat/completions", relayStreamRequest)
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", res.StatusCode)
+	}
+	// 客户端仍在读，只有绑定旧策略的上游请求被撤销。
+	publish(t, privacy.Default())
+	b, err := io.ReadAll(res.Body)
+	if err == nil || !bytes.Contains(b, []byte("tok 0")) {
+		t.Fatalf("revoked response: body=%q err=%v", b, err)
+	}
+}
 
 func TestPrivacyRelayInterruptedAfterEvent(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

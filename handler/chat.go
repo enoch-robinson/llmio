@@ -527,11 +527,10 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	}
 }
 
-// 已提交响应后不能再写错误 JSON。由 net/http 负责中断传输；
-// 客户端已离开或没有实际的 HTTP Server 时无需重置连接。
+// 已提交响应后由 net/http 中断传输。策略撤销也会取消请求上下文，
+// 不能凭 ctx.Err() 判断客户端已断开。
 func abortRelay(c *gin.Context) {
-	ctx := c.Request.Context()
-	if ctx.Err() == nil && ctx.Value(http.ServerContextKey) != nil {
+	if c.Request.Context().Value(http.ServerContextKey) != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
