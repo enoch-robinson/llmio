@@ -49,9 +49,18 @@ function blockAfter(source: string, marker: string): string {
 }
 
 describe("嵌套间距", () => {
-  it.each(["components/theme-toggle", "routes/home"])("%s 分段框与选项共用内缩规则", (path) => {
-    const source = read(`src/${path}.tsx`)
+  it("主题切换分段框与选项共用内缩规则", () => {
+    const source = read("src/components/theme-toggle.tsx")
     expect(source).toMatch(/role="radiogroup"[^>]*\bsegment-frame\b/)
+  })
+
+  it("首页和分析页的时间范围共用带内缩的分段控件", () => {
+    for (const page of ["home", "analytics-filters"]) {
+      expect(read(`src/routes/${page}.tsx`)).toMatch(/<ToggleGroup\s+type="single"\s+variant="outline"/)
+    }
+    const group = read("src/components/ui/toggle-group.tsx")
+    expect(group).toContain("p-(--frame-pad)")
+    expect(group).toContain("group-data-[variant=outline]/toggle-group:rounded-(--inner-radius)")
   })
 
   it("普通圆角也有内缩，连续圆角同时覆盖分段框和选项", () => {

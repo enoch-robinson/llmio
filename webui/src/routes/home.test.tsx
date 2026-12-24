@@ -200,15 +200,44 @@ beforeEach(async () => {
 })
 
 describe("总览页 · 加载", () => {
-  it("切换时间范围后，迟到的旧统计不能覆盖最新结果", async () => {
+  it("切换范围保留空状态和更新时间，慢请求标明仍在显示的范围", async () => {
     localStorage.removeItem(UI_PREFS_STORAGE_KEY)
     const user = userEvent.setup()
+    const empty = stats({ kpi: { ...stats().kpi, total: 0 } })
+    mocked.getStats.mockResolvedValueOnce(empty)
+    renderPage()
+    const message = await screen.findByText(EMPTY)
+    const time = screen.getByText(/^更新于 /)
+    let finish!: (data: StatsResult) => void
+    mocked.getStats.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    expect(screen.getByText(EMPTY)).toBe(message)
+    expect(screen.getByText(/^更新于 /)).toBe(time)
+    expect(screen.queryByText("正在加载系统概览")).not.toBeInTheDocument()
+    const icon = screen.getByRole("button", { name: "刷新概览" }).querySelector("svg")
+    expect(icon).not.toHaveClass("animate-spin")
+    await waitFor(() => expect(icon).toHaveClass("animate-spin"))
+    expect(screen.getByText("显示：近 24 小时")).toBeVisible()
+    await act(async () => finish(empty))
+    expect(screen.getByText(EMPTY)).toBe(message)
+    expect(screen.queryByText("显示：近 24 小时")).not.toBeInTheDocument()
+    expect(icon).not.toHaveClass("animate-spin")
+    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
+  })
+
+  it("连续切换保留已显示的统计，迟到的旧统计不能覆盖最新结果", async () => {
+    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
+    const user = userEvent.setup()
+    renderPage()
+    const requests = await screen.findByText("请求数")
     let finish!: (data: StatsResult) => void
     mocked.getStats.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     mocked.getStats.mockResolvedValue(stats({ liveInFlight: 4 }))
-    renderPage()
+    await user.click(screen.getByRole("radio", { name: "今天" }))
+    expect(screen.getByText("请求数")).toBe(requests)
+    expect(screen.getByText("显示：近 24 小时")).toBeVisible()
     await user.click(screen.getByRole("radio", { name: "近 7 天" }))
-    await screen.findByText("请求数")
+    expect(screen.queryByText("显示：近 24 小时")).not.toBeInTheDocument()
 
     await act(async () => finish(stats({ liveInFlight: 99, kpi: { ...stats().kpi, total: 999 } })))
     expect(screen.getByText("请求数").nextElementSibling).toHaveTextContent("10")
@@ -452,6 +481,8 @@ describe("总览页 · 刷新反馈", () => {
     await waitFor(() => expect(button).toBeDisabled())
     expect(button.querySelector("svg")).toHaveClass("animate-spin")
     expect(screen.queryByText(/^更新于 /)).not.toBeInTheDocument()
+    const clockSlot = button.nextElementSibling
+    expect(clockSlot).toHaveClass("h-9", "tabular-nums")
 
     await act(async () => {
       settle(stats())
@@ -459,7 +490,7 @@ describe("总览页 · 刷新反馈", () => {
 
     expect(button).toBeEnabled()
     expect(button.querySelector("svg")).not.toHaveClass("animate-spin")
-    expect(screen.getByText(/^更新于 /)).toBeInTheDocument()
+    expect(clockSlot).toContainElement(screen.getByText(/^更新于 /))
   })
 })
 

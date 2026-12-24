@@ -9,6 +9,7 @@ import { LogDetailSheet } from "@/components/log-detail-sheet"
 import { RefreshSelect } from "@/components/refresh-select"
 import { StatusMark } from "@/components/status-mark"
 import { Button } from "@/components/ui/button"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Card, CardContent } from "@/components/ui/card"
@@ -77,10 +78,10 @@ export default function Home() {
   const sec = refreshSecFor(prefs, "home", HOME_REFRESH_SECONDS)
   const [snapshot, setSnapshot] = useState<{ range: HomeRange; stats: StatsResult } | null>(null)
   const request = useRef<AbortController | null>(null)
-  const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  // 新时间窗请求尚未完成时，不将上一个窗口的数据当作当前结果展示。
-  const stats = snapshot?.range === range || (loadError && !loading) ? snapshot?.stats : undefined
+  // 选中项立即跟随用户，内容和范围标记一起保留到新结果落地。
+  const stats = snapshot?.stats
+  const displayedRange = snapshot && snapshot.range !== range ? snapshot.range : null
   /**
    * "有没有一次取数在飞"与"上次取到是什么时候"。
    *
@@ -90,6 +91,8 @@ export default function Home() {
    * 落地的时间戳让秒数往前走。
    */
   const [refreshing, setRefreshing] = useState(false)
+  const [slowRefresh, setSlowRefresh] = useState(false)
+  const spinning = refreshing && (!displayedRange || slowRefresh)
   const [updatedAt, setUpdatedAt] = useState(0)
 
   const setPref = (next: UiPrefs) => {
@@ -105,7 +108,10 @@ export default function Home() {
       const controller = new AbortController()
       request.current = controller
       setRefreshing(true)
-      if (!silent) setLoading(true)
+      if (!silent) setLoadError(null)
+      const timer = window.setTimeout(() => {
+        if (!controller.signal.aborted) setSlowRefresh(true)
+      }, 200)
       try {
         const data = await getStats(rangeToQuery(range), controller.signal)
         if (controller.signal.aborted) return
@@ -121,10 +127,11 @@ export default function Home() {
         // 比保留上一次的结果更打扰人（与日志页 fetchLogs(silent) 同一口径）。
         if (!silent) setLoadError(err instanceof Error ? err.message : String(err))
       } finally {
+        window.clearTimeout(timer)
         if (request.current === controller) {
           request.current = null
           setRefreshing(false)
-          setLoading(false)
+          setSlowRefresh(false)
         }
       }
     },
@@ -154,61 +161,57 @@ export default function Home() {
     <PageContainer>
       {/* 筛选行在内容之上一整行：它作用于页面上所有图表，因此不能塞进某张卡片里 */}
       <PageHeader title={t("home:title")}>
-        <div
-          role="radiogroup"
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          value={range}
+          onValueChange={(value) => {
+            if (value) setPref(withHomeRange(prefs, value as HomeRange))
+          }}
           aria-label={t("home:range.label")}
-          className="segment-frame grid w-full grid-cols-2 items-center border border-border bg-background min-[380px]:flex min-[380px]:w-auto"
+          className="grid w-full grid-cols-2 min-[380px]:flex min-[380px]:w-auto"
         >
-          {HOME_RANGES.map((key) => {
-            const active = range === key
-            return (
-              <Button
-                key={key}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                variant="ghost"
-                size="sm"
-                className={
-                  active
-                    ? "bg-accent px-2.25 text-xs text-accent-foreground"
-                    : "px-2.25 text-xs text-muted-foreground hover:text-foreground"
-                }
-                onClick={() => setPref(withHomeRange(prefs, key))}
-              >
-                {t(`home:range.${key}` as never)}
-              </Button>
-            )
-          })}
-        </div>
+          {HOME_RANGES.map((key) => (
+            <ToggleGroupItem key={key} value={key} size="sm" className="px-2.25">
+              {t(`home:range.${key}` as never)}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
 
         <RefreshSelect
           value={sec}
           options={HOME_REFRESH_SECONDS}
           onChange={(s) => setPref(withRefreshSec(prefs, "home", s))}
-          pending={refreshing}
+          pending={spinning}
         />
         <Button
           variant="outline"
           size="icon"
-          className="size-(--control-sm)"
+          className="size-(--control-sm) disabled:opacity-100"
           onClick={() => void load()}
           disabled={refreshing}
           aria-label={t("home:refresh")}
           title={t("home:refresh")}
         >
-          <RefreshCw className={cn("size-4", refreshing && "animate-spin")} />
+          <RefreshCw className={cn("size-4 motion-reduce:animate-none", spinning && "animate-spin")} />
         </Button>
         {/*
           "更新于 HH:MM:SS"是自动刷新在跑的直接证据。秒级而不是分钟级：
           stats 是全量聚合，10 秒档下同一份数据来回滚动很常见，分钟粒度下
           根本看不出这一轮有没有取成。
         */}
-        {stats && updatedAt > 0 && (
-          <span className="text-xs text-muted-foreground">
-            {t("home:updated_at", { time: formatClockSeconds(updatedAt) })}
-          </span>
-        )}
+        <span className="relative h-9 whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+          {stats && updatedAt > 0 ? (
+            <span className="leading-9">{t("home:updated_at", { time: formatClockSeconds(updatedAt) })}</span>
+          ) : (
+            <span aria-hidden="true" className="invisible before:content-[attr(data-clock)]"
+              data-clock={t("home:updated_at", { time: "00:00:00" })} />
+          )}
+          <span aria-live="polite" className="absolute end-0 top-6 text-[11px] leading-3">
+            {displayedRange && (hasData || slowRefresh || loadError) &&
+              t("home:showing", { range: t(`home:range.${displayedRange}` as never) })}
+            </span>
+        </span>
       </PageHeader>
 
       {stats?.truncated && (
