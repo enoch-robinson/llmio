@@ -208,6 +208,6 @@
       "readFailed": "讀取檔案失敗"
     }
   },
-  "rate_limited": "失敗次數過多，請在 {{seconds}} 秒後重試",
-  "rate_limited_unknown": "失敗次數過多，請稍後重試"
+  "rate_limited": "請求過於頻繁，請在 {{seconds}} 秒後重試",
+  "rate_limited_unknown": "請求過於頻繁，請稍後重試"
 }

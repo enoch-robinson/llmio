@@ -208,6 +208,6 @@
       "readFailed": "读取文件失败"
     }
   },
-  "rate_limited": "失败次数过多，请在 {{seconds}} 秒后重试",
-  "rate_limited_unknown": "失败次数过多，请稍后重试"
+  "rate_limited": "请求过于频繁，请在 {{seconds}} 秒后重试",
+  "rate_limited_unknown": "请求过于频繁，请稍后重试"
 }

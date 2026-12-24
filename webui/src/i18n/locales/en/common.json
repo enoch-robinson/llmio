@@ -208,6 +208,6 @@
       "readFailed": "Failed to read file"
     }
   },
-  "rate_limited": "Too many failed authentication attempts. Retry after {{seconds}} second(s).",
-  "rate_limited_unknown": "Too many failed authentication attempts. Retry later."
+  "rate_limited": "Too many requests. Retry after {{seconds}} second(s).",
+  "rate_limited_unknown": "Too many requests. Retry later."
 }

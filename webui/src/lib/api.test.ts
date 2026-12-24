@@ -271,10 +271,15 @@ describe("apiRequest · 响应处理", () => {
     expect(sessionStorage.getItem("loginReturn")).toBeNull()
   })
 
+  it("隐私预览并发已满时不把空响应 429 误报为登录失败", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 429 }))
+    await expect(apiRequest("/privacy/preview", { method: "POST" })).rejects.toThrow("Too many requests. Retry later.")
+  })
+
   it.each([
-    ["zh-CN", "失败次数过多，请在 30 秒后重试"],
-    ["zh-TW", "失敗次數過多，請在 30 秒後重試"],
-    ["en-US", "Too many failed authentication attempts. Retry after 30 second(s)."],
+    ["zh-CN", "请求过于频繁，请在 30 秒后重试"],
+    ["zh-TW", "請求過於頻繁，請在 30 秒後重試"],
+    ["en-US", "Too many requests. Retry after 30 second(s)."],
   ])("429 用户提示支持三语：%s", async (language, expected) => {
     await i18n.changeLanguage(language)
     fetchMock.mockResolvedValue(
