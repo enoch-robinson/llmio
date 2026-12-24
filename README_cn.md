@@ -2,7 +2,7 @@
 
 中文 | [English](README.md)
 
-本 Fork 的默认开发分支为 `main`，`master` 只镜像上游。定制镜像：`ghcr.io/enoch-robinson/llmio:latest`。参见[分支、同步与发布流程](docs/fork-maintenance.md)。
+本 Fork 从 `origin/main` 创建工作分支，通过 PR 合入集成与发布主线 `main`。`master` 只镜像上游。定制镜像：`ghcr.io/enoch-robinson/llmio:latest`。参见[分支、同步与发布流程](docs/fork-maintenance.md)。
 
 LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (openclaw / claude code / codex / gemini cli / cherry studio / open webui ) 提供统一的 REST API、权重调度、可观测性与现代化管理界面，帮助你在一个服务中整合 OpenAI、Anthropic、Gemini 等不同模型能力。
 
