@@ -2,7 +2,7 @@
 
 English | [中文](README_cn.md)
 
-This fork develops on `main`. `master` mirrors upstream. Use `ghcr.io/enoch-robinson/llmio:latest` for the customized build. See [branch and release procedures](docs/fork-maintenance.md) (Chinese).
+Develop on short-lived branches from `origin/main` and open PRs against this fork's `main` for integration and release. `master` only mirrors upstream. Use `ghcr.io/enoch-robinson/llmio:latest` for the customized build. See [branch and release procedures](docs/fork-maintenance.md) (Chinese).
 
 LLMIO is a Go-based LLM load‑balancing gateway that provides a unified REST API, weighted scheduling, observability, and a modern admin UI for LLM clients (openclaw / claude code / codex / gemini cli / cherry studio / open webui). It helps you integrate OpenAI, Anthropic, Gemini, and other model capabilities in a single service.
 
