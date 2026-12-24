@@ -166,8 +166,8 @@ func TestNon200ErrorBodyCappedAtLimit(t *testing.T) {
 
 	setupErrorBodyDB(t, upstream.URL, "")
 	w := doChatRequest(t)
-	if w.Code < 500 {
-		t.Fatalf("非 200 应使请求失败（5xx），实得 %d", w.Code)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("应保留限流状态，实得 %d", w.Code)
 	}
 
 	waitFor(t, "error 日志落库", func() bool {

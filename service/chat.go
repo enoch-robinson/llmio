@@ -226,6 +226,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 重试耗尽时跟着收尾错误一起透给客户端——没有它，客户端只看得到一句
 	// 无从下手的 "All retry failed"，真实原因要进库翻 chat_logs.error 才有。
 	lastErr := error(nil)
+	// 最后一轮失败的分类信息：上游状态码与安全的 Retry-After，用于在重试耗尽
+	// 或候选池为空时构造有意义的 *RelayError。
+	var lastFailure relayFailure
+	lastSubscription := false
 
 	// fail 在重试循环外声明一次（闭包逐轮重建是无谓的分配）。当轮的 log 以值
 	// 传入：失败记录要按"这一家"快照——下一轮开头 bridgeNotes 会被清空，
@@ -258,8 +262,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 重试预算：TimeOut<=0 视为不限时。time.NewTimer(0) 会立即到点，整条请求
 	// 1ms 内就以 "retry time out" 失败——那不是"不限时"的意思。
 	var timerC <-chan time.Time
+	var retryDeadline time.Time
 	if providersWithMeta.TimeOut > 0 {
-		timer := time.NewTimer(time.Second * time.Duration(providersWithMeta.TimeOut))
+		retryDeadline = time.Now().Add(responseHeaderTimeout)
+		timer := time.NewTimer(time.Until(retryDeadline))
 		defer timer.Stop()
 		timerC = timer.C
 	}
@@ -270,7 +276,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 裸的 ctx.Err() 只有一句 "context canceled"，打上阶段再往上抛。
 			return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
 		case <-timerC:
-			return nil, nil, 0, nil, errors.New("retry time out")
+			return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !lastSubscription)
 		default:
 			// 熔断器在 Pop 时才剔除已熔断的节点，取完再判断主池是否耗尽。
 			// 跳过节点不消耗派发次数。仅降权的 429 仍留在主池。
@@ -287,7 +293,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
 					slog.Error("save failed log error", "error", lerr)
 				}
-				return nil, nil, 0, nil, errors.New(msg)
+				return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, lastErr != nil, plan == nil && !lastSubscription)
 			}
 
 			modelWithProvider, ok := providersWithMeta.ModelWithProviderMap[id]
@@ -313,6 +319,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
 			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
 			subscription := provider.Type == consts.StyleChatGPT
+			lastSubscription = subscription
+			lastFailure = relayFailure{}
 			var client *http.Client
 			var subscriptionStart time.Time
 			if subscription {
@@ -487,9 +495,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				case <-ctx.Done():
 					return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
 				case <-timerC:
-					return nil, nil, 0, nil, errors.New("retry time out")
+					return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
 				default:
 				}
+				lastFailure = relayFailure{}
 
 				// 每次都重建请求：删参改的是 rawBody，BuildReq 必须带着新字节重打
 				if plan != nil {
@@ -536,8 +545,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						return nil, nil, 0, nil, privacy.Unavailable
 					}
 				}
-				res, cancelAttempt, err = doWithHeaderTimeout(ctx, client, req, responseHeaderTimeout)
+				headerTimeout := responseHeaderTimeout
+				if !retryDeadline.IsZero() {
+					remaining := time.Until(retryDeadline)
+					if remaining <= 0 {
+						return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
+					}
+					if headerTimeout <= 0 || remaining < headerTimeout {
+						headerTimeout = remaining
+					}
+				}
+				res, cancelAttempt, err = doWithHeaderTimeout(ctx, client, req, headerTimeout)
 				if err != nil {
+					lastFailure = relayFailure{timedOut: isTimeoutFailure(err)}
 					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
 					// 请求 ctx 上的上游调用会被一并取消。打上阶段与归因后再落库，
 					// 否则日志里只剩下六个字母，看不出是客户端跑了还是上游没连上。
@@ -573,18 +593,22 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					}
 					res.Body = body
 				}
-				if res.StatusCode == http.StatusOK {
+				if relaySuccessStatus(res.StatusCode, plan != nil, subscription, translator != nil) {
 					break
 				}
 
+				lastFailure = relayFailure{status: res.StatusCode, retryAfter: res.Header.Get("Retry-After")}
 				// 错误体只进日志与自愈判定，闸在 1MB 防病态上游打爆内存与日志
-				byteBody, rerr := io.ReadAll(io.LimitReader(res.Body, errorBodyLimit))
+				byteBody, rerr := readErrorBody(res.Body, cancelAttempt, retryDeadline)
 				res.Body.Close()
 				// 非 200 的每一次尝试到此终结——自愈重发或换下一家都会新开 attempt,
 				// 释放本次按请求包装的 context
 				cancelAttempt(nil)
 				if rerr != nil && plan == nil {
 					slog.Error("read body error", "error", rerr)
+				}
+				if errors.Is(rerr, errResponseBodyTimeout) {
+					lastFailure.timedOut = true
 				}
 				if style == consts.StyleOpenAIDecisions && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
 					err := &DecisionInputError{Status: res.StatusCode, Body: byteBody}
@@ -669,7 +693,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 							continue
 						}
 						// 已采样字节在前、其余无损续上；Close 透传给原 body
-						res.Body = sampler
+						res.Body = readCloser{
+							Reader: io.MultiReader(bytes.NewReader(head), sampler),
+							Closer: sampler,
+						}
 					} else {
 						// 非流式：响应体本来就要整包读，只采样前 64KB——错误样本总在响应开头
 						head, rerr := io.ReadAll(io.LimitReader(res.Body, errorMatcherSampleLimit))
@@ -738,7 +765,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		}
 	}
 
-	return nil, nil, 0, nil, fmt.Errorf("All retry failed, trace ID: %s%s", traceID, lastErrorSuffix(lastErr)+backupHint())
+	msg := fmt.Sprintf("All retry failed, trace ID: %s%s", traceID, lastErrorSuffix(lastErr)+backupHint())
+	return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, lastErr != nil, plan == nil && !lastSubscription)
 }
 
 // lastErrorSuffix 把最后一次失败的原因拼进收尾错误。截断 500 字符，与

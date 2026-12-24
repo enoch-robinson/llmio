@@ -55,6 +55,31 @@ type streamChunk struct {
 func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool) error {
 	return forwardChunks(w, body, log, stream, flush, nil)
 }
+
+// SSE 事件以空行结束。Read 可能切在行中、两行之间，甚至 CRLF 中间。
+// 只跟踪行状态，不缓存事件；末尾悬着 CR 时等下个字节再决定。
+type sseBoundary struct {
+	inLine, afterCR, inEvent bool
+}
+
+func (s *sseBoundary) observe(b []byte) {
+	for _, ch := range b {
+		if s.afterCR {
+			s.afterCR = false
+			if ch == '\n' {
+				continue
+			}
+		}
+		if ch == '\r' || ch == '\n' {
+			s.inEvent = s.inLine
+			s.inLine = false
+			s.afterCR = ch == '\r'
+		} else {
+			s.inLine = true
+		}
+	}
+}
+
 func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool, restore *privacy.Stream) error {
 	ch := make(chan streamChunk, pumpBuffer)
 	done := make(chan struct{})
@@ -63,6 +88,7 @@ func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, s
 
 	var idle *time.Timer
 	var idleC <-chan time.Time
+	var boundary sseBoundary
 	if stream {
 		idle = time.NewTimer(streamHeartbeatIdle)
 		defer idle.Stop()
@@ -89,6 +115,9 @@ func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, s
 						w.Flush()
 					}
 				} else {
+					if stream {
+						boundary.observe(c.buf[:c.n])
+					}
 					werr = write(c.buf[:c.n])
 				}
 				// 先客户端后日志：日志侧卡住不能挡住这一段已经发出去的字节。
@@ -112,6 +141,10 @@ func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, s
 				idle.Reset(streamHeartbeatIdle)
 			}
 		case <-idleC:
+			// 隐私恢复器按完整事件输出；直通路径必须等空行后才能注入。
+			if boundary.inLine || boundary.inEvent || boundary.afterCR {
+				continue // 下一次上游数据到达时重置计时器
+			}
 			if err := write(streamHeartbeat); err != nil {
 				return err
 			}
@@ -211,15 +244,7 @@ func GeminiGenerateContentHandler(c *gin.Context) {
 // maxChatBodyBytes 是 var 而非 const：测试会调小以覆盖超限路径。
 var maxChatBodyBytes = int64(32 << 20)
 
-// chatBodyHeadroom 是预分配时额外多留的容量。
-//
-// 它服务两件事：
-//  1. 给 service.BeforerOpenAI 在流式请求末尾注入 stream_options：有几十字节
-//     余量时可以在原缓冲区里直接插入，省掉一次整包（最多 32 MB）的重新分配与拷贝。
-//  2. 1024 也大于 bytes.Buffer.ReadFrom 的 512 字节预读步长：这样即使最后一次
-//     网络 Read 恰好在剩余不足 512 字节时返回，也不会先扩到 2 倍容量再发现 EOF。
-//
-// 代价是每个请求多占 1 KiB 容量（不是长度），可以忽略。
+// 给 bytes.Buffer.ReadFrom 留出预读容量，避免探测 EOF 时把缓冲区扩一倍。
 const chatBodyHeadroom = 1024
 
 // readChatBody 读完整请求体，并在 Content-Length 可知时一次性按它预分配。
@@ -446,6 +471,17 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 			}
 			return
 		}
+		var relayErr *service.RelayError
+		if errors.As(err, &relayErr) {
+			if relayErr.RetryAfter != "" {
+				c.Header("Retry-After", relayErr.RetryAfter)
+			}
+			// 保留既有诊断字段，SDK 可按 HTTP 状态决定是否重试。
+			c.JSON(relayErr.Status, common.Response{
+				Code: relayErr.Status, Error: relayErr.Error(), Message: relayErr.Error(),
+			})
+			return
+		}
 		common.InternalServerError(c, err.Error())
 		return
 	}
@@ -466,6 +502,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	// 就晚一拍收到（见 service.LogPipe）。
 	logPipe := service.NewLogPipe()
 	go service.RecordLog(context.Background(), startReq, service.WithSizeHint(logPipe, res.ContentLength), postProcessor, logId, *before, authKeyIOLog, bridgeNotes)
+	c.Status(res.StatusCode)
 	writeHeader(c, before.Stream, res.Header)
 
 	// 客户端要流式、或上游本来就在流式吐：每段写出后 Flush。后者是给"客户端没要
@@ -477,6 +514,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		// 那边拿到的已是 Background ctx，补不出归因。
 		logPipe.CloseWithError(service.MarkStage(service.StageResponseStream, c.Request.Context(), err))
 		slog.Error("io copy", "err:", err)
+		abortRelay(c)
 		return
 	}
 	logPipe.CloseWithError(nil)
@@ -489,7 +527,24 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	}
 }
 
+// 已提交响应后由 net/http 中断传输。策略撤销也会取消请求上下文，
+// 不能凭 ctx.Err() 判断客户端已断开。
+func abortRelay(c *gin.Context) {
+	if c.Request.Context().Value(http.ServerContextKey) != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
 func writeHeader(c *gin.Context, stream bool, header http.Header) {
+	// 逐跳头只适用于上游连接，不应复制到下游。
+	for _, connection := range header.Values("Connection") {
+		for name := range strings.SplitSeq(connection, ",") {
+			header.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		header.Del(name)
+	}
 	for k, values := range header {
 		for _, value := range values {
 			c.Writer.Header().Add(k, value)
@@ -497,11 +552,11 @@ func writeHeader(c *gin.Context, stream bool, header http.Header) {
 	}
 
 	if stream {
+		c.Writer.Header().Del("Content-Length") // 心跳可能改变实际传输长度
 		c.Header("Content-Type", "text/event-stream")
 		if header.Get("Cache-Control") != "no-store" {
 			c.Header("Cache-Control", "no-cache")
 		}
-		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
 	}
 	c.Writer.Flush()
