@@ -94,6 +94,9 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 |------|------|--------|------|
 | `TOKEN` | 管理令牌。留空会关闭管理和推理鉴权 | 无 | 公网访问必填 |
 | `LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE` | 先将客户端迁移至独立 AuthKey，再设为 `false` 禁止管理令牌推理（同值 AuthKey 也会拒绝） | `true` | 显式空值或非法值按 `false` 处理 |
+| `LLMIO_TRUSTED_PROXIES` | 可信反代 IP 或 CIDR，逗号分隔；直连可设 `none` | `127.0.0.1/32,::1/128` | 非法列表或全地址网段回退到回环地址 |
+| `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | 每个客户端在滑动窗口内允许的管理鉴权失败次数 | `10` | `0` 关闭，最大 `1000` |
+| `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | 管理鉴权失败统计窗口 | `1m` | `1s` 到 `24h` |
 | `LLMIO_PRIVACY_KEY_FILE` | 策略加密密钥文件 | 数据库旁的 `.privacy.key` | 32 字节二进制密钥，建议分卷保管 |
 | `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用（NER 已停用） | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |
@@ -107,6 +110,12 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 | `LLMIO_QUOTA_ALLOW_WRITE` | 配额的写操作是否可用 | 允许写入 | 仅当取值恰为 `false`（区分大小写）时进入只读模式：`/api/quota` 下的写端点一律返回 403；试跑不改变任何状态，不受影响 |
 
 > 关于压缩与回收的完整说明、控制台入口与管理接口，见[数据库压缩与空间回收](#数据库压缩与空间回收)。
+
+### 管理鉴权与反向代理
+
+管理接口优先读取 `X-LLMIO-Admin-Token: <TOKEN>`，仅当该头不存在时接受旧的 `Authorization: Bearer <TOKEN>`。专用头为空、重复或错误时不会回退。反代应保留该头、`If-Match` 和响应的 `Retry-After`，不要记录凭据。`/api/v1/models` 和 `/api/v1/model/*` 是推理发现接口，不接受管理专用头。
+
+仅信任直接受控的反代，确保入口覆盖外部传入的 `X-Forwarded-For` 与 `X-Real-IP`。容器反代不在回环地址时，需配置实际代理地址，否则客户端会共用限流额度。管理接口按 IPv4 地址或 IPv6 `/64` 在单进程内计数；非空凭据验证失败达到上限后，后续携带凭据的请求返回 `429`，请按 `Retry-After` 秒数等待。配置变更后重启生效。
 
 ## 隐私保护
 

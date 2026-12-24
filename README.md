@@ -109,6 +109,9 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 |---|---|---|---|
 | `TOKEN` | Admin token. Empty disables management and inference authentication | None | Required for public access |
 | `LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE` | Migrate clients to separate AuthKeys before setting `false` to block inference with the admin token, even as an identical AuthKey | `true` | Empty or invalid values mean `false` |
+| `LLMIO_TRUSTED_PROXIES` | Comma-separated trusted proxy IPs or CIDRs; use `none` for direct connections | `127.0.0.1/32,::1/128` | Invalid lists or all-address ranges fall back to loopback |
+| `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | Failed admin attempts per client in the sliding window | `10` | `0` disables, maximum `1000` |
+| `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | Failed admin authentication window | `1m` | `1s` to `24h` |
 | `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
 | `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker only (NER disabled) | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
@@ -124,6 +127,12 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 | `LLMIO_QUOTA_ALLOW_WRITE` | Whether quota write endpoints are enabled | Writes allowed | Only the exact value `false` (case-sensitive) switches to read-only mode, where every write endpoint under `/api/quota` returns 403; test runs change no state and are unaffected |
 
 > For the full description, console entry point and admin endpoints, see [Database Compression & Space Reclamation](#database-compression--space-reclamation).
+
+### Management authentication and proxies
+
+Management endpoints accept `X-LLMIO-Admin-Token: <TOKEN>` and fall back to `Authorization: Bearer <TOKEN>` only if the dedicated header is absent. Empty, repeated or incorrect dedicated headers fail. Forward the dedicated header, `If-Match` and the `Retry-After` response without logging credentials. `/api/v1/models` and `/api/v1/model/*` use inference credentials instead.
+
+Trust only controlled proxies and overwrite inbound `X-Forwarded-For` and `X-Real-IP` at the edge. Configure non-loopback proxy addresses (including container proxies) to avoid a shared limit. Failed nonempty credentials count per process and IPv4 address or IPv6 `/64`. Once the limit is reached, subsequent credentialed management requests receive `429`; wait `Retry-After` seconds. Restart after configuration changes.
 
 ## Gateway privacy
 

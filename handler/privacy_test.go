@@ -498,6 +498,41 @@ func TestPrivacyTrafficBudget(t *testing.T) {
 	}
 }
 
+func TestCountTokensCredentialBoundary(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "provider-key" || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("X-Goog-Api-Key") != "" || r.Header.Get(middleware.AdminTokenHeader) != "" {
+			t.Error("count request crossed the provider credential boundary")
+		}
+		io.WriteString(w, `{"input_tokens":12}`)
+	}))
+	defer up.Close()
+	cfg := setupPrivacy(t, up.URL)
+	if err := models.DB.Create(&models.Config{Key: models.KeyAnthropicCountTokens, Value: `{"base_url":"` + up.URL + `","api_key":"provider-key"}`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	InvalidateCountTokensConfig()
+	for _, protected := range []bool{false, true} {
+		if protected {
+			publish(t, cfg)
+		}
+		w := gatewayRequest(func(c *gin.Context) {
+			h := c.Request.Header
+			h.Set("Authorization", "Bearer client")
+			h.Set("X-Api-Key", "client")
+			h.Set("X-Goog-Api-Key", "client")
+			h.Set(middleware.AdminTokenHeader, "console")
+			CountTokens(c)
+			if h.Get("X-Api-Key") != "client" || h.Get(middleware.AdminTokenHeader) != "console" {
+				t.Error("incoming headers modified")
+			}
+		}, sampleChat)
+		if w.Code != 200 || gjson.Get(w.Body.String(), "input_tokens").Int() != 12 {
+			t.Fatalf("protected=%v: invalid count response (HTTP %d)", protected, w.Code)
+		}
+	}
+}
+
 func TestPrivacyCountEndpointRevokedDuringRead(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

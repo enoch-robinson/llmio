@@ -120,6 +120,11 @@ func chatGPTAdmin(token string) bool {
 func newRouter(token string) *gin.Engine {
 	router := gin.New()
 	router.Use(middleware.AccessLog())
+	proxies := middleware.LoadTrustedProxies()
+	if err := router.SetTrustedProxies(proxies); err != nil {
+		panic("cannot configure trusted proxies")
+	}
+	router.Use(middleware.MergeClientIPHeaders())
 	// gzip压缩
 	router.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{"/openai", "/anthropic", "/gemini", "/v1"})))
 	// 跨域
@@ -186,7 +191,13 @@ func newRouter(token string) *gin.Engine {
 		v1.POST("/messages/count_tokens", authAnthropic, handler.CountTokens)
 	}
 
-	api := router.Group("/api", middleware.Auth(token))
+	limits := middleware.LoadAuthRateLimitConfig()
+	if token == "" {
+		limits.Limit = 0
+	}
+	slog.Info("admin authentication policy", "limit", limits.Limit, "window", limits.Window,
+		"trusted_proxies", middleware.FormatTrustedProxies(proxies))
+	api := router.Group("/api", middleware.AdminAuthRateLimit(limits.Limit, limits.Window), middleware.Auth(token))
 	handler.RegisterChatGPT(router, api, chatGPTAdmin(token))
 	handler.RegisterPrivacy(api, token != "")
 	{
