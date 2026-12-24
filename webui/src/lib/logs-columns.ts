@@ -66,12 +66,12 @@ export function cacheRate(log: ChatLog): number | null {
 export const LOG_COLUMNS: readonly LogColumn[] = [
   { id: "select", labelKey: "", always: true, headClass: "w-10" },
   { id: "id", labelKey: "table.id", always: true, headClass: "sticky left-0 z-20 w-20", cellClass: "reading sticky left-0 z-10 bg-background text-xs text-muted-foreground", value: (l) => String(l.ID) },
-  { id: "time", labelKey: "table.time", defaultVisible: true, cellClass: "reading whitespace-nowrap text-xs text-muted-foreground", value: (l) => formatFull(new Date(l.CreatedAt).getTime()) },
-  { id: "request_name", labelKey: "table.request_name", defaultVisible: true, cellClass: "max-w-[160px] truncate font-medium", value: (l) => l.Name },
+  { id: "time", labelKey: "table.time", defaultVisible: true, headClass: "w-48", cellClass: "reading text-xs text-muted-foreground", value: (l) => formatFull(new Date(l.CreatedAt).getTime()) },
+  { id: "request_name", labelKey: "table.request_name", defaultVisible: true, headClass: "w-40", cellClass: "max-w-[160px] truncate font-medium", value: (l) => l.Name },
   { id: "project", labelKey: "table.project", defaultVisible: true, cellClass: "max-w-[120px] truncate text-xs", value: (l) => l.key_name || "-" },
   { id: "status", labelKey: "table.status", defaultVisible: true, kind: "status" },
   { id: "tokens", labelKey: "table.tokens", defaultVisible: true, cellClass: "reading", value: (l) => formatNumber(l.total_tokens) },
-  { id: "cache", labelKey: "table.cache", defaultVisible: true, cellClass: "reading text-xs", kind: "cache" },
+  { id: "cache", labelKey: "table.cache", defaultVisible: true, headClass: "w-36", cellClass: "reading whitespace-normal [overflow-wrap:anywhere] text-xs", kind: "cache" },
   { id: "size", labelKey: "table.size", defaultVisible: true, cellClass: "reading text-xs text-muted-foreground", value: (l) => (l.Size ? formatBytes(l.Size) : "-") },
   { id: "duration", labelKey: "table.duration", defaultVisible: true, cellClass: "reading text-xs", value: (l) => formatDurationNs(l.ChunkTime + l.FirstChunkTime + l.ProxyTime) },
   { id: "model", labelKey: "table.model", defaultVisible: true, cellClass: "max-w-[140px] truncate text-xs", value: (l) => l.ProviderModel },
@@ -80,7 +80,7 @@ export const LOG_COLUMNS: readonly LogColumn[] = [
   // 主/备用关联：主关联在本请求内全部失败出局后才由备用接管（见 service/chat.go 的分池逻辑）。
   // 默认隐藏：绝大多数请求都是主关联，开着的列只在排查降级时有意义。
   { id: "role", labelKey: "table.role", kind: "role", cellClass: "text-xs" },
-  { id: "actions", labelKey: "table.actions", always: true, headClass: "w-24" },
+  { id: "actions", labelKey: "table.actions", always: true, headClass: "w-36" },
   // ── 候选列（已入库、默认隐藏）──
   { id: "trace_id", labelKey: "table.trace_id", cellClass: "max-w-[120px] truncate font-mono text-xs", value: (l) => l.TraceID || "-" },
   { id: "session_id", labelKey: "table.session_id", cellClass: "max-w-[120px] truncate font-mono text-xs", value: (l) => l.SessionID || "-" },

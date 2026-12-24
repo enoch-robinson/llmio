@@ -254,6 +254,10 @@ describe("日志页 · 加载", () => {
     renderPage()
 
     expect(screen.getByRole("status")).toHaveTextContent("加载日志数据")
+    expect(screen.getByRole("table")).toHaveClass("table-fixed")
+    const paging = screen.getByRole("button", { name: "下一页" }).closest(".flex-col")
+    expect(paging).toHaveClass("sm:items-end")
+    expect(paging?.firstElementChild).toHaveClass("min-h-5")
     expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()
   })
 })

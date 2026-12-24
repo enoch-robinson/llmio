@@ -599,6 +599,8 @@ describe("额度页 · 停用的数据源", () => {
     render(<QuotaPage />)
 
     expect(await screen.findByText("备用的超算")).toBeInTheDocument()
+    const content = screen.getByText("备用的超算").closest(".overflow-y-auto")
+    expect(content).toContainElement(screen.getByText(/LLMIO_QUOTA_ALLOW_WRITE=false/))
     expect(screen.queryByRole("button", { name: "启用" })).not.toBeInTheDocument()
   })
 })

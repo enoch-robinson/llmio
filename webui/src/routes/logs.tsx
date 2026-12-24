@@ -648,11 +648,11 @@ export default function LogsPage() {
 
       <div className="inset-surface min-h-0 flex-1 rounded-md border border-border bg-background">
         <PageContent className="h-full overflow-auto">
-          <Table className="min-w-[1400px]">
+          <Table className="table-fixed">
             <TableHeader className="sticky top-0 z-10 bg-muted">
               <TableRow className="hover:bg-muted">
                 {cols.map((col) => (
-                  <TableHead key={col.id} className={cn(col.headClass)}>
+                  <TableHead key={col.id} className={cn("w-28 whitespace-normal [overflow-wrap:anywhere]", col.headClass)}>
                     {col.id === "select" ? (
                       <Checkbox
                         checked={partiallySelected ? "indeterminate" : selectedOnPage > 0}
@@ -737,7 +737,7 @@ export default function LogsPage() {
                       return (
                         <TableCell
                           key={col.id}
-                          className={cn(col.cellClass, wrapsLong && "whitespace-normal break-all")}
+                          className={cn("whitespace-normal [overflow-wrap:anywhere]", col.cellClass, wrapsLong && "whitespace-normal break-all")}
                           title={titleAttr}
                         >
                           {value}
@@ -782,8 +782,8 @@ export default function LogsPage() {
         </PageContent>
       </div>
 
-      <div className="flex flex-shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
-        <div className="flex flex-wrap gap-x-3 text-sm text-muted-foreground">
+      <div className="flex shrink-0 flex-col gap-3 border-t border-border pt-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="flex min-h-5 min-w-0 flex-wrap items-center gap-x-3 text-sm text-muted-foreground sm:min-h-(--control-sm)">
           {isCurrentPage && (
             <>
               <span>{pages > 0 ? t("history_pages", { total, page, pages }) : t("history_empty")}</span>
@@ -795,7 +795,7 @@ export default function LogsPage() {
             </>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
           <Select value={String(pageSize)} onValueChange={(v) => patchParams({ pageSize: Number(v), page: 1 })}>
             <SelectTrigger size="sm" className="w-24 text-xs" aria-label={t("common:pagination.per_page")}>
               <SelectValue />

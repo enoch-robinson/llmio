@@ -427,79 +427,80 @@ export default function QuotaPage() {
         </DropdownMenu>
       </PageHeader>
 
-      {/* ---- 只读提示 ---- */}
-      {cfg && !cfg.writeEnabled && (
-        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" />
-          <span className="min-w-0 [overflow-wrap:anywhere]">{t("readonly_notice")}</span>
-        </div>
-      )}
+      {/* 提示和摘要与卡片一起滚动，数据返回时不改变滚动区域的位置。 */}
+      <PageContent className="space-y-(--space-related)">
+        {/* ---- 只读提示 ---- */}
+        {cfg && !cfg.writeEnabled && (
+          <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" />
+            <span className="min-w-0 [overflow-wrap:anywhere]">{t("readonly_notice")}</span>
+          </div>
+        )}
 
-      {/* ---- 摘要条 ---- */}
-      {!loading && sources.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          {summary.worst ? (
-            <>
-              <span className="text-muted-foreground">{t("summary.worst")}</span>
-              <span className="flex items-center gap-1.5 font-medium">
-                {/* 状态用卡片那枚"字形 + 文字"的徽标，而不是只换颜色的小圆点：
-                    红绿对立对色盲用户不可用，圆点也不带任何可读的文字 */}
-                <QuotaStatusBadge status={summary.worst.it.status} compact />
-                {summary.worst.source.name} · {summary.worst.it.label}
-                {summary.worst.it.percent !== null && (
-                  <span className="reading">
-                    {Math.round(summary.worst.it.percent * 10) / 10}%
-                  </span>
-                )}
+        {/* ---- 摘要条 ---- */}
+        {!loading && sources.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            {summary.worst ? (
+              <>
+                <span className="text-muted-foreground">{t("summary.worst")}</span>
+                <span className="flex items-center gap-1.5 font-medium">
+                  {/* 状态用卡片那枚"字形 + 文字"的徽标，而不是只换颜色的小圆点：
+                      红绿对立对色盲用户不可用，圆点也不带任何可读的文字 */}
+                  <QuotaStatusBadge status={summary.worst.it.status} compact />
+                  {summary.worst.source.name} · {summary.worst.it.label}
+                  {summary.worst.it.percent !== null && (
+                    <span className="reading">
+                      {Math.round(summary.worst.it.percent * 10) / 10}%
+                    </span>
+                  )}
+                </span>
+              </>
+            ) : (
+              <span className="text-muted-foreground">
+                {sources.some((s) => s.ok) ? t("summary.no_items") : t("summary.all_ok")}
               </span>
-            </>
-          ) : (
+            )}
             <span className="text-muted-foreground">
-              {sources.some((s) => s.ok) ? t("summary.no_items") : t("summary.all_ok")}
+              · {t("summary.items", { count: summary.items, defaultValue: "{{count}} items" })}
             </span>
-          )}
-          <span className="text-muted-foreground">
-            · {t("summary.items", { count: summary.items, defaultValue: "{{count}} items" })}
-          </span>
-          <span className="text-muted-foreground">
-            ·{" "}
-            {t("summary.sources_ok", {
-              ok: summary.okCount,
-              total: summary.total,
-              defaultValue: "{{ok}}/{{total}} ok",
-            })}
-          </span>
-          {summary.failCount > 0 && (
-            <span className="rounded-sm bg-status-critical/10 px-1.5 py-0.5 text-xs text-status-critical-ink">
-              {t("summary.fails", { count: summary.failCount, defaultValue: "{{count}} failing" })}
-            </span>
-          )}
-          {disabledCount > 0 && (
             <span className="text-muted-foreground">
               ·{" "}
-              {t("summary.disabled", {
-                count: disabledCount,
-                defaultValue: "{{count}} disabled",
+              {t("summary.sources_ok", {
+                ok: summary.okCount,
+                total: summary.total,
+                defaultValue: "{{ok}}/{{total}} ok",
               })}
             </span>
-          )}
-          {updatedAt > 0 && (
-            <span className="text-xs text-muted-foreground">
-              · {t("summary.gen_time", { time: clock(updatedAt), defaultValue: "{{time}}" })}
-            </span>
-          )}
-        </div>
-      )}
+            {summary.failCount > 0 && (
+              <span className="rounded-sm bg-status-critical/10 px-1.5 py-0.5 text-xs text-status-critical-ink">
+                {t("summary.fails", { count: summary.failCount, defaultValue: "{{count}} failing" })}
+              </span>
+            )}
+            {disabledCount > 0 && (
+              <span className="text-muted-foreground">
+                ·{" "}
+                {t("summary.disabled", {
+                  count: disabledCount,
+                  defaultValue: "{{count}} disabled",
+                })}
+              </span>
+            )}
+            {updatedAt > 0 && (
+              <span className="text-xs text-muted-foreground">
+                · {t("summary.gen_time", { time: clock(updatedAt), defaultValue: "{{time}}" })}
+              </span>
+            )}
+          </div>
+        )}
 
-      {/* 一个启用的源都没有时，摘要条整条不出现（0/0 个数据源正常没有意义）。
-          但"没有可比数字"不等于"什么都没发生"：这页上有停用源，就得说出来，
-          否则用户看到的是一片空，而空态又只在真的一个源都没配时才该出现。 */}
-      {!loading && !loadError && sources.length === 0 && disabledCount > 0 && (
-        <p className="text-sm text-muted-foreground">{t("all_disabled")}</p>
-      )}
+        {/* 一个启用的源都没有时，摘要条整条不出现（0/0 个数据源正常没有意义）。
+            但"没有可比数字"不等于"什么都没发生"：这页上有停用源，就得说出来，
+            否则用户看到的是一片空，而空态又只在真的一个源都没配时才该出现。 */}
+        {!loading && !loadError && sources.length === 0 && disabledCount > 0 && (
+          <p className="text-sm text-muted-foreground">{t("all_disabled")}</p>
+        )}
 
-      {/* ---- 内容 ---- */}
-      <PageContent>
+        {/* ---- 内容 ---- */}
         {loading ? (
           /* 骨架对读屏等于空白：不声明 role="status"，"正在读取余量"与
              "还没有配置数据源"在无障碍树上就是同一件事 */
