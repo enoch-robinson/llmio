@@ -50,6 +50,11 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	local := os.Getenv("LLMIO_TEST_CHATGPT_CHILD") == "local"
 	setupModelDB(t, "https://example.invalid", 30, 1, "personal")
+	// 转发日志由 RecordLog 后台协程入队；先等它们落库出清，再让 setupModelDB
+	// 的清理负责排空剩余队列、换库、关连接并删除临时目录。
+	t.Cleanup(func() {
+		waitFor(t, "gateway async logs", func() bool { return len(service.RunningLogs()) == 0 })
+	})
 	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatal(err)
 	}

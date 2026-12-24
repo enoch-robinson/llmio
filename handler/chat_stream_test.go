@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -509,8 +511,90 @@ func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model str
 	prev := models.DB
 	models.DB = db
 	service.InvalidateModelRouteCache()
-	t.Cleanup(service.InvalidateModelRouteCache)
-	t.Cleanup(func() { models.DB = prev })
+	// 先排空异步日志写入器再关连接，最后才轮到 t.TempDir 删除目录。
+	t.Cleanup(func() {
+		models.DB = prev
+		flushAsyncLogs(t)
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		service.InvalidateModelRouteCache()
+	})
+}
+
+func TestSetupModelDBCleanupDrainsAsyncLogs(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	written := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWriter := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseWriter)
+	var safety *time.Timer
+	t.Cleanup(func() {
+		if safety != nil {
+			safety.Stop()
+		}
+	})
+
+	var sqlDB *sql.DB
+	if !t.Run("child", func(t *testing.T) {
+		setupModelDB(t, "https://example.invalid", 30, 1, "cleanup")
+		db := models.DB
+		var err error
+		sqlDB, err = db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var enterOnce, writeOnce sync.Once
+		if err := db.Callback().Create().Before("gorm:create").Register("test:block-chat-log", func(tx *gorm.DB) {
+			if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "ChatLog" {
+				return
+			}
+			enterOnce.Do(func() { close(entered) })
+			<-release
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Callback().Create().After("gorm:create").Register("test:observe-chat-log", func(tx *gorm.DB) {
+			if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "ChatLog" || tx.Error != nil {
+				return
+			}
+			writeOnce.Do(func() { close(written) })
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Safety net so a failure before the normal release cannot leave the
+		// writer blocked past flushAsyncLogs' timeout.
+		safety = time.AfterFunc(2*time.Second, releaseWriter)
+
+		id, err := service.BeginLog(models.ChatLog{Name: "cleanup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.RecordLog(context.Background(), time.Now(), io.NopCloser(strings.NewReader("")),
+			func(context.Context, io.Reader, bool, time.Time, bool) (*models.ChatLog, *models.OutputUnion, error) {
+				return &models.ChatLog{Status: consts.StatusSuccess}, nil, nil
+			}, id, service.Before{}, false, nil)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			releaseWriter()
+			t.Fatal("async log writer did not start")
+		}
+		// Keep the writer pending while cleanup begins; setupModelDB's cleanup
+		// must flush it before closing the connection and removing TempDir.
+		time.AfterFunc(100*time.Millisecond, releaseWriter)
+	}) {
+		return
+	}
+	if err := sqlDB.Ping(); err == nil {
+		t.Fatal("cleanup left database connection open")
+	}
+	select {
+	case <-written:
+	default:
+		t.Fatal("async log write did not complete successfully before database close")
+	}
 }
 
 // 历史行里的 TimeOut=0 视为不限时：time.NewTimer(0) 会立即到点，旧实现 1ms 内 500。
