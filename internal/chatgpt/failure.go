@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/atopos31/llmio/internal/planbridge"
 )
 
 var (
@@ -20,14 +22,14 @@ var (
 type responseOptions struct {
 	includeUsage bool
 	onIncomplete func(string)
-	onUsage      func(input, output, total, cached int64)
+	onUsage      func(planbridge.AggregateUsage)
 	onFailure    func(error)
 }
 
 type responseOptionsKey struct{}
 
 // WithResponseOptions carries the original client's preferences across request conversion.
-func WithResponseOptions(ctx context.Context, includeUsage bool, onIncomplete func(string), onUsage func(input, output, total, cached int64), onFailure func(error)) context.Context {
+func WithResponseOptions(ctx context.Context, includeUsage bool, onIncomplete func(string), onUsage func(planbridge.AggregateUsage), onFailure func(error)) context.Context {
 	return context.WithValue(ctx, responseOptionsKey{}, responseOptions{includeUsage, onIncomplete, onUsage, onFailure})
 }
 

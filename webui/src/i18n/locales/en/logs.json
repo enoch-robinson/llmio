@@ -63,6 +63,7 @@
     "actions": "Actions",
     "cache": "Cache",
     "cache_value": "{{percent}}% ({{tokens}})",
+    "cache_unreported": "Not reported",
     "detail": "View details",
     "view_io": "View request content",
     "io_unavailable": "No body recorded (requires success and IO logging enabled)",

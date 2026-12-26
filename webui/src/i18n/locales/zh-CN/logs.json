@@ -63,6 +63,7 @@
     "actions": "操作",
     "cache": "缓存",
     "cache_value": "{{percent}}%（{{tokens}}）",
+    "cache_unreported": "未上报",
     "detail": "查看详情",
     "view_io": "查看请求内容",
     "io_unavailable": "该请求未记录内容（需成功且开启 IO 记录）",

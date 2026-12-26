@@ -14,6 +14,34 @@ import (
 	"testing"
 )
 
+func TestCacheBreakpointRecheckScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, blocks   string
+		want, wantChat error
+	}{
+		{"plain text", `{"type":"input_text","text":"{\"data\":\"hello\"}"}`, nil, nil},
+		{"marked text", `{"type":"input_text","text":"{\"data\":\"hello\"}","prompt_cache_breakpoint":{"mode":"explicit"}}`, nil, Opaque},
+		{"mixed", `{"type":"input_text","text":"a"},{"type":"input_text","text":"b"},"{\"file_id\":\"fixture\"}"`, Opaque, Opaque},
+		{"mixed with breakpoint", `{"type":"input_text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"b"},"{\"file_id\":\"fixture\"}"`, Opaque, Opaque},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := engineFor(t, policy()).Match(1, "m")
+			raw := []byte(`{"input":[{"type":"function_call_output","output":[` + tc.blocks + `]}]}`)
+			got, err := p.Recheck(t.Context(), raw, "", 1, "m")
+			if err != tc.want || err == nil && !bytes.Equal(got, raw) {
+				t.Fatalf("recheck: %v, want %v", err, tc.want)
+			}
+			// Only marked text-only results of the Chat conversion used to
+			// pass through the flattened JSON string checks.
+			p = engineFor(t, policy()).Match(1, "m")
+			got, err = p.RecheckConvertedChat(t.Context(), raw, "", 1, "m")
+			if err != tc.wantChat || err == nil && !bytes.Equal(got, raw) {
+				t.Fatalf("converted Chat: %v, want %v", err, tc.wantChat)
+			}
+		})
+	}
+}
+
 func TestParsedRecheckCompleteGrammar(t *testing.T) {
 	p := engineFor(t, policy()).Match(1, "m")
 	inspect(t, p, `{"password":"first-919"}`)

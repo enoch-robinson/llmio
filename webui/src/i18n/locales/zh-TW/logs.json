@@ -63,6 +63,7 @@
     "actions": "操作",
     "cache": "快取",
     "cache_value": "{{percent}}%（{{tokens}}）",
+    "cache_unreported": "未回報",
     "detail": "檢視詳情",
     "view_io": "檢視請求內容",
     "io_unavailable": "該請求未記錄內容（需成功且開啟 IO 記錄）",

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/internal/siwc"
 )
 
@@ -401,7 +402,9 @@ func TestResponseOptions(t *testing.T) {
 		var usage [4]int64
 		var failure error
 		ctx := WithResponseOptions(t.Context(), false, nil,
-			func(i, o, total, cached int64) { usage = [4]int64{i, o, total, cached} },
+			func(u planbridge.AggregateUsage) {
+				usage = [4]int64{u.InputTokens, u.OutputTokens, u.TotalTokens, u.CachedTokens}
+			},
 			func(err error) { failure = err })
 		tr, err := m.Bind(m.Status().ProviderID, 1, "visible", true, true)
 		if err != nil {

@@ -58,13 +58,13 @@ func Adapt(body io.ReadCloser, chat, stream bool) io.ReadCloser {
 
 // AdaptWithOptions reports terminal metadata synchronously while reading.
 // Chat streaming usage is metered independently of its visibility to clients.
-func AdaptWithOptions(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(input, output, total, cached int64)) io.ReadCloser {
+func AdaptWithOptions(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(AggregateUsage)) io.ReadCloser {
 	return AdaptWithTier(body, chat, stream, includeUsage, onFailure, onIncomplete, onUsage, nil)
 }
 
 // AdaptWithTier also reports a known service tier from the first validated
 // terminal event. Missing or unrecognized tiers never trigger onTier.
-func AdaptWithTier(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(input, output, total, cached int64), onTier func(string)) io.ReadCloser {
+func AdaptWithTier(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(AggregateUsage), onTier func(string)) io.ReadCloser {
 	a := newAdapter(body, chat, stream)
 	a.includeUsage = includeUsage
 	a.lp.normalize = true
@@ -100,13 +100,14 @@ func newAdapter(body io.ReadCloser, chat, stream bool) *adapter {
 	return a
 }
 
-// AggregateUsage is the token accounting preserved when a non-stream
-// aggregate fails after the upstream reported usage.
+// AggregateUsage preserves the counters observed at the subscription boundary,
+// even when the downstream client did not request a usage chunk.
 type AggregateUsage struct {
 	InputTokens     int64
 	OutputTokens    int64
 	TotalTokens     int64
 	CachedTokens    int64
+	CacheUnreported bool
 	ReasoningTokens int64
 }
 
@@ -141,8 +142,10 @@ func aggregateUsageFrom(u *responseUsage) *AggregateUsage {
 		OutputTokens: u.OutputTokens,
 		TotalTokens:  total,
 	}
-	if u.InputTokensDetails != nil {
-		out.CachedTokens = u.InputTokensDetails.CachedTokens
+	if d := u.InputTokensDetails; d != nil && d.CachedTokens != nil {
+		out.CachedTokens = *d.CachedTokens
+	} else {
+		out.CacheUnreported = true
 	}
 	if u.OutputTokensDetails != nil {
 		out.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
@@ -197,7 +200,7 @@ type adapter struct {
 	includeUsage bool
 	onFailure    func(code, param string)
 	onIncomplete func(reason string)
-	onUsage      func(input, output, total, cached int64)
+	onUsage      func(AggregateUsage)
 	onTier       func(string)
 	tier         string
 
@@ -564,13 +567,12 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	if decodeErr != nil || ev.Type != "" && ev.Type != name || rawPresent(r.Output) && !bytes.HasPrefix(r.Output, []byte("[")) {
 		a.tier = ""
 	}
-	// Meter the assembled Responses event: streaming can split usage across
-	// data lines and aggregation returns only the inner response object.
-	if !a.chat && a.onUsage != nil {
+	// Meter before downstream aggregation loses event-level fields or hides
+	// missing counters. Chat streams meter their final usage in emitUsage.
+	if (!a.chat || !a.stream) && a.onUsage != nil {
 		var u responseUsage
 		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
-			v := aggregateUsageFrom(&u)
-			a.onUsage(v.InputTokens, v.OutputTokens, v.TotalTokens, v.CachedTokens)
+			a.onUsage(*aggregateUsageFrom(&u))
 		}
 		a.onUsage = nil
 	}
@@ -1013,7 +1015,7 @@ type responseUsage struct {
 }
 
 type responseInputTokenDetails struct {
-	CachedTokens int64 `json:"cached_tokens"`
+	CachedTokens *int64 `json:"cached_tokens,omitempty"`
 }
 
 type responseOutputTokenDetails struct {
@@ -1175,8 +1177,8 @@ func convertUsage(u *responseUsage) *chatUsage {
 	if out.TotalTokens == 0 {
 		out.TotalTokens = out.PromptTokens + out.CompletionTokens
 	}
-	if u.InputTokensDetails != nil {
-		out.PromptTokensDetails = &chatPromptTokensDetails{CachedTokens: u.InputTokensDetails.CachedTokens}
+	if d := u.InputTokensDetails; d != nil && d.CachedTokens != nil {
+		out.PromptTokensDetails = &chatPromptTokensDetails{CachedTokens: *d.CachedTokens}
 	}
 	if u.OutputTokensDetails != nil {
 		out.CompletionTokensDetails = &chatCompletionTokenDetails{ReasoningTokens: u.OutputTokensDetails.ReasoningTokens}
@@ -1316,11 +1318,14 @@ func (c *chatStream) emitUsage() {
 	c.usageEmitted = true
 	u := c.usage
 	if c.a.onUsage != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
-		var cached int64
-		if u.PromptTokensDetails != nil {
-			cached = max(0, u.PromptTokensDetails.CachedTokens)
+		usage := AggregateUsage{
+			InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, TotalTokens: u.TotalTokens,
+			CacheUnreported: u.PromptTokensDetails == nil,
 		}
-		c.a.onUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, cached)
+		if u.PromptTokensDetails != nil {
+			usage.CachedTokens = max(0, u.PromptTokensDetails.CachedTokens)
+		}
+		c.a.onUsage(usage)
 	}
 	if c.a.legacy || c.a.includeUsage {
 		c.emitChunk(chatDelta{}, nil, u)

@@ -48,7 +48,7 @@
 - 账号目录只用于确认模型是否可见，不保证某项能力可用。快速创建时可勾选工具调用（默认开）、图片输入、结构化输出（默认关）。复用已有模型只创建密钥，不修改关联。已有模型请在模型管理中编辑关联；未开启相应能力时，图片或 JSON Schema 请求可能在路由阶段被拒绝。
 - 在模型的「公开元数据」中填写已确认的上下文、最大输出、推理档位及默认档位。订阅路由不再借用同名普通 API 的公共目录值；未确认的值留空。声明上限用于客户端规划，不代表请求可以指定输出硬上限。变更后让客户端重新发现模型。
 - 请求须携带完整历史。支持函数工具、拒答历史、已完成的 `web_search_call` 和回答引用；联网搜索仍取决于模型和工作区。Chat 可用 `type: "file"` 的 `file.filename` 和 `file.file_data` 提交内联文件；不代为上传或下载文件，不接受 `input_file` 的 `file_id` 或 `file_url`。实际文件类型和大小还受模型及本地隐私策略限制。
-- 采样、截断、缓存保留等无法执行的设置会被移除，日志记录固定字段名，不记录字段值。不能安全忽略的会话引用、工具预算、审核策略和不支持的托管工具会明确拒绝。Chat 流仅在 `stream_options.include_usage: true` 时发送独立的 `choices: []` 用量块；网关计量不依赖此开关。
+- 采样、截断、旧版 `prompt_cache_retention` 等无法执行的设置会被移除，日志记录固定字段名，不记录字段值。不能安全忽略的会话引用、工具预算、审核策略和不支持的托管工具会明确拒绝。Chat 流仅在 `stream_options.include_usage: true` 时发送独立的 `choices: []` 用量块；网关计量不依赖此开关。
 - HTTP 200 仅表示已开流。检查 `response.completed`、`response.failed`、`response.incomplete` 或 `error`；未确认终态的 `[DONE]` 不能证明成功。部分完成时仍返回已有输出、记录可用的用量，不自动重发；日志归入错误并单独标注 `response.incomplete`，原因仅保留 `max_output_tokens`、`content_filter` 或 `unknown`。
 
 ## 使用 Fast
@@ -75,6 +75,16 @@ Fast 调整同一模型的处理速度，不降低 `reasoning.effort`，也不�
 2. 明确的 Fast 不支持、受限、暂不可用或额度耗尽按当前授权和上游模型单独记录，不影响标准请求。Fast 临时退避后可重试；Fast 专属额度耗尽后，先在官方确认恢复，再手动验证。未确认实际 Fast 的测试不能解除耗尽暂停。运行时观测不跨重启或重新授权。普通账号级限额、鉴权和工作区限制仍按下文处理。
 3. 日志详情区分请求档位、实际档位、网关重试和上游降级。面板汇总当前授权最近 24 小时内保留的带档位日志：一次网关降级仍计为一次 Fast 请求。确认率为成功且确认使用 Fast 的请求数除以 Fast 请求数；降级次数只计明确报告标准档的 Fast 请求。Fast tokens 包含失败终态明确报告的 Fast 用量。首块时延、TPS 使用成功且实际档位已知的有效样本平均值。手动验证不计入设备日志，统计不是官方额度或费用。
 4. 管理员接口：`POST /api/chatgpt/setup` 可传同级 `fast_model`；关联写入使用 `tier_policy` 和 `fast_fallback`。`POST /api/chatgpt/fast/test` 需要 `upstream`、当前 `authorized_at` 和 `confirm:true`，返回 `fast_status`；`GET /api/chatgpt/fast/stats?authorized_at=…` 仅查询本地统计，传入的授权时间与当前账号不符时拒绝返回数据。
+
+![Fast 验证与统计（模拟数据）](chatgpt-fast.png)
+
+## 提示缓存
+
+Responses 和 Chat Completions 的订阅请求会保留 `prompt_cache_key`、`prompt_cache_options` 及输入内容块上的 `prompt_cache_breakpoint`，包括带断点的工具结果。网关不会自行添加断点或开启延长保留。若使用 `explicit` 模式，请在可复用内容块上设置断点，而不是放在 `additional_tools` 上。是否支持、是否命中和额度消耗由上游决定。参见 [OpenAI 缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching/)和[订阅预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。
+
+新订阅请求有输入用量时，日志的「未上报」表示终态没有提供 `usage.input_tokens_details.cached_tokens` 数值（日志 API 的 `prompt_tokens_details.cache_unreported` 为 `true`），`0%（0）` 表示明确报告零读取。没有输入时列表显示 `—`。旧日志不能追溯区分未上报和零命中。下图为模拟数据：
+
+![请求日志的缓存读取状态](chatgpt-cache.png)
 
 ## 查看用量
 

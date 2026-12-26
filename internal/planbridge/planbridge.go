@@ -582,7 +582,7 @@ func prepareChat(obj map[string]json.RawMessage, model string) ([]byte, error) {
 	if textRaw != nil {
 		out["text"] = textRaw
 	}
-	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "instructions", "service_tier"} {
+	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_options", "instructions", "service_tier"} {
 		if r, ok := obj[k]; ok && rawPresent(r) {
 			out[k] = r
 		}
@@ -748,9 +748,10 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 		// any new fields); reasoning is opaque to the converter.
 		return json.RawMessage(trimmed), nil
 	case "additional_tools":
-		// Newer Responses inputs can carry tool definitions in additional_tools
-		// items. Preserve the item and tool names verbatim; only reject hosted
-		// tools that the subscription endpoint does not support.
+		// Tool definitions are not message content and cannot mark a breakpoint.
+		if rawPresent(obj["prompt_cache_breakpoint"]) {
+			return nil, unsupportedField(path+".prompt_cache_breakpoint", "additional_tools does not support cache breakpoints")
+		}
 		if err := rejectUnsupportedNestedTools(obj, path, 0); err != nil {
 			return nil, err
 		}
@@ -832,7 +833,7 @@ func normalizeContentPart(raw json.RawMessage, role, path string) (any, error) {
 		if role == "assistant" && rawPresent(obj["annotations"]) {
 			part["annotations"] = obj["annotations"]
 		}
-		return part, nil
+		return withCacheBreakpoint(part, obj["prompt_cache_breakpoint"]), nil
 	case "refusal":
 		refusal := ""
 		if r, ok := obj["refusal"]; ok && rawPresent(r) {
@@ -846,13 +847,20 @@ func normalizeContentPart(raw json.RawMessage, role, path string) (any, error) {
 	case "input_image", "image_url":
 		return normalizeImagePart(obj, path)
 	case "input_file":
-		return inlineFile(obj, path)
+		return inlineFile(obj, path, obj["prompt_cache_breakpoint"])
 	default:
 		return nil, unsupportedField(path, "unsupported content part type")
 	}
 }
 
-func inlineFile(obj map[string]json.RawMessage, path string) (any, error) {
+func withCacheBreakpoint(part map[string]any, breakpoint json.RawMessage) map[string]any {
+	if rawPresent(breakpoint) {
+		part["prompt_cache_breakpoint"] = breakpoint
+	}
+	return part
+}
+
+func inlineFile(obj map[string]json.RawMessage, path string, breakpoint json.RawMessage) (any, error) {
 	for _, key := range []string{"file_id", "file_url"} {
 		if rawPresent(obj[key]) {
 			return nil, unsupportedField(path+"."+key, "file references are not supported by the subscription endpoint")
@@ -866,7 +874,7 @@ func inlineFile(obj map[string]json.RawMessage, path string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"type": "input_file", "filename": name, "file_data": data}, nil
+	return withCacheBreakpoint(map[string]any{"type": "input_file", "filename": name, "file_data": data}, breakpoint), nil
 }
 
 func normalizeImagePart(obj map[string]json.RawMessage, path string) (any, error) {
@@ -916,7 +924,7 @@ func normalizeImagePart(obj map[string]json.RawMessage, path string) (any, error
 	if url == "" {
 		return nil, missingField(path + ".image_url")
 	}
-	return out, nil
+	return withCacheBreakpoint(out, obj["prompt_cache_breakpoint"]), nil
 }
 
 func normalizeToolOutput(raw json.RawMessage, path string, chat bool) (any, error) {
@@ -1601,7 +1609,8 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 		if err != nil {
 			return nil, invalidField(path+".text", "string")
 		}
-		return map[string]any{"type": textPartType(role), "text": text}, nil
+		part := map[string]any{"type": textPartType(role), "text": text}
+		return withCacheBreakpoint(part, obj["prompt_cache_breakpoint"]), nil
 	case "image_url", "input_image":
 		return normalizeImagePart(obj, path)
 	case "file":
@@ -1612,9 +1621,9 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		return inlineFile(file, path+".file")
+		return inlineFile(file, path+".file", obj["prompt_cache_breakpoint"])
 	case "input_file":
-		return inlineFile(obj, path)
+		return inlineFile(obj, path, obj["prompt_cache_breakpoint"])
 	case "refusal":
 		refusal := ""
 		if r, ok := obj["refusal"]; ok && rawPresent(r) {
@@ -1634,7 +1643,7 @@ func collapseChatToolText(parts []any) any {
 	var b strings.Builder
 	for _, p := range parts {
 		part, ok := p.(map[string]any)
-		if !ok || part["type"] != "input_text" {
+		if !ok || part["type"] != "input_text" || part["prompt_cache_breakpoint"] != nil {
 			return parts
 		}
 		if s, ok := part["text"].(string); ok {

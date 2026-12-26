@@ -50,10 +50,10 @@ export function computeCost(log: ChatLog): number {
   )
 }
 
-/** 缓存命中率（%）。输入为 0 时返回 null，表示"不适用"而非 0%。 */
+/** 无输入或上游未上报时没有可计算的命中率，不能显示为 0%。 */
 export function cacheRate(log: ChatLog): number | null {
   const prompt = log.prompt_tokens ?? 0
-  if (prompt <= 0) return null
+  if (prompt <= 0 || log.prompt_tokens_details?.cache_unreported) return null
   return ((log.prompt_tokens_details?.cached_tokens ?? 0) / prompt) * 100
 }
 

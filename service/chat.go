@@ -531,7 +531,11 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						if !base.HasRoutes() && restorePreflight == nil && retry+1 < maxRetry {
 							restorePreflight = plan.SnapshotPreflight()
 						}
-						rawBody, err = plan.Recheck(ctx, rawBody, domain, id, before.Model)
+						recheck := plan.Recheck
+						if subscription && style == consts.StyleOpenAI {
+							recheck = plan.RecheckConvertedChat
+						}
+						rawBody, err = recheck(ctx, rawBody, domain, id, before.Model)
 						if err != nil {
 							return nil, nil, 0, nil, err
 						}
@@ -614,12 +618,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						cancelAttempt(nil)
 						var failure *planbridge.AggregateError
 						if errors.As(aggregateErr, &failure) && failure.Usage != nil {
-							u := failure.Usage
-							log.Usage = models.Usage{
-								PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens,
-								TotalTokens:         u.TotalTokens,
-								PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens},
-							}
+							log.Usage = subscriptionUsage(*failure.Usage)
 						}
 						reason := bridgeNotes.subscriptionResult().failure
 						if reason == nil {

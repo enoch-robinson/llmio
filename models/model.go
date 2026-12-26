@@ -179,8 +179,9 @@ type Usage struct {
 }
 
 type PromptTokensDetails struct {
-	CachedTokens int64 `json:"cached_tokens"`
-	AudioTokens  int64 `json:"audio_tokens"`
+	CachedTokens    int64 `json:"cached_tokens"`
+	AudioTokens     int64 `json:"audio_tokens"`
+	CacheUnreported bool  `json:"cache_unreported,omitempty"`
 }
 
 type ChatIO struct {

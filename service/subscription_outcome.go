@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/internal/chatgpt"
+	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -68,6 +69,13 @@ func (s subscriptionOutcome) tierNotes(notes string) string {
 	return notes
 }
 
+func subscriptionUsage(u planbridge.AggregateUsage) models.Usage {
+	return models.Usage{
+		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens,
+		PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens, CacheUnreported: u.CacheUnreported},
+	}
+}
+
 func (b *BridgeNotes) subscriptionContext(ctx context.Context, includeUsage bool) context.Context {
 	if b == nil {
 		b = NewBridgeNotes()
@@ -81,15 +89,9 @@ func (b *BridgeNotes) subscriptionContext(ctx context.Context, includeUsage bool
 		b.mu.Lock()
 		b.subscription.incomplete = reason
 		b.mu.Unlock()
-	}, func(input, output, total, cached int64) {
-		if total == 0 {
-			total = input + output
-		}
+	}, func(u planbridge.AggregateUsage) {
 		b.mu.Lock()
-		b.subscription.usage = &models.Usage{
-			PromptTokens: input, CompletionTokens: output, TotalTokens: total,
-			PromptTokensDetails: models.PromptTokensDetails{CachedTokens: cached},
-		}
+		b.subscription.usage = new(subscriptionUsage(u))
 		b.mu.Unlock()
 	}, func(err error) {
 		b.mu.Lock()

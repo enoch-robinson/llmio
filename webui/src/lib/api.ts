@@ -980,6 +980,7 @@ export interface ChatLog {
 
 export interface PromptTokensDetails {
   cached_tokens: number;
+  cache_unreported?: boolean;
 }
 
 export interface ChatIO {

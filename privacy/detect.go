@@ -331,6 +331,7 @@ type scanner struct {
 	markers                        []match
 	count                          int
 	projection, recheck, knownOnly bool
+	convertedChat                  bool
 	err                            error
 }
 
