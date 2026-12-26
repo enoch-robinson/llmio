@@ -12,6 +12,8 @@ export type ChatgptStatusValue =
   | "connected"
   | "reauthorize"
   | "limited"
+  | "exhausted"
+  | "temporary"
   | "restricted"
   | "refresh_failed"
   | "sync_failed";
@@ -24,6 +26,9 @@ export interface ChatgptModel {
 export interface ChatgptEvent {
   time: string;
   action: string;
+  code?: string;
+  param?: string;
+  request_id?: string;
 }
 
 export type ChatgptKeyMode = "auto" | "custom";
@@ -53,6 +58,10 @@ export interface ChatgptStatus {
   models: ChatgptModel[];
   events: ChatgptEvent[];
   retry_at: string;
+  active?: number;
+  queued?: number;
+  concurrency?: number;
+  queue_size?: number;
   /** How credentials are encrypted at rest. */
   key_mode?: ChatgptKeyMode;
   /** Why ChatGPT OAuth is unavailable, when disabled. */
@@ -78,6 +87,7 @@ export interface ChatgptSetupPayload {
   model: string;
   device: string;
   authorized_at: string;
+  capabilities?: { tool_call: boolean; image: boolean; structured_output: boolean };
 }
 
 export interface ChatgptSetupResponse {

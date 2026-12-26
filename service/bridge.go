@@ -106,8 +106,9 @@ func poolFor(providers []models.Provider, style string, preferSameProtocol *bool
 // 记账有两处来源，时间上一前一后：请求侧当场就有，响应侧要等流读完才是终态（中途的
 // 列表还会长）。所以用一个带锁的小盒子：转发路径往里写，日志落库时读出来。
 type BridgeNotes struct {
-	mu    sync.Mutex
-	notes []bridge.Note
+	mu           sync.Mutex
+	notes        []bridge.Note
+	subscription subscriptionOutcome
 }
 
 // NewBridgeNotes 建一个记账盒。
@@ -139,6 +140,7 @@ func (b *BridgeNotes) reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.notes = nil
+	b.subscription = subscriptionOutcome{}
 }
 
 // Notes 返回目前记下的条目。

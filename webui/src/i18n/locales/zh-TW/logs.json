@@ -126,6 +126,8 @@
     "billing_total": "總計"
   },
   "bridge": {
+    "incomplete": "回覆未完成，輸出可能不完整",
+    "subscription_drop": "訂閱請求已移除 {{field}}，此設定未生效",
     "title": "協定轉換",
     "upstream_type": "上游協定",
     "direction": "轉換方向",
@@ -140,6 +142,9 @@
       "dropped_empty_message": "丟掉了轉換後空無一物的訊息",
       "defaulted_max_tokens": "請求沒帶最大輸出長度，補了預設值（可能被截斷）",
       "dropped_seed": "丟掉了 seed 參數",
+      "dropped_max_output_tokens": "ChatGPT 訂閱不支援 max_output_tokens，已移除該輸出上限",
+      "dropped_max_tokens": "ChatGPT 訂閱不支援 max_tokens，已移除該輸出上限",
+      "dropped_max_completion_tokens": "ChatGPT 訂閱不支援 max_completion_tokens，已移除該輸出上限",
       "dropped_user": "丟掉了 user 參數",
       "dropped_top_k": "丟掉了 top_k 參數",
       "dropped_thinking": "丟掉了思考（thinking）相關設定",

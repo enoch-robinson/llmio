@@ -4,6 +4,7 @@ import { Copy, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
@@ -16,6 +17,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { getAuthKeysList } from "@/lib/api";
 import { copyToClipboard } from "@/lib/utils";
 import { setupChatgpt, type ChatgptSetupResponse, type ChatgptStatus } from "./chatgpt-api";
+
+const defaults = { tool_call: true, image: false, structured_output: false };
 
 type Props = {
   open: boolean;
@@ -37,6 +40,8 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
   const models = status.models ?? [];
   const [selected, setSelected] = useState("");
   const upstream = models.find((item) => item.id === selected)?.id ?? models[0]?.id ?? "";
+  const [confirmed, setConfirmed] = useState({ upstream, capabilities: defaults });
+  const capabilities = confirmed.upstream === upstream ? confirmed.capabilities : defaults;
   const [alias, setAlias] = useState<string>();
   const model = (alias ?? upstream).trim();
   const [names, setNames] = useState<Set<string>>();
@@ -71,6 +76,7 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
     try {
       setResult(await setupChatgpt({
         upstream, model, device: device.trim(), authorized_at: status.authorized_at,
+        ...(capabilities !== defaults && { capabilities }),
       }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -105,6 +111,7 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
             <Label htmlFor="setup-upstream">{t("setup.upstream")}</Label>
             <Select value={upstream} disabled={busy} onValueChange={(id) => {
               setSelected(id);
+              setConfirmed({ upstream: id, capabilities: defaults });
               setError("");
             }}>
               <SelectTrigger id="setup-upstream" className="w-full"><SelectValue /></SelectTrigger>
@@ -126,6 +133,21 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
               onChange={(event) => { setDevice(event.target.value); setError(""); }} />
             {duplicate && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.duplicate")}</p>}
           </div>
+          <fieldset className="min-w-0 space-y-2" disabled={busy}>
+            <legend className="text-sm font-medium">{t("setup.capabilities")}</legend>
+            <div className="flex flex-wrap gap-3">
+              {(["tool_call", "image", "structured_output"] as const).map((field) => (
+                <Label key={field} htmlFor={`setup-${field}`}>
+                  <Checkbox id={`setup-${field}`} checked={capabilities[field]}
+                    onCheckedChange={(checked) => setConfirmed({
+                      upstream, capabilities: { ...capabilities, [field]: checked === true },
+                    })} />
+                  {t(`setup.${field}`)}
+                </Label>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">{t("setup.capabilities_hint")}</p>
+          </fieldset>
           <div className="space-y-1 rounded-md border bg-muted/20 p-3 text-sm">
             <p className="font-mono">{model || "—"} → {upstream}</p>
             <p className="text-muted-foreground">{t("setup.permission")}</p>

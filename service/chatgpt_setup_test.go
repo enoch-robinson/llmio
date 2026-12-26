@@ -61,6 +61,50 @@ func seedSetupModelRoute(t *testing.T, db *gorm.DB, name string, providerID uint
 	return m, r
 }
 
+func TestSetupChatGPTCapabilitiesMatchDiscoveryAndRouting(t *testing.T) {
+	db := setupChatGPTSetupDB(t)
+	provider := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+	caps := ChatGPTSetupCapabilities{ToolCall: new(false), Image: true, StructuredOutput: true}
+	if _, err := SetupChatGPTDeviceWithCapabilities(t.Context(), provider.ID, "unknown", "personal", "first", caps); err != nil {
+		t.Fatal(err)
+	}
+	// Adding a second device with defaults must not reset capability settings.
+	if _, err := SetupChatGPTDevice(t.Context(), provider.ID, "unknown", "personal", "second"); err != nil {
+		t.Fatal(err)
+	}
+	var route models.ModelWithProvider
+	if err := db.First(&route).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		style string
+		parse func([]byte) (*Before, error)
+		body  string
+	}{
+		{consts.StyleOpenAI, BeforerOpenAI, `{"model":"personal","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/photo"}}]}],"response_format":{"type":"json_schema"}}`},
+		{consts.StyleOpenAIRes, BeforerOpenAIRes, `{"model":"personal","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.invalid/photo"}]}],"text":{"format":{"type":"json_schema"}}}`},
+	} {
+		style := tc.style
+		got := aggregateDiscovery([]discoveryRoute{{
+			ProviderType: provider.Type, ToolCall: *route.ToolCall, Image: *route.Image, StructuredOutput: *route.StructuredOutput,
+		}}, style, nil, models.ModelAutofillPolicy{})
+		if got.ToolCall || !got.Image || !got.StructuredOutput {
+			t.Errorf("%s: unexpected capabilities %+v", style, got)
+		}
+		before, err := tc.parse([]byte(tc.body))
+		if err != nil || !before.image || !before.structuredOutput {
+			t.Fatalf("%s: request should require both capabilities, err=%v", style, err)
+		}
+		if pool, err := ProvidersWithMetaBymodelsName(t.Context(), style, *before); err != nil || len(pool.WeightItems) != 1 {
+			t.Errorf("%s: expected image + structured route, err=%v", style, err)
+		}
+		key := modelRouteCacheKey{style: style, model: "personal", toolCall: true}
+		if _, err := loadProvidersWithMeta(t.Context(), key); !errors.Is(err, errNoRoute) {
+			t.Errorf("%s: tools should be disabled, err=%v", style, err)
+		}
+	}
+}
+
 func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	db := setupChatGPTSetupDB(t)
 	provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)

@@ -41,8 +41,11 @@ type Model struct {
 	Name string `json:"name"`
 }
 type Event struct {
-	Time   time.Time `json:"time"`
-	Action string    `json:"action"`
+	Time      time.Time `json:"time"`
+	Action    string    `json:"action"`
+	Code      string    `json:"code,omitempty"`
+	Param     string    `json:"param,omitempty"`
+	RequestID string    `json:"request_id,omitempty"`
 }
 type Status struct {
 	Enabled        bool      `json:"enabled"`
@@ -62,12 +65,26 @@ type Status struct {
 	Models         []Model   `json:"models"`
 	Events         []Event   `json:"events"`
 	RetryAt        time.Time `json:"retry_at"`
+
+	Active            int `json:"active"`
+	Queued            int `json:"queued"`
+	Concurrency       int `json:"concurrency"`
+	QueueSize         int `json:"queue_size"`
+	QueueSeconds      int `json:"queue_seconds"`
+	DeviceConcurrency int `json:"device_concurrency"`
+	IdleSeconds       int `json:"idle_seconds"`
+}
+
+// CatalogAvailable excludes grants that require explicit action to resume.
+// A transient cooldown does not change model visibility.
+func (s Status) CatalogAvailable() bool {
+	return s.Connected && s.Status != "reauthorize" && s.Status != "restricted" && s.Status != "exhausted"
 }
 
 // AllowsModel checks the last successfully fetched catalog. It never triggers
 // discovery from the inference path or publishes an unlisted upstream model.
 func (s Status) AllowsModel(providerID uint, model string) bool {
-	return s.Connected && s.Status != "reauthorize" && s.Status != "restricted" && providerID == s.ProviderID &&
+	return s.CatalogAvailable() && providerID == s.ProviderID &&
 		slices.ContainsFunc(s.Models, func(v Model) bool { return v.ID == model })
 }
 
@@ -77,11 +94,14 @@ type account struct {
 	Synced      time.Time
 	SyncFailed  bool
 	Restricted  bool
+	Exhausted   bool
+	Temporary   bool
+	Rejected    bool
 	View        Status
 }
 
 func (a *account) note(action string) {
-	a.View.Events = append([]Event{{time.Now().UTC(), action}}, a.View.Events...)
+	a.View.Events = append([]Event{{Time: time.Now().UTC(), Action: action}}, a.View.Events...)
 	if len(a.View.Events) > 50 {
 		a.View.Events = a.View.Events[:50]
 	}
@@ -101,14 +121,17 @@ type Manager struct {
 	slots        chan struct{}
 	queue        chan struct{}
 	queueTimeout time.Duration
+	idleTimeout  time.Duration
 	perDevice    int
 	devices      map[uint]int
 	session      context.Context
 	endSession   context.CancelFunc
 	// Serialize credential mutations, not status reads or stream cleanup.
-	mutations chan struct{}
-	unsaved   bool
-	syncing   bool
+	mutations    chan struct{}
+	unsaved      bool
+	dirty        bool
+	planRevision uint64
+	syncing      bool
 }
 
 // Default is initialized once at startup, before routes are served.
@@ -168,8 +191,8 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	if err := db.AutoMigrate(&record{}); err != nil {
 		return nil, err
 	}
-	limits := []int{4, 20, 60, 0}
-	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY"} {
+	limits := []int{4, 20, 60, 0, 120}
+	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS"} {
 		if value := os.Getenv("LLMIO_CHATGPT_" + name); value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 || n > 1024 {
@@ -179,7 +202,7 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 		}
 	}
 	m := &Manager{db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh, slots: make(chan struct{}, limits[0]), queue: make(chan struct{}, limits[1]),
-		queueTimeout: time.Duration(limits[2]) * time.Second, perDevice: limits[3], devices: make(map[uint]int)}
+		queueTimeout: time.Duration(limits[2]) * time.Second, perDevice: limits[3], idleTimeout: time.Duration(limits[4]) * time.Second, devices: make(map[uint]int)}
 	m.session, m.endSession = context.WithCancel(context.Background())
 	var err error
 	m.key, err = newCipher(raw)
@@ -245,7 +268,30 @@ func (m *Manager) save(a account) error {
 	}
 	m.version, m.data = v, a
 	m.unsaved = false
+	m.dirty = false
 	return nil
+}
+
+// Unlike granting access, a protective state must take effect even when the
+// database is unavailable. Run retries the same state without unblocking it.
+func (m *Manager) protect(a account) {
+	if m.unsaved {
+		// Merge late grant decisions into the pending rotation. Persisting
+		// its transient reauthorize marker would strand the new credentials.
+		m.data = a
+		m.retryRotationLocked()
+		return
+	}
+	if m.save(a) != nil {
+		m.data, m.dirty = a, true
+	}
+}
+
+func (m *Manager) retryRotationLocked() {
+	a := m.data
+	a.View.Status = "connected"
+	a.note("refresh_saved")
+	_ = m.save(a) // On failure retain the blocked state and retry in Run.
 }
 
 func (m *Manager) beginMutation(ctx context.Context) error {
@@ -279,6 +325,10 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.data.status()
+	s.Active, s.Queued = len(m.slots), len(m.queue)
+	s.Concurrency, s.QueueSize = cap(m.slots), cap(m.queue)
+	s.QueueSeconds, s.IdleSeconds = int(m.queueTimeout/time.Second), int(m.idleTimeout/time.Second)
+	s.DeviceConcurrency = m.perDevice
 	s.KeyMode = m.keyMode
 	s.SyncedAt = m.data.Synced
 	s.Pairing = m.pending != nil && time.Now().Before(m.pending.until)
@@ -303,6 +353,10 @@ func (a account) status() Status {
 	case !s.Connected || s.Status == "reauthorize":
 	case a.Restricted:
 		s.Status = "restricted"
+	case a.Exhausted:
+		s.Status = "exhausted"
+	case a.Temporary && s.RetryAt.After(time.Now()):
+		s.Status = "temporary"
 	case s.RetryAt.After(time.Now()):
 		s.Status = "limited"
 	case a.SyncFailed && s.Status == "connected":
@@ -314,6 +368,10 @@ func (a account) status() Status {
 // Token refresh is serialized with reauthorization and logout. The caller's
 // observed token prevents a burst of stale 401s from rotating credentials twice.
 func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bool) (string, error) {
+	return m.sessionToken(ctx, nil, id, rejected, manual)
+}
+
+func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected string, manual bool) (string, error) {
 	if m == nil {
 		return "", ErrUnavailable
 	}
@@ -327,11 +385,11 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bo
 		return "", err
 	}
 	a := m.data
-	if !a.View.Connected || id != a.View.ProviderID || a.View.Status == "reauthorize" {
+	if (session != nil && session != m.session) || !a.View.Connected || id != a.View.ProviderID || a.View.Status == "reauthorize" {
 		return "", ErrUnavailable
 	}
 	c := a.Credentials
-	if rejected != c.AccessToken && time.Until(c.ExpiresAt) > 2*time.Minute {
+	if !a.Rejected && rejected != c.AccessToken && time.Until(c.ExpiresAt) > 2*time.Minute {
 		return c.AccessToken, nil
 	}
 	after := m.refreshAfter
@@ -342,6 +400,10 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bo
 	if time.Now().Before(after) {
 		return "", ErrUnavailable
 	}
+	if !manual && rejected != "" && rejected == c.AccessToken && !a.Rejected {
+		a.Rejected = true
+		m.protect(a)
+	}
 	// A client disconnect must not lose a newly rotated refresh token.
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
@@ -349,6 +411,15 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bo
 	next, err := m.refresh(refreshCtx, c)
 	m.mu.Lock()
 	a = m.data
+	if a.View.Status == "reauthorize" {
+		return "", ErrUnavailable
+	}
+	if err == nil && a.Rejected && (next.AccessToken == c.AccessToken || next.AccessToken == "") {
+		// A successful refresh response is not enough if it cannot replace
+		// the rejected bearer. Preserve a rotated refresh token for recovery.
+		a.Credentials.RefreshToken = next.RefreshToken
+		err = ErrUnavailable
+	}
 	if err != nil {
 		m.refreshDelay = min(15*time.Minute, max(30*time.Second, 2*m.refreshDelay))
 		m.refreshAfter = time.Now().Add(m.refreshDelay)
@@ -357,13 +428,12 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bo
 			a.View.Status = "reauthorize"
 		}
 		a.note(a.View.Status)
-		if err := m.save(a); err != nil {
-			return "", err
-		}
+		m.protect(a)
 		return "", ErrUnavailable
 	}
 	m.refreshAfter, m.refreshDelay = time.Time{}, 0
 	a.Credentials = next
+	a.Rejected = false
 	a.View.ExpiresAt = next.ExpiresAt
 	a.View.LastRefresh = time.Now().UTC()
 	a.View.Status = "connected"
@@ -381,9 +451,9 @@ func (m *Manager) token(ctx context.Context, id uint, rejected string, manual bo
 
 func (m *Manager) Refresh(ctx context.Context) error {
 	m.mu.Lock()
-	id, old := m.data.View.ProviderID, m.data.Credentials.AccessToken
+	id, old, session := m.data.View.ProviderID, m.data.Credentials.AccessToken, m.session
 	m.mu.Unlock()
-	_, err := m.token(ctx, id, old, true)
+	_, err := m.sessionToken(ctx, session, id, old, true)
 	return err
 }
 
@@ -420,17 +490,16 @@ func (m *Manager) Run(ctx context.Context) {
 	for {
 		m.mu.Lock()
 		if m.unsaved {
-			a := m.data
-			a.View.Status = "connected"
-			a.note("refresh_saved")
-			_ = m.save(a)
+			m.retryRotationLocked()
+		} else if m.dirty {
+			_ = m.save(m.data)
 		}
 		s, synced := m.data.status(), m.data.Synced
 		if m.pending != nil && time.Now().After(m.pending.until) {
 			m.clearPairLocked()
 		}
 		m.mu.Unlock()
-		if s.Connected && s.Status != "reauthorize" && s.Status != "restricted" && !s.RetryAt.After(time.Now()) {
+		if s.CatalogAvailable() && !s.RetryAt.After(time.Now()) {
 			if time.Since(synced) > 6*time.Hour {
 				_ = m.syncCatalog(ctx, false)
 			} else if time.Until(s.ExpiresAt) < 2*time.Minute {

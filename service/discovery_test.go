@@ -1,6 +1,7 @@
 package service
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -8,6 +9,35 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service/modelmeta"
 )
+
+func TestSubscriptionDiscoveryUsesConfirmedLimitsAndEffortsOnly(t *testing.T) {
+	manager := modelmeta.NewManager()
+	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), []modelmeta.Entry{
+		{Provider: "openai", Model: "same-id", ContextLimit: 64000, OutputLimit: 8192,
+			Reasoning: new(true), ReasoningEfforts: []string{"high"}, PDF: new(true)},
+	}, nil))
+	policy := models.ModelAutofillPolicy{Enabled: true, Sources: []string{modelmeta.SourceModelsDev}}
+	r := discoveryRoute{ProviderType: consts.StyleOpenAI, ProviderModel: "same-id",
+		ProviderConfig: `{"base_url":"https://api.openai.com/v1"}`}
+	if got := aggregateDiscovery([]discoveryRoute{r}, consts.StyleOpenAI, manager, policy); got.ContextLimit != 64000 || got.OutputLimit != 8192 || !slices.Equal(got.ReasoningEfforts, []string{"high"}) {
+		t.Fatalf("public API reference missing: %+v", got)
+	}
+	r.ProviderType = consts.StyleChatGPT
+	for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes} {
+		r.Discovery = nil
+		got := aggregateDiscovery([]discoveryRoute{r}, style, manager, policy)
+		if got.ContextLimit != 0 || got.OutputLimit != 0 || got.Reasoning != nil || len(got.ReasoningEfforts) != 0 || got.PDF != nil {
+			t.Errorf("%s inherited API metadata: %+v", style, got)
+		}
+		r.Discovery = &models.ModelDiscovery{ContextLimit: 32000, OutputLimit: 4096,
+			ReasoningEfforts: []string{"low", "medium"}, DefaultReasoningEffort: "low", PDF: new(false)}
+		got = aggregateDiscovery([]discoveryRoute{r}, style, manager, policy)
+		if got.ContextLimit != 32000 || got.OutputLimit != 4096 || got.Reasoning == nil || !*got.Reasoning ||
+			!slices.Equal(got.ReasoningEfforts, []string{"low", "medium"}) || got.DefaultReasoningEffort != "low" || got.PDF == nil || *got.PDF {
+			t.Errorf("%s lost configured metadata: %+v", style, got)
+		}
+	}
+}
 
 // 枚举两个直连、一个可转换、一个 Responses 上游的能力组合。独立按请求
 // 过滤后调用真实 poolFor，包含客户端无视发现结果而发送的能力组合。

@@ -79,6 +79,11 @@ func TestSetupChatGPTRejectsInvalidInputWithFixedMessages(t *testing.T) {
 		message string
 	}{
 		{
+			name:    "invalid subscription capability",
+			body:    `{"upstream":"gpt-5","model":"personal","device":"test","capabilities":{"image":"SECRET"}}`,
+			message: "Invalid request body",
+		},
+		{
 			name:    "malformed json",
 			body:    `{"upstream":"gpt-5","model":"SECRET-MARKER"`,
 			message: "Invalid request body",

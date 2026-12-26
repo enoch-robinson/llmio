@@ -272,6 +272,57 @@ func subscriptionError(c *gin.Context, status int, kind string, reason error) {
 	})
 }
 
+// Match local admission errors before ErrLimited: a busy device must not
+// inherit the account's retry deadline or look like an exhausted plan.
+func handleSubscriptionError(c *gin.Context, audit *inspection, err error) bool {
+	var status int
+	var kind string
+	var reason error
+	switch {
+	case errors.Is(err, chatgpt.ErrBusy):
+		status, kind, reason = 429, "subscription_busy", chatgpt.ErrBusy
+	case errors.Is(err, chatgpt.ErrExhausted):
+		status, kind, reason = 429, "subscription_usage_limit_exceeded", chatgpt.ErrExhausted
+	case errors.Is(err, chatgpt.ErrTemporary):
+		status, kind, reason = 503, "subscription_temporarily_unavailable", chatgpt.ErrTemporary
+	case errors.Is(err, chatgpt.ErrIdleTimeout):
+		status, kind, reason = 504, "subscription_idle_timeout", chatgpt.ErrIdleTimeout
+	case errors.Is(err, chatgpt.ErrRestricted):
+		status, kind, reason = 403, "subscription_restricted", chatgpt.ErrRestricted
+	case errors.Is(err, chatgpt.ErrResponse):
+		status, kind, reason = 502, "upstream_error", chatgpt.ErrResponse
+	case errors.Is(err, chatgpt.ErrForbidden):
+		status, kind, reason = 403, "model_forbidden", chatgpt.ErrForbidden
+	case errors.Is(err, chatgpt.ErrInvalid):
+		status, kind, reason = 400, "invalid_request_error", err
+	case errors.Is(err, chatgpt.ErrLimited):
+		status, kind, reason = 429, "subscription_limited", chatgpt.ErrLimited
+	case errors.Is(err, chatgpt.ErrUnavailable):
+		status, kind, reason = 503, "subscription_unavailable", chatgpt.ErrUnavailable
+	default:
+		return false
+	}
+	if reason == chatgpt.ErrLimited || reason == chatgpt.ErrTemporary {
+		if wait := time.Until(chatgpt.Default.Status().RetryAt); wait > 0 {
+			c.Header("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+		}
+	}
+	if audit != nil {
+		switch kind {
+		case "invalid_request_error":
+			kind = "invalid_request"
+		case "upstream_error":
+			kind = "upstream_response_failed"
+		}
+		audit.fail(c, &privacy.Failure{Status: status, Code: kind})
+	} else if status == 400 || reason == chatgpt.ErrRestricted || reason == chatgpt.ErrResponse {
+		c.JSON(status, gin.H{"error": gin.H{"type": kind, "message": reason.Error()}})
+	} else {
+		subscriptionError(c, status, kind, reason)
+	}
+	return true
+}
+
 func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor service.Processer, style string) {
 	// Content-Length 已经明确超限时直接拒绝，不必先把最多 32 MB 读进内存再报错。
 	// 正确性：超限判据与 MaxBytesReader 完全一致（max 本身是允许的，> max 才拒）；
@@ -411,55 +462,15 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 		UserAgent: c.Request.UserAgent(),
 	}, bridgeNotes)
 	if err != nil {
-		if errors.Is(err, chatgpt.ErrLimited) {
-			if wait := time.Until(chatgpt.Default.Status().RetryAt); wait > 0 {
-				c.Header("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
-			}
+		if handleSubscriptionError(c, audit, err) {
+			return
 		}
 		if audit != nil {
-			switch {
-			case errors.Is(err, chatgpt.ErrRestricted):
-				err = &privacy.Failure{Status: 403, Code: "subscription_restricted"}
-			case errors.Is(err, chatgpt.ErrResponse):
-				err = &privacy.Failure{Status: 502, Code: "upstream_response_failed"}
-			case errors.Is(err, chatgpt.ErrLimited):
-				err = &privacy.Failure{Status: 429, Code: "subscription_limited"}
-			case errors.Is(err, chatgpt.ErrForbidden):
-				err = &privacy.Failure{Status: 403, Code: "model_forbidden"}
-			case errors.Is(err, chatgpt.ErrInvalid):
-				err = &privacy.Failure{Status: 400, Code: "invalid_request"}
-			case errors.Is(err, chatgpt.ErrUnavailable):
-				err = &privacy.Failure{Status: 503, Code: "subscription_unavailable"}
-			}
 			audit.fail(c, err)
 			return
 		}
 		if errors.Is(err, privacy.Unavailable) {
 			privacyError(c, err)
-			return
-		}
-		if errors.Is(err, chatgpt.ErrRestricted) {
-			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "subscription_restricted", "message": chatgpt.ErrRestricted.Error()}})
-			return
-		}
-		if errors.Is(err, chatgpt.ErrResponse) {
-			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": chatgpt.ErrResponse.Error()}})
-			return
-		}
-		if errors.Is(err, chatgpt.ErrForbidden) {
-			subscriptionError(c, 403, "model_forbidden", chatgpt.ErrForbidden)
-			return
-		}
-		if errors.Is(err, chatgpt.ErrInvalid) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
-			return
-		}
-		if errors.Is(err, chatgpt.ErrLimited) {
-			subscriptionError(c, 429, "subscription_limited", chatgpt.ErrLimited)
-			return
-		}
-		if errors.Is(err, chatgpt.ErrUnavailable) {
-			subscriptionError(c, 503, "subscription_unavailable", chatgpt.ErrUnavailable)
 			return
 		}
 		var inputErr *service.DecisionInputError

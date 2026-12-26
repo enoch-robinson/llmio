@@ -155,6 +155,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	a.Synced = time.Time{}
 	a.SyncFailed = false
 	a.Restricted = false
+	a.Exhausted, a.Temporary, a.Rejected = false, false, false
 	err = m.save(a)
 	saved = err == nil
 	if saved {

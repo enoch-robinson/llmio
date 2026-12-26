@@ -99,7 +99,7 @@ func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	if authKeyID == 0 || chatgpt.Default == nil {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)
-	} else if s := chatgpt.Default.Status(); !s.Connected || s.Status == "reauthorize" || s.Status == "restricted" || len(s.Models) == 0 {
+	} else if s := chatgpt.Default.Status(); !s.CatalogAvailable() || len(s.Models) == 0 {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)
 	} else {
 		ids := make([]string, 0, len(s.Models))
@@ -229,6 +229,13 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	var entries []modelmeta.Entry
 	if policy.Enabled {
 		for _, r := range routes {
+			// 订阅目录只确认模型身份。即使同名且 base_url 命中公共 API，
+			// 也不能据此推断订阅限额或推理档位。保留管理员填写的 Discovery；
+			// 未知项仍参与交集，避免借用其他候选的能力。
+			if r.ProviderType == consts.StyleChatGPT {
+				entries = append(entries, modelmeta.Entry{})
+				continue
+			}
 			// Responses 不给 Chat 增添功能，但客户端仍可发未声明的请求。只有
 			// 该关联能接的所有条件组合都有直连覆盖，才可忽略它的限制与协议差异。
 			if m.Chat && r.ProviderType == consts.StyleOpenAIRes && directChat[r.capabilityMask()] {

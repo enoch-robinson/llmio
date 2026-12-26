@@ -11,9 +11,47 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/tidwall/gjson"
 )
+
+func TestOrdinaryOpenAIKeepsOutputLimits(t *testing.T) {
+	setupBalanceTestDB(t)
+	for _, tc := range []struct{ style, field, input string }{
+		{consts.StyleOpenAIRes, "max_output_tokens", `"input":"hi"`},
+		{consts.StyleOpenAI, "max_tokens", `"messages":[{"role":"user","content":"hi"}]`},
+		{consts.StyleOpenAI, "max_completion_tokens", `"messages":[{"role":"user","content":"hi"}]`},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil || gjson.GetBytes(body, tc.field).Raw != "8192" {
+					t.Errorf("missing ordinary API limit %s: %v", tc.field, err)
+				}
+				io.WriteString(w, `{}`)
+			}))
+			defer up.Close()
+			meta := relayTestMeta(up.URL)
+			provider := meta.ProviderMap[1]
+			provider.Type = tc.style
+			meta.ProviderMap[1] = provider
+			raw := fmt.Sprintf(`{"model":"test-model",%s,"%s":8192}`, tc.input, tc.field)
+			before := Before{Model: "test-model", raw: []byte(raw)}
+			res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), tc.style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer AbandonLog(id)
+			defer cancel(nil)
+			defer res.Body.Close()
+			if log.BridgeNotes != "" {
+				t.Errorf("unexpected notes: %s", log.BridgeNotes)
+			}
+		})
+	}
+}
 
 func TestBuildUpstreamBodyDeletesSessionID(t *testing.T) {
 	raw := []byte(`{"model":"local-model","session_id":"owu-session","messages":[{"role":"user","content":"hi"}]}`)

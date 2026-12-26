@@ -208,8 +208,6 @@ func TestPrepareResponsesRejectsUnsupported(t *testing.T) {
 		{"previous_response_id", `{"model":"m","input":"hi","previous_response_id":"resp_1"}`, "previous_response_id"},
 		{"conversation", `{"model":"m","input":"hi","conversation":"conv_1"}`, "conversation"},
 		{"prompt", `{"model":"m","input":"hi","prompt":{"id":"p"}}`, "prompt"},
-		{"max_output_tokens", `{"model":"m","input":"hi","max_output_tokens":100}`, "max_output_tokens"},
-		{"max_tokens", `{"model":"m","input":"hi","max_tokens":100}`, "max_tokens"},
 		{"max_tool_calls", `{"model":"m","input":"hi","max_tool_calls":1}`, "max_tool_calls"},
 		{"moderation", `{"model":"m","input":"hi","moderation":{}}`, "moderation"},
 		{"multi_agent", `{"model":"m","input":"hi","multi_agent":true}`, "multi_agent"},
@@ -388,8 +386,6 @@ func TestPrepareChatRejectsUnsupported(t *testing.T) {
 		body  string
 		field string
 	}{
-		{"max_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":5}`, "max_tokens"},
-		{"max_completion_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":5}`, "max_completion_tokens"},
 		{"n", `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":2}`, "n"},
 		{"stop", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["x"]}`, "stop"},
 		{"background", `{"model":"m","messages":[{"role":"user","content":"hi"}],"background":true}`, "background"},
@@ -413,13 +409,41 @@ func TestPrepareChatRejectsUnsupported(t *testing.T) {
 	}
 }
 
+func TestPrepareDropsSubscriptionOutputLimits(t *testing.T) {
+	for _, input := range []string{`"input":"hi"`, `"messages":[{"role":"user","content":"hi"}]`} {
+		chat := strings.HasPrefix(input, `"messages"`)
+		for _, limits := range []string{
+			`"max_output_tokens":120243`, `"max_tokens":5`, `"max_completion_tokens":10`,
+			`"max_output_tokens":null,"max_tokens":0,"max_completion_tokens":42`,
+		} {
+			raw := []byte(`{"model":"m",` + input + `,` + limits + `,"tools":[{"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"max_tokens":{"type":"number"}}}}}]}`)
+			out, err := Prepare(raw, "upstream", chat)
+			if err != nil {
+				t.Fatalf("chat=%t limits=%s: %v", chat, limits, err)
+			}
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(out, &body); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
+				if _, ok := body[field]; ok {
+					t.Errorf("forwarded %s", field)
+				}
+			}
+			if !strings.Contains(string(out), `"max_tokens":{"type":"number"}`) {
+				t.Fatalf("lost nested tool parameter: %s", out)
+			}
+		}
+	}
+}
+
 func TestPrepareErrorsDoNotLeakContent(t *testing.T) {
 	const secret = "TOP_SECRET_MARKER_123"
 	inputs := [][]byte{
 		[]byte(`{"model":"m","input":"` + secret + `"`),
-		[]byte(`{"model":"m","input":"` + secret + `","max_output_tokens":10}`),
+		[]byte(`{"model":"m","input":"` + secret + `","max_output_tokens":10,"previous_response_id":"` + secret + `"}`),
 		[]byte(`{"model":"m","input":"` + secret + `","tools":[{"type":"mcp"}]}`),
-		[]byte(`{"model":"m","messages":[{"role":"user","content":"` + secret + `"}],"max_tokens":10}`),
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"` + secret + `"}],"max_tokens":10,"n":2}`),
 		[]byte(`{"model":"m","input":123,"secret":"` + secret + `"}`),
 	}
 	for i, in := range inputs {

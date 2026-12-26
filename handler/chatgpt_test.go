@@ -181,6 +181,11 @@ func TestChatGPTGateway(t *testing.T) {
 			if json.Unmarshal(raw, &data) != nil || data["store"] != false || data["stream"] != true || data["model"] != "upstream" || req.Header.Get("Authorization") != "Bearer fake-access" {
 				t.Fatal("invalid upstream inference")
 			}
+			for _, field := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
+				if _, ok := data[field]; ok {
+					t.Fatalf("subscription received %s", field)
+				}
+			}
 			if rateLimited {
 				if bytes.Contains(raw, []byte(sampleAddress)) {
 					t.Fatal("personal information reached upstream")
@@ -261,6 +266,22 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 		waitFor(t, "new device success log", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 1 })
 		flushAsyncLogs(t)
+		payload["model"] = "personal-vision"
+		for _, create := range []bool{true, false} {
+			payload["device"] = "vision-" + strconv.FormatBool(create)
+			payload["capabilities"] = gin.H{"image": create, "structured_output": create, "tool_call": !create}
+			w := request("POST", "/api/chatgpt/setup", "administrator", payload)
+			var device struct{ Data struct{ Key string } }
+			if json.Unmarshal(w.Body.Bytes(), &device) != nil || device.Data.Key == "" {
+				t.Fatalf("capability setup create=%t failed", create)
+			}
+			catalog := request("GET", "/v1/discovery/responses/model/info", device.Data.Key, nil).Body.String()
+			for _, capability := range []string{`"supports_vision":true`, `"supports_response_schema":true`, `"supports_function_calling":false`} {
+				if !strings.Contains(catalog, capability) {
+					t.Errorf("create=%t catalog missing %s", create, capability)
+				}
+			}
+		}
 		return
 	}
 	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
@@ -325,7 +346,7 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Fatalf("%s catalog missing subscription: %s %s", key, openCode.Body.String(), quickstart.Body.String())
 		}
 	}
-	input := gin.H{"model": "personal", "input": "hi", "stream": true}
+	input := gin.H{"model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243}
 	readReport := func(path string) string {
 		t.Helper()
 		w := request("GET", "/api/chatgpt/"+path, "administrator", nil)
@@ -421,11 +442,14 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range usageRows {
+		if row.BridgeNotes != "dropped_max_output_tokens" {
+			t.Errorf("unexpected subscription notes: %q", row.BridgeNotes)
+		}
 		if row.Usage.PromptTokens != 1 || row.Usage.CompletionTokens != 2 || row.Usage.TotalTokens != 3 {
 			t.Errorf("missing device usage for key %d", row.AuthKeyID)
 		}
 	}
-	w := request("POST", "/v1/chat/completions", "second", gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}})
+	w := request("POST", "/v1/chat/completions", "second", gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "max_tokens": 5, "max_completion_tokens": 10})
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"choices"`) {
 		t.Fatalf("chat aggregation failed: %d %.150s", w.Code, w.Body.String())
 	}
@@ -522,6 +546,64 @@ func TestChatGPTGateway(t *testing.T) {
 	if err := m.Sync(t.Context()); err != nil || m.Status().Status != "connected" {
 		t.Fatal("manual recovery failed", err)
 	}
+	lastSubscriptionLog := func() models.ChatLog {
+		t.Helper()
+		waitFor(t, "terminal subscription log", func() bool { return len(service.RunningLogs()) == 0 })
+		flushAsyncLogs(t)
+		var row models.ChatLog
+		if err := models.DB.Last(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	partialEvent := `data: {"type":"response.incomplete","response":{"id":"resp_partial","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}` + "\n\n"
+	for _, stream := range []bool{false, true} {
+		for _, chat := range []bool{false, true} {
+			path := "/v1/responses"
+			payload := gin.H{"model": "personal", "input": "hi", "stream": stream}
+			if chat {
+				path = "/v1/chat/completions"
+				payload = gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "stream": stream}
+			}
+			failure = partialEvent
+			w := request("POST", path, "device", payload)
+			text, terminal := `"text":"partial"`, `"status":"incomplete"`
+			if chat {
+				text, terminal = `"content":"partial"`, `"finish_reason":"length"`
+			}
+			if w.Code != 200 || !strings.Contains(w.Body.String(), text) || !strings.Contains(w.Body.String(), terminal) ||
+				(!chat && !strings.Contains(w.Body.String(), `"incomplete_details":{"reason":"max_output_tokens"}`)) ||
+				(chat && stream && !strings.Contains(w.Body.String(), "data: [DONE]")) {
+				t.Errorf("lost partial result: %s stream=%t HTTP %d", path, stream, w.Code)
+			}
+			row := lastSubscriptionLog()
+			if row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: max_output_tokens" || row.TotalTokens != 7 {
+				t.Errorf("%s stream=%t incomplete: %s %q tokens=%d", path, stream, row.Status, row.Error, row.TotalTokens)
+			}
+			failure = "event: response.completed\n" + `data: {"type":"response.failed","delta":1,"response":{"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}` + "\n\n"
+			w = request("POST", path, "device", payload)
+			if strings.Contains(w.Body.String(), "PRIVATE") || strings.Contains(w.Body.String(), "[DONE]") ||
+				(stream && (w.Code != 200 || !strings.Contains(w.Body.String(), `"error"`))) || (!stream && w.Code != 502) {
+				t.Errorf("%s stream=%t conflicting failure: HTTP %d", path, stream, w.Code)
+			}
+			failed := lastSubscriptionLog()
+			if failed.ID <= row.ID || failed.Status != consts.StatusError || strings.Contains(failed.Error, "PRIVATE") ||
+				failed.PromptTokens != 5 || failed.CompletionTokens != 2 || failed.TotalTokens != 7 {
+				t.Errorf("%s stream=%t conflicting failure log: %s usage=%+v", path, stream, failed.Status, failed.Usage)
+			}
+		}
+	}
+	failure = ""
+	for _, usage := range []bool{false, true} {
+		payload := gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "stream": true, "stream_options": gin.H{"include_usage": usage}}
+		w := request("POST", "/v1/chat/completions", "device", payload)
+		if w.Code != 200 || strings.Contains(w.Body.String(), `"usage":{`) != usage || strings.Contains(w.Body.String(), `"choices":[]`) != usage {
+			t.Errorf("unexpected chat usage shape for include_usage=%t", usage)
+		}
+		if row := lastSubscriptionLog(); row.TotalTokens != 3 || row.PromptTokensDetails.CachedTokens != 1 {
+			t.Errorf("lost internal usage for include_usage=%t: %+v", usage, row.Usage)
+		}
+	}
 	for _, key := range []string{"device", "broad"} {
 		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
 			t.Errorf("recovered model not advertised to %s", key)
@@ -543,10 +625,50 @@ func TestChatGPTGateway(t *testing.T) {
 	cfg.Policies[0].Personal = true
 	publish(t, cfg)
 	failure = "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"private\"}\n\n"
-	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": sampleAddress}); w.Code != 502 || strings.Contains(w.Body.String(), "private") || w.Header().Get("Cache-Control") != "no-store" {
+	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": sampleAddress, "max_output_tokens": 8192}); w.Code != 502 || strings.Contains(w.Body.String(), "private") || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("protected terminal failure: %d", w.Code)
 	}
+	flushAsyncLogs(t)
+	var protectedFailure models.ChatLog
+	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens" {
+		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
+	}
 	failure = ""
+	protectedInput := gin.H{"model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243, "max_completion_tokens": 10, "max_tokens": 5}
+	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
+		t.Fatalf("protected OpenCode request: %d", w.Code)
+	}
+	waitFor(t, "protected subscription log", func() bool { return len(service.RunningLogs()) == 0 })
+	flushAsyncLogs(t)
+	var protectedLog models.ChatLog
+	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens" {
+		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
+	}
+	failure = `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"not_for_logs"},"output":[],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}` + "\n\n"
+	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 {
+		t.Fatalf("protected partial output: %d", w.Code)
+	}
+	if row := lastSubscriptionLog(); row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: unknown" || row.TotalTokens != 9 {
+		t.Errorf("protected partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
+	}
+	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private","param":"not_for_logs"},"usage":{"input_tokens":8,"output_tokens":2}}}` + "\n\n"
+	beforeQuota := calls
+	for range 2 {
+		w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi"})
+		if w.Code != 429 || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), "not_for_logs") {
+			t.Fatalf("unexpected protected quota response: HTTP %d", w.Code)
+		}
+	}
+	if calls != beforeQuota+1 {
+		t.Fatal("streamed quota failure did not pause dispatch")
+	}
+	if w := request("GET", "/v1/models", "device", nil); strings.Contains(w.Body.String(), "personal") {
+		t.Error("paused subscription still advertised")
+	}
+	failure = ""
+	if err := m.Sync(t.Context()); err != nil || m.Status().Status != "connected" {
+		t.Fatal("explicit quota recheck failed", err)
+	}
 	beforeLimit := calls
 	rateLimited = true
 	input["input"] = sampleAddress

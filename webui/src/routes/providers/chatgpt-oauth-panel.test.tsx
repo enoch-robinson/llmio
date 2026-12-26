@@ -353,6 +353,22 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
     expect(screen.queryByText(/下次重试/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ["exhausted", "已达用量上限", false],
+    ["temporary", "订阅暂不可用", true],
+  ] as const)("区分订阅暂停与临时退避：%s", async (state, label, retry) => {
+    mocked.getChatgptStatus.mockResolvedValue(status({
+      connected: true, provider_id: 42, status: state,
+      retry_at: new Date(Date.now() + 60_000).toISOString(),
+      events: [{ time: "2026-12-22T10:00:00Z", action: "upstream_sse", code: "subscription_sharing_usage_unavailable" }],
+    }))
+    render(<ChatGptOAuthPanel />)
+    expect(await screen.findByText(label)).toBeInTheDocument()
+    expect(Boolean(screen.queryByText(/下次重试/))).toBe(retry)
+    expect(screen.getByText(/subscription_sharing_usage_unavailable/)).toBeInTheDocument()
+    if (!retry) expect(screen.getByRole("button", { name: "同步模型" })).toBeEnabled()
+  })
+
   it("刷新失败状态直接显示刷新凭据，不藏在更多操作里", async () => {
     mocked.getChatgptStatus.mockResolvedValue(
       status({ connected: true, provider_id: 42, status: "refresh_failed" })

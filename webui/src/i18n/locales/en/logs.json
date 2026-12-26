@@ -126,6 +126,8 @@
     "billing_total": "Total"
   },
   "bridge": {
+    "incomplete": "Response incomplete. Output may be partial.",
+    "subscription_drop": "The subscription request omitted {{field}}. This setting did not take effect.",
     "title": "Protocol Bridge",
     "upstream_type": "Upstream Protocol",
     "direction": "Direction",
@@ -140,6 +142,9 @@
       "dropped_empty_message": "A message left empty by the conversion was dropped",
       "defaulted_max_tokens": "max_tokens was missing, so a default was filled in (output may be truncated)",
       "dropped_seed": "The seed parameter was dropped",
+      "dropped_max_output_tokens": "ChatGPT subscriptions do not support max_output_tokens. This output limit was removed.",
+      "dropped_max_tokens": "ChatGPT subscriptions do not support max_tokens. This output limit was removed.",
+      "dropped_max_completion_tokens": "ChatGPT subscriptions do not support max_completion_tokens. This output limit was removed.",
       "dropped_user": "The user parameter was dropped",
       "dropped_top_k": "The top_k parameter was dropped",
       "dropped_thinking": "Thinking settings were dropped",

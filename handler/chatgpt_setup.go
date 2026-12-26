@@ -13,10 +13,11 @@ import (
 )
 
 type chatGPTSetupRequest struct {
-	Upstream     string `json:"upstream"`
-	Model        string `json:"model"`
-	Device       string `json:"device"`
-	AuthorizedAt string `json:"authorized_at"`
+	Upstream     string                           `json:"upstream"`
+	Model        string                           `json:"model"`
+	Device       string                           `json:"device"`
+	AuthorizedAt string                           `json:"authorized_at"`
+	Capabilities service.ChatGPTSetupCapabilities `json:"capabilities"`
 }
 
 const maxChatGPTSetupBodyBytes = 16 << 10
@@ -56,7 +57,7 @@ func SetupChatGPT(m *chatgpt.Manager) gin.HandlerFunc {
 		var result service.ChatGPTDeviceSetup
 		err = m.WithCatalog(authorizedAt, req.Upstream, func(providerID uint) error {
 			var setupErr error
-			result, setupErr = service.SetupChatGPTDevice(c.Request.Context(), providerID, req.Upstream, req.Model, req.Device)
+			result, setupErr = service.SetupChatGPTDeviceWithCapabilities(c.Request.Context(), providerID, req.Upstream, req.Model, req.Device, req.Capabilities)
 			return setupErr
 		})
 		if err != nil {

@@ -58,6 +58,25 @@ it("默认用上游 ID 和未占用名称，按需复制接入信息，关闭后
   expect(screen.queryByText("创建成功")).not.toBeInTheDocument();
 });
 
+it("只提交管理员确认的订阅能力，切换上游时重置", async () => {
+  const user = userEvent.setup();
+  const catalog = { ...status, models: [...status.models, { id: "gpt-other", name: "Other" }] };
+  render(<ChatgptQuickSetupDialog open status={catalog} onOpenChange={vi.fn()} />);
+  await screen.findByDisplayValue("ChatGPT-02");
+  const image = screen.getByRole("checkbox", { name: "图片输入" });
+  expect(image).not.toBeChecked();
+  await user.click(image);
+  await user.click(screen.getByRole("combobox"));
+  await user.click(screen.getByRole("option", { name: "Other" }));
+  expect(screen.getByRole("checkbox", { name: "图片输入" })).not.toBeChecked();
+  await user.click(screen.getByRole("checkbox", { name: "工具调用" }));
+  await user.click(screen.getByRole("checkbox", { name: "结构化输出" }));
+  await user.click(button("创建模型与密钥"));
+  expect(setupChatgpt).toHaveBeenCalledWith(expect.objectContaining({
+    upstream: "gpt-other", capabilities: { tool_call: false, image: false, structured_output: true },
+  }));
+});
+
 it("提示重名，模型映射冲突时保留输入", async () => {
   const user = userEvent.setup();
   vi.mocked(setupChatgpt).mockRejectedValueOnce(new Error("Model conflicts with existing configuration"));

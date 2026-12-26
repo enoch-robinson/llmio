@@ -98,7 +98,7 @@ func GetProviderModels(c *gin.Context) {
 	}
 	if provider.Type == consts.StyleChatGPT {
 		s := chatgpt.Default.Status()
-		if !s.Connected || s.ProviderID != provider.ID || s.Status == "restricted" || s.Status == "reauthorize" {
+		if !s.CatalogAvailable() || s.ProviderID != provider.ID {
 			common.BadRequest(c, "ChatGPT is not connected")
 			return
 		}
