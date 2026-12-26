@@ -22,6 +22,106 @@ import (
 
 type blockedAdmission struct{}
 
+type canceledAttempt struct {
+	status int
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (a *canceledAttempt) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.calls++
+	r.Body.Close()
+	if a.status == 0 {
+		a.cancel()
+		return nil, r.Context().Err()
+	}
+	return &http.Response{StatusCode: a.status, Header: make(http.Header), Body: io.NopCloser(a)}, nil
+}
+
+func (a *canceledAttempt) Read([]byte) (int, error) {
+	a.cancel()
+	return 0, context.Canceled
+}
+
+func TestBalanceChatMixedClientCancellation(t *testing.T) {
+	setupBalanceTestDB(t)
+	const proxy = "http://mixed-cancel.test.invalid"
+	client := providers.GetClient(proxy)
+	old := client.Transport
+	defer func() { client.Transport = old }()
+	protected := providers.ProtectedClient(proxy)
+	oldProtected := protected.Transport
+	defer func() { protected.Transport = oldProtected }()
+	cfg := privacy.Default()
+	cfg.Policies[0].Mode = "enforce"
+	e, err := privacy.Compile(cfg, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEngine := engine.Load()
+	defer engine.Store(oldEngine)
+	cases := []struct {
+		status                  int
+		stream, bridge, private bool
+	}{
+		{}, {status: 503}, {status: 200}, {status: 200, stream: true},
+		{status: 200, bridge: true}, {private: true},
+	}
+	for _, tc := range cases {
+		ctx, cancel := context.WithCancel(t.Context())
+		attempt := &canceledAttempt{status: tc.status, cancel: cancel}
+		client.Transport, protected.Transport = attempt, attempt
+		before, meta := newBalanceChatFixture(t, 1, "https://example.invalid")
+		before.raw = []byte(balanceTestBody)
+		before.Stream = tc.stream
+		meta.mixed, meta.generation = true, routeGeneration.Load()
+		p := meta.ProviderMap[1]
+		p.ID = 1
+		p.Proxy, p.ErrorMatcher = proxy, "unavailable"
+		if tc.bridge {
+			p.Type, p.ErrorMatcher = consts.StyleAnthropic, ""
+		}
+		if tc.private {
+			engine.Store(e)
+			if err := before.Protect(ctx, e.Match(42, before.Model)); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+		}
+		meta.ProviderMap[1] = p
+		res, _, logID, stop, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+		engine.Store(oldEngine)
+		if res != nil {
+			res.Body.Close()
+			stop(nil)
+			AbandonLog(logID)
+		}
+		cancel()
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
+			t.Errorf("%+v: err=%v calls=%d remaining=%d", tc, err, attempt.calls, len(meta.WeightItems))
+		}
+	}
+	if err := FlushLogWriter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var logs []models.ChatLog
+	if err := models.DB.Find(&logs).Error; err != nil || len(logs) != len(cases) {
+		t.Fatalf("cancel logs=%d err=%v", len(logs), err)
+	}
+	protectedLogs := 0
+	for _, row := range logs {
+		if row.Error == errClientCancelReason {
+			protectedLogs++
+		}
+		if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
+			t.Errorf("missing cancellation attribution: %s", row.Error)
+		}
+	}
+	if protectedLogs != 1 {
+		t.Errorf("expected one redacted cancellation, got %d", protectedLogs)
+	}
+}
+
 type slowRequestBuilder struct{ providers.OpenAI }
 
 func (p *slowRequestBuilder) BuildReq(ctx context.Context, h http.Header, model string, raw []byte) (*http.Request, error) {

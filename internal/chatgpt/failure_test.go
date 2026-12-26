@@ -180,6 +180,35 @@ func TestUpstreamFailureState(t *testing.T) {
 	}
 }
 
+func TestSubscriptionAmbiguous401RefreshesOnNextRequest(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	calls, refreshes := 0, 0
+	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+		refreshes++
+		c.AccessToken = "rotated-access"
+		return c, nil
+	}
+	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"invalid_token"},"usage":{}}`))}, nil
+		}
+		if r.Header.Get("Authorization") != "Bearer rotated-access" {
+			t.Error("reused rejected token")
+		}
+		return quotaTestResponse(quotaSSE("", `{"type":"response.completed","response":{"status":"completed","output":[]}}`), nil)(r)
+	})
+	if err := requestFailure(t, m); !errors.Is(err, ErrUnavailable) || CanFailover(err) || calls != 1 || refreshes != 0 {
+		t.Fatalf("ambiguous 401: calls=%d refreshes=%d err=%v", calls, refreshes, err)
+	}
+	if err := requestFailure(t, m); err != nil || calls != 2 || refreshes != 1 {
+		t.Fatalf("new request: calls=%d refreshes=%d err=%v", calls, refreshes, err)
+	}
+}
+
 func TestRejectedTokenNotReused(t *testing.T) {
 	m := testManager(t)
 	connect(t, m)

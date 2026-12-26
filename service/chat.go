@@ -249,7 +249,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// lastErr 透出，不依赖日志是否写成功。
 	fail := func(err error, currentLog models.ChatLog) {
 		if plan != nil {
-			err = errors.New("protected upstream attempt failed")
+			// Keep only a fixed attribution, never a URL or nested error.
+			if providersWithMeta.mixed && IsClientCancel(ctx, err) {
+				err = errors.New(errClientCancelReason)
+			} else {
+				err = errors.New("protected upstream attempt failed")
+			}
 		} else {
 			currentLog.BridgeNotes = bridgeNotes.String()
 		}
@@ -260,6 +265,17 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
 			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
 		}
+	}
+	// Mixed routes may terminate without another pass through the retry
+	// loop. Check the original request, not the per-attempt timeout, before
+	// classifying a canceled operation as an upstream or breaker failure.
+	requestStopped := func(stage ErrStage, log models.ChatLog) error {
+		if !providersWithMeta.mixed || ctx.Err() == nil {
+			return nil
+		}
+		err := MarkStage(stage, ctx, ctx.Err())
+		fail(err, log)
+		return err
 	}
 
 	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话��，
@@ -641,6 +657,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						// Activate prepared the privacy mapping but no POST was sent.
 						plan.Attempts--
 					}
+					if stopped := requestStopped(StageUpstreamRequest, log); stopped != nil {
+						return nil, nil, 0, nil, stopped
+					}
 					// Retry only an explicit pre-stream HTTP tier rejection. Reuse
 					// the bound grant, route, deadline and privacy checks. A failed
 					// SSE event (including an aggregate) never enters this branch.
@@ -719,6 +738,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 非 200 的每一次尝试到此终结——自愈重发或换下一家都会新开 attempt,
 				// 释放本次按请求包装的 context
 				cancelAttempt(nil)
+				if stopped := requestStopped(StageResponseStream, log); stopped != nil {
+					return nil, nil, 0, nil, stopped
+				}
 				if rerr != nil && plan == nil {
 					slog.Error("read body error", "error", rerr)
 				}
@@ -803,6 +825,11 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 
 			if provider.ErrorMatcher != "" && !strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
 				head, complete, readErr := sampleProviderResponse(res, before.Stream)
+				if stopped := requestStopped(StageResponseStream, log); stopped != nil {
+					res.Body.Close()
+					cancelAttempt(nil)
+					return nil, nil, 0, nil, stopped
+				}
 				if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched || readErr != nil {
 					res.Body.Close()
 					cancelAttempt(nil)
@@ -830,10 +857,13 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					res.Body = http.MaxBytesReader(nil, res.Body, 32<<20)
 				}
 				if err := bridgeResponse(translator, res, before.Stream, bridgeNotes); err != nil {
-					fail(fmt.Errorf("bridge response: %w", err), log)
-					balancer.Delete(id)
 					res.Body.Close()
 					cancelAttempt(nil)
+					if stopped := requestStopped(StageResponseStream, log); stopped != nil {
+						return nil, nil, 0, nil, stopped
+					}
+					fail(fmt.Errorf("bridge response: %w", err), log)
+					balancer.Delete(id)
 					if errors.Is(err, bridge.ErrInvalidResponse) {
 						return nil, nil, 0, nil, privacy.BadResponse
 					}
