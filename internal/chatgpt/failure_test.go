@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -40,6 +41,92 @@ func requestFailure(t *testing.T, m *Manager) error {
 		t.Error("unfiltered stream")
 	}
 	return err
+}
+
+func TestCanFailoverBeforeSubscriptionOutput(t *testing.T) {
+	const rejected = `{"error":{"code":"server_error"}}`
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		want       bool
+	}{
+		{"unavailable", rejected, 503, true},
+		{"message list", `{"error":{"message":["Unrecognized request argument supplied: top_k","fix it"]}}`, 503, true},
+		{"nested usage", `{"error":{"message":[{"usage":{}}]}}`, 503, false},
+		{"limited", "", 429, true},
+		{"empty server error", "", 503, false},
+		{"gateway timeout", rejected, 504, false},
+		{"validation", rejected, 400, false},
+		{"output", `{"output":["partial"],"error":{"code":"server_error"}}`, 503, false},
+		{"usage", `{"error":{"code":"server_error"},"usage":{}}`, 429, false},
+		{"duplicate", `{"error":{},"error":{}}`, 503, false},
+		{"sse", "data: " + rejected + "\n\n", 503, false},
+		{"truncated", rejected + strings.Repeat(" ", 16<<10), 503, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(t)
+			connect(t, m)
+			old := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			err := requestFailure(t, m)
+			if err == nil || CanFailover(err) != tc.want {
+				t.Fatalf("unexpected failover decision: %v", err)
+			}
+		})
+	}
+}
+
+func TestSubscriptionTimeoutBeforeTokenDispatch(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	if err := m.beginMutation(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer m.endMutation()
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected POST while waiting for token")
+		return nil, ErrResponse
+	})
+	tr := bindTest(t, m, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+	if _, err := tr.RoundTrip(req); !AdmissionDenied(err) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for token: %v", err)
+	}
+}
+
+func TestSubscriptionRefreshBackoffBeforeDispatch(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	m.mu.Lock()
+	m.refreshAfter = time.Now().Add(time.Minute)
+	m.data.Credentials.ExpiresAt = time.Now()
+	m.mu.Unlock()
+	if err := requestFailure(t, m); !errors.Is(err, ErrUnavailable) || !AdmissionDenied(err) {
+		t.Fatalf("pre-dispatch refresh backoff: %v", err)
+	}
+}
+
+func TestSubscriptionConnectionFailureReplay(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	for _, op := range []string{"dial", "read", "write"} {
+		http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
+			return nil, &net.OpError{Op: op, Err: io.ErrUnexpectedEOF}
+		})
+		err := requestFailure(t, m)
+		if !errors.Is(err, ErrUnavailable) || CanFailover(err) != (op == "dial") {
+			t.Errorf("unexpected failover for %s: %v", op, err)
+		}
+	}
 }
 
 func TestUpstreamFailureState(t *testing.T) {
@@ -90,6 +177,35 @@ func TestUpstreamFailureState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubscriptionAmbiguous401RefreshesOnNextRequest(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	calls, refreshes := 0, 0
+	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+		refreshes++
+		c.AccessToken = "rotated-access"
+		return c, nil
+	}
+	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"invalid_token"},"usage":{}}`))}, nil
+		}
+		if r.Header.Get("Authorization") != "Bearer rotated-access" {
+			t.Error("reused rejected token")
+		}
+		return quotaTestResponse(quotaSSE("", `{"type":"response.completed","response":{"status":"completed","output":[]}}`), nil)(r)
+	})
+	if err := requestFailure(t, m); !errors.Is(err, ErrUnavailable) || CanFailover(err) || calls != 1 || refreshes != 0 {
+		t.Fatalf("ambiguous 401: calls=%d refreshes=%d err=%v", calls, refreshes, err)
+	}
+	if err := requestFailure(t, m); err != nil || calls != 2 || refreshes != 1 {
+		t.Fatalf("new request: calls=%d refreshes=%d err=%v", calls, refreshes, err)
 	}
 }
 
@@ -377,6 +493,67 @@ func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 				t.Errorf("chat=%t stream=%t read=%v callback=%v slots=%d", chat, stream, err, observed, len(m.slots))
 			}
 		}
+	}
+}
+
+func TestSubscriptionRouteHealth(t *testing.T) {
+	m := testManager(t)
+	connect(t, m)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	for _, tc := range []struct {
+		name, event string
+		cancel      bool
+		want        string
+	}{
+		{"completed without counters", `{"type":"response.completed","response":{"status":"completed","output":[]}}`, false, "success"},
+		{"failed without counters", `{"type":"response.failed","response":{"error":{"code":"server_error"}}}`, false, "failure"},
+		{"top-level error", `{"type":"error","code":"server_error"}`, false, "failure"},
+		{"canceled before reading", `{"type":"error","code":"server_error"}`, true, ""},
+		{"invalid input", `{"type":"error","code":"context_length_exceeded"}`, false, ""},
+		{"unclassified", `{"type":"error","code":"unknown_error"}`, false, ""},
+		{"incomplete", `{"type":"response.incomplete","response":{"status":"incomplete"}}`, false, ""},
+		{"malformed completion", `{"type":"response.completed","response":{"status":"completed","output":42}}`, false, ""},
+		{"missing terminal", `{"type":"response.created"}`, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			http.DefaultTransport = mockHTTP(quotaTestResponse(quotaSSE("", tc.event), nil))
+			for _, chat := range []bool{false, true} {
+				for _, stream := range []bool{false, true} {
+					tr, err := m.Bind(m.Status().ProviderID, 1, "visible", chat, stream)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got string
+					ctx, cancel := context.WithCancel(t.Context())
+					ctx = WithRouteHealth(ctx, func(healthy bool) {
+						if healthy {
+							got += "success"
+						} else {
+							got += "failure"
+						}
+					})
+					req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+					res, err := tr.RoundTrip(req)
+					if err != nil {
+						cancel()
+						t.Fatal(err)
+					}
+					if got != "" {
+						t.Error("headers alone changed route health")
+					}
+					if tc.cancel {
+						cancel()
+					}
+					_, _ = io.Copy(io.Discard, res.Body) // aggregate failures return a read error
+					res.Body.Close()
+					cancel()
+					if got != tc.want {
+						t.Errorf("chat=%t stream=%t: health=%q want %q", chat, stream, got, tc.want)
+					}
+				}
+			}
+		})
 	}
 }
 

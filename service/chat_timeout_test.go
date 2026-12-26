@@ -13,9 +13,199 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
+	"github.com/atopos31/llmio/providers"
 	"gorm.io/gorm"
 )
+
+type blockedAdmission struct{}
+
+type canceledAttempt struct {
+	status int
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (a *canceledAttempt) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.calls++
+	r.Body.Close()
+	if a.status == 0 {
+		a.cancel()
+		return nil, r.Context().Err()
+	}
+	return &http.Response{StatusCode: a.status, Header: make(http.Header), Body: io.NopCloser(a)}, nil
+}
+
+func (a *canceledAttempt) Read([]byte) (int, error) {
+	a.cancel()
+	return 0, context.Canceled
+}
+
+func TestBalanceChatMixedClientCancellation(t *testing.T) {
+	setupBalanceTestDB(t)
+	const proxy = "http://mixed-cancel.test.invalid"
+	client := providers.GetClient(proxy)
+	old := client.Transport
+	defer func() { client.Transport = old }()
+	protected := providers.ProtectedClient(proxy)
+	oldProtected := protected.Transport
+	defer func() { protected.Transport = oldProtected }()
+	cfg := privacy.Default()
+	cfg.Policies[0].Mode = "enforce"
+	e, err := privacy.Compile(cfg, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEngine := engine.Load()
+	defer engine.Store(oldEngine)
+	cases := []struct {
+		status                          int
+		stream, bridge, private, revoke bool
+	}{
+		{}, {status: 503}, {status: 200}, {status: 200, stream: true},
+		{status: 200, bridge: true}, {private: true},
+		{private: true, revoke: true},
+	}
+	for _, tc := range cases {
+		ctx, cancel := context.WithCancel(t.Context())
+		parent := ctx
+		var release func()
+		attempt := &canceledAttempt{status: tc.status, cancel: cancel}
+		client.Transport, protected.Transport = attempt, attempt
+		before, meta := newBalanceChatFixture(t, 1, "https://example.invalid")
+		before.raw = []byte(balanceTestBody)
+		before.Stream = tc.stream
+		meta.mixed, meta.generation = true, routeGeneration.Load()
+		p := meta.ProviderMap[1]
+		p.ID = 1
+		p.Proxy, p.ErrorMatcher = proxy, "unavailable"
+		if tc.bridge {
+			p.Type, p.ErrorMatcher = consts.StyleAnthropic, ""
+		}
+		if tc.private {
+			engine.Store(e)
+			if err := before.Protect(ctx, e.Match(42, before.Model)); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			revokeDispatch()
+			ctx, release, err = DispatchContext(parent, before.plan)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			if tc.revoke {
+				attempt.cancel = func() {
+					revokeDispatch()
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+						t.Error("policy change did not stop dispatch")
+					}
+				}
+			}
+		}
+		meta.ProviderMap[1] = p
+		res, _, logID, stop, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+		if release != nil {
+			release()
+		}
+		parentErr := parent.Err()
+		engine.Store(oldEngine)
+		if res != nil {
+			res.Body.Close()
+			stop(nil)
+			AbandonLog(logID)
+		}
+		cancel()
+		if tc.revoke {
+			if parentErr != nil || !errors.Is(err, privacy.Unavailable) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
+				t.Errorf("policy revocation: parent=%v err=%v calls=%d remaining=%d", parentErr, err, attempt.calls, len(meta.WeightItems))
+			}
+			continue
+		}
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
+			t.Errorf("%+v: err=%v calls=%d remaining=%d", tc, err, attempt.calls, len(meta.WeightItems))
+		}
+	}
+	if err := FlushLogWriter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var logs []models.ChatLog
+	if err := models.DB.Find(&logs).Error; err != nil || len(logs) != len(cases) {
+		t.Fatalf("cancel logs=%d err=%v", len(logs), err)
+	}
+	protectedLogs, revokedLogs := 0, 0
+	for _, row := range logs {
+		if row.Error == privacy.Unavailable.Code {
+			revokedLogs++
+			continue
+		}
+		if row.Error == errClientCancelReason {
+			protectedLogs++
+		}
+		if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
+			t.Errorf("missing cancellation attribution: %s", row.Error)
+		}
+	}
+	if protectedLogs != 1 || revokedLogs != 1 {
+		t.Errorf("redacted cancellations=%d policy revocations=%d, want one each", protectedLogs, revokedLogs)
+	}
+}
+
+type slowRequestBuilder struct{ providers.OpenAI }
+
+func (p *slowRequestBuilder) BuildReq(ctx context.Context, h http.Header, model string, raw []byte) (*http.Request, error) {
+	time.Sleep(1050 * time.Millisecond) // consume the one-second budget before Do
+	return p.OpenAI.BuildReq(ctx, h, model, raw)
+}
+
+func TestBalanceChatPrivacyDeadlineDuringBuild(t *testing.T) {
+	setupBalanceTestDB(t)
+	cfg := privacy.Default()
+	cfg.Policies[0].Mode = "enforce"
+	e, err := privacy.Compile(cfg, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := engine.Swap(e)
+	defer engine.Store(old)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POST sent after the preparation deadline")
+	}))
+	defer up.Close()
+	before, meta := newBalanceChatFixture(t, 1, up.URL)
+	p := e.Match(42, before.Model)
+	before.raw = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+	if err := before.Protect(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	meta.mixed, meta.TimeOut, meta.generation = true, 1, routeGeneration.Load()
+	provider := meta.ProviderMap[1]
+	provider.ID = 1
+	meta.ProviderMap[1] = provider
+	meta.ParsedProviders = map[uint]providers.Provider{1: &slowRequestBuilder{providers.OpenAI{BaseURL: up.URL}}}
+	_, _, _, _, err = BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil || !strings.Contains(err.Error(), "retry time out") || p.Attempts != 0 {
+		t.Fatalf("preparation timeout: attempts=%d err=%v", p.Attempts, err)
+	}
+}
+
+func (blockedAdmission) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, chatgpt.ErrBusy
+}
+
+func TestDoWithHeaderTimeoutBeforeDispatch(t *testing.T) {
+	client := &http.Client{Transport: blockedAdmission{}}
+	req, _ := http.NewRequest(http.MethodPost, "https://example.invalid", nil)
+	_, _, err := doWithHeaderTimeout(t.Context(), client, req, time.Millisecond)
+	if !errors.Is(err, errResponseHeaderTimeout) || !errors.Is(err, errAdmissionTimeout) || chatgpt.CanFailover(err) {
+		t.Fatalf("local admission timed out before POST: %v", err)
+	}
+}
 
 // TestDoWithHeaderTimeoutFires 验证:响应头超过预算未到达时返回 errResponseHeaderTimeout,
 // 而不是与客户端断开难以区分的 context.Canceled。

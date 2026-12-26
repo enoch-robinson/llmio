@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/internal/planbridge"
+	"github.com/atopos31/llmio/internal/replay"
 )
 
 var (
@@ -100,37 +101,8 @@ func (m *Manager) observeFast(t *boundTransport, status, retry string) {
 // usage, output, duplicate fields or contradictory signals are ambiguous.
 // Struct decoding alone merges duplicate objects and folds key case.
 func plainRejection(raw []byte) bool {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	take := func(want json.Token) bool {
-		token, err := d.Token()
-		return err == nil && token == want
-	}
-	if !take(json.Delim('{')) || !take("error") || !take(json.Delim('{')) {
-		return false
-	}
-	fields := make(map[string]string, 4)
-	for d.More() {
-		key, err := d.Token()
-		if err != nil {
-			return false
-		}
-		switch key {
-		case "code", "type", "param", "message":
-		default:
-			return false
-		}
-		name := key.(string)
-		if _, duplicate := fields[name]; duplicate {
-			return false
-		}
-		value, err := d.Token()
-		text, ok := value.(string)
-		if err != nil || !ok {
-			return false
-		}
-		fields[name] = text
-	}
-	if !take(json.Delim('}')) || !take(json.Delim('}')) || d.Decode(new(any)) != io.EOF {
+	fields, ok := replay.StrictError(raw)
+	if !ok {
 		return false
 	}
 	code, kind := fields["code"], fields["type"]

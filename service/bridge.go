@@ -48,18 +48,23 @@ func TranslatorFor(clientStyle, upstreamStyle string) *bridge.Translator {
 	return translator
 }
 
-// ServableTypes 返回能服务该客户端协议的提供商类型：本协议的，加上可转换协议作为兜底。
-//
-// 模型列表端点用它——Claude Code 靠它发现模型，只列本协议的会让"只有 OpenAI 上游"的
-// 模型在 Anthropic 客户端里根本看不见，用户以为模型没配。openai-res 与 gemini 不参与
-// 互转，原样返回。
+// ServableTypes 用于公共模型目录。OpenAI 的列表合并 Chat 与 Responses，
+// 但两种协议不互转，派发和分协议的模型菜单必须使用 inferenceTypes。
 func ServableTypes(style string) []string {
+	return providerTypes(style, true)
+}
+
+func inferenceTypes(style string) []string {
+	return providerTypes(style, false)
+}
+
+func providerTypes(style string, combinedCatalog bool) []string {
 	types := []string{style}
 	if style == consts.StyleOpenAI || style == consts.StyleOpenAIRes {
 		types = append(types, consts.StyleChatGPT)
 	}
 	// openai 客户端的模型列表一直与 openai-res 共用（见 handler.OpenAIModelsHandler）
-	if style == consts.StyleOpenAI {
+	if combinedCatalog && style == consts.StyleOpenAI {
 		types = append(types, consts.StyleOpenAIRes)
 	}
 	for _, other := range []string{consts.StyleOpenAI, consts.StyleAnthropic} {
@@ -73,16 +78,19 @@ func ServableTypes(style string) []string {
 	return slices.Compact(types)
 }
 
-// preferDirect 在候选里挑出本协议的提供商；一个都没有时才退回全部（即借用可转换协议
-// 的那些）。转换只在"这个模型下没人说客户端的话"时发生，行为可预期。
+// ChatGPT has its own adapter for both OpenAI endpoints. It shares the pool
+// with same-protocol API routes without displacing other usable converters
+// when no same-protocol API exists.
 func preferDirect(providers []models.Provider, style string) []models.Provider {
-	direct := make([]models.Provider, 0, len(providers))
+	var direct []models.Provider
+	hasDirect := false
 	for _, p := range providers {
-		if p.Type == style {
+		if p.Type == style || p.Type == consts.StyleChatGPT {
 			direct = append(direct, p)
+			hasDirect = hasDirect || p.Type == style
 		}
 	}
-	if len(direct) > 0 {
+	if hasDirect {
 		return direct
 	}
 	return providers

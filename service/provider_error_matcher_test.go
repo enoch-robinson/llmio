@@ -1,6 +1,21 @@
 package service
 
-import "testing"
+import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestErrorMatcherChunkedSample(t *testing.T) {
+	const body = `{"error":"rejected"}`
+	res := &http.Response{ContentLength: -1, Body: io.NopCloser(strings.NewReader(body))}
+	head, complete, err := sampleProviderResponse(res, true)
+	defer res.Body.Close()
+	if err != nil || !complete || string(head) != body {
+		t.Fatalf("chunked error sample: complete=%t err=%v", complete, err)
+	}
+}
 
 func TestSplitProviderErrorMatchers(t *testing.T) {
 	got := splitProviderErrorMatchers("\"status\":\"439\";\n\"status\": \"500\"；API Token has expired")

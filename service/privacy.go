@@ -427,14 +427,7 @@ func UpdateRouteWithTier(ctx context.Context, id uint, updates models.ModelWithP
 				return err
 			}
 		}
-		if !moving {
-			return nil
-		}
-		modelID := updates.ModelID
-		if modelID == 0 {
-			modelID = current.ModelID
-		}
-		return checkSubscriptionRoutes(tx, modelID)
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -572,7 +565,7 @@ func restrictRoutes(meta *ProvidersWithMeta, p *privacy.Plan, style string) erro
 	}
 	if direct && (meta.preferDirect == nil || *meta.preferDirect) {
 		for id, link := range meta.ModelWithProviderMap {
-			if meta.ProviderMap[link.ProviderID].Type != style {
+			if typ := meta.ProviderMap[link.ProviderID].Type; typ != style && typ != consts.StyleChatGPT {
 				delete(meta.WeightItems, id)
 				delete(meta.BackupWeightItems, id)
 			}
@@ -865,7 +858,8 @@ func DispatchContext(parent context.Context, p *privacy.Plan) (context.Context, 
 	if p.Engine != PrivacyEngine() || dispatch.ctx == nil {
 		return nil, nil, privacy.Unavailable
 	}
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(dispatch.ctx, cancel)
-	return ctx, func() { stop(); cancel() }, nil
+	// Revoking a dispatch is not a disconnect of the parent HTTP request.
+	ctx, cancel := context.WithCancelCause(parent)
+	stop := context.AfterFunc(dispatch.ctx, func() { cancel(privacy.Unavailable) })
+	return ctx, func() { stop(); cancel(nil) }, nil
 }

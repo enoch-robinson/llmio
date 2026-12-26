@@ -225,7 +225,7 @@ func TestGetOpenCodeModelsUsesKeyAuthorizationAndProtocolDiscovery(t *testing.T)
 	if got, want := sortedNames(allResp.Data.Responses), []string{"responses-only", "shared"}; !slices.Equal(got, want) {
 		t.Fatalf("responses models = %v, want %v", got, want)
 	}
-	if got, want := sortedNames(allResp.Data.Chat), []string{"chat-only", "shared"}; !slices.Equal(got, want) {
+	if got, want := sortedNames(allResp.Data.Chat), []string{"chat-only", "mixed-subscription", "shared"}; !slices.Equal(got, want) {
 		t.Fatalf("chat models = %v, want %v", got, want)
 	}
 
@@ -239,7 +239,7 @@ func TestGetOpenCodeModelsUsesKeyAuthorizationAndProtocolDiscovery(t *testing.T)
 	if got, want := sortedNames(restrictedResp.Data.Responses), []string{"responses-only"}; !slices.Equal(got, want) {
 		t.Fatalf("restricted responses models = %v, want %v", got, want)
 	}
-	if got, want := sortedNames(restrictedResp.Data.Chat), []string{"chat-only"}; !slices.Equal(got, want) {
+	if got, want := sortedNames(restrictedResp.Data.Chat), []string{"chat-only", "mixed-subscription"}; !slices.Equal(got, want) {
 		t.Fatalf("restricted chat models = %v, want %v", got, want)
 	}
 	for _, secret := range []string{"sk-secret-allow-all", "sk-secret-device"} {

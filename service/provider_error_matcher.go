@@ -1,9 +1,32 @@
 package service
 
 import (
+	"bytes"
+	"io"
+	"net/http"
 	"strings"
 	"unicode"
 )
+
+// sampleProviderResponse restores every sampled byte for normal forwarding.
+// A prefix match alone cannot establish that the entire response is an error.
+func sampleProviderResponse(res *http.Response, stream bool) (head []byte, complete bool, err error) {
+	if stream {
+		// Mislabelled streams must not wait for the full sample limit.
+		sampler := newPrefixSampler(res.Body, errorMatcherSampleLimit)
+		head = sampler.Sample(errorMatcherStreamBudget, errorMatcherStreamSettle)
+		res.Body = sampler
+		complete = sampler.sampledEOF()
+	} else {
+		head, err = io.ReadAll(io.LimitReader(res.Body, errorMatcherSampleLimit))
+		if err != nil {
+			return nil, false, err
+		}
+		complete = len(head) < errorMatcherSampleLimit
+	}
+	res.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(head), res.Body), Closer: res.Body}
+	return head, complete, nil
+}
 
 func splitProviderErrorMatchers(raw string) []string {
 	if strings.TrimSpace(raw) == "" {

@@ -65,13 +65,27 @@ func AdaptWithOptions(body io.ReadCloser, chat, stream, includeUsage bool, onFai
 // AdaptWithTier also reports a known service tier from the first validated
 // terminal event. Missing or unrecognized tiers never trigger onTier.
 func AdaptWithTier(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(AggregateUsage), onTier func(string)) io.ReadCloser {
+	return AdaptWithObserver(body, chat, stream, includeUsage, ResponseObserver{
+		OnFailure: onFailure, OnIncomplete: onIncomplete, OnUsage: onUsage, OnTier: onTier,
+	})
+}
+
+// ResponseObserver receives upstream metadata as the response is read. Only
+// a validated, successfully adapted completion triggers OnCompleted, even
+// when the server omits usage or the service tier.
+type ResponseObserver struct {
+	OnFailure    func(code, param string)
+	OnIncomplete func(reason string)
+	OnUsage      func(AggregateUsage)
+	OnTier       func(string)
+	OnCompleted  func()
+}
+
+func AdaptWithObserver(body io.ReadCloser, chat, stream, includeUsage bool, observer ResponseObserver) io.ReadCloser {
 	a := newAdapter(body, chat, stream)
 	a.includeUsage = includeUsage
 	a.lp.normalize = true
-	a.onFailure = onFailure
-	a.onIncomplete = onIncomplete
-	a.onUsage = onUsage
-	a.onTier = onTier
+	a.observer = observer
 	return a
 }
 
@@ -198,10 +212,7 @@ const (
 type adapter struct {
 	legacy       bool // Adapt preserves the older framing and usage contract.
 	includeUsage bool
-	onFailure    func(code, param string)
-	onIncomplete func(reason string)
-	onUsage      func(AggregateUsage)
-	onTier       func(string)
+	observer     ResponseObserver
 	tier         string
 
 	src    io.ReadCloser
@@ -556,8 +567,8 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	if !failed && (decodeErr != nil || ev.Type != "" && ev.Type != name || !hasResult) {
 		return terminalEvent{invalid: true}
 	}
-	fail, incomplete := a.onFailure, a.onIncomplete
-	a.onFailure, a.onIncomplete = nil, nil
+	fail, incomplete := a.observer.OnFailure, a.observer.OnIncomplete
+	a.observer.OnFailure, a.observer.OnIncomplete = nil, nil
 	rawTier := r.Tier
 	if !rawPresent(rawTier) {
 		rawTier = ev.Tier
@@ -565,20 +576,24 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	value, _ := rawString(rawTier)
 	a.tier = normalizeTier(value)
 	if decodeErr != nil || ev.Type != "" && ev.Type != name || rawPresent(r.Output) && !bytes.HasPrefix(r.Output, []byte("[")) {
+		// Responses passthrough does not decode output items. A malformed
+		// envelope is not evidence of recovery, even with status=completed.
+		a.observer.OnCompleted = nil
 		a.tier = ""
 	}
 	// Meter before downstream aggregation loses event-level fields or hides
 	// missing counters. Chat streams meter their final usage in emitUsage.
-	if (!a.chat || !a.stream) && a.onUsage != nil {
+	if (!a.chat || !a.stream) && a.observer.OnUsage != nil {
 		var u responseUsage
 		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
-			a.onUsage(*aggregateUsageFrom(&u))
+			a.observer.OnUsage(*aggregateUsageFrom(&u))
 		}
-		a.onUsage = nil
+		a.observer.OnUsage = nil
 	}
 	event := terminalEvent{seen: true}
 	switch {
 	case failed:
+		a.observer.OnCompleted = nil
 		event.failure = "response.failed"
 		if name == "error" {
 			event.failure = name
@@ -598,8 +613,9 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
 			event.usage = &u
 		}
-		a.reportTier() // The served tier and billed usage are independent.
+		a.reportTerminal() // The served tier and billed usage are independent.
 	case name == "response.incomplete" || r.Status == "incomplete":
+		a.observer.OnCompleted = nil
 		if incomplete != nil {
 			incomplete(cmp.Or(r.Details.Reason, ev.Details.Reason))
 		}
@@ -608,11 +624,15 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 }
 
 // Success must survive the mode-specific decoder before it becomes evidence.
-func (a *adapter) reportTier() {
-	if a.onTier != nil && a.tier != "" {
-		a.onTier(a.tier)
+func (a *adapter) reportTerminal() {
+	if a.observer.OnCompleted != nil {
+		a.observer.OnCompleted()
+		a.observer.OnCompleted = nil
 	}
-	a.onTier = nil
+	if a.observer.OnTier != nil && a.tier != "" {
+		a.observer.OnTier(a.tier)
+	}
+	a.observer.OnTier = nil
 }
 
 // Error payloads
@@ -780,7 +800,7 @@ func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	if event.seen {
 		a.ptTerminal = true
 		if event.failure == "" {
-			a.reportTier()
+			a.reportTerminal()
 		}
 	}
 	if event.failure == "" {
@@ -1291,7 +1311,7 @@ func (c *chatStream) finish(reason string) {
 		c.emitFailure(errMsgToolIncomplete, "")
 		return
 	}
-	c.a.reportTier()
+	c.a.reportTerminal()
 	for _, t := range c.tools {
 		c.maybeStartTool(t)
 	}
@@ -1317,7 +1337,7 @@ func (c *chatStream) emitUsage() {
 	}
 	c.usageEmitted = true
 	u := c.usage
-	if c.a.onUsage != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
+	if c.a.observer.OnUsage != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
 		usage := AggregateUsage{
 			InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, TotalTokens: u.TotalTokens,
 			CacheUnreported: u.PromptTokensDetails == nil,
@@ -1325,7 +1345,7 @@ func (c *chatStream) emitUsage() {
 		if u.PromptTokensDetails != nil {
 			usage.CachedTokens = max(0, u.PromptTokensDetails.CachedTokens)
 		}
-		c.a.onUsage(usage)
+		c.a.observer.OnUsage(usage)
 	}
 	if c.a.legacy || c.a.includeUsage {
 		c.emitChunk(chatDelta{}, nil, u)
@@ -2306,7 +2326,7 @@ func (a *adapter) finalizeAggregate() {
 			return
 		}
 		a.pending = append(a.pending[:0], b...)
-		a.reportTier()
+		a.reportTerminal()
 		return
 	}
 	if len(a.agg.finalResponse) > 0 {
@@ -2316,7 +2336,7 @@ func (a *adapter) finalizeAggregate() {
 			return
 		}
 		a.pending = append(a.pending[:0], trimmed...)
-		a.reportTier()
+		a.reportTerminal()
 		return
 	}
 	b, err := a.agg.buildResponsesFallback()
@@ -2325,7 +2345,7 @@ func (a *adapter) finalizeAggregate() {
 		return
 	}
 	a.pending = append(a.pending[:0], b...)
-	a.reportTier()
+	a.reportTerminal()
 }
 
 func (s *aggregateState) buildResponsesFallback() ([]byte, error) {

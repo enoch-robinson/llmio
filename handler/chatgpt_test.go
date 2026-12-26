@@ -223,6 +223,24 @@ func TestChatGPTGateway(t *testing.T) {
 			if !local && bytes.Contains(raw, []byte(sampleAddress)) {
 				t.Fatal("unredacted personal data reached the subscription")
 			}
+			if failure == mixedUnavailable {
+				return &http.Response{Request: req, StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
+			}
+			if failure == mixedPartial {
+				r, w := io.Pipe()
+				go func() {
+					defer w.Close()
+					_, _ = io.WriteString(w, mixedPartial)
+					<-req.Context().Done()
+				}()
+				return &http.Response{Request: req, StatusCode: 200, Header: make(http.Header), Body: r}, nil
+			}
+			if failure == mixedFastLimit {
+				return &http.Response{Request: req, StatusCode: 429, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
+			}
+			if failure == mixedTierRejected {
+				return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
+			}
 			if rejectFast && tier == "fast" {
 				if strings.HasPrefix(failure, `{"error":`) {
 					return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
@@ -323,6 +341,7 @@ func TestChatGPTGateway(t *testing.T) {
 			}
 		}
 		testFastGateway(t, request, s.AuthorizedAt, out.Data.Key, &tiers, &rejectFast, &failure)
+		testMixedGateway(t, router, request, s.ProviderID, out.Data.Key, &tiers, &failure)
 		return
 	}
 	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
@@ -494,23 +513,29 @@ func TestChatGPTGateway(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"choices"`) {
 		t.Fatalf("chat aggregation failed: %d %.150s", w.Code, w.Body.String())
 	}
-	// A paid association on a different protocol cannot become an implicit
-	// fallback even if the plan association is disabled or lacks a capability.
+	// The ordinary association makes the model available to administrators
+	// without expanding the scope of restricted device keys.
 	paid := models.ModelWithProvider{ModelID: 1, ProviderID: 1, ProviderModel: "paid", Status: new(true), Weight: 1, ToolCall: new(true)}
 	if err := models.DB.Create(&paid).Error; err != nil {
 		t.Fatal(err)
 	}
 	service.InvalidateModelRouteCache()
-	for _, key := range []string{"device", "broad", "administrator"} {
-		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
-			t.Errorf("mixed model advertised to %s", key)
+	for _, key := range []string{"device", "broad", "administrator", "other"} {
+		want := 1
+		if key == "other" {
+			want = 0
+		}
+		if w := request("GET", "/v1/models", key, nil); w.Code != 200 || strings.Count(w.Body.String(), `"id":"personal"`) != want {
+			t.Errorf("incorrect mixed model visibility for %s", key)
 		}
 	}
-	if list, err := service.ModelsByTypes(t.Context(), consts.StyleOpenAI); err != nil || len(list) != 0 {
-		t.Errorf("mixed model in configuration options: count=%d err=%v", len(list), err)
+	for _, style := range []string{consts.StyleOpenAI, consts.StyleChatGPT} {
+		if list, err := service.ModelsByTypes(t.Context(), style); err != nil || len(list) != 1 || list[0].Name != "personal" {
+			t.Errorf("mixed model missing from %s configuration options: count=%d err=%v", style, len(list), err)
+		}
 	}
-	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != 4 {
-		t.Fatal("mixed route must fail closed")
+	if w := request("POST", "/v1/responses", "other", input); w.Code != 403 || calls != 4 {
+		t.Fatal("unauthorized mixed route")
 	}
 	if err := models.DB.Delete(&paid).Error; err != nil {
 		t.Fatal(err)
@@ -811,6 +836,11 @@ func TestChatGPTGateway(t *testing.T) {
 	if err := m.Sync(t.Context()); err != nil || m.Status().Status != "connected" {
 		t.Fatal("explicit quota recheck failed", err)
 	}
+	beforeMixed := calls
+	testProtectedMixedGateway(t, request, sampleAddress, &failure)
+	if calls != beforeMixed+2 {
+		t.Fatal("expected two protected subscription POSTs before local Fast suspension")
+	}
 	beforeLimit := calls
 	rateLimited = true
 	input["input"] = sampleAddress
@@ -865,15 +895,11 @@ func TestMixedRouteWrites(t *testing.T) {
 	if err := models.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	// Disabled associations must still prevent accidental paid fallback.
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("status", false).Error; err != nil {
-		t.Fatal(err)
-	}
 	body := map[string]any{"model_id": 1, "provider_id": p.ID, "provider_name": "plan-model", "weight": 1}
 	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
 	CreateModelProvider(c)
-	if !strings.Contains(w.Body.String(), `"code":400`) {
-		t.Error("mixed create not rejected")
+	if !strings.Contains(w.Body.String(), `"code":200`) {
+		t.Error("mixed create failed")
 	}
 	plan := models.Model{Name: "plan-only"}
 	if err := models.DB.Create(&plan).Error; err != nil {
@@ -883,19 +909,25 @@ func TestMixedRouteWrites(t *testing.T) {
 	if err := service.CreateRoute(t.Context(), &route); err != nil {
 		t.Fatal(err)
 	}
+	backup := models.ModelWithProvider{ModelID: plan.ID, ProviderID: 1, ProviderModel: "paid", Backup: new(true), Status: new(true), Weight: 1}
+	if err := service.CreateRoute(t.Context(), &backup); err != nil {
+		t.Fatalf("paid backup on subscription: %v", err)
+	}
+	var saved models.ModelWithProvider
+	if err := models.DB.First(&saved, backup.ID).Error; err != nil || saved.ModelID != plan.ID || saved.ProviderID != 1 || saved.Backup == nil || !*saved.Backup {
+		t.Fatalf("paid backup not persisted: %v", err)
+	}
+	body["provider_name"] = "moved"
 	c, w = jsonCtx(t, http.MethodPut, "/api/model-providers", body)
 	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(route.ID))}}
 	UpdateModelProvider(c)
-	if !strings.Contains(w.Body.String(), `"code":400`) {
-		t.Error("mixed move not rejected")
+	if !strings.Contains(w.Body.String(), `"code":200`) {
+		t.Error("mixed move failed")
 	}
-	var n int64
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=?", p.ID).Count(&n).Error; err != nil || n != 0 {
-		t.Fatalf("mixed associations persisted: %d err=%v", n, err)
-	}
-	backup := models.ModelWithProvider{ModelID: plan.ID, ProviderID: 1, ProviderModel: "paid", Backup: new(true)}
-	if err := service.CreateRoute(t.Context(), &backup); err != service.ErrMixedSubscription {
-		t.Fatalf("paid backup on subscription: %v", err)
+	var rows []models.ModelWithProvider
+	if err := models.DB.Where("model_id=1 AND provider_id=?", p.ID).Order("id").Find(&rows).Error; err != nil || len(rows) != 2 ||
+		rows[0].ProviderModel != "plan-model" || rows[1].ID != route.ID || rows[1].ProviderModel != "moved" {
+		t.Fatalf("mixed create/move not persisted: count=%d err=%v", len(rows), err)
 	}
 	if err := service.UpdateRoute(t.Context(), route.ID, models.ModelWithProvider{ModelID: 1, ProviderID: 1}); err != nil {
 		t.Fatalf("ordinary provider move failed: %v", err)

@@ -66,6 +66,15 @@ func BalancerWrapperBreaker(balancer Balancer) *Breaker {
 	return &Breaker{Balancer: balancer}
 }
 
+// Skip removes an ineligible candidate for this request only. Local admission
+// and per-tier limits are not evidence that the entire route is unhealthy.
+func Skip(b Balancer, key uint) {
+	if breaker, ok := b.(*Breaker); ok {
+		b = breaker.Balancer
+	}
+	b.Delete(key)
+}
+
 // Pop 跳过熔断中的节点：冷却到期的 Open 在锁内迁移为 HalfOpen 并放行探测。
 func (b *Breaker) Pop() (uint, error) {
 	var skipped map[uint]struct{}
@@ -106,16 +115,18 @@ func (b *Breaker) allow(key uint) bool {
 }
 
 func (b *Breaker) Delete(key uint) {
-	b.failCountAdd(key)
+	b.RecordFailure(key)
 	b.Balancer.Delete(key)
 }
 
 func (b *Breaker) Reduce(key uint) {
-	b.failCountAdd(key)
+	b.RecordFailure(key)
 	b.Balancer.Reduce(key)
 }
 
-func (b *Breaker) failCountAdd(key uint) {
+// RecordFailure updates route health without changing the current request's
+// candidates. A terminal stream failure can only affect future requests.
+func (b *Breaker) RecordFailure(key uint) {
 	node := getNode(key)
 	if node == nil {
 		return

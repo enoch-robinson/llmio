@@ -88,7 +88,7 @@ func validChatGPTSetupString(value string, maxRunes int) bool {
 	return true
 }
 
-// SetupChatGPTDevice creates (or reuses) the dedicated ChatGPT-only logical
+// SetupChatGPTDevice creates (or reuses) a logical
 // model and route, then creates a device Auth Key explicitly limited to that
 // model. The whole database change runs in one transaction; cache invalidation
 // happens only after commit. The caller must already hold the ChatGPT manager
@@ -222,29 +222,21 @@ func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, 
 	if err := tx.Create(&route).Error; err != nil {
 		return fmt.Errorf("create ChatGPT route: %w", err)
 	}
-	if err := checkSubscriptionRoutes(tx, model.ID); err != nil {
-		if errors.Is(err, ErrMixedSubscription) {
-			return ErrChatGPTRouteConflict
-		}
-		return fmt.Errorf("validate ChatGPT route: %w", err)
-	}
 	return nil
 }
 
-// validateExistingChatGPTRoute allows adding another device only when the
-// existing model already has exactly one active, non-backup route to the same
-// ChatGPT provider and upstream model. Any paid, disabled, backup, duplicate,
-// or differently mapped association blocks setup instead of being overwritten.
+// Reuse only an unambiguous mapping for the connected account. Other providers
+// participate in normal model routing; setup neither adds to nor edits them.
 func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstream, policy string) error {
 	var routes []models.ModelWithProvider
-	if err := tx.Where("model_id = ?", modelID).Order("id ASC").Find(&routes).Error; err != nil {
+	if err := tx.Where("model_id = ? AND provider_id = ?", modelID, providerID).Limit(2).Find(&routes).Error; err != nil {
 		return fmt.Errorf("load ChatGPT route: %w", err)
 	}
 	if len(routes) != 1 {
 		return ErrChatGPTRouteConflict
 	}
 	route := routes[0]
-	if route.ProviderID != providerID || route.ProviderModel != upstream {
+	if route.ProviderModel != upstream {
 		return ErrChatGPTRouteConflict
 	}
 	switch policy {
@@ -262,12 +254,6 @@ func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstrea
 	}
 	if route.Backup != nil && *route.Backup {
 		return ErrChatGPTRouteUnavailable
-	}
-	if err := checkSubscriptionRoutes(tx, modelID); err != nil {
-		if errors.Is(err, ErrMixedSubscription) {
-			return ErrChatGPTRouteConflict
-		}
-		return fmt.Errorf("validate ChatGPT route: %w", err)
 	}
 	return nil
 }

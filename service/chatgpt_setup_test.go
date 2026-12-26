@@ -349,6 +349,26 @@ func TestSetupChatGPTDeviceReusesUniqueUsableRouteForAnotherDevice(t *testing.T)
 	}
 }
 
+func TestSetupChatGPTDeviceReusesMixedModelWithoutChangingRoutes(t *testing.T) {
+	db := setupChatGPTSetupDB(t)
+	sub := seedSetupProvider(t, db, "subscription", consts.StyleChatGPT)
+	api := seedSetupProvider(t, db, "api", consts.StyleOpenAI)
+	m, _ := seedSetupModelRoute(t, db, "shared", sub.ID, "upstream", true, false)
+	other := models.ModelWithProvider{ModelID: m.ID, ProviderID: api.ID, ProviderModel: "api-model", Weight: 7, Status: new(true)}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := SetupChatGPTDevice(t.Context(), sub.ID, "upstream", m.Name, "desktop")
+	if err != nil || result.Model != m.Name || result.KeyID == 0 {
+		t.Fatalf("reuse mixed model: %v", err)
+	}
+	var routes []models.ModelWithProvider
+	if err := db.Where("model_id = ?", m.ID).Order("id").Find(&routes).Error; err != nil || len(routes) != 2 ||
+		routes[1].ID != other.ID || routes[1].ProviderID != api.ID || routes[1].Weight != 7 {
+		t.Fatalf("ordinary route changed: %v", err)
+	}
+}
+
 func TestSetupChatGPTDeviceRejectsConflictingExistingConfiguration(t *testing.T) {
 	cases := []struct {
 		name  string

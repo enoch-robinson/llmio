@@ -451,14 +451,15 @@ func TestGatewayDiscoveryMixedResponsesPool(t *testing.T) {
 	}, nil))
 	t.Cleanup(func() { manager.Invalidate(modelmeta.SourceModelsDev) })
 	for _, tc := range []struct {
-		name                                                         string
-		prefer, direct, bridge, responsesImage, imageRequest, inPool bool
+		name                                                 string
+		prefer, direct, bridge, responsesImage, imageRequest bool
+		wantChatProvider                                     uint
 	}{
-		{"prefer direct", true, true, false, false, false, false},
-		{"mixed by weight", false, true, false, false, false, true},
-		{"bridge without direct", true, false, true, false, false, true},
-		{"image filters direct before preference", true, true, true, true, true, true},
-		{"undeclared image still reaches Responses", true, true, false, true, true, true},
+		{"prefer direct", true, true, false, false, false, 1},
+		{"mixed by weight", false, true, false, false, false, 1},
+		{"bridge without direct", true, false, true, false, false, 2},
+		{"image filters direct before preference", true, true, true, true, true, 2},
+		{"no Chat image route", true, true, false, true, true, 0},
 	} {
 		t.Log(tc.name)
 		must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=4").Update("image", tc.responsesImage).Error)
@@ -475,19 +476,22 @@ func TestGatewayDiscoveryMixedResponsesPool(t *testing.T) {
 		must(err)
 		pool, err := service.ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, *before)
 		must(err)
-		if _, ok := pool.ProviderMap[4]; ok != tc.inPool {
-			t.Fatalf("unexpected Responses participation in Chat pool: %v", ok)
+		if tc.wantChatProvider == 0 {
+			if len(pool.ProviderMap)+len(pool.WeightItems)+len(pool.BackupWeightItems) != 0 {
+				t.Fatal("Responses-only image route entered the Chat pool")
+			}
+		} else if _, ok := pool.ProviderMap[tc.wantChatProvider]; !ok || len(pool.ProviderMap) != 1 {
+			t.Fatalf("expected only Chat-compatible provider %d", tc.wantChatProvider)
 		}
 		m := get("/v1/model/info?endpoints=/v1/chat/completions", "limited", 200).Get("data.0.model_info")
-		if !tc.bridge && m.Get("supports_vision").Bool() {
-			t.Fatalf("Responses added Chat vision: %s", m)
+		if m.Get("max_input_tokens").Int() != 64000 || m.Get("max_output_tokens").Int() != 8000 ||
+			m.Get("supports_vision").Bool() != tc.bridge || m.Get("supports_reasoning").Bool() == tc.bridge || m.Get("supports_pdf_input").Bool() == tc.bridge {
+			t.Fatalf("unexpected Chat capabilities: %s", m)
 		}
-		if tc.inPool {
-			if m.Get("max_input_tokens").Int() != 16000 || m.Get("max_output_tokens").Int() != 2000 || m.Get("supports_reasoning").Bool() || m.Get("supports_pdf_input").Bool() {
-				t.Fatalf("overstated mixed Chat pool: %s", m)
-			}
-		} else if m.Get("max_input_tokens").Int() != 64000 || !m.Get("supports_reasoning").Bool() || !m.Get("supports_pdf_input").Bool() || m.Get("supports_vision").Bool() {
-			t.Fatalf("Responses leaked into direct Chat: %s", m)
+		res := get("/v1/model/info?endpoints=/v1/responses", "limited", 200).Get("data.0.model_info")
+		if res.Get("max_input_tokens").Int() != 16000 || res.Get("max_output_tokens").Int() != 2000 ||
+			res.Get("supports_vision").Bool() != tc.responsesImage || res.Get("supports_reasoning").Bool() || res.Get("supports_pdf_input").Bool() {
+			t.Fatalf("unexpected Responses capabilities: %s", res)
 		}
 	}
 }

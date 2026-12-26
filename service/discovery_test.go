@@ -39,8 +39,7 @@ func TestSubscriptionDiscoveryUsesConfirmedLimitsAndEffortsOnly(t *testing.T) {
 	}
 }
 
-// 枚举两个直连、一个可转换、一个 Responses 上游的能力组合。独立按请求
-// 过滤后调用真实 poolFor，包含客户端无视发现结果而发送的能力组合。
+// 与实际派发一样，先按协议和请求能力过滤，再应用直连偏好。
 func TestDiscoveryMixedPoolLimits(t *testing.T) {
 	manager := modelmeta.NewManager()
 	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), []modelmeta.Entry{
@@ -54,6 +53,7 @@ func TestDiscoveryMixedPoolLimits(t *testing.T) {
 			ToolCall: bits&1 != 0, Image: bits&2 != 0, StructuredOutput: bits&4 != 0,
 		}
 	}
+	chatTypes := inferenceTypes(consts.StyleOpenAI)
 	for _, prefer := range []bool{true, false} {
 		for combination := range 8 * 8 * 8 * 8 {
 			routes := []discoveryRoute{
@@ -63,10 +63,12 @@ func TestDiscoveryMixedPoolLimits(t *testing.T) {
 				route(consts.StyleOpenAIRes, "responses", combination>>9),
 			}
 			routes[0].PreferDirect = new(prefer)
-			want := 64000
 			for request := range 8 {
 				var eligible []models.Provider
 				for _, r := range routes {
+					if !slices.Contains(chatTypes, r.ProviderType) {
+						continue
+					}
 					if (request&1 != 0 && !r.ToolCall) || (request&2 != 0 && !r.Image) || (request&4 != 0 && !r.StructuredOutput) {
 						continue
 					}
@@ -74,14 +76,28 @@ func TestDiscoveryMixedPoolLimits(t *testing.T) {
 				}
 				for _, p := range poolFor(eligible, consts.StyleOpenAI, &prefer) {
 					if p.Type == consts.StyleOpenAIRes {
-						want = 16000
+						t.Fatalf("routes=%04o request=%o prefer_direct=%t: Responses entered Chat pool", combination, request, prefer)
 					}
 				}
 			}
 			got := aggregateDiscovery(routes, consts.StyleOpenAI, manager, policy)
-			if got.ContextLimit != want {
-				t.Fatalf("routes=%04o prefer_direct=%t: context=%d, want %d", combination, prefer, got.ContextLimit, want)
+			if !got.Chat || !got.Responses || got.ContextLimit != 64000 {
+				t.Fatalf("routes=%04o prefer_direct=%t: unexpected combined catalog: %+v", combination, prefer, got)
 			}
+			res := aggregateDiscovery(routes[3:], consts.StyleOpenAIRes, manager, policy)
+			if res.Chat || !res.Responses || res.ContextLimit != 16000 {
+				t.Fatalf("routes=%04o prefer_direct=%t: unexpected Responses catalog: %+v", combination, prefer, res)
+			}
+		}
+	}
+}
+
+func TestDiscoveryResponsesWithSubscription(t *testing.T) {
+	routes := []discoveryRoute{{ProviderType: consts.StyleChatGPT}, {ProviderType: consts.StyleOpenAIRes, Image: true}}
+	for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes} {
+		got := aggregateDiscovery(routes, style, modelmeta.NewManager(), models.ModelAutofillPolicy{})
+		if got.Image != (style == consts.StyleOpenAIRes) {
+			t.Errorf("%s: unexpected Responses image support: %t", style, got.Image)
 		}
 	}
 }
