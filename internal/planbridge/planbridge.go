@@ -33,12 +33,39 @@ func Prepare(raw []byte, model string, chat bool) ([]byte, error) {
 // PrepareWithDrops also returns the fixed names of parameters removed
 // from the subscription request. Never inspect nested tool or schema fields.
 func PrepareWithDrops(raw []byte, model string, chat bool) ([]byte, []string, error) {
+	body, dropped, _, err := PrepareWithTier(raw, model, chat, "client")
+	return body, dropped, err
+}
+
+// PrepareWithTier applies the subscription policy and returns the requested
+// tier ("default" or "fast"), not the tier actually served.
+func PrepareWithTier(raw []byte, model string, chat bool, policy string) ([]byte, []string, string, error) {
+	return PrepareWithClientTier(raw, nil, model, chat, policy)
+}
+
+// PrepareWithClientTier takes the original client body only when extra_body
+// was applied. JSON paths, not just literal keys, can override service_tier.
+func PrepareWithClientTier(raw, client []byte, model string, chat bool, policy string) ([]byte, []string, string, error) {
 	obj, err := parseObject(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
+	}
+	if client != nil {
+		original, err := parseObject(client)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		delete(obj, "service_tier")
+		if v, ok := original["service_tier"]; ok {
+			obj["service_tier"] = v
+		}
 	}
 	if err := checkForbidden(obj); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
+	}
+	tier, err := applyTier(obj, policy)
+	if err != nil {
+		return nil, nil, "", err
 	}
 	var dropped []string
 	for _, field := range droppedRequestFields {
@@ -65,9 +92,53 @@ func PrepareWithDrops(raw []byte, model string, chat bool) ([]byte, []string, er
 		body, err = prepareResponses(obj, model)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return body, dropped, nil
+	return body, dropped, tier, nil
+}
+
+func normalizeTier(value string) string {
+	switch value {
+	case "priority", "fast":
+		return "fast"
+	case "default":
+		return "default"
+	}
+	return ""
+}
+
+func applyTier(obj map[string]json.RawMessage, policy string) (string, error) {
+	value, err := optionalStringField(obj, "service_tier")
+	if err != nil {
+		return "", err
+	}
+	tier := normalizeTier(value)
+	if tier == "" && value != "auto" && rawPresent(obj["service_tier"]) {
+		return "", invalidField("service_tier", "auto, default, fast or priority")
+	}
+	switch policy {
+	case "", "client":
+	case "standard":
+		if tier == "fast" {
+			return "", unsupportedField("service_tier", "only standard speed is allowed")
+		}
+		tier = "default"
+	case "fast", "prefer_fast":
+		if policy == "fast" && tier == "default" {
+			return "", unsupportedField("service_tier", "only fast speed is allowed")
+		}
+		if tier == "" {
+			tier = "fast"
+		}
+	default:
+		return "", errors.New("planbridge: invalid service_tier policy")
+	}
+	if tier == "" {
+		delete(obj, "service_tier")
+		return "default", nil
+	}
+	obj["service_tier"] = marshalRaw(tier)
+	return tier, nil
 }
 
 var errInvalidBody = errors.New("planbridge: request body is not a valid JSON object")
@@ -268,7 +339,7 @@ var droppedRequestFields = []string{
 	"truncation", "prompt_cache_retention", "multi_agent", "moderation", "max_tool_calls",
 	"temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty",
 	"logit_bias", "logprobs", "top_logprobs", "seed", "user", "metadata",
-	"safety_identifier", "service_tier", "stream_options", "min_p",
+	"safety_identifier", "stream_options", "min_p",
 	"repetition_penalty", "typical_p", "top_a",
 }
 
@@ -511,7 +582,7 @@ func prepareChat(obj map[string]json.RawMessage, model string) ([]byte, error) {
 	if textRaw != nil {
 		out["text"] = textRaw
 	}
-	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "instructions"} {
+	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_options", "instructions", "service_tier"} {
 		if r, ok := obj[k]; ok && rawPresent(r) {
 			out[k] = r
 		}
@@ -677,9 +748,10 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 		// any new fields); reasoning is opaque to the converter.
 		return json.RawMessage(trimmed), nil
 	case "additional_tools":
-		// Newer Responses inputs can carry tool definitions in additional_tools
-		// items. Preserve the item and tool names verbatim; only reject hosted
-		// tools that the subscription endpoint does not support.
+		// Tool definitions are not message content and cannot mark a breakpoint.
+		if rawPresent(obj["prompt_cache_breakpoint"]) {
+			return nil, unsupportedField(path+".prompt_cache_breakpoint", "additional_tools does not support cache breakpoints")
+		}
 		if err := rejectUnsupportedNestedTools(obj, path, 0); err != nil {
 			return nil, err
 		}
@@ -761,7 +833,7 @@ func normalizeContentPart(raw json.RawMessage, role, path string) (any, error) {
 		if role == "assistant" && rawPresent(obj["annotations"]) {
 			part["annotations"] = obj["annotations"]
 		}
-		return part, nil
+		return withCacheBreakpoint(part, obj["prompt_cache_breakpoint"]), nil
 	case "refusal":
 		refusal := ""
 		if r, ok := obj["refusal"]; ok && rawPresent(r) {
@@ -771,17 +843,24 @@ func normalizeContentPart(raw json.RawMessage, role, path string) (any, error) {
 			}
 			refusal = s
 		}
-		return map[string]any{"type": "refusal", "refusal": refusal}, nil
+		return withCacheBreakpoint(map[string]any{"type": "refusal", "refusal": refusal}, obj["prompt_cache_breakpoint"]), nil
 	case "input_image", "image_url":
 		return normalizeImagePart(obj, path)
 	case "input_file":
-		return inlineFile(obj, path)
+		return inlineFile(obj, path, obj["prompt_cache_breakpoint"])
 	default:
 		return nil, unsupportedField(path, "unsupported content part type")
 	}
 }
 
-func inlineFile(obj map[string]json.RawMessage, path string) (any, error) {
+func withCacheBreakpoint(part map[string]any, breakpoint json.RawMessage) map[string]any {
+	if rawPresent(breakpoint) {
+		part["prompt_cache_breakpoint"] = breakpoint
+	}
+	return part
+}
+
+func inlineFile(obj map[string]json.RawMessage, path string, breakpoint json.RawMessage) (any, error) {
 	for _, key := range []string{"file_id", "file_url"} {
 		if rawPresent(obj[key]) {
 			return nil, unsupportedField(path+"."+key, "file references are not supported by the subscription endpoint")
@@ -795,7 +874,7 @@ func inlineFile(obj map[string]json.RawMessage, path string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"type": "input_file", "filename": name, "file_data": data}, nil
+	return withCacheBreakpoint(map[string]any{"type": "input_file", "filename": name, "file_data": data}, breakpoint), nil
 }
 
 func normalizeImagePart(obj map[string]json.RawMessage, path string) (any, error) {
@@ -845,7 +924,7 @@ func normalizeImagePart(obj map[string]json.RawMessage, path string) (any, error
 	if url == "" {
 		return nil, missingField(path + ".image_url")
 	}
-	return out, nil
+	return withCacheBreakpoint(out, obj["prompt_cache_breakpoint"]), nil
 }
 
 func normalizeToolOutput(raw json.RawMessage, path string, chat bool) (any, error) {
@@ -1530,7 +1609,8 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 		if err != nil {
 			return nil, invalidField(path+".text", "string")
 		}
-		return map[string]any{"type": textPartType(role), "text": text}, nil
+		part := map[string]any{"type": textPartType(role), "text": text}
+		return withCacheBreakpoint(part, obj["prompt_cache_breakpoint"]), nil
 	case "image_url", "input_image":
 		return normalizeImagePart(obj, path)
 	case "file":
@@ -1541,9 +1621,9 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		return inlineFile(file, path+".file")
+		return inlineFile(file, path+".file", obj["prompt_cache_breakpoint"])
 	case "input_file":
-		return inlineFile(obj, path)
+		return inlineFile(obj, path, obj["prompt_cache_breakpoint"])
 	case "refusal":
 		refusal := ""
 		if r, ok := obj["refusal"]; ok && rawPresent(r) {
@@ -1553,7 +1633,7 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 			}
 			refusal = s
 		}
-		return map[string]any{"type": "refusal", "refusal": refusal}, nil
+		return withCacheBreakpoint(map[string]any{"type": "refusal", "refusal": refusal}, obj["prompt_cache_breakpoint"]), nil
 	default:
 		return nil, unsupportedField(path, "unsupported content part type")
 	}
@@ -1563,7 +1643,7 @@ func collapseChatToolText(parts []any) any {
 	var b strings.Builder
 	for _, p := range parts {
 		part, ok := p.(map[string]any)
-		if !ok || part["type"] != "input_text" {
+		if !ok || part["type"] != "input_text" || part["prompt_cache_breakpoint"] != nil {
 			return parts
 		}
 		if s, ok := part["text"].(string); ok {

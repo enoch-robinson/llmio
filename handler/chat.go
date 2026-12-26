@@ -279,6 +279,16 @@ func handleSubscriptionError(c *gin.Context, audit *inspection, err error) bool 
 	var kind string
 	var reason error
 	switch {
+	case errors.Is(err, chatgpt.ErrFastBusy):
+		status, kind, reason = 429, "subscription_fast_busy", chatgpt.ErrFastBusy
+	case errors.Is(err, chatgpt.ErrFastUnsupported):
+		status, kind, reason = 400, "subscription_fast_unsupported", chatgpt.ErrFastUnsupported
+	case errors.Is(err, chatgpt.ErrFastRestricted):
+		status, kind, reason = 403, "subscription_fast_restricted", chatgpt.ErrFastRestricted
+	case errors.Is(err, chatgpt.ErrFastTemporary):
+		status, kind, reason = 503, "subscription_fast_unavailable", chatgpt.ErrFastTemporary
+	case errors.Is(err, chatgpt.ErrFastExhausted):
+		status, kind, reason = 429, "subscription_fast_exhausted", chatgpt.ErrFastExhausted
 	case errors.Is(err, chatgpt.ErrBusy):
 		status, kind, reason = 429, "subscription_busy", chatgpt.ErrBusy
 	case errors.Is(err, chatgpt.ErrExhausted):

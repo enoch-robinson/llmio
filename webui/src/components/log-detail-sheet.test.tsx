@@ -77,6 +77,18 @@ function renderSheet(props: { log?: ChatLog | null; logId?: number | null; peers
 }
 
 describe("LogDetailSheet · 复制诊断", () => {
+  it("未上报缓存时详情和复制诊断都不视为零命中", async () => {
+    const user = userEvent.setup()
+    renderSheet({ log: log({ prompt_tokens_details: { cached_tokens: 0, cache_unreported: true } }) })
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    expect.soft(markdown).toContain("缓存 Token: 未知")
+    expect.soft(markdown).toContain("缓存命中率: 未知")
+    expect.soft(markdown).not.toContain("缓存命中为 0")
+    expect(screen.getByText("未上报")).toBeInTheDocument()
+  })
+
   it("失败样本使用当前页同请求名/模型的最近成功样本对照，且不泄露标识信息", async () => {
     const user = userEvent.setup()
     const failed = log({

@@ -65,6 +65,34 @@
     "fetch_model_failed": "获取提供商模型失败: {{message}}"
   },
   "chatgpt": {
+    "fast": {
+      "status": {
+        "unknown": "未确认",
+        "declared": "上游声明支持，尚未验证",
+        "verified": "已验证",
+        "unsupported": "不支持",
+        "restricted": "访问受限",
+        "temporary": "暂不可用",
+        "exhausted": "额度已用完",
+        "downgraded": "已降级为标准档"
+      },
+      "load": "Fast 并发 {{active}}/{{capacity}}",
+      "test": "测试 Fast",
+      "cost": "将向所选模型发送一次真实的 Fast 请求，可能消耗额外订阅额度。",
+      "confirm": "确认发送测试请求",
+      "failed": "Fast 测试失败，请检查连接和订阅状态。",
+      "stats": "最近 24 小时统计",
+      "stats_failed": "无法读取 Fast 统计。",
+      "empty": "最近 24 小时没有可统计的档位记录。",
+      "requests": "Fast 请求 / 总请求（占比）",
+      "verified": "确认 Fast（确认率）",
+      "downgraded": "Fast 确认降级为标准档的次数",
+      "tokens": "Fast Token 数",
+      "standard": "标准",
+      "first": "平均首块时间 (ms)",
+      "speed": "平均速度 (Token/s)",
+      "note": "仅统计本次授权以来的网关档位日志，不代表实际订阅扣费。— 表示暂无数据。"
+    },
     "title": "ChatGPT OAuth",
     "loading": "加载 ChatGPT OAuth 状态",
     "load_failed": "ChatGPT OAuth 状态加载失败",

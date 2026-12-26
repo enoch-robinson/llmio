@@ -7,6 +7,8 @@ vi.mock("@/routes/providers/chatgpt-api", () => ({
   CHATGPT_OAUTH_PROVIDER_TYPE: "chatgpt-oauth",
   CHATGPT_USAGE_URL: "https://chatgpt.com/settings/usage",
   getChatgptStatus: vi.fn(),
+  getFastStats: vi.fn(),
+  testChatgptFast: vi.fn(),
   createChatgptPairing: vi.fn(),
   createChatgptLocalLogin: vi.fn(),
   cancelChatgptPairing: vi.fn(),
@@ -37,6 +39,8 @@ import {
   disconnectChatgpt,
   fetchChatgptHelper,
   getChatgptStatus,
+  getFastStats,
+  testChatgptFast,
   refreshChatgpt,
   syncChatgpt,
   type ChatgptStatus,
@@ -109,6 +113,120 @@ beforeEach(async () => {
 })
 
 describe("ChatGPT OAuth 面板 · 状态", () => {
+  it("只在确认额外消耗后测试，不重复发送，测试后刷新状态", async () => {
+    const user = userEvent.setup()
+    const pending = deferred<{ fast_status: "verified" }>()
+    vi.mocked(testChatgptFast).mockReturnValue(pending.promise)
+    const connected = status({ connected: true, status: "connected", authorized_at: "2026-12-22T09:00:00Z",
+      fast_active: 1, fast_concurrency: 2, models: [{ id: "test", name: "Model", fast_status: "declared" }] })
+    mocked.getChatgptStatus.mockResolvedValue(connected)
+    render(<ChatGptOAuthPanel />)
+    const button = await screen.findByRole("button", { name: "测试 Fast" })
+    expect(screen.getByText("Fast 并发 1/2")).toBeVisible()
+    expect(screen.getByText(/上游声明支持/)).toBeVisible()
+    await user.click(button)
+    expect(screen.getByText(/额外订阅额度/)).toBeVisible()
+    await user.keyboard("{Escape}")
+    expect(testChatgptFast).not.toHaveBeenCalled()
+    await user.click(button)
+    await user.click(screen.getByRole("button", { name: "确认发送测试请求" }))
+    expect(testChatgptFast).toHaveBeenCalledWith("test", connected.authorized_at)
+    expect(button).toBeDisabled()
+    await user.click(button)
+    expect(testChatgptFast).toHaveBeenCalledTimes(1)
+    mocked.getChatgptStatus.mockResolvedValue({ ...connected, models: [{ id: "test", name: "Model", fast_status: "verified" }] })
+    await act(async () => pending.resolve({ fast_status: "verified" }))
+    expect(await screen.findByText("Fast: 已验证")).toBeVisible()
+    expect(button).toBeEnabled()
+  })
+
+  it("Fast 测试失败后刷新账号退避状态，不再允许发送", async () => {
+    const user = userEvent.setup()
+    const connected = status({ connected: true, status: "connected", authorized_at: "2026-12-22T09:00:00Z",
+      models: [{ id: "test", name: "Model" }] })
+    mocked.getChatgptStatus.mockResolvedValue(connected)
+    vi.mocked(testChatgptFast).mockRejectedValueOnce(new Error("Fast test unavailable"))
+    render(<ChatGptOAuthPanel />)
+    await user.click(await screen.findByRole("button", { name: "测试 Fast" }))
+    mocked.getChatgptStatus.mockResolvedValue({ ...connected, status: "limited",
+      retry_at: new Date(Date.now() + 60_000).toISOString() })
+    await user.click(screen.getByRole("button", { name: "确认发送测试请求" }))
+    expect(await screen.findByText("请求受限")).toBeVisible()
+    expect(screen.queryByRole("button", { name: "测试 Fast" })).not.toBeInTheDocument()
+    expect(testChatgptFast).toHaveBeenCalledTimes(1)
+  })
+
+  it("探测和状态刷新都失败时只允许重读，不使用过期的已连接状态", async () => {
+    const user = userEvent.setup()
+    const connected = status({ connected: true, status: "connected", authorized_at: "2026-12-22T09:00:00Z",
+      models: [{ id: "test", name: "Model" }] })
+    mocked.getChatgptStatus.mockResolvedValue(connected)
+    const probe = deferred<{ fast_status: "verified" }>()
+    const stale = deferred<typeof connected>()
+    vi.mocked(testChatgptFast).mockReturnValueOnce(probe.promise)
+    const { rerender } = render(<ChatGptOAuthPanel open />)
+    await user.click(await screen.findByRole("button", { name: "测试 Fast" }))
+    await user.click(screen.getByRole("button", { name: "确认发送测试请求" }))
+    rerender(<ChatGptOAuthPanel open={false} />)
+    mocked.getChatgptStatus.mockReturnValueOnce(stale.promise).mockRejectedValueOnce(new Error("offline"))
+    rerender(<ChatGptOAuthPanel open />)
+    await act(async () => probe.reject(new Error("Fast test unavailable")))
+    expect(await screen.findByText("ChatGPT OAuth 状态加载失败")).toBeVisible()
+    await act(async () => stale.resolve(connected))
+    expect(screen.queryByRole("button", { name: "测试 Fast" })).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /重试/ }))
+    expect(await screen.findByRole("button", { name: "测试 Fast" })).toBeEnabled()
+    expect(testChatgptFast).toHaveBeenCalledTimes(1)
+  })
+
+  it("统计绑定面板授权，过期后清除旧数据并刷新账号，新账号需重新展开", async () => {
+    const user = userEvent.setup()
+    const first = status({ connected: true, status: "connected", authorized_at: "2026-12-22T09:00:00Z" })
+    const next = { ...first, authorized_at: "2026-12-23T10:00:00Z", email: "b***@example.com" }
+    mocked.getChatgptStatus.mockResolvedValueOnce(first).mockResolvedValue(next)
+    const stats = { requests: 10, fast_requests: 4, verified: 3, downgraded: 1, fast_tokens: 120,
+      fast_first_ms: 0, standard_first_ms: 222, fast_tps: 12, standard_tps: 8 }
+    vi.mocked(getFastStats).mockResolvedValueOnce(stats)
+      .mockRejectedValueOnce(new Error("ChatGPT authorization changed"))
+      .mockResolvedValueOnce({ ...stats, requests: 0 })
+    render(<ChatGptOAuthPanel />)
+    const button = await screen.findByRole("button", { name: "最近 24 小时统计" })
+    await user.click(button)
+    expect(await screen.findByText("4 / 10 (40%)")).toBeVisible()
+    await user.click(button)
+    await user.click(button)
+    await waitFor(() => expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText(next.email)).toBeVisible()
+    expect(screen.queryByText("4 / 10 (40%)")).not.toBeInTheDocument()
+    expect(vi.mocked(getFastStats).mock.calls).toEqual([[first.authorized_at], [first.authorized_at]])
+    await user.click(screen.getByRole("button", { name: "最近 24 小时统计" }))
+    expect(getFastStats).toHaveBeenLastCalledWith(next.authorized_at)
+    expect(await screen.findByText("最近 24 小时没有可统计的档位记录。")).toBeVisible()
+  })
+
+  it("受限时不允许测试，统计展开才读取，空日志不显示误导百分比", async () => {
+    const user = userEvent.setup()
+    mocked.getChatgptStatus.mockResolvedValue(status({ connected: true, status: "restricted",
+      authorized_at: "2026-12-22T09:00:00Z", models: [{ id: "test", name: "Model" }] }))
+    const data = { requests: 10, fast_requests: 4, verified: 3, downgraded: 1, fast_tokens: 120,
+      fast_first_ms: 0, standard_first_ms: 222, fast_tps: 12, standard_tps: 8 }
+    vi.mocked(getFastStats).mockResolvedValueOnce({ ...data, requests: 0 }).mockResolvedValueOnce(data)
+    render(<ChatGptOAuthPanel />)
+    const button = await screen.findByRole("button", { name: "最近 24 小时统计" })
+    expect(screen.queryByRole("button", { name: "测试 Fast" })).not.toBeInTheDocument()
+    expect(getFastStats).not.toHaveBeenCalled()
+    await user.click(button)
+    expect(await screen.findByText("最近 24 小时没有可统计的档位记录。")).toBeVisible()
+    expect(screen.queryByText(/%/)).not.toBeInTheDocument()
+    await user.click(button)
+    await user.click(button)
+    expect(await screen.findByText("4 / 10 (40%)")).toBeVisible()
+    expect(screen.getByText("3 (75%)")).toBeVisible()
+    expect(screen.getByText("—")).toBeVisible()
+    expect(screen.getByText("222")).toBeVisible()
+    expect(testChatgptFast).not.toHaveBeenCalled()
+  })
+
   it("未启用时按原因提示，不要求默认手填加密密钥", async () => {
     mocked.getChatgptStatus.mockResolvedValue(
       status({ enabled: false, status: "disabled", disabled_reason: "admin_required" })

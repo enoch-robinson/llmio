@@ -62,7 +62,7 @@ func TestSubscriptionFailureOverridesCompletion(t *testing.T) {
 	for _, label := range []string{"response.completed", "response.output_item.added", "response.failed"} {
 		for _, chat := range []bool{true, false} {
 			for _, stream := range []bool{true, false} {
-				src := sse(label, `{"type":"response.failed","delta":1,"response":{"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
+				src := sse(label, `{"type":"response.failed","delta":1,"service_tier":[],"response":{"service_tier":{"PRIVATE":1},"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
 				var code string
 				body := AdaptWithOptions(io.NopCloser(strings.NewReader(src)), chat, stream, true, func(c, _ string) { code = c }, nil, nil)
 				out, err := io.ReadAll(body)
@@ -154,7 +154,9 @@ func TestSubscriptionUsageObserver(t *testing.T) {
 		for _, include := range []bool{true, false} {
 			raw := sse(event, `{"response":{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}`)
 			var calls [][4]int64
-			body := AdaptWithOptions(io.NopCloser(strings.NewReader(raw)), true, true, include, nil, nil, func(i, o, total, c int64) { calls = append(calls, [4]int64{i, o, total, c}) })
+			body := AdaptWithOptions(io.NopCloser(strings.NewReader(raw)), true, true, include, nil, nil, func(u AggregateUsage) {
+				calls = append(calls, [4]int64{u.InputTokens, u.OutputTokens, u.TotalTokens, u.CachedTokens})
+			})
 			got, err := io.ReadAll(body)
 			if err != nil || !slices.Equal(calls, [][4]int64{{4, 2, 6, 3}}) || strings.Contains(string(got), `"usage":`) != include || strings.Contains(string(got), `"choices":[],"usage":`) != include {
 				t.Errorf("include=%t calls=%v output=%s err=%v", include, calls, got, err)

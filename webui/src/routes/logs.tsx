@@ -720,7 +720,9 @@ export default function LogsPage() {
                         return (
                           <TableCell key={col.id} className={cn(col.cellClass)}>
                             {rate === null ? (
-                              <span className="text-muted-foreground">—</span>
+                              <span className="text-muted-foreground">
+                                {log.prompt_tokens > 0 ? t("table.cache_unreported") : "—"}
+                              </span>
                             ) : (
                               t("table.cache_value", { percent: rate.toFixed(0), tokens: compactNumber(log.prompt_tokens_details?.cached_tokens ?? 0) })
                             )}

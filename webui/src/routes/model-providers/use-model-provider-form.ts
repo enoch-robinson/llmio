@@ -1,4 +1,6 @@
 import type { Scope } from "@/lib/privacy"
+import type { Provider } from "@/lib/api";
+import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useFieldArray, useForm } from "react-hook-form";
@@ -97,6 +99,8 @@ export const modelProviderFormSchema = z.object({
   provider_name: z.string().min(1, { message: "提供商模型名称不能为空" }),
   provider_id: z.number().positive({ message: "提供商ID必须大于0" }),
   tool_call: z.boolean(),
+  tier_policy: z.enum(["client", "standard", "prefer_fast", "fast"]).optional(),
+  fast_fallback: z.boolean().optional(),
   structured_output: z.boolean(),
   image: z.boolean(),
   with_header: z.boolean(),
@@ -115,6 +119,7 @@ export type ModelProviderFormValues = z.input<typeof modelProviderFormSchema>;
 type UseModelProviderFormParams = {
   selectedModelId: number | null;
   models: Model[];
+  providers?: Provider[];
   providerModelsMap: Record<number, ProviderModel[]>;
   loadProviderModels: (providerId: number, force?: boolean) => Promise<void>;
   onReload: (modelId: number) => Promise<void> | void;
@@ -123,6 +128,7 @@ type UseModelProviderFormParams = {
 export const useModelProviderForm = ({
   selectedModelId,
   models,
+  providers,
   providerModelsMap,
   loadProviderModels,
   onReload,
@@ -152,6 +158,8 @@ export const useModelProviderForm = ({
       provider_name: "",
       provider_id: 0,
       tool_call: false,
+      tier_policy: "client",
+      fast_fallback: false,
       structured_output: false,
       image: false,
       with_header: false,
@@ -792,11 +800,17 @@ export const useModelProviderForm = ({
     const extraBody = parseExtraBody(values.extra_body);
     if (extraBody === null) return null;
 
+    const target = providers?.find(p => p.ID === values.provider_id);
+
     return {
       model_id: values.model_id,
       provider_name: values.provider_name,
       provider_id: values.provider_id,
       tool_call: values.tool_call,
+      ...(target?.Type === CHATGPT_OAUTH_PROVIDER_TYPE && {
+        tier_policy: values.tier_policy ?? "client",
+        fast_fallback: values.tier_policy !== "standard" && !!values.fast_fallback,
+      }),
       structured_output: values.structured_output,
       image: values.image,
       with_header: values.with_header,
@@ -835,6 +849,8 @@ export const useModelProviderForm = ({
       provider_name: association.ProviderModel,
       provider_id: association.ProviderID,
       tool_call: association.ToolCall,
+      tier_policy: association.TierPolicy || "client",
+      fast_fallback: association.TierPolicy !== "standard" && !!association.FastFallback,
       structured_output: association.StructuredOutput,
       image: association.Image,
       with_header: association.WithHeader,
@@ -887,7 +903,12 @@ export const useModelProviderForm = ({
         return;
       }
       if (editingAssociation) {
-        await updateModelProvider(editingAssociation.ID, payload);
+        const leavingSubscription = providers?.some(p =>
+          p.ID === editingAssociation.ProviderID && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE
+        ) && providers.some(p => p.ID === values.provider_id && p.Type !== CHATGPT_OAUTH_PROVIDER_TYPE);
+        await updateModelProvider(editingAssociation.ID, leavingSubscription
+          ? { ...payload, tier_policy: "", fast_fallback: false }
+          : payload);
         toast.success("关联管理更新成功");
         setEditingAssociation(null);
       } else {

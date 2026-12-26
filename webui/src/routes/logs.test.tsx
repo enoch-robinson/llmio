@@ -320,6 +320,22 @@ describe("日志页 · 错误", () => {
 })
 
 describe("日志页 · 有数据", () => {
+  it("缓存列区分未上报、明确零命中、有命中和无输入", async () => {
+    const missing = { cached_tokens: 0, cache_unreported: true }
+    mocked.getLogs.mockResolvedValue(response([
+      log({ ID: 1, prompt_tokens_details: missing }),
+      log({ ID: 2, prompt_tokens_details: { cached_tokens: 0, cache_unreported: false } }),
+      log({ ID: 3 }),
+      log({ ID: 4, prompt_tokens: 0, prompt_tokens_details: missing }),
+    ]))
+    renderPage()
+    const header = await screen.findByRole("columnheader", { name: "缓存" })
+    const index = (header as HTMLTableCellElement).cellIndex
+    await screen.findByText("25%（250）")
+    const cells = screen.getAllByRole("row").slice(1).map(row => row.children[index].textContent)
+    expect(cells).toEqual(["未上报", "0%（0）", "25%（250）", "—"])
+  })
+
   it("一行一条，给出模型、供应商与状态", async () => {
     renderPage()
 
@@ -476,6 +492,18 @@ describe("日志页 · 协议转换", () => {
     expect(screen.getByText("请求没带最大输出长度，补了默认值（可能被截断）")).toBeInTheDocument()
     expect(screen.getByText("dropped_seed")).toBeInTheDocument()
     expect(screen.getByText("丢掉了 seed 参数")).toBeInTheDocument()
+  })
+
+  it("订阅日志区分请求档位、实际档位和降级", async () => {
+    mocked.getLogs.mockResolvedValue(response([log({
+      Style: "openai-res", upstream_style: "chatgpt-oauth",
+      bridge_notes: "tier_request_fast,tier_actual_default,tier_downgraded",
+    })]))
+    renderPage()
+    await openDetail()
+    expect(await screen.findByText("请求档位：Fast")).toBeVisible()
+    expect(screen.getByText("实际档位：标准")).toBeVisible()
+    expect(screen.getByText("请求 Fast，上游降级为标准档")).toBeVisible()
   })
 
   it("订阅部分完成时说明输出不完整及未执行的参数", async () => {

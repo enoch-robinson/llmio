@@ -25,7 +25,10 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
+  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ChatgptFastStats } from "./chatgpt-fast-stats";
 import { copyToClipboard } from "@/lib/utils";
 import {
   CHATGPT_USAGE_URL,
@@ -37,6 +40,7 @@ import {
   getChatgptStatus,
   refreshChatgpt,
   syncChatgpt,
+  testChatgptFast,
   type ChatgptStatus,
 } from "./chatgpt-api";
 import { ChatGptPairingSteps } from "./chatgpt-pairing";
@@ -60,6 +64,7 @@ type BusyAction =
   | "cancel"
   | "refresh"
   | "sync"
+  | "fast"
   | "disconnect"
   | "helper"
   | null;
@@ -135,6 +140,8 @@ export function ChatGptOAuthPanel({
   const [pairing, setPairing] = useState<PairingState | null>(null);
   const [localLogin, setLocalLogin] = useState<LocalLoginState | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [fastTarget, setFastTarget] = useState("");
+  const testingFast = useRef(false);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const moreButton = useRef<HTMLButtonElement>(null);
@@ -171,11 +178,11 @@ export function ChatGptOAuthPanel({
   const applyStatus = useCallback((next: ChatgptStatus, seq: number) => {
     if (seq <= appliedSeqRef.current) return false;
     appliedSeqRef.current = seq;
+    setLoadError(null);
     const key = JSON.stringify(next);
     if (key === lastStatusKeyRef.current) return true;
     lastStatusKeyRef.current = key;
     setStatus(next);
-    setLoadError(null);
     onStatusChangeRef.current?.(next);
     return true;
   }, []);
@@ -188,7 +195,10 @@ export function ChatGptOAuthPanel({
       if (!applyStatus(next, seq)) return null;
       return next;
     } catch (err) {
-      if (!silent && seq === requestSeqRef.current) {
+      if (!silent && seq > appliedSeqRef.current) {
+        // A pre-probe read that arrives late cannot prove the account is
+        // still connected after the authoritative refresh failed.
+        appliedSeqRef.current = seq;
         setLoadError(errorMessage(err));
       }
       return null;
@@ -511,7 +521,7 @@ export function ChatGptOAuthPanel({
     );
   }
 
-  if (loadError && !status) {
+  if (loadError) {
     return wrapContent(
       <ErrorState
         title={t("chatgpt.load_failed")}
@@ -611,6 +621,30 @@ export function ChatGptOAuthPanel({
     ? formatTimestamp(status.retry_at, i18n.language)
     : null;
   const actionDisabled = busyAction !== null;
+  const canTestFast = hasAccount && status.connected && statusValue === "connected" &&
+    !!status.authorized_at && !status.syncing && !status.pairing && !status.local_pending &&
+    !loadError && models.length > 0;
+  const upstream = models.find(model => model.id === fastTarget)?.id ?? models[0]?.id;
+  const testFast = async () => {
+    if (!canTestFast || actionDisabled || testingFast.current || !upstream) return;
+    testingFast.current = true;
+    setBusyAction("fast");
+    try {
+      const { fast_status } = await testChatgptFast(upstream, status.authorized_at);
+      const next = await loadStatus();
+      if (next?.authorized_at === status.authorized_at) {
+        const message = `${upstream} · Fast: ${t(`chatgpt.fast.status.${fast_status}`)}`;
+        if (fast_status === "verified") toast.success(message);
+        else toast.info(message);
+      }
+    } catch {
+      toast.error(t("chatgpt.fast.failed"));
+      await loadStatus();
+    } finally {
+      testingFast.current = false;
+      setBusyAction(null);
+    }
+  };
   const localLoginEnabled = Boolean(status.local_login);
   const hideDisconnectedMark =
     statusValue === "disconnected" && Boolean(pairing || localLogin);
@@ -947,7 +981,10 @@ export function ChatGptOAuthPanel({
                 {models.map(model => (
                   <li key={model.id} title={model.id} className="flex items-baseline gap-1.5 [overflow-wrap:anywhere]">
                     <span aria-hidden="true" className="mt-[0.5em] size-1.5 shrink-0 self-start rounded-full bg-muted-foreground/50" />
-                    {model.name || model.id}
+                    <div>
+                      <span>{model.name || model.id}</span>
+                      <p className="text-xs text-muted-foreground">Fast: {t(`chatgpt.fast.status.${model.fast_status ?? "unknown"}`)}</p>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -961,6 +998,45 @@ export function ChatGptOAuthPanel({
         </section>
       )}
 
+      {hasAccount && status.connected && status.authorized_at && (
+        <section className="space-y-2 border-t pt-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold">Fast</h3>
+            {status.fast_concurrency != null && <span className="text-xs text-muted-foreground">
+              {t("chatgpt.fast.load", { active: status.fast_active ?? 0, capacity: status.fast_concurrency })}
+            </span>}
+            {canTestFast && (
+              <AlertDialog key={status.authorized_at}>
+                <AlertDialogTrigger asChild>
+                  <Button variant="outline" size="sm" disabled={actionDisabled}>
+                    {busyAction === "fast" && <Spinner />}{t("chatgpt.fast.test")}
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent className="grid-cols-1">
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>{t("chatgpt.fast.test")}</AlertDialogTitle>
+                    <AlertDialogDescription>{t("chatgpt.fast.cost")}</AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <Select value={upstream} onValueChange={setFastTarget}>
+                    <SelectTrigger className="w-full min-w-0" aria-label={t("chatgpt.models.title")}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {models.map(model => <SelectItem key={model.id} value={model.id}>{model.id}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>{t("common:actions.cancel")}</AlertDialogCancel>
+                    <AlertDialogAction disabled={actionDisabled || !upstream} onClick={testFast}>
+                      {t("chatgpt.fast.confirm")}
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            )}
+          </div>
+          <ChatgptFastStats key={status.authorized_at} authorizedAt={status.authorized_at}
+            refreshAccount={() => loadStatus(true)} />
+        </section>
+      )}
       {hasAccount ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t pt-3 text-sm">
           <a

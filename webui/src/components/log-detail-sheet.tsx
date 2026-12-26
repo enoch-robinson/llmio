@@ -243,7 +243,12 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
       <Section title={t("logs:detail.token_usage")}>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <DetailField label={t("logs:detail.input")} value={formatNumber(log.prompt_tokens)} />
-          <DetailField label={t("logs:detail.cached")} value={formatNumber(cached)} />
+          <DetailField
+            label={t("logs:detail.cached")}
+            value={log.prompt_tokens_details?.cache_unreported
+              ? log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"
+              : formatNumber(cached)}
+          />
           <DetailField label={t("logs:detail.output")} value={formatNumber(log.completion_tokens)} />
           <DetailField label={t("logs:detail.total")} value={formatNumber(log.total_tokens)} />
         </div>

@@ -232,6 +232,12 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 		}
 	})
 
+	t.Run("老关联不主动加速或降级", func(t *testing.T) {
+		if got := countRowsWhere(t, "model_with_providers", "tier_policy = '' AND fast_fallback = false"); got != 3 {
+			t.Fatalf("expected 3 legacy routes with client defaults, got %d", got)
+		}
+	})
+
 	t.Run("configs 里用户改过的策略没有被按回默认", func(t *testing.T) {
 		var cfg Config
 		if err := DB.Where("key = ?", KeyLogCleanupPolicy).First(&cfg).Error; err != nil {

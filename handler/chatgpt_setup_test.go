@@ -79,6 +79,16 @@ func TestSetupChatGPTRejectsInvalidInputWithFixedMessages(t *testing.T) {
 		message string
 	}{
 		{
+			name:    "identical fast model",
+			body:    `{"upstream":"gpt-5","model":"personal","fast_model":"personal","device":"test"}`,
+			message: "Invalid model name",
+		},
+		{
+			name:    "invalid fast model",
+			body:    `{"upstream":"gpt-5","model":"personal","fast_model":" SECRET","device":"test"}`,
+			message: "Invalid model name",
+		},
+		{
 			name:    "invalid subscription capability",
 			body:    `{"upstream":"gpt-5","model":"personal","device":"test","capabilities":{"image":"SECRET"}}`,
 			message: "Invalid request body",

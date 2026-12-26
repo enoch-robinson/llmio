@@ -44,6 +44,11 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
   const capabilities = confirmed.upstream === upstream ? confirmed.capabilities : defaults;
   const [alias, setAlias] = useState<string>();
   const model = (alias ?? upstream).trim();
+  const [withFast, setWithFast] = useState(false);
+  const [fastAlias, setFastAlias] = useState<string>();
+  const fastName = fastAlias ?? `${model}-fast`;
+  const fastModel = fastName.trim();
+  const invalidFast = withFast && (!fastModel || fastModel === model);
   const [names, setNames] = useState<Set<string>>();
   const [device, setDevice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -68,7 +73,7 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
   }, []);
 
   const duplicate = names?.has(device.trim());
-  const canCreate = upstream && model && device.trim() && !duplicate && !busy;
+  const canCreate = upstream && model && device.trim() && !invalidFast && !duplicate && !busy;
   async function create() {
     if (!canCreate) return;
     setBusy(true);
@@ -77,6 +82,7 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
       setResult(await setupChatgpt({
         upstream, model, device: device.trim(), authorized_at: status.authorized_at,
         ...(capabilities !== defaults && { capabilities }),
+        ...(withFast && { fast_model: fastModel }),
       }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -98,6 +104,7 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
           <ConnectionField label="Base URL" value={`${window.location.origin}/v1`} />
           <ConnectionField label="API Key" value={result.key} secret />
           <ConnectionField label={t("controls.model")} value={result.model} />
+          {result.fast_model && <ConnectionField label={t("setup.fast_alias")} value={result.fast_model} />}
           <p className="text-sm text-muted-foreground">{t("setup.save")}</p>
           <DialogFooter>
             <Button asChild variant="outline"><a href="/models">{t("state.manage_models")}</a></Button>
@@ -127,6 +134,22 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
             <p className="text-xs text-muted-foreground">{t("setup.alias_hint")}</p>
           </div>
           <div className="space-y-2">
+            <Label htmlFor="setup-fast">
+              <Checkbox id="setup-fast" checked={withFast} disabled={busy}
+                onCheckedChange={checked => { setWithFast(checked === true); setError(""); }} />
+              {t("setup.fast")}
+            </Label>
+            <p className="text-xs text-muted-foreground">{t("setup.fast_hint")}</p>
+            {withFast && (
+              <>
+                <Label htmlFor="setup-fast-name">{t("setup.fast_alias")}</Label>
+                <Input id="setup-fast-name" value={fastName} disabled={busy} aria-invalid={invalidFast}
+                  onChange={event => { setFastAlias(event.target.value); setError(""); }} />
+                {invalidFast && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.fast_invalid")}</p>}
+              </>
+            )}
+          </div>
+          <div className="space-y-2">
             <Label htmlFor="setup-key">{t("setup.name")}</Label>
             <Input id="setup-key" value={device} disabled={!names || busy}
               placeholder={!names ? t("state.loading_keys") : "ChatGPT-01"}
@@ -150,7 +173,8 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
           </fieldset>
           <div className="space-y-1 rounded-md border bg-muted/20 p-3 text-sm">
             <p className="font-mono">{model || "—"} → {upstream}</p>
-            <p className="text-muted-foreground">{t("setup.permission")}</p>
+            {withFast && <p className="font-mono">{fastModel || "—"} → {upstream} (Fast)</p>}
+            <p className="text-muted-foreground">{t(withFast ? "setup.fast_permission" : "setup.permission")}</p>
           </div>
           {error && <p role="alert" className="text-sm text-status-critical-ink">{error}</p>}
           <DialogFooter>

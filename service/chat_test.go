@@ -30,6 +30,9 @@ func TestOrdinaryOpenAIKeepsOutputLimits(t *testing.T) {
 				if err != nil || gjson.GetBytes(body, tc.field).Raw != "8192" {
 					t.Errorf("missing ordinary API limit %s: %v", tc.field, err)
 				}
+				if gjson.GetBytes(body, "service_tier").String() != "priority" {
+					t.Error("ordinary API service tier was dropped or normalized")
+				}
 				io.WriteString(w, `{}`)
 			}))
 			defer up.Close()
@@ -37,7 +40,7 @@ func TestOrdinaryOpenAIKeepsOutputLimits(t *testing.T) {
 			provider := meta.ProviderMap[1]
 			provider.Type = tc.style
 			meta.ProviderMap[1] = provider
-			raw := fmt.Sprintf(`{"model":"test-model",%s,"%s":8192}`, tc.input, tc.field)
+			raw := fmt.Sprintf(`{"model":"test-model",%s,"%s":8192,"service_tier":"priority"}`, tc.input, tc.field)
 			before := Before{Model: "test-model", raw: []byte(raw)}
 			res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), tc.style, before, meta, models.ReqMeta{}, NewBridgeNotes())
 			if err != nil {

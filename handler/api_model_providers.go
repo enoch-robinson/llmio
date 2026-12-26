@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"slices"
 	"strconv"
 
@@ -23,6 +24,8 @@ type ModelWithProviderRequest struct {
 	// Backup 是否为备用关联：不参与日常轮询，仅当主关联在本请求内全部不可用后接管。
 	// 老客户端不传即 false，天然兼容。
 	Backup          bool              `json:"backup"`
+	TierPolicy      json.RawMessage   `json:"tier_policy,omitempty"`
+	FastFallback    json.RawMessage   `json:"fast_fallback,omitempty"`
 	CustomerHeaders map[string]string `json:"customer_headers"`
 	ExtraBody       map[string]any    `json:"extra_body"`
 	Weight          int               `json:"weight"`
@@ -36,6 +39,20 @@ type ModelWithProviderRequest struct {
 
 type ModelProviderStatusRequest struct {
 	Status bool `json:"status"`
+}
+
+// Legacy clients omit both fields. JSON null is not an instruction to keep
+// or clear a billing-related setting; only "" and false explicitly reset it.
+func (r *ModelWithProviderRequest) tierSettings() (*string, *bool, error) {
+	var policy *string
+	var fallback *bool
+	if r.TierPolicy != nil && (json.Unmarshal(r.TierPolicy, &policy) != nil || policy == nil) {
+		return nil, nil, service.ErrInvalidTierPolicy
+	}
+	if r.FastFallback != nil && (json.Unmarshal(r.FastFallback, &fallback) != nil || fallback == nil) {
+		return nil, nil, service.ErrInvalidTierPolicy
+	}
+	return policy, fallback, nil
 }
 
 func GetModelProviders(c *gin.Context) {
@@ -139,11 +156,22 @@ func CreateModelProvider(c *gin.Context) {
 		Peak:             req.Peak,
 	}
 
+	policy, fallback, err := req.tierSettings()
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	if policy != nil {
+		modelProvider.TierPolicy = *policy
+	}
+	if fallback != nil {
+		modelProvider.FastFallback = *fallback
+	}
 	defaultStatus := true
 	modelProvider.Status = &defaultStatus
 
 	if err := service.CreateRoute(c.Request.Context(), &modelProvider); err != nil {
-		if err == service.ErrMixedSubscription {
+		if err == service.ErrMixedSubscription || err == service.ErrInvalidTierPolicy {
 			common.BadRequest(c, err.Error())
 			return
 		}
@@ -197,11 +225,16 @@ func UpdateModelProvider(c *gin.Context) {
 		Peak:             req.Peak,
 	}
 
-	if err := service.UpdateRoute(c.Request.Context(), uint(id), updates); err != nil {
+	policy, fallback, err := req.tierSettings()
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	if err := service.UpdateRouteWithTier(c.Request.Context(), uint(id), updates, policy, fallback); err != nil {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrMixedSubscription:
+		case service.ErrBoundRoute, service.ErrMixedSubscription, service.ErrInvalidTierPolicy:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())

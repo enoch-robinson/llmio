@@ -393,7 +393,17 @@ func (p *Plan) SnapshotPreflight() func() {
 }
 
 func (p *Plan) Recheck(ctx context.Context, raw []byte, domain string, association uint, model string) ([]byte, error) {
-	s := scanner{ctx: ctx, plan: p, recheck: true}
+	return p.recheck(ctx, raw, domain, association, model, false)
+}
+
+// RecheckConvertedChat retains the structured checks that applied to flattened
+// Chat tool results. Native Responses blocks do not have those semantics.
+func (p *Plan) RecheckConvertedChat(ctx context.Context, raw []byte, domain string, association uint, model string) ([]byte, error) {
+	return p.recheck(ctx, raw, domain, association, model, true)
+}
+
+func (p *Plan) recheck(ctx context.Context, raw []byte, domain string, association uint, model string, convertedChat bool) ([]byte, error) {
+	s := scanner{ctx: ctx, plan: p, recheck: true, convertedChat: convertedChat}
 	before := p.Route
 	b, err := s.document(raw, 0)
 	if err != nil {
@@ -649,8 +659,14 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 		var extra map[string]bool
 		n := 0
 		var err error
-		if v.IsArray() && (key == "content" || key == "parts" || key == "input" || key == "system") {
-			if handled, e := s.joinText(v, sealed, nested, depth, edits); handled || e != nil {
+		// Chat tool results with cache breakpoints stay split into input_text
+		// blocks after conversion. Scan the outbound output as one logical span
+		// without moving the breakpoints or joining across non-text blocks.
+		// Only the converter's input[i].output can be a formerly flattened tool
+		// result. A breakpoint in a native request is not a conversion signal.
+		markedOutput := s.convertedChat && nested == 0 && depth == 3 && key == "output" && strings.Contains(v.Raw, `"prompt_cache_breakpoint"`)
+		if v.IsArray() && (key == "content" || key == "parts" || key == "input" || key == "system" || markedOutput) {
+			if handled, e := s.joinText(v, sealed, markedOutput, nested, depth, edits); handled || e != nil {
 				return e
 			}
 		}
@@ -759,10 +775,11 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 // Only adjacent text in the same logical message can form a sensitive
 // span. Keep unrelated blocks, and the non-matching parts of each block,
 // at their original positions.
-func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits *[]patch) (bool, error) {
+func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, depth int, edits *[]patch) (bool, error) {
 	var items []gjson.Result
 	var run int
 	joined := false
+	marked := false
 	plainText := func(x gjson.Result) bool {
 		if x.Type != gjson.JSON || !x.IsObject() || x.Get("text").Type != gjson.String {
 			return false
@@ -776,6 +793,16 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 	}
 	var err error
 	v.ForEach(func(_, x gjson.Result) bool {
+		if toolOutput {
+			// Only marked text-only arrays replaced a flattened Chat string.
+			// Mixed results must use the normal walker with the output key
+			// intact so individual JSON strings still get inspected.
+			if !plainText(x) {
+				marked = false
+				return false
+			}
+			marked = marked || x.Get("prompt_cache_breakpoint").Exists()
+		}
 		if len(items) >= 8192 {
 			err = Limit
 			return false
@@ -789,8 +816,30 @@ func (s *scanner) joinText(v gjson.Result, sealed bool, nested, depth int, edits
 		items = append(items, x)
 		return true
 	})
-	if err != nil || !joined {
+	if err != nil || toolOutput && !marked {
 		return false, err
+	}
+	// Text-only tool results used to be a single output string. Preserve its
+	// nested JSON checks even for a single marked block. A rewritten JSON
+	// document cannot safely be split back at the original cache boundaries.
+	if toolOutput && !sealed {
+		var b strings.Builder
+		for _, item := range items {
+			b.WriteString(item.Get("text").Str)
+		}
+		text := strings.TrimSpace(b.String())
+		if (strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[")) && gjson.Valid(text) {
+			checked, e := s.document([]byte(text), nested+1)
+			if e != nil {
+				return true, e
+			}
+			if view(checked) != text {
+				return true, s.reject("immutable")
+			}
+		}
+	}
+	if !joined {
+		return false, nil
 	}
 	for i := 0; i < len(items); {
 		j := i

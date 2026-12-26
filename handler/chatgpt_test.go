@@ -58,6 +58,10 @@ func TestChatGPTGateway(t *testing.T) {
 	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatal(err)
 	}
+	// Match startup: seed IDs before any success and failure logs overlap.
+	if err := service.InitLogRecorder(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
 	if local {
@@ -154,6 +158,10 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
+	var tiers []string
+	rejectFast := false
+	checkCache := false
+	checkToolPrivacy := false
 	var failure string
 	restricted := false
 	failSync := true
@@ -181,15 +189,47 @@ func TestChatGPTGateway(t *testing.T) {
 			if json.Unmarshal(raw, &data) != nil || data["store"] != false || data["stream"] != true || data["model"] != "upstream" || req.Header.Get("Authorization") != "Bearer fake-access" {
 				t.Fatal("invalid upstream inference")
 			}
+			if checkToolPrivacy {
+				var wire struct {
+					Input []struct {
+						Output []struct {
+							Text       string
+							Breakpoint json.RawMessage `json:"prompt_cache_breakpoint"`
+						}
+					}
+				}
+				if json.Unmarshal(raw, &wire) != nil || len(wire.Input) != 1 || len(wire.Input[0].Output) != 2 {
+					t.Fatal("missing protected tool blocks")
+				}
+				blocks := wire.Input[0].Output
+				if strings.Contains(blocks[0].Text+blocks[1].Text, sampleAddress) ||
+					!strings.HasPrefix(blocks[0].Text, "contact ") || blocks[1].Text != " now" ||
+					blocks[0].Breakpoint != nil || string(blocks[1].Breakpoint) != `{"mode":"explicit"}` {
+					t.Error("split tool result not redacted at the original cache boundary")
+				}
+			}
+			if checkCache && (!bytes.Contains(raw, []byte(`"prompt_cache_options":{"mode":"explicit"}`)) ||
+				!bytes.Contains(raw, []byte(`"prompt_cache_breakpoint":{"mode":"explicit"}`)) ||
+				data["prompt_cache_key"] != "test-prefix" || data["prompt_cache_retention"] != nil) {
+				t.Fatal("subscription lost cache options or breakpoint, or forwarded legacy retention")
+			}
 			for _, field := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
 				if _, ok := data[field]; ok {
 					t.Fatalf("subscription received %s", field)
 				}
 			}
-			if rateLimited {
-				if bytes.Contains(raw, []byte(sampleAddress)) {
-					t.Fatal("personal information reached upstream")
+			tier, _ := data["service_tier"].(string)
+			tiers = append(tiers, tier)
+			if !local && bytes.Contains(raw, []byte(sampleAddress)) {
+				t.Fatal("unredacted personal data reached the subscription")
+			}
+			if rejectFast && tier == "fast" {
+				if strings.HasPrefix(failure, `{"error":`) {
+					return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
 				}
+				return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unsupported_parameter","param":"service_tier","message":"PRIVATE"}}`))}, nil
+			}
+			if rateLimited {
 				return &http.Response{Request: req, StatusCode: 429, Header: http.Header{"Retry-After": {"120"}}, Body: http.NoBody}, nil
 			}
 			if restricted {
@@ -282,6 +322,7 @@ func TestChatGPTGateway(t *testing.T) {
 				}
 			}
 		}
+		testFastGateway(t, request, s.AuthorizedAt, out.Data.Key, &tiers, &rejectFast, &failure)
 		return
 	}
 	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
@@ -442,7 +483,7 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range usageRows {
-		if row.BridgeNotes != "dropped_max_output_tokens" {
+		if row.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 			t.Errorf("unexpected subscription notes: %q", row.BridgeNotes)
 		}
 		if row.Usage.PromptTokens != 1 || row.Usage.CompletionTokens != 2 || row.Usage.TotalTokens != 3 {
@@ -593,6 +634,52 @@ func TestChatGPTGateway(t *testing.T) {
 			}
 		}
 	}
+	// The subscription can report total usage without saying whether any
+	// input was cached. Check the serialized log, not just the client stream.
+	checkCache = true
+	for _, stream := range []bool{false, true} {
+		for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+			field := "input"
+			if path == "/v1/chat/completions" {
+				field = "messages"
+			}
+			payload := gin.H{
+				"model": "personal", "stream": stream, "prompt_cache_key": "test-prefix",
+				"prompt_cache_options": gin.H{"mode": "explicit"}, "prompt_cache_retention": "24h",
+				field: []gin.H{{"role": "user", "content": []gin.H{
+					{"type": "text", "text": "hi", "prompt_cache_breakpoint": gin.H{"mode": "explicit"}},
+				}}},
+			}
+			for _, tc := range []struct {
+				details string
+				missing bool
+				cached  int64
+			}{
+				{`{}`, true, 0},
+				{`null`, true, 0},
+				{"", true, 0},
+				{`{"cached_tokens":null}`, true, 0},
+				{`{"cached_tokens":0}`, false, 0},
+				{`{"cached_tokens":192000}`, false, 192000},
+			} {
+				details := ""
+				if tc.details != "" {
+					details = `,"input_tokens_details":` + tc.details
+				}
+				failure = `data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":200000,"output_tokens":2006,"total_tokens":202006` + details + `}}}` + "\n\n"
+				if w := request("POST", path, "device", payload); w.Code != 200 {
+					t.Fatalf("%s stream=%t: HTTP %d", path, stream, w.Code)
+				}
+				row := lastSubscriptionLog()
+				if row.PromptTokens != 200000 || row.CompletionTokens != 2006 || row.TotalTokens != 202006 ||
+					row.PromptTokensDetails.CachedTokens != tc.cached ||
+					row.PromptTokensDetails.CacheUnreported != tc.missing {
+					t.Errorf("%s stream=%t upstream=%s usage=%+v", path, stream, tc.details, row.Usage)
+				}
+			}
+		}
+	}
+	checkCache = false
 	failure = ""
 	for _, usage := range []bool{false, true} {
 		payload := gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "stream": true, "stream_options": gin.H{"include_usage": usage}}
@@ -630,7 +717,7 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	flushAsyncLogs(t)
 	var protectedFailure models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens" {
+	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
 	}
 	failure = ""
@@ -641,8 +728,48 @@ func TestChatGPTGateway(t *testing.T) {
 	waitFor(t, "protected subscription log", func() bool { return len(service.RunningLogs()) == 0 })
 	flushAsyncLogs(t)
 	var protectedLog models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens" {
+	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
+	}
+	checkToolPrivacy = true
+	left, right, _ := strings.Cut(sampleAddress, "@")
+	tool := gin.H{"role": "tool", "tool_call_id": "call_test", "content": []any{
+		"contact " + left + "@",
+		gin.H{"type": "text", "text": right + " now", "prompt_cache_breakpoint": gin.H{"mode": "explicit"}},
+	}}
+	beforeTool := calls
+	if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code != 200 || calls != beforeTool+1 {
+		t.Fatalf("protected cached tool HTTP %d calls=%d", w.Code, calls-beforeTool)
+	}
+	checkToolPrivacy = false
+	// A native Responses block was never a flattened Chat output string.
+	// Marking it must not turn ordinary text into a nested attachment.
+	native := gin.H{"model": "personal", "input": []gin.H{
+		{"type": "function_call_output", "call_id": "call_native", "output": []gin.H{
+			{"type": "input_text", "text": `{"data":"hello"}`, "prompt_cache_breakpoint": gin.H{"mode": "explicit"}},
+		}},
+	}}
+	beforeNative := calls
+	if w := request("POST", "/v1/responses", "device", native); w.Code != 200 || calls != beforeNative+1 {
+		t.Errorf("protected native cached tool HTTP %d calls=%d", w.Code, calls-beforeNative)
+	}
+	tool["content"] = []any{`{"ok":`, gin.H{"type": "text", "text": "true}", "prompt_cache_breakpoint": gin.H{"mode": "explicit"}}}
+	if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code != 200 {
+		t.Fatalf("benign structured tool HTTP %d", w.Code)
+	}
+	// Before preserving breakpoints, Chat flattened text-only tool results.
+	// Its JSON inspection must still run across the original content blocks.
+	for _, prefix := range []string{"", `{"file_`} {
+		last := gin.H{"type": "text", "text": strings.TrimPrefix(`{"file_id":"abc"}`, prefix), "prompt_cache_breakpoint": gin.H{"mode": "explicit"}}
+		parts := []any{last}
+		if prefix != "" {
+			parts = []any{prefix, last}
+		}
+		tool["content"] = parts
+		start := calls
+		if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code < 400 || calls != start {
+			t.Errorf("protected tool attachment HTTP %d calls=%d", w.Code, calls-start)
+		}
 	}
 	failure = `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"not_for_logs"},"output":[],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}` + "\n\n"
 	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 {
@@ -651,10 +778,25 @@ func TestChatGPTGateway(t *testing.T) {
 	if row := lastSubscriptionLog(); row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: unknown" || row.TotalTokens != 9 {
 		t.Errorf("protected partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
 	}
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("fast_fallback", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	service.InvalidateModelRouteCache()
+	rejectFast = true
+	beforeFast := calls
+	failure = `data: {"type":"response.completed","response":{"id":"resp_private","status":"completed","service_tier":"default","output":[]}}` + "\n\n"
+	fast := gin.H{"model": "personal", "input": sampleAddress, "service_tier": "fast"}
+	if w := request("POST", "/v1/responses", "device", fast); w.Code != 200 || calls != beforeFast+2 || strings.Contains(w.Body.String(), "PRIVATE") {
+		t.Fatalf("protected Fast fallback HTTP %d calls=%d", w.Code, calls-beforeFast)
+	}
+	if row := lastSubscriptionLog(); row.BridgeNotes != "tier_request_fast,tier_actual_default,tier_fallback" || row.ChatIO {
+		t.Errorf("protected fallback log notes=%q io=%v", row.BridgeNotes, row.ChatIO)
+	}
+	rejectFast = false
 	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private","param":"not_for_logs"},"usage":{"input_tokens":8,"output_tokens":2}}}` + "\n\n"
 	beforeQuota := calls
 	for range 2 {
-		w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi"})
+		w := request("POST", "/v1/responses", "device", fast)
 		if w.Code != 429 || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), "not_for_logs") {
 			t.Fatalf("unexpected protected quota response: HTTP %d", w.Code)
 		}

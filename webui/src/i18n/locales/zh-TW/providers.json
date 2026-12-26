@@ -65,6 +65,34 @@
     "fetch_model_failed": "取得供應商模型失敗: {{message}}"
   },
   "chatgpt": {
+    "fast": {
+      "status": {
+        "unknown": "未確認",
+        "declared": "上游宣告支援，尚未驗證",
+        "verified": "已驗證",
+        "unsupported": "不支援",
+        "restricted": "存取受限",
+        "temporary": "暫時無法使用",
+        "exhausted": "額度已用完",
+        "downgraded": "已降級為標準層級"
+      },
+      "load": "Fast 並行數 {{active}}/{{capacity}}",
+      "test": "測試 Fast",
+      "cost": "將向所選模型傳送一次真實的 Fast 請求，可能消耗額外訂閱額度。",
+      "confirm": "確認傳送測試請求",
+      "failed": "Fast 測試失敗，請檢查連線和訂閱狀態。",
+      "stats": "最近 24 小時統計",
+      "stats_failed": "無法讀取 Fast 統計。",
+      "empty": "最近 24 小時沒有可統計的層級記錄。",
+      "requests": "Fast 請求 / 總請求（占比）",
+      "verified": "確認 Fast（確認率）",
+      "downgraded": "Fast 確認降級為標準層級的次數",
+      "tokens": "Fast Token 數",
+      "standard": "標準",
+      "first": "平均首區塊時間 (ms)",
+      "speed": "平均速度 (Token/s)",
+      "note": "僅統計本次授權以來的閘道層級記錄，不代表實際訂閱扣款。— 表示暫無資料。"
+    },
     "title": "ChatGPT OAuth",
     "loading": "載入 ChatGPT OAuth 狀態",
     "load_failed": "ChatGPT OAuth 狀態載入失敗",

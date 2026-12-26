@@ -701,6 +701,53 @@ describe("模型表单 · 优先同协议", () => {
   })
 })
 
+describe("关联表单 · ChatGPT Fast", () => {
+  it("回填策略和降级，切换仅标准时清除降级", async () => {
+    mocked.getProviders.mockResolvedValue([provider({ Type: "chatgpt-oauth" })])
+    mocked.getModelProviders.mockResolvedValue([association({ TierPolicy: "prefer_fast", FastFallback: true })])
+    mocked.updateModelProvider.mockResolvedValue(association())
+    const { user, dialog } = await openAssociationDialog()
+    const policy = within(dialog).getByRole("combobox", { name: "ChatGPT 服务档位" })
+    expect(policy).toHaveTextContent("优先 Fast")
+    expect(within(dialog).getByRole("checkbox", { name: /上游明确拒绝/ })).toBeChecked()
+    await user.click(policy)
+    await user.click(screen.getByRole("option", { name: "仅标准" }))
+    expect(within(dialog).queryByText(/上游明确拒绝/)).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledWith(
+      101, expect.objectContaining({ tier_policy: "standard", fast_fallback: false })
+    ))
+  })
+
+  it("订阅转普通渠道时显式清空策略和降级", async () => {
+    mocked.getProviders.mockResolvedValue([provider({ Type: "chatgpt-oauth" }), provider({ ID: 12, Name: "prov-b" })])
+    mocked.getModelProviders.mockResolvedValue([association({ TierPolicy: "fast", FastFallback: true })])
+    mocked.updateModelProvider.mockResolvedValue(association({ ProviderID: 12 }))
+    const { user, dialog } = await openAssociationDialog()
+    expect(within(dialog).getByRole("combobox", { name: "ChatGPT 服务档位" })).toHaveTextContent("强制 Fast")
+    await user.click(within(dialog).getByRole("combobox", { name: "提供商" }))
+    await user.click(screen.getByRole("option", { name: "prov-b" }))
+    expect(within(dialog).queryByText("ChatGPT 服务档位")).not.toBeInTheDocument()
+    fireEvent.change(within(dialog).getByPlaceholderText("输入或选择提供商模型"), { target: { value: "regular" } })
+    await user.click(within(dialog).getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledWith(
+      101, expect.objectContaining({ provider_id: 12, tier_policy: "", fast_fallback: false })
+    ))
+  })
+
+  it("普通关联不显示也不发送档位字段", async () => {
+    mocked.getModelProviders.mockResolvedValue([association()])
+    mocked.updateModelProvider.mockResolvedValue(association())
+    const { user, dialog } = await openAssociationDialog()
+    expect(within(dialog).queryByText("ChatGPT 服务档位")).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledTimes(1))
+    const payload = mocked.updateModelProvider.mock.calls[0][1]
+    expect(payload).not.toHaveProperty("tier_policy")
+    expect(payload).not.toHaveProperty("fast_fallback")
+  })
+})
+
 describe("关联表单 · 额外请求体参数", () => {
   it("拒绝无效 JSON 和非对象，保留草稿，修正后提交对象", async () => {
     mocked.getModelProviders.mockResolvedValue([association()])

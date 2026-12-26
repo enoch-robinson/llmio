@@ -33,7 +33,7 @@ export type DiagnosticLogMetrics = {
   promptTokens: number
   completionTokens: number
   totalTokens: number
-  cachedTokens: number
+  cachedTokens: number | null
   cacheHitRate: number | null
   proxyMs: number | null
   firstChunkMs: number | null
@@ -156,8 +156,10 @@ const safeStatus = (value: unknown): DiagnosticStatus =>
 export function sanitizeLogMetadata(log: ChatLog): DiagnosticLogMetrics {
   const status = safeStatus(log.Status)
   const promptTokens = count(log.prompt_tokens)
-  const cachedTokens = count(log.prompt_tokens_details?.cached_tokens)
-  const rate = cacheHitRate(promptTokens, cachedTokens)
+  const cachedTokens = log.prompt_tokens_details?.cache_unreported
+    ? null
+    : count(log.prompt_tokens_details?.cached_tokens)
+  const rate = cachedTokens === null ? null : cacheHitRate(promptTokens, cachedTokens)
   const firstChunkMs = nsToMs(log.FirstChunkTime)
   const completionMs = nsToMs(log.ChunkTime)
   const tps = nonNegative(log.Tps, 2)
@@ -420,7 +422,7 @@ function metricLines(metric: DiagnosticLogMetrics, t: DiagnosticTranslate): stri
     }: ${boolText(metric.bridged, t)} · ${t("diagnostic.labels.size")}: ${bytesText(metric.sizeBytes, t)}`,
     `- ${t("diagnostic.labels.promptTokens")}: ${metric.promptTokens} · ${
       t("diagnostic.labels.cachedTokens")
-    }: ${metric.cachedTokens} · ${t("diagnostic.labels.completionTokens")}: ${
+    }: ${numberText(metric.cachedTokens, t)} · ${t("diagnostic.labels.completionTokens")}: ${
       metric.completionTokens
     } · ${t("diagnostic.labels.totalTokens")}: ${metric.totalTokens}`,
     `- ${t("diagnostic.labels.cacheRate")}: ${percentText(metric.cacheHitRate, t)} · ${

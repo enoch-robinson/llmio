@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/internal/chatgpt"
+	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -14,6 +15,65 @@ type subscriptionOutcome struct {
 	incomplete string
 	usage      *models.Usage
 	failure    error
+	requested  string
+	actual     string
+	fallback   bool
+}
+
+// Keep the initial request tier for the whole attempt, including a possible
+// one-shot standard retry. The wire response alone cannot identify that retry.
+func (b *BridgeNotes) tierContext(ctx context.Context, tier string, fallback bool) context.Context {
+	if b == nil {
+		return chatgpt.WithTier(ctx, tier, fallback, nil)
+	}
+	b.mu.Lock()
+	if !fallback {
+		b.subscription.requested = tier
+	}
+	b.subscription.fallback = fallback
+	b.mu.Unlock()
+	return chatgpt.WithTier(ctx, tier, fallback, func(actual string) {
+		b.mu.Lock()
+		b.subscription.actual = actual
+		b.mu.Unlock()
+	})
+}
+
+// Append only fixed codes, including in protected logs. Never infer a served
+// tier from latency, a model alias, or a missing upstream field.
+func (s subscriptionOutcome) tierNotes(notes string) string {
+	if s.requested == "" {
+		return notes
+	}
+	if notes != "" {
+		notes += ","
+	}
+	if s.requested == "fast" {
+		notes += "tier_request_fast"
+	} else {
+		notes += "tier_request_default"
+	}
+	switch s.actual {
+	case "fast":
+		notes += ",tier_actual_fast"
+	case "default":
+		notes += ",tier_actual_default"
+	default:
+		notes += ",tier_actual_unknown"
+	}
+	if s.fallback {
+		notes += ",tier_fallback"
+	} else if s.requested == "fast" && s.actual == "default" {
+		notes += ",tier_downgraded"
+	}
+	return notes
+}
+
+func subscriptionUsage(u planbridge.AggregateUsage) models.Usage {
+	return models.Usage{
+		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens,
+		PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens, CacheUnreported: u.CacheUnreported},
+	}
 }
 
 func (b *BridgeNotes) subscriptionContext(ctx context.Context, includeUsage bool) context.Context {
@@ -29,15 +89,9 @@ func (b *BridgeNotes) subscriptionContext(ctx context.Context, includeUsage bool
 		b.mu.Lock()
 		b.subscription.incomplete = reason
 		b.mu.Unlock()
-	}, func(input, output, total, cached int64) {
-		if total == 0 {
-			total = input + output
-		}
+	}, func(u planbridge.AggregateUsage) {
 		b.mu.Lock()
-		b.subscription.usage = &models.Usage{
-			PromptTokens: input, CompletionTokens: output, TotalTokens: total,
-			PromptTokensDetails: models.PromptTokensDetails{CachedTokens: cached},
-		}
+		b.subscription.usage = new(subscriptionUsage(u))
 		b.mu.Unlock()
 	}, func(err error) {
 		b.mu.Lock()
