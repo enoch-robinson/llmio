@@ -44,6 +44,15 @@ func TestPreferDirect(t *testing.T) {
 	anotherOpenAI := models.Provider{Name: "b", Type: consts.StyleOpenAI}
 	anthropicProvider := models.Provider{Name: "c", Type: consts.StyleAnthropic}
 
+	t.Run("订阅与同协议 API 都参与调度", func(t *testing.T) {
+		for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes} {
+			got := poolFor([]models.Provider{anthropicProvider, {Type: consts.StyleChatGPT}, {Type: style}}, style, nil)
+			if len(got) != 2 || got[0].Type != consts.StyleChatGPT || got[1].Type != style {
+				t.Errorf("%s: direct pool = %v", style, got)
+			}
+		}
+	})
+
 	t.Run("本协议的都在时转换候选不进池", func(t *testing.T) {
 		got := preferDirect([]models.Provider{anthropicProvider, openaiProvider, anotherOpenAI}, consts.StyleOpenAI)
 		if len(got) != 2 {

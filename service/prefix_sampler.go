@@ -122,6 +122,14 @@ func (s *prefixSampler) Sample(budget, settle time.Duration) []byte {
 	}
 }
 
+// sampledEOF is checked before the first Read. No bytes may have arrived
+// between Sample returning its prefix and the background reader reaching EOF.
+func (s *prefixSampler) sampledEOF() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finished && s.readErr == io.EOF && len(s.buf) == 0
+}
+
 // Read 把 goroutine 攒下的字节交给转发侧；goroutine 退出后直接续读原 body。
 func (s *prefixSampler) Read(p []byte) (int, error) {
 	s.mu.Lock()

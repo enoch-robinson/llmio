@@ -12,6 +12,29 @@ import (
 	"github.com/atopos31/llmio/internal/planbridge"
 )
 
+// Remember where a failure occurred: the same public errors also occur after
+// an SSE stream has started, when trying another provider would replay work.
+type routeRejection struct{ error }
+
+func (e routeRejection) Unwrap() error { return e.error }
+
+type admissionDenied struct{ error }
+
+func (e admissionDenied) Unwrap() error { return e.error }
+
+// AdmissionDenied identifies local refusals before an inference POST.
+// Unlike an HTTP rejection this does not spend the model's dispatch budget.
+func AdmissionDenied(err error) bool {
+	var denied admissionDenied
+	return errors.As(err, &denied) || errors.Is(err, ErrBusy) || errors.Is(err, ErrFastBusy)
+}
+
+// CanFailover allows a different configured route, not a change of tier.
+func CanFailover(err error) bool {
+	var rejected routeRejection
+	return errors.As(err, &rejected) || AdmissionDenied(err) || errors.Is(err, ErrFastRejected)
+}
+
 var (
 	ErrExhausted   = errors.New("ChatGPT usage exhausted; manually recheck the subscription")
 	ErrTemporary   = errors.New("ChatGPT usage temporarily unavailable")
@@ -27,6 +50,14 @@ type responseOptions struct {
 }
 
 type responseOptionsKey struct{}
+
+type routeHealthKey struct{}
+
+// WithRouteHealth observes definitive subscription outcomes only. HTTP
+// rejections are handled separately by the caller before any stream starts.
+func WithRouteHealth(ctx context.Context, report func(healthy bool)) context.Context {
+	return context.WithValue(ctx, routeHealthKey{}, report)
+}
 
 // WithResponseOptions carries the original client's preferences across request conversion.
 func WithResponseOptions(ctx context.Context, includeUsage bool, onIncomplete func(string), onUsage func(planbridge.AggregateUsage), onFailure func(error)) context.Context {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/internal/planbridge"
+	"github.com/atopos31/llmio/internal/replay"
 	"github.com/atopos31/llmio/internal/siwc"
 )
 
@@ -116,14 +117,17 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport, recheck bool) (*http.Response, error) {
 	token, err := m.sessionToken(req.Context(), session, id, "", false)
 	if err != nil {
-		return nil, err
+		return nil, admissionDenied{err}
 	}
 	client := http.Client{Transport: siwc.OfficialTransport(), CheckRedirect: denyRedirect}
 	for attempt := 0; attempt < 2; attempt++ {
 		// Check after every token acquisition: AfterFunc cancellation may still
 		// be scheduled while logout and a new pairing have already completed.
 		if session.Err() != nil {
-			return nil, ErrUnavailable
+			if attempt == 0 {
+				return nil, admissionDenied{ErrUnavailable}
+			}
+			return nil, routeRejection{ErrUnavailable}
 		}
 		r := req.Clone(req.Context())
 		r.Header = make(http.Header)
@@ -151,7 +155,10 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			if r.Body != nil {
 				r.Body.Close()
 			}
-			return nil, err
+			if attempt == 0 {
+				return nil, admissionDenied{err}
+			}
+			return nil, routeRejection{err}
 		}
 		var timer *time.Timer
 		if inference != nil {
@@ -167,6 +174,9 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		if err != nil {
 			if req.Context().Err() != nil {
 				return nil, req.Context().Err()
+			}
+			if inference != nil && replay.DialFailed(err) {
+				return nil, routeRejection{ErrUnavailable}
 			}
 			return nil, ErrUnavailable
 		}
@@ -195,9 +205,10 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		}
 		var rejection []byte
 		var body io.Reader = io.LimitReader(res.Body, 16<<10)
-		if inference != nil && inference.fast && (res.StatusCode == 400 || res.StatusCode == 422) {
+		routeFailure := res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 404 || res.StatusCode == 429 || res.StatusCode >= 500
+		if inference != nil && (routeFailure || inference.fast && (res.StatusCode == 400 || res.StatusCode == 422)) {
 			raw, readErr := io.ReadAll(io.LimitReader(res.Body, (16<<10)+1))
-			if readErr == nil && len(raw) <= 16<<10 {
+			if readErr == nil && len(raw) <= 16<<10 && replay.Rejection(res.StatusCode, res.Header.Get("Content-Type"), raw) {
 				rejection = raw
 			}
 			body = bytes.NewReader(raw)
@@ -216,7 +227,11 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		if errors.Is(decodeErr, ErrIdleTimeout) || context.Cause(req.Context()) == ErrIdleTimeout {
 			return nil, ErrIdleTimeout
 		}
+		rejected := routeFailure && rejection != nil
 		if rotating {
+			if inference != nil && !rejected {
+				return nil, failure
+			}
 			if inference != nil && (inference.fallback || inference.probe) {
 				// The rejected bearer is blocked; the next request can refresh
 				// it. Never spend a second POST on a fallback or manual probe.
@@ -224,9 +239,12 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			}
 			token, err = m.sessionToken(req.Context(), session, id, token, false)
 			if err != nil {
-				return nil, err
+				return nil, routeRejection{err}
 			}
 			continue
+		}
+		if rejected {
+			return nil, routeRejection{failure}
 		}
 		return nil, failure
 	}
@@ -267,6 +285,19 @@ func (m *Manager) BindForLog(providerID, deviceID uint, model string, chat, stre
 		return nil, time.Time{}, err
 	}
 	return t, time.Now(), nil
+}
+
+// RouteAvailable is a local prefilter, not a grant. BindForLog still pins and
+// checks the account at dispatch. Avoid building the management status (which
+// copies the whole catalog and computes every model's Fast state) per request.
+func (m *Manager) RouteAvailable(providerID uint, model string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := boundTransport{manager: m, session: m.session, ProviderID: providerID, model: model}
+	return t.checkLocked() == nil
 }
 
 // Caller holds manager.mu. Use the same admission rules on either side of
@@ -357,7 +388,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, ErrUnavailable
 	}
 	if err := req.Context().Err(); err != nil {
-		return nil, err
+		return nil, admissionDenied{err}
 	}
 	speed, _ := req.Context().Value(tierKey{}).(tierOptions)
 	t.fast, t.fallback = speed.fast, speed.fallback
@@ -368,7 +399,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	m.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, admissionDenied{err}
 	}
 	callCtx, stop := context.WithCancelCause(req.Context())
 	t.timeout = func() { stop(ErrIdleTimeout) }
@@ -391,19 +422,19 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		parentErr := callCtx.Err()
 		closeCall()
 		if parentErr != nil {
-			return nil, parentErr
+			return nil, admissionDenied{parentErr}
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, ErrBusy
 		}
-		return nil, ctx.Err()
+		return nil, admissionDenied{ctx.Err()}
 	}
 	m.mu.Lock()
 	if err := t.checkLocked(); err != nil {
 		m.mu.Unlock()
 		<-m.slots
 		closeCall()
-		return nil, err
+		return nil, admissionDenied{err}
 	}
 	if m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
 		m.mu.Unlock()
@@ -454,9 +485,15 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !ok {
 		opts.includeUsage = true // compatibility for callers of Bind without options
 	}
+	report, _ := callCtx.Value(routeHealthKey{}).(func(bool))
 	failed := false
 	onFailure := func(code, param string) {
 		failed = true
+		// ErrResponse alone also covers unclassified errors. Only an explicit
+		// server fault is evidence against the entire association.
+		if report != nil && code == "server_error" && callCtx.Err() == nil {
+			report(false)
+		}
 		err := m.requestFailure(&t, session, token, 200, code, param, requestID, "", false, nil)
 		if opts.onFailure != nil {
 			opts.onFailure(err)
@@ -476,6 +513,16 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			speed.onTier(actual)
 		}
 	}
-	res.Body = &heldBody{planbridge.AdaptWithTier(res.Body, t.Chat, t.Stream, opts.includeUsage, onFailure, opts.onIncomplete, opts.onUsage, onTier), release, callCtx, onIdle}
+	observer := planbridge.ResponseObserver{
+		OnFailure: onFailure, OnIncomplete: opts.onIncomplete, OnUsage: opts.onUsage, OnTier: onTier,
+	}
+	if report != nil {
+		observer.OnCompleted = func() {
+			if callCtx.Err() == nil {
+				report(true)
+			}
+		}
+	}
+	res.Body = &heldBody{planbridge.AdaptWithObserver(res.Body, t.Chat, t.Stream, opts.includeUsage, observer), release, callCtx, onIdle}
 	return res, nil
 }

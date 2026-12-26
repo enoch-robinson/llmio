@@ -92,7 +92,6 @@ func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
 		visible = visible.Where("name = ?", name)
 	}
 	q := db.Model(&models.Model{}).Where("models.id IN (?)", visible).
-		Where("models.id NOT IN (?)", mixedSubscriptionIDs(db)).
 		Joins("JOIN model_with_providers AS mp ON mp.model_id = models.id AND mp.deleted_at IS NULL").
 		Joins("JOIN providers AS p ON p.id = mp.provider_id AND p.deleted_at IS NULL").
 		Where("mp.status = ?", true)
@@ -125,13 +124,9 @@ func DiscoverModelNames(ctx context.Context, styles ...string) (map[string][]str
 	}
 	result := make(map[string][]string, len(styles))
 	for _, style := range styles {
-		types := ServableTypes(style)
+		types := inferenceTypes(style)
 		names := []string{}
 		for _, r := range routes {
-			// The public OpenAI list also includes Responses-only routes.
-			if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
-				continue
-			}
 			if slices.Contains(types, r.ProviderType) && (len(names) == 0 || names[len(names)-1] != r.Name) {
 				names = append(names, r.Name)
 			}
@@ -195,9 +190,8 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	// 的组合，优先保留 Agent 必需的工具，再考虑视觉和结构化输出。
 	var best int
 	anthropicStructured := true
-	var directChat [8]bool
 	for _, r := range routes {
-		if m.Chat && r.ProviderType == consts.StyleOpenAIRes {
+		if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
 			continue
 		}
 		if style == consts.StyleAnthropic {
@@ -209,15 +203,6 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 			}
 		}
 		score := r.capabilityMask()
-		if r.ProviderType == consts.StyleOpenAI && (first.PreferDirect == nil || *first.PreferDirect) {
-			// loadProvidersWithMeta 先按请求能力过滤，再挑直连。记录有直连可用的
-			// 条件组合，不能因普通文本有直连就假定工具、图片等请求也有。
-			for required := range directChat {
-				if required&score == required {
-					directChat[required] = true
-				}
-			}
-		}
 		if score > best {
 			best = score
 			m.ToolCall, m.Image, m.StructuredOutput = r.ToolCall, r.Image, r.StructuredOutput
@@ -236,9 +221,9 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 				entries = append(entries, modelmeta.Entry{})
 				continue
 			}
-			// Responses 不给 Chat 增添功能，但客户端仍可发未声明的请求。只有
-			// 该关联能接的所有条件组合都有直连覆盖，才可忽略它的限制与协议差异。
-			if m.Chat && r.ProviderType == consts.StyleOpenAIRes && directChat[r.capabilityMask()] {
+			// 公共目录合并端点，但仅支持 Responses 的关联不参与 Chat
+			// 调度，也不能限制 Chat 的上下文或推理能力。
+			if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
 				continue
 			}
 			e, _ := manager.LookupDiscovery(modelmeta.Query{

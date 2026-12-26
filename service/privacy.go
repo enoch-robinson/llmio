@@ -427,14 +427,7 @@ func UpdateRouteWithTier(ctx context.Context, id uint, updates models.ModelWithP
 				return err
 			}
 		}
-		if !moving {
-			return nil
-		}
-		modelID := updates.ModelID
-		if modelID == 0 {
-			modelID = current.ModelID
-		}
-		return checkSubscriptionRoutes(tx, modelID)
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -572,7 +565,7 @@ func restrictRoutes(meta *ProvidersWithMeta, p *privacy.Plan, style string) erro
 	}
 	if direct && (meta.preferDirect == nil || *meta.preferDirect) {
 		for id, link := range meta.ModelWithProviderMap {
-			if meta.ProviderMap[link.ProviderID].Type != style {
+			if typ := meta.ProviderMap[link.ProviderID].Type; typ != style && typ != consts.StyleChatGPT {
 				delete(meta.WeightItems, id)
 				delete(meta.BackupWeightItems, id)
 			}

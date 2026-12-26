@@ -171,7 +171,7 @@ func CreateModelProvider(c *gin.Context) {
 	modelProvider.Status = &defaultStatus
 
 	if err := service.CreateRoute(c.Request.Context(), &modelProvider); err != nil {
-		if err == service.ErrMixedSubscription || err == service.ErrInvalidTierPolicy {
+		if err == service.ErrInvalidTierPolicy {
 			common.BadRequest(c, err.Error())
 			return
 		}
@@ -234,7 +234,7 @@ func UpdateModelProvider(c *gin.Context) {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrMixedSubscription, service.ErrInvalidTierPolicy:
+		case service.ErrBoundRoute, service.ErrInvalidTierPolicy:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())

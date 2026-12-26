@@ -23,7 +23,7 @@ type chatGPTSetupRequest struct {
 
 const maxChatGPTSetupBodyBytes = 16 << 10
 
-// SetupChatGPT creates a dedicated logical model, subscription route and
+// SetupChatGPT creates or reuses a logical model and subscription route with a
 // restricted device Auth Key in one transaction. Authorization and catalog
 // checks stay under the ChatGPT manager lock; the callback never takes that
 // lock again. Responses use fixed English errors and never echo credentials or

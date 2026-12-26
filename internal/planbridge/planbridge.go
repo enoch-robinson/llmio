@@ -156,6 +156,13 @@ func unsupportedField(field, reason string) error {
 	return &unsupportedError{field: field, reason: reason}
 }
 
+// TierConflict identifies a valid client tier disallowed by this association,
+// not an invalid request or a rejected safety constraint.
+func TierConflict(err error) bool {
+	var unsupported *unsupportedError
+	return errors.As(err, &unsupported) && unsupported.field == "service_tier"
+}
+
 func invalidField(field, want string) error {
 	return fmt.Errorf("planbridge: invalid field %q: expected %s", field, want)
 }

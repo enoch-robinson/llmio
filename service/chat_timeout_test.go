@@ -13,9 +13,66 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
+	"github.com/atopos31/llmio/providers"
 	"gorm.io/gorm"
 )
+
+type blockedAdmission struct{}
+
+type slowRequestBuilder struct{ providers.OpenAI }
+
+func (p *slowRequestBuilder) BuildReq(ctx context.Context, h http.Header, model string, raw []byte) (*http.Request, error) {
+	time.Sleep(1050 * time.Millisecond) // consume the one-second budget before Do
+	return p.OpenAI.BuildReq(ctx, h, model, raw)
+}
+
+func TestBalanceChatPrivacyDeadlineDuringBuild(t *testing.T) {
+	setupBalanceTestDB(t)
+	cfg := privacy.Default()
+	cfg.Policies[0].Mode = "enforce"
+	e, err := privacy.Compile(cfg, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := engine.Swap(e)
+	defer engine.Store(old)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("POST sent after the preparation deadline")
+	}))
+	defer up.Close()
+	before, meta := newBalanceChatFixture(t, 1, up.URL)
+	p := e.Match(42, before.Model)
+	before.raw = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+	if err := before.Protect(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	meta.mixed, meta.TimeOut, meta.generation = true, 1, routeGeneration.Load()
+	provider := meta.ProviderMap[1]
+	provider.ID = 1
+	meta.ProviderMap[1] = provider
+	meta.ParsedProviders = map[uint]providers.Provider{1: &slowRequestBuilder{providers.OpenAI{BaseURL: up.URL}}}
+	_, _, _, _, err = BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil || !strings.Contains(err.Error(), "retry time out") || p.Attempts != 0 {
+		t.Fatalf("preparation timeout: attempts=%d err=%v", p.Attempts, err)
+	}
+}
+
+func (blockedAdmission) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, chatgpt.ErrBusy
+}
+
+func TestDoWithHeaderTimeoutBeforeDispatch(t *testing.T) {
+	client := &http.Client{Transport: blockedAdmission{}}
+	req, _ := http.NewRequest(http.MethodPost, "https://example.invalid", nil)
+	_, _, err := doWithHeaderTimeout(t.Context(), client, req, time.Millisecond)
+	if !errors.Is(err, errResponseHeaderTimeout) || !errors.Is(err, errAdmissionTimeout) || chatgpt.CanFailover(err) {
+		t.Fatalf("local admission timed out before POST: %v", err)
+	}
+}
 
 // TestDoWithHeaderTimeoutFires 验证:响应头超过预算未到达时返回 errResponseHeaderTimeout,
 // 而不是与客户端断开难以区分的 context.Canceled。

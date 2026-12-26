@@ -70,6 +70,21 @@ var protectedFields = map[string]bool{
 
 var dropPathShape = regexp.MustCompile(`^[A-Za-z_][\w.\-]*$`)
 
+// For an unstructured rejection, accept only a whole parameter complaint,
+// never a phrase embedded in output, an SSE frame or a truncated JSON body.
+func plainParamComplaint(body []byte) bool {
+	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(body)), "plain text:"))
+	if text == "" || strings.ContainsAny(text, "{}[]\r\n") {
+		return false
+	}
+	for _, re := range paramComplaintPatterns {
+		if match := re.FindString(text); match != "" && (match == text || match+"." == text) {
+			return true
+		}
+	}
+	return false
+}
+
 // DetectParamComplaint 判定一条上游错误是否点名了"我们不认识的参数"。
 // 返回参数路径（JSON 点路径，支持 messages.0.foo 的数组下标写法）。
 func DetectParamComplaint(status int, body []byte) (string, bool) {
