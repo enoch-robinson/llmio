@@ -56,6 +56,28 @@ func TestPrepareCacheBreakpoints(t *testing.T) {
 	}
 }
 
+func TestPrepareCacheRefusalHistory(t *testing.T) {
+	for chat, key := range map[bool]string{true: "messages", false: "input"} {
+		body := `{"` + key + `":[{"role":"assistant","content":[
+			{"type":"refusal","refusal":"first"},
+			{"type":"refusal","refusal":"second","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"},"ignored":true}
+		]}]}`
+		out, err := Prepare([]byte(body), "m", chat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := mustSlice(t, decodePrepared(t, out)["input"])
+		parts := mustMap(t, input[0])["content"]
+		want := []any{
+			map[string]any{"type": "refusal", "refusal": "first"},
+			map[string]any{"type": "refusal", "refusal": "second", "prompt_cache_breakpoint": map[string]any{"mode": "explicit", "ttl": "30m"}},
+		}
+		if !reflect.DeepEqual(parts, want) {
+			t.Errorf("%s: refusal history or breakpoint changed: %v", key, parts)
+		}
+	}
+}
+
 func TestPrepareCacheAbsentAndFilePrivacy(t *testing.T) {
 	if _, err := Prepare([]byte(`{"input":[{"type":"additional_tools","tools":[],"prompt_cache_breakpoint":{"mode":"private-mode"}}]}`), "m", false); err == nil || !strings.Contains(err.Error(), "prompt_cache_breakpoint") || strings.Contains(err.Error(), "private") {
 		t.Error("expected redacted rejection of additional_tools breakpoint")

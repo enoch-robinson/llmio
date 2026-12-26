@@ -843,7 +843,7 @@ func normalizeContentPart(raw json.RawMessage, role, path string) (any, error) {
 			}
 			refusal = s
 		}
-		return map[string]any{"type": "refusal", "refusal": refusal}, nil
+		return withCacheBreakpoint(map[string]any{"type": "refusal", "refusal": refusal}, obj["prompt_cache_breakpoint"]), nil
 	case "input_image", "image_url":
 		return normalizeImagePart(obj, path)
 	case "input_file":
@@ -1633,7 +1633,7 @@ func convertChatContentPart(raw json.RawMessage, role, path string) (any, error)
 			}
 			refusal = s
 		}
-		return map[string]any{"type": "refusal", "refusal": refusal}, nil
+		return withCacheBreakpoint(map[string]any{"type": "refusal", "refusal": refusal}, obj["prompt_cache_breakpoint"]), nil
 	default:
 		return nil, unsupportedField(path, "unsupported content part type")
 	}
