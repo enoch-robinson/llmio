@@ -411,9 +411,8 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 	next, err := m.refresh(refreshCtx, c)
 	m.mu.Lock()
 	a = m.data
-	if a.View.Status == "reauthorize" {
-		return "", ErrUnavailable
-	}
+	// Pairing and logout are serialized with refresh. A concurrent rejection
+	// here applies to the old bearer, not a successful replacement.
 	if err == nil && a.Rejected && (next.AccessToken == c.AccessToken || next.AccessToken == "") {
 		// A successful refresh response is not enough if it cannot replace
 		// the rejected bearer. Preserve a rotated refresh token for recovery.
@@ -424,7 +423,7 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 		m.refreshDelay = min(15*time.Minute, max(30*time.Second, 2*m.refreshDelay))
 		m.refreshAfter = time.Now().Add(m.refreshDelay)
 		a.View.Status = "refresh_failed"
-		if errors.Is(err, siwc.ErrReauthorize) {
+		if m.data.View.Status == "reauthorize" || errors.Is(err, siwc.ErrReauthorize) {
 			a.View.Status = "reauthorize"
 		}
 		a.note(a.View.Status)

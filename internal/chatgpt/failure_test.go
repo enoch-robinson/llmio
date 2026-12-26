@@ -160,6 +160,93 @@ func TestFailureScope(t *testing.T) {
 	}
 }
 
+func TestFailureDuringRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+	}{
+		{"replacement", "connected"},
+		{"exhausted", "exhausted"},
+		{"unchanged", "reauthorize"},
+		{"failed", "reauthorize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(t)
+			connect(t, m)
+			session := m.session
+			m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+				// An earlier stream fails while the refresh request is in flight.
+				m.failure(session, c.AccessToken, 200, "invalid_authentication", "", "", "", false)
+				if tc.name == "exhausted" {
+					m.failure(session, c.AccessToken, 200, "usage_limit_exceeded", "", "", "", false)
+				}
+				if tc.name == "failed" {
+					return siwc.Credentials{}, ErrUnavailable
+				}
+				if tc.name != "unchanged" {
+					c.AccessToken = "rotated-access"
+				}
+				c.RefreshToken = "rotated-refresh"
+				return c, nil
+			}
+			err := m.Refresh(t.Context())
+			if (err != nil) != (tc.status == "reauthorize") || m.Status().Status != tc.status {
+				t.Errorf("refresh: %v, status %s, want %s", err, m.Status().Status, tc.status)
+			}
+			next, err := Open(m.db, true)
+			if err != nil || next.Status().Status != tc.status {
+				t.Fatal("rotation status not durable")
+			}
+			if tc.name != "failed" && next.data.Credentials.RefreshToken != "rotated-refresh" {
+				t.Fatal("lost rotated refresh token")
+			}
+			if tc.status != "reauthorize" && (next.data.Rejected || next.data.Credentials.AccessToken != "rotated-access") {
+				t.Fatal("replacement bearer not saved")
+			}
+		})
+	}
+}
+
+func TestPauseDuringRotationStopsDispatch(t *testing.T) {
+	for _, mode := range []string{"automatic catalog", "inference"} {
+		t.Run(mode, func(t *testing.T) {
+			m := testManager(t)
+			connect(t, m)
+			m.data.Credentials.ExpiresAt = time.Now()
+			session := m.session
+			m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+				m.failure(session, c.AccessToken, 200, "invalid_authentication", "", "", "", false)
+				m.failure(session, c.AccessToken, 200, "usage_limit_exceeded", "", "", "", false)
+				c.AccessToken, c.RefreshToken = "rotated-access", "rotated-refresh"
+				c.ExpiresAt = time.Now().Add(time.Hour)
+				return c, nil
+			}
+			old := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			calls := 0
+			http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return quotaTestResponse(`{"models":[]}`, nil)(r)
+			})
+			var err error
+			if mode == "inference" {
+				err = requestFailure(t, m)
+			} else {
+				err = m.syncCatalog(t.Context(), false)
+			}
+			if err == nil || calls != 0 || m.Status().Status != "exhausted" {
+				t.Fatalf("after pause: err=%v calls=%d status=%s", err, calls, m.Status().Status)
+			}
+			next, err := Open(m.db, true)
+			if err != nil || next.Status().Status != "exhausted" || next.data.Credentials.RefreshToken != "rotated-refresh" {
+				t.Fatal("pause or rotation not durable")
+			}
+			if next.Sync(t.Context()) != nil || calls != 1 || next.Status().Status != "connected" {
+				t.Fatal("explicit recheck did not resume dispatch")
+			}
+		})
+	}
+}
+
 func TestUnsavedRefreshPlanFailure(t *testing.T) {
 	for code, want := range map[string]string{
 		"subscription_sharing_usage_limit_exceeded": "exhausted",

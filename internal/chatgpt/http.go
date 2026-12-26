@@ -54,7 +54,7 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	res, err := m.send(req, s.ProviderID, session, nil)
+	res, err := m.send(req, s.ProviderID, session, nil, recheck)
 	if err != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -111,7 +111,7 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	return m.save(a)
 }
 
-func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport) (*http.Response, error) {
+func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport, recheck bool) (*http.Response, error) {
 	token, err := m.sessionToken(req.Context(), session, id, "", false)
 	if err != nil {
 		return nil, err
@@ -141,6 +141,8 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			err = ErrUnavailable
 		} else if inference != nil {
 			err = inference.checkLocked()
+		} else if !recheck && (m.data.Restricted || m.data.Exhausted || m.data.View.RetryAt.After(time.Now())) {
+			err = ErrUnavailable
 		}
 		m.mu.Unlock()
 		if err != nil {
@@ -382,7 +384,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		m.mu.Unlock()
 		<-m.slots
 	})
-	res, err := m.send(req, t.ProviderID, session, &t)
+	res, err := m.send(req, t.ProviderID, session, &t, false)
 	if err != nil {
 		release()
 		return nil, err

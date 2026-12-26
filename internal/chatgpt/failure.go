@@ -118,8 +118,7 @@ func (m *Manager) failure(session context.Context, token string, status int, cod
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a := m.data
-	if session != m.session || (!plan && token != a.Credentials.AccessToken) ||
-		(a.View.Status == "reauthorize" && !(m.unsaved && plan)) {
+	if session != m.session || (!plan && (token != a.Credentials.AccessToken || a.View.Status == "reauthorize")) {
 		return result
 	}
 	switch result {
