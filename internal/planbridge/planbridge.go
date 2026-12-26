@@ -33,12 +33,39 @@ func Prepare(raw []byte, model string, chat bool) ([]byte, error) {
 // PrepareWithDrops also returns the fixed names of parameters removed
 // from the subscription request. Never inspect nested tool or schema fields.
 func PrepareWithDrops(raw []byte, model string, chat bool) ([]byte, []string, error) {
+	body, dropped, _, err := PrepareWithTier(raw, model, chat, "client")
+	return body, dropped, err
+}
+
+// PrepareWithTier applies the subscription policy and returns the requested
+// tier ("default" or "fast"), not the tier actually served.
+func PrepareWithTier(raw []byte, model string, chat bool, policy string) ([]byte, []string, string, error) {
+	return PrepareWithClientTier(raw, nil, model, chat, policy)
+}
+
+// PrepareWithClientTier takes the original client body only when extra_body
+// was applied. JSON paths, not just literal keys, can override service_tier.
+func PrepareWithClientTier(raw, client []byte, model string, chat bool, policy string) ([]byte, []string, string, error) {
 	obj, err := parseObject(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
+	}
+	if client != nil {
+		original, err := parseObject(client)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		delete(obj, "service_tier")
+		if v, ok := original["service_tier"]; ok {
+			obj["service_tier"] = v
+		}
 	}
 	if err := checkForbidden(obj); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
+	}
+	tier, err := applyTier(obj, policy)
+	if err != nil {
+		return nil, nil, "", err
 	}
 	var dropped []string
 	for _, field := range droppedRequestFields {
@@ -65,9 +92,53 @@ func PrepareWithDrops(raw []byte, model string, chat bool) ([]byte, []string, er
 		body, err = prepareResponses(obj, model)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return body, dropped, nil
+	return body, dropped, tier, nil
+}
+
+func normalizeTier(value string) string {
+	switch value {
+	case "priority", "fast":
+		return "fast"
+	case "default":
+		return "default"
+	}
+	return ""
+}
+
+func applyTier(obj map[string]json.RawMessage, policy string) (string, error) {
+	value, err := optionalStringField(obj, "service_tier")
+	if err != nil {
+		return "", err
+	}
+	tier := normalizeTier(value)
+	if tier == "" && value != "auto" && rawPresent(obj["service_tier"]) {
+		return "", invalidField("service_tier", "auto, default, fast or priority")
+	}
+	switch policy {
+	case "", "client":
+	case "standard":
+		if tier == "fast" {
+			return "", unsupportedField("service_tier", "only standard speed is allowed")
+		}
+		tier = "default"
+	case "fast", "prefer_fast":
+		if policy == "fast" && tier == "default" {
+			return "", unsupportedField("service_tier", "only fast speed is allowed")
+		}
+		if tier == "" {
+			tier = "fast"
+		}
+	default:
+		return "", errors.New("planbridge: invalid service_tier policy")
+	}
+	if tier == "" {
+		delete(obj, "service_tier")
+		return "default", nil
+	}
+	obj["service_tier"] = marshalRaw(tier)
+	return tier, nil
 }
 
 var errInvalidBody = errors.New("planbridge: request body is not a valid JSON object")
@@ -268,7 +339,7 @@ var droppedRequestFields = []string{
 	"truncation", "prompt_cache_retention", "multi_agent", "moderation", "max_tool_calls",
 	"temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty",
 	"logit_bias", "logprobs", "top_logprobs", "seed", "user", "metadata",
-	"safety_identifier", "service_tier", "stream_options", "min_p",
+	"safety_identifier", "stream_options", "min_p",
 	"repetition_penalty", "typical_p", "top_a",
 }
 
@@ -511,7 +582,7 @@ func prepareChat(obj map[string]json.RawMessage, model string) ([]byte, error) {
 	if textRaw != nil {
 		out["text"] = textRaw
 	}
-	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "instructions"} {
+	for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "instructions", "service_tier"} {
 		if r, ok := obj[k]; ok && rawPresent(r) {
 			out[k] = r
 		}

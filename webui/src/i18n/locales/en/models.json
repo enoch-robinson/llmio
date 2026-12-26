@@ -192,6 +192,18 @@
     "cancel": "Cancel"
   },
   "association_form": {
+    "tier": {
+      "label": "ChatGPT service tier",
+      "client": "Follow client",
+      "client_hint": "Use the tier requested by the client. Fast may use more subscription quota.",
+      "standard": "Standard only",
+      "standard_hint": "Reject requests that explicitly ask for Fast.",
+      "prefer_fast": "Prefer Fast",
+      "prefer_fast_hint": "Use Fast unless the client requests Standard. Fast may use more subscription quota.",
+      "fast": "Require Fast",
+      "fast_hint": "Reject requests that explicitly ask for Standard. Fast may use more subscription quota.",
+      "fallback": "Retry once on Standard if the upstream explicitly rejects Fast"
+    },
     "add_title": "Add Association",
     "edit_title": "Edit Association",
     "model_label": "Model",

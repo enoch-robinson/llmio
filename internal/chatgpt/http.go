@@ -1,6 +1,7 @@
 package chatgpt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,9 +72,10 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	defer res.Body.Close()
 	var list struct {
 		Models []struct {
-			Slug       string `json:"slug"`
-			Display    string `json:"display_name"`
-			Visibility string `json:"visibility"`
+			Slug       string          `json:"slug"`
+			Display    string          `json:"display_name"`
+			Visibility string          `json:"visibility"`
+			Tiers      json.RawMessage `json:"supported_service_tiers"`
 		} `json:"models"`
 	}
 	err = json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&list)
@@ -96,7 +98,7 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	a.View.Models = nil
 	for _, v := range list.Models {
 		if v.Visibility == "list" && v.Slug != "" {
-			a.View.Models = append(a.View.Models, Model{v.Slug, v.Display})
+			a.View.Models = append(a.View.Models, Model{ID: v.Slug, Name: v.Display, FastStatus: declaredFast(v.Tiers)})
 		}
 	}
 	a.SyncFailed = false
@@ -191,7 +193,16 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		var denial struct {
 			Error struct{ Code, Type, Param string }
 		}
-		decodeErr := json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&denial)
+		var rejection []byte
+		var body io.Reader = io.LimitReader(res.Body, 16<<10)
+		if inference != nil && inference.fast && (res.StatusCode == 400 || res.StatusCode == 422) {
+			raw, readErr := io.ReadAll(io.LimitReader(res.Body, (16<<10)+1))
+			if readErr == nil && len(raw) <= 16<<10 {
+				rejection = raw
+			}
+			body = bytes.NewReader(raw)
+		}
+		decodeErr := json.NewDecoder(body).Decode(&denial)
 		res.Body.Close()
 		if decodeErr != nil {
 			denial.Error.Code, denial.Error.Type, denial.Error.Param = "", "", ""
@@ -200,12 +211,17 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			denial.Error.Code = denial.Error.Type
 		}
 		rotating := res.StatusCode == 401 && attempt == 0
-		failure := m.failure(session, token, res.StatusCode, denial.Error.Code, denial.Error.Param,
-			res.Header.Get("X-Request-Id"), res.Header.Get("Retry-After"), rotating)
+		failure := m.requestFailure(inference, session, token, res.StatusCode, denial.Error.Code, denial.Error.Param,
+			res.Header.Get("X-Request-Id"), res.Header.Get("Retry-After"), rotating, rejection)
 		if errors.Is(decodeErr, ErrIdleTimeout) || context.Cause(req.Context()) == ErrIdleTimeout {
 			return nil, ErrIdleTimeout
 		}
 		if rotating {
+			if inference != nil && (inference.fallback || inference.probe) {
+				// The rejected bearer is blocked; the next request can refresh
+				// it. Never spend a second POST on a fallback or manual probe.
+				return nil, failure
+			}
 			token, err = m.sessionToken(req.Context(), session, id, token, false)
 			if err != nil {
 				return nil, err
@@ -218,29 +234,39 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 }
 
 type boundTransport struct {
-	manager      *Manager
-	session      context.Context
-	model        string
-	ProviderID   uint
-	DeviceID     uint
-	Chat, Stream bool
-	timeout      func()
+	manager       *Manager
+	session       context.Context
+	model         string
+	ProviderID    uint
+	DeviceID      uint
+	Chat, Stream  bool
+	fast, probe   bool
+	fallback      bool
+	probeRevision uint64
+	timeout       func()
 }
 
 // Bind checks the model and captures its account session in one critical
 // section, before the gateway starts preparing the body. Provider IDs survive
 // logout and therefore cannot identify the authorized account on their own.
 func (m *Manager) Bind(providerID, deviceID uint, model string, chat, stream bool) (http.RoundTripper, error) {
+	tr, _, err := m.BindForLog(providerID, deviceID, model, chat, stream)
+	return tr, err
+}
+
+// BindForLog captures the usage window timestamp under the same lock as
+// grant replacement. Waiting for that lock may span a new authorization.
+func (m *Manager) BindForLog(providerID, deviceID uint, model string, chat, stream bool) (http.RoundTripper, time.Time, error) {
 	if m == nil || deviceID == 0 {
-		return nil, ErrUnavailable
+		return nil, time.Time{}, ErrUnavailable
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t := boundTransport{manager: m, session: m.session, model: model, ProviderID: providerID, DeviceID: deviceID, Chat: chat, Stream: stream}
 	if err := t.checkLocked(); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return t, nil
+	return t, time.Now(), nil
 }
 
 // Caller holds manager.mu. Use the same admission rules on either side of
@@ -264,6 +290,14 @@ func (t boundTransport) checkLocked() error {
 	}
 	if s.Status == "temporary" {
 		return ErrTemporary
+	}
+	if t.fast && !t.probe {
+		switch t.manager.fastStateLocked(t.model).status {
+		case "exhausted":
+			return ErrFastExhausted
+		case "temporary":
+			return ErrFastTemporary
+		}
 	}
 	return nil
 }
@@ -325,8 +359,13 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
+	speed, _ := req.Context().Value(tierKey{}).(tierOptions)
+	t.fast, t.fallback = speed.fast, speed.fallback
 	m.mu.Lock()
 	err := t.checkLocked()
+	if err == nil && t.fast && m.fastActive >= m.fastLimit {
+		err = ErrFastBusy
+	}
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -372,11 +411,23 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		closeCall()
 		return nil, ErrBusy
 	}
+	if t.fast {
+		if m.fastActive >= m.fastLimit {
+			m.mu.Unlock()
+			<-m.slots
+			closeCall()
+			return nil, ErrFastBusy
+		}
+		m.fastActive++
+	}
 	m.devices[t.DeviceID]++
 	m.mu.Unlock()
 	release := sync.OnceFunc(func() {
 		closeCall()
 		m.mu.Lock()
+		if t.fast {
+			m.fastActive--
+		}
 		m.devices[t.DeviceID]--
 		if m.devices[t.DeviceID] == 0 {
 			delete(m.devices, t.DeviceID)
@@ -403,8 +454,10 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !ok {
 		opts.includeUsage = true // compatibility for callers of Bind without options
 	}
+	failed := false
 	onFailure := func(code, param string) {
-		err := m.failure(session, token, 200, code, param, requestID, "", false)
+		failed = true
+		err := m.requestFailure(&t, session, token, 200, code, param, requestID, "", false, nil)
 		if opts.onFailure != nil {
 			opts.onFailure(err)
 		}
@@ -415,6 +468,14 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	})
 	context.AfterFunc(callCtx, release)
-	res.Body = &heldBody{planbridge.AdaptWithOptions(res.Body, t.Chat, t.Stream, opts.includeUsage, onFailure, opts.onIncomplete, opts.onUsage), release, callCtx, onIdle}
+	onTier := func(actual string) {
+		if t.fast && !t.probe && !failed {
+			m.observeFast(&t, servedFast(actual), "")
+		}
+		if speed.onTier != nil {
+			speed.onTier(actual)
+		}
+	}
+	res.Body = &heldBody{planbridge.AdaptWithTier(res.Body, t.Chat, t.Stream, opts.includeUsage, onFailure, opts.onIncomplete, opts.onUsage, onTier), release, callCtx, onIdle}
 	return res, nil
 }

@@ -3,6 +3,7 @@
 package chatgpt
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -37,8 +38,9 @@ type record struct {
 func (record) TableName() string { return "chatgpt_credentials" }
 
 type Model struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	FastStatus string `json:"fast_status,omitempty"`
 }
 type Event struct {
 	Time      time.Time `json:"time"`
@@ -73,6 +75,8 @@ type Status struct {
 	QueueSeconds      int `json:"queue_seconds"`
 	DeviceConcurrency int `json:"device_concurrency"`
 	IdleSeconds       int `json:"idle_seconds"`
+	FastConcurrency   int `json:"fast_concurrency"`
+	FastActive        int `json:"fast_active"`
 }
 
 // CatalogAvailable excludes grants that require explicit action to resume.
@@ -124,6 +128,11 @@ type Manager struct {
 	idleTimeout  time.Duration
 	perDevice    int
 	devices      map[uint]int
+	fastLimit    int
+	fastActive   int
+	fastEvidence map[string]fastObservation
+	fastRevision uint64
+	probing      bool
 	session      context.Context
 	endSession   context.CancelFunc
 	// Serialize credential mutations, not status reads or stream cleanup.
@@ -191,8 +200,8 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	if err := db.AutoMigrate(&record{}); err != nil {
 		return nil, err
 	}
-	limits := []int{4, 20, 60, 0, 120}
-	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS"} {
+	limits := []int{4, 20, 60, 0, 120, 0}
+	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS", "FAST_CONCURRENCY"} {
 		if value := os.Getenv("LLMIO_CHATGPT_" + name); value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 || n > 1024 {
@@ -203,6 +212,7 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	}
 	m := &Manager{db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh, slots: make(chan struct{}, limits[0]), queue: make(chan struct{}, limits[1]),
 		queueTimeout: time.Duration(limits[2]) * time.Second, perDevice: limits[3], idleTimeout: time.Duration(limits[4]) * time.Second, devices: make(map[uint]int)}
+	m.fastLimit = min(cap(m.slots), cmp.Or(limits[5], cap(m.slots)))
 	m.session, m.endSession = context.WithCancel(context.Background())
 	var err error
 	m.key, err = newCipher(raw)
@@ -263,6 +273,7 @@ func (m *Manager) save(a account) error {
 	if m.data.View.Connected && (!a.View.Connected || !a.View.AuthorizedAt.Equal(m.data.View.AuthorizedAt)) {
 		// A replacement grant also invalidates any in-flight catalog sync.
 		m.endSession()
+		m.fastEvidence = nil
 		m.syncing = false
 		m.session, m.endSession = context.WithCancel(context.Background())
 	}
@@ -326,6 +337,11 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	s := m.data.status()
 	s.Active, s.Queued = len(m.slots), len(m.queue)
+	s.FastActive, s.FastConcurrency = m.fastActive, m.fastLimit
+	s.Models = slices.Clone(s.Models)
+	for i, model := range s.Models {
+		s.Models[i].FastStatus = cmp.Or(m.fastStateLocked(model.ID).status, model.FastStatus, "unknown")
+	}
 	s.Concurrency, s.QueueSize = cap(m.slots), cap(m.queue)
 	s.QueueSeconds, s.IdleSeconds = int(m.queueTimeout/time.Second), int(m.idleTimeout/time.Second)
 	s.DeviceConcurrency = m.perDevice

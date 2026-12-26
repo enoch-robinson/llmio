@@ -35,7 +35,7 @@
 
    两种方式都在 `auth.openai.com` 核对账号、工作区和权限。临时回调只监听浏览器电脑的 `127.0.0.1`，不需要开放 Docker 或 VPS 端口。网关使用 PKCE 交换并验证身份。不要转发配对码、登录链接或回调地址。重新授权须使用原注册账号；失败不会清空旧授权。
 
-   **快速创建模型与密钥**：同步成功后选择上游模型，确认对外模型名（默认使用上游模型 ID）和密钥名称。创建后分别复制 Base URL、API Key 和模型名到客户端，优先使用 Responses，也支持 Chat Completions 兼容模式。密钥默认隐藏，关闭弹窗会清除本次显示的密钥。新密钥仅允许该逻辑模型，可复用同一条已启用的专属路由，不能覆盖其他同名模型。使用快速创建可跳过第 3、4 步。
+   **快速创建模型与密钥**：同步成功后选择上游模型，确认对外模型名（默认使用上游模型 ID）和密钥名称。创建后分别复制 Base URL、API Key 和模型名到客户端，优先使用 Responses，也支持 Chat Completions 兼容模式。密钥默认隐藏，关闭弹窗会清除本次显示的密钥。新密钥仅允许本次选择的逻辑模型（默认一个，勾选 Fast 别名时两个），可复用已启用的专属路由，不能覆盖其他同名模型。使用快速创建可跳过第 3、4 步。
 3. 首次成功后自动创建 `ChatGPT OAuth` 供应商，读取该账号可见的模型。模型页新建专用逻辑模型（如 `personal-code`），关联这个供应商和已同步的上游模型，按实际支持情况开启工具、图片等能力。不要把付费供应商关联到同一逻辑模型。同步只更新可选目录，不自动发布新模型，也不覆盖别名。
 4. 在「密钥管理」选择或创建 API Key。**全模型权限包含已发布的 ChatGPT 模型，已有全模型密钥升级后也会生效**。升级前请检查密钥持有者及用途，不希望使用订阅额度的密钥应改为仅授权指定模型。受限密钥需要勾选目标逻辑模型（如 `personal-code`）。管理员 `TOKEN` 不能代替 API Key 访问订阅模型。
 
@@ -50,6 +50,31 @@
 - 请求须携带完整历史。支持函数工具、拒答历史、已完成的 `web_search_call` 和回答引用；联网搜索仍取决于模型和工作区。Chat 可用 `type: "file"` 的 `file.filename` 和 `file.file_data` 提交内联文件；不代为上传或下载文件，不接受 `input_file` 的 `file_id` 或 `file_url`。实际文件类型和大小还受模型及本地隐私策略限制。
 - 采样、截断、缓存保留等无法执行的设置会被移除，日志记录固定字段名，不记录字段值。不能安全忽略的会话引用、工具预算、审核策略和不支持的托管工具会明确拒绝。Chat 流仅在 `stream_options.include_usage: true` 时发送独立的 `choices: []` 用量块；网关计量不依赖此开关。
 - HTTP 200 仅表示已开流。检查 `response.completed`、`response.failed`、`response.incomplete` 或 `error`；未确认终态的 `[DONE]` 不能证明成功。部分完成时仍返回已有输出、记录可用的用量，不自动重发；日志归入错误并单独标注 `response.incomplete`，原因仅保留 `max_output_tokens`、`content_filter` 或 `unknown`。
+
+## 使用 Fast
+
+Fast 调整同一模型的处理速度，不降低 `reasoning.effort`，也不保证每次请求都加速。**可能消耗更多订阅额度或积分。** [普通 API 的 Fast 说明](https://developers.openai.com/api/docs/guides/fast-mode/)不代表你的 ChatGPT 订阅或工作区也支持该档位。
+
+- **OpenCode 或仅能选模型名的客户端**：快速创建时勾选同时创建 Fast 模型，例如普通名 `personal-code`，Fast 名 `personal-code-fast`。客户端刷新目录后选择对应模型。两条新关联分别采用「仅标准」和「强制 Fast」，共享同一个真实上游 ID。网关不会猜测或裁剪 `-fast` 后缀。也可在模型管理中单独创建关联并给不同设备分配不同模型权限。
+- **支持请求参数的客户端**：在 `/v1/responses` 或 `/v1/chat/completions` 的请求顶层指定 `"service_tier":"fast"`，也接受 `"priority"` 并统一转为 `"fast"`。示例：`{"model":"personal-code","input":"解释这段代码","service_tier":"fast","reasoning":{"effort":"high"}}`，需使用允许客户端指定 Fast 的关联。`flex`、`ultrafast` 等未实现的档位会返回 400。普通 API 渠道不使用订阅策略。
+
+| 关联速度策略 | 未传、`null` 或 `auto` | `default` | `fast` / `priority` |
+| --- | --- | --- | --- |
+| 跟随客户端 `client` | 上游默认 | 标准 | Fast |
+| 仅标准 `standard` | 标准 | 标准 | 拒绝 |
+| 默认 Fast `prefer_fast` | Fast | 标准 | Fast |
+| 强制 Fast `fast` | Fast | 拒绝 | Fast |
+
+升级前已有的关联默认跟随客户端。**以前被移除的客户端 `service_tier` 现在会生效**。若不希望设备请求 Fast，请把关联设为「仅标准」，并检查全模型密钥。订阅关联的额外请求体 `extra_body` 不能指定或覆盖速度档位。双建时，复用的基础关联可以是「跟随客户端」或「仅标准」，复用的 Fast 关联必须为「强制 Fast」。复用不会更改原策略、能力或其他密钥；同名冲突时整次创建回滚。
+
+**降级与额度保护**：默认不重试标准档。管理员可按关联开启降级。只有上游在开流前以 HTTP 400/422 明确拒绝 Fast 参数，且只返回完整的错误对象、没有输出或用量时，才在同一授权、同一模型上显式发送一次 `"service_tier":"default"`。如果上游连该字段都不支持，标准重试也会失败，不会再次派发。不因超时、权限不足、普通 429、额度耗尽或 SSE 失败重放，不切换到付费 API。即使禁用网关重试，上游也可能自行返回标准档。`LLMIO_CHATGPT_FAST_CONCURRENCY` 可独立限制同时运行的 Fast 请求（1–1024，默认沿用总并发，不能突破总并发），超出返回 429 `subscription_fast_busy`。
+
+**验证与统计**：
+
+1. 在 ChatGPT OAuth 面板选模型并确认「测试 Fast」。这会用当前授权发送一次固定短提示，可能消耗额度；普通模型同步不会触发它。目录明确列出支持的档位时只标记「已声明」，上游有效终态报告 `fast` 或 `priority` 才确认加速，报告 `default` 表示实际使用标准，未报告则保留「未确认」。不要用延迟或别名推断实际档位。
+2. 明确的 Fast 不支持、受限、暂不可用或额度耗尽按当前授权和上游模型单独记录，不影响标准请求。Fast 临时退避后可重试；Fast 专属额度耗尽后，先在官方确认恢复，再手动验证。未确认实际 Fast 的测试不能解除耗尽暂停。运行时观测不跨重启或重新授权。普通账号级限额、鉴权和工作区限制仍按下文处理。
+3. 日志详情区分请求档位、实际档位、网关重试和上游降级。面板汇总当前授权最近 24 小时内保留的带档位日志：一次网关降级仍计为一次 Fast 请求。确认率为成功且确认使用 Fast 的请求数除以 Fast 请求数；降级次数只计明确报告标准档的 Fast 请求。Fast tokens 包含失败终态明确报告的 Fast 用量。首块时延、TPS 使用成功且实际档位已知的有效样本平均值。手动验证不计入设备日志，统计不是官方额度或费用。
+4. 管理员接口：`POST /api/chatgpt/setup` 可传同级 `fast_model`；关联写入使用 `tier_policy` 和 `fast_fallback`。`POST /api/chatgpt/fast/test` 需要 `upstream`、当前 `authorized_at` 和 `confirm:true`，返回 `fast_status`；`GET /api/chatgpt/fast/stats?authorized_at=…` 仅查询本地统计，传入的授权时间与当前账号不符时拒绝返回数据。
 
 ## 查看用量
 

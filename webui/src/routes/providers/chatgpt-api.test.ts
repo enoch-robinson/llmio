@@ -13,6 +13,8 @@ import { apiRequest } from "@/lib/api"
 import {
   fetchChatgptHelper,
   getChatgptUsage,
+  getFastStats,
+  testChatgptFast,
   type ChatgptUsage,
 } from "@/routes/providers/chatgpt-api"
 
@@ -43,6 +45,18 @@ afterEach(() => {
 })
 
 describe("ChatGPT 用量 API", () => {
+  it("Fast 测试只提交已确认的上游和授权时间，统计单独读取", async () => {
+    await testChatgptFast("gpt-test", "2026-12-22T09:00:00Z")
+    expect(mocked.apiRequest).toHaveBeenCalledWith("/chatgpt/fast/test", {
+      method: "POST",
+      body: JSON.stringify({ upstream: "gpt-test", authorized_at: "2026-12-22T09:00:00Z", confirm: true }),
+    })
+    await getFastStats("2026-12-22T09:00:00.123456789+08:00")
+    expect(mocked.apiRequest).toHaveBeenLastCalledWith(
+      "/chatgpt/fast/stats?authorized_at=2026-12-22T09%3A00%3A00.123456789%2B08%3A00",
+      { signal: expect.any(AbortSignal) }
+    )
+  })
   it("读取本地用量聚合", async () => {
     const payload: ChatgptUsage = {
       authorized_at: "2026-12-22T09:00:00Z",

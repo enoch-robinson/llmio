@@ -62,7 +62,7 @@ func TestSubscriptionFailureOverridesCompletion(t *testing.T) {
 	for _, label := range []string{"response.completed", "response.output_item.added", "response.failed"} {
 		for _, chat := range []bool{true, false} {
 			for _, stream := range []bool{true, false} {
-				src := sse(label, `{"type":"response.failed","delta":1,"response":{"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
+				src := sse(label, `{"type":"response.failed","delta":1,"service_tier":[],"response":{"service_tier":{"PRIVATE":1},"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
 				var code string
 				body := AdaptWithOptions(io.NopCloser(strings.NewReader(src)), chat, stream, true, func(c, _ string) { code = c }, nil, nil)
 				out, err := io.ReadAll(body)

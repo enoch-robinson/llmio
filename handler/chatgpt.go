@@ -63,6 +63,8 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))
+	group.POST("/fast/test", testChatGPTFast(m))
+	group.GET("/fast/stats", chatGPTFastStats(m))
 	group.POST("/pair", func(c *gin.Context) {
 		code, expiresAt := m.PairWithExpiry()
 		common.Success(c, gin.H{"code": code, "expires_at": expiresAt})

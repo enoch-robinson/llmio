@@ -65,6 +65,34 @@
     "fetch_model_failed": "Failed to fetch provider models: {{message}}"
   },
   "chatgpt": {
+    "fast": {
+      "status": {
+        "unknown": "Unconfirmed",
+        "declared": "Advertised, not verified",
+        "verified": "Verified",
+        "unsupported": "Unsupported",
+        "restricted": "Restricted",
+        "temporary": "Temporarily unavailable",
+        "exhausted": "Quota exhausted",
+        "downgraded": "Downgraded to Standard"
+      },
+      "load": "Fast concurrency {{active}}/{{capacity}}",
+      "test": "Test Fast",
+      "cost": "This sends one live Fast request to the selected model and may use extra subscription quota.",
+      "confirm": "Send test request",
+      "failed": "Fast test failed. Check the connection and subscription status.",
+      "stats": "Last 24 hours",
+      "stats_failed": "Could not load Fast statistics.",
+      "empty": "No service tier records in the last 24 hours.",
+      "requests": "Fast / total requests (share)",
+      "verified": "Verified Fast (rate)",
+      "downgraded": "Confirmed Fast to Standard downgrades",
+      "tokens": "Fast tokens",
+      "standard": "Standard",
+      "first": "Avg. first chunk (ms)",
+      "speed": "Avg. speed (tokens/s)",
+      "note": "Based on gateway tier logs since the latest authorization, not actual subscription charges. — means no data."
+    },
     "title": "ChatGPT OAuth",
     "loading": "Loading ChatGPT OAuth status",
     "load_failed": "Failed to load ChatGPT OAuth status",

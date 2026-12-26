@@ -478,6 +478,18 @@ describe("日志页 · 协议转换", () => {
     expect(screen.getByText("丢掉了 seed 参数")).toBeInTheDocument()
   })
 
+  it("订阅日志区分请求档位、实际档位和降级", async () => {
+    mocked.getLogs.mockResolvedValue(response([log({
+      Style: "openai-res", upstream_style: "chatgpt-oauth",
+      bridge_notes: "tier_request_fast,tier_actual_default,tier_downgraded",
+    })]))
+    renderPage()
+    await openDetail()
+    expect(await screen.findByText("请求档位：Fast")).toBeVisible()
+    expect(screen.getByText("实际档位：标准")).toBeVisible()
+    expect(screen.getByText("请求 Fast，上游降级为标准档")).toBeVisible()
+  })
+
   it("订阅部分完成时说明输出不完整及未执行的参数", async () => {
     mocked.getLogs.mockResolvedValue(response([log({
       Style: "openai-res", upstream_style: "chatgpt-oauth", Status: "error",

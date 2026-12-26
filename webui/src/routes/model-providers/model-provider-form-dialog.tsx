@@ -1,5 +1,6 @@
 import { withPrivacyChoice } from "@/lib/privacy"
 import { PrivacyAfterCreate } from "@/components/privacy-setup"
+import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { FieldArrayWithId, UseFormReturn } from "react-hook-form";
@@ -210,6 +211,8 @@ export function ModelProviderFormDialog({
                           const parsed = parseInt(value);
                           field.onChange(parsed);
                           form.setValue("provider_name", "");
+                          form.setValue("tier_policy", "client");
+                          form.setValue("fast_fallback", false);
                         }}
                       >
                         <FormControl>
@@ -311,6 +314,35 @@ export function ModelProviderFormDialog({
                   </FormItem>
                 )}
               />
+              {providers.some(p => p.ID === selectedProviderId && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE) && (
+                <div className="space-y-3">
+                  <FormField control={form.control} name="tier_policy" render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t("association_form.tier.label")}</FormLabel>
+                      <Select value={field.value} onValueChange={value => {
+                        field.onChange(value);
+                        if (value === "standard") form.setValue("fast_fallback", false);
+                      }}>
+                        <FormControl><SelectTrigger className="w-full"><SelectValue /></SelectTrigger></FormControl>
+                        <SelectContent>
+                          {(["client", "standard", "prefer_fast", "fast"] as const).map(policy => (
+                            <SelectItem key={policy} value={policy}>{t(`association_form.tier.${policy}`)}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <FormDescription>{t(`association_form.tier.${field.value ?? "client"}_hint`)}</FormDescription>
+                    </FormItem>
+                  )} />
+                  {form.watch("tier_policy") !== "standard" && (
+                    <FormField control={form.control} name="fast_fallback" render={({ field }) => (
+                      <FormItem className="flex items-start gap-2">
+                        <FormControl><Checkbox checked={field.value} onCheckedChange={field.onChange} /></FormControl>
+                        <FormLabel className="leading-snug">{t("association_form.tier.fallback")}</FormLabel>
+                      </FormItem>
+                    )} />
+                  )}
+                </div>
+              )}
               <FormLabel>{t('association_form.capabilities')}</FormLabel>
               <FormField
                 control={form.control}

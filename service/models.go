@@ -11,6 +11,30 @@ import (
 )
 
 var ErrMixedSubscription = errors.New("use a separate logical model for ChatGPT")
+var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback setting")
+
+func validateRouteTier(tx *gorm.DB, providerID uint, policy string, fallback bool) error {
+	switch policy {
+	case "", "client", "prefer_fast", "fast":
+	case "standard":
+		if fallback {
+			return ErrInvalidTierPolicy
+		}
+	default:
+		return ErrInvalidTierPolicy
+	}
+	if policy == "" && !fallback {
+		return nil
+	}
+	var count int64
+	if err := tx.Model(&models.Provider{}).Where("id = ? AND type = ?", providerID, consts.StyleChatGPT).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrInvalidTierPolicy
+	}
+	return nil
+}
 
 // Check all live associations, including disabled and backup routes, before
 // protocol, capability or status filtering can hide a paid fallback.
@@ -38,6 +62,9 @@ func checkSubscriptionRoutes(db *gorm.DB, modelID uint) error {
 // both pass a preflight check and leave an unusable mixed model.
 func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
 	err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := validateRouteTier(tx, route.ProviderID, route.TierPolicy, route.FastFallback); err != nil {
+			return err
+		}
 		if err := tx.Create(route).Error; err != nil {
 			return err
 		}

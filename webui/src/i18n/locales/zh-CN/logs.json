@@ -135,6 +135,13 @@
     "changed": "这次转换动过的地方",
     "unknown_note": "未知条目",
     "notes": {
+      "tier_request_fast": "请求档位：Fast",
+      "tier_request_default": "请求档位：标准",
+      "tier_actual_fast": "实际档位：Fast",
+      "tier_actual_default": "实际档位：标准",
+      "tier_actual_unknown": "上游未确认实际档位",
+      "tier_fallback": "Fast 被拒绝后，已改用标准档重试",
+      "tier_downgraded": "请求 Fast，上游降级为标准档",
       "reordered_tool_result": "工具结果被挪到了消息最前（Anthropic 要求如此）",
       "filled_missing_tool_result": "给没有结果的工具调用补了一条失败结果",
       "dropped_orphan_tool_result": "丢掉了找不到对应工具调用的工具结果",

@@ -186,12 +186,16 @@ export interface Model {
   discovery?: ModelDiscovery | null;
 }
 
+export type TierPolicy = "client" | "standard" | "prefer_fast" | "fast";
+
 export interface ModelWithProvider {
   ID: number;
   ModelID: number;
   ProviderModel: string;
   ProviderID: number;
   ToolCall: boolean;
+  TierPolicy?: TierPolicy | "";
+  FastFallback?: boolean;
   StructuredOutput: boolean;
   Image: boolean;
   WithHeader: boolean;
@@ -505,6 +509,8 @@ export async function createModelProvider(association: {
   provider_name: string;
   provider_id: number;
   tool_call: boolean;
+  tier_policy?: TierPolicy;
+  fast_fallback?: boolean;
   structured_output: boolean;
   image: boolean;
   with_header: boolean;
@@ -529,6 +535,8 @@ export async function updateModelProvider(id: number, association: {
   provider_name?: string;
   provider_id?: number;
   tool_call?: boolean;
+  tier_policy?: TierPolicy | "";
+  fast_fallback?: boolean;
   structured_output?: boolean;
   image?: boolean;
   with_header?: boolean;

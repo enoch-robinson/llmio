@@ -366,6 +366,19 @@ var ErrBoundRoute = errors.New("update the privacy policy before moving this ass
 // Serialize identity changes with publication: a successful binding check
 // must not race a move of the same link to a different model or provider.
 func UpdateRoute(ctx context.Context, id uint, updates models.ModelWithProvider) error {
+	var policy *string
+	var fallback *bool
+	if updates.TierPolicy != "" {
+		policy = &updates.TierPolicy
+	}
+	if updates.FastFallback {
+		fallback = &updates.FastFallback
+	}
+	return UpdateRouteWithTier(ctx, id, updates, policy, fallback)
+}
+
+// UpdateRouteWithTier distinguishes omitted fields from explicit resets by old and new clients.
+func UpdateRouteWithTier(ctx context.Context, id uint, updates models.ModelWithProvider, policy *string, fallback *bool) error {
 	policyMu.Lock()
 	defer policyMu.Unlock()
 	current, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(ctx)
@@ -377,8 +390,42 @@ func UpdateRoute(ctx context.Context, id uint, updates models.ModelWithProvider)
 		return ErrBoundRoute
 	}
 	if err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		providerID := current.ProviderID
+		if updates.ProviderID != 0 {
+			providerID = updates.ProviderID
+		}
+		// A legacy administrator can explicitly move a route but cannot send
+		// subscription-only fields. Reset omitted values only when leaving
+		// the subscription; still reject explicit nonempty settings below.
+		clearTier := false
+		if providerID != current.ProviderID && (current.TierPolicy != "" || current.FastFallback) {
+			var target models.Provider
+			if err := tx.Select("type").First(&target, providerID).Error; err != nil {
+				return err
+			}
+			if target.Type != consts.StyleChatGPT {
+				current.TierPolicy, current.FastFallback = "", false
+				clearTier = true
+			}
+		}
+		if policy != nil {
+			current.TierPolicy = *policy
+		}
+		if fallback != nil {
+			current.FastFallback = *fallback
+		}
+		if err := validateRouteTier(tx, providerID, current.TierPolicy, current.FastFallback); err != nil {
+			return err
+		}
+		updates.TierPolicy, updates.FastFallback = "", false
 		if _, err := gorm.G[models.ModelWithProvider](tx).Where("id = ?", id).Updates(ctx, updates); err != nil {
 			return err
+		}
+		if clearTier || policy != nil || fallback != nil {
+			if err := tx.Model(&models.ModelWithProvider{}).Where("id = ?", id).
+				Select("tier_policy", "fast_fallback").Updates(&current).Error; err != nil {
+				return err
+			}
 		}
 		if !moving {
 			return nil

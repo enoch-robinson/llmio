@@ -1,6 +1,11 @@
 {
   "title": "Developer quickstart",
   "setup": {
+    "fast": "Also create a Fast alias",
+    "fast_alias": "Fast model name",
+    "fast_hint": "Fast may use more subscription quota. Reusing a mapping keeps its settings.",
+    "fast_invalid": "Enter a Fast model name different from the public model name.",
+    "fast_permission": "The new key can only access these two models.",
     "title": "Quick setup: model and key",
     "description": "Create or reuse a ChatGPT model mapping and issue an API key for your client.",
     "upstream": "Upstream model",

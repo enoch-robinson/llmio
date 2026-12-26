@@ -44,7 +44,7 @@ func safeParam(param string) string {
 	switch param {
 	case "model", "input", "messages", "instructions", "tools", "tool_choice", "parallel_tool_calls",
 		"max_output_tokens", "max_tokens", "max_completion_tokens", "temperature", "top_p",
-		"reasoning", "reasoning.effort", "text", "text.format", "store", "stream", "stream_options":
+		"reasoning", "reasoning.effort", "text", "text.format", "store", "stream", "stream_options", "service_tier":
 		return param
 	}
 	return ""

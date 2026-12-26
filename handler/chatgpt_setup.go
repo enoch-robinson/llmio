@@ -15,6 +15,7 @@ import (
 type chatGPTSetupRequest struct {
 	Upstream     string                           `json:"upstream"`
 	Model        string                           `json:"model"`
+	FastModel    string                           `json:"fast_model"`
 	Device       string                           `json:"device"`
 	AuthorizedAt string                           `json:"authorized_at"`
 	Capabilities service.ChatGPTSetupCapabilities `json:"capabilities"`
@@ -40,7 +41,7 @@ func SetupChatGPT(m *chatgpt.Manager) gin.HandlerFunc {
 			common.BadRequest(c, "Invalid request body")
 			return
 		}
-		if err := service.ValidateChatGPTDeviceSetup(req.Upstream, req.Model, req.Device); err != nil {
+		if err := service.ValidateChatGPTSetupModels(req.Upstream, req.Model, req.FastModel, req.Device); err != nil {
 			common.BadRequest(c, chatGPTSetupErrorMessage(err))
 			return
 		}
@@ -57,7 +58,7 @@ func SetupChatGPT(m *chatgpt.Manager) gin.HandlerFunc {
 		var result service.ChatGPTDeviceSetup
 		err = m.WithCatalog(authorizedAt, req.Upstream, func(providerID uint) error {
 			var setupErr error
-			result, setupErr = service.SetupChatGPTDeviceWithCapabilities(c.Request.Context(), providerID, req.Upstream, req.Model, req.Device, req.Capabilities)
+			result, setupErr = service.SetupChatGPTDeviceModels(c.Request.Context(), providerID, req.Upstream, req.Model, req.FastModel, req.Device, req.Capabilities)
 			return setupErr
 		})
 		if err != nil {

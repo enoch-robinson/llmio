@@ -18,9 +18,12 @@ export type ChatgptStatusValue =
   | "refresh_failed"
   | "sync_failed";
 
+export type FastStatus = "unknown" | "declared" | "verified" | "unsupported" | "restricted" | "temporary" | "exhausted" | "downgraded";
+
 export interface ChatgptModel {
   id: string;
   name: string;
+  fast_status?: FastStatus;
 }
 
 export interface ChatgptEvent {
@@ -61,6 +64,8 @@ export interface ChatgptStatus {
   active?: number;
   queued?: number;
   concurrency?: number;
+  fast_active?: number;
+  fast_concurrency?: number;
   queue_size?: number;
   /** How credentials are encrypted at rest. */
   key_mode?: ChatgptKeyMode;
@@ -83,6 +88,7 @@ export interface ChatgptLocalLoginResponse {
 }
 
 export interface ChatgptSetupPayload {
+  fast_model?: string;
   upstream: string;
   model: string;
   device: string;
@@ -91,10 +97,35 @@ export interface ChatgptSetupPayload {
 }
 
 export interface ChatgptSetupResponse {
+  fast_model?: string;
   key_id: number;
   key: string;
   model: string;
   device: string;
+}
+
+export interface FastStats {
+  requests: number;
+  fast_requests: number;
+  verified: number;
+  downgraded: number;
+  fast_tokens: number;
+  fast_first_ms: number;
+  standard_first_ms: number;
+  fast_tps: number;
+  standard_tps: number;
+}
+
+export function getFastStats(authorizedAt: string) {
+  const query = new URLSearchParams({ authorized_at: authorizedAt });
+  return apiRequest<FastStats>(`/chatgpt/fast/stats?${query}`, { signal: AbortSignal.timeout(10000) });
+}
+
+export function testChatgptFast(upstream: string, authorized_at: string) {
+  return apiRequest<{ fast_status: FastStatus }>("/chatgpt/fast/test", {
+    method: "POST",
+    body: JSON.stringify({ upstream, authorized_at, confirm: true }),
+  });
 }
 
 export interface ChatgptUsageModel {

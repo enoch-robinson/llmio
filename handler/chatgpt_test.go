@@ -58,6 +58,10 @@ func TestChatGPTGateway(t *testing.T) {
 	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatal(err)
 	}
+	// Match startup: seed IDs before any success and failure logs overlap.
+	if err := service.InitLogRecorder(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
 	if local {
@@ -154,6 +158,8 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
+	var tiers []string
+	rejectFast := false
 	var failure string
 	restricted := false
 	failSync := true
@@ -186,10 +192,18 @@ func TestChatGPTGateway(t *testing.T) {
 					t.Fatalf("subscription received %s", field)
 				}
 			}
-			if rateLimited {
-				if bytes.Contains(raw, []byte(sampleAddress)) {
-					t.Fatal("personal information reached upstream")
+			tier, _ := data["service_tier"].(string)
+			tiers = append(tiers, tier)
+			if !local && bytes.Contains(raw, []byte(sampleAddress)) {
+				t.Fatal("unredacted personal data reached the subscription")
+			}
+			if rejectFast && tier == "fast" {
+				if strings.HasPrefix(failure, `{"error":`) {
+					return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
 				}
+				return &http.Response{Request: req, StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unsupported_parameter","param":"service_tier","message":"PRIVATE"}}`))}, nil
+			}
+			if rateLimited {
 				return &http.Response{Request: req, StatusCode: 429, Header: http.Header{"Retry-After": {"120"}}, Body: http.NoBody}, nil
 			}
 			if restricted {
@@ -282,6 +296,7 @@ func TestChatGPTGateway(t *testing.T) {
 				}
 			}
 		}
+		testFastGateway(t, request, s.AuthorizedAt, out.Data.Key, &tiers, &rejectFast, &failure)
 		return
 	}
 	finish := gin.H{"secret": start["secret"], "query": query.Encode()}
@@ -442,7 +457,7 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range usageRows {
-		if row.BridgeNotes != "dropped_max_output_tokens" {
+		if row.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 			t.Errorf("unexpected subscription notes: %q", row.BridgeNotes)
 		}
 		if row.Usage.PromptTokens != 1 || row.Usage.CompletionTokens != 2 || row.Usage.TotalTokens != 3 {
@@ -630,7 +645,7 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	flushAsyncLogs(t)
 	var protectedFailure models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens" {
+	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
 	}
 	failure = ""
@@ -641,7 +656,7 @@ func TestChatGPTGateway(t *testing.T) {
 	waitFor(t, "protected subscription log", func() bool { return len(service.RunningLogs()) == 0 })
 	flushAsyncLogs(t)
 	var protectedLog models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens" {
+	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
 	}
 	failure = `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"not_for_logs"},"output":[],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}` + "\n\n"
@@ -651,10 +666,25 @@ func TestChatGPTGateway(t *testing.T) {
 	if row := lastSubscriptionLog(); row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: unknown" || row.TotalTokens != 9 {
 		t.Errorf("protected partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
 	}
+	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("fast_fallback", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	service.InvalidateModelRouteCache()
+	rejectFast = true
+	beforeFast := calls
+	failure = `data: {"type":"response.completed","response":{"id":"resp_private","status":"completed","service_tier":"default","output":[]}}` + "\n\n"
+	fast := gin.H{"model": "personal", "input": sampleAddress, "service_tier": "fast"}
+	if w := request("POST", "/v1/responses", "device", fast); w.Code != 200 || calls != beforeFast+2 || strings.Contains(w.Body.String(), "PRIVATE") {
+		t.Fatalf("protected Fast fallback HTTP %d calls=%d", w.Code, calls-beforeFast)
+	}
+	if row := lastSubscriptionLog(); row.BridgeNotes != "tier_request_fast,tier_actual_default,tier_fallback" || row.ChatIO {
+		t.Errorf("protected fallback log notes=%q io=%v", row.BridgeNotes, row.ChatIO)
+	}
+	rejectFast = false
 	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private","param":"not_for_logs"},"usage":{"input_tokens":8,"output_tokens":2}}}` + "\n\n"
 	beforeQuota := calls
 	for range 2 {
-		w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hi"})
+		w := request("POST", "/v1/responses", "device", fast)
 		if w.Code != 429 || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), "not_for_logs") {
 			t.Fatalf("unexpected protected quota response: HTTP %d", w.Code)
 		}

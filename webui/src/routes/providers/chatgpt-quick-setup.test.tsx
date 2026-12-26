@@ -58,6 +58,29 @@ it("默认用上游 ID 和未占用名称，按需复制接入信息，关闭后
   expect(screen.queryByText("创建成功")).not.toBeInTheDocument();
 });
 
+it("勾选 Fast 后自动跟随对外名，拒绝重名并允许复制独立别名", async () => {
+  const user = userEvent.setup();
+  vi.mocked(setupChatgpt).mockResolvedValue({ ...created, model: "gpt-test-x", fast_model: "speed" });
+  render(dialog(true));
+  await screen.findByDisplayValue("ChatGPT-02");
+  await user.click(screen.getByRole("checkbox", { name: "同时创建 Fast 别名" }));
+  await user.type(screen.getByLabelText("对外模型名"), "-x");
+  const fast = screen.getByLabelText("Fast 模型名");
+  expect(fast).toHaveValue("gpt-test-x-fast");
+  await user.clear(fast);
+  expect(button("创建模型与密钥")).toBeDisabled();
+  await user.type(fast, " gpt-test-x ");
+  expect(button("创建模型与密钥")).toBeDisabled();
+  await user.clear(fast);
+  await user.type(fast, " speed ");
+  expect(screen.getByText("新密钥仅允许访问这两个模型。")).toBeVisible();
+  await user.click(button("创建模型与密钥"));
+  expect(setupChatgpt).toHaveBeenCalledWith(expect.objectContaining({ model: "gpt-test-x", fast_model: "speed" }));
+  await user.click(button("复制 Fast 模型名"));
+  expect(copyToClipboard).toHaveBeenCalledWith("speed");
+  expect(screen.queryByText(created.key)).not.toBeInTheDocument();
+});
+
 it("只提交管理员确认的订阅能力，切换上游时重置", async () => {
   const user = userEvent.setup();
   const catalog = { ...status, models: [...status.models, { id: "gpt-other", name: "Other" }] };

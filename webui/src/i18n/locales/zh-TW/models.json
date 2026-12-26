@@ -192,6 +192,18 @@
     "cancel": "取消"
   },
   "association_form": {
+    "tier": {
+      "label": "ChatGPT 服務層級",
+      "client": "依用戶端設定",
+      "client_hint": "依用戶端請求選擇層級。Fast 可能消耗更多訂閱額度。",
+      "standard": "僅標準",
+      "standard_hint": "拒絕明確指定 Fast 的請求。",
+      "prefer_fast": "優先 Fast",
+      "prefer_fast_hint": "預設使用 Fast，允許用戶端指定標準層級。Fast 可能消耗更多訂閱額度。",
+      "fast": "強制 Fast",
+      "fast_hint": "拒絕明確指定標準層級的請求。Fast 可能消耗更多訂閱額度。",
+      "fallback": "上游明確拒絕 Fast 時，允許以標準層級重試一次"
+    },
     "add_title": "新增關聯",
     "edit_title": "編輯關聯",
     "model_label": "模型",

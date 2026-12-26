@@ -246,6 +246,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		} else {
 			currentLog.BridgeNotes = bridgeNotes.String()
 		}
+		if currentLog.UpstreamStyle == consts.StyleChatGPT {
+			currentLog.BridgeNotes = bridgeNotes.subscriptionResult().tierNotes(currentLog.BridgeNotes)
+		}
 		lastErr = err
 		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
 			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
@@ -329,11 +332,11 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 				// Attribute even slow/failed calls to the authorization at dispatch,
 				// not to a replacement account connected while waiting for the body.
-				subscriptionStart = time.Now()
-				transport, bindErr := chatgpt.Default.Bind(provider.ID, authKeyID, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, before.Stream)
+				transport, boundAt, bindErr := chatgpt.Default.BindForLog(provider.ID, authKeyID, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, before.Stream)
 				if bindErr != nil {
 					return nil, nil, 0, nil, bindErr
 				}
+				subscriptionStart = boundAt
 				client = &http.Client{Transport: transport}
 				chatModel = &providers.OpenAIRes{BaseURL: chatgpt.Base}
 			} else if !ok {
@@ -469,14 +472,20 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			}
 
 			attemptCtx := ctx
+			var tier string
 			if subscription {
 				attemptCtx = bridgeNotes.subscriptionContext(ctx, before.clientUsage)
 				var dropped []string
-				rawBody, dropped, err = planbridge.PrepareWithDrops(rawBody, modelWithProvider.ProviderModel, style == consts.StyleOpenAI)
+				var original []byte
+				if len(modelWithProvider.ExtraBody) > 0 {
+					original = reqBody
+				}
+				rawBody, dropped, tier, err = planbridge.PrepareWithClientTier(rawBody, original, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, modelWithProvider.TierPolicy)
 				if err != nil {
 					fail(err, log)
 					return nil, nil, 0, nil, fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
 				}
+				attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, false)
 				for i, field := range dropped {
 					dropped[i] = "dropped_" + field
 					bridgeNotes.record([]bridge.Note{bridge.Note(dropped[i])})
@@ -568,6 +577,19 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 				res, cancelAttempt, err = doWithHeaderTimeout(attemptCtx, client, req, headerTimeout)
 				if err != nil {
+					// Retry only an explicit pre-stream HTTP tier rejection. Reuse
+					// the bound grant, route, deadline and privacy checks. A failed
+					// SSE event (including an aggregate) never enters this branch.
+					if subscription && tier == "fast" && modelWithProvider.FastFallback && errors.Is(err, chatgpt.ErrFastRejected) {
+						rawBody, err = sjson.SetBytes(rawBody, "service_tier", "default")
+						if err != nil {
+							fail(chatgpt.ErrInvalid, log)
+							return nil, nil, 0, nil, chatgpt.ErrInvalid
+						}
+						tier = "default"
+						attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, true)
+						continue
+					}
 					lastFailure = relayFailure{timedOut: isTimeoutFailure(err)}
 					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
 					// 请求 ctx 上的上游调用会被一并取消。打上阶段与归因后再落库，
@@ -1022,6 +1044,10 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	_, _ = io.Copy(io.Discard, reader)
 
 	outcome := bridgeNotes.subscriptionResult()
+	if !before.protected {
+		inflight.BridgeNotes = bridgeNotes.String()
+	}
+	inflight.BridgeNotes = outcome.tierNotes(inflight.BridgeNotes)
 	if outcome.failure != nil {
 		err = outcome.failure
 	}
@@ -1055,10 +1081,6 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 		// Keep the partial result and usage without counting it as a success.
 		inflight.Status = consts.StatusError
 		inflight.Error = "[response_stream] response.incomplete: " + outcome.incomplete
-	}
-	// 协议互转的记账：响应侧要到流读完才完整，所以在这里（日志落库前）取
-	if !before.protected {
-		inflight.BridgeNotes = bridgeNotes.String()
 	}
 
 	if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {

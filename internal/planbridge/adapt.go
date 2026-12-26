@@ -59,12 +59,19 @@ func Adapt(body io.ReadCloser, chat, stream bool) io.ReadCloser {
 // AdaptWithOptions reports terminal metadata synchronously while reading.
 // Chat streaming usage is metered independently of its visibility to clients.
 func AdaptWithOptions(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(input, output, total, cached int64)) io.ReadCloser {
+	return AdaptWithTier(body, chat, stream, includeUsage, onFailure, onIncomplete, onUsage, nil)
+}
+
+// AdaptWithTier also reports a known service tier from the first validated
+// terminal event. Missing or unrecognized tiers never trigger onTier.
+func AdaptWithTier(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(input, output, total, cached int64), onTier func(string)) io.ReadCloser {
 	a := newAdapter(body, chat, stream)
 	a.includeUsage = includeUsage
 	a.lp.normalize = true
 	a.onFailure = onFailure
 	a.onIncomplete = onIncomplete
 	a.onUsage = onUsage
+	a.onTier = onTier
 	return a
 }
 
@@ -191,6 +198,8 @@ type adapter struct {
 	onFailure    func(code, param string)
 	onIncomplete func(reason string)
 	onUsage      func(input, output, total, cached int64)
+	onTier       func(string)
+	tier         string
 
 	src    io.ReadCloser
 	chat   bool
@@ -470,6 +479,7 @@ type descriptor struct {
 }
 
 type terminalResponse struct {
+	Tier    json.RawMessage   `json:"service_tier"`
 	Status  string            `json:"status"`
 	Error   *descriptor       `json:"error"`
 	Details incompleteDetails `json:"incomplete_details"`
@@ -480,6 +490,7 @@ type terminalResponse struct {
 // Decode only protocol identifiers and numeric usage, never message text or output.
 type terminalEnvelope struct {
 	descriptor
+	Tier     json.RawMessage   `json:"service_tier"`
 	Error    *descriptor       `json:"error"`
 	Response *terminalResponse `json:"response"`
 	Details  incompleteDetails `json:"incomplete_details"`
@@ -544,6 +555,25 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	}
 	fail, incomplete := a.onFailure, a.onIncomplete
 	a.onFailure, a.onIncomplete = nil, nil
+	rawTier := r.Tier
+	if !rawPresent(rawTier) {
+		rawTier = ev.Tier
+	}
+	value, _ := rawString(rawTier)
+	a.tier = normalizeTier(value)
+	if decodeErr != nil || ev.Type != "" && ev.Type != name || rawPresent(r.Output) && !bytes.HasPrefix(r.Output, []byte("[")) {
+		a.tier = ""
+	}
+	// Meter the assembled Responses event: streaming can split usage across
+	// data lines and aggregation returns only the inner response object.
+	if !a.chat && a.onUsage != nil {
+		var u responseUsage
+		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
+			v := aggregateUsageFrom(&u)
+			a.onUsage(v.InputTokens, v.OutputTokens, v.TotalTokens, v.CachedTokens)
+		}
+		a.onUsage = nil
+	}
 	event := terminalEvent{seen: true}
 	switch {
 	case failed:
@@ -566,12 +596,21 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
 			event.usage = &u
 		}
+		a.reportTier() // The served tier and billed usage are independent.
 	case name == "response.incomplete" || r.Status == "incomplete":
 		if incomplete != nil {
 			incomplete(cmp.Or(r.Details.Reason, ev.Details.Reason))
 		}
 	}
 	return event
+}
+
+// Success must survive the mode-specific decoder before it becomes evidence.
+func (a *adapter) reportTier() {
+	if a.onTier != nil && a.tier != "" {
+		a.onTier(a.tier)
+	}
+	a.onTier = nil
 }
 
 // Error payloads
@@ -738,6 +777,9 @@ func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	event := a.observeTerminal(ev.name, ev.data)
 	if event.seen {
 		a.ptTerminal = true
+		if event.failure == "" {
+			a.reportTier()
+		}
 	}
 	if event.failure == "" {
 		return event.invalid
@@ -1035,6 +1077,7 @@ func eventUsage(env *eventEnvelope, resp *responseObject) *responseUsage {
 }
 
 type chatChunk struct {
+	Tier    string       `json:"service_tier,omitempty"`
 	ID      string       `json:"id"`
 	Object  string       `json:"object"`
 	Created int64        `json:"created"`
@@ -1086,6 +1129,7 @@ type chatCompletionTokenDetails struct {
 }
 
 type chatCompletion struct {
+	Tier    string           `json:"service_tier,omitempty"`
 	ID      string           `json:"id"`
 	Object  string           `json:"object"`
 	Created int64            `json:"created"`
@@ -1222,6 +1266,9 @@ func (c *chatStream) emitChunk(delta chatDelta, finish *string, usage *chatUsage
 		Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}},
 		Usage:   usage,
 	}
+	if finish != nil {
+		chunk.Tier = c.a.tier
+	}
 	if usage != nil && !c.a.legacy {
 		chunk.Choices = []chatChoice{}
 	}
@@ -1242,6 +1289,7 @@ func (c *chatStream) finish(reason string) {
 		c.emitFailure(errMsgToolIncomplete, "")
 		return
 	}
+	c.a.reportTier()
 	for _, t := range c.tools {
 		c.maybeStartTool(t)
 	}
@@ -2253,6 +2301,7 @@ func (a *adapter) finalizeAggregate() {
 			return
 		}
 		a.pending = append(a.pending[:0], b...)
+		a.reportTier()
 		return
 	}
 	if len(a.agg.finalResponse) > 0 {
@@ -2262,6 +2311,7 @@ func (a *adapter) finalizeAggregate() {
 			return
 		}
 		a.pending = append(a.pending[:0], trimmed...)
+		a.reportTier()
 		return
 	}
 	b, err := a.agg.buildResponsesFallback()
@@ -2270,6 +2320,7 @@ func (a *adapter) finalizeAggregate() {
 		return
 	}
 	a.pending = append(a.pending[:0], b...)
+	a.reportTier()
 }
 
 func (s *aggregateState) buildResponsesFallback() ([]byte, error) {
@@ -2475,6 +2526,7 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 		usage = convertUsage(s.usage)
 	}
 	comp := chatCompletion{
+		Tier:    s.a.tier,
 		ID:      id,
 		Object:  "chat.completion",
 		Created: created,

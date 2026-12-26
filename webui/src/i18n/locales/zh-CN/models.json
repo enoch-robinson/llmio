@@ -192,6 +192,18 @@
     "cancel": "取消"
   },
   "association_form": {
+    "tier": {
+      "label": "ChatGPT 服务档位",
+      "client": "跟随客户端",
+      "client_hint": "按客户端请求选择档位。Fast 可能消耗更多订阅额度。",
+      "standard": "仅标准",
+      "standard_hint": "拒绝明确指定 Fast 的请求。",
+      "prefer_fast": "优先 Fast",
+      "prefer_fast_hint": "默认使用 Fast，允许客户端指定标准档。Fast 可能消耗更多订阅额度。",
+      "fast": "强制 Fast",
+      "fast_hint": "拒绝明确指定标准档的请求。Fast 可能消耗更多订阅额度。",
+      "fallback": "上游明确拒绝 Fast 时，允许用标准档重试一次"
+    },
     "add_title": "添加关联",
     "edit_title": "编辑关联",
     "model_label": "模型",

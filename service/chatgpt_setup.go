@@ -37,10 +37,11 @@ var (
 // ChatGPTDeviceSetup is safe to return to the caller: it contains the new
 // gateway Auth Key, never the stored OAuth credentials.
 type ChatGPTDeviceSetup struct {
-	KeyID  uint   `json:"key_id"`
-	Key    string `json:"key"`
-	Model  string `json:"model"`
-	Device string `json:"device"`
+	KeyID     uint   `json:"key_id"`
+	Key       string `json:"key"`
+	Model     string `json:"model"`
+	FastModel string `json:"fast_model,omitempty"`
+	Device    string `json:"device"`
 }
 
 // ChatGPTSetupCapabilities applies to new routes only. The subscription
@@ -55,10 +56,15 @@ type ChatGPTSetupCapabilities struct {
 // manager or database lookup. Names are stored verbatim, so surrounding
 // whitespace and control characters are rejected instead of silently trimmed.
 func ValidateChatGPTDeviceSetup(upstream, modelName, device string) error {
+	return ValidateChatGPTSetupModels(upstream, modelName, "", device)
+}
+
+func ValidateChatGPTSetupModels(upstream, modelName, fastModel, device string) error {
 	if !validChatGPTSetupString(upstream, maxChatGPTSetupUpstreamRunes) {
 		return ErrChatGPTInvalidUpstream
 	}
-	if !validChatGPTSetupString(modelName, maxChatGPTSetupModelRunes) {
+	if !validChatGPTSetupString(modelName, maxChatGPTSetupModelRunes) ||
+		fastModel != "" && (fastModel == modelName || !validChatGPTSetupString(fastModel, maxChatGPTSetupModelRunes)) {
 		return ErrChatGPTInvalidModel
 	}
 	if !validChatGPTSetupString(device, maxChatGPTSetupDeviceRunes) {
@@ -94,7 +100,13 @@ func SetupChatGPTDevice(ctx context.Context, providerID uint, upstream, modelNam
 // SetupChatGPTDeviceWithCapabilities is SetupChatGPTDevice with administrator
 // overrides for the initial route. Reusing a model never changes its settings.
 func SetupChatGPTDeviceWithCapabilities(ctx context.Context, providerID uint, upstream, modelName, device string, capabilities ChatGPTSetupCapabilities) (ChatGPTDeviceSetup, error) {
-	if err := ValidateChatGPTDeviceSetup(upstream, modelName, device); err != nil {
+	return SetupChatGPTDeviceModels(ctx, providerID, upstream, modelName, "", device, capabilities)
+}
+
+// SetupChatGPTDeviceModels binds a new key to one model or an explicit pair
+// sharing the same catalog upstream. Existing routes and keys are never edited.
+func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, modelName, fastModel, device string, capabilities ChatGPTSetupCapabilities) (ChatGPTDeviceSetup, error) {
+	if err := ValidateChatGPTSetupModels(upstream, modelName, fastModel, device); err != nil {
 		return ChatGPTDeviceSetup{}, err
 	}
 	if providerID == 0 {
@@ -116,22 +128,19 @@ func SetupChatGPTDeviceWithCapabilities(ctx context.Context, providerID uint, up
 			return fmt.Errorf("load ChatGPT provider: %w", err)
 		}
 
-		var existing []models.Model
-		if err := tx.Where("name = ?", modelName).Order("id ASC").Find(&existing).Error; err != nil {
-			return fmt.Errorf("load ChatGPT logical model: %w", err)
+		names := []string{modelName}
+		basePolicy := ""
+		if fastModel != "" {
+			basePolicy = "standard"
 		}
-
-		switch len(existing) {
-		case 0:
-			if err := createChatGPTModelRoute(tx, providerID, upstream, modelName, capabilities); err != nil {
+		if err := ensureChatGPTModelRoute(tx, providerID, upstream, modelName, basePolicy, capabilities); err != nil {
+			return err
+		}
+		if fastModel != "" {
+			if err := ensureChatGPTModelRoute(tx, providerID, upstream, fastModel, "fast", capabilities); err != nil {
 				return err
 			}
-		case 1:
-			if err := validateExistingChatGPTRoute(tx, existing[0].ID, providerID, upstream); err != nil {
-				return err
-			}
-		default:
-			return ErrChatGPTRouteConflict
+			names = append(names, fastModel)
 		}
 
 		authKey := models.AuthKey{
@@ -140,16 +149,17 @@ func SetupChatGPTDeviceWithCapabilities(ctx context.Context, providerID uint, up
 			Status:   new(true),
 			IOLog:    new(false),
 			AllowAll: new(false),
-			Models:   []string{modelName},
+			Models:   names,
 		}
 		if err := tx.Create(&authKey).Error; err != nil {
 			return fmt.Errorf("create ChatGPT device key: %w", err)
 		}
 		result = ChatGPTDeviceSetup{
-			KeyID:  authKey.ID,
-			Key:    rawKey,
-			Model:  modelName,
-			Device: device,
+			KeyID:     authKey.ID,
+			Key:       rawKey,
+			Model:     modelName,
+			FastModel: fastModel,
+			Device:    device,
 		}
 		return nil
 	})
@@ -161,7 +171,18 @@ func SetupChatGPTDeviceWithCapabilities(ctx context.Context, providerID uint, up
 	return result, nil
 }
 
-func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName string, capabilities ChatGPTSetupCapabilities) error {
+func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, policy string, capabilities ChatGPTSetupCapabilities) error {
+	var existing []models.Model
+	if err := tx.Where("name = ?", modelName).Limit(2).Find(&existing).Error; err != nil {
+		return fmt.Errorf("load ChatGPT logical model: %w", err)
+	}
+	if len(existing) > 1 {
+		return ErrChatGPTRouteConflict
+	}
+	if len(existing) == 1 {
+		return validateExistingChatGPTRoute(tx, existing[0].ID, providerID, upstream, policy)
+	}
+
 	var maxDisplayOrder int
 	if err := tx.Model(&models.Model{}).
 		Select("COALESCE(MAX(display_order), 0)").
@@ -183,6 +204,7 @@ func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName s
 	route := models.ModelWithProvider{
 		ModelID:          model.ID,
 		ProviderModel:    upstream,
+		TierPolicy:       policy,
 		ProviderID:       providerID,
 		ToolCall:         new(capabilities.ToolCall == nil || *capabilities.ToolCall),
 		StructuredOutput: new(capabilities.StructuredOutput),
@@ -213,7 +235,7 @@ func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName s
 // existing model already has exactly one active, non-backup route to the same
 // ChatGPT provider and upstream model. Any paid, disabled, backup, duplicate,
 // or differently mapped association blocks setup instead of being overwritten.
-func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstream string) error {
+func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstream, policy string) error {
 	var routes []models.ModelWithProvider
 	if err := tx.Where("model_id = ?", modelID).Order("id ASC").Find(&routes).Error; err != nil {
 		return fmt.Errorf("load ChatGPT route: %w", err)
@@ -224,6 +246,16 @@ func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstrea
 	route := routes[0]
 	if route.ProviderID != providerID || route.ProviderModel != upstream {
 		return ErrChatGPTRouteConflict
+	}
+	switch policy {
+	case "standard":
+		if route.TierPolicy != "" && route.TierPolicy != "client" && route.TierPolicy != "standard" {
+			return ErrChatGPTRouteConflict
+		}
+	case "fast":
+		if route.TierPolicy != "fast" {
+			return ErrChatGPTRouteConflict
+		}
 	}
 	if route.Status == nil || !*route.Status {
 		return ErrChatGPTRouteDisabled

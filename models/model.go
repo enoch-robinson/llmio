@@ -89,6 +89,8 @@ type ModelWithProvider struct {
 	// Backup 是否为备用关联：不参与日常轮询，仅当主关联在本请求内全部不可用后接管。
 	// nil（迁移上来的老行）按 false 处理，见 models/init.go 的回填。
 	Backup          *bool
+	TierPolicy      string            `gorm:"not null;default:''"` // 空值与 client 等价，老关联不主动加速
+	FastFallback    bool              `gorm:"not null;default:false"`
 	CustomerHeaders map[string]string `gorm:"serializer:json"` // 自定义headers
 	ExtraBody       map[string]any    `gorm:"serializer:json"` // 额外请求体参数
 	Weight          int

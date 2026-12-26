@@ -272,6 +272,7 @@ export default function ModelProvidersPage() {
   } = useModelProviderForm({
     selectedModelId,
     models,
+    providers,
     providerModelsMap,
     loadProviderModels,
     onReload: async (modelId) => {
