@@ -126,6 +126,8 @@
     "billing_total": "总计"
   },
   "bridge": {
+    "incomplete": "回复未完成，输出可能不完整",
+    "subscription_drop": "订阅请求已移除 {{field}}，该设置未生效",
     "title": "协议转换",
     "upstream_type": "上游协议",
     "direction": "转换方向",
@@ -140,6 +142,9 @@
       "dropped_empty_message": "丢掉了转换后空无一物的消息",
       "defaulted_max_tokens": "请求没带最大输出长度，补了默认值（可能被截断）",
       "dropped_seed": "丢掉了 seed 参数",
+      "dropped_max_output_tokens": "ChatGPT 订阅不支持 max_output_tokens，已移除该输出上限",
+      "dropped_max_tokens": "ChatGPT 订阅不支持 max_tokens，已移除该输出上限",
+      "dropped_max_completion_tokens": "ChatGPT 订阅不支持 max_completion_tokens，已移除该输出上限",
       "dropped_user": "丢掉了 user 参数",
       "dropped_top_k": "丢掉了 top_k 参数",
       "dropped_thinking": "丢掉了思考（thinking）相关设置",

@@ -89,6 +89,7 @@ type Before struct {
 	protected        bool
 	Model            string
 	Stream           bool
+	clientUsage      bool // 客户端原始偏好，区别于网关为内部计量补写的 include_usage
 	toolCall         bool
 	structuredOutput bool
 	image            bool
@@ -257,6 +258,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 	if model == "" {
 		return nil, errors.New("model is empty")
 	}
+	clientUsage := stream && hasStreamOptions && gjson.GetBytes(data, "stream_options.include_usage").Bool()
 	if stream {
 		// 为 processTee 记录 usage 添加选项 PS:很多客户端只会开启 stream 而不会开启 include_usage
 		//
@@ -265,7 +267,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		//
 		// 客户端已经设成 true 时跳过这次整包拷贝；hasStreamOptions 来自上面那一遍，
 		// 只有真有这个键时才去读它。
-		if !hasStreamOptions || !gjson.GetBytes(data, "stream_options.include_usage").Bool() {
+		if !clientUsage {
 			// 隐私策略可能在预处理之后才启用。限制容量，保证原始 JSON 始终可校验。
 			newData, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
 			if err != nil {
@@ -294,6 +296,7 @@ func BeforerOpenAI(data []byte) (*Before, error) {
 		// 让整个请求体（可达 32 MB）跟着 ChatLog/路由缓存一起存活，ClearRaw 也救不回来。
 		Model:            strings.Clone(model),
 		Stream:           stream,
+		clientUsage:      clientUsage,
 		toolCall:         toolCall,
 		structuredOutput: structuredOutput,
 		image:            image,

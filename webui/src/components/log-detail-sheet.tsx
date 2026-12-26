@@ -144,6 +144,8 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
   const cached = log.prompt_tokens_details?.cached_tokens ?? 0
   const hasPricing = (log.input_price ?? 0) > 0 || (log.output_price ?? 0) > 0
   const bridged = isBridged(log)
+  const subscription = log.upstream_style === "chatgpt-oauth"
+  const incomplete = subscription && log.Error?.startsWith("[response_stream] response.incomplete:")
   const bridgeCodes = (log.bridge_notes ?? "")
     .split(",")
     .map((code) => code.trim())
@@ -158,7 +160,7 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
       {log.Error && (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3">
           <p className="mb-1 text-[11px] tracking-wide text-status-critical-ink uppercase">
-            {t("logs:detail.error_title")}
+            {incomplete ? t("logs:bridge.incomplete") : t("logs:detail.error_title")}
           </p>
           <div className="text-sm break-words whitespace-pre-wrap text-status-critical-ink">{log.Error}</div>
         </div>
@@ -217,7 +219,11 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
               <div key={code} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <code className="reading rounded bg-muted px-1.5 py-0.5 text-[11px]">{code}</code>
                 <span className="text-xs text-muted-foreground">
-                  {t(`logs:bridge.notes.${code}` as never, { defaultValue: t("logs:bridge.unknown_note") })}
+                  {t(`logs:bridge.notes.${code}` as never, {
+                    defaultValue: subscription && /^dropped_[a-z_]+$/.test(code)
+                      ? t("logs:bridge.subscription_drop", { field: code.slice("dropped_".length) })
+                      : t("logs:bridge.unknown_note"),
+                  })}
                 </span>
               </div>
             ))}

@@ -468,11 +468,22 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				continue
 			}
 
+			attemptCtx := ctx
 			if subscription {
-				rawBody, err = planbridge.Prepare(rawBody, modelWithProvider.ProviderModel, style == consts.StyleOpenAI)
+				attemptCtx = bridgeNotes.subscriptionContext(ctx, before.clientUsage)
+				var dropped []string
+				rawBody, dropped, err = planbridge.PrepareWithDrops(rawBody, modelWithProvider.ProviderModel, style == consts.StyleOpenAI)
 				if err != nil {
 					fail(err, log)
 					return nil, nil, 0, nil, fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
+				}
+				for i, field := range dropped {
+					dropped[i] = "dropped_" + field
+					bridgeNotes.record([]bridge.Note{bridge.Note(dropped[i])})
+				}
+				if plan != nil {
+					// 隐私日志只允许适配器枚举的固定短码，不写参数值或动态桥接说明。
+					log.BridgeNotes = strings.Join(dropped, ",")
 				}
 			}
 
@@ -555,7 +566,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						headerTimeout = remaining
 					}
 				}
-				res, cancelAttempt, err = doWithHeaderTimeout(ctx, client, req, headerTimeout)
+				res, cancelAttempt, err = doWithHeaderTimeout(attemptCtx, client, req, headerTimeout)
 				if err != nil {
 					lastFailure = relayFailure{timedOut: isTimeoutFailure(err)}
 					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
@@ -588,8 +599,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 								PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens},
 							}
 						}
-						fail(MarkStage(StageResponseStream, ctx, chatgpt.ErrResponse), log)
-						return nil, nil, 0, nil, chatgpt.ErrResponse
+						reason := bridgeNotes.subscriptionResult().failure
+						if reason == nil {
+							reason = chatgpt.ErrResponse
+						}
+						fail(MarkStage(StageResponseStream, ctx, reason), log)
+						return nil, nil, 0, nil, reason
 					}
 					res.Body = body
 				}
@@ -1006,11 +1021,16 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 日志内容仍只包含 processer 已消费的部分，与之前一致。
 	_, _ = io.Copy(io.Discard, reader)
 
+	outcome := bridgeNotes.subscriptionResult()
+	if outcome.failure != nil {
+		err = outcome.failure
+	}
 	if err != nil {
 		inflight.Status = consts.StatusError
 		if log != nil {
 			mergeProcessedLog(&inflight, log)
 		}
+		outcome.meter(&inflight, reqStart)
 		if before.protected {
 			ioLog = false
 			inflight.ChatIO = false
@@ -1030,6 +1050,12 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 不能直接把 *log 整个赋过去：那会把 BeginLog 里定下的 ID、CreatedAt、
 	// 路由与计价快照冲掉——那些都是"请求开始那一刻"的事实。
 	mergeProcessedLog(&inflight, log)
+	outcome.meter(&inflight, reqStart)
+	if outcome.incomplete != "" {
+		// Keep the partial result and usage without counting it as a success.
+		inflight.Status = consts.StatusError
+		inflight.Error = "[response_stream] response.incomplete: " + outcome.incomplete
+	}
 	// 协议互转的记账：响应侧要到流读完才完整，所以在这里（日志落库前）取
 	if !before.protected {
 		inflight.BridgeNotes = bridgeNotes.String()

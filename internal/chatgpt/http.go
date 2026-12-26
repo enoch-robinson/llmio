@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,11 +30,12 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	m.mu.Lock()
-	s, session := m.data.status(), m.session
+	s, session, revision := m.data.status(), m.session, m.planRevision
 	// Allow only an explicit catalog recheck while restricted. It never
 	// clears an outstanding inference cooldown.
-	recheck := manual && s.Status == "restricted"
-	if m.syncing || !s.Connected || s.Status == "reauthorize" || (!manual && m.data.Restricted) || (!recheck && s.RetryAt.After(time.Now())) {
+	paused := m.data.Restricted || m.data.Exhausted
+	recheck := manual && paused
+	if m.syncing || !s.Connected || s.Status == "reauthorize" || (!manual && paused) || (!recheck && s.RetryAt.After(time.Now())) {
 		m.mu.Unlock()
 		return ErrUnavailable
 	}
@@ -53,12 +54,12 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	res, err := m.send(req, s.ProviderID, session, nil)
+	res, err := m.send(req, s.ProviderID, session, nil, recheck)
 	if err != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		a := m.data
-		if session == m.session && a.View.Status == "connected" && !a.Restricted && !errors.Is(err, ErrLimited) {
+		if session == m.session && a.status().Status == "connected" && !errors.Is(err, ErrLimited) {
 			a.SyncFailed = true
 			a.note("sync_failed")
 			if saveErr := m.save(a); saveErr != nil {
@@ -102,16 +103,16 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	if a.View.Status == "sync_failed" { // Records saved before catalog state was separated.
 		a.View.Status = "connected"
 	}
-	if manual && s.Status == "restricted" {
-		a.Restricted = false
+	if recheck && revision == m.planRevision {
+		a.Restricted, a.Exhausted = false, false
 	}
 	a.Synced = time.Now().UTC()
 	a.note("synced")
 	return m.save(a)
 }
 
-func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport) (*http.Response, error) {
-	token, err := m.token(req.Context(), id, "", false)
+func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport, recheck bool) (*http.Response, error) {
+	token, err := m.sessionToken(req.Context(), session, id, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -135,87 +136,83 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		r.Header.Set("Authorization", "Bearer "+token)
 		// Token acquisition, including a 401 rotation, may have waited behind
 		// another request that revoked access or exhausted the plan.
-		if inference != nil {
-			m.mu.Lock()
+		m.mu.Lock()
+		if session != m.session || m.data.Rejected || m.data.Credentials.AccessToken != token || m.data.View.Status == "reauthorize" {
+			err = ErrUnavailable
+		} else if inference != nil {
 			err = inference.checkLocked()
-			m.mu.Unlock()
-			if err != nil {
-				if r.Body != nil {
-					r.Body.Close()
-				}
-				return nil, err
+		} else if !recheck && (m.data.Restricted || m.data.Exhausted || m.data.View.RetryAt.After(time.Now())) {
+			err = ErrUnavailable
+		}
+		m.mu.Unlock()
+		if err != nil {
+			if r.Body != nil {
+				r.Body.Close()
 			}
+			return nil, err
+		}
+		var timer *time.Timer
+		if inference != nil {
+			timer = time.AfterFunc(m.idleTimeout, inference.timeout)
 		}
 		res, err := client.Do(r)
+		if timer != nil && !timer.Stop() {
+			if res != nil {
+				res.Body.Close()
+			}
+			return nil, ErrIdleTimeout
+		}
 		if err != nil {
+			if req.Context().Err() != nil {
+				return nil, req.Context().Err()
+			}
 			return nil, ErrUnavailable
+		}
+		if inference != nil {
+			body := &idleBody{Reader: res.Body, close: sync.OnceValue(res.Body.Close), wait: m.idleTimeout, timeout: inference.timeout}
+			body.unregister = context.AfterFunc(req.Context(), func() { body.close() })
+			res.Body = body
 		}
 		if res.StatusCode == http.StatusOK {
 			res.Request = r
 			return res, nil
 		}
+		if res.StatusCode == http.StatusUnauthorized {
+			// Block the rejected bearer before waiting for an optional error
+			// payload. Another request may already have rotated it.
+			m.mu.Lock()
+			a := m.data
+			if session == m.session && token == a.Credentials.AccessToken && a.View.Status != "reauthorize" && !a.Rejected {
+				a.Rejected = true
+				m.protect(a)
+			}
+			m.mu.Unlock()
+		}
 		var denial struct {
-			Error struct {
-				Code string `json:"code"`
-			} `json:"error"`
+			Error struct{ Code, Type, Param string }
 		}
-		if res.StatusCode == http.StatusForbidden {
-			_ = json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&denial)
-		}
+		decodeErr := json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&denial)
 		res.Body.Close()
-		if res.StatusCode == 401 && attempt == 0 {
-			token, err = m.token(req.Context(), id, token, false)
+		if decodeErr != nil {
+			denial.Error.Code, denial.Error.Type, denial.Error.Param = "", "", ""
+		}
+		if denial.Error.Code == "" {
+			denial.Error.Code = denial.Error.Type
+		}
+		rotating := res.StatusCode == 401 && attempt == 0
+		failure := m.failure(session, token, res.StatusCode, denial.Error.Code, denial.Error.Param,
+			res.Header.Get("X-Request-Id"), res.Header.Get("Retry-After"), rotating)
+		if errors.Is(decodeErr, ErrIdleTimeout) || context.Cause(req.Context()) == ErrIdleTimeout {
+			return nil, ErrIdleTimeout
+		}
+		if rotating {
+			token, err = m.sessionToken(req.Context(), session, id, token, false)
 			if err != nil {
 				return nil, err
 			}
 			continue
 		}
-		m.mu.Lock()
-		a := m.data
-		// An eligibility decision and a cooldown belong to the grant, not
-		// to the token used by a particular in-flight request. A stale 401
-		// must still never invalidate a successful token rotation.
-		planSignal := res.StatusCode == http.StatusTooManyRequests ||
-			(res.StatusCode == http.StatusForbidden && denial.Error.Code == "subscription_sharing_user_not_eligible")
-		if session == m.session && (planSignal || a.Credentials.AccessToken == token) && a.View.Status != "reauthorize" {
-			switch res.StatusCode {
-			case 401:
-				a.View.Status = "reauthorize"
-			case 403:
-				// A route-specific 403 does not necessarily disable the account.
-				switch denial.Error.Code {
-				case "subscription_sharing_user_not_eligible", "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
-					a.Restricted = true
-				}
-			case 429:
-				wait := time.Now().Add(time.Minute)
-				h := res.Header.Get("Retry-After")
-				if n, e := strconv.ParseUint(h, 10, 32); e == nil {
-					wait = time.Now().Add(time.Duration(n) * time.Second)
-				} else if d, e := http.ParseTime(h); e == nil {
-					wait = d
-				}
-				if wait.After(a.View.RetryAt) {
-					a.View.RetryAt = wait.UTC()
-				}
-			}
-			a.note("upstream_" + strconv.Itoa(res.StatusCode))
-			err = m.save(a)
-		}
-		m.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		if res.StatusCode == 429 {
-			return nil, ErrLimited
-		}
-		if res.StatusCode == 403 {
-			return nil, ErrRestricted
-		}
-		if res.StatusCode == 400 || res.StatusCode == 422 {
-			return nil, ErrInvalid
-		}
-		return nil, ErrUnavailable
+		return nil, failure
 	}
 	return nil, ErrUnavailable
 }
@@ -227,6 +224,7 @@ type boundTransport struct {
 	ProviderID   uint
 	DeviceID     uint
 	Chat, Stream bool
+	timeout      func()
 }
 
 // Bind checks the model and captures its account session in one critical
@@ -255,18 +253,58 @@ func (t boundTransport) checkLocked() error {
 	if s.Status == "restricted" {
 		return ErrRestricted
 	}
+	if s.Status == "exhausted" {
+		return ErrExhausted
+	}
 	if !s.AllowsModel(t.ProviderID, t.model) {
 		return ErrUnavailable
 	}
 	if s.Status == "limited" {
 		return ErrLimited
 	}
+	if s.Status == "temporary" {
+		return ErrTemporary
+	}
 	return nil
+}
+
+// Arm only while waiting for upstream bytes, never while downstream is slow.
+type idleBody struct {
+	io.Reader
+	close      func() error
+	unregister func() bool
+	wait       time.Duration
+	timeout    func()
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(b.wait, b.timeout)
+	n, err := b.Reader.Read(p)
+	if !timer.Stop() {
+		b.timeout()
+		return n, ErrIdleTimeout
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.unregister()
+	return b.close()
 }
 
 type heldBody struct {
 	io.ReadCloser
 	release func()
+	ctx     context.Context
+	onIdle  func()
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if context.Cause(b.ctx) == ErrIdleTimeout {
+		b.onIdle()
+	}
+	return n, err
 }
 
 func (b *heldBody) Close() error {
@@ -284,21 +322,25 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if m == nil || req.URL.String() != Base+"/responses" || req.Method != "POST" || req.GetBody == nil {
 		return nil, ErrUnavailable
 	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	err := t.checkLocked()
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	callCtx, stop := context.WithCancel(req.Context())
-	unregister := context.AfterFunc(session, stop)
-	closeCall := func() { unregister(); stop() }
+	callCtx, stop := context.WithCancelCause(req.Context())
+	t.timeout = func() { stop(ErrIdleTimeout) }
+	unregister := context.AfterFunc(session, func() { stop(context.Canceled) })
+	closeCall := func() { unregister(); stop(context.Canceled) }
 	req = req.WithContext(callCtx)
 	select {
 	case m.queue <- struct{}{}:
 	default:
 		closeCall()
-		return nil, ErrLimited
+		return nil, ErrBusy
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), m.queueTimeout)
 	defer cancel()
@@ -307,9 +349,13 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		<-m.queue
 	case <-ctx.Done():
 		<-m.queue
+		parentErr := callCtx.Err()
 		closeCall()
+		if parentErr != nil {
+			return nil, parentErr
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrLimited
+			return nil, ErrBusy
 		}
 		return nil, ctx.Err()
 	}
@@ -324,7 +370,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		m.mu.Unlock()
 		<-m.slots
 		closeCall()
-		return nil, ErrLimited
+		return nil, ErrBusy
 	}
 	m.devices[t.DeviceID]++
 	m.mu.Unlock()
@@ -338,11 +384,13 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		m.mu.Unlock()
 		<-m.slots
 	})
-	res, err := m.send(req, t.ProviderID, session, &t)
+	res, err := m.send(req, t.ProviderID, session, &t, false)
 	if err != nil {
 		release()
 		return nil, err
 	}
+	token := strings.TrimPrefix(res.Request.Header.Get("Authorization"), "Bearer ")
+	requestID := safeRequestID(res.Header.Get("X-Request-Id"))
 	res.Request = req
 	res.Header = make(http.Header)
 	res.Trailer = nil
@@ -351,6 +399,22 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.Stream {
 		res.Header.Set("Content-Type", "text/event-stream")
 	}
-	res.Body = &heldBody{planbridge.Adapt(res.Body, t.Chat, t.Stream), release}
+	opts, ok := callCtx.Value(responseOptionsKey{}).(responseOptions)
+	if !ok {
+		opts.includeUsage = true // compatibility for callers of Bind without options
+	}
+	onFailure := func(code, param string) {
+		err := m.failure(session, token, 200, code, param, requestID, "", false)
+		if opts.onFailure != nil {
+			opts.onFailure(err)
+		}
+	}
+	onIdle := sync.OnceFunc(func() {
+		if opts.onFailure != nil {
+			opts.onFailure(ErrIdleTimeout)
+		}
+	})
+	context.AfterFunc(callCtx, release)
+	res.Body = &heldBody{planbridge.AdaptWithOptions(res.Body, t.Chat, t.Stream, opts.includeUsage, onFailure, opts.onIncomplete, opts.onUsage), release, callCtx, onIdle}
 	return res, nil
 }

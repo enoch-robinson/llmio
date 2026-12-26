@@ -478,6 +478,19 @@ describe("日志页 · 协议转换", () => {
     expect(screen.getByText("丢掉了 seed 参数")).toBeInTheDocument()
   })
 
+  it("订阅部分完成时说明输出不完整及未执行的参数", async () => {
+    mocked.getLogs.mockResolvedValue(response([log({
+      Style: "openai-res", upstream_style: "chatgpt-oauth", Status: "error",
+      Error: "[response_stream] response.incomplete: max_output_tokens",
+      bridge_notes: "dropped_temperature,dropped_truncation",
+    })]))
+    renderPage()
+    await openDetail()
+    expect(await screen.findByText("回复未完成，输出可能不完整")).toBeInTheDocument()
+    expect(screen.getByText("订阅请求已移除 temperature，该设置未生效")).toBeInTheDocument()
+    expect(screen.getByText("订阅请求已移除 truncation，该设置未生效")).toBeInTheDocument()
+  })
+
   it("同协议直连：不摆出这一节（绝大多数日志都是这种，摆了就是噪声）", async () => {
     mocked.getLogs.mockResolvedValue(response([log({ Style: "openai", upstream_style: "openai" })]))
     renderPage()

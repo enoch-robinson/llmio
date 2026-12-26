@@ -43,6 +43,14 @@ type ChatGPTDeviceSetup struct {
 	Device string `json:"device"`
 }
 
+// ChatGPTSetupCapabilities applies to new routes only. The subscription
+// catalog identifies models but does not verify their request capabilities.
+type ChatGPTSetupCapabilities struct {
+	ToolCall         *bool `json:"tool_call"`
+	Image            bool  `json:"image"`
+	StructuredOutput bool  `json:"structured_output"`
+}
+
 // ValidateChatGPTDeviceSetup checks the user-supplied setup fields before any
 // manager or database lookup. Names are stored verbatim, so surrounding
 // whitespace and control characters are rejected instead of silently trimmed.
@@ -80,6 +88,12 @@ func validChatGPTSetupString(value string, maxRunes int) bool {
 // happens only after commit. The caller must already hold the ChatGPT manager
 // lock via Manager.WithCatalog and pass the bound provider ID.
 func SetupChatGPTDevice(ctx context.Context, providerID uint, upstream, modelName, device string) (ChatGPTDeviceSetup, error) {
+	return SetupChatGPTDeviceWithCapabilities(ctx, providerID, upstream, modelName, device, ChatGPTSetupCapabilities{})
+}
+
+// SetupChatGPTDeviceWithCapabilities is SetupChatGPTDevice with administrator
+// overrides for the initial route. Reusing a model never changes its settings.
+func SetupChatGPTDeviceWithCapabilities(ctx context.Context, providerID uint, upstream, modelName, device string, capabilities ChatGPTSetupCapabilities) (ChatGPTDeviceSetup, error) {
 	if err := ValidateChatGPTDeviceSetup(upstream, modelName, device); err != nil {
 		return ChatGPTDeviceSetup{}, err
 	}
@@ -109,7 +123,7 @@ func SetupChatGPTDevice(ctx context.Context, providerID uint, upstream, modelNam
 
 		switch len(existing) {
 		case 0:
-			if err := createChatGPTModelRoute(tx, providerID, upstream, modelName); err != nil {
+			if err := createChatGPTModelRoute(tx, providerID, upstream, modelName, capabilities); err != nil {
 				return err
 			}
 		case 1:
@@ -147,7 +161,7 @@ func SetupChatGPTDevice(ctx context.Context, providerID uint, upstream, modelNam
 	return result, nil
 }
 
-func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName string) error {
+func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName string, capabilities ChatGPTSetupCapabilities) error {
 	var maxDisplayOrder int
 	if err := tx.Model(&models.Model{}).
 		Select("COALESCE(MAX(display_order), 0)").
@@ -170,9 +184,9 @@ func createChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName s
 		ModelID:          model.ID,
 		ProviderModel:    upstream,
 		ProviderID:       providerID,
-		ToolCall:         new(true),
-		StructuredOutput: new(false),
-		Image:            new(false),
+		ToolCall:         new(capabilities.ToolCall == nil || *capabilities.ToolCall),
+		StructuredOutput: new(capabilities.StructuredOutput),
+		Image:            new(capabilities.Image),
 		WithHeader:       new(false),
 		Status:           new(true),
 		Backup:           new(false),

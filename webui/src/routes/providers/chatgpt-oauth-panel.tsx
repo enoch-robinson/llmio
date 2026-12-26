@@ -528,7 +528,7 @@ export function ChatGptOAuthPanel({
   const disabled = !status.enabled || statusValue === "disabled";
   const hasAccount = !disabled && statusValue !== "disconnected";
   const canRefresh = ["connected", "limited", "refresh_failed", "sync_failed"].includes(statusValue);
-  const canSync = canRefresh || statusValue === "restricted";
+  const canSync = canRefresh || statusValue === "restricted" || statusValue === "exhausted";
   const canConnect = statusValue === "disconnected" || statusValue === "reauthorize";
 
   let statusLabel = statusValue;
@@ -546,6 +546,14 @@ export function ChatGptOAuthPanel({
       break;
     case "reauthorize":
       statusLabel = t("chatgpt.status.reauthorize");
+      markStatus = "running";
+      break;
+    case "exhausted":
+      statusLabel = t("chatgpt.status.exhausted");
+      markStatus = "error";
+      break;
+    case "temporary":
+      statusLabel = t("chatgpt.status.temporary");
       markStatus = "running";
       break;
     case "limited":
@@ -574,6 +582,12 @@ export function ChatGptOAuthPanel({
       case "reauthorize":
         stateHint = t("chatgpt.reauthorize_hint");
         break;
+      case "exhausted":
+        stateHint = t("chatgpt.exhausted_hint");
+        break;
+      case "temporary":
+        stateHint = t("chatgpt.temporary_hint");
+        break;
       case "limited":
         stateHint = t("chatgpt.limited_hint");
         break;
@@ -592,7 +606,8 @@ export function ChatGptOAuthPanel({
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const models = status.models ?? [];
   const syncedAt = formatTimestamp(status.synced_at, i18n.language);
-  const retryAt = statusValue === "limited" && Date.parse(status.retry_at) > Date.now()
+  const lastError = status.events?.find(event => event.code && event.action.startsWith("upstream_"));
+  const retryAt = (statusValue === "limited" || statusValue === "temporary") && Date.parse(status.retry_at) > Date.now()
     ? formatTimestamp(status.retry_at, i18n.language)
     : null;
   const actionDisabled = busyAction !== null;
@@ -603,6 +618,7 @@ export function ChatGptOAuthPanel({
     hasAccount &&
     status.connected &&
     statusValue !== "restricted" &&
+    statusValue !== "exhausted" &&
     statusValue !== "reauthorize" &&
     statusValue !== "disconnected" &&
     models.length > 0;
@@ -702,6 +718,18 @@ export function ChatGptOAuthPanel({
           <p>{stateHint}</p>
           {retryAt && <p>{t("chatgpt.fields.retry_at", { time: retryAt })}</p>}
           {refreshFailed && refresh}
+        </div>
+      ) : null}
+
+      {hasAccount && (lastError || status.concurrency) ? (
+        <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {status.concurrency ? <p>{t("chatgpt.local_load", {
+            active: status.active ?? 0, capacity: status.concurrency,
+            queued: status.queued ?? 0, queueSize: status.queue_size ?? 0,
+          })}</p> : null}
+          {lastError ? <p>{t("chatgpt.last_error", { time: formatTimestamp(lastError.time, i18n.language) })}{" "}
+            <code>{[lastError.code, lastError.param, lastError.request_id].filter(Boolean).join(" · ")}</code>
+          </p> : null}
         </div>
       ) : null}
 
