@@ -858,7 +858,8 @@ func DispatchContext(parent context.Context, p *privacy.Plan) (context.Context, 
 	if p.Engine != PrivacyEngine() || dispatch.ctx == nil {
 		return nil, nil, privacy.Unavailable
 	}
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(dispatch.ctx, cancel)
-	return ctx, func() { stop(); cancel() }, nil
+	// Revoking a dispatch is not a disconnect of the parent HTTP request.
+	ctx, cancel := context.WithCancelCause(parent)
+	stop := context.AfterFunc(dispatch.ctx, func() { cancel(privacy.Unavailable) })
+	return ctx, func() { stop(); cancel(nil) }, nil
 }

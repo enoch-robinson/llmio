@@ -61,14 +61,17 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 	oldEngine := engine.Load()
 	defer engine.Store(oldEngine)
 	cases := []struct {
-		status                  int
-		stream, bridge, private bool
+		status                          int
+		stream, bridge, private, revoke bool
 	}{
 		{}, {status: 503}, {status: 200}, {status: 200, stream: true},
 		{status: 200, bridge: true}, {private: true},
+		{private: true, revoke: true},
 	}
 	for _, tc := range cases {
 		ctx, cancel := context.WithCancel(t.Context())
+		parent := ctx
+		var release func()
 		attempt := &canceledAttempt{status: tc.status, cancel: cancel}
 		client.Transport, protected.Transport = attempt, attempt
 		before, meta := newBalanceChatFixture(t, 1, "https://example.invalid")
@@ -87,9 +90,29 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 				cancel()
 				t.Fatal(err)
 			}
+			revokeDispatch()
+			ctx, release, err = DispatchContext(parent, before.plan)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			if tc.revoke {
+				attempt.cancel = func() {
+					revokeDispatch()
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+						t.Error("policy change did not stop dispatch")
+					}
+				}
+			}
 		}
 		meta.ProviderMap[1] = p
 		res, _, logID, stop, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+		if release != nil {
+			release()
+		}
+		parentErr := parent.Err()
 		engine.Store(oldEngine)
 		if res != nil {
 			res.Body.Close()
@@ -97,6 +120,12 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 			AbandonLog(logID)
 		}
 		cancel()
+		if tc.revoke {
+			if parentErr != nil || !errors.Is(err, privacy.Unavailable) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
+				t.Errorf("policy revocation: parent=%v err=%v calls=%d remaining=%d", parentErr, err, attempt.calls, len(meta.WeightItems))
+			}
+			continue
+		}
 		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
 			t.Errorf("%+v: err=%v calls=%d remaining=%d", tc, err, attempt.calls, len(meta.WeightItems))
 		}
@@ -108,8 +137,12 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 	if err := models.DB.Find(&logs).Error; err != nil || len(logs) != len(cases) {
 		t.Fatalf("cancel logs=%d err=%v", len(logs), err)
 	}
-	protectedLogs := 0
+	protectedLogs, revokedLogs := 0, 0
 	for _, row := range logs {
+		if row.Error == privacy.Unavailable.Code {
+			revokedLogs++
+			continue
+		}
 		if row.Error == errClientCancelReason {
 			protectedLogs++
 		}
@@ -117,8 +150,8 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 			t.Errorf("missing cancellation attribution: %s", row.Error)
 		}
 	}
-	if protectedLogs != 1 {
-		t.Errorf("expected one redacted cancellation, got %d", protectedLogs)
+	if protectedLogs != 1 || revokedLogs != 1 {
+		t.Errorf("redacted cancellations=%d policy revocations=%d, want one each", protectedLogs, revokedLogs)
 	}
 }
 

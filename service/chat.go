@@ -250,7 +250,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	fail := func(err error, currentLog models.ChatLog) {
 		if plan != nil {
 			// Keep only a fixed attribution, never a URL or nested error.
-			if providersWithMeta.mixed && IsClientCancel(ctx, err) {
+			if context.Cause(ctx) == privacy.Unavailable {
+				err = privacy.Unavailable
+			} else if providersWithMeta.mixed && IsClientCancel(ctx, err) {
 				err = errors.New(errClientCancelReason)
 			} else {
 				err = errors.New("protected upstream attempt failed")
@@ -266,6 +268,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
 		}
 	}
+	stopError := func(stage ErrStage) error {
+		if context.Cause(ctx) == privacy.Unavailable {
+			return privacy.Unavailable
+		}
+		return MarkStage(stage, ctx, ctx.Err())
+	}
 	// Mixed routes may terminate without another pass through the retry
 	// loop. Check the original request, not the per-attempt timeout, before
 	// classifying a canceled operation as an upstream or breaker failure.
@@ -273,7 +281,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		if !providersWithMeta.mixed || ctx.Err() == nil {
 			return nil
 		}
-		err := MarkStage(stage, ctx, ctx.Err())
+		err := stopError(stage)
 		fail(err, log)
 		return err
 	}
@@ -300,9 +308,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	for retry := 0; retry < maxRetry; retry++ {
 		select {
 		case <-ctx.Done():
-			// 走到这里说明请求 context 已经取消：客户端断开，或中间代理掐了连接。
-			// 裸的 ctx.Err() 只有一句 "context canceled"，打上阶段再往上抛。
-			return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
+			return nil, nil, 0, nil, stopError(StageUpstreamRequest)
 		case <-timerC:
 			return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !lastSubscription)
 		default:
@@ -574,7 +580,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				// 自愈的多发也受总超时约束：timer 是全请求预算
 				select {
 				case <-ctx.Done():
-					return nil, nil, 0, nil, MarkStage(StageUpstreamRequest, ctx, ctx.Err())
+					return nil, nil, 0, nil, stopError(StageUpstreamRequest)
 				case <-timerC:
 					return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
 				default:
