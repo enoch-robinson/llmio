@@ -58,11 +58,11 @@ import {
   getAuthKeysList,
   getStats,
   getStatsGranularities,
-  type AuthKeyItem,
   type StatsResult,
 } from "@/lib/api"
 import { buildAgentSnapshot } from "@/lib/agent-snapshot"
 import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
+import { useResource } from "@/lib/use-resource"
 import { getChatgptStatus } from "@/routes/providers/chatgpt-api"
 
 /** 一次成功加载并落屏的结果，连同它对应的查询身份。 */
@@ -272,7 +272,7 @@ export default function AnalyticsPage() {
     granularity: initial?.granularity ?? "auto",
   }))
   const { preset, granularity } = scope
-  const [granularities, setGranularities] = useState<string[]>([])
+
   const [filter, setFilter] = useState<AnalyticsFilter>(() => initial?.filter ?? EMPTY_FILTER)
   const [view, setView] = useState<AnalyticsView>(() => initial?.view ?? "trend")
   const [dimension, setDimension] = useState<DimensionKey>("model")
@@ -288,25 +288,8 @@ export default function AnalyticsPage() {
    */
   const [modelDimension, setModelDimension] = useState<ModelDimension>("model")
 
-  const [authKeys, setAuthKeys] = useState<AuthKeyItem[]>([])
   /** 仅已连接 ChatGPT 网关时展示入口；查询失败只隐藏入口，不影响分析页。 */
-  const [chatgptConnected, setChatgptConnected] = useState(false)
-
-  useEffect(() => {
-    let active = true
-    const check = async () => {
-      try {
-        const status = await getChatgptStatus()
-        if (active && status?.connected) setChatgptConnected(true)
-      } catch {
-        return
-      }
-    }
-    void check()
-    return () => {
-      active = false
-    }
-  }, [])
+  const { data: chatgptStatus } = useResource(getChatgptStatus)
 
   const {
     snapshot, customError, loading, busy, elapsedSec, canceled, error,
@@ -315,25 +298,13 @@ export default function AnalyticsPage() {
   const stats = snapshot?.stats ?? null
   const universeOptions = snapshot?.universeOptions ?? null
 
-  useEffect(() => {
-    let active = true
-    function loadOptions<T>(request: Promise<T[]>, setOptions: (options: T[]) => void) {
-      void request.catch(() => []).then((list) => {
-        if (active) setOptions(list ?? [])
-      })
-    }
-
-    // 档位列表来自服务端（`service.BucketGranularities` 是档位的唯一真相来源）。
-    // 拿不到时**不退回本地写死的一份**——那会造出第二份真相来源，在服务端改档位后
-    // 前端会安静地继续提供已经不存在的档位。此时控件不显示，auto 仍然可用。
-    loadOptions(getStatsGranularities(), setGranularities)
-    // 密钥筛选传的是 id，而分组结果里只有展示名，因此需要一次名字→id 的对齐。
-    // 拿不到就不提供选项（见 lib 里 keyFilterOptions 的说明）。
-    loadOptions(getAuthKeysList(), setAuthKeys)
-    return () => {
-      active = false
-    }
-  }, [])
+  // 档位列表来自服务端（`service.BucketGranularities` 是档位的唯一真相来源）。
+  // 拿不到时**不退回本地写死的一份**——那会造出第二份真相来源，在服务端改档位后
+  // 前端会安静地继续提供已经不存在的档位。此时控件不显示，auto 仍然可用。
+  const { data: granularities } = useResource(getStatsGranularities)
+  // 密钥筛选传的是 id，而分组结果里只有展示名，因此需要一次名字→id 的对齐。
+  // 拿不到就不提供选项（见 lib 里 keyFilterOptions 的说明）。
+  const { data: authKeys } = useResource(getAuthKeysList)
 
   const options: FilterOptions = useMemo(() => {
     const src = universeOptions ?? (stats ? filterUniverseOptions(stats) : null)
@@ -342,7 +313,7 @@ export default function AnalyticsPage() {
     return {
       provider: opts(src?.provider),
       model: opts(src?.model),
-      key: src ? keyFilterOptions(src.key.map((name) => ({ name })), authKeys) : [],
+      key: src ? keyFilterOptions(src.key.map((name) => ({ name })), authKeys ?? []) : [],
       name: opts(src?.name),
       ua: opts(src?.ua),
       status: STATUS_VALUES.map((s) => ({ value: s, label: t(`common:status.${s}` as never) })),
@@ -418,7 +389,7 @@ export default function AnalyticsPage() {
       <FilterRow
         {...scope}
         onPreset={handlePreset}
-        granularities={granularities}
+        granularities={granularities ?? []}
         onGranularity={(granularity) => setScope({ ...scope, granularity })}
         customError={customError}
         onCustomFrom={(customFrom) => setScope({ ...scope, customFrom })}
@@ -431,7 +402,7 @@ export default function AnalyticsPage() {
         loading={loading}
       />
 
-      {chatgptConnected && (
+      {chatgptStatus?.connected && (
         <div className="flex shrink-0 justify-end">
           <Button
             type="button"

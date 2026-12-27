@@ -4,6 +4,7 @@ import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { advanceTime, deferNextInAct } from "@/test/async"
 import { log } from "./logs-test-fixtures"
 import LogsPage from "@/routes/logs"
 import {
@@ -63,12 +64,6 @@ const NO_DATA = "暂无请求日志"
 
 function clickButton(name: string) {
   return user.click(screen.getByRole("button", { name }))
-}
-
-async function advanceTime(ms: number) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms)
-  })
 }
 
 function renderPage(path = "/") {
@@ -282,15 +277,11 @@ describe("日志页 · 错误", () => {
   })
 
   it("同一页连续刷新时，旧请求失败不覆盖最新的成功结果", async () => {
-    let rejectFirst!: (reason: Error) => void
-    const first = new Promise<LogsResponse>((_, reject) => {
-      rejectFirst = reject
-    })
-    mocked.getLogs.mockReturnValueOnce(first)
+    const first = deferNextInAct(mocked.getLogs)
     renderPage()
     await clickButton("刷新")
     expect(await screen.findByText("deepseek-chat")).toBeVisible()
-    await act(async () => rejectFirst(new Error("旧请求失败")))
+    await first.reject(new Error("旧请求失败"))
     expect(screen.queryByText("旧请求失败")).not.toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
     expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeEnabled()

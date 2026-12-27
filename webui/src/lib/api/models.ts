@@ -43,8 +43,10 @@ export async function getModels(params: ModelQuery = {}): Promise<PaginatedRespo
   return apiRequest(withQuery("/models", searchParams));
 }
 
+export type ModelSummary = Model & { association_count: number };
+
 export function getModelsWithCounts() {
-  return apiRequest<Array<Model & { association_count: number }>>('/models/select?with_counts=1');
+  return apiRequest<ModelSummary[]>('/models/select?with_counts=1');
 }
 
 export async function getModelOptions(...types: string[]): Promise<Model[]> {

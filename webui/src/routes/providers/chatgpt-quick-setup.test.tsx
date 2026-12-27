@@ -1,9 +1,10 @@
-import { act, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { getAuthKeysList } from "@/lib/api";
 import { copyToClipboard } from "@/lib/utils";
-import { setupChatgpt, type ChatgptStatus, type ChatgptSetupResponse } from "./chatgpt-api";
+import { deferNextInAct } from "@/test/async";
+import { setupChatgpt, type ChatgptStatus } from "./chatgpt-api";
 import { ChatgptQuickSetupDialog } from "./chatgpt-quick-setup";
 
 vi.mock("@/lib/api", () => ({ getAuthKeysList: vi.fn() }));
@@ -164,14 +165,13 @@ it("切换上游时跟随模型 ID，但不覆盖手动输入的别名", async (
 
 it("关闭后返回的创建结果不会出现在新对话框或剪贴板", async () => {
   const user = userEvent.setup();
-  let resolve!: (value: ChatgptSetupResponse) => void;
-  vi.mocked(setupChatgpt).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  const { resolve } = deferNextInAct(vi.mocked(setupChatgpt));
   const { rerender } = render(dialog(true));
   await screen.findByDisplayValue("ChatGPT-02");
   await user.click(button("创建模型与密钥"));
   rerender(dialog(false));
   rerender(dialog(true));
-  await act(async () => resolve(created));
+  await resolve(created);
   expect(button("创建模型与密钥")).toBeEnabled();
   expect(copyToClipboard).not.toHaveBeenCalled();
 });

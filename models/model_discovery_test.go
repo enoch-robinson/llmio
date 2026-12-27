@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -73,13 +72,7 @@ func TestModelDiscoveryJSONContract(t *testing.T) {
 }
 
 func TestModelAutoMigrateAddsDiscoveryWithoutChangingOldRows(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/legacy.db"), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.AutoMigrate(&legacyModelForDiscoveryTest{}); err != nil {
-		t.Fatal(err)
-	}
+	db := openMigratedDB(t, "legacy.db", &legacyModelForDiscoveryTest{})
 	if err := db.Create(&legacyModelForDiscoveryTest{
 		Name:     "legacy",
 		MaxRetry: 3,

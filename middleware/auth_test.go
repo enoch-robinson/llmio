@@ -63,12 +63,7 @@ func lockAuthDB(t *testing.T, timeoutMS int, key string) *sql.DB {
 	path := filepath.Join(t.TempDir(), "auth.db")
 	db := openAuthDB(t, fmt.Sprintf("%s?_pragma=busy_timeout(%d)", path, timeoutMS))
 	if key != "" {
-		insertAuthKey(t, db, &models.AuthKey{
-			Name:     "Test Project",
-			Key:      key,
-			Status:   new(true),
-			AllowAll: new(true),
-		})
+		insertAuthKey(t, db, activeAuthKey(key, nil))
 	}
 	locker, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -116,6 +111,14 @@ func assertAuthStatus(t *testing.T, c *gin.Context, rec *httptest.ResponseRecord
 	}
 }
 
+func checkKeyStatus(t *testing.T, key string, config AuthConfig, want int) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	c, rec := authTestContext("/", nil)
+	checkAuthKey(c, key, config)
+	assertAuthStatus(t, c, rec, want)
+	return c, rec
+}
+
 func assertModelAccess(t *testing.T, c *gin.Context, allowAll bool) {
 	t.Helper()
 	if got := c.Request.Context().Value(consts.ContextKeyAllowAllModel); got != allowAll {
@@ -143,23 +146,24 @@ func assertKeyContext(t *testing.T, c *gin.Context, id uint, ioLog bool, allowed
 	}
 }
 
+func activeAuthKey(key string, expiry *time.Time) *models.AuthKey {
+	return &models.AuthKey{
+		Name:      "Test Project",
+		Key:       key,
+		Status:    new(true),
+		AllowAll:  new(true),
+		ExpiresAt: expiry,
+	}
+}
+
 func TestCheckAuthKey(t *testing.T) {
 	admin := allowInference("secret-admin-token")
 	config := allowInference("admin-token")
 	now := time.Now()
-	active := func(key string, expiry *time.Time) *models.AuthKey {
-		return &models.AuthKey{
-			Name:      "Test Project",
-			Key:       key,
-			Status:    new(true),
-			AllowAll:  new(true),
-			ExpiresAt: expiry,
-		}
-	}
 	disabled := &models.AuthKey{Name: "Disabled Project", Key: "disabled-key", Status: new(false)}
-	expired := active("expired-key", new(now.Add(-24*time.Hour)))
-	valid := active("valid-key", new(now.Add(24*time.Hour)))
-	permanent := active("never-expire-key", nil)
+	expired := activeAuthKey("expired-key", new(now.Add(-24*time.Hour)))
+	valid := activeAuthKey("valid-key", new(now.Add(24*time.Hour)))
+	permanent := activeAuthKey("never-expire-key", nil)
 
 	for _, tc := range []struct {
 		name   string
@@ -171,7 +175,7 @@ func TestCheckAuthKey(t *testing.T) {
 		{"EmptyAdminToken", AuthConfig{}, "", nil, http.StatusOK},
 		{"AdminTokenMatch", admin, admin.AdminToken, nil, http.StatusOK},
 		{"EmptyKey", config, "", nil, http.StatusUnauthorized},
-		{"InvalidKey", config, "invalid-key", active("valid-key", nil), http.StatusUnauthorized},
+		{"InvalidKey", config, "invalid-key", activeAuthKey("valid-key", nil), http.StatusUnauthorized},
 		{"DisabledKey", config, disabled.Key, disabled, http.StatusUnauthorized},
 		{"ExpiredKey", config, expired.Key, expired, http.StatusUnauthorized},
 		{"NotExpiredKey", config, valid.Key, valid, http.StatusOK},
@@ -182,9 +186,7 @@ func TestCheckAuthKey(t *testing.T) {
 			if tc.stored != nil {
 				insertAuthKey(t, db, tc.stored)
 			}
-			c, rec := authTestContext("/", nil)
-			checkAuthKey(c, tc.key, tc.config)
-			assertAuthStatus(t, c, rec, tc.want)
+			c, _ := checkKeyStatus(t, tc.key, tc.config, tc.want)
 			if tc.want == http.StatusOK {
 				assertModelAccess(t, c, true)
 			}
@@ -213,9 +215,7 @@ func TestCheckAuthKey_ValidAuthKey(t *testing.T) {
 				Models:   tc.models,
 			}
 			setupTestDB(t, &key)
-			c, rec := authTestContext("/", nil)
-			checkAuthKey(c, tc.key, allowInference("admin-token"))
-			assertAuthStatus(t, c, rec, http.StatusOK)
+			c, _ := checkKeyStatus(t, tc.key, allowInference("admin-token"), http.StatusOK)
 			assertKeyContext(t, c, key.ID, tc.ioLog, tc.models)
 		})
 	}
@@ -277,9 +277,7 @@ func TestAuthOpenAI_BearerUnchanged(t *testing.T) {
 func TestCheckAuthKey_BusyDBIsNotUnauthorized(t *testing.T) {
 	locker := lockAuthDB(t, 50, "busy-test-key")
 	defer locker.Exec("ROLLBACK")
-	c, rec := authTestContext("/", nil)
-	checkAuthKey(c, "busy-test-key", allowInference("admin-token"))
-	assertAuthStatus(t, c, rec, http.StatusServiceUnavailable)
+	_, rec := checkKeyStatus(t, "busy-test-key", allowInference("admin-token"), http.StatusServiceUnavailable)
 	assertHeader(t, rec, "Retry-After", "1")
 }
 
@@ -306,7 +304,5 @@ func TestCheckAuthKey_RetriesInstantBusy(t *testing.T) {
 
 func TestCheckAuthKey_OtherDBErrorIsInternalServerError(t *testing.T) {
 	dropAuthTable(t)
-	c, rec := authTestContext("/", nil)
-	checkAuthKey(c, "any-key", allowInference("admin-token"))
-	assertAuthStatus(t, c, rec, http.StatusInternalServerError)
+	checkKeyStatus(t, "any-key", allowInference("admin-token"), http.StatusInternalServerError)
 }

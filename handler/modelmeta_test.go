@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service/modelmeta"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -36,14 +33,7 @@ func (s stubMetaSource) Fetch(context.Context) (*modelmeta.Catalog, error) { ret
 func setupModelMetaHandler(t *testing.T) {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "modelmeta-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Provider{}, &models.Config{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
+	setupHandlerDB(t, &models.Provider{}, &models.Config{})
 	providers := []models.Provider{
 		// 源里对得上（api 字段命中），模型也在。
 		{Name: "Anthropic 官方", Type: "anthropic", Config: `{"base_url":"https://api.anthropic.com"}`},
@@ -53,39 +43,24 @@ func setupModelMetaHandler(t *testing.T) {
 	for i := range providers {
 		providers[i].ID = uint(i + 1)
 	}
-	if err := db.Create(&providers).Error; err != nil {
-		t.Fatalf("seed providers: %v", err)
-	}
+	insertFixture(t, &providers)
 	// 策略那一行：值留空，LoadPolicy 会退回默认值（Enabled=true）。
-	if err := db.Create(&models.Config{Key: models.KeyModelAutofillPolicy, Value: ""}).Error; err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	prevDB := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prevDB
-		// 先关连接再让 t.TempDir 清理（Windows 上文件被占用会导致清理失败）
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	insertFixture(t, &models.Config{Key: models.KeyModelAutofillPolicy, Value: ""})
 
 	// 一份最小索引：anthropic 下有一个模型，别家还有一个同名模型用来出候选。
 	entries := []modelmeta.Entry{
 		{
 			Source: modelmeta.SourceModelsDev, Provider: "anthropic", ProviderName: "Anthropic",
 			Model: "claude-sonnet-4-5", Currency: modelmeta.CurrencyUSD,
-			ToolCall: boolPtr(true), StructuredOutput: boolPtr(true), Image: boolPtr(true),
-			InputPrice: floatPtr(3), CacheReadPrice: floatPtr(0.3), OutputPrice: floatPtr(15),
+			ToolCall: new(true), StructuredOutput: new(true), Image: new(true),
+			InputPrice: new(3.0), CacheReadPrice: new(0.3), OutputPrice: new(15.0),
 			ContextLimit: 1000000, OutputLimit: 64000,
 		},
 		{
 			// 与上面同名但属于别家：同名跨上游的那条路。
 			Source: modelmeta.SourceModelsDev, Provider: "reseller", ProviderName: "某转售",
 			Model: "claude-sonnet-4-5", Currency: modelmeta.CurrencyUSD,
-			ToolCall: boolPtr(true),
+			ToolCall: new(true),
 		},
 		{
 			// 只有别家有，本家（anthropic）没有：出候选的那条路。
@@ -93,47 +68,33 @@ func setupModelMetaHandler(t *testing.T) {
 			// 上游压根不在数据源里时给的是另一种说法。
 			Source: modelmeta.SourceModelsDev, Provider: "reseller", ProviderName: "某转售",
 			Model: "reseller-only-model", Currency: modelmeta.CurrencyUSD,
-			ToolCall: boolPtr(true), StructuredOutput: boolPtr(false),
-			InputPrice: floatPtr(1), OutputPrice: floatPtr(2),
+			ToolCall: new(true), StructuredOutput: new(false),
+			InputPrice: new(1.0), OutputPrice: new(2.0),
 		},
 	}
 	infos := map[string]modelmeta.ProviderInfo{
 		"anthropic": {Npm: "@ai-sdk/anthropic"},
 		"reseller":  {Npm: "@ai-sdk/anthropic"},
 	}
+	useMetadataCatalog(t, entries, infos)
+}
+
+func useMetadataCatalog(t *testing.T, entries []modelmeta.Entry, infos map[string]modelmeta.ProviderInfo) {
+	t.Helper()
 	cat := modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), entries, infos)
 	mgr := modelmeta.NewManager(stubMetaSource{cat: cat})
 	mgr.SetCatalog(cat)
-
-	prevMgr := modelMetaManager
+	prev := modelMetaManager
 	modelMetaManager = func() *modelmeta.Manager { return mgr }
-	t.Cleanup(func() { modelMetaManager = prevMgr })
+	t.Cleanup(func() { modelMetaManager = prev })
 }
 
-func boolPtr(v bool) *bool        { return &v }
-func floatPtr(v float64) *float64 { return &v }
-
-// metaEnvelope 是接口响应的形状。data 部分留成 RawMessage，由各用例自己解——
-// 它们要断言的东西不一样，一个统一的结构体会把"字段名对不对"这件事测丢。
-type metaEnvelope struct {
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
-}
-
-func callMetadata(t *testing.T, rawQuery string) (*httptest.ResponseRecorder, metaEnvelope) {
+func callMetadata(t *testing.T, query string, code int) json.RawMessage {
 	t.Helper()
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/model-providers/metadata?"+rawQuery, nil)
-
-	GetModelProviderMetadata(c)
-
-	var env metaEnvelope
-	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
-		t.Fatalf("解响应: %v（原文 %s）", err, w.Body.String())
-	}
-	return w, env
+	req := httptest.NewRequest(http.MethodGet, "/api/model-providers/metadata?"+query, nil)
+	var data json.RawMessage
+	checkEnvelope(t, req.RequestURI, callHandler(GetModelProviderMetadata, req), 200, code, &data)
+	return data
 }
 
 // suggestion 是建议的响应形状，字段名照抄对外契约。
@@ -174,27 +135,24 @@ type suggestion struct {
 	} `json:"candidates"`
 }
 
-func decodeSuggestion(t *testing.T, raw json.RawMessage) suggestion {
+func getSuggestion(t *testing.T, query string) (suggestion, map[string]json.RawMessage) {
 	t.Helper()
+	raw := callMetadata(t, query, 200)
 	var s suggestion
+	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &s); err != nil {
-		t.Fatalf("解建议: %v（原文 %s）", err, raw)
+		t.Fatalf("%s: 解建议: %v（原文 %s）", query, err, raw)
 	}
-	return s
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("%s: 解原始字段: %v（原文 %s）", query, err, raw)
+	}
+	return s, fields
 }
 
 func TestGetModelProviderMetadataMatched(t *testing.T) {
 	setupModelMetaHandler(t)
 
-	w, env := callMetadata(t, "provider_id=1&provider_model=claude-sonnet-4-5")
-	if w.Code != http.StatusOK {
-		t.Fatalf("HTTP 状态 = %d，期望 200", w.Code)
-	}
-	if env.Code != http.StatusOK {
-		t.Fatalf("业务码 = %d，期望 200", env.Code)
-	}
-
-	s := decodeSuggestion(t, env.Data)
+	s, raw := getSuggestion(t, "provider_id=1&provider_model=claude-sonnet-4-5")
 	if !s.Matched {
 		t.Fatalf("期望命中，得到 reason=%q", s.Reason)
 	}
@@ -217,12 +175,8 @@ func TestGetModelProviderMetadataMatched(t *testing.T) {
 		t.Errorf("currency = %q，期望 %q", s.Currency, modelmeta.CurrencyUSD)
 	}
 
-	// JSON 里必须**真的有这三个键**。前端的做法是"键在就填、键是 null 就不动"，
+	// JSON 里必须**真的有这些键**。前端的做法是"键在就填、键是 null 就不动"，
 	// 所以 omitempty 之类的写法会把这个区分抹掉，这正是不该加它的地方。
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(env.Data, &raw); err != nil {
-		t.Fatalf("解原始字段: %v", err)
-	}
 	for _, key := range []string{"tool_call", "structured_output", "image", "input_price", "output_price"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("响应里必须有 %q 这个键（值可以是 null）", key)
@@ -241,22 +195,11 @@ func TestGetModelProviderMetadataMissingFieldsAreNull(t *testing.T) {
 	entries := []modelmeta.Entry{{
 		Source: modelmeta.SourceModelsDev, Provider: "anthropic", ProviderName: "Anthropic",
 		Model: "claude-haiku-4-5", Currency: modelmeta.CurrencyUSD,
-		ToolCall: boolPtr(true),
+		ToolCall: new(true),
 	}}
-	cat := modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), entries,
-		map[string]modelmeta.ProviderInfo{"anthropic": {Npm: "@ai-sdk/anthropic"}})
-	mgr := modelmeta.NewManager(stubMetaSource{cat: cat})
-	mgr.SetCatalog(cat)
-	prev := modelMetaManager
-	modelMetaManager = func() *modelmeta.Manager { return mgr }
-	t.Cleanup(func() { modelMetaManager = prev })
+	useMetadataCatalog(t, entries, map[string]modelmeta.ProviderInfo{"anthropic": {Npm: "@ai-sdk/anthropic"}})
 
-	_, env := callMetadata(t, "provider_id=1&provider_model=claude-haiku-4-5")
-
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(env.Data, &raw); err != nil {
-		t.Fatalf("解原始字段: %v", err)
-	}
+	s, raw := getSuggestion(t, "provider_id=1&provider_model=claude-haiku-4-5")
 	for _, key := range []string{"structured_output", "image", "input_price", "cache_read_price", "output_price"} {
 		got, ok := raw[key]
 		if !ok {
@@ -272,7 +215,6 @@ func TestGetModelProviderMetadataMissingFieldsAreNull(t *testing.T) {
 	}
 
 	// Go 侧看到的也必须是 nil。
-	s := decodeSuggestion(t, env.Data)
 	if s.StructuredOutput != nil || s.Image != nil {
 		t.Error("源没给的能力字段解出来该是 nil")
 	}
@@ -287,9 +229,7 @@ func TestGetModelProviderMetadataCandidates(t *testing.T) {
 	setupModelMetaHandler(t)
 
 	// 第一条上游是 anthropic 官方，它下面没有 reseller-only-model。
-	_, env := callMetadata(t, "provider_id=1&provider_model=reseller-only-model")
-
-	s := decodeSuggestion(t, env.Data)
+	s, _ := getSuggestion(t, "provider_id=1&provider_model=reseller-only-model")
 	if s.Matched {
 		t.Fatal("本家没有这个模型，不该给可填写值")
 	}
@@ -335,9 +275,7 @@ func TestGetModelProviderMetadataCandidates(t *testing.T) {
 func TestGetModelProviderMetadataProviderNotInSource(t *testing.T) {
 	setupModelMetaHandler(t)
 
-	_, env := callMetadata(t, "provider_id=2&provider_model=claude-sonnet-4-5")
-
-	s := decodeSuggestion(t, env.Data)
+	s, _ := getSuggestion(t, "provider_id=2&provider_model=claude-sonnet-4-5")
 	if s.Matched {
 		t.Fatal("对不上上游时不该命中")
 	}
@@ -352,9 +290,7 @@ func TestGetModelProviderMetadataProviderNotInSource(t *testing.T) {
 func TestGetModelProviderMetadataNoMatch(t *testing.T) {
 	setupModelMetaHandler(t)
 
-	_, env := callMetadata(t, "provider_id=1&provider_model=no-such-model")
-
-	s := decodeSuggestion(t, env.Data)
+	s, _ := getSuggestion(t, "provider_id=1&provider_model=no-such-model")
 	if s.Matched {
 		t.Fatal("不该命中")
 	}
@@ -383,14 +319,7 @@ func TestGetModelProviderMetadataBadRequests(t *testing.T) {
 		{"provider_id 是小数", "provider_id=1.5&provider_model=m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w, env := callMetadata(t, tc.query)
-			// 参数错在业务码上表达，HTTP 仍是 200——与这个仓库既有接口一致。
-			if w.Code != http.StatusOK {
-				t.Errorf("HTTP 状态 = %d，期望 200", w.Code)
-			}
-			if env.Code != http.StatusBadRequest {
-				t.Errorf("业务码 = %d，期望 400", env.Code)
-			}
+			callMetadata(t, tc.query, 400)
 		})
 	}
 }
@@ -398,13 +327,7 @@ func TestGetModelProviderMetadataBadRequests(t *testing.T) {
 func TestGetModelProviderMetadataProviderNotFound(t *testing.T) {
 	setupModelMetaHandler(t)
 
-	w, env := callMetadata(t, "provider_id=999&provider_model=claude-sonnet-4-5")
-	if w.Code != http.StatusOK {
-		t.Errorf("HTTP 状态 = %d，期望 200", w.Code)
-	}
-	if env.Code != http.StatusNotFound {
-		t.Errorf("业务码 = %d，期望 404", env.Code)
-	}
+	callMetadata(t, "provider_id=999&provider_model=claude-sonnet-4-5", 404)
 }
 
 // TestGetModelProviderMetadataIsReadOnly：这个端点是纯读的——
@@ -428,8 +351,8 @@ func TestGetModelProviderMetadataIsReadOnly(t *testing.T) {
 		t.Fatalf("关策略: %v", err)
 	}
 
-	_, env := callMetadata(t, "provider_id=1&provider_model=claude-sonnet-4-5")
-	if s := decodeSuggestion(t, env.Data); !s.Matched {
+	s, _ := getSuggestion(t, "provider_id=1&provider_model=claude-sonnet-4-5")
+	if !s.Matched {
 		t.Fatalf("建议端点不该看 Enabled，得到 reason=%q", s.Reason)
 	}
 
@@ -454,8 +377,7 @@ func TestGetModelProviderMetadataTypeFallbackPriceReferenceContract(t *testing.T
 		t.Fatalf("更新自建网关协议: %v", err)
 	}
 
-	_, fallbackEnv := callMetadata(t, "provider_id=2&provider_model=claude-sonnet-4-5")
-	fallback := decodeSuggestion(t, fallbackEnv.Data)
+	fallback, fallbackRaw := getSuggestion(t, "provider_id=2&provider_model=claude-sonnet-4-5")
 	if !fallback.Matched {
 		t.Fatalf("协议兜底期望命中，得到 reason=%q", fallback.Reason)
 	}
@@ -471,16 +393,11 @@ func TestGetModelProviderMetadataTypeFallbackPriceReferenceContract(t *testing.T
 	if !fallback.PriceReferenceOnly {
 		t.Error("协议兜底返回的价格必须标 price_reference_only=true")
 	}
-	var fallbackRaw map[string]json.RawMessage
-	if err := json.Unmarshal(fallbackEnv.Data, &fallbackRaw); err != nil {
-		t.Fatalf("解协议兜底原始响应: %v", err)
-	}
 	if string(fallbackRaw["price_reference_only"]) != "true" {
 		t.Errorf("协议兜底 JSON price_reference_only = %s，期望 true", fallbackRaw["price_reference_only"])
 	}
 
-	_, officialEnv := callMetadata(t, "provider_id=1&provider_model=claude-sonnet-4-5")
-	official := decodeSuggestion(t, officialEnv.Data)
+	official, officialRaw := getSuggestion(t, "provider_id=1&provider_model=claude-sonnet-4-5")
 	if !official.Matched {
 		t.Fatalf("官方渠道期望命中，得到 reason=%q", official.Reason)
 	}
@@ -492,10 +409,6 @@ func TestGetModelProviderMetadataTypeFallbackPriceReferenceContract(t *testing.T
 	}
 	if official.PriceReferenceOnly {
 		t.Error("官方精确同型号价格应可自动填写，不该带参考标记")
-	}
-	var officialRaw map[string]json.RawMessage
-	if err := json.Unmarshal(officialEnv.Data, &officialRaw); err != nil {
-		t.Fatalf("解官方原始响应: %v", err)
 	}
 	if _, ok := officialRaw["price_reference_only"]; ok {
 		t.Error("官方精确命中应省略 price_reference_only（省略即 false）")
@@ -512,8 +425,7 @@ func TestGetModelProviderMetadataBaseURLFromProviderRow(t *testing.T) {
 
 	// 前端就算传了 base_url 也不该被采纳：库里那条是 anthropic 官方，
 	// 而查询串里给的是另一台机器。
-	_, env := callMetadata(t, "provider_id=1&provider_model=claude-sonnet-4-5&base_url=https://api.my-gateway.example.com")
-	s := decodeSuggestion(t, env.Data)
+	s, _ := getSuggestion(t, "provider_id=1&provider_model=claude-sonnet-4-5&base_url=https://api.my-gateway.example.com")
 	if !s.Matched {
 		t.Fatalf("期望按库里的 base_url 命中，得到 reason=%q", s.Reason)
 	}

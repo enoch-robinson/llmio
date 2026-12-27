@@ -40,7 +40,7 @@ import {
   type AnalyticsFilter,
   type ModelSort,
 } from "@/lib/analytics"
-import { group, statsFixture as statsWith } from "@/routes/analytics-test-fixtures"
+import { group, jointGroup, statsFixture as statsWith } from "@/routes/analytics-test-fixtures"
 import type { AuthKeyItem, ErrorGroup, GroupStat } from "@/lib/api"
 
 /**
@@ -562,7 +562,7 @@ describe("模型性能的呈现维度", () => {
 })
 
 function joint(model: string, provider: string, total: number): GroupStat {
-  return group(`${model} · ${provider}`, { model, provider, total })
+  return jointGroup(model, provider, { total })
 }
 
 

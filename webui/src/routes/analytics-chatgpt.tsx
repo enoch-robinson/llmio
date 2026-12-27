@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useState } from "react"
 import { Link } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { ArrowLeft, RefreshCw } from "lucide-react"
@@ -10,11 +10,8 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { formatFull, formatNumber, formatPercent } from "@/lib/format"
-import {
-  getChatgptUsage,
-  type ChatgptUsage,
-  type ChatgptUsagePeriod,
-} from "@/routes/providers/chatgpt-api"
+import { useResource } from "@/lib/use-resource"
+import { getChatgptUsage, type ChatgptUsagePeriod } from "@/routes/providers/chatgpt-api"
 
 /** 无用量记录或无分母时的占位，不把"缺失"写成 0。 */
 const DASH = "—"
@@ -33,42 +30,14 @@ function formatTimestamp(value: string): string {
  */
 export default function AnalyticsChatgptPage() {
   const { t } = useTranslation("analytics")
-  const [usage, setUsage] = useState<ChatgptUsage | null>(null)
-  const [phase, setPhase] = useState<"loading" | "refreshing" | "idle">("loading")
-  const [error, setError] = useState<string | null>(null)
   const [hours, setHours] = useState(5)
-  const requestSeq = useRef(0)
-
-  const load = useCallback(async () => {
-    const seq = ++requestSeq.current
-    setError(null)
-    try {
-      const next = await getChatgptUsage()
-      if (seq !== requestSeq.current) return
-      setUsage(next)
-    } catch (err) {
-      if (seq !== requestSeq.current) return
-      // 刷新失败时不保留上一份授权数据，避免把过期账号的用量当成当前结果。
-      setUsage(null)
-      setError(err instanceof Error ? err.message : String(err))
-    }
-    setPhase("idle")
-  }, [])
-
-  useEffect(() => {
-    void load()
-    return () => {
-      requestSeq.current += 1
-    }
-  }, [load])
+  // 刷新失败时不保留上一份授权数据，避免把过期账号的用量当成当前结果。
+  const { data: usage, loading, refreshing, error, retry: refresh } = useResource(getChatgptUsage, {
+    keep: "loading",
+  })
 
   const periods = usage?.periods ?? []
   const period = periods.find((p) => p.hours === hours) ?? null
-  const refreshing = phase === "refreshing"
-  const refresh = () => {
-    setPhase("refreshing")
-    void load()
-  }
 
   return (
     <PageContainer>
@@ -83,7 +52,7 @@ export default function AnalyticsChatgptPage() {
           type="button"
           variant="outline"
           size="sm"
-          disabled={phase !== "idle"}
+          disabled={loading}
           onClick={refresh}
         >
           <RefreshCw
@@ -95,21 +64,21 @@ export default function AnalyticsChatgptPage() {
       </PageHeader>
 
       <PageContent>
-        {error !== null ? (
+        {error !== undefined ? (
           <ErrorState
             title={t("chatgpt.load_failed")}
             message={error}
             retryLabel={t("chatgpt.retry")}
             onRetry={refresh}
           />
-        ) : phase === "loading" && usage === null ? (
+        ) : loading && !refreshing ? (
           <div role="status" aria-busy="true" className="space-y-3">
             <span className="sr-only">{t("chatgpt.loading")}</span>
             <Skeleton className="h-8 w-48" />
             <Skeleton className="h-24 w-full" />
             <Skeleton className="h-40 w-full" />
           </div>
-        ) : usage !== null ? (
+        ) : usage ? (
           <div className="space-y-3 pb-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <ToggleGroup

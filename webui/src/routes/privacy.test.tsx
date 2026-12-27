@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { userEvent } from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { deferNext } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import { copyMarkedAudits } from '@/lib/privacy-audit-copy'
 import PrivacyPage from './privacy'
@@ -542,16 +543,14 @@ it('does not warn for identical rollback limits and blocks duplicate checks', as
   Object.assign(current.config.policies[0], { domains: ['team'] })
   const target = { version: 5, policies: [{ name: 'A', mode: 'enforce', bind: {}, domains: ['team'] }],
     destinations: [{ provider_id: 3, domain: 'team' }] }
-  let resolve!: (value: typeof target) => void
-  const pending = new Promise<typeof target>(done => { resolve = done })
-  historyPage(current, 1).mockReturnValueOnce(pending)
+  const limits = deferNext<typeof target>(historyPage(current, 1))
   renderPage()
   await tab('历史版本')
   const restore = button('恢复此版本')
   await user.click(restore)
   expect(restore).toBeDisabled()
   expect(button('重新加载')).toBeDisabled()
-  resolve(target)
+  limits.resolve(target)
   expect(await screen.findByRole('alertdialog')).not.toHaveTextContent(/放宽|原样/)
   expect(screen.getByRole('alertdialog')).toHaveTextContent('旧版摘要未记录审计设置，无法确认是否会保存原文。')
   expect(calls('/privacy/policies/5/limits')).toBe(1)

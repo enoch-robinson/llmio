@@ -136,7 +136,7 @@ describe("下钻视图 · 缺失读数", () => {
 describe("模型性能视图 · 缺失读数与混币", () => {
   function mixedStats(byModel: GroupStat[]) {
     return fixture({
-      kpi: { ...fixture().kpi, currency: "CNY", mixedCurrency: true },
+      kpi: { currency: "CNY", mixedCurrency: true },
       byModel,
     })
   }
@@ -194,9 +194,8 @@ describe("模型性能视图 · 缺失读数与混币", () => {
 
 describe("延迟视图 · 无成功样本", () => {
   it("首包分位、TPS 与代理耗时都显示 —", () => {
-    const base = fixture()
     const stats = fixture({
-      kpi: { ...base.kpi, success: 0, failed: 2, finished: 2, successRate: 0 },
+      kpi: { success: 0, failed: 2, finished: 2, successRate: 0 },
       latency: {
         firstChunk: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },
         tps: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },

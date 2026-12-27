@@ -1,10 +1,11 @@
-import { act, render, screen, waitFor } from "@testing-library/react"
+import { render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { ThemeProvider } from "@/components/theme-provider"
 import i18n from "@/i18n"
 import * as api from "@/lib/api"
 import type { QuickstartModelCatalog } from "@/lib/quickstart"
+import { deferNextInAct } from "@/test/async"
 import Quickstart from "./quickstart"
 
 vi.mock("@/lib/api", () => ({ getAuthKeysList: vi.fn(), apiRequest: vi.fn() }))
@@ -100,15 +101,14 @@ describe("开发者快速开始", () => {
 
   it("ignores a late response after switching keys", async () => {
     getAuthKeysList.mockResolvedValue([{ id: 7, name: "Key A" }, keyB])
-    let finish!: (data: QuickstartModelCatalog) => void
-    apiRequest.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const first = deferNextInAct<QuickstartModelCatalog>(apiRequest)
     apiRequest.mockResolvedValueOnce(catalog("model-b"))
     const { container, select, pre } = renderPage()
     await screen.findByRole("combobox", { name: "API Key" })
     await waitFor(() => expect(apiRequest).toHaveBeenCalledWith(pathA))
     await select("API Key", "Key B")
     await waitFor(() => expect(pre()).toHaveTextContent("model-b"))
-    await act(async () => finish(catalog("model-a")))
+    await first.resolve(catalog("model-a"))
     expect(pre()).toHaveTextContent("model-b")
     expect(container.textContent).not.toContain("model-a")
     expect(container.textContent).not.toContain("sk-")

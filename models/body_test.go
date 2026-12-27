@@ -60,7 +60,7 @@ func inputFrameType(t *testing.T, db *gorm.DB, id uint) (compress.Type, bool) {
 }
 
 func TestChatIOInput_LargeBodyGoesToBlockTable(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	body := largeInput()
 	id := createInput(t, db, 1, body)
 	raw := rawColumn(t, db, id, "input")
@@ -79,7 +79,7 @@ func TestChatIOInput_LargeBodyGoesToBlockTable(t *testing.T) {
 }
 
 func TestChatIOInput_SmallBodyStaysOutOfBlockTable(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	body := BodyBytes(strings.Repeat(`{"role":"user","content":"你好"}`, 40))
 	if len(body) >= inputBlockMin {
 		t.Fatalf("这条用例的前提是 body 小于 %d 字节，实际 %d", inputBlockMin, len(body))
@@ -95,7 +95,7 @@ func TestChatIOInput_SmallBodyStaysOutOfBlockTable(t *testing.T) {
 }
 
 func TestChatIOInput_HooksFireOnBothAPIs(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 	body := largeInput()
 	classic := ChatIO{LogId: 1, Input: bytes.Clone(body)}
@@ -131,7 +131,7 @@ func TestChatIOInput_HooksFireOnBothAPIs(t *testing.T) {
 }
 
 func TestChatIOInput_HooksAreIdempotent(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 	body := largeInput()
 
@@ -162,7 +162,7 @@ func TestChatIOInput_HooksAreIdempotent(t *testing.T) {
 }
 
 func TestChatIOInput_KillSwitchStopsNewWritesOnly(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	body := largeInput()
 	before := createInput(t, db, 1, body)
 	if typ, ok := inputFrameType(t, db, before); !ok || typ != compress.TypeBlockRefs {
@@ -182,14 +182,13 @@ func TestChatIOInput_KillSwitchStopsNewWritesOnly(t *testing.T) {
 // 历史明文行 + 新压缩行混在同一张表里，两种都要读对。
 // 这是迁移可以分批、可以中断的前提。
 func TestChatIOInput_MixedOldAndNewRows(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	body := largeInput()
 
 	// 造一条"历史行"：绕过钩子直接写原文（迁移前的库就是这个样子）
-	if err := db.Exec(`INSERT INTO chat_ios (log_id, input, created_at, updated_at) VALUES (?, ?, datetime('now'), datetime('now'))`,
-		1, string(body)).Error; err != nil {
-		t.Fatalf("写历史行失败：%v", err)
-	}
+	execFixture(t, db, `INSERT INTO chat_ios (log_id, input, created_at, updated_at) VALUES (?, ?, datetime('now'), datetime('now'))`,
+		1, string(body),
+	)
 	checkInputType(t, db, 1, "text")
 	fresh := createInput(t, db, 2, body)
 	checkInputType(t, db, fresh, "blob")
@@ -198,7 +197,7 @@ func TestChatIOInput_MixedOldAndNewRows(t *testing.T) {
 }
 
 func TestChatIOInput_EdgeCases(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 
 	cases := []struct {
 		name string
@@ -221,7 +220,7 @@ func TestChatIOInput_EdgeCases(t *testing.T) {
 }
 
 func TestChatIOInput_MagicLookalikesAreNotMistakenForFrames(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	bodies := []BodyBytes{
 		append(BodyBytes("\x00LCZ"), []byte(" 只是碰巧长这样")...),
 		BodyBytes("\x00LCZ\x09 版本号对不上" + strings.Repeat("x", 9000)),
@@ -239,7 +238,7 @@ func TestChatIOInput_MagicLookalikesAreNotMistakenForFrames(t *testing.T) {
 }
 
 func TestChatIOInput_CorruptFrameFailsLoudly(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 	bad := compress.Marshal(compress.Frame{
 		Codec: 99, Type: compress.TypeRowFrame, RawLen: 4, Payload: []byte("data"),
@@ -299,7 +298,7 @@ func TestBodyBytes_Scan(t *testing.T) {
 }
 
 func TestChatIOInput_WorksWithoutGroupCache(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	body := largeInput()
 	id := createInput(t, db, 1, body)
 	original := blockStore
@@ -312,7 +311,7 @@ func TestChatIOInput_WorksWithoutGroupCache(t *testing.T) {
 // PrepareHotPathBody + Commit 是 PackBodies 的"事务外 CPU / 事务内 SQL"拆分。
 // 两条路必须写出完全相同的字节：大 body 走块表引用序列，小 body 走逐行帧。
 func TestPrepareHotPathBodyMatchesPackBodies(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 
 	cases := []struct {
@@ -351,7 +350,7 @@ func TestPrepareHotPathBodyMatchesPackBodies(t *testing.T) {
 }
 
 func TestPrepareBodiesMixedRows(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	t.Setenv("DB_COMPRESS", "false")
 	large, small := largeInput(), []byte(bigText(6))
 	plains := [][]byte{nil, large, {}, small, mustFrame(t, small), []byte("x"), large}
@@ -388,7 +387,7 @@ func TestPrepareBodiesMixedRows(t *testing.T) {
 }
 
 func TestPrepareHotPathBodySkipsEmptyAndFrames(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 
 	frame := mustFrame(t, []byte(strings.Repeat("x", 4096)))

@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { draft, suggestion as makeSuggestion } from "@/test/autofill-fixtures"
 import type { ModelMetadataCandidate, ModelMetadataSuggestion } from "@/lib/api"
 import { computeAutofill, suggestionFromCandidate, type AutofillSnapshot } from "@/lib/model-autofill"
 import { ModelAutofillPanel } from "@/routes/model-providers/model-autofill-panel"
@@ -10,7 +11,6 @@ import type { ModelAutofillState } from "@/routes/model-providers/use-model-prov
 const source = { source: "models.dev", provider: "openai", provider_name: "OpenAI", model: "gpt-4o" }
 const quote = { input_price: 3, cache_read_price: 0.3, output_price: 15, currency: "USD" }
 const noCapabilities = { tool_call: null, structured_output: null, image: null }
-const noPrices = { input_price: null, cache_read_price: null, output_price: null }
 const button = (name: string) => screen.getByRole("button", { name })
 
 function candidate(overrides: Partial<ModelMetadataCandidate>): ModelMetadataCandidate {
@@ -54,19 +54,10 @@ function renderPanel(overrides: Partial<ModelAutofillState>) {
 }
 
 function renderReport(fields: Partial<ModelMetadataSuggestion>, current: Partial<AutofillSnapshot> = {}, manual = false) {
-  const suggestion = { ...source, ...noCapabilities, ...noPrices, matched: true, ...fields }
+  const suggestion = { ...makeSuggestion(), ...source, ...fields }
   const result = computeAutofill({
     suggestion,
-    current: {
-      tool_call: false,
-      structured_output: false,
-      image: false,
-      input_price: 0,
-      cache_read_price: 0,
-      output_price: 0,
-      currency: "CNY",
-      ...current,
-    },
+    current: draft(current),
     edited: new Set(),
     policy: { overwrite: false },
     trigger: manual ? "manual" : "auto",
@@ -78,7 +69,7 @@ function renderReport(fields: Partial<ModelMetadataSuggestion>, current: Partial
 function unmatched(...candidates: ModelMetadataCandidate[]): Partial<ModelAutofillState> {
   const reason = "no_model_match"
   return {
-    suggestion: { ...source, ...noCapabilities, ...noPrices, matched: false, candidates, reason },
+    suggestion: makeSuggestion({ ...source, matched: false, candidates, reason }),
     failure: reason,
   }
 }

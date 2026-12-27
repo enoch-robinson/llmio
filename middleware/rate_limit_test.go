@@ -34,13 +34,17 @@ func (f *fakeLimiterClock) Advance(d time.Duration) {
 	f.mu.Unlock()
 }
 
+func loadTestRateLimitConfig(t *testing.T, limit, window *string) (AuthRateLimitConfig, string) {
+	t.Helper()
+	withEnv(t, EnvAdminAuthFailLimit, limit)
+	withEnv(t, EnvAdminAuthFailWindow, window)
+	logs := captureSlog(t)
+	config := LoadAuthRateLimitConfig()
+	return config, logs.String()
+}
+
 func TestLoadAuthRateLimitConfig_Limit(t *testing.T) {
-	cases := []struct {
-		name        string
-		value       *string
-		want        int
-		wantInvalid bool
-	}{
+	cases := []configCase[int]{
 		{"未设置默认 10", nil, 10, false},
 		{"0 关闭", new("0"), 0, false},
 		{"1 合法", new("1"), 1, false},
@@ -52,26 +56,17 @@ func TestLoadAuthRateLimitConfig_Limit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			withEnv(t, EnvAdminAuthFailLimit, tc.value)
-			withEnv(t, EnvAdminAuthFailWindow, nil)
-			logs := captureSlog(t)
-
-			got := LoadAuthRateLimitConfig().Limit
-			if got != tc.want {
+			config, logs := loadTestRateLimitConfig(t, tc.value, nil)
+			if got := config.Limit; got != tc.want {
 				t.Fatalf("Limit = %d, want %d", got, tc.want)
 			}
-			assertConfigLog(t, logs.String(), EnvAdminAuthFailLimit, "10", tc.wantInvalid)
+			assertConfigLog(t, logs, EnvAdminAuthFailLimit, "10", tc.wantInvalid)
 		})
 	}
 }
 
 func TestLoadAuthRateLimitConfig_Window(t *testing.T) {
-	cases := []struct {
-		name        string
-		value       *string
-		want        time.Duration
-		wantInvalid bool
-	}{
+	cases := []configCase[time.Duration]{
 		{"未设置默认 1m", nil, time.Minute, false},
 		{"1s 合法", new("1s"), time.Second, false},
 		{"90s 合法", new("90s"), 90 * time.Second, false},
@@ -84,15 +79,11 @@ func TestLoadAuthRateLimitConfig_Window(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			withEnv(t, EnvAdminAuthFailLimit, nil)
-			withEnv(t, EnvAdminAuthFailWindow, tc.value)
-			logs := captureSlog(t)
-
-			got := LoadAuthRateLimitConfig().Window
-			if got != tc.want {
+			config, logs := loadTestRateLimitConfig(t, nil, tc.value)
+			if got := config.Window; got != tc.want {
 				t.Fatalf("Window = %v, want %v", got, tc.want)
 			}
-			assertConfigLog(t, logs.String(), EnvAdminAuthFailWindow, "1m0s", tc.wantInvalid)
+			assertConfigLog(t, logs, EnvAdminAuthFailWindow, "1m0s", tc.wantInvalid)
 		})
 	}
 }

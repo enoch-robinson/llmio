@@ -23,11 +23,21 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func privacyRouter() *gin.Engine {
+	r := gin.New()
+	RegisterPrivacy(r.Group("/api"), true)
+	return r
+}
+
+func privacyPreview(t *testing.T, router http.Handler, body gin.H) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(marshalJSON(t, body)))
+	return serveRequest(router, req)
+}
+
 func relayJSON(t *testing.T, value any) string {
 	t.Helper()
-	data, err := json.Marshal(value)
-	requireNoError(t, err)
-	return string(data)
+	return string(marshalJSON(t, value))
 }
 
 func waitRelayLogs(t *testing.T) {
@@ -131,18 +141,14 @@ func publish(t *testing.T, cfg privacy.Config) {
 	}
 }
 func gatewayRequest(f gin.HandlerFunc, body string) *httptest.ResponseRecorder {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
 	ctx := context.WithValue(context.Background(), consts.ContextKeyAllowAllModel, true)
 	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(42))
 	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
-	c.Request = httptest.NewRequestWithContext(ctx, "POST", "/", strings.NewReader(body))
-	c.Params = gin.Params{{Key: "modelAction", Value: "m-test:generateContent"}}
+	req := httptest.NewRequestWithContext(ctx, "POST", "/", strings.NewReader(body))
 	for _, k := range []string{"User-Agent", "Cookie", "X-Trace", "Baggage", "X-Forwarded-For", "X-Api-Key", "Authorization"} {
-		c.Request.Header.Set(k, "caller-secret")
+		req.Header.Set(k, "caller-secret")
 	}
-	f(c)
-	return w
+	return callHandler(f, req, gin.Param{Key: "modelAction", Value: "m-test:generateContent"})
 }
 
 const sampleAddress = "alice@company.cn"
@@ -237,39 +243,39 @@ func TestPrivacyManagement(t *testing.T) {
 	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
 	r := gin.New()
 	RegisterPrivacy(r.Group("/api", middleware.Auth("admin")), true)
-	run := func(method, path, content, auth string, code int) string {
+	run := func(method, path string, content gin.H, auth string, code int) string {
 		t.Helper()
-		req := httptest.NewRequest(method, "/api/privacy/"+path, strings.NewReader(content))
+		var raw string
+		if content != nil {
+			raw = relayJSON(t, content)
+		}
+		req := httptest.NewRequest(method, "/api/privacy/"+path, strings.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+auth)
 		req.Header.Set("If-Match", `"0"`)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
+		w := serveRequest(r, req)
 		if w.Code != code || strings.Contains(w.Body.String(), "confidential-omega") {
 			t.Fatalf("%d %s", w.Code, w.Body.String())
 		}
 		return w.Body.String()
 	}
-	run("GET", "policies", "", "not-admin", 401)
-	b, _ := json.Marshal(map[string]any{"config": cfg, "sample": "confidential-omega"})
-	preview := run("POST", "preview", string(b), "admin", 200)
+	run("GET", "policies", nil, "not-admin", 401)
+	preview := run("POST", "preview", gin.H{"config": cfg, "sample": "confidential-omega"}, "admin", 200)
 	if !strings.Contains(preview, "REDACTED") || gjson.Get(preview, "data.action").Str != "pass" {
 		t.Error("legacy word must only affect display")
 	}
-	b, _ = json.Marshal(map[string]any{"config": cfg, "sample": `[{"api_key":"ghp_mYk9rZnuQ9","password":"synthetic-password"},{"api_key":"ghp_mYk9rZnuQ9"}]`})
-	preview = run("POST", "preview", string(b), "admin", 200)
+	preview = run("POST", "preview", gin.H{"config": cfg, "sample": `[{"api_key":"ghp_mYk9rZnuQ9","password":"synthetic-password"},{"api_key":"ghp_mYk9rZnuQ9"}]`}, "admin", 200)
 	if strings.Contains(preview, "ghp_mYk9rZnuQ9") || strings.Contains(preview, "synthetic-password") || gjson.Get(preview, "data.masked_credentials.API_KEY").Int() != 1 || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 1 {
 		t.Error("preview lost exact credential categories or exposed a value")
 	}
 	const ticket = "e15d0f79be7927c512bbcd0d71ea420c"
-	b, _ = json.Marshal(map[string]any{"config": cfg, "sample": "ticket=" + ticket})
-	preview = run("POST", "preview", string(b), "admin", 200)
+	preview = run("POST", "preview", gin.H{"config": cfg, "sample": "ticket=" + ticket}, "admin", 200)
 	if strings.Contains(preview, ticket) || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 0 || gjson.Get(preview, "data.action").Str != "pass" {
 		t.Error("legacy hex field must only affect display")
 	}
-	b, _ = json.Marshal(map[string]any{"config": cfg})
-	run("PUT", "policies/current", string(b), "admin", 200)
-	run("PUT", "policies/current", string(b), "admin", 409)
-	run("GET", "policies", "", "admin", 200)
+	body := gin.H{"config": cfg}
+	run("PUT", "policies/current", body, "admin", 200)
+	run("PUT", "policies/current", body, "admin", 409)
+	run("GET", "policies", nil, "admin", 200)
 	var row models.PrivacyRevision
 	if err := models.DB.First(&row).Error; err != nil || bytes.Contains(row.Payload, []byte("confidential-omega")) {
 		t.Fatal("not encrypted")
@@ -621,11 +627,7 @@ func TestPrivacyFieldExceptionLifecycle(t *testing.T) {
 		t.Fatalf("forwarding: %d %s", w.Code, w.Body.String())
 	}
 	draft, _, _ = service.PublicPrivacy(models.DB)
-	payload, _ := json.Marshal(map[string]any{"config": draft, "document": true, "sample": body})
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+	w = privacyPreview(t, privacyRouter(), gin.H{"config": draft, "document": true, "sample": body})
 	if w.Code != 200 || strings.Contains(w.Body.String(), public) || gjson.Get(w.Body.String(), "data.counts.EMAIL").Int() != 1 || strings.Count(w.Body.String(), "REDACTED") != 2 {
 		t.Fatalf("unsafe preview: %s", w.Body.String())
 	}
@@ -645,15 +647,12 @@ func TestPrivacyImageDecisionAudit(t *testing.T) {
 	cfg := setupPrivacy(t, up.URL)
 	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("image", true).Error)
 	raw := `{"model":"m-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/private.png"}},{"type":"text","text":"alice@company.cn"}]}]}`
-	router := gin.New()
-	RegisterPrivacy(router.Group("/api"), true)
+	router := privacyRouter()
 	for _, allow := range []bool{false, true} {
 		if allow {
 			cfg.Policies[0].AllowUnchecked = []string{"image"}
 		}
-		payload, _ := json.Marshal(gin.H{"config": cfg, "document": true, "sample": raw, "model": "m-test"})
-		preview := httptest.NewRecorder()
-		router.ServeHTTP(preview, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		preview := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": raw, "model": "m-test"})
 		data := gjson.Get(preview.Body.String(), "data")
 		if data.Get("issues.0.reason").Str != "image" || data.Get("partial").Bool() != allow || (!allow && data.Get("http_status").Int() != 422) || (allow && data.Get("action").Str != "mask") || strings.Contains(preview.Body.String(), "private.png") || calls.Load() != 0 {
 			t.Fatal(preview.Body.String())

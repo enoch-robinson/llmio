@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -13,9 +12,8 @@ func TestPrivacyPreviewChanges(t *testing.T) {
 	cfg := setupPrivacy(t, "http://localhost:1234")
 	preview := func(sample string) gjson.Result {
 		t.Helper()
-		raw, err := json.Marshal(gin.H{"config": cfg, "document": true, "sample": sample})
-		requireNoError(t, err)
-		w := gatewayRequest(previewPrivacy, string(raw))
+		raw := relayJSON(t, gin.H{"config": cfg, "document": true, "sample": sample})
+		w := gatewayRequest(previewPrivacy, raw)
 		if w.Code != 200 {
 			t.Fatalf("preview HTTP %d", w.Code)
 		}

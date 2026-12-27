@@ -16,11 +16,8 @@ import (
 
 // Content-Length 已超限时应在读 body 之前就拒绝，不能先读掉最多 32 MB 再报错。
 func TestChatHandlerRejectsDeclaredOversizedBodyWithoutReading(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	fr := &readProbe{}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c, w := handlerContext(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 	c.Request.Body = io.NopCloser(fr)
 	c.Request.ContentLength = maxChatBodyBytes + 1
 
@@ -67,11 +64,8 @@ func TestReadChatBodyMatchesReadAll(t *testing.T) {
 
 // 超限直接 413；不触库，无需初始化数据库。
 func TestChatHandlerRejectsOversizedBody(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		bytes.NewReader(make([]byte, maxChatBodyBytes+1)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(make([]byte, maxChatBodyBytes+1)))
+	c, w := handlerContext(req)
 	chatHandler(c, service.BeforerOpenAI, service.ProcesserOpenAI, consts.StyleOpenAI)
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
@@ -79,7 +73,6 @@ func TestChatHandlerRejectsOversizedBody(t *testing.T) {
 }
 
 func TestEventLoggingLimits(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.POST("/event_logging", EventLogging)
 
@@ -125,9 +118,7 @@ type eventCounts struct {
 func postEvents(t *testing.T, router *gin.Engine, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/event_logging", bytes.NewReader(body))
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	return w
+	return serveRequest(router, req)
 }
 
 func decodeCounts(t *testing.T, w *httptest.ResponseRecorder) eventCounts {

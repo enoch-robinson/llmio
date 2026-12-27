@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/table"
 import { Spinner } from "@/components/ui/spinner"
 import type { ModelWithProvider, Provider } from "@/lib/api"
-import type { AssociationRow } from "./use-associations"
+import type { AssociationRow, useAssociations } from "./use-associations"
 import { MobileInfoItem } from "@/components/mobile-info-item"
 
 /**
@@ -56,14 +56,13 @@ type Props = {
   associations: AssociationRow[]
   onToggle: (item: ModelWithProvider, next: boolean) => void
   providers: Provider[]
-  /** 每个关联的近期成败条：缺键即"还没取到"，取到空数组即"没有数据"——两者说法不同 */
-  providerStatus: Record<number, boolean[]>
+  providerStatus: ReturnType<typeof useAssociations>["status"]
   loading: boolean
   /** 取数失败的原文：有值就先说失败，绝不说"这个模型没有关联" */
   error: string | null
   onRetry: () => void
   emptyText: string
-  onRefreshStatus: () => void
+
   onEdit: (association: ModelWithProvider) => void
   onTest: (associationId: number) => void
   onDelete: (id: number) => void
@@ -73,8 +72,7 @@ type Props = {
  * 某个模型下的关联列表（面板整体：加载 / 空 / 有数据）。
  *
  * 与模型列表同样是桌面表格 + 手机卡片两套并行实现，改动要成对改。
- * 状态条有两种"没有"：`providerStatus` 里没有这个键 = 还在取，取到空数组 =
- * 取到了但近期没有记录，所以一处转圈、一处写"无数据"。
+ * 改动要成对改。
  */
 export function AssociationList({
   associations,
@@ -85,7 +83,7 @@ export function AssociationList({
   error,
   onRetry,
   emptyText,
-  onRefreshStatus,
+
   onEdit,
   onTest,
   onDelete,
@@ -116,9 +114,10 @@ export function AssociationList({
    * 计数文字承担。
    */
   const renderRecent = (id: number) => {
-    const values = providerStatus[id]
-    if (!values) return <Spinner />
-    if (!values.length) return <span className="text-xs text-muted-foreground">{t("association_table.no_data")}</span>
+    if (providerStatus.loading) return <Spinner />
+    if (providerStatus.error !== undefined) return "—"
+    const values = providerStatus.data?.[id]
+    if (!values?.length) return <span className="text-xs text-muted-foreground">{t("association_table.no_data")}</span>
     return (
       <div className="flex w-max items-center gap-1.5 sm:flex-col sm:items-start sm:gap-1">
         <div className="flex h-4 items-end gap-0.5 sm:gap-1" aria-hidden="true">
@@ -166,7 +165,7 @@ export function AssociationList({
   return (
     <Panel
       title={t("association_title")}
-      note={loading || error ? undefined : t("visible_count", { total: associations.length })}
+      note={loading || error !== null ? undefined : t("visible_count", { total: associations.length })}
       className="min-h-0 flex-1"
       bodyClassName="min-h-0 flex-1 p-0"
     >
@@ -178,7 +177,14 @@ export function AssociationList({
           #{item.ID} · {item.ProviderModel} · {t("toast.status_failed", { message: item.statusError })}
         </p>
       ))}
-      {error ? (
+      {providerStatus.error !== undefined && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          <span className="text-destructive">{t("load_failed_status")}</span>
+          <span className="break-words">{providerStatus.error}</span>
+          <Button variant="outline" size="sm" onClick={providerStatus.retry}>{t("retry")}</Button>
+        </div>
+      )}
+      {error !== null ? (
         <div className="p-3">
           <ErrorState
             title={t("load_failed_associations")}
@@ -215,7 +221,7 @@ export function AssociationList({
                     <TableHead>
                       <div className="flex items-center gap-1">{t("association_table.status")}
                         <Button
-                          onClick={onRefreshStatus}
+                          onClick={providerStatus.retry}
                           variant="ghost"
                           size="icon"
                           aria-label={t("actions.refresh_status")}

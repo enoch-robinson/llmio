@@ -51,17 +51,11 @@ func TestUpdateRoutePeakSemantics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := models.ModelWithProvider{ModelID: 1, ProviderID: 1, Weight: 4, Peak: original}
-			if err := db.Create(&route).Error; err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, db.Create(&route).Error)
 			before := routeGeneration.Load()
-			if err := tc.update(route.ID); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, tc.update(route.ID))
 			var saved models.ModelWithProvider
-			if err := db.First(&saved, route.ID).Error; err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, db.First(&saved, route.ID).Error)
 			if !reflect.DeepEqual(saved.Peak, tc.wantPeak) || saved.ProviderID != tc.wantProviderID || saved.Weight != tc.wantWeight {
 				t.Fatalf("peak=%+v provider=%d weight=%d", saved.Peak, saved.ProviderID, saved.Weight)
 			}

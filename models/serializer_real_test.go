@@ -235,7 +235,7 @@ func TestCompressSerializer_RealDatabasePayloadsRoundTrip(t *testing.T) {
 
 	var rawBytes, storedBytes int64
 	ctx := context.Background()
-	dst := openCompressDB(t)
+	dst := openTestDB(t)
 
 	for _, s := range samples {
 		if len(bytes.TrimSpace(s.OfStringArr)) == 0 {

@@ -258,7 +258,7 @@ func TestGetCompressionStatus_RejectsSnapshotFromAnotherDB(t *testing.T) {
 	setupCompressHandlerDB(t)
 	statusJSON(t)
 	models.DBPath = filepath.Join(t.TempDir(), "other.db")
-	c, _ := jsonCtx(t, "GET", compressionPath, nil)
+	c, _ := handlerContext(jsonRequest(t, "GET", compressionPath, nil))
 	if serveCachedStatus(c) {
 		t.Fatal("切换库后不能复用旧库快照")
 	}

@@ -183,11 +183,11 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	if m.DisplayName == "" {
 		m.DisplayName = m.Name
 	}
-	direct := false
+	defaultPool := protocolPool{style: style, preferDirect: first.PreferDirect}
 	for _, r := range routes {
 		m.Responses = m.Responses || r.ProviderType == consts.StyleOpenAIRes || r.ProviderType == consts.StyleChatGPT
 		m.Chat = m.Chat || r.ProviderType != consts.StyleOpenAIRes
-		direct = direct || r.ProviderType == style
+		defaultPool.consider(r.ProviderType)
 	}
 	if !m.Chat {
 		style = consts.StyleOpenAIRes
@@ -196,7 +196,6 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	// 的组合，优先保留 Agent 必需的工具，再考虑视觉和结构化输出。
 	var best int
 	var common discoveryIntersection
-	directOnly := direct && (first.PreferDirect == nil || *first.PreferDirect)
 	anthropicStructured := true
 	for _, r := range routes {
 		if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
@@ -206,7 +205,7 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 			// BeforerAnthropic 对 tools 同时要求 structured_output。单独的
 			// output_config.format 不参与过滤，因此按默认候选池取交集。
 			r.ToolCall = r.ToolCall && r.StructuredOutput
-			if !directOnly || r.ProviderType == style {
+			if defaultPool.accepts(r.ProviderType) {
 				anthropicStructured = anthropicStructured && r.StructuredOutput
 			}
 		}

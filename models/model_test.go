@@ -1,7 +1,6 @@
 package models
 
 import (
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -11,11 +10,7 @@ import (
 
 // TestChatLogIndexes 固化分析聚合所依赖的索引：误删/改列只会静默退化，测试守住。
 func TestChatLogIndexes(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "idx.db")
-	db := openRaw(t, path)
-	if err := db.AutoMigrate(&ChatLog{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	db := openMigratedDB(t, "idx.db", &ChatLog{})
 
 	var names []string
 	if err := db.Raw(
@@ -90,7 +85,7 @@ func indexColumns(t *testing.T, db *gorm.DB, index string) []string {
 
 // configs.key 点查在热路径上，退化不报错只变慢，用测试钉住
 func TestConfigKeyIndex(t *testing.T) {
-	initModelAt(t, filepath.Join(t.TempDir(), "config-idx.db"))
+	openTestDB(t)
 
 	if !indexExists(t, DB, "idx_configs_key") {
 		t.Fatal("configs.key 缺索引：热路径点查会全表扫")

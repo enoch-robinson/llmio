@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo } from 'react'
 import { apiRequest } from './api'
 import type { Scope } from './privacy'
+import { useResource } from './use-resource'
 
 export type Coverage = {
   total: number
@@ -38,32 +39,29 @@ function rowsKey(scope: Scope['kind'], rows: CoverageRow[]) {
 
 // One projection per list, shared by mobile cards and desktop rows.
 export function usePrivacyCoverage(scope: Scope['kind'], rows: CoverageRow[], refreshKey: string | number = 0) {
-  const [revision, setRevision] = useState(0)
-  const [result, setResult] = useState<Summary>()
-  const [failed, setFailed] = useState(false)
   const enabled = rows.length > 0
   const key = rowsKey(scope, rows)
+  const load = useMemo(() => ({
+    key,
+    refreshKey,
+    withSignal: (signal: AbortSignal) => apiRequest<Summary>('/privacy/coverage?scope=' + scope, { signal }),
+  }), [scope, key, refreshKey])
+  const { data, error, retry: refresh } = useResource(enabled ? load : undefined)
+
   useEffect(() => {
     if (!enabled) return
-    const controller = new AbortController()
-    const refresh = () => setRevision(v => v + 1)
     window.addEventListener('focus', refresh)
     window.addEventListener('privacy-published', refresh)
-    setResult(undefined)
-    setFailed(false)
-    apiRequest<Summary>('/privacy/coverage?scope=' + scope, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setResult(data) })
-      .catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => {
-      controller.abort()
       window.removeEventListener('focus', refresh)
       window.removeEventListener('privacy-published', refresh)
     }
-  }, [enabled, scope, revision, refreshKey, key])
+  }, [enabled, refresh])
+
   return (id: number) => ({
-    coverage: result ? result.items[id] ?? null : undefined,
-    failed,
-    version: result?.version,
-    refresh: () => setRevision(v => v + 1),
+    coverage: data ? data.items[id] ?? null : undefined,
+    failed: error !== undefined,
+    version: data?.version,
+    refresh,
   })
 }

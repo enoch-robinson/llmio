@@ -14,6 +14,11 @@ import (
 	"gorm.io/gorm"
 )
 
+func openUncachedBlockStore(t *testing.T) (*gorm.DB, *BlockStore) {
+	t.Helper()
+	return openTestDB(t), NewBlockStore(0)
+}
+
 // blockCount / groupCount 直接数表，绕过任何缓存与模型层。
 func blockCount(t *testing.T, db *gorm.DB) int64 {
 	t.Helper()
@@ -86,7 +91,7 @@ func checkRefs(t *testing.T, got, want []uint32) {
 }
 
 func TestBlockStore_RoundTrip(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	s := NewBlockStore(1 << 20)
 	payloads := [][]byte{
 		[]byte(""),
@@ -102,8 +107,7 @@ func TestBlockStore_RoundTrip(t *testing.T) {
 
 // 去重：第 N 轮请求体 = 第 N−1 轮 + 尾部增量，多存几轮，块表不该跟着线性涨。
 func TestBlockStore_DedupsAcrossRows(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0) // 关缓存：这条测的是块表，不是缓存
+	db, s := openUncachedBlockStore(t) // 关缓存：这条测的是块表，不是缓存
 	distinct := map[uint32]bool{}
 	total := 0
 	last := strings.Repeat(`{"role":"user","content":"请解释这段代码的行为与边界条件。"}`, 400)
@@ -135,8 +139,7 @@ func TestBlockStore_DedupsAcrossRows(t *testing.T) {
 }
 
 func TestBlockStore_PutIsIdempotent(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	body := []byte(bigText(600))
 
 	first := putGet(t, db, s, body)
@@ -172,8 +175,7 @@ func checkBlockRollback(t *testing.T, db *gorm.DB, write func(*gorm.DB) error) {
 }
 
 func TestBlockStore_RollsBackWithTransaction(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	checkBlockRollback(t, db, func(tx *gorm.DB) error {
 		_, err := s.Put(t.Context(), tx, []byte(bigText(600)))
 		return err
@@ -182,8 +184,7 @@ func TestBlockStore_RollsBackWithTransaction(t *testing.T) {
 
 // 落库的组必须是**真帧**，不是被 JSON 转义过的文本（陷阱 B）。
 func TestBlockStore_GroupsAreFramesInDB(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	putGet(t, db, s, []byte(bigText(1000)))
 
 	// 字段名要能被 GORM 映射回列名（RawLen → raw_len），否则扫出来恒为零。
@@ -214,8 +215,7 @@ func TestBlockStore_GroupsAreFramesInDB(t *testing.T) {
 // 组超过 BlockGroupTarget 要拆开，别攒成一个巨大的 BLOB——
 // 那会让"随机读只解一组"的代价失去上界。
 func TestBlockStore_SplitsLargeGroups(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	// 随机内容不可压，能确保原始字节真的超过一个组的目标。
 	body := randomBytes(3 * BlockGroupTarget)
 	putGet(t, db, s, body)
@@ -234,17 +234,14 @@ func TestBlockStore_SplitsLargeGroups(t *testing.T) {
 
 // 引用指向不存在的块必须**明确报错**，不能悄悄返回半截数据。
 func TestBlockStore_DanglingRefErrors(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	ctx := context.Background()
 	if _, err := s.Get(ctx, db, []uint32{999999}); err == nil {
 		t.Fatal("引用指向不存在的块，Get 却成功了")
 	}
 	// 组被删掉（GC 出错）也要报错，而不是拼出短一截的 body。
 	refs := putGet(t, db, s, []byte(bigText(600)))
-	if err := db.Exec(`DELETE FROM block_groups`).Error; err != nil {
-		t.Fatalf("删组失败：%v", err)
-	}
+	execFixture(t, db, `DELETE FROM block_groups`)
 	fresh := NewBlockStore(0) // 换个没缓存的实例，避免旧缓存把删掉的组挡住
 	if _, err := fresh.Get(ctx, db, refs); err == nil {
 		t.Fatal("组已被删，Get 却成功了")
@@ -388,8 +385,7 @@ func distinctRow(i, n int) []byte {
 }
 
 func TestBlockStore_PutBatchPacksInsteadOfPerRow(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	const rows, each = 8, 100 << 10
 
 	// 逐行写：每行各封各的组
@@ -414,8 +410,7 @@ func TestBlockStore_PutBatchPacksInsteadOfPerRow(t *testing.T) {
 }
 
 func TestBlockStore_PutBatchKeepsAlignment(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	a := distinctRow(21, 64<<10)
 	b := distinctRow(22, 40<<10)
 	plains := [][]byte{nil, a, {}, b, nil}
@@ -423,8 +418,7 @@ func TestBlockStore_PutBatchKeepsAlignment(t *testing.T) {
 }
 
 func TestBlockStore_PutBatchDedupsWithinBatch(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	one := distinctRow(3, 80<<10)
 	refs := putBatchGet(t, db, s, [][]byte{one, one, distinctRow(4, 80<<10)})
 	checkRefs(t, refs[1], refs[0])
@@ -441,8 +435,7 @@ func TestBlockStore_PutBatchDedupsWithinBatch(t *testing.T) {
 }
 
 func TestBlockStore_PutBatchRollsBackWithTransaction(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	batch := distinctRows(200, 6, 60<<10)
 	checkBlockRollback(t, db, func(tx *gorm.DB) error {
 		_, err := s.PutBatch(t.Context(), tx, batch)
@@ -459,8 +452,7 @@ func distinctRows(start, count, size int) [][]byte {
 }
 
 func TestBlockStore_PutMatchesPutBatchOfOne(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 
 	body := distinctRow(9, 120<<10)
 	putRefs := putGet(t, db, s, body)

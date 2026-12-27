@@ -4,6 +4,8 @@ import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import i18n from "@/i18n"
 import { copyToClipboard } from "@/lib/utils"
+import { advanceTime, deferNextInAct } from "@/test/async"
+import { chatgptStatus } from "@/test/routing-fixtures"
 import * as chatgpt from "./chatgpt-api"
 import { ChatGptOAuthPanel } from "./chatgpt-oauth-panel"
 
@@ -46,28 +48,14 @@ type Status = chatgpt.ChatgptStatus
 type Label = string | RegExp
 
 function status(over: Partial<Status> = {}): Status {
-  return {
-    enabled: true,
-    connected: false,
-    pairing: false,
-    pairing_started: false,
+  return chatgptStatus({
     local_pending: false,
-    syncing: false,
-    provider_id: 0,
-    email: "",
-    authorized_at: "",
-    expires_at: "",
-    last_refresh: "",
-    status: "disconnected",
-    models: [],
-    events: [],
-    retry_at: "",
     key_mode: "auto",
     disabled_reason: "disabled",
     local_login: false,
     helpers: [],
     ...over,
-  }
+  })
 }
 
 function account(over: Partial<Status> = {}) {
@@ -79,21 +67,7 @@ const reauthorize = account({ status: "reauthorize", authorized_at: "2026-01-01T
 const authorized = account({ authorized_at: "2026-12-22T10:00:00Z", email })
 const claimed = status({ pairing: true, pairing_started: true })
 
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-function nextRead() {
-  const pending = deferred<Status>()
-  read.mockReturnValueOnce(pending.promise)
-  return (value: Status) => act(async () => pending.resolve(value))
-}
+const nextRead = () => deferNextInAct(read).resolve
 
 let user: ReturnType<typeof userEvent.setup>
 
@@ -153,8 +127,7 @@ function externalLink(name: string, href: string) {
 
 describe("ChatGPT OAuth 面板 · Fast", () => {
   it("只在确认额外消耗后测试，不重复发送，测试后刷新状态", async () => {
-    const probe = deferred<{ fast_status: "verified" }>()
-    api.testChatgptFast.mockReturnValueOnce(probe.promise)
+    const probe = deferNextInAct(api.testChatgptFast)
     const initial = {
       ...fastAccount,
       fast_active: 1,
@@ -176,7 +149,7 @@ describe("ChatGPT OAuth 面板 · Fast", () => {
     await user.click(test)
     expect(api.testChatgptFast).toHaveBeenCalledTimes(1)
     read.mockResolvedValue({ ...initial, models: [{ ...initial.models[0], fast_status: "verified" }] })
-    await act(async () => probe.resolve({ fast_status: "verified" }))
+    await probe.resolve({ fast_status: "verified" })
     expect(await screen.findByText("Fast: 已验证")).toBeVisible()
     expect(test).toBeEnabled()
   })
@@ -193,8 +166,7 @@ describe("ChatGPT OAuth 面板 · Fast", () => {
   })
 
   it("探测和状态刷新都失败时只允许重读，重开时发出的旧请求不能恢复测试入口", async () => {
-    const probe = deferred<{ fast_status: "verified" }>()
-    api.testChatgptFast.mockReturnValueOnce(probe.promise)
+    const probe = deferNextInAct(api.testChatgptFast)
     const { setOpen } = panel(fastAccount, true)
     await click("测试 Fast")
     await click("确认发送测试请求")
@@ -202,7 +174,7 @@ describe("ChatGPT OAuth 面板 · Fast", () => {
     const stale = nextRead()
     read.mockRejectedValueOnce(new Error("offline"))
     setOpen(true)
-    await act(async () => probe.reject(new Error("Fast test unavailable")))
+    await probe.reject(new Error("Fast test unavailable"))
     expect(await screen.findByText("ChatGPT OAuth 状态加载失败")).toBeVisible()
     await stale(fastAccount)
     noButtons("测试 Fast")
@@ -461,11 +433,7 @@ async function press(name: Label) {
   })
 }
 
-async function advance(ms = 2000) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms)
-  })
-}
+const advance = (ms = 2000) => advanceTime(ms)
 
 async function poll(next: Status, ms = 2000) {
   read.mockResolvedValueOnce(next)
@@ -489,12 +457,12 @@ function expectConnected(view: ReturnType<typeof panel>) {
 
 describe("ChatGPT OAuth 面板 · 配对与轮询", () => {
   it("首次加载与打开时的静默读取都失败后仍可重试", async () => {
-    const first = deferred<Status>()
-    read.mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error("静默刷新失败"))
+    const first = deferNextInAct(read)
+    read.mockRejectedValueOnce(new Error("静默刷新失败"))
     const view = panel({}, false)
     view.setOpen(true)
     expect(read).toHaveBeenCalledTimes(2)
-    await act(async () => first.reject(new Error("初始状态不可用")))
+    await first.reject(new Error("初始状态不可用"))
     present("初始状态不可用")
     await click("重试")
     expect(await findButton(connect)).toBeEnabled()

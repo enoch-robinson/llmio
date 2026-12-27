@@ -1,6 +1,7 @@
-import { act, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
+import { deferNextInAct } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import { BatchPrivacy } from './privacy-setup'
 
@@ -34,14 +35,13 @@ it('reviews the added protection, IO and independent original audit before any w
 it('批量发布迟到仍通知覆盖率刷新，不关闭重开的草稿', async () => {
   const { review, click, close } = batch()
   await review('QA')
-  let finish!: () => void
-  vi.mocked(apiRequest).mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+  const publish = deferNextInAct<void>(vi.mocked(apiRequest))
   await click('publish')
   await close()
   await review('Ops')
   const published = vi.fn()
   window.addEventListener('privacy-published', published, { once: true })
-  await act(async () => finish())
+  await publish.resolve()
   expect(published).toHaveBeenCalledOnce()
   expect(screen.getByText(/batch-provider_ids/).parentElement).toHaveTextContent('Ops')
   expect(screen.getByRole('button', { name: 'publish' })).toBeEnabled()

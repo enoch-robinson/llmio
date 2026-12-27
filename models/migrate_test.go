@@ -30,12 +30,6 @@ const upstreamSchemaPath = "testdata/upstream_schema.sql"
 func legacyDBPath(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	openLegacyDB(t, path)
-	return path
-}
-
-func openLegacyDB(t *testing.T, path string) {
-	t.Helper()
 	db := openRaw(t, path)
 	defer closeTestDB(db)
 	statements, err := os.ReadFile(upstreamSchemaPath)
@@ -47,11 +41,10 @@ func openLegacyDB(t *testing.T, path string) {
 		if stmt == "" || strings.HasPrefix(stmt, "--") {
 			continue
 		}
-		if err := db.Exec(stmt).Error; err != nil {
-			t.Fatalf("执行上游建库语句失败：%v\n语句：%s", err, stmt)
-		}
+		execFixture(t, db, stmt)
 	}
 	seedLegacyRows(t, db)
+	return path
 }
 
 func legacyRow[T any](t *testing.T, id uint) T {
@@ -85,14 +78,7 @@ func migratedPolicy[T any](t *testing.T, key string) T {
 func seedLegacyRows(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	exec := func(what, sql string, args ...any) {
-		t.Helper()
-		if err := db.Exec(sql, args...).Error; err != nil {
-			t.Fatalf("塞旧数据（%s）失败：%v", what, err)
-		}
-	}
-
-	exec("providers", `INSERT INTO providers
+	execFixture(t, db, `INSERT INTO providers
 		(id,created_at,updated_at,name,type,config,console,proxy,error_matcher)
 		VALUES (?,?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, "prov-a", "openai",
@@ -101,14 +87,14 @@ func seedLegacyRows(t *testing.T, db *gorm.DB) {
 		`{"base_url":"https://b.example","api_key":"sk-b"}`,
 		"https://console.example", "http://proxy.example:8080", "rate limit")
 
-	exec("models", `INSERT INTO models
+	execFixture(t, db, `INSERT INTO models
 		(id,created_at,updated_at,name,remark,max_retry,time_out,strategy,breaker,display_order)
 		VALUES (?,?,?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, "gpt-4o", "旧备注", 3, 600, "rotor", 1, 5,
 		// 第二行是"从来没有被配过"的那种行：策略空、熔断 NULL、顺序 0，全靠兼容回填收拾
 		2, legacyCreated, legacyCreated, "claude-3", "", 3, 600, "", nil, 0)
 
-	exec("model_with_providers", `INSERT INTO model_with_providers
+	execFixture(t, db, `INSERT INTO model_with_providers
 		(id,created_at,updated_at,model_id,provider_model,provider_id,tool_call,structured_output,image,with_header,status,customer_headers,extra_body,weight,input_price,cache_read_price,output_price,currency)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?),
 		       (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?),
@@ -122,13 +108,13 @@ func seedLegacyRows(t *testing.T, db *gorm.DB) {
 		3, legacyCreated, legacyCreated, 1, "gpt-4o-mini", 2, 0, 0, 0, 0, 1,
 		`{}`, "", 1, 0.1, 0.0, 0.4, "USD")
 
-	exec("auth_keys", `INSERT INTO auth_keys
+	execFixture(t, db, `INSERT INTO auth_keys
 		(id,created_at,updated_at,name,key,status,io_log,allow_all,models,expires_at,usage_count,last_used_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, "k1", "sk-llmio-aaaa", 1, 1, 1, "", nil, 7, legacyCreated,
 		2, legacyCreated, legacyCreated, "k2", "sk-llmio-bbbb", 1, nil, 0, `["gpt-4o"]`, legacyCreated, 0, nil)
 
-	exec("chat_logs", `INSERT INTO chat_logs
+	execFixture(t, db, `INSERT INTO chat_logs
 		(id,created_at,updated_at,deleted_at,name,trace_id,provider_model,provider_name,status,style,user_agent,remote_ip,auth_key_id,session_id,chat_io,error,retry,proxy_time,first_chunk_time,chunk_time,tps,size,prompt_tokens,completion_tokens,total_tokens,prompt_tokens_details,input_price,cache_read_price,output_price,currency)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?),
 		       (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?),
@@ -147,7 +133,7 @@ func seedLegacyRows(t *testing.T, db *gorm.DB) {
 		int64(900*time.Millisecond), int64(100*time.Millisecond), int64(800*time.Millisecond),
 		55.0, 128, 10, 5, 15, `{}`, 0.1, 0, 0.4, "USD")
 
-	exec("chat_ios", `INSERT INTO chat_ios
+	execFixture(t, db, `INSERT INTO chat_ios
 		(id,created_at,updated_at,log_id,input,of_string,of_string_array)
 		VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, 1, `{"model":"gpt-4o"}`, `{"id":"chatcmpl-1"}`, "",
@@ -158,12 +144,12 @@ func seedLegacyRows(t *testing.T, db *gorm.DB) {
 	if err != nil {
 		t.Fatalf("序列化清理策略失败：%v", err)
 	}
-	exec("configs", `INSERT INTO configs (id,created_at,updated_at,key,value)
+	execFixture(t, db, `INSERT INTO configs (id,created_at,updated_at,key,value)
 		VALUES (?,?,?,?,?), (?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, KeyLogCleanupPolicy, string(policy),
 		2, legacyCreated, legacyCreated, "some_user_key", `{"kept":true}`)
 
-	exec("log_cleanup_records", `INSERT INTO log_cleanup_records
+	execFixture(t, db, `INSERT INTO log_cleanup_records
 		(id,created_at,updated_at,retention_days,deleted_count,duration_ms,source,type)
 		VALUES (?,?,?,?,?,?,?,?)`,
 		1, legacyCreated, legacyCreated, 7, 123, 45, "schedule", "count")
@@ -493,7 +479,7 @@ func TestInit_UpgradeIsIdempotent(t *testing.T) {
 
 // TestInit_FreshDatabaseStillWorks 新库路径不能被升级逻辑带坏。
 func TestInit_FreshDatabaseStillWorks(t *testing.T) {
-	initModelAt(t, filepath.Join(t.TempDir(), "fresh.db"))
+	openTestDB(t)
 	if !indexExists(t, DB, "idx_chat_logs_status_created") {
 		t.Fatal("新库也应建成复合索引")
 	}
@@ -510,21 +496,6 @@ func countRowsWhere(t *testing.T, table, cond string, args ...any) int64 {
 		t.Fatalf("数 %s 失败：%v", table, err)
 	}
 	return n
-}
-
-// closeCurrentDB 关闭当前包级连接。
-//
-// 多次调用 Init 的测试必须在两次之间调用它：Init 每次都会换一个新的
-// 包级连接，前一个若不关就一直占着文件，Windows 上 t.TempDir 清理会失败。
-func closeCurrentDB(t *testing.T) {
-	t.Helper()
-	closeTestDB(DB)
-}
-
-// closeCurrentDBOnCleanup 把 closeCurrentDB 注册为清理步骤。
-func closeCurrentDBOnCleanup(t *testing.T) {
-	t.Helper()
-	t.Cleanup(func() { closeCurrentDB(t) })
 }
 
 // indexExists 查询 sqlite_master 判断索引是否存在。

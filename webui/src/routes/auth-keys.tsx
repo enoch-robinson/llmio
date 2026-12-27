@@ -11,8 +11,8 @@ import { HelpPopover } from "@/components/help-popover"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog"
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { useCatalog } from "./auth-keys-catalog";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useKeyedResource, useResource } from "@/lib/use-resource";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useForm } from "react-hook-form";
@@ -252,15 +252,11 @@ function ExpiryValue({ item }: { item: AuthKey }) {
   );
 }
 
-const loadModels = () => getModelOptions();
-
 export default function AuthKeysPage() {
   const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
   const [list, setList] = useState({ data: [] as AuthKey[], total: 0, pages: 0 });
-  const { data: authKeys, total, pages } = list;
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const { total, pages } = list;
   const [saving, setSaving] = useState(false);
   const activeSave = useRef<symbol | null>(null);
   const [page, setPage] = useState(1);
@@ -284,8 +280,10 @@ export default function AuthKeysPage() {
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyRequest = useRef(0);
   const [openCodeKey, setOpenCodeKey] = useState<AuthKey | null>(null);
-  const openCode = useCatalog(getOpenCodeModels, openCodeKey?.ID);
-  const { data: models = [], error: modelsError, retry: fetchModels } = useCatalog(loadModels, "all", console.error);
+  const openCode = useKeyedResource(getOpenCodeModels, openCodeKey?.ID);
+  const { data: models = [], error: modelsError, retry: fetchModels } = useResource(getModelOptions, {
+    report: console.error,
+  });
 
   const form = useForm<AuthKeyFormValues>({
     resolver: zodResolver(formSchema),
@@ -299,37 +297,26 @@ export default function AuthKeysPage() {
     scope: { allow: t("filters.scope_all_models"), restricted: t("filters.scope_restricted") },
   };
 
-  // 写入完成时可能已经换了筛选条件。触发当前查询，而不是重放提交时的查询。
-  const [revision, refreshList] = useReducer((value: number) => value + 1, 0);
-  useEffect(() => {
-    let current = true;
-    setLoading(true);
-    setLoadError(null);
-    void getAuthKeys({
-      page,
-      page_size: pageSize,
-      status: statusFilter === "all" ? undefined : statusFilter,
-      allow_all: allowAllFilter === "all" ? undefined : allowAllFilter === "allow" ? "true" : "false",
-      search: searchTerm || undefined,
-    }).then(response => {
-      if (!current) return;
+  const loadList = useMemo(() => ({
+    withSignal: async (signal: AbortSignal) => {
+      const response = await getAuthKeys({
+        page,
+        page_size: pageSize,
+        status: statusFilter === "all" ? undefined : statusFilter,
+        allow_all: allowAllFilter === "all" ? undefined : allowAllFilter === "allow" ? "true" : "false",
+        search: searchTerm || undefined,
+      });
+      if (signal.aborted) return;
       const lastPage = Math.max(response.pages, 1);
       if (page > lastPage) {
         setPage(lastPage);
         return;
       }
       setList(response);
-      setLoading(false);
-    }).catch(error => {
-      if (!current) return;
-      // 失败要留在面板上。原先只 console.error，正文照旧显示"暂无 API Key"—
-      // 于是"一个 Key 都没有"和"没取到"在页面上长得一模一样
-      console.error(error);
-      setLoadError(error instanceof Error ? error.message : String(error));
-      setLoading(false);
-    });
-    return () => { current = false; };
-  }, [page, pageSize, statusFilter, allowAllFilter, searchTerm, revision]);
+    },
+  }), [page, pageSize, statusFilter, allowAllFilter, searchTerm]);
+  const { loading, error: loadError, retry: refreshList } = useResource(loadList, { report: console.error });
+  const authKeys = loading || loadError !== undefined ? [] : list.data;
 
   useEffect(() => () => {
     copyRequest.current += 1;
@@ -337,12 +324,14 @@ export default function AuthKeysPage() {
   }, []);
 
   useEffect(() => {
+    const term = searchInput.trim();
+    if (term === searchTerm) return;
     const timer = setTimeout(() => {
-      setSearchTerm(searchInput.trim());
+      setSearchTerm(term);
       setPage(1);
     }, 400);
     return () => clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, searchTerm]);
 
   const filteredModels = useMemo(() => {
     if (!modelSearch) return models;
@@ -478,7 +467,7 @@ export default function AuthKeysPage() {
   const hasFilter =
     searchInput.trim() !== "" || statusFilter !== "all" || allowAllFilter !== "all";
 
-  const coverage = usePrivacyCoverage('auth_key_ids', authKeys)
+  const coverage = usePrivacyCoverage('auth_key_ids', list.data)
   const renderPrivacy = (item: AuthKey) => (
     <PrivacyButton summary={coverage(item.ID)} target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
   )
@@ -603,7 +592,7 @@ export default function AuthKeysPage() {
         </div>
       </div>
 
-        {loadError ? (
+        {loadError !== undefined ? (
           <ErrorState
             title={t('load_failed')}
             message={loadError}

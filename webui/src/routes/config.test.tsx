@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom"
 import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { deferred, deferNext } from "@/test/async"
 import ConfigPage from "@/routes/config"
 import {
   estimateReclaim,
@@ -229,12 +230,6 @@ function compressionStatus({ db, state, reclaim, ...over }: CompressionFixture =
   }
 }
 
-function pendingConfig() {
-  let resolve!: (reply: ReturnType<typeof config>) => void
-  const promise = new Promise<ReturnType<typeof config>>(done => { resolve = done })
-  return { promise, resolve }
-}
-
 function configReplies(values: {
   anthropic_count_tokens?: Partial<AnthropicCountTokens> | Error
   log_cleanup_policy?: Partial<LogCleanupPolicy> | Error
@@ -265,7 +260,7 @@ beforeEach(async () => {
 
 describe("系统配置页 · 加载", () => {
   it("慢请求不阻塞另一项，旧清理策略缺少天数时沿用后端默认值", async () => {
-    const pending = pendingConfig()
+    const pending = deferred<ReturnType<typeof config>>()
     mocked.getConfig.mockImplementation(async key => {
       if (key === "anthropic_count_tokens") return pending.promise
       return config(key === "log_cleanup_policy" ? { enabled: true } : "")
@@ -467,8 +462,7 @@ describe("系统配置页 · 错误", () => {
     const cleanup = row("日志定时清理")
     await cleanup.findByRole("alert")
     expect(screen.getByRole("button", { name: "测试连接" })).toBeEnabled()
-    const pending = pendingConfig()
-    mocked.getConfig.mockReturnValueOnce(pending.promise)
+    const pending = deferNext(mocked.getConfig)
     await user.click(cleanup.getByRole("button", { name: /重试/ }))
     expect(cleanup.getByRole("status")).toHaveTextContent("加载中")
     expect(cleanup.getByRole("button", { name: "编辑清理" })).toBeDisabled()
@@ -1192,8 +1186,7 @@ describe("系统配置页 · 有数据", () => {
       anthropic_count_tokens: new Error("offline"),
       log_cleanup_policy: { enabled: true, retention_days: 7 },
     })
-    const pending = pendingConfig()
-    mocked.updateConfig.mockReturnValueOnce(pending.promise)
+    const pending = deferNext(mocked.updateConfig)
     renderPage()
     await screen.findByText("已启用 · 保留最近 7 天")
     await user.click(screen.getByRole("button", { name: "编辑清理" }))

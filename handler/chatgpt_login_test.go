@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -39,17 +38,18 @@ func TestLocalLoginBoundary(t *testing.T) {
 func TestLocalLoginCanceledAndSuperseded(t *testing.T) {
 	_, m := setupChatGPTSetupHandlerDB(t)
 	for _, stop := range []func(){m.Cancel, func() { m.Pair() }} {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "http://localhost:7070/api/chatgpt/local", nil)
-		c.Request.RemoteAddr = "127.0.0.1:45678"
-		localLogin(m)(c)
-		var res struct{ Data struct{ URL string } }
-		if json.Unmarshal(w.Body.Bytes(), &res) != nil || !m.Status().LocalPending {
+		req := httptest.NewRequest("POST", "http://localhost:7070/api/chatgpt/local", nil)
+		req.RemoteAddr = "127.0.0.1:45678"
+		w := callHandler(localLogin(m), req)
+		var data struct{ URL string }
+		checkEnvelope(t, "local login", w, 200, 200, &data)
+		if !m.Status().LocalPending {
 			t.Fatal("missing local attempt")
 		}
-		link, _ := url.Parse(res.Data.URL)
-		callback, _ := url.Parse(link.Query().Get("redirect_uri"))
+		link, err := url.Parse(data.URL)
+		requireNoError(t, err)
+		callback, err := url.Parse(link.Query().Get("redirect_uri"))
+		requireNoError(t, err)
 		if callback.Hostname() != "127.0.0.1" {
 			t.Fatal("bad callback host")
 		}
@@ -75,10 +75,7 @@ func TestHelperDownloadPaths(t *testing.T) {
 	if err := os.Symlink(path, filepath.Join(dir, helperNames[1])); err == nil && checkedHelper(dir, helperNames[1]) != "" {
 		t.Fatal("helper symlink allowed")
 	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Params = gin.Params{{Key: "name", Value: "unknown"}}
-	downloadHelper(c)
+	w := callHandler(downloadHelper, nil, gin.Param{Key: "name", Value: "unknown"})
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unexpected download code %d", w.Code)
 	}

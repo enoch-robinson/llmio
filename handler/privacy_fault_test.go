@@ -227,20 +227,20 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 	waitPrivacyRelease(t)
 }
 
+func privacyData(t *testing.T, router http.Handler, path string) gjson.Result {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/privacy/"+path, nil)
+	w := serveRequest(router, req)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("%s: HTTP %d, Cache-Control %q", path, w.Code, w.Header().Get("Cache-Control"))
+	}
+	return gjson.GetBytes(w.Body.Bytes(), "data")
+}
+
 func TestPrivacyStatsRecentInspections(t *testing.T) {
 	setupPrivacy(t, "http://localhost:1234")
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
-	stats := func() gjson.Result {
-		t.Helper()
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/stats", nil))
-		if w.Code != 200 {
-			t.Fatal(w.Code)
-		}
-		return gjson.Get(w.Body.String(), "data")
-	}
-	if s := stats(); s.Get("inspect_samples").Int() != 0 || s.Get("inspect_p99_us").Exists() {
+	r := privacyRouter()
+	if s := privacyData(t, r, "stats"); s.Get("inspect_samples").Int() != 0 || s.Get("inspect_p99_us").Exists() {
 		t.Fatalf("invented p99: %s", s.Raw)
 	}
 	now := time.Now()
@@ -249,7 +249,7 @@ func TestPrivacyStatsRecentInspections(t *testing.T) {
 		events = append(events, models.PrivacyEvent{Trace: fmt.Sprint(i), CreatedAt: now, InspectUS: i})
 	}
 	requireNoError(t, models.DB.CreateInBatches(events, 32).Error)
-	s := stats()
+	s := privacyData(t, r, "stats")
 	for k, want := range map[string]int64{"checked": 100, "inspect_samples": 100, "inspect_p50_us": 50, "inspect_p95_us": 95, "inspect_p99_us": 99, "audit_lost": int64(service.AuditLost()), "log_queue_drops": int64(service.LogQueueDrops()), "log_write_failures": int64(service.LogWriteFailures())} {
 		if !s.Get(k).Exists() || s.Get(k).Int() != want {
 			t.Errorf("%s=%s want %d", k, s.Get(k), want)
@@ -259,17 +259,7 @@ func TestPrivacyStatsRecentInspections(t *testing.T) {
 
 func TestPrivacyAnalysis(t *testing.T) {
 	setupPrivacy(t, "http://localhost:1234")
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
-	get := func(path string) gjson.Result {
-		t.Helper()
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/"+path, nil))
-		if w.Code != 200 {
-			t.Fatal(path, w.Code)
-		}
-		return gjson.Get(w.Body.String(), "data")
-	}
+	r := privacyRouter()
 	now := time.Now().Add(-time.Minute)
 	rows := []models.PrivacyEvent{
 		{Trace: "old", Model: "m", CreatedAt: now.AddDate(0, 0, -9), Counts: `{"SECRET":12}`},
@@ -285,7 +275,7 @@ func TestPrivacyAnalysis(t *testing.T) {
 	rows[3].InspectUS = 99
 	requireNoError(t, models.DB.CreateInBatches(rows, 32).Error)
 	for group, label := range map[string]string{"model": "m", "provider_id": "3", "key_id": "2", "association_id": "4"} {
-		s := get("stats?model=m&group=" + group)
+		s := privacyData(t, r, "stats?model=m&group="+group)
 		if s.Get("ranking.0.label").String() != label {
 			t.Fatal(s)
 		}
@@ -295,28 +285,27 @@ func TestPrivacyAnalysis(t *testing.T) {
 			}
 		}
 	}
-	if rank := get("stats?days=7&group=key_id&only=ranking"); rank.Get("0.checked").Int() != 101 || rank.Get("0.label").String() != "2" {
+	if rank := privacyData(t, r, "stats?days=7&group=key_id&only=ranking"); rank.Get("0.checked").Int() != 101 || rank.Get("0.label").String() != "2" {
 		t.Fatal(rank)
 	}
-	page := get("events?days=7&model=m")
+	page := privacyData(t, r, "events?days=7&model=m")
 	if page.Get("#").Int() != 100 || page.Get("99.trace").String() != "1" {
 		t.Fatal("unstable order")
 	}
-	if tail := get("events?days=7&model=m&before=1"); tail.Get("#").Int() != 1 || tail.Get("0.trace").String() != "0" {
+	if tail := privacyData(t, r, "events?days=7&model=m&before=1"); tail.Get("#").Int() != 1 || tail.Get("0.trace").String() != "0" {
 		t.Fatal(tail)
 	}
-	if s := get("stats?slow=1&model=m"); s.Get("checked").Int() != 1 || s.Get("inspect_p50_us").Int() != 1000 {
+	if s := privacyData(t, r, "stats?slow=1&model=m"); s.Get("checked").Int() != 1 || s.Get("inspect_p50_us").Int() != 1000 {
 		t.Fatal(s)
 	}
-	if s := get("stats?days=30&model=m&group=model"); s.Get("checked").Int() != 102 || s.Get("daily.#").Int() != 31 {
+	if s := privacyData(t, r, "stats?days=30&model=m&group=model"); s.Get("checked").Int() != 102 || s.Get("daily.#").Int() != 31 {
 		t.Fatal(s)
 	}
 }
 
 func TestAuditRollupMatchesSQL(t *testing.T) {
 	setupPrivacy(t, "http://localhost:1234")
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
+	r := privacyRouter()
 	now := time.Now().Truncate(time.Hour).Add(-100 * time.Minute)
 	write := func(id int, when time.Time) {
 		t.Helper()
@@ -332,12 +321,7 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 	}
 	get := func(q string) string {
 		t.Helper()
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/stats?"+q, nil))
-		if w.Code != 200 {
-			t.Fatal(w.Code)
-		}
-		return gjson.Get(w.Body.String(), "data").Raw
+		return privacyData(t, r, "stats?"+q).Raw
 	}
 	compare := func(end time.Time) {
 		t.Helper()
@@ -397,15 +381,10 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	if err := models.DB.First(&ev).Error; err != nil || bytes.Contains(ev.Details, []byte("alice")) || ev.Enforced {
 		t.Fatal(err, ev)
 	}
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
+	r := privacyRouter()
 	get := func(q string) gjson.Result {
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/events"+q, nil))
-		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatal(w.Code)
-		}
-		return gjson.Get(w.Body.String(), "data.0")
+		t.Helper()
+		return privacyData(t, r, "events"+q).Get("0")
 	}
 	q := "?trace=" + ev.Trace
 	if get("").Get("details").Exists() || get(q).Get("details.0.path").String() != "/messages/0/content" {
@@ -413,8 +392,7 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	}
 	mark := func(index int, value bool, code int) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("PUT", fmt.Sprintf("/api/privacy/events/%s/feedback/%d", ev.Trace, index), strings.NewReader(fmt.Sprintf(`{"false_positive":%t}`, value))))
+		w := serveRequest(r, httptest.NewRequest("PUT", fmt.Sprintf("/api/privacy/events/%s/feedback/%d", ev.Trace, index), strings.NewReader(fmt.Sprintf(`{"false_positive":%t}`, value))))
 		if w.Code != code || bytes.Contains(w.Body.Bytes(), []byte("alice")) {
 			t.Fatal(w.Code)
 		}
@@ -459,18 +437,20 @@ func TestPrivacyOriginal(t *testing.T) {
 	}
 	router := gin.New()
 	RegisterPrivacy(router.Group("/api", middleware.Auth("admin-test")), true)
-	get := func(path string, auth bool, code int) string {
+	request := func(req *http.Request, auth bool, code int) string {
 		t.Helper()
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/api/privacy/events"+path, nil)
 		if auth {
 			req.Header.Set("Authorization", "Bearer admin-test")
 		}
-		router.ServeHTTP(w, req)
+		w := serveRequest(router, req)
 		if w.Code != code || auth && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s: %d", path, w.Code)
+			t.Fatalf("%s %s auth=%t: got %d (cache %q), want %d", req.Method, req.RequestURI, auth, w.Code, w.Header().Get("Cache-Control"), code)
 		}
 		return w.Body.String()
+	}
+	get := func(path string, auth bool, code int) string {
+		t.Helper()
+		return request(httptest.NewRequest("GET", "/api/privacy/events"+path, nil), auth, code)
 	}
 	path := "/original-test/original/"
 	for _, q := range []string{"", "?trace=original-test"} {
@@ -487,20 +467,12 @@ func TestPrivacyOriginal(t *testing.T) {
 	}
 	post := func(body string, auth bool, code int) string {
 		t.Helper()
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/privacy/events/original-test/originals", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if auth {
-			req.Header.Set("Authorization", "Bearer admin-test")
-		}
-		router.ServeHTTP(w, req)
-		if w.Code != code || auth && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("batch: got %d (cache %q), want %d", w.Code, w.Header().Get("Cache-Control"), code)
-		}
-		if code != 200 && strings.Contains(w.Body.String(), "@example.org") {
+		req := jsonRequest(t, "POST", "/api/privacy/events/original-test/originals", []byte(body))
+		response := request(req, auth, code)
+		if code != 200 && strings.Contains(response, "@example.org") {
 			t.Fatal("partial originals returned on failure")
 		}
-		return w.Body.String()
+		return response
 	}
 	const batch = `{"indices":[2,0]}`
 	post(batch, false, 401)

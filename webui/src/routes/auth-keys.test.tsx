@@ -1,11 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AuthKeysPage from "@/routes/auth-keys"
-
-
+import { advanceTime, deferNext, deferNextInAct } from "@/test/async"
+import { model } from "@/test/routing-fixtures"
 import { formatNumber } from "@/lib/format"
 import { copyToClipboard } from "@/lib/utils"
 import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"
@@ -17,8 +17,6 @@ import {
   toggleAuthKeyStatus,
   updateAuthKey,
   type AuthKey,
-  type Model,
-  type OpenCodeModels,
 } from "@/lib/api"
 
 // 这一页的数据全部经过 api.ts，切断它就断开了本页的全部 IO。
@@ -87,27 +85,6 @@ function page(items: AuthKey[], over: Partial<{ total: number; pages: number }> 
   }
 }
 
-function model(over: Partial<Model> = {}): Model {
-  return {
-    ID: 1,
-    Name: "gpt-test",
-    Remark: "",
-    MaxRetry: 10,
-    TimeOut: 60,
-    Strategy: "lottery",
-    Breaker: false,
-    DisplayOrder: 1,
-    ...over,
-  }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
-  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
-  return { promise, resolve, reject }
-}
-
 function renderPage() {
   return render(
     <MemoryRouter>
@@ -140,7 +117,7 @@ function mobileMaskedKey(list: HTMLElement): HTMLElement {
 beforeEach(async () => {
   vi.clearAllMocks()
   mocked.copyToClipboard.mockReset().mockResolvedValue(undefined)
-  mocked.getAuthKeys.mockResolvedValue(page([key()]))
+  mocked.getAuthKeys.mockReset().mockResolvedValue(page([key()]))
   mocked.getModelOptions.mockResolvedValue([model()])
   mocked.getOpenCodeModels.mockResolvedValue({
     responses: ["gpt-test", "other-model"],
@@ -160,8 +137,7 @@ async function newDraft(user: ReturnType<typeof userEvent.setup>, name?: string)
 describe("密钥页 · 加载", () => {
   it("筛选器可按名称操作，旧查询不能覆盖新的空结果", async () => {
     const user = userEvent.setup()
-    const initial = deferred<ReturnType<typeof page>>()
-    mocked.getAuthKeys.mockReturnValueOnce(initial.promise)
+    const initial = deferNext(mocked.getAuthKeys)
     mocked.getAuthKeys.mockResolvedValue(page([]))
     renderPage()
     expect(screen.getByRole("textbox", { name: "搜索" })).toBeInTheDocument()
@@ -174,6 +150,69 @@ describe("密钥页 · 加载", () => {
     await act(async () => initial.resolve(page([key()])))
     expect(screen.getByText("没有符合筛选条件的 API Key")).toBeInTheDocument()
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
+  })
+
+  it("首屏没有输入搜索词时，防抖计时不会把刚翻到的第二页重置", async () => {
+    vi.useFakeTimers()
+    try {
+      const first = deferNextInAct(mocked.getAuthKeys)
+      const second = deferNextInAct(mocked.getAuthKeys)
+      renderPage()
+      await first.resolve(page([key()], { total: 21, pages: 2 }))
+      fireEvent.click(screen.getByRole("button", { name: "下一页" }))
+      await advanceTime(400)
+      expect(mocked.getAuthKeys.mock.calls.map(([query]) => query?.page)).toEqual([1, 2])
+      await second.resolve({ ...page([key({ Name: "second" })], { total: 21, pages: 2 }), page: 2 })
+      expect(screen.getByText("共 21 条，第 2 / 2 页")).toBeInTheDocument()
+      expect(within(screen.getByRole("table")).getByText("second")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("越界只补查最后一页，纠偏和失败期间保留旧分页但不展示无效列表", async () => {
+    const user = userEvent.setup()
+    mocked.getAuthKeys.mockResolvedValueOnce(page([key()], { total: 21, pages: 2 }))
+    const second = deferNextInAct(mocked.getAuthKeys)
+    const correction = deferNextInAct(mocked.getAuthKeys)
+    renderPage()
+    await table()
+    await user.click(screen.getByRole("button", { name: "下一页" }))
+    expect(screen.getByText("共 21 条，第 2 / 2 页")).toBeInTheDocument()
+    expect(screen.queryByText("team-a")).not.toBeInTheDocument()
+
+    await second.resolve(page([], { pages: 0 }))
+    expect(screen.getByRole("status")).toHaveTextContent("加载 API Key 列表")
+    expect(screen.queryByText("暂无 API Key")).not.toBeInTheDocument()
+    expect(screen.getByText("共 21 条，第 1 / 2 页")).toBeInTheDocument()
+    await correction.reject(new Error(""))
+    expect(screen.getByText("API Key 列表加载失败")).toBeInTheDocument()
+    expect(screen.getByText("共 21 条，第 1 / 2 页")).toBeInTheDocument()
+    expect(screen.queryByRole("table")).not.toBeInTheDocument()
+    expect(screen.queryByText("team-a")).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: /重试/ }))
+    expect(within(await table()).getByText("team-a")).toBeInTheDocument()
+    expect(screen.getByText("共 1 条，第 1 / 1 页")).toBeInTheDocument()
+    expect(mocked.getAuthKeys.mock.calls.map(([query]) => query?.page)).toEqual([1, 2, 1, 1])
+  })
+
+  it("旧开关写入完成只刷新当前筛选，忽略被刷新取代的响应", async () => {
+    const user = userEvent.setup()
+    const write = deferNextInAct(vi.mocked(toggleAuthKeyStatus))
+    renderPage()
+    const toggle = within(await table()).getByRole("switch", { name: "切换启用状态" })
+    await user.click(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toBeDisabled()
+    const stale = deferNextInAct(mocked.getAuthKeys)
+    await user.click(screen.getByRole("combobox", { name: "状态" }))
+    await user.click(screen.getByRole("option", { name: "禁用" }))
+    mocked.getAuthKeys.mockResolvedValue(page([]))
+    await write.resolve(key({ Status: false }))
+    await stale.resolve(page([key()]))
+    expect(screen.getByText("没有符合筛选条件的 API Key")).toBeInTheDocument()
+    expect(mocked.getAuthKeys.mock.calls.map(([query]) => query?.status)).toEqual([undefined, "inactive", "inactive"])
   })
 
   it("启用筛选下禁用密钥后，按当前筛选同步列表和条数", async () => {
@@ -567,8 +606,7 @@ describe("密钥页 · 有数据", () => {
 
   it("旧保存迟到时仍刷新列表，不关闭重开的草稿或弹出旧密钥隐私设置", async () => {
     const user = userEvent.setup()
-    const old = deferred<AuthKey>()
-    vi.mocked(createAuthKey).mockReturnValueOnce(old.promise)
+    const old = deferNext(vi.mocked(createAuthKey))
     renderPage()
     await table()
     const first = within(await newDraft(user, "old"))
@@ -587,10 +625,8 @@ describe("密钥页 · 有数据", () => {
 
   it("重开可立即保存，旧保存迟到不解锁新请求，新请求失败可重试", async () => {
     const user = userEvent.setup()
-    const old = deferred<AuthKey>()
-    const current = deferred<AuthKey>()
-    vi.mocked(updateAuthKey).mockReturnValueOnce(old.promise)
-    vi.mocked(createAuthKey).mockReturnValueOnce(current.promise)
+    const old = deferNext(vi.mocked(updateAuthKey))
+    const current = deferNext(vi.mocked(createAuthKey))
     renderPage()
     await user.click(within(await table()).getByRole("button", { name: "编辑" }))
     await user.click(screen.getByRole("button", { name: "保存" }))
@@ -733,9 +769,8 @@ describe("密钥页 · OpenCode 配置", () => {
     mocked.getAuthKeys.mockResolvedValue(
       page([key({ ID: 7, Name: "team-a" }), key({ ID: 8, Name: "team-b" })])
     )
-    const a = deferred<OpenCodeModels>()
-    const b = deferred<OpenCodeModels>()
-    mocked.getOpenCodeModels.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const a = deferNext(mocked.getOpenCodeModels)
+    const b = deferNext(mocked.getOpenCodeModels)
     renderPage()
     const list = await table()
 

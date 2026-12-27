@@ -9,7 +9,7 @@ import (
 
 // deleted_at 恒为 NULL，这条索引会被计划器优先选中（详见 DropChatLogsDeletedAtIndex）。
 func TestFreshDBCreatesNoChatLogsDeletedAtIndex(t *testing.T) {
-	initModelAt(t, filepath.Join(t.TempDir(), "fresh.db"))
+	openTestDB(t)
 
 	if indexExists(t, DB, "idx_chat_logs_deleted_at") {
 		t.Fatal("新库上又建出了 idx_chat_logs_deleted_at：它会把分析页取数逼成全表扫")
@@ -24,12 +24,8 @@ func TestInitDropsLegacyChatLogsDeletedAtIndex(t *testing.T) {
 	initModelAt(t, path)
 
 	// 模拟老版本建出来的索引
-	if err := DB.Exec("CREATE INDEX idx_chat_logs_deleted_at ON chat_logs(deleted_at)").Error; err != nil {
-		t.Fatalf("造旧索引失败：%v", err)
-	}
-	if err := DB.Exec(`INSERT INTO chat_logs (created_at, name, status) VALUES ("2026-10-29 00:00:00", "m", "success")`).Error; err != nil {
-		t.Fatalf("造种子行失败：%v", err)
-	}
+	execFixture(t, DB, "CREATE INDEX idx_chat_logs_deleted_at ON chat_logs(deleted_at)")
+	execFixture(t, DB, `INSERT INTO chat_logs (created_at, name, status) VALUES ("2026-10-29 00:00:00", "m", "success")`)
 
 	// 真机上就是"升级镜像后重启"这一步
 	restartModelAt(t, path)
@@ -43,7 +39,7 @@ func TestInitDropsLegacyChatLogsDeletedAtIndex(t *testing.T) {
 }
 
 func TestDropChatLogsDeletedAtIndexIsIdempotent(t *testing.T) {
-	initModelAt(t, filepath.Join(t.TempDir(), "idempotent.db"))
+	openTestDB(t)
 	ctx := context.Background()
 
 	for i := range 2 {
@@ -63,14 +59,10 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 
 	// 手工补回老版本标签建出来的存量形态
 	for _, idx := range chatLogIndexes {
-		if err := DB.Exec("CREATE INDEX " + idx.legacy + " ON chat_logs(" + idx.column + ")").Error; err != nil {
-			t.Fatalf("造旧索引 %s 失败：%v", idx.legacy, err)
-		}
+		execFixture(t, DB, "CREATE INDEX "+idx.legacy+" ON chat_logs("+idx.column+")")
 	}
-	if err := DB.Exec(`INSERT INTO chat_logs (created_at, name, status, auth_key_id)
-		VALUES ("2026-10-29 00:00:00", "m", "success", 7)`).Error; err != nil {
-		t.Fatalf("造种子行失败：%v", err)
-	}
+	execFixture(t, DB, `INSERT INTO chat_logs (created_at, name, status, auth_key_id)
+		VALUES ("2026-10-29 00:00:00", "m", "success", 7)`)
 
 	// 真机上就是"升级镜像后重启"这一步
 	restartModelAt(t, path)
@@ -83,7 +75,7 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 
 // 退化不报错只变慢，用 EXPLAIN QUERY PLAN 钉住。
 func TestChatLogHotPathQueryPlansUseCompositeIndexes(t *testing.T) {
-	initModelAt(t, filepath.Join(t.TempDir(), "plan.db"))
+	openTestDB(t)
 
 	cases := []struct {
 		name      string

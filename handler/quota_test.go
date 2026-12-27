@@ -3,12 +3,10 @@ package handler
 import (
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/quota"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
@@ -29,7 +27,7 @@ func withTempQuotaStore(t *testing.T, sources ...quota.Source) {
 
 func quotaID(h gin.HandlerFunc, id string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		withPathParam(c, "id", id)
+		c.Params = gin.Params{idParam(id)}
 		h(c)
 	}
 }
@@ -52,14 +50,11 @@ const quotaTestKey = "sk-abcdefghijklmn"
 
 func checkMaskedQuota(t *testing.T, h gin.HandlerFunc, method, path string, body any) {
 	t.Helper()
-	c, w := jsonCtx(t, method, quotaPath+path, body)
-	h(c)
+	w := callHandler(h, jsonRequest(t, method, quotaPath+path, body))
 	if strings.Contains(w.Body.String(), quotaTestKey) || !strings.Contains(w.Body.String(), "****") {
 		t.Fatal("响应必须打码且不得包含明文密钥")
 	}
-	var resp common.Response
-	decodeEnvelope(t, w, &resp)
-	checkHandlerValue(t, "code", resp.Code, 200)
+	checkEnvelope(t, method+" "+quotaPath+path, w, 200, 200, nil)
 }
 
 func TestGetQuotaConfigMasksSecret(t *testing.T) {
@@ -89,12 +84,8 @@ func TestQuotaWritesBlockedWhenReadOnly(t *testing.T) {
 		{"PUT", "/config", UpdateQuotaConfig},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			c, w := jsonCtx(t, tc.method, quotaPath+tc.path, gin.H{"upstreamId": 1, "refreshInterval": 60})
-			tc.handler(c)
-			var resp common.Response
-			decodeEnvelope(t, w, &resp)
-			checkHandlerValue(t, "HTTP", w.Code, 403)
-			checkHandlerValue(t, "业务码", resp.Code, 403)
+			body := gin.H{"upstreamId": 1, "refreshInterval": 60}
+			checkAPI(t, tc.handler, tc.method, quotaPath+tc.path, body, 403, nil)
 		})
 	}
 }
@@ -143,11 +134,10 @@ func TestDeleteQuotaSource(t *testing.T) {
 
 func quotaBuiltin(t *testing.T, id string) quota.Source {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":7}]}`))
-	}))
-	t.Cleanup(srv.Close)
+	})
 	return quota.Source{ID: id, Name: id, Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true}
 }
 

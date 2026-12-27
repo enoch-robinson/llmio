@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest"
 
+import { logWithoutUsage } from "@/routes/logs-test-fixtures"
 import type { ChatLog } from "@/lib/api"
 import {
   activeMultiCount,
@@ -211,36 +212,8 @@ describe("toggleMulti", () => {
 })
 
 /** canViewChatIO 只读两个字段，其余取值与判定无关，给一份能过类型检查的填充即可。 */
-function logOf(over: Partial<ChatLog> = {}): ChatLog {
-  return {
-    ID: 1,
-    CreatedAt: "2026-09-30T10:00:00+08:00",
-    Name: "gpt-4o",
-    TraceID: "trace-1",
-    ProviderModel: "gpt-4o",
-    ProviderName: "openai",
-    Status: "success",
-    Style: "openai",
-    UserAgent: "curl/8.0",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 0,
-    FirstChunkTime: 0,
-    ChunkTime: 0,
-    Tps: 0,
-    ChatIO: true,
-    Size: 0,
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    total_tokens: 0,
-    prompt_tokens_details: { cached_tokens: 0 },
-    key_name: "",
-    input_price: 0,
-    cache_read_price: 0,
-    output_price: 0,
-    currency: "CNY",
-    ...over,
-  }
+function logOf(over: Partial<ChatLog> = {}) {
+  return logWithoutUsage({ Status: "success", ChatIO: true, ...over })
 }
 
 describe("canViewChatIO", () => {

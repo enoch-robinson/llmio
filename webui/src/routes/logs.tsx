@@ -34,6 +34,7 @@ import {
   type ChatLog,
   type LogsResponse,
 } from "@/lib/api"
+import { MAX_COMPARE } from "@/lib/compare"
 import { compactNumber, formatFull } from "@/lib/format"
 import {
   activeMultiCount,
@@ -63,8 +64,6 @@ import {
 } from "@/lib/prefs"
 import { cn } from "@/lib/utils"
 
-/** 对比上限。与后端一次返回的详情体积、以及人眼能同时比较的条数都有关。 */
-const MAX_COMPARE = 6
 
 /** 自动刷新档位（秒）。0 表示关闭。 */
 const LOGS_REFRESH_SECONDS = [0, 5, 10, 30, 60]

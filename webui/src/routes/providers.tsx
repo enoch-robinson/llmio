@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ExternalLink } from "lucide-react"
 import { toast } from "sonner"
@@ -20,6 +20,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { deleteProvider, getProviders, getProviderTemplates, type Provider } from "@/lib/api"
 import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { useResource } from "@/lib/use-resource"
 import { CHATGPT_OAUTH_PROVIDER_TYPE, type ChatgptStatus } from "./providers/chatgpt-api"
 import { ChatGptOAuthPanel } from "./providers/chatgpt-oauth-panel"
 import { ProviderFormDialog } from "./providers/provider-form-dialog"
@@ -46,25 +47,6 @@ async function loadTemplates() {
   return templates.some(item => item.type === CHATGPT_OAUTH_PROVIDER_TYPE)
     ? templates
     : [...templates, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }]
-}
-
-function useProviderList<T>(load: () => Promise<T[]>) {
-  const [items, setItems] = useState<T[]>([])
-  const [status, setStatus] = useState<"loading" | "ready" | { error: string }>("loading")
-  const [revision, refresh] = useReducer(n => n + 1, 0)
-  useEffect(() => {
-    let active = true
-    setStatus("loading")
-    void load().then(data => {
-      if (!active) return
-      setItems(data)
-      setStatus("ready")
-    }).catch(error => {
-      if (active) setStatus({ error: error instanceof Error ? error.message : String(error) })
-    })
-    return () => { active = false }
-  }, [load, revision])
-  return { items, status, refresh }
 }
 
 function ConsoleLink({ url, mobile = false }: { url: string; mobile?: boolean }) {
@@ -101,20 +83,20 @@ export default function ProvidersPage() {
     name: term || undefined,
     type: type === "all" ? undefined : type,
   }), [term, type])
-  const { items: providers, status, refresh } = useProviderList(load)
-  const templates = useProviderList(loadTemplates)
+  const { data: providers = [], loading, error, retry: refresh } = useResource(load, { keep: "always" })
+  const templates = useResource(loadTemplates, { keep: "always" })
   const coverage = usePrivacyCoverage("provider_ids", providers)
   const close = () => setDialog(undefined)
   const manage = () => setDialog({ kind: "chatgpt" })
 
-  const templateNotice = typeof templates.status === "object" ? (
+  const templateNotice = templates.error !== undefined ? (
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <span role="alert" className="text-status-critical-ink">{t("templates_failed")}</span>
-      <Button type="button" size="sm" variant="outline" onClick={templates.refresh}>
+      <Button type="button" size="sm" variant="outline" onClick={templates.retry}>
         {t("templates_retry")}
       </Button>
     </div>
-  ) : templates.status === "loading" ? (
+  ) : templates.loading ? (
     <p aria-live="polite" className="text-sm text-muted-foreground">{t("templates_loading")}</p>
   ) : null
 
@@ -205,21 +187,21 @@ export default function ProvidersPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">{t("common:status.all")}</SelectItem>
-              {templates.items.map(({ type }) => <SelectItem key={type} value={type}>{type}</SelectItem>)}
+              {templates.data?.map(({ type }) => <SelectItem key={type} value={type}>{type}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
         <Button
           onClick={event => setDialog({ kind: "form", trigger: event.currentTarget })}
           className="col-span-2 w-full self-end sm:col-span-1 sm:w-auto sm:ml-auto"
-          disabled={!templates.items.length}
+          disabled={!templates.data?.length}
         >
           {t("actions.add")}
         </Button>
       </div>
       {dialog?.kind !== "form" && templateNotice}
-      {typeof status === "object" ? (
-        <ErrorState title={t("load_failed")} message={status.error} retryLabel={t("retry")} onRetry={refresh} />
+      {error !== undefined ? (
+        <ErrorState title={t("load_failed")} message={error} retryLabel={t("retry")} onRetry={refresh} />
       ) : (
         <Panel
           title={t("list_title")}
@@ -227,7 +209,7 @@ export default function ProvidersPage() {
           className="flex min-h-0 flex-1 flex-col"
           bodyClassName="flex min-h-0 flex-1 flex-col p-0"
         >
-          {status === "loading" ? (
+          {loading ? (
             <ListSkeleton label={t("loading")} />
           ) : !providers.length ? (
             <div className="flex h-full items-center justify-center text-muted-foreground text-sm text-center px-6">
@@ -292,7 +274,7 @@ export default function ProvidersPage() {
       {dialog?.kind === "form" && (
         <ProviderFormDialog
           provider={dialog.provider}
-          templates={templates.items}
+          templates={templates.data ?? []}
           templateNotice={templateNotice}
           close={close}
           manage={manage}

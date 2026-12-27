@@ -5,6 +5,8 @@ import { toast } from "sonner"
 import i18n from "@/i18n"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { deferNextInAct } from "@/test/async"
+import { chatgptStatus, provider as makeProvider } from "@/test/routing-fixtures"
 import ProvidersPage from "@/routes/providers"
 import * as api from "@/lib/api"
 import type { Provider, ProviderModel, ProviderTemplate } from "@/lib/api"
@@ -20,58 +22,20 @@ const connected = { connected: true, provider_id: 11, status: "connected" }
 const email = "a***@example.com"
 
 function provider(over: Partial<Provider> = {}): Provider {
-  return {
-    ID: 11,
-    Name: "prov-a",
-    Type: "openai",
+  return makeProvider({
     Config: '{"base_url":"https://api.example.com"}',
     Console: "https://console.example.com",
-    Proxy: "",
-    ErrorMatcher: "",
     ...over,
-  }
+  })
 }
 
 function model(id: string): ProviderModel {
   return { id, object: "model", created: 0, owned_by: "demo" }
 }
 
-function chatgptStatus(over: Partial<ChatgptStatus> = {}): ChatgptStatus {
-  return {
-    enabled: true,
-    connected: false,
-    pairing: false,
-    pairing_started: false,
-    syncing: false,
-    provider_id: 0,
-    email: "",
-    authorized_at: "",
-    expires_at: "",
-    last_refresh: "",
-    status: "disconnected",
-    models: [],
-    events: [],
-    retry_at: "",
-    ...over,
-  }
-}
-
 const template: ProviderTemplate = {
   type: "openai",
   template: '{"base_url":"https://default.example.com","api_key":""}',
-}
-
-function pending<T>(request: { mockReturnValueOnce(value: Promise<T>): unknown }) {
-  let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
-  request.mockReturnValueOnce(new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  }))
-  return {
-    resolve: (value: T) => act(async () => resolve(value)),
-    reject: (message: string) => act(async () => reject(new Error(message))),
-  }
 }
 
 function renderPage() {
@@ -136,7 +100,7 @@ describe("供应商页 · 表单", () => {
 
   it("在编辑框中重试模板时保留原始配置和重试期间的修改", async () => {
     mocked.getProviderTemplates.mockRejectedValueOnce(new Error("offline"))
-    const retry = pending(mocked.getProviderTemplates)
+    const retry = deferNextInAct(mocked.getProviderTemplates)
     const { dialog, field, click } = await openForm()
     const raw = field("配置")
     expect(raw).toHaveValue(provider().Config)
@@ -192,7 +156,7 @@ describe("供应商页 · 表单", () => {
   })
 
   it("更新期间不能关闭或重复提交，随后列表刷新不影响新建草稿", async () => {
-    const save = pending(mocked.updateProvider)
+    const save = deferNextInAct(mocked.updateProvider)
     mocked.getProviderTemplates.mockRejectedValueOnce(new Error("offline"))
     const { user, field, action, click } = await openForm()
     const raw = field("配置")
@@ -213,7 +177,7 @@ describe("供应商页 · 表单", () => {
     await user.click(overlay)
     expect(raw).toBeInTheDocument()
     fireEvent.submit(raw.closest("form")!)
-    const refresh = pending(mocked.getProviders)
+    const refresh = deferNextInAct(mocked.getProviders)
     await save.resolve(provider())
     expect(mocked.updateProvider).toHaveBeenCalledExactlyOnceWith(11, expect.objectContaining({ config }))
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
@@ -235,7 +199,7 @@ describe("供应商页 · 表单", () => {
   })
 
   it("创建时连续提交只写一次，保存失败后恢复编辑、隐私选项和重试", async () => {
-    const save = pending(mocked.createProvider)
+    const save = deferNextInAct(mocked.createProvider)
     const { user, dialog, action, field, click } = await openForm("添加提供商")
     const name = field("名称")
     const apiKey = field("api_key")
@@ -259,7 +223,7 @@ describe("供应商页 · 表单", () => {
     fireEvent.click(dialog.getByText("ChatGPT"))
     expect(dialog.queryByRole("button", { name: "管理账号" })).not.toBeInTheDocument()
 
-    await save.reject("offline")
+    await save.reject(new Error("offline"))
     expect(toast.error).toHaveBeenCalledWith("创建提供商失败：offline")
     expect(name).toBeEnabled()
     expect(name).toHaveValue("prov-b")
@@ -296,7 +260,7 @@ describe("供应商页 · 表单", () => {
   })
 
   it("未改动时合并模板与原有字段，按名称编辑并在切换类型后恢复各自草稿", async () => {
-    const templates = pending(mocked.getProviderTemplates)
+    const templates = deferNextInAct(mocked.getProviderTemplates)
     mocked.getProviders.mockResolvedValue([provider({ Config: '{"base_url":"original","extra":"keep"}' })])
     const { user, dialog, field, click } = await openForm()
     await templates.resolve([template, { type: "other", template: "nested" }])
@@ -335,7 +299,7 @@ describe("供应商页 · 表单", () => {
   })
 
   it.each([config, '{"base_url":', ""])("模板迟到不覆盖 JSON 草稿 %s，提交以当前输入为准", async draft => {
-    const templates = pending(mocked.getProviderTemplates)
+    const templates = deferNextInAct(mocked.getProviderTemplates)
     const { dialog, field, click } = await openForm()
     const raw = field("配置")
     expect(raw).toHaveValue(provider().Config)
@@ -366,20 +330,20 @@ describe("供应商页 · 表单", () => {
 
 describe("供应商页 · 加载", () => {
   it.each(["成功", "失败"])("旧列表请求迟到（%s）不覆盖新筛选结果", async outcome => {
-    const previous = pending(mocked.getProviders)
+    const previous = deferNextInAct(mocked.getProviders)
     const user = renderPage()
     await user.type(screen.getByRole("textbox", { name: "提供商名称" }), "prov-a")
     expect(within(await table()).getByText("prov-a")).toBeVisible()
     expect(mocked.getProviders).toHaveBeenLastCalledWith({ name: "prov-a", type: undefined })
 
     if (outcome === "成功") await previous.resolve([provider({ Name: "old" })])
-    else await previous.reject("old error")
+    else await previous.reject(new Error("old error"))
     expect(screen.queryByText("提供商列表加载失败")).not.toBeInTheDocument()
     expect(within(screen.getByRole("table")).getByText("prov-a")).toBeVisible()
   })
 
   it.each(["成功", "失败"])("已关闭的模型请求迟到（%s）不干扰新弹窗", async outcome => {
-    const previous = pending(mocked.getProviderModels)
+    const previous = deferNextInAct(mocked.getProviderModels)
     mocked.getProviderModels.mockResolvedValueOnce([model("current")])
     mocked.getProviders.mockResolvedValue([provider(), provider({ ID: 12, Name: "prov-b" })])
     const user = renderPage()
@@ -393,7 +357,7 @@ describe("供应商页 · 加载", () => {
     expect(mocked.getProviderModels.mock.calls).toEqual([[11], [12]])
 
     if (outcome === "成功") await previous.resolve([model("old")])
-    else await previous.reject("old error")
+    else await previous.reject(new Error("old error"))
     expect(toast.error).not.toHaveBeenCalled()
     expect(dialog.queryByText("old")).not.toBeInTheDocument()
     expect(dialog.getByText("current")).toBeVisible()
@@ -494,7 +458,7 @@ describe("供应商页 · 有数据", () => {
   })
 
   it("删除前说明关联影响，删除完成后按当前筛选条件刷新", async () => {
-    const deletion = pending(mocked.deleteProvider)
+    const deletion = deferNextInAct(mocked.deleteProvider)
     const user = renderPage()
     const list = await table()
     await within(list).findByText("prov-a")

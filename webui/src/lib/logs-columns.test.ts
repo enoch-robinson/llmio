@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest"
 
+import { logWithoutUsage } from "@/routes/logs-test-fixtures"
 import type { ChatLog } from "@/lib/api"
 import {
   LOG_COLUMNS,
@@ -15,36 +16,16 @@ import {
 
 /** 一条最小可用的日志行：缺省字段都是零或空串。 */
 function makeLog(overrides: Partial<ChatLog> = {}): ChatLog {
-  return {
-    ID: 1,
+  return logWithoutUsage({
     CreatedAt: "2024-01-01T00:00:00Z",
     Name: "gpt-4",
     TraceID: "trace-123",
     SessionID: "",
     ProviderModel: "gpt-4",
-    ProviderName: "openai",
-    Status: "success",
-    Style: "openai",
-    UserAgent: "curl/8.0",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 0,
-    FirstChunkTime: 0,
-    ChunkTime: 0,
-    Tps: 0,
     ChatIO: false,
-    Size: 0,
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    total_tokens: 0,
-    prompt_tokens_details: { cached_tokens: 0 },
-    key_name: "",
-    input_price: 0,
-    cache_read_price: 0,
-    output_price: 0,
     currency: "USD",
     ...overrides,
-  }
+  })
 }
 
 describe("computeCost", () => {

@@ -2,22 +2,13 @@ package models
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"gorm.io/gorm"
 )
 
-// openTestDB 起一个临时库，并把包级 DB 指过去。
-//
-// 用真实的 Init 而不是手写 AutoMigrate：EnsureChatIOLogIDIndex 是**启动路径上
-// 的一步**，只有走一遍真实初始化，"新装的服务有没有这个索引"才是真的被测了。
-func openTestDB(t *testing.T) {
-	t.Helper()
-	initModelAt(t, filepath.Join(t.TempDir(), "chatio-idx.db"))
-}
-
 // TestEnsureChatIOLogIDIndex_Created 新库初始化之后必须带上 log_id 索引。
+// 用真实的 Init 而不是手写 AutoMigrate：EnsureChatIOLogIDIndex 是启动路径上的一步。
 //
 // 这条不是"顺手固化一个索引名"：没有它，回填响应体那条 UPDATE 会走
 // idx_chat_ios_deleted_at——在软删占比极低的库上，那等于**扫整张表**。
@@ -63,18 +54,14 @@ func TestEnsureChatIOLogIDIndex_AddsToExistingTable(t *testing.T) {
 	openTestDB(t)
 
 	ctx := context.Background()
-	if err := DB.Exec("DROP INDEX idx_chat_ios_log_id").Error; err != nil {
-		t.Fatalf("准备存量库（删索引）失败：%v", err)
-	}
+	execFixture(t, DB, "DROP INDEX idx_chat_ios_log_id")
 	if indexExists(t, DB, "idx_chat_ios_log_id") {
 		t.Fatal("前置条件不成立：索引还在")
 	}
 
 	// 存量数据：索引要能建在一张已经有行的表上。
-	if err := DB.Exec(`INSERT INTO chat_ios (created_at, updated_at, log_id, input)
-		VALUES (datetime('now'), datetime('now'), 1, 'x')`).Error; err != nil {
-		t.Fatalf("塞存量行失败：%v", err)
-	}
+	execFixture(t, DB, `INSERT INTO chat_ios (created_at, updated_at, log_id, input)
+		VALUES (datetime('now'), datetime('now'), 1, 'x')`)
 
 	if err := EnsureChatIOLogIDIndex(ctx); err != nil {
 		t.Fatalf("给存量库补索引失败：%v", err)
@@ -93,15 +80,9 @@ func TestEnsureChatIOLogIDIndex_ReplacesWrongDefinition(t *testing.T) {
 	openTestDB(t)
 
 	ctx := context.Background()
-	if err := DB.Exec("DROP INDEX idx_chat_ios_log_id").Error; err != nil {
-		t.Fatalf("准备库失败：%v", err)
-	}
+	execFixture(t, DB, "DROP INDEX idx_chat_ios_log_id")
 	// 同名、partial、列序反过来：三种不对叠在一起。
-	if err := DB.Exec(
-		"CREATE INDEX idx_chat_ios_log_id ON chat_ios (deleted_at, log_id) WHERE deleted_at IS NULL",
-	).Error; err != nil {
-		t.Fatalf("造同名错索引失败：%v", err)
-	}
+	execFixture(t, DB, "CREATE INDEX idx_chat_ios_log_id ON chat_ios (deleted_at, log_id) WHERE deleted_at IS NULL")
 
 	if err := EnsureChatIOLogIDIndex(ctx); err != nil {
 		t.Fatalf("修正索引失败：%v", err)
@@ -140,10 +121,8 @@ func TestEnsureChatIOLogIDIndex_ReplacesWrongDefinition(t *testing.T) {
 func TestChatIOUpdateUsesLogIDIndex(t *testing.T) {
 	openTestDB(t)
 
-	if err := DB.Exec(`INSERT INTO chat_ios (created_at, updated_at, log_id, input)
-		VALUES (datetime('now'), datetime('now'), 4242, 'x')`).Error; err != nil {
-		t.Fatalf("塞行失败：%v", err)
-	}
+	execFixture(t, DB, `INSERT INTO chat_ios (created_at, updated_at, log_id, input)
+		VALUES (datetime('now'), datetime('now'), 4242, 'x')`)
 
 	checkQueryIndex(t, "idx_chat_ios_log_id",
 		`UPDATE chat_ios SET updated_at = ?
@@ -163,10 +142,9 @@ func TestChatIOUpdateUsesLogIDIndex(t *testing.T) {
 // serializer_test.go 的 C1 守的是"列定义没变、既有索引没被删"；这里补上
 // 另一半：**索引加上了，而表还是那张表**。判据用 rootpage——表被重建过一定换页。
 func TestInitDoesNotRebuildChatIOs(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rebuild-guard.db")
 	// 用上游真实建库语句造库（不是手写 DDL）：要证明的正是
 	// "在真机上那张老表上跑一次 Init，表不会被重建"。
-	openLegacyDB(t, path)
+	path := legacyDBPath(t)
 
 	seedRoot := rootpage(t, openRaw(t, path), "table", "chat_ios")
 	initModelAt(t, path)

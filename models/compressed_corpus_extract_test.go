@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -51,11 +50,7 @@ func TestExtractSanitizedCorpus(t *testing.T) {
 	prev, prevPath := DB, DBPath
 	Init(ctx, dst)
 	t.Cleanup(func() {
-		if DB != nil {
-			if sqlDB, err := DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
+		closeTestDB(DB)
 		DB, DBPath = prev, prevPath
 	})
 
@@ -124,11 +119,7 @@ func TestExtractSanitizedCorpus(t *testing.T) {
 func readSanitizedRows(t *testing.T, src string, n int) [][]byte {
 	t.Helper()
 
-	db, err := gorm.Open(sqlite.Open(src+"?_pragma=query_only(1)"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开源副本失败：%v", err)
-	}
-	closeOnCleanup(t, db)
+	db := openRaw(t, src+"?_pragma=query_only(1)")
 	// 组缓存只按组 id 索引，换库必须作废。
 	blockStore.Reset()
 	ctx := context.Background()

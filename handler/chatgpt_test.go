@@ -79,18 +79,16 @@ func TestChatGPTGateway(t *testing.T) {
 	router.GET("/v1/discovery/chat/model/info", auth, OpenCodeDiscovery(false))
 	router.POST("/v1/chat/completions", auth, ChatCompletionsHandler)
 	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
-		raw, _ := json.Marshal(payload)
-		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		t.Helper()
+		r := jsonRequest(t, method, path, marshalJSON(t, payload))
 		if local {
 			r.Host = "127.0.0.1:7070"
 			r.RemoteAddr = "127.0.0.1:45678"
 		}
-		r.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			r.Header.Set("Authorization", "Bearer "+key)
 		}
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, r)
+		w := serveRequest(router, r)
 		if strings.Contains(w.Body.String(), "fake-access") || strings.Contains(w.Body.String(), "fake-refresh") {
 			t.Fatal("credential returned")
 		}
@@ -286,9 +284,8 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Fatal("local login or auto-sync failed")
 		}
 		payload := gin.H{"upstream": "upstream", "model": "personal-code", "device": "opencode", "authorized_at": s.AuthorizedAt.Add(-time.Second)}
-		if w := request("POST", "/api/chatgpt/setup", "administrator", payload); !strings.Contains(w.Body.String(), `"code":400`) {
-			t.Fatal("stale grant accepted")
-		}
+		stale := request("POST", "/api/chatgpt/setup", "administrator", payload)
+		checkEnvelope(t, "stale grant", stale, 200, 400, nil)
 		payload["authorized_at"] = s.AuthorizedAt
 		w := request("POST", "/api/chatgpt/setup", "administrator", payload)
 		var out struct {
@@ -391,13 +388,13 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 	}
 	input := gin.H{"model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243}
-	readReport := func(path string) string {
+	readUsage := func(code int, data any) {
 		t.Helper()
-		w := request("GET", "/api/chatgpt/"+path, "administrator", nil)
-		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("usage: %d %s", w.Code, w.Body)
+		w := request("GET", "/api/chatgpt/usage", "administrator", nil)
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("usage: HTTP %d Cache-Control=%q %s", w.Code, w.Header().Get("Cache-Control"), w.Body)
 		}
-		return w.Body.String()
+		checkEnvelope(t, "ChatGPT usage", w, 200, code, data)
 	}
 	for _, removed := range []struct {
 		method, path string
@@ -421,12 +418,8 @@ func TestChatGPTGateway(t *testing.T) {
 	openRouter.GET("/v1/models", middleware.AuthOpenAI(middleware.AuthConfig{}), OpenAIModelsHandler)
 	openRouter.POST("/v1/responses", middleware.AuthOpenAI(middleware.AuthConfig{}), ResponsesHandler)
 	noKey := func(method, path string, payload any) *httptest.ResponseRecorder {
-		raw, _ := json.Marshal(payload)
-		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		openRouter.ServeHTTP(w, r)
-		return w
+		t.Helper()
+		return serveRequest(openRouter, jsonRequest(t, method, path, marshalJSON(t, payload)))
 	}
 	if w := noKey("GET", "/v1/models", nil); w.Code != 200 || strings.Contains(w.Body.String(), "personal") {
 		t.Fatal("subscription visible without an API key")
@@ -463,14 +456,13 @@ func TestChatGPTGateway(t *testing.T) {
 	checkUsage := func(reported, input, output, cached int64) {
 		t.Helper()
 		var result struct {
-			Data struct {
-				Periods []service.ChatGPTPeriod `json:"periods"`
-			} `json:"data"`
+			Periods []service.ChatGPTPeriod `json:"periods"`
 		}
-		if err := json.Unmarshal([]byte(readReport("usage")), &result); err != nil || len(result.Data.Periods) != 2 {
-			t.Fatalf("cannot load both periods: %v", err)
+		readUsage(200, &result)
+		if len(result.Periods) != 2 {
+			t.Fatalf("expected both periods, got %d", len(result.Periods))
 		}
-		for _, p := range result.Data.Periods {
+		for _, p := range result.Periods {
 			if p.Reported != reported || p.Input != input || p.Output != output || p.Cached != cached ||
 				len(p.Models) != 1 || p.Models[0].Tokens != input+output {
 				t.Fatalf("unexpected gateway totals: %+v", p)
@@ -821,9 +813,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("DELETE", "/api/chatgpt", "administrator", nil); w.Code != 200 {
 		t.Fatal("logout failed")
 	}
-	if body := readReport("usage"); !strings.Contains(body, `"code":400`) {
-		t.Fatal("usage visible after disconnect")
-	}
+	readUsage(400, nil)
 	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != beforeLimit+1 {
 		t.Fatal("request after disconnect")
 	}
@@ -838,14 +828,12 @@ func TestDisabledSubscriptionRemoval(t *testing.T) {
 	requireNoError(t, models.DB.Create(&p).Error)
 	for _, tc := range []struct {
 		id   uint
-		code string
-	}{{p.ID, `"code":400`}, {1, `"code":200`}} {
-		c, w := jsonCtx(t, http.MethodDelete, "/api/providers", nil)
-		c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(tc.id))}}
-		DeleteProvider(c)
-		if !strings.Contains(w.Body.String(), tc.code) {
-			t.Errorf("provider %d: %s", tc.id, w.Body.String())
-		}
+		code int
+	}{{p.ID, 400}, {1, 200}} {
+		id := uintString(tc.id)
+		req := jsonRequest(t, http.MethodDelete, "/api/providers", nil)
+		w := callHandler(DeleteProvider, req, idParam(id))
+		checkEnvelope(t, "delete provider "+id, w, 200, tc.code, nil)
 	}
 	var n int64
 	if err := models.DB.Model(&models.Provider{}).Where("id=?", p.ID).Count(&n).Error; err != nil || n != 1 {
@@ -858,11 +846,7 @@ func TestMixedRouteWrites(t *testing.T) {
 	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
 	requireNoError(t, models.DB.Create(&p).Error)
 	body := map[string]any{"model_id": 1, "provider_id": p.ID, "provider_name": "plan-model", "weight": 1}
-	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
-	CreateModelProvider(c)
-	if !strings.Contains(w.Body.String(), `"code":200`) {
-		t.Error("mixed create failed")
-	}
+	createAssociation(t, body)
 	plan := models.Model{Name: "plan-only"}
 	requireNoError(t, models.DB.Create(&plan).Error)
 	route := models.ModelWithProvider{ModelID: plan.ID, ProviderID: p.ID, ProviderModel: "plan-model", Status: new(true)}
@@ -876,12 +860,9 @@ func TestMixedRouteWrites(t *testing.T) {
 		t.Fatalf("paid backup not persisted: %v", err)
 	}
 	body["provider_name"] = "moved"
-	c, w = jsonCtx(t, http.MethodPut, "/api/model-providers", body)
-	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(int(route.ID))}}
-	UpdateModelProvider(c)
-	if !strings.Contains(w.Body.String(), `"code":200`) {
-		t.Error("mixed move failed")
-	}
+	req := jsonRequest(t, http.MethodPut, associationsPath, body)
+	w := callHandler(UpdateModelProvider, req, idParam(uintString(route.ID)))
+	checkEnvelope(t, "mixed move", w, 200, 200, nil)
 	var rows []models.ModelWithProvider
 	if err := models.DB.Where("model_id=1 AND provider_id=?", p.ID).Order("id").Find(&rows).Error; err != nil || len(rows) != 2 ||
 		rows[0].ProviderModel != "plan-model" || rows[1].ID != route.ID || rows[1].ProviderModel != "moved" {

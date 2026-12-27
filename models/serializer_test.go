@@ -53,7 +53,7 @@ func columnType(t *testing.T, db *gorm.DB, id uint, col string) string {
 
 // 写进去是帧、读回来是原文，而且原始字节确实是**未经 JSON 转义**的帧。
 func TestChatIOCompress_RoundTripThroughFrames(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 
 	ofString := bigText(2000)
 	ofArray := bigChunks(2000)
@@ -188,7 +188,7 @@ func TestChatIOCompress_AutoMigrateLeavesChatIOsAlone(t *testing.T) {
 
 // 陷阱 A 的守卫：Updates 只带 OutputUnion 时，input 必须一个字节都不动。
 func TestChatIOCompress_UpdatesOutputDoesNotTouchInput(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	input := largeInput()
 	id := createInput(t, db, 7, input)
 	blocksBefore := blockCount(t, db)

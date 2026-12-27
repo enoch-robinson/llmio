@@ -13,12 +13,7 @@ import (
 
 func TestLoadTrustedProxies(t *testing.T) {
 	defaults := []string{"127.0.0.1/32", "::1/128"}
-	cases := []struct {
-		name        string
-		value       *string
-		want        []string
-		wantInvalid bool
-	}{
+	cases := []configCase[[]string]{
 		{"未设置使用回环默认", nil, defaults, false},
 		{"显式空值使用回环默认", new(""), defaults, false},
 		{"空白使用回环默认", new("  "), defaults, false},

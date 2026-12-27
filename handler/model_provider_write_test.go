@@ -1,48 +1,63 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
-	"strconv"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/gin-gonic/gin"
 )
+
+const associationsPath = "/api/model-providers"
+
+func postAssociation(t *testing.T, fields map[string]any, code int, data any) *httptest.ResponseRecorder {
+	t.Helper()
+	req := jsonRequest(t, http.MethodPost, associationsPath, fields)
+	w := callHandler(CreateModelProvider, req)
+	checkEnvelope(t, fmt.Sprintf("POST %s %v", associationsPath, fields), w, 200, code, data)
+	return w
+}
 
 func createAssociation(t *testing.T, fields map[string]any) models.ModelWithProvider {
 	t.Helper()
-	w := doJSON(t, CreateModelProvider, http.MethodPost, "/api/model-providers", fields, nil)
-	var result struct {
-		Code int
-		Data models.ModelWithProvider
+	var created models.ModelWithProvider
+	w := postAssociation(t, fields, 200, &created)
+	if created.ID == 0 {
+		t.Fatalf("create %v: missing ID, HTTP %d, body=%s", fields, w.Code, w.Body)
 	}
-	decodeEnvelope(t, w, &result)
-	if w.Code != http.StatusOK || result.Code != http.StatusOK || result.Data.ID == 0 {
-		t.Fatalf("create %v: HTTP %d, body=%s", fields, w.Code, w.Body.String())
-	}
-	return result.Data
+	return created
 }
 
-func updateAssociation(t *testing.T, id uint, fields map[string]any, wantCode int) models.ModelWithProvider {
+func putAssociation(t *testing.T, id uint, fields map[string]any, code int) {
 	t.Helper()
-	key := strconv.FormatUint(uint64(id), 10)
-	w := doJSON(t, UpdateModelProvider, http.MethodPut, "/api/model-providers/"+key, fields, gin.Params{{Key: "id", Value: key}})
-	wantStatus := http.StatusOK
-	if wantCode == http.StatusInternalServerError {
-		wantStatus = http.StatusInternalServerError
-	}
-	if code := envelopeCode(t, w); w.Code != wantStatus || code != wantCode {
-		t.Fatalf("update %v: want HTTP %d code %d, got HTTP %d body=%s", fields, wantStatus, wantCode, w.Code, w.Body.String())
-	}
+	key := uintString(id)
+	req := jsonRequest(t, http.MethodPut, associationsPath+"/"+key, fields)
+	w := callHandler(UpdateModelProvider, req, idParam(key))
+	checkEnvelope(t, fmt.Sprintf("PUT %s %v", req.RequestURI, fields), w, apiStatus(code), code, nil)
+}
+
+func updateAssociation(t *testing.T, id uint, fields map[string]any, code int) models.ModelWithProvider {
+	t.Helper()
+	putAssociation(t, id, fields, code)
 	return storedAssociation(t, id)
+}
+
+func associationByProviderModel(t *testing.T, name string) models.ModelWithProvider {
+	t.Helper()
+	var row models.ModelWithProvider
+	if err := models.DB.Where("provider_model = ?", name).First(&row).Error; err != nil {
+		t.Fatalf("load association for %q: %v", name, err)
+	}
+	return row
 }
 
 func storedAssociation(t *testing.T, id uint) models.ModelWithProvider {
 	t.Helper()
 	var stored models.ModelWithProvider
 	if err := models.DB.First(&stored, id).Error; err != nil {
-		t.Fatal(err)
+		t.Fatalf("load association %d: %v", id, err)
 	}
 	return stored
 }
@@ -50,12 +65,11 @@ func storedAssociation(t *testing.T, id uint) models.ModelWithProvider {
 func TestModelProviderWeight(t *testing.T) {
 	setupWritePathDB(t)
 	for _, weight := range []any{0, -1, nil} {
-		w := doJSON(t, CreateModelProvider, http.MethodPost, "/api/model-providers", map[string]any{
-			"model_id": 1, "provider_id": 1, "weight": weight,
-		}, nil)
-		if code := envelopeCode(t, w); w.Code != http.StatusOK || code != http.StatusBadRequest {
-			t.Errorf("create weight %v: HTTP %d, body=%s", weight, w.Code, w.Body.String())
-		}
+		t.Run(fmt.Sprintf("weight=%v", weight), func(t *testing.T) {
+			postAssociation(t, map[string]any{
+				"model_id": 1, "provider_id": 1, "weight": weight,
+			}, 400, nil)
+		})
 	}
 	created := createAssociation(t, map[string]any{"model_id": 1, "provider_id": 1, "provider_name": "original"})
 	var weights []int
@@ -85,16 +99,12 @@ func TestModelProviderWeight(t *testing.T) {
 func TestUpdateModelProviderRollsBackFailedPeakClear(t *testing.T) {
 	setupWritePathDB(t)
 	sub := models.Provider{Name: "subscription", Type: consts.StyleChatGPT}
-	if err := models.DB.Create(&sub).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &sub)
 	seed := models.ModelWithProvider{
 		ModelID: 1, ProviderID: sub.ID, ProviderModel: "old", Weight: 3,
 		TierPolicy: "fast", FastFallback: true, Peak: &models.PeakTerms{Enabled: true},
 	}
-	if err := models.DB.Create(&seed).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &seed)
 	if err := models.DB.Exec(`CREATE TRIGGER reject_clear BEFORE UPDATE OF peak ON model_with_providers
 		WHEN NEW.peak IS NULL BEGIN SELECT RAISE(ABORT, 'peak clear rejected'); END`).Error; err != nil {
 		t.Fatal(err)

@@ -55,8 +55,6 @@ func helperTestDelivery(manifest helperManifest, transport http.RoundTripper, lo
 }
 
 func requestHelper(d helperDelivery, name string, ctx context.Context) *httptest.ResponseRecorder {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/api/chatgpt/helpers/"+name, nil)
 	if ctx != nil {
 		req = req.WithContext(ctx)
@@ -64,7 +62,7 @@ func requestHelper(d helperDelivery, name string, ctx context.Context) *httptest
 	req.Header.Set("Authorization", "Bearer inbound-secret")
 	req.Header.Set("Cookie", "session=inbound-secret")
 	req.Header.Set("X-Forwarded-For", "192.0.2.1")
-	c.Request = req
+	c, w := handlerContext(req)
 	c.Params = gin.Params{{Key: "name", Value: name}}
 	serveHelper(c, d)
 	return w

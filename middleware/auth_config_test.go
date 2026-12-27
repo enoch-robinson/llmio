@@ -20,6 +20,13 @@ func captureSlog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+type configCase[T any] struct {
+	name        string
+	value       *string
+	want        T
+	wantInvalid bool
+}
+
 // withEnv 设置或取消一个环境变量，测试结束后恢复原值。
 func withEnv(t *testing.T, key string, value *string) {
 	t.Helper()
@@ -57,12 +64,7 @@ func assertConfigLog(t *testing.T, output, variable, effective string, invalid b
 }
 
 func TestLoadAllowAdminTokenInference(t *testing.T) {
-	cases := []struct {
-		name        string
-		value       *string
-		want        bool
-		wantInvalid bool
-	}{
+	cases := []configCase[bool]{
 		{"未设置时默认开启", nil, true, false},
 		{"true", new("true"), true, false},
 		{"1", new("1"), true, false},

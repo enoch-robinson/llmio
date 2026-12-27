@@ -5,8 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import i18n from "@/i18n"
 import * as api from "@/lib/api"
-import type { Model, ModelMetadataSuggestion, ModelWithProvider, Provider } from "@/lib/api"
+import type { Model, ModelWithProvider } from "@/lib/api"
 import type { PeakTerms } from "@/lib/peak"
+import { suggestion } from "@/test/autofill-fixtures"
+import { deferNext } from "@/test/async"
+import { association, model as makeModel, provider } from "@/test/routing-fixtures"
 import ModelProvidersPage from "@/routes/model-providers"
 
 vi.mock("@/lib/api")
@@ -15,7 +18,7 @@ const {
   getModelsWithCounts: overview,
   getModelProviders: associations,
   getProviders,
-  getModelProviderStatus: recent,
+  getModelProviderStatuses: recent,
   updateModelProviderStatus: toggle,
   updateModelProvider: update,
   updateModelOrder: reorder,
@@ -26,70 +29,14 @@ const {
 } = vi.mocked(api)
 
 function model(over: Partial<Model> = {}, association_count = 0) {
-  return {
-    association_count,
-    ID: 1,
-    Name: "gpt-test",
-    Remark: "测试模型",
-    MaxRetry: 10,
-    TimeOut: 60,
-    Strategy: "lottery",
-    Breaker: false,
-    DisplayOrder: 1,
-    ...over,
-  }
-}
-
-function provider(over: Partial<Provider> = {}): Provider {
-  return {
-    ID: 11,
-    Name: "prov-a",
-    Type: "openai",
-    Config: "{}",
-    Console: "",
-    Proxy: "",
-    ErrorMatcher: "",
-    ...over,
-  }
-}
-
-function association(over: Partial<ModelWithProvider> = {}): ModelWithProvider {
-  return {
-    ID: 101,
-    ModelID: 1,
-    ProviderModel: "gpt-4o",
-    ProviderID: 11,
-    ToolCall: true,
-    StructuredOutput: false,
-    Image: false,
-    WithHeader: false,
-    CustomerHeaders: {},
-    ExtraBody: null,
-    Status: true,
-    Weight: 5,
-    InputPrice: 0,
-    CacheReadPrice: 0,
-    OutputPrice: 0,
-    Currency: "CNY",
-    Peak: null,
-    ...over,
-  }
+  return { ...makeModel({ Remark: "测试模型", ...over }), association_count }
 }
 
 const pair = () => [
   association(),
   association({ ID: 102, ProviderModel: "gpt-4o-mini", ProviderID: 12, Weight: 8 }),
 ]
-const noMatch: ModelMetadataSuggestion = {
-  matched: false,
-  reason: "no_model_match",
-  tool_call: null,
-  structured_output: null,
-  image: null,
-  input_price: null,
-  cache_read_price: null,
-  output_price: null,
-}
+const noMatch = suggestion({ matched: false, reason: "no_model_match" })
 
 let user: ReturnType<typeof userEvent.setup>
 const details = "/model-providers?modelId=1"
@@ -144,7 +91,7 @@ async function save(form: Queries) {
   return update.mock.calls[0][1]
 }
 
-async function expectUpdate(form: Queries, fields: Parameters<typeof update>[1], id = 101) {
+async function expectUpdate(form: Queries, fields: Partial<Parameters<typeof update>[1]>, id = 101) {
   await click("更新", form)
   await waitFor(() => expect(update).toHaveBeenCalledWith(id, expect.objectContaining(fields)))
 }
@@ -156,7 +103,7 @@ beforeEach(async () => {
   overview.mockResolvedValue([model()])
   getProviders.mockResolvedValue([provider()])
   associations.mockImplementation(async id => id === 1 ? pair() : [])
-  recent.mockResolvedValue([true, false])
+  recent.mockResolvedValue({ 101: [true, false], 102: [true, false], 201: [true, false] })
   vi.mocked(api.getProviderModels).mockResolvedValue([])
   update.mockResolvedValue(association())
   metadata.mockResolvedValue(noMatch)
@@ -256,6 +203,7 @@ describe("模型路由页", () => {
     overview.mockResolvedValue([model({ ID: 2, Name: "claude-test" })])
     page("/model-providers?modelId=2")
     await text("该模型还没有关联的提供商")
+    expect(recent).not.toHaveBeenCalled()
   })
 
   it("关联筛空区别于无关联", async () => {
@@ -282,6 +230,25 @@ describe("加载失败", () => {
     absent(screen.queryByText("暂无可关联模型"))
   })
 
+  it("总览重试保留深链接，空错误也不显示空列表", async () => {
+    overview.mockRejectedValueOnce(new Error(""))
+    page(details)
+    await text(failed)
+    await click(/重试/)
+    await text("gpt-4o", await table())
+  })
+
+  it("读取近期记录失败可单独重试，不影响关联列表", async () => {
+    recent.mockRejectedValueOnce(new Error("status unavailable"))
+    const rows = await list()
+    await text("近期记录加载失败")
+    absent(rows.queryByText("无数据"))
+    await click(/重试/)
+    await waitFor(() => expect(rows.getAllByText("成功 1/2")).toHaveLength(2))
+    expect(recent.mock.calls).toEqual([[1], [1]])
+    expect(associations).toHaveBeenCalledTimes(1)
+  })
+
   it("关联失败显示原文而非空", async () => {
     associations.mockRejectedValue(new Error("500 internal error"))
     page(details)
@@ -303,22 +270,12 @@ describe("加载失败", () => {
   })
 })
 
-function delay<T>(request: { mockReturnValueOnce: (value: Promise<T>) => unknown }) {
-  let resolve!: (value: T) => void
-  let reject!: (reason: Error) => void
-  request.mockReturnValueOnce(new Promise<T>((ok, fail) => {
-    resolve = ok
-    reject = fail
-  }))
-  return { resolve, reject: (message: string) => reject(new Error(message)) }
-}
-
 describe("模型切换隔离", () => {
   const b = association({ ID: 201, ModelID: 2, ProviderModel: "b-upstream" })
   const control = async () => (await table()).getByRole("switch")
 
   async function disableFirst() {
-    const write = delay(toggle)
+    const write = deferNext(toggle)
     page(details)
     fireEvent.click(await control())
     return write
@@ -337,7 +294,7 @@ describe("模型切换隔离", () => {
 
   it("A 晚到，编辑和更新只指向 B", async () => {
     update.mockResolvedValue(b)
-    const a = delay(associations)
+    const a = deferNext(associations)
     page(details)
     await switchModel(2)
     await (await table()).findByText("b-upstream")
@@ -350,11 +307,11 @@ describe("模型切换隔离", () => {
   })
 
   it("A 失败不结束 B 的加载或留下报错", async () => {
-    const a = delay(associations)
-    const next = delay(associations)
+    const a = deferNext(associations)
+    const next = deferNext(associations)
     page(details)
     await switchModel(2)
-    await act(async () => a.reject("A 失败"))
+    await act(async () => a.reject(new Error("A 失败")))
     present(screen.getByText(/加载关联数据/))
     await act(async () => next.resolve([b]))
     absent(screen.queryByText("A 失败"))
@@ -362,7 +319,7 @@ describe("模型切换隔离", () => {
   })
 
   it("重进同一模型不接受上一次的关联", async () => {
-    const a = delay(associations)
+    const a = deferNext(associations)
     page(details)
     await user.click(await screen.findByRole("button", { name: "返回模型列表" }))
     await user.click((await table()).getByText("gpt-test"))
@@ -372,8 +329,8 @@ describe("模型切换隔离", () => {
   })
 
   it("历史 A → B → A 保留停用，不沿用测试弹窗和近期记录", async () => {
-    const old = delay(recent)
-    const write = delay(toggle)
+    const old = deferNext(recent)
+    const write = deferNext(toggle)
     let navigate!: NavigateFunction
     function Page() {
       navigate = useNavigate()
@@ -399,7 +356,7 @@ describe("模型切换隔离", () => {
     await userEvent.click(current.getByRole("switch"))
     expect(toggle).toHaveBeenCalledTimes(1)
     await act(async () => {
-      old.resolve([false])
+      old.resolve({ 101: [false] })
       write.resolve(association({ Status: false }))
     })
     expect(toggle).toHaveBeenCalledWith(101, false)
@@ -414,7 +371,7 @@ describe("模型切换隔离", () => {
   it("停用回执优先于旧读取，新读取仍以服务端为准", async () => {
     const write = await disableFirst()
     await switchModel(2)
-    const read = delay(associations)
+    const read = deferNext(associations)
     await switchModel(1)
     await act(async () => write.resolve(association({ Status: false })))
     await act(async () => read.resolve([association({ Status: true })]))
@@ -436,7 +393,7 @@ describe("模型切换隔离", () => {
     expect(second.getByRole("switch")).toBeEnabled()
     await click("编辑", second)
     change(await screen.findByDisplayValue("gpt-4o-mini"), "draft")
-    await act(async () => write.reject("写入失败"))
+    await act(async () => write.reject(new Error("写入失败")))
     expect(screen.getByDisplayValue("draft")).toBeVisible()
     await user.keyboard("{Escape}")
     expect(screen.getByRole("alert")).toHaveTextContent(/#101.*gpt-4o.*写入失败/)
@@ -457,7 +414,7 @@ describe("模型切换隔离", () => {
   })
 
   it("关闭 A 编辑再切到 B，旧保存不关表单或重载 B", async () => {
-    const old = delay(update)
+    const old = deferNext(update)
     await save(await edit())
     await user.keyboard("{Escape}")
     await switchModel(2)
@@ -473,13 +430,13 @@ describe("模型切换隔离", () => {
   })
 
   it("更新防重入，失败保留草稿并允许重试", async () => {
-    const first = delay(update)
+    const first = deferNext(update)
     const form = await edit()
     change(form.getByDisplayValue("gpt-4o"), "draft")
     const submit = button("更新", form)
     await user.click(submit)
     expect(submit).toBeDisabled()
-    await act(async () => first.reject("保存被拒绝"))
+    await act(async () => first.reject(new Error("保存被拒绝")))
     expect(form.getByDisplayValue("draft")).toBeVisible()
     expect(submit).toBeEnabled()
     await user.click(submit)
@@ -517,16 +474,16 @@ describe("模型切换隔离", () => {
   })
 
   it("刷新后忽略同一模型的旧状态", async () => {
-    const old = delay(recent)
+    const old = deferNext(recent)
     page(details)
     fireEvent.click(button("刷新状态", await table()))
     await (await table()).findByText("成功 1/2")
-    await act(async () => old.resolve([false]))
+    await act(async () => old.resolve({ 101: [false] }))
     expect((await table()).getByText("成功 1/2")).toBeVisible()
   })
 
   it("同关联 ID 也隔离开关、近期记录和错误", async () => {
-    const old = delay(recent)
+    const old = deferNext(recent)
     const write = await disableFirst()
     associations.mockResolvedValueOnce([{ ...b, ID: 101 }])
     await switchModel(2)
@@ -535,8 +492,8 @@ describe("模型切换隔离", () => {
     expect(rows.getByRole("switch")).toBeChecked()
     expect(rows.getByRole("switch")).toBeEnabled()
     await act(async () => {
-      old.resolve([false])
-      write.reject("A 失败")
+      old.resolve({ 101: [false] })
+      write.reject(new Error("A 失败"))
     })
     expect(rows.getByText("成功 1/2")).toBeVisible()
     expect(rows.getByRole("switch")).toBeChecked()
@@ -546,6 +503,7 @@ describe("模型切换隔离", () => {
 
 it("近期成败在表格和卡片均播报计数，色块对读屏隐藏", async () => {
   const rows = await list()
+  expect(recent.mock.calls).toEqual([[1]])
   expect(rows.getAllByText("成功 1/2")).toHaveLength(2)
   expect(screen.getAllByText("成功 1/2")).toHaveLength(4)
   for (const bar of screen.getByRole("table").querySelectorAll(".bg-status-good, .bg-status-critical")) {
@@ -583,6 +541,41 @@ describe("键盘排序", () => {
     page()
     return first()
   }
+
+  it.each([true, false])("拖拽悬停不重复换位，只有放下才保存：%s", async drop => {
+    const row = await sortedPage()
+    const target = screen.getByRole("row", { name: /claude-test/ })
+    const dataTransfer = { setData: vi.fn() }
+    fireEvent.dragStart(row, { dataTransfer })
+    fireEvent.dragOver(target)
+    expect(await names()).toEqual(["claude-test", "gpt-test"])
+    if (drop) {
+      fireEvent.dragOver(target)
+      fireEvent.drop(target)
+    }
+    fireEvent.dragEnd(row)
+    expect(reorder.mock.calls).toEqual(drop ? [[[2, 1]]] : [])
+    expect(await names()).toEqual(drop ? ["claude-test", "gpt-test"] : ["gpt-test", "claude-test"])
+  })
+
+  it("拖回原位不保存，键盘保存失败也回到原顺序", async () => {
+    const row = await sortedPage()
+    const target = screen.getByRole("row", { name: /claude-test/ })
+    fireEvent.dragStart(row, { dataTransfer: { setData: vi.fn() } })
+    const hover = (clientY: number) => fireEvent(target, new MouseEvent("dragover", { bubbles: true, clientY }))
+    hover(80)
+    expect(await names()).toEqual(["claude-test", "gpt-test"])
+    hover(20)
+    fireEvent.drop(target)
+    fireEvent.dragEnd(row)
+    expect(reorder).not.toHaveBeenCalled()
+    const write = deferNext(reorder)
+    row.focus()
+    await down()
+    expect(await names()).toEqual(["claude-test", "gpt-test"])
+    await act(async () => write.reject(new Error("offline")))
+    expect(await names()).toEqual(["gpt-test", "claude-test"])
+  })
 
   it("Alt+↓ 下移并保存完整顺序", async () => {
     const row = await sortedPage()
@@ -912,7 +905,7 @@ describe("关联表单 · 峰谷条款", () => {
   })
 
   it.each(["条款", "天数"])("修改%s后旧预览不能覆盖新结果", async field => {
-    const old = delay(preview)
+    const old = deferNext(preview)
     preview.mockResolvedValue(empty)
     const form = await openPreview()
     if (field === "条款") change(rows(form)[0].getByLabelText("名称"), "新条款")
@@ -920,7 +913,7 @@ describe("关联表单 · 峰谷条款", () => {
     await click(timeline, form)
     const result = "这段时间内没有任何时段命中，全部按基础价。"
     await text(result, form)
-    await act(async () => field === "条款" ? old.resolve({ ...empty, points: [night] }) : old.reject("旧预览失败"))
+    await act(async () => field === "条款" ? old.resolve({ ...empty, points: [night] }) : old.reject(new Error("旧预览失败")))
     present(form.getByText(result))
     absent(form.queryByText("旧预览失败"))
   })
@@ -949,18 +942,15 @@ describe("关联表单 · 峰谷条款", () => {
 describe("关联表单 · 自动填写换目标", () => {
   const claude = "claude-sonnet-4-5"
   const source = { source: "models.dev", provider: "opencode", provider_name: "OpenCode Zen" }
-  const quote = {
+  const quote = suggestion({
     ...source,
-    matched: true,
     model: "glm-5",
-    tool_call: null,
-    structured_output: null,
     image: false,
     input_price: 1,
     cache_read_price: 0.2,
     output_price: 3.2,
     currency: "USD",
-  }
+  })
 
   async function pricing(row: Partial<ModelWithProvider>) {
     const form = await edit(row)

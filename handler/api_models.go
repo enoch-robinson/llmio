@@ -325,15 +325,11 @@ func CreateModel(c *gin.Context) {
 	if model == nil || !nameAvailable[models.Model](c, model.Name, fmt.Sprintf("Model: %s already exists", model.Name)) {
 		return
 	}
-	var maxDisplayOrder int
-	if err := models.DB.Model(&models.Model{}).
-		Select("COALESCE(MAX(display_order), 0)").
-		Scan(&maxDisplayOrder).Error; err != nil {
-		common.InternalServerError(c, "Failed to query model order: "+err.Error())
+	order, err := service.NextModelDisplayOrder(models.DB)
+	if apiFailed(c, err, "Failed to query model order: ") {
 		return
 	}
-
-	model.DisplayOrder = maxDisplayOrder + 1
+	model.DisplayOrder = order
 	createRouteRecord(c, *model, "model")
 }
 

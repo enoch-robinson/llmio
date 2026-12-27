@@ -55,9 +55,7 @@ func TestCheckAuthKey_DisabledUnifiedRejection(t *testing.T) {
 	config := disallowInference(admin)
 	var reference *httptest.ResponseRecorder
 	for _, key := range []string{admin, "random-invalid-key", "disabled-auth-key"} {
-		c, rec := authTestContext("/", nil)
-		checkAuthKey(c, key, config)
-		assertAuthStatus(t, c, rec, http.StatusUnauthorized)
+		_, rec := checkKeyStatus(t, key, config, http.StatusUnauthorized)
 		assertErrorResponse(t, rec, http.StatusUnauthorized, inferenceAdminTokenRejectedMessage)
 		if reference == nil {
 			reference = rec
@@ -66,14 +64,10 @@ func TestCheckAuthKey_DisabledUnifiedRejection(t *testing.T) {
 		}
 	}
 
-	c, rec := authTestContext("/", nil)
-	checkAuthKey(c, "expired-auth-key", config)
-	assertAuthStatus(t, c, rec, http.StatusUnauthorized)
+	_, rec := checkKeyStatus(t, "expired-auth-key", config, http.StatusUnauthorized)
 	assertErrorResponse(t, rec, http.StatusUnauthorized, "Token has expired")
 
-	c, rec = authTestContext("/", nil)
-	checkAuthKey(c, "valid-auth-key", config)
-	assertAuthStatus(t, c, rec, http.StatusOK)
+	c, _ := checkKeyStatus(t, "valid-auth-key", config, http.StatusOK)
 	assertModelAccess(t, c, true)
 }
 
@@ -107,9 +101,7 @@ func TestCheckAuthKey_SameValueAuthKeyIsTreatedAsAdminToken(t *testing.T) {
 			}
 			setupTestDB(t, &authKey)
 			config := AuthConfig{AdminToken: admin, AllowAdminTokenInference: tc.allow}
-			c, rec := authTestContext("/", nil)
-			checkAuthKey(c, admin, config)
-			assertAuthStatus(t, c, rec, tc.wantStatus)
+			c, rec := checkKeyStatus(t, admin, config, tc.wantStatus)
 			if tc.wantStatus == http.StatusUnauthorized {
 				assertErrorResponse(t, rec, tc.wantStatus, inferenceAdminTokenRejectedMessage)
 				return
@@ -161,9 +153,7 @@ func TestCheckAuthKey_EmptyAdminTokenAllowsWhenInferenceDisabled(t *testing.T) {
 	setupTestDB(t)
 
 	for _, key := range []string{"", "any-key"} {
-		c, rec := authTestContext("/", nil)
-		checkAuthKey(c, key, disallowInference(""))
-		assertAuthStatus(t, c, rec, http.StatusOK)
+		c, _ := checkKeyStatus(t, key, disallowInference(""), http.StatusOK)
 		assertModelAccess(t, c, true)
 	}
 }

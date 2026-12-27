@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,36 +17,54 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-func openAuthLookupTestDB(t *testing.T) (*gorm.DB, *bytes.Buffer) {
+func openAuthTestDB(t *testing.T, dsn string, cfg *gorm.Config) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(dsn), cfg)
+	if err != nil {
+		t.Fatalf("open sqlite %s: %v", dsn, err)
+	}
+	pool, err := db.DB()
+	requireNoError(t, err)
+	t.Cleanup(func() { requireNoError(t, pool.Close()) })
+	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
+		t.Fatalf("migrate AuthKey %s: %v", dsn, err)
+	}
+	return db
+}
+
+func openAuthFileDB(t *testing.T, name string) *gorm.DB {
+	t.Helper()
+	return openAuthTestDB(t, filepath.Join(t.TempDir(), name), &gorm.Config{})
+}
+
+func setupLoggedAuthDB(t *testing.T) (*gorm.DB, *bytes.Buffer) {
 	t.Helper()
 	var gormLogs bytes.Buffer
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+	db := openAuthTestDB(t, ":memory:", &gorm.Config{
 		Logger: gormlogger.New(log.New(&gormLogs, "", 0), gormlogger.Config{
 			SlowThreshold:             time.Second,
 			LogLevel:                  gormlogger.Info,
 			IgnoreRecordNotFoundError: false,
 		}),
 	})
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	gormLogs.Reset()
 	previous := models.DB
 	models.DB = db
-	t.Cleanup(func() {
-		models.DB = previous
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(func() { models.DB = previous })
 	return db, &gormLogs
 }
 
+func createTestAuthKey(t *testing.T, db *gorm.DB, name, key string) uint {
+	t.Helper()
+	row := models.AuthKey{Name: name, Key: key, Status: new(true), AllowAll: new(true)}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatalf("create auth key %s: %v", name, err)
+	}
+	return row.ID
+}
+
 func TestGetAuthKeyQueryDoesNotLogSubmittedKey(t *testing.T) {
-	_, gormLogs := openAuthLookupTestDB(t)
+	_, gormLogs := setupLoggedAuthDB(t)
 	InvalidateAuthKeyCache()
 	t.Cleanup(InvalidateAuthKeyCache)
 	const submitted = "invalid-submitted-secret-token"
@@ -62,17 +81,10 @@ func TestGetAuthKeyQueryDoesNotLogSubmittedKey(t *testing.T) {
 }
 
 func TestGetAuthKeyCapturesDBBeforeSingleflight(t *testing.T) {
-	db1, _ := openAuthLookupTestDB(t)
-	db2 := openAuthKeyUpdateTestDB(t, "capture-db2.db")
+	db1, _ := setupLoggedAuthDB(t)
+	db2 := openAuthFileDB(t, "capture-db2.db")
 	const secret = "captured-db-secret-token"
-	if err := db1.Create(&models.AuthKey{
-		Name:     "db1-key",
-		Key:      secret,
-		Status:   new(true),
-		AllowAll: new(true),
-	}).Error; err != nil {
-		t.Fatalf("create auth key: %v", err)
-	}
+	createTestAuthKey(t, db1, "db1-key", secret)
 	InvalidateAuthKeyCache()
 	t.Cleanup(InvalidateAuthKeyCache)
 

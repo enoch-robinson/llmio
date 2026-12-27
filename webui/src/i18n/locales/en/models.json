@@ -12,6 +12,7 @@
   "no_associations_filtered": "No associations match the current filters",
   "load_failed_models": "Failed to load models and providers",
   "load_failed_associations": "Failed to load associations",
+  "load_failed_status": "Failed to load recent requests",
   "retry": "Retry",
   "filters": {
     "search": "Search",

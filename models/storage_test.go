@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -17,18 +16,6 @@ import (
 //	在老库上多设一次 —— 一份 7 GiB 的库在启动时被重建，用户只是重启了一下。
 //
 // 所以下面每条"老库"用例的断言都是**同一个形状**：auto_vacuum 没变、文件没动。
-
-// openRaw 开一条裸连接，绕开 models.DB 这个包级变量——
-// 本文件的用例不该和别的用例共享库文件，也不该互相踩。
-func openRaw(t *testing.T, path string) *gorm.DB {
-	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path))
-	if err != nil {
-		t.Fatalf("打开 %s 失败：%v", path, err)
-	}
-	closeOnCleanup(t, db)
-	return db
-}
 
 // readAVOnFreshConnection 另开一条连接读 auto_vacuum。
 //
@@ -44,11 +31,20 @@ func readAVOnFreshConnection(t *testing.T, path string) int64 {
 	return v
 }
 
-// emptyDBPath 造一个**真正的空库**：文件存在、0 字节。
-// 与 ensureDBFile 的产物一致。
-func emptyDBPath(t *testing.T) string {
+func emptyStorageDB(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
-	return filepath.Join(t.TempDir(), "empty.db")
+	path := filepath.Join(t.TempDir(), "empty.db")
+	return openRaw(t, path), path
+}
+
+const storageTableSQL = `CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)`
+
+func populatedStorageDB(t *testing.T) (*gorm.DB, string) {
+	t.Helper()
+	db, path := emptyStorageDB(t)
+	execFixture(t, db, storageTableSQL)
+	execFixture(t, db, `INSERT INTO t (body) VALUES ('x')`)
+	return db, path
 }
 
 // ── 新库 ──────────────────────────────────────────────────────────────────
@@ -57,9 +53,7 @@ func emptyDBPath(t *testing.T) string {
 // 判据是**新连接读回来也是 2**——不是"这句 SQL 没报错"。
 func TestPrepareEmptyStorage_AppliesToEmptyDatabase(t *testing.T) {
 	t.Setenv(StorageRebuildEnv, "")
-	path := emptyDBPath(t)
-
-	db := openRaw(t, path)
+	db, path := emptyStorageDB(t)
 	applied, err := PrepareEmptyStorage(db)
 	if err != nil {
 		t.Fatalf("空库上不该失败：%v", err)
@@ -68,9 +62,7 @@ func TestPrepareEmptyStorage_AppliesToEmptyDatabase(t *testing.T) {
 		t.Fatal("空库上应当设 pragma，实得 applied=false")
 	}
 	// 建一张表：ptrmap 要跟着第一张表长出来。
-	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)`).Error; err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
+	execFixture(t, db, storageTableSQL)
 	if got := readAVOnFreshConnection(t, path); got != AutoVacuumIncremental {
 		t.Fatalf("新库应当是 INCREMENTAL，新连接读回来是 %d", got)
 	}
@@ -80,15 +72,7 @@ func TestPrepareEmptyStorage_AppliesToEmptyDatabase(t *testing.T) {
 // 不——这里是反例：只要曾经有过页，就不再当空库看。
 func TestPrepareEmptyStorage_NonEmptyDatabaseIsUntouched(t *testing.T) {
 	t.Setenv(StorageRebuildEnv, "")
-	path := emptyDBPath(t)
-
-	db := openRaw(t, path)
-	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)`).Error; err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
-	if err := db.Exec(`INSERT INTO t (body) VALUES ('x')`).Error; err != nil {
-		t.Fatalf("插行失败：%v", err)
-	}
+	db, path := populatedStorageDB(t)
 
 	applied, err := PrepareEmptyStorage(db)
 	if err != nil {
@@ -108,15 +92,7 @@ func TestPrepareEmptyStorage_NonEmptyDatabaseIsUntouched(t *testing.T) {
 // 后果也只是白跑一句 SQL——而不是一次 60 秒的重建。
 // 这条实测是整个"不影响最老的库"结论的地基，所以直接钉住它。
 func TestAutoVacuumPragmaIsNoopOnNonEmptyDatabase(t *testing.T) {
-	path := emptyDBPath(t)
-
-	db := openRaw(t, path)
-	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)`).Error; err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
-	if err := db.Exec(`INSERT INTO t (body) VALUES ('x')`).Error; err != nil {
-		t.Fatalf("插行失败：%v", err)
-	}
+	db, path := populatedStorageDB(t)
 
 	// 绕过 PrepareEmptyStorage 的页数判据，直接设——模拟"判据哪天被写错了"。
 	if err := db.Exec(`PRAGMA auto_vacuum = 2`).Error; err != nil {
@@ -132,9 +108,7 @@ func TestAutoVacuumPragmaIsNoopOnNonEmptyDatabase(t *testing.T) {
 // `off` 是"一概不碰"，空库也一样。
 func TestPrepareEmptyStorage_OffDoesNothingEvenOnEmptyDatabase(t *testing.T) {
 	t.Setenv(StorageRebuildEnv, "off")
-	path := emptyDBPath(t)
-
-	db := openRaw(t, path)
+	db, path := emptyStorageDB(t)
 	applied, err := PrepareEmptyStorage(db)
 	if err != nil {
 		t.Fatalf("不该失败：%v", err)
@@ -142,9 +116,7 @@ func TestPrepareEmptyStorage_OffDoesNothingEvenOnEmptyDatabase(t *testing.T) {
 	if applied {
 		t.Fatal("off 下不该设 pragma")
 	}
-	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)`).Error; err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
+	execFixture(t, db, storageTableSQL)
 	if got := readAVOnFreshConnection(t, path); got != AutoVacuumNone {
 		t.Fatalf("off 下的库应当保持默认，实得 %d", got)
 	}
@@ -192,11 +164,8 @@ func TestAutoVacuumConstantsMatchSQLite(t *testing.T) {
 
 // ReadAutoVacuum 读的就是文件头那个值——与另开连接读到的一致。
 func TestReadAutoVacuum(t *testing.T) {
-	path := emptyDBPath(t)
-	db := openRaw(t, path)
-	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY)`).Error; err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
+	db, path := emptyStorageDB(t)
+	execFixture(t, db, `CREATE TABLE t (id INTEGER PRIMARY KEY)`)
 	got, err := ReadAutoVacuum(db)
 	if err != nil {
 		t.Fatalf("读失败：%v", err)

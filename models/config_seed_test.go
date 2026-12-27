@@ -5,24 +5,25 @@ import (
 	"testing"
 )
 
+func seedAndReadSelfHealPolicy(t *testing.T) string {
+	t.Helper()
+	if err := EnsureConfigIfMissing(context.Background(), KeySelfHealPolicy, struct {
+		Enabled bool `json:"enabled"`
+	}{Enabled: true}); err != nil {
+		t.Fatalf("种子失败：%v", err)
+	}
+	value, ok := configValue(t, DB, KeySelfHealPolicy)
+	if !ok {
+		t.Fatal("读回种子失败：缺少自愈策略")
+	}
+	return value
+}
+
 // TestEnsureConfigIfMissing_SeedsDefault 缺行时写入默认值。
 func TestEnsureConfigIfMissing_SeedsDefault(t *testing.T) {
 	openTestDB(t)
-
-	ctx := context.Background()
-	err := EnsureConfigIfMissing(ctx, KeySelfHealPolicy, struct {
-		Enabled bool `json:"enabled"`
-	}{Enabled: true})
-	if err != nil {
-		t.Fatalf("种子失败：%v", err)
-	}
-
-	var got Config
-	if err := DB.Where("key = ?", KeySelfHealPolicy).First(&got).Error; err != nil {
-		t.Fatalf("读回种子失败：%v", err)
-	}
-	if got.Value != `{"enabled":true}` {
-		t.Fatalf("落库值 = %s，want {\"enabled\":true}", got.Value)
+	if got := seedAndReadSelfHealPolicy(t); got != `{"enabled":true}` {
+		t.Fatalf("落库值 = %s，want {\"enabled\":true}", got)
 	}
 }
 
@@ -33,27 +34,14 @@ func TestEnsureConfigIfMissing_SeedsDefault(t *testing.T) {
 func TestEnsureConfigIfMissing_DoesNotOverwrite(t *testing.T) {
 	openTestDB(t)
 
-	ctx := context.Background()
 	const userValue = `{"enabled":false,"max_drops":0}`
-	if err := DB.Exec(
+	execFixture(t, DB,
 		"INSERT INTO configs (created_at, updated_at, key, value) VALUES (datetime('now'), datetime('now'), ?, ?)",
 		KeySelfHealPolicy, userValue,
-	).Error; err != nil {
-		t.Fatalf("准备用户值失败：%v", err)
-	}
+	)
 
-	if err := EnsureConfigIfMissing(ctx, KeySelfHealPolicy, struct {
-		Enabled bool `json:"enabled"`
-	}{Enabled: true}); err != nil {
-		t.Fatalf("种子失败：%v", err)
-	}
-
-	var got Config
-	if err := DB.Where("key = ?", KeySelfHealPolicy).First(&got).Error; err != nil {
-		t.Fatalf("读回失败：%v", err)
-	}
-	if got.Value != userValue {
-		t.Fatalf("用户值被覆盖了：%s，want %s", got.Value, userValue)
+	if got := seedAndReadSelfHealPolicy(t); got != userValue {
+		t.Fatalf("用户值被覆盖了：%s，want %s", got, userValue)
 	}
 }
 
@@ -66,9 +54,7 @@ func TestGetSelfHealPolicySilentAfterSeed(t *testing.T) {
 	openTestDB(t)
 
 	ctx := context.Background()
-	if err := DB.Exec("DELETE FROM configs WHERE key = ?", KeySelfHealPolicy).Error; err != nil {
-		t.Fatalf("准备缺行状态失败：%v", err)
-	}
+	execFixture(t, DB, "DELETE FROM configs WHERE key = ?", KeySelfHealPolicy)
 
 	// 种子前：读得到默认值，但库里仍是缺行。
 	var n int64

@@ -18,22 +18,13 @@ vi.mock("@/lib/api", async (importOriginal) => {
 
 import i18n from "@/i18n"
 import { testModelProvider } from "@/lib/api"
+import { deferNext } from "@/test/async"
 import { useModelProviderTesting } from "@/routes/model-providers/use-model-provider-testing"
 
 const mocked = {
   testModelProvider: vi.mocked(testModelProvider),
 }
 let originalLocation: Location
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
 
 beforeEach(async () => {
   vi.clearAllMocks()
@@ -85,8 +76,7 @@ describe("useModelProviderTesting · 重新打开测试", () => {
   })
 
   it("关闭后重新打开时忽略旧的在途连通性请求", async () => {
-    const pending = deferred<{ message: string }>()
-    mocked.testModelProvider.mockReturnValueOnce(pending.promise)
+    const pending = deferNext(mocked.testModelProvider)
     const { result } = renderHook(() => useModelProviderTesting())
 
     act(() => result.current.openTestDialog(11))

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { deferred } from "@/test/async"
 import i18n from "@/i18n"
 import LoginPage from "./login"
 
@@ -111,8 +112,8 @@ it("does not overwrite the existing session when a new candidate is rejected", a
 })
 
 it("waits for a single successful check before saving the verified token", async () => {
-  let finish!: (value: Response) => void
-  request.mockReturnValue(new Promise(resolve => { finish = resolve }))
+  const check = deferred<Response>()
+  request.mockReturnValue(check.promise)
   const input = submit()
   expect(screen.getByRole("button")).toBeDisabled()
   fireEvent.submit(input.closest("form")!)
@@ -123,7 +124,7 @@ it("waits for a single successful check before saving the verified token", async
     redirect: "error",
   }))
   expect(localStorage.getItem("authToken")).toBeNull()
-  finish(Response.json({ code: 200, data: "dev" }))
+  check.resolve(Response.json({ code: 200, data: "dev" }))
   expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument()
   expect(localStorage.getItem("authToken")).toBe("candidate")
 })

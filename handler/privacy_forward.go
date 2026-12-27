@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/protectedsse"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
@@ -205,10 +206,11 @@ func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, p
 
 // Only the protected accounting path needs this adapter. Processers consume
 // one JSON object per line; the upstream may split it across SSE data fields.
-const maxProtectedSSEFrame = 1 << 20
+const maxProtectedSSEFrame = protectedsse.MaxFrame
 
 type protectedSSEStream struct {
 	scanner *bufio.Scanner
+	framer  protectedsse.Framer
 	event   []byte
 	out     []byte
 	pending []byte
@@ -219,32 +221,9 @@ type protectedSSEStream struct {
 func newProtectedSSEStream(r io.Reader) *protectedSSEStream {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, service.InitScannerBufferSize), maxProtectedSSEFrame+1)
-	// Keep the line ending to charge the same frame budget as privacy.Stream.
-	// Resume at the previous boundary, even on byte-at-a-time reads.
-	offset := 0
-	scanner.Split(func(b []byte, eof bool) (int, []byte, error) {
-		i := bytes.IndexAny(b[offset:], "\r\n")
-		if i < 0 {
-			if eof && len(b) > 0 {
-				return 0, nil, privacy.BadResponse
-			}
-			offset = len(b)
-			return 0, nil, nil
-		}
-		n := offset + i + 1
-		if b[n-1] == '\r' {
-			if n == len(b) && !eof {
-				offset = n - 1
-				return 0, nil, nil
-			}
-			if n < len(b) && b[n] == '\n' {
-				n++
-			}
-		}
-		offset = 0
-		return n, b[:n], nil
-	})
-	return &protectedSSEStream{scanner: scanner}
+	s := &protectedSSEStream{scanner: scanner}
+	scanner.Split(s.framer.ScanLine)
+	return s
 }
 
 func (s *protectedSSEStream) Read(p []byte) (int, error) {
@@ -266,23 +245,19 @@ func (s *protectedSSEStream) Read(p []byte) (int, error) {
 func (s *protectedSSEStream) next() error {
 	s.out = s.out[:0]
 	s.event = s.event[:0]
-	frame := 0
 	for s.scanner.Scan() {
-		raw := s.scanner.Bytes()
-		frame += len(raw)
-		if frame > maxProtectedSSEFrame {
+		if s.framer.OverLimit() {
 			return privacy.Limit
 		}
-		line := bytes.TrimRight(raw, "\r\n")
-		if len(line) == 0 {
+		if s.framer.AtBoundary() {
 			if len(s.out) > 0 {
 				s.out = append(s.out, '\n')
 				return nil
 			}
-			frame = 0
 			s.event = s.event[:0]
 			continue
 		}
+		line := s.scanner.Bytes()
 		if line[0] == ':' {
 			continue
 		}
@@ -309,7 +284,7 @@ func (s *protectedSSEStream) next() error {
 		}
 		return err
 	}
-	if frame != 0 {
+	if !s.framer.AtBoundary() {
 		return privacy.BadResponse
 	}
 	return io.EOF

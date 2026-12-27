@@ -13,7 +13,7 @@ import (
 // 结束时的 UPDATE 全部失败——那批请求的日志就停在 running，界面上看起来
 // "一直有请求在跑"。重启后这个函数负责把残局收掉。
 func TestReconcileInterruptedLogs(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	ctx := context.Background()
 
 	running := ChatLog{Status: consts.StatusRunning, Name: "gpt-4o"}

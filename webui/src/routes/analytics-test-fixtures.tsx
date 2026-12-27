@@ -24,7 +24,15 @@ export function group(name: string, over: Partial<GroupStat> = {}): GroupStat {
   }
 }
 
-export function statsFixture(over: Partial<StatsResult> = {}): StatsResult {
+/** modelProvider 中 model 是请求名，providerModel 中则是上游模型名。
+ *  JSON 契约里第一个分量仍叫 model，见 groupByRequestName 的说明。 */
+export function jointGroup(model: string, provider: string, over: Partial<GroupStat> = {}): GroupStat {
+  return group(`${model} · ${provider}`, { model, provider, ...over })
+}
+
+export type StatsOverrides = Partial<Omit<StatsResult, "kpi">> & { kpi?: Partial<StatsResult["kpi"]> }
+
+export function statsFixture({ kpi, ...over }: StatsOverrides = {}): StatsResult {
   return {
     generatedAt: 1_760_000_000_000,
     bucketMs: 30 * 60 * 1000,
@@ -46,6 +54,7 @@ export function statsFixture(over: Partial<StatsResult> = {}): StatsResult {
       currency: "USD",
       totalRetries: 2,
       avgRetries: 0.2,
+      ...kpi,
     },
     trend: [],
     byModel: [group("gpt-test")],

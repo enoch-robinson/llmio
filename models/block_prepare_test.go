@@ -18,8 +18,7 @@ func TestBlockStore_CommitBatchToleratesConcurrentInsert(t *testing.T) {
 		{"部分已写入", [][]byte{body, distinctRow(32, 48<<10)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := openCompressDB(t)
-			s := NewBlockStore(0)
+			db, s := openUncachedBlockStore(t)
 			plan, err := s.PrepareBatch(t.Context(), db, tc.rows)
 			if err != nil {
 				t.Fatalf("PrepareBatch: %v", err)
@@ -53,17 +52,14 @@ func TestBlockStore_CommitBatchToleratesConcurrentInsert(t *testing.T) {
 }
 
 func TestBlockStore_CommitBatchRejectsLostBlock(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	body := []byte("已存在")
 	putGet(t, db, s, body)
 	plan, err := s.PrepareBatch(t.Context(), db, [][]byte{body, []byte("新块")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("DELETE FROM blocks").Error; err != nil {
-		t.Fatal(err)
-	}
+	execFixture(t, db, "DELETE FROM blocks")
 	err = db.Transaction(func(tx *gorm.DB) error {
 		refs, err := s.CommitBatch(t.Context(), tx, plan)
 		if refs != nil {
@@ -85,7 +81,7 @@ func TestBlockStore_CommitBatchRejectsLostBlock(t *testing.T) {
 // 8 行 × 512 KiB，约默认一批（32 MiB）的 1/8，CPU 与字节数成正比。
 // distinctRow 是不可压数据，每组都会真的走一遍 level-9 压缩与自检，是上界。
 func BenchmarkPrepareBatch(b *testing.B) {
-	db := openCompressDB(b)
+	db := openTestDB(b)
 	const (
 		rows  = 8
 		each  = 512 << 10

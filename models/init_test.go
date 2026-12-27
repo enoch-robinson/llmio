@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +24,38 @@ func closeOnCleanup(t *testing.T, db *gorm.DB) {
 	t.Cleanup(func() { closeTestDB(db) })
 }
 
+// openRaw 开一条裸连接，绕开 models.DB 这个包级变量。
+func openRaw(t *testing.T, path string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(path))
+	if err != nil {
+		t.Fatalf("打开 %s 失败：%v", path, err)
+	}
+	closeOnCleanup(t, db)
+	return db
+}
+
+func openMigratedDB(t *testing.T, filename string, tables ...any) *gorm.DB {
+	t.Helper()
+	db := openRaw(t, filepath.Join(t.TempDir(), filename))
+	if err := db.AutoMigrate(tables...); err != nil {
+		t.Fatalf("迁移 %s 失败：%v", filename, err)
+	}
+	return db
+}
+
+func execFixture(t *testing.T, db *gorm.DB, query string, args ...any) {
+	t.Helper()
+	if err := db.Exec(query, args...).Error; err != nil {
+		t.Fatalf("准备测试库失败：%v\nSQL: %s", err, query)
+	}
+}
+
+func openTestDB(t testing.TB) *gorm.DB {
+	t.Helper()
+	return initModelAt(t, filepath.Join(t.TempDir(), "test.db"))
+}
+
 func initModelAt(t testing.TB, path string) *gorm.DB {
 	t.Helper()
 	prevDB, prevPath := DB, DBPath
@@ -37,22 +70,18 @@ func initModelAt(t testing.TB, path string) *gorm.DB {
 	return DB
 }
 
+// 多次调用 Init 的测试必须在两次之间关闭前一个包级连接，否则 Windows 上 t.TempDir 清理会失败。
 func restartModelAt(t *testing.T, path string) {
 	t.Helper()
-	closeCurrentDB(t)
+	closeTestDB(DB)
 	Init(context.Background(), path)
-}
-
-func openCompressDB(t testing.TB) *gorm.DB {
-	t.Helper()
-	return initModelAt(t, filepath.Join(t.TempDir(), "compress.db"))
 }
 
 func legacyChatLogs(t *testing.T, path string) *gorm.DB {
 	t.Helper()
 	db := openRaw(t, path)
 	// 老 chat_logs 表：没有 backup 列
-	if err := db.Exec(`
+	execFixture(t, db, `
 		CREATE TABLE chat_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			created_at DATETIME,
@@ -67,16 +96,14 @@ func legacyChatLogs(t *testing.T, path string) *gorm.DB {
 			chat_io NUMERIC,
 			auth_key_id INTEGER
 		)
-	`).Error; err != nil {
-		t.Fatalf("failed to create legacy chat_logs table: %v", err)
-	}
+	`)
 	return db
 }
 
 func TestInit_BackfillsAuthKeyIOLogToFalse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "llmio.db")
 	db := openRaw(t, path)
-	if err := db.Exec(`
+	execFixture(t, db, `
 		CREATE TABLE auth_keys (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			created_at DATETIME,
@@ -91,15 +118,10 @@ func TestInit_BackfillsAuthKeyIOLogToFalse(t *testing.T) {
 			usage_count INTEGER,
 			last_used_at DATETIME
 		)
-	`).Error; err != nil {
-		t.Fatalf("failed to create legacy auth_keys table: %v", err)
-	}
-
-	if err := db.Exec(`INSERT INTO auth_keys (name, key, status, allow_all, usage_count) VALUES (?, ?, ?, ?, ?)`,
+	`)
+	execFixture(t, db, `INSERT INTO auth_keys (name, key, status, allow_all, usage_count) VALUES (?, ?, ?, ?, ?)`,
 		"legacy-project", "legacy-key", true, true, 0,
-	).Error; err != nil {
-		t.Fatalf("failed to seed legacy auth key: %v", err)
-	}
+	)
 
 	initModelAt(t, path)
 
@@ -121,11 +143,9 @@ func TestInit_BackfillsAuthKeyIOLogToFalse(t *testing.T) {
 func TestInit_BackfillsChatLogBackupToFalse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "llmio.db")
 	db := legacyChatLogs(t, path)
-	if err := db.Exec(`INSERT INTO chat_logs (name, provider_name, status, auth_key_id) VALUES (?, ?, ?, ?)`,
+	execFixture(t, db, `INSERT INTO chat_logs (name, provider_name, status, auth_key_id) VALUES (?, ?, ?, ?)`,
 		"legacy-model", "legacy-provider", "success", 0,
-	).Error; err != nil {
-		t.Fatalf("failed to seed legacy chat log: %v", err)
-	}
+	)
 
 	initModelAt(t, path)
 
@@ -142,11 +162,9 @@ func TestInit_BackfillsChatLogBackupToFalse(t *testing.T) {
 func TestInitChatLogsBackfillRunsOnce(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "backfill-gate.db")
 	db := legacyChatLogs(t, path)
-	if err := db.Exec(`INSERT INTO chat_logs (name, provider_name, status, auth_key_id) VALUES
+	execFixture(t, db, `INSERT INTO chat_logs (name, provider_name, status, auth_key_id) VALUES
 		('log-null', 'prov', 'success', NULL),
-		('log-user', 'prov', 'error', 7)`).Error; err != nil {
-		t.Fatalf("failed to seed legacy chat logs: %v", err)
-	}
+		('log-user', 'prov', 'error', 7)`)
 	closeTestDB(db)
 	initModelAt(t, path)
 
@@ -169,9 +187,7 @@ func TestInitChatLogsBackfillRunsOnce(t *testing.T) {
 	})
 
 	// 故意改回一行 NULL：二次启动后应原样留着，即回填被跳过的直接证据
-	if err := DB.Exec(`UPDATE chat_logs SET auth_key_id = NULL WHERE name = 'log-null'`).Error; err != nil {
-		t.Fatalf("造二次启动前的 NULL 行失败：%v", err)
-	}
+	execFixture(t, DB, `UPDATE chat_logs SET auth_key_id = NULL WHERE name = 'log-null'`)
 	restartModelAt(t, path)
 
 	t.Run("二次启动跳过回填", func(t *testing.T) {
@@ -188,7 +204,7 @@ func TestInitChatLogsBackfillRunsOnce(t *testing.T) {
 func TestInit_BackfillsModelWithProviderBackupToFalse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "llmio.db")
 	db := openRaw(t, path)
-	if err := db.Exec(`
+	execFixture(t, db, `
 		CREATE TABLE model_with_providers (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			created_at DATETIME,
@@ -199,15 +215,10 @@ func TestInit_BackfillsModelWithProviderBackupToFalse(t *testing.T) {
 			provider_model TEXT,
 			weight INTEGER
 		)
-	`).Error; err != nil {
-		t.Fatalf("failed to create legacy model_with_providers table: %v", err)
-	}
-
-	if err := db.Exec(`INSERT INTO model_with_providers (model_id, provider_id, provider_model, weight) VALUES (?, ?, ?, ?)`,
+	`)
+	execFixture(t, db, `INSERT INTO model_with_providers (model_id, provider_id, provider_model, weight) VALUES (?, ?, ?, ?)`,
 		1, 1, "legacy-model", 1,
-	).Error; err != nil {
-		t.Fatalf("failed to seed legacy association: %v", err)
-	}
+	)
 
 	initModelAt(t, path)
 

@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import HomePage from "@/routes/home"
 import * as api from "@/lib/api"
 import type { ErrorGroup, StatsLogRow, StatsResult } from "@/lib/api"
-import { group, statsFixture } from "./analytics-test-fixtures"
+import { advanceTime, deferred, deferNextInAct } from "@/test/async"
+import { group, statsFixture, type StatsOverrides } from "./analytics-test-fixtures"
 import { log } from "./logs-test-fixtures"
 import { UI_PREFS_STORAGE_KEY } from "@/lib/prefs"
 import { getQuickstartModels } from "@/lib/quickstart"
@@ -23,11 +24,9 @@ vi.mock("@/lib/quickstart", () => ({ getQuickstartModels: vi.fn() }))
 
 const mocked = vi.mocked(api)
 
-function stats(over: Partial<StatsResult> = {}): StatsResult {
-  const base = statsFixture()
-  return {
-    ...base,
-    kpi: { ...base.kpi, currency: "CNY" },
+function stats({ kpi, ...over }: StatsOverrides = {}): StatsResult {
+  return statsFixture({
+    kpi: { currency: "CNY", ...kpi },
     trend: [
       { ...group("deepseek-chat"), ts: 1_699_000_000_000, tokens: 1500, cost: 0.05 },
     ],
@@ -37,7 +36,7 @@ function stats(over: Partial<StatsResult> = {}): StatsResult {
       proxyMs: latency([1500]),
     },
     ...over,
-  }
+  })
 }
 
 function latency(list: number[]) {
@@ -106,7 +105,7 @@ const noHistory = { total: 0, inflight_total: 0, data: [], page: 1, page_size: 1
 function emptyStats(liveInFlight = 0) {
   return stats({
     liveInFlight,
-    kpi: { ...stats().kpi, total: 0, success: 0, failed: 0, finished: 0 },
+    kpi: { total: 0, success: 0, failed: 0, finished: 0 },
     trend: [],
   })
 }
@@ -137,12 +136,6 @@ function LocationProbe() {
   )
 }
 
-function deferStats() {
-  let resolve!: (value: StatsResult) => void
-  mocked.getStats.mockReturnValueOnce(new Promise(done => { resolve = done }))
-  return (value: StatsResult) => act(async () => resolve(value))
-}
-
 const rangeButton = (name: string) => screen.getByRole("radio", { name })
 let user: ReturnType<typeof userEvent.setup>
 
@@ -166,7 +159,7 @@ describe("总览页 · 加载", () => {
     renderPage()
     const message = await screen.findByText(EMPTY)
     const time = screen.getByText(/^更新于 /)
-    const finish = deferStats()
+    const finish = deferNextInAct(mocked.getStats).resolve
     await user.click(rangeButton("近 7 天"))
     expect(screen.getByText(EMPTY)).toBe(message)
     expect(screen.getByText(/^更新于 /)).toBe(time)
@@ -186,7 +179,7 @@ describe("总览页 · 加载", () => {
   it("连续切换保留已显示的统计，迟到的旧统计不能覆盖最新结果", async () => {
     renderPage()
     const requests = await screen.findByText("请求数")
-    const finish = deferStats()
+    const finish = deferNextInAct(mocked.getStats).resolve
     mocked.getStats.mockResolvedValue(stats({ liveInFlight: 4 }))
     await user.click(rangeButton("今天"))
     expect(screen.getByText("请求数")).toBe(requests)
@@ -194,7 +187,7 @@ describe("总览页 · 加载", () => {
     await user.click(rangeButton("近 7 天"))
     expect(screen.queryByText("显示：近 24 小时")).not.toBeInTheDocument()
 
-    await finish(stats({ liveInFlight: 99, kpi: { ...stats().kpi, total: 999 } }))
+    await finish(stats({ liveInFlight: 99, kpi: { total: 999 } }))
     expect(screen.getByText("请求数").nextElementSibling).toHaveTextContent("10")
     expect(screen.getByText("在途请求").nextElementSibling).toHaveTextContent("4")
     expect(screen.getByRole("button", { name: "刷新概览" })).toBeEnabled()
@@ -301,12 +294,12 @@ describe("总览页 · 首次使用", () => {
   })
 
   it("切换范围后迟到的历史结果不触发配置查询", async () => {
-    let finish!: (value: api.LogsResponse) => void
-    mocked.getLogs.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const history = deferred<api.LogsResponse>()
+    mocked.getLogs.mockReturnValue(history.promise)
     renderPage()
     await screen.findByText(EMPTY)
     await user.click(rangeButton("近 7 天"))
-    await act(async () => finish(noHistory))
+    await act(async () => history.resolve(noHistory))
     expect(screen.getByText(EMPTY)).toBeVisible()
     expect(mocked.getModelsWithCounts).not.toHaveBeenCalled()
   })
@@ -373,10 +366,7 @@ describe("总览页 · 有数据", () => {
   })
 
   it("混币时隐藏成本金额与成本趋势，并提示不可合计", async () => {
-    const base = stats()
-    mocked.getStats.mockResolvedValue(
-      stats({ kpi: { ...base.kpi, mixedCurrency: true } })
-    )
+    mocked.getStats.mockResolvedValue(stats({ kpi: { mixedCurrency: true } }))
     renderPage()
 
     expect(await screen.findByText("请求数")).toBeInTheDocument()
@@ -390,7 +380,6 @@ describe("总览页 · 有数据", () => {
     { scenario: "全部在途，没有分母", running: 3, failed: 0, rate: "—" },
     { scenario: "全部失败", running: 0, failed: 2, rate: "0.0%" },
   ])("$scenario 时成功率为 $rate，无成功样本的首包和 TPS 显示 —", async ({ running, failed, rate }) => {
-    const kpi = stats().kpi
     const tokens = running ? {
       promptTokens: 0,
       completionTokens: 0,
@@ -400,7 +389,6 @@ describe("总览页 · 有数据", () => {
     } : {}
     mocked.getStats.mockResolvedValue(stats({
       kpi: {
-        ...kpi,
         ...tokens,
         total: running + failed,
         success: 0,
@@ -435,7 +423,7 @@ async function startPolling(homeRange?: string) {
 }
 
 async function poll() {
-  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  await advanceTime(10_000)
   await act(async () => {})
 }
 
@@ -451,7 +439,7 @@ describe("总览页 · 刷新反馈", () => {
   })
 
   it("取数在飞时刷新图标转起来，落地后停下", async () => {
-    const finish = deferStats()
+    const finish = deferNextInAct(mocked.getStats).resolve
     renderPage()
 
     const button = screen.getByRole("button", { name: "刷新概览" })

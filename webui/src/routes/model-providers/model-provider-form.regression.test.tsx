@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import "@/i18n"
 import * as api from "@/lib/api"
 import type { ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider } from "@/lib/api"
+import { missingMetadata } from "@/test/autofill-fixtures"
+import { deferred, deferNextInAct } from "@/test/async"
+import { association as makeAssociation, model } from "@/test/routing-fixtures"
 import { PriceInput } from "./model-provider-form-dialog"
 import { useModelProviderForm } from "./use-model-provider-form"
 
@@ -18,54 +21,21 @@ const config = { key: "model_autofill_policy", value: "" }
 const onSaved = vi.fn()
 const params = {
   selectedModelId: 1,
-  models: [{
-    ID: 1,
-    Name: "gpt-test",
-    Remark: "测试模型",
-    MaxRetry: 10,
-    TimeOut: 60,
-    Strategy: "lottery",
-    Breaker: false,
-    DisplayOrder: 1,
-  }],
+  models: [model({ Remark: "测试模型", DisplayOrder: 1 })],
   providerModelsMap: {},
   loadProviderModels: vi.fn(async () => {}),
   onSaved,
 }
 
 function association(over: Partial<ModelWithProvider> = {}): ModelWithProvider {
-  return {
-    ID: 101,
-    ModelID: 1,
-    ProviderModel: "model-a",
-    ProviderID: 11,
-    ToolCall: false,
-    StructuredOutput: false,
-    Image: false,
-    WithHeader: false,
-    CustomerHeaders: {},
-    ExtraBody: null,
-    Status: true,
-    Weight: 1,
-    InputPrice: 0,
-    CacheReadPrice: 0,
-    OutputPrice: 0,
-    Currency: "CNY",
-    Peak: null,
-    ...over,
-  }
+  return makeAssociation({ ProviderModel: "model-a", ToolCall: false, Weight: 1, ...over })
 }
 
 const source = {
   source: "models.dev",
   provider: "opencode",
   provider_name: "OpenCode Zen",
-  tool_call: null,
-  structured_output: null,
-  image: null,
-  input_price: null,
-  cache_read_price: null,
-  output_price: null,
+  ...missingMetadata,
   currency: "CNY",
 }
 
@@ -73,17 +43,7 @@ function suggestion(over: Partial<ModelMetadataSuggestion>, model = "model-a"): 
   return { ...source, matched: true, model, ...over }
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>(done => { resolve = done })
-  return { promise, finish: (value: T) => act(async () => resolve(value)) }
-}
-
-function nextRequest() {
-  const request = deferred<ModelMetadataSuggestion>()
-  metadata.mockReturnValueOnce(request.promise)
-  return request.finish
-}
+const nextRequest = () => deferNextInAct(metadata).resolve
 
 let editor: ReturnType<typeof useModelProviderForm>
 
@@ -313,7 +273,7 @@ describe("关联表单 hook · 自动填写竞态回归", () => {
     untouched()
     await refresh()
     untouched()
-    await policy.finish({ ...config, value: JSON.stringify({ enabled: false }) })
+    await act(async () => policy.resolve({ ...config, value: JSON.stringify({ enabled: false }) }))
     await advance()
     expect(editor.autofill.enabled).toBe(false)
     untouched()
@@ -382,7 +342,7 @@ describe("关联表单 hook · 自动填写竞态回归", () => {
     expectDraft({ tool_call: false, input_price: 0, output_price: 0, currency: "CNY" })
     await advance()
     expect(metadata).toHaveBeenCalledWith(11, "model-b")
-    await pending.finish(suggestion({ tool_call: true, input_price: 2 }, "model-b"))
+    await act(async () => pending.resolve(suggestion({ tool_call: true, input_price: 2 }, "model-b")))
     expectDraft({ tool_call: true, input_price: 2, currency: "CNY" })
   })
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/atopos31/llmio/internal/protectedsse"
 	"github.com/tidwall/gjson"
 )
 
@@ -390,10 +391,10 @@ type Stream struct {
 	plan                *Plan
 	dst                 io.Writer
 	frame               []byte
-	lineStart           int
+	framer              protectedsse.Framer
 	tails, names, items map[string]string
 	tools               toolBindings
-	done, pendingCR     bool
+	done                bool
 	args                map[string]*strings.Builder
 	closed              map[string]bool
 	bytes               int
@@ -528,54 +529,20 @@ func (s *Stream) finishEvents() error {
 	return s.flushLanes("")
 }
 
-func splitSSELine(data []byte) (line, rest []byte) {
-	i := bytes.IndexAny(data, "\r\n")
-	if i < 0 {
-		return data, nil
-	}
-	n := i + 1
-	if data[i] == '\r' && n < len(data) && data[n] == '\n' {
-		n++
-	}
-	return data[:n], data[n:]
-}
-
-func (s *Stream) endLine() error {
-	first := s.frame[s.lineStart]
-	s.lineStart = len(s.frame)
-	if first != '\r' && first != '\n' {
-		return nil
-	}
-	if err := s.emit(); err != nil {
-		return err
-	}
-	s.frame = s.frame[:0]
-	s.lineStart = 0
-	return nil
-}
-
 func (s *Stream) Write(data []byte) (int, error) {
 	n := len(data)
 	for len(data) > 0 {
-		var part []byte
-		if s.pendingCR {
-			s.pendingCR = false
-			if data[0] == '\n' {
-				part, data = data[:1], data[1:]
-			}
-		} else {
-			part, data = splitSSELine(data)
-			s.pendingCR = len(data) == 0 && part[len(part)-1] == '\r'
-		}
-		if len(part) > 1<<20-len(s.frame) {
+		used, _ := s.framer.Next(data, false)
+		if s.framer.OverLimit() {
 			return 0, Limit
 		}
-		s.frame = append(s.frame, part...)
-		if s.pendingCR || data == nil {
-			break
-		}
-		if err := s.endLine(); err != nil {
-			return 0, err
+		s.frame = append(s.frame, data[:used]...)
+		data = data[used:]
+		if s.framer.AtBoundary() {
+			if err := s.emit(); err != nil {
+				return 0, err
+			}
+			s.frame = s.frame[:0]
 		}
 	}
 	return n, nil
@@ -586,7 +553,7 @@ func (s *Stream) emit() error {
 	var multi bool
 	frame := s.frame
 	for len(frame) > 0 {
-		line, rest := splitSSELine(frame)
+		line, rest := protectedsse.CutLine(frame)
 		frame = rest
 		line = bytes.TrimRight(line, "\r\n")
 		if b, ok := bytes.CutPrefix(line, []byte("data:")); ok {
@@ -652,11 +619,11 @@ func (s *Stream) emit() error {
 	return err
 }
 func (s *Stream) Finish() error {
-	if s.pendingCR {
-		s.pendingCR = false
-		if err := s.endLine(); err != nil {
+	if _, complete := s.framer.Next(nil, true); complete && s.framer.AtBoundary() {
+		if err := s.emit(); err != nil {
 			return err
 		}
+		s.frame = s.frame[:0]
 	}
 	if len(s.frame) > 0 {
 		return BadResponse

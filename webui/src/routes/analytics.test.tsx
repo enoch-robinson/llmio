@@ -9,11 +9,11 @@ import {
   getAuthKeysList,
   getStats,
   getStatsGranularities,
-  type GroupStat,
   type StatsQuery,
   type StatsResult,
 } from "@/lib/api"
-import { group, statsFixture } from "./analytics-test-fixtures"
+import { deferred, deferNext } from "@/test/async"
+import { group, jointGroup, statsFixture, type StatsOverrides } from "./analytics-test-fixtures"
 import {
   ANALYTICS_CACHE_TTL_MS,
   canRenderSnapshot,
@@ -72,8 +72,8 @@ const mocked = {
  * 这些是这一页对外承诺的语义，用四个状态各钉一遍。
  */
 
-function fixture(over: Partial<StatsResult> = {}): StatsResult {
-  const base = statsFixture()
+function fixture({ kpi, ...over }: StatsOverrides = {}): StatsResult {
+  const base = statsFixture({ kpi })
   return {
     ...base,
     trend: [
@@ -122,23 +122,8 @@ function fixture(over: Partial<StatsResult> = {}): StatsResult {
   }
 }
 
-function withKpi(kpi: Partial<StatsResult["kpi"]>) {
-  const stats = fixture()
-  return { ...stats, kpi: { ...stats.kpi, ...kpi } }
-}
-
 function withTotal(total: number) {
-  return withKpi({ total })
-}
-
-function deferNextStats() {
-  let release: (value: StatsResult) => void = () => {}
-  mocked.getStats.mockImplementationOnce(
-    () => new Promise<StatsResult>((resolve) => {
-      release = resolve
-    })
-  )
-  return (stats: StatsResult) => release(stats)
+  return fixture({ kpi: { total } })
 }
 
 function invalidateRange() {
@@ -303,7 +288,7 @@ describe("分析页 · ChatGPT 网关入口", () => {
 
 describe("分析页 · 空", () => {
   it("切片为空时给出去向而不是空白页", async () => {
-    mocked.getStats.mockResolvedValue(withKpi({ total: 0, success: 0, failed: 0 }))
+    mocked.getStats.mockResolvedValue(fixture({ kpi: { total: 0, success: 0, failed: 0 } }))
     renderPage()
 
     expect(await screen.findByText("所选范围内没有请求")).toBeInTheDocument()
@@ -321,7 +306,7 @@ describe("分析页 · 空", () => {
     await screen.findByText("数据加载失败")
     expect(screen.queryByTestId("snapshot-history")).not.toBeInTheDocument()
 
-    mocked.getStats.mockResolvedValue(withKpi({ total: 0, success: 0, failed: 0 }))
+    mocked.getStats.mockResolvedValue(fixture({ kpi: { total: 0, success: 0, failed: 0 } }))
     await user.click(screen.getByRole("button", { name: "重试" }))
     await screen.findByText("所选范围内没有请求")
     expect(screen.getByTestId("snapshot-history")).toBeInTheDocument()
@@ -369,7 +354,7 @@ describe("分析页 · 有数据", () => {
   })
 
   it("输入 Token 为 0 时缓存命中率显示不适用占位，而不是 0%", async () => {
-    mocked.getStats.mockResolvedValue(withKpi({ promptTokens: 0, cachedTokens: 0, cacheHitRate: 0 }))
+    mocked.getStats.mockResolvedValue(fixture({ kpi: { promptTokens: 0, cachedTokens: 0, cacheHitRate: 0 } }))
     renderPage()
 
     expect(await screen.findByText("Token 趋势")).toBeInTheDocument()
@@ -379,7 +364,7 @@ describe("分析页 · 有数据", () => {
   })
 
   it("混币时隐藏成本趋势图与金额，改为不可合计提示", async () => {
-    mocked.getStats.mockResolvedValue(withKpi({ mixedCurrency: true }))
+    mocked.getStats.mockResolvedValue(fixture({ kpi: { mixedCurrency: true } }))
     renderPage()
 
     expect(await screen.findByText("请求趋势")).toBeInTheDocument()
@@ -467,12 +452,6 @@ describe("分析页 · 有数据", () => {
 async function openModels(dimension?: string) {
   await openView("模型性能")
   if (dimension) await choose(dimension)
-}
-
-/** modelProvider 中 model 是请求名，providerModel 中则是上游模型名。
- *  JSON 契约里第一个分量仍叫 model，见 groupByRequestName 的说明。 */
-function jointGroup(model: string, provider: string, over: Partial<GroupStat> = {}): GroupStat {
-  return group(`${model} · ${provider}`, { model, provider, ...over })
 }
 
 describe("分析页 · 模型性能", () => {
@@ -690,10 +669,13 @@ describe("分析页 · 取数生命周期", () => {
     // 给"依赖身份不稳导致的第二次取数"留出触发窗口
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(mocked.getStats).toHaveBeenCalledTimes(1)
+    expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(1)
+    expect(mocked.getStatsGranularities).toHaveBeenCalledTimes(1)
+    expect(mocked.getAuthKeysList).toHaveBeenCalledTimes(1)
   })
 
   it("换范围时取消上一笔，旧响应不会盖掉新结果", async () => {
-    const releaseFirst = deferNextStats()
+    const releaseFirst = deferNext(mocked.getStats).resolve
     renderPage()
 
     await expectRequests(1)
@@ -806,7 +788,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
 
   it("切换窗口刷新中隐藏快照，成功后随新结果与新身份出现", async () => {
     await openSnapshot(111)
-    const release = deferNextStats()
+    const release = deferNext(mocked.getStats).resolve
 
     await choose("近 30 天")
     await expectRequests(2)
@@ -853,7 +835,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
   it("进入非法范围会取消在途请求，旧响应晚到也不会让快照复活", async () => {
     renderPage()
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
-    const release = deferNextStats()
+    const release = deferNext(mocked.getStats).resolve
     await choose("近 7 天")
     await expectRequests(2)
     const pendingSignal = mocked.getStats.mock.calls[1][1] as AbortSignal
@@ -973,6 +955,25 @@ describe("分析页 · 请求预算与缓存", () => {
     expect(screen.queryByText(/可能已过期/)).not.toBeInTheDocument()
   })
 
+  it("密钥请求失败时，分桶仍只提供自动和服务端返回的档位", async () => {
+    mocked.getAuthKeysList.mockRejectedValue(new Error("keys 失败"))
+    mocked.getStatsGranularities.mockResolvedValue(["15m"])
+    renderPage()
+
+    await user.click(await screen.findByLabelText("分桶粒度"))
+    expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["自动", "15m"])
+  })
+
+  it("粒度请求失败时仍可按密钥筛选", async () => {
+    mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
+    renderPage()
+    await screen.findByText("请求趋势")
+
+    expect(screen.queryByLabelText("分桶粒度")).not.toBeInTheDocument()
+    await selectFilter("密钥", "dev-key")
+    await waitFor(() => expect(queries().some(q => q.key_id === "3")).toBe(true))
+  })
+
   it("粒度与密钥选项请求失败只降级，不遮挡主数据", async () => {
     mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
     mocked.getAuthKeysList.mockRejectedValue(new Error("keys 失败"))
@@ -1036,20 +1037,19 @@ describe("分析页 · 慢选项请求", () => {
     await selectFilter("状态", "成功")
     await expectSnapshotTotal(222)
 
-    let releaseUniverse: (value: StatsResult) => void = () => {}
+    let universe: ReturnType<typeof deferred<StatsResult>>
     let universeSignal: AbortSignal | undefined
     mocked.getStats.mockImplementation((q, signal) => {
       if (q?.status === "success") return Promise.resolve(withTotal(333))
       universeSignal = signal
-      return new Promise<StatsResult>((resolve) => {
-        releaseUniverse = resolve
-      })
+      universe = deferred<StatsResult>()
+      return universe.promise
     })
     await choose("近 7 天")
     await expectSnapshotTotal(333)
     return {
       view,
-      release: releaseUniverse,
+      release: universe!.resolve,
       signal: universeSignal,
     }
   }

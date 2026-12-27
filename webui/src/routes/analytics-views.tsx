@@ -1,18 +1,11 @@
 import { Fragment } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
 import { ArrowDown, ArrowUp, ArrowUpRight, ChevronsUpDown } from "lucide-react"
 
-import { FirstChunkHistogram } from "@/components/charts/trend-charts"
+import { ErrorTrendChart, FirstChunkHistogram } from "@/components/charts/trend-charts"
 import { Panel } from "@/components/panel"
 import { StatusMark } from "@/components/status-mark"
-import {
-  ChartContainer,
-  ChartTooltip,
-  ChartTooltipContent,
-  type ChartConfig,
-} from "@/components/ui/chart"
 import {
   Table,
   TableBody,
@@ -48,8 +41,6 @@ import {
   type ModelSortKey,
 } from "@/lib/analytics"
 import {
-  bucketLabelFormatter,
-  compactNumber,
   formatCost,
   formatDurationMs,
   formatNumber,
@@ -483,43 +474,6 @@ export function ErrorsView({ stats }: { stats: StatsResult }) {
         )}
       </Panel>
     </div>
-  )
-}
-
-/** 失败时间序列。单序列不需要图例——标题已经说明了它是什么。 */
-function ErrorTrendChart({ data }: { data: StatsResult["errorTrend"] }) {
-  const { t } = useTranslation("analytics")
-  // 标签格式（要不要带日期）由序列本身判定，与请求趋势图同一套规则
-  const label = bucketLabelFormatter(data)
-  const config = { error: { label: t("errors.columns.count") } } satisfies ChartConfig
-
-  return (
-    <ChartContainer config={config} className="aspect-auto h-[180px] w-full">
-      <BarChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
-        <CartesianGrid vertical={false} stroke="var(--border)" strokeWidth={1} />
-        <XAxis
-          dataKey="ts"
-          tickLine={false}
-          axisLine={false}
-          tickMargin={8}
-          minTickGap={24}
-          tickFormatter={(v: number) => label(v)}
-        />
-        <YAxis
-          tickLine={false}
-          axisLine={false}
-          width={36}
-          allowDecimals={false}
-          tickFormatter={(v: number) => compactNumber(v)}
-        />
-        <ChartTooltip
-          content={
-            <ChartTooltipContent labelFormatter={(v) => label(Number(v))} />
-          }
-        />
-        <Bar dataKey="error" fill="var(--series-8)" maxBarSize={24} radius={[4, 4, 0, 0]} />
-      </BarChart>
-    </ChartContainer>
   )
 }
 

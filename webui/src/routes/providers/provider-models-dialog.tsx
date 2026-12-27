@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ClipboardCopy } from "lucide-react"
 import { toast } from "sonner"
@@ -8,7 +8,8 @@ import { Input } from "@/components/ui/input"
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog"
-import { getProviderModels, type ProviderModel } from "@/lib/api"
+import { getProviderModels } from "@/lib/api"
+import { useResource } from "@/lib/use-resource"
 import { copyToClipboard } from "@/lib/utils"
 
 type ModelsProps = {
@@ -19,24 +20,17 @@ type ModelsProps = {
 
 export function ProviderModelsDialog({ id, name, close }: ModelsProps) {
   const { t } = useTranslation(["providers", "common"])
-  const [models, setModels] = useState<ProviderModel[]>()
+  const load = useCallback(() => getProviderModels(id), [id])
+  const report = useCallback((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    toast.error(t("toast.fetch_model_failed", { message }))
+  }, [t])
+  const { data, error } = useResource(load, { keep: "loading", report })
+  const models = error === undefined ? data : []
   const [search, setSearch] = useState("")
   const term = search.trim().toLowerCase()
   const matches = term ? models?.filter(model => model.id.toLowerCase().includes(term)) : models
   const placeholder = t("models_dialog.search_placeholder")
-
-  useEffect(() => {
-    let active = true
-    getProviderModels(id).then(data => {
-      if (active) setModels(data)
-    }).catch(error => {
-      if (!active) return
-      const message = error instanceof Error ? error.message : String(error)
-      toast.error(t("toast.fetch_model_failed", { message }))
-      setModels([])
-    })
-    return () => { active = false }
-  }, [id, t])
 
   async function copy(name: string) {
     try {

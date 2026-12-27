@@ -64,13 +64,10 @@ func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, 
 }
 
 func relayContext(ctx context.Context, body string) (*gin.Context, *httptest.ResponseRecorder) {
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
 	ctx = context.WithValue(ctx, consts.ContextKeyAllowAllModel, true)
-	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	c.Request.Header.Set("Content-Type", "application/json")
-	return c, w
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return handlerContext(req)
 }
 
 func doChatRequest(t *testing.T) *httptest.ResponseRecorder {

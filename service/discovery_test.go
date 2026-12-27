@@ -92,6 +92,31 @@ func TestDiscoveryMixedPoolLimits(t *testing.T) {
 	}
 }
 
+func TestDiscoveryAnthropicDefaultPool(t *testing.T) {
+	manager := modelmeta.NewManager()
+	policy := models.ModelAutofillPolicy{}
+	for _, tc := range []struct {
+		name       string
+		prefer     *bool
+		structured bool
+	}{
+		{"legacy prefers direct", nil, true},
+		{"prefer direct", new(true), true},
+		{"weighted mix", new(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := []discoveryRoute{
+				{ProviderType: consts.StyleOpenAI, PreferDirect: tc.prefer, Image: true, ToolCall: true},
+				{ProviderType: consts.StyleAnthropic, StructuredOutput: true},
+			}
+			got := aggregateDiscovery(routes, consts.StyleAnthropic, manager, policy)
+			if got.StructuredOutput != tc.structured || !got.Image || got.ToolCall {
+				t.Fatalf("structured=%t image=%t tools=%t", got.StructuredOutput, got.Image, got.ToolCall)
+			}
+		})
+	}
+}
+
 func TestDiscoveryResponsesWithSubscription(t *testing.T) {
 	routes := []discoveryRoute{{ProviderType: consts.StyleChatGPT}, {ProviderType: consts.StyleOpenAIRes, Image: true}}
 	for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes} {

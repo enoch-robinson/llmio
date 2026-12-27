@@ -12,6 +12,7 @@
   "no_associations_filtered": "当前筛选条件暂无关联",
   "load_failed_models": "模型与提供商加载失败",
   "load_failed_associations": "关联列表加载失败",
+  "load_failed_status": "近期记录加载失败",
   "retry": "重试",
   "filters": {
     "search": "搜索",

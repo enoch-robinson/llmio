@@ -33,17 +33,8 @@ export async function getModelProviders(modelId: number): Promise<ModelWithProvi
   return apiRequest(`/model-providers?model_id=${modelId}`);
 }
 
-export async function getModelProviderStatus(
-  providerId: number,
-  modelName: string,
-  providerModel: string
-): Promise<boolean[]> {
-  const params = new URLSearchParams({
-    provider_id: providerId.toString(),
-    model_name: modelName,
-    provider_model: providerModel
-  });
-  return apiRequest(`/model-providers/status?${params.toString()}`);
+export async function getModelProviderStatuses(modelId: number): Promise<Record<number, boolean[]>> {
+  return apiRequest(`/model-providers/status?model_id=${modelId}`);
 }
 
 type AssociationPayload<Policy extends TierPolicy | "" = TierPolicy> = {
@@ -56,6 +47,7 @@ type AssociationPayload<Policy extends TierPolicy | "" = TierPolicy> = {
   structured_output: boolean;
   image: boolean;
   with_header: boolean;
+  backup: boolean;
   customer_headers: Record<string, string>;
   extra_body: Record<string, unknown>;
   weight: number;
@@ -73,7 +65,7 @@ export async function createModelProvider(association: AssociationPayload): Prom
 
 export async function updateModelProvider(
   id: number,
-  association: Partial<AssociationPayload<TierPolicy | "">>
+  association: AssociationPayload<TierPolicy | "">
 ): Promise<ModelWithProvider> {
   return sendJson(`/model-providers/${id}`, "PUT", association);
 }

@@ -3,7 +3,6 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,38 +12,12 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
-
-func TestMain(m *testing.M) {
-	gin.SetMode(gin.TestMode)
-	m.Run()
-}
 
 func newCtx(t *testing.T, rawQuery string) *gin.Context {
 	t.Helper()
-	c, _ := jsonCtx(t, http.MethodGet, "/api/metrics/stats?"+rawQuery, nil)
+	c, _ := handlerContext(jsonRequest(t, http.MethodGet, "/api/metrics/stats?"+rawQuery, nil))
 	return c
-}
-
-func setupHandlerDB(t *testing.T, tables ...any) {
-	t.Helper()
-	if len(tables) == 0 {
-		tables = []any{&models.ChatLog{}}
-	}
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "handler.db")), &gorm.Config{})
-	requireNoError(t, err)
-	prev := models.DB
-	t.Cleanup(func() {
-		models.DB = prev
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	requireNoError(t, db.AutoMigrate(tables...))
-	models.DB = db
 }
 
 func checkHandlerValue[T any](t *testing.T, field string, got, want T) {
@@ -173,14 +146,14 @@ func TestParseStatsFilterAcceptsAllGranularities(t *testing.T) {
 }
 
 func TestStatsHandler(t *testing.T) {
-	setupHandlerDB(t)
+	setupHandlerDB(t, &models.ChatLog{})
 	base := time.Now().Add(-time.Hour).Truncate(time.Minute)
 	rows := []models.ChatLog{
 		{CreatedAt: base, Status: consts.StatusSuccess, Name: "gpt-4o", ProviderName: "p1", Currency: "CNY"},
 		{CreatedAt: base.Add(time.Minute), Status: consts.StatusError, Name: "claude", ProviderName: "p2", Error: "status: 429, body: rate limited", Currency: "CNY"},
 	}
 	for i := range rows {
-		requireNoError(t, models.DB.Create(&rows[i]).Error)
+		insertFixture(t, &rows[i])
 	}
 	var data struct {
 		KPI    struct{ Total, Success, Failed int64 }
@@ -201,7 +174,7 @@ func TestStatsHandler(t *testing.T) {
 }
 
 func TestStatsLiveCountIndependentOfHistory(t *testing.T) {
-	setupHandlerDB(t)
+	setupHandlerDB(t, &models.ChatLog{})
 	const id = 333
 	requireNoError(t, service.BeginLogAt(id, models.ChatLog{Name: "live"}))
 	t.Cleanup(func() { service.AbandonLog(id) })
@@ -219,12 +192,12 @@ func TestStatsLiveCountIndependentOfHistory(t *testing.T) {
 }
 
 func TestStatsHandlerBadRequest(t *testing.T) {
-	setupHandlerDB(t)
+	setupHandlerDB(t, &models.ChatLog{})
 	checkAPI(t, Stats, http.MethodGet, "/api/metrics/stats?granularity=bogus", nil, 400, nil)
 }
 
 func TestStatsHandlerInternalError(t *testing.T) {
-	setupHandlerDB(t)
+	setupHandlerDB(t, &models.ChatLog{})
 	requireNoError(t, models.DB.Exec("DROP TABLE chat_logs").Error)
 	msg := checkAPI(t, Stats, http.MethodGet, "/api/metrics/stats", nil, 500, nil)
 	if !strings.Contains(msg, "Failed to compute stats") {

@@ -58,17 +58,19 @@ func TestSQLiteDSN(t *testing.T) {
 func TestInitWALIsPersistentAndReported(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal-persist.db")
 
-	t.Setenv(WALEnv, "true")
-	Init(context.Background(), path)
-	closeCurrentDBOnCleanup(t)
+	start := func(enabled string) {
+		t.Helper()
+		t.Setenv(WALEnv, enabled)
+		Init(context.Background(), path)
+		t.Cleanup(func() { closeTestDB(DB) })
+	}
+	start("true")
 	if !WALEnabled() || JournalMode != "wal" {
 		t.Fatalf("开关打开后库没进 WAL：journal_mode=%q", JournalMode)
 	}
 
-	closeCurrentDB(t)
-	t.Setenv(WALEnv, "false")
-	Init(context.Background(), path)
-	closeCurrentDBOnCleanup(t)
+	closeTestDB(DB)
+	start("false")
 	if !WALEnabled() {
 		t.Fatalf("WAL 是库的属性，撤掉开关后不该退回 delete：journal_mode=%q", JournalMode)
 	}
@@ -100,12 +102,8 @@ func TestWALReadTransactionDoesNotBlockWriter(t *testing.T) {
 			writeDSN := dsn + "&_pragma=busy_timeout(" + strconv.Itoa(busyMS) + ")"
 
 			setup := openWALTestDB(t, dsn)
-			if err := setup.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`).Error; err != nil {
-				t.Fatalf("建表失败：%v", err)
-			}
-			if err := setup.Exec(`INSERT INTO t (v) VALUES ('seed')`).Error; err != nil {
-				t.Fatalf("种子行写入失败：%v", err)
-			}
+			execFixture(t, setup, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`)
+			execFixture(t, setup, `INSERT INTO t (v) VALUES ('seed')`)
 
 			// 读连接：开事务后把结果集挂住不关，读事务一直在这个连接上。
 			// WAL 下它持的是快照（read mark）而不是文件锁，所以挡不住写者。
@@ -169,10 +167,6 @@ func openWALTestDB(t *testing.T, dsn string) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开测试库失败：%v", err)
 	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	closeOnCleanup(t, db)
 	return db
 }

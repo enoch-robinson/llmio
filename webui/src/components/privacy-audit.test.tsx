@@ -1,5 +1,6 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { deferNextInAct } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import type { PrivacyEvent } from '@/lib/privacy'
 import { copyMarkedAudits, linkedHits } from '@/lib/privacy-audit-copy'
@@ -222,8 +223,8 @@ it('keeps ambiguous legacy paths and different fields separate and pairs repeate
 })
 
 it('cancels marked copy when the last flag is removed during original loading', async () => {
-  let resolve!: (value: unknown) => void
-  request.mockReturnValueOnce(new Promise(done => { resolve = done })).mockResolvedValueOnce({})
+  const original = deferNextInAct(request)
+  request.mockResolvedValueOnce({})
   render(<AuditHits row={{ ...linked, false_positives: [2] }} />)
   fireEvent.click(screen.getByText('接口密钥 × 2'))
   optIn()
@@ -232,7 +233,7 @@ it('cancels marked copy when the last flag is removed during original loading', 
   fireEvent.click(screen.getByText('undoFeedback'))
   await screen.findByText('copyCancelled')
   expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true)
-  await act(async () => resolve([sample]))
+  await original.resolve([sample])
   expect(writeText).not.toHaveBeenCalled()
 })
 
@@ -387,8 +388,7 @@ it('reports masked fallback on API failure or misaligned results, but does not b
 })
 
 it.each(['switch', 'unmount'])('cancels on %s and ignores duplicate clicks', async mode => {
-  let resolve!: (value: unknown) => void
-  request.mockReturnValueOnce(new Promise(done => { resolve = done }))
+  const original = deferNextInAct(request)
   const view = render(<AuditHits row={row} />)
   optIn()
   fireEvent.click(screen.getByText('copyAllAgent'))
@@ -397,7 +397,7 @@ it.each(['switch', 'unmount'])('cancels on %s and ignores duplicate clicks', asy
   if (mode === 'switch') view.rerender(<AuditHits row={{ ...row, trace: 'next' }} />)
   else view.unmount()
   expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true)
-  await act(async () => resolve([sample, sample, sample]))
+  await original.resolve([sample, sample, sample])
   expect(writeText).not.toHaveBeenCalled()
 })
 

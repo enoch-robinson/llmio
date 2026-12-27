@@ -13,7 +13,7 @@ import {
 import { getAuthKeysList } from "@/lib/api";
 import { getQuickstartModels, type QuickstartFormat as ApiFormat } from "@/lib/quickstart";
 import { cn, copyToClipboard } from "@/lib/utils";
-import { useCatalog } from "./auth-keys-catalog";
+import { useKeyedResource } from "@/lib/use-resource";
 import { toast } from "sonner";
 import { Copy, Check } from "lucide-react";
 import { useTheme } from "@/components/theme-provider";
@@ -247,10 +247,10 @@ export default function Quickstart() {
   const [stream, setStream] = useState(false);
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedKeyId, setSelectedKeyId] = useState<number>();
-  const keyState = useCatalog(getAuthKeysList, usableKeys, console.error);
+  const keyState = useKeyedResource(getAuthKeysList, usableKeys, console.error);
   const keys = keyState.data ?? [];
   const keyId = selectedKeyId ?? keys[0]?.id;
-  const models = useCatalog(getQuickstartModels, keyId, console.error);
+  const models = useKeyedResource(getQuickstartModels, keyId, console.error);
   const formatModels = models.data?.[apiFormat] ?? [];
   const currentModel = formatModels.includes(selectedModel) ? selectedModel : formatModels[0] ?? "";
 

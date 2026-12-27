@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
 )
 
 // 接线的测试。翻译本身（逐字段映射、有损记账）在 bridge 包里测；这里只测属于本层的
@@ -71,6 +73,64 @@ func TestPoolFor(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("pool=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestrictRoutesDirectPreference(t *testing.T) {
+	meta := ProvidersWithMeta{
+		ProviderMap: map[uint]models.Provider{
+			1: {Type: consts.StyleOpenAI},
+			2: {Type: consts.StyleAnthropic},
+			3: {Type: consts.StyleChatGPT},
+		},
+		ModelWithProviderMap: map[uint]models.ModelWithProvider{
+			11: {ProviderID: 1},
+			12: {ProviderID: 2},
+			13: {ProviderID: 3},
+		},
+		WeightItems:       map[uint]int{12: 4, 13: 7},
+		BackupWeightItems: map[uint]int{11: 2},
+	}
+	for _, tc := range []struct {
+		name    string
+		allowed []uint
+		prefer  *bool
+		primary map[uint]int
+		backup  map[uint]int
+	}{
+		{
+			name:    "direct backup retains subscription",
+			allowed: []uint{11, 12, 13},
+			primary: map[uint]int{13: 7},
+			backup:  map[uint]int{11: 2},
+		},
+		{
+			name:    "denied direct cannot displace converter",
+			allowed: []uint{12, 13},
+			prefer:  new(true),
+			primary: map[uint]int{12: 4, 13: 7},
+		},
+		{
+			name:    "weighted mix still respects permissions",
+			allowed: []uint{11, 12},
+			prefer:  new(false),
+			primary: map[uint]int{12: 4},
+			backup:  map[uint]int{11: 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := privacy.Default()
+			cfg.Policies[0].Mode = "enforce"
+			cfg.Policies[0].Associations = tc.allowed
+			engine, err := privacy.Compile(cfg, 1)
+			requireNoError(t, err)
+			routes := deepCopyProvidersWithMeta(&meta)
+			routes.preferDirect = tc.prefer
+			requireNoError(t, restrictRoutes(routes, engine.MatchRequest(1, "m"), consts.StyleOpenAI))
+			if !maps.Equal(routes.WeightItems, tc.primary) || !maps.Equal(routes.BackupWeightItems, tc.backup) {
+				t.Fatalf("primary=%v backup=%v", routes.WeightItems, routes.BackupWeightItems)
 			}
 		})
 	}

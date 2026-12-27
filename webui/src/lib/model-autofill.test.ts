@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest"
 
+import { draft, suggestion } from "@/test/autofill-fixtures"
 import type { ModelMetadataCandidate, ModelMetadataSuggestion } from "@/lib/api"
 import {
   AUTOFILL_FIELDS,
@@ -27,32 +28,10 @@ type Options = {
   currencyEdited?: boolean
 }
 
-function suggestion(fields: Suggestion = {}): ModelMetadataSuggestion {
-  return {
-    matched: true,
-    tool_call: null,
-    structured_output: null,
-    image: null,
-    input_price: null,
-    cache_read_price: null,
-    output_price: null,
-    ...fields,
-  }
-}
-
 function compute(fields: Suggestion, options: Options = {}) {
   return computeAutofill({
     suggestion: suggestion(fields),
-    current: {
-      tool_call: false,
-      structured_output: false,
-      image: false,
-      input_price: 0,
-      cache_read_price: 0,
-      output_price: 0,
-      currency: "CNY",
-      ...options.current,
-    },
+    current: draft(options.current),
     edited: new Set(options.edited),
     policy: { overwrite: options.overwrite ?? false },
     trigger: options.trigger ?? "auto",

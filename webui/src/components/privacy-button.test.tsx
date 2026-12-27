@@ -1,9 +1,10 @@
-import { act, render, screen, within } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import privacy from '@/i18n/locales/zh-CN/privacy.json'
+import { deferNextInAct } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import { PrivacyButton } from './privacy-button'
 
@@ -111,15 +112,14 @@ it('单项发布迟到仍刷新覆盖率，不丢弃重开的草稿', async () =
   const config = { policies: [], destinations: [] }
   const trigger = await openKey(config, 7, [], refresh)
   await chooseMode('enforce')
-  let finish!: () => void
-  request.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+  const publish = deferNextInAct<void>(request)
   await user.click(screen.getByRole('button', { name: 'publish' }))
   await user.keyboard('{Escape}')
   await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'leaveDraft' }))
   request.mockResolvedValueOnce({ config, version: 7, routes: [] })
   await user.click(trigger)
   await chooseMode('observe')
-  await act(async () => finish())
+  await publish.resolve()
   expect(refresh).toHaveBeenCalledOnce()
   expect(screen.getByRole('combobox', { name: 'mode' })).toHaveTextContent('observe')
   await user.keyboard('{Escape}')

@@ -178,10 +178,10 @@ curl -X POST http://localhost:7070/api/models \
 | 路径 | 方法 | 功能 |
 |---|---|---|
 | `/api/model-providers` | GET | 列表，必须提供 `model_id` 查询参数。 |
-| `/api/model-providers/status` | GET | 查询一条关联最近 10 次请求的成功/失败状态。需要 `provider_id`、`model_name`、`provider_model`。 |
+| `/api/model-providers/status` | GET | 传 `model_id` 批量查询，返回以关联 ID 为键的对象，如 `{"7":[true,false],"8":[]}`。单条查询仍传 `provider_id`、`model_name`、`provider_model`，直接返回数组。两种方式均取最近 10 条非运行中记录，按时间从早到晚排列。 |
 | `/api/model-providers/metadata` | GET | 返回模型能力与价格建议。需要 `provider_id`、`provider_model`。 |
 | `/api/model-providers` | POST | 创建。 |
-| `/api/model-providers/:id` | PUT | 更新。 |
+| `/api/model-providers/:id` | PUT | 请提交完整配置。省略能力标记、`backup`、价格、请求头或额外请求体会重置相应值；省略 `peak` 或传 `null` 会清空条款。 |
 | `/api/model-providers/:id/status` | PATCH | 启用或停用。 |
 | `/api/model-providers/:id` | DELETE | 删除。 |
 

@@ -1,10 +1,7 @@
 package handler
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,32 +19,6 @@ func setupPeakHandlerDB(t *testing.T) {
 	t.Cleanup(service.InvalidatePeakCalendar)
 }
 
-func jsonCtx(t *testing.T, method, target string, body any) (*gin.Context, *httptest.ResponseRecorder) {
-	t.Helper()
-	var buf bytes.Buffer
-	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			t.Fatalf("encode body: %v", err)
-		}
-	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(method, target, &buf)
-	c.Request.Header.Set("Content-Type", "application/json")
-	return c, w
-}
-
-func decodeEnvelope(t *testing.T, w *httptest.ResponseRecorder, out any) {
-	t.Helper()
-	if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
-		t.Fatalf("unmarshal response: %v body=%s", err, w.Body.String())
-	}
-}
-
-func withPathParam(c *gin.Context, key, value string) {
-	c.Params = gin.Params{{Key: key, Value: value}}
-}
-
 func offlineHolidays(t *testing.T) {
 	t.Helper()
 	prev := service.HolidaySourceURLs
@@ -60,30 +31,6 @@ const (
 	previewPath  = calendarPath + "/preview"
 	syncPath     = calendarPath + "/holidays/sync"
 )
-
-func checkAPI(t *testing.T, fn gin.HandlerFunc, method, path string, body any, code int, data any) string {
-	t.Helper()
-	c, w := jsonCtx(t, method, path, body)
-	if raw, ok := body.([]byte); ok {
-		c.Request = httptest.NewRequest(method, path, bytes.NewReader(raw))
-		c.Request.Header.Set("Content-Type", "application/json")
-	}
-	fn(c)
-	env := struct {
-		Code    int
-		Message string
-		Data    any
-	}{Data: data}
-	decodeEnvelope(t, w, &env)
-	status := http.StatusOK
-	if code >= 500 {
-		status = code
-	}
-	if w.Code != status || env.Code != code {
-		t.Fatalf("%s %s: want HTTP %d code %d, got HTTP %d %s", method, path, status, code, w.Code, w.Body.String())
-	}
-	return env.Message
-}
 
 func TestGetPeakCalendarHandler(t *testing.T) {
 	setupPeakHandlerDB(t)
@@ -256,11 +203,10 @@ func TestSyncPeakHolidaysHandler(t *testing.T) {
 func TestSyncPeakHolidaysHandlerDefaultYear(t *testing.T) {
 	setupPeakHandlerDB(t)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		year := strings.TrimSuffix(filepath.Base(r.URL.Path), ".json")
 		_, _ = w.Write([]byte(`{"year":` + year + `,"days":[{"date":"` + year + `-01-01","name":"元旦","isOffDay":true}]}`))
-	}))
-	defer srv.Close()
+	})
 
 	prev := service.HolidaySourceURLs
 	service.HolidaySourceURLs = []string{srv.URL + "/%d.json"}
@@ -286,12 +232,9 @@ func TestUpdateConfigByKeyInvalidatesPeakCache(t *testing.T) {
 	checkAPI(t, GetPeakCalendar, http.MethodGet, calendarPath, nil, 200, nil)
 	cfg := models.DefaultPeakCalendar()
 	cfg.Timezone = "UTC"
-	raw, err := json.Marshal(cfg)
-	requireNoError(t, err)
-	c, w := jsonCtx(t, http.MethodPut, "/api/config/"+models.KeyPeakCalendar, gin.H{"value": string(raw)})
-	withPathParam(c, "key", models.KeyPeakCalendar)
-	UpdateConfigByKey(c)
-	checkHandlerValue(t, "写入配置", w.Code, http.StatusOK)
+	req := jsonRequest(t, http.MethodPut, "/api/config/"+models.KeyPeakCalendar, gin.H{"value": string(marshalJSON(t, cfg))})
+	w := callHandler(UpdateConfigByKey, req, gin.Param{Key: "key", Value: models.KeyPeakCalendar})
+	checkEnvelope(t, req.RequestURI, w, 200, 200, nil)
 	checkHandlerValue(t, "缓存失效", service.GetPeakCalendar(t.Context()).Timezone, "UTC")
 }
 
@@ -321,6 +264,68 @@ func requireAssociationPeak(t *testing.T, row models.ModelWithProvider, provider
 	}
 }
 
+func TestModelProviderRejectsInvalidPeakTerms(t *testing.T) {
+	setupPeakHandlerDB(t)
+	seed := createAssociation(t, associationPeakBody("original", 0.25))
+	for _, tc := range []struct {
+		name       string
+		enabled    bool
+		start, end string
+		days       []int
+	}{
+		{"invalid start", true, "25:00", "08:00", nil},
+		{"invalid end", true, "08:00", "24:01", nil},
+		{"same time", true, "08:00", "08:00", nil},
+		{"invalid weekday", true, "08:00", "20:00", []int{7}},
+		{"disabled", false, "08:00", "08:00", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			terms := models.PeakTerms{Enabled: tc.enabled, Periods: []models.PeakPeriod{
+				{Start: tc.start, End: tc.end, Days: tc.days, Multiplier: 2},
+			}}
+			fields := map[string]any{"model_id": 1, "provider_id": 2, "provider_name": "changed", "weight": 7, "peak": terms}
+			checkAPI(t, PreviewPeakTerms, http.MethodPost, previewPath, terms, 400, nil)
+			t.Run("POST", func(t *testing.T) {
+				postAssociation(t, fields, 400, nil)
+				var count int64
+				requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Count(&count).Error)
+				if count != 1 {
+					t.Fatalf("拒绝创建后应只有原关联，实得 %d 条", count)
+				}
+			})
+			t.Run("PUT", func(t *testing.T) {
+				row := updateAssociation(t, seed.ID, fields, 400)
+				requireAssociationPeak(t, row, "original", 0.25)
+				if row.Weight != 1 {
+					t.Fatalf("拒绝更新后权重变为 %d", row.Weight)
+				}
+			})
+		})
+	}
+}
+
+func TestModelProviderPeakCompatibility(t *testing.T) {
+	setupPeakHandlerDB(t)
+	created := createAssociation(t, map[string]any{"model_id": 1, "provider_id": 2, "provider_name": "plain", "peak": nil})
+	if storedAssociation(t, created.ID).Peak != nil {
+		t.Fatal("创建时 peak 为 null 不应生成条款")
+	}
+
+	legacy := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
+		{Start: "08:00", End: "08:00", Multiplier: 2},
+	}}
+	overnight := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
+		{Start: "22:00", End: "06:00", Multiplier: 0.5},
+	}}
+	for _, replacement := range []*models.PeakTerms{nil, &overnight} {
+		seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, Weight: 3, Peak: &legacy}
+		insertFixture(t, &seed)
+		row := updateAssociation(t, seed.ID, map[string]any{"peak": replacement}, http.StatusOK)
+		checkHandlerValue(t, "替换旧峰谷条款", row.Peak, replacement)
+		checkHandlerValue(t, "省略权重", row.Weight, 3)
+	}
+}
+
 func TestCreateModelProviderKeepsPeakTerms(t *testing.T) {
 	setupPeakHandlerDB(t)
 
@@ -332,7 +337,7 @@ func TestUpdateModelProviderKeepsPeakTerms(t *testing.T) {
 	setupPeakHandlerDB(t)
 
 	seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o"}
-	requireNoError(t, models.DB.Create(&seed).Error)
+	insertFixture(t, &seed)
 	row := updateAssociation(t, seed.ID, associationPeakBody("gpt-4o-mini", 1.5), http.StatusOK)
 	requireAssociationPeak(t, row, "gpt-4o-mini", 1.5)
 }
@@ -346,7 +351,7 @@ func TestUpdateModelProviderClearsPeakTerms(t *testing.T) {
 				{Name: "夜间", Start: "00:30", End: "08:30", Multiplier: 0.25},
 			}},
 		}
-		requireNoError(t, models.DB.Create(&seed).Error)
+		insertFixture(t, &seed)
 		row := updateAssociation(t, seed.ID, fields, http.StatusOK)
 		if row.Peak != nil {
 			t.Fatalf("更新 %v 后仍保留旧条款：%+v", fields, row.Peak)

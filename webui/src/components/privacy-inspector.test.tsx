@@ -1,6 +1,7 @@
-import { act, render, screen, within } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { deferNextInAct } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import type { Config, Preview, Scope } from '@/lib/privacy'
 import { Inspector } from './privacy-inspector'
@@ -207,10 +208,9 @@ it.each([
 
 it('cancels on edit, draft changes and unmount, ignoring late responses even when input is restored', async () => {
   const user = userEvent.setup()
-  let finish!: (value: Preview) => void
   request.mockResolvedValueOnce({ action: 'warn', eligible: [1] })
-    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    .mockResolvedValueOnce({ action: 'pass', eligible: [1] })
+  const comparison = deferNextInAct<Preview>(request)
+  request.mockResolvedValueOnce({ action: 'pass', eligible: [1] })
     .mockImplementation(() => new Promise(() => {}))
   const { rerender, unmount } = render(<Inspector {...props} />)
   const field = screen.getByRole('textbox')
@@ -223,7 +223,7 @@ it('cancels on edit, draft changes and unmount, ignoring late responses even whe
   expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true)
   await user.type(field, 'a')
   await user.click(button('try'))
-  await act(async () => finish({ action: 'block' }))
+  await comparison.resolve({ action: 'block' })
   expect(screen.getByText('outbound.noRewrite')).toBeVisible()
   expect(screen.queryByText('verdict.block')).toBeNull()
   await user.click(button(/outbound.compare/))

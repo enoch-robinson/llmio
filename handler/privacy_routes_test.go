@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -104,8 +103,7 @@ func TestPrivacyCoverage(t *testing.T) {
 	requireNoError(t, db.Create(&keys).Error)
 	cfg.Policies[0].Bind.Keys = []uint{keys[0].ID}
 	publish(t, cfg)
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
+	r := privacyRouter()
 	for _, tc := range []struct {
 		scope, path string
 		want        int64
@@ -118,8 +116,7 @@ func TestPrivacyCoverage(t *testing.T) {
 		{"association_ids", "1.conditional", 1},
 		{"provider_ids", "1.enforce", 0},
 	} {
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/coverage?scope="+tc.scope, nil))
+		w := serveRequest(r, httptest.NewRequest("GET", "/api/privacy/coverage?scope="+tc.scope, nil))
 		body := w.Body.String()
 		v := gjson.Get(body, "data.items."+tc.path)
 		if w.Code != 200 || !v.Exists() || v.Int() != tc.want || strings.Contains(body, "sensitive-key") || strings.Contains(body, "sk-test") {
@@ -156,27 +153,21 @@ func TestPrivacyRouteBinding(t *testing.T) {
 	if w.Code != 503 || calls.Load() != 1 {
 		t.Error("unauthorized route received the request")
 	}
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest("GET", "/api/privacy/policies", nil))
+	r := privacyRouter()
+	w = serveRequest(r, httptest.NewRequest("GET", "/api/privacy/policies", nil))
 	if w.Code != 200 || gjson.Get(w.Body.String(), "data.routes.0.id").Uint() != uint64(link.ID) || strings.Contains(w.Body.String(), "sk-test") {
 		t.Errorf("missing or unsafe route choices: %d", w.Code)
 	}
 	preview := func(id uint, action string) {
 		t.Helper()
-		payload, _ := json.Marshal(gin.H{"config": cfg, "sample": sampleChat, "model": "m-test", "document": true, "association_id": id})
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		w := privacyPreview(t, r, gin.H{"config": cfg, "sample": sampleChat, "model": "m-test", "document": true, "association_id": id})
 		if w.Code != 200 || gjson.Get(w.Body.String(), "data.action").Str != action || strings.Contains(w.Body.String(), sampleAddress) {
 			t.Errorf("preview HTTP %d, action=%s want %s", w.Code, gjson.Get(w.Body.String(), "data.action").Str, action)
 		}
 	}
 	checkSettings := func(id uint, action string) {
 		t.Helper()
-		payload, _ := json.Marshal(gin.H{"config": cfg, "settings_only": true, "model": "m-test", "association_id": id})
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		w := privacyPreview(t, r, gin.H{"config": cfg, "settings_only": true, "model": "m-test", "association_id": id})
 		body := w.Body.String()
 		if w.Code != 200 || gjson.Get(body, "data.action").Str != action || gjson.Get(body, "data.masked").Exists() ||
 			(id != 0 && (gjson.Get(body, "data.restore_allowed").Type != gjson.False || gjson.Get(body, "data.policies.0").Str != p.Name)) {
@@ -219,10 +210,11 @@ func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 	}
 	router := gin.New()
 	router.PUT("/links/:id", UpdateModelProvider)
-	w = httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest("PUT", fmt.Sprintf("/links/%d", link.ID), strings.NewReader(fmt.Sprintf(`{"provider_id":%d,"model_id":%d}`, link.ProviderID+1, link.ModelID))))
-	var saved models.ModelWithProvider
-	if err := models.DB.First(&saved, link.ID).Error; err != nil || saved.ProviderID != link.ProviderID || gjson.Get(w.Body.String(), "code").Int() != 400 {
+	path := fmt.Sprintf("/links/%d", link.ID)
+	body := fmt.Sprintf(`{"provider_id":%d,"model_id":%d}`, link.ProviderID+1, link.ModelID)
+	w = serveRequest(router, httptest.NewRequest("PUT", path, strings.NewReader(body)))
+	checkEnvelope(t, path, w, 200, 400, nil)
+	if saved := storedAssociation(t, link.ID); saved.ProviderID != link.ProviderID {
 		t.Error("a published binding silently lost its provider")
 	}
 }
@@ -314,12 +306,9 @@ func TestModelOrderPreservesProtectedStream(t *testing.T) {
 	}
 	router := gin.New()
 	router.PATCH("/models/order", UpdateModelOrder)
-	payload, _ := json.Marshal(ModelOrderRequest{ModelIDs: []uint{other.ID, link.ModelID}})
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, "/models/order", bytes.NewReader(payload)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("order update HTTP %d: %s", w.Code, w.Body.String())
-	}
+	payload := marshalJSON(t, gin.H{"model_ids": []uint{other.ID, link.ModelID}})
+	req := httptest.NewRequest(http.MethodPatch, "/models/order", bytes.NewReader(payload))
+	checkEnvelope(t, req.RequestURI, serveRequest(router, req), 200, 200, nil)
 	releaseUpstream()
 	resp := <-done
 	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "first ") || !strings.Contains(resp.Body.String(), sampleAddress) || strings.Contains(resp.Body.String(), privacy.Prefix) {

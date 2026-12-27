@@ -59,8 +59,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	router := gin.New()
 	RegisterPrivacy(router.Group("/api", middleware.Auth("admin")), true)
 	RegisterPrivacy(router.Group("/disabled"), false)
-	disabled := httptest.NewRecorder()
-	router.ServeHTTP(disabled, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil))
+	disabled := serveRequest(router, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil))
 	if disabled.Code != 403 || disabled.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("limits must be unavailable without a configured admin token")
 	}
@@ -68,8 +67,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/api/privacy/policies/"+version+"/limits", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
+		w := serveRequest(router, req)
 		if w.Code != status {
 			t.Fatalf("version %s: got %d, want %d", version, w.Code, status)
 		}

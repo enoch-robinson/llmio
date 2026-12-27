@@ -480,19 +480,19 @@ func privacyDomain(p *privacy.Plan, provider models.Provider) string {
 func restrictRoutes(meta *ProvidersWithMeta, p *privacy.Plan, style string) error {
 	// Intersect before preferring the direct protocol. Mutate only the
 	// per-request weight maps: cached providers are shared between tenants.
-	direct := false
+	pool := protocolPool{style: style, preferDirect: meta.preferDirect}
 	for id, link := range meta.ModelWithProviderMap {
 		provider, ok := meta.ProviderMap[link.ProviderID]
 		if !ok || !p.PermitsCandidate(privacyDomain(p, provider), provider.ID, id) {
 			delete(meta.WeightItems, id)
 			delete(meta.BackupWeightItems, id)
-		} else if provider.Type == style {
-			direct = true
+			continue
 		}
+		pool.consider(provider.Type)
 	}
-	if direct && (meta.preferDirect == nil || *meta.preferDirect) {
+	if pool.excludeConverters {
 		for id, link := range meta.ModelWithProviderMap {
-			if typ := meta.ProviderMap[link.ProviderID].Type; typ != style && typ != consts.StyleChatGPT {
+			if !pool.accepts(meta.ProviderMap[link.ProviderID].Type) {
 				delete(meta.WeightItems, id)
 				delete(meta.BackupWeightItems, id)
 			}

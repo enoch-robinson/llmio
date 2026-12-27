@@ -90,9 +90,7 @@ func exitRequest(router *gin.Engine, path, body string) *httptest.ResponseRecord
 	for _, name := range []string{"Authorization", "User-Agent", "Cookie", "X-Session-Id", "Baggage", "X-Forwarded-For", "X-Api-Key", "X-Goog-Api-Key"} {
 		req.Header.Set(name, exitCaller)
 	}
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	return w
+	return serveRequest(router, req)
 }
 
 func exitRouter(path string, handler gin.HandlerFunc) *gin.Engine {
@@ -113,10 +111,9 @@ func exitRouter(path string, handler gin.HandlerFunc) *gin.Engine {
 
 func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) string {
 	t.Helper()
-	w := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/"+path, nil)
 	req.Header.Set("Authorization", "Bearer admin")
-	router.ServeHTTP(w, req)
+	w := serveRequest(router, req)
 	checkPrivateExit(t, path, fmt.Sprint(w.Header(), w.Body.String()))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), expected) || strings.Contains(w.Body.String(), privacy.Prefix) {
 		t.Errorf("incomplete management view %s: %d", path, w.Code)

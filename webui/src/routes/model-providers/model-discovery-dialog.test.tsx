@@ -4,6 +4,8 @@ import { useState } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { apiRequest, createModel, updateModel, type Model, type ModelDiscovery } from "@/lib/api"
+import { advanceTime as advance, deferNext } from "@/test/async"
+import { model as makeModel } from "@/test/routing-fixtures"
 import { ModelFormDialog } from "@/routes/model-providers/model-dialogs"
 import { createModelEditSchema, emptyModelForm, useModelEditor } from "@/routes/model-providers/use-model-editor"
 
@@ -16,16 +18,7 @@ vi.mock("@/lib/api", () => ({
 const request = vi.mocked(apiRequest)
 const create = vi.mocked(createModel)
 const update = vi.mocked(updateModel)
-const model: Model = {
-  ID: 1,
-  Name: "gpt-test",
-  Remark: "内部备注",
-  MaxRetry: 10,
-  TimeOut: 60,
-  Strategy: "lottery",
-  Breaker: false,
-  PreferDirect: true,
-}
+const model = makeModel({ Remark: "内部备注", PreferDirect: true })
 
 function Harness({ initial }: { initial: Model | null }) {
   const [value, setValue] = useState(initial)
@@ -44,12 +37,6 @@ function Harness({ initial }: { initial: Model | null }) {
       />
     </>
   )
-}
-
-async function advance(ms: number) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms)
-  })
 }
 
 async function openDialog(initial: Model | null = null) {
@@ -436,11 +423,8 @@ describe("模型表单 · 公开元数据", () => {
   })
 
   it("preparing:true 保留部分结果并在延迟后重试补全", async () => {
-    let resolveRetry!: (value: unknown) => void
-    const retry = new Promise((resolve) => {
-      resolveRetry = resolve
-    })
-    request.mockResolvedValueOnce(partial).mockReturnValueOnce(retry)
+    request.mockResolvedValueOnce(partial)
+    const retry = deferNext(request)
     const { dialog, preview } = await openDialog()
     await preview("partial-model")
     expect(dialog.getByText(/上下文上限：111/)).toBeVisible()
@@ -449,7 +433,7 @@ describe("模型表单 · 公开元数据", () => {
     vi.useRealTimers()
     expect(dialog.getByText(/上下文上限：111/)).toBeVisible()
     expect(dialog.queryByText(/正在识别公开元数据/)).not.toBeInTheDocument()
-    resolveRetry({ ...resolved("partial-model", 111), output_limit: 222 })
+    retry.resolve({ ...resolved("partial-model", 111), output_limit: 222 })
     expect(await dialog.findByText(/输出上限：222/)).toBeVisible()
     expect(dialog.getByText(/上下文上限：111/)).toBeVisible()
     expect(request).toHaveBeenCalledTimes(2)

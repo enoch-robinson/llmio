@@ -17,7 +17,7 @@ func writeClassicInput(t *testing.T, db *gorm.DB, row ChatIO, kind string) uint 
 }
 
 func TestChatIO_SkipCompressStoresPlaintext(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	before := blockCount(t, db)
 	raw := BodyBytes(bigText(2000))
 	id := writeClassicInput(t, db, ChatIO{LogId: 1, Input: raw, SkipCompress: true}, "text")
@@ -34,7 +34,7 @@ func TestChatIO_SkipCompressStoresPlaintext(t *testing.T) {
 }
 
 func TestChatIO_DefaultPathUsesBlocks(t *testing.T) {
-	db := openCompressDB(t)
+	db := openTestDB(t)
 	before := blockCount(t, db)
 	writeClassicInput(t, db, ChatIO{LogId: 2, Input: BodyBytes(bigText(2000))}, "blob")
 	if got := blockCount(t, db); got <= before {

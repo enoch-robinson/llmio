@@ -32,13 +32,14 @@ func setupChatGPTSetupHandlerDB(t *testing.T) (*gorm.DB, *chatgpt.Manager) {
 	return db, m
 }
 
-func postSetupChatGPT(t *testing.T, h gin.HandlerFunc, body string) *httptest.ResponseRecorder {
+func rejectChatGPTSetup(t *testing.T, h gin.HandlerFunc, body, message string) *httptest.ResponseRecorder {
 	t.Helper()
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/chatgpt/setup", strings.NewReader(body))
-	c.Request.Header.Set("Content-Type", "application/json")
-	h(c)
+	req := jsonRequest(t, http.MethodPost, "/api/chatgpt/setup", []byte(body))
+	w := callHandler(h, req)
+	got := checkEnvelope(t, req.RequestURI, w, 200, 400, nil)
+	if got != message {
+		t.Fatalf("setup error: want %q, got %q, body=%s", message, got, w.Body)
+	}
 	return w
 }
 
@@ -57,11 +58,8 @@ func TestSetupChatGPTRejectsInvalidInputWithFixedMessages(t *testing.T) {
 		{"invalid authorized_at", `{"upstream":"gpt-5","model":"personal","device":"laptop","authorized_at":"SECRET-TIME"}`, "Invalid authorized_at"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := postSetupChatGPT(t, h, tc.body)
+			w := rejectChatGPTSetup(t, h, tc.body, tc.message)
 			got := w.Body.String()
-			if !strings.Contains(got, `"code":400`) || !strings.Contains(got, tc.message) {
-				t.Fatalf("unexpected response: %s", got)
-			}
 			if strings.Contains(got, "SECRET") {
 				t.Fatalf("error response echoed request data: %s", got)
 			}
@@ -77,11 +75,8 @@ func TestSetupChatGPTRequiresCurrentAuthorizationAndDoesNotWrite(t *testing.T) {
 	h := SetupChatGPT(m)
 	stamp := time.Now().UTC().Format(time.RFC3339Nano)
 	raw := `{"upstream":"gpt-5-codex","model":"personal-code","device":"laptop","authorized_at":"` + stamp + `"}`
-	w := postSetupChatGPT(t, h, raw)
+	w := rejectChatGPTSetup(t, h, raw, "ChatGPT authorization or model is unavailable")
 	got := w.Body.String()
-	if !strings.Contains(got, `"code":400`) || !strings.Contains(got, "ChatGPT authorization or model is unavailable") {
-		t.Fatalf("unexpected response: %s", got)
-	}
 	if strings.Contains(got, "sk-llmio-") {
 		t.Fatalf("error response returned a key: %s", got)
 	}
@@ -90,8 +85,5 @@ func TestSetupChatGPTRequiresCurrentAuthorizationAndDoesNotWrite(t *testing.T) {
 		requireNoError(t, db.Model(table).Count(&count).Error)
 		checkHandlerValue(t, "unexpected setup rows", count, int64(0))
 	}
-	w = postSetupChatGPT(t, SetupChatGPT(nil), raw)
-	if !strings.Contains(w.Body.String(), `"code":400`) || !strings.Contains(w.Body.String(), "ChatGPT is unavailable") {
-		t.Fatalf("nil manager response: %s", w.Body.String())
-	}
+	rejectChatGPTSetup(t, SetupChatGPT(nil), raw, "ChatGPT is unavailable")
 }

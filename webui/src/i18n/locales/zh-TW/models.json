@@ -12,6 +12,7 @@
   "no_associations_filtered": "目前篩選條件暫無關聯",
   "load_failed_models": "模型與供應商載入失敗",
   "load_failed_associations": "關聯列表載入失敗",
+  "load_failed_status": "近期記錄載入失敗",
   "retry": "重試",
   "filters": {
     "search": "搜尋",

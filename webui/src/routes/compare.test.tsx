@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { Link, MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { io, log } from "./logs-test-fixtures"
@@ -8,6 +8,7 @@ import ComparePage from "@/routes/compare"
 import { getChatIO, getLogById } from "@/lib/api"
 import { buildCompareDiagnostic, renderCompareDiagnosticMarkdown } from "@/lib/log-diagnostic"
 import { copyToClipboard } from "@/lib/utils"
+import { deferNextInAct } from "@/test/async"
 
 vi.mock("@/lib/api", () => ({
   getLogById: vi.fn(),
@@ -60,6 +61,54 @@ beforeEach(async () => {
 })
 
 describe("对比页 · 加载", () => {
+  it("切换 ids 后，旧组迟到的数据和错误都不能覆盖新组", async () => {
+    const user = userEvent.setup()
+    const first = deferNextInAct(mocked.getLogById)
+    const second = deferNextInAct(mocked.getLogById)
+    mocked.getLogById.mockImplementation(async (id) => log({ ID: id }))
+    render(
+      <MemoryRouter initialEntries={["/compare?ids=1,2"]}>
+        <Link to="?ids=3,4">切换对比</Link>
+        <ComparePage />
+      </MemoryRouter>
+    )
+
+    await user.click(screen.getByRole("link", { name: "切换对比" }))
+    await screen.findByRole("link", { name: "#3" })
+    await first.resolve(log({ ID: 1, Name: "旧模型" }))
+    await second.reject(new Error("旧组超时"))
+
+    expect(screen.getByRole("table")).toHaveTextContent(/#3.*#4/)
+    expect(screen.queryAllByText("旧模型")).toHaveLength(0)
+    expect(screen.queryByText(/旧组超时/)).not.toBeInTheDocument()
+  })
+
+  it("重新加载时禁用复制，成功后清除上次的逐条错误", async () => {
+    const user = userEvent.setup()
+    mocked.getChatIO.mockRejectedValueOnce(new Error("读取超时"))
+    renderPage("1,2")
+    await screen.findByText(/读取超时/)
+
+    const pending = deferNextInAct(mocked.getChatIO)
+    await user.click(screen.getByRole("button", { name: "重新加载" }))
+    expect(screen.getByRole("status")).toHaveTextContent("加载中")
+    expect(screen.getByRole("button", { name: "复制诊断" })).toBeDisabled()
+
+    await pending.resolve(io())
+    expect(screen.getByText("公共前缀条目数")).toBeInTheDocument()
+    expect(screen.queryByText(/读取超时/)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "复制诊断" })).toBeEnabled()
+  })
+
+  it("按原顺序只读取前六个不同的有效 id", async () => {
+    renderPage("2,0,2,1,3,4,5,6,7")
+
+    await screen.findByText("请求对比（6 条）")
+    const expected = [[2], [1], [3], [4], [5], [6]]
+    expect(mocked.getLogById.mock.calls).toEqual(expected)
+    expect(mocked.getChatIO.mock.calls).toEqual(expected)
+  })
+
   it("请求未落地时声明正在加载，而不是一片空白", () => {
     mocked.getLogById.mockReturnValue(new Promise(() => {}))
     mocked.getChatIO.mockReturnValue(new Promise(() => {}))

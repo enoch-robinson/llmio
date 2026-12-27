@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,11 +14,10 @@ import (
 
 func TestChatRouteEmptyPoolStatus(t *testing.T) {
 	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer up.Close()
+	})
 	setupErrstageDB(t, up.URL)
 	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
 	for _, tc := range []struct {

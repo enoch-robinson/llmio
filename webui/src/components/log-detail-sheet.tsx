@@ -1,5 +1,5 @@
 import { PrivacyButton } from "@/components/privacy-button"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -17,6 +17,7 @@ import {
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
 import { canViewChatIO } from "@/lib/logs"
+import { useKeyedResource } from "@/lib/use-resource"
 import { cn, copyToClipboard } from "@/lib/utils"
 
 /** 这条日志是不是走了一层协议转换：直连时后端写入的 upstream_style 与 Style 相同，转换时才分叉。 */
@@ -27,6 +28,8 @@ function isBridged(log: ChatLog): boolean {
 function statusKey(status: string): "success" | "error" | "running" | "unknown" {
   return status === "success" || status === "error" || status === "running" ? status : "unknown"
 }
+
+const loadLog = (id: number) => getLogById(id)
 
 /**
  * 单条日志详情。
@@ -52,35 +55,11 @@ export function LogDetailSheet({
   onClose: () => void
 }) {
   const { t } = useTranslation(["logs", "common"])
-  const [fetched, setFetched] = useState<{ log: ChatLog | null; error: string | null } | null>(null)
-  const [loading, setLoading] = useState(false)
-  // 连点开几条样本时会有多次在途请求，只靠"是否卸载"挡不住迟到的响应
-  const requestSeq = useRef(0)
-
-  useEffect(() => {
-    if (logId === undefined || logId === null) return
-    const seq = ++requestSeq.current
-    let alive = true
-    setLoading(true)
-    getLogById(logId)
-      .then((res) => {
-        if (!alive || seq !== requestSeq.current) return
-        setFetched({ log: res, error: null })
-        setLoading(false)
-      })
-      .catch((err: unknown) => {
-        if (!alive || seq !== requestSeq.current) return
-        setFetched({ log: null, error: err instanceof Error ? err.message : String(err) })
-        setLoading(false)
-      })
-    return () => {
-      alive = false
-    }
-  }, [logId])
-
-  const active = log ?? fetched?.log ?? null
-  const open = log !== undefined ? log !== null : logId !== undefined && logId !== null
-  const shownId = logId ?? active?.ID ?? null
+  const id = log === undefined ? logId ?? undefined : undefined
+  const { data, loading, error } = useKeyedResource(loadLog, id)
+  const active = log ?? data
+  const shownId = id ?? active?.ID
+  const open = shownId !== undefined
 
   // 加载中与「这条记录不存在」两态没有描述节点，而 Radix 在 aria-describedby
   // 指向的节点不在 DOM 里时会告警——告警多了就没人看了。这两态显式声明
@@ -106,11 +85,11 @@ export function LogDetailSheet({
         </SheetHeader>
 
         <SheetBody className="space-y-5">
-          {loading && <ListSkeleton label={t("logs:detail.loading")} rows={5} />}
-          {!loading && !active && fetched && (
+          {id !== undefined && loading && <ListSkeleton label={t("logs:detail.loading")} rows={5} />}
+          {id !== undefined && !loading && !active && (
             <p className="py-6 text-center text-sm text-muted-foreground">
-              {fetched.error ? t("logs:detail.load_failed") : t("logs:detail.not_found")}
-              {fetched.error && <span className="mt-1 block break-words text-xs">{fetched.error}</span>}
+              {error !== undefined ? t("logs:detail.load_failed") : t("logs:detail.not_found")}
+              {error && <span className="mt-1 block break-words text-xs">{error}</span>}
             </p>
           )}
           {active && <DetailBody log={active} peers={peers} />}

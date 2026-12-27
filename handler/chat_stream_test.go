@@ -25,16 +25,11 @@ import (
 // 流式转发路径的端到端用例：真实 http.Server 跑 llmio，客户端按到达时刻读 body。
 // httptest.Recorder 看不出 net/http 的写缓冲与 chunked 编码，流式行为要以真连接为准。
 
-func relayServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
-	t.Helper()
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	return server
-}
-
 func relayRequest(t *testing.T, body string) (*http.Response, time.Time) {
 	t.Helper()
+	prevMode := gin.Mode()
 	gin.SetMode(gin.ReleaseMode)
+	t.Cleanup(func() { gin.SetMode(prevMode) })
 	r := gin.New()
 	r.Use(middleware.AccessLog())
 	r.Use(func(c *gin.Context) {

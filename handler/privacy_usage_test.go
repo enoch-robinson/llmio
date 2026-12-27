@@ -58,6 +58,51 @@ func TestPrivacyUsageProtectedSSE(t *testing.T) {
 	}
 }
 
+func TestProtectedSSEReadAfterTruncation(t *testing.T) {
+	const partial = "data: {"
+	tail := strings.NewReader(partial)
+	stream := newProtectedSSEStream(io.MultiReader(
+		strings.NewReader("data: {}\r\n\r"),
+		strings.NewReader("\n"),
+		tail,
+	))
+	buf := make([]byte, 32)
+	n, err := stream.Read(buf)
+	if string(buf[:n]) != "data: {}\n" || err != nil || tail.Len() != len(partial) {
+		t.Fatalf("first event: %q, %v; unread tail: %d bytes", buf[:n], err, tail.Len())
+	}
+	for i := range 2 {
+		if n, err := stream.Read(buf); n != 0 || err != privacy.BadResponse {
+			t.Fatalf("read %d after complete event: got %d bytes, %v", i+1, n, err)
+		}
+	}
+}
+
+func TestProtectedSSEPartialFrameLimit(t *testing.T) {
+	const prefix = ":\ndata:"
+	exact := prefix + strings.Repeat("x", maxProtectedSSEFrame-len(prefix))
+	withFault := func(input string) io.Reader {
+		return io.MultiReader(strings.NewReader(input), iotest.ErrReader(io.ErrUnexpectedEOF))
+	}
+	for _, tc := range []struct {
+		name string
+		in   io.Reader
+		want error
+	}{
+		{"truncated at limit", strings.NewReader(exact), privacy.BadResponse},
+		{"over limit without newline", strings.NewReader(exact + "x"), privacy.Limit},
+		{"read fault at limit", withFault(exact), io.ErrUnexpectedEOF},
+		{"over limit before next read", withFault(exact + "x"), privacy.Limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := io.ReadAll(newProtectedSSEStream(tc.in))
+			if err != tc.want || len(got) != 0 {
+				t.Fatalf("got %d bytes, %v; want no output and %v", len(got), err, tc.want)
+			}
+		})
+	}
+}
+
 func TestProtectedSSEStreamAdapter(t *testing.T) {
 	// Frame boundaries, field order and optional spaces must not depend on
 	// whether a CRLF is delivered in one read or two.

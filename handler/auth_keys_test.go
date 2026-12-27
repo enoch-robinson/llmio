@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -9,7 +8,6 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
-	"github.com/gin-gonic/gin"
 )
 
 func TestGetAuthKeysList(t *testing.T) {
@@ -24,9 +22,7 @@ func TestGetAuthKeysList(t *testing.T) {
 		{Name: "deleted", Status: new(true)},
 	} {
 		key.Key = "sk-secret-" + key.Name
-		if err := models.DB.Create(&key).Error; err != nil {
-			t.Fatal(err)
-		}
+		insertFixture(t, &key)
 		if key.Name == "deleted" {
 			if err := models.DB.Delete(&key).Error; err != nil {
 				t.Fatal(err)
@@ -37,22 +33,18 @@ func TestGetAuthKeysList(t *testing.T) {
 	for query, want := range map[string][]string{
 		"": all, "?usable=false": all, "?usable=true": {"future", "never"},
 	} {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("GET", "/api/auth-keys/list"+query, nil)
-		GetAuthKeysList(c)
-		var resp struct {
-			Code int
-			Data []struct {
-				ID   uint
-				Name string
-			}
+		req := httptest.NewRequest("GET", "/api/auth-keys/list"+query, nil)
+		w := callHandler(GetAuthKeysList, req)
+		if strings.Contains(w.Body.String(), "sk-secret") {
+			t.Fatalf("sensitive key list for %q", query)
 		}
-		if json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.Code != 200 || strings.Contains(w.Body.String(), "sk-secret") {
-			t.Fatalf("unexpected or sensitive key list for %q", query)
+		var data []struct {
+			ID   uint
+			Name string
 		}
+		checkEnvelope(t, req.RequestURI, w, 200, 200, &data)
 		var names []string
-		for _, item := range resp.Data {
+		for _, item := range data {
 			if (item.ID == 0) != (item.Name == "admin") {
 				t.Fatalf("unexpected synthetic ID for %q", item.Name)
 			}

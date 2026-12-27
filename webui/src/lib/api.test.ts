@@ -10,6 +10,7 @@ import {
   getAuthKeys,
   getLogs,
   getModelOptions,
+  getModelProviderStatuses,
   getModels,
   getModelsWithCounts,
   getRetryAfterSeconds,
@@ -205,6 +206,7 @@ describe("端点契约", () => {
   })
 
   it.each([
+    [() => getModelProviderStatuses(7), "/model-providers/status?model_id=7"],
     [() => getModelOptions(), "/models/select"],
     [() => getModelOptions("a+b", "b"), "/models/select?type=a%2Bb&type=b"],
     [() => getModels({ page: 0, search: "" }), "/models"],
@@ -228,12 +230,17 @@ describe("端点契约", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/metrics/stats?key_id=0", expect.objectContaining({ signal }))
   })
 
+  const association = {
+    model_id: 1, provider_name: "up", provider_id: 2, weight: 1,
+    tool_call: true, structured_output: true, image: false, with_header: false, backup: false,
+    customer_headers: {}, extra_body: {}, input_price: 1, cache_read_price: 0, output_price: 2, currency: "USD",
+  }
   it.each([
     [
-      () => updateModelProvider(7, { peak: null, tier_policy: "", fast_fallback: false }),
+      () => updateModelProvider(7, { ...association, peak: null, tier_policy: "", fast_fallback: false }),
       "/model-providers/7",
       "PUT",
-      { peak: null, tier_policy: "", fast_fallback: false },
+      { ...association, peak: null, tier_policy: "", fast_fallback: false },
     ],
     [
       () => configAPI.updateConfig("policy", { enabled: false }),

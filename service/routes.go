@@ -3,10 +3,12 @@ package service
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -14,12 +16,102 @@ var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback s
 var ErrBoundRoute = errors.New("update the privacy policy before moving this association")
 var ErrInvalidRouteWeight = errors.New("weight must be greater than 0")
 
-func effectiveRouteWeight(weight, fallback int) (int, error) {
-	weight = cmp.Or(weight, fallback)
-	if weight < 1 {
-		return 0, ErrInvalidRouteWeight
+type RouteForm struct {
+	ModelID          uint              `json:"model_id"`
+	ProviderModel    string            `json:"provider_name"`
+	ProviderID       uint              `json:"provider_id"`
+	ToolCall         bool              `json:"tool_call"`
+	StructuredOutput bool              `json:"structured_output"`
+	Image            bool              `json:"image"`
+	WithHeader       bool              `json:"with_header"`
+	Backup           bool              `json:"backup"`
+	TierPolicy       json.RawMessage   `json:"tier_policy,omitempty"`
+	FastFallback     json.RawMessage   `json:"fast_fallback,omitempty"`
+	CustomerHeaders  map[string]string `json:"customer_headers"`
+	ExtraBody        map[string]any    `json:"extra_body"`
+	Weight           json.RawMessage   `json:"weight,omitempty"`
+	InputPrice       float64           `json:"input_price"`
+	CacheReadPrice   float64           `json:"cache_read_price"`
+	OutputPrice      float64           `json:"output_price"`
+	Currency         string            `json:"currency"`
+	Peak             *models.PeakTerms `json:"peak"`
+}
+
+func (r RouteForm) fields() *models.ModelWithProvider {
+	if r.CustomerHeaders == nil {
+		r.CustomerHeaders = map[string]string{}
 	}
-	return weight, nil
+	if r.ExtraBody == nil {
+		r.ExtraBody = map[string]any{}
+	}
+	return &models.ModelWithProvider{
+		ModelID:          r.ModelID,
+		ProviderModel:    r.ProviderModel,
+		ProviderID:       r.ProviderID,
+		ToolCall:         &r.ToolCall,
+		StructuredOutput: &r.StructuredOutput,
+		Image:            &r.Image,
+		WithHeader:       &r.WithHeader,
+		Backup:           &r.Backup,
+		CustomerHeaders:  r.CustomerHeaders,
+		ExtraBody:        r.ExtraBody,
+		InputPrice:       &r.InputPrice,
+		CacheReadPrice:   &r.CacheReadPrice,
+		OutputPrice:      &r.OutputPrice,
+		Currency:         r.Currency,
+		Peak:             r.Peak,
+	}
+}
+
+func (r RouteForm) newRoute(policy string, fallback bool, weight int) *models.ModelWithProvider {
+	route := r.fields()
+	route.TierPolicy = policy
+	route.FastFallback = fallback
+	route.Status = new(true)
+	route.Weight = weight
+	return route
+}
+
+// Legacy clients omit both fields. Only "" and false explicitly reset them, never JSON null.
+func (r RouteForm) decode() (*string, *bool, int, error) {
+	var policy *string
+	var fallback *bool
+	if r.TierPolicy != nil && (json.Unmarshal(r.TierPolicy, &policy) != nil || policy == nil) {
+		return nil, nil, 0, ErrInvalidTierPolicy
+	}
+	if r.FastFallback != nil && (json.Unmarshal(r.FastFallback, &fallback) != nil || fallback == nil) {
+		return nil, nil, 0, ErrInvalidTierPolicy
+	}
+	var weight int
+	if r.Weight != nil && (json.Unmarshal(r.Weight, &weight) != nil || !validRouteWeight(weight)) {
+		return nil, nil, 0, ErrInvalidRouteWeight
+	}
+	return policy, fallback, weight, nil
+}
+
+func (r RouteForm) Create(ctx context.Context) (*models.ModelWithProvider, error) {
+	policy, fallback, weight, err := r.decode()
+	if err != nil {
+		return nil, err
+	}
+	route := r.newRoute(lo.FromPtr(policy), lo.FromPtr(fallback), weight)
+	return route, CreateRoute(ctx, route)
+}
+
+func (r RouteForm) Replace(ctx context.Context, id uint) error {
+	policy, fallback, weight, err := r.decode()
+	if err != nil {
+		return err
+	}
+	route := r.fields()
+	route.Weight = weight
+	return ReplaceRouteWithTier(ctx, id, *route, policy, fallback)
+}
+
+const defaultRouteWeight = 1
+
+func validRouteWeight(weight int) bool {
+	return weight > 0
 }
 
 func validateRouteTier(tx *gorm.DB, providerID uint, policy string, fallback bool) error {
@@ -54,11 +146,10 @@ func writeRoute(ctx context.Context, write func(*gorm.DB) error) error {
 }
 
 func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
-	weight, err := effectiveRouteWeight(route.Weight, 1)
-	if err != nil {
-		return err
+	route.Weight = cmp.Or(route.Weight, defaultRouteWeight)
+	if !validRouteWeight(route.Weight) {
+		return ErrInvalidRouteWeight
 	}
-	route.Weight = weight
 	return writeRoute(ctx, func(tx *gorm.DB) error {
 		if err := validateRouteTier(tx, route.ProviderID, route.TierPolicy, route.FastFallback); err != nil {
 			return err
@@ -68,14 +159,8 @@ func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
 }
 
 func UpdateRoute(ctx context.Context, id uint, updates models.ModelWithProvider) error {
-	var policy *string
-	var fallback *bool
-	if updates.TierPolicy != "" {
-		policy = &updates.TierPolicy
-	}
-	if updates.FastFallback {
-		fallback = &updates.FastFallback
-	}
+	policy := lo.EmptyableToPtr(updates.TierPolicy)
+	fallback := lo.EmptyableToPtr(updates.FastFallback)
 	return UpdateRouteWithTier(ctx, id, updates, policy, fallback)
 }
 
@@ -104,11 +189,10 @@ func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider,
 		if moving && PrivacyEngine().ReferencesAssociation(id) {
 			return ErrBoundRoute
 		}
-		weight, err := effectiveRouteWeight(updates.Weight, current.Weight)
-		if err != nil {
-			return err
+		updates.Weight = cmp.Or(updates.Weight, current.Weight)
+		if !validRouteWeight(updates.Weight) {
+			return ErrInvalidRouteWeight
 		}
-		updates.Weight = weight
 		// A legacy administrator can explicitly move a route but cannot send
 		// subscription-only fields. Reset omitted values only when leaving
 		// the subscription; still reject explicit nonempty settings below.
@@ -123,12 +207,8 @@ func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider,
 				clearTier = true
 			}
 		}
-		if policy != nil {
-			current.TierPolicy = *policy
-		}
-		if fallback != nil {
-			current.FastFallback = *fallback
-		}
+		current.TierPolicy = lo.FromPtrOr(policy, current.TierPolicy)
+		current.FastFallback = lo.FromPtrOr(fallback, current.FastFallback)
 		if err := validateRouteTier(tx, providerID, current.TierPolicy, current.FastFallback); err != nil {
 			return err
 		}

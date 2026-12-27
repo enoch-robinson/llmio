@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -81,7 +80,7 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	var primaryCalls, backupCalls atomic.Int32
 	var fail atomic.Bool
 	server := func(backup bool) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Error(err)
@@ -104,11 +103,9 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
-		}))
+		})
 	}
 	primary, backup := server(false), server(true)
-	defer primary.Close()
-	defer backup.Close()
 	cfg := setupPrivacy(t, primary.URL)
 	db := models.DB
 	main := relayLink(t)
@@ -123,16 +120,12 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	// A conditional policy normally postpones inspection until route selection.
 	cfg.Policies = append(cfg.Policies, privacy.Policy{Name: "route", Mode: "enforce", Bind: privacy.Binding{Associations: []uint{link.ID}}, Secrets: true, AllowUnchecked: []string{"image"}})
 	publish(t, cfg)
-	router := gin.New()
-	RegisterPrivacy(router.Group("/api"), true)
+	router := privacyRouter()
 	for _, tc := range []struct {
 		id     uint
 		action string
 	}{{0, "select_route"}, {main.ID, "unavailable"}, {link.ID, "trusted_only"}} {
-		payload, err := json.Marshal(gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id})
-		requireNoError(t, err)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
+		w := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id})
 		data := gjson.Get(w.Body.String(), "data")
 		if w.Code != 200 || data.Get("action").Str != tc.action || primaryCalls.Load() != 0 || backupCalls.Load() != 0 {
 			t.Fatalf("preview route=%d HTTP %d action=%s calls=%d/%d", tc.id, w.Code, data.Get("action"), primaryCalls.Load(), backupCalls.Load())

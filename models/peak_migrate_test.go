@@ -3,10 +3,8 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -23,16 +21,7 @@ import (
 func setupPeakMigrateDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "peak-migrate.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	closeOnCleanup(t, db)
-
-	if err := db.AutoMigrate(&Config{}, &ModelWithProvider{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	db := openMigratedDB(t, "peak-migrate.db", &Config{}, &ModelWithProvider{})
 
 	prev := DB
 	DB = db
@@ -278,9 +267,7 @@ func TestMigratePeakTermsPropagatesQueryError(t *testing.T) {
 	db := setupPeakMigrateDB(t)
 
 	// 表不存在时查询返回的不是 ErrRecordNotFound，应原样透出而不是当成"没有旧配置"
-	if err := db.Exec("DROP TABLE configs").Error; err != nil {
-		t.Fatalf("drop: %v", err)
-	}
+	execFixture(t, db, "DROP TABLE configs")
 
 	if err := MigratePeakTermsToAssociations(context.Background()); err == nil {
 		t.Fatal("查询失败时应返回错误")

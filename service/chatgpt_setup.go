@@ -118,7 +118,7 @@ func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, mo
 	if fastModel != "" {
 		bindings = []binding{{modelName, "standard"}, {fastModel, "fast"}}
 	}
-	err = models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = writeRoute(ctx, func(tx *gorm.DB) error {
 		var provider models.Provider
 		if err := tx.Where("id = ? AND type = ?", providerID, consts.StyleChatGPT).First(&provider).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -141,7 +141,6 @@ func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, mo
 	if err != nil {
 		return ChatGPTDeviceSetup{}, err
 	}
-	InvalidateModelRouteCache()
 	InvalidateAuthKeyCache()
 	return ChatGPTDeviceSetup{
 		KeyID:     key.ID,
@@ -164,10 +163,8 @@ func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, 
 		return validateExistingChatGPTRoute(tx, existing[0].ID, providerID, upstream, policy)
 	}
 
-	var maxDisplayOrder int
-	if err := tx.Model(&models.Model{}).
-		Select("COALESCE(MAX(display_order), 0)").
-		Scan(&maxDisplayOrder).Error; err != nil {
+	order, err := NextModelDisplayOrder(tx)
+	if err != nil {
 		return fmt.Errorf("load model display order: %w", err)
 	}
 	model := models.Model{
@@ -177,30 +174,21 @@ func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, 
 		Strategy:     consts.BalancerDefault,
 		Breaker:      new(false),
 		PreferDirect: new(true),
-		DisplayOrder: maxDisplayOrder + 1,
+		DisplayOrder: order,
 	}
 	if err := tx.Create(&model).Error; err != nil {
 		return fmt.Errorf("create ChatGPT logical model: %w", err)
 	}
-	route := models.ModelWithProvider{
+	form := RouteForm{
 		ModelID:          model.ID,
 		ProviderModel:    upstream,
-		TierPolicy:       policy,
 		ProviderID:       providerID,
-		ToolCall:         new(capabilities.ToolCall == nil || *capabilities.ToolCall),
-		StructuredOutput: new(capabilities.StructuredOutput),
-		Image:            new(capabilities.Image),
-		WithHeader:       new(false),
-		Status:           new(true),
-		Backup:           new(false),
-		CustomerHeaders:  map[string]string{},
-		ExtraBody:        map[string]any{},
-		Weight:           1,
-		InputPrice:       new(0.0),
-		CacheReadPrice:   new(0.0),
-		OutputPrice:      new(0.0),
+		ToolCall:         capabilities.ToolCall == nil || *capabilities.ToolCall,
+		StructuredOutput: capabilities.StructuredOutput,
+		Image:            capabilities.Image,
 	}
-	if err := tx.Create(&route).Error; err != nil {
+	route := form.newRoute(policy, false, defaultRouteWeight)
+	if err := tx.Create(route).Error; err != nil {
 		return fmt.Errorf("create ChatGPT route: %w", err)
 	}
 	return nil
@@ -223,7 +211,7 @@ func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstrea
 		return ErrChatGPTRouteConflict
 	case route.Status == nil || !*route.Status:
 		return ErrChatGPTRouteDisabled
-	case route.Weight <= 0 || (route.Backup != nil && *route.Backup):
+	case !validRouteWeight(route.Weight) || (route.Backup != nil && *route.Backup):
 		return ErrChatGPTRouteUnavailable
 	}
 	return nil

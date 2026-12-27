@@ -3,7 +3,8 @@ import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { AgentSnapshot, type AgentSnapshotProps } from "@/components/agent-snapshot"
-import { getStats, type StatsResult } from "@/lib/api"
+import { deferNext } from "@/test/async"
+import { getStats } from "@/lib/api"
 import {
   expectStableAliases, failuresOnly, fixture, group, PREV_RANGE, runningOnly, swappedRanks,
 } from "@/lib/agent-snapshot-test-fixtures"
@@ -169,8 +170,7 @@ describe("AgentSnapshot", () => {
   })
 
   it.each(["cancel", "filter change"])("discards late results after %s", async (action) => {
-    let resolvePrevious!: (value: StatsResult) => void
-    mockedGetStats.mockImplementationOnce(() => new Promise<StatsResult>((resolve) => { resolvePrevious = resolve }))
+    const previous = deferNext(mockedGetStats)
     const ui = setup()
     const signal = await ui.compare()
     expect(await screen.findByRole("status")).toHaveTextContent("正在加载上一周期")
@@ -183,7 +183,7 @@ describe("AgentSnapshot", () => {
       ui.rerender(<AgentSnapshot stats={fixture()} filter={changed} view="breakdown" />)
     }
     expect(signal.aborted).toBe(true)
-    resolvePrevious(fixture({ range: PREV_RANGE, kpi: { total: 888888 } }))
+    previous.resolve(fixture({ range: PREV_RANGE, kpi: { total: 888888 } }))
     const status = action === "cancel" ? "canceled" : "not_requested"
     expect((await ui.json()).previous).toMatchObject({ status, keyData: null })
     expect(body()).not.toContain("888888")

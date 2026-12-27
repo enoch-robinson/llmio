@@ -26,7 +26,7 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var a, b atomic.Int32
 			server := func(calls *atomic.Int32, primary bool) *httptest.Server {
-				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				return relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
@@ -43,11 +43,9 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 						return
 					}
 					fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
-				}))
+				})
 			}
 			primary, backup := server(&a, true), server(&b, false)
-			defer primary.Close()
-			defer backup.Close()
 			cfg := setupPrivacy(t, primary.URL)
 			db := models.DB
 			link := relayLink(t)

@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { getChatIO, getLogById, type ChatIO, type ChatLog } from "@/lib/api"
 import {
+  MAX_COMPARE,
   cacheHitRate,
   commonPrefixEntries,
   describePrefix,
@@ -26,10 +27,9 @@ import {
   renderCompareDiagnosticMarkdown,
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
+import { useKeyedResource } from "@/lib/use-resource"
 import { copyToClipboard } from "@/lib/utils"
 
-/** 对比上限。与日志页的 MAX_COMPARE 保持一致。 */
-const MAX_COMPARE = 6
 
 type Item = {
   id: number
@@ -40,6 +40,30 @@ type Item = {
   error: string | null
 }
 
+const EMPTY_ITEMS: Item[] = []
+
+function loadItems(ids: number[]) {
+  return Promise.all(
+    ids.map(async (id): Promise<Item> => {
+      const [logRes, ioRes] = await Promise.allSettled([getLogById(id), getChatIO(id)])
+      const log = logRes.status === "fulfilled" ? logRes.value : null
+      const io = ioRes.status === "fulfilled" ? ioRes.value : null
+      return {
+        id,
+        log,
+        io,
+        structure: io ? extractStructure(io.Input) : { tools: [], system: null, messages: [] },
+        error:
+          logRes.status === "rejected"
+            ? String(logRes.reason)
+            : ioRes.status === "rejected"
+              ? String(ioRes.reason)
+              : null,
+      }
+    })
+  )
+}
+
 export default function ComparePage() {
   const { t } = useTranslation(["compare", "common"])
   const translate = useCallback<DiagnosticTranslate>(
@@ -48,9 +72,8 @@ export default function ComparePage() {
     [t]
   )
   const [searchParams] = useSearchParams()
-
+  const raw = searchParams.get("ids") ?? ""
   const ids = useMemo(() => {
-    const raw = searchParams.get("ids") ?? ""
     const unique = new Set<number>()
     for (const part of raw.split(",")) {
       const id = Number(part.trim())
@@ -58,39 +81,9 @@ export default function ComparePage() {
       if (unique.size === MAX_COMPARE) break
     }
     return [...unique]
-  }, [searchParams])
+  }, [raw])
 
-  const [items, setItems] = useState<Item[]>([])
-  const [loading, setLoading] = useState(true)
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    const results = await Promise.all(
-      ids.map(async (id): Promise<Item> => {
-        const [logRes, ioRes] = await Promise.allSettled([getLogById(id), getChatIO(id)])
-        const log = logRes.status === "fulfilled" ? logRes.value : null
-        const io = ioRes.status === "fulfilled" ? ioRes.value : null
-        return {
-          id,
-          log,
-          io,
-          structure: io ? extractStructure(io.Input) : { tools: [], system: null, messages: [] },
-          error:
-            logRes.status === "rejected"
-              ? String(logRes.reason)
-              : ioRes.status === "rejected"
-                ? String(ioRes.reason)
-                : null,
-        }
-      })
-    )
-    setItems(results)
-    setLoading(false)
-  }, [ids])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const { data: items = EMPTY_ITEMS, loading, retry } = useKeyedResource(loadItems, ids.length ? ids : undefined)
 
   // 只对有内容的请求做前缀分析：一条没记录 IO 的请求会把前缀误算成 0
   const { enoughToCompare, missingCount, prefixEntries, rows } = useMemo(() => {
@@ -139,13 +132,13 @@ export default function ComparePage() {
           variant="outline"
           size="sm"
           className="h-8 gap-1 text-xs"
-          disabled={loading || ids.length === 0}
+          disabled={items.length === 0}
           onClick={() => void copyDiagnostic()}
         >
           <Copy className="size-3.5" aria-hidden="true" />
           {t("diagnostic.copy")}
         </Button>
-        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => void load()}>
+        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={retry}>
           {t("reload")}
         </Button>
       </PageHeader>
