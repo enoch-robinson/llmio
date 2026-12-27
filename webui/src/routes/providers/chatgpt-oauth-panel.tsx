@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -505,6 +506,7 @@ export function ChatGptOAuthPanel({
         <DialogContent {...returnFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-xl">
           <DialogHeader className="pr-8 text-left">
             <DialogTitle>{t("chatgpt.title")}</DialogTitle>
+            <DialogDescription className="sr-only">{t("chatgpt.description")}</DialogDescription>
           </DialogHeader>
           {content}
         </DialogContent>

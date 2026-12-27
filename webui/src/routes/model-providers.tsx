@@ -11,21 +11,19 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Label } from "@/components/ui/label";
 import Loading from "@/components/loading";
 import {
-  getModelProviders,
-  getModelProviderStatus,
-  updateModelProviderStatus,
   deleteModelProvider,
   deleteModel,
-  getModelOptions,
+  getModelsWithCounts,
   getProviders,
   getProviderModels
 } from "@/lib/api";
-import type { ModelWithProvider, Model, Provider, ProviderModel } from "@/lib/api";
+import type { Model, Provider, ProviderModel } from "@/lib/api";
 import { toast } from "sonner";
 import { ArrowLeft, Search } from "lucide-react";
+import { useAssociations } from "@/routes/model-providers/use-associations";
 import { useModelProviderForm } from "@/routes/model-providers/use-model-provider-form";
 import { useModelProviderTesting } from "@/routes/model-providers/use-model-provider-testing";
-import { sortModelsByOrder, useModelOrder } from "@/routes/model-providers/use-model-order";
+import { sortModelsByOrder, useModelOrder, type ModelSummary } from "@/routes/model-providers/use-model-order";
 import { useModelEditor } from "@/routes/model-providers/use-model-editor";
 import { ModelProviderFormDialog } from "@/routes/model-providers/model-provider-form-dialog";
 import { ModelProviderTestDialog } from "@/routes/model-providers/model-provider-test-dialog";
@@ -39,50 +37,49 @@ type StrategyFilter = "all" | "lottery" | "rotor";
 /** 失败信息一律取原文：只有原文可能指向原因 */
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/**
- * 模型路由页（模型 → 提供商关联）。
- *
- * 这个文件是页面壳：谁拥有数据、什么时候去取、筛选与地址栏怎么同步，
- * 以及两个视图之间的切换。画的部分在 model-providers/ 下按职责分开——
- * 模型列表、关联列表、模型对话框、模型顺序（拖拽）、连通性测试。
- *
- * 页面有两种形态，由地址栏的 `modelId` 决定：没有它时是模型总览，
- * 有它时是那个模型的关联列表。切换即改地址栏，因此刷新和分享都停在原地。
- */
+function useSearchTerm(input: string) {
+  const [term, setTerm] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setTerm(input.trim().toLowerCase()), 300);
+    return () => clearTimeout(timer);
+  }, [input]);
+  return term;
+}
+
 export default function ModelProvidersPage() {
   const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['models', 'common']);
-  const [modelProviders, setModelProviders] = useState<ModelWithProvider[]>([]);
-  const [models, setModels] = useState<Model[]>([]);
+  const [models, setModels] = useState<ModelSummary[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerModelsMap, setProviderModelsMap] = useState<Record<number, ProviderModel[]>>({});
   const [providerModelsLoading, setProviderModelsLoading] = useState<Record<number, boolean>>({});
   const [searchParams, setSearchParams] = useSearchParams();
-  const [providerStatus, setProviderStatus] = useState<Record<number, boolean[]>>({});
   const [loading, setLoading] = useState(true);
-  const [selectedModelId, setSelectedModelId] = useState<number | null>(null);
-  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [overviewRevision, setOverviewRevision] = useState(0);
   const [selectedProviderType, setSelectedProviderType] = useState<string>("all");
   const [providerSearchInput, setProviderSearchInput] = useState("");
-  const [providerSearchTerm, setProviderSearchTerm] = useState("");
+  const providerSearchTerm = useSearchTerm(providerSearchInput);
   const [weightSortOrder, setWeightSortOrder] = useState<"asc" | "desc" | "none">("desc");
-  const [statusUpdating, setStatusUpdating] = useState<Record<number, boolean>>({});
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [modelAssociationCountMap, setModelAssociationCountMap] = useState<Record<number, number>>({});
-  const [modelAssociationCountLoading, setModelAssociationCountLoading] = useState(false);
   const [modelDeleteId, setModelDeleteId] = useState<number | null>(null);
   const [modelDeleteLoading, setModelDeleteLoading] = useState(false);
   const [modelSearchInput, setModelSearchInput] = useState("");
-  const [modelSearchTerm, setModelSearchTerm] = useState("");
+  const modelSearchTerm = useSearchTerm(modelSearchInput);
   const [modelStrategyFilter, setModelStrategyFilter] = useState<StrategyFilter>("all");
   /** 取模型/提供商失败的原文；有值即整页显示失败态而不是空态 */
   const [overviewError, setOverviewError] = useState<string | null>(null);
-  /** 取该模型关联失败的原文，同上 */
-  const [associationsError, setAssociationsError] = useState<string | null>(null);
+  const modelParam = searchParams.get("modelId");
+  const selectedModel = !loading && !overviewError && modelParam ? models.find(m => m.ID === Number(modelParam)) : undefined;
+  const selectedModelId = selectedModel?.ID ?? null;
+  const setCount = useCallback((id: number, count: number) => {
+    setModels(prev => {
+      const model = prev.find(m => m.ID === id);
+      if (!model || model.association_count === count) return prev;
+      return prev.map(m => m.ID === id ? { ...m, association_count: count } : m);
+    });
+  }, []);
+  const associations = useAssociations(selectedModel, setCount);
+  const modelProviders = associations.rows;
 
-  // 总览上的筛选：既决定列表里剩哪些模型，也决定能不能拖拽排序
-  // （带着筛选拖，拖出来的局部顺序会被当成全量顺序保存）。
-  // 它只依赖两个筛选条件，因此在用到它的 hook 之前就能算出来。
   const hasModelOverviewFilter =
     modelSearchTerm.length > 0 || modelStrategyFilter !== "all";
 
@@ -95,7 +92,8 @@ export default function ModelProvidersPage() {
       const data = await getProviderModels(providerId);
       setProviderModelsMap((prev) => ({ ...prev, [providerId]: data }));
     } catch (err) {
-      toast.warning(`获取提供商: ${providers.find((e) => e.ID === providerId)?.Name} 模型列表失败, 请手动填写提供商模型\n${err}`);
+      const name = providers.find(p => p.ID === providerId)?.Name ?? providerId;
+      toast.warning(t("toast.provider_models_failed", { name, message: messageOf(err) }));
       setProviderModelsMap((prev) => ({ ...prev, [providerId]: [] }));
     } finally {
       setProviderModelsLoading((prev) => {
@@ -104,7 +102,7 @@ export default function ModelProvidersPage() {
         return next;
       });
     }
-  }, [providerModelsMap, providers]);
+  }, [providerModelsMap, providers, t]);
 
   /** 拖拽排序保存成功后，把新顺序折算成 DisplayOrder 回写——顺序的真相只在 models 上 */
   const applyOrder = useCallback((nextOrderedModels: Model[]) => {
@@ -147,300 +145,68 @@ export default function ModelProvidersPage() {
     onCreated: (created) => {
       // 新建的模型也要按展示顺序落进 models：列表画的是排序后的那份，
       // 但"关联"对话框的模型下拉直接读 models，不排序它就会掉在末尾
-      setModels((prev) => sortModelsByOrder([...prev, created]));
-      setModelAssociationCountMap((prev) => ({ ...prev, [created.ID]: 0 }));
+      setModels(prev => sortModelsByOrder([...prev, { ...created, association_count: 0 }]));
     },
   });
 
-  const {
-    testResults,
-    testDialogOpen,
-    setTestDialogOpen,
-    selectedTestId,
-    testType,
-    setTestType,
-    reactTestResult,
-    openTestDialog,
-    closeTestDialog,
-    executeTest,
-  } = useModelProviderTesting();
+  const testing = useModelProviderTesting(selectedModelId);
 
   /**
    * 模型与提供商一起取：这一页没有它们就没有内容可看，因此失败也只有一个出口——
    * 面板上的失败态（给原文 + 重试），而不是一条会自己消失的提示加上一页
    * 假装"暂无可关联模型"的空态。
    */
-  const loadOverview = useCallback(async () => {
+  useEffect(() => {
+    let active = true;
     setLoading(true);
     setOverviewError(null);
-    const [modelsResult, providersResult] = await Promise.allSettled([getModelOptions(), getProviders()]);
-    if (modelsResult.status === "fulfilled") setModels(modelsResult.value);
-    if (providersResult.status === "fulfilled") setProviders(providersResult.value);
-
-    // 两处一起取，只留一条原文：先说模型那条——没有模型，这一页连列表都没有
-    const failure = modelsResult.status === "rejected"
-      ? modelsResult.reason
-      : providersResult.status === "rejected" ? providersResult.reason : null;
-    if (failure !== null) {
-      console.error(failure);
-      setOverviewError(messageOf(failure));
-    }
-    setLoading(false);
-  }, []);
-
-
-  const loadProviderStatus = useCallback(async (providers: ModelWithProvider[], modelId: number) => {
-    const selectedModel = models.find(m => m.ID === modelId);
-    if (!selectedModel) return;
-    setProviderStatus({})
-
-    const newStatus: Record<number, boolean[]> = {};
-
-    // 并行加载所有状态数据
-    await Promise.all(
-      providers.map(async (provider) => {
-        try {
-          const status = await getModelProviderStatus(
-            provider.ProviderID,
-            selectedModel.Name,
-            provider.ProviderModel
-          );
-          newStatus[provider.ID] = status;
-        } catch (error) {
-          console.error(`Failed to load status for provider ${provider.ID}:`, error);
-          newStatus[provider.ID] = [];
-        }
-      })
-    );
-
-    setProviderStatus(newStatus);
-  }, [models]);
-
-  const fetchModelProviders = useCallback(async (modelId: number) => {
-    try {
-      setLoading(true);
-      setAssociationsError(null);
-      const data = await getModelProviders(modelId);
-      setModelProviders(data.map(item => ({
-        ...item,
-        CustomerHeaders: item.CustomerHeaders || {}
-      })));
-      setModelAssociationCountMap((prev) => ({ ...prev, [modelId]: data.length }));
-      // 异步加载状态数据
-      loadProviderStatus(data, modelId);
-    } catch (err) {
-      // 失败要留在面板上：只弹一条提示的话，紧随其后的就是"该模型还没有关联的提供商"，
-      // 等于把取数失败说成了这个模型确实没有关联
-      console.error(err);
-      setAssociationsError(messageOf(err));
-    } finally {
+    void Promise.all([getModelsWithCounts(), getProviders()]).then(([summaries, providers]) => {
+      if (!active) return;
+      setModels(summaries);
+      setProviders(providers);
       setLoading(false);
-    }
-  }, [loadProviderStatus]);
+    }).catch(error => {
+      if (!active) return;
+      setOverviewError(messageOf(error));
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, [overviewRevision]);
 
-  const refreshModelAssociationCount = useCallback(async (modelId: number) => {
-    try {
-      const associations = await getModelProviders(modelId);
-      setModelAssociationCountMap((prev) => ({ ...prev, [modelId]: associations.length }));
-    } catch (err) {
-      console.error(`Failed to refresh association count for model ${modelId}:`, err);
-      setModelAssociationCountMap((prev) => ({ ...prev, [modelId]: -1 }));
+  const associationChanged = (id: number, delta: -1 | 0 | 1) => {
+    if (delta) {
+      setModels(prev => prev.map(m => m.ID === id
+        ? { ...m, association_count: Math.max(0, m.association_count + delta) }
+        : m));
     }
-  }, []);
+    if (id === selectedModelId) associations.reload(id);
+  };
 
-  const {
-    form,
-    open,
-    setOpen,
-    editingAssociation,
-    showProviderModels,
-    setShowProviderModels,
-    headerFields,
-    appendHeader,
-    removeHeader,
-    selectedProviderId,
-    peakTerms,
-    setPeakTerms,
-    peakSubmitAttempt,
-    autofill,
-    refreshAutofill,
-    adoptCandidate,
-    openEditDialog,
-    openCreateDialog,
-    submit,
-    sortProviderModels,
-  } = useModelProviderForm({
+  const associationForm = useModelProviderForm({
     selectedModelId,
     models,
     providers,
     providerModelsMap,
     loadProviderModels,
-    onReload: async (modelId) => {
-      if (selectedModelId) {
-        await fetchModelProviders(selectedModelId);
-        return;
-      }
-      await refreshModelAssociationCount(modelId);
-    },
+    onSaved: associationChanged,
   });
 
   useEffect(() => {
-    void loadOverview();
-  }, [loadOverview]);
+    if (loading || overviewError || !modelParam || selectedModelId) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("modelId");
+    setSearchParams(next, { replace: true });
+  }, [loading, overviewError, modelParam, selectedModelId, searchParams, setSearchParams]);
 
-  useEffect(() => {
-    if (models.length === 0) {
-      if (selectedModelId !== null) {
-        setSelectedModelId(null);
-        form.setValue("model_id", 0);
-      }
-      return;
-    }
-
-    const modelIdParam = searchParams.get("modelId");
-    if (!modelIdParam) {
-      if (selectedModelId !== null) {
-        setSelectedModelId(null);
-        form.setValue("model_id", 0);
-      }
-      return;
-    }
-
-    const parsedParam = Number(modelIdParam);
-    if (!Number.isNaN(parsedParam) && models.some((model) => model.ID === parsedParam)) {
-      if (selectedModelId !== parsedParam) {
-        setSelectedModelId(parsedParam);
-        form.setValue("model_id", parsedParam);
-      }
-      return;
-    }
-
-    if (selectedModelId !== null) {
-      setSelectedModelId(null);
-      form.setValue("model_id", 0);
-    }
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete("modelId");
-    setSearchParams(nextParams, { replace: true });
-  }, [models, searchParams, form, selectedModelId, setSearchParams]);
-
-  useEffect(() => {
-    if (selectedModelId) {
-      fetchModelProviders(selectedModelId);
-    }
-  }, [selectedModelId, fetchModelProviders]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setModelSearchTerm(modelSearchInput.trim());
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [modelSearchInput]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setProviderSearchTerm(providerSearchInput.trim().toLowerCase());
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [providerSearchInput]);
-
-  useEffect(() => {
-    if (models.length === 0) {
-      setModelAssociationCountMap({});
-      setModelAssociationCountLoading(false);
-      return;
-    }
-    if (selectedModelId !== null) return;
-
-    let active = true;
-    setModelAssociationCountLoading(true);
-
-    const loadAssociationCounts = async () => {
-      const entries = await Promise.all(
-        models.map(async (model) => {
-          try {
-            const associations = await getModelProviders(model.ID);
-            return [model.ID, associations.length] as const;
-          } catch (err) {
-            console.error(`Failed to load association count for model ${model.ID}:`, err);
-            return [model.ID, -1] as const;
-          }
-        })
-      );
-
-      if (!active) return;
-      const nextCountMap: Record<number, number> = {};
-      entries.forEach(([modelId, count]) => {
-        nextCountMap[modelId] = count;
-      });
-      setModelAssociationCountMap(nextCountMap);
-      setModelAssociationCountLoading(false);
-    };
-
-    loadAssociationCounts().catch((err) => {
-      if (!active) return;
-      console.error("Failed to load model association counts:", err);
-      setModelAssociationCountLoading(false);
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [models, selectedModelId]);
-
-  const handleDelete = async () => {
-    if (!deleteId) return;
+  const handleDelete = async (id: number) => {
+    if (!selectedModelId) return;
     try {
-      await deleteModelProvider(deleteId);
-      setDeleteId(null);
-      if (selectedModelId) {
-        fetchModelProviders(selectedModelId);
-      }
-      toast.success("关联管理删除成功");
+      await deleteModelProvider(id);
+      associationChanged(selectedModelId, -1);
+      toast.success(t("toast.association_deleted"));
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('toast.association_delete_failed', { message }));
-      console.error(err);
+      toast.error(t("toast.association_delete_failed", { message: messageOf(err) }));
     }
-  };
-
-  const handleStatusToggle = async (association: ModelWithProvider, nextStatus: boolean) => {
-    const previousStatus = association.Status ?? true;
-    setStatusError(null);
-    setStatusUpdating(prev => ({ ...prev, [association.ID]: true }));
-    setModelProviders(prev =>
-      prev.map(item =>
-        item.ID === association.ID ? { ...item, Status: nextStatus } : item
-      )
-    );
-
-    try {
-      const updated = await updateModelProviderStatus(association.ID, nextStatus);
-      const normalized = { ...updated, CustomerHeaders: updated.CustomerHeaders || {} };
-      setModelProviders(prev =>
-        prev.map(item =>
-          item.ID === association.ID ? normalized : item
-        )
-      );
-    } catch (err) {
-      setModelProviders(prev =>
-        prev.map(item =>
-          item.ID === association.ID ? { ...item, Status: previousStatus } : item
-        )
-      );
-      setStatusError("更新启用状态失败");
-      console.error(err);
-    } finally {
-      setStatusUpdating(prev => {
-        const next = { ...prev };
-        delete next[association.ID];
-        return next;
-      });
-    }
-  };
-
-  const openDeleteDialog = (id: number) => {
-    setDeleteId(id);
   };
 
   const copyModelName = async (modelName: string) => {
@@ -454,26 +220,15 @@ export default function ModelProvidersPage() {
 
   const handleModelSelect = (modelId: number) => {
     if (modelId === selectedModelId) return;
-    setLoading(true);
-    setSelectedModelId(modelId);
-    setModelProviders([]);
-    setProviderStatus({});
-    setStatusError(null);
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("modelId", modelId.toString());
     setSearchParams(nextParams);
-    form.setValue("model_id", modelId);
   };
 
   const handleBackToModelCards = () => {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete("modelId");
     setSearchParams(nextParams);
-    setSelectedModelId(null);
-    setModelProviders([]);
-    setProviderStatus({});
-    setStatusError(null);
-    form.setValue("model_id", 0);
   };
 
   const handleDeleteModel = async () => {
@@ -483,26 +238,19 @@ export default function ModelProvidersPage() {
       const targetModel = models.find((model) => model.ID === modelDeleteId);
       await deleteModel(modelDeleteId);
       setModels((prev) => prev.filter((model) => model.ID !== modelDeleteId));
-      setModelAssociationCountMap((prev) => {
-        const next = { ...prev };
-        delete next[modelDeleteId];
-        return next;
-      });
-      toast.success(`模型: ${targetModel?.Name ?? modelDeleteId} 删除成功`);
+      toast.success(t('toast.model_deleted', { name: targetModel?.Name ?? modelDeleteId }));
       setModelDeleteId(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('toast.model_save_failed', { message }));
+      toast.error(t('toast.model_delete_failed', { message }));
       console.error(err);
     } finally {
       setModelDeleteLoading(false);
     }
   };
 
-  // 获取唯一的提供商类型列表
   const providerTypes = Array.from(new Set(providers.map(p => p.Type).filter(Boolean)));
 
-  // 根据筛选条件过滤关联管理，并按权重排序
   const filteredModelProviders = modelProviders.filter((association) => {
     const provider = providers.find((p) => p.ID === association.ProviderID);
     const matchesType = selectedProviderType === "all" || provider?.Type === selectedProviderType;
@@ -521,30 +269,22 @@ export default function ModelProvidersPage() {
     );
   });
 
-  // 按权重排序
-  const sortedModelProviders = [...filteredModelProviders].sort((a, b) => {
+  const sortedModelProviders = filteredModelProviders.sort((a, b) => {
     if (weightSortOrder === "none") return 0;
     return weightSortOrder === "asc" ? a.Weight - b.Weight : b.Weight - a.Weight;
   });
 
   const hasAssociationFilter = selectedProviderType !== "all" || providerSearchTerm.length > 0;
-  const getAssociationCountNumberText = (modelId: number) => {
-    const count = modelAssociationCountMap[modelId];
-    if (count === undefined) return modelAssociationCountLoading ? "-" : "--";
-    if (count < 0) return "--";
-    return String(count);
-  };
-
   const filteredOverviewModels = order.orderedModels.filter((model) => {
-    const matchesSearch = modelSearchTerm.length === 0 || model.Name.toLowerCase().includes(modelSearchTerm.toLowerCase());
+    const matchesSearch = modelSearchTerm.length === 0 || model.Name.toLowerCase().includes(modelSearchTerm);
     const matchesStrategy = modelStrategyFilter === "all" || model.Strategy === modelStrategyFilter;
     return matchesSearch && matchesStrategy;
   });
 
   const modelPendingDelete = modelDeleteId ? models.find((model) => model.ID === modelDeleteId) ?? null : null;
-  const testProviderId = modelProviders.find(item => item.ID === selectedTestId)?.ProviderID;
+  const testProviderId = modelProviders.find(item => item.ID === testing.selectedTestId)?.ProviderID;
 
-  if (loading && models.length === 0 && providers.length === 0) return <Loading message="加载模型和提供商" />;
+  if (loading && models.length === 0 && providers.length === 0) return <Loading message={t('loading_overview')} />;
 
   return (
     <PageContainer>
@@ -562,7 +302,7 @@ export default function ModelProvidersPage() {
                 <ArrowLeft className="size-3.5" />
                 {t('actions.back_to_list')}
               </Button>
-              <Button onClick={() => openCreateDialog()} size="sm" className="text-xs">
+              <Button onClick={() => associationForm.openCreateDialog()} size="sm" className="text-xs">
                 {t('actions.add_association')}
               </Button>
             </div>
@@ -684,44 +424,33 @@ export default function ModelProvidersPage() {
           models={filteredOverviewModels}
           loading={loading}
           error={overviewError}
-          onRetry={loadOverview}
+          onRetry={() => setOverviewRevision(n => n + 1)}
           emptyText={hasModelOverviewFilter ? t('no_models_filtered') : t('no_models')}
-          associationCountText={getAssociationCountNumberText}
           order={order}
           onSelect={handleModelSelect}
           onCopyModelName={copyModelName}
           onEdit={modelEditor.openEdit}
-          onAddAssociation={openCreateDialog}
+          onAddAssociation={associationForm.openCreateDialog}
           onDelete={setModelDeleteId}
         />
       )}
 
       {selectedModelId && (
-        <>
-          {statusError && (
-            <div className="inset-surface rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
-              {statusError}
-            </div>
-          )}
-          <AssociationList
-            associations={sortedModelProviders}
-            providers={providers}
-            providerStatus={providerStatus}
-            statusUpdating={statusUpdating}
-            deleteId={deleteId}
-            loading={loading}
-            error={associationsError}
-            onRetry={() => fetchModelProviders(selectedModelId)}
-            emptyText={hasAssociationFilter ? t('no_associations_filtered') : t('no_associations')}
-            onRefreshStatus={() => loadProviderStatus(modelProviders, selectedModelId)}
-            onEdit={openEditDialog}
-            onTest={openTestDialog}
-            onOpenDelete={openDeleteDialog}
-            onCloseDelete={() => setDeleteId(null)}
-            onConfirmDelete={handleDelete}
-            onStatusToggle={handleStatusToggle}
-          />
-        </>
+        <AssociationList
+          key={`${selectedModelId}:${associations.revision}`}
+          associations={sortedModelProviders}
+          onToggle={associations.toggle}
+          providers={providers}
+          providerStatus={associations.status}
+          loading={associations.loading}
+          error={associations.error}
+          onRetry={() => associations.reload(selectedModelId)}
+          emptyText={hasAssociationFilter ? t('no_associations_filtered') : t('no_associations')}
+          onRefreshStatus={associations.refreshStatus}
+          onEdit={associationForm.openEditDialog}
+          onTest={testing.openTestDialog}
+          onDelete={handleDelete}
+        />
       )}
 
       <ModelDeleteDialog
@@ -741,42 +470,18 @@ export default function ModelProvidersPage() {
       />
 
       <ModelProviderFormDialog
-        open={open}
-        onOpenChange={setOpen}
-        form={form}
-        onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
-        editingAssociation={editingAssociation}
+        editor={associationForm}
+        onSubmit={(values, configure) => associationForm.submit(values, configure ? setCreatedPrivacy : undefined)}
         models={models}
         providers={providers}
-        headerFields={headerFields}
-        appendHeader={appendHeader}
-        removeHeader={removeHeader}
-        showProviderModels={showProviderModels}
-        setShowProviderModels={setShowProviderModels}
-        selectedProviderId={selectedProviderId}
         providerModelsMap={providerModelsMap}
         providerModelsLoading={providerModelsLoading}
-        sortProviderModels={sortProviderModels}
         loadProviderModels={loadProviderModels}
-        peakTerms={peakTerms}
-        setPeakTerms={setPeakTerms}
-        peakSubmitAttempt={peakSubmitAttempt}
-        autofill={autofill}
-        onAutofillRefresh={refreshAutofill}
-        onAdoptCandidate={adoptCandidate}
       />
 
       <ModelProviderTestDialog
-        open={testDialogOpen}
-        onOpenChange={setTestDialogOpen}
-        onClose={closeTestDialog}
-        testType={testType}
-        setTestType={setTestType}
-        selectedTestId={selectedTestId}
+        testing={testing}
         supportsReactTest={providers.some(p => p.ID === testProviderId && p.Type === "openai")}
-        testResults={testResults}
-        reactTestResult={reactTestResult}
-        executeTest={executeTest}
       />
     </PageContainer>
   );

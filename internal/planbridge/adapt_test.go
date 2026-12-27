@@ -71,6 +71,29 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
+func mustReadAdapted(t *testing.T, raw string, chat, stream bool) []byte {
+	t.Helper()
+	body := io.NopCloser(strings.NewReader(raw))
+	got, err := io.ReadAll(Adapt(body, chat, stream))
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	return got
+}
+
+func readChunkedPassthrough(t *testing.T, raw string, size int) []byte {
+	t.Helper()
+	body := io.NopCloser(strings.NewReader(raw))
+	if size > 0 {
+		body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
+	}
+	got, err := io.ReadAll(Adapt(body, false, true))
+	if err != nil {
+		t.Fatalf("chunk %d: ReadAll: %v", size, err)
+	}
+	return got
+}
+
 func TestAdaptResponsesStreamPassthroughAndClose(t *testing.T) {
 	fixture := realisticSSE()
 	body := &trackingReadCloser{r: strings.NewReader(fixture)}
@@ -91,12 +114,7 @@ func TestAdaptResponsesStreamPassthroughAndClose(t *testing.T) {
 }
 
 func TestAdaptResponsesNonStreamAggregation(t *testing.T) {
-	body := io.NopCloser(strings.NewReader(realisticSSE()))
-	out := Adapt(body, false, false)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, realisticSSE(), false, false)
 	var resp responseObject
 	if err := json.Unmarshal(got, &resp); err != nil {
 		t.Fatalf("aggregate is not valid JSON: %v\n%s", err, got)
@@ -190,12 +208,7 @@ func parseChatStream(t *testing.T, raw []byte) parsedChatStream {
 }
 
 func TestAdaptChatStreamConversion(t *testing.T) {
-	body := io.NopCloser(strings.NewReader(realisticSSE()))
-	out := Adapt(body, true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, realisticSSE(), true, true)
 	parsed := parseChatStream(t, got)
 	if !parsed.done {
 		t.Fatalf("missing [DONE]")
@@ -233,12 +246,7 @@ func TestAdaptChatStreamConversion(t *testing.T) {
 }
 
 func TestAdaptChatNonStreamConversion(t *testing.T) {
-	body := io.NopCloser(strings.NewReader(realisticSSE()))
-	out := Adapt(body, true, false)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, realisticSSE(), true, false)
 	var comp chatCompletion
 	if err := json.Unmarshal(got, &comp); err != nil {
 		t.Fatalf("invalid chat completion: %v\n%s", err, got)
@@ -286,11 +294,7 @@ func TestAdaptChatStreamInterleavedParallelToolCalls(t *testing.T) {
 	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"2}"}`))
 	b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_p","created_at":1700000001,"status":"completed","model":"m","output":[{"id":"fc_a","type":"function_call","call_id":"call_a","name":"tool_a","arguments":"{\"a\":1}"},{"id":"fc_b","type":"function_call","call_id":"call_b","name":"tool_b","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`))
 
-	out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, b.String(), true, true)
 	parsed := parseChatStream(t, got)
 	if parsed.toolIDs[0] != "call_a" || parsed.toolNames[0] != "tool_a" || parsed.toolArgs[0] != `{"a":1}` {
 		t.Fatalf("tool 0 = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
@@ -308,11 +312,7 @@ func TestAdaptChatStreamIncompleteLength(t *testing.T) {
 	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_i","created_at":1700000002,"status":"in_progress","model":"m","output":[]}}`))
 	b.WriteString(sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"partial"}`))
 	b.WriteString(sse("response.incomplete", `{"type":"response.incomplete","response":{"id":"resp_i","created_at":1700000002,"status":"incomplete","model":"m","incomplete_details":{"reason":"max_output_tokens"},"output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}`))
-	out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, b.String(), true, true)
 	parsed := parseChatStream(t, got)
 	if parsed.finishReason != "length" || parsed.content != "partial" {
 		t.Fatalf("finish=%q content=%q", parsed.finishReason, parsed.content)
@@ -357,11 +357,7 @@ func TestSubscriptionDoneIsNotAResponsesTerminal(t *testing.T) {
 func TestAdaptResponsesStreamAbnormalEOF(t *testing.T) {
 	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_e","status":"in_progress","output":[]}}`) +
 		sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"partial"}`)
-	out := Adapt(io.NopCloser(strings.NewReader(raw)), false, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, raw, false, true)
 	if !strings.HasPrefix(string(got), raw) {
 		t.Fatalf("passthrough prefix changed")
 	}
@@ -372,16 +368,14 @@ func TestAdaptResponsesStreamAbnormalEOF(t *testing.T) {
 
 func TestAdaptErrorsDoNotLeakContent(t *testing.T) {
 	const secret = "TOP_SECRET_MARKER_456"
+	created := sse("response.created", `{"type":"response.created","response":{"id":"resp_s","status":"in_progress","output":[]}}`)
 	// Truncated event: pending data is discarded, not echoed in the error.
-	truncated := sse("response.created", `{"type":"response.created","response":{"id":"resp_s","status":"in_progress","output":[]}}`) +
+	truncated := created +
 		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" + secret + "\""
-	// Malformed JSON event.
-	malformed := sse("response.created", `{"type":"response.created","response":{"id":"resp_s","status":"in_progress","output":[]}}`) +
+	malformed := created +
 		sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+secret+`"`)
-	// Explicit upstream error with content in the message.
 	upstreamErr := sse("error", `{"type":"error","code":"rate_limit","message":"`+secret+`"}`)
-	// Truncated mid-delta without completion.
-	noCompletion := sse("response.created", `{"type":"response.created","response":{"id":"resp_s","status":"in_progress","output":[]}}`) +
+	noCompletion := created +
 		sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+secret+`"}`)
 
 	for _, tc := range []struct {
@@ -451,11 +445,7 @@ func TestAdaptBoundedReads(t *testing.T) {
 	maxSSEEventBytes = 256
 	const secret = "TOP_SECRET_MARKER_789"
 	line := sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+strings.Repeat("x", 200)+secret+`"}`)
-	out := Adapt(io.NopCloser(strings.NewReader(line)), true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, line, true, true)
 	if strings.Contains(string(got), secret) || !strings.Contains(string(got), errMsgTooLarge) {
 		t.Fatalf("bounded read output = %s", got)
 	}
@@ -464,8 +454,8 @@ func TestAdaptBoundedReads(t *testing.T) {
 	maxSSELineBytes = 1 << 20
 	maxSSEEventBytes = 16
 	line = sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+secret+`"}`)
-	out = Adapt(io.NopCloser(strings.NewReader(line)), false, false)
-	got, err = io.ReadAll(out)
+	out := Adapt(io.NopCloser(strings.NewReader(line)), false, false)
+	got, err := io.ReadAll(out)
 	if err == nil {
 		t.Fatalf("expected explicit bounded aggregate error, got body %q", got)
 	}
@@ -527,15 +517,7 @@ func TestAdaptPassthroughErrorEventBoundary(t *testing.T) {
 	const partial = `event: response.output_text.delta` + "\n" + `data: {"type":"response.output_text.delta","delta":"hello"`
 
 	for _, chunkSize := range []int{0, 7, 64} {
-		body := io.NopCloser(strings.NewReader(head + partial))
-		if chunkSize > 0 {
-			body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(head + partial), size: chunkSize}}
-		}
-		out := Adapt(body, false, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("chunk %d: ReadAll: %v", chunkSize, err)
-		}
+		got := readChunkedPassthrough(t, head+partial, chunkSize)
 		if !strings.HasPrefix(string(got), head+partial) {
 			t.Fatalf("chunk %d: passthrough prefix changed:\n%s", chunkSize, got)
 		}
@@ -575,11 +557,7 @@ func TestAdaptLargeLegalEventsOverOneMiB(t *testing.T) {
 		b.WriteString(sse("response.function_call_arguments.delta", deltaData))
 		b.WriteString(sse("response.completed", completed))
 		raw := b.String()
-		out := Adapt(io.NopCloser(strings.NewReader(raw)), false, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, raw, false, true)
 		if string(got) != raw {
 			t.Fatalf("large event passthrough was truncated (want %d bytes, got %d)", len(raw), len(got))
 		}
@@ -591,11 +569,7 @@ func TestAdaptLargeLegalEventsOverOneMiB(t *testing.T) {
 		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_big","type":"function_call","status":"in_progress","call_id":"call_big","name":"big_tool","arguments":""}}`))
 		b.WriteString(sse("response.function_call_arguments.delta", deltaData))
 		b.WriteString(sse("response.completed", completed))
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, b.String(), true, true)
 		parsed := parseChatStream(t, got)
 		if parsed.toolIDs[0] != "call_big" || parsed.toolNames[0] != "big_tool" {
 			t.Fatalf("tool metadata = id %q name %q", parsed.toolIDs[0], parsed.toolNames[0])
@@ -644,11 +618,7 @@ func TestAdaptChatStreamBuffersToolUntilRealIDAndName(t *testing.T) {
 		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf1","created_at":1700000100,"status":"completed","model":"m","output":[{"id":"fc_1","type":"function_call","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
 
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, b.String(), true, true)
 		parsed := parseChatStream(t, got)
 		assertNoWrongToolIDs(t, parsed.chunks, "fc_1", "call_0")
 		first := firstToolChunk(t, parsed.chunks)
@@ -671,11 +641,7 @@ func TestAdaptChatStreamBuffersToolUntilRealIDAndName(t *testing.T) {
 		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_2","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf2","created_at":1700000101,"status":"completed","model":"m","output":[{"id":"fc_2","type":"function_call","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
 
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, b.String(), true, true)
 		parsed := parseChatStream(t, got)
 		assertNoWrongToolIDs(t, parsed.chunks, "fc_2", "call_0")
 		first := firstToolChunk(t, parsed.chunks)
@@ -694,11 +660,7 @@ func TestAdaptChatStreamBuffersToolUntilRealIDAndName(t *testing.T) {
 		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_3","output_index":0,"delta":"{\"c\":3}"}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf3","created_at":1700000102,"status":"completed","model":"m","output":[{"id":"fc_3","type":"function_call","call_id":"call_out","name":"out_tool","arguments":"{\"c\":3}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
 
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, b.String(), true, true)
 		parsed := parseChatStream(t, got)
 		assertNoWrongToolIDs(t, parsed.chunks, "fc_3", "call_0")
 		if parsed.toolIDs[0] != "call_out" || parsed.toolNames[0] != "out_tool" || parsed.toolArgs[0] != `{"c":3}` {
@@ -732,11 +694,7 @@ func TestAdaptChatStreamRejectsMissingToolFieldsAtTerminal(t *testing.T) {
 			b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"`+mustItemID(t, tc.itemAdded)+`","output_index":0,"delta":"{}"}`))
 			b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_bad","created_at":1700000110,"status":"completed","model":"m","output":[`+tc.completed+`],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
 
-			out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-			got, err := io.ReadAll(out)
-			if err != nil {
-				t.Fatalf("ReadAll: %v", err)
-			}
+			got := mustReadAdapted(t, b.String(), true, true)
 			if !strings.Contains(string(got), errMsgToolIncomplete) {
 				t.Fatalf("expected explicit tool error %q, got:\n%s", errMsgToolIncomplete, got)
 			}
@@ -757,6 +715,21 @@ func mustItemID(t *testing.T, item string) string {
 	return id
 }
 
+func assertIncompleteToolError(t *testing.T, raw string, chat bool, itemID string) {
+	t.Helper()
+	got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), chat, false))
+	if err == nil {
+		t.Fatalf("expected explicit tool error, got body:\n%s", got)
+	}
+	var aggErr *AggregateError
+	if !errors.As(err, &aggErr) || aggErr.Message != errMsgToolIncomplete {
+		t.Fatalf("error = %T (%v), want *AggregateError(%q)", err, err, errMsgToolIncomplete)
+	}
+	if strings.Contains(string(got), itemID) || strings.Contains(err.Error(), itemID) {
+		t.Fatalf("item id was used as tool call id: body=%q err=%v", got, err)
+	}
+}
+
 func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
 	t.Run("chat_missing_call_id_is_error", func(t *testing.T) {
 		var b strings.Builder
@@ -764,18 +737,7 @@ func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
 		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_ns","type":"function_call","status":"in_progress","name":"ns_tool","arguments":""}}`))
 		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_ns","output_index":0,"delta":"{}"}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_ns","status":"completed","model":"m","output":[{"id":"fc_ns","type":"function_call","name":"ns_tool","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, false)
-		got, err := io.ReadAll(out)
-		if err == nil {
-			t.Fatalf("expected explicit tool error, got body:\n%s", got)
-		}
-		var aggErr *AggregateError
-		if !errors.As(err, &aggErr) || aggErr.Message != errMsgToolIncomplete {
-			t.Fatalf("error = %T (%v), want *AggregateError(%q)", err, err, errMsgToolIncomplete)
-		}
-		if strings.Contains(string(got), `"fc_ns"`) || strings.Contains(err.Error(), `"fc_ns"`) {
-			t.Fatalf("item id was used as tool call id: body=%q err=%v", got, err)
-		}
+		assertIncompleteToolError(t, b.String(), true, `"fc_ns"`)
 	})
 
 	t.Run("chat_late_call_id_from_item_done", func(t *testing.T) {
@@ -785,11 +747,7 @@ func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
 		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_late","output_index":0,"delta":"{\"x\":1}"}`))
 		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_late","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"x\":1}"}}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_late","status":"completed","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, false)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("ReadAll: %v", err)
-		}
+		got := mustReadAdapted(t, b.String(), true, false)
 		var comp chatCompletion
 		if err := json.Unmarshal(got, &comp); err != nil {
 			t.Fatalf("invalid completion: %v\n%s", err, got)
@@ -809,19 +767,33 @@ func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
 		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_rf","type":"function_call","status":"in_progress","name":"rf_tool","arguments":""}}`))
 		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_rf","output_index":0,"delta":"{}"}`))
 		b.WriteString(sse("response.completed", `{"type":"response.completed"}`))
-		out := Adapt(io.NopCloser(strings.NewReader(b.String())), false, false)
-		got, err := io.ReadAll(out)
-		if err == nil {
-			t.Fatalf("expected explicit tool error, got body:\n%s", got)
-		}
-		var aggErr *AggregateError
-		if !errors.As(err, &aggErr) || aggErr.Message != errMsgToolIncomplete {
-			t.Fatalf("error = %T (%v), want *AggregateError(%q)", err, err, errMsgToolIncomplete)
-		}
-		if strings.Contains(string(got), `"fc_rf"`) || strings.Contains(err.Error(), `"fc_rf"`) {
-			t.Fatalf("item id was used as tool call id: body=%q err=%v", got, err)
-		}
+		assertIncompleteToolError(t, b.String(), false, `"fc_rf"`)
 	})
+}
+
+func TestAdaptChatPartialOutputFallback(t *testing.T) {
+	raw := sse("response.created", `{"response":{"id":"r","model":"m","created_at":123}}`) +
+		sse("response.output_text.delta", `{"delta":"draft"}`) +
+		sse("response.reasoning_text.delta", `{"delta":"reason"}`) +
+		sse("response.function_call_arguments.delta", `{"output_index":1,"delta":"{}"}`) +
+		sse("response.output_item.done", `{"output_index":1,"item":{"type":"function_call","id":"item","call_id":"call","name":"f","arguments":"ignored"}}`) +
+		sse("response.completed", `{"response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"final"}]}]}}`)
+	got := mustReadAdapted(t, raw, true, false)
+	var comp chatCompletion
+	if err := json.Unmarshal(got, &comp); err != nil {
+		t.Fatal(err)
+	}
+	if comp.ID != "r" || comp.Model != "m" || comp.Created != 123 || len(comp.Choices) != 1 {
+		t.Fatalf("completion = %+v", comp)
+	}
+	msg := comp.Choices[0].Message
+	if msg.Content == nil || *msg.Content != "final" || msg.ReasoningContent != "reason" || len(msg.ToolCalls) != 1 {
+		t.Fatalf("message = %s", got)
+	}
+	call := msg.ToolCalls[0]
+	if call.ID != "call" || call.Function.Name != "f" || call.Function.Arguments != "{}" || comp.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("tool fallback = %s", got)
+	}
 }
 
 func TestAdaptChatStreamBufferedToolArgsAreBounded(t *testing.T) {
@@ -833,11 +805,7 @@ func TestAdaptChatStreamBufferedToolArgsAreBounded(t *testing.T) {
 	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_cap","created_at":1700000120,"status":"in_progress","model":"m","output":[]}}`))
 	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_cap","output_index":0,"delta":"0123456789abcdef"}`))
 	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_cap","output_index":0,"delta":"more"}`))
-	out := Adapt(io.NopCloser(strings.NewReader(b.String())), true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, b.String(), true, true)
 	if !strings.Contains(string(got), errMsgTooLarge) {
 		t.Fatalf("expected bounded-buffer error, got:\n%s", got)
 	}
@@ -951,11 +919,7 @@ func TestAdaptChatStreamFailureNoFinishMarkerAndKeepsUsage(t *testing.T) {
 			raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_fs","status":"in_progress","model":"m","output":[]}}`) +
 				sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`) +
 				aggregateFailureFixture(tc.response, tc.dataOnly)
-			out := Adapt(io.NopCloser(strings.NewReader(raw)), true, true)
-			got, err := io.ReadAll(out)
-			if err != nil {
-				t.Fatalf("ReadAll: %v", err)
-			}
+			got := mustReadAdapted(t, raw, true, true)
 			if strings.Contains(string(got), "data: [DONE]") {
 				t.Fatalf("failed chat stream must not emit [DONE]:\n%s", got)
 			}
@@ -984,11 +948,7 @@ func TestAdaptChatStreamErrorEventNoDone(t *testing.T) {
 	if !errors.As(failure, &agg) || agg.Usage == nil || agg.Usage.TotalTokens != 9 || strings.Contains(agg.Code, "TOP_SECRET") {
 		t.Error("missing usage or unsafe aggregate error")
 	}
-	out := Adapt(io.NopCloser(strings.NewReader(raw)), true, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	got := mustReadAdapted(t, raw, true, true)
 	if strings.Contains(string(got), "data: [DONE]") {
 		t.Fatalf("error chat stream must not emit [DONE]:\n%s", got)
 	}

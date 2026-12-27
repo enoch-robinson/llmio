@@ -55,7 +55,7 @@ func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Resul
 	link := func(mid, pid uint, enabled, tools, vision, structured bool) {
 		add(&models.ModelWithProvider{
 			ModelID: mid, ProviderID: pid, ProviderModel: "private-upstream", InputPrice: new(987654.0),
-			Status: new(enabled), ToolCall: new(tools), Image: new(vision), StructuredOutput: new(structured),
+			Status: new(enabled), Weight: 1, ToolCall: new(tools), Image: new(vision), StructuredOutput: new(structured),
 		})
 	}
 	link(1, 1, true, true, false, true)
@@ -272,7 +272,7 @@ func TestGatewayDiscoveryLogicalIdentity(t *testing.T) {
 		if err := models.DB.Create(&m).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := models.DB.Create(&models.ModelWithProvider{ModelID: m.ID, ProviderID: 1, Status: new(true)}).Error; err != nil {
+		if err := models.DB.Create(&models.ModelWithProvider{ModelID: m.ID, ProviderID: 1, Status: new(true), Weight: 1}).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -335,10 +335,45 @@ func TestGatewayDiscoveryConfigChanges(t *testing.T) {
 	}
 }
 
+func TestGatewayDiscoveryNonPositiveWeights(t *testing.T) {
+	get := discoveryFixture(t)
+	for _, route := range []struct {
+		model, provider uint
+		weight          int
+		backup          bool
+	}{
+		{1, 1, 1, true},
+		{1, 2, 0, false},
+		{1, 4, -1, true},
+		{2, 2, -1, false},
+		{4, 4, 0, true},
+	} {
+		result := models.DB.Model(&models.ModelWithProvider{}).
+			Where("model_id = ? AND provider_id = ?", route.model, route.provider).
+			Updates(map[string]any{"weight": route.weight, "backup": route.backup})
+		if result.Error != nil || result.RowsAffected != 1 {
+			t.Fatalf("update route %+v: rows=%d err=%v", route, result.RowsAffected, result.Error)
+		}
+	}
+	if ids := get("/v1/models", "admin", 200).Get("data.#.id"); ids.Raw != `["org/chat"]` {
+		t.Errorf("unexpected OpenAI catalog: %s", ids)
+	}
+	info := get("/v1/model/info", "limited", 200).Get("data.0.model_info")
+	if !info.Get("supports_function_calling").Bool() || info.Get("supports_vision").Bool() ||
+		info.Get("supported_endpoints").Raw != `["/v1/chat/completions"]` {
+		t.Errorf("capabilities should come only from the positive-weight Chat backup: %s", info)
+	}
+	if got := get("/v1/discovery/responses/model/info", "admin", 200).Get("data"); got.Raw != `[]` {
+		t.Errorf("invalid Responses routes still visible: %s", got)
+	}
+	get("/v1/models/other", "admin", 404)
+	get("/v1/models/responses", "admin", 404)
+}
+
 func TestGatewayDiscoveryRouteCapabilities(t *testing.T) {
 	get := discoveryFixture(t)
 	// Legacy associations can have NULL capability columns.
-	if err := models.DB.Create(&models.ModelWithProvider{ModelID: 3, ProviderID: 1, Status: new(true)}).Error; err != nil {
+	if err := models.DB.Create(&models.ModelWithProvider{ModelID: 3, ProviderID: 1, Status: new(true), Weight: 1}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if m := get("/v1/models/off", "admin", 200); m.Get("supported_parameters").Raw != "[]" {

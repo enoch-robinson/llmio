@@ -4,6 +4,7 @@ import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { log } from "./logs-test-fixtures"
 import LogsPage from "@/routes/logs"
 import {
   cleanLogs,
@@ -17,7 +18,8 @@ import {
   type LogsResponse,
   type Model,
 } from "@/lib/api"
-import type { AnalyticsFilter, AnalyticsView } from "@/lib/analytics"
+import type { AnalysisNavigationState } from "@/lib/analysis-navigation"
+import { DEFAULT_UI_PREFS, withRefreshSec, writeUiPrefs } from "@/lib/prefs"
 
 vi.mock("@/lib/api", () => ({
   getLogs: vi.fn(),
@@ -51,57 +53,17 @@ const mocked = {
  * 这一页原先对取数失败只弹一条会自己消失的 toast，表体照旧显示"暂无请求
  * 日志"——与模型路由页、供应商页、密钥页是同一处缺陷。翻页失败更隐蔽：
  * 页码变了、行还是上一页的，而页面上没有任何东西说明这一点。
- *
- * 自动刷新（静默）失败**不**落成页面上的错误态——一次网络瞬断就把整页换成
- * 失败态，比保留上一次的结果更打扰人。但这一支**没有被测试钉住**（文件末尾
- * 留了一条 it.todo）：要驱动它得先在界面上选中一个自动刷新档位，而 Radix 的
- * Select 配上假定时器在这个环境里会卡住。那条 `if (!silent)` 是这次原样保留
- * 的既有行为，不是新增的未覆盖——把"改坏了也没有测试会红"写在这里，免得
- * 后来者以为它是被保护着的。
  */
-
-function log(over: Partial<ChatLog> = {}): ChatLog {
-  return {
-    ID: 42,
-    CreatedAt: "2026-09-30T10:00:00+08:00",
-    Name: "deepseek-chat",
-    TraceID: "trace-1",
-    ProviderModel: "deepseek-chat-v3",
-    ProviderName: "scnet",
-    Status: "success",
-    Style: "openai",
-    UserAgent: "curl/8.0",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 1_000_000_000,
-    FirstChunkTime: 200_000_000,
-    ChunkTime: 3_000_000_000,
-    Tps: 40,
-    ChatIO: true,
-    Size: 2048,
-    prompt_tokens: 1000,
-    completion_tokens: 500,
-    total_tokens: 1500,
-    prompt_tokens_details: { cached_tokens: 250 },
-    key_name: "dev-key",
-    input_price: 0,
-    cache_read_price: 0,
-    output_price: 0,
-    currency: "CNY",
-    ...over,
-  }
-}
 
 function response(data: ChatLog[] = [log()]): LogsResponse {
   return { data, total: data.length, page: 1, page_size: 20, pages: data.length ? 1 : 0 }
 }
 
-/** 该时间范围内的空态文案 */
 const NO_DATA = "暂无请求日志"
 
-function renderPage() {
+function renderPage(path = "/") {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[path]}>
       <LogsPage />
     </MemoryRouter>
   )
@@ -316,7 +278,50 @@ describe("日志页 · 错误", () => {
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "0")
   })
 
-  it.todo("自动刷新（静默）失败不落成页面上的错误态——未覆盖，见文件头说明")
+  it("自动刷新失败时静默保留可用的原数据，下一轮成功后替换为新数据", async () => {
+    writeUiPrefs(withRefreshSec(DEFAULT_UI_PREFS, "logs", 5))
+    mocked.getLogs
+      .mockResolvedValueOnce(response())
+      .mockRejectedValueOnce(new Error("数据库忙"))
+      .mockResolvedValueOnce(response([log({ ID: 99, Name: "recovered-model" })]))
+
+    const errorToast = vi.spyOn(toast, "error")
+    vi.useFakeTimers()
+    try {
+      const view = renderPage()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_999)
+      })
+      expect(mocked.getLogs).toHaveBeenCalledTimes(1)
+      expect(screen.getByText("deepseek-chat")).toBeVisible()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(mocked.getLogs).toHaveBeenCalledTimes(2)
+      expect(screen.getByText("deepseek-chat")).toBeVisible()
+      expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeEnabled()
+      expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
+      expect(screen.queryByText("这次没取到，下面是上一次的结果")).not.toBeInTheDocument()
+      expect(screen.queryByText("读取日志失败")).not.toBeInTheDocument()
+      expect(screen.queryByText("数据库忙")).not.toBeInTheDocument()
+      expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument()
+      expect(errorToast).not.toHaveBeenCalled()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(mocked.getLogs).toHaveBeenCalledTimes(3)
+      expect(screen.getByText("recovered-model")).toBeVisible()
+      expect(screen.getByRole("checkbox", { name: "选择 #99 用于对比" })).toBeEnabled()
+      expect(screen.queryByText("deepseek-chat")).not.toBeInTheDocument()
+      view.unmount()
+    } finally {
+      vi.useRealTimers()
+      errorToast.mockRestore()
+    }
+  })
 })
 
 describe("日志页 · 有数据", () => {
@@ -423,11 +428,7 @@ describe("日志页 · 多选筛选", () => {
   it("旧链接上的 model 仍按请求名解释（只读别名）", async () => {
     // 老书签的 `?model=x` 装的是请求名。改键名后它仍得按原意生效，
     // 而不是变成"什么都没筛"——那是静默的行为回归。
-    render(
-      <MemoryRouter initialEntries={["/logs?model=gpt-4o"]}>
-        <LogsPage />
-      </MemoryRouter>
-    )
+    renderPage("/logs?model=gpt-4o")
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
     await waitFor(() =>
@@ -444,11 +445,7 @@ describe("日志页 · 多选筛选", () => {
   it("旧链接里的 all 当作没筛，而不是筛一个叫 all 的值", async () => {
     // 单值时代的链接是 `?status=all`。若按字面理解，读者会得到一个空表，
     // 而筛选器上什么也看不出来——这是最难自查的一类错。
-    render(
-      <MemoryRouter initialEntries={["/?status=all&model=all"]}>
-        <LogsPage />
-      </MemoryRouter>
-    )
+    renderPage("/?status=all&model=all")
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
     expect(mocked.getLogs).toHaveBeenCalledWith(
@@ -469,21 +466,19 @@ describe("日志页 · 多选筛选", () => {
  * 变了但没人知道为什么"的排查就断了线。
  */
 describe("日志页 · 协议转换", () => {
-  /** 打开唯一一行的详情抽屉 */
-  async function openDetail() {
+  async function openDetail(fields: Partial<ChatLog>) {
+    mocked.getLogs.mockResolvedValue(response([log(fields)]))
+    renderPage()
     const user = userEvent.setup({ delay: null })
     await user.click(await screen.findByRole("button", { name: "日志详情: 42" }))
-    return user
   }
 
   it("客户端 openai、上游 anthropic：给出方向，并把每个改动码译成人话", async () => {
-    mocked.getLogs.mockResolvedValue(
-      response([
-        log({ Style: "openai", upstream_style: "anthropic", bridge_notes: "defaulted_max_tokens,dropped_seed" }),
-      ])
-    )
-    renderPage()
-    await openDetail()
+    await openDetail({
+      Style: "openai",
+      upstream_style: "anthropic",
+      bridge_notes: "defaulted_max_tokens,dropped_seed",
+    })
 
     expect(await screen.findByText("协议转换")).toBeInTheDocument()
     expect(screen.getByText("openai → anthropic")).toBeInTheDocument()
@@ -495,34 +490,31 @@ describe("日志页 · 协议转换", () => {
   })
 
   it("订阅日志区分请求档位、实际档位和降级", async () => {
-    mocked.getLogs.mockResolvedValue(response([log({
-      Style: "openai-res", upstream_style: "chatgpt-oauth",
+    await openDetail({
+      Style: "openai-res",
+      upstream_style: "chatgpt-oauth",
       bridge_notes: "tier_request_fast,tier_actual_default,tier_downgraded",
-    })]))
-    renderPage()
-    await openDetail()
+    })
     expect(await screen.findByText("请求档位：Fast")).toBeVisible()
     expect(screen.getByText("实际档位：标准")).toBeVisible()
     expect(screen.getByText("请求 Fast，上游降级为标准档")).toBeVisible()
   })
 
   it("订阅部分完成时说明输出不完整及未执行的参数", async () => {
-    mocked.getLogs.mockResolvedValue(response([log({
-      Style: "openai-res", upstream_style: "chatgpt-oauth", Status: "error",
+    await openDetail({
+      Style: "openai-res",
+      upstream_style: "chatgpt-oauth",
+      Status: "error",
       Error: "[response_stream] response.incomplete: max_output_tokens",
       bridge_notes: "dropped_temperature,dropped_truncation",
-    })]))
-    renderPage()
-    await openDetail()
+    })
     expect(await screen.findByText("回复未完成，输出可能不完整")).toBeInTheDocument()
     expect(screen.getByText("订阅请求已移除 temperature，该设置未生效")).toBeInTheDocument()
     expect(screen.getByText("订阅请求已移除 truncation，该设置未生效")).toBeInTheDocument()
   })
 
   it("同协议直连：不摆出这一节（绝大多数日志都是这种，摆了就是噪声）", async () => {
-    mocked.getLogs.mockResolvedValue(response([log({ Style: "openai", upstream_style: "openai" })]))
-    renderPage()
-    await openDetail()
+    await openDetail({ Style: "openai", upstream_style: "openai" })
 
     // 详情确实开了——否则下面的断言就是"什么都没渲染"的假通过
     expect(await screen.findByText("基本信息")).toBeInTheDocument()
@@ -530,9 +522,7 @@ describe("日志页 · 协议转换", () => {
   })
 
   it("转了但没丢东西：说清是逐字段对应的，而不是留一片空白让人猜", async () => {
-    mocked.getLogs.mockResolvedValue(response([log({ Style: "anthropic", upstream_style: "openai" })]))
-    renderPage()
-    await openDetail()
+    await openDetail({ Style: "anthropic", upstream_style: "openai" })
 
     expect(await screen.findByText("anthropic → openai")).toBeInTheDocument()
     expect(screen.getByText("逐字段一一对应，这次转换没有丢下什么")).toBeInTheDocument()
@@ -541,11 +531,11 @@ describe("日志页 · 协议转换", () => {
   it("码表里没有的新码：显示原码与未知条目，而不是把 i18n 键路径漏到界面上", async () => {
     // 后端加了新码而三语词条还没跟上时会走到这里。i18next 认不出键时默认吐出
     // 键路径本身，"logs:bridge.notes.…" 直接给用户看是明显的缺陷
-    mocked.getLogs.mockResolvedValue(
-      response([log({ Style: "openai", upstream_style: "anthropic", bridge_notes: "brand_new_note" })])
-    )
-    renderPage()
-    await openDetail()
+    await openDetail({
+      Style: "openai",
+      upstream_style: "anthropic",
+      bridge_notes: "brand_new_note",
+    })
 
     expect(await screen.findByText("brand_new_note")).toBeInTheDocument()
     expect(screen.getByText("未知条目")).toBeInTheDocument()
@@ -554,14 +544,7 @@ describe("日志页 · 协议转换", () => {
 })
 
 describe("日志页 · 分析下钻", () => {
-  interface AnalysisState {
-    range: { from: number; to: number }
-    filter: AnalyticsFilter
-    view: AnalyticsView
-    granularity: string
-  }
-
-  function analysisState(over: Partial<AnalysisState> = {}): AnalysisState {
+  function analysisState(over: Partial<AnalysisNavigationState> = {}): AnalysisNavigationState {
     return {
       range: { from: 1_759_996_400_000, to: 1_760_000_000_000 },
       filter: {
@@ -589,7 +572,7 @@ describe("日志页 · 分析下钻", () => {
     )
   }
 
-  function renderWithAnalysis(analysis: AnalysisState) {
+  function renderWithAnalysis(analysis: AnalysisNavigationState) {
     return render(
       <MemoryRouter initialEntries={[{ pathname: "/logs", state: { analysis } }]}>
         <Routes>

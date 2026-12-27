@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -690,55 +689,37 @@ func mustJSONString(t *testing.T, s string) []byte {
 	return b
 }
 
-// ---------------------------------------------------------------------------
-// 条款随「模型 × 上游」关联走
-// ---------------------------------------------------------------------------
+func associationPeakBody(providerModel string, multiplier float64) map[string]any {
+	return map[string]any{
+		"model_id": 1, "provider_id": 2, "provider_name": providerModel, "weight": 1,
+		"peak": map[string]any{
+			"enabled": true,
+			"periods": []map[string]any{
+				{"name": "夜间", "start": "00:30", "end": "08:30", "multiplier": multiplier},
+			},
+		},
+	}
+}
 
-// peakBody 造一份关联请求体；peak 为 nil 时整个字段缺席（= 没配峰谷）。
-func peakBody(providerModel string, peak map[string]any) map[string]any {
-	body := map[string]any{
-		"model_id":         1,
-		"provider_id":      2,
-		"provider_name":    providerModel,
-		"weight":           1,
-		"input_price":      1.0,
-		"cache_read_price": 0.1,
-		"output_price":     2.0,
+func requireAssociationPeak(t *testing.T, row models.ModelWithProvider, providerModel string, multiplier float64) {
+	t.Helper()
+	if row.ProviderModel != providerModel {
+		t.Fatalf("关联 %d 的上游模型名为 %q，期望 %q", row.ID, row.ProviderModel, providerModel)
 	}
-	if peak != nil {
-		body["peak"] = peak
+	if row.Peak == nil || !row.Peak.Enabled || len(row.Peak.Periods) != 1 {
+		t.Fatalf("关联 %d 的峰谷条款不符：%+v", row.ID, row.Peak)
 	}
-	return body
+	period := row.Peak.Periods[0]
+	if period.Name != "夜间" || period.Start != "00:30" || period.End != "08:30" || period.Multiplier != multiplier {
+		t.Fatalf("关联 %d 的峰谷时段不符：%+v", row.ID, period)
+	}
 }
 
 func TestCreateModelProviderKeepsPeakTerms(t *testing.T) {
 	setupPeakHandlerDB(t)
 
-	body := peakBody("gpt-4o", map[string]any{
-		"enabled": true,
-		"periods": []map[string]any{
-			{"name": "夜间", "start": "00:30", "end": "08:30", "multiplier": 0.25},
-		},
-	})
-	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
-	CreateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("创建应成功，实得 %d：%s", w.Code, w.Body.String())
-	}
-
-	// 条款要落在这一条关联自己的行上，而不是某个全局配置里
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("provider_model = ?", "gpt-4o").First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
-	}
-	if row.Peak == nil || !row.Peak.Enabled || len(row.Peak.Periods) != 1 {
-		t.Fatalf("条款未随关联落库：%+v", row.Peak)
-	}
-	if row.Peak.Periods[0].Multiplier != 0.25 {
-		t.Fatalf("乘数不符：%+v", row.Peak.Periods[0])
-	}
+	created := createAssociation(t, associationPeakBody("gpt-4o", 0.25))
+	requireAssociationPeak(t, storedAssociation(t, created.ID), "gpt-4o", 0.25)
 }
 
 func TestUpdateModelProviderKeepsPeakTerms(t *testing.T) {
@@ -746,67 +727,27 @@ func TestUpdateModelProviderKeepsPeakTerms(t *testing.T) {
 
 	seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o"}
 	if err := models.DB.Create(&seed).Error; err != nil {
-		t.Fatalf("seed: %v", err)
+		t.Fatal(err)
 	}
-
-	body := peakBody("gpt-4o", map[string]any{
-		"enabled": true,
-		"periods": []map[string]any{
-			{"name": "峰时", "start": "09:00", "end": "18:00", "multiplier": 1.5},
-		},
-	})
-	c, w := jsonCtx(t, http.MethodPut, "/api/model-providers/"+strconv.FormatUint(uint64(seed.ID), 10), body)
-	withPathParam(c, "id", strconv.FormatUint(uint64(seed.ID), 10))
-	UpdateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("更新应成功，实得 %d：%s", w.Code, w.Body.String())
-	}
-
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("id = ?", seed.ID).First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
-	}
-	if row.Peak == nil || len(row.Peak.Periods) != 1 || row.Peak.Periods[0].Multiplier != 1.5 {
-		t.Fatalf("条款未随更新落库：%+v", row.Peak)
-	}
+	row := updateAssociation(t, seed.ID, associationPeakBody("gpt-4o-mini", 1.5), http.StatusOK)
+	requireAssociationPeak(t, row, "gpt-4o-mini", 1.5)
 }
 
-// 关掉峰谷（请求体不带 peak）之后，旧条款必须从库里消失。
-//
-// 这条钉的是一个真实的陷阱：GORM 的结构体更新跳过零值，而"没配峰谷"
-// 正好就是一个 nil 指针，于是它会被整条跳过——条款会留在行上，
-// 用户下次打开开关时拿回一份早已作废的陈年配置。
 func TestUpdateModelProviderClearsPeakTerms(t *testing.T) {
 	setupPeakHandlerDB(t)
-
-	terms := models.PeakTerms{
-		Enabled: true,
-		Periods: []models.PeakPeriod{{Name: "夜间", Start: "00:30", End: "08:30", Multiplier: 0.25}},
-	}
-	seed := models.ModelWithProvider{
-		ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o", Peak: &terms,
-	}
-	if err := models.DB.Create(&seed).Error; err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	c, w := jsonCtx(t, http.MethodPut, "/api/model-providers/"+strconv.FormatUint(uint64(seed.ID), 10),
-		peakBody("gpt-4o", nil))
-	withPathParam(c, "id", strconv.FormatUint(uint64(seed.ID), 10))
-	UpdateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("更新应成功，实得 %d：%s", w.Code, w.Body.String())
-	}
-
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("id = ?", seed.ID).First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
-	}
-	if row.Peak != nil {
-		t.Fatalf("请求未带 peak 时旧条款应被清掉，实得 %+v", row.Peak)
+	for _, fields := range []map[string]any{{"weight": 1}, {"peak": nil}} {
+		seed := models.ModelWithProvider{
+			ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o", Weight: 2,
+			Peak: &models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
+				{Name: "夜间", Start: "00:30", End: "08:30", Multiplier: 0.25},
+			}},
+		}
+		if err := models.DB.Create(&seed).Error; err != nil {
+			t.Fatal(err)
+		}
+		row := updateAssociation(t, seed.ID, fields, http.StatusOK)
+		if row.Peak != nil {
+			t.Fatalf("更新 %v 后仍保留旧条款：%+v", fields, row.Peak)
+		}
 	}
 }

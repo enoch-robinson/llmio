@@ -150,6 +150,7 @@ func seedOpenCodeRoute(t *testing.T, modelID, providerID uint, providerModel str
 		ProviderID:    providerID,
 		ProviderModel: providerModel,
 		Status:        new(enabled),
+		Weight:        1,
 		ToolCall:      new(true),
 	}
 	if err := models.DB.Create(&route).Error; err != nil {
@@ -216,6 +217,13 @@ func TestGetOpenCodeModelsUsesKeyAuthorizationAndProtocolDiscovery(t *testing.T)
 	seedOpenCodeRoute(t, offboarded.ID, deletedProvider.ID, "chat", true)
 	seedOpenCodeRoute(t, mixed.ID, chatgpt.ID, "plan", true)
 	seedOpenCodeRoute(t, mixed.ID, openai.ID, "chat", true)
+	invalid := []models.ModelWithProvider{
+		{ModelID: chatOnly.ID, ProviderID: responses.ID, Status: new(true), Weight: 0},
+		{ModelID: responsesOnly.ID, ProviderID: openai.ID, Status: new(true), Weight: -1, Backup: new(true)},
+	}
+	if err := models.DB.Create(&invalid).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	allowAll := seedOpenCodeAuthKey(t, "all-models", "sk-secret-allow-all", true, nil, true, nil)
 	_, allResp := requestOpenCodeModels(t, uintString(allowAll.ID))

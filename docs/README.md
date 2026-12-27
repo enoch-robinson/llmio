@@ -1,0 +1,23 @@
+# 按任务找代码
+
+[首次调用](../wiki/Getting-Started.md) · [本地开发](../wiki/Development.md) · [管理台](../webui/README.md) · [检查范围](commit-check.md) · [分支与发布](fork-maintenance.md)
+
+从仓库根目录运行下表的 Go 检查。新克隆没有 `webui/dist` 时使用 `-tags=devui`。`[no tests to run]` 不代表目标行为已验证。
+
+| 任务 | 从哪里跟踪 | 最小验证 |
+|---|---|---|
+| 模型关联、档位、峰谷 | [HTTP 绑定](../handler/api_model_providers.go) → [写入事务](../service/routes.go)。HTTP PUT 没传 `peak` 表示清空，服务内部局部更新则保留。提交后才失效缓存。 | `go test -tags=devui ./handler ./service -run 'Test(ModelProvider|UpdateModelProvider|UpdateRoute|RouteWeight)'` |
+| 模型目录与关联计数 | [可推理目录](../service/discovery.go) 按调用者和有效线路过滤；[管理台计数](../service/models.go) 是未删除的全部关联，不能据此宣称可用。 | `go test -tags=devui ./handler -run '^TestGetModelListAssociationCounts$'`，再按影响跑根包发现测试 |
+| 调度、主备、熔断 | [入口](../handler/chat.go) → [能力解析](../service/before.go) → [候选与派发](../service/chat.go) → [调度器](../balancers/)。本次不适用与上游故障分开记录。 | `go test -tags=devui ./balancers ./service ./handler -run 'Test(Breaker|BalanceChat|ChatRoute|ModelRouteCache)'` |
+| 协议转换与自愈 | [协议契约](protocol-bridge.md) → [请求转换](../bridge/request.go) → [删参决策](../service/selfheal.go)。不可通过重试丢掉输出约束。 | `go test -tags=devui ./bridge ./service -run 'Test(OpenAIToAnthropic|AnthropicToOpenAI|BalanceChat|PlanDrop)'`；流式改动另跑 `-race` |
+| 新上游 / 新协议 | [类型](../consts/consts.go)、[Provider 工厂](../providers/provider.go) 的 `BuildReq` / `Models`、[表单](../webui/src/routes/providers/)。新增协议还要检查 `main.go`、预处理、转换和响应处理。 | `go test -tags=devui ./providers ./bridge ./handler` |
+| 订阅与流式响应 | [订阅说明](chatgpt-oauth.md)、[账号](../internal/chatgpt/)、[协议适配](../internal/planbridge/)、[记录](../service/process.go) | `make test-race`；涉及真实账号、网络或额度时先确认授权 |
+| 管理接口 | [路由](../main.go) → [处理器](../handler/) → [业务](../service/) → [分域客户端](../webui/src/lib/api/) → [页面](../webui/src/routes/) | 操作对应的 handler 测试、页面测试与 `make check-plan` |
+| 数据库与日志维护 | [兼容验证](db-compat-ci.md)、[并发策略](sqlite-concurrency.md)、[压缩安全边界](db-compression-safety.md) | `go test -tags=devui ./models ./service`；旧库验证按兼容文档单独执行，不能用空库代替 |
+| 隐私策略 | [边界](gateway-privacy.md)、[测试语料](gateway-privacy-corpus.md)、[执行引擎](../privacy/) | `go test -race -tags=devui ./privacy ./service ./handler` |
+
+## 文档适用范围
+
+- 日常操作看 [Wiki 导航](../wiki/Home.md)，管理端点看 [管理 API](../wiki/Management-API.md)，路由注册以 `main.go` 为准。
+- [前后端对照表](api-frontend-parity.md)、各阶段测量结果、`*-plan.md` 和 `plans/` 用于查当时的决策与取舍，不代表当前端点、行号或完成状态。
+- 运行命令以 [makefile](../makefile) 和 [前端脚本](../webui/package.json) 为准。检查失败从 `.artifacts/checks.jsonl` 定位当轮日志，不分享凭据或完整敏感日志。

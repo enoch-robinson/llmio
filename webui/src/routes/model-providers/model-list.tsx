@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/table"
 import type { Model } from "@/lib/api"
 import { MobileInfoItem } from "@/components/mobile-info-item"
-import type { ModelOrder } from "@/routes/model-providers/use-model-order"
+import type { ModelOrder, ModelSummary } from "@/routes/model-providers/use-model-order"
 
 const renderStrategy = (strategy?: string) => (strategy === "rotor" ? "Rotor" : "Lottery")
 
@@ -38,14 +38,13 @@ function restoreFocus(row: HTMLElement, modelId: number) {
 
 type Props = {
   /** 已筛选、已排序的模型；筛选在页面里做完，这里只管画 */
-  models: Model[]
+  models: ModelSummary[]
   loading: boolean
   /** 取数失败的原文：有值就先说失败，绝不说"没有模型" */
   error: string | null
   onRetry: () => void
   /** 空态文案由页面给：筛空与本来就没有是两种说法 */
   emptyText: string
-  associationCountText: (modelId: number) => string
   order: ModelOrder
   onSelect: (modelId: number) => void
   /** 快速复制模型名；复制反馈（toast）由页面统一处理，组件只管触发 */
@@ -68,7 +67,6 @@ export function ModelList({
   error,
   onRetry,
   emptyText,
-  associationCountText,
   order,
   onSelect,
   onCopyModelName,
@@ -184,7 +182,7 @@ export function ModelList({
                       <TableCell className="max-w-[240px] truncate text-sm" title={model.Remark || "-"}>
                         {model.Remark || "-"}
                       </TableCell>
-                      <TableCell className="text-sm text-center">{associationCountText(model.ID)}</TableCell>
+                      <TableCell className="text-sm text-center">{String(model.association_count)}</TableCell>
                       <TableCell className="text-center">{model.MaxRetry}</TableCell>
                       <TableCell className="text-center">{model.TimeOut}</TableCell>
                       <TableCell className="text-sm text-muted-foreground text-center">{renderStrategy(model.Strategy)}</TableCell>
@@ -248,7 +246,7 @@ export function ModelList({
                   <MobileInfoItem label={t("mobile.max_retry")} value={model.MaxRetry} />
                   <MobileInfoItem label={t("mobile.timeout")} value={t("mobile.timeout_unit", { value: model.TimeOut })} />
                   <MobileInfoItem label={t("mobile.strategy")} value={renderStrategy(model.Strategy)} />
-                  <MobileInfoItem label={t("mobile.associations")} value={associationCountText(model.ID)} />
+                  <MobileInfoItem label={t("mobile.associations")} value={String(model.association_count)} />
                 </div>
               </div>
             ))}

@@ -3,7 +3,7 @@ import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { FieldArrayWithId, UseFormReturn } from "react-hook-form";
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
 import {
   Dialog,
   DialogContent,
@@ -19,39 +19,18 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { RefreshCw } from "lucide-react";
 import type { Model, Provider, ProviderModel } from "@/lib/api";
-import type { ModelWithProvider } from "@/lib/api";
-import type { ModelProviderFormValues } from "./use-model-provider-form";
-import type { ModelAutofillState } from "./use-model-provider-form";
+import type { ModelProviderFormValues, useModelProviderForm } from "./use-model-provider-form";
 import { ModelAutofillPanel } from "./model-autofill-panel";
-import type { ModelMetadataCandidate } from "@/lib/api";
 import { PeakTermsEditor } from "./peak-terms-editor";
-import type { PeakTermsForm } from "@/lib/peak";
 
 type ModelProviderFormDialogProps = {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  form: UseFormReturn<ModelProviderFormValues>;
+  editor: ReturnType<typeof useModelProviderForm>;
   onSubmit: (values: ModelProviderFormValues, configure: boolean) => Promise<void>;
-  editingAssociation: ModelWithProvider | null;
   models: Model[];
   providers: Provider[];
-  headerFields: FieldArrayWithId<ModelProviderFormValues, "customer_headers", "id">[];
-  appendHeader: (value: { key: string; value: string }) => void;
-  removeHeader: (index: number) => void;
-  showProviderModels: boolean;
-  setShowProviderModels: (show: boolean) => void;
-  selectedProviderId: number;
   providerModelsMap: Record<number, ProviderModel[]>;
   providerModelsLoading: Record<number, boolean>;
-  sortProviderModels: (providerId: number, query: string) => ProviderModel[];
   loadProviderModels: (providerId: number, force?: boolean) => Promise<void>;
-  peakTerms: PeakTermsForm | null;
-  setPeakTerms: (next: PeakTermsForm | null) => void;
-  peakSubmitAttempt: number;
-  /** 自动填写区要的全部状态（§5.1） */
-  autofill: ModelAutofillState;
-  onAutofillRefresh: () => void;
-  onAdoptCandidate: (candidate: ModelMetadataCandidate) => void;
 };
 
 const PRICE_PRECISION = 1_000_000;
@@ -130,36 +109,28 @@ export function PriceInput({ value, onChange, onBlur, name }: {
 }
 
 export function ModelProviderFormDialog({
-  open,
-  onOpenChange,
-  form,
+  editor,
   onSubmit,
-  editingAssociation,
   models,
   providers,
-  headerFields,
-  appendHeader,
-  removeHeader,
-  showProviderModels,
-  setShowProviderModels,
-  selectedProviderId,
   providerModelsMap,
   providerModelsLoading,
-  sortProviderModels,
   loadProviderModels,
-  peakTerms,
-  setPeakTerms,
-  peakSubmitAttempt,
-  autofill,
-  onAutofillRefresh,
-  onAdoptCandidate,
 }: ModelProviderFormDialogProps) {
+  const {
+    open, saving, setOpen, form, editingAssociation,
+    headerFields, appendHeader, removeHeader,
+    showProviderModels, setShowProviderModels, selectedProviderId, sortProviderModels,
+    peakTerms, setPeakTerms, peakSubmitAttempt,
+    autofill, refreshAutofill, adoptCandidate,
+  } = editor;
   const { t } = useTranslation(['models', 'common']);
+  const returnFocus = useDialogReturnFocus();
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={setOpen}>
       {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
           在控制台告警，而告警多了就没人看了。 */}
-      <DialogContent className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
+      <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
             {editingAssociation ? t('association_form.edit_title') : t('association_form.add_title')}
@@ -412,8 +383,8 @@ export function ModelProviderFormDialog({
               <ModelAutofillPanel
                 state={autofill}
                 canRefresh={!!selectedProviderId && !!form.watch('provider_name')?.trim()}
-                onRefresh={onAutofillRefresh}
-                onAdopt={onAdoptCandidate}
+                onRefresh={refreshAutofill}
+                onAdopt={adoptCandidate}
               />
 
               <FormLabel>{t('association_form.params')}</FormLabel>
@@ -630,11 +601,11 @@ export function ModelProviderFormDialog({
 
             {!editingAssociation && <PrivacyAfterCreate />}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 {t('association_form.cancel')}
               </Button>
-              <Button type="submit">
-                {editingAssociation ? t('common:actions.update') : t('common:actions.create')}
+              <Button type="submit" disabled={saving}>
+                {saving ? t('model_form.saving') : editingAssociation ? t('common:actions.update') : t('common:actions.create')}
               </Button>
             </DialogFooter>
           </form>

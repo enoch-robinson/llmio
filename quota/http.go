@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -328,6 +329,18 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 	}
 	defer res.Body.Close()
 
+	data, err := readJSONResponse(res)
+	if err != nil {
+		return nil, err
+	}
+	items, err := extractItems(data, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &HTTPAdapterResult{Items: items, Raw: data}, nil
+}
+
+func readJSONResponse(res *http.Response) (any, error) {
 	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取响应失败: %w", err)
@@ -343,12 +356,7 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 	if err := json.Unmarshal(text, &data); err != nil {
 		return nil, fmt.Errorf("响应不是 JSON: %s", truncateForError(string(text)))
 	}
-
-	items, err := extractItems(data, cfg)
-	if err != nil {
-		return nil, err
-	}
-	return &HTTPAdapterResult{Items: items, Raw: data}, nil
+	return data, nil
 }
 
 // maxHTTPBodyBytes 限制响应体大小：余量接口的响应都很小，
@@ -358,10 +366,6 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 // 真实上限 8MiB 在测试里要造好几 MB 数据。与沙箱的 maxFetchBytes 同一套做法。
 var maxHTTPBodyBytes int64 = 8 << 20 // 8MiB
 
-// extractItems 从响应里挑出条目行。
-//
-// rowsFromMap 的键序问题在这里同样存在：原 JS 用 Object.entries 的顺序，
-// Go 的 map 无序，因此按路径字符串排序后输出，保证同一份配置每次顺序稳定。
 func extractItems(data any, cfg HTTPAdapterConfig) ([]map[string]any, error) {
 	picked := data
 	if cfg.ItemsPath != "" {
@@ -389,23 +393,12 @@ func extractItems(data any, cfg HTTPAdapterConfig) ([]map[string]any, error) {
 			continue
 		}
 		merged := map[string]any{}
-		for k, v := range cfg.Constants {
-			merged[k] = v
+		maps.Copy(merged, cfg.Constants)
+		// 未配字段映射时整行透传，交给契约按别名识别，认不出时明确报错。
+		if len(cfg.Map) != 0 {
+			row = MapRow(row, cfg.Map)
 		}
-		if len(cfg.Map) == 0 {
-			// 未配字段映射时整行透传，交给契约按别名识别。
-			//
-			// 契约存在的意义就是认得 used/usedAmount/usage/已用 这一类写法。
-			// 若对端本就返回接近契约形状的结构（自建网关很常见），
-			// 这时写一份 map 反而是多余的。真认不出时契约会明确报错，不会静默。
-			for k, v := range row {
-				merged[k] = v
-			}
-		} else {
-			for k, v := range MapRow(row, cfg.Map) {
-				merged[k] = v
-			}
-		}
+		maps.Copy(merged, row)
 		// id 按**原始下标**编号（跳过元素后不重排），与原实现一致
 		if s := toStr(merged["id"]); s == "" {
 			merged["id"] = fmt.Sprintf("item-%d", i+1)

@@ -25,6 +25,7 @@ check() {
   fi
 }
 check format make fmt-check
+check tools make test-tools
 check lint bun run --cwd webui lint
 check web-build bun run --cwd webui build
 check vet go vet ./...

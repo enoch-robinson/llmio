@@ -10,6 +10,7 @@ package quota
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
@@ -111,14 +112,9 @@ var unitAliases = map[string]Unit{
 	"time": UnitCount, "count": UnitCount, "次": UnitCount, "times": UnitCount,
 }
 
-// NormalizeUnit 归一单位。无法识别时返回 UnitUnknown 并原样保留原文——
-// 丢掉原文会让"未知单位"变得无法排查。
+// NormalizeUnit 归一单位。无法识别时返回 UnitUnknown。
 func NormalizeUnit(raw string) Unit {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if u, ok := unitAliases[key]; ok {
-		return u
-	}
-	return UnitUnknown
+	return unitAliases[strings.ToLower(strings.TrimSpace(raw))]
 }
 
 // UnitKindOf 把单位归类，决定默认格式化。
@@ -171,11 +167,7 @@ func WindowLabel(w Window) string {
 
 // NormalizeWindow 归一窗口。无法识别返回 WindowNone。
 func NormalizeWindow(raw string) Window {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if w, ok := windowAliases[key]; ok {
-		return w
-	}
-	return WindowNone
+	return windowAliases[strings.ToLower(strings.TrimSpace(raw))]
 }
 
 // ---------------------------------------------------------------------------
@@ -354,16 +346,14 @@ func filterRecords(arr []any) []map[string]any {
 // rowsFromMap 把对象映射摊成条目。键序不稳定，因此排序后输出——
 // 否则同一个数据源每次刷新条目顺序都可能不同，界面上会跳。
 func rowsFromMap(m map[string]any) []map[string]any {
-	keys := sortedKeys(m)
+	keys := SortedKeys(m)
 
 	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
 		switch val := m[k].(type) {
 		case map[string]any:
 			row := make(map[string]any, len(val)+1)
-			for kk, vv := range val {
-				row[kk] = vv
-			}
+			maps.Copy(row, val)
 			if _, ok := row["id"]; !ok {
 				row["id"] = k
 			}
@@ -400,10 +390,8 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 	// 父级自己给了 id 就用它做前缀，条目标识才追得回原始数据；
 	// 没给才退回"第几条"的生成式 id（与 Normalize 的默认一致）
 	prefix := base
-	if v, ok := lookup(row, "id"); ok {
-		if s := toStr(v); s != "" {
-			prefix = opts.IDPrefix + s
-		}
+	if id := toStr(lookup(row, "id")); id != "" {
+		prefix = opts.IDPrefix + id
 	}
 
 	containers := make([]map[string]any, 0, 2)
@@ -413,7 +401,7 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 		}
 	}
 	if len(containers) == 0 {
-		for _, key := range sortedKeys(row) {
+		for _, key := range SortedKeys(row) {
 			m, ok := row[key].(map[string]any)
 			if ok && len(m) > 0 && allObjects(m) {
 				containers = append(containers, m)
@@ -431,9 +419,7 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 			}
 			expanded = true
 			child := make(map[string]any, len(sub)+3)
-			for k, v := range sub {
-				child[k] = v
-			}
+			maps.Copy(child, sub)
 			if _, ok := child["id"]; !ok {
 				child["id"] = prefix + ":" + key
 			}
@@ -458,14 +444,12 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 		// 容器里一个对象子项都没有：它本身可能就是一条
 		// （{"usage": {"used": 5, "total": 10}}）。补上父级的 id/label 再试。
 		child := make(map[string]any, len(container)+2)
-		for k, v := range container {
-			child[k] = v
-		}
+		maps.Copy(child, container)
 		if _, ok := child["id"]; !ok {
 			child["id"] = prefix
 		}
-		if _, ok := lookup(child, "label"); !ok {
-			if label, ok := lookup(row, "label"); ok {
+		if lookup(child, "label") == nil {
+			if label := lookup(row, "label"); label != nil {
 				child["label"] = label
 			}
 		}
@@ -480,7 +464,7 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 //
 // 不定序的话顺序随 map 遍历变化，同一个源每刷一次卡片上的条目就重排一次。
 func windowOrder(container map[string]any) []string {
-	keys := sortedKeys(container)
+	keys := SortedKeys(container)
 	sort.SliceStable(keys, func(i, j int) bool {
 		return windowRank(keys[i]) < windowRank(keys[j])
 	})
@@ -514,16 +498,6 @@ func allObjects(m map[string]any) bool {
 	return true
 }
 
-// sortedKeys 按键名排序，让依赖 map 遍历的输出稳定下来。
-func sortedKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // fieldAliases 各语义字段的别名。
 //
 // percent 是**已用**百分比（见 normItem 的说明）：上游只报百分比时，这一个数
@@ -545,14 +519,17 @@ var fieldAliases = map[string][]string{
 	"extra":     {"extra", "detail", "details", "额外"},
 }
 
-// lookup 按别名顺序取第一个存在的字段。
-func lookup(row map[string]any, kind string) (any, bool) {
-	for _, alias := range fieldAliases[kind] {
-		if v, ok := row[alias]; ok && v != nil {
-			return v, true
+func firstPresent(row map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if v := row[key]; v != nil {
+			return v
 		}
 	}
-	return nil, false
+	return nil
+}
+
+func lookup(row map[string]any, kind string) any {
+	return firstPresent(row, fieldAliases[kind]...)
 }
 
 // toFloat 把字段值转成浮点。非数值返回 nil。
@@ -622,95 +599,48 @@ func toStr(v any) string {
 //
 // 返回 ok=false 表示这条完全没有可识别的数值——按契约应当跳过。
 func normItem(row map[string]any, opts NormalizeOptions) (Item, bool) {
-	item := Item{Extra: map[string]any{}}
-
-	if v, ok := lookup(row, "id"); ok {
-		item.ID = toStr(v)
-	}
-	if v, ok := lookup(row, "label"); ok {
-		item.Label = toStr(v)
+	item := Item{
+		ID:        toStr(lookup(row, "id")),
+		Label:     toStr(lookup(row, "label")),
+		Used:      toFloat(lookup(row, "used")),
+		Total:     toFloat(lookup(row, "total")),
+		Remaining: toFloat(lookup(row, "remaining")),
+		Percent:   toFloat(lookup(row, "percent")),
+		Unit:      NormalizeUnit(toStr(lookup(row, "unit"))),
 	}
 	if item.Label == "" {
 		item.Label = item.ID
 	}
-
-	used, hasUsed := lookupFloat(row, "used")
-	total, hasTotal := lookupFloat(row, "total")
-	remaining, hasRemaining := lookupFloat(row, "remaining")
-	// 上游可能只报一个百分比（opencode 的用量窗口就是 {percent, resetsAt, status}）。
-	// 它与按 used/total 推出来的那一个是同一个口径：**已用**百分比。
-	percent, hasPercent := lookupFloat(row, "percent")
-
-	if raw, ok := lookup(row, "unit"); ok {
-		item.Unit = NormalizeUnit(toStr(raw))
-	}
-	// 只有百分比：把另外三个数补出来，让它与"给了数"的行同构。unit 为 % 的条目
-	// 在下游一律是 remaining = 剩余百分比（DefaultFormat 也按这个渲染），
-	// 所以 used 取百分比本身、remaining 取它的补数。
-	if hasPercent && !hasUsed && !hasTotal && !hasRemaining &&
-		(item.Unit == UnitUnknown || item.Unit == UnitPercent) {
-		if item.Unit == UnitUnknown {
-			item.Unit = UnitPercent
-		}
-		p := *percent
-		hundred := 100.0
-		rest := 100 - p
-		used, hasUsed = &p, true
-		total, hasTotal = &hundred, true
-		remaining, hasRemaining = &rest, true
-	}
-	// 单位给了 % 但没给总量时，总量按 100 算——否则百分比无从比较
-	if item.Unit == UnitPercent && !hasTotal {
-		hundred := 100.0
-		total, hasTotal = &hundred, true
-	}
-
-	// "三者任意两个"补全：余量接口经常只给其中两个
-	used, total, remaining, ok := complete(used, hasUsed, total, hasTotal, remaining, hasRemaining)
-	if !ok {
+	if !complete(&item) {
 		return Item{}, false
 	}
-	item.Used, item.Total, item.Remaining = used, total, remaining
 
 	// Percent 是**已用**百分比，不是剩余百分比。
 	//
 	// 这个方向很重要：告警阈值按"用了多少"设定（warningAt=80 意为用掉八成即告警），
 	// 状态推导也按已用判断。若算成剩余百分比，100% 剩余会被判成"用尽"，
 	// 而 0% 剩余会被判成"健康"——完全反过来。
-	switch {
-	case hasPercent:
-		// 显式给的百分比优先：上游知道得比我们按 used/total 反推的准
-		p := *percent
-		item.Percent = &p
-	case item.Unit == UnitPercent:
-		// 单位是 % 时 remaining 本身就是剩余百分比，已用即其补数
-		if item.Remaining != nil {
-			p := 100 - *item.Remaining
-			item.Percent = &p
-		}
-	default:
-		if item.Used != nil && item.Total != nil && *item.Total > 0 {
-			p := (*item.Used / *item.Total) * 100
-			item.Percent = &p
+	// 上游显式给的百分比比按 used/total 反推的准，缺失时才推导。
+	if item.Percent == nil {
+		switch {
+		case item.Unit == UnitPercent:
+			// 单位是 % 时 remaining 本身就是剩余百分比，已用即其补数
+			if item.Remaining != nil {
+				item.Percent = new(100 - *item.Remaining)
+			}
+		case item.Used != nil && item.Total != nil && *item.Total > 0:
+			item.Percent = new((*item.Used / *item.Total) * 100)
 		}
 	}
 
-	if raw, ok := lookup(row, "window"); ok {
-		item.Window = NormalizeWindow(toStr(raw))
-	}
-	if raw, ok := lookup(row, "resetAt"); ok {
-		item.ResetAt = CoerceTime(raw)
-	}
-	if raw, ok := lookup(row, "expireAt"); ok {
-		item.ExpireAt = CoerceTime(raw)
-	}
-	if raw, ok := lookup(row, "format"); ok {
-		item.Format = toStr(raw)
-	}
-	if raw, ok := lookup(row, "extra"); ok {
-		if m, ok := raw.(map[string]any); ok {
-			item.Extra = m
-		}
+	item.Window = NormalizeWindow(toStr(lookup(row, "window")))
+	item.ResetAt = CoerceTime(lookup(row, "resetAt"))
+	item.ExpireAt = CoerceTime(lookup(row, "expireAt"))
+	item.Format = toStr(lookup(row, "format"))
+	if extra, ok := lookup(row, "extra").(map[string]any); ok {
+		item.Extra = extra
+	} else {
+		item.Extra = map[string]any{}
 	}
 
 	item.Status = deriveStatus(row, item, opts.WarningAt)
@@ -718,75 +648,35 @@ func normItem(row map[string]any, opts NormalizeOptions) (Item, bool) {
 	return item, true
 }
 
-func lookupFloat(row map[string]any, kind string) (*float64, bool) {
-	v, ok := lookup(row, kind)
-	if !ok {
-		return nil, false
+func complete(item *Item) bool {
+	// opencode 的用量窗口可能只报已用百分比，不能把它当成其他单位的额度。
+	if item.Percent != nil && item.Used == nil && item.Total == nil && item.Remaining == nil &&
+		(item.Unit == UnitUnknown || item.Unit == UnitPercent) {
+		item.Unit = UnitPercent
+		item.Used = new(*item.Percent)
 	}
-	f := toFloat(v)
-	if f == nil {
-		return nil, false
-	}
-	return f, true
-}
-
-// complete 做"三者任意两个"补全。
-//
-// 返回 ok=false 表示三者一个都没有——这条应当被跳过。
-func complete(
-	used *float64, hasUsed bool,
-	total *float64, hasTotal bool,
-	remaining *float64, hasRemaining bool,
-) (*float64, *float64, *float64, bool) {
-	// 借本地变量避免直接改指针指向的值
-	var u, t, r *float64
-	if hasUsed {
-		u = used
-	}
-	if hasTotal {
-		t = total
-	}
-	if hasRemaining {
-		r = remaining
+	// 单位给了 % 但没给总量时，总量按 100 算——否则百分比无从比较
+	if item.Unit == UnitPercent && item.Total == nil {
+		item.Total = new(100.0)
 	}
 
-	count := 0
-	for _, p := range []*float64{u, t, r} {
-		if p != nil {
-			count++
-		}
+	switch {
+	case item.Used == nil && item.Total != nil && item.Remaining != nil:
+		item.Used = new(*item.Total - *item.Remaining)
+	case item.Total == nil && item.Used != nil && item.Remaining != nil:
+		item.Total = new(*item.Used + *item.Remaining)
+	case item.Remaining == nil && item.Used != nil && item.Total != nil:
+		item.Remaining = new(*item.Total - *item.Used)
 	}
-	if count == 0 {
-		return nil, nil, nil, false
-	}
-
-	if u == nil && t != nil && r != nil {
-		v := *t - *r
-		u = &v
-	}
-	if t == nil && u != nil && r != nil {
-		v := *u + *r
-		t = &v
-	}
-	if r == nil && t != nil && u != nil {
-		v := *t - *u
-		r = &v
-	}
-	// 说明：曾经这里有一条"单位是 % 且只给一个数就当作剩余百分比"的兜底，
-	// 但它不可达也无意义——unit 为 % 时 total 已被默认成 100，
-	// 单值场景走的是上面的 total-remaining 推导；而若唯一的值就是 total，
-	// 该兜底只是把 nil 赋给 nil。已删除。
-	return u, t, r, true
+	return item.Used != nil || item.Total != nil || item.Remaining != nil
 }
 
 // deriveStatus 推导状态。
 //
 // 优先用上游显式给的状态（它知道得比我们多），否则按阈值推。
 func deriveStatus(row map[string]any, item Item, warningAt float64) Status {
-	if raw, ok := lookup(row, "status"); ok {
-		if s := NormalizeStatus(toStr(raw)); s != StatusUnknown {
-			return s
-		}
+	if s := NormalizeStatus(toStr(lookup(row, "status"))); s != StatusUnknown {
+		return s
 	}
 
 	// 剩余归零比百分比更直接，优先判定
@@ -806,7 +696,6 @@ func deriveStatus(row map[string]any, item Item, warningAt float64) Status {
 	if item.Remaining != nil {
 		return StatusOK
 	}
-	// 三个数一个都没有：无从判断
 	return StatusUnknown
 }
 

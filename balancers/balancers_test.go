@@ -4,17 +4,44 @@ import (
 	"testing"
 )
 
-func TestLotteryPopEmpty(t *testing.T) {
-	w := NewLottery(map[uint]int{})
-	if _, err := w.Pop(); err == nil {
-		t.Fatalf("expected error on empty set")
-	}
-}
-
-func TestLotteryPopZeroTotal(t *testing.T) {
-	w := NewLottery(map[uint]int{1: 0, 2: 0})
-	if _, err := w.Pop(); err == nil {
-		t.Fatalf("expected error when total weight is zero")
+func TestBalancerEligibleWeights(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		newBalancer func(map[uint]int) Balancer
+	}{
+		{"lottery", func(items map[uint]int) Balancer { return NewLottery(items) }},
+		{"rotor", func(items map[uint]int) Balancer { return NewRotor(items) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, items := range []map[uint]int{nil, {1: 0, 2: 0}, {1: -1, 2: 0}} {
+				b := tc.newBalancer(items)
+				if _, err := b.Pop(); err == nil || !b.Empty() {
+					t.Fatalf("expected empty pool for %v", items)
+				}
+			}
+			valid := tc.newBalancer(map[uint]int{1: 10, 2: 3})
+			valid.Reduce(1)
+			valid.Delete(2)
+			if id, err := valid.Pop(); err != nil || id != 1 || valid.Empty() {
+				t.Fatalf("429 must retain candidate: id=%d err=%v", id, err)
+			}
+			valid.Delete(1)
+			if _, err := valid.Pop(); err == nil || !valid.Empty() {
+				t.Fatal("last deletion must exhaust pool")
+			}
+			b := tc.newBalancer(map[uint]int{1: 0, 2: -10, 3: 1})
+			for range 2 {
+				if id, err := b.Pop(); err != nil || id != 3 {
+					t.Errorf("only positive weight should be selected: id=%d err=%v", id, err)
+				}
+				b.Reduce(3)
+			}
+			b.Delete(3)
+			b.Reduce(3)
+			if _, err := b.Pop(); err == nil || !b.Empty() {
+				t.Errorf("non-positive or removed items kept pool alive: err=%v", err)
+			}
+		})
 	}
 }
 
@@ -31,247 +58,45 @@ func TestLotteryPopSingle(t *testing.T) {
 	}
 }
 
-func TestLotteryDelete(t *testing.T) {
-	w := NewLottery(map[uint]int{1: 1})
-	w.Delete(1)
-	if _, err := w.Pop(); err == nil {
-		t.Fatalf("expected error after deleting the only key")
-	}
-}
-
-// Empty 是上层判断「主池是否耗尽、要不要降级到备用池」的依据。
-// 关键语义：Reduce（429 降权）不移出候选，不能算耗尽。
-func TestLotteryEmpty(t *testing.T) {
-	w := NewLottery(map[uint]int{})
-	if !w.Empty() {
-		t.Fatal("Empty() = false on empty set, want true")
-	}
-
-	w = NewLottery(map[uint]int{1: 10})
-	if w.Empty() {
-		t.Fatal("Empty() = true with one item, want false")
-	}
-
-	w.Reduce(1)
-	if w.Empty() {
-		t.Fatal("Empty() = true after Reduce, want false（429 降权仍留在池里）")
-	}
-
-	w.Delete(1)
-	if !w.Empty() {
-		t.Fatal("Empty() = false after deleting the only key, want true")
-	}
-}
-
-func TestRotorEmpty(t *testing.T) {
-	w := NewRotor(map[uint]int{})
-	if !w.Empty() {
-		t.Fatal("Empty() = false on empty list, want true")
-	}
-
-	w = NewRotor(map[uint]int{1: 5, 2: 3})
-	if w.Empty() {
-		t.Fatal("Empty() = true with two items, want false")
-	}
-
-	// Reduce 只把元素移到队尾，不移出
-	w.Reduce(1)
-	if w.Empty() {
-		t.Fatal("Empty() = true after Reduce, want false")
-	}
-
-	w.Delete(1)
-	w.Delete(2)
-	if !w.Empty() {
-		t.Fatal("Empty() = false after deleting all items, want true")
-	}
-}
-
 func TestRotor(t *testing.T) {
-	t.Run("NewRotor", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-			3: 30,
-		}
-		wl := NewRotor(items)
-
-		if wl.Len() != 3 {
-			t.Errorf("Expected length 3, got %d", wl.Len())
-		}
-	})
-
-	t.Run("Pop", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-			3: 30,
-		}
-		wl := NewRotor(items)
-
-		// Should return the item with highest weight (3)
-		result, err := wl.Pop()
-		if err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if result != 3 {
-			t.Errorf("Expected item 3 (highest weight), got %d", result)
-		}
-	})
-
-	t.Run("Pop empty list", func(t *testing.T) {
-		wl := NewRotor(map[uint]int{})
-		_, err := wl.Pop()
-		if err == nil {
-			t.Error("Expected error when popping from empty list")
-		}
-	})
-
-	t.Run("Delete", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-			3: 30,
-		}
-		wl := NewRotor(items)
-
-		wl.Delete(2)
-		if wl.Len() != 2 {
-			t.Errorf("Expected length 2 after deletion, got %d", wl.Len())
-		}
-
-		// Verify item 2 is no longer accessible
-		found := false
-		for e := wl.Front(); e != nil; e = e.Next() {
-			if e.Value.(uint) == 2 {
-				found = true
-				break
+	for _, tc := range []struct {
+		name           string
+		items          map[uint]int
+		reduce, remove uint
+		want           []uint
+	}{
+		{"initial order", map[uint]int{1: 5, 2: 15, 3: 10, 4: 20, 5: 8}, 0, 0, []uint{4, 2, 3, 5, 1}},
+		{"delete middle", map[uint]int{1: 10, 2: 20, 3: 30}, 0, 2, []uint{3, 1}},
+		{"reduce front", map[uint]int{1: 10, 2: 20, 3: 30}, 3, 0, []uint{2, 1, 3}},
+		{"missing items", map[uint]int{1: 10, 2: 20}, 999, 999, []uint{2, 1}},
+		{"reduce then delete", map[uint]int{1: 10, 2: 20, 3: 30, 4: 40}, 3, 1, []uint{4, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewRotor(tc.items)
+			if tc.reduce != 0 {
+				b.Reduce(tc.reduce)
 			}
-		}
-		if found {
-			t.Error("Item 2 should have been deleted")
-		}
-	})
-
-	t.Run("Delete non-existent item", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-		}
-		wl := NewRotor(items)
-
-		originalLen := wl.Len()
-		wl.Delete(999) // Non-existent item
-
-		if wl.Len() != originalLen {
-			t.Error("Deleting non-existent item should not change list length")
-		}
-	})
-
-	t.Run("Reduce", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-			3: 30,
-		}
-		wl := NewRotor(items)
-
-		// Reduce item 3 (highest weight)
-		wl.Reduce(3)
-
-		// Item 3 should now be at the back
-		last := wl.Back()
-		if last.Value.(uint) != 3 {
-			t.Errorf("Expected item 3 to be moved to back after reduce, got %d", last.Value.(uint))
-		}
-	})
-
-	t.Run("Reduce non-existent item", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-		}
-		wl := NewRotor(items)
-
-		originalLen := wl.Len()
-		wl.Reduce(999) // Non-existent item
-
-		if wl.Len() != originalLen {
-			t.Error("Reducing non-existent item should not change list length")
-		}
-	})
-
-	t.Run("Multiple operations", func(t *testing.T) {
-		items := map[uint]int{
-			1: 10,
-			2: 20,
-			3: 30,
-			4: 40,
-		}
-		wl := NewRotor(items)
-
-		// Initial state: [4, 3, 2, 1] (sorted by weight)
-
-		// Pop should return 4 (but doesn't remove it from list)
-		result, _ := wl.Pop()
-		if result != 4 {
-			t.Errorf("Expected 4, got %d", result)
-		}
-
-		// List is still [4, 3, 2, 1] after Pop
-
-		// Reduce 3 (moves it to the back)
-		wl.Reduce(3)
-
-		// After reducing 3: [4, 2, 1, 3]
-
-		// Next pop should return 4 (still highest)
-		result, _ = wl.Pop()
-		if result != 4 {
-			t.Errorf("Expected 4, got %d", result)
-		}
-
-		// Delete 1
-		wl.Delete(1)
-
-		// After deleting 1: [4, 2, 3]
-
-		// Remaining should be 3 items
-		if wl.Len() != 3 {
-			t.Errorf("Expected length 3, got %d", wl.Len())
-		}
-
-		// Next pop should return 4
-		result, _ = wl.Pop()
-		if result != 4 {
-			t.Errorf("Expected 4, got %d", result)
-		}
-	})
-
-	t.Run("Weight ordering", func(t *testing.T) {
-		items := map[uint]int{
-			1: 5,
-			2: 15,
-			3: 10,
-			4: 20,
-			5: 8,
-		}
-		wl := NewRotor(items)
-
-		// Should be ordered: [4, 2, 3, 5, 1]
-		expectedOrder := []uint{4, 2, 3, 5, 1}
-
-		var actualOrder []uint
-		for e := wl.Front(); e != nil; e = e.Next() {
-			actualOrder = append(actualOrder, e.Value.(uint))
-		}
-
-		for i, expected := range expectedOrder {
-			if actualOrder[i] != expected {
-				t.Errorf("Position %d: expected %d, got %d", i, expected, actualOrder[i])
+			if tc.remove != 0 {
+				b.Delete(tc.remove)
 			}
-		}
-	})
+			if b.Len() != len(tc.want) {
+				t.Fatalf("length=%d want=%d", b.Len(), len(tc.want))
+			}
+			for _, want := range tc.want {
+				for range 2 {
+					id, err := b.Pop()
+					if err != nil || id != want {
+						t.Fatalf("Pop=%d err=%v want=%d", id, err, want)
+					}
+					b.Success(id)
+				}
+				b.Delete(want)
+			}
+			if !b.Empty() {
+				t.Fatal("queue not exhausted")
+			}
+		})
+	}
 }
 
 func BenchmarkLottery(b *testing.B) {

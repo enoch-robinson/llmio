@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,13 +82,7 @@ func (r PeakResolver) IsWorkday(t time.Time) bool {
 	if len(weekdays) == 0 {
 		weekdays = defaultWorkdays
 	}
-	wd := int(t.Weekday()) // 0=周日
-	for _, d := range weekdays {
-		if d == wd {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(weekdays, int(t.Weekday())) // 0=周日
 }
 
 // ResolvePeriod 返回指定时刻命中的时段。未命中任何时段时返回 nil。
@@ -98,15 +93,18 @@ func (r PeakResolver) ResolvePeriod(t time.Time) *models.PeakPeriod {
 		return nil
 	}
 	local := r.effectiveTime(t)
+	return r.matchPeriod(local, r.IsWorkday(local))
+}
+
+func (r PeakResolver) matchPeriod(local time.Time, workday bool) *models.PeakPeriod {
 	minutes := local.Hour()*60 + local.Minute()
 	wd := int(local.Weekday())
-	workday := r.IsWorkday(local)
 
 	for i := range r.clocks {
 		rc := &r.clocks[i]
 		p := rc.period
 
-		if len(p.Days) > 0 && !containsInt(p.Days, wd) {
+		if len(p.Days) > 0 && !slices.Contains(p.Days, wd) {
 			continue
 		}
 		if p.Workday != nil && *p.Workday != workday {
@@ -204,15 +202,6 @@ func (r PeakResolver) Terms() models.PeakTerms { return r.terms }
 // Calendar 返回底层日历。
 func (r PeakResolver) Calendar() models.PeakCalendar { return r.cal }
 
-func containsInt(hay []int, needle int) bool {
-	for _, v := range hay {
-		if v == needle {
-			return true
-		}
-	}
-	return false
-}
-
 // SchedulePoint 是时间轴上的一段（同一时段连续区间的合并结果）。
 type SchedulePoint struct {
 	Start      int64   `json:"start"`      // Unix 毫秒
@@ -232,23 +221,8 @@ func (r PeakResolver) resolveSchedulePoint(t time.Time) (multiplier float64, per
 	if !r.terms.Enabled || len(r.clocks) == 0 {
 		return 1, "", workday
 	}
-	minutes := local.Hour()*60 + local.Minute()
-	wd := int(local.Weekday())
-	for i := range r.clocks {
-		rc := &r.clocks[i]
-		p := rc.period
-		if len(p.Days) > 0 && !containsInt(p.Days, wd) {
-			continue
-		}
-		if p.Workday != nil && *p.Workday != workday {
-			continue
-		}
-		if !rc.valid {
-			continue
-		}
-		if InClockWindow(minutes, rc.start, rc.end) {
-			return p.Multiplier, p.Name, workday
-		}
+	if p := r.matchPeriod(local, workday); p != nil {
+		return p.Multiplier, p.Name, workday
 	}
 	return 1, "", workday
 }

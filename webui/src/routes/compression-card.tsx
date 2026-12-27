@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 import { ErrorState, ListSkeleton } from "@/components/state-views"
 import { HelpPopover } from "@/components/help-popover"
 import { Badge } from "@/components/ui/badge"
@@ -71,33 +72,8 @@ import {
 import { formatBytes, formatDurationMs } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-/**
- * 数据库压缩（历史行的形态迁移）的控制台卡片。
- *
- * 卡片自己取数，理由与峰谷日历那张一样：它走 `/logs/compression` 这一组独立
- * 端点，而配置页其余两张卡走通用 config 端点——混进那次 `Promise.all`，
- * 一处读失败会把整页说成"读取现有配置失败"，而另外两张其实是好的。
- *
- * ## 这一页必须同时给出**两个**数字
- *
- * "省了多少"有两层账，混起来会得出错一个数量级的结论：
- *
- *   - **行内字节**：迁移把 470 KiB 的明文行换成几十字节的引用帧。这个比值
- *     大得离谱（真机 1714x），因为它把"内容搬进了块表"这件事算成了"省了"。
- *   - **真正落库**：input 列 + 组表 + 块表。这才是库变小了多少（真机 93.95x）。
- *
- * 而且即便后者也不等于"文件变小了"：`auto_vacuum=0` 时迁移只把页还进
- * freelist，**文件一字节都不会缩**，要 VACUUM 才行。所以 frelist 那行也在这张
- * 卡上——不写它，用户看完"省了 5.6 GiB"再去看文件还是 7 GiB，会以为这功能是坏的。
- *
- * ## 轮询
- *
- * 迁移是分钟级的后台任务，没有推进事件可听，只能轮询。但**只在真有人看着
- * 并且确实在跑时才轮询**：状态接口里的 `pending_rows` 是全表扫 typeof，
- * 挂一个 2 秒的常驻轮询等于让配置页一直打全表。
- */
-
-/** 迁移在跑时的轮询间隔。够密到进度条能动，够疏到不把全表扫打满。 */
+// `/logs/compression` 独立取数，不能让状态读取失败影响其他配置。
+// 迁移没有推送事件，pending_rows 需要全表扫描，只在任务进行中轮询。
 const RUNNING_POLL_MS = 2000
 
 function errorText(err: unknown): string {
@@ -105,11 +81,11 @@ function errorText(err: unknown): string {
 }
 
 /**
- * 三个动作共用的确认窗：「会发生什么」+「代价与退路」+ 可选的警告块。
+ * 维护动作共用的确认窗：「会发生什么」+「代价与退路」+ 可选的警告块。
  *
  * 这三段不是装饰。点这一下要付的代价——多久、期间服务什么样、事后能不能退、
  * 数据显示成什么形态——**只有这张卡说得出来**：服务端只回一个 200 和一行日志，
- * 事后想弄明白就得去读源码。所以三个动作**都**过这个窗；有备份也不跳过。
+ * 事后想弄明白就得去读源码。所以维护操作**都**过这个窗；有备份也不跳过。
  * 备份挡的是数据丢失，挡不住"点下去要跑半小时、期间写请求会排队"这类预期落差。
  *
  * 真机那次「回滚之后再迁移什么都没做」也说明同一件事：根因是水位没退，但
@@ -237,9 +213,6 @@ function ActionSection({ title, children }: { title: string; children: ReactNode
 function HelpHint({ label, text }: { label: string; text: string }) {
   const [open, setOpen] = useState(false)
 
-  /**
-   * 「这一次聚焦不该展开」的标记，供 `onOpenChange` 兜底用（见下）。
-   */
   const vetoFocusOpen = useRef(false)
 
   return (
@@ -303,7 +276,6 @@ function HelpHint({ label, text }: { label: string; text: string }) {
   )
 }
 
-/** 标题 + 「？」。几个输入项的标题都是这个形状，抽出来免得每处各写一遍对齐。 */
 function FieldLabel({
   htmlFor,
   label,
@@ -327,12 +299,11 @@ export function CompressionCard() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [editOpen, setEditOpen] = useState(false)
+  const [editing, setEditing] = useState<EditablePolicy | null>(null)
   const [runOpen, setRunOpen] = useState(false)
   const [rollbackOpen, setRollbackOpen] = useState(false)
   const [reclaimOpen, setReclaimOpen] = useState(false)
   const [vacuumOpen, setVacuumOpen] = useState(false)
-  const [reclaimPolicyOpen, setReclaimPolicyOpen] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   /**
    * 回收弹窗里那个「持续到放完」开关。默认**打开**：
@@ -405,106 +376,73 @@ export function CompressionCard() {
     return () => window.clearInterval(id)
   }, [watching, watchingReclaim, load])
 
-  const startRun = async (acknowledgeNoBackup: boolean) => {
+  async function perform(
+    request: () => Promise<unknown>,
+    onSuccess: () => void,
+    failure:
+      | "start_failed"
+      | "pause_failed"
+      | "rollback_failed"
+      | "reclaim_failed"
+      | "vacuum_failed"
+      | "reclaim_stop_failed",
+  ) {
+    if (busy) return
+    setBusy(true)
     try {
-      setBusy(true)
-      await runCompression({ full: false, acknowledge_no_backup: acknowledgeNoBackup })
+      await request()
+      onSuccess()
+      await load()
+    } catch (err) {
+      toast.error(t(`compression.toast.${failure}`, { message: errorText(err) }))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const startRun = () => perform(
+    () => runCompression({ full: false, acknowledge_no_backup: noBackup }),
+    () => {
       setWatching(true)
       toast.success(t("compression.toast.started"))
       setRunOpen(false)
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.start_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+    },
+    "start_failed",
+  )
 
-  const onPause = async () => {
-    try {
-      setBusy(true)
-      await pauseCompression()
-      setWatching(false)
-      toast.success(t("compression.toast.paused"))
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.pause_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const onPause = () => perform(pauseCompression, () => {
+    setWatching(false)
+    toast.success(t("compression.toast.paused"))
+  }, "pause_failed")
 
-  const onRollback = async () => {
-    try {
-      setBusy(true)
-      await rollbackCompression()
-      setWatching(true)
-      toast.success(t("compression.toast.rollback_started"))
-      setRollbackOpen(false)
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.rollback_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const onRollback = () => perform(rollbackCompression, () => {
+    setWatching(true)
+    toast.success(t("compression.toast.rollback_started"))
+    setRollbackOpen(false)
+  }, "rollback_failed")
 
-  const onReclaim = async () => {
-    try {
-      setBusy(true)
-      await reclaimStorage(reclaimContinuous)
+  const onReclaim = () => perform(
+    () => reclaimStorage(reclaimContinuous),
+    () => {
       setWatchingReclaim(true)
       toast.success(t("compression.toast.reclaim_started"))
       setReclaimOpen(false)
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.reclaim_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+    },
+    "reclaim_failed",
+  )
 
-  /**
-   * 重整（VACUUM）。与回收共用"有一趟在飞"的轮询，但**不共用停止**——
-   * 它是一条语句，没有批间这个时机，后端会明确拒绝停止（见 service.StopReclaim）。
-   */
-  const onVacuum = async () => {
-    try {
-      setBusy(true)
-      await vacuumStorage()
-      setWatchingReclaim(true)
-      toast.success(t("compression.toast.vacuum_started"))
-      setVacuumOpen(false)
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.vacuum_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+  // VACUUM 是单条语句，和回收共用轮询，但没有批间停止点（service.StopReclaim）。
+  const onVacuum = () => perform(vacuumStorage, () => {
+    setWatchingReclaim(true)
+    toast.success(t("compression.toast.vacuum_started"))
+    setVacuumOpen(false)
+  }, "vacuum_failed")
 
-  /**
-   * 请求停止持续回收。
-   *
-   * 它**不**把 `watchingReclaim` 放掉：停止在批间生效，真正退出之前状态接口
-   * 还会一直报 reclaiming。提前放掉的话轮询就停了，界面会卡在"回收中"不动。
-   * 由轮询那条路看到 `reclaiming` 变假再收工。
-   */
-  const onStopReclaim = async () => {
-    try {
-      setBusy(true)
-      await stopReclaim()
-      toast.success(t("compression.toast.reclaim_stopped"))
-      await load()
-    } catch (err) {
-      toast.error(t("compression.toast.reclaim_stop_failed", { message: errorText(err) }))
-    } finally {
-      setBusy(false)
-    }
-  }
+  // 停止在批间生效，仍需轮询到 reclaiming 变假。
+  const onStopReclaim = () => perform(stopReclaim, () => {
+    toast.success(t("compression.toast.reclaim_stopped"))
+  }, "reclaim_stop_failed")
 
-  // ── 弹窗里那几个估算 ──
-  //
   // 全部以 `status.db` 为输入，而它**可能是 null**（迁移正在写库时量不到）。
   // 那种时候估算一律留空：连"还剩多少行"都不知道，编一个数出来比不说更糟。
   const db = status?.db ?? null
@@ -545,8 +483,6 @@ export function CompressionCard() {
         })
       : ""
 
-  // ── 重整（VACUUM）那几个估算 ──
-  //
   // 与回收不同，它的耗时基准挂在**文件大小**上（顺序重写整库），不是 freelist：
   // 空洞是散是密不影响它，那正是它比回收稳的原因。
   const vacuumEta =
@@ -584,7 +520,7 @@ export function CompressionCard() {
                 variant="ghost"
                 size="sm"
                 className="h-7 px-2 text-xs"
-                onClick={() => setEditOpen(true)}
+                onClick={() => setEditing(status.policy)}
               >
                 {t("compression.edit_policy")}
               </Button>
@@ -592,7 +528,7 @@ export function CompressionCard() {
                 variant="ghost"
                 size="sm"
                 className="h-7 px-2 text-xs"
-                onClick={() => setReclaimPolicyOpen(true)}
+                onClick={() => setEditing(status.reclaim_policy)}
               >
                 {t("compression.reclaim.policy_edit")}
               </Button>
@@ -688,22 +624,8 @@ export function CompressionCard() {
         </CardFooter>
       )}
 
-      {status && (
-        <PolicyDialog
-          open={editOpen}
-          onOpenChange={setEditOpen}
-          status={status}
-          onSaved={load}
-        />
-      )}
-
-      {status && (
-        <ReclaimPolicyDialog
-          open={reclaimPolicyOpen}
-          onOpenChange={setReclaimPolicyOpen}
-          policy={status.reclaim_policy}
-          onSaved={load}
-        />
+      {editing && (
+        <PolicyDialog policy={editing} onClose={() => setEditing(null)} onSaved={load} />
       )}
 
       {status && (
@@ -745,7 +667,7 @@ export function CompressionCard() {
           }
           confirmVariant={noBackup ? "destructive" : "default"}
           busy={busy}
-          onConfirm={() => void startRun(noBackup)}
+          onConfirm={() => void startRun()}
         />
       )}
 
@@ -857,10 +779,6 @@ export function CompressionCard() {
     </Card>
   )
 }
-
-// ---------------------------------------------------------------------------
-// 读数
-// ---------------------------------------------------------------------------
 
 function CompressionBody({
   status,
@@ -1452,26 +1370,16 @@ function ReclaimRecord({ reclaim }: { reclaim: CompressionStatus["reclaim"] }) {
       </div>
       {ran && (
         <p className="reading text-[11px] break-all text-muted-foreground">
-          {lastWasVacuum
-            ? t("compression.vacuum.how", {
-                reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
-                  defaultValue: reclaim.stop_reason,
-                }),
-                source: t(`compression.reclaim.source.${reclaim.source}` as never, {
-                  defaultValue: reclaim.source,
-                }),
-                duration: formatDurationMs(reclaim.duration_ms),
-              })
-            : t("compression.reclaim.how", {
-                reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
-                  defaultValue: reclaim.stop_reason,
-                }),
-                source: t(`compression.reclaim.source.${reclaim.source}` as never, {
-                  defaultValue: reclaim.source,
-                }),
-                duration: formatDurationMs(reclaim.duration_ms),
-                calls: reclaim.calls,
-              })}
+          {t(lastWasVacuum ? "compression.vacuum.how" : "compression.reclaim.how", {
+            reason: t(`compression.reclaim.reason.${reclaim.stop_reason}` as never, {
+              defaultValue: reclaim.stop_reason,
+            }),
+            source: t(`compression.reclaim.source.${reclaim.source}` as never, {
+              defaultValue: reclaim.source,
+            }),
+            duration: formatDurationMs(reclaim.duration_ms),
+            calls: reclaim.calls,
+          })}
           {/* 持续那一趟要额外说"几轮"：同一个库，`1 轮` 和 `37 轮` 是两次
               完全不同的运维动作，光看耗时看不出来（一次是到点收工，
               一次是一路放到底）。 */}
@@ -1516,313 +1424,149 @@ function StatusBadge({ status }: { status: CompressionStatus }) {
   )
 }
 
-// ---------------------------------------------------------------------------
-// 策略编辑
-// ---------------------------------------------------------------------------
+// 迁移只改一次数据形态，定时回收会反复占写锁。两种策略必须分开编辑、提交。
+type EditablePolicy = CompressionStatus["policy"] | ReclaimPolicy
 
-function PolicyDialog({
-  open,
-  onOpenChange,
-  status,
-  onSaved,
-}: {
-  open: boolean
-  onOpenChange: (v: boolean) => void
-  status: CompressionStatus
-  // Promise<unknown> 而不是 Promise<void>：调用方直接传 load，它的返回值
-  // 是给轮询用的最新状态，不是"没有值"。收窄成 void 会逼调用方包一层丢弃。
-  onSaved: () => Promise<unknown>
-}) {
-  const { t } = useTranslation(["config", "common"])
-  const [enabled, setEnabled] = useState(status.policy.enabled)
-  const [batchRows, setBatchRows] = useState(String(status.policy.batch_rows))
-  const [batchBytes, setBatchBytes] = useState(String(status.policy.batch_bytes))
-  const [quiesceSec, setQuiesceSec] = useState(String(status.policy.quiesce_sec))
-  const [batchIntervalMs, setBatchIntervalMs] = useState(String(status.policy.batch_interval_ms))
-  const [saving, setSaving] = useState(false)
+const policyFields = {
+  batch_rows: { id: "comp-batch-rows", text: "batch_rows", min: 1, max: 4096 },
+  batch_bytes: { id: "comp-batch-bytes", text: "batch_bytes", min: 1 },
+  quiesce_sec: { id: "comp-quiesce", text: "quiesce", min: 0 },
+  batch_interval_ms: { id: "comp-interval", text: "batch_interval", min: 0, max: 5000, step: 50 },
+  min_bytes: { id: "reclaim-min-bytes", text: "reclaim.min_bytes", min: 0 },
+  check_interval_sec: { id: "reclaim-check-sec", text: "reclaim.check_interval", min: 60, max: 86400, step: 60 },
+} as const
 
-  // 每次打开都从服务端的最新值重置：这张卡是会被轮询刷新的，
-  // 若沿用上一次打开时填了一半的值，用户会以为自己填的还在。
-  useEffect(() => {
-    if (!open) return
-    setEnabled(status.policy.enabled)
-    setBatchRows(String(status.policy.batch_rows))
-    setBatchBytes(String(status.policy.batch_bytes))
-    setQuiesceSec(String(status.policy.quiesce_sec))
-    setBatchIntervalMs(String(status.policy.batch_interval_ms))
-  }, [open, status.policy])
+type PolicyField = keyof typeof policyFields
 
-  const save = async () => {
-    try {
-      setSaving(true)
-      // 越界值后端会夹回合法区间（不报错），所以这里不自己校验——
-      // 两处校验迟早会不一致，而后端那份才是权威。
-      await updateCompressionPolicy({
-        enabled,
-        batch_rows: Number(batchRows) || 0,
-        batch_bytes: Number(batchBytes) || 0,
-        quiesce_sec: Number(quiesceSec) || 0,
-        batch_interval_ms: Number(batchIntervalMs) || 0,
-      })
-      toast.success(t("toast.save_success"))
-      onOpenChange(false)
-      await onSaved()
-    } catch (err) {
-      toast.error(t("compression.toast.save_failed", { message: errorText(err) }))
-    } finally {
-      setSaving(false)
-    }
-  }
-
+function PolicyNumber({ name, value }: { name: PolicyField; value: number }) {
+  const { t } = useTranslation("config")
+  const { text, ...input } = policyFields[name]
+  const label = text === "quiesce" ? "quiesce_sec" : text
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t("compression.edit_title")}</DialogTitle>
-          <DialogDescription>{t("compression.edit_desc")}</DialogDescription>
-        </DialogHeader>
-
-        <div className="space-y-3">
-          <div className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
-            <div className="space-y-0.5 pr-3">
-              <div className="flex items-center gap-1.5">
-                <Label>{t("compression.policy_switch")}</Label>
-                <HelpHint
-                  label={t("compression.policy_switch")}
-                  text={t("compression.policy_switch_help")}
-                />
-              </div>
-              <p className="text-xs text-muted-foreground">{t("compression.policy_switch_hint")}</p>
-            </div>
-            <Switch checked={enabled} onCheckedChange={setEnabled} />
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="comp-batch-rows"
-                label={t("compression.batch_rows")}
-                help={t("compression.batch_rows_help")}
-              />
-              <Input
-                id="comp-batch-rows"
-                type="number"
-                min={1}
-                max={4096}
-                value={batchRows}
-                onChange={(e) => setBatchRows(e.target.value)}
-              />
-              <p className="text-[11px] text-muted-foreground">{t("compression.batch_rows_hint")}</p>
-            </div>
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="comp-batch-bytes"
-                label={t("compression.batch_bytes")}
-                help={t("compression.batch_bytes_help")}
-              />
-              <Input
-                id="comp-batch-bytes"
-                type="number"
-                min={1}
-                value={batchBytes}
-                onChange={(e) => setBatchBytes(e.target.value)}
-              />
-              <p className="text-[11px] text-muted-foreground">{t("compression.batch_bytes_hint")}</p>
-            </div>
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="comp-quiesce"
-                label={t("compression.quiesce_sec")}
-                help={t("compression.quiesce_help")}
-              />
-              <Input
-                id="comp-quiesce"
-                type="number"
-                min={0}
-                value={quiesceSec}
-                onChange={(e) => setQuiesceSec(e.target.value)}
-              />
-              <p className="text-[11px] text-muted-foreground">{t("compression.quiesce_hint")}</p>
-            </div>
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="comp-interval"
-                label={t("compression.batch_interval")}
-                help={t("compression.batch_interval_help")}
-              />
-              <Input
-                id="comp-interval"
-                type="number"
-                min={0}
-                max={5000}
-                step={50}
-                value={batchIntervalMs}
-                onChange={(e) => setBatchIntervalMs(e.target.value)}
-              />
-              <p className="text-[11px] text-muted-foreground">
-                {t("compression.batch_interval_hint")}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {t("common:actions.cancel")}
-          </Button>
-          <Button onClick={() => void save()} disabled={saving}>
-            {t("common:actions.save")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <div className="space-y-2">
+      <FieldLabel
+        htmlFor={input.id}
+        label={t(`compression.${label}`)}
+        help={t(`compression.${text}_help`)}
+      />
+      <Input {...input} type="number" name={name} defaultValue={value} />
+      <p className="text-[11px] text-muted-foreground">{t(`compression.${text}_hint`)}</p>
+    </div>
   )
 }
 
-// ---------------------------------------------------------------------------
-// 回收策略（定时回收）
-// ---------------------------------------------------------------------------
-
-/**
- * 空间回收的自动推进策略。
- *
- * 与迁移策略分成两个弹窗而不是并成一个：两者的触发时机不是一回事——迁移是
- * "改一次数据形态就完事"，回收是"跟着删除量一直跑"。并在一起的话，用户改完
- * 迁移的批大小会顺手动到回收的门槛，而这两个数之间没有任何关系。
- *
- * 这个开关默认关着，而且**界面上要说清楚它为什么值得开**：回收占写锁，
- * 而一个"忙时开着服务"的库最不需要的就是一个会在任意时刻来占写锁的后台任务。
- * 它的正当用途是"我知道这台机器晚上没人用"或者"我删了一大批日志，让它自己收"。
- */
-function ReclaimPolicyDialog({
-  open,
-  onOpenChange,
-  policy,
-  onSaved,
-}: {
-  open: boolean
-  onOpenChange: (v: boolean) => void
-  policy: ReclaimPolicy
+function PolicyDialog({ policy, onClose, onSaved }: {
+  policy: EditablePolicy
+  onClose: () => void
+  // load 的返回值还供轮询使用。
   onSaved: () => Promise<unknown>
 }) {
   const { t } = useTranslation(["config", "common"])
+  const dialogFocus = useDialogReturnFocus()
   const [enabled, setEnabled] = useState(policy.enabled)
-  const [minBytes, setMinBytes] = useState(String(policy.min_bytes))
-  const [checkSec, setCheckSec] = useState(String(policy.check_interval_sec))
   const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const reclaim = "min_bytes" in policy
+  const prefix = reclaim ? "compression.reclaim" : "compression"
+  const title = t(reclaim ? "compression.reclaim.policy_title" : "compression.edit_title")
 
-  // 每次打开都从服务端的最新值重置：这张卡会被轮询刷新，沿用上一次填了一半的
-  // 值会让用户以为自己填的还在。
-  useEffect(() => {
-    if (!open) return
-    setEnabled(policy.enabled)
-    setMinBytes(String(policy.min_bytes))
-    setCheckSec(String(policy.check_interval_sec))
-  }, [open, policy])
-
-  const save = async () => {
+  async function save(form: HTMLFormElement) {
+    if (saving) return
+    const data = new FormData(form)
+    // 后端负责把越界值夹回合法区间，不能让浏览器按 min/max/step 拦截提交。
+    const number = (name: PolicyField) => Number(data.get(name)) || 0
+    setSaving(true)
+    setError(null)
     try {
-      setSaving(true)
-      // 越界由后端夹回（不报错），这里不自己校验——两份校验迟早会不一致，
-      // 而后端那份才是权威。
-      await updateReclaimPolicy({
-        enabled,
-        min_bytes: Number(minBytes) || 0,
-        check_interval_sec: Number(checkSec) || 0,
-      })
+      if (reclaim) {
+        await updateReclaimPolicy({
+          enabled,
+          min_bytes: number("min_bytes"),
+          check_interval_sec: number("check_interval_sec"),
+        })
+      } else {
+        await updateCompressionPolicy({
+          enabled,
+          batch_rows: number("batch_rows"),
+          batch_bytes: number("batch_bytes"),
+          quiesce_sec: number("quiesce_sec"),
+          batch_interval_ms: number("batch_interval_ms"),
+        })
+      }
       toast.success(t("toast.save_success"))
-      onOpenChange(false)
+      onClose()
       await onSaved()
     } catch (err) {
-      // 走 `compression.toast.save_failed` 这个带占位符的键，不要拿顶层
-      // `toast.save_failed` 拼字符串——那个键里也带 `{{message}}`，
-      // 手工拼会让它原样显示成 "保存策略失败: {{message}}: ..."。
-      toast.error(t("compression.toast.save_failed", { message: errorText(err) }))
+      const message = t("compression.toast.save_failed", { message: errorText(err) })
+      setError(message)
+      toast.error(message)
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+    <Dialog open onOpenChange={saving ? undefined : onClose}>
+      <DialogContent {...dialogFocus} showCloseButton={!saving} className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>{t("compression.reclaim.policy_title")}</DialogTitle>
-          <DialogDescription>{t("compression.reclaim.policy_desc")}</DialogDescription>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>
+            {t(reclaim ? "compression.reclaim.policy_desc" : "compression.edit_desc")}
+          </DialogDescription>
         </DialogHeader>
-
-        <div className="space-y-3">
-          <div className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
-            <div className="space-y-0.5 pr-3">
-              <div className="flex items-center gap-1.5">
-                <Label>{t("compression.reclaim.policy_switch")}</Label>
-                <HelpHint
-                  label={t("compression.reclaim.policy_switch")}
-                  text={t("compression.reclaim.policy_switch_help")}
+        <form
+          noValidate
+          className="space-y-3"
+          onSubmit={event => {
+            event.preventDefault()
+            void save(event.currentTarget)
+          }}
+        >
+          <fieldset disabled={saving} className="min-w-0 space-y-3">
+            <div className="inset-surface flex items-center justify-between rounded-md border p-3">
+              <div className="space-y-0.5 pr-3">
+                <FieldLabel
+                  htmlFor="policy-enabled"
+                  label={t(`${prefix}.policy_switch`)}
+                  help={t(`${prefix}.policy_switch_help`)}
                 />
+                <p className="text-xs text-muted-foreground">{t(`${prefix}.policy_switch_hint`)}</p>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {t("compression.reclaim.policy_switch_hint")}
-              </p>
+              <Switch id="policy-enabled" checked={enabled} onCheckedChange={setEnabled} />
             </div>
-            <Switch checked={enabled} onCheckedChange={setEnabled} />
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="reclaim-min-bytes"
-                label={t("compression.reclaim.min_bytes")}
-                help={t("compression.reclaim.min_bytes_help")}
-              />
-              <Input
-                id="reclaim-min-bytes"
-                type="number"
-                min={0}
-                value={minBytes}
-                onChange={(e) => setMinBytes(e.target.value)}
-              />
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {reclaim ? (
+                <>
+                  <PolicyNumber name="min_bytes" value={policy.min_bytes} />
+                  <PolicyNumber name="check_interval_sec" value={policy.check_interval_sec} />
+                </>
+              ) : (
+                <>
+                  <PolicyNumber name="batch_rows" value={policy.batch_rows} />
+                  <PolicyNumber name="batch_bytes" value={policy.batch_bytes} />
+                  <PolicyNumber name="quiesce_sec" value={policy.quiesce_sec} />
+                  <PolicyNumber name="batch_interval_ms" value={policy.batch_interval_ms} />
+                </>
+              )}
+            </div>
+            {reclaim && (
               <p className="text-[11px] text-muted-foreground">
-                {t("compression.reclaim.min_bytes_hint")}
+                {t("compression.reclaim.policy_continuous_note")}
               </p>
-            </div>
-            <div className="space-y-2">
-              <FieldLabel
-                htmlFor="reclaim-check-sec"
-                label={t("compression.reclaim.check_interval")}
-                help={t("compression.reclaim.check_interval_help")}
-              />
-              <Input
-                id="reclaim-check-sec"
-                type="number"
-                min={60}
-                max={86400}
-                step={60}
-                value={checkSec}
-                onChange={(e) => setCheckSec(e.target.value)}
-              />
-              <p className="text-[11px] text-muted-foreground">
-                {t("compression.reclaim.check_interval_hint")}
-              </p>
-            </div>
-          </div>
-
-          {/* 自动跑的那一趟总是**持续模式**：一次只收 90 秒的话，一个 5 GiB 的洞
-              要十个周期才收得完，那还不如不自动。这句话必须写出来——它决定了
-              用户对"自动回收期间服务会不会有一阵子写入变慢"的预期。 */}
-          <p className="text-[11px] text-muted-foreground">
-            {t("compression.reclaim.policy_continuous_note")}
-          </p>
-        </div>
-
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {t("common:actions.cancel")}
-          </Button>
-          <Button onClick={() => void save()} disabled={saving}>
-            {t("common:actions.save")}
-          </Button>
-        </DialogFooter>
+            )}
+          </fieldset>
+          {error && (
+            <p role="alert" className="break-all text-sm text-status-critical-ink">{error}</p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
+              {t("common:actions.cancel")}
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? t("common:actions.saving") : t("common:actions.save")}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

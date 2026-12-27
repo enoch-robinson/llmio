@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,29 +23,52 @@ import (
 // 测试辅助
 // ---------------------------------------------------------------------------
 
-func setupStatsDB(t *testing.T) {
+func openTempSQLite(t *testing.T, filename string, model any) *gorm.DB {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "stats.db")
+	path := filepath.Join(t.TempDir(), filename)
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	if err != nil {
-		t.Fatalf("open test db: %v", err)
+		t.Fatalf("open %s: %v", filename, err)
 	}
-	if err := db.AutoMigrate(&models.ChatLog{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
-	prev := models.DB
-	models.DB = db
 	// 必须先关连接再让 t.TempDir 清理：Windows 上文件被占用时清理会失败。
 	// t.Cleanup 为 LIFO，此处注册晚于 TempDir，因此会先于它执行。
 	t.Cleanup(func() {
-		models.DB = prev
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
 	})
+	if err := db.AutoMigrate(model); err != nil {
+		t.Fatalf("migrate %s: %v", filename, err)
+	}
+	return db
 }
 
-// logAt 构造一条位于指定时刻的日志，减少各用例的样板。
+func setupStatsDB(t *testing.T) {
+	t.Helper()
+	db := openTempSQLite(t, "stats.db", &models.ChatLog{})
+	prev := models.DB
+	models.DB = db
+	t.Cleanup(func() { models.DB = prev })
+}
+
+func statsBaseTime() time.Time {
+	return time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+}
+
+func requireStat[T comparable](t *testing.T, field string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s：期望 %#v，实得 %#v", field, want, got)
+	}
+}
+
+func requireStatNear(t *testing.T, field string, got, want, tolerance float64) {
+	t.Helper()
+	if diff := math.Abs(got - want); math.IsNaN(diff) || diff > tolerance {
+		t.Fatalf("%s：期望 %v（容差 %g），实得 %v", field, want, tolerance, got)
+	}
+}
+
 func logAt(id uint, ts time.Time, status string) models.ChatLog {
 	return models.ChatLog{
 		ID:            id,
@@ -103,17 +128,11 @@ func TestResolveBucket(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := ResolveBucket(tc.granularity, tc.span)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got %v", got)
-				}
-				return
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ResolveBucket(%q, %v) = (%v, %v)，wantErr=%v", tc.granularity, tc.span, got, err, tc.wantErr)
 			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got != tc.want {
-				t.Fatalf("want %v, got %v", tc.want, got)
+			if !tc.wantErr {
+				requireStat(t, "分桶宽度", got, tc.want)
 			}
 		})
 	}
@@ -312,11 +331,7 @@ func TestClassifyError(t *testing.T) {
 func TestClassifyErrorTruncatesSample(t *testing.T) {
 	t.Parallel()
 
-	// 构造一个确定超过 errorRawLimit 的 ASCII 正文
-	big := ""
-	for i := 0; i < 800; i++ {
-		big += "x"
-	}
+	big := strings.Repeat("x", 800)
 	class, sample := ClassifyError(`status: 500, body: ` + big)
 	if class.Code != "5xx" {
 		t.Fatalf("want 5xx, got %q", class.Code)
@@ -351,9 +366,7 @@ func TestTruncate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := Truncate(tc.in, tc.max); got != tc.want {
-				t.Fatalf("want %q, got %q", tc.want, got)
-			}
+			requireStat(t, "Truncate", Truncate(tc.in, tc.max), tc.want)
 		})
 	}
 }
@@ -365,72 +378,61 @@ func TestTruncate(t *testing.T) {
 func TestCost(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name string
-		in   models.ChatLog
-		want float64
+	for _, tc := range []struct {
+		name                                    string
+		prompt, cached, completion              int64
+		inputPrice, cacheReadPrice, outputPrice float64
+		want                                    float64
 	}{
 		{
-			name: "三档分别计价",
-			in: models.ChatLog{
-				Usage: models.Usage{
-					PromptTokens:        1_000_000,
-					CompletionTokens:    500_000,
-					PromptTokensDetails: models.PromptTokensDetails{CachedTokens: 200_000},
-				},
-				InputPrice:     2,
-				CacheReadPrice: 0.5,
-				OutputPrice:    4,
-			},
-			// (1000000-200000)*2 + 200000*0.5 + 500000*4 = 1600000+100000+2000000 = 3700000 → /1e6
-			want: 3.7,
+			name:           "三档分别计价",
+			prompt:         1_000_000,
+			cached:         200_000,
+			completion:     500_000,
+			inputPrice:     2,
+			cacheReadPrice: 0.5,
+			outputPrice:    4,
+			want:           3.7, // (800000*2 + 200000*0.5 + 500000*4) / 1e6
 		},
 		{
-			name: "无缓存读",
-			in: models.ChatLog{
-				Usage:          models.Usage{PromptTokens: 1_000_000, CompletionTokens: 1_000_000},
-				InputPrice:     1,
-				CacheReadPrice: 1,
-				OutputPrice:    1,
-			},
-			want: 2,
+			name:           "无缓存读",
+			prompt:         1_000_000,
+			completion:     1_000_000,
+			inputPrice:     1,
+			cacheReadPrice: 1,
+			outputPrice:    1,
+			want:           2,
 		},
 		{
 			// 缓存 token 数大于 prompt 是数据异常，不能让非缓存部分变成负数
-			name: "缓存超过输入时非缓存部分钳到 0",
-			in: models.ChatLog{
-				Usage: models.Usage{
-					PromptTokens:        100_000,
-					PromptTokensDetails: models.PromptTokensDetails{CachedTokens: 200_000},
-				},
-				InputPrice:     100,
-				CacheReadPrice: 1,
-			},
-			// 非缓存钳到 0：0*100 + 200000*1 = 200000 → 0.2
-			want: 0.2,
+			name:           "缓存超过输入时非缓存部分钳到 0",
+			prompt:         100_000,
+			cached:         200_000,
+			inputPrice:     100,
+			cacheReadPrice: 1,
+			want:           0.2, // 非缓存钳到 0：0*100 + 200000*1 = 200000 → 0.2
 		},
+		{name: "全零", want: 0},
 		{
-			name: "全零",
-			in:   models.ChatLog{},
-			want: 0,
+			name:       "负数单价",
+			prompt:     1_000_000,
+			inputPrice: -1,
+			want:       -1,
 		},
-		{
-			name: "负数单价",
-			in: models.ChatLog{
-				Usage:      models.Usage{PromptTokens: 1_000_000},
-				InputPrice: -1,
-			},
-			want: -1,
-		},
-	}
-
-	for _, tc := range tests {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := Cost(tc.in)
-			if diff := got - tc.want; diff > 1e-9 || diff < -1e-9 {
-				t.Fatalf("want %v, got %v", tc.want, got)
+			log := models.ChatLog{
+				Usage: models.Usage{
+					PromptTokens:        tc.prompt,
+					CompletionTokens:    tc.completion,
+					PromptTokensDetails: models.PromptTokensDetails{CachedTokens: tc.cached},
+				},
+				InputPrice:     tc.inputPrice,
+				CacheReadPrice: tc.cacheReadPrice,
+				OutputPrice:    tc.outputPrice,
 			}
+			requireStatNear(t, "Cost", Cost(log), tc.want, 1e-9)
 		})
 	}
 }
@@ -443,15 +445,9 @@ func TestStatsFilterMatch(t *testing.T) {
 	t.Parallel()
 
 	base := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	mk := func() models.ChatLog {
-		l := logAt(1, base, consts.StatusSuccess)
-		l.Name = "gpt-4o"
-		l.ProviderName = "prov-a"
-		l.ProviderModel = "gpt-4o-2024"
-		l.UserAgent = "claude-cli/1.0"
-		l.AuthKeyID = 7
-		return l
-	}
+	log := logAt(1, base, consts.StatusSuccess)
+	log.UserAgent = "claude-cli/1.0"
+	log.AuthKeyID = 7
 
 	tests := []struct {
 		name string
@@ -503,7 +499,7 @@ func TestStatsFilterMatch(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := tc.f.match(mk()); got != tc.want {
+			if got := tc.f.match(log); got != tc.want {
 				t.Fatalf("want %v, got %v", tc.want, got)
 			}
 		})
@@ -543,7 +539,7 @@ func TestContainsExact(t *testing.T) {
 func TestAggregateKPI(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	mk := func(status string, prompt, cached, completion int64, retry int, cur string) models.ChatLog {
 		l := logAt(1, base, status)
 		l.PromptTokens = prompt
@@ -564,47 +560,20 @@ func TestAggregateKPI(t *testing.T) {
 		mk("weird", 50, 0, 0, 0, "CNY"),
 	}
 
-	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-
-	if res.KPI.Total != 5 {
-		t.Fatalf("Total want 5, got %d", res.KPI.Total)
-	}
-	if res.KPI.Success != 2 {
-		t.Fatalf("Success want 2, got %d", res.KPI.Success)
-	}
-	if res.KPI.Failed != 1 {
-		t.Fatalf("Failed want 1, got %d", res.KPI.Failed)
-	}
-	if res.KPI.Running != 1 {
-		t.Fatalf("Running want 1, got %d", res.KPI.Running)
-	}
+	kpi := AggregateWithBucket(logs, StatsFilter{}, time.Hour).KPI
+	requireStat(t, "Total", kpi.Total, 5)
+	requireStat(t, "Success", kpi.Success, 2)
+	requireStat(t, "Failed", kpi.Failed, 1)
+	requireStat(t, "Running", kpi.Running, 1)
 	// Finished 排除 running 与未知状态
-	if res.KPI.Finished != 3 {
-		t.Fatalf("Finished want 3, got %d", res.KPI.Finished)
-	}
-	// 成功率分母为 success+failed=3，排除 running
-	if diff := res.KPI.SuccessRate - (2.0 / 3.0 * 100); diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("SuccessRate want %v, got %v", 2.0/3.0*100, res.KPI.SuccessRate)
-	}
-	if res.KPI.PromptTokens != 1050 {
-		t.Fatalf("PromptTokens want 1050, got %d", res.KPI.PromptTokens)
-	}
-	if res.KPI.CompletionTokens != 210 {
-		t.Fatalf("CompletionTokens want 210, got %d", res.KPI.CompletionTokens)
-	}
-	if res.KPI.CachedTokens != 150 {
-		t.Fatalf("CachedTokens want 150, got %d", res.KPI.CachedTokens)
-	}
-	if diff := res.KPI.CacheHitRate - (150.0 / 1050.0 * 100); diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("CacheHitRate got %v", res.KPI.CacheHitRate)
-	}
-	if res.KPI.TotalRetries != 3 {
-		t.Fatalf("TotalRetries want 3, got %d", res.KPI.TotalRetries)
-	}
-	// 币种取首条非空值（首条为空则顺延到第二条）
-	if res.KPI.Currency != "CNY" {
-		t.Fatalf("Currency want CNY, got %q", res.KPI.Currency)
-	}
+	requireStat(t, "Finished", kpi.Finished, 3)
+	requireStatNear(t, "SuccessRate（按已完成请求）", kpi.SuccessRate, 2.0/3.0*100, 1e-9)
+	requireStat(t, "PromptTokens", kpi.PromptTokens, 1050)
+	requireStat(t, "CompletionTokens", kpi.CompletionTokens, 210)
+	requireStat(t, "CachedTokens", kpi.CachedTokens, 150)
+	requireStatNear(t, "CacheHitRate", kpi.CacheHitRate, 150.0/1050.0*100, 1e-9)
+	requireStat(t, "TotalRetries", kpi.TotalRetries, 3)
+	requireStat(t, "首个非空 Currency", kpi.Currency, "CNY")
 }
 
 // TestAggregateMixedCurrency 表驱动钉住混币判定：不同非空币种（含非零未知币种），
@@ -613,7 +582,7 @@ func TestAggregateKPI(t *testing.T) {
 func TestAggregateMixedCurrency(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	mk := func(id uint, cur string, priced bool) models.ChatLog {
 		l := logAt(id, base.Add(time.Duration(id)*time.Hour), consts.StatusSuccess)
 		l.Currency = cur
@@ -657,19 +626,13 @@ func TestAggregateMixedCurrency(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			res := AggregateWithBucket(tc.logs, StatsFilter{}, time.Hour)
-			if res.KPI.MixedCurrency != tc.wantMixed {
-				t.Fatalf("MixedCurrency want %v, got %v", tc.wantMixed, res.KPI.MixedCurrency)
-			}
-			if res.KPI.Currency != tc.wantCurrency {
-				t.Fatalf("Currency want %q, got %q", tc.wantCurrency, res.KPI.Currency)
-			}
+			requireStat(t, "MixedCurrency", res.KPI.MixedCurrency, tc.wantMixed)
+			requireStat(t, "Currency", res.KPI.Currency, tc.wantCurrency)
 			var wantCost float64
 			for _, l := range tc.logs {
 				wantCost += Cost(l)
 			}
-			if diff := res.KPI.Cost - wantCost; diff > 1e-12 || diff < -1e-12 {
-				t.Fatalf("KPI.Cost 应保留既有数值 %v，实得 %v", wantCost, res.KPI.Cost)
-			}
+			requireStatNear(t, "KPI.Cost 应保留既有数值", res.KPI.Cost, wantCost, 1e-12)
 
 			// 兼容检查：把参考日志统一为期望币种后，除 mixedCurrency 外所有字段必须一致。
 			refLogs := append([]models.ChatLog(nil), tc.logs...)
@@ -711,18 +674,10 @@ func TestAggregateSuccessRateZeroDenominator(t *testing.T) {
 	}
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 
-	if res.KPI.Finished != 0 {
-		t.Fatalf("Finished want 0, got %d", res.KPI.Finished)
-	}
-	if res.KPI.SuccessRate != 0 {
-		t.Fatalf("分母为 0 时成功率应为 0，实得 %v", res.KPI.SuccessRate)
-	}
-	if res.KPI.CacheHitRate != 0 {
-		t.Fatalf("prompt 为 0 时缓存命中率应为 0，实得 %v", res.KPI.CacheHitRate)
-	}
-	if res.KPI.AvgRetries != 0 {
-		t.Fatalf("平均重试次数应为 0，实得 %v", res.KPI.AvgRetries)
-	}
+	requireStat(t, "Finished", res.KPI.Finished, 0)
+	requireStat(t, "无已完成请求时的成功率", res.KPI.SuccessRate, 0)
+	requireStat(t, "无输入时的缓存命中率", res.KPI.CacheHitRate, 0)
+	requireStat(t, "平均重试次数", res.KPI.AvgRetries, 0)
 }
 
 func TestAggregateEmptyInput(t *testing.T) {
@@ -744,6 +699,8 @@ func TestAggregateEmptyInput(t *testing.T) {
 	if res.Latency.FirstChunk.Histogram == nil || res.Latency.FirstChunk.Histogram.Counts == nil {
 		t.Fatal("首包直方图应为非 nil（空输入也回全零桶），避免前端拿到 null")
 	}
+	requireStat(t, "空输入首包平均值", res.Latency.FirstChunk.Avg, 0)
+	requireStat(t, "空输入首包最大值", res.Latency.FirstChunk.Max, 0)
 	if res.Latency.Tps.Histogram != nil || res.Latency.Proxy.Histogram != nil {
 		t.Fatal("tps/proxy 不应下发直方图（全量样本已从契约移除）")
 	}
@@ -755,7 +712,7 @@ func TestAggregateEmptyInput(t *testing.T) {
 func TestAggregateTrendBuckets(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	mk := func(offset time.Duration, status string, tokens int64, tps float64, fc time.Duration) models.ChatLog {
 		l := logAt(1, base.Add(offset), status)
 		l.TotalTokens = tokens
@@ -770,53 +727,26 @@ func TestAggregateTrendBuckets(t *testing.T) {
 		// 桶 1（10:00）
 		mk(0, consts.StatusSuccess, 100, 10, 100*time.Millisecond),
 		mk(time.Minute, consts.StatusError, 50, 0, 0),
-		// 跳过 10:01 这一桶，用于验证空桶补齐
-		// 桶 3（10:02）
+		// 跳过 11:00 这一桶，用于验证空桶补齐
 		mk(2*time.Hour+2*time.Minute, consts.StatusSuccess, 200, 20, 300*time.Millisecond),
 	}
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 
-	if len(res.Trend) != 3 {
-		t.Fatalf("应补齐为 3 个桶，实得 %d", len(res.Trend))
-	}
-	for i := 1; i < len(res.Trend); i++ {
-		if res.Trend[i].Ts-res.Trend[i-1].Ts != time.Hour.Milliseconds() {
-			t.Fatalf("桶间隔应恒为 1h：%v", res.Trend)
-		}
-	}
-
-	// 第一个桶：2 条，1 成功 1 失败，Token 合计 150
-	if res.Trend[0].Total != 2 || res.Trend[0].Success != 1 || res.Trend[0].Error != 1 {
-		t.Fatalf("桶 1 计数不符：%+v", res.Trend[0])
-	}
-	if res.Trend[0].Tokens != 150 || res.Trend[0].Prompt != 75 || res.Trend[0].Completion != 75 {
-		t.Fatalf("桶 1 token 不符：%+v", res.Trend[0])
-	}
+	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 2, 0, 1)
+	first := res.Trend[0]
+	requireStat(t, "桶 1 成功数", first.Success, 1)
+	requireStat(t, "桶 1 失败数", first.Error, 1)
+	requireStat(t, "桶 1 Tokens", first.Tokens, 150)
+	requireStat(t, "桶 1 Prompt", first.Prompt, 75)
+	requireStat(t, "桶 1 Completion", first.Completion, 75)
 	// 缓存读单列，供 Token 构成图拆出"非缓存输入"
-	if res.Trend[0].Cached != 0 {
-		t.Fatalf("桶 1 缓存读应为 0，实得 %d", res.Trend[0].Cached)
-	}
-	if diff := res.Trend[0].AvgTps - 5; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("桶 1 平均 TPS 应为 (10+0)/2=5，实得 %v", res.Trend[0].AvgTps)
-	}
-	if diff := res.Trend[0].AvgFirstChunkMs - 50; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("桶 1 平均首包应为 (100+0)/2=50ms，实得 %v", res.Trend[0].AvgFirstChunkMs)
-	}
-
-	// 中间那个桶是补齐出来的全零桶
-	if res.Trend[1].Total != 0 || res.Trend[1].Tokens != 0 {
-		t.Fatalf("中间桶应为空：%+v", res.Trend[1])
-	}
-	// 空桶以零值构造，Cost 同样应为 0
-	if res.Trend[1].Cost != 0 {
-		t.Fatalf("空桶 Cost 应为 0，实得 %v", res.Trend[1].Cost)
-	}
-
-	// 末桶
-	if res.Trend[2].Total != 1 || res.Trend[2].Success != 1 {
-		t.Fatalf("桶 3 计数不符：%+v", res.Trend[2])
-	}
+	requireStat(t, "桶 1 缓存读", first.Cached, 0)
+	requireStatNear(t, "桶 1 平均 TPS (10+0)/2", first.AvgTps, 5, 1e-9)
+	requireStatNear(t, "桶 1 平均首包 (100+0)/2 ms", first.AvgFirstChunkMs, 50, 1e-9)
+	requireStat(t, "空桶 Tokens", res.Trend[1].Tokens, 0)
+	requireStat(t, "空桶 Cost", res.Trend[1].Cost, 0)
+	requireStat(t, "桶 3 成功数", res.Trend[2].Success, 1)
 }
 
 // TestAggregateTrendCostPinnedByThreeTierPricing 钉死"桶成本按费用计"的口径：
@@ -825,7 +755,7 @@ func TestAggregateTrendBuckets(t *testing.T) {
 func TestAggregateTrendCostPinnedByThreeTierPricing(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	l := logAt(1, base, consts.StatusSuccess)
 	l.PromptTokens = 1000
 	l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 400}
@@ -839,9 +769,7 @@ func TestAggregateTrendCostPinnedByThreeTierPricing(t *testing.T) {
 		t.Fatalf("应只有 1 个桶，实得 %d", len(res.Trend))
 	}
 	want := (600*3 + 400*0.3 + 200*15) / 1e6 // = 0.00522
-	if diff := res.Trend[0].Cost - want; diff > 1e-12 || diff < -1e-12 {
-		t.Fatalf("桶 Cost 应为 %v（三档计价），实得 %v", want, res.Trend[0].Cost)
-	}
+	requireStatNear(t, "桶 Cost（三档计价）", res.Trend[0].Cost, want, 1e-12)
 	// 币种在 KPI 层，桶内不带
 	if res.KPI.Currency != "CNY" {
 		t.Fatalf("KPI.Currency 应为 CNY，实得 %q", res.KPI.Currency)
@@ -870,7 +798,7 @@ func TestAggregateGroupsSortedByTotalThenName(t *testing.T) {
 		// beta 2 条（1 成功 1 失败）
 		mk("beta", "p1", consts.StatusSuccess),
 		mk("beta", "p1", consts.StatusError),
-		// alpha 2 条（同量，按名称序应在 beta 之后？——同 Total 时按名称升序，alpha 在前）
+		// 同 Total 时按名称升序，alpha 在前
 		mk("alpha", "p2", consts.StatusSuccess),
 		mk("alpha", "p2", consts.StatusSuccess),
 		// gamma 1 条
@@ -882,40 +810,25 @@ func TestAggregateGroupsSortedByTotalThenName(t *testing.T) {
 	if len(res.ByName) != 3 {
 		t.Fatalf("应有 3 个分组，实得 %d", len(res.ByName))
 	}
-	// 同 Total=2 时 alpha 在 beta 前
 	if res.ByName[0].Name != "alpha" || res.ByName[1].Name != "beta" || res.ByName[2].Name != "gamma" {
 		t.Fatalf("分组排序不符：%s,%s,%s", res.ByName[0].Name, res.ByName[1].Name, res.ByName[2].Name)
 	}
 
 	alpha := res.ByName[0]
-	if alpha.Total != 2 || alpha.Success != 2 || alpha.Error != 0 {
-		t.Fatalf("alpha 计数不符：%+v", alpha)
-	}
-	if alpha.SuccessRate != 100 {
-		t.Fatalf("alpha 成功率应为 100，实得 %v", alpha.SuccessRate)
-	}
-	if alpha.TotalTokens != 240 || alpha.Cached != 20 {
-		t.Fatalf("alpha token 不符：%+v", alpha)
-	}
-	if diff := alpha.CacheHitRate - 10.0; diff > 1e-9 || diff < -1e-9 { // 20/200
-		t.Fatalf("alpha 缓存命中率应为 10，实得 %v", alpha.CacheHitRate)
-	}
-	if alpha.AvgTps != 5 || alpha.MaxTps != 5 {
-		t.Fatalf("alpha TPS 不符：%+v", alpha)
-	}
-	if diff := alpha.AvgFirstChunkMs - 200; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("alpha 平均首包应为 200ms，实得 %v", alpha.AvgFirstChunkMs)
-	}
-	if diff := alpha.AvgProxyMs - 400; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("alpha 平均代理耗时应为 400ms，实得 %v", alpha.AvgProxyMs)
-	}
+	requireStat(t, "alpha.Total", alpha.Total, 2)
+	requireStat(t, "alpha.Success", alpha.Success, 2)
+	requireStat(t, "alpha.Error", alpha.Error, 0)
+	requireStat(t, "alpha.SuccessRate", alpha.SuccessRate, 100)
+	requireStat(t, "alpha.TotalTokens", alpha.TotalTokens, 240)
+	requireStat(t, "alpha.Cached", alpha.Cached, 20)
+	requireStatNear(t, "alpha.CacheHitRate (20/200)", alpha.CacheHitRate, 10, 1e-9)
+	requireStat(t, "alpha.AvgTps", alpha.AvgTps, 5)
+	requireStat(t, "alpha.MaxTps", alpha.MaxTps, 5)
+	requireStatNear(t, "alpha.AvgFirstChunkMs", alpha.AvgFirstChunkMs, 200, 1e-9)
+	requireStatNear(t, "alpha.AvgProxyMs", alpha.AvgProxyMs, 400, 1e-9)
+	requireStat(t, "beta.SuccessRate", res.ByName[1].SuccessRate, 50)
 
-	beta := res.ByName[1]
-	if beta.SuccessRate != 50 {
-		t.Fatalf("beta 成功率应为 50，实得 %v", beta.SuccessRate)
-	}
-
-	// 只有 running 的分组：successSeen 为 0，均值类字段应保持 0 而不是除零
+	// 只有 running 的分组：成功数为 0，均值类字段应保持 0 而不是除零
 	gamma := res.ByName[2]
 	if gamma.AvgTps != 0 || gamma.AvgFirstChunkMs != 0 || gamma.AvgProxyMs != 0 {
 		t.Fatalf("无成功请求的分组均值应为 0：%+v", gamma)
@@ -924,6 +837,28 @@ func TestAggregateGroupsSortedByTotalThenName(t *testing.T) {
 	if gamma.SuccessRate != 0 {
 		t.Fatalf("gamma 成功率应为 0，实得 %v", gamma.SuccessRate)
 	}
+}
+
+func requireGroupTotals(t *testing.T, dimension string, groups []GroupStat, want map[string]int64) {
+	t.Helper()
+	got := make(map[string]int64, len(groups))
+	for _, g := range groups {
+		got[g.Name] = g.Total
+	}
+	if len(groups) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s 分组期望 %v，实得 %+v", dimension, want, groups)
+	}
+}
+
+func requireJointGroup(t *testing.T, groups []GroupStat, model, provider string) GroupStat {
+	t.Helper()
+	for _, g := range groups {
+		if g.Model == model && g.Provider == provider {
+			return g
+		}
+	}
+	t.Fatalf("缺少 %s × %s：%+v", model, provider, groups)
+	return GroupStat{}
 }
 
 // 联合维度（请求名 × 提供商）要能回答"同一个请求名的几家提供商谁快"。
@@ -945,73 +880,33 @@ func TestAggregateByNameProvider(t *testing.T) {
 		return l
 	}
 
-	res := AggregateWithBucket([]models.ChatLog{
-		// 同一个请求名，两家提供商：正是"要对比"的那种情形
+	logs := []models.ChatLog{
 		mk("claude", "快上游", 40, 300*time.Millisecond),
 		mk("claude", "快上游", 60, 500*time.Millisecond),
 		mk("claude", "慢上游", 10, 3*time.Second),
-		// 另一个请求名挂在同一个上游上：联合分布要把它分出去
 		mk("gpt", "快上游", 5, time.Second),
-	}, StatsFilter{}, time.Hour)
-
-	if len(res.ByModelProvider) != 3 {
-		t.Fatalf("应有 3 行（claude×2 + gpt×1），实得 %d：%+v",
-			len(res.ByModelProvider), res.ByModelProvider)
 	}
-
-	byKey := map[string]GroupStat{}
-	for _, g := range res.ByModelProvider {
-		byKey[g.Model+"|"+g.Provider] = g
+	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+	joint := res.ByModelProvider
+	if len(joint) != 3 {
+		t.Fatalf("应有 3 行（claude×2 + gpt×1），实得 %d：%+v", len(joint), joint)
 	}
-
-	fast, ok := byKey["claude|快上游"]
-	if !ok {
-		t.Fatalf("缺少 claude×快上游：%+v", res.ByModelProvider)
-	}
-	// 分量字段必须原样保留：前端要按请求名把各家提供商归成一组，
-	// 光有一行「claude · 快上游」拆不回来
-	if fast.Name != "claude · 快上游" {
-		t.Fatalf("行名应为「请求名 · 提供商」，实得 %q", fast.Name)
-	}
-	if fast.Total != 2 || fast.AvgTps != 50 {
-		t.Fatalf("claude×快上游 应有 2 条、平均 50 TPS，实得 %+v", fast)
-	}
-	slow, ok := byKey["claude|慢上游"]
-	if !ok || slow.Total != 1 || slow.AvgTps != 10 {
-		t.Fatalf("claude×慢上游 不符：%+v", slow)
-	}
-
-	// 边际分布是混着的，这正是要分开的理由：
-	// claude 这一行把两家提供商合成了 3 条
-	for _, g := range res.ByName {
-		if g.Name == "claude" && g.Total != 3 {
-			t.Fatalf("byName 的 claude 应为 3 条，实得 %d", g.Total)
-		}
-	}
-	// 快上游这一行把两个请求名合成了 3 条
-	for _, g := range res.ByProvider {
-		if g.Name == "快上游" && g.Total != 3 {
-			t.Fatalf("byProvider 的快上游应为 3 条，实得 %d", g.Total)
-		}
-	}
+	// 分量字段必须原样保留：前端要按请求名把各家提供商归成一组，光有行名拆不回来。
+	fast := requireJointGroup(t, joint, "claude", "快上游")
+	requireStat(t, "请求名 · 提供商", fast.Name, "claude · 快上游")
+	requireStat(t, "claude×快上游 请求数", fast.Total, 2)
+	requireStat(t, "claude×快上游 平均 TPS", fast.AvgTps, 50)
+	slow := requireJointGroup(t, joint, "claude", "慢上游")
+	requireStat(t, "claude×慢上游 请求数", slow.Total, 1)
+	requireStat(t, "claude×慢上游 平均 TPS", slow.AvgTps, 10)
+	requireGroupTotals(t, "byName", res.ByName, map[string]int64{"claude": 3, "gpt": 1})
+	requireGroupTotals(t, "byProvider", res.ByProvider, map[string]int64{"快上游": 3, "慢上游": 1})
 
 	// 上游模型名不参与联合分组：同一个请求名换了模型 id，仍是同一行。
-	// 否则"这家比那家慢多少"会被拆成若干小行，恰恰是这一维要回答的问题。
-	reRouted := AggregateWithBucket([]models.ChatLog{
-		func() models.ChatLog {
-			l := mk("claude", "快上游", 40, 300*time.Millisecond)
-			l.ProviderModel = "claude-sonnet-4"
-			return l
-		}(),
-		func() models.ChatLog {
-			l := mk("claude", "快上游", 60, 500*time.Millisecond)
-			l.ProviderModel = "claude-sonnet-4-5"
-			return l
-		}(),
-	}, StatsFilter{}, time.Hour)
-	if len(reRouted.ByModelProvider) != 1 || reRouted.ByModelProvider[0].Total != 2 {
-		t.Fatalf("同一请求名下的不同上游模型应合为一行：%+v", reRouted.ByModelProvider)
-	}
+	logs[0].ProviderModel = "claude-sonnet-4"
+	logs[1].ProviderModel = "claude-sonnet-4-5"
+	reRouted := AggregateWithBucket(logs[:2], StatsFilter{}, time.Hour)
+	requireGroupTotals(t, "同一请求名下的不同上游模型", reRouted.ByModelProvider, map[string]int64{"claude · 快上游": 2})
 }
 
 // 供应商×上游模型的联合分布：两个边际各自抹平另一半，只有联合看得清
@@ -1041,52 +936,33 @@ func TestAggregateByProviderModel(t *testing.T) {
 	if len(res.ByProviderModel) != 4 {
 		t.Fatalf("应有 4 行，实得 %d：%+v", len(res.ByProviderModel), res.ByProviderModel)
 	}
-	byKey := map[string]GroupStat{}
-	for _, g := range res.ByProviderModel {
-		byKey[g.Model+"|"+g.Provider] = g
-	}
-	// 分量字段必须原样保留：前端要按上游模型把各家供应商归成一组
-	joint, ok := byKey["claude-sonnet|anthropic"]
-	if !ok {
-		t.Fatalf("缺少 claude-sonnet×anthropic：%+v", res.ByProviderModel)
-	}
-	if joint.Name != "claude-sonnet · anthropic" {
-		t.Fatalf("行名应为「上游模型 · 提供商」，实得 %q", joint.Name)
-	}
-	if joint.Total != 1 || joint.TotalTokens != 40 {
-		t.Fatalf("claude-sonnet×anthropic 应为 1 条 40 tokens，实得 %+v", joint)
-	}
-	if byKey["claude-sonnet|proxy-a"].TotalTokens != 80 {
-		t.Fatalf("claude-sonnet×proxy-a 不符：%+v", byKey["claude-sonnet|proxy-a"])
-	}
+	joint := requireJointGroup(t, res.ByProviderModel, "claude-sonnet", "anthropic")
+	requireStat(t, "上游模型 · 提供商", joint.Name, "claude-sonnet · anthropic")
+	requireStat(t, "claude-sonnet×anthropic 请求数", joint.Total, 1)
+	requireStat(t, "claude-sonnet×anthropic tokens", joint.TotalTokens, 40)
+	proxy := requireJointGroup(t, res.ByProviderModel, "claude-sonnet", "proxy-a")
+	requireStat(t, "claude-sonnet×proxy-a tokens", proxy.TotalTokens, 80)
 
 	// 边际一致性：联合分布按任一分量求和，必须等于对应的边际分布。
 	// 对不上就是分桶串了行，下钻对账会少数。
-	marginalTotals := func(groups []GroupStat) map[string]int64 {
-		out := map[string]int64{}
-		for _, g := range groups {
-			out[g.Name] += g.TotalTokens
-		}
-		return out
-	}
 	sumByModel := map[string]int64{}
-	for _, g := range res.ByProviderModel {
-		sumByModel[g.Model] += g.TotalTokens
-	}
-	for name, want := range marginalTotals(res.ByModel) {
-		if sumByModel[name] != want {
-			t.Fatalf("按模型求和与 byModel 不一致：%s 联合=%d 边际=%d", name, sumByModel[name], want)
-		}
-	}
 	sumByProvider := map[string]int64{}
 	for _, g := range res.ByProviderModel {
+		sumByModel[g.Model] += g.TotalTokens
 		sumByProvider[g.Provider] += g.TotalTokens
 	}
-	for name, want := range marginalTotals(res.ByProvider) {
-		if sumByProvider[name] != want {
-			t.Fatalf("按供应商求和与 byProvider 不一致：%s 联合=%d 边际=%d", name, sumByProvider[name], want)
+	checkMarginal := func(dimension string, sums map[string]int64, groups []GroupStat) {
+		t.Helper()
+		want := map[string]int64{}
+		for _, g := range groups {
+			want[g.Name] += g.TotalTokens
+		}
+		if !reflect.DeepEqual(sums, want) {
+			t.Fatalf("%s tokens 不一致：联合=%v 边际=%v", dimension, sums, want)
 		}
 	}
+	checkMarginal("byModel", sumByModel, res.ByModel)
+	checkMarginal("byProvider", sumByProvider, res.ByProvider)
 
 	// provider_name 为空的行归 "-"：与其它分组的兜底一致，不能凭空丢行
 	blank := AggregateWithBucket([]models.ChatLog{mk("m1", "", 5)}, StatsFilter{}, time.Hour)
@@ -1113,24 +989,12 @@ func TestAggregateByModelUsesProviderModel(t *testing.T) {
 	}
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 
-	byModel := map[string]GroupStat{}
-	for _, g := range res.ByModel {
-		byModel[g.Name] = g
-	}
-	if got := len(byModel); got != 3 {
-		t.Fatalf("按上游模型名应分成 3 行（前缀同名不能并成一行），实得 %d：%+v", got, res.ByModel)
-	}
-	if byModel["gpt-4o"].Total != 1 || byModel["gpt-4o-mini"].Total != 1 {
-		t.Fatalf("gpt-4o 与 gpt-4o-mini 应各为一行：%+v", res.ByModel)
-	}
-
-	byName := map[string]GroupStat{}
-	for _, g := range res.ByName {
-		byName[g.Name] = g
-	}
-	if byName["chat"].Total != 3 {
-		t.Fatalf("按请求名应合为 1 行 3 条，实得 %+v", res.ByName)
-	}
+	requireGroupTotals(t, "按上游模型名（前缀同名不能合并）", res.ByModel, map[string]int64{
+		"gpt-4o":        1,
+		"gpt-4o-mini":   1,
+		"claude-sonnet": 1,
+	})
+	requireGroupTotals(t, "按请求名", res.ByName, map[string]int64{"chat": 3})
 
 	// 下钻契约：点分组名筛选，结果恰为该组。这是「按模型下钻显示无数据」
 	// 的直接判据——分组按什么分，筛选就按什么列，两者必须同一列。
@@ -1191,15 +1055,11 @@ func TestAggregateJointLabelDashesEmptyParts(t *testing.T) {
 		mk("", ""),
 	}, StatsFilter{}, time.Hour)
 
-	names := map[string]bool{}
-	for _, g := range res.ByModelProvider {
-		names[g.Name] = true
-	}
-	for _, want := range []string{"- · p", "m · -", "- · -"} {
-		if !names[want] {
-			t.Fatalf("应有行名 %q，实得 %+v", want, res.ByModelProvider)
-		}
-	}
+	requireGroupTotals(t, "空名联合分组", res.ByModelProvider, map[string]int64{
+		"- · p": 1,
+		"m · -": 1,
+		"- · -": 1,
+	})
 }
 
 func TestAggregateGroupEmptyNameBecomesDash(t *testing.T) {
@@ -1228,22 +1088,13 @@ func TestAggregateByKeyLabels(t *testing.T) {
 
 	res := AggregateWithBucket([]models.ChatLog{a, b}, StatsFilter{}, time.Hour)
 
-	names := map[string]bool{}
-	for _, g := range res.ByKey {
-		names[g.Name] = true
-	}
-	if !names["admin"] {
-		t.Fatal("AuthKeyID 0 应展示为 admin")
-	}
-	if !names["42"] {
-		t.Fatalf("AuthKeyID 42 应展示为 \"42\"，实得 %+v", names)
-	}
+	requireGroupTotals(t, "AuthKeyID 0 和 42", res.ByKey, map[string]int64{"admin": 1, "42": 1})
 }
 
 func TestAggregateErrors(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	mkErr := func(id uint, ts time.Time, provider, name, errText string) models.ChatLog {
 		l := logAt(id, ts, consts.StatusError)
 		l.ProviderName = provider
@@ -1267,41 +1118,43 @@ func TestAggregateErrors(t *testing.T) {
 	if len(res.Errors) != 2 {
 		t.Fatalf("应有 2 个错误类别，实得 %d", len(res.Errors))
 	}
-	// 数量降序：429 在前
-	if res.Errors[0].Code != "429" || res.Errors[0].Count != 2 {
-		t.Fatalf("首个错误类别不符：%+v", res.Errors[0])
-	}
-	if res.Errors[1].Code != "402" || res.Errors[1].Count != 1 {
-		t.Fatalf("第二个错误类别不符：%+v", res.Errors[1])
-	}
-	// 受影响供应商/模型
-	if len(res.Errors[0].Providers) != 2 {
-		t.Fatalf("429 应波及 2 个供应商：%+v", res.Errors[0].Providers)
-	}
-	if len(res.Errors[0].Models) != 2 {
-		t.Fatalf("429 应波及 2 个模型：%+v", res.Errors[0].Models)
-	}
-	// 样本
-	if len(res.Errors[0].Samples) != 2 {
-		t.Fatalf("429 应有 2 条样本：%+v", res.Errors[0].Samples)
-	}
-	if res.Errors[0].Samples[0].ID != 1 {
-		t.Fatalf("样本应带日志 ID：%+v", res.Errors[0].Samples)
-	}
-	if res.Errors[0].Samples[0].Error == "" {
+	first, second := res.Errors[0], res.Errors[1]
+	requireStat(t, "按数量降序的首个错误码", first.Code, "429")
+	requireStat(t, "429 数量", first.Count, 2)
+	requireStat(t, "第二个错误码", second.Code, "402")
+	requireStat(t, "402 数量", second.Count, 1)
+	requireStat(t, "429 受影响供应商数", len(first.Providers), 2)
+	requireStat(t, "429 受影响模型数", len(first.Models), 2)
+	requireStat(t, "429 样本数", len(first.Samples), 2)
+	requireStat(t, "首个样本的日志 ID", first.Samples[0].ID, 1)
+	if first.Samples[0].Error == "" {
 		t.Fatal("样本应保留错误文本")
 	}
+	requireStat(t, "错误趋势桶数", len(res.ErrorTrend), 2)
+	requireStat(t, "错误趋势只填 Error 字段（首桶）", res.ErrorTrend[0], TrendPoint{Ts: base.UnixMilli(), Error: 2})
+	requireStat(t, "错误趋势第二桶", res.ErrorTrend[1], TrendPoint{Ts: base.Add(time.Hour).UnixMilli(), Error: 1})
+}
 
-	// 错误时间序列：两个桶各 2 与 1
-	if len(res.ErrorTrend) != 2 {
-		t.Fatalf("错误趋势应有 2 个桶，实得 %d", len(res.ErrorTrend))
+func TestAggregateErrorTrendObservedWindow(t *testing.T) {
+	t.Parallel()
+
+	base := statsBaseTime()
+	logs := []models.ChatLog{
+		logAt(1, base.Add(4*time.Hour), consts.StatusSuccess),
+		logAt(2, base.Add(3*time.Hour), consts.StatusError),
+		logAt(3, base.Add(2*time.Hour), consts.StatusRunning),
+		logAt(4, base.Add(time.Hour), consts.StatusError),
+		logAt(5, base, consts.StatusSuccess),
 	}
-	if res.ErrorTrend[0].Error != 2 || res.ErrorTrend[1].Error != 1 {
-		t.Fatalf("错误趋势计数不符：%+v", res.ErrorTrend)
+	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 1, 1, 1, 1, 1)
+	want := []TrendPoint{
+		{Ts: base.Add(time.Hour).UnixMilli(), Error: 1},
+		{Ts: base.Add(2 * time.Hour).UnixMilli()},
+		{Ts: base.Add(3 * time.Hour).UnixMilli(), Error: 1},
 	}
-	// 错误趋势的其它字段不应被填充
-	if res.ErrorTrend[0].Total != 0 || res.ErrorTrend[0].Tokens != 0 {
-		t.Fatalf("错误趋势只填 Error 字段：%+v", res.ErrorTrend[0])
+	if !slices.Equal(res.ErrorTrend, want) {
+		t.Fatalf("错误趋势只补首末错误之间的空桶：期望 %+v，实得 %+v", want, res.ErrorTrend)
 	}
 }
 
@@ -1317,15 +1170,9 @@ func TestAggregateErrorSampleCap(t *testing.T) {
 	}
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-	if len(res.Errors) != 1 {
-		t.Fatalf("应聚为 1 类，实得 %d", len(res.Errors))
-	}
-	if len(res.Errors[0].Samples) != maxErrorSamples {
-		t.Fatalf("样本上限应为 %d，实得 %d", maxErrorSamples, len(res.Errors[0].Samples))
-	}
-	if res.Errors[0].Count != 10 {
-		t.Fatalf("计数应为 10，实得 %d", res.Errors[0].Count)
-	}
+	requireStat(t, "错误类别数", len(res.Errors), 1)
+	requireStat(t, "样本上限", len(res.Errors[0].Samples), maxErrorSamples)
+	requireStat(t, "错误计数", res.Errors[0].Count, 10)
 }
 
 func TestAggregateErrorGroupTopN(t *testing.T) {
@@ -1343,12 +1190,9 @@ func TestAggregateErrorGroupTopN(t *testing.T) {
 	}
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-	if len(res.Errors[0].Providers) != topGroupLimit {
-		t.Fatalf("受影响供应商应截断到 %d，实得 %d", topGroupLimit, len(res.Errors[0].Providers))
-	}
-	if len(res.Errors[0].Models) != topGroupLimit {
-		t.Fatalf("受影响模型应截断到 %d，实得 %d", topGroupLimit, len(res.Errors[0].Models))
-	}
+	requireStat(t, "错误类别数", len(res.Errors), 1)
+	requireStat(t, "受影响供应商上限", len(res.Errors[0].Providers), topGroupLimit)
+	requireStat(t, "受影响模型上限", len(res.Errors[0].Models), topGroupLimit)
 }
 
 func TestAggregateErrorsSameCountStableByCode(t *testing.T) {
@@ -1356,23 +1200,17 @@ func TestAggregateErrorsSameCountStableByCode(t *testing.T) {
 
 	base := time.Now()
 	logs := []models.ChatLog{
-		func() models.ChatLog {
-			l := logAt(1, base, consts.StatusError)
-			l.Error = `status: 500, body: x`
-			return l
-		}(),
-		func() models.ChatLog {
-			l := logAt(2, base, consts.StatusError)
-			l.Error = `status: 401, body: y`
-			return l
-		}(),
+		logAt(1, base, consts.StatusError),
+		logAt(2, base, consts.StatusError),
 	}
+	logs[0].Error = `status: 500, body: x`
+	logs[1].Error = `status: 401, body: y`
 
 	// 数量相同时按 code 升序，保证结果稳定（不随 map 迭代顺序变化）
 	for i := 0; i < 20; i++ {
 		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-		if res.Errors[0].Code != "401" || res.Errors[1].Code != "5xx" {
-			t.Fatalf("同数量时应按 code 稳定排序，实得 %s,%s", res.Errors[0].Code, res.Errors[1].Code)
+		if len(res.Errors) != 2 || res.Errors[0].Code != "401" || res.Errors[1].Code != "5xx" {
+			t.Fatalf("第 %d 次同数量应按 code 排为 401、5xx，实得 %+v", i+1, res.Errors)
 		}
 	}
 }
@@ -1390,7 +1228,7 @@ func TestAggregateLatency(t *testing.T) {
 		l.ProxyTime = time.Duration(i) * time.Second
 		logs = append(logs, l)
 	}
-	// 失败与在途不计入延迟样本，且刻意给极端值以证明它们被排除
+	// 失败请求给极端值，以证明它们被排除
 	for i := 11; i <= 12; i++ {
 		l := logAt(uint(i), base, consts.StatusError)
 		l.FirstChunkTime = 9 * time.Second
@@ -1401,40 +1239,22 @@ func TestAggregateLatency(t *testing.T) {
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 
-	if res.Latency.FirstChunk.Histogram == nil || res.Latency.FirstChunk.Histogram.Total != 10 {
-		t.Fatalf("首包直方图应只含 10 条成功请求，实得 %+v", res.Latency.FirstChunk.Histogram)
+	fc := res.Latency.FirstChunk
+	if fc.Histogram == nil || fc.Histogram.Total != 10 {
+		t.Fatalf("首包直方图应只含 10 条成功请求，实得 %+v", fc.Histogram)
 	}
 
 	// 最近秩：n=10 时 idx = floor(9*p)。
 	// P50→idx4=0.5s；P90/P95/P99→idx8=0.9s（小样本下三者会收敛到同一秩，这是该定义的正确行为）
-	if diff := res.Latency.FirstChunk.P50 - 0.5; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("首包 P50 应为 0.5s，实得 %v", res.Latency.FirstChunk.P50)
-	}
-	if diff := res.Latency.FirstChunk.P90 - 0.9; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("首包 P90 应为 0.9s，实得 %v", res.Latency.FirstChunk.P90)
-	}
-	if diff := res.Latency.FirstChunk.P99 - 0.9; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("首包 P99 应为 0.9s（最近秩在 n=10 时与 P90 同秩），实得 %v", res.Latency.FirstChunk.P99)
-	}
-	if diff := res.Latency.FirstChunk.Max - 1.0; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("首包 Max 应为 1.0s，实得 %v", res.Latency.FirstChunk.Max)
-	}
-	if diff := res.Latency.FirstChunk.Avg - 0.55; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("首包 Avg 应为 0.55s，实得 %v", res.Latency.FirstChunk.Avg)
-	}
-
-	// TPS：10..100
-	if diff := res.Latency.Tps.Avg - 55; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("TPS 均值应为 55，实得 %v", res.Latency.Tps.Avg)
-	}
-	if res.Latency.Tps.Max != 100 {
-		t.Fatalf("TPS 最大值应为 100，实得 %v", res.Latency.Tps.Max)
-	}
-
-	// 代理耗时：1s..10s（毫秒口径）
-	if diff := res.Latency.Proxy.Avg - 5500; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("代理耗时均值应为 5500ms，实得 %v", res.Latency.Proxy.Avg)
-	}
+	requireStatNear(t, "首包 P50 (s)", fc.P50, 0.5, 1e-9)
+	requireStatNear(t, "首包 P90 (s)", fc.P90, 0.9, 1e-9)
+	requireStatNear(t, "首包 P95 (s)", fc.P95, 0.9, 1e-9)
+	requireStatNear(t, "首包 P99 (s)", fc.P99, 0.9, 1e-9)
+	requireStatNear(t, "首包 Max (s)", fc.Max, 1, 1e-9)
+	requireStatNear(t, "首包 Avg (s)", fc.Avg, 0.55, 1e-9)
+	requireStatNear(t, "TPS 均值", res.Latency.Tps.Avg, 55, 1e-9)
+	requireStat(t, "TPS 最大值", res.Latency.Tps.Max, 100)
+	requireStatNear(t, "代理耗时均值 (ms)", res.Latency.Proxy.Avg, 5500, 1e-9)
 	// tps/proxy 不应有直方图
 	if res.Latency.Tps.Histogram != nil || res.Latency.Proxy.Histogram != nil {
 		t.Fatal("tps/proxy 不应携带直方图")
@@ -1444,7 +1264,7 @@ func TestAggregateLatency(t *testing.T) {
 func TestAggregateFirstChunkHistogram(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	fcs := []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond, time.Second * 60, time.Second * 120}
 	wantIdx := []int{0, 1, 2, len(firstChunkHistogramEdges) - 1, len(firstChunkHistogramEdges) - 1}
 
@@ -1487,24 +1307,28 @@ func TestAggregateFirstChunkHistogram(t *testing.T) {
 	}
 }
 
+func firstChunkLogs(n int, millis func(int) int) []models.ChatLog {
+	base := statsBaseTime()
+	logs := make([]models.ChatLog, n)
+	for i := range logs {
+		logs[i] = logAt(uint(i+1), base, consts.StatusSuccess)
+		logs[i].FirstChunkTime = time.Duration(millis(i)) * time.Millisecond
+	}
+	return logs
+}
+
+func largeLatencyLogs() []models.ChatLog {
+	return firstChunkLogs(50_000, func(i int) int { return i%3000 + 1 })
+}
+
 // TestAggregateGroupP95Reservoir 钉住采样契约：≤K 逐位一致、>K 截到池且有界偏差、固定播种可复现。
 func TestAggregateGroupP95Reservoir(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-	mk := func(id uint, fcMs int) models.ChatLog {
-		l := logAt(id, base, consts.StatusSuccess)
-		l.FirstChunkTime = time.Duration(fcMs) * time.Millisecond
-		return l
-	}
-
 	t.Run("小组精确（≤K 逐位一致）", func(t *testing.T) {
 		t.Parallel()
 
-		logs := make([]models.ChatLog, 0, 100)
-		for i := 1; i <= 100; i++ {
-			logs = append(logs, mk(uint(i), i))
-		}
+		logs := firstChunkLogs(100, func(i int) int { return i + 1 })
 		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 		// 最近秩：idx = floor(99*0.95) = 94 → 95ms
 		if got := res.ByName[0].P95FirstChunkMs; got != 95 {
@@ -1515,32 +1339,24 @@ func TestAggregateGroupP95Reservoir(t *testing.T) {
 	t.Run("大组截到 K 且 P95 有界偏差", func(t *testing.T) {
 		t.Parallel()
 
-		const n = 50_000
-		samples := make([]float64, 0, n)
-		logs := make([]models.ChatLog, 0, n)
-		for i := 0; i < n; i++ {
-			fc := float64(i%3000) + 1
-			samples = append(samples, fc)
-			logs = append(logs, mk(uint(i+1), int(fc)))
-		}
+		logs := largeLatencyLogs()
 		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 		got := res.ByName[0].P95FirstChunkMs
 
 		a := newGroupAcc()
 		it := a.item("probe")
-		for _, l := range logs {
+		samples := make([]float64, len(logs))
+		for i, l := range logs {
 			a.count(it, l, 0)
+			samples[i] = float64(l.FirstChunkTime.Milliseconds())
 		}
-		if it.p95Samples.seen != n {
-			t.Fatalf("seen 应为 %d，实得 %d", n, it.p95Samples.seen)
-		}
+		requireStat(t, "大组采样 seen", it.p95Samples.seen, 50_000)
 		if len(it.p95Samples.sample) != reservoirP95K {
 			t.Fatalf("采样池应截到 K=%d，实得 %d", reservoirP95K, len(it.p95Samples.sample))
 		}
 
-		v := append([]float64(nil), samples...)
-		SortFloats(v)
-		exact := Percentile(v, 0.95)
+		SortFloats(samples)
+		exact := Percentile(samples, 0.95)
 		if got < exact*0.9 || got > exact*1.1 {
 			t.Fatalf("大组 P95 应接近真值 %v（±10%%），实得 %v", exact, got)
 		}
@@ -1549,10 +1365,7 @@ func TestAggregateGroupP95Reservoir(t *testing.T) {
 	t.Run("同一输入确定性可复现", func(t *testing.T) {
 		t.Parallel()
 
-		logs := make([]models.ChatLog, 0, 5000)
-		for i := 0; i < 5000; i++ {
-			logs = append(logs, mk(uint(i+1), (i*37)%2900+1))
-		}
+		logs := firstChunkLogs(5000, func(i int) int { return (i*37)%2900 + 1 })
 		p1 := AggregateWithBucket(logs, StatsFilter{}, time.Hour).ByName[0].P95FirstChunkMs
 		p2 := AggregateWithBucket(logs, StatsFilter{}, time.Hour).ByName[0].P95FirstChunkMs
 		if p1 != p2 {
@@ -1566,15 +1379,8 @@ func TestAggregateGroupP95Reservoir(t *testing.T) {
 func TestAggregateKPILatencyBounded(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-
 	// 小样本（≤K）：KPI P95 必须与最近秩全量完全一致。
-	small := make([]models.ChatLog, 0, 100)
-	for i := 1; i <= 100; i++ {
-		l := logAt(uint(i), base, consts.StatusSuccess)
-		l.FirstChunkTime = time.Duration(i*10) * time.Millisecond // 0.01..1.0s
-		small = append(small, l)
-	}
+	small := firstChunkLogs(100, func(i int) int { return (i + 1) * 10 })
 	secs := make([]float64, 0, len(small))
 	for _, l := range small {
 		secs = append(secs, durationToMs(l.FirstChunkTime)/1000)
@@ -1586,14 +1392,12 @@ func TestAggregateKPILatencyBounded(t *testing.T) {
 	}
 
 	// 大样本（>K）：采样估计仍应在 ±10% 内。
-	const n = 50_000
-	big := make([]models.ChatLog, 0, n)
-	for i := 0; i < n; i++ {
-		l := logAt(uint(i+1), base, consts.StatusSuccess)
-		l.FirstChunkTime = time.Duration(i%3000+1) * time.Millisecond
-		big = append(big, l)
+	big := largeLatencyLogs()
+	first := AggregateWithBucket(big, StatsFilter{}, time.Hour).Latency.FirstChunk
+	if first.Histogram == nil || first.Histogram.Total != int64(len(big)) {
+		t.Fatalf("大样本首包直方图应计入全部 %d 条而非采样池大小，实得 %+v", len(big), first.Histogram)
 	}
-	got := AggregateWithBucket(big, StatsFilter{}, time.Hour).Latency.FirstChunk.P95
+	got := first.P95
 	// 真值：1..3000ms 均匀，P95 ≈ 2850.5ms → 秒
 	exact := 2.8505
 	if got < exact*0.9 || got > exact*1.1 {
@@ -1601,10 +1405,22 @@ func TestAggregateKPILatencyBounded(t *testing.T) {
 	}
 }
 
+func requireLeaderboardIDs(t *testing.T, board string, rows []LogRow, want ...uint) {
+	t.Helper()
+	if len(rows) != len(want) {
+		t.Fatalf("%s 应有 %d 条，实得 %d：%+v", board, len(want), len(rows), rows)
+	}
+	for i, id := range want {
+		if rows[i].ID != id {
+			t.Fatalf("%s 第 %d 位应为 ID %d，实得 %d（预期顺序 %v）", board, i+1, id, rows[i].ID, want)
+		}
+	}
+}
+
 func TestAggregateLeaderboards(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	mk := func(id uint, offset time.Duration, status string, tps float64, fc time.Duration) models.ChatLog {
 		l := logAt(id, base.Add(offset), status)
 		l.Tps = tps
@@ -1624,21 +1440,9 @@ func TestAggregateLeaderboards(t *testing.T) {
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
 
-	// TPS 降序
-	if len(res.TopTps) != 3 {
-		t.Fatalf("TPS 榜应只含成功请求（3 条），实得 %d", len(res.TopTps))
-	}
-	if res.TopTps[0].ID != 2 || res.TopTps[1].ID != 3 || res.TopTps[2].ID != 1 {
-		t.Fatalf("TPS 榜应为 2,3,1，实得 %d,%d,%d", res.TopTps[0].ID, res.TopTps[1].ID, res.TopTps[2].ID)
-	}
-	// 首包耗时降序
-	if res.Slowest[0].ID != 1 || res.Slowest[1].ID != 3 || res.Slowest[2].ID != 2 {
-		t.Fatalf("最慢榜应为 1,3,2，实得 %d,%d,%d", res.Slowest[0].ID, res.Slowest[1].ID, res.Slowest[2].ID)
-	}
-	// 最近错误榜按时间倒序
-	if len(res.RecentError) != 1 || res.RecentError[0].ID != 4 {
-		t.Fatalf("最近错误榜不符：%+v", res.RecentError)
-	}
+	requireLeaderboardIDs(t, "成功请求 TPS 降序", res.TopTps, 2, 3, 1)
+	requireLeaderboardIDs(t, "首包耗时降序", res.Slowest, 1, 3, 2)
+	requireLeaderboardIDs(t, "最近错误按时间倒序", res.RecentError, 4)
 	// 榜上行需带齐展示字段
 	row := res.TopTps[0]
 	if row.CompletionToken != 123 || row.PromptToken != 456 {
@@ -1661,12 +1465,8 @@ func TestAggregateLeaderboardLimit(t *testing.T) {
 	}
 
 	res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-	if len(res.TopTps) != leaderboardLimit {
-		t.Fatalf("TPS 榜上限应为 %d，实得 %d", leaderboardLimit, len(res.TopTps))
-	}
-	if len(res.Slowest) != leaderboardLimit {
-		t.Fatalf("最慢榜上限应为 %d，实得 %d", leaderboardLimit, len(res.Slowest))
-	}
+	requireStat(t, "TPS 榜上限", len(res.TopTps), leaderboardLimit)
+	requireStat(t, "最慢榜上限", len(res.Slowest), leaderboardLimit)
 }
 
 // TestAggregateLeaderboardTieOrder 分数并列时按原始行序排序与保留，
@@ -1674,56 +1474,38 @@ func TestAggregateLeaderboardLimit(t *testing.T) {
 func TestAggregateLeaderboardTieOrder(t *testing.T) {
 	t.Parallel()
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-	mk := func(id uint, tps float64) models.ChatLog {
-		l := logAt(id, base.Add(time.Duration(id)*time.Second), consts.StatusSuccess)
-		l.Tps = tps
-		return l
+	base := statsBaseTime()
+	firstK := make([]uint, leaderboardLimit)
+	for i := range firstK {
+		firstK[i] = uint(i + 1)
 	}
-
-	t.Run("并列分数按原始行序取前 K", func(t *testing.T) {
-		t.Parallel()
-
-		// ids 1..4 → 5 分，ids 5..10 → 9 分，ids 11/12 → 1/3 分。
-		// 降序稳定排序应为 9×6（ids 5..10）、5×4（ids 1..4）、3、1，前 10 条恰好截到 5 分组。
-		scores := map[uint]float64{1: 5, 2: 5, 3: 5, 4: 5, 11: 1, 12: 3}
-		logs := make([]models.ChatLog, 0, 12)
-		for i := uint(1); i <= 12; i++ {
-			v, ok := scores[i]
-			if !ok {
-				v = 9
+	for _, tc := range []struct {
+		name   string
+		scores []float64
+		want   []uint
+	}{
+		{
+			name:   "并列分数按原始行序取前 K",
+			scores: []float64{5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 1, 3},
+			want:   []uint{5, 6, 7, 8, 9, 10, 1, 2, 3, 4},
+		},
+		{
+			name:   "全部并列时保留先到的 K 行",
+			scores: []float64{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
+			want:   firstK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logs := make([]models.ChatLog, len(tc.scores))
+			for i, score := range tc.scores {
+				logs[i] = logAt(uint(i+1), base.Add(time.Duration(i+1)*time.Second), consts.StatusSuccess)
+				logs[i].Tps = score
 			}
-			logs = append(logs, mk(i, v))
-		}
-		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-		want := []uint{5, 6, 7, 8, 9, 10, 1, 2, 3, 4}
-		if len(res.TopTps) != len(want) {
-			t.Fatalf("应取前 %d 条，实得 %d", len(want), len(res.TopTps))
-		}
-		for i, id := range want {
-			if res.TopTps[i].ID != id {
-				t.Fatalf("第 %d 位应为 id %d，实得 %d", i, id, res.TopTps[i].ID)
-			}
-		}
-	})
-
-	t.Run("全部并列时保留先到的 K 行", func(t *testing.T) {
-		t.Parallel()
-
-		logs := make([]models.ChatLog, 0, 12)
-		for i := uint(1); i <= 12; i++ {
-			logs = append(logs, mk(i, 7))
-		}
-		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-		if len(res.TopTps) != leaderboardLimit {
-			t.Fatalf("应取前 %d 条，实得 %d", leaderboardLimit, len(res.TopTps))
-		}
-		for i, row := range res.TopTps {
-			if row.ID != uint(i+1) {
-				t.Fatalf("并列淘汰应保留先到行：第 %d 位应为 id %d，实得 %d", i, i+1, row.ID)
-			}
-		}
-	})
+			res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+			requireLeaderboardIDs(t, "TPS 并列", res.TopTps, tc.want...)
+		})
+	}
 
 	t.Run("同刻错误按原始行序取前 K", func(t *testing.T) {
 		t.Parallel()
@@ -1735,14 +1517,7 @@ func TestAggregateLeaderboardTieOrder(t *testing.T) {
 			logs = append(logs, l)
 		}
 		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
-		if len(res.RecentError) != leaderboardLimit {
-			t.Fatalf("应取前 %d 条，实得 %d", leaderboardLimit, len(res.RecentError))
-		}
-		for i, row := range res.RecentError {
-			if row.ID != uint(i+1) {
-				t.Fatalf("同刻错误应按原始行序：第 %d 位应为 id %d，实得 %d", i, i+1, row.ID)
-			}
-		}
+		requireLeaderboardIDs(t, "同刻错误", res.RecentError, firstK...)
 	})
 }
 
@@ -1774,16 +1549,9 @@ func TestAggregateResolvesBucketFromFilter(t *testing.T) {
 		To:          base.Add(30 * 24 * time.Hour),
 		Granularity: "6h",
 	})
-	if res.BucketMs != (6 * time.Hour).Milliseconds() {
-		t.Fatalf("BucketMs 应为 6h，实得 %d", res.BucketMs)
-	}
-	// 范围回填
-	if res.Range.From != base.UnixMilli() {
-		t.Fatalf("Range.From 不符：%d vs %d", res.Range.From, base.UnixMilli())
-	}
-	if res.Range.To != base.Add(30*24*time.Hour).UnixMilli() {
-		t.Fatalf("Range.To 不符：%d", res.Range.To)
-	}
+	requireStat(t, "BucketMs (6h)", res.BucketMs, (6 * time.Hour).Milliseconds())
+	requireStat(t, "Range.From", res.Range.From, base.UnixMilli())
+	requireStat(t, "Range.To", res.Range.To, base.Add(30*24*time.Hour).UnixMilli())
 }
 
 func TestAggregateZeroRangeIsZero(t *testing.T) {
@@ -1819,9 +1587,7 @@ func TestDurationToMs(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := durationToMs(tc.in); got != tc.want {
-				t.Fatalf("want %v, got %v", tc.want, got)
-			}
+			requireStat(t, "durationToMs", durationToMs(tc.in), tc.want)
 		})
 	}
 }
@@ -1832,7 +1598,7 @@ func TestBucketStart(t *testing.T) {
 	ts := time.Date(2026, 9, 29, 10, 37, 42, 0, time.UTC)
 
 	got := bucketStart(ts, time.Hour)
-	want := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	want := statsBaseTime()
 	if !got.Equal(want) {
 		t.Fatalf("want %v, got %v", want, got)
 	}
@@ -1846,242 +1612,179 @@ func TestBucketStart(t *testing.T) {
 	}
 }
 
+func requireHourlyTotals(t *testing.T, points []TrendPoint, start int64, totals ...int64) {
+	t.Helper()
+	if len(points) != len(totals) {
+		t.Fatalf("期望 %d 个小时桶，实得 %d：%+v", len(totals), len(points), points)
+	}
+	for i, total := range totals {
+		ts := start + int64(i)*time.Hour.Milliseconds()
+		if points[i].Ts != ts || points[i].Total != total {
+			t.Fatalf("第 %d 个桶应为 Ts=%d Total=%d，实得 %+v", i+1, ts, total, points[i])
+		}
+	}
+}
+
 func TestNormalizeTrendSeries(t *testing.T) {
 	t.Parallel()
 
-	t.Run("空切片原样返回", func(t *testing.T) {
-		if got := normalizeTrendSeries(nil, time.Hour, 0, 0); got != nil {
-			t.Fatalf("want nil, got %v", got)
-		}
-	})
-
-	t.Run("bucket<=0 原样返回", func(t *testing.T) {
-		in := []TrendPoint{{Ts: 1}, {Ts: 2}}
-		got := normalizeTrendSeries(in, 0, 0, 0)
-		if len(got) != 2 {
-			t.Fatalf("want 2, got %d", len(got))
-		}
-	})
-
-	t.Run("桶宽不足 1ms 原样返回", func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		in     []TrendPoint
+		bucket time.Duration
+	}{
+		{"空切片原样返回", nil, time.Hour},
+		{"bucket<=0 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 0},
 		// 步长会是 0，循环不会前进；档位阶梯产不出这种桶，但不能因此卡死
-		in := []TrendPoint{{Ts: 1}, {Ts: 2}}
-		if got := normalizeTrendSeries(in, 500*time.Microsecond, 0, 0); len(got) != 2 {
-			t.Fatalf("want 2, got %d", len(got))
-		}
-	})
-
-	t.Run("补齐中间空桶", func(t *testing.T) {
-		step := time.Hour.Milliseconds()
-		in := []TrendPoint{
-			{Ts: 0, Total: 1},
-			{Ts: 3 * step, Total: 2},
-		}
-		got := normalizeTrendSeries(in, time.Hour, 0, 0)
-		if len(got) != 4 {
-			t.Fatalf("want 4 个桶，got %d", len(got))
-		}
-		if got[0].Total != 1 || got[3].Total != 2 {
-			t.Fatalf("端点数据应保留：%+v", got)
-		}
-		for _, i := range []int{1, 2} {
-			if got[i].Total != 0 || got[i].Ts != int64(i)*step {
-				t.Fatalf("第 %d 个桶应为空且时间正确：%+v", i, got[i])
+		{"桶宽不足 1ms 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 500 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeTrendSeries(slices.Clone(tc.in), tc.bucket, 0, 0)
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("期望原样返回 %#v，实得 %#v", tc.in, got)
 			}
-		}
-	})
+		})
+	}
 
-	t.Run("首尾相邻时不补桶", func(t *testing.T) {
-		step := time.Hour.Milliseconds()
-		in := []TrendPoint{{Ts: 0}, {Ts: step}}
-		got := normalizeTrendSeries(in, time.Hour, 0, 0)
-		if len(got) != 2 {
-			t.Fatalf("want 2, got %d", len(got))
-		}
-	})
-
-	t.Run("窗口两端都补到边界", func(t *testing.T) {
-		step := time.Hour.Milliseconds()
-		in := []TrendPoint{{Ts: 10 * step, Total: 1}, {Ts: 12 * step, Total: 1}}
-		got := normalizeTrendSeries(in, time.Hour, 8*step, 14*step)
-		if len(got) != 7 {
-			t.Fatalf("want 7 个桶（8..14），got %d", len(got))
-		}
-		if got[0].Ts != 8*step || got[6].Ts != 14*step {
-			t.Fatalf("端点应为窗口边界：%+v", got)
-		}
-		if got[0].Total != 0 || got[6].Total != 0 {
-			t.Fatalf("补出来的桶应为空：%+v", got)
-		}
-	})
-
-	t.Run("窗口收窄到观测区间之内时不丢数据", func(t *testing.T) {
-		step := time.Hour.Milliseconds()
-		in := []TrendPoint{{Ts: 10 * step, Total: 1}, {Ts: 12 * step, Total: 2}}
-		// 窗口只覆盖 11..12，但 10 那个点必须留下——丢真实数据比多补几个桶严重
-		got := normalizeTrendSeries(in, time.Hour, 11*step, 12*step)
-		if len(got) != 3 || got[0].Ts != 10*step || got[0].Total != 1 {
-			t.Fatalf("观测到的点必须保留：%+v", got)
-		}
-	})
-
-	t.Run("错位的窗口端点被对齐到桶格", func(t *testing.T) {
-		step := time.Hour.Milliseconds()
-		in := []TrendPoint{{Ts: 10 * step, Total: 1}}
-		// 端点比桶格早 1ms：不对齐就会每一步都踩空，把唯一的数据点漏掉
-		got := normalizeTrendSeries(in, time.Hour, 9*step-1, 10*step)
-		if len(got) != 2 || got[0].Ts != 9*step || got[1].Total != 1 {
-			t.Fatalf("端点应先对齐再补齐：%+v", got)
-		}
-	})
+	step := time.Hour.Milliseconds()
+	for _, tc := range []struct {
+		name       string
+		in         []TrendPoint
+		start, end int64
+		wantStart  int64
+		totals     []int64
+	}{
+		{
+			name:   "补齐中间空桶",
+			in:     []TrendPoint{{Ts: 0, Total: 1}, {Ts: 3 * step, Total: 2}},
+			totals: []int64{1, 0, 0, 2},
+		},
+		{
+			name:   "首尾相邻时不补桶",
+			in:     []TrendPoint{{Ts: 0}, {Ts: step}},
+			totals: []int64{0, 0},
+		},
+		{
+			name:  "窗口两端都补到边界",
+			in:    []TrendPoint{{Ts: 10 * step, Total: 1}, {Ts: 12 * step, Total: 1}},
+			start: 8 * step, end: 14 * step,
+			wantStart: 8 * step,
+			totals:    []int64{0, 0, 1, 0, 1, 0, 0},
+		},
+		{
+			name:  "窗口收窄到观测区间之内时不丢数据",
+			in:    []TrendPoint{{Ts: 10 * step, Total: 1}, {Ts: 12 * step, Total: 2}},
+			start: 11 * step, end: 12 * step,
+			wantStart: 10 * step,
+			totals:    []int64{1, 0, 2},
+		},
+		{
+			name: "错位的窗口端点被对齐到桶格",
+			in:   []TrendPoint{{Ts: 10 * step, Total: 1}},
+			// 端点比桶格早 1ms：不对齐就会每一步都踩空，把唯一的数据点漏掉
+			start: 9*step - 1, end: 10 * step,
+			wantStart: 9 * step,
+			totals:    []int64{0, 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeTrendSeries(tc.in, time.Hour, tc.start, tc.end)
+			requireHourlyTotals(t, got, tc.wantStart, tc.totals...)
+		})
+	}
 }
 
 func TestFillTrendWindow(t *testing.T) {
 	t.Parallel()
 
-	stepped := func(n int) int64 { return int64(n) * time.Hour.Milliseconds() }
-	window := StatsFilter{
-		From: time.Unix(0, 0).Add(8 * time.Hour),
-		To:   time.Unix(0, 0).Add(14 * time.Hour),
+	step := time.Hour.Milliseconds()
+	window := StatsFilter{From: time.UnixMilli(8 * step), To: time.UnixMilli(14 * step)}
+	reversed := StatsFilter{From: window.To, To: window.From}
+	observed := TrendPoint{Ts: 10 * step, Total: 1}
+	result := func() StatsResult {
+		return StatsResult{BucketMs: step, Trend: []TrendPoint{observed}}
 	}
-	result := func(points ...TrendPoint) *StatsResult {
-		return &StatsResult{BucketMs: time.Hour.Milliseconds(), Trend: points}
+	truncated := result()
+	truncated.Truncated = true
+	invalid := result()
+	invalid.BucketMs = 0
+	for _, tc := range []struct {
+		name   string
+		filter StatsFilter
+		res    StatsResult
+	}{
+		{"触顶时不补", window, truncated},
+		{"没有数据时不补", window, StatsResult{BucketMs: step}},
+		{"缺窗口端点时不补", StatsFilter{}, result()},
+		{"桶宽非法时不补", window, invalid},
+		{"窗口颠倒时不补", reversed, result()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := slices.Clone(tc.res.Trend)
+			fillTrendWindow(&tc.res, tc.filter)
+			if !slices.Equal(tc.res.Trend, want) {
+				t.Fatalf("应保留观测区间 %+v，实得 %+v", want, tc.res.Trend)
+			}
+		})
 	}
 
 	t.Run("补到窗口两端", func(t *testing.T) {
-		res := result(TrendPoint{Ts: stepped(10), Total: 1})
-		fillTrendWindow(res, window)
-		// 窗口 8..14，但 14 那一桶里不可能有数据（查询是 created_at < to），
-		// 因此补到 13 为止，共 6 个桶
-		if len(res.Trend) != 6 {
-			t.Fatalf("want 6 个桶，got %d", len(res.Trend))
-		}
-		if res.Trend[0].Ts != stepped(8) || res.Trend[5].Ts != stepped(13) {
-			t.Fatalf("补出的端点应为窗口边界：%+v", res.Trend)
-		}
-	})
-
-	t.Run("触顶时不补", func(t *testing.T) {
-		res := result(TrendPoint{Ts: stepped(10), Total: 1})
-		res.Truncated = true
-		fillTrendWindow(res, window)
-		if len(res.Trend) != 1 {
-			t.Fatalf("扫描不完整时不该补零：%+v", res.Trend)
-		}
-	})
-
-	t.Run("没有数据时不补", func(t *testing.T) {
 		res := result()
-		fillTrendWindow(res, window)
-		if len(res.Trend) != 0 {
-			t.Fatalf("空序列不该被补成一整窗的 0：%+v", res.Trend)
-		}
-	})
-
-	t.Run("缺窗口端点时不补", func(t *testing.T) {
-		res := result(TrendPoint{Ts: stepped(10), Total: 1})
-		fillTrendWindow(res, StatsFilter{})
-		if len(res.Trend) != 1 {
-			t.Fatalf("没有窗口就无从补起：%+v", res.Trend)
-		}
-	})
-
-	t.Run("桶宽非法时不补", func(t *testing.T) {
-		res := &StatsResult{BucketMs: 0, Trend: []TrendPoint{{Ts: stepped(10), Total: 1}}}
-		fillTrendWindow(res, window)
-		if len(res.Trend) != 1 {
-			t.Fatalf("桶宽为 0 时不该补齐：%+v", res.Trend)
-		}
-	})
-
-	t.Run("窗口颠倒时不补", func(t *testing.T) {
-		res := result(TrendPoint{Ts: stepped(10), Total: 1})
-		fillTrendWindow(res, StatsFilter{
-			From: time.Unix(0, 0).Add(14 * time.Hour),
-			To:   time.Unix(0, 0).Add(8 * time.Hour),
-		})
-		if len(res.Trend) != 1 {
-			t.Fatalf("窗口颠倒时只保留观测区间：%+v", res.Trend)
-		}
+		fillTrendWindow(&res, window)
+		// 查询是 created_at < to，14:00 那一桶里不可能有数据，因此只补到 13:00。
+		requireHourlyTotals(t, res.Trend, 8*step, 0, 0, 1, 0, 0, 0)
 	})
 
 	t.Run("错误序列与请求序列补到同一窗口", func(t *testing.T) {
-		res := result(TrendPoint{Ts: stepped(10), Total: 1})
-		res.ErrorTrend = []TrendPoint{{Ts: stepped(11), Error: 1}}
-		fillTrendWindow(res, window)
-		if len(res.ErrorTrend) != len(res.Trend) {
-			t.Fatalf("want %d 个桶，got %d", len(res.Trend), len(res.ErrorTrend))
-		}
-		if res.ErrorTrend[0].Ts != res.Trend[0].Ts ||
-			res.ErrorTrend[len(res.ErrorTrend)-1].Ts != res.Trend[len(res.Trend)-1].Ts {
-			t.Fatalf("两条序列的横轴必须一致：%+v / %+v", res.Trend, res.ErrorTrend)
+		res := result()
+		res.ErrorTrend = []TrendPoint{{Ts: 11 * step, Error: 1}}
+		fillTrendWindow(&res, window)
+		requireHourlyTotals(t, res.Trend, 8*step, 0, 0, 1, 0, 0, 0)
+		requireStat(t, "错误序列桶数", len(res.ErrorTrend), len(res.Trend))
+		for i, point := range res.ErrorTrend {
+			if point.Ts != res.Trend[i].Ts {
+				t.Fatalf("第 %d 个桶横轴不一致：%+v / %+v", i+1, res.Trend, res.ErrorTrend)
+			}
 		}
 	})
 
 	t.Run("超长窗口只补最近一段", func(t *testing.T) {
 		from := time.Unix(0, 0)
 		to := from.Add(time.Duration(maxTrendFill+50) * time.Hour)
-		res := result(TrendPoint{Ts: to.Add(-time.Hour).UnixMilli(), Total: 1})
-		fillTrendWindow(res, StatsFilter{From: from, To: to})
-		if len(res.Trend) != maxTrendFill {
-			t.Fatalf("want %d 个桶，got %d", maxTrendFill, len(res.Trend))
-		}
+		last := TrendPoint{Ts: to.Add(-time.Hour).UnixMilli(), Total: 1}
+		res := StatsResult{BucketMs: step, Trend: []TrendPoint{last}}
+		fillTrendWindow(&res, StatsFilter{From: from, To: to})
+		requireStat(t, "超长窗口桶数", len(res.Trend), maxTrendFill)
 	})
 }
 
 func TestKeyLabel(t *testing.T) {
 	t.Parallel()
 
-	if got := keyLabel(0); got != "admin" {
-		t.Fatalf("want admin, got %q", got)
-	}
-	if got := keyLabel(7); got != "7" {
-		t.Fatalf("want \"7\", got %q", got)
-	}
+	requireStat(t, "keyLabel(0)", keyLabel(0), "admin")
+	requireStat(t, "keyLabel(7)", keyLabel(7), "7")
 }
 
 func TestUnixMilliOrZero(t *testing.T) {
 	t.Parallel()
 
-	if got := unixMilliOrZero(time.Time{}); got != 0 {
-		t.Fatalf("零值时间应为 0，实得 %d", got)
-	}
+	requireStat(t, "零值时间", unixMilliOrZero(time.Time{}), 0)
 	now := time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC)
-	if got := unixMilliOrZero(now); got != now.UnixMilli() {
-		t.Fatalf("want %d, got %d", now.UnixMilli(), got)
-	}
+	requireStat(t, "非零时间戳", unixMilliOrZero(now), now.UnixMilli())
 }
 
 func TestRatioMeanMaxOf(t *testing.T) {
 	t.Parallel()
 
 	// 分母为 0（含负）时返回 0，避免 NaN/Inf 进入 JSON
-	if got := ratio(5, 0); got != 0 {
-		t.Fatalf("分母 0 应为 0，实得 %v", got)
-	}
-	if got := ratio(5, -1); got != 0 {
-		t.Fatalf("分母负应为 0，实得 %v", got)
-	}
-	if got := ratio(1, 4); got != 0.25 {
-		t.Fatalf("want 0.25, got %v", got)
-	}
-	if got := ratio(0, 4); got != 0 {
-		t.Fatalf("分子 0 应为 0，实得 %v", got)
-	}
-
-	if got := mean(nil); got != 0 {
-		t.Fatalf("空切片均值应为 0，实得 %v", got)
-	}
-	if got := mean([]float64{1, 2, 3}); got != 2 {
-		t.Fatalf("want 2, got %v", got)
-	}
-
-	if got := maxOf(nil); got != 0 {
-		t.Fatalf("空切片最大值应为 0，实得 %v", got)
-	}
-	if got := maxOf([]float64{1, 2, 3}); got != 3 {
-		t.Fatalf("want 3, got %v", got)
-	}
+	requireStat(t, "分母为零", ratio(5, 0), 0)
+	requireStat(t, "分母为负", ratio(5, -1), 0)
+	requireStat(t, "ratio(1, 4)", ratio(1, 4), 0.25)
+	requireStat(t, "分子为零", ratio(0, 4), 0)
+	requireStat(t, "空切片均值", mean(nil), 0)
+	requireStat(t, "mean([1 2 3])", mean([]float64{1, 2, 3}), 2)
+	requireStat(t, "空切片最大值", maxOf(nil), 0)
+	requireStat(t, "maxOf([1 2 3])", maxOf([]float64{1, 2, 3}), 3)
 }
 
 func TestHead(t *testing.T) {
@@ -2155,47 +1858,80 @@ func TestTopN(t *testing.T) {
 // 数据库接入
 // ---------------------------------------------------------------------------
 
-func TestLoadChatLogsNoFilter(t *testing.T) {
-	setupStatsDB(t)
-
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-	for i := 1; i <= 3; i++ {
-		l := logAt(uint(i), base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess)
-		if err := models.DB.Create(&l).Error; err != nil {
-			t.Fatalf("seed: %v", err)
+func insertStatsLogs(t *testing.T, rows ...models.ChatLog) {
+	t.Helper()
+	for i := range rows {
+		if err := models.DB.Create(&rows[i]).Error; err != nil {
+			t.Fatalf("seed log %d (ID %d): %v", i, rows[i].ID, err)
 		}
 	}
+}
 
-	logs, truncated, err := LoadChatLogs(context.Background(), StatsFilter{})
+func setStatsScanLimit(t *testing.T, limit int) {
+	t.Helper()
+	prev := StatsScanLimit
+	StatsScanLimit = limit
+	t.Cleanup(func() { StatsScanLimit = prev })
+}
+
+func loadStatsLogs(t *testing.T, f StatsFilter, wantTruncated bool) []models.ChatLog {
+	t.Helper()
+	logs, truncated, err := LoadChatLogs(context.Background(), f)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("LoadChatLogs(%+v): %v", f, err)
 	}
-	if truncated {
-		t.Fatal("不应截断")
+	requireStat(t, "LoadChatLogs 截断标记", truncated, wantTruncated)
+	return logs
+}
+
+func computeTestStats(t *testing.T, f StatsFilter, wantTruncated bool) *StatsResult {
+	t.Helper()
+	res, truncated, err := ComputeStats(context.Background(), f)
+	if err != nil {
+		t.Fatalf("ComputeStats(%+v): %v", f, err)
 	}
-	if len(logs) != 3 {
-		t.Fatalf("want 3, got %d", len(logs))
-	}
-	// 排序为 created_at DESC
-	if !logs[0].CreatedAt.After(logs[1].CreatedAt) {
-		t.Fatal("结果应按 created_at 倒序")
+	requireStat(t, "ComputeStats 截断标记", truncated, wantTruncated)
+	return res
+}
+
+func TestLoadChatLogsNewestFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rows    int
+		limit   int
+		wantIDs []uint
+	}{
+		{"无筛选按 created_at 倒序", 3, StatsScanLimit, []uint{3, 2, 1}},
+		{"截断保留最新记录", 4, 2, []uint{4, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupStatsDB(t)
+			setStatsScanLimit(t, tc.limit)
+			base := statsBaseTime()
+			for i := 1; i <= tc.rows; i++ {
+				insertStatsLogs(t, logAt(uint(i), base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess))
+			}
+			logs := loadStatsLogs(t, StatsFilter{}, tc.rows > tc.limit)
+			requireStat(t, "返回日志数", len(logs), len(tc.wantIDs))
+			for i, id := range tc.wantIDs {
+				if logs[i].ID != id || (i > 0 && !logs[i-1].CreatedAt.After(logs[i].CreatedAt)) {
+					t.Fatalf("按 created_at 倒序期望 ID %v，第 %d 行实得 ID %d 时间 %v", tc.wantIDs, i+1, logs[i].ID, logs[i].CreatedAt)
+				}
+			}
+		})
 	}
 }
 
 func TestLoadChatLogsFilters(t *testing.T) {
 	setupStatsDB(t)
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	seed := []models.ChatLog{
 		{CreatedAt: base.Add(1 * time.Minute), Status: consts.StatusSuccess, Name: "gpt-4o", ProviderName: "prov-a", ProviderModel: "m-a", UserAgent: "ua-a", AuthKeyID: 1, Currency: "CNY"},
 		{CreatedAt: base.Add(2 * time.Minute), Status: consts.StatusError, Name: "claude", ProviderName: "prov-b", ProviderModel: "m-b", UserAgent: "ua-b", AuthKeyID: 2, Currency: "CNY"},
 		{CreatedAt: base.Add(3 * time.Minute), Status: consts.StatusRunning, Name: "gpt-4o", ProviderName: "prov-a", ProviderModel: "m-a", UserAgent: "ua-a", AuthKeyID: 0, Currency: "CNY"},
 	}
-	for i := range seed {
-		if err := models.DB.Create(&seed[i]).Error; err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-	}
+	insertStatsLogs(t, seed...)
 
 	tests := []struct {
 		name  string
@@ -2224,52 +1960,16 @@ func TestLoadChatLogsFilters(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			logs, _, err := LoadChatLogs(context.Background(), tc.f)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if len(logs) != tc.wantN {
-				t.Fatalf("want %d, got %d", tc.wantN, len(logs))
-			}
+			logs := loadStatsLogs(t, tc.f, false)
+			requireStat(t, "匹配日志数", len(logs), tc.wantN)
 		})
-	}
-}
-
-func TestLoadChatLogsTruncatesAtScanLimit(t *testing.T) {
-	setupStatsDB(t)
-
-	prev := StatsScanLimit
-	StatsScanLimit = 2
-	t.Cleanup(func() { StatsScanLimit = prev })
-
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
-	for i := 1; i <= 4; i++ {
-		l := logAt(uint(i), base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess)
-		if err := models.DB.Create(&l).Error; err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-	}
-
-	logs, truncated, err := LoadChatLogs(context.Background(), StatsFilter{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !truncated {
-		t.Fatal("超出扫描上限时应标记截断")
-	}
-	if len(logs) != 2 {
-		t.Fatalf("应截断到 2 条，实得 %d", len(logs))
-	}
-	// 截断保留的是最新的 N 条
-	if logs[0].ID != 4 || logs[1].ID != 3 {
-		t.Fatalf("应保留最新记录，实得 ID %d,%d", logs[0].ID, logs[1].ID)
 	}
 }
 
 func TestComputeStats(t *testing.T) {
 	setupStatsDB(t)
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	ok := logAt(1, base, consts.StatusSuccess)
 	ok.PromptTokens = 100
 	ok.CompletionTokens = 50
@@ -2279,20 +1979,8 @@ func TestComputeStats(t *testing.T) {
 	bad.Error = `status: 429, body: rate limited`
 	bad.Currency = "CNY"
 
-	for _, l := range []models.ChatLog{ok, bad} {
-		row := l
-		if err := models.DB.Create(&row).Error; err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-	}
-
-	res, truncated, err := ComputeStats(context.Background(), StatsFilter{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if truncated {
-		t.Fatal("不应截断")
-	}
+	insertStatsLogs(t, ok, bad)
+	res := computeTestStats(t, StatsFilter{}, false)
 	if res.KPI.Total != 2 || res.KPI.Success != 1 || res.KPI.Failed != 1 {
 		t.Fatalf("KPI 不符：%+v", res.KPI)
 	}
@@ -2307,47 +1995,24 @@ func TestComputeStats(t *testing.T) {
 func TestComputeStatsFillsTrendWindow(t *testing.T) {
 	setupStatsDB(t)
 
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	// 只在窗口开头留两条记录，窗口其余时段没有请求——正是需要补零的情形
-	for i, l := range []models.ChatLog{
+	insertStatsLogs(t,
 		logAt(1, base, consts.StatusSuccess),
 		logAt(2, base.Add(time.Minute), consts.StatusError),
-	} {
-		row := l
-		if err := models.DB.Create(&row).Error; err != nil {
-			t.Fatalf("seed %d: %v", i, err)
-		}
-	}
+	)
 	f := StatsFilter{From: base, To: base.Add(4 * time.Hour), Granularity: "1h"}
-
-	res, _, err := ComputeStats(context.Background(), f)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	res := computeTestStats(t, f, false)
 	// 窗口 10:00..14:00 按 1h 分桶，14:00 那一桶里不可能有数据，因此补到 13:00
-	if len(res.Trend) != 4 {
-		t.Fatalf("want 4 个桶，got %d：%+v", len(res.Trend), res.Trend)
-	}
-	if res.Trend[0].Total != 2 || res.Trend[1].Total != 0 || res.Trend[3].Ts != base.Add(3*time.Hour).UnixMilli() {
-		t.Fatalf("补出的桶应为空且落在正确位置：%+v", res.Trend)
-	}
+	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 2, 0, 0, 0)
 	// 错误序列同样补到窗口两端，两个图共用一条横轴
 	if len(res.ErrorTrend) != 4 || res.ErrorTrend[1].Error != 0 {
 		t.Fatalf("错误序列应补到同一窗口：%+v", res.ErrorTrend)
 	}
 
 	// 扫描触顶时退回只补观测区间：窗内老年份没被读到，补零会把"没看"说成"没有请求"
-	prev := StatsScanLimit
-	StatsScanLimit = 1
-	t.Cleanup(func() { StatsScanLimit = prev })
-
-	res, truncated, err := ComputeStats(context.Background(), f)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !truncated {
-		t.Fatal("应标记截断")
-	}
+	setStatsScanLimit(t, 1)
+	res = computeTestStats(t, f, true)
 	if len(res.Trend) != 1 {
 		t.Fatalf("触顶时不该补零，want 1 个桶，got %d：%+v", len(res.Trend), res.Trend)
 	}
@@ -2375,24 +2040,27 @@ func TestComputeStatsPropagatesDBError(t *testing.T) {
 // 分组名称解析
 // ---------------------------------------------------------------------------
 
-func TestResolveKeyGroups(t *testing.T) {
-	setupStatsDB(t)
-	ctx := context.Background()
-
-	// 需要 auth_keys 表
+func setupStatsKeys(t *testing.T, keys ...models.AuthKey) []models.AuthKey {
+	t.Helper()
 	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatalf("migrate auth_keys: %v", err)
 	}
-	keys := []models.AuthKey{
-		{Name: "  前端项目  ", Key: "k1"}, // 带空白，应被 trim
-		{Name: "后端项目", Key: "k2"},
-		{Name: "   ", Key: "k3"}, // 空名，应保留 ID
-	}
 	for i := range keys {
 		if err := models.DB.Create(&keys[i]).Error; err != nil {
-			t.Fatalf("seed key: %v", err)
+			t.Fatalf("seed key %d (%q): %v", i, keys[i].Name, err)
 		}
 	}
+	return keys
+}
+
+func TestResolveKeyGroups(t *testing.T) {
+	setupStatsDB(t)
+	ctx := context.Background()
+	keys := setupStatsKeys(t,
+		models.AuthKey{Name: "  前端项目  ", Key: "k1"}, // 带空白，应被 trim
+		models.AuthKey{Name: "后端项目", Key: "k2"},
+		models.AuthKey{Name: "   ", Key: "k3"}, // 空名，应保留 ID
+	)
 	idOf := keys[0].ID
 	blankID := keys[2].ID
 
@@ -2408,24 +2076,13 @@ func TestResolveKeyGroups(t *testing.T) {
 	resolveKeyGroups(ctx, res)
 
 	// 合并后按总量降序、同量按名称排序，因此不能靠下标断言，改为按集合比较
-	got := map[string]bool{}
-	for _, g := range res.ByKey {
-		got[g.Name] = true
-	}
-	for _, want := range []string{
-		"admin",
-		"-",
-		"前端项目",                                  // 名称已 trim 空白
-		strconv.FormatUint(uint64(blankID), 10), // 空名保留 ID
-		"999999",                                // 查不到的保留 ID
-	} {
-		if !got[want] {
-			t.Fatalf("缺少分组 %q，实得 %v", want, got)
-		}
-	}
-	if len(res.ByKey) != 5 {
-		t.Fatalf("应有 5 组，实得 %d：%v", len(res.ByKey), got)
-	}
+	requireGroupTotals(t, "密钥解析", res.ByKey, map[string]int64{
+		"admin":                                 0,
+		"-":                                     0,
+		"前端项目":                                  0,
+		strconv.FormatUint(uint64(blankID), 10): 0,
+		"999999":                                0,
+	})
 }
 
 func TestResolveKeyGroupsNoIDs(t *testing.T) {
@@ -2445,9 +2102,7 @@ func TestResolveKeyGroupsQueryErrorKeepsIDs(t *testing.T) {
 
 	// 先建表再删表：setupStatsDB 只迁移了 chat_logs，
 	// 直接 DROP 一张不存在的表会报错，掩盖了要测的分支
-	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	setupStatsKeys(t)
 	// 删表让查询失败：应保留 ID 而不是让统计整体失败
 	if err := models.DB.Exec("DROP TABLE auth_keys").Error; err != nil {
 		t.Fatalf("drop: %v", err)
@@ -2462,26 +2117,12 @@ func TestResolveKeyGroupsQueryErrorKeepsIDs(t *testing.T) {
 
 func TestComputeStatsResolvesKeyGroups(t *testing.T) {
 	setupStatsDB(t)
-	ctx := context.Background()
-
-	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	k := models.AuthKey{Name: "报表项目", Key: "sk-test"}
-	if err := models.DB.Create(&k).Error; err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
+	keys := setupStatsKeys(t, models.AuthKey{Name: "报表项目", Key: "sk-test"})
 	l := logAt(1, time.Now(), consts.StatusSuccess)
-	l.AuthKeyID = k.ID
-	if err := models.DB.Create(&l).Error; err != nil {
-		t.Fatalf("seed log: %v", err)
-	}
+	l.AuthKeyID = keys[0].ID
+	insertStatsLogs(t, l)
 
-	res, _, err := ComputeStats(ctx, StatsFilter{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	res := computeTestStats(t, StatsFilter{}, false)
 	if len(res.ByKey) != 1 || res.ByKey[0].Name != "报表项目" {
 		t.Fatalf("ByKey 应解析为名称：%+v", res.ByKey)
 	}
@@ -2493,27 +2134,20 @@ func TestResolveKeyGroupsMergesSameName(t *testing.T) {
 	setupStatsDB(t)
 	ctx := context.Background()
 
-	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	// 两个不同 ID、同一名称
-	a := models.AuthKey{Name: "同一项目", Key: "k-a"}
-	b := models.AuthKey{Name: "同一项目", Key: "k-b"}
-	for _, k := range []*models.AuthKey{&a, &b} {
-		if err := models.DB.Create(k).Error; err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-	}
+	keys := setupStatsKeys(t,
+		models.AuthKey{Name: "同一项目", Key: "k-a"},
+		models.AuthKey{Name: "同一项目", Key: "k-b"},
+	)
 
 	res := &StatsResult{ByKey: []GroupStat{
 		{
-			Name:  strconv.FormatUint(uint64(a.ID), 10),
+			Name:  strconv.FormatUint(uint64(keys[0].ID), 10),
 			Total: 3, Success: 2, Error: 1, Prompt: 100, Completion: 10,
 			TotalTokens: 110, Cached: 40, Retries: 1, Cost: 1.5,
 			AvgTps: 10, AvgFirstChunkMs: 100, AvgProxyMs: 200, MaxTps: 30, P95FirstChunkMs: 300,
 		},
 		{
-			Name:  strconv.FormatUint(uint64(b.ID), 10),
+			Name:  strconv.FormatUint(uint64(keys[1].ID), 10),
 			Total: 5, Success: 4, Error: 1, Prompt: 300, Completion: 30,
 			TotalTokens: 330, Cached: 60, Retries: 2, Cost: 2.5,
 			AvgTps: 20, AvgFirstChunkMs: 200, AvgProxyMs: 400, MaxTps: 50, P95FirstChunkMs: 250,
@@ -2525,73 +2159,39 @@ func TestResolveKeyGroupsMergesSameName(t *testing.T) {
 		t.Fatalf("同名分组应合并为 1 组，实得 %d：%+v", len(res.ByKey), res.ByKey)
 	}
 	g := res.ByKey[0]
-	if g.Name != "同一项目" {
-		t.Fatalf("名称应为解析后的项目名，实得 %q", g.Name)
-	}
-	// 计数类相加
-	if g.Total != 8 || g.Success != 6 || g.Error != 2 {
-		t.Fatalf("计数未正确相加：%+v", g)
-	}
-	if g.Prompt != 400 || g.Completion != 40 || g.TotalTokens != 440 || g.Cached != 100 {
-		t.Fatalf("token 未正确相加：%+v", g)
-	}
-	if g.Retries != 3 {
-		t.Fatalf("重试未相加：%d", g.Retries)
-	}
-	if diff := g.Cost - 4.0; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("成本未相加：%v", g.Cost)
-	}
+	requireStat(t, "解析后的项目名", g.Name, "同一项目")
+	requireStat(t, "合并 Total", g.Total, 8)
+	requireStat(t, "合并 Success", g.Success, 6)
+	requireStat(t, "合并 Error", g.Error, 2)
+	requireStat(t, "合并 Prompt", g.Prompt, 400)
+	requireStat(t, "合并 Completion", g.Completion, 40)
+	requireStat(t, "合并 TotalTokens", g.TotalTokens, 440)
+	requireStat(t, "合并 Cached", g.Cached, 100)
+	requireStat(t, "合并重试次数", g.Retries, 3)
+	requireStatNear(t, "合并成本", g.Cost, 4, 1e-9)
 	// 比率必须从合并后的计数重算，不能对两个比率取平均
-	// 成功率 = 6/(6+2) = 75%
-	if diff := g.SuccessRate - 75; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("成功率应重算为 75，实得 %v", g.SuccessRate)
-	}
-	// 缓存命中 = 100/400 = 25%
-	if diff := g.CacheHitRate - 25; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("缓存命中率应重算为 25，实得 %v", g.CacheHitRate)
-	}
+	requireStatNear(t, "重算成功率 6/(6+2)", g.SuccessRate, 75, 1e-9)
+	requireStatNear(t, "重算缓存命中率 100/400", g.CacheHitRate, 25, 1e-9)
 	// 均值按成功数加权：(10*2 + 20*4)/6 = 16.67
-	if diff := g.AvgTps - 100.0/6.0; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("平均 TPS 应按成功数加权，实得 %v", g.AvgTps)
-	}
-	// (100*2 + 200*4)/6 = 1000/6
-	if diff := g.AvgFirstChunkMs - 1000.0/6.0; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("平均首包应加权，实得 %v", g.AvgFirstChunkMs)
-	}
-	// (200*2 + 400*4)/6 = 2000/6
-	if diff := g.AvgProxyMs - 2000.0/6.0; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("平均代理耗时应加权，实得 %v", g.AvgProxyMs)
-	}
-	// 峰值取较大者
-	if g.MaxTps != 50 {
-		t.Fatalf("峰值应取较大者 50，实得 %v", g.MaxTps)
-	}
-	// P95 无法精确合并，取上界
-	if g.P95FirstChunkMs != 300 {
-		t.Fatalf("P95 应取上界 300，实得 %v", g.P95FirstChunkMs)
-	}
+	requireStatNear(t, "加权平均 TPS", g.AvgTps, 100.0/6, 1e-9)
+	requireStatNear(t, "加权平均首包 (ms)", g.AvgFirstChunkMs, 1000.0/6, 1e-9)
+	requireStatNear(t, "加权平均代理耗时 (ms)", g.AvgProxyMs, 2000.0/6, 1e-9)
+	requireStat(t, "合并 TPS 峰值", g.MaxTps, 50)
+	requireStat(t, "P95 无法精确合并，取上界", g.P95FirstChunkMs, 300)
 }
 
 func TestResolveKeyGroupsKeepsDistinctNames(t *testing.T) {
 	setupStatsDB(t)
 	ctx := context.Background()
 
-	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	names := []string{"甲项目", "乙项目"}
-	ids := make([]uint, 0, 2)
-	for i, n := range names {
-		k := models.AuthKey{Name: n, Key: "k" + strconv.Itoa(i)}
-		if err := models.DB.Create(&k).Error; err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-		ids = append(ids, k.ID)
-	}
+	keys := setupStatsKeys(t,
+		models.AuthKey{Name: "甲项目", Key: "k0"},
+		models.AuthKey{Name: "乙项目", Key: "k1"},
+	)
 
 	res := &StatsResult{ByKey: []GroupStat{
-		{Name: strconv.FormatUint(uint64(ids[0]), 10), Total: 1},
-		{Name: strconv.FormatUint(uint64(ids[1]), 10), Total: 2},
+		{Name: strconv.FormatUint(uint64(keys[0].ID), 10), Total: 1},
+		{Name: strconv.FormatUint(uint64(keys[1].ID), 10), Total: 2},
 	}}
 	resolveKeyGroups(ctx, res)
 
@@ -2623,9 +2223,7 @@ func TestWeightedMean(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := weightedMean(tc.a, tc.aCount, tc.b, tc.bCount)
-			if diff := got - tc.want; diff > 1e-9 || diff < -1e-9 {
-				t.Fatalf("want %v, got %v", tc.want, got)
-			}
+			requireStatNear(t, "weightedMean", got, tc.want, 1e-9)
 		})
 	}
 }
@@ -2639,10 +2237,6 @@ func TestMergeGroupStatsTakesLargerMaxima(t *testing.T) {
 	b := GroupStat{Name: "x", Success: 1, MaxTps: 99, P95FirstChunkMs: 999}
 	got := mergeGroupStats(a, b)
 
-	if got.MaxTps != 99 {
-		t.Fatalf("MaxTps 应取较大者 99，实得 %v", got.MaxTps)
-	}
-	if got.P95FirstChunkMs != 999 {
-		t.Fatalf("P95 应取上界 999，实得 %v", got.P95FirstChunkMs)
-	}
+	requireStat(t, "MaxTps 较大值", got.MaxTps, 99)
+	requireStat(t, "P95 上界", got.P95FirstChunkMs, 999)
 }

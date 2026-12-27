@@ -64,13 +64,6 @@ import { buildAgentSnapshot } from "@/lib/agent-snapshot"
 import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
 import { getChatgptStatus } from "@/routes/providers/chatgpt-api"
 
-/**
- * 判断一个错误是不是"请求被主动取消"。
- *
- * fetch 被 AbortController 取消时抛的是 `AbortError`。不同运行时给的类型不一样
- * （浏览器是 DOMException，测试环境里往往只是个带 name 的对象），所以只认 name，
- * 不认构造器。
- */
 /** 取数的三个可见阶段：首屏（无数据）、刷新（有旧数据）、空闲。 */
 type LoadPhase = "loading" | "refreshing" | "idle"
 
@@ -94,6 +87,13 @@ const slowHintAfterSec = 10
  */
 const busyDelayMs = 2000
 
+/**
+ * 判断一个错误是不是"请求被主动取消"。
+ *
+ * fetch 被 AbortController 取消时抛的是 `AbortError`。不同运行时给的类型不一样
+ * （浏览器是 DOMException，测试环境里往往只是个带 name 的对象），所以只认 name，
+ * 不认构造器。
+ */
 function isAbortError(err: unknown): boolean {
   return (
     typeof err === "object" && err !== null && (err as { name?: string }).name === "AbortError"
@@ -473,7 +473,6 @@ export default function AnalyticsPage() {
     void load()
   }, [load])
 
-  // 离开页面时掐掉在途请求并清除空闲缓存定时器
   useEffect(
     () => () => {
       inflight.current?.abort()
@@ -483,34 +482,25 @@ export default function AnalyticsPage() {
     [clearIdleTimer]
   )
 
-  // 档位列表来自服务端（`service.BucketGranularities` 是档位的唯一真相来源）。
-  // 拿不到时**不退回本地写死的一份**——那会造出第二份真相来源，在服务端改档位后
-  // 前端会安静地继续提供已经不存在的档位。此时控件不显示，auto 仍然可用。
   useEffect(() => {
     let active = true
-    getStatsGranularities()
-      .then((list) => {
-        if (active) setGranularities(list ?? [])
-      })
-      .catch(() => {
-        if (active) setGranularities([])
-      })
-    return () => {
-      active = false
+    function loadOptions<T>(request: Promise<T[]>, setOptions: (options: T[]) => void) {
+      request
+        .then((list) => {
+          if (active) setOptions(list ?? [])
+        })
+        .catch(() => {
+          if (active) setOptions([])
+        })
     }
-  }, [])
 
-  // 密钥筛选传的是 id，而分组结果里只有展示名，因此需要一次名字→id 的对齐。
-  // 拿不到就不提供选项（见 lib 里 keyFilterOptions 的说明）。
-  useEffect(() => {
-    let active = true
-    getAuthKeysList()
-      .then((list) => {
-        if (active) setAuthKeys(list ?? [])
-      })
-      .catch(() => {
-        if (active) setAuthKeys([])
-      })
+    // 档位列表来自服务端（`service.BucketGranularities` 是档位的唯一真相来源）。
+    // 拿不到时**不退回本地写死的一份**——那会造出第二份真相来源，在服务端改档位后
+    // 前端会安静地继续提供已经不存在的档位。此时控件不显示，auto 仍然可用。
+    loadOptions(getStatsGranularities(), setGranularities)
+    // 密钥筛选传的是 id，而分组结果里只有展示名，因此需要一次名字→id 的对齐。
+    // 拿不到就不提供选项（见 lib 里 keyFilterOptions 的说明）。
+    loadOptions(getAuthKeysList(), setAuthKeys)
     return () => {
       active = false
     }
@@ -555,7 +545,6 @@ export default function AnalyticsPage() {
   const handlePreset = useCallback(
     (p: RangeKey) => {
       if (p === "custom" && preset !== "custom") {
-        // 这里的 preset 已被窄化掉 custom，因此直接当预填的起点
         const r = presetRange(preset, new Date())
         setCustomFrom(toLocalInput(r.from))
         setCustomTo(toLocalInput(r.to))
@@ -585,15 +574,6 @@ export default function AnalyticsPage() {
     error !== null &&
     staleError === null &&
     (snapshot === null || currentQueryKey !== null)
-  const snapshotReady = canRenderSnapshot({
-    queryKey: currentQueryKey,
-    loadedQueryKey: snapshot?.queryKey ?? null,
-    phase,
-    error,
-    canceled,
-    hasData,
-  })
-
   // 空切片仍可本地对比历史快照：沿用同一套过期/失败/非法区间守卫，只放开 hasData。
   const historyReady = canRenderSnapshot({
     queryKey: currentQueryKey,
@@ -603,6 +583,7 @@ export default function AnalyticsPage() {
     canceled,
     hasData: true,
   })
+  const snapshotReady = historyReady && hasData
   const historyData = useMemo(
     () => historyReady && !hasData && stats ? buildAgentSnapshot({ stats, filter, view }) : null,
     [historyReady, hasData, stats, filter, view]

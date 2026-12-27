@@ -252,7 +252,7 @@ func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstrea
 	if route.Status == nil || !*route.Status {
 		return ErrChatGPTRouteDisabled
 	}
-	if route.Backup != nil && *route.Backup {
+	if route.Weight <= 0 || (route.Backup != nil && *route.Backup) {
 		return ErrChatGPTRouteUnavailable
 	}
 	return nil

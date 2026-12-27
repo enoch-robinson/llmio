@@ -31,8 +31,6 @@ function truncate(s: string, max: number): string {
   return s.slice(0, max) + "...";
 }
 
-// ── Copy Button ──
-
 function CopyButton({ text }: { text: string }) {
   const { t } = useTranslation("logs");
   const [copied, setCopied] = useState(false);
@@ -91,8 +89,6 @@ const ROLE_SLOT: Record<string, number> = {
   developer: 3,
 };
 
-// ── Collapsible Section ──
-
 interface CollapsibleSectionProps {
   title: string;
   subtitle?: string;
@@ -120,8 +116,6 @@ function CollapsibleSection({ title, subtitle, badge, defaultOpen = false, child
   );
 }
 
-// ── JSON Viewer ──
-
 /**
  * JSON 视图。
  *
@@ -135,10 +129,10 @@ function JsonViewer({ data }: { data: unknown }) {
 
 // ── Raw JSON Toggle ──
 
-function useRawJsonToggle(raw: string) {
+function useRawJsonToggle() {
   const [show, setShow] = useState(false);
   const toggle = () => setShow(v => !v);
-  return { show, toggle, raw };
+  return { show, toggle };
 }
 
 function RawJsonButton({ show, toggle }: { show: boolean; toggle: () => void }) {
@@ -183,18 +177,14 @@ function RawJsonPanel({ raw }: { raw: string }) {
   );
 }
 
-// ── Info row ──
-
-function InfoRow({ label, value, mono }: { label: string; value: React.ReactNode; mono?: boolean }) {
+function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="text-sm">
       <span className="text-muted-foreground">{label}</span>
-      <span className={cn("ml-1.5 break-all", mono && "font-mono")}>{value}</span>
+      <span className="ml-1.5 break-all">{value}</span>
     </div>
   );
 }
-
-// ── Tool call card ──
 
 /**
  * 一个工具调用。名字 + id + 美化参数，parseError 时保留原文并显式标记。
@@ -229,8 +219,6 @@ function ToolCallCard({ call }: { call: ToolCall }) {
   );
 }
 
-// ── Tool result card ──
-
 function ToolResultCard({ result }: { result: { callId: string; content: unknown; toolCall?: string } }) {
   const { t } = useTranslation("logs");
   return (
@@ -256,8 +244,6 @@ function ToolResultCard({ result }: { result: { callId: string; content: unknown
   );
 }
 
-// ── Thinking card ──
-
 /**
  * 一段思考。
  *
@@ -282,8 +268,6 @@ function ThinkingCard({ text, index }: { text: string; index?: number }) {
   );
 }
 
-// ── Content part view ──
-
 /**
  * 一条消息里的一个内容块。四种协议被压平成同一个形状，渲染层只用这一份分发。
  *
@@ -299,12 +283,13 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
       return <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{part.text}</pre>;
     case "thinking":
       return <ThinkingCard text={part.text} index={thinkingNo === undefined ? undefined : thinkingNo - 1} />;
-    case "image": {
-      const url = part.url ?? part.data;
+    case "image":
+    case "audio": {
+      const url = part.type === "image" ? part.url ?? part.data : undefined;
       return (
         <div className="inset-surface border rounded-md p-1.5 space-y-1">
           <div className="flex items-center gap-2">
-            <KindBadge name={part.label ?? t("chat_io.image")} slot={3} variant="muted" />
+            <KindBadge name={part.label ?? t(`chat_io.${part.type}`)} slot={3} variant="muted" />
             {part.mimeType && (
               <span className="text-xs text-muted-foreground font-mono">{part.mimeType}</span>
             )}
@@ -317,37 +302,23 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
         </div>
       );
     }
-    case "audio": {
+    case "tool_use":
+      return <ToolCallCard call={part.call} />;
+    case "tool_result":
+      return <ToolResultCard result={part} />;
+    default: {
       return (
         <div className="inset-surface border rounded-md p-1.5 space-y-1">
           <div className="flex items-center gap-2">
-            <KindBadge name={part.label ?? t("chat_io.audio")} slot={3} variant="muted" />
+            <KindBadge name={part.name ?? t("chat_io.unknown")} slot={8} variant="muted" />
             {part.mimeType && (
               <span className="text-xs text-muted-foreground font-mono">{part.mimeType}</span>
             )}
           </div>
-          <p className="text-xs text-muted-foreground">{t("chat_io.empty")}</p>
-        </div>
-      );
-    }
-    case "tool_use":
-      return <ToolCallCard call={part.call} />;
-    case "tool_result":
-      return <ToolResultCard result={{ callId: part.callId, content: part.content, toolCall: part.toolCall }} />;
-    default: {
-      const u = part as Extract<ContentPart, { type: "unknown" }>;
-      return (
-        <div className="inset-surface border rounded-md p-1.5 space-y-1">
-          <div className="flex items-center gap-2">
-            <KindBadge name={u.name ?? t("chat_io.unknown")} slot={8} variant="muted" />
-            {u.mimeType && (
-              <span className="text-xs text-muted-foreground font-mono">{u.mimeType}</span>
-            )}
-          </div>
-          {u.text ? (
-            <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{u.text}</pre>
-          ) : u.data != null ? (
-            <JsonViewer data={u.data} />
+          {part.text ? (
+            <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{part.text}</pre>
+          ) : part.data != null ? (
+            <JsonViewer data={part.data} />
           ) : null}
         </div>
       );
@@ -355,10 +326,27 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
   }
 }
 
-// ── Message view ──
+function CollapsibleItem({ summary, children }: {
+  summary: React.ReactNode;
+  children: () => React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="inset-surface border rounded-md overflow-hidden">
+      <button
+        type="button"
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
+        onClick={() => setOpen(!open)}
+      >
+        {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+        {summary}
+      </button>
+      {open && <div className="border-t px-3 py-1.5 space-y-1.5">{children()}</div>}
+    </div>
+  );
+}
 
 function MessageView({ msg }: { msg: Message }) {
-  const [open, setOpen] = useState(false);
   const role = msg.role;
   const textPreview = msg.parts
     .filter((p): p is Extract<ContentPart, { type: "text" }> => p.type === "text")
@@ -367,60 +355,49 @@ function MessageView({ msg }: { msg: Message }) {
     .replace(/\s+/g, " ")
     .trim();
   const callNames = msg.toolCalls.map((c) => c.name || "?");
-  const preview = textPreview || (callNames.length > 0 ? callNames.join(", ") : "");
-  // 每个块的"第几段思考"：不是思考的块留 undefined，卡片就不显示编号。
-  let thinkingSeen = 0;
-  const thinkingNos = msg.parts.map((p) => (p.type === "thinking" ? ++thinkingSeen : undefined));
-
+  const preview = textPreview || callNames.join(", ");
   return (
-    <div className="inset-surface border rounded-md overflow-hidden">
-      <button
-        type="button"
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
-        onClick={() => setOpen(!open)}
-      >
-        {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+    <CollapsibleItem summary={
+      <>
         <KindBadge name={role} slot={ROLE_SLOT[role] ?? 2} />
         {callNames.length > 0 && (
           <KindBadge name="tool_call" slot={7} variant="muted" />
         )}
         {preview && <span className="text-xs text-muted-foreground truncate">{truncate(preview, 100)}</span>}
-      </button>
-      {open && (
-        <div className="border-t px-3 py-1.5 space-y-1.5">
-          {msg.parts.length === 0 ? (
-            <span className="text-xs text-muted-foreground">(empty)</span>
-          ) : (
-            msg.parts.map((part, i) => <ContentPartView key={i} part={part} thinkingNo={thinkingNos[i]} />)
-          )}
-        </div>
-      )}
-    </div>
+      </>
+    }>
+      {() => {
+        if (msg.parts.length === 0) {
+          return <span className="text-xs text-muted-foreground">(empty)</span>;
+        }
+        let thinkingSeen = 0;
+        return msg.parts.map((part, i) => (
+          <ContentPartView
+            key={i}
+            part={part}
+            thinkingNo={part.type === "thinking" ? ++thinkingSeen : undefined}
+          />
+        ));
+      }}
+    </CollapsibleItem>
   );
 }
 
-// ── Tool declaration view ──
-
 function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
   const { t } = useTranslation("logs");
-  const [open, setOpen] = useState(false);
 
   return (
-    <div className="inset-surface border rounded-md overflow-hidden">
-      <button
-        type="button"
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
-        onClick={() => setOpen(!open)}
-      >
-        {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+    <CollapsibleItem summary={
+      <>
         <KindBadge name="tool" slot={1} variant="muted" />
         <span className="text-sm font-mono font-medium">{tool.name}</span>
         {tool.description && (
           <span className="text-xs text-muted-foreground truncate ml-auto">{truncate(tool.description, 60)}</span>
         )}
-      </button>
-      {open && (
-        <div className="border-t px-3 py-1.5 space-y-1.5">
+      </>
+    }>
+      {() => (
+        <>
           {tool.description && (
             <p className="text-sm text-muted-foreground">{tool.description}</p>
           )}
@@ -433,9 +410,9 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
           {!tool.description && tool.parameters == null ? (
             <p className="text-xs text-muted-foreground">{t("chat_io.no_details")}</p>
           ) : null}
-        </div>
+        </>
       )}
-    </div>
+    </CollapsibleItem>
   );
 }
 
@@ -448,8 +425,6 @@ function SystemView({ value }: { value: unknown }) {
   }
   return <JsonViewer data={value} />;
 }
-
-// ── Usage table ──
 
 /**
  * usage 各协议形状不同（OpenAI 的 prompt_tokens、Anthropic 的 input_tokens、
@@ -486,16 +461,13 @@ function UsageTable({ usage }: { usage: unknown }) {
 function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | undefined }) {
   const { t } = useTranslation("logs");
   const raw = chatIO.Input ?? "";
-  const rawToggle = useRawJsonToggle(raw);
+  const rawToggle = useRawJsonToggle();
   const parsed = useMemo<ParsedRequest | null>(() => {
     if (!raw) return null;
     return parseRequest({ Input: raw, Style: style }, style);
   }, [raw, style]);
 
-  const hasBody = parsed !== null && (parsed.messages.length > 0 || parsed.tools.length > 0 || parsed.system !== undefined || parsed.params && Object.keys(parsed.params).length > 0);
-  const hasRaw = raw.length > 0;
-
-  if (!hasRaw && !hasBody) {
+  if (!parsed) {
     return (
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
@@ -508,8 +480,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
     );
   }
 
-  const errors = parsed?.errors ?? [];
-  const params = parsed?.params ?? {};
+  const { errors, params } = parsed;
   const paramCount = Object.keys(params).length;
 
   return (
@@ -517,8 +488,8 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
       <CardHeader className="flex flex-row items-center justify-between">
         <div className="flex items-center gap-2">
           <CardTitle className="text-base">{t("chat_io.request_input")}</CardTitle>
-          {parsed && <Badge variant="outline" className="text-xs font-mono">{parsed.protocol}</Badge>}
-          {parsed?.model && (
+          <Badge variant="outline" className="text-xs font-mono">{parsed.protocol}</Badge>
+          {parsed.model && (
             <span className="text-xs text-muted-foreground">
               {t("chat_io.model")}: <span className="font-mono">{parsed.model}</span>
             </span>
@@ -527,10 +498,10 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
             <Badge variant="destructive" className="text-xs">{errors.length}</Badge>
           )}
         </div>
-        {hasRaw && <RawJsonButton show={rawToggle.show} toggle={rawToggle.toggle} />}
+        <RawJsonButton {...rawToggle} />
       </CardHeader>
       <CardContent className="space-y-3">
-        {rawToggle.show && hasRaw ? (
+        {rawToggle.show ? (
           <RawJsonPanel raw={raw} />
         ) : (
           <>
@@ -539,12 +510,12 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
                 {err.message}
               </p>
             ))}
-            {parsed?.system !== undefined && (
+            {parsed.system !== undefined && (
               <CollapsibleSection title={t("chat_io.system")} subtitle={typeof parsed.system === "string" ? truncate(parsed.system, 60) : undefined}>
                 <SystemView value={parsed.system} />
               </CollapsibleSection>
             )}
-            {parsed && parsed.messages.length > 0 && (
+            {parsed.messages.length > 0 && (
               <CollapsibleSection title={t("chat_io.messages")} badge={`${parsed.messages.length}`} defaultOpen={true}>
                 <div className="space-y-3">
                   {parsed.messages.map((msg, i) => (
@@ -553,7 +524,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
                 </div>
               </CollapsibleSection>
             )}
-            {parsed && parsed.tools.length > 0 && (
+            {parsed.tools.length > 0 && (
               <CollapsibleSection title={t("chat_io.tools")} badge={`${parsed.tools.length}`}>
                 <div className="space-y-3">
                   {parsed.tools.map((tool, i) => (
@@ -562,7 +533,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
                 </div>
               </CollapsibleSection>
             )}
-            {parsed && paramCount > 0 && (
+            {paramCount > 0 && (
               <CollapsibleSection title={t("chat_io.parameters")} badge={`${paramCount}`}>
                 <JsonViewer data={params} />
               </CollapsibleSection>
@@ -588,11 +559,9 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
     return "";
   }, [chatIO.OfString, chatIO.OfStringArray]);
 
-  const rawToggle = useRawJsonToggle(rawOutput);
+  const rawToggle = useRawJsonToggle();
 
-  const thinking = parsed.thinking;
-  const toolCalls = parsed.toolCalls;
-  const toolResults = parsed.toolResults;
+  const { thinking, toolCalls, toolResults } = parsed;
   const hasMeta = parsed.model || parsed.finishReason;
 
   return (
@@ -620,7 +589,7 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
             </Badge>
           )}
         </div>
-        {rawOutput && <RawJsonButton show={rawToggle.show} toggle={rawToggle.toggle} />}
+        {rawOutput && <RawJsonButton {...rawToggle} />}
       </CardHeader>
       <CardContent className="space-y-3">
         {rawToggle.show ? (

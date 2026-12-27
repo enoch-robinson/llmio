@@ -3,6 +3,7 @@ package bridge
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -181,6 +182,15 @@ func parseOpenAIStop(raw json.RawMessage) []string {
 	return nil
 }
 
+func toolInputSchema(schema json.RawMessage, notes *[]Note) json.RawMessage {
+	if len(schema) > 0 && string(schema) != "null" {
+		return schema
+	}
+	// input_schema 是必填；不填上游直接 400，补一个空对象 Schema 更诚实
+	*notes = append(*notes, NoteDefaultedInputSchema)
+	return json.RawMessage(`{"type":"object","properties":{}}`)
+}
+
 // anthropicTools 搬运工具声明。parameters 是 JSON Schema，只搬运不解析。
 func anthropicTools(tools []OpenAITool, notes *[]Note) ([]AnthropicTool, error) {
 	if len(tools) == 0 {
@@ -195,13 +205,10 @@ func anthropicTools(tools []OpenAITool, notes *[]Note) ([]AnthropicTool, error) 
 				Reason: fmt.Sprintf("only function tools can be bridged, got %q", t.Type),
 			}
 		}
-		item := AnthropicTool{Name: t.Function.Name, Description: t.Function.Description}
-		if len(t.Function.Parameters) > 0 && string(t.Function.Parameters) != "null" {
-			item.InputSchema = t.Function.Parameters
-		} else {
-			// input_schema 是必填；不填上游直接 400，补一个空对象 Schema 更诚实
-			item.InputSchema = json.RawMessage(`{"type":"object","properties":{}}`)
-			*notes = append(*notes, NoteDefaultedInputSchema)
+		item := AnthropicTool{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			InputSchema: toolInputSchema(t.Function.Parameters, notes),
 		}
 		if t.Function.Strict != nil {
 			*notes = append(*notes, NoteDroppedToolStrict)
@@ -267,14 +274,9 @@ func openAIMessagesToAnthropic(msgs []OpenAIMessage, notes *[]Note) (string, []A
 		switch m.Role {
 		case "system", "developer":
 			// developer 是 system 的新名字，语义相同
-			text, parts, err := openAIContent(m.Content)
+			text, err := openAITextContent(i, m.Content)
 			if err != nil {
-				return "", nil, &Unsupported{Field: fmt.Sprintf("messages[%d].content", i), Reason: err.Error()}
-			}
-			if parts != nil {
-				if text, err = textOnlyParts(parts); err != nil {
-					return "", nil, &Unsupported{Field: fmt.Sprintf("messages[%d].content[].type", i), Reason: err.Error()}
-				}
+				return "", nil, err
 			}
 			// 空 system 直接不产生 system（Anthropic 拒收空串）
 			if strings.TrimSpace(text) != "" {
@@ -287,7 +289,7 @@ func openAIMessagesToAnthropic(msgs []OpenAIMessage, notes *[]Note) (string, []A
 			}
 			turns = append(turns, anthropicTurn{role: "user", blocks: blocks})
 		case "assistant":
-			blocks, err := openAIAssistantBlocks(i, m, notes)
+			blocks, err := openAIAssistantBlocks(i, m)
 			if err != nil {
 				return "", nil, err
 			}
@@ -306,7 +308,6 @@ func openAIMessagesToAnthropic(msgs []OpenAIMessage, notes *[]Note) (string, []A
 				// 图片才升级成块数组，与 openAIContentJSON 的约定同一条
 				var texts []string
 				var imgBlocks []AnthropicBlock
-				carried := false
 				for _, p := range parts {
 					switch p.Type {
 					case "text", "input_text":
@@ -318,12 +319,11 @@ func openAIMessagesToAnthropic(msgs []OpenAIMessage, notes *[]Note) (string, []A
 						}
 						imgBlocks = append(imgBlocks, b)
 						*notes = append(*notes, NoteCarriedToolResultImage)
-						carried = true
 					default:
 						return "", nil, &Unsupported{Field: fmt.Sprintf("messages[%d].content[].type", i), Reason: fmt.Sprintf("the anthropic protocol cannot carry a %q block inside a tool result", p.Type)}
 					}
 				}
-				if carried {
+				if len(imgBlocks) > 0 {
 					blocks := make([]AnthropicBlock, 0, len(texts)+len(imgBlocks))
 					for _, t := range texts {
 						blocks = append(blocks, AnthropicBlock{Type: blockText, Text: t})
@@ -476,7 +476,7 @@ func pairToolResults(turns []anthropicTurn, notes *[]Note) []anthropicTurn {
 				kept = append(kept, b)
 				continue
 			}
-			idx := indexOf(open, b.ToolUseID)
+			idx := slices.Index(open, b.ToolUseID)
 			if idx < 0 {
 				*notes = append(*notes, NoteDroppedOrphanToolResult)
 				continue
@@ -515,7 +515,7 @@ func syntheticToolResults(ids []string) []AnthropicBlock {
 			Type:      blockToolResult,
 			ToolUseID: id,
 			Content:   stringJSON("The tool call was not answered; treat it as failed."),
-			IsError:   boolPtr(true),
+			IsError:   new(true),
 		})
 	}
 	return blocks
@@ -567,22 +567,13 @@ func openAIUserBlocks(index int, content json.RawMessage, notes *[]Note) ([]Anth
 }
 
 // openAIAssistantBlocks 转一条 assistant 消息：文本 + tool_calls。
-func openAIAssistantBlocks(index int, m OpenAIMessage, notes *[]Note) ([]AnthropicBlock, error) {
-	text, parts, err := openAIContent(m.Content)
+func openAIAssistantBlocks(index int, m OpenAIMessage) ([]AnthropicBlock, error) {
+	// 助手消息用块数组是 OpenAI 的扩展写法，这里只认文本块
+	text, err := openAITextContent(index, m.Content)
 	if err != nil {
-		return nil, &Unsupported{Field: fmt.Sprintf("messages[%d].content", index), Reason: err.Error()}
+		return nil, err
 	}
 	var blocks []AnthropicBlock
-	if parts != nil {
-		// 助手消息用块数组是 OpenAI 的扩展写法，这里只认文本块
-		text, err = textOnlyParts(parts)
-		if err != nil {
-			return nil, &Unsupported{
-				Field:  fmt.Sprintf("messages[%d].content[].type", index),
-				Reason: err.Error(),
-			}
-		}
-	}
 	if strings.TrimSpace(text) != "" {
 		blocks = append(blocks, AnthropicBlock{Type: blockText, Text: text})
 	}
@@ -673,13 +664,21 @@ func AnthropicRequestToOpenAI(raw []byte, _ Options) ([]byte, []Note, error) {
 		return nil, nil, &Unsupported{Field: "body", Reason: "not a JSON messages request: " + err.Error()}
 	}
 
+	format, err := anthropicOutputToResponseFormat(req.OutputConfig, req.OutputFormat)
+	if err != nil {
+		return nil, nil, err
+	}
 	var notes []Note
 	out := OpenAIRequest{
-		Model:       req.Model,
-		Temperature: req.Temperature,
-		TopP:        req.TopP,
-		Stream:      req.Stream,
-		Stop:        openAIStopJSON(req.StopSequences),
+		Model:          req.Model,
+		Temperature:    req.Temperature,
+		TopP:           req.TopP,
+		Stream:         req.Stream,
+		Stop:           openAIStopJSON(req.StopSequences),
+		ResponseFormat: format,
+	}
+	if format != nil {
+		notes = append(notes, NoteTranslatedOutputFormat)
 	}
 	if req.Stream {
 		// Anthropic 的流一定在 message_delta 里带 usage，OpenAI 的流默认不带，得主动要
@@ -729,6 +728,53 @@ func AnthropicRequestToOpenAI(raw []byte, _ Options) ([]byte, []Note, error) {
 	return body, dedupeNotes(notes), nil
 }
 
+func anthropicOutputToResponseFormat(config, legacy json.RawMessage) (*OpenAIResponseFormat, error) {
+	var raw json.RawMessage
+	field := "output_config.format"
+	if len(config) != 0 {
+		var output struct {
+			Format json.RawMessage `json:"format"`
+		}
+		if err := json.Unmarshal(config, &output); err != nil {
+			return nil, &Unsupported{Field: "output_config", Reason: "expected an object"}
+		}
+		if string(output.Format) != "null" {
+			raw = output.Format
+		}
+	}
+	if len(legacy) != 0 && string(legacy) != "null" {
+		if len(raw) != 0 {
+			return nil, &Unsupported{Field: "output_format", Reason: "cannot combine output_format with output_config.format"}
+		}
+		raw, field = legacy, "output_format"
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+
+	var format struct {
+		Type   string          `json:"type"`
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := json.Unmarshal(raw, &format); err != nil {
+		return nil, &Unsupported{Field: field, Reason: "expected a JSON schema format object"}
+	}
+	if format.Type != "json_schema" {
+		return nil, &Unsupported{Field: field + ".type", Reason: "only json_schema can be bridged"}
+	}
+	if len(format.Schema) == 0 || format.Schema[0] != '{' {
+		return nil, &Unsupported{Field: field + ".schema", Reason: "expected a JSON schema object"}
+	}
+	return &OpenAIResponseFormat{
+		Type: "json_schema",
+		JsonSchema: &OpenAIJsonSchema{
+			Name:   "response",
+			Schema: format.Schema,
+			Strict: new(true),
+		},
+	}, nil
+}
+
 // anthropicMessagesToOpenAI 转换消息数组。
 //
 // tool_result 要展开成独立的 role:"tool" 消息，且必须**排在同一个 user 轮里其余内容
@@ -738,62 +784,40 @@ func anthropicMessagesToOpenAI(msgs []AnthropicMessage, notes *[]Note) ([]OpenAI
 	out := make([]OpenAIMessage, 0, len(msgs))
 	for i, m := range msgs {
 		switch m.Role {
-		case "system":
-			// Anthropic 把 system 放在顶层、messages 里只准有 user/assistant，所以这个形状
-			// 不合规；但它**翻得过去**——OpenAI 的 system 是一等角色，出现在哪个位置都收。
+		case "system", "user":
+			// Anthropic 把 system 放在顶层，messages 里的 system 不合规；但 OpenAI 允许
+			// 中途插入 system，保留原位置，不与其他 system 合并，也不记有损改写。
 			// 判据是目标协议能不能表达，不是源协议规不规范：能搬却拒绝，等于让路由器换掉一家
 			// 本来服务得了的上游，而客户端只看到一句"翻不过去"，成因还在翻译层。
+			var toolMessages []OpenAIMessage
 			var texts []string
 			var parts []OpenAIContentPart
+			reordered := false
 			for _, b := range m.Content {
-				switch b.Type {
-				case blockText:
+				switch {
+				case b.Type == blockText:
 					if strings.TrimSpace(b.Text) == "" {
 						*notes = append(*notes, NoteDroppedEmptyText)
 						continue
 					}
 					texts = append(texts, b.Text)
-				case blockImage:
+				case b.Type == blockImage:
 					part, err := openAIImagePart(b.Source)
 					if err != nil {
 						return nil, err
 					}
 					parts = append(parts, part)
-				case blockThinking, blockRedacted:
+				case b.Type == blockThinking || b.Type == blockRedacted:
 					*notes = append(*notes, NoteDroppedThinking)
-				case blockToolAddition, blockToolRemoval:
+				case m.Role == "system" && (b.Type == blockToolAddition || b.Type == blockToolRemoval):
 					// mid-conversation tool changes（Anthropic 的 beta 扩展）只存在于
 					// system 消息里，OpenAI 的消息流表示不了这两块。工具层面能表达的部分
 					// 由 anthropicInlineTools 处理：内联定义并进顶层 tools，记
 					// merged_tool_definition；引用型指向的工具本来就随顶层 tools 转发过，
 					// 撤回则没有对应物。这里只把块本身从消息里丢掉并记账。
 					*notes = append(*notes, NoteDroppedToolChange)
-				default:
-					return nil, &Unsupported{
-						Field:  fmt.Sprintf("messages[%d].content[].type", i),
-						Reason: fmt.Sprintf("unsupported content block %q in a system message", b.Type),
-					}
-				}
-			}
-			content := openAIContentJSON(texts, parts, notes)
-			if content == nil {
-				*notes = append(*notes, NoteDroppedEmptyMessage)
-				continue
-			}
-			// 位置不动、也不与别的 system 合并：OpenAI 允许中途插一条 system，原样带过去
-			// 最忠实。这属于纯结构搬运，一个字不多一个字不少，因此不记账
-			out = append(out, OpenAIMessage{Role: "system", Content: content})
-		case "user":
-			var toolMessages []OpenAIMessage
-			var texts []string
-			var parts []OpenAIContentPart
-			hasOther := false
-			reordered := false
-
-			for _, b := range m.Content {
-				switch b.Type {
-				case blockToolResult:
-					if hasOther {
+				case m.Role == "user" && b.Type == blockToolResult:
+					if len(texts) > 0 || len(parts) > 0 {
 						reordered = true
 					}
 					content, err := anthropicToolResultContent(b.Content, notes)
@@ -813,26 +837,14 @@ func anthropicMessagesToOpenAI(msgs []AnthropicMessage, notes *[]Note) ([]OpenAI
 						ToolCallID: b.ToolUseID,
 						Content:    content,
 					})
-				case blockText:
-					if strings.TrimSpace(b.Text) == "" {
-						*notes = append(*notes, NoteDroppedEmptyText)
-						continue
-					}
-					hasOther = true
-					texts = append(texts, b.Text)
-				case blockImage:
-					part, err := openAIImagePart(b.Source)
-					if err != nil {
-						return nil, err
-					}
-					hasOther = true
-					parts = append(parts, part)
-				case blockThinking, blockRedacted:
-					*notes = append(*notes, NoteDroppedThinking)
 				default:
+					reason := "unsupported content block %q"
+					if m.Role == "system" {
+						reason = "unsupported content block %q in a system message"
+					}
 					return nil, &Unsupported{
 						Field:  fmt.Sprintf("messages[%d].content[].type", i),
-						Reason: fmt.Sprintf("unsupported content block %q", b.Type),
+						Reason: fmt.Sprintf(reason, b.Type),
 					}
 				}
 			}
@@ -843,9 +855,8 @@ func anthropicMessagesToOpenAI(msgs []AnthropicMessage, notes *[]Note) ([]OpenAI
 			out = append(out, toolMessages...)
 			content := openAIContentJSON(texts, parts, notes)
 			if content != nil {
-				out = append(out, OpenAIMessage{Role: "user", Content: content})
+				out = append(out, OpenAIMessage{Role: m.Role, Content: content})
 			} else if len(toolMessages) == 0 {
-				// 整条消息转完什么都不剩（空文本、空数组）
 				*notes = append(*notes, NoteDroppedEmptyMessage)
 			}
 		case "assistant":
@@ -1058,12 +1069,10 @@ func openAITools(tools []AnthropicTool, notes *[]Note) []OpenAITool {
 	}
 	out := make([]OpenAITool, 0, len(tools))
 	for _, t := range tools {
-		def := OpenAIFunctionDef{Name: t.Name, Description: t.Description}
-		if len(t.InputSchema) > 0 && string(t.InputSchema) != "null" {
-			def.Parameters = t.InputSchema
-		} else {
-			def.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
-			*notes = append(*notes, NoteDefaultedInputSchema)
+		def := OpenAIFunctionDef{
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  toolInputSchema(t.InputSchema, notes),
 		}
 		out = append(out, OpenAITool{Type: "function", Function: def})
 	}
@@ -1176,16 +1185,26 @@ func openAIContent(raw json.RawMessage) (string, []OpenAIContentPart, error) {
 	return "", parts, nil
 }
 
-// textOnlyParts 把块数组里的文本拼起来；只要出现非文本块就报错。
+// openAITextContent 将字符串和文本块数组转成纯文本，缺失或 null 视为空串。
 //
 // 不静默跳过：块数组里塞进来的图片是调用方要模型看的内容，跳过它模型就读不到，而调用方
 // 从响应里看不出差别——按 bridge.go 的判据，这种"内容丢了"必须拒绝，由路由器换下一家，
 // 而不是发一份模型少看了一张图的请求出去。
-func textOnlyParts(parts []OpenAIContentPart) (string, error) {
+func openAITextContent(index int, raw json.RawMessage) (string, error) {
+	text, parts, err := openAIContent(raw)
+	if err != nil {
+		return "", &Unsupported{Field: fmt.Sprintf("messages[%d].content", index), Reason: err.Error()}
+	}
+	if parts == nil {
+		return text, nil
+	}
 	var sb strings.Builder
 	for _, p := range parts {
 		if p.Type != "text" && p.Type != "input_text" {
-			return "", fmt.Errorf("unsupported content part %q", p.Type)
+			return "", &Unsupported{
+				Field:  fmt.Sprintf("messages[%d].content[].type", index),
+				Reason: fmt.Sprintf("unsupported content part %q", p.Type),
+			}
 		}
 		sb.WriteString(p.Text)
 	}
@@ -1239,17 +1258,6 @@ func toolUseIDs(blocks []AnthropicBlock) []string {
 	}
 	return ids
 }
-
-func indexOf(list []string, want string) int {
-	for i, v := range list {
-		if v == want {
-			return i
-		}
-	}
-	return -1
-}
-
-func boolPtr(v bool) *bool { return &v }
 
 // dedupeNotes 去掉重复的 Note 并保持出现次序——同一处改写可能发生几十次（历史里
 // 十来个空文本块），逐条记下来只会把日志淹掉。

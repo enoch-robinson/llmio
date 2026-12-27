@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
 import {
   Dialog,
   DialogContent,
@@ -11,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { ConnectivityTestResult } from "@/lib/api";
+import type { useModelProviderTesting } from "./use-model-provider-testing";
 
 type TestType = "connectivity" | "react";
 
@@ -36,36 +37,14 @@ function TestingIndicator({ label }: { label: string }) {
 }
 
 type ModelProviderTestDialogProps = {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onClose: () => void;
-  testType: TestType;
-  setTestType: (type: TestType) => void;
-  selectedTestId: number | null;
+  testing: ReturnType<typeof useModelProviderTesting>;
   supportsReactTest: boolean;
-  testResults: Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
-  reactTestResult: {
-    loading: boolean;
-    messages: string;
-    success: boolean | null;
-    error: string | null;
-  };
-  executeTest: () => Promise<void>;
 };
 
-export function ModelProviderTestDialog({
-  open,
-  onOpenChange,
-  onClose,
-  testType,
-  setTestType,
-  selectedTestId,
-  supportsReactTest,
-  testResults,
-  reactTestResult,
-  executeTest,
-}: ModelProviderTestDialogProps) {
+export function ModelProviderTestDialog({ testing, supportsReactTest }: ModelProviderTestDialogProps) {
+  const { closeTestDialog, testType, setTestType, selectedTestId, testResults, reactTestResult, executeTest } = testing;
   const { t } = useTranslation('models');
+  const returnFocus = useDialogReturnFocus();
 
   const formatErrorText = (error: unknown) => {
     if (!error) return "";
@@ -82,8 +61,8 @@ export function ModelProviderTestDialog({
     }
   };
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto sm:max-w-2xl">
+    <Dialog open={selectedTestId !== null} onOpenChange={open => !open && closeTestDialog()}>
+      <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto sm:max-w-2xl">
         <DialogHeader className="shrink-0">
           <DialogTitle>{t('test_dialog.title')}</DialogTitle>
           <DialogDescription>
@@ -173,7 +152,7 @@ export function ModelProviderTestDialog({
         )}
 
         <DialogFooter className="shrink-0">
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={closeTestDialog}>
             {t('test_dialog.close')}
           </Button>
           <Button

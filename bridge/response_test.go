@@ -43,8 +43,12 @@ func contentBlocks(t *testing.T, out map[string]any) []map[string]any {
 		t.Fatalf("结果里没有 content 数组: %v", out)
 	}
 	blocks := make([]map[string]any, 0, len(raw))
-	for _, b := range raw {
-		blocks = append(blocks, b.(map[string]any))
+	for i, b := range raw {
+		block, ok := b.(map[string]any)
+		if !ok {
+			t.Fatalf("content[%d] 不是对象: %v", i, raw)
+		}
+		blocks = append(blocks, block)
 	}
 	return blocks
 }
@@ -81,9 +85,7 @@ func TestOpenAIResponseToAnthropicText(t *testing.T) {
 	if usage["input_tokens"] != float64(6) || usage["output_tokens"] != float64(3) || usage["cache_read_input_tokens"] != float64(4) {
 		t.Fatalf("用量没拆对: %v", usage)
 	}
-	if len(notes) != 0 {
-		t.Fatalf("这次不该有 Note: %v", notes)
-	}
+	requireExactNotes(t, notes)
 }
 
 func TestOpenAIResponseToAnthropicMissingUsage(t *testing.T) {
@@ -139,9 +141,7 @@ func TestOpenAIResponseToAnthropicToolCalls(t *testing.T) {
 	if got[1]["id"] != "toolu_bridge_1" {
 		t.Fatalf("缺 id 的调用应当补一个: %v", got[1]["id"])
 	}
-	if len(notes) != 0 {
-		t.Fatalf("不该有 Note: %v", notes)
-	}
+	requireExactNotes(t, notes)
 }
 
 func TestOpenAIResponseToAnthropicUnparsableArguments(t *testing.T) {
@@ -208,76 +208,49 @@ func TestOpenAIResponseToAnthropicLooseContent(t *testing.T) {
 		requireNote(t, notes, NoteDroppedExtraChoices)
 	})
 
-	t.Run("块数组里的非文本块丢掉并记账", func(t *testing.T) {
-		out, notes := toAnthropicResponse(t, `{
-			"id": "x", "model": "m",
-			"choices": [{"index": 0, "message": {"role": "assistant", "content": [
-				{"type": "text", "text": "看"},
-				{"type": "image_url", "image_url": {"url": "https://a/b.png"}}
-			]}, "finish_reason": "stop"}]
-		}`)
-		if got := contentBlocks(t, out); len(got) != 1 || got[0]["text"] != "看" {
-			t.Fatalf("应当只剩文本块: %v", got)
-		}
-		requireNote(t, notes, NoteDroppedUnknownBlock)
-	})
-
-	t.Run("content 形状认不出时原样当文本", func(t *testing.T) {
-		out, notes := toAnthropicResponse(t, `{
-			"id": "x", "model": "m",
-			"choices": [{"index": 0, "message": {"role": "assistant", "content": 42}, "finish_reason": "stop"}]
-		}`)
-		if got := contentBlocks(t, out); got[0]["text"] != "42" {
-			t.Fatalf("认不出的形状应当原样带过去: %v", got)
-		}
-		requireNote(t, notes, NoteUnparsableContent)
-	})
-
-	t.Run("推理内容丢掉并记账", func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fields   string
+		wantText string
+		wantNote Note
+	}{
+		{
+			"块数组里的非文本块丢掉并记账",
+			`"content":[
+				{"type":"text","text":"看"},
+				{"type":"image_url","image_url":{"url":"https://a/b.png"}}
+			]`,
+			"看", NoteDroppedUnknownBlock,
+		},
+		{"content 形状认不出时原样当文本", `"content":42`, "42", NoteUnparsableContent},
 		// 两套字段名都要认：流式那条路径一直两套都看，非流式少记这一笔的话，
 		// 同一个请求走流式与非流式会给出不同的账
-		for _, field := range []string{"reasoning_content", "reasoning"} {
+		{"推理内容丢掉并记账", `"content":"答案","reasoning_content":"心里盘算了一下"`, "答案", NoteDroppedReasoning},
+		{"推理内容丢掉并记账_reasoning", `"content":"答案","reasoning":"心里盘算了一下"`, "答案", NoteDroppedReasoning},
+		{"没有推理内容就不记这一笔", `"content":"答案"`, "答案", ""},
+		{"refusal 丢掉并记账", `"content":null,"refusal":"我不能帮这个忙"`, "", NoteDroppedRefusal},
+		{"空内容的文本块不产生", `"content":""`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			out, notes := toAnthropicResponse(t, `{
-				"id": "x", "model": "m",
-				"choices": [{"index": 0, "message": {"role": "assistant", "content": "答案", "`+field+`": "心里盘算了一下"}, "finish_reason": "stop"}]
+				"id":"x","model":"m",
+				"choices":[{"index":0,"message":{"role":"assistant",`+tc.fields+`},"finish_reason":"stop"}]
 			}`)
-			blocks := contentBlocks(t, out)
-			if len(blocks) != 1 || blocks[0]["text"] != "答案" {
-				t.Fatalf("%s 不该进 content: %v", field, blocks)
+			got := contentBlocks(t, out)
+			if tc.wantText == "" {
+				if len(got) != 0 {
+					t.Fatalf("不应产生内容块: %v", got)
+				}
+			} else if len(got) != 1 || got[0]["text"] != tc.wantText {
+				t.Fatalf("应只保留文本 %q: %v", tc.wantText, got)
 			}
-			requireNote(t, notes, NoteDroppedReasoning)
-		}
-	})
-
-	t.Run("没有推理内容就不记这一笔", func(t *testing.T) {
-		// 反向用例：记账是"改了什么"，没有可改的就不该有一条
-		_, notes := toAnthropicResponse(t, `{
-			"id": "x", "model": "m",
-			"choices": [{"index": 0, "message": {"role": "assistant", "content": "答案"}, "finish_reason": "stop"}]
-		}`)
-		requireNoNote(t, notes, NoteDroppedReasoning)
-	})
-
-	t.Run("refusal 丢掉并记账", func(t *testing.T) {
-		out, notes := toAnthropicResponse(t, `{
-			"id": "x", "model": "m",
-			"choices": [{"index": 0, "message": {"role": "assistant", "content": null, "refusal": "我不能帮这个忙"}, "finish_reason": "stop"}]
-		}`)
-		if got := contentBlocks(t, out); len(got) != 0 {
-			t.Fatalf("拒答文本没有对应块，不该进 content: %v", got)
-		}
-		requireNote(t, notes, NoteDroppedRefusal)
-	})
-
-	t.Run("空内容的文本块不产生", func(t *testing.T) {
-		out, _ := toAnthropicResponse(t, `{
-			"id": "x", "model": "m",
-			"choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]
-		}`)
-		if got := contentBlocks(t, out); len(got) != 0 {
-			t.Fatalf("空文本不该产生块: %v", got)
-		}
-	})
+			if tc.wantNote != "" {
+				requireNote(t, notes, tc.wantNote)
+			} else {
+				requireExactNotes(t, notes)
+			}
+		})
+	}
 }
 
 func TestOpenAIResponseToAnthropicErrors(t *testing.T) {
@@ -290,9 +263,7 @@ func TestOpenAIResponseToAnthropicErrors(t *testing.T) {
 		if inner["type"] != "rate_limit_error" || inner["message"] != "慢一点" {
 			t.Fatalf("错误内容没带过去: %v", inner)
 		}
-		if len(notes) != 0 {
-			t.Fatalf("错误体不算有损改写: %v", notes)
-		}
+		requireExactNotes(t, notes)
 	})
 
 	t.Run("错误体里没有认得的字段", func(t *testing.T) {
@@ -353,9 +324,7 @@ func TestAnthropicResponseToOpenAIText(t *testing.T) {
 	if usage["prompt_tokens_details"].(map[string]any)["cached_tokens"] != float64(4) {
 		t.Fatalf("缓存命中没带过去: %v", usage)
 	}
-	if len(notes) != 0 {
-		t.Fatalf("不该有 Note: %v", notes)
-	}
+	requireExactNotes(t, notes)
 }
 
 func TestAnthropicResponseToOpenAIToolUse(t *testing.T) {

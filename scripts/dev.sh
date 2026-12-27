@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keep dev data separate. Preview data is disposable, even when the user's
-# shell already points LLMIO_DB_PATH at a real installation.
+# shell points LLMIO_DB_PATH or LLMIO_QUOTA_CONFIG at a real installation.
 set -eu
 mkdir -p .artifacts
 tmp=$(mktemp -d .artifacts/dev.XXXXXXXX)
@@ -13,11 +13,13 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-export LLMIO_DB_PATH="$PWD/.artifacts/dev.db" LLMIO_DISCOVERY_AUTO=false LLMIO_SERVER_PORT="${LLMIO_SERVER_PORT:-17070}"
+export LLMIO_DB_PATH="$PWD/.artifacts/dev.db" LLMIO_QUOTA_CONFIG="$PWD/.artifacts/dev-quota.json"
+export LLMIO_DISCOVERY_AUTO=false LLMIO_SERVER_PORT="${LLMIO_SERVER_PORT:-17070}"
 unset LLMIO_DEMO_SEED VERCEL PORT LLMIO_PRIVACY_KEY_FILE LLMIO_PRIVACY_SOCKET
 unset LLMIO_CREDENTIAL_ENCRYPTION_KEY LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE LLMIO_CREDENTIAL_ENCRYPTION_KEY_PREVIOUS
 if [[ $1 == preview ]]; then
-  export LLMIO_DEMO_SEED=1 LLMIO_DB_PATH="$PWD/$tmp/preview.db" TOKEN=preview LLMIO_CHATGPT_DISABLED=true
+  export LLMIO_DB_PATH="$PWD/$tmp/preview.db" LLMIO_QUOTA_CONFIG="$PWD/$tmp/preview-quota.json"
+  export LLMIO_DEMO_SEED=1 TOKEN=preview LLMIO_CHATGPT_DISABLED=true
   echo "Preview login: preview"
 fi
 go build -tags=devui -o "$tmp/llmio" .

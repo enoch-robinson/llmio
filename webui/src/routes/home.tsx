@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
@@ -14,6 +14,7 @@ import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { HomeEmpty } from "@/routes/home/HomeEmpty"
 import { getStats, type StatsResult } from "@/lib/api"
 import { EMPTY_FILTER, statsRowNames } from "@/lib/analytics"
 import {
@@ -27,6 +28,7 @@ import {
 } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import {
+  DEFAULT_UI_PREFS,
   HOME_RANGES,
   type HomeRange,
   refreshSecFor,
@@ -45,19 +47,12 @@ const RANGE_HOURS: Record<HomeRange, number | "today"> = {
   last_30d: 24 * 30,
 }
 
-/**
- * 自动刷新档位（秒）。0 表示关闭。
- *
- * 起点比日志页高（10 秒而不是 5 秒）：总览的 stats 要把整个窗口内的日志
- * 拉回来做分组聚合（service/stats.go 的 StatsScanLimit 上限 20 万条），
- * 比日志页的分页查询重得多，5 秒一次等于把聚合压力放大到没有收益。
- */
+// 0 关闭轮询。总览按窗口聚合最多 20 万条日志（StatsScanLimit），不沿用日志分页的 5 秒档。
 const HOME_REFRESH_SECONDS = [0, 10, 30, 60, 300]
 
 /** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
 const DASH = "—"
 
-/** 范围 → 后端接受的秒级时间戳。 */
 function rangeToQuery(key: HomeRange): { from: string; to: string } {
   const now = new Date()
   const to = Math.floor(now.getTime() / 1000)
@@ -71,25 +66,20 @@ function rangeToQuery(key: HomeRange): { from: string; to: string } {
 
 export default function Home() {
   const { t } = useTranslation(["home", "common"])
-  // 时间范围与刷新档位都落 localStorage：总览是仪表盘，刷新一次就丢掉
-  // 用户挑好的窗口比什么都不记更伤
-  const [prefs, setPrefs] = useState(() => readUiPrefs())
+  const [prefs, setPrefs] = useState(readUiPrefs)
   const range = prefs.homeRange
   const sec = refreshSecFor(prefs, "home", HOME_REFRESH_SECONDS)
-  const [snapshot, setSnapshot] = useState<{ range: HomeRange; stats: StatsResult } | null>(null)
+  const [snapshot, setSnapshot] = useState<{
+    range: HomeRange
+    stats: StatsResult
+    checkHistory: boolean
+  } | null>(null)
   const request = useRef<AbortController | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  // 选中项立即跟随用户，内容和范围标记一起保留到新结果落地。
+  // 切换范围时沿用旧快照的范围标记，避免把旧数据误读为新结果。
   const stats = snapshot?.stats
   const displayedRange = snapshot && snapshot.range !== range ? snapshot.range : null
-  /**
-   * "有没有一次取数在飞"与"上次取到是什么时候"。
-   *
-   * 轮询是静默的：不闪骨架、不换错误条，页面上连带状的动静都没有。用户看到的是
-   * 一堆不动的数字，于是只会得出"刷新按钮点了才动"的结论——定时器确实在跑，
-   * 但没有任何东西能证明它在跑。这两项就是那份证据：飞着的取数让图标转起来，
-   * 落地的时间戳让秒数往前走。
-   */
+  // 静默轮询时统计值可能不变，用图标和秒级时间戳区分正在刷新与上次成功刷新。
   const [refreshing, setRefreshing] = useState(false)
   const [slowRefresh, setSlowRefresh] = useState(false)
   const spinning = refreshing && (!displayedRange || slowRefresh)
@@ -115,16 +105,19 @@ export default function Home() {
       try {
         const data = await getStats(rangeToQuery(range), controller.signal)
         if (controller.signal.aborted) return
-        setSnapshot({ range, stats: data })
+        setSnapshot((previous) => ({
+          range,
+          stats: data,
+          checkHistory:
+            (previous?.checkHistory ?? true) &&
+            range === DEFAULT_UI_PREFS.homeRange &&
+            data.kpi.total === 0 && !data.liveInFlight && !data.truncated,
+        }))
         setLoadError(null)
         setUpdatedAt(Date.now())
       } catch (err) {
         if (controller.signal.aborted) return
-        // 失败必须留在页面上。原先只弹一条会自己消失的 toast，而 stats 仍是 null，
-        // 于是 hasData 为假、页面显示"该时间范围内没有请求"——把"没取到"说成了
-        // "确实没有"，而这是打开控制台的第一屏。
-        // 自动刷新的静默失败例外：一次网络瞬断就把整页换成失败态，
-        // 比保留上一次的结果更打扰人（与日志页 fetchLogs(silent) 同一口径）。
+        // 主动查询失败须留在页面上，不能误报为空；轮询遇到瞬时故障则保留上次结果。
         if (!silent) setLoadError(err instanceof Error ? err.message : String(err))
       } finally {
         window.clearTimeout(timer)
@@ -143,19 +136,9 @@ export default function Home() {
     return () => request.current?.abort()
   }, [load])
 
-  // 自动刷新走静默取数：不闪骨架、不落成错误条
-  useAutoRefresh(sec, () => {
-    void load(true)
-  })
+  useAutoRefresh(sec, () => void load(true))
 
   const hasData = (stats?.kpi.total ?? 0) > 0
-
-  // 按实体的稳定全集分配颜色。这里用 stats.byModel 的**全部**名称（而非
-  // 图表里出现的子集）作为 universe，保证筛选后颜色不漂移。
-  const modelNames = useMemo(
-    () => (stats?.byModel ?? []).map((g) => g.name),
-    [stats]
-  )
 
   return (
     <PageContainer>
@@ -195,11 +178,7 @@ export default function Home() {
         >
           <RefreshCw className={cn("size-4 motion-reduce:animate-none", spinning && "animate-spin")} />
         </Button>
-        {/*
-          "更新于 HH:MM:SS"是自动刷新在跑的直接证据。秒级而不是分钟级：
-          stats 是全量聚合，10 秒档下同一份数据来回滚动很常见，分钟粒度下
-          根本看不出这一轮有没有取成。
-        */}
+
         <span className="relative h-9 whitespace-nowrap text-xs text-muted-foreground tabular-nums">
           {stats && updatedAt > 0 ? (
             <span className="leading-9">{t("home:updated_at", { time: formatClockSeconds(updatedAt) })}</span>
@@ -221,8 +200,7 @@ export default function Home() {
         </div>
       )}
 
-      {/* 已经有数据时失败不清屏：下面画的仍是上一次的结果，因此要说清这件事，
-          而不是让用户以为看到的是刚切过去的那个时间范围。 */}
+
       {loadError && stats && (
         <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3 text-sm">
           <AlertTriangle className="size-4 shrink-0 text-status-critical-ink" aria-hidden="true" />
@@ -260,10 +238,7 @@ export default function Home() {
         ) : !hasData && stats?.liveInFlight ? (
           <EmptyState title={t("home:empty.no_history")} />
         ) : !hasData ? (
-          <EmptyState
-            title={t("home:empty.no_data")}
-            hint={t("home:empty.no_data_hint")}
-          />
+          <HomeEmpty checkHistory={snapshot?.checkHistory ?? false} />
         ) : (
           <div className="space-y-3">
             <KpiRow stats={stats!} />
@@ -339,9 +314,6 @@ export default function Home() {
                 tone="critical"
               />
             </div>
-
-            {/* 与模型名的稳定全集挂钩，保证未来加图表时颜色口径一致 */}
-            <span className="sr-only">{modelNames.join(",")}</span>
           </div>
         )}
       </PageContent>
@@ -484,17 +456,9 @@ function PercentileRow({ stats }: { stats: StatsResult }) {
   )
 }
 
-/**
- * 错误列表。
- *
- * 用**列表而非环形图**：错误类别是要比较的量，环形图对接近的值不可靠；
- * 且类别数可能超过 7，那时图表本就不如表格。类别名 + 计数 + 受影响对象
- * 用文字直给，不依赖颜色传达。
- *
- * 每类下面带最多 3 条样本（后端 maxErrorSamples，时间倒序），逐条点开抽屉。
- * ioLog 未开启时失败路径不写 ChatIO，抽屉里看到的是请求元数据与错误原文，而不是请求体；
- * ioLog 开启时失败请求也会落 ChatIO.Input，详情抽屉按 canViewChatIO 提供"查看请求内容"入口。
- */
+// 类别多、计数接近时，文字列表比环形图更容易比较，也不依赖颜色。
+// 每类最多返回最近 3 条样本（maxErrorSamples）。失败请求仅在开启 ioLog 时记录 ChatIO.Input，
+// 由详情抽屉按 canViewChatIO 判断是否提供请求内容入口。
 function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: string }) {
   const { t } = useTranslation(["home", "common"])
   const [sampleId, setSampleId] = useState<number | null>(null)
@@ -574,18 +538,8 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
   )
 }
 
-/**
- * 排行榜卡片（TPS 榜首 / 最慢首包 / 最近失败）。
- *
- * 三张卡共用一份实现，也共用同一套交互：点开抽屉看那一条的详情。
- * 原先这里是 `<Link to="/logs/:id/chat-io">`，而失败请求没有请求内容，
- * 那条链接进去是张空表——同样的"点了没反应"，而且三张卡里只有一张会踩到。
- * 统一改成抽屉后，能不能看请求内容由抽屉自己按这条日志的状态判断，
- * 首页再没有通往死链的入口。
- *
- * 标签请求名优先：操作台上认得的是 llmio 别名，上游模型 id 只在别名改了
- * 路由时才是必要信息，所以退到括号里。
- */
+// 失败请求不一定有请求体，三个榜单统一打开详情抽屉，不直链 chat-io。
+// 优先显示用户熟悉的 llmio 别名，仅在名称不同时补充上游模型 ID。
 function LeaderboardCard({
   title,
   rows,

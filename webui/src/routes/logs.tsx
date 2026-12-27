@@ -168,10 +168,8 @@ export default function LogsPage() {
     setSearchParams(new URLSearchParams(), { replace: true, state: location.state })
   }, [setSearchParams, location.state])
 
-  // 详情抽屉
   const [detailLog, setDetailLog] = useState<ChatLog | null>(null)
 
-  // 清理弹窗
   const [cleanType, setCleanType] = useState<"count" | "days">("count")
   const [cleanValue, setCleanValue] = useState("1000")
   const [isCleanDialogOpen, setIsCleanDialogOpen] = useState(false)
@@ -343,15 +341,10 @@ export default function LogsPage() {
 
   const analysisFilterEntries = useMemo(() => {
     if (!analysis) return []
-    const f = analysis.filter
-    const entries: [keyof typeof f, string][] = []
-    if (f.provider.length) entries.push(["provider", f.provider.join(", ")])
-    if (f.model.length) entries.push(["model", f.model.join(", ")])
-    if (f.name.length) entries.push(["name", f.name.join(", ")])
-    if (f.key.length) entries.push(["key", f.key.join(", ")])
-    if (f.status.length) entries.push(["status", f.status.join(", ")])
-    if (f.ua.length) entries.push(["ua", f.ua.join(", ")])
-    return entries
+    const fields = ["provider", "model", "name", "key", "status", "ua"] as const
+    return fields
+      .filter((field) => analysis.filter[field].length > 0)
+      .map((field) => [field, analysis.filter[field].join(", ")] as const)
   }, [analysis])
 
   const backToAnalysis = () => {
@@ -362,40 +355,50 @@ export default function LogsPage() {
     navigate("/logs", { replace: true, state: null })
   }
 
+
+  /**
+   * 一个多选筛选维度。
+   *
+   * 共享组件只认字符串，翻译留在这一层（本页的文案在 `logs` 命名空间里）。
+   * 触发器上的无障碍名字带上已选计数：`getByRole("button", {name})` 因此能
+   * 区分"供应商"和"供应商（已选 2 个）"，读屏用户也听得到筛了几项。
+   */
+  const renderFilter = (field: LogsMultiKey, label: string, options: FilterOption[]) => {
+    const selected = multiFilter[field]
+    return (
+      <MultiSelectFilter
+        label={label}
+        options={options}
+        selected={selected}
+        onToggle={(value) => toggleMultiFilter(field, value)}
+        emptyText={t("filters.empty")}
+        ariaLabel={
+          selected.length > 0
+            ? t("filters.active", { label, count: selected.length })
+            : label
+        }
+      />
+    )
+  }
+
   return (
     <PageContainer>
       <PageHeader title={t("title")}>
-        {!analysis && (
-          <>
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder={t("id_placeholder")}
-                value={idFilter}
-                onChange={(e) => setFilter("id", e.target.value)}
-                className="h-(--control-sm) w-40 pl-7.5 text-xs"
-              />
-            </div>
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder={t("trace_id_placeholder")}
-                value={traceIdFilter}
-                onChange={(e) => setFilter("traceId", e.target.value)}
-                className="h-(--control-sm) w-44 pl-7.5 text-xs"
-              />
-            </div>
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder={t("session_id_placeholder")}
-                value={sessionIdFilter}
-                onChange={(e) => setFilter("sessionId", e.target.value)}
-                className="h-(--control-sm) w-44 pl-7.5 text-xs"
-              />
-            </div>
-          </>
-        )}
+        {!analysis && [
+          { field: "id", placeholder: t("id_placeholder"), value: idFilter },
+          { field: "traceId", placeholder: t("trace_id_placeholder"), value: traceIdFilter },
+          { field: "sessionId", placeholder: t("session_id_placeholder"), value: sessionIdFilter },
+        ].map(({ field, placeholder, value }) => (
+          <div key={field} className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              placeholder={placeholder}
+              value={value}
+              onChange={(e) => setFilter(field, e.target.value)}
+              className={cn("h-(--control-sm) pl-7.5 text-xs", field === "id" ? "w-40" : "w-44")}
+            />
+          </div>
+        ))}
       </PageHeader>
 
       {analysis && (
@@ -459,46 +462,26 @@ export default function LogsPage() {
               模型是真正发给上游的 id（取自历史日志）。同名可跨提供商，
               两者的取值集合不同源，混在一个下拉里就会筛到对不上的东西。
             */}
-            <DimensionFilter
-              label={t("filters.request_name")}
-              selected={multiFilter.requestName}
-              onToggle={(v) => toggleMultiFilter("requestName", v)}
-              options={models.map((m) => ({ value: m.Name, label: m.Name }))}
-            />
-            <DimensionFilter
-              label={t("filters.provider_model")}
-              selected={multiFilter.providerModel}
-              onToggle={(v) => toggleMultiFilter("providerModel", v)}
-              options={providerModels.map((m) => ({ value: m, label: m }))}
-            />
-            <DimensionFilter
-              label={t("filters.project")}
-              selected={multiFilter.authKey}
-              onToggle={(v) => toggleMultiFilter("authKey", v)}
-              options={authKeys.map((k) => ({ value: String(k.id), label: k.name }))}
-            />
-            <DimensionFilter
-              label={t("filters.status")}
-              selected={multiFilter.status}
-              onToggle={(v) => toggleMultiFilter("status", v)}
-              options={[
-                { value: "success", label: t("common:status.success") },
-                { value: "running", label: t("common:status.running") },
-                { value: "error", label: t("common:status.error") },
-              ]}
-            />
-            <DimensionFilter
-              label={t("filters.type")}
-              selected={multiFilter.style}
-              onToggle={(v) => toggleMultiFilter("style", v)}
-              options={availableStyles.map((s) => ({ value: s, label: s }))}
-            />
-            <DimensionFilter
-              label={t("filters.provider")}
-              selected={multiFilter.providerName}
-              onToggle={(v) => toggleMultiFilter("providerName", v)}
-              options={providers.map((p) => ({ value: p.Name, label: p.Name }))}
-            />
+            {renderFilter("requestName", t("filters.request_name"),
+              models.map((m) => ({ value: m.Name, label: m.Name }))
+            )}
+            {renderFilter("providerModel", t("filters.provider_model"),
+              providerModels.map((m) => ({ value: m, label: m }))
+            )}
+            {renderFilter("authKey", t("filters.project"),
+              authKeys.map((k) => ({ value: String(k.id), label: k.name }))
+            )}
+            {renderFilter("status", t("filters.status"), [
+              { value: "success", label: t("common:status.success") },
+              { value: "running", label: t("common:status.running") },
+              { value: "error", label: t("common:status.error") },
+            ])}
+            {renderFilter("style", t("filters.type"),
+              availableStyles.map((s) => ({ value: s, label: s }))
+            )}
+            {renderFilter("providerName", t("filters.provider"),
+              providers.map((p) => ({ value: p.Name, label: p.Name }))
+            )}
           </>
         )}
 
@@ -902,40 +885,5 @@ export default function LogsPage() {
         </DialogContent>
       </Dialog>
     </PageContainer>
-  )
-}
-
-/**
- * 一个多选筛选维度。
- *
- * 共享组件只认字符串，翻译留在这一层（本页的文案在 `logs` 命名空间里）。
- * 触发器上的无障碍名字带上已选计数：`getByRole("button", {name})` 因此能
- * 区分"供应商"和"供应商（已选 2 个）"，读屏用户也听得到筛了几项。
- */
-function DimensionFilter({
-  label,
-  selected,
-  onToggle,
-  options,
-}: {
-  label: string
-  selected: string[]
-  onToggle: (value: string) => void
-  options: FilterOption[]
-}) {
-  const { t } = useTranslation("logs")
-  return (
-    <MultiSelectFilter
-      label={label}
-      options={options}
-      selected={selected}
-      onToggle={onToggle}
-      emptyText={t("filters.empty")}
-      ariaLabel={
-        selected.length > 0
-          ? t("filters.active", { label, count: selected.length })
-          : label
-      }
-    />
   )
 }

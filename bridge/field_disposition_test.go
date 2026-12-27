@@ -74,7 +74,8 @@ func TestRequestFieldDispositionsAreExhaustive(t *testing.T) {
 				"ToolChoice":    "translated/rejected: 按模式映射，禁用档丢 tools",
 				"Thinking":      "dropped+noted: NoteDroppedThinking",
 				"Metadata":      "dropped+noted: NoteDroppedMetadata",
-				"OutputConfig":  "translated: output_config.format → response_format",
+				"OutputConfig":  "translated/rejected: format → 严格的 response_format.json_schema，其他参数仍忽略",
+				"OutputFormat":  "translated/rejected: 兼容旧格式，与 output_config.format 互斥",
 			},
 		},
 		{

@@ -242,8 +242,9 @@ func GetQuickstartModels(c *gin.Context) {
 }
 
 func GetModelList(c *gin.Context) {
+	ctx := c.Request.Context()
 	if styles := c.QueryArray("type"); len(styles) > 0 {
-		list, err := service.ModelsByTypes(c.Request.Context(), styles...)
+		list, err := service.ModelsByTypes(ctx, styles...)
 		if err != nil {
 			common.InternalServerError(c, err.Error())
 			return
@@ -251,13 +252,18 @@ func GetModelList(c *gin.Context) {
 		common.Success(c, list)
 		return
 	}
-	modelsList, err := gorm.G[models.Model](models.DB).Order("id DESC").Find(c.Request.Context())
+	var list any
+	var err error
+	if c.Query("with_counts") == "1" {
+		list, err = service.ModelsWithAssociationCounts(ctx)
+	} else {
+		list, err = gorm.G[models.Model](models.DB).Order("id DESC").Find(ctx)
+	}
 	if err != nil {
 		common.InternalServerError(c, "Failed to get models: "+err.Error())
 		return
 	}
-
-	common.Success(c, modelsList)
+	common.Success(c, list)
 }
 
 func CreateModel(c *gin.Context) {

@@ -19,33 +19,6 @@ import (
 // 补齐容错分支
 // ---------------------------------------------------------------------------
 
-func TestParseClockMinuteNotNumeric(t *testing.T) {
-	t.Parallel()
-
-	// 小时可解析、分钟不可解析：必须走到分钟的错误分支，
-	// 而不是被小时的分支兜住
-	if _, err := ParseClock("08:xx"); err == nil {
-		t.Fatal("非法分钟应报错")
-	}
-}
-
-func TestResolvePeriodInvalidEndClockSkipped(t *testing.T) {
-	t.Parallel()
-
-	// Start 合法、End 非法：应跳过该时段继续匹配后续时段
-	cfg := peakFixture{
-		Enabled: true,
-		Periods: []models.PeakPeriod{
-			{Name: "起点合法终点坏", Start: "00:00", End: "25:99", Multiplier: 9},
-			{Name: "正常", Start: "00:00", End: "24:00", Multiplier: 1.5},
-		},
-	}
-	p := resolveWith(cfg).ResolvePeriod(sh(t, 2026, 9, 28, 12, 0))
-	if p == nil || p.Name != "正常" {
-		t.Fatalf("应跳过终点非法的时段，实得 %+v", p)
-	}
-}
-
 func TestLoadPeakCalendarNormalizesMissingOverrides(t *testing.T) {
 	setupPeakDB(t)
 
@@ -125,7 +98,7 @@ func TestSyncHolidaysSaveFailurePropagates(t *testing.T) {
 		return []models.HolidayDay{{Date: "2026-10-01", Name: "国庆", IsOffDay: true}}, "fake", nil
 	}
 
-	// 让保存阶段失败：删表后 SavePeakPricing 的查询会报"表不存在"
+	// 让保存阶段失败：删表后 SavePeakCalendar 的查询会报"表不存在"
 	if err := models.DB.Exec("DROP TABLE configs").Error; err != nil {
 		t.Fatalf("drop: %v", err)
 	}
@@ -194,9 +167,7 @@ func TestLoadEmbeddedHolidaysEmptyDays(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestFetchHolidaysFromRemoteNoSourcesConfigured(t *testing.T) {
-	prev := HolidaySourceURLs
-	HolidaySourceURLs = nil
-	t.Cleanup(func() { HolidaySourceURLs = prev })
+	withHolidaySources(t)
 
 	if _, _, err := FetchHolidaysFromRemote(context.Background(), 2026); err == nil {
 		t.Fatal("未配置任何数据源时应报错")
@@ -204,11 +175,9 @@ func TestFetchHolidaysFromRemoteNoSourcesConfigured(t *testing.T) {
 }
 
 func TestFetchHolidaysFromRemoteInvalidURLTemplate(t *testing.T) {
-	prev := HolidaySourceURLs
 	// 无 scheme 的地址会让 http.NewRequestWithContext 直接失败，
 	// 从而在各镜像都取不到时如实报错，而不是静默返回空
-	HolidaySourceURLs = []string{"://no-scheme/%d.json"}
-	t.Cleanup(func() { HolidaySourceURLs = prev })
+	withHolidaySources(t, "://no-scheme/%d.json")
 
 	if _, _, err := FetchHolidaysFromRemote(context.Background(), 2026); err == nil {
 		t.Fatal("非法地址应报错")
@@ -227,9 +196,7 @@ func TestFetchHolidaysFromRemoteFallsThroughMirrors(t *testing.T) {
 	}))
 	defer ok.Close()
 
-	prev := HolidaySourceURLs
-	HolidaySourceURLs = []string{failing.URL + "/%d.json", ok.URL + "/%d.json"}
-	t.Cleanup(func() { HolidaySourceURLs = prev })
+	withHolidaySources(t, failing.URL+"/%d.json", ok.URL+"/%d.json")
 
 	days, source, err := FetchHolidaysFromRemote(context.Background(), 2026)
 	if err != nil {
@@ -262,9 +229,7 @@ func TestFetchHolidaysFromRemoteTruncatedBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	prev := HolidaySourceURLs
-	HolidaySourceURLs = []string{srv.URL + "/%d.json"}
-	t.Cleanup(func() { HolidaySourceURLs = prev })
+	withHolidaySources(t, srv.URL+"/%d.json")
 
 	if _, _, err := FetchHolidaysFromRemote(context.Background(), 2026); err == nil {
 		t.Fatal("响应体被截断时应报错")
@@ -280,9 +245,7 @@ func TestFetchHolidaysFromRemoteContextCancelledStopsEarly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	prev := HolidaySourceURLs
-	HolidaySourceURLs = []string{srv.URL + "/%d.json", srv.URL + "/%d.json"}
-	t.Cleanup(func() { HolidaySourceURLs = prev })
+	withHolidaySources(t, srv.URL+"/%d.json", srv.URL+"/%d.json")
 
 	// 已取消的 context 不应继续尝试后续镜像
 	ctx, cancel := context.WithCancel(context.Background())

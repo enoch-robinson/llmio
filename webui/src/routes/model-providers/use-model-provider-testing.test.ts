@@ -181,6 +181,20 @@ describe("useModelProviderTesting · SSE 测试", () => {
     expect(init.headers).toEqual({})
   })
 
+  it("使用当前语言标记工具事件和测试结果", async () => {
+    await i18n.changeLanguage("en-US")
+    fetchEventSourceMock.mockImplementationOnce(async (_input: string, init: FetchEventSourceInit) => {
+      for (const event of ["start", "toolcall", "toolres", "message", "success"]) {
+        init.onmessage?.({ event, data: "data", id: "" })
+      }
+    })
+    const result = setupReactTest()
+    await act(async () => { await result.current.executeTest() })
+    expect(result.current.reactTestResult.messages).toBe(
+      "[Test started] data\n\n[Tool call] data\n\n[Tool output] data\ndata\n[Success] data"
+    )
+  })
+
   it("onopen 收到 429 时显示等待秒数", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {})
     localStorage.setItem("authToken", "sse-token")

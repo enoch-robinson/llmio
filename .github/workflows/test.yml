@@ -41,6 +41,8 @@ jobs:
       - name: 格式检查
         run: make fmt-check
       - uses: ./.github/actions/setup-web
+      - name: 开发工具回归测试
+        run: make test-tools
       - name: 类型检查及前端构建
         working-directory: webui
         run: bun run build

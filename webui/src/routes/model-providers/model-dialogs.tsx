@@ -88,8 +88,8 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
-      <DialogContent {...returnFocus} className="max-h-[90dvh] overflow-y-auto">
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !saving) onClose() }}>
+      <DialogContent {...returnFocus} showCloseButton={!saving} className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{editingModel ? t("model_form.edit_title") : t("model_form.add_title")}</DialogTitle>
           <DialogDescription>

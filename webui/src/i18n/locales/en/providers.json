@@ -8,6 +8,9 @@
   "count_filtered": "{{total}} matched",
   "load_failed": "Failed to load providers",
   "retry": "Retry",
+  "templates_loading": "Loading provider templates…",
+  "templates_failed": "Failed to load provider templates. You can still edit the JSON configuration of existing providers.",
+  "templates_retry": "Retry loading templates",
   "filters": {
     "name": "Provider Name",
     "name_placeholder": "Enter name",
@@ -22,6 +25,7 @@
     "name": "Name",
     "type": "Type",
     "config": "Config",
+    "not_set": "Not set",
     "console": "Console",
     "actions": "Actions"
   },
@@ -36,7 +40,9 @@
     "edit_desc": "Update provider information",
     "name_label": "Name",
     "type_label": "Type",
-    "no_types": "No types available. Please configure a template first.",
+    "name_required": "Enter a provider name",
+    "type_required": "Select a provider type",
+    "config_required": "Enter a configuration",
     "config_label": "Config",
     "no_config": "No additional configuration for this provider type.",
     "type_not_in_template": "Provider type {{type}} is not in the template list. You can continue using it or select another type.",
@@ -58,6 +64,10 @@
     "loading": "Loading model list"
   },
   "toast": {
+    "create_success": "Provider {{name}} created successfully",
+    "create_failed": "Failed to create provider: {{message}}",
+    "update_success": "Provider {{name}} updated successfully",
+    "update_failed": "Failed to update provider: {{message}}",
     "delete_success": "Provider {{name}} deleted successfully",
     "delete_failed": "Failed to delete provider: {{message}}",
     "copy_model": "Copied model name: {{name}}",
@@ -94,6 +104,7 @@
       "note": "Based on gateway tier logs since the latest authorization, not actual subscription charges. — means no data."
     },
     "title": "ChatGPT OAuth",
+    "description": "Check the connection status and manage access to your ChatGPT account.",
     "loading": "Loading ChatGPT OAuth status",
     "load_failed": "Failed to load ChatGPT OAuth status",
     "retry": "Retry",

@@ -2,8 +2,12 @@ package bridge
 
 import (
 	"encoding/json"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 )
 
 // 请求互转的测试。
@@ -43,7 +47,6 @@ func decode(t *testing.T, raw []byte) map[string]any {
 	return out
 }
 
-// rejected 断言这份请求被**拒绝**（而不是转换成功）。
 func rejected(t *testing.T, body string, wantField string) {
 	t.Helper()
 	_, _, err := OpenAIRequestToAnthropic([]byte(body), Options{})
@@ -56,13 +59,13 @@ func rejectedReverse(t *testing.T, body string, wantField string) {
 	assertUnsupported(t, err, wantField)
 }
 
-func assertUnsupported(t *testing.T, err error, wantField string) {
+func assertUnsupported(t *testing.T, err error, wantField string) *Unsupported {
 	t.Helper()
 	if err == nil {
 		t.Fatal("期望被拒绝，但转换成功了")
 	}
-	var unsupported *Unsupported
-	if !asUnsupported(err, &unsupported) {
+	unsupported, ok := err.(*Unsupported)
+	if !ok {
 		t.Fatalf("期望 *Unsupported，得到 %T: %v", err, err)
 	}
 	if unsupported.Field != wantField {
@@ -71,35 +74,34 @@ func assertUnsupported(t *testing.T, err error, wantField string) {
 	if !strings.Contains(err.Error(), "cannot bridge") {
 		t.Fatalf("错误文本应说明是桥接的问题: %v", err)
 	}
+	return unsupported
 }
 
-func asUnsupported(err error, target **Unsupported) bool {
-	u, ok := err.(*Unsupported)
-	if ok {
-		*target = u
+func requireNoteOnce(t *testing.T, notes []Note, want Note) {
+	t.Helper()
+	first := slices.Index(notes, want)
+	if first < 0 || slices.Contains(notes[first+1:], want) {
+		t.Fatalf("Note %q 应当只出现一次，实际 %v", want, notes)
 	}
-	return ok
 }
 
-func hasNote(notes []Note, want Note) bool {
-	for _, n := range notes {
-		if n == want {
-			return true
-		}
+func requireExactNotes(t *testing.T, notes []Note, want ...Note) {
+	t.Helper()
+	if !slices.Equal(notes, want) {
+		t.Fatalf("期望 Note %v，实际 %v", want, notes)
 	}
-	return false
 }
 
 func requireNote(t *testing.T, notes []Note, want Note) {
 	t.Helper()
-	if !hasNote(notes, want) {
+	if !slices.Contains(notes, want) {
 		t.Fatalf("缺少 Note %q，实际 %v", want, notes)
 	}
 }
 
 func requireNoNote(t *testing.T, notes []Note, unwanted Note) {
 	t.Helper()
-	if hasNote(notes, unwanted) {
+	if slices.Contains(notes, unwanted) {
 		t.Fatalf("不该有 Note %q，实际 %v", unwanted, notes)
 	}
 }
@@ -116,36 +118,50 @@ func TestDedupeNotes(t *testing.T) {
 	}
 }
 
-// blocks 取出结果里第 index 条消息的 content 数组。
-func blocks(t *testing.T, out map[string]any, index int) []map[string]any {
+func messageAt(t *testing.T, out map[string]any, index int) map[string]any {
 	t.Helper()
 	messages, ok := out["messages"].([]any)
+	if !ok || index >= len(messages) {
+		t.Fatalf("取不到 messages[%d]: %v", index, out)
+	}
+	msg, ok := messages[index].(map[string]any)
 	if !ok {
-		t.Fatalf("结果里没有 messages: %v", out)
+		t.Fatalf("messages[%d] 不是对象: %v", index, messages[index])
 	}
-	if index >= len(messages) {
-		t.Fatalf("只有 %d 条消息，取不到第 %d 条", len(messages), index)
-	}
-	msg := messages[index].(map[string]any)
-	raw, ok := msg["content"].([]any)
-	if !ok {
-		t.Fatalf("第 %d 条消息的 content 不是数组: %v", index, msg)
-	}
-	out2 := make([]map[string]any, 0, len(raw))
-	for _, b := range raw {
-		out2 = append(out2, b.(map[string]any))
-	}
-	return out2
+	return msg
 }
 
-func messageRoles(t *testing.T, out map[string]any) []string {
+func blocks(t *testing.T, out map[string]any, index int) []map[string]any {
 	t.Helper()
-	messages := out["messages"].([]any)
-	roles := make([]string, 0, len(messages))
-	for _, m := range messages {
-		roles = append(roles, m.(map[string]any)["role"].(string))
+	return contentBlocks(t, messageAt(t, out, index))
+}
+
+func requireRoles(t *testing.T, out map[string]any, want ...string) {
+	t.Helper()
+	messages, ok := out["messages"].([]any)
+	if !ok || len(messages) != len(want) {
+		t.Fatalf("期望角色顺序 %v，实际消息 %v", want, out)
 	}
-	return roles
+	for i, role := range want {
+		if got := messageAt(t, out, i)["role"]; got != role {
+			t.Fatalf("messages[%d].role 应为 %q，实际 %v: %v", i, role, got, messages)
+		}
+	}
+}
+
+func openAIWithFields(fields string) string {
+	if fields != "" {
+		fields = "," + fields
+	}
+	return `{"messages":[{"role":"user","content":"hi"}]` + fields + `}`
+}
+
+func anthropicWithFields(fields string) string {
+	return `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],` + fields + `}`
+}
+
+func anthropicHistory(messages ...string) string {
+	return `{"max_tokens":10,"messages":[` + strings.Join(messages, ",") + `]}`
 }
 
 // ---------------------------------------------------------------------------
@@ -211,110 +227,90 @@ func TestOpenAIToAnthropicSystemAsParts(t *testing.T) {
 }
 
 func TestOpenAIToAnthropicMaxTokens(t *testing.T) {
-	t.Run("请求带上就用请求的", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":123}`, Options{})
-		if out["max_tokens"] != float64(123) {
-			t.Fatalf("max_tokens 应为 123: %v", out["max_tokens"])
-		}
-		requireNoNote(t, notes, NoteDefaultedMaxTokens)
-	})
-
-	t.Run("max_completion_tokens 是新名字，优先于 max_tokens", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":123,"max_completion_tokens":456}`, Options{})
-		if out["max_tokens"] != float64(456) {
-			t.Fatalf("应取 max_completion_tokens: %v", out["max_tokens"])
-		}
-	})
-
-	t.Run("都不带时补默认值并记账", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}]}`, Options{})
-		if out["max_tokens"] != float64(DefaultMaxTokens) {
-			t.Fatalf("应落默认值 %d: %v", DefaultMaxTokens, out["max_tokens"])
-		}
-		requireNote(t, notes, NoteDefaultedMaxTokens)
-	})
-
-	t.Run("默认值可由调用方覆盖", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}]}`, Options{MaxTokens: 999})
-		if out["max_tokens"] != float64(999) {
-			t.Fatalf("Options.MaxTokens 没生效: %v", out["max_tokens"])
-		}
-	})
-
-	t.Run("显式给 0 等于没给", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":0}`, Options{})
-		if out["max_tokens"] != float64(DefaultMaxTokens) {
-			t.Fatalf("0 应当落默认值: %v", out["max_tokens"])
-		}
-		requireNote(t, notes, NoteDefaultedMaxTokens)
-	})
+	for _, tc := range []struct {
+		name      string
+		fields    string
+		opt       Options
+		want      int
+		defaulted bool
+	}{
+		{"请求带上就用请求的", `"max_tokens":123`, Options{}, 123, false},
+		{"max_completion_tokens 是新名字，优先于 max_tokens", `"max_tokens":123,"max_completion_tokens":456`, Options{}, 456, false},
+		{"都不带时补默认值并记账", "", Options{}, DefaultMaxTokens, true},
+		{"默认值可由调用方覆盖", "", Options{MaxTokens: 999}, 999, true},
+		{"显式给 0 等于没给", `"max_tokens":0`, Options{}, DefaultMaxTokens, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, notes := toAnthropic(t, openAIWithFields(tc.fields), tc.opt)
+			if got := out["max_tokens"]; got != float64(tc.want) {
+				t.Fatalf("max_tokens 应为 %d，实际 %v", tc.want, got)
+			}
+			if tc.defaulted {
+				requireNote(t, notes, NoteDefaultedMaxTokens)
+			} else {
+				requireNoNote(t, notes, NoteDefaultedMaxTokens)
+			}
+		})
+	}
 }
 
 func TestOpenAIToAnthropicStop(t *testing.T) {
-	t.Run("数组", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"stop":["a","b"]}`, Options{})
-		seqs := out["stop_sequences"].([]any)
-		if len(seqs) != 2 || seqs[0] != "a" {
-			t.Fatalf("stop_sequences 转错了: %v", seqs)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		stop string
+		want []any
+	}{
+		{"数组", `["a","b"]`, []any{"a", "b"}},
+		{"单个字符串", `"###"`, []any{"###"}},
+		{"空数组省略", `[]`, nil},
+		{"空字符串等于没给", `""`, nil},
+		{"认不出的形状当没给", `42`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _ := toAnthropic(t, openAIWithFields(`"stop":`+tc.stop), Options{})
+			raw, present := out["stop_sequences"]
+			if tc.want == nil {
+				if present {
+					t.Fatalf("stop=%s 时不该有 stop_sequences: %v", tc.stop, raw)
+				}
+				return
+			}
+			got, ok := raw.([]any)
+			if !ok || !slices.Equal(got, tc.want) {
+				t.Fatalf("stop_sequences 应为 %v，实际 %v", tc.want, raw)
+			}
+		})
+	}
+}
 
-	t.Run("单个字符串", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"stop":"###"}`, Options{})
-		seqs := out["stop_sequences"].([]any)
-		if len(seqs) != 1 || seqs[0] != "###" {
-			t.Fatalf("单个 stop 转错了: %v", seqs)
-		}
-	})
-
-	t.Run("空数组省略", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"stop":[]}`, Options{})
-		if _, ok := out["stop_sequences"]; ok {
-			t.Fatalf("空 stop 不该出现: %v", out["stop_sequences"])
-		}
-	})
-
-	t.Run("空字符串等于没给", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"stop":""}`, Options{})
-		if _, ok := out["stop_sequences"]; ok {
-			t.Fatalf("空串 stop 不该出现: %v", out["stop_sequences"])
-		}
-	})
-
-	t.Run("认不出的形状当没给", func(t *testing.T) {
-		out, _ := toAnthropic(t, `{"messages":[{"role":"user","content":"hi"}],"stop":42}`, Options{})
-		if _, ok := out["stop_sequences"]; ok {
-			t.Fatalf("数字 stop 不该出现: %v", out["stop_sequences"])
-		}
-	})
+type rejectionCase struct {
+	name  string
+	body  string
+	field string
 }
 
 func TestOpenAIToAnthropicRejectsObservableLoss(t *testing.T) {
-	cases := []struct {
-		name  string
-		body  string
-		field string
-	}{
-		{"n>1", `{"messages":[{"role":"user","content":"hi"}],"n":4}`, "n"},
-		{"presence_penalty", `{"messages":[{"role":"user","content":"hi"}],"presence_penalty":0.5}`, "presence_penalty"},
-		{"frequency_penalty", `{"messages":[{"role":"user","content":"hi"}],"frequency_penalty":-0.5}`, "frequency_penalty"},
-		{"logprobs", `{"messages":[{"role":"user","content":"hi"}],"logprobs":true}`, "logprobs"},
-		{"top_logprobs", `{"messages":[{"role":"user","content":"hi"}],"top_logprobs":3}`, "top_logprobs"},
+	cases := []rejectionCase{
+		{"n>1", openAIWithFields(`"n":4`), "n"},
+		{"presence_penalty", openAIWithFields(`"presence_penalty":0.5`), "presence_penalty"},
+		{"frequency_penalty", openAIWithFields(`"frequency_penalty":-0.5`), "frequency_penalty"},
+		{"logprobs", openAIWithFields(`"logprobs":true`), "logprobs"},
+		{"top_logprobs", openAIWithFields(`"top_logprobs":3`), "top_logprobs"},
 		// json_schema / json_object 已改为翻译（见 TestOpenAIToAnthropicTranslatesResponseFormat）；
 		// 仍拒绝的是认不出的 type 与缺 schema 的 json_schema
-		{"response_format 未知 type", `{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"yaml"}}`, "response_format"},
-		{"json_schema 缺 schema", `{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema"}}`, "response_format.json_schema"},
+		{"response_format 未知 type", openAIWithFields(`"response_format":{"type":"yaml"}`), "response_format"},
+		{"json_schema 缺 schema", openAIWithFields(`"response_format":{"type":"json_schema"}`), "response_format.json_schema"},
 		{"未知 role", `{"messages":[{"role":"user","content":"hi"},{"role":"critic","content":"x"}]}`, "messages[1].role"},
 		{"未知 content 块", `{"messages":[{"role":"user","content":[{"type":"audio","text":"x"}]}]}`, "messages[0].content[].type"},
 		{"助手消息里的图片", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://a/b.png"}}]}]}`, "messages[1].content[].type"},
 		{"图片缺 url", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}`, "messages[0].content[].image_url"},
-		{"工具类型不是 function", `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search","function":{"name":"f"}}]}`, "tools[0].type"},
+		{"工具类型不是 function", openAIWithFields(`"tools":[{"type":"web_search","function":{"name":"f"}}]`), "tools[0].type"},
 		{"工具调用参数不是对象", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"[1,2]"}}]}]}`, "messages[1].tool_calls[0].function.arguments"},
 		{"工具调用没有 id", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{}"}}]}]}`, "messages[1].tool_calls[0].id"},
 		{"历史以助手开头", `{"messages":[{"role":"assistant","content":"我先说一句"}]}`, "messages[0].role"},
 		{"没有任何消息", `{"messages":[{"role":"system","content":"只有系统"}]}`, "messages"},
-		{"tool_choice 认不出", `{"messages":[{"role":"user","content":"hi"}],"tool_choice":"somehow"}`, "tool_choice"},
-		{"tool_choice 形状认不出", `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function"}}`, "tool_choice"},
+		{"tool_choice 认不出", openAIWithFields(`"tool_choice":"somehow"`), "tool_choice"},
+		{"tool_choice 形状认不出", openAIWithFields(`"tool_choice":{"type":"function"}`), "tool_choice"},
 		{"图片源认不出", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"ftp://a/b.png"}}]}]}`, "image_url.url"},
 		{"data URL 缺逗号", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64"}}]}]}`, "image_url.url"},
 		{"data URL 不是 base64", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png,abc"}}]}]}`, "image_url.url"},
@@ -434,9 +430,7 @@ func TestOpenAIToAnthropicTopK(t *testing.T) {
 	if out["top_k"] != float64(40) {
 		t.Fatalf("top_k 应当原样搬过去: %v", out["top_k"])
 	}
-	if len(notes) != 0 {
-		t.Fatalf("搬得过去就不该记账: %v", notes)
-	}
+	requireExactNotes(t, notes)
 }
 
 func TestOpenAIToAnthropicTopKAbsentStaysAbsent(t *testing.T) {
@@ -481,12 +475,11 @@ func TestOpenAIToAnthropicTools(t *testing.T) {
 
 func TestOpenAIToAnthropicToolChoice(t *testing.T) {
 	cases := []struct {
-		name       string
-		choice     string
-		wantType   string
-		wantName   string
-		dropTools  bool
-		wantReject bool
+		name      string
+		choice    string
+		wantType  string
+		wantName  string
+		dropTools bool
 	}{
 		{name: "auto", choice: `"auto"`, wantType: "auto"},
 		{name: "required 对应 any", choice: `"required"`, wantType: "any"},
@@ -501,16 +494,11 @@ func TestOpenAIToAnthropicToolChoice(t *testing.T) {
 				"tool_choice": `+tc.choice+`
 			}`, Options{})
 
-			if _, ok := out["tools"]; tc.dropTools && ok {
-				t.Fatalf("tool_choice:none 应当把 tools 整个丢掉: %v", out["tools"])
+			if _, present := out["tools"]; present == tc.dropTools {
+				t.Fatalf("tool_choice=%s 时 tools 应省略=%v，实际 %v", tc.choice, tc.dropTools, out)
 			}
 			if tc.dropTools {
 				return
-			}
-			if !tc.dropTools {
-				if _, ok := out["tools"]; !ok {
-					t.Fatal("不该丢掉 tools")
-				}
 			}
 			choice := out["tool_choice"].(map[string]any)
 			if choice["type"] != tc.wantType {
@@ -520,6 +508,19 @@ func TestOpenAIToAnthropicToolChoice(t *testing.T) {
 				t.Fatalf("tool_choice.name 应为 %q: %v", tc.wantName, choice)
 			}
 		})
+	}
+}
+
+func requireImageSource(t *testing.T, block, want map[string]any) {
+	t.Helper()
+	source, ok := block["source"].(map[string]any)
+	if block["type"] != "image" || !ok {
+		t.Fatalf("应为带 source 的 image 块: %v", block)
+	}
+	for key, value := range want {
+		if source[key] != value {
+			t.Fatalf("图片 source.%s 应为 %v，实际 %v", key, value, source)
+		}
 	}
 }
 
@@ -536,10 +537,7 @@ func TestOpenAIToAnthropicImages(t *testing.T) {
 		if len(got) != 2 {
 			t.Fatalf("应当有文本与图片两块: %v", got)
 		}
-		source := got[1]["source"].(map[string]any)
-		if source["type"] != "base64" || source["media_type"] != "image/png" || source["data"] != "QUJD" {
-			t.Fatalf("图片源拆错了: %v", source)
-		}
+		requireImageSource(t, got[1], map[string]any{"type": "base64", "media_type": "image/png", "data": "QUJD"})
 		requireNote(t, notes, NoteDroppedImageDetail)
 	})
 
@@ -549,10 +547,7 @@ func TestOpenAIToAnthropicImages(t *testing.T) {
 		}`, Options{})
 
 		got := blocks(t, out, 0)
-		source := got[0]["source"].(map[string]any)
-		if source["type"] != "url" || source["url"] != "https://a/b.png" {
-			t.Fatalf("url 源转错了: %v", source)
-		}
+		requireImageSource(t, got[0], map[string]any{"type": "url", "url": "https://a/b.png"})
 		requireNote(t, notes, NoteImageByURL)
 	})
 }
@@ -570,11 +565,8 @@ func TestOpenAIToAnthropicToolCalls(t *testing.T) {
 		]
 	}`, Options{})
 
-	roles := messageRoles(t, out)
 	// 两条 tool 消息必须并进**同一条** user 消息：逐条转会被"角色必须交替"拒掉
-	if len(roles) != 3 || roles[2] != "user" {
-		t.Fatalf("消息形状不对: %v", roles)
-	}
+	requireRoles(t, out, "user", "assistant", "user")
 
 	assistant := blocks(t, out, 1)
 	if len(assistant) != 2 || assistant[0]["type"] != "tool_use" {
@@ -599,24 +591,26 @@ func TestOpenAIToAnthropicToolCalls(t *testing.T) {
 		t.Fatalf("tool_result 的配对 id 不对: %v", results)
 	}
 	// 这次没有发生任何有损改写，Note 里只该有补 max_tokens 那一条
-	if len(notes) != 1 || notes[0] != NoteDefaultedMaxTokens {
-		t.Fatalf("不该有额外的 Note: %v", notes)
+	requireExactNotes(t, notes, NoteDefaultedMaxTokens)
+}
+
+func openAIToolHistory(question string, following ...string) string {
+	messages := []string{
+		`{"role":"user","content":"` + question + `"}`,
+		`{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"f","arguments":"{}"}}]}`,
 	}
+	return `{"messages":[` + strings.Join(append(messages, following...), ",") + `]}`
+}
+
+func openAIToolResult(content string) string {
+	return `{"role":"tool","tool_call_id":"call_1","content":` + content + `}`
 }
 
 func TestOpenAIToAnthropicToolPairing(t *testing.T) {
 	t.Run("悬空的工具调用补一条失败结果", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查一下"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]}
-			]
-		}`, Options{})
+		out, notes := toAnthropic(t, openAIToolHistory("查一下"), Options{})
 
-		roles := messageRoles(t, out)
-		if len(roles) != 3 || roles[2] != "user" {
-			t.Fatalf("应当补一条 user 消息承接工具结果: %v", roles)
-		}
+		requireRoles(t, out, "user", "assistant", "user")
 		results := blocks(t, out, 2)
 		if results[0]["tool_use_id"] != "call_1" {
 			t.Fatalf("补的结果没对上 id: %v", results[0])
@@ -661,9 +655,7 @@ func TestOpenAIToAnthropicToolPairing(t *testing.T) {
 
 		// 这条 tool 消息会与前一条 user 合并成同一个轮：孤儿结果必须在这之后才被发现，
 		// 只检查"assistant 后面紧跟的那条消息"会让它原样发给上游，上游直接 400
-		if roles := messageRoles(t, out); len(roles) != 1 {
-			t.Fatalf("只剩一条 user: %v", roles)
-		}
+		requireRoles(t, out, "user")
 		got := blocks(t, out, 0)
 		if len(got) != 1 || got[0]["type"] != "text" || got[0]["text"] != "你好" {
 			t.Fatalf("孤儿结果应当被丢掉，文本留下: %v", got)
@@ -681,22 +673,16 @@ func TestOpenAIToAnthropicToolPairing(t *testing.T) {
 		}`, Options{})
 
 		// 这条孤儿结果与前一条 assistant 不同角色，合并不掉；结果被丢掉后整轮不剩内容
-		if roles := messageRoles(t, out); len(roles) != 2 {
-			t.Fatalf("被掏空的那轮应当消失: %v", roles)
-		}
+		requireRoles(t, out, "user", "assistant")
 		requireNote(t, notes, NoteDroppedOrphanToolResult)
 		requireNote(t, notes, NoteDroppedEmptyMessage)
 	})
 
 	t.Run("重复的结果算孤儿", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "tool", "tool_call_id": "call_1", "content": "第一次"},
-				{"role": "tool", "tool_call_id": "call_1", "content": "第二次"}
-			]
-		}`, Options{})
+		out, notes := toAnthropic(t, openAIToolHistory("查",
+			openAIToolResult(`"第一次"`),
+			openAIToolResult(`"第二次"`),
+		), Options{})
 
 		results := blocks(t, out, 2)
 		if len(results) != 1 || results[0]["content"] != "第一次" {
@@ -716,18 +702,14 @@ func TestOpenAIToAnthropicMessageHygiene(t *testing.T) {
 			]
 		}`, Options{})
 
-		if roles := messageRoles(t, out); len(roles) != 1 {
-			t.Fatalf("三条 user 应当合成一条: %v", roles)
-		}
+		requireRoles(t, out, "user")
 		if got := blocks(t, out, 0); len(got) != 3 {
 			t.Fatalf("合并后应当留下三个文本块: %v", got)
 		}
 		// 合并不记账：内容一块不少，被丢掉的是 Anthropic 本来就表示不了的消息边界，
 		// 而连续的 tool 消息每次工具调用都会合并——记了只会淹掉真正有损的那几条
 		requireNoNote(t, notes, NoteDroppedEmptyMessage)
-		if len(notes) != 1 || notes[0] != NoteDefaultedMaxTokens {
-			t.Fatalf("合并本身不该产生 Note: %v", notes)
-		}
+		requireExactNotes(t, notes, NoteDefaultedMaxTokens)
 	})
 
 	t.Run("空文本块丢掉", func(t *testing.T) {
@@ -754,15 +736,7 @@ func TestOpenAIToAnthropicMessageHygiene(t *testing.T) {
 			]}]
 		}`, Options{})
 
-		count := 0
-		for _, n := range notes {
-			if n == NoteDroppedEmptyText {
-				count++
-			}
-		}
-		if count != 1 {
-			t.Fatalf("同一个 Note 应当只出现一次: %v", notes)
-		}
+		requireNoteOnce(t, notes, NoteDroppedEmptyText)
 	})
 
 	t.Run("整条空消息丢掉", func(t *testing.T) {
@@ -775,52 +749,32 @@ func TestOpenAIToAnthropicMessageHygiene(t *testing.T) {
 		}`, Options{})
 
 		// 空助手消息消失后，前后两条 user 变成相邻的——它们只能合并（角色必须交替）
-		if roles := messageRoles(t, out); len(roles) != 1 {
-			t.Fatalf("空助手消息应当消失: %v", roles)
-		}
+		requireRoles(t, out, "user")
 		if got := blocks(t, out, 0); len(got) != 2 {
 			t.Fatalf("两条 user 的文本都要留下: %v", got)
 		}
 		requireNote(t, notes, NoteDroppedEmptyMessage)
 	})
 
-	t.Run("content 是空数组也算空消息", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": []},
-				{"role": "user", "content": "有内容"}
-			]
-		}`, Options{})
-
-		if roles := messageRoles(t, out); len(roles) != 1 {
-			t.Fatalf("空数组消息应当消失: %v", roles)
-		}
-		requireNote(t, notes, NoteDroppedEmptyMessage)
-	})
-
-	t.Run("空白文本的 user 消息也算空消息", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "   "},
-				{"role": "user", "content": "有内容"}
-			]
-		}`, Options{})
-
-		if roles := messageRoles(t, out); len(roles) != 1 {
-			t.Fatalf("空白消息应当消失: %v", roles)
-		}
-		requireNote(t, notes, NoteDroppedEmptyMessage)
-	})
+	for _, tc := range []struct{ name, content string }{
+		{"content 是空数组也算空消息", `[]`},
+		{"空白文本的 user 消息也算空消息", `"   "`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, notes := toAnthropic(t, `{"messages":[
+				{"role":"user","content":`+tc.content+`},
+				{"role":"user","content":"有内容"}
+			]}`, Options{})
+			requireRoles(t, out, "user")
+			requireNote(t, notes, NoteDroppedEmptyMessage)
+		})
+	}
 
 	t.Run("文本排在工具结果之后时要重排", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查一下"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "user", "content": "顺带说一句"},
-				{"role": "tool", "tool_call_id": "call_1", "content": "结果"}
-			]
-		}`, Options{})
+		out, notes := toAnthropic(t, openAIToolHistory("查一下",
+			`{"role": "user", "content": "顺带说一句"}`,
+			openAIToolResult(`"结果"`),
+		), Options{})
 
 		// 中间那条 user 文本与后面的 tool 消息会被合并成一条 user 消息
 		results := blocks(t, out, 2)
@@ -834,87 +788,58 @@ func TestOpenAIToAnthropicMessageHygiene(t *testing.T) {
 	})
 
 	t.Run("本来就合规的顺序不记账", func(t *testing.T) {
-		_, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查一下"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "tool", "tool_call_id": "call_1", "content": "结果"}
-			]
-		}`, Options{})
+		_, notes := toAnthropic(t, openAIToolHistory("查一下",
+			openAIToolResult(`"结果"`),
+		), Options{})
 
 		requireNoNote(t, notes, NoteReorderedToolResult)
 	})
 }
 
 func TestOpenAIToAnthropicFlattensToolResultParts(t *testing.T) {
-	t.Run("纯文本块数组压成字符串", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查图"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "第一段"}, {"type": "text", "text": "第二段"}]}
-			]
-		}`, Options{})
-
+	resultContent := func(t *testing.T, parts string) (any, []Note) {
+		t.Helper()
+		body := openAIToolHistory("查图", openAIToolResult(parts))
+		out, notes := toAnthropic(t, body, Options{})
 		results := blocks(t, out, 2)
-		if results[0]["content"] != "第一段第二段" {
-			t.Fatalf("工具结果的块数组应当压成字符串: %v", results[0]["content"])
+		if len(results) != 1 || results[0]["type"] != "tool_result" {
+			t.Fatalf("应有一条工具结果: %v", results)
+		}
+		return results[0]["content"], notes
+	}
+
+	t.Run("纯文本块数组压成字符串", func(t *testing.T) {
+		content, notes := resultContent(t, `[{"type":"text","text":"第一段"},{"type":"text","text":"第二段"}]`)
+		if content != "第一段第二段" {
+			t.Fatalf("工具结果的块数组应当压成字符串: %v", content)
 		}
 		// 压平是纯结构（一个字不少），不记账
 		requireNoNote(t, notes, NoteDroppedEmptyMessage)
-		if len(notes) != 1 || notes[0] != NoteDefaultedMaxTokens {
-			t.Fatalf("压平不该产生 Note: %v", notes)
-		}
+		requireExactNotes(t, notes, NoteDefaultedMaxTokens)
 	})
 
-	t.Run("夹图片的工具结果搬成 image 块", func(t *testing.T) {
-		// Anthropic 的 tool_result.content 本就收 image 块——曾经"索性一并拒绝"，
-		// 拒的是双方协议都装得下的东西
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查图"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "tool", "tool_call_id": "call_1", "content": [
-					{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
-				]}
-			]
-		}`, Options{})
-		results := blocks(t, out, 2)
-		content, ok := results[0]["content"].([]any)
-		if !ok || len(content) != 1 {
-			t.Fatalf("工具结果应搬成块数组: %v", results[0]["content"])
-		}
-		img := content[0].(map[string]any)
-		if img["type"] != "image" {
-			t.Fatalf("应搬成 image 块: %v", img)
-		}
-		src := img["source"].(map[string]any)
-		if src["type"] != "base64" || src["media_type"] != "image/png" || src["data"] != "QUJD" {
-			t.Fatalf("data URL 应拆回 base64 源: %v", src)
-		}
-		requireNote(t, notes, NoteCarriedToolResultImage)
-	})
-
-	t.Run("https 源搬成 url 图片块并记账", func(t *testing.T) {
-		out, notes := toAnthropic(t, `{
-			"messages": [
-				{"role": "user", "content": "查图"},
-				{"role": "assistant", "tool_calls": [{"id": "call_1", "function": {"name": "f", "arguments": "{}"}}]},
-				{"role": "tool", "tool_call_id": "call_1", "content": [
-					{"type": "image_url", "image_url": {"url": "https://example.com/shot.png"}}
-				]}
-			]
-		}`, Options{})
-		results := blocks(t, out, 2)
-		content := results[0]["content"].([]any)
-		img := content[0].(map[string]any)
-		src := img["source"].(map[string]any)
-		if src["type"] != "url" || src["url"] != "https://example.com/shot.png" {
-			t.Fatalf("https 源应搬成 url 图片块: %v", src)
-		}
-		requireNote(t, notes, NoteCarriedToolResultImage)
-		requireNote(t, notes, NoteImageByURL)
-	})
+	// Anthropic 的 tool_result.content 本就收 image 块——曾经"索性一并拒绝"，
+	// 拒的是双方协议都装得下的东西
+	for _, tc := range []struct {
+		name, url string
+		source    map[string]any
+	}{
+		{"夹图片的工具结果搬成 image 块", "data:image/png;base64,QUJD", map[string]any{"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+		{"https 源搬成 url 图片块并记账", "https://example.com/shot.png", map[string]any{"type": "url", "url": "https://example.com/shot.png"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, notes := resultContent(t, `[{"type":"image_url","image_url":{"url":"`+tc.url+`"}}]`)
+			parts, ok := content.([]any)
+			if !ok || len(parts) != 1 {
+				t.Fatalf("工具结果应搬成单个图片块: %v", content)
+			}
+			requireImageSource(t, parts[0].(map[string]any), tc.source)
+			requireNote(t, notes, NoteCarriedToolResultImage)
+			if tc.source["type"] == "url" {
+				requireNote(t, notes, NoteImageByURL)
+			}
+		})
+	}
 
 	t.Run("system 里夹图片也拒绝", func(t *testing.T) {
 		rejected(t, `{
@@ -957,9 +882,7 @@ func TestAnthropicToOpenAIBasic(t *testing.T) {
 	if len(stop) != 1 || stop[0] != "###" {
 		t.Fatalf("stop_sequences 转错了: %v", stop)
 	}
-	if len(notes) != 0 {
-		t.Fatalf("这次不该有任何有损改写: %v", notes)
-	}
+	requireExactNotes(t, notes)
 }
 
 func TestAnthropicToOpenAIStringContent(t *testing.T) {
@@ -1016,41 +939,43 @@ func TestAnthropicToOpenAIContentShapes(t *testing.T) {
 }
 
 func TestAnthropicToOpenAISystemShapes(t *testing.T) {
+	withSystem := func(system string) string {
+		return anthropicWithFields(`"system":` + system)
+	}
 	t.Run("块数组形式", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"system": [{"type": "text", "text": "第一段"}, {"type": "text", "text": "第二段"}],
-			"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-		}`)
-		messages := out["messages"].([]any)
-		if messages[0].(map[string]any)["content"] != "第一段第二段" {
-			t.Fatalf("system 块数组没拼对: %v", messages[0])
+		out, _ := toOpenAI(t, withSystem(`[{"type":"text","text":"第一段"},{"type":"text","text":"第二段"}]`))
+		if first := messageAt(t, out, 0); first["content"] != "第一段第二段" {
+			t.Fatalf("system 块数组没拼对: %v", first)
 		}
 	})
 
 	t.Run("空白 system 不产生消息", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"system": "   ",
-			"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-		}`)
-		messages := out["messages"].([]any)
-		if len(messages) != 1 {
-			t.Fatalf("空白 system 不该产生消息: %v", messages)
-		}
+		out, _ := toOpenAI(t, withSystem(`"   "`))
+		requireRoles(t, out, "user")
 	})
 
-	t.Run("system 里的非文本块直接拒绝", func(t *testing.T) {
-		rejectedReverse(t, `{
-			"max_tokens": 10,
-			"system": [{"type": "image", "source": {"type": "url", "url": "https://a/b.png"}}],
-			"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-		}`, "system")
-	})
+	for _, tc := range []struct{ name, system string }{
+		{"system 里的非文本块直接拒绝", `[{"type":"image","source":{"type":"url","url":"https://a/b.png"}}]`},
+		{"system 形状不对", `42`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejectedReverse(t, withSystem(tc.system), "system")
+		})
+	}
+}
 
-	t.Run("system 形状不对", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens": 10, "system": 42, "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}`, "system")
-	})
+const pngBlock = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}`
+
+func requireTextAndPNG(t *testing.T, msg map[string]any, text string) {
+	t.Helper()
+	parts := contentBlocks(t, msg)
+	if len(parts) != 2 || parts[0]["type"] != "text" || parts[0]["text"] != text {
+		t.Fatalf("应为文本 %q 和图片两块: %v", text, parts)
+	}
+	image, ok := parts[1]["image_url"].(map[string]any)
+	if parts[1]["type"] != "image_url" || !ok || image["url"] != "data:image/png;base64,QUJD" {
+		t.Fatalf("第二块应还原成 PNG data URL: %v", parts[1])
+	}
 }
 
 func TestAnthropicToOpenAISystemMessage(t *testing.T) {
@@ -1075,9 +1000,7 @@ func TestAnthropicToOpenAISystemMessage(t *testing.T) {
 		if mid["role"] != "system" || mid["content"] != "现在开始只回一个字" {
 			t.Fatalf("中途的 system 没搬对: %v", mid)
 		}
-		if len(notes) != 0 {
-			t.Fatalf("无损搬运不该记账: %v", notes)
-		}
+		requireExactNotes(t, notes)
 	})
 
 	t.Run("system 里的思考块丢掉并记账", func(t *testing.T) {
@@ -1106,24 +1029,10 @@ func TestAnthropicToOpenAISystemMessage(t *testing.T) {
 	})
 
 	t.Run("system 里的图片照搬", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [{"role": "system", "content": [
-				{"type": "text", "text": "看这张图"},
-				{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
-			]}]
-		}`)
-		parts := out["messages"].([]any)[0].(map[string]any)["content"].([]any)
-		if len(parts) != 2 {
-			t.Fatalf("文本与图片各一份: %v", parts)
-		}
-		if parts[0].(map[string]any)["type"] != "text" {
-			t.Fatalf("文本块该在最前: %v", parts[0])
-		}
-		url := parts[1].(map[string]any)["image_url"].(map[string]any)["url"]
-		if url != "data:image/png;base64,QUJD" {
-			t.Fatalf("图片没还原成 data URL: %v", url)
-		}
+		out, _ := toOpenAI(t, anthropicHistory(
+			`{"role":"system","content":[{"type":"text","text":"看这张图"},`+pngBlock+`]}`,
+		))
+		requireTextAndPNG(t, messageAt(t, out, 0), "看这张图")
 	})
 
 	t.Run("system 里的坏图片拒绝", func(t *testing.T) {
@@ -1154,25 +1063,10 @@ func TestAnthropicToOpenAIMaxTokens(t *testing.T) {
 
 func TestAnthropicToOpenAIUserBlocks(t *testing.T) {
 	t.Run("图片 base64 还原成 data URL", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [{"role": "user", "content": [
-				{"type": "text", "text": "看这张"},
-				{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
-			]}]
-		}`)
-		messages := out["messages"].([]any)
-		content := messages[0].(map[string]any)["content"].([]any)
-		if len(content) != 2 {
-			t.Fatalf("应当是文本 + 图片两块: %v", content)
-		}
-		if content[0].(map[string]any)["text"] != "看这张" {
-			t.Fatalf("文本块不对: %v", content[0])
-		}
-		url := content[1].(map[string]any)["image_url"].(map[string]any)["url"]
-		if url != "data:image/png;base64,QUJD" {
-			t.Fatalf("data URL 没拼回来: %v", url)
-		}
+		out, _ := toOpenAI(t, anthropicHistory(
+			`{"role":"user","content":[{"type":"text","text":"看这张"},`+pngBlock+`]}`,
+		))
+		requireTextAndPNG(t, messageAt(t, out, 0), "看这张")
 	})
 
 	t.Run("图片 url 源原样带过", func(t *testing.T) {
@@ -1224,9 +1118,7 @@ func TestAnthropicToOpenAIUserBlocks(t *testing.T) {
 			t.Fatalf("多个文本块应当并成一段: %v", messages[0])
 		}
 		// 纯结构拼接，不记账
-		if len(notes) != 0 {
-			t.Fatalf("拼接不该产生 Note: %v", notes)
-		}
+		requireExactNotes(t, notes)
 	})
 }
 
@@ -1269,119 +1161,74 @@ func TestAnthropicToOpenAIToolResults(t *testing.T) {
 	requireNote(t, notes, NotePrefixedToolError)
 }
 
+func anthropicToolHistory(name string, userBlocks ...string) string {
+	return anthropicHistory(
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"`+name+`","input":{}}]}`,
+		`{"role":"user","content":[`+strings.Join(userBlocks, ",")+`]}`,
+	)
+}
+
 func TestAnthropicToOpenAIToolResultImage(t *testing.T) {
 	// 工具返回的截图搬成 OpenAI 的 image_url 块（tool 消息 content 支持块数组，
 	// 2025 起）。曾经按"正文只有字符串"整份拒绝——该前提已过期，拒收双方协议
 	// 都装得下的东西等于让路由器换掉本来服务得了的上游
-	out, notes := toOpenAI(t, `{
-		"max_tokens": 10,
-		"messages": [
-			{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "shot", "input": {}}]},
-			{"role": "user", "content": [
-				{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
-					{"type": "text", "text": "截好了"},
-					{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
-				]}
-			]}
-		]
-	}`)
-	messages := out["messages"].([]any)
-	tool := messages[1].(map[string]any)
-	if tool["role"] != "tool" {
-		t.Fatalf("第二条应是 tool 消息: %v", messages)
-	}
-	parts, ok := tool["content"].([]any)
-	if !ok || len(parts) != 2 {
-		t.Fatalf("工具结果应搬成两块（text + image_url）: %v", tool["content"])
-	}
-	first := parts[0].(map[string]any)
-	if first["type"] != "text" || first["text"] != "截好了" {
-		t.Fatalf("首块应是原文 text: %v", first)
-	}
-	second := parts[1].(map[string]any)
-	if second["type"] != "image_url" {
-		t.Fatalf("次块应是 image_url: %v", second)
-	}
-	url := second["image_url"].(map[string]any)["url"].(string)
-	if url != "data:image/png;base64,QUJD" {
-		t.Fatalf("base64 源应拼成 data URL: %q", url)
-	}
+	out, notes := toOpenAI(t, anthropicToolHistory("shot",
+		`{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"截好了"},`+pngBlock+`]}`,
+	))
+	requireRoles(t, out, "assistant", "tool")
+	requireTextAndPNG(t, messageAt(t, out, 1), "截好了")
 	requireNote(t, notes, NoteCarriedToolResultImage)
 }
 
 func TestAnthropicToOpenAIToolResultImageWithError(t *testing.T) {
-	// is_error + 图：前缀拼进首个 text 块，图片块不受影响
-	out, notes := toOpenAI(t, `{
-		"max_tokens": 10,
-		"messages": [
-			{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "shot", "input": {}}]},
-			{"role": "user", "content": [
-				{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": [
-					{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
-				]}
-			]}
-		]
-	}`)
-	messages := out["messages"].([]any)
-	parts := messages[1].(map[string]any)["content"].([]any)
-	first := parts[0].(map[string]any)
-	if first["type"] != "text" || first["text"] != toolErrorPrefix {
-		t.Fatalf("无 text 块时应插入纯前缀块: %v", first)
-	}
-	if parts[1].(map[string]any)["type"] != "image_url" {
-		t.Fatalf("图片块应原样保留: %v", parts[1])
-	}
+	// is_error + 图：没有文本时插入纯前缀块，图片块不受影响
+	out, notes := toOpenAI(t, anthropicToolHistory("shot",
+		`{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":[`+pngBlock+`]}`,
+	))
+	requireRoles(t, out, "assistant", "tool")
+	requireTextAndPNG(t, messageAt(t, out, 1), toolErrorPrefix)
 	requireNote(t, notes, NotePrefixedToolError)
 	requireNote(t, notes, NoteCarriedToolResultImage)
 }
 
 func TestAnthropicToOpenAIToolResultDocumentStillRejected(t *testing.T) {
 	// document / search_result 在 OpenAI 侧没有对应物：丢了模型就瞎了，仍拒绝
-	rejectedReverse(t, `{
-		"max_tokens": 10,
-		"messages": [
-			{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}]},
-			{"role": "user", "content": [
-				{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
-					{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}}
-				]}
-			]}
+	rejectedReverse(t, anthropicToolHistory("f", `{
+		"type":"tool_result","tool_use_id":"toolu_1","content":[
+			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}
 		]
-	}`, "tool_result.content")
+	}`), "tool_result.content")
 }
 
 func TestAnthropicToOpenAIToolResultOrder(t *testing.T) {
+	const result = `{"type":"tool_result","tool_use_id":"toolu_1","content":"结果"}`
 	t.Run("文本排在结果之前时要重排", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}]},
-				{"role": "user", "content": [
-					{"type": "text", "text": "顺带说一句"},
-					{"type": "tool_result", "tool_use_id": "toolu_1", "content": "结果"}
-				]}
-			]
-		}`)
-		messages := out["messages"].([]any)
+		out, notes := toOpenAI(t, anthropicToolHistory("f", `{"type":"text","text":"顺带说一句"}`, result))
 		// tool 消息要紧接着 tool_calls，中间不能夹一条 user 文本消息
-		if messages[1].(map[string]any)["role"] != "tool" {
-			t.Fatalf("tool 消息应当排在前面: %v", messages)
-		}
-		if messages[2].(map[string]any)["content"] != "顺带说一句" {
-			t.Fatalf("文本应当跟在后面: %v", messages[2])
+		requireRoles(t, out, "assistant", "tool", "user")
+		if msg := messageAt(t, out, 2); msg["content"] != "顺带说一句" {
+			t.Fatalf("文本应当跟在后面: %v", msg)
 		}
 		requireNote(t, notes, NoteReorderedToolResult)
 	})
 
 	t.Run("本来就合规的顺序不记账", func(t *testing.T) {
-		_, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}]},
-				{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "结果"}]}
-			]
-		}`)
+		_, notes := toOpenAI(t, anthropicToolHistory("f", result))
 		requireNoNote(t, notes, NoteReorderedToolResult)
+	})
+
+	t.Run("空白与思考块不触发重排，图片触发重排", func(t *testing.T) {
+		out, notes := toOpenAI(t, anthropicToolHistory("f",
+			`{"type":"text","text":" "}`,
+			`{"type":"thinking","thinking":"思考"}`,
+			result,
+		))
+		requireRoles(t, out, "assistant", "tool")
+		requireExactNotes(t, notes, NoteDroppedEmptyText, NoteDroppedThinking)
+
+		out, notes = toOpenAI(t, anthropicToolHistory("f", pngBlock, result))
+		requireRoles(t, out, "assistant", "tool", "user")
+		requireExactNotes(t, notes, NoteReorderedToolResult)
 	})
 
 	t.Run("工具结果内容形状不对", func(t *testing.T) {
@@ -1392,34 +1239,26 @@ func TestAnthropicToOpenAIToolResultOrder(t *testing.T) {
 	})
 
 	t.Run("工具结果没带 content 时为空串", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}]},
-				{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		if messages[1].(map[string]any)["content"] != "" {
-			t.Fatalf("缺 content 应当是空串: %v", messages[1])
+		out, _ := toOpenAI(t, anthropicToolHistory("f", `{"type":"tool_result","tool_use_id":"toolu_1"}`))
+		if msg := messageAt(t, out, 1); msg["content"] != "" {
+			t.Fatalf("缺 content 应当是空串: %v", msg)
 		}
 	})
 }
 
 func TestAnthropicToOpenAIAssistantBlocks(t *testing.T) {
+	withAssistant := func(prompt string, blocks ...string) string {
+		return anthropicHistory(
+			`{"role":"user","content":[{"type":"text","text":"`+prompt+`"}]}`,
+			`{"role":"assistant","content":[`+strings.Join(blocks, ",")+`]}`,
+		)
+	}
 	t.Run("正文与工具调用并存", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "查"}]},
-				{"role": "assistant", "content": [
-					{"type": "text", "text": "我查一下"},
-					{"type": "tool_use", "id": "toolu_1", "name": "f", "input": {"a": 1}}
-				]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		assistant := messages[1].(map[string]any)
+		out, notes := toOpenAI(t, withAssistant("查",
+			`{"type":"text","text":"我查一下"}`,
+			`{"type":"tool_use","id":"toolu_1","name":"f","input":{"a": 1}}`,
+		))
+		assistant := messageAt(t, out, 1)
 		if assistant["content"] != "我查一下" {
 			t.Fatalf("正文没带过去: %v", assistant)
 		}
@@ -1430,98 +1269,58 @@ func TestAnthropicToOpenAIAssistantBlocks(t *testing.T) {
 	})
 
 	t.Run("工具调用缺 input 时落成空对象", func(t *testing.T) {
-		out, _ := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "查"}]},
-				{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "f"}]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		args := messages[1].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"]
-		if args != "{}" {
+		out, _ := toOpenAI(t, withAssistant("查", `{"type":"tool_use","id":"toolu_1","name":"f"}`))
+		calls := messageAt(t, out, 1)["tool_calls"].([]any)
+		if args := calls[0].(map[string]any)["function"].(map[string]any)["arguments"]; args != "{}" {
 			t.Fatalf("缺 input 应当是 {}: %v", args)
 		}
 	})
 
-	t.Run("思考块丢掉并记账", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "想一下"}]},
-				{"role": "assistant", "content": [
-					{"type": "thinking", "thinking": "心里话", "signature": "sig"},
-					{"type": "text", "text": "答案"}
-				]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		if messages[1].(map[string]any)["content"] != "答案" {
-			t.Fatalf("思考块不该进正文: %v", messages[1])
-		}
-		requireNote(t, notes, NoteDroppedThinking)
-	})
-
-	t.Run("红acted 思考块也算思考块", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "想一下"}]},
-				{"role": "assistant", "content": [{"type": "redacted_thinking", "data": "xxx"}]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		if len(messages) != 1 {
-			t.Fatalf("只剩思考块的助手消息应当整条消失: %v", messages)
-		}
-		requireNote(t, notes, NoteDroppedThinking)
-		requireNote(t, notes, NoteDroppedEmptyMessage)
-	})
-
-	t.Run("user 轮里的思考块丢掉、文本留下", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [{"role": "user", "content": [
-				{"type": "thinking", "thinking": "冒出来的", "signature": "sig"},
-				{"type": "text", "text": "真问题"}
-			]}]
-		}`)
-		messages := out["messages"].([]any)
-		if len(messages) != 1 || messages[0].(map[string]any)["content"] != "真问题" {
-			t.Fatalf("思考块不该进正文: %v", messages)
-		}
-		requireNote(t, notes, NoteDroppedThinking)
-	})
-
-	t.Run("空助手消息丢掉", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "问题"}]},
-				{"role": "assistant", "content": []}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		if len(messages) != 1 {
-			t.Fatalf("空助手消息应当消失: %v", messages)
-		}
-		requireNote(t, notes, NoteDroppedEmptyMessage)
-	})
-
-	t.Run("空白文本的助手块丢掉", func(t *testing.T) {
-		out, notes := toOpenAI(t, `{
-			"max_tokens": 10,
-			"messages": [
-				{"role": "user", "content": [{"type": "text", "text": "问题"}]},
-				{"role": "assistant", "content": [{"type": "text", "text": "  "}, {"type": "text", "text": "答案"}]}
-			]
-		}`)
-		messages := out["messages"].([]any)
-		if messages[1].(map[string]any)["content"] != "答案" {
-			t.Fatalf("空白块该丢、文本该留: %v", messages[1])
-		}
-		requireNote(t, notes, NoteDroppedEmptyText)
-	})
+	for _, tc := range []struct {
+		name, body string
+		roles      []string
+		wantText   string
+		notes      []Note
+	}{
+		{
+			"思考块丢掉并记账",
+			withAssistant("想一下", `{"type":"thinking","thinking":"心里话","signature":"sig"}`, `{"type":"text","text":"答案"}`),
+			[]string{"user", "assistant"}, "答案", []Note{NoteDroppedThinking},
+		},
+		{
+			"红acted 思考块也算思考块",
+			withAssistant("想一下", `{"type":"redacted_thinking","data":"xxx"}`),
+			[]string{"user"}, "想一下", []Note{NoteDroppedThinking, NoteDroppedEmptyMessage},
+		},
+		{
+			"user 轮里的思考块丢掉、文本留下",
+			anthropicHistory(`{"role":"user","content":[
+				{"type":"thinking","thinking":"冒出来的","signature":"sig"},
+				{"type":"text","text":"真问题"}
+			]}`),
+			[]string{"user"}, "真问题", []Note{NoteDroppedThinking},
+		},
+		{
+			"空助手消息丢掉", withAssistant("问题"),
+			[]string{"user"}, "问题", []Note{NoteDroppedEmptyMessage},
+		},
+		{
+			"空白文本的助手块丢掉",
+			withAssistant("问题", `{"type":"text","text":"  "}`, `{"type":"text","text":"答案"}`),
+			[]string{"user", "assistant"}, "答案", []Note{NoteDroppedEmptyText},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, notes := toOpenAI(t, tc.body)
+			requireRoles(t, out, tc.roles...)
+			if last := messageAt(t, out, len(tc.roles)-1); last["content"] != tc.wantText {
+				t.Fatalf("末条正文应为 %q，实际 %v", tc.wantText, last)
+			}
+			for _, note := range tc.notes {
+				requireNote(t, notes, note)
+			}
+		})
+	}
 }
 
 func TestAnthropicToOpenAITools(t *testing.T) {
@@ -1566,11 +1365,7 @@ func TestAnthropicToOpenAIToolChoice(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, _ := toOpenAI(t, `{
-				"max_tokens": 10,
-				"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
-				"tool_choice": `+tc.choice+`
-			}`)
+			out, _ := toOpenAI(t, anthropicWithFields(`"tool_choice":`+tc.choice))
 			if tc.want == "auto" || tc.want == "none" {
 				if out["tool_choice"] != tc.want {
 					t.Fatalf("tool_choice 应为 %q: %v", tc.want, out["tool_choice"])
@@ -1581,6 +1376,96 @@ func TestAnthropicToOpenAIToolChoice(t *testing.T) {
 			if got["type"] != "function" || got["function"].(map[string]any)["name"] != "f" {
 				t.Fatalf("指定函数转错了: %v", got)
 			}
+		})
+	}
+}
+
+func TestAnthropicToOpenAIOutputFormat(t *testing.T) {
+	const schema = `{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}},"required":["id"],"additionalProperties":false}`
+	const format = `{"type":"json_schema","schema":` + schema + `}`
+	for _, tc := range []struct {
+		name, fields string
+		stream       bool
+	}{
+		{"output_config.format", `"output_config":{"format":` + format + `}`, false},
+		{"output_format", `"output_format":` + format, false},
+		{"流式请求带其他配置", `"stream":true,"output_config":{"effort":"high","format":` + format + `}`, true},
+		{"旧格式与其他配置共存", `"output_config":{"effort":"low"},"output_format":` + format, false},
+		{"新格式与空旧字段共存", `"output_config":{"format":` + format + `},"output_format":null`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, notes, err := AnthropicRequestToOpenAI([]byte(anthropicWithFields(tc.fields)), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := decode(t, body)
+			rf, _ := out["response_format"].(map[string]any)
+			js, _ := rf["json_schema"].(map[string]any)
+			if rf["type"] != "json_schema" || js["name"] != "response" || js["strict"] != true {
+				t.Fatalf("应要求 OpenAI 严格遵守 JSON Schema: %s", body)
+			}
+			if got := gjson.GetBytes(body, "response_format.json_schema.schema").Raw; got != schema {
+				t.Fatalf("Schema 约束或大整数被改写: %s", body)
+			}
+			if tc.stream {
+				opts, _ := out["stream_options"].(map[string]any)
+				if out["stream"] != true || opts["include_usage"] != true {
+					t.Fatalf("格式转换不应影响流式用量: %s", body)
+				}
+			}
+			for _, key := range []string{"output_config", "output_format", "effort"} {
+				if _, ok := out[key]; ok {
+					t.Fatalf("不应透传 %s: %s", key, body)
+				}
+			}
+			requireExactNotes(t, notes, NoteTranslatedOutputFormat)
+		})
+	}
+}
+
+func TestAnthropicToOpenAIRejectsOutputFormat(t *testing.T) {
+	const valid = `{"type":"json_schema","schema":{"type":"object"}}`
+	for _, tc := range []struct{ name, fields, field string }{
+		{"配置不是对象", `"output_config":[]`, "output_config"},
+		{"格式不是对象", `"output_config":{"format":"json_schema"}`, "output_config.format"},
+		{"缺少类型", `"output_config":{"format":{"schema":{}}}`, "output_config.format.type"},
+		{"未知类型", `"output_config":{"format":{"type":"yaml"}}`, "output_config.format.type"},
+		{"缺少 Schema", `"output_config":{"format":{"type":"json_schema"}}`, "output_config.format.schema"},
+		{"Schema 为 null", `"output_config":{"format":{"type":"json_schema","schema":null}}`, "output_config.format.schema"},
+		{"Schema 不是对象", `"output_config":{"format":{"type":"json_schema","schema":[]}}`, "output_config.format.schema"},
+		{"旧格式类型未知", `"output_format":{"type":"unknown"}`, "output_format.type"},
+		{"旧格式缺少 Schema", `"output_format":{"type":"json_schema"}`, "output_format.schema"},
+		{"新旧约束冲突", `"output_config":{"format":` + valid + `},"output_format":{"type":"json_schema","schema":{"type":"object","required":["id"]}}`, "output_format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, notes, err := AnthropicRequestToOpenAI([]byte(anthropicWithFields(tc.fields)), Options{})
+			assertUnsupported(t, err, tc.field)
+			if body != nil || notes != nil {
+				t.Fatalf("拒绝时不能返回可派发的请求或转换记录: %s %v", body, notes)
+			}
+		})
+	}
+}
+
+func TestAnthropicToOpenAINoOutputFormat(t *testing.T) {
+	const fields = `"stream":true,"top_k":40`
+	want, wantNotes := toOpenAI(t, anthropicWithFields(fields))
+	if _, ok := want["response_format"]; ok {
+		t.Fatalf("普通请求不应添加格式约束: %v", want)
+	}
+	requireExactNotes(t, wantNotes, NoteDroppedTopK)
+	for _, extra := range []string{
+		`"output_config":null`,
+		`"output_config":{}`,
+		`"output_config":{"effort":"high","future_option":true}`,
+		`"output_config":{"format":null},"output_format":null`,
+	} {
+		t.Run(extra, func(t *testing.T) {
+			got, notes := toOpenAI(t, anthropicWithFields(fields+","+extra))
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("非格式配置不应改变请求：期望 %v，实际 %v", want, got)
+			}
+			requireExactNotes(t, notes, wantNotes...)
 		})
 	}
 }
@@ -1605,59 +1490,47 @@ func TestAnthropicToOpenAIDroppedFields(t *testing.T) {
 	requireNote(t, notes, NoteDroppedMetadata)
 }
 
+func TestAnthropicToOpenAIRoleSpecificBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		role, block, reason string
+	}{
+		{"system", "tool_result", `unsupported content block "tool_result" in a system message`},
+		{"user", "tool_removal", `unsupported content block "tool_removal"`},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			body := anthropicHistory(`{"role":"` + tc.role + `","content":[{"type":"` + tc.block + `"}]}`)
+			_, _, err := AnthropicRequestToOpenAI([]byte(body), Options{})
+			unsupported := assertUnsupported(t, err, "messages[0].content[].type")
+			if got := unsupported.Reason; got != tc.reason {
+				t.Fatalf("拒绝原因应为 %q，实际 %q", tc.reason, got)
+			}
+		})
+	}
+}
+
 func TestAnthropicToOpenAIRejects(t *testing.T) {
-	base := `{"max_tokens": 10, "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}`
-
-	t.Run("整份请求不是 JSON", func(t *testing.T) {
-		rejectedReverse(t, `{`, "body")
-	})
-
-	t.Run("未知角色", func(t *testing.T) {
+	for _, tc := range []rejectionCase{
+		{"整份请求不是 JSON", `{`, "body"},
 		// tool 是 OpenAI 的角色，Anthropic 侧没有；system 不在此列——它搬得过去
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"tool","content":[{"type":"text","text":"x"}]}]}`, "messages[0].role")
-	})
-
-	t.Run("未知内容块", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"document","source":{}}]}]}`, "messages[0].content[].type")
-	})
-
-	t.Run("助手消息里的未知块", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"document"}]}]}`, "messages[1].content[].type")
-	})
-
-	t.Run("图片缺 source", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image"}]}]}`, "image.source")
-	})
-
-	t.Run("base64 图片缺字段", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}]}`, "image.source")
-	})
-
-	t.Run("url 图片缺 url", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url"}}]}]}`, "image.source")
-	})
-
-	t.Run("图片源类型认不出", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"file","url":"x"}}]}]}`, "image.source.type")
-	})
-
-	t.Run("tool_choice 类型认不出", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tool_choice":{"type":"whatever"}}`, "tool_choice.type")
-	})
-
-	t.Run("tool_choice 指定函数却没给名字", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tool_choice":{"type":"tool"}}`, "tool_choice.name")
-	})
-
-	t.Run("没有消息", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[]}`, "messages")
-	})
-
-	t.Run("消息都转没了", func(t *testing.T) {
-		rejectedReverse(t, `{"max_tokens":10,"messages":[{"role":"user","content":[]}]}`, "messages")
-	})
-
-	_ = base
+		{"未知角色", anthropicHistory(`{"role":"tool","content":[{"type":"text","text":"x"}]}`), "messages[0].role"},
+		{"未知内容块", anthropicHistory(`{"role":"user","content":[{"type":"document","source":{}}]}`), "messages[0].content[].type"},
+		{"助手消息里的未知块", anthropicHistory(
+			`{"role":"user","content":[{"type":"text","text":"hi"}]}`,
+			`{"role":"assistant","content":[{"type":"document"}]}`,
+		), "messages[1].content[].type"},
+		{"图片缺 source", anthropicHistory(`{"role":"user","content":[{"type":"image"}]}`), "image.source"},
+		{"base64 图片缺字段", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}`), "image.source"},
+		{"url 图片缺 url", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"url"}}]}`), "image.source"},
+		{"图片源类型认不出", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"file","url":"x"}}]}`), "image.source.type"},
+		{"tool_choice 类型认不出", anthropicWithFields(`"tool_choice":{"type":"whatever"}`), "tool_choice.type"},
+		{"tool_choice 指定函数却没给名字", anthropicWithFields(`"tool_choice":{"type":"tool"}`), "tool_choice.name"},
+		{"没有消息", anthropicHistory(), "messages"},
+		{"消息都转没了", anthropicHistory(`{"role":"user","content":[]}`), "messages"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejectedReverse(t, tc.body, tc.field)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,22 +1618,16 @@ func TestTranslatorBothWays(t *testing.T) {
 
 func TestAnthropicRequestToOpenAIStreamOptions(t *testing.T) {
 	// Anthropic 的流一定带 usage，OpenAI 的默认不带：不主动要，token 全记成 0
-	out, _, err := AnthropicRequestToOpenAI([]byte(`{"model":"m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`), Options{})
-	if err != nil {
-		t.Fatalf("转换失败: %v", err)
-	}
-	opts, ok := decode(t, out)["stream_options"].(map[string]any)
+	out, _ := toOpenAI(t, anthropicWithFields(`"model":"m","stream":true`))
+	opts, ok := out["stream_options"].(map[string]any)
 	if !ok || opts["include_usage"] != true {
-		t.Fatalf("流式请求应当注入 include_usage: %s", out)
+		t.Fatalf("流式请求应当注入 include_usage: %v", out)
 	}
 
 	// 非流式不注入：多带一个字段就可能让挑剔的上游 400
-	out, _, err = AnthropicRequestToOpenAI([]byte(`{"model":"m","max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`), Options{})
-	if err != nil {
-		t.Fatalf("转换失败: %v", err)
-	}
-	if _, ok := decode(t, out)["stream_options"]; ok {
-		t.Fatalf("非流式不该注入 stream_options: %s", out)
+	out, _ = toOpenAI(t, anthropicWithFields(`"model":"m"`))
+	if _, ok := out["stream_options"]; ok {
+		t.Fatalf("非流式不该注入 stream_options: %v", out)
 	}
 }
 
@@ -1855,15 +1722,7 @@ func TestAnthropicToOpenAIToolChangeInlineIdempotent(t *testing.T) {
 	if tools := out["tools"].([]any); len(tools) != 1 {
 		t.Fatalf("重发的定义不该重复进工具表: %v", tools)
 	}
-	count := 0
-	for _, n := range notes {
-		if n == NoteMergedToolDefinition {
-			count++
-		}
-	}
-	if count != 1 {
-		t.Fatalf("merged_tool_definition 应当只记一次: %v", notes)
-	}
+	requireNoteOnce(t, notes, NoteMergedToolDefinition)
 }
 
 func TestAnthropicToOpenAIToolChangeTopLevelWins(t *testing.T) {

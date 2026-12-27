@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -705,6 +705,7 @@ it('manual overview refresh also refreshes route coverage', async () => {
   renderPage()
   await screen.findByRole('button', { name: '重新加载' })
   await user.click(screen.getByRole('tab', { name: '概览' }))
+  await act(() => vi.dynamicImportSettled())
 
   const panel = await screen.findByRole('tabpanel')
   await waitFor(() => expect(calls('/privacy/stats')).toBe(1))

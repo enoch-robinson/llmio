@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
@@ -102,105 +104,147 @@ func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *mode
 	}, NewBridgeNotes())
 }
 
-// 备用关联不参与日常轮询：主关联健康时必须只打主关联，备用上游一次都不能被碰。
-func TestBalanceChatSkipsBackupWhenPrimaryHealthy(t *testing.T) {
+func TestBalanceChatPoolWeights(t *testing.T) {
 	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-
-	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
-	if err != nil {
-		t.Fatalf("BalanceChat() unexpected error: %v", err)
+	cases := []struct {
+		name                        string
+		primaryWeight, backupWeight int
+		primaryStatus, backupStatus int
+		primaryCalls, backupCalls   int32
+		winner                      string
+	}{
+		{"healthy primary", 1, 1, 200, 200, 1, 0, "primary"},
+		{"fallback", 1, 1, 500, 200, 1, 1, "backup"},
+		{"both exhausted", 1, 1, 500, 500, 1, 1, ""},
+		{"no backup", 1, 0, 500, 0, 1, 0, ""},
+		{"zero primary", 0, 1, 200, 200, 0, 1, "backup"},
+		{"negative primary", -2, 1, 200, 200, 0, 1, "backup"},
+		{"invalid backup", 1, 0, 500, 200, 1, 0, ""},
+		{"no candidates", 0, -1, 200, 200, 0, 0, ""},
+		{"rate limit", 1, 1, 429, 200, 3, 0, ""},
 	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	if log.ProviderName != "primary-provider" {
-		t.Fatalf("命中 provider = %q, want primary-provider", log.ProviderName)
-	}
-	if log.Backup {
-		t.Errorf("log.Backup = true, want false（主关联服务时日志不应标记为备用）")
-	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
-	}
-	if got := atomic.LoadInt32(backupCalls); got != 0 {
-		t.Errorf("备用上游调用次数 = %d, want 0（主关联健康时备用不该被触碰）", got)
+	for _, strategy := range []string{consts.BalancerLottery, consts.BalancerRotor} {
+		for _, tc := range cases {
+			t.Run(strategy+"/"+tc.name, func(t *testing.T) {
+				primary, primaryCalls := newUpstream(t, tc.primaryStatus, "primary response")
+				backup, backupCalls := newUpstream(t, tc.backupStatus, "backup response")
+				meta := balanceTestMeta(primary.URL, backup.URL)
+				meta.Strategy = strategy
+				meta.WeightItems[101], meta.BackupWeightItems[102] = tc.primaryWeight, tc.backupWeight
+				if tc.backupStatus == 0 {
+					meta.BackupWeightItems = nil
+					delete(meta.ModelWithProviderMap, 102)
+				}
+				res, log, id, cancel, err := runBalanceChat(t, meta)
+				if err == nil {
+					defer AbandonLog(id)
+					defer cancel(nil)
+					defer res.Body.Close()
+				}
+				if got, alt := atomic.LoadInt32(primaryCalls), atomic.LoadInt32(backupCalls); got != tc.primaryCalls || alt != tc.backupCalls {
+					t.Fatalf("calls=%d/%d want=%d/%d, err=%v", got, alt, tc.primaryCalls, tc.backupCalls, err)
+				}
+				if tc.winner == "" {
+					if err == nil || strings.Contains(err.Error(), "backup providers exhausted") != (tc.backupCalls > 0) {
+						t.Fatalf("unexpected terminal error: %v", err)
+					}
+					if tc.backupCalls > 0 && !strings.Contains(err.Error(), "backup response") {
+						t.Fatalf("missing final failure: %v", err)
+					}
+					return
+				}
+				if err != nil || res.StatusCode != http.StatusOK {
+					t.Fatalf("expected success, err=%v", err)
+				}
+				if log.ProviderName != tc.winner+"-provider" || log.ProviderModel != tc.winner+"-model" ||
+					log.Backup != (tc.winner == "backup") || log.Retry != int(tc.primaryCalls+tc.backupCalls)-1 {
+					t.Fatalf("unexpected route: %s/%s backup=%t retry=%d", log.ProviderName, log.ProviderModel, log.Backup, log.Retry)
+				}
+			})
+		}
 	}
 }
 
-// 主关联全部失败出局后由备用接管，并正常拿到 200。
-func TestBalanceChatFallsBackAfterPrimaryExhausted(t *testing.T) {
+func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
 	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
-	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-
-	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
-	if err != nil {
-		t.Fatalf("期望降级到备用后成功，实际 error: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		t.Errorf("StatusCode = %d, want 200", res.StatusCode)
-	}
-	if log.ProviderName != "backup-provider" || log.ProviderModel != "backup-model" {
-		t.Fatalf("命中 = %s/%s, want backup-provider/backup-model", log.ProviderName, log.ProviderModel)
-	}
-	if !log.Backup {
-		t.Error("log.Backup = false, want true（走备用关联的请求必须在日志里标出来，否则日志页看不出降级）")
-	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
-	}
-	if got := atomic.LoadInt32(backupCalls); got != 1 {
-		t.Errorf("备用上游调用次数 = %d, want 1", got)
+	old := chatgpt.Default
+	chatgpt.Default = nil
+	t.Cleanup(func() { chatgpt.Default = old })
+	ctx := context.WithValue(t.Context(), consts.ContextKeyAllowAllModel, true)
+	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(1))
+	for _, tc := range []struct {
+		name    string
+		withAPI bool
+	}{
+		{"bind only", false},
+		{"bind after API rejection", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, calls := newUpstream(t, http.StatusNotFound, `{"error":{"message":"paid model missing"}}`)
+			meta := balanceTestMeta(api.URL, "")
+			meta.mixed = true
+			meta.ProviderMap[2] = models.Provider{Model: gorm.Model{ID: 2}, Type: consts.StyleChatGPT}
+			if !tc.withAPI {
+				meta.WeightItems = nil
+			}
+			before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
+			_, _, _, _, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+			if !tc.withAPI {
+				if !errors.Is(err, chatgpt.ErrUnavailable) || atomic.LoadInt32(calls) != 0 {
+					t.Fatalf("expected local bind rejection: %v", err)
+				}
+				return
+			}
+			relay, ok := errors.AsType[*RelayError](err)
+			if !ok || relay.Status != http.StatusNotFound || !strings.Contains(err.Error(), "paid model missing") || atomic.LoadInt32(calls) != 1 {
+				t.Fatalf("lost upstream rejection: %v", err)
+			}
+		})
 	}
 }
 
-// 连备用也挂掉时，错误信息必须标明已经用过备用，
-// 否则和「主关联本身就不够用」完全无从区分。
-func TestBalanceChatReportsBackupExhausted(t *testing.T) {
+func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 	setupBalanceTestDB(t)
-
-	primary, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"primary boom"}`)
-	backup, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"backup boom"}`)
-
-	_, _, _, _, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
-	if err == nil {
-		t.Fatal("主备全挂时应返回 error")
+	model := models.Model{Name: "weights", PreferDirect: new(true)}
+	if err := models.DB.Create(&model).Error; err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "backup providers exhausted") {
-		t.Fatalf("error = %q, 期望包含 \"backup providers exhausted\"", err.Error())
+	var eligible uint
+	for _, tc := range []struct {
+		style  string
+		weight int
+		backup bool
+	}{
+		{consts.StyleOpenAI, 0, false},
+		{consts.StyleChatGPT, -1, true},
+		{consts.StyleAnthropic, 4, true},
+	} {
+		p := models.Provider{Name: tc.style, Type: tc.style, Config: `{}`}
+		if err := models.DB.Create(&p).Error; err != nil {
+			t.Fatal(err)
+		}
+		link := models.ModelWithProvider{ModelID: model.ID, ProviderID: p.ID, Weight: tc.weight, Status: new(true), Backup: &tc.backup}
+		if err := models.DB.Create(&link).Error; err != nil {
+			t.Fatal(err)
+		}
+		if tc.weight > 0 {
+			eligible = link.ID
+		}
 	}
-	if !strings.Contains(err.Error(), "backup boom") {
-		t.Fatalf("error = %q, 期望保留最后一轮的真实原因 \"backup boom\"", err.Error())
+	check := func(meta *ProvidersWithMeta, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.mixed || len(meta.ModelWithProviderMap) != 1 || len(meta.ProviderMap) != 1 || len(meta.WeightItems) != 0 || len(meta.BackupWeightItems) != 1 || meta.BackupWeightItems[eligible] != 4 {
+			t.Fatalf("unexpected pools: primary=%v backup=%v mixed=%t", meta.WeightItems, meta.BackupWeightItems, meta.mixed)
+		}
+		delete(meta.BackupWeightItems, eligible)
 	}
-}
-
-// 没配备用关联时行为与改动前一致：主关联耗尽即失败，且错误信息不带降级标记。
-func TestBalanceChatWithoutBackupKeepsLegacyBehavior(t *testing.T) {
-	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
-
-	meta := balanceTestMeta(primary.URL, "")
-	meta.BackupWeightItems = map[uint]int{}
-	delete(meta.ModelWithProviderMap, 102)
-
-	_, _, _, _, err := runBalanceChat(t, meta)
-	if err == nil {
-		t.Fatal("无备用关联且主关联失败时应返回 error")
+	for range 2 {
+		check(ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, Before{Model: model.Name}))
 	}
-	if strings.Contains(err.Error(), "backup providers exhausted") {
-		t.Fatalf("error = %q, 未配备用时不应出现降级标记", err.Error())
-	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
-	}
+	check(loadProvidersWithMeta(t.Context(), modelRouteCacheKey{style: consts.StyleOpenAI, model: model.Name, unfiltered: true}))
 }
 
 // 请求开始时定下的事实（路由、备用标记、计价快照）必须原样活到日志页。
@@ -284,11 +328,12 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		res, _, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+		res, _, id, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
 		if err != nil {
 			t.Errorf("期望降级到备用后成功，实际 error: %v", err)
 			return
 		}
+		AbandonLog(id)
 		cancel(nil)
 		_ = res.Body.Close()
 	}()

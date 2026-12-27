@@ -357,6 +357,7 @@ func TestSortedKeys(t *testing.T) {
 // 必须在 handler 内部就把 body 读出来：请求返回后 r.Body 已被消费，读不到内容。
 type recordedReq struct {
 	Method string
+	Path   string
 	// RawQuery 是服务端收到的查询串（不含 "?"）。查询参数是拼在 URL 上的，
 	// 不打点就只能从 Items 反推，而"参数有没有真的发出去"恰恰是这里要断言的。
 	RawQuery string
@@ -370,6 +371,7 @@ func newJSONServer(t *testing.T, status int, body string) (*httptest.Server, *re
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		rec.Method = r.Method
+		rec.Path = r.URL.Path
 		rec.RawQuery = r.URL.RawQuery
 		rec.Headers = r.Header.Clone()
 		rec.Body = string(b)
@@ -426,104 +428,40 @@ func TestRunHTTPSuccessBearerDefault(t *testing.T) {
 }
 
 func TestRunHTTPAuthTypes(t *testing.T) {
-	t.Run("类型留空且有密钥则按 bearer", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{URL: srv.URL}, HTTPAdapterVars{APIKey: "k"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("Authorization"); got != "Bearer k" {
-			t.Fatalf("应默认 bearer，实得 %q", got)
-		}
-	})
-
-	t.Run("类型留空且无密钥则不加头", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{URL: srv.URL}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("Authorization"); got != "" {
-			t.Fatalf("不应加鉴权头，实得 %q", got)
-		}
-	})
-
-	t.Run("header 型默认头名", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "header"},
-		}, HTTPAdapterVars{APIKey: "k"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("x-api-key"); got != "k" {
-			t.Fatalf("header 型默认头名不符: %q", got)
-		}
-	})
-
-	t.Run("header 型自定义头名", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "header", Header: "X-Token"},
-		}, HTTPAdapterVars{APIKey: "k"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("X-Token"); got != "k" {
-			t.Fatalf("自定义头名不符: %q", got)
-		}
-	})
-
-	t.Run("bearer 型 token 为空时不加头", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "bearer"},
-		}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("Authorization"); got != "" {
-			t.Fatalf("凭证为空不应加头，实得 %q", got)
-		}
-	})
-
-	t.Run("basic 型", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "basic", User: "u1"},
-		}, HTTPAdapterVars{APIKey: "p1"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("u1:p1"))
-		if got := rec.Headers.Get("Authorization"); got != want {
-			t.Fatalf("basic 头不符: %q，期望 %q", got, want)
-		}
-	})
-
-	t.Run("none 型", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "none"},
-		}, HTTPAdapterVars{APIKey: "k"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("Authorization"); got != "" {
-			t.Fatalf("none 型不应加头，实得 %q", got)
-		}
-	})
-
-	t.Run("token 模板可插值", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:  srv.URL,
-			Auth: HTTPAuth{Type: "header", Header: "X-K", Token: "tok-{{apiKey}}"},
-		}, HTTPAdapterVars{APIKey: "z"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.Headers.Get("X-K"); got != "tok-z" {
-			t.Fatalf("token 模板插值不符: %q", got)
-		}
-	})
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("u1:p1"))
+	for _, tc := range []struct {
+		name   string
+		auth   HTTPAuth
+		key    string
+		header string
+		want   string
+	}{
+		{"类型留空且有密钥则按 bearer", HTTPAuth{}, "k", "Authorization", "Bearer k"},
+		{"类型留空且无密钥则不加头", HTTPAuth{}, "", "Authorization", ""},
+		{"header 型默认头名", HTTPAuth{Type: "header"}, "k", "x-api-key", "k"},
+		{"header 型自定义头名", HTTPAuth{Type: "header", Header: "X-Token"}, "k", "X-Token", "k"},
+		{"bearer 型 token 为空时不加头", HTTPAuth{Type: "bearer"}, "", "Authorization", ""},
+		{"basic 型", HTTPAuth{Type: "basic", User: "u1"}, "p1", "Authorization", basic},
+		{"none 型", HTTPAuth{Type: "none"}, "k", "Authorization", ""},
+		{
+			name:   "token 模板可插值",
+			auth:   HTTPAuth{Type: "header", Header: "X-K", Token: "tok-{{apiKey}}"},
+			key:    "z",
+			header: "X-K",
+			want:   "tok-z",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, rec := newJSONServer(t, 200, `{}`)
+			cfg := HTTPAdapterConfig{URL: srv.URL, Auth: tc.auth}
+			if _, err := RunHTTP(cfg, HTTPAdapterVars{APIKey: tc.key}, nil); err != nil {
+				t.Fatalf("不应报错: %v", err)
+			}
+			if got := rec.Headers.Get(tc.header); got != tc.want {
+				t.Fatalf("%s 期望 %q，实得 %q", tc.header, tc.want, got)
+			}
+		})
+	}
 }
 
 func TestRunHTTPHeadersInterpolated(t *testing.T) {
@@ -546,80 +484,59 @@ func TestRunHTTPHeadersInterpolated(t *testing.T) {
 // 但从 toHTTPConfig 到这里一路被丢掉，填了等于没填且没有任何提示。
 // 因此这一组既钉"发得出去"，也钉两种写法与空值/已有 ? 的边界。
 func TestRunHTTPQueryAppended(t *testing.T) {
-	t.Run("对象形式按 URL 编码拼在 url 之后", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:   srv.URL + "/usage",
-			Query: map[string]any{"page": 1, "key": "a b"},
-		}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.RawQuery; got != "key=a+b&page=1" {
-			t.Fatalf("查询串不符: %q", got)
-		}
-	})
-
-	t.Run("字符串形式原样附加", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:   srv.URL + "/usage",
-			Query: "page=2&size=5",
-		}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.RawQuery; got != "page=2&size=5" {
-			t.Fatalf("查询串不符: %q", got)
-		}
-	})
-
-	t.Run("url 上已有查询串时接 & 而不是 ?", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:   srv.URL + "/usage?token=t",
-			Query: map[string]any{"page": 1},
-		}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.RawQuery; got != "token=t&page=1" {
-			t.Fatalf("应接在已有查询串之后: %q", got)
-		}
-	})
-
-	t.Run("空值跳过，未配置查询串时保持原样", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:   srv.URL + "/usage",
-			Query: map[string]any{"keep": "1", "drop": ""},
-		}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.RawQuery; got != "keep=1" {
-			t.Fatalf("空值应被跳过: %q", got)
-		}
-
-		srv2, rec2 := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{URL: srv2.URL + "/usage"}, HTTPAdapterVars{}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec2.RawQuery; got != "" {
-			t.Fatalf("未配置查询串时不应凭空加 ?: %q", got)
-		}
-	})
-
-	t.Run("占位符在 url 里插值，查询值不插值（与内置适配器一致）", func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		path  string
+		query any
+		vars  HTTPAdapterVars
+		want  string
+	}{
+		{
+			name:  "对象形式按 URL 编码拼在 url 之后",
+			path:  "/usage",
+			query: map[string]any{"page": 1, "key": "a b"},
+			want:  "key=a+b&page=1",
+		},
+		{
+			name:  "字符串形式原样附加",
+			path:  "/usage",
+			query: "page=2&size=5",
+			want:  "page=2&size=5",
+		},
+		{
+			name:  "url 上已有查询串时接 & 而不是 ?",
+			path:  "/usage?token=t",
+			query: map[string]any{"page": 1},
+			want:  "token=t&page=1",
+		},
+		{
+			name:  "空值跳过",
+			path:  "/usage",
+			query: map[string]any{"keep": "1", "drop": ""},
+			want:  "keep=1",
+		},
+		{name: "未配置查询串时保持原样", path: "/usage", want: ""},
 		// 这条是**刻意的差别**而非遗漏：内置适配器也只对 url/header 做 Fill，
 		// 查询值原样发出。两边保持一致，免得同一份配置换个类型就变个行为。
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := RunHTTP(HTTPAdapterConfig{
-			URL:   srv.URL + "/usage/{{id}}",
-			Query: "k={{id}}",
-		}, HTTPAdapterVars{ID: "p9"}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		if got := rec.RawQuery; got != "k={{id}}" {
-			t.Fatalf("查询值不应插值: %q", got)
-		}
-	})
+		{
+			name:  "占位符在 url 里插值，查询值不插值（与内置适配器一致）",
+			path:  "/usage/{{id}}",
+			query: "k={{id}}",
+			vars:  HTTPAdapterVars{ID: "p9"},
+			want:  "k={{id}}",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, rec := newJSONServer(t, 200, `{}`)
+			cfg := HTTPAdapterConfig{URL: srv.URL + tc.path, Query: tc.query}
+			if _, err := RunHTTP(cfg, tc.vars, nil); err != nil {
+				t.Fatalf("不应报错: %v", err)
+			}
+			if rec.RawQuery != tc.want {
+				t.Fatalf("查询串期望 %q，实得 %q", tc.want, rec.RawQuery)
+			}
+		})
+	}
 }
 
 func TestRunHTTPMethodDefaultIsGet(t *testing.T) {

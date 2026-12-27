@@ -1,18 +1,16 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, useNavigate, type NavigateFunction } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import ModelProvidersPage from "@/routes/model-providers"
-// 只导入要在断言里引用的那几个；其余端点由下面的 mock 工厂供给页面，
-// 不导入是刻意的——导入了却不用会让 tsc 报未使用
 import {
   configAPI,
   createModel,
   createModelProvider,
-  deleteModel,
+  deleteModelProvider,
   getModelMetadata,
-  getModelOptions,
+  getModelsWithCounts,
   getModelProviderStatus,
   getModelProviders,
   getProviderModels,
@@ -22,18 +20,14 @@ import {
   updateModel,
   updateModelOrder,
   updateModelProvider,
+  updateModelProviderStatus,
   type Model,
   type ModelMetadataSuggestion,
   type ModelWithProvider,
   type Provider,
 } from "@/lib/api"
-// 峰谷的契约形状住在 lib/peak（api.ts 只是把它用在 ModelWithProvider 上，
-// 不转手导出）
 import type { PeakTerms } from "@/lib/peak"
 
-// 这一页的数据全部经过 api.ts，切断它就断开了本页的全部 IO。
-// 子组件（表单对话框、连通性测试、两个自定义 hook、峰谷条款编辑器）也从这里
-// 取函数，因此清单必须完整——漏一个会让它在运行时是 undefined 而不是"没被调用"。
 vi.mock("@/lib/api", () => ({
   apiRequest: vi.fn().mockResolvedValue({ items: {}, version: 0 }),
   // 自动填写：策略是个常量（不是函数），mock 工厂整个换掉这个模块，不给的话
@@ -53,7 +47,8 @@ vi.mock("@/lib/api", () => ({
   createModelProvider: vi.fn(),
   deleteModel: vi.fn(),
   deleteModelProvider: vi.fn(),
-  getModelOptions: vi.fn(),
+
+  getModelsWithCounts: vi.fn(),
   getModelProviderStatus: vi.fn(),
   getModelProviders: vi.fn(),
   getProviderModels: vi.fn(),
@@ -67,38 +62,26 @@ vi.mock("@/lib/api", () => ({
 }))
 
 const mocked = {
-  getModelOptions: vi.mocked(getModelOptions),
+  getModelsWithCounts: vi.mocked(getModelsWithCounts),
   getProviders: vi.mocked(getProviders),
   getModelProviders: vi.mocked(getModelProviders),
   getModelProviderStatus: vi.mocked(getModelProviderStatus),
   updateModelOrder: vi.mocked(updateModelOrder),
   updateModel: vi.mocked(updateModel),
-  deleteModel: vi.mocked(deleteModel),
   createModel: vi.mocked(createModel),
   getProviderModels: vi.mocked(getProviderModels),
   createModelProvider: vi.mocked(createModelProvider),
   updateModelProvider: vi.mocked(updateModelProvider),
+  updateModelProviderStatus: vi.mocked(updateModelProviderStatus),
+  deleteModelProvider: vi.mocked(deleteModelProvider),
   previewPeakTerms: vi.mocked(previewPeakTerms),
   getConfig: vi.mocked(configAPI.getConfig),
   getModelMetadata: vi.mocked(getModelMetadata),
 }
 
-/**
- * 模型路由页的行为基线（方案 §5.2 的 C 层四态）。
- *
- * 这组断言先于重构写下，用途有两个：一是钉住这一页对外承诺的语义
- * （什么条件下说什么话、点一行之后发生什么），让随后的文件拆分有网可依；
- * 二是把"失败"这一态显式留空——页面目前对取数失败只弹 toast，正文照旧
- * 显示"暂无可关联模型"，也就是把失败说成了空。那条修正随后单独提交。
- *
- * 贯穿本文件的一条限制：**这一页目前有两套并行实现**——桌面用表格、手机用
- * 卡片列表，同一个模型名/提供商名在 DOM 里出现两次。断言因此一律限定在
- * `table()` 之内，否则 `getByText` 必然报"找到多个"。这不是测试的将就，
- * 而是这一页的真实状态：两套实现要各自维护一遍字段与操作。
- */
-
-function model(over: Partial<Model> = {}): Model {
+function model(over: Partial<Model> = {}, association_count = 0) {
   return {
+    association_count,
     ID: 1,
     Name: "gpt-test",
     Remark: "测试模型",
@@ -181,11 +164,7 @@ function table(): Promise<HTMLElement> {
 async function openAssociationDialog(providerModel = "gpt-4o") {
   const user = userEvent.setup({ delay: null })
   renderPage("/model-providers?modelId=1")
-  const t = await table()
-  await within(t).findByText(providerModel)
-  const row = within(t)
-    .getAllByRole("row")
-    .find((r) => r.textContent?.includes(providerModel))
+  const row = (await within(await table()).findByText(providerModel)).closest("tr")
   if (!row) throw new Error(`关联表里没有 ${providerModel} 这一行`)
   await user.click(within(row).getByRole("button", { name: "编辑" }))
   const dialog = await screen.findByRole("dialog")
@@ -194,11 +173,15 @@ async function openAssociationDialog(providerModel = "gpt-4o") {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  mocked.getModelOptions.mockResolvedValue([model()])
+  mocked.getModelsWithCounts.mockResolvedValue([model()])
   mocked.getProviders.mockResolvedValue([provider()])
   mocked.getModelProviders.mockImplementation(async (id: number) => associationsOf(id))
   mocked.getModelProviderStatus.mockResolvedValue([true, false])
   mocked.getProviderModels.mockResolvedValue([])
+  mocked.getModelMetadata.mockResolvedValue({
+    matched: false, reason: "no_model_match", tool_call: null, structured_output: null,
+    image: null, input_price: null, cache_read_price: null, output_price: null,
+  })
   // 弹窗打开时会读一次自动填写策略。给一个"没配过"的回执（新装状态），
   // 预填按默认策略（开）走；不给的话 getConfig 返回 undefined，.then 会抛。
   mocked.getConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
@@ -226,7 +209,7 @@ describe("模型路由页 · 筛选标签", () => {
 
 describe("模型路由页 · 加载", () => {
   it("两个来源都没落地时说正在加载，不说没有模型", () => {
-    mocked.getModelOptions.mockReturnValue(new Promise(() => {}))
+    mocked.getModelsWithCounts.mockReturnValue(new Promise(() => {}))
     mocked.getProviders.mockReturnValue(new Promise(() => {}))
 
     renderPage()
@@ -240,7 +223,7 @@ describe("模型路由页 · 加载", () => {
 
 describe("模型路由页 · 空", () => {
   it("没有任何模型时给出新建入口，而不是一条死路", async () => {
-    mocked.getModelOptions.mockResolvedValue([])
+    mocked.getModelsWithCounts.mockResolvedValue([])
 
     renderPage()
 
@@ -249,12 +232,11 @@ describe("模型路由页 · 空", () => {
   })
 
   it("筛选筛空与本来就没有，说法不同", async () => {
-    mocked.getModelOptions.mockResolvedValue([model()])
+    mocked.getModelsWithCounts.mockResolvedValue([model()])
 
     renderPage()
     await within(await table()).findByText("gpt-test")
 
-    // 防抖 300ms 后用假时钟拨过去，避免真实等待
     vi.useFakeTimers()
     try {
       fireEvent.change(screen.getByPlaceholderText("按名称搜索"), {
@@ -272,9 +254,9 @@ describe("模型路由页 · 空", () => {
 })
 
 describe("模型路由页 · 有数据", () => {
-  it("每个模型各自显示自己的关联数，不是一个总数", async () => {
-    mocked.getModelOptions.mockResolvedValue([
-      model({ ID: 1, Name: "gpt-test" }),
+  it("总览只读摘要，不逐模型查询关联", async () => {
+    mocked.getModelsWithCounts.mockResolvedValue([
+      model({ ID: 1, Name: "gpt-test" }, 2),
       model({ ID: 2, Name: "claude-test" }),
     ])
 
@@ -282,10 +264,9 @@ describe("模型路由页 · 有数据", () => {
 
     const first = await screen.findByRole("row", { name: /gpt-test/ })
     const second = screen.getByRole("row", { name: /claude-test/ })
-    // 关联数是另一批请求，行先渲染出来不等于数字已经到了——加载中那一列显示
-    // "-"。这里原本同步断言，全量并行跑时偶尔读到 "-"（单跑必过，CI 上假红）。
-    // 等第一行落定即可：两个数字来自同一次响应、同一次渲染。
-    await waitFor(() => expect(cellText(first, 3)).toBe("2"))
+    expect(mocked.getModelProviders).not.toHaveBeenCalled()
+    expect(mocked.getModelsWithCounts).toHaveBeenCalledTimes(1)
+    expect(cellText(first, 3)).toBe("2")
     expect(cellText(second, 3)).toBe("0")
   })
 
@@ -296,7 +277,6 @@ describe("模型路由页 · 有数据", () => {
 
     await user.click(within(list).getByText("gpt-test"))
 
-    // 进入关联视图：出现返回入口，且按该模型取关联
     expect(await screen.findByRole("button", { name: /返回模型列表/ })).toBeInTheDocument()
     await waitFor(() => expect(mocked.getModelProviders).toHaveBeenCalledWith(1))
   })
@@ -307,7 +287,6 @@ describe("模型路由页 · 有数据", () => {
     // jsdom 默认非安全上下文且没有 clipboard，补上才能走 utils 里的异步复制路径
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true })
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
-    mocked.getModelOptions.mockResolvedValue([model({ ID: 1, Name: "gpt-test" })])
 
     renderPage()
     const list = await table()
@@ -321,7 +300,6 @@ describe("模型路由页 · 有数据", () => {
 
   it("带 modelId 直接打开时直接进关联视图", async () => {
     renderPage("/model-providers?modelId=1")
-    // 先等关联视图的返回入口，再取表：模型列表那张表会先出现再被替换掉
     await screen.findByRole("button", { name: /返回模型列表/ })
     const associations = await table()
 
@@ -337,7 +315,6 @@ describe("模型路由页 · 有数据", () => {
 
     await user.click(screen.getByRole("button", { name: /返回模型列表/ }))
 
-    // 回到模型列表：模型表回来了，关联视图整个卸载
     expect(await within(await table()).findByText("gpt-test")).toBeInTheDocument()
     expect(screen.queryByText("gpt-4o")).not.toBeInTheDocument()
   })
@@ -345,7 +322,7 @@ describe("模型路由页 · 有数据", () => {
 
 describe("模型路由页 · 关联列表的空", () => {
   it("该模型确实没有关联时说明这一点", async () => {
-    mocked.getModelOptions.mockResolvedValue([model({ ID: 2, Name: "claude-test" })])
+    mocked.getModelsWithCounts.mockResolvedValue([model({ ID: 2, Name: "claude-test" })])
 
     renderPage("/model-providers?modelId=2")
 
@@ -374,7 +351,7 @@ describe("模型路由页 · 关联列表的空", () => {
  */
 describe("模型路由页 · 错误", () => {
   it("模型取数失败时给出原文与重试入口，而不是说没有模型", async () => {
-    mocked.getModelOptions.mockRejectedValueOnce(new Error("连接被拒绝"))
+    mocked.getModelsWithCounts.mockRejectedValueOnce(new Error("连接被拒绝"))
     renderPage()
 
     expect(await screen.findByText("模型与提供商加载失败")).toBeInTheDocument()
@@ -392,11 +369,11 @@ describe("模型路由页 · 错误", () => {
 
   it("重试把两个来源一起重取，成功后就地恢复成列表", async () => {
     const user = userEvent.setup({ delay: null })
-    mocked.getModelOptions.mockRejectedValueOnce(new Error("连接被拒绝"))
+    mocked.getModelsWithCounts.mockRejectedValueOnce(new Error("连接被拒绝"))
     renderPage()
     await screen.findByText("模型与提供商加载失败")
 
-    mocked.getModelOptions.mockResolvedValue([model()])
+    mocked.getModelsWithCounts.mockResolvedValue([model()])
     await user.click(screen.getByRole("button", { name: /重试/ }))
 
     expect(await within(await table()).findByText("gpt-test")).toBeInTheDocument()
@@ -426,22 +403,272 @@ describe("模型路由页 · 错误", () => {
   })
 })
 
-/**
- * 模型路由页 · 近期成败与能力列的读法。
- *
- * 一排绿/红小格是纯颜色信息：色盲用户分不出来，读屏用户更是读不到
- * （原先小格只挂了一个 hover 才出现的 title，键盘与读屏都够不着）。
- * 因此小格标为装饰，含义交给旁边的计数文字；能力列的对勾/叉号同理，
- * 两个符号本身没有可读的名字，得带上一句"支持/不支持"。
- * 这一组钉的就是"含义必须有文字承载"，而不是只钉颜色对不对。
- */
+describe("模型路由页 · 切换隔离", () => {
+  const b = association({ ID: 201, ModelID: 2, ProviderModel: "b-upstream" })
+
+  function pending<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason: Error) => void
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
+    return { promise, resolve, reject }
+  }
+
+  async function switchModel(id: 1 | 2) {
+    const user = userEvent.setup({ delay: null })
+    await user.click(await screen.findByRole("combobox", { name: "快速切换模型" }))
+    await user.click(await screen.findByRole("option", { name: id === 1 ? "gpt-test" : "model-b" }))
+    await waitFor(() => expect(mocked.getModelProviders).toHaveBeenLastCalledWith(id))
+    return user
+  }
+
+  beforeEach(() => {
+    mocked.getModelsWithCounts.mockResolvedValue([model(), model({ ID: 2, Name: "model-b" })])
+    mocked.getModelProviders.mockImplementation(async id => id === 1 ? [association()] : [b])
+  })
+
+  it("A 晚于 B 到达时，编辑和更新都只指向 B 的关联", async () => {
+    const a = pending<ModelWithProvider[]>()
+    mocked.getModelProviders.mockReturnValueOnce(a.promise)
+    mocked.updateModelProvider.mockResolvedValue(b)
+    renderPage("/model-providers?modelId=1")
+    const user = await switchModel(2)
+    await within(await table()).findByText("b-upstream")
+    await act(async () => a.resolve([association()]))
+    expect(within(await table()).queryByText("gpt-4o")).not.toBeInTheDocument()
+    await user.click(within(await table()).getByRole("button", { name: "编辑" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByDisplayValue("b-upstream")).toBeVisible()
+    await user.click(dialog.getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledWith(201, expect.objectContaining({ model_id: 2 })))
+  })
+
+  it("A 失败不结束 B 的加载，也不留下 A 的报错", async () => {
+    const a = pending<ModelWithProvider[]>()
+    const next = pending<ModelWithProvider[]>()
+    mocked.getModelProviders.mockReturnValueOnce(a.promise).mockReturnValueOnce(next.promise)
+    renderPage("/model-providers?modelId=1")
+    await switchModel(2)
+    await act(async () => a.reject(new Error("A 失败")))
+    expect(screen.getByText(/加载关联数据/)).toBeInTheDocument()
+    await act(async () => next.resolve([b]))
+    expect(screen.queryByText("A 失败")).not.toBeInTheDocument()
+    expect(within(await table()).getByText("b-upstream")).toBeVisible()
+  })
+
+  it("离开后重进同一模型也不接受上一次的关联", async () => {
+    const user = userEvent.setup({ delay: null })
+    const a = pending<ModelWithProvider[]>()
+    mocked.getModelProviders.mockReturnValueOnce(a.promise)
+    renderPage("/model-providers?modelId=1")
+    await user.click(await screen.findByRole("button", { name: "返回模型列表" }))
+    await user.click(within(await table()).getByText("gpt-test"))
+    await within(await table()).findByText("gpt-4o")
+    await act(async () => a.resolve([]))
+    expect(within(await table()).getByText("gpt-4o")).toBeVisible()
+  })
+
+  it("历史导航 A → B → A 后保留停用结果，但不沿用旧测试弹窗和近期记录", async () => {
+    const status = pending<boolean[]>()
+    const toggle = pending<ModelWithProvider>()
+    mocked.getModelProviderStatus.mockReturnValueOnce(status.promise)
+    mocked.updateModelProviderStatus.mockReturnValueOnce(toggle.promise)
+    let navigate!: NavigateFunction
+    function Page() {
+      navigate = useNavigate()
+      return <ModelProvidersPage />
+    }
+    render(<MemoryRouter initialEntries={["/model-providers?modelId=1"]}><Page /></MemoryRouter>)
+    const first = within(await table())
+    fireEvent.click(first.getByRole("switch"))
+    fireEvent.click(first.getByRole("button", { name: "测试" }))
+    expect(await screen.findByRole("dialog")).toBeVisible()
+    await act(async () => { await navigate("/model-providers?modelId=2") })
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    await within(await table()).findByText("b-upstream")
+    await act(async () => { await navigate(-1) })
+    const current = within(await table())
+    await current.findByText("成功 1/2")
+    const switches = screen.getAllByRole("switch", { name: "切换启用状态" })
+    expect(switches).toHaveLength(2)
+    for (const control of switches) {
+      expect(control).toBeDisabled()
+      expect(control).not.toBeChecked()
+    }
+    await userEvent.click(current.getByRole("switch"))
+    expect(mocked.updateModelProviderStatus).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      status.resolve([false])
+      toggle.resolve(association({ Status: false }))
+    })
+    expect(mocked.updateModelProviderStatus).toHaveBeenCalledWith(101, false)
+    for (const control of switches) {
+      expect(control).not.toBeChecked()
+      expect(control).toBeEnabled()
+    }
+    expect(current.getByText("成功 1/2")).toBeVisible()
+    expect(mocked.getModelProviders.mock.calls).toEqual([[1], [2], [1]])
+  })
+
+  it("停用成功后才返回的旧读取不能覆盖回执，下一次新读取仍以服务端为准", async () => {
+    const write = pending<ModelWithProvider>()
+    const read = pending<ModelWithProvider[]>()
+    mocked.updateModelProviderStatus.mockReturnValueOnce(write.promise)
+    renderPage("/model-providers?modelId=1")
+    fireEvent.click(within(await table()).getByRole("switch"))
+    await switchModel(2)
+    mocked.getModelProviders.mockReturnValueOnce(read.promise)
+    await switchModel(1)
+    await act(async () => write.resolve(association({ Status: false })))
+    await act(async () => read.resolve([association({ Status: true })]))
+    expect(within(await table()).getByRole("switch")).not.toBeChecked()
+    await switchModel(2)
+    await switchModel(1)
+    expect(within(await table()).getByRole("switch")).toBeChecked()
+  })
+
+  it("停用只锁定目标关联，失败时回滚且不关闭正在编辑的草稿", async () => {
+    const write = pending<ModelWithProvider>()
+    mocked.updateModelProviderStatus.mockReturnValueOnce(write.promise)
+    renderPage("/model-providers?modelId=1")
+    fireEvent.click(within(await table()).getByRole("switch"))
+    await switchModel(2)
+    expect(within(await table()).getByRole("switch")).toBeEnabled()
+    mocked.getModelProviders.mockResolvedValueOnce(associationsOf(1))
+    const user = await switchModel(1)
+    const list = within(await table())
+    const first = within(list.getByText("gpt-4o").closest("tr")!)
+    const second = within(list.getByText("gpt-4o-mini").closest("tr")!)
+    expect(first.getByRole("switch")).toBeDisabled()
+    expect(second.getByRole("switch")).toBeEnabled()
+    await user.click(second.getByRole("button", { name: "编辑" }))
+    fireEvent.change(await screen.findByDisplayValue("gpt-4o-mini"), { target: { value: "draft" } })
+    await act(async () => write.reject(new Error("写入失败")))
+    expect(screen.getByDisplayValue("draft")).toBeVisible()
+    await user.keyboard("{Escape}")
+    expect(screen.getByRole("alert")).toHaveTextContent(/#101.*gpt-4o.*写入失败/)
+    expect(first.getByRole("switch")).toBeChecked()
+    expect(first.getByRole("switch")).toBeEnabled()
+    mocked.updateModelProviderStatus.mockResolvedValueOnce(association({ Status: false }))
+    await user.click(first.getByRole("switch"))
+    expect(first.getByRole("switch")).not.toBeChecked()
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
+  it("关闭关联编辑后焦点回到原操作按钮", async () => {
+    const user = userEvent.setup({ delay: null })
+    renderPage("/model-providers?modelId=1")
+    const edit = within(await table()).getByRole("button", { name: "编辑" })
+    await user.click(edit)
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(edit).toHaveFocus())
+  })
+
+  it("关闭 A 的编辑再切到 B，旧保存不能关闭 B 的表单或重载 B", async () => {
+    const save = pending<ModelWithProvider>()
+    mocked.updateModelProvider.mockReturnValueOnce(save.promise)
+    const { user, dialog } = await openAssociationDialog()
+    await user.click(within(dialog).getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenCalledTimes(1))
+    await user.keyboard("{Escape}")
+    await switchModel(2)
+    await user.click(within(await table()).getByRole("button", { name: "编辑" }))
+    const input = await screen.findByDisplayValue("b-upstream")
+    fireEvent.change(input, { target: { value: "b-draft" } })
+    await act(async () => save.resolve(association()))
+    expect(screen.getByDisplayValue("b-draft")).toBeVisible()
+    expect(mocked.getModelProviders.mock.calls).toEqual([[1], [2]])
+    mocked.updateModelProvider.mockResolvedValue(b)
+    await user.click(screen.getByRole("button", { name: "更新" }))
+    await waitFor(() => expect(mocked.updateModelProvider).toHaveBeenLastCalledWith(201,
+      expect.objectContaining({ model_id: 2, provider_name: "b-draft" })))
+  })
+
+  it("更新失败保留输入并允许重试，保存期间阻止重复提交", async () => {
+    const save = pending<ModelWithProvider>()
+    mocked.updateModelProvider.mockReturnValueOnce(save.promise).mockResolvedValueOnce(association())
+    const { user, dialog } = await openAssociationDialog()
+    fireEvent.change(within(dialog).getByDisplayValue("gpt-4o"), { target: { value: "draft" } })
+    const submit = within(dialog).getByRole("button", { name: "更新" })
+    await user.click(submit)
+    expect(submit).toBeDisabled()
+    await act(async () => save.reject(new Error("保存被拒绝")))
+    expect(within(dialog).getByDisplayValue("draft")).toBeVisible()
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(mocked.updateModelProvider).toHaveBeenCalledTimes(2)
+    expect(mocked.updateModelProvider).toHaveBeenLastCalledWith(101, expect.objectContaining({ provider_name: "draft" }))
+  })
+
+  it("总览添加关联只更新目标摘要，不查任何详情", async () => {
+    const user = userEvent.setup({ delay: null })
+    mocked.createModelProvider.mockResolvedValue(b)
+    renderPage()
+    const row = await screen.findByRole("row", { name: /model-b/ })
+    await user.click(within(row).getByRole("button", { name: "添加关联" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    await user.click(dialog.getByRole("combobox", { name: "提供商" }))
+    await user.click(await screen.findByRole("option", { name: "prov-a" }))
+    fireEvent.change(dialog.getByPlaceholderText("输入或选择提供商模型"), { target: { value: "b-upstream" } })
+    await user.click(dialog.getByRole("button", { name: "创建" }))
+    await waitFor(() => expect(cellText(row, 3)).toBe("1"))
+    expect(cellText(screen.getByRole("row", { name: /gpt-test/ }), 3)).toBe("0")
+    expect(mocked.getModelProviders).not.toHaveBeenCalled()
+  })
+
+  it("删除成功后即便详情刷新失败，返回总览仍显示更新后的数量", async () => {
+    const user = userEvent.setup({ delay: null })
+    mocked.getModelsWithCounts.mockResolvedValue([model({}, 1)])
+    mocked.deleteModelProvider.mockResolvedValue(undefined)
+    renderPage("/model-providers?modelId=1")
+    await user.click(within(await table()).getByRole("button", { name: "删除" }))
+    mocked.getModelProviders.mockRejectedValueOnce(new Error("刷新失败"))
+    await user.click(screen.getByRole("button", { name: "确认删除" }))
+    expect(await screen.findByText("刷新失败")).toBeVisible()
+    await user.click(screen.getByRole("button", { name: "返回模型列表" }))
+    expect(cellText(await screen.findByRole("row", { name: /gpt-test/ }), 3)).toBe("0")
+    expect(mocked.getModelProviders).toHaveBeenCalledTimes(2)
+  })
+
+  it("刷新状态后忽略同一模型较早的响应", async () => {
+    const old = pending<boolean[]>()
+    mocked.getModelProviderStatus.mockReturnValueOnce(old.promise)
+    renderPage("/model-providers?modelId=1")
+    fireEvent.click(within(await table()).getByRole("button", { name: "刷新状态" }))
+    await within(await table()).findByText("成功 1/2")
+    await act(async () => old.resolve([false]))
+    expect(within(await table()).getByText("成功 1/2")).toBeVisible()
+  })
+
+  it("即使关联 ID 相同，A 的开关、近期记录和失败提示也不影响 B", async () => {
+    const status = pending<boolean[]>()
+    const toggle = pending<ModelWithProvider>()
+    mocked.getModelProviderStatus.mockReturnValueOnce(status.promise)
+    mocked.updateModelProviderStatus.mockReturnValueOnce(toggle.promise)
+    renderPage("/model-providers?modelId=1")
+    fireEvent.click(within(await table()).getByRole("switch"))
+    mocked.getModelProviders.mockResolvedValueOnce([{ ...b, ID: 101 }])
+    await switchModel(2)
+    const list = within(await table())
+    await list.findByText("成功 1/2")
+    expect(list.getByRole("switch")).toBeChecked()
+    expect(list.getByRole("switch")).toBeEnabled()
+    await act(async () => {
+      status.resolve([false])
+      toggle.reject(new Error("A 失败"))
+    })
+    expect(list.getByText("成功 1/2")).toBeVisible()
+    expect(list.getByRole("switch")).toBeChecked()
+    expect(screen.queryByText(/更新启用状态失败|A 失败/)).not.toBeInTheDocument()
+  })
+})
+
 describe("模型路由页 · 近期成败的读法", () => {
   it("近期成败给出计数文字，小格本身对读屏隐藏", async () => {
     renderPage("/model-providers?modelId=1")
     const t = await table()
     await within(t).findByText("gpt-4o")
 
-    // mock 给的是 [true, false]：两条关联各一排，都该读成"成功 1/2"
     expect(within(t).getAllByText("成功 1/2")).toHaveLength(2)
     // 两套实现（桌面表格 / 手机卡片）都要说这句话，不是只改一处
     expect(screen.getAllByText("成功 1/2")).toHaveLength(4)
@@ -479,7 +706,6 @@ describe("模型路由页 · 测试对话框", () => {
     const t = await table()
     await within(t).findByText("gpt-4o")
 
-    // 行内的 ⚡（aria-label 测试）；两行各一个，取第一行
     await user.click(within(t).getAllByRole("button", { name: "测试" })[0])
 
     const dialog = await screen.findByRole("dialog")
@@ -500,7 +726,7 @@ describe("模型路由页 · 测试对话框", () => {
 describe("模型路由页 · 键盘排序", () => {
   /** 两个模型：gpt-test 在前（DisplayOrder 大者在前） */
   function twoModels() {
-    mocked.getModelOptions.mockResolvedValue([
+    mocked.getModelsWithCounts.mockResolvedValue([
       model({ ID: 1, Name: "gpt-test", DisplayOrder: 2 }),
       model({ ID: 2, Name: "claude-test", DisplayOrder: 1 }),
     ])
@@ -546,7 +772,6 @@ describe("模型路由页 · 键盘排序", () => {
 
   it("移到列表尽头时只说明到了尽头，不做多余的保存", async () => {
     const user = userEvent.setup({ delay: null })
-    mocked.getModelOptions.mockResolvedValue([model({ ID: 1, Name: "gpt-test" })])
     renderPage()
 
     const row = await rowOf("gpt-test")
@@ -588,7 +813,7 @@ describe("模型路由页 · 键盘排序", () => {
   it("移完之后焦点仍在同一行，可以接着往下移", async () => {
     const user = userEvent.setup({ delay: null })
     twoModels()
-    mocked.getModelOptions.mockResolvedValue([
+    mocked.getModelsWithCounts.mockResolvedValue([
       model({ ID: 1, Name: "gpt-test", DisplayOrder: 3 }),
       model({ ID: 2, Name: "claude-test", DisplayOrder: 2 }),
       model({ ID: 3, Name: "gemini-test", DisplayOrder: 1 }),
@@ -606,29 +831,9 @@ describe("模型路由页 · 键盘排序", () => {
   })
 })
 
-/**
- * 模型路由页 · 关联表单里的峰谷条款。
- *
- * 峰谷计费的第一半（时段与乘数）挂在「模型 × 上游」的关联上：同一时刻 A 家
- * 打折、B 家峰时是正常的，所以它是**这条上游的商务条款**，不是全局配置。
- * 全局只剩工作日日历（时区、节假日），在配置页维护、由 peak-calendar.test.tsx 覆盖。
- *
- * 这一组钉四件事：
- *
- *   1. **三态都要能走到**：未配置（peak 为 null）→ 配置 → 移除回 null。
- *      最后那一步尤其要紧：后端专门在结构体更新之外补了一次显式清空
- *      （GORM 会跳过 nil 指针），界面走不到那条路径的话，那处修复就没人验证。
- *   2. **顺序即优先级**：上移/下移换的是数组位置，后端首个命中者胜出，
- *      写反了谁贵谁便宜就跟着反，而界面上看起来都"排好了"。
- *   3. **本地校验拦在提交之前**，且点名第几段、哪一项、原值是什么——
- *      校验通过之前一次网络请求都不该发出去。
- *   4. **预览按服务端回传的时区渲染**：编辑器手上没有全局日历，用浏览器本地
- *      时区显示会出现"08:30 命中了夜间优惠"这种自相矛盾的画面。
- */
 describe("模型表单 · 优先同协议", () => {
   const SWITCH = "优先匹配相同协议"
 
-  /** 打开某一行（表格里那一个按钮）的编辑对话框 */
   async function openEdit() {
     const user = userEvent.setup({ delay: null })
     await within(await table()).findByText("gpt-test")
@@ -638,7 +843,7 @@ describe("模型表单 · 优先同协议", () => {
 
   it("新建时默认勾上，并随请求一起提交", async () => {
     const user = userEvent.setup({ delay: null })
-    mocked.createModel.mockResolvedValue(model())
+    mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "gpt-new" }))
     renderPage()
     await table()
 
@@ -687,7 +892,7 @@ describe("模型表单 · 优先同协议", () => {
   })
 
   it("明确关掉过的模型：打开时没勾，原样跟着 false 提交", async () => {
-    mocked.getModelOptions.mockResolvedValue([model({ PreferDirect: false })])
+    mocked.getModelsWithCounts.mockResolvedValue([model({ PreferDirect: false })])
     mocked.updateModel.mockResolvedValue(model())
     renderPage()
     const user = await openEdit()
@@ -699,6 +904,20 @@ describe("模型表单 · 优先同协议", () => {
       expect(mocked.updateModel).toHaveBeenCalledWith(1, expect.objectContaining({ prefer_direct: false }))
     )
   })
+})
+
+it.each([
+  ["zh-CN", "请输入提供商模型名称"],
+  ["zh-TW", "請輸入供應商模型名稱"],
+  ["en-US", "Enter a provider model name"],
+])("关联校验使用当前语言 %s", async (locale, expected) => {
+  const { user, dialog } = await openAssociationDialog()
+  const i18n = (await import("@/i18n")).default
+  await act(async () => { await i18n.changeLanguage(locale) })
+  fireEvent.change(within(dialog).getByDisplayValue("gpt-4o"), { target: { value: "" } })
+  await user.click(within(dialog).getByRole("button", { name: i18n.t("common:actions.update") }))
+  expect(await within(dialog).findByText(expected)).toBeInTheDocument()
+  expect(mocked.updateModelProvider).not.toHaveBeenCalled()
 })
 
 describe("关联表单 · ChatGPT Fast", () => {
@@ -782,6 +1001,25 @@ describe("关联表单 · 额外请求体参数", () => {
   })
 })
 
+/**
+ * 模型路由页 · 关联表单里的峰谷条款。
+ *
+ * 峰谷计费的第一半（时段与乘数）挂在「模型 × 上游」的关联上：同一时刻 A 家
+ * 打折、B 家峰时是正常的，所以它是**这条上游的商务条款**，不是全局配置。
+ * 全局只剩工作日日历（时区、节假日），在配置页维护、由 peak-calendar.test.tsx 覆盖。
+ *
+ * 这一组钉四件事：
+ *
+ *   1. **三态都要能走到**：未配置（peak 为 null）→ 配置 → 移除回 null。
+ *      最后那一步尤其要紧：后端专门在结构体更新之外补了一次显式清空
+ *      （GORM 会跳过 nil 指针），界面走不到那条路径的话，那处修复就没人验证。
+ *   2. **顺序即优先级**：上移/下移换的是数组位置，后端首个命中者胜出，
+ *      写反了谁贵谁便宜就跟着反，而界面上看起来都"排好了"。
+ *   3. **本地校验拦在提交之前**，且点名第几段、哪一项、原值是什么——
+ *      校验通过之前一次网络请求都不该发出去。
+ *   4. **预览按服务端回传的时区渲染**：编辑器手上没有全局日历，用浏览器本地
+ *      时区显示会出现"08:30 命中了夜间优惠"这种自相矛盾的画面。
+ */
 describe("关联表单 · 峰谷条款", () => {
   const 已配条款: PeakTerms = {
     enabled: true,
@@ -876,7 +1114,6 @@ describe("关联表单 · 峰谷条款", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "移除峰谷配置" }))
 
-    // 移除之后就回到"未配置"那一态：入口重新出现，条款编辑器整个收起来
     expect(await within(dialog).findByRole("button", { name: "配置峰谷时段" })).toBeInTheDocument()
     expect(within(dialog).queryByRole("list", { name: "时段列表" })).not.toBeInTheDocument()
 

@@ -149,6 +149,10 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 				w.WriteHeader(502)
 				io.WriteString(w, `{"error":{"type":"upstream_error","message":"ChatGPT upstream response failed"}}`)
 				return
+			case 9:
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, `{"error":{"code":"model_not_found","message":"paid model missing"}}`)
+				return
 			}
 			w.WriteHeader(503)
 			io.WriteString(w, mixedUnavailable)
@@ -266,16 +270,29 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 		check("/v1/chat/completions", key.Key, chat, 429, "", 2, 0)
 	}
 
-	if err := models.DB.Model(&provider).Update("type", consts.StyleOpenAIRes).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&paid).Update("backup", true).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&plan).Update("backup", false).Error; err != nil {
+	failure.Store(9)
+	if err := models.DB.Model(&plan).Update("tier_policy", "standard").Error; err != nil {
 		t.Fatal(err)
 	}
 	service.InvalidateModelRouteCache()
+	check("/v1/chat/completions", key.Key, chat, 404, "paid model missing", 1, 0)
+	if err := models.DB.Model(&plan).Update("tier_policy", "client").Error; err != nil {
+		t.Fatal(err)
+	}
+	setRoutes := func(apiStyle string, planBackup bool) {
+		t.Helper()
+		if err := models.DB.Model(&provider).Update("type", apiStyle).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := models.DB.Model(&paid).Update("backup", !planBackup).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := models.DB.Model(&plan).Update("backup", planBackup).Error; err != nil {
+			t.Fatal(err)
+		}
+		service.InvalidateModelRouteCache()
+	}
+	setRoutes(consts.StyleOpenAIRes, false)
 	const responses = "/v1/responses"
 	input := gin.H{"model": model.Name, "input": "hello", "max_output_tokens": 23, "stream": false, "store": true, "service_tier": "priority"}
 	*event = mixedUnavailable
@@ -352,6 +369,9 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	for range 6 {
 		check(responses, key.Key, input, 200, "resp_paid", 1, 0)
 	}
+	setRoutes(consts.StyleOpenAI, true)
+	check("/v1/chat/completions", key.Key, chat, 404, "paid model missing", 1, 0)
+	setRoutes(consts.StyleOpenAIRes, false)
 	if err := models.DB.Model(&model).Update("max_retry", 1).Error; err != nil {
 		t.Fatal(err)
 	}

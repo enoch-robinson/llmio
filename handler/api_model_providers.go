@@ -28,7 +28,7 @@ type ModelWithProviderRequest struct {
 	FastFallback    json.RawMessage   `json:"fast_fallback,omitempty"`
 	CustomerHeaders map[string]string `json:"customer_headers"`
 	ExtraBody       map[string]any    `json:"extra_body"`
-	Weight          int               `json:"weight"`
+	Weight          json.RawMessage   `json:"weight,omitempty"`
 	InputPrice      float64           `json:"input_price"`
 	CacheReadPrice  float64           `json:"cache_read_price"`
 	OutputPrice     float64           `json:"output_price"`
@@ -120,24 +120,29 @@ func GetModelProviderStatus(c *gin.Context) {
 	common.Success(c, status)
 }
 
-func CreateModelProvider(c *gin.Context) {
+func bindModelProvider(c *gin.Context) (*models.ModelWithProvider, *string, *bool) {
 	var req ModelWithProviderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.BadRequest(c, "Invalid request body: "+err.Error())
-		return
+		return nil, nil, nil
 	}
-
-	customerHeaders := req.CustomerHeaders
-	if customerHeaders == nil {
-		customerHeaders = map[string]string{}
+	policy, fallback, err := req.tierSettings()
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return nil, nil, nil
 	}
-
-	extraBody := req.ExtraBody
-	if extraBody == nil {
-		extraBody = map[string]any{}
+	var weight int
+	if req.Weight != nil && (json.Unmarshal(req.Weight, &weight) != nil || weight <= 0) {
+		common.BadRequest(c, service.ErrInvalidRouteWeight.Error())
+		return nil, nil, nil
 	}
-
-	modelProvider := models.ModelWithProvider{
+	if req.CustomerHeaders == nil {
+		req.CustomerHeaders = map[string]string{}
+	}
+	if req.ExtraBody == nil {
+		req.ExtraBody = map[string]any{}
+	}
+	return &models.ModelWithProvider{
 		ModelID:          req.ModelID,
 		ProviderModel:    req.ProviderModel,
 		ProviderID:       req.ProviderID,
@@ -146,19 +151,20 @@ func CreateModelProvider(c *gin.Context) {
 		Image:            &req.Image,
 		WithHeader:       &req.WithHeader,
 		Backup:           &req.Backup,
-		CustomerHeaders:  customerHeaders,
-		ExtraBody:        extraBody,
-		Weight:           req.Weight,
+		CustomerHeaders:  req.CustomerHeaders,
+		ExtraBody:        req.ExtraBody,
+		Weight:           weight,
 		InputPrice:       &req.InputPrice,
 		CacheReadPrice:   &req.CacheReadPrice,
 		OutputPrice:      &req.OutputPrice,
 		Currency:         req.Currency,
 		Peak:             req.Peak,
-	}
+	}, policy, fallback
+}
 
-	policy, fallback, err := req.tierSettings()
-	if err != nil {
-		common.BadRequest(c, err.Error())
+func CreateModelProvider(c *gin.Context) {
+	modelProvider, policy, fallback := bindModelProvider(c)
+	if modelProvider == nil {
 		return
 	}
 	if policy != nil {
@@ -167,11 +173,10 @@ func CreateModelProvider(c *gin.Context) {
 	if fallback != nil {
 		modelProvider.FastFallback = *fallback
 	}
-	defaultStatus := true
-	modelProvider.Status = &defaultStatus
+	modelProvider.Status = new(true)
 
-	if err := service.CreateRoute(c.Request.Context(), &modelProvider); err != nil {
-		if err == service.ErrInvalidTierPolicy {
+	if err := service.CreateRoute(c.Request.Context(), modelProvider); err != nil {
+		if err == service.ErrInvalidTierPolicy || err == service.ErrInvalidRouteWeight {
 			common.BadRequest(c, err.Error())
 			return
 		}
@@ -190,68 +195,20 @@ func UpdateModelProvider(c *gin.Context) {
 		return
 	}
 
-	var req ModelWithProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	updates, policy, fallback := bindModelProvider(c)
+	if updates == nil {
 		return
 	}
-
-	customerHeaders := req.CustomerHeaders
-	if customerHeaders == nil {
-		customerHeaders = map[string]string{}
-	}
-
-	extraBody := req.ExtraBody
-	if extraBody == nil {
-		extraBody = map[string]any{}
-	}
-
-	updates := models.ModelWithProvider{
-		ModelID:          req.ModelID,
-		ProviderID:       req.ProviderID,
-		ProviderModel:    req.ProviderModel,
-		ToolCall:         &req.ToolCall,
-		StructuredOutput: &req.StructuredOutput,
-		Image:            &req.Image,
-		WithHeader:       &req.WithHeader,
-		Backup:           &req.Backup,
-		CustomerHeaders:  customerHeaders,
-		ExtraBody:        extraBody,
-		Weight:           req.Weight,
-		InputPrice:       &req.InputPrice,
-		CacheReadPrice:   &req.CacheReadPrice,
-		OutputPrice:      &req.OutputPrice,
-		Currency:         req.Currency,
-		Peak:             req.Peak,
-	}
-
-	policy, fallback, err := req.tierSettings()
-	if err != nil {
-		common.BadRequest(c, err.Error())
-		return
-	}
-	if err := service.UpdateRouteWithTier(c.Request.Context(), uint(id), updates, policy, fallback); err != nil {
+	if err := service.ReplaceRouteWithTier(c.Request.Context(), uint(id), *updates, policy, fallback); err != nil {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrInvalidTierPolicy:
+		case service.ErrBoundRoute, service.ErrInvalidTierPolicy, service.ErrInvalidRouteWeight:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())
 		}
 		return
-	}
-
-	// 结构体更新会跳过零值，指针为 nil 正是"没配峰谷"的表达，因此它会被
-	// 整条跳过——用户把峰谷关掉后旧条款仍留在库里，下次开启会拿回一份陈年配置。
-	// 这里补一次显式清空。
-	if req.Peak == nil {
-		if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).
-			Update(c.Request.Context(), "peak", nil); err != nil {
-			common.InternalServerError(c, "Failed to clear peak terms: "+err.Error())
-			return
-		}
-		service.InvalidateModelRouteCache()
 	}
 
 	updatedModelProvider, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())

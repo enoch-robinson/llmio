@@ -15,6 +15,15 @@ func decodePrepared(t *testing.T, raw []byte) map[string]any {
 	return out
 }
 
+func mustPrepareBody(t *testing.T, raw []byte, model string, chat bool) map[string]any {
+	t.Helper()
+	out, err := Prepare(raw, model, chat)
+	if err != nil {
+		t.Fatalf("Prepare(chat=%t): %v", chat, err)
+	}
+	return decodePrepared(t, out)
+}
+
 func mustMap(t *testing.T, v any) map[string]any {
 	t.Helper()
 	m, ok := v.(map[string]any)
@@ -49,11 +58,7 @@ func TestPrepareResponsesStringInputAndMandatoryFields(t *testing.T) {
 		"reasoning":{"effort":"medium","summary":"auto"},
 		"include":["reasoning.encrypted_content"]
 	}`)
-	out, err := Prepare(raw, "gpt-5-codex", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "gpt-5-codex", false)
 	if body["model"] != "gpt-5-codex" {
 		t.Fatalf("model = %v", body["model"])
 	}
@@ -89,6 +94,46 @@ func TestPrepareResponsesStringInputAndMandatoryFields(t *testing.T) {
 	}
 }
 
+func TestPrepareSharedOptionsAndModeSpecificFields(t *testing.T) {
+	for chat, key := range map[bool]string{true: "messages", false: "input"} {
+		t.Run(key, func(t *testing.T) {
+			raw := `{"` + key + `":[{"role":"assistant","content":[{"type":"text","text":"ok","annotations":[]}]}],
+				"extension":true,"reasoning":{"summary":"auto","effort":"low"},"reasoning_effort":"high",
+				"text":{"other":true,"verbosity":"low"},"verbosity":"medium","response_format":{"type":"json_object"},
+				"tools":[{"type":"function","namespace":"ns","function":{"name":"f"}}],
+				"functions":false,"tool_choice":"auto","function_call":false}`
+			body := mustPrepareBody(t, []byte(raw), "m", chat)
+			reasoning := mustMap(t, body["reasoning"])
+			if reasoning["summary"] != "auto" || reasoning["effort"] != "high" {
+				t.Fatalf("reasoning = %v", reasoning)
+			}
+			text := mustMap(t, body["text"])
+			if text["other"] != true || text["verbosity"] != "medium" || mustMap(t, text["format"])["type"] != "json_object" {
+				t.Fatalf("text = %v", text)
+			}
+			if body["tool_choice"] != "auto" {
+				t.Fatalf("tool_choice = %v", body["tool_choice"])
+			}
+			input := mustSlice(t, body["input"])
+			if chat {
+				if len(input) != 2 || mustMap(t, input[0])["type"] != "additional_tools" {
+					t.Fatalf("chat input = %v", input)
+				}
+			} else if len(input) != 1 {
+				t.Fatalf("responses input = %v", input)
+			}
+			parts := mustSlice(t, mustMap(t, input[len(input)-1])["content"])
+			_, annotations := mustMap(t, parts[0])["annotations"]
+			_, extension := body["extension"]
+			_, tools := body["tools"]
+			wantPreserved := !chat
+			if annotations != wantPreserved || extension != wantPreserved || tools != wantPreserved {
+				t.Fatalf("mode-specific fields = %v", body)
+			}
+		})
+	}
+}
+
 func TestPrepareResponsesSystemRoleAndToolsPreserved(t *testing.T) {
 	raw := []byte(`{
 		"model":"m",
@@ -110,11 +155,7 @@ func TestPrepareResponsesSystemRoleAndToolsPreserved(t *testing.T) {
 		],
 		"tool_choice":{"type":"function","name":"ns.tool"}
 	}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "", false)
 	if body["model"] != "m" {
 		t.Fatalf("model = %v", body["model"])
 	}
@@ -199,12 +240,29 @@ func TestPrepareResponsesSystemRoleAndToolsPreserved(t *testing.T) {
 	}
 }
 
+type rejectedRequest struct {
+	name  string
+	body  string
+	field string
+}
+
+func checkRejectedRequests(t *testing.T, chat bool, cases []rejectedRequest) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Prepare([]byte(tc.body), "", chat)
+			if err == nil {
+				t.Fatalf("expected error")
+			}
+			if !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("error %q does not mention %q", err, tc.field)
+			}
+		})
+	}
+}
+
 func TestPrepareResponsesRejectsUnsupported(t *testing.T) {
-	cases := []struct {
-		name  string
-		body  string
-		field string
-	}{
+	cases := []rejectedRequest{
 		{"previous_response_id", `{"model":"m","input":"hi","previous_response_id":"resp_1"}`, "previous_response_id"},
 		{"conversation", `{"model":"m","input":"hi","conversation":"conv_1"}`, "conversation"},
 		{"prompt", `{"model":"m","input":"hi","prompt":{"id":"p"}}`, "prompt"},
@@ -225,17 +283,7 @@ func TestPrepareResponsesRejectsUnsupported(t *testing.T) {
 		{"tool_search", `{"model":"m","input":"hi","tool_search":{}}`, "tool_search"},
 		{"top_level_tool_search_type", `{"model":"m","input":"hi","tools":[{"type":"tool_search"}]}`, "tools[0]"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Prepare([]byte(tc.body), "", false)
-			if err == nil {
-				t.Fatalf("expected error")
-			}
-			if !strings.Contains(err.Error(), tc.field) {
-				t.Fatalf("error %q does not mention %q", err, tc.field)
-			}
-		})
-	}
+	checkRejectedRequests(t, false, cases)
 }
 
 func TestOmitUnsupportedCacheAndTruncation(t *testing.T) {
@@ -244,11 +292,7 @@ func TestOmitUnsupportedCacheAndTruncation(t *testing.T) {
 		if chat {
 			input = `"messages":[{"role":"user","content":"hello"}]`
 		}
-		out, err := Prepare([]byte(`{`+input+`,"truncation":"auto","prompt_cache_retention":"24h","multi_agent":false}`), "m", chat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := decodePrepared(t, out)
+		got := mustPrepareBody(t, []byte(`{`+input+`,"truncation":"auto","prompt_cache_retention":"24h","multi_agent":false}`), "m", chat)
 		for _, field := range []string{"truncation", "prompt_cache_retention", "multi_agent"} {
 			if _, ok := got[field]; ok {
 				t.Errorf("chat=%t: sent %s", chat, field)
@@ -259,11 +303,7 @@ func TestOmitUnsupportedCacheAndTruncation(t *testing.T) {
 
 func TestPrepareResponsesAllowsNonCriticalCompatibility(t *testing.T) {
 	raw := []byte(`{"model":"m","input":"hi","background":false,"n":1,"store":true,"stream":false,"temperature":1}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "", false)
 	if body["store"] != false || body["stream"] != true {
 		t.Fatalf("store/stream = %v/%v", body["store"], body["stream"])
 	}
@@ -302,11 +342,7 @@ func TestPrepareChatToResponsesMultiTurnTools(t *testing.T) {
 		"top_p":0.8,
 		"stream":false
 	}`)
-	out, err := Prepare(raw, "gpt-sub", true)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "gpt-sub", true)
 	if body["model"] != "gpt-sub" || body["store"] != false || body["stream"] != true {
 		t.Fatalf("mandatory fields wrong: %v", body)
 	}
@@ -381,11 +417,7 @@ func TestPrepareChatToResponsesMultiTurnTools(t *testing.T) {
 }
 
 func TestPrepareChatRejectsUnsupported(t *testing.T) {
-	cases := []struct {
-		name  string
-		body  string
-		field string
-	}{
+	cases := []rejectedRequest{
 		{"n", `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":2}`, "n"},
 		{"stop", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["x"]}`, "stop"},
 		{"background", `{"model":"m","messages":[{"role":"user","content":"hi"}],"background":true}`, "background"},
@@ -396,17 +428,7 @@ func TestPrepareChatRejectsUnsupported(t *testing.T) {
 		{"code_interpreter", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"code_interpreter"}]}`, "tools[0]"},
 		{"audio", `{"model":"m","messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"]}`, "modalities"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Prepare([]byte(tc.body), "", true)
-			if err == nil {
-				t.Fatalf("expected error")
-			}
-			if !strings.Contains(err.Error(), tc.field) {
-				t.Fatalf("error %q does not mention %q", err, tc.field)
-			}
-		})
-	}
+	checkRejectedRequests(t, true, cases)
 }
 
 func TestPrepareDropsSubscriptionOutputLimits(t *testing.T) {
@@ -471,11 +493,7 @@ func TestPrepareResponsesUngroupedToolsBecomeAdditionalTools(t *testing.T) {
 			{"type":"web_search"}
 		]
 	}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "", false)
 	input := mustSlice(t, body["input"])
 	if len(input) != 2 {
 		t.Fatalf("input length = %d: %v", len(input), input)
@@ -519,11 +537,7 @@ func TestPrepareResponsesUngroupedToolsBecomeAdditionalTools(t *testing.T) {
 
 func TestPrepareResponsesOnlyFunctionToolsOmitsTopLevelTools(t *testing.T) {
 	raw := []byte(`{"model":"m","input":"hi","tools":[{"type":"function","name":"only.fn","parameters":{"type":"object"}}]}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "", false)
 	if _, ok := body["tools"]; ok {
 		t.Fatalf("top-level tools should be omitted when all moved to additional_tools: %v", body["tools"])
 	}
@@ -539,11 +553,7 @@ func TestPrepareResponsesOnlyFunctionToolsOmitsTopLevelTools(t *testing.T) {
 
 func TestPrepareLegacyFunctionsBecomeAdditionalTools(t *testing.T) {
 	responses := []byte(`{"model":"m","input":"hi","functions":[{"name":"legacy.fn","description":"d","parameters":{"type":"object"}}]}`)
-	out, err := Prepare(responses, "", false)
-	if err != nil {
-		t.Fatalf("Prepare responses: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, responses, "", false)
 	input := mustSlice(t, body["input"])
 	prepended := mustMap(t, input[0])
 	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
@@ -557,11 +567,7 @@ func TestPrepareLegacyFunctionsBecomeAdditionalTools(t *testing.T) {
 	}
 
 	chat := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[{"name":"legacy.chat","parameters":{"type":"object"}}]}`)
-	out, err = Prepare(chat, "", true)
-	if err != nil {
-		t.Fatalf("Prepare chat: %v", err)
-	}
-	body = decodePrepared(t, out)
+	body = mustPrepareBody(t, chat, "", true)
 	input = mustSlice(t, body["input"])
 	prepended = mustMap(t, input[0])
 	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {

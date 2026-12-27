@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -130,14 +131,38 @@ func complaintText(body []byte) string {
 	return string(body)
 }
 
-// PlanDrop 四道闸，全过才允许删。sent 是**实发上游的字节**——上游点名的参数
-// 若不在里面，说明它抱怨的是别的东西（形状、嵌套），删无可删，判据必须拒。
-// 顺序刻意先廉后贵：形状/清单/去重都是 O(1)，存在性才碰 JSON。
+func dropsOutputContract(sent []byte, path string) bool {
+	root, rest, nested := strings.Cut(path, ".")
+	var fields []string
+	switch root {
+	case "response_format", "output_config", "output_format":
+		return true
+	case "text":
+		fields = []string{"format"}
+	case "generationConfig", "generation_config", "config":
+		fields = []string{"responseSchema", "response_schema", "responseJsonSchema", "response_json_schema", "responseMimeType", "response_mime_type"}
+	default:
+		return false
+	}
+	if nested {
+		field, _, _ := strings.Cut(rest, ".")
+		return slices.Contains(fields, field)
+	}
+	parent := gjson.GetBytes(sent, root)
+	for _, field := range fields {
+		if parent.Get(field).Exists() {
+			return true
+		}
+	}
+	return false
+}
+
+// PlanDrop 只允许删除实发请求中存在的可选参数，不能连同父对象一起删掉输出约束。
 func PlanDrop(sent []byte, path string, dropped map[string]bool) bool {
 	if len(path) == 0 || len(path) > 128 || !dropPathShape.MatchString(path) {
 		return false
 	}
-	if protectedFields[path] || dropped[path] {
+	if protectedFields[path] || dropped[path] || dropsOutputContract(sent, path) {
 		return false
 	}
 	return gjson.GetBytes(sent, path).Exists()

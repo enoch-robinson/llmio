@@ -8,6 +8,9 @@
   "count_filtered": "篩選後 {{total}} 個",
   "load_failed": "供應商列表載入失敗",
   "retry": "重試",
+  "templates_loading": "正在載入供應商範本…",
+  "templates_failed": "供應商範本載入失敗。仍可直接編輯現有供應商的 JSON 設定。",
+  "templates_retry": "重試載入範本",
   "filters": {
     "name": "供應商名稱",
     "name_placeholder": "輸入名稱",
@@ -22,6 +25,7 @@
     "name": "名稱",
     "type": "類型",
     "config": "設定",
+    "not_set": "未設定",
     "console": "控制台",
     "actions": "操作"
   },
@@ -36,7 +40,9 @@
     "edit_desc": "修改供應商資訊",
     "name_label": "名稱",
     "type_label": "類型",
-    "no_types": "暫無可用類型，請先設定範本。",
+    "name_required": "請輸入供應商名稱",
+    "type_required": "請選擇供應商類型",
+    "config_required": "請輸入設定",
     "config_label": "設定",
     "no_config": "目前供應商類型暫無額外設定。",
     "type_not_in_template": "目前供應商類型 {{type}} 不在範本列表中，可繼續使用或選擇其他類型。",
@@ -58,6 +64,10 @@
     "loading": "載入模型列表"
   },
   "toast": {
+    "create_success": "供應商 {{name}} 建立成功",
+    "create_failed": "建立供應商失敗：{{message}}",
+    "update_success": "供應商 {{name}} 更新成功",
+    "update_failed": "更新供應商失敗：{{message}}",
     "delete_success": "供應商 {{name}} 刪除成功",
     "delete_failed": "刪除供應商失敗: {{message}}",
     "copy_model": "已複製模型名稱: {{name}}",
@@ -94,6 +104,7 @@
       "note": "僅統計本次授權以來的閘道層級記錄，不代表實際訂閱扣款。— 表示暫無資料。"
     },
     "title": "ChatGPT OAuth",
+    "description": "查看連線狀態，管理 ChatGPT 帳號授權。",
     "loading": "載入 ChatGPT OAuth 狀態",
     "load_failed": "ChatGPT OAuth 狀態載入失敗",
     "retry": "重試",

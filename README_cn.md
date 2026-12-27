@@ -2,61 +2,77 @@
 
 中文 | [English](README.md)
 
-本 Fork 从 `origin/main` 创建工作分支，通过 PR 合入集成与发布主线 `main`。`master` 只镜像上游。定制镜像：`ghcr.io/enoch-robinson/llmio:latest`。参见[分支、同步与发布流程](docs/fork-maintenance.md)。
+LLMIO 是用 Go 编写的自托管网关，统一接入 OpenAI、Anthropic 和 Gemini。你可以按权重将请求分配给多个提供商，在控制台查看用量、延迟和费用。
 
-LLMIO 是一个基于 Go 的 LLM 负载均衡网关，为你的 LLM 客户端 (openclaw / claude code / codex / gemini cli / cherry studio / open webui ) 提供统一的 REST API、权重调度、可观测性与现代化管理界面，帮助你在一个服务中整合 OpenAI、Anthropic、Gemini 等不同模型能力。
+[首次调用](#首次调用) · [部署](#部署) · [API 端点](#api-端点) · [开发](#开发) · [Wiki](wiki/Home.md)
 
-个人自托管实验功能：[ChatGPT OAuth 授权与客户端接入](docs/chatgpt-oauth.md)。设置管理员 `TOKEN` 后可在「供应商」连接，默认自动管理加密密钥。**已有全模型 API Key 也能访问已发布的 ChatGPT 模型**，升级前请核对授权范围。使用前请确认适用条件；不需要时可设置 `LLMIO_CHATGPT_DISABLED=true`。
+## 快速开始
+
+### Docker
+
+确认 Docker 运行时和镜像代理支持 OCI Zstd。在终端将 `TOKEN` 设为足够长的随机管理令牌。留空会关闭管理和推理鉴权。只在本机开放 `7070`，远程访问使用 [TLS 反向代理](wiki/Deployment.md#反向代理)。
+
+```bash
+docker run -d --name llmio \
+  -p 127.0.0.1:7070:7070 -v "$PWD/db:/app/db" \
+  -e GIN_MODE=release -e TZ=Asia/Shanghai \
+  -e TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" \
+  ghcr.io/enoch-robinson/llmio:latest
+```
+
+### 首次调用
+
+1. 用 `TOKEN` 登录 <http://127.0.0.1:7070/>。在「提供商管理」添加 `openai` 提供商，填写上游 API 根地址（如 `https://api.openai.com/v1`）和上游 API Key。
+2. 在「模型管理」创建请求名 `gpt-4o-mini`。添加并启用关联，选择该提供商，填写账号实际可用的 Chat Completions 模型 ID，权重填 `1`。
+3. 在「密钥管理」新建并启用仅允许 `gpt-4o-mini` 的 AuthKey。把它设为 `LLMIO_API_KEY`，不要使用管理令牌或上游密钥。本次调用会消耗上游额度。
+
+```bash
+curl http://127.0.0.1:7070/openai/v1/chat/completions \
+  -H "Authorization: Bearer ${LLMIO_API_KEY:?请先设置客户端密钥}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"你好"}]}'
+```
+
+检查返回内容和「请求日志」。详见[图文步骤与排错](wiki/Getting-Started.md)和[各协议调用示例](wiki/API-Access.md)。
+
+**个人自托管实验功能**：[ChatGPT OAuth 授权与客户端接入](docs/chatgpt-oauth.md)。请先确认适用条件，设置管理员 `TOKEN` 后可在「提供商管理」连接，默认自动管理加密密钥。**已有全模型 API Key 也能访问已发布的 ChatGPT 模型**，升级前请核对授权范围。订阅推理须用 AuthKey，不能用 `TOKEN`。不需要时可设置 `LLMIO_CHATGPT_DISABLED=true`。
 
 **QQ 群：1083599685**
 
 ## 在线 Demo
 
-演示实例部署在 Vercel：**https://llmio-rust.vercel.app/**
-
-控制台口令：`demo`
-
-这是给人看形态的展示站，不是可以依赖的服务。控制台可以完整操作——里面预置了
-三个供应商、两个带权重路由的模型和一整天的请求日志，所以每个页面一进去就有东西看。
-有两处是刻意不真实的：供应商凭证全是占位符（`sk-demo-*`），因此"测试连通性"必然失败；
-数据库落在函数实例的临时存储里，实例回收即重置。日志保留、压缩、空间回收这些后台
-调度在那边不会运行。部署方式与"为什么只能用于演示"见
-[docs/vercel-demo.md](docs/vercel-demo.md)。
+[Vercel 演示站](https://llmio-rust.vercel.app/) 的控制台口令为 `demo`，可体验三个提供商、两个带权重路由的模型和一天的请求日志。**不要输入真实凭据。** `sk-demo-*` 是占位符，连通性测试会失败。实例回收后临时库重置，不运行日志保留、压缩和空间回收调度。详见[演示部署与限制](docs/vercel-demo.md)。
 
 ## 架构图
 
 ![LLMIO 架构图](./docs/llmio.svg)
 
 ## 功能特性
-- **OpenAI Decisions**：通过 `POST /v1/decisions` 原生调用判断、分类和评分模型，保留逐题答案和概率。见[配置、接口及验收说明](docs/openai-decisions.md)。
-- **统一 API**：兼容 OpenAI Chat Completions、OpenAI Responses 、Gemini Native 与 Anthropic Messages 格式，支持透传流式与非流式响应。
-- **协议互转**：客户端协议与上游协议不一致时自动翻译（OpenAI ⇄ Anthropic，含流式事件），转换边界内的字段要么整体拒绝并换下一家、要么逐条记账，不会静默丢弃。详见[协议互转](#协议互转)。
-- **自定义请求头与会话键**：每个「模型 × 上游」关联可配置带 `{{...}}` 占位符的请求头，会话键按请求体、入站会话头、对话根哈希逐级派生并保证非空，因此强制要求会话头的上游（如 opencode）也能直接接入。详见[自定义请求头与会话键](#自定义请求头与会话键)。
-- **权重调度**：`balancers/` 提供两种调度策略(根据权重大小随机/根据权重高低优先)，可按工具调用、结构化输出、多模态能力做智能分发。
-- **可视化管理后台**：Web UI（React + TypeScript + Tailwind + Vite）覆盖总览、用量分析、快速开始、提供商、模型路由、请求日志、会话对比、配额、密钥与系统配置。
-- **配额与余量**：把各家上游形态各异的用量 / 余额接口归一成同一结构，数据源分内置适配器、HTTP 与 JavaScript 沙箱脚本三类。详见[配额与余量](#配额与余量)。
-- **峰谷计费**：按时段对输入 / 缓存读 / 输出三档单价乘以系数，条款挂在「模型 × 上游」关联上，全局一份工作日日历并支持节假日同步。详见[峰谷计费](#峰谷计费)。
-- **用量分析**：时间序列、多维下钻、延迟分布、错误归类与模型性能五个视图，支持自定义时间范围与多值筛选。详见[用量分析](#用量分析)。
-- **请求日志与会话对比**：日志页支持多维多选筛选，单条日志可查看完整请求 / 响应；对比页最多同时比较 6 条日志，按缓存真实的构造顺序做前缀分析。
-- **访问密钥**：为不同客户端签发独立密钥，可单独启用 / 停用、设定过期时间、限制可用模型，并选择是否记录请求内容；每个密钥的使用次数与最近使用时间单独统计，日志页与分析页都可按其筛选。
-- **日志保留**：「系统配置」页可设置保留天数与定时清理开关（后台每小时检查一次），日志页另有手动清理入口，历史清理记录可查。
-- **速率与失败处理**：内建速率限制兜底、按模型可开关的熔断器与提供商连通性检测，保证故障隔离。
-- **本地持久化**：通过纯 Go 实现的 SQLite (`db/llmio.db`) 保存配置和调用记录，开箱即用。
-- **数据库压缩与空间回收**：请求正文按内容分块后全局去重，历史数据可原地迁移、可暂停续跑、可回滚；已释放的空间可在服务运行期间归还给文件系统，无需停机；空洞很大时也可一次整库重整（需要一段离线的独占窗口与约 2 倍库大小的空闲磁盘）。本机生产库副本实测 7.06 GiB → 1.47 GiB。详见[数据库压缩与空间回收](#数据库压缩与空间回收)。
-- **会话追踪**：在任意请求体中传入 `session_id` 字段（OpenAI SDK 可使用 `extra_body`），网关会将其记录到日志中，支持在管理界面搜索或通过 `GET /api/logs?session_id=` 接口过滤。
-- **可观测性**：每次请求均记录 TraceID、延迟分解（代理耗时 / 首包耗时 / 完成耗时）、TPS、Token 用量（输入 / 缓存 / 输出）及可选全量 IO 日志。支持按每百万 Token 单价（人民币 / 美元）计算单次请求费用，在日志详情中与提供商、模型等元数据一并展示。
+
+支持 OpenClaw、Claude Code、Codex、Gemini CLI、Cherry Studio 和 Open WebUI 等客户端。
+
+- **REST API**：OpenAI Chat Completions、Responses、Anthropic Messages 和 Gemini Native 支持流式与非流式透传。[OpenAI Decisions](docs/openai-decisions.md) 用于判断、分类和评分，保留逐题答案与概率。
+- **路由**：`balancers/` 支持按权重随机或优先调度，按工具调用、结构化输出和多模态能力筛选。支持限流兜底、按模型启用熔断及提供商连通性测试。见[协议互转](#协议互转)、[自定义请求头与会话键](#自定义请求头与会话键)。
+- **控制台**：React、TypeScript、Tailwind、Vite。提供总览、快速开发、提供商、模型路由、密钥、系统配置、[配额与余量](#配额与余量)、[峰谷计费](#峰谷计费)和支持多选筛选的[用量分析](#用量分析)。
+- **密钥**：按客户端独立启停，设置有效期、模型权限和 IO 记录。可查使用次数及最近使用时间，日志与分析均可按密钥筛选。
+- **日志**：支持多选筛选，可查 TraceID、提供商、模型、代理/首包/完成耗时、TPS、输入/缓存/输出 Token 和费用（按每百万 Token 配置人民币或美元单价）。可查看已记录的完整请求与响应，按缓存前缀构造顺序对比最多 6 条日志。
+- **会话**：请求体传 `session_id`（OpenAI SDK 用 `extra_body`），在控制台或通过 `GET /api/logs?session_id=` 查询。
+- **存储**：纯 Go SQLite 保存配置和日志。「系统配置」可设保留天数、启停定时清理（每小时检查）；日志页可手动清理、查看历史。见[数据库压缩与空间回收](#数据库压缩与空间回收)。
 
 ## 部署
 
-GHCR 镜像使用 OCI Zstd 压缩层，请确认容器运行时和镜像代理支持该格式。ChatGPT 授权助手不再打包进镜像，点击下载时由网关按需获取并校验；不能访问 GitHub 时可[只读挂载本地助手](docs/chatgpt-oauth.md#设置服务)。
+[Docker](#docker)、Compose、二进制任选其一。升级前检查镜像兼容性并[备份 `./db`](wiki/Deployment.md#数据备份与恢复)（含凭据和日志）。镜像不含 ChatGPT 授权助手，点击下载时网关获取固定版本并校验 SHA256。离线时[只读挂载可信助手](docs/chatgpt-oauth.md#设置服务)到 `/app/helpers:ro`，设置 `LLMIO_AUTH_HELPER_DOWNLOAD=0`。
 
 ### Docker Compose (推荐)
+
+在终端导出 `TOKEN`，创建 `docker-compose.yml`：
+
 ```yaml
 services:
   llmio:
     image: ghcr.io/enoch-robinson/llmio:latest
     ports:
-      - 7070:7070
+      - "127.0.0.1:7070:7070"
     volumes:
       - ./db:/app/db
     environment:
@@ -68,25 +84,18 @@ services:
 docker compose up -d
 ```
 
-### Docker
-```bash
-docker run -d \
-  --name llmio \
-  -p 7070:7070 \
-  -v $(pwd)/db:/app/db \
-  -e GIN_MODE=release \
-  -e TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" \
-  -e TZ=Asia/Shanghai \
-  ghcr.io/enoch-robinson/llmio:latest
-```
+启动后继续[首次调用](#首次调用)。
 
 ### 本地运行
-从 [本 Fork 的 Releases](https://github.com/enoch-robinson/llmio/releases) 下载并解压对应平台的二进制。若没有目标版本，使用上方 GHCR 镜像，或按下方开发步骤执行 `make build`。
-启动
+
+解压[本 Fork 的 Releases](https://github.com/enoch-robinson/llmio/releases) 中对应平台的应用包（[Linux amd64 示例](wiki/Deployment.md#发布包)），保留可执行文件旁的 `helpers/`。无对应版本可用 GHCR 镜像或 `make build`。正式二进制默认监听所有网络接口，启动前先限制访问。
 ```bash
 GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 ```
-运行后会自动在当前目录下创建 `./db/llmio.db` 作为 `sqlite` 持久化数据文件。
+
+服务会在当前目录创建 `./db/llmio.db`，运行用户须有 `./db` 的读写权限。写入调度、队列指标与锁竞争排查见 [SQLite 并发与监控](docs/sqlite-concurrency.md)。
+
+> 自 `v0.10.4-enoch.3` 起，镜像从 Alpine 改用 `distroless/static-debian12`，仅含静态二进制，没有 shell。为兼容已有挂载仍以 root 运行。请用 `docker logs`、`/api/metrics/*` 或从宿主机检查数据卷；核对 WAL 所在文件系统时在宿主机运行 `findmnt -T <挂载目录>`，见 [WAL 评估](docs/db-wal-evaluation.md)。
 
 ## 环境变量
 
@@ -103,6 +112,8 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 | `LLMIO_SERVER_PORT` | 服务监听端口 | `7070` | 服务监听端口 |
 | `LLMIO_DISCOVERY_AUTO` | 自动补充公开模型能力 | `true` | 遵守模型自动填写策略。设为 `false` 停止模型发现的后台目录下载和自动补充，不影响关联表单或手工覆盖 |
 | `TZ` | 时区设置，用于日志与任务调度 | 宿主机默认值 | 建议在容器环境中显式指定，如 `Asia/Shanghai` |
+| `LOG_LEVEL` | 应用日志最低级别（`debug`、`info`、`warn`、`error`） | `info` | 排查路由与提供商选择时临时切到 `debug` |
+| `DB_WAL` | 使用 SQLite WAL 和 `synchronous=NORMAL` | 关闭 | 仅限本地文件系统，不能用于 NFS/SMB。见[评估、切换与回滚](docs/db-wal-evaluation.md) |
 | `DB_COMPRESS` | 新写入的请求正文是否以压缩形态存储 | `true` | 设为 `false` 只影响新写入的行，历史压缩行仍可正常读取 |
 | `DB_VACUUM` | 启动时执行一次 SQLite VACUUM | 不执行 | 设置为 `true` 启用。VACUUM 独占写入，需要约 2 倍库大小的空闲磁盘 |
 | `DB_AUTO_VACUUM_REBUILD` | 既有库是否在启动时重建以启用增量回收空间 | `auto` | `auto` 只对空库设置 `auto_vacuum`；`on` 对既有库执行一次 VACUUM 完成转换（分钟级、独占写入、需 2 倍磁盘）；`off` 一概不修改。其他取值按 `auto` 处理 |
@@ -127,30 +138,27 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 ## 协议互转
 
-客户端协议与上游协议不一致时，网关在中间插一层翻译；两端协议相同时请求原样转发，不经过翻译层。
+Chat Completions 和 Messages 都可使用 `openai`、`anthropic` 上游。网关逐次判断，仅在协议不同时转换。模型默认开启「优先匹配相同协议」：有同协议上游就只选同协议，否则才互转；关闭后两种协议一起按权重调度。
 
-- **方向自动判定**：方向由「客户端协议」与「本次实际选中的上游类型」决定，逐个候选项判定，不需要为单次请求做配置。候选池按客户端协议构造：OpenAI 客户端可选 `openai` / `openai-res` / `anthropic` 上游，Anthropic 客户端可选 `anthropic` / `openai` 上游；Gemini 与 OpenAI Responses 上游不参与互转。
-- **优先匹配相同协议**：模型上的「优先匹配相同协议」开关（默认开启）决定两种协议的上游是否一起参与调度。开启时只要该模型下存在说客户端协议的上游，就只在这些上游中选择，转换仅在没有本协议上游时兜底；关闭后整个候选池按权重参与。
-- **转换范围**：请求体、非流式响应与流式事件三处都覆盖，Anthropic 的 `message_start` / `content_block_*` / `message_delta` / `message_stop` 与 OpenAI 的 chunk 序列可互相收发，包含工具调用、结束原因与用量口径的对应。
-- **翻不过去的部分不静默丢弃**：整体无法表达时按「拒绝」处理，路由器换下一家；只丢个别字段时按「记账」处理，在请求日志里留下短码。前者如 `n>1`、结构化输出、非零 penalty、logprobs，后者如 `top_k`、`thinking` 与 `reasoning_content`。
-- **在哪里看**：请求日志详情页在上游协议与客户端协议不同时显示「上游协议」字段与「协议转换」区块，逐条把短码译成说明；后端另有一条 `protocol bridged` 的告警日志。
+Responses 与 Chat 共享目录，但 Responses 和 Gemini 不参与互转。独立的 ChatGPT 适配器支持 Chat 和 Responses。
 
-跨协议转换时上游请求的 `max_tokens` 会补默认值 8192（Anthropic 侧必填，客户端未给时按此值补，并记 `defaulted_max_tokens`）。完整的逐字段映射、默认值取舍与流式状态机见 [docs/protocol-bridge.md](docs/protocol-bridge.md)，端到端验收见 `e2e/run_matrix.py`。
+- **转换范围**：请求体、非流式响应、工具调用、结束原因、Token 用量，以及 OpenAI chunk 与 Anthropic `message_start` / `content_block_*` / `message_delta` / `message_stop` 的双向映射。
+- **转到 Anthropic**：`json_object` 和 `json_schema` 映射到 `output_config.format`。必填的 `max_tokens` 缺失时补 8192，记录 `defaulted_max_tokens`。
+- **转换限制**：`n>1`、未知 `response_format.type`、非零 penalty 或请求 logprobs 时跳过该候选，改试下一家。丢弃 `top_k`、`thinking`、`reasoning_content` 等字段时逐项记录短码。
+- **排查**：日志详情显示「上游协议」，在「协议转换」中解释短码；后端记录 `protocol bridged` 告警。
+
+[字段映射、默认值取舍与流式状态机](docs/protocol-bridge.md) · 端到端验收：`e2e/run_matrix.py`。
 
 ## 自定义请求头与会话键
 
-- **自定义请求头**：每个「模型 × 上游」关联可以配置若干请求头，值支持 `{{...}}` 占位符：不含 `{{` 的值按字面量发送（既有配置行为不变），含占位符的按本次请求求值。可用占位符为 `{{session}}`、`{{session_id}}`、`{{model}}`、`{{provider_model}}`、`{{trace_id}}`、`{{auth_key_id}}`、`{{uuid}}`；未识别的占位符原样保留，便于暴露拼写错误而不是静默丢值。求值结果为空时由随机串兜底，保证已配置的请求头始终有非空值。
-- **会话键派生**：`{{session}}` 按优先级取值并保证非空——请求体 `session_id` → 入站会话头（`x-opencode-session` / `x-session-id` / `session_id`）→ 对话根哈希 → 随机串。对话根哈希以请求体中首条 user 消息为指纹，客户端不作任何配合时，同一对话的各轮请求仍得到相同的值，不同对话得到不同的值。
-- **为什么需要它**：部分上游（如 opencode）强制要求每个请求携带会话头，缺失或为空都会直接返回 400；而在自定义请求头里写死一个值，会让该上游下所有客户端、所有会话塌缩成同一个会话，造成上下文串扰与缓存互相覆盖。
-- **请求头优先级**：提供商自身配置 > 自定义请求头 > 透传的客户端请求头。「请求头透传」开关决定是否把客户端原始请求头带上去；无论是否透传，鉴权头与 `Accept-Encoding` 都会被剔除（前者避免凭据外泄，后者必须留给 Go 传输层自行协商，否则响应不会被透明解压）。
+- **按关联配置**：请求头中的 `{{session}}`、`{{session_id}}`、`{{model}}`、`{{provider_model}}`、`{{trace_id}}`、`{{auth_key_id}}`、`{{uuid}}` 逐次请求求值。不含 `{{` 的值与未知占位符原样保留；结果为空时改用随机串。
+- **会话键**：`{{session}}` 依次取请求体 `session_id` → 入站头 `x-opencode-session` / `x-session-id` / `session_id` → 密钥 ID、模型和首条用户消息的哈希 → 随机串。哈希跨轮稳定，但相同开场可能共用会话键。`{{session_id}}` 只取请求体字段。
+- **用途**：OpenCode 等上游缺少会话头或值为空时会返回 400。写死会话头会让所有客户端和对话共用同一会话，造成上下文串扰和缓存覆盖。
+- **优先级**：提供商配置 > 自定义头 > 客户端透传头（可关闭）。客户端鉴权头不透传；自定义头也不能重新引入 `X-LLMIO-Admin-Token` 和 `Accept-Encoding`。后者须由 Go 自行协商，才能透明解压。
 
 ## 数据库压缩与空间回收
 
-请求日志的体积几乎全部来自 `chat_ios` 表的三列正文（`input`、`of_string`、`of_string_array`）。
-编码类客户端每一轮都会把整段对话历史重新发送，因此第 N 轮的请求体几乎逐字节包含第 N−1 轮，
-同一段内容会在不同轮次之间重复出现数百次。逐行压缩看不到这一点（每行是独立的压缩窗口），
-整行哈希去重也命中不了（字节完全相同的整行占比不到 1%）。有效的办法是**按内容分块后全局去重**：
-同一段内容只保留一份。
+日志空间主要由 `chat_ios` 的 `input`、`of_string`、`of_string_array` 占用。编程客户端反复发送对话历史，同一段内容可能跨行重复数百次。逐行压缩无法复用这些前缀，完全相同的整行又不到 1%，因此采用按内容分块、全局去重。
 
 ### 迁移：把历史正文改写成压缩形态
 
@@ -171,37 +179,22 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 ### 空间回收：把已释放的页归还给文件系统
 
-SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`）下文件不会缩小。把页还给文件系统有
-两条路，它们要的东西不一样：
+SQLite 删除行后把页放回空闲列表。`auto_vacuum=0` 时文件不会缩小，增量回收无效，控制台会禁用入口并显示原因。写请求等锁超过 5 秒会失败。
 
-- **增量回收**要求数据库处于 `auto_vacuum=INCREMENTAL`（值为 2）。`auto_vacuum=0` 的库上它是个空
-  操作，所以那两个入口在这种库上**直接置灰**并把理由写在旁边。
-  - **新库**：在建表之前自动设为 INCREMENTAL，无额外代价。
-  - **既有库**：默认**不做任何修改**。需要转换时显式设置 `DB_AUTO_VACUUM_REBUILD=on`，服务会在
-    监听端口之前执行一次 VACUUM（本机 7 GiB 库实测约 1 分钟）。转换期间独占写入，需要约 2 倍库
-    大小的空闲磁盘；磁盘不足时跳过并记录原因，不影响服务启动。
-  - **一轮做什么**：逐个空闲页归还给文件系统（驱动会忽略 pragma 的参数，所以"一批"是一个事务里
-    连打若干条语句）。批量从 64 条起，在 16–512 之间按上一批的实测耗时自适应，目标每批约 2.5 秒
-    ——批量必须跟着库走：同样 512 条在一份库上 1.1 秒、在另一份上 8.9 秒，而越过 5 秒写请求就会
-    失败。它不修改数据，可以重复执行，也可以中断。单轮最长 90 秒，未完成的部分留待下一轮；连续
-    模式下批与批之间暂停 0.1 秒，使写入请求排队等待而不是失败。回收期间读取不受影响，写入请求
-    会变慢。
-- **整库重整（VACUUM）** 不要求 `auto_vacuum` 是哪个值。它把整个库重写一遍，一次把所有空闲页还
-  干净，比增量回收快得多（同一份 7 GiB 的库实测：几乎全是空闲页时 **895 毫秒**，全是活页时
-  **56 秒**——耗时跟**活数据量**走，不跟文件大小走），但整段过程独占数据库：读与写都进不来，写
-  请求等满 5 秒的耐心就失败。它需要约 2 倍库大小的空闲磁盘（动手之前预检）并且**一旦开始无法
-  中途停止**——一条语句没有"停下来"的时机。空洞很大（迁移、回滚、批量删除之后）时用它。
-- **两种方式的分工**：空闲空间很大时用 VACUUM（一次完成，但需离线且需 2 倍磁盘）；日常产生的小
-  空洞用增量回收（在线，不需要额外磁盘，但要先做上面那次转换）。
+- **日常小空洞用增量回收**：在线执行，不需额外磁盘，不改数据，不影响读取，可在批间停止并重复执行。单轮最长 90 秒，剩余页留待下轮，期间**写入可能超时**。持续模式在批间暂停 0.1 秒，让排队的写请求执行。
+- **迁移、回滚或批量删除后的大空洞用整库重整（VACUUM）**：不限制 `auto_vacuum` 模式，一次重写整库，比增量回收快。须安排离线窗口，**全程阻塞读写，开始后无法中止**。预检要求空闲磁盘至少为库大小的 2 倍加 64 MiB。耗时取决于活数据量：同一份 7 GiB 库几乎全空时实测 895 毫秒，全是活页时 56 秒。
+
+**启用增量回收**：新库建表前自动设为 `auto_vacuum=INCREMENTAL`（值为 2），无需重建。既有库默认不变；设 `DB_AUTO_VACUUM_REBUILD=on` 后，服务在监听前独占执行一次 VACUUM（本机 7 GiB 库约 1 分钟）。磁盘不足时跳过转换并记录原因，不影响启动。
+
+**批量调整**：驱动忽略 pragma 参数，每条语句只回收一页。每批一个事务，从 64 条起，按耗时在 16–512 条间调整，目标约 2.5 秒。相同的 512 条在两份库上分别耗时 1.1 秒和 8.9 秒。
 
 ### 控制台
 
-控制台「系统配置」页的**数据库压缩**卡片提供迁移进度与压缩比、数据库文件大小与可回收空间读数，
-以及「开始迁移」「暂停」「回滚为明文」「回收空间」「立即重整」五个操作，并可在「调整策略」中配置
-迁移策略（是否后台自动推进、每批行数、每批字节数、批间暂停、冷静期），在「回收策略」中配置回收
-策略（是否后台自动回收、可回收空间门槛、检查周期）。两个回收入口在确认之前各说各的代价：回收说
-写入排队变慢，重整说读写都进不来、写入请求会失败。输入项标题旁的「?」在悬停或键盘聚焦时给出
-取值范围与越界行为。
+「系统配置 → 数据库压缩」显示迁移进度、压缩比、库文件大小和可回收空间。可选「开始迁移」「暂停」「回滚为明文」；「回收空间」和「立即重整」在确认前分别提示写入阻塞和停机风险。
+
+- 「调整策略」：后台自动迁移、每批行数和字节数、批间暂停、冷静期。
+- 「回收策略」：后台自动回收、可回收空间门槛、检查周期。
+- 悬停或用键盘聚焦「?」查看取值范围与越界处理。
 
 ### 管理接口
 
@@ -239,17 +232,9 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
 - `DB_COMPRESS=false` 只停止**新写入行**的压缩，历史压缩行仍可正常读取。
 
 压缩比与耗时取决于语料。以一份 12,483 行（正文合计 5.64 GiB）的生产库副本为例，本机实测：迁移
-36 秒，配合 VACUUM 后数据库文件 7.06 GiB → 1.47 GiB；增量回收平均约 1,500 页/秒。完整的测量
-过程与取舍见 [docs/db-compression-phase0.md](docs/db-compression-phase0.md)（读路径基准）、
-[docs/db-compression-phase3.md](docs/db-compression-phase3.md)（块表与去重）、
-[docs/db-compression-phase4.md](docs/db-compression-phase4.md)（迁移与调度）、
-[docs/db-compression-phase5.md](docs/db-compression-phase5.md)（存储层与增量回收）、
-[docs/db-compression-phase6.md](docs/db-compression-phase6.md)（响应体两列的原地回填）、
-[docs/db-compression-phase7.md](docs/db-compression-phase7.md)（整库重整、自适应批量，以及重整
-期间写入请求的实测代价）、
-[docs/db-compression-safety.md](docs/db-compression-safety.md)（帧格式与安全边界）。
-“改用逐行标准 gzip”这一方案按实测体积评估后已否决，见
-[docs/db-compression-replacement-evaluation.md](docs/db-compression-replacement-evaluation.md)。
+36 秒，配合 VACUUM 后数据库文件 7.06 GiB → 1.47 GiB；增量回收平均约 1,500 页/秒。
+
+实测与取舍：[读路径基准](docs/db-compression-phase0.md)、[块表与去重](docs/db-compression-phase3.md)、[迁移调度](docs/db-compression-phase4.md)、[存储与增量回收](docs/db-compression-phase5.md)、[响应体两列原地回填](docs/db-compression-phase6.md)、[自适应批量与重整对写入的影响](docs/db-compression-phase7.md)、[帧格式与安全边界](docs/db-compression-safety.md)、[逐行 gzip 因体积过大未采用](docs/db-compression-replacement-evaluation.md)。
 
 ## 配额与余量
 
@@ -347,35 +332,29 @@ SQLite 删除行只是把页放回空闲列表；默认配置（`auto_vacuum=0`�
 
 ## 开发
 
-克隆项目
-   ```bash
-   git clone https://github.com/enoch-robinson/llmio.git
-   cd llmio
-   ```
-使用 go.mod 指定的 Go、Node 22.12+（22.x）和 webui/package.json 指定的 Bun：
+[makefile](makefile) · [本地提交检查](docs/commit-check.md) · [开发与测试](wiki/Development.md) · [分支、同步与发布流程](docs/fork-maintenance.md)
 
-前端使用 `webui/bun.lock` 冻结安装，依赖安装脚本默认禁用。`overrides` 将 Radix 弹层和滚动锁依赖各固定为一个版本，避免关闭菜单后页面无法点击或滚动。测试请用 `bun run test` 调用 Vitest，不要使用 Bun 内置测试器。
-   ```bash
-   make setup
-   make dev
-   ```
-访问 `http://127.0.0.1:5173/`。开发后端默认监听 `127.0.0.1:17070`，数据库为 `.artifacts/dev.db`。`make preview` 改用一次性演示库（登录输入 `preview`），停止后删除。`make build` 构建内嵌管理台的正式二进制；`make run` 需要已有前端产物，默认使用实际库。
+使用 [go.mod](go.mod) 指定的 Go、Node 22.12+（22.x）和 [webui/package.json](webui/package.json) 指定的 Bun。从 `origin/main` 创建工作分支，通过 PR 合入本 Fork 的集成与发布主线 `main`。`master` 只镜像上游。
 
-测试
-   ```bash
-   make check  # lint、类型检查与 vet
-   make commit-check  # 按暂存内容分流，见 docs/commit-check.md
-   make ci     # 完整源码门禁，报告在 .artifacts/checks.jsonl
-   python e2e/run_matrix.py --upstream stub
-   ```
+```bash
+git clone https://github.com/enoch-robinson/llmio.git
+cd llmio
+make doctor
+make setup
+make dev
+```
 
-- `go test ./...` 跑后端单测；前端单测与覆盖率门禁由 `bun run test:coverage` 执行，阈值写在 `webui/vitest.config.ts`，低于阈值即失败。
-- `e2e/run_matrix.py` 是协议互转的端到端验收车，默认使用本地桩上游，不依赖外部凭据；加 `--upstream opencode` 可对真实上游跑小矩阵（会消耗用量）。`e2e/check_compression.py` 不信任接口自报的数，直接打开库文件核对压缩形态与 `auto_vacuum` 是否真的落在磁盘上。`e2e/check_vacuum.py` 量的是重整对并发流量的代价：复制一份库、删行造出空洞、重整，再数期间有多少写请求失败、最长等了多久。它拒绝指向仓库目录下的库，一切写入只落在自己的副本上；`--leave` 会备好一个"洞还没收"的实例交人手点。
-- `.github/workflows/test.yml` 并行执行前端 lint 与测试、生产资源构建与 Go 检查。Go 全仓测试一次生成覆盖率，仍要求 ≥70%。
+- **本地**：<http://127.0.0.1:5173/>，API 默认 `127.0.0.1:17070`，开发库 `.artifacts/dev.db`。`make preview` 改用一次性演示库（口令 `preview`，退出即删）。均无需 `webui/dist`。
+- **正式运行**：`make build` 内嵌管理台。`make run`（`go run .`）须先用 `make webui` 构建前端，默认打开**实际库**、监听所有网络接口。先设置 `TOKEN` 并限制访问。
+- **前端**：按 `webui/bun.lock` 冻结安装，禁用安装脚本。保留 Radix 弹层与滚动锁的单版本覆盖，避免关闭菜单后无法点击或滚动。在 `webui/` 用 `bun run test`（Vitest，非 Bun 内置测试器）或 `bun run test:coverage`（[覆盖率门禁](webui/vitest.config.ts)）。
+- **测试**：`make check`（lint、类型检查、vet）、`make test-tools`（Node、Python 3）、`make test`（工具和前后端单测）。无 `dist` 只测 Go：`go test -tags=devui ./...`。
+- **检查**：`make check-plan` 只读预览，不代替检查。核对暂存差异后执行 `make commit-check`。发布前重跑全量 `make ci`（`.artifacts/checks.jsonl`）。提交、推送、发布分别授权。
+- **验收**：[协议矩阵](wiki/Development.md#协议互转端到端测试)默认用本地桩，无需凭据；`--upstream opencode` 消耗真实额度。[存储脚本](wiki/Development.md#其他验收脚本)核对压缩与 `auto_vacuum` 落盘，测重整期间写入失败与等待时间。只用隔离副本，`--leave` 保留未重整实例供手测。
+- **[Push 与 PR](.github/workflows/test.yml)**：并行检查前端 lint、覆盖率、构建和 Go 格式（`gofmt`）、`go vet`、全仓单测及覆盖率（≥70%）、单二进制构建。
 
 ## API 端点
 
-LLMIO 提供多供应商兼容的 REST API，支持以下端点：
+[客户端示例](wiki/API-Access.md) · [管理接口](wiki/Management-API.md) · [提供商与模型配置](wiki/Providers-and-Models.md)
 
 | 供应商 | 端点路径 | 方法 | 功能 | 认证方式 |
 |--------|----------|------|------|----------|
@@ -384,6 +363,7 @@ LLMIO 提供多供应商兼容的 REST API，支持以下端点：
 | LiteLLM | `/v1/model/info`、`/openai/v1/model/info` | GET | 模型能力与公开报价，支持 `?model={id}` | Bearer Token |
 | OpenAI | `/openai/v1/chat/completions` | POST | 创建聊天完成 | Bearer Token |
 | OpenAI | `/openai/v1/responses` | POST | 创建响应 | Bearer Token |
+| OpenAI | `/openai/v1/decisions`、`/v1/decisions` | POST | 判断、分类与评分（非流式） | Bearer Token |
 | Anthropic | `/anthropic/v1/models`、`/anthropic/v1/models/{id}` | GET | 模型列表与详情 | x-api-key 或 Bearer Token |
 | Anthropic | `/anthropic/v1/messages` | POST | 创建消息 | x-api-key 或 Bearer Token |
 | Anthropic | `/anthropic/v1/messages/count_tokens` | POST | 计算Token数量 | x-api-key 或 Bearer Token |
@@ -401,7 +381,7 @@ LLMIO 提供多供应商兼容的 REST API，支持以下端点：
 
 OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/openai/v1`。同一个 `/models` 响应保留 OpenAI 字段，并提供 OpenRouter 的 `architecture`、`supported_parameters`、`endpoints` 和可选的 `context_length`、`top_provider`、`pricing`。支持选择发现格式的客户端可选 `openrouter` 读取这些字段，或选 `litellm` 读取 `/model/info`。`/api/v1` 只提供 OpenRouter 发现别名，不是推理入口。`org/model` 这类 ID 也可通过 `/v1/model/org/model` 或 `/openai/v1/model/org/model` 查询。Claude Code 使用 `ANTHROPIC_BASE_URL=http://localhost:7070/anthropic` 并开启 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`；客户端还会自行过滤 ID。
 
-发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。如果 Responses 关联也可能进入 Chat 候选池，其限制会纳入 Chat 的自动聚合，但不会据此新增 Chat 功能。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
+发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。仅有 Responses 关联的模型不能通过 Chat Completions 调用。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
 
 **OpenCode V2**：在「密钥管理 → OpenCode 配置」复制单个提供商片段，加入现有 `providers`，不要覆盖同名项或替换整个文件。也可在浏览器本地选择 `opencode.json` 或 `opencode.jsonc`，检查新增项后下载合并副本；副本保留原文件中的凭据，不要分享。为 OpenCode 服务设置片段中 `env` 指定的环境变量（下例为 `LLMIO_API_KEY`，若 ID 是 `llmio-hk` 则为 `LLMIO_HK_API_KEY`），在 `/models` 中选择模型，不必修改默认模型。
 
@@ -449,36 +429,35 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 
 ### 认证方式
 
-LLMIO 根据端点类型使用不同的认证方式：
+使用[首次调用](#首次调用)创建的客户端 AuthKey。以下示例只查询模型列表；[发送 Anthropic 消息](wiki/API-Access.md#anthropic-messages)须使用 `POST` 和 JSON 请求体。
 
 #### 1. OpenAI 格式端点（Bearer Token）
 适用于：`/openai/v1/*` 和 `/v1/*` 中的 OpenAI 兼容端点
 ```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" http://localhost:7070/openai/v1/models
+curl -H "Authorization: Bearer $LLMIO_API_KEY" http://localhost:7070/openai/v1/models
 ```
 
 #### 2. Anthropic 格式端点（x-api-key 或 Bearer Token）
 两种都收：Claude Code 在 `ANTHROPIC_API_KEY` 下发 `x-api-key`，在 `ANTHROPIC_AUTH_TOKEN` 下发 `Authorization: Bearer`。两个头同时出现时以 `x-api-key` 为准。
 适用于：`/anthropic/v1/*` 和 `/v1/*` 中的 Anthropic 兼容端点
 ```bash
-curl -H "x-api-key: YOUR_TOKEN" http://localhost:7070/anthropic/v1/messages
-# 同一个 token，换成 ANTHROPIC_AUTH_TOKEN 的携带方式：
-curl -H "Authorization: Bearer YOUR_TOKEN" http://localhost:7070/anthropic/v1/messages
+curl -H "x-api-key: $LLMIO_API_KEY" http://localhost:7070/anthropic/v1/models
+curl -H "Authorization: Bearer $LLMIO_API_KEY" http://localhost:7070/anthropic/v1/models
 ```
 
 #### 3. Gemini Native 端点（x-goog-api-key）
 适用于：`/gemini/v1beta/*` 中的 Gemini 原生端点
 ```bash
-curl -H "x-goog-api-key: YOUR_TOKEN" http://localhost:7070/gemini/v1beta/models
+curl -H "x-goog-api-key: $LLMIO_API_KEY" http://localhost:7070/gemini/v1beta/models
 ```
 
-对于cc或者codex, 使用如下环境变量接入鉴权
+先将客户端地址指向[可信网关](wiki/API-Access.md#客户端环境变量)，再按客户端选择对应的一行（Claude Code 两种方式二选一）：
+
 ```bash
-export OPENAI_API_KEY=<YOUR_TOKEN>
-export ANTHROPIC_API_KEY=<YOUR_TOKEN>
-# 可选：也认 ANTHROPIC_AUTH_TOKEN（它以 Authorization: Bearer 发送）
-export ANTHROPIC_AUTH_TOKEN=<YOUR_TOKEN>
-export GEMINI_API_KEY=<YOUR_TOKEN>
+export OPENAI_API_KEY="$LLMIO_API_KEY"
+export ANTHROPIC_API_KEY="$LLMIO_API_KEY"
+export ANTHROPIC_AUTH_TOKEN="$LLMIO_API_KEY"
+export GEMINI_API_KEY="$LLMIO_API_KEY"
 ```
 > **注意**：`/v1/*` 路径为兼容性保留，建议使用新的供应商特定路径。
 

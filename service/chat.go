@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -182,7 +184,6 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		default:
 			b = balancers.NewLottery(items)
 		}
-		// 是否开启熔断
 		if providersWithMeta.Breaker {
 			b = balancers.BalancerWrapperBreaker(b)
 		}
@@ -192,7 +193,6 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// balancer 在本请求内可变：主池耗尽后指向备用池
 	balancer := newBalancer(providersWithMeta.WeightItems)
 	backupBalancer := newBalancer(providersWithMeta.BackupWeightItems)
-	hasBackup := len(providersWithMeta.BackupWeightItems) > 0
 	usingBackup := false
 
 	// 降级状态提示：终态错误与候选池中途清空都要带上它，
@@ -231,23 +231,15 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	// 最后一次失败的真实原因（由 fail 闭包在每轮失败时刷新）。轮询池空或
 	// 重试耗尽时跟着收尾错误一起透给客户端——没有它，客户端只看得到一句
 	// 无从下手的 "All retry failed"，真实原因要进库翻 chat_logs.error 才有。
-	lastErr := error(nil)
+	var lastErr, localRejection error
 	// 最后一轮失败的分类信息：上游状态码与安全的 Retry-After，用于在重试耗尽
 	// 或候选池为空时构造有意义的 *RelayError。
 	var lastFailure relayFailure
 	lastSubscription := false
 	var subscriptionErr error
 
-	// fail 在重试循环外声明一次（闭包逐轮重建是无谓的分配）。当轮的 log 以值
-	// 传入：失败记录要按"这一家"快照——下一轮开头 bridgeNotes 会被清空，
-	// 而"这一家失败时我们丢了什么"正是排查重试时要看的东西。
-	// lastErr 一并收下：全部尝试耗尽后客户端只拿得到一句 "All retry failed"，
-	// 真实原因（预检拒绝的原文、上游的 400 报文）必须跟着透出去，否则排查
-	// 只能进库里翻 chat_logs.error。
-	// fail 只入队、不直接写库；持续过载时入队也会等待。
-	// 入队失败（记录器关闭）只记一条错误；客户端的真实失败原因仍由
-	// lastErr 透出，不依赖日志是否写成功。
-	fail := func(err error, currentLog models.ChatLog) {
+	// 按本轮快照入队，下一轮会清空 bridgeNotes。写入器过载时仍会等待。
+	recordFailure := func(err error, currentLog models.ChatLog) error {
 		if plan != nil {
 			// Keep only a fixed attribution, never a URL or nested error.
 			if context.Cause(ctx) == privacy.Unavailable {
@@ -263,11 +255,12 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		if currentLog.UpstreamStyle == consts.StyleChatGPT {
 			currentLog.BridgeNotes = bridgeNotes.subscriptionResult().tierNotes(currentLog.BridgeNotes)
 		}
-		lastErr = err
 		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
 			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
 		}
+		return err
 	}
+
 	stopError := func(stage ErrStage) error {
 		if context.Cause(ctx) == privacy.Unavailable {
 			return privacy.Unavailable
@@ -282,11 +275,11 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			return nil
 		}
 		err := stopError(stage)
-		fail(err, log)
+		recordFailure(err, log)
 		return err
 	}
 
-	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话��，
+	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话键，
 	// 避免重试期间会话漂移（随机兜底分支尤其需要）
 	sessionKey := ""
 	if plan == nil {
@@ -315,7 +308,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 熔断器在 Pop 时才剔除已熔断的节点，取完再判断主池是否耗尽。
 			// 跳过节点不消耗派发次数。仅降权的 429 仍留在主池。
 			id, err := balancer.Pop()
-			if err != nil && hasBackup && !usingBackup && balancer.Empty() {
+			if err != nil && !usingBackup && balancer.Empty() && !backupBalancer.Empty() {
 				balancer = backupBalancer
 				usingBackup = true
 				slog.Warn("all primary providers exhausted, falling back to backup providers",
@@ -326,11 +319,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if subscriptionErr != nil {
 					return nil, nil, 0, nil, subscriptionErr
 				}
-				msg := fmt.Sprintf("balancer pop err: %v, traceID: %s%s", err, traceID, lastErrorSuffix(lastErr)+backupHint())
-				if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
-					slog.Error("save failed log error", "error", lerr)
+				cause := cmp.Or(lastErr, localRejection)
+				msg := fmt.Sprintf("balancer pop err: %v, traceID: %s%s", err, traceID, lastErrorSuffix(cause)+backupHint())
+				if localRejection == nil {
+					if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
+						slog.Error("save failed log error", "error", lerr)
+					}
 				}
-				return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, lastErr != nil, plan == nil && !lastSubscription)
+				return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, cause != nil, plan == nil && !lastSubscription)
 			}
 
 			modelWithProvider, ok := providersWithMeta.ModelWithProviderMap[id]
@@ -356,9 +352,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
 			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
 			subscription := provider.Type == consts.StyleChatGPT
-			lastSubscription = subscription
-			subscriptionErr = nil
-			lastFailure = relayFailure{}
+			skipLocal := func(reason error) {
+				localRejection = reason
+				if subscription && lastErr == nil {
+					subscriptionErr = reason
+				}
+				balancers.Skip(balancer, id)
+				retry--
+			}
 			var client *http.Client
 			var subscriptionStart time.Time
 			if subscription {
@@ -371,9 +372,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				if bindErr != nil {
 					// The grant may have changed since the per-request pool was built.
 					if providersWithMeta.mixed {
-						subscriptionErr = bindErr
-						balancers.Skip(balancer, id)
-						retry--
+						skipLocal(bindErr)
 						continue
 					}
 					return nil, nil, 0, nil, bindErr
@@ -452,7 +451,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				Currency:       modelWithProvider.Currency,
 				PeakPeriod:     peakPeriod,
 			}
-			// 根据请求原始请求头 是否透传请求头 自定义请求头 构建新的请求头
+
 			withHeader := lo.FromPtrOr(modelWithProvider.WithHeader, false)
 			var headers http.Header
 			if plan == nil {
@@ -492,17 +491,26 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					}
 				}
 			}
+			var failure relayFailure
+			fail := func(err error) {
+				lastErr = recordFailure(err, log)
+				lastFailure = failure
+				lastSubscription = subscription
+				localRejection, subscriptionErr = nil, nil
+			}
 			if translator != nil {
-				converted, notes, err := translator.Request(reqBody, bridge.Options{})
-				if err != nil {
-					// 翻不过去 = 这家上游服务不了。与 BuildReq 失败同一条路：记账、
-					// 移出待选、换下一家
-					fail(fmt.Errorf("bridge request: %w", err), log)
-					balancer.Delete(id)
+				var notes []bridge.Note
+				reqBody, notes, err = translator.Request(reqBody, bridge.Options{})
+				if _, unsupported := errors.AsType[*bridge.Unsupported](err); unsupported {
+					skipLocal(recordFailure(fmt.Errorf("bridge request: %w", err), log))
 					continue
 				}
 				bridgeNotes.record(notes)
-				reqBody = converted
+				if err != nil {
+					fail(fmt.Errorf("bridge request: %w", err))
+					balancer.Delete(id)
+					continue
+				}
 			}
 
 			// session_id 不能透给上游。before.hasSessionID 是解析请求体时顺手记下的，
@@ -515,7 +523,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			hasSessionID := (before.hasSessionID && translator == nil) || len(modelWithProvider.ExtraBody) > 0
 			rawBody, err := buildUpstreamBodyKnown(reqBody, modelWithProvider.ExtraBody, hasSessionID)
 			if err != nil {
-				fail(err, log)
+				fail(err)
 				balancer.Delete(id)
 				continue
 			}
@@ -543,14 +551,13 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 				rawBody, dropped, tier, err = planbridge.PrepareWithClientTier(rawBody, original, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, modelWithProvider.TierPolicy)
 				if err != nil {
-					fail(err, log)
+					recordFailure(err, log)
+					invalid := fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
 					if providersWithMeta.mixed && planbridge.TierConflict(err) {
-						subscriptionErr = fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
-						balancers.Skip(balancer, id)
-						retry--
+						skipLocal(invalid)
 						continue
 					}
-					return nil, nil, 0, nil, fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
+					return nil, nil, 0, nil, invalid
 				}
 				attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, false)
 				for i, field := range dropped {
@@ -585,7 +592,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
 				default:
 				}
-				lastFailure = relayFailure{}
+				failure = relayFailure{}
 
 				// 每次都重建请求：删参改的是 rawBody，BuildReq 必须带着新字节重打
 				if plan != nil {
@@ -611,8 +618,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 				req, err := chatModel.BuildReq(ctx, headers, modelWithProvider.ProviderModel, rawBody)
 				if err != nil {
-					fail(err, log)
-					// 构建请求失败 移除待选
+					fail(err)
 					balancer.Delete(id)
 					nextProvider = true
 					break
@@ -659,7 +665,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 				}
 				res, cancelAttempt, err = doWithHeaderTimeout(attemptCtx, client, req, headerTimeout)
 				if err != nil {
-					if subscription && plan != nil && (chatgpt.AdmissionDenied(err) || errors.Is(err, errAdmissionTimeout)) {
+					denied := subscription && chatgpt.AdmissionDenied(err)
+					if subscription && plan != nil && (denied || errors.Is(err, errAdmissionTimeout)) {
 						// Activate prepared the privacy mapping but no POST was sent.
 						plan.Attempts--
 					}
@@ -672,7 +679,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					if subscription && tier == "fast" && modelWithProvider.FastFallback && errors.Is(err, chatgpt.ErrFastRejected) {
 						rawBody, err = sjson.SetBytes(rawBody, "service_tier", "default")
 						if err != nil {
-							fail(chatgpt.ErrInvalid, log)
+							recordFailure(chatgpt.ErrInvalid, log)
 							return nil, nil, 0, nil, chatgpt.ErrInvalid
 						}
 						tier = "default"
@@ -680,12 +687,20 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, true)
 						continue
 					}
-					lastFailure = relayFailure{timedOut: isTimeoutFailure(err)}
+
 					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
 					// 请求 ctx 上的上游调用会被一并取消。打上阶段与归因后再落库，
 					// 否则日志里只剩下六个字母，看不出是客户端跑了还是上游没连上。
 					// 头阶段超时已被包装层区分为 errResponseHeaderTimeout（cancel 已在内部释放）。
-					fail(MarkStage(StageUpstreamRequest, ctx, err), log)
+					staged := MarkStage(StageUpstreamRequest, ctx, err)
+					if denied && providersWithMeta.mixed && !tierFallback {
+						recordFailure(staged, log)
+						skipLocal(err)
+						nextProvider = true
+						break
+					}
+					failure.timedOut = isTimeoutFailure(err)
+					fail(staged)
 					if subscription {
 						if !providersWithMeta.mixed || !chatgpt.CanFailover(err) {
 							return nil, nil, 0, nil, err
@@ -698,9 +713,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						} else {
 							balancers.Skip(balancer, id)
 						}
-						if chatgpt.AdmissionDenied(err) && !tierFallback {
-							retry--
-						} else if retry+1 >= maxRetry {
+						if retry+1 >= maxRetry {
 							return nil, nil, 0, nil, err
 						}
 					} else {
@@ -728,7 +741,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						if reason == nil {
 							reason = chatgpt.ErrResponse
 						}
-						fail(MarkStage(StageResponseStream, ctx, reason), log)
+						recordFailure(MarkStage(StageResponseStream, ctx, reason), log)
 						return nil, nil, 0, nil, reason
 					}
 					res.Body = body
@@ -737,7 +750,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					break
 				}
 
-				lastFailure = relayFailure{status: res.StatusCode, retryAfter: res.Header.Get("Retry-After")}
+				failure = relayFailure{status: res.StatusCode, retryAfter: res.Header.Get("Retry-After")}
 				// 错误体只进日志与自愈判定，闸在 1MB 防病态上游打爆内存与日志
 				byteBody, rerr := readErrorBody(res.Body, cancelAttempt, retryDeadline)
 				res.Body.Close()
@@ -751,14 +764,14 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					slog.Error("read body error", "error", rerr)
 				}
 				if errors.Is(rerr, errResponseBodyTimeout) {
-					lastFailure.timedOut = true
+					failure.timedOut = true
 				}
 				contentType := res.Header.Get("Content-Type")
 				complete := rerr == nil && len(byteBody) < errorBodyLimit
 				safeRetry := !providersWithMeta.mixed || (res.StatusCode >= 400 && complete && replay.Rejection(res.StatusCode, contentType, byteBody))
 				if style == consts.StyleOpenAIDecisions && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
 					err := &DecisionInputError{Status: res.StatusCode, Body: byteBody}
-					fail(err, log)
+					recordFailure(err, log)
 					return nil, nil, 0, nil, err
 				}
 
@@ -782,7 +795,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 						bridgeNotes.record([]bridge.Note{bridge.Note(SelfHealNotePrefix + path)})
 						// 自愈也是一次真实上游调用，失败行与最终成功行都如实计数
 						log.Retry = retry + healed
-						fail(fmt.Errorf("status: %d, body: %s (self-heal: dropped %s)", res.StatusCode, string(byteBody), path), log)
+						fail(fmt.Errorf("status: %d, body: %s (self-heal: dropped %s)", res.StatusCode, string(byteBody), path))
 						continue
 					}
 				}
@@ -791,7 +804,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					if res.StatusCode == http.StatusTooManyRequests {
 						balancer.Reduce(id)
 					}
-					fail(fmt.Errorf("status: %d, ambiguous upstream response", res.StatusCode), log)
+					fail(fmt.Errorf("status: %d, ambiguous upstream response", res.StatusCode))
 					return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
 				}
 
@@ -807,18 +820,16 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 							bridgeNotes.record([]bridge.Note{bridge.NoteDroppedToolResultImage})
 						}
 						log.Retry = retry + healed + 1
-						fail(fmt.Errorf("status: %d, body: %s (downgrade: tool content to text, %d image(s) dropped)", res.StatusCode, string(byteBody), droppedImgs), log)
+						fail(fmt.Errorf("status: %d, body: %s (downgrade: tool content to text, %d image(s) dropped)", res.StatusCode, string(byteBody), droppedImgs))
 						continue
 					}
 				}
 
-				fail(fmt.Errorf("status: %d, body: %s", res.StatusCode, string(byteBody)), log)
+				fail(fmt.Errorf("status: %d, body: %s", res.StatusCode, string(byteBody)))
 
 				if res.StatusCode == http.StatusTooManyRequests {
-					// 达到RPM限制 降低权重
 					balancer.Reduce(id)
 				} else {
-					// 非RPM限制 移除待选
 					balancer.Delete(id)
 				}
 				res = nil
@@ -841,13 +852,13 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					cancelAttempt(nil)
 					balancer.Delete(id)
 					if providersWithMeta.mixed && (!complete || !replay.Rejection(res.StatusCode, res.Header.Get("Content-Type"), head)) {
-						fail(errors.New("ambiguous upstream response during provider error check"), log)
+						fail(errors.New("ambiguous upstream response during provider error check"))
 						return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
 					}
 					if readErr != nil {
-						fail(fmt.Errorf("read body failed: %w", readErr), log)
+						fail(fmt.Errorf("read body failed: %w", readErr))
 					} else {
-						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, head), log)
+						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, head))
 					}
 					continue
 				}
@@ -868,7 +879,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 					if stopped := requestStopped(StageResponseStream, log); stopped != nil {
 						return nil, nil, 0, nil, stopped
 					}
-					fail(fmt.Errorf("bridge response: %w", err), log)
+					fail(fmt.Errorf("bridge response: %w", err))
 					balancer.Delete(id)
 					if errors.Is(err, bridge.ErrInvalidResponse) {
 						return nil, nil, 0, nil, privacy.BadResponse
@@ -1270,7 +1281,7 @@ func splitWeightItems(modelWithProviders []models.ModelWithProvider, providerMap
 	weightItems := make(map[uint]int)
 	backupWeightItems := make(map[uint]int)
 	for _, mp := range modelWithProviders {
-		if _, ok := providerMap[mp.ProviderID]; !ok {
+		if _, ok := providerMap[mp.ProviderID]; !ok || mp.Weight <= 0 {
 			continue
 		}
 		if lo.FromPtrOr(mp.Backup, false) {
@@ -1359,7 +1370,7 @@ func ProvidersWithMetaBymodelsName(ctx context.Context, style string, before Bef
 		cacheKey := key
 		cacheKey.model = strings.Clone(cacheKey.model)
 		modelRouteCacheMu.Lock()
-		if key.generation == routeGeneration.Load() {
+		if len(meta.ModelWithProviderMap) > 0 && key.generation == routeGeneration.Load() {
 			modelRouteCache[cacheKey] = modelRouteCacheEntry{meta: meta, at: time.Now()}
 		}
 		modelRouteCacheMu.Unlock()
@@ -1382,8 +1393,7 @@ func InvalidateModelRouteCache() {
 }
 
 // deepCopyProvidersWithMeta 只复制在转发路径上会被原地改写的字段：
-// balancers.NewLottery/NewRotor 按引用持有 WeightItems/BackupWeightItems，
-// balancer.Delete/Reduce 会原地改写——共享缓存会永久压缩候选池。
+// Lottery 持有权重表并原地删改；请求级筛选也会删候选，不能写穿共享缓存。
 // ModelWithProviderMap、ProviderMap 及其嵌套字段（CustomerHeaders/ExtraBody/Peak）
 // 在整条转发路径上只读，直接共享缓存引用，不额外分配。
 func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
@@ -1403,7 +1413,6 @@ func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
 	}
 }
 
-// loadProvidersWithMeta 是路由解析的查库本体，无缓存；缓存语义见 ProvidersWithMetaBymodelsName。
 var errNoRoute = errors.New("route unavailable")
 
 func routeForRequest(ctx context.Context, meta *ProvidersWithMeta, style string, before Before) (*ProvidersWithMeta, error) {
@@ -1456,7 +1465,8 @@ func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*Provid
 		return nil, err
 	}
 
-	modelWithProviderChain := gorm.G[models.ModelWithProvider](models.DB).Where("model_id = ?", model.ID).Where("status = ?", true)
+	modelWithProviderChain := gorm.G[models.ModelWithProvider](models.DB).
+		Where("model_id = ? AND status = ?", model.ID, true)
 	if before.toolCall {
 		modelWithProviderChain = modelWithProviderChain.Where("tool_call = ?", true)
 	}
@@ -1478,7 +1488,19 @@ func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*Provid
 		return nil, fmt.Errorf("not provider for model %s: %w", before.Model, errNoRoute)
 	}
 
-	modelWithProviderMap := lo.KeyBy(modelWithProviders, func(mp models.ModelWithProvider) uint { return mp.ID })
+	meta := &ProvidersWithMeta{
+		generation:   key.generation,
+		preferDirect: model.PreferDirect,
+		MaxRetry:     model.MaxRetry,
+		TimeOut:      model.TimeOut,
+		Strategy:     model.Strategy,
+		Breaker:      lo.FromPtrOr(model.Breaker, false),
+	}
+	modelWithProviders = slices.DeleteFunc(modelWithProviders, func(mp models.ModelWithProvider) bool { return mp.Weight <= 0 })
+	if len(modelWithProviders) == 0 {
+		return meta, nil
+	}
+	meta.ModelWithProviderMap = lo.KeyBy(modelWithProviders, func(mp models.ModelWithProvider) uint { return mp.ID })
 
 	providerRows, err := gorm.G[models.Provider](models.DB).
 		Where("id IN ?", lo.Map(modelWithProviders, func(mp models.ModelWithProvider, _ int) uint { return mp.ProviderID })).
@@ -1493,11 +1515,11 @@ func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*Provid
 		providerRows = poolFor(providerRows, style, model.PreferDirect)
 	}
 
-	providerMap := lo.KeyBy(providerRows, func(p models.Provider) uint { return p.ID })
+	meta.ProviderMap = lo.KeyBy(providerRows, func(p models.Provider) uint { return p.ID })
 
 	// 配置解析在这里做一次；请求路径直接复用指针。配置非法时不放入，
 	// BalanceChat 会回退到 providers.New 并按旧行为把错误暴露给这一家上游。
-	parsedProviders := make(map[uint]providers.Provider, len(providerRows))
+	meta.ParsedProviders = make(map[uint]providers.Provider, len(providerRows))
 	// Determine transport safety before per-request privacy and key filters.
 	// Removing an ineligible route must never enable replay on the others.
 	var hasSubscription, hasAPI bool
@@ -1505,24 +1527,11 @@ func loadProvidersWithMeta(ctx context.Context, key modelRouteCacheKey) (*Provid
 		hasSubscription = hasSubscription || p.Type == consts.StyleChatGPT
 		hasAPI = hasAPI || p.Type != consts.StyleChatGPT
 		if pm, err := providers.New(p.Type, p.Config, p.Proxy); err == nil {
-			parsedProviders[p.ID] = pm
+			meta.ParsedProviders[p.ID] = pm
 		}
 	}
 
-	weightItems, backupWeightItems := splitWeightItems(modelWithProviders, providerMap)
-
-	return &ProvidersWithMeta{
-		generation:           key.generation,
-		preferDirect:         model.PreferDirect,
-		mixed:                hasSubscription && hasAPI,
-		ModelWithProviderMap: modelWithProviderMap,
-		WeightItems:          weightItems,
-		BackupWeightItems:    backupWeightItems,
-		ProviderMap:          providerMap,
-		ParsedProviders:      parsedProviders,
-		MaxRetry:             model.MaxRetry,
-		TimeOut:              model.TimeOut,
-		Strategy:             model.Strategy,
-		Breaker:              lo.FromPtrOr(model.Breaker, false),
-	}, nil
+	meta.mixed = hasSubscription && hasAPI
+	meta.WeightItems, meta.BackupWeightItems = splitWeightItems(modelWithProviders, meta.ProviderMap)
+	return meta, nil
 }

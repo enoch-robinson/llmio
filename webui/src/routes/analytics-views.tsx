@@ -57,7 +57,7 @@ import {
   formatSeconds,
   formatTps,
 } from "@/lib/format"
-import type { ErrorGroup, GroupStat, StatsResult, StatsLogRow } from "@/lib/api"
+import type { ErrorGroup, GroupStat, LatencyStat, StatsResult, StatsLogRow } from "@/lib/api"
 
 /** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
 const DASH = "—"
@@ -67,9 +67,41 @@ function formatSuccessRate(g: Pick<GroupStat, "success" | "error" | "successRate
   return g.success + g.error > 0 ? formatPercent(g.successRate) : DASH
 }
 
+function performanceCells(g: GroupStat, tps: (value: number) => string) {
+  // 延迟/吞吐只在成功请求上统计；无成功样本时是"不适用"，不是 0
+  const hasSuccess = g.success > 0
+  return (
+    <>
+      <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
+      <TableCell className="reading text-right">{formatSuccessRate(g)}</TableCell>
+      <TableCell className="reading text-right">{hasSuccess ? tps(g.avgTps) : DASH}</TableCell>
+      <TableCell className="reading text-right">{hasSuccess ? tps(g.maxTps) : DASH}</TableCell>
+      <TableCell className="reading text-right">
+        {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
+      </TableCell>
+      <TableCell className="reading text-right">
+        {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
+      </TableCell>
+    </>
+  )
+}
+
 // ---------------------------------------------------------------------------
 // 下钻
 // ---------------------------------------------------------------------------
+
+const BREAKDOWN_METRICS = [
+  "total",
+  "success_rate",
+  "avg_tps",
+  "max_tps",
+  "avg_first_chunk",
+  "p95_first_chunk",
+  "cache_hit",
+  "tokens",
+  "retries",
+  "avg_proxy",
+] as const
 
 /**
  * 五维下钻表。
@@ -134,34 +166,17 @@ export function BreakdownView({
               <TableHeader>
                 <TableRow>
                   <TableHead>{t("breakdown.columns.name")}</TableHead>
-                  <TableHead className="text-right">{t("breakdown.columns.total")}</TableHead>
-                  <TableHead className="text-right">
-                    {t("breakdown.columns.success_rate")}
-                  </TableHead>
-                  <TableHead className="text-right">{t("breakdown.columns.avg_tps")}</TableHead>
-                  <TableHead className="text-right">{t("breakdown.columns.max_tps")}</TableHead>
-                  <TableHead className="text-right">
-                    {t("breakdown.columns.avg_first_chunk")}
-                  </TableHead>
-                  <TableHead className="text-right">
-                    {t("breakdown.columns.p95_first_chunk")}
-                  </TableHead>
-                  <TableHead className="text-right">
-                    {t("breakdown.columns.cache_hit")}
-                  </TableHead>
-                  <TableHead className="text-right">{t("breakdown.columns.tokens")}</TableHead>
-                  <TableHead className="text-right">{t("breakdown.columns.retries")}</TableHead>
-                  <TableHead className="text-right">
-                    {t("breakdown.columns.avg_proxy")}
-                  </TableHead>
+                  {BREAKDOWN_METRICS.map((column) => (
+                    <TableHead key={column} className="text-right">
+                      {t(`breakdown.columns.${column}`)}
+                    </TableHead>
+                  ))}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {groups.map((g) => {
                   const isSelected = selected.includes(g.name)
                   const shown = dimension === "ua" ? shortenLabel(g.name) : g.name
-                  // 延迟/吞吐只在成功请求上统计；无成功样本时是"不适用"，不是 0
-                  const hasSuccess = g.success > 0
                   return (
                     <TableRow key={g.name}>
                       <TableCell className="max-w-[220px]">
@@ -182,22 +197,7 @@ export function BreakdownView({
                           {shown}
                         </button>
                       </TableCell>
-                      <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
-                      <TableCell className="reading text-right">
-                        {formatSuccessRate(g)}
-                      </TableCell>
-                      <TableCell className="reading text-right">
-                        {hasSuccess ? g.avgTps.toFixed(1) : DASH}
-                      </TableCell>
-                      <TableCell className="reading text-right">
-                        {hasSuccess ? g.maxTps.toFixed(1) : DASH}
-                      </TableCell>
-                      <TableCell className="reading text-right">
-                        {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
-                      </TableCell>
-                      <TableCell className="reading text-right">
-                        {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
-                      </TableCell>
+                      {performanceCells(g, (value) => value.toFixed(1))}
                       {/* 缓存命中率的分母是 prompt（后端口径），因此列名用"缓存命中"
                           而不是"缓存率"——它说的是输入的哪一部分来自缓存 */}
                       <TableCell className="reading text-right">
@@ -214,7 +214,7 @@ export function BreakdownView({
                       </TableCell>
                       <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
                       <TableCell className="reading text-right">
-                        {hasSuccess ? formatDurationMs(g.avgProxyMs) : DASH}
+                        {g.success > 0 ? formatDurationMs(g.avgProxyMs) : DASH}
                       </TableCell>
                     </TableRow>
                   )
@@ -244,17 +244,22 @@ export function BreakdownView({
 export function LatencyView({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation("analytics")
   const fc = stats.latency.firstChunk
+  const tpsUnit = t("latency.tps_unit")
   // 延迟与吞吐只在成功请求上统计；无成功样本时不把占位 0 当成读数
   const hasSuccess = stats.kpi.success > 0
 
-  const percentiles: { label: string; value: string }[] = [
-    { label: t("latency.p50"), value: hasSuccess ? formatSeconds(fc.p50) : DASH },
-    { label: t("latency.p90"), value: hasSuccess ? formatSeconds(fc.p90) : DASH },
-    { label: t("latency.p95"), value: hasSuccess ? formatSeconds(fc.p95) : DASH },
-    { label: t("latency.p99"), value: hasSuccess ? formatSeconds(fc.p99) : DASH },
-    { label: t("latency.avg"), value: hasSuccess ? formatSeconds(fc.avg) : DASH },
-    { label: t("latency.max"), value: hasSuccess ? formatSeconds(fc.max) : DASH },
-  ]
+  function readings(
+    stat: LatencyStat,
+    keys: Exclude<keyof LatencyStat, "histogram">[],
+    format: (value: number) => string
+  ) {
+    return keys.map((key) => (
+      <div key={key}>
+        <div className="text-[11px] text-muted-foreground">{t(`latency.${key}`)}</div>
+        <div className="reading text-sm font-medium">{hasSuccess ? format(stat[key]) : DASH}</div>
+      </div>
+    ))
+  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -268,41 +273,26 @@ export function LatencyView({ stats }: { stats: StatsResult }) {
           histogram={fc.histogram ?? { edges: [], counts: [], total: 0 }}
         />
         <div className="mt-3 grid grid-cols-3 gap-2 border-t border-border pt-3 sm:grid-cols-6">
-          {percentiles.map((p) => (
-            <div key={p.label}>
-              <div className="text-[11px] text-muted-foreground">{p.label}</div>
-              <div className="reading text-sm font-medium">{p.value}</div>
-            </div>
-          ))}
+          {readings(fc, ["p50", "p90", "p95", "p99", "avg", "max"], formatSeconds)}
         </div>
       </Panel>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Panel title={t("latency.tps_title")}>
-          <StatRow
-            items={[
-              { label: t("latency.avg"), value: hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH },
-              { label: t("latency.p50"), value: hasSuccess ? stats.latency.tps.p50.toFixed(1) : DASH },
-              { label: t("latency.p95"), value: hasSuccess ? stats.latency.tps.p95.toFixed(1) : DASH },
-              { label: t("latency.max"), value: hasSuccess ? stats.latency.tps.max.toFixed(1) : DASH },
-            ]}
-            unit={t("latency.tps_unit")}
-          />
+          <div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {readings(stats.latency.tps, ["avg", "p50", "p95", "max"], (v) => v.toFixed(1))}
+            </div>
+            {tpsUnit && <p className="mt-2 text-[11px] text-muted-foreground">{tpsUnit}</p>}
+          </div>
         </Panel>
 
         <Panel title={t("latency.proxy_title")}>
-          <StatRow
-            items={[
-              {
-                label: t("latency.avg"),
-                value: hasSuccess ? formatDurationMs(stats.latency.proxyMs.avg) : DASH,
-              },
-              {
-                label: t("latency.p95"),
-                value: hasSuccess ? formatDurationMs(stats.latency.proxyMs.p95) : DASH,
-              },
-            ]}
-          />
+          <div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {readings(stats.latency.proxyMs, ["avg", "p95"], formatDurationMs)}
+            </div>
+          </div>
         </Panel>
       </div>
 
@@ -310,7 +300,7 @@ export function LatencyView({ stats }: { stats: StatsResult }) {
         <Board
           title={t("latency.tps_board")}
           rows={stats.topTps}
-          metric={(r) => `${r.tps.toFixed(1)} ${t("latency.tps_unit")}`}
+          metric={(r) => `${r.tps.toFixed(1)} ${tpsUnit}`}
         />
         <Board
           title={t("latency.slowest_board")}
@@ -318,28 +308,6 @@ export function LatencyView({ stats }: { stats: StatsResult }) {
           metric={(r) => formatSeconds(r.firstChunkMs / 1000)}
         />
       </div>
-    </div>
-  )
-}
-
-function StatRow({
-  items,
-  unit,
-}: {
-  items: { label: string; value: string }[]
-  unit?: string
-}) {
-  return (
-    <div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {items.map((it) => (
-          <div key={it.label}>
-            <div className="text-[11px] text-muted-foreground">{it.label}</div>
-            <div className="reading text-sm font-medium">{it.value}</div>
-          </div>
-        ))}
-      </div>
-      {unit && <p className="mt-2 text-[11px] text-muted-foreground">{unit}</p>}
     </div>
   )
 }
@@ -697,8 +665,6 @@ export function ModelsView({
    * 组头与成员行都是同一列的文字，不缩进的话谁属于谁只能靠背景色猜。
    */
   const row = (g: GroupStat, label: string, sub = false) => {
-    // 延迟/吞吐只在成功请求上统计；无成功样本时不把占位 0 当成读数
-    const hasSuccess = g.success > 0
     return (
       <TableRow key={g.name}>
         <TableCell className="max-w-[220px]">
@@ -706,20 +672,7 @@ export function ModelsView({
             {label}
           </span>
         </TableCell>
-        <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
-        <TableCell className="reading text-right">{formatSuccessRate(g)}</TableCell>
-        <TableCell className="reading text-right">
-          {hasSuccess ? formatTps(g.avgTps) : DASH}
-        </TableCell>
-        <TableCell className="reading text-right">
-          {hasSuccess ? formatTps(g.maxTps) : DASH}
-        </TableCell>
-        <TableCell className="reading text-right">
-          {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
-        </TableCell>
-        <TableCell className="reading text-right">
-          {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
-        </TableCell>
+        {performanceCells(g, formatTps)}
         <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
         <TableCell className="reading text-right">
           {mixedCurrency ? DASH : formatCost(g.cost, currency)}

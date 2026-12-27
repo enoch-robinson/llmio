@@ -1,10 +1,11 @@
 import type { Scope } from "@/lib/privacy"
 import type { Provider } from "@/lib/api";
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useFieldArray, useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { z } from "zod";
 import { configAPI, createModelProvider, defaultModelAutofillPolicy, getModelMetadata, updateModelProvider } from "@/lib/api";
 import type { Model, ModelAutofillPolicy, ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider, ProviderModel } from "@/lib/api";
@@ -89,32 +90,35 @@ const emptyAutofill = (enabled: boolean, overwrite: boolean): ModelAutofillState
   manual: false,
 });
 
-const headerPairSchema = z.object({
-  key: z.string().min(1, { message: "请求头键不能为空" }),
-  value: z.string().default(""),
-});
+function createAssociationSchema(t: TFunction<"models">) {
+  const price = z.number().min(0, t("validation.price_nonnegative")).default(0);
+  const headerPairSchema = z.object({
+    key: z.string().min(1, t("validation.header_required")),
+    value: z.string().default(""),
+  });
 
-export const modelProviderFormSchema = z.object({
-  model_id: z.number().positive({ message: "模型ID必须大于0" }),
-  provider_name: z.string().min(1, { message: "提供商模型名称不能为空" }),
-  provider_id: z.number().positive({ message: "提供商ID必须大于0" }),
-  tool_call: z.boolean(),
-  tier_policy: z.enum(["client", "standard", "prefer_fast", "fast"]).optional(),
-  fast_fallback: z.boolean().optional(),
-  structured_output: z.boolean(),
-  image: z.boolean(),
-  with_header: z.boolean(),
-  backup: z.boolean().default(false),
-  weight: z.number().positive({ message: "权重必须大于0" }),
-  customer_headers: z.array(headerPairSchema).default([]),
-  extra_body: z.string().default(""),
-  input_price: z.number().min(0).default(0),
-  cache_read_price: z.number().min(0).default(0),
-  output_price: z.number().min(0).default(0),
-  currency: z.enum(["CNY", "USD"]).default("CNY"),
-});
+  return z.object({
+    model_id: z.number().positive(t("validation.model_required")),
+    provider_name: z.string().min(1, t("validation.provider_model_required")),
+    provider_id: z.number().positive(t("validation.provider_required")),
+    tool_call: z.boolean(),
+    tier_policy: z.enum(["client", "standard", "prefer_fast", "fast"]).optional(),
+    fast_fallback: z.boolean().optional(),
+    structured_output: z.boolean(),
+    image: z.boolean(),
+    with_header: z.boolean(),
+    backup: z.boolean().default(false),
+    weight: z.number().positive(t("validation.weight_positive")),
+    customer_headers: z.array(headerPairSchema).default([]),
+    extra_body: z.string().default(""),
+    input_price: price,
+    cache_read_price: price,
+    output_price: price,
+    currency: z.enum(["CNY", "USD"]).default("CNY"),
+  });
+}
 
-export type ModelProviderFormValues = z.input<typeof modelProviderFormSchema>;
+export type ModelProviderFormValues = z.input<ReturnType<typeof createAssociationSchema>>;
 
 type UseModelProviderFormParams = {
   selectedModelId: number | null;
@@ -122,7 +126,7 @@ type UseModelProviderFormParams = {
   providers?: Provider[];
   providerModelsMap: Record<number, ProviderModel[]>;
   loadProviderModels: (providerId: number, force?: boolean) => Promise<void>;
-  onReload: (modelId: number) => Promise<void> | void;
+  onSaved: (modelId: number, delta: 0 | 1) => void;
 };
 
 export const useModelProviderForm = ({
@@ -131,9 +135,13 @@ export const useModelProviderForm = ({
   providers,
   providerModelsMap,
   loadProviderModels,
-  onReload,
+  onSaved,
 }: UseModelProviderFormParams) => {
   const { t } = useTranslation("models");
+  const schema = useMemo(() => createAssociationSchema(t), [t]);
+  const session = useRef(0);
+  const savingSession = useRef<number | null>(null);
+  const [saving, setSaving] = useState(false);
   const [open, setOpenState] = useState(false);
   const openRef = useRef(false);
   openRef.current = open;
@@ -142,7 +150,7 @@ export const useModelProviderForm = ({
   /**
    * 峰谷条款，null = 这条关联没配（后端那一列落 NULL，按基础价计费）。
    *
-   * 与 RHF 那份表单并列放在这里而不是塞进 modelProviderFormSchema：条款是
+   * 与 RHF 那份表单并列放在这里而不是塞进校验规则：条款是
    * 可增删的时段数组，zod schema 给它只能编成一串嵌套字段，而校验要报的是
    * "第几段"（见 lib/peak.ts 的 validateTermsForm），渲染时又得从字段路径
    * 翻译回去。存成独立的 state，校验结论原样就是界面要的字。
@@ -175,7 +183,7 @@ export const useModelProviderForm = ({
   };
 
   const form = useForm<ModelProviderFormValues>({
-    resolver: zodResolver(modelProviderFormSchema),
+    resolver: zodResolver(schema),
     defaultValues: getDefaultFormValues(),
   });
 
@@ -188,11 +196,11 @@ export const useModelProviderForm = ({
   const watchedProviderModel = form.watch("provider_name");
 
   useEffect(() => {
-    if (selectedProviderId && selectedProviderId > 0) {
+    if (open && selectedProviderId > 0) {
       loadProviderModels(selectedProviderId);
     }
     setShowProviderModels(false);
-  }, [selectedProviderId, loadProviderModels]);
+  }, [open, selectedProviderId, loadProviderModels]);
 
   // -------------------------------------------------------------------------
   // 自动填写（§5.1）
@@ -283,14 +291,20 @@ export const useModelProviderForm = ({
   }, [clearAutofillTimers]);
 
   const setOpen = useCallback(
-    (value: boolean | ((previous: boolean) => boolean)) => {
-      const next = typeof value === "function" ? value(openRef.current) : value;
+    (next: boolean) => {
+      session.current += 1;
+      setSaving(false);
       openRef.current = next;
       if (!next) invalidateAutofill();
       setOpenState(next);
     },
     [invalidateAutofill],
   );
+
+  useEffect(() => {
+    setOpen(false);
+    return () => { session.current += 1; };
+  }, [selectedModelId, setOpen]);
 
   const getCurrentTarget = useCallback(() => {
     const providerId = Number(form.getValues("provider_id") ?? 0);
@@ -803,7 +817,7 @@ export const useModelProviderForm = ({
     const target = providers?.find(p => p.ID === values.provider_id);
 
     return {
-      model_id: values.model_id,
+      model_id: editingAssociation?.ModelID ?? values.model_id,
       provider_name: values.provider_name,
       provider_id: values.provider_id,
       tool_call: values.tool_call,
@@ -893,15 +907,19 @@ export const useModelProviderForm = ({
         return;
       }
     }
+    const submitted = session.current;
+    if (!openRef.current || savingSession.current === submitted) return;
+    const payload = buildPayload(values, peakTerms);
+    if (!payload) {
+      form.setError("extra_body", {
+        type: "validate",
+        message: t("association_form.extra_body_invalid"),
+      }, { shouldFocus: true });
+      return;
+    }
+    savingSession.current = submitted;
+    setSaving(true);
     try {
-      const payload = buildPayload(values, peakTerms);
-      if (!payload) {
-        form.setError("extra_body", {
-          type: "validate",
-          message: t("association_form.extra_body_invalid"),
-        }, { shouldFocus: true });
-        return;
-      }
       if (editingAssociation) {
         const leavingSubscription = providers?.some(p =>
           p.ID === editingAssociation.ProviderID && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE
@@ -909,22 +927,26 @@ export const useModelProviderForm = ({
         await updateModelProvider(editingAssociation.ID, leavingSubscription
           ? { ...payload, tier_policy: "", fast_fallback: false }
           : payload);
-        toast.success("关联管理更新成功");
-        setEditingAssociation(null);
+        onSaved(payload.model_id, 0);
+        if (session.current !== submitted) return;
+        toast.success(t("toast.association_updated"));
       } else {
         const created = await createModelProvider(payload);
-        configure?.({ kind: 'association_ids', id: created.ID, name: created.ProviderModel })
-        toast.success("关联管理创建成功");
+        onSaved(payload.model_id, 1);
+        if (session.current !== submitted) return;
+        configure?.({ kind: "association_ids", id: created.ID, name: created.ProviderModel });
+        toast.success(t("toast.association_created"));
       }
-
       setOpen(false);
-      form.reset(getDefaultFormValues());
-      setPeakTerms(null);
-      await onReload(values.model_id);
     } catch (err) {
+      if (session.current !== submitted) return;
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(`${editingAssociation ? "更新" : "创建"}关联管理失败: ${message}`);
-      console.error(err);
+      toast.error(t(editingAssociation ? "toast.association_update_failed" : "toast.association_create_failed", { message }));
+    } finally {
+      if (savingSession.current === submitted) {
+        savingSession.current = null;
+        setSaving(false);
+      }
     }
   };
 
@@ -949,6 +971,7 @@ export const useModelProviderForm = ({
   return {
     form,
     open,
+    saving,
     setOpen,
     editingAssociation,
     showProviderModels,

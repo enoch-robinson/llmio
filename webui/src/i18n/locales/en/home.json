@@ -93,6 +93,16 @@
     "no_data": "No requests in this range",
     "no_data_hint": "Try another range, or check whether the gateway has traffic yet"
   },
+  "guide": {
+    "title": "Send your first request",
+    "next": "Next step",
+    "providers": "Add an upstream provider. Skip this step if you already have one.",
+    "models": "Create a model and link it to a model from your provider.",
+    "associate": "Select an existing model and link it to an upstream model.",
+    "auth_keys": "Create or enable an unexpired API key and grant it access to the model.",
+    "quickstart": "Select a key and API format to see which models are listed. If your model is missing, check the key’s permissions and confirm the upstream link is enabled and supports that format.",
+    "logs": "Check the request status. If it failed, open the log entry for error details."
+  },
   "error": {
     "load": "Failed to load stats",
     "stale": "This refresh failed — showing the previous result"

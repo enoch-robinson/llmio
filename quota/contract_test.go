@@ -2,6 +2,8 @@ package quota
 
 import (
 	"encoding/json"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -12,7 +14,7 @@ func parseJSON(t *testing.T, s string) any {
 	t.Helper()
 	var v any
 	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		t.Fatalf("测试数据不是合法 JSON: %v", err)
+		t.Fatalf("测试数据不是合法 JSON: %v（原文 %s）", err, s)
 	}
 	return v
 }
@@ -27,9 +29,32 @@ func approx(t *testing.T, got *float64, want float64, what string) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 单位
-// ---------------------------------------------------------------------------
+func checkOptionalFloat(t *testing.T, got, want *float64, field string) {
+	t.Helper()
+	if want != nil {
+		approx(t, got, *want, field)
+	} else if got != nil {
+		t.Fatalf("%s 应当为 nil，实得 %v", field, *got)
+	}
+}
+
+func mustNormalize(t *testing.T, raw any, opts NormalizeOptions) []Item {
+	t.Helper()
+	items, err := Normalize(raw, opts)
+	if err != nil {
+		t.Fatalf("归一失败: %v", err)
+	}
+	return items
+}
+
+func normalizeOne(t *testing.T, raw string) Item {
+	t.Helper()
+	items := mustNormalize(t, parseJSON(t, raw), NormalizeOptions{})
+	if len(items) != 1 {
+		t.Fatalf("期望归一出一条，实得 %d：%s", len(items), raw)
+	}
+	return items[0]
+}
 
 func TestNormalizeUnit(t *testing.T) {
 	t.Parallel()
@@ -73,9 +98,7 @@ func TestUnitKindOf(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 窗口
-// ---------------------------------------------------------------------------
 
 func TestNormalizeWindow(t *testing.T) {
 	t.Parallel()
@@ -121,10 +144,6 @@ func TestWindowLabel(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 时间
-// ---------------------------------------------------------------------------
-
 func TestCoerceTime(t *testing.T) {
 	t.Parallel()
 
@@ -136,9 +155,7 @@ func TestCoerceTime(t *testing.T) {
 		{name: "nil", in: nil, want: ""},
 		{name: "空串", in: "", want: ""},
 		{name: "空白串", in: "   ", want: ""},
-		// 秒级时间戳（10 位）
 		{name: "秒级时间戳字符串", in: "1735689600", want: "2025-01-01T00:00:00Z"},
-		// 毫秒级时间戳（13 位）
 		{name: "毫秒级时间戳字符串", in: "1735689600000", want: "2025-01-01T00:00:00Z"},
 		{name: "float64 秒", in: float64(1735689600), want: "2025-01-01T00:00:00Z"},
 		{name: "float64 毫秒", in: float64(1735689600000), want: "2025-01-01T00:00:00Z"},
@@ -168,9 +185,7 @@ func TestCoerceTime(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 输入形状
-// ---------------------------------------------------------------------------
 
 func TestNormalizeInputShapes(t *testing.T) {
 	t.Parallel()
@@ -193,15 +208,13 @@ func TestNormalizeInputShapes(t *testing.T) {
 		{name: "items 对象映射", raw: `{"items": {"a": {"used": 3, "total": 10}}}`, wantCount: 1, wantFirst: 3},
 		{name: "data 对象映射", raw: `{"data": {"a": {"used": 3, "total": 10}}}`, wantCount: 1, wantFirst: 3},
 		{name: "items 标量映射", raw: `{"items": {"a": 5, "b": 7}}`, wantCount: 2},
+		{name: "跳过非对象", raw: `{"items": ["bad", 42, null, {"used": 1, "total": 2}, [], {"used": 3, "total": 4}]}`, wantCount: 2},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			items, err := Normalize(parseJSON(t, tc.raw), NormalizeOptions{})
-			if err != nil {
-				t.Fatalf("意外错误: %v", err)
-			}
+			items := mustNormalize(t, parseJSON(t, tc.raw), NormalizeOptions{})
 			if len(items) != tc.wantCount {
 				t.Fatalf("期望 %d 条，实得 %d", tc.wantCount, len(items))
 			}
@@ -209,30 +222,6 @@ func TestNormalizeInputShapes(t *testing.T) {
 				approx(t, items[0].Used, tc.wantFirst, "used")
 			}
 		})
-	}
-}
-
-func TestNormalizeSkipsNonRecords(t *testing.T) {
-	t.Parallel()
-
-	// 数组里混入非对象元素：跳过它们，不当成数据
-	raw := `{"items": ["bad", 42, null, {"used": 1, "total": 2}, [], {"used": 3, "total": 4}]}`
-	items, err := Normalize(parseJSON(t, raw), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if len(items) != 2 {
-		t.Fatalf("期望 2 条（跳过非对象），实得 %d", len(items))
-	}
-}
-
-func TestNormalizeEmptyInnerFallsThrough(t *testing.T) {
-	t.Parallel()
-
-	// items 是空数组 → 回退到"把外层当单条"，外层没有数值则报错
-	_, err := Normalize(parseJSON(t, `{"items": []}`), NormalizeOptions{})
-	if err == nil {
-		t.Fatal("没有任何可识别数值时应报错")
 	}
 }
 
@@ -249,6 +238,7 @@ func TestNormalizeErrors(t *testing.T) {
 		{name: "空对象", raw: map[string]any{}},
 		{name: "对象里没有数值字段", raw: map[string]any{"foo": "bar"}},
 		{name: "数组里全非对象", raw: []any{"a", 1, nil}},
+		{name: "空数组回退到没有数值的外层对象", raw: parseJSON(t, `{"items": []}`)},
 	}
 
 	for _, tc := range tests {
@@ -274,9 +264,7 @@ func TestNormalizeErrorIsNotSilentEmpty(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 三者任意两个
-// ---------------------------------------------------------------------------
 
 func TestNormalizeCompletion(t *testing.T) {
 	t.Parallel()
@@ -289,92 +277,37 @@ func TestNormalizeCompletion(t *testing.T) {
 		wantRemaining *float64
 	}{
 		{name: "给 total 与 remaining，推出 used", raw: `{"total": 10, "remaining": 4}`,
-			wantUsed: f(6), wantTotal: f(10), wantRemaining: f(4)},
+			wantUsed: new(6.0), wantTotal: new(10.0), wantRemaining: new(4.0)},
 		{name: "给 used 与 remaining，推出 total", raw: `{"used": 6, "remaining": 4}`,
-			wantUsed: f(6), wantTotal: f(10), wantRemaining: f(4)},
+			wantUsed: new(6.0), wantTotal: new(10.0), wantRemaining: new(4.0)},
 		{name: "给 used 与 total，推出 remaining", raw: `{"used": 6, "total": 10}`,
-			wantUsed: f(6), wantTotal: f(10), wantRemaining: f(4)},
+			wantUsed: new(6.0), wantTotal: new(10.0), wantRemaining: new(4.0)},
 		{name: "三个都给，原样保留", raw: `{"used": 6, "total": 10, "remaining": 4}`,
-			wantUsed: f(6), wantTotal: f(10), wantRemaining: f(4)},
+			wantUsed: new(6.0), wantTotal: new(10.0), wantRemaining: new(4.0)},
 		{name: "只给 total", raw: `{"total": 10}`,
-			wantTotal: f(10)},
+			wantTotal: new(10.0)},
 		{name: "只给 used", raw: `{"used": 6}`,
-			wantUsed: f(6)},
+			wantUsed: new(6.0)},
 		{name: "只给 remaining", raw: `{"remaining": 4}`,
-			wantRemaining: f(4)},
+			wantRemaining: new(4.0)},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			items, err := Normalize(parseJSON(t, tc.raw), NormalizeOptions{})
-			if err != nil {
-				t.Fatalf("意外错误: %v", err)
-			}
-			it := items[0]
-			if tc.wantUsed == nil {
-				if it.Used != nil {
-					t.Fatalf("used 应当为 nil，实得 %v", *it.Used)
-				}
-			} else {
-				approx(t, it.Used, *tc.wantUsed, "used")
-			}
-			if tc.wantTotal == nil {
-				if it.Total != nil {
-					t.Fatalf("total 应当为 nil，实得 %v", *it.Total)
-				}
-			} else {
-				approx(t, it.Total, *tc.wantTotal, "total")
-			}
-			if tc.wantRemaining == nil {
-				if it.Remaining != nil {
-					t.Fatalf("remaining 应当为 nil，实得 %v", *it.Remaining)
-				}
-			} else {
-				approx(t, it.Remaining, *tc.wantRemaining, "remaining")
-			}
+			it := normalizeOne(t, tc.raw)
+			checkOptionalFloat(t, it.Used, tc.wantUsed, "used")
+			checkOptionalFloat(t, it.Total, tc.wantTotal, "total")
+			checkOptionalFloat(t, it.Remaining, tc.wantRemaining, "remaining")
 		})
 	}
-}
-
-func f(v float64) *float64 { return &v }
-
-func TestNormalizePercentUnitDefaultsTotalTo100(t *testing.T) {
-	t.Parallel()
-
-	// 单位是 % 却没给总量：总量按 100 算，否则百分比无从比较
-	items, err := Normalize(parseJSON(t, `{"used": 30, "unit": "%"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	it := items[0]
-	approx(t, it.Total, 100, "total")
-	approx(t, it.Remaining, 70, "remaining")
-	// percent 是已用百分比：用了 30，总量 100
-	approx(t, it.Percent, 30, "percent")
-}
-
-func TestNormalizePercentUnitSingleValue(t *testing.T) {
-	t.Parallel()
-
-	// 只给一个数且单位是 %：当作剩余百分比
-	items, err := Normalize(parseJSON(t, `{"remaining": 42, "unit": "%"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	// 剩余 42% → 已用 58%
-	approx(t, items[0].Percent, 58, "percent")
 }
 
 func TestNormalizeNonNumericFieldsIgnored(t *testing.T) {
 	t.Parallel()
 
 	// 字段存在但不是数值：应当视为"没给"，而不是当成 0
-	items, err := Normalize(parseJSON(t, `{"used": "abc", "total": 10, "remaining": 4}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	it := items[0]
+	it := normalizeOne(t, `{"used": "abc", "total": 10, "remaining": 4}`)
 	// used 被视作未提供，由 total - remaining 补出
 	approx(t, it.Used, 6, "used")
 }
@@ -382,22 +315,16 @@ func TestNormalizeNonNumericFieldsIgnored(t *testing.T) {
 func TestNormalizeNumericStrings(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used": "6", "total": "10.5"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	approx(t, items[0].Used, 6, "used")
-	approx(t, items[0].Total, 10.5, "total")
+	it := normalizeOne(t, `{"used": "6", "total": "10.5"}`)
+	approx(t, it.Used, 6, "used")
+	approx(t, it.Total, 10.5, "total")
 }
 
 func TestNormalizePercentSuffixStripped(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"remaining": "42%", "total": 100}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	approx(t, items[0].Remaining, 42, "remaining")
+	it := normalizeOne(t, `{"remaining": "42%", "total": 100}`)
+	approx(t, it.Remaining, 42, "remaining")
 }
 
 func TestNormalizeFloatEdgeValues(t *testing.T) {
@@ -405,14 +332,11 @@ func TestNormalizeFloatEdgeValues(t *testing.T) {
 
 	// NaN / Inf 不是合法数值，应视为未提供
 	raw := map[string]any{
-		"used":      nan(),
-		"total":     inf(),
+		"used":      math.NaN(),
+		"total":     math.Inf(1),
 		"remaining": 4.0,
 	}
-	items, err := Normalize(raw, NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items := mustNormalize(t, raw, NormalizeOptions{})
 	if items[0].Used != nil {
 		t.Fatalf("NaN 应被视为未提供，实得 %v", *items[0].Used)
 	}
@@ -421,12 +345,7 @@ func TestNormalizeFloatEdgeValues(t *testing.T) {
 	}
 }
 
-func nan() float64 { var z float64; return z / z }
-func inf() float64 { var z float64; return 1 / z }
-
-// ---------------------------------------------------------------------------
 // 别名
-// ---------------------------------------------------------------------------
 
 func TestNormalizeFieldAliases(t *testing.T) {
 	t.Parallel()
@@ -447,12 +366,9 @@ func TestNormalizeFieldAliases(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			items, err := Normalize(parseJSON(t, tc.raw), NormalizeOptions{})
-			if err != nil {
-				t.Fatalf("意外错误: %v", err)
-			}
-			approx(t, items[0].Used, tc.wantUsed, "used")
-			approx(t, items[0].Total, tc.wantTotal, "total")
+			it := normalizeOne(t, tc.raw)
+			approx(t, it.Used, tc.wantUsed, "used")
+			approx(t, it.Total, tc.wantTotal, "total")
 		})
 	}
 }
@@ -461,35 +377,28 @@ func TestNormalizeRemainingAliases(t *testing.T) {
 	t.Parallel()
 
 	for _, key := range []string{"remaining", "remain", "left", "balance", "剩余", "余额"} {
-		raw := map[string]any{key: 4.0, "total": 10.0}
-		items, err := Normalize(raw, NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("%s: 意外错误 %v", key, err)
-		}
-		approx(t, items[0].Remaining, 4, key)
+		t.Run(key, func(t *testing.T) {
+			raw := map[string]any{key: 4.0, "total": 10.0}
+			items := mustNormalize(t, raw, NormalizeOptions{})
+			approx(t, items[0].Remaining, 4, key)
+		})
 	}
 }
 
 func TestNormalizeLabelFallsBackToID(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"items": {"mykey": {"used": 1, "total": 2}}}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].ID != "mykey" || items[0].Label != "mykey" {
-		t.Fatalf("映射形式的键应当同时作为 id 与 label，实得 id=%q label=%q", items[0].ID, items[0].Label)
+	it := normalizeOne(t, `{"items": {"mykey": {"used": 1, "total": 2}}}`)
+	if it.ID != "mykey" || it.Label != "mykey" {
+		t.Fatalf("映射形式的键应当同时作为 id 与 label，实得 id=%q label=%q", it.ID, it.Label)
 	}
 }
 
 func TestNormalizeIDGeneration(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `[{"used":1,"total":2},{"used":3,"total":4}]`),
+	items := mustNormalize(t, parseJSON(t, `[{"used":1,"total":2},{"used":3,"total":4}]`),
 		NormalizeOptions{IDPrefix: "src-"})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
 	if items[0].ID != "src-item-1" || items[1].ID != "src-item-2" {
 		t.Fatalf("自动 ID 不符：%q %q", items[0].ID, items[1].ID)
 	}
@@ -498,30 +407,22 @@ func TestNormalizeIDGeneration(t *testing.T) {
 func TestNormalizeNonMapExtraIgnored(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used":1,"total":2,"extra":"not a map"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if len(items[0].Extra) != 0 {
-		t.Fatalf("非对象的 extra 应被忽略，实得 %v", items[0].Extra)
+	it := normalizeOne(t, `{"used":1,"total":2,"extra":"not a map"}`)
+	if len(it.Extra) != 0 {
+		t.Fatalf("非对象的 extra 应被忽略，实得 %v", it.Extra)
 	}
 }
 
 func TestNormalizeExtraPreserved(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used":1,"total":2,"extra":{"a":1,"b":"x"}}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Extra["a"] != 1.0 || items[0].Extra["b"] != "x" {
-		t.Fatalf("extra 未保留：%v", items[0].Extra)
+	it := normalizeOne(t, `{"used":1,"total":2,"extra":{"a":1,"b":"x"}}`)
+	if it.Extra["a"] != 1.0 || it.Extra["b"] != "x" {
+		t.Fatalf("extra 未保留：%v", it.Extra)
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 状态
-// ---------------------------------------------------------------------------
 
 func TestNormalizeStatus(t *testing.T) {
 	t.Parallel()
@@ -545,7 +446,7 @@ func TestNormalizeStatus(t *testing.T) {
 	}
 }
 
-func TestStatusDerivedFromPercent(t *testing.T) {
+func TestStatusDerivation(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -560,79 +461,20 @@ func TestStatusDerivedFromPercent(t *testing.T) {
 		{name: "超额", raw: `{"used": 120, "total": 100}`, warningAt: 80, want: StatusExhausted},
 		{name: "未设告警线则不低于告警", raw: `{"used": 85, "total": 100}`, warningAt: 0, want: StatusOK},
 		{name: "告警线为100时只有用尽才告警", raw: `{"used": 99, "total": 100}`, warningAt: 100, want: StatusOK},
+		{name: "剩余归零", raw: `{"remaining": 0}`, want: StatusExhausted},
+		{name: "剩余为正", raw: `{"remaining": 5}`, want: StatusOK},
+		{name: "只有标签和剩余量也能判定状态", raw: `{"label": "x", "remaining": 5}`, want: StatusOK},
+		{name: "上游显式状态优先", raw: `{"used": 1, "total": 100, "status": "exhausted"}`, want: StatusExhausted},
+		{name: "未知状态回退到百分比推导", raw: `{"used": 90, "total": 100, "status": "много"}`, warningAt: 80, want: StatusWarning},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			items, err := Normalize(parseJSON(t, tc.raw), NormalizeOptions{WarningAt: tc.warningAt})
-			if err != nil {
-				t.Fatalf("意外错误: %v", err)
-			}
+			items := mustNormalize(t, parseJSON(t, tc.raw), NormalizeOptions{WarningAt: tc.warningAt})
 			if items[0].Status != tc.want {
 				t.Fatalf("期望 %q，实得 %q（percent=%v）", tc.want, items[0].Status, items[0].Percent)
 			}
 		})
-	}
-}
-
-func TestStatusDerivedFromRemainingOnly(t *testing.T) {
-	t.Parallel()
-
-	// 没有百分比时按剩余量判断
-	items, err := Normalize(parseJSON(t, `{"remaining": 0}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Status != StatusExhausted {
-		t.Fatalf("剩余为 0 应为 exhausted，实得 %q", items[0].Status)
-	}
-
-	items, err = Normalize(parseJSON(t, `{"remaining": 5}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Status != StatusOK {
-		t.Fatalf("剩余为正应为 ok，实得 %q", items[0].Status)
-	}
-}
-
-func TestStatusExplicitBeatsDerived(t *testing.T) {
-	t.Parallel()
-
-	// 上游显式给了 status，它知道得比我们多
-	items, err := Normalize(parseJSON(t, `{"used": 1, "total": 100, "status": "exhausted"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Status != StatusExhausted {
-		t.Fatalf("显式状态应当优先，实得 %q", items[0].Status)
-	}
-}
-
-func TestStatusUnrecognizedFallsBackToDerived(t *testing.T) {
-	t.Parallel()
-
-	// 状态值看不懂时，用可算的百分比推导，而不是直接标 unknown
-	items, err := Normalize(parseJSON(t, `{"used": 90, "total": 100, "status": "много"}`),
-		NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Status != StatusWarning {
-		t.Fatalf("无法识别的状态应回落到推导，实得 %q", items[0].Status)
-	}
-}
-
-func TestStatusUnknownWhenNoNumbersAtAll(t *testing.T) {
-	t.Parallel()
-
-	// 三个数都没有 → 无从判断。这条会被 complete 挡下，因此构造一条只有一个数的
-	items, err := Normalize(parseJSON(t, `{"label": "x", "remaining": 5}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Status != StatusOK {
-		t.Fatalf("有剩余量时不应是 unknown，实得 %q", items[0].Status)
 	}
 }
 
@@ -661,9 +503,7 @@ func TestWorstStatus(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 展示文本
-// ---------------------------------------------------------------------------
 
 func TestDefaultFormat(t *testing.T) {
 	t.Parallel()
@@ -713,12 +553,9 @@ func TestRenderItemNoDanglingSeparator(t *testing.T) {
 		{`{"used":3,"total":10,"unit":"tokens"}`, "7 / 10 tokens"},
 	}
 	for _, tc := range cases {
-		items, err := Normalize(parseJSON(t, tc.body), NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("意外错误: %v", err)
-		}
-		if items[0].Text != tc.want {
-			t.Fatalf("渲染 %s: 期望 %q，实得 %q", tc.body, tc.want, items[0].Text)
+		it := normalizeOne(t, tc.body)
+		if it.Text != tc.want {
+			t.Fatalf("渲染 %s: 期望 %q，实得 %q", tc.body, tc.want, it.Text)
 		}
 	}
 }
@@ -726,12 +563,8 @@ func TestRenderItemNoDanglingSeparator(t *testing.T) {
 func TestTryRenderItem(t *testing.T) {
 	t.Parallel()
 
-	// 有内容 -> 可展示
-	items, err := Normalize(parseJSON(t, `{"remaining":7,"unit":"tokens"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if text, ok := TryRenderItem(items[0]); !ok || text != "7" {
+	it := normalizeOne(t, `{"remaining":7,"unit":"tokens"}`)
+	if text, ok := TryRenderItem(it); !ok || text != "7" {
 		t.Fatalf("应可展示，实得 %q %v", text, ok)
 	}
 
@@ -746,7 +579,7 @@ func TestRenderTemplate(t *testing.T) {
 
 	item := Item{
 		Label: "月度额度", Unit: UnitTokens, Window: WindowMonth,
-		Used: f(300), Total: f(1000), Remaining: f(700), Percent: f(30),
+		Used: new(300.0), Total: new(1000.0), Remaining: new(700.0), Percent: new(30.0),
 	}
 
 	tests := []struct {
@@ -798,24 +631,18 @@ func TestRenderTemplateMissingFieldsBecomeEmpty(t *testing.T) {
 func TestRenderItemUsesDefaultWhenNoFormat(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used":300,"total":1000,"unit":"tokens"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if !strings.Contains(items[0].Text, "700") {
-		t.Fatalf("默认模板应渲染出剩余量，实得 %q", items[0].Text)
+	it := normalizeOne(t, `{"used":300,"total":1000,"unit":"tokens"}`)
+	if !strings.Contains(it.Text, "700") {
+		t.Fatalf("默认模板应渲染出剩余量，实得 %q", it.Text)
 	}
 }
 
 func TestRenderItemHonorsCustomFormat(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used":300,"total":1000,"unit":"tokens","format":"额度 {percent:0}%"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Text != "额度 30%" {
-		t.Fatalf("自定义模板未生效，实得 %q", items[0].Text)
+	it := normalizeOne(t, `{"used":300,"total":1000,"unit":"tokens","format":"额度 {percent:0}%"}`)
+	if it.Text != "额度 30%" {
+		t.Fatalf("自定义模板未生效，实得 %q", it.Text)
 	}
 }
 
@@ -846,23 +673,21 @@ func TestHumanizeAmount(t *testing.T) {
 func TestFormatNumMoneyAndPercent(t *testing.T) {
 	t.Parallel()
 
-	if got := formatNum(f(12.5), UnitCNY, -1); got != "12.50" {
+	if got := formatNum(new(12.5), UnitCNY, -1); got != "12.50" {
 		t.Fatalf("金额应两位小数，实得 %q", got)
 	}
-	if got := formatNum(f(30), UnitPercent, -1); got != "30.0" {
+	if got := formatNum(new(30.0), UnitPercent, -1); got != "30.0" {
 		t.Fatalf("百分比应一位小数，实得 %q", got)
 	}
 	if got := formatNum(nil, UnitCNY, -1); got != "" {
 		t.Fatalf("nil 应为空，实得 %q", got)
 	}
-	if got := formatNum(f(1.23456), UnitCNY, 4); got != "1.2346" {
+	if got := formatNum(new(1.23456), UnitCNY, 4); got != "1.2346" {
 		t.Fatalf("指定精度未生效，实得 %q", got)
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 字面值转换
-// ---------------------------------------------------------------------------
 
 // 两个只为 toStr 的用例而生的命名类型：一个命名 string（该被接受），
 // 一个命名 int（该被拒绝，免得按 kind 放行时把数字也吞进来）。
@@ -927,38 +752,20 @@ func TestToFloat(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 确定性
-// ---------------------------------------------------------------------------
-
 // 同一份数据每次归一的结果必须完全一致，否则界面会无故跳动。
 func TestNormalizeIsDeterministic(t *testing.T) {
 	t.Parallel()
 
 	raw := `{"items": {"z": {"used":1,"total":2}, "a": {"used":3,"total":4}, "m": {"used":5,"total":6}}}`
-
-	var first []string
 	for i := 0; i < 20; i++ {
-		items, err := Normalize(parseJSON(t, raw), NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("意外错误: %v", err)
-		}
+		items := mustNormalize(t, parseJSON(t, raw), NormalizeOptions{})
 		ids := make([]string, 0, len(items))
 		for _, it := range items {
 			ids = append(ids, it.ID)
 		}
-		joined := strings.Join(ids, ",")
-		if i == 0 {
-			first = ids
-			continue
+		if !slices.Equal(ids, []string{"a", "m", "z"}) {
+			t.Fatalf("第 %d 次归一应按键排序输出，实得 %v", i, ids)
 		}
-		if joined != strings.Join(first, ",") {
-			t.Fatalf("第 %d 次结果不同：%v vs %v", i, ids, first)
-		}
-	}
-	// 对象映射的键序应当被排序
-	if strings.Join(first, ",") != "a,m,z" {
-		t.Fatalf("对象映射应按键排序输出，实得 %v", first)
 	}
 }
 
@@ -967,10 +774,7 @@ func TestNormalizeIsDeterministic(t *testing.T) {
 func TestPercentMeansConsumedNotRemaining(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used": 90, "total": 100}`), NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items := mustNormalize(t, parseJSON(t, `{"used": 90, "total": 100}`), NormalizeOptions{WarningAt: 80})
 	it := items[0]
 	approx(t, it.Percent, 90, "percent 应为已用百分比")
 	if it.Status != StatusWarning {
@@ -978,47 +782,36 @@ func TestPercentMeansConsumedNotRemaining(t *testing.T) {
 	}
 
 	// 反过来：只用了一成
-	items, err = Normalize(parseJSON(t, `{"used": 10, "total": 100}`), NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items = mustNormalize(t, parseJSON(t, `{"used": 10, "total": 100}`), NormalizeOptions{WarningAt: 80})
 	if items[0].Status != StatusOK {
 		t.Fatalf("只用一成应为 ok，实得 %q", items[0].Status)
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 字段透传
-// ---------------------------------------------------------------------------
 
 func TestNormalizeWindowField(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used":1,"total":2,"window":"每月"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].Window != WindowMonth {
-		t.Fatalf("window 未归一，实得 %q", items[0].Window)
+	it := normalizeOne(t, `{"used":1,"total":2,"window":"每月"}`)
+	if it.Window != WindowMonth {
+		t.Fatalf("window 未归一，实得 %q", it.Window)
 	}
 }
 
 func TestNormalizeTimeFields(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{
+	it := normalizeOne(t, `{
 		"used":1,"total":2,
 		"resetAt":"2025-01-01 00:00:00",
 		"expireAt":1735689600000
-	}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
+	}`)
+	if it.ResetAt != "2025-01-01T00:00:00Z" {
+		t.Fatalf("resetAt 未归一，实得 %q", it.ResetAt)
 	}
-	if items[0].ResetAt != "2025-01-01T00:00:00Z" {
-		t.Fatalf("resetAt 未归一，实得 %q", items[0].ResetAt)
-	}
-	if items[0].ExpireAt != "2025-01-01T00:00:00Z" {
-		t.Fatalf("expireAt 未归一，实得 %q", items[0].ExpireAt)
+	if it.ExpireAt != "2025-01-01T00:00:00Z" {
+		t.Fatalf("expireAt 未归一，实得 %q", it.ExpireAt)
 	}
 }
 
@@ -1026,12 +819,9 @@ func TestNormalizeTimeFieldUnparsableBecomesEmpty(t *testing.T) {
 	t.Parallel()
 
 	// 解析不了的时间应当留空，而不是原样塞给前端
-	items, err := Normalize(parseJSON(t, `{"used":1,"total":2,"resetAt":"下个月"}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if items[0].ResetAt != "" {
-		t.Fatalf("无法解析的时间应为空，实得 %q", items[0].ResetAt)
+	it := normalizeOne(t, `{"used":1,"total":2,"resetAt":"下个月"}`)
+	if it.ResetAt != "" {
+		t.Fatalf("无法解析的时间应为空，实得 %q", it.ResetAt)
 	}
 }
 
@@ -1040,35 +830,32 @@ func TestNormalizeTimeFieldUnparsableBecomesEmpty(t *testing.T) {
 func TestCompleteSinglePercentValue(t *testing.T) {
 	t.Parallel()
 
-	t.Run("只给 used", func(t *testing.T) {
-		items, err := Normalize(parseJSON(t, `{"used": 25, "unit": "%"}`), NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("意外错误: %v", err)
-		}
-		// 用了 25%（total 默认 100）→ 还剩 75%
-		approx(t, items[0].Remaining, 75, "remaining")
-		approx(t, items[0].Percent, 25, "percent")
-	})
-
-	t.Run("只给 remaining", func(t *testing.T) {
-		items, err := Normalize(parseJSON(t, `{"remaining": 25, "unit": "%"}`), NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("意外错误: %v", err)
-		}
-		approx(t, items[0].Remaining, 25, "remaining")
-		approx(t, items[0].Percent, 75, "percent")
-	})
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		remaining float64
+		percent   float64
+	}{
+		{"只给 used", `{"used": 25, "unit": "%"}`, 75, 25},
+		{"只给 remaining", `{"remaining": 25, "unit": "%"}`, 25, 75},
+		{"默认总量为 100", `{"used": 30, "unit": "%"}`, 70, 30},
+		{"剩余 42%", `{"remaining": 42, "unit": "%"}`, 42, 58},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := normalizeOne(t, tc.raw)
+			approx(t, it.Total, 100, "total")
+			approx(t, it.Remaining, tc.remaining, "remaining")
+			approx(t, it.Percent, tc.percent, "percent")
+		})
+	}
 
 	t.Run("只给 total 时剩余未知", func(t *testing.T) {
-		items, err := Normalize(parseJSON(t, `{"total": 50, "unit": "%"}`), NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("意外错误: %v", err)
+		it := normalizeOne(t, `{"total": 50, "unit": "%"}`)
+		if it.Remaining != nil {
+			t.Fatalf("只给总量时剩余应为未知，实得 %v", *it.Remaining)
 		}
-		if items[0].Remaining != nil {
-			t.Fatalf("只给总量时剩余应为未知，实得 %v", *items[0].Remaining)
-		}
-		if items[0].Status != StatusUnknown {
-			t.Fatalf("无从判断时状态应为 unknown，实得 %q", items[0].Status)
+		if it.Status != StatusUnknown {
+			t.Fatalf("无从判断时状态应为 unknown，实得 %q", it.Status)
 		}
 	})
 }
@@ -1079,15 +866,12 @@ func TestStatusExhaustedFromPercentWithoutRemaining(t *testing.T) {
 	t.Parallel()
 
 	raw := map[string]any{"used": 120.0, "total": 100.0}
-	items, err := Normalize(raw, NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items := mustNormalize(t, raw, NormalizeOptions{WarningAt: 80})
 	it := items[0]
 	// complete 会推出 remaining = -20，因此这里其实走了"剩余归零"分支；
 	// 直接构造一个没有 remaining 的条目来覆盖 percent 分支
 	it.Remaining = nil
-	it.Percent = f(120)
+	it.Percent = new(120.0)
 	if got := deriveStatus(map[string]any{}, it, 80); got != StatusExhausted {
 		t.Fatalf("已用超过 100%% 应为 exhausted，实得 %q", got)
 	}
@@ -1162,22 +946,15 @@ func TestExtractRowsContainerFallback(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 只报百分比的窗口
-// ---------------------------------------------------------------------------
-
 // opencode / commandcode 的用量接口只给一个百分比。percent 是**已用**百分比，
 // 补齐出来的三个数必须与这条口径一致——搞反了面板会把"用掉 73%"读成"还剩 73%"。
 func TestNormalizePercentOnlyRow(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{
+	items := mustNormalize(t, parseJSON(t, `{
 		"id": "weekly", "label": "每周",
 		"percent": 73, "resetsAt": "2026-10-05T00:00:00Z", "status": "ok"
 	}`), NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
 	it := items[0]
 	approx(t, it.Percent, 73, "percent")
 	approx(t, it.Used, 73, "used")
@@ -1194,10 +971,7 @@ func TestNormalizePercentOnlyRow(t *testing.T) {
 	}
 
 	// 用满：状态必须跟着百分比走，而不是因为"没有剩余数值"变成 unknown
-	items, err = Normalize(parseJSON(t, `{"percent": 100}`), NormalizeOptions{WarningAt: 80})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items = mustNormalize(t, parseJSON(t, `{"percent": 100}`), NormalizeOptions{WarningAt: 80})
 	if items[0].Status != StatusExhausted {
 		t.Fatalf("用满应为 exhausted，实得 %q", items[0].Status)
 	}
@@ -1208,11 +982,7 @@ func TestNormalizePercentOnlyRow(t *testing.T) {
 func TestNormalizeExplicitPercentWins(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"used": 50, "total": 100, "percent": 12}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	it := items[0]
+	it := normalizeOne(t, `{"used": 50, "total": 100, "percent": 12}`)
 	approx(t, it.Percent, 12, "percent 应取显式值")
 	// 另外三个数仍按上游给的原样保留，不因为有个 percent 就被改写成 12/100
 	approx(t, it.Used, 50, "used")
@@ -1230,10 +1000,6 @@ func TestNormalizePercentWithNonPercentUnitIsUnrecognized(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 一行装着多个窗口
-// ---------------------------------------------------------------------------
-
 // `{"usage": {"rolling": ..., "weekly": ..., "monthly": ...}}` 是 opencode 的 /usage
 // 形状，也是用户脚本最容易原样丢回来的形状。整行认不出数值时才摊开——
 // 认得出来说明用的是平铺写法，再摊一次就会凭空多出条目。
@@ -1247,10 +1013,7 @@ func TestNormalizeWindowContainer(t *testing.T) {
 			"monthly": {"percent": 36, "resetsAt": "2026-10-28T01:22:15.000Z", "status": "ok"}
 		}}
 	]`)
-	items, err := Normalize(raw, NormalizeOptions{IDPrefix: "s1:"})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
+	items := mustNormalize(t, raw, NormalizeOptions{IDPrefix: "s1:"})
 	if len(items) != 3 {
 		t.Fatalf("三个窗口应摊成三条，实得 %d 条", len(items))
 	}
@@ -1290,13 +1053,10 @@ func TestNormalizeWindowContainer(t *testing.T) {
 func TestNormalizeUnknownContainerExpands(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"套餐": {
+	items := mustNormalize(t, parseJSON(t, `{"套餐": {
 		"5h":    {"percent": 10},
 		"month": {"percent": 20}
 	}}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
 	if len(items) != 2 {
 		t.Fatalf("应摊成两条，实得 %d 条", len(items))
 	}
@@ -1305,36 +1065,41 @@ func TestNormalizeUnknownContainerExpands(t *testing.T) {
 	}
 }
 
+func TestNormalizeWindowFallbacks(t *testing.T) {
+	t.Parallel()
+
+	it := normalizeOne(t, `{"label":null,"name":"套餐甲","usage":{"remaining":3}}`)
+	if it.Label != "套餐甲" {
+		t.Fatalf("单条容器应继承父级标签别名，实得 %q", it.Label)
+	}
+
+	items := mustNormalize(t, parseJSON(t, `{
+		"套餐": {"custom":{"used":2}, "day":{"used":1}},
+		"元信息": {"duration":1, "extra":{"used":9}}
+	}`), NormalizeOptions{})
+	if len(items) != 2 || items[0].Window != WindowDay || items[1].Window != WindowNone || items[1].Label != "custom" {
+		t.Fatalf("只应展开套餐，未知窗口排在每日之后且保留原名，实得 %#v", items)
+	}
+}
+
 // 数嵌在容器里（usage 里直接放 used/total）也是常见形状：容器本身当一条看。
 func TestNormalizeNestedSingleRow(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{"usage": {"used": 5, "total": 10}}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if len(items) != 1 {
-		t.Fatalf("应是一条，实得 %d 条", len(items))
-	}
-	approx(t, items[0].Used, 5, "used")
-	approx(t, items[0].Total, 10, "total")
+	it := normalizeOne(t, `{"usage": {"used": 5, "total": 10}}`)
+	approx(t, it.Used, 5, "used")
+	approx(t, it.Total, 10, "total")
 }
 
 // 整行自己就有数值时不再摊父级，否则一个数值会长出好几条重复条目。
 func TestNormalizeRowWithNumbersIsNotExpanded(t *testing.T) {
 	t.Parallel()
 
-	items, err := Normalize(parseJSON(t, `{
+	it := normalizeOne(t, `{
 		"used": 1, "total": 2,
 		"usage": {"monthly": {"percent": 50}, "weekly": {"percent": 10}}
-	}`), NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-	if len(items) != 1 {
-		t.Fatalf("认得出来的行不该被摊开，实得 %d 条", len(items))
-	}
-	approx(t, items[0].Used, 1, "used")
+	}`)
+	approx(t, it.Used, 1, "used")
 }
 
 func TestStatusRank(t *testing.T) {

@@ -207,13 +207,13 @@ func anthropicUsage(usage *OpenAIUsage) *AnthropicUsage {
 	if usage.PromptTokensDetails != nil {
 		cached = usage.PromptTokensDetails.CachedTokens
 	}
-	input := usage.PromptTokens - cached
-	if input < 0 {
-		input = 0
-	}
+	return splitOpenAIUsage(usage.PromptTokens, usage.CompletionTokens, cached)
+}
+
+func splitOpenAIUsage(prompt, completion, cached int64) *AnthropicUsage {
 	return &AnthropicUsage{
-		InputTokens:          input,
-		OutputTokens:         usage.CompletionTokens,
+		InputTokens:          max(prompt-cached, 0),
+		OutputTokens:         completion,
 		CacheReadInputTokens: cached,
 	}
 }

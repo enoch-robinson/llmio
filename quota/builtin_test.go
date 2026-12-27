@@ -4,8 +4,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/cookiejar"
@@ -18,9 +18,7 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
 // 注册表
-// ---------------------------------------------------------------------------
 
 func TestListBuiltins(t *testing.T) {
 	list := ListBuiltins()
@@ -64,21 +62,13 @@ func TestFindBuiltin(t *testing.T) {
 
 func TestRunBuiltinUnknown(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "nope"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "未知内置适配器") {
-		t.Fatalf("应报未知适配器，实得 %v", err)
-	}
+	requireErrorContains(t, err, "未知内置适配器")
 }
 
 func TestRunBuiltinGenericRequiresPath(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "custom"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "请求路径") {
-		t.Fatalf("自定义端点缺 path 应报错，实得 %v", err)
-	}
+	requireErrorContains(t, err, "请求路径")
 }
-
-// ---------------------------------------------------------------------------
-// joinURL / formEncode
-// ---------------------------------------------------------------------------
 
 func TestJoinURL(t *testing.T) {
 	cases := []struct {
@@ -109,20 +99,20 @@ func TestJoinURL(t *testing.T) {
 }
 
 func TestFormEncode(t *testing.T) {
-	got := readAll(t, formEncode([][2]string{{"a", "1 2"}, {"b", "x&y"}}))
-	want := "a=1+2&b=x%26y"
-	if got != want {
+	data, err := io.ReadAll(formEncode([][2]string{{"a", "1 2"}, {"b", "x&y"}}))
+	if err != nil {
+		t.Fatalf("读取表单失败: %v", err)
+	}
+	if got, want := string(data), "a=1+2&b=x%26y"; got != want {
 		t.Fatalf("formEncode = %q，期望 %q", got, want)
 	}
 }
 
-// ---------------------------------------------------------------------------
 // deepseek / moonshot 解析
-// ---------------------------------------------------------------------------
 
 func TestParseDeepseek(t *testing.T) {
 	t.Run("有余额明细", func(t *testing.T) {
-		items, err := parseBuiltin("deepseek", parseJSONAny(t, `{
+		items, err := parseBuiltin("deepseek", parseJSON(t, `{
 			"is_available": true,
 			"balance_infos": [
 				{"currency":"CNY","total_balance":12.5,"granted_balance":1,"topped_up_balance":11.5},
@@ -143,18 +133,14 @@ func TestParseDeepseek(t *testing.T) {
 		if items[1]["status"] != string(StatusExhausted) {
 			t.Fatalf("零余额应为 exhausted: %#v", items[1])
 		}
-		// 产出必须能被契约归一
-		norm, err := Normalize(items, NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("归一应成功: %v", err)
-		}
+		norm := mustNormalize(t, items, NormalizeOptions{})
 		if len(norm) != 2 || norm[0].Remaining == nil || *norm[0].Remaining != 12.5 {
 			t.Fatalf("归一结果不符: %#v", norm)
 		}
 	})
 
 	t.Run("无明细但账户可用", func(t *testing.T) {
-		items, err := parseBuiltin("deepseek", parseJSONAny(t, `{"is_available": true}`))
+		items, err := parseBuiltin("deepseek", parseJSON(t, `{"is_available": true}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
 		}
@@ -167,7 +153,7 @@ func TestParseDeepseek(t *testing.T) {
 	})
 
 	t.Run("无明细且账户不可用", func(t *testing.T) {
-		items, err := parseBuiltin("deepseek", parseJSONAny(t, `{"is_available": false}`))
+		items, err := parseBuiltin("deepseek", parseJSON(t, `{"is_available": false}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
 		}
@@ -186,7 +172,7 @@ func TestParseDeepseek(t *testing.T) {
 	})
 
 	t.Run("明细里含非对象元素则跳过", func(t *testing.T) {
-		items, err := parseBuiltin("deepseek", parseJSONAny(t, `{
+		items, err := parseBuiltin("deepseek", parseJSON(t, `{
 			"is_available": true, "balance_infos": [42, {"currency":"CNY","total_balance":1}]}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
@@ -197,16 +183,14 @@ func TestParseDeepseek(t *testing.T) {
 	})
 
 	t.Run("全部明细都不是对象时报错", func(t *testing.T) {
-		_, err := parseBuiltin("deepseek", parseJSONAny(t, `{"balance_infos":[1,2]}`))
-		if err == nil || !strings.Contains(err.Error(), "没有可用条目") {
-			t.Fatalf("应报没有可用条目，实得 %v", err)
-		}
+		_, err := parseBuiltin("deepseek", parseJSON(t, `{"balance_infos":[1,2]}`))
+		requireErrorContains(t, err, "没有可用条目")
 	})
 }
 
 func TestParseMoonshot(t *testing.T) {
 	t.Run("包一层 data", func(t *testing.T) {
-		items, err := parseBuiltin("moonshot", parseJSONAny(t, `{
+		items, err := parseBuiltin("moonshot", parseJSON(t, `{
 			"data":{"available_balance":8.25,"voucher_balance":1,"cash_balance":7.25}}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
@@ -223,7 +207,7 @@ func TestParseMoonshot(t *testing.T) {
 	})
 
 	t.Run("驼峰别名", func(t *testing.T) {
-		items, err := parseBuiltin("moonshot", parseJSONAny(t, `{"availableBalance": 3}`))
+		items, err := parseBuiltin("moonshot", parseJSON(t, `{"availableBalance": 3}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
 		}
@@ -234,7 +218,7 @@ func TestParseMoonshot(t *testing.T) {
 	})
 
 	t.Run("零余额为 exhausted", func(t *testing.T) {
-		items, err := parseBuiltin("moonshot", parseJSONAny(t, `{"available_balance": 0}`))
+		items, err := parseBuiltin("moonshot", parseJSON(t, `{"available_balance": 0}`))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
 		}
@@ -244,10 +228,8 @@ func TestParseMoonshot(t *testing.T) {
 	})
 
 	t.Run("缺字段报错", func(t *testing.T) {
-		_, err := parseBuiltin("moonshot", parseJSONAny(t, `{"x":1}`))
-		if err == nil || !strings.Contains(err.Error(), "available_balance") {
-			t.Fatalf("应报缺字段，实得 %v", err)
-		}
+		_, err := parseBuiltin("moonshot", parseJSON(t, `{"x":1}`))
+		requireErrorContains(t, err, "available_balance")
 	})
 
 	t.Run("非对象报错", func(t *testing.T) {
@@ -266,9 +248,7 @@ func TestParseBuiltinDispatch(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // 手写 PKCS#1 v1.5 —— 与标准库对拍
-// ---------------------------------------------------------------------------
 
 // TestRSAEncryptPKCS1v15MatchesStdlib 是这一处手写实现的核心保障：
 // Go 1.24+ 的 crypto/rsa 拒绝 512 位密钥，而 scnet 的公钥就是 512 位，
@@ -502,11 +482,7 @@ func TestScnetBuildItems(t *testing.T) {
 		t.Fatalf("窗口文案不符: %#v", extra["windowText"])
 	}
 
-	// 必须能被契约归一
-	norm, err := Normalize(items, NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("归一应成功: %v", err)
-	}
+	norm := mustNormalize(t, items, NormalizeOptions{})
 	if norm[0].Percent == nil || *norm[0].Percent != 30 {
 		t.Fatalf("百分比应归一为 30%%，实得 %#v", norm[0].Percent)
 	}
@@ -585,9 +561,7 @@ func TestScnetBuildItemsDefinitionNonObjectSkipped(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // opencode
-// ---------------------------------------------------------------------------
 
 func TestOpencodeSessionValue(t *testing.T) {
 	cases := []struct{ name, in, want string }{
@@ -631,34 +605,24 @@ func TestMicroToUSD(t *testing.T) {
 		in   any
 		want *float64
 	}{
-		{"零", float64(0), fptr(0)},
-		{"一美元", float64(1e8), fptr(1)},
-		{"小额保留小数", float64(1e4), fptr(0.0001)},
+		{"零", float64(0), new(0.0)},
+		{"一美元", float64(1e8), new(1.0)},
+		{"小额保留小数", float64(1e4), new(0.0001)},
 		{"非法值", "abc", nil},
 		{"nil", nil, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := microToUSD(c.in)
-			if c.want == nil {
-				if got != nil {
-					t.Fatalf("应为 nil，实得 %v", *got)
-				}
-				return
-			}
-			if got == nil {
-				t.Fatal("不应为 nil")
-			}
-			if diff := *got - *c.want; diff > 1e-9 || diff < -1e-9 {
-				t.Fatalf("换算不符：实得 %v，期望 %v", *got, *c.want)
-			}
+			checkOptionalFloat(t, microToUSD(c.in), c.want, "美元换算")
 		})
 	}
 }
 
+const opencodeMonthPayload = `{"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`
+
 func TestOpencodeBuildItems(t *testing.T) {
 	t.Run("三档齐全", func(t *testing.T) {
-		items, err := opencodeBuildItems(parseJSONAny(t, `{
+		items, err := opencodeBuildItems(parseJSON(t, `{
 			"access":{"meters":{
 				"fiveHour":{"usedMicroCents":2.5e8,"limitMicroCents":5e8,"resetsAt":"2026-01-01T00:00:00Z"},
 				"week":{"usedMicroCents":1e8,"limitMicroCents":1e9},
@@ -676,18 +640,14 @@ func TestOpencodeBuildItems(t *testing.T) {
 		if items[1]["id"] != "week" || items[2]["id"] != "month" {
 			t.Fatalf("顺序应为 5h→周→月: %#v", items)
 		}
-		norm, err := Normalize(items, NormalizeOptions{})
-		if err != nil {
-			t.Fatalf("归一应成功: %v", err)
-		}
+		norm := mustNormalize(t, items, NormalizeOptions{})
 		if norm[0].Percent == nil || *norm[0].Percent != 50 {
 			t.Fatalf("第一档应为 50%%，实得 %#v", norm[0].Percent)
 		}
 	})
 
 	t.Run("缺档位时只出有的", func(t *testing.T) {
-		items, err := opencodeBuildItems(parseJSONAny(t, `{
-			"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`).(map[string]any))
+		items, err := opencodeBuildItems(parseJSON(t, opencodeMonthPayload).(map[string]any))
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
 		}
@@ -697,7 +657,7 @@ func TestOpencodeBuildItems(t *testing.T) {
 	})
 
 	t.Run("两个字段都取不到则跳过", func(t *testing.T) {
-		items, err := opencodeBuildItems(parseJSONAny(t, `{
+		items, err := opencodeBuildItems(parseJSON(t, `{
 			"access":{"meters":{"month":{"resetsAt":"x"}}}}`).(map[string]any))
 		if err == nil || !strings.Contains(err.Error(), "没有可用") {
 			t.Fatalf("应报没有可用字段，实得 %v / %#v", err, items)
@@ -706,16 +666,12 @@ func TestOpencodeBuildItems(t *testing.T) {
 
 	t.Run("缺 access", func(t *testing.T) {
 		_, err := opencodeBuildItems(map[string]any{})
-		if err == nil || !strings.Contains(err.Error(), "access") {
-			t.Fatalf("应报缺 access，实得 %v", err)
-		}
+		requireErrorContains(t, err, "access")
 	})
 
 	t.Run("有 access 无 meters", func(t *testing.T) {
 		_, err := opencodeBuildItems(map[string]any{"access": map[string]any{}})
-		if err == nil || !strings.Contains(err.Error(), "meters") {
-			t.Fatalf("应报缺 meters，实得 %v", err)
-		}
+		requireErrorContains(t, err, "meters")
 	})
 }
 
@@ -726,7 +682,7 @@ func TestOpencodeBuildItems(t *testing.T) {
 // 卡片上表现为三档都既没有「每周」这类周期，也没有重置时间，而取数本身
 // 一直是对的。所以这里断言的是 Normalize 之后的 Item，不是 map。
 func TestOpencodeRealPayloadSurvivesNormalize(t *testing.T) {
-	items, err := opencodeBuildItems(parseJSONAny(t, `{
+	items, err := opencodeBuildItems(parseJSON(t, `{
 		"subscriberUserId":"acc_01KZ0P8AHTP7K2HW2JSXZV2ZS6","product":"go","renewalCurrency":"usd",
 		"access":{"startsAt":"2026-09-28T01:22:15.000Z","endsAt":"2026-10-28T01:22:15.000Z","meters":{
 			"fiveHour":{"startsAt":"2026-10-01T00:47:05.773Z","resetsAt":"2026-10-01T05:47:05.773Z","limitMicroCents":"1200000000","usedMicroCents":"10022267"},
@@ -735,10 +691,7 @@ func TestOpencodeRealPayloadSurvivesNormalize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("不应报错: %v", err)
 	}
-	norm, err := Normalize(items, NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("归一应成功: %v", err)
-	}
+	norm := mustNormalize(t, items, NormalizeOptions{})
 
 	want := []struct {
 		id     string
@@ -803,9 +756,7 @@ func TestOpencodeStatusHint(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // RunBuiltin 端到端（httptest）
-// ---------------------------------------------------------------------------
 
 func TestRunBuiltinDeepseekEndToEnd(t *testing.T) {
 	srv, rec := newJSONServer(t, 200, `{"is_available":true,"balance_infos":[
@@ -897,10 +848,25 @@ func TestRunBuiltinCustomUnrecognizableShapeReportsClearError(t *testing.T) {
 }
 
 func TestRunBuiltinUpstreamError(t *testing.T) {
-	srv, _ := newJSONServer(t, 500, `boom`)
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "deepseek", BaseURL: srv.URL}, nil)
-	if err == nil || !strings.Contains(err.Error(), "500") {
-		t.Fatalf("应报上游错误，实得 %v", err)
+	for _, tc := range []struct {
+		id   string
+		body string
+	}{
+		{"deepseek", "boom"},
+		{"moonshot", "x"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			srv, _ := newJSONServer(t, 500, tc.body)
+			_, err := RunBuiltin(BuiltinConfig{BuiltinID: tc.id, BaseURL: srv.URL}, nil)
+			requireErrorContains(t, err, "500")
+		})
+	}
+}
+
+func requireErrorContains(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("错误应包含 %q，实得 %v", want, err)
 	}
 }
 
@@ -913,67 +879,82 @@ func TestRunBuiltinWithTimeoutConfig(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // scnet 登录链路（httptest 模拟真实流程）
-// ---------------------------------------------------------------------------
 
-// scnetTestServer 模拟 scnet 的登录 + 控制台接口。
+type scnetTestOpts struct {
+	loginPage string
+	submit    func(http.ResponseWriter)
+	api       http.HandlerFunc
+}
+
 func scnetTestServer(t *testing.T, opts scnetTestOpts) (*httptest.Server, *[]string) {
 	t.Helper()
+	if opts.loginPage == "" {
+		opts.loginPage = `<input name="execution" value="E"/>`
+	}
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
-
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				if opts.loginPageNoExecution {
-					_, _ = w.Write([]byte(`<html>没有那个字段</html>`))
-					return
-				}
-				_, _ = w.Write([]byte(`<html><input name="execution" value="EXEC-1"/></html>`))
+		switch {
+		case r.URL.Path != "/sso/login":
+			if opts.api == nil {
+				w.WriteHeader(404)
 				return
 			}
-			// POST 登录
-			if opts.loginFails {
-				w.WriteHeader(400)
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "tgc-1", Path: "/"})
-			w.WriteHeader(400) // 上游真实行为：最终落点是 400，但 cookie 已种下
-		case "/acx/user/users/current-user-info":
-			writeEnvelope(w, `{"id":"u1","userName":"tester","fullName":"测试员"}`)
-		case "/acx/charge/account/currentuser/tokenplan/list":
-			if opts.plansNotArray {
-				writeEnvelope(w, `{"nope":1}`)
-				return
-			}
-			writeEnvelope(w, `[{"status":"enable","resourceId":"pa","name":"套餐甲",
-				"usedAmount":30,"totalAmount":100,"unit":"CREDITS","resourceAccountId":"a1",
-				"maxExpireTime":"2026-12-31"}]`)
-		case "/acx/llm/api/package/overview":
-			if opts.overviewFails {
-				// 返回可解析的信封但 code 非 0：业务失败（会话失效/接口异常），
-				// 而不是"非 JSON"——后者是另一条分支，两者要分开覆盖。
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"code":"500","data":null}`))
-				return
-			}
-			writeEnvelope(w, `[{"code":"pa","name":"TokenPlan A","models":"m1,m2",
-				"request":[{"unit":"month","time":1,"limit":100}]}]`)
+			opts.api(w, r)
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(opts.loginPage))
+		case opts.submit != nil:
+			opts.submit(w)
 		default:
-			w.WriteHeader(404)
+			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &paths
 }
 
-type scnetTestOpts struct {
-	loginPageNoExecution bool
-	loginFails           bool
-	plansNotArray        bool
-	overviewFails        bool
+func scnetConfig(base string) BuiltinConfig {
+	return BuiltinConfig{
+		BuiltinID: "scnet",
+		BaseURL:   base,
+		Env:       map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
+	}
+}
+
+const scnetLoginPage = `<html><input name="execution" value="EXEC-1"/></html>`
+
+func scnetConsoleServer(t *testing.T, overviewFails bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	return scnetTestServer(t, scnetTestOpts{
+		loginPage: scnetLoginPage,
+		submit: func(w http.ResponseWriter) {
+			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "tgc-1", Path: "/"})
+			w.WriteHeader(400) // 上游真实行为：最终落点是 400，但 cookie 已种下
+		},
+		api: func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/acx/user/users/current-user-info":
+				writeEnvelope(w, `{"id":"u1","userName":"tester","fullName":"测试员"}`)
+			case "/acx/charge/account/currentuser/tokenplan/list":
+				writeEnvelope(w, `[{"status":"enable","resourceId":"pa","name":"套餐甲",
+				"usedAmount":30,"totalAmount":100,"unit":"CREDITS","resourceAccountId":"a1",
+				"maxExpireTime":"2026-12-31"}]`)
+			case "/acx/llm/api/package/overview":
+				if overviewFails {
+					// 返回可解析的信封但 code 非 0：业务失败（会话失效/接口异常），
+					// 而不是"非 JSON"——后者是另一条分支，两者要分开覆盖。
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"code":"500","data":null}`))
+					return
+				}
+				writeEnvelope(w, `[{"code":"pa","name":"TokenPlan A","models":"m1,m2",
+				"request":[{"unit":"month","time":1,"limit":100}]}]`)
+			default:
+				w.WriteHeader(404)
+			}
+		},
+	})
 }
 
 // writeEnvelope 写 { code:"0", data:... } 信封。
@@ -983,13 +964,8 @@ func writeEnvelope(w http.ResponseWriter, dataJSON string) {
 }
 
 func TestScnetLoginAndFetch(t *testing.T) {
-	srv, paths := scnetTestServer(t, scnetTestOpts{})
-
-	res, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet",
-		BaseURL:   srv.URL,
-		Env:       map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
+	srv, paths := scnetConsoleServer(t, false)
+	res, err := RunBuiltin(scnetConfig(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("不应报错: %v", err)
 	}
@@ -1016,65 +992,95 @@ func TestScnetLoginAndFetch(t *testing.T) {
 
 func TestScnetMissingCredentials(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "scnet"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "SCNET_USER") {
-		t.Fatalf("缺账号应报错，实得 %v", err)
+	requireErrorContains(t, err, "SCNET_USER")
+}
+
+func dropConnection(w http.ResponseWriter) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		_ = conn.Close()
 	}
 }
 
-func TestScnetLoginPageWithoutExecution(t *testing.T) {
-	srv, _ := scnetTestServer(t, scnetTestOpts{loginPageNoExecution: true})
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "execution") {
-		t.Fatalf("应报找不到 execution，实得 %v", err)
-	}
-}
-
-func TestScnetLoginFailsNoCookie(t *testing.T) {
-	srv, _ := scnetTestServer(t, scnetTestOpts{loginFails: true})
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "登录失败") {
-		t.Fatalf("应报登录失败，实得 %v", err)
-	}
-}
-
-func TestScnetAPIBusinessError(t *testing.T) {
-	// code 非 0 表示业务失败（会话失效）
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		default:
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":"401","data":null}`))
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "会话可能已失效") {
-		t.Fatalf("应报会话失效，实得 %v", err)
+func TestScnetUpstreamFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts scnetTestOpts
+		want string
+	}{
+		{
+			name: "登录页缺少 execution",
+			opts: scnetTestOpts{loginPage: `<html>没有那个字段</html>`},
+			want: "execution",
+		},
+		{
+			name: "登录后没有 Cookie",
+			opts: scnetTestOpts{
+				loginPage: scnetLoginPage,
+				submit: func(w http.ResponseWriter) {
+					w.WriteHeader(400)
+				},
+			},
+			want: "登录失败",
+		},
+		{
+			name: "提交登录时断开连接",
+			opts: scnetTestOpts{submit: dropConnection},
+			want: "提交登录失败",
+		},
+		{
+			name: "用户信息接口业务失败",
+			opts: scnetTestOpts{api: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"code":"401","data":null}`))
+			}},
+			want: "会话可能已失效",
+		},
+		{
+			name: "用户信息正常但套餐列表接口业务失败",
+			opts: scnetTestOpts{api: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/acx/user/users/current-user-info" {
+					writeEnvelope(w, `{"id":"u"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"code":"500","data":null}`))
+			}},
+			want: "会话可能已失效",
+		},
+		{
+			name: "无套餐记录也无定义",
+			opts: scnetTestOpts{api: func(w http.ResponseWriter, r *http.Request) {
+				writeEnvelope(w, `[]`)
+			}},
+			want: "未查询到",
+		},
+		{
+			name: "控制台返回登录页",
+			opts: scnetTestOpts{api: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`<html>登录页</html>`))
+			}},
+			want: "返回非 JSON",
+		},
+		{
+			name: "登录成功后控制台接口断开连接",
+			opts: scnetTestOpts{api: func(w http.ResponseWriter, r *http.Request) {
+				dropConnection(w)
+			}},
+			want: "请求 /acx/user/users/current-user-info",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := scnetTestServer(t, tc.opts)
+			_, err := RunBuiltin(scnetConfig(srv.URL), nil)
+			requireErrorContains(t, err, tc.want)
+		})
 	}
 }
 
 func TestScnetOverviewFailureIsNonFatal(t *testing.T) {
-	srv, _ := scnetTestServer(t, scnetTestOpts{overviewFails: true})
-	res, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
+	srv, _ := scnetConsoleServer(t, true)
+	res, err := RunBuiltin(scnetConfig(srv.URL), nil)
 	if err != nil {
 		t.Fatalf("套餐定义接口失败不应让整条失败: %v", err)
 	}
@@ -1088,73 +1094,39 @@ func TestScnetOverviewFailureIsNonFatal(t *testing.T) {
 	}
 }
 
-func TestScnetNoPlansAndNoOverview(t *testing.T) {
-	// 既无套餐记录、又无定义 -> 明确报"没查到"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-				return
+func TestScnetExecutionFromSecondRegexForm(t *testing.T) {
+	// execution 的两种属性顺序都要认：value 在前、name 在后
+	srv, _ := scnetTestServer(t, scnetTestOpts{
+		loginPage: `<input value="EXEC-2" name="execution"/>`,
+		api: func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/acx/user/users/current-user-info":
+				writeEnvelope(w, `{"id":"u"}`)
+			case "/acx/charge/account/currentuser/tokenplan/list":
+				writeEnvelope(w, `[{"status":"enable","resourceId":"p","name":"n","usedAmount":1,"totalAmount":2}]`)
+			case "/acx/llm/api/package/overview":
+				writeEnvelope(w, `[]`)
+			default:
+				w.WriteHeader(404)
 			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		case "/acx/llm/api/package/overview":
-			writeEnvelope(w, `[]`)
-		default:
-			writeEnvelope(w, `[]`)
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "未查询到") {
-		t.Fatalf("应报未查询到套餐，实得 %v", err)
+		},
+	})
+	res, err := RunBuiltin(scnetConfig(srv.URL), nil)
+	if err != nil {
+		t.Fatalf("第二种属性顺序应被识别: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("应得 1 条，实得 %d", len(res.Items))
 	}
 }
 
-func TestScnetNonJSONAPIResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		default:
-			_, _ = w.Write([]byte(`<html>登录页</html>`))
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "返回非 JSON") {
-		t.Fatalf("应报非 JSON，实得 %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
 // opencode 端到端
-// ---------------------------------------------------------------------------
 
 func TestRunOpencodeEndToEnd(t *testing.T) {
-	var gotCookie, gotOrg string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotCookie = r.Header.Get("Cookie")
-		gotOrg = r.Header.Get("x-org-id")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"product":"go","renewalCurrency":"usd",
+	srv, rec := newJSONServer(t, 200, `{"product":"go","renewalCurrency":"usd",
 			"access":{"endsAt":"2026-08-01","meters":{
 				"fiveHour":{"usedMicroCents":2.5e8,"limitMicroCents":5e8},
-				"month":{"usedMicroCents":1e8,"limitMicroCents":1e9}}}}`))
-	}))
-	defer srv.Close()
+				"month":{"usedMicroCents":1e8,"limitMicroCents":1e9}}}}`)
 
 	res, err := RunBuiltin(BuiltinConfig{
 		BuiltinID: "opencode", BaseURL: srv.URL,
@@ -1166,10 +1138,10 @@ func TestRunOpencodeEndToEnd(t *testing.T) {
 	if len(res.Items) != 2 {
 		t.Fatalf("应得 2 条，实得 %d", len(res.Items))
 	}
-	if gotCookie != "__Host-console_session=st_abc" {
+	if gotCookie := rec.Headers.Get("Cookie"); gotCookie != "__Host-console_session=st_abc" {
 		t.Fatalf("Cookie 不符: %q", gotCookie)
 	}
-	if gotOrg != "wrk_1" {
+	if gotOrg := rec.Headers.Get("x-org-id"); gotOrg != "wrk_1" {
 		t.Fatalf("x-org-id 不符: %q", gotOrg)
 	}
 	meta := res.Raw.(map[string]any)["meta"].(map[string]any)
@@ -1180,65 +1152,73 @@ func TestRunOpencodeEndToEnd(t *testing.T) {
 
 func TestRunOpencodeMissingSession(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "opencode"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "OPENCODE_COOKIE") {
-		t.Fatalf("缺会话应报错，实得 %v", err)
+	requireErrorContains(t, err, "OPENCODE_COOKIE")
+}
+
+func opencodeConfig(base string) BuiltinConfig {
+	return BuiltinConfig{
+		BuiltinID: "opencode",
+		BaseURL:   base,
+		Env:       map[string]string{"OPENCODE_COOKIE": "st_x"},
 	}
 }
 
-func TestRunOpencodeStatusHints(t *testing.T) {
-	// 缺 org 时上游返回 400，错误里应提示配 org
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(400)
-		_, _ = w.Write([]byte(`bad request`))
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "opencode", BaseURL: srv.URL,
-		Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "OPENCODE_ORG_ID") {
-		t.Fatalf("应提示缺 org，实得 %v", err)
+func TestRunOpencodeResponseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		org    string
+		want   string
+	}{
+		{"缺 org 时提示配置", 400, "bad request", "", "OPENCODE_ORG_ID"},
+		{"返回登录页", 200, "<html>login</html>", "wrk_1", "不是 JSON"},
+		{"meters 不可用时报错透出", 200, `{"access":{}}`, "", "meters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != 200 {
+					w.WriteHeader(tc.status)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			cfg := opencodeConfig(srv.URL)
+			if tc.org != "" {
+				cfg.Env["OPENCODE_ORG_ID"] = tc.org
+			}
+			_, err := RunBuiltin(cfg, nil)
+			requireErrorContains(t, err, tc.want)
+		})
 	}
 }
 
-func TestRunOpencodeNonJSON(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`<html>login</html>`))
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "opencode", BaseURL: srv.URL,
-		Env: map[string]string{"OPENCODE_COOKIE": "st_x", "OPENCODE_ORG_ID": "wrk_1"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "不是 JSON") {
-		t.Fatalf("应报非 JSON，实得 %v", err)
+func TestRunOpencodeRequestOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		path      string
+		timeoutMs int
+	}{
+		{name: "自定义路径", path: "/custom/status"},
+		{name: "带 TimeoutMs", timeoutMs: 3000},
+		{name: "超时低于下限时抬到 1 秒", timeoutMs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, rec := newJSONServer(t, 200, opencodeMonthPayload)
+			cfg := opencodeConfig(srv.URL)
+			cfg.Path = tc.path
+			cfg.TimeoutMs = tc.timeoutMs
+			if _, err := RunBuiltin(cfg, nil); err != nil {
+				t.Fatalf("不应报错: %v", err)
+			}
+			if tc.path != "" && rec.Path != tc.path {
+				t.Fatalf("应走自定义路径 %q，实得 %q", tc.path, rec.Path)
+			}
+		})
 	}
 }
 
-func TestRunOpencodeCustomPath(t *testing.T) {
-	var gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		_, _ = w.Write([]byte(`{"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`))
-	}))
-	defer srv.Close()
-
-	if _, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "opencode", BaseURL: srv.URL, Path: "/custom/status",
-		Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-	}, nil); err != nil {
-		t.Fatalf("不应报错: %v", err)
-	}
-	if gotPath != "/custom/status" {
-		t.Fatalf("应走自定义路径，实得 %q", gotPath)
-	}
-}
-
-// ---------------------------------------------------------------------------
 // commandcode
-// ---------------------------------------------------------------------------
 
 // 下面两份是 2026-10-20 实测响应（结构说明见 quota/commandcode.go 顶部注释）。
 // 单测直接用真实载荷，而不是照着实现手写一份"刚好对得上"的 JSON——那种用例
@@ -1295,11 +1275,11 @@ func drainCommandCodeHits(hits <-chan commandCodeHit) []commandCodeHit {
 // commandCodeFixture 返回真实载荷解析出的两个入参。
 func commandCodeFixture(t *testing.T) (map[string]any, commandCodePlan) {
 	t.Helper()
-	credits, ok := parseJSONAny(t, commandCodeCreditsPayload).(map[string]any)
+	credits, ok := parseJSON(t, commandCodeCreditsPayload).(map[string]any)
 	if !ok {
 		t.Fatal("credits 载荷应为对象")
 	}
-	return credits, commandCodeParseSubscription(parseJSONAny(t, commandCodeSubsPayload))
+	return credits, commandCodeParseSubscription(parseJSON(t, commandCodeSubsPayload))
 }
 
 func closeTo(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
@@ -1358,17 +1338,13 @@ func TestRunCommandCodeEndToEnd(t *testing.T) {
 
 func TestRunCommandCodeMissingAPIKey(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "commandcode", BaseURL: "http://127.0.0.1:1"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "apiKey") {
-		t.Fatalf("缺 API Key 应报错并指明填在哪，实得 %v", err)
-	}
+	requireErrorContains(t, err, "apiKey")
 }
 
 func TestRunCommandCodeCreditsNotObject(t *testing.T) {
 	srv, _ := newCommandCodeServer(t, `[1,2]`, commandCodeSubsPayload, 200, 200)
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "commandcode", BaseURL: srv.URL, APIKey: "k"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "不是对象") {
-		t.Fatalf("credits 非对象应报错，实得 %v", err)
-	}
+	requireErrorContains(t, err, "不是对象")
 }
 
 func TestRunCommandCodeSubscriptionsFailureTolerated(t *testing.T) {
@@ -1488,7 +1464,7 @@ func TestCommandCodePlanName(t *testing.T) {
 
 func TestCommandCodeParseSubscription(t *testing.T) {
 	t.Run("真实载荷", func(t *testing.T) {
-		plan := commandCodeParseSubscription(parseJSONAny(t, commandCodeSubsPayload))
+		plan := commandCodeParseSubscription(parseJSON(t, commandCodeSubsPayload))
 		if plan.ID != "individual-goat" || plan.Name != "GOAT" || plan.Status != "active" {
 			t.Fatalf("套餐信息不符: %#v", plan)
 		}
@@ -1504,7 +1480,7 @@ func TestCommandCodeParseSubscription(t *testing.T) {
 	})
 
 	t.Run("取消续费", func(t *testing.T) {
-		plan := commandCodeParseSubscription(parseJSONAny(t, `{"data":{"planId":"individual-max","cancelAtPeriodEnd":true}}`))
+		plan := commandCodeParseSubscription(parseJSON(t, `{"data":{"planId":"individual-max","cancelAtPeriodEnd":true}}`))
 		if !plan.CancelAtPeriod {
 			t.Fatal("cancelAtPeriodEnd=true 应读出来")
 		}
@@ -1514,7 +1490,7 @@ func TestCommandCodeParseSubscription(t *testing.T) {
 	})
 
 	t.Run("认不出的套餐", func(t *testing.T) {
-		plan := commandCodeParseSubscription(parseJSONAny(t, `{"data":{"planId":"individual-unknown"}}`))
+		plan := commandCodeParseSubscription(parseJSON(t, `{"data":{"planId":"individual-unknown"}}`))
 		if plan.CapKnown || plan.MonthlyCap != 0 {
 			t.Fatalf("认不出的套餐不该编出上限: %#v", plan)
 		}
@@ -1617,7 +1593,7 @@ func TestCommandCodeBuildItems(t *testing.T) {
 
 	t.Run("低于阈值标记预警", func(t *testing.T) {
 		raw := strings.Replace(commandCodeCreditsPayload, `"belowThreshold":false`, `"belowThreshold":true`, 1)
-		credits := parseJSONAny(t, raw).(map[string]any)
+		credits := parseJSON(t, raw).(map[string]any)
 		items, err := commandCodeBuildItems(credits, commandCodePlan{})
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
@@ -1629,7 +1605,7 @@ func TestCommandCodeBuildItems(t *testing.T) {
 
 	t.Run("窗口超限标记用尽", func(t *testing.T) {
 		raw := strings.Replace(commandCodeCreditsPayload, `"exceeded":false`, `"exceeded":true`, 1)
-		credits := parseJSONAny(t, raw).(map[string]any)
+		credits := parseJSON(t, raw).(map[string]any)
 		items, err := commandCodeBuildItems(credits, commandCodePlan{})
 		if err != nil {
 			t.Fatalf("不应报错: %v", err)
@@ -1652,9 +1628,7 @@ func TestCommandCodeBuildItems(t *testing.T) {
 
 	t.Run("两者皆空报错", func(t *testing.T) {
 		_, err := commandCodeBuildItems(map[string]any{}, commandCodePlan{})
-		if err == nil || !strings.Contains(err.Error(), "没有可识别的额度") {
-			t.Fatalf("空响应应明确报错，实得 %v", err)
-		}
+		requireErrorContains(t, err, "没有可识别的额度")
 	})
 }
 
@@ -1665,16 +1639,12 @@ func TestRunCommandCodeNormalizes(t *testing.T) {
 		t.Fatalf("不应报错: %v", err)
 	}
 
-	items, err := Normalize(res.Items, NormalizeOptions{})
-	if err != nil {
-		t.Fatalf("适配器产出应能被契约归一: %v", err)
-	}
+	items := mustNormalize(t, res.Items, NormalizeOptions{})
 	if len(items) != 3 {
 		t.Fatalf("应归一出 3 条，实得 %d", len(items))
 	}
 
-	// 契约的 toFloat 只认数值本体，所以适配器必须写解引用后的 float64；
-	// 这几条断言就是那一课的回回归测试。
+	// toFloat 不接受指针，适配器必须写解引用后的 float64。
 	fiveHour := items[0]
 	if fiveHour.Used == nil || fiveHour.Total == nil || fiveHour.Percent == nil {
 		t.Fatalf("三个分量都不该丢: %#v", fiveHour)
@@ -1725,66 +1695,24 @@ func TestRunCommandCodeNormalizes(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 辅助
-// ---------------------------------------------------------------------------
-
-func fptr(v float64) *float64 { return &v }
-
-func readAll(t *testing.T, r interface{ Read([]byte) (int, error) }) string {
-	t.Helper()
-	var sb strings.Builder
-	buf := make([]byte, 64)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			sb.Write(buf[:n])
-		}
-		if err != nil {
-			break
-		}
-	}
-	return sb.String()
-}
-
-// parseJSONAny 把 JSON 文本解析成 any（测试用）。
-func parseJSONAny(t *testing.T, s string) any {
-	t.Helper()
-	var v any
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		t.Fatalf("测试 JSON 不合法: %v（原文 %s）", err, s)
-	}
-	return v
-}
-
-var _ = time.Second
-
-// ---------------------------------------------------------------------------
 // fetchJSON 的各条分支（内置适配器共用的基础设施）
-// ---------------------------------------------------------------------------
 
 func TestFetchJSONBranches(t *testing.T) {
 	t.Run("构造请求失败", func(t *testing.T) {
 		_, err := fetchJSON("http://[::1]:named/x", "", nil, time.Second, nil)
-		if err == nil || !strings.Contains(err.Error(), "构造请求失败") {
-			t.Fatalf("应报构造请求失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "构造请求失败")
 	})
 
 	t.Run("非 2xx", func(t *testing.T) {
 		srv, _ := newJSONServer(t, 503, `down`)
 		_, err := fetchJSON(srv.URL, "", nil, time.Second, nil)
-		if err == nil || !strings.Contains(err.Error(), "503") {
-			t.Fatalf("应报 503，实得 %v", err)
-		}
+		requireErrorContains(t, err, "503")
 	})
 
 	t.Run("非 JSON", func(t *testing.T) {
 		srv, _ := newJSONServer(t, 200, `nope`)
 		_, err := fetchJSON(srv.URL, "", nil, time.Second, nil)
-		if err == nil || !strings.Contains(err.Error(), "不是 JSON") {
-			t.Fatalf("应报非 JSON，实得 %v", err)
-		}
+		requireErrorContains(t, err, "不是 JSON")
 	})
 
 	t.Run("超过体积上限", func(t *testing.T) {
@@ -1801,9 +1729,7 @@ func TestFetchJSONBranches(t *testing.T) {
 	t.Run("读取响应失败", func(t *testing.T) {
 		_, err := fetchJSON("http://example.com/x", "", nil, time.Second,
 			&http.Client{Transport: brokenTransport{}})
-		if err == nil || !strings.Contains(err.Error(), "读取响应失败") {
-			t.Fatalf("应报读取失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "读取响应失败")
 	})
 
 	t.Run("带 apiKey 与自定义头", func(t *testing.T) {
@@ -1837,10 +1763,6 @@ func TestFetchJSONBranches(t *testing.T) {
 		}
 	})
 }
-
-// ---------------------------------------------------------------------------
-// 少量可达的边界分支
-// ---------------------------------------------------------------------------
 
 func TestMicroToUSDNegative(t *testing.T) {
 	// 负数保留符号（sign 的负分支）；上游理论上不会给，但不该被静默改成正数
@@ -1882,16 +1804,12 @@ func TestNewScnetClientRedirectCap(t *testing.T) {
 func TestScnetAPIGetRequestFailures(t *testing.T) {
 	t.Run("构造请求失败", func(t *testing.T) {
 		_, err := scnetAPIGet(&http.Client{}, "", "http://[::1]:named/x")
-		if err == nil || !strings.Contains(err.Error(), "构造请求失败") {
-			t.Fatalf("应报构造请求失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "构造请求失败")
 	})
 
 	t.Run("读取响应失败", func(t *testing.T) {
 		_, err := scnetAPIGet(&http.Client{Transport: brokenTransport{}}, "http://example.com", "/x")
-		if err == nil || !strings.Contains(err.Error(), "读取") {
-			t.Fatalf("应报读取失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "读取")
 	})
 }
 
@@ -1899,104 +1817,46 @@ func TestScnetLoginFailures(t *testing.T) {
 	t.Run("登录页地址非法", func(t *testing.T) {
 		c, _ := newScnetClient(time.Second)
 		err := scnetLogin(c, "http://[::1]:named", "u", "p")
-		if err == nil || !strings.Contains(err.Error(), "构造登录页请求失败") {
-			t.Fatalf("应报构造失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "构造登录页请求失败")
 	})
 
 	t.Run("连不上登录页", func(t *testing.T) {
 		c, _ := newScnetClient(2 * time.Second)
 		err := scnetLogin(c, "http://127.0.0.1:1", "u", "p")
-		if err == nil || !strings.Contains(err.Error(), "打开登录页失败") {
-			t.Fatalf("应报打开失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "打开登录页失败")
 	})
 
 	t.Run("读取登录页失败", func(t *testing.T) {
 		c := &http.Client{Transport: brokenTransport{}}
 		err := scnetLogin(c, "http://example.com", "u", "p")
-		if err == nil || !strings.Contains(err.Error(), "读取登录页失败") {
-			t.Fatalf("应报读取失败，实得 %v", err)
-		}
+		requireErrorContains(t, err, "读取登录页失败")
 	})
 }
 
 func TestRunOpencodeBadURL(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "opencode", BaseURL: "http://[::1]:named",
-		Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "构造请求失败") {
-		t.Fatalf("应报构造请求失败，实得 %v", err)
-	}
-}
-
-func TestRunBuiltinFetchJSONError(t *testing.T) {
-	// deepseek 走 fetchJSON：上游 500 时应把错误带出来
-	srv, _ := newJSONServer(t, 500, `x`)
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "moonshot", BaseURL: srv.URL}, nil)
-	if err == nil || !strings.Contains(err.Error(), "500") {
-		t.Fatalf("应报上游错误，实得 %v", err)
-	}
+	_, err := RunBuiltin(opencodeConfig("http://[::1]:named"), nil)
+	requireErrorContains(t, err, "构造请求失败")
 }
 
 func TestRunSCNetLoginFailureSurface(t *testing.T) {
 	// 连不上时错误应能透出，而不是变成"未查询到套餐"
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: "http://127.0.0.1:1",
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "打开登录页失败") {
-		t.Fatalf("应透出登录失败原因，实得 %v", err)
-	}
+	_, err := RunBuiltin(scnetConfig("http://127.0.0.1:1"), nil)
+	requireErrorContains(t, err, "打开登录页失败")
 }
 
 func TestRunSCNetTimeoutConfig(t *testing.T) {
-	srv, _ := scnetTestServer(t, scnetTestOpts{})
-	// 指定超时走非默认分支
-	if _, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL, TimeoutMs: 8000,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil); err != nil {
+	srv, _ := scnetConsoleServer(t, false)
+	cfg := scnetConfig(srv.URL)
+	cfg.TimeoutMs = 8000
+	if _, err := RunBuiltin(cfg, nil); err != nil {
 		t.Fatalf("不应报错: %v", err)
 	}
 }
 
-func TestRunOpencodeRemainingBranches(t *testing.T) {
-	t.Run("带 TimeoutMs", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`))
-		}))
-		defer srv.Close()
-		if _, err := RunBuiltin(BuiltinConfig{
-			BuiltinID: "opencode", BaseURL: srv.URL, TimeoutMs: 3000,
-			Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-		}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-	})
-
-	t.Run("超时低于下限时抬到 1 秒", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`))
-		}))
-		defer srv.Close()
-		if _, err := RunBuiltin(BuiltinConfig{
-			BuiltinID: "opencode", BaseURL: srv.URL, TimeoutMs: 1,
-			Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-		}, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-	})
-
+func TestRunOpencodeTransportErrors(t *testing.T) {
 	t.Run("请求失败", func(t *testing.T) {
-		_, err := RunBuiltin(BuiltinConfig{
-			BuiltinID: "opencode", BaseURL: "http://127.0.0.1:1",
-			Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-		}, nil)
-		if err == nil || !strings.Contains(err.Error(), "请求失败") {
-			t.Fatalf("应报请求失败，实得 %v", err)
-		}
+		_, err := RunBuiltin(opencodeConfig("http://127.0.0.1:1"), nil)
+		requireErrorContains(t, err, "请求失败")
 	})
 
 	t.Run("读取响应失败", func(t *testing.T) {
@@ -2012,27 +1872,8 @@ func TestRunOpencodeRemainingBranches(t *testing.T) {
 			_ = conn.Close()
 		}))
 		defer srv.Close()
-		_, err := RunBuiltin(BuiltinConfig{
-			BuiltinID: "opencode", BaseURL: srv.URL,
-			Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-		}, nil)
-		if err == nil || !strings.Contains(err.Error(), "读取响应失败") {
-			t.Fatalf("应报读取失败，实得 %v", err)
-		}
-	})
-
-	t.Run("meters 不可用时报错透出", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"access":{}}`))
-		}))
-		defer srv.Close()
-		_, err := RunBuiltin(BuiltinConfig{
-			BuiltinID: "opencode", BaseURL: srv.URL,
-			Env: map[string]string{"OPENCODE_COOKIE": "st_x"},
-		}, nil)
-		if err == nil || !strings.Contains(err.Error(), "meters") {
-			t.Fatalf("应报缺 meters，实得 %v", err)
-		}
+		_, err := RunBuiltin(opencodeConfig(srv.URL), nil)
+		requireErrorContains(t, err, "读取响应失败")
 	})
 }
 
@@ -2060,9 +1901,7 @@ func (errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
 func TestFetchJSONTransportError(t *testing.T) {
 	_, err := fetchJSON("http://example.com/x", "", nil, time.Second,
 		&http.Client{Transport: errorTransport{}})
-	if err == nil || !strings.Contains(err.Error(), "请求失败") {
-		t.Fatalf("应报请求失败，实得 %v", err)
-	}
+	requireErrorContains(t, err, "请求失败")
 }
 
 func TestRunBuiltinTransportError(t *testing.T) {
@@ -2070,9 +1909,7 @@ func TestRunBuiltinTransportError(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{
 		BuiltinID: "deepseek", BaseURL: "http://example.com",
 	}, &http.Client{Transport: errorTransport{}})
-	if err == nil || !strings.Contains(err.Error(), "请求失败") {
-		t.Fatalf("应报请求失败，实得 %v", err)
-	}
+	requireErrorContains(t, err, "请求失败")
 }
 
 func TestRunBuiltinGenericExtractError(t *testing.T) {
@@ -2081,146 +1918,19 @@ func TestRunBuiltinGenericExtractError(t *testing.T) {
 	_, err := RunBuiltin(BuiltinConfig{
 		BuiltinID: "custom", BaseURL: srv.URL, Path: "/x", ItemsPath: "nope",
 	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "nope") {
-		t.Fatalf("应报取出失败，实得 %v", err)
-	}
+	requireErrorContains(t, err, "nope")
 }
 
 func TestRunBuiltinParserError(t *testing.T) {
 	// 走自带解析的适配器：响应是合法 JSON 但解析不出来
 	srv, _ := newJSONServer(t, 200, `{"balance_infos":[1,2]}`)
 	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "deepseek", BaseURL: srv.URL}, nil)
-	if err == nil || !strings.Contains(err.Error(), "没有可用条目") {
-		t.Fatalf("应报解析失败，实得 %v", err)
-	}
+	requireErrorContains(t, err, "没有可用条目")
 }
 
 func TestScnetAPIGetTransportError(t *testing.T) {
 	_, err := scnetAPIGet(&http.Client{Transport: errorTransport{}}, "http://example.com", "/x")
-	if err == nil || !strings.Contains(err.Error(), "请求") {
-		t.Fatalf("应报请求失败，实得 %v", err)
-	}
-}
-
-func TestScnetExecutionFromSecondRegexForm(t *testing.T) {
-	// execution 的两种属性顺序都要认：value 在前、name 在后
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input value="EXEC-2" name="execution"/>`))
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		case "/acx/user/users/current-user-info":
-			writeEnvelope(w, `{"id":"u"}`)
-		case "/acx/charge/account/currentuser/tokenplan/list":
-			writeEnvelope(w, `[{"status":"enable","resourceId":"p","name":"n","usedAmount":1,"totalAmount":2}]`)
-		case "/acx/llm/api/package/overview":
-			writeEnvelope(w, `[]`)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-
-	res, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err != nil {
-		t.Fatalf("第二种属性顺序应被识别: %v", err)
-	}
-	if len(res.Items) != 1 {
-		t.Fatalf("应得 1 条，实得 %d", len(res.Items))
-	}
-}
-
-func TestScnetPostLoginConnectionDrops(t *testing.T) {
-	// GET 正常、POST 时直接断开连接 -> client.Do 报错
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sso/login" {
-			w.WriteHeader(404)
-			return
-		}
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-			return
-		}
-		// 提交登录时把连接掐掉
-		if hj, ok := w.(http.Hijacker); ok {
-			conn, _, _ := hj.Hijack()
-			_ = conn.Close()
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil {
-		t.Fatal("连接被掐断应当报错")
-	}
-	if !strings.Contains(err.Error(), "提交登录失败") {
-		t.Fatalf("应报提交登录失败，实得 %v", err)
-	}
-}
-
-func TestScnetPlansAPIFailure(t *testing.T) {
-	// 登录与用户信息正常，但套餐列表接口业务失败
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		case "/acx/user/users/current-user-info":
-			writeEnvelope(w, `{"id":"u"}`)
-		default:
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":"500","data":null}`))
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "会话可能已失效") {
-		t.Fatalf("应报套餐接口失败，实得 %v", err)
-	}
-}
-
-func TestScnetAPIGetConnectionDrops(t *testing.T) {
-	// 登录成功，但控制台接口读取时连接断开
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sso/login":
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`<input name="execution" value="E"/>`))
-				return
-			}
-			http.SetCookie(w, &http.Cookie{Name: "TGC", Value: "t", Path: "/"})
-		default:
-			if hj, ok := w.(http.Hijacker); ok {
-				conn, _, _ := hj.Hijack()
-				_ = conn.Close()
-			}
-		}
-	}))
-	defer srv.Close()
-
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "scnet", BaseURL: srv.URL,
-		Env: map[string]string{"SCNET_USER": "u", "SCNET_PASS": "p"},
-	}, nil)
-	if err == nil {
-		t.Fatal("接口连接断开应当报错")
-	}
+	requireErrorContains(t, err, "请求")
 }
 
 func TestScnetModelsCappedAt60(t *testing.T) {

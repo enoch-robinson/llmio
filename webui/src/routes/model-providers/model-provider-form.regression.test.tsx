@@ -29,8 +29,7 @@ vi.mock("@/lib/api", () => ({
   getModelMetadata: vi.fn(),
   createModelProvider: vi.fn(),
   updateModelProvider: vi.fn(),
-  getAuthKeysList: vi.fn(),
-  getModelOptions: vi.fn(),
+
   previewPeakTerms: vi.fn(),
 }))
 
@@ -66,7 +65,7 @@ const MODELS: Model[] = [
 
 const PROVIDER_MODELS_MAP = {}
 const loadProviderModels = vi.fn(async () => {})
-const onReload = vi.fn(async () => {})
+const onSaved = vi.fn()
 
 function association(over: Partial<ModelWithProvider> = {}): ModelWithProvider {
   return {
@@ -153,7 +152,7 @@ function HookHarness() {
     models: MODELS,
     providerModelsMap: PROVIDER_MODELS_MAP,
     loadProviderModels,
-    onReload,
+    onSaved,
   })
   currentHook = value
   return (
@@ -262,6 +261,7 @@ describe("关联表单 hook · 新建关联", () => {
     })
     expect(mocked.createModelProvider).toHaveBeenCalledWith(expect.objectContaining({ extra_body: {} }))
     expect(currentHook.open).toBe(false)
+    expect(onSaved).toHaveBeenCalledWith(1, 1)
   })
 })
 

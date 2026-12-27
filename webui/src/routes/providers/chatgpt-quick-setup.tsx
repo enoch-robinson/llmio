@@ -20,6 +20,12 @@ import { setupChatgpt, type ChatgptSetupResponse, type ChatgptStatus } from "./c
 
 const defaults = { tool_call: true, image: false, structured_output: false };
 
+const setupErrors = [
+  ["Model conflicts with existing configuration", "setup.conflict"],
+  ["Model route is not usable", "setup.route_unusable"],
+  ["Model route is disabled", "setup.route_disabled"],
+] as const;
+
 type Props = {
   open: boolean;
   status: ChatgptStatus;
@@ -86,8 +92,8 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
       }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      setError(message.includes("Model conflicts with existing configuration")
-        ? t("setup.conflict") : t("setup.failed", { message }));
+      const feedback = setupErrors.find(([text]) => message.includes(text));
+      setError(feedback ? t(feedback[1]) : t("setup.failed", { message }));
     } finally {
       setBusy(false);
     }

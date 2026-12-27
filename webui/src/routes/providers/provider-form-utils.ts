@@ -26,41 +26,19 @@ export const parseConfigJson = (raw?: string | null): ConfigFieldMap | null => {
   }
 };
 
-export const stringifyConfigFields = (fields: ConfigFieldMap) =>
-  JSON.stringify(fields, null, 2);
+export type ConfigDraft = string | ConfigFieldMap;
 
-export const mergeTemplateWithConfig = (
-  templateFields: ConfigFieldMap,
-  existingConfig: ConfigFieldMap | null,
-  preserveUnknownKeys: boolean
-): ConfigFieldMap => {
-  if (!existingConfig) {
-    return templateFields;
-  }
+export function initialConfig(template?: ProviderTemplate, original?: string): ConfigDraft {
+  const defaults = parseConfigJson(template?.template);
+  if (!defaults) return original ?? template?.template ?? "";
+  if (original === undefined) return defaults;
 
-  if (preserveUnknownKeys) {
-    return { ...templateFields, ...existingConfig };
-  }
+  const fields = parseConfigJson(original);
+  return fields ? { ...defaults, ...fields } : original;
+}
 
-  const merged: ConfigFieldMap = {};
-  for (const [key, value] of Object.entries(templateFields)) {
-    merged[key] = Object.prototype.hasOwnProperty.call(existingConfig, key)
-      ? existingConfig[key]
-      : value;
-  }
-  return merged;
-};
+export function serializeConfig(draft: ConfigDraft) {
+  return typeof draft === "string" ? draft : JSON.stringify(draft, null, 2);
+}
 
-export const getTemplateInitialConfig = (template?: ProviderTemplate): string => {
-  if (!template) {
-    return "";
-  }
-
-  const parsed = parseConfigJson(template.template);
-  return parsed ? stringifyConfigFields(parsed) : template.template;
-};
-
-export const getConfigBaseUrl = (config: string): string => {
-  const parsed = parseConfigJson(config);
-  return parsed?.base_url ?? "未设置";
-};
+export const getConfigBaseUrl = (config: string) => parseConfigJson(config)?.base_url;

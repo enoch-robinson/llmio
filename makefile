@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help doctor setup dev preview run webui build check commit-check fmt-check fmt tidy mkdb test test-full test-race cover ci
+.PHONY: help doctor setup dev preview run webui build check check-plan commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
 
 ifeq ($(shell command -v bun 2>/dev/null),)
 export PATH := $(HOME)/.bun/bin:$(PATH)
@@ -8,7 +8,7 @@ endif
 help:
 	@echo 'Setup: make doctor | setup'
 	@echo 'Run:   make dev | preview | run | build'
-	@echo 'Check: make check | commit-check (staged) | test | test-full | test-race | ci'
+	@echo 'Check: make check | check-plan (read-only) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
 
 doctor:
 	@go version
@@ -49,7 +49,14 @@ check:
 	cd webui && bun run lint && bun run typecheck
 	go vet -tags=devui ./...
 
-test:
+NODE_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
+PYTHON_TOOL_TESTS := tools/privacy/test_evaluate.py e2e/test_run_matrix.py
+
+test-tools: $(NODE_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
+	node --test $(NODE_TOOL_TESTS)
+	python3 -B -m unittest $(PYTHON_TOOL_TESTS)
+
+test: test-tools
 	go test -tags=devui ./...
 	cd webui && bun run test
 
@@ -64,9 +71,12 @@ cover:
 	go tool cover -func=.artifacts/coverage.out >.artifacts/coverage.txt
 	@awk '$$1=="total:" && $$NF~/^[0-9]+([.][0-9]+)?%$$/ {print; pass=($$NF+0>=70)} END {if (!pass) {print "Go coverage missing or below 70%"; exit 1}}' .artifacts/coverage.txt
 
-test-full:
+test-full: test-tools
 	cd webui && bun run test:coverage
 	LLMIO_REQUIRE_CORPUS=1 GOFLAGS=-tags=nomsgpack,devui $(MAKE) cover
+
+check-plan:
+	@node scripts/commit-check.mjs --plan
 
 commit-check:
 	@node scripts/commit-check.mjs

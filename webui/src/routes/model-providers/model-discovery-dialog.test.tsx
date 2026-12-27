@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { useState } from "react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { apiRequest, createModel, updateModel, type Model, type ModelDiscovery } from "@/lib/api"
 import { ModelFormDialog } from "@/routes/model-providers/model-dialogs"
@@ -80,6 +80,18 @@ async function openDialog(initialModel: Model | null = null) {
 function setField(dialog: HTMLElement, label: string, value: string) {
   fireEvent.change(within(dialog).getByLabelText(label), { target: { value } })
 }
+
+async function advance(ms: number) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+}
+
+async function preview(dialog: HTMLElement, name: string) {
+  vi.useFakeTimers()
+  setField(dialog, "名称", name)
+  await advance(400)
+}
+
+afterEach(() => { vi.useRealTimers() })
 
 async function expandDiscovery(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
   const trigger = within(dialog).getByRole("button", { name: /公开元数据/ })
@@ -334,9 +346,16 @@ describe("模型表单 · 公开元数据", () => {
     mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "claude-opus-4-6" }))
     const { user, dialog } = await openDialog()
 
-    await user.type(within(dialog).getByLabelText("名称"), "claude-opus-4-6")
-
-    expect(await within(dialog).findByText(/来源：official · 模型 claude-opus-4-6/, {}, { timeout: 1500 })).toBeVisible()
+    vi.useFakeTimers()
+    setField(dialog, "名称", "claude-opus")
+    await advance(399)
+    setField(dialog, "名称", "claude-opus-4-6")
+    await advance(399)
+    expect(mocked.apiRequest).not.toHaveBeenCalled()
+    await advance(1)
+    vi.useRealTimers()
+    expect(mocked.apiRequest).toHaveBeenCalledTimes(1)
+    expect(within(dialog).getByText(/来源：official · 模型 claude-opus-4-6/)).toBeVisible()
     expect(within(dialog).getByText(/上下文上限：200000/)).toBeVisible()
     expect(within(dialog).queryByText(/PDF 输入：不支持/)).not.toBeInTheDocument()
     expect(within(dialog).getByText(/可选推理等级：low \/ medium \/ high \/ max/)).toBeVisible()
@@ -354,32 +373,24 @@ describe("模型表单 · 公开元数据", () => {
       "placeholder",
       "自动识别：200000",
     )
-    for (const level of ["low", "medium", "high", "max"]) {
-      expect(within(dialog).getByRole("button", { name: level })).toBeVisible()
+    const levels = within(within(dialog).getByRole("toolbar", { name: "可选推理等级" }))
+    expect(levels.getAllByRole("button")).toHaveLength(4)
+    for (const name of ["low", "medium", "high", "max"]) {
+      expect(levels.getByRole("button", { name, pressed: false })).toBeVisible()
     }
-    for (const level of ["none", "minimal", "xhigh"]) {
-      expect(within(dialog).queryByRole("button", { name: level })).not.toBeInTheDocument()
-    }
-    expect(within(dialog).getByRole("button", { name: "max" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    )
-    expect(within(dialog).getByRole("combobox", { name: "默认推理等级" })).toHaveTextContent(
-      "自动",
-    )
-    // 默认等级下拉与可靠等级同步，不展示模型未命中的档位。
-    await user.click(within(dialog).getByRole("combobox", { name: "默认推理等级" }))
+    const defaultLevel = within(dialog).getByRole("combobox", { name: "默认推理等级" })
+    expect(defaultLevel).toHaveTextContent("自动")
+    await user.click(defaultLevel)
     expect(await screen.findByRole("option", { name: "high" })).toBeVisible()
     expect(screen.queryByRole("option", { name: "none" })).not.toBeInTheDocument()
     expect(screen.queryByRole("option", { name: "xhigh" })).not.toBeInTheDocument()
     await user.click(screen.getByRole("option", { name: "自动" }))
 
-    // 显式切换可显示全部等级以兼容代理。
     await user.click(within(dialog).getByRole("button", { name: "显示全部等级" }))
-    expect(within(dialog).getByRole("button", { name: "none" })).toBeVisible()
-    expect(within(dialog).getByRole("button", { name: "xhigh" })).toBeVisible()
+    expect(levels.getByRole("button", { name: "none" })).toBeVisible()
+    expect(levels.getByRole("button", { name: "xhigh" })).toBeVisible()
     await user.click(within(dialog).getByRole("button", { name: "仅显示推荐等级" }))
-    expect(within(dialog).queryByRole("button", { name: "none" })).not.toBeInTheDocument()
+    expect(levels.queryByRole("button", { name: "none" })).not.toBeInTheDocument()
 
     await user.click(within(dialog).getByRole("button", { name: "创建" }))
     await waitFor(() => expect(mocked.createModel).toHaveBeenCalledTimes(1))
@@ -398,10 +409,9 @@ describe("模型表单 · 公开元数据", () => {
     mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "gpt-6.3-astra" }))
     const { user, dialog } = await openDialog()
 
-    await user.type(within(dialog).getByLabelText("名称"), "gpt-6.3-astra")
-    expect(
-      await within(dialog).findByText(/可选推理等级：low \/ medium \/ high \/ xhigh/, {}, { timeout: 1500 }),
-    ).toBeVisible()
+    await preview(dialog, "gpt-6.3-astra")
+    vi.useRealTimers()
+    expect(within(dialog).getByText(/可选推理等级：low \/ medium \/ high \/ xhigh/)).toBeVisible()
     await expandDiscovery(user, dialog)
     expect(within(dialog).queryByRole("button", { name: "max" })).not.toBeInTheDocument()
 
@@ -444,24 +454,19 @@ describe("模型表单 · 公开元数据", () => {
     mocked.createModel.mockResolvedValue(model({ ID: 2, Name: "second-model" }))
     const { user, dialog } = await openDialog()
 
-    const nameInput = within(dialog).getByLabelText("名称")
-    await user.type(nameInput, "first-model")
-    await waitFor(() => expect(resolvers).toHaveLength(1), { timeout: 1500 })
-    resolvers[0]({
-      matched: true,
-      source: "models.dev",
-      model: "first-model",
-      context_limit: 111111,
-    })
-    expect(await within(dialog).findByText(/上下文上限：111111/)).toBeVisible()
-
     await expandDiscovery(user, dialog)
+    await preview(dialog, "first-model")
+    await act(async () => resolvers[0]({ matched: true, model: "first-model", source: "models.dev", context_limit: 111111 }))
+    expect(within(dialog).getByText(/上下文上限：111111/)).toBeVisible()
     setField(dialog, "上下文上限", "64000")
-    await user.clear(nameInput)
-    await user.type(nameInput, "second-model")
-    await waitFor(() => expect(resolvers).toHaveLength(2), { timeout: 1500 })
-
-    resolvers[1]({
+    setField(dialog, "名称", "stale-model")
+    expect(within(dialog).queryByText(/上下文上限：111111/)).not.toBeInTheDocument()
+    await advance(400)
+    setField(dialog, "名称", "second-model")
+    await advance(400)
+    expect(resolvers).toHaveLength(3)
+    vi.useRealTimers()
+    resolvers[2]({
       matched: true,
       source: "models.dev",
       model: "second-model",
@@ -470,16 +475,8 @@ describe("模型表单 · 公开元数据", () => {
     expect(await within(dialog).findByText(/上下文上限：222222/)).toBeVisible()
     expect(within(dialog).getByLabelText("上下文上限")).toHaveValue("64000")
 
-    // 后到的旧响应被丢弃，不覆盖新名称的预览。
-    resolvers[0]({
-      matched: true,
-      source: "models.dev",
-      model: "stale-model",
-      context_limit: 999999,
-    })
-    await waitFor(() => {
-      expect(within(dialog).queryByText(/上下文上限：999999/)).not.toBeInTheDocument()
-    })
+    await act(async () => resolvers[1]({ matched: true, model: "stale-model", source: "models.dev", context_limit: 999999 }))
+    expect(within(dialog).queryByText(/上下文上限：999999/)).not.toBeInTheDocument()
     expect(within(dialog).getByText(/上下文上限：222222/)).toBeVisible()
 
     await user.click(within(dialog).getByRole("button", { name: "创建" }))
@@ -547,12 +544,12 @@ describe("模型表单 · 公开元数据", () => {
         model: "retry-model",
         context_limit: 12345,
       })
-    const { user, dialog } = await openDialog()
-
-    await user.type(within(dialog).getByLabelText("名称"), "retry-model")
-    expect(
-      await within(dialog).findByText(/上下文上限：12345/, {}, { timeout: 2500 }),
-    ).toBeVisible()
+    const { dialog } = await openDialog()
+    await preview(dialog, "retry-model")
+    await advance(799)
+    expect(mocked.apiRequest).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(within(dialog).getByText(/上下文上限：12345/)).toBeVisible()
     expect(mocked.apiRequest).toHaveBeenCalledTimes(2)
     expect(mocked.apiRequest).toHaveBeenNthCalledWith(
       2,
@@ -580,15 +577,12 @@ describe("模型表单 · 公开元数据", () => {
             resolveRetry = resolve
           }),
       )
-    const { user, dialog } = await openDialog()
-
-    await user.type(within(dialog).getByLabelText("名称"), "partial-model")
-    expect(
-      await within(dialog).findByText(/上下文上限：111/, {}, { timeout: 1500 }),
-    ).toBeVisible()
-    await waitFor(() => expect(mocked.apiRequest).toHaveBeenCalledTimes(2), {
-      timeout: 2500,
-    })
+    const { dialog } = await openDialog()
+    await preview(dialog, "partial-model")
+    expect(within(dialog).getByText(/上下文上限：111/)).toBeVisible()
+    await advance(800)
+    expect(mocked.apiRequest).toHaveBeenCalledTimes(2)
+    vi.useRealTimers()
     // 第二次请求尚未返回时，部分结果继续显示且不退回 loading。
     expect(within(dialog).getByText(/上下文上限：111/)).toBeVisible()
     expect(within(dialog).queryByText(/正在识别公开元数据/)).not.toBeInTheDocument()
@@ -609,25 +603,22 @@ describe("模型表单 · 公开元数据", () => {
     mocked.apiRequest
       .mockResolvedValueOnce({ matched: true, preparing: true, context_limit: 111, model: "partial-model", source: "models.dev" })
       .mockResolvedValueOnce({ matched: false, reason: "conflict" })
-    const { user, dialog } = await openDialog()
-    await user.type(within(dialog).getByLabelText("名称"), "partial-model")
-    expect(await within(dialog).findByText(/上下文上限：111/)).toBeVisible()
-    expect(await within(dialog).findByText(/公开目录存在冲突/, {}, { timeout: 2500 })).toBeVisible()
+    const { dialog } = await openDialog()
+    await preview(dialog, "partial-model")
+    expect(within(dialog).getByText(/上下文上限：111/)).toBeVisible()
+    await advance(800)
+    expect(within(dialog).getByText(/公开目录存在冲突/)).toBeVisible()
     expect(within(dialog).queryByText(/上下文上限：111/)).not.toBeInTheDocument()
   })
 
   it("catalog_unavailable 有限次重试后停止", async () => {
     mocked.apiRequest.mockResolvedValue({ matched: false, reason: "catalog_unavailable" })
-    const { user, dialog } = await openDialog()
-
-    await user.type(within(dialog).getByLabelText("名称"), "never-ready")
-    expect(
-      await within(dialog).findByText(/公开目录尚未就绪/, {}, { timeout: 1500 }),
-    ).toBeVisible()
-    await waitFor(() => expect(mocked.apiRequest).toHaveBeenCalledTimes(3), {
-      timeout: 3000,
-    })
-    await new Promise((resolve) => setTimeout(resolve, 750))
+    const { dialog } = await openDialog()
+    await preview(dialog, "never-ready")
+    expect(within(dialog).getByText(/公开目录尚未就绪/)).toBeVisible()
+    await advance(1600)
+    expect(mocked.apiRequest).toHaveBeenCalledTimes(3)
+    await advance(800)
     expect(mocked.apiRequest).toHaveBeenCalledTimes(3)
   })
 
@@ -645,26 +636,16 @@ describe("模型表单 · 公开元数据", () => {
         context_limit: 222,
       })
     })
-    const { user, dialog } = await openDialog()
-
-    const nameInput = within(dialog).getByLabelText("名称")
-    await user.type(nameInput, "first-retry")
-    await waitFor(() => expect(mocked.apiRequest).toHaveBeenCalledTimes(1), {
-      timeout: 1500,
-    })
-    await user.clear(nameInput)
-    await user.type(nameInput, "second-model")
-    expect(
-      await within(dialog).findByText(/上下文上限：222/, {}, { timeout: 2000 }),
-    ).toBeVisible()
-    await new Promise((resolve) => setTimeout(resolve, 800))
-
-    const names = mocked.apiRequest.mock.calls.map(([, init]) => {
-      const body = (init as { body?: string } | undefined)?.body
-      return body ? (JSON.parse(body) as { name: string }).name : ""
-    })
-    expect(names.filter((name) => name === "first-retry")).toHaveLength(1)
-    expect(names).toContain("second-model")
+    const { dialog } = await openDialog()
+    await preview(dialog, "first-retry")
+    expect(mocked.apiRequest).toHaveBeenCalledTimes(1)
+    setField(dialog, "名称", "second-model")
+    await advance(400)
+    expect(within(dialog).getByText(/上下文上限：222/)).toBeVisible()
+    await advance(800)
+    expect(mocked.apiRequest.mock.calls.map(([, init]) => init?.body)).toEqual([
+      JSON.stringify({ name: "first-retry" }), JSON.stringify({ name: "second-model" }),
+    ])
   })
 
   it("已废弃模型显示废弃状态，不混同为未找到", async () => {

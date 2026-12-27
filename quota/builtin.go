@@ -2,7 +2,6 @@ package quota
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -191,21 +190,16 @@ func RunBuiltin(cfg BuiltinConfig, client *http.Client) (*HTTPAdapterResult, err
 		return nil, err
 	}
 
-	// 通用映射的三种情形：
-	//  - custom 类型（必须，它没有自带解析）
-	//  - 内置类型但用户显式给了 itemsPath / map（官方结构与预期不符时自救）
+	// custom 没有自带解析；内置类型也允许显式映射覆盖官方结构。
+	var items []map[string]any
 	if spec.info.Generic || cfg.ItemsPath != "" || len(cfg.Map) > 0 {
-		items, err := extractItems(data, HTTPAdapterConfig{
+		items, err = extractItems(data, HTTPAdapterConfig{
 			ItemsPath: cfg.ItemsPath,
 			Map:       cfg.Map,
 		})
-		if err != nil {
-			return nil, err
-		}
-		return &HTTPAdapterResult{Items: items, Raw: data}, nil
+	} else {
+		items, err = parseBuiltin(cfg.BuiltinID, data)
 	}
-
-	items, err := parseBuiltin(cfg.BuiltinID, data)
 	if err != nil {
 		return nil, err
 	}
@@ -304,8 +298,8 @@ func parseMoonshot(data any) ([]map[string]any, error) {
 		d = inner
 	}
 
-	total, has := firstPresent(d, "available_balance", "availableBalance")
-	if !has {
+	total := firstPresent(d, "available_balance", "availableBalance")
+	if total == nil {
 		return nil, fmt.Errorf("Moonshot 响应里没有 available_balance")
 	}
 	row := map[string]any{
@@ -316,27 +310,12 @@ func parseMoonshot(data any) ([]map[string]any, error) {
 		"window":    string(WindowTotal),
 		"format":    "{remaining} {unit}",
 		"status":    string(StatusExhausted),
-		"extra":     map[string]any{"voucher": firstOrNil(d, "voucher_balance"), "cash": firstOrNil(d, "cash_balance")},
+		"extra":     map[string]any{"voucher": d["voucher_balance"], "cash": d["cash_balance"]},
 	}
 	if n := toFloat(total); n != nil && *n > 0 {
 		row["status"] = string(StatusOK)
 	}
 	return []map[string]any{row}, nil
-}
-
-// firstPresent 按顺序取第一个存在的键。
-func firstPresent(m map[string]any, keys ...string) (any, bool) {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-func firstOrNil(m map[string]any, keys ...string) any {
-	v, _ := firstPresent(m, keys...)
-	return v
 }
 
 // ---------------------------------------------------------------------------
@@ -348,16 +327,10 @@ func firstOrNil(m map[string]any, keys ...string) any {
 // query 允许对象或字符串：对象转成 URL 查询串（跳过空值），
 // 字符串去掉前导 ? 后原样附加。与前端配置的两种写法对应。
 func joinURL(base, path string, query any) string {
-	b := strings.TrimSuffix(base, "/")
-	p := ""
-	if path != "" {
-		if strings.HasPrefix(path, "/") {
-			p = path
-		} else {
-			p = "/" + path
-		}
+	if path != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
 	}
-	u := b + p
+	u := strings.TrimSuffix(base, "/") + path
 
 	qs := ""
 	switch q := query.(type) {
@@ -410,22 +383,7 @@ func fetchJSON(u, apiKey string, headers map[string]any, timeout time.Duration, 
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer res.Body.Close()
-
-	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
-	}
-	if int64(len(text)) > maxHTTPBodyBytes {
-		return nil, fmt.Errorf("响应体超过 %d 字节上限", maxHTTPBodyBytes)
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", res.StatusCode, truncateForError(string(text)))
-	}
-	var data any
-	if err := json.Unmarshal(text, &data); err != nil {
-		return nil, fmt.Errorf("响应不是 JSON: %s", truncateForError(string(text)))
-	}
-	return data, nil
+	return readJSONResponse(res)
 }
 
 // formEncode 构造 application/x-www-form-urlencoded 请求体。

@@ -4,11 +4,13 @@ import { toast } from "sonner"
 
 import { updateModelOrder, type Model } from "@/lib/api"
 
+export type ModelSummary = Model & { association_count: number }
+
 /**
  * 模型展示顺序：DisplayOrder 大的在前，同序按 ID 倒序。
  * 顺序由页面自己定，不依赖后端返回的次序；拖拽排序保存的也是这个值。
  */
-export function sortModelsByOrder(modelList: Model[]): Model[] {
+export function sortModelsByOrder(modelList: ModelSummary[]): ModelSummary[] {
   return [...modelList].sort((a, b) => {
     const orderA = a.DisplayOrder ?? 0
     const orderB = b.DisplayOrder ?? 0
@@ -17,7 +19,7 @@ export function sortModelsByOrder(modelList: Model[]): Model[] {
   })
 }
 
-function moveWithin(modelList: Model[], sourceId: number, targetId: number): Model[] {
+function moveWithin(modelList: ModelSummary[], sourceId: number, targetId: number): ModelSummary[] {
   if (sourceId === targetId) return modelList
   const sourceIndex = modelList.findIndex((item) => item.ID === sourceId)
   const targetIndex = modelList.findIndex((item) => item.ID === targetId)
@@ -32,7 +34,7 @@ function moveWithin(modelList: Model[], sourceId: number, targetId: number): Mod
 
 export type ModelOrder = {
   /** 当前展示顺序（拖拽期间就是拖动后的中间态） */
-  orderedModels: Model[]
+  orderedModels: ModelSummary[]
   /** 保存中：此时不接受新的拖拽，也不响应行点击 */
   orderSaving: boolean
   /** 可以拖：既不在保存中，也没有筛选——筛选态下拖拽会把局部顺序当成全量顺序保存 */
@@ -62,11 +64,11 @@ export type ModelOrder = {
  * 顺序的唯一真相仍在页面的 models 上。
  */
 export function useModelOrder(
-  models: Model[],
-  { filtering, onOrderSaved }: { filtering: boolean; onOrderSaved: (orderedModels: Model[]) => void }
+  models: ModelSummary[],
+  { filtering, onOrderSaved }: { filtering: boolean; onOrderSaved: (orderedModels: ModelSummary[]) => void }
 ): ModelOrder {
   const { t } = useTranslation(["models", "common"])
-  const [orderedModels, setOrderedModels] = useState<Model[]>([])
+  const [orderedModels, setOrderedModels] = useState<ModelSummary[]>([])
   const [orderSaving, setOrderSaving] = useState(false)
   const [draggingModelId, setDraggingModelId] = useState<number | null>(null)
   const [dragOverModelId, setDragOverModelId] = useState<number | null>(null)
@@ -77,7 +79,7 @@ export function useModelOrder(
     setOrderedModels(sortModelsByOrder(models))
   }, [models])
 
-  const persistOrder = async (nextOrderedModels: Model[]) => {
+  const persistOrder = async (nextOrderedModels: ModelSummary[]) => {
     const nextModelIds = nextOrderedModels.map((model) => model.ID)
     const currentModelIds = sortModelsByOrder(models).map((model) => model.ID)
     if (nextModelIds.join(",") === currentModelIds.join(",")) return
@@ -86,7 +88,7 @@ export function useModelOrder(
     try {
       await updateModelOrder(nextModelIds)
       onOrderSaved(nextOrderedModels)
-      toast.success("模型排序已保存")
+      toast.success(t("toast.order_saved"))
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       toast.error(t("toast.order_save_failed", { message }))

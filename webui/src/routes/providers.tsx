@@ -1,11 +1,11 @@
 import { PageContainer, PageHeader } from "@/components/page"
 import { BatchPrivacy } from "@/components/privacy-setup"
-import { CreatedPrivacy } from "@/components/privacy-button"
+import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
 import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { PrivacyButton } from "@/components/privacy-button"
-import { useState, useEffect } from "react";
+
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -59,30 +59,28 @@ export default function ProvidersPage() {
   const [providerTemplates, setProviderTemplates] = useState<ProviderTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [deleteId, setDeleteId] = useState<number | null>(null);
-  const [modelsOpen, setModelsOpen] = useState(false);
+  const listRequest = useRef(0);
   const [modelsOpenId, setModelsOpenId] = useState<number | null>(null);
-  const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
+  const [providerModels, setProviderModels] = useState<ProviderModel[] | null>(null);
   const [chatgptStatus, setChatgptStatus] = useState<ChatgptStatus | null>(null);
   const [chatgptOpen, setChatgptOpen] = useState(false);
 
-  // 筛选条件。名称有 300ms 防抖：不防抖就是每敲一个字符发一次请求
-  const [nameFilter, setNameFilter] = useState<string>("");
-  const [nameTerm, setNameTerm] = useState<string>("");
-  const [typeFilter, setTypeFilter] = useState<string>("all");
-  const [availableTypes, setAvailableTypes] = useState<string[]>([]);
+  const [nameFilter, setNameFilter] = useState("");
+  const [nameTerm, setNameTerm] = useState("");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [templateStatus, setTemplateStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const formTrigger = useRef<HTMLButtonElement>(null);
+  const nameFilterInput = useRef<HTMLInputElement>(null);
 
   const {
     form,
     open,
     setOpen,
     editingProvider,
-    structuredConfigEnabled,
     configFields,
     openEditDialog,
     openCreateDialog,
-    handleConfigFieldChange,
+    handleConfigChange,
     submit,
   } = useProviderForm({
     providerTemplates,
@@ -90,8 +88,20 @@ export default function ProvidersPage() {
   });
 
   useEffect(() => {
-    fetchProviderTemplates();
-  }, []);
+    if (templateStatus !== "loading") return;
+    let active = true;
+    getProviderTemplates().then(data => {
+      if (!active) return;
+      const hasChatgpt = data.some(template => template.type === CHATGPT_OAUTH_PROVIDER_TYPE);
+      setProviderTemplates(hasChatgpt ? data : [...data, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }]);
+      setTemplateStatus("ready");
+    }).catch(() => {
+      if (active) setTemplateStatus("failed");
+    });
+    return () => {
+      active = false;
+    };
+  }, [templateStatus]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -107,58 +117,57 @@ export default function ProvidersPage() {
   }, [nameTerm, typeFilter]);
 
   const fetchProviders = async () => {
+    const request = ++listRequest.current;
+    setLoading(true);
+    setLoadError(null);
     try {
-      setLoading(true);
-      setLoadError(null);
-      // 处理筛选条件，"all"表示不过滤，空字符串表示不过滤
-      const name = nameTerm || undefined;
-      const type = typeFilter === "all" ? undefined : typeFilter;
-
-      const data = await getProviders({ name, type });
-      setProviders(data);
+      const data = await getProviders({
+        name: nameTerm || undefined,
+        type: typeFilter === "all" ? undefined : typeFilter,
+      });
+      if (request === listRequest.current) setProviders(data);
     } catch (err) {
-      // 失败留在面板上：只弹一条会自己消失的提示，正文照旧显示"暂无提供商数据"，
-      // 等于把取数失败说成了确实没有
-      console.error(err);
+      if (request !== listRequest.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   };
 
-  const fetchProviderTemplates = async () => {
-    try {
-      const data = await getProviderTemplates();
-      const templates = data.some((template) => template.type === CHATGPT_OAUTH_PROVIDER_TYPE)
-        ? data
-        : [...data, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }];
-      setProviderTemplates(templates);
-      const types = templates.map((template) => template.type);
-      setAvailableTypes(types);
-    } catch (err) {
-      console.error("fetch provider templates failed", err);
-    }
+  const templateNotice = templateStatus === "failed" ? (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <span role="alert" className="text-status-critical-ink">{t("templates_failed")}</span>
+      <Button type="button" size="sm" variant="outline" onClick={() => setTemplateStatus("loading")}>
+        {t("templates_retry")}
+      </Button>
+    </div>
+  ) : templateStatus === "loading" ? (
+    <p aria-live="polite" className="text-sm text-muted-foreground">{t("templates_loading")}</p>
+  ) : null;
+
+  const restoreFormFocus = (event: Event) => {
+    event.preventDefault();
+    if (document.activeElement !== document.body) return;
+    const trigger = formTrigger.current;
+    if (trigger?.isConnected && !trigger.disabled) trigger.focus();
+    if (document.activeElement === document.body) nameFilterInput.current?.focus();
   };
 
-  const fetchProviderModels = async (providerId: number) => {
-    try {
-      setModelsLoading(true);
-      const data = await getProviderModels(providerId);
-      setProviderModels(data);
-    } catch (err) {
+  useEffect(() => {
+    if (modelsOpenId === null) return;
+    let active = true;
+    getProviderModels(modelsOpenId).then(data => {
+      if (active) setProviderModels(data);
+    }).catch(err => {
+      if (!active) return;
       const message = err instanceof Error ? err.message : String(err);
       toast.error(t('toast.fetch_model_failed', { message }));
       setProviderModels([]);
-    } finally {
-      setModelsLoading(false);
-    }
-  };
-
-  const openModelsDialog = async (providerId: number) => {
-    setModelsOpen(true);
-    setModelsOpenId(providerId);
-    await fetchProviderModels(providerId);
-  };
+    });
+    return () => {
+      active = false;
+    };
+  }, [modelsOpenId, t]);
 
   const copyModelName = async (modelName: string) => {
     try {
@@ -169,14 +178,11 @@ export default function ProvidersPage() {
     }
   };
 
-  const handleDelete = async () => {
-    if (!deleteId) return;
+  const handleDelete = async (provider: Provider) => {
     try {
-      const targetProvider = providers.find((provider) => provider.ID === deleteId);
-      await deleteProvider(deleteId);
-      setDeleteId(null);
+      await deleteProvider(provider.ID);
       fetchProviders();
-      toast.success(t('toast.delete_success', { name: targetProvider?.Name ?? deleteId }));
+      toast.success(t('toast.delete_success', { name: provider.Name }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       toast.error(t('toast.delete_failed', { message }));
@@ -184,9 +190,6 @@ export default function ProvidersPage() {
     }
   };
 
-  const openDeleteDialog = (id: number) => {
-    setDeleteId(id);
-  };
 
   const hasFilter = nameFilter.trim() !== "" || typeFilter !== "all";
 
@@ -195,59 +198,55 @@ export default function ProvidersPage() {
     <PrivacyButton summary={coverage(provider.ID)} target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
   )
 
-  const chatgptStatusValue = (status: ChatgptStatus | null) =>
-    status ? status.status || (status.connected ? "connected" : "disconnected") : null;
-
-  const isChatgptDeleteLocked = (provider: Provider) => {
-    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return false;
-    const statusValue = chatgptStatusValue(chatgptStatus);
-    if (statusValue === null) return true;
-    return statusValue !== "disconnected";
-  };
-
-  const chatgptDeleteHint = (provider: Provider) => {
-    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return t('common:actions.delete');
-    if (!chatgptStatus) return t('chatgpt.provider.delete_disabled');
-    const statusValue = chatgptStatusValue(chatgptStatus);
-    if (statusValue === "disabled" || !chatgptStatus.enabled) {
+  const accountStatus = chatgptStatus && (
+    chatgptStatus.status || (chatgptStatus.connected ? "connected" : "disconnected")
+  );
+  const chatgptDeleteHint = () => {
+    if (accountStatus === "disabled" || chatgptStatus?.enabled === false) {
       return t('chatgpt.provider.delete_disabled_restore_key');
     }
-    if (statusValue !== "disconnected") {
-      return t('chatgpt.provider.delete_disabled');
-    }
-    return t('common:actions.delete');
+    if (accountStatus !== "disconnected") return t('chatgpt.provider.delete_disabled');
   };
 
   const renderActions = (provider: Provider) => {
     const managed = provider.Type === CHATGPT_OAUTH_PROVIDER_TYPE;
-    const deleteLocked = isChatgptDeleteLocked(provider);
+
     return (
       <RowActions>
         {managed ? (
           <ActionButton
             action="detail"
             label={t('chatgpt.provider.manage')}
-            hint={t('chatgpt.provider.manage')}
+
             onClick={() => setChatgptOpen(true)}
           />
         ) : null}
         <ActionButton
           action="edit"
           label={t('common:actions.edit')}
-          hint={managed ? t('chatgpt.provider.edit_disabled') : t('common:actions.edit')}
+          hint={managed ? t('chatgpt.provider.edit_disabled') : undefined}
           disabled={managed}
-          onClick={() => openEditDialog(provider)}
+          onClick={event => {
+            formTrigger.current = event.currentTarget;
+            openEditDialog(provider);
+          }}
         />
-        <ActionButton action="models" label={t('models_dialog.title', { name: provider.Name })}
-          onClick={() => openModelsDialog(provider.ID)} />
+        <ActionButton
+          action="models"
+          label={t('models_dialog.title', { name: provider.Name })}
+          onClick={() => {
+            setProviderModels(null);
+            setModelsOpenId(provider.ID);
+          }}
+        />
         <AlertDialog>
           <AlertDialogTrigger asChild>
             <ActionButton
               action="delete"
               label={t('common:actions.delete')}
-              hint={chatgptDeleteHint(provider)}
-              disabled={deleteLocked}
-              onClick={() => openDeleteDialog(provider.ID)}
+              hint={managed ? chatgptDeleteHint() : undefined}
+              disabled={managed && accountStatus !== "disconnected"}
+
             />
           </AlertDialogTrigger>
           <AlertDialogContent>
@@ -258,8 +257,10 @@ export default function ProvidersPage() {
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
-              <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
+              <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+              <AlertDialogAction onClick={() => handleDelete(provider)}>
+                {t('common:actions.confirm_delete')}
+              </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
@@ -278,6 +279,7 @@ export default function ProvidersPage() {
           <div className="flex flex-col gap-1 text-xs">
             <Label htmlFor="provider-name-filter" className="text-xs text-muted-foreground">{t('filters.name')}</Label>
             <Input
+              ref={nameFilterInput}
               id="provider-name-filter"
               placeholder={t('filters.name_placeholder')}
               value={nameFilter}
@@ -293,7 +295,7 @@ export default function ProvidersPage() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t('common:status.all')}</SelectItem>
-                {availableTypes.map((type) => (
+                {providerTemplates.map(({ type }) => (
                   <SelectItem key={type} value={type}>
                     {type}
                   </SelectItem>
@@ -303,7 +305,10 @@ export default function ProvidersPage() {
           </div>
           <div className="flex items-end col-span-2 sm:col-span-1 sm:justify-end">
             <Button
-              onClick={openCreateDialog}
+              onClick={event => {
+                formTrigger.current = event.currentTarget;
+                openCreateDialog();
+              }}
               className="w-full sm:w-auto sm:ml-auto"
               disabled={providerTemplates.length === 0}
             >
@@ -312,6 +317,7 @@ export default function ProvidersPage() {
           </div>
         </div>
       </div>
+      {!open && templateNotice}
       {loadError ? (
         <ErrorState
           title={t('load_failed')}
@@ -355,7 +361,7 @@ export default function ProvidersPage() {
                         <TableCell className="font-medium">{provider.Name}</TableCell>
                         <TableCell className="text-sm">{provider.Type}</TableCell>
                         <TableCell className="text-xs text-muted-foreground font-mono">
-                          {getConfigBaseUrl(provider.Config)}
+                          {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
                         <TableCell>
                           {provider.Console ? (
@@ -424,12 +430,13 @@ export default function ProvidersPage() {
       <ProviderFormDialog
         open={open}
         onOpenChange={setOpen}
+        onCloseAutoFocus={restoreFormFocus}
+        templateNotice={templateNotice}
         form={form}
         editingProvider={editingProvider}
         providerTemplates={providerTemplates}
-        structuredConfigEnabled={structuredConfigEnabled}
         configFields={configFields}
-        onConfigFieldChange={handleConfigFieldChange}
+        onConfigChange={handleConfigChange}
         onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
         onManageChatgpt={() => setChatgptOpen(true)}
       />
@@ -442,12 +449,14 @@ export default function ProvidersPage() {
       />
 
       <ProviderModelsDialog
-        open={modelsOpen}
-        onOpenChange={setModelsOpen}
+        open={modelsOpenId !== null}
+        onOpenChange={open => {
+          if (!open) setModelsOpenId(null);
+        }}
         providerId={modelsOpenId ?? undefined}
         providerName={providers.find((v) => v.ID === modelsOpenId)?.Name}
-        modelsLoading={modelsLoading}
-        providerModels={providerModels}
+        modelsLoading={providerModels === null}
+        providerModels={providerModels ?? []}
         onCopyModelName={copyModelName}
       />
     </PageContainer>

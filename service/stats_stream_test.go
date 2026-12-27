@@ -15,7 +15,7 @@ import (
 // 单价与 token 非零，失败行带错误文本。
 func seedStatsRows(t *testing.T, n int) time.Time {
 	t.Helper()
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	rows := make([]models.ChatLog, 0, n)
 	for i := range n {
 		status := consts.StatusSuccess
@@ -73,18 +73,9 @@ func TestComputeStatsMatchesAggregatePath(t *testing.T) {
 		Granularity: "1h",
 	}
 
-	got, truncated, err := ComputeStats(context.Background(), f)
-	if err != nil {
-		t.Fatalf("ComputeStats: %v", err)
-	}
-	if truncated {
-		t.Fatal("120 行不该触发截断")
-	}
+	got := computeTestStats(t, f, false)
 
-	logs, _, err := LoadChatLogs(context.Background(), f)
-	if err != nil {
-		t.Fatalf("LoadChatLogs: %v", err)
-	}
+	logs := loadStatsLogs(t, f, false)
 	assertSameStats(t, f, got, logs)
 
 	// 顺带确认样本量对得上：断言的是"真的读了 120 行"，不是两张空表相等
@@ -145,20 +136,11 @@ func TestComputeStatsToleratesLegacyNullColumns(t *testing.T) {
 	}
 
 	f := StatsFilter{From: time.Date(2026, 9, 29, 9, 0, 0, 0, time.UTC), To: time.Date(2026, 9, 29, 11, 0, 0, 0, time.UTC)}
-	got, truncated, err := ComputeStats(context.Background(), f)
-	if err != nil {
-		t.Fatalf("ComputeStats: %v", err)
-	}
-	if truncated {
-		t.Fatal("4 行不该触发截断")
-	}
+	got := computeTestStats(t, f, false)
 	if got.KPI.Total != 4 || got.KPI.Failed != 1 {
 		t.Fatalf("NULL 行没被算进 KPI：%+v", got.KPI)
 	}
 
-	logs, _, err := LoadChatLogs(context.Background(), f)
-	if err != nil {
-		t.Fatalf("LoadChatLogs: %v", err)
-	}
+	logs := loadStatsLogs(t, f, false)
 	assertSameStats(t, f, got, logs)
 }

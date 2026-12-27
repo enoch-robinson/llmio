@@ -2,6 +2,7 @@ import type { Scope } from "@/lib/privacy"
 import { useState } from "react"
 import { toast } from "sonner"
 import type { TFunction } from "i18next"
+import { useTranslation } from "react-i18next"
 import { z } from "zod"
 
 import { createModel, updateModel, type Model } from "@/lib/api"
@@ -137,6 +138,7 @@ type Options = {
  * 因为模型列表的顺序与关联数都归页面所有。
  */
 export function useModelEditor({ onUpdated, onCreated }: Options) {
+  const { t } = useTranslation("models")
   const [open, setOpen] = useState(false)
   const [editingModel, setEditingModel] = useState<Model | null>(null)
   const [saving, setSaving] = useState(false)
@@ -179,17 +181,17 @@ export function useModelEditor({ onUpdated, onCreated }: Options) {
       if (editingModel) {
         const updated = await updateModel(editingModel.ID, payload)
         onUpdated(updated)
-        toast.success(`模型: ${updated.Name} 更新成功`)
+        toast.success(t("toast.model_updated", { name: updated.Name }))
       } else {
         const created = await createModel(payload)
         onCreated(created)
         configure?.({ kind: 'models', id: created.ID, name: created.Name })
-        toast.success(`模型: ${created.Name} 创建成功`)
+        toast.success(t("toast.model_created", { name: created.Name }))
       }
       close()
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      toast.error(`${editingModel ? "更新" : "创建"}模型失败: ${message}`)
+      toast.error(t("toast.model_save_failed", { message }))
     } finally {
       setSaving(false)
     }

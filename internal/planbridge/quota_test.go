@@ -27,17 +27,11 @@ func TestRateLimitsEventFilteredInAllModesWithoutLeaking(t *testing.T) {
 		{"chat_nonstream", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(withQuota)), tc.chat, tc.stream))
-			if err != nil {
-				t.Fatalf("ReadAll: %v", err)
-			}
+			raw := mustReadAdapted(t, withQuota, tc.chat, tc.stream)
 			if strings.Contains(string(raw), secret) || strings.Contains(string(raw), "codex.rate_limits") || strings.Contains(string(raw), "used_percent") {
 				t.Fatalf("rate limits leaked to device: %s", raw)
 			}
-			ref, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(base)), tc.chat, tc.stream))
-			if err != nil {
-				t.Fatalf("reference ReadAll: %v", err)
-			}
+			ref := mustReadAdapted(t, base, tc.chat, tc.stream)
 			if string(raw) != string(ref) {
 				t.Fatalf("rate limit event changed normal output\nwant %q\ngot  %q", ref, raw)
 			}
@@ -92,10 +86,7 @@ func TestRateLimitsDataOnlyNamedScopesAndMalformed(t *testing.T) {
 	} {
 		raw := sse("codex.rate_limits", payload) +
 			sse("response.completed", `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
-		got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), false, true))
-		if err != nil {
-			t.Fatal(err)
-		}
+		got := mustReadAdapted(t, raw, false, true)
 		if strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") || strings.Contains(string(got), "model-x") {
 			t.Fatalf("named rate limit leaked: %s", got)
 		}
@@ -129,15 +120,7 @@ func TestPassthroughRateLimitsFilteringCRLFAndChunks(t *testing.T) {
 	want := created + completed
 
 	for _, size := range []int{0, 1, 2, 7, 64} {
-		body := io.NopCloser(strings.NewReader(raw))
-		if size > 0 {
-			body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
-		}
-		out := Adapt(body, false, true)
-		data, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("size %d ReadAll: %v", size, err)
-		}
+		data := readChunkedPassthrough(t, raw, size)
 		if string(data) != want {
 			t.Fatalf("size %d changed passthrough\nwant %q\ngot  %q", size, want, data)
 		}
@@ -149,14 +132,7 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 	t.Run("eof_named", func(t *testing.T) {
 		raw := "event: codex.rate_limits\r\ndata: {\"type\":\"codex.rate_limits\",\"secret\":\"" + secret + "\",\"rate_limits\":{\"primary\":{\"used_percent\":12,\"window_minutes\":300,\"reset_at\":4102444800}}}"
 		for _, size := range []int{0, 3} {
-			body := io.NopCloser(strings.NewReader(raw))
-			if size > 0 {
-				body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
-			}
-			got, err := io.ReadAll(Adapt(body, false, true))
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := readChunkedPassthrough(t, raw, size)
 			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
 				t.Fatalf("size %d leaked truncated quota: %s", size, got)
 			}
@@ -168,14 +144,7 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 	t.Run("eof_data_only", func(t *testing.T) {
 		raw := "data: {\"type\":\"codex.rate_limits\",\"secret\":\"" + secret + "\",\"rate_limits\":{\"primary\":{\"used_percent\":12,\"window_minutes\":300}}}"
 		for _, size := range []int{0, 1, 5} {
-			body := io.NopCloser(strings.NewReader(raw))
-			if size > 0 {
-				body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
-			}
-			got, err := io.ReadAll(Adapt(body, false, true))
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := readChunkedPassthrough(t, raw, size)
 			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
 				t.Fatalf("size %d leaked truncated data-only quota: %s", size, got)
 			}
@@ -188,11 +157,7 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 		maxSSELineBytes = 2048
 		payload := `{"type":"codex.rate_limits","secret":"` + secret + `","pad":"` + strings.Repeat("x", 600) + `","rate_limits":{"primary":{"used_percent":12,"window_minutes":300}}}`
 		for _, prefix := range []string{"event: codex.rate_limits\r\ndata: ", "data: "} {
-			body := &trackingReadCloser{r: &chunkReader{r: strings.NewReader(prefix + payload + "\r\n\r\n"), size: 11}}
-			got, err := io.ReadAll(Adapt(body, false, true))
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := readChunkedPassthrough(t, prefix+payload+"\r\n\r\n", 11)
 			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
 				t.Fatalf("oversized quota leaked: %s", got)
 			}
@@ -203,10 +168,7 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 	})
 	t.Run("normal_truncated_still_forwarded", func(t *testing.T) {
 		raw := "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\""
-		got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), false, true))
-		if err != nil {
-			t.Fatal(err)
-		}
+		got := mustReadAdapted(t, raw, false, true)
 		if !strings.HasPrefix(string(got), raw) {
 			t.Fatalf("normal truncated prefix changed: %q", got)
 		}
@@ -267,10 +229,7 @@ func TestAdaptMalformedCRLFStillReportsError(t *testing.T) {
 	defer func() { maxSSELineBytes = old }()
 	maxSSELineBytes = 32
 	raw := "event: response.output_text.delta\r\ndata: " + strings.Repeat("x", 100) + "\r\n\r\n"
-	got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), false, true))
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := mustReadAdapted(t, raw, false, true)
 	if !strings.Contains(string(got), errMsgTooLarge) {
 		t.Fatalf("missing error: %s", got)
 	}

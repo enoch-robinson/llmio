@@ -1,5 +1,7 @@
-import type { Scope } from "@/lib/privacy"
-import { useEffect, useRef, useState } from "react";
+import type { Scope } from "@/lib/privacy";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
@@ -7,23 +9,22 @@ import { createProvider, updateProvider } from "@/lib/api";
 import type { Provider, ProviderTemplate } from "@/lib/api";
 import { toast } from "sonner";
 import {
-  mergeTemplateWithConfig,
-  parseConfigJson,
-  stringifyConfigFields,
+  initialConfig,
+  serializeConfig,
+  type ConfigDraft,
   type ConfigFieldMap,
-  getTemplateInitialConfig,
 } from "./provider-form-utils";
 
-export const providerFormSchema = z.object({
-  name: z.string().min(1, { message: "提供商名称不能为空" }),
-  type: z.string().min(1, { message: "提供商类型不能为空" }),
-  config: z.string().min(1, { message: "配置不能为空" }),
-  console: z.string().optional(),
-  proxy: z.string().optional(),
-  error_matcher: z.string().optional(),
+const providerFormSchema = (t: TFunction<"providers">) => z.object({
+  name: z.string().min(1, t("form.name_required")),
+  type: z.string().min(1, t("form.type_required")),
+  config: z.string().min(1, t("form.config_required")),
+  console: z.string(),
+  proxy: z.string(),
+  error_matcher: z.string(),
 });
 
-export type ProviderFormValues = z.infer<typeof providerFormSchema>;
+export type ProviderFormValues = z.infer<ReturnType<typeof providerFormSchema>>;
 
 const defaultFormValues: ProviderFormValues = {
   name: "",
@@ -43,14 +44,15 @@ export const useProviderForm = ({
   providerTemplates,
   refreshProviders,
 }: UseProviderFormParams) => {
+  const { t } = useTranslation("providers");
   const [open, setOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
-  const [configFields, setConfigFields] = useState<ConfigFieldMap>({});
-  const [structuredConfigEnabled, setStructuredConfigEnabled] = useState(false);
-  const configCacheRef = useRef<Record<string, ConfigFieldMap>>({});
+  const [configFields, setConfigFields] = useState<ConfigFieldMap | null>(null);
+  const drafts = useRef(new Map<string, ConfigDraft>());
 
+  const resolver = useMemo(() => zodResolver(providerFormSchema(t)), [t]);
   const form = useForm<ProviderFormValues>({
-    resolver: zodResolver(providerFormSchema),
+    resolver,
     defaultValues: defaultFormValues,
   });
 
@@ -58,70 +60,28 @@ export const useProviderForm = ({
 
   useEffect(() => {
     if (!open) {
-      setStructuredConfigEnabled(false);
-      setConfigFields({});
-      configCacheRef.current = {};
+      drafts.current.clear();
+      setConfigFields(null);
       return;
     }
 
-    if (!selectedProviderType) {
-      setStructuredConfigEnabled(false);
-      setConfigFields({});
-      return;
-    }
-
-    const template = providerTemplates.find(
-      (item) => item.type === selectedProviderType
-    );
-
-    if (!template) {
-      setStructuredConfigEnabled(false);
-      setConfigFields({});
-      return;
-    }
-
-    const templateFields = parseConfigJson(template.template);
-    if (!templateFields) {
-      setStructuredConfigEnabled(false);
-      setConfigFields({});
-      return;
-    }
-
-    let nextFields = configCacheRef.current[selectedProviderType];
-
-    if (!nextFields && editingProvider && editingProvider.Type === selectedProviderType) {
-      const editingConfig = parseConfigJson(editingProvider.Config);
-      if (editingConfig) {
-        nextFields = mergeTemplateWithConfig(templateFields, editingConfig, true);
-      }
-    }
-
-    if (!nextFields) {
-      nextFields = templateFields;
-    }
-
-    configCacheRef.current[selectedProviderType] = nextFields;
-    setConfigFields(nextFields);
-    setStructuredConfigEnabled(true);
-    form.setValue("config", stringifyConfigFields(nextFields));
+    const template = providerTemplates.find(item => item.type === selectedProviderType);
+    const original = editingProvider?.Type === selectedProviderType ? editingProvider.Config : undefined;
+    const draft = drafts.current.get(selectedProviderType) ?? initialConfig(template, original);
+    setConfigFields(typeof draft === "string" ? null : draft);
+    form.setValue("config", serializeConfig(draft));
   }, [open, selectedProviderType, providerTemplates, editingProvider, form]);
 
-  const handleConfigFieldChange = (key: string, value: string) => {
-    setConfigFields((prev) => {
-      const updatedFields = { ...prev, [key]: value };
-      if (selectedProviderType) {
-        configCacheRef.current[selectedProviderType] = updatedFields;
-      }
-      form.setValue("config", stringifyConfigFields(updatedFields), {
-        shouldDirty: true,
-        shouldValidate: true,
-      });
-      return updatedFields;
+  const handleConfigChange = (draft: ConfigDraft) => {
+    drafts.current.set(selectedProviderType, draft);
+    setConfigFields(typeof draft === "string" ? null : draft);
+    form.setValue("config", serializeConfig(draft), {
+      shouldDirty: true,
+      shouldValidate: true,
     });
   };
 
   const openEditDialog = (provider: Provider) => {
-    configCacheRef.current = {};
     setEditingProvider(provider);
     form.reset({
       name: provider.Name,
@@ -135,59 +95,31 @@ export const useProviderForm = ({
   };
 
   const openCreateDialog = () => {
-    configCacheRef.current = {};
-
-    if (providerTemplates.length === 0) {
-      toast.error("暂无可用的提供商模板");
-      return;
-    }
+    if (!providerTemplates.length) return;
 
     setEditingProvider(null);
-    const firstTemplate = providerTemplates[0];
-    form.reset({
-      name: "",
-      type: firstTemplate?.type ?? "",
-      config: getTemplateInitialConfig(firstTemplate),
-      console: "",
-      proxy: "",
-      error_matcher: "",
-    });
+    form.reset({ ...defaultFormValues, type: providerTemplates[0].type });
     setOpen(true);
   };
 
   const submit = async (values: ProviderFormValues, configure?: (scope: Scope) => void) => {
     try {
       if (editingProvider) {
-        await updateProvider(editingProvider.ID, {
-          name: values.name,
-          type: values.type,
-          config: values.config,
-          console: values.console || "",
-          proxy: values.proxy || "",
-          error_matcher: values.error_matcher || "",
-        });
-        toast.success(`提供商 ${values.name} 更新成功`);
+        await updateProvider(editingProvider.ID, values);
+        toast.success(t("toast.update_success", { name: values.name }));
         setEditingProvider(null);
       } else {
-        const created = await createProvider({
-          name: values.name,
-          type: values.type,
-          config: values.config,
-          console: values.console || "",
-          proxy: values.proxy || "",
-          error_matcher: values.error_matcher || "",
-        });
-        configure?.({ kind: 'provider_ids', id: created.ID, name: created.Name })
-        toast.success(`提供商 ${values.name} 创建成功`);
+        const created = await createProvider(values);
+        configure?.({ kind: "provider_ids", id: created.ID, name: created.Name });
+        toast.success(t("toast.create_success", { name: values.name }));
       }
 
       form.reset(defaultFormValues);
       setOpen(false);
-      await refreshProviders();
+      void refreshProviders();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(`${editingProvider ? "更新" : "创建"}提供商失败: ${message}`);
-      console.error(err);
+      toast.error(t(editingProvider ? "toast.update_failed" : "toast.create_failed", { message }));
     }
   };
 
@@ -196,11 +128,10 @@ export const useProviderForm = ({
     open,
     setOpen,
     editingProvider,
-    structuredConfigEnabled,
     configFields,
     openEditDialog,
     openCreateDialog,
-    handleConfigFieldChange,
+    handleConfigChange,
     submit,
   };
 };

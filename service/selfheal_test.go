@@ -78,6 +78,34 @@ func TestDetectParamComplaint_Misses(t *testing.T) {
 	}
 }
 
+func TestPlanDropOutputContracts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		body                 string
+		protected, droppable []string
+	}{
+		{`{"response_format":{"json_schema":{"schema":{"type":"object"}}},"response_format_hint":1}`, []string{"response_format", "response_format.json_schema.schema.type"}, []string{"response_format_hint"}},
+		{`{"output_config":{"format":{"type":"json_schema"}},"top_k":40}`, []string{"output_config", "output_config.format", "output_config.format.type"}, []string{"top_k"}},
+		{`{"output_format":{"schema":{}}}`, []string{"output_format", "output_format.schema"}, nil},
+		{`{"text":{"format":{"schema":{}},"verbosity":"low"}}`, []string{"text", "text.format", "text.format.schema"}, []string{"text.verbosity"}},
+		{`{"generationConfig":{"responseJsonSchema":{"type":"object"},"responseMimeType":"application/json","topK":5}}`, []string{"generationConfig", "generationConfig.responseJsonSchema.type", "generationConfig.responseMimeType"}, []string{"generationConfig.topK"}},
+		{`{"generation_config":{"response_schema":{},"response_mime_type":"application/json"}}`, []string{"generation_config", "generation_config.response_schema", "generation_config.response_mime_type"}, nil},
+		{`{"config":{"response_json_schema":{},"responseSchema":{}}}`, []string{"config", "config.response_json_schema", "config.responseSchema"}, nil},
+		{`{"text":{"verbosity":"low"},"config":{"top_k":5}}`, nil, []string{"text", "config"}},
+	} {
+		for _, path := range tc.protected {
+			if !gjson.Get(tc.body, path).Exists() || PlanDrop([]byte(tc.body), path, nil) {
+				t.Errorf("expected protection for %s in %s", path, tc.body)
+			}
+		}
+		for _, path := range tc.droppable {
+			if !PlanDrop([]byte(tc.body), path, nil) {
+				t.Errorf("expected to allow dropping %s in %s", path, tc.body)
+			}
+		}
+	}
+}
+
 func TestPlanDrop(t *testing.T) {
 	t.Parallel()
 

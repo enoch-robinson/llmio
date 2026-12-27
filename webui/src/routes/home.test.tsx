@@ -4,31 +4,22 @@ import { MemoryRouter, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import HomePage from "@/routes/home"
-import {
-  getLogById,
-  getStats,
-  type ChatLog,
-  type ErrorGroup,
-  type GroupStat,
-  type StatsLogRow,
-  type StatsResult,
-} from "@/lib/api"
+import * as api from "@/lib/api"
+import type { ChatLog, ErrorGroup, GroupStat, StatsLogRow, StatsResult } from "@/lib/api"
 import { UI_PREFS_STORAGE_KEY } from "@/lib/prefs"
+import { getQuickstartModels } from "@/lib/quickstart"
 
-// 本页只有两个数据来源：概览聚合，以及错误样本点开时按 id 取的那一条日志。
-vi.mock("@/lib/api", () => ({ getStats: vi.fn(), getLogById: vi.fn() }))
+vi.mock("@/lib/api", () => ({
+  getStats: vi.fn(),
+  getLogById: vi.fn(),
+  getLogs: vi.fn(),
+  getModelsWithCounts: vi.fn(),
+  getAuthKeysList: vi.fn(),
+}))
 
-const mocked = { getStats: vi.mocked(getStats), getLogById: vi.mocked(getLogById) }
+vi.mock("@/lib/quickstart", () => ({ getQuickstartModels: vi.fn() }))
 
-/**
- * 总览页的四态测试（方案 §5.2 的 C 层）。
- *
- * 这一页的缺陷比别的页更难看出来：取数失败只弹一条会自己消失的 toast，
- * `stats` 保持 null，于是 `hasData` 为假，页面显示"该时间范围内没有请求"——
- * 把"没取到"写成了"确实没有"。而这是打开控制台的第一屏，那句话是对服务端
- * 事实的断言。另一处是切时间范围时失败：旧范围的数字留在页面上，没有任何
- * 迹象表明它不是刚切过去的那个范围。
- */
+const mocked = vi.mocked(api)
 
 function stats(over: Partial<StatsResult> = {}): StatsResult {
   return {
@@ -170,14 +161,30 @@ function failedLog(over: Partial<ChatLog> = {}): ChatLog {
   }
 }
 
-/** 该时间范围内没有请求 */
 const EMPTY = "该时间范围内没有请求"
+const GUIDE = "发送第一个请求"
+const noHistory = { total: 0, inflight_total: 0, data: [], page: 1, page_size: 1, pages: 0 }
 
-function renderPage() {
+function emptyStats(liveInFlight = 0) {
+  return stats({
+    liveInFlight,
+    kpi: { ...stats().kpi, total: 0, success: 0, failed: 0, finished: 0 },
+    trend: [],
+  })
+}
+
+function modelsWithCounts(...counts: number[]) {
+  return counts.map((association_count, index) => ({
+    ID: index + 1, Name: `model-${index}`, Remark: "", MaxRetry: 0, TimeOut: 0, Strategy: "", association_count,
+  }))
+}
+
+function renderPage({ reactStrictMode = false } = {}) {
   return render(
     <MemoryRouter>
       <HomePage />
-    </MemoryRouter>
+    </MemoryRouter>,
+    { reactStrictMode }
   )
 }
 
@@ -193,17 +200,21 @@ function LocationProbe() {
 }
 
 beforeEach(async () => {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
+  localStorage.removeItem(UI_PREFS_STORAGE_KEY)
   mocked.getStats.mockResolvedValue(stats())
+  mocked.getLogs.mockResolvedValue(noHistory)
+  mocked.getModelsWithCounts.mockResolvedValue([])
+  mocked.getAuthKeysList.mockResolvedValue([])
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
 
 describe("总览页 · 加载", () => {
   it("切换范围保留空状态和更新时间，慢请求标明仍在显示的范围", async () => {
-    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
     const user = userEvent.setup()
-    const empty = stats({ kpi: { ...stats().kpi, total: 0 } })
+    const empty = emptyStats()
+    mocked.getLogs.mockResolvedValue({ ...noHistory, total: 1 })
     mocked.getStats.mockResolvedValueOnce(empty)
     renderPage()
     const message = await screen.findByText(EMPTY)
@@ -222,11 +233,11 @@ describe("总览页 · 加载", () => {
     expect(screen.getByText(EMPTY)).toBe(message)
     expect(screen.queryByText("显示：近 24 小时")).not.toBeInTheDocument()
     expect(icon).not.toHaveClass("animate-spin")
-    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
+    expect(mocked.getLogs).toHaveBeenCalledExactlyOnceWith(1, 1)
+    expect(mocked.getModelsWithCounts).not.toHaveBeenCalled()
   })
 
   it("连续切换保留已显示的统计，迟到的旧统计不能覆盖最新结果", async () => {
-    localStorage.removeItem(UI_PREFS_STORAGE_KEY)
     const user = userEvent.setup()
     renderPage()
     const requests = await screen.findByText("请求数")
@@ -256,27 +267,107 @@ describe("总览页 · 加载", () => {
 
 describe("总览页 · 空", () => {
   it("没有落库记录时也显示实时在途数，不把在途算进历史", async () => {
-    mocked.getStats.mockResolvedValue({
-      ...stats(),
-      liveInFlight: 17,
-      kpi: { ...stats().kpi, total: 0, success: 0, failed: 0 },
-    })
+    mocked.getStats.mockResolvedValue(emptyStats(17))
     renderPage()
 
     expect(await screen.findByText("在途请求")).toBeInTheDocument()
     expect(screen.getByText("17")).toBeInTheDocument()
     expect(screen.queryByText(EMPTY)).not.toBeInTheDocument()
     expect(screen.queryByText("请求数")).not.toBeInTheDocument()
+    expect(mocked.getLogs).not.toHaveBeenCalled()
   })
 
-  it("确实没有流量时才说没有请求，并给出去处", async () => {
-    mocked.getStats.mockResolvedValue(
-      stats({ kpi: { ...stats().kpi, total: 0, success: 0, failed: 0 } })
-    )
+  it("已有统计时切到空窗口再切回，不探测历史或配置", async () => {
+    const user = userEvent.setup()
     renderPage()
+    await screen.findByText("请求数")
+    mocked.getStats.mockResolvedValue(emptyStats())
+    await user.click(screen.getByRole("radio", { name: "今天" }))
+    expect(await screen.findByText(EMPTY)).toBeVisible()
+    await user.click(screen.getByRole("radio", { name: "近 24 小时" }))
+    expect(screen.getByText("换一个时间范围，或确认网关是否已有流量")).toBeVisible()
+    expect(mocked.getLogs).not.toHaveBeenCalled()
+    expect(mocked.getModelsWithCounts).not.toHaveBeenCalled()
+    expect(mocked.getAuthKeysList).not.toHaveBeenCalled()
+  })
 
-    expect(await screen.findByText(EMPTY)).toBeInTheDocument()
-    expect(screen.getByText("换一个时间范围，或确认网关是否已有流量")).toBeInTheDocument()
+  it.each(["查询失败", "有在途请求"])("全局历史%s时保留范围空态", async (reason) => {
+    mocked.getStats.mockResolvedValue(emptyStats())
+    if (reason === "查询失败") mocked.getLogs.mockRejectedValue(new Error("offline"))
+    else mocked.getLogs.mockResolvedValue({ ...noHistory, inflight_total: 1 })
+    renderPage()
+    expect(await screen.findByText(EMPTY)).toBeVisible()
+    expect(screen.queryByText(GUIDE)).not.toBeInTheDocument()
+    expect(mocked.getModelsWithCounts).not.toHaveBeenCalled()
+  })
+})
+
+describe("总览页 · 首次使用", () => {
+  beforeEach(() => {
+    mocked.getStats.mockResolvedValue(emptyStats())
+  })
+
+  it("无模型时提示先确认提供商，五个步骤均可直接跳转，刷新不重复探测", async () => {
+    const user = userEvent.setup()
+    renderPage({ reactStrictMode: true })
+    const first = await screen.findByRole("link", { current: "step", name: /提供商管理.*下一步/ })
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/providers", "/models", "/auth-keys", "/quickstart", "/logs",
+    ])
+    first.focus()
+    await user.tab()
+    expect(screen.getByRole("link", { name: /模型管理/ })).toHaveFocus()
+    mocked.getStats.mockClear()
+    await user.click(screen.getByRole("button", { name: "刷新概览" }))
+    expect(mocked.getStats).toHaveBeenCalledTimes(1)
+    expect(mocked.getLogs).toHaveBeenCalledExactlyOnceWith(1, 1)
+    expect(mocked.getModelsWithCounts).toHaveBeenCalledTimes(1)
+    expect(mocked.getAuthKeysList).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { counts: [0, 0], keys: [], next: /添加上游关联/ },
+    { counts: [0, 2], keys: [], next: /密钥管理/ },
+    {
+      counts: [1, 0],
+      keys: [{ id: 7, name: "private-name" }, { id: 8, name: "private-name-2" }],
+      next: /快速开发.*可见模型.*授权.*关联/,
+    },
+  ])("关联数 $counts 时只建议下一步，不推断请求结果", async ({ counts, keys, next }) => {
+    mocked.getModelsWithCounts.mockResolvedValue(modelsWithCounts(...counts))
+    mocked.getAuthKeysList.mockResolvedValue(keys)
+    renderPage()
+    expect(await screen.findByRole("link", { current: "step" })).toHaveAccessibleName(next)
+    expect(mocked.getModelsWithCounts).toHaveBeenCalledTimes(1)
+    if (counts.some((count) => count > 0)) {
+      expect(mocked.getAuthKeysList).toHaveBeenCalledExactlyOnceWith({ usable: true })
+    } else {
+      expect(mocked.getAuthKeysList).not.toHaveBeenCalled()
+    }
+    expect(getQuickstartModels).not.toHaveBeenCalled()
+    expect(screen.queryByText(/private-name|运行示例|已完成|^调用成功$|^调用失败$/)).not.toBeInTheDocument()
+  })
+
+  it.each(["getModelsWithCounts", "getAuthKeysList"] as const)("%s 失败时保留静态指引，不虚报进度", async (method) => {
+    mocked.getModelsWithCounts.mockResolvedValue(modelsWithCounts(1))
+    mocked[method].mockRejectedValue(new Error("offline"))
+    renderPage()
+    expect(await screen.findByRole("heading", { name: GUIDE })).toBeVisible()
+    expect(mocked[method]).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole("link", { name: /快速开发/ })).toHaveAttribute("href", "/quickstart")
+    expect(screen.queryByRole("link", { current: "step" })).not.toBeInTheDocument()
+  })
+
+  it("切换范围后迟到的历史结果不触发配置查询", async () => {
+    let finish!: (value: api.LogsResponse) => void
+    mocked.getLogs.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const user = userEvent.setup()
+    renderPage()
+    await screen.findByText(EMPTY)
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    await act(async () => finish(noHistory))
+    expect(screen.getByText(EMPTY)).toBeVisible()
+    expect(mocked.getModelsWithCounts).not.toHaveBeenCalled()
   })
 })
 
@@ -287,8 +378,8 @@ describe("总览页 · 错误", () => {
 
     expect(await screen.findByText("读取统计失败")).toBeInTheDocument()
     expect(screen.getByText("聚合服务不可用")).toBeInTheDocument()
-    // 空态那句话是关于服务端事实的断言，一次失败的请求没资格替它说
     expect(screen.queryByText(EMPTY)).not.toBeInTheDocument()
+    expect(mocked.getLogs).not.toHaveBeenCalled()
   })
 
   it("重试后按取到的数据重新渲染", async () => {
@@ -311,13 +402,13 @@ describe("总览页 · 错误", () => {
 
     expect(await screen.findByText("请求数")).toBeInTheDocument()
 
-    // 切时间范围：这一次失败
+
     mocked.getStats.mockRejectedValue(new Error("聚合服务不可用"))
     await user.click(screen.getByRole("radio", { name: "近 7 天" }))
 
     expect(await screen.findByText("这次没取到，下面是上一次的结果")).toBeInTheDocument()
     expect(screen.getByText("聚合服务不可用")).toBeInTheDocument()
-    // 旧数据仍在，但读者已经知道它不是这次切过去的那个范围
+
     expect(screen.getByText("请求数")).toBeInTheDocument()
   })
 })
@@ -425,22 +516,7 @@ describe("总览页 · 有数据", () => {
  * 时间戳要跟着每一轮落地往前走（静默轮询也算），在飞的那一轮要让图标转起来。
  */
 describe("总览页 · 刷新反馈", () => {
-  it("取到数据后给出更新时间，精确到秒", async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date(2026, 9, 16, 9, 5, 3))
-    try {
-      renderPage()
-      await act(async () => {})
-
-      // 秒级而不是分钟级：stats 是全量聚合，10 秒档下取回同一份数据很常见，
-      // 分钟粒度下这一轮到底取没取成根本看不出来
-      expect(screen.getByText("更新于 09:05:03")).toBeInTheDocument()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it("自动刷新落地后时间戳跟着走，这就是它在跑的证据", async () => {
+  it("首次加载和自动刷新都显示精确到秒的更新时间", async () => {
     localStorage.setItem(
       UI_PREFS_STORAGE_KEY,
       JSON.stringify({ refresh: { home: 10 } })
@@ -452,7 +528,7 @@ describe("总览页 · 刷新反馈", () => {
       await act(async () => {})
       expect(screen.getByText("更新于 09:05:03")).toBeInTheDocument()
 
-      // 从 09:05:03 起拨 10 秒，落地的那次取数记的就是 09:05:13
+
       await act(async () => {
         await vi.advanceTimersByTimeAsync(10_000)
       })
@@ -461,7 +537,7 @@ describe("总览页 · 刷新反馈", () => {
       await act(async () => {})
 
       expect(mocked.getStats).toHaveBeenCalledTimes(2)
-      // 静默取数不落错误条、不闪骨架，但时间戳必须动
+
       expect(screen.getByText("更新于 09:05:13")).toBeInTheDocument()
     } finally {
       vi.useRealTimers()
@@ -653,20 +729,8 @@ describe("总览页 · 错误样本抽屉", () => {
 
     expect(mocked.getLogById).toHaveBeenCalledWith(21)
     expect(await screen.findByText("日志详情: 21")).toBeInTheDocument()
-    // 抽屉里有被截断掉的那半句
     expect(screen.getByText("upstream unavailable: connection reset by peer")).toBeInTheDocument()
-  })
-
-  it("失败请求没有请求体：不给「查看请求内容」，改给「在日志页查看」", async () => {
-    mocked.getStats.mockResolvedValue(stats({ errors: [errorGroup()] }))
-    mocked.getLogById.mockResolvedValue(failedLog())
-    const user = userEvent.setup()
-    renderPage()
-
-    await screen.findByText("错误分析")
-    await user.click(screen.getByRole("button", { name: /upstream unavailable/ }))
-
-    expect(await screen.findByRole("button", { name: "在日志页查看" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "在日志页查看" })).toBeInTheDocument()
     expect(screen.queryByText("查看请求内容")).not.toBeInTheDocument()
   })
 

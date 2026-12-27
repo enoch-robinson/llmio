@@ -22,7 +22,6 @@ import {
 } from "@/lib/analytics"
 import { cn } from "@/lib/utils"
 
-// 组件本身是共享的（日志页也用同一个），这里只是按分析页的命名空间转发一次。
 export type { FilterOption }
 
 /** 各筛选维度的可选项集合。键名与 `AnalyticsFilter` 的字段一一对应。 */
@@ -37,39 +36,7 @@ export interface FilterOptions {
 
 export type RangeKey = RangePreset
 
-/**
- * 一个筛选维度：把共享组件的三处文案接到分析页的命名空间上。
- *
- * 取值与切换都由调用方给（`FilterRow` 从 `filter` / `onToggle` 里取），
- * 这里只负责"用哪套词"。
- */
-function Dimension({
-  label,
-  options,
-  selected,
-  onToggle,
-}: {
-  label: string
-  options: FilterOption[]
-  selected: string[]
-  onToggle: (value: string) => void
-}) {
-  const { t } = useTranslation("analytics")
-  return (
-    <MultiSelectFilter
-      label={label}
-      options={options}
-      selected={selected}
-      onToggle={onToggle}
-      emptyText={t("filter.empty")}
-      ariaLabel={
-        selected.length > 0
-          ? t("filter.active", { label, count: selected.length })
-          : label
-      }
-    />
-  )
-}
+const FILTER_FIELDS = ["provider", "model", "key", "name", "ua", "status"] as const
 
 /**
  * 筛选行。
@@ -200,42 +167,25 @@ export function FilterRow({
         </Select>
       )}
 
-      <Dimension
-        label={t("analytics:filter.provider")}
-        options={options.provider}
-        selected={filter.provider}
-        onToggle={(v) => onToggle("provider", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.model")}
-        options={options.model}
-        selected={filter.model}
-        onToggle={(v) => onToggle("model", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.key")}
-        options={options.key}
-        selected={filter.key}
-        onToggle={(v) => onToggle("key", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.name")}
-        options={options.name}
-        selected={filter.name}
-        onToggle={(v) => onToggle("name", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.ua")}
-        options={options.ua}
-        selected={filter.ua}
-        onToggle={(v) => onToggle("ua", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.status")}
-        options={options.status}
-        selected={filter.status}
-        onToggle={(v) => onToggle("status", v)}
-      />
+      {FILTER_FIELDS.map((field) => {
+        const label = t(`analytics:filter.${field}`)
+        const selected = filter[field]
+        return (
+          <MultiSelectFilter
+            key={field}
+            label={label}
+            options={options[field]}
+            selected={selected}
+            onToggle={(value) => onToggle(field, value)}
+            emptyText={t("analytics:filter.empty")}
+            ariaLabel={
+              selected.length > 0
+                ? t("analytics:filter.active", { label, count: selected.length })
+                : label
+            }
+          />
+        )
+      })}
 
       {activeCount > 0 && (
         <Button

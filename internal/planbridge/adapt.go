@@ -292,9 +292,7 @@ func (a *adapter) Close() error {
 	return a.closeErr
 }
 
-// ---------------------------------------------------------------------------
 // Line and SSE parsing
-// ---------------------------------------------------------------------------
 
 type lineParser struct {
 	maxLine   int
@@ -436,10 +434,6 @@ func (p *sseParser) feedLine(line []byte) (*sseEvent, error) {
 		p.hasData = true
 	}
 	return nil, nil
-}
-
-func (p *sseParser) pending() bool {
-	return p.hasData || p.eventName != ""
 }
 
 func splitSSEField(line []byte) (string, []byte) {
@@ -636,7 +630,6 @@ func (a *adapter) reportTerminal() {
 }
 
 // Error payloads
-// ---------------------------------------------------------------------------
 
 type apiError struct {
 	Message string `json:"message"`
@@ -697,9 +690,7 @@ func extractErrorCode(raw json.RawMessage, fallbackCode, fallbackType string) st
 	return ""
 }
 
-// ---------------------------------------------------------------------------
 // Passthrough Responses stream
-// ---------------------------------------------------------------------------
 
 func (a *adapter) readPassthrough() {
 	for !a.done {
@@ -1000,9 +991,7 @@ func (a *adapter) failPassthrough(msg string) {
 	a.done = true
 }
 
-// ---------------------------------------------------------------------------
 // Chat Completions stream conversion
-// ---------------------------------------------------------------------------
 
 type responseObject struct {
 	ID                string             `json:"id"`
@@ -1083,6 +1072,17 @@ type eventEnvelope struct {
 	Usage        json.RawMessage `json:"usage"`
 	Code         string          `json:"code"`
 	Message      string          `json:"message"`
+}
+
+func (env *eventEnvelope) outputItem() (*responseItem, error) {
+	if !rawPresent(env.Item) {
+		return nil, nil
+	}
+	var item responseItem
+	if err := json.Unmarshal(env.Item, &item); err != nil {
+		return nil, errMalformed
+	}
+	return &item, nil
 }
 
 func eventUsage(env *eventEnvelope, resp *responseObject) *responseUsage {
@@ -1216,14 +1216,39 @@ type streamTool struct {
 	pending  strings.Builder
 }
 
+type responseMeta struct {
+	id      string
+	model   string
+	created int64
+}
+
+func (m *responseMeta) applyMeta(resp *responseObject) {
+	if resp == nil {
+		return
+	}
+	if resp.ID != "" {
+		m.id = resp.ID
+	}
+	if resp.Model != "" {
+		m.model = resp.Model
+	}
+	if resp.CreatedAt > 0 {
+		m.created = resp.CreatedAt
+	}
+}
+
+func (m *responseMeta) chatID() string {
+	if m.id != "" {
+		return m.id
+	}
+	return "chatcmpl-planbridge"
+}
+
 type chatStream struct {
+	responseMeta
 	a        *adapter
-	id       string
-	model    string
-	created  int64
 	started  bool
 	finished bool
-	errored  bool
 
 	textEmitted      bool
 	refusalEmitted   bool
@@ -1241,33 +1266,11 @@ type chatStream struct {
 func newChatStream(a *adapter) *chatStream {
 	return &chatStream{
 		a:              a,
-		created:        time.Now().Unix(),
+		responseMeta:   responseMeta{created: time.Now().Unix()},
 		tools:          map[int]*streamTool{},
 		byID:           map[string]int{},
 		byOut:          map[int]int{},
 		reasoningItems: map[string]bool{},
-	}
-}
-
-func (c *chatStream) chunkID() string {
-	if c.id != "" {
-		return c.id
-	}
-	return "chatcmpl-planbridge"
-}
-
-func (c *chatStream) applyMeta(resp *responseObject) {
-	if resp == nil {
-		return
-	}
-	if resp.ID != "" {
-		c.id = resp.ID
-	}
-	if resp.Model != "" {
-		c.model = resp.Model
-	}
-	if resp.CreatedAt > 0 {
-		c.created = resp.CreatedAt
 	}
 }
 
@@ -1281,7 +1284,7 @@ func (c *chatStream) start() {
 
 func (c *chatStream) emitChunk(delta chatDelta, finish *string, usage *chatUsage) {
 	chunk := chatChunk{
-		ID:      c.chunkID(),
+		ID:      c.chatID(),
 		Object:  "chat.completion.chunk",
 		Created: c.created,
 		Model:   c.model,
@@ -1357,7 +1360,6 @@ func (c *chatStream) emitFailure(message, code string) {
 		return
 	}
 	c.finished = true
-	c.errored = true
 	c.emitUsage()
 	b := errorJSONBytes(message, publicErrorCode(code))
 	c.a.pending = appendSSE(c.a.pending, "", b)
@@ -1430,33 +1432,24 @@ func (c *chatStream) handleEvent(name string, data []byte) error {
 			c.reasoningEmitted = true
 			c.reasoningItems[itemKey(env.ItemID, env.OutputIndex)] = true
 		}
-	case "response.output_item.added":
-		if rawPresent(env.Item) {
-			var item responseItem
-			if err := json.Unmarshal(env.Item, &item); err != nil {
-				return errMalformed
-			}
-			if err := c.handleItemAdded(&item, env.OutputIndex); err != nil {
-				return err
-			}
+	case "response.output_item.added", "response.output_item.done":
+		item, err := env.outputItem()
+		if err != nil || item == nil {
+			return err
+		}
+		if item.Type == "function_call" {
+			return c.handleFunctionCall(item, env.OutputIndex)
+		}
+		if name == "response.output_item.done" {
+			c.handleItemDone(item, env.OutputIndex)
 		}
 	case "response.function_call_arguments.delta":
-		if err := c.handleArgsDelta(&env); err != nil {
-			return err
-		}
+		t := c.toolForEvent(env.ItemID, env.CallID, env.Name, env.OutputIndex)
+		return c.captureToolArgs(t, env.Delta)
 	case "response.function_call_arguments.done":
-		if err := c.handleArgsDone(&env); err != nil {
-			return err
-		}
-	case "response.output_item.done":
-		if rawPresent(env.Item) {
-			var item responseItem
-			if err := json.Unmarshal(env.Item, &item); err != nil {
-				return errMalformed
-			}
-			if err := c.handleItemDone(&item, env.OutputIndex); err != nil {
-				return err
-			}
+		t := c.toolForEvent(env.ItemID, env.CallID, env.Name, env.OutputIndex)
+		if !t.argsSeen {
+			return c.captureToolArgs(t, env.Arguments)
 		}
 	case "response.completed", "response.incomplete":
 		if rawPresent(env.Response) {
@@ -1467,15 +1460,12 @@ func (c *chatStream) handleEvent(name string, data []byte) error {
 			if resp.Usage == nil {
 				resp.Usage = eventUsage(&env, nil)
 			}
-			if err := c.handleCompleted(&resp, name == "response.incomplete"); err != nil {
-				return err
-			}
-		} else if u := eventUsage(&env, nil); u != nil {
-			c.usage = convertUsage(u)
-			c.finish("stop")
-		} else {
-			c.finish("stop")
+			return c.handleCompleted(&resp, name == "response.incomplete")
 		}
+		if u := eventUsage(&env, nil); u != nil {
+			c.usage = convertUsage(u)
+		}
+		c.finish("stop")
 	case "response.failed", "error":
 		code := ""
 		if rawPresent(env.Response) {
@@ -1543,21 +1533,13 @@ func (c *chatStream) lookupTool(id string, outIdx *int) *streamTool {
 	return nil
 }
 
-func (c *chatStream) registerTool(itemID string, outIdx *int) *streamTool {
-	idx := c.nextTool
-	c.nextTool++
-	t := &streamTool{index: idx, itemID: itemID}
-	c.tools[idx] = t
-	if itemID != "" {
-		c.byID[itemID] = idx
+func (c *chatStream) toolForEvent(itemID, callID, name string, outIdx *int) *streamTool {
+	t := c.lookupTool(itemID, outIdx)
+	if t == nil {
+		t = &streamTool{index: c.nextTool, itemID: itemID}
+		c.tools[t.index] = t
+		c.nextTool++
 	}
-	if outIdx != nil {
-		c.byOut[*outIdx] = idx
-	}
-	return t
-}
-
-func (c *chatStream) bindTool(t *streamTool, itemID, callID string, outIdx *int) {
 	if itemID != "" {
 		if t.itemID == "" {
 			t.itemID = itemID
@@ -1575,6 +1557,11 @@ func (c *chatStream) bindTool(t *streamTool, itemID, callID string, outIdx *int)
 	if outIdx != nil {
 		c.byOut[*outIdx] = t.index
 	}
+	if t.name == "" && name != "" {
+		t.name = name
+	}
+	c.maybeStartTool(t)
+	return t
 }
 
 func (c *chatStream) maybeStartTool(t *streamTool) {
@@ -1624,72 +1611,16 @@ func (c *chatStream) captureToolArgs(t *streamTool, args string) error {
 	return nil
 }
 
-func (c *chatStream) handleItemAdded(item *responseItem, outIdx *int) error {
-	if item.Type != "function_call" {
+func (c *chatStream) handleFunctionCall(item *responseItem, outIdx *int) error {
+	t := c.toolForEvent(item.ID, item.CallID, item.Name, outIdx)
+	if t.argsSeen {
 		return nil
 	}
-	t := c.lookupTool(item.ID, outIdx)
-	if t == nil {
-		t = c.registerTool(item.ID, outIdx)
-	}
-	c.bindTool(t, item.ID, item.CallID, outIdx)
-	if t.name == "" && item.Name != "" {
-		t.name = item.Name
-	}
-	c.maybeStartTool(t)
-	if item.Arguments != "" && !t.argsSeen {
-		return c.captureToolArgs(t, item.Arguments)
-	}
-	return nil
+	return c.captureToolArgs(t, item.Arguments)
 }
 
-func (c *chatStream) handleArgsDelta(env *eventEnvelope) error {
-	t := c.lookupTool(env.ItemID, env.OutputIndex)
-	if t == nil {
-		t = c.registerTool(env.ItemID, env.OutputIndex)
-	}
-	c.bindTool(t, env.ItemID, env.CallID, env.OutputIndex)
-	if t.name == "" && env.Name != "" {
-		t.name = env.Name
-	}
-	c.maybeStartTool(t)
-	if env.Delta != "" {
-		return c.captureToolArgs(t, env.Delta)
-	}
-	return nil
-}
-
-func (c *chatStream) handleArgsDone(env *eventEnvelope) error {
-	t := c.lookupTool(env.ItemID, env.OutputIndex)
-	if t == nil {
-		t = c.registerTool(env.ItemID, env.OutputIndex)
-	}
-	c.bindTool(t, env.ItemID, env.CallID, env.OutputIndex)
-	if t.name == "" && env.Name != "" {
-		t.name = env.Name
-	}
-	c.maybeStartTool(t)
-	if env.Arguments != "" && !t.argsSeen {
-		return c.captureToolArgs(t, env.Arguments)
-	}
-	return nil
-}
-
-func (c *chatStream) handleItemDone(item *responseItem, outIdx *int) error {
+func (c *chatStream) handleItemDone(item *responseItem, outIdx *int) {
 	switch item.Type {
-	case "function_call":
-		t := c.lookupTool(item.ID, outIdx)
-		if t == nil {
-			t = c.registerTool(item.ID, outIdx)
-		}
-		c.bindTool(t, item.ID, item.CallID, outIdx)
-		if t.name == "" && item.Name != "" {
-			t.name = item.Name
-		}
-		c.maybeStartTool(t)
-		if item.Arguments != "" && !t.argsSeen {
-			return c.captureToolArgs(t, item.Arguments)
-		}
 	case "reasoning":
 		key := itemKey(item.ID, outIdx)
 		if !c.reasoningItems[key] {
@@ -1702,7 +1633,6 @@ func (c *chatStream) handleItemDone(item *responseItem, outIdx *int) error {
 	case "message":
 		c.emitMissingMessage(messageText(item))
 	}
-	return nil
 }
 
 func (c *chatStream) emitMissingMessage(text, refusal string) {
@@ -1774,20 +1704,8 @@ func (c *chatStream) fallbackFromOutput(resp *responseObject) error {
 		if item.Type != "function_call" {
 			continue
 		}
-		idx := i
-		t := c.lookupTool(item.ID, &idx)
-		if t == nil {
-			t = c.registerTool(item.ID, &idx)
-		}
-		c.bindTool(t, item.ID, item.CallID, &idx)
-		if t.name == "" && item.Name != "" {
-			t.name = item.Name
-		}
-		c.maybeStartTool(t)
-		if item.Arguments != "" && !t.argsSeen {
-			if err := c.captureToolArgs(t, item.Arguments); err != nil {
-				return err
-			}
+		if err := c.handleFunctionCall(item, &i); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1915,9 +1833,7 @@ func (a *adapter) failChat(msg string) {
 	a.done = true
 }
 
-// ---------------------------------------------------------------------------
 // Non-stream aggregation
-// ---------------------------------------------------------------------------
 
 type aggTool struct {
 	id     string
@@ -1944,9 +1860,7 @@ type aggregateState struct {
 	toolByID  map[string]*aggTool
 	toolByOut map[int]*aggTool
 
-	id                string
-	model             string
-	created           int64
+	responseMeta
 	status            string
 	incompleteDetails *incompleteDetails
 	usage             *responseUsage
@@ -1958,18 +1872,6 @@ func newAggregateState(a *adapter) *aggregateState {
 		toolByID:  map[string]*aggTool{},
 		toolByOut: map[int]*aggTool{},
 	}
-}
-
-func (s *aggregateState) registerTool(id string, outIdx *int) *aggTool {
-	t := &aggTool{id: id}
-	s.tools = append(s.tools, t)
-	if id != "" {
-		s.toolByID[id] = t
-	}
-	if outIdx != nil {
-		s.toolByOut[*outIdx] = t
-	}
-	return t
 }
 
 func (s *aggregateState) findTool(id string, outIdx *int) *aggTool {
@@ -1986,7 +1888,12 @@ func (s *aggregateState) findTool(id string, outIdx *int) *aggTool {
 	return nil
 }
 
-func (s *aggregateState) bindTool(t *aggTool, id string, outIdx *int) {
+func (s *aggregateState) toolForEvent(id string, outIdx *int, name string) *aggTool {
+	t := s.findTool(id, outIdx)
+	if t == nil {
+		t = &aggTool{id: id}
+		s.tools = append(s.tools, t)
+	}
 	if id != "" && t.id == "" {
 		t.id = id
 	}
@@ -1998,6 +1905,16 @@ func (s *aggregateState) bindTool(t *aggTool, id string, outIdx *int) {
 	}
 	if outIdx != nil {
 		s.toolByOut[*outIdx] = t
+	}
+	if t.name == "" {
+		t.name = name
+	}
+	return t
+}
+
+func (t *aggTool) fillArgs(args string) {
+	if t.args.Len() == 0 && args != "" {
+		t.args.WriteString(args)
 	}
 }
 
@@ -2042,26 +1959,26 @@ func (s *aggregateState) handleEvent(name string, data []byte) error {
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		s.reasoning.WriteString(env.Delta)
 		s.hasReasoningDelta = true
-	case "response.output_item.added":
-		if rawPresent(env.Item) {
-			var item responseItem
-			if err := json.Unmarshal(env.Item, &item); err != nil {
-				return errMalformed
+	case "response.output_item.added", "response.output_item.done":
+		item, err := env.outputItem()
+		if err != nil || item == nil {
+			return err
+		}
+		if item.Type == "function_call" {
+			t := s.toolForEvent(item.ID, env.OutputIndex, item.Name)
+			if item.CallID != "" {
+				t.callID = item.CallID
 			}
-			s.handleItemAdded(&item, env.OutputIndex)
+			t.fillArgs(item.Arguments)
+		} else if name == "response.output_item.done" {
+			s.handleItemDone(item)
 		}
 	case "response.function_call_arguments.delta":
-		s.handleArgsDelta(&env)
+		t := s.toolForEvent(env.ItemID, env.OutputIndex, env.Name)
+		t.args.WriteString(env.Delta)
 	case "response.function_call_arguments.done":
-		s.handleArgsDone(&env)
-	case "response.output_item.done":
-		if rawPresent(env.Item) {
-			var item responseItem
-			if err := json.Unmarshal(env.Item, &item); err != nil {
-				return errMalformed
-			}
-			s.handleItemDone(&item, env.OutputIndex)
-		}
+		t := s.toolForEvent(env.ItemID, env.OutputIndex, env.Name)
+		t.fillArgs(env.Arguments)
 	case "response.completed", "response.incomplete":
 		if rawPresent(env.Response) {
 			s.finalResponse = append(json.RawMessage(nil), env.Response...)
@@ -2124,84 +2041,8 @@ func (s *aggregateState) handleEvent(name string, data []byte) error {
 	return nil
 }
 
-func (s *aggregateState) applyMeta(resp *responseObject) {
-	if resp == nil {
-		return
-	}
-	if resp.ID != "" {
-		s.id = resp.ID
-	}
-	if resp.Model != "" {
-		s.model = resp.Model
-	}
-	if resp.CreatedAt > 0 {
-		s.created = resp.CreatedAt
-	}
-}
-
-func (s *aggregateState) handleItemAdded(item *responseItem, outIdx *int) {
-	if item.Type != "function_call" {
-		return
-	}
-	t := s.findTool(item.ID, outIdx)
-	if t == nil {
-		t = s.registerTool(item.ID, outIdx)
-	}
-	s.bindTool(t, item.ID, outIdx)
-	if item.CallID != "" {
-		t.callID = item.CallID
-	}
-	if t.name == "" {
-		t.name = item.Name
-	}
-	if item.Arguments != "" && t.args.Len() == 0 {
-		t.args.WriteString(item.Arguments)
-	}
-}
-
-func (s *aggregateState) handleArgsDelta(env *eventEnvelope) {
-	t := s.findTool(env.ItemID, env.OutputIndex)
-	if t == nil {
-		t = s.registerTool(env.ItemID, env.OutputIndex)
-	}
-	s.bindTool(t, env.ItemID, env.OutputIndex)
-	if t.name == "" && env.Name != "" {
-		t.name = env.Name
-	}
-	t.args.WriteString(env.Delta)
-}
-
-func (s *aggregateState) handleArgsDone(env *eventEnvelope) {
-	t := s.findTool(env.ItemID, env.OutputIndex)
-	if t == nil {
-		t = s.registerTool(env.ItemID, env.OutputIndex)
-	}
-	s.bindTool(t, env.ItemID, env.OutputIndex)
-	if t.name == "" && env.Name != "" {
-		t.name = env.Name
-	}
-	if t.args.Len() == 0 && env.Arguments != "" {
-		t.args.WriteString(env.Arguments)
-	}
-}
-
-func (s *aggregateState) handleItemDone(item *responseItem, outIdx *int) {
+func (s *aggregateState) handleItemDone(item *responseItem) {
 	switch item.Type {
-	case "function_call":
-		t := s.findTool(item.ID, outIdx)
-		if t == nil {
-			t = s.registerTool(item.ID, outIdx)
-		}
-		s.bindTool(t, item.ID, outIdx)
-		if item.CallID != "" {
-			t.callID = item.CallID
-		}
-		if t.name == "" {
-			t.name = item.Name
-		}
-		if t.args.Len() == 0 && item.Arguments != "" {
-			t.args.WriteString(item.Arguments)
-		}
 	case "reasoning":
 		if !s.hasReasoningDelta && s.reasoning.Len() == 0 {
 			s.reasoning.WriteString(reasoningText(item))
@@ -2261,10 +2102,6 @@ func (a *adapter) aggregateOnce() {
 				}
 				if a.agg.terminalSeen {
 					a.finalizeAggregate()
-					return
-				}
-				if a.parser.pending() {
-					a.setAggregateError(errMsgEOF, "")
 					return
 				}
 				a.setAggregateError(errMsgEOF, "")
@@ -2426,30 +2263,16 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 		}
 		resp = &parsed
 	}
-	id, model, created := s.id, s.model, s.created
-	if resp != nil {
-		if resp.ID != "" {
-			id = resp.ID
-		}
-		if resp.Model != "" {
-			model = resp.Model
-		}
-		if resp.CreatedAt > 0 {
-			created = resp.CreatedAt
-		}
-	}
-	if id == "" {
-		id = "chatcmpl-planbridge"
-	}
+	meta := s.responseMeta
+	meta.applyMeta(resp)
+	created := meta.created
 	if created == 0 {
 		created = time.Now().Unix()
 	}
 
 	var content, refusal, reasoning strings.Builder
 	var toolCalls []chatToolCall
-	usedOutput := false
 	if resp != nil && len(resp.Output) > 0 {
-		usedOutput = true
 		for i := range resp.Output {
 			item := &resp.Output[i]
 			switch item.Type {
@@ -2474,10 +2297,16 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 			}
 		}
 	}
-	if !usedOutput {
+	if content.Len() == 0 {
 		content.WriteString(s.text.String())
+	}
+	if refusal.Len() == 0 {
 		refusal.WriteString(s.refusal.String())
+	}
+	if reasoning.Len() == 0 {
 		reasoning.WriteString(s.reasoning.String())
+	}
+	if len(toolCalls) == 0 {
 		for _, t := range s.tools {
 			if t.callID == "" || t.name == "" {
 				return nil, errToolIncomplete
@@ -2491,37 +2320,11 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 				},
 			})
 		}
-	} else {
-		if content.Len() == 0 && s.text.Len() > 0 {
-			content.WriteString(s.text.String())
-		}
-		if refusal.Len() == 0 {
-			refusal.WriteString(s.refusal.String())
-		}
-		if reasoning.Len() == 0 && s.reasoning.Len() > 0 {
-			reasoning.WriteString(s.reasoning.String())
-		}
-		if len(toolCalls) == 0 && len(s.tools) > 0 {
-			for _, t := range s.tools {
-				if t.callID == "" || t.name == "" {
-					return nil, errToolIncomplete
-				}
-				toolCalls = append(toolCalls, chatToolCall{
-					ID:   t.callID,
-					Type: "function",
-					Function: chatFunction{
-						Name:      t.name,
-						Arguments: t.args.String(),
-					},
-				})
-			}
-		}
 	}
 
 	var contentPtr *string
 	if content.Len() > 0 || len(toolCalls) == 0 {
-		v := content.String()
-		contentPtr = &v
+		contentPtr = new(content.String())
 	}
 	msg := chatMessage{
 		Role:             "assistant",
@@ -2530,8 +2333,7 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 		ToolCalls:        toolCalls,
 	}
 	if refusal.Len() > 0 {
-		v := refusal.String()
-		msg.Refusal = &v
+		msg.Refusal = new(refusal.String())
 	}
 	finish := "stop"
 	if len(toolCalls) > 0 {
@@ -2552,10 +2354,10 @@ func (s *aggregateState) buildChatCompletion() ([]byte, error) {
 	}
 	comp := chatCompletion{
 		Tier:    s.a.tier,
-		ID:      id,
+		ID:      meta.chatID(),
 		Object:  "chat.completion",
 		Created: created,
-		Model:   model,
+		Model:   meta.model,
 		Choices: []chatChoiceFull{{
 			Index:        0,
 			Message:      msg,

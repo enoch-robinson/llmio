@@ -14,8 +14,8 @@ import (
 // 流式（SSE）互转。
 //
 // 两个方向都是有状态机：一条 SSE 事件流被逐块喂进来，吐出去的是**另一种协议的事件**。
-// 与响应侧同理，这里也没有拒绝的余地——第一个字节发出去之后就没有回头路，只能把能翻的
-// 翻过去、翻不动的记 Note。
+// 发出的字节无法撤回。宽松模式尽量翻译并记 Note；严格模式遇到无效响应时，
+// 返回已完成的前缀和错误，不补成功的收尾事件。
 //
 // 两处最容易写错的地方，都在下面用注释标了：
 //   - 收尾事件**必须发**：上游在 `[DONE]` 前不给 finish_reason 是常事（纯工具调用流），
@@ -112,9 +112,6 @@ func (d *sseDecoder) Decode(p []byte) []sseEvent {
 		}
 		line := s[pos : pos+idx]
 		pos += idx + 1
-		if n := len(line); n > 0 && line[n-1] == '\r' {
-			line = line[:n-1]
-		}
 		if ev, ok := d.feedLine(line); ok {
 			d.out = append(d.out, ev)
 		}
@@ -143,16 +140,11 @@ func (d *sseDecoder) compact() {
 
 // feedLine 吃一行，返回它凑齐的那条事件（如果有）。
 func (d *sseDecoder) feedLine(line string) (sseEvent, bool) {
+	line = strings.TrimSuffix(line, "\r")
 	switch {
 	case len(line) == 0:
 		// 空行 = 事件结束。没有 data 的（比如只有注释行的心跳）不算事件
-		if len(d.data) == 0 {
-			return sseEvent{}, false
-		}
-		ev := sseEvent{name: d.name, data: joinData(d.data)}
-		d.name = ""
-		d.data = d.data[:0]
-		return ev, true
+		return d.takeEvent()
 	case strings.HasPrefix(line, "event:"):
 		d.name = strings.TrimSpace(line[len("event:"):])
 	case strings.HasPrefix(line, "data:"):
@@ -161,25 +153,15 @@ func (d *sseDecoder) feedLine(line string) (sseEvent, bool) {
 	return sseEvent{}, false
 }
 
-// joinData 把多行 data 拼成一条。单行（绝大多数情况）直接复用该字符串，不分配；
-// 多行才拼。
-func joinData(lines []string) string {
-	if len(lines) == 1 {
-		return lines[0]
+func (d *sseDecoder) takeEvent() (sseEvent, bool) {
+	if len(d.data) == 0 {
+		return sseEvent{}, false
 	}
-	n := 0
-	for _, b := range lines {
-		n += len(b) + 1
-	}
-	var sb strings.Builder
-	sb.Grow(n - 1)
-	for i, b := range lines {
-		if i > 0 {
-			sb.WriteByte('\n')
-		}
-		sb.WriteString(b)
-	}
-	return sb.String()
+	// 单行（绝大多数情况）直接复用该字符串，不分配；多行才拼。
+	ev := sseEvent{name: d.name, data: strings.Join(d.data, "\n")}
+	d.name = ""
+	d.data = d.data[:0]
+	return ev, true
 }
 
 // dataValue 取出一行 data 的值。规范只允许去掉一个前导空格，这里多去一个是沿用
@@ -203,19 +185,14 @@ func (d *sseDecoder) Flush() []sseEvent {
 		line := d.pending
 		d.pending = ""
 		d.hasPending = false
-		if n := len(line); n > 0 && line[n-1] == '\r' {
-			line = line[:n-1]
-		}
 		if ev, ok := d.feedLine(line); ok {
 			return []sseEvent{ev}
 		}
 	}
-	if len(d.data) == 0 {
+	ev, ok := d.takeEvent()
+	if !ok {
 		return nil
 	}
-	ev := sseEvent{name: d.name, data: joinData(d.data)}
-	d.name = ""
-	d.data = d.data[:0]
 	return []sseEvent{ev}
 }
 
@@ -225,12 +202,6 @@ func encodeSSE(name, data string) string {
 		return "data: " + data + "\n\n"
 	}
 	return "event: " + name + "\ndata: " + data + "\n\n"
-}
-
-// marshalSSE 编码成 JSON 后再拼成 SSE。所有输入都来自已解析的 JSON，编码不会失败。
-func marshalSSE(name string, v any) string {
-	body, _ := json.Marshal(v)
-	return encodeSSE(name, string(body))
 }
 
 // ---------------------------------------------------------------------------
@@ -259,28 +230,6 @@ const (
 // ---------------------------------------------------------------------------
 // OpenAI → Anthropic: 输出侧
 // ---------------------------------------------------------------------------
-
-var (
-	jsonEmptyArray  = json.RawMessage("[]")
-	jsonEmptyObject = json.RawMessage("{}")
-)
-
-// openAIStreamChunk 是 OpenAI 流里的一段。
-type openAIStreamChunk struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Choices []struct {
-		Delta struct {
-			Content          string           `json:"content"`
-			ToolCalls        []OpenAIToolCall `json:"tool_calls"`
-			ReasoningContent string           `json:"reasoning_content"`
-			Reasoning        string           `json:"reasoning"`
-		} `json:"delta"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *OpenAIUsage    `json:"usage"`
-	Error json.RawMessage `json:"error"`
-}
 
 // OpenAIToAnthropicStream 把 OpenAI 的流式响应翻成 Anthropic 的事件流。
 type OpenAIToAnthropicStream struct {
@@ -376,7 +325,7 @@ func (s *OpenAIToAnthropicStream) Write(p []byte) ([]byte, error) {
 	return s.buf, nil
 }
 
-// handleChunk 解析并处理一段 OpenAI chunk。返回 false 表示载荷不是合法 JSON 对象。
+// handleChunk 解析并处理一段 OpenAI chunk。载荷无效或未通过严格检查时返回 false。
 //
 // 与旧实现（json.Unmarshal 到 openAIStreamChunk）的差别：
 //   - 不物化 choices 数组与整棵 struct 树，也不做多次全对象 Get：顶层键用一次
@@ -1195,45 +1144,11 @@ func (b *BridgedBody) Close() error { return b.src.Close() }
 // 小工具
 // ---------------------------------------------------------------------------
 
-// indexByte 是 bytes.IndexByte 的本地包装，避免与 sseDecoder 的方法名混淆。
-func indexByte(b []byte, c byte) int {
-	for i := 0; i < len(b); i++ {
-		if b[i] == c {
-			return i
-		}
-	}
-	return -1
-}
-
-func hasPrefix(b, prefix []byte) bool {
-	if len(b) < len(prefix) {
-		return false
-	}
-	for i := range prefix {
-		if b[i] != prefix[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func trimSpace(b []byte) []byte {
-	start, end := 0, len(b)
-	for start < end && (b[start] == ' ' || b[start] == '\t') {
-		start++
-	}
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t') {
-		end--
-	}
-	return b[start:end]
-}
-
 // validJSONObject 判定 data 是不是一个 JSON 对象。
 //
 // 等价于旧实现的 `json.Unmarshal(data, &struct{...}) == nil` 的前提：**gjson 是宽松
 // 解析器**，`{...` 截断、`{"a":1} trailing` 这类 json.Unmarshal 会拒绝的载荷它照样能
-// 取到字段。因此先用 ValidBytes 做一次严格校验（单次扫描、零分配），再确认顶层是对象。
-// 不合法时各调用方的回落行为与旧实现一致：跳过并记 Note。
+// 取到字段。因此还要用 gjson.Valid 严格检查原始对象，不能只看字段是否存在。
 func validJSONObject(root gjson.Result) bool {
 	return root.IsObject() && gjson.Valid(root.Raw)
 }
@@ -1247,13 +1162,5 @@ func isDoneFrame(data string) bool {
 // 与 anthropicUsage(*OpenAIUsage) 同义，只是不物化 struct。
 func anthropicUsageFromGJSON(u gjson.Result) *AnthropicUsage {
 	cached := u.Get("prompt_tokens_details.cached_tokens").Int()
-	input := u.Get("prompt_tokens").Int() - cached
-	if input < 0 {
-		input = 0
-	}
-	return &AnthropicUsage{
-		InputTokens:          input,
-		OutputTokens:         u.Get("completion_tokens").Int(),
-		CacheReadInputTokens: cached,
-	}
+	return splitOpenAIUsage(u.Get("prompt_tokens").Int(), u.Get("completion_tokens").Int(), cached)
 }

@@ -26,7 +26,7 @@ import {
   renderCompareDiagnosticMarkdown,
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
-import { cn, copyToClipboard } from "@/lib/utils"
+import { copyToClipboard } from "@/lib/utils"
 
 /** 对比上限。与日志页的 MAX_COMPARE 保持一致。 */
 const MAX_COMPARE = 6
@@ -341,23 +341,31 @@ function kindIcon(kind: PromptEntry["kind"]) {
  * 直接标注每一条的种类与名称，而不是只靠颜色区分——颜色在色盲下不可依赖，
  * 而"这是工具还是消息"恰恰是本页最关键的区分。
  */
+function EntryRows({ entries, offset, variant }: {
+  entries: PromptEntry[]
+  offset: number
+  variant: "secondary" | "outline"
+}) {
+  const { t } = useTranslation("compare")
+  return entries.map((e, i) => (
+    <li key={`${e.kind}-${e.label}-${i}`} className="flex items-center gap-2 text-xs">
+      <span className="reading w-6 shrink-0 text-muted-foreground">{offset + i + 1}</span>
+      <Badge variant={variant} className="shrink-0 gap-1 font-normal">
+        {kindIcon(e.kind)}
+        {entryLabel(e, t)}
+      </Badge>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
+        {preview(e)}
+      </span>
+    </li>
+  ))
+}
+
 function EntryList({ entries, max }: { entries: PromptEntry[]; max: number }) {
   const { t } = useTranslation("compare")
-  const shown = entries.slice(0, max)
   return (
     <ol className="space-y-1.5">
-      {shown.map((e, i) => (
-        <li key={`${e.kind}-${e.label}-${i}`} className="flex items-center gap-2 text-xs">
-          <span className="reading w-6 shrink-0 text-muted-foreground">{i + 1}</span>
-          <Badge variant="secondary" className="shrink-0 gap-1 font-normal">
-            {kindIcon(e.kind)}
-            {entryLabel(e, t as never)}
-          </Badge>
-          <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
-            {preview(e)}
-          </span>
-        </li>
-      ))}
+      <EntryRows entries={entries.slice(0, max)} offset={0} variant="secondary" />
       {entries.length > max && (
         <li className="pl-8 text-[11px] text-muted-foreground">{t("more", { count: entries.length - max })}</li>
       )}
@@ -413,18 +421,7 @@ function DivergenceCard({
               {t("detail.share", { n: d.divergesAt, total: entries.length })}
             </p>
             <ol className="space-y-1.5 border-l border-border pl-3">
-              {tail.slice(0, 12).map((e, i) => (
-                <li key={`${e.kind}-${e.label}-${i}`} className={cn("flex items-center gap-2 text-xs")}>
-                  <span className="reading w-6 shrink-0 text-muted-foreground">{prefixLen + i + 1}</span>
-                  <Badge variant="outline" className="shrink-0 gap-1 font-normal">
-                    {kindIcon(e.kind)}
-                    {entryLabel(e, t as never)}
-                  </Badge>
-                  <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
-                    {preview(e)}
-                  </span>
-                </li>
-              ))}
+              <EntryRows entries={tail.slice(0, 12)} offset={prefixLen} variant="outline" />
             </ol>
             {tail.length > 12 && (
               <p className="pl-8 text-[11px] text-muted-foreground">{t("more", { count: tail.length - 12 })}</p>

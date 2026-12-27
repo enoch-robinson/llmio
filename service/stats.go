@@ -314,37 +314,15 @@ func (f StatsFilter) match(l models.ChatLog) bool {
 	if !f.To.IsZero() && !ts.Before(f.To) {
 		return false
 	}
-	if len(f.Statuses) > 0 && !containsExact(f.Statuses, l.Status) {
-		return false
-	}
-	if len(f.Providers) > 0 && !containsExact(f.Providers, l.ProviderName) {
-		return false
-	}
-	if len(f.Models) > 0 && !containsExact(f.Models, l.ProviderModel) {
-		return false
-	}
-	if len(f.Names) > 0 && !containsExact(f.Names, l.Name) {
-		return false
-	}
-	if len(f.UserAgents) > 0 && !containsExact(f.UserAgents, l.UserAgent) {
-		return false
-	}
-	if len(f.KeyIDs) > 0 {
-		found := false
-		for _, id := range f.KeyIDs {
-			if id == l.AuthKeyID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+	return (len(f.Statuses) == 0 || containsExact(f.Statuses, l.Status)) &&
+		(len(f.Providers) == 0 || containsExact(f.Providers, l.ProviderName)) &&
+		(len(f.Models) == 0 || containsExact(f.Models, l.ProviderModel)) &&
+		(len(f.Names) == 0 || containsExact(f.Names, l.Name)) &&
+		(len(f.UserAgents) == 0 || containsExact(f.UserAgents, l.UserAgent)) &&
+		(len(f.KeyIDs) == 0 || containsExact(f.KeyIDs, l.AuthKeyID))
 }
 
-func containsExact(hay []string, needle string) bool {
+func containsExact[T comparable](hay []T, needle T) bool {
 	for _, s := range hay {
 		if s == needle {
 			return true
@@ -602,25 +580,13 @@ func AggregateWithBucket(logs []models.ChatLog, f StatsFilter, bucket time.Durat
 // 语义零变化——同一份循环体，同一套口径，切片版只是把迭代器包在了切片上。
 func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogIter) StatsResult {
 	res := StatsResult{
-		GeneratedAt:     time.Now().UnixMilli(),
-		BucketMs:        bucket.Milliseconds(),
-		Range:           RangeInfo{From: unixMilliOrZero(f.From), To: unixMilliOrZero(f.To)},
-		Trend:           []TrendPoint{},
-		ByModel:         []GroupStat{},
-		ByProvider:      []GroupStat{},
-		ByModelProvider: []GroupStat{},
-		ByProviderModel: []GroupStat{},
-		ByKey:           []GroupStat{},
-		ByName:          []GroupStat{},
-		ByUserAgent:     []GroupStat{},
-		Errors:          []ErrorGroup{},
-		ErrorTrend:      []TrendPoint{},
-		TopTps:          []LogRow{},
-		Slowest:         []LogRow{},
-		RecentError:     []LogRow{},
+		GeneratedAt: time.Now().UnixMilli(), // 只需一帧快照，避免多处重复计算 now。
+		BucketMs:    bucket.Milliseconds(),
+		Range:       RangeInfo{From: unixMilliOrZero(f.From), To: unixMilliOrZero(f.To)},
+		Trend:       []TrendPoint{},
+		ErrorTrend:  []TrendPoint{},
 	}
 
-	// 只需一帧快照，避免多处重复计算 now。
 	var (
 		firstChunkD     = newLatencyDigest(true)
 		tpsD            = newLatencyDigest(false)
@@ -636,8 +602,6 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 		uas             = newGroupAcc()
 		errGroups       = map[string]*ErrorGroup{}
 		errOrder        []string
-		errBuckets      = map[int64]int64{}
-		errBucketOrder  []int64
 		leaderTps       = newLeaderTopK(leaderboardLimit)
 		leaderSlow      = newLeaderTopK(leaderboardLimit)
 		leaderRecentErr = newLeaderTopK(leaderboardLimit)
@@ -770,12 +734,6 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 					Error:     sample,
 				})
 			}
-			eb := bucketStart(l.CreatedAt, bucket).UnixMilli()
-			if _, ok := errBuckets[eb]; !ok {
-				errBuckets[eb] = 0
-				errBucketOrder = append(errBucketOrder, eb)
-			}
-			errBuckets[eb]++
 		}
 
 		// ---- 排行榜 ----
@@ -821,13 +779,12 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 	sort.Slice(res.Trend, func(i, j int) bool { return res.Trend[i].Ts < res.Trend[j].Ts })
 	// 只补观测区间：按**请求窗口**补齐需要知道这批日志是否覆盖了整个窗口，
 	// 而那是加载层（ComputeStats）才知道的事，见 fillTrendWindow。
-	res.Trend = normalizeTrendSeries(res.Trend, bucket, 0, 0)
-
-	// ---- 错误时间序列 ----
-	sort.Slice(errBucketOrder, func(i, j int) bool { return errBucketOrder[i] < errBucketOrder[j] })
-	for _, ts := range errBucketOrder {
-		res.ErrorTrend = append(res.ErrorTrend, TrendPoint{Ts: ts, Error: errBuckets[ts]})
+	for _, p := range res.Trend {
+		if p.Error > 0 {
+			res.ErrorTrend = append(res.ErrorTrend, TrendPoint{Ts: p.Ts, Error: p.Error})
+		}
 	}
+	res.Trend = normalizeTrendSeries(res.Trend, bucket, 0, 0)
 	res.ErrorTrend = normalizeTrendSeries(res.ErrorTrend, bucket, 0, 0)
 
 	// ---- 错误类别：按数量降序，同数量按 code 稳定排序 ----
@@ -856,22 +813,9 @@ func aggregateWithBucketIter(f StatsFilter, bucket time.Duration, next statsLogI
 
 	// ---- 延迟分布 ----
 	res.Latency = LatencyBreakdown{
-		FirstChunk: LatencyStat{
-			P50: firstChunkD.percentile(0.50), P90: firstChunkD.percentile(0.90),
-			P95: firstChunkD.percentile(0.95), P99: firstChunkD.percentile(0.99),
-			Avg: firstChunkD.avg(), Max: firstChunkD.maxValue(),
-			Histogram: firstChunkD.histogramValue(),
-		},
-		Tps: LatencyStat{
-			P50: tpsD.percentile(0.50), P90: tpsD.percentile(0.90),
-			P95: tpsD.percentile(0.95), P99: tpsD.percentile(0.99),
-			Avg: tpsD.avg(), Max: tpsD.maxValue(),
-		},
-		Proxy: LatencyStat{
-			P50: proxyD.percentile(0.50), P90: proxyD.percentile(0.90),
-			P95: proxyD.percentile(0.95), P99: proxyD.percentile(0.99),
-			Avg: proxyD.avg(), Max: proxyD.maxValue(),
-		},
+		FirstChunk: firstChunkD.result(),
+		Tps:        tpsD.result(),
+		Proxy:      proxyD.result(),
 	}
 
 	// ---- 排行榜：TPS 降序 / 首包耗时降序 / 时间倒序 ----
@@ -945,10 +889,7 @@ func (k *leaderTopK) add(row LogRow, score float64) {
 func (k *leaderTopK) result() []LogRow {
 	entries := k.heap
 	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].score != entries[j].score {
-			return entries[i].score > entries[j].score
-		}
-		return entries[i].seq < entries[j].seq
+		return leaderWorse(entries[j], entries[i])
 	})
 	out := make([]LogRow, len(entries))
 	for i := range entries {
@@ -1124,12 +1065,11 @@ func (r *reservoirP95) percentile(p float64) float64 {
 }
 
 type groupItem struct {
-	stat        GroupStat
-	tpsSum      float64
-	p95Samples  reservoirP95
-	proxySum    float64
-	firstSum    float64
-	successSeen int64
+	stat       GroupStat
+	tpsSum     float64
+	p95Samples reservoirP95
+	proxySum   float64
+	firstSum   float64
 }
 
 func newGroupAcc() *groupAcc { return &groupAcc{items: map[string]*groupItem{}} }
@@ -1202,7 +1142,6 @@ func (a *groupAcc) count(it *groupItem, l models.ChatLog, cost float64) {
 		s.MaxTps = l.Tps
 	}
 	if l.Status == consts.StatusSuccess {
-		it.successSeen++
 		it.tpsSum += l.Tps
 		fc := durationToMs(l.FirstChunkTime)
 		it.firstSum += fc
@@ -1216,30 +1155,36 @@ func (a *groupAcc) result() []GroupStat {
 	out := make([]GroupStat, 0, len(a.items))
 	for _, it := range a.items {
 		s := it.stat
-		s.SuccessRate = ratio(s.Success, s.Success+s.Error) * 100
-		s.CacheHitRate = ratio(s.Cached, s.Prompt) * 100
-		if it.successSeen > 0 {
-			s.AvgTps = it.tpsSum / float64(it.successSeen)
-			s.AvgFirstChunkMs = it.firstSum / float64(it.successSeen)
-			s.AvgProxyMs = it.proxySum / float64(it.successSeen)
+		s.updateRates()
+		if s.Success > 0 {
+			s.AvgTps = it.tpsSum / float64(s.Success)
+			s.AvgFirstChunkMs = it.firstSum / float64(s.Success)
+			s.AvgProxyMs = it.proxySum / float64(s.Success)
 		}
 		s.P95FirstChunkMs = it.p95Samples.percentile(0.95)
 		out = append(out, s)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Total != out[j].Total {
-			return out[i].Total > out[j].Total
-		}
-		return out[i].Name < out[j].Name
-	})
+	sortGroupStats(out)
 	return out
 }
 
-// bump 在 CountItem 列表中加一，保持升序插入以便后续截断。
+func (s *GroupStat) updateRates() {
+	s.SuccessRate = ratio(s.Success, s.Success+s.Error) * 100
+	s.CacheHitRate = ratio(s.Cached, s.Prompt) * 100
+}
+
+func sortGroupStats(groups []GroupStat) {
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].Total != groups[j].Total {
+			return groups[i].Total > groups[j].Total
+		}
+		return groups[i].Name < groups[j].Name
+	})
+}
+
+// bump 在 CountItem 列表中加一。
 func bump(items []CountItem, name string) []CountItem {
-	if name == "" {
-		name = "-"
-	}
+	name = dashIfEmpty(name)
 	for i := range items {
 		if items[i].Name == name {
 			items[i].Count++
@@ -1325,32 +1270,28 @@ var histogramCount = len(firstChunkHistogramEdges)
 // 攒够 K 个样本后，每个新样本只做一次“是否替换、替换哪一格”的判断，再把命中
 // 的桶 +1；整条流只保留 K 个 float64，与行数彻底脱钩。
 type latencyDigest struct {
-	res      reservoirP95
-	sum      float64
-	max      float64
-	hasMax   bool
-	hist     []int64
-	histTot  int64
-	histUsed bool
+	res  reservoirP95
+	sum  float64
+	max  float64
+	hist []int64
 }
 
 func newLatencyDigest(withHistogram bool) *latencyDigest {
-	return &latencyDigest{
-		res:      newReservoirP95("kpi-latency"),
-		hist:     make([]int64, histogramCount),
-		histUsed: withHistogram,
+	d := &latencyDigest{res: newReservoirP95("kpi-latency")}
+	if withHistogram {
+		d.hist = make([]int64, histogramCount)
 	}
+	return d
 }
 
 // add 计入一个样本 v（v ≥ 0）。
 func (d *latencyDigest) add(v float64) {
 	d.res.add(v)
 	d.sum += v
-	if !d.hasMax || v > d.max {
-		d.max, d.hasMax = v, true
+	if d.res.seen == 1 || v > d.max {
+		d.max = v
 	}
-	if d.histUsed {
-		d.histTot++
+	if d.hist != nil {
 		d.hist[histogramBucket(v)]++
 	}
 }
@@ -1365,33 +1306,27 @@ func histogramBucket(s float64) int {
 	return histogramCount - 1
 }
 
-// percentile 估计分位 p；n==0 返回 0（与 Percentile 空入参一致）。
-func (d *latencyDigest) percentile(p float64) float64 {
-	return d.res.percentile(p)
-}
-
-// avg 为算术均值；n==0 返回 0（与 mean 空入参一致）。
-func (d *latencyDigest) avg() float64 {
-	if d.res.seen == 0 {
-		return 0
+func (d *latencyDigest) result() LatencyStat {
+	sample := d.res.sample
+	SortFloats(sample)
+	stat := LatencyStat{
+		P50: Percentile(sample, 0.50),
+		P90: Percentile(sample, 0.90),
+		P95: Percentile(sample, 0.95),
+		P99: Percentile(sample, 0.99),
+		Max: d.max,
 	}
-	return d.sum / float64(d.res.seen)
-}
-
-// maxValue 为空时返回 0（与 maxOf 空入参一致）。
-func (d *latencyDigest) maxValue() float64 {
-	if !d.hasMax {
-		return 0
+	if d.res.seen > 0 {
+		stat.Avg = d.sum / float64(d.res.seen)
 	}
-	return d.max
-}
-
-// histogramValue 返回首包直方图；非 firstChunk 实例返回 nil（与原先 Tps/Proxy 无图一致）。
-func (d *latencyDigest) histogramValue() *Histogram {
-	if !d.histUsed {
-		return nil
+	if d.hist != nil {
+		stat.Histogram = &Histogram{
+			Edges:  firstChunkHistogramEdges,
+			Counts: d.hist,
+			Total:  int64(d.res.seen),
+		}
 	}
-	return &Histogram{Edges: firstChunkHistogramEdges, Counts: d.hist, Total: d.histTot}
+	return stat
 }
 
 // ---------------------------------------------------------------------------
@@ -1599,12 +1534,7 @@ func resolveKeyGroups(ctx context.Context, res *StatsResult) {
 		index[name] = len(merged)
 		merged = append(merged, g)
 	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		if merged[i].Total != merged[j].Total {
-			return merged[i].Total > merged[j].Total
-		}
-		return merged[i].Name < merged[j].Name
-	})
+	sortGroupStats(merged)
 	res.ByKey = merged
 }
 
@@ -1633,8 +1563,7 @@ func mergeGroupStats(a, b GroupStat) GroupStat {
 	a.Retries += b.Retries
 	a.Cost += b.Cost
 
-	a.SuccessRate = ratio(a.Success, a.Success+a.Error) * 100
-	a.CacheHitRate = ratio(a.Cached, a.Prompt) * 100
+	a.updateRates()
 
 	a.AvgTps = weightedMean(a.AvgTps, aSuccess, b.AvgTps, b.Success)
 	a.AvgFirstChunkMs = weightedMean(a.AvgFirstChunkMs, aSuccess, b.AvgFirstChunkMs, b.Success)

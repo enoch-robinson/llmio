@@ -263,6 +263,16 @@ func TestSetupChatGPTDeviceModelsReuseClientAndPreserveKey(t *testing.T) {
 	}
 }
 
+func assertSingleRouteSetupRolledBack(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	for model, want := range map[any]int64{&models.Model{}: 1, &models.ModelWithProvider{}: 1, &models.AuthKey{}: 0} {
+		var count int64
+		if err := db.Model(model).Count(&count).Error; err != nil || count != want {
+			t.Fatalf("%T count %d, want %d: %v", model, count, want, err)
+		}
+	}
+}
+
 func TestSetupChatGPTDeviceModelsConflictRollsBack(t *testing.T) {
 	for _, tc := range []struct{ name, policy string }{
 		{"base", "fast"}, {"base", "prefer_fast"}, {"express", ""}, {"express", "standard"}, {"express", "prefer_fast"},
@@ -278,11 +288,39 @@ func TestSetupChatGPTDeviceModelsConflictRollsBack(t *testing.T) {
 			if !errors.Is(err, ErrChatGPTRouteConflict) || got.Key != "" {
 				t.Fatalf("expected conflict without key: %v", err)
 			}
-			for model, want := range map[any]int64{&models.Model{}: 1, &models.ModelWithProvider{}: 1, &models.AuthKey{}: 0} {
-				var count int64
-				if err := db.Model(model).Count(&count).Error; err != nil || count != want {
-					t.Fatalf("%T count %d, want %d: %v", model, count, want, err)
-				}
+			assertSingleRouteSetupRolledBack(t, db)
+		})
+	}
+}
+
+func TestSetupChatGPTDeviceRejectsNonPositiveRouteWeight(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, upstream, policy string
+		weight                        int
+		enabled                       bool
+		want                          error
+	}{
+		{"zero weight", "base", "real", "", 0, true, ErrChatGPTRouteUnavailable},
+		{"negative fast weight", "express", "real", "fast", -1, true, ErrChatGPTRouteUnavailable},
+		{"disabled takes precedence", "base", "real", "standard", 0, false, ErrChatGPTRouteDisabled},
+		{"upstream conflict takes precedence", "base", "other", "standard", -1, true, ErrChatGPTRouteConflict},
+		{"tier conflict takes precedence", "express", "real", "standard", 0, false, ErrChatGPTRouteConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupChatGPTSetupDB(t)
+			p := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+			_, route := seedSetupModelRoute(t, db, tc.model, p.ID, tc.upstream, tc.enabled, false)
+			if err := db.Model(&route).Updates(map[string]any{"weight": tc.weight, "tier_policy": tc.policy}).Error; err != nil {
+				t.Fatal(err)
+			}
+			got, err := SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "device", ChatGPTSetupCapabilities{})
+			if !errors.Is(err, tc.want) || got.KeyID != 0 || got.Key != "" {
+				t.Fatalf("expected %v without a device key, got %v", tc.want, err)
+			}
+			assertSingleRouteSetupRolledBack(t, db)
+			var saved models.ModelWithProvider
+			if err := db.First(&saved, route.ID).Error; err != nil || saved.Weight != tc.weight {
+				t.Fatalf("existing weight=%d, want %d: %v", saved.Weight, tc.weight, err)
 			}
 		})
 	}

@@ -4,15 +4,15 @@
 
 ## 鉴权
 
-所有 `/api` 接口都需要：
+使用部署时设置的管理员 `TOKEN`，不要用客户端 AuthKey 访问管理接口：
 
 ```http
-Authorization: Bearer <TOKEN>
+X-LLMIO-Admin-Token: <TOKEN>
 ```
 
-`TOKEN` 是部署时设置的环境变量。`TOKEN` 为空时，管理接口不校验。
+仅在专用头不存在时回退到 `Authorization: Bearer <TOKEN>`。专用头为空、重复或错误都会失败。留空 `TOKEN` 会关闭管理和推理鉴权，不能用于公网部署；隐私策略和 ChatGPT 授权还要求设置 `TOKEN`。代理与失败限流见[管理鉴权与反向代理](../README_cn.md#管理鉴权与反向代理)。
 
-聊天端点的鉴权方式不同，见[API 接入](API-Access)。
+`/api/v1/models` 和 `/api/v1/model/*` 是模型发现接口，使用[推理鉴权](API-Access.md#鉴权)，不接受管理专用头。以下示例假定已设置环境变量 `TOKEN`，示例 ID 和上游凭据须替换为实际值。
 
 ## 响应格式
 
@@ -48,7 +48,7 @@ Authorization: Bearer <TOKEN>
 注意：
 
 - 部分参数错误与资源不存在使用 HTTP 200 返回，`code` 为 400 或 404。
-- 鉴权失败返回 HTTP 401/403。
+- 鉴权失败或权限不足返回 HTTP 401/403。触发管理鉴权限流时返回 HTTP 429，按 `Retry-After` 指定的秒数等待。
 - 内部错误返回 HTTP 500。
 - 调用方应优先检查响应体中的 `code`，不要只看 HTTP 状态码。
 
@@ -120,7 +120,7 @@ Authorization: Bearer <TOKEN>
 
 ```bash
 curl -X POST http://localhost:7070/api/providers \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "OpenAI 主账号",
@@ -139,17 +139,20 @@ curl -X POST http://localhost:7070/api/providers \
 | 路径 | 方法 | 功能 |
 |---|---|---|
 | `/api/models` | GET | 列表，支持 `search`、`strategy` 筛选。 |
-| `/api/models/select` | GET | 轻量模型选项。 |
+| `/api/models/select` | GET | 本地模型选项，可用 `type` 按提供商类型筛选。 |
+| `/api/models/select?with_counts=1` | GET | 在 `data` 数组的每个模型项中增加 `association_count`（关联数），无关联时为 `0`。 |
 | `/api/models` | POST | 创建。 |
 | `/api/models/order` | PATCH | 调整展示顺序。 |
 | `/api/models/:id` | PUT | 更新。 |
 | `/api/models/:id` | DELETE | 删除。 |
 
+`GET /api/models/select?with_counts=1` 保留原有字段和顺序。`association_count` 统计未删除的关联记录，包含停用和备用关联，不是可用线路数。默认请求、`with_counts=0` 或带 `type` 的请求都不返回该字段（`type` 优先）。缺少字段不表示关联数为 `0`。
+
 创建示例：
 
 ```bash
 curl -X POST http://localhost:7070/api/models \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "gpt-4o-mini",
@@ -164,8 +167,7 @@ curl -X POST http://localhost:7070/api/models \
 
 要求：
 
-- `max_retry` 必须大于 0。省略或为 0 时，请求不会尝试任何一次。
-- `time_out` 单位为秒。
+- 创建与更新均须显式传入正整数 `max_retry`（最大尝试轮数，含首次）和 `time_out`（秒）。省略或小于 `1` 会返回业务错误 `code=400`。
 - `strategy` 为 `lottery` 或 `rotor`。
 - `prefer_direct` 省略时按开启处理。
 
@@ -189,7 +191,7 @@ curl -X POST http://localhost:7070/api/models \
 
 ```bash
 curl -X POST http://localhost:7070/api/model-providers \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "model_id": 1,
@@ -213,17 +215,17 @@ curl -X POST http://localhost:7070/api/model-providers \
 字段说明：
 
 - `provider_name` 是历史命名，实际含义是「提供商模型」，不是提供商名称。
-- `weight` 必须大于 0。
+- 显式传入的 `weight` 必须是正整数。省略时，创建（`POST`）默认值为 `1`，更新（`PUT`）保持原权重。`0`、负数、小数和 `null` 都不是省略，会返回 `code=400`。停用请用状态接口。
 - `backup` 为 `true` 时进入备用池。
 - `customer_headers` 是字符串到字符串的映射。
 - `extra_body` 是任意 JSON 对象，会合并进上游请求体。
-- `peak` 可选，结构见[峰谷计费](Peak-Billing)。
+- `peak` 可选，结构见[峰谷计费](Peak-Billing.md)。
 
 启用/停用：
 
 ```bash
 curl -X PATCH http://localhost:7070/api/model-providers/1/status \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"status": false}'
 ```
@@ -243,7 +245,7 @@ curl -X PATCH http://localhost:7070/api/model-providers/1/status \
 
 ```bash
 curl -X POST http://localhost:7070/api/auth-keys \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "项目 A",
@@ -255,11 +257,11 @@ curl -X POST http://localhost:7070/api/auth-keys \
   }'
 ```
 
-`expires_at` 使用 RFC3339。省略或为 `null` 表示永久有效。
+`expires_at` 使用 RFC3339，执行前把示例日期换成未来的到期时间。省略或为 `null` 表示永久有效。
 
-建议显式提供 `status`、`allow_all`、`io_log`。`status` 省略时存为 NULL，鉴权查询只接受 `status=true` 的 Key，该 Key 将无法使用；`allow_all` 省略时按 false 处理，此时必须提供 `models`。
+建议显式提供 `status`、`allow_all`、`io_log`。`status` 省略时存为 NULL，鉴权查询只接受 `status=true` 的 Key，该 Key 将无法使用。`allow_all` 省略时按受限密钥鉴权；显式传 `false` 时必须提供非空 `models`。
 
-响应中的 `key` 是服务端生成的完整密钥。列表接口也会返回完整密钥，请按敏感信息处理。
+创建响应中的 `data.Key` 是服务端生成的完整密钥。分页列表也会返回完整密钥，请按敏感信息处理。只需要选项时用 `GET /api/auth-keys/list`。全模型权限包含已发布的 ChatGPT 订阅模型，既有密钥也会生效。
 
 ## 日志
 
@@ -295,7 +297,7 @@ curl -X POST http://localhost:7070/api/auth-keys \
 
 ```bash
 curl -X POST http://localhost:7070/api/logs/cleanup \
-  -H "Authorization: Bearer <TOKEN>" \
+  -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"type": "days", "value": 30}'
 ```
@@ -357,7 +359,7 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 | `/api/logs/compression/reclaim/policy` | PUT | 回收策略。 |
 | `/api/logs/compression/vacuum` | POST | 整库重整。 |
 
-请求体与参数见[数据库维护](Database-Maintenance)。
+请求体与参数见[数据库维护](Database-Maintenance.md)。
 
 ## 系统配置
 
@@ -366,7 +368,7 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 | `/api/config/:key` | GET | 读取配置，值以字符串返回。 |
 | `/api/config/:key` | PUT | 写入配置，请求体为 `{"value":"..."}`。 |
 
-可用的键与默认值见[配置说明](Configuration)。
+可用的键与默认值见[配置说明](Configuration.md)。
 
 ## 峰谷日历
 
@@ -392,7 +394,7 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 | `/api/quota/sources/:id/refresh` | POST | 刷新单个数据源。 |
 | `/api/quota/test` | POST | 试跑未保存的数据源。 |
 
-详细字段见[套餐余量](Quota)。
+`LLMIO_QUOTA_ALLOW_WRITE=false` 时写接口返回 403；试跑不改变配置，不受此限制。详细字段见[套餐余量](Quota.md)。
 
 ## 测试
 

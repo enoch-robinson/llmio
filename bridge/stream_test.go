@@ -2,9 +2,9 @@ package bridge
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,23 +16,48 @@ import (
 // 因此用例尽量按真实的时间顺序喂字节，并且**故意把一条事件劈成两半**再喂——上游的
 // 字节边界与事件边界无关，这正是真机上最容易崩的地方。
 
-// feed 按给定的切片把数据喂给一条流，最后 Close 收尾，返回全部输出。
-func feed(t *testing.T, s Streamer, chunks ...string) string {
+// Write/Close 复用内部缓冲，每次返回的内容都要在下一次调用前拷走。
+func feed[T string | []byte](t *testing.T, s Streamer, chunks ...T) string {
 	t.Helper()
 	var out strings.Builder
-	for _, chunk := range chunks {
+	for i, chunk := range chunks {
 		got, err := s.Write([]byte(chunk))
 		if err != nil {
-			t.Fatalf("Write 失败: %v", err)
+			t.Fatalf("Write 第 %d/%d 片失败: %v", i+1, len(chunks), err)
 		}
 		out.Write(got)
 	}
 	tail, err := s.Close()
 	if err != nil {
-		t.Fatalf("Close 失败: %v", err)
+		t.Fatalf("Close (%d 片) 失败: %v", len(chunks), err)
 	}
 	out.Write(tail)
 	return out.String()
+}
+
+func requireStreamContains(t *testing.T, out, reason string, fragments ...string) {
+	t.Helper()
+	for _, fragment := range fragments {
+		if !strings.Contains(out, fragment) {
+			t.Fatalf("%s，缺少 %q:\n%s", reason, fragment, out)
+		}
+	}
+}
+
+func requireStreamOmits(t *testing.T, out, reason string, fragments ...string) {
+	t.Helper()
+	for _, fragment := range fragments {
+		if strings.Contains(out, fragment) {
+			t.Fatalf("%s，出现了 %q:\n%s", reason, fragment, out)
+		}
+	}
+}
+
+func requireClosedStream(t *testing.T, s Streamer) {
+	t.Helper()
+	if again, err := s.Close(); err != nil || len(again) != 0 {
+		t.Fatalf("重复 Close 应无输出且不报错，实际 %q: %v", again, err)
+	}
 }
 
 // events 把输出切成 (event 名, data) 对。OpenAI 方向没有 event 名。
@@ -52,12 +77,7 @@ func payloads(t *testing.T, raw string) []map[string]any {
 		if ev.data == "[DONE]" {
 			continue
 		}
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
-			t.Fatalf("输出不是合法 JSON: %v\n%s", err, ev.data)
-		}
-		payload["__event"] = ev.name
-		out = append(out, payload)
+		out = append(out, decode(t, []byte(ev.data)))
 	}
 	return out
 }
@@ -72,9 +92,41 @@ func eventNames(t *testing.T, raw string) []string {
 	return names
 }
 
-func openAIChunk(t *testing.T, body string) string {
+func requireTwoBlockSequence(t *testing.T, raw string) {
 	t.Helper()
+	want := []string{
+		"message_start",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"message_delta", "message_stop",
+	}
+	if got := eventNames(t, raw); !slices.Equal(got, want) {
+		t.Fatalf("事件序列应为 %v，实际 %v", want, got)
+	}
+}
+
+func openAIChunk(body string) string {
 	return "data: " + body + "\n\n"
+}
+
+func openAITextChunk(text, finish string) string {
+	return openAIChunk(`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"` + text + `"},"finish_reason":` + finish + `}]}`)
+}
+
+func openAIToolDelta(call string) string {
+	return openAIChunk(`{"choices":[{"index":0,"delta":{"tool_calls":[` + call + `]},"finish_reason":null}]}`)
+}
+
+func anthropicStart() string {
+	return anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`)
+}
+
+func anthropicStop() string {
+	return anthropicEvent("message_stop", `{"type":"message_stop"}`)
+}
+
+func anthropicTextDelta(index int, text string) string {
+	return anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":`+strconv.Itoa(index)+`,"delta":{"type":"text_delta","text":"`+text+`"}}`)
 }
 
 func anthropicEvent(name, body string) string {
@@ -162,16 +214,16 @@ func TestEncodeSSE(t *testing.T) {
 func TestOpenAIToAnthropicStreamText(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`),
-		openAIChunk(t, `{"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"你"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"content":"好"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`),
-		openAIChunk(t, "[DONE]"),
+		openAIChunk(`{"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`),
+		openAIChunk(`{"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"你"},"finish_reason":null}]}`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{"content":"好"},"finish_reason":null}]}`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`),
+		openAIChunk("[DONE]"),
 	)
 
 	names := eventNames(t, out)
 	want := []string{"message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
-	if strings.Join(names, ",") != strings.Join(want, ",") {
+	if !slices.Equal(names, want) {
 		t.Fatalf("事件序列不对:\n%v", names)
 	}
 
@@ -193,26 +245,22 @@ func TestOpenAIToAnthropicStreamText(t *testing.T) {
 	if usage["input_tokens"] != float64(6) || usage["output_tokens"] != float64(2) || usage["cache_read_input_tokens"] != float64(4) {
 		t.Fatalf("用量没补进收尾事件: %v", usage)
 	}
-	if len(s.Notes()) != 0 {
-		t.Fatalf("不该有 Note: %v", s.Notes())
-	}
+	requireExactNotes(t, s.Notes())
 }
 
 func TestOpenAIToAnthropicStreamToolCalls(t *testing.T) {
-	// 两路工具调用的参数片段交错到达：Anthropic 的块一旦关闭就不能重开，所以只能
-	// 各攒各的、最后一起发——逐片转发会把两路的参数搅成一段坏 JSON
+	// 两路参数交错到达时，Anthropic 的块一旦关闭就不能重开。当前块未完成前，
+	// 另一路的参数必须单独缓存，否则两路会搅成一段坏 JSON。
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"我查两个"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"bj\"}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, "[DONE]"),
+		openAITextChunk("我查两个", `null`),
+		openAIToolDelta(`{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}`),
+		openAIToolDelta(`{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}`),
+		openAIToolDelta(`{"index":0,"function":{"arguments":"\"bj\"}"}}`),
+		openAIChunk("[DONE]"),
 	)
 
-	if !strings.Contains(out, `"type":"tool_use"`) || !strings.Contains(out, `"type":"input_json_delta"`) {
-		t.Fatalf("工具调用没转成 tool_use 块: %s", out)
-	}
+	requireStreamContains(t, out, "工具调用没转成 tool_use 块", `"type":"tool_use"`, `"type":"input_json_delta"`)
 	calls := toolUseBlocks(t, out)
 	if len(calls) != 2 {
 		t.Fatalf("应当有两路工具调用: %v", calls)
@@ -221,55 +269,31 @@ func TestOpenAIToAnthropicStreamToolCalls(t *testing.T) {
 		t.Fatalf("第一路不对: %v", calls[0])
 	}
 	// 交错的两片必须回到各自的通道里
-	var sb strings.Builder
-	for _, ev := range events(t, out) {
-		var payload map[string]any
-		if json.Unmarshal([]byte(ev.data), &payload) != nil {
-			continue
-		}
-		if payload["type"] != "content_block_delta" {
-			continue
-		}
-		delta, _ := payload["delta"].(map[string]any)
-		if delta["type"] == "input_json_delta" {
-			sb.WriteString(delta["partial_json"].(string))
-		}
-	}
-	if sb.String() != `{"city":"bj"}{"tz":"UTC"}` {
-		t.Fatalf("参数片段串了通道: %q", sb.String())
+	if got, _ := inputJSONDeltas(t, out); got != `{"city":"bj"}{"tz":"UTC"}` {
+		t.Fatalf("参数片段串了通道: %q", got)
 	}
 	// [DONE] 前没有 finish_reason，见过工具调用就该按 tool_use 收尾
-	if !strings.Contains(out, `"stop_reason":"tool_use"`) {
-		t.Fatalf("[DONE] 时应当按工具调用收尾: %s", out)
-	}
+	requireStreamContains(t, out, "[DONE] 时应当按工具调用收尾", `"stop_reason":"tool_use"`)
 }
 
 func TestOpenAIToAnthropicStreamNoFinishReason(t *testing.T) {
 	// 纯文本流也不给 finish_reason：不发 message_delta，客户端会一直等下去
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"只有文字"},"finish_reason":null}]}`),
-		openAIChunk(t, "[DONE]"),
+		openAITextChunk("只有文字", `null`),
+		openAIChunk("[DONE]"),
 	)
 
-	if !strings.Contains(out, `"stop_reason":"end_turn"`) || !strings.Contains(out, `"type":"message_stop"`) {
-		t.Fatalf("收尾事件没发全: %s", out)
-	}
+	requireStreamContains(t, out, "收尾事件没发全", `"stop_reason":"end_turn"`, `"type":"message_stop"`)
 }
 
 func TestOpenAIToAnthropicStreamCloseWithoutDone(t *testing.T) {
 	// 上游直接断流（没有 [DONE]、没有 finish_reason）：Close 是唯一的补救机会
 	s := NewOpenAIToAnthropicStream()
-	out := feed(t, s, openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截"},"finish_reason":null}]}`))
+	out := feed(t, s, openAITextChunk("半截", `null`))
 
-	if !strings.Contains(out, `"type":"content_block_stop"`) || !strings.Contains(out, `"type":"message_delta"`) {
-		t.Fatalf("断流时也要把块关上并收尾: %s", out)
-	}
-	// 再 Close 一次不该重复发
-	again, _ := s.Close()
-	if len(again) != 0 {
-		t.Fatalf("重复 Close 不该再发事件: %q", again)
-	}
+	requireStreamContains(t, out, "断流时也要把块关上并收尾", `"type":"content_block_stop"`, `"type":"message_delta"`)
+	requireClosedStream(t, s)
 }
 
 func TestOpenAIToAnthropicStreamEmptyStream(t *testing.T) {
@@ -279,9 +303,7 @@ func TestOpenAIToAnthropicStreamEmptyStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Close 失败: %v", err)
 	}
-	if !strings.Contains(string(out), `"type":"message_start"`) {
-		t.Fatalf("空流也要补 message_start: %s", out)
-	}
+	requireStreamContains(t, string(out), "空流也要补 message_start", `"type":"message_start"`)
 }
 
 func TestOpenAIToAnthropicStreamHalfChunkOnEOF(t *testing.T) {
@@ -291,16 +313,14 @@ func TestOpenAIToAnthropicStreamHalfChunkOnEOF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write 失败: %v", err)
 	}
-	if got != nil && len(got) > 0 {
+	if len(got) > 0 {
 		t.Fatalf("还没成事件就不该吐东西: %s", got)
 	}
 	tail, err := s.Close()
 	if err != nil {
 		t.Fatalf("Close 失败: %v", err)
 	}
-	if !strings.Contains(string(tail), `"text":"半"`) {
-		t.Fatalf("Close 应当认出手里那半条: %s", tail)
-	}
+	requireStreamContains(t, string(tail), "Close 应当认出手里那半条", `"text":"半"`)
 }
 
 func TestOpenAIToAnthropicStreamTruncatedTail(t *testing.T) {
@@ -308,7 +328,7 @@ func TestOpenAIToAnthropicStreamTruncatedTail(t *testing.T) {
 		// 收尾标记到了、结尾空行没到：也算收到了收尾
 		s := NewOpenAIToAnthropicStream()
 		out := feed(t, s,
-			openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`),
+			openAITextChunk("x", `"stop"`),
 			"data: [DONE]",
 		)
 		if count := strings.Count(out, `"type":"message_stop"`); count != 1 {
@@ -319,106 +339,97 @@ func TestOpenAIToAnthropicStreamTruncatedTail(t *testing.T) {
 	t.Run("断在认不出的帧上", func(t *testing.T) {
 		s := NewOpenAIToAnthropicStream()
 		out := feed(t, s, "data: {半截的 json")
-		if !strings.Contains(out, `"type":"message_stop"`) {
-			t.Fatalf("读不动的尾巴也要正常收尾: %s", out)
-		}
+		requireNoNote(t, s.Notes(), NoteSkippedChunk)
+		requireStreamContains(t, out, "读不动的尾巴也要正常收尾", `"type":"message_stop"`)
 	})
 }
 
 func TestOpenAIToAnthropicStreamUnknownChunk(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `not json at all`),
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"真正的正文"},"finish_reason":"stop"}]}`),
+		openAIChunk(`not json at all`),
+		openAITextChunk("真正的正文", `"stop"`),
 	)
-	if !strings.Contains(out, "真正的正文") {
-		t.Fatalf("认不出的帧不该影响后面的内容: %s", out)
-	}
+	requireStreamContains(t, out, "认不出的帧不该影响后面的内容", "真正的正文")
 	requireNote(t, s.Notes(), NoteSkippedChunk)
 }
 
 func TestOpenAIToAnthropicStreamReasoning(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"deepseek","choices":[{"index":0,"delta":{"reasoning_content":"想一下"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"reasoning":"再想"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"content":"答案"},"finish_reason":"stop"}]}`),
+		openAIChunk(`{"id":"c1","model":"deepseek","choices":[{"index":0,"delta":{"reasoning_content":"想一下"},"finish_reason":null}]}`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{"reasoning":"再想"},"finish_reason":null}]}`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{"content":"答案"},"finish_reason":"stop"}]}`),
 	)
-	if strings.Contains(out, "想一下") || strings.Contains(out, "再想") {
-		t.Fatalf("思维链没有对应块，不该进内容: %s", out)
-	}
+	requireStreamOmits(t, out, "思维链没有对应块，不该进内容", "想一下", "再想")
 	requireNote(t, s.Notes(), NoteDroppedReasoning)
 }
 
 func TestOpenAIToAnthropicStreamError(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"开始"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"error":{"type":"server_error","message":"上游炸了"}}`),
+		openAITextChunk("开始", `null`),
+		openAIChunk(`{"error":{"type":"server_error","message":"上游炸了"}}`),
 	)
 
-	if !strings.Contains(out, "event: error") || !strings.Contains(out, "上游炸了") {
-		t.Fatalf("流中间的错误要原样给客户端: %s", out)
-	}
+	requireStreamContains(t, out, "流中间的错误要原样给客户端", "event: error", "上游炸了")
 	// 报错之后再来的收尾不该把半截回答说成完整的
-	if strings.Contains(out, `"type":"message_stop"`) {
-		t.Fatalf("报错后不该再补收尾事件: %s", out)
-	}
+	requireStreamOmits(t, out, "报错后不该再补收尾事件", `"type":"message_stop"`)
 }
 
 func TestOpenAIToAnthropicStreamUsageOnlyChunk(t *testing.T) {
 	// stream_options.include_usage 下最后会来一条只有 usage 的帧
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`),
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`),
+		openAITextChunk("x", `"stop"`),
+		openAIChunk(`{"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`),
 	)
-	if !strings.Contains(out, `"input_tokens":5`) {
-		t.Fatalf("只有用量的帧也要吃下: %s", out)
+	requireStreamContains(t, out, "只有用量的帧也要吃下", `"input_tokens":5`)
+}
+
+func TestOpenAIToAnthropicStreamUsageClamp(t *testing.T) {
+	out := feed(t, NewOpenAIToAnthropicStream(),
+		openAIChunk(`{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":5}}}`),
+	)
+	chunks := payloads(t, out)
+	if len(chunks) < 2 || chunks[len(chunks)-2]["type"] != "message_delta" {
+		t.Fatalf("缺少收尾的 message_delta: %s", out)
+	}
+	usage, _ := chunks[len(chunks)-2]["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(0) || usage["output_tokens"] != float64(1) || usage["cache_read_input_tokens"] != float64(5) {
+		t.Fatalf("命中数超过输入时只应将未缓存输入归零: %v", usage)
 	}
 }
 
 func TestOpenAIToAnthropicStreamContentFilterAndEmptyArgs(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f"}}]},"finish_reason":"content_filter"}]}`),
+		openAIChunk(`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f"}}]},"finish_reason":"content_filter"}]}`),
 	)
-	if !strings.Contains(out, `"stop_reason":"refusal"`) {
-		t.Fatalf("content_filter 应当映射成 refusal: %s", out)
-	}
+	requireStreamContains(t, out, "content_filter 应当映射成 refusal", `"stop_reason":"refusal"`)
 	// 空参数落成空对象而不是空串：空串客户端解不出 JSON
-	if !strings.Contains(out, `"partial_json":"{}"`) {
-		t.Fatalf("空参数应当落成 {}: %s", out)
-	}
+	requireStreamContains(t, out, "空参数应当落成 {}", `"partial_json":"{}"`)
 	requireNote(t, s.Notes(), NoteContentFiltered)
 }
 
 func TestOpenAIToAnthropicStreamToolCallWithoutID(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`),
+		openAIChunk(`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`),
 	)
 	// 没有 index 的按 0 号通道算；没有 id 的补一个，否则客户端没法把结果配回来
-	if !strings.Contains(out, `"id":"toolu_bridge_0"`) {
-		t.Fatalf("缺 id 应当补一个: %s", out)
-	}
-	if !strings.Contains(out, `"stop_reason":"tool_use"`) {
-		t.Fatalf("tool_calls 应当映射成 tool_use: %s", out)
-	}
+	requireStreamContains(t, out, "缺 id 应当补一个", `"id":"toolu_bridge_0"`)
+	requireStreamContains(t, out, "tool_calls 应当映射成 tool_use", `"stop_reason":"tool_use"`)
 }
 
 func TestOpenAIToAnthropicStreamTextThenToolCalls(t *testing.T) {
 	// 文本块开着的时候来工具调用：得先把文本块关上，块下标才不会重叠
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"先说一句"},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`),
+		openAITextChunk("先说一句", `null`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`),
 	)
-	names := eventNames(t, out)
-	want := []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
-	if strings.Join(names, ",") != strings.Join(want, ",") {
-		t.Fatalf("文本块与工具块的次序不对:\n%v", names)
-	}
+	requireTwoBlockSequence(t, out)
 	// 块下标必须递增：0 文本、1 工具
 	payloadsOut := payloads(t, out)
 	if payloadsOut[4]["index"] != float64(1) {
@@ -430,11 +441,7 @@ func TestOpenAIToAnthropicStreamTextThenToolCalls(t *testing.T) {
 func toolUseBlocks(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var out []map[string]any
-	for _, ev := range events(t, raw) {
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
-			continue
-		}
+	for _, payload := range payloads(t, raw) {
 		if payload["type"] != "content_block_start" {
 			continue
 		}
@@ -453,29 +460,28 @@ func toolUseBlocks(t *testing.T, raw string) []map[string]any {
 func TestAnthropicToOpenAIStreamText(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	// 故意把一条事件劈成两半喂进去
-	out := feed(t, s,
-		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":6,\"output_tokens\":1,\"cache_read_input_tokens\":4}}}\n\n"[:90],
-		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":6,\"output_tokens\":1,\"cache_read_input_tokens\":4}}}\n\n"[90:],
+	start := anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":6,"output_tokens":1,"cache_read_input_tokens":4}}}`)
+	out := feed(t, s, start[:90], start[90:],
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你"}}`),
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}`),
+		anthropicTextDelta(0, "你"),
+		anthropicTextDelta(0, "好"),
 		anthropicEvent("content_block_stop", `{"type":"content_block_stop","index":0}`),
 		anthropicEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`),
-		anthropicEvent("message_stop", `{"type":"message_stop"}`),
+		anthropicStop(),
 	)
 
 	chunks := payloads(t, out)
 	if chunks[0]["object"] != "chat.completion.chunk" {
 		t.Fatalf("第一条 chunk 不对: %v", chunks[0])
 	}
-	if chunks[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["role"] != "assistant" {
+	if choice(t, chunks[0])["delta"].(map[string]any)["role"] != "assistant" {
 		t.Fatalf("第一条 chunk 应当带 role: %v", chunks[0])
 	}
-	if chunks[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["content"] != "你" {
+	if choice(t, chunks[1])["delta"].(map[string]any)["content"] != "你" {
 		t.Fatalf("文本增量不对: %v", chunks[1])
 	}
 	last := chunks[len(chunks)-1]
-	lastChoice := last["choices"].([]any)[0].(map[string]any)
+	lastChoice := choice(t, last)
 	if lastChoice["finish_reason"] != "stop" {
 		t.Fatalf("收尾 chunk 的 finish_reason 不对: %v", lastChoice)
 	}
@@ -487,9 +493,7 @@ func TestAnthropicToOpenAIStreamText(t *testing.T) {
 	if !strings.HasSuffix(out, "data: [DONE]\n\n") {
 		t.Fatalf("结尾必须是 [DONE]: %q", out)
 	}
-	if len(s.Notes()) != 0 {
-		t.Fatalf("不该有 Note: %v", s.Notes())
-	}
+	requireExactNotes(t, s.Notes())
 }
 
 func TestAnthropicToOpenAIStreamToolUse(t *testing.T) {
@@ -504,7 +508,7 @@ func TestAnthropicToOpenAIStreamToolUse(t *testing.T) {
 	)
 
 	chunks := payloads(t, out)
-	start := chunks[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	start := choice(t, chunks[1])["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
 	if start["id"] != "toolu_1" || start["type"] != "function" || start["index"] != float64(0) {
 		t.Fatalf("tool_calls 的开头片段不对: %v", start)
 	}
@@ -512,7 +516,7 @@ func TestAnthropicToOpenAIStreamToolUse(t *testing.T) {
 		t.Fatalf("工具名没带过去: %v", start)
 	}
 	// 参数片段各走各的 chunk，客户端自己拼
-	frag := chunks[2]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	frag := choice(t, chunks[2])["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
 	if frag["function"].(map[string]any)["arguments"] != `{"city":` {
 		t.Fatalf("参数片段不对: %v", frag)
 	}
@@ -520,7 +524,7 @@ func TestAnthropicToOpenAIStreamToolUse(t *testing.T) {
 		t.Fatalf("后续片段不该重复带 id: %v", frag)
 	}
 	last := chunks[len(chunks)-1]
-	if last["choices"].([]any)[0].(map[string]any)["finish_reason"] != "tool_calls" {
+	if choice(t, last)["finish_reason"] != "tool_calls" {
 		t.Fatalf("tool_use 应当映射成 tool_calls: %v", last)
 	}
 }
@@ -531,12 +535,12 @@ func TestAnthropicToOpenAIStreamTwoTools(t *testing.T) {
 	// 一路的第 0 与第 2 个，第二路的参数就落进空档里丢了
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
+		anthropicStart(),
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"f"}}`),
 		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}`),
 		anthropicEvent("content_block_stop", `{"type":"content_block_stop","index":0}`),
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text"}}`),
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"中间"}}`),
+		anthropicTextDelta(1, "中间"),
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_b","name":"g"}}`),
 		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"b\":2}"}}`),
 		anthropicEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`),
@@ -589,76 +593,59 @@ func toolCallFragments(t *testing.T, raw string) []map[string]any {
 func TestAnthropicToOpenAIStreamThinking(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
+		anthropicStart(),
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`),
 		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"心里话"}}`),
 		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`),
 		anthropicEvent("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text"}}`),
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"答案"}}`),
-		anthropicEvent("message_stop", `{"type":"message_stop"}`),
+		anthropicTextDelta(1, "答案"),
+		anthropicStop(),
 	)
 
-	if strings.Contains(out, "心里话") {
-		t.Fatalf("思考内容不该进 OpenAI 的输出: %s", out)
-	}
-	if !strings.Contains(out, "答案") {
-		t.Fatalf("正文丢了: %s", out)
-	}
+	requireStreamOmits(t, out, "思考内容不该进 OpenAI 的输出", "心里话")
+	requireStreamContains(t, out, "正文丢了", "答案")
 	requireNote(t, s.Notes(), NoteDroppedThinking)
 }
 
 func TestAnthropicToOpenAIStreamPingAndUnknown(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
+		anthropicStart(),
 		anthropicEvent("ping", `{"type":"ping"}`),
 		anthropicEvent("something_new", `{"type":"something_new","data":"x"}`),
 		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"weird_delta"}}`),
-		anthropicEvent("message_stop", `{"type":"message_stop"}`),
+		anthropicStop(),
 	)
 
-	if strings.Contains(out, "something_new") {
-		t.Fatalf("认不出的事件不该透传: %s", out)
-	}
+	requireStreamOmits(t, out, "认不出的事件不该透传", "something_new")
 	requireNote(t, s.Notes(), NoteDroppedUnknownEvent)
 }
 
 func TestAnthropicToOpenAIStreamError(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
+		anthropicStart(),
 		anthropicEvent("error", `{"type":"error","error":{"type":"overloaded_error","message":"忙"}}`),
 	)
-	if !strings.Contains(out, `{"error":`) || !strings.Contains(out, "忙") {
-		t.Fatalf("错误事件要转成 OpenAI 的错误体: %s", out)
-	}
-	if strings.Contains(out, "[DONE]") {
-		t.Fatalf("报错后不该再发 [DONE]: %s", out)
-	}
+	requireStreamContains(t, out, "错误事件要转成 OpenAI 的错误体", `{"error":`, "忙")
+	requireStreamOmits(t, out, "报错后不该再发 [DONE]", "[DONE]")
 }
 
 func TestAnthropicToOpenAIStreamCloseWithoutMessageStop(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"半截"}}`),
+		anthropicStart(),
+		anthropicTextDelta(0, "半截"),
 	)
-	if !strings.Contains(out, "[DONE]") || !strings.Contains(out, `"finish_reason":"stop"`) {
-		t.Fatalf("上游断流时也要补收尾: %s", out)
-	}
-	again, _ := s.Close()
-	if len(again) != 0 {
-		t.Fatalf("重复 Close 不该再发: %q", again)
-	}
+	requireStreamContains(t, out, "上游断流时也要补收尾", "[DONE]", `"finish_reason":"stop"`)
+	requireClosedStream(t, s)
 }
 
 func TestAnthropicToOpenAIStreamTruncatedTail(t *testing.T) {
 	// 上游断在事件中间：手里那半条要在 Close 里被认出来
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"尾\"}}")
-	if !strings.Contains(out, `"content":"尾"`) {
-		t.Fatalf("Close 应当认出手里那半条: %s", out)
-	}
+	requireStreamContains(t, out, "Close 应当认出手里那半条", `"content":"尾"`)
 }
 
 func TestAnthropicToOpenAIStreamEventNameFallback(t *testing.T) {
@@ -668,25 +655,19 @@ func TestAnthropicToOpenAIStreamEventNameFallback(t *testing.T) {
 		anthropicEvent("message_start", `{"message":{"id":"msg_1","model":"claude"}}`),
 		anthropicEvent("content_block_delta", `{"index":0,"delta":{"type":"text_delta","text":"按名字认的"}}`),
 	)
-	if !strings.Contains(out, "按名字认的") {
-		t.Fatalf("没有 type 字段时应当用 event 名: %s", out)
-	}
+	requireStreamContains(t, out, "没有 type 字段时应当用 event 名", "按名字认的")
 }
 
-// errStub 是造出来的翻译层错误，真实的两个实现都不报错。
 var errStub = errors.New("stub stream failed")
 
-// stubStream 用来把 Streamer 的报错路径逼出来：真实的两个实现都不报错。
 type stubStream struct {
-	writeOut []byte
 	writeErr error
-	closeOut []byte
 	closeErr error
 	notes    []Note
 }
 
-func (s *stubStream) Write([]byte) ([]byte, error) { return s.writeOut, s.writeErr }
-func (s *stubStream) Close() ([]byte, error)       { return s.closeOut, s.closeErr }
+func (s *stubStream) Write([]byte) ([]byte, error) { return nil, s.writeErr }
+func (s *stubStream) Close() ([]byte, error)       { return nil, s.closeErr }
 func (s *stubStream) Notes() []Note                { return s.notes }
 
 // sourceThenError 先给一段数据，再报错——上游读到一半断掉的样子。
@@ -709,16 +690,14 @@ func (r *sourceThenError) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *sourceThenError) Close() error { return nil }
-
 func TestAnthropicToOpenAIStreamWithoutMessageStart(t *testing.T) {
 	// 没有 message_start 就直接来增量：也得先把带 role 的第一条 chunk 补上
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
-		anthropicEvent("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"迟到"}}`),
+		anthropicTextDelta(0, "迟到"),
 	)
 	chunks := payloads(t, out)
-	if chunks[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["role"] != "assistant" {
+	if choice(t, chunks[0])["delta"].(map[string]any)["role"] != "assistant" {
 		t.Fatalf("应当补发带 role 的第一条: %v", chunks[0])
 	}
 	// 没有 id 时兜底
@@ -731,12 +710,10 @@ func TestAnthropicToOpenAIStreamUnknownPayload(t *testing.T) {
 	s := NewAnthropicToOpenAIStream()
 	out := feed(t, s,
 		anthropicEvent("message_start", `not json`),
-		anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
-		anthropicEvent("message_stop", `{"type":"message_stop"}`),
+		anthropicStart(),
+		anthropicStop(),
 	)
-	if !strings.Contains(out, "[DONE]") {
-		t.Fatalf("认不出的载荷不该影响收尾: %s", out)
-	}
+	requireStreamContains(t, out, "认不出的载荷不该影响收尾", "[DONE]")
 	requireNote(t, s.Notes(), NoteSkippedChunk)
 }
 
@@ -755,7 +732,7 @@ func TestAnthropicToOpenAIStreamPauseTurnAndUnknownStop(t *testing.T) {
 		t.Run(tc.stop, func(t *testing.T) {
 			s := NewAnthropicToOpenAIStream()
 			out := feed(t, s,
-				anthropicEvent("message_start", `{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`),
+				anthropicStart(),
 				anthropicEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"`+tc.stop+`"},"usage":{"output_tokens":1,"input_tokens":7}}`),
 			)
 			if !strings.Contains(out, `"finish_reason":"`+tc.want+`"`) {
@@ -778,7 +755,6 @@ func TestAnthropicToOpenAIStreamPauseTurnAndUnknownStop(t *testing.T) {
 type countingReader struct {
 	sizes []int
 	data  []byte
-	eof   bool
 }
 
 func (r *countingReader) Read(p []byte) (int, error) {
@@ -790,16 +766,15 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
-func (r *countingReader) Close() error { return nil }
 
 // TestBridgedBodyUpstreamBufferAligned：BridgedBody 给上游的读缓冲必须与转发侧的
 // 32 KiB 对齐，小于它时一个转发窗口需要多次 Read 轮转。
 func TestBridgedBodyUpstreamBufferAligned(t *testing.T) {
 	var upstream bytes.Buffer
 	for i := 0; i < 200; i++ {
-		upstream.WriteString(openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"你好世界，这是一段用于填满读缓冲的较长正文"},"finish_reason":null}]}`))
+		upstream.WriteString(openAITextChunk("你好世界，这是一段用于填满读缓冲的较长正文", `null`))
 	}
-	upstream.WriteString(openAIChunk(t, "[DONE]"))
+	upstream.WriteString(openAIChunk("[DONE]"))
 
 	src := &countingReader{data: upstream.Bytes()}
 	body := NewBridgedBody(io.NopCloser(src), NewOpenAIToAnthropicStream())
@@ -817,8 +792,8 @@ func TestBridgedBodyUpstreamBufferAligned(t *testing.T) {
 func TestBridgedBody(t *testing.T) {
 	// 上游一次只吐几个字节：适配层必须把半截事件攒住，且不能吞掉收尾事件
 	upstream := &chunkedReader{data: []byte(
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":"stop"}]}`) +
-			openAIChunk(t, "[DONE]"),
+		openAITextChunk("你好", `"stop"`) +
+			openAIChunk("[DONE]"),
 	), step: 7}
 	body := NewBridgedBody(io.NopCloser(upstream), NewOpenAIToAnthropicStream())
 
@@ -827,12 +802,8 @@ func TestBridgedBody(t *testing.T) {
 		t.Fatalf("读取失败: %v", err)
 	}
 	out := string(got)
-	if !strings.Contains(out, `"type":"message_start"`) || !strings.Contains(out, `"text":"你好"`) || !strings.Contains(out, `"type":"message_stop"`) {
-		t.Fatalf("翻译后的输出不完整:\n%s", out)
-	}
-	if len(body.Notes()) != 0 {
-		t.Fatalf("不该有 Note: %v", body.Notes())
-	}
+	requireStreamContains(t, out, "翻译后的输出不完整", `"type":"message_start"`, `"text":"你好"`, `"type":"message_stop"`)
+	requireExactNotes(t, body.Notes())
 	if err := body.Close(); err != nil {
 		t.Fatalf("Close 失败: %v", err)
 	}
@@ -841,7 +812,7 @@ func TestBridgedBody(t *testing.T) {
 func TestBridgedBodyNoTrailingEvents(t *testing.T) {
 	// 上游正常收尾（已经发过 message_delta/message_stop）时，Close 不该重复发
 	upstream := &chunkedReader{data: []byte(
-		openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}`),
+		openAITextChunk("x", `"stop"`),
 	), step: 4096}
 	body := NewBridgedBody(io.NopCloser(upstream), NewOpenAIToAnthropicStream())
 	out, err := io.ReadAll(body)
@@ -854,7 +825,7 @@ func TestBridgedBodyNoTrailingEvents(t *testing.T) {
 }
 
 func TestBridgedBodyReadError(t *testing.T) {
-	body := NewBridgedBody(io.NopCloser(&failingReader{}), NewOpenAIToAnthropicStream())
+	body := NewBridgedBody(io.NopCloser(&sourceThenError{err: io.ErrUnexpectedEOF}), NewOpenAIToAnthropicStream())
 	if _, err := io.ReadAll(body); err == nil {
 		t.Fatal("上游读挂了应当把错误透出去")
 	}
@@ -865,7 +836,7 @@ func TestBridgedBodyReadErrorMidStream(t *testing.T) {
 	// 顺序反了的话客户端会先看到错误、再收到内容
 	body := NewBridgedBody(
 		io.NopCloser(&sourceThenError{
-			data: []byte(openAIChunk(t, `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"先到这儿"},"finish_reason":null}]}`)),
+			data: []byte(openAITextChunk("先到这儿", `null`)),
 			err:  io.ErrUnexpectedEOF,
 		}),
 		NewOpenAIToAnthropicStream(),
@@ -874,29 +845,27 @@ func TestBridgedBodyReadErrorMidStream(t *testing.T) {
 	if err != io.ErrUnexpectedEOF {
 		t.Fatalf("错误应当透出来: %v", err)
 	}
-	if !strings.Contains(string(out), "先到这儿") {
-		t.Fatalf("出错前翻好的内容不该丢: %s", out)
-	}
+	requireStreamContains(t, string(out), "出错前翻好的内容不该丢", "先到这儿")
 	// 断流不该补收尾：补了等于说"模型一句话没说就答完了"
-	if strings.Contains(string(out), `"type":"message_stop"`) {
-		t.Fatalf("读挂时不该补收尾事件: %s", out)
-	}
+	requireStreamOmits(t, string(out), "读挂时不该补收尾事件", `"type":"message_stop"`)
 }
 
 func TestBridgedBodyStreamErrors(t *testing.T) {
-	t.Run("翻译时报错", func(t *testing.T) {
-		body := NewBridgedBody(io.NopCloser(strings.NewReader("data: x\n\n")), &stubStream{writeErr: errStub})
-		if _, err := io.ReadAll(body); err != errStub {
-			t.Fatalf("Write 的错误应当透出来: %v", err)
-		}
-	})
-
-	t.Run("收尾时报错", func(t *testing.T) {
-		body := NewBridgedBody(io.NopCloser(strings.NewReader("")), &stubStream{closeErr: errStub})
-		if _, err := io.ReadAll(body); err != errStub {
-			t.Fatalf("Close 的错误应当透出来: %v", err)
-		}
-	})
+	for _, tc := range []struct {
+		name   string
+		input  string
+		stream stubStream
+	}{
+		{"翻译时报错", "data: x\n\n", stubStream{writeErr: errStub}},
+		{"收尾时报错", "", stubStream{closeErr: errStub}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := NewBridgedBody(io.NopCloser(strings.NewReader(tc.input)), &tc.stream)
+			if _, err := io.ReadAll(body); err != errStub {
+				t.Fatalf("应当透传原始错误 %v，实际 %v", errStub, err)
+			}
+		})
+	}
 
 	t.Run("收尾没有内容就干净结束", func(t *testing.T) {
 		body := NewBridgedBody(io.NopCloser(strings.NewReader("")), &stubStream{})
@@ -924,25 +893,11 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	if len(r.data) == 0 {
 		return 0, io.EOF
 	}
-	n := r.step
-	if n > len(p) {
-		n = len(p)
-	}
-	if n > len(r.data) {
-		n = len(r.data)
-	}
+	n := min(r.step, len(p), len(r.data))
 	copy(p, r.data[:n])
 	r.data = r.data[n:]
 	return n, nil
 }
-
-func (r *chunkedReader) Close() error { return nil }
-
-// failingReader 一读就报错。
-type failingReader struct{}
-
-func (r *failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-func (r *failingReader) Close() error             { return nil }
 
 func BenchmarkOpenAIToAnthropicStream(b *testing.B) {
 	chunk := []byte("data: {\"id\":\"x\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":null}\n\n")
@@ -961,24 +916,24 @@ func BenchmarkOpenAIToAnthropicStream(b *testing.B) {
 // OpenAI → Anthropic：工具参数边收边发
 // ---------------------------------------------------------------------------
 
-// inputJSONDeltas 取出输出里所有 input_json_delta 的 partial_json，按出现顺序拼起来。
-func inputJSONDeltas(t *testing.T, raw string) string {
+func inputJSONDeltas(t *testing.T, raw string) (string, map[int]string) {
 	t.Helper()
-	var sb strings.Builder
-	for _, ev := range events(t, raw) {
-		var payload struct {
-			Index int `json:"index"`
-			Delta struct {
-				Type        string `json:"type"`
-				PartialJSON string `json:"partial_json"`
-			} `json:"delta"`
-		}
-		if json.Unmarshal([]byte(ev.data), &payload) != nil || payload.Delta.Type != "input_json_delta" {
+	var all strings.Builder
+	perBlock := make(map[int]string)
+	for _, p := range payloads(t, raw) {
+		delta, _ := p["delta"].(map[string]any)
+		if delta["type"] != "input_json_delta" {
 			continue
 		}
-		sb.WriteString(payload.Delta.PartialJSON)
+		index, hasIndex := p["index"].(float64)
+		part, hasPart := delta["partial_json"].(string)
+		if p["type"] != "content_block_delta" || !hasIndex || index != float64(int(index)) || !hasPart {
+			t.Fatalf("工具参数增量形状不对: %v", p)
+		}
+		all.WriteString(part)
+		perBlock[int(index)] += part
 	}
-	return sb.String()
+	return all.String(), perBlock
 }
 
 // 顺序到达的参数片段必须在 [DONE] 之前就逐片发出：Claude Code 写大文件时参数流
@@ -986,29 +941,29 @@ func inputJSONDeltas(t *testing.T, raw string) string {
 func TestOpenAIToAnthropicStreamToolArgsStreamedBeforeDone(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	var seen strings.Builder
-	frag := func(body string) {
-		got, err := s.Write([]byte(openAIChunk(t, body)))
+	frag := func(chunk string) {
+		t.Helper()
+		got, err := s.Write([]byte(chunk))
 		if err != nil {
 			t.Fatal(err)
 		}
 		seen.Write(got)
 	}
-	frag(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":""}}]},"finish_reason":null}]}`)
+	frag(openAIToolDelta(`{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":""}}`))
 	for i := 0; i < 20; i++ {
-		frag(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"line` + smallItoa(i) + `\n"}}]},"finish_reason":null}]}`)
+		frag(openAIToolDelta(`{"index":0,"function":{"arguments":"\"line` + strconv.Itoa(i) + `\n"}}`))
 	}
 	// 还没收尾，20 片参数应当都已经到了客户端
-	if got := inputJSONDeltas(t, seen.String()); got == "" {
+	got, _ := inputJSONDeltas(t, seen.String())
+	if got == "" {
 		t.Fatalf("收尾前一片参数都没发: %s", seen.String())
 	}
 	if !strings.Contains(seen.String(), `"line19\n"`) {
-		t.Fatalf("第 20 片参数应已发出（未收尾）: %q", inputJSONDeltas(t, seen.String()))
+		t.Fatalf("第 20 片参数应已发出（未收尾）: %q", got)
 	}
 	tailBytes, _ := s.Close()
 	tail := string(tailBytes)
-	if !strings.Contains(tail, `"stop_reason":"tool_use"`) || !strings.Contains(tail, `"type":"message_stop"`) {
-		t.Fatalf("收尾事件没发全: %s", tail)
-	}
+	requireStreamContains(t, tail, "收尾事件没发全", `"stop_reason":"tool_use"`, `"type":"message_stop"`)
 }
 
 // 交错到达：第一路参数没成完时第二路插进来，第二路攒着；第一路成完后第二路再开块。
@@ -1016,26 +971,13 @@ func TestOpenAIToAnthropicStreamToolArgsStreamedBeforeDone(t *testing.T) {
 func TestOpenAIToAnthropicStreamInterleavedToolArgsKeepChannels(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"x\":"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"y\":1}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":""}}]},"finish_reason":null}]}`),
-		openAIChunk(t, "[DONE]"),
+		openAIToolDelta(`{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"x\":"}}`),
+		openAIToolDelta(`{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"y\":1}"}}`),
+		openAIToolDelta(`{"index":0,"function":{"arguments":"1}"}}`),
+		openAIToolDelta(`{"index":1,"function":{"arguments":""}}`),
+		openAIChunk("[DONE]"),
 	)
-	var perBlock = map[int]string{}
-	for _, ev := range events(t, out) {
-		var payload struct {
-			Index int `json:"index"`
-			Delta struct {
-				Type        string `json:"type"`
-				PartialJSON string `json:"partial_json"`
-			} `json:"delta"`
-		}
-		if json.Unmarshal([]byte(ev.data), &payload) != nil || payload.Delta.Type != "input_json_delta" {
-			continue
-		}
-		perBlock[payload.Index] += payload.Delta.PartialJSON
-	}
+	_, perBlock := inputJSONDeltas(t, out)
 	if len(perBlock) != 2 || perBlock[0] != `{"x":1}` || perBlock[1] != `{"y":1}` {
 		t.Fatalf("两路参数应各自完整: %v", perBlock)
 	}
@@ -1054,9 +996,9 @@ func TestOpenAIToAnthropicStreamInterleavedToolArgsKeepChannels(t *testing.T) {
 func TestOpenAIToAnthropicStreamTextDuringToolCallIsDeferred(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"p\":1}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"content":"结果如下"},"finish_reason":null}]}`),
-		openAIChunk(t, "[DONE]"),
+		openAIToolDelta(`{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"p\":1}"}}`),
+		openAIChunk(`{"choices":[{"index":0,"delta":{"content":"结果如下"},"finish_reason":null}]}`),
+		openAIChunk("[DONE]"),
 	)
 	var text strings.Builder
 	for _, p := range payloads(t, out) {
@@ -1070,11 +1012,7 @@ func TestOpenAIToAnthropicStreamTextDuringToolCallIsDeferred(t *testing.T) {
 	if text.String() != "结果如下" {
 		t.Fatalf("正文丢了或重复: %q", text.String())
 	}
-	names := eventNames(t, out)
-	want := []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
-	if strings.Join(names, ",") != strings.Join(want, ",") {
-		t.Fatalf("工具块先关、文本块再开:\n%v", names)
-	}
+	requireTwoBlockSequence(t, out)
 }
 
 // 头片不带参数的工具后面紧跟另一个工具：第一路算没成完，第二路攒着；收尾时第一路
@@ -1082,23 +1020,17 @@ func TestOpenAIToAnthropicStreamTextDuringToolCallIsDeferred(t *testing.T) {
 func TestOpenAIToAnthropicStreamEmptyArgsThenAnotherTool(t *testing.T) {
 	s := NewOpenAIToAnthropicStream()
 	out := feed(t, s,
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":""}}]},"finish_reason":null}]}`),
-		openAIChunk(t, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"q\":2}"}}]},"finish_reason":null}]}`),
-		openAIChunk(t, "[DONE]"),
+		openAIToolDelta(`{"index":0,"id":"call_a","function":{"name":"a","arguments":""}}`),
+		openAIToolDelta(`{"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"q\":2}"}}`),
+		openAIChunk("[DONE]"),
 	)
-	if !strings.Contains(out, `"partial_json":"{}"`) {
-		t.Fatalf("第一路空参数应补 {}: %s", out)
-	}
-	if !strings.Contains(out, `"partial_json":"{\"q\":2}"`) {
-		t.Fatalf("第二路攒下的参数应整块发出: %s", out)
-	}
+	requireStreamContains(t, out, "第一路空参数应补 {}", `"partial_json":"{}"`)
+	requireStreamContains(t, out, "第二路攒下的参数应整块发出", `"partial_json":"{\"q\":2}"`)
 	calls := toolUseBlocks(t, out)
 	if len(calls) != 2 || calls[0]["name"] != "a" || calls[1]["name"] != "b" {
 		t.Fatalf("两路工具都应发出: %v", calls)
 	}
 }
-
-func smallItoa(i int) string { return strconv.Itoa(i) }
 
 // One upstream read can contain good data followed by an error, including
 // a partial last event at EOF. Preserve only the completed prefix; never

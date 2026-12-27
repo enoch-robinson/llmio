@@ -625,8 +625,8 @@ describe("ChatGPT OAuth 面板 · 弹窗", () => {
         />
       )
       await act(async () => {})
-      const dialog = screen.getByRole("dialog")
-      expect(dialog).toBeInTheDocument()
+      const dialog = screen.getByRole("dialog", { name: "ChatGPT OAuth" })
+      expect(dialog).toHaveAccessibleDescription("查看连接状态，管理 ChatGPT 账号授权。")
       expect(dialog).toHaveClass("grid-cols-1")
       expect(screen.getByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
 

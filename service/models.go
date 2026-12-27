@@ -2,50 +2,27 @@ package service
 
 import (
 	"context"
-	"errors"
 
-	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
-var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback setting")
-
-func validateRouteTier(tx *gorm.DB, providerID uint, policy string, fallback bool) error {
-	switch policy {
-	case "", "client", "prefer_fast", "fast":
-	case "standard":
-		if fallback {
-			return ErrInvalidTierPolicy
-		}
-	default:
-		return ErrInvalidTierPolicy
-	}
-	if policy == "" && !fallback {
-		return nil
-	}
-	var count int64
-	if err := tx.Model(&models.Provider{}).Where("id = ? AND type = ?", providerID, consts.StyleChatGPT).Count(&count).Error; err != nil {
-		return err
-	}
-	if count == 0 {
-		return ErrInvalidTierPolicy
-	}
-	return nil
+type ModelWithAssociationCount struct {
+	models.Model
+	AssociationCount int64 `json:"association_count"`
 }
 
-func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
-	err := models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := validateRouteTier(tx, route.ProviderID, route.TierPolicy, route.FastFallback); err != nil {
-			return err
-		}
-		return tx.Create(route).Error
-	})
-	if err == nil {
-		InvalidateModelRouteCache()
-	}
-	return err
+func ModelsWithAssociationCounts(ctx context.Context) ([]ModelWithAssociationCount, error) {
+	db := models.DB.WithContext(ctx)
+	counts := db.Model(&models.ModelWithProvider{}).
+		Select("model_id, COUNT(*) AS association_count").Group("model_id")
+	var list []ModelWithAssociationCount
+	err := db.Model(&models.Model{}).
+		Select("models.*, COALESCE(links.association_count, 0) AS association_count").
+		Joins("LEFT JOIN (?) AS links ON links.model_id = models.id", counts).
+		Order("models.id DESC").Find(&list).Error
+	return list, err
 }
 
 func ModelsByTypes(ctx context.Context, modelTypes ...string) ([]models.Model, error) {

@@ -3,8 +3,9 @@ import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { log } from "./logs-test-fixtures"
 import ComparePage from "@/routes/compare"
-import { getChatIO, getLogById, type ChatIO, type ChatLog } from "@/lib/api"
+import { getChatIO, getLogById, type ChatIO } from "@/lib/api"
 import { buildCompareDiagnostic, renderCompareDiagnosticMarkdown } from "@/lib/log-diagnostic"
 import { copyToClipboard } from "@/lib/utils"
 
@@ -46,38 +47,6 @@ const INPUT = JSON.stringify({
   messages: [{ role: "user", content: "你好" }],
 })
 
-function log(over: Partial<ChatLog> = {}): ChatLog {
-  return {
-    ID: 1,
-    CreatedAt: "2026-09-30T10:00:00+08:00",
-    Name: "deepseek-chat",
-    TraceID: "trace-1",
-    ProviderModel: "deepseek-chat-v3",
-    ProviderName: "scnet",
-    Status: "success",
-    Style: "openai",
-    UserAgent: "curl/8.0",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 1_000_000_000,
-    FirstChunkTime: 200_000_000,
-    ChunkTime: 3_000_000_000,
-    Tps: 40,
-    ChatIO: true,
-    Size: 2048,
-    prompt_tokens: 1000,
-    completion_tokens: 500,
-    total_tokens: 1500,
-    prompt_tokens_details: { cached_tokens: 250 },
-    key_name: "dev-key",
-    input_price: 0,
-    cache_read_price: 0,
-    output_price: 0,
-    currency: "CNY",
-    ...over,
-  }
-}
-
 function io(over: Partial<ChatIO> = {}): ChatIO {
   return { ID: 1, CreatedAt: "", UpdatedAt: "", LogId: 1, Input: INPUT, Style: "openai", ...over }
 }
@@ -92,7 +61,7 @@ function renderPage(ids = "1") {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  mocked.getLogById.mockResolvedValue(log())
+  mocked.getLogById.mockResolvedValue(log({ ID: 1 }))
   mocked.getChatIO.mockResolvedValue(io())
   mocked.copyToClipboard.mockReset().mockResolvedValue(undefined)
   const i18n = (await import("@/i18n")).default
@@ -110,6 +79,11 @@ describe("对比页 · 加载", () => {
 })
 
 describe("对比页 · 有数据", () => {
+  function expectNoPrefixConclusion() {
+    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
+    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+  }
+
   it("给出缓存前缀结论与逐条分叉", async () => {
     renderPage("1,2")
 
@@ -126,8 +100,7 @@ describe("对比页 · 有数据", () => {
 
     expect(await screen.findByText("缓存公共前缀")).toBeInTheDocument()
     expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
-    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
-    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expectNoPrefixConclusion()
     expect(
       screen.queryByText("该请求完整包含公共前缀，没有分叉。")
     ).not.toBeInTheDocument()
@@ -142,8 +115,7 @@ describe("对比页 · 有数据", () => {
     expect(
       screen.getByText(/共 2 条请求，其中 2 条缺少请求内容记录/)
     ).toBeInTheDocument()
-    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
-    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expectNoPrefixConclusion()
   })
 
   it("一条缺失一条有效时按实际缺失条数提示，且不出结论", async () => {
@@ -156,8 +128,7 @@ describe("对比页 · 有数据", () => {
       await screen.findByText(/共 2 条请求，其中 1 条缺少请求内容记录/)
     ).toBeInTheDocument()
     expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
-    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
-    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expectNoPrefixConclusion()
   })
 
   it("重复 id 只算一条有效样本，不据此给出前缀或分叉结论", async () => {
@@ -165,8 +136,7 @@ describe("对比页 · 有数据", () => {
 
     expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
     expect(screen.getByText("请求对比（1 条）")).toBeInTheDocument()
-    expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
-    expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
+    expectNoPrefixConclusion()
     expect(mocked.getLogById).toHaveBeenCalledTimes(1)
     expect(mocked.getChatIO).toHaveBeenCalledTimes(1)
   })
@@ -187,31 +157,18 @@ describe("对比页 · 逐条失败", () => {
 describe("对比页 · 复制诊断", () => {
   it("一键复制脱敏 Markdown 诊断包，且不触发新的网络请求", async () => {
     const user = userEvent.setup()
+    const sensitiveFields = {
+      Name: "SECRET_NAME",
+      ProviderName: "SECRET_PROVIDER",
+      TraceID: "SECRET_TRACE",
+      SessionID: "SECRET_SESSION",
+      UserAgent: "SECRET_UA",
+      key_name: "SECRET_KEY",
+      Error: "",
+    }
     mocked.getLogById
-      .mockResolvedValueOnce(
-        log({
-          ID: 424242,
-          Name: "SECRET_NAME",
-          ProviderName: "SECRET_PROVIDER",
-          TraceID: "SECRET_TRACE",
-          SessionID: "SECRET_SESSION",
-          UserAgent: "SECRET_UA",
-          key_name: "SECRET_KEY",
-          Error: "",
-        })
-      )
-      .mockResolvedValueOnce(
-        log({
-          ID: 555555,
-          Name: "SECRET_NAME",
-          ProviderName: "SECRET_PROVIDER",
-          TraceID: "SECRET_TRACE",
-          SessionID: "SECRET_SESSION",
-          UserAgent: "SECRET_UA",
-          key_name: "SECRET_KEY",
-          Error: "",
-        })
-      )
+      .mockResolvedValueOnce(log({ ID: 424242, ...sensitiveFields }))
+      .mockResolvedValueOnce(log({ ID: 555555, ...sensitiveFields }))
     renderPage("424242,555555")
     await screen.findByText("缓存公共前缀")
 
