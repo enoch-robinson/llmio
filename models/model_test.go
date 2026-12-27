@@ -85,7 +85,7 @@ func indexColumns(t *testing.T, db *gorm.DB, index string) []string {
 
 // configs.key 点查在热路径上，退化不报错只变慢，用测试钉住
 func TestConfigKeyIndex(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	if !indexExists(t, DB, "idx_configs_key") {
 		t.Fatal("configs.key 缺索引：热路径点查会全表扫")

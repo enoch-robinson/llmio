@@ -71,7 +71,7 @@ func TestHistoryReplaysInCurrentContext(t *testing.T) {
 	inspect(t, first, raw("tool", text))
 	second := e.Match(1, "m")
 	out := inspect(t, second, raw("user", text))
-	if first.Profile.Eligible != 1 || first.Profile.Reused != 0 || second.Profile.Reused != 1 || second.Profile.ReusedBytes != len(text) || second.Counts["EMAIL"] != 1 || second.Masked != 1 || strings.Contains(string(out), "alice@") || first.known["alice@example.org"] == second.known["alice@example.org"] {
+	if first.Profile.Eligible != 1 || first.Profile.Reused != 0 || second.Profile.Reused != 1 || second.Profile.ReusedBytes != len(text) || second.Counts["EMAIL"] != 1 || second.Masked != 1 || strings.Contains(string(out), "alice@") || first.copies["alice@example.org"].tag == second.copies["alice@example.org"].tag {
 		t.Fatal(first.Profile, second.Profile, second.Counts)
 	}
 	if second.trail == nil || len(second.trail.hits) != 1 || second.trail.hits[0].Role != "user" || second.trail.hits[0].Rule != "mailbox" {
@@ -191,7 +191,7 @@ func TestHistoryShortSegments(t *testing.T) {
 	p := e.Match(1, "m")
 	raw := `{"messages":[{"role":"user","content":"password = \"example-919\""}]}`
 	out := inspect(t, p, raw)
-	tag := p.known["example-919"]
+	tag := p.copies["example-919"].tag
 	if tag == "" {
 		t.Fatal("expected mapping")
 	}
@@ -231,7 +231,7 @@ func TestPropagationFilter(t *testing.T) {
 	if err := s.detect("tiny", "content"); err != nil || len(s.hits) != 2 {
 		t.Fatal(err, s.hits)
 	}
-	s.literals = literalFilter{}
+	s = scanner{ctx: t.Context(), plan: p, knownOnly: true}
 	p.work = (256 << 20) - 1
 	if err := s.detect("x", "content"); err != Limit {
 		t.Fatal("work budget", err)

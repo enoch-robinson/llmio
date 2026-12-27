@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import AuthKeysPage from "@/routes/auth-keys"
-import { advanceTime, deferNext, deferNextInAct } from "@/test/async"
+import { advanceTime, deferNext, deferNextInAct, runDebounced } from "@/test/async"
 import { model } from "@/test/routing-fixtures"
 import { formatNumber } from "@/lib/format"
 import { copyToClipboard } from "@/lib/utils"
@@ -128,9 +128,13 @@ beforeEach(async () => {
 })
 
 async function newDraft(user: ReturnType<typeof userEvent.setup>, name?: string) {
-  await user.click(screen.getByRole("button", { name: "新建 API Key" }))
+  const header = within(screen.getByRole("banner"))
+  await user.click(header.getByRole("button", { name: "新建 API Key" }))
   const dialog = await screen.findByRole("dialog")
-  if (name) await user.type(within(dialog).getByLabelText("项目名称"), name)
+  if (name) {
+    await user.click(within(dialog).getByLabelText("项目名称"))
+    await user.paste(name)
+  }
   return dialog
 }
 
@@ -266,14 +270,12 @@ describe("密钥页 · 空", () => {
   })
 
   it("筛选筛空与本来就没有，说法不同", async () => {
-    const user = userEvent.setup()
     renderPage()
     await within(await table()).findByText("team-a")
 
     mocked.getAuthKeys.mockResolvedValue(page([]))
-    await user.type(screen.getByPlaceholderText("名称或 API Key"), "没有这个")
-
-    // 搜索有 400ms 防抖，没等它落地就断言，测的是"没筛"的那条路径
+    const search = screen.getByPlaceholderText("名称或 API Key")
+    await runDebounced(400, () => fireEvent.change(search, { target: { value: "没有这个" } }))
     expect(await screen.findByText("没有符合筛选条件的 API Key", {}, { timeout: 2000 })).toBeInTheDocument()
     expect(screen.queryByText("暂无 API Key")).not.toBeInTheDocument()
   })
@@ -356,7 +358,7 @@ describe("密钥页 · 有数据", () => {
   })
 
   it("长密钥桌面显示前 8 后 6，手机显示前 6 后 4，且任何提示都不泄露整串", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const secret = "sk-1234567890abcdefghij"
     mocked.getAuthKeys.mockResolvedValue(page([key({ Key: secret })]))
     renderPage()
@@ -376,12 +378,13 @@ describe("密钥页 · 有数据", () => {
       `${secret.slice(0, 6)}••••${secret.slice(-4)}`,
     )
     expect(document.body.textContent).not.toContain(secret)
-    for (const element of Array.from(document.querySelectorAll<HTMLElement>("*"))) {
+    for (const element of Array.from(document.querySelectorAll<HTMLElement>("[title], [aria-label]"))) {
       expect(element.getAttribute("title") ?? "").not.toContain(secret)
       expect(element.getAttribute("aria-label") ?? "").not.toContain(secret)
     }
 
-    await user.hover(within(list).getByRole("button", { name: "复制 Key" }))
+    const copy = within(list).getByRole("button", { name: "复制 Key" })
+    await runDebounced(300, () => Promise.all([user.hover(copy), vi.advanceTimersByTimeAsync(0)]))
     const tooltip = await screen.findByRole("tooltip")
     expect(tooltip).not.toHaveTextContent(secret)
   })
@@ -435,21 +438,19 @@ describe("密钥页 · 有数据", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     await waitFor(() => expect(showKey).toHaveFocus())
 
+    const clipboard = deferNextInAct(mocked.copyToClipboard)
     await user.click(within(list).getByRole("button", { name: "复制 Key" }))
     await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledWith(secret))
-    const copied = within(list).getByRole("button", { name: "已复制 Key" })
-    expect(copied.querySelector('[class*="lucide-check"]')).not.toBeNull()
+    await runDebounced(1500, async () => {
+      await clipboard.resolve(undefined)
+      const copied = within(list).getByRole("button", { name: "已复制 Key" })
+      expect(copied.querySelector('[class*="lucide-check"]')).not.toBeNull()
+    })
 
-    await waitFor(
-      () =>
-        expect(
-          within(list).getByRole("button", { name: "复制 Key" }),
-        ).toBeInTheDocument(),
-      { timeout: 2500 },
-    )
-
+    const copy = await within(list).findByRole("button", { name: "复制 Key" }, { timeout: 2500 })
+    expect(copy).toBeInTheDocument()
     mocked.copyToClipboard.mockRejectedValueOnce(new Error("clipboard denied"))
-    await user.click(within(list).getByRole("button", { name: "复制 Key" }))
+    await user.click(copy)
     await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(2))
     expect(
       within(list).queryByRole("button", { name: "已复制 Key" }),
@@ -629,7 +630,8 @@ describe("密钥页 · 有数据", () => {
     const current = deferNext(vi.mocked(createAuthKey))
     renderPage()
     await user.click(within(await table()).getByRole("button", { name: "编辑" }))
-    await user.click(screen.getByRole("button", { name: "保存" }))
+    const editor = within(await screen.findByRole("dialog"))
+    await user.click(editor.getByRole("button", { name: "保存" }))
     expect(updateAuthKey).toHaveBeenCalledOnce()
     await user.keyboard("{Escape}")
     const draft = within(await newDraft(user, "retry"))
@@ -675,12 +677,16 @@ describe("密钥页 · 有数据", () => {
   })
 
   it("搜索按防抖后的词取数，连打三个字符只发一次请求", async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderPage()
     await within(await table()).findByText("team-a")
     mocked.getAuthKeys.mockClear()
 
-    await user.type(screen.getByPlaceholderText("名称或 API Key"), "abc")
+    const search = screen.getByPlaceholderText("名称或 API Key")
+    await runDebounced(400, async () => {
+      await Promise.all([user.type(search, "abc"), vi.advanceTimersByTimeAsync(0)])
+      expect(mocked.getAuthKeys).not.toHaveBeenCalled()
+    })
 
     await waitFor(
       () =>
@@ -776,8 +782,8 @@ describe("密钥页 · OpenCode 配置", () => {
 
     const buttons = within(list).getAllByRole("button", { name: "OpenCode 配置" })
     await user.click(buttons[0])
-    await screen.findByRole("dialog")
-    await user.click(screen.getByRole("button", { name: "关闭" }))
+    const first = within(await screen.findByRole("dialog"))
+    await user.click(first.getByRole("button", { name: "关闭" }))
     await user.click(buttons[1])
     const dialog = await screen.findByRole("dialog")
 

@@ -197,7 +197,7 @@ func TestStatsHandlerBadRequest(t *testing.T) {
 }
 
 func TestStatsHandlerInternalError(t *testing.T) {
-	setupHandlerDB(t, &models.ChatLog{})
+	setupHandlerDBWithMode(t, defaultSQLite, &models.ChatLog{})
 	requireNoError(t, models.DB.Exec("DROP TABLE chat_logs").Error)
 	msg := checkAPI(t, Stats, http.MethodGet, "/api/metrics/stats", nil, 500, nil)
 	if !strings.Contains(msg, "Failed to compute stats") {

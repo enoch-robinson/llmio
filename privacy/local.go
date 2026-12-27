@@ -167,7 +167,7 @@ func (s *scanner) image(text string) (string, error) {
 			return "", Unavailable
 		}
 		for value := range literals {
-			if err := s.known(r.Text, value, "MIXED"); err != nil {
+			if err := s.known(r.Text, value, s.plan.copies[value]); err != nil {
 				return "", err
 			}
 		}

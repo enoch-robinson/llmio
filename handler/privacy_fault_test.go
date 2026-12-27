@@ -3,7 +3,6 @@ package handler
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -26,19 +25,13 @@ import (
 )
 
 func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
-	var proxyCalls, direct atomic.Int32
-	trap := relayServer(t, func(w http.ResponseWriter, r *http.Request) { direct.Add(1); w.WriteHeader(500) })
-	proxy := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		proxyCalls.Add(1)
-		b, _ := io.ReadAll(r.Body)
-		if !strings.HasPrefix(r.RequestURI, trap.URL+"/") || !bytes.Contains(b, []byte(privacy.Prefix)) {
-			t.Errorf("unexpected proxy target or body: %s %s", r.RequestURI, b)
+	trap := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) { w.WriteHeader(500) })
+	proxy := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if !strings.HasPrefix(r.RequestURI, trap.URL+"/") || !strings.Contains(r.body, privacy.Prefix) {
+			t.Error("unexpected proxy target or missing marker")
 		}
-		capture := fmt.Sprint(r.URL, r.Header, string(b))
-		if strings.Contains(capture, sampleAddress) || strings.Contains(capture, "caller-secret") {
-			t.Error("caller data at proxy")
-		}
-		http.Redirect(w, r, trap.URL+"/other", 302)
+		checkAbsent(t, "proxy URL, headers and body", fmt.Sprint(r.URL, r.Header, r.body), sampleAddress, "caller-secret")
+		http.Redirect(w, r.Request, trap.URL+"/other", 302)
 	})
 	cfg := setupPrivacy(t, trap.URL)
 	var provider models.Provider
@@ -53,13 +46,13 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	cfg.Policies[0].Domains = []string{"bound"}
 	publish(t, cfg)
 	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code < 400 || proxyCalls.Load() != 1 || direct.Load() != 0 {
-		t.Fatalf("status=%d proxy=%d direct=%d", w.Code, proxyCalls.Load(), direct.Load())
+	if w.Code < 400 || proxy.calls.Load() != 1 || trap.calls.Load() != 0 {
+		t.Fatalf("status=%d proxy=%d direct=%d", w.Code, proxy.calls.Load(), trap.calls.Load())
 	}
 	requireNoError(t, models.DB.Model(&provider).Update("proxy", "").Error)
 	service.InvalidateModelRouteCache()
 	w = gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 503 || direct.Load() != 0 || proxyCalls.Load() != 1 {
+	if w.Code != 503 || trap.calls.Load() != 0 || proxy.calls.Load() != 1 {
 		t.Fatal("sent after proxy change", w.Code)
 	}
 }
@@ -85,11 +78,8 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 	})}
 	go worker.Serve(socket)
 	defer worker.Close()
-	var sent atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		sent.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) || !strings.HasPrefix(gjson.GetBytes(raw, "messages.0.content").Str, legacy+" "+privacy.Prefix) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if strings.Contains(r.body, sampleAddress) || !strings.HasPrefix(r.get(chatProtocol.inputPath).Str, legacy+" "+privacy.Prefix) {
 			t.Error("expected only the parsed mailbox to be masked")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
@@ -97,43 +87,32 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}, {Kind: "CASE", Pattern: `project-[0-9]+`}}
 	cfg.Policies[0].Actions = map[string]privacy.Action{"PROJECT": {Action: "block"}, "CASE": {Action: "block"}}
-	cfg.Policies[0].NER = "required"
-	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, body)
-	if w.Code != 200 || sent.Load() != 1 || calls.Load() != 0 {
-		t.Fatal("legacy required NER affected dispatch", w.Code)
-	}
-	cfg.Policies[0].NER = "optional"
-	cfg.Policies[0].Retention = "sanitized"
-	publish(t, cfg)
-	w = gatewayRequest(ChatCompletionsHandler, body)
-	if w.Code != 200 || sent.Load() != 2 || calls.Load() != 0 {
-		t.Fatal("optional NER", w.Code)
-	}
-	waitRelayLogs(t)
-	var event models.PrivacyEvent
-	if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&event).Error; err != nil || event.Partial || event.Masked != 1 || gjson.Get(event.Counts, "EMAIL").Int() != 1 {
-		t.Fatal("unexpected parsed audit", err)
-	}
-	var rows []models.ChatIO
-	if err := models.DB.Find(&rows).Error; err != nil || len(rows) != 1 {
-		t.Fatal("missing sanitized projection", err)
-	}
-	for _, raw := range []string{"confidential-omega", "project-4821", "sk-example-0123456789", sampleAddress, privacy.Prefix} {
-		if bytes.Contains(rows[0].Input, []byte(raw)) {
-			t.Error("sensitive data in stored projection")
+	send := func(ner string, sent int32) *httptest.ResponseRecorder {
+		t.Helper()
+		cfg.Policies[0].NER = ner
+		publish(t, cfg)
+		w := gatewayRequest(ChatCompletionsHandler, body)
+		checkGateway(t, ner, w, 200, "")
+		checkCalls(t, ner, sent, up)
+		if calls.Load() != 0 {
+			t.Fatalf("%s: unexpected detector call", ner)
 		}
+		return w
 	}
+	send("required", 1)
+	cfg.Policies[0].Retention = "sanitized"
+	w := send("optional", 2)
+	waitRelayLogs(t)
+	event := relayAudit(t, w.Header().Get("X-LLMIO-Trace"))
+	if event.Partial || event.Masked != 1 || gjson.Get(event.Counts, "EMAIL").Int() != 1 {
+		t.Fatal("unexpected parsed audit")
+	}
+	row := privacyRows[models.ChatIO](t, models.DB, 1)[0]
+	checkAbsent(t, "stored input", string(row.Input), "confidential-omega", "project-4821", "sk-example-0123456789", sampleAddress, privacy.Prefix)
 }
 
 func TestPrivacyPlaintextFallback(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		tag := gjson.GetBytes(raw, "messages.0.content").Str
-		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s secret@example.org"}}]}`, tag)
-	})
-	cfg := setupPrivacy(t, up.URL)
-	cfg.Policies[0].Retention = "sanitized"
+	cfg := storedChat(t, `{"choices":[{"message":{"content":"%s secret@example.org"}}]}`)
 	publish(t, cfg)
 	requireNoError(t, service.SaveLogCompressPolicy(t.Context(), &models.LogCompressPolicy{Enabled: true}))
 	defer func() {
@@ -141,59 +120,37 @@ func TestPrivacyPlaintextFallback(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), sampleAddress) {
-		t.Fatalf("client %d", w.Code)
-	}
-	waitRelayLogs(t)
+	row := checkStoredChat(t, "plaintext fallback")
 	var kind, text string
-	if err := models.DB.Raw("SELECT typeof(input),input FROM chat_ios").Row().Scan(&kind, &text); err != nil || kind != "text" || strings.Contains(text, "@") || !strings.Contains(text, "[REDACTED]") {
-		t.Fatalf("plaintext input: %s %s %v", kind, text, err)
+	if err := models.DB.Raw("SELECT typeof(input),input FROM chat_ios WHERE log_id = ?", row.LogId).Row().Scan(&kind, &text); err != nil || kind != "text" || strings.Contains(text, "@") || !strings.Contains(text, "[REDACTED]") {
+		t.Fatalf("unsafe fallback input: storage=%s read error=%v", kind, err)
 	}
-	var row models.ChatIO
-	if err := models.DB.First(&row).Error; err != nil || strings.Contains(row.OfString, "@") || strings.Count(row.OfString, "[REDACTED]") != 2 {
-		t.Fatalf("output: %v %s", err, row.OfString)
+	if strings.Contains(row.OfString, "@") || strings.Count(row.OfString, "[REDACTED]") != 2 {
+		t.Fatal("expected two output redactions")
 	}
 }
 
 func TestPrivacyTruncatedStream(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		tag := gjson.GetBytes(raw, "messages.0.content").Str
+	w := sampleStream(t, func(w http.ResponseWriter, tag string) {
 		if len(tag) < 10 {
 			t.Error("missing marker")
 			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok%s\"}}]}\n\n", tag[:10])
-		w.(http.Flusher).Flush()
+		writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\n", "ok"+tag[:10]))
 		io.WriteString(w, `data: {"choices":[{"delta":{"content":"alice@company.cn`)
 	})
-	publish(t, setupPrivacy(t, up.URL))
-	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1))
-	if !strings.Contains(w.Body.String(), "ok") || strings.Contains(w.Body.String(), "alice") || strings.Contains(w.Body.String(), privacy.Prefix) {
-		t.Fatalf("partial event exposed: %s", w.Body.String())
-	}
+	checkGateway(t, "truncated stream", w, 200, "ok", "alice", privacy.Prefix)
 	flushAsyncLogs(t)
 	var event models.PrivacyEvent
 	if err := models.DB.First(&event).Error; err != nil || event.Outcome != "stream_failed" {
-		t.Fatalf("expected failed stream %s %v", event.Outcome, err)
+		t.Fatalf("expected stream_failed audit: err=%v", err)
 	}
 }
 
 func TestPrivacySlowReaderCancel(t *testing.T) {
 	stopped := make(chan struct{})
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		defer close(stopped)
-		raw, _ := io.ReadAll(r.Body)
-		tag := gjson.GetBytes(raw, "messages.0.content").Str
-		w.Header().Set("Content-Type", "text/event-stream")
-		for r.Context().Err() == nil {
-			if _, err := fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s%s\"}}]}\n\n", tag, strings.Repeat("x", 8192)); err != nil {
-				return
-			}
-			w.(http.Flusher).Flush()
-		}
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		writeSlowStream(w, r, r.get(chatProtocol.inputPath).Str, stopped)
 	})
 	publish(t, setupPrivacy(t, up.URL))
 	r := gin.New()
@@ -205,18 +162,9 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 	defer gw.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", gw.URL, strings.NewReader(strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1)))
-	res, err := gw.Client().Do(req)
-	requireNoError(t, err)
+	res := readSlowStream(t, ctx, gw, "", sampleAddress, sampleAddress)
 	defer res.Body.Close()
-	b := make([]byte, 160)
-	if _, err := io.ReadFull(res.Body, b); err != nil || !bytes.Contains(b, []byte(sampleAddress)) {
-		t.Fatalf("stream: %v %s", err, b)
-	}
-	running, _ := json.Marshal(service.RunningLogs())
-	if bytes.Contains(running, []byte(sampleAddress)) || bytes.Contains(running, []byte(privacy.Prefix)) {
-		t.Fatal("exposed inflight data")
-	}
+	checkAbsent(t, "inflight", relayJSON(t, service.RunningLogs()), sampleAddress, privacy.Prefix)
 	cancel()
 	res.Body.Close()
 	select {
@@ -241,7 +189,7 @@ func TestPrivacyStatsRecentInspections(t *testing.T) {
 	setupPrivacy(t, "http://localhost:1234")
 	r := privacyRouter()
 	if s := privacyData(t, r, "stats"); s.Get("inspect_samples").Int() != 0 || s.Get("inspect_p99_us").Exists() {
-		t.Fatalf("invented p99: %s", s.Raw)
+		t.Fatal("unexpected samples or p99 for an empty history")
 	}
 	now := time.Now()
 	events := []models.PrivacyEvent{{Trace: "old", CreatedAt: now.AddDate(0, 0, -9), InspectUS: 900000}}
@@ -277,29 +225,29 @@ func TestPrivacyAnalysis(t *testing.T) {
 	for group, label := range map[string]string{"model": "m", "provider_id": "3", "key_id": "2", "association_id": "4"} {
 		s := privacyData(t, r, "stats?model=m&group="+group)
 		if s.Get("ranking.0.label").String() != label {
-			t.Fatal(s)
+			t.Fatalf("unexpected ranking label for %s", group)
 		}
 		for k, want := range map[string]int64{"checked": 101, "sensitive": 2, "blocked": 1, "ranking.0.checked": 101, "kinds.0.hits": 4, "kinds.1.hits": 3, "fast": 1, "medium": 99, "slow": 1, "peak": 1000, "inspect_samples": 101} {
 			if s.Get(k).Int() != want {
-				t.Fatal(k, s)
+				t.Fatalf("%s: %s=%d, want %d", group, k, s.Get(k).Int(), want)
 			}
 		}
 	}
 	if rank := privacyData(t, r, "stats?days=7&group=key_id&only=ranking"); rank.Get("0.checked").Int() != 101 || rank.Get("0.label").String() != "2" {
-		t.Fatal(rank)
+		t.Fatal("incorrect 7-day key ranking")
 	}
 	page := privacyData(t, r, "events?days=7&model=m")
 	if page.Get("#").Int() != 100 || page.Get("99.trace").String() != "1" {
 		t.Fatal("unstable order")
 	}
 	if tail := privacyData(t, r, "events?days=7&model=m&before=1"); tail.Get("#").Int() != 1 || tail.Get("0.trace").String() != "0" {
-		t.Fatal(tail)
+		t.Fatal("unexpected tail size or last trace")
 	}
 	if s := privacyData(t, r, "stats?slow=1&model=m"); s.Get("checked").Int() != 1 || s.Get("inspect_p50_us").Int() != 1000 {
-		t.Fatal(s)
+		t.Fatal("unexpected slow count or latency median")
 	}
 	if s := privacyData(t, r, "stats?days=30&model=m&group=model"); s.Get("checked").Int() != 102 || s.Get("daily.#").Int() != 31 {
-		t.Fatal(s)
+		t.Fatal("unexpected 30-day count or daily buckets")
 	}
 }
 
@@ -330,7 +278,7 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 			// Every row has this protocol; an explicit filter forces the SQL path.
 			a, b := get(q), get(q+"&protocol=test")
 			if a != b {
-				t.Fatalf("%s: rollup differs from SQL\n%s\n%s", group, a, b)
+				t.Fatalf("%s until %s: rollup differs from SQL (%d vs %d bytes)", group, end, len(a), len(b))
 			}
 		}
 	}
@@ -353,9 +301,8 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 }
 
 func TestPrivacyDetailsWithoutIO(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(sampleAddress)) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if !strings.Contains(r.body, sampleAddress) {
 			t.Error("observe changed input")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -369,17 +316,14 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), consts.ContextKeyAuthKeyIOLog, false))
 		ChatCompletionsHandler(c)
 	}, sampleChat)
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	flushAsyncLogs(t)
-	var n int64
-	if err := models.DB.Model(&models.ChatIO{}).Count(&n).Error; err != nil || n != 0 {
-		t.Fatal(err, n)
-	}
-	var ev models.PrivacyEvent
-	if err := models.DB.First(&ev).Error; err != nil || bytes.Contains(ev.Details, []byte("alice")) || ev.Enforced {
-		t.Fatal(err, ev)
+	checkGateway(t, "observe without IO", w, 200, "")
+	waitRelayLogs(t)
+	trace := w.Header().Get("X-LLMIO-Trace")
+	checkPrivacyChatLog(t, trace, false)
+	checkNoRows(t, &models.ChatIO{})
+	ev := relayAudit(t, trace)
+	if bytes.Contains(ev.Details, []byte("alice")) || ev.Enforced {
+		t.Fatal("unsafe or enforced observe audit")
 	}
 	r := privacyRouter()
 	get := func(q string) gjson.Result {
@@ -388,14 +332,12 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	}
 	q := "?trace=" + ev.Trace
 	if get("").Get("details").Exists() || get(q).Get("details.0.path").String() != "/messages/0/content" {
-		t.Fatal(get(q))
+		t.Fatal("details should only be available by trace at the inspected path")
 	}
 	mark := func(index int, value bool, code int) {
 		t.Helper()
 		w := serveRequest(r, httptest.NewRequest("PUT", fmt.Sprintf("/api/privacy/events/%s/feedback/%d", ev.Trace, index), strings.NewReader(fmt.Sprintf(`{"false_positive":%t}`, value))))
-		if w.Code != code || bytes.Contains(w.Body.Bytes(), []byte("alice")) {
-			t.Fatal(w.Code)
-		}
+		checkGateway(t, fmt.Sprintf("feedback index=%d value=%t", index, value), w, code, "", "alice")
 	}
 	mark(100, true, 400)
 	mark(0, true, 200)
@@ -410,7 +352,7 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	requireNoError(t, models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error)
 	mark(0, false, 404)
 	if row := get(q); row.Get("false_positives").Exists() || row.Get("details").Exists() || !row.Get("counts").Exists() {
-		t.Fatal(row)
+		t.Fatal("expired details or feedback visible, or counts missing")
 	}
 }
 
@@ -435,8 +377,7 @@ func TestPrivacyOriginal(t *testing.T) {
 	if ev.OriginalUntil.Sub(ev.CreatedAt) != time.Hour {
 		t.Fatal(ev.OriginalUntil)
 	}
-	router := gin.New()
-	RegisterPrivacy(router.Group("/api", middleware.Auth("admin-test")), true)
+	router := privacyRouter(middleware.Auth("admin-test"))
 	request := func(req *http.Request, auth bool, code int) string {
 		t.Helper()
 		if auth {

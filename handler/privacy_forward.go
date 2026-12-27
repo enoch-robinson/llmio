@@ -132,7 +132,8 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 		pipe = service.NewProtectedLogPipe()
 		source = pipe
 	} else {
-		raw, restored, err := a.restoreResponse(res.Body)
+		r := &protectedReader{Reader: res.Body, lease: a.lease, remaining: 16 << 10}
+		raw, restored, err := a.plan.RestoreResponse(r)
 		if err != nil {
 			service.FailProtected(id)
 			a.fail(c, err)
@@ -161,22 +162,6 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 	}
 }
 
-func (a *inspection) restoreResponse(body io.Reader) ([]byte, []byte, error) {
-	const limit = 32 << 20
-	r := &protectedReader{Reader: body, lease: a.lease, remaining: 16 << 10}
-	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if errors.Is(err, privacy.Unavailable) {
-		return nil, nil, err
-	}
-	if err != nil || len(raw) > limit || !gjson.ValidBytes(raw) || gjson.GetBytes(raw, "error").Type != gjson.Null || gjson.GetBytes(raw, "status").Str == "failed" {
-		return nil, nil, privacy.BadResponse
-	}
-	out, err := a.plan.Restore(raw)
-	if err != nil {
-		return nil, nil, privacy.BadResponse
-	}
-	return raw, out, nil
-}
 func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, logIO bool, notes *service.BridgeNotes, projection []byte) {
 	defer lease.release()
 	// For SSE, store the safe input only. Individual output fragments are not

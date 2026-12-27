@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,29 +12,11 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
-
-func useStatsDB(t *testing.T, filename string, model any) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), filename)
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	requireNoError(t, err)
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	requireNoError(t, db.AutoMigrate(model))
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() { models.DB = prev })
-}
 
 func setupStatsDB(t *testing.T) {
 	t.Helper()
-	useStatsDB(t, "stats.db", &models.ChatLog{})
+	setupServiceDB(t, &models.ChatLog{})
 }
 
 func statsBaseTime() time.Time {
@@ -65,6 +46,22 @@ func logAt(id uint, ts time.Time, status string) models.ChatLog {
 		ProviderName:  "prov-a",
 		ProviderModel: "gpt-4o-2024",
 		Currency:      "CNY",
+	}
+}
+
+func timedLog(id uint, at time.Time, status string, tps float64, first time.Duration) models.ChatLog {
+	l := logAt(id, at, status)
+	l.Tps = tps
+	l.FirstChunkTime = first
+	return l
+}
+
+func statsUsage(prompt, cached, completion int64) models.Usage {
+	return models.Usage{
+		PromptTokens:        prompt,
+		CompletionTokens:    completion,
+		TotalTokens:         prompt + completion,
+		PromptTokensDetails: models.PromptTokensDetails{CachedTokens: cached},
 	}
 }
 
@@ -151,85 +148,69 @@ func TestSortFloats(t *testing.T) {
 
 func TestParseStatusCode(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name   string
-		in     string
-		want   int
-		wantOK bool
-	}{
-		{name: "标准前缀", in: `status: 429, body: {}`, want: 429, wantOK: true},
-		{name: "无逗号", in: `status: 500`, want: 500, wantOK: true},
-		{name: "多余空格", in: `status:    402, body: {}`, want: 402, wantOK: true},
-		{name: "前导空白", in: `  status: 401, body: {}`, want: 401, wantOK: true},
-		{name: "更多位数不匹配（只取 3 位锚定）", in: `status: 5000`, wantOK: false},
-		{name: "非行首不匹配", in: `upstream said status: 500`, wantOK: false},
-		{name: "JSON body 不误命中", in: `status: 200, body: {"status":500}`, want: 200, wantOK: true},
-		{name: "纯文本无状态码", in: `All retry failed, trace ID: abc`, wantOK: false},
-		{name: "空串", in: ``, wantOK: false},
-		{name: "只有 status 无数字", in: `status: abc`, wantOK: false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := ParseStatusCode(tc.in)
-			requireStat(t, "状态码有效", ok, tc.wantOK)
-			requireStat(t, "状态码", got, tc.want)
+	check := func(name, input string, code int, valid bool) {
+		t.Run(name, func(t *testing.T) {
+			got, ok := ParseStatusCode(input)
+			requireStat(t, "状态码有效", ok, valid)
+			requireStat(t, "状态码", got, code)
 		})
 	}
+	check("标准前缀", `status: 429, body: {}`, 429, true)
+	check("无逗号", `status: 500`, 500, true)
+	check("多余空格", `status:    402, body: {}`, 402, true)
+	check("前导空白", `  status: 401, body: {}`, 401, true)
+	check("更多位数不匹配（只取 3 位锚定）", `status: 5000`, 0, false)
+	check("非行首不匹配", `upstream said status: 500`, 0, false)
+	check("JSON body 不误命中", `status: 200, body: {"status":500}`, 200, true)
+	check("纯文本无状态码", `All retry failed, trace ID: abc`, 0, false)
+	check("空串", ``, 0, false)
+	check("只有 status 无数字", `status: abc`, 0, false)
 }
 
 func TestClassifyError(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name     string
-		in       string
-		wantCode string
-		wantType string
-	}{
-		{name: "402 余额不足", in: `status: 402, body: {"error":"Insufficient Balance"}`, wantCode: "402", wantType: "余额不足"},
-		{name: "429 限流", in: `status: 429, body: rate limited`, wantCode: "429", wantType: "限流"},
-		{name: "401 鉴权", in: `status: 401, body: unauthorized`, wantCode: "401", wantType: "鉴权失败"},
-		{name: "403 无权限", in: `status: 403, body: forbidden`, wantCode: "403", wantType: "无权限"},
-		{name: "404 未找到", in: `status: 404, body: not found`, wantCode: "404", wantType: "上游未找到"},
-		{name: "400 请求无效", in: `status: 400, body: bad`, wantCode: "400", wantType: "请求无效"},
-		{name: "408 超时", in: `status: 408, body: request timeout`, wantCode: "timeout", wantType: "超时"},
-		{name: "500 上游 5xx", in: `status: 500, body: boom`, wantCode: "5xx", wantType: "上游 5xx"},
-		{name: "502 上游 5xx", in: `status: 502, body: bad gateway`, wantCode: "5xx", wantType: "上游 5xx"},
-		{name: "503 上游 5xx", in: `status: 503, body: unavailable`, wantCode: "5xx", wantType: "上游 5xx"},
-		{name: "504 上游 5xx", in: `status: 504, body: timeout`, wantCode: "5xx", wantType: "上游 5xx"},
-		{name: "未列出的 5xx 走区间兜底", in: `status: 599, body: weird`, wantCode: "5xx", wantType: "上游 5xx"},
-		{name: "未列出的 4xx 走区间兜底", in: `status: 418, body: teapot`, wantCode: "4xx", wantType: "上游 4xx"},
-		{name: "200 且正文命中业务错误样本", in: `status: 200, body: response matched provider error sample "x"`, wantCode: "upstream-body", wantType: "上游业务错误"},
-		{name: "200 且无正文特征归其他", in: `status: 200, body: fine`, wantCode: "other", wantType: "其他错误"},
-		{name: "重试耗尽", in: `All retry failed, trace ID: abc123`, wantCode: "exhausted", wantType: "重试耗尽"},
-		{name: "业务错误样本", in: `response matched provider error sample "quota"`, wantCode: "upstream-body", wantType: "上游业务错误"},
-		{name: "超时", in: `context deadline exceeded`, wantCode: "timeout", wantType: "超时"},
-		{name: "客户端断开（裸 cancel）", in: `context canceled`, wantCode: "client-cancel", wantType: "客户端断开"},
-		{name: "客户端断开（英式拼写）", in: `context cancelled`, wantCode: "client-cancel", wantType: "客户端断开"},
-		{name: "客户端断开压过重试耗尽外壳", in: `All retry failed: context canceled, trace ID: abc123`, wantCode: "client-cancel", wantType: "客户端断开"},
-		{name: "客户端断开（P2 新文案）", in: `[response_stream] canceled by client or intermediary proxy`, wantCode: "client-cancel", wantType: "客户端断开"},
-		{name: "超时不被断开规则抢走", in: `context deadline exceeded while awaiting headers`, wantCode: "timeout", wantType: "超时"},
-		{name: "超时（timed out）", in: `request timed out`, wantCode: "timeout", wantType: "超时"},
-		{name: "超时（timeout 通用）", in: `i/o timeout`, wantCode: "timeout", wantType: "超时"},
-		{name: "拨号超时优先归超时", in: `dial tcp 1.2.3.4:443: i/o timeout`, wantCode: "timeout", wantType: "超时"},
-		{name: "网络-连接被拒", in: `dial tcp: connection refused`, wantCode: "network", wantType: "网络错误"},
-		{name: "网络-连接重置", in: `read: connection reset by peer`, wantCode: "network", wantType: "网络错误"},
-		{name: "网络-DNS", in: `dial tcp: lookup api.example.com: no such host`, wantCode: "network", wantType: "网络错误"},
-		{name: "网络-断管", in: `write: broken pipe`, wantCode: "network", wantType: "网络错误"},
-		{name: "网络-EOF", in: `unexpected EOF`, wantCode: "network", wantType: "网络错误"},
-		{name: "网络-裸 EOF", in: `EOF`, wantCode: "network", wantType: "网络错误"},
-		{name: "完全无特征归其他", in: `something inexplicable happened`, wantCode: "other", wantType: "其他错误"},
-		{name: "空串归其他", in: ``, wantCode: "other", wantType: "其他错误"},
-		{name: "错误文本大写也命中", in: `CONTEXT DEADLINE EXCEEDED`, wantCode: "timeout", wantType: "超时"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			class, sample := ClassifyError(tc.in)
-			requireStat(t, "分类", class, ErrorClass{tc.wantType, tc.wantCode})
-			requireStat(t, "原文", sample, tc.in)
+	check := func(name, input, code, kind string) {
+		t.Run(name, func(t *testing.T) {
+			class, sample := ClassifyError(input)
+			requireStat(t, "分类", class, ErrorClass{Type: kind, Code: code})
+			requireStat(t, "原文", sample, input)
 		})
 	}
+	check("402 余额不足", `status: 402, body: {"error":"Insufficient Balance"}`, "402", "余额不足")
+	check("429 限流", `status: 429, body: rate limited`, "429", "限流")
+	check("401 鉴权", `status: 401, body: unauthorized`, "401", "鉴权失败")
+	check("403 无权限", `status: 403, body: forbidden`, "403", "无权限")
+	check("404 未找到", `status: 404, body: not found`, "404", "上游未找到")
+	check("400 请求无效", `status: 400, body: bad`, "400", "请求无效")
+	check("408 超时", `status: 408, body: request timeout`, "timeout", "超时")
+	check("500 上游 5xx", `status: 500, body: boom`, "5xx", "上游 5xx")
+	check("502 上游 5xx", `status: 502, body: bad gateway`, "5xx", "上游 5xx")
+	check("503 上游 5xx", `status: 503, body: unavailable`, "5xx", "上游 5xx")
+	check("504 上游 5xx", `status: 504, body: timeout`, "5xx", "上游 5xx")
+	check("未列出的 5xx 走区间兜底", `status: 599, body: weird`, "5xx", "上游 5xx")
+	check("未列出的 4xx 走区间兜底", `status: 418, body: teapot`, "4xx", "上游 4xx")
+	check("200 且正文命中业务错误样本", `status: 200, body: response matched provider error sample "x"`, "upstream-body", "上游业务错误")
+	check("200 且无正文特征归其他", `status: 200, body: fine`, "other", "其他错误")
+	check("重试耗尽", `All retry failed, trace ID: abc123`, "exhausted", "重试耗尽")
+	check("业务错误样本", `response matched provider error sample "quota"`, "upstream-body", "上游业务错误")
+	check("超时", `context deadline exceeded`, "timeout", "超时")
+	check("客户端断开（裸 cancel）", `context canceled`, "client-cancel", "客户端断开")
+	check("客户端断开（英式拼写）", `context cancelled`, "client-cancel", "客户端断开")
+	check("客户端断开压过重试耗尽外壳", `All retry failed: context canceled, trace ID: abc123`, "client-cancel", "客户端断开")
+	check("客户端断开（P2 新文案）", `[response_stream] canceled by client or intermediary proxy`, "client-cancel", "客户端断开")
+	check("超时不被断开规则抢走", `context deadline exceeded while awaiting headers`, "timeout", "超时")
+	check("超时（timed out）", `request timed out`, "timeout", "超时")
+	check("超时（timeout 通用）", `i/o timeout`, "timeout", "超时")
+	check("拨号超时优先归超时", `dial tcp 1.2.3.4:443: i/o timeout`, "timeout", "超时")
+	check("网络-连接被拒", `dial tcp: connection refused`, "network", "网络错误")
+	check("网络-连接重置", `read: connection reset by peer`, "network", "网络错误")
+	check("网络-DNS", `dial tcp: lookup api.example.com: no such host`, "network", "网络错误")
+	check("网络-断管", `write: broken pipe`, "network", "网络错误")
+	check("网络-EOF", `unexpected EOF`, "network", "网络错误")
+	check("网络-裸 EOF", `EOF`, "network", "网络错误")
+	check("完全无特征归其他", `something inexplicable happened`, "other", "其他错误")
+	check("空串归其他", ``, "other", "其他错误")
+	check("错误文本大写也命中", `CONTEXT DEADLINE EXCEEDED`, "timeout", "超时")
 }
 
 func TestClassifyErrorTruncatesSample(t *testing.T) {
@@ -243,26 +224,24 @@ func TestClassifyErrorTruncatesSample(t *testing.T) {
 
 func TestTruncate(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name string
-		in   string
-		max  int
-		want string
-	}{
-		{name: "max<=0 返回空", in: "abcdef", max: 0, want: ""},
-		{name: "max 为负返回空", in: "abcdef", max: -5, want: ""},
-		{name: "短于上限原样返回", in: "abc", max: 10, want: "abc"},
-		{name: "恰好等于上限原样返回", in: "abcde", max: 5, want: "abcde"},
-		{name: "超过上限截断并加省略号", in: "abcdefg", max: 5, want: "abcde…"},
-		{name: "多字节字符按 rune 截断", in: "中文测试内容", max: 3, want: "中文测…"},
-		{name: "空串", in: "", max: 5, want: ""},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			requireStat(t, "Truncate", Truncate(tc.in, tc.max), tc.want)
+	check := func(name, input string, limit int, want string) {
+		t.Run(name, func(t *testing.T) {
+			requireStat(t, "Truncate", Truncate(input, limit), want)
 		})
 	}
+	check("max<=0 返回空", "abcdef", 0, "")
+	check("max 为负返回空", "abcdef", -5, "")
+	check("短于上限原样返回", "abc", 10, "abc")
+	check("恰好等于上限原样返回", "abcde", 5, "abcde")
+	check("超过上限截断并加省略号", "abcdefg", 5, "abcde…")
+	check("多字节字符按 rune 截断", "中文测试内容", 3, "中文测…")
+	check("空串", "", 5, "")
+}
+
+func setStatsRates(l *models.ChatLog, input, cacheRead, output float64) {
+	l.InputPrice = input
+	l.CacheReadPrice = cacheRead
+	l.OutputPrice = output
 }
 
 func TestCost(t *testing.T) {
@@ -283,9 +262,7 @@ func TestCost(t *testing.T) {
 		l.PromptTokens = tc.prompt
 		l.CompletionTokens = tc.completion
 		l.PromptTokensDetails.CachedTokens = tc.cached
-		l.InputPrice = tc.inputPrice
-		l.CacheReadPrice = tc.cacheReadPrice
-		l.OutputPrice = tc.outputPrice
+		setStatsRates(&l, tc.inputPrice, tc.cacheReadPrice, tc.outputPrice)
 		requireStatNear(t, tc.name, Cost(l), tc.want, 1e-9)
 	}
 }
@@ -297,46 +274,39 @@ func TestStatsFilterMatch(t *testing.T) {
 	log.UserAgent = "claude-cli/1.0"
 	log.AuthKeyID = 7
 
-	tests := []struct {
-		name string
-		f    StatsFilter
-		want bool
-	}{
-		{name: "空筛选全通过", f: StatsFilter{}, want: true},
-		{name: "From 之前被排除", f: StatsFilter{From: base.Add(time.Second)}, want: false},
-		{name: "恰在 From 上保留", f: StatsFilter{From: base}, want: true},
-		{name: "恰在 To 上排除", f: StatsFilter{To: base}, want: false},
-		{name: "To 之后被排除", f: StatsFilter{To: base.Add(-time.Second)}, want: false},
-		{name: "落在窗口内保留", f: StatsFilter{From: base.Add(-time.Hour), To: base.Add(time.Hour)}, want: true},
-		{name: "状态命中", f: StatsFilter{Statuses: []string{consts.StatusSuccess}}, want: true},
-		{name: "状态多值其一命中", f: StatsFilter{Statuses: []string{consts.StatusError, consts.StatusSuccess}}, want: true},
-		{name: "状态未命中", f: StatsFilter{Statuses: []string{consts.StatusError}}, want: false},
-		{name: "状态不做子串匹配", f: StatsFilter{Statuses: []string{"succ"}}, want: false},
-		{name: "供应商精确命中", f: StatsFilter{Providers: []string{"prov-a"}}, want: true},
-		{name: "供应商多值其一命中", f: StatsFilter{Providers: []string{"zzz", "prov-a"}}, want: true},
-		{name: "供应商前缀不再命中", f: StatsFilter{Providers: []string{"prov"}}, want: false},
-		{name: "供应商未命中", f: StatsFilter{Providers: []string{"other"}}, want: false},
-		{name: "模型精确命中", f: StatsFilter{Models: []string{"gpt-4o-2024"}}, want: true},
-		{name: "模型前缀不再命中", f: StatsFilter{Models: []string{"gpt-4o"}}, want: false},
-		{name: "模型同名不同后缀不命中", f: StatsFilter{Models: []string{"gpt-4o-mini"}}, want: false},
-		{name: "模型未命中", f: StatsFilter{Models: []string{"claude"}}, want: false},
-		{name: "请求名精确命中", f: StatsFilter{Names: []string{"gpt-4o"}}, want: true},
-		{name: "请求名前缀不再命中", f: StatsFilter{Names: []string{"gpt"}}, want: false},
-		{name: "请求名未命中", f: StatsFilter{Names: []string{"llama"}}, want: false},
-		{name: "UA 精确命中", f: StatsFilter{UserAgents: []string{"claude-cli/1.0"}}, want: true},
-		{name: "UA 前缀不再命中", f: StatsFilter{UserAgents: []string{"claude"}}, want: false},
-		{name: "UA 未命中", f: StatsFilter{UserAgents: []string{"curl"}}, want: false},
-		{name: "KeyID 命中", f: StatsFilter{KeyIDs: []uint{7}}, want: true},
-		{name: "KeyID 多值其一命中", f: StatsFilter{KeyIDs: []uint{1, 7}}, want: true},
-		{name: "KeyID 未命中", f: StatsFilter{KeyIDs: []uint{99}}, want: false},
-		{name: "KeyID 为 0 时未命中非 0 日志", f: StatsFilter{KeyIDs: []uint{0}}, want: false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			requireStat(t, tc.name, tc.f.match(&log), tc.want)
+	check := func(name string, filter StatsFilter, want bool) {
+		t.Run(name, func(t *testing.T) {
+			requireStat(t, name, filter.match(&log), want)
 		})
 	}
+	check("空筛选全通过", StatsFilter{}, true)
+	check("From 之前被排除", StatsFilter{From: base.Add(time.Second)}, false)
+	check("恰在 From 上保留", StatsFilter{From: base}, true)
+	check("恰在 To 上排除", StatsFilter{To: base}, false)
+	check("To 之后被排除", StatsFilter{To: base.Add(-time.Second)}, false)
+	check("落在窗口内保留", StatsFilter{From: base.Add(-time.Hour), To: base.Add(time.Hour)}, true)
+	check("状态命中", StatsFilter{Statuses: []string{consts.StatusSuccess}}, true)
+	check("状态多值其一命中", StatsFilter{Statuses: []string{consts.StatusError, consts.StatusSuccess}}, true)
+	check("状态未命中", StatsFilter{Statuses: []string{consts.StatusError}}, false)
+	check("状态不做子串匹配", StatsFilter{Statuses: []string{"succ"}}, false)
+	check("供应商精确命中", StatsFilter{Providers: []string{"prov-a"}}, true)
+	check("供应商多值其一命中", StatsFilter{Providers: []string{"zzz", "prov-a"}}, true)
+	check("供应商前缀不再命中", StatsFilter{Providers: []string{"prov"}}, false)
+	check("供应商未命中", StatsFilter{Providers: []string{"other"}}, false)
+	check("模型精确命中", StatsFilter{Models: []string{"gpt-4o-2024"}}, true)
+	check("模型前缀不再命中", StatsFilter{Models: []string{"gpt-4o"}}, false)
+	check("模型同名不同后缀不命中", StatsFilter{Models: []string{"gpt-4o-mini"}}, false)
+	check("模型未命中", StatsFilter{Models: []string{"claude"}}, false)
+	check("请求名精确命中", StatsFilter{Names: []string{"gpt-4o"}}, true)
+	check("请求名前缀不再命中", StatsFilter{Names: []string{"gpt"}}, false)
+	check("请求名未命中", StatsFilter{Names: []string{"llama"}}, false)
+	check("UA 精确命中", StatsFilter{UserAgents: []string{"claude-cli/1.0"}}, true)
+	check("UA 前缀不再命中", StatsFilter{UserAgents: []string{"claude"}}, false)
+	check("UA 未命中", StatsFilter{UserAgents: []string{"curl"}}, false)
+	check("KeyID 命中", StatsFilter{KeyIDs: []uint{7}}, true)
+	check("KeyID 多值其一命中", StatsFilter{KeyIDs: []uint{1, 7}}, true)
+	check("KeyID 未命中", StatsFilter{KeyIDs: []uint{99}}, false)
+	check("KeyID 为 0 时未命中非 0 日志", StatsFilter{KeyIDs: []uint{0}}, false)
 }
 
 func TestStatsFilterMatchAdminKeyID(t *testing.T) {
@@ -367,24 +337,19 @@ func TestAggregateKPI(t *testing.T) {
 	base := statsBaseTime()
 	mk := func(status string, prompt, cached, completion int64, retry int, cur string) models.ChatLog {
 		l := logAt(1, base, status)
-		l.PromptTokens = prompt
-		l.CompletionTokens = completion
-		l.TotalTokens = prompt + completion
-		l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: cached}
+		l.Usage = statsUsage(prompt, cached, completion)
 		l.Retry = retry
 		l.Currency = cur
 		return l
 	}
 
-	logs := []models.ChatLog{
+	kpi := hourlyStats(
 		mk(consts.StatusSuccess, 100, 40, 50, 0, ""),
 		mk(consts.StatusSuccess, 200, 10, 100, 1, "CNY"),
 		mk(consts.StatusError, 300, 0, 60, 2, "CNY"),
 		mk(consts.StatusRunning, 400, 100, 0, 0, "CNY"),
 		mk("weird", 50, 0, 0, 0, "CNY"),
-	}
-
-	kpi := hourlyStats(logs...).KPI
+	).KPI
 	requireStat(t, "Total", kpi.Total, 5)
 	requireStat(t, "Success", kpi.Success, 2)
 	requireStat(t, "Failed", kpi.Failed, 1)
@@ -411,50 +376,24 @@ func TestAggregateMixedCurrency(t *testing.T) {
 		l.UserAgent = fmt.Sprintf("ua-%d", id%2)
 		l.AuthKeyID = id % 2
 		if priced {
-			l.PromptTokens = 1000
-			l.CompletionTokens = 200
-			l.TotalTokens = 1200
-			l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 100}
-			l.InputPrice = 3
-			l.CacheReadPrice = 0.3
-			l.OutputPrice = 15
+			l.Usage = statsUsage(1000, 100, 200)
+			setStatsRates(&l, 3, 0.3, 15)
 			l.Tps = 12
 			l.FirstChunkTime = 150 * time.Millisecond
 		}
 		return l
 	}
 
-	cases := []struct {
-		name         string
-		logs         []models.ChatLog
-		wantMixed    bool
-		wantCurrency string
-	}{
-		{"全空零成本", []models.ChatLog{mk(1, "", false), mk(2, "", false)}, false, ""},
-		{"全空但有非零成本仍不混币且 Currency 为空", []models.ChatLog{mk(1, "", true), mk(2, "", false)}, false, ""},
-		{"空串零成本不影响同币种判断", []models.ChatLog{mk(1, "", false), mk(2, "CNY", true)}, false, "CNY"},
-		{"同一非空币种不混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "CNY", true)}, false, "CNY"},
-		{"空串非零成本在前遇 CNY 标记混币", []models.ChatLog{mk(1, "", true), mk(2, "CNY", true)}, true, "CNY"},
-		{"USD 在前遇空串非零成本标记混币", []models.ChatLog{mk(1, "USD", true), mk(2, "", true)}, true, "USD"},
-		{"不同已知币种标记混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "USD", true), mk(3, "CNY", true)}, true, "CNY"},
-		{"未知非零币种与已知混用标记混币", []models.ChatLog{mk(1, "CNY", true), mk(2, "JPY", true)}, true, "CNY"},
-		{"单一未知非零币种不混币", []models.ChatLog{mk(1, "JPY", true), mk(2, "JPY", true)}, false, "JPY"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			res := hourlyStats(tc.logs...)
-			requireStat(t, "MixedCurrency", res.KPI.MixedCurrency, tc.wantMixed)
-			requireStat(t, "Currency", res.KPI.Currency, tc.wantCurrency)
-			var wantCost float64
-			for _, l := range tc.logs {
-				wantCost += Cost(l)
-			}
+	check := func(name string, mixed bool, currency string, wantCost float64, logs ...models.ChatLog) {
+		t.Run(name, func(t *testing.T) {
+			res := hourlyStats(logs...)
+			requireStat(t, "MixedCurrency", res.KPI.MixedCurrency, mixed)
+			requireStat(t, "Currency", res.KPI.Currency, currency)
 			requireStatNear(t, "KPI.Cost 应保留既有数值", res.KPI.Cost, wantCost, 1e-12)
 
-			refLogs := append([]models.ChatLog(nil), tc.logs...)
+			refLogs := slices.Clone(logs)
 			for i := range refLogs {
-				refLogs[i].Currency = tc.wantCurrency
+				refLogs[i].Currency = currency
 			}
 			ref := hourlyStats(refLogs...)
 			if ref.KPI.MixedCurrency {
@@ -468,6 +407,15 @@ func TestAggregateMixedCurrency(t *testing.T) {
 			}
 		})
 	}
+	check("全空零成本", false, "", 0, mk(1, "", false), mk(2, "", false))
+	check("全空但有非零成本仍不混币且 Currency 为空", false, "", 0.00573, mk(1, "", true), mk(2, "", false))
+	check("空串零成本不影响同币种判断", false, "CNY", 0.00573, mk(1, "", false), mk(2, "CNY", true))
+	check("同一非空币种不混币", false, "CNY", 0.01146, mk(1, "CNY", true), mk(2, "CNY", true))
+	check("空串非零成本在前遇 CNY 标记混币", true, "CNY", 0.01146, mk(1, "", true), mk(2, "CNY", true))
+	check("USD 在前遇空串非零成本标记混币", true, "USD", 0.01146, mk(1, "USD", true), mk(2, "", true))
+	check("不同已知币种标记混币", true, "CNY", 0.01719, mk(1, "CNY", true), mk(2, "USD", true), mk(3, "CNY", true))
+	check("未知非零币种与已知混用标记混币", true, "CNY", 0.01146, mk(1, "CNY", true), mk(2, "JPY", true))
+	check("单一未知非零币种不混币", false, "JPY", 0.01146, mk(1, "JPY", true), mk(2, "JPY", true))
 }
 
 func TestKPIMixedCurrencyJSONTag(t *testing.T) {
@@ -481,11 +429,10 @@ func TestKPIMixedCurrencyJSONTag(t *testing.T) {
 
 func TestAggregateSuccessRateZeroDenominator(t *testing.T) {
 	t.Parallel()
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		logAt(1, time.Now(), consts.StatusRunning),
 		logAt(2, time.Now(), consts.StatusRunning),
-	}
-	res := hourlyStats(logs...)
+	)
 
 	requireStat(t, "Finished", res.KPI.Finished, 0)
 	requireStat(t, "无已完成请求时的成功率", res.KPI.SuccessRate, 0)
@@ -519,22 +466,16 @@ func TestAggregateTrendBuckets(t *testing.T) {
 	t.Parallel()
 	base := statsBaseTime()
 	mk := func(offset time.Duration, status string, tokens int64, tps float64, fc time.Duration) models.ChatLog {
-		l := logAt(1, base.Add(offset), status)
-		l.TotalTokens = tokens
-		l.PromptTokens = tokens / 2
-		l.CompletionTokens = tokens - l.PromptTokens
-		l.Tps = tps
-		l.FirstChunkTime = fc
+		l := timedLog(1, base.Add(offset), status, tps, fc)
+		l.Usage = statsUsage(tokens/2, 0, tokens-tokens/2)
 		return l
 	}
 
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		mk(0, consts.StatusSuccess, 100, 10, 100*time.Millisecond),
 		mk(time.Minute, consts.StatusError, 50, 0, 0),
 		mk(2*time.Hour+2*time.Minute, consts.StatusSuccess, 200, 20, 300*time.Millisecond),
-	}
-
-	res := hourlyStats(logs...)
+	)
 
 	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 2, 0, 1)
 	first := res.Trend[0]
@@ -558,47 +499,34 @@ func TestAggregateTrendCostPinnedByThreeTierPricing(t *testing.T) {
 	l.PromptTokens = 1000
 	l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 400}
 	l.CompletionTokens = 200
-	l.InputPrice = 3
-	l.CacheReadPrice = 0.3
-	l.OutputPrice = 15
+	setStatsRates(&l, 3, 0.3, 15)
 
-	res := AggregateWithBucket([]models.ChatLog{l}, StatsFilter{}, time.Hour)
-	if len(res.Trend) != 1 {
-		t.Fatalf("应只有 1 个桶，实得 %d", len(res.Trend))
-	}
+	res := hourlyStats(l)
+	requireStat(t, "趋势桶数", len(res.Trend), 1)
 	want := (600*3 + 400*0.3 + 200*15) / 1e6 // = 0.00522
 	requireStatNear(t, "桶 Cost（三档计价）", res.Trend[0].Cost, want, 1e-12)
-	if res.KPI.Currency != "CNY" {
-		t.Fatalf("KPI.Currency 应为 CNY，实得 %q", res.KPI.Currency)
-	}
+	requireStat(t, "KPI.Currency", res.KPI.Currency, "CNY")
 }
 
 func TestAggregateGroupsSortedByTotalThenName(t *testing.T) {
 	t.Parallel()
 	base := time.Now()
 	mk := func(name, provider string, status string) models.ChatLog {
-		l := logAt(1, base, status)
+		l := timedLog(1, base, status, 5, 200*time.Millisecond)
 		l.Name = name
 		l.ProviderName = provider
-		l.PromptTokens = 100
-		l.CompletionTokens = 20
-		l.TotalTokens = 120
-		l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 10}
-		l.Tps = 5
-		l.FirstChunkTime = 200 * time.Millisecond
+		l.Usage = statsUsage(100, 10, 20)
 		l.ProxyTime = 400 * time.Millisecond
 		return l
 	}
 
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		mk("beta", "p1", consts.StatusSuccess),
 		mk("beta", "p1", consts.StatusError),
 		mk("alpha", "p2", consts.StatusSuccess),
 		mk("alpha", "p2", consts.StatusSuccess),
 		mk("gamma", "p3", consts.StatusRunning),
-	}
-
-	res := hourlyStats(logs...)
+	)
 
 	requireStat(t, "分组数", len(res.ByName), 3)
 	for i, name := range []string{"alpha", "beta", "gamma"} {
@@ -638,22 +566,20 @@ func requireJointGroup(t *testing.T, groups []GroupStat, model, provider string)
 	return GroupStat{}
 }
 
+func namedProviderLog(at time.Time, name, provider string, tps float64, first time.Duration) models.ChatLog {
+	l := timedLog(1, at, consts.StatusSuccess, tps, first)
+	l.Name, l.ProviderModel, l.ProviderName = name, name+"-v1", provider
+	return l
+}
+
 func TestAggregateByNameProvider(t *testing.T) {
 	t.Parallel()
 	base := time.Now()
-	mk := func(name, provider string, tps float64, fc time.Duration) models.ChatLog {
-		l := logAt(1, base, consts.StatusSuccess)
-		l.Name, l.ProviderModel, l.ProviderName = name, name+"-v1", provider
-		l.Tps = tps
-		l.FirstChunkTime = fc
-		return l
-	}
-
 	logs := []models.ChatLog{
-		mk("claude", "快上游", 40, 300*time.Millisecond),
-		mk("claude", "快上游", 60, 500*time.Millisecond),
-		mk("claude", "慢上游", 10, 3*time.Second),
-		mk("gpt", "快上游", 5, time.Second),
+		namedProviderLog(base, "claude", "快上游", 40, 300*time.Millisecond),
+		namedProviderLog(base, "claude", "快上游", 60, 500*time.Millisecond),
+		namedProviderLog(base, "claude", "慢上游", 10, 3*time.Second),
+		namedProviderLog(base, "gpt", "快上游", 5, time.Second),
 	}
 	res := hourlyStats(logs...)
 	joint := res.ByModelProvider
@@ -670,7 +596,7 @@ func TestAggregateByNameProvider(t *testing.T) {
 
 	logs[0].ProviderModel = "claude-sonnet-4"
 	logs[1].ProviderModel = "claude-sonnet-4-5"
-	reRouted := AggregateWithBucket(logs[:2], StatsFilter{}, time.Hour)
+	reRouted := hourlyStats(logs[:2]...)
 	requireGroupTotals(t, "同一请求名下的不同上游模型", reRouted.ByModelProvider, map[string]int64{"claude · 快上游": 2})
 }
 
@@ -680,18 +606,16 @@ func TestAggregateByProviderModel(t *testing.T) {
 	mk := func(providerModel, provider string, total int64) models.ChatLog {
 		l := logAt(1, base, consts.StatusSuccess)
 		l.ProviderModel, l.ProviderName = providerModel, provider
-		l.TotalTokens = total
-		l.PromptTokens = total
+		l.Usage = statsUsage(total, 0, 0)
 		return l
 	}
 
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		mk("gpt-4o", "openai", 10),
 		mk("gpt-4o-mini", "openai", 20),
 		mk("claude-sonnet", "anthropic", 40),
 		mk("claude-sonnet", "proxy-a", 80),
-	}
-	res := hourlyStats(logs...)
+	)
 
 	requireStat(t, "模型供应商分组数", len(res.ByProviderModel), 4)
 	joint := requireJointGroup(t, res.ByProviderModel, "claude-sonnet", "anthropic")
@@ -768,15 +692,11 @@ func TestAggregateModelProviderFieldsOnlyOnJoint(t *testing.T) {
 
 func TestAggregateJointLabelDashesEmptyParts(t *testing.T) {
 	t.Parallel()
-	var logs []models.ChatLog
-	for _, tc := range []struct{ name, provider string }{
-		{"", "p"},
-		{"m", ""},
-		{"", ""},
-	} {
-		l := logAt(1, statsBaseTime(), consts.StatusSuccess)
-		l.Name, l.ProviderName, l.ProviderModel = tc.name, tc.provider, tc.name+"-v1"
-		logs = append(logs, l)
+	base := statsBaseTime()
+	logs := []models.ChatLog{
+		namedProviderLog(base, "", "p", 0, 0),
+		namedProviderLog(base, "m", "", 0, 0),
+		namedProviderLog(base, "", "", 0, 0),
 	}
 	requireGroupTotals(t, "空名联合分组", hourlyStats(logs...).ByModelProvider, map[string]int64{
 		"- · p": 1,
@@ -796,7 +716,7 @@ func TestAggregateByKeyLabels(t *testing.T) {
 	b := logAt(2, time.Now(), consts.StatusSuccess)
 	b.AuthKeyID = 42
 
-	res := AggregateWithBucket([]models.ChatLog{a, b}, StatsFilter{}, time.Hour)
+	res := hourlyStats(a, b)
 
 	requireGroupTotals(t, "AuthKeyID 0 和 42", res.ByKey, map[string]int64{"admin": 1, "42": 1})
 }
@@ -812,18 +732,14 @@ func TestAggregateErrors(t *testing.T) {
 		return l
 	}
 
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		mkErr(1, base, "p1", "gpt", `status: 429, body: rate limited`),
 		mkErr(2, base, "p2", "claude", `status: 429, body: rate limited`),
 		mkErr(3, base.Add(time.Hour), "p1", "gpt", `status: 402, body: insufficient balance`),
 		logAt(4, base, consts.StatusSuccess),
-	}
+	)
 
-	res := hourlyStats(logs...)
-
-	if len(res.Errors) != 2 {
-		t.Fatalf("应有 2 个错误类别，实得 %d", len(res.Errors))
-	}
+	requireStat(t, "错误类别数", len(res.Errors), 2)
 	first, second := res.Errors[0], res.Errors[1]
 	requireStat(t, "按数量降序的首个错误码", first.Code, "429")
 	requireStat(t, "429 数量", first.Count, 2)
@@ -844,40 +760,31 @@ func TestAggregateErrors(t *testing.T) {
 func TestAggregateErrorTrendObservedWindow(t *testing.T) {
 	t.Parallel()
 	base := statsBaseTime()
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		logAt(1, base.Add(4*time.Hour), consts.StatusSuccess),
 		logAt(2, base.Add(3*time.Hour), consts.StatusError),
 		logAt(3, base.Add(2*time.Hour), consts.StatusRunning),
 		logAt(4, base.Add(time.Hour), consts.StatusError),
 		logAt(5, base, consts.StatusSuccess),
-	}
-	res := hourlyStats(logs...)
+	)
 	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 1, 1, 1, 1, 1)
 	want := []TrendPoint{
 		{Ts: base.Add(time.Hour).UnixMilli(), Error: 1},
 		{Ts: base.Add(2 * time.Hour).UnixMilli()},
 		{Ts: base.Add(3 * time.Hour).UnixMilli(), Error: 1},
 	}
-	if !slices.Equal(res.ErrorTrend, want) {
-		t.Fatalf("错误趋势只补首末错误之间的空桶：期望 %+v，实得 %+v", want, res.ErrorTrend)
-	}
+	requireStat(t, "错误趋势只补首末错误之间的空桶", res.ErrorTrend, want)
 }
 
 func TestAggregateErrorSampleCap(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		n       int
-		message string
-		groups  int
-	}{
-		{10, "status: 500, body: boom", 1},
-		{7, "status: 429, body: rate limited", topGroupLimit},
-	} {
-		logs := make([]models.ChatLog, tc.n)
+	check := func(n int, message string, distinct bool, wantGroups int) {
+		t.Helper()
+		logs := make([]models.ChatLog, n)
 		for i := range logs {
 			l := logAt(uint(i+1), statsBaseTime(), consts.StatusError)
-			l.Error = tc.message
-			if tc.groups > 1 {
+			l.Error = message
+			if distinct {
 				l.ProviderName = fmt.Sprintf("prov-%d", i+1)
 				l.ProviderModel = fmt.Sprintf("model-%d", i+1)
 				l.Name = l.ProviderModel
@@ -886,11 +793,13 @@ func TestAggregateErrorSampleCap(t *testing.T) {
 		}
 		groups := hourlyStats(logs...).Errors
 		requireStat(t, "错误类别数", len(groups), 1)
-		requireStat(t, "错误计数", groups[0].Count, int64(tc.n))
+		requireStat(t, "错误计数", groups[0].Count, int64(n))
 		requireStat(t, "样本上限", len(groups[0].Samples), maxErrorSamples)
-		requireStat(t, "受影响供应商数", len(groups[0].Providers), tc.groups)
-		requireStat(t, "受影响模型数", len(groups[0].Models), tc.groups)
+		requireStat(t, "受影响供应商数", len(groups[0].Providers), wantGroups)
+		requireStat(t, "受影响模型数", len(groups[0].Models), wantGroups)
 	}
+	check(10, "status: 500, body: boom", false, 1)
+	check(7, "status: 429, body: rate limited", true, topGroupLimit)
 }
 
 func TestAggregateErrorsSameCountStableByCode(t *testing.T) {
@@ -916,16 +825,12 @@ func TestAggregateLatency(t *testing.T) {
 	base := time.Now()
 	logs := make([]models.ChatLog, 0, 12)
 	for i := 1; i <= 10; i++ {
-		l := logAt(uint(i), base, consts.StatusSuccess)
-		l.FirstChunkTime = time.Duration(i*100) * time.Millisecond
-		l.Tps = float64(i * 10)
+		l := timedLog(uint(i), base, consts.StatusSuccess, float64(i*10), time.Duration(i*100)*time.Millisecond)
 		l.ProxyTime = time.Duration(i) * time.Second
 		logs = append(logs, l)
 	}
 	for i := 11; i <= 12; i++ {
-		l := logAt(uint(i), base, consts.StatusError)
-		l.FirstChunkTime = 9 * time.Second
-		l.Tps = 999
+		l := timedLog(uint(i), base, consts.StatusError, 999, 9*time.Second)
 		l.ProxyTime = 9 * time.Second
 		logs = append(logs, l)
 	}
@@ -993,21 +898,18 @@ func TestAggregateKPILatencyBounded(t *testing.T) {
 	requireStat(t, "小样本 KPI P95", hourlyStats(small...).Latency.FirstChunk.P95, 0.95)
 	logs := firstChunkLogs(50_000, func(i int) int { return i%3000 + 1 })
 	a := newStatsAccumulator(StatsFilter{}, time.Hour)
-	samples := make([]float64, len(logs))
 	for i := range logs {
 		a.add(&logs[i])
-		samples[i] = float64(logs[i].FirstChunkTime.Milliseconds())
 	}
 	for _, pool := range []reservoirP95{a.byName.item(logs[0].Name).p95Samples, a.first.res} {
 		requireStat(t, "采样 seen", pool.seen, len(logs))
 		requireStat(t, "采样上限", len(pool.sample), reservoirP95K)
 	}
-	SortFloats(samples)
-	exact := Percentile(samples, 0.95)
+	const exactP95Millis = 2844.0
 	res := a.result(StatsFilter{}, false)
 	fc := res.Latency.FirstChunk
 	requireStat(t, "全量直方图", fc.Histogram.Total, int64(len(logs)))
-	requireStatNear(t, "分组 P95", res.ByName[0].P95FirstChunkMs, exact, exact*0.1)
+	requireStatNear(t, "分组 P95", res.ByName[0].P95FirstChunkMs, exactP95Millis, exactP95Millis*0.1)
 	requireStatNear(t, "KPI P95", fc.P95, 2.8505, 2.8505*0.1)
 }
 
@@ -1024,22 +926,18 @@ func TestAggregateLeaderboards(t *testing.T) {
 	t.Parallel()
 	base := statsBaseTime()
 	mk := func(id uint, offset time.Duration, status string, tps float64, fc time.Duration) models.ChatLog {
-		l := logAt(id, base.Add(offset), status)
-		l.Tps = tps
-		l.FirstChunkTime = fc
+		l := timedLog(id, base.Add(offset), status, tps, fc)
 		l.CompletionTokens = 123
 		l.PromptTokens = 456
 		return l
 	}
 
-	logs := []models.ChatLog{
+	res := hourlyStats(
 		mk(1, 0, consts.StatusSuccess, 10, 300*time.Millisecond),
 		mk(2, time.Minute, consts.StatusSuccess, 50, 100*time.Millisecond),
 		mk(3, 2*time.Minute, consts.StatusSuccess, 30, 200*time.Millisecond),
 		mk(4, 3*time.Minute, consts.StatusError, 999, 900*time.Millisecond),
-	}
-
-	res := hourlyStats(logs...)
+	)
 
 	requireLeaderboardIDs(t, "成功请求 TPS 降序", res.TopTps, 2, 3, 1)
 	requireLeaderboardIDs(t, "首包耗时降序", res.Slowest, 1, 3, 2)
@@ -1061,24 +959,22 @@ func TestAggregateLeaderboardTieOrder(t *testing.T) {
 	for i := range increasing {
 		increasing[i] = float64(i + 1)
 	}
-	for _, tc := range []struct {
-		scores []float64
-		want   []uint
-	}{
-		{increasing, []uint{25, 24, 23, 22, 21, 20, 19, 18, 17, 16}},
-		{[]float64{5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 1, 3}, []uint{5, 6, 7, 8, 9, 10, 1, 2, 3, 4}},
-		{[]float64{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}, firstK},
-	} {
-		logs := make([]models.ChatLog, len(tc.scores))
-		for i, score := range tc.scores {
+	check := func(scores []float64, want []uint) {
+		t.Helper()
+		logs := make([]models.ChatLog, len(scores))
+		for i, score := range scores {
 			logs[i] = logAt(uint(i+1), base.Add(time.Duration(i+1)*time.Second), consts.StatusSuccess)
 			logs[i].Tps = score
 		}
 		res := hourlyStats(logs...)
 		requireStat(t, "TPS 榜上限", len(res.TopTps), leaderboardLimit)
-		requireLeaderboardIDs(t, "TPS 并列", res.TopTps, tc.want...)
+		requireLeaderboardIDs(t, "TPS 并列", res.TopTps, want...)
 		requireLeaderboardIDs(t, "首包并列", res.Slowest, firstK...)
 	}
+	check(increasing, []uint{25, 24, 23, 22, 21, 20, 19, 18, 17, 16})
+	check([]float64{5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 1, 3}, []uint{5, 6, 7, 8, 9, 10, 1, 2, 3, 4})
+	check([]float64{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}, firstK)
+
 	errors := make([]models.ChatLog, 12)
 	for i := range errors {
 		errors[i] = logAt(uint(i+1), base, consts.StatusError)
@@ -1154,42 +1050,31 @@ func requireHourlyTotals(t *testing.T, points []TrendPoint, start int64, totals 
 
 func TestNormalizeTrendSeries(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		in     []TrendPoint
-		bucket time.Duration
-	}{
-		{"空切片原样返回", nil, time.Hour},
-		{"bucket<=0 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 0},
-		{"桶宽不足 1ms 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 500 * time.Microsecond},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeTrendSeries(slices.Clone(tc.in), tc.bucket, 0, 0)
-			requireStat(t, tc.name, got, tc.in)
+	unchanged := func(name string, in []TrendPoint, bucket time.Duration) {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeTrendSeries(slices.Clone(in), bucket, 0, 0)
+			requireStat(t, name, got, in)
 		})
 	}
+	unchanged("空切片原样返回", nil, time.Hour)
+	unchanged("bucket<=0 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 0)
+	unchanged("桶宽不足 1ms 原样返回", []TrendPoint{{Ts: 1}, {Ts: 2}}, 500*time.Microsecond)
 
 	step := time.Hour.Milliseconds()
 	point := func(hour, total int64) TrendPoint {
 		return TrendPoint{Ts: hour * step, Total: total}
 	}
-	for _, tc := range []struct {
-		name                  string
-		in                    []TrendPoint
-		start, end, wantStart int64
-		totals                []int64
-	}{
-		{"中间补齐", []TrendPoint{point(0, 1), point(3, 2)}, 0, 0, 0, []int64{1, 0, 0, 2}},
-		{"相邻", []TrendPoint{point(0, 0), point(1, 0)}, 0, 0, 0, []int64{0, 0}},
-		{"两端补齐", []TrendPoint{point(10, 1), point(12, 1)}, 8 * step, 14 * step, 8 * step, []int64{0, 0, 1, 0, 1, 0, 0}},
-		{"收窄不丢数据", []TrendPoint{point(10, 1), point(12, 2)}, 11 * step, 12 * step, 10 * step, []int64{1, 0, 2}},
-		{"错位对齐", []TrendPoint{point(10, 1)}, 9*step - 1, 10 * step, 9 * step, []int64{0, 1}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeTrendSeries(tc.in, time.Hour, tc.start, tc.end)
-			requireHourlyTotals(t, got, tc.wantStart, tc.totals...)
+	check := func(name string, in []TrendPoint, start, end, wantStart int64, totals []int64) {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeTrendSeries(in, time.Hour, start, end)
+			requireHourlyTotals(t, got, wantStart, totals...)
 		})
 	}
+	check("中间补齐", []TrendPoint{point(0, 1), point(3, 2)}, 0, 0, 0, []int64{1, 0, 0, 2})
+	check("相邻", []TrendPoint{point(0, 0), point(1, 0)}, 0, 0, 0, []int64{0, 0})
+	check("两端补齐", []TrendPoint{point(10, 1), point(12, 1)}, 8*step, 14*step, 8*step, []int64{0, 0, 1, 0, 1, 0, 0})
+	check("收窄不丢数据", []TrendPoint{point(10, 1), point(12, 2)}, 11*step, 12*step, 10*step, []int64{1, 0, 2})
+	check("错位对齐", []TrendPoint{point(10, 1)}, 9*step-1, 10*step, 9*step, []int64{0, 1})
 }
 
 func TestFillTrendWindow(t *testing.T) {
@@ -1332,31 +1217,25 @@ func computeTestStats(t *testing.T, f StatsFilter, wantTruncated bool) *StatsRes
 }
 
 func TestLoadChatLogsNewestFirst(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		rows    int
-		limit   int
-		wantIDs []uint
-	}{
-		{"无筛选按 created_at 倒序", 3, StatsScanLimit, []uint{3, 2, 1}},
-		{"截断保留最新记录", 4, 2, []uint{4, 3}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	check := func(name string, rows, limit int, truncated bool, wantIDs ...uint) {
+		t.Run(name, func(t *testing.T) {
 			setupStatsDB(t)
-			setStatsScanLimit(t, tc.limit)
+			setStatsScanLimit(t, limit)
 			base := statsBaseTime()
-			for i := 1; i <= tc.rows; i++ {
+			for i := 1; i <= rows; i++ {
 				insertStatsLogs(t, logAt(uint(i), base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess))
 			}
-			logs := loadStatsLogs(t, StatsFilter{}, tc.rows > tc.limit)
-			requireStat(t, "返回日志数", len(logs), len(tc.wantIDs))
-			for i, id := range tc.wantIDs {
+			logs := loadStatsLogs(t, StatsFilter{}, truncated)
+			requireStat(t, "返回日志数", len(logs), len(wantIDs))
+			for i, id := range wantIDs {
 				if logs[i].ID != id || (i > 0 && !logs[i-1].CreatedAt.After(logs[i].CreatedAt)) {
-					t.Fatalf("按 created_at 倒序期望 ID %v，第 %d 行实得 ID %d 时间 %v", tc.wantIDs, i+1, logs[i].ID, logs[i].CreatedAt)
+					t.Fatalf("按 created_at 倒序期望 ID %v，第 %d 行实得 ID %d 时间 %v", wantIDs, i+1, logs[i].ID, logs[i].CreatedAt)
 				}
 			}
 		})
 	}
+	check("无筛选按 created_at 倒序", 3, StatsScanLimit, false, 3, 2, 1)
+	check("截断保留最新记录", 4, 2, true, 4, 3)
 }
 
 func TestLoadChatLogsFilters(t *testing.T) {
@@ -1369,50 +1248,40 @@ func TestLoadChatLogsFilters(t *testing.T) {
 	}
 	insertStatsLogs(t, seed...)
 
-	tests := []struct {
-		name  string
-		f     StatsFilter
-		wantN int
-	}{
-		{name: "按状态", f: StatsFilter{Statuses: []string{consts.StatusError}}, wantN: 1},
-		{name: "按状态多值", f: StatsFilter{Statuses: []string{consts.StatusError, consts.StatusRunning}}, wantN: 2},
-		{name: "按供应商精确", f: StatsFilter{Providers: []string{"prov-a"}}, wantN: 2},
-		{name: "按供应商多值（OR）", f: StatsFilter{Providers: []string{"prov-a", "prov-b"}}, wantN: 3},
-		{name: "按模型精确", f: StatsFilter{Models: []string{"m-b"}}, wantN: 1},
-		{name: "按请求名精确", f: StatsFilter{Names: []string{"gpt-4o"}}, wantN: 2},
-		{name: "按 UA 精确", f: StatsFilter{UserAgents: []string{"ua-b"}}, wantN: 1},
-		{name: "供应商前缀不命中", f: StatsFilter{Providers: []string{"prov"}}, wantN: 0},
-		{name: "模型前缀不命中", f: StatsFilter{Models: []string{"m"}}, wantN: 0},
-		{name: "请求名前缀不命中", f: StatsFilter{Names: []string{"gpt"}}, wantN: 0},
-		{name: "UA 前缀不命中", f: StatsFilter{UserAgents: []string{"ua"}}, wantN: 0},
-		{name: "按 KeyID", f: StatsFilter{KeyIDs: []uint{2}}, wantN: 1},
-		{name: "按 KeyID 多值", f: StatsFilter{KeyIDs: []uint{2, 0}}, wantN: 2},
-		{name: "按窗口 From", f: StatsFilter{From: base.Add(150 * time.Second)}, wantN: 1},
-		{name: "按窗口 To（右开）", f: StatsFilter{To: base.Add(2 * time.Minute)}, wantN: 1},
-		{name: "按窗口 From+To", f: StatsFilter{From: base.Add(90 * time.Second), To: base.Add(150 * time.Second)}, wantN: 1},
-		{name: "混合筛选无结果", f: StatsFilter{Providers: []string{"prov-a"}, Statuses: []string{consts.StatusError}}, wantN: 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			logs := loadStatsLogs(t, tc.f, false)
-			requireStat(t, "匹配日志数", len(logs), tc.wantN)
-			requireStat(t, "内存筛选", Aggregate(seed, tc.f).KPI.Total, int64(tc.wantN))
+	check := func(name string, filter StatsFilter, want int) {
+		t.Run(name, func(t *testing.T) {
+			logs := loadStatsLogs(t, filter, false)
+			requireStat(t, "匹配日志数", len(logs), want)
+			requireStat(t, "内存筛选", Aggregate(seed, filter).KPI.Total, int64(want))
 		})
 	}
+	check("按状态", StatsFilter{Statuses: []string{consts.StatusError}}, 1)
+	check("按状态多值", StatsFilter{Statuses: []string{consts.StatusError, consts.StatusRunning}}, 2)
+	check("按供应商精确", StatsFilter{Providers: []string{"prov-a"}}, 2)
+	check("按供应商多值（OR）", StatsFilter{Providers: []string{"prov-a", "prov-b"}}, 3)
+	check("按模型精确", StatsFilter{Models: []string{"m-b"}}, 1)
+	check("按请求名精确", StatsFilter{Names: []string{"gpt-4o"}}, 2)
+	check("按 UA 精确", StatsFilter{UserAgents: []string{"ua-b"}}, 1)
+	check("供应商前缀不命中", StatsFilter{Providers: []string{"prov"}}, 0)
+	check("模型前缀不命中", StatsFilter{Models: []string{"m"}}, 0)
+	check("请求名前缀不命中", StatsFilter{Names: []string{"gpt"}}, 0)
+	check("UA 前缀不命中", StatsFilter{UserAgents: []string{"ua"}}, 0)
+	check("按 KeyID", StatsFilter{KeyIDs: []uint{2}}, 1)
+	check("按 KeyID 多值", StatsFilter{KeyIDs: []uint{2, 0}}, 2)
+	check("按窗口 From", StatsFilter{From: base.Add(150 * time.Second)}, 1)
+	check("按窗口 To（右开）", StatsFilter{To: base.Add(2 * time.Minute)}, 1)
+	check("按窗口 From+To", StatsFilter{From: base.Add(90 * time.Second), To: base.Add(150 * time.Second)}, 1)
+	check("混合筛选无结果", StatsFilter{Providers: []string{"prov-a"}, Statuses: []string{consts.StatusError}}, 0)
 }
 
 func TestComputeStats(t *testing.T) {
 	setupStatsDB(t)
 	base := statsBaseTime()
 	ok := logAt(1, base, consts.StatusSuccess)
-	ok.PromptTokens = 100
-	ok.CompletionTokens = 50
-	ok.TotalTokens = 150
+	ok.Usage = statsUsage(100, 0, 50)
 	ok.InputPrice = 1
 	bad := logAt(2, base.Add(time.Minute), consts.StatusError)
 	bad.Error = `status: 429, body: rate limited`
-	bad.Currency = "CNY"
 
 	insertStatsLogs(t, ok, bad)
 	res := computeTestStats(t, StatsFilter{}, false)
@@ -1462,6 +1331,7 @@ func TestComputeStatsPropagatesDBError(t *testing.T) {
 
 func setupStatsKeys(t *testing.T, keys ...models.AuthKey) []models.AuthKey {
 	t.Helper()
+	setupStatsDB(t)
 	requireNoError(t, models.DB.AutoMigrate(&models.AuthKey{}))
 	for i := range keys {
 		requireNoError(t, models.DB.Create(&keys[i]).Error)
@@ -1469,46 +1339,46 @@ func setupStatsKeys(t *testing.T, keys ...models.AuthKey) []models.AuthKey {
 	return keys
 }
 
+func resolvedKeyGroups(t *testing.T, groups []GroupStat) []GroupStat {
+	t.Helper()
+	res := StatsResult{ByKey: groups}
+	resolveKeyGroups(t.Context(), &res)
+	return res.ByKey
+}
+
 func TestResolveKeyGroups(t *testing.T) {
-	setupStatsDB(t)
-	ctx := t.Context()
 	keys := setupStatsKeys(t,
 		models.AuthKey{Name: "  前端项目  ", Key: "k1"}, // 带空白，应被 trim
 		models.AuthKey{Name: "后端项目", Key: "k2"},
 		models.AuthKey{Name: "   ", Key: "k3"}, // 空名，应保留 ID
 	)
-	blank := keyLabel(keys[2].ID)
-	res := StatsResult{ByKey: []GroupStat{
+	blank := fmt.Sprint(keys[2].ID)
+	groups := resolvedKeyGroups(t, []GroupStat{
 		{Name: "admin"},
 		{Name: "-"},
-		{Name: keyLabel(keys[0].ID)},
+		{Name: fmt.Sprint(keys[0].ID)},
 		{Name: blank},
 		{Name: "999999"},
-	}}
-	resolveKeyGroups(ctx, &res)
-	requireGroupTotals(t, "密钥解析", res.ByKey, map[string]int64{
+	})
+	requireGroupTotals(t, "密钥解析", groups, map[string]int64{
 		"admin": 0, "-": 0, "前端项目": 0, blank: 0, "999999": 0,
 	})
 }
 
 func TestResolveKeyGroupsNoIDs(t *testing.T) {
 	setupStatsDB(t)
-	res := StatsResult{ByKey: []GroupStat{{Name: "admin"}, {Name: "-"}}}
-	resolveKeyGroups(t.Context(), &res)
-	requireStat(t, "无数字 ID 保持顺序", res.ByKey, []GroupStat{{Name: "admin"}, {Name: "-"}})
+	groups := resolvedKeyGroups(t, []GroupStat{{Name: "admin"}, {Name: "-"}})
+	requireStat(t, "无数字 ID 保持顺序", groups, []GroupStat{{Name: "admin"}, {Name: "-"}})
 }
 
 func TestResolveKeyGroupsQueryErrorKeepsIDs(t *testing.T) {
-	setupStatsDB(t)
 	setupStatsKeys(t)
 	requireNoError(t, models.DB.Exec("DROP TABLE auth_keys").Error)
-	res := StatsResult{ByKey: []GroupStat{{Name: "7"}}}
-	resolveKeyGroups(t.Context(), &res)
-	requireStat(t, "查询失败保留 ID", res.ByKey, []GroupStat{{Name: "7"}})
+	groups := resolvedKeyGroups(t, []GroupStat{{Name: "7"}})
+	requireStat(t, "查询失败保留 ID", groups, []GroupStat{{Name: "7"}})
 }
 
 func TestComputeStatsResolvesKeyGroups(t *testing.T) {
-	setupStatsDB(t)
 	keys := setupStatsKeys(t, models.AuthKey{Name: "报表项目", Key: "sk-test"})
 	l := logAt(1, time.Now(), consts.StatusSuccess)
 	l.AuthKeyID = keys[0].ID
@@ -1521,31 +1391,28 @@ func TestComputeStatsResolvesKeyGroups(t *testing.T) {
 }
 
 func TestResolveKeyGroupsMergesSameName(t *testing.T) {
-	setupStatsDB(t)
-	ctx := t.Context()
 
 	keys := setupStatsKeys(t,
 		models.AuthKey{Name: "同一项目", Key: "k-a"},
 		models.AuthKey{Name: "同一项目", Key: "k-b"},
 	)
 
-	res := &StatsResult{ByKey: []GroupStat{
+	groups := resolvedKeyGroups(t, []GroupStat{
 		{
-			Name:  keyLabel(keys[0].ID),
+			Name:  fmt.Sprint(keys[0].ID),
 			Total: 3, Success: 2, Error: 1, Prompt: 100, Completion: 10,
 			TotalTokens: 110, Cached: 40, Retries: 1, Cost: 1.5,
 			AvgTps: 10, AvgFirstChunkMs: 100, AvgProxyMs: 200, MaxTps: 30, P95FirstChunkMs: 300,
 		},
 		{
-			Name:  keyLabel(keys[1].ID),
+			Name:  fmt.Sprint(keys[1].ID),
 			Total: 5, Success: 4, Error: 1, Prompt: 300, Completion: 30,
 			TotalTokens: 330, Cached: 60, Retries: 2, Cost: 2.5,
 			AvgTps: 20, AvgFirstChunkMs: 200, AvgProxyMs: 400, MaxTps: 50, P95FirstChunkMs: 250,
 		},
-	}}
-	resolveKeyGroups(ctx, res)
+	})
 
-	requireStat(t, "同名分组合并", res.ByKey, []GroupStat{{
+	requireStat(t, "同名分组合并", groups, []GroupStat{{
 		Name: "同一项目", Total: 8, Success: 6, Error: 2, SuccessRate: 75,
 		Prompt: 400, Completion: 40, TotalTokens: 440, Cached: 100, CacheHitRate: 25,
 		Retries: 3, Cost: 4, MaxTps: 50, P95FirstChunkMs: 300,
@@ -1554,21 +1421,18 @@ func TestResolveKeyGroupsMergesSameName(t *testing.T) {
 }
 
 func TestResolveKeyGroupsKeepsDistinctNames(t *testing.T) {
-	setupStatsDB(t)
-	ctx := t.Context()
 
 	keys := setupStatsKeys(t,
 		models.AuthKey{Name: "甲项目", Key: "k0"},
 		models.AuthKey{Name: "乙项目", Key: "k1"},
 	)
 
-	res := &StatsResult{ByKey: []GroupStat{
-		{Name: keyLabel(keys[0].ID), Total: 1},
-		{Name: keyLabel(keys[1].ID), Total: 2},
-	}}
-	resolveKeyGroups(ctx, res)
+	groups := resolvedKeyGroups(t, []GroupStat{
+		{Name: fmt.Sprint(keys[0].ID), Total: 1},
+		{Name: fmt.Sprint(keys[1].ID), Total: 2},
+	})
 
-	requireStat(t, "不同项目按总量排序", res.ByKey, []GroupStat{
+	requireStat(t, "不同项目按总量排序", groups, []GroupStat{
 		{Name: "乙项目", Total: 2},
 		{Name: "甲项目", Total: 1},
 	})
@@ -1576,24 +1440,17 @@ func TestResolveKeyGroupsKeepsDistinctNames(t *testing.T) {
 
 func TestWeightedMean(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name           string
-		a, b           float64
-		aCount, bCount int64
-		want           float64
-	}{
-		{name: "等权", a: 10, b: 20, aCount: 1, bCount: 1, want: 15},
-		{name: "按计数加权", a: 10, b: 20, aCount: 1, bCount: 3, want: 17.5},
-		{name: "b 计数为 0 时取 a", a: 7, b: 99, aCount: 5, bCount: 0, want: 7},
-		{name: "a 计数为 0 时取 b", a: 99, b: 7, aCount: 0, bCount: 5, want: 7},
-		{name: "两组都为 0 时返回 0 而非 NaN", a: 5, b: 5, aCount: 0, bCount: 0, want: 0},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := weightedMean(tc.a, tc.aCount, tc.b, tc.bCount)
-			requireStatNear(t, "weightedMean", got, tc.want, 1e-9)
+	check := func(name string, a, b float64, aCount, bCount int64, want float64) {
+		t.Run(name, func(t *testing.T) {
+			got := weightedMean(a, aCount, b, bCount)
+			requireStatNear(t, "weightedMean", got, want, 1e-9)
 		})
 	}
+	check("等权", 10, 20, 1, 1, 15)
+	check("按计数加权", 10, 20, 1, 3, 17.5)
+	check("b 计数为 0 时取 a", 7, 99, 5, 0, 7)
+	check("a 计数为 0 时取 b", 99, 7, 0, 5, 7)
+	check("两组都为 0 时返回 0 而非 NaN", 5, 5, 0, 0, 0)
 }
 
 func TestMergeGroupStatsTakesLargerMaxima(t *testing.T) {

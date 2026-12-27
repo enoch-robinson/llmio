@@ -34,7 +34,7 @@ func openAuthTestDB(t *testing.T, dsn string, cfg *gorm.Config) *gorm.DB {
 
 func openAuthFileDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
-	return openAuthTestDB(t, filepath.Join(t.TempDir(), name), &gorm.Config{})
+	return openAuthTestDB(t, filepath.Join(t.TempDir(), name)+disposableSQLiteOptions, &gorm.Config{})
 }
 
 func setupLoggedAuthDB(t *testing.T) (*gorm.DB, *bytes.Buffer) {

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,22 +25,19 @@ const balanceTestBody = `{"model":"test-model","messages":[{"role":"user","conte
 // BalanceChat 的失败尝试异步落库，关闭临时库前必须等写入器排空。
 func setupBalanceTestDB(t *testing.T) {
 	t.Helper()
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "llmio.db"))
-	// 路由解析缓存是包级的，跨测试会命中上个库的候选（指向已关闭的假上游），先清掉
+	setupServiceDB(t, &models.Config{}, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{},
+		&models.ChatLog{}, &models.ChatIO{}, &models.PrivacyEvent{})
 	InvalidateModelRouteCache()
 	t.Cleanup(InvalidateModelRouteCache)
+	InvalidateSelfHealPolicy()
+	t.Cleanup(InvalidateSelfHealPolicy)
+	failed := LogWriteFailures()
 	t.Cleanup(func() {
-		if models.DB == nil {
-			return
+		if err := flushTestLogs(context.Background()); err != nil {
+			t.Error(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := FlushLogWriter(ctx); err != nil {
-			t.Errorf("等待重试日志落库: %v", err)
-		}
-		// Windows 下文件被占用会导致 TempDir 清理失败，必须先关连接
-		if sqlDB, err := models.DB.DB(); err == nil {
-			_ = sqlDB.Close()
+		if n := LogWriteFailures() - failed; n != 0 {
+			t.Errorf("日志落库失败 %d 条", n)
 		}
 	})
 }

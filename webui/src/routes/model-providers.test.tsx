@@ -8,9 +8,11 @@ import * as api from "@/lib/api"
 import type { Model, ModelWithProvider } from "@/lib/api"
 import type { PeakTerms } from "@/lib/peak"
 import { suggestion } from "@/test/autofill-fixtures"
-import { deferNext } from "@/test/async"
+import { deferNext, runDebounced } from "@/test/async"
 import { association, model as makeModel, provider } from "@/test/routing-fixtures"
 import ModelProvidersPage from "@/routes/model-providers"
+import { ModelProviderFormDialog } from "@/routes/model-providers/model-provider-form-dialog"
+import { useModelProviderForm } from "@/routes/model-providers/use-model-provider-form"
 
 vi.mock("@/lib/api")
 
@@ -65,11 +67,6 @@ async function list() {
   return rows
 }
 
-async function replace(input: HTMLElement, value: string) {
-  await user.clear(input)
-  await user.type(input, value)
-}
-
 async function associationRow(name: string) {
   const rows = await table()
   const row = (await rows.findByText(name)).closest("tr")
@@ -77,12 +74,38 @@ async function associationRow(name: string) {
   return within(row)
 }
 
-async function edit(over?: Partial<ModelWithProvider>) {
-  if (over) associations.mockResolvedValue([association(over)])
+async function editFromList() {
   page(details)
-  const row = await associationRow(over?.ProviderModel ?? "gpt-4o")
+  const row = await associationRow("gpt-4o")
   await click("编辑", row)
   return dialog()
+}
+
+async function edit(over?: Partial<ModelWithProvider>, providers = [provider()]) {
+  const options = {
+    models: [model()],
+    providers,
+    providerModelsMap: {},
+    loadProviderModels: vi.fn(async () => {}),
+  }
+  const params = { ...options, selectedModelId: 1, onSaved: vi.fn() }
+  function Form() {
+    const editor = useModelProviderForm(params)
+    return (
+      <>
+        <button onClick={() => editor.openEditDialog(association(over))}>编辑</button>
+        <ModelProviderFormDialog
+          {...options}
+          editor={editor}
+          providerModelsLoading={{}}
+          onSubmit={values => editor.submit(values)}
+        />
+      </>
+    )
+  }
+  render(<Form />)
+  await act(async () => { fireEvent.click(button("编辑")) })
+  return within(screen.getByRole("dialog"))
 }
 
 async function save(form: Queries) {
@@ -111,14 +134,8 @@ beforeEach(async () => {
   await i18n.changeLanguage("zh-CN")
 })
 
-function filterModels(value: string) {
-  vi.useFakeTimers()
-  try {
-    change(screen.getByPlaceholderText("按名称搜索"), value)
-    act(() => { vi.advanceTimersByTime(300) })
-  } finally {
-    vi.useRealTimers()
-  }
+function filterModels(value: string, placeholder = "按名称搜索") {
+  return runDebounced(300, () => change(screen.getByPlaceholderText(placeholder), value))
 }
 
 describe("模型路由页", () => {
@@ -151,7 +168,7 @@ describe("模型路由页", () => {
   it("模型筛空区别于无模型", async () => {
     page()
     await (await table()).findByText("gpt-test")
-    filterModels("不存在的名字")
+    await filterModels("不存在的名字")
     present(screen.getByText("没有符合筛选条件的模型"))
     absent(screen.queryByText("暂无可关联模型"))
   })
@@ -209,7 +226,7 @@ describe("模型路由页", () => {
   it("关联筛空区别于无关联", async () => {
     await list()
     await screen.findByRole("button", { name: /返回模型列表/ })
-    await user.type(screen.getByPlaceholderText("按提供商/模型搜索"), "不存在的提供商")
+    await filterModels("不存在的提供商", "按提供商/模型搜索")
     await text("当前筛选条件暂无关联")
     absent(screen.queryByText("该模型还没有关联的提供商"))
   })
@@ -415,7 +432,7 @@ describe("模型切换隔离", () => {
 
   it("关闭 A 编辑再切到 B，旧保存不关表单或重载 B", async () => {
     const old = deferNext(update)
-    await save(await edit())
+    await save(await editFromList())
     await user.keyboard("{Escape}")
     await switchModel(2)
     await click("编辑", await table())
@@ -431,7 +448,7 @@ describe("模型切换隔离", () => {
 
   it("更新防重入，失败保留草稿并允许重试", async () => {
     const first = deferNext(update)
-    const form = await edit()
+    const form = await editFromList()
     change(form.getByDisplayValue("gpt-4o"), "draft")
     const submit = button("更新", form)
     await user.click(submit)
@@ -598,7 +615,7 @@ describe("键盘排序", () => {
 
   it("筛选时拒绝排序并说明原因", async () => {
     await sortedPage()
-    filterModels("gpt")
+    await filterModels("gpt")
     present(screen.getByText("筛选状态下不能调整顺序，请先清空筛选"))
     const row = await first()
     row.focus()
@@ -681,8 +698,7 @@ describe("关联表单 · ChatGPT Fast", () => {
   const subscription = provider({ Type: "chatgpt-oauth" })
 
   it("回填策略与降级，仅标准时清除降级", async () => {
-    getProviders.mockResolvedValue([subscription])
-    const form = await edit({ TierPolicy: "prefer_fast", FastFallback: true })
+    const form = await edit({ TierPolicy: "prefer_fast", FastFallback: true }, [subscription])
     const policy = form.getByRole("combobox", { name: tier })
     expect(policy).toHaveTextContent("优先 Fast")
     expect(form.getByRole("checkbox", { name: /上游明确拒绝/ })).toBeChecked()
@@ -693,9 +709,8 @@ describe("关联表单 · ChatGPT Fast", () => {
   })
 
   it("订阅转普通显式清空策略与降级", async () => {
-    getProviders.mockResolvedValue([subscription, provider({ ID: 12, Name: "prov-b" })])
     update.mockResolvedValue(association({ ProviderID: 12 }))
-    const form = await edit({ TierPolicy: "fast", FastFallback: true })
+    const form = await edit({ TierPolicy: "fast", FastFallback: true }, [subscription, provider({ ID: 12, Name: "prov-b" })])
     expect(form.getByRole("combobox", { name: tier })).toHaveTextContent("强制 Fast")
     await user.click(form.getByRole("combobox", { name: "提供商" }))
     await user.click(screen.getByRole("option", { name: "prov-b" }))
@@ -834,7 +849,7 @@ describe("关联表单 · 峰谷条款", () => {
 
   it("时刻错误指出段、字段和原值，阻止提交并保留弹窗", async () => {
     const form = await configured()
-    await replace(rows(form)[0].getByLabelText("开始"), "25:00")
+    change(rows(form)[0].getByLabelText("开始"), "25:00")
     await click("更新", form)
     await text("第 1 段「夜间优惠」的开始时间「25:00」不是 HH:MM", form)
     expect(update).not.toHaveBeenCalled()
@@ -844,10 +859,10 @@ describe("关联表单 · 峰谷条款", () => {
   it("修正相同起止时间后错误消失并可保存", async () => {
     const form = await configured()
     const end = rows(form)[0].getByLabelText("结束")
-    await replace(end, "00:30")
+    change(end, "00:30")
     await click("更新", form)
     await form.findByText(/开始与结束相同/)
-    await replace(end, "09:00")
+    change(end, "09:00")
     absent(form.queryByText(/开始与结束相同/))
     await save(form)
   })
@@ -953,14 +968,14 @@ describe("关联表单 · 自动填写换目标", () => {
   })
 
   async function pricing(row: Partial<ModelWithProvider>) {
-    const form = await edit(row)
+    const form = await runDebounced(400, () => edit(row))
     const price = (name: "input_price" | "cache_read_price" | "output_price") => {
       const field = document.querySelector<HTMLInputElement>(`[role="dialog"] input[name="${name}"]`)
       if (!field) throw new Error(`表单没有 ${name}`)
       return field.value
     }
     const vision = () => form.getByRole("checkbox", { name: "视觉" })
-    const switchToGlm = () => replace(upstream(form), "glm-5")
+    const switchToGlm = () => runDebounced(400, () => change(upstream(form), "glm-5"))
     return { form, price, vision, switchToGlm }
   }
 

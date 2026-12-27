@@ -44,6 +44,20 @@ func TestBeforeProtocolCapabilities(t *testing.T) {
 			tools: true, image: true, structured: true,
 		},
 		{
+			name: "first complete path", parse: BeforerOpenAIRes,
+			body:       `{"model":"m","tools":[],"tools":[{}],"text":{"format":{}},"text":{"format":{"type":"json_schema"}}}`,
+			structured: true,
+		},
+		{
+			name: "gemini first mime", parse: gemini,
+			body: `{"config":{"responseMimeType":"text/plain"},"config":{"responseMimeType":"application/json"}}`,
+		},
+		{
+			name: "gemini escaped tool key", parse: gemini,
+			body:  `{"contents":[{"parts":[{"\u0066unctionCall":{}}]}]}`,
+			tools: true,
+		},
+		{
 			name: "gemini precedence", parse: gemini,
 			body: `{"contents":[{"parts":[{"inlineData":{"mimeType":"text/plain"},"inline_data":{"mime_type":"image/png"}}]}]}`,
 		},

@@ -113,7 +113,7 @@ func TestPrivacyCredentialColumnRecheck(t *testing.T) {
 	out := inspect(t, p, `{"password":"firstSecret","content":"name,password\nAda,\"firstSecret\""}`)
 	body := contextPayload(t, gjson.GetBytes(out, "content").Str+"\nBob,newSecret")
 	checked, err := p.Recheck(t.Context(), body, "", 1, "m")
-	if err != nil || !bytes.Equal(checked, body) || p.known["firstSecret"] == "" || !bytes.Contains(checked, []byte(p.known["firstSecret"])) {
+	if err != nil || !bytes.Equal(checked, body) || p.copies["firstSecret"].tag == "" || !bytes.Contains(checked, []byte(p.copies["firstSecret"].tag)) {
 		t.Fatalf("lost header or token: %s %v", checked, err)
 	}
 	safe, err := p.Projection(t.Context(), body)
@@ -145,7 +145,7 @@ func checkAPIKeyRoundTrip(t *testing.T, p *Plan, value string) {
 	t.Helper()
 	raw := mustJSON(t, map[string]string{"api_key": value})
 	out := inspect(t, p, string(raw))
-	tag := p.known[value]
+	tag := p.copies[value].tag
 	if tag == "" || p.values[tag].Kind != "API_KEY" || p.Counts["API_KEY"] != 1 || gjson.GetBytes(out, "api_key").Str != tag {
 		t.Fatalf("wrong API_KEY span or count: %v", p.Counts)
 	}
@@ -212,9 +212,11 @@ func TestPrivacyAPIKeyAssignmentActions(t *testing.T) {
 	cfg := policy()
 	cfg.Tools = []Permission{{"lookup", "/query", "API_KEY"}, {"lookup", "/query", "SECRET"}}
 	p := engineFor(t, cfg).Match(1, "m")
-	checkCredentialDisplay(t, p, "api_key: AKIA0123456789ABCDEF", "AKIA0123456789ABCDEF", "MIXED")
-	inspect(t, p, `{"authorization":"ApiKey AKIA0123456789ABCDEF"}`)
-	k := p.values[p.known["ApiKey AKIA0123456789ABCDEF"]].Kind
+	const key = "AKIA" + "0123456789ABCDEF"
+	const header = "ApiKey " + key
+	checkCredentialDisplay(t, p, "api_key: "+key, key, "MIXED")
+	inspect(t, p, `{"authorization":"`+header+`"}`)
+	k := p.values[p.copies[header].tag].Kind
 	if k != "MIXED" || p.AllowsTool("lookup", "/query", k) {
 		t.Fatal("overlap changed tool permissions")
 	}
@@ -325,7 +327,7 @@ func TestPrivacyExplicitAPIKeyValues(t *testing.T) {
 	for _, name := range []string{"API Key", `api\_key`} {
 		raw := mustJSON(t, map[string]string{name: key})
 		p := engineFor(t, policy()).Match(1, "m")
-		if out := inspect(t, p, string(raw)); p.known[key] == "" || p.Counts["API_KEY"] == 0 || bytes.Contains(out, []byte(key)) {
+		if out := inspect(t, p, string(raw)); p.copies[key].tag == "" || p.Counts["API_KEY"] == 0 || bytes.Contains(out, []byte(key)) {
 			t.Errorf("unprotected field %q", name)
 		}
 	}
@@ -345,10 +347,10 @@ func TestAuthorizationValuePropagation(t *testing.T) {
 		raw := `{"before":"` + value + `","headers":{"Authorization":"` + header + `"},"after":"copy ` + value + `"}`
 		p := engineFor(t, policy()).Match(1, "m")
 		out := inspect(t, p, raw)
-		if bytes.Contains(out, []byte(value)) || p.known[header] == "" || p.known[value] == "" {
+		if bytes.Contains(out, []byte(value)) || p.copies[header].tag == "" || p.copies[value].tag == "" {
 			t.Errorf("%s: missing protection for header or copy", scheme)
 		}
-		if p.values[p.known[value]].Kind != "MIXED" {
+		if p.values[p.copies[value].tag].Kind != "MIXED" {
 			t.Error("propagated copy acquired single-category permission")
 		}
 		checked, err := p.Recheck(t.Context(), []byte(`{"result":"`+value+`"}`), "", 1, "m")
@@ -383,7 +385,7 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 	}
 	checkCredentialRequestUnchanged(t, p, original)
 	out := inspect(t, p, string(raw))
-	if tag := p.known[full]; tag == "" || bytes.Contains(out, []byte(full)) {
+	if tag := p.copies[full].tag; tag == "" || bytes.Contains(out, []byte(full)) {
 		t.Fatalf("quoted Bearer escaped masking: %s", out)
 	}
 
@@ -391,7 +393,7 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 	cfg.Actions = nil
 	p = engineFor(t, cfg).Match(1, "m")
 	out = inspect(t, p, string(raw))
-	inner := p.known[value]
+	inner := p.copies[value].tag
 	if inner == "" || p.values[inner].Kind != "TOKEN" {
 		t.Fatalf("allowed full value exposed inner value: %s", out)
 	}
@@ -413,7 +415,7 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 	blocks := `{"content":[{"text":"password: \""},{"authorization":"` + full + `"},{"text":"\""}]}`
 	p = engineFor(t, cfg).Match(1, "m")
 	out = inspect(t, p, blocks)
-	if tag := p.known[value]; tag == "" || gjson.GetBytes(out, "content.1.authorization").Str != "Bearer "+tag {
+	if tag := p.copies[value].tag; tag == "" || gjson.GetBytes(out, "content.1.authorization").Str != "Bearer "+tag {
 		t.Error("whole-block exception changed inner credential protection")
 	}
 
@@ -444,7 +446,7 @@ func TestPrivacyAPIKeySchemePolicies(t *testing.T) {
 		}
 		if text == "authorization: Bearer AB12CD34" {
 			inspect(t, p, string(raw))
-			if p.Counts["TOKEN"] != 1 || len(p.Counts) != 1 || p.known["AB12CD34"] == "" {
+			if p.Counts["TOKEN"] != 1 || len(p.Counts) != 1 || p.copies["AB12CD34"].tag == "" {
 				t.Error(p.Counts)
 			}
 		} else {

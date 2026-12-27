@@ -9,7 +9,10 @@
 // 逐字段映射表与设计取舍见 docs/protocol-bridge.md。
 package bridge
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // DefaultMaxTokens 是 Anthropic 方向缺省 max_tokens 时的兜底值。
 //
@@ -139,6 +142,20 @@ const (
 	// 思维链）。Anthropic 的 thinking 块必须带签名，这里给不出来。
 	NoteDroppedReasoning Note = "dropped_reasoning"
 )
+
+type noteList []Note
+
+func (notes *noteList) record(n Note) {
+	if !slices.Contains(*notes, n) {
+		*notes = append(*notes, n)
+	}
+}
+
+func (notes *noteList) recordIf(condition bool, n Note) {
+	if condition {
+		notes.record(n)
+	}
+}
 
 // Unsupported 表示这份请求**无法在目标协议里表达**，换个说法就是"这家上游服务不了"。
 //

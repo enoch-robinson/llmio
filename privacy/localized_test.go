@@ -48,7 +48,7 @@ func TestLocalizedPasswordFields(t *testing.T) {
 		raw, _ := json.Marshal(map[string]string{name: "demo-value", "密码提示": "hint"})
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
-		if p.known["demo-value"] == "" || gjson.GetBytes(out, "密码提示").Str != "hint" {
+		if p.copies["demo-value"].tag == "" || gjson.GetBytes(out, "密码提示").Str != "hint" {
 			t.Errorf("wrong field coverage for %s", name)
 		}
 	}

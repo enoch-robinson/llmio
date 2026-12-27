@@ -39,7 +39,7 @@ func TestCacheBreakpointRecheckScope(t *testing.T) {
 func TestParsedRecheckCompleteGrammar(t *testing.T) {
 	p := engineFor(t, policy()).Match(1, "m")
 	inspect(t, p, `{"password":"first-919"}`)
-	tag := p.known["first-919"]
+	tag := p.copies["first-919"].tag
 	if tag == "" {
 		t.Fatal("missing initial marker")
 	}
@@ -47,8 +47,13 @@ func TestParsedRecheckCompleteGrammar(t *testing.T) {
 	want := strings.ReplaceAll(raw, "different-777", "[REDACTED]")
 	for i := range 2 {
 		out, err := p.Recheck(t.Context(), []byte(raw), "", 1, "m")
-		if err != nil || string(out) != want || len(p.values) != 1 || len(p.known) != 1 || p.propagate[tag] != "" || p.propagate["[REDACTED]"] != "" {
+		if err != nil || string(out) != want || len(p.values) != 1 || p.copies["first-919"].tag != tag {
 			t.Fatalf("pass %d: %v %q", i, err, out)
+		}
+		forward := p.copies["different-777"]
+		if len(p.copies) != 2 || forward.tag != "" || forward.alias != "TOKEN" ||
+			p.copies[tag] != (copyRule{}) || p.copies["[REDACTED]"] != (copyRule{}) {
+			t.Fatalf("pass %d: unexpected copy rules: %+v", i, p.copies)
 		}
 		raw = string(out)
 	}
@@ -75,7 +80,7 @@ func TestParsedProjectionDictionary(t *testing.T) {
 	if out, err := p.Projection(t.Context(), bare); err != nil || string(out) != `{"text":"[REDACTED]"}` {
 		t.Fatal("display-only value lost", err, string(out))
 	}
-	if out, err := p.Recheck(t.Context(), bare, "", 1, "m"); err != nil || !bytes.Equal(out, bare) || p.work != 0 || len(p.sensitive)+len(p.propagate) != 0 {
+	if out, err := p.Recheck(t.Context(), bare, "", 1, "m"); err != nil || !bytes.Equal(out, bare) || p.work != 0 || len(p.sensitive)+len(p.copies) != 0 {
 		t.Fatal("display-only value reached request", err)
 	}
 	next := e.Match(1, "m")
@@ -106,10 +111,10 @@ func TestParsedOCRCopies(t *testing.T) {
 		p := engineFor(t, cfg).Match(1, "m")
 		out := inspect(t, p, raw)
 		if action == "mask" {
-			if bytes.Contains(out, []byte("ocrPrivate823")) || p.values[p.known["ocrPrivate823"]].Kind != "MIXED" {
+			if bytes.Contains(out, []byte("ocrPrivate823")) || p.values[p.copies["ocrPrivate823"].tag].Kind != "MIXED" {
 				t.Fatal("OCR copy exposed or tool-authorized")
 			}
-		} else if !bytes.Contains(out, []byte("ocrPrivate823")) || len(p.propagate) != 0 {
+		} else if !bytes.Contains(out, []byte("ocrPrivate823")) || len(p.copies) != 0 {
 			t.Fatal("non-mask OCR propagated", action)
 		}
 	}
@@ -127,7 +132,7 @@ func TestParsedURLCopies(t *testing.T) {
 			t.Fatal("wrong URL component or cache reuse", p.Profile)
 		}
 		for _, v := range []string{"one+two/three", "red blue+green", "encoded/token"} {
-			if bytes.Contains(out, []byte(v)) || p.values[p.known[v]].Kind != "MIXED" {
+			if bytes.Contains(out, []byte(v)) || p.values[p.copies[v].tag].Kind != "MIXED" {
 				t.Fatal("decoded URL copy exposed or tool-authorized", v)
 			}
 		}
@@ -145,13 +150,13 @@ func TestParsedURLCopies(t *testing.T) {
 			cfg.Mode = mode
 		}
 		next := engineFor(t, cfg).Match(1, "m")
-		if got := inspect(t, next, string(raw)); !bytes.Equal(got, raw) || len(next.propagate) != 0 {
+		if got := inspect(t, next, string(raw)); !bytes.Equal(got, raw) || len(next.copies) != 0 {
 			t.Fatal("non-mask alias propagated", mode)
 		}
 	}
 	bad := `{"content":"https://example.org/?password=&token=%zz","note":"%zz"}`
 	next := e.Match(1, "m")
-	if got := inspect(t, next, bad); string(got) != bad || len(next.propagate) != 0 {
+	if got := inspect(t, next, bad); string(got) != bad || len(next.copies) != 0 {
 		t.Fatal("invalid URL value propagated")
 	}
 }
@@ -253,7 +258,7 @@ func TestParsedDisplayIsolation(t *testing.T) {
 	if _, err := p.Projection(t.Context(), []byte(`{"content":"`+strings.Repeat("visible-only ", 4097)+`"}`)); err != Limit {
 		t.Fatal("projection did not apply its own limit", err)
 	}
-	if p.work != 256<<20 || len(p.sensitive)+len(p.known)+len(p.propagate)+len(p.Counts) != 0 || p.Partial || p.Profile != (ScanProfile{}) {
+	if p.work != 256<<20 || len(p.sensitive)+len(p.values)+len(p.copies)+len(p.Counts) != 0 || p.Partial || p.Profile != (ScanProfile{}) {
 		t.Fatal("projection mutated request state")
 	}
 	checked, err := p.Recheck(t.Context(), raw, "", 1, "m")
@@ -287,7 +292,7 @@ func TestParsedHistoryPolicyAndRecheck(t *testing.T) {
 			t.Fatal(err, "changed previously scanned history")
 		}
 		checked, err = p.Recheck(t.Context(), []byte(`{"copy":"forwardOnly","password":"forwardOnly"}`), "", 1, "m")
-		if err != nil || bytes.Contains(checked, []byte("forwardOnly")) || p.known["forwardOnly"] != "" {
+		if err != nil || bytes.Contains(checked, []byte("forwardOnly")) || p.copies["forwardOnly"].tag != "" {
 			t.Fatal("forwarding-only copy or restoration grant", err)
 		}
 	}
@@ -308,7 +313,7 @@ func TestParsedAuthorizationOverlap(t *testing.T) {
 		p := engineFor(t, cfg).Match(1, "m")
 		out := inspect(t, p, raw)
 		if action != "mask" {
-			if string(out) != raw || len(p.known)+len(p.propagate) != 0 {
+			if string(out) != raw || len(p.values)+len(p.copies) != 0 {
 				t.Fatal("non-mask action propagated", action)
 			}
 			continue
@@ -320,7 +325,7 @@ func TestParsedAuthorizationOverlap(t *testing.T) {
 			t.Fatal("payload escaped recheck", err)
 		}
 		for _, v := range []string{header, value} {
-			tag := p.known[v]
+			tag := p.copies[v].tag
 			if tag == "" || p.values[tag].Kind != "MIXED" || p.values[tag].exact != 0 {
 				t.Fatal("overlap acquired credential class")
 			}
@@ -335,7 +340,7 @@ func TestParsedAuthorizationOverlap(t *testing.T) {
 		} {
 			next := engineFor(t, cfg).Match(1, "m")
 			inspect(t, next, `{`+fields+`}`)
-			if v := next.values[next.known[value]]; v.Kind != "MIXED" || v.exact != 0 {
+			if v := next.values[next.copies[value].tag]; v.Kind != "MIXED" || v.exact != 0 {
 				t.Fatal("independent payload restored a single-category grant")
 			}
 		}
@@ -355,7 +360,7 @@ func TestParsedAuthorizationMixedActions(t *testing.T) {
 		}
 		p := engineFor(t, cfg).Match(1, "m")
 		out := inspect(t, p, raw)
-		if bytes.Contains(out, []byte(payload)) || p.known[header] == "" || p.values[p.known[payload]].Kind != "MIXED" {
+		if bytes.Contains(out, []byte(payload)) || p.copies[header].tag == "" || p.values[p.copies[payload].tag].Kind != "MIXED" {
 			t.Errorf("masked header lost payload with TOKEN %s", action)
 		}
 	}
@@ -363,7 +368,7 @@ func TestParsedAuthorizationMixedActions(t *testing.T) {
 	cfg.Actions = map[string]Action{"SECRET": {Action: "warn"}}
 	p := engineFor(t, cfg).Match(1, "m")
 	out := inspect(t, p, raw)
-	if bytes.Contains(out, []byte(payload)) || p.known[header] != "" || p.values[p.known[payload]].Kind != "TOKEN" {
+	if bytes.Contains(out, []byte(payload)) || p.copies[header].tag != "" || p.values[p.copies[payload].tag].Kind != "TOKEN" {
 		t.Fatal("payload-only mask treated like a whole header")
 	}
 }

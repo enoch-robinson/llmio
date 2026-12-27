@@ -49,7 +49,7 @@ func TestBuildOutputCredentials(t *testing.T) {
 				checkCredentialRequestUnchanged(t, p, contextPayload(t, pad+tc.text))
 			} else {
 				inspect(t, p, string(contextPayload(t, pad+tc.text)))
-				if p.Counts["TOKEN"] != 1 || p.known[tc.value] == "" {
+				if p.Counts["TOKEN"] != 1 || p.copies[tc.value].tag == "" {
 					t.Fatal("missing parsed Authorization header")
 				}
 			}

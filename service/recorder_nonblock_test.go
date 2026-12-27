@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -35,16 +36,23 @@ func TestBalanceChatFailureDoesNotWaitOnDB(t *testing.T) {
 	_, release := lockRecorderDB(t, ctx)
 	primary, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
 	backup, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
-	returned := make(chan struct{})
+	returned := make(chan error, 1)
 	go func() {
-		defer close(returned)
-		_, _, _, _, _ = runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+		_, _, _, _, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+		returned <- err
 	}()
 	select {
-	case <-returned:
+	case err := <-returned:
+		if err == nil {
+			t.Fatal("both upstream requests failed but BalanceChat returned success")
+		}
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("BalanceChat 在写锁释放前没有返回：失败路径仍在等日志落库")
 	}
 	release()
-	requireNoError(t, FlushLogWriter(ctx))
+	rows := waitChatLogs(t, "test-model", 3)
+	for i, name := range []string{"primary-provider", "backup-provider", ""} {
+		logEqual(t, "provider", rows[i].ProviderName, name)
+		logEqual(t, "status", rows[i].Status, consts.StatusError)
+	}
 }

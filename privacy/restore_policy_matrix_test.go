@@ -128,7 +128,7 @@ func TestRestorePolicyMatrixOrderAndIntersections(t *testing.T) {
 				if bytes.Contains(masked, []byte(matrixEmail)) || bytes.Contains(masked, []byte(matrixMixedKey)) {
 					t.Fatalf("order %v: request not masked: %s", order, masked)
 				}
-				emailTag, mixedTag := plan.known[matrixEmail], plan.known[matrixMixedKey]
+				emailTag, mixedTag := plan.copies[matrixEmail].tag, plan.copies[matrixMixedKey].tag
 				if emailTag == "" || mixedTag == "" || emailTag == mixedTag || plan.values[mixedTag].Kind != "MIXED" {
 					t.Fatalf("order %v: tags %q %q kind %q", order, emailTag, mixedTag, plan.values[mixedTag].Kind)
 				}
@@ -166,7 +166,7 @@ func TestRestoreUnknownAndStaleTags(t *testing.T) {
 	plan := engineFor(t, cfg).Match(1, "m")
 	const keep, stale = "matrix.keep@example.org", "matrix.expired@example.org"
 	inspect(t, plan, fmt.Sprintf(`{"content":%q}`, keep+" "+stale))
-	keepTag, staleTag := plan.known[keep], plan.known[stale]
+	keepTag, staleTag := plan.copies[keep].tag, plan.copies[stale].tag
 	if keepTag == "" || staleTag == "" || keepTag == staleTag {
 		t.Fatalf("tags %q %q", keepTag, staleTag)
 	}

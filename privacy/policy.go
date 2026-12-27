@@ -353,7 +353,7 @@ func (p *Plan) addPolicy(rule *compiled) {
 }
 
 func (e *Engine) newPlan(key uint) *Plan {
-	return &Plan{Engine: e, scoped: e.audit.enabled(), Key: key, Store: true, RestoreText: true, OCR: true}
+	return &Plan{Engine: e, Key: key, Store: true, RestoreText: true, OCR: true}
 }
 
 // Match resolves the request-wide policies, including for the independent

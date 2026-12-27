@@ -15,7 +15,7 @@ import (
 // 真机实测单次 0.9 秒，而这句话跑在**每个开了 io_log 的请求**上。
 // 索引被误删或忘了建时，查询不会报错、只会静默退化，所以用测试守住。
 func TestEnsureChatIOLogIDIndex_Created(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	if !indexExists(t, DB, "idx_chat_ios_log_id") {
 		t.Fatal("chat_ios.log_id 上没有 idx_chat_ios_log_id：回填响应体会退化为全表扫描")
@@ -27,7 +27,7 @@ func TestEnsureChatIOLogIDIndex_Created(t *testing.T) {
 // 它在每次启动都跑一遍，所以"已存在就立刻返回"是它的一半职责。
 // 重建一次在真机大表上是秒级的写锁持有，重复执行必须是无事发生。
 func TestEnsureChatIOLogIDIndex_Idempotent(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	before := rootpage(t, DB, "index", "idx_chat_ios_log_id")
 	for i := 0; i < 3; i++ {
@@ -119,7 +119,7 @@ func TestEnsureChatIOLogIDIndex_ReplacesWrongDefinition(t *testing.T) {
 // 而"选了哪个索引"是确定的。这条用例锁住的正是 2026-10-28 那次
 // 5895ms SLOW SQL 的成因。
 func TestChatIOUpdateUsesLogIDIndex(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	execFixture(t, DB, `INSERT INTO chat_ios (created_at, updated_at, log_id, input)
 		VALUES (datetime('now'), datetime('now'), 4242, 'x')`)

@@ -1,12 +1,10 @@
 package handler
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
@@ -24,23 +22,20 @@ func TestPrivacyCrossProviderTools(t *testing.T) {
 }
 
 func checkCrossProviderTools(t *testing.T, scope string) {
-	for _, route := range exitRoutes() {
+	for _, route := range exitRoutes {
 		if route.client.style == route.upstream.style {
 			continue
 		}
 		t.Run(route.name, func(t *testing.T) {
-			var primaryCalls, backupCalls atomic.Int32
-			primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-				primaryCalls.Add(1)
-				captureExitRequest(t, "primary tool request", r, "messages.0.content")
+			primary := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+				r.checkExit(t, "primary tool request", route.client.inputPath)
 				http.Error(w, exitError+" "+exitTicket, 502)
 			})
 			captured := make(chan string, 3)
-			backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-				attempt := backupCalls.Add(1)
-				raw := captureExitRequest(t, "backup tool request", r, "messages.0.content")
-				tag := strings.TrimPrefix(exitInput(raw, "messages.0.content"), exitAuth)
-				if len(tag) < 12 || attempt > 3 {
+			backup := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+				text := r.checkExit(t, "backup tool request", route.upstream.inputPath)
+				tag := strings.TrimPrefix(text, exitAuth)
+				if len(tag) < 12 || r.attempt > 3 {
 					t.Error("unexpected backup request")
 					w.WriteHeader(500)
 					return
@@ -50,13 +45,13 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 				if route.upstream.style == consts.StyleOpenAI {
 					toolPath = "tools.0.function.name"
 				}
-				if gjson.GetBytes(raw, toolPath).Str != "send" || gjson.GetBytes(raw, "tools.#").Int() != 2 {
+				if r.get(toolPath).Str != "send" || r.get("tools.#").Int() != 2 {
 					t.Error("tool schemas lost on backup")
 				}
 				w.Header().Set("X-Internal", exitError)
-				writeToolReply(w, route.upstream.style, tag, gjson.GetBytes(raw, "stream").Bool(), attempt == 3)
+				writeToolReply(w, route.upstream.style, tag, r.get("stream").Bool(), r.attempt == 3)
 			})
-			cfg := setupPrivacyScope(t, primary.URL, scope)
+			cfg := setupPrivacyScope(t, primary.URL, scope, syntheticSQLite)
 			db := models.DB
 			link := relayLink(t)
 			requireNoError(t, db.Model(&models.Model{}).Where("id=?", link.ModelID).Updates(map[string]any{"prefer_direct": false, "max_retry": 2}).Error)
@@ -73,7 +68,7 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 				{Tool: "send", Path: "/url", Kind: "TOKEN"},
 			}
 			publish(t, cfg)
-			router := exitRouter(route.client.route, route.client.handler)
+			router := route.client.router()
 			schema := `{"name":%q,"input_schema":{"type":"object"}}`
 			if route.client.style == consts.StyleOpenAI {
 				schema = `{"type":"function","function":{"name":%q,"parameters":{"type":"object"}}}`
@@ -85,9 +80,7 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 			for i, mode := range []string{"json", "sse", "invalid_identity"} {
 				stream := i != 0
 				w := exitRequest(router, route.client.route, fmt.Sprintf(`%s,"stream":%t}`, request, stream))
-				if primaryCalls.Load() != int32(i+1) || backupCalls.Load() != int32(i+1) {
-					t.Fatalf("%s: HTTP %d primary=%d backup=%d", mode, w.Code, primaryCalls.Load(), backupCalls.Load())
-				}
+				checkCalls(t, mode, int32(i+1), primary, backup)
 				var tag string
 				select {
 				case tag = <-captured:
@@ -98,58 +91,41 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 					t.Fatal("mapping reused across requests")
 				}
 				prior = tag
-				body := w.Body.String()
 				invalid := i == 2
-				checkPrivateExit(t, "tool response", fmt.Sprint(w.Header(), strings.ReplaceAll(body, exitTicket, "")))
 				if invalid {
-					if strings.Contains(body, exitTicket) || strings.Contains(body, "[DONE]") || strings.Contains(body, "message_stop") {
-						t.Errorf("%s: ambiguous call restored a value or finished normally", mode)
-					}
+					checkPrivateExit(t, mode, fmt.Sprint(w.Header(), strings.ReplaceAll(w.Body.String(), exitTicket, "")))
+					checkAbsent(t, mode, w.Body.String(), exitTicket, "[DONE]", "message_stop")
 				} else {
-					if w.Code != 200 || strings.Count(body, exitTicket) != 1 {
-						t.Errorf("%s: HTTP %d, restored %d values", mode, w.Code, strings.Count(body, exitTicket))
-					}
+					body := exitStep{name: mode, code: 200, tickets: 1}.checkReply(t, w)
 					checkToolReply(t, route.client.style, body, tag, stream)
 				}
 				waitRelayLogs(t)
 				trace := w.Header().Get("X-LLMIO-Trace")
 				ev := relayAudit(t, trace)
 				if ev.Attempts != 2 || ev.Protocol != route.client.style || (!invalid && (ev.Restored != 1 || ev.Outcome != "ok")) || invalid && (ev.Restored != 0 || ev.Outcome != "stream_failed") {
-					t.Errorf("%s: attempts=%d restored=%d outcome=%s", mode, ev.Attempts, ev.Restored, ev.Outcome)
+					t.Errorf("%s: attempts=%d restored=%d or unexpected protocol/outcome", mode, ev.Attempts, ev.Restored)
 				}
-				var logs []models.ChatLog
-				requireNoError(t, db.Where("trace_id=?", trace).Order("id").Find(&logs).Error)
-				if len(logs) != 2 || logs[0].Backup || logs[0].Status != consts.StatusError || logs[0].ChatIO || !logs[1].Backup || logs[1].UpstreamStyle != route.upstream.style {
+				logs := privacyRows[models.ChatLog](t, db.Where("trace_id=?", trace).Order("id"), 2)
+				if logs[0].Backup || !logs[1].Backup || logs[1].UpstreamStyle != route.upstream.style {
 					t.Fatal("unexpected failover accounting", mode)
 				}
+				checkBilling(t, logs[0], consts.StatusError, false)
 				if invalid {
-					if logs[1].ChatIO || logs[1].Status != consts.StatusError {
-						t.Error("invalid tool saved as success")
-					}
-				} else if logs[1].TotalTokens != 7 || logs[1].Status != consts.StatusSuccess {
-					t.Errorf("%s: tokens=%d status=%s", mode, logs[1].TotalTokens, logs[1].Status)
-				} else if logs[1].ChatIO != stream {
+					checkBilling(t, logs[1], consts.StatusError, false)
+				} else {
 					// JSON 的 url 触发不可安全投影，退回元数据；SSE 只保留安全输入。
-					t.Errorf("%s: unexpected IO retention", mode)
-				} else if stream {
-					streamLog = logs[1].ID
+					checkBilling(t, logs[1], consts.StatusSuccess, stream)
+					if stream {
+						streamLog = logs[1].ID
+					}
 				}
-				data, err := json.Marshal([]any{ev, logs})
-				requireNoError(t, err)
-				checkPrivateExit(t, "tool logs", string(data))
+				checkPrivateExit(t, "tool logs", relayJSON(t, []any{ev, logs}))
 				checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
 			}
-			var ios []models.ChatIO
-			requireNoError(t, db.Find(&ios).Error)
-			if len(ios) != 1 || ios[0].LogId != streamLog || ios[0].OfString != "" || len(ios[0].OfStringArray) != 0 {
-				t.Fatalf("io rows=%d", len(ios))
+			row := checkStoredExit(t, router, streamLog)
+			if row.OfString != "" || len(row.OfStringArray) != 0 {
+				t.Error("tool stream retained output")
 			}
-			s := string(ios[0].Input)
-			checkPrivateExit(t, "tool projection", s)
-			if !strings.Contains(s, "[REDACTED]") || strings.Contains(s, privacy.Prefix) {
-				t.Error("unsafe tool projection")
-			}
-			checkExitAdmin(t, router, fmt.Sprintf("io/%d", streamLog), "[REDACTED]")
 		})
 	}
 }

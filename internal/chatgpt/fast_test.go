@@ -40,7 +40,7 @@ func TestFastLogTimeBoundToGrant(t *testing.T) {
 }
 
 func TestFastProbeRecovery(t *testing.T) {
-	m := connectedManager(t)
+	m := responseManager(t)
 	stamp := m.Status().AuthorizedAt
 	probe := func(response string) error {
 		http.DefaultTransport = mockHTTP(quotaTestResponse(quotaSSE("response.completed", `{"response":`+response+`}`), nil))
@@ -104,7 +104,7 @@ func TestFastAmbiguousRejection(t *testing.T) {
 	if !plainRejection([]byte(`{"error":{"message":"unsupported","type":"invalid_request_error","param":"service_tier","code":"unsupported_parameter"}}`)) {
 		t.Fatal("ordinary unsupported_parameter response rejected")
 	}
-	m := connectedManager(t)
+	m := responseManager(t)
 	tr := bindTest(t, m, 1).(boundTransport)
 	m.observeFast(&tr, "verified", "")
 	for _, body := range []string{
@@ -130,7 +130,7 @@ func TestFastAmbiguousRejection(t *testing.T) {
 }
 
 func TestFastOnlyErrorOnImplicitTier(t *testing.T) {
-	m := connectedManager(t)
+	m := responseManager(t)
 	for _, code := range []string{"fast_usage_limit_exceeded", "service_tier_usage_limit_exceeded"} {
 		mockFailure(t, 429, code)
 		if err := requestFailure(t, m); !errors.Is(err, ErrFastExhausted) || m.Status().Status != "connected" {
@@ -161,7 +161,7 @@ func TestFastFailureIsolation(t *testing.T) {
 		{"subscription_sharing_user_not_eligible", "service_tier", "restricted", "unknown", 403, ErrRestricted},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			m := connectedManager(t)
+			m := responseManager(t)
 			body := `{"error":{"code":"` + tc.code + `","param":"` + tc.param + `","message":"PRIVATE"}}`
 			if tc.status == 200 {
 				body = quotaSSE("response.failed", `{"type":"response.failed","response":`+body+`}`)
@@ -180,7 +180,7 @@ func TestFastFailureIsolation(t *testing.T) {
 
 func TestFastCapacityAndEvidence(t *testing.T) {
 	t.Setenv("LLMIO_CHATGPT_FAST_CONCURRENCY", "1")
-	m := connectedManager(t)
+	m := responseManager(t)
 	http.DefaultTransport = mockHTTP(quotaTestResponse(`{"models":[{"slug":"visible","visibility":"list","supported_service_tiers":["priority"]}]}`, nil))
 	if m.Sync(t.Context()) != nil || m.Status().Models[0].FastStatus != "declared" {
 		t.Fatal("catalog declaration not recognized")

@@ -481,20 +481,18 @@ func restrictRoutes(meta *ProvidersWithMeta, p *privacy.Plan, style string) erro
 	// Intersect before preferring the direct protocol. Mutate only the
 	// per-request weight maps: cached providers are shared between tenants.
 	pool := protocolPool{style: style, preferDirect: meta.preferDirect}
-	for id, link := range meta.ModelWithProviderMap {
-		provider, ok := meta.ProviderMap[link.ProviderID]
+	for id := range meta.candidateIDs {
+		provider, ok := meta.ProviderMap[meta.ModelWithProviderMap[id].ProviderID]
 		if !ok || !p.PermitsCandidate(privacyDomain(p, provider), provider.ID, id) {
-			delete(meta.WeightItems, id)
-			delete(meta.BackupWeightItems, id)
+			meta.removeCandidate(id)
 			continue
 		}
 		pool.consider(provider.Type)
 	}
 	if pool.excludeConverters {
-		for id, link := range meta.ModelWithProviderMap {
-			if !pool.accepts(meta.ProviderMap[link.ProviderID].Type) {
-				delete(meta.WeightItems, id)
-				delete(meta.BackupWeightItems, id)
+		for id := range meta.candidateIDs {
+			if !pool.accepts(meta.ProviderMap[meta.ModelWithProviderMap[id].ProviderID].Type) {
+				meta.removeCandidate(id)
 			}
 		}
 	}
@@ -513,11 +511,9 @@ func (b Before) ConditionalRoutes(ctx context.Context, style string, p *privacy.
 	if err != nil {
 		return nil, false, err
 	}
-	for _, pool := range []map[uint]int{meta.WeightItems, meta.BackupWeightItems} {
-		for id := range pool {
-			if p.AppliesTo(meta.ModelWithProviderMap[id].ProviderID, id) {
-				return meta, true, nil
-			}
+	for id := range meta.candidateIDs {
+		if p.AppliesTo(meta.ModelWithProviderMap[id].ProviderID, id) {
+			return meta, true, nil
 		}
 	}
 	return meta, false, nil

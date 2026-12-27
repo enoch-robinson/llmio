@@ -152,7 +152,7 @@ func (d *plain) value(name string, depth int) bool {
 	}
 }
 func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, bool, error) {
-	if p.scoped || len(raw) > maxBody || !utf8.Valid(raw) {
+	if p.scoped || p.Engine != nil && p.audit.enabled() || len(raw) > maxBody || !utf8.Valid(raw) {
 		return nil, false, nil
 	}
 	d := plain{b: raw}
@@ -167,7 +167,7 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 		for _, f := range d.fields[:d.n] {
 			text := view(raw[f.start:f.end])
 			if s.knownOnly {
-				if len(p.known) > (256<<20)/len(raw) {
+				if len(p.values) > (256<<20)/len(raw) {
 					return nil, true, Limit
 				}
 				// Values found by context can occur before the finding as well.
@@ -200,13 +200,14 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 				edits = make([]patch, 0, len(matches))
 			}
 			for _, m := range matches {
-				m.start += f.start
-				m.end += f.start
-				var err error
-				edits, err = s.tagPatch(raw, edits, m)
+				if len(edits) >= 4096 {
+					return nil, true, Limit
+				}
+				tag, err := s.tag(m, text[m.start:m.end])
 				if err != nil {
 					return nil, true, err
 				}
+				edits = append(edits, patch{f.start + m.start, f.start + m.end, tag})
 			}
 			s.hits = s.hits[:0]
 		}
@@ -223,22 +224,4 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	}
 	b, err := apply(raw, edits)
 	return b, true, err
-}
-
-func (s *scanner) tagPatch(raw []byte, edits []patch, m match) ([]patch, error) {
-	if len(edits) >= 4096 {
-		return nil, Limit
-	}
-	tag, err := s.tag(m, view(raw[m.start:m.end]))
-	if err != nil {
-		return nil, err
-	}
-	// Patches are immutable, including across GetBody retries.
-	var value []byte
-	if n := len(edits); n != 0 && string(edits[n-1].value) == tag {
-		value = edits[n-1].value
-	} else {
-		value = []byte(tag)
-	}
-	return append(edits, patch{m.start, m.end, value}), nil
 }

@@ -32,3 +32,14 @@ export async function advanceTime(ms: number) {
     await vi.advanceTimersByTimeAsync(ms)
   })
 }
+
+export async function runDebounced<T>(ms: number, action: () => T | Promise<T>) {
+  vi.useFakeTimers()
+  try {
+    const result = await action()
+    await advanceTime(ms)
+    return result
+  } finally {
+    vi.useRealTimers()
+  }
+}

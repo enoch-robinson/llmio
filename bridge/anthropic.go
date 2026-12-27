@@ -60,16 +60,12 @@ func (m *AnthropicMessage) UnmarshalJSON(raw []byte) error {
 // 空串也归一成一个空文本块，而不是"没有块"：后者在反向转换里会变成一条内容为 null 的
 // 消息，与客户端实际发的（一个空文本块）不是一回事。
 func anthropicContentBlocks(raw json.RawMessage, field string) ([]AnthropicBlock, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return []AnthropicBlock{{Type: blockText, Text: text}}, nil
-	}
-	var blocks []AnthropicBlock
-	if err := json.Unmarshal(raw, &blocks); err != nil {
+	text, blocks, err := stringOrArray[AnthropicBlock](raw)
+	if err != nil {
 		return nil, &Unsupported{Field: field, Reason: "neither a string nor a block array"}
+	}
+	if blocks == nil && hasValue(raw) {
+		return []AnthropicBlock{{Type: blockText, Text: text}}, nil
 	}
 	return blocks, nil
 }

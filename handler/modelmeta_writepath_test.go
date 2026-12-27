@@ -19,7 +19,12 @@ import (
 
 func setupWritePathDB(t *testing.T) {
 	t.Helper()
-	setupHandlerDB(t, &models.Model{}, &models.Provider{}, &models.ModelWithProvider{}, &models.Config{})
+	setupWritePathDBWithMode(t, syntheticSQLite)
+}
+
+func setupWritePathDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.Model{}, &models.Provider{}, &models.ModelWithProvider{}, &models.Config{})
 
 	model := models.Model{Name: "gpt-4o"}
 	model.ID = 1

@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/atopos31/llmio/models"
@@ -13,7 +12,7 @@ import (
 // 缓存是包级状态，用例首尾都失效防串味。
 
 func TestSelfHealPolicyCache(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "selfheal-cache.db"))
+	setupServiceDB(t, &models.Config{})
 	InvalidateSelfHealPolicy()
 	t.Cleanup(InvalidateSelfHealPolicy)
 	ctx := context.Background()
@@ -35,7 +34,7 @@ func TestSelfHealPolicyCache(t *testing.T) {
 }
 
 func TestAuthKeyCache(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "authkey-cache.db"))
+	setupServiceDB(t, &models.AuthKey{})
 	InvalidateAuthKeyCache()
 	t.Cleanup(InvalidateAuthKeyCache)
 	ctx := context.Background()

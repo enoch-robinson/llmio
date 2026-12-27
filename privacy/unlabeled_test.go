@@ -129,7 +129,7 @@ func TestPrivacyUnlabeledRecheck(t *testing.T) {
 	const secret = "Xe8vP!qmH5#Lb2Z"
 	checkCredentialRequestUnchanged(t, p, contextPayload(t, secret))
 	inspect(t, p, `{"password":"`+secret+`"}`)
-	tag := p.known[secret]
+	tag := p.copies[secret].tag
 	if tag == "" {
 		t.Fatal("missing client tag")
 	}

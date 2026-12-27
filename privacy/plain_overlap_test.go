@@ -93,7 +93,7 @@ func TestPlainOverlappingCopies(t *testing.T) {
 					plain.Counts, plain.MaskedCredentialCounts(), plain.Masked,
 					general.Counts, general.MaskedCredentialCounts(), general.Masked)
 			}
-			tag := plain.known[tc.concat]
+			tag := plain.copies[tc.concat].tag
 			s := plain.values[tag]
 			if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
 				plain.Masked != tc.masked || !maps.Equal(plain.Counts, counts) ||
@@ -133,16 +133,21 @@ func TestPlainOverlappingCopies(t *testing.T) {
 func TestKnownOverlapLimits(t *testing.T) {
 	text := strings.Repeat("a", 4096)
 	v := strings.Repeat("a", 1024)
-	p := &Plan{work: 256<<20 - len(text) - 100}
-	if err := (&scanner{plan: p}).known(text, v, "SECRET"); err != Limit {
+	newScanner := func() *scanner {
+		return &scanner{plan: &Plan{values: map[string]secret{"tag": {Kind: "SECRET"}}}}
+	}
+	rule := copyRule{tag: "tag"}
+	s := newScanner()
+	s.plan.work = 256<<20 - len(text) - 100
+	if err := s.known(text, v, rule); err != Limit {
 		t.Fatalf("rescan budget: %v", err)
 	}
-	s := scanner{plan: &Plan{}}
-	if err := s.known(strings.Repeat("a", 4097), "a", "SECRET"); err != Limit {
+	s = newScanner()
+	if err := s.known(strings.Repeat("a", 4097), "a", rule); err != Limit {
 		t.Fatalf("hit cap: %v", err)
 	}
-	s = scanner{plan: &Plan{}}
-	if err := s.known(strings.Repeat("a", 4096), "a", "SECRET"); err != nil || len(s.hits) != 4096 {
+	s = newScanner()
+	if err := s.known(strings.Repeat("a", 4096), "a", rule); err != nil || len(s.hits) != 4096 {
 		t.Fatalf("boundary: err=%v hits=%d", err, len(s.hits))
 	}
 }
@@ -158,7 +163,7 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.ActivatePrepared()
-	concat, original := p.known["abcdefgijkl"], p.known["abcdefg"]
+	concat, original := p.copies["abcdefgijkl"].tag, p.copies["abcdefg"].tag
 	if concat == "" || original == "" || p.values[concat].Kind != "MIXED" ||
 		!p.AllowsTool("send", "/address", "SECRET") || p.AllowsTool("send", "/address", "MIXED") {
 		t.Fatalf("authorization setup: concat=%q original=%q values=%v", concat, original, p.values)

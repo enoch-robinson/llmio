@@ -37,7 +37,7 @@ func checkPersonalSpan(t *testing.T, p *Plan, kind, before, value, after string)
 
 func personalRequestUnchanged(t *testing.T, p *Plan, raw []byte) {
 	t.Helper()
-	if out := inspect(t, p, string(raw)); !bytes.Equal(out, raw) || len(p.Counts) != 0 || len(p.known) != 0 || p.Masked != 0 {
+	if out := inspect(t, p, string(raw)); !bytes.Equal(out, raw) || len(p.Counts) != 0 || len(p.copies) != 0 || p.Masked != 0 {
 		t.Fatalf("display-only evidence affected request: %s %v", out, p.Counts)
 	}
 }

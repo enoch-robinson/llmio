@@ -23,9 +23,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func privacyRouter() *gin.Engine {
+func privacyRouter(auth ...gin.HandlerFunc) *gin.Engine {
 	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
+	RegisterPrivacy(r.Group("/api", auth...), true)
 	return r
 }
 
@@ -38,12 +38,6 @@ func privacyPreview(t *testing.T, router http.Handler, body gin.H) *httptest.Res
 func relayJSON(t *testing.T, value any) string {
 	t.Helper()
 	return string(marshalJSON(t, value))
-}
-
-func waitRelayLogs(t *testing.T) {
-	t.Helper()
-	waitFor(t, "terminal logs", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
 }
 
 func waitPrivacyRelease(t *testing.T) {
@@ -95,12 +89,12 @@ func configureCounter(t *testing.T, url, key string) {
 
 func setupPrivacy(t *testing.T, url string) privacy.Config {
 	t.Helper()
-	return setupPrivacyScope(t, url, "expanded")
+	return setupPrivacyScope(t, url, "expanded", defaultSQLite)
 }
 
-func setupPrivacyScope(t *testing.T, url, scope string) privacy.Config {
+func setupPrivacyScope(t *testing.T, url, scope string, mode testDBMode) privacy.Config {
 	t.Helper()
-	setupErrstageDB(t, url)
+	setupErrstageDB(t, url, mode)
 	db := models.DB
 	requireNoError(t, db.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}))
 	key := filepath.Join(t.TempDir(), "privacy.key")
@@ -136,113 +130,72 @@ func setupPrivacyScope(t *testing.T, url, scope string) privacy.Config {
 
 func publish(t *testing.T, cfg privacy.Config) {
 	t.Helper()
-	if _, err := service.PublishPrivacy(models.DB, cfg, service.PrivacyEngine().Version, 0); err != nil {
-		t.Fatal(err)
-	}
+	_, err := service.PublishPrivacy(models.DB, cfg, service.PrivacyEngine().Version, 0)
+	requireNoError(t, err)
 }
-func gatewayRequest(f gin.HandlerFunc, body string) *httptest.ResponseRecorder {
-	ctx := context.WithValue(context.Background(), consts.ContextKeyAllowAllModel, true)
-	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(42))
-	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
-	req := httptest.NewRequestWithContext(ctx, "POST", "/", strings.NewReader(body))
-	for _, k := range []string{"User-Agent", "Cookie", "X-Trace", "Baggage", "X-Forwarded-For", "X-Api-Key", "Authorization"} {
-		req.Header.Set(k, "caller-secret")
-	}
-	return callHandler(f, req, gin.Param{Key: "modelAction", Value: "m-test:generateContent"})
-}
-
-const sampleAddress = "alice@company.cn"
-const sampleChat = `{"model":"m-test","messages":[{"role":"user","content":"alice@company.cn"}]}`
 
 func TestPrivacyGateway(t *testing.T) {
-	for _, tc := range []struct {
-		protocol              string
-		handler               gin.HandlerFunc
-		input, path, response string
-	}{
-		{consts.StyleOpenAI, ChatCompletionsHandler, sampleChat, "messages.0.content", `{"choices":[{"message":{"content":"%s"}}],"usage":{"total_tokens":3}}`},
-		{consts.StyleAnthropic, Messages, sampleChat, "messages.0.content", `{"content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":3}}`},
-		{consts.StyleGemini, GeminiGenerateContentHandler, `{"contents":[{"role":"user","parts":[{"text":"alice@company.cn"}]}]}`, "contents.0.parts.0.text", `{"candidates":[{"content":{"parts":[{"text":"%s"}]}}],"usageMetadata":{"totalTokenCount":3}}`},
-		{consts.StyleOpenAIRes, ResponsesHandler, `{"model":"m-test","input":"alice@company.cn"}`, "input", `{"output":[{"type":"message","content":[{"type":"output_text","text":"%s"}]}],"usage":{"total_tokens":3}}`},
-		{consts.StyleOpenAIDecisions, DecisionsHandler, `{"model":"m-test","input":"alice@company.cn","questions":[{"type":"predicate","instructions":"Refund?"}]}`, "input", `{"answers":[{"type":"refusal","refusal":"%s"}],"usage":{"total_tokens":3}}`},
-		{"count_tokens", CountTokens, sampleChat, "messages.0.content", `{"input_tokens":3,"echo":"%s"}`},
-	} {
-		t.Run(tc.protocol, func(t *testing.T) {
-			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-				raw, _ := io.ReadAll(r.Body)
-				tag := gjson.GetBytes(raw, tc.path).Str
-				if !strings.HasPrefix(tag, privacy.Prefix) || bytes.Contains(raw, []byte(sampleAddress)) || strings.Contains(fmt.Sprint(r.Header), "caller-secret") {
-					t.Errorf("unsafe outbound: %s %s", raw, r.Header)
-				}
+	for _, tc := range gatewayMatrix {
+		t.Run(tc.style, func(t *testing.T) {
+			up := tc.sampleServer(t, func(w http.ResponseWriter, tag string) {
 				w.Header().Set("X-Unsafe", "server-secret")
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, tc.response, tag)
+				fmt.Fprintf(w, tc.sampleReply, tag)
 			})
-			cfg := setupPrivacy(t, up.URL)
-			if tc.protocol == "count_tokens" {
-				configureCounter(t, up.URL, "test")
-			} else {
-				requireNoError(t, models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", tc.protocol).Error)
-			}
-			publish(t, cfg)
-			w := gatewayRequest(tc.handler, tc.input)
-			if w.Code != 200 || w.Header().Get("X-Unsafe") != "" || strings.Contains(w.Body.String(), privacy.Prefix) || tc.protocol != "count_tokens" && !strings.Contains(w.Body.String(), sampleAddress) {
-				t.Fatalf("client %d %s", w.Code, w.Body.String())
+			publish(t, tc.setup(t, up.URL))
+			w := gatewayRequest(tc.handler, tc.payload(sampleAddress, false))
+			body := checkGateway(t, "client", w, 200, "", privacy.Prefix)
+			if w.Header().Get("X-Unsafe") != "" || tc.style != "count_tokens" && !strings.Contains(body, sampleAddress) {
+				t.Fatal("unsafe header or missing restoration")
 			}
 			waitRelayLogs(t)
 			var ev models.PrivacyEvent
-			if err := models.DB.First(&ev).Error; err != nil || ev.Outcome != "ok" || ev.Attempts != 1 || ev.Masked != 1 || ev.KeyID != 42 || gjson.GetBytes(ev.Profile, "personal_ns").Int() <= 0 {
-				t.Fatalf("audit %+v %v", ev, err)
+			requireNoError(t, models.DB.First(&ev).Error)
+			tc.checkAudit(t, ev, "ok", 1)
+			if ev.Masked != 1 || gjson.GetBytes(ev.Profile, "personal_ns").Int() <= 0 {
+				t.Fatal("expected one mask and a personal inspection timing")
 			}
 			var logs []models.ChatLog
-			models.DB.Find(&logs)
-			if tc.protocol != "count_tokens" && (len(logs) != 1 || logs[0].TraceID != ev.Trace || logs[0].ChatIO || logs[0].TotalTokens != 3) {
-				t.Fatalf("logs %+v", logs)
+			requireNoError(t, models.DB.Find(&logs).Error)
+			if tc.style != "count_tokens" && (len(logs) != 1 || logs[0].TraceID != ev.Trace || logs[0].ChatIO || logs[0].TotalTokens != 3) {
+				t.Fatalf("wrong trace, IO or token usage: logs=%d", len(logs))
 			}
-			b, _ := json.Marshal([]any{logs, ev})
-			for _, s := range []string{"caller-secret", sampleAddress, privacy.Prefix, "server-secret"} {
-				if bytes.Contains(b, []byte(s)) {
-					t.Errorf("log exposure: %s", b)
-				}
-			}
+			checkAbsent(t, "billing and audit", relayJSON(t, []any{logs, ev}), "caller-secret", sampleAddress, privacy.Prefix, "server-secret")
 		})
 	}
 }
+
 func TestPrivacyLimitsAndErrors(t *testing.T) {
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
 		w.WriteHeader(502)
 		io.WriteString(w, "upstream-secret alice@company.cn")
 	})
 	cfg := setupPrivacy(t, up.URL)
-	for _, a := range []string{"block", "trusted_only", "mask"} {
-		cfg.Policies[0].Actions = map[string]privacy.Action{"EMAIL": {Action: a, Domains: []string{"private"}}}
+	for _, tc := range []struct {
+		action string
+		calls  int32
+	}{{"block", 0}, {"trusted_only", 0}, {"mask", 1}} {
+		cfg.Policies[0].Actions = map[string]privacy.Action{"EMAIL": {Action: tc.action, Domains: []string{"private"}}}
 		publish(t, cfg)
 		w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-		if w.Code < 400 || strings.Contains(w.Body.String(), "secret") || strings.Contains(w.Body.String(), sampleAddress) {
-			t.Fatalf("%s %d %s", a, w.Code, w.Body.String())
+		if w.Code < 400 {
+			t.Fatalf("%s: HTTP %d, expected refusal", tc.action, w.Code)
 		}
-		if a != "mask" && calls.Load() != 0 {
-			t.Fatal("unauthorized outbound")
-		}
-	}
-	if calls.Load() != 1 {
-		t.Fatal("expected one upstream failure")
+		checkAbsent(t, tc.action, w.Body.String(), "secret", sampleAddress)
+		checkCalls(t, tc.action, tc.calls, up)
 	}
 	flushAsyncLogs(t)
-	var logs []models.ChatLog
-	models.DB.Find(&logs)
-	if len(logs) != 1 || logs[0].ChatIO || strings.Contains(logs[0].Error, "secret") {
-		t.Fatalf("%+v", logs)
+	log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
+	if log.ChatIO || strings.Contains(log.Error, "secret") {
+		t.Fatal("retained IO or upstream error secret")
 	}
 }
+
 func TestPrivacyManagement(t *testing.T) {
 	cfg := setupPrivacy(t, "http://localhost:1234")
 	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}}
 	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api", middleware.Auth("admin")), true)
+	r := privacyRouter(middleware.Auth("admin"))
 	run := func(method, path string, content gin.H, auth string, code int) string {
 		t.Helper()
 		var raw string
@@ -252,11 +205,7 @@ func TestPrivacyManagement(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/privacy/"+path, strings.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+auth)
 		req.Header.Set("If-Match", `"0"`)
-		w := serveRequest(r, req)
-		if w.Code != code || strings.Contains(w.Body.String(), "confidential-omega") {
-			t.Fatalf("%d %s", w.Code, w.Body.String())
-		}
-		return w.Body.String()
+		return checkGateway(t, method+" "+path, serveRequest(r, req), code, "", "confidential-omega")
 	}
 	run("GET", "policies", nil, "not-admin", 401)
 	preview := run("POST", "preview", gin.H{"config": cfg, "sample": "confidential-omega"}, "admin", 200)
@@ -294,25 +243,24 @@ func TestPrivacyManagement(t *testing.T) {
 }
 
 func TestPrivacyTrustedBridgeAndBackup(t *testing.T) {
-	var forbidden, attempts atomic.Int32
-	direct := relayServer(t, func(w http.ResponseWriter, r *http.Request) { forbidden.Add(1); w.WriteHeader(500) })
+	var attempts atomic.Int32
+	direct := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) { w.WriteHeader(500) })
 	cfg := setupPrivacy(t, direct.URL)
 	var model models.Model
-	models.DB.First(&model)
-	models.DB.Model(&model).Update("max_retry", 4)
+	requireNoError(t, models.DB.First(&model).Error)
+	requireNoError(t, models.DB.Model(&model).Update("max_retry", 4).Error)
 	for _, backup := range []bool{false, true} {
-		upstream := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
+		upstream := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
 			attempts.Add(1)
-			raw, _ := io.ReadAll(r.Body)
-			if !bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("sk-example-0123456789")) {
-				t.Errorf("bad trust projection: %s", raw)
+			if !strings.Contains(r.body, sampleAddress) || strings.Contains(r.body, "sk-example-0123456789") {
+				t.Error("bad trust projection")
 			}
 			if !backup {
 				w.WriteHeader(500)
 				io.WriteString(w, sampleAddress)
 				return
 			}
-			token := exitInput(raw, "messages.0.content")
+			token := r.text(chatProtocol.inputPath)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"id":"m","type":"message","role":"assistant","model":"test","content":[{"type":"text","text":%q}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`, token)
 		})
@@ -325,43 +273,38 @@ func TestPrivacyTrustedBridgeAndBackup(t *testing.T) {
 	cfg.Policies[0].Actions = map[string]privacy.Action{"EMAIL": {Action: "trusted_only", Domains: []string{"internal"}}}
 	publish(t, cfg)
 	w := gatewayRequest(ChatCompletionsHandler, fmt.Sprintf(exitMessages, sampleAddress+"\nAuthorization: Bearer sk-example-0123456789"))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "sk-example-0123456789") || attempts.Load() != 2 || forbidden.Load() != 0 {
-		t.Fatalf("%d %s attempts=%d unauthorized=%d", w.Code, w.Body.String(), attempts.Load(), forbidden.Load())
+	checkGateway(t, "trusted bridge", w, 200, "sk-example-0123456789")
+	checkCalls(t, "untrusted provider", 0, direct)
+	if attempts.Load() != 2 {
+		t.Fatalf("trusted attempts=%d, want 2", attempts.Load())
 	}
 }
+
 func TestPrivacyGatewayStream(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		tag := gjson.GetBytes(raw, "messages.0.content").Str
-		w.Header().Set("Content-Type", "text/event-stream")
-		if !strings.HasPrefix(tag, privacy.Prefix) {
-			t.Errorf("unmasked %s", raw)
+	w := sampleStream(t, func(w http.ResponseWriter, tag string) {
+		if len(tag) < 11 {
+			t.Error("marker too short to split")
 			return
 		}
 		for _, part := range []string{tag[:1], tag[1:11], tag[11:]} {
-			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", part)
-			w.(http.Flusher).Flush()
+			writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\n", part))
 		}
 		io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"total_tokens\":11}}\n\ndata: [DONE]\n\n")
 	})
-	cfg := setupPrivacy(t, up.URL)
-	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), sampleAddress) || strings.Contains(w.Body.String(), privacy.Prefix) || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("SSE %d %s", w.Code, w.Body.String())
+	checkGateway(t, "split SSE", w, 200, sampleAddress, privacy.Prefix)
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Error("SSE response is cacheable")
 	}
 	waitFor(t, "usage", func() bool {
 		var l models.ChatLog
 		return models.DB.Limit(1).Find(&l).Error == nil && l.TotalTokens == 11 && !l.ChatIO
 	})
 }
+
 func TestPrivacyRerouteAndRevocation(t *testing.T) {
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("private-ticket")) || gjson.GetBytes(raw, "model").Str != "test-model" {
-			t.Error(string(raw))
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if strings.Contains(r.body, sampleAddress) || strings.Contains(r.body, "private-ticket") || r.get("model").Str != "test-model" {
+			t.Error("wrong rerouted model or unmasked input")
 		}
 		io.WriteString(w, `{"choices":[],"usage":{"total_tokens":1}}`)
 	})
@@ -377,18 +320,17 @@ func TestPrivacyRerouteAndRevocation(t *testing.T) {
 		c.Request = c.Request.WithContext(context.WithValue(ctx, consts.ContextKeyAllowModels, []string{"external"}))
 		ChatCompletionsHandler(c)
 	}, raw)
-	if denied.Code != 403 || gjson.Get(denied.Body.String(), "error.type").Str != "model_forbidden" || calls.Load() != 0 {
-		t.Fatalf("unauthorized reroute: status=%d calls=%d", denied.Code, calls.Load())
+	if denied.Code != 403 || gjson.Get(denied.Body.String(), "error.type").Str != "model_forbidden" || up.calls.Load() != 0 {
+		t.Fatalf("unauthorized reroute: status=%d calls=%d", denied.Code, up.calls.Load())
 	}
 	flushAsyncLogs(t)
 	event := relayAudit(t, denied.Header().Get("X-LLMIO-Trace"))
 	if event.Outcome != "model_forbidden" || event.Model != "external" || event.Attempts != 0 {
-		t.Fatalf("denied reroute audit: %+v", event)
+		t.Fatalf("denied reroute: incorrect outcome, model or attempts (%d)", event.Attempts)
 	}
 	w := gatewayRequest(ChatCompletionsHandler, raw)
-	if w.Code != 200 || calls.Load() != 1 {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
-	}
+	checkGateway(t, "authorized reroute", w, 200, "")
+	checkCalls(t, "authorized reroute", 1, up)
 	old := service.PrivacyEngine().Match(42, "external")
 	ctx, cancel, err := service.DispatchContext(t.Context(), old)
 	requireNoError(t, err)
@@ -401,40 +343,25 @@ func TestPrivacyRerouteAndRevocation(t *testing.T) {
 }
 
 func TestPrivacyStoredCopies(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		content := gjson.GetBytes(raw, "messages.0.content").Str
-		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s output@company.cn"}}],"usage":{"total_tokens":3}}`, content)
-	})
-	cfg := setupPrivacy(t, up.URL)
+	cfg := storedChat(t, `{"choices":[{"message":{"content":"%s output@company.cn"}}],"usage":{"total_tokens":3}}`)
 	for _, mode := range []string{"observe", "enforce"} {
 		cfg.Policies[0].Mode = mode
-		cfg.Policies[0].Retention = "sanitized"
 		publish(t, cfg)
-		w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), sampleAddress) {
-			t.Fatalf("reply %s", w.Body.String())
-		}
-		waitRelayLogs(t)
-		var row models.ChatIO
-		requireNoError(t, models.DB.Last(&row).Error)
+		row := checkStoredChat(t, mode)
 		text := string(row.Input) + row.OfString
 		if strings.Contains(text, "@") || strings.Contains(text, privacy.Prefix) || strings.Count(text, "[REDACTED]") < 3 {
-			t.Fatalf("stored unsafe %s", text)
+			t.Fatalf("%s: unsafe stored copy (%d redactions)", mode, strings.Count(text, "[REDACTED]"))
 		}
 	}
 }
+
 func TestPrivacyExtraBodyAndRedirect(t *testing.T) {
-	var redirected atomic.Bool
-	trap := relayServer(t, func(w http.ResponseWriter, r *http.Request) { redirected.Store(true) })
-	var sent atomic.Bool
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		sent.Store(true)
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte("@")) || !bytes.Contains(raw, []byte("REDACTED")) || r.Header.Get("Cookie") != "" {
-			t.Errorf("extra body or cookies leaked %s", raw)
+	trap := privacyUpstream(t, func(http.ResponseWriter, privacyRequest) {})
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if strings.Contains(r.body, "@") || !strings.Contains(r.body, "REDACTED") || r.Header.Get("Cookie") != "" {
+			t.Error("extra body or cookies leaked")
 		}
-		http.Redirect(w, r, trap.URL, 307)
+		http.Redirect(w, r.Request, trap.URL, 307)
 	})
 	cfg := setupPrivacy(t, up.URL)
 	link := relayLink(t)
@@ -444,8 +371,8 @@ func TestPrivacyExtraBodyAndRedirect(t *testing.T) {
 	requireNoError(t, models.DB.Save(&link).Error)
 	publish(t, cfg)
 	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code == 200 || !sent.Load() || redirected.Load() {
-		t.Fatalf("redirect status %d, sent=%v trap=%v", w.Code, sent.Load(), redirected.Load())
+	if w.Code == 200 || up.calls.Load() == 0 || trap.calls.Load() != 0 {
+		t.Fatalf("redirect status %d, sent=%v trap=%v", w.Code, up.calls.Load(), trap.calls.Load())
 	}
 }
 
@@ -461,49 +388,45 @@ func TestPrivacyHealingDropsAuthority(t *testing.T) {
 func checkHealingDropsAuthority(t *testing.T, scope, kept, removed, forbidden string) {
 	service.InvalidateSelfHealPolicy()
 	defer service.InvalidateSelfHealPolicy()
-	var attempts atomic.Int32
 	var previous atomic.Value
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte("@")) || bytes.Contains(raw, []byte(exitTicket)) || bytes.Contains(raw, []byte(forbidden)) {
-			t.Errorf("sensitive data: %s", raw)
-		}
-		if attempts.Add(1) == 1 {
-			previous.Store(gjson.GetBytes(raw, "top_k").Str)
-			if !strings.Contains(gjson.GetBytes(raw, "top_k").Str, privacy.Prefix) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		checkAbsent(t, "healing request", r.body, "@", exitTicket, forbidden)
+		if r.attempt == 1 {
+			previous.Store(r.get("top_k").Str)
+			if !strings.Contains(r.get("top_k").Str, privacy.Prefix) {
 				t.Error("missing initial parameter marker")
 			}
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"message":"Unrecognized request argument supplied: top_k"}}`)
 			return
 		}
-		if gjson.GetBytes(raw, "top_k").Exists() {
+		if r.get("top_k").Exists() {
 			t.Error("parameter retained")
 		}
-		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s %s"}}],"usage":{"total_tokens":3}}`, gjson.GetBytes(raw, "messages.0.content").Str, previous.Load())
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s %s"}}],"usage":{"total_tokens":3}}`, r.get("messages.0.content").Str, previous.Load())
 	})
-	cfg := setupPrivacyScope(t, up.URL, scope)
+	cfg := setupPrivacyScope(t, up.URL, scope, syntheticSQLite)
 	publish(t, cfg)
 	body := fmt.Sprintf(exitMessages, kept)
 	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(body, `"model"`, fmt.Sprintf(`"top_k":%q,"model"`, removed), 1))
-	if w.Code != 200 || attempts.Load() != 2 || !strings.Contains(w.Body.String(), kept) || !strings.Contains(w.Body.String(), privacy.Prefix) || strings.Contains(w.Body.String(), forbidden) {
-		t.Fatalf("unexpected authority: %d %d %s", attempts.Load(), w.Code, w.Body.String())
+	reply := checkGateway(t, scope, w, 200, kept, forbidden)
+	if up.calls.Load() != 2 || !strings.Contains(reply, privacy.Prefix) {
+		t.Fatalf("unexpected healing authority after %d attempts", up.calls.Load())
 	}
 }
 
 func TestPrivacyMessagesToChat(t *testing.T) {
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte("@")) || !bytes.Contains(raw, []byte(privacy.Prefix)) {
-			t.Errorf("bridge request %s", raw)
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if strings.Contains(r.body, "@") || !strings.Contains(r.body, privacy.Prefix) {
+			t.Error("unsafe bridge request")
 		}
-		text := exitInput(raw, "messages.0.content")
+		text := r.text(chatProtocol.inputPath)
 		fmt.Fprintf(w, `{"id":"chatcmpl-m","model":"test","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`, text)
 	})
 	publish(t, setupPrivacy(t, up.URL))
 	w := gatewayRequest(Messages, sampleChat)
 	if w.Code != 200 || gjson.GetBytes(w.Body.Bytes(), "content.0.text").Str != sampleAddress {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
+		t.Fatalf("messages to chat: HTTP %d or incorrect restored field", w.Code)
 	}
 }
 
@@ -564,26 +487,18 @@ func TestCountTokensCredentialBoundary(t *testing.T) {
 }
 
 func TestPrivacyCountEndpointRevokedDuringRead(t *testing.T) {
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
 		io.WriteString(w, `{"input_tokens":12}`)
 	})
-	cfg := setupPrivacy(t, up.URL)
-	configureCounter(t, up.URL, "test")
-	publish(t, cfg)
+	publish(t, countProtocol.setup(t, up.URL))
 	w := gatewayRequest(func(c *gin.Context) {
 		c.Request.Body = io.NopCloser(&invalidateReader{Reader: c.Request.Body})
 		CountTokens(c)
 	}, sampleChat)
-	if w.Code != 503 || calls.Load() != 0 {
-		t.Fatalf("revoked endpoint: HTTP %d calls=%d", w.Code, calls.Load())
-	}
+	checkGateway(t, "revoked counter", w, 503, "")
+	checkCalls(t, "revoked counter", 0, up)
 	flushAsyncLogs(t)
-	var ev models.PrivacyEvent
-	if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&ev).Error; err != nil || ev.Attempts != 0 || ev.Outcome != "privacy_unavailable" {
-		t.Fatalf("revoked before dispatch: attempts=%d outcome=%q err=%v", ev.Attempts, ev.Outcome, err)
-	}
+	countProtocol.checkAudit(t, relayAudit(t, w.Header().Get("X-LLMIO-Trace")), "privacy_unavailable", 0)
 }
 
 type invalidateReader struct{ io.Reader }
@@ -595,10 +510,9 @@ func (r *invalidateReader) Read(b []byte) (int, error) {
 
 func TestPrivacyFieldExceptionLifecycle(t *testing.T) {
 	const public = "synth.public@example.org"
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		if gjson.GetBytes(raw, "messages.0.content").Str != public || !strings.HasPrefix(gjson.GetBytes(raw, "messages.1.content").Str, privacy.Prefix) {
-			t.Errorf("wrong field scope: %s", raw)
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if r.get("messages.0.content").Str != public || !strings.HasPrefix(r.get("messages.1.content").Str, privacy.Prefix) {
+			t.Error("wrong field scope")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":1}}`)
 	})
@@ -623,22 +537,17 @@ func TestPrivacyFieldExceptionLifecycle(t *testing.T) {
 	requireNoError(t, service.InitPrivacy(models.DB, true))
 	body := `{"model":"m-test","messages":[{"role":"system","content":"synth.public@example.org"},{"role":"user","content":"synth.public@example.org"}]}`
 	w := gatewayRequest(ChatCompletionsHandler, body)
-	if w.Code != 200 {
-		t.Fatalf("forwarding: %d %s", w.Code, w.Body.String())
-	}
+	checkGateway(t, "field exception", w, 200, "")
 	draft, _, _ = service.PublicPrivacy(models.DB)
 	w = privacyPreview(t, privacyRouter(), gin.H{"config": draft, "document": true, "sample": body})
 	if w.Code != 200 || strings.Contains(w.Body.String(), public) || gjson.Get(w.Body.String(), "data.counts.EMAIL").Int() != 1 || strings.Count(w.Body.String(), "REDACTED") != 2 {
-		t.Fatalf("unsafe preview: %s", w.Body.String())
+		t.Fatalf("field preview: HTTP %d redactions=%d", w.Code, strings.Count(w.Body.String(), "REDACTED"))
 	}
 }
 
 func TestPrivacyImageDecisionAudit(t *testing.T) {
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		if bytes.Contains(body, []byte(sampleAddress)) || !bytes.Contains(body, []byte("private.png")) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if strings.Contains(r.body, sampleAddress) || !strings.Contains(r.body, "private.png") {
 			t.Error("incorrect upstream body")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -648,28 +557,31 @@ func TestPrivacyImageDecisionAudit(t *testing.T) {
 	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("image", true).Error)
 	raw := `{"model":"m-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/private.png"}},{"type":"text","text":"alice@company.cn"}]}]}`
 	router := privacyRouter()
-	for _, allow := range []bool{false, true} {
-		if allow {
+	for _, tc := range []struct {
+		allow   bool
+		code    int
+		outcome string
+		calls   int32
+	}{
+		{false, 422, "privacy_uninspectable", 0},
+		{true, 200, "ok", 1},
+	} {
+		if tc.allow {
 			cfg.Policies[0].AllowUnchecked = []string{"image"}
 		}
 		preview := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": raw, "model": "m-test"})
 		data := gjson.Get(preview.Body.String(), "data")
-		if data.Get("issues.0.reason").Str != "image" || data.Get("partial").Bool() != allow || (!allow && data.Get("http_status").Int() != 422) || (allow && data.Get("action").Str != "mask") || strings.Contains(preview.Body.String(), "private.png") || calls.Load() != 0 {
-			t.Fatal(preview.Body.String())
+		if data.Get("issues.0.reason").Str != "image" || data.Get("partial").Bool() != tc.allow || (!tc.allow && data.Get("http_status").Int() != 422) || (tc.allow && data.Get("action").Str != "mask") || strings.Contains(preview.Body.String(), "private.png") || up.calls.Load() != 0 {
+			t.Fatalf("image preview allow=%t: incorrect inspection or unexpected dispatch", tc.allow)
 		}
 		publish(t, cfg)
 		w := gatewayRequest(ChatCompletionsHandler, raw)
 		flushAsyncLogs(t)
 		ev := relayAudit(t, w.Header().Get("X-LLMIO-Trace"))
-		if ev.Model != "m-test" || ev.Partial != allow || gjson.GetBytes(ev.Issues, "0.reason").Str != "image" || bytes.Contains(ev.Issues, []byte("private.png")) {
-			t.Fatal(ev.Model, ev.Partial, string(ev.Issues))
-		}
-		if allow {
-			if w.Code != 200 || ev.Outcome != "ok" || calls.Load() != 1 {
-				t.Fatal(w.Code, w.Body.String(), ev.Outcome)
-			}
-		} else if w.Code != 422 || ev.Outcome != "privacy_uninspectable" || calls.Load() != 0 {
-			t.Fatal(w.Code, ev.Outcome)
+		checkGateway(t, tc.outcome, w, tc.code, "")
+		checkCalls(t, tc.outcome, tc.calls, up)
+		if ev.Outcome != tc.outcome || ev.Model != "m-test" || ev.Partial != tc.allow || gjson.GetBytes(ev.Issues, "0.reason").Str != "image" || bytes.Contains(ev.Issues, []byte("private.png")) {
+			t.Fatalf("image audit: want %s partial=%t", tc.outcome, tc.allow)
 		}
 	}
 }

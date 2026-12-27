@@ -540,7 +540,7 @@ func TestSuggestUnknownSourceIsSkipped(t *testing.T) {
 }
 
 func TestSuggestPackageLevelEntry(t *testing.T) {
-	setupMetaDB(t)
+	setupPolicyDB(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 

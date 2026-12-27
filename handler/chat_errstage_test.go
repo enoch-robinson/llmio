@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,37 +12,31 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-func setupErrstageDB(t *testing.T, baseURL string) {
+func setupErrstageDB(t *testing.T, baseURL string, mode testDBMode) {
 	t.Helper()
-	db, err := models.OpenSQLite(filepath.Join(t.TempDir(), "errstage-handler.db"), false)
+	db, err := models.OpenSQLite(mode.dsn(t), false)
 	requireNoError(t, err)
 	seedRelayDB(t, db, models.Provider{Name: "prov-errstage"}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
 }
 
 func setupErrorBodyDB(t *testing.T, baseURL, matcher string) {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "errorbody-handler.db")), &gorm.Config{})
-	requireNoError(t, err)
+	db := openHandlerDB(t, syntheticSQLite)
 	seedRelayDB(t, db, models.Provider{Name: "prov-errorbody", ErrorMatcher: matcher}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
 }
 
-func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model string) {
+func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model string, mode testDBMode) {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "model.db")), &gorm.Config{})
-	requireNoError(t, err)
+	db := openHandlerDB(t, mode)
 	seedRelayDB(t, db, models.Provider{Name: "p"}, baseURL, "k", "u", models.Model{Name: model, MaxRetry: maxRetry, TimeOut: timeOut})
 }
 
 func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, upstream string, model models.Model) {
 	t.Helper()
-	pool, err := db.DB()
-	requireNoError(t, err)
-	t.Cleanup(func() { requireNoError(t, pool.Close()) })
-	requireNoError(t, db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{}))
+	migrateHandlerDB(t, db, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{})
 	provider.Type = consts.StyleOpenAI
 	provider.Config = `{"base_url":"` + url + `","api_key":"` + key + `"}`
 	model.Strategy = consts.BalancerDefault
@@ -57,9 +50,22 @@ func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, 
 	models.DB = db
 	service.InvalidateModelRouteCache()
 	t.Cleanup(func() {
-		flushAsyncLogs(t)
 		models.DB = prev
 		service.InvalidateModelRouteCache()
+	})
+	requireNoError(t, service.InitLogRecorder(t.Context()))
+	checkRelayLogsOnCleanup(t)
+}
+
+func checkRelayLogsOnCleanup(t *testing.T) {
+	t.Helper()
+	failures, drops := service.LogWriteFailures(), service.LogQueueDrops()
+	t.Cleanup(func() {
+		waitRelayLogs(t)
+		failed, dropped := service.LogWriteFailures()-failures, service.LogQueueDrops()-drops
+		if failed != 0 || dropped != 0 {
+			t.Errorf("relay lost logs: write failures=%d, queue drops=%d", failed, dropped)
+		}
 	})
 }
 
@@ -77,20 +83,30 @@ func doChatRequest(t *testing.T) *httptest.ResponseRecorder {
 	return w
 }
 
-func countLogs(t *testing.T, status string) (int64, error) {
-	t.Helper()
-	return gorm.G[models.ChatLog](models.DB).Where("status = ?", status).Count(context.Background(), "id")
-}
-
 func waitRelayLog(t *testing.T, status string) models.ChatLog {
 	t.Helper()
-	waitFor(t, status+" log", func() bool {
-		n, err := countLogs(t, status)
-		return err == nil && n > 0
-	})
+	waitRelayLogs(t)
 	var log models.ChatLog
 	requireNoError(t, models.DB.Where("status = ?", status).First(&log).Error)
 	return log
+}
+
+func TestRelayFirstFailurePreservesInflightLog(t *testing.T) {
+	setupErrstageDB(t, "https://example.invalid", syntheticSQLite)
+	id, err := service.BeginLog(models.ChatLog{Name: "inflight"})
+	requireNoError(t, err)
+	defer service.AbandonLog(id)
+	c, w := relayContext(t.Context(), `{"model":"missing","messages":[{"role":"user","content":"hi"}]}`)
+	ChatCompletionsHandler(c)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("missing model: HTTP %d", w.Code)
+	}
+	flushAsyncLogs(t)
+	var failed models.ChatLog
+	requireNoError(t, models.DB.Where("status = ?", consts.StatusError).First(&failed).Error)
+	if failed.ID == id || service.RunningLogCount() != 1 {
+		t.Fatalf("failed log %d, inflight log %d, remaining %d", failed.ID, id, service.RunningLogCount())
+	}
 }
 
 func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
@@ -101,7 +117,7 @@ func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
 		close(started)
 		<-r.Context().Done()
 	})
-	setupErrstageDB(t, upstream.URL)
+	setupErrstageDB(t, upstream.URL, syntheticSQLite)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c, _ := relayContext(ctx, relayStreamRequest)

@@ -2,7 +2,6 @@ package service
 
 import (
 	"errors"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -10,27 +9,16 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
 func setupChatGPTSetupDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "chatgpt-setup.db")), &gorm.Config{})
-	requireNoError(t, err)
-	requireNoError(t, db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.AuthKey{}))
-	prev := models.DB
-	models.DB = db
+	db := setupServiceDB(t, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.AuthKey{})
 	InvalidateModelRouteCache()
+	t.Cleanup(InvalidateModelRouteCache)
 	InvalidateAuthKeyCache()
-	t.Cleanup(func() {
-		InvalidateModelRouteCache()
-		InvalidateAuthKeyCache()
-		models.DB = prev
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(InvalidateAuthKeyCache)
 	return db
 }
 

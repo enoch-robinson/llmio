@@ -35,18 +35,23 @@ func (b *Before) ClearRaw() {
 	b.raw = nil
 }
 
-func toolsPresent(body string) bool {
-	tools := gjson.Get(body, "tools")
+func takeFirst(dst *gjson.Result, value gjson.Result) {
+	if !dst.Exists() {
+		*dst = value
+	}
+}
+
+func toolsPresent(tools gjson.Result) bool {
 	// 非数组（对象/字符串等）在原实现里 Array() 返回单元素切片，视为“有”。
 	return tools.Exists() && (!tools.IsArray() || tools.Get("#").Int() != 0)
 }
 
-func userImage(body, messages, kind string) bool {
+func userImage(body string, messages gjson.Result, kind string) bool {
 	if !strings.Contains(body, `"`+kind+`"`) {
 		return false
 	}
 	var found bool
-	gjson.Get(body, messages).ForEach(func(_, message gjson.Result) bool {
+	messages.ForEach(func(_, message gjson.Result) bool {
 		if message.Get("role").String() == "user" {
 			message.Get("content").ForEach(func(_, part gjson.Result) bool {
 				found = part.Get("type").String() == kind
@@ -65,26 +70,36 @@ func NewBeforerGemini(model string, stream bool) Beforer {
 			return nil, errors.New("model is empty")
 		}
 		body := bytesToString(data)
-		session := gjson.Get(body, "session_id")
-		b := &Before{
-			Model:            model,
-			Stream:           stream,
-			SessionID:        strings.Clone(session.String()),
-			hasSessionID:     session.Exists(),
-			raw:              data,
-			structuredOutput: geminiStructured(body),
-		}
-		b.toolCall = (strings.Contains(body, `"tools"`) && toolsPresent(body)) ||
-			gjson.Get(body, "toolConfig").Exists() || gjson.Get(body, "tool_config").Exists()
+		b := &Before{Model: model, Stream: stream, raw: data}
+		var session, tools, contents gjson.Result
+		seenMIME := map[[2]string]bool{}
+		gjson.Parse(body).ForEach(func(key, value gjson.Result) bool {
+			switch key.Str {
+			case "session_id":
+				takeFirst(&session, value)
+			case "tools":
+				takeFirst(&tools, value)
+			case "toolConfig", "tool_config":
+				b.toolCall = true
+			case "contents":
+				takeFirst(&contents, value)
+			case "generationConfig", "generation_config", "config":
+				b.structuredOutput = b.structuredOutput || geminiStructured(key.Str, value, seenMIME)
+			}
+			return true
+		})
+		b.SessionID, b.hasSessionID = strings.Clone(session.String()), session.Exists()
+		b.toolCall = b.toolCall || toolsPresent(tools) && strings.Contains(body, `"tools"`)
 		checkImage := strings.Contains(body, `"inlineData"`) || strings.Contains(body, `"inline_data"`) ||
 			strings.Contains(body, `"fileData"`) || strings.Contains(body, `"file_data"`)
+		checkTools := strings.Contains(contents.Raw, `"function`) || strings.Contains(contents.Raw, `\`)
 		needParts := func() bool {
-			return !b.toolCall || (checkImage && !b.image)
+			return checkTools && !b.toolCall || checkImage && !b.image
 		}
 		if needParts() {
-			gjson.Get(body, "contents").ForEach(func(_, content gjson.Result) bool {
+			contents.ForEach(func(_, content gjson.Result) bool {
 				content.Get("parts").ForEach(func(_, part gjson.Result) bool {
-					if !b.toolCall {
+					if checkTools && !b.toolCall {
 						b.toolCall = part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
 							part.Get("functionResponse").Exists() || part.Get("function_response").Exists()
 					}
@@ -115,23 +130,17 @@ func geminiImage(part gjson.Result, camel, snake string) bool {
 	return strings.HasPrefix(mime, "image/")
 }
 
-func geminiStructured(body string) bool {
-	for _, path := range []string{
-		"generationConfig.responseJsonSchema", "generationConfig.response_json_schema",
-		"generation_config.responseJsonSchema", "generation_config.response_json_schema",
-		"config.responseJsonSchema", "config.response_json_schema",
-	} {
-		if gjson.Get(body, path).Exists() {
-			return true
-		}
+func geminiStructured(config string, value gjson.Result, seenMIME map[[2]string]bool) bool {
+	if value.Get("responseJsonSchema").Exists() || value.Get("response_json_schema").Exists() {
+		return true
 	}
-	for _, path := range []string{
-		"generationConfig.responseMimeType", "generationConfig.response_mime_type",
-		"generation_config.responseMimeType", "generation_config.response_mime_type",
-		"config.responseMimeType", "config.response_mime_type",
-	} {
-		if strings.EqualFold(gjson.Get(body, path).String(), "application/json") {
-			return true
+	for _, key := range []string{"responseMimeType", "response_mime_type"} {
+		path := [2]string{config, key}
+		if mime := value.Get(key); mime.Exists() && !seenMIME[path] {
+			seenMIME[path] = true
+			if strings.EqualFold(mime.Str, "application/json") {
+				return true
+			}
 		}
 	}
 	return false
@@ -150,63 +159,58 @@ func BeforerAnthropic(data []byte) (*Before, error) {
 }
 
 func beforeMessages(data []byte, style string) (*Before, error) {
-	// 一次顶层 ForEach 同时取 model / stream / session_id / response_format / tools。
 	body := bytesToString(data)
-	root := gjson.Parse(body)
-	var model, sessionID string
-	var stream, hasTools, hasStreamOptions, hasResponseFormat, hasSessionID bool
-	root.ForEach(func(key, value gjson.Result) bool {
+	b := &Before{raw: data}
+	var tools, messages, input, format, usage gjson.Result
+	var hasStreamOptions bool
+	gjson.Parse(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
-			model = value.Str
+			b.Model = value.Str
 		case "stream":
-			stream = value.Bool()
+			b.Stream = value.Bool()
 		case "session_id":
-			sessionID = value.Str
-			hasSessionID = value.Exists()
+			b.SessionID, b.hasSessionID = value.Str, value.Exists()
 		case "tools":
-			hasTools = true
+			takeFirst(&tools, value)
+		case "messages":
+			takeFirst(&messages, value)
+		case "input":
+			takeFirst(&input, value)
+		case "text":
+			takeFirst(&format, value.Get("format.type"))
 		case "stream_options":
 			hasStreamOptions = true
+			takeFirst(&usage, value.Get("include_usage"))
 		case "response_format":
-			hasResponseFormat = true
+			b.structuredOutput = true
 		}
 		return true
 	})
-	if model == "" {
+	if b.Model == "" {
 		return nil, errors.New("model is empty")
 	}
 	// Model/SessionID 来自 gjson 的 body 子串。不复制出来会让整个请求体跟着日志或缓存存活。
-	b := &Before{
-		Model:        strings.Clone(model),
-		Stream:       stream,
-		SessionID:    strings.Clone(sessionID),
-		hasSessionID: hasSessionID,
-		raw:          data,
-	}
-	if style == consts.StyleOpenAI {
-		b.clientUsage = stream && hasStreamOptions && gjson.Get(body, "stream_options.include_usage").Bool()
-		if stream && !b.clientUsage {
+	b.Model, b.SessionID = strings.Clone(b.Model), strings.Clone(b.SessionID)
+	b.toolCall = toolsPresent(tools) && (style == consts.StyleOpenAI || strings.Contains(body, `"tools"`))
+	switch style {
+	case consts.StyleOpenAI:
+		b.clientUsage = b.Stream && usage.Bool()
+		if b.Stream && !b.clientUsage {
 			// 隐私策略可能在预处理之后才启用。限制容量，保证原始 JSON 始终可校验。
 			updated, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
 			if err != nil {
 				return nil, err
 			}
 			b.raw = updated
-			body = bytesToString(updated)
 		}
-		b.toolCall = hasTools && toolsPresent(body)
-		b.structuredOutput = hasResponseFormat && gjson.Get(body, "response_format").Exists()
-		b.image = userImage(body, "messages", "image_url")
-		return b, nil
-	}
-	b.toolCall = strings.Contains(body, `"tools"`) && toolsPresent(body)
-	if style == consts.StyleOpenAIRes {
-		b.structuredOutput = root.Get("text.format.type").Str == "json_schema"
-		b.image = userImage(root.Raw, "input", "input_image")
-	} else {
+		b.image = userImage(body, messages, "image_url")
+	case consts.StyleOpenAIRes:
+		b.structuredOutput = format.Str == "json_schema"
+		b.image = userImage(body, input, "input_image")
+	case consts.StyleAnthropic:
 		b.structuredOutput = b.toolCall
-		b.image = userImage(root.Raw, "messages", "image")
+		b.image = userImage(body, messages, "image")
 	}
 	return b, nil
 }

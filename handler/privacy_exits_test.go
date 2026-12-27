@@ -3,13 +3,14 @@ package handler
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +19,6 @@ import (
 
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/consts"
-	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
@@ -26,144 +26,6 @@ import (
 	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
-
-const (
-	exitTicket = "d7966e5b234f1f02b7abc88fe6d13744"
-	exitAuth   = "Authorization: Bearer "
-	exitCaller = "caller-only-41d7"
-	exitError  = "upstream-only-8adc"
-)
-
-func checkPrivateExit(t *testing.T, where, data string) {
-	t.Helper()
-	for _, v := range []string{exitTicket, exitCaller, exitError} {
-		if strings.Contains(data, v) {
-			t.Errorf("plaintext at %s", where)
-		}
-	}
-}
-
-type exitProtocol struct {
-	style, route       string
-	handler            gin.HandlerFunc
-	request, inputPath string
-	reply, outputPath  string
-	delta, deltaPath   string
-}
-
-const exitMessages = `{"model":"m-test","messages":[{"role":"user","content":%q}]}`
-
-var generationExits = []exitProtocol{
-	{consts.StyleOpenAI, "/v1/chat/completions", ChatCompletionsHandler, exitMessages, "messages.0.content",
-		`{"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`, "choices.0.message.content",
-		`{"choices":[{"index":0,"delta":{"content":%q}}]}`, "choices.0.delta.content"},
-	{consts.StyleAnthropic, "/anthropic/v1/messages", Messages, exitMessages, "messages.0.content",
-		`{"type":"message","role":"assistant","content":[{"type":"text","text":%q}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":3}}`, "content.0.text",
-		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, "delta.text"},
-	{consts.StyleOpenAIRes, "/openai/v1/responses", ResponsesHandler, `{"model":"m-test","input":%q}`, "input",
-		`{"output":[{"type":"message","content":[{"type":"output_text","text":%q}]}],"usage":{"total_tokens":7}}`, "output.0.content.0.text",
-		`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":%q}`, "delta"},
-	{consts.StyleGemini, "/gemini/v1beta/models/*modelAction", GeminiGenerateContentHandler, `{"contents":[{"role":"user","parts":[{"text":%q}]}]}`, "contents.0.parts.0.text",
-		`{"candidates":[{"content":{"parts":[{"text":%q}]}}],"usageMetadata":{"totalTokenCount":7}}`, "candidates.0.content.parts.0.text",
-		`{"candidates":[{"index":0,"content":{"parts":[{"text":%q}]}}]}`, "candidates.0.content.parts.0.text"},
-	{consts.StyleOpenAIDecisions, "/openai/v1/decisions", DecisionsHandler, `{"model":"m-test","input":%q,"questions":[{"type":"predicate","instructions":"Refund?"}]}`, "input",
-		`{"answers":[{"type":"refusal","refusal":%q}],"usage":{"total_tokens":7}}`, "answers.0.refusal", "", ""},
-}
-
-func (p exitProtocol) send(router *gin.Engine, text string, stream bool) *httptest.ResponseRecorder {
-	path := p.route
-	body := fmt.Sprintf(p.request, text)
-	if p.style == consts.StyleGemini {
-		action := "generateContent"
-		if stream {
-			action = "streamGenerateContent"
-		}
-		path = strings.Replace(path, "*modelAction", "m-test:"+action, 1)
-	} else if stream {
-		body = `{"stream":true,` + body[1:]
-	}
-	return exitRequest(router, path, body)
-}
-
-func exitRequest(router *gin.Engine, path, body string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest("POST", path+"?debug="+exitCaller, strings.NewReader(body))
-	for _, name := range []string{"Authorization", "User-Agent", "Cookie", "X-Session-Id", "Baggage", "X-Forwarded-For", "X-Api-Key", "X-Goog-Api-Key"} {
-		req.Header.Set(name, exitCaller)
-	}
-	return serveRequest(router, req)
-}
-
-func exitRouter(path string, handler gin.HandlerFunc) *gin.Engine {
-	router := gin.New()
-	router.Use(middleware.AccessLog())
-	router.POST(path, func(c *gin.Context) {
-		ctx := context.WithValue(c.Request.Context(), consts.ContextKeyAllowAllModel, true)
-		ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
-		c.Request = c.Request.WithContext(context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(42)))
-		handler(c)
-	})
-	admin := router.Group("/api", middleware.Auth("admin"))
-	RegisterPrivacy(admin, true)
-	admin.GET("/logs", GetRequestLogs)
-	admin.GET("/io/:id", GetChatIO)
-	return router
-}
-
-func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) string {
-	t.Helper()
-	req := httptest.NewRequest("GET", "/api/"+path, nil)
-	req.Header.Set("Authorization", "Bearer admin")
-	w := serveRequest(router, req)
-	checkPrivateExit(t, path, fmt.Sprint(w.Header(), w.Body.String()))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), expected) || strings.Contains(w.Body.String(), privacy.Prefix) {
-		t.Errorf("incomplete management view %s: %d", path, w.Code)
-	}
-	return w.Body.String()
-}
-
-func exitInput(raw []byte, field string) string {
-	v := gjson.GetBytes(raw, field)
-	if v.IsArray() {
-		return v.Get("0.text").Str
-	}
-	return v.Str
-}
-
-func captureExitRequest(t *testing.T, where string, r *http.Request, field string) []byte {
-	t.Helper()
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		t.Error(err)
-	}
-	checkPrivateExit(t, where, fmt.Sprint(r.Method, r.Host, r.RequestURI, r.Header, string(raw), r.Trailer))
-	if !strings.Contains(exitInput(raw, field), exitAuth+privacy.Prefix) {
-		t.Errorf("missing marker at %s (%s)", where, field)
-	}
-	return raw
-}
-
-type exitRoute struct {
-	name             string
-	client, upstream exitProtocol
-}
-
-func exitRoutes() []exitRoute {
-	var routes []exitRoute
-	for _, client := range generationExits {
-		for _, up := range generationExits {
-			name := client.style
-			if client.style != up.style {
-				if !(client.style == consts.StyleOpenAI && up.style == consts.StyleAnthropic ||
-					client.style == consts.StyleAnthropic && up.style == consts.StyleOpenAI) {
-					continue
-				}
-				name += "_to_" + up.style
-			}
-			routes = append(routes, exitRoute{name, client, up})
-		}
-	}
-	return routes
-}
 
 // Capture real process descriptors, including output from the router, database
 // and background writer. Never change the parent's global logger or file handles.
@@ -177,7 +39,7 @@ func TestPrivacyExitMatrix(t *testing.T) {
 	}
 	gin.SetMode(gin.ReleaseMode)
 	t.Setenv("DB_COMPRESS", "true")
-	for _, tc := range exitRoutes() {
+	for _, tc := range exitRoutes {
 		t.Run(tc.name, func(t *testing.T) { checkGenerationExits(t, tc.client, tc.upstream, scope) })
 	}
 	if scope == "expanded" {
@@ -198,47 +60,38 @@ func captureExitMatrix(t *testing.T, scope string) {
 		t.Fatalf("exit matrix child exceeded its total budget: %v", ctx.Err())
 	}
 	if err != nil || !bytes.Contains(output, []byte("falling back to backup")) || !bytes.Contains(output, []byte("/v1/chat/completions")) {
-		if t.Failed() {
-			t.Fatal("child failed; output withheld")
+		sites := regexp.MustCompile(`privacy(_[a-z_]+)?_test\.go:[0-9]+:|--- FAIL: TestPrivacyExitMatrix/[a-z0-9_/-]+`)
+		t.Fatalf("incomplete child capture: %v; failures: %s", err, sites.FindAll(output, -1))
+	}
+	check := func(name, route string) {
+		t.Helper()
+		if !bytes.Contains(output, []byte(route)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/"+name+" ")) {
+			t.Fatal("missing child capture", name)
 		}
-		t.Fatalf("incomplete capture: %v\n%s", err, output)
 	}
-	for _, tc := range exitRoutes() {
-		if !bytes.Contains(output, []byte(tc.client.route)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/"+tc.name+" ")) {
-			t.Fatal("missing child capture", tc.name)
-		}
-		t.Logf("%s: proxy, primary, backup, client, inflight, process logs, decoded IO and management clean", tc.name)
+	for _, tc := range exitRoutes {
+		check(tc.name, tc.client.route)
 	}
-	if scope == "focused" {
-		return
+	if scope == "expanded" {
+		check("count_tokens", countExitRoute)
+		check("locked_writer_cancel", chatProtocol.route)
 	}
-	if !bytes.Contains(output, []byte(countExitRoute)) || !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/count_tokens ")) {
-		t.Fatal("missing count capture")
-	}
-	if !bytes.Contains(output, []byte("--- PASS: TestPrivacyExitMatrix/locked_writer_cancel ")) {
-		t.Fatal("missing concurrent fault capture")
-	}
-	t.Log("slow reader canceled under SQLite lock; busy=1 pack_errors=1 billing=2 audit=2 sanitized TEXT=1")
-	t.Log("count_tokens: count-only response, malformed upstream, redirect, block, revocation and audit clean")
 }
 
-func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
+func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 	bridged := tc.style != up.style
-	var primaryCalls, proxyCalls, backupCalls atomic.Int32
 	var rateLimited atomic.Bool
-	primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		primaryCalls.Add(1)
-		captureExitRequest(t, "primary", r, up.inputPath)
+	primary := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		r.checkExit(t, "primary", up.inputPath)
 		w.Header().Set("X-Internal", exitError)
+		code := 502
 		if rateLimited.Load() {
-			http.Error(w, exitError+" "+exitTicket, 429)
-			return
+			code = 429
 		}
-		http.Error(w, exitError+" "+exitTicket, 502)
+		http.Error(w, exitError+" "+exitTicket, code)
 	})
-	proxy := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		proxyCalls.Add(1)
-		body := captureExitRequest(t, "proxy", r, up.inputPath)
+	proxy := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		r.checkExit(t, "proxy", up.inputPath)
 		if !strings.HasPrefix(r.RequestURI, primary.URL+"/") {
 			t.Error("wrong proxy target")
 			w.WriteHeader(400)
@@ -246,10 +99,10 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		}
 		req := r.Clone(r.Context())
 		req.RequestURI = ""
-		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.Body = io.NopCloser(strings.NewReader(r.body))
 		res, err := primary.Client().Transport.RoundTrip(req)
 		if err != nil {
-			t.Error(err)
+			t.Error("proxy round trip failed")
 			w.WriteHeader(502)
 			return
 		}
@@ -259,7 +112,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		io.Copy(w, res.Body)
 	})
 	readyForBody := make(chan struct{})
-	pause := func(w http.ResponseWriter, r *http.Request) {
+	pause := func(w http.ResponseWriter, r privacyRequest) {
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
@@ -268,26 +121,25 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		case <-readyForBody:
 		}
 	}
-	backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		attempt := backupCalls.Add(1)
-		body := captureExitRequest(t, "backup", r, up.inputPath)
+	backup := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		text := r.checkExit(t, "backup", up.inputPath)
 		w.Header().Set("X-Internal", exitError)
-		if attempt == 3 {
+		if r.attempt == 3 {
 			// A successful HTTP status must not release an embedded error.
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"error":{"message":"%s %s"}}`, exitError, exitTicket)
 			return
 		}
-		if attempt == 2 {
+		if r.attempt == 2 {
 			if tc.style == consts.StyleOpenAIDecisions {
 				http.Error(w, exitError+" "+exitTicket, 422)
 				return
 			}
-			if !gjson.GetBytes(body, "stream").Bool() && !strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			if !r.stream() {
 				t.Error("stream lost during failover")
 			}
 			// End in a partial error after a valid marker split across two events.
-			_, tag, ok := strings.Cut(exitInput(body, up.inputPath), exitAuth)
+			_, tag, ok := strings.Cut(text, exitAuth)
 			if !ok || len(tag) < 10 {
 				t.Error("missing split marker")
 				return
@@ -297,8 +149,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 				pause(w, r)
 			}
 			for _, chunk := range []string{"accepted " + tag[:9], tag[9:]} {
-				fmt.Fprintf(w, "data: "+up.delta+"\n\n", chunk)
-				w.(http.Flusher).Flush()
+				writeFrame(w, fmt.Sprintf("data: "+up.delta+"\n\n", chunk))
 			}
 			io.WriteString(w, `data: {"error":{"message":"`+exitError+" "+exitTicket)
 			return
@@ -309,9 +160,9 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		if !bridged {
 			pause(w, r)
 		}
-		fmt.Fprintf(w, up.reply, exitInput(body, up.inputPath))
+		fmt.Fprintf(w, up.reply, text)
 	})
-	cfg := setupPrivacyScope(t, primary.URL, scope)
+	cfg := setupPrivacyScope(t, primary.URL, scope, syntheticSQLite)
 	db := models.DB
 	requireNoError(t, db.AutoMigrate(&models.AuthKey{}))
 	link := relayLink(t)
@@ -323,138 +174,101 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 
-	router := exitRouter(tc.route, tc.handler)
-	send := func(stream bool) *httptest.ResponseRecorder {
-		return tc.send(router, strings.Repeat("safe filler ", 160)+"\n"+exitAuth+exitTicket, stream)
-	}
-	// Non-streaming bridges consume the whole response before registering
-	// the inflight log. Pause the SSE attempt for those routes instead.
-	sendChecked := func(stream, pause bool) *httptest.ResponseRecorder {
+	router := tc.router()
+	input := strings.Repeat("safe filler ", 160) + "\n" + exitAuth + exitTicket
+	send := func(stream, pause bool) *httptest.ResponseRecorder {
 		if !pause {
-			return send(stream)
+			return tc.send(router, input, stream)
 		}
 		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() { done <- send(stream) }()
+		go func() { done <- tc.send(router, input, stream) }()
 		waitFor(t, "backup inflight", func() bool {
-			for _, row := range service.RunningLogs() {
-				if row.Backup && row.Status == consts.StatusRunning {
-					return true
-				}
-			}
-			return false
+			return slices.ContainsFunc(service.RunningLogs(), func(row models.ChatLog) bool {
+				return row.Backup && row.Status == consts.StatusRunning
+			})
 		})
-		inflight, err := json.Marshal(service.RunningLogs())
-		requireNoError(t, err)
-		checkPrivateExit(t, "inflight", string(inflight))
+		checkPrivateExit(t, "inflight", relayJSON(t, service.RunningLogs()))
 		checkExitAdmin(t, router, "logs", "backup-model")
 		close(readyForBody)
 		return <-done
 	}
-	success := sendChecked(false, !bridged)
-	if success.Code != 200 || strings.Count(success.Body.String(), exitTicket) != 1 || !strings.HasSuffix(gjson.Get(success.Body.String(), tc.outputPath).Str, exitAuth+exitTicket) || strings.Contains(success.Body.String(), privacy.Prefix) {
-		t.Fatal("missing authorized restoration", success.Code)
+
+	type observation struct {
+		step  exitStep
+		trace string
 	}
-	checkPrivateExit(t, "authorized response", fmt.Sprint(success.Header(), strings.ReplaceAll(success.Body.String(), exitTicket, "")))
+	var observed []observation
+	record := func(step exitStep, w *httptest.ResponseRecorder) string {
+		t.Helper()
+		observed = append(observed, observation{step, w.Header().Get("X-LLMIO-Trace")})
+		return step.checkReply(t, w)
+	}
+	// Non-streaming bridges consume the whole response before registering
+	// the inflight log. Pause the SSE attempt for those routes instead.
+	success := send(false, !bridged)
+	successTrace := success.Header().Get("X-LLMIO-Trace")
+	body := record(exitStep{"authorized response", 200, "ok", 2, 1}, success)
+	if !strings.HasSuffix(gjson.Get(body, tc.outputPath).Str, exitAuth+exitTicket) || strings.Contains(body, privacy.Prefix) {
+		t.Fatal("missing authorized restoration")
+	}
 	if bridged {
-		waitFor(t, "completed non-streaming log", func() bool { return len(service.RunningLogs()) == 0 })
+		waitRelayLogs(t)
 	}
-	broken := sendChecked(tc.delta != "", bridged)
-	brokenOutcome := "stream_failed"
 	if tc.style == consts.StyleOpenAIDecisions {
-		brokenOutcome = "failed"
-		checkPrivateExit(t, "decision input error", fmt.Sprint(broken.Header(), broken.Body.String()))
-		if broken.Code != 422 || gjson.Get(broken.Body.String(), "error.type").Str != "upstream_rejected_input" {
-			t.Fatal("invalid decision error", broken.Code)
+		body = record(exitStep{"decision input error", 422, "failed", 2, 0}, send(false, false))
+		if gjson.Get(body, "error.type").Str != "upstream_rejected_input" {
+			t.Fatal("invalid decision error")
 		}
 	} else {
-		text := streamRoundtripText(t, broken.Body.String(), tc.deltaPath)
-		if broken.Code != 200 || text != "accepted "+exitTicket || strings.Contains(broken.Body.String(), privacy.Prefix) || strings.Count(broken.Body.String(), exitTicket) != 1 {
-			t.Fatal("wrong split marker restoration before stream failure", broken.Code)
+		body = record(exitStep{"broken stream", 200, "stream_failed", 2, 1}, send(true, bridged))
+		if streamRoundtripText(t, body, tc.deltaPath) != "accepted "+exitTicket || strings.Contains(body, privacy.Prefix) {
+			t.Fatal("wrong split marker restoration before stream failure")
 		}
-		checkPrivateExit(t, "broken stream", fmt.Sprint(broken.Header(), strings.ReplaceAll(broken.Body.String(), exitTicket, "")))
-		if bridged && (strings.Contains(broken.Body.String(), "[DONE]") || strings.Contains(broken.Body.String(), "message_stop")) {
-			t.Error("bridge synthesized success after a truncated error")
+		if bridged {
+			checkAbsent(t, "truncated bridge", body, "[DONE]", "message_stop")
 		}
 	}
-	failed := send(false)
-	checkPrivateExit(t, "embedded error", fmt.Sprint(failed.Header(), failed.Body.String()))
-	if failed.Code != 502 || gjson.Get(failed.Body.String(), "error.type").Str != "privacy_restore_failed" {
-		t.Fatal("expected a generic gateway error", failed.Code)
+	body = record(exitStep{"embedded error", 502, "privacy_restore_failed", 2, 0}, send(false, false))
+	if gjson.Get(body, "error.type").Str != "privacy_restore_failed" {
+		t.Fatal("expected a generic gateway error")
 	}
-	if primaryCalls.Load() != 3 || proxyCalls.Load() != 3 || backupCalls.Load() != 3 {
-		t.Fatal("missing capture before blocking")
-	}
+	checkCalls(t, "before block", 3, primary, proxy, backup)
 	// Finish the prior phase before publishing a new policy. Lock contention
 	// is exercised separately by checkLockedWriterCancel.
-	requireNoError(t, service.FlushLogWriter(t.Context()))
+	waitRelayLogs(t)
 	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
-	blocked := send(false)
-	checkPrivateExit(t, "blocked response", fmt.Sprint(blocked.Header(), blocked.Body.String()))
-	if blocked.Code != 400 || !strings.Contains(blocked.Body.String(), "privacy_blocked") || primaryCalls.Load() != 3 || proxyCalls.Load() != 3 || backupCalls.Load() != 3 {
-		t.Fatalf("status=%d primary=%d proxy=%d backup=%d", blocked.Code, primaryCalls.Load(), proxyCalls.Load(), backupCalls.Load())
+	body = record(exitStep{"blocked response", 400, "privacy_blocked", 0, 0}, send(false, false))
+	if !strings.Contains(body, "privacy_blocked") {
+		t.Fatal("missing block reason")
 	}
-	waitFor(t, "terminal logs", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
-	var logs []models.ChatLog
-	var events []models.PrivacyEvent
-	var ios []models.ChatIO
-	requireNoError(t, db.Find(&logs).Error)
-	requireNoError(t, db.Find(&events).Error)
-	requireNoError(t, db.Find(&ios).Error)
-	if len(events) != 4 || len(logs) != 6 {
-		t.Fatalf("audit=%d billing=%d", len(events), len(logs))
-	}
-	data, err := json.Marshal([]any{events, logs})
-	requireNoError(t, err)
-	checkPrivateExit(t, "billing and audit", string(data))
+	checkCalls(t, "after block", 3, primary, proxy, backup)
+	waitRelayLogs(t)
+	logs := privacyRows[models.ChatLog](t, db, 6)
+	events := privacyRows[models.PrivacyEvent](t, db, 4)
+	checkPrivateExit(t, "billing and audit", relayJSON(t, []any{events, logs}))
 	var successID uint
 	for _, row := range logs {
 		if row.Style != tc.style || row.UpstreamStyle != up.style {
-			t.Errorf("unexpected route %q to %q", row.Style, row.UpstreamStyle)
+			t.Errorf("unexpected route for log %d: want %s to %s", row.ID, tc.style, up.style)
 		}
-		if row.Backup && row.TraceID == success.Header().Get("X-LLMIO-Trace") {
+		if row.Backup && row.TraceID == successTrace {
 			successID = row.ID
-			if row.Status != consts.StatusSuccess || row.TotalTokens != 7 || !row.ChatIO {
-				t.Error("backup usage or IO missing")
-			}
-		} else if row.Status != consts.StatusError || row.ChatIO {
-			t.Errorf("failed attempt: backup=%t status=%s io=%t", row.Backup, row.Status, row.ChatIO)
+			checkBilling(t, row, consts.StatusSuccess, true)
+		} else {
+			checkBilling(t, row, consts.StatusError, false)
 		}
 	}
-	for _, expected := range []struct {
-		response *httptest.ResponseRecorder
-		outcome  string
-		attempts int
-	}{
-		{success, "ok", 2}, {broken, brokenOutcome, 2}, {failed, "privacy_restore_failed", 2}, {blocked, "privacy_blocked", 0},
-	} {
-		trace := expected.response.Header().Get("X-LLMIO-Trace")
-		event := relayAudit(t, trace)
-		checkExitAdmin(t, router, "privacy/events?trace="+trace, `"outcome":"`+expected.outcome+`"`)
-		if event.Protocol != tc.style || event.KeyID != 42 {
-			t.Errorf("unexpected protocol/key: %s/%d", event.Protocol, event.KeyID)
-		}
-		if event.Attempts != expected.attempts {
-			t.Errorf("%s attempts=%d", expected.outcome, event.Attempts)
-		}
+	for _, o := range observed {
+		tc.checkAudit(t, relayAudit(t, o.trace), o.step.outcome, o.step.attempts)
+		checkExitAdmin(t, router, "privacy/events?trace="+o.trace, `"outcome":"`+o.step.outcome+`"`)
 	}
-	checkExitAdmin(t, router, "logs", success.Header().Get("X-LLMIO-Trace"))
-	if len(ios) != 1 || ios[0].LogId != successID {
-		t.Fatalf("expected IO only for successful backup, got %d rows", len(ios))
-	}
+	checkExitAdmin(t, router, "logs", successTrace)
+	row := checkStoredExit(t, router, successID)
 	var storage string
 	requireNoError(t, db.Raw("SELECT typeof(input) FROM chat_ios WHERE log_id = ?", successID).Row().Scan(&storage))
-	if storage != "blob" || !strings.Contains(ios[0].OfString, "[REDACTED]") {
+	if storage != "blob" || !strings.Contains(row.OfString, "[REDACTED]") {
 		t.Error("expected compressed input and sanitized output")
-	}
-	for _, row := range ios {
-		body := string(row.Input) + row.OfString + strings.Join(row.OfStringArray, "")
-		checkPrivateExit(t, "decoded SQLite IO", body)
-		if !strings.Contains(body, "[REDACTED]") || strings.Contains(body, privacy.Prefix) {
-			t.Error("unsafe projection")
-		}
-		checkExitAdmin(t, router, fmt.Sprintf("io/%d", row.LogId), "[REDACTED]")
 	}
 
 	if bridged || tc.style != consts.StyleOpenAI {
@@ -467,38 +281,27 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	service.InvalidateModelRouteCache()
 	cfg.Policies[0].Actions = nil
 	publish(t, cfg)
-	startPrimary, startBackup := primaryCalls.Load(), backupCalls.Load()
+	wantPrimary := int32(3 + balancers.MaxFailures)
 	for i := range 2 {
-		w := send(false)
-		if w.Code != 200 || strings.Count(w.Body.String(), exitTicket) != 1 || strings.Contains(w.Body.String(), exitError) {
-			t.Fatalf("request %d: status=%d primary=%d backup=%d", i, w.Code, primaryCalls.Load()-startPrimary, backupCalls.Load()-startBackup)
-		}
-		checkPrivateExit(t, "breaker response", fmt.Sprint(w.Header(), strings.ReplaceAll(w.Body.String(), exitTicket, "")))
-		if primaryCalls.Load()-startPrimary != int32(balancers.MaxFailures) || backupCalls.Load()-startBackup != int32(i+1) {
-			t.Fatal("expected only eligible backup after circuit opened")
-		}
+		step := exitStep{name: fmt.Sprintf("breaker request %d", i), code: 200, tickets: 1}
+		body := step.checkReply(t, send(false, false))
+		checkAbsent(t, step.name, body, exitError)
+		checkCalls(t, step.name+" primary", wantPrimary, primary)
+		checkCalls(t, step.name+" backup", int32(4+i), backup)
 	}
 	// Revoke the backup while the primary is still open. The previously
 	// successful cached route must not override this narrower policy.
 	cfg.Policies[0].Associations = []uint{link.ID}
 	publish(t, cfg)
-	w := send(false)
-	checkPrivateExit(t, "exhausted pool", fmt.Sprint(w.Header(), w.Body.String()))
-	if w.Code != 503 || backupCalls.Load() != startBackup+2 || primaryCalls.Load() != startPrimary+int32(balancers.MaxFailures) {
-		t.Error("no permitted provider: expected zero dispatches and 503", w.Code)
-	}
+	exitStep{name: "exhausted pool", code: 503}.checkReply(t, send(false, false))
+	checkCalls(t, "exhausted primary", wantPrimary, primary)
+	checkCalls(t, "revoked backup", 5, backup)
 }
-
-const countExitRoute = "/anthropic/v1/messages/count_tokens"
 
 // The dedicated counter has no proxy/backup pool, billing row or message
 // restoration. Only a single validated count may leave the gateway.
 func checkCountExits(t *testing.T) {
-	var calls, redirected atomic.Int32
-	trap := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		redirected.Add(1)
-		w.WriteHeader(500)
-	})
+	trap := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) { w.WriteHeader(500) })
 	cases := []struct {
 		name, body string
 		code       int
@@ -516,9 +319,9 @@ func checkCountExits(t *testing.T) {
 		{"overflow", `{"input_tokens":18446744073709551617}`, 502, "privacy_restore_failed"},
 		{"duplicate", `{"input_tokens":7,"input\u005ftokens":9}`, 502, "privacy_restore_failed"},
 	}
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		idx := int(calls.Add(1)) - 1
-		captureExitRequest(t, "count_tokens", r, "messages.0.content")
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		idx := int(r.attempt) - 1
+		r.checkExit(t, "count_tokens", countProtocol.inputPath)
 		if idx >= len(cases) || r.URL.Path != "/messages/count_tokens" || r.URL.RawQuery != "" {
 			t.Error("unexpected count request")
 			w.WriteHeader(500)
@@ -526,64 +329,53 @@ func checkCountExits(t *testing.T) {
 		}
 		w.Header().Set("X-Internal", exitError)
 		if cases[idx].name == "redirect" {
-			http.Redirect(w, r, trap.URL+"/?debug="+exitError, 307)
+			http.Redirect(w, r.Request, trap.URL+"/?debug="+exitError, 307)
 			return
 		}
 		io.WriteString(w, cases[idx].body)
 	})
-	cfg := setupPrivacy(t, up.URL)
+	cfg := countProtocol.setup(t, up.URL)
 	db := models.DB
-	configureCounter(t, up.URL, "test")
 	t.Cleanup(InvalidateCountTokensConfig)
 	cfg.Destinations = []privacy.Destination{{Protocol: "count_tokens", BaseURL: up.URL, Domain: "counter"}}
 	cfg.Policies[0].Domains = []string{"counter"}
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
-	router := exitRouter(countExitRoute, CountTokens)
-	check := func(name string, code int, outcome string, attempts int) {
-		t.Helper()
-		w := exitRequest(router, countExitRoute, fmt.Sprintf(exitMessages, exitAuth+exitTicket))
-		checkPrivateExit(t, name, fmt.Sprint(w.Header(), w.Body.String()))
-		trace := w.Header().Get("X-LLMIO-Trace")
-		if trace == "" || w.Code != code || strings.Contains(w.Body.String(), privacy.Prefix) {
-			t.Errorf("%s: HTTP %d, want %d", name, w.Code, code)
-		}
-		if code == 200 && w.Body.String() != `{"input_tokens":7}` || code != 200 && gjson.Get(w.Body.String(), "error.type").Str != outcome {
-			t.Errorf("%s: expected only count or safe error", name)
-		}
-		flushAsyncLogs(t)
-		var ev models.PrivacyEvent
-		if err := db.Where("trace = ?", trace).First(&ev).Error; err != nil || ev.Outcome != outcome || ev.Protocol != "count_tokens" || ev.KeyID != 42 || ev.Attempts != attempts || ev.Restored != 0 {
-			t.Errorf("%s: audit outcome=%q attempts=%d err=%v", name, ev.Outcome, ev.Attempts, err)
-		}
-		checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
+	router := countProtocol.router()
+	check := func(step exitStep) {
+		t.Run(step.name, func(t *testing.T) {
+			w := countProtocol.send(router, exitAuth+exitTicket, false)
+			body := step.checkReply(t, w)
+			checkAbsent(t, step.name, body, privacy.Prefix)
+			if step.code == 200 && body != `{"input_tokens":7}` || step.code != 200 && gjson.Get(body, "error.type").Str != step.outcome {
+				t.Errorf("%s: expected only count or safe error", step.name)
+			}
+			flushAsyncLogs(t)
+			trace := w.Header().Get("X-LLMIO-Trace")
+			ev := relayAudit(t, trace)
+			countProtocol.checkAudit(t, ev, step.outcome, step.attempts)
+			if ev.Restored != 0 {
+				t.Errorf("%s: count restored %d values", step.name, ev.Restored)
+			}
+			checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
+		})
 	}
 	for _, tc := range cases {
-		check(tc.name, tc.code, tc.outcome, 1)
+		check(exitStep{tc.name, tc.code, tc.outcome, 1, 0})
 	}
 	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
-	check("blocked", 400, "privacy_blocked", 0)
+	check(exitStep{"blocked", 400, "privacy_blocked", 0, 0})
 	cfg.Policies[0].Actions = nil
 	cfg.Destinations = nil
 	publish(t, cfg)
-	check("revoked", 503, "privacy_unavailable", 0)
-	var events []models.PrivacyEvent
-	if err := db.Find(&events).Error; err != nil || len(events) != len(cases)+2 {
-		t.Fatalf("counter audit count=%d err=%v", len(events), err)
+	check(exitStep{"revoked", 503, "privacy_unavailable", 0, 0})
+	events := privacyRows[models.PrivacyEvent](t, db, len(cases)+2)
+	checkPrivateExit(t, "counter audit", relayJSON(t, events))
+	if up.calls.Load() != int32(len(cases)) || trap.calls.Load() != 0 || len(service.RunningLogs()) != 0 {
+		t.Fatalf("count requests=%d redirect=%d", up.calls.Load(), trap.calls.Load())
 	}
-	data, err := json.Marshal(events)
-	requireNoError(t, err)
-	checkPrivateExit(t, "counter audit", string(data))
-	if calls.Load() != int32(len(cases)) || redirected.Load() != 0 || len(service.RunningLogs()) != 0 {
-		t.Fatalf("count requests=%d redirect=%d", calls.Load(), redirected.Load())
-	}
-	for _, model := range []any{&models.ChatLog{}, &models.ChatIO{}} {
-		var n int64
-		if err := db.Model(model).Count(&n).Error; err != nil || n != 0 {
-			t.Fatalf("counter wrote %T: n=%d err=%v", model, n, err)
-		}
-	}
+	checkNoRows(t, &models.ChatLog{}, &models.ChatIO{})
 }
 
 // 两个请求共享同一个真实写入器：让慢读流保持在途，另一条大输入触发
@@ -601,22 +393,13 @@ func checkLockedWriterCancel(t *testing.T) {
 		}
 	}
 	stopped := make(chan struct{})
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		body := captureExitRequest(t, "concurrent upstream", r, "messages.0.content")
-		text := exitInput(body, "messages.0.content")
-		if !gjson.GetBytes(body, "stream").Bool() {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		text := r.checkExit(t, "concurrent upstream", chatProtocol.inputPath)
+		if !r.get("stream").Bool() {
 			fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":7}}`, text)
 			return
 		}
-		defer close(stopped)
-		w.Header().Set("Content-Type", "text/event-stream")
-		frame := fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", text+strings.Repeat("x", 8192))
-		for r.Context().Err() == nil {
-			if _, err := io.WriteString(w, frame); err != nil {
-				return
-			}
-			w.(http.Flusher).Flush()
-		}
+		writeSlowStream(w, r, text, stopped)
 	})
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Retention = "sanitized"
@@ -643,24 +426,18 @@ func checkLockedWriterCancel(t *testing.T) {
 			<-resume
 		}
 	}))
-	const route = "/v1/chat/completions"
-	router := exitRouter(route, ChatCompletionsHandler)
-	gw := httptest.NewServer(router)
+	route := chatProtocol.route
+	router := chatProtocol.router()
+	streamDone := make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(streamDone)
+		router.ServeHTTP(w, r)
+	}))
 	defer gw.Close()
 	clientCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	payload := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
-	req, err := http.NewRequestWithContext(clientCtx, "POST", gw.URL+route, strings.NewReader(`{"stream":true,`+payload[1:]))
-	requireNoError(t, err)
-	res, err := gw.Client().Do(req)
-	requireNoError(t, err)
+	res := readSlowStream(t, clientCtx, gw, route, exitAuth+exitTicket, exitTicket)
 	defer res.Body.Close()
-	prefix := make([]byte, 160)
-	_, err = io.ReadFull(res.Body, prefix)
-	requireNoError(t, err)
-	if res.StatusCode != 200 || !bytes.Contains(prefix, []byte(exitTicket)) {
-		t.Fatal("stream was not restored")
-	}
 	streamTrace := res.Header.Get("X-LLMIO-Trace")
 
 	pool, err := db.DB()
@@ -691,49 +468,39 @@ func checkLockedWriterCancel(t *testing.T) {
 		inflight[row.TraceID] = true
 	}
 	if len(running) != 2 || !inflight[streamTrace] || !inflight[okTrace] || ctx.Err() != nil {
-		t.Fatalf("inflight while locked=%d stream=%s:%t completed=%s:%t busy=%d ctx=%v",
-			len(running), streamTrace, inflight[streamTrace], okTrace, inflight[okTrace], busyCount.Load(), ctx.Err())
+		t.Fatalf("inflight while locked=%d stream=%t completed=%t busy=%d ctx=%v",
+			len(running), inflight[streamTrace], inflight[okTrace], busyCount.Load(), ctx.Err())
 	}
-	raw, err := json.Marshal(running)
-	requireNoError(t, err)
-	checkPrivateExit(t, "locked writer inflight", string(raw))
+	checkPrivateExit(t, "locked writer inflight", relayJSON(t, running))
 	_, err = lock.ExecContext(ctx, "ROLLBACK")
 	requireNoError(t, err)
 	resumeWriter()
+	await(streamDone, "stream handler completion")
 	requireNoError(t, service.FlushLogWriter(ctx))
-	var logs []models.ChatLog
-	var events []models.PrivacyEvent
-	var ios []models.ChatIO
-	requireNoError(t, db.Find(&logs).Error)
-	requireNoError(t, db.Find(&events).Error)
-	requireNoError(t, db.Find(&ios).Error)
+	logs := privacyRows[models.ChatLog](t, db, 2)
+	events := privacyRows[models.PrivacyEvent](t, db, 2)
+	ios := privacyRows[models.ChatIO](t, db, 1)
 	t.Logf("busy=%d pack_errors=%d billing=%d audit=%d io=%d", busyCount.Load(), packErrors.Load(), len(logs), len(events), len(ios))
-	if len(logs) != 2 || len(events) != 2 || len(ios) != 1 || busyCount.Load() != 1 || packErrors.Load() != 1 || len(service.RunningLogs()) != 0 {
+	if busyCount.Load() != 1 || packErrors.Load() != 1 || len(service.RunningLogs()) != 0 {
 		t.Fatal("missing or duplicate records after recovery")
 	}
-	want := map[string]string{streamTrace: "stream_failed", okTrace: "ok"}
-	for _, event := range events {
-		if event.Attempts != 1 || event.Outcome != want[event.Trace] {
-			t.Error("wrong terminal audit", event.Outcome)
+	for _, want := range []struct {
+		trace, outcome, status string
+		keepIO                 bool
+	}{
+		{streamTrace, "stream_failed", consts.StatusError, false},
+		{okTrace, "ok", consts.StatusSuccess, true},
+	} {
+		audit := slices.IndexFunc(events, func(e models.PrivacyEvent) bool { return e.Trace == want.trace })
+		log := slices.IndexFunc(logs, func(l models.ChatLog) bool { return l.TraceID == want.trace })
+		if audit < 0 || log < 0 {
+			t.Fatalf("%s: missing audit or billing trace", want.outcome)
 		}
-	}
-	for _, row := range logs {
-		delete(want, row.TraceID)
-		switch row.TraceID {
-		case streamTrace:
-			if row.Status != consts.StatusError || row.ChatIO {
-				t.Error("canceled stream retained IO or marked successful")
-			}
-		case okTrace:
-			if row.Status != consts.StatusSuccess || !row.ChatIO || row.TotalTokens != 7 || row.ID != ios[0].LogId {
-				t.Error("wrong success billing")
-			}
-		default:
-			t.Fatal("unrecognized trace")
+		chatProtocol.checkAudit(t, events[audit], want.outcome, 1)
+		checkBilling(t, logs[log], want.status, want.keepIO)
+		if want.keepIO && logs[log].ID != ios[0].LogId {
+			t.Error("wrong success IO association")
 		}
-	}
-	if len(want) != 0 {
-		t.Fatal("missing billing trace")
 	}
 	var storage, input string
 	var groups, blocks int
@@ -743,8 +510,6 @@ func checkLockedWriterCancel(t *testing.T) {
 	if storage != "text" || groups != 0 || blocks != 0 || gjson.Get(input, "messages.0.content").Str != wantText || gjson.Get(ios[0].OfString, "choices.0.message.content").Str != wantText {
 		t.Fatalf("incorrect fallback: storage=%s groups=%d blocks=%d", storage, groups, blocks)
 	}
-	raw, err = json.Marshal([]any{logs, events})
-	requireNoError(t, err)
-	checkPrivateExit(t, "recovered records", string(raw)+input+ios[0].OfString)
+	checkPrivateExit(t, "recovered records", relayJSON(t, []any{logs, events})+input+ios[0].OfString)
 	checkExitAdmin(t, router, fmt.Sprintf("io/%d", ios[0].LogId), "[REDACTED]")
 }

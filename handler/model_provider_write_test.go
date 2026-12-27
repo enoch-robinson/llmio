@@ -97,7 +97,7 @@ func TestModelProviderWeight(t *testing.T) {
 }
 
 func TestUpdateModelProviderRollsBackFailedPeakClear(t *testing.T) {
-	setupWritePathDB(t)
+	setupWritePathDBWithMode(t, defaultSQLite)
 	sub := models.Provider{Name: "subscription", Type: consts.StyleChatGPT}
 	insertFixture(t, &sub)
 	seed := models.ModelWithProvider{

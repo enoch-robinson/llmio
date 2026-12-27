@@ -45,7 +45,7 @@ func TestEnhancedRecognition(t *testing.T) {
 				// Use a complete field for reversible masking, independent of display labels.
 				raw := mustJSON(t, map[string]string{"content": pad, "password": tc.value})
 				out := inspect(t, p, string(raw))
-				tag := p.known[tc.value]
+				tag := p.copies[tc.value].tag
 				if tag == "" || gjson.GetBytes(out, "password").Str != tag || p.Masked != 1 {
 					t.Fatalf("structured %s: %v", tc.value, p.Counts)
 				}

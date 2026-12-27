@@ -86,7 +86,7 @@ func TestCredentialAssignmentSemantics(t *testing.T) {
 					return
 				}
 				got := gjson.GetBytes(out, "messages.0.content").String()
-				if tag := p.known[tc.sensitive]; tag == "" || got != strings.Replace(text, tc.sensitive, tag, 1) {
+				if tag := p.copies[tc.sensitive].tag; tag == "" || got != strings.Replace(text, tc.sensitive, tag, 1) {
 					t.Error("wrong masking span")
 				}
 				if checked, err := p.Recheck(t.Context(), out, "", 1, "m"); err != nil || !bytes.Equal(checked, out) {
@@ -159,7 +159,7 @@ func TestCredentialSourceComparisons(t *testing.T) {
 					if p.Counts["TOKEN"] != 1 || p.trail == nil || len(p.trail.hits) != 1 || p.trail.hits[0].Offset != strings.Index(tc.text, tc.sensitive) {
 						t.Fatal("wrong parsed URL audit")
 					}
-					tag := p.known[tc.sensitive]
+					tag := p.copies[tc.sensitive].tag
 					if mode == "observe" && !bytes.Equal(raw, out) || mode == "enforce" && (tag == "" || gjson.GetBytes(out, "content").Str != strings.Replace(tc.text, tc.sensitive, tag, 1)) {
 						t.Fatalf("wrong URL policy: %s", out)
 					}

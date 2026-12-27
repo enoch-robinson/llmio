@@ -106,15 +106,25 @@ type streamState struct {
 	dec    sseDecoder
 	phase  streamPhase
 	buf    []byte
-	notes  []Note
-	id     string
-	model  string
-	usage  AnthropicUsage
+	noteList
+	id    string
+	model string
+	usage AnthropicUsage
 }
 
 type streamTarget interface {
 	handleEvent(string, gjson.Result) bool
-	finish()
+	start()
+	writeFinish()
+}
+
+func (s *streamState) finish(target streamTarget) {
+	if s.phase.terminal() {
+		return
+	}
+	target.start()
+	s.phase = finished
+	target.writeFinish()
 }
 
 func (s *streamState) translate(target streamTarget, source Protocol, p []byte, closing bool) ([]byte, error) {
@@ -131,7 +141,7 @@ func (s *streamState) translate(target streamTarget, source Protocol, p []byte, 
 	for _, ev := range events {
 		if source == ProtocolOpenAI {
 			if ev.data == "[DONE]" {
-				target.finish()
+				s.finish(target)
 				continue
 			}
 			ev.name = ""
@@ -153,15 +163,13 @@ func (s *streamState) translate(target streamTarget, source Protocol, p []byte, 
 		}
 	}
 	if closing {
-		target.finish()
+		s.finish(target)
 	}
 	return s.buf, nil
 }
 
-func (s *streamState) record(note Note) {
-	if !slices.Contains(s.notes, note) {
-		s.notes = append(s.notes, note)
-	}
+func (s *streamState) Notes() []Note {
+	return slices.Clone(s.noteList)
 }
 
 func (s *streamState) writeError(raw string, target Protocol) {
@@ -196,7 +204,7 @@ type OpenAIToAnthropicStream struct {
 	active       *bufferedToolCall
 	pendingText  []string
 	tools        map[int]*bufferedToolCall
-	order        []*bufferedToolCall
+	pendingTools []*bufferedToolCall
 }
 
 type bufferedToolCall struct {
@@ -215,8 +223,6 @@ func NewOpenAIToAnthropicStream(model ...string) *OpenAIToAnthropicStream {
 	}
 	return s
 }
-
-func (s *OpenAIToAnthropicStream) Notes() []Note { return slices.Clone(s.notes) }
 
 func (s *OpenAIToAnthropicStream) Write(p []byte) ([]byte, error) {
 	return s.translate(s, ProtocolOpenAI, p, false)
@@ -253,12 +259,8 @@ func (s *OpenAIToAnthropicStream) handleEvent(_ string, root gjson.Result) bool 
 		s.writeError(errRaw, ProtocolAnthropic)
 		return true
 	}
-	if id != "" {
-		s.id = id
-	}
-	if model != "" {
-		s.model = model
-	}
+	s.id = cmp.Or(id, s.id)
+	s.model = cmp.Or(model, s.model)
 	s.start()
 	choice := choices.Get("0")
 	if delta := choice.Get("delta"); delta.IsObject() {
@@ -338,19 +340,28 @@ func (s *OpenAIToAnthropicStream) writeTextDelta(text string) {
 		return
 	}
 	s.flushText()
-	s.writeText(text)
-}
-
-func (s *OpenAIToAnthropicStream) writeText(text string) {
 	if !s.textOpen {
-		s.closeBlock()
-		s.textOpen = true
-		s.blockIndex++
-		s.buf = append(s.buf, "event: content_block_start\ndata: "...)
-		s.number(`{"content_block":{"text":"","type":"text"},"index":`, int64(s.blockIndex))
-		s.endBlockEvent("start")
+		s.startBlock(nil)
 	}
 	s.blockDelta(text)
+}
+
+func (s *OpenAIToAnthropicStream) startBlock(tool *bufferedToolCall) {
+	s.closeBlock()
+	s.active = tool
+	s.textOpen = tool == nil
+	s.blockIndex++
+	s.buf = append(s.buf, "event: content_block_start\ndata: "...)
+	if tool == nil {
+		s.buf = append(s.buf, `{"content_block":{"text":"","type":"text"}`...)
+	} else {
+		tool.opened = true
+		s.quoted(`{"content_block":{"id":`, anthropicToolID(tool.id, tool.index))
+		s.quoted(`,"input":{},"name":`, tool.name)
+		s.buf = append(s.buf, `,"type":"tool_use"}`...)
+	}
+	s.number(`,"index":`, int64(s.blockIndex))
+	s.endBlockEvent("start")
 }
 
 func (s *OpenAIToAnthropicStream) closeBlock() {
@@ -368,8 +379,12 @@ func (s *OpenAIToAnthropicStream) closeBlock() {
 }
 
 func (s *OpenAIToAnthropicStream) flushText() {
+	if len(s.pendingText) == 0 {
+		return
+	}
+	s.startBlock(nil)
 	for _, text := range s.pendingText {
-		s.writeText(text)
+		s.blockDelta(text)
 	}
 	s.pendingText = nil
 }
@@ -377,10 +392,13 @@ func (s *OpenAIToAnthropicStream) flushText() {
 func (s *OpenAIToAnthropicStream) feedToolCall(call gjson.Result) {
 	idx := int(call.Get("index").Int())
 	c := s.tools[idx]
+	blocked := s.active != c && s.toolIncomplete()
 	if c == nil {
 		c = &bufferedToolCall{index: idx}
 		s.tools[idx] = c
-		s.order = append(s.order, c)
+		if blocked {
+			s.pendingTools = append(s.pendingTools, c)
+		}
 	}
 	if v := call.Get("id"); v.Type == gjson.String {
 		c.id = v.Str
@@ -389,7 +407,7 @@ func (s *OpenAIToAnthropicStream) feedToolCall(call gjson.Result) {
 		c.name = v.Str
 	}
 	c.args = append(c.args, call.Get("function.arguments").Str...)
-	if s.active == c || !s.toolIncomplete() {
+	if !blocked {
 		s.writeTool(c)
 	}
 }
@@ -397,19 +415,7 @@ func (s *OpenAIToAnthropicStream) feedToolCall(call gjson.Result) {
 func (s *OpenAIToAnthropicStream) writeTool(c *bufferedToolCall) {
 	if s.active != c {
 		s.flushText()
-		s.closeBlock()
-		s.active = c
-		c.opened = true
-		s.blockIndex++
-		id := c.id
-		if id == "" {
-			id = "toolu_bridge_" + strconv.Itoa(c.index)
-		}
-		s.buf = append(s.buf, "event: content_block_start\ndata: "...)
-		s.quoted(`{"content_block":{"id":`, id)
-		s.quoted(`,"input":{},"name":`, c.name)
-		s.number(`,"type":"tool_use"},"index":`, int64(s.blockIndex))
-		s.endBlockEvent("start")
+		s.startBlock(c)
 	}
 	if c.sent < len(c.args) {
 		s.blockDelta(string(c.args[c.sent:]))
@@ -421,24 +427,19 @@ func (s *OpenAIToAnthropicStream) writeTool(c *bufferedToolCall) {
 // stream_options.include_usage 的上游会把收尾拆成两段发：先是带 finish_reason、usage
 // 为空的那条，紧跟着才是 choices 为空、只带 usage 的那条。看见前一条就收尾的话，用量
 // 永远落在收尾之后被丢掉——而 llmio 记 Anthropic 用量只认 message_delta 这一条。
-func (s *OpenAIToAnthropicStream) finish() {
-	if s.phase.terminal() {
-		return
-	}
-	s.start()
+func (s *OpenAIToAnthropicStream) writeFinish() {
 	s.flushText()
-	for _, c := range s.order {
+	for _, c := range s.pendingTools {
 		if !c.opened {
 			s.writeTool(c)
 		}
 	}
 	s.closeBlock()
-	s.phase = finished
 	if s.finishReason == "" && len(s.tools) > 0 {
 		s.finishReason = "tool_calls"
 	}
 	s.buf = append(s.buf, "event: message_delta\ndata: "...)
-	s.quoted(`{"delta":{"stop_reason":`, anthropicStopReason(s.finishReason, &s.notes))
+	s.quoted(`{"delta":{"stop_reason":`, anthropicStopReason(s.finishReason, &s.noteList))
 	s.buf = append(s.buf, `,"stop_sequence":null},"type":"message_delta","usage":{`...)
 	if s.usage.CacheReadInputTokens > 0 {
 		s.number(`"cache_read_input_tokens":`, s.usage.CacheReadInputTokens)
@@ -487,8 +488,6 @@ func NewAnthropicToOpenAIStream() *AnthropicToOpenAIStream {
 		created:   time.Now().Unix(),
 	}
 }
-
-func (s *AnthropicToOpenAIStream) Notes() []Note { return slices.Clone(s.notes) }
 
 func (s *AnthropicToOpenAIStream) Write(p []byte) ([]byte, error) {
 	return s.translate(s, ProtocolAnthropic, p, false)
@@ -541,14 +540,14 @@ func (s *AnthropicToOpenAIStream) handleEvent(name string, root gjson.Result) bo
 			s.usage = ev.Usage
 			s.stopReason = ev.Delta.StopReason
 			if s.stopReason != "" {
-				s.finish()
+				s.finish(s)
 			}
 		}
 	case "content_block_delta":
 		s.start()
 		s.writeDelta(root, delta)
 	case "message_stop":
-		s.finish()
+		s.finish(s)
 	case "error":
 		s.writeError(root.Get("error").Raw, ProtocolOpenAI)
 	case "ping", "content_block_stop":
@@ -630,14 +629,9 @@ func (s *AnthropicToOpenAIStream) endToolDelta() {
 	s.endDelta()
 }
 
-func (s *AnthropicToOpenAIStream) finish() {
-	if s.phase.terminal() {
-		return
-	}
-	s.start()
-	s.phase = finished
+func (s *AnthropicToOpenAIStream) writeFinish() {
 	s.writeChunkHead()
-	s.quoted(`},"finish_reason":`, openAIFinishReason(s.stopReason, &s.notes))
+	s.quoted(`},"finish_reason":`, openAIFinishReason(s.stopReason, &s.noteList))
 	usage := openAIUsage(&s.usage)
 	s.number(`}],"usage":{"prompt_tokens":`, usage.PromptTokens)
 	s.number(`,"completion_tokens":`, usage.CompletionTokens)

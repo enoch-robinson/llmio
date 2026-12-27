@@ -72,7 +72,7 @@ func TestPrivacyCredentialQueryActions(t *testing.T) {
 		checkCredentialRequestUnchanged(t, p, relative)
 		raw := contextPayload(t, fill+"\nhttps://example.test"+url)
 		out := inspect(t, p, string(raw))
-		if len(p.known) != 3 || p.known["first123"] == "" || p.known["next456"] == "" || p.known["last789"] == "" || !strings.HasSuffix(gjson.GetBytes(out, "content").Str, "&lang=zh") {
+		if len(p.copies) != 3 || p.copies["first123"].tag == "" || p.copies["next456"].tag == "" || p.copies["last789"].tag == "" || !strings.HasSuffix(gjson.GetBytes(out, "content").Str, "&lang=zh") {
 			t.Errorf("wrong query spans %v", p.Counts)
 		}
 		for _, kind := range []string{"API_KEY", "TOKEN"} {

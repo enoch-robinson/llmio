@@ -1,11 +1,8 @@
 package handler
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,17 +20,9 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 	const result = "diff if gift latest test"
 	const secret = "synthetic-agent-password"
 	const args = `{"seed":"test","token":"if"}`
-	var calls atomic.Int32
 	var marker atomic.Value
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			w.WriteHeader(500)
-			return
-		}
-		req := gjson.ParseBytes(raw)
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		req := gjson.Parse(r.body)
 		call := req.Get("messages.1.tool_calls.0")
 		if req.Get("messages.#").Int() != 4 || req.Get("messages.0.content").Str != source ||
 			call.Get("function.name").Str != "run" || call.Get("function.arguments").Str != args ||
@@ -43,7 +32,7 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 		}
 		line := req.Get("messages.3.content").Str
 		tag := strings.TrimSuffix(strings.TrimPrefix(line, `const password="`), `";`)
-		if line != `const password="`+tag+`";` || !strings.HasPrefix(tag, privacy.Prefix) || bytes.Contains(raw, []byte(secret)) {
+		if line != `const password="`+tag+`";` || !strings.HasPrefix(tag, privacy.Prefix) || strings.Contains(r.body, secret) {
 			t.Error("password not masked at dispatch")
 		}
 		marker.Store(tag)
@@ -63,8 +52,8 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object"}}}]}`, source, args, result, secret)
 	w := gatewayRequest(ChatCompletionsHandler, body)
 	msg := gjson.Get(w.Body.String(), "choices.0.message")
-	if w.Code != 200 || calls.Load() != 1 || msg.Get("content").Str != secret {
-		t.Fatalf("expected restored text after one dispatch: HTTP %d calls=%d", w.Code, calls.Load())
+	if w.Code != 200 || up.calls.Load() != 1 || msg.Get("content").Str != secret {
+		t.Fatalf("expected restored text after one dispatch: HTTP %d calls=%d", w.Code, up.calls.Load())
 	}
 	fn := msg.Get("tool_calls.0.function")
 	if fn.Get("name").Str != "run" || gjson.Get(fn.Get("arguments").Str, "password").Str != marker.Load() ||
@@ -77,17 +66,11 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	const imageURL = "https://example.org/private.png"
 	const image = `{"model":"m-test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + imageURL + `"}}]}]}`
 	const text = `{"model":"m-test","messages":[{"role":"user","content":"ordinary text"}]}`
-	var primaryCalls, backupCalls atomic.Int32
 	var fail atomic.Bool
-	server := func(backup bool) *httptest.Server {
-		return relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-			raw, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Error(err)
-			}
-			content := gjson.GetBytes(raw, "messages.0.content")
+	server := func(backup bool) *privacyPeer {
+		return privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+			content := r.get(chatProtocol.inputPath)
 			if backup {
-				backupCalls.Add(1)
 				if content.Get("0.image_url.url").Str != imageURL {
 					t.Error("trusted route did not receive the image")
 				}
@@ -96,8 +79,7 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 					return
 				}
 			} else {
-				primaryCalls.Add(1)
-				if content.Str != "ordinary text" || bytes.Contains(raw, []byte(imageURL)) {
+				if content.Str != "ordinary text" || strings.Contains(r.body, imageURL) {
 					t.Error("unexpected payload on public route")
 				}
 			}
@@ -127,18 +109,18 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	}{{0, "select_route"}, {main.ID, "unavailable"}, {link.ID, "trusted_only"}} {
 		w := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id})
 		data := gjson.Get(w.Body.String(), "data")
-		if w.Code != 200 || data.Get("action").Str != tc.action || primaryCalls.Load() != 0 || backupCalls.Load() != 0 {
-			t.Fatalf("preview route=%d HTTP %d action=%s calls=%d/%d", tc.id, w.Code, data.Get("action"), primaryCalls.Load(), backupCalls.Load())
+		if w.Code != 200 || data.Get("action").Str != tc.action || primary.calls.Load() != 0 || backup.calls.Load() != 0 {
+			t.Fatalf("preview route=%d HTTP %d action=%s calls=%d/%d", tc.id, w.Code, data.Get("action"), primary.calls.Load(), backup.calls.Load())
 		}
 		if tc.id == 0 && (data.Get("eligible.#").Int() != 1 || data.Get("eligible.0").Uint() != uint64(link.ID)) {
 			t.Fatalf("preflight must select only the trusted backup: %s", data.Get("eligible"))
 		}
 	}
-	check := func(input string, status int, primary, backup int32) {
+	check := func(input string, status int, wantPrimary, wantBackup int32) {
 		t.Helper()
 		w := gatewayRequest(ChatCompletionsHandler, input)
-		if w.Code != status || primaryCalls.Load() != primary || backupCalls.Load() != backup {
-			t.Fatalf("HTTP %d calls=%d/%d; want %d %d/%d", w.Code, primaryCalls.Load(), backupCalls.Load(), status, primary, backup)
+		if w.Code != status || primary.calls.Load() != wantPrimary || backup.calls.Load() != wantBackup {
+			t.Fatalf("HTTP %d calls=%d/%d; want %d %d/%d", w.Code, primary.calls.Load(), backup.calls.Load(), status, wantPrimary, wantBackup)
 		}
 	}
 	check(text, 200, 1, 0)

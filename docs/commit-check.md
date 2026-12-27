@@ -40,6 +40,8 @@ make commit-check
 - 开发收尾时可直接用 `make commit-check` 做最后一轮验证。同一会话提交前核对 `git rev-parse HEAD`、`git write-tree`、`git status --short` 和依赖、工具、环境均未变，可沿用刚才的通过记录；不确定就重跑。不跨会话缓存整轮成功标记。重复运行利用 Go 测试缓存及 TypeScript 增量缓存。
 - 只提交核对过的暂存树。`git commit -a` 和按路径提交可能带入未检查内容。提交、推送和发布分别授权。
 
+`make ci` 在格式、工具和 lint 通过后，并行执行前端覆盖率与「前端构建 → Go vet → Go 覆盖率」。Go 需要嵌入本轮构建的管理台；两路都通过才构建单二进制。`.artifacts/checks.jsonl` 按完成顺序记录各阶段，耗时有重叠，不能相加当作总耗时。
+
 ## 工具回归测试
 
 `make test-tools` 要求以下四份测试全部存在并通过：

@@ -8,29 +8,16 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-func setupLogCleanupTestDB(t *testing.T) func() {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("failed to open test database: %v", err)
-	}
-
-	if err := db.AutoMigrate(&models.ChatLog{}, &models.ChatIO{}, &models.Config{}, &models.LogCleanupRecord{}); err != nil {
-		t.Fatalf("failed to migrate test database: %v", err)
-	}
-
-	models.DB = db
-	return func() {
-		models.DB = nil
-	}
+func setupLogCleanupTestDB(t *testing.T) {
+	t.Helper()
+	setupServiceDB(t, &models.ChatLog{}, &models.ChatIO{}, &models.Config{}, &models.LogCleanupRecord{})
 }
 
 func TestCleanLogsByDays(t *testing.T) {
-	cleanup := setupLogCleanupTestDB(t)
-	defer cleanup()
+	setupLogCleanupTestDB(t)
 
 	ctx := context.Background()
 
@@ -99,8 +86,7 @@ func TestCleanLogsByDays(t *testing.T) {
 }
 
 func TestGetLogCleanupPolicyDefaultsWhenMissing(t *testing.T) {
-	cleanup := setupLogCleanupTestDB(t)
-	defer cleanup()
+	setupLogCleanupTestDB(t)
 
 	policy, err := GetLogCleanupPolicy(context.Background())
 	if err != nil {
@@ -118,8 +104,7 @@ func TestGetLogCleanupPolicyDefaultsWhenMissing(t *testing.T) {
 }
 
 func TestGetLogCleanupPolicyReadsConfig(t *testing.T) {
-	cleanup := setupLogCleanupTestDB(t)
-	defer cleanup()
+	setupLogCleanupTestDB(t)
 
 	value, err := json.Marshal(models.LogCleanupPolicy{
 		Enabled:       true,
@@ -224,8 +209,7 @@ func TestCleanLogsByDaysBatched(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cleanup := setupLogCleanupTestDB(t)
-			defer cleanup()
+			setupLogCleanupTestDB(t)
 
 			if tc.batchStart > 0 {
 				prev := logCleanupBatchStart

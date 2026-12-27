@@ -27,8 +27,12 @@ check() {
 check format make fmt-check
 check tools make test-tools
 check lint bun run --cwd webui lint
+check web-tests bun run --cwd webui test:coverage &
+web=$!
+trap 'wait "$web" || :' EXIT
 check web-build bun run --cwd webui build
 check vet go vet ./...
-check web-tests bun run --cwd webui test:coverage
 check go-tests make cover
+trap - EXIT
+wait "$web"
 check build env CGO_ENABLED=0 go build -o .artifacts/llmio .

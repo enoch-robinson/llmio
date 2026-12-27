@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +12,13 @@ import (
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
+
+func openTestSQLite(t *testing.T, path string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(path))
+	requireNoError(t, err)
+	return db
+}
 
 // 老库必须在 models.Init 前就有页，否则会走新库免费开启 ptrmap 的路径。
 // 默认启动不能触发全库重写；转换要显式设置 DB_AUTO_VACUUM_REBUILD=on。
@@ -28,22 +34,25 @@ func makeOldDatabase(t *testing.T, rows int) string {
 
 func seedOldDatabase(t *testing.T, path string, rows int) {
 	t.Helper()
-	seed, err := gorm.Open(sqlite.Open(path))
-	requireNoError(t, err)
+	seed := openTestSQLite(t, path)
 	defer closeLogTestDB(t, seed)
 	requireNoError(t, seed.Exec(`CREATE TABLE seed (id INTEGER PRIMARY KEY, body BLOB)`).Error)
 	// 只需撑出页数。传 string 避免驱动将 []byte 展开成多列。
 	body := string(make([]byte, 16<<10))
-	for range rows {
-		requireNoError(t, seed.Exec(`INSERT INTO seed (body) VALUES (?)`, body).Error)
-	}
+	requireNoError(t, seed.Transaction(func(tx *gorm.DB) error {
+		for range rows {
+			if err := tx.Exec(`INSERT INTO seed (body) VALUES (?)`, body).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 }
 
 func autoVacuumOf(t *testing.T, path string) int64 {
 	t.Helper()
 	// 另开连接验证 auto_vacuum 确实写进了文件头。
-	db, err := gorm.Open(sqlite.Open(path))
-	requireNoError(t, err)
+	db := openTestSQLite(t, path)
 	defer closeLogTestDB(t, db)
 	var v int64
 	requireNoError(t, db.Raw(`PRAGMA auto_vacuum`).Row().Scan(&v))
@@ -57,7 +66,13 @@ func fileSizeOf(t *testing.T, path string) int64 {
 	return info.Size()
 }
 
-// 正文各不相同，避免去重改变页数。
+func requireFileShrank(t *testing.T, before, after int64) {
+	t.Helper()
+	if after >= before {
+		t.Fatalf("文件没有变小：%d → %d 字节", before, after)
+	}
+}
+
 func mustStorageCounters(t *testing.T) storageCounters {
 	t.Helper()
 	counters, err := readStorageCounters()
@@ -81,6 +96,7 @@ func setupReclaimDB(t *testing.T, rows int) (int64, storageCounters) {
 	return seedReclaimPages(t, rows)
 }
 
+// 正文各不相同，避免去重改变页数。
 func seedReclaimPages(t *testing.T, rows int) (int64, storageCounters) {
 	t.Helper()
 	seedBigRows(t, t.Context(), 0, rows, 16<<10)
@@ -103,7 +119,7 @@ func mustReclaimState(t *testing.T) *models.LogReclaimState {
 }
 
 func TestStorage_NewDatabaseGetsIncrementalForFree(t *testing.T) {
-	setupLogCompressTestDB(t)
+	initLogTestDB(t, filepath.Join(t.TempDir(), "new.db"))
 	logEqual(t, "autoVacuumOf", autoVacuumOf(t, models.DBPath), models.AutoVacuumIncremental)
 }
 
@@ -112,9 +128,7 @@ func TestStorage_ReclaimShrinksFileOnIncrementalDatabase(t *testing.T) {
 	rec := mustReclaim(t)
 	logEqual(t, "StopReason", rec.StopReason, "empty")
 	logEqual(t, "FreelistAfter", rec.FreelistAfter, 0)
-	if rec.FileSizeAfter >= before {
-		t.Fatalf("文件没缩：回收前 %d，回收后 %d", before, rec.FileSizeAfter)
-	}
+	requireFileShrank(t, before, rec.FileSizeAfter)
 	if rec.FreedPages <= 0 || rec.FreedBytes <= 0 {
 		t.Fatalf("放掉的页数/字节数没记上：pages=%d bytes=%d", rec.FreedPages, rec.FreedBytes)
 	}
@@ -164,9 +178,7 @@ func TestStorage_ReclaimWorksAfterConversion(t *testing.T) {
 	if rec.StopReason != "empty" || rec.FreedPages == 0 {
 		t.Fatalf("转换之后应当放得动页：reason=%q freed=%d", rec.StopReason, rec.FreedPages)
 	}
-	if after := fileSizeOf(t, path); after >= before {
-		t.Fatalf("转换之后回收没让文件变小：%d → %d", before, after)
-	}
+	requireFileShrank(t, before, fileSizeOf(t, path))
 }
 
 // 保留 DB_VACUUM=true 单独开启时的启动期 VACUUM 语义。
@@ -200,9 +212,8 @@ func TestStorage_ReclaimRefusesWhenMaintenanceBusy(t *testing.T) {
 	maintenanceMu.Lock()
 	defer maintenanceMu.Unlock()
 
-	if _, err := ReclaimFreePages(t.Context()); !errors.Is(err, ErrMaintenanceBusy) {
-		t.Fatalf("抢不到维护锁时应当报 ErrMaintenanceBusy，实得 %v", err)
-	}
+	_, err := ReclaimFreePages(t.Context())
+	requireMaintenanceError(t, "维护锁被占时回收", err, ErrMaintenanceBusy)
 }
 
 // 轮间会释放维护锁，仍需 CAS 阻止另一趟回收插入。
@@ -212,9 +223,8 @@ func TestStorage_ReclaimRefusesWhenAlreadyInFlight(t *testing.T) {
 	t.Cleanup(func() { activeReclaim.Store(nil) })
 
 	logEqual(t, "已占位", ReclaimRunning(), true)
-	if _, err := ReclaimFreePages(t.Context()); !errors.Is(err, ErrReclaimRunning) {
-		t.Fatalf("已有一轮在跑时应当报 ErrReclaimRunning，实得 %v", err)
-	}
+	_, err := ReclaimFreePages(t.Context())
+	requireMaintenanceError(t, "已有一轮在回收", err, ErrReclaimRunning)
 }
 
 func TestStorage_ReclaimClearsInFlightAfterFinishing(t *testing.T) {
@@ -235,9 +245,7 @@ func TestStorage_VacuumIsRecordedAsVacuum(t *testing.T) {
 	logEqual(t, "status", rec.Status, "done")
 	logEqual(t, "stop_reason", rec.StopReason, "vacuumed")
 	logEqual(t, "FreelistAfter", rec.FreelistAfter, 0)
-	if after := fileSizeOf(t, path); after >= before.fileSize {
-		t.Fatalf("重整没让文件变小：%d → %d", before.fileSize, after)
-	}
+	requireFileShrank(t, before.fileSize, fileSizeOf(t, path))
 
 	saved := mustReclaimState(t)
 	logEqual(t, "落库回执", *saved, *rec)
@@ -264,9 +272,8 @@ func TestStorage_VacuumPlaceholderIsTakenBeforeReturn(t *testing.T) {
 	logEqual(t, "预检所需空间", plan.Need, 2*plan.FileSize+reclaimDiskMargin)
 	logEqual(t, "预检空间充足", enoughDisk(plan.Free, plan.FileSize), true)
 	logEqual(t, "已占位", ReclaimRunning(), true)
-	if _, err := StartVacuum(t.Context()); !errors.Is(err, ErrReclaimRunning) {
-		t.Fatalf("第二次点应当被挡（ErrReclaimRunning），实得 %v", err)
-	}
+	_, err = StartVacuum(t.Context())
+	requireMaintenanceError(t, "再次启动重整", err, ErrReclaimRunning)
 }
 
 // 运行中的任务类型不能取自回执：落盘的仍是上一轮记录。
@@ -275,43 +282,37 @@ func TestReclaimingKind(t *testing.T) {
 	t.Cleanup(func() { activeReclaim.Store(nil) })
 	logEqual(t, "空闲", ReclaimingKind(), "")
 	logEqual(t, "空闲停止", StopReclaim(), false)
-	for _, tc := range []struct {
-		kind, want string
-		stoppable  bool
-	}{
-		{models.ReclaimKindVacuum, models.ReclaimKindVacuum, false},
-		{models.ReclaimKindReclaim, models.ReclaimKindReclaim, true},
-		{"something-new", models.ReclaimKindReclaim, true},
-	} {
-		_, err := beginReclaim(tc.kind)
+	check := func(kind, want string, stoppable bool) {
+		t.Helper()
+		_, err := beginReclaim(kind)
 		requireNoError(t, err)
-		logEqual(t, tc.kind, ReclaimingKind(), tc.want)
+		logEqual(t, kind, ReclaimingKind(), want)
 		logEqual(t, "新任务不继承上一次停止请求", ReclaimStopping(), false)
-		logEqual(t, "停止请求", StopReclaim(), tc.stoppable)
-		logEqual(t, "停止中", ReclaimStopping(), tc.stoppable)
+		logEqual(t, "停止请求", StopReclaim(), stoppable)
+		logEqual(t, "停止中", ReclaimStopping(), stoppable)
 		activeReclaim.Store(nil)
 	}
+	check(models.ReclaimKindVacuum, models.ReclaimKindVacuum, false)
+	check(models.ReclaimKindReclaim, models.ReclaimKindReclaim, true)
+	check("something-new", models.ReclaimKindReclaim, true)
 }
 
 // 驱动每条 incremental_vacuum 只放一页，多打的语句只会延长写事务。
 func TestReclaimNextBatch(t *testing.T) {
 	const size = 256
-	for _, tc := range []struct {
-		free int64
-		want int
-	}{
-		{-1, 0},
-		{0, 0},
-		{1, 1},
-		{size - 1, size - 1},
-		{size, size},
-		{size + 1, size},
-		{10 * size, size},
-	} {
-		if got := reclaimNextBatch(tc.free, size); got != tc.want {
-			t.Errorf("剩余 %d 页时请求 %d 页，期望 %d", tc.free, got, tc.want)
+	check := func(free int64, want int) {
+		t.Helper()
+		if got := reclaimNextBatch(free, size); got != want {
+			t.Errorf("剩余 %d 页时请求 %d 页，期望 %d", free, got, want)
 		}
 	}
+	check(-1, 0)
+	check(0, 0)
+	check(1, 1)
+	check(size-1, size-1)
+	check(size, size)
+	check(size+1, size)
+	check(10*size, size)
 }
 
 // 线上曾因 512 页一批持锁 8.9 秒，超过 5 秒 busy_timeout 导致请求失败。

@@ -24,12 +24,9 @@ import (
 // A failed provider's tag must be useless even when it names the same value.
 func TestPrivacyRouteFailover(t *testing.T) {
 	const text = "192.0.2.1 alice@company.cn\nAuthorization: Bearer link-marker"
-	var primaryCalls, backupCalls atomic.Int32
 	var failedTag atomic.Value
-	primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		primaryCalls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		msg := gjson.GetBytes(raw, "messages.0.content").Str
+	primary := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		msg := r.get(chatProtocol.inputPath).Str
 		tag, rest, _ := strings.Cut(msg, " ")
 		if !strings.HasPrefix(tag, privacy.Prefix) || rest != "alice@company.cn\nAuthorization: Bearer link-marker" {
 			t.Error("primary did not apply exactly the baseline")
@@ -37,10 +34,8 @@ func TestPrivacyRouteFailover(t *testing.T) {
 		failedTag.Store(tag)
 		w.WriteHeader(502)
 	})
-	backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		backupCalls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		msg := exitInput(raw, "messages.0.content")
+	backup := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		msg := r.text(messagesProtocol.inputPath)
 		prev, _ := failedTag.Load().(string)
 		if prev == "" || strings.Contains(msg, prev) || strings.Count(msg, privacy.Prefix) != 3 || strings.Contains(msg, "192.0.2.1") || strings.Contains(msg, "marker") || strings.Contains(msg, sampleAddress) {
 			t.Error("backup received caller data or reused the failed mapping")
@@ -80,15 +75,11 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	cfg.Policies[2].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	w = gatewayRequest(ChatCompletionsHandler, raw)
-	if w.Code != 400 || primaryCalls.Load() != 2 || backupCalls.Load() != 1 {
-		t.Fatalf("blocked retry HTTP %d, dispatched %d/%d", w.Code, primaryCalls.Load(), backupCalls.Load())
+	if w.Code != 400 || primary.calls.Load() != 2 || backup.calls.Load() != 1 {
+		t.Fatalf("blocked retry HTTP %d, dispatched %d/%d", w.Code, primary.calls.Load(), backup.calls.Load())
 	}
 	check(w, "privacy_blocked", 1, 0)
-	var n int64
-	requireNoError(t, db.Model(&models.ChatIO{}).Count(&n).Error)
-	if n != 0 {
-		t.Error("unexpected persisted body")
-	}
+	checkNoRows(t, &models.ChatIO{})
 }
 
 func TestPrivacyCoverage(t *testing.T) {
@@ -126,11 +117,8 @@ func TestPrivacyCoverage(t *testing.T) {
 }
 
 func TestPrivacyRouteBinding(t *testing.T) {
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		v := gjson.GetBytes(raw, "messages.0.content").Str
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		v := r.get(chatProtocol.inputPath).Str
 		if !strings.HasPrefix(v, privacy.Prefix) {
 			t.Error("provider-only policy skipped")
 		}
@@ -150,7 +138,7 @@ func TestPrivacyRouteBinding(t *testing.T) {
 	p.Actions = map[string]privacy.Action{"EMAIL": {Action: "trusted_only", Domains: []string{"internal"}}}
 	publish(t, cfg)
 	w = gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 503 || calls.Load() != 1 {
+	if w.Code != 503 || up.calls.Load() != 1 {
 		t.Error("unauthorized route received the request")
 	}
 	r := privacyRouter()
@@ -221,14 +209,12 @@ func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 
 func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 	const text = sampleAddress + " 192.0.2.2\nAuthorization: Bearer alias-only"
-	var calls atomic.Int32
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("192.0.2.2")) || bytes.Contains(raw, []byte("alias-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 3 {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		checkAbsent(t, "reroute", r.body, sampleAddress, "192.0.2.2", "alias-only")
+		if strings.Count(r.body, privacy.Prefix) != 3 {
 			t.Error("reroute lost a source or destination policy")
 		}
-		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, gjson.GetBytes(raw, "messages.0.content").Str)
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, r.get(chatProtocol.inputPath).Str)
 	})
 	cfg := setupPrivacy(t, up.URL)
 	link := relayLink(t)
@@ -247,8 +233,8 @@ func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 	publish(t, cfg)
 	raw := strings.Replace(fmt.Sprintf(exitMessages, text), "m-test", "alias", 1)
 	w := gatewayRequest(ChatCompletionsHandler, raw)
-	if w.Code != 200 || calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != text {
-		t.Fatalf("rerouted HTTP %d, calls=%d", w.Code, calls.Load())
+	if w.Code != 200 || up.calls.Load() != 1 || gjson.Get(w.Body.String(), "choices.0.message.content").Str != text {
+		t.Fatalf("rerouted HTTP %d, calls=%d", w.Code, up.calls.Load())
 	}
 	cfg.Policies[1].RouteTo = "alias"
 	if _, err := service.PublishPrivacy(models.DB, cfg, 1, 0); err == nil {

@@ -173,35 +173,3 @@ func (s *scanner) shortRules(text, key string) error {
 	}
 	return nil
 }
-
-// During propagation the dictionary can grow when overlapping spans merge.
-// Any match needs both enough bytes and the suffix shared by every literal.
-// A short suffix lets strings.Contains use the platform's vectorized search.
-type literalFilter struct {
-	count, shortest int
-	suffix          string
-}
-
-func (f *literalFilter) excludes(text string, known map[string]string) bool {
-	if len(known) != f.count {
-		// Fall back after growth rather than repeatedly rebuilding the filter.
-		if f.count != 0 {
-			return false
-		}
-		f.count = len(known)
-		f.shortest = maxBody
-		first := true
-		for v := range known {
-			f.shortest = min(f.shortest, len(v))
-			if first {
-				first = false
-				f.suffix = v[max(0, len(v)-4):]
-			} else {
-				for !strings.HasSuffix(v, f.suffix) {
-					f.suffix = f.suffix[1:]
-				}
-			}
-		}
-	}
-	return len(text) < f.shortest || !strings.Contains(text, f.suffix)
-}

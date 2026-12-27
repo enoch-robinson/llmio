@@ -149,6 +149,22 @@ func imageDataURI(text string) bool {
 	return image
 }
 
+func (s *scanner) classifyField(key string, v gjson.Result) (embedded bool, gap string) {
+	switch key {
+	case "arguments":
+		if v.Str != "" && !gjson.Valid(v.Str) {
+			return false, "arguments"
+		}
+		fallthrough
+	case "partial_json", "output", "content":
+		text := strings.TrimSpace(v.Str)
+		if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+			return key == "arguments" || gjson.Valid(v.Str), ""
+		}
+	}
+	return false, s.opaqueField(key, v)
+}
+
 // A tool's ordinary url parameter is inspectable text. Only a media locator
 // references content that cannot be inspected from the request itself.
 func (s *scanner) opaqueField(key string, v gjson.Result) string {
@@ -168,9 +184,7 @@ func (s *scanner) opaqueField(key string, v gjson.Result) string {
 	if v.Type != gjson.String || v.Str == "" {
 		return ""
 	}
-	if key == "arguments" && !gjson.Valid(v.Str) {
-		return "arguments"
-	}
+
 	if key == "data" && s.container != "" && s.container != "image" {
 		return s.container
 	}

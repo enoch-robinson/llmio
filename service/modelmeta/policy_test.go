@@ -9,34 +9,47 @@ import (
 	"gorm.io/gorm"
 )
 
-// setupMetaDB 起一个临时库并跑完整迁移。
-//
-// 用 models.Init 而不是手写 AutoMigrate 是刻意的：默认策略那一行是**启动时
-// 写进去的**（ensureModelAutofillPolicyConfig），只有走一遍真实的初始化，
-// "新装的服务读到的策略是什么"才是真的被测了。
-func setupMetaDB(t *testing.T) {
+func tempMetaDBPath(t *testing.T) string {
 	t.Helper()
-	prev := models.DB
-	prevPath := models.DBPath
-	models.Init(t.Context(), filepath.Join(t.TempDir(), "meta.db"))
+	path := filepath.Join(t.TempDir(), "meta.db")
+	prev, prevPath := models.DB, models.DBPath
+	mode, checkpoint := models.JournalMode, models.WALAutoCheckpoint
 	t.Cleanup(func() {
-		if models.DB != nil {
+		if models.DB != nil && models.DB != prev {
 			// 先关连接再让 t.TempDir 清理（Windows 上文件被占用会导致清理失败）
 			if sqlDB, err := models.DB.DB(); err == nil {
 				_ = sqlDB.Close()
 			}
 		}
-		models.DB = prev
-		models.DBPath = prevPath
+		models.DB, models.DBPath = prev, prevPath
+		models.JournalMode, models.WALAutoCheckpoint = mode, checkpoint
 	})
+	return path
+}
+
+func setupPolicyDB(t *testing.T) {
+	t.Helper()
+	path := tempMetaDBPath(t)
+	db, err := models.OpenSQLite(path+"?_pragma=synchronous(OFF)", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models.DB, models.DBPath = db, path
+	if err := db.AutoMigrate(&models.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.EnsureConfigIfMissing(t.Context(), models.KeyModelAutofillPolicy, DefaultPolicy()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func putPolicy(t *testing.T, value string) {
 	t.Helper()
-	if _, err := gorm.G[models.Config](models.DB).
+	n, err := gorm.G[models.Config](models.DB).
 		Where("key = ?", models.KeyModelAutofillPolicy).
-		Update(t.Context(), "value", value); err != nil {
-		t.Fatalf("写策略: %v", err)
+		Update(t.Context(), "value", value)
+	if err != nil || n != 1 {
+		t.Fatalf("写策略: 影响行数 = %d，期望 1，err = %v", n, err)
 	}
 }
 
@@ -63,7 +76,8 @@ func TestDefaultPolicy(t *testing.T) {
 }
 
 func TestLoadPolicyAfterInit(t *testing.T) {
-	setupMetaDB(t)
+	// 默认策略行必须由真实启动流程写入，不能用 setupPolicyDB 预置。
+	models.Init(t.Context(), tempMetaDBPath(t))
 
 	p := LoadPolicy(t.Context())
 	check(t, "p.Enabled", p.Enabled, true)
@@ -84,7 +98,7 @@ func TestLoadPolicyAfterInit(t *testing.T) {
 }
 
 func TestLoadPolicyNeverFails(t *testing.T) {
-	setupMetaDB(t)
+	setupPolicyDB(t)
 
 	for _, tc := range []struct {
 		name  string
@@ -111,7 +125,7 @@ func TestLoadPolicyNeverFails(t *testing.T) {
 }
 
 func TestLoadPolicyReadsValues(t *testing.T) {
-	setupMetaDB(t)
+	setupPolicyDB(t)
 
 	putPolicy(t, `{"enabled":false,"overwrite":true,"allow_deprecated":true,"sources":["litellm"]}`)
 
@@ -123,11 +137,11 @@ func TestLoadPolicyReadsValues(t *testing.T) {
 }
 
 func TestLoadPolicyMissingRow(t *testing.T) {
-	setupMetaDB(t)
+	setupPolicyDB(t)
 
-	if err := models.DB.Where("key = ?", models.KeyModelAutofillPolicy).
-		Delete(&models.Config{}).Error; err != nil {
-		t.Fatalf("删配置行: %v", err)
+	result := models.DB.Where("key = ?", models.KeyModelAutofillPolicy).Delete(&models.Config{})
+	if result.Error != nil || result.RowsAffected != 1 {
+		t.Fatalf("删配置行: 影响行数 = %d，期望 1，err = %v", result.RowsAffected, result.Error)
 	}
 
 	p := LoadPolicy(t.Context())

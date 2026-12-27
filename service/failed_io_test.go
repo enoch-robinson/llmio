@@ -3,26 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 )
 
-func setupFailedIOTestDB(t *testing.T) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "failed-io.db")
-	models.Init(context.Background(), path)
-	t.Cleanup(func() {
-		if sqlDB, err := models.DB.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-}
-
 func TestSaveFailedLogWritesIOWhenEnabled(t *testing.T) {
-	setupFailedIOTestDB(t)
+	setupBalanceTestDB(t)
 
 	ctx := context.WithValue(context.Background(), consts.ContextKeyAuthKeyID, uint(7))
 	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
@@ -37,9 +25,7 @@ func TestSaveFailedLogWritesIOWhenEnabled(t *testing.T) {
 	if logId == 0 {
 		t.Fatal("logId should be nonzero")
 	}
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("FlushLogWriter: %v", err)
-	}
+	requireNoError(t, flushTestLogs(t.Context()))
 
 	var cl models.ChatLog
 	if err := models.DB.First(&cl, logId).Error; err != nil {
@@ -74,7 +60,7 @@ func TestSaveFailedLogWritesIOWhenEnabled(t *testing.T) {
 }
 
 func TestSaveFailedLogNoIOWhenDisabled(t *testing.T) {
-	setupFailedIOTestDB(t)
+	setupBalanceTestDB(t)
 
 	ctx := context.WithValue(context.Background(), consts.ContextKeyAuthKeyID, uint(3))
 	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, false)
@@ -86,9 +72,7 @@ func TestSaveFailedLogNoIOWhenDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("saveFailedLog: %v", err)
 	}
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("FlushLogWriter: %v", err)
-	}
+	requireNoError(t, flushTestLogs(t.Context()))
 
 	var cl models.ChatLog
 	if err := models.DB.First(&cl, logId).Error; err != nil {
@@ -108,7 +92,7 @@ func TestSaveFailedLogNoIOWhenDisabled(t *testing.T) {
 }
 
 func TestEnqueueFailedLogWritesIOWhenEnabled(t *testing.T) {
-	setupFailedIOTestDB(t)
+	setupBalanceTestDB(t)
 
 	ctx := context.Background()
 	raw := []byte("{\"model\":\"claude-3\"}")
@@ -124,9 +108,7 @@ func TestEnqueueFailedLogWritesIOWhenEnabled(t *testing.T) {
 	if err := enqueueLog(ctx, log, true, raw, nil); err != nil {
 		t.Fatalf("enqueueLog: %v", err)
 	}
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("FlushLogWriter: %v", err)
-	}
+	requireNoError(t, flushTestLogs(t.Context()))
 
 	var cl models.ChatLog
 	if err := models.DB.Where("name = ?", "claude-3").First(&cl).Error; err != nil {

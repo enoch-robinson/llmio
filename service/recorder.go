@@ -23,6 +23,7 @@ var ErrRecorderClosed = errors.New("log recorder closed")
 type logRecorder struct {
 	mu       sync.RWMutex
 	inflight map[uint]models.ChatLog
+	idle     chan struct{}
 }
 
 var theRecorder = &logRecorder{inflight: make(map[uint]models.ChatLog)}
@@ -102,7 +103,32 @@ func FailLog(ctx context.Context, log models.ChatLog, errMsg string) error {
 func AbandonLog(id uint) {
 	theRecorder.mu.Lock()
 	delete(theRecorder.inflight, id)
+	theRecorder.notifyIdleLocked()
 	theRecorder.mu.Unlock()
+}
+
+func (r *logRecorder) notifyIdleLocked() {
+	if r.idle != nil && len(r.inflight) == 0 {
+		close(r.idle)
+		r.idle = nil
+	}
+}
+
+// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费和审计写入。它不阻止新请求，也不保证写入成功。
+func WaitForLogIdle(ctx context.Context) error {
+	r := theRecorder
+	r.mu.Lock()
+	if len(r.inflight) != 0 && r.idle == nil {
+		r.idle = make(chan struct{})
+	}
+	idle := r.idle
+	r.mu.Unlock()
+	if idle != nil {
+		if err := waitLogSignal(ctx, idle); err != nil {
+			return err
+		}
+	}
+	return FlushLogWriter(ctx)
 }
 
 // RunningLogCount 只读实时数量，避免概览刷新时复制整个在途列表。
@@ -174,6 +200,7 @@ func InitLogRecorder(ctx context.Context) error {
 func ShutdownLogRecorder() {
 	theRecorder.mu.Lock()
 	theRecorder.inflight = nil
+	theRecorder.notifyIdleLocked()
 	theRecorder.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

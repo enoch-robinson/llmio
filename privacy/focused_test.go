@@ -36,7 +36,7 @@ func TestFocusedTextPreviewPropagation(t *testing.T) {
 		if err != nil || p.Route != source.RouteTo || p.Masked != want || strings.Contains(display, "displayOnly") {
 			t.Errorf("reroute=%v: %v route=%q masks=%d display=%q", reroute, err, p.Route, p.Masked, display)
 		}
-		if !reroute && p.known["displayOnly"] != "" {
+		if !reroute && p.copies["displayOnly"].tag != "" {
 			t.Fatal("display-only finding became a request replacement")
 		}
 	}
@@ -75,7 +75,7 @@ func TestFocusedHistoryAndForwarding(t *testing.T) {
 	for i := range 2 {
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
-		tag := p.known["if"]
+		tag := p.copies["if"].tag
 		if p.Profile.Reused != i || tag == "" || p.Masked != 2 || gjson.GetBytes(out, "note").Str != "abc diff if中 if\u0301 gift "+tag {
 			t.Errorf("wrong history replay: %+v %q", p.Profile, gjson.GetBytes(out, "note").Str)
 		}
@@ -99,7 +99,7 @@ func TestFocusedURLQueryScope(t *testing.T) {
 				if string(out) != raw {
 					t.Errorf("%q %s: %s", scope, field, out)
 				}
-			} else if tag := p.known["test"]; tag == "" || string(out) != strings.ReplaceAll(raw, "test", tag) {
+			} else if tag := p.copies["test"].tag; tag == "" || string(out) != strings.ReplaceAll(raw, "test", tag) {
 				t.Errorf("%q %s: %s", scope, field, out)
 			}
 		}
@@ -136,9 +136,9 @@ func TestFocusedCodeProtocolAlias(t *testing.T) {
 		for i := range 2 {
 			p := e.Match(1, "m")
 			out := inspect(t, p, string(raw))
-			tag := p.known["if"]
+			tag := p.copies["if"].tag
 			if p.Profile.Reused != i || tag == "" || p.values[tag].Kind != "MIXED" || gjson.GetBytes(out, "note").Str != tag ||
-				gjson.GetBytes(out, "text").Str != strings.Replace(src, literal, p.known[literal], 1) || p.known[literal] == "" {
+				gjson.GetBytes(out, "text").Str != strings.Replace(src, literal, p.copies[literal].tag, 1) || p.copies[literal].tag == "" {
 				t.Errorf("%s replay=%d note=%q masks=%d", literal, i, gjson.GetBytes(out, "note").Str, p.Masked)
 			}
 		}
@@ -161,7 +161,7 @@ func TestFocusedAliases(t *testing.T) {
 		raw := mustJSON(t, map[string]string{"note": src, "copy": "diff if gift"})
 		p := engineFor(t, focusedPolicy()).Match(1, "m")
 		out := inspect(t, p, string(raw))
-		tag := p.known["if"]
+		tag := p.copies["if"].tag
 		if tag == "" || p.values[tag].Kind != "MIXED" || gjson.GetBytes(out, "copy").Str != "diff "+tag+" gift" {
 			t.Errorf("alias lost or got tool authority: %s", out)
 		}
@@ -289,7 +289,7 @@ func TestFocusedProtocolInsideExpandedField(t *testing.T) {
 			out := inspect(t, p, raw)
 			want := "gift if"
 			if mode == "enforce" {
-				want = "gift " + p.known["if"]
+				want = "gift " + p.copies["if"].tag
 			}
 			if !strings.HasPrefix(gjson.GetBytes(out, "token").Str, Prefix) || gjson.GetBytes(out, "note").Str != want {
 				t.Errorf("%s: %s", mode, out)
@@ -337,7 +337,7 @@ func TestFocusedPrivateKeyAndFieldException(t *testing.T) {
 	p := engineFor(t, cfg).Match(1, "m")
 	out := inspect(t, p, string(raw))
 	if p.Masked != 2 || !strings.HasPrefix(gjson.GetBytes(out, "seed").Str, Prefix+"PRIVATE_KEY:") ||
-		gjson.GetBytes(out, "arguments").Str != `{"password":"if"}` || gjson.GetBytes(out, "note").Str != "diff "+p.known["if"]+" gift" {
+		gjson.GetBytes(out, "arguments").Str != `{"password":"if"}` || gjson.GetBytes(out, "note").Str != "diff "+p.copies["if"].tag+" gift" {
 		t.Errorf("private key or exception scope: %s", out)
 	}
 }

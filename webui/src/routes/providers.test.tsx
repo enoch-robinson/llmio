@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import i18n from "@/i18n"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import { deferNextInAct } from "@/test/async"
+import { deferNextInAct, runDebounced } from "@/test/async"
 import { chatgptStatus, provider as makeProvider } from "@/test/routing-fixtures"
 import ProvidersPage from "@/routes/providers"
 import * as api from "@/lib/api"
@@ -39,7 +39,7 @@ const template: ProviderTemplate = {
 }
 
 function renderPage() {
-  const user = userEvent.setup()
+  const user = userEvent.setup({ delay: null })
   render(<ProvidersPage />, { wrapper: MemoryRouter })
   return user
 }
@@ -47,6 +47,10 @@ function renderPage() {
 const table = () => screen.findByRole("table")
 const button = (name: string | RegExp, root = document.body) => within(root).getByRole("button", { name })
 const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
+
+function filterByName(input: HTMLElement, value: string) {
+  return runDebounced(300, () => change(input, value))
+}
 
 async function openForm(name = "编辑", user = renderPage()) {
   const list = await table()
@@ -147,7 +151,10 @@ describe("供应商页 · 表单", () => {
     expect(trigger).toBeEnabled()
     await user.click(trigger!)
     const dialog = within(await screen.findByRole("dialog"))
-    await user.type(dialog.getByRole("textbox", { name: "api_key" }), "unsaved")
+    const apiKey = dialog.getByRole("textbox", { name: "api_key" })
+    await user.click(apiKey)
+    await user.paste("unsaved")
+    expect(apiKey).toHaveValue("unsaved")
     await user.keyboard("{Escape}")
     await waitFor(() => expect(trigger).toHaveFocus())
     const { field } = await openForm("编辑", user)
@@ -187,7 +194,7 @@ describe("供应商页 · 表单", () => {
     const next = await screen.findByRole("dialog", { name: "添加提供商" })
     const name = within(next).getByRole("textbox", { name: "名称" })
     expect(name).toBeEnabled()
-    await user.type(name, "prov-b")
+    change(name, "prov-b")
     mocked.createProvider.mockRejectedValueOnce(new Error("offline"))
     await user.click(button("创建", next))
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("创建提供商失败：offline"))
@@ -204,8 +211,8 @@ describe("供应商页 · 表单", () => {
     const name = field("名称")
     const apiKey = field("api_key")
     const privacy = dialog.getByRole("switch", { name: "创建后打开隐私设置" })
-    await user.type(name, "prov-b")
-    await user.type(apiKey, "draft")
+    change(name, "prov-b")
+    change(apiKey, "draft")
     await user.click(privacy)
     const form = name.closest("form")!
     await act(async () => {
@@ -251,7 +258,7 @@ describe("供应商页 · 表单", () => {
     expect(await dialog.findByText("Enter a provider name")).toBeVisible()
     expect(mocked.createProvider).not.toHaveBeenCalled()
     const name = field("Name")
-    await user.type(name, "prov-a")
+    change(name, "prov-a")
     await user.click(create)
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to create provider: offline"))
     expect(name).toHaveValue("prov-a")
@@ -267,7 +274,7 @@ describe("供应商页 · 表单", () => {
 
     expect(field("base_url")).toHaveValue("original")
     expect(field("extra")).toHaveValue("keep")
-    await user.type(field("api_key"), "draft")
+    change(field("api_key"), "draft")
     await user.click(dialog.getByText("other"))
     change(field("配置"), "{")
     await user.click(dialog.getByText("openai"))
@@ -331,8 +338,8 @@ describe("供应商页 · 表单", () => {
 describe("供应商页 · 加载", () => {
   it.each(["成功", "失败"])("旧列表请求迟到（%s）不覆盖新筛选结果", async outcome => {
     const previous = deferNextInAct(mocked.getProviders)
-    const user = renderPage()
-    await user.type(screen.getByRole("textbox", { name: "提供商名称" }), "prov-a")
+    renderPage()
+    await filterByName(screen.getByRole("textbox", { name: "提供商名称" }), "prov-a")
     expect(within(await table()).getByText("prov-a")).toBeVisible()
     expect(mocked.getProviders).toHaveBeenLastCalledWith({ name: "prov-a", type: undefined })
 
@@ -373,7 +380,7 @@ describe("供应商页 · 加载", () => {
     expect(dialog).toHaveClass("max-h-[90dvh]", "overflow-y-auto")
     expect(dialog).not.toHaveClass("max-w-2xl")
     const search = await within(dialog).findByRole("textbox", { name: "搜索模型 ID" })
-    await user.type(search, "MODEL-19")
+    change(search, "MODEL-19")
     expect(within(dialog).queryByText("model-0")).not.toBeInTheDocument()
     expect(button("复制 model-19", dialog)).toBeEnabled()
     await user.click(button("关闭", dialog))
@@ -397,12 +404,11 @@ describe("供应商页 · 空", () => {
   })
 
   it("筛选筛空与本来就没有，说法不同", async () => {
-    const user = renderPage()
+    renderPage()
     await within(await table()).findByText("prov-a")
 
-    // 先设置返回值，避免防抖请求在输入期间已经发出。
     mocked.getProviders.mockResolvedValueOnce([])
-    await user.type(screen.getByPlaceholderText("输入名称"), "不存在的名字")
+    await filterByName(screen.getByPlaceholderText("输入名称"), "不存在的名字")
 
     await waitFor(() => expect(mocked.getProviders).toHaveBeenLastCalledWith({ name: "不存在的名字", type: undefined }))
     expect(await screen.findByText("未找到匹配的提供商")).toBeInTheDocument()
@@ -451,7 +457,11 @@ describe("供应商页 · 有数据", () => {
     await within(await table()).findByText("prov-a")
     mocked.getProviders.mockClear()
 
-    await user.type(screen.getByPlaceholderText("输入名称"), "abc")
+    const search = screen.getByPlaceholderText("输入名称")
+    await runDebounced(300, async () => {
+      await Promise.all([user.type(search, "abc"), vi.advanceTimersByTimeAsync(0)])
+      expect(mocked.getProviders).not.toHaveBeenCalled()
+    })
 
     await waitFor(() => expect(mocked.getProviders).toHaveBeenCalledWith({ name: "abc", type: undefined }))
     expect(mocked.getProviders).toHaveBeenCalledTimes(1)
@@ -471,10 +481,10 @@ describe("供应商页 · 有数据", () => {
     await user.click(button("取消", dialog))
     expect(mocked.deleteProvider).not.toHaveBeenCalled()
     await user.click(button("删除", list))
-    await user.click(button("确认删除"))
+    await user.click(button("确认删除", await screen.findByRole("alertdialog")))
     expect(mocked.deleteProvider).toHaveBeenCalledExactlyOnceWith(11)
     const filter = { name: "prov-b", type: undefined }
-    change(screen.getByPlaceholderText("输入名称"), "prov-b")
+    await filterByName(screen.getByPlaceholderText("输入名称"), "prov-b")
     await waitFor(() => expect(mocked.getProviders).toHaveBeenLastCalledWith(filter))
     mocked.getProviders.mockClear()
     await deletion.resolve(undefined)
@@ -521,8 +531,9 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     expect(mocked.updateProvider).not.toHaveBeenCalled()
 
     await click("管理账号")
-    expect(await screen.findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
-    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    const account = await screen.findByRole("dialog")
+    expect(await within(account).findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
+    expect(account).toBeInTheDocument()
   })
 
   it("普通提供商编辑不出现 ChatGPT 类型选项", async () => {
@@ -558,7 +569,8 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     const { user, row } = await renderChatgptList()
     await waitFor(() => expect(readStatus).toHaveBeenCalledTimes(1))
     await user.click(row("管理账号"))
-    expect(await screen.findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
+    const account = within(await screen.findByRole("dialog"))
+    expect(await account.findByRole("button", { name: "连接 ChatGPT" })).toBeInTheDocument()
     expect(screen.queryByText(/连接后将使用/)).not.toBeInTheDocument()
     await waitFor(() => expect(readStatus).toHaveBeenCalledTimes(2))
 
@@ -585,7 +597,7 @@ describe("供应商页 · ChatGPT OAuth 供应商", () => {
     expect(deleteButton).toBeDisabled()
     expect(row("编辑")).toBeDisabled()
 
-    await user.hover(deleteButton)
+    await runDebounced(350, () => Promise.all([user.hover(deleteButton), vi.advanceTimersByTimeAsync(0)]))
     expect(
       (await screen.findAllByText(/恢复加密密钥/)).length
     ).toBeGreaterThan(0)

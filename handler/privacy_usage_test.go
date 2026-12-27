@@ -11,7 +11,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"github.com/tidwall/gjson"
 )
 
 func TestPrivacyUsageProtectedSSE(t *testing.T) {
@@ -24,35 +23,17 @@ func TestPrivacyUsageProtectedSSE(t *testing.T) {
 		{"multiline CRLF", "\r\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\ndata: \"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n", 4, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-				raw, _ := io.ReadAll(r.Body)
-				tag := gjson.GetBytes(raw, "messages.0.content").Str
-				if !strings.HasPrefix(tag, privacy.Prefix) || strings.Contains(string(raw), sampleAddress) {
-					t.Errorf("unsafe outbound: %s", raw)
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				body := strings.ReplaceAll(fmt.Sprintf(tc.template, tag), "\n", tc.eol)
-				io.WriteString(w, body)
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
+			w := sampleStream(t, func(w http.ResponseWriter, tag string) {
+				writeFrame(w, strings.ReplaceAll(fmt.Sprintf(tc.template, tag), "\n", tc.eol))
 			})
-			cfg := setupPrivacy(t, up.URL)
-			publish(t, cfg)
-			w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1))
-			if w.Code != 200 || !strings.Contains(w.Body.String(), sampleAddress) || strings.Contains(w.Body.String(), privacy.Prefix) {
-				t.Fatalf("SSE %d %s", w.Code, w.Body.String())
-			}
+			checkGateway(t, tc.name, w, 200, sampleAddress, privacy.Prefix)
 			waitFor(t, "protected usage", func() bool {
 				var l models.ChatLog
 				return models.DB.Limit(1).Find(&l).Error == nil && l.Status == consts.StatusSuccess && l.TotalTokens == 7
 			})
-			var logs []models.ChatLog
-			if err := models.DB.Find(&logs).Error; err != nil || len(logs) != 1 {
-				t.Fatalf("logs %v %v", logs, err)
-			}
-			if l := logs[0]; l.PromptTokens != tc.prompt || l.CompletionTokens != tc.completion || l.TotalTokens != 7 || l.ChatIO {
-				t.Fatalf("log %+v", l)
+			log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
+			if log.PromptTokens != tc.prompt || log.CompletionTokens != tc.completion || log.TotalTokens != 7 || log.ChatIO {
+				t.Fatalf("prompt=%d completion=%d total=%d IO=%t", log.PromptTokens, log.CompletionTokens, log.TotalTokens, log.ChatIO)
 			}
 		})
 	}

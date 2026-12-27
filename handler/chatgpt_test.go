@@ -29,6 +29,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func countLogs(t *testing.T, status string) int64 {
+	t.Helper()
+	var n int64
+	requireNoError(t, models.DB.Model(&models.ChatLog{}).Where("status = ?", status).Count(&n).Error)
+	return n
+}
+
+func checkGatewaySuccesses(t *testing.T, want int64) {
+	t.Helper()
+	waitRelayLogs(t)
+	if got := countLogs(t, consts.StatusSuccess); got != want {
+		t.Fatalf("gateway success logs: got %d, want %d", got, want)
+	}
+}
+
 type planMock func(*http.Request) (*http.Response, error)
 
 func (f planMock) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -49,15 +64,8 @@ func TestChatGPTGateway(t *testing.T) {
 		return
 	}
 	local := os.Getenv("LLMIO_TEST_CHATGPT_CHILD") == "local"
-	setupModelDB(t, "https://example.invalid", 30, 1, "personal")
-	// 转发日志由 RecordLog 后台协程入队；先等它们落库出清，再让 setupModelDB
-	// 的清理负责排空剩余队列、换库、关连接并删除临时目录。
-	t.Cleanup(func() {
-		waitFor(t, "gateway async logs", func() bool { return len(service.RunningLogs()) == 0 })
-	})
+	setupModelDB(t, "https://example.invalid", 30, 1, "personal", syntheticSQLite)
 	requireNoError(t, models.DB.AutoMigrate(&models.AuthKey{}))
-	// Match startup: seed IDs before any success and failure logs overlap.
-	requireNoError(t, service.InitLogRecorder(t.Context()))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
 	if local {
@@ -307,8 +315,7 @@ func TestChatGPTGateway(t *testing.T) {
 		if w := request("POST", "/v1/responses", out.Data.Key, gin.H{"model": "personal", "input": "hello"}); w.Code == 200 || calls != 1 {
 			t.Fatal("new key has unrelated permissions")
 		}
-		waitFor(t, "new device success log", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 1 })
-		flushAsyncLogs(t)
+		checkGatewaySuccesses(t, 1)
 		payload["model"] = "personal-vision"
 		for _, create := range []bool{true, false} {
 			payload["device"] = "vision-" + strconv.FormatBool(create)
@@ -452,7 +459,7 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Fatalf("device %s: %d: %.150s", key, w.Code, w.Body.String())
 		}
 	}
-	waitFor(t, "three device logs", func() bool { n, err := countLogs(t, consts.StatusSuccess); return err == nil && n == 3 })
+	checkGatewaySuccesses(t, 3)
 	checkUsage := func(reported, input, output, cached int64) {
 		t.Helper()
 		var result struct {
@@ -517,9 +524,8 @@ func TestChatGPTGateway(t *testing.T) {
 	if list, err := service.ModelsByTypes(t.Context(), consts.StyleChatGPT); err != nil || len(list) != 1 || list[0].Name != "personal" {
 		t.Fatal("standalone subscription missing from configuration options", err)
 	}
-	waitFor(t, "four successes", func() bool { n, _ := countLogs(t, consts.StatusSuccess); return n == 4 })
-	flushAsyncLogs(t)
-	beforeErrors, _ := countLogs(t, consts.StatusError)
+	checkGatewaySuccesses(t, 4)
+	beforeErrors := countLogs(t, consts.StatusError)
 	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"usage":{"input_tokens":13,"output_tokens":2}}}` + "\n\n"
 	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
 		payload := gin.H{"model": "personal", "input": "hi"}
@@ -533,16 +539,12 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("POST", "/v1/responses", "device", input); !strings.Contains(w.Body.String(), "response.failed") {
 		t.Error("lost streamed failure")
 	}
-	waitFor(t, "terminal logs", func() bool {
-		n, _ := countLogs(t, consts.StatusSuccess)
-		e, _ := countLogs(t, consts.StatusError)
-		return n >= 4 && e >= beforeErrors+3
-	})
-	if n, _ := countLogs(t, consts.StatusSuccess); n != 4 {
-		t.Errorf("false successes: %d", n-4)
-	}
+	checkGatewaySuccesses(t, 4)
 	var failedRows []models.ChatLog
 	requireNoError(t, models.DB.Where("status = ?", consts.StatusError).Find(&failedRows).Error)
+	if got := int64(len(failedRows)) - beforeErrors; got < 3 {
+		t.Fatalf("new gateway error logs: got %d, want at least 3", got)
+	}
 	metered := 0
 	for _, row := range failedRows {
 		if row.Usage.PromptTokens == 13 && row.Usage.CompletionTokens == 2 && row.Usage.TotalTokens == 15 {
@@ -582,8 +584,7 @@ func TestChatGPTGateway(t *testing.T) {
 	}
 	lastSubscriptionLog := func() models.ChatLog {
 		t.Helper()
-		waitFor(t, "terminal subscription log", func() bool { return len(service.RunningLogs()) == 0 })
-		flushAsyncLogs(t)
+		waitRelayLogs(t)
 		var row models.ChatLog
 		requireNoError(t, models.DB.Last(&row).Error)
 		return row
@@ -700,7 +701,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": sampleAddress, "max_output_tokens": 8192}); w.Code != 502 || strings.Contains(w.Body.String(), "private") || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("protected terminal failure: %d", w.Code)
 	}
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var protectedFailure models.ChatLog
 	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
@@ -710,8 +711,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
 		t.Fatalf("protected OpenCode request: %d", w.Code)
 	}
-	waitFor(t, "protected subscription log", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var protectedLog models.ChatLog
 	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
@@ -820,7 +820,7 @@ func TestChatGPTGateway(t *testing.T) {
 }
 
 func TestDisabledSubscriptionRemoval(t *testing.T) {
-	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary")
+	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary", defaultSQLite)
 	old := chatgpt.Default
 	chatgpt.Default = nil
 	defer func() { chatgpt.Default = old }()
@@ -842,7 +842,7 @@ func TestDisabledSubscriptionRemoval(t *testing.T) {
 }
 
 func TestMixedRouteWrites(t *testing.T) {
-	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary")
+	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary", defaultSQLite)
 	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
 	requireNoError(t, models.DB.Create(&p).Error)
 	body := map[string]any{"model_id": 1, "provider_id": p.ID, "provider_name": "plan-model", "weight": 1}

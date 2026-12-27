@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -37,12 +36,14 @@ type OpenAIChoice struct {
 // OpenAIUsage token 用量。缓存命中数在 prompt_tokens_details 里，OpenAI 把它算进
 // prompt_tokens，而 Anthropic 的 cache_read_input_tokens 是**单独的**一档。
 type OpenAIUsage struct {
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
-	TotalTokens         int64 `json:"total_tokens"`
-	PromptTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details,omitempty"`
+	PromptTokens        int64                `json:"prompt_tokens"`
+	CompletionTokens    int64                `json:"completion_tokens"`
+	TotalTokens         int64                `json:"total_tokens"`
+	PromptTokensDetails *promptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+type promptTokensDetails = struct {
+	CachedTokens int64 `json:"cached_tokens"`
 }
 
 // AnthropicResponse 是一份 /v1/messages 响应体。
@@ -75,67 +76,21 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, nil, fmt.Errorf("not a JSON chat completions response: %w", err)
 	}
-	if len(res.Error) > 0 && string(res.Error) != "null" {
+	if hasValue(res.Error) {
 		return translateError(res.Error, ProtocolAnthropic)
 	}
 	if len(res.Choices) == 0 {
 		return nil, nil, fmt.Errorf("chat completions response has no choices")
 	}
 
-	var notes []Note
-	if len(res.Choices) > 1 {
-		// 请求侧已经拒了 n>1，走到这里说明上游自作主张多给了几份
-		notes = append(notes, NoteDroppedExtraChoices)
-	}
+	var notes noteList
+	notes.recordIf(len(res.Choices) > 1, NoteDroppedExtraChoices)
 	choice := slices.MinFunc(res.Choices, func(a, b OpenAIChoice) int {
 		return cmp.Compare(a.Index, b.Index)
 	})
-	msg := choice.Message
-
-	content := make([]AnthropicBlock, 0, len(msg.ToolCalls)+1)
-	text, parts, err := openAIContent(msg.Content)
+	content, err := openAIAssistantBlocks(responseMessage, choice.Message, &notes)
 	if err != nil {
-		// 响应侧的 content 只可能是字符串、块数组或 null；真拿到别的形状（数字、
-		// 对象），原样当文本带过去也比丢掉整段回答强
-		text = string(msg.Content)
-		notes = append(notes, NoteUnparsableContent)
-	}
-	if parts != nil {
-		// 块数组是 OpenAI 的扩展写法；Anthropic 的响应里只认文本块，别的块只能丢
-		for _, p := range parts {
-			if p.Type != "text" && p.Type != "input_text" {
-				notes = append(notes, NoteDroppedUnknownBlock)
-			}
-		}
-		text = textOfParts(parts)
-	}
-	if text != "" {
-		content = append(content, AnthropicBlock{Type: blockText, Text: text})
-	}
-	// OpenAI 的 refusal 是一段独立的拒绝文本，Anthropic 没有对应的块类型
-	if len(msg.Refusal) > 0 && string(msg.Refusal) != "null" && string(msg.Refusal) != `""` {
-		notes = append(notes, NoteDroppedRefusal)
-	}
-	// 推理内容要在这里记一笔：Anthropic 只有带签名的 thinking 块，签名给不出来。
-	// 流式那条路径（stream.go）一直是这么做的，非流式少记这一笔的话，同一个请求
-	// 流式与非流式会给出不同的账，谁也不知道该信哪个
-	if msg.hasReasoning() {
-		notes = append(notes, NoteDroppedReasoning)
-	}
-	for i, call := range msg.ToolCalls {
-		input, err := toolInput(call.Function.Arguments)
-		if err != nil {
-			// 请求侧解不出就拒绝；响应侧拒绝了等于把这次生成整个丢掉，只能落空 input 并
-			// 留下记号——调用方至少能从 Note 里看出这个工具调用是坏的
-			input = json.RawMessage(`{}`)
-			notes = append(notes, NoteUnparsableToolArguments)
-		}
-		id := call.ID
-		if id == "" {
-			// Anthropic 要求每个 tool_use 都有 id，客户端要拿它配对结果
-			id = fmt.Sprintf("toolu_bridge_%d", i)
-		}
-		content = append(content, AnthropicBlock{Type: blockToolUse, ID: id, Name: call.Function.Name, Input: input})
+		return nil, nil, err
 	}
 
 	out := AnthropicResponse{
@@ -150,24 +105,11 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 	return translatedJSON(out, notes)
 }
 
-// textOfParts 把响应里的块数组拼成文本，非文本块被跳过。
-//
-// 响应侧与请求侧不同：这些块是模型刚吐出来的，无从拒绝，只能带上并记账。
-func textOfParts(parts []OpenAIContentPart) string {
-	var out strings.Builder
-	for _, p := range parts {
-		if p.Type == "text" || p.Type == "input_text" {
-			out.WriteString(p.Text)
-		}
-	}
-	return out.String()
-}
-
 // anthropicStopReason 把 finish_reason 映射成 stop_reason。
 //
 // 有损的档位就在这个函数里记账，而不是交给调用方：流式与非流式都从这儿走，谁少记
 // 一笔，同一个请求就会给出两份不同的账（content_filter 就是这么漏过一次）。
-func anthropicStopReason(finish string, notes *[]Note) string {
+func anthropicStopReason(finish string, notes *noteList) string {
 	switch finish {
 	case "", "stop":
 		return "end_turn"
@@ -176,12 +118,12 @@ func anthropicStopReason(finish string, notes *[]Note) string {
 	case "tool_calls", "function_call":
 		return "tool_use"
 	case "content_filter":
-		*notes = append(*notes, NoteContentFiltered)
+		notes.record(NoteContentFiltered)
 		return "refusal"
 	default:
 		// 认不出的档位落到 end_turn，但要留下痕迹：调用方靠 stop_reason 判断"是不是
 		// 被截断了"，猜错会误导它
-		*notes = append(*notes, NoteUnknownFinishReason)
+		notes.record(NoteUnknownFinishReason)
 		return "end_turn"
 	}
 }
@@ -239,8 +181,12 @@ func AnthropicResponseToOpenAI(raw []byte) ([]byte, []Note, error) {
 		return translateError(raw, ProtocolOpenAI)
 	}
 
-	var notes []Note
-	texts, calls := anthropicContentToOpenAI(res.Content, &notes)
+	var notes noteList
+	assistant := AnthropicMessage{Role: "assistant", Content: res.Content}
+	msg, err := anthropicMessageToOpenAI(responseMessage, assistant, &notes, nil)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	out := OpenAIResponse{
 		ID:      openAIChatID(res.ID),
@@ -248,11 +194,7 @@ func AnthropicResponseToOpenAI(raw []byte) ([]byte, []Note, error) {
 		Created: time.Now().Unix(),
 		Model:   res.Model,
 		Choices: []OpenAIChoice{{
-			Message: OpenAIMessage{
-				Role:      "assistant",
-				Content:   openAIContentJSON(texts, nil, &notes),
-				ToolCalls: calls,
-			},
+			Message:      msg,
 			FinishReason: openAIFinishReason(res.StopReason, &notes),
 		}},
 		Usage: openAIUsage(res.Usage),
@@ -260,37 +202,9 @@ func AnthropicResponseToOpenAI(raw []byte) ([]byte, []Note, error) {
 	return translatedJSON(out, notes)
 }
 
-// anthropicContentToOpenAI 把响应里的内容块拆成正文段与工具调用。
-func anthropicContentToOpenAI(blocks []AnthropicBlock, notes *[]Note) ([]string, []OpenAIToolCall) {
-	var texts []string
-	var calls []OpenAIToolCall
-	for i, b := range blocks {
-		switch b.Type {
-		case blockText:
-			texts = append(texts, b.Text)
-		case blockToolUse:
-			if len(b.Input) == 0 || string(b.Input) == "null" {
-				*notes = append(*notes, NoteUnparsableToolArguments)
-			}
-			if b.ID == "" {
-				b.ID = fmt.Sprintf("call_bridge_%d", i)
-			}
-			calls = append(calls, openAICall(b))
-		case blockThinking, blockRedacted:
-			// 带签名的思考块不发回客户端：OpenAI 的响应里没有这一档，而丢了签名它就
-			// 再也不能被上游收下
-			*notes = append(*notes, NoteDroppedThinking)
-		default:
-			// 认不出的块（比如服务端工具的结果）只能丢，但要记账
-			*notes = append(*notes, NoteDroppedUnknownBlock)
-		}
-	}
-	return texts, calls
-}
-
 // openAIFinishReason 把 stop_reason 映射成 finish_reason。有损的档位在这里记账，
 // 理由同 anthropicStopReason。
-func openAIFinishReason(stop string, notes *[]Note) string {
+func openAIFinishReason(stop string, notes *noteList) string {
 	switch stop {
 	case "", "end_turn", "stop_sequence":
 		return "stop"
@@ -302,14 +216,14 @@ func openAIFinishReason(stop string, notes *[]Note) string {
 		// Anthropic 的 refusal 是模型自己拒答，OpenAI 的 content_filter 是内容被过滤器
 		// 拦下——成因不同，只有档位名最接近。客户端看到 content_filter 会以为"被安全
 		// 策略挡了"，实际未必，因此这一笔与 o2a 方向同样要记
-		*notes = append(*notes, NoteContentFiltered)
+		notes.record(NoteContentFiltered)
 		return "content_filter"
 	case "pause_turn":
 		// 服务端主动暂停（长任务），OpenAI 没有这一档；客户端只会当作正常结束
-		*notes = append(*notes, NotePausedTurn)
+		notes.record(NotePausedTurn)
 		return "stop"
 	default:
-		*notes = append(*notes, NoteUnknownFinishReason)
+		notes.record(NoteUnknownFinishReason)
 		return "stop"
 	}
 }
@@ -322,12 +236,10 @@ func openAIUsage(usage *AnthropicUsage) *OpenAIUsage {
 	}
 	prompt := usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
 	return &OpenAIUsage{
-		PromptTokens:     prompt,
-		CompletionTokens: usage.OutputTokens,
-		TotalTokens:      prompt + usage.OutputTokens,
-		PromptTokensDetails: &struct {
-			CachedTokens int64 `json:"cached_tokens"`
-		}{CachedTokens: usage.CacheReadInputTokens},
+		PromptTokens:        prompt,
+		CompletionTokens:    usage.OutputTokens,
+		TotalTokens:         prompt + usage.OutputTokens,
+		PromptTokensDetails: &promptTokensDetails{CachedTokens: usage.CacheReadInputTokens},
 	}
 }
 

@@ -27,11 +27,20 @@ var legacyCreated = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 // upstreamSchemaPath 上游建库语句，文件头有它的来历与重导方法。
 const upstreamSchemaPath = "testdata/upstream_schema.sql"
 
+var legacyFixture sqliteFixture
+
 func legacyDBPath(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "legacy.db")
+	legacyFixture.prepare(t, path, func() *gorm.DB {
+		return buildLegacyDB(t, path)
+	})
+	return path
+}
+
+func buildLegacyDB(t *testing.T, path string) *gorm.DB {
+	t.Helper()
 	db := openRaw(t, path)
-	defer closeTestDB(db)
 	statements, err := os.ReadFile(upstreamSchemaPath)
 	if err != nil {
 		t.Fatalf("读上游表结构失败：%v", err)
@@ -44,7 +53,7 @@ func legacyDBPath(t *testing.T) string {
 		execFixture(t, db, stmt)
 	}
 	seedLegacyRows(t, db)
-	return path
+	return db
 }
 
 func legacyRow[T any](t *testing.T, id uint) T {
@@ -479,7 +488,7 @@ func TestInit_UpgradeIsIdempotent(t *testing.T) {
 
 // TestInit_FreshDatabaseStillWorks 新库路径不能被升级逻辑带坏。
 func TestInit_FreshDatabaseStillWorks(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 	if !indexExists(t, DB, "idx_chat_logs_status_created") {
 		t.Fatal("新库也应建成复合索引")
 	}

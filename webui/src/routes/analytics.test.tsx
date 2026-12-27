@@ -12,7 +12,7 @@ import {
   type StatsQuery,
   type StatsResult,
 } from "@/lib/api"
-import { deferred, deferNext } from "@/test/async"
+import { advanceTime, deferred, deferNext } from "@/test/async"
 import { group, jointGroup, statsFixture, type StatsOverrides } from "./analytics-test-fixtures"
 import {
   ANALYTICS_CACHE_TTL_MS,
@@ -130,33 +130,47 @@ function invalidateRange() {
   fireEvent.change(screen.getByLabelText("结束时间"), { target: { value: "2000-01-01T00:00" } })
 }
 
-function choose(name: string) {
-  return user.click(screen.getByRole("radio", { name }))
+function radio(group: string, name: string) {
+  return within(screen.getByRole("radiogroup", { name: group })).getByRole("radio", { name })
+}
+
+function chooseRange(name: string) {
+  return user.click(radio("时间范围", name))
+}
+
+function chooseView(name: string) {
+  return user.click(radio("视图", name))
+}
+
+function headerButton(name: string) {
+  return within(screen.getByRole("banner")).getByRole("button", { name })
 }
 
 async function selectFilter(name: string, value: string) {
-  await user.click(screen.getByRole("button", { name }))
+  await user.click(headerButton(name))
   await user.click(await screen.findByRole("checkbox", { name: value }))
 }
 
-async function openView(name: string) {
+async function openTrend() {
   renderPage()
   await screen.findByText("请求趋势")
-  await choose(name)
 }
 
 function expectRequests(count: number) {
   return waitFor(() => expect(mocked.getStats).toHaveBeenCalledTimes(count))
 }
 
+async function modelDrillButton() {
+  await chooseView("下钻")
+  return within(screen.getByRole("table")).findByRole("button", { name: "gpt-test" })
+}
+
 async function drillModel() {
-  await choose("下钻")
-  await user.click(await screen.findByRole("button", { name: "gpt-test" }))
+  await user.click(await modelDrillButton())
 }
 
 async function expectCachedDrill() {
-  renderPage()
-  await screen.findByText("请求趋势")
+  await openTrend()
   expect(mocked.getStats).toHaveBeenCalledTimes(1)
   await drillModel()
   await expectRequests(2)
@@ -225,12 +239,6 @@ async function expectSnapshotTotal(total: number) {
   await waitFor(() =>
     expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", String(total))
   )
-}
-
-async function advanceTime(ms: number) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms)
-  })
 }
 
 async function flush() {
@@ -311,7 +319,7 @@ describe("分析页 · 空", () => {
     await screen.findByText("所选范围内没有请求")
     expect(screen.getByTestId("snapshot-history")).toBeInTheDocument()
 
-    await choose("自定义")
+    await chooseRange("自定义")
     fireEvent.change(screen.getByLabelText("结束时间"), { target: { value: "2000-01-01T00:00:00" } })
     expect(await screen.findByText("起始必须早于结束")).toBeInTheDocument()
     expect(screen.queryByTestId("snapshot-history")).not.toBeInTheDocument()
@@ -385,15 +393,16 @@ describe("分析页 · 有数据", () => {
   })
 
   it("下钻表带 Token 列：精确千分位，悬浮给出输入/输出构成", async () => {
-    await openView("下钻")
+    await openTrend()
+    await chooseView("下钻")
     // fixture 的 group() 默认 totalTokens=1500、prompt=1000、completion=500
     const cell = await screen.findByTitle("输入 1,000 / 输出 500")
     expect(cell).toHaveTextContent("1,500")
   })
 
   it("下钻：点名称即按该值筛选，再次点击取消", async () => {
-    await openView("下钻")
-    const cell = await screen.findByRole("button", { name: "gpt-test" })
+    await openTrend()
+    const cell = await modelDrillButton()
 
     await user.click(cell)
     expect(cell).toHaveAttribute("aria-pressed", "true")
@@ -412,9 +421,11 @@ describe("分析页 · 有数据", () => {
   })
 
   it("自定义范围：切过来时预填当前预设的窗口，改了就按新窗口取数", async () => {
-    await openView("自定义")
-    const from = screen.getByLabelText("起始时间") as HTMLInputElement
-    const to = screen.getByLabelText("结束时间") as HTMLInputElement
+    await openTrend()
+    await chooseRange("自定义")
+    const header = within(screen.getByRole("banner"))
+    const from = header.getByLabelText("起始时间") as HTMLInputElement
+    const to = header.getByLabelText("结束时间") as HTMLInputElement
     // 预填的是"近 24 小时"：两个端点都被截到分钟，差值仍是整 86400 秒
     expect(new Date(to.value).getTime() - new Date(from.value).getTime()).toBe(24 * 3600 * 1000)
 
@@ -428,7 +439,8 @@ describe("分析页 · 有数据", () => {
   })
 
   it("自定义范围非法时不发请求，也不把已有视图清空", async () => {
-    await openView("自定义")
+    await openTrend()
+    await chooseRange("自定义")
     mocked.getStats.mockClear()
     invalidateRange()
 
@@ -450,8 +462,9 @@ describe("分析页 · 有数据", () => {
 })
 
 async function openModels(dimension?: string) {
-  await openView("模型性能")
-  if (dimension) await choose(dimension)
+  await openTrend()
+  await chooseView("模型性能")
+  if (dimension) await user.click(radio("行按什么维度摆", dimension))
 }
 
 describe("分析页 · 模型性能", () => {
@@ -578,8 +591,9 @@ describe("分析页 · 在同一请求名的各家提供商之间比", () => {
     await openModels("请求名 × 提供商")
 
     // 默认按请求数降序：alpha 合计 8 > beta 4，两组都不受分量影响
-    expect(bodyRows()[0]).toContain("alpha")
-    expect(bodyRows()[3]).toContain("beta")
+    const initialRows = bodyRows()
+    expect(initialRows[0]).toContain("alpha")
+    expect(initialRows[3]).toContain("beta")
 
     // 切到 TPS 降序：alpha 组内翻成快的在前（服务端给的是请求数序），
     // 但 alpha 这一组仍排在第一——排序键动不了组的先后
@@ -615,8 +629,9 @@ describe("分析页 · 在同一请求名的各家提供商之间比", () => {
     expect(await screen.findByText("所选范围内没有模型数据")).toBeInTheDocument()
     expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
     // 切换器不能跟着消失，否则切进来就出不去了
-    expect(screen.getByRole("radio", { name: "模型" })).toBeInTheDocument()
-    expect(screen.getByRole("radio", { name: "请求名 × 提供商" })).toBeInTheDocument()
+    const dimensions = within(screen.getByRole("radiogroup", { name: "行按什么维度摆" }))
+    expect(dimensions.getByRole("radio", { name: "模型" })).toBeInTheDocument()
+    expect(dimensions.getByRole("radio", { name: "请求名 × 提供商" })).toBeInTheDocument()
   })
 })
 
@@ -648,7 +663,7 @@ describe("分析页 · 提供商×模型联合用量", () => {
     expect(screen.getByRole("rowheader", { name: "prov-a" })).toBeInTheDocument()
 
     // 切回提供商边际维度：仍是平铺行，没有组头
-    await choose("提供商")
+    await user.click(radio("行按什么维度摆", "提供商"))
     expect(bodyRows().length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByRole("rowheader")).not.toBeInTheDocument()
   })
@@ -665,9 +680,9 @@ describe("分析页 · 取数生命周期", () => {
     const { rerender } = renderPage()
     await expectRequests(1)
 
+    vi.useFakeTimers()
     rerender(<AnalyticsPage />)
-    // 给"依赖身份不稳导致的第二次取数"留出触发窗口
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await advanceTime(30)
     expect(mocked.getStats).toHaveBeenCalledTimes(1)
     expect(mocked.getChatgptStatus).toHaveBeenCalledTimes(1)
     expect(mocked.getStatsGranularities).toHaveBeenCalledTimes(1)
@@ -682,7 +697,7 @@ describe("分析页 · 取数生命周期", () => {
     const firstSignal = mocked.getStats.mock.calls[0][1] as AbortSignal | undefined
     expect(firstSignal?.aborted).toBe(false)
 
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     await waitFor(() => expect(mocked.getStats.mock.calls.length).toBeGreaterThan(1))
 
     // 新的取数一开始，上一笔就被掐掉——旧结果不再有机会覆盖新结果
@@ -729,12 +744,12 @@ describe("分析页 · 结果缓存", () => {
     expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
 
     mocked.getStats.mockResolvedValueOnce(withTotal(222))
-    await choose("近 30 天")
+    await chooseRange("近 30 天")
     expect(await screen.findByText(/共 222 次/)).toBeInTheDocument()
 
     // 第三次请求永远不返回：能出 111 就只可能来自缓存
     mocked.getStats.mockReturnValue(new Promise(() => {}))
-    await choose("近 24 小时")
+    await chooseRange("近 24 小时")
     expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
   })
 })
@@ -779,7 +794,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     })
     expect(snap).toHaveAttribute("data-view", "trend")
 
-    await choose("下钻")
+    await chooseView("下钻")
     await waitFor(() =>
       expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-view", "breakdown")
     )
@@ -790,7 +805,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     await openSnapshot(111)
     const release = deferNext(mocked.getStats).resolve
 
-    await choose("近 30 天")
+    await chooseRange("近 30 天")
     await expectRequests(2)
     expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
     // 旧图仍在刷新语义下可见，但不能被交接组件当成新窗口的快照
@@ -805,12 +820,12 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     await openSnapshot(111)
 
     mocked.getStats.mockResolvedValueOnce(withTotal(222))
-    await choose("近 30 天")
+    await chooseRange("近 30 天")
     expect(await screen.findByText(/共 222 次/)).toBeInTheDocument()
     await expectSnapshotTotal(222)
 
     mocked.getStats.mockReturnValue(new Promise(() => {}))
-    await choose("近 24 小时")
+    await chooseRange("近 24 小时")
     expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
     await waitFor(() =>
       expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
@@ -820,7 +835,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
   it("自定义范围非法时不渲染快照、不发请求且保留旧图", async () => {
     renderPage()
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
-    await choose("自定义")
+    await chooseRange("自定义")
     // 预填范围合法，会取一次数并让快照属于自定义窗口
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
 
@@ -836,12 +851,12 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     renderPage()
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
     const release = deferNext(mocked.getStats).resolve
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     await expectRequests(2)
     const pendingSignal = mocked.getStats.mock.calls[1][1] as AbortSignal
 
     mocked.getStats.mockImplementationOnce(() => new Promise<StatsResult>(() => {}))
-    await choose("自定义")
+    await chooseRange("自定义")
     invalidateRange()
     expect(pendingSignal.aborted).toBe(true)
 
@@ -856,14 +871,14 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     await openSnapshot(111)
 
     mocked.getStats.mockRejectedValueOnce(new Error("连接中断"))
-    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await user.click(headerButton("刷新"))
 
     expect(await screen.findByText(/可能已过期/)).toHaveTextContent("连接中断")
     expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
     expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
     expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
     // 旧图仍可继续查看
-    expect(screen.getByRole("radio", { name: "下钻" })).toBeInTheDocument()
+    expect(radio("视图", "下钻")).toBeInTheDocument()
 
     mocked.getStats.mockResolvedValueOnce(withTotal(222))
     await user.click(screen.getByRole("button", { name: "重试" }))
@@ -878,7 +893,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
 
     mocked.getStats.mockRejectedValueOnce(new Error("窗口失败"))
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     expect(await screen.findByText("数据加载失败")).toBeInTheDocument()
     expect(screen.getByText("窗口失败")).toBeInTheDocument()
     expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
@@ -890,7 +905,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
 
     mocked.getStats.mockReturnValue(new Promise(() => {}))
     vi.useFakeTimers()
-    fireEvent.click(screen.getByRole("button", { name: "刷新" }))
+    fireEvent.click(headerButton("刷新"))
     await advanceTime(2000)
     fireEvent.click(screen.getByRole("button", { name: "取消" }))
     expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
@@ -907,11 +922,11 @@ describe("分析页 · 请求预算与缓存", () => {
     await expectRequests(3)
     expect(queries().filter((q) => q.model === undefined)).toHaveLength(1)
 
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     await expectRequests(5)
     expect(queries().filter((q) => q.model === undefined)).toHaveLength(2)
 
-    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await user.click(headerButton("刷新"))
     await expectRequests(7)
     expect(queries().filter((q) => q.model === undefined)).toHaveLength(3)
   })
@@ -946,10 +961,10 @@ describe("分析页 · 请求预算与缓存", () => {
         ? Promise.resolve(withTotal(333))
         : Promise.reject(new Error("选项请求失败"))
     )
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     await expectRequests(4)
     await expectSnapshotTotal(333)
-    await choose("趋势")
+    await chooseView("趋势")
     expect(await screen.findByText(/共 333 次/)).toBeInTheDocument()
     expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
     expect(screen.queryByText(/可能已过期/)).not.toBeInTheDocument()
@@ -1045,7 +1060,7 @@ describe("分析页 · 慢选项请求", () => {
       universe = deferred<StatsResult>()
       return universe.promise
     })
-    await choose("近 7 天")
+    await chooseRange("近 7 天")
     await expectSnapshotTotal(333)
     return {
       view,
@@ -1063,7 +1078,7 @@ describe("分析页 · 慢选项请求", () => {
     expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
 
     slow.release(fixture({ byProvider: [group("late-provider")] }))
-    await user.click(screen.getByRole("button", { name: "提供商" }))
+    await user.click(headerButton("提供商"))
     expect(await screen.findByRole("checkbox", { name: "late-provider" })).toBeInTheDocument()
     expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
   })
@@ -1073,11 +1088,11 @@ describe("分析页 · 慢选项请求", () => {
     const oldSignal = slow.signal
     expect(oldSignal?.aborted).toBe(false)
 
-    await choose("近 30 天")
+    await chooseRange("近 30 天")
     await waitFor(() => expect(oldSignal?.aborted).toBe(true))
 
     slow.release(fixture({ byProvider: [group("stale-provider")] }))
-    await user.click(screen.getByRole("button", { name: "提供商" }))
+    await user.click(headerButton("提供商"))
     expect(await screen.findByRole("checkbox", { name: "prov-a" })).toBeInTheDocument()
     expect(screen.queryByRole("checkbox", { name: "stale-provider" })).not.toBeInTheDocument()
   })
@@ -1089,8 +1104,7 @@ describe("分析页 · 慢选项请求", () => {
 
     slow.view.unmount()
     expect(oldSignal?.aborted).toBe(true)
-    slow.release(fixture({ byProvider: [group("late-provider")] }))
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await act(async () => slow.release(fixture({ byProvider: [group("late-provider")] })))
   })
 })
 
@@ -1108,7 +1122,7 @@ describe("分析页 · 空闲缓存清理", () => {
     const view = await renderTimedSnapshot()
 
     mocked.getStats.mockResolvedValueOnce(withTotal(222))
-    fireEvent.click(screen.getByRole("radio", { name: "近 30 天" }))
+    fireEvent.click(radio("时间范围", "近 30 天"))
     await flush()
     expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "222")
 
@@ -1122,7 +1136,7 @@ describe("分析页 · 空闲缓存清理", () => {
 
     // 缓存已清：切回 24h 时不能立即拿旧 111 上屏
     mocked.getStats.mockReturnValue(new Promise(() => {}))
-    fireEvent.click(screen.getByRole("radio", { name: "近 24 小时" }))
+    fireEvent.click(radio("时间范围", "近 24 小时"))
     await flush()
     expect(mocked.getStats).toHaveBeenCalledTimes(3)
     expect(screen.getByText(/共 222 次/)).toBeInTheDocument()
@@ -1167,8 +1181,9 @@ describe("分析页 · 路由状态与日志交接", () => {
     renderWithLogs(state)
 
     expect(await screen.findByText("失败分类")).toBeInTheDocument()
-    const fromInput = screen.getByLabelText("起始时间") as HTMLInputElement
-    const toInput = screen.getByLabelText("结束时间") as HTMLInputElement
+    const header = within(screen.getByRole("banner"))
+    const fromInput = header.getByLabelText("起始时间") as HTMLInputElement
+    const toInput = header.getByLabelText("结束时间") as HTMLInputElement
     expect(fromInput).toHaveAttribute("step", "1")
     expect(toInput).toHaveAttribute("step", "1")
     expect(fromInput.value.startsWith("2026-09-28T08:00:05")).toBe(true)
@@ -1266,9 +1281,9 @@ describe("分析页 · 路由状态与日志交接", () => {
     await selectFilter("提供商", "prov-a")
     await expectRequests(2)
 
-    await choose("错误")
+    await chooseView("错误")
     expect(await screen.findByText("失败分类")).toBeInTheDocument()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await flush()
     expect(mocked.getStats).toHaveBeenCalledTimes(2)
 
     await user.click(await screen.findByRole("button", { name: "查看对应日志" }))
@@ -1284,7 +1299,7 @@ describe("分析页 · 路由状态与日志交接", () => {
     await user.click(screen.getByRole("button", { name: "back" }))
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
     await waitFor(() =>
-      expect(screen.getByRole("radio", { name: "错误" })).toHaveAttribute("aria-checked", "true")
+      expect(radio("视图", "错误")).toHaveAttribute("aria-checked", "true")
     )
     expect(await screen.findByText("失败分类")).toBeInTheDocument()
     await expectRequests(4)
@@ -1293,7 +1308,7 @@ describe("分析页 · 路由状态与日志交接", () => {
     await waitFor(() => expect(queries().some((q) =>
       q.provider === "prov-a" && q.from === expectedFrom && q.to === expectedTo
     )).toBe(true))
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await flush()
     expect(mocked.getStats).toHaveBeenCalledTimes(4)
   })
 })

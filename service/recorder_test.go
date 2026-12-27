@@ -15,7 +15,7 @@ import (
 
 func setupRecorderDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := models.OpenSQLite(filepath.Join(t.TempDir(), "recorder.db"), false)
+	db, err := models.OpenSQLite(filepath.Join(t.TempDir(), "recorder.db")+disposableSQLiteOptions, false)
 	requireNoError(t, err)
 	installRecorderDB(t, db)
 	return db
@@ -44,6 +44,7 @@ func resetRecorderForTest(t testing.TB) {
 	theLogWriter = newLogWriter()
 	theRecorder.mu.Lock()
 	theRecorder.inflight = make(map[uint]models.ChatLog)
+	theRecorder.notifyIdleLocked()
 	theRecorder.mu.Unlock()
 	logIDSeed.mu.Lock()
 	logIDSeed.seeded = false
@@ -114,6 +115,11 @@ func TestBeginLogRegistersInflight(t *testing.T) {
 	logEqual(t, "在途条数", len(running), 1)
 	logEqual(t, "ID", running[0].ID, id)
 	logEqual(t, "Status", running[0].Status, consts.StatusRunning)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	logEqual(t, "wait canceled", WaitForLogIdle(ctx), context.Canceled)
+	AbandonLog(id)
+	requireNoError(t, WaitForLogIdle(t.Context()))
 	if running[0].CreatedAt.IsZero() {
 		t.Error("CreatedAt 应在 Begin 时定下，不能等落库时由 GORM 填成结束时刻")
 	}

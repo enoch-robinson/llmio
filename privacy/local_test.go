@@ -140,7 +140,7 @@ func TestPrivacyLocalNERPolicyReuse(t *testing.T) {
 		for i := range 2 {
 			p := e.Match(1, "m")
 			out := inspect(t, p, raw)
-			tag := p.known["me@example.org"]
+			tag := p.copies["me@example.org"].tag
 			if bytes.Count(out, []byte("李明")) != 2 || tag == "" || tag == previous || bytes.Count(out, []byte(tag)) != 2 || p.Counts["EMAIL"] != 4 {
 				t.Fatal("unexpected message/request mapping", string(out), p.Counts)
 			}

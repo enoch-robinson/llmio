@@ -3,6 +3,7 @@ package privacy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -50,15 +51,25 @@ func (p *Plan) expand(text string) (string, error) {
 	}
 	return b.String(), nil
 }
+
 func (p *Plan) Restore(body []byte) ([]byte, error) {
-	if !p.HasMapping() {
-		if !utf8.Valid(body) || !gjson.ValidBytes(body) || !gjson.Parse(view(body)).IsObject() || gjson.GetBytes(body, "type").Str == "error" || gjson.GetBytes(body, "type").Str == "response.failed" {
-			return nil, BadResponse
-		}
-		return body, nil
-	}
 	r := restorer{plan: p}
-	return r.json(body, nil)
+	return r.json(body, nil, false)
+}
+
+func (p *Plan) RestoreResponse(body io.Reader) (raw, restored []byte, err error) {
+	raw, err = io.ReadAll(io.LimitReader(body, maxBody+1))
+	if errors.Is(err, Unavailable) {
+		return nil, nil, err
+	}
+	if err == nil {
+		r := restorer{plan: p}
+		restored, err = r.json(raw, nil, true)
+	}
+	if err != nil {
+		return nil, nil, BadResponse
+	}
+	return raw, restored, nil
 }
 
 type restorer struct {
@@ -178,22 +189,27 @@ func (r *restorer) args(v gjson.Result, name string, s *Stream, lane string) {
 		}
 		s.closed[lane] = true
 	}
-	if len(raw) > 2<<20 || !gjson.Valid(raw) || !gjson.Parse(raw).IsObject() {
+	if len(raw) > 2<<20 || s == nil && !gjson.Valid(raw) {
+		r.err = BadResponse
+		return
+	}
+	root := gjson.Parse(raw)
+	if !root.IsObject() {
 		r.err = BadResponse
 		return
 	}
 	nested := restorer{plan: r.plan}
-	nested.tool(name, "", gjson.Parse(raw), 0)
+	nested.tool(name, "", root, 0)
 	if nested.err != nil {
 		r.err = nested.err
 		return
 	}
-	b, err := apply([]byte(raw), nested.edits)
+	out, err := applyText(raw, nested.edits)
 	if err != nil {
 		r.err = err
 		return
 	}
-	r.set(v, string(b))
+	r.set(v, out)
 }
 func (p *Plan) toolsEnabled() bool {
 	for _, rule := range p.policies {
@@ -233,21 +249,33 @@ func (r *restorer) block(v gjson.Result, lane string, stream *Stream) {
 		v.Get("content").ForEach(func(i, b gjson.Result) bool { r.block(b, lane+"/"+idx(i), nil); return true })
 	}
 }
-func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
-	if len(raw) > maxBody || !gjson.ValidBytes(raw) {
+func (r *restorer) json(raw []byte, s *Stream, httpResponse bool) ([]byte, error) {
+	passthrough := s == nil && !r.plan.HasMapping()
+	checkEnvelope := httpResponse || !passthrough
+	if (checkEnvelope && len(raw) > maxBody) || !gjson.ValidBytes(raw) {
 		return nil, BadResponse
 	}
 	root := gjson.Parse(view(raw))
 	if !root.IsObject() || !utf8.Valid(raw) {
 		return nil, BadResponse
 	}
-	if r.plan.toolsEnabled() && (!uniqueKeys(root, 0) || s != nil && !s.tools.accept(root, "", false)) {
+	if !passthrough && r.plan.toolsEnabled() && (!uniqueKeys(root, 0) || s != nil && !s.tools.accept(root, "", false)) {
 		return nil, BadResponse
 	}
-	if root.Get("error").Type != gjson.Null || root.Get("type").Str == "error" || root.Get("type").Str == "response.failed" || root.Get("status").Str == "failed" || root.Get("response.error").Type != gjson.Null {
+	kind := root.Get("type").Str
+	if kind == "error" || kind == "response.failed" {
 		return nil, BadResponse
 	}
-	if s != nil && strings.HasPrefix(root.Get("type").Str, "response.") {
+	if checkEnvelope && (root.Get("error").Type != gjson.Null || root.Get("status").Str == "failed") {
+		return nil, BadResponse
+	}
+	if passthrough {
+		return raw, nil
+	}
+	if root.Get("response.error").Type != gjson.Null {
+		return nil, BadResponse
+	}
+	if s != nil && strings.HasPrefix(kind, "response.") {
 		if err := s.bindItem(root); err != nil {
 			return nil, err
 		}
@@ -272,7 +300,7 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 		return true
 	})
 	lane := "b" + idx(root.Get("index"))
-	switch kind := root.Get("type").Str; kind {
+	switch kind {
 	case "content_block_stop":
 		if s != nil {
 			if s.args[lane] != nil {
@@ -600,7 +628,7 @@ func (s *Stream) emit() error {
 		return err
 	}
 	r := restorer{plan: s.plan}
-	out, err := r.json(data, s)
+	out, err := r.json(data, s, false)
 	if err != nil {
 		return err
 	}

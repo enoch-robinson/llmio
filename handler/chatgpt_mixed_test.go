@@ -181,8 +181,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	service.InvalidateAuthKeyCache()
 	usage := func() service.ChatGPTPeriod {
 		t.Helper()
-		waitFor(t, "terminal gateway logs", func() bool { return len(service.RunningLogs()) == 0 })
-		flushAsyncLogs(t)
+		waitRelayLogs(t)
 		var result struct {
 			Data struct {
 				Periods []service.ChatGPTPeriod `json:"periods"`
@@ -467,8 +466,7 @@ func testProtectedMixedGateway(t *testing.T, request func(string, string, string
 	*event = mixedFastLimit
 	for i, attempts := range []int{2, 1} {
 		w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": address, "max_output_tokens": 23, "service_tier": "fast"})
-		waitFor(t, "protected Fast audit", func() bool { return len(service.RunningLogs()) == 0 })
-		flushAsyncLogs(t)
+		waitRelayLogs(t)
 		var audit models.PrivacyEvent
 		err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&audit).Error
 		if w.Code != 200 || hits.Load() != int32(i+2) || err != nil || audit.Attempts != attempts {

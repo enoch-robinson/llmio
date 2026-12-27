@@ -62,7 +62,7 @@ func TestCanFailoverBeforeSubscriptionOutput(t *testing.T) {
 		{"truncated", rejected + strings.Repeat(" ", 16<<10), 503, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := connectedManager(t)
+			m := responseManager(t)
 			http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})
@@ -456,7 +456,7 @@ func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 }
 
 func TestSubscriptionRouteHealth(t *testing.T) {
-	m := connectedManager(t)
+	m := responseManager(t)
 	for _, tc := range []struct {
 		name, event string
 		cancel      bool
@@ -525,7 +525,7 @@ func TestResponseOptions(t *testing.T) {
 		{`{"type":"error","code":"subscription_sharing_invalid_user"}`, ErrUnavailable},
 		{`{"type":"error","code":"subscription_sharing_unsupported_capability"}`, ErrInvalid},
 	} {
-		m := connectedManager(t)
+		m := responseManager(t)
 		http.DefaultTransport = mockHTTP(quotaTestResponse(quotaSSE("", tc.body), http.Header{"X-Request-Id": {"req_PRIVATE"}}))
 		var usage [4]int64
 		var failure error
@@ -587,7 +587,7 @@ func TestQueueCancellation(t *testing.T) {
 }
 
 func TestIdleConfiguration(t *testing.T) {
-	m := testManager(t)
+	m := testManager(t, managedDB(t, t.TempDir()))
 	for _, value := range []string{"0", "1025", "1s"} {
 		t.Setenv("LLMIO_CHATGPT_IDLE_SECONDS", value)
 		if _, err := Open(m.db, true); err == nil {

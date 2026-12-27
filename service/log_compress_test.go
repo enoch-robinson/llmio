@@ -14,6 +14,7 @@ import (
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/compress"
+	"github.com/atopos31/llmio/pkg/env"
 	"gorm.io/gorm"
 )
 
@@ -21,6 +22,13 @@ func logEqual[T comparable](t *testing.T, field string, got, want T) {
 	t.Helper()
 	if got != want {
 		t.Fatalf("%s = %v，期望 %v", field, got, want)
+	}
+}
+
+func requireMaintenanceError(t *testing.T, operation string, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("%s：期望错误 %v，实得 %v", operation, want, err)
 	}
 }
 
@@ -34,13 +42,36 @@ func setupLogCompressTestDB(t *testing.T) *gorm.DB {
 	return newLogTestDB(t).db
 }
 
+var emptyLogDB []byte
+
 func newLogTestDB(t *testing.T) *logTestDB {
 	t.Helper()
-	return initLogTestDB(t, filepath.Join(t.TempDir(), "service-compress.db"))
+	path := filepath.Join(t.TempDir(), "service-compress.db")
+	// 只复用关库后的空库文件；每个副本仍须经 Init 重置按组 ID 索引的块缓存。
+	if !env.GetWithDefault(models.WALEnv, false) {
+		if emptyLogDB == nil {
+			emptyLogDB = snapshotEmptyLogDB(t, path)
+		} else {
+			requireNoError(t, os.WriteFile(path, emptyLogDB, 0o600))
+		}
+	}
+	return initLogTestDB(t, path)
+}
+
+func snapshotEmptyLogDB(t *testing.T, path string) []byte {
+	t.Helper()
+	restore := saveModelDB()
+	defer restore()
+	models.Init(t.Context(), path)
+	closeLogTestDB(t, models.DB)
+	data, err := os.ReadFile(path)
+	requireNoError(t, err)
+	return data
 }
 
 func initLogTestDB(t *testing.T, path string) *logTestDB {
 	t.Helper()
+	restore := saveModelDB()
 	models.Init(context.Background(), path)
 	fixture := &logTestDB{db: models.DB}
 	clearCompressSignals()
@@ -51,6 +82,7 @@ func initLogTestDB(t *testing.T, path string) *logTestDB {
 		}
 		clearCompressSignals()
 		deferPackHotPath.Store(false)
+		restore()
 		closeLogTestDB(t, fixture.db)
 	})
 	return fixture
@@ -65,13 +97,6 @@ func awaitWorkerExit(t *testing.T, done <-chan struct{}, limit time.Duration, ta
 	}
 }
 
-func closeLogTestDB(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	pool, err := db.DB()
-	requireNoError(t, err)
-	requireNoError(t, pool.Close())
-}
-
 // 裸 SQL 绕开写入钩子，回拨时间让历史明文越过冷静期。
 func seedPlaintextRows(t *testing.T, ctx context.Context, bodies [][]byte, age time.Duration) []uint {
 	t.Helper()
@@ -81,11 +106,15 @@ func seedPlaintextRows(t *testing.T, ctx context.Context, bodies [][]byte, age t
 	requireNoError(t, db.Raw(`SELECT COALESCE(MAX(id), 0) FROM chat_ios`).Row().Scan(&before))
 
 	when := time.Now().Add(-age)
-	for i, b := range bodies {
-		requireNoError(t, db.Exec(
-			`INSERT INTO chat_ios (created_at, updated_at, log_id, input) VALUES (?, ?, ?, ?)`,
-			when, when, i+1, string(b)).Error)
-	}
+	requireNoError(t, db.Transaction(func(tx *gorm.DB) error {
+		for i, b := range bodies {
+			if err := tx.Exec(`INSERT INTO chat_ios (created_at, updated_at, log_id, input) VALUES (?, ?, ?, ?)`,
+				when, when, i+1, string(b)).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 
 	var ids []uint
 	requireNoError(t, db.Raw(`SELECT id FROM chat_ios WHERE id > ? ORDER BY id`, before).
@@ -101,6 +130,12 @@ func seedBigRows(t *testing.T, ctx context.Context, first, count, size int) []ui
 		bodies[i] = bigRow(first+i, size)
 	}
 	return seedPlaintextRows(t, ctx, bodies, time.Hour)
+}
+
+func setupBigRows(t *testing.T, first, count, size int) []uint {
+	t.Helper()
+	setupLogCompressTestDB(t)
+	return seedBigRows(t, t.Context(), first, count, size)
 }
 
 type logRows map[uint]models.ChatIO
@@ -176,24 +211,15 @@ func assertInputType(t *testing.T, ids []uint, want string) {
 }
 
 // Scanned/Packed 是累计值，不能证明续跑幂等；要比较原始字节和块表规模。
-func rawSnapshot(t *testing.T, ctx context.Context) string {
+func rawSnapshot(t *testing.T) string {
 	t.Helper()
-	db := models.DB.WithContext(ctx)
-	rows, err := db.Raw("SELECT id, typeof(input), hex(input) FROM chat_ios ORDER BY id").Rows()
-	requireNoError(t, err)
-	defer rows.Close()
-	var snapshot strings.Builder
-	for rows.Next() {
-		var id uint
-		var typ, raw string
-		requireNoError(t, rows.Scan(&id, &typ, &raw))
-		fmt.Fprintf(&snapshot, "%d/%s/%s;", id, typ, raw)
-	}
-	requireNoError(t, rows.Err())
-	var blocks, groups int64
-	requireNoError(t, db.Raw("SELECT (SELECT count(*) FROM blocks), (SELECT count(*) FROM block_groups)").Row().Scan(&blocks, &groups))
-	fmt.Fprintf(&snapshot, "|blocks=%d groups=%d", blocks, groups)
-	return snapshot.String()
+	var snapshot string
+	requireNoError(t, models.DB.WithContext(t.Context()).Raw(`
+		SELECT coalesce(group_concat(id || '/' || typeof(input) || '/' || hex(input), ';' ORDER BY id), '')
+		    || '|blocks=' || (SELECT count(*) FROM blocks)
+		    || ' groups=' || (SELECT count(*) FROM block_groups)
+		FROM chat_ios`).Row().Scan(&snapshot))
+	return snapshot
 }
 
 func mustMigrate(t *testing.T, mode *compressMode, full bool) *models.LogCompressState {
@@ -268,22 +294,21 @@ func TestLogCompress_MigratesAndIsIdempotent(t *testing.T) {
 	}
 	assertColumnType(t, ids[3], "input", "text")
 
-	snap := rawSnapshot(t, ctx)
+	snap := rawSnapshot(t)
 
 	again := mustMigrate(t, modePack, false)
 	logEqual(t, "LastID", again.LastID, state.LastID)
-	logEqual(t, "续跑快照相同", rawSnapshot(t, ctx) == snap, true)
+	logEqual(t, "续跑快照相同", rawSnapshot(t) == snap, true)
 
 	// full 清零水位，此时只能靠列形态防止二次压缩。
 	full := mustMigrate(t, modePack, true)
 	logEqual(t, "Packed", full.Packed, 0)
-	logEqual(t, "全量重扫快照相同", rawSnapshot(t, ctx) == snap, true)
+	logEqual(t, "全量重扫快照相同", rawSnapshot(t) == snap, true)
 }
 
 // 迁移刷新 updated_at 会让回滚的冷静期过滤器误判半成品。
 func TestLogCompress_DoesNotTouchUpdatedAt(t *testing.T) {
-	setupLogCompressTestDB(t)
-	id := seedBigRows(t, t.Context(), 7, 1, 32<<10)[0]
+	id := setupBigRows(t, 7, 1, 32<<10)[0]
 	updatedAt := func() string {
 		t.Helper()
 		var stamp string
@@ -313,8 +338,7 @@ func TestLogCompress_QuiesceSkipsFreshRows(t *testing.T) {
 
 // 进程中断后，库里保留 running 和上一次提交的水位。
 func TestLogCompress_ResumesFromWatermark(t *testing.T) {
-	setupLogCompressTestDB(t)
-	ids := seedBigRows(t, t.Context(), 100, 6, 16<<10)
+	ids := setupBigRows(t, 100, 6, 16<<10)
 	savePackState(t, models.LogCompressState{Status: compressRunning, LastID: ids[2], Scanned: 3})
 
 	got := mustMigrate(t, modePack, false)
@@ -346,10 +370,9 @@ func TestLogCompress_MeasuresOriginalTotalOnFreshRun(t *testing.T) {
 
 // 续跑只能量到水位后的明文，重算会低估原文总量。
 func TestLogCompress_KeepsOriginalTotalAcrossResumes(t *testing.T) {
-	setupLogCompressTestDB(t)
 	const rows, size = 6, 16 << 10
 	const full = rows * size
-	ids := seedBigRows(t, t.Context(), 300, rows, size)
+	ids := setupBigRows(t, 300, rows, size)
 	savePackState(t, models.LogCompressState{
 		Status: compressRunning, LastID: ids[2], Scanned: 3,
 		BytesBefore: full, BytesTotal: full,
@@ -361,9 +384,8 @@ func TestLogCompress_KeepsOriginalTotalAcrossResumes(t *testing.T) {
 
 // 旧格式没有 bytes_total，水位在表尾时即使没有候选行也要补齐。
 func TestLogCompress_BackfillsLegacyTotalOnResume(t *testing.T) {
-	setupLogCompressTestDB(t)
 	const legacyBefore = 4242
-	ids := seedBigRows(t, t.Context(), 1, 2, 16<<10)
+	ids := setupBigRows(t, 1, 2, 16<<10)
 	savePackState(t, models.LogCompressState{
 		Status: compressDone, LastID: ids[1], Scanned: 2, Packed: 2,
 		BytesBefore: legacyBefore,
@@ -395,25 +417,26 @@ func TestLogCompress_DoesNotBackfillLegacyTotalMidRun(t *testing.T) {
 	logEqual(t, "BytesTotal", got.BytesTotal, 0)
 }
 
-func setupBrokenBlockTable(t *testing.T, ctx context.Context, first, count int) []uint {
+func setupBrokenBlockTable(t *testing.T, first, count int) []uint {
 	t.Helper()
-	db := setupLogCompressTestDB(t)
-	ids := seedBigRows(t, ctx, first, count, 32<<10)
-	requireNoError(t, db.Exec(`ALTER TABLE blocks RENAME TO blocks_broken`).Error)
+	ids := setupBigRows(t, first, count, 32<<10)
+	requireNoError(t, models.DB.Exec(`ALTER TABLE blocks RENAME TO blocks_broken`).Error)
 	return ids
+}
+
+func failedPackAttempt(t *testing.T, attempt int) *models.LogCompressState {
+	t.Helper()
+	if _, err := RunLogCompress(t.Context(), false); err == nil {
+		t.Fatalf("块表缺失，第 %d 次迁移却报成功", attempt)
+	}
+	return mustPackState(t)
 }
 
 // 水位必须随整批回滚，否则重启会永久跳过未迁移的行。
 func TestLogCompress_FailedBatchRollsBackWatermark(t *testing.T) {
-	ctx := t.Context()
-	ids := setupBrokenBlockTable(t, ctx, 200, 3)
-
-	if _, err := RunLogCompress(ctx, false); err == nil {
-		t.Fatal("块表都没了，迁移却报成功")
-	}
-
+	ids := setupBrokenBlockTable(t, 200, 3)
+	st := failedPackAttempt(t, 1)
 	assertInputType(t, ids, "text")
-	st := mustPackState(t)
 	logEqual(t, "LastID", st.LastID, 0)
 	logEqual(t, "Attempts", st.Attempts, 1)
 	if st.LastError == "" {
@@ -423,28 +446,21 @@ func TestLogCompress_FailedBatchRollsBackWatermark(t *testing.T) {
 }
 
 func TestLogCompress_GivesUpAfterMaxAttempts(t *testing.T) {
-	ctx := t.Context()
-	setupBrokenBlockTable(t, ctx, 1, 1)
-
+	setupBrokenBlockTable(t, 1, 1)
 	var st *models.LogCompressState
-	for i := 0; i < compressMaxAttempts; i++ {
-		if _, err := RunLogCompress(ctx, false); err == nil {
-			t.Fatalf("第 %d 次却报成功", i+1)
-		}
-		st = mustPackState(t)
+	for i := range compressMaxAttempts {
+		st = failedPackAttempt(t, i+1)
 	}
 	logEqual(t, "Status", st.Status, compressFailed)
 	logEqual(t, "Attempts", st.Attempts, compressMaxAttempts)
 }
 
-// 同一时刻只允许一轮。用一个明确的标志而不是碰运气去撞时序。
 func TestLogCompress_WatermarkWriteFailureRollsBackData(t *testing.T) {
-	db := setupLogCompressTestDB(t)
+	ids := setupBigRows(t, 10, 2, 32<<10)
 	ctx := t.Context()
-	ids := seedBigRows(t, ctx, 10, 2, 32<<10)
 	writeRawColumn(t, ctx, ids[0], "of_string", strings.Repeat("output", 1000))
-	before := rawSnapshot(t, ctx)
-	requireNoError(t, db.Exec("CREATE TRIGGER reject_progress BEFORE UPDATE ON configs "+
+	before := rawSnapshot(t)
+	requireNoError(t, models.DB.Exec("CREATE TRIGGER reject_progress BEFORE UPDATE ON configs "+
 		"WHEN NEW.key = 'log_compress_state' AND json_extract(NEW.value, '$.last_id') > 0 "+
 		"BEGIN SELECT RAISE(ABORT, 'reject progress'); END").Error)
 	state, err := RunLogCompress(ctx, false)
@@ -455,18 +471,19 @@ func TestLogCompress_WatermarkWriteFailureRollsBackData(t *testing.T) {
 	logEqual(t, "未提交计数", state.Scanned, 0)
 	logEqual(t, "持久化水位", mustPackState(t).LastID, 0)
 	assertColumnType(t, ids[0], "of_string", "text")
-	if rawSnapshot(t, ctx) != before {
+	if rawSnapshot(t) != before {
 		t.Fatal("水位写入失败后输入列、块或组仍有改动")
 	}
 }
 
+// 同一时刻只允许一轮。用一个明确的标志而不是碰运气去撞时序。
 func TestLogCompress_RejectsConcurrentRun(t *testing.T) {
 	setupLogCompressTestDB(t)
 	compressInFlight.Store(true)
 	_, err := RunLogCompress(t.Context(), false)
-	logEqual(t, "迁移占位冲突", errors.Is(err, ErrCompressRunning), true)
+	requireMaintenanceError(t, "迁移占位冲突", err, ErrCompressRunning)
 	_, err = RunLogDecompress(t.Context(), true)
-	logEqual(t, "回滚占位冲突", errors.Is(err, ErrCompressRunning), true)
+	requireMaintenanceError(t, "回滚占位冲突", err, ErrCompressRunning)
 }
 
 // 用维护锁挡住首批写入，避免后台任务先于断言退出。处理器是否另起 goroutine
@@ -506,10 +523,10 @@ func TestStartLogCompress_RefusedStartKeepsReservation(t *testing.T) {
 	setupLogCompressTestDB(t)
 	compressInFlight.Store(true)
 	err := StartLogCompress(t.Context(), false)
-	logEqual(t, "迁移占位冲突", errors.Is(err, ErrCompressRunning), true)
+	requireMaintenanceError(t, "迁移占位冲突", err, ErrCompressRunning)
 	logEqual(t, "拒绝迁移后仍占位", CompressRunning(), true)
 	err = StartLogDecompress(t.Context(), true)
-	logEqual(t, "回滚占位冲突", errors.Is(err, ErrCompressRunning), true)
+	requireMaintenanceError(t, "回滚占位冲突", err, ErrCompressRunning)
 	logEqual(t, "拒绝回滚后仍占位", CompressRunning(), true)
 }
 
@@ -570,9 +587,8 @@ func TestLogCompress_PausesBetweenBatches(t *testing.T) {
 		return err == nil && st.LastID > 0
 	}, "20 秒内首批水位未推进")
 
-	if _, err := PauseLogCompress(ctx); err != nil {
-		t.Fatalf("暂停失败：%v", err)
-	}
+	_, err := PauseLogCompress(ctx)
+	requireNoError(t, err)
 
 	awaitWorkerExit(t, done, 30*time.Second, "请求暂停迁移后")
 	requireNoError(t, runErr)
@@ -589,10 +605,9 @@ func TestLogCompress_PausesBetweenBatches(t *testing.T) {
 
 func TestLogCompress_PausePersistsWithoutRunning(t *testing.T) {
 	setupLogCompressTestDB(t)
-	ctx := t.Context()
 	savePackState(t, models.LogCompressState{Status: compressRunning, LastID: 7})
 
-	got, err := PauseLogCompress(ctx)
+	got, err := PauseLogCompress(t.Context())
 	requireNoError(t, err)
 	logEqual(t, "Status", got.Status, compressPaused)
 	if saved := mustPackState(t); saved.Status != compressPaused || saved.LastID != 7 {
@@ -639,7 +654,6 @@ func seedMigratedInputs(t *testing.T, sizes ...int) []uint {
 
 // 全量回滚后若沿用旧水位，再迁移会漏掉前面的行却仍报 done。
 func TestLogCompress_RecompressAfterRollback(t *testing.T) {
-	ctx := t.Context()
 	ids := seedMigratedInputs(t, 96<<10, 40<<10, 72<<10)
 	mustMigrate(t, modeUnpack, true)
 
@@ -650,7 +664,7 @@ func TestLogCompress_RecompressAfterRollback(t *testing.T) {
 	mustMigrate(t, modePack, false)
 	assertInputType(t, ids, "blob")
 
-	after := readBack(t, ctx)
+	after := readBack(t, t.Context())
 	for _, id := range ids {
 		if len(after[id].Input) == 0 {
 			t.Fatalf("行 %d 读回来是空的", id)
@@ -674,18 +688,16 @@ func TestLogCompress_PartialRollbackKeepsPackWatermark(t *testing.T) {
 
 // 逐行封组只有 24 KiB，低于 flate 的 32 KiB 窗口；批量打包应接近 256 KiB。
 func TestLogCompress_PacksGroupsInBatches(t *testing.T) {
-	db := setupLogCompressTestDB(t)
-	ctx := t.Context()
 	const rows, each = 32, 24 << 10
-	seedBigRows(t, ctx, 400, rows, each)
-	requireNoError(t, SaveLogCompressPolicy(ctx, &models.LogCompressPolicy{
+	setupBigRows(t, 400, rows, each)
+	requireNoError(t, SaveLogCompressPolicy(t.Context(), &models.LogCompressPolicy{
 		Enabled: true, BatchRows: rows, BatchBytes: 1 << 30, QuiesceSec: 0,
 	}))
 
 	mustMigrate(t, modePack, false)
 
 	var groups, totalRaw, maxRaw int64
-	requireNoError(t, db.Raw(`SELECT count(*), COALESCE(sum(raw_len),0), COALESCE(max(raw_len),0)
+	requireNoError(t, models.DB.Raw(`SELECT count(*), COALESCE(sum(raw_len),0), COALESCE(max(raw_len),0)
 		FROM block_groups`).Row().Scan(&groups, &totalRaw, &maxRaw))
 	if groups == 0 {
 		t.Fatal("批量迁移没有生成任何组")
@@ -704,13 +716,11 @@ func TestLogCompress_PacksGroupsInBatches(t *testing.T) {
 
 func TestCleanLogsBusyWhenMigrationHoldsLock(t *testing.T) {
 	setupLogCompressTestDB(t)
-	ctx := t.Context()
 	maintenanceMu.Lock()
 	defer maintenanceMu.Unlock()
 
-	if _, err := CleanLogsByDays(ctx, 30); !errors.Is(err, ErrMaintenanceBusy) {
-		t.Fatalf("维护锁被占时应当报 ErrMaintenanceBusy，得到 %v", err)
-	}
+	_, err := CleanLogsByDays(t.Context(), 30)
+	requireMaintenanceError(t, "维护锁被占时清理日志", err, ErrMaintenanceBusy)
 }
 
 func checkInvalidConfig[T any](t *testing.T, key string, read func(context.Context) (*T, error)) {
@@ -888,22 +898,25 @@ func TestLogCompress_MigratesOutputColumns(t *testing.T) {
 	assertNoEmptyText(t, ctx)
 }
 
+func packOutputRow(t *testing.T, text, array string) uint {
+	t.Helper()
+	id := setupBigRows(t, 1, 1, 96<<10)[0]
+	writeRawColumn(t, t.Context(), id, "of_string", text)
+	writeRawColumn(t, t.Context(), id, "of_string_array", array)
+	mustMigrate(t, modePack, true)
+	return id
+}
+
 // 旧流式响应可能只在数组列有正文；空串必须归一化为 NULL，否则 typeof 会一直判为待迁移。
 func TestLogCompress_NormalizesEmptyOutputColumn(t *testing.T) {
-	setupLogCompressTestDB(t)
-	ctx := t.Context()
-	ids := seedBigRows(t, ctx, 1, 1, 96<<10)
-	writeRawColumn(t, ctx, ids[0], "of_string", "")
-	writeRawColumn(t, ctx, ids[0], "of_string_array",
-		`["`+strings.Repeat("分片内容 🚀 ", 2000)+`"]`)
+	id := packOutputRow(t, "", `["`+strings.Repeat("分片内容 🚀 ", 2000)+`"]`)
 
-	mustMigrate(t, modePack, true)
-	assertColumnType(t, ids[0], "of_string", "null")
-	assertInputType(t, ids, "blob")
+	assertColumnType(t, id, "of_string", "null")
+	assertColumnType(t, id, "input", "blob")
 
 	resetDBStatsCache()
 	t.Cleanup(resetDBStatsCache)
-	if got := ReadDBStats(ctx); got == nil {
+	if got := ReadDBStats(t.Context()); got == nil {
 		t.Fatal("量得到却给了 nil")
 	} else if got.PendingRows != 0 {
 		t.Fatalf("待迁移 %d 行，期望 0——有列被永远算成候选", got.PendingRows)
@@ -911,24 +924,19 @@ func TestLogCompress_NormalizesEmptyOutputColumn(t *testing.T) {
 }
 
 func TestLogCompress_DecompressRestoresOutputColumns(t *testing.T) {
-	setupLogCompressTestDB(t)
-	ctx := t.Context()
-	ids := seedBigRows(t, ctx, 1, 1, 96<<10)
 	text := strings.Repeat("回滚这一趟要逐字节比对 🚀 ", 2000)
 	array := `["` + text + `"]`
-	writeRawColumn(t, ctx, ids[0], "of_string", text)
-	writeRawColumn(t, ctx, ids[0], "of_string_array", array)
+	id := packOutputRow(t, text, array)
 
-	mustMigrate(t, modePack, true)
 	for _, col := range []string{"input", "of_string", "of_string_array"} {
-		assertColumnType(t, ids[0], col, "blob")
+		assertColumnType(t, id, col, "blob")
 	}
 
 	mustMigrate(t, modeUnpack, true)
-	assertColumnsPlain(t, ctx)
-	assertInputType(t, ids, "text")
+	assertColumnsPlain(t, t.Context())
+	assertColumnType(t, id, "input", "text")
 	for col, want := range map[string]string{"of_string": text, "of_string_array": array} {
-		if raw := assertColumnType(t, ids[0], col, "text"); string(raw) != want {
+		if raw := assertColumnType(t, id, col, "text"); string(raw) != want {
 			t.Fatalf("回滚后 %s 与原字节不一致：%d 字节 vs %d", col, len(raw), len(want))
 		}
 	}
@@ -957,9 +965,8 @@ func TestShouldRescanFromZero(t *testing.T) {
 }
 
 func TestLogCompress_DecompressStopsOnCorruptOutputFrame(t *testing.T) {
-	setupLogCompressTestDB(t)
+	ids := setupBigRows(t, 1, 1, 8<<10)
 	ctx := t.Context()
-	ids := seedBigRows(t, ctx, 1, 1, 8<<10)
 
 	frame := models.PackColumnValue([]byte(strings.Repeat("响应体明文 ", 500)))
 	if frame == nil {

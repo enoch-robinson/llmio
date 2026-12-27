@@ -25,7 +25,7 @@ func quotaTestResponse(body string, header http.Header) func(*http.Request) (*ht
 
 func filteredResponse(t *testing.T, chat, stream bool, body string, headers http.Header, forbidden ...string) string {
 	t.Helper()
-	m := connectedManager(t)
+	m := responseManager(t)
 	http.DefaultTransport = mockHTTP(quotaTestResponse(body, headers))
 	tr, err := m.Bind(m.Status().ProviderID, 1, "visible", chat, stream)
 	checkErr(t, err)

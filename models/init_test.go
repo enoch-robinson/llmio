@@ -2,7 +2,9 @@ package models
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -51,23 +53,81 @@ func execFixture(t *testing.T, db *gorm.DB, query string, args ...any) {
 	}
 }
 
+type sqliteFixture struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (f *sqliteFixture) prepare(t testing.TB, path string, build func() *gorm.DB) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.data != nil {
+		if err := os.WriteFile(path, f.data, 0o600); err != nil {
+			t.Fatalf("写入测试库副本失败：%v", err)
+		}
+		return
+	}
+
+	db := build()
+	if mode := readJournalMode(db); mode != "delete" {
+		t.Fatalf("不能复制日志模式为 %q 的测试库", mode)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatalf("获取测试库连接池失败：%v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatalf("关闭测试库失败：%v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取测试库镜像失败：%v", err)
+	}
+	f.data = data
+}
+
+var emptyModelDB sqliteFixture
+
 func openTestDB(t testing.TB) *gorm.DB {
+	t.Helper()
+	if os.Getenv(WALEnv) != "" || os.Getenv(StorageRebuildEnv) != "" {
+		return openFreshTestDB(t)
+	}
+	path := filepath.Join(t.TempDir(), "test.db")
+	trackModelDB(t)
+	emptyModelDB.prepare(t, path, func() *gorm.DB {
+		Init(context.Background(), path)
+		return DB
+	})
+	Init(context.Background(), path)
+	return DB
+}
+
+func openFreshTestDB(t testing.TB) *gorm.DB {
 	t.Helper()
 	return initModelAt(t, filepath.Join(t.TempDir(), "test.db"))
 }
 
 func initModelAt(t testing.TB, path string) *gorm.DB {
 	t.Helper()
+	trackModelDB(t)
+	Init(context.Background(), path)
+	return DB
+}
+
+func trackModelDB(t testing.TB) {
+	t.Helper()
 	prevDB, prevPath := DB, DBPath
 	mode, checkpoint := JournalMode, WALAutoCheckpoint
-	Init(context.Background(), path)
 	t.Cleanup(func() {
-		closeTestDB(DB)
+		if DB != prevDB {
+			closeTestDB(DB)
+		}
 		DB, DBPath = prevDB, prevPath
 		JournalMode, WALAutoCheckpoint = mode, checkpoint
 		blockStore.Reset()
 	})
-	return DB
 }
 
 // 多次调用 Init 的测试必须在两次之间关闭前一个包级连接，否则 Windows 上 t.TempDir 清理会失败。
@@ -75,6 +135,25 @@ func restartModelAt(t *testing.T, path string) {
 	t.Helper()
 	closeTestDB(DB)
 	Init(context.Background(), path)
+}
+
+func TestModelDBFixtureIsolation(t *testing.T) {
+	db := openTestDB(t)
+	path := DBPath
+	execFixture(t, db, `INSERT INTO chat_ios (log_id, input) VALUES (42, 'fixture')`)
+	t.Run("独立副本", func(t *testing.T) {
+		openTestDB(t)
+		if DBPath == path || countRowsWhere(t, "chat_ios", "log_id = 42") != 0 {
+			t.Fatal("测试库副本复用了上一个库的文件或数据")
+		}
+	})
+	if DB != db || DBPath != path {
+		t.Fatal("子测试结束后未恢复原库")
+	}
+	restartModelAt(t, path)
+	if countRowsWhere(t, "chat_ios", "log_id = 42 AND input = 'fixture'") != 1 {
+		t.Fatal("重开测试库后已提交的行丢失")
+	}
 }
 
 func legacyChatLogs(t *testing.T, path string) *gorm.DB {

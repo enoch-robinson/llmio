@@ -1,11 +1,13 @@
-import { act, render, screen, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { deferred, deferNext } from "@/test/async"
+import { CompressionCard } from "@/routes/compression-card"
 import ConfigPage from "@/routes/config"
+import { ModelAutofillCard } from "@/routes/model-autofill-card"
 import {
   estimateReclaim,
   estimateVacuumSec,
@@ -297,7 +299,7 @@ describe("系统配置页 · 空", () => {
     expect(screen.queryByRole("button", { name: "测试连接" })).not.toBeInTheDocument()
     expect(screen.getByText("未启用")).toBeInTheDocument()
     expect(screen.queryByText(/保留最近 30 天/)).not.toBeInTheDocument()
-    await userEvent.setup().click(screen.getByRole("button", { name: "编辑清理" }))
+    await userEvent.setup().click(row("日志定时清理").getByRole("button", { name: "编辑清理" }))
     expect(await screen.findByText(/永久删除/)).toBeInTheDocument()
   })
 })
@@ -327,14 +329,14 @@ describe("系统配置页 · 存量兼容", () => {
   it("清理提交只接受正整数天数，修正后才提交", async () => {
     const user = userEvent.setup()
     renderPage()
-    await screen.findByText("未启用")
-    await user.click(screen.getByRole("button", { name: "编辑清理" }))
+    const cleanup = row("日志定时清理")
+    await cleanup.findByText("未启用")
+    await user.click(cleanup.getByRole("button", { name: "编辑清理" }))
     const dialog = within(await screen.findByRole("dialog"))
     const input = dialog.getByRole("spinbutton")
     const save = dialog.getByRole("button", { name: "保存" })
     for (const days of ["1.5", "0", "-1", ""]) {
-      await user.clear(input)
-      if (days) await user.type(input, days)
+      fireEvent.change(input, { target: { value: days } })
       await user.click(save)
       expect(await dialog.findByText("保留天数必须是正整数")).toBeInTheDocument()
       expect(input).toHaveAttribute("aria-invalid", "true")
@@ -373,7 +375,7 @@ describe("系统配置页 · 存量兼容", () => {
     for (const [name, label] of fields) {
       const field = dialog.getByLabelText(label)
       expect(field).toHaveValue(stored[name] ?? "")
-      if (!stored[name]) await user.type(field, connection[name])
+      if (!stored[name]) fireEvent.change(field, { target: { value: connection[name] } })
     }
     await user.click(save)
     expect(mocked.updateConfig).toHaveBeenCalledWith("anthropic_count_tokens", connection)
@@ -471,7 +473,7 @@ describe("系统配置页 · 错误", () => {
     const input = dialog.getByDisplayValue(connection.base_url)
     const base_url = "https://new.example.com"
     await user.clear(input)
-    await user.type(input, base_url)
+    await user.paste(base_url)
     await act(async () => pending.resolve(config({ enabled: true, retention_days: 7 })))
     mocked.updateConfig.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(config(""))
     const save = dialog.getByRole("button", { name: "保存" })
@@ -492,7 +494,7 @@ describe("系统配置页 · 错误", () => {
     const user = userEvent.setup()
     mocked.getCleanupHistory.mockRejectedValueOnce(new Error("历史服务不可用"))
     renderPage()
-    await user.click(screen.getByRole("button", { name: "查看清理历史" }))
+    await user.click(row("日志定时清理").getByRole("button", { name: "查看清理历史" }))
     const dialog = within(await screen.findByRole("dialog"))
     expect(await dialog.findByText("清理历史加载失败")).toBeInTheDocument()
     expect(dialog.getByText("历史服务不可用")).toBeInTheDocument()
@@ -539,8 +541,10 @@ describe("系统配置页 · 数据库压缩", () => {
   async function show(over: CompressionFixture = {}) {
     const user = userEvent.setup()
     withCompression(over)
-    renderPage()
-    await screen.findByRole("button", { name: "调整策略" })
+    await act(async () => { render(<CompressionCard />) })
+    const header = document.querySelector<HTMLElement>('[data-slot="card-header"]')
+    if (!header) throw new Error("缺少数据库压缩卡片标题栏")
+    await within(header).findByRole("button", { name: "调整策略" })
     const click = (name: Text) => user.click(button(name))
     async function open(name: Text) {
       await click(name)
@@ -571,14 +575,18 @@ describe("系统配置页 · 数据库压缩", () => {
     ["停止", null, mocked.stopReclaim, "停止回收失败"],
   ] as const)("%s 请求失败保留操作入口，不刷新状态", async (name, confirm, request, failure) => {
     request.mockRejectedValueOnce(new Error("busy"))
-    const { click } = await show({
+    const { user, click, open } = await show({
       running: name === "暂停",
       reclaiming: name === "停止",
       db: { ...reclaimable, framed_rows: 1 },
     })
     if (name === "回滚为明文") await click("更多操作")
-    await click(name)
-    if (confirm) await click(confirm)
+    if (confirm) {
+      const dialog = await open(name)
+      await user.click(dialog.getByRole("button", { name: confirm }))
+    } else {
+      await click(name)
+    }
     expect(request).toHaveBeenCalledTimes(1)
     expect(toast.error).toHaveBeenCalledWith(`${failure}: busy`)
     expect(mocked.getCompression).toHaveBeenCalledTimes(1)
@@ -595,7 +603,7 @@ describe("系统配置页 · 数据库压缩", () => {
     const user = userEvent.setup()
     mocked.getCompression.mockRejectedValueOnce(new Error("locked"))
     withCompression(fixture)
-    renderPage()
+    render(<CompressionCard />)
     await user.click(await screen.findByRole("button", { name: "重试" }))
     expect(mocked.getCompression).toHaveBeenCalledTimes(2)
     if (active) expect(button(active)).toBeInTheDocument()
@@ -610,9 +618,9 @@ describe("系统配置页 · 数据库压缩", () => {
 
   it("启动首刷尚未运行时继续轮询，读失败后重试，两类任务各自收尾", async () => {
     const tick = usePollingClock()
-    const { click } = await show({ reclaiming: true })
-    await click("开始迁移")
-    await click("确认无备份并继续")
+    const { user, open } = await show({ reclaiming: true })
+    const dialog = await open("开始迁移")
+    await user.click(dialog.getByRole("button", { name: "确认无备份并继续" }))
     expect(mocked.getCompression).toHaveBeenCalledTimes(2)
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
     mocked.getCompression.mockRejectedValueOnce(new Error("locked"))
@@ -813,12 +821,12 @@ describe("系统配置页 · 数据库压缩", () => {
     ["回收策略", "检查周期（秒）", 1800, 600],
   ] as const)("%s：轮询不覆盖草稿，取消再打开取最新策略", async (edit, label, draft, latest) => {
     const tick = usePollingClock()
-    const { user, click } = await show({ running: true })
+    const { user } = await show({ running: true })
     const trigger = button(edit)
     await user.click(trigger)
-    const input = screen.getByRole("spinbutton", { name: label })
-    await user.clear(input)
-    await user.type(input, String(draft))
+    const dialog = within(screen.getByRole("dialog"))
+    const input = dialog.getByRole("spinbutton", { name: label })
+    fireEvent.change(input, { target: { value: String(draft) } })
     const { policy, reclaim_policy } = compressionStatus()
     withCompression({
       policy: { ...policy, batch_interval_ms: latest },
@@ -827,7 +835,7 @@ describe("系统配置页 · 数据库压缩", () => {
     await tick()
     expect(mocked.getCompression).toHaveBeenCalledTimes(2)
     expect(input).toHaveValue(draft)
-    await click("取消")
+    await user.click(dialog.getByRole("button", { name: "取消" }))
     await user.click(trigger)
     expect(screen.getByRole("spinbutton", { name: label })).toHaveValue(latest)
   })
@@ -1189,7 +1197,7 @@ describe("系统配置页 · 有数据", () => {
     const pending = deferNext(mocked.updateConfig)
     renderPage()
     await screen.findByText("已启用 · 保留最近 7 天")
-    await user.click(screen.getByRole("button", { name: "编辑清理" }))
+    await user.click(row("日志定时清理").getByRole("button", { name: "编辑清理" }))
     const dialog = within(await screen.findByRole("dialog"))
     const days = dialog.getByRole("spinbutton")
     expect(days).toHaveValue(7)
@@ -1216,9 +1224,9 @@ describe("系统配置页 · 自动填写", () => {
   async function openAutofill(sources?: string[]) {
     if (sources) configReplies({ model_autofill_policy: { enabled: true, sources } })
     const user = userEvent.setup()
-    renderPage()
+    render(<ModelAutofillCard />)
     await screen.findByText(/仅补充空值/)
-    await user.click(screen.getAllByRole("button", { name: "编辑配置" }).at(-1)!)
+    await user.click(screen.getByRole("button", { name: "编辑配置" }))
     const dialog = within(await screen.findByRole("dialog"))
     const click = (name: string) => user.click(dialog.getByRole("button", { name }))
 
@@ -1251,7 +1259,7 @@ describe("系统配置页 · 自动填写", () => {
   it("关闭自动填写时不校验或保存已经隐藏的草稿", async () => {
     const { user, dialog, expand, save } = await openAutofill(["litellm"])
     expect(screen.getByText(/自定义来源：litellm/)).toBeInTheDocument()
-    await user.type(await expand(), ", invalid")
+    fireEvent.change(await expand(), { target: { value: "litellm, invalid" } })
     await user.click(dialog.getByRole("switch", { name: "自动填写" }))
     expect(dialog.queryByRole("textbox")).not.toBeInTheDocument()
     await save(["litellm"], false)
@@ -1294,7 +1302,7 @@ describe("系统配置页 · 自动填写", () => {
     const { user, dialog, expand, save } = await openAutofill()
     const input = await expand()
     await user.clear(input)
-    await user.type(input, "litellm， models.dev, litellm")
+    await user.paste("litellm， models.dev, litellm")
     expect(dialog.getByText("按当前顺序尝试：litellm → models.dev")).toBeInTheDocument()
     await save(custom)
   })
@@ -1303,7 +1311,7 @@ describe("系统配置页 · 自动填写", () => {
     const { user, dialog, click, expand, save } = await openAutofill()
     const input = await expand()
     await user.clear(input)
-    await user.type(input, "openrouter，models.dev")
+    await user.paste("openrouter，models.dev")
     expect(dialog.getByRole("alert")).toHaveTextContent("不支持的数据源：openrouter")
     expect(input).toHaveAttribute("aria-invalid", "true")
     await click("保存")
@@ -1311,7 +1319,7 @@ describe("系统配置页 · 自动填写", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument()
 
     await user.clear(input)
-    await user.type(input, "vercel，models.dev，models.dev")
+    await user.paste("vercel，models.dev，models.dev")
     expect(dialog.queryByRole("alert")).not.toBeInTheDocument()
     await save(["vercel", "models.dev"])
   })

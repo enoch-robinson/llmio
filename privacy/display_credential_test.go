@@ -51,7 +51,7 @@ func checkCredentialDisplay(t *testing.T, p *Plan, text, value, kind string) {
 func checkCredentialRequestUnchanged(t *testing.T, p *Plan, raw []byte) {
 	t.Helper()
 	out, err := p.Inspect(t.Context(), raw)
-	if err != nil || !bytes.Equal(out, raw) || len(p.Counts) != 0 || len(p.known) != 0 || p.Masked != 0 || p.trail != nil {
+	if err != nil || !bytes.Equal(out, raw) || len(p.Counts) != 0 || len(p.copies) != 0 || p.Masked != 0 || p.trail != nil {
 		t.Fatalf("unexpected request detection: %v %v", p.Counts, err)
 	}
 	checked, err := p.Recheck(t.Context(), out, "", 1, "m")

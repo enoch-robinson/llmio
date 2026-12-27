@@ -29,7 +29,12 @@ func managedEnv(t *testing.T) {
 
 func managedDB(t *testing.T, dir string) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(dir, "llmio-test.db")))
+	return openTestDB(t, filepath.Join(dir, "llmio-test.db"))
+}
+
+func openTestDB(t *testing.T, dsn string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(dsn))
 	checkErr(t, err)
 	sqlDB, err := db.DB()
 	checkErr(t, err)

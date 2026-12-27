@@ -15,22 +15,40 @@ func choice(t *testing.T, out map[string]any) map[string]any {
 	return choices[0].(map[string]any)
 }
 
-func response(t *testing.T, convert func([]byte) ([]byte, []Note, error), body string, notes ...Note) map[string]any {
+type responseConverter func([]byte) ([]byte, []Note, error)
+
+func response(t *testing.T, convert responseConverter, body string, notes ...Note) map[string]any {
 	t.Helper()
 	raw, got, err := convert([]byte(body))
 	if err != nil {
 		t.Fatalf("%s: %v", body, err)
 	}
 	requireExactNotes(t, got, notes...)
-	return decode(t, raw)
+	return decode[map[string]any](t, raw)
+}
+
+func requireCompletion(t *testing.T, out map[string]any, want string) {
+	t.Helper()
+	if created, ok := out["created"].(float64); !ok || created <= 0 {
+		t.Fatalf("created 必须为正数: %v", out)
+	}
+	delete(out, "created")
+	requireJSON(t, out, want)
+}
+
+func openAIReply(fields, finish string) string {
+	return `{"id":"x","model":"m","choices":[
+        {"index":0,"message":{"role":"assistant",` + fields + `},"finish_reason":"` + finish + `"}]}`
+}
+
+type responseCase struct {
+	name, in, want, reason, mapped string
+	notes                          []Note
 }
 
 func TestOpenAIResponseToAnthropic(t *testing.T) {
 	const text = `{"type":"text","text":"答案"}`
-	for _, tc := range []struct {
-		name, fields, content, finish, stop string
-		notes                               []Note
-	}{
+	for _, tc := range []responseCase{
 		{"文本", `"content":"答案"`, text, "stop", "end_turn", nil},
 		{"块数组", `"content":[{"type":"text","text":"看"},` + webURL + `]`,
 			`{"type":"text","text":"看"}`, "stop", "end_turn", []Note{NoteDroppedUnknownBlock}},
@@ -39,6 +57,10 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 		{"reasoning", `"content":"答案","reasoning":"心里盘算了一下"`, text, "stop", "end_turn", []Note{NoteDroppedReasoning}},
 		{"拒绝", `"content":null,"refusal":"我不能帮这个忙"`, "", "stop", "end_turn", []Note{NoteDroppedRefusal}},
 		{"空文本", `"content":""`, "", "stop", "end_turn", nil},
+		{"降级顺序", `"content":[{"type":"input_text","text":" "},{"type":"audio"}],
+			"refusal":"no","reasoning":"r","tool_calls":[{"function":{"name":"f","arguments":"[]"}}]`,
+			`{"type":"text","text":" "},{"type":"tool_use","id":"toolu_bridge_0","name":"f","input":{}}`,
+			"content_filter", "refusal", []Note{NoteDroppedUnknownBlock, NoteDroppedRefusal, NoteDroppedReasoning, NoteUnparsableToolArguments, NoteContentFiltered}},
 		{"工具", `"content":null,"tool_calls":[
 			{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"bj\"}"}},
 			{"function":{"name":"noop","arguments":"{}"}}]`,
@@ -49,10 +71,9 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			"length", "max_tokens", []Note{NoteUnparsableToolArguments}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := response(t, OpenAIResponseToAnthropic, `{"id":"x","model":"m","choices":[
-				{"index":0,"message":{"role":"assistant",`+tc.fields+`},"finish_reason":"`+tc.finish+`"}]}`, tc.notes...)
+			out := response(t, OpenAIResponseToAnthropic, openAIReply(tc.in, tc.reason), tc.notes...)
 			requireJSON(t, out, `{"type":"message","role":"assistant","model":"m","id":"msg_x",
-				"content":[`+tc.content+`],"stop_reason":"`+tc.stop+`","stop_sequence":null}`)
+				"content":[`+tc.want+`],"stop_reason":"`+tc.mapped+`","stop_sequence":null}`)
 		})
 	}
 	out := response(t, OpenAIResponseToAnthropic, `{"id":"x","model":"m","choices":[
@@ -62,11 +83,11 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 }
 
 func TestAnthropicResponseToOpenAI(t *testing.T) {
-	for _, tc := range []struct {
-		name, content, fields, stop, finish string
-		notes                               []Note
-	}{
+	for _, tc := range []responseCase{
 		{"空内容", "", "", "end_turn", "stop", nil},
+		{"降级顺序", `{"type":"text","text":" "},{"type":"image"},{"type":"tool_use","name":"f","input":null},{"type":"thinking"}`,
+			`,"content":" ","tool_calls":[{"id":"call_bridge_2","type":"function","function":{"name":"f","arguments":"{}"}}]`,
+			"pause_turn", "stop", []Note{NoteDroppedUnknownBlock, NoteUnparsableToolArguments, NoteDroppedThinking, NotePausedTurn}},
 		{"文本无用量", `{"type":"text","text":"hi"}`, `,"content":"hi"`, "end_turn", "stop", nil},
 		{"工具", `{"type":"text","text":"我查一下"},
 			{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city": "bj"}},
@@ -81,13 +102,9 @@ func TestAnthropicResponseToOpenAI(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := response(t, AnthropicResponseToOpenAI, `{"id":"msg_1","type":"message","role":"assistant",
-				"model":"m","content":[`+tc.content+`],"stop_reason":"`+tc.stop+`"}`, tc.notes...)
-			if created, ok := out["created"].(float64); !ok || created <= 0 {
-				t.Fatalf("created 必须为正数: %v", out)
-			}
-			delete(out, "created")
-			requireJSON(t, out, `{"id":"chatcmpl-1","model":"m","object":"chat.completion","choices":[
-				{"index":0,"message":{"role":"assistant"`+tc.fields+`},"finish_reason":"`+tc.finish+`"}]}`)
+				"model":"m","content":[`+tc.in+`],"stop_reason":"`+tc.reason+`"}`, tc.notes...)
+			requireCompletion(t, out, `{"id":"chatcmpl-1","model":"m","object":"chat.completion","choices":[
+				{"index":0,"message":{"role":"assistant"`+tc.want+`},"finish_reason":"`+tc.mapped+`"}]}`)
 		})
 	}
 }
@@ -100,11 +117,7 @@ func TestResponseUsage(t *testing.T) {
 	out := response(t, OpenAIResponseToAnthropic, `{"id":"chatcmpl-abc","model":"gpt-4o",`+openAI+`}`)
 	requireJSON(t, out, `{"id":"msg_abc","model":"gpt-4o","stop_sequence":null,`+anthropic+`}`)
 	out = response(t, AnthropicResponseToOpenAI, `{"id":"msg_01XY","model":"claude-sonnet-5",`+anthropic+`}`)
-	if out["created"].(float64) <= 0 {
-		t.Fatalf("created 必须有值: %v", out)
-	}
-	delete(out, "created")
-	requireJSON(t, out, `{"id":"chatcmpl-01XY","model":"claude-sonnet-5",`+openAI+`}`)
+	requireCompletion(t, out, `{"id":"chatcmpl-01XY","model":"claude-sonnet-5",`+openAI+`}`)
 }
 
 func TestResponseIDs(t *testing.T) {
@@ -122,64 +135,56 @@ func TestResponseIDs(t *testing.T) {
 }
 
 func TestResponseAndStreamStopReasons(t *testing.T) {
-	for _, tc := range []struct {
-		source   Protocol
+	type stopCase struct {
 		in, want string
-		note     Note
-	}{
-		{ProtocolOpenAI, "", "end_turn", ""},
-		{ProtocolOpenAI, "stop", "end_turn", ""},
-		{ProtocolOpenAI, "length", "max_tokens", ""},
-		{ProtocolOpenAI, "tool_calls", "tool_use", ""},
-		{ProtocolOpenAI, "function_call", "tool_use", ""},
-		{ProtocolOpenAI, "content_filter", "refusal", NoteContentFiltered},
-		{ProtocolOpenAI, "brand_new_reason", "end_turn", NoteUnknownFinishReason},
-		{ProtocolAnthropic, "", "stop", ""},
-		{ProtocolAnthropic, "end_turn", "stop", ""},
-		{ProtocolAnthropic, "stop_sequence", "stop", ""},
-		{ProtocolAnthropic, "max_tokens", "length", ""},
-		{ProtocolAnthropic, "tool_use", "tool_calls", ""},
-		{ProtocolAnthropic, "refusal", "content_filter", NoteContentFiltered},
-		{ProtocolAnthropic, "pause_turn", "stop", NotePausedTurn},
-		{ProtocolAnthropic, "brand_new_reason", "stop", NoteUnknownFinishReason},
-		{ProtocolAnthropic, "brand_new", "stop", NoteUnknownFinishReason},
+		notes    []Note
+	}
+	for _, tc := range []stopCase{
+		{"", "end_turn", nil},
+		{"stop", "end_turn", nil},
+		{"length", "max_tokens", nil},
+		{"tool_calls", "tool_use", nil},
+		{"function_call", "tool_use", nil},
+		{"content_filter", "refusal", []Note{NoteContentFiltered}},
+		{"brand_new_reason", "end_turn", []Note{NoteUnknownFinishReason}},
 	} {
-		t.Run(string(tc.source)+"/"+tc.in, func(t *testing.T) {
-			var notes []Note
-			if tc.note != "" {
-				notes = []Note{tc.note}
-			}
-			var normal, streamed any
-			if tc.source == ProtocolOpenAI {
-				out := response(t, OpenAIResponseToAnthropic, `{"id":"x","model":"m","choices":[
-					{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"`+tc.in+`"}]}`, notes...)
-				normal = out["stop_reason"]
-				s := NewOpenAIToAnthropicStream()
-				chunks := payloads(t, feed(t, s, openAITextChunk("hi", `"`+tc.in+`"`), openAIChunk("[DONE]")))
-				streamed = chunks[len(chunks)-2]["delta"].(map[string]any)["stop_reason"]
-				requireExactNotes(t, s.Notes(), notes...)
-			} else {
-				out := response(t, AnthropicResponseToOpenAI, `{"id":"m","type":"message","role":"assistant","model":"x",
-					"content":[{"type":"text","text":"hi"}],"stop_reason":"`+tc.in+`"}`, notes...)
-				normal = choice(t, out)["finish_reason"]
-				s := NewAnthropicToOpenAIStream()
-				chunks := payloads(t, feed(t, s, anthropicStart(), anthropicEvent("message_delta",
-					`{"type":"message_delta","delta":{"stop_reason":"`+tc.in+`"},"usage":{"output_tokens":1,"input_tokens":7}}`)))
-				last := chunks[len(chunks)-1]
-				streamed = choice(t, last)["finish_reason"]
-				requireJSON(t, last["usage"], `{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}}`)
-				requireExactNotes(t, s.Notes(), notes...)
-			}
-			if normal != tc.want || streamed != tc.want {
-				t.Fatalf("期望 %s，普通响应 %v，流 %v", tc.want, normal, streamed)
-			}
+		t.Run("openai/"+tc.in, func(t *testing.T) {
+			out := response(t, OpenAIResponseToAnthropic, openAIReply(`"content":"hi"`, tc.in), tc.notes...)
+			requireEqual(t, "普通响应停止原因", out["stop_reason"], tc.want)
+			s := NewOpenAIToAnthropicStream()
+			_, chunks := decodeEvents(t, feed(t, s, openAITextChunk("hi", `"`+tc.in+`"`), dataFrame("[DONE]")))
+			requireJSON(t, chunks[len(chunks)-2]["delta"], `{"stop_reason":"`+tc.want+`","stop_sequence":null}`)
+			requireExactNotes(t, s.Notes(), tc.notes...)
+		})
+	}
+	for _, tc := range []stopCase{
+		{"", "stop", nil},
+		{"end_turn", "stop", nil},
+		{"stop_sequence", "stop", nil},
+		{"max_tokens", "length", nil},
+		{"tool_use", "tool_calls", nil},
+		{"refusal", "content_filter", []Note{NoteContentFiltered}},
+		{"pause_turn", "stop", []Note{NotePausedTurn}},
+		{"brand_new_reason", "stop", []Note{NoteUnknownFinishReason}},
+		{"brand_new", "stop", []Note{NoteUnknownFinishReason}},
+	} {
+		t.Run("anthropic/"+tc.in, func(t *testing.T) {
+			out := response(t, AnthropicResponseToOpenAI, `{"id":"m","type":"message","role":"assistant","model":"x",
+                "content":[{"type":"text","text":"hi"}],"stop_reason":"`+tc.in+`"}`, tc.notes...)
+			requireEqual(t, "普通响应停止原因", choice(t, out)["finish_reason"], tc.want)
+			s := NewAnthropicToOpenAIStream()
+			raw := feed(t, s, anthropicStart(), anthropicEvent("message_delta",
+				`{"type":"message_delta","delta":{"stop_reason":"`+tc.in+`"},"usage":{"output_tokens":1,"input_tokens":7}}`))
+			chunks := checkOpenAIChunks(t, raw, tc.want)
+			requireJSON(t, chunks[1]["usage"], `{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}}`)
+			requireExactNotes(t, s.Notes(), tc.notes...)
 		})
 	}
 }
 
 func TestResponseErrors(t *testing.T) {
 	for _, tc := range []struct {
-		convert    func([]byte) ([]byte, []Note, error)
+		convert    responseConverter
 		body, want string
 	}{
 		{OpenAIResponseToAnthropic, `{"error":{"type":"rate_limit_error","message":"慢一点"}}`,
@@ -223,24 +228,23 @@ func TestStrictResponse(t *testing.T) {
 
 func TestAnthropicUsageClamp(t *testing.T) {
 	got := anthropicUsage(&OpenAIUsage{
-		PromptTokens:     2,
-		CompletionTokens: 1,
-		PromptTokensDetails: &struct {
-			CachedTokens int64 `json:"cached_tokens"`
-		}{CachedTokens: 5},
+		PromptTokens:        2,
+		CompletionTokens:    1,
+		PromptTokensDetails: &promptTokensDetails{CachedTokens: 5},
 	})
-	if got.InputTokens != 0 || got.CacheReadInputTokens != 5 || got.OutputTokens != 1 {
-		t.Fatalf("负数应当夹到 0: %+v", got)
-	}
+	requireEqual(t, "缓存超过输入时仅未命中数归零", got, &AnthropicUsage{CacheReadInputTokens: 5, OutputTokens: 1})
 }
 
 func TestTextOfParts(t *testing.T) {
-	got := textOfParts([]OpenAIContentPart{
-		{Type: "text", Text: "前"},
-		{Type: "image_url", ImageURL: &OpenAIImageURL{URL: "https://a/b.png"}},
-		{Type: "input_text", Text: "后"},
-	})
-	if got != "前后" {
-		t.Fatalf("拼接结果不对: %q", got)
+	var notes noteList
+	got, err := openAITextContent(responseMessage, []byte(`[
+		{"type":"text","text":"前"},
+		`+webURL+`,
+		{"type":"input_text","text":"后"}
+	]`), &notes)
+	if err != nil {
+		t.Fatal(err)
 	}
+	requireExactNotes(t, notes, NoteDroppedUnknownBlock)
+	requireEqual(t, "拼接结果", got, "前后")
 }

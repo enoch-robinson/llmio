@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,50 +17,30 @@ import (
 // tool_use 与 tool_result 有没有配上对、表达不了的东西是拒绝还是悄悄丢掉。因此
 // 每个用例都同时看两样东西：转换结果，以及 []Note（有损改写的记录）。
 
-func toOpenAI(t *testing.T, body string) (map[string]any, []Note) {
+func decode[T any](t *testing.T, raw []byte) T {
 	t.Helper()
-	out, notes, err := AnthropicRequestToOpenAI([]byte(body), Options{})
-	if err != nil {
-		t.Fatalf("转换失败: %v", err)
-	}
-	return decode(t, out), notes
-}
-
-func decode(t *testing.T, raw []byte) map[string]any {
-	t.Helper()
-	var out map[string]any
+	var out T
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("结果不是合法 JSON: %v\n%s", err, raw)
 	}
 	return out
 }
 
-func rejected(t *testing.T, body string, wantField string) {
-	t.Helper()
-	_, _, err := OpenAIRequestToAnthropic([]byte(body), Options{})
-	assertUnsupported(t, err, wantField)
-}
+type requestConverter func([]byte, Options) ([]byte, []Note, error)
 
-func rejectedReverse(t *testing.T, body string, wantField string) {
+func rejected(t *testing.T, convert requestConverter, body, wantField string) *Unsupported {
 	t.Helper()
-	_, _, err := AnthropicRequestToOpenAI([]byte(body), Options{})
-	assertUnsupported(t, err, wantField)
-}
-
-func assertUnsupported(t *testing.T, err error, wantField string) *Unsupported {
-	t.Helper()
-	if err == nil {
-		t.Fatal("期望被拒绝，但转换成功了")
-	}
+	raw, notes, err := convert([]byte(body), Options{})
 	unsupported, ok := err.(*Unsupported)
-	if !ok {
+	if !ok || unsupported == nil {
 		t.Fatalf("期望 *Unsupported，得到 %T: %v", err, err)
 	}
-	if unsupported.Field != wantField {
-		t.Fatalf("拒绝的字段应为 %q，实际 %q（%s）", wantField, unsupported.Field, err)
-	}
+	requireEqual(t, "拒绝字段", unsupported.Field, wantField)
 	if !strings.Contains(err.Error(), "cannot bridge") {
 		t.Fatalf("错误文本应说明是桥接的问题: %v", err)
+	}
+	if raw != nil || notes != nil {
+		t.Fatalf("拒绝时不能返回可派发的请求或转换记录: %s %v", raw, notes)
 	}
 	return unsupported
 }
@@ -73,61 +54,75 @@ func requireExactNotes(t *testing.T, notes []Note, want ...Note) {
 
 func TestDedupeNotes(t *testing.T) {
 	// 一条都没有时给 nil 而不是空切片：调用方拿它做判空
-	if got := dedupeNotes(nil); got != nil {
-		t.Fatalf("空输入应当原样给 nil: %v", got)
+	_, empty, err := OpenAIRequestToAnthropic([]byte(openAIWithFields(`"max_tokens":10`)), Options{})
+	if err != nil || empty != nil {
+		t.Fatalf("无改写时应当给 nil: %v, %v", empty, err)
 	}
 	// 去重但保持首次出现的次序
-	got := dedupeNotes([]Note{NoteDroppedUser, NoteDroppedSeed, NoteDroppedUser})
-	if len(got) != 2 || got[0] != NoteDroppedUser || got[1] != NoteDroppedSeed {
-		t.Fatalf("去重结果不对: %v", got)
-	}
+	var got noteList
+	got.record(NoteDroppedUser)
+	got.record(NoteDroppedSeed)
+	got.record(NoteDroppedUser)
+	requireExactNotes(t, got, NoteDroppedUser, NoteDroppedSeed)
 }
 
 func openAIWithFields(fields string) string {
 	if fields != "" {
 		fields = "," + fields
 	}
-	return `{"messages":[{"role":"user","content":"hi"}]` + fields + `}`
+	return `{"messages":[` + hiUser + `]` + fields + `}`
 }
 
 func anthropicWithFields(fields string) string {
-	return `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],` + fields + `}`
+	return `{"max_tokens":10,"messages":[` + hiBlocks + `],` + fields + `}`
+}
+
+func blockMessage(role string, blocks ...string) string {
+	return `{"role":"` + role + `","content":[` + strings.Join(blocks, ",") + `]}`
+}
+
+func openAIHistory(messages ...string) string {
+	return `{"messages":[` + strings.Join(messages, ",") + `]}`
 }
 
 func anthropicHistory(messages ...string) string {
 	return `{"max_tokens":10,"messages":[` + strings.Join(messages, ",") + `]}`
 }
 
-func requireJSON(t *testing.T, got any, want string) {
+func requireEqual(t *testing.T, field string, got, want any) {
 	t.Helper()
-	var expected any
-	if err := json.Unmarshal([]byte(want), &expected); err != nil {
-		t.Fatalf("无效预期 JSON: %s: %v", want, err)
-	}
-	if !reflect.DeepEqual(got, expected) {
-		raw, _ := json.Marshal(got)
-		t.Fatalf("期望 %s\n实际 %s", want, raw)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: 期望 %#v，实际 %#v", field, want, got)
 	}
 }
 
-func checkRequest(t *testing.T, convert func([]byte, Options) ([]byte, []Note, error), body, want string, notes ...Note) {
+func requireJSON(t *testing.T, got any, want string) {
+	t.Helper()
+	requireEqual(t, "JSON", got, decode[any](t, []byte(want)))
+}
+
+func checkRequest(t *testing.T, convert requestConverter, body, want string, notes ...Note) []byte {
 	t.Helper()
 	raw, got, err := convert([]byte(body), Options{})
 	if err != nil {
 		t.Fatalf("%s: %v", body, err)
 	}
-	requireJSON(t, decode(t, raw), want)
+	requireJSON(t, decode[any](t, raw), want)
 	requireExactNotes(t, got, notes...)
+	return raw
 }
 
 const (
-	hiUser   = `{"role":"user","content":"hi"}`
-	hiBlocks = `{"role":"user","content":[{"type":"text","text":"hi"}]}`
-	pngBlock = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}`
-	pngURL   = `{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}`
-	webBlock = `{"type":"image","source":{"type":"url","url":"https://a/b.png"}}`
-	webURL   = `{"type":"image_url","image_url":{"url":"https://a/b.png"}}`
-	twoTexts = `[{"type":"text","text":"第一段"},{"type":"text","text":"第二段"}]`
+	hiUser      = `{"role":"user","content":"hi"}`
+	hiBlocks    = `{"role":"user","content":[{"type":"text","text":"hi"}]}`
+	pngBlock    = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}`
+	pngURL      = `{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}`
+	webBlock    = `{"type":"image","source":{"type":"url","url":"https://a/b.png"}}`
+	webURL      = `{"type":"image_url","image_url":{"url":"https://a/b.png"}}`
+	twoTexts    = `[{"type":"text","text":"第一段"},{"type":"text","text":"第二段"}]`
+	streamUsage = `,"stream":true,"stream_options":{"include_usage":true}`
+	openAIHi    = `{"model":"","max_tokens":10,"messages":[` + hiUser + `]`
+	anthropicHi = `{"model":"","max_tokens":8192,"messages":[` + hiBlocks + `]`
 )
 
 func TestOpenAIToAnthropicBasic(t *testing.T) {
@@ -160,7 +155,7 @@ func TestOpenAIToAnthropicMaxTokens(t *testing.T) {
 	} {
 		t.Run(tc.fields, func(t *testing.T) {
 			raw, notes, err := OpenAIRequestToAnthropic([]byte(openAIWithFields(tc.fields)), Options{MaxTokens: tc.fallback})
-			if err != nil || decode(t, raw)["max_tokens"] != float64(tc.want) {
+			if err != nil || decode[map[string]any](t, raw)["max_tokens"] != float64(tc.want) {
 				t.Fatalf("max_tokens 应为 %d: %s %v", tc.want, raw, err)
 			}
 			requireExactNotes(t, notes, tc.notes...)
@@ -169,60 +164,64 @@ func TestOpenAIToAnthropicMaxTokens(t *testing.T) {
 }
 
 type rejectionCase struct {
-	name  string
-	body  string
-	field string
+	name, body, field string
+}
+
+func checkRejections(t *testing.T, convert requestConverter, cases []rejectionCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected(t, convert, tc.body, tc.field)
+		})
+	}
 }
 
 func TestOpenAIToAnthropicRejectsObservableLoss(t *testing.T) {
-	cases := []rejectionCase{
+	checkRejections(t, OpenAIRequestToAnthropic, []rejectionCase{
 		{"n>1", openAIWithFields(`"n":4`), "n"},
+		{"优先拒绝 n", openAIWithFields(`"logprobs":true,"presence_penalty":1,"n":2`), "n"},
+		{"工具缺 ID 且参数非法", openAIHistory(hiUser, `{"role":"assistant","tool_calls":[{"function":{"arguments":"[]"}}]}`), "messages[1].tool_calls[0].id"},
 		{"presence_penalty", openAIWithFields(`"presence_penalty":0.5`), "presence_penalty"},
 		{"frequency_penalty", openAIWithFields(`"frequency_penalty":-0.5`), "frequency_penalty"},
 		{"logprobs", openAIWithFields(`"logprobs":true`), "logprobs"},
 		{"top_logprobs", openAIWithFields(`"top_logprobs":3`), "top_logprobs"},
-		// json_schema / json_object 已改为翻译（见 TestOpenAIToAnthropicTranslatesResponseFormat）；
-		// 仍拒绝的是认不出的 type 与缺 schema 的 json_schema
 		{"response_format 未知 type", openAIWithFields(`"response_format":{"type":"yaml"}`), "response_format"},
 		{"json_schema 缺 schema", openAIWithFields(`"response_format":{"type":"json_schema"}`), "response_format.json_schema"},
-		{"未知 role", `{"messages":[{"role":"user","content":"hi"},{"role":"critic","content":"x"}]}`, "messages[1].role"},
-		{"未知 content 块", `{"messages":[{"role":"user","content":[{"type":"audio","text":"x"}]}]}`, "messages[0].content[].type"},
-		{"助手消息里的图片", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://a/b.png"}}]}]}`, "messages[1].content[].type"},
-		{"图片缺 url", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}`, "messages[0].content[].image_url"},
+		{"未知 role", openAIHistory(hiUser, `{"role":"critic","content":"x"}`), "messages[1].role"},
+		{"未知 content 块", openAIHistory(blockMessage("user", `{"type":"audio","text":"x"}`)), "messages[0].content[].type"},
+		{"助手消息里的图片", openAIHistory(hiUser, blockMessage("assistant", webURL)), "messages[1].content[].type"},
+		{"图片缺 url", openAIHistory(blockMessage("user", `{"type":"image_url","image_url":{}}`)), "messages[0].content[].image_url"},
 		{"工具图片缺对象", openAIToolHistory("查图", openAIToolResult(`[{"type":"image_url"}]`)), "messages[2].content[].image_url"},
 		{"工具图片 URL 非法", openAIToolHistory("查图", openAIToolResult(`[{"type":"image_url","image_url":{"url":"ftp://a"}}]`)), "messages[2].content[].image_url"},
 		{"工具结果类型不支持", openAIToolHistory("查", openAIToolResult(`[{"type":"audio"}]`)), "messages[2].content[].type"},
 		{"工具类型不是 function", openAIWithFields(`"tools":[{"type":"web_search","function":{"name":"f"}}]`), "tools[0].type"},
-		{"工具调用参数不是对象", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"[1,2]"}}]}]}`, "messages[1].tool_calls[0].function.arguments"},
-		{"工具调用没有 id", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{}"}}]}]}`, "messages[1].tool_calls[0].id"},
-		{"历史以助手开头", `{"messages":[{"role":"assistant","content":"我先说一句"}]}`, "messages[0].role"},
-		{"没有任何消息", `{"messages":[{"role":"system","content":"只有系统"}]}`, "messages"},
+		{"工具调用参数不是对象", openAIHistory(hiUser, `{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"f","arguments":"[1,2]"}}]}`), "messages[1].tool_calls[0].function.arguments"},
+		{"工具调用没有 id", openAIHistory(hiUser, `{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{}"}}]}`), "messages[1].tool_calls[0].id"},
+		{"历史以助手开头", openAIHistory(`{"role":"assistant","content":"我先说一句"}`), "messages[0].role"},
+		{"没有任何消息", openAIHistory(`{"role":"system","content":"只有系统"}`), "messages"},
 		{"tool_choice 认不出", openAIWithFields(`"tool_choice":"somehow"`), "tool_choice"},
 		{"tool_choice 形状认不出", openAIWithFields(`"tool_choice":{"type":"function"}`), "tool_choice"},
-		{"图片源认不出", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"ftp://a/b.png"}}]}]}`, "image_url.url"},
-		{"data URL 缺逗号", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64"}}]}]}`, "image_url.url"},
-		{"data URL 不是 base64", `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png,abc"}}]}]}`, "image_url.url"},
-		{"content 既不是字符串也不是数组", `{"messages":[{"role":"user","content":42}]}`, "messages[0].content"},
-		{"system 的 content 形状不对", `{"messages":[{"role":"system","content":42},{"role":"user","content":"hi"}]}`, "messages[0].content"},
-		{"tool 消息的 content 形状不对", `{"messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"c1","content":42}]}`, "messages[1].content"},
-		{"助手消息的 content 形状不对", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":42}]}`, "messages[1].content"},
+		{"图片源认不出", openAIHistory(blockMessage("user", `{"type":"image_url","image_url":{"url":"ftp://a/b.png"}}`)), "image_url.url"},
+		{"data URL 缺逗号", openAIHistory(blockMessage("user", `{"type":"image_url","image_url":{"url":"data:image/png;base64"}}`)), "image_url.url"},
+		{"data URL 不是 base64", openAIHistory(blockMessage("user", `{"type":"image_url","image_url":{"url":"data:image/png,abc"}}`)), "image_url.url"},
+		{"content 既不是字符串也不是数组", openAIHistory(`{"role":"user","content":42}`), "messages[0].content"},
+		{"system 的 content 形状不对", openAIHistory(`{"role":"system","content":42}`, hiUser), "messages[0].content"},
+		{"tool 消息的 content 形状不对", openAIHistory(hiUser, `{"role":"tool","tool_call_id":"c1","content":42}`), "messages[1].content"},
+		{"助手消息的 content 形状不对", openAIHistory(hiUser, `{"role":"assistant","content":42}`), "messages[1].content"},
 		{"整份请求不是 JSON", `{`, "body"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rejected(t, tc.body, tc.field)
-		})
-	}
+	})
+}
+
+type requestCase struct {
+	name, in, want string
+	notes          []Note
 }
 
 func TestOpenAIToAnthropicFields(t *testing.T) {
 	const schema = `{"type":"object","properties":{"a":{"type":"string"}}}`
 	const weather = `{"name":"get_weather","description":"查天气"`
 	const params = `{"type":"object","properties":{"city":{"type":"string"}}}`
-	for _, tc := range []struct {
-		name, fields, extra string
-		notes               []Note
-	}{
+	for _, tc := range []requestCase{
 		{"未带 top_k", "", "", nil},
 		{"停止数组", `"stop":["a","b"]`, `,"stop_sequences":["a","b"]`, nil},
 		{"停止串", `"stop":"###"`, `,"stop_sequences":["###"]`, nil},
@@ -244,9 +243,9 @@ func TestOpenAIToAnthropicFields(t *testing.T) {
 			[]Note{NoteDefaultedInputSchema, NoteDroppedToolStrict}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want := `{"model":"","max_tokens":8192,"messages":[` + hiBlocks + `]` + tc.extra + `}`
+			want := anthropicHi + tc.want + `}`
 			notes := append([]Note{NoteDefaultedMaxTokens}, tc.notes...)
-			checkRequest(t, OpenAIRequestToAnthropic, openAIWithFields(tc.fields), want, notes...)
+			checkRequest(t, OpenAIRequestToAnthropic, openAIWithFields(tc.in), want, notes...)
 		})
 	}
 	checkRequest(t, OpenAIRequestToAnthropic, openAIWithFields(`"max_tokens":10,"top_k":40`),
@@ -269,7 +268,7 @@ func TestOpenAIToAnthropicToolChoice(t *testing.T) {
 				extra = `,"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],"tool_choice":` + tc.anthropic
 			}
 			checkRequest(t, OpenAIRequestToAnthropic, openAIWithFields(tools+`,"tool_choice":`+tc.openAI),
-				`{"model":"","max_tokens":8192,"messages":[`+hiBlocks+`]`+extra+`}`, NoteDefaultedMaxTokens)
+				anthropicHi+extra+`}`, NoteDefaultedMaxTokens)
 		})
 	}
 }
@@ -279,7 +278,7 @@ func openAIToolHistory(question string, following ...string) string {
 		`{"role":"user","content":"` + question + `"}`,
 		`{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"f","arguments":"{}"}}]}`,
 	}
-	return `{"messages":[` + strings.Join(append(messages, following...), ",") + `]}`
+	return openAIHistory(append(messages, following...)...)
 }
 
 func openAIToolResult(content string) string {
@@ -288,37 +287,34 @@ func openAIToolResult(content string) string {
 
 func TestOpenAIToAnthropicMessageHygiene(t *testing.T) {
 	const text = `{"type":"text","text":"有内容"}`
-	const valid = `{"role":"user","content":[` + text + `]}`
+	valid := blockMessage("user", text)
 	const empty = `{"type":"text","text":"   "}`
 	const orphan = `{"role":"tool","tool_call_id":"call_不存在","content":"谁的结果"}`
-	for _, tc := range []struct {
-		name, in, want string
-		notes          []Note
-	}{
+	for _, tc := range []requestCase{
 		{"空 system", `{"role":"system","content":"   "},` + hiUser, hiBlocks, nil},
 		{"三个连续 user", `{"role":"user","content":"第一句"},{"role":"user","content":"第二句"},{"role":"user","content":"第三句"}`,
-			`{"role":"user","content":[{"type":"text","text":"第一句"},{"type":"text","text":"第二句"},{"type":"text","text":"第三句"}]}`, nil},
-		{"空文本", `{"role":"user","content":[` + text + "," + empty + `]}`, valid, []Note{NoteDroppedEmptyText}},
-		{"重复空文本只记一次", `{"role":"user","content":[` + empty + "," + text + `,{"type":"text","text":""}]}`, valid, []Note{NoteDroppedEmptyText}},
+			blockMessage("user", `{"type":"text","text":"第一句"}`, `{"type":"text","text":"第二句"}`, `{"type":"text","text":"第三句"}`), nil},
+		{"空文本", blockMessage("user", text, empty), valid, []Note{NoteDroppedEmptyText}},
+		{"重复空文本只记一次", blockMessage("user", empty, text, `{"type":"text","text":""}`), valid, []Note{NoteDroppedEmptyText}},
 		{"空助手不隔断合并", `{"role":"user","content":"真问题"},{"role":"assistant","content":""},{"role":"user","content":"接着问"}`,
-			`{"role":"user","content":[{"type":"text","text":"真问题"},{"type":"text","text":"接着问"}]}`, []Note{NoteDroppedEmptyMessage}},
+			blockMessage("user", `{"type":"text","text":"真问题"}`, `{"type":"text","text":"接着问"}`), []Note{NoteDroppedEmptyMessage}},
 		{"空数组", `{"role":"user","content":[]},` + valid, valid, []Note{NoteDroppedEmptyMessage}},
 		{"空白用户", `{"role":"user","content":"   "},` + valid, valid, []Note{NoteDroppedEmptyMessage}},
 		{"孤儿不影响正文", hiUser + "," + orphan, hiBlocks, []Note{NoteReorderedToolResult, NoteDroppedOrphanToolResult}},
 		{"纯孤儿轮消失", hiUser + `,{"role":"assistant","content":"在呢"},` + orphan,
-			hiBlocks + `,{"role":"assistant","content":[{"type":"text","text":"在呢"}]}`, []Note{NoteDroppedOrphanToolResult, NoteDroppedEmptyMessage}},
-		{"base64 和 detail", `{"role":"user","content":[` + text + `,{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD","detail":"high"}}]}`,
-			`{"role":"user","content":[` + text + "," + pngBlock + `]}`, []Note{NoteDroppedImageDetail}},
-		{"URL", `{"role":"user","content":[` + webURL + `]}`, `{"role":"user","content":[` + webBlock + `]}`, []Note{NoteImageByURL}},
+			hiBlocks + "," + blockMessage("assistant", `{"type":"text","text":"在呢"}`), []Note{NoteDroppedOrphanToolResult, NoteDroppedEmptyMessage}},
+		{"base64 和 detail", blockMessage("user", text, `{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD","detail":"high"}}`),
+			blockMessage("user", text, pngBlock), []Note{NoteDroppedImageDetail}},
+		{"URL", blockMessage("user", webURL), blockMessage("user", webBlock), []Note{NoteImageByURL}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkRequest(t, OpenAIRequestToAnthropic, `{"messages":[`+tc.in+`]}`,
+			checkRequest(t, OpenAIRequestToAnthropic, openAIHistory(tc.in),
 				`{"model":"","max_tokens":8192,"messages":[`+tc.want+`]}`, append([]Note{NoteDefaultedMaxTokens}, tc.notes...)...)
 		})
 	}
 	checkRequest(t, OpenAIRequestToAnthropic, `{"messages":[{"role":"system","content":`+twoTexts+`},`+hiUser+`]}`,
 		`{"model":"","max_tokens":8192,"system":"第一段第二段","messages":[`+hiBlocks+`]}`, NoteDefaultedMaxTokens)
-	rejected(t, `{"messages":[{"role":"system","content":[`+webURL+`]},`+hiUser+`]}`, "messages[0].content[].type")
+	rejected(t, OpenAIRequestToAnthropic, `{"messages":[{"role":"system","content":[`+webURL+`]},`+hiUser+`]}`, "messages[0].content[].type")
 }
 
 func TestOpenAIToAnthropicToolPairing(t *testing.T) {
@@ -384,27 +380,28 @@ func TestAnthropicToOpenAIContentShapes(t *testing.T) {
 	const assistant = `{"role":"assistant","content":"答案"}`
 	const blank = `{"type":"text","text":"  "}`
 	const mid = `{"role":"user","content":"你好"},{"role":"system","content":"现在开始只回一个字"},{"role":"assistant","content":"好"}`
-	for _, tc := range []struct {
-		name, in, want string
-		notes          []Note
-	}{
+	for _, tc := range []requestCase{
 		{"null", `{"role":"user","content":null},` + hiUser, hiUser, []Note{NoteDroppedEmptyMessage}},
 		{"空数组", `{"role":"user","content":[]},` + hiBlocks, hiUser, []Note{NoteDroppedEmptyMessage}},
 		{"中途 system", mid, mid, nil},
 		{"空 system", `{"role":"system","content":"   "},` + hiUser, hiUser, []Note{NoteDroppedEmptyText, NoteDroppedEmptyMessage}},
-		{"system 思考", `{"role":"system","content":[` + thinking + "," + answer + `]}`, `{"role":"system","content":"答案"}`, []Note{NoteDroppedThinking}},
-		{"用户思考", `{"role":"user","content":[` + thinking + "," + answer + `]}`, `{"role":"user","content":"答案"}`, []Note{NoteDroppedThinking}},
-		{"用户空文本", `{"role":"user","content":[` + blank + "," + answer + `]}`, `{"role":"user","content":"答案"}`, []Note{NoteDroppedEmptyText}},
+		{"system 思考", blockMessage("system", thinking, answer), `{"role":"system","content":"答案"}`, []Note{NoteDroppedThinking}},
+		{"用户思考", blockMessage("user", thinking, answer), `{"role":"user","content":"答案"}`, []Note{NoteDroppedThinking}},
+		{"用户空文本", blockMessage("user", blank, answer), `{"role":"user","content":"答案"}`, []Note{NoteDroppedEmptyText}},
 		{"用户多段", `{"role":"user","content":` + twoTexts + `}`, `{"role":"user","content":"第一段第二段"}`, nil},
-		{"URL", `{"role":"user","content":[` + webBlock + `]}`, `{"role":"user","content":[` + webURL + `]}`, nil},
-		{"助手思考", hiBlocks + `,{"role":"assistant","content":[` + thinking + "," + answer + `]}`, hiUser + "," + assistant, []Note{NoteDroppedThinking}},
-		{"助手脱敏思考", hiBlocks + `,{"role":"assistant","content":[{"type":"redacted_thinking","data":"xxx"}]}`,
+		{"URL", blockMessage("user", webBlock), blockMessage("user", webURL), nil},
+		{"正文图文合并文本", blockMessage("user", answer, webBlock, answer),
+			blockMessage("user", `{"type":"text","text":"答案答案"}`, webURL), []Note{NoteFlattenedContentOrder}},
+		{"助手思考", hiBlocks + "," + blockMessage("assistant", thinking, answer), hiUser + "," + assistant, []Note{NoteDroppedThinking}},
+		{"助手脱敏思考", hiBlocks + "," + blockMessage("assistant", `{"type":"redacted_thinking","data":"xxx"}`),
 			hiUser, []Note{NoteDroppedThinking, NoteDroppedEmptyMessage}},
-		{"空助手", hiBlocks + `,{"role":"assistant","content":[]}`, hiUser, []Note{NoteDroppedEmptyMessage}},
-		{"助手空文本", hiBlocks + `,{"role":"assistant","content":[` + blank + "," + answer + `]}`, hiUser + "," + assistant, []Note{NoteDroppedEmptyText}},
-		{"工具缺 input", hiBlocks + `,{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"f"}]}`,
+		{"空助手", hiBlocks + "," + blockMessage("assistant"), hiUser, []Note{NoteDroppedEmptyMessage}},
+		{"助手空文本", hiBlocks + "," + blockMessage("assistant", blank, answer), hiUser + "," + assistant, []Note{NoteDroppedEmptyText}},
+		{"历史工具不补 ID", blockMessage("assistant", `{"type":"tool_use","name":"f","input":null}`),
+			`{"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":"f","arguments":"{}"}}]}`, nil},
+		{"工具缺 input", hiBlocks + "," + blockMessage("assistant", `{"type":"tool_use","id":"toolu_1","name":"f"}`),
 			hiUser + `,{"role":"assistant","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{}"}}]}`, nil},
-		{"正文与工具", hiBlocks + `,{"role":"assistant","content":[` + answer + `,{"type":"tool_use","id":"toolu_1","name":"f","input":{"a": 1}}]}`,
+		{"正文与工具", hiBlocks + "," + blockMessage("assistant", answer, `{"type":"tool_use","id":"toolu_1","name":"f","input":{"a": 1}}`),
 			hiUser + `,{"role":"assistant","content":"答案","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{\"a\": 1}"}}]}`,
 			[]Note{NoteFlattenedContentOrder}},
 	} {
@@ -413,17 +410,13 @@ func TestAnthropicToOpenAIContentShapes(t *testing.T) {
 		})
 	}
 	for _, role := range []string{"system", "user"} {
-		prefix := `{"role":"` + role + `","content":[` + answer + ","
-		checkRequest(t, AnthropicRequestToOpenAI, anthropicHistory(prefix+pngBlock+`]}`),
-			`{"model":"","max_tokens":10,"messages":[`+prefix+pngURL+`]}]}`, NoteFlattenedContentOrder)
+		checkRequest(t, AnthropicRequestToOpenAI, anthropicHistory(blockMessage(role, answer, pngBlock)),
+			`{"model":"","max_tokens":10,"messages":[`+blockMessage(role, answer, pngURL)+`]}`, NoteFlattenedContentOrder)
 	}
 }
 
 func TestAnthropicToOpenAIFields(t *testing.T) {
-	for _, tc := range []struct {
-		name, fields, extra string
-		notes               []Note
-	}{
+	for _, tc := range []requestCase{
 		{"空白 system", `"system":"   "`, "", nil},
 		{"软提示", `"top_k":40,"thinking":{"type":"enabled","budget_tokens":2048},"metadata":{"user_id":"u-1"}`,
 			"", []Note{NoteDroppedTopK, NoteDroppedThinking, NoteDroppedMetadata}},
@@ -438,8 +431,7 @@ func TestAnthropicToOpenAIFields(t *testing.T) {
 			[]Note{NoteDefaultedInputSchema}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(tc.fields),
-				`{"model":"","max_tokens":10,"messages":[`+hiUser+`]`+tc.extra+`}`, tc.notes...)
+			checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(tc.in), openAIHi+tc.want+`}`, tc.notes...)
 		})
 	}
 	checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(`"system":`+twoTexts),
@@ -449,7 +441,7 @@ func TestAnthropicToOpenAIFields(t *testing.T) {
 func anthropicToolHistory(name string, userBlocks ...string) string {
 	return anthropicHistory(
 		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"`+name+`","input":{}}]}`,
-		`{"role":"user","content":[`+strings.Join(userBlocks, ",")+`]}`,
+		blockMessage("user", userBlocks...),
 	)
 }
 
@@ -477,6 +469,8 @@ func TestAnthropicToOpenAIToolResults(t *testing.T) {
 		{"忽略空白和思考", `{"type":"text","text":" "},{"type":"thinking","thinking":"思考"},` + plain,
 			`"结果"`, "", []Note{NoteDroppedEmptyText, NoteDroppedThinking}},
 		{"图文", result + `,"content":[` + text + "," + pngBlock + `]}`, "[" + text + "," + pngURL + "]", "", []Note{NoteCarriedToolResultImage}},
+		{"工具图文保留文本分块", result + `,"content":[` + text + "," + pngBlock + "," + text + `]}`,
+			"[" + text + "," + text + "," + pngURL + "]", "", []Note{NoteCarriedToolResultImage}},
 		{"失败截图", result + `,"is_error":true,"content":[` + pngBlock + `]}`,
 			`[{"type":"text","text":"[tool_error] "},` + pngURL + "]", "", []Note{NoteCarriedToolResultImage, NotePrefixedToolError}},
 		{"失败图文", result + `,"is_error":true,"content":[` + pngBlock + "," + text + `]}`,
@@ -494,76 +488,43 @@ func TestAnthropicToOpenAIOutputFormat(t *testing.T) {
 	const schema = `{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}},"required":["id"],"additionalProperties":false}`
 	const format = `{"type":"json_schema","schema":` + schema + `}`
 	for _, tc := range []struct {
-		name, fields string
-		stream       bool
+		name, fields, extra string
 	}{
-		{"output_config.format", `"output_config":{"format":` + format + `}`, false},
-		{"output_format", `"output_format":` + format, false},
-		{"流式请求带其他配置", `"stream":true,"output_config":{"effort":"high","format":` + format + `}`, true},
-		{"旧格式与其他配置共存", `"output_config":{"effort":"low"},"output_format":` + format, false},
-		{"新格式与空旧字段共存", `"output_config":{"format":` + format + `},"output_format":null`, false},
+		{"output_config.format", `"output_config":{"format":` + format + `}`, ""},
+		{"output_format", `"output_format":` + format, ""},
+		{"流式请求带其他配置", `"stream":true,"output_config":{"effort":"high","format":` + format + `}`, streamUsage},
+		{"旧格式与其他配置共存", `"output_config":{"effort":"low"},"output_format":` + format, ""},
+		{"新格式与空旧字段共存", `"output_config":{"format":` + format + `},"output_format":null`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body, notes, err := AnthropicRequestToOpenAI([]byte(anthropicWithFields(tc.fields)), Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			out := decode(t, body)
-			rf, _ := out["response_format"].(map[string]any)
-			js, _ := rf["json_schema"].(map[string]any)
-			if rf["type"] != "json_schema" || js["name"] != "response" || js["strict"] != true {
-				t.Fatalf("应要求 OpenAI 严格遵守 JSON Schema: %s", body)
-			}
-			if got := gjson.GetBytes(body, "response_format.json_schema.schema").Raw; got != schema {
-				t.Fatalf("Schema 约束或大整数被改写: %s", body)
-			}
-			if tc.stream {
-				opts, _ := out["stream_options"].(map[string]any)
-				if out["stream"] != true || opts["include_usage"] != true {
-					t.Fatalf("格式转换不应影响流式用量: %s", body)
-				}
-			}
-			for _, key := range []string{"output_config", "output_format", "effort"} {
-				if _, ok := out[key]; ok {
-					t.Fatalf("不应透传 %s: %s", key, body)
-				}
-			}
-			requireExactNotes(t, notes, NoteTranslatedOutputFormat)
+			want := openAIHi + tc.extra + `,"response_format":{"type":"json_schema",
+                "json_schema":{"name":"response","strict":true,"schema":` + schema + `}}}`
+			body := checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(tc.fields), want, NoteTranslatedOutputFormat)
+			requireEqual(t, "Schema 原文", gjson.GetBytes(body, "response_format.json_schema.schema").Raw, schema)
 		})
 	}
 }
 
 func TestAnthropicToOpenAIRejectsOutputFormat(t *testing.T) {
 	const valid = `{"type":"json_schema","schema":{"type":"object"}}`
-	for _, tc := range []struct{ name, fields, field string }{
-		{"配置不是对象", `"output_config":[]`, "output_config"},
-		{"格式不是对象", `"output_config":{"format":"json_schema"}`, "output_config.format"},
-		{"缺少类型", `"output_config":{"format":{"schema":{}}}`, "output_config.format.type"},
-		{"未知类型", `"output_config":{"format":{"type":"yaml"}}`, "output_config.format.type"},
-		{"缺少 Schema", `"output_config":{"format":{"type":"json_schema"}}`, "output_config.format.schema"},
-		{"Schema 为 null", `"output_config":{"format":{"type":"json_schema","schema":null}}`, "output_config.format.schema"},
-		{"Schema 不是对象", `"output_config":{"format":{"type":"json_schema","schema":[]}}`, "output_config.format.schema"},
-		{"旧格式类型未知", `"output_format":{"type":"unknown"}`, "output_format.type"},
-		{"旧格式缺少 Schema", `"output_format":{"type":"json_schema"}`, "output_format.schema"},
-		{"新旧约束冲突", `"output_config":{"format":` + valid + `},"output_format":{"type":"json_schema","schema":{"type":"object","required":["id"]}}`, "output_format"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body, notes, err := AnthropicRequestToOpenAI([]byte(anthropicWithFields(tc.fields)), Options{})
-			assertUnsupported(t, err, tc.field)
-			if body != nil || notes != nil {
-				t.Fatalf("拒绝时不能返回可派发的请求或转换记录: %s %v", body, notes)
-			}
-		})
-	}
+	checkRejections(t, AnthropicRequestToOpenAI, []rejectionCase{
+		{"配置不是对象", anthropicWithFields(`"output_config":[]`), "output_config"},
+		{"格式不是对象", anthropicWithFields(`"output_config":{"format":"json_schema"}`), "output_config.format"},
+		{"缺少类型", anthropicWithFields(`"output_config":{"format":{"schema":{}}}`), "output_config.format.type"},
+		{"未知类型", anthropicWithFields(`"output_config":{"format":{"type":"yaml"}}`), "output_config.format.type"},
+		{"缺少 Schema", anthropicWithFields(`"output_config":{"format":{"type":"json_schema"}}`), "output_config.format.schema"},
+		{"Schema 为 null", anthropicWithFields(`"output_config":{"format":{"type":"json_schema","schema":null}}`), "output_config.format.schema"},
+		{"Schema 不是对象", anthropicWithFields(`"output_config":{"format":{"type":"json_schema","schema":[]}}`), "output_config.format.schema"},
+		{"旧格式类型未知", anthropicWithFields(`"output_format":{"type":"unknown"}`), "output_format.type"},
+		{"旧格式缺少 Schema", anthropicWithFields(`"output_format":{"type":"json_schema"}`), "output_format.schema"},
+		{"新旧约束冲突", anthropicWithFields(`"output_config":{"format":` + valid + `},"output_format":{"type":"json_schema","schema":{"type":"object","required":["id"]}}`), "output_format"},
+	})
 }
 
 func TestAnthropicToOpenAINoOutputFormat(t *testing.T) {
 	const fields = `"stream":true,"top_k":40`
-	want, wantNotes := toOpenAI(t, anthropicWithFields(fields))
-	if _, ok := want["response_format"]; ok {
-		t.Fatalf("普通请求不应添加格式约束: %v", want)
-	}
-	requireExactNotes(t, wantNotes, NoteDroppedTopK)
+	const want = openAIHi + streamUsage + `}`
+	checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(fields), want, NoteDroppedTopK)
 	for _, extra := range []string{
 		`"output_config":null`,
 		`"output_config":{}`,
@@ -571,11 +532,7 @@ func TestAnthropicToOpenAINoOutputFormat(t *testing.T) {
 		`"output_config":{"format":null},"output_format":null`,
 	} {
 		t.Run(extra, func(t *testing.T) {
-			got, notes := toOpenAI(t, anthropicWithFields(fields+","+extra))
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("非格式配置不应改变请求：期望 %v，实际 %v", want, got)
-			}
-			requireExactNotes(t, notes, wantNotes...)
+			checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(fields+","+extra), want, NoteDroppedTopK)
 		})
 	}
 }
@@ -588,55 +545,44 @@ func TestAnthropicToOpenAIRoleSpecificBlocks(t *testing.T) {
 		{"user", "tool_removal", `unsupported content block "tool_removal"`},
 	} {
 		t.Run(tc.role, func(t *testing.T) {
-			body := anthropicHistory(`{"role":"` + tc.role + `","content":[{"type":"` + tc.block + `"}]}`)
-			_, _, err := AnthropicRequestToOpenAI([]byte(body), Options{})
-			unsupported := assertUnsupported(t, err, "messages[0].content[].type")
-			if got := unsupported.Reason; got != tc.reason {
-				t.Fatalf("拒绝原因应为 %q，实际 %q", tc.reason, got)
-			}
+			body := anthropicHistory(blockMessage(tc.role, `{"type":"`+tc.block+`"}`))
+			unsupported := rejected(t, AnthropicRequestToOpenAI, body, "messages[0].content[].type")
+			requireEqual(t, "拒绝原因", unsupported.Reason, tc.reason)
 		})
 	}
 }
 
 func TestAnthropicToOpenAIRejects(t *testing.T) {
-	for _, tc := range []rejectionCase{
-
+	checkRejections(t, AnthropicRequestToOpenAI, []rejectionCase{
 		{"content 对象", anthropicHistory(`{"role":"user","content":{"type":"text","text":"你好"}}`), "body"},
 		{"content 数值", anthropicHistory(`{"role":"user","content":42}`), "body"},
 		{"消息不是对象", anthropicHistory(`"你好"`), "body"},
 		{"system 非文本", anthropicWithFields(`"system":[` + webBlock + `]`), "system"},
 		{"system 数值", anthropicWithFields(`"system":42`), "system"},
-		{"system 坏图片", anthropicHistory(`{"role":"system","content":[{"type":"image","source":{"type":"base64"}}]}`), "image.source"},
-		{"system 工具", anthropicHistory(`{"role":"system","content":[{"type":"tool_use","id":"t","name":"f","input":{}}]}`), "messages[0].content[].type"},
-		{"用户工具变更", anthropicHistory(`{"role":"user","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"f"}}]}`), "messages[0].content[].type"},
-		{"工具结果类型", anthropicHistory(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":42}]}`), "tool_result.content"},
+		{"system 坏图片", anthropicHistory(blockMessage("system", `{"type":"image","source":{"type":"base64"}}`)), "image.source"},
+		{"system 工具", anthropicHistory(blockMessage("system", `{"type":"tool_use","id":"t","name":"f","input":{}}`)), "messages[0].content[].type"},
+		{"用户工具变更", anthropicHistory(blockMessage("user", `{"type":"tool_addition","tool":{"type":"tool_reference","name":"f"}}`)), "messages[0].content[].type"},
+		{"工具结果类型", anthropicHistory(blockMessage("user", `{"type":"tool_result","tool_use_id":"t","content":42}`)), "tool_result.content"},
 		{"工具结果文档", anthropicToolHistory("f", `{"type":"tool_result","tool_use_id":"toolu_1","content":[
 				{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]}`), "tool_result.content"},
 		{"整份请求不是 JSON", `{`, "body"},
 		// tool 是 OpenAI 的角色，Anthropic 侧没有；system 不在此列——它搬得过去
-		{"未知角色", anthropicHistory(`{"role":"tool","content":[{"type":"text","text":"x"}]}`), "messages[0].role"},
-		{"未知内容块", anthropicHistory(`{"role":"user","content":[{"type":"document","source":{}}]}`), "messages[0].content[].type"},
-		{"助手消息里的未知块", anthropicHistory(
-			`{"role":"user","content":[{"type":"text","text":"hi"}]}`,
-			`{"role":"assistant","content":[{"type":"document"}]}`,
-		), "messages[1].content[].type"},
-		{"图片缺 source", anthropicHistory(`{"role":"user","content":[{"type":"image"}]}`), "image.source"},
-		{"base64 图片缺字段", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}`), "image.source"},
-		{"url 图片缺 url", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"url"}}]}`), "image.source"},
-		{"图片源类型认不出", anthropicHistory(`{"role":"user","content":[{"type":"image","source":{"type":"file","url":"x"}}]}`), "image.source.type"},
+		{"未知角色", anthropicHistory(blockMessage("tool", `{"type":"text","text":"x"}`)), "messages[0].role"},
+		{"未知内容块", anthropicHistory(blockMessage("user", `{"type":"document","source":{}}`)), "messages[0].content[].type"},
+		{"助手消息里的未知块", anthropicHistory(hiBlocks, blockMessage("assistant", `{"type":"document"}`)), "messages[1].content[].type"},
+		{"图片缺 source", anthropicHistory(blockMessage("user", `{"type":"image"}`)), "image.source"},
+		{"base64 图片缺字段", anthropicHistory(blockMessage("user", `{"type":"image","source":{"type":"base64","media_type":"image/png"}}`)), "image.source"},
+		{"url 图片缺 url", anthropicHistory(blockMessage("user", `{"type":"image","source":{"type":"url"}}`)), "image.source"},
+		{"图片源类型认不出", anthropicHistory(blockMessage("user", `{"type":"image","source":{"type":"file","url":"x"}}`)), "image.source.type"},
 		{"tool_choice 类型认不出", anthropicWithFields(`"tool_choice":{"type":"whatever"}`), "tool_choice.type"},
 		{"tool_choice 指定函数却没给名字", anthropicWithFields(`"tool_choice":{"type":"tool"}`), "tool_choice.name"},
 		{"没有消息", anthropicHistory(), "messages"},
-		{"消息都转没了", anthropicHistory(`{"role":"user","content":[]}`), "messages"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rejectedReverse(t, tc.body, tc.field)
-		})
-	}
+		{"消息都转没了", anthropicHistory(blockMessage("user")), "messages"},
+	})
 }
 
 func TestNewTranslator(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		client, upstream Protocol
 		want             bool
 	}{
@@ -647,67 +593,35 @@ func TestNewTranslator(t *testing.T) {
 		{ProtocolOpenAI, Protocol("gemini"), false},
 		{Protocol("openai-res"), ProtocolOpenAI, false},
 		{Protocol("openai-res"), ProtocolAnthropic, false},
-	}
-	for _, tc := range cases {
+	} {
 		tr, ok := NewTranslator(tc.client, tc.upstream)
-		if ok != tc.want {
-			t.Fatalf("NewTranslator(%q, %q) = %v，期望 %v", tc.client, tc.upstream, ok, tc.want)
-		}
-		if !ok {
-			if tr != nil {
-				t.Fatalf("两端不用翻时不该给出翻译器: %v", tr)
-			}
-			continue
-		}
-		if tr.From() != tc.client || tr.To() != tc.upstream {
-			t.Fatalf("方向记错了: %v → %v", tr.From(), tr.To())
+		requireEqual(t, string(tc.client)+" → "+string(tc.upstream), ok, tc.want)
+		if ok {
+			requireEqual(t, "客户端", tr.From(), tc.client)
+			requireEqual(t, "上游", tr.To(), tc.upstream)
+		} else {
+			requireEqual(t, "同协议或不支持的方向", tr, (*Translator)(nil))
 		}
 	}
 }
 
 func TestTranslatorBothWays(t *testing.T) {
+	const openAI = `{"id":"chatcmpl-1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}]`
+	const anthropic = `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn"`
 	t.Run("openai 客户端 → anthropic 上游", func(t *testing.T) {
 		tr, _ := NewTranslator(ProtocolOpenAI, ProtocolAnthropic)
-		body, _, err := tr.Request([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), Options{})
-		if err != nil {
-			t.Fatalf("请求转换失败: %v", err)
-		}
-		out := decode(t, body)
-		if _, ok := out["messages"]; !ok {
-			t.Fatalf("应当转成 messages 形状: %v", out)
-		}
-		if out["max_tokens"] != float64(DefaultMaxTokens) {
-			t.Fatalf("Anthropic 方向的 max_tokens 必填: %v", out)
-		}
-		res, _, err := tr.Response([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn"}`))
-		if err != nil {
-			t.Fatalf("响应转换失败: %v", err)
-		}
-		if choice(t, decode(t, res))["message"].(map[string]any)["content"] != "你好" {
-			t.Fatalf("响应没翻回 OpenAI 形状: %s", res)
-		}
+		checkRequest(t, tr.Request, `{"model":"m","messages":[`+hiUser+`]}`,
+			`{"model":"m","max_tokens":`+strconv.Itoa(DefaultMaxTokens)+`,"messages":[`+hiBlocks+`]}`, NoteDefaultedMaxTokens)
+		requireCompletion(t, response(t, tr.Response, anthropic+`}`), openAI+`,"object":"chat.completion"}`)
 		if _, ok := tr.Stream().(*AnthropicToOpenAIStream); !ok {
 			t.Fatal("流式方向应当是从 Anthropic 翻回 OpenAI")
 		}
 	})
-
 	t.Run("anthropic 客户端 → openai 上游", func(t *testing.T) {
 		tr, _ := NewTranslator(ProtocolAnthropic, ProtocolOpenAI)
-		body, _, err := tr.Request([]byte(`{"model":"m","max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`), Options{})
-		if err != nil {
-			t.Fatalf("请求转换失败: %v", err)
-		}
-		out := decode(t, body)
-		if out["messages"].([]any)[0].(map[string]any)["role"] != "user" {
-			t.Fatalf("应当转成 OpenAI 的 messages 形状: %v", out)
-		}
-		res, _, err := tr.Response([]byte(`{"id":"chatcmpl-1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}]}`))
-		if err != nil {
-			t.Fatalf("响应转换失败: %v", err)
-		}
-		if decode(t, res)["type"] != "message" {
-			t.Fatalf("响应没翻回 Anthropic 形状: %s", res)
-		}
+		checkRequest(t, tr.Request, `{"model":"m","max_tokens":10,"messages":[`+hiBlocks+`]}`,
+			`{"model":"m","max_tokens":10,"messages":[`+hiUser+`]}`)
+		requireJSON(t, response(t, tr.Response, openAI+`}`), anthropic+`,"stop_sequence":null}`)
 		if _, ok := tr.Stream().(*OpenAIToAnthropicStream); !ok {
 			t.Fatal("流式方向应当是从 OpenAI 翻回 Anthropic")
 		}
@@ -715,18 +629,11 @@ func TestTranslatorBothWays(t *testing.T) {
 }
 
 func TestAnthropicRequestToOpenAIStreamOptions(t *testing.T) {
+	const base = `{"model":"m","max_tokens":10,"messages":[` + hiUser + `]`
 	// Anthropic 的流一定带 usage，OpenAI 的默认不带：不主动要，token 全记成 0
-	out, _ := toOpenAI(t, anthropicWithFields(`"model":"m","stream":true`))
-	opts, ok := out["stream_options"].(map[string]any)
-	if !ok || opts["include_usage"] != true {
-		t.Fatalf("流式请求应当注入 include_usage: %v", out)
-	}
-
+	checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(`"model":"m","stream":true`), base+streamUsage+`}`)
 	// 非流式不注入：多带一个字段就可能让挑剔的上游 400
-	out, _ = toOpenAI(t, anthropicWithFields(`"model":"m"`))
-	if _, ok := out["stream_options"]; ok {
-		t.Fatalf("非流式不该注入 stream_options: %v", out)
-	}
+	checkRequest(t, AnthropicRequestToOpenAI, anthropicWithFields(`"model":"m"`), base+`}`)
 }
 
 func TestAnthropicToOpenAIToolChanges(t *testing.T) {

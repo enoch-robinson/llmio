@@ -18,7 +18,7 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 	})
-	setupErrstageDB(t, up.URL)
+	setupErrstageDB(t, up.URL, syntheticSQLite)
 	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
 	for _, tc := range []struct {
 		name, strategy string

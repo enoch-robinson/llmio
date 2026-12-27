@@ -15,12 +15,10 @@ import (
 func TestDBFileSizeAndBackupCountWAL(t *testing.T) {
 	t.Setenv(models.WALEnv, "true")
 	path := filepath.Join(t.TempDir(), "wal-size.db")
+	t.Cleanup(saveModelDB())
 	models.Init(context.Background(), path)
-	t.Cleanup(func() {
-		if sqlDB, err := models.DB.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	db := models.DB
+	t.Cleanup(func() { closeLogTestDB(t, db) })
 	if !models.WALEnabled() {
 		t.Fatalf("开关打开后库没进 WAL：journal_mode=%q", models.JournalMode)
 	}

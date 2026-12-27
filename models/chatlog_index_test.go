@@ -9,7 +9,7 @@ import (
 
 // deleted_at 恒为 NULL，这条索引会被计划器优先选中（详见 DropChatLogsDeletedAtIndex）。
 func TestFreshDBCreatesNoChatLogsDeletedAtIndex(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	if indexExists(t, DB, "idx_chat_logs_deleted_at") {
 		t.Fatal("新库上又建出了 idx_chat_logs_deleted_at：它会把分析页取数逼成全表扫")
@@ -75,7 +75,7 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 
 // 退化不报错只变慢，用 EXPLAIN QUERY PLAN 钉住。
 func TestChatLogHotPathQueryPlansUseCompositeIndexes(t *testing.T) {
-	openTestDB(t)
+	openFreshTestDB(t)
 
 	cases := []struct {
 		name      string

@@ -369,6 +369,75 @@ func TestPrepareResponsesUngroupedToolsBecomeAdditionalTools(t *testing.T) {
 	requireEqual(t, body["tools"], tools[2:])
 }
 
+func TestPrepareRawNumbersAndFallbacks(t *testing.T) {
+	const numbers = `[9007199254740993,1.2300e-42,1e400]`
+	for chat, input := range map[bool]string{
+		false: `"input":[]`,
+		true:  `"messages":[{"role":"assistant","content":null}]`,
+	} {
+		raw := `{` + input + `,"tools":null,"functions":[{"name":"f","parameters":{"enum":[0],"enum":` + numbers + `},"strict":false}],
+			"tool_choice":null,"function_call":{"name":"f"},"reasoning":null,"reasoning_effort":"high",
+			"text":{"extension":` + numbers + `},"verbosity":"low","response_format":{"type":"json_schema",
+			"json_schema":{"name":"out","schema":{"enum":` + numbers + `},"description":null}}}`
+		got, err := Prepare([]byte(raw), "m", chat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := decodeJSON[map[string]json.RawMessage](t, got)
+		requireEqual(t, string(body["input"]), `[{"role":"developer","tools":[{"name":"f","parameters":{"enum":`+numbers+`},"strict":false,"type":"function"}],"type":"additional_tools"}]`)
+		requireEqual(t, string(body["tool_choice"]), `{"name":"f","type":"function"}`)
+		requireEqual(t, string(body["reasoning"]), `{"effort":"high"}`)
+		requireEqual(t, string(body["text"]), `{"extension":`+numbers+`,"format":{"name":"out","schema":{"enum":`+numbers+`},"type":"json_schema"},"verbosity":"low"}`)
+	}
+}
+
+func TestPrepareClientTierAndDrops(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		dropped bool
+	}{
+		{`null`, false},
+		{`{"include_usage":false}`, false},
+		{`{"include_usage":null}`, true},
+		{`{"include_usage":true,"other":false}`, true},
+	} {
+		raw := `{"messages":[{"role":"user","content":"hi"}],"service_tier":"fast","stream":true,
+			"min_p":0,"seed":null,"stream_options":` + tc.options + `,"multi_agent":false,"max_tokens":0}`
+		body, drops, tier, err := PrepareWithClientTier([]byte(raw), []byte(`{}`), "m", true, "standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"max_tokens", "multi_agent"}
+		if tc.dropped {
+			want = append(want, "stream_options")
+		}
+		requireEqual(t, drops, append(want, "min_p"))
+		requireEqual(t, tier, "default")
+		requireEqual(t, decodePrepared(t, body)["service_tier"], "default")
+	}
+}
+
+func TestPrepareValidationOrder(t *testing.T) {
+	for _, tc := range []struct {
+		fields, want string
+		conflict     bool
+	}{
+		{`"background":1,"service_tier":"fast"`, `invalid field "background": expected boolean`, false},
+		{`"service_tier":"fast","input":null`, `unsupported field "service_tier": only standard speed is allowed`, true},
+		{`"input":null,"tools":1`, `missing field "input"`, false},
+		{`"input":[],"tools":[{"function":{"name":"f","description":1,"strict":1}}],"tool_choice":1`, `invalid field "tools[0].function.description": expected string`, false},
+		{`"input":[],"tool_choice":{"type":""},"reasoning_effort":1`, `missing field "tool_choice.type"`, false},
+		{`"input":[],"reasoning":1,"reasoning_effort":1`, `invalid field "reasoning_effort": expected string`, false},
+		{`"input":[],"text":1,"response_format":{},"verbosity":1`, `unsupported field "response_format": unsupported response format type`, false},
+		{`"input":[],"text":1,"response_format":{"type":"text"},"verbosity":1`, `invalid field "text": expected object`, false},
+	} {
+		body, drops, tier, err := PrepareWithTier([]byte(`{"temperature":0,`+tc.fields+`}`), "m", false, "standard")
+		if err == nil || err.Error() != "planbridge: "+tc.want || TierConflict(err) != tc.conflict || body != nil || drops != nil || tier != "" {
+			t.Errorf("%s: got %s, %v, %q, %v; want only %s", tc.fields, body, drops, tier, err, tc.want)
+		}
+	}
+}
+
 func TestPrepareFunctionsBecomeAdditionalTools(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -14,7 +14,12 @@ import (
 
 func setupPeakHandlerDB(t *testing.T) {
 	t.Helper()
-	setupHandlerDB(t, &models.Config{}, &models.ModelWithProvider{}, &models.Provider{})
+	setupPeakHandlerDBWithMode(t, syntheticSQLite)
+}
+
+func setupPeakHandlerDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.Config{}, &models.ModelWithProvider{}, &models.Provider{})
 	service.InvalidatePeakCalendar()
 	t.Cleanup(service.InvalidatePeakCalendar)
 }
@@ -61,7 +66,7 @@ func TestUpdatePeakCalendarHandler(t *testing.T) {
 }
 
 func TestUpdatePeakCalendarHandlerSaveError(t *testing.T) {
-	setupPeakHandlerDB(t)
+	setupPeakHandlerDBWithMode(t, defaultSQLite)
 	requireNoError(t, models.DB.Exec("DROP TABLE configs").Error)
 	checkAPI(t, UpdatePeakCalendar, http.MethodPut, calendarPath, models.DefaultPeakCalendar(), 500, nil)
 }

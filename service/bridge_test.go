@@ -94,17 +94,24 @@ func TestRestrictRoutesDirectPreference(t *testing.T) {
 		BackupWeightItems: map[uint]int{11: 2},
 	}
 	for _, tc := range []struct {
-		name    string
-		allowed []uint
-		prefer  *bool
-		primary map[uint]int
-		backup  map[uint]int
+		name     string
+		allowed  []uint
+		prefer   *bool
+		noBackup bool
+		primary  map[uint]int
+		backup   map[uint]int
 	}{
 		{
 			name:    "direct backup retains subscription",
 			allowed: []uint{11, 12, 13},
 			primary: map[uint]int{13: 7},
 			backup:  map[uint]int{11: 2},
+		},
+		{
+			name:     "inactive direct cannot displace converter",
+			allowed:  []uint{11, 12, 13},
+			noBackup: true,
+			primary:  map[uint]int{12: 4, 13: 7},
 		},
 		{
 			name:    "denied direct cannot displace converter",
@@ -128,6 +135,9 @@ func TestRestrictRoutesDirectPreference(t *testing.T) {
 			requireNoError(t, err)
 			routes := deepCopyProvidersWithMeta(&meta)
 			routes.preferDirect = tc.prefer
+			if tc.noBackup {
+				routes.BackupWeightItems = nil
+			}
 			requireNoError(t, restrictRoutes(routes, engine.MatchRequest(1, "m"), consts.StyleOpenAI))
 			if !maps.Equal(routes.WeightItems, tc.primary) || !maps.Equal(routes.BackupWeightItems, tc.backup) {
 				t.Fatalf("primary=%v backup=%v", routes.WeightItems, routes.BackupWeightItems)
@@ -186,9 +196,6 @@ func TestBalanceChatBridgeUnsupported(t *testing.T) {
 		_, err := run(t, before, *routes)
 		if err == nil || !strings.Contains(err.Error(), "cannot bridge") || !strings.Contains(err.Error(), "backup providers exhausted") || atomic.LoadInt32(backupCalls) != calls {
 			t.Fatalf("expected bounded exhaustion without POST: %v", err)
-		}
-		if err := FlushLogWriter(t.Context()); err != nil {
-			t.Fatal(err)
 		}
 		if rows := waitChatLogs(t, before.Model, 2); len(rows) != 2 || rows[0].TraceID != rows[1].TraceID || rows[0].Retry != 0 || rows[1].Retry != 0 {
 			t.Fatalf("expected one rejection per route: %+v", rows)

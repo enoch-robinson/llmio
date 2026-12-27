@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/atopos31/llmio/internal/siwc"
 	"github.com/atopos31/llmio/models"
+	"gorm.io/gorm"
 )
 
 const keyEnv = "LLMIO_CREDENTIAL_ENCRYPTION_KEY"
@@ -29,12 +31,12 @@ func checkErr(t *testing.T, err error) {
 	}
 }
 
-func testManager(t *testing.T) *Manager {
+func testManager(t *testing.T, db *gorm.DB) *Manager {
 	t.Helper()
 	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)))
 	t.Setenv(keyEnv+"_FILE", "")
 	t.Setenv(keyEnv+"_PREVIOUS", "")
-	db := managedDB(t, t.TempDir())
+
 	checkErr(t, db.AutoMigrate(&models.Provider{}))
 	m, err := Open(db, true)
 	checkErr(t, err)
@@ -43,7 +45,18 @@ func testManager(t *testing.T) *Manager {
 
 func connectedManager(t *testing.T) *Manager {
 	t.Helper()
-	m := testManager(t)
+	return connectedManagerWithDB(t, managedDB(t, t.TempDir()))
+}
+
+func responseManager(t *testing.T) *Manager {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "response.db") + "?_pragma=synchronous(OFF)"
+	return connectedManagerWithDB(t, openTestDB(t, dsn))
+}
+
+func connectedManagerWithDB(t *testing.T, db *gorm.DB) *Manager {
+	t.Helper()
+	m := testManager(t, db)
 	connect(t, m)
 	old, transport := Default, http.DefaultTransport
 	t.Cleanup(func() { Default, http.DefaultTransport = old, transport })

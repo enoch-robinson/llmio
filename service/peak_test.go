@@ -14,11 +14,12 @@ import (
 	"github.com/atopos31/llmio/models"
 )
 
-func setupPeakDB(t *testing.T) {
+func setupPeakDB(t *testing.T) context.Context {
 	t.Helper()
-	useStatsDB(t, "peak.db", &models.Config{})
+	setupServiceDB(t, &models.Config{})
 	InvalidatePeakCalendar()
 	t.Cleanup(InvalidatePeakCalendar)
+	return t.Context()
 }
 
 func sh(t *testing.T, y int, m time.Month, d, hh, mm int) time.Time {
@@ -98,30 +99,22 @@ func TestIsWorkday(t *testing.T) {
 	}
 	monday := sh(t, 2026, 9, 28, 12, 0)
 	saturday := sh(t, 2026, 10, 3, 12, 0)
-	for _, tc := range []struct {
-		name string
-		cal  models.PeakCalendar
-		at   time.Time
-		want bool
-	}{
-		{"周一工作", regular, monday, true},
-		{"周六休息", regular, saturday, false},
-		{"周日休息", regular, sh(t, 2026, 10, 4, 12, 0), false},
-		{"默认周一工作", models.PeakCalendar{}, monday, true},
-		{"默认周六休息", models.PeakCalendar{}, saturday, false},
-		{"国庆周五放假", overrides, sh(t, 2026, 10, 2, 12, 0), false},
-		{"调休周六上班", overrides, sh(t, 2026, 10, 10, 12, 0), true},
-		{"未知覆盖值回落到星期规则", unknown, monday, true},
-		{"仅周二工作", custom, sh(t, 2026, 9, 29, 12, 0), true},
-		{"仅周二工作时周一休息", custom, monday, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := NewPeakResolver(models.PeakTerms{}, tc.cal)
-			if got := r.IsWorkday(tc.at); got != tc.want {
-				t.Fatalf("IsWorkday(%v) = %v，期望 %v", tc.at, got, tc.want)
-			}
+	check := func(name string, cal models.PeakCalendar, at time.Time, want bool) {
+		t.Run(name, func(t *testing.T) {
+			r := NewPeakResolver(models.PeakTerms{}, cal)
+			requireStat(t, at.String(), r.IsWorkday(at), want)
 		})
 	}
+	check("周一工作", regular, monday, true)
+	check("周六休息", regular, saturday, false)
+	check("周日休息", regular, sh(t, 2026, 10, 4, 12, 0), false)
+	check("默认周一工作", models.PeakCalendar{}, monday, true)
+	check("默认周六休息", models.PeakCalendar{}, saturday, false)
+	check("国庆周五放假", overrides, sh(t, 2026, 10, 2, 12, 0), false)
+	check("调休周六上班", overrides, sh(t, 2026, 10, 10, 12, 0), true)
+	check("未知覆盖值回落到星期规则", unknown, monday, true)
+	check("仅周二工作", custom, sh(t, 2026, 9, 29, 12, 0), true)
+	check("仅周二工作时周一休息", custom, monday, false)
 }
 
 func TestResolvePeriod(t *testing.T) {
@@ -154,38 +147,31 @@ func TestResolvePeriod(t *testing.T) {
 	), plain)
 	monday := sh(t, 2026, 9, 28, 12, 0)
 	saturday := sh(t, 2026, 10, 3, 12, 0)
-	for _, tc := range []struct {
-		name       string
-		r          PeakResolver
-		at         time.Time
-		period     string
-		multiplier float64
-	}{
-		{"跨夜重叠开始", overnight, sh(t, 2026, 9, 28, 22, 0).UTC(), "跨夜", 0.5},
-		{"次日同样优先", overnight, sh(t, 2026, 9, 29, 5, 59).UTC(), "跨夜", 0.5},
-		{"终点回落全天", overnight, sh(t, 2026, 9, 29, 6, 0).UTC(), "全天", 2},
-		{"重叠时首个命中优先", priority, sh(t, 2026, 9, 28, 13, 0), "尖峰", 2},
-		{"午间以外回落标准", priority, sh(t, 2026, 9, 28, 9, 0), "标准", 1},
-		{"凌晨命中夜间", night, sh(t, 2026, 9, 28, 2, 0), "夜间", 0.25},
-		{"正午不命中夜间", night, monday, "", 1},
-		{"周六命中周末优惠", weekend, saturday, "周末优惠", 0.5},
-		{"周一不命中周末优惠", weekend, monday, "", 1},
-		{"周一工作日价", byWorkday, monday, "工作日价", 1},
-		{"周六休息日价", byWorkday, saturday, "休息日价", 0.5},
-		{"跳过非法起点", badStart, monday, "好东西", 1.5},
-		{"跳过非法终点", badEnd, monday, "正常", 1.5},
-		{"无时段", NewPeakResolver(enabledPeakTerms(), plain), monday, "", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := tc.r.ResolvePeriod(tc.at)
-			requireStat(t, "时段缺失", p == nil, tc.period == "")
+	check := func(name string, r PeakResolver, at time.Time, period string, multiplier float64) {
+		t.Run(name, func(t *testing.T) {
+			p := r.ResolvePeriod(at)
+			requireStat(t, "时段缺失", p == nil, period == "")
 			if p != nil {
-				requireStat(t, "时段", p.Name, tc.period)
-				requireStat(t, "乘数", p.Multiplier, tc.multiplier)
+				requireStat(t, "时段", p.Name, period)
+				requireStat(t, "乘数", p.Multiplier, multiplier)
 			}
-			checkPeakPrice(t, tc.r, tc.at, tc.multiplier, tc.period)
+			checkPeakPrice(t, r, at, multiplier, period)
 		})
 	}
+	check("跨夜重叠开始", overnight, sh(t, 2026, 9, 28, 22, 0).UTC(), "跨夜", 0.5)
+	check("次日同样优先", overnight, sh(t, 2026, 9, 29, 5, 59).UTC(), "跨夜", 0.5)
+	check("终点回落全天", overnight, sh(t, 2026, 9, 29, 6, 0).UTC(), "全天", 2)
+	check("重叠时首个命中优先", priority, sh(t, 2026, 9, 28, 13, 0), "尖峰", 2)
+	check("午间以外回落标准", priority, sh(t, 2026, 9, 28, 9, 0), "标准", 1)
+	check("凌晨命中夜间", night, sh(t, 2026, 9, 28, 2, 0), "夜间", 0.25)
+	check("正午不命中夜间", night, monday, "", 1)
+	check("周六命中周末优惠", weekend, saturday, "周末优惠", 0.5)
+	check("周一不命中周末优惠", weekend, monday, "", 1)
+	check("周一工作日价", byWorkday, monday, "工作日价", 1)
+	check("周六休息日价", byWorkday, saturday, "休息日价", 0.5)
+	check("跳过非法起点", badStart, monday, "好东西", 1.5)
+	check("跳过非法终点", badEnd, monday, "正常", 1.5)
+	check("无时段", NewPeakResolver(enabledPeakTerms(), plain), monday, "", 1)
 }
 
 func checkPeakPrice(t *testing.T, r PeakResolver, at time.Time, multiplier float64, period string) {
@@ -203,32 +189,23 @@ func TestResolveMultiplier(t *testing.T) {
 	night := enabledPeakTerms(nightDiscount())
 	off := night
 	off.Enabled = false
-	allDay := enabledPeakTerms(models.PeakPeriod{Name: "全天", Start: "00:00", End: "24:00", Multiplier: 2})
+	allDay := allDayTerms("全天", 2)
 	early := sh(t, 2026, 9, 28, 2, 0)
 	noon := sh(t, 2026, 9, 28, 12, 0)
 
 	at := time.Date(2026, 9, 27, 18, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name   string
-		terms  models.PeakTerms
-		zone   string
-		at     time.Time
-		multi  float64
-		period string
-	}{
-		{"启用且命中", night, "", early, 0.25, "夜间"},
-		{"启用但未命中回落基础价", night, "", noon, 1, ""},
-		{"未启用时恒为基础价", off, "", early, 1, ""},
-		{"上海次日凌晨命中", night, "Asia/Shanghai", at, 0.25, "夜间"},
-		{"同一时刻 UTC 不命中", night, "UTC", at, 1, ""},
-
-		{"未知时区不阻断判定", allDay, "Not/AZone", noon, 2, "全天"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := NewPeakResolver(tc.terms, models.PeakCalendar{Timezone: tc.zone})
-			checkPeakPrice(t, r, tc.at, tc.multi, tc.period)
+	check := func(name string, terms models.PeakTerms, zone string, at time.Time, multi float64, period string) {
+		t.Run(name, func(t *testing.T) {
+			r := NewPeakResolver(terms, models.PeakCalendar{Timezone: zone})
+			checkPeakPrice(t, r, at, multi, period)
 		})
 	}
+	check("启用且命中", night, "", early, 0.25, "夜间")
+	check("启用但未命中回落基础价", night, "", noon, 1, "")
+	check("未启用时恒为基础价", off, "", early, 1, "")
+	check("上海次日凌晨命中", night, "Asia/Shanghai", at, 0.25, "夜间")
+	check("同一时刻 UTC 不命中", night, "UTC", at, 1, "")
+	check("未知时区不阻断判定", allDay, "Not/AZone", noon, 2, "全天")
 }
 
 func TestTzLocationCache(t *testing.T) {
@@ -245,9 +222,7 @@ func TestTzLocationCache(t *testing.T) {
 
 func TestResolverReturnsBothHalves(t *testing.T) {
 	t.Parallel()
-	terms := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
-		{Name: "夜间", Start: "00:00", End: "08:00", Multiplier: 0.25},
-	}}
+	terms := enabledPeakTerms(models.PeakPeriod{Name: "夜间", Start: "00:00", End: "08:00", Multiplier: 0.25})
 	cal := models.PeakCalendar{Timezone: "UTC", Weekdays: []int{6}}
 	r := NewPeakResolver(terms, cal)
 
@@ -257,58 +232,42 @@ func TestResolverReturnsBothHalves(t *testing.T) {
 
 func TestApplyPeakMultiplier(t *testing.T) {
 	t.Parallel()
-	type prices struct {
-		input, cacheRead, output float64
-	}
-	for _, tc := range []struct {
-		name       string
-		base       prices
-		multiplier float64
-		want       prices
-	}{
-		{"乘数为 1 时原值返回", prices{1, 2, 3}, 1, prices{1, 2, 3}},
-		{"打折", prices{4, 2, 8}, 0.25, prices{1, 0.5, 2}},
-		{"加价", prices{2, 3, 4}, 2, prices{4, 6, 8}},
-		{"乘数为 0 时归零", prices{5, 5, 5}, 0, prices{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			i, c, o := ApplyPeakMultiplier(tc.base.input, tc.base.cacheRead, tc.base.output, tc.multiplier)
-			got := prices{i, c, o}
-			if got != tc.want {
-				t.Fatalf("%+v × %v = %+v，期望 %+v", tc.base, tc.multiplier, got, tc.want)
-			}
+	check := func(name string, base [3]float64, multiplier float64, want [3]float64) {
+		t.Run(name, func(t *testing.T) {
+			i, c, o := ApplyPeakMultiplier(base[0], base[1], base[2], multiplier)
+			requireStat(t, name, [3]float64{i, c, o}, want)
 		})
 	}
+	check("乘数为 1 时原值返回", [3]float64{1, 2, 3}, 1, [3]float64{1, 2, 3})
+	check("打折", [3]float64{4, 2, 8}, 0.25, [3]float64{1, 0.5, 2})
+	check("加价", [3]float64{2, 3, 4}, 2, [3]float64{4, 6, 8})
+	check("乘数为 0 时归零", [3]float64{5, 5, 5}, 0, [3]float64{})
 }
 
 func TestGetPeakCalendarDefaultsWhenAbsent(t *testing.T) {
-	for _, tc := range []struct {
-		name, value, zone string
-	}{
-		{"未配置", "", "Asia/Shanghai"},
-		{"配置损坏", "{not json", "Asia/Shanghai"},
-		{"仅有空白", "   ", "Asia/Shanghai"},
-		{"旧配置缺少覆盖表", `{"timezone":"UTC"}`, "UTC"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setupPeakDB(t)
-			if tc.value != "" {
-				requireNoError(t, models.DB.Create(&models.Config{Key: models.KeyPeakCalendar, Value: tc.value}).Error)
+	check := func(name, value, zone string) {
+		t.Run(name, func(t *testing.T) {
+			ctx := setupPeakDB(t)
+			if value != "" {
+				requireNoError(t, models.DB.Create(&models.Config{Key: models.KeyPeakCalendar, Value: value}).Error)
 				InvalidatePeakCalendar()
 			}
-			cfg := GetPeakCalendar(t.Context())
-			requireStat(t, "时区", cfg.Timezone, tc.zone)
+			cfg := GetPeakCalendar(ctx)
+			requireStat(t, "时区", cfg.Timezone, zone)
 			requireStat(t, "覆盖表缺失", cfg.DateOverrides == nil, false)
-			if tc.zone == "Asia/Shanghai" {
+			if zone == "Asia/Shanghai" {
 				requireStat(t, "默认工作日", cfg.Weekdays, []int{1, 2, 3, 4, 5})
 			}
 		})
 	}
+	check("未配置", "", "Asia/Shanghai")
+	check("配置损坏", "{not json", "Asia/Shanghai")
+	check("仅有空白", "   ", "Asia/Shanghai")
+	check("旧配置缺少覆盖表", `{"timezone":"UTC"}`, "UTC")
 }
 
 func TestSavePeakCalendarCreatesThenUpdates(t *testing.T) {
-	setupPeakDB(t)
-	ctx := t.Context()
+	ctx := setupPeakDB(t)
 
 	cfg := models.DefaultPeakCalendar()
 	cfg.Weekdays = []int{1, 2, 3, 4, 5, 6}
@@ -334,8 +293,7 @@ func TestSavePeakCalendarNormalizesNilOverrides(t *testing.T) {
 }
 
 func TestInvalidatePeakCalendarForcesReload(t *testing.T) {
-	setupPeakDB(t)
-	ctx := t.Context()
+	ctx := setupPeakDB(t)
 
 	requireStat(t, "初始时区", GetPeakCalendar(ctx).Timezone, "Asia/Shanghai")
 	cfg := models.DefaultPeakCalendar()
@@ -407,30 +365,23 @@ func TestPreviewScheduleSegments(t *testing.T) {
 		multiplier float64
 		workday    bool
 	}
-	for _, tc := range []struct {
-		name  string
-		terms models.PeakTerms
-		start time.Time
-		days  int
-		want  []segment
-	}{
-		{"昼夜", split, monday, 1, []segment{{8, "夜间", 0.25, true}, {16, "白天", 1, true}}},
-		{"周末合并", allDay, sh(t, 2026, 10, 3, 0, 0), 3, []segment{{48, "全天", 1, false}, {24, "全天", 1, true}}},
-		{"周日到周一", allDay, sh(t, 2026, 10, 4, 0, 0), 2, []segment{{24, "全天", 1, false}, {24, "全天", 1, true}}},
-		{"零天按一天", enabledPeakTerms(), monday, 0, []segment{{24, "", 1, true}}},
-		{"禁用按基础价", models.PeakTerms{}, monday, 1, []segment{{24, "", 1, true}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := PreviewSchedule(NewPeakResolver(tc.terms, cal), tc.start, tc.days)
-			requireStat(t, "分段数", len(got), len(tc.want))
-			start := tc.start.UnixMilli()
-			for i, seg := range tc.want {
-				end := start + (time.Duration(seg.hours) * time.Hour).Milliseconds()
-				requireStat(t, seg.period, got[i], SchedulePoint{start, end, seg.period, seg.multiplier, seg.workday})
-				start = end
+	check := func(name string, terms models.PeakTerms, start time.Time, days int, want []segment) {
+		t.Run(name, func(t *testing.T) {
+			got := PreviewSchedule(NewPeakResolver(terms, cal), start, days)
+			requireStat(t, "分段数", len(got), len(want))
+			from := start.UnixMilli()
+			for i, seg := range want {
+				end := from + (time.Duration(seg.hours) * time.Hour).Milliseconds()
+				requireStat(t, seg.period, got[i], SchedulePoint{from, end, seg.period, seg.multiplier, seg.workday})
+				from = end
 			}
 		})
 	}
+	check("昼夜", split, monday, 1, []segment{{8, "夜间", 0.25, true}, {16, "白天", 1, true}})
+	check("周末合并", allDay, sh(t, 2026, 10, 3, 0, 0), 3, []segment{{48, "全天", 1, false}, {24, "全天", 1, true}})
+	check("周日到周一", allDay, sh(t, 2026, 10, 4, 0, 0), 2, []segment{{24, "全天", 1, false}, {24, "全天", 1, true}})
+	check("零天按一天", enabledPeakTerms(), monday, 0, []segment{{24, "", 1, true}})
+	check("禁用按基础价", models.PeakTerms{}, monday, 1, []segment{{24, "", 1, true}})
 }
 
 func TestPreviewScheduleDST(t *testing.T) {
@@ -438,19 +389,16 @@ func TestPreviewScheduleDST(t *testing.T) {
 	loc, err := time.LoadLocation("America/New_York")
 	requireNoError(t, err)
 	r := NewPeakResolver(allDayTerms("全天", 1), models.PeakCalendar{Timezone: loc.String()})
-	for _, tc := range []struct {
-		month      time.Month
-		day, hours int
-	}{
-		{time.March, 8, 23},
-		{time.November, 1, 25},
-	} {
-		start := time.Date(2026, tc.month, tc.day, 0, 0, 0, 0, loc)
-		end := start.Add(time.Duration(tc.hours) * time.Hour)
-		requireStat(t, tc.month.String(), PreviewSchedule(r, start, 1), []SchedulePoint{
+	check := func(month time.Month, day, hours int) {
+		t.Helper()
+		start := time.Date(2026, month, day, 0, 0, 0, 0, loc)
+		end := start.Add(time.Duration(hours) * time.Hour)
+		requireStat(t, month.String(), PreviewSchedule(r, start, 1), []SchedulePoint{
 			{Start: start.UnixMilli(), End: end.UnixMilli(), Period: "全天", Multiplier: 1},
 		})
 	}
+	check(time.March, 8, 23)
+	check(time.November, 1, 25)
 }
 
 func TestToDateOverrides(t *testing.T) {
@@ -477,8 +425,7 @@ func holidayFixture(_ context.Context, year int) ([]models.HolidayDay, string, e
 }
 
 func TestSyncHolidaysMergesAndReplacesByYear(t *testing.T) {
-	setupPeakDB(t)
-	ctx := t.Context()
+	ctx := setupPeakDB(t)
 
 	cfg := models.DefaultPeakCalendar()
 	cfg.DateOverrides = map[string]string{
@@ -537,12 +484,8 @@ func TestSyncHolidaysNilFetcherUsesDefault(t *testing.T) {
 
 	cfg, count, err := SyncHolidays(ctx, 2026, nil)
 	requireNoError(t, err)
-	if count == 0 {
-		t.Fatal("应同步出条目")
-	}
-	if cfg.DateOverrides["2026-10-10"] != models.DateOverrideWork {
-		t.Fatalf("调休日未写入：%v", cfg.DateOverrides)
-	}
+	requireStat(t, "同步出条目", count != 0, true)
+	requireStat(t, "调休日", cfg.DateOverrides["2026-10-10"], models.DateOverrideWork)
 }
 
 func TestEmbeddedHolidayYears(t *testing.T) {
@@ -589,9 +532,14 @@ func withHolidaySources(t *testing.T, urls ...string) {
 
 func serveHolidayResponse(t *testing.T, body string) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveHolidaySource(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(body))
-	}))
+	})
+}
+
+func serveHolidaySource(t *testing.T, handle http.HandlerFunc) {
+	t.Helper()
+	srv := httptest.NewServer(handle)
 	t.Cleanup(srv.Close)
 	withHolidaySources(t, srv.URL+"/%d.json")
 }
@@ -620,12 +568,9 @@ const holidayTestPayload = `{"year":2026,"days":[
 
 func TestFetchHolidaysFromRemote(t *testing.T) {
 	var got holidayResponse
-	if err := json.Unmarshal([]byte(holidayTestPayload), &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got.Year != 2026 || len(got.Days) != 2 {
-		t.Fatalf("解析结果不符：%+v", got)
-	}
+	requireNoError(t, json.Unmarshal([]byte(holidayTestPayload), &got))
+	requireStat(t, "年份", got.Year, 2026)
+	requireStat(t, "条数", len(got.Days), 2)
 	overrides := models.ToDateOverrides(got.Days)
 	if overrides["2026-01-01"] != models.DateOverrideRest || overrides["2026-01-04"] != models.DateOverrideWork {
 		t.Fatalf("转换结果不符：%v", overrides)
@@ -633,29 +578,21 @@ func TestFetchHolidaysFromRemote(t *testing.T) {
 }
 
 func TestFetchHolidaysFromRemoteEndToEnd(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveHolidaySource(t, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/2026.json") {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(holidayTestPayload))
-	}))
-	defer srv.Close()
-
-	withHolidaySources(t, srv.URL+"/%d.json")
+	})
 
 	days, source, err := FetchHolidaysFromRemote(t.Context(), 2026)
 	requireNoError(t, err)
-	if len(days) != 2 {
-		t.Fatalf("应解析出 2 条，实得 %d", len(days))
-	}
-	if days[0].Date != "2026-01-01" || !days[0].IsOffDay {
-		t.Fatalf("首条不符：%+v", days[0])
-	}
-	if source == "" {
-		t.Fatal("应回传数据来源")
-	}
+	requireStat(t, "远端条数", len(days), 2)
+	requireStat(t, "首条日期", days[0].Date, "2026-01-01")
+	requireStat(t, "首条放假", days[0].IsOffDay, true)
+	requireStat(t, "回传数据来源", source != "", true)
 
 	if _, _, err := FetchHolidaysFromRemote(t.Context(), 1999); err == nil {
 		t.Fatal("非 200 响应应报错")
@@ -663,31 +600,23 @@ func TestFetchHolidaysFromRemoteEndToEnd(t *testing.T) {
 }
 
 func TestFetchHolidaysFromRemoteRejectsInvalidBody(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{"非 JSON 响应", `<html>not json</html>`},
-
-		{"空 days", `{"year":2026,"days":[]}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			serveHolidayResponse(t, tc.body)
+	check := func(name, body string) {
+		t.Run(name, func(t *testing.T) {
+			serveHolidayResponse(t, body)
 			if _, _, err := FetchHolidaysFromRemote(t.Context(), 2026); err == nil {
-				t.Fatalf("响应 %q 应报错", tc.body)
+				t.Fatalf("响应 %q 应报错", body)
 			}
 		})
 	}
+	check("非 JSON 响应", `<html>not json</html>`)
+	check("空 days", `{"year":2026,"days":[]}`)
 }
 
 func TestFetchHolidaysFromRemoteContextCancelled(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveHolidaySource(t, func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)
 		_, _ = w.Write([]byte(`{"year":2026,"days":[{"date":"2026-01-01","isOffDay":true}]}`))
-	}))
-	defer srv.Close()
-
-	withHolidaySources(t, srv.URL+"/%d.json")
+	})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // 立即取消
@@ -699,32 +628,23 @@ func TestFetchHolidaysFromRemoteContextCancelled(t *testing.T) {
 
 func TestDefaultPeakTermsMatchesDeepSeek(t *testing.T) {
 	terms := models.DefaultPeakTerms()
-	if terms.Enabled {
-		t.Fatal("模板必须保持默认关闭")
-	}
+	requireStat(t, "模板默认关闭", terms.Enabled, false)
 
 	terms.Enabled = true
 	r := NewPeakResolver(terms, models.DefaultPeakCalendar())
 
-	cases := []struct {
-		name   string
-		at     time.Time
-		multi  float64
-		period string
-	}{
-		{"工作日上午峰时", sh(t, 2026, 10, 21, 10, 0), 2, "峰时·上午"}, // 周三
-		{"工作日下午峰时", sh(t, 2026, 10, 21, 15, 0), 2, "峰时·下午"}, // 周三
-		{"工作日午间空档落谷时", sh(t, 2026, 10, 21, 13, 0), 1, "谷时"}, // 12:00–14:00 不在两个峰时窗内
-		{"工作日傍晚落谷时", sh(t, 2026, 10, 21, 18, 30), 1, "谷时"},
-		{"工作日凌晨落谷时", sh(t, 2026, 10, 21, 3, 0), 1, "谷时"},
-		{"周末白天落谷时", sh(t, 2026, 10, 24, 10, 0), 1, "谷时"}, // 周六
-		{"周末深夜落谷时", sh(t, 2026, 10, 25, 2, 0), 1, "谷时"},  // 周日
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			checkPeakPrice(t, r, tc.at, tc.multi, tc.period)
+	check := func(name string, at time.Time, multi float64, period string) {
+		t.Run(name, func(t *testing.T) {
+			checkPeakPrice(t, r, at, multi, period)
 		})
 	}
+	check("工作日上午峰时", sh(t, 2026, 10, 21, 10, 0), 2, "峰时·上午") // 周三
+	check("工作日下午峰时", sh(t, 2026, 10, 21, 15, 0), 2, "峰时·下午") // 周三
+	check("工作日午间空档落谷时", sh(t, 2026, 10, 21, 13, 0), 1, "谷时") // 12:00–14:00 不在两个峰时窗内
+	check("工作日傍晚落谷时", sh(t, 2026, 10, 21, 18, 30), 1, "谷时")
+	check("工作日凌晨落谷时", sh(t, 2026, 10, 21, 3, 0), 1, "谷时")
+	check("周末白天落谷时", sh(t, 2026, 10, 24, 10, 0), 1, "谷时") // 周六
+	check("周末深夜落谷时", sh(t, 2026, 10, 25, 2, 0), 1, "谷时")  // 周日
 	t.Run("法定节假日全天落谷时（日期覆盖）", func(t *testing.T) {
 		cal := models.DefaultPeakCalendar()
 		cal.DateOverrides["2026-10-21"] = models.DateOverrideRest

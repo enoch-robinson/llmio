@@ -67,7 +67,7 @@ func TestParsedOCRBoxCopies(t *testing.T) {
 			}
 			out, err := p.Inspect(t.Context(), []byte(raw))
 			if tc.action == "observe" {
-				if err != nil || calls.Load() != 0 || string(out) != raw || p.Masked != 0 || len(p.propagate) != 0 {
+				if err != nil || calls.Load() != 0 || string(out) != raw || p.Masked != 0 || len(p.copies) != 0 {
 					t.Fatal("observe-only request changed", err, calls.Load(), p.Masked)
 				}
 				return
@@ -94,15 +94,15 @@ func TestParsedOCRBoxCopies(t *testing.T) {
 				}
 			}
 			if tc.action == "mask" {
-				if p.Masked != 2 || p.Counts["TOKEN"] != 1 || p.propagate[value] != "MIXED" || len(p.values) != 0 {
-					t.Fatal(p.Masked, p.Counts, p.propagate, p.values)
+				if p.Masked != 2 || p.Counts["TOKEN"] != 1 || p.copies[value].alias != "MIXED" || len(p.values) != 0 {
+					t.Fatal(p.Masked, p.Counts, p.copies, p.values)
 				}
 				checked, err := p.Recheck(t.Context(), out, "", 1, "m")
 				if err != nil || !bytes.Equal(checked, out) || calls.Load() != 1 {
 					t.Fatal("recheck changed image or repeated OCR", err, calls.Load())
 				}
-			} else if p.Masked != 0 || len(p.propagate) != 0 || len(p.values) != 0 {
-				t.Fatal("non-mask propagated", p.Masked, p.propagate, p.values)
+			} else if p.Masked != 0 || len(p.copies) != 0 || len(p.values) != 0 {
+				t.Fatal("non-mask propagated", p.Masked, p.copies, p.values)
 			} else if tc.action == "allow" {
 				if p.Warned != 0 || len(p.Counts) != 0 {
 					t.Fatal("exception ignored", p.Warned, p.Counts)

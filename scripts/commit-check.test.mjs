@@ -84,6 +84,33 @@ function fixture(t) {
   return { cwd, env, git, check, write, tool, web, commit, options }
 }
 
+test('local CI overlaps independent checks and requires both before building', t => {
+  const { cwd, options, tool } = fixture(t)
+  const ci = fileURLToPath(new URL('./ci.sh', script))
+  tool('bun', `await_file() {
+    for delay in 0.01 0.02 0.04 0.08 0.16 0.32 0.64; do test -f "$1" && return; sleep "$delay"; done
+    exit 9
+  }
+  case "$4" in
+    test:coverage) touch testing; await_file bundle; exit "$WEB_STATUS" ;;
+    build) await_file testing; touch bundle ;;
+  esac`)
+  tool('make', 'if [ "$1" = cover ]; then test -f vetted || exit 9; exit "$GO_STATUS"; fi')
+  tool('go', 'case "$1" in vet) test -f bundle && touch vetted ;; build) touch binary ;; esac')
+  for (const [WEB_STATUS, GO_STATUS] of [['0', '0'], ['7', '0'], ['0', '8']]) {
+    for (const file of ['testing', 'bundle', 'vetted', 'binary']) rmSync(join(cwd, file), { force: true })
+    const run = spawnSync('bash', [ci], { ...options, timeout: 5000, env: { ...options.env, WEB_STATUS, GO_STATUS } })
+    assert.ifError(run.error)
+    const ok = WEB_STATUS === '0' && GO_STATUS === '0'
+    assert.equal(run.status === 0, ok, run.stderr)
+    assert.equal(existsSync(join(cwd, 'binary')), ok)
+    const rows = readFileSync(join(cwd, '.artifacts/checks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+    assert.equal(rows.find(row => row.check === 'web-tests')?.exit, Number(WEB_STATUS))
+    assert.equal(rows.find(row => row.check === 'go-tests')?.exit, Number(GO_STATUS))
+    assert.equal(rows.length, ok ? 8 : 7)
+  }
+})
+
 test('import without process.argv[1] does not start a check', t => {
   const { options } = fixture(t)
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `await import('${script.href}')`], options)

@@ -123,37 +123,69 @@ func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
 	return true
 }
 
-// The supplied key must already be owned by the plan. A single expanded
-// mask wins, irrespective of policy order or where a copy was found.
-func (p *Plan) recordCopyScope(value string, focused bool) {
-	if p.bounded == nil {
-		p.bounded = make(map[string]bool)
+type copyRule struct {
+	tag, alias string
+	scope      copyScope
+}
+
+type copyScope uint8
+
+const (
+	copyDerived copyScope = iota
+	copyFocused
+	copyExpanded
+)
+
+// A single expanded mask wins, irrespective of policy order or where a copy was found.
+func (r *copyRule) include(focused bool) {
+	if !focused {
+		r.scope = copyExpanded
+	} else if r.scope == copyDerived {
+		r.scope = copyFocused
 	}
-	if prior, ok := p.bounded[value]; !ok || prior && !focused {
-		p.bounded[value] = focused
+}
+
+type copyIndex struct {
+	copies   map[string]copyRule
+	shortest int
+	suffix   string
+}
+
+// During propagation the dictionary can grow when overlapping spans merge.
+// Any match needs both enough bytes and the suffix shared by every literal.
+func (d *copyIndex) setCopy(owned string, rule copyRule) {
+	if d.copies == nil {
+		d.copies = make(map[string]copyRule)
+		d.shortest = len(owned)
+		d.suffix = owned[max(0, len(owned)-4):]
+	} else {
+		d.shortest = min(d.shortest, len(owned))
+		for !strings.HasSuffix(owned, d.suffix) {
+			d.suffix = d.suffix[1:]
+		}
 	}
+	d.copies[owned] = rule
+}
+
+func (d *copyIndex) excludes(text string) bool {
+	return len(text) < d.shortest || !strings.Contains(text, d.suffix)
 }
 
 func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
-	if p.propagate == nil {
-		p.propagate = make(map[string]string)
+	prev := p.copies[value]
+	rule := prev
+	if rule.alias != "" && rule.alias != kind {
+		kind = "MIXED"
 	}
-	if prev := p.propagate[value]; prev != "" {
-		if !focused && p.bounded[value] {
-			p.bounded[strings.Clone(value)] = false
-		}
-		if prev != kind {
-			p.propagate[value] = "MIXED"
-		}
-		return
+	rule.alias = kind
+	rule.include(focused)
+	if rule != prev {
+		p.setCopy(strings.Clone(value), rule)
 	}
-	value = strings.Clone(value)
-	p.propagate[value] = kind
-	p.recordCopyScope(value, focused)
 }
 
-func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
-	if len(s.plan.propagate) == 0 || s.projection || s.plan.propagate[v] != kind || kind == "MIXED" {
+func (s *scanner) exemptKnown(v, kind, alias string, start, end int) bool {
+	if s.projection || alias != kind || kind == "MIXED" {
 		return false
 	}
 	key := fieldMatch{s.exactPath(start, end), kind, v}

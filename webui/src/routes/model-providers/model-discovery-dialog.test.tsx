@@ -4,7 +4,7 @@ import { useState } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { apiRequest, createModel, updateModel, type Model, type ModelDiscovery } from "@/lib/api"
-import { advanceTime as advance, deferNext } from "@/test/async"
+import { advanceTime as advance, deferNext, runDebounced } from "@/test/async"
 import { model as makeModel } from "@/test/routing-fixtures"
 import { ModelFormDialog } from "@/routes/model-providers/model-dialogs"
 import { createModelEditSchema, emptyModelForm, useModelEditor } from "@/routes/model-providers/use-model-editor"
@@ -71,6 +71,8 @@ async function openDialog(initial: Model | null = null) {
       await advance(400)
     }
 
+    const previewAndResume = (name: string) => runDebounced(400, () => change("名称", name))
+
     async function submitCreate() {
       await click("创建")
       await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
@@ -83,7 +85,7 @@ async function openDialog(initial: Model | null = null) {
       return update.mock.calls[0]
     }
 
-    return { user, dialog, field, button, combo, click, change, expand, choose, preview, submitCreate, submitUpdate }
+    return { user, dialog, field, button, combo, click, change, expand, choose, preview, previewAndResume, submitCreate, submitUpdate }
   }
   const form = await open(initial ? "编辑模型" : "添加模型")
   return { ...form, reopen: () => open("编辑模型") }
@@ -230,8 +232,8 @@ describe("模型表单 · 公开元数据", () => {
   })
 
   it("公开元数据已折叠时校验失败会自动展开并显示错误", async () => {
-    const { user, dialog, field, expand, click } = await openDialog()
-    await user.type(field("名称"), "gpt-new")
+    const { user, dialog, field, change, expand, click } = await openDialog()
+    change("名称", "gpt-new")
     const trigger = await expand()
     await user.type(field("上下文上限"), "0")
     await user.click(trigger)
@@ -252,16 +254,16 @@ describe("模型表单 · 公开元数据", () => {
   })
 
   it("创建时接受科学计数法输入的合法极小价格", async () => {
-    const { user, field, expand, submitCreate } = await newModel()
-    await user.type(field("名称"), "gpt-new")
+    const { user, field, change, expand, submitCreate } = await newModel()
+    change("名称", "gpt-new")
     await expand()
     await user.type(field("输入价格"), "1e-7")
     expect((await submitCreate()).discovery).toEqual({ input_price: 1e-7 })
   })
 
   it("只填默认推理等级而不选等级时本地拦截", async () => {
-    const { user, field, dialog, expand, choose, click } = await openDialog()
-    await user.type(field("名称"), "gpt-new")
+    const { change, dialog, expand, choose, click } = await openDialog()
+    change("名称", "gpt-new")
     await expand()
     await choose("默认推理等级", "high")
     await click("创建")
@@ -386,22 +388,22 @@ describe("模型表单 · 公开元数据", () => {
       reasoning: false,
       reasoning_efforts: ["low"],
     })
-    const { user, dialog, field, submitCreate, reopen } = await newModel("unknown-model")
-    await user.type(field("名称"), "unknown-model")
+    const { user, dialog, previewAndResume, submitCreate, reopen } = await newModel("unknown-model")
+    await previewAndResume("unknown-model")
     expect(await dialog.findByText(/未找到该模型的公开目录参考/, {}, { timeout: 1500 })).toBeVisible()
     expect((await submitCreate()).name).toBe("unknown-model")
     const reopened = await reopen()
     const name = reopened.field("名称")
     await user.clear(name)
-    await user.type(name, "restricted-model")
+    await reopened.previewAndResume("restricted-model")
     expect(await reopened.dialog.findByText(/推理能力：不支持/, {}, { timeout: 1500 })).toBeVisible()
     expect(reopened.dialog.queryByText(/可选推理等级：/)).not.toBeInTheDocument()
   })
 
   it("未命中可靠等级时保留全部手填等级且不显示自定义切换", async () => {
     request.mockResolvedValue(notFound)
-    const { user, dialog, field, expand, button } = await openDialog()
-    await user.type(field("名称"), "custom-model")
+    const { dialog, previewAndResume, expand, button } = await openDialog()
+    await previewAndResume("custom-model")
     expect(await dialog.findByText(/未找到该模型的公开目录参考/, {}, { timeout: 1500 })).toBeVisible()
     await expand()
     for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
@@ -480,8 +482,8 @@ describe("模型表单 · 公开元数据", () => {
     { name: "empty-model", result: { matched: true, source: "models.dev", model: "empty-model" }, text: /没有可展示的公开字段/ },
   ])("$name 显示独立提示，不混同为未找到", async ({ name, result, text }) => {
     request.mockResolvedValue(result)
-    const { user, field, dialog } = await openDialog()
-    await user.type(field("名称"), name)
+    const { previewAndResume, dialog } = await openDialog()
+    await previewAndResume(name)
     expect(await dialog.findByText(text, {}, { timeout: 1500 })).toBeVisible()
     expect(dialog.queryByText(/未找到该模型的公开目录参考/)).not.toBeInTheDocument()
   })

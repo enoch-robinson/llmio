@@ -35,8 +35,7 @@ type Plan struct {
 	RouteDuration             time.Duration
 	ProviderID, AssociationID uint
 	scoped                    bool
-	propagate                 map[string]string // decoded aliases and field exceptions, for same-value masking
-	bounded                   map[string]bool   // true only when all masking sources require word boundaries
+
 	*Engine
 	Key                                         uint
 	Enforce, Store, RestoreText, OCR            bool
@@ -50,22 +49,21 @@ type Plan struct {
 	Trace                                       string
 	salt                                        [32]byte
 	values                                      map[string]secret
-	known                                       map[string]string
-	sensitive                                   map[string]bool
-	displayValues                               map[string]bool // committed log findings, never used by request scans
-	sensitiveBytes, work                        int
-	active                                      map[string]secret
-	size                                        int
-	pixels                                      int
-	safeImages                                  map[string]bool
+	copyIndex
+	sensitive            map[string]bool
+	displayValues        map[string]bool // committed log findings, never used by request scans
+	sensitiveBytes, work int
+	active               map[string]secret
+	size                 int
+	pixels               int
+	safeImages           map[string]bool
 }
 type patch struct {
 	start, end int
-	value      []byte
+	value      string
 }
 
-func patchedSize(raw []byte, edits []patch) int {
-	size := len(raw)
+func patchedSize(size int, edits []patch) int {
 	for _, m := range edits {
 		size += len(m.value) - (m.end - m.start)
 	}
@@ -76,7 +74,19 @@ func apply(raw []byte, edits []patch) ([]byte, error) {
 	if len(edits) == 0 {
 		return raw, nil
 	}
-	size := patchedSize(raw, edits)
+	return patchBytes(view(raw), edits)
+}
+
+func applyText(raw string, edits []patch) (string, error) {
+	if len(edits) == 0 {
+		return raw, nil
+	}
+	out, err := patchBytes(raw, edits)
+	return view(out), err
+}
+
+func patchBytes(raw string, edits []patch) ([]byte, error) {
+	size := patchedSize(len(raw), edits)
 	if size > maxBody || size < 0 {
 		return nil, Limit
 	}
@@ -93,27 +103,23 @@ func apply(raw []byte, edits []patch) ([]byte, error) {
 	return append(out, raw[pos:]...), nil
 }
 
-// The view never outlives the immutable request bytes. Values retained for
-// response processing are separately cloned, including dictionary keys.
+// The backing bytes must remain immutable while a view is in use. Values
+// retained from request buffers are separately cloned, including dictionary keys.
 func view(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
 func (s *scanner) tag(m match, v string) (string, error) {
 	if s.projection || s.recheck {
 		return "[REDACTED]", nil
 	}
 	p, kind := s.plan, m.kind
-	if p.propagate[v] == "MIXED" {
+	rule := p.copies[v]
+	if rule.alias == "MIXED" {
 		kind, m.exact = "MIXED", 0
 	}
-	if p.values == nil {
-		rand.Read(p.salt[:])
-		p.values = make(map[string]secret)
-		p.known = make(map[string]string)
-	}
-	tag := p.known[v]
+	tag := rule.tag
 	if tag != "" {
 		prev := p.values[tag]
 		v = prev.Value
-		if prev.Kind != kind || (!s.knownOnly && prev.exact != m.exact) {
+		if prev.Kind != kind || !s.knownOnly && prev.exact != m.exact {
 			if prev.Kind != kind {
 				prev.Kind = "MIXED"
 			}
@@ -124,12 +130,14 @@ func (s *scanner) tag(m match, v string) (string, error) {
 			p.values[tag] = prev
 		}
 	} else {
-		exact := m.exact
+		if p.values == nil {
+			rand.Read(p.salt[:])
+			p.values = make(map[string]secret)
+		}
 		// A value assembled by overlapping propagation matches is not a
 		// single recognized credential class.
-		if s.knownOnly && p.propagate[v] == "" {
-			kind = "MIXED"
-			exact = 0
+		if s.knownOnly && rule.alias == "" {
+			kind, m.exact = "MIXED", 0
 		}
 		p.size += len(v)
 		if p.size > 1<<20 || len(p.values) >= 4096 {
@@ -155,13 +163,17 @@ func (s *scanner) tag(m match, v string) (string, error) {
 			return "", Unavailable
 		}
 		v = strings.Clone(v)
-		p.values[tag] = secret{Value: v, Kind: kind, exact: exact}
-		p.known[v] = tag
+		p.values[tag] = secret{Value: v, Kind: kind, exact: m.exact}
 	}
 	// An overlap can create a new literal on the propagation pass. It
 	// must not become an unbounded substring on subsequent fields.
+	prior := rule.scope
 	if !s.knownOnly || m.focused {
-		p.recordCopyScope(v, m.focused)
+		rule.include(m.focused)
+	}
+	if rule.tag != tag || rule.scope != prior {
+		rule.tag = tag
+		p.setCopy(v, rule)
 	}
 	p.Masked++
 	if p.preview != nil {
@@ -263,7 +275,7 @@ func (s *scanner) replacePart(text string, start, end int, spans *[]match) (stri
 
 func stringPatch(v gjson.Result, text string) patch {
 	encoded, _ := json.Marshal(text)
-	return patch{v.Index, v.Index + len(v.Raw), encoded}
+	return patch{v.Index, v.Index + len(v.Raw), view(encoded)}
 }
 
 // Preserve offsets in the original string, even after skipping an existing
@@ -394,25 +406,25 @@ func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte,
 	return s.transform(raw)
 }
 
-func (p *Plan) hasCopies() bool {
-	return len(p.known) > 0 || len(p.propagate) > 0
+func (s *scanner) needsCopyPass() bool {
+	if s.projection {
+		return len(s.plan.sensitive) > 0
+	}
+	return len(s.plan.copies) > 0
 }
 
 func (s *scanner) transform(raw []byte) ([]byte, error) {
-	out, err := s.document(raw, 0)
-	if err != nil {
-		return nil, err
+	for {
+		edits, err := s.documentEdits(view(raw), 0)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = apply(raw, edits)
+		if err != nil || s.knownOnly || !s.needsCopyPass() {
+			return raw, err
+		}
+		s.knownOnly = true
 	}
-	p := s.plan
-	if s.projection {
-		s.knownOnly = len(p.sensitive) > 0
-	} else {
-		s.knownOnly = p.hasCopies()
-	}
-	if !s.knownOnly {
-		return out, nil
-	}
-	return s.document(out, 0)
 }
 
 // SnapshotPreflight returns a one-shot reset for the next provider. Recheck
@@ -420,12 +432,12 @@ func (s *scanner) transform(raw []byte) ([]byte, error) {
 // audit findings, display redactions, storage vetoes and scan budgets cumulative.
 func (p *Plan) SnapshotPreflight() func() {
 	route, constraints := p.Route, slices.Clip(p.constraints)
-	values, propagate := maps.Clone(p.values), maps.Clone(p.propagate)
-	bounded, safeImages := maps.Clone(p.bounded), maps.Clone(p.safeImages)
+	values, safeImages := maps.Clone(p.values), maps.Clone(p.safeImages)
+	index := p.copyIndex
+	index.copies = maps.Clone(index.copies)
 	return func() {
 		p.Route, p.constraints = route, constraints
-		p.values, p.propagate = values, propagate
-		p.bounded, p.safeImages = bounded, safeImages
+		p.values, p.copyIndex, p.safeImages = values, index, safeImages
 		p.active, p.DomainUsed = nil, ""
 	}
 }
@@ -527,7 +539,7 @@ func (p *Plan) union(target string) *Plan {
 // gaps between verified request markers, before building the display view.
 func (s *scanner) sample(text string) (string, error) {
 	out, err := s.text(text, "", false)
-	if err != nil || !s.projection && !s.plan.hasCopies() {
+	if err != nil || !s.projection && !s.needsCopyPass() {
 		return out, err
 	}
 	s.knownOnly = true
@@ -591,6 +603,9 @@ func (p *Plan) Activate(sent []byte) {
 		}
 		if v, ok := p.values[tag]; ok {
 			p.active[strings.Clone(tag)] = v
+			if len(p.active) == len(p.values) {
+				return
+			}
 		}
 		text = text[start+len(Prefix):]
 	}
@@ -598,23 +613,28 @@ func (p *Plan) Activate(sent []byte) {
 func (p *Plan) Restricted() bool { return len(p.constraints) > 0 }
 func (p *Plan) HasMapping() bool { return p != nil && len(p.active) > 0 }
 
-func (s *scanner) document(raw []byte, depth int) ([]byte, error) {
+func (s *scanner) documentEdits(raw string, depth int) ([]patch, error) {
 	if len(raw) > maxBody {
 		return nil, Limit
 	}
-	if depth > 8 || !utf8.Valid(raw) || !gjson.ValidBytes(raw) {
+	if depth > 8 || !utf8.ValidString(raw) || depth == 0 && !gjson.Valid(raw) {
 		return nil, Invalid
 	}
-	root := gjson.Parse(view(raw))
+	root := gjson.Parse(raw)
 	if !root.IsObject() && (!root.IsArray() || depth == 0 && !s.projection) {
 		return nil, Invalid
 	}
 	var edits []patch
 	err := s.walk(root, "", false, depth, 0, &edits)
+	return edits, err
+}
+
+func (s *scanner) nestedDocument(validJSON string, depth int) (string, error) {
+	edits, err := s.documentEdits(validJSON, depth)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return apply(raw, edits)
+	return applyText(validJSON, edits)
 }
 func dataURI(text string) bool {
 	_, ok := parseDataURI(text)
@@ -630,7 +650,8 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	if s.projection && key == "url" && v.Type == gjson.String && v.Str != "" {
 		return Opaque
 	}
-	if reason := s.opaqueField(key, v); reason != "" {
+	embedded, reason := s.classifyField(key, v)
+	if reason != "" {
 		if err := s.gap(reason); err != nil {
 			return err
 		}
@@ -751,6 +772,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	if strings.Contains(text, "\uFFFD") && strings.Contains(v.Raw, `\u`) {
 		return Invalid
 	}
+
 	immutable := sealed
 	var out string
 	var err error
@@ -777,16 +799,12 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 				return s.reject("image_decode")
 			}
 		}
-	case (key == "arguments" || key == "partial_json" || key == "output" || key == "content") && (strings.HasPrefix(strings.TrimSpace(text), "{") || strings.HasPrefix(strings.TrimSpace(text), "[")) && gjson.Valid(text):
+	case embedded:
 		if sealed {
 			_, err = s.text(text, key, true)
 			return err
 		}
-		var b []byte
-		b, err = s.document([]byte(text), nested+1)
-		if err == nil {
-			out = string(b)
-		}
+		out, err = s.nestedDocument(text, nested+1)
 	default:
 		if !immutable && s.plan.scoped {
 			s.scalarBytes = len(text)
@@ -861,11 +879,11 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 		}
 		text := strings.TrimSpace(b.String())
 		if (strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[")) && gjson.Valid(text) {
-			checked, e := s.document([]byte(text), nested+1)
+			checked, e := s.nestedDocument(text, nested+1)
 			if e != nil {
 				return true, e
 			}
-			if view(checked) != text {
+			if checked != text {
 				return true, s.reject("immutable")
 			}
 		}
@@ -889,7 +907,7 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 		for n, x := range items[i:j] {
 			start := b.Len()
 			b.WriteString(x.Get("text").Str)
-			if s.plan.scoped && !s.projection && !sealed {
+			if !sealed && !s.projection && (s.plan.scoped || s.tracking()) {
 				s.blocks = append(s.blocks, textField{start, b.Len(), n + i})
 			}
 		}
@@ -969,9 +987,7 @@ func (p *Plan) Include(ctx context.Context, target string, raw []byte, out *[]by
 // successful attempt's active dictionary remains available to the client.
 func (p *Plan) ReleaseInput() {
 	p.safeImages = nil
-	p.propagate = nil
-	p.bounded = nil
-	p.known = nil
+	p.copyIndex = copyIndex{}
 	p.values = nil
 	clear(p.salt[:])
 }

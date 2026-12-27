@@ -305,7 +305,6 @@ type scanner struct {
 	history                        historyScan
 	shortClean                     [8]cleanScalar
 	nextClean                      int
-	literals                       literalFilter
 	clean                          cleanScalar
 	container                      string
 	auditField                     int
@@ -453,7 +452,7 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 // even when an earlier scalar already created a tag for the same bytes.
 func (p *Plan) rememberMixed(value string, focused bool) {
 	p.rememberScopedLiteral(value, "MIXED", focused)
-	if tag := p.known[value]; tag != "" {
+	if tag := p.copies[value].tag; tag != "" {
 		prev := p.values[tag]
 		prev.Kind, prev.exact = "MIXED", 0
 		p.values[tag] = prev
@@ -470,20 +469,13 @@ func (s *scanner) detect(text, key string) error {
 	if s.knownOnly {
 		if s.projection {
 			for v := range s.plan.sensitive {
-				if err := s.known(text, v, "REDACTED"); err != nil {
+				if err := s.known(text, v, copyRule{alias: "REDACTED"}); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
-		for v, kind := range s.plan.propagate {
-			if _, ok := s.plan.known[v]; !ok {
-				if err := s.known(text, v, kind); err != nil {
-					return err
-				}
-			}
-		}
-		if n := len(s.plan.known); n >= 16 && s.literals.excludes(text, s.plan.known) {
+		if n := len(s.plan.copies); n > 1 && s.plan.excludes(text) {
 			// Keep the same virtual work budget as individual searches.
 			if n > ((256<<20)-s.plan.work)/len(text) {
 				return Limit
@@ -491,8 +483,8 @@ func (s *scanner) detect(text, key string) error {
 			s.plan.work += n * len(text)
 			return nil
 		}
-		for v, tag := range s.plan.known {
-			if err := s.known(text, v, s.plan.values[tag].Kind); err != nil {
+		for v, rule := range s.plan.copies {
+			if err := s.known(text, v, rule); err != nil {
 				return err
 			}
 		}
@@ -507,50 +499,26 @@ func (s *scanner) detect(text, key string) error {
 	return s.rules(text, key)
 }
 
-// A username may start with a common letter in a large field. Search for
-// the separator first, then check the entire literal (including its case).
-// Fall back to the standard substring search on dense decoys or long values.
-func indexKnown(text, value string) int {
-	if len(value) > len(text) {
-		return -1
-	}
-	if len(text) >= 512 && len(value) <= 128 {
-		if at := strings.IndexByte(value, '@'); at >= 0 {
-			end := len(text) - len(value) + 1
-			start := 0
-			for range 32 {
-				i := strings.IndexByte(text[start+at:end+at], '@')
-				if i < 0 {
-					return -1
-				}
-				start += i
-				if text[start:start+len(value)] == value {
-					return start
-				}
-				start++
-			}
-			if i := strings.Index(text[start:], value); i >= 0 {
-				return start + i
-			}
-			return -1
-		}
-	}
-	return strings.Index(text, value)
-}
-
-func (s *scanner) known(text, v, kind string) error {
+func (s *scanner) known(text, v string, rule copyRule) error {
 	s.plan.work += len(text)
 	if s.plan.work > 256<<20 {
 		return Limit
 	}
-	bounded := s.plan.bounded[v]
+	if len(text) >= 512 && len(v) <= 128 && strings.Contains(v, "@") && !strings.Contains(text, "@") {
+		return nil
+	}
+	bounded := rule.scope == copyFocused
+	kind := rule.alias
 	for offset := 0; offset < len(text); {
-		i := indexKnown(text[offset:], v)
+		i := strings.Index(text[offset:], v)
 		if i < 0 {
 			break
 		}
 		i += offset
-		if (!bounded || copyBoundary(text, i, i+len(v))) && !s.exemptKnown(v, kind, i, i+len(v)) {
+		if rule.tag != "" && offset == 0 {
+			kind = s.plan.values[rule.tag].Kind
+		}
+		if (!bounded || copyBoundary(text, i, i+len(v))) && !s.exemptKnown(v, kind, rule.alias, i, i+len(v)) {
 			s.count++
 			if s.count > 4096 {
 				return Limit

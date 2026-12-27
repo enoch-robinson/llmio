@@ -174,7 +174,9 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		log.TraceID = NewLogTrace()
 		log.ChatIO, _ = ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 		log.UserAgent, log.RemoteIP = reqMeta.UserAgent, reqMeta.RemoteIP
-		r.session = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, log.AuthKeyID, before.raw)
+		if meta.needsSession() {
+			r.session = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, log.AuthKeyID, before.raw)
+		}
 	}
 	if meta.TimeOut > 0 {
 		r.deadline = time.Now().Add(time.Duration(meta.TimeOut) * time.Second)
@@ -1244,16 +1246,29 @@ func routeForRequest(ctx context.Context, meta *ProvidersWithMeta, style string,
 	return m, nil
 }
 
+func (m *ProvidersWithMeta) candidateIDs(yield func(uint) bool) {
+	for _, pool := range []map[uint]int{m.WeightItems, m.BackupWeightItems} {
+		for id := range pool {
+			if !yield(id) {
+				return
+			}
+		}
+	}
+}
+
+func (m *ProvidersWithMeta) removeCandidate(id uint) {
+	delete(m.WeightItems, id)
+	delete(m.BackupWeightItems, id)
+}
+
 // Only filter a subscription when another eligible provider exists. This keeps
 // the precise 403/429/503 for subscription-only calls. Account state and key
 // permissions must never be cached with a model's shared provider maps.
 func (m *ProvidersWithMeta) filterSubscription(ctx context.Context, model string) {
 	var subscriptionIDs []uint
-	for _, pool := range []map[uint]int{m.WeightItems, m.BackupWeightItems} {
-		for id := range pool {
-			if m.ProviderMap[m.ModelWithProviderMap[id].ProviderID].Type == consts.StyleChatGPT {
-				subscriptionIDs = append(subscriptionIDs, id)
-			}
+	for id := range m.candidateIDs {
+		if m.ProviderMap[m.ModelWithProviderMap[id].ProviderID].Type == consts.StyleChatGPT {
+			subscriptionIDs = append(subscriptionIDs, id)
 		}
 	}
 	if len(subscriptionIDs) == 0 || len(subscriptionIDs) == len(m.WeightItems)+len(m.BackupWeightItems) {
@@ -1265,8 +1280,7 @@ func (m *ProvidersWithMeta) filterSubscription(ctx context.Context, model string
 		if allowed && chatgpt.Default.RouteAvailable(link.ProviderID, link.ProviderModel) {
 			continue
 		}
-		delete(m.WeightItems, id)
-		delete(m.BackupWeightItems, id)
+		m.removeCandidate(id)
 	}
 }
 

@@ -81,8 +81,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	check("personal-code", 400, "fast")
 	*reject = false
 	*event = completed
-	waitFor(t, "Fast logs", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var stats struct {
 		Requests   int `json:"fast_requests"`
 		Verified   int `json:"verified"`

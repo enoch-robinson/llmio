@@ -165,7 +165,7 @@ func TestPrivacyLogQuerySecrets(t *testing.T) {
 		p := engineFor(t, policy()).Match(1, "m")
 		raw := contextPayload(t, fill+"https://db.test/v?user=demo&password=first%26v2&api_secret=second&lang=fr")
 		out := inspect(t, p, string(raw))
-		if p.known["first%26v2"] == "" || p.known["second"] == "" || !bytes.Contains(out, []byte("&lang=fr")) {
+		if p.copies["first%26v2"].tag == "" || p.copies["second"].tag == "" || !bytes.Contains(out, []byte("&lang=fr")) {
 			t.Fatalf("wrong query boundaries: %v", p.Counts)
 		}
 	}

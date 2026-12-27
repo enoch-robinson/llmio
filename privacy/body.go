@@ -46,13 +46,12 @@ func (r *spanReader) Read(dst []byte) (int, error) {
 			return n + m, nil
 		}
 		e := r.edits[0]
-		var src []byte
+		var m int
 		if r.at < e.start {
-			src = r.raw[r.at:e.start]
+			m = copy(dst, r.raw[r.at:e.start])
 		} else {
-			src = e.value[r.at-e.start:]
+			m = copy(dst, e.value[r.at-e.start:])
 		}
-		m := copy(dst, src)
 		r.at += m
 		n += m
 		dst = dst[m:]
@@ -77,12 +76,12 @@ func (b *Body) Replay(req *http.Request, model string) error {
 		if err != nil {
 			return Invalid
 		}
-		edits = append(append(make([]patch, 0, len(edits)+1), edits...), patch{cur.Index, cur.Index + len(cur.Raw), enc})
+		edits = append(append(make([]patch, 0, len(edits)+1), edits...), patch{cur.Index, cur.Index + len(cur.Raw), view(enc)})
 		if err := sortPatches(edits); err != nil {
 			return err
 		}
 	}
-	size := patchedSize(b.raw, edits)
+	size := patchedSize(len(b.raw), edits)
 	if size > maxBody {
 		return Limit
 	}

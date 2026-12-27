@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,9 +24,7 @@ const (
 
 func waitChatLogs(t *testing.T, name string, want int) []models.ChatLog {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	requireNoError(t, FlushLogWriter(ctx))
+	requireNoError(t, flushTestLogs(t.Context()))
 	var rows []models.ChatLog
 	if err := models.DB.Where("name = ?", name).Order("id asc").Find(&rows).Error; err != nil || len(rows) != want {
 		t.Fatalf("%s: logs=%d want=%d err=%v", name, len(rows), want, err)

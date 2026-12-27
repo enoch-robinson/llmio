@@ -25,7 +25,12 @@ import (
 
 func setupLogsHandlerDB(t *testing.T) {
 	t.Helper()
-	setupHandlerDB(t, &models.ChatLog{}, &models.AuthKey{})
+	setupLogsHandlerDBWithMode(t, syntheticSQLite)
+}
+
+func setupLogsHandlerDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.ChatLog{}, &models.AuthKey{})
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	seed := []models.ChatLog{
 		{ID: 1, CreatedAt: base, Name: "alpha", ProviderName: "p1", ProviderModel: "gpt-4o", Status: "success", Style: "openai", AuthKeyID: 1, TraceID: "t-1", UserAgent: "ua-1", SessionID: "sess-1"},
@@ -92,7 +97,7 @@ func beginInflightLog(t *testing.T, id uint, log models.ChatLog) {
 }
 
 func TestCleanLogsRetention(t *testing.T) {
-	setupLogsHandlerDB(t)
+	setupLogsHandlerDBWithMode(t, defaultSQLite)
 	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}, &models.LogCleanupRecord{}))
 	requireNoError(t, models.DB.Exec("INSERT INTO chat_ios (log_id) SELECT id FROM chat_logs").Error)
 	for _, tc := range []struct {

@@ -2,10 +2,7 @@ package handler
 
 import (
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
@@ -24,16 +21,10 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 		{"caller", `"previous_response_id":"resp_synthetic",`, http.StatusServiceUnavailable, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var a, b atomic.Int32
-			server := func(calls *atomic.Int32, primary bool) *httptest.Server {
-				return relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-					calls.Add(1)
-					body, err := io.ReadAll(r.Body)
-					if err != nil {
-						t.Error(err)
-					}
-					ref := gjson.GetBytes(body, "previous_response_id")
-					if ref.Exists() != primary || primary && ref.Str != "resp_synthetic" || gjson.GetBytes(body, "messages.0.content").Str != "ordinary text" {
+			server := func(primary bool) *privacyPeer {
+				return privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+					ref := r.get("previous_response_id")
+					if ref.Exists() != primary || primary && ref.Str != "resp_synthetic" || r.get("messages.0.content").Str != "ordinary text" {
 						t.Errorf("unexpected outbound payload (primary=%t)", primary)
 					}
 					w.Header().Set("Content-Type", "application/json")
@@ -45,7 +36,7 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 					fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
 				})
 			}
-			primary, backup := server(&a, true), server(&b, false)
+			primary, backup := server(true), server(false)
 			cfg := setupPrivacy(t, primary.URL)
 			db := models.DB
 			link := relayLink(t)
@@ -63,8 +54,8 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 			cfg.Policies[0].UncheckedDomains = []string{"internal"}
 			publish(t, cfg)
 			w := gatewayRequest(ChatCompletionsHandler, `{"model":"m-test",`+tc.callerField+`"messages":[{"role":"user","content":"ordinary text"}]}`)
-			if w.Code != tc.wantStatus || a.Load() != 1 || b.Load() != tc.wantBackup {
-				t.Fatalf("HTTP %d primary=%d backup=%d", w.Code, a.Load(), b.Load())
+			if w.Code != tc.wantStatus || primary.calls.Load() != 1 || backup.calls.Load() != tc.wantBackup {
+				t.Fatalf("HTTP %d primary=%d backup=%d", w.Code, primary.calls.Load(), backup.calls.Load())
 			}
 			waitRelayLogs(t)
 			ev := relayAudit(t, w.Header().Get("X-LLMIO-Trace"))
@@ -74,11 +65,7 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 			if ev.Attempts != 1+int(tc.wantBackup) || tc.wantBackup == 1 && (ev.Outcome != "ok" || ev.AssociationID != other.ID) {
 				t.Errorf("attempts=%d outcome=%s association=%d", ev.Attempts, ev.Outcome, ev.AssociationID)
 			}
-			var n int64
-			requireNoError(t, db.Model(&models.ChatIO{}).Count(&n).Error)
-			if n != 0 {
-				t.Error("unexpected persisted body")
-			}
+			checkNoRows(t, &models.ChatIO{})
 		})
 	}
 }

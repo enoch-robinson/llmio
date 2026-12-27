@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
@@ -325,6 +326,20 @@ func (w *discardResp) Flush()                      {}
 // TimeOut=0 / MaxRetry=0：历史行不再秒挂
 // ---------------------------------------------------------------------------
 
+func TestSetupModelDBCleanupWaitsForProducer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() {
+			if n := service.RunningLogCount(); n != 0 {
+				t.Errorf("cleanup returned with %d log producers still running", n)
+			}
+		})
+		checkRelayLogsOnCleanup(t)
+		const id = 1
+		requireNoError(t, service.BeginLogAt(id, models.ChatLog{Name: "cleanup"}))
+		time.AfterFunc(time.Millisecond, func() { service.AbandonLog(id) })
+	})
+}
+
 func TestSetupModelDBCleanupDrainsAsyncLogs(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -341,7 +356,7 @@ func TestSetupModelDBCleanupDrainsAsyncLogs(t *testing.T) {
 
 	var sqlDB *sql.DB
 	if !t.Run("child", func(t *testing.T) {
-		setupModelDB(t, "https://example.invalid", 30, 1, "cleanup")
+		setupModelDB(t, "https://example.invalid", 30, 1, "cleanup", defaultSQLite)
 		db := models.DB
 		var err error
 		sqlDB, err = db.DB()
@@ -365,7 +380,7 @@ func TestSetupModelDBCleanupDrainsAsyncLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Safety net so a failure before the normal release cannot leave the
-		// writer blocked past flushAsyncLogs' timeout.
+		// writer blocked past the cleanup timeout.
 		safety = time.AfterFunc(2*time.Second, releaseWriter)
 
 		id, err := service.BeginLog(models.ChatLog{Name: "cleanup"})
@@ -413,7 +428,7 @@ func TestMaxRetryZeroIsSingleAttempt(t *testing.T) {
 
 func checkLegacyModel(t *testing.T, url string, timeout, retries int, model string) {
 	t.Helper()
-	setupModelDB(t, url, timeout, retries, model)
+	setupModelDB(t, url, timeout, retries, model, syntheticSQLite)
 	res, _ := relayRequest(t, strings.Replace(relayStreamRequest, "m-test", model, 1))
 	body, err := io.ReadAll(res.Body)
 	requireNoError(t, err)

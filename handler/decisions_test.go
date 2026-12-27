@@ -32,7 +32,7 @@ func TestDecisionsGateway(t *testing.T) {
 		}
 		io.WriteString(w, response)
 	})
-	setupErrstageDB(t, upstream.URL+"/v1")
+	setupErrstageDB(t, upstream.URL+"/v1", syntheticSQLite)
 	if err := models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", consts.StyleOpenAIDecisions).Error; err != nil {
 		t.Fatal(err)
 	}

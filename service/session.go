@@ -20,8 +20,12 @@ const sessionKeyPrefix = "llmio-"
 // http.Header.Get 对键大小写不敏感，因此 X-Session-Id 等写法同样命中。
 var sessionHeaderKeys = []string{"x-opencode-session", "x-session-id", "session_id"}
 
-// placeholderRe 匹配自定义请求头值中的 {{占位符}}。
-var placeholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
+func headerPlaceholder(name string) *regexp.Regexp {
+	return regexp.MustCompile(`\{\{\s*` + name + `\s*\}\}`)
+}
+
+var placeholderRe = headerPlaceholder(`[a-zA-Z0-9_]+`)
+var sessionPlaceholderRe = headerPlaceholder("session")
 
 // randomChars 可替换的随机串生成函数，便于测试覆盖随机源异常分支。
 var randomChars = token.GenerateRandomChars
@@ -34,6 +38,17 @@ type HeaderVars struct {
 	ProviderModel string // {{provider_model}} 上游模型名
 	TraceID       string // {{trace_id}}   LLMIO 本次请求的 traceID
 	AuthKeyID     uint   // {{auth_key_id}} 调用方 AuthKey ID
+}
+
+func (m *ProvidersWithMeta) needsSession() bool {
+	for id := range m.candidateIDs {
+		for _, value := range m.ModelWithProviderMap[id].CustomerHeaders {
+			if sessionPlaceholderRe.MatchString(value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ResolveSessionKey 按优先级派生会话键，并保证返回值非空：
@@ -106,12 +121,8 @@ func newRandomID() string {
 // conversationRoot 尽力从请求体中提取"对话根"文本，作为会话指纹。
 // 依次尝试四种协议的载荷结构，取首条 user 消息的文本内容；无法提取时返回空串。
 //
-// 只剩**首次**对话才会走到这里：客户端带了会话头 / session_id 时在更前面就返回了。
-// 这一条是客户端零配合时的兜底，一个客户端一天可能只付一次钱——但单次成本不该
-// 离谱：旧实现用 gjson.GetBytes 取 messages，会把**整个 messages 数组**复制成字符
-// 串（长对话 180KB 就是 290KB 分配），再用 Array() 把每条消息都物化出来，最后还
-// 要独立解析一遍 input 与 contents。这里改成一次零拷贝解析 + 顶层 ForEach，messages
-// 数组惰性遍历、命中首条 user 就停，实测 4x 加速、294KB → 0B。
+// 没有显式会话线索的每一轮请求都可能走到这里。避免用 GetBytes 或 Array 复制整段对话；
+// 返回的文本可能引用请求体，只用于即时派生会话键。
 func conversationRoot(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
@@ -177,18 +188,19 @@ func contentText(content gjson.Result) string {
 	if content.Type == gjson.String {
 		return strings.TrimSpace(content.String())
 	}
-	if content.IsArray() {
-		var builder strings.Builder
-		for _, block := range content.Array() {
-			text := block.Get("text").String()
-			if text == "" {
-				text = block.Get("input_text").String()
-			}
-			builder.WriteString(text)
-		}
-		return strings.TrimSpace(builder.String())
+	if !content.IsArray() {
+		return ""
 	}
-	return ""
+	var builder strings.Builder
+	content.ForEach(func(_, block gjson.Result) bool {
+		text := block.Get("text").String()
+		if text == "" {
+			text = block.Get("input_text").String()
+		}
+		builder.WriteString(text)
+		return true
+	})
+	return strings.TrimSpace(builder.String())
 }
 
 // renderHeaderValue 对自定义请求头的值做模板求值。
