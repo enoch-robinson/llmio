@@ -6,11 +6,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
-	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,13 +18,7 @@ import (
 func TestParsedOCRBoxCopies(t *testing.T) {
 	const value = "ocrPrivate823"
 	const header = "Authorization: Bearer " + value
-	var buf bytes.Buffer
-	img := image.NewRGBA(image.Rect(0, 0, 48, 12))
-	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	raw := `{"image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(buf.Bytes()) + `"}`
+	raw := `{"image_url":"` + pngURI(t, 48, 12, image.White) + `"}`
 	for _, tc := range []struct {
 		name, first, second, action string
 		wantErr                     error
@@ -44,14 +35,8 @@ func TestParsedOCRBoxCopies(t *testing.T) {
 		{"work", value, header, "mask", Limit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "ocr")
-			sock, err := net.Listen("unix", path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("LLMIO_PRIVACY_SOCKET", path)
 			var calls atomic.Int32
-			server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveDetector(t, "ocr", func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if r.URL.Path != "/ocr" {
 					t.Error(r.URL.Path)
@@ -60,9 +45,7 @@ func TestParsedOCRBoxCopies(t *testing.T) {
 				if err := json.NewEncoder(w).Encode(map[string]any{"complete": true, "boxes": boxes}); err != nil {
 					t.Error(err)
 				}
-			})}
-			go server.Serve(sock)
-			defer server.Close()
+			})
 			cfg := policy()
 			cfg.OCR = true
 			cfg.Tools = []Permission{{"send", "/value", "TOKEN"}}
@@ -100,9 +83,7 @@ func TestParsedOCRBoxCopies(t *testing.T) {
 				t.Fatal("missing image")
 			}
 			result, err := png.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			for _, x := range []int{5, 17, 29, 41} {
 				want := color.Gray{Y: 255}
 				if x < 24 && tc.action == "mask" {

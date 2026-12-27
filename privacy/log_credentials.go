@@ -64,13 +64,13 @@ func hexSymbols(v string) uint32 {
 }
 
 func (s *scanner) logKey(r *ruleScan, key string) {
-	if !s.indexed && strings.EqualFold(key, "key") && diverseHex(r.text) {
+	if strings.EqualFold(key, "key") && diverseHex(r.text) {
 		s.record(r, "API_KEY", 0, len(r.text))
 	}
-	if len(r.text) < 36 || r.flags&flagSeparator == 0 || r.flags&flagDigit == 0 {
+	if len(r.text) < 36 {
 		return
 	}
-	if r.hinted(&keyHint) || r.flags&flagUnicode != 0 && strings.Contains(r.text, "K") {
+	if r.hinted(&keyHint) || strings.Contains(r.text, "K") {
 		s.apply(r, "API_KEY", opaqueKey, hexField)
 	}
 }

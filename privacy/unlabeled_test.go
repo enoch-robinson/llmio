@@ -22,11 +22,7 @@ func TestPrivacyExplicitCredentialDetails(t *testing.T) {
 		checkCredentialDisplay(t, e.Match(1, "m"), tc.label+tc.value+" ", tc.value, tc.kind)
 	}
 	for _, text := range []string{"CVV is required", "subject: CVC 2026", "CVV: 1234567", "Passport ID format"} {
-		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
-		raw := contextPayload(t, text)
-		if !bytes.Equal(inspect(t, e.Match(1, "m"), string(raw)), raw) {
-			t.Errorf("incorrect match %s", text)
-		}
+		checkCredentialNegative(t, e, text)
 	}
 	if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(`{"cvv":123}`)); err != Opaque {
 		t.Errorf("cannot safely mask numeric CVV: %v", err)
@@ -58,7 +54,7 @@ func TestPrivacyUnlabeledCredentials(t *testing.T) {
 		p := e.Match(1, "m")
 		checkCredentialRequestUnchanged(t, p, raw)
 		hits := merged(credentialDisplayHits(t, p, text, "content"))
-		out := credentialProjection(t, p, raw)
+		out := projectJSON(t, p, raw)
 		if len(hits) != 2 || hits[0].kind != tc.kind || hits[1].kind != tc.kind || gjson.GetBytes(out, "content").Str != "ref: [REDACTED]; [REDACTED]." {
 			t.Errorf("wrong match %s %v", out, hits)
 		}
@@ -79,11 +75,7 @@ func TestPrivacyUnlabeledCredentials(t *testing.T) {
 		"Build#42", "v2%20API", "Idx7F8#G", "AAA%23name", "/K9%3fGbW", "K9%3fGbW@example",
 		"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789K9%3fGbW",
 	} {
-		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
-		raw := contextPayload(t, text)
-		if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("false positive %q: %s", text, got)
-		}
+		checkCredentialNegative(t, e, text)
 	}
 }
 
@@ -116,7 +108,7 @@ func TestPrivacyUnlabeledPolicyScope(t *testing.T) {
 	if out, err := e.Match(1, "m").Inspect(t.Context(), raw); err != nil || !bytes.Equal(raw, out) {
 		t.Fatal("unexpected cross-key enforcement")
 	}
-	if !bytes.Equal(credentialProjection(t, e.Match(1, "m"), raw), raw) {
+	if !bytes.Equal(projectJSON(t, e.Match(1, "m"), raw), raw) {
 		t.Error("cross-key projection")
 	}
 	scoped := e.Match(42, "m")
@@ -147,7 +139,7 @@ func TestPrivacyUnlabeledRecheck(t *testing.T) {
 	if err != nil || !bytes.Equal(unchanged, body) || len(p.values) != 1 {
 		t.Fatalf("unlabeled recheck: %s %v", unchanged, err)
 	}
-	if got := gjson.GetBytes(credentialProjection(t, p, body), "content").Str; got != "[REDACTED] [REDACTED]" {
+	if got := gjson.GetBytes(projectJSON(t, p, body), "content").Str; got != "[REDACTED] [REDACTED]" {
 		t.Fatal(got)
 	}
 	body = []byte(`{"content":"` + tag + `","password":"` + injected + `"}`)

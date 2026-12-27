@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -90,61 +91,46 @@ func (d *plain) value(name string, depth int) bool {
 		d.fields[d.n] = span{d.flags, start, d.at - 1, name}
 		d.n++
 		return true
-	case '{':
+	case '{', '[':
+		var close byte = '}'
+		if c == '[' {
+			if name != "messages" {
+				return false
+			}
+			close = ']'
+		}
 		d.at++
-		var keys [12]string
-		if d.peek() == '}' {
+		if d.peek() == close {
 			d.at++
 			return true
 		}
-		for n := 0; n < len(keys); n++ {
-			if d.peek() != '"' {
-				return false
-			}
-			key, ok := d.quoted()
-			if !ok || d.peek() != ':' {
-				return false
-			}
-			for i := 0; i < n; i++ {
-				if keys[i] == key {
+		var keys [12]string
+		for n := 0; ; n++ {
+			var key string
+			if c == '{' {
+				if n == len(keys) || d.peek() != '"' {
 					return false
 				}
-			}
-			keys[n] = key
-			d.at++
-			switch key {
-			case "model", "role", "messages", "content", "system", "stream", "stream_options", "include_usage", "input", "instructions", "temperature", "max_tokens", "max_completion_tokens", "top_p":
-			default:
+				var ok bool
+				key, ok = d.quoted()
+				if !ok || d.peek() != ':' || slices.Contains(keys[:n], key) {
+					return false
+				}
+				keys[n] = key
+				d.at++
+				switch key {
+				case "model", "role", "messages", "content", "system", "stream", "stream_options", "include_usage", "input", "instructions", "temperature", "max_tokens", "max_completion_tokens", "top_p":
+				default:
+					return false
+				}
+			} else if d.peek() != '{' {
 				return false
 			}
 			if !d.value(key, depth+1) {
 				return false
 			}
 			switch d.peek() {
-			case '}':
-				d.at++
-				return true
-			case ',':
-				d.at++
-			default:
-				return false
-			}
-		}
-	case '[':
-		if name != "messages" {
-			return false
-		}
-		d.at++
-		if d.peek() == ']' {
-			d.at++
-			return true
-		}
-		for {
-			if d.peek() != '{' || !d.value("", depth+1) {
-				return false
-			}
-			switch d.peek() {
-			case ']':
+			case close:
 				d.at++
 				return true
 			case ',':
@@ -164,7 +150,6 @@ func (d *plain) value(name string, depth int) bool {
 		}
 		return true
 	}
-	return false
 }
 func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, bool, error) {
 	if p.scoped || len(raw) > maxBody || !utf8.Valid(raw) {
@@ -176,69 +161,57 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	}
 	s := scanner{ctx: ctx, plan: p}
 	var edits []patch
-	for _, f := range d.fields[:d.n] {
-		text := view(raw[f.start:f.end])
-		s.flags, s.indexed = f.flags, true
-		if err := s.detect(text, f.key); err != nil {
-			return nil, true, err
-		}
-		if len(s.hits) == 0 {
-			continue
-		}
-		if f.key == "model" || f.key == "role" {
-			s.auditPath = "/" + f.key
-			return nil, true, s.reject("immutable")
-		}
-		matches := mergeHits(s.hits, &s, text)
-		if len(edits) == 0 && len(matches) > 32 {
-			edits = make([]patch, 0, len(matches))
-		}
-		for _, m := range matches {
-			m.start += f.start
-			m.end += f.start
-			var err error
-			edits, err = s.tagPatch(raw, edits, m)
-			if err != nil {
-				return nil, true, err
+	for pass := range 2 {
+		s.knownOnly = pass == 1
+		original := edits
+		for _, f := range d.fields[:d.n] {
+			text := view(raw[f.start:f.end])
+			if s.knownOnly {
+				if len(p.known) > (256<<20)/len(raw) {
+					return nil, true, Limit
+				}
+				// Values found by context can occur before the finding as well.
+				// Scan only the gaps between the ordered, disjoint original patches.
+				pos := f.start
+				for len(original) > 0 && original[0].start < f.end {
+					if err := s.detectSegment(text, f.key, pos-f.start, original[0].start-f.start); err != nil {
+						return nil, true, err
+					}
+					pos, original = original[0].end, original[1:]
+				}
+				if err := s.detectSegment(text, f.key, pos-f.start, len(text)); err != nil {
+					return nil, true, err
+				}
+			} else {
+				s.flags, s.indexed = f.flags, true
+				if err := s.detect(text, f.key); err != nil {
+					return nil, true, err
+				}
 			}
-		}
-		s.hits = nil
-	}
-	if len(edits) == 0 {
-		return raw, true, nil
-	}
-	// Values found by context can occur before the finding as well.
-	// Original patches are ordered and disjoint. Scan only the text outside
-	// them, merge overlapping known spans and tag the merged value like the
-	// full walker does around its markers.
-	s.knownOnly = true
-	original := edits
-	text := view(raw)
-	for _, f := range d.fields[:d.n] {
-		if len(p.known) > (256<<20)/len(raw) {
-			return nil, true, Limit
-		}
-		s.hits = s.hits[:0]
-		pos := f.start
-		for len(original) > 0 && original[0].start < f.end {
-			if err := s.detectSegment(text, f.key, pos, original[0].start); err != nil {
-				return nil, true, err
+			if len(s.hits) == 0 {
+				continue
 			}
-			pos, original = original[0].end, original[1:]
-		}
-		if err := s.detectSegment(text, f.key, pos, f.end); err != nil {
-			return nil, true, err
-		}
-		if len(s.hits) > 0 && (f.key == "model" || f.key == "role") {
-			s.auditPath = "/" + f.key
-			return nil, true, s.reject("immutable")
-		}
-		for _, m := range mergeHits(s.hits, &s, text) {
-			var err error
-			edits, err = s.tagPatch(raw, edits, m)
-			if err != nil {
-				return nil, true, err
+			if f.key == "model" || f.key == "role" {
+				s.auditPath = "/" + f.key
+				return nil, true, s.reject("immutable")
 			}
+			matches := mergeHits(s.hits, &s, text)
+			if len(edits) == 0 && len(matches) > 32 {
+				edits = make([]patch, 0, len(matches))
+			}
+			for _, m := range matches {
+				m.start += f.start
+				m.end += f.start
+				var err error
+				edits, err = s.tagPatch(raw, edits, m)
+				if err != nil {
+					return nil, true, err
+				}
+			}
+			s.hits = s.hits[:0]
+		}
+		if len(edits) == 0 {
+			return raw, true, nil
 		}
 	}
 	if err := sortPatches(edits); err != nil {

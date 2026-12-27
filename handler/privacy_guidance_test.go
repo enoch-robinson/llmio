@@ -20,9 +20,7 @@ func TestPrivacyGuidancePublish(t *testing.T) {
 	put := func(version string, body gin.H, want int) {
 		t.Helper()
 		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		req := httptest.NewRequest("PUT", "/api/privacy/policies/current", strings.NewReader(string(raw)))
 		req.Header.Set("If-Match", `"`+version+`"`)
 		w := httptest.NewRecorder()
@@ -84,7 +82,7 @@ func TestPrivacyGuidanceAllowlist(t *testing.T) {
 	for _, failure := range []*privacy.Failure{privacy.Limit, privacy.Opaque} {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		a := beginInspection(c, "test", &privacy.Plan{Issues: []privacy.InspectionIssue{
+		a := beginInspection(c, "test", "m-test", &privacy.Plan{Issues: []privacy.InspectionIssue{
 			{Decision: "partial", Reason: "image"},
 			{Decision: "reject", Reason: "never-return", Policy: "never-return", Path: "/never-return"},
 		}})
@@ -104,9 +102,7 @@ func TestPrivacyGuidancePreviewReject(t *testing.T) {
 	cfg.Destinations = []privacy.Destination{{Provider: 1, Domain: "internal", Protocol: "openai", BaseURL: "http://localhost:1234"}}
 	cfg.Policies = append(cfg.Policies, privacy.Policy{Name: "route", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{1}}})
 	raw, err := json.Marshal(gin.H{"config": cfg, "model": "m-test", "document": true, "sample": `{"previous_response_id":"private"}`})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	w := gatewayRequest(previewPrivacy, string(raw))
 	data := gjson.Get(w.Body.String(), "data")
 	if w.Code != 200 || data.Get("action").Str != "unavailable" || data.Get("error_code").Str != privacy.Opaque.Code || data.Get("http_status").Int() != 422 {

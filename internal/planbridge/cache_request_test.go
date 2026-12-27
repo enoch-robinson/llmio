@@ -1,7 +1,6 @@
 package planbridge
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -30,28 +29,19 @@ func TestPrepareCacheBreakpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := decodePrepared(t, raw)
-			if out["prompt_cache_key"] != "prefix" || !reflect.DeepEqual(out["prompt_cache_options"], map[string]any{"mode": "explicit", "ttl": "12h"}) {
-				t.Error("cache key or options changed")
-			}
-			if _, ok := out["prompt_cache_retention"]; ok || !reflect.DeepEqual(drops, []string{"prompt_cache_retention"}) {
-				t.Error("expected only legacy retention to be dropped")
-			}
+			requireEqual(t, out["prompt_cache_key"], "prefix")
+			requireJSON(t, out["prompt_cache_options"], `{"mode":"explicit","ttl":"12h"}`)
+			requireOmitted(t, out, "prompt_cache_retention")
+			requireEqual(t, drops, []string{"prompt_cache_retention"})
 			input := mustSlice(t, out["input"])
-			parts := mustSlice(t, mustMap(t, input[0])["content"])
-			for i, typ := range []string{"input_text", "input_image", "input_file"} {
-				part := mustMap(t, parts[i])
-				want := map[string]any{"mode": "explicit"}
-				if i == 1 {
-					want["ttl"] = "30m"
-				}
-				if part["type"] != typ || !reflect.DeepEqual(part["prompt_cache_breakpoint"], want) || part["ignored"] != nil {
-					t.Errorf("incorrect normalization of %s", typ)
-				}
-			}
+			requireJSON(t, mustMap(t, input[0])["content"], `[
+  {"type":"input_text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}},
+  {"type":"input_image","image_url":"data:image/png;base64,AA==","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}},
+  {"type":"input_file","filename":"a.txt","file_data":"YQ==","prompt_cache_breakpoint":{"mode":"explicit"}}
+ ]`)
 			result := mustSlice(t, mustMap(t, input[1])["output"])
-			if mustMap(t, result[0])["prompt_cache_breakpoint"] != nil || !reflect.DeepEqual(mustMap(t, result[1])["prompt_cache_breakpoint"], map[string]any{"mode": "explicit"}) {
-				t.Error("tool output breakpoint misplaced")
-			}
+			requireOmitted(t, mustMap(t, result[0]), "prompt_cache_breakpoint")
+			requireJSON(t, mustMap(t, result[1])["prompt_cache_breakpoint"], `{"mode":"explicit"}`)
 		})
 	}
 }
@@ -62,19 +52,12 @@ func TestPrepareCacheRefusalHistory(t *testing.T) {
 			{"type":"refusal","refusal":"first"},
 			{"type":"refusal","refusal":"second","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"},"ignored":true}
 		]}]}`
-		out, err := Prepare([]byte(body), "m", chat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		input := mustSlice(t, decodePrepared(t, out)["input"])
-		parts := mustMap(t, input[0])["content"]
-		want := []any{
-			map[string]any{"type": "refusal", "refusal": "first"},
-			map[string]any{"type": "refusal", "refusal": "second", "prompt_cache_breakpoint": map[string]any{"mode": "explicit", "ttl": "30m"}},
-		}
-		if !reflect.DeepEqual(parts, want) {
-			t.Errorf("%s: refusal history or breakpoint changed: %v", key, parts)
-		}
+		out := mustPrepareBody(t, []byte(body), "m", chat)
+		msg := mustMap(t, mustSlice(t, out["input"])[0])
+		requireJSON(t, msg["content"], `[
+  {"type":"refusal","refusal":"first"},
+  {"type":"refusal","refusal":"second","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}
+ ]`)
 	}
 }
 
@@ -93,11 +76,6 @@ func TestPrepareCacheAbsentAndFilePrivacy(t *testing.T) {
 			t.Errorf("chat=%v: uncached request failed or gained cache fields", chat)
 		}
 	}
-	out, err := Prepare([]byte(`{"messages":[{"role":"tool","tool_call_id":"c","content":["a","b"]}]}`), "m", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mustMap(t, mustSlice(t, decodePrepared(t, out)["input"])[0])["output"] != "ab" {
-		t.Error("unmarked tool text should still collapse")
-	}
+	out := mustPrepareBody(t, []byte(`{"messages":[{"role":"tool","tool_call_id":"c","content":["a","b"]}]}`), "m", true)
+	requireEqual(t, mustMap(t, mustSlice(t, out["input"])[0])["output"], "ab")
 }

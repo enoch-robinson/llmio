@@ -14,15 +14,13 @@ import (
 func credentialDisplayHits(t testing.TB, p *Plan, text, key string) []match {
 	t.Helper()
 	s := p.displayScanner(t.Context())
-	if err := s.displayRules(text, key); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, s.displayRules(text, key))
 	return s.hits
 }
 
-func credentialProjection(t testing.TB, p *Plan, raw []byte) []byte {
+func projectJSON[T string | []byte](t testing.TB, p *Plan, raw T) []byte {
 	t.Helper()
-	out, err := p.Projection(t.Context(), raw)
+	out, err := p.Projection(t.Context(), []byte(raw))
 	if err != nil || !json.Valid(out) {
 		t.Fatalf("projection: %v: %s", err, out)
 	}
@@ -44,7 +42,7 @@ func checkCredentialDisplay(t *testing.T, p *Plan, text, value, kind string) {
 		}
 		want = strings.Replace(text, value, "[REDACTED]", 1)
 	}
-	out := credentialProjection(t, p, contextPayload(t, text))
+	out := projectJSON(t, p, contextPayload(t, text))
 	if got := gjson.GetBytes(out, "content").Str; got != want {
 		t.Errorf("display of %q: got %.140q, want %.140q", value, strings.TrimSpace(got), strings.TrimSpace(want))
 	}
@@ -59,5 +57,26 @@ func checkCredentialRequestUnchanged(t *testing.T, p *Plan, raw []byte) {
 	checked, err := p.Recheck(t.Context(), out, "", 1, "m")
 	if err != nil || !bytes.Equal(checked, raw) || len(p.Counts) != 0 {
 		t.Fatalf("unexpected recheck detection: %v %v", p.Counts, err)
+	}
+}
+
+func checkDisplayOnlyCredential(t *testing.T, cfg Policy, before, value, after, kind string) {
+	t.Helper()
+	display := engineFor(t, cfg)
+	cfg.Actions = map[string]Action{kind: {Action: "block"}}
+	block := engineFor(t, cfg)
+	for _, n := range []int{0, 4096, 4097} {
+		text := strings.Repeat(" ", n) + before + value + after
+		checkCredentialDisplay(t, display.Match(1, "m"), text, value, kind)
+		checkCredentialRequestUnchanged(t, block.Match(1, "m"), contextPayload(t, text))
+	}
+}
+
+func checkCredentialNegative(t *testing.T, e *Engine, text string) {
+	t.Helper()
+	raw := contextPayload(t, text)
+	checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
+	if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
+		t.Errorf("unexpected request change for %q", text)
 	}
 }

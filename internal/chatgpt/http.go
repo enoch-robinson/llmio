@@ -2,6 +2,7 @@ package chatgpt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,12 +33,11 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	m.mu.Lock()
-	s, session, revision := m.data.status(), m.session, m.planRevision
+	id, session, revision := m.data.View.ProviderID, m.session, m.planRevision
 	// Allow only an explicit catalog recheck while restricted. It never
 	// clears an outstanding inference cooldown.
-	paused := m.data.Restricted || m.data.Exhausted
-	recheck := manual && paused
-	if m.syncing || !s.Connected || s.Status == "reauthorize" || (!manual && paused) || (!recheck && s.RetryAt.After(time.Now())) {
+	recheck := manual && m.data.planBlock() != ""
+	if m.syncing || !m.data.syncAllowed(recheck) {
 		m.mu.Unlock()
 		return ErrUnavailable
 	}
@@ -56,17 +56,12 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	res, err := m.send(req, s.ProviderID, session, nil, recheck)
+	res, err := m.send(req, id, session, nil, recheck)
 	if err != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		a := m.data
-		if session == m.session && a.status().Status == "connected" && !errors.Is(err, ErrLimited) {
-			a.SyncFailed = true
-			a.note("sync_failed")
-			if saveErr := m.save(a); saveErr != nil {
-				return saveErr
-			}
+		if session == m.session && m.data.status().Status == "connected" && !errors.Is(err, ErrLimited) {
+			return m.syncFailedLocked(err)
 		}
 		return err
 	}
@@ -83,18 +78,12 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a := m.data
-	if session != m.session || a.View.Status == "reauthorize" ||
-		!a.View.Connected || a.View.ProviderID != s.ProviderID ||
+	if session != m.session || !a.View.granted() || a.View.ProviderID != id ||
 		a.Credentials.AccessToken == "" || res.Request.Header.Get("Authorization") != "Bearer "+a.Credentials.AccessToken {
 		return ErrUnavailable
 	}
 	if err != nil || list.Models == nil {
-		a.SyncFailed = true
-		a.note("sync_failed")
-		if err := m.save(a); err != nil {
-			return err
-		}
-		return ErrUnavailable
+		return m.syncFailedLocked(ErrUnavailable)
 	}
 	a.View.Models = nil
 	for _, v := range list.Models {
@@ -114,6 +103,23 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 	return m.save(a)
 }
 
+func (m *Manager) syncFailedLocked(cause error) error {
+	a := m.data
+	a.SyncFailed = true
+	a.note("sync_failed")
+	if err := m.save(a); err != nil {
+		return err
+	}
+	return cause
+}
+
+func dispatchRefusal(attempt int, err error) error {
+	if attempt == 0 {
+		return admissionDenied{err}
+	}
+	return routeRejection{err}
+}
+
 func (m *Manager) send(req *http.Request, id uint, session context.Context, inference *boundTransport, recheck bool) (*http.Response, error) {
 	token, err := m.sessionToken(req.Context(), session, id, "", false)
 	if err != nil {
@@ -124,10 +130,7 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		// Check after every token acquisition: AfterFunc cancellation may still
 		// be scheduled while logout and a new pairing have already completed.
 		if session.Err() != nil {
-			if attempt == 0 {
-				return nil, admissionDenied{ErrUnavailable}
-			}
-			return nil, routeRejection{ErrUnavailable}
+			return nil, dispatchRefusal(attempt, ErrUnavailable)
 		}
 		r := req.Clone(req.Context())
 		r.Header = make(http.Header)
@@ -143,11 +146,11 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		// Token acquisition, including a 401 rotation, may have waited behind
 		// another request that revoked access or exhausted the plan.
 		m.mu.Lock()
-		if session != m.session || m.data.Rejected || m.data.Credentials.AccessToken != token || m.data.View.Status == "reauthorize" {
+		if !m.currentBearerLocked(session, token) || m.data.Rejected {
 			err = ErrUnavailable
 		} else if inference != nil {
 			err = inference.checkLocked()
-		} else if !recheck && (m.data.Restricted || m.data.Exhausted || m.data.View.RetryAt.After(time.Now())) {
+		} else if !m.data.syncAllowed(recheck) {
 			err = ErrUnavailable
 		}
 		m.mu.Unlock()
@@ -155,10 +158,7 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			if r.Body != nil {
 				r.Body.Close()
 			}
-			if attempt == 0 {
-				return nil, admissionDenied{err}
-			}
-			return nil, routeRejection{err}
+			return nil, dispatchRefusal(attempt, err)
 		}
 		var timer *time.Timer
 		if inference != nil {
@@ -193,10 +193,8 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 			// Block the rejected bearer before waiting for an optional error
 			// payload. Another request may already have rotated it.
 			m.mu.Lock()
-			a := m.data
-			if session == m.session && token == a.Credentials.AccessToken && a.View.Status != "reauthorize" && !a.Rejected {
-				a.Rejected = true
-				m.protect(a)
+			if m.currentBearerLocked(session, token) {
+				m.rejectBearerLocked()
 			}
 			m.mu.Unlock()
 		}
@@ -218,21 +216,16 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		if decodeErr != nil {
 			denial.Error.Code, denial.Error.Type, denial.Error.Param = "", "", ""
 		}
-		if denial.Error.Code == "" {
-			denial.Error.Code = denial.Error.Type
-		}
+		code := cmp.Or(denial.Error.Code, denial.Error.Type)
 		rotating := res.StatusCode == 401 && attempt == 0
-		failure := m.requestFailure(inference, session, token, res.StatusCode, denial.Error.Code, denial.Error.Param,
+		failure := m.requestFailure(inference, session, token, res.StatusCode, code, denial.Error.Param,
 			res.Header.Get("X-Request-Id"), res.Header.Get("Retry-After"), rotating, rejection)
 		if errors.Is(decodeErr, ErrIdleTimeout) || context.Cause(req.Context()) == ErrIdleTimeout {
 			return nil, ErrIdleTimeout
 		}
 		rejected := routeFailure && rejection != nil
 		if rotating {
-			if inference != nil && !rejected {
-				return nil, failure
-			}
-			if inference != nil && (inference.fallback || inference.probe) {
+			if inference != nil && (!rejected || inference.fallback || inference.probe) {
 				// The rejected bearer is blocked; the next request can refresh
 				// it. Never spend a second POST on a fallback or manual probe.
 				return nil, failure
@@ -307,29 +300,44 @@ func (t boundTransport) checkLocked() error {
 		return ErrUnavailable
 	}
 	s := t.manager.data.status()
-	if s.Status == "restricted" {
-		return ErrRestricted
-	}
-	if s.Status == "exhausted" {
-		return ErrExhausted
-	}
 	if !s.AllowsModel(t.ProviderID, t.model) {
-		return ErrUnavailable
+		return cmp.Or(planBlocks[s.Status], ErrUnavailable)
 	}
-	if s.Status == "limited" {
+	switch s.Status {
+	case "limited":
 		return ErrLimited
-	}
-	if s.Status == "temporary" {
+	case "temporary":
 		return ErrTemporary
 	}
 	if t.fast && !t.probe {
-		switch t.manager.fastStateLocked(t.model).status {
-		case "exhausted":
-			return ErrFastExhausted
-		case "temporary":
-			return ErrFastTemporary
-		}
+		return fastPauses[t.manager.fastStateLocked(t.model).status]
 	}
+	return nil
+}
+
+func (t boundTransport) admit(reserve bool) error {
+	m := t.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := t.checkLocked(); err != nil {
+		return admissionDenied{err}
+	}
+	if reserve && m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
+		return ErrBusy
+	}
+	if t.fast && m.fastActive >= m.fastLimit {
+		if !reserve {
+			return admissionDenied{ErrFastBusy}
+		}
+		return ErrFastBusy
+	}
+	if !reserve {
+		return nil
+	}
+	if t.fast {
+		m.fastActive++
+	}
+	m.devices[t.DeviceID]++
 	return nil
 }
 
@@ -392,14 +400,8 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	speed, _ := req.Context().Value(tierKey{}).(tierOptions)
 	t.fast, t.fallback = speed.fast, speed.fallback
-	m.mu.Lock()
-	err := t.checkLocked()
-	if err == nil && t.fast && m.fastActive >= m.fastLimit {
-		err = ErrFastBusy
-	}
-	m.mu.Unlock()
-	if err != nil {
-		return nil, admissionDenied{err}
+	if err := t.admit(false); err != nil {
+		return nil, err
 	}
 	callCtx, stop := context.WithCancelCause(req.Context())
 	t.timeout = func() { stop(ErrIdleTimeout) }
@@ -429,30 +431,11 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, admissionDenied{ctx.Err()}
 	}
-	m.mu.Lock()
-	if err := t.checkLocked(); err != nil {
-		m.mu.Unlock()
+	if err := t.admit(true); err != nil {
 		<-m.slots
 		closeCall()
-		return nil, admissionDenied{err}
+		return nil, err
 	}
-	if m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
-		m.mu.Unlock()
-		<-m.slots
-		closeCall()
-		return nil, ErrBusy
-	}
-	if t.fast {
-		if m.fastActive >= m.fastLimit {
-			m.mu.Unlock()
-			<-m.slots
-			closeCall()
-			return nil, ErrFastBusy
-		}
-		m.fastActive++
-	}
-	m.devices[t.DeviceID]++
-	m.mu.Unlock()
 	release := sync.OnceFunc(func() {
 		closeCall()
 		m.mu.Lock()

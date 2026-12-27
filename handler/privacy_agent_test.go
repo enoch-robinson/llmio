@@ -26,7 +26,7 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 	const args = `{"seed":"test","token":"if"}`
 	var calls atomic.Int32
 	var marker atomic.Value
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -50,12 +50,9 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 		marker.Store(tag)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q,"tool_calls":[{"id":"second","type":"function","function":{"name":"run","arguments":%q}}]}}],"usage":{"total_tokens":3}}`, tag, `{"password":"`+tag+`"}`)
-	}))
-	defer up.Close()
+	})
 	setupPrivacy(t, up.URL)
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("tool_call", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("tool_call", true).Error)
 	cfg := privacy.Default()
 	cfg.Policies[0].Mode = "enforce"
 	publish(t, cfg)
@@ -114,21 +111,13 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	defer backup.Close()
 	cfg := setupPrivacy(t, primary.URL)
 	db := models.DB
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var main models.ModelWithProvider
-	must(db.First(&main).Error)
-	must(db.Model(&main).Update("image", true).Error)
-	must(db.Model(&models.Model{}).Where("id=?", main.ModelID).Update("max_retry", 2).Error)
-	alt := models.Provider{Name: "trusted", Type: consts.StyleOpenAI, Config: `{"base_url":"` + backup.URL + `","api_key":"testing"}`}
-	must(db.Create(&alt).Error)
-	link := models.ModelWithProvider{ModelID: main.ModelID, ProviderID: alt.ID, ProviderModel: "trusted-model", Weight: 1, Status: new(true), Image: new(true), Backup: new(true)}
-	must(db.Create(&link).Error)
-	cfg.Destinations = []privacy.Destination{{Provider: alt.ID, Protocol: alt.Type, BaseURL: backup.URL, Domain: "internal"}}
+	main := relayLink(t)
+	requireNoError(t, db.Model(&main).Update("image", true).Error)
+	requireNoError(t, db.Model(&models.Model{}).Where("id=?", main.ModelID).Update("max_retry", 2).Error)
+	link := relayBackup(t, backup.URL, "trusted", consts.StyleOpenAI, models.ModelWithProvider{
+		ModelID: main.ModelID, ProviderModel: "trusted-model", Image: new(true),
+	})
+	cfg.Destinations = []privacy.Destination{{Provider: link.ProviderID, Protocol: consts.StyleOpenAI, BaseURL: backup.URL, Domain: "internal"}}
 	cfg.Policies[0].AllowUnchecked = []string{"image"}
 	cfg.Policies[0].UncheckedDomains = []string{"internal"}
 	// A conditional policy normally postpones inspection until route selection.
@@ -141,7 +130,7 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 		action string
 	}{{0, "select_route"}, {main.ID, "unavailable"}, {link.ID, "trusted_only"}} {
 		payload, err := json.Marshal(gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id})
-		must(err)
+		requireNoError(t, err)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest("POST", "/api/privacy/preview", bytes.NewReader(payload)))
 		data := gjson.Get(w.Body.String(), "data")
@@ -163,7 +152,7 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 	check(image, 200, 1, 1)
 	fail.Store(true)
 	check(image, 503, 1, 2)
-	must(db.Model(&link).Update("status", false).Error)
+	requireNoError(t, db.Model(&link).Update("status", false).Error)
 	service.InvalidateModelRouteCache()
 	check(image, 503, 1, 2)
 }

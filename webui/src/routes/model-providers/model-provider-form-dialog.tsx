@@ -35,8 +35,10 @@ type ModelProviderFormDialogProps = {
 
 const PRICE_PRECISION = 1_000_000;
 
-function roundPrice(value: number): number {
-  const rounded = Math.round(value * PRICE_PRECISION) / PRICE_PRECISION;
+function parsePrice(raw: string) {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return null;
+  const rounded = Math.round(parsed * PRICE_PRECISION) / PRICE_PRECISION;
   return rounded === 0 ? 0 : rounded;
 }
 
@@ -51,17 +53,16 @@ export function PriceInput({ value, onChange, onBlur, name }: {
   name?: string;
 }) {
   const [display, setDisplay] = useState(() => formatPrice(value));
-  const editedSinceFocus = useRef(false);
-  const lastEmitted = useRef(value);
+  const pending = useRef<number | null>(null);
+
 
   // 外部值（自动预填 / 重置 / 手动采用）变化时同步显示。自己刚 emit 出去的值
   // 不算外部变化，以免把用户正在输入的 "1." 立刻改写成规范化数字；外部覆盖
   // 则无条件同步（包括聚焦期间），否则界面显示旧值、提交却是新值。
   useEffect(() => {
-    if (value === lastEmitted.current) return;
-    lastEmitted.current = value;
+    if (value === pending.current) return;
     setDisplay(formatPrice(value));
-    editedSinceFocus.current = false;
+    pending.current = null;
   }, [value]);
 
   return (
@@ -71,37 +72,17 @@ export function PriceInput({ value, onChange, onBlur, name }: {
       name={name}
       onInvalid={(e) => e.preventDefault()}
       value={display}
-      onFocus={() => { editedSinceFocus.current = false; }}
+      onFocus={() => { pending.current = null; }}
       onChange={(e) => {
         const raw = e.target.value;
         setDisplay(raw);
-        editedSinceFocus.current = true;
-        const trimmed = raw.trim();
-        const parsed = trimmed === "" ? 0 : Number(trimmed);
-        if (!Number.isFinite(parsed)) return;
-        const next = roundPrice(parsed);
-        lastEmitted.current = next;
-        onChange(next);
+        const next = parsePrice(raw);
+        pending.current = next;
+        if (next !== null) onChange(next);
       }}
       onBlur={() => {
-        if (editedSinceFocus.current) {
-          editedSinceFocus.current = false;
-          const trimmed = display.trim();
-          const parsed = trimmed === "" ? 0 : Number(trimmed);
-          if (Number.isFinite(parsed)) {
-            const final = roundPrice(parsed);
-            if (final !== lastEmitted.current) {
-              lastEmitted.current = final;
-              onChange(final);
-            }
-            setDisplay(formatPrice(final));
-          } else {
-            setDisplay(formatPrice(value));
-          }
-        } else {
-          // 聚焦期间没有输入：外部值已经同步过，失焦不能拿旧 display 写回。
-          setDisplay(formatPrice(value));
-        }
+        setDisplay(formatPrice(pending.current ?? value));
+        pending.current = null;
         onBlur?.();
       }}
     />
@@ -126,10 +107,70 @@ export function ModelProviderFormDialog({
   } = editor;
   const { t } = useTranslation(['models', 'common']);
   const returnFocus = useDialogReturnFocus();
+  function selectEntity(name: "model_id" | "provider_id") {
+    const isModel = name === "model_id";
+    const options = isModel ? models : providers;
+    return (
+      <FormField
+        control={form.control}
+        name={name}
+        render={({ field }) => (
+          <FormItem className="grid-cols-1 min-w-0">
+            <FormLabel>{t(isModel ? "association_form.model_label" : "association_form.provider_label")}</FormLabel>
+            <Select
+              value={isModel || field.value ? String(field.value) : ""}
+              disabled={isModel && !!editingAssociation}
+              onValueChange={(value) => {
+                field.onChange(parseInt(value));
+                if (isModel) return;
+                form.setValue("provider_name", "");
+                form.setValue("tier_policy", "client");
+                form.setValue("fast_fallback", false);
+              }}
+            >
+              <FormControl>
+                <SelectTrigger className="form-select w-full">
+                  <SelectValue placeholder={t(isModel ? "association_form.model_placeholder" : "association_form.provider_placeholder")} />
+                </SelectTrigger>
+              </FormControl>
+              <SelectContent>
+                {options.map(({ ID, Name }) => (
+                  <SelectItem key={ID} value={String(ID)}>{Name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+    );
+  }
+
+  function checkbox(name: "tool_call" | "structured_output" | "image" | "with_header" | "backup") {
+    const label = name === "image" ? "vision" : name;
+    return (
+      <FormField
+        control={form.control}
+        name={name}
+        render={({ field }) => (
+          <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
+            <FormControl>
+              <Checkbox checked={field.value ?? false} onCheckedChange={field.onChange} />
+            </FormControl>
+            <div className="space-y-1.5 leading-none">
+              <FormLabel>{t(`association_form.${label}`)}</FormLabel>
+              {name === "backup" && (
+                <p className="text-xs text-muted-foreground">{t("association_form.backup_hint")}</p>
+              )}
+            </div>
+          </FormItem>
+        )}
+      />
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      {/* 只有标题没有说明文字，显式声明"没有描述"：不写的话 Radix 会
-          在控制台告警，而告警多了就没人看了。 */}
       <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
@@ -141,68 +182,8 @@ export function ModelProviderFormDialog({
           <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <FormField
-                  control={form.control}
-                  name="model_id"
-                  render={({ field }) => (
-                    <FormItem className="grid-cols-1 min-w-0">
-                        <FormLabel>{t('association_form.model_label')}</FormLabel>
-                      <Select
-                        value={field.value.toString()}
-                        onValueChange={(value) => field.onChange(parseInt(value))}
-                        disabled={!!editingAssociation}
-                      >
-                        <FormControl>
-                          <SelectTrigger className="form-select w-full">
-                              <SelectValue placeholder={t('association_form.model_placeholder')} />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          {models.map((model) => (
-                            <SelectItem key={model.ID} value={model.ID.toString()}>
-                              {model.Name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="provider_id"
-                  render={({ field }) => (
-                    <FormItem className="grid-cols-1 min-w-0">
-                        <FormLabel>{t('association_form.provider_label')}</FormLabel>
-                      <Select
-                        value={field.value ? field.value.toString() : ""}
-                        onValueChange={(value) => {
-                          const parsed = parseInt(value);
-                          field.onChange(parsed);
-                          form.setValue("provider_name", "");
-                          form.setValue("tier_policy", "client");
-                          form.setValue("fast_fallback", false);
-                        }}
-                      >
-                        <FormControl>
-                          <SelectTrigger className="form-select w-full">
-                              <SelectValue placeholder={t('association_form.provider_placeholder')} />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          {providers.map((provider) => (
-                            <SelectItem key={provider.ID} value={provider.ID.toString()}>
-                              {provider.Name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
+                {selectEntity("model_id")}
+                {selectEntity("provider_id")}
               </div>
 
               <FormField
@@ -315,71 +296,10 @@ export function ModelProviderFormDialog({
                 </div>
               )}
               <FormLabel>{t('association_form.capabilities')}</FormLabel>
-              <FormField
-                control={form.control}
-                name="tool_call"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className="space-y-1.5 leading-none">
-                      <FormLabel>
-                        {t('association_form.tool_call')}
-                      </FormLabel>
-                    </div>
-                  </FormItem>
-                )}
-              />
+              {checkbox("tool_call")}
+              {checkbox("structured_output")}
+              {checkbox("image")}
 
-              <FormField
-                control={form.control}
-                name="structured_output"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className="space-y-1.5 leading-none">
-                      <FormLabel>
-                        {t('association_form.structured_output')}
-                      </FormLabel>
-                    </div>
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="image"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className="space-y-1.5 leading-none">
-                      <FormLabel>
-                        {t('association_form.vision')}
-                      </FormLabel>
-                    </div>
-                  </FormItem>
-                )}
-              />
-
-              {/*
-                自动填写放在能力分组下（§5.1.1）：它填的就是上面这三项与下面
-                三档价格，但用户最先会来核对的是能力。跨上游候选也在这里出现，
-                因为"没找到这个模型"这句话正是关于上面那三格的。
-              */}
               <ModelAutofillPanel
                 state={autofill}
                 canRefresh={!!selectedProviderId && !!form.watch('provider_name')?.trim()}
@@ -388,53 +308,8 @@ export function ModelProviderFormDialog({
               />
 
               <FormLabel>{t('association_form.params')}</FormLabel>
-              <FormField
-                control={form.control}
-                name="with_header"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className="space-y-1.5 leading-none">
-                      <FormLabel>
-                        {t('association_form.with_header')}
-                      </FormLabel>
-                    </div>
-                  </FormItem>
-                )}
-              />
-
-              {/*
-                备用开关放在参数组末尾：它改变的不是"这一条怎么发"而是
-                "这一条什么时候发"——不参与日常轮询，只在主关联全部失败后接管。
-                放在能力/价格中间会让人以为它影响请求内容。
-              */}
-              <FormField
-                control={form.control}
-                name="backup"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex items-start gap-3 rounded-md border p-3">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value ?? false}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className="space-y-1.5 leading-none">
-                      <FormLabel>
-                        {t('association_form.backup')}
-                      </FormLabel>
-                      <p className="text-xs text-muted-foreground">
-                        {t('association_form.backup_hint')}
-                      </p>
-                    </div>
-                  </FormItem>
-                )}
-              />
+              {checkbox("with_header")}
+              {checkbox("backup")}
 
               <FormField
                 control={form.control}
@@ -455,28 +330,19 @@ export function ModelProviderFormDialog({
                           return (
                             <div key={header.id} className="space-y-1.5">
                               <div className="flex gap-1.5 items-center">
-                                <div className="flex-1">
+                                {(["key", "value"] as const).map(part => (
+                                  <div key={part} className="flex-1">
                                     <Input
-                                      placeholder={t('association_form.header_key_placeholder')}
-                                    value={headerValues[index]?.key ?? ""}
-                                    onChange={(e) => {
-                                      const next = [...headerValues];
-                                      next[index] = { ...next[index], key: e.target.value };
-                                      field.onChange(next);
-                                    }}
-                                  />
-                                </div>
-                                <div className="flex-1">
-                                    <Input
-                                      placeholder={t('association_form.header_value_placeholder')}
-                                    value={headerValues[index]?.value ?? ""}
-                                    onChange={(e) => {
-                                      const next = [...headerValues];
-                                      next[index] = { ...next[index], value: e.target.value };
-                                      field.onChange(next);
-                                    }}
-                                  />
-                                </div>
+                                      placeholder={t(`association_form.header_${part}_placeholder`)}
+                                      value={headerValues[index]?.[part] ?? ""}
+                                      onChange={(e) => {
+                                        const next = [...headerValues];
+                                        next[index] = { ...next[index], [part]: e.target.value };
+                                        field.onChange(next);
+                                      }}
+                                    />
+                                  </div>
+                                ))}
                                 <Button type="button" size="sm" variant="destructive" onClick={() => removeHeader(index)}>
                                   {t('association_form.remove_header')}
                                 </Button>
@@ -546,52 +412,29 @@ export function ModelProviderFormDialog({
                     </FormItem>
                   )}
                 />
-                <FormField
-                  control={form.control}
-                  name="input_price"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('association_form.input_price')}</FormLabel>
-                      <FormControl>
-                        <PriceInput value={field.value ?? 0} onChange={field.onChange} onBlur={field.onBlur} name={field.name} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-                <FormField
-                  control={form.control}
-                  name="cache_read_price"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('association_form.cache_read_price')}</FormLabel>
-                      <FormControl>
-                        <PriceInput value={field.value ?? 0} onChange={field.onChange} onBlur={field.onBlur} name={field.name} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-                <FormField
-                  control={form.control}
-                  name="output_price"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('association_form.output_price')}</FormLabel>
-                      <FormControl>
-                        <PriceInput value={field.value ?? 0} onChange={field.onChange} onBlur={field.onBlur} name={field.name} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
+                {(["input_price", "cache_read_price", "output_price"] as const).map(name => (
+                  <FormField
+                    key={name}
+                    control={form.control}
+                    name={name}
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t(`association_form.${name}`)}</FormLabel>
+                        <FormControl>
+                          <PriceInput
+                            name={field.name}
+                            value={field.value ?? 0}
+                            onChange={field.onChange}
+                            onBlur={field.onBlur}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                ))}
               </div>
 
-              {/*
-                峰谷条款跟在价格后面，是同一笔账的另一半：价格说"每千 token
-                多少钱"，条款说"哪几个钟头按几折"。放在这里而不是另开一页，
-                是因为它属于这条关联——换一条上游就要重写一份。
-              */}
               <PeakTermsEditor
                 value={peakTerms}
                 onChange={setPeakTerms}

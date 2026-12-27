@@ -1,4 +1,4 @@
-// 解析层的小工具。全部纯函数、无副作用，便于单测。
+import type { ContentPart, Delta, Message } from "./types";
 
 /** 非 null 的普通对象。数组会被判为 false——协议里的数组字段有各自的分支。 */
 export function isObj(v: unknown): v is Record<string, unknown> {
@@ -15,9 +15,34 @@ export function isNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-/** 字符串数组里的对象。 */
+export function obj(v: unknown) {
+  return isObj(v) ? v : undefined;
+}
+
 export function arrayFrom(v: unknown): Array<Record<string, unknown>> {
-  return Array.isArray(v) ? (v as Array<Record<string, unknown>>) : [];
+  return Array.isArray(v) ? v : [];
+}
+
+export function itemsOf(v: unknown) {
+  return isObj(v) ? [v] : arrayFrom(v);
+}
+
+export function flattenSystem(system: unknown): unknown {
+  if (!isObj(system)) return system;
+  const parts = arrayFrom(system.parts);
+  if (!parts.length) return str(system.text) ?? system;
+  return parts.map((p) => str(p.text) ?? JSON.stringify(p)).join("\n\n");
+}
+
+export function messageOf(role: unknown, parts: ContentPart[]): Message {
+  const toolCalls = parts.filter((p) => p.type === "tool_use").map((p) => p.call);
+  return { role: str(role) ?? "unknown", parts, toolCalls };
+}
+
+export function finishDeltas(reason: unknown, rawUsage: unknown): Delta[] {
+  const finish = str(reason);
+  const usage = obj(rawUsage);
+  return finish || usage ? [{ kind: "unknown", text: "", finish: finish ?? "", usage }] : [];
 }
 
 /**
@@ -49,15 +74,9 @@ export function argsOf(args: unknown): unknown {
   }
 }
 
-/** JSON 片段：能解析就给对象，解析不了就原样回显（原始视图依赖这一点）。 */
 export function toChunk(raw: unknown): Record<string, unknown> | string | null {
-  if (isObj(raw)) return raw;
-  if (typeof raw !== "string") return null;
-  if (raw.length === 0) return null;
-  try {
-    const value = JSON.parse(raw);
-    return isObj(value) ? value : typeof value === "string" ? value : null;
-  } catch {
-    return null;
-  }
+  if (raw === "") return null;
+  const { value, error } = parseArgs(raw);
+  if (error) return null;
+  return isObj(value) || typeof value === "string" ? value : null;
 }

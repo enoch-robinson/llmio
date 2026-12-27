@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/atopos31/llmio/models"
+
 	"github.com/atopos31/llmio/providers"
 	"github.com/tidwall/gjson"
 )
@@ -35,20 +35,14 @@ func TestOrdinaryOpenAIKeepsOutputLimits(t *testing.T) {
 				}
 				io.WriteString(w, `{}`)
 			}))
-			defer up.Close()
+			t.Cleanup(up.Close)
 			meta := relayTestMeta(up.URL)
 			provider := meta.ProviderMap[1]
 			provider.Type = tc.style
 			meta.ProviderMap[1] = provider
 			raw := fmt.Sprintf(`{"model":"test-model",%s,"%s":8192,"service_tier":"priority"}`, tc.input, tc.field)
 			before := Before{Model: "test-model", raw: []byte(raw)}
-			res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), tc.style, before, meta, models.ReqMeta{}, NewBridgeNotes())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer AbandonLog(id)
-			defer cancel(nil)
-			defer res.Body.Close()
+			_, log := chatOK(t, tc.style, before, meta)
 			if log.BridgeNotes != "" {
 				t.Errorf("unexpected notes: %s", log.BridgeNotes)
 			}
@@ -87,53 +81,48 @@ func TestBuildHeadersStripsAcceptEncoding(t *testing.T) {
 	src.Set("X-Trace", "keep-me")
 
 	t.Run("隐私模式只保留安全来源头", func(t *testing.T) {
-		src.Set("Accept", "application/json")
 		h := SafeSource(src)
 		if len(h) != 1 || h.Get("Accept") != "application/json" {
 			t.Fatal("unexpected private source headers")
 		}
 	})
 
-	t.Run("透传模式下剔除且保留其他头", func(t *testing.T) {
-		header := BuildHeaders(src, true, nil, false, HeaderVars{})
-		if got := header.Get("Accept-Encoding"); got != "" {
-			t.Errorf("Accept-Encoding = %q, want empty", got)
+	checkStrippedHeader(t, src, "Accept-Encoding", "gzip")
+	for _, stream := range []bool{false, true} {
+		header := BuildHeaders(src, false, nil, stream, HeaderVars{})
+		want := ""
+		if stream {
+			want = "no"
 		}
-		if got := header.Get("Accept"); got != "application/json" {
-			t.Errorf("Accept = %q, want application/json", got)
+		if got := header.Get("X-Accel-Buffering"); got != want {
+			t.Errorf("stream=%t: X-Accel-Buffering=%q want=%q", stream, got, want)
 		}
-		if got := header.Get("X-Trace"); got != "keep-me" {
-			t.Errorf("X-Trace = %q, want keep-me", got)
-		}
-	})
+	}
+}
 
-	t.Run("非透传模式下为空", func(t *testing.T) {
-		header := BuildHeaders(src, false, nil, false, HeaderVars{})
-		if got := header.Get("Accept-Encoding"); got != "" {
-			t.Errorf("Accept-Encoding = %q, want empty", got)
-		}
-	})
-
-	t.Run("自定义头无法重新引入", func(t *testing.T) {
-		header := BuildHeaders(src, true, map[string]string{"Accept-Encoding": "gzip"}, false, HeaderVars{})
-		if got := header.Get("Accept-Encoding"); got != "" {
-			t.Errorf("Accept-Encoding = %q, want empty even when set via customer headers", got)
-		}
-	})
-
-	t.Run("流式请求关闭 Nginx 缓冲", func(t *testing.T) {
-		header := BuildHeaders(src, false, nil, true, HeaderVars{})
-		if got := header.Get("X-Accel-Buffering"); got != "no" {
-			t.Errorf("X-Accel-Buffering = %q, want no", got)
-		}
-	})
-
-	t.Run("非流式请求不设置缓冲头", func(t *testing.T) {
-		header := BuildHeaders(src, false, nil, false, HeaderVars{})
-		if got := header.Get("X-Accel-Buffering"); got != "" {
-			t.Errorf("X-Accel-Buffering = %q, want empty", got)
-		}
-	})
+func checkStrippedHeader(t *testing.T, src http.Header, key, value string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name    string
+		forward bool
+		custom  map[string]string
+	}{
+		{"透传", true, nil},
+		{"非透传", false, nil},
+		{"自定义头无法重新引入", true, map[string]string{key: value}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := BuildHeaders(src, tc.forward, tc.custom, false, HeaderVars{})
+			for _, name := range []string{key, "Authorization", "X-Api-Key", "X-Goog-Api-Key"} {
+				if got := header.Get(name); got != "" {
+					t.Errorf("unexpected %s=%q", name, got)
+				}
+			}
+			if tc.forward && (header.Get("X-Trace") != "keep-me" || header.Get("Accept") != src.Get("Accept")) {
+				t.Errorf("lost forwarded headers: %v", header)
+			}
+		})
+	}
 }
 
 // 端到端复现：mock 一个按 Accept-Encoding 返回 gzip 的上游（真实网关/CDN 的常见行为），
@@ -213,29 +202,5 @@ func TestBuildHeadersStripsAdminTokenHeader(t *testing.T) {
 	src.Set("x-llmio-admin-token", "console-admin-secret")
 	src.Set("X-Trace", "keep-me")
 
-	t.Run("透传模式下剔除管理令牌专用头", func(t *testing.T) {
-		header := BuildHeaders(src, true, nil, false, HeaderVars{})
-		for _, name := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "X-LLMIO-Admin-Token"} {
-			if got := header.Get(name); got != "" {
-				t.Errorf("%s = %q, want empty", name, got)
-			}
-		}
-		if got := header.Get("X-Trace"); got != "keep-me" {
-			t.Errorf("X-Trace = %q, want keep-me", got)
-		}
-	})
-
-	t.Run("非透传模式下不包含管理令牌专用头", func(t *testing.T) {
-		header := BuildHeaders(src, false, nil, false, HeaderVars{})
-		if got := header.Get("X-LLMIO-Admin-Token"); got != "" {
-			t.Errorf("X-LLMIO-Admin-Token = %q, want empty", got)
-		}
-	})
-
-	t.Run("自定义头无法重新引入管理令牌专用头", func(t *testing.T) {
-		header := BuildHeaders(src, true, map[string]string{"X-LLMIO-Admin-Token": "reintroduced"}, false, HeaderVars{})
-		if got := header.Get("X-LLMIO-Admin-Token"); got != "" {
-			t.Errorf("X-LLMIO-Admin-Token = %q, want empty even when set via customer headers", got)
-		}
-	})
+	checkStrippedHeader(t, src, "X-LLMIO-Admin-Token", "reintroduced")
 }

@@ -4,21 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// 这一组测试用的语料是**从真端点抓下来的片段**（2026-10-06），不是手写的
-// 迷你样例。理由：这个包的全部价值都建立在"真实数据的形态"上——哪一档
-// 价格会缺、哪个字段名是个陷阱、哪些键带命名空间——手写样例只会把作者的
-// 假设再抄一遍，等于没测。
-//
-// 片段本身做了裁剪（只留十来条），但每条都是原样拷贝，没有改写字段。
+// 语料为 2026-10-06 从真实端点裁剪的原始条目。
 const (
 	fixtureModelsDev = "modelsdev_fragment.json"
 	fixtureLiteLLM   = "litellm_fragment.json"
@@ -37,70 +35,59 @@ func readFixture(t *testing.T, name string) []byte {
 	return raw
 }
 
-// modelsDevCatalog 直接从语料解出索引，不经过 HTTP。
-func modelsDevCatalog(t *testing.T) *Catalog {
+func decodeFixture[T any](t *testing.T, body []byte) map[string]T {
 	t.Helper()
-	var raw map[string]modelsDevProvider
-	if err := json.Unmarshal(readFixture(t, fixtureModelsDev), &raw); err != nil {
-		t.Fatalf("解 models.dev 语料: %v", err)
-	}
-	return parseModelsDev(raw, testFetchedAt)
-}
-
-func liteLLMRaw(t *testing.T) map[string]json.RawMessage {
-	t.Helper()
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(readFixture(t, fixtureLiteLLM), &raw); err != nil {
-		t.Fatalf("解 LiteLLM 语料: %v", err)
+	var raw map[string]T
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("解码 %T: %v", raw, err)
 	}
 	return raw
 }
 
-func liteLLMCatalog(t *testing.T) *Catalog {
+func modelsDevCatalog(t *testing.T) *Catalog {
 	t.Helper()
-	return parseLiteLLM(liteLLMRaw(t), testFetchedAt)
+	return parseModelsDev(decodeFixture[modelsDevProvider](t, readFixture(t, fixtureModelsDev)), testFetchedAt)
 }
 
-// entryOf 按"上游 id + 模型 id"取一条，取不到就让测试失败。
-//
-// 断言里到处要 `cat.entries[i].X`，而下标是构建顺序的产物、不该写进测试；
-// 用这个取法，索引顺序变了测试不会跟着碎。
-func entryOf(t *testing.T, cat *Catalog, provider, model string) Entry {
+func liteLLMCatalog(t *testing.T) *Catalog {
 	t.Helper()
-	for _, e := range cat.entries {
+	return parseLiteLLM(decodeFixture[json.RawMessage](t, readFixture(t, fixtureLiteLLM)), testFetchedAt)
+}
+
+func findEntry(cat *Catalog, provider, model string) *Entry {
+	for i, e := range cat.entries {
 		if e.Provider == provider && e.Model == model {
-			return e
+			return &cat.entries[i]
 		}
 	}
-	t.Fatalf("语料里没有 %s / %s", provider, model)
-	return Entry{}
+	return nil
+}
+
+func entryOf(t *testing.T, cat *Catalog, provider, model string) Entry {
+	t.Helper()
+	e := findEntry(cat, provider, model)
+	if e == nil {
+		t.Fatalf("语料里没有 %s / %s", provider, model)
+	}
+	return *e
 }
 
 func hasEntry(cat *Catalog, provider, model string) bool {
-	for _, e := range cat.entries {
-		if e.Provider == provider && e.Model == model {
-			return true
-		}
-	}
-	return false
+	return findEntry(cat, provider, model) != nil
 }
 
-// stubDoer 顶替 HTTP 客户端。两个 Source 的 Fetch 都只用到 Do，
-// 所以这一个桩同时服务两个源的抓取测试。
 type stubDoer struct {
 	status int
 	body   []byte
 	err    error
 
 	gotURL      string
-	gotAccept   string
 	gotHeaders  http.Header
 	gotDeadline time.Time
 }
 
 func (s *stubDoer) Do(req *http.Request) (*http.Response, error) {
 	s.gotURL = req.URL.String()
-	s.gotAccept = req.Header.Get("Accept")
 	s.gotHeaders = req.Header.Clone()
 	s.gotDeadline, _ = req.Context().Deadline()
 	if s.err != nil {
@@ -146,10 +133,7 @@ type fakeSource struct {
 	cat  *Catalog
 	err  error
 
-	// fetches 由**两个 goroutine** 碰：kick 起的后台刷新在写，测试在自己的
-	// goroutine 里轮询着读（陈旧缓存的用例正是要确认"后台确实去抓了"）。
-	// 普通 int 在这里是数据竞争——-race 报出来的是这一行，而读的人多半会
-	// 以为生产代码在抢，所以直接做成原子的。
+	unblock chan struct{}
 	fetches atomic.Int64
 }
 
@@ -157,53 +141,189 @@ func (f *fakeSource) Name() string { return f.name }
 
 func (f *fakeSource) Fetch(context.Context) (*Catalog, error) {
 	f.fetches.Add(1)
+	if f.unblock != nil {
+		<-f.unblock
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.cat, nil
 }
 
-// fetchCount 读抓取次数。给测试用，避免各处再散着写 Load()。
 func (f *fakeSource) fetchCount() int { return int(f.fetches.Load()) }
 
-// testManager 建一个两个源都已装好索引的管理器——整条建议路径不碰网络。
-//
-// 装索引走的是 SetCatalog，与将来"把快照编进二进制"（§7）用的是同一个口子，
-// 所以这里的测试路径与那条离线路径是同一条。
-func testManager(t *testing.T, modelsDev, liteLLM *Catalog) *Manager {
-	t.Helper()
-	m := NewManager(
-		&fakeSource{name: SourceModelsDev, cat: modelsDev},
-		&fakeSource{name: SourceLiteLLM, cat: liteLLM},
-	)
-	m.now = func() time.Time { return testFetchedAt.Add(time.Hour) }
-	if modelsDev != nil {
-		m.SetCatalog(modelsDev)
+func managerAt(now time.Time, first Source, others ...Source) *Manager {
+	m := NewManager(append([]Source{first}, others...)...)
+	m.now = func() time.Time { return now }
+	return m
+}
+
+func cachedManager(first *Catalog, others ...*Catalog) *Manager {
+	sources := make([]Source, 0, len(others))
+	for _, cat := range others {
+		sources = append(sources, &fakeSource{name: cat.Source, cat: cat})
 	}
-	if liteLLM != nil {
-		m.SetCatalog(liteLLM)
+	m := managerAt(testFetchedAt.Add(time.Hour), &fakeSource{name: first.Source, cat: first}, sources...)
+	m.SetCatalog(first)
+	for _, cat := range others {
+		m.SetCatalog(cat)
 	}
 	return m
 }
 
-// fullTestManager 是两个源都装了真语料的管理器，最常用。
 func fullTestManager(t *testing.T) *Manager {
 	t.Helper()
-	return testManager(t, modelsDevCatalog(t), liteLLMCatalog(t))
+	return cachedManager(modelsDevCatalog(t), liteLLMCatalog(t))
 }
 
-func boolValue(t *testing.T, p *bool) bool {
+func checkNoFetch(t *testing.T, m *Manager, phase string, sources ...*fakeSource) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, src := range sources {
+		check(t, phase+" "+src.name+" 抓取次数", src.fetchCount(), 0)
+		check(t, phase+" "+src.name+" 后台刷新", m.sources[src.name].inflight, false)
+	}
+}
+
+func checkStrings(t *testing.T, field string, got, want []string) {
+	t.Helper()
+	if (got == nil) != (want == nil) || len(got) != len(want) {
+		t.Errorf("%s = %#v，期望 %#v", field, got, want)
+		return
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s[%d] = %q，期望 %q", field, i, got[i], want[i])
+		}
+	}
+}
+
+func check[T comparable](t *testing.T, field string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s = %#v，期望 %#v", field, got, want)
+	}
+}
+
+func checkPtr[T comparable](t *testing.T, field string, got, want *T) {
+	t.Helper()
+	switch {
+	case got != nil && want != nil:
+		check(t, field, *got, *want)
+	case got != nil:
+		t.Errorf("%s = %v，期望 nil", field, *got)
+	case want != nil:
+		t.Errorf("%s = nil，期望 %v", field, *want)
+	}
+}
+
+func value[T any](t *testing.T, p *T) T {
 	t.Helper()
 	if p == nil {
-		t.Fatalf("期望非 nil 的 bool 指针")
+		t.Fatalf("期望非 nil 的 %T", p)
 	}
 	return *p
 }
 
-func floatValue(t *testing.T, p *float64) float64 {
-	t.Helper()
-	if p == nil {
-		t.Fatalf("期望非 nil 的 float 指针")
+func (m *Manager) sourceError(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if state := m.sources[name]; state != nil {
+		return state.lastErr
 	}
-	return *p
+	return nil
+}
+
+const emptyData = `{"data":[]}`
+
+func fetchSample(t *testing.T, name string, body []byte, url string, timeout time.Duration, count int) *Catalog {
+	t.Helper()
+	stub := &stubDoer{status: http.StatusOK, body: body}
+	src := remoteSource{name, stub}
+	check(t, "Name", src.Name(), name)
+	cat, err := src.Fetch(t.Context())
+	if err != nil {
+		t.Fatalf("%s Fetch: %v", name, err)
+	}
+	check(t, "URL", stub.gotURL, url)
+	check(t, "Accept", stub.gotHeaders.Get("Accept"), "application/json")
+	check(t, "Authorization", stub.gotHeaders.Get("Authorization"), "")
+	check(t, "Cookie", stub.gotHeaders.Get("Cookie"), "")
+	if stub.gotDeadline.IsZero() {
+		t.Error("Fetch 未设置总超时")
+	} else if left := time.Until(stub.gotDeadline); left <= 0 || left > timeout {
+		t.Errorf("超时剩余 %v，期望 (0, %v]", left, timeout)
+	}
+	check(t, "Source", cat.Source, name)
+	check(t, "EntryCount", cat.EntryCount, count)
+	return cat
+}
+
+func checkFetchErrors(t *testing.T, name string, status int, empty, malformed string, network error) {
+	t.Helper()
+	emptyMessage := "empty model catalog"
+	if empty == emptyData {
+		emptyMessage = "empty payload"
+	}
+	for _, tc := range []struct {
+		label   string
+		doer    *stubDoer
+		message string
+		cause   error
+	}{
+		{"状态码不是 200", &stubDoer{status: status, body: []byte(empty)}, fmt.Sprintf("status code %d", status), nil},
+		{"载荷为空", &stubDoer{body: []byte(empty)}, emptyMessage, nil},
+		{"网络错误", &stubDoer{err: network}, network.Error(), network},
+		{"载荷不是合法 JSON", &stubDoer{body: []byte(malformed)}, "decode", nil},
+		{"响应体超过上限", &stubDoer{body: bytes.Repeat([]byte(" "), maxResponseBytes+1)}, "response body too large", errResponseTooLarge},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			_, err := (remoteSource{name, tc.doer}).Fetch(t.Context())
+			if err == nil {
+				t.Fatal("期望报错")
+			}
+			if !strings.Contains(err.Error(), tc.message) {
+				t.Errorf("err = %q，期望包含 %q", err, tc.message)
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Errorf("err = %v，期望 errors.Is(%v)", err, tc.cause)
+			}
+		})
+	}
+	t.Run("总超时覆盖响应体读取", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		src := remoteSource{name, ctxBodyDoer{}}
+		if _, err := src.Fetch(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("读取阻塞响应体：%v，期望超时", err)
+		}
+	})
+}
+
+func checkFailedRefresh(t *testing.T, stale *Catalog, body []byte, cause error) {
+	t.Helper()
+	name := stale.Source
+	m := managerAt(stale.FetchedAt.Add(time.Hour), remoteSource{name, &stubDoer{body: body}})
+	m.SetCatalog(stale)
+	got, err := m.Refresh(t.Context(), name)
+	if err == nil || cause != nil && !errors.Is(err, cause) {
+		t.Fatalf("%s Refresh 应失败，err=%v，期望原因=%v", name, err, cause)
+	}
+	if got != stale {
+		t.Error("刷新失败应返回旧快照")
+	}
+	if cached, err := m.Catalog(t.Context(), name); err != nil || cached != stale {
+		t.Errorf("刷新失败后旧快照被覆盖：cat=%p err=%v", cached, err)
+	}
+	if m.sourceError(name) == nil {
+		t.Error("刷新失败应记录 lastErr")
+	}
+}
+
+func checkPrices(t *testing.T, entry Entry, input, cacheRead, output *float64) {
+	t.Helper()
+	checkPtr(t, entry.Model+" InputPrice", entry.InputPrice, input)
+	checkPtr(t, entry.Model+" CacheReadPrice", entry.CacheReadPrice, cacheRead)
+	checkPtr(t, entry.Model+" OutputPrice", entry.OutputPrice, output)
 }

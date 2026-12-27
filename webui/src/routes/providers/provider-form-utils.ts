@@ -11,16 +11,9 @@ export const parseConfigJson = (raw?: string | null): ConfigFieldMap | null => {
       return null;
     }
 
-    const entries: [string, string][] = [];
-    for (const [key, value] of Object.entries(parsed)) {
-      if (["string", "number", "boolean"].includes(typeof value)) {
-        entries.push([key, String(value)]);
-        continue;
-      }
-      return null;
-    }
-
-    return Object.fromEntries(entries);
+    const entries = Object.entries(parsed);
+    if (entries.some(([, value]) => !["string", "number", "boolean"].includes(typeof value))) return null;
+    return Object.fromEntries(entries.map(([key, value]) => [key, String(value)]));
   } catch {
     return null;
   }

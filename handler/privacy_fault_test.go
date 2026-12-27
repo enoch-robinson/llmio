@@ -27,9 +27,8 @@ import (
 
 func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	var proxyCalls, direct atomic.Int32
-	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.Add(1); w.WriteHeader(500) }))
-	defer trap.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	trap := relayServer(t, func(w http.ResponseWriter, r *http.Request) { direct.Add(1); w.WriteHeader(500) })
+	proxy := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		proxyCalls.Add(1)
 		b, _ := io.ReadAll(r.Body)
 		if !strings.HasPrefix(r.RequestURI, trap.URL+"/") || !bytes.Contains(b, []byte(privacy.Prefix)) {
@@ -40,16 +39,11 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 			t.Error("caller data at proxy")
 		}
 		http.Redirect(w, r, trap.URL+"/other", 302)
-	}))
-	defer proxy.Close()
+	})
 	cfg := setupPrivacy(t, trap.URL)
 	var provider models.Provider
-	if err := models.DB.First(&provider).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&provider).Update("proxy", proxy.URL).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.First(&provider).Error)
+	requireNoError(t, models.DB.Model(&provider).Update("proxy", proxy.URL).Error)
 	dest, err := service.PrivacyDestinations(models.DB)
 	if err != nil || len(dest) != 1 || dest[0].ProxyHash == "" {
 		t.Fatal("missing proxy binding")
@@ -62,9 +56,7 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	if w.Code < 400 || proxyCalls.Load() != 1 || direct.Load() != 0 {
 		t.Fatalf("status=%d proxy=%d direct=%d", w.Code, proxyCalls.Load(), direct.Load())
 	}
-	if err := models.DB.Model(&provider).Update("proxy", "").Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&provider).Update("proxy", "").Error)
 	service.InvalidateModelRouteCache()
 	w = gatewayRequest(ChatCompletionsHandler, sampleChat)
 	if w.Code != 503 || direct.Load() != 0 || proxyCalls.Load() != 1 {
@@ -77,9 +69,7 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 	body := fmt.Sprintf(exitMessages, legacy+" "+sampleAddress)
 	path := filepath.Join(t.TempDir(), "detector")
 	socket, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer socket.Close()
 	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
 	var calls atomic.Int32
@@ -96,15 +86,14 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 	go worker.Serve(socket)
 	defer worker.Close()
 	var sent atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		sent.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		if bytes.Contains(raw, []byte(sampleAddress)) || !strings.HasPrefix(gjson.GetBytes(raw, "messages.0.content").Str, legacy+" "+privacy.Prefix) {
 			t.Error("expected only the parsed mailbox to be masked")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}, {Kind: "CASE", Pattern: `project-[0-9]+`}}
 	cfg.Policies[0].Actions = map[string]privacy.Action{"PROJECT": {Action: "block"}, "CASE": {Action: "block"}}
@@ -121,8 +110,7 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 	if w.Code != 200 || sent.Load() != 2 || calls.Load() != 0 {
 		t.Fatal("optional NER", w.Code)
 	}
-	waitFor(t, "optional processing", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var event models.PrivacyEvent
 	if err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&event).Error; err != nil || event.Partial || event.Masked != 1 || gjson.Get(event.Counts, "EMAIL").Int() != 1 {
 		t.Fatal("unexpected parsed audit", err)
@@ -139,18 +127,15 @@ func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
 }
 
 func TestPrivacyPlaintextFallback(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		tag := gjson.GetBytes(raw, "messages.0.content").Str
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s secret@example.org"}}]}`, tag)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
-	if err := service.SaveLogCompressPolicy(t.Context(), &models.LogCompressPolicy{Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.SaveLogCompressPolicy(t.Context(), &models.LogCompressPolicy{Enabled: true}))
 	defer func() {
 		if err := service.SaveLogCompressPolicy(t.Context(), service.DefaultLogCompressPolicy()); err != nil {
 			t.Error(err)
@@ -160,8 +145,7 @@ func TestPrivacyPlaintextFallback(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), sampleAddress) {
 		t.Fatalf("client %d", w.Code)
 	}
-	waitFor(t, "plain log", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var kind, text string
 	if err := models.DB.Raw("SELECT typeof(input),input FROM chat_ios").Row().Scan(&kind, &text); err != nil || kind != "text" || strings.Contains(text, "@") || !strings.Contains(text, "[REDACTED]") {
 		t.Fatalf("plaintext input: %s %s %v", kind, text, err)
@@ -173,7 +157,7 @@ func TestPrivacyPlaintextFallback(t *testing.T) {
 }
 
 func TestPrivacyTruncatedStream(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		tag := gjson.GetBytes(raw, "messages.0.content").Str
 		if len(tag) < 10 {
@@ -184,8 +168,7 @@ func TestPrivacyTruncatedStream(t *testing.T) {
 		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok%s\"}}]}\n\n", tag[:10])
 		w.(http.Flusher).Flush()
 		io.WriteString(w, `data: {"choices":[{"delta":{"content":"alice@company.cn`)
-	}))
-	defer up.Close()
+	})
 	publish(t, setupPrivacy(t, up.URL))
 	w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1))
 	if !strings.Contains(w.Body.String(), "ok") || strings.Contains(w.Body.String(), "alice") || strings.Contains(w.Body.String(), privacy.Prefix) {
@@ -200,7 +183,7 @@ func TestPrivacyTruncatedStream(t *testing.T) {
 
 func TestPrivacySlowReaderCancel(t *testing.T) {
 	stopped := make(chan struct{})
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		defer close(stopped)
 		raw, _ := io.ReadAll(r.Body)
 		tag := gjson.GetBytes(raw, "messages.0.content").Str
@@ -211,8 +194,7 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 			}
 			w.(http.Flusher).Flush()
 		}
-	}))
-	defer up.Close()
+	})
 	publish(t, setupPrivacy(t, up.URL))
 	r := gin.New()
 	r.POST("/", func(c *gin.Context) {
@@ -225,9 +207,7 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "POST", gw.URL, strings.NewReader(strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1)))
 	res, err := gw.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer res.Body.Close()
 	b := make([]byte, 160)
 	if _, err := io.ReadFull(res.Body, b); err != nil || !bytes.Contains(b, []byte(sampleAddress)) {
@@ -244,11 +224,7 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("upstream not canceled")
 	}
-	waitFor(t, "lease release", func() bool {
-		protectedTraffic.mu.Lock()
-		defer protectedTraffic.mu.Unlock()
-		return protectedTraffic.used == 0 && len(protectedTraffic.keys) == 0
-	})
+	waitPrivacyRelease(t)
 }
 
 func TestPrivacyStatsRecentInspections(t *testing.T) {
@@ -272,9 +248,7 @@ func TestPrivacyStatsRecentInspections(t *testing.T) {
 	for i := int64(1); i <= 100; i++ {
 		events = append(events, models.PrivacyEvent{Trace: fmt.Sprint(i), CreatedAt: now, InspectUS: i})
 	}
-	if err := models.DB.CreateInBatches(events, 32).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.CreateInBatches(events, 32).Error)
 	s := stats()
 	for k, want := range map[string]int64{"checked": 100, "inspect_samples": 100, "inspect_p50_us": 50, "inspect_p95_us": 95, "inspect_p99_us": 99, "audit_lost": int64(service.AuditLost()), "log_queue_drops": int64(service.LogQueueDrops()), "log_write_failures": int64(service.LogWriteFailures())} {
 		if !s.Get(k).Exists() || s.Get(k).Int() != want {
@@ -309,9 +283,7 @@ func TestPrivacyAnalysis(t *testing.T) {
 	rows[2].Outcome = "privacy_blocked"
 	rows[3].Counts = `{"EMAIL":3}`
 	rows[3].InspectUS = 99
-	if err := models.DB.CreateInBatches(rows, 32).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.CreateInBatches(rows, 32).Error)
 	for group, label := range map[string]string{"model": "m", "provider_id": "3", "key_id": "2", "association_id": "4"} {
 		s := get("stats?model=m&group=" + group)
 		if s.Get("ranking.0.label").String() != label {
@@ -356,9 +328,7 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 			ev.Counts = "null"
 			ev.Outcome = "privacy_blocked"
 		}
-		if err := models.DB.Create(&ev).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&ev).Error)
 	}
 	get := func(q string) string {
 		t.Helper()
@@ -392,26 +362,21 @@ func TestAuditRollupMatchesSQL(t *testing.T) {
 	compare(now.Add(4 * time.Minute))
 	compare(now.Add(-time.Second))
 	compare(now.Add(time.Hour))
-	if err := models.DB.Where("created_at <= ?", now.Add(-time.Minute)).Delete(&models.PrivacyEvent{}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Where("created_at <= ?", now.Add(-time.Minute)).Delete(&models.PrivacyEvent{}).Error)
 	compare(now.Add(time.Hour))
-	if err := models.DB.Where("1=1").Delete(&models.PrivacyEvent{}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Where("1=1").Delete(&models.PrivacyEvent{}).Error)
 	compare(now.Add(time.Hour))
 }
 
 func TestPrivacyDetailsWithoutIO(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if !bytes.Contains(body, []byte(sampleAddress)) {
 			t.Error("observe changed input")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}`)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Mode = "observe"
 	cfg.Audit = privacy.AuditSettings{Level: "context"}
@@ -464,9 +429,7 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 		t.Fatal("feedback not removed")
 	}
 	mark(0, true, 200)
-	if err := models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error)
 	mark(0, false, 404)
 	if row := get(q); row.Get("false_positives").Exists() || row.Get("details").Exists() || !row.Get("counts").Exists() {
 		t.Fatal(row)
@@ -555,21 +518,13 @@ func TestPrivacyOriginal(t *testing.T) {
 	if len(items) != 2 || items[0].Get("match").Str != "third@example.org" || items[1].Raw != data.Raw || strings.Contains(selected, "other@example.org") {
 		t.Fatal("wrong original selection or order")
 	}
-	if err = models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&ev).Update("details_until", time.Now().Add(-time.Minute)).Error)
 	post(batch, true, 404)
-	if err = models.DB.Model(&ev).Update("details_until", time.Now().Add(time.Hour)).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(2*time.Hour)).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&ev).Update("details_until", time.Now().Add(time.Hour)).Error)
+	requireNoError(t, models.DB.Model(&ev).Update("original_until", time.Now().Add(2*time.Hour)).Error)
 	get(path+"0", true, 503)
 	post(batch, true, 503)
-	if err = models.DB.Model(&ev).Update("original_until", time.Now().Add(-time.Minute)).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&ev).Update("original_until", time.Now().Add(-time.Minute)).Error)
 	get(path+"0", true, 404)
 	post(batch, true, 404)
 	masked := get("?trace=original-test", true, 200)

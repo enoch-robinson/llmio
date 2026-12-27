@@ -17,8 +17,6 @@ import (
 
 func mockFailure(t *testing.T, status int, code string) {
 	t.Helper()
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
 	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
 		body := `{"error":{"code":"` + code + `","message":"PRIVATE","param":"max_output_tokens"}}`
 		if status == 200 {
@@ -30,7 +28,7 @@ func mockFailure(t *testing.T, status int, code string) {
 
 func requestFailure(t *testing.T, m *Manager) error {
 	t.Helper()
-	req, _ := http.NewRequestWithContext(t.Context(), "POST", Base+"/responses", strings.NewReader("{}"))
+	req := responseRequest(t.Context(), "{}")
 	res, err := bindTest(t, m, 1).RoundTrip(req)
 	if err != nil {
 		return err
@@ -64,10 +62,7 @@ func TestCanFailoverBeforeSubscriptionOutput(t *testing.T) {
 		{"truncated", rejected + strings.Repeat(" ", 16<<10), 503, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
-			old := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = old })
+			m := connectedManager(t)
 			http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})
@@ -80,14 +75,9 @@ func TestCanFailoverBeforeSubscriptionOutput(t *testing.T) {
 }
 
 func TestSubscriptionTimeoutBeforeTokenDispatch(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	if err := m.beginMutation(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	m := connectedManager(t)
+	checkErr(t, m.beginMutation(t.Context()))
 	defer m.endMutation()
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
 	http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 		t.Fatal("unexpected POST while waiting for token")
 		return nil, ErrResponse
@@ -95,15 +85,14 @@ func TestSubscriptionTimeoutBeforeTokenDispatch(t *testing.T) {
 	tr := bindTest(t, m, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+	req := responseRequest(ctx, "{}")
 	if _, err := tr.RoundTrip(req); !AdmissionDenied(err) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting for token: %v", err)
 	}
 }
 
 func TestSubscriptionRefreshBackoffBeforeDispatch(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	m.mu.Lock()
 	m.refreshAfter = time.Now().Add(time.Minute)
 	m.data.Credentials.ExpiresAt = time.Now()
@@ -114,10 +103,7 @@ func TestSubscriptionRefreshBackoffBeforeDispatch(t *testing.T) {
 }
 
 func TestSubscriptionConnectionFailureReplay(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := connectedManager(t)
 	for _, op := range []string{"dial", "read", "write"} {
 		http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 			return nil, &net.OpError{Op: op, Err: io.ErrUnexpectedEOF}
@@ -150,8 +136,7 @@ func TestUpstreamFailureState(t *testing.T) {
 		{400, "PRIVATE", "connected"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
+			m := connectedManager(t)
 			mockFailure(t, tc.status, tc.code)
 			err := requestFailure(t, m)
 			s := m.Status()
@@ -181,10 +166,7 @@ func TestUpstreamFailureState(t *testing.T) {
 }
 
 func TestSubscriptionAmbiguous401RefreshesOnNextRequest(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := connectedManager(t)
 	calls, refreshes := 0, 0
 	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
 		refreshes++
@@ -210,8 +192,7 @@ func TestSubscriptionAmbiguous401RefreshesOnNextRequest(t *testing.T) {
 }
 
 func TestRejectedTokenNotReused(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	mockFailure(t, 401, "invalid_authentication")
 	m.refresh = func(context.Context, siwc.Credentials) (siwc.Credentials, error) {
 		return siwc.Credentials{}, ErrUnavailable
@@ -225,8 +206,7 @@ func TestRejectedTokenNotReused(t *testing.T) {
 }
 
 func TestDirectRejectedTokenBackoff(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	m.refresh = func(context.Context, siwc.Credentials) (siwc.Credentials, error) {
 		return siwc.Credentials{}, ErrUnavailable
 	}
@@ -240,8 +220,7 @@ func TestDirectRejectedTokenBackoff(t *testing.T) {
 }
 
 func TestRotationReturningRejectedToken(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
 		return c, nil
 	}
@@ -252,25 +231,20 @@ func TestRotationReturningRejectedToken(t *testing.T) {
 }
 
 func TestFailureScope(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	session, token := m.session, m.data.Credentials.AccessToken
 	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
 		c.AccessToken = "replacement"
 		return c, nil
 	}
-	if err := m.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	checkErr(t, m.Refresh(t.Context()))
 	m.failure(session, token, 200, "subscription_sharing_invalid_user", "", "", "", false)
 	if m.Status().Status != "connected" {
 		t.Fatal("late token failure invalidated rotated credentials")
 	}
 	next := m.data
 	next.View.AuthorizedAt = next.View.AuthorizedAt.Add(time.Second)
-	if err := m.save(next); err != nil {
-		t.Fatal(err)
-	}
+	checkErr(t, m.save(next))
 	m.failure(session, token, 200, "subscription_sharing_usage_limit_exceeded", "", "", "", false)
 	if m.Status().Status != "connected" {
 		t.Fatal("late quota failure paused replacement grant")
@@ -287,8 +261,7 @@ func TestFailureDuringRotation(t *testing.T) {
 		{"failed", "reauthorize"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
+			m := connectedManager(t)
 			session := m.session
 			m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
 				// An earlier stream fails while the refresh request is in flight.
@@ -326,8 +299,7 @@ func TestFailureDuringRotation(t *testing.T) {
 func TestPauseDuringRotationStopsDispatch(t *testing.T) {
 	for _, mode := range []string{"automatic catalog", "inference"} {
 		t.Run(mode, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
+			m := connectedManager(t)
 			m.data.Credentials.ExpiresAt = time.Now()
 			session := m.session
 			m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
@@ -337,8 +309,6 @@ func TestPauseDuringRotationStopsDispatch(t *testing.T) {
 				c.ExpiresAt = time.Now().Add(time.Hour)
 				return c, nil
 			}
-			old := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = old })
 			calls := 0
 			http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
 				calls++
@@ -372,8 +342,7 @@ func TestUnsavedRefreshPlanFailure(t *testing.T) {
 		"subscription_sharing_user_unavailable":     "temporary",
 	} {
 		t.Run(code, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
+			m := connectedManager(t)
 			m.data.Synced = time.Now()
 			session, token := m.session, m.data.Credentials.AccessToken
 			m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
@@ -425,15 +394,12 @@ func (b inspectingBody) Read(p []byte) (int, error) {
 func TestErrorBodyIdleTimeout(t *testing.T) {
 	for status, want := range map[int]string{401: "connected", 429: "limited", 500: "connected"} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
+			m := connectedManager(t)
 			m.idleTimeout = 40 * time.Millisecond
 			m.refresh = func(context.Context, siwc.Credentials) (siwc.Credentials, error) {
 				t.Fatal("unexpected refresh after timeout")
 				return siwc.Credentials{}, ErrUnavailable
 			}
-			old := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = old })
 			calls := 0
 			http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 				calls++
@@ -461,11 +427,8 @@ func TestErrorBodyIdleTimeout(t *testing.T) {
 }
 
 func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	m.idleTimeout = 60 * time.Millisecond
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
 	http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 		r, w := io.Pipe()
 		t.Cleanup(func() { w.Close() })
@@ -477,16 +440,12 @@ func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			tr, err := m.Bind(m.Status().ProviderID, 1, "visible", chat, stream)
-			if err != nil {
-				t.Fatal(err)
-			}
+			checkErr(t, err)
 			var observed error
 			ctx := WithResponseOptions(t.Context(), false, nil, nil, func(err error) { observed = err })
-			req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+			req := responseRequest(ctx, "{}")
 			res, err := tr.RoundTrip(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			checkErr(t, err)
 			out, err := io.ReadAll(res.Body)
 			res.Body.Close()
 			if err != nil || observed != nil || len(out) == 0 || len(m.slots) != 0 {
@@ -497,10 +456,7 @@ func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 }
 
 func TestSubscriptionRouteHealth(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := connectedManager(t)
 	for _, tc := range []struct {
 		name, event string
 		cancel      bool
@@ -521,9 +477,7 @@ func TestSubscriptionRouteHealth(t *testing.T) {
 			for _, chat := range []bool{false, true} {
 				for _, stream := range []bool{false, true} {
 					tr, err := m.Bind(m.Status().ProviderID, 1, "visible", chat, stream)
-					if err != nil {
-						t.Fatal(err)
-					}
+					checkErr(t, err)
 					var got string
 					ctx, cancel := context.WithCancel(t.Context())
 					ctx = WithRouteHealth(ctx, func(healthy bool) {
@@ -533,7 +487,7 @@ func TestSubscriptionRouteHealth(t *testing.T) {
 							got += "failure"
 						}
 					})
-					req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+					req := responseRequest(ctx, "{}")
 					res, err := tr.RoundTrip(req)
 					if err != nil {
 						cancel()
@@ -571,10 +525,7 @@ func TestResponseOptions(t *testing.T) {
 		{`{"type":"error","code":"subscription_sharing_invalid_user"}`, ErrUnavailable},
 		{`{"type":"error","code":"subscription_sharing_unsupported_capability"}`, ErrInvalid},
 	} {
-		m := testManager(t)
-		connect(t, m)
-		old := http.DefaultTransport
-		t.Cleanup(func() { http.DefaultTransport = old })
+		m := connectedManager(t)
 		http.DefaultTransport = mockHTTP(quotaTestResponse(quotaSSE("", tc.body), http.Header{"X-Request-Id": {"req_PRIVATE"}}))
 		var usage [4]int64
 		var failure error
@@ -584,14 +535,10 @@ func TestResponseOptions(t *testing.T) {
 			},
 			func(err error) { failure = err })
 		tr, err := m.Bind(m.Status().ProviderID, 1, "visible", true, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+		checkErr(t, err)
+		req := responseRequest(ctx, "{}")
 		res, err := tr.RoundTrip(req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		checkErr(t, err)
 		out, err := io.ReadAll(res.Body)
 		res.Body.Close()
 		data, _ := json.Marshal(m.Status().Events)
@@ -603,8 +550,7 @@ func TestResponseOptions(t *testing.T) {
 }
 
 func TestFailedSaveProtectsAccount(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	m.version++
 	mockFailure(t, 429, "rate_limit_exceeded")
 	if requestFailure(t, m) == nil || m.Status().Status != "limited" {
@@ -615,8 +561,7 @@ func TestFailedSaveProtectsAccount(t *testing.T) {
 func TestLocalQueueDiagnostic(t *testing.T) {
 	t.Setenv("LLMIO_CHATGPT_QUEUE_SIZE", "20")
 	t.Setenv("LLMIO_CHATGPT_IDLE_SECONDS", "11")
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	for range cap(m.queue) {
 		m.queue <- struct{}{}
 	}
@@ -628,14 +573,13 @@ func TestLocalQueueDiagnostic(t *testing.T) {
 }
 
 func TestQueueCancellation(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	for range cap(m.slots) {
 		m.slots <- struct{}{}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+	req := responseRequest(ctx, "{}")
 	_, err := bindTest(t, m, 1).RoundTrip(req)
 	if !errors.Is(err, context.Canceled) || len(m.queue) != 0 || m.Status().Status != "connected" {
 		t.Fatalf("queue cancellation changed admission: %v", err)
@@ -654,11 +598,8 @@ func TestIdleConfiguration(t *testing.T) {
 
 func TestUpstreamIdle(t *testing.T) {
 	for _, beforeHeaders := range []bool{true, false} {
-		m := testManager(t)
-		connect(t, m)
+		m := connectedManager(t)
 		m.idleTimeout = 25 * time.Millisecond
-		old := http.DefaultTransport
-		t.Cleanup(func() { http.DefaultTransport = old })
 		http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
 			if beforeHeaders {
 				<-r.Context().Done()
@@ -671,16 +612,14 @@ func TestUpstreamIdle(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		var observed error
 		ctx = WithResponseOptions(ctx, false, nil, nil, func(err error) { observed = err })
-		req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader("{}"))
+		req := responseRequest(ctx, "{}")
 		res, err := bindTest(t, m, 1).RoundTrip(req)
 		if beforeHeaders {
 			if !errors.Is(err, ErrIdleTimeout) {
 				t.Fatalf("header timeout: %v", err)
 			}
 		} else {
-			if err != nil {
-				t.Fatal(err)
-			}
+			checkErr(t, err)
 			_, _ = io.ReadAll(res.Body)
 			res.Body.Close()
 			if !errors.Is(observed, ErrIdleTimeout) {

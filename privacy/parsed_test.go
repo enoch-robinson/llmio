@@ -2,14 +2,8 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/json"
-	"image"
-	"image/png"
 	"io"
-	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -94,25 +88,13 @@ func TestParsedProjectionDictionary(t *testing.T) {
 }
 
 func TestParsedOCRCopies(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ocr")
-	sock, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveDetector(t, "ocr", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ocr" {
 			t.Error(r.URL.Path)
 		}
 		io.WriteString(w, `{"complete":true,"boxes":[{"text":"Authorization: Bearer ocrPrivate823","x":1,"y":1,"w":4,"h":4}]}`)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
-		t.Fatal(err)
-	}
-	raw := `{"note":"ocrPrivate823","image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(buf.Bytes()) + `"}`
+	})
+	raw := `{"note":"ocrPrivate823","image_url":"` + pngURI(t, 8, 8, nil) + `"}`
 	for _, action := range []string{"mask", "warn", "observe"} {
 		cfg := policy()
 		cfg.OCR = true
@@ -137,10 +119,7 @@ func TestParsedURLCopies(t *testing.T) {
 	e := engineFor(t, policy())
 	urls := "https://usr:one+two%2Fthree@example.org/?password=red+blue%2Bgreen&token=encoded%2Ftoken"
 	text := strings.Repeat("plain\n", 400) + urls
-	raw, err := json.Marshal(map[string]string{"content": text, "note": "one+two/three red blue+green encoded/token", "other": "one two/three red+blue+green"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := mustJSON(t, map[string]string{"content": text, "note": "one+two/three red blue+green encoded/token", "other": "one two/three red+blue+green"})
 	for i := range 2 {
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
@@ -210,10 +189,7 @@ func TestParsedRequestRejectsLegacyTriggers(t *testing.T) {
 		}
 		e := engineFor(t, cfg)
 		for _, text := range turns {
-			raw, err := json.Marshal(map[string]string{"role": "tool", "content": text, "digest": "3bc1c594fc5b7db650011245a5cc809d"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			raw := mustJSON(t, map[string]string{"role": "tool", "content": text, "digest": "3bc1c594fc5b7db650011245a5cc809d"})
 			p := e.MatchRequest(1, "source")
 			out, err := p.Inspect(t.Context(), raw)
 			if err != nil || !bytes.Equal(out, raw) {
@@ -292,10 +268,7 @@ func TestParsedHistoryPolicyAndRecheck(t *testing.T) {
 	cfg.Rules = []Rule{{Kind: "CUSTOM", Word: "legacy"}}
 	cfg.Actions = map[string]Action{"CUSTOM": {Action: "block"}}
 	other := Policy{Name: "only-network", Mode: "enforce", Infrastructure: true, Actions: map[string]Action{"EMAIL": {Action: "block"}}}
-	e, err := Compile(Config{Policies: []Policy{cfg, other}, RetentionDays: 1, Audit: AuditSettings{Level: "details"}}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, Config{Policies: []Policy{cfg, other}, RetentionDays: 1, Audit: AuditSettings{Level: "details"}}, 1)
 	text := strings.Repeat("legacy sk-aB12cd34 ", 160) + "alice@example.org 192.0.2.1"
 	for i, role := range []string{"assistant", "user"} {
 		raw := `{"messages":[{"role":"` + role + `","content":"` + text + `"}]}`

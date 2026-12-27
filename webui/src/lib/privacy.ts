@@ -57,8 +57,9 @@ export type Policy = {
   route_to?: string
   retention?: string
 }
+export const auditLevels = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
 export type AuditSettings = {
-  level?: 'counts' | 'details' | 'context' | 'original'
+  level?: keyof typeof auditLevels
   original_hours?: number
   days?: number
   limit?: number
@@ -183,10 +184,7 @@ export function scopedPolicies(snapshot: Snapshot, scope: Scope) {
     related.push(p)
   }
   const prefix = `${kind.replace(/s$/, '')}-${id}`
-  const next = nextPolicyName(snapshot.config, prefix)
-  const draft: Policy = {
-    name: next, mode: 'off', bind: { [kind]: [value] }, ...presets.recommended,
-  }
+  const draft = newPolicy(snapshot.config, prefix, { [kind]: [value] })
   return { direct, related, draft, routes }
 }
 
@@ -240,11 +238,13 @@ export function presetOf(policy: Policy) {
 
 export const validDomain = (domain: string) => /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(domain)
 
+export function sameEndpoint(a: Endpoint, b: Endpoint) {
+  return a.provider_id === b.provider_id && a.protocol === b.protocol &&
+    a.proxy_hash === b.proxy_hash && a.base_url === b.base_url
+}
+
 export function registeredDomains(config: Config, endpoints: Endpoint[]) {
-  return new Map((config.destinations ?? []).filter(d =>
-    validDomain(d.domain) && endpoints.some(e =>
-      e.provider_id === d.provider_id && e.protocol === d.protocol &&
-      e.proxy_hash === d.proxy_hash && e.base_url === d.base_url))
+  return new Map((config.destinations ?? []).filter(d => validDomain(d.domain) && endpoints.some(e => sameEndpoint(e, d)))
     .map(d => [d.domain, d.domain]))
 }
 
@@ -284,7 +284,7 @@ export function auditRetention(config: Config | VersionLimits) {
   const level = audit?.level || 'counts'
   const detailDays = audit?.days ?? 0
   const originalHours = audit?.original_hours ?? 0
-  if (!['counts', 'details', 'context', 'original'].includes(level) ||
+  if (!Object.keys(auditLevels).includes(level) ||
     detailDays < 0 || detailDays > 365 || originalHours < 0 || originalHours > 168) return
   const days = level === 'counts' ? 0 : Math.min(retention, detailDays || 7)
   const hours = level === 'original' ? Math.min(days * 24, originalHours || 24) : 0
@@ -337,6 +337,10 @@ export function nextPolicyName(config: Config, prefix: string) {
   let name = prefix
   for (let i = 2; names.has(name); i++) name = `${prefix}-${i}`
   return name
+}
+
+export function newPolicy(config: Config, prefix: string, bind: Policy['bind'] = {}): Policy {
+  return { name: nextPolicyName(config, prefix), mode: 'off', bind, ...presets.recommended }
 }
 
 // Batch edits always append one shared rule. An empty binding would be global.

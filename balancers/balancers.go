@@ -26,8 +26,12 @@ type Lottery struct {
 	store map[uint]int
 }
 
+func disabled(_ uint, weight int) bool {
+	return weight <= 0
+}
+
 func NewLottery(items map[uint]int) *Lottery {
-	maps.DeleteFunc(items, func(_ uint, weight int) bool { return weight <= 0 })
+	maps.DeleteFunc(items, disabled)
 	return &Lottery{store: items}
 }
 
@@ -80,7 +84,7 @@ func NewRotor(items map[uint]int) *Rotor {
 		return cmp.Compare(b.Value, a.Value)
 	})
 	for _, entry := range entries {
-		if entry.Value > 0 {
+		if !disabled(entry.Key, entry.Value) {
 			l.PushBack(entry.Key)
 		}
 	}
@@ -88,11 +92,10 @@ func NewRotor(items map[uint]int) *Rotor {
 }
 
 func (w *Rotor) Pop() (uint, error) {
-	if w.Len() == 0 {
-		return 0, fmt.Errorf("no provide items")
+	if e := w.Front(); e != nil {
+		return e.Value.(uint), nil
 	}
-	e := w.Front()
-	return e.Value.(uint), nil
+	return 0, fmt.Errorf("no provide items")
 }
 
 func (w *Rotor) find(key uint) *list.Element {

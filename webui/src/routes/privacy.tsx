@@ -16,7 +16,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { copyMarkedAudits } from '@/lib/privacy-audit-copy'
+import { copyMarkedAudits, useAuditCopy } from '@/lib/privacy-audit-copy'
 import { PrivacyPicker } from '@/components/privacy-picker'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -29,8 +29,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import Loading from '@/components/loading'
 import { Inspector } from '@/components/privacy-inspector'
 import {
-  auditRetention, detectsKind, parsedKinds, privacyPublishOptions, removedGapLimits, validDomain,
-  actions, inspectionTime, invalidDomains, registeredDomains, isConditional, isGlobal, nextPolicyName, presets, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
+  auditLevels, auditRetention, detectsKind, parsedKinds, privacyPublishOptions, removedGapLimits, sameEndpoint, validDomain,
+  actions, inspectionTime, invalidDomains, registeredDomains, isConditional, isGlobal, newPolicy, routeLabel, visibleAuditIssues, type Action, type Config, type Endpoint, type FieldException,
   type Health, type Policy, type PrivacyEvent as Event, type Route, type Snapshot, type VersionLimits,
 } from '@/lib/privacy'
 
@@ -48,8 +48,7 @@ const columns = 'grid gap-3 sm:grid-cols-2'
 // A link identifies an array position in one version only. Reload by name.
 function selectPolicyIndex(policies: Policy[], currentName: string | undefined, search: string, version: number) {
   const params = new URLSearchParams(search)
-  const named = currentName === undefined ? -1 : policies.findIndex(policy => policy.name === currentName)
-  if (currentName !== undefined) return named
+  if (currentName !== undefined) return policies.findIndex(policy => policy.name === currentName)
   if (!params.has('index') && !params.has('version')) return 0
   const raw = params.get('index') ?? ''
   if (params.getAll('index').length !== 1 || params.getAll('version').length !== 1 ||
@@ -336,6 +335,9 @@ function PolicyEditor({
   )
 }
 
+const eventCounters = ['masked', 'restored', 'attempts', 'missing'] as const
+const eventColumns = ['time', 'model', 'key', 'domain', 'kind', ...eventCounters, 'elapsed', 'result'] as const
+
 type AuditSelection = { days: string; field: string; filter: string; slow: boolean; partial?: boolean; feedback?: boolean; until?: string }
 const outcomeCodes = ['ok', 'failed', 'privacy_blocked', 'privacy_invalid', 'privacy_uninspectable',
   'privacy_limit', 'privacy_unavailable', 'privacy_restore_failed', 'stream_failed'] as const
@@ -362,6 +364,11 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   const [revision, setRevision] = useState(0)
   const [refreshResult, setRefreshResult] = useState<RefreshResult>('idle')
   const manualRefreshRef = useRef(false)
+  function finishRefresh(result: RefreshResult) {
+    if (!manualRefreshRef.current) return
+    manualRefreshRef.current = false
+    setRefreshResult(result)
+  }
   const params = new URLSearchParams({ days })
   if (filter) params.set(field, filter)
   if (selection.feedback) params.set('feedback', '1')
@@ -396,18 +403,12 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
       .then(data => {
         if (signal.aborted) return
         setResult({ query, data })
-        if (manualRefreshRef.current) {
-          manualRefreshRef.current = false
-          setRefreshResult('success')
-        }
+        finishRefresh('success')
       })
       .catch(() => {
         if (signal.aborted) return
         setFailed(true)
-        if (manualRefreshRef.current) {
-          manualRefreshRef.current = false
-          setRefreshResult('error')
-        }
+        finishRefresh('error')
       })
     return () => controller.abort()
   }, [query, overview, revision])
@@ -418,9 +419,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   }
   const cursor = cursors.at(-1)
   const [selected, setSelected] = useState<string[]>([])
-  const [includeOriginals, setIncludeOriginals] = useState(false)
-  const copying = useRef<AbortController | null>(null)
-  const [notice, setNotice] = useState<Awaited<ReturnType<typeof copyMarkedAudits>> | 'copyBusy' | 'copyFailed'>()
+  const { copy, choice, notice, invalidate, abort } = useAuditCopy()
   const selectable = selection.feedback && !!rows?.length && input.trim() === filter
   // The list omits original_count and original_until. Only selected, unexpired
   // details could have originals; the copy helper revalidates each trace.
@@ -428,30 +427,13 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     .map(r => Math.min(Date.parse(r.details_until ?? ''), r.original_until ? Date.parse(r.original_until) : Infinity) || 0))
   useEffect(() => {
     setSelected([])
-    setIncludeOriginals(false)
-    setNotice(undefined)
-    return () => {
-      copying.current?.abort()
-      copying.current = null
-    }
-  }, [query, field, input, cursor, revision, reloading])
-  async function copySelected() {
-    if (!selectable || !selected.length || copying.current) return
-    const controller = new AbortController()
-    copying.current = controller
-    setIncludeOriginals(false)
-    setNotice('copyBusy')
-    try {
-      const result = await copyMarkedAudits(selected, t('agentPrompt'), controller.signal, includeOriginals && possibleUntil > Date.now())
-      if (!controller.signal.aborted) setNotice(result)
-    } catch {
-      if (!controller.signal.aborted) {
-        controller.abort()
-        setNotice('copyFailed')
-      }
-    } finally {
-      if (copying.current === controller) copying.current = null
-    }
+    invalidate()
+    return abort
+  }, [query, field, input, cursor, revision, reloading, invalidate, abort])
+  function copySelected() {
+    if (!selectable || !selected.length) return
+    return copy('batch', (prompt, signal, originals) =>
+      copyMarkedAudits(selected, prompt, signal, originals && possibleUntil > Date.now()))
   }
   useEffect(() => {
     setRows(undefined)
@@ -569,36 +551,19 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
         </Suspense> : stats && stats.checked > 0 && <>
         {selectable && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {possibleUntil > 0 && <OriginalCopyChoice until={possibleUntil} checked={includeOriginals}
-              disabled={notice === 'copyBusy'} change={setIncludeOriginals} />}
+            {possibleUntil > 0 && <OriginalCopyChoice until={possibleUntil} {...choice} />}
             <Button size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal py-1"
-              disabled={!selected.length || notice === 'copyBusy'} onClick={copySelected}>
+              disabled={!selected.length || choice.disabled} onClick={copySelected}>
               {t('copyMarkedAudits', { n: selected.length })}
             </Button>
             <span className={muted}>{t('copyMarkedLimit')}</span>
-            {notice && <span role="status" className={muted}>{t(notice)}</span>}
+            {notice && <span role="status" className={muted}>{t(notice.message)}</span>}
           </div>
         )}
         <Table>
           <TableHeader>
             <TableRow>
-              {(
-                [
-                  'time',
-                  'model',
-                  'key',
-                  'domain',
-                  'kind',
-                  'masked',
-                  'restored',
-                  'attempts',
-                  'missing',
-                  'elapsed',
-                  'result',
-                ] as const
-              ).map((k) => (
-                <TableHead key={k}>{t(k)}</TableHead>
-              ))}
+              {eventColumns.map(k => <TableHead key={k}>{t(k)}</TableHead>)}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -608,10 +573,9 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
                   {selectable && (
                     <Checkbox aria-label={t('selectMarkedAudit', { trace: r.trace })} className="mr-2 align-middle"
                       checked={selected.includes(r.trace)}
-                      disabled={notice === 'copyBusy' || (selected.length >= 10 && !selected.includes(r.trace))}
+                      disabled={choice.disabled || (selected.length >= 10 && !selected.includes(r.trace))}
                       onCheckedChange={checked => {
-                        setIncludeOriginals(false)
-                        setNotice(undefined)
+                        invalidate()
                         setSelected(current => checked ? [...current, r.trace] : current.filter(trace => trace !== r.trace))
                       }} />
                   )}
@@ -634,10 +598,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
                     .map(([k, v]) => `${k} × ${v}`)
                     .join(', ') || '—'}
                 </TableCell>
-                <TableCell>{r.masked}</TableCell>
-                <TableCell>{r.restored}</TableCell>
-                <TableCell>{r.attempts}</TableCell>
-                <TableCell>{r.missing}</TableCell>
+                {eventCounters.map(k => <TableCell key={k}>{r[k]}</TableCell>)}
                 <TableCell>{inspectionTime(r.inspect_us)}</TableCell>
                 <TableCell>
                   {outcomes.get(r.outcome) ?? r.outcome} {auditReason(r)} {r.partial && t('partial')} · v{r.version}
@@ -716,7 +677,7 @@ function RollbackImpact({ published, target, pending }: { published: Snapshot; t
   const { t } = useTranslation('privacy')
   const before = auditRetention(published.config)
   const after = auditRetention(target)
-  const levels = { counts: t('auditCounts'), details: t('auditDetails'), context: t('auditContext'), original: t('auditOriginal') }
+
   const days = (n: number) => n ? t('durationDays', { n }) : '—'
   const hours = (n: number) => n ? t('durationHours', { n }) : '—'
   const relaxed = removedGapLimits(published.config, target)
@@ -731,7 +692,7 @@ function RollbackImpact({ published, target, pending }: { published: Snapshot; t
         <span>{t('trusted')} · {published.config.destinations?.length ?? 0} → {target.destinations?.length ?? 0}</span>
         <strong className="mt-1 text-foreground">{t('rollbackAudit')}</strong>
         {before && after ? <>
-          <span>{t('auditLevel')} · {levels[before.level]} → {levels[after.level]}</span>
+          <span>{t('auditLevel')} · {t(auditLevels[before.level])} → {t(auditLevels[after.level])}</span>
           <span>{t('days')} · {days(before.retention)} → {days(after.retention)}</span>
           {!!(before.days || after.days) && <span>{t('detailDays')} · {days(before.days)} → {days(after.days)}</span>}
           {!!(before.hours || after.hours) && <span>{t('originalHoursLabel')} · {hours(before.hours)} → {hours(after.hours)}</span>}
@@ -776,7 +737,10 @@ export default function PrivacyPage() {
   const [confirmPublish, setConfirmPublish] = useState(false)
   const [conflict, setConflict] = useState(false)
   const dirty = !!snapshot && !!config && JSON.stringify(snapshot.config) !== JSON.stringify(config)
-  const pending = dirty || jsonDraft !== undefined
+  const editingJson = jsonDraft !== undefined
+  const pending = dirty || editingJson
+  const locked = busy || reloading
+  const writeBlocked = locked || conflict
   const blocker = useBlocker(pending)
   useBeforeUnload(useCallback(event => {
     if (pending) {
@@ -786,6 +750,12 @@ export default function PrivacyPage() {
   }, [pending]))
   const hasSnapshotRef = useRef(false)
   const publishedName = originalNames[index] ?? ''
+  const selectDraft = useCallback((draft: Config, names = draft.policies.map(p => p.name), selected = 0) => {
+    setConfig(draft)
+    setOriginalNames(names)
+    setIndex(selected)
+    setGeneration(n => n + 1)
+  }, [])
   const load = useCallback(async (manual = false, preferredName?: string) => {
     if (manual) {
       setReloading(true)
@@ -799,14 +769,12 @@ export default function PrivacyPage() {
       hasSnapshotRef.current = true
       setHealth(h)
       setSnapshot(s)
-      setConfig(s.config)
-      setOriginalNames(s.config.policies.map(p => p.name))
+      const selected = selectPolicyIndex(s.config.policies, preferredName, window.location.search, s.version)
+      selectDraft(s.config, undefined, selected)
       setRestore(undefined)
       setLimitsFailed(false)
       setJsonDraft(undefined)
       setConflict(false)
-      setIndex(selectPolicyIndex(s.config.policies, preferredName, window.location.search, s.version))
-      setGeneration((n) => n + 1)
       setFailed(false)
       if (manual) setReloadResult('success')
     } catch {
@@ -819,7 +787,7 @@ export default function PrivacyPage() {
     } finally {
       if (manual) setReloading(false)
     }
-  }, [t])
+  }, [t, selectDraft])
   useEffect(() => {
     if (!hasSnapshotRef.current) void load()
   }, [load])
@@ -830,7 +798,7 @@ export default function PrivacyPage() {
     if (section === 'privacy-trusted' || section === 'privacy-audit') focusSection(section)
   }, [loaded])
   async function checkRollback(version: number) {
-    if (busy || reloading || conflict || restore) return
+    if (writeBlocked || restore) return
     setBusy(true)
     setLimitsFailed(false)
     try {
@@ -847,7 +815,7 @@ export default function PrivacyPage() {
     }
   }
   async function publish(rollback?: number) {
-    if (!snapshot || !config || busy || conflict || reloading) return
+    if (!snapshot || !config || writeBlocked) return
     setBusy(true)
     try {
       await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, rollback !== undefined ? { rollback } : { config }))
@@ -889,9 +857,9 @@ export default function PrivacyPage() {
   const relaxed = removedGapLimits(snapshot.config, config)
   const globals = config.policies.flatMap((policy, i) => isGlobal(policy) ? [i] : [])
   const baseIndex = globals.includes(globalIndex) ? globalIndex : globals.at(0)
-  const base: Policy = baseIndex === undefined ? {
-    name: nextPolicyName(config, 'default'), mode: 'off', bind: {}, ...presets.recommended,
-  } : config.policies[baseIndex]
+  const base = baseIndex === undefined ? newPolicy(config, 'default') : config.policies[baseIndex]
+  const full = config.policies.length >= 64
+  const baseLimit = baseIndex === undefined && full
   const updateBase = (patch: Partial<Policy>) => {
     const policies = config.policies.slice()
     const i = baseIndex ?? policies.length
@@ -899,26 +867,16 @@ export default function PrivacyPage() {
     setGlobalIndex(i)
     setConfig({ ...config, policies })
   }
-  function selectDraft(c: Config, names = c.policies.map(p => p.name)) {
-    setConfig(c)
-    setOriginalNames(names)
-    setIndex(0)
-    setGeneration((n) => n + 1)
+  const reload = () => pending ? setConfirmReload(true) : void load(true, publishedName)
+  const addPolicy = () => {
+    const next = config.policies.length
+    setIndex(next)
+    setConfig({ ...config, policies: [...config.policies, newPolicy(config, `policy-${next + 1}`)] })
   }
-  function addPolicy() {
-    setIndex(config!.policies.length)
-    setConfig({
-      ...config!,
-      policies: [
-        ...config!.policies,
-        {
-          name: nextPolicyName(config!, `policy-${config!.policies.length + 1}`),
-          mode: 'off',
-          bind: {},
-          ...presets.recommended,
-        },
-      ],
-    })
+  const changeDomain = (endpoint: Endpoint, domain = '') => {
+    const destinations = (config.destinations ?? []).filter(d => d.provider_id !== endpoint.provider_id)
+    if (domain) destinations.push({ ...endpoint, domain })
+    setConfig({ ...config, destinations })
   }
   return (
     <PageContainer>
@@ -946,9 +904,9 @@ export default function PrivacyPage() {
             loadingLabel={t('reloading')}
             successLabel={t('reloaded')}
             errorLabel={t('reloadFailed')}
-            onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}
+            onClick={reload}
           />
-          <Button disabled={busy || reloading || conflict || !!badLabel || !!invalid.length || !dirty || jsonDraft !== undefined} onClick={() => setConfirmPublish(true)}>
+          <Button disabled={writeBlocked || !!badLabel || !!invalid.length || !dirty || editingJson} onClick={() => setConfirmPublish(true)}>
             <ShieldCheck />
             {t('publish')}
           </Button>
@@ -957,11 +915,11 @@ export default function PrivacyPage() {
       <PageContent>
         {conflict && <div role="alert" className="inset-surface mb-3 flex flex-wrap items-center gap-2 rounded-md border border-status-warning p-3 text-sm">
           <span>{t('conflict')}</span>
-          <Button variant="outline" disabled={busy || reloading} onClick={() => pending ? setConfirmReload(true) : void load(true, publishedName)}>{t('reloadLatest')}</Button>
+          <Button variant="outline" disabled={locked} onClick={reload}>{t('reloadLatest')}</Button>
         </div>}
         {!!invalid.length && <p role="alert" className="mb-3 break-all text-sm text-destructive">{t('invalidDomains')} · {invalid.map(p => p.name).join(', ')}</p>}
         {badLabel && <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-destructive">
-          <Button variant="link" className="h-auto p-0" disabled={busy || reloading || jsonDraft !== undefined}
+          <Button variant="link" className="h-auto p-0" disabled={locked || editingJson}
             onClick={() => {
               if (tab === 'settings') onRegister()
               else {
@@ -973,10 +931,10 @@ export default function PrivacyPage() {
         </div>}
         {pending && <div role="status" className="inset-surface mb-3 flex flex-wrap items-center gap-1.5 rounded-md bg-muted px-3 py-1.5 text-sm">
           <Badge variant="outline">{t('unsaved')}</Badge>
-          {jsonDraft !== undefined ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
+          {editingJson ? <Button variant="link" className="h-auto whitespace-normal p-0" onClick={() => { setTab('settings'); setView('expert') }}>{t('applyJsonFirst')}</Button>
             : <span className="min-w-0 break-words">{changed.join(' · ')}</span>}
         </div>}
-        <Tabs inert={busy || reloading} value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false, partial: false, feedback: false })) }} className="min-w-0">
+        <Tabs inert={locked} value={tab} onValueChange={v => { setTab(v); setSelection(s => ({ ...s, until: undefined, filter: '', slow: false, partial: false, feedback: false })) }} className="min-w-0">
           <TabsList className="h-auto max-w-full flex-wrap [&_svg]:max-sm:hidden">
             {(['settings', 'overview', 'events', 'history'] as const).map((k) => (
               <TabsTrigger key={k} value={k}>
@@ -997,7 +955,7 @@ export default function PrivacyPage() {
                   ))}
                 </TabsList>
                 <TabsContent value="baseline" className="mt-2">
-                  <Card inert={jsonDraft !== undefined}>
+                  <Card inert={editingJson}>
                     <CardHeader>
                       <p className={muted}>{t('baselineHint')}</p>
                     </CardHeader>
@@ -1007,8 +965,8 @@ export default function PrivacyPage() {
                           options={globals.map(i => [String(i), config.policies[i].name + ' · ' + t(config.policies[i].mode)])}
                           onChange={v => setGlobalIndex(Number(v))} />
                       )}
-                      <ModeField inspector="privacy-preview" disabled={busy || (baseIndex === undefined && config.policies.length >= 64)} mode={base.mode} change={mode => updateBase({ mode })} />
-                      {baseIndex === undefined && config.policies.length >= 64 && <p role="alert">{t('policyLimit')}</p>}
+                      <ModeField inspector="privacy-preview" disabled={busy || baseLimit} mode={base.mode} change={mode => updateBase({ mode })} />
+                      {baseLimit && <p role="alert">{t('policyLimit')}</p>}
                       {base.mode === 'observe' && <p className={muted}>{t('scopedObserveHint')}</p>}
                       {base.mode === 'off' && <p className={muted}>{t('offHint')}</p>}
                       <PolicyControls key={`${generation}-${baseIndex}`} policy={base} change={updateBase}
@@ -1030,13 +988,13 @@ export default function PrivacyPage() {
                   ))}
                 </TabsContent>
                 <TabsContent value="expert" className="mt-2 grid min-w-0 grid-cols-1 gap-3">
-                  <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-3">
+                  <div inert={editingJson} className="grid min-w-0 grid-cols-1 gap-3">
                   {index < 0 && <p role="alert" className="text-sm text-status-warning-ink">{t('expiredLink')}</p>}
                   <div className="flex flex-wrap gap-2">
                     <Choice className="min-w-32 flex-1" label={t('settings')} value={index < 0 ? '' : String(index)}
                       options={config.policies.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
                       onChange={v => setIndex(Number(v))} />
-                    <Button variant="outline" disabled={config.policies.length >= 64} onClick={addPolicy}>
+                    <Button variant="outline" disabled={full} onClick={addPolicy}>
                       <Plus />
                       {t('add')}
                     </Button>
@@ -1073,48 +1031,28 @@ export default function PrivacyPage() {
               </Tabs>
             </section>
             <aside className="grid min-w-0 grid-cols-1 gap-3">
-              <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} hidden={jsonDraft !== undefined}
-                inert={jsonDraft !== undefined} className="min-w-0 rounded-lg focus-visible:outline-ring">
+              <section id="privacy-preview" tabIndex={-1} aria-label={t('preview')} hidden={editingJson}
+                inert={editingJson} className="min-w-0 rounded-lg focus-visible:outline-ring">
                 <Inspector config={config} routes={snapshot.routes} />
               </section>
-              <div inert={jsonDraft !== undefined} className="grid min-w-0 grid-cols-1 gap-3">
+              <div inert={editingJson} className="grid min-w-0 grid-cols-1 gap-3">
                 <PrivacySection id="privacy-trusted" icon={LockKeyhole} title={t('trusted')} count={domains.size}>
                   <p className={muted}>{t('trustHint')}</p>
                   {!!snapshot.destinations.length && !badLabel && <p id="privacy-domain-format" className={muted}>{t('domainFormat')}</p>}
                   {!snapshot.destinations.length && <p className={muted}>{t('noTargets')}</p>}
                   {config.destinations
-                    ?.filter(
-                      (d) =>
-                        !snapshot.destinations.some(
-                          (s) =>
-                            s.provider_id === d.provider_id &&
-                            s.protocol === d.protocol &&
-                            s.proxy_hash === d.proxy_hash &&
-                            s.base_url === d.base_url,
-                        ),
-                    )
+                    ?.filter(d => !snapshot.destinations.some(s => sameEndpoint(s, d)))
                     .map((d) => (
                       <div key={d.provider_id} className="text-sm text-destructive">
                         #{d.provider_id} · {t('stale')}
-                        <Button
-                          variant="ghost"
-                          onClick={() =>
-                            setConfig({
-                              ...config,
-                              destinations: config.destinations!.filter((v) => v.provider_id !== d.provider_id),
-                            })
-                          }
-                        >
+                        <Button variant="ghost" onClick={() => changeDomain(d)}>
                           {t('remove')}
                         </Button>
                       </div>
                     ))}
                   {snapshot.destinations.map((d) => {
                     const saved = config.destinations?.find((v) => v.provider_id === d.provider_id)
-                    const current =
-                      saved?.base_url === d.base_url &&
-                      saved?.protocol === d.protocol &&
-                      saved?.proxy_hash === d.proxy_hash
+                    const current = !!saved && sameEndpoint(saved, d)
                     return (
                       <label key={d.provider_id} className={label}>
                         <span className="break-all">
@@ -1126,13 +1064,7 @@ export default function PrivacyPage() {
                           aria-describedby="privacy-domain-format"
                           aria-invalid={current && !validDomain(saved?.domain ?? '')}
                           value={current ? (saved?.domain ?? '') : ''}
-                          onChange={(e) => {
-                            const rest = (config.destinations ?? []).filter(
-                              (v) => v.provider_id !== d.provider_id,
-                            )
-                            if (e.target.value) rest.push({ ...d, domain: e.target.value })
-                            setConfig({ ...config, destinations: rest })
-                          }}
+                          onChange={e => changeDomain(d, e.target.value)}
                         />
                       </label>
                     )
@@ -1179,7 +1111,7 @@ export default function PrivacyPage() {
                     </span>
                     <Button
                       variant="outline"
-                      disabled={busy || reloading || conflict || h.version === snapshot.version}
+                      disabled={writeBlocked || h.version === snapshot.version}
                       onClick={() => void checkRollback(h.version)}
                     >
                       {t('rollback')}

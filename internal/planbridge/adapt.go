@@ -5,8 +5,8 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +19,7 @@ var (
 	maxSSEEventBytes    = 4 << 20                   // 4 MiB per event data
 	maxSSELineBytes     = maxSSEEventBytes + 64<<10 // allow one max-size data line
 	maxAggregateBytes   = 32 << 20
+	maxStreamParts      = 4096
 	maxBufferedToolArgs = 8 << 20 // bounded buffer while call_id/name are pending
 )
 
@@ -101,15 +102,11 @@ func newAdapter(body io.ReadCloser, chat, stream bool) *adapter {
 	}
 	a.parser.maxEvent = maxSSEEventBytes
 	a.lp.maxLine = maxSSELineBytes
-	switch {
-	case !chat && stream:
-		a.mode = modePassthrough
-	case stream:
-		a.mode = modeChatStream
-		a.cs = newChatStream(a)
-	default:
-		a.mode = modeAggregate
-		a.agg = newAggregateState(a)
+	if chat && stream {
+		a.created = time.Now().Unix()
+		a.itemsByID = make(map[string]*streamItem)
+		a.itemsByIndex = make(map[int]*streamItem)
+		a.sent = make(map[streamPart]*sentPart)
 	}
 	return a
 }
@@ -134,10 +131,7 @@ type AggregateError struct {
 }
 
 func (e *AggregateError) Error() string {
-	if e == nil {
-		return errMsgMalformed
-	}
-	if e.Message == "" {
+	if e == nil || e.Message == "" {
 		return errMsgMalformed
 	}
 	return e.Message
@@ -186,28 +180,13 @@ func CheckAggregate(body io.ReadCloser) (io.ReadCloser, error) {
 	if len(data) > maxAggregateBytes {
 		return nil, &AggregateError{Message: errMsgTooLarge}
 	}
-	return &checkedBody{Reader: bytes.NewReader(data), closer: body}, nil
+	return &checkedBody{Reader: bytes.NewReader(data), Closer: body}, nil
 }
 
 type checkedBody struct {
 	*bytes.Reader
-	closer io.Closer
+	io.Closer
 }
-
-func (b *checkedBody) Close() error {
-	if b.closer == nil {
-		return nil
-	}
-	return b.closer.Close()
-}
-
-type adapterMode int
-
-const (
-	modePassthrough adapterMode = iota
-	modeChatStream
-	modeAggregate
-)
 
 type adapter struct {
 	legacy       bool // Adapt preserves the older framing and usage contract.
@@ -218,7 +197,6 @@ type adapter struct {
 	src    io.ReadCloser
 	chat   bool
 	stream bool
-	mode   adapterMode
 
 	lp     lineParser
 	parser sseParser
@@ -226,60 +204,91 @@ type adapter struct {
 
 	pending    []byte
 	pendingOff int
-	done       bool
+	end        error
+	total      int64
 
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 
 	ptTerminal bool
-	ptTail     [4]byte
-	ptTailN    int
+	ptTail     []byte
 	ptMode     uint8
 	ptRaw      []byte
-	cs         *chatStream
-	agg        *aggregateState
-	aggErr     error
+	conversion
 }
 
 func (a *adapter) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if a.closed.Load() && a.pendingOff >= len(a.pending) {
-		return 0, io.EOF
-	}
-	for {
-		if a.pendingOff < len(a.pending) {
-			n := copy(p, a.pending[a.pendingOff:])
-			a.pendingOff += n
-			if a.pendingOff >= len(a.pending) {
-				a.pending = a.pending[:0]
-				a.pendingOff = 0
-			}
-			return n, nil
-		}
-		if a.done {
-			if a.aggErr != nil {
-				return 0, a.aggErr
-			}
+	for a.pendingOff == len(a.pending) {
+		if a.closed.Load() {
 			return 0, io.EOF
+		}
+		if a.end != nil {
+			return 0, a.end
 		}
 		a.pending = a.pending[:0]
 		a.pendingOff = 0
-		switch a.mode {
-		case modePassthrough:
-			a.readPassthrough()
-		case modeChatStream:
-			a.readChatStream()
-		case modeAggregate:
-			a.aggregateOnce()
+		n, err := a.src.Read(a.buf)
+		if !a.stream {
+			a.total += int64(n)
+			if a.total > int64(maxAggregateBytes) {
+				a.fail(errMsgTooLarge, "")
+				continue
+			}
 		}
-		if a.closed.Load() && a.pendingOff >= len(a.pending) {
-			return 0, io.EOF
+		parseErr := a.lp.feed(a.buf[:n], a.handleLine)
+		if parseErr == nil && errors.Is(err, io.EOF) && !a.closed.Load() {
+			parseErr = a.lp.flush(a.handleLine)
 		}
-		if a.aggErr != nil && a.pendingOff >= len(a.pending) {
-			return 0, a.aggErr
+		switch {
+		case parseErr == errStop, a.closed.Load():
+		case parseErr != nil:
+			a.fail(adaptErrorMessage(parseErr), "")
+		case errors.Is(err, io.EOF):
+			a.fail(errMsgEOF, "")
+		case err != nil:
+			a.fail(errMsgRead, "")
+		}
+	}
+	n := copy(p, a.pending[a.pendingOff:])
+	a.pendingOff += n
+	return n, nil
+}
+
+func (a *adapter) handleLine(line, raw []byte) error {
+	if a.stream && !a.chat {
+		return a.handlePassthroughRawLine(line, raw)
+	}
+	ev, err := a.parser.feedLine(line)
+	if err != nil || ev == nil || len(ev.data) == 0 {
+		return err
+	}
+	if err := a.handleEvent(ev.name, ev.data); err != nil {
+		return err
+	}
+	if a.end != nil {
+		return errStop
+	}
+	return nil
+}
+
+func (a *adapter) fail(message, code string) {
+	a.end = io.EOF
+	switch {
+	case !a.stream:
+		a.end = &AggregateError{Message: message, Code: publicErrorCode(code), Usage: aggregateUsageFrom(a.usage)}
+	case a.chat:
+		a.emitUsage()
+		a.pending = appendSSE(a.pending, "", errorJSONBytes(message, publicErrorCode(code)))
+	default:
+		a.flushPassthroughRaw()
+		if !a.ptTerminal {
+			a.ensurePassthroughBoundary()
+			data, _ := json.Marshal(responsesErrorEvent{Type: "error", Code: "upstream_error", Message: message})
+			a.pending = appendSSE(a.pending, "error", data)
 		}
 	}
 }
@@ -331,7 +340,7 @@ func (lp *lineParser) emit(raw []byte, onLine func(line, raw []byte) error) erro
 		raw = bytes.TrimPrefix(raw, []byte("\ufeff"))
 	}
 	line := bytes.TrimSuffix(raw, []byte("\n"))
-	return onLine(trimLineEnding(line), raw)
+	return onLine(bytes.TrimSuffix(line, []byte("\r")), raw)
 }
 
 func (lp *lineParser) feed(data []byte, onLine func(line, raw []byte) error) error {
@@ -339,33 +348,23 @@ func (lp *lineParser) feed(data []byte, onLine func(line, raw []byte) error) err
 		data = lp.normalizeEndings(data)
 	}
 	for len(data) > 0 {
-		idx := bytes.IndexByte(data, '\n')
-		if idx < 0 {
-			if len(lp.line)+len(data) > lp.maxLine {
-				return errLineTooLong
-			}
-			lp.line = append(lp.line, data...)
-			return nil
-		}
-		segment := data[:idx]
+		segment, rest, complete := bytes.Cut(data, []byte("\n"))
 		if len(lp.line)+len(segment) > lp.maxLine {
 			return errLineTooLong
 		}
-		if len(lp.line) == 0 {
-			if err := lp.emit(data[:idx+1], onLine); err != nil {
-				return err
-			}
-			data = data[idx+1:]
-			continue
+		if !complete {
+			lp.line = append(lp.line, segment...)
+			return nil
 		}
-		lp.line = append(lp.line, segment...)
-		lp.line = append(lp.line, '\n')
-		err := lp.emit(lp.line, onLine)
-		lp.line = lp.line[:0]
-		if err != nil {
+		raw := data[:len(segment)+1]
+		if len(lp.line) != 0 {
+			raw = append(lp.line, raw...)
+			lp.line = raw[:0]
+		}
+		if err := lp.emit(raw, onLine); err != nil {
 			return err
 		}
-		data = data[idx+1:]
+		data = rest
 	}
 	return nil
 }
@@ -379,13 +378,6 @@ func (lp *lineParser) flush(onLine func(line, raw []byte) error) error {
 	return err
 }
 
-func trimLineEnding(line []byte) []byte {
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		return line[:len(line)-1]
-	}
-	return line
-}
-
 type sseEvent struct {
 	name string
 	data []byte
@@ -396,7 +388,6 @@ type sseParser struct {
 	eventName string
 	data      []byte
 	hasData   bool
-	eventSize int
 }
 
 func (p *sseParser) feedLine(line []byte) (*sseEvent, error) {
@@ -407,7 +398,6 @@ func (p *sseParser) feedLine(line []byte) (*sseEvent, error) {
 		ev := &sseEvent{name: p.eventName, data: p.data}
 		p.eventName = ""
 		p.hasData = false
-		p.eventSize = 0
 		p.data = p.data[:0]
 		return ev, nil
 	}
@@ -420,16 +410,14 @@ func (p *sseParser) feedLine(line []byte) (*sseEvent, error) {
 		p.eventName = string(value)
 	case "data":
 		if p.hasData {
-			if p.eventSize+1 > p.maxEvent {
+			if len(p.data)+1 > p.maxEvent {
 				return nil, errEventTooLarge
 			}
-			p.eventSize++
 			p.data = append(p.data, '\n')
 		}
-		if p.eventSize+len(value) > p.maxEvent {
+		if len(p.data)+len(value) > p.maxEvent {
 			return nil, errEventTooLarge
 		}
-		p.eventSize += len(value)
 		p.data = append(p.data, value...)
 		p.hasData = true
 	}
@@ -437,16 +425,8 @@ func (p *sseParser) feedLine(line []byte) (*sseEvent, error) {
 }
 
 func splitSSEField(line []byte) (string, []byte) {
-	idx := bytes.IndexByte(line, ':')
-	if idx < 0 {
-		return string(line), nil
-	}
-	field := string(line[:idx])
-	value := line[idx+1:]
-	if len(value) > 0 && value[0] == ' ' {
-		value = value[1:]
-	}
-	return field, value
+	field, value, _ := bytes.Cut(line, []byte(":"))
+	return string(field), bytes.TrimPrefix(value, []byte(" "))
 }
 
 func appendSSE(dst []byte, event string, data []byte) []byte {
@@ -465,8 +445,8 @@ func adaptErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errLineTooLong), errors.Is(err, errEventTooLarge):
 		return errMsgTooLarge
-	case errors.Is(err, errMalformed):
-		return errMsgMalformed
+	case errors.Is(err, errToolIncomplete):
+		return errMsgToolIncomplete
 	default:
 		return errMsgMalformed
 	}
@@ -505,12 +485,21 @@ type terminalEnvelope struct {
 	Usage    json.RawMessage   `json:"usage"`
 }
 
+type terminalKind uint8
+
+const (
+	notTerminal terminalKind = iota
+	invalidTerminal
+	terminalCompleted
+	terminalIncomplete
+	terminalFailed
+)
+
 type terminalEvent struct {
-	seen    bool
-	invalid bool
-	failure string
-	code    string
-	usage   *responseUsage
+	kind  terminalKind
+	name  string
+	code  string
+	usage *responseUsage
 }
 
 func hasUsageCounters(raw json.RawMessage) bool {
@@ -556,10 +545,13 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	if !rawPresent(usage) {
 		usage = ev.Usage
 	}
+	validEnvelope := decodeErr == nil && (ev.Type == "" || ev.Type == name)
+	hasCounters := hasUsageCounters(usage)
+	outputArray := bytes.HasPrefix(r.Output, []byte("["))
 	hasResult := r.Status == "completed" || r.Status == "incomplete" ||
-		r.Status == "" && (bytes.HasPrefix(r.Output, []byte("[")) || hasUsageCounters(usage) || r.Details.Reason != "")
-	if !failed && (decodeErr != nil || ev.Type != "" && ev.Type != name || !hasResult) {
-		return terminalEvent{invalid: true}
+		r.Status == "" && (outputArray || hasCounters || r.Details.Reason != "")
+	if !failed && (!validEnvelope || !hasResult) {
+		return terminalEvent{kind: invalidTerminal}
 	}
 	fail, incomplete := a.observer.OnFailure, a.observer.OnIncomplete
 	a.observer.OnFailure, a.observer.OnIncomplete = nil, nil
@@ -569,7 +561,7 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	}
 	value, _ := rawString(rawTier)
 	a.tier = normalizeTier(value)
-	if decodeErr != nil || ev.Type != "" && ev.Type != name || rawPresent(r.Output) && !bytes.HasPrefix(r.Output, []byte("[")) {
+	if !validEnvelope || rawPresent(r.Output) && !outputArray {
 		// Responses passthrough does not decode output items. A malformed
 		// envelope is not evidence of recovery, even with status=completed.
 		a.observer.OnCompleted = nil
@@ -577,38 +569,37 @@ func (a *adapter) observeTerminal(name string, data []byte) terminalEvent {
 	}
 	// Meter before downstream aggregation loses event-level fields or hides
 	// missing counters. Chat streams meter their final usage in emitUsage.
-	if (!a.chat || !a.stream) && a.observer.OnUsage != nil {
+	event := terminalEvent{kind: terminalCompleted}
+	meter := (!a.chat || !a.stream) && a.observer.OnUsage != nil
+	if hasCounters && (failed || meter) {
 		var u responseUsage
-		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
-			a.observer.OnUsage(*aggregateUsageFrom(&u))
+		if json.Unmarshal(usage, &u) == nil {
+			event.usage = &u
+			if meter {
+				a.observer.OnUsage(*aggregateUsageFrom(&u))
+			}
 		}
+	}
+	if meter {
 		a.observer.OnUsage = nil
 	}
-	event := terminalEvent{seen: true}
 	switch {
 	case failed:
 		a.observer.OnCompleted = nil
-		event.failure = "response.failed"
+		event.kind = terminalFailed
+		event.name = "response.failed"
 		if name == "error" {
-			event.failure = name
+			event.name = name
 		}
-		var nested, top descriptor
-		if r.Error != nil {
-			nested = *r.Error
-		}
-		if ev.Error != nil {
-			top = *ev.Error
-		}
+		nested := cmp.Or(r.Error, &descriptor{})
+		top := cmp.Or(ev.Error, &descriptor{})
 		event.code = cmp.Or(nested.Code, top.Code, ev.Code, nested.Type, top.Type)
 		if fail != nil {
 			fail(event.code, cmp.Or(nested.Param, top.Param, ev.Param))
 		}
-		var u responseUsage
-		if hasUsageCounters(usage) && json.Unmarshal(usage, &u) == nil {
-			event.usage = &u
-		}
-		a.reportTerminal() // The served tier and billed usage are independent.
+		a.reportTerminal()
 	case name == "response.incomplete" || r.Status == "incomplete":
+		event.kind = terminalIncomplete
 		a.observer.OnCompleted = nil
 		if incomplete != nil {
 			incomplete(cmp.Or(r.Details.Reason, ev.Details.Reason))
@@ -670,78 +661,20 @@ func publicErrorCode(code string) string {
 }
 
 func extractErrorCode(raw json.RawMessage, fallbackCode, fallbackType string) string {
-	if rawPresent(raw) {
-		var eb apiError
-		if json.Unmarshal(raw, &eb) == nil {
-			if eb.Code != "" {
-				return eb.Code
-			}
-			if eb.Type != "" && eb.Type != "error" {
-				return eb.Type
-			}
-		}
+	var eb apiError
+	if json.Unmarshal(raw, &eb) != nil {
+		eb = apiError{}
 	}
-	if fallbackCode != "" {
-		return fallbackCode
+	if eb.Type == "error" {
+		eb.Type = ""
 	}
-	if fallbackType != "" && fallbackType != "error" {
-		return fallbackType
+	if fallbackType == "error" {
+		fallbackType = ""
 	}
-	return ""
+	return cmp.Or(eb.Code, eb.Type, fallbackCode, fallbackType)
 }
 
 // Passthrough Responses stream
-
-func (a *adapter) readPassthrough() {
-	for !a.done {
-		n, err := a.src.Read(a.buf)
-		if n > 0 {
-			if ferr := a.lp.feed(a.buf[:n], a.handlePassthroughRawLine); ferr != nil {
-				if errors.Is(ferr, errStop) {
-					return
-				}
-				if !a.closed.Load() {
-					a.flushPassthroughRaw()
-					a.failPassthrough(adaptErrorMessage(ferr))
-				}
-				return
-			}
-			if a.done {
-				return
-			}
-		}
-		if err != nil {
-			if a.closed.Load() {
-				a.ptRaw = a.ptRaw[:0]
-				a.done = true
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				if ferr := a.lp.flush(a.handlePassthroughRawLine); ferr != nil {
-					if !errors.Is(ferr, errStop) && !a.closed.Load() {
-						a.flushPassthroughRaw()
-						a.failPassthrough(adaptErrorMessage(ferr))
-					}
-					return
-				}
-				a.flushPassthroughRaw()
-				if a.ptTerminal {
-					a.done = true
-					return
-				}
-				a.failPassthrough(errMsgEOF)
-				return
-			}
-			a.flushPassthroughRaw()
-			a.failPassthrough(errMsgRead)
-			return
-		}
-		if n > 0 {
-			return
-		}
-	}
-}
-
 const (
 	ptBuffer uint8 = iota
 	ptStream
@@ -757,7 +690,12 @@ func (a *adapter) appendPassRaw(data []byte) {
 		return
 	}
 	a.pending = append(a.pending, data...)
-	a.notePTTail(data)
+	if len(data) >= 3 {
+		a.ptTail = append(a.ptTail[:0], data[len(data)-3:]...)
+	} else {
+		a.ptTail = append(a.ptTail, data...)
+		a.ptTail = a.ptTail[max(0, len(a.ptTail)-3):]
+	}
 }
 
 // Suppress independent quota metadata and unclassifiable JSON. The gateway
@@ -783,23 +721,24 @@ func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	if bytes.Equal(bytes.TrimSpace(ev.data), []byte("[DONE]")) {
 		return !a.ptTerminal
 	}
-	isQuota := isCodexRateLimitsEvent(ev)
-	if isQuota {
+	if isCodexRateLimitsEvent(ev) {
 		return true
 	}
 	event := a.observeTerminal(ev.name, ev.data)
-	if event.seen {
+	switch event.kind {
+	case notTerminal:
+		return false
+	case invalidTerminal:
+		return true
+	case terminalCompleted, terminalIncomplete:
 		a.ptTerminal = true
-		if event.failure == "" {
-			a.reportTerminal()
-		}
+		a.reportTerminal()
+		return false
 	}
-	if event.failure == "" {
-		return event.invalid
-	}
+	a.ptTerminal = true
 	// Rebuild failure events from allowed fields. Never copy upstream
 	// error messages, parameters or partial response objects downstream.
-	name, usage := event.failure, event.usage
+	name, usage := event.name, event.usage
 	safe := apiError{Message: "upstream response failed", Type: "upstream_error", Code: publicErrorCode(event.code)}
 	var payload []byte
 	if name == "error" {
@@ -811,150 +750,60 @@ func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	return true
 }
 
-func (a *adapter) feedPassthroughLineOnly(line []byte) error {
+func (a *adapter) handlePassthroughRawLine(line, raw []byte) error {
+	field, value := splitSSEField(line)
+	sentinel := !a.ptTerminal && field == "data" && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]"))
+	switch a.ptMode {
+	case ptStream:
+		if !sentinel {
+			a.appendPassRaw(raw)
+		}
+	case ptBuffer:
+		if sentinel || field == "event" && string(value) == "codex.rate_limits" {
+			a.ptMode = ptDrop
+			a.ptRaw = a.ptRaw[:0]
+			break
+		}
+		if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
+			a.ptRaw = a.ptRaw[:0]
+			return errEventTooLarge
+		}
+		a.ptRaw = append(a.ptRaw, raw...)
+		if a.legacy && field == "event" && len(value) > 0 && string(value) != "message" && !terminalName(string(value)) {
+			a.ptMode = ptStream
+			a.appendPassRaw(a.ptRaw)
+			a.ptRaw = a.ptRaw[:0]
+		}
+	}
 	ev, err := a.parser.feedLine(line)
 	if err != nil {
+		a.ptRaw = a.ptRaw[:0]
 		return err
 	}
-	if ev != nil {
-		a.observePassthroughEvent(ev)
+	if len(line) != 0 {
+		return nil
+	}
+	buffered := a.ptMode == ptBuffer
+	a.ptMode = ptBuffer
+	drop := ev != nil && a.observePassthroughEvent(ev)
+	if buffered && !drop {
+		a.appendPassRaw(a.ptRaw)
+	}
+	a.ptRaw = a.ptRaw[:0]
+	if buffered && a.ptTerminal && !a.legacy {
+		a.end = io.EOF
+		return errStop
 	}
 	return nil
 }
 
-func (a *adapter) startPassthroughStream(raw, line []byte) error {
-	if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
-		a.ptRaw = a.ptRaw[:0]
-		a.ptMode = ptDrop
-		return errEventTooLarge
-	}
-	a.ptRaw = append(a.ptRaw, raw...)
-	a.appendPassRaw(a.ptRaw)
-	a.ptRaw = a.ptRaw[:0]
-	a.ptMode = ptStream
-	return a.feedPassthroughLineOnly(line)
-}
-
-func (a *adapter) handlePassthroughRawLine(line, raw []byte) error {
-	// Named events may already be streaming, or follow a buffered data
-	// line. Never release a premature sentinel in either field order.
-	if !a.ptTerminal && len(line) != 0 {
-		if field, value := splitSSEField(line); field == "data" && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]")) {
-			if a.ptMode == ptBuffer {
-				a.ptMode = ptDrop
-				a.ptRaw = a.ptRaw[:0]
-			}
-			return a.feedPassthroughLineOnly(line)
-		}
-	}
-	switch a.ptMode {
-	case ptStream:
-		a.appendPassRaw(raw)
-		ev, err := a.parser.feedLine(line)
-		if err != nil {
-			return err
-		}
-		if len(line) == 0 {
-			if ev != nil {
-				a.observePassthroughEvent(ev)
-			}
-			a.ptMode = ptBuffer
-		}
-		return nil
-	case ptDrop:
-		ev, err := a.parser.feedLine(line)
-		if err != nil {
-			return err
-		}
-		if len(line) == 0 {
-			if ev != nil {
-				a.observePassthroughEvent(ev)
-			}
-			a.ptMode = ptBuffer
-			a.ptRaw = a.ptRaw[:0]
-		}
-		return nil
-	}
-	if len(line) == 0 {
-		if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
-			a.ptRaw = a.ptRaw[:0]
-			a.ptMode = ptDrop
-			return errEventTooLarge
-		}
-		a.ptRaw = append(a.ptRaw, raw...)
-		ev, err := a.parser.feedLine(line)
-		if err != nil {
-			return err
-		}
-		if ev == nil || !a.observePassthroughEvent(ev) {
-			a.appendPassRaw(a.ptRaw)
-		}
-		a.ptRaw = a.ptRaw[:0]
-		if a.ptTerminal && !a.legacy {
-			a.done = true
-			return errStop
-		}
-		return nil
-	}
-	field, value := splitSSEField(line)
-	switch field {
-	case "event":
-		name := string(value)
-		if name == "codex.rate_limits" {
-			a.ptRaw = a.ptRaw[:0]
-			a.ptMode = ptDrop
-			return a.feedPassthroughLineOnly(line)
-		}
-		if a.legacy && name != "" && name != "message" && !terminalName(name) {
-			return a.startPassthroughStream(raw, line)
-		}
-	}
-	// A data line can start with a nested object. Only classify the joined
-	// payload at the event boundary, never the continuation line in isolation.
-	if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
-		a.ptRaw = a.ptRaw[:0]
-		a.ptMode = ptDrop
-		return errEventTooLarge
-	}
-	a.ptRaw = append(a.ptRaw, raw...)
-	_, err := a.parser.feedLine(line)
-	if err != nil {
-		a.ptRaw = a.ptRaw[:0]
-	}
-	return err
-}
-
 // Never flush unclassified JSON metadata on EOF.
 func (a *adapter) flushPassthroughRaw() {
-	if a.ptMode == ptStream || a.ptMode == ptDrop || !a.legacy || terminalName(a.parser.eventName) {
-		a.ptRaw = a.ptRaw[:0]
-		return
+	if a.legacy && a.ptMode == ptBuffer && !terminalName(a.parser.eventName) &&
+		!isCodexRateLimitsEvent(&sseEvent{name: a.parser.eventName, data: a.parser.data}) {
+		a.appendPassRaw(a.ptRaw)
 	}
-	if len(a.ptRaw) == 0 {
-		return
-	}
-	if isCodexRateLimitsEvent(&sseEvent{name: a.parser.eventName, data: a.parser.data}) {
-		a.ptRaw = a.ptRaw[:0]
-		return
-	}
-	a.appendPassRaw(a.ptRaw)
 	a.ptRaw = a.ptRaw[:0]
-}
-
-func (a *adapter) notePTTail(data []byte) {
-	if len(data) >= 4 {
-		copy(a.ptTail[:], data[len(data)-4:])
-		a.ptTailN = 4
-		return
-	}
-	total := a.ptTailN + len(data)
-	if total > 4 {
-		drop := total - 4
-		copy(a.ptTail[:], a.ptTail[drop:a.ptTailN])
-		a.ptTailN -= drop
-	}
-	copy(a.ptTail[a.ptTailN:], data)
-	a.ptTailN += len(data)
 }
 
 func hasSSEEventBoundary(tail []byte) bool {
@@ -962,10 +811,10 @@ func hasSSEEventBoundary(tail []byte) bool {
 }
 
 func (a *adapter) ensurePassthroughBoundary() {
-	if a.ptTailN == 0 {
+	if len(a.ptTail) == 0 {
 		return
 	}
-	tail := a.ptTail[:a.ptTailN]
+	tail := a.ptTail
 	if hasSSEEventBoundary(tail) {
 		return
 	}
@@ -974,21 +823,6 @@ func (a *adapter) ensurePassthroughBoundary() {
 		return
 	}
 	a.pending = append(a.pending, '\n', '\n')
-}
-
-func (a *adapter) failPassthrough(msg string) {
-	if a.ptTerminal {
-		a.done = true
-		return
-	}
-	data, _ := json.Marshal(responsesErrorEvent{
-		Type:    "error",
-		Code:    "upstream_error",
-		Message: msg,
-	})
-	a.ensurePassthroughBoundary()
-	a.pending = appendSSE(a.pending, "error", data)
-	a.done = true
 }
 
 // Chat Completions stream conversion
@@ -1002,17 +836,11 @@ type responseObject struct {
 	Output            []responseItem     `json:"output"`
 	Usage             *responseUsage     `json:"usage"`
 	IncompleteDetails *incompleteDetails `json:"incomplete_details"`
-	Error             *responseError     `json:"error"`
+	Error             *apiError          `json:"error"`
 }
 
 type incompleteDetails struct {
 	Reason string `json:"reason"`
-}
-
-type responseError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Type    string `json:"type"`
 }
 
 type responseUsage struct {
@@ -1139,15 +967,11 @@ type chatUsage struct {
 	CompletionTokens        int64                       `json:"completion_tokens"`
 	TotalTokens             int64                       `json:"total_tokens"`
 	PromptTokensDetails     *chatPromptTokensDetails    `json:"prompt_tokens_details,omitempty"`
-	CompletionTokensDetails *chatCompletionTokenDetails `json:"completion_tokens_details,omitempty"`
+	CompletionTokensDetails *responseOutputTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 
 type chatPromptTokensDetails struct {
 	CachedTokens int64 `json:"cached_tokens"`
-}
-
-type chatCompletionTokenDetails struct {
-	ReasoningTokens int64 `json:"reasoning_tokens"`
 }
 
 type chatCompletion struct {
@@ -1186,161 +1010,105 @@ type chatFunction struct {
 }
 
 func convertUsage(u *responseUsage) *chatUsage {
-	if u == nil {
+	totals := aggregateUsageFrom(u)
+	if totals == nil {
 		return nil
 	}
 	out := &chatUsage{
-		PromptTokens:     u.InputTokens,
-		CompletionTokens: u.OutputTokens,
-		TotalTokens:      u.TotalTokens,
+		PromptTokens:            totals.InputTokens,
+		CompletionTokens:        totals.OutputTokens,
+		TotalTokens:             totals.TotalTokens,
+		CompletionTokensDetails: u.OutputTokensDetails,
 	}
-	if out.TotalTokens == 0 {
-		out.TotalTokens = out.PromptTokens + out.CompletionTokens
-	}
-	if d := u.InputTokensDetails; d != nil && d.CachedTokens != nil {
-		out.PromptTokensDetails = &chatPromptTokensDetails{CachedTokens: *d.CachedTokens}
-	}
-	if u.OutputTokensDetails != nil {
-		out.CompletionTokensDetails = &chatCompletionTokenDetails{ReasoningTokens: u.OutputTokensDetails.ReasoningTokens}
+	if !totals.CacheUnreported {
+		out.PromptTokensDetails = &chatPromptTokensDetails{CachedTokens: totals.CachedTokens}
 	}
 	return out
 }
 
-type streamTool struct {
+type toolCall struct {
 	index    int
-	itemID   string
+	id       string
 	callID   string
 	name     string
 	started  bool
 	argsSeen bool
-	pending  strings.Builder
+	args     strings.Builder
 }
 
-type responseMeta struct {
-	id      string
-	model   string
-	created int64
+type outputPart struct {
+	seen  bool
+	value strings.Builder
 }
 
-func (m *responseMeta) applyMeta(resp *responseObject) {
-	if resp == nil {
-		return
-	}
-	if resp.ID != "" {
-		m.id = resp.ID
-	}
-	if resp.Model != "" {
-		m.model = resp.Model
-	}
-	if resp.CreatedAt > 0 {
-		m.created = resp.CreatedAt
-	}
+type streamItem struct {
+	id        string
+	reasoning bool
+	indexed   bool
 }
 
-func (m *responseMeta) chatID() string {
-	if m.id != "" {
-		return m.id
-	}
-	return "chatcmpl-planbridge"
+type streamPart struct {
+	item    *streamItem
+	channel *outputPart
+	index   int
 }
 
-type chatStream struct {
-	responseMeta
-	a        *adapter
-	started  bool
-	finished bool
-
-	textEmitted      bool
-	refusalEmitted   bool
-	reasoningEmitted bool
-	tools            map[int]*streamTool
-	byID             map[string]int
-	byOut            map[int]int
-	nextTool         int
-	bufferedArgs     int
-	reasoningItems   map[string]bool
-	usage            *chatUsage
-	usageEmitted     bool
+type sentPart struct {
+	prefix maphash.Hash
+	bytes  int
+	done   bool
 }
 
-func newChatStream(a *adapter) *chatStream {
-	return &chatStream{
-		a:              a,
-		responseMeta:   responseMeta{created: time.Now().Unix()},
-		tools:          map[int]*streamTool{},
-		byID:           map[string]int{},
-		byOut:          map[int]int{},
-		reasoningItems: map[string]bool{},
+type conversion struct {
+	id                       string
+	model                    string
+	created                  int64
+	usage                    *responseUsage
+	started                  bool
+	text, refusal, reasoning outputPart
+	itemsByID                map[string]*streamItem
+	itemsByIndex             map[int]*streamItem
+	unindexed                []*streamItem
+	currentItem              *streamItem
+	sent                     map[streamPart]*sentPart
+	tools                    []*toolCall
+	byID                     map[string]*toolCall
+	byOut                    map[int]*toolCall
+	bufferedArgs             int
+}
+
+func (a *adapter) start() {
+	if a.stream && !a.started {
+		a.started = true
+		a.emitChunk(chatDelta{Role: "assistant"}, nil, nil)
 	}
 }
 
-func (c *chatStream) start() {
-	if c.started {
-		return
-	}
-	c.started = true
-	c.emitChunk(chatDelta{Role: "assistant"}, nil, nil)
-}
-
-func (c *chatStream) emitChunk(delta chatDelta, finish *string, usage *chatUsage) {
+func (a *adapter) emitChunk(delta chatDelta, finish *string, usage *chatUsage) {
 	chunk := chatChunk{
-		ID:      c.chatID(),
+		ID:      cmp.Or(a.id, "chatcmpl-planbridge"),
 		Object:  "chat.completion.chunk",
-		Created: c.created,
-		Model:   c.model,
+		Created: a.created,
+		Model:   a.model,
 		Choices: []chatChoice{{Index: 0, Delta: delta, FinishReason: finish}},
 		Usage:   usage,
 	}
 	if finish != nil {
-		chunk.Tier = c.a.tier
+		chunk.Tier = a.tier
 	}
-	if usage != nil && !c.a.legacy {
+	if usage != nil && !a.legacy {
 		chunk.Choices = []chatChoice{}
 	}
 	b, _ := json.Marshal(chunk)
-	c.a.pending = appendSSE(c.a.pending, "", b)
+	a.pending = appendSSE(a.pending, "", b)
 }
 
-func (c *chatStream) emitDelta(delta chatDelta) {
-	c.start()
-	c.emitChunk(delta, nil, nil)
-}
-
-func (c *chatStream) finish(reason string) {
-	if c.finished {
+func (a *adapter) emitUsage() {
+	u := convertUsage(a.usage)
+	if u == nil {
 		return
 	}
-	if !c.toolsComplete() {
-		c.emitFailure(errMsgToolIncomplete, "")
-		return
-	}
-	c.a.reportTerminal()
-	for _, t := range c.tools {
-		c.maybeStartTool(t)
-	}
-	c.finished = true
-	c.start()
-	if reason == "" {
-		reason = "stop"
-	}
-	fr := reason
-	if c.a.legacy {
-		c.emitChunk(chatDelta{}, &fr, c.usage)
-	} else {
-		c.emitChunk(chatDelta{}, &fr, nil)
-		c.emitUsage()
-	}
-	c.a.pending = append(c.a.pending, "data: [DONE]\n\n"...)
-	c.a.done = true
-}
-
-func (c *chatStream) emitUsage() {
-	if c.usage == nil || c.usageEmitted {
-		return
-	}
-	c.usageEmitted = true
-	u := c.usage
-	if c.a.observer.OnUsage != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
+	if a.observer.OnUsage != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
 		usage := AggregateUsage{
 			InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, TotalTokens: u.TotalTokens,
 			CacheUnreported: u.PromptTokensDetails == nil,
@@ -1348,367 +1116,466 @@ func (c *chatStream) emitUsage() {
 		if u.PromptTokensDetails != nil {
 			usage.CachedTokens = max(0, u.PromptTokensDetails.CachedTokens)
 		}
-		c.a.observer.OnUsage(usage)
+		a.observer.OnUsage(usage)
 	}
-	if c.a.legacy || c.a.includeUsage {
-		c.emitChunk(chatDelta{}, nil, u)
+	if a.legacy || a.includeUsage {
+		a.emitChunk(chatDelta{}, nil, u)
 	}
 }
 
-func (c *chatStream) emitFailure(message, code string) {
-	if c.finished {
-		return
+func (a *adapter) handleEvent(name string, data []byte) error {
+	if string(data) == "[DONE]" {
+		return errMalformed
 	}
-	c.finished = true
-	c.emitUsage()
-	b := errorJSONBytes(message, publicErrorCode(code))
-	c.a.pending = appendSSE(c.a.pending, "", b)
-	c.a.done = true
-}
-
-// Decode failure metadata even if a field used only by deltas is ill-typed.
-// An invalid non-terminal event must still fail normal protocol validation.
-func (a *adapter) decodeEvent(name string, data []byte, env *eventEnvelope) (string, terminalEvent, error) {
-	err := json.Unmarshal(data, env)
+	var env eventEnvelope
+	// Decode failure metadata even if a field used only by deltas is ill-typed.
+	// An invalid non-terminal event must still fail normal protocol validation.
+	err := json.Unmarshal(data, &env)
 	if name == "" || name == "message" {
 		name = env.Type
 	}
 	if !a.legacy && (terminalName(name) || terminalName(env.Type)) {
 		event := a.observeTerminal(name, data)
-		if event.invalid || event.failure != "" {
-			return name, event, nil
+		switch event.kind {
+		case invalidTerminal:
+			return nil
+		case terminalFailed:
+			a.usage = event.usage
+			a.fail("upstream response failed", event.code)
+			return nil
 		}
 	}
 	if err != nil {
-		return "", terminalEvent{}, errMalformed
-	}
-	return name, terminalEvent{}, nil
-}
-
-func (c *chatStream) handleEvent(name string, data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	if string(data) == "[DONE]" {
 		return errMalformed
 	}
-	var env eventEnvelope
-	name, event, err := c.a.decodeEvent(name, data, &env)
-	if err != nil || event.invalid {
-		return err
-	}
-	if event.failure != "" {
-		if event.usage != nil {
-			c.usage = convertUsage(event.usage)
-		}
-		c.emitFailure("upstream response failed", event.code)
-		return nil
-	}
 	switch name {
-	case "response.created":
-		if rawPresent(env.Response) {
-			var resp responseObject
-			if err := json.Unmarshal(env.Response, &resp); err != nil {
-				return errMalformed
-			}
-			c.applyMeta(&resp)
-		}
-		c.start()
+	case "response.created", "response.completed", "response.incomplete", "response.failed", "error":
+		return a.handleResponse(name, &env)
 	case "response.output_text.delta":
-		if env.Delta != "" {
-			c.emitDelta(chatDelta{Content: env.Delta})
-			c.textEmitted = true
+		return a.eventPart(&env, &a.text, env.Delta, false)
+	case "response.output_text.done":
+		if a.stream {
+			return a.eventPart(&env, &a.text, env.Text, true)
 		}
 	case "response.refusal.delta":
-		if env.Delta != "" {
-			c.emitDelta(chatDelta{Refusal: env.Delta})
-			c.refusalEmitted = true
-		}
+		return a.eventPart(&env, &a.refusal, env.Delta, false)
 	case "response.refusal.done":
-		c.emitMissingMessage("", env.Refusal)
+		return a.eventPart(&env, &a.refusal, env.Refusal, true)
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		if env.Delta != "" {
-			c.emitDelta(chatDelta{ReasoningContent: env.Delta})
-			c.reasoningEmitted = true
-			c.reasoningItems[itemKey(env.ItemID, env.OutputIndex)] = true
-		}
+		return a.eventPart(&env, &a.reasoning, env.Delta, false)
 	case "response.output_item.added", "response.output_item.done":
 		item, err := env.outputItem()
 		if err != nil || item == nil {
 			return err
 		}
-		if item.Type == "function_call" {
-			return c.handleFunctionCall(item, env.OutputIndex)
+		if item.Type == "message" || item.Type == "reasoning" {
+			item.ID = cmp.Or(item.ID, env.ItemID)
 		}
-		if name == "response.output_item.done" {
-			c.handleItemDone(item, env.OutputIndex)
+		return a.applyItem(item, env.OutputIndex, name == "response.output_item.done")
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+		delta := name == "response.function_call_arguments.delta"
+		item := responseItem{ID: env.ItemID, Name: env.Name, Arguments: env.Arguments}
+		if delta {
+			item.Arguments = env.Delta
 		}
-	case "response.function_call_arguments.delta":
-		t := c.toolForEvent(env.ItemID, env.CallID, env.Name, env.OutputIndex)
-		return c.captureToolArgs(t, env.Delta)
-	case "response.function_call_arguments.done":
-		t := c.toolForEvent(env.ItemID, env.CallID, env.Name, env.OutputIndex)
-		if !t.argsSeen {
-			return c.captureToolArgs(t, env.Arguments)
+		if a.stream {
+			item.CallID = env.CallID
 		}
-	case "response.completed", "response.incomplete":
-		if rawPresent(env.Response) {
-			var resp responseObject
-			if err := json.Unmarshal(env.Response, &resp); err != nil {
-				return errMalformed
-			}
-			if resp.Usage == nil {
-				resp.Usage = eventUsage(&env, nil)
-			}
-			return c.handleCompleted(&resp, name == "response.incomplete")
-		}
-		if u := eventUsage(&env, nil); u != nil {
-			c.usage = convertUsage(u)
-		}
-		c.finish("stop")
-	case "response.failed", "error":
-		code := ""
-		if rawPresent(env.Response) {
-			var resp responseObject
-			if json.Unmarshal(env.Response, &resp) == nil {
-				c.applyMeta(&resp)
-				if u := eventUsage(&env, &resp); u != nil {
-					c.usage = convertUsage(u)
-				}
-				if resp.Error != nil {
-					code = resp.Error.Code
-				}
-			}
-		}
-		if c.usage == nil {
-			if u := eventUsage(&env, nil); u != nil {
-				c.usage = convertUsage(u)
-			}
-		}
-		if code == "" {
-			code = extractErrorCode(env.Error, env.Code, env.Type)
-		}
-		if name == "error" {
-			c.emitFailure("upstream error", code)
-		} else {
-			c.emitFailure("upstream response failed", code)
-		}
-	default:
-		// Unknown valid events (content_part.added, output_item.done for
-		// non-message items, keep-alives, vendor extensions) are ignored.
+		return a.updateTool(&item, env.OutputIndex, delta)
 	}
 	return nil
 }
 
-func itemKey(id string, outIdx *int) string {
-	if id != "" {
-		return "id:" + id
+func (p *outputPart) fill(value string) {
+	if !p.seen && value != "" {
+		p.seen = true
+		p.value.WriteString(value)
 	}
-	if outIdx != nil {
-		return "out:" + strconv.Itoa(*outIdx)
-	}
-	return "out:0"
 }
 
-func (c *chatStream) toolsComplete() bool {
-	for _, t := range c.tools {
-		if t.callID == "" || t.name == "" {
+func (a *adapter) matchesSnapshot(item *streamItem, snapshot *responseItem) bool {
+	if snapshot == nil || len(snapshot.Content) == 0 {
+		return true
+	}
+	part := snapshot.Content[0]
+	channel, value := &a.text, part.Text
+	if part.Type == "refusal" {
+		channel, value = &a.refusal, part.Refusal
+	}
+	p := cmp.Or(a.sent[streamPart{item, channel, 0}], a.sent[streamPart{item, channel, -1}])
+	return p != nil && p.matches(value)
+}
+
+func (a *adapter) resolveItem(id string, index *int, reasoning bool, snapshot *responseItem) (*streamItem, error) {
+	if len(id) > 1024 {
+		return nil, errEventTooLarge
+	}
+	matches := func(item *streamItem) bool {
+		if item == nil || item.reasoning != reasoning || id != "" && item.id != "" && item.id != id {
 			return false
 		}
+		return item.indexed || a.matchesSnapshot(item, snapshot)
 	}
-	return true
-}
-
-func (c *chatStream) lookupTool(id string, outIdx *int) *streamTool {
-	if id != "" {
-		if idx, ok := c.byID[id]; ok {
-			return c.tools[idx]
-		}
+	item := a.itemsByID[id]
+	if item == nil && index == nil && matches(a.currentItem) {
+		item = a.currentItem
 	}
-	if outIdx != nil {
-		if idx, ok := c.byOut[*outIdx]; ok {
-			return c.tools[idx]
-		}
+	if item == nil && index != nil && matches(a.itemsByIndex[*index]) {
+		item = a.itemsByIndex[*index]
 	}
-	return nil
-}
-
-func (c *chatStream) toolForEvent(itemID, callID, name string, outIdx *int) *streamTool {
-	t := c.lookupTool(itemID, outIdx)
-	if t == nil {
-		t = &streamTool{index: c.nextTool, itemID: itemID}
-		c.tools[t.index] = t
-		c.nextTool++
-	}
-	if itemID != "" {
-		if t.itemID == "" {
-			t.itemID = itemID
-		}
-		c.byID[itemID] = t.index
-		c.byID[t.itemID] = t.index
-	}
-	if callID != "" {
-		if t.callID == "" {
-			t.callID = callID
-		}
-		c.byID[callID] = t.index
-		c.byID[t.callID] = t.index
-	}
-	if outIdx != nil {
-		c.byOut[*outIdx] = t.index
-	}
-	if t.name == "" && name != "" {
-		t.name = name
-	}
-	c.maybeStartTool(t)
-	return t
-}
-
-func (c *chatStream) maybeStartTool(t *streamTool) {
-	if t.started || t.callID == "" || t.name == "" {
-		return
-	}
-	t.started = true
-	c.start()
-	c.emitChunk(chatDelta{ToolCalls: []chatToolCallDelta{{
-		Index: t.index,
-		ID:    t.callID,
-		Type:  "function",
-		Function: chatFunctionDelta{
-			Name: t.name,
-		},
-	}}}, nil, nil)
-	if t.pending.Len() > 0 {
-		args := t.pending.String()
-		c.bufferedArgs -= len(args)
-		t.pending.Reset()
-		c.emitChunk(chatDelta{ToolCalls: []chatToolCallDelta{{
-			Index:    t.index,
-			Function: chatFunctionDelta{Arguments: args},
-		}}}, nil, nil)
-	}
-}
-
-func (c *chatStream) captureToolArgs(t *streamTool, args string) error {
-	if args == "" {
-		return nil
-	}
-	t.argsSeen = true
-	c.maybeStartTool(t)
-	if !t.started {
-		if c.bufferedArgs+len(args) > maxBufferedToolArgs {
-			return errEventTooLarge
-		}
-		t.pending.WriteString(args)
-		c.bufferedArgs += len(args)
-		return nil
-	}
-	c.start()
-	c.emitChunk(chatDelta{ToolCalls: []chatToolCallDelta{{
-		Index:    t.index,
-		Function: chatFunctionDelta{Arguments: args},
-	}}}, nil, nil)
-	return nil
-}
-
-func (c *chatStream) handleFunctionCall(item *responseItem, outIdx *int) error {
-	t := c.toolForEvent(item.ID, item.CallID, item.Name, outIdx)
-	if t.argsSeen {
-		return nil
-	}
-	return c.captureToolArgs(t, item.Arguments)
-}
-
-func (c *chatStream) handleItemDone(item *responseItem, outIdx *int) {
-	switch item.Type {
-	case "reasoning":
-		key := itemKey(item.ID, outIdx)
-		if !c.reasoningItems[key] {
-			if text := reasoningText(item); text != "" {
-				c.emitDelta(chatDelta{ReasoningContent: text})
-				c.reasoningEmitted = true
-				c.reasoningItems[key] = true
+	if item == nil && (index != nil || id == "" && snapshot != nil && len(snapshot.Content) > 0) {
+		for _, candidate := range a.unindexed {
+			if !candidate.indexed && matches(candidate) {
+				item = candidate
+				break
 			}
 		}
-	case "message":
-		c.emitMissingMessage(messageText(item))
 	}
-}
-
-func (c *chatStream) emitMissingMessage(text, refusal string) {
-	if !c.textEmitted && text != "" {
-		c.emitDelta(chatDelta{Content: text})
-		c.textEmitted = true
-	}
-	if !c.refusalEmitted && refusal != "" {
-		c.emitDelta(chatDelta{Refusal: refusal})
-		c.refusalEmitted = true
-	}
-}
-
-func (c *chatStream) handleCompleted(resp *responseObject, incomplete bool) error {
-	c.applyMeta(resp)
-	if resp.Usage != nil {
-		c.usage = convertUsage(resp.Usage)
-	}
-	if resp.Status == "failed" {
-		code := ""
-		if resp.Error != nil {
-			code = resp.Error.Code
+	if item == nil {
+		item = &streamItem{reasoning: reasoning}
+		if index == nil {
+			a.unindexed = append(a.unindexed, item)
 		}
-		c.emitFailure("upstream response failed", code)
+	}
+	if id != "" {
+		item.id = id
+		a.itemsByID[id] = item
+	}
+	if index != nil {
+		item.indexed = true
+		a.itemsByIndex[*index] = item
+	}
+	if len(a.itemsByID) > maxStreamParts || len(a.itemsByIndex) > maxStreamParts || len(a.unindexed) > maxStreamParts {
+		return nil, errEventTooLarge
+	}
+	a.currentItem = item
+	return item, nil
+}
+
+func (a *adapter) eventPart(env *eventEnvelope, part *outputPart, value string, done bool) error {
+	if !a.stream {
+		if done {
+			part.fill(value)
+		} else if value != "" || part != &a.refusal {
+			part.seen = true
+			part.value.WriteString(value)
+		}
 		return nil
 	}
-	if err := c.fallbackFromOutput(resp); err != nil {
+	item, err := a.resolveItem(env.ItemID, env.OutputIndex, part == &a.reasoning, nil)
+	if err != nil {
 		return err
 	}
-	reason := "stop"
-	if incomplete || resp.Status == "incomplete" {
-		reason = mapIncompleteReason(resp.IncompleteDetails)
-	} else if len(c.tools) > 0 {
-		reason = "tool_calls"
+	index := 0
+	if part != &a.reasoning {
+		index = -1
+		if env.ContentIndex != nil {
+			index = *env.ContentIndex
+		} else if a.sent[streamPart{item, part, 0}] != nil {
+			index = 0
+		}
 	}
-	c.finish(reason)
+	return a.streamValue(streamPart{item, part, index}, value, done)
+}
+
+func (p *sentPart) matches(value string) bool {
+	return len(value) >= p.bytes && maphash.String(p.prefix.Seed(), value[:p.bytes]) == p.prefix.Sum64()
+}
+
+func (a *adapter) streamValue(key streamPart, value string, done bool) error {
+	if value == "" {
+		return nil
+	}
+	p := a.sent[key]
+	if p == nil && key.index >= 0 {
+		unnumbered := streamPart{key.item, key.channel, -1}
+		if p = a.sent[unnumbered]; p != nil {
+			delete(a.sent, unnumbered)
+			a.sent[key] = p
+		}
+	}
+	if p == nil {
+		if len(a.sent) >= maxStreamParts {
+			return errEventTooLarge
+		}
+		p = &sentPart{}
+		a.sent[key] = p
+	}
+	if done {
+		p.done = true
+		if p.bytes >= len(value) || !p.matches(value) {
+			return nil
+		}
+		value = value[p.bytes:]
+	} else if p.done {
+		return nil
+	}
+	p.prefix.WriteString(value)
+	p.bytes += len(value)
+	a.start()
+	var delta chatDelta
+	switch key.channel {
+	case &a.text:
+		delta.Content = value
+	case &a.refusal:
+		delta.Refusal = value
+	case &a.reasoning:
+		delta.ReasoningContent = value
+	}
+	a.emitChunk(delta, nil, nil)
 	return nil
 }
 
-func (c *chatStream) fallbackFromOutput(resp *responseObject) error {
-	if resp == nil {
+func (a *adapter) applyItem(item *responseItem, index *int, done bool) error {
+	switch item.Type {
+	case "function_call":
+		return a.updateTool(item, index, false)
+	case "message", "reasoning":
+	default:
 		return nil
 	}
-	if !c.textEmitted || !c.refusalEmitted {
-		var b, refs strings.Builder
-		for i := range resp.Output {
-			if resp.Output[i].Type == "message" {
-				text, refusal := messageText(&resp.Output[i])
-				b.WriteString(text)
-				refs.WriteString(refusal)
-			}
+	if !a.stream {
+		if done && item.Type == "message" {
+			text, refusal := messageText(item)
+			a.text.fill(text)
+			a.refusal.fill(refusal)
+		} else if done {
+			a.reasoning.fill(reasoningText(item))
 		}
-		c.emitMissingMessage(b.String(), refs.String())
+		return nil
 	}
-	if !c.reasoningEmitted {
-		var b strings.Builder
-		for i := range resp.Output {
-			if resp.Output[i].Type == "reasoning" {
-				b.WriteString(reasoningText(&resp.Output[i]))
-			}
-		}
-		if b.Len() > 0 {
-			c.emitDelta(chatDelta{ReasoningContent: b.String()})
-			c.reasoningEmitted = true
-		}
+	key, err := a.resolveItem(item.ID, index, item.Type == "reasoning", item)
+	if err != nil || !done {
+		return err
 	}
-	for i := range resp.Output {
-		item := &resp.Output[i]
-		if item.Type != "function_call" {
-			continue
+	a.currentItem = nil
+	if item.Type == "reasoning" {
+		return a.streamValue(streamPart{key, &a.reasoning, 0}, reasoningText(item), true)
+	}
+	for i, part := range item.Content {
+		switch part.Type {
+		case "output_text", "text":
+			err = a.streamValue(streamPart{key, &a.text, i}, part.Text, true)
+		case "refusal":
+			err = a.streamValue(streamPart{key, &a.refusal, i}, part.Refusal, true)
 		}
-		if err := c.handleFunctionCall(item, &i); err != nil {
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a *adapter) resolveTool(item *responseItem, index *int) *toolCall {
+	t := a.byID[item.ID]
+	if t == nil && index != nil {
+		t = a.byOut[*index]
+	}
+	if t == nil {
+		if a.byID == nil {
+			a.byID = make(map[string]*toolCall)
+			a.byOut = make(map[int]*toolCall)
+		}
+		t = &toolCall{index: len(a.tools)}
+		a.tools = append(a.tools, t)
+	}
+	if index != nil {
+		a.byOut[*index] = t
+	}
+	if item.ID != "" {
+		t.id = cmp.Or(t.id, item.ID)
+		a.byID[item.ID] = t
+	}
+	if t.id != "" && (item.ID != "" || !a.stream) {
+		a.byID[t.id] = t
+	}
+	t.name = cmp.Or(t.name, item.Name)
+	if !a.stream {
+		t.callID = cmp.Or(item.CallID, t.callID)
+	} else if item.CallID != "" {
+		t.callID = cmp.Or(t.callID, item.CallID)
+		a.byID[item.CallID] = t
+		a.byID[t.callID] = t
+	}
+	return t
+}
+
+func (a *adapter) updateTool(item *responseItem, index *int, delta bool) error {
+	t := a.resolveTool(item, index)
+	if a.stream && !t.started && t.callID != "" && t.name != "" {
+		t.started = true
+		a.start()
+		a.emitTool(chatToolCallDelta{
+			Index:    t.index,
+			ID:       t.callID,
+			Type:     "function",
+			Function: chatFunctionDelta{Name: t.name},
+		})
+		if t.args.Len() > 0 {
+			a.emitArgs(t, t.args.String())
+			a.bufferedArgs -= t.args.Len()
+			t.args.Reset()
+		}
+	}
+	args := item.Arguments
+	if args == "" || !delta && t.argsSeen {
+		return nil
+	}
+	t.argsSeen = true
+	if t.started {
+		a.emitArgs(t, args)
+		return nil
+	}
+	if a.stream {
+		a.bufferedArgs += len(args)
+		if a.bufferedArgs > maxBufferedToolArgs {
+			return errEventTooLarge
+		}
+	}
+	t.args.WriteString(args)
+	return nil
+}
+
+func (a *adapter) emitArgs(t *toolCall, args string) {
+	a.emitTool(chatToolCallDelta{Index: t.index, Function: chatFunctionDelta{Arguments: args}})
+}
+
+func (a *adapter) emitTool(call chatToolCallDelta) {
+	a.emitChunk(chatDelta{ToolCalls: []chatToolCallDelta{call}}, nil, nil)
+}
+
+func (a *adapter) handleResponse(name string, env *eventEnvelope) error {
+	failed := name == "response.failed" || name == "error"
+	var resp responseObject
+	hasResponse := rawPresent(env.Response)
+	if hasResponse {
+		if err := json.Unmarshal(env.Response, &resp); err != nil {
+			if !failed {
+				return errMalformed
+			}
+			resp = responseObject{}
+		}
+		a.id = cmp.Or(resp.ID, a.id)
+		a.model = cmp.Or(resp.Model, a.model)
+		if resp.CreatedAt > 0 {
+			a.created = resp.CreatedAt
+		}
+	}
+	if name == "response.created" {
+		a.start()
+		return nil
+	}
+	a.usage = eventUsage(env, &resp)
+	if failed || resp.Status == "failed" {
+		message, code := "upstream response failed", ""
+		if resp.Error != nil {
+			code = resp.Error.Code
+		}
+		if failed && code == "" {
+			code = extractErrorCode(env.Error, env.Code, env.Type)
+		}
+		if a.stream && name == "error" {
+			message = "upstream error"
+		}
+		a.fail(message, code)
+		return nil
+	}
+	if !a.chat && hasResponse {
+		a.pending = env.Response
+	} else if err := a.finishConversion(name, &resp, hasResponse); err != nil {
+		return err
+	}
+	if !a.stream {
+		a.reportTerminal()
+	}
+	a.end = io.EOF
+	return nil
+}
+
+func (a *adapter) finishConversion(name string, resp *responseObject, hasResponse bool) error {
+	if err := a.mergeOutput(resp.Output); err != nil {
+		return err
+	}
+	for _, t := range a.tools {
+		if t.callID == "" || t.name == "" {
+			return errToolIncomplete
+		}
+	}
+	if a.created == 0 {
+		a.created = time.Now().Unix()
+	}
+	incomplete := resp.Status == "incomplete" || name == "response.incomplete" && (a.stream || !hasResponse)
+	var err error
+	if !a.chat {
+		a.pending, err = a.buildResponsesFallback(incomplete)
+		return err
+	}
+	reason := "stop"
+	if incomplete {
+		reason = mapIncompleteReason(resp.IncompleteDetails)
+	} else if len(a.tools) > 0 && (!a.stream || hasResponse) {
+		reason = "tool_calls"
+	}
+	if a.stream {
+		a.finishStream(reason)
+	} else {
+		a.pending, err = a.buildChatCompletion(reason)
+	}
+	return err
+}
+
+func (a *adapter) finishStream(reason string) {
+	a.reportTerminal()
+	a.start()
+	if a.legacy {
+		a.emitChunk(chatDelta{}, &reason, convertUsage(a.usage))
+	} else {
+		a.emitChunk(chatDelta{}, &reason, nil)
+		a.emitUsage()
+	}
+	a.pending = append(a.pending, "data: [DONE]\n\n"...)
+}
+
+func (a *adapter) mergeOutput(items []responseItem) error {
+	if a.stream {
+		for i := range items {
+			if err := a.applyItem(&items[i], &i, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var text, refusal, reasoning strings.Builder
+	var tools []*toolCall
+	for i := range items {
+		item := &items[i]
+		switch item.Type {
+		case "message":
+			content, ref := messageText(item)
+			text.WriteString(content)
+			refusal.WriteString(ref)
+		case "reasoning":
+			reasoning.WriteString(reasoningText(item))
+		case "function_call":
+			t := &toolCall{callID: item.CallID, name: item.Name}
+			t.args.WriteString(item.Arguments)
+			tools = append(tools, t)
+		}
+	}
+	a.text.replace(text.String())
+	a.refusal.replace(refusal.String())
+	a.reasoning.replace(reasoning.String())
+	if len(tools) > 0 {
+		a.tools = tools
+	}
+	return nil
+}
+
+func (p *outputPart) replace(final string) {
+	if final != "" {
+		p.value.Reset()
+		p.value.WriteString(final)
+	}
 }
 
 func reasoningText(item *responseItem) string {
@@ -1753,463 +1620,23 @@ func mapIncompleteReason(details *incompleteDetails) string {
 	}
 }
 
-func (a *adapter) readChatStream() {
-	for !a.done {
-		n, err := a.src.Read(a.buf)
-		if n > 0 {
-			if ferr := a.lp.feed(a.buf[:n], a.handleChatLine); ferr != nil {
-				if errors.Is(ferr, errStop) {
-					return
-				}
-				if !a.closed.Load() {
-					a.failChat(adaptErrorMessage(ferr))
-				}
-				return
-			}
-			if a.done {
-				return
-			}
-		}
-		if err != nil {
-			if a.closed.Load() {
-				a.done = true
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				if ferr := a.lp.flush(a.handleChatLine); ferr != nil {
-					if errors.Is(ferr, errStop) {
-						return
-					}
-					if !a.closed.Load() {
-						a.failChat(adaptErrorMessage(ferr))
-					}
-					return
-				}
-				if a.done {
-					return
-				}
-				if a.cs.finished {
-					a.done = true
-					return
-				}
-				a.failChat(errMsgEOF)
-				return
-			}
-			a.failChat(errMsgRead)
-			return
-		}
-		if n > 0 {
-			if a.pendingOff < len(a.pending) || len(a.pending) > 0 {
-				return
-			}
-		}
-	}
-}
-
-func (a *adapter) handleChatLine(line, _ []byte) error {
-	ev, err := a.parser.feedLine(line)
-	if err != nil {
-		return err
-	}
-	if ev == nil {
-		return nil
-	}
-	if err := a.cs.handleEvent(ev.name, ev.data); err != nil {
-		return err
-	}
-	if a.done {
-		return errStop
-	}
-	return nil
-}
-
-func (a *adapter) failChat(msg string) {
-	if a.cs == nil {
-		a.cs = newChatStream(a)
-	}
-	if !a.cs.finished {
-		a.cs.emitFailure(msg, "")
-	}
-	a.done = true
-}
-
-// Non-stream aggregation
-
-type aggTool struct {
-	id     string
-	callID string
-	name   string
-	args   strings.Builder
-}
-
-type aggregateState struct {
-	a *adapter
-
-	finalResponse json.RawMessage
-	terminalSeen  bool
-	failed        bool
-	failureCode   string
-
-	text              strings.Builder
-	refusal           strings.Builder
-	reasoning         strings.Builder
-	hasTextDelta      bool
-	hasReasoningDelta bool
-
-	tools     []*aggTool
-	toolByID  map[string]*aggTool
-	toolByOut map[int]*aggTool
-
-	responseMeta
-	status            string
-	incompleteDetails *incompleteDetails
-	usage             *responseUsage
-}
-
-func newAggregateState(a *adapter) *aggregateState {
-	return &aggregateState{
-		a:         a,
-		toolByID:  map[string]*aggTool{},
-		toolByOut: map[int]*aggTool{},
-	}
-}
-
-func (s *aggregateState) findTool(id string, outIdx *int) *aggTool {
-	if id != "" {
-		if t, ok := s.toolByID[id]; ok {
-			return t
-		}
-	}
-	if outIdx != nil {
-		if t, ok := s.toolByOut[*outIdx]; ok {
-			return t
-		}
-	}
-	return nil
-}
-
-func (s *aggregateState) toolForEvent(id string, outIdx *int, name string) *aggTool {
-	t := s.findTool(id, outIdx)
-	if t == nil {
-		t = &aggTool{id: id}
-		s.tools = append(s.tools, t)
-	}
-	if id != "" && t.id == "" {
-		t.id = id
-	}
-	if id != "" {
-		s.toolByID[id] = t
-	}
-	if t.id != "" {
-		s.toolByID[t.id] = t
-	}
-	if outIdx != nil {
-		s.toolByOut[*outIdx] = t
-	}
-	if t.name == "" {
-		t.name = name
-	}
-	return t
-}
-
-func (t *aggTool) fillArgs(args string) {
-	if t.args.Len() == 0 && args != "" {
-		t.args.WriteString(args)
-	}
-}
-
-func (s *aggregateState) handleEvent(name string, data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	if string(data) == "[DONE]" {
-		return errMalformed
-	}
-	var env eventEnvelope
-	name, event, err := s.a.decodeEvent(name, data, &env)
-	if err != nil || event.invalid {
-		return err
-	}
-	if event.failure != "" {
-		s.failed, s.terminalSeen = true, true
-		s.failureCode = event.code
-		if event.usage != nil {
-			s.usage = event.usage
-		}
-		return nil
-	}
-	switch name {
-	case "response.created":
-		if rawPresent(env.Response) {
-			var resp responseObject
-			if err := json.Unmarshal(env.Response, &resp); err != nil {
-				return errMalformed
-			}
-			s.applyMeta(&resp)
-		}
-	case "response.output_text.delta":
-		s.text.WriteString(env.Delta)
-		s.hasTextDelta = true
-	case "response.refusal.delta":
-		s.refusal.WriteString(env.Delta)
-	case "response.refusal.done":
-		if s.refusal.Len() == 0 {
-			s.refusal.WriteString(env.Refusal)
-		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		s.reasoning.WriteString(env.Delta)
-		s.hasReasoningDelta = true
-	case "response.output_item.added", "response.output_item.done":
-		item, err := env.outputItem()
-		if err != nil || item == nil {
-			return err
-		}
-		if item.Type == "function_call" {
-			t := s.toolForEvent(item.ID, env.OutputIndex, item.Name)
-			if item.CallID != "" {
-				t.callID = item.CallID
-			}
-			t.fillArgs(item.Arguments)
-		} else if name == "response.output_item.done" {
-			s.handleItemDone(item)
-		}
-	case "response.function_call_arguments.delta":
-		t := s.toolForEvent(env.ItemID, env.OutputIndex, env.Name)
-		t.args.WriteString(env.Delta)
-	case "response.function_call_arguments.done":
-		t := s.toolForEvent(env.ItemID, env.OutputIndex, env.Name)
-		t.fillArgs(env.Arguments)
-	case "response.completed", "response.incomplete":
-		if rawPresent(env.Response) {
-			s.finalResponse = append(json.RawMessage(nil), env.Response...)
-			var resp responseObject
-			if err := json.Unmarshal(env.Response, &resp); err != nil {
-				return errMalformed
-			}
-			s.applyMeta(&resp)
-			s.status = resp.Status
-			s.incompleteDetails = resp.IncompleteDetails
-			if u := eventUsage(&env, &resp); u != nil {
-				s.usage = u
-			}
-			if resp.Status == "failed" {
-				s.failed = true
-				if resp.Error != nil {
-					s.failureCode = resp.Error.Code
-				}
-			}
-			if name == "response.incomplete" && s.status == "" {
-				s.status = "incomplete"
-			}
-		} else {
-			if u := eventUsage(&env, nil); u != nil {
-				s.usage = u
-			}
-			if name == "response.incomplete" {
-				s.status = "incomplete"
-			}
-		}
-		s.terminalSeen = true
-	case "response.failed", "error":
-		s.failed = true
-		s.terminalSeen = true
-		if rawPresent(env.Response) {
-			var resp responseObject
-			if json.Unmarshal(env.Response, &resp) == nil {
-				s.applyMeta(&resp)
-				if resp.Status != "" {
-					s.status = resp.Status
-				}
-				if u := eventUsage(&env, &resp); u != nil {
-					s.usage = u
-				}
-				if resp.Error != nil {
-					s.failureCode = resp.Error.Code
-				}
-			}
-		}
-		if s.usage == nil {
-			if u := eventUsage(&env, nil); u != nil {
-				s.usage = u
-			}
-		}
-		if s.failureCode == "" {
-			s.failureCode = extractErrorCode(env.Error, env.Code, env.Type)
-		}
-	default:
-	}
-	return nil
-}
-
-func (s *aggregateState) handleItemDone(item *responseItem) {
-	switch item.Type {
-	case "reasoning":
-		if !s.hasReasoningDelta && s.reasoning.Len() == 0 {
-			s.reasoning.WriteString(reasoningText(item))
-		}
-	case "message":
-		text, refusal := messageText(item)
-		if !s.hasTextDelta && s.text.Len() == 0 {
-			s.text.WriteString(text)
-		}
-		if s.refusal.Len() == 0 {
-			s.refusal.WriteString(refusal)
-		}
-	}
-}
-
-func (a *adapter) aggregateOnce() {
-	a.done = true
-	var total int64
-	for {
-		if a.closed.Load() {
-			a.pending = a.pending[:0]
-			return
-		}
-		n, err := a.src.Read(a.buf)
-		if n > 0 {
-			total += int64(n)
-			if total > int64(maxAggregateBytes) {
-				a.setAggregateError(errMsgTooLarge, "")
-				return
-			}
-			if ferr := a.lp.feed(a.buf[:n], a.handleAggregateLine); ferr != nil {
-				if errors.Is(ferr, errStop) {
-					a.finalizeAggregate()
-					return
-				}
-				a.setAggregateError(adaptErrorMessage(ferr), "")
-				return
-			}
-			if a.agg.terminalSeen {
-				a.finalizeAggregate()
-				return
-			}
-		}
-		if err != nil {
-			if a.closed.Load() {
-				a.pending = a.pending[:0]
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				if ferr := a.lp.flush(a.handleAggregateLine); ferr != nil {
-					if errors.Is(ferr, errStop) {
-						a.finalizeAggregate()
-						return
-					}
-					a.setAggregateError(adaptErrorMessage(ferr), "")
-					return
-				}
-				if a.agg.terminalSeen {
-					a.finalizeAggregate()
-					return
-				}
-				a.setAggregateError(errMsgEOF, "")
-				return
-			}
-			a.setAggregateError(errMsgRead, "")
-			return
-		}
-	}
-}
-
-func (a *adapter) handleAggregateLine(line, _ []byte) error {
-	ev, err := a.parser.feedLine(line)
-	if err != nil {
-		return err
-	}
-	if ev == nil {
-		return nil
-	}
-	if err := a.agg.handleEvent(ev.name, ev.data); err != nil {
-		return err
-	}
-	if a.agg.terminalSeen {
-		return errStop
-	}
-	return nil
-}
-
-func (a *adapter) setAggregateError(message, code string) {
-	a.pending = a.pending[:0]
-	aggErr := &AggregateError{Message: message, Code: publicErrorCode(code)}
-	if a.agg != nil {
-		aggErr.Usage = aggregateUsageFrom(a.agg.usage)
-	}
-	a.aggErr = aggErr
-}
-
-func (a *adapter) setAggregateBuildError(err error) {
-	if errors.Is(err, errToolIncomplete) {
-		a.setAggregateError(errMsgToolIncomplete, "")
-		return
-	}
-	a.setAggregateError(errMsgMalformed, "")
-}
-
-func (a *adapter) finalizeAggregate() {
-	if a.agg.failed {
-		a.setAggregateError("upstream response failed", a.agg.failureCode)
-		return
-	}
-	if !a.agg.terminalSeen {
-		a.setAggregateError(errMsgEOF, "")
-		return
-	}
-	if a.chat {
-		b, err := a.agg.buildChatCompletion()
-		if err != nil {
-			a.setAggregateBuildError(err)
-			return
-		}
-		a.pending = append(a.pending[:0], b...)
-		a.reportTerminal()
-		return
-	}
-	if len(a.agg.finalResponse) > 0 {
-		trimmed := bytes.TrimSpace(a.agg.finalResponse)
-		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-			a.setAggregateError(errMsgMalformed, "")
-			return
-		}
-		a.pending = append(a.pending[:0], trimmed...)
-		a.reportTerminal()
-		return
-	}
-	b, err := a.agg.buildResponsesFallback()
-	if err != nil {
-		a.setAggregateBuildError(err)
-		return
-	}
-	a.pending = append(a.pending[:0], b...)
-	a.reportTerminal()
-}
-
-func (s *aggregateState) buildResponsesFallback() ([]byte, error) {
-	id := s.id
-	if id == "" {
-		id = "resp_planbridge"
-	}
-	created := s.created
-	if created == 0 {
-		created = time.Now().Unix()
-	}
+func (a *adapter) buildResponsesFallback(incomplete bool) ([]byte, error) {
 	output := make([]any, 0, 3)
-	if s.reasoning.Len() > 0 {
+	if a.reasoning.value.Len() > 0 {
 		output = append(output, map[string]any{
 			"type": "reasoning",
 			"summary": []any{
-				map[string]any{"type": "summary_text", "text": s.reasoning.String()},
+				map[string]any{"type": "summary_text", "text": a.reasoning.value.String()},
 			},
 		})
 	}
-	if s.text.Len() > 0 || s.refusal.Len() > 0 {
+	if a.text.value.Len() > 0 || a.refusal.value.Len() > 0 {
 		content := make([]any, 0, 2)
-		if s.text.Len() > 0 {
-			content = append(content, map[string]any{"type": "output_text", "text": s.text.String()})
+		if a.text.value.Len() > 0 {
+			content = append(content, map[string]any{"type": "output_text", "text": a.text.value.String()})
 		}
-		if s.refusal.Len() > 0 {
-			content = append(content, map[string]any{"type": "refusal", "refusal": s.refusal.String()})
+		if a.refusal.value.Len() > 0 {
+			content = append(content, map[string]any{"type": "refusal", "refusal": a.refusal.value.String()})
 		}
 		output = append(output, map[string]any{
 			"type":    "message",
@@ -2217,10 +1644,7 @@ func (s *aggregateState) buildResponsesFallback() ([]byte, error) {
 			"content": content,
 		})
 	}
-	for _, t := range s.tools {
-		if t.callID == "" || t.name == "" {
-			return nil, errToolIncomplete
-		}
+	for _, t := range a.tools {
 		item := map[string]any{
 			"type":      "function_call",
 			"call_id":   t.callID,
@@ -2232,138 +1656,55 @@ func (s *aggregateState) buildResponsesFallback() ([]byte, error) {
 		}
 		output = append(output, item)
 	}
-	status := s.status
-	if status == "" {
-		status = "completed"
+	status := "completed"
+	if incomplete {
+		status = "incomplete"
 	}
 	resp := map[string]any{
-		"id":         id,
+		"id":         cmp.Or(a.id, "resp_planbridge"),
 		"object":     "response",
-		"created_at": created,
+		"created_at": a.created,
 		"status":     status,
-		"model":      s.model,
+		"model":      a.model,
 		"output":     output,
 	}
-	if s.usage != nil {
-		resp["usage"] = s.usage
+	if a.usage != nil {
+		resp["usage"] = a.usage
 	}
 	return json.Marshal(resp)
 }
 
-func (s *aggregateState) buildChatCompletion() ([]byte, error) {
-	var resp *responseObject
-	if len(s.finalResponse) > 0 {
-		trimmed := bytes.TrimSpace(s.finalResponse)
-		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-			return nil, errMalformed
-		}
-		var parsed responseObject
-		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return nil, errMalformed
-		}
-		resp = &parsed
-	}
-	meta := s.responseMeta
-	meta.applyMeta(resp)
-	created := meta.created
-	if created == 0 {
-		created = time.Now().Unix()
-	}
-
-	var content, refusal, reasoning strings.Builder
+func (a *adapter) buildChatCompletion(finish string) ([]byte, error) {
 	var toolCalls []chatToolCall
-	if resp != nil && len(resp.Output) > 0 {
-		for i := range resp.Output {
-			item := &resp.Output[i]
-			switch item.Type {
-			case "message":
-				text, ref := messageText(item)
-				content.WriteString(text)
-				refusal.WriteString(ref)
-			case "function_call":
-				if item.CallID == "" || item.Name == "" {
-					return nil, errToolIncomplete
-				}
-				toolCalls = append(toolCalls, chatToolCall{
-					ID:   item.CallID,
-					Type: "function",
-					Function: chatFunction{
-						Name:      item.Name,
-						Arguments: item.Arguments,
-					},
-				})
-			case "reasoning":
-				reasoning.WriteString(reasoningText(item))
-			}
-		}
+	for _, t := range a.tools {
+		toolCalls = append(toolCalls, chatToolCall{
+			ID:   t.callID,
+			Type: "function",
+			Function: chatFunction{
+				Name:      t.name,
+				Arguments: t.args.String(),
+			},
+		})
 	}
-	if content.Len() == 0 {
-		content.WriteString(s.text.String())
+	msg := chatMessage{Role: "assistant", ReasoningContent: a.reasoning.value.String(), ToolCalls: toolCalls}
+	if a.text.value.Len() > 0 || len(toolCalls) == 0 {
+		msg.Content = new(a.text.value.String())
 	}
-	if refusal.Len() == 0 {
-		refusal.WriteString(s.refusal.String())
-	}
-	if reasoning.Len() == 0 {
-		reasoning.WriteString(s.reasoning.String())
-	}
-	if len(toolCalls) == 0 {
-		for _, t := range s.tools {
-			if t.callID == "" || t.name == "" {
-				return nil, errToolIncomplete
-			}
-			toolCalls = append(toolCalls, chatToolCall{
-				ID:   t.callID,
-				Type: "function",
-				Function: chatFunction{
-					Name:      t.name,
-					Arguments: t.args.String(),
-				},
-			})
-		}
-	}
-
-	var contentPtr *string
-	if content.Len() > 0 || len(toolCalls) == 0 {
-		contentPtr = new(content.String())
-	}
-	msg := chatMessage{
-		Role:             "assistant",
-		Content:          contentPtr,
-		ReasoningContent: reasoning.String(),
-		ToolCalls:        toolCalls,
-	}
-	if refusal.Len() > 0 {
-		msg.Refusal = new(refusal.String())
-	}
-	finish := "stop"
-	if len(toolCalls) > 0 {
-		finish = "tool_calls"
-	}
-	if resp != nil {
-		if resp.Status == "incomplete" {
-			finish = mapIncompleteReason(resp.IncompleteDetails)
-		}
-	} else if s.status == "incomplete" {
-		finish = mapIncompleteReason(s.incompleteDetails)
-	}
-	var usage *chatUsage
-	if resp != nil && resp.Usage != nil {
-		usage = convertUsage(resp.Usage)
-	} else if s.usage != nil {
-		usage = convertUsage(s.usage)
+	if a.refusal.value.Len() > 0 {
+		msg.Refusal = new(a.refusal.value.String())
 	}
 	comp := chatCompletion{
-		Tier:    s.a.tier,
-		ID:      meta.chatID(),
+		Tier:    a.tier,
+		ID:      cmp.Or(a.id, "chatcmpl-planbridge"),
 		Object:  "chat.completion",
-		Created: created,
-		Model:   meta.model,
+		Created: a.created,
+		Model:   a.model,
 		Choices: []chatChoiceFull{{
 			Index:        0,
 			Message:      msg,
 			FinishReason: finish,
 		}},
-		Usage: usage,
+		Usage: convertUsage(a.usage),
 	}
 	return json.Marshal(comp)
 }

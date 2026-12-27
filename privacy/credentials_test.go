@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -67,11 +66,8 @@ func TestPrivacyCredentialColumns(t *testing.T) {
 		{"\"Name\",\"CVV\n\"Lee\",\"123\"\n\"Kim\",\"045\"", []string{"123", "045"}},
 	} {
 		p := e.Match(1, "m")
-		raw, err := json.Marshal(map[string]string{"content": tc.text, "note": tc.values[0]})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := credentialProjection(t, p, raw)
+		raw := mustJSON(t, map[string]string{"content": tc.text, "note": tc.values[0]})
+		out := projectJSON(t, p, raw)
 		checkCredentialRequestUnchanged(t, p, raw)
 		expected := tc.text
 		for _, v := range tc.values {
@@ -86,7 +82,7 @@ func TestPrivacyCredentialColumns(t *testing.T) {
 	}
 	for _, text := range []string{"User,Password hint\nAlice,pet name", "Reset your password, please\nNext, item", "User,Password\n\nCity,Country\nRome,Italy"} {
 		raw := contextPayload(t, text)
-		if out := credentialProjection(t, e.Match(1, "m"), raw); !bytes.Equal(raw, out) {
+		if out := projectJSON(t, e.Match(1, "m"), raw); !bytes.Equal(raw, out) {
 			t.Errorf("not a credential: %s", out)
 		}
 	}
@@ -145,6 +141,19 @@ func TestPrivacyAssignmentSeparators(t *testing.T) {
 	}
 }
 
+func checkAPIKeyRoundTrip(t *testing.T, p *Plan, value string) {
+	t.Helper()
+	raw := mustJSON(t, map[string]string{"api_key": value})
+	out := inspect(t, p, string(raw))
+	tag := p.known[value]
+	if tag == "" || p.values[tag].Kind != "API_KEY" || p.Counts["API_KEY"] != 1 || gjson.GetBytes(out, "api_key").Str != tag {
+		t.Fatalf("wrong API_KEY span or count: %v", p.Counts)
+	}
+	if restoreContent(t, p, tag) != value {
+		t.Error("API_KEY round trip failed")
+	}
+}
+
 func TestPrivacyAPIKeyBoundaries(t *testing.T) {
 	for _, enhanced := range []bool{false, true} {
 		cfg := policy()
@@ -166,27 +175,10 @@ func TestPrivacyAPIKeyBoundaries(t *testing.T) {
 		} {
 			p := e.Match(1, "m")
 			checkCredentialDisplay(t, p, tc.before+tc.key+tc.after, tc.key, "API_KEY")
-			raw, err := json.Marshal(map[string]string{"api_key": tc.key})
-			if err != nil {
-				t.Fatal(err)
-			}
-			out := inspect(t, p, string(raw))
-			tag := p.known[tc.key]
-			if tag == "" || p.values[tag].Kind != "API_KEY" || gjson.GetBytes(out, "api_key").Str != tag {
-				t.Errorf("enhanced=%t, %q: wrong span %s", enhanced, tc.before, out)
-				continue
-			}
-			restored, err := p.Restore([]byte(`{"choices":[{"message":{"content":"` + tag + `"}}]}`))
-			if err != nil || gjson.GetBytes(restored, "choices.0.message.content").Str != tc.key {
-				t.Fatalf("round trip failed: %v", err)
-			}
+			checkAPIKeyRoundTrip(t, p, tc.key)
 		}
 		for _, text := range []string{`ghp\_short`, `sk\_live\_test`, `foo\_bar\_ABCDEF12345`, `api_key_status: active`, `RAPIDS/AB12CD34`, `:59A:AB12CD34`, `NTE|12|ID: AB12CD34|||`} {
-			raw := contextPayload(t, text)
-			checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
-			if got := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, got) {
-				t.Errorf("unexpected match %s", got)
-			}
+			checkCredentialNegative(t, e, text)
 		}
 	}
 }
@@ -286,7 +278,7 @@ func benchmarkAssignments(b *testing.B, cfg Policy, format, kind string) {
 	for b.Loop() {
 		start := time.Now()
 		p := e.Match(1, "test")
-		out := credentialProjection(b, p, raw)
+		out := projectJSON(b, p, raw)
 		if bytes.Count(out, []byte("[REDACTED]")) != 16 {
 			b.Fatal("wrong display mask count")
 		}
@@ -321,32 +313,17 @@ func TestPrivacyExplicitAPIKeyValues(t *testing.T) {
 				if len(spans) != 1 || spans[0].kind != "MIXED" || text[spans[0].start:spans[0].end] != tc.value {
 					t.Errorf("wrong scheme span: %v", spans)
 				}
-				if bytes.Contains(credentialProjection(t, p, contextPayload(t, text)), []byte(tc.value)) {
+				if bytes.Contains(projectJSON(t, p, contextPayload(t, text)), []byte(tc.value)) {
 					t.Error("scheme projection leak")
 				}
 			} else {
 				checkCredentialDisplay(t, p, text, tc.value, "API_KEY")
 			}
-			raw, err := json.Marshal(map[string]string{"api_key": tc.value})
-			if err != nil {
-				t.Fatal(err)
-			}
-			inspect(t, p, string(raw))
-			tag := p.known[tc.value]
-			if tag == "" || p.Counts["API_KEY"] != 1 {
-				t.Fatal("missing API_KEY")
-			}
-			restored, err := p.Restore([]byte(`{"choices":[{"message":{"content":"` + tag + `"}}]}`))
-			if err != nil || gjson.GetBytes(restored, "choices.0.message.content").Str != tc.value {
-				t.Errorf("round trip %q: %v", tc.before, err)
-			}
+			checkAPIKeyRoundTrip(t, p, tc.value)
 		}
 	}
 	for _, name := range []string{"API Key", `api\_key`} {
-		raw, err := json.Marshal(map[string]string{name: key})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{name: key})
 		p := engineFor(t, policy()).Match(1, "m")
 		if out := inspect(t, p, string(raw)); p.known[key] == "" || p.Counts["API_KEY"] == 0 || bytes.Contains(out, []byte(key)) {
 			t.Errorf("unprotected field %q", name)
@@ -401,7 +378,7 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 	cfg.Actions = map[string]Action{"TOKEN": {Action: "warn"}}
 	p := engineFor(t, cfg).Match(1, "m")
 	original := contextPayload(t, text)
-	if got := gjson.GetBytes(credentialProjection(t, p, original), "content").Str; got != `[REDACTED] password: "[REDACTED]" [REDACTED]` {
+	if got := gjson.GetBytes(projectJSON(t, p, original), "content").Str; got != `[REDACTED] password: "[REDACTED]" [REDACTED]` {
 		t.Error(got)
 	}
 	checkCredentialRequestUnchanged(t, p, original)
@@ -426,7 +403,7 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 	// not turn into a parsed request header.
 	split := []byte(`{"content":[{"text":"password: \""},{"text":"` + full + `"},{"text":"\""}]}`)
 	p = engineFor(t, cfg).Match(1, "m")
-	if got := credentialProjection(t, p, split); gjson.GetBytes(got, "content.1.text").Str != "[REDACTED]" {
+	if got := projectJSON(t, p, split); gjson.GetBytes(got, "content.1.text").Str != "[REDACTED]" {
 		t.Fatalf("split projection: %s", got)
 	}
 	checkCredentialRequestUnchanged(t, p, split)

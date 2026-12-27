@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/x509"
-	"encoding/json"
 	encodingpem "encoding/pem"
 	"net/url"
 	"strings"
@@ -72,10 +71,7 @@ func TestFocusedHistoryAndForwarding(t *testing.T) {
 	cfg := focusedPolicy()
 	e := engineFor(t, cfg)
 	src := strings.Repeat("// unrelated code\n", 130) + `const token="abc"; const password="if";`
-	raw, err := json.Marshal(map[string]string{"content": src, "note": "abc diff if中 if\u0301 gift if"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := mustJSON(t, map[string]string{"content": src, "note": "abc diff if中 if\u0301 gift if"})
 	for i := range 2 {
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
@@ -135,10 +131,7 @@ func TestFocusedURLSeedProtocol(t *testing.T) {
 func TestFocusedCodeProtocolAlias(t *testing.T) {
 	for _, literal := range []string{`\x69f`, `\u0069f`} {
 		src := strings.Repeat(" ", 2100) + `const token = "Authorization: Bearer ` + literal + `";`
-		raw, err := json.Marshal(map[string]string{"text": src, "note": "if"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{"text": src, "note": "if"})
 		e := engineFor(t, focusedPolicy())
 		for i := range 2 {
 			p := e.Match(1, "m")
@@ -165,10 +158,7 @@ func TestFocusedAliases(t *testing.T) {
 		`const api_key="\u0069f";`,
 		`{"token":"Authorization:\u0020Bearer \u0069f"}`,
 	} {
-		raw, err := json.Marshal(map[string]string{"note": src, "copy": "diff if gift"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{"note": src, "copy": "diff if gift"})
 		p := engineFor(t, focusedPolicy()).Match(1, "m")
 		out := inspect(t, p, string(raw))
 		tag := p.known["if"]
@@ -192,10 +182,7 @@ func TestFocusedAliasProvenance(t *testing.T) {
 		{"const token=`https://h/?api_key=\\u0069f&x=1`;", false},
 	} {
 		e := engineFor(t, focusedPolicy())
-		raw, err := json.Marshal(map[string]string{"text": strings.Repeat(" ", 2100) + tc.src, "note": "if", "copy": literal})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{"text": strings.Repeat(" ", 2100) + tc.src, "note": "if", "copy": literal})
 		for i := range 2 {
 			p := e.Match(1, "m")
 			out := inspect(t, p, string(raw))
@@ -215,10 +202,7 @@ func TestFocusedNoAliasFromMarkerFragment(t *testing.T) {
 		`{"password":"prefix` + tag + `\u0069f"}`,
 		`const token="https://h/?api_key=prefix` + tag + `\u0069f";`,
 	} {
-		raw, err := json.Marshal(map[string]string{"text": src, "note": "if"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{"text": src, "note": "if"})
 		out, err := p.Recheck(t.Context(), raw, "", 1, "m")
 		if err != nil || gjson.GetBytes(out, "note").Str != "if" || !bytes.Contains(out, []byte(tag)) || strings.Contains(gjson.GetBytes(out, "text").Str, `\u0069f`) {
 			t.Errorf("fragment seeded an alias: %v %s", err, out)
@@ -325,10 +309,7 @@ func TestFocusedProtocolAndSchema(t *testing.T) {
 			{"note": `{"nested":{"seed":"` + value + `"}}`},
 			{"note": `{"nested":["` + value + `"]}`},
 		} {
-			raw, err := json.Marshal(input)
-			if err != nil {
-				t.Fatal(err)
-			}
+			raw := mustJSON(t, input)
 			p := engineFor(t, focusedPolicy()).Match(1, "m")
 			if out := inspect(t, p, string(raw)); bytes.Contains(out, []byte(value)) || p.Masked == 0 {
 				t.Errorf("missed protocol: %s", out)
@@ -346,16 +327,11 @@ func TestFocusedProtocolAndSchema(t *testing.T) {
 
 func TestFocusedPrivateKeyAndFieldException(t *testing.T) {
 	der, err := x509.MarshalPKCS8PrivateKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	key := encodingpem.EncodeToMemory(&encodingpem.Block{Type: "PRIVATE KEY", Bytes: der})
-	raw, err := json.Marshal(map[string]string{
+	raw := mustJSON(t, map[string]string{
 		"seed": string(key), "arguments": `{"password":"if"}`, "note": "diff if gift",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := focusedPolicy()
 	cfg.FieldAllow = []FieldException{{"sample", "SECRET", "/arguments/password", "if"}}
 	p := engineFor(t, cfg).Match(1, "m")
@@ -375,10 +351,7 @@ const data = await fetch(url);`, "demo-246"},
 		{`token := process.env.FIRST || process.env.SECOND || "if"`, "if"},
 		{`let token = process.env.FIRST ?? process.env.SECOND ?? 'if';`, "if"},
 	} {
-		raw, err := json.Marshal(map[string]any{"messages": []map[string]string{{"role": "tool", "content": tc.src}}, "metadata": map[string]string{"ref": tc.value}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]any{"messages": []map[string]string{{"role": "tool", "content": tc.src}}, "metadata": map[string]string{"ref": tc.value}})
 		p := e.Match(1, "m")
 		out := inspect(t, p, string(raw))
 		tag := gjson.GetBytes(out, "metadata.ref").Str
@@ -394,10 +367,7 @@ const data = await fetch(url);`, "demo-246"},
 		`const seed = process.env.X || "if";`, `const secret = process.env.X ?? 'if';`,
 		`// const token=process.env.X||"if";`, `/* const token=process.env.X ?? 'if'; */`,
 	} {
-		raw, err := json.Marshal(map[string]string{"content": src, "note": "diff if gift"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]string{"content": src, "note": "diff if gift"})
 		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
 			t.Errorf("not a complete environment fallback: %s", out)
 		}

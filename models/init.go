@@ -61,17 +61,13 @@ func OpenSQLite(path string, wal bool) (*gorm.DB, error) {
 }
 
 func Init(ctx context.Context, path string) {
-	if err := ensureDBFile(path); err != nil {
-		panic(err)
-	}
+	requireInit(ensureDBFile(path))
 	// 受保护驱动：COMMIT 撞锁失败时必须把事务回滚掉再交还连接。
 	// 原生 driver + database/sql 不会做这件事，泄漏的写事务会把整库锁死到重启
 	// （2026-10-17 线上故障，见 pkg/sqlitex 的包注释）。
 	wal := env.GetWithDefault(WALEnv, false)
 	db, err := OpenSQLite(path, wal)
-	if err != nil {
-		panic(err)
-	}
+	requireInit(err)
 	DB = db
 	DBPath = path
 	JournalMode = readJournalMode(db)
@@ -98,7 +94,7 @@ func Init(ctx context.Context, path string) {
 	if _, err := PrepareEmptyStorage(db); err != nil {
 		slog.Error("storage: 设 auto_vacuum 失败", "error", err)
 	}
-	if err := db.AutoMigrate(
+	requireInit(db.AutoMigrate(
 		&Provider{},
 		&PrivacyRevision{}, &PrivacyEvent{},
 		&Model{},
@@ -112,73 +108,8 @@ func Init(ctx context.Context, path string) {
 		// 两张都是新表，AutoMigrate 只做 CREATE TABLE，不会碰既有的 7 GB 大表。
 		&Block{},
 		&BlockGroup{},
-	); err != nil {
-		panic(err)
-	}
-	// 兼容性考虑
-	if _, err := gorm.G[ModelWithProvider](DB).Where("status IS NULL").Update(ctx, "status", true); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[ModelWithProvider](DB).Where("backup IS NULL").Update(ctx, "backup", false); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[ModelWithProvider](DB).Where("customer_headers IS NULL").Updates(ctx, ModelWithProvider{
-		CustomerHeaders: map[string]string{},
-	}); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[Model](DB).Where("strategy = '' OR strategy IS NULL").Update(ctx, "strategy", consts.BalancerDefault); err != nil {
-		panic(err)
-	}
-	if err := ensureModelDisplayOrder(ctx); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[Model](DB).Where("breaker IS NULL").Update(ctx, "breaker", false); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[AuthKey](DB).Where("io_log IS NULL").Update(ctx, "io_log", false); err != nil {
-		panic(err)
-	}
-	// chat_logs 兼容回填只对加列前的存量行有意义：落完成标记，标记在则跳过，
-	// 标记只在两条 UPDATE 都成功后才写（panic-on-error，不留“半回填+有标记”）。
-	done, err := chatLogsBackfillDone(ctx)
-	if err != nil {
-		panic(err)
-	}
-	if !done {
-		if _, err := gorm.G[ChatLog](DB).Where("auth_key_id IS NULL").Update(ctx, "auth_key_id", 0); err != nil {
-			panic(err)
-		}
-		// AutoMigrate 加列不填存量行默认值，留 NULL 会让 bool 扫描报错
-		if _, err := gorm.G[ChatLog](DB).Where("backup IS NULL").Update(ctx, "backup", false); err != nil {
-			panic(err)
-		}
-		if err := EnsureConfigIfMissing(ctx, KeyChatLogsBackfillState, true); err != nil {
-			panic(err)
-		}
-	}
-	if err := ensureLogCleanupPolicyConfig(ctx); err != nil {
-		panic(err)
-	}
-	if err := ensureModelAutofillPolicyConfig(ctx); err != nil {
-		panic(err)
-	}
-	if err := MigratePeakTermsToAssociations(ctx); err != nil {
-		panic(err)
-	}
-	zero := 0.0
-	if _, err := gorm.G[ModelWithProvider](DB).Where("input_price IS NULL").Update(ctx, "input_price", &zero); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[ModelWithProvider](DB).Where("cache_read_price IS NULL").Update(ctx, "cache_read_price", &zero); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[ModelWithProvider](DB).Where("output_price IS NULL").Update(ctx, "output_price", &zero); err != nil {
-		panic(err)
-	}
-	if _, err := gorm.G[ModelWithProvider](DB).Where("currency = '' OR currency IS NULL").Update(ctx, "currency", "CNY"); err != nil {
-		panic(err)
-	}
+	))
+	backfillLegacyRows(ctx)
 	// 三个索引操作都失败只记日志：建不上/摘不掉只是慢，不该让服务起不来
 	if err := EnsureChatIOLogIDIndex(ctx); err != nil {
 		slog.Error("chat_ios.log_id 索引没建上（回填响应体将退化为全表扫描）", "error", err)
@@ -232,11 +163,8 @@ const (
 // 与 service.PrepareStorage 的 VACUUM 是同一条时序前提。
 func EnsureChatIOLogIDIndex(ctx context.Context) error {
 	ok, err := chatIOLogIDIndexMatches(ctx)
-	if err != nil {
+	if err != nil || ok {
 		return err
-	}
-	if ok {
-		return nil
 	}
 	// 走到这里只有两种情况：索引不存在，或同名但定义不对。后者必须删掉
 	// 重建——`CREATE INDEX IF NOT EXISTS` 遇到同名索引会直接跳过。
@@ -331,11 +259,8 @@ func ensureModelDisplayOrder(ctx context.Context) error {
 		Where("display_order = 0 OR display_order IS NULL").
 		Order("id ASC").
 		Find(ctx)
-	if err != nil {
+	if err != nil || len(needAssign) == 0 {
 		return err
-	}
-	if len(needAssign) == 0 {
-		return nil
 	}
 
 	var currentMax int
@@ -360,73 +285,62 @@ func ensureModelDisplayOrder(ctx context.Context) error {
 	})
 }
 
-func chatLogsBackfillDone(ctx context.Context) (bool, error) {
-	count, err := gorm.G[Config](DB).Where("key = ?", KeyChatLogsBackfillState).Count(ctx, "*")
+func requireInit(err error) {
 	if err != nil {
-		return false, err
+		panic(err)
 	}
-	return count > 0, nil
 }
 
-func ensureLogCleanupPolicyConfig(ctx context.Context) error {
-	count, err := gorm.G[Config](DB).Where("key = ?", KeyLogCleanupPolicy).Count(ctx, "*")
-	if err != nil {
-		return err
-	}
-	if count > 0 {
-		return nil
-	}
-
-	defaultLogCleanupPolicy, err := json.Marshal(LogCleanupPolicy{
-		Enabled:       false,
-		RetentionDays: 30,
-	})
-	if err != nil {
-		return err
-	}
-
-	config := Config{
-		Key:   KeyLogCleanupPolicy,
-		Value: string(defaultLogCleanupPolicy),
-	}
-	if err := gorm.G[Config](DB).Create(ctx, &config); err != nil {
-		return err
-	}
-
-	return nil
+func backfillNull[T any](ctx context.Context, column string, value any) {
+	_, err := gorm.G[T](DB).Where(column+" IS NULL").Update(ctx, column, value)
+	requireInit(err)
 }
 
-// ensureModelAutofillPolicyConfig 建一行默认的自动填写策略。
-//
-// 与日志清理那次不同，这里写默认值不只是"省一次判空"：**Enabled 默认是开**，
-// 而"没配过"与"配成开"在数据库里长得一模一样。落一行显式的配置，配置页
-// 与弹窗读到的就是同一份事实，"当前状态：已启用"这句话才有出处。
-//
-// 注意它**不覆盖已存在的行**：用户关掉之后重启服务不该把它又打开。
-func ensureModelAutofillPolicyConfig(ctx context.Context) error {
-	count, err := gorm.G[Config](DB).Where("key = ?", KeyModelAutofillPolicy).Count(ctx, "*")
-	if err != nil {
-		return err
-	}
-	if count > 0 {
-		return nil
-	}
-
-	value, err := json.Marshal(ModelAutofillPolicy{
-		Enabled:         true,
-		Overwrite:       false,
-		AllowDeprecated: false,
-		Sources:         consts.ModelMetaDefaultSources,
+func backfillLegacyRows(ctx context.Context) {
+	backfillNull[ModelWithProvider](ctx, "status", true)
+	backfillNull[ModelWithProvider](ctx, "backup", false)
+	_, err := gorm.G[ModelWithProvider](DB).Where("customer_headers IS NULL").Updates(ctx, ModelWithProvider{
+		CustomerHeaders: map[string]string{},
 	})
-	if err != nil {
-		return err
-	}
+	requireInit(err)
+	_, err = gorm.G[Model](DB).Where("strategy = '' OR strategy IS NULL").Update(ctx, "strategy", consts.BalancerDefault)
+	requireInit(err)
+	requireInit(ensureModelDisplayOrder(ctx))
+	backfillNull[Model](ctx, "breaker", false)
+	backfillNull[AuthKey](ctx, "io_log", false)
 
-	config := Config{
-		Key:   KeyModelAutofillPolicy,
-		Value: string(value),
+	// 标记只在两条 UPDATE 都成功后才写，避免启动时反复扫描 chat_logs。
+	if !configExists(ctx, KeyChatLogsBackfillState) {
+		backfillNull[ChatLog](ctx, "auth_key_id", 0)
+		backfillNull[ChatLog](ctx, "backup", false)
+		requireInit(EnsureConfigIfMissing(ctx, KeyChatLogsBackfillState, true))
 	}
-	return gorm.G[Config](DB).Create(ctx, &config)
+	seedPolicy(ctx, KeyLogCleanupPolicy, LogCleanupPolicy{RetentionDays: 30})
+	seedPolicy(ctx, KeyModelAutofillPolicy, ModelAutofillPolicy{
+		Enabled: true,
+		Sources: consts.ModelMetaDefaultSources,
+	})
+	requireInit(MigratePeakTermsToAssociations(ctx))
+	for _, column := range []string{"input_price", "cache_read_price", "output_price"} {
+		backfillNull[ModelWithProvider](ctx, column, new(0.0))
+	}
+	_, err = gorm.G[ModelWithProvider](DB).Where("currency = '' OR currency IS NULL").Update(ctx, "currency", "CNY")
+	requireInit(err)
+}
+
+func configExists(ctx context.Context, key string) bool {
+	count, err := gorm.G[Config](DB).Where("key = ?", key).Count(ctx, "*")
+	requireInit(err)
+	return count > 0
+}
+
+func seedPolicy(ctx context.Context, key string, policy any) {
+	if configExists(ctx, key) {
+		return
+	}
+	value, err := json.Marshal(policy)
+	requireInit(err)
+	requireInit(gorm.G[Config](DB).Create(ctx, &Config{Key: key, Value: string(value)}))
 }
 
 // sqliteDSN 在库路径上追写驱动参数。

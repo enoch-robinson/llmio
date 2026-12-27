@@ -43,10 +43,7 @@ func TestPrivacyRegionalContext(t *testing.T) {
 		"Order NL91 ABNA 0417 1643 01", "IBAN: ABCD 12345", "SSN required", "Your password is required",
 		"API-Schlüssel beantragen", "Phone: 2026-12-12", "Phone: 12345678901234567890",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("false positive: %s", got)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
@@ -60,7 +57,7 @@ func TestPrivacyKnownValueAfterDecoys(t *testing.T) {
 		prose := contextPayload(t, prefix+v+v+" password="+v)
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, prose)
-		display := personalProjection(t, p, string(prose))
+		display := projectJSON(t, p, prose)
 		if bytes.Contains(display, []byte(v)) || !bytes.Contains(display, []byte(prefix+"[REDACTED][REDACTED] password=[REDACTED]")) {
 			t.Errorf("decoys=%d: display propagation lost", n)
 		}
@@ -79,7 +76,7 @@ func TestPrivacyAdjacentBankAccounts(t *testing.T) {
 	for _, text := range []string{first + " " + second, "Ref AB12 " + first + " " + second + " EUR"} {
 		p := engineFor(t, policy()).Match(1, "m")
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		out := personalProjection(t, p, string(raw))
+		out := projectJSON(t, p, raw)
 		h := personalDisplayHits(t, p, text, "content")
 		if len(h) != 2 || h[0].kind != "IBAN" || h[1].kind != "IBAN" || text[h[0].start:h[0].end] != first || text[h[1].start:h[1].end] != second || bytes.Count(out, []byte("[REDACTED]")) != 2 {
 			t.Errorf("wrong IBAN boundaries: %s %v", out, h)
@@ -99,7 +96,7 @@ func TestPrivacyRegionalFields(t *testing.T) {
 			raw, _ := json.Marshal(map[string]string{key: field, "note": value})
 			p := e.Match(1, "m")
 			personalRequestUnchanged(t, p, raw)
-			out := personalProjection(t, p, string(raw))
+			out := projectJSON(t, p, raw)
 			if bytes.Contains(out, []byte(value)) || bytes.Count(out, []byte("[REDACTED]")) != 2 {
 				t.Errorf("%s: unprotected field or duplicate %s", key, out)
 			}
@@ -123,7 +120,7 @@ func TestPrivacyShortReferencesBeforeIBAN(t *testing.T) {
 	refs := strings.Repeat("AB12, ", 4100)
 	raw, _ := json.Marshal(map[string]string{"content": refs + account})
 	p := engineFor(t, policy()).Match(1, "m")
-	out := personalProjection(t, p, string(raw))
+	out := projectJSON(t, p, raw)
 	if !bytes.Contains(out, []byte(refs+"[REDACTED]")) || bytes.Contains(out, []byte(account)) || bytes.Count(out, []byte("[REDACTED]")) != 1 {
 		t.Fatal("short references must not consume the IBAN match budget")
 	}
@@ -191,10 +188,7 @@ func TestPrivacyLabelBoundaries(t *testing.T) {
 		"Call 2026-10-15 09:30", "IBAN: DE00 ABCD 1234 1234", "Invoice 55-1234-5678",
 		"Risk-Adjusted Returns", "risk-management report", "disk-encryption status",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if out := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
-			t.Errorf("false positive: %s", out)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
@@ -223,7 +217,7 @@ func TestPrivacyPrefixAlignment(t *testing.T) {
 			plain := strings.Repeat(" ", i) + tc.label + tc.value
 			raw, _ := json.Marshal(map[string]string{"content": plain})
 			p := e.Match(1, "m")
-			out := personalProjection(t, p, string(raw))
+			out := projectJSON(t, p, raw)
 			h := personalDisplayHits(t, p, plain, "content")
 			if len(h) != 1 || plain[h[0].start:h[0].end] != tc.value || bytes.Contains(out, []byte(tc.value)) {
 				t.Fatalf("prefix=%s offset=%d missed", tc.label, i)

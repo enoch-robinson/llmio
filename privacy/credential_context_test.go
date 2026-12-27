@@ -15,9 +15,7 @@ func contextPayload(t *testing.T, text string) []byte {
 	var b bytes.Buffer
 	encoder := json.NewEncoder(&b)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(map[string]string{"content": text}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, encoder.Encode(map[string]string{"content": text}))
 	return b.Bytes()
 }
 
@@ -68,7 +66,7 @@ func TestPrivacyCredentialQueryActions(t *testing.T) {
 		const url = "/v1?api_key=first123&api_key=next456&token=last789&lang=zh"
 		p := engineFor(t, policy()).Match(1, "m")
 		relative := contextPayload(t, fill+url)
-		if got := gjson.GetBytes(credentialProjection(t, p, relative), "content").Str; got != fill+"/v1?api_key=[REDACTED]&api_key=[REDACTED]&token=[REDACTED]&lang=zh" {
+		if got := gjson.GetBytes(projectJSON(t, p, relative), "content").Str; got != fill+"/v1?api_key=[REDACTED]&api_key=[REDACTED]&token=[REDACTED]&lang=zh" {
 			t.Error("wrong display query spans")
 		}
 		checkCredentialRequestUnchanged(t, p, relative)
@@ -98,7 +96,7 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 		`{"content":"coOKie: theme=dark; SID=session42; lang=en"}`,
 	} {
 		p := e.Match(1, "m")
-		if !bytes.Contains(credentialProjection(t, p, []byte(raw)), []byte("[REDACTED]")) {
+		if !bytes.Contains(projectJSON(t, p, raw), []byte("[REDACTED]")) {
 			t.Error("missing cookie mask", raw)
 		}
 		checkCredentialRequestUnchanged(t, p, []byte(raw))
@@ -112,7 +110,7 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 	for _, text := range []string{"API_KEY=${CONFIG:-demo456}", `API_KEY=${KEY-"abc xyz"}`, `API_KEY="${KEY}"`, "API_KEY=YES"} {
 		raw := contextPayload(t, text)
 		p := e.Match(1, "m")
-		if !bytes.Contains(credentialProjection(t, p, raw), []byte("[REDACTED]")) {
+		if !bytes.Contains(projectJSON(t, p, raw), []byte("[REDACTED]")) {
 			t.Error("missing display mask", text)
 		}
 		if text == `API_KEY="${KEY}"` {
@@ -122,10 +120,7 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 		} else {
 			checkCredentialRequestUnchanged(t, p, raw)
 		}
-		parsed, err := json.Marshal(map[string]string{"api_key": text})
-		if err != nil {
-			t.Fatal(err)
-		}
+		parsed := mustJSON(t, map[string]string{"api_key": text})
 		if _, err := e.Match(1, "m").Prepare(t.Context(), parsed); err != Blocked {
 			t.Errorf("missed block: %s", text)
 		}
@@ -152,11 +147,7 @@ func TestPrivacyServiceCredentials(t *testing.T) {
 	}
 	e := engineFor(t, policy())
 	for _, v := range []string{"The token is invalid", "key for account: invalid", "invalid token received from client", "my token is 2026-10-12", "credentials for test: https://docs.example.com", "key for status: see_documentation", "invalid token abc123", "token is 1234567890123456", "somekey for release: draftVersion17", "a token is automatically renewed"} {
-		raw := contextPayload(t, v)
-		checkCredentialDisplay(t, e.Match(1, "m"), v, "", "")
-		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
-			t.Errorf("unexpected %q", v)
-		}
+		checkCredentialNegative(t, e, v)
 	}
 }
 
@@ -178,17 +169,7 @@ func TestPrivacyCredentialProse(t *testing.T) {
 		{"My key is `", "rp_Qm9Ak", "`.", "API_KEY"},
 		{"USE ", "MzP0w32F", " TO AUTHENTICATE", "SECRET"},
 	} {
-		cfg := policy()
-		e := engineFor(t, cfg)
-		cfg.Actions = map[string]Action{tc.kind: {Action: "block"}}
-		block := engineFor(t, cfg)
-		for _, n := range []int{0, 4096, 4097} {
-			prefix := strings.Repeat(" ", n) + tc.before
-			raw := contextPayload(t, prefix+tc.value+tc.after)
-			p := e.Match(1, "m")
-			checkCredentialDisplay(t, p, prefix+tc.value+tc.after, tc.value, tc.kind)
-			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
-		}
+		checkDisplayOnlyCredential(t, policy(), tc.before, tc.value, tc.after, tc.kind)
 	}
 	e := engineFor(t, policy())
 	for _, text := range []string{
@@ -199,17 +180,13 @@ func TestPrivacyCredentialProse(t *testing.T) {
 		"SECRET_KEY_ID=env_test_38", "notsecret_key=draftVersion17", "TOKEN (optional)",
 		"my key is AbCdEf32@domain", "my key is rp_Qm9Ak!continued", "my key is rp_Qm9Ak.example/status?view",
 	} {
-		raw := contextPayload(t, text)
-		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
-		if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
-			t.Errorf("unexpected mask: %q", text)
-		}
+		checkCredentialNegative(t, e, text)
 	}
 	cfg := policy()
 	cfg.Actions = map[string]Action{"SECRET": {Action: "block"}}
 	p := engineFor(t, cfg).Match(1, "m")
 	legacy := []byte(`{"shop_secret_key":"abc123"}`)
-	if bytes.Contains(credentialProjection(t, p, legacy), []byte("abc123")) {
+	if bytes.Contains(projectJSON(t, p, legacy), []byte("abc123")) {
 		t.Error("missing display secret")
 	}
 	checkCredentialRequestUnchanged(t, p, legacy)
@@ -254,17 +231,7 @@ func TestPrivacyShortCredentialContext(t *testing.T) {
 		{"My key is ", "shpat_w7qm", ".", "API_KEY"},
 		{"My key is ", "gho_4bn5", ".", "API_KEY"},
 	} {
-		cfg := policy()
-		e := engineFor(t, cfg)
-		cfg.Actions = map[string]Action{tc.kind: {Action: "block"}}
-		block := engineFor(t, cfg)
-		for _, n := range []int{0, 4096, 4097} {
-			before := strings.Repeat(" ", n) + tc.before
-			raw := contextPayload(t, before+tc.value+tc.after)
-			p := e.Match(1, "m")
-			checkCredentialDisplay(t, p, before+tc.value+tc.after, tc.value, tc.kind)
-			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
-		}
+		checkDisplayOnlyCredential(t, policy(), tc.before, tc.value, tc.after, tc.kind)
 	}
 	e := engineFor(t, policy())
 	for _, text := range []string{
@@ -273,11 +240,7 @@ func TestPrivacyShortCredentialContext(t *testing.T) {
 		"my key is cmd-Shift", "my key is foo_1234", "my key is shpat_1234", "my key is ghp_AB12",
 		"access token is utf-8", "my key is api_K9qA@domain", "use sso_Login to authenticate",
 	} {
-		raw := contextPayload(t, text)
-		checkCredentialDisplay(t, e.Match(1, "m"), text, "", "")
-		if !bytes.Equal(inspect(t, e.Match(1, "m"), string(raw)), raw) {
-			t.Errorf("unexpected match %s", text)
-		}
+		checkCredentialNegative(t, e, text)
 	}
 }
 
@@ -297,10 +260,6 @@ func TestPrivacyOptInPrefixedCredentials(t *testing.T) {
 		checkCredentialRequestUnchanged(t, p, raw)
 	}
 	for _, text := range []string{"api_ReleaseNotes2026", "api_ClientV2Handler", "secret_EXAMPLE_VALUE1", "tok_123456789012", "sk_ant_sample01", "shpat_Example1", "pk_live_Example2", "sku_aY2mRx83QbKn", "/api_aY2mRx83QbKn"} {
-		raw := contextPayload(t, text)
-		checkCredentialDisplay(t, opt.Match(1, "m"), text, "", "")
-		if !bytes.Equal(inspect(t, opt.Match(1, "m"), string(raw)), raw) {
-			t.Error("unexpected", text)
-		}
+		checkCredentialNegative(t, opt, text)
 	}
 }

@@ -10,167 +10,100 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func authGET(path string, headers http.Header) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	for name, values := range headers {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	return req
+}
+
+func serveAuthRequest(t *testing.T, router http.Handler, req *http.Request, want int) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != want {
+		t.Fatalf("%s %s: status = %d, want %d (body=%s)", req.Method, req.URL.Path, rec.Code, want, rec.Body)
+	}
+	return rec
+}
+
+func assertHeader(t *testing.T, rec *httptest.ResponseRecorder, name, want string) {
+	t.Helper()
+	if got := rec.Header().Get(name); got != want {
+		t.Fatalf("%s = %q, want %q", name, got, want)
+	}
+}
+
+func assertErrorResponse(t *testing.T, rec *httptest.ResponseRecorder, code int, message string) {
+	t.Helper()
+	body := decodeResponse(t, rec)
+	if body.Code != code || body.Message != message {
+		t.Fatalf("response = %+v, want code %d and message %q", body, code, message)
+	}
+}
+
+func authOK(c *gin.Context) {
+	common.Success(c, "ok")
+}
+
 func TestAPIAdminTokenHeader(t *testing.T) {
 	const token = "console-admin-token"
+	const bearer = "Bearer " + token
+	const challenge = `Bearer realm="llmio"`
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/api/ok", Auth(token), func(c *gin.Context) {
-		common.Success(c, "ok")
-	})
-	router.GET("/inference", AuthOpenAI(AuthConfig{AdminToken: token, AllowAdminTokenInference: true}), func(c *gin.Context) {
-		common.Success(c, "ok")
-	})
+	router.GET("/api/ok", Auth(token), authOK)
+	router.GET("/inference", AuthOpenAI(allowInference(token)), authOK)
 
-	cases := []struct {
-		name       string
-		headers    map[string]string
-		wantStatus int
-		wantMsg    string
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		wantMsg string
 	}{
-		{
-			name:       "专用头正确",
-			headers:    map[string]string{AdminTokenHeader: token},
-			wantStatus: http.StatusOK,
-		},
-		{
-			name:       "专用头正确且 Bearer 错误时只认专用头",
-			headers:    map[string]string{AdminTokenHeader: token, "Authorization": "Bearer wrong"},
-			wantStatus: http.StatusOK,
-		},
-		{
-			name:       "专用头错误且 Bearer 正确时不回落 Bearer",
-			headers:    map[string]string{AdminTokenHeader: "wrong", "Authorization": "Bearer " + token},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid token",
-		},
-		{
-			name:       "专用头为空且 Bearer 正确时不回落 Bearer",
-			headers:    map[string]string{AdminTokenHeader: "", "Authorization": "Bearer " + token},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid token",
-		},
-		{
-			name:       "专用头带 Bearer 前缀视为原始值比较失败",
-			headers:    map[string]string{AdminTokenHeader: "Bearer " + token, "Authorization": "Bearer " + token},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid token",
-		},
-		{
-			name:       "无专用头时 Bearer 兼容",
-			headers:    map[string]string{"Authorization": "Bearer " + token},
-			wantStatus: http.StatusOK,
-		},
-		{
-			name:       "无专用头时 Bearer 错误",
-			headers:    map[string]string{"Authorization": "Bearer wrong"},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid token",
-		},
-		{
-			name:       "缺少 Authorization",
-			headers:    nil,
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Authorization header is missing",
-		},
-		{
-			name:       "非 Bearer 方案",
-			headers:    map[string]string{"Authorization": "Basic YWRtaW4="},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid authorization header",
-		},
-		{
-			name:       "空 Bearer 凭据",
-			headers:    map[string]string{"Authorization": "Bearer "},
-			wantStatus: http.StatusUnauthorized,
-			wantMsg:    "Invalid token",
-		},
-	}
-
-	for _, tc := range cases {
+		{"专用头正确", http.Header{AdminTokenHeader: {token}}, ""},
+		{"专用头正确且 Bearer 错误时只认专用头", http.Header{AdminTokenHeader: {token}, "Authorization": {"Bearer wrong"}}, ""},
+		{"专用头错误且 Bearer 正确时不回落 Bearer", http.Header{AdminTokenHeader: {"wrong"}, "Authorization": {bearer}}, "Invalid token"},
+		{"专用头为空且 Bearer 正确时不回落 Bearer", http.Header{AdminTokenHeader: {""}, "Authorization": {bearer}}, "Invalid token"},
+		{"专用头带 Bearer 前缀视为原始值比较失败", http.Header{AdminTokenHeader: {bearer}, "Authorization": {bearer}}, "Invalid token"},
+		{"无专用头时 Bearer 兼容", http.Header{"Authorization": {bearer}}, ""},
+		{"无专用头时 Bearer 错误", http.Header{"Authorization": {"Bearer wrong"}}, "Invalid token"},
+		{"缺少 Authorization", nil, "Authorization header is missing"},
+		{"非 Bearer 方案", http.Header{"Authorization": {"Basic YWRtaW4="}}, "Invalid authorization header"},
+		{"空 Bearer 凭据", http.Header{"Authorization": {"Bearer "}}, "Invalid token"},
+		{"多个专用头/合法在前非法在后", http.Header{AdminTokenHeader: {token, "wrong"}}, "Invalid token"},
+		{"多个专用头/空值在前非法在后", http.Header{AdminTokenHeader: {"", "wrong"}}, "Invalid token"},
+		{"多个专用头/两个相同合法值", http.Header{AdminTokenHeader: {token, token}}, "Invalid token"},
+		{"多个专用头/两个空值", http.Header{AdminTokenHeader: {"", ""}}, "Invalid token"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/ok", nil)
-			for name, value := range tc.headers {
-				req.Header.Set(name, value)
+			req := authGET("/api/ok", tc.headers)
+			if tc.wantMsg == "" {
+				rec := serveAuthRequest(t, router, req, http.StatusOK)
+				assertHeader(t, rec, "WWW-Authenticate", "")
+				return
 			}
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
-
-			if rec.Code != tc.wantStatus {
-				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
-			}
-			wantAuthHeader := `Bearer realm="llmio"`
-			if rec.Code == http.StatusUnauthorized {
-				if got := rec.Header().Get("WWW-Authenticate"); got != wantAuthHeader {
-					t.Fatalf("WWW-Authenticate = %q, want %q", got, wantAuthHeader)
-				}
-				if body := decodeResponse(t, rec); body.Message != tc.wantMsg {
-					t.Fatalf("message = %q, want %q", body.Message, tc.wantMsg)
-				}
-			} else if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-				t.Fatalf("successful response must not set WWW-Authenticate, got %q", got)
-			}
+			rec := serveAuthRequest(t, router, req, http.StatusUnauthorized)
+			assertHeader(t, rec, "WWW-Authenticate", challenge)
+			assertErrorResponse(t, rec, http.StatusUnauthorized, tc.wantMsg)
 		})
 	}
 
 	t.Run("推理入口指纹头被忽略且 401 不带 WWW-Authenticate", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/inference", nil)
-		req.Header.Set(AdminTokenHeader, token)
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("status = %d, want 401", rec.Code)
-		}
-		if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-			t.Fatalf("inference 401 must not set WWW-Authenticate, got %q", got)
-		}
-		if body := decodeResponse(t, rec); body.Message != "Authorization key is missing" {
-			t.Fatalf("message = %q, want Authorization key is missing", body.Message)
-		}
+		req := authGET("/inference", http.Header{AdminTokenHeader: {token}})
+		rec := serveAuthRequest(t, router, req, http.StatusUnauthorized)
+		assertHeader(t, rec, "WWW-Authenticate", "")
+		assertErrorResponse(t, rec, http.StatusUnauthorized, "Authorization key is missing")
 	})
 
 	t.Run("未配置 TOKEN 时不校验", func(t *testing.T) {
 		noAuthRouter := gin.New()
 		noAuthRouter.Use(Cors())
-		noAuthRouter.GET("/api/ok", Auth(""), func(c *gin.Context) { common.Success(c, "ok") })
-		req := httptest.NewRequest(http.MethodGet, "/api/ok", nil)
-		req.Header.Set(AdminTokenHeader, "anything")
-		rec := httptest.NewRecorder()
-		noAuthRouter.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-	})
-
-	t.Run("多个同名专用头一律拒绝且带 WWW-Authenticate", func(t *testing.T) {
-		multiCases := []struct {
-			name   string
-			values []string
-		}{
-			{name: "合法在前非法在后", values: []string{token, "wrong"}},
-			{name: "空值在前非法在后", values: []string{"", "wrong"}},
-			{name: "两个相同合法值", values: []string{token, token}},
-			{name: "两个空值", values: []string{"", ""}},
-		}
-		for _, tc := range multiCases {
-			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodGet, "/api/ok", nil)
-				for _, v := range tc.values {
-					req.Header.Add(AdminTokenHeader, v)
-				}
-				rec := httptest.NewRecorder()
-				router.ServeHTTP(rec, req)
-				if rec.Code != http.StatusUnauthorized {
-					t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
-				}
-				if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="llmio"` {
-					t.Fatalf("WWW-Authenticate = %q, want Bearer realm=\"llmio\"", got)
-				}
-				if body := decodeResponse(t, rec); body.Message != "Invalid token" {
-					t.Fatalf("message = %q, want Invalid token", body.Message)
-				}
-			})
-		}
+		noAuthRouter.GET("/api/ok", Auth(""), authOK)
+		req := authGET("/api/ok", http.Header{AdminTokenHeader: {"anything"}})
+		serveAuthRequest(t, noAuthRouter, req, http.StatusOK)
 	})
 }
 
@@ -182,6 +115,17 @@ func TestCorsAllowsAdminTokenHeader(t *testing.T) {
 		common.Success(c, "v1")
 	})
 
+	checkCORS := func(t *testing.T, rec *httptest.ResponseRecorder, header string, names ...string) {
+		t.Helper()
+		assertHeader(t, rec, "Access-Control-Allow-Origin", "*")
+		assertHeader(t, rec, "Access-Control-Allow-Credentials", "")
+		values := strings.ToLower(rec.Header().Get(header))
+		for _, name := range names {
+			if !strings.Contains(values, name) {
+				t.Errorf("%s = %q, missing %s", header, values, name)
+			}
+		}
+	}
 	t.Run("预检允许专用头且不携带凭据", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodOptions, "/api/version", nil)
 		req.Header.Set("Origin", "https://console.example.com")
@@ -189,47 +133,18 @@ func TestCorsAllowsAdminTokenHeader(t *testing.T) {
 		req.Header.Set("Access-Control-Request-Headers", "X-LLMIO-Admin-Token, Authorization")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-
 		if rec.Code != http.StatusNoContent && rec.Code != http.StatusOK {
 			t.Fatalf("preflight status = %d", rec.Code)
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-			t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
-		}
-		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
-			t.Fatalf("Access-Control-Allow-Credentials = %q, want empty", got)
-		}
-		allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
-		if !strings.Contains(strings.ToLower(allowHeaders), "if-match") {
-			t.Fatal("privacy policy updates require If-Match")
-		}
-		if !strings.Contains(strings.ToLower(allowHeaders), "x-llmio-admin-token") {
-			t.Fatalf("Access-Control-Allow-Headers = %q, missing X-LLMIO-Admin-Token", allowHeaders)
-		}
-		if !strings.Contains(strings.ToLower(allowHeaders), "authorization") {
-			t.Fatalf("Access-Control-Allow-Headers = %q, missing Authorization", allowHeaders)
-		}
+		checkCORS(t, rec, "Access-Control-Allow-Headers", "if-match", "x-llmio-admin-token", "authorization")
 	})
 
 	t.Run("实际请求带专用头时返回 CORS 头", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
-		req.Header.Set("Origin", "https://console.example.com")
-		req.Header.Set(AdminTokenHeader, "token")
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-			t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
-		}
-		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
-			t.Fatalf("Access-Control-Allow-Credentials = %q, want empty", got)
-		}
-		exposeHeaders := rec.Header().Get("Access-Control-Expose-Headers")
-		if !strings.Contains(strings.ToLower(exposeHeaders), "retry-after") {
-			t.Fatalf("Access-Control-Expose-Headers = %q, missing Retry-After", exposeHeaders)
-		}
+		req := authGET("/api/version", http.Header{
+			"Origin":         {"https://console.example.com"},
+			AdminTokenHeader: {"token"},
+		})
+		rec := serveAuthRequest(t, router, req, http.StatusOK)
+		checkCORS(t, rec, "Access-Control-Expose-Headers", "retry-after")
 	})
 }

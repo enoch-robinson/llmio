@@ -1,14 +1,8 @@
 package privacy
 
 import (
-	"bytes"
-	"encoding/base64"
-	"image"
-	"image/png"
 	"io"
-	"net"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -100,25 +94,13 @@ func TestPreviewChangesLimit(t *testing.T) {
 }
 
 func TestPreviewChangesImage(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ocr")
-	sock, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveDetector(t, "ocr", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"complete":true,"boxes":[{"text":"Authorization: Bearer if","x":1,"y":1,"w":4,"h":4},{"text":"gift","x":12,"y":1,"w":4,"h":4},{"text":"if","x":24,"y":1,"w":4,"h":4}]}`)
-	})}
-	go server.Serve(sock)
-	defer server.Close()
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 32, 8))); err != nil {
-		t.Fatal(err)
-	}
+	})
 	cfg := focusedPolicy()
 	cfg.OCR = true
 	p := engineFor(t, cfg).Match(1, "m")
-	raw := `{"image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(buf.Bytes()) + `"}`
+	raw := `{"image_url":"` + pngURI(t, 32, 8, nil) + `"}`
 	if _, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
 		t.Fatal(err)
 	}

@@ -13,100 +13,111 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-// setupErrstageDB 建转发路径要读写的最小表集，并写入一条可用的模型关联。
 func setupErrstageDB(t *testing.T, baseURL string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "errstage-handler.db")
-	db, err := models.OpenSQLite(path, false)
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
+	db, err := models.OpenSQLite(filepath.Join(t.TempDir(), "errstage-handler.db"), false)
+	requireNoError(t, err)
+	seedRelayDB(t, db, models.Provider{Name: "prov-errstage"}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
+}
 
-	provider := models.Provider{
-		Name:   "prov-errstage",
-		Type:   consts.StyleOpenAI,
-		Config: `{"base_url":"` + baseURL + `","api_key":"sk-test"}`,
-	}
-	if err := db.Create(&provider).Error; err != nil {
-		t.Fatalf("create provider: %v", err)
-	}
-	model := models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
-	if err := db.Create(&model).Error; err != nil {
-		t.Fatalf("create model: %v", err)
-	}
-	enabled := true
-	association := models.ModelWithProvider{
-		ModelID:       model.ID,
-		ProviderID:    provider.ID,
-		ProviderModel: "test-model",
-		Status:        &enabled,
-		Weight:        1,
-	}
-	if err := db.Create(&association).Error; err != nil {
-		t.Fatalf("create association: %v", err)
-	}
+func setupErrorBodyDB(t *testing.T, baseURL, matcher string) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "errorbody-handler.db")), &gorm.Config{})
+	requireNoError(t, err)
+	seedRelayDB(t, db, models.Provider{Name: "prov-errorbody", ErrorMatcher: matcher}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
+}
 
+func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model string) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "model.db")), &gorm.Config{})
+	requireNoError(t, err)
+	seedRelayDB(t, db, models.Provider{Name: "p"}, baseURL, "k", "u", models.Model{Name: model, MaxRetry: maxRetry, TimeOut: timeOut})
+}
+
+func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, upstream string, model models.Model) {
+	t.Helper()
+	pool, err := db.DB()
+	requireNoError(t, err)
+	t.Cleanup(func() { requireNoError(t, pool.Close()) })
+	requireNoError(t, db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{}))
+	provider.Type = consts.StyleOpenAI
+	provider.Config = `{"base_url":"` + url + `","api_key":"` + key + `"}`
+	model.Strategy = consts.BalancerDefault
+	requireNoError(t, db.Create(&provider).Error)
+	requireNoError(t, db.Create(&model).Error)
+	requireNoError(t, db.Create(&models.ModelWithProvider{
+		ModelID: model.ID, ProviderID: provider.ID, ProviderModel: upstream,
+		Status: new(true), Weight: 1,
+	}).Error)
 	prev := models.DB
 	models.DB = db
-	// 路由解析缓存是包级的：相同 key（协议|模型名）会命中上个测试留下的候选，
-	// 指向的却是已关闭的假上游，失败重试协程还会跨 teardown 写库。建库后清掉。
 	service.InvalidateModelRouteCache()
-	t.Cleanup(service.InvalidateModelRouteCache)
 	t.Cleanup(func() {
 		flushAsyncLogs(t)
 		models.DB = prev
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
+		service.InvalidateModelRouteCache()
 	})
 }
 
-// 流式转发中途客户端断开：落库的 error 必须以
-// "[response_stream] canceled by client or intermediary proxy" 开头。
-// 阶段与归因只能在 handler 的 io.Copy 失败处打（那里离请求 ctx 最近），
-// 错误经管道传给 RecordLog 原文落库——这条链路断任何一环，日志里就只剩
-// 一句无从排查的 "context canceled"。
-func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
-	// 上游先吐一个 SSE 块，然后挂着不结束，等客户端断开时一并被取消
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"))
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		<-r.Context().Done()
-	}))
-	t.Cleanup(upstream.Close)
-
-	setupErrstageDB(t, upstream.URL)
-
+func relayContext(ctx context.Context, body string) (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
+	ctx = context.WithValue(ctx, consts.ContextKeyAllowAllModel, true)
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	return c, w
+}
 
+func doChatRequest(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	c, w := relayContext(context.Background(), `{"model":"m-test","messages":[{"role":"user","content":"hi"}]}`)
+	ChatCompletionsHandler(c)
+	return w
+}
+
+func countLogs(t *testing.T, status string) (int64, error) {
+	t.Helper()
+	return gorm.G[models.ChatLog](models.DB).Where("status = ?", status).Count(context.Background(), "id")
+}
+
+func waitRelayLog(t *testing.T, status string) models.ChatLog {
+	t.Helper()
+	waitFor(t, status+" log", func() bool {
+		n, err := countLogs(t, status)
+		return err == nil && n > 0
+	})
+	var log models.ChatLog
+	requireNoError(t, models.DB.Where("status = ?", status).First(&log).Error)
+	return log
+}
+
+func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
+	started := make(chan struct{})
+	upstream := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeFrame(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		close(started)
+		<-r.Context().Done()
+	})
+	setupErrstageDB(t, upstream.URL)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx = context.WithValue(ctx, consts.ContextKeyAllowAllModel, true)
-
-	body := `{"model":"m-test","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	handlerDone := make(chan struct{})
+	c, _ := relayContext(ctx, relayStreamRequest)
+	done := make(chan struct{})
 	go func() {
-		defer close(handlerDone)
+		defer close(done)
 		ChatCompletionsHandler(c)
 	}()
-
-	// 等转发路径把这次请求登记进在途表（BeginLog 是内存操作，在开始流式转发之前）。
-	// 现在 running 只活在内存里、不落库：数据库只写终态。
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream not started")
+	}
 	waitFor(t, "在途日志", func() bool {
 		for _, log := range service.RunningLogs() {
 			if log.Status == consts.StatusRunning {
@@ -115,31 +126,18 @@ func TestChatHandlerStreamClientCancelMarksStage(t *testing.T) {
 		}
 		return false
 	})
-
 	cancel()
 	select {
-	case <-handlerDone:
+	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("chatHandler 未在取消后返回")
 	}
-
-	// RecordLog 跑在后台协程：轮询等它把 error 落库
-	waitFor(t, "error 日志落库", func() bool {
-		n, err := gorm.G[models.ChatLog](models.DB).Where("status = ?", consts.StatusError).Count(context.Background(), "id")
-		return err == nil && n > 0
-	})
-
-	log, err := gorm.G[models.ChatLog](models.DB).Where("status = ?", consts.StatusError).First(context.Background())
-	if err != nil {
-		t.Fatalf("query error log: %v", err)
-	}
-	const wantPrefix = "[response_stream] canceled by client"
-	if !strings.HasPrefix(log.Error, wantPrefix) {
-		t.Fatalf("落库 error = %q，期望以 %q 开头", log.Error, wantPrefix)
+	log := waitRelayLog(t, consts.StatusError)
+	if !strings.HasPrefix(log.Error, "[response_stream] canceled by client") {
+		t.Fatalf("unexpected cancellation: %q", log.Error)
 	}
 }
 
-// waitFor 每 20ms 轮询一次条件，最多等 5 秒。
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

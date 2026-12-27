@@ -22,141 +22,148 @@ import { Switch } from "@/components/ui/switch"
 import {
   CHART_STYLES,
   type QuotaChartStyle,
+  type QuotaItem,
   type QuotaOverride,
   type QuotaOverridePatch,
   type QuotaSourceResult,
 } from "@/lib/quota"
+import { cn } from "@/lib/utils"
 
-/**
- * 数据源级展示设置。
- *
- * 与"数据源配置"（编辑器）是两件事，刻意分成两个入口：
- *   - 这里只改**怎么看**（名称、图表样式、备注、显隐）——纯前端偏好，
- *     写 localStorage，不影响取数，也不会上报服务端。
- *   - 编辑器改的是**怎么取**（接口、密钥、映射）——写配置文件。
- *
- * 合并成一个对话框会让人分不清"我这次改动会不会影响别人"。
- */
-export function QuotaSourceViewDialog({
-  open,
-  onOpenChange,
-  source,
-  override,
-  onChange,
-  onReset,
-}: {
+export interface ViewProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   source: QuotaSourceResult
   override: QuotaOverride
   onChange: (patch: QuotaOverridePatch) => void
-  /**
-   * 清除该源的**全部**覆盖（含条目级）。必须是独立回调而不是
-   * `onChange({...})`：patch 只认源级的四个字段，条目键（`id::item`）
-   * 根本传不进去，仅靠 patch 重置会留下一半。
-   */
-  onReset: () => void
-}) {
+}
+
+type SourceProps = ViewProps & { onReset: () => void; item?: never }
+type ItemProps = ViewProps & {
+  item: QuotaItem
+  children: (label: string, format: string, setFormat: (value: string) => void) => React.ReactNode
+}
+
+export function QuotaSourceViewDialog(props: SourceProps) {
+  return <QuotaViewDialog {...props} />
+}
+
+export function QuotaViewDialog(props: SourceProps | ItemProps) {
+  const { open, onOpenChange, source, item, override, onChange } = props
   const { t } = useTranslation(["quota", "common"])
+  const scope = item ? "item" : "source_view"
   const [draft, setDraft] = useState(() => ({
-    name: override.name ?? "",
-    note: override.note ?? "",
+    name: (item ? override.label : override.name) ?? "",
+    detail: (item ? override.format : override.note) ?? "",
     chartStyle: override.chartStyle ?? null,
     hidden: !!override.hidden,
   }))
-
-  // 空串表示"清除这条覆盖"，与 applyOverride 的规则一致
-  const commit = () => {
-    onChange(draft)
-    onOpenChange(false)
+  const { name, detail, chartStyle, hidden } = draft
+  const setDetail = (detail: string) => setDraft({ ...draft, detail })
+  const close = () => onOpenChange(false)
+  const save = () => {
+    const fields = item ? { label: name, format: detail } : { name, note: detail }
+    onChange({ ...fields, chartStyle, hidden })
+    close()
   }
+  const reset = () => {
+    if (props.item) onChange({ label: "", format: "", chartStyle: null, hidden: false })
+    else props.onReset()
+    close()
+  }
+
+  const hint = (
+    <p data-slot="chart-style-hint" className="text-[11px] text-muted-foreground">
+      {t(`${scope}.chart_style_hint`)}
+    </p>
+  )
+  const toggle = (
+    <Switch
+      aria-label={t(`${scope}.hidden`)}
+      checked={hidden}
+      onCheckedChange={(hidden) => setDraft({ ...draft, hidden })}
+    />
+  )
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-md">
+      <DialogContent className={cn(
+        "max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]",
+        item ? "sm:max-w-lg" : "sm:max-w-md"
+      )}>
         <DialogHeader>
-          <DialogTitle className="px-5 leading-snug sm:ps-0">{t("source_view.title")}</DialogTitle>
-          <DialogDescription>{t("source_view.hint")}</DialogDescription>
+          <DialogTitle className="px-5 leading-snug sm:ps-0">{t(`${scope}.title`)}</DialogTitle>
+          <DialogDescription>
+            {item ? `${source.name} · ${item.label}` : t("source_view.hint")}
+          </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col gap-4 py-2">
-          <Row label={t("source_view.source")}>
-            <span className="reading text-sm">{source.name}</span>
-          </Row>
-
-          <Row label={t("source_view.display_name")}>
+          {!item && (
+            <ViewRow label={t("source_view.source")}>
+              <span className="reading text-sm">{source.name}</span>
+            </ViewRow>
+          )}
+          <ViewRow label={t(`${scope}.display_name`)}>
             <Input
-              aria-label={t("source_view.display_name")}
-              value={draft.name}
-              placeholder={t("source_view.display_name_placeholder")}
+              aria-label={t(`${scope}.display_name`)}
+              value={name}
+              placeholder={item ? item.label : t("source_view.display_name_placeholder")}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
             />
-          </Row>
-
-          <Row label={t("source_view.chart_style")}>
+          </ViewRow>
+          {props.item && props.children(name, detail, setDetail)}
+          <ViewRow label={t(`${scope}.chart_style`)}>
             <Select
-              value={draft.chartStyle ?? "__inherit"}
-              onValueChange={(v) =>
-                setDraft({ ...draft, chartStyle: v === "__inherit" ? null : (v as QuotaChartStyle) })
-              }
+              value={chartStyle ?? "__inherit"}
+              onValueChange={(value) => setDraft({
+                ...draft,
+                chartStyle: value === "__inherit" ? null : value as QuotaChartStyle,
+              })}
             >
-              <SelectTrigger aria-label={t("source_view.chart_style")} className="w-full sm:max-w-48">
+              <SelectTrigger aria-label={t(`${scope}.chart_style`)} className="w-full sm:max-w-48">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="__inherit">{t("source_view.chart_style_placeholder")}</SelectItem>
-                {CHART_STYLES.map((s) => (
-                  <SelectItem key={s.value} value={s.value}>
-                    {t(s.labelKey as never, { ns: "quota" })}
+                <SelectItem value="__inherit">{t(`${scope}.chart_style_placeholder`)}</SelectItem>
+                {CHART_STYLES.map(({ value, labelKey }) => (
+                  <SelectItem key={value} value={value}>
+                    {t(labelKey as never, { ns: "quota" })}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-          </Row>
-
-          {/*
-            说明必须与条目对话框里那一栏对称。两处都只说"跟随"而不说跟随谁，
-            用户就会以为卡片样式是定死的——而它其实只有三层里最外面的一层。
-          */}
-          <p data-slot="chart-style-hint" className="text-[11px] text-muted-foreground">
-            {t("source_view.chart_style_hint")}
-          </p>
-
-          <Row label={t("source_view.note")}>
-            <Input
-              aria-label={t("source_view.note")}
-              value={draft.note}
-              placeholder={t("source_view.note_placeholder")}
-              onChange={(e) => setDraft({ ...draft, note: e.target.value })}
-            />
-          </Row>
-
-          <Row label={t("source_view.hidden")}>
-            <Switch
-              aria-label={t("source_view.hidden")}
-              checked={draft.hidden}
-              onCheckedChange={(hidden) => setDraft({ ...draft, hidden })}
-            />
-          </Row>
+          </ViewRow>
+          {!item && (
+            <>
+              {hint}
+              <ViewRow label={t("source_view.note")}>
+                <Input
+                  aria-label={t("source_view.note")}
+                  value={detail}
+                  placeholder={t("source_view.note_placeholder")}
+                  onChange={(e) => setDetail(e.target.value)}
+                />
+              </ViewRow>
+            </>
+          )}
+          <ViewRow label={t(`${scope}.hidden`)}>
+            {item ? (
+              <div className="flex items-center gap-2">
+                {toggle}
+                <span className="text-[11px] text-muted-foreground">{t("item.hidden_hint")}</span>
+              </div>
+            ) : toggle}
+          </ViewRow>
+          {item && hint}
         </div>
 
         <DialogFooter className="sm:justify-between">
-          <Button
-            variant="ghost"
-            className="text-status-critical-ink"
-            onClick={() => {
-              // 清除该源的全部覆盖（含 :: 条目级的），否则"重置"会留下一半
-              onReset()
-              onOpenChange(false)
-            }}
-          >
-            {t("source_view.reset")}
+          <Button variant="ghost" className="text-status-critical-ink" onClick={reset}>
+            {t(`${scope}.reset`)}
           </Button>
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
-              {t("common:actions.cancel")}
-            </Button>
-            <Button onClick={commit}>{t("common:actions.save")}</Button>
+            <Button variant="ghost" onClick={close}>{t("common:actions.cancel")}</Button>
+            <Button onClick={save}>{t("common:actions.save")}</Button>
           </div>
         </DialogFooter>
       </DialogContent>
@@ -164,7 +171,7 @@ export function QuotaSourceViewDialog({
   )
 }
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
+export function ViewRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3">
       <span className="text-xs font-medium text-muted-foreground">{label}</span>

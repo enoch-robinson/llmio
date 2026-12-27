@@ -10,10 +10,6 @@ import (
 // its prefix. Truncated strings, query values and inner labels still get the
 // normal fallback, including on the dense (non-indexed) scan.
 func (s *scanner) credentialAssignments(r *ruleScan, starts *candidateStarts) {
-	if r.flags&flagQuote == 0 {
-		s.applyAt(r, "SECRET", starts, assignmentRule, assignmentCandidate)
-		return
-	}
 	var quoted map[int]int
 	s.applyAt(r, "SECRET", starts, quotedRule, func(c candidate) (int, int) {
 		if quoted == nil {
@@ -23,9 +19,7 @@ func (s *scanner) credentialAssignments(r *ruleScan, starts *candidateStarts) {
 		a, b := c.keep(!parallelLabels(c))
 		if a < b {
 			if inner, ok := bearerInner(c.text, c.start, c.end); ok {
-				if len(r.policy.Allow) == 0 && len(r.policy.fields) == 0 || !s.credentialExempt(r, "SECRET", a, b) {
-					quoted[inner] = c.end
-				}
+				quoted[inner] = c.end
 			}
 		}
 		return a, b
@@ -50,29 +44,6 @@ func bearerInner(text string, start, end int) (int, bool) {
 		i++
 	}
 	return i, i < end
-}
-
-// Mirror the exception check performed when the quoted value is recorded.
-// If the complete value is allowed or exempted, the inner bearer token keeps
-// its independent SECRET evaluation.
-func (s *scanner) credentialExempt(r *ruleScan, kind string, start, end int) bool {
-	if s.projection {
-		return false
-	}
-	text := r.text
-	if w := s.width; w != nil && w.view != nil {
-		text, start, end = w.view.raw, w.view.offset(start), w.view.offset(end)
-	}
-	value := text[start:end]
-	for _, allowed := range r.policy.Allow[kind] {
-		if allowed == value {
-			return true
-		}
-	}
-	if len(r.policy.fields) == 0 {
-		return false
-	}
-	return r.policy.fields[fieldMatch{s.exactPath(start, end), kind, value}]
 }
 
 // A pair of sentence labels has different leading words but repeats the

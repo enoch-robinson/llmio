@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -49,22 +50,21 @@ type recordedRequest struct {
 	Method string
 	URL    string
 	Header http.Header
-	Body   string
 	Form   url.Values
 }
 
+type mockReply func() (*http.Response, error)
+
 type mockTransport struct {
-	t          *testing.T
 	mu         sync.Mutex
 	requests   []recordedRequest
-	token      func(url.Values) (*http.Response, error)
-	jwks       func() (*http.Response, error)
-	revocation func(url.Values) (*http.Response, error)
+	token      mockReply
+	jwks       mockReply
+	revocation mockReply
 }
 
-func installMock(t *testing.T, m *mockTransport) {
+func installMock(t *testing.T, m *mockTransport) *mockTransport {
 	t.Helper()
-	m.t = t
 	resetJWKSCache()
 	oldTransport := transportOverride
 	transportOverride = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -81,7 +81,6 @@ func installMock(t *testing.T, m *mockTransport) {
 			Method: req.Method,
 			URL:    req.URL.String(),
 			Header: req.Header.Clone(),
-			Body:   string(body),
 		}
 		if req.Method == http.MethodPost {
 			rec.Form, _ = url.ParseQuery(string(body))
@@ -90,30 +89,28 @@ func installMock(t *testing.T, m *mockTransport) {
 		m.requests = append(m.requests, rec)
 		m.mu.Unlock()
 
-		switch req.URL.String() {
+		var reply mockReply
+		switch rec.URL {
 		case tokenEndpoint:
-			if m.token != nil {
-				return m.token(rec.Form)
-			}
-			return jsonResponse(t, http.StatusInternalServerError, map[string]any{"error": "unexpected_token_request"}), nil
+			reply = m.token
 		case jwksEndpoint:
-			if m.jwks != nil {
-				return m.jwks()
-			}
-			return jsonResponse(t, http.StatusInternalServerError, map[string]any{"error": "unexpected_jwks_request"}), nil
+			reply = m.jwks
 		case revocationEndpoint:
-			if m.revocation != nil {
-				return m.revocation(rec.Form)
-			}
-			return jsonResponse(t, http.StatusInternalServerError, map[string]any{"error": "unexpected_revocation_request"}), nil
+			reply = m.revocation
 		default:
-			return nil, fmt.Errorf("unexpected URL %s", req.URL.String())
+			return nil, fmt.Errorf("unexpected URL %s", rec.URL)
 		}
+		if reply == nil {
+			t.Errorf("unexpected request to %s", rec.URL)
+			return nil, errors.New("unexpected request")
+		}
+		return reply()
 	})
 	t.Cleanup(func() {
 		transportOverride = oldTransport
 		resetJWKSCache()
 	})
+	return m
 }
 
 func (m *mockTransport) allRequests() []recordedRequest {
@@ -124,14 +121,38 @@ func (m *mockTransport) allRequests() []recordedRequest {
 	return out
 }
 
-func (m *mockTransport) countURL(target string) int {
+func (m *mockTransport) assertCalls(t *testing.T, target string, want int) {
+	t.Helper()
 	n := 0
 	for _, r := range m.allRequests() {
 		if r.URL == target {
 			n++
 		}
 	}
-	return n
+	if n != want {
+		t.Errorf("calls to %s = %d, want %d", target, n, want)
+	}
+}
+
+func (m *mockTransport) tokenForm(t *testing.T) url.Values {
+	t.Helper()
+	reqs := m.allRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected token + JWKS requests, got %d", len(reqs))
+	}
+	if reqs[0].Method != http.MethodPost || reqs[0].URL != tokenEndpoint {
+		t.Errorf("unexpected token request: %+v", reqs[0])
+	}
+	if reqs[0].Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+		t.Errorf("content type = %q", reqs[0].Header.Get("Content-Type"))
+	}
+	if reqs[0].Header.Get("Authorization") != "" {
+		t.Error("unexpected Authorization header")
+	}
+	if reqs[1].Method != http.MethodGet || reqs[1].URL != jwksEndpoint {
+		t.Errorf("unexpected JWKS request: %+v", reqs[1])
+	}
+	return reqs[0].Form
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -140,39 +161,28 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func rawResponse(status int, body string) *http.Response {
-	return &http.Response{
-		StatusCode: status,
-		Header:     http.Header{"Content-Type": {"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(body)),
+func rawReply(status int, body string) mockReply {
+	return func() (*http.Response, error) {
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
 	}
 }
 
-func jsonResponse(t *testing.T, status int, v any) *http.Response {
+func jsonReply(t *testing.T, status int, body any) mockReply {
 	t.Helper()
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return rawResponse(status, string(b))
+	return rawReply(status, string(b))
 }
 
-func jwksResponse(t *testing.T, pub *rsa.PublicKey, kid string) *http.Response {
+func jwksReply(t *testing.T, keys ...map[string]any) mockReply {
 	t.Helper()
-	key := map[string]any{
-		"kty": "RSA",
-		"kid": kid,
-		"use": "sig",
-		"alg": "RS256",
-		"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
-		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
-	}
-	return jsonResponse(t, http.StatusOK, map[string]any{"keys": []any{key}})
-}
-
-func jwksResponseWithKey(t *testing.T, key map[string]any) *http.Response {
-	t.Helper()
-	return jsonResponse(t, http.StatusOK, map[string]any{"keys": []any{key}})
+	return jsonReply(t, http.StatusOK, map[string]any{"keys": keys})
 }
 
 func makeJWK(pub *rsa.PublicKey, kid string) map[string]any {
@@ -228,14 +238,94 @@ func makeIDToken(t *testing.T, key *rsa.PrivateKey, kid string, claims map[strin
 	return signJWT(t, key, defaultHeader(kid), claims)
 }
 
-func tokenResponseBody(access, refresh, id string, expiresIn any, scope string) map[string]any {
-	return map[string]any{
+func tokenResponseBody(access, refresh, id string, expiresIn, scope any) map[string]any {
+	body := map[string]any{
 		"access_token":  access,
 		"refresh_token": refresh,
 		"id_token":      id,
 		"token_type":    "Bearer",
 		"expires_in":    expiresIn,
-		"scope":         scope,
+	}
+	if scope != nil {
+		body["scope"] = scope
+	}
+	return body
+}
+
+func beginTest(t *testing.T, prev *Credentials) *Attempt {
+	t.Helper()
+	a, err := Begin(testHostID, testRedirectURI, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func callback(a *Attempt, code string) url.Values {
+	return url.Values{"state": {a.state}, "code": {code}, "client_id": {testClientID}}
+}
+
+func refreshCredentials() Credentials {
+	return Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
+}
+
+func registrationTokens(t *testing.T, a *Attempt, scope any) map[string]any {
+	t.Helper()
+	claims := baseClaims(testClientID, a.nonce, testSubject)
+	id := makeIDToken(t, signingKeyForTest(t), "kid-1", claims)
+	return tokenResponseBody("access", "refresh", id, 3600, scope)
+}
+
+func mockSignedTokens(t *testing.T, body map[string]any) *mockTransport {
+	t.Helper()
+	key := signingKeyForTest(t)
+	return installMock(t, &mockTransport{
+		token: jsonReply(t, http.StatusOK, body),
+		jwks:  jwksReply(t, makeJWK(&key.PublicKey, "kid-1")),
+	})
+}
+
+func exchangeIDToken(t *testing.T, a *Attempt, id string) (Credentials, error) {
+	t.Helper()
+	mockSignedTokens(t, tokenResponseBody("access", "refresh", id, 3600, requestedScope))
+	return a.Exchange(context.Background(), callback(a, "c"))
+}
+
+func exchangeWithJWKS(t *testing.T, reply mockReply) (*mockTransport, error) {
+	t.Helper()
+	a := beginTest(t, nil)
+	m := installMock(t, &mockTransport{
+		token: jsonReply(t, http.StatusOK, registrationTokens(t, a, requestedScope)),
+		jwks:  reply,
+	})
+	_, err := a.Exchange(context.Background(), callback(a, "c"))
+	return m, err
+}
+
+func assertFields(t *testing.T, values url.Values, want map[string]string, omitted ...string) {
+	t.Helper()
+	for name, value := range want {
+		if got := values.Get(name); got != value {
+			t.Errorf("%s = %q, want %q", name, got, value)
+		}
+	}
+	for _, name := range omitted {
+		if _, ok := values[name]; ok {
+			t.Errorf("%s must be omitted", name)
+		}
+	}
+}
+
+func assertIssuedTokens(t *testing.T, creds Credentials, before time.Time, want Credentials) {
+	t.Helper()
+	if creds.ClientID != want.ClientID || creds.Subject != want.Subject || creds.Email != want.Email {
+		t.Errorf("unexpected identity: %+v", creds)
+	}
+	if creds.AccessToken != want.AccessToken || creds.RefreshToken != want.RefreshToken || creds.IDToken != want.IDToken {
+		t.Error("unexpected tokens")
+	}
+	if creds.ExpiresAt.Before(before.Add(3590*time.Second)) || creds.ExpiresAt.After(time.Now().Add(3610*time.Second)) {
+		t.Errorf("unexpected ExpiresAt: %v", creds.ExpiresAt)
 	}
 }
 
@@ -252,57 +342,30 @@ func authQuery(t *testing.T, attempt *Attempt) url.Values {
 }
 
 func TestBeginNewRegistration(t *testing.T) {
-	a1, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a1 := beginTest(t, nil)
 	q := authQuery(t, a1)
-	if q.Get("client_id") != dynamicAgentClientID {
-		t.Errorf("client_id = %q", q.Get("client_id"))
-	}
-	if q.Get("agent_name_hint") != agentNameHint {
-		t.Errorf("agent_name_hint = %q", q.Get("agent_name_hint"))
-	}
-	if q.Get("ext_agent_host_id") != testHostID {
-		t.Errorf("ext_agent_host_id = %q", q.Get("ext_agent_host_id"))
-	}
-	if q.Get("response_type") != "code" {
-		t.Errorf("response_type = %q", q.Get("response_type"))
-	}
-	if q.Get("redirect_uri") != testRedirectURI {
-		t.Errorf("redirect_uri = %q", q.Get("redirect_uri"))
-	}
-	if q.Get("scope") != requestedScope {
-		t.Errorf("scope = %q", q.Get("scope"))
-	}
-	if q.Get("resource") != resource {
-		t.Errorf("resource = %q", q.Get("resource"))
-	}
-	if q.Get("code_challenge_method") != "S256" {
-		t.Errorf("code_challenge_method = %q", q.Get("code_challenge_method"))
-	}
+	assertFields(t, q, map[string]string{
+		"client_id":             dynamicAgentClientID,
+		"agent_name_hint":       agentNameHint,
+		"ext_agent_host_id":     testHostID,
+		"response_type":         "code",
+		"redirect_uri":          testRedirectURI,
+		"scope":                 requestedScope,
+		"resource":              resource,
+		"code_challenge_method": "S256",
+	}, "id_token_hint", "login_hint")
 	if q.Get("state") == "" || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
 		t.Fatal("missing state, nonce, or challenge")
 	}
 	if q.Get("state") != a1.state || q.Get("nonce") != a1.nonce {
 		t.Fatal("URL state/nonce do not match attempt")
 	}
-	if _, ok := q["id_token_hint"]; ok {
-		t.Error("new registration must not include id_token_hint")
-	}
-	if _, ok := q["login_hint"]; ok {
-		t.Error("new registration must not include login_hint")
-	}
 	digest := sha256.Sum256([]byte(a1.codeVerifier))
 	if q.Get("code_challenge") != base64.RawURLEncoding.EncodeToString(digest[:]) {
 		t.Error("code_challenge does not match verifier")
 	}
 
-	a2, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q2 := authQuery(t, a2)
+	q2 := authQuery(t, beginTest(t, nil))
 	if q2.Get("state") == q.Get("state") || q2.Get("nonce") == q.Get("nonce") || q2.Get("code_challenge") == q.Get("code_challenge") {
 		t.Error("attempts must use fresh state, nonce, and PKCE values")
 	}
@@ -316,45 +379,19 @@ func TestBeginReauthorization(t *testing.T) {
 		IDToken:      "retained.id.token",
 		RefreshToken: "old-refresh",
 	}
-	a, err := Begin(testHostID, testRedirectURI, prev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := authQuery(t, a)
-	if q.Get("client_id") != testClientID {
-		t.Errorf("client_id = %q", q.Get("client_id"))
-	}
-	if _, ok := q["agent_name_hint"]; ok {
-		t.Error("reauthorization must omit agent_name_hint")
-	}
-	if q.Get("id_token_hint") != prev.IDToken {
-		t.Errorf("id_token_hint = %q", q.Get("id_token_hint"))
-	}
-	if q.Get("login_hint") != prev.Email {
-		t.Errorf("login_hint = %q", q.Get("login_hint"))
-	}
-	if q.Get("ext_agent_host_id") != testHostID {
-		t.Errorf("ext_agent_host_id = %q", q.Get("ext_agent_host_id"))
-	}
-	if q.Get("resource") != resource || q.Get("scope") != requestedScope {
-		t.Error("missing resource or requested scope")
-	}
+	q := authQuery(t, beginTest(t, prev))
+	assertFields(t, q, map[string]string{
+		"client_id":         testClientID,
+		"id_token_hint":     prev.IDToken,
+		"login_hint":        prev.Email,
+		"ext_agent_host_id": testHostID,
+		"resource":          resource,
+		"scope":             requestedScope,
+	}, "agent_name_hint")
 
 	prevNoHints := &Credentials{ClientID: testClientID, Subject: testSubject}
-	aNoHints, err := Begin(testHostID, testRedirectURI, prevNoHints)
-	if err != nil {
-		t.Fatal(err)
-	}
-	qNoHints := authQuery(t, aNoHints)
-	if _, ok := qNoHints["id_token_hint"]; ok {
-		t.Error("empty id_token_hint must be omitted")
-	}
-	if _, ok := qNoHints["login_hint"]; ok {
-		t.Error("empty login_hint must be omitted")
-	}
-	if _, ok := qNoHints["agent_name_hint"]; ok {
-		t.Error("reauthorization must omit agent_name_hint")
-	}
+	qNoHints := authQuery(t, beginTest(t, prevNoHints))
+	assertFields(t, qNoHints, nil, "id_token_hint", "login_hint", "agent_name_hint")
 }
 
 func TestBeginValidation(t *testing.T) {
@@ -392,42 +429,11 @@ func TestBeginValidation(t *testing.T) {
 
 func TestExchangeSuccessNewRegistration(t *testing.T) {
 	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := beginTest(t, nil)
 	issuedID := "oaiapp_issued_123"
 	idToken := makeIDToken(t, key, "kid-1", baseClaims(issuedID, a.nonce, testSubject))
 
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) {
-		return jwksResponse(t, &key.PublicKey, "kid-1"), nil
-	}
-	m.token = func(form url.Values) (*http.Response, error) {
-		if form.Get("grant_type") != "authorization_code" {
-			t.Errorf("grant_type = %q", form.Get("grant_type"))
-		}
-		if form.Get("client_id") != issuedID {
-			t.Errorf("client_id = %q", form.Get("client_id"))
-		}
-		if form.Get("code") != "code-123" {
-			t.Errorf("code = %q", form.Get("code"))
-		}
-		if form.Get("code_verifier") != a.codeVerifier {
-			t.Error("code_verifier mismatch")
-		}
-		if form.Get("redirect_uri") != testRedirectURI {
-			t.Errorf("redirect_uri = %q", form.Get("redirect_uri"))
-		}
-		if form.Get("resource") != resource {
-			t.Errorf("resource = %q", form.Get("resource"))
-		}
-		if form.Get("client_secret") != "" {
-			t.Error("public client must not send client_secret")
-		}
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access-1", "refresh-1", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
+	m := mockSignedTokens(t, tokenResponseBody("access-1", "refresh-1", idToken, 3600, requestedScope))
 
 	before := time.Now()
 	creds, err := a.Exchange(context.Background(), url.Values{
@@ -439,32 +445,23 @@ func TestExchangeSuccessNewRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if creds.ClientID != issuedID || creds.Subject != testSubject || creds.Email != "user@example.com" {
-		t.Errorf("unexpected identity: %+v", creds)
-	}
-	if creds.AccessToken != "access-1" || creds.RefreshToken != "refresh-1" || creds.IDToken != idToken {
-		t.Error("unexpected tokens")
-	}
-	if creds.ExpiresAt.Before(before.Add(3590*time.Second)) || creds.ExpiresAt.After(time.Now().Add(3610*time.Second)) {
-		t.Errorf("unexpected ExpiresAt: %v", creds.ExpiresAt)
-	}
-
-	reqs := m.allRequests()
-	if len(reqs) != 2 {
-		t.Fatalf("expected token + JWKS requests, got %d", len(reqs))
-	}
-	if reqs[0].Method != http.MethodPost || reqs[0].URL != tokenEndpoint {
-		t.Errorf("unexpected token request: %+v", reqs[0])
-	}
-	if reqs[0].Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
-		t.Errorf("content type = %q", reqs[0].Header.Get("Content-Type"))
-	}
-	if reqs[0].Header.Get("Authorization") != "" {
-		t.Error("unexpected Authorization header")
-	}
-	if reqs[1].Method != http.MethodGet || reqs[1].URL != jwksEndpoint {
-		t.Errorf("unexpected JWKS request: %+v", reqs[1])
-	}
+	assertIssuedTokens(t, creds, before, Credentials{
+		ClientID:     issuedID,
+		Subject:      testSubject,
+		Email:        "user@example.com",
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		IDToken:      idToken,
+	})
+	assertFields(t, m.tokenForm(t), map[string]string{
+		"grant_type":    "authorization_code",
+		"client_id":     issuedID,
+		"code":          "code-123",
+		"code_verifier": a.codeVerifier,
+		"redirect_uri":  testRedirectURI,
+		"resource":      resource,
+		"client_secret": "",
+	})
 }
 
 func TestExchangeReauthorizationSuccess(t *testing.T) {
@@ -486,22 +483,11 @@ func TestExchangeReauthorizationSuccess(t *testing.T) {
 		{"callback matching client_id", testClientID, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, err := Begin(testHostID, testRedirectURI, prev)
-			if err != nil {
-				t.Fatal(err)
-			}
+			a := beginTest(t, prev)
 			claims := baseClaims(testClientID, a.nonce, testSubject)
 			claims["email"] = "new@example.com"
 			idToken := makeIDToken(t, key, "kid-1", claims)
-			m := &mockTransport{}
-			m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-			m.token = func(form url.Values) (*http.Response, error) {
-				if form.Get("client_id") != testClientID {
-					t.Errorf("client_id = %q", form.Get("client_id"))
-				}
-				return jsonResponse(t, http.StatusOK, tokenResponseBody("access-2", "refresh-2", idToken, 3600, requestedScope)), nil
-			}
-			installMock(t, m)
+			m := mockSignedTokens(t, tokenResponseBody("access-2", "refresh-2", idToken, 3600, requestedScope))
 			q := url.Values{"code": {"code-2"}, "state": {a.state}}
 			if tc.includeCID {
 				q.Set("client_id", tc.callbackCID)
@@ -510,6 +496,7 @@ func TestExchangeReauthorizationSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			assertFields(t, m.tokenForm(t), map[string]string{"client_id": testClientID})
 			if creds.ClientID != testClientID || creds.Subject != testSubject || creds.Email != "new@example.com" {
 				t.Errorf("unexpected credentials: %+v", creds)
 			}
@@ -518,13 +505,6 @@ func TestExchangeReauthorizationSuccess(t *testing.T) {
 }
 
 func TestExchangeCallbackValidation(t *testing.T) {
-	newAttempt := func(t *testing.T) *Attempt {
-		a, err := Begin(testHostID, testRedirectURI, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return a
-	}
 	cases := []struct {
 		name    string
 		query   func(*Attempt) url.Values
@@ -558,43 +538,21 @@ func TestExchangeCallbackValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a := newAttempt(t)
-			if tc.prev != nil {
-				var err error
-				a, err = Begin(testHostID, testRedirectURI, tc.prev)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			a := beginTest(t, tc.prev)
 			if tc.expired {
 				a.expiresAt = time.Now().Add(-time.Second)
 			}
-			m := &mockTransport{}
-			m.jwks = func() (*http.Response, error) {
-				t.Error("JWKS must not be requested")
-				return nil, errors.New("unexpected")
-			}
-			m.token = func(url.Values) (*http.Response, error) {
-				t.Error("token endpoint must not be requested")
-				return nil, errors.New("unexpected")
-			}
-			installMock(t, m)
+			m := installMock(t, &mockTransport{})
 			_, err := a.Exchange(context.Background(), tc.query(a))
-			if err == nil {
-				t.Fatal("expected error")
-			}
-			if strings.Contains(err.Error(), "secret-description") {
-				t.Errorf("error leaked description: %v", err)
-			}
-			if m.countURL(tokenEndpoint) != 0 {
-				t.Error("token endpoint was called")
-			}
+			assertRedactedError(t, err, "secret-description")
+			m.assertCalls(t, tokenEndpoint, 0)
+			m.assertCalls(t, jwksEndpoint, 0)
 			if tc.name == "access denied" {
 				if !strings.Contains(err.Error(), "access_denied") {
 					t.Errorf("error should include safe error code: %v", err)
 				}
 				// A valid-state error callback consumes the attempt.
-				_, err2 := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+				_, err2 := a.Exchange(context.Background(), callback(a, "c"))
 				if err2 == nil {
 					t.Fatal("expected consumed attempt error")
 				}
@@ -604,28 +562,16 @@ func TestExchangeCallbackValidation(t *testing.T) {
 }
 
 func TestExchangeAttemptSingleUse(t *testing.T) {
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	q := url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}
+	a := beginTest(t, nil)
+	m := mockSignedTokens(t, registrationTokens(t, a, requestedScope))
+	q := callback(a, "c")
 	if _, err := a.Exchange(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Exchange(context.Background(), q); err == nil {
 		t.Fatal("second Exchange must fail")
 	}
-	if m.countURL(tokenEndpoint) != 1 {
-		t.Errorf("token endpoint calls = %d", m.countURL(tokenEndpoint))
-	}
+	m.assertCalls(t, tokenEndpoint, 1)
 }
 
 func TestIDTokenValidation(t *testing.T) {
@@ -635,191 +581,50 @@ func TestIDTokenValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	type testCase struct {
+	audiences := []string{testClientID, "oaiapp_other"}
+	for _, tc := range []struct {
 		name   string
-		claims func(a *Attempt) map[string]any
-		header func() map[string]any
+		header map[string]any
 		key    *rsa.PrivateKey
-		kid    string
-	}
-	cases := []testCase{
-		{
-			name:   "wrong signature",
-			claims: func(a *Attempt) map[string]any { return baseClaims(testClientID, a.nonce, testSubject) },
-			key:    otherKey,
-			kid:    "kid-1",
-		},
-		{
-			name:   "unsupported alg",
-			claims: func(a *Attempt) map[string]any { return baseClaims(testClientID, a.nonce, testSubject) },
-			header: func() map[string]any { return map[string]any{"alg": "HS256", "kid": "kid-1"} },
-			kid:    "kid-1",
-		},
-		{
-			name:   "missing kid",
-			claims: func(a *Attempt) map[string]any { return baseClaims(testClientID, a.nonce, testSubject) },
-			header: func() map[string]any { return map[string]any{"alg": "RS256"} },
-			kid:    "kid-1",
-		},
-		{
-			name:   "unknown kid",
-			claims: func(a *Attempt) map[string]any { return baseClaims(testClientID, a.nonce, testSubject) },
-			kid:    "other-kid",
-		},
-		{
-			name: "wrong issuer",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["iss"] = "https://evil.example"
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "wrong audience",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims("oaiapp_other", a.nonce, testSubject)
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "multiple audience without azp",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["aud"] = []string{testClientID, "oaiapp_other"}
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "wrong azp",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["aud"] = []string{testClientID, "oaiapp_other"}
-				c["azp"] = "oaiapp_other"
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "expired",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["iat"] = now - 7200
-				c["exp"] = now - 3600
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "future iat",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["iat"] = now + 3600
-				c["exp"] = now + 7200
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "future nbf",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["nbf"] = now + 3600
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "exp not after iat",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["iat"] = now
-				c["exp"] = now
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "missing exp",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				delete(c, "exp")
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "missing iat",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				delete(c, "iat")
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "wrong nonce",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, "wrong-nonce", testSubject)
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "missing nonce",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				delete(c, "nonce")
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "missing sub",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				delete(c, "sub")
-				return c
-			},
-			kid: "kid-1",
-		},
-		{
-			name: "empty sid",
-			claims: func(a *Attempt) map[string]any {
-				c := baseClaims(testClientID, a.nonce, testSubject)
-				c["sid"] = ""
-				return c
-			},
-			kid: "kid-1",
-		},
-	}
-	for _, tc := range cases {
+		claims map[string]any
+		omit   string
+	}{
+		{name: "wrong signature", key: otherKey},
+		{name: "unsupported alg", header: map[string]any{"alg": "HS256", "kid": "kid-1"}},
+		{name: "missing kid", header: map[string]any{"alg": "RS256"}},
+		{name: "unknown kid", header: defaultHeader("other-kid")},
+		{name: "wrong issuer", claims: map[string]any{"iss": "https://evil.example"}},
+		{name: "wrong audience", claims: map[string]any{"aud": "oaiapp_other"}},
+		{name: "multiple audience without azp", claims: map[string]any{"aud": audiences}},
+		{name: "wrong azp", claims: map[string]any{"aud": audiences, "azp": "oaiapp_other"}},
+		{name: "expired", claims: map[string]any{"iat": now - 7200, "exp": now - 3600}},
+		{name: "future iat", claims: map[string]any{"iat": now + 3600, "exp": now + 7200}},
+		{name: "future nbf", claims: map[string]any{"nbf": now + 3600}},
+		{name: "exp not after iat", claims: map[string]any{"iat": now, "exp": now}},
+		{name: "missing exp", omit: "exp"},
+		{name: "missing iat", omit: "iat"},
+		{name: "wrong nonce", claims: map[string]any{"nonce": "wrong-nonce"}},
+		{name: "missing nonce", omit: "nonce"},
+		{name: "missing sub", omit: "sub"},
+		{name: "empty sid", claims: map[string]any{"sid": ""}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, err := Begin(testHostID, testRedirectURI, nil)
-			if err != nil {
-				t.Fatal(err)
+			a := beginTest(t, nil)
+			claims := baseClaims(testClientID, a.nonce, testSubject)
+			maps.Copy(claims, tc.claims)
+			if tc.omit != "" {
+				delete(claims, tc.omit)
 			}
-			claims := tc.claims(a)
-			header := defaultHeader(tc.kid)
-			if tc.header != nil {
-				header = tc.header()
+			header := tc.header
+			if header == nil {
+				header = defaultHeader("kid-1")
 			}
 			signKey := key
 			if tc.key != nil {
 				signKey = tc.key
 			}
 			idToken := signJWT(t, signKey, header, claims)
-			m := &mockTransport{}
-			m.jwks = func() (*http.Response, error) {
-				return jwksResponse(t, &key.PublicKey, "kid-1"), nil
-			}
-			m.token = func(url.Values) (*http.Response, error) {
-				return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-			}
-			installMock(t, m)
-			_, err = a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+			_, err := exchangeIDToken(t, a, idToken)
 			if err == nil {
 				t.Fatal("expected ID token validation error")
 			}
@@ -829,10 +634,7 @@ func TestIDTokenValidation(t *testing.T) {
 
 func TestIDTokenValidAudienceArrayAndUnverifiedEmail(t *testing.T) {
 	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := beginTest(t, nil)
 	claims := baseClaims(testClientID, a.nonce, testSubject)
 	claims["aud"] = []string{testClientID, "oaiapp_other"}
 	claims["azp"] = testClientID
@@ -841,13 +643,7 @@ func TestIDTokenValidAudienceArrayAndUnverifiedEmail(t *testing.T) {
 	claims["sid"] = "sid-1"
 	claims["nbf"] = time.Now().Unix() - 10
 	idToken := makeIDToken(t, key, "kid-1", claims)
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	creds, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+	creds, err := exchangeIDToken(t, a, idToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -857,41 +653,25 @@ func TestIDTokenValidAudienceArrayAndUnverifiedEmail(t *testing.T) {
 }
 
 func TestExchangePermissionScope(t *testing.T) {
-	key := signingKeyForTest(t)
 	cases := []struct {
 		name    string
-		scope   string
+		scope   any
 		wantErr bool
 	}{
 		{"missing permission", "openid profile email offline_access resource.invoke", true},
 		{"prefix only", "chatgpt.tokens.use.direct_extra", true},
 		{"empty scope", "", true},
-		{"omitted scope", "", true},
+		{"omitted scope", nil, true},
 		{"all requested scopes", requestedScope, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a, err := Begin(testHostID, testRedirectURI, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-			m := &mockTransport{}
-			m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-			m.token = func(url.Values) (*http.Response, error) {
-				body := tokenResponseBody("access", "refresh", idToken, 3600, tc.scope)
-				if tc.name == "omitted scope" {
-					delete(body, "scope")
-				}
-				return jsonResponse(t, http.StatusOK, body), nil
-			}
-			installMock(t, m)
-			_, err = a.Exchange(context.Background(), url.Values{
-				"state":     {a.state},
-				"code":      {"c"},
-				"client_id": {testClientID},
-				"scope":     {requestedScope}, // callback scope is ignored
-			})
+			a := beginTest(t, nil)
+			body := registrationTokens(t, a, tc.scope)
+			mockSignedTokens(t, body)
+			q := callback(a, "c")
+			q.Set("scope", requestedScope) // callback scope is ignored
+			_, err := a.Exchange(context.Background(), q)
 			if tc.wantErr && err == nil {
 				t.Fatal("expected error")
 			}
@@ -905,18 +685,10 @@ func TestExchangePermissionScope(t *testing.T) {
 func TestExchangeReauthorizationSubjectMismatch(t *testing.T) {
 	key := signingKeyForTest(t)
 	prev := &Credentials{ClientID: testClientID, Subject: testSubject, Email: "old@example.com"}
-	a, err := Begin(testHostID, testRedirectURI, prev)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := beginTest(t, prev)
 	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, "different-subject"))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	_, err = a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}})
+	mockSignedTokens(t, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope))
+	_, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}})
 	if err == nil {
 		t.Fatal("expected identity mismatch")
 	}
@@ -931,46 +703,24 @@ func TestJWKSValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	modifiedKey := func(field string, value any) map[string]any {
+		k := makeJWK(&key.PublicKey, "kid-1")
+		k[field] = value
+		return k
+	}
 	cases := []struct {
 		name string
 		key  map[string]any
 	}{
-		{"kty not RSA", func() map[string]any {
-			k := makeJWK(&key.PublicKey, "kid-1")
-			k["kty"] = "EC"
-			return k
-		}()},
-		{"use not sig", func() map[string]any {
-			k := makeJWK(&key.PublicKey, "kid-1")
-			k["use"] = "enc"
-			return k
-		}()},
-		{"alg not RS256", func() map[string]any {
-			k := makeJWK(&key.PublicKey, "kid-1")
-			k["alg"] = "RS512"
-			return k
-		}()},
-		{"key_ops without verify", func() map[string]any {
-			k := makeJWK(&key.PublicKey, "kid-1")
-			k["key_ops"] = []string{"encrypt"}
-			return k
-		}()},
+		{"kty not RSA", modifiedKey("kty", "EC")},
+		{"use not sig", modifiedKey("use", "enc")},
+		{"alg not RS256", modifiedKey("alg", "RS512")},
+		{"key_ops without verify", modifiedKey("key_ops", []string{"encrypt"})},
 		{"small modulus", makeJWK(&smallKey.PublicKey, "kid-1")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a, err := Begin(testHostID, testRedirectURI, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-			m := &mockTransport{}
-			m.jwks = func() (*http.Response, error) { return jwksResponseWithKey(t, tc.key), nil }
-			m.token = func(url.Values) (*http.Response, error) {
-				return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-			}
-			installMock(t, m)
-			_, err = a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+			_, err := exchangeWithJWKS(t, jwksReply(t, tc.key))
 			if err == nil {
 				t.Fatal("expected JWKS validation error")
 			}
@@ -980,63 +730,32 @@ func TestJWKSValidation(t *testing.T) {
 
 func TestJWKSAmbiguousKid(t *testing.T) {
 	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) {
-		k := makeJWK(&key.PublicKey, "kid-1")
-		return jsonResponse(t, http.StatusOK, map[string]any{"keys": []any{k, k}}), nil
-	}
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	k := makeJWK(&key.PublicKey, "kid-1")
+	if _, err := exchangeWithJWKS(t, jwksReply(t, k, k)); err == nil {
 		t.Fatal("expected ambiguous key error")
 	}
 }
 
 func TestJWKSCacheRefreshesForNewKid(t *testing.T) {
 	key := signingKeyForTest(t)
-	m := &mockTransport{}
-	jwksCalls := 0
-	m.jwks = func() (*http.Response, error) {
-		jwksCalls++
-		if jwksCalls == 1 {
-			return jwksResponse(t, &key.PublicKey, "kid-1"), nil
-		}
-		return jwksResponse(t, &key.PublicKey, "kid-2"), nil
-	}
 	old := Credentials{
 		ClientID:     testClientID,
 		Subject:      testSubject,
 		Email:        "user@example.com",
 		RefreshToken: "refresh-old",
 	}
-	firstIDToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, "", testSubject))
-	secondIDToken := makeIDToken(t, key, "kid-2", baseClaims(testClientID, "", testSubject))
-	call := 0
-	m.token = func(url.Values) (*http.Response, error) {
-		call++
-		id := firstIDToken
-		if call == 2 {
-			id = secondIDToken
+	m := installMock(t, &mockTransport{})
+	for i, kid := range []string{"kid-1", "kid-2"} {
+		id := makeIDToken(t, key, kid, baseClaims(testClientID, "", testSubject))
+		body := tokenResponseBody("access", "refresh-new", id, 3600, requestedScope)
+		m.token = jsonReply(t, http.StatusOK, body)
+		m.jwks = jwksReply(t, makeJWK(&key.PublicKey, kid))
+		if _, err := Refresh(context.Background(), old); err != nil {
+			t.Fatal(err)
 		}
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh-new", id, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := Refresh(context.Background(), old); err != nil {
-		t.Fatal(err)
-	}
-	old.RefreshToken = "refresh-new"
-	if _, err := Refresh(context.Background(), old); err != nil {
-		t.Fatal(err)
-	}
-	if jwksCalls != 2 {
-		t.Errorf("JWKS fetches = %d, want 2", jwksCalls)
+		m.assertCalls(t, tokenEndpoint, i+1)
+		m.assertCalls(t, jwksEndpoint, i+1)
+		old.RefreshToken = "refresh-new"
 	}
 }
 
@@ -1047,24 +766,22 @@ func TestRefreshScopeInheritance(t *testing.T) {
 		scope any
 		ok    bool
 	}{
-		{"omitted", nil, true}, {"explicit", requiredPlanScope, true}, {"reduced", "openid", false},
-		{"empty", "", false}, {"malformed", 123, false}, {"null", json.RawMessage("null"), false},
+		{"omitted", nil, true},
+		{"explicit", requiredPlanScope, true},
+		{"reduced", "openid", false},
+		{"empty", "", false},
+		{"malformed", 123, false},
+		{"null", json.RawMessage("null"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &mockTransport{}
-			m.token = func(form url.Values) (*http.Response, error) {
-				body := tokenResponseBody("new-access", "rotated", "", 3600, requestedScope)
-				if tc.scope == nil {
-					delete(body, "scope")
-				} else {
-					body["scope"] = tc.scope
-				}
-				return jsonResponse(t, http.StatusOK, body), nil
-			}
-			installMock(t, m)
+			body := tokenResponseBody("new-access", "rotated", "", 3600, tc.scope)
+			installMock(t, &mockTransport{token: jsonReply(t, http.StatusOK, body)})
 			got, err := Refresh(t.Context(), old)
-			if (err == nil) != tc.ok || tc.ok && (got.RefreshToken != "rotated" || got.AccessToken != "new-access" || got.Subject != old.Subject) {
-				t.Fatalf("unexpected refresh result: %v", err)
+			if (err == nil) != tc.ok {
+				t.Fatalf("refresh success = %v, want %v (error=%v)", err == nil, tc.ok, err)
+			}
+			if tc.ok && (got.RefreshToken != "rotated" || got.AccessToken != "new-access" || got.Subject != old.Subject) {
+				t.Fatal("refresh did not rotate tokens and retain the subject")
 			}
 		})
 	}
@@ -1085,49 +802,32 @@ func TestRefreshSuccessAndRotation(t *testing.T) {
 	newClaims["email"] = "new@example.com"
 	newIDToken := makeIDToken(t, key, "kid-1", newClaims)
 
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(form url.Values) (*http.Response, error) {
-		if form.Get("grant_type") != "refresh_token" {
-			t.Errorf("grant_type = %q", form.Get("grant_type"))
-		}
-		if form.Get("client_id") != testClientID {
-			t.Errorf("client_id = %q", form.Get("client_id"))
-		}
-		if form.Get("refresh_token") != old.RefreshToken {
-			t.Errorf("refresh_token = %q", form.Get("refresh_token"))
-		}
-		if form.Get("resource") != resource {
-			t.Errorf("resource = %q", form.Get("resource"))
-		}
-		if _, ok := form["scope"]; ok {
-			t.Error("refresh must omit scope")
-		}
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "refresh-new", newIDToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
+	body := tokenResponseBody("access-new", "refresh-new", newIDToken, 3600, requestedScope)
+	m := mockSignedTokens(t, body)
 
 	before := time.Now()
 	creds, err := Refresh(context.Background(), old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if creds.ClientID != testClientID || creds.Subject != testSubject || creds.Email != "new@example.com" {
-		t.Errorf("unexpected identity: %+v", creds)
-	}
-	if creds.AccessToken != "access-new" || creds.RefreshToken != "refresh-new" || creds.IDToken != newIDToken {
-		t.Error("tokens were not rotated")
-	}
+	assertIssuedTokens(t, creds, before, Credentials{
+		ClientID:     testClientID,
+		Subject:      testSubject,
+		Email:        "new@example.com",
+		AccessToken:  "access-new",
+		RefreshToken: "refresh-new",
+		IDToken:      newIDToken,
+	})
 	if old.RefreshToken != "refresh-old" || old.AccessToken != "access-old" {
 		t.Error("old credentials were mutated")
 	}
-	if creds.ExpiresAt.Before(before.Add(3590*time.Second)) || creds.ExpiresAt.After(time.Now().Add(3610*time.Second)) {
-		t.Errorf("unexpected ExpiresAt: %v", creds.ExpiresAt)
-	}
-	reqs := m.allRequests()
-	if len(reqs) != 2 || reqs[0].URL != tokenEndpoint || reqs[0].Header.Get("Authorization") != "" {
-		t.Errorf("unexpected requests: %+v", reqs)
-	}
+	form := m.tokenForm(t)
+	assertFields(t, form, map[string]string{
+		"grant_type":    "refresh_token",
+		"client_id":     testClientID,
+		"refresh_token": old.RefreshToken,
+		"resource":      resource,
+	}, "scope")
 }
 
 func TestRefreshWithoutIDTokenRetainsIdentity(t *testing.T) {
@@ -1138,11 +838,8 @@ func TestRefreshWithoutIDTokenRetainsIdentity(t *testing.T) {
 		RefreshToken: "refresh-old",
 		IDToken:      "id-old",
 	}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "refresh-new", "", 3600, requestedScope)), nil
-	}
-	installMock(t, m)
+	body := tokenResponseBody("access-new", "refresh-new", "", 3600, requestedScope)
+	m := installMock(t, &mockTransport{token: jsonReply(t, http.StatusOK, body)})
 	creds, err := Refresh(context.Background(), old)
 	if err != nil {
 		t.Fatal(err)
@@ -1150,8 +847,18 @@ func TestRefreshWithoutIDTokenRetainsIdentity(t *testing.T) {
 	if creds.Subject != testSubject || creds.Email != old.Email || creds.IDToken != old.IDToken {
 		t.Errorf("identity not retained: %+v", creds)
 	}
-	if m.countURL(jwksEndpoint) != 0 {
-		t.Error("JWKS should not be fetched without an ID token")
+	m.assertCalls(t, jwksEndpoint, 0)
+}
+
+func assertRedactedError(t *testing.T, err error, secrets ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, secret := range secrets {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaked %q: %v", secret, err)
+		}
 	}
 }
 
@@ -1174,122 +881,63 @@ func TestRefreshErrors(t *testing.T) {
 	}
 	for _, code := range unusable {
 		t.Run("reauth_"+code, func(t *testing.T) {
-			m := &mockTransport{}
-			m.token = func(url.Values) (*http.Response, error) {
-				return jsonResponse(t, http.StatusBadRequest, map[string]any{
-					"error":             code,
-					"error_description": "leaked refresh-old-secret and other-secret",
-				}), nil
+			body := map[string]any{
+				"error":             code,
+				"error_description": "leaked refresh-old-secret and other-secret",
 			}
-			installMock(t, m)
+			installMock(t, &mockTransport{token: jsonReply(t, http.StatusBadRequest, body)})
 			_, err := Refresh(context.Background(), old)
-			if err == nil || !errors.Is(err, ErrReauthorize) {
+			assertRedactedError(t, err, old.RefreshToken, "other-secret")
+			if !errors.Is(err, ErrReauthorize) {
 				t.Fatalf("expected ErrReauthorize, got %v", err)
-			}
-			if strings.Contains(err.Error(), "refresh-old-secret") || strings.Contains(err.Error(), "other-secret") {
-				t.Errorf("error leaked sensitive data: %v", err)
 			}
 		})
 	}
 
-	t.Run("invalid_client", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusBadRequest, map[string]any{"error": "invalid_client"}), nil
-		}
-		installMock(t, m)
-		_, err := Refresh(context.Background(), old)
-		if err == nil || errors.Is(err, ErrReauthorize) {
-			t.Fatalf("expected non-reauth error, got %v", err)
-		}
-	})
-
-	t.Run("server error is retryable", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return rawResponse(http.StatusServiceUnavailable, "secret body refresh-old-secret"), nil
-		}
-		installMock(t, m)
-		_, err := Refresh(context.Background(), old)
-		if err == nil || errors.Is(err, ErrReauthorize) {
-			t.Fatalf("expected non-reauth error, got %v", err)
-		}
-		if strings.Contains(err.Error(), "refresh-old-secret") || strings.Contains(err.Error(), "secret body") {
-			t.Errorf("error leaked body: %v", err)
-		}
-	})
-
-	t.Run("redirect not followed", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return rawResponse(http.StatusFound, ""), nil
-		}
-		installMock(t, m)
-		_, err := Refresh(context.Background(), old)
-		if err == nil || errors.Is(err, ErrReauthorize) {
-			t.Fatalf("expected non-reauth error, got %v", err)
-		}
-		if m.countURL(tokenEndpoint) != 1 {
-			t.Errorf("redirect was followed or request repeated: %d", m.countURL(tokenEndpoint))
-		}
-	})
-
-	t.Run("network error redacted", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
+	for _, tc := range []struct {
+		name  string
+		reply mockReply
+	}{
+		{"invalid_client", jsonReply(t, http.StatusBadRequest, map[string]any{"error": "invalid_client"})},
+		{"server error is retryable", rawReply(http.StatusServiceUnavailable, "secret body refresh-old-secret")},
+		{"redirect not followed", rawReply(http.StatusFound, "")},
+		{"network error redacted", func() (*http.Response, error) {
 			return nil, errors.New("transport failure refresh-old-secret")
-		}
-		installMock(t, m)
-		_, err := Refresh(context.Background(), old)
-		if err == nil || errors.Is(err, ErrReauthorize) {
-			t.Fatalf("expected non-reauth error, got %v", err)
-		}
-		if strings.Contains(err.Error(), "refresh-old-secret") {
-			t.Errorf("error leaked transport detail: %v", err)
-		}
-	})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := installMock(t, &mockTransport{token: tc.reply})
+			_, err := Refresh(context.Background(), old)
+			assertRedactedError(t, err, old.RefreshToken, "secret body")
+			if errors.Is(err, ErrReauthorize) {
+				t.Fatalf("expected non-reauth error, got %v", err)
+			}
+			m.assertCalls(t, tokenEndpoint, 1)
+		})
+	}
 
-	t.Run("missing replacement refresh token", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "", "", 3600, requestedScope)), nil
-		}
-		installMock(t, m)
-		if _, err := Refresh(context.Background(), old); err == nil {
-			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("missing scope", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "refresh-new", "", 3600, "openid")), nil
-		}
-		installMock(t, m)
-		if _, err := Refresh(context.Background(), old); err == nil {
-			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("bad expires_in", func(t *testing.T) {
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "refresh-new", "", "not-a-number", requestedScope)), nil
-		}
-		installMock(t, m)
-		if _, err := Refresh(context.Background(), old); err == nil {
-			t.Fatal("expected error")
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		refresh string
+		expires any
+		scope   string
+	}{
+		{"missing replacement refresh token", "", 3600, requestedScope},
+		{"missing scope", "refresh-new", 3600, "openid"},
+		{"bad expires_in", "refresh-new", "not-a-number", requestedScope},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tokenResponseBody("access-new", tc.refresh, "", tc.expires, tc.scope)
+			installMock(t, &mockTransport{token: jsonReply(t, http.StatusOK, body)})
+			if _, err := Refresh(context.Background(), old); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
 
 	t.Run("id token subject mismatch", func(t *testing.T) {
 		idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, "", "other-subject"))
-		m := &mockTransport{}
-		m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("access-new", "refresh-new", idToken, 3600, requestedScope)), nil
-		}
-		installMock(t, m)
+		mockSignedTokens(t, tokenResponseBody("access-new", "refresh-new", idToken, 3600, requestedScope))
 		_, err := Refresh(context.Background(), old)
 		if err == nil || !errors.Is(err, ErrReauthorize) {
 			t.Fatalf("expected ErrReauthorize, got %v", err)
@@ -1308,8 +956,7 @@ func TestRefreshInputValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &mockTransport{}
-			installMock(t, m)
+			m := installMock(t, &mockTransport{})
 			if _, err := Refresh(context.Background(), tc.old); err == nil {
 				t.Fatal("expected error")
 			}
@@ -1322,23 +969,7 @@ func TestRefreshInputValidation(t *testing.T) {
 
 func TestRevoke(t *testing.T) {
 	old := Credentials{ClientID: testClientID, RefreshToken: "refresh-old-secret"}
-	m := &mockTransport{}
-	m.revocation = func(form url.Values) (*http.Response, error) {
-		if form.Get("token") != old.RefreshToken {
-			t.Errorf("token = %q", form.Get("token"))
-		}
-		if form.Get("token_type_hint") != "refresh_token" {
-			t.Errorf("token_type_hint = %q", form.Get("token_type_hint"))
-		}
-		if form.Get("client_id") != testClientID {
-			t.Errorf("client_id = %q", form.Get("client_id"))
-		}
-		if len(form) != 3 {
-			t.Errorf("unexpected revocation form fields: %v", form)
-		}
-		return rawResponse(http.StatusOK, ""), nil
-	}
-	installMock(t, m)
+	m := installMock(t, &mockTransport{revocation: rawReply(http.StatusOK, "")})
 	if err := Revoke(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
@@ -1349,61 +980,45 @@ func TestRevoke(t *testing.T) {
 	if reqs[0].Header.Get("Authorization") != "" {
 		t.Error("revocation must not send Authorization header")
 	}
+	form := reqs[0].Form
+	assertFields(t, form, map[string]string{
+		"token":           old.RefreshToken,
+		"token_type_hint": "refresh_token",
+		"client_id":       testClientID,
+	})
+	if len(form) != 3 {
+		t.Errorf("unexpected revocation form fields: %v", form)
+	}
 }
 
 func TestRevokeErrors(t *testing.T) {
 	old := Credentials{ClientID: testClientID, RefreshToken: "refresh-old-secret"}
-
-	t.Run("non-200 redacted", func(t *testing.T) {
-		m := &mockTransport{}
-		m.revocation = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusBadRequest, map[string]any{
-				"error":             "invalid_request",
-				"error_description": "refresh-old-secret",
-			}), nil
-		}
-		installMock(t, m)
-		err := Revoke(context.Background(), old)
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		if strings.Contains(err.Error(), "refresh-old-secret") {
-			t.Errorf("error leaked token: %v", err)
-		}
-		if !strings.Contains(err.Error(), "invalid_request") {
-			t.Errorf("error should include safe error code: %v", err)
-		}
-	})
-
-	t.Run("server error", func(t *testing.T) {
-		m := &mockTransport{}
-		m.revocation = func(url.Values) (*http.Response, error) {
-			return rawResponse(http.StatusInternalServerError, "refresh-old-secret"), nil
-		}
-		installMock(t, m)
-		err := Revoke(context.Background(), old)
-		if err == nil || strings.Contains(err.Error(), "refresh-old-secret") {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	t.Run("redirect not followed", func(t *testing.T) {
-		m := &mockTransport{}
-		m.revocation = func(url.Values) (*http.Response, error) {
-			return rawResponse(http.StatusFound, ""), nil
-		}
-		installMock(t, m)
-		if err := Revoke(context.Background(), old); err == nil {
-			t.Fatal("expected error")
-		}
-		if m.countURL(revocationEndpoint) != 1 {
-			t.Errorf("request count = %d", m.countURL(revocationEndpoint))
-		}
-	})
+	badRequest := map[string]any{
+		"error":             "invalid_request",
+		"error_description": old.RefreshToken,
+	}
+	for _, tc := range []struct {
+		name     string
+		reply    mockReply
+		wantCode string
+	}{
+		{"non-200 redacted", jsonReply(t, http.StatusBadRequest, badRequest), "invalid_request"},
+		{"server error", rawReply(http.StatusInternalServerError, old.RefreshToken), ""},
+		{"redirect not followed", rawReply(http.StatusFound, ""), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := installMock(t, &mockTransport{revocation: tc.reply})
+			err := Revoke(context.Background(), old)
+			assertRedactedError(t, err, old.RefreshToken)
+			if tc.wantCode != "" && !strings.Contains(err.Error(), tc.wantCode) {
+				t.Errorf("error should include safe error code: %v", err)
+			}
+			m.assertCalls(t, revocationEndpoint, 1)
+		})
+	}
 
 	t.Run("invalid input", func(t *testing.T) {
-		m := &mockTransport{}
-		installMock(t, m)
+		m := installMock(t, &mockTransport{})
 		for _, c := range []Credentials{
 			{ClientID: dynamicAgentClientID, RefreshToken: "r"},
 			{ClientID: testClientID},
@@ -1420,70 +1035,42 @@ func TestRevokeErrors(t *testing.T) {
 
 func TestRedactionAndLimits(t *testing.T) {
 	t.Run("exchange error response redacted", func(t *testing.T) {
-		a, err := Begin(testHostID, testRedirectURI, nil)
-		if err != nil {
-			t.Fatal(err)
+		a := beginTest(t, nil)
+		body := map[string]any{
+			"error":             "invalid_grant",
+			"error_description": "secret-code secret-verifier " + a.state + " " + a.nonce,
 		}
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusBadRequest, map[string]any{
-				"error":             "invalid_grant",
-				"error_description": "secret-code secret-verifier " + a.state + " " + a.nonce,
-			}), nil
-		}
-		installMock(t, m)
-		_, err = a.Exchange(context.Background(), url.Values{
-			"state":     {a.state},
-			"code":      {"secret-code"},
-			"client_id": {testClientID},
-		})
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		for _, secret := range []string{"secret-code", "secret-verifier", a.state, a.nonce, a.codeVerifier} {
-			if strings.Contains(err.Error(), secret) {
-				t.Errorf("error leaked %q: %v", secret, err)
-			}
-		}
+		installMock(t, &mockTransport{token: jsonReply(t, http.StatusBadRequest, body)})
+		_, err := a.Exchange(context.Background(), callback(a, "secret-code"))
+		assertRedactedError(t, err, "secret-code", "secret-verifier", a.state, a.nonce, a.codeVerifier)
 	})
 
 	t.Run("oversized response rejected", func(t *testing.T) {
-		old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return rawResponse(http.StatusOK, strings.Repeat("a", maxResponseBytes+1)), nil
-		}
-		installMock(t, m)
-		_, err := Refresh(context.Background(), old)
+		reply := rawReply(http.StatusOK, strings.Repeat("a", maxResponseBytes+1))
+		installMock(t, &mockTransport{token: reply})
+		_, err := Refresh(context.Background(), refreshCredentials())
 		if err == nil || !strings.Contains(err.Error(), "too large") {
 			t.Fatalf("expected response too large error, got %v", err)
 		}
 	})
 
 	t.Run("context cancellation", func(t *testing.T) {
-		old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
-		m := &mockTransport{}
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("a", "r", "", 3600, requestedScope)), nil
-		}
-		installMock(t, m)
+		body := tokenResponseBody("a", "r", "", 3600, requestedScope)
+		installMock(t, &mockTransport{token: jsonReply(t, http.StatusOK, body)})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := Refresh(ctx, old)
+		_, err := Refresh(ctx, refreshCredentials())
 		if err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context canceled error, got %v", err)
 		}
 	})
 
 	t.Run("attempt string redacts secrets", func(t *testing.T) {
-		a, err := Begin(testHostID, testRedirectURI, &Credentials{
+		a := beginTest(t, &Credentials{
 			ClientID: testClientID,
 			Subject:  testSubject,
 			IDToken:  "secret-id-token-hint",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		s := fmt.Sprintf("%v", a)
 		if strings.Contains(s, "secret-id-token-hint") || strings.Contains(s, a.state) || strings.Contains(s, a.codeVerifier) {
 			t.Errorf("attempt formatting leaked secrets: %s", s)
@@ -1492,65 +1079,26 @@ func TestRedactionAndLimits(t *testing.T) {
 }
 
 func TestJWKSResponseTooLarge(t *testing.T) {
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	m.jwks = func() (*http.Response, error) {
-		return rawResponse(http.StatusOK, strings.Repeat(" ", maxResponseBytes+1)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	_, err := exchangeWithJWKS(t, rawReply(http.StatusOK, strings.Repeat(" ", maxResponseBytes+1)))
+	if err == nil {
 		t.Fatal("expected JWKS size error")
 	}
 }
 
 func TestNoRedirectsOnTokenAndJWKS(t *testing.T) {
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return rawResponse(http.StatusFound, ""), nil
-	}
-	m.jwks = func() (*http.Response, error) {
-		return rawResponse(http.StatusFound, ""), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	redirect := rawReply(http.StatusFound, "")
+	a := beginTest(t, nil)
+	m := installMock(t, &mockTransport{token: redirect, jwks: redirect})
+	if _, err := a.Exchange(context.Background(), callback(a, "c")); err == nil {
 		t.Fatal("expected redirect error")
 	}
-	if m.countURL(tokenEndpoint) != 1 {
-		t.Errorf("token request count = %d", m.countURL(tokenEndpoint))
-	}
+	m.assertCalls(t, tokenEndpoint, 1)
 	// Also verify JWKS redirect is not followed when token succeeds.
-	a2, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken2 := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a2.nonce, testSubject))
-	m2 := &mockTransport{}
-	m2.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken2, 3600, requestedScope)), nil
-	}
-	m2.jwks = func() (*http.Response, error) {
-		return rawResponse(http.StatusFound, ""), nil
-	}
-	installMock(t, m2)
-	if _, err := a2.Exchange(context.Background(), url.Values{"state": {a2.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	m2, err := exchangeWithJWKS(t, redirect)
+	if err == nil {
 		t.Fatal("expected JWKS redirect error")
 	}
-	if m2.countURL(jwksEndpoint) != 1 {
-		t.Errorf("JWKS request count = %d", m2.countURL(jwksEndpoint))
-	}
+	m2.assertCalls(t, jwksEndpoint, 1)
 }
 
 func TestRedirectURIValidation(t *testing.T) {
@@ -1606,19 +1154,9 @@ func TestHostIDValidation(t *testing.T) {
 
 func TestRequestBodyAndHeaders(t *testing.T) {
 	// Ensure form bodies are encoded and never carry the verifier/code in the URL.
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"secret-code"}, "client_id": {testClientID}}); err != nil {
+	a := beginTest(t, nil)
+	m := mockSignedTokens(t, registrationTokens(t, a, requestedScope))
+	if _, err := a.Exchange(context.Background(), callback(a, "secret-code")); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range m.allRequests() {
@@ -1630,55 +1168,29 @@ func TestRequestBodyAndHeaders(t *testing.T) {
 
 func TestJSONEscapedFormValues(t *testing.T) {
 	// url.Values.Encode must be used for form encoding (e.g. resource URL).
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
+	a := beginTest(t, nil)
+	m := mockSignedTokens(t, registrationTokens(t, a, requestedScope))
+	if _, err := a.Exchange(context.Background(), callback(a, "c")); err != nil {
 		t.Fatal(err)
 	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(form url.Values) (*http.Response, error) {
-		if form.Get("resource") != "https://api.openai.com/v1" {
-			t.Errorf("resource did not round-trip: %q", form.Get("resource"))
-		}
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err != nil {
-		t.Fatal(err)
-	}
+	assertFields(t, m.tokenForm(t), map[string]string{"resource": "https://api.openai.com/v1"})
 }
 
 func TestTokenResponseExpiresInStringAccepted(t *testing.T) {
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idToken := makeIDToken(t, key, "kid-1", baseClaims(testClientID, a.nonce, testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, "3600", requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err != nil {
+	a := beginTest(t, nil)
+	body := registrationTokens(t, a, requestedScope)
+	body["expires_in"] = "3600"
+	mockSignedTokens(t, body)
+	if _, err := a.Exchange(context.Background(), callback(a, "c")); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestTokenResponseOversizedIDTokenRejected(t *testing.T) {
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", strings.Repeat("a", maxTokenBytes+1), 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	a := beginTest(t, nil)
+	body := tokenResponseBody("access", "refresh", strings.Repeat("a", maxTokenBytes+1), 3600, requestedScope)
+	installMock(t, &mockTransport{token: jsonReply(t, http.StatusOK, body)})
+	if _, err := a.Exchange(context.Background(), callback(a, "c")); err == nil {
 		t.Fatal("expected oversized ID token error")
 	}
 }
@@ -1686,19 +1198,14 @@ func TestTokenResponseOversizedIDTokenRejected(t *testing.T) {
 func TestLargeBodyNotReadBeyondLimit(t *testing.T) {
 	// Ensure readLimited handles a body much larger than the limit without
 	// buffering it all.
-	old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return rawResponse(http.StatusOK, strings.Repeat("x", maxResponseBytes*2)), nil
-	}
-	installMock(t, m)
-	if _, err := Refresh(context.Background(), old); err == nil {
+	reply := rawReply(http.StatusOK, strings.Repeat("x", maxResponseBytes*2))
+	installMock(t, &mockTransport{token: reply})
+	if _, err := Refresh(context.Background(), refreshCredentials()); err == nil {
 		t.Fatal("expected size error")
 	}
 }
 
 func TestIDTokenMalformed(t *testing.T) {
-	key := signingKeyForTest(t)
 	badTokens := []string{
 		"",
 		"a.b",
@@ -1707,77 +1214,40 @@ func TestIDTokenMalformed(t *testing.T) {
 		base64.RawURLEncoding.EncodeToString([]byte("not-json")) + ".e30.c2ln",
 	}
 	for _, tok := range badTokens {
-		a, err := Begin(testHostID, testRedirectURI, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := &mockTransport{}
-		m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-		m.token = func(url.Values) (*http.Response, error) {
-			return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", tok, 3600, requestedScope)), nil
-		}
-		installMock(t, m)
-		if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+		if _, err := exchangeIDToken(t, beginTest(t, nil), tok); err == nil {
 			t.Errorf("malformed token %q accepted", tok)
 		}
 	}
 }
 
 func TestIDTokenDuplicatePartsAndTrailingJSON(t *testing.T) {
-	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"kid-1"} trailing`))
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://auth.openai.com"}`))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", header+"."+payload+".c2ln", 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}}); err == nil {
+	if _, err := exchangeIDToken(t, beginTest(t, nil), header+"."+payload+".c2ln"); err == nil {
 		t.Fatal("expected error")
 	}
 }
 
 func TestRefreshIDTokenInvalidSignatureRejected(t *testing.T) {
-	key := signingKeyForTest(t)
 	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
 	idToken := makeIDToken(t, otherKey, "kid-1", baseClaims(testClientID, "", testSubject))
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh-new", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	if _, err := Refresh(context.Background(), old); err == nil {
+	mockSignedTokens(t, tokenResponseBody("access", "refresh-new", idToken, 3600, requestedScope))
+	if _, err := Refresh(context.Background(), refreshCredentials()); err == nil {
 		t.Fatal("expected signature error")
 	}
 }
 
 func TestIDTokenEmptyEmailClaim(t *testing.T) {
 	key := signingKeyForTest(t)
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := beginTest(t, nil)
 	claims := baseClaims(testClientID, a.nonce, testSubject)
 	claims["email"] = ""
 	claims["email_verified"] = true
 	idToken := makeIDToken(t, key, "kid-1", claims)
-	m := &mockTransport{}
-	m.jwks = func() (*http.Response, error) { return jwksResponse(t, &key.PublicKey, "kid-1"), nil }
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, tokenResponseBody("access", "refresh", idToken, 3600, requestedScope)), nil
-	}
-	installMock(t, m)
-	creds, err := a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+	creds, err := exchangeIDToken(t, a, idToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1787,19 +1257,10 @@ func TestIDTokenEmptyEmailClaim(t *testing.T) {
 }
 
 func TestResponseBodyNotIncludedInInvalidJSONError(t *testing.T) {
-	old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return rawResponse(http.StatusOK, `{"access_token":"secret-access-token"`), nil
-	}
-	installMock(t, m)
-	_, err := Refresh(context.Background(), old)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if strings.Contains(err.Error(), "secret-access-token") {
-		t.Errorf("error leaked response body: %v", err)
-	}
+	reply := rawReply(http.StatusOK, `{"access_token":"secret-access-token"`)
+	installMock(t, &mockTransport{token: reply})
+	_, err := Refresh(context.Background(), refreshCredentials())
+	assertRedactedError(t, err, "secret-access-token")
 }
 
 func TestURLMethodNilSafe(t *testing.T) {
@@ -1812,10 +1273,7 @@ func TestURLMethodNilSafe(t *testing.T) {
 func TestEnsureNoTokenInURL(t *testing.T) {
 	key := signingKeyForTest(t)
 	prev := &Credentials{ClientID: testClientID, Subject: testSubject, Email: "user@example.com", IDToken: "hint-token"}
-	a, err := Begin(testHostID, testRedirectURI, prev)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := beginTest(t, prev)
 	u := a.URL()
 	if strings.Contains(u, key.D.String()) {
 		t.Fatal("unexpected key material")
@@ -1831,16 +1289,10 @@ func TestEnsureNoTokenInURL(t *testing.T) {
 }
 
 func TestExchangeErrorResponseWith200ErrorField(t *testing.T) {
-	a, err := Begin(testHostID, testRedirectURI, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusOK, map[string]any{"error": "invalid_grant"}), nil
-	}
-	installMock(t, m)
-	_, err = a.Exchange(context.Background(), url.Values{"state": {a.state}, "code": {"c"}, "client_id": {testClientID}})
+	a := beginTest(t, nil)
+	reply := jsonReply(t, http.StatusOK, map[string]any{"error": "invalid_grant"})
+	installMock(t, &mockTransport{token: reply})
+	_, err := a.Exchange(context.Background(), callback(a, "c"))
 	if err == nil || !errors.Is(err, ErrReauthorize) {
 		t.Fatalf("expected ErrReauthorize, got %v", err)
 	}
@@ -1848,31 +1300,21 @@ func TestExchangeErrorResponseWith200ErrorField(t *testing.T) {
 
 func TestRevokeErrorCodeRedactionWithUnsafeCode(t *testing.T) {
 	old := Credentials{ClientID: testClientID, RefreshToken: "refresh"}
-	m := &mockTransport{}
-	m.revocation = func(url.Values) (*http.Response, error) {
-		return jsonResponse(t, http.StatusBadRequest, map[string]any{"error": "bad code refresh"}), nil
-	}
-	installMock(t, m)
-	err := Revoke(context.Background(), old)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if strings.Contains(err.Error(), "refresh") {
-		t.Errorf("unsafe error code leaked: %v", err)
-	}
+	reply := jsonReply(t, http.StatusBadRequest, map[string]any{"error": "bad code refresh"})
+	installMock(t, &mockTransport{revocation: reply})
+	assertRedactedError(t, Revoke(context.Background(), old), "refresh")
 }
 
 func TestRequestContextTimeoutPropagates(t *testing.T) {
-	old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
 	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
+	m.token = func() (*http.Response, error) {
 		<-time.After(50 * time.Millisecond)
 		return nil, context.DeadlineExceeded
 	}
 	installMock(t, m)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	_, err := Refresh(ctx, old)
+	_, err := Refresh(ctx, refreshCredentials())
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
@@ -1880,10 +1322,9 @@ func TestRequestContextTimeoutPropagates(t *testing.T) {
 
 func TestResponseBodyClose(t *testing.T) {
 	// Verify responses are closed by using a body that records Close.
-	old := Credentials{ClientID: testClientID, Subject: testSubject, RefreshToken: "refresh"}
 	closed := false
 	m := &mockTransport{}
-	m.token = func(url.Values) (*http.Response, error) {
+	m.token = func() (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"application/json"}},
@@ -1891,7 +1332,7 @@ func TestResponseBodyClose(t *testing.T) {
 		}, nil
 	}
 	installMock(t, m)
-	_, _ = Refresh(context.Background(), old)
+	_, _ = Refresh(context.Background(), refreshCredentials())
 	if !closed {
 		t.Error("response body was not closed")
 	}

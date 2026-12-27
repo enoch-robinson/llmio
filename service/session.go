@@ -52,11 +52,9 @@ func ResolveSessionKey(header http.Header, sessionID, model string, authKeyID ui
 	}
 
 	// 2. 入站请求头中的会话线索（客户端已自带同名头时直接沿用）
-	if header != nil {
-		for _, key := range sessionHeaderKeys {
-			if value := strings.TrimSpace(header.Get(key)); value != "" {
-				return value
-			}
+	for _, key := range sessionHeaderKeys {
+		if value := strings.TrimSpace(header.Get(key)); value != "" {
+			return value
 		}
 	}
 
@@ -121,56 +119,35 @@ func conversationRoot(raw []byte) string {
 
 	root := gjson.Parse(bytesToString(raw))
 	var messages, input, contents gjson.Result
-	var hasMessages, hasInput, hasContents bool
+
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "messages":
-			messages, hasMessages = value, true
+			messages = value
 		case "input":
-			input, hasInput = value, true
+			input = value
 		case "contents":
-			contents, hasContents = value, true
+			contents = value
 		}
 		return true
 	})
 
 	// openai / anthropic: messages[].content（content 可以是字符串或 content block 数组）
-	if hasMessages {
-		if root := firstUserMessageText(messages, "content"); root != "" {
-			return root
-		}
+	if text := firstUserMessageText(messages, "content"); text != "" {
+		return text
 	}
 
 	// openai-res: input[]，也可能直接是字符串
-	if hasInput {
-		if input.Type == gjson.String {
-			if text := strings.TrimSpace(input.String()); text != "" {
-				return text
-			}
+	if input.Type == gjson.String {
+		if text := strings.TrimSpace(input.String()); text != "" {
+			return text
 		}
-		if root := firstUserMessageText(input, "content"); root != "" {
-			return root
-		}
+	} else if text := firstUserMessageText(input, "content"); text != "" {
+		return text
 	}
 
 	// gemini: contents[].parts[].text（模型侧角色为 model，用户侧为 user 或省略）
-	if hasContents && contents.IsArray() {
-		var found string
-		contents.ForEach(func(_, content gjson.Result) bool {
-			role := content.Get("role").String()
-			if role != "" && role != "user" {
-				return true
-			}
-			if text := contentText(content.Get("parts")); text != "" {
-				found = text
-				return false
-			}
-			return true
-		})
-		return found
-	}
-
-	return ""
+	return firstUserMessageText(contents, "parts")
 }
 
 // firstUserMessageText 遍历消息数组，返回首条 user 消息在 contentField 上的文本。
@@ -188,15 +165,8 @@ func firstUserMessageText(messages gjson.Result, contentField string) string {
 		if role != "" && role != "user" {
 			return true
 		}
-		content := message.Get(contentField)
-		if !content.Exists() {
-			return true
-		}
-		if text := contentText(content); text != "" {
-			found = text
-			return false
-		}
-		return true
+		found = contentText(message.Get(contentField))
+		return found == ""
 	})
 	return found
 }
@@ -231,40 +201,28 @@ func renderHeaderValue(value string, vars HeaderVars) string {
 		return value
 	}
 
-	recognized := false
 	rendered := placeholderRe.ReplaceAllStringFunc(value, func(match string) string {
-		name := strings.TrimSpace(match[2 : len(match)-2])
-		replacement, ok := placeholderValue(name, vars)
-		if !ok {
+		switch strings.TrimSpace(match[2 : len(match)-2]) {
+		case "session":
+			return vars.Session
+		case "session_id":
+			return vars.SessionID
+		case "model":
+			return vars.Model
+		case "provider_model":
+			return vars.ProviderModel
+		case "trace_id":
+			return vars.TraceID
+		case "auth_key_id":
+			return strconv.FormatUint(uint64(vars.AuthKeyID), 10)
+		case "uuid":
+			return newRandomID()
+		default:
 			return match
 		}
-		recognized = true
-		return replacement
 	})
-
-	if recognized && strings.TrimSpace(rendered) == "" {
+	if strings.TrimSpace(rendered) == "" {
 		return newRandomID()
 	}
 	return rendered
-}
-
-// placeholderValue 解析单个占位符。第二个返回值表示是否为已识别的占位符。
-func placeholderValue(name string, vars HeaderVars) (string, bool) {
-	switch name {
-	case "session":
-		return vars.Session, true
-	case "session_id":
-		return vars.SessionID, true
-	case "model":
-		return vars.Model, true
-	case "provider_model":
-		return vars.ProviderModel, true
-	case "trace_id":
-		return vars.TraceID, true
-	case "auth_key_id":
-		return strconv.FormatUint(uint64(vars.AuthKeyID), 10), true
-	case "uuid":
-		return newRandomID(), true
-	}
-	return "", false
 }

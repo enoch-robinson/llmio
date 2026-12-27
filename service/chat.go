@@ -56,10 +56,7 @@ type readCloser struct {
 // sleepBackoff 是撞锁后的退避，可被 ctx 提前打断。
 func sleepBackoff(ctx context.Context, attempt int) {
 	d := transientRetryBase * time.Duration(attempt)
-	if d > time.Second {
-		d = time.Second
-	}
-	timer := time.NewTimer(d)
+	timer := time.NewTimer(min(d, time.Second))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -67,11 +64,7 @@ func sleepBackoff(ctx context.Context, attempt int) {
 	}
 }
 
-// saveFailedLog 为"未进入 BalanceChat"的失败路径（模型不存在、无可用提供商）登记一条
-// error 日志，并在 ioLog 开关打开时一并写入 ChatIO.Input。返回新日志 ID。
-//
-// 这是"压缩过的完整请求"：没有在途阶段，终态直接进异步写入队列。
-// 不在请求协程中写库；只有队列满时才需要等待空位。
+// saveFailedLog 为模型不存在、候选池耗尽等无在途记录的错误直接入队。
 func saveFailedLog(ctx context.Context, style string, before Before, errMsg string) (uint, error) {
 	if before.plan != nil {
 		return 0, nil
@@ -93,8 +86,8 @@ func saveFailedLog(ctx context.Context, style string, before Before, errMsg stri
 		ChatIO:    authKeyIOLog,
 		Error:     errMsg,
 	}
-	if ferr := enqueueLog(ctx, log, authKeyIOLog, before.raw, nil); ferr != nil {
-		return 0, ferr
+	if err := enqueueLog(ctx, log, authKeyIOLog, before.raw, nil); err != nil {
+		return 0, err
 	}
 	return id, nil
 }
@@ -120,22 +113,19 @@ func doWithHeaderTimeout(ctx context.Context, client *http.Client, req *http.Req
 	}
 
 	res, err := client.Do(req)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
-		if headerTimer != nil {
-			headerTimer.Stop()
-			if context.Cause(attemptCtx) == errResponseHeaderTimeout {
-				if chatgpt.AdmissionDenied(err) {
-					err = errAdmissionTimeout
-				} else {
-					err = errResponseHeaderTimeout
-				}
+		if headerTimer != nil && context.Cause(attemptCtx) == errResponseHeaderTimeout {
+			if chatgpt.AdmissionDenied(err) {
+				err = errAdmissionTimeout
+			} else {
+				err = errResponseHeaderTimeout
 			}
 		}
 		cancelAttempt(nil)
 		return nil, nil, err
-	}
-	if headerTimer != nil {
-		headerTimer.Stop()
 	}
 	// 成功路径不 cancelAttempt:cancel 会中断后续 body 读取。
 	return res, cancelAttempt, nil
@@ -154,766 +144,667 @@ func (e *DecisionInputError) Error() string {
 // BalanceChat 按负载均衡策略转发请求。
 // 返回的 cancel 与响应体生命周期一致,调用方在响应体消费完毕后必须调用,
 // 以释放按请求包装的上游 context。
-func BalanceChat(ctx context.Context, start time.Time, style string, before Before, providersWithMeta ProvidersWithMeta, reqMeta models.ReqMeta, bridgeNotes *BridgeNotes) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
-	// 每请求明细（本行与下面的 using provider / bridging protocols）都在 Debug 级：
-	// 生产默认看不见，排查路由问题时设 LOG_LEVEL=debug 临时打开，不必改代码重编。
+func BalanceChat(ctx context.Context, start time.Time, style string, before Before, meta ProvidersWithMeta, reqMeta models.ReqMeta, notes *BridgeNotes) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
 	slog.Debug("request", "model", before.Model, "stream", before.Stream, "tool_call", before.toolCall, "structured_output", before.structuredOutput, "image", before.image)
-
-	providerMap := providersWithMeta.ProviderMap
-
-	// 候选池的重试轮数。MaxRetry<=0（历史行或绕过校验写入的 0）按一轮算：
-	// range 0 一次都不迭代，整条请求会以 "All retry failed" 秒挂。
-	maxRetry := max(providersWithMeta.MaxRetry, 1)
-
-	// 自愈策略在重试循环外读一次；删参预算决定内层最多降级几次。
-	selfHeal := GetSelfHealPolicy(ctx)
-	// Decision questions and evidence must never be removed to make a retry pass.
-	canHeal := selfHeal.Enabled && style != consts.StyleOpenAIDecisions
-	healDrops := selfHeal.MaxDrops
-	if healDrops <= 0 {
-		healDrops = SelfHealMaxDrops
-	}
-
-	// 主池与备用池各自独立构建：备用关联不参与日常轮询，
-	// 只有主池在本请求内被清空（所有主关联都失败出局）后才会接管，且只降不升。
-	newBalancer := func(items map[uint]int) balancers.Balancer {
-		var b balancers.Balancer
-		switch providersWithMeta.Strategy {
-		case consts.BalancerRotor:
-			b = balancers.NewRotor(items)
-		default:
-			b = balancers.NewLottery(items)
+	meta.MaxRetry = max(meta.MaxRetry, 1)
+	policy := GetSelfHealPolicy(ctx)
+	r := chatRequest{Before: &before, meta: &meta, notes: notes, base: before.plan}
+	if policy.Enabled && style != consts.StyleOpenAIDecisions {
+		r.maxDrops = policy.MaxDrops
+		if r.maxDrops <= 0 {
+			r.maxDrops = SelfHealMaxDrops
 		}
-		if providersWithMeta.Breaker {
-			b = balancers.BalancerWrapperBreaker(b)
+	}
+	pool := meta.balancer(meta.WeightItems)
+	backup := meta.balancer(meta.BackupWeightItems)
+	log := models.ChatLog{
+		Name:      before.Model,
+		Style:     style,
+		SessionID: before.SessionID,
+		Status:    consts.StatusRunning,
+	}
+	log.AuthKeyID, _ = ctx.Value(consts.ContextKeyAuthKeyID).(uint)
+	if r.base != nil {
+		log.TraceID = r.base.Trace
+		if r.base.HasRoutes() {
+			// 只有终态线路的授权、标签和累计次数能交还给 handler，包括派发前拒绝。
+			defer func() { *r.base = *before.plan }()
 		}
-		return b
-	}
-
-	// balancer 在本请求内可变：主池耗尽后指向备用池
-	balancer := newBalancer(providersWithMeta.WeightItems)
-	backupBalancer := newBalancer(providersWithMeta.BackupWeightItems)
-	usingBackup := false
-
-	// 降级状态提示：终态错误与候选池中途清空都要带上它，
-	// 便于区分「主关联本身就不够用」和「连备用也挂了」
-	backupHint := func() string {
-		if usingBackup {
-			return " (backup providers exhausted)"
-		}
-		return ""
-	}
-
-	// 响应头阶段超时:仅约束等待响应头的时间,收到响应头即停止计时,
-	// 不限制流式 body 的传输时长;首字延迟高的推理模型也能在预算内建立流。
-	responseHeaderTimeout := time.Second * time.Duration(providersWithMeta.TimeOut)
-
-	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
-	authKeyIOLog, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
-
-	plan := before.plan
-	base := plan
-	var restorePreflight func()
-	if base != nil && base.HasRoutes() {
-		// Publish only the terminal attempt's grants and counters back to
-		// the handler, including on a pre-dispatch rejection.
-		defer func() { *base = *plan }()
-	}
-	var traceID string
-	if plan == nil {
-		traceID = NewLogTrace()
 	} else {
-		traceID = plan.Trace
-		authKeyIOLog = false
-		reqMeta = models.ReqMeta{Header: reqMeta.Header}
+		log.TraceID = NewLogTrace()
+		log.ChatIO, _ = ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
+		log.UserAgent, log.RemoteIP = reqMeta.UserAgent, reqMeta.RemoteIP
+		r.session = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, log.AuthKeyID, before.raw)
 	}
-
-	// 最后一次失败的真实原因（由 fail 闭包在每轮失败时刷新）。轮询池空或
-	// 重试耗尽时跟着收尾错误一起透给客户端——没有它，客户端只看得到一句
-	// 无从下手的 "All retry failed"，真实原因要进库翻 chat_logs.error 才有。
-	var lastErr, localRejection error
-	// 最后一轮失败的分类信息：上游状态码与安全的 Retry-After，用于在重试耗尽
-	// 或候选池为空时构造有意义的 *RelayError。
-	var lastFailure relayFailure
-	lastSubscription := false
-	var subscriptionErr error
-
-	// 按本轮快照入队，下一轮会清空 bridgeNotes。写入器过载时仍会等待。
-	recordFailure := func(err error, currentLog models.ChatLog) error {
-		if plan != nil {
-			// Keep only a fixed attribution, never a URL or nested error.
-			if context.Cause(ctx) == privacy.Unavailable {
-				err = privacy.Unavailable
-			} else if providersWithMeta.mixed && IsClientCancel(ctx, err) {
-				err = errors.New(errClientCancelReason)
-			} else {
-				err = errors.New("protected upstream attempt failed")
+	if meta.TimeOut > 0 {
+		r.deadline = time.Now().Add(time.Duration(meta.TimeOut) * time.Second)
+	}
+	var last chatFailure
+	var local error
+	for r.retry < meta.MaxRetry {
+		if err := r.checkBudget(ctx, last.subscription); err != nil {
+			return nil, nil, 0, nil, err
+		}
+		id, err := pool.Pop()
+		// Pop 才会剔除熔断节点；仍可降权重试的主路不能提前切备。
+		if err != nil && !log.Backup && pool.Empty() && !backup.Empty() {
+			pool, log.Backup = backup, true
+			slog.Warn("all primary providers exhausted, falling back to backup providers", "model", before.Model, "retry", r.retry, "traceID", log.TraceID)
+			id, err = pool.Pop()
+		}
+		if err != nil {
+			return nil, nil, 0, nil, last.exhausted(ctx, before, log, local, err)
+		}
+		link, ok := meta.ModelWithProviderMap[id]
+		if !ok {
+			pool.Delete(id)
+			r.retry++
+			continue
+		}
+		log.Retry = r.retry
+		provider := meta.ProviderMap[link.ProviderID]
+		a := chatAttempt{
+			chatRequest:  &r,
+			id:           id,
+			link:         link,
+			provider:     provider,
+			log:          log,
+			subscription: provider.Type == consts.StyleChatGPT,
+		}
+		action, err := a.run(ctx, start, pool, reqMeta.Header)
+		switch action {
+		case stopChat:
+			return nil, nil, 0, nil, err
+		case forwardResponse:
+			if !a.subscription {
+				pool.Success(id)
 			}
+			if before.plan == nil {
+				a.log.BridgeNotes = notes.String()
+			}
+			log = a.log
+			logID, logErr := BeginLog(log)
+			if logErr != nil {
+				slog.Warn("日志记录器已关闭，本次请求不记录", "trace_id", log.TraceID, "error", logErr)
+			}
+			return a.res, &log, logID, a.cancel, nil
+		case rejectLocal:
+			balancers.Skip(pool, id)
+			local = err
+			if a.subscription && last.cause == nil {
+				last.direct = err
+			}
+			continue
+		case skipAfterDispatch:
+			balancers.Skip(pool, id)
+		case removeRoute:
+			pool.Delete(id)
+		case reduceRoute:
+			pool.Reduce(id)
+		}
+		if err != nil {
+			return nil, nil, 0, nil, err
+		}
+		last, local = a.failure, nil
+		r.retry++
+	}
+	return nil, nil, 0, nil, last.exhausted(ctx, before, log, nil, nil)
+}
+
+func (m *ProvidersWithMeta) balancer(items map[uint]int) balancers.Balancer {
+	var b balancers.Balancer
+	if m.Strategy == consts.BalancerRotor {
+		b = balancers.NewRotor(items)
+	} else {
+		b = balancers.NewLottery(items)
+	}
+	if m.Breaker {
+		return balancers.BalancerWrapperBreaker(b)
+	}
+	return b
+}
+
+type chatAction uint8
+
+const (
+	stopChat chatAction = iota
+	rejectLocal
+	skipAfterDispatch
+	removeRoute
+	reduceRoute
+	sendRequest
+	forwardResponse
+)
+
+type chatFailure struct {
+	relayFailure
+	cause        error
+	direct       error
+	subscription bool
+}
+
+func (f chatFailure) exhausted(ctx context.Context, before Before, log models.ChatLog, local, popErr error) error {
+	if f.direct != nil {
+		return f.direct
+	}
+	cause := cmp.Or(f.cause, local)
+	suffix := lastErrorSuffix(cause)
+	if log.Backup {
+		suffix += " (backup providers exhausted)"
+	}
+	msg := "All retry failed, trace ID: " + log.TraceID + suffix
+	if popErr != nil {
+		msg = fmt.Sprintf("balancer pop err: %v, traceID: %s%s", popErr, log.TraceID, suffix)
+		if local == nil {
+			if _, err := saveFailedLog(ctx, log.Style, before, msg); err != nil {
+				slog.Error("save failed log error", "error", err)
+			}
+		}
+	}
+	return makeTerminalError(msg, f.relayFailure, cause != nil, before.plan == nil && !f.subscription)
+}
+
+type chatRequest struct {
+	*Before
+	meta     *ProvidersWithMeta
+	notes    *BridgeNotes
+	base     *privacy.Plan
+	restore  func()
+	deadline time.Time
+	session  string
+	maxDrops int
+	retry    int
+}
+
+type chatAttempt struct {
+	*chatRequest
+	id           uint
+	link         models.ModelWithProvider
+	provider     models.Provider
+	subscription bool
+	translator   *bridge.Translator
+	log          models.ChatLog
+	failure      chatFailure
+	body         []byte
+	segmented    bool
+	tier         string
+	fallback     bool
+	drops        map[string]bool
+	downgraded   bool
+	res          *http.Response
+	cancel       context.CancelCauseFunc
+}
+
+func chatStopped(ctx context.Context, stage ErrStage) error {
+	if context.Cause(ctx) == privacy.Unavailable {
+		return privacy.Unavailable
+	}
+	return MarkStage(stage, ctx, ctx.Err())
+}
+
+func (r *chatRequest) checkBudget(ctx context.Context, subscription bool) error {
+	if ctx.Err() != nil {
+		return chatStopped(ctx, StageUpstreamRequest)
+	}
+	_, err := r.remaining(subscription)
+	return err
+}
+
+func (r *chatRequest) remaining(subscription bool) (time.Duration, error) {
+	if r.deadline.IsZero() {
+		return 0, nil
+	}
+	left := time.Until(r.deadline)
+	if left <= 0 {
+		return 0, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, r.plan == nil && !subscription)
+	}
+	return left, nil
+}
+
+func (a *chatAttempt) record(ctx context.Context, err error) error {
+	log := a.log
+	switch {
+	case a.plan == nil:
+		log.BridgeNotes = a.notes.String()
+	case context.Cause(ctx) == privacy.Unavailable:
+		err = privacy.Unavailable
+	case a.meta.mixed && IsClientCancel(ctx, err):
+		err = errors.New(errClientCancelReason)
+	default:
+		err = errors.New("protected upstream attempt failed")
+	}
+	if a.subscription {
+		log.BridgeNotes = a.notes.subscriptionResult().tierNotes(log.BridgeNotes)
+	}
+	if qerr := enqueueLog(context.Background(), log.WithError(err), log.ChatIO, a.raw, nil); qerr != nil {
+		slog.Error("enqueue retry log error", "log_id", log.ID, "error", qerr)
+	}
+	return err
+}
+
+func (a *chatAttempt) stopped(ctx context.Context, stage ErrStage) error {
+	if !a.meta.mixed || ctx.Err() == nil {
+		return nil
+	}
+	err := chatStopped(ctx, stage)
+	a.record(ctx, err)
+	return err
+}
+
+func (a *chatAttempt) fail(ctx context.Context, err error, action chatAction) (chatAction, error) {
+	a.failure.cause = a.record(ctx, err)
+	a.failure.subscription = a.subscription
+	return action, nil
+}
+
+func (a *chatAttempt) terminal(ctx context.Context, err error, action chatAction) (chatAction, error) {
+	cause := a.record(ctx, err)
+	return action, makeTerminalError(cause.Error(), a.failure.relayFailure, true, a.plan == nil)
+}
+func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.Balancer, source http.Header) (chatAction, error) {
+	p, link := a.provider, a.link
+	if a.base != nil && a.base.HasRoutes() {
+		if err := a.prepareRoute(ctx, a.base, p.ID, a.id); err != nil {
+			return stopChat, err
+		}
+	} else if a.restore != nil {
+		a.restore()
+		a.restore = nil
+	}
+	model, ok := a.meta.ParsedProviders[p.ID]
+	var client *http.Client
+	if a.subscription {
+		if !subscriptionAllowed(ctx, a.Model) {
+			return stopChat, chatgpt.ErrForbidden
+		}
+		transport, boundAt, err := chatgpt.Default.BindForLog(p.ID, a.log.AuthKeyID, link.ProviderModel, a.log.Style == consts.StyleOpenAI, a.Stream)
+		if err != nil {
+			if a.meta.mixed {
+				return rejectLocal, err
+			}
+			return stopChat, err
+		}
+		a.log.CreatedAt = boundAt
+		client = &http.Client{Transport: transport}
+		model = &providers.OpenAIRes{BaseURL: chatgpt.Base}
+	} else {
+		if !ok {
+			var err error
+			model, err = providers.New(p.Type, p.Config, p.Proxy)
+			if err != nil {
+				return stopChat, err
+			}
+		}
+		client = a.apiClient()
+	}
+	slog.Debug("using provider", "provider", p.Name, "model", link.ProviderModel)
+	a.notes.reset()
+	a.translator = TranslatorFor(a.log.Style, p.Type)
+	a.log.ProviderName, a.log.ProviderModel = p.Name, link.ProviderModel
+	a.log.UpstreamStyle, a.log.Currency = p.Type, link.Currency
+	a.log.InputPrice, a.log.CacheReadPrice, a.log.OutputPrice, a.log.PeakPeriod = ResolvePricingFor(ctx, start, link.Peak,
+		lo.FromPtrOr(link.InputPrice, 0), lo.FromPtrOr(link.CacheReadPrice, 0), lo.FromPtrOr(link.OutputPrice, 0))
+	if a.subscription {
+		a.log.InputPrice, a.log.CacheReadPrice, a.log.OutputPrice = 0, 0, 0
+	}
+	a.log.ProxyTime = time.Since(start)
+	headers := a.headers(source)
+	if action, err := a.prepare(ctx); action != sendRequest {
+		return action, err
+	}
+	attemptCtx := ctx
+	if a.subscription {
+		attemptCtx = a.subscriptionContext(ctx, pool)
+	}
+	for {
+		if err := a.checkBudget(ctx, a.subscription); err != nil {
+			return stopChat, err
+		}
+		action, err := a.send(ctx, attemptCtx, model, headers, client)
+		if action != sendRequest {
+			return action, err
+		}
+		if a.fallback {
+			attemptCtx = a.notes.tierContext(attemptCtx, a.tier, true)
+		}
+	}
+}
+
+func (a *chatAttempt) apiClient() *http.Client {
+	if a.plan != nil {
+		return providers.ProtectedClient(a.provider.Proxy)
+	}
+	client := providers.GetClient(a.provider.Proxy)
+	if !a.meta.mixed {
+		return client
+	}
+	// 重定向后的拨号失败不能证明第一跳没有执行 POST。
+	local := *client
+	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &local
+}
+
+func (a *chatAttempt) headers(source http.Header) http.Header {
+	if a.plan == nil {
+		return BuildHeaders(source, lo.FromPtrOr(a.link.WithHeader, false), a.link.CustomerHeaders, a.Stream, HeaderVars{
+			Session:       a.session,
+			SessionID:     a.SessionID,
+			Model:         a.Model,
+			ProviderModel: a.link.ProviderModel,
+			TraceID:       a.log.TraceID,
+			AuthKeyID:     a.log.AuthKeyID,
+		})
+	}
+	h := SafeSource(source)
+	for key, val := range a.link.CustomerHeaders {
+		switch http.CanonicalHeaderKey(key) {
+		case "X-Session-Id", "Session-Id", "X-Session":
+			if val == "{{session}}" || val == "{{session_id}}" {
+				h.Set(key, newRandomID())
+			}
+		}
+	}
+	return h
+}
+
+func (a *chatAttempt) prepare(ctx context.Context) (chatAction, error) {
+	raw := a.raw
+	extra := a.link.ExtraBody
+	var err error
+	if a.prepared != nil {
+		a.segmented = !a.subscription && a.translator == nil && len(extra) == 0 && !a.hasSessionID
+		if a.segmented {
+			raw = []byte(`{"model":""}`)
+		} else if raw, err = a.prepared.Bytes(); err != nil {
+			return stopChat, err
+		}
+	}
+	if a.translator != nil {
+		slog.Debug("bridging protocols", "from", a.log.Style, "to", a.provider.Type, "provider", a.provider.Name)
+		var notes []bridge.Note
+		raw, notes, err = a.translator.Request(raw, bridge.Options{})
+		if _, unsupported := errors.AsType[*bridge.Unsupported](err); unsupported {
+			return rejectLocal, a.record(ctx, fmt.Errorf("bridge request: %w", err))
+		}
+		a.notes.record(notes)
+		if err != nil {
+			return a.fail(ctx, fmt.Errorf("bridge request: %w", err), removeRoute)
+		}
+	}
+	// extra_body 使用上游协议，必须在翻译后应用，且可能重新引入 session_id。
+	a.body, err = buildUpstreamBodyKnown(raw, extra, a.hasSessionID && a.translator == nil || len(extra) > 0)
+	if err != nil {
+		return a.fail(ctx, err, removeRoute)
+	}
+	if !a.subscription {
+		return sendRequest, nil
+	}
+	if len(extra) == 0 {
+		raw = nil
+	}
+	var dropped []string
+	a.body, dropped, a.tier, err = planbridge.PrepareWithClientTier(a.body, raw, a.link.ProviderModel, a.log.Style == consts.StyleOpenAI, a.link.TierPolicy)
+	if err != nil {
+		a.record(ctx, err)
+		invalid := fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
+		if a.meta.mixed && planbridge.TierConflict(err) {
+			return rejectLocal, invalid
+		}
+		return stopChat, invalid
+	}
+	for i, field := range dropped {
+		dropped[i] = "dropped_" + field
+		a.notes.record([]bridge.Note{bridge.Note(dropped[i])})
+	}
+	if a.plan != nil {
+		// 隐私日志只保留适配器枚举的固定短码。
+		a.log.BridgeNotes = strings.Join(dropped, ",")
+	}
+	return sendRequest, nil
+}
+
+func (a *chatAttempt) subscriptionContext(ctx context.Context, pool balancers.Balancer) context.Context {
+	ctx = a.notes.subscriptionContext(ctx, a.clientUsage)
+	if breaker, ok := pool.(*balancers.Breaker); ok {
+		// 两种客户端模式都消费 SSE；只有终态事件能结算订阅线路健康。
+		id := a.id
+		ctx = chatgpt.WithRouteHealth(ctx, func(healthy bool) {
+			if healthy {
+				breaker.Success(id)
+			} else {
+				breaker.RecordFailure(id)
+			}
+		})
+	}
+	return a.notes.tierContext(ctx, a.tier, false)
+}
+
+func (a *chatAttempt) recheck(ctx context.Context) error {
+	plan := a.plan
+	plan.ProviderID, plan.AssociationID = a.provider.ID, a.id
+	domain := privacyDomain(plan, a.provider)
+	if !plan.Permits(domain, a.id) {
+		return privacy.Unavailable
+	}
+	if a.subscription || a.translator != nil || len(a.link.ExtraBody) > 0 || len(a.drops) > 0 || a.downgraded {
+		if !a.base.HasRoutes() && a.restore == nil && (a.retry+1 < a.meta.MaxRetry || a.subscription && a.meta.mixed) {
+			a.restore = plan.SnapshotPreflight()
+		}
+		recheck := plan.Recheck
+		if a.subscription && a.log.Style == consts.StyleOpenAI {
+			recheck = plan.RecheckConvertedChat
+		}
+		body, err := recheck(ctx, a.body, domain, a.id, a.Model)
+		if err != nil {
+			return err
+		}
+		a.body = body
+	}
+	plan.DomainUsed = domain
+	return nil
+}
+
+func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Provider, headers http.Header, client *http.Client) (chatAction, error) {
+	plan := a.plan
+	if plan != nil {
+		if err := a.recheck(ctx); err != nil {
+			return stopChat, err
+		}
+	}
+	req, err := model.BuildReq(ctx, headers, a.link.ProviderModel, a.body)
+	if err != nil {
+		return a.fail(ctx, err, removeRoute)
+	}
+	if plan != nil {
+		if a.meta.generation != routeGeneration.Load() || plan.Engine != PrivacyEngine() || !safeEndpoint(req, a.provider, a.link.ProviderModel) {
+			return stopChat, privacy.Unavailable
+		}
+		if a.segmented {
+			if err := a.prepared.Replay(req, a.link.ProviderModel); err != nil {
+				return stopChat, err
+			}
+		}
+	} else if current := PrivacyEngine().MatchRequest(a.log.AuthKeyID, a.Model); current != nil && current.AppliesTo(a.provider.ID, a.id) {
+		return stopChat, privacy.Unavailable
+	}
+	timeout, err := a.remaining(a.subscription)
+	if err != nil {
+		return stopChat, err
+	}
+	// Activate 计入审计派发次数，准备阶段超时不得计数。
+	if plan != nil {
+		if a.segmented {
+			plan.ActivatePrepared()
 		} else {
-			currentLog.BridgeNotes = bridgeNotes.String()
+			plan.Activate(a.body)
 		}
-		if currentLog.UpstreamStyle == consts.StyleChatGPT {
-			currentLog.BridgeNotes = bridgeNotes.subscriptionResult().tierNotes(currentLog.BridgeNotes)
-		}
-		if qerr := enqueueLog(context.Background(), currentLog.WithError(err), currentLog.ChatIO, before.raw, nil); qerr != nil {
-			slog.Error("enqueue retry log error", "log_id", currentLog.ID, "error", qerr)
-		}
-		return err
 	}
+	if a.meta.mixed && !a.subscription {
+		// 禁止 Transport 因 Idempotency-Key 在预算之外重放 POST。
+		req.GetBody = nil
+	}
+	a.res, a.cancel, err = doWithHeaderTimeout(attemptCtx, client, req, timeout)
+	if err != nil {
+		return a.transportError(ctx, err)
+	}
+	if !relaySuccessStatus(a.res.StatusCode, plan != nil, a.subscription, a.translator != nil) {
+		return a.rejection(ctx)
+	}
+	return a.response(ctx)
+}
 
-	stopError := func(stage ErrStage) error {
-		if context.Cause(ctx) == privacy.Unavailable {
-			return privacy.Unavailable
+func (a *chatAttempt) transportError(ctx context.Context, err error) (chatAction, error) {
+	denied := a.subscription && chatgpt.AdmissionDenied(err)
+	if a.subscription && a.plan != nil && (denied || errors.Is(err, errAdmissionTimeout)) {
+		a.plan.Attempts--
+	}
+	if stopped := a.stopped(ctx, StageUpstreamRequest); stopped != nil {
+		return stopChat, stopped
+	}
+	if a.subscription && a.tier == "fast" && a.link.FastFallback && errors.Is(err, chatgpt.ErrFastRejected) {
+		body, setErr := sjson.SetBytes(a.body, "service_tier", "default")
+		if setErr != nil {
+			a.record(ctx, chatgpt.ErrInvalid)
+			return stopChat, chatgpt.ErrInvalid
 		}
-		return MarkStage(stage, ctx, ctx.Err())
+		a.body, a.tier, a.fallback = body, "default", true
+		return sendRequest, nil
 	}
-	// Mixed routes may terminate without another pass through the retry
-	// loop. Check the original request, not the per-attempt timeout, before
-	// classifying a canceled operation as an upstream or breaker failure.
-	requestStopped := func(stage ErrStage, log models.ChatLog) error {
-		if !providersWithMeta.mixed || ctx.Err() == nil {
-			return nil
+	staged := MarkStage(StageUpstreamRequest, ctx, err)
+	if denied && a.meta.mixed && !a.fallback {
+		a.record(ctx, staged)
+		return rejectLocal, err
+	}
+	a.failure.timedOut = isTimeoutFailure(err)
+	if !a.subscription {
+		if !a.meta.mixed && IsClientCancel(ctx, err) {
+			return a.fail(ctx, staged, skipAfterDispatch)
 		}
-		err := stopError(stage)
-		recordFailure(err, log)
-		return err
+		if a.meta.mixed && !replay.DialFailed(err) {
+			return a.terminal(ctx, staged, removeRoute)
+		}
+		return a.fail(ctx, staged, removeRoute)
 	}
+	if !a.meta.mixed || !chatgpt.CanFailover(err) {
+		a.record(ctx, staged)
+		return stopChat, err
+	}
+	a.failure.direct = err
+	if errors.Is(err, chatgpt.ErrResponse) {
+		return a.fail(ctx, staged, removeRoute)
+	}
+	return a.fail(ctx, staged, skipAfterDispatch)
+}
 
-	// 会话键在重试循环外解析一次：同一次请求的各次重试共用同一会话键，
-	// 避免重试期间会话漂移（随机兜底分支尤其需要）
-	sessionKey := ""
-	if plan == nil {
-		sessionKey = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, authKeyID, before.raw)
-	}
+func (a *chatAttempt) release() {
+	a.res.Body.Close()
+	a.cancel(nil)
+}
 
-	// 重试预算：TimeOut<=0 视为不限时。time.NewTimer(0) 会立即到点，整条请求
-	// 1ms 内就以 "retry time out" 失败——那不是"不限时"的意思。
-	var timerC <-chan time.Time
-	var retryDeadline time.Time
-	if providersWithMeta.TimeOut > 0 {
-		retryDeadline = time.Now().Add(responseHeaderTimeout)
-		timer := time.NewTimer(time.Until(retryDeadline))
-		defer timer.Stop()
-		timerC = timer.C
+func (a *chatAttempt) rejection(ctx context.Context) (chatAction, error) {
+	status, h := a.res.StatusCode, a.res.Header
+	body, err := readErrorBody(a.res.Body, a.cancel, a.deadline)
+	a.release()
+	if stopped := a.stopped(ctx, StageResponseStream); stopped != nil {
+		return stopChat, stopped
 	}
-	// Local admission refusals remove a candidate but do not spend a POST.
-	// Every such skip shrinks the current pool, so the loop remains bounded.
-	for retry := 0; retry < maxRetry; retry++ {
-		select {
-		case <-ctx.Done():
-			return nil, nil, 0, nil, stopError(StageUpstreamRequest)
-		case <-timerC:
-			return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !lastSubscription)
-		default:
-			// 熔断器在 Pop 时才剔除已熔断的节点，取完再判断主池是否耗尽。
-			// 跳过节点不消耗派发次数。仅降权的 429 仍留在主池。
-			id, err := balancer.Pop()
-			if err != nil && !usingBackup && balancer.Empty() && !backupBalancer.Empty() {
-				balancer = backupBalancer
-				usingBackup = true
-				slog.Warn("all primary providers exhausted, falling back to backup providers",
-					"model", before.Model, "retry", retry, "traceID", traceID)
-				id, err = balancer.Pop()
+	if err != nil && a.plan == nil {
+		slog.Error("read body error", "error", err)
+	}
+	timedOut := errors.Is(err, errResponseBodyTimeout)
+	contentType := h.Get("Content-Type")
+	complete := err == nil && len(body) < errorBodyLimit
+	safe := !a.meta.mixed || status >= 400 && complete && replay.Rejection(status, contentType, body)
+	if healableStatus(status) {
+		if a.log.Style == consts.StyleOpenAIDecisions {
+			invalid := &DecisionInputError{Status: status, Body: body}
+			a.record(ctx, invalid)
+			return stopChat, invalid
+		}
+		if a.maxDrops > 0 {
+			if a.segmented {
+				a.body, err = a.prepared.Bytes()
+				if err != nil {
+					return stopChat, err
+				}
+				a.segmented = false
+			}
+			if change := a.heal(body, contentType, safe, complete); change != "" {
+				a.record(ctx, fmt.Errorf("status: %d, body: %s (%s)", status, body, change))
+				return sendRequest, nil
+			}
+		}
+	}
+	a.failure.relayFailure = relayFailure{status: status, retryAfter: h.Get("Retry-After"), timedOut: timedOut}
+	action := removeRoute
+	if status == http.StatusTooManyRequests {
+		action = reduceRoute
+	} else if !safe {
+		action = stopChat
+	}
+	if !safe {
+		return a.terminal(ctx, fmt.Errorf("status: %d, ambiguous upstream response", status), action)
+	}
+	return a.fail(ctx, fmt.Errorf("status: %d, body: %s", status, body), action)
+}
+
+func (a *chatAttempt) response(ctx context.Context) (chatAction, error) {
+	res := a.res
+	if a.subscription && !a.Stream {
+		body, err := planbridge.CheckAggregate(res.Body)
+		if err != nil {
+			a.release()
+			if failed, ok := errors.AsType[*planbridge.AggregateError](err); ok && failed.Usage != nil {
+				a.log.Usage = subscriptionUsage(*failed.Usage)
+			}
+			reason := cmp.Or(a.notes.subscriptionResult().failure, chatgpt.ErrResponse)
+			a.record(ctx, MarkStage(StageResponseStream, ctx, reason))
+			return stopChat, reason
+		}
+		res.Body = body
+	}
+	contentType := res.Header.Get("Content-Type")
+	if matcher := a.provider.ErrorMatcher; matcher != "" && !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		head, complete, err := sampleProviderResponse(res, a.Stream)
+		if stopped := a.stopped(ctx, StageResponseStream); stopped != nil {
+			a.release()
+			return stopChat, stopped
+		}
+		if matched, sample := matchProviderBodyError(string(head), matcher); matched || err != nil {
+			a.release()
+			if a.meta.mixed && (!complete || !replay.Rejection(res.StatusCode, contentType, head)) {
+				return a.terminal(ctx, errors.New("ambiguous upstream response during provider error check"), removeRoute)
 			}
 			if err != nil {
-				if subscriptionErr != nil {
-					return nil, nil, 0, nil, subscriptionErr
-				}
-				cause := cmp.Or(lastErr, localRejection)
-				msg := fmt.Sprintf("balancer pop err: %v, traceID: %s%s", err, traceID, lastErrorSuffix(cause)+backupHint())
-				if localRejection == nil {
-					if _, lerr := saveFailedLog(ctx, style, before, msg); lerr != nil {
-						slog.Error("save failed log error", "error", lerr)
-					}
-				}
-				return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, cause != nil, plan == nil && !lastSubscription)
+				return a.fail(ctx, fmt.Errorf("read body failed: %w", err), removeRoute)
 			}
-
-			modelWithProvider, ok := providersWithMeta.ModelWithProviderMap[id]
-			if !ok {
-				// 数据不一致，移除该模型避免下次重复命中
-				balancer.Delete(id)
-				continue
-			}
-
-			provider := providerMap[modelWithProvider.ProviderID]
-			if base != nil && base.HasRoutes() {
-				err = before.prepareRoute(ctx, base, provider.ID, id)
-				plan = before.plan
-				if err != nil {
-					return nil, nil, 0, nil, err
-				}
-			} else if restorePreflight != nil {
-				restorePreflight()
-				restorePreflight = nil
-			}
-
-			// 解析后的 provider 随路由缓存一起复用：配置 JSON 只在缓存填充时解一次，
-			// 而不是每请求（含每次重试）都 json.Unmarshal 一遍。
-			chatModel, ok := providersWithMeta.ParsedProviders[provider.ID]
-			subscription := provider.Type == consts.StyleChatGPT
-			skipLocal := func(reason error) {
-				localRejection = reason
-				if subscription && lastErr == nil {
-					subscriptionErr = reason
-				}
-				balancers.Skip(balancer, id)
-				retry--
-			}
-			var client *http.Client
-			var subscriptionStart time.Time
-			if subscription {
-				if !subscriptionAllowed(ctx, before.Model) {
-					return nil, nil, 0, nil, chatgpt.ErrForbidden
-				}
-				// Attribute even slow/failed calls to the authorization at dispatch,
-				// not to a replacement account connected while waiting for the body.
-				transport, boundAt, bindErr := chatgpt.Default.BindForLog(provider.ID, authKeyID, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, before.Stream)
-				if bindErr != nil {
-					// The grant may have changed since the per-request pool was built.
-					if providersWithMeta.mixed {
-						skipLocal(bindErr)
-						continue
-					}
-					return nil, nil, 0, nil, bindErr
-				}
-				subscriptionStart = boundAt
-				client = &http.Client{Transport: transport}
-				chatModel = &providers.OpenAIRes{BaseURL: chatgpt.Base}
-			} else if !ok {
-				chatModel, err = providers.New(provider.Type, provider.Config, provider.Proxy)
-				if err != nil {
-					return nil, nil, 0, nil, err
-				}
-			}
-
-			if !subscription {
-				if plan != nil {
-					client = providers.ProtectedClient(provider.Proxy)
-				} else {
-					client = providers.GetClient(provider.Proxy)
-					if providersWithMeta.mixed {
-						// A redirected POST may already have run. Do not replay it
-						// or mistake a second-hop dial failure for a first-hop one.
-						local := *client
-						local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-						client = &local
-					}
-				}
-			}
-
-			slog.Debug("using provider", "provider", provider.Name, "model", modelWithProvider.ProviderModel)
-
-			// 每换一家上游，记账从头计：上一家的记账若留着，最终那条日志就会记着
-			// 产出这次响应的那家**没做过**的改写
-			bridgeNotes.reset()
-
-			// 客户端协议与上游协议不同时插一层翻译。候选池里可能混着两种协议的上游
-			// （见 ProvidersWithMetaBymodelsName），所以每次 Pop 之后重新判一次方向
-			translator := TranslatorFor(style, provider.Type)
-			if translator != nil {
-				slog.Debug("bridging protocols", "from", style, "to", provider.Type, "provider", provider.Name)
-			}
-
-			// 分时段计价：按请求发起时刻 + **这一条关联的**峰谷条款解析出
-			// 生效单价并快照进日志。快照的是实际生效价，因此历史成本不会被
-			// 后来的时段配置改动所改写。
-			inputPrice, cacheReadPrice, outputPrice, peakPeriod := ResolvePricingFor(
-				ctx, start, modelWithProvider.Peak,
-				lo.FromPtrOr(modelWithProvider.InputPrice, 0),
-				lo.FromPtrOr(modelWithProvider.CacheReadPrice, 0),
-				lo.FromPtrOr(modelWithProvider.OutputPrice, 0),
-			)
-
-			if subscription {
-				inputPrice, cacheReadPrice, outputPrice = 0, 0, 0
-			}
-			log := models.ChatLog{
-				CreatedAt:      subscriptionStart,
-				Name:           before.Model,
-				TraceID:        traceID,
-				ProviderModel:  modelWithProvider.ProviderModel,
-				ProviderName:   provider.Name,
-				Backup:         usingBackup,
-				Status:         consts.StatusRunning,
-				Style:          style,
-				UpstreamStyle:  provider.Type,
-				UserAgent:      reqMeta.UserAgent,
-				RemoteIP:       reqMeta.RemoteIP,
-				AuthKeyID:      authKeyID,
-				SessionID:      before.SessionID,
-				ChatIO:         authKeyIOLog,
-				Retry:          retry,
-				ProxyTime:      time.Since(start),
-				InputPrice:     inputPrice,
-				CacheReadPrice: cacheReadPrice,
-				OutputPrice:    outputPrice,
-				Currency:       modelWithProvider.Currency,
-				PeakPeriod:     peakPeriod,
-			}
-
-			withHeader := lo.FromPtrOr(modelWithProvider.WithHeader, false)
-			var headers http.Header
-			if plan == nil {
-				headers = BuildHeaders(reqMeta.Header, withHeader, modelWithProvider.CustomerHeaders, before.Stream, HeaderVars{
-					Session:       sessionKey,
-					SessionID:     before.SessionID,
-					Model:         before.Model,
-					ProviderModel: modelWithProvider.ProviderModel,
-					TraceID:       traceID,
-					AuthKeyID:     authKeyID,
-				})
-			} else {
-				headers = SafeSource(reqMeta.Header)
-				// Session templates may only receive an unlinkable alias. Never
-				// forward raw values or arbitrary configured identity templates.
-				for key, val := range modelWithProvider.CustomerHeaders {
-					switch http.CanonicalHeaderKey(key) {
-					case "X-Session-Id", "Session-Id", "X-Session":
-						if val == "{{session}}" || val == "{{session_id}}" {
-							headers.Set(key, newRandomID())
-						}
-					}
-				}
-			}
-			// 请求体：先按上游协议翻译，再套上关联行的 extra_body。
-			// 顺序不能反——extra_body 挂在这一条关联上，是按**上游协议**写的；先套再翻
-			// 的话，翻译层会把这些键当不认识的字段丢掉
-			reqBody := before.raw
-			segmented := !subscription && before.prepared != nil && translator == nil && len(modelWithProvider.ExtraBody) == 0 && !before.hasSessionID
-			if before.prepared != nil {
-				if segmented {
-					reqBody = []byte(`{"model":""}`)
-				} else {
-					reqBody, err = before.prepared.Bytes()
-					if err != nil {
-						return nil, nil, 0, nil, err
-					}
-				}
-			}
-			var failure relayFailure
-			fail := func(err error) {
-				lastErr = recordFailure(err, log)
-				lastFailure = failure
-				lastSubscription = subscription
-				localRejection, subscriptionErr = nil, nil
-			}
-			if translator != nil {
-				var notes []bridge.Note
-				reqBody, notes, err = translator.Request(reqBody, bridge.Options{})
-				if _, unsupported := errors.AsType[*bridge.Unsupported](err); unsupported {
-					skipLocal(recordFailure(fmt.Errorf("bridge request: %w", err), log))
-					continue
-				}
-				bridgeNotes.record(notes)
-				if err != nil {
-					fail(fmt.Errorf("bridge request: %w", err))
-					balancer.Delete(id)
-					continue
-				}
-			}
-
-			// session_id 不能透给上游。before.hasSessionID 是解析请求体时顺手记下的，
-			// 省掉每次转发/自愈重发对整包 body 的重复扫描。两个前提必须同时成立：
-			//   1. 没有经过协议转换——翻译层的两个请求结构体都没有 session_id 字段，
-			//      转换产物里不可能还留着它（见 bridge/openai.go 与 anthropic.go）；
-			//   2. extra_body 为空——extra_body 可能把 session_id 重新加回来，此时
-			//      宁可退回到"交给 buildUpstreamBodyKnown 再判断一次"。
-			// 任一前提不成立都取保守值 true：多一次存在性扫描/删除，行为与旧代码一致。
-			hasSessionID := (before.hasSessionID && translator == nil) || len(modelWithProvider.ExtraBody) > 0
-			rawBody, err := buildUpstreamBodyKnown(reqBody, modelWithProvider.ExtraBody, hasSessionID)
-			if err != nil {
-				fail(err)
-				balancer.Delete(id)
-				continue
-			}
-
-			attemptCtx := ctx
-			var tier string
-			tierFallback := false
-			if subscription {
-				attemptCtx = bridgeNotes.subscriptionContext(ctx, before.clientUsage)
-				if breaker, ok := balancer.(*balancers.Breaker); ok {
-					// Both client modes consume upstream SSE. Only the terminal
-					// event settles route health, never the initial HTTP 200.
-					attemptCtx = chatgpt.WithRouteHealth(attemptCtx, func(healthy bool) {
-						if healthy {
-							breaker.Success(id)
-						} else {
-							breaker.RecordFailure(id)
-						}
-					})
-				}
-				var dropped []string
-				var original []byte
-				if len(modelWithProvider.ExtraBody) > 0 {
-					original = reqBody
-				}
-				rawBody, dropped, tier, err = planbridge.PrepareWithClientTier(rawBody, original, modelWithProvider.ProviderModel, style == consts.StyleOpenAI, modelWithProvider.TierPolicy)
-				if err != nil {
-					recordFailure(err, log)
-					invalid := fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
-					if providersWithMeta.mixed && planbridge.TierConflict(err) {
-						skipLocal(invalid)
-						continue
-					}
-					return nil, nil, 0, nil, invalid
-				}
-				attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, false)
-				for i, field := range dropped {
-					dropped[i] = "dropped_" + field
-					bridgeNotes.record([]bridge.Note{bridge.Note(dropped[i])})
-				}
-				if plan != nil {
-					// 隐私日志只允许适配器枚举的固定短码，不写参数值或动态桥接说明。
-					log.BridgeNotes = strings.Join(dropped, ",")
-				}
-			}
-
-			// ---- 内层自愈闭环（计划 §3.5）：上游点名"不认识的参数"时，从实发
-			// 请求体删掉该参数、同一家立即重发。改的是实发字节，不重跑翻译与
-			// extra_body（同一家上游的翻译产物是确定的）；drops 随本轮外层迭代
-			// 生命周期，不跨家携带——A 家不收的参数 B 家可能收，每家用一次 400
-			// 换判据，代价可接受。自愈成功不触发 Delete，不污染熔断计数。
-			maxDrops := healDrops
-			var drops map[string]bool
-			healed := 0
-			downgraded := false
-
-			var res *http.Response
-			var cancelAttempt context.CancelCauseFunc
-			nextProvider := false // 跳出内层后是否换下一家
-			for {
-				// 自愈的多发也受总超时约束：timer 是全请求预算
-				select {
-				case <-ctx.Done():
-					return nil, nil, 0, nil, stopError(StageUpstreamRequest)
-				case <-timerC:
-					return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
-				default:
-				}
-				failure = relayFailure{}
-
-				// 每次都重建请求：删参改的是 rawBody，BuildReq 必须带着新字节重打
-				if plan != nil {
-					plan.ProviderID, plan.AssociationID = provider.ID, id
-					domain := privacyDomain(plan, provider)
-					if !plan.Permits(domain, id) {
-						return nil, nil, 0, nil, privacy.Unavailable
-					}
-					if subscription || translator != nil || len(modelWithProvider.ExtraBody) > 0 || healed > 0 || downgraded {
-						if !base.HasRoutes() && restorePreflight == nil && (retry+1 < maxRetry || subscription && providersWithMeta.mixed) {
-							restorePreflight = plan.SnapshotPreflight()
-						}
-						recheck := plan.Recheck
-						if subscription && style == consts.StyleOpenAI {
-							recheck = plan.RecheckConvertedChat
-						}
-						rawBody, err = recheck(ctx, rawBody, domain, id, before.Model)
-						if err != nil {
-							return nil, nil, 0, nil, err
-						}
-					}
-					plan.DomainUsed = domain
-				}
-				req, err := chatModel.BuildReq(ctx, headers, modelWithProvider.ProviderModel, rawBody)
-				if err != nil {
-					fail(err)
-					balancer.Delete(id)
-					nextProvider = true
-					break
-				}
-
-				if plan != nil {
-					if providersWithMeta.generation != routeGeneration.Load() || plan.Engine != PrivacyEngine() || !safeEndpoint(req, provider, modelWithProvider.ProviderModel) {
-						return nil, nil, 0, nil, privacy.Unavailable
-					}
-					if segmented {
-						if err := before.prepared.Replay(req, modelWithProvider.ProviderModel); err != nil {
-							return nil, nil, 0, nil, err
-						}
-					}
-				}
-				if plan == nil {
-					if current := PrivacyEngine().MatchRequest(authKeyID, before.Model); current != nil && current.AppliesTo(provider.ID, id) {
-						return nil, nil, 0, nil, privacy.Unavailable
-					}
-				}
-				headerTimeout := responseHeaderTimeout
-				if !retryDeadline.IsZero() {
-					remaining := time.Until(retryDeadline)
-					if remaining <= 0 {
-						return nil, nil, 0, nil, makeTerminalError("retry time out", relayFailure{timedOut: true}, true, plan == nil && !subscription)
-					}
-					if headerTimeout <= 0 || remaining < headerTimeout {
-						headerTimeout = remaining
-					}
-				}
-				// Activation counts an audit attempt. Local preparation can use
-				// up the deadline without any request reaching the transport.
-				if plan != nil {
-					if segmented {
-						plan.ActivatePrepared()
-					} else {
-						plan.Activate(rawBody)
-					}
-				}
-				if providersWithMeta.mixed && !subscription {
-					// A forwarded Idempotency-Key must not let net/http replay
-					// a POST on a stale connection outside the balancer's budget.
-					req.GetBody = nil
-				}
-				res, cancelAttempt, err = doWithHeaderTimeout(attemptCtx, client, req, headerTimeout)
-				if err != nil {
-					denied := subscription && chatgpt.AdmissionDenied(err)
-					if subscription && plan != nil && (denied || errors.Is(err, errAdmissionTimeout)) {
-						// Activate prepared the privacy mapping but no POST was sent.
-						plan.Attempts--
-					}
-					if stopped := requestStopped(StageUpstreamRequest, log); stopped != nil {
-						return nil, nil, 0, nil, stopped
-					}
-					// Retry only an explicit pre-stream HTTP tier rejection. Reuse
-					// the bound grant, route, deadline and privacy checks. A failed
-					// SSE event (including an aggregate) never enters this branch.
-					if subscription && tier == "fast" && modelWithProvider.FastFallback && errors.Is(err, chatgpt.ErrFastRejected) {
-						rawBody, err = sjson.SetBytes(rawBody, "service_tier", "default")
-						if err != nil {
-							recordFailure(chatgpt.ErrInvalid, log)
-							return nil, nil, 0, nil, chatgpt.ErrInvalid
-						}
-						tier = "default"
-						tierFallback = true
-						attemptCtx = bridgeNotes.tierContext(attemptCtx, tier, true)
-						continue
-					}
-
-					// doWithHeaderTimeout 失败常常是裸的 "context canceled"：客户端一断开，绑定在
-					// 请求 ctx 上的上游调用会被一并取消。打上阶段与归因后再落库，
-					// 否则日志里只剩下六个字母，看不出是客户端跑了还是上游没连上。
-					// 头阶段超时已被包装层区分为 errResponseHeaderTimeout（cancel 已在内部释放）。
-					staged := MarkStage(StageUpstreamRequest, ctx, err)
-					if denied && providersWithMeta.mixed && !tierFallback {
-						recordFailure(staged, log)
-						skipLocal(err)
-						nextProvider = true
-						break
-					}
-					failure.timedOut = isTimeoutFailure(err)
-					fail(staged)
-					if subscription {
-						if !providersWithMeta.mixed || !chatgpt.CanFailover(err) {
-							return nil, nil, 0, nil, err
-						}
-						subscriptionErr = err
-						// Admission and tier limits are not failures of the whole
-						// association. Only a rejected upstream service counts.
-						if errors.Is(err, chatgpt.ErrResponse) {
-							balancer.Delete(id)
-						} else {
-							balancers.Skip(balancer, id)
-						}
-						if retry+1 >= maxRetry {
-							return nil, nil, 0, nil, err
-						}
-					} else {
-						balancer.Delete(id)
-						if providersWithMeta.mixed && !replay.DialFailed(err) {
-							return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
-						}
-					}
-					nextProvider = true
-					break
-				}
-
-				if subscription && !before.Stream && res.StatusCode == http.StatusOK {
-					// Upstream always streams. Wait for a valid terminal event after
-					// stopping the header timer but before committing a downstream 200.
-					body, aggregateErr := planbridge.CheckAggregate(res.Body)
-					if aggregateErr != nil {
-						res.Body.Close()
-						cancelAttempt(nil)
-						var failure *planbridge.AggregateError
-						if errors.As(aggregateErr, &failure) && failure.Usage != nil {
-							log.Usage = subscriptionUsage(*failure.Usage)
-						}
-						reason := bridgeNotes.subscriptionResult().failure
-						if reason == nil {
-							reason = chatgpt.ErrResponse
-						}
-						recordFailure(MarkStage(StageResponseStream, ctx, reason), log)
-						return nil, nil, 0, nil, reason
-					}
-					res.Body = body
-				}
-				if relaySuccessStatus(res.StatusCode, plan != nil, subscription, translator != nil) {
-					break
-				}
-
-				failure = relayFailure{status: res.StatusCode, retryAfter: res.Header.Get("Retry-After")}
-				// 错误体只进日志与自愈判定，闸在 1MB 防病态上游打爆内存与日志
-				byteBody, rerr := readErrorBody(res.Body, cancelAttempt, retryDeadline)
-				res.Body.Close()
-				// 非 200 的每一次尝试到此终结——自愈重发或换下一家都会新开 attempt,
-				// 释放本次按请求包装的 context
-				cancelAttempt(nil)
-				if stopped := requestStopped(StageResponseStream, log); stopped != nil {
-					return nil, nil, 0, nil, stopped
-				}
-				if rerr != nil && plan == nil {
-					slog.Error("read body error", "error", rerr)
-				}
-				if errors.Is(rerr, errResponseBodyTimeout) {
-					failure.timedOut = true
-				}
-				contentType := res.Header.Get("Content-Type")
-				complete := rerr == nil && len(byteBody) < errorBodyLimit
-				safeRetry := !providersWithMeta.mixed || (res.StatusCode >= 400 && complete && replay.Rejection(res.StatusCode, contentType, byteBody))
-				if style == consts.StyleOpenAIDecisions && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
-					err := &DecisionInputError{Status: res.StatusCode, Body: byteBody}
-					recordFailure(err, log)
-					return nil, nil, 0, nil, err
-				}
-
-				if segmented && canHeal && healableStatusCodes[res.StatusCode] {
-					rawBody, err = before.prepared.Bytes()
-					if err != nil {
-						return nil, nil, 0, nil, err
-					}
-					segmented = false
-				}
-				// 自愈判定：判据三层全过（状态码 + 短语提取 + 四道闸）才删参
-				if canHeal && healed < maxDrops && healableStatusCodes[res.StatusCode] &&
-					(safeRetry || complete && !strings.Contains(strings.ToLower(contentType), "text/event-stream") && plainParamComplaint(byteBody)) {
-					if path, ok := DetectParamComplaint(res.StatusCode, byteBody); ok && PlanDrop(rawBody, path, drops) {
-						if drops == nil {
-							drops = map[string]bool{}
-						}
-						drops[path] = true
-						healed++
-						rawBody = ApplyDrop(rawBody, path)
-						bridgeNotes.record([]bridge.Note{bridge.Note(SelfHealNotePrefix + path)})
-						// 自愈也是一次真实上游调用，失败行与最终成功行都如实计数
-						log.Retry = retry + healed
-						fail(fmt.Errorf("status: %d, body: %s (self-heal: dropped %s)", res.StatusCode, string(byteBody), path))
-						continue
-					}
-				}
-
-				if !safeRetry {
-					if res.StatusCode == http.StatusTooManyRequests {
-						balancer.Reduce(id)
-					}
-					fail(fmt.Errorf("status: %d, ambiguous upstream response", res.StatusCode))
-					return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
-				}
-
-				// 工具内容数组的运行时降级：搬运过去的块数组被上游以类型错点名时，
-				// 压回纯文本（丢图、留文本）重发。与删参同一认识论——先发完整形状，
-				// 被点名拒收才降级且留痕；一条独立于删参预算（每家最多一次）
-				if canHeal && !downgraded && healableStatusCodes[res.StatusCode] &&
-					toolContentArrayPattern.MatchString(complaintText(byteBody)) {
-					if next, droppedImgs := FlattenToolContent(rawBody); droppedImgs >= 0 && !bytes.Equal(next, rawBody) {
-						downgraded = true
-						rawBody = next
-						if droppedImgs > 0 {
-							bridgeNotes.record([]bridge.Note{bridge.NoteDroppedToolResultImage})
-						}
-						log.Retry = retry + healed + 1
-						fail(fmt.Errorf("status: %d, body: %s (downgrade: tool content to text, %d image(s) dropped)", res.StatusCode, string(byteBody), droppedImgs))
-						continue
-					}
-				}
-
-				fail(fmt.Errorf("status: %d, body: %s", res.StatusCode, string(byteBody)))
-
-				if res.StatusCode == http.StatusTooManyRequests {
-					balancer.Reduce(id)
-				} else {
-					balancer.Delete(id)
-				}
-				res = nil
-				nextProvider = true
-				break
-			}
-			if nextProvider {
-				continue
-			}
-
-			if provider.ErrorMatcher != "" && !strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
-				head, complete, readErr := sampleProviderResponse(res, before.Stream)
-				if stopped := requestStopped(StageResponseStream, log); stopped != nil {
-					res.Body.Close()
-					cancelAttempt(nil)
-					return nil, nil, 0, nil, stopped
-				}
-				if matched, sample := matchProviderBodyError(string(head), provider.ErrorMatcher); matched || readErr != nil {
-					res.Body.Close()
-					cancelAttempt(nil)
-					balancer.Delete(id)
-					if providersWithMeta.mixed && (!complete || !replay.Rejection(res.StatusCode, res.Header.Get("Content-Type"), head)) {
-						fail(errors.New("ambiguous upstream response during provider error check"))
-						return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
-					}
-					if readErr != nil {
-						fail(fmt.Errorf("read body failed: %w", readErr))
-					} else {
-						fail(fmt.Errorf("response matched provider error sample %q, body: %s", sample, head))
-					}
-					continue
-				}
-			}
-
-			// 响应体：翻成客户端协议之后再交出去。必须在转发与记录**之前**——
-			// 客户端看到的和 ChatLog 记的都得是客户端协议（记录用的 processer 是按
-			// 客户端协议选的）
-			if translator != nil {
-				translator.StrictResponses = plan != nil
-				translator.CheckResponse = plan.ToolResponseGuard(before.Stream)
-				if plan != nil && !before.Stream {
-					res.Body = http.MaxBytesReader(nil, res.Body, 32<<20)
-				}
-				if err := bridgeResponse(translator, res, before.Stream, bridgeNotes); err != nil {
-					res.Body.Close()
-					cancelAttempt(nil)
-					if stopped := requestStopped(StageResponseStream, log); stopped != nil {
-						return nil, nil, 0, nil, stopped
-					}
-					fail(fmt.Errorf("bridge response: %w", err))
-					balancer.Delete(id)
-					if errors.Is(err, bridge.ErrInvalidResponse) {
-						return nil, nil, 0, nil, privacy.BadResponse
-					}
-					if providersWithMeta.mixed {
-						return nil, nil, 0, nil, makeTerminalError(lastErr.Error(), lastFailure, true, plan == nil)
-					}
-					continue
-				}
-			}
-
-			if !subscription {
-				balancer.Success(id)
-			}
-
-			// 成功返回前把累计的协议改写/自愈记账快照进 log：调用方可能
-			// 在 RecordLog 之外直接消费（RecordLog 读完全流后会再覆盖一次）。
-			if plan == nil {
-				log.BridgeNotes = bridgeNotes.String()
-			}
-			// 这里就把 ID 定下来并登记在途。BeginLog 只是内存操作，不碰数据库——
-			// 客户端不必再等一次 INSERT 才能开始收流（旧路径里那是唯一致 500 的写）。
-			logID, berr := BeginLog(log)
-			if berr != nil {
-				// 记录器已关闭（进程正在退出）：不记录这条，但仍把响应交给客户端。
-				// 服务正在收尾时"少一条日志"远好过"让在途请求失败"。
-				slog.Warn("日志记录器已关闭，本次请求不记录", "trace_id", log.TraceID, "error", berr)
-			}
-			return res, &log, logID, cancelAttempt, nil
+			return a.fail(ctx, fmt.Errorf("response matched provider error sample %q, body: %s", sample, head), removeRoute)
 		}
 	}
-
-	msg := fmt.Sprintf("All retry failed, trace ID: %s%s", traceID, lastErrorSuffix(lastErr)+backupHint())
-	return nil, nil, 0, nil, makeTerminalError(msg, lastFailure, lastErr != nil, plan == nil && !lastSubscription)
+	if tr := a.translator; tr != nil {
+		tr.StrictResponses = a.plan != nil
+		tr.CheckResponse = a.plan.ToolResponseGuard(a.Stream)
+		if a.plan != nil && !a.Stream {
+			res.Body = http.MaxBytesReader(nil, res.Body, 32<<20)
+		}
+		if err := bridgeResponse(tr, res, a.Stream, a.notes); err != nil {
+			// 非流式转换已经关闭原始响应体，流式转换在读取时才会报错。
+			a.cancel(nil)
+			if stopped := a.stopped(ctx, StageResponseStream); stopped != nil {
+				return stopChat, stopped
+			}
+			wrapped := fmt.Errorf("bridge response: %w", err)
+			if errors.Is(err, bridge.ErrInvalidResponse) {
+				a.record(ctx, wrapped)
+				return removeRoute, privacy.BadResponse
+			}
+			if a.meta.mixed {
+				return a.terminal(ctx, wrapped, removeRoute)
+			}
+			return a.fail(ctx, wrapped, removeRoute)
+		}
+	}
+	return forwardResponse, nil
 }
 
 // lastErrorSuffix 把最后一次失败的原因拼进收尾错误。截断 500 字符，与
@@ -930,32 +821,17 @@ func lastErrorSuffix(lastErr error) string {
 // 套完 extra_body 后自己扫一遍 body 判断。生产热路径走 buildUpstreamBodyKnown，
 // 用 Before 解析时顺手记下的 hasSessionID 省掉这次整包扫描。
 func buildUpstreamBody(raw []byte, extraBody map[string]any) ([]byte, error) {
-	rawBody, err := applyExtraBody(raw, extraBody)
-	if err != nil {
-		return nil, err
+	body, err := applyExtraBody(raw, extraBody)
+	if err != nil || !gjson.GetBytes(body, "session_id").Exists() {
+		return body, err
 	}
-	// 先判在不在：sjson.DeleteBytes 找不到键时不会重编码 body，但定位本身要扫
-	// 一遍；绝大多数请求根本没有这个键，扫是白扫。键不在时返回原切片（指针都不变）。
-	if !gjson.GetBytes(rawBody, "session_id").Exists() {
-		return rawBody, nil
-	}
-	return deleteSessionID(rawBody)
+	return deleteSessionID(body)
 }
 
-// buildUpstreamBodyKnown 与 buildUpstreamBody 相同，但由调用方提供 session_id
-// 是否存在，避免在每次重试/自愈重发时重复扫描整包 body。
-//
-// 正确性依据：hasSessionID 必须等于"套完 extra_body 之后 body 里是否存在
-// 顶层 session_id"。生产调用方按这个语义取值（见 chat.go 的说明）；即使取错，
-// 后果也只是多删一个不存在的键（无副作用）或漏删一个客户端显式传入的键——
-// 后者是契约问题，所以调用方在协议转换或 extra_body 非空时取保守值 true。
 func buildUpstreamBodyKnown(raw []byte, extraBody map[string]any, hasSessionID bool) ([]byte, error) {
 	rawBody, err := applyExtraBody(raw, extraBody)
-	if err != nil {
-		return nil, err
-	}
-	if !hasSessionID {
-		return rawBody, nil
+	if err != nil || !hasSessionID {
+		return rawBody, err
 	}
 	return deleteSessionID(rawBody)
 }
@@ -986,7 +862,7 @@ func applyExtraBody(raw []byte, extraBody map[string]any) ([]byte, error) {
 		if existing == nil {
 			existing = topLevelKeys(rawBody)
 		}
-		if containsKey(existing, key) {
+		if slices.Contains(existing, key) {
 			deferred = append(deferred, key)
 			continue
 		}
@@ -1033,14 +909,7 @@ func isSimpleExtraBodyKey(key string) bool {
 	return !strings.ContainsAny(key, ".:|\\#*?")
 }
 
-// topLevelKeys 一次扫描取回对象顶层出现过的键。
-//
-// 旧实现每个 extra_body key 都调一次 gjson.GetBytes，每次都要把整份 body
-// （最大 32 MB）扫一遍；键一多就成了 k 次全量扫描。这里只扫一遍。
-//
-// 不能用 Exists() 判断存在性：值为 null 时 Exists()==false，但 sjson.SetBytes
-// 会替换它，这里若当成"不存在"就会追加出重复键。顶层成员一定会被 ForEach
-// 枚举出来，包括 null。
+// topLevelKeys 一次扫描取回顶层键，包括值为 null 的键，避免追加出重复键。
 func topLevelKeys(raw []byte) []string {
 	var keys []string
 	// @keys 由 gjson 直接给出顶层键数组，不会像 ParseBytes 那样把整份 body
@@ -1052,49 +921,18 @@ func topLevelKeys(raw []byte) []string {
 	return keys
 }
 
-func containsKey(keys []string, key string) bool {
-	for _, k := range keys {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
-
-func isJSONSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
 // appendTopLevelObject 在 JSON 对象的 `}` 之前插入 fragment（形如 `"k":v`）。
 // 只读 raw，返回新切片；不是带成员的对象时返回 ok=false。
 func appendTopLevelObject(raw, fragment []byte) (out []byte, ok bool) {
-	end := len(raw)
-	for end > 0 && isJSONSpace(raw[end-1]) {
-		end--
-	}
-	if end == 0 || raw[end-1] != '}' {
+	const space = " \t\r\n"
+	trimmed := bytes.TrimRight(raw, space)
+	object := bytes.TrimLeft(trimmed, space)
+	if len(object) < 2 || object[0] != '{' || object[len(object)-1] != '}' {
 		return nil, false
 	}
-	head := 0
-	for head < end && isJSONSpace(raw[head]) {
-		head++
-	}
-	if head >= end-1 || raw[head] != '{' {
-		return nil, false
-	}
-	empty := true
-	for i := head + 1; i < end-1; i++ {
-		if !isJSONSpace(raw[i]) {
-			empty = false
-			break
-		}
-	}
-
-	extra := len(fragment)
-	if !empty {
-		extra++ // 逗号
-	}
-	out = make([]byte, 0, len(raw)+extra)
+	end := len(trimmed)
+	empty := len(bytes.TrimLeft(object[1:len(object)-1], space)) == 0
+	out = make([]byte, 0, len(raw)+len(fragment)+1)
 	out = append(out, raw[:end-1]...)
 	if !empty {
 		out = append(out, ',')
@@ -1161,38 +999,26 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	if outcome.failure != nil {
 		err = outcome.failure
 	}
-	if err != nil {
+	if log != nil {
+		mergeProcessedLog(&inflight, log)
+	}
+	outcome.meter(&inflight, reqStart)
+	switch {
+	case err != nil:
 		inflight.Status = consts.StatusError
-		if log != nil {
-			mergeProcessedLog(&inflight, log)
-		}
-		outcome.meter(&inflight, reqStart)
+		output = nil
 		if before.protected {
-			ioLog = false
-			inflight.ChatIO = false
+			ioLog, inflight.ChatIO = false, false
 			inflight.Error = "[response_stream] protected response failed"
 		} else {
 			inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()
 		}
-		if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, nil); ferr != nil {
-			AbandonLog(logId)
-			slog.Error("enqueue log error", "log_id", logId, "error", ferr)
-		}
-		return
-	}
-
-	inflight.Status = consts.StatusSuccess
-	// processer 返回的是"这次的用量与体量"；把它覆盖进在途快照后再落库。
-	// 不能直接把 *log 整个赋过去：那会把 BeginLog 里定下的 ID、CreatedAt、
-	// 路由与计价快照冲掉——那些都是"请求开始那一刻"的事实。
-	mergeProcessedLog(&inflight, log)
-	outcome.meter(&inflight, reqStart)
-	if outcome.incomplete != "" {
-		// Keep the partial result and usage without counting it as a success.
+	case outcome.incomplete != "":
 		inflight.Status = consts.StatusError
 		inflight.Error = "[response_stream] response.incomplete: " + outcome.incomplete
+	default:
+		inflight.Status = consts.StatusSuccess
 	}
-
 	if ferr := enqueueLog(ctx, inflight, ioLog, before.raw, output); ferr != nil {
 		AbandonLog(logId)
 		slog.Error("enqueue log error", "log_id", logId, "error", ferr)
@@ -1397,20 +1223,10 @@ func InvalidateModelRouteCache() {
 // ModelWithProviderMap、ProviderMap 及其嵌套字段（CustomerHeaders/ExtraBody/Peak）
 // 在整条转发路径上只读，直接共享缓存引用，不额外分配。
 func deepCopyProvidersWithMeta(meta *ProvidersWithMeta) *ProvidersWithMeta {
-	return &ProvidersWithMeta{
-		generation:           meta.generation,
-		preferDirect:         meta.preferDirect,
-		mixed:                meta.mixed,
-		ModelWithProviderMap: meta.ModelWithProviderMap,
-		WeightItems:          maps.Clone(meta.WeightItems),
-		BackupWeightItems:    maps.Clone(meta.BackupWeightItems),
-		ProviderMap:          meta.ProviderMap,
-		ParsedProviders:      meta.ParsedProviders,
-		MaxRetry:             meta.MaxRetry,
-		TimeOut:              meta.TimeOut,
-		Strategy:             meta.Strategy,
-		Breaker:              meta.Breaker,
-	}
+	m := *meta
+	m.WeightItems = maps.Clone(meta.WeightItems)
+	m.BackupWeightItems = maps.Clone(meta.BackupWeightItems)
+	return &m
 }
 
 var errNoRoute = errors.New("route unavailable")

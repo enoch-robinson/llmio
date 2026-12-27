@@ -42,23 +42,15 @@ func TestPrivacyMixedRoutesRetainReplayGuard(t *testing.T) {
 	var model models.Model
 	var api models.Provider
 	for _, row := range []any{&model, &api} {
-		if err := models.DB.First(row).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.First(row).Error)
 	}
-	if err := models.DB.Model(&model).Update("max_retry", 2).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&model).Update("max_retry", 2).Error)
 	cfg.Destinations = []privacy.Destination{{Provider: api.ID, Protocol: api.Type, Domain: "internal", BaseURL: up.URL}}
 	for _, typ := range []string{consts.StyleOpenAI, consts.StyleChatGPT} {
 		p := models.Provider{Name: "extra-" + typ, Type: typ, Config: `{"base_url":"` + up.URL + `/backup","api_key":"test"}`}
-		if err := models.DB.Create(&p).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&p).Error)
 		route := models.ModelWithProvider{ModelID: model.ID, ProviderID: p.ID, ProviderModel: "other", Weight: 1, Status: new(true), Backup: new(true)}
-		if err := models.DB.Create(&route).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&route).Error)
 		if typ == consts.StyleOpenAI {
 			cfg.Destinations = append(cfg.Destinations, privacy.Destination{Provider: p.ID, Protocol: typ, Domain: "internal", BaseURL: up.URL + "/backup"})
 		}
@@ -81,6 +73,12 @@ func (w cancelAfterDelta) Flush() {
 	if strings.Contains(w.Body.String(), "already sent") {
 		w.cancel()
 	}
+}
+
+func updateMixedRoute(t *testing.T, row any, field string, value any) {
+	t.Helper()
+	requireNoError(t, models.DB.Model(row).Update(field, value).Error)
+	service.InvalidateModelRouteCache()
 }
 
 func testMixedGateway(t *testing.T, router http.Handler, request func(string, string, string, any) *httptest.ResponseRecorder, planID uint, restricted string, tiers *[]string, event *string) {
@@ -178,9 +176,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	model := models.Model{Name: "mixed", MaxRetry: 2, TimeOut: 10, Strategy: consts.BalancerDefault}
 	provider := models.Provider{Name: "ordinary", Type: consts.StyleOpenAI, ErrorMatcher: "matched text", Config: `{"base_url":"` + api.URL + `","api_key":"paid-key"}`}
 	for _, row := range []any{&key, &model, &provider} {
-		if err := models.DB.Create(row).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(row).Error)
 	}
 	service.InvalidateAuthKeyCache()
 	usage := func() service.ChatGPTPeriod {
@@ -204,9 +200,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 		InputPrice:      new(5.0), OutputPrice: new(9.0), Currency: "USD"}
 	plan := models.ModelWithProvider{ModelID: model.ID, ProviderID: planID, ProviderModel: "upstream", Status: new(true), Weight: 7,
 		InputPrice: new(31.0), OutputPrice: new(37.0)}
-	if err := models.DB.Create([]*models.ModelWithProvider{&paid, &plan}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create([]*models.ModelWithProvider{&paid, &plan}).Error)
 	service.InvalidateModelRouteCache()
 	menu := request("GET", "/api/models/opencode/"+strconv.Itoa(int(key.ID)), "administrator", nil)
 	if menu.Code != 200 || strings.Count(menu.Body.String(), `"mixed"`) != 2 {
@@ -226,10 +220,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 			t.Fatalf("unexpected subscription weight for caller: %v", pool.WeightItems)
 		}
 	}
-	if err := models.DB.Model(&plan).Update("backup", true).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &plan, "backup", true)
 	check := func(path, token string, payload gin.H, status int, marker string, wantPaid int32, wantPlan int) {
 		t.Helper()
 		start, before := len(*tiers), paidCalls.Load()
@@ -271,26 +262,14 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	}
 
 	failure.Store(9)
-	if err := models.DB.Model(&plan).Update("tier_policy", "standard").Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &plan, "tier_policy", "standard")
 	check("/v1/chat/completions", key.Key, chat, 404, "paid model missing", 1, 0)
-	if err := models.DB.Model(&plan).Update("tier_policy", "client").Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&plan).Update("tier_policy", "client").Error)
 	setRoutes := func(apiStyle string, planBackup bool) {
 		t.Helper()
-		if err := models.DB.Model(&provider).Update("type", apiStyle).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := models.DB.Model(&paid).Update("backup", !planBackup).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := models.DB.Model(&plan).Update("backup", planBackup).Error; err != nil {
-			t.Fatal(err)
-		}
-		service.InvalidateModelRouteCache()
+		requireNoError(t, models.DB.Model(&provider).Update("type", apiStyle).Error)
+		requireNoError(t, models.DB.Model(&paid).Update("backup", !planBackup).Error)
+		updateMixedRoute(t, &plan, "backup", planBackup)
 	}
 	setRoutes(consts.StyleOpenAIRes, false)
 	const responses = "/v1/responses"
@@ -325,15 +304,9 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	*event = ""
 	check(responses, "administrator", input, 200, "resp_paid", 1, 0)
 	check(responses, restricted, input, 403, "", 0, 0)
-	if err := models.DB.Model(&plan).Update("status", false).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &plan, "status", false)
 	check(responses, key.Key, input, 200, "resp_paid", 1, 0)
-	if err := models.DB.Model(&plan).Update("status", true).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &plan, "status", true)
 	*event = mixedTierRejected
 	check(responses, key.Key, input, 200, "resp_paid", 1, 1)
 
@@ -345,23 +318,13 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}` + "\n\n"
 	check(responses, key.Key, input, 200, "already sent", 0, 1)
 	input["stream"] = false
-	if err := models.DB.Model(&model).Update("max_retry", 1).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &model, "max_retry", 1)
 	*event = mixedUnavailable
 	check(responses, key.Key, input, 502, "", 0, 1)
-	if err := models.DB.Model(&plan).Update("tier_policy", "standard").Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &plan, "tier_policy", "standard")
 	check(responses, key.Key, input, 200, "resp_paid", 1, 0)
-	if err := models.DB.Model(&plan).Update("tier_policy", "client").Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&model).Updates(map[string]any{"max_retry": 2, "breaker": true}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&plan).Update("tier_policy", "client").Error)
+	requireNoError(t, models.DB.Model(&model).Updates(map[string]any{"max_retry": 2, "breaker": true}).Error)
 	service.InvalidateModelRouteCache()
 	*event = mixedFastLimit
 	check(responses, key.Key, input, 200, "resp_paid", 1, 1)
@@ -372,10 +335,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	setRoutes(consts.StyleOpenAI, true)
 	check("/v1/chat/completions", key.Key, chat, 404, "paid model missing", 1, 0)
 	setRoutes(consts.StyleOpenAIRes, false)
-	if err := models.DB.Model(&model).Update("max_retry", 1).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &model, "max_retry", 1)
 	check(responses, key.Key, input, 200, "resp_paid", 1, 0)
 	input["service_tier"] = "default"
 	*event = ""
@@ -392,16 +352,12 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	for _, stream := range []bool{false, true} {
 		name := "mixed-terminal-" + strconv.FormatBool(stream)
 		m := models.Model{Name: name, MaxRetry: 2, TimeOut: 10, Breaker: new(true)}
-		if err := models.DB.Create(&m).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&m).Error)
 		links := []models.ModelWithProvider{
 			{ModelID: m.ID, ProviderID: planID, ProviderModel: "upstream", Status: new(true), Weight: 1},
 			{ModelID: m.ID, ProviderID: provider.ID, ProviderModel: "paid-model", Status: new(true), Weight: 1, Backup: new(true)},
 		}
-		if err := models.DB.Create(&links).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&links).Error)
 		service.InvalidateModelRouteCache()
 		body := gin.H{"model": name, "input": "hello", "max_output_tokens": 23, "stream": stream, "store": true, "service_tier": "default"}
 		status, marker := 502, ""
@@ -462,10 +418,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 		}
 	}
 	expectStandard.Store(false)
-	if err := models.DB.Model(&model).Update("breaker", false).Error; err != nil {
-		t.Fatal(err)
-	}
-	service.InvalidateModelRouteCache()
+	updateMixedRoute(t, &model, "breaker", false)
 	input["service_tier"] = "default"
 	*event = strings.Replace(failed, "server_error", "subscription_sharing_usage_limit_exceeded", 1)
 	check(responses, key.Key, input, 429, "", 0, 1)
@@ -475,14 +428,10 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 
 	// Responses-only routes remain discoverable, but must never receive a
 	// Chat body, even when the subscription is filtered out before dispatch.
-	if err := models.DB.Model(&paid).Update("tool_call", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&paid).Update("tool_call", true).Error)
 	chat["tools"] = []gin.H{{"type": "function", "function": gin.H{"name": "sample"}}}
 	for _, enabled := range []bool{true, false} {
-		if err := models.DB.Model(&plan).Updates(map[string]any{"status": enabled, "tool_call": false}).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Model(&plan).Updates(map[string]any{"status": enabled, "tool_call": false}).Error)
 		service.InvalidateModelRouteCache()
 		check("/v1/chat/completions", key.Key, chat, 503, "", 0, 0)
 		delete(chat, "tools")
@@ -505,16 +454,10 @@ func testProtectedMixedGateway(t *testing.T, request func(string, string, string
 	}))
 	defer api.Close()
 	p := models.Provider{Name: "protected backup", Type: consts.StyleOpenAIRes, Config: `{"base_url":"` + api.URL + `","api_key":"test"}`}
-	if err := models.DB.Create(&p).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&p).Error)
 	link := models.ModelWithProvider{ModelID: 1, ProviderID: p.ID, ProviderModel: "ordinary", Weight: 1, Status: new(true), Backup: new(true)}
-	if err := models.DB.Create(&link).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&models.Model{}).Where("id = 1").Update("max_retry", 2).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&link).Error)
+	requireNoError(t, models.DB.Model(&models.Model{}).Where("id = 1").Update("max_retry", 2).Error)
 	service.InvalidateModelRouteCache()
 	*event = mixedUnavailable
 	w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": address, "max_output_tokens": 23})
@@ -535,17 +478,11 @@ func testProtectedMixedGateway(t *testing.T, request func(string, string, string
 	*event = ""
 	// Hold the real credential mutation gate while a protected request waits
 	// for its first token. Neither inference endpoint may receive a POST.
-	if err := models.DB.Model(&models.Model{}).Where("id = 1").Update("time_out", 1).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.Model{}).Where("id = 1").Update("time_out", 1).Error)
 	service.InvalidateModelRouteCache()
 	testMixedAdmissionTimeout(t, request, &hits)
-	if err := models.DB.Delete(&link).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&models.Model{}).Where("id = 1").Updates(map[string]any{"time_out": 30, "max_retry": 1}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Delete(&link).Error)
+	requireNoError(t, models.DB.Model(&models.Model{}).Where("id = 1").Updates(map[string]any{"time_out": 30, "max_retry": 1}).Error)
 	service.InvalidateModelRouteCache()
 }
 

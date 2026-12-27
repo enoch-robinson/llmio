@@ -14,9 +14,7 @@ func TestPrivacyPreviewChanges(t *testing.T) {
 	preview := func(sample string) gjson.Result {
 		t.Helper()
 		raw, err := json.Marshal(gin.H{"config": cfg, "document": true, "sample": sample})
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		w := gatewayRequest(previewPrivacy, string(raw))
 		if w.Code != 200 {
 			t.Fatalf("preview HTTP %d", w.Code)

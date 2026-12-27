@@ -26,10 +26,6 @@ function formatTimestamp(value: string): string {
   return formatFull(ms)
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 /**
  * ChatGPT 网关用量分析。
  *
@@ -38,19 +34,13 @@ function errorMessage(err: unknown): string {
 export default function AnalyticsChatgptPage() {
   const { t } = useTranslation("analytics")
   const [usage, setUsage] = useState<ChatgptUsage | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
+  const [phase, setPhase] = useState<"loading" | "refreshing" | "idle">("loading")
   const [error, setError] = useState<string | null>(null)
   const [hours, setHours] = useState(5)
   const requestSeq = useRef(0)
 
-  const load = useCallback(async (manual: boolean) => {
+  const load = useCallback(async () => {
     const seq = ++requestSeq.current
-    if (manual) {
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-    }
     setError(null)
     try {
       const next = await getChatgptUsage()
@@ -60,17 +50,13 @@ export default function AnalyticsChatgptPage() {
       if (seq !== requestSeq.current) return
       // 刷新失败时不保留上一份授权数据，避免把过期账号的用量当成当前结果。
       setUsage(null)
-      setError(errorMessage(err))
-    } finally {
-      if (seq === requestSeq.current) {
-        setLoading(false)
-        setRefreshing(false)
-      }
+      setError(err instanceof Error ? err.message : String(err))
     }
+    setPhase("idle")
   }, [])
 
   useEffect(() => {
-    void load(false)
+    void load()
     return () => {
       requestSeq.current += 1
     }
@@ -78,7 +64,11 @@ export default function AnalyticsChatgptPage() {
 
   const periods = usage?.periods ?? []
   const period = periods.find((p) => p.hours === hours) ?? null
-  const busy = loading || refreshing
+  const refreshing = phase === "refreshing"
+  const refresh = () => {
+    setPhase("refreshing")
+    void load()
+  }
 
   return (
     <PageContainer>
@@ -93,8 +83,8 @@ export default function AnalyticsChatgptPage() {
           type="button"
           variant="outline"
           size="sm"
-          disabled={busy}
-          onClick={() => void load(true)}
+          disabled={phase !== "idle"}
+          onClick={refresh}
         >
           <RefreshCw
             className={refreshing ? "size-3.5 animate-spin" : "size-3.5"}
@@ -110,9 +100,9 @@ export default function AnalyticsChatgptPage() {
             title={t("chatgpt.load_failed")}
             message={error}
             retryLabel={t("chatgpt.retry")}
-            onRetry={() => void load(true)}
+            onRetry={refresh}
           />
-        ) : loading && usage === null ? (
+        ) : phase === "loading" && usage === null ? (
           <div role="status" aria-busy="true" className="space-y-3">
             <span className="sr-only">{t("chatgpt.loading")}</span>
             <Skeleton className="h-8 w-48" />
@@ -161,10 +151,8 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
   const { t } = useTranslation("analytics")
   const hasRecords = period.reported > 0
   const totalTokens = period.input + period.output
-  const cacheRatio =
-    hasRecords && period.input > 0
-      ? formatPercent((period.cached / period.input) * 100)
-      : DASH
+  const showCache = hasRecords && period.input > 0
+  const tokens = (n: number) => hasRecords ? formatNumber(n) : DASH
   const models = period.models.slice(0, 5)
   const shareBase = hasRecords ? totalTokens : 0
 
@@ -172,23 +160,14 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
     <>
       <Panel title={t("chatgpt.overview")}>
         <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-5">
-          <Stat
-            label={t("chatgpt.total_tokens")}
-            value={hasRecords ? formatNumber(totalTokens) : DASH}
-          />
-          <Stat
-            label={t("chatgpt.input")}
-            value={hasRecords ? formatNumber(period.input) : DASH}
-          />
-          <Stat
-            label={t("chatgpt.output")}
-            value={hasRecords ? formatNumber(period.output) : DASH}
-          />
+          <Stat label={t("chatgpt.total_tokens")} value={tokens(totalTokens)} />
+          <Stat label={t("chatgpt.input")} value={tokens(period.input)} />
+          <Stat label={t("chatgpt.output")} value={tokens(period.output)} />
           <Stat
             label={t("chatgpt.cache_ratio")}
-            value={cacheRatio}
+            value={showCache ? formatPercent((period.cached / period.input) * 100) : DASH}
             sub={
-              hasRecords && period.input > 0
+              showCache
                 ? t("chatgpt.cache_detail", {
                     cached: formatNumber(period.cached),
                     input: formatNumber(period.input),
@@ -230,7 +209,7 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
                         })}
                       </span>
                       <span className="reading text-foreground">
-                        {hasRecords ? formatNumber(model.tokens) : DASH}
+                        {tokens(model.tokens)}
                       </span>
                       <span>
                         {t("chatgpt.models.share", { percent: shareText })}

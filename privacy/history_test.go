@@ -61,10 +61,7 @@ func TestHistoryReplaysInCurrentContext(t *testing.T) {
 	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Audit = AuditSettings{Level: "context", Days: 1}
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	text := strings.Repeat("ordinary code\n", 180) + "alice@example.org"
 	raw := func(role, body string) string {
 		b, _ := json.Marshal(map[string]any{"messages": []map[string]string{{"role": role, "content": body}}})

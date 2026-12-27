@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -47,10 +46,7 @@ func TestPrivacyExplicitFinancialFields(t *testing.T) {
 		"name,nss\nLee,2026-12-12", "Policy number: A12345678", "Passcode is required", "your access code is invalid",
 		"PASS.GB|ref=123456789", "PASS.GB|002=required",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("spurious match: %s", got)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
@@ -61,7 +57,7 @@ func TestPrivacyStructuredPassport(t *testing.T) {
 	for _, raw := range []string{`{"passport_number":" A1BCDE "}`, `{"passportNumber":"E00000000"}`, `{"passport":"123456789"}`} {
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, []byte(raw))
-		if got := personalProjection(t, p, raw); bytes.Count(got, []byte("[REDACTED]")) != 1 {
+		if got := projectJSON(t, p, raw); bytes.Count(got, []byte("[REDACTED]")) != 1 {
 			t.Errorf("passport not projected: %s", got)
 		}
 	}
@@ -114,10 +110,7 @@ func TestPrivacyRecordBoundaries(t *testing.T) {
 		"Order: IT00A12345678901234567890123456", "IBAN: DE00 0", "build alex@intranet.",
 		"Paspoortnummer: onbekend.\nVoorbeeld: A12345678",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("unexpected mask %s", got)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
@@ -143,7 +136,7 @@ func TestPrivacyRecordIsolation(t *testing.T) {
 	} {
 		p := e.Match(1, "m")
 		h := personalDisplayHits(t, p, tc.text, "content")
-		got := personalProjection(t, p, string(contextPayload(t, tc.text)))
+		got := projectJSON(t, p, contextPayload(t, tc.text))
 		if len(h) != tc.count || gjson.GetBytes(got, "content").Str != tc.want {
 			t.Errorf("adjacent spans: %+v %s", h, got)
 		}
@@ -175,16 +168,13 @@ func TestPrivacyValidatedFinancialIdentifiers(t *testing.T) {
 		"RSSMRA80A01H501Z", "xRSSMRA80A01H501U", "RSSMRA80A01H501Ux",
 		"ABCDEF01B69X111Z", "ABCDEF00B71X111E", "ABCDEF80A40X111V", "ABCDEF80Z15X111A",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("invalid match %s", got)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
 func TestPrivacyAdjacentEmptyColumn(t *testing.T) {
 	raw := `{"content":"Name,Reference,Card Number\nLee,1234-5678-9012-345,"}`
-	if got := personalProjection(t, engineFor(t, policy()).Match(1, "m"), raw); string(got) != raw {
+	if got := projectJSON(t, engineFor(t, policy()).Match(1, "m"), raw); string(got) != raw {
 		t.Errorf("empty card column: %s", got)
 	}
 }

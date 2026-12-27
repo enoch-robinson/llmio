@@ -3,9 +3,9 @@ import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import { log } from "./logs-test-fixtures"
+import { io, log } from "./logs-test-fixtures"
 import ComparePage from "@/routes/compare"
-import { getChatIO, getLogById, type ChatIO } from "@/lib/api"
+import { getChatIO, getLogById } from "@/lib/api"
 import { buildCompareDiagnostic, renderCompareDiagnosticMarkdown } from "@/lib/log-diagnostic"
 import { copyToClipboard } from "@/lib/utils"
 
@@ -42,15 +42,6 @@ const mocked = {
  * 而不是被吞掉。
  */
 
-const INPUT = JSON.stringify({
-  model: "deepseek-chat",
-  messages: [{ role: "user", content: "你好" }],
-})
-
-function io(over: Partial<ChatIO> = {}): ChatIO {
-  return { ID: 1, CreatedAt: "", UpdatedAt: "", LogId: 1, Input: INPUT, Style: "openai", ...over }
-}
-
 function renderPage(ids = "1") {
   return render(
     <MemoryRouter initialEntries={[`/compare?ids=${ids}`]}>
@@ -79,7 +70,8 @@ describe("对比页 · 加载", () => {
 })
 
 describe("对比页 · 有数据", () => {
-  function expectNoPrefixConclusion() {
+  async function expectNoPrefixConclusion() {
+    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
     expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
     expect(screen.queryByText("完全包含公共前缀")).not.toBeInTheDocument()
   }
@@ -99,8 +91,7 @@ describe("对比页 · 有数据", () => {
     renderPage("1")
 
     expect(await screen.findByText("缓存公共前缀")).toBeInTheDocument()
-    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
-    expectNoPrefixConclusion()
+    await expectNoPrefixConclusion()
     expect(
       screen.queryByText("该请求完整包含公共前缀，没有分叉。")
     ).not.toBeInTheDocument()
@@ -111,11 +102,10 @@ describe("对比页 · 有数据", () => {
     mocked.getChatIO.mockResolvedValue(io({ Input: "" }))
     renderPage("1,2")
 
-    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    await expectNoPrefixConclusion()
     expect(
       screen.getByText(/共 2 条请求，其中 2 条缺少请求内容记录/)
     ).toBeInTheDocument()
-    expectNoPrefixConclusion()
   })
 
   it("一条缺失一条有效时按实际缺失条数提示，且不出结论", async () => {
@@ -127,16 +117,14 @@ describe("对比页 · 有数据", () => {
     expect(
       await screen.findByText(/共 2 条请求，其中 1 条缺少请求内容记录/)
     ).toBeInTheDocument()
-    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
-    expectNoPrefixConclusion()
+    await expectNoPrefixConclusion()
   })
 
   it("重复 id 只算一条有效样本，不据此给出前缀或分叉结论", async () => {
     renderPage("1,1")
 
-    expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
+    await expectNoPrefixConclusion()
     expect(screen.getByText("请求对比（1 条）")).toBeInTheDocument()
-    expectNoPrefixConclusion()
     expect(mocked.getLogById).toHaveBeenCalledTimes(1)
     expect(mocked.getChatIO).toHaveBeenCalledTimes(1)
   })
@@ -155,6 +143,12 @@ describe("对比页 · 逐条失败", () => {
 })
 
 describe("对比页 · 复制诊断", () => {
+  async function copyDiagnostic(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
+    return mocked.copyToClipboard.mock.calls[0][0]
+  }
+
   it("一键复制脱敏 Markdown 诊断包，且不触发新的网络请求", async () => {
     const user = userEvent.setup()
     const sensitiveFields = {
@@ -176,9 +170,7 @@ describe("对比页 · 复制诊断", () => {
     const ioCalls = mocked.getChatIO.mock.calls.length
     expect(buildCompareDiagnostic).not.toHaveBeenCalled()
     expect(renderCompareDiagnosticMarkdown).not.toHaveBeenCalled()
-    await user.click(screen.getByRole("button", { name: "复制诊断" }))
-    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
-    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    const markdown = await copyDiagnostic(user)
 
     expect(markdown).toContain("# 请求对比诊断")
     expect(markdown).toContain("公共前缀条目数")
@@ -206,9 +198,7 @@ describe("对比页 · 复制诊断", () => {
     renderPage("1,2")
     await screen.findByText(/不足两条/)
 
-    await user.click(screen.getByRole("button", { name: "复制诊断" }))
-    await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
-    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    const markdown = await copyDiagnostic(user)
 
     expect(markdown).toContain("有效 IO 不足 2 条")
     expect(markdown).toContain("共有 1 条请求缺少有效 IO")

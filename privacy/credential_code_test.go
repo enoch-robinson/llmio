@@ -225,7 +225,7 @@ func TestCredentialToolCodeAndPolicy(t *testing.T) {
 	for _, value := range []string{"test-secret", "another-value"} {
 		input := []byte(strings.Replace(raw, "test-secret", value, 1))
 		p := e.Match(1, "m")
-		if got := credentialProjection(t, p, input); !bytes.Equal(got, bytes.Replace(input, []byte(value), []byte("[REDACTED]"), 1)) {
+		if got := projectJSON(t, p, input); !bytes.Equal(got, bytes.Replace(input, []byte(value), []byte("[REDACTED]"), 1)) {
 			t.Fatalf("wrong tool projection: %s", got)
 		}
 		checkCredentialRequestUnchanged(t, p, input)

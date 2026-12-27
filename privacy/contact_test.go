@@ -43,7 +43,7 @@ func TestDevelopmentOutputPrivacy(t *testing.T) {
 			p := e.Match(1, "m")
 			raw, _ := json.Marshal(map[string]string{"role": "tool", "content": text})
 			personalRequestUnchanged(t, p, raw)
-			if out := personalProjection(t, p, string(raw)); len(p.Counts) != 0 || !bytes.Equal(raw, out) {
+			if out := projectJSON(t, p, raw); len(p.Counts) != 0 || !bytes.Equal(raw, out) {
 				t.Errorf("%s %q: %v", mode, text, p.Counts)
 			}
 		}
@@ -59,7 +59,7 @@ func TestNumericContextAndIndependentEvidence(t *testing.T) {
 		`{"size":"13800138000","timestamp_ns":"1765800000000000009"}`,
 		`{"requestId":1923000000000000002,"buildId":20261215000005}`,
 	} {
-		if got := personalProjection(t, e.Match(1, "m"), raw); string(got) != raw {
+		if got := projectJSON(t, e.Match(1, "m"), raw); string(got) != raw {
 			t.Errorf("unexpected mask: %s", got)
 		}
 	}
@@ -80,7 +80,7 @@ func TestNumericContextAndIndependentEvidence(t *testing.T) {
 		`{"content":"mac:aa:bb:cc:dd:ee:ff"}`,
 	} {
 		p := e.Match(1, "m")
-		got := personalProjection(t, p, raw)
+		got := projectJSON(t, p, raw)
 		if !bytes.Contains(got, []byte("[REDACTED]")) || bytes.Contains(got, []byte("1765800000009")) || bytes.Contains(got, []byte("13800138000")) {
 			t.Errorf("missing mask: %s", got)
 		}
@@ -132,10 +132,7 @@ func TestPrivacyInterchangePhoneSeparators(t *testing.T) {
 		"UNB+UNOC:3+1234567890123::9+ABC'", "BGM+380+1234567890+9'", "UNZ+3+1234567890'", "NAD+BY+1234567890123::9'", "LIN+1++1234567890123:IN'",
 		"Invoice: 1234-5678", "Ref: 22 333 444 55", "Passport number of items: 123456789",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if got := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(got, raw) {
-			t.Errorf("incorrect mask %s", got)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 	for _, text := range []string{
 		"Call +12025550123", "UNB+UNOC:3+12025550123:TE'", "BGM+380+12025550123:TE'", "NAD+BY+12025550123:TE'", "LIN+1++12025550123:TE'", "UNZ+3+12025550123 ext",
@@ -162,7 +159,7 @@ func TestPrivacyPIIColumns(t *testing.T) {
 		e := engineFor(t, cfg)
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, []byte(raw))
-		got := personalProjection(t, p, raw)
+		got := projectJSON(t, p, raw)
 		h := personalDisplayHits(t, p, gjson.Get(raw, "content").Str, "content")
 		if len(h) != 3 || h[0].kind != "PASSPORT" || h[1].kind != "PHONE" || h[2].kind != "SECRET" || gjson.GetBytes(got, "content").Str != "Name,passport_number,phone_number,password\nLee,[REDACTED],[REDACTED],[REDACTED]" || gjson.GetBytes(got, "note").Str != "[REDACTED]" {
 			t.Errorf("PII projection: %s %+v", got, h)
@@ -182,7 +179,7 @@ func TestPrivacyColumnTruncation(t *testing.T) {
 		"Name,City,Phone\nLee,\"unfinished",
 	} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
-		out := personalProjection(t, e.Match(1, "m"), string(raw))
+		out := projectJSON(t, e.Match(1, "m"), raw)
 		if !bytes.Equal(out, raw) {
 			t.Errorf("unexpected masking: %s", out)
 		}

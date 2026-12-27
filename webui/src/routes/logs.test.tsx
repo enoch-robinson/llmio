@@ -38,14 +38,14 @@ vi.mock("@/components/session-insights", () => ({
   ),
 }))
 
-const mocked = {
-  getLogs: vi.mocked(getLogs),
+const optionRequests = {
   getProviders: vi.mocked(getProviders),
   getModelOptions: vi.mocked(getModelOptions),
   getObservedProviderModels: vi.mocked(getObservedProviderModels),
   getAuthKeysList: vi.mocked(getAuthKeysList),
   getProviderTemplates: vi.mocked(getProviderTemplates),
 }
+const mocked = { ...optionRequests, getLogs: vi.mocked(getLogs) }
 
 /**
  * 日志页的四态测试（方案 §5.2 的 C 层）。
@@ -61,6 +61,16 @@ function response(data: ChatLog[] = [log()]): LogsResponse {
 
 const NO_DATA = "暂无请求日志"
 
+function clickButton(name: string) {
+  return user.click(screen.getByRole("button", { name }))
+}
+
+async function advanceTime(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms)
+  })
+}
+
 function renderPage(path = "/") {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -69,20 +79,26 @@ function renderPage(path = "/") {
   )
 }
 
+let user: ReturnType<typeof userEvent.setup>
+
 beforeEach(async () => {
+  user = userEvent.setup({ delay: null })
   vi.clearAllMocks()
   mocked.getLogs.mockReset().mockResolvedValue(response())
-  mocked.getProviders.mockResolvedValue([])
-  mocked.getModelOptions.mockResolvedValue([])
-  mocked.getObservedProviderModels.mockResolvedValue([])
-  mocked.getAuthKeysList.mockResolvedValue([])
-  mocked.getProviderTemplates.mockResolvedValue([])
+  for (const request of Object.values(optionRequests)) request.mockResolvedValue([])
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
 
+async function selectAndPage(rows: ChatLog[]) {
+  mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
+    .mockResolvedValueOnce({ ...response(rows), total: 21, pages: 2 })
+  renderPage()
+  await user.click(await screen.findByRole("checkbox", { name: "选择 #42 用于对比" }))
+  await clickButton("下一页")
+}
+
 it("列选择器按可用高度滚动，Escape 返回触发按钮", async () => {
-  const user = userEvent.setup({ delay: null })
   renderPage()
   const trigger = await screen.findByRole("button", { name: "列" })
   await user.click(trigger)
@@ -96,7 +112,7 @@ it("列选择器按可用高度滚动，Escape 返回触发按钮", async () => 
 describe("日志页 · 全局清理", () => {
   it("拒绝非正整数字符串和不安全整数，不截断输入", async () => {
     renderPage()
-    await userEvent.click(await screen.findByRole("button", { name: "清理日志" }))
+    await user.click(await screen.findByRole("button", { name: "清理日志" }))
     const input = screen.getByPlaceholderText("输入保留条数")
     const confirm = screen.getByRole("button", { name: "确定清理" })
     for (const value of ["1e3", "1.2", "+1", "-1", "0", "01", " 2", "2x", "", "9007199254740992"]) {
@@ -106,36 +122,30 @@ describe("日志页 · 全局清理", () => {
     expect(cleanLogs).not.toHaveBeenCalled()
     fireEvent.change(input, { target: { value: "9007199254740991" } })
     expect(confirm).toBeEnabled()
-    await userEvent.click(screen.getByRole("button", { name: "保留天数" }))
+    await user.click(screen.getByRole("button", { name: "保留天数" }))
     fireEvent.change(input, { target: { value: "9007199254740991" } })
     expect(confirm).toBeDisabled()
   })
 
   it("清理后不再使用跨页缓存的已删除记录进行对比", async () => {
-    const user = userEvent.setup({ delay: null })
     vi.mocked(cleanLogs).mockResolvedValueOnce({ deleted_count: 20 })
-    mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
-      .mockResolvedValueOnce({ ...response([log({ ID: 1 })]), total: 21, pages: 2 })
-    renderPage()
-    await user.click(await screen.findByRole("checkbox", { name: "选择 #42 用于对比" }))
-    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await selectAndPage([log({ ID: 1 })])
     await user.click(await screen.findByRole("checkbox", { name: "选择 #1 用于对比" }))
-    await user.click(screen.getByRole("button", { name: "清理日志" }))
+    await clickButton("清理日志")
     fireEvent.change(screen.getByPlaceholderText("输入保留条数"), { target: { value: "1" } })
-    await user.click(screen.getByRole("button", { name: "确定清理" }))
+    await clickButton("确定清理")
     await screen.findByText(/历史 1 条，第 1 \/ 1 页/)
     expect(screen.queryByText("已选 2/6 项")).not.toBeInTheDocument()
   })
 
   it("说明全局范围和保留值，失败保留输入，重试成功才关闭", async () => {
     vi.mocked(cleanLogs).mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce({ deleted_count: 4 })
-    const user = userEvent.setup({ delay: null })
     renderPage()
     await user.click(await screen.findByRole("button", { name: "清理日志" }))
     const dialog = screen.getByRole("dialog")
     expect(dialog).toHaveTextContent(/所有项目.*不受.*筛选.*IO.*不可撤销/)
     expect(dialog).toHaveTextContent("保留最近 1000 条")
-    await user.click(screen.getByRole("button", { name: "保留天数" }))
+    await clickButton("保留天数")
     const input = screen.getByPlaceholderText("输入保留天数")
     fireEvent.change(input, { target: { value: "17" } })
     expect(dialog).toHaveTextContent("保留最近 17 天")
@@ -166,7 +176,7 @@ describe("日志页 · 刷新和对比", () => {
       .mockResolvedValueOnce(response([log({ ID: 99 })]))
     renderPage()
     const refresh = screen.getByRole("button", { name: "刷新" })
-    await userEvent.click(await screen.findByRole("button", { name: "日志详情: 42" }))
+    await user.click(await screen.findByRole("button", { name: "日志详情: 42" }))
     const sheet = screen.getByRole("dialog")
     expect(sheet).toHaveAccessibleDescription(/在途/)
     fireEvent.click(refresh)
@@ -190,12 +200,7 @@ describe("日志页 · 刷新和对比", () => {
 
   it("跨页最多选六条，部分选中时表头只清除本页", async () => {
     const warning = vi.spyOn(toast, "warning")
-    const user = userEvent.setup({ delay: null })
-    mocked.getLogs.mockResolvedValueOnce({ ...response(), total: 21, pages: 2 })
-      .mockResolvedValueOnce({ ...response(Array.from({ length: 7 }, (_, ID) => log({ ID: ID + 1 }))), total: 21, pages: 2 })
-    renderPage()
-    await user.click(await screen.findByRole("checkbox", { name: "选择 #42 用于对比" }))
-    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await selectAndPage(Array.from({ length: 7 }, (_, ID) => log({ ID: ID + 1 })))
     await screen.findByRole("checkbox", { name: "选择 #1 用于对比" })
     const header = within(screen.getAllByRole("row")[0]).getByRole("checkbox")
     await user.click(header)
@@ -248,12 +253,11 @@ describe("日志页 · 错误", () => {
 
   it("重试后就地恢复成表", async () => {
     mocked.getLogs.mockRejectedValueOnce(new Error("数据库忙"))
-    const user = userEvent.setup({ delay: null })
     renderPage()
 
     await screen.findByText("读取日志失败")
     mocked.getLogs.mockClear()
-    await user.click(screen.getByRole("button", { name: "重试" }))
+    await clickButton("重试")
 
     await waitFor(() => expect(mocked.getLogs).toHaveBeenCalledTimes(1))
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
@@ -261,14 +265,13 @@ describe("日志页 · 错误", () => {
   })
 
   it("已有行时刷新失败不清屏，但说清下面是上一次的结果", async () => {
-    const user = userEvent.setup({ delay: null })
     renderPage()
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
 
     mocked.getLogs.mockRejectedValue(new Error("数据库忙"))
-    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await clickButton("刷新")
 
     expect(await screen.findByText("这次没取到，下面是上一次的结果")).toBeInTheDocument()
     expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeDisabled()
@@ -276,6 +279,21 @@ describe("日志页 · 错误", () => {
     expect(screen.getByText("deepseek-chat")).toBeInTheDocument()
     expect(screen.queryByText(NO_DATA)).not.toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "0")
+  })
+
+  it("同一页连续刷新时，旧请求失败不覆盖最新的成功结果", async () => {
+    let rejectFirst!: (reason: Error) => void
+    const first = new Promise<LogsResponse>((_, reject) => {
+      rejectFirst = reject
+    })
+    mocked.getLogs.mockReturnValueOnce(first)
+    renderPage()
+    await clickButton("刷新")
+    expect(await screen.findByText("deepseek-chat")).toBeVisible()
+    await act(async () => rejectFirst(new Error("旧请求失败")))
+    expect(screen.queryByText("旧请求失败")).not.toBeInTheDocument()
+    expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
+    expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeEnabled()
   })
 
   it("自动刷新失败时静默保留可用的原数据，下一轮成功后替换为新数据", async () => {
@@ -289,15 +307,11 @@ describe("日志页 · 错误", () => {
     vi.useFakeTimers()
     try {
       const view = renderPage()
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(4_999)
-      })
+      await advanceTime(4_999)
       expect(mocked.getLogs).toHaveBeenCalledTimes(1)
       expect(screen.getByText("deepseek-chat")).toBeVisible()
 
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1)
-      })
+      await advanceTime(1)
       expect(mocked.getLogs).toHaveBeenCalledTimes(2)
       expect(screen.getByText("deepseek-chat")).toBeVisible()
       expect(screen.getByRole("checkbox", { name: "选择 #42 用于对比" })).toBeEnabled()
@@ -309,9 +323,7 @@ describe("日志页 · 错误", () => {
       expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument()
       expect(errorToast).not.toHaveBeenCalled()
 
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000)
-      })
+      await advanceTime(5_000)
       expect(mocked.getLogs).toHaveBeenCalledTimes(3)
       expect(screen.getByText("recovered-model")).toBeVisible()
       expect(screen.getByRole("checkbox", { name: "选择 #99 用于对比" })).toBeEnabled()
@@ -353,54 +365,42 @@ describe("日志页 · 有数据", () => {
 })
 
 describe("日志页 · 多选筛选", () => {
+  function expectFilters(filters: NonNullable<Parameters<typeof getLogs>[2]>) {
+    return waitFor(() =>
+      expect(mocked.getLogs).toHaveBeenLastCalledWith(1, 20, expect.objectContaining(filters))
+    )
+  }
+
   /** 两个可选的模型名。刻意不与任何行里的模型同名：按名字取控件时不会撞车。 */
-  function modelOptions(): Model[] {
-    return [
-      { ID: 1, Name: "alpha-model", Remark: "", MaxRetry: 2, TimeOut: 30, Strategy: "lottery" },
-      { ID: 2, Name: "beta-model", Remark: "", MaxRetry: 2, TimeOut: 30, Strategy: "lottery" },
+  async function openRequestNames() {
+    const defaults = { Remark: "", MaxRetry: 2, TimeOut: 30, Strategy: "lottery" } as const
+    const models: Model[] = [
+      { ...defaults, ID: 1, Name: "alpha-model" },
+      { ...defaults, ID: 2, Name: "beta-model" },
     ]
+    mocked.getModelOptions.mockResolvedValue(models)
+    renderPage()
+    await screen.findByText("deepseek-chat")
+    await clickButton("请求名")
+    return screen.findByRole("checkbox", { name: "alpha-model" })
   }
 
   it("同一维度上勾两个取值，请求里带上逗号拼接的那串", async () => {
-    mocked.getModelOptions.mockResolvedValue(modelOptions())
-    const user = userEvent.setup({ delay: null })
-    renderPage()
-    await screen.findByText("deepseek-chat")
-
-    // 触发器在无障碍树上的名字就是维度名（未选时不含计数）
-    await user.click(screen.getByRole("button", { name: "请求名" }))
-    await user.click(await screen.findByRole("checkbox", { name: "alpha-model" }))
+    const alpha = await openRequestNames()
+    await user.click(alpha)
     await user.click(screen.getByRole("checkbox", { name: "beta-model" }))
 
     // 两个取值一次带走，而不是"最后点的那一个"
-    await waitFor(() =>
-      expect(mocked.getLogs).toHaveBeenLastCalledWith(
-        1,
-        20,
-        expect.objectContaining({ name: "alpha-model,beta-model" })
-      )
-    )
+    await expectFilters({ name: "alpha-model,beta-model" })
   })
 
   it("全部取消后这个维度不再发送（回到不过滤，而不是筛一个空值）", async () => {
-    mocked.getModelOptions.mockResolvedValue(modelOptions())
-    const user = userEvent.setup({ delay: null })
-    renderPage()
-    await screen.findByText("deepseek-chat")
-
-    await user.click(screen.getByRole("button", { name: "请求名" }))
-    const alpha = await screen.findByRole("checkbox", { name: "alpha-model" })
+    const alpha = await openRequestNames()
     await user.click(alpha)
-    await waitFor(() => expect(mocked.getLogs).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ name: "alpha-model" })))
+    await expectFilters({ name: "alpha-model" })
 
     await user.click(alpha)
-    await waitFor(() =>
-      expect(mocked.getLogs).toHaveBeenLastCalledWith(
-        1,
-        20,
-        expect.objectContaining({ name: undefined })
-      )
-    )
+    await expectFilters({ name: undefined })
     // 一个维度都没筛，就不该摆出"清空筛选"
     expect(screen.queryByRole("button", { name: "清空筛选" })).not.toBeInTheDocument()
   })
@@ -409,20 +409,13 @@ describe("日志页 · 多选筛选", () => {
     // 这一支是「按模型下钻显示无数据」的复现路径：分组按上游模型名，
     // 筛选就必须按同一列。参数名错了后端静默丢弃，表现是"点什么都没反应"。
     mocked.getObservedProviderModels.mockResolvedValue(["deepseek-chat-v3", "deepseek-chat-v3.1"])
-    const user = userEvent.setup({ delay: null })
     renderPage()
     await screen.findByText("deepseek-chat")
 
-    await user.click(screen.getByRole("button", { name: "模型" }))
+    await clickButton("模型")
     await user.click(await screen.findByRole("checkbox", { name: "deepseek-chat-v3.1" }))
 
-    await waitFor(() =>
-      expect(mocked.getLogs).toHaveBeenLastCalledWith(
-        1,
-        20,
-        expect.objectContaining({ providerModel: "deepseek-chat-v3.1", name: undefined })
-      )
-    )
+    await expectFilters({ providerModel: "deepseek-chat-v3.1", name: undefined })
   })
 
   it("旧链接上的 model 仍按请求名解释（只读别名）", async () => {
@@ -431,13 +424,7 @@ describe("日志页 · 多选筛选", () => {
     renderPage("/logs?model=gpt-4o")
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
-    await waitFor(() =>
-      expect(mocked.getLogs).toHaveBeenLastCalledWith(
-        1,
-        20,
-        expect.objectContaining({ name: "gpt-4o", providerModel: undefined })
-      )
-    )
+    await expectFilters({ name: "gpt-4o", providerModel: undefined })
     // 触发器上能看到这个已选项，说明它不是"请求带着但界面看不见"
     expect(screen.getByRole("button", { name: "请求名，已选 1 项" })).toBeInTheDocument()
   })
@@ -469,7 +456,6 @@ describe("日志页 · 协议转换", () => {
   async function openDetail(fields: Partial<ChatLog>) {
     mocked.getLogs.mockResolvedValue(response([log(fields)]))
     renderPage()
-    const user = userEvent.setup({ delay: null })
     await user.click(await screen.findByRole("button", { name: "日志详情: 42" }))
   }
 
@@ -572,7 +558,7 @@ describe("日志页 · 分析下钻", () => {
     )
   }
 
-  function renderWithAnalysis(analysis: AnalysisNavigationState) {
+  function renderWithAnalysis(analysis = analysisState()) {
     return render(
       <MemoryRouter initialEntries={[{ pathname: "/logs", state: { analysis } }]}>
         <Routes>
@@ -610,13 +596,7 @@ describe("日志页 · 分析下钻", () => {
     expect(screen.queryByRole("button", { name: "请求名" })).not.toBeInTheDocument()
     expect(screen.queryByPlaceholderText("ID 搜索...")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "清理日志" })).not.toBeInTheDocument()
-    for (const fn of [
-      mocked.getProviders,
-      mocked.getModelOptions,
-      mocked.getObservedProviderModels,
-      mocked.getAuthKeysList,
-      mocked.getProviderTemplates,
-    ]) {
+    for (const fn of Object.values(optionRequests)) {
       expect(fn).not.toHaveBeenCalled()
     }
   })
@@ -626,7 +606,6 @@ describe("日志页 · 分析下钻", () => {
       view: "errors",
       filter: { ...analysisState().filter, status: ["success"] },
     })
-    const user = userEvent.setup({ delay: null })
     renderWithAnalysis(analysis)
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
@@ -637,7 +616,7 @@ describe("日志页 · 分析下钻", () => {
     expect(region).toHaveTextContent("状态: success")
     expect(region).toHaveTextContent("错误视图：固定仅看失败请求")
 
-    await user.click(screen.getByRole("button", { name: "返回分析" }))
+    await clickButton("返回分析")
     await waitFor(() => {
       const state = JSON.parse(screen.getByTestId("location-echo").dataset.state ?? "null")
       expect(state.analysis.filter.status).toEqual(["success"])
@@ -648,11 +627,10 @@ describe("日志页 · 分析下钻", () => {
   it("keeps analysis conditions across pagination and refresh", async () => {
     mocked.getLogs.mockResolvedValue({ ...response(), total: 2, pages: 2 })
     const analysis = analysisState()
-    const user = userEvent.setup({ delay: null })
     renderWithAnalysis(analysis)
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
 
-    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await clickButton("下一页")
     await waitFor(() => {
       const last = mocked.getLogs.mock.calls.at(-1)
       expect(last?.[0]).toBe(2)
@@ -670,7 +648,7 @@ describe("日志页 · 分析下钻", () => {
     })
 
     const callsBeforeRefresh = mocked.getLogs.mock.calls.length
-    await user.click(screen.getByRole("button", { name: "刷新" }))
+    await clickButton("刷新")
     await waitFor(() => expect(mocked.getLogs.mock.calls.length).toBe(callsBeforeRefresh + 1))
     const refreshed = mocked.getLogs.mock.calls.at(-1)
     expect(refreshed?.[0]).toBe(2)
@@ -679,11 +657,10 @@ describe("日志页 · 分析下钻", () => {
 
   it("returns to analytics with the analysis state and exits the scoped range", async () => {
     const analysis = analysisState()
-    const user = userEvent.setup({ delay: null })
     const first = renderWithAnalysis(analysis)
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
 
-    await user.click(screen.getByRole("button", { name: "返回分析" }))
+    await clickButton("返回分析")
     await waitFor(() => {
       const state = JSON.parse(screen.getByTestId("location-echo").dataset.state ?? "null")
       expect(state.analysis).toMatchObject({ view: "breakdown", granularity: "auto" })
@@ -692,7 +669,7 @@ describe("日志页 · 分析下钻", () => {
 
     renderWithAnalysis(analysis)
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: "退出范围" }))
+    await clickButton("退出范围")
     await waitFor(() => {
       const echo = screen.getByTestId("location-echo")
       expect(echo.dataset.state).toBe("null")
@@ -701,13 +678,7 @@ describe("日志页 · 分析下钻", () => {
       expect(last?.[2]).not.toHaveProperty("ua")
     })
     await waitFor(() => {
-      for (const fn of [
-        mocked.getProviders,
-        mocked.getModelOptions,
-        mocked.getObservedProviderModels,
-        mocked.getAuthKeysList,
-        mocked.getProviderTemplates,
-      ]) {
+      for (const fn of Object.values(optionRequests)) {
         expect(fn).toHaveBeenCalledTimes(1)
       }
     })
@@ -716,34 +687,37 @@ describe("日志页 · 分析下钻", () => {
   })
 
   it("discards stale responses and does not expose stale logs to SessionInsights", async () => {
+    const pageResponse = (ID: number, Name: string) => ({
+      ...response([log({ ID, Name })]),
+      total: 3,
+      pages: 3,
+    })
     const pending = new Map<number, (value: LogsResponse) => void>()
     mocked.getLogs.mockImplementation((page = 1) => {
       if (page === 1) {
-        return Promise.resolve({ ...response([log({ ID: 1, Name: "page-one" })]), total: 3, pages: 3 })
+        return Promise.resolve(pageResponse(1, "page-one"))
       }
       return new Promise<LogsResponse>((resolve) => { pending.set(page, resolve) })
     })
-    const analysis = analysisState()
-    const user = userEvent.setup({ delay: null })
-    renderWithAnalysis(analysis)
+    renderWithAnalysis()
     expect(await screen.findByText("page-one")).toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
 
-    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await clickButton("下一页")
     await waitFor(() => expect(pending.has(2)).toBe(true))
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "0")
 
-    await user.click(screen.getByRole("button", { name: "下一页" }))
+    await clickButton("下一页")
     await waitFor(() => expect(pending.has(3)).toBe(true))
 
     await act(async () => {
-      pending.get(3)?.({ ...response([log({ ID: 3, Name: "page-three" })]), total: 3, pages: 3 })
+      pending.get(3)?.(pageResponse(3, "page-three"))
     })
     expect(await screen.findByText("page-three")).toBeInTheDocument()
     expect(screen.getByTestId("session-insights")).toHaveAttribute("data-count", "1")
 
     await act(async () => {
-      pending.get(2)?.({ ...response([log({ ID: 2, Name: "stale-page" })]), total: 3, pages: 3 })
+      pending.get(2)?.(pageResponse(2, "stale-page"))
     })
     expect(screen.queryByText("stale-page")).not.toBeInTheDocument()
     expect(screen.getByText("page-three")).toBeInTheDocument()

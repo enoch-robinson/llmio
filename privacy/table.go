@@ -32,22 +32,22 @@ var (
 	passportName     = regexp.MustCompile(`(?i)^(?:` + passportColumn + `)$`)
 )
 
-func columnKind(name string, secrets, personal bool) string {
+func columnKind(name string) string {
 	if len(name) > 32 {
 		return ""
 	}
 	switch {
-	case secrets && keyName.MatchString(name):
+	case keyName.MatchString(name):
 		return "API_KEY"
-	case secrets && secretNameColumn.MatchString(name):
+	case secretNameColumn.MatchString(name):
 		return "SECRET"
-	case personal && phoneName.MatchString(name):
+	case phoneName.MatchString(name):
 		return "PHONE"
-	case personal && cardName.MatchString(name):
+	case cardName.MatchString(name):
 		return "CARD"
-	case personal && ssnName.MatchString(name):
+	case ssnName.MatchString(name):
 		return "SSN"
-	case personal && passportName.MatchString(name):
+	case passportName.MatchString(name):
 		return "PASSPORT"
 	}
 	return ""
@@ -57,7 +57,6 @@ func columnKind(name string, secrets, personal bool) string {
 // offsets so the quoting, delimiters and line endings survive substitution.
 // A blank line or a line without the delimiter ends the table.
 func (s *scanner) tableColumns(p *compiled, text string) error {
-	secrets, personal := p.Secrets || s.projection, p.Personal || s.projection
 	var cols [128]string
 	var delim byte
 	lastCard := -1
@@ -78,11 +77,8 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 			if !possibleHeader(line) {
 				continue
 			}
-			var header string
-			if secrets {
-				header = headerCredential.FindString(line)
-			}
-			if header == "" && personal {
+			header := headerCredential.FindString(line)
+			if header == "" {
 				header = headerPersonal.FindString(line)
 			}
 			if header == "" {
@@ -103,14 +99,14 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 					// Some pasted exports omit the very last header quote.
 					// Accept only a complete credential name after the quote;
 					// no extra columns or data cells can be swallowed.
-					if line[at] != '"' || len(line)-at > 33 || columnKind(line[at+1:], secrets, personal) == "" {
+					if line[at] != '"' || len(line)-at > 33 || columnKind(line[at+1:]) == "" {
 						return Opaque
 					}
 					start, end, next = at+1, len(line), len(line)
 				}
 				at = next
 				name := strings.TrimSpace(line[start:end])
-				if kind := columnKind(name, secrets, personal); kind != "" {
+				if kind := columnKind(name); kind != "" {
 					if col >= len(cols) {
 						return Limit
 					}
@@ -143,8 +139,6 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 				kind = "CARD"
 			}
 			if kind != "" && end > start {
-				// Existing tags are checked by scanText. Do not remask one
-				// on retry, or lose the header for later untrusted rows.
 				value := text[start:end]
 
 				// Spaces belong to a password, but only delimit a number.
@@ -160,9 +154,7 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 						valid = true
 					}
 				}
-				_, tagged := s.plan.values[value]
-				if valid && (!s.recheck || !tagged) {
-					previous := len(s.hits)
+				if valid {
 					s.hit(p, text, kind, start, end)
 					if s.err != nil {
 						return s.err
@@ -175,9 +167,6 @@ func (s *scanner) tableColumns(p *compiled, text string) error {
 						}
 						literal := strings.ReplaceAll(value, `""`, `"`)
 						s.rememberSensitive(literal)
-						if len(s.hits) > previous && !s.projection {
-							s.plan.rememberLiteral(literal, kind)
-						}
 					}
 				}
 			}

@@ -18,13 +18,13 @@ import {
   previousRange,
   renderAgentSnapshotJson,
   renderAgentSnapshotMarkdown,
-  type AgentSnapshotKeyData,
   type AgentSnapshotPreviousInput,
-  type AgentSnapshotProviderGroup,
+  type ProviderSummary,
   type SnapshotTranslate,
 } from "@/lib/agent-snapshot"
-import type { AnalyticsFilter } from "@/lib/analytics"
-import { formatCost, formatFull } from "@/lib/format"
+import { screenMetrics } from "@/lib/agent-snapshot-text"
+import { FILTER_FIELDS, type AnalyticsFilter } from "@/lib/analytics"
+import { formatFull } from "@/lib/format"
 import { copyToClipboard } from "@/lib/utils"
 
 export interface AgentSnapshotProps {
@@ -34,7 +34,6 @@ export interface AgentSnapshotProps {
 }
 
 const NOT_REQUESTED: AgentSnapshotPreviousInput = { status: "not_requested" }
-const DIMENSIONS = ["provider", "model", "key", "name", "ua", "status"] as const
 const ACTION = "h-7 gap-1 px-2 text-xs"
 
 export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
@@ -46,71 +45,47 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
     [t]
   )
   const comparisonKey = useMemo(() => previousPeriodKey(stats.range, filter), [stats.range, filter])
-  const keyRef = useRef(comparisonKey)
-  keyRef.current = comparisonKey
-  const lastKeyRef = useRef(comparisonKey)
   const query = useMemo(() => buildPreviousPeriodQuery(stats.range, filter), [stats.range, filter])
   const priorRange = useMemo(() => previousRange(stats.range), [stats.range])
   const controllerRef = useRef<AbortController | null>(null)
-  const requestIdRef = useRef(0)
-  const [previous, setPrevious] = useState<AgentSnapshotPreviousInput>(NOT_REQUESTED)
+  const [period, setPeriod] = useState<{ key: string; previous: AgentSnapshotPreviousInput } | null>(null)
   const [open, setOpen] = useState(false)
   const [preview, setPreview] = useState(false)
   const [contributionsOpen, setContributionsOpen] = useState(false)
 
   useEffect(() => {
-    if (lastKeyRef.current === comparisonKey) return
-    lastKeyRef.current = comparisonKey
-    controllerRef.current?.abort()
-    controllerRef.current = null
-    requestIdRef.current += 1
-    setPrevious(NOT_REQUESTED)
+    setPeriod(null)
+    return () => controllerRef.current?.abort()
   }, [comparisonKey])
 
-  useEffect(() => () => {
-    controllerRef.current?.abort()
-    requestIdRef.current += 1
-  }, [])
-
-  const effectivePrevious = lastKeyRef.current === comparisonKey ? previous : NOT_REQUESTED
-  const data = useMemo(
-    () => buildAgentSnapshot({ stats, filter, view, previous: effectivePrevious }),
-    [stats, filter, view, effectivePrevious]
-  )
+  const previous = period?.key === comparisonKey ? period.previous : NOT_REQUESTED
+  const data = useMemo(() => buildAgentSnapshot({ stats, filter, view, previous }), [stats, filter, view, previous])
   const markdown = useMemo(() => renderAgentSnapshotMarkdown(data, translate), [data, translate])
   const json = useMemo(() => renderAgentSnapshotJson(data), [data])
 
-  const loadPrevious = useCallback(async () => {
+  const update = (previous: AgentSnapshotPreviousInput) => setPeriod({ key: comparisonKey, previous })
+  const loadPrevious = async () => {
     if (!query || !priorRange) return
-    const keyAtStart = comparisonKey
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
-    const requestId = ++requestIdRef.current
-    setPrevious({ status: "loading", range: priorRange })
+    update({ status: "loading", range: priorRange })
     try {
       const fetched = await getStats(query, controller.signal)
-      if (controller.signal.aborted || requestIdRef.current !== requestId || keyRef.current !== keyAtStart) return
-      if (fetched.range?.from !== priorRange.from || fetched.range?.to !== priorRange.to) {
-        setPrevious({ status: "failed", range: priorRange })
-        return
-      }
-      setPrevious({ status: "ready", stats: periodStats(fetched), range: priorRange })
+      if (controller.signal.aborted) return
+      const matches = fetched.range?.from === priorRange.from && fetched.range?.to === priorRange.to
+      update(matches ? { status: "ready", stats: periodStats(fetched), range: priorRange }
+        : { status: "failed", range: priorRange })
     } catch {
-      if (controller.signal.aborted || requestIdRef.current !== requestId || keyRef.current !== keyAtStart) return
-      // Never surface raw error text.
-      setPrevious({ status: "failed", range: priorRange })
+      if (!controller.signal.aborted) update({ status: "failed", range: priorRange })
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
     }
-  }, [comparisonKey, priorRange, query])
+  }
 
   const cancelPrevious = () => {
-    if (!priorRange) return
     controllerRef.current?.abort()
-    controllerRef.current = null
-    requestIdRef.current += 1
-    setPrevious({ status: "canceled", range: priorRange })
+    update({ status: "canceled", range: priorRange })
   }
 
   const copy = async (text: string) => {
@@ -122,77 +97,14 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
     }
   }
 
-  const k = data.keyData
-  const prev = data.previous
-  const prevKey = prev.keyData
-  const unknown = t("agentSnapshot.unknown")
-  const rate = (value: number | null) => value === null ? unknown : `${value.toFixed(1)}%`
-  const num = (value: number | null) => value === null ? unknown : String(value)
-  const signed = (value: number | null, digits: number) =>
-    value === null ? unknown : `${value > 0 ? "+" : ""}${value.toFixed(digits)}`
-  const cost = (key: AgentSnapshotKeyData) =>
-    key.mixedCurrency ? t("agentSnapshot.mixedCurrencyNoCost")
-      : key.cost === null || key.currency === null ? unknown
-      : `${formatCost(key.cost, key.currency)} (${key.currency})`
-  const providerText = (group: AgentSnapshotProviderGroup) => [
-    translate("agentSnapshot.providerAnonymous", { index: group.aliasIndex }),
-    `${t("agentSnapshot.metrics.total")} ${group.total}`,
-    `${t("agentSnapshot.metrics.finished")} ${group.finished}`,
-    `${t("agentSnapshot.metrics.failed")} ${group.failed}`,
-    `${t("agentSnapshot.metrics.successRate")} ${rate(group.successRate)}`,
-    `${t("agentSnapshot.metrics.totalTokens")} ${group.totalTokens}`,
-    `${t("agentSnapshot.metrics.firstChunkP95")} ${num(group.p95FirstChunkMs)}`,
-    `${t("agentSnapshot.metrics.totalRetries")} ${group.retries}`,
-    `${t("agentSnapshot.metrics.avgTps")} ${num(group.avgTps)}`,
-  ].join(" · ")
-  const metrics: [string, string][] = [
-    [t("agentSnapshot.metrics.total"), String(k.total)],
-    [t("agentSnapshot.metrics.finished"), String(k.finished)],
-    [t("agentSnapshot.metrics.success"), String(k.success)],
-    [t("agentSnapshot.metrics.failed"), String(k.failed)],
-    [t("agentSnapshot.metrics.running"), String(k.running)],
-    [t("agentSnapshot.metrics.successRate"), rate(k.successRate)],
-    [t("agentSnapshot.metrics.totalTokens"), String(k.totalTokens)],
-    [t("agentSnapshot.metrics.cacheHitRate"), rate(k.cacheHitRate)],
-    [t("agentSnapshot.metrics.totalRetries"), String(k.totalRetries)],
-    [t("agentSnapshot.metrics.avgRetries"), num(k.avgRetries)],
-    [t("agentSnapshot.metrics.cost"), cost(k)],
-    [t("agentSnapshot.metrics.firstChunkP95"), num(k.firstChunkMs.p95)],
-    [t("agentSnapshot.metrics.tpsAvg"), num(k.tps.avg)],
-  ]
-  const previousReady = prev.status === "ready" && prevKey !== null
+  const { previous: prev, contributions } = data
+  const display = screenMetrics(data, translate)
+  const { unknown, metrics, providerText } = display
+  const previousReady = prev.status === "ready" && prev.keyData !== null
   const isRetry = prev.status === "failed" || prev.status === "canceled"
 
-  const contributionSigned = (value: number | null, digits: number, suffix = "") =>
-    value === null ? unknown : `${value > 0 ? "+" : ""}${value.toFixed(digits)}${suffix}`
-  const contributions = data.contributions
-  const contributionDelta = (kind: "failed" | "tokens" | "cost", value: number | null) => {
-    if (value === null) return unknown
-    const digits = kind === "cost" ? 4 : 0
-    const text = contributionSigned(value, digits)
-    return kind === "cost" && contributions?.currency ? `${text} ${contributions.currency}` : text
-  }
-  const contributionItem = (
-    kind: "failed" | "tokens" | "cost",
-    item: { aliasIndex: number; delta: number; traffic?: number | null; rate?: number | null; rateDelta?: number | null }
-  ) => {
-    const showBreakdown = kind === "failed" && (item.traffic != null || item.rate != null)
-    return (
-      <span key={`${kind}_${item.aliasIndex}`} className="rounded border px-1 tabular-nums">
-        {translate("agentSnapshot.providerAnonymous", { index: item.aliasIndex })}{" "}
-        {contributionDelta(kind, item.delta)}
-        {showBreakdown && ` (${[
-          `${translate("analytics:contributions.traffic")} ${contributionSigned(item.traffic ?? null, 2)}`,
-          `${translate("analytics:contributions.rateEffect")} ${contributionSigned(item.rate ?? null, 2)}`,
-          `${translate("analytics:contributions.rateDelta")} ${contributionSigned(item.rateDelta ?? null, 1, "pp")}`,
-        ].join(" · ")})`}
-      </span>
-    )
-  }
   const providerList = (
-    groups: AgentSnapshotProviderGroup[],
-    omitted: number,
-    count: number,
+    { providerGroups: groups, providerGroupsOmitted: omitted, providerCount: count }: ProviderSummary,
     heading: string
   ) => (
     <section className="grid min-w-0 gap-1">
@@ -217,6 +129,13 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
       )}
     </section>
   )
+
+  const loading = prev.status === "loading"
+  const compareLabel = loading ? t("agentSnapshot.cancelPrevious")
+    : t(isRetry ? "agentSnapshot.retryPrevious" : "agentSnapshot.comparePrevious")
+  const previewLabel = t(preview ? "agentSnapshot.hidePreview" : "agentSnapshot.preview")
+  const CompareIcon = loading ? X : History
+  const PreviewIcon = preview ? EyeOff : Eye
 
   return (
     <Card className="min-w-0 gap-0 py-0">
@@ -253,36 +172,26 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
             <Button
               type="button" variant="ghost" size="sm" className={ACTION}
               aria-expanded={preview}
-              aria-label={t(preview ? "agentSnapshot.hidePreview" : "agentSnapshot.preview")}
-              onClick={() => setPreview((value) => !value)}
+              aria-label={previewLabel} onClick={() => setPreview((value) => !value)}
             >
-              {preview ? <EyeOff className="size-3.5" aria-hidden="true" /> : <Eye className="size-3.5" aria-hidden="true" />}
-              <span>{t(preview ? "agentSnapshot.hidePreview" : "agentSnapshot.preview")}</span>
+              <PreviewIcon className="size-3.5" aria-hidden="true" />
+              <span>{previewLabel}</span>
             </Button>
-            {prev.status === "loading" ? (
-              <>
-                <span role="status" className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                  {t("agentSnapshot.previousLoading")}
-                </span>
-                <Button
-                  type="button" variant="outline" size="sm" className={ACTION}
-                  aria-label={t("agentSnapshot.cancelPrevious")} onClick={cancelPrevious}
-                >
-                  <X className="size-3.5" aria-hidden="true" />
-                  <span>{t("agentSnapshot.cancelPrevious")}</span>
-                </Button>
-              </>
-            ) : (
-              <Button
-                type="button" variant="outline" size="sm" className={ACTION}
-                disabled={!query} aria-label={t(isRetry ? "agentSnapshot.retryPrevious" : "agentSnapshot.comparePrevious")}
-                onClick={() => void loadPrevious()}
-              >
-                <History className="size-3.5" aria-hidden="true" />
-                <span>{t(isRetry ? "agentSnapshot.retryPrevious" : "agentSnapshot.comparePrevious")}</span>
-              </Button>
+            {loading && (
+              <span role="status" className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                {t("agentSnapshot.previousLoading")}
+              </span>
             )}
+            <Button
+              type="button" variant="outline" size="sm" className={ACTION}
+              key={loading ? "cancel" : "compare"}
+              disabled={!loading && !query} aria-label={compareLabel}
+              onClick={loading ? cancelPrevious : loadPrevious}
+            >
+              <CompareIcon className="size-3.5" aria-hidden="true" />
+              <span>{compareLabel}</span>
+            </Button>
           </div>
         </div>
       </CardHeader>
@@ -309,32 +218,7 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
               {t("agentSnapshot.previous.previousLabel")}:{" "}
               {prev.range ? `${formatFull(prev.range.from)} – ${formatFull(prev.range.to)}` : unknown}
             </span>
-            <span>
-              {t("agentSnapshot.previous.total")} {prevKey.total}
-              {prev.comparison && ` (${signed(prev.comparison.totalDelta, 0)} / ${
-                prev.comparison.totalPct === null ? unknown : `${signed(prev.comparison.totalPct, 1)}%`
-              })`}
-            </span>
-            <span>{t("agentSnapshot.metrics.finished")} {prevKey.finished}</span>
-            <span>{t("agentSnapshot.metrics.failed")} {prevKey.failed}</span>
-            <span>
-              {t("agentSnapshot.previous.successRate")} {rate(prevKey.successRate)}
-              {prev.comparison && ` (${signed(prev.comparison.successRateDelta, 1)})`}
-            </span>
-            <span>
-              {t("agentSnapshot.previous.tokens")} {prevKey.totalTokens}
-              {prev.comparison && ` (${signed(prev.comparison.totalTokensDelta, 0)} / ${
-                prev.comparison.totalTokensPct === null ? unknown : `${signed(prev.comparison.totalTokensPct, 1)}%`
-              })`}
-            </span>
-            <span>
-              {t("agentSnapshot.previous.cost")} {cost(prevKey)}
-              {prev.comparison && ` (${signed(prev.comparison.costDelta, 4)})`}
-            </span>
-            <span>
-              {t("agentSnapshot.previous.p95FirstChunk")} {num(prevKey.firstChunkMs.p95)}
-              {prev.comparison && ` (${signed(prev.comparison.firstChunkP95Delta, 2)})`}
-            </span>
+            {display.previous?.map((row) => <span key={row}>{row}</span>)}
             {prev.truncated && (
               <span className="text-status-warning-ink">
                 {t("agentSnapshot.issueCodes.previousTruncated")}
@@ -373,7 +257,7 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
                 {t("agentSnapshot.filterCounts")} · {t("agentSnapshot.filterTotal", { count: data.filter.total })}
               </h4>
               <div className="flex flex-wrap gap-1">
-                {DIMENSIONS.map((dimension) => (
+                {FILTER_FIELDS.map((dimension) => (
                   <span key={dimension} className="rounded-md border px-1.5 py-0.5 text-[11px] tabular-nums">
                     {t(`agentSnapshot.dimensions.${dimension}` as never)}: {data.filter[dimension]}
                   </span>
@@ -384,7 +268,7 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
             <section className="grid min-w-0 gap-1">
               <h4 className="text-[11px] font-medium text-muted-foreground">{t("agentSnapshot.keyData")}</h4>
               <dl className="grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3 lg:grid-cols-4">
-                {metrics.map(([label, value]) => (
+                {metrics.map(({ label, value }) => (
                   <div key={label} className="flex min-w-0 items-baseline gap-1 text-[11px]">
                     <dt className="truncate text-muted-foreground">{label}</dt>
                     <dd className="reading ml-auto truncate font-medium tabular-nums">{value}</dd>
@@ -393,11 +277,8 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
               </dl>
             </section>
 
-            {providerList(data.providerGroups, data.providerGroupsOmitted, data.providerCount, t("agentSnapshot.providers"))}
-
-            {previousReady && providerList(
-              prev.providerGroups, prev.providerGroupsOmitted, prev.providerCount, t("agentSnapshot.previous.providers")
-            )}
+            {providerList(data, t("agentSnapshot.providers"))}
+            {previousReady && providerList(prev, t("agentSnapshot.previous.providers"))}
 
             {previousReady && contributions && (
               <Collapsible
@@ -410,74 +291,36 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
                 </CollapsibleTrigger>
                 <CollapsibleContent>
                   <div className="grid min-w-0 gap-1.5 border-t px-2 py-1.5 text-[11px]">
-                  {(["failed", "tokens", "cost"] as const).map((kind) => {
-                    const metric = kind === "failed" ? contributions.failed
-                      : kind === "tokens" ? contributions.tokens : contributions.cost
-                    const label = translate(`analytics:contributions.metrics.${kind}`)
-                    if (metric.reason !== null) {
-                      return (
-                        <p key={kind} className="min-w-0 break-words text-muted-foreground">
-                          {label}: {translate(`analytics:contributions.reasons.${metric.reason}`)}
-                        </p>
-                      )
-                    }
-                    const hasOther = metric.otherDelta !== null && metric.otherDelta !== 0
-                    return (
+                    {display.contributions(contributions).map(({ kind, label, total, reason, parts }) => reason !== null ? (
+                      <p key={kind} className="min-w-0 break-words text-muted-foreground">{label}: {reason}</p>
+                    ) : (
                       <section key={kind} className="grid min-w-0 gap-0.5">
                         <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
                           <span className="font-medium">{label}</span>
-                          <span className="text-muted-foreground">
-                            {translate("analytics:contributions.totalDelta")}
-                          </span>
-                          <span className="tabular-nums">
-                            {contributionDelta(kind, metric.totalDelta)}
-                          </span>
+                          <span className="text-muted-foreground">{translate("analytics:contributions.totalDelta")}</span>
+                          <span className="tabular-nums">{total}</span>
                         </div>
-                        {metric.increases.length > 0 && (
-                          <div className="flex min-w-0 flex-wrap items-center gap-1">
-                            <span className="text-muted-foreground">
-                              {translate("analytics:contributions.increase")}
-                            </span>
-                            {metric.increases.map((item) => contributionItem(kind, item))}
+                        {parts.map((part) => (
+                          <div key={part.label} className="flex min-w-0 flex-wrap items-center gap-1">
+                            <span className="text-muted-foreground">{part.label}</span>
+                            {part.items.map((item) => (
+                              <span key={item} className="rounded border px-1 tabular-nums">{item}</span>
+                            ))}
                           </div>
-                        )}
-                        {metric.decreases.length > 0 && (
-                          <div className="flex min-w-0 flex-wrap items-center gap-1">
-                            <span className="text-muted-foreground">
-                              {translate("analytics:contributions.decrease")}
-                            </span>
-                            {metric.decreases.map((item) => contributionItem(kind, item))}
-                          </div>
-                        )}
-                        {hasOther && (
-                          <div className="flex min-w-0 flex-wrap items-center gap-1">
-                            <span className="text-muted-foreground">
-                              {translate("analytics:contributions.other")}
-                            </span>
-                            <span className="rounded border px-1 tabular-nums">
-                              {contributionDelta(kind, metric.otherDelta)}
-                            </span>
-                          </div>
-                        )}
-                        {metric.increases.length === 0 && metric.decreases.length === 0 && !hasOther && (
-                          <p className="text-muted-foreground">
-                            {translate("analytics:contributions.noChange")}
-                          </p>
-                        )}
+                        ))}
+                        {!parts.length && <p className="text-muted-foreground">{translate("analytics:contributions.noChange")}</p>}
                         {kind === "failed" && contributions.failedSplitReason !== null && (
                           <p className="min-w-0 break-words text-status-warning-ink">
                             {translate("analytics:contributions.missingDenominator")}
                           </p>
                         )}
                       </section>
-                    )
-                  })}
-                  <p className="min-w-0 break-words text-muted-foreground">
-                    {translate("analytics:contributions.note", {
-                      omitted: contributions.omittedProviders,
-                      unmatched: contributions.unmatchedProviders,
-                    })}
-                  </p>
+                    ))}
+                    <p className="min-w-0 break-words text-muted-foreground">
+                      {translate("analytics:contributions.note", {
+                        omitted: contributions.omittedProviders, unmatched: contributions.unmatchedProviders,
+                      })}
+                    </p>
                   </div>
                 </CollapsibleContent>
               </Collapsible>
@@ -514,5 +357,3 @@ export function AgentSnapshot({ stats, filter, view }: AgentSnapshotProps) {
     </Card>
   )
 }
-
-export default AgentSnapshot

@@ -35,7 +35,7 @@ func TestPrivacySparseIdentifiers(t *testing.T) {
 	} {
 		text := filler + " API Key: " + key + ". " + tc.before + tc.value + tc.after + filler + " " + key
 		p := e.Match(1, "m")
-		out := credentialProjection(t, p, contextPayload(t, text))
+		out := projectJSON(t, p, contextPayload(t, text))
 		hits := credentialDisplayHits(t, p, text, "content")
 		if !slices.ContainsFunc(hits, func(h match) bool { return h.kind == tc.kind && text[h.start:h.end] == tc.value }) || bytes.Contains(out, []byte(tc.value)) || bytes.Contains(out, []byte(key)) {
 			t.Errorf("missed %s %q, hits=%v", tc.kind, tc.before, hits)
@@ -87,7 +87,7 @@ func TestPrivacySparseKeyBoundaries(t *testing.T) {
 		if !slices.Equal(hits, credentialDisplayHits(t, p, text, "text")) {
 			t.Errorf("display field scans disagree for %.40q", tc.text)
 		}
-		out := gjson.GetBytes(credentialProjection(t, p, contextPayload(t, text)), "content").Str
+		out := gjson.GetBytes(projectJSON(t, p, contextPayload(t, text)), "content").Str
 		if tc.value == "" {
 			if len(hits) != 0 || out != text {
 				t.Errorf("unexpected display mask %.40q", tc.text)
@@ -111,7 +111,7 @@ func TestPrivacySparsePolicyAndLimits(t *testing.T) {
 		raw := contextPayload(t, text)
 		p := e.Match(1, "m")
 		checkCredentialRequestUnchanged(t, p, raw)
-		if !bytes.Contains(credentialProjection(t, p, raw), []byte("[REDACTED]")) {
+		if !bytes.Contains(projectJSON(t, p, raw), []byte("[REDACTED]")) {
 			t.Fatal("missing display hit")
 		}
 		raw = contextPayload(t, text+"\nhttps://example.test/?api_key="+v)
@@ -146,7 +146,7 @@ func TestPrivacySparseAssignments(t *testing.T) {
 		p := e.Match(1, "m")
 		text := fill + tc.text
 		hits := merged(credentialDisplayHits(t, p, text, "content"))
-		out := credentialProjection(t, p, contextPayload(t, text))
+		out := projectJSON(t, p, contextPayload(t, text))
 		for _, v := range tc.values {
 			if !slices.ContainsFunc(hits, func(h match) bool { return text[h.start:h.end] == v }) || bytes.Contains(out, []byte(v)) {
 				t.Errorf("missed assignment %q: %v", v, hits)
@@ -181,7 +181,7 @@ func TestPrivacyAPIKeyCandidateOverlap(t *testing.T) {
 		for _, size := range []int{0, 4096, 4097} {
 			text := strings.Repeat(" ", size) + tc.text
 			p := e.Match(1, "m")
-			out := credentialProjection(t, p, contextPayload(t, text))
+			out := projectJSON(t, p, contextPayload(t, text))
 			hits := credentialDisplayHits(t, p, text, "content")
 			counts := map[string]int{}
 			for _, hit := range hits {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,9 +23,7 @@ func (s discoverySource) Fetch(context.Context) (*modelmeta.Catalog, error) {
 
 func TestWarmDiscoveryUsesConfiguredSources(t *testing.T) {
 	db, err := models.OpenSQLite(t.TempDir()+"/catalog.db", false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	prev := models.DB
 	models.DB = db
 	t.Cleanup(func() {
@@ -32,33 +31,27 @@ func TestWarmDiscoveryUsesConfiguredSources(t *testing.T) {
 		sqlDB, _ := db.DB()
 		sqlDB.Close()
 	})
-	if err := db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}))
 	t.Setenv("LLMIO_DISCOVERY_AUTO", "true")
 	ctx := t.Context()
 	cfg := models.Config{Key: models.KeyModelAutofillPolicy}
 	fetch := make(chan string, 4)
 	manager := modelmeta.NewManager(discoverySource{modelmeta.SourceModelsDev, fetch}, discoverySource{modelmeta.SourceLiteLLM, fetch})
-	for _, value := range []string{`{"enabled":false}`, `oops`, `null`, `{"enabled":true,"sources":["vercel"]}`} {
+	checkPolicy := func(value string, want ...string) {
+		t.Helper()
 		cfg.Value = value
-		if err := db.Save(&cfg).Error; err != nil {
-			t.Fatal(err)
-		}
-		if discoveryPolicy(ctx).Enabled {
-			t.Fatalf("expected no automatic downloads: %s", value)
+		requireNoError(t, db.Save(&cfg).Error)
+		if p := discoveryPolicy(ctx); p.Enabled != (len(want) > 0) || !slices.Equal(p.Sources, want) {
+			t.Fatalf("policy %s: %+v, want sources %v", value, p, want)
 		}
 	}
-	cfg.Value = `{"enabled":true,"sources":["litellm","huggingface"]}`
-	if err := db.Save(&cfg).Error; err != nil {
-		t.Fatal(err)
+	for _, value := range []string{`{"enabled":false}`, `oops`, `null`, `{"enabled":true,"sources":["vercel"]}`} {
+		checkPolicy(value)
 	}
-	if p := discoveryPolicy(ctx); !p.Enabled || len(p.Sources) != 1 || p.Sources[0] != modelmeta.SourceLiteLLM {
-		t.Fatal(p)
-	}
-	if err := db.Create(&models.ModelWithProvider{Status: new(true)}).Error; err != nil {
-		t.Fatal(err)
-	}
+	checkPolicy(`{"enabled":true}`, modelmeta.SourceModelsDev, modelmeta.SourceLiteLLM)
+	checkPolicy(`{"enabled":true,"sources":["vercel"," litellm ","models.dev"]}`, modelmeta.SourceLiteLLM, modelmeta.SourceModelsDev)
+	checkPolicy(`{"enabled":true,"sources":["litellm","huggingface"]}`, modelmeta.SourceLiteLLM)
+	requireNoError(t, db.Create(&models.ModelWithProvider{Status: new(true)}).Error)
 	warmDiscovery(ctx, manager)
 	select {
 	case src := <-fetch:

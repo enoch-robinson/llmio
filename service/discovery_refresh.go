@@ -23,18 +23,21 @@ func discoveryPolicy(ctx context.Context) models.ModelAutofillPolicy {
 	if err != nil || config.Value == "" || json.Unmarshal([]byte(config.Value), &p) != nil || !p.Enabled {
 		return models.ModelAutofillPolicy{}
 	}
-	if len(p.Sources) == 0 {
-		p.Sources = modelmeta.DefaultSources
+	sources := p.Sources
+	if len(sources) == 0 {
+		sources = modelmeta.DefaultSources
 	}
-	var sources []string
-	for _, name := range p.Sources {
-		name = strings.TrimSpace(name)
-		switch name {
+	p.Sources = p.Sources[:0]
+	for _, source := range sources {
+		switch name := strings.TrimSpace(source); name {
 		case modelmeta.SourceModelsDev, modelmeta.SourceLiteLLM:
-			sources = append(sources, name)
+			p.Sources = append(p.Sources, name)
 		}
 	}
-	p.Sources, p.Enabled = sources, len(sources) > 0
+	if len(p.Sources) == 0 {
+		p.Sources = nil
+		p.Enabled = false
+	}
 	return p
 }
 

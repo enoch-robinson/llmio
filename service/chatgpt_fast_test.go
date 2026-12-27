@@ -10,9 +10,7 @@ import (
 
 func TestChatGPTFastStats(t *testing.T) {
 	db := setupChatGPTSetupDB(t)
-	if err := db.AutoMigrate(&models.ChatLog{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.AutoMigrate(&models.ChatLog{}))
 	now := time.Date(2026, 1, 15, 12, 30, 0, 0, time.UTC)
 	row := func(age time.Duration, notes string, ms int) models.ChatLog {
 		return models.ChatLog{
@@ -35,9 +33,7 @@ func TestChatGPTFastStats(t *testing.T) {
 	rows[3].UpstreamStyle = consts.StyleOpenAI
 	rows[4].Status = consts.StatusRunning
 	rows[5].Status = consts.StatusError
-	if err := db.Create(&rows).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&rows).Error)
 	want := FastStats{Requests: 6, FastRequests: 5, Verified: 2, Downgraded: 1, FastTokens: 9,
 		FastFirstMS: 30, FastTPS: 15, StandardFirstMS: 100, StandardTPS: 50}
 	if got, err := ChatGPTFastStats(t.Context(), now.Add(-48*h), now); err != nil || got != want {

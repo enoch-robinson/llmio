@@ -21,39 +21,27 @@ func (p *Plan) expand(text string) (string, error) {
 	}
 	var b strings.Builder
 	for {
-		i := strings.Index(text, Prefix)
-		if i < 0 {
+		start, tag := nextTag(text)
+		if tag == "" {
 			break
 		}
-		b.WriteString(text[:i])
-		text = text[i:]
-		j := strings.Index(text[:min(len(text), maxTagScan)], "]]")
-		if j < 0 {
-			b.WriteString(Prefix)
-			text = text[len(Prefix):]
-			continue
-		}
-		j += 2
-		if v, ok := p.active[text[:j]]; ok {
+		b.WriteString(text[:start])
+		if v, ok := p.active[tag]; ok {
 			if b.Len()+len(v.Value) > maxBody {
 				return "", Limit
 			}
 			b.WriteString(v.Value)
 			p.Restored++
-			text = text[j:]
-			continue
+		} else {
+			// An unfinished lookalike must not swallow a nested active tag.
+			if next := strings.Index(tag[len(Prefix):], Prefix); next >= 0 {
+				tag = tag[:len(Prefix)+next]
+			} else {
+				p.Missing++
+			}
+			b.WriteString(tag)
 		}
-		// Preserve unknown text without letting an unfinished lookalike
-		// swallow a complete active tag nested before its first "]]".
-		if next := strings.Index(text[len(Prefix):j], Prefix); next >= 0 {
-			next += len(Prefix)
-			b.WriteString(text[:next])
-			text = text[next:]
-			continue
-		}
-		b.WriteString(text[:j])
-		p.Missing++
-		text = text[j:]
+		text = text[start+len(tag):]
 	}
 	b.WriteString(text)
 	if b.Len() > maxBody {
@@ -88,8 +76,7 @@ func (r *restorer) set(v gjson.Result, s string) {
 		r.err = Limit
 		return
 	}
-	b, _ := json.Marshal(s)
-	r.edits = append(r.edits, patch{v.Index, v.Index + len(v.Raw), b})
+	r.edits = append(r.edits, stringPatch(v, s))
 }
 func (r *restorer) text(v gjson.Result, stream *Stream, lane string, terminal bool) {
 	if v.Type != gjson.String || r.err != nil {
@@ -126,12 +113,17 @@ func (r *restorer) tool(name, path string, v gjson.Result, level int) {
 				return false
 			}
 			seen[key] = true
-			key = strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
-			r.tool(name, path+"/"+key, x, level+1)
+			r.tool(name, path+"/"+pointerToken(key), x, level+1)
 			return r.err == nil
 		})
 	}
 }
+func (r *restorer) function(f gjson.Result, s *Stream, lane string) {
+	if f.Exists() {
+		r.args(f.Get("arguments"), f.Get("name").Str, s, lane)
+	}
+}
+
 func (r *restorer) args(v gjson.Result, name string, s *Stream, lane string) {
 	if r.err != nil || !r.plan.toolsEnabled() {
 		return
@@ -211,6 +203,14 @@ func (p *Plan) toolsEnabled() bool {
 	return true
 }
 func idx(x gjson.Result) string { return strconv.FormatInt(x.Int(), 10) }
+
+func laneIndex(item, position gjson.Result) string {
+	if index := item.Get("index"); index.Exists() {
+		return idx(index)
+	}
+	return idx(position)
+}
+
 func (r *restorer) block(v gjson.Result, lane string, stream *Stream) {
 	switch v.Get("type").Str {
 	case "text", "output_text", "text_delta":
@@ -227,7 +227,7 @@ func (r *restorer) block(v gjson.Result, lane string, stream *Stream) {
 		}
 		r.args(v.Get("input"), v.Get("name").Str, nil, lane)
 	case "function_call":
-		r.args(v.Get("arguments"), v.Get("name").Str, nil, lane)
+		r.function(v, nil, lane)
 	case "message":
 		v.Get("content").ForEach(func(i, b gjson.Result) bool { r.block(b, lane+"/"+idx(i), nil); return true })
 	}
@@ -252,15 +252,8 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 		}
 	}
 	root.Get("choices").ForEach(func(i, ch gjson.Result) bool {
-		index := ch.Get("index")
-		if !index.Exists() {
-			index = i
-		}
-		lane := "c" + idx(index)
-		d := ch.Get("delta")
-		if !d.Exists() {
-			d = ch.Get("message")
-		}
+		lane := "c" + laneIndex(ch, i)
+		d := choiceDelta(ch)
 		terminal := s != nil && ch.Get("finish_reason").Type != gjson.Null
 		r.text(d.Get("content"), s, lane, terminal)
 		r.text(d.Get("refusal"), s, lane+"r", terminal)
@@ -271,22 +264,14 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 			}
 		}
 		d.Get("tool_calls").ForEach(func(k, t gjson.Result) bool {
-			f := t.Get("function")
-			index := t.Get("index")
-			if !index.Exists() {
-				index = k
-			}
-			r.args(f.Get("arguments"), f.Get("name").Str, s, lane+"t"+idx(index))
+			r.function(t.Get("function"), s, lane+"t"+laneIndex(t, k))
 			return true
 		})
-		f := d.Get("function_call")
-		if f.Exists() {
-			r.args(f.Get("arguments"), f.Get("name").Str, s, lane+"f")
-		}
+		r.function(d.Get("function_call"), s, lane+"f")
 		return true
 	})
 	lane := "b" + idx(root.Get("index"))
-	switch root.Get("type").Str {
+	switch kind := root.Get("type").Str; kind {
 	case "content_block_stop":
 		if s != nil {
 			if s.args[lane] != nil {
@@ -299,7 +284,7 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 			if len(s.args) > 0 {
 				return nil, BadResponse
 			}
-			r.err = s.flushTails()
+			r.err = s.flushLanes("")
 		}
 	case "content_block_start":
 		r.block(root.Get("content_block"), lane, s)
@@ -310,23 +295,21 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 		} else {
 			r.block(d, lane, s)
 		}
-	case "response.output_text.delta", "response.refusal.delta":
-		l := "r" + idx(root.Get("output_index")) + ":" + idx(root.Get("content_index"))
-		if root.Get("type").Str == "response.refusal.delta" {
-			l += "r"
-		}
-		r.text(root.Get("delta"), s, l, false)
-	case "response.output_text.done", "response.refusal.done":
-		l := "r" + idx(root.Get("output_index")) + ":" + idx(root.Get("content_index"))
+	case "response.output_text.delta", "response.refusal.delta", "response.output_text.done", "response.refusal.done":
+		lane := "r" + idx(root.Get("output_index")) + ":" + idx(root.Get("content_index"))
 		field := "text"
-		if root.Get("type").Str == "response.refusal.done" {
-			l += "r"
+		if strings.HasPrefix(kind, "response.refusal.") {
+			lane += "r"
 			field = "refusal"
 		}
-		if s != nil {
-			r.err = s.flushLane(l)
+		if strings.HasSuffix(kind, ".delta") {
+			r.text(root.Get("delta"), s, lane, false)
+		} else {
+			if s != nil {
+				r.err = s.flushLane(lane)
+			}
+			r.text(root.Get(field), nil, "", false)
 		}
-		r.text(root.Get(field), nil, "", false)
 	case "response.output_item.added":
 		if s != nil {
 			if len(root.Get("item.name").Str) > 256 {
@@ -374,24 +357,20 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 		return true
 	})
 	root.Get("candidates").ForEach(func(i, c gjson.Result) bool {
-		n := c.Get("index")
-		if !n.Exists() {
-			n = i
-		}
+		prefix := "g" + laneIndex(c, i) + ":"
 		terminal := s != nil && c.Get("finishReason").Str != ""
 		c.Get("content.parts").ForEach(func(j, part gjson.Result) bool {
 			if part.Get("thought").Bool() || part.Get("thoughtSignature").Exists() {
 				return true
 			}
-			lane := "g" + idx(n) + ":" + idx(j)
+			lane := prefix + idx(j)
 			r.text(part.Get("text"), s, lane, terminal)
 			r.args(part.Get("functionCall.args"), part.Get("functionCall.name").Str, nil, "")
 			return true
 		})
 		if terminal && r.err == nil {
-			if r.err = s.flushLanes("g" + idx(n) + ":"); r.err != nil {
-				return false
-			}
+			r.err = s.flushLanes(prefix)
+			return r.err == nil
 		}
 		return true
 	})
@@ -410,7 +389,8 @@ func (r *restorer) json(raw []byte, s *Stream) ([]byte, error) {
 type Stream struct {
 	plan                *Plan
 	dst                 io.Writer
-	line, frame         []byte
+	frame               []byte
+	lineStart           int
 	tails, names, items map[string]string
 	tools               toolBindings
 	done, pendingCR     bool
@@ -541,58 +521,57 @@ func (s *Stream) flushLanes(prefix string) error {
 	return nil
 }
 
-func (s *Stream) flushTails() error { return s.flushLanes("") }
-func (s *Stream) endLine() error {
-	blank := bytes.Equal(s.line, []byte("\n")) || bytes.Equal(s.line, []byte("\r")) || bytes.Equal(s.line, []byte("\r\n"))
-	s.frame = append(s.frame, s.line...)
-	s.line = s.line[:0]
-	if blank {
-		if err := s.emit(); err != nil {
-			return err
-		}
-		s.frame = s.frame[:0]
+func (s *Stream) finishEvents() error {
+	if s.events == 0 || len(s.args) > 0 {
+		return BadResponse
 	}
+	return s.flushLanes("")
+}
+
+func splitSSELine(data []byte) (line, rest []byte) {
+	i := bytes.IndexAny(data, "\r\n")
+	if i < 0 {
+		return data, nil
+	}
+	n := i + 1
+	if data[i] == '\r' && n < len(data) && data[n] == '\n' {
+		n++
+	}
+	return data[:n], data[n:]
+}
+
+func (s *Stream) endLine() error {
+	first := s.frame[s.lineStart]
+	s.lineStart = len(s.frame)
+	if first != '\r' && first != '\n' {
+		return nil
+	}
+	if err := s.emit(); err != nil {
+		return err
+	}
+	s.frame = s.frame[:0]
+	s.lineStart = 0
 	return nil
 }
+
 func (s *Stream) Write(data []byte) (int, error) {
 	n := len(data)
 	for len(data) > 0 {
+		var part []byte
 		if s.pendingCR {
 			s.pendingCR = false
 			if data[0] == '\n' {
-				if len(s.frame)+len(s.line) >= 1<<20 {
-					return 0, Limit
-				}
-				s.line = append(s.line, '\n')
-				data = data[1:]
+				part, data = data[:1], data[1:]
 			}
-			if err := s.endLine(); err != nil {
-				return 0, err
-			}
-			continue
+		} else {
+			part, data = splitSSELine(data)
+			s.pendingCR = len(data) == 0 && part[len(part)-1] == '\r'
 		}
-		i := bytes.IndexAny(data, "\r\n")
-		if i < 0 {
-			if len(s.frame)+len(s.line)+len(data)-1 >= 1<<20 {
-				return 0, Limit
-			}
-			s.line = append(s.line, data...)
-			break
-		}
-		k := i + 1
-		if data[i] == '\r' {
-			if i+1 < len(data) && data[i+1] == '\n' {
-				k++
-			} else if i+1 == len(data) {
-				s.pendingCR = true
-			}
-		}
-		if len(s.frame)+len(s.line)+k-1 >= 1<<20 {
+		if len(part) > 1<<20-len(s.frame) {
 			return 0, Limit
 		}
-		s.line = append(s.line, data[:k]...)
-		data = data[k:]
-		if s.pendingCR {
+		s.frame = append(s.frame, part...)
+		if s.pendingCR || data == nil {
 			break
 		}
 		if err := s.endLine(); err != nil {
@@ -601,23 +580,15 @@ func (s *Stream) Write(data []byte) (int, error) {
 	}
 	return n, nil
 }
+
 func (s *Stream) emit() error {
 	var data, other []byte
 	var multi bool
 	frame := s.frame
 	for len(frame) > 0 {
-		i := bytes.IndexAny(frame, "\r\n")
-		line := frame
-		if i < 0 {
-			frame = nil
-		} else {
-			line = frame[:i]
-			if frame[i] == '\r' && i+1 < len(frame) && frame[i+1] == '\n' {
-				frame = frame[i+2:]
-			} else {
-				frame = frame[i+1:]
-			}
-		}
+		line, rest := splitSSELine(frame)
+		frame = rest
+		line = bytes.TrimRight(line, "\r\n")
 		if b, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			if data != nil {
 				if !multi {
@@ -644,10 +615,7 @@ func (s *Stream) emit() error {
 	}
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
 		if len(data) > 0 {
-			if s.events == 0 || len(s.args) > 0 {
-				return BadResponse
-			}
-			if err := s.flushTails(); err != nil {
+			if err := s.finishEvents(); err != nil {
 				return err
 			}
 			s.done = true
@@ -690,10 +658,10 @@ func (s *Stream) Finish() error {
 			return err
 		}
 	}
-	if s.events == 0 || len(s.line) > 0 || len(s.frame) > 0 || len(s.args) > 0 {
+	if len(s.frame) > 0 {
 		return BadResponse
 	}
-	return s.flushTails()
+	return s.finishEvents()
 }
 
 // JSON consumers disagree about duplicate fields (notably tool names).

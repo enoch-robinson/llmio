@@ -50,6 +50,21 @@ func (r discoveryRoute) capabilityMask() int {
 	return mask
 }
 
+func modelAccess(ctx context.Context) (bool, []string, error) {
+	all, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
+	if !ok {
+		return false, nil, errors.New("missing model authorization")
+	}
+	if all {
+		return true, nil, nil
+	}
+	allowed, ok := ctx.Value(consts.ContextKeyAllowModels).([]string)
+	if !ok {
+		return false, nil, errors.New("missing allowed models")
+	}
+	return false, allowed, nil
+}
+
 // subscriptionAllowed 判断请求上下文对应的 API Key 是否能使用 ChatGPT 订阅模型。
 // 管理员 Token 和未配置 Token 的访问只设置 AllowAllModel、没有 AuthKeyID，仍被
 // 禁止；全模型 API Key（AllowAllModel=true 且 AuthKeyID 非零）与显式授权了该模型
@@ -59,33 +74,22 @@ func subscriptionAllowed(ctx context.Context, model string) bool {
 	if authKeyID == 0 {
 		return false
 	}
-	all, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
-	if !ok {
-		return false
-	}
-	if all {
-		return true
-	}
-	allowed, ok := ctx.Value(consts.ContextKeyAllowModels).([]string)
-	return ok && slices.Contains(allowed, model)
+	all, allowed, err := modelAccess(ctx)
+	return err == nil && (all || slices.Contains(allowed, model))
 }
 
 // Both the public metadata API and the console's name-only catalog must
 // filter the same live routes, including the current SIWC authorization.
 func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
-	all, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
-	if !ok {
-		return nil, errors.New("missing model authorization")
+	all, allowed, err := modelAccess(ctx)
+	if err != nil {
+		return nil, err
 	}
 	// 名称没有唯一索引。与 loadProvidersWithMeta 的 First 一致，在过滤上游
 	// 之前取同名的首条存活记录，避免暴露无法路由的同名模型或产生重复游标。
 	db := models.DB.WithContext(ctx)
 	visible := db.Model(&models.Model{}).Select("MIN(id)").Where("name <> ''").Group("name")
 	if !all {
-		allowed, ok := ctx.Value(consts.ContextKeyAllowModels).([]string)
-		if !ok {
-			return nil, errors.New("missing allowed models")
-		}
 		visible = visible.Where("name IN ?", allowed)
 	}
 	if name != "" {
@@ -96,9 +100,11 @@ func discoveryQuery(ctx context.Context, name string) (*gorm.DB, error) {
 		Joins("JOIN providers AS p ON p.id = mp.provider_id AND p.deleted_at IS NULL").
 		Where("mp.status = ? AND mp.weight > 0", true)
 	authKeyID, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
-	if authKeyID == 0 || chatgpt.Default == nil {
-		q = q.Where("p.type <> ?", consts.StyleChatGPT)
-	} else if s := chatgpt.Default.Status(); !s.CatalogAvailable() || len(s.Models) == 0 {
+	var s chatgpt.Status
+	if authKeyID != 0 {
+		s = chatgpt.Default.Status()
+	}
+	if len(s.Models) == 0 || !s.CatalogAvailable() {
 		q = q.Where("p.type <> ?", consts.StyleChatGPT)
 	} else {
 		ids := make([]string, 0, len(s.Models))
@@ -189,6 +195,8 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 	// 工具/图片/结构化请求先过滤能力再优先直连。只声明一条关联能同时满足
 	// 的组合，优先保留 Agent 必需的工具，再考虑视觉和结构化输出。
 	var best int
+	var common discoveryIntersection
+	directOnly := direct && (first.PreferDirect == nil || *first.PreferDirect)
 	anthropicStructured := true
 	for _, r := range routes {
 		if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
@@ -198,7 +206,7 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 			// BeforerAnthropic 对 tools 同时要求 structured_output。单独的
 			// output_config.format 不参与过滤，因此按默认候选池取交集。
 			r.ToolCall = r.ToolCall && r.StructuredOutput
-			if !direct || r.ProviderType == style || (first.PreferDirect != nil && !*first.PreferDirect) {
+			if !directOnly || r.ProviderType == style {
 				anthropicStructured = anthropicStructured && r.StructuredOutput
 			}
 		}
@@ -207,79 +215,77 @@ func aggregateDiscovery(routes []discoveryRoute, style string, manager *modelmet
 			best = score
 			m.ToolCall, m.Image, m.StructuredOutput = r.ToolCall, r.Image, r.StructuredOutput
 		}
+		if !policy.Enabled {
+			continue
+		}
+		// 订阅目录只确认身份，未知项仍参与交集，避免借用其他候选的能力。
+		var e modelmeta.Entry
+		if r.ProviderType != consts.StyleChatGPT {
+			e, _ = manager.LookupDiscovery(modelmeta.Query{
+				ProviderType: r.ProviderType, ProviderModel: r.ProviderModel, ProviderConfig: r.ProviderConfig,
+			}, policy)
+		}
+		// 互转不能保证透传 PDF 文档和推理参数，不能照搬上游原生能力。
+		if r.ProviderType != style {
+			e.Reasoning, e.PDF = nil, nil
+			e.ReasoningEfforts, e.DefaultReasoningEffort = nil, ""
+		}
+		common.add(&e)
 	}
 	if style == consts.StyleAnthropic {
 		m.StructuredOutput = anthropicStructured
 	}
-	var entries []modelmeta.Entry
-	if policy.Enabled {
-		for _, r := range routes {
-			// 订阅目录只确认模型身份。即使同名且 base_url 命中公共 API，
-			// 也不能据此推断订阅限额或推理档位。保留管理员填写的 Discovery；
-			// 未知项仍参与交集，避免借用其他候选的能力。
-			if r.ProviderType == consts.StyleChatGPT {
-				entries = append(entries, modelmeta.Entry{})
-				continue
-			}
-			// 公共目录合并端点，但仅支持 Responses 的关联不参与 Chat
-			// 调度，也不能限制 Chat 的上下文或推理能力。
-			if style == consts.StyleOpenAI && r.ProviderType == consts.StyleOpenAIRes {
-				continue
-			}
-			e, _ := manager.LookupDiscovery(modelmeta.Query{
-				ProviderType: r.ProviderType, ProviderModel: r.ProviderModel, ProviderConfig: r.ProviderConfig,
-			}, policy)
-			// 互转不能保证透传 PDF 文档和推理参数，不能照搬上游原生能力。
-			if r.ProviderType != style {
-				e.Reasoning, e.PDF = nil, nil
-				e.ReasoningEfforts, e.DefaultReasoningEffort = nil, ""
-			}
-			entries = append(entries, e)
-		}
-	}
-	applyDiscoveryMetadata(&m.ModelDiscovery, entries)
+	common.apply(&m.ModelDiscovery)
 	return m
 }
 
-// 自动声明取所有候选（含备用）的安全交集。未知限制不能当成无限；
+type discoveryIntersection struct {
+	modelmeta.Entry
+	initialized bool
+}
+
+// 自动声明取所有候选（含备用）的安全交集。未知限制不能当成无限。
+func (c *discoveryIntersection) add(e *modelmeta.Entry) {
+	if !c.initialized {
+		c.Entry = *e
+		c.ReasoningEfforts = slices.Clone(e.ReasoningEfforts)
+		c.initialized = true
+		return
+	}
+	c.ContextLimit = min(c.ContextLimit, e.ContextLimit)
+	c.OutputLimit = min(c.OutputLimit, e.OutputLimit)
+	c.Reasoning = commonSupport(c.Reasoning, e.Reasoning)
+	c.PDF = commonSupport(c.PDF, e.PDF)
+	c.ReasoningEfforts = slices.DeleteFunc(c.ReasoningEfforts, func(level string) bool {
+		return !slices.Contains(e.ReasoningEfforts, level)
+	})
+	if c.DefaultReasoningEffort != e.DefaultReasoningEffort {
+		c.DefaultReasoningEffort = ""
+	}
+}
+
 // 显式覆盖只针对已填写的字段，绝不从目录复制价格、上游 ID 或任意字符串。
-func applyDiscoveryMetadata(d *models.ModelDiscovery, entries []modelmeta.Entry) {
-	if len(entries) > 0 {
-		contextLimit, outputLimit := entries[0].ContextLimit, entries[0].OutputLimit
-		reasoning, pdf := entries[0].Reasoning, entries[0].PDF
-		efforts := slices.Clone(entries[0].ReasoningEfforts)
-		def := entries[0].DefaultReasoningEffort
-		for _, e := range entries[1:] {
-			contextLimit, outputLimit = min(contextLimit, e.ContextLimit), min(outputLimit, e.OutputLimit)
-			reasoning, pdf = commonSupport(reasoning, e.Reasoning), commonSupport(pdf, e.PDF)
-			efforts = slices.DeleteFunc(efforts, func(level string) bool {
-				return !slices.Contains(e.ReasoningEfforts, level)
-			})
-			if def != e.DefaultReasoningEffort {
-				def = ""
+func (common *discoveryIntersection) apply(d *models.ModelDiscovery) {
+	if d.ContextLimit == 0 && common.ContextLimit > 0 && common.ContextLimit <= 100_000_000 {
+		d.ContextLimit = common.ContextLimit
+	}
+	if d.OutputLimit == 0 && common.OutputLimit > 0 && common.OutputLimit <= 100_000_000 {
+		d.OutputLimit = common.OutputLimit
+	}
+	if d.PDF == nil {
+		d.PDF = common.PDF
+	}
+	if d.Reasoning == nil && len(d.ReasoningEfforts) == 0 {
+		d.Reasoning = common.Reasoning
+	}
+	if len(d.ReasoningEfforts) == 0 && (d.Reasoning == nil || *d.Reasoning) {
+		for _, level := range common.ReasoningEfforts {
+			if models.ValidReasoningEffort(level) && !slices.Contains(d.ReasoningEfforts, level) {
+				d.ReasoningEfforts = append(d.ReasoningEfforts, level)
 			}
 		}
-		if d.ContextLimit == 0 && contextLimit > 0 && contextLimit <= 100_000_000 {
-			d.ContextLimit = contextLimit
-		}
-		if d.OutputLimit == 0 && outputLimit > 0 && outputLimit <= 100_000_000 {
-			d.OutputLimit = outputLimit
-		}
-		if d.PDF == nil {
-			d.PDF = pdf
-		}
-		if d.Reasoning == nil && len(d.ReasoningEfforts) == 0 {
-			d.Reasoning = reasoning
-		}
-		if len(d.ReasoningEfforts) == 0 && (d.Reasoning == nil || *d.Reasoning) {
-			for _, level := range efforts {
-				if models.ValidReasoningEffort(level) && !slices.Contains(d.ReasoningEfforts, level) {
-					d.ReasoningEfforts = append(d.ReasoningEfforts, level)
-				}
-			}
-			if slices.Contains(d.ReasoningEfforts, def) {
-				d.DefaultReasoningEffort = def
-			}
+		if slices.Contains(d.ReasoningEfforts, common.DefaultReasoningEffort) {
+			d.DefaultReasoningEffort = common.DefaultReasoningEffort
 		}
 	}
 	if len(d.ReasoningEfforts) != 0 {

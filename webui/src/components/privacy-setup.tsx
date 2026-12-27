@@ -3,8 +3,9 @@ import { Layers, ShieldPlus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
-import { batchDraft, presets, privacyPublishOptions, type Scope, type Snapshot } from '@/lib/privacy'
-import { Choice, Help } from './privacy-controls'
+import { batchDraft, presets, type Scope, type Snapshot } from '@/lib/privacy'
+import { notifyPrivacyPublished, useDrawerPublish } from '@/lib/privacy-publish'
+import { Choice, CredentialHint } from './privacy-controls'
 import { PrivacyPicker } from './privacy-picker'
 import { Button } from './ui/button'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from './ui/sheet'
@@ -48,9 +49,8 @@ function BatchEditor({ kind, options, close }: {
   const [values, setValues] = useState<string[]>([])
   const [preset, setPreset] = useState<keyof typeof presets>('recommended')
   const [snapshot, setSnapshot] = useState<Snapshot>()
-  const [busy, setBusy] = useState(false)
-  const [conflict, setConflict] = useState(false)
   const draft = snapshot && batchDraft(snapshot.config, kind, values, preset)
+  const { busy, setBusy, conflict, setConflict, publish } = useDrawerPublish(snapshot, draft, close, notifyPrivacyPublished)
   const label = { models: 'model', auth_key_ids: 'keyName', provider_ids: 'bindProvider', association_ids: 'bindLink' } as const
   const source = kind === 'models' ? 'models' : kind === 'auth_key_ids' ? 'keys' : undefined
 
@@ -65,35 +65,19 @@ function BatchEditor({ kind, options, close }: {
       setBusy(false)
     }
   }
-  async function publish() {
-    if (!snapshot || !draft || busy || conflict) return
-    setBusy(true)
-    try {
-      await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, { config: draft }))
-      window.dispatchEvent(new Event('privacy-published'))
-      toast.success(t('saved'))
-      close()
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('409')) setConflict(true)
-      else toast.error(t('error'))
-    } finally {
-      setBusy(false)
-    }
+  function resetReview() {
+    setSnapshot(undefined)
+    setConflict(false)
   }
   const plan = presets[preset]
   return (
     <fieldset disabled={busy} className="grid min-w-0 grid-cols-1 gap-4 text-sm">
       <PrivacyPicker label={t(label[kind])} empty={t('pickTargets')} values={values} options={options}
-        source={source} change={v => { setValues(v); setSnapshot(undefined); setConflict(false) }} />
+        source={source} change={v => { setValues(v); resetReview() }} />
       <span className="-mb-2 font-medium">{t('preset')}</span>
       <Choice label={t('preset')} value={preset} options={(Object.keys(presets) as (keyof typeof presets)[]).map(k => [k, t(k)])}
-        onChange={v => { setPreset(v as keyof typeof presets); setSnapshot(undefined); setConflict(false) }} />
-      <div className="flex items-center gap-1 text-xs text-muted-foreground">
-        {t(plan.credential_scope === 'focused' ? 'focusedHint' : 'expandedHint')}
-        <Help label={t('helpFor', { name: t('credentialScope') })}>
-          {t(plan.credential_scope === 'focused' ? 'focusedDetail' : 'expandedDetail')}
-        </Help>
-      </div>
+        onChange={v => { setPreset(v as keyof typeof presets); resetReview() }} />
+      <CredentialHint scope={plan.credential_scope} />
       <p className="text-muted-foreground">{t(plan.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
       {plan.personal && (!plan.omit_names || !plan.omit_addresses) &&
         <p className="text-xs text-muted-foreground">

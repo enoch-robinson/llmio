@@ -21,9 +21,7 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 	}))
 	defer up.Close()
 	setupErrstageDB(t, up.URL)
-	if err := models.DB.AutoMigrate(&models.ChatIO{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
 	for _, tc := range []struct {
 		name, strategy string
 		weight         int
@@ -35,12 +33,8 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 		{"negative rotor", consts.BalancerRotor, -1, true, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := models.DB.Model(&models.Model{}).Where("name = ?", "m-test").Update("strategy", tc.strategy).Error; err != nil {
-				t.Fatal(err)
-			}
-			if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Updates(map[string]any{"weight": tc.weight, "status": tc.enabled, "structured_output": false}).Error; err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, models.DB.Model(&models.Model{}).Where("name = ?", "m-test").Update("strategy", tc.strategy).Error)
+			requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Updates(map[string]any{"weight": tc.weight, "status": tc.enabled, "structured_output": false}).Error)
 			service.InvalidateModelRouteCache()
 			w := doChatRequest(t)
 			if w.Code != tc.status || gjson.Get(w.Body.String(), "code").Int() != int64(tc.status) || w.Header().Get("Retry-After") != "" {
@@ -57,16 +51,12 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 	if err := models.DB.Model(&models.ChatLog{}).Where("status = ?", consts.StatusError).Count(&n).Error; err != nil || n != 4 {
 		t.Fatalf("expected one failure log per request: %d err=%v", n, err)
 	}
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Update("weight", 1).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Update("weight", 1).Error)
 	pool, err := service.ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, service.Before{Model: "m-test"})
 	if err != nil || len(pool.WeightItems) != 1 {
 		t.Fatalf("route did not recover after correcting weight without cache invalidation: %v", err)
 	}
-	if err := models.DB.Where("name = ?", "m-test").Delete(&models.Model{}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Where("name = ?", "m-test").Delete(&models.Model{}).Error)
 	service.InvalidateModelRouteCache()
 	if w := doChatRequest(t); w.Code != 500 || !strings.Contains(w.Body.String(), "not found model") {
 		t.Errorf("unknown model: HTTP %d: %s", w.Code, w.Body.String())
@@ -78,9 +68,7 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 
 func TestChatRouteEmptyPoolProtected(t *testing.T) {
 	cfg := setupPrivacy(t, "http://127.0.0.1:1")
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Update("weight", 0).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Update("weight", 0).Error)
 	publish(t, cfg)
 	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
 	if w.Code != 503 || gjson.Get(w.Body.String(), "error.type").Str != "privacy_unavailable" || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "m-test") {

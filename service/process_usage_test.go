@@ -34,8 +34,9 @@ func wantUsage(prompt, completion, cached int64) models.Usage {
 func checkUsage(t *testing.T, processor Processer, body string, stream bool, want models.Usage) {
 	t.Helper()
 	log, output, err := processor(context.Background(), strings.NewReader(body), stream, time.Now(), true)
-	if err != nil {
-		t.Fatal(err)
+	requireNoError(t, err)
+	if log == nil || output == nil {
+		t.Fatal("missing log or output")
 	}
 	if log.Usage != want {
 		t.Fatalf("usage = %+v; want %+v", log.Usage, want)
@@ -58,64 +59,36 @@ func checkUsage(t *testing.T, processor Processer, body string, stream bool, wan
 
 // TestProcesserSkipOutput keepOutput=false 时输出累积被跳过，统计仍照常解析。
 func TestProcesserSkipOutput(t *testing.T) {
-	t.Run("anthropic stream", func(t *testing.T) {
-		body := usageStream(`{"input_tokens":23,"cache_read_input_tokens":7}`, `{"output_tokens":8}`)
-		log, output, err := ProcesserAnthropic(context.Background(), strings.NewReader(body), true, time.Now(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output.OfStringArray) != 0 || output.OfString != "" {
-			t.Fatalf("keepOutput=false 不应累积输出，实得 %+v", output)
-		}
-		if want := wantUsage(23+7, 8, 7); log.Usage != want {
-			t.Fatalf("usage = %+v; want %+v", log.Usage, want)
-		}
-		if log.Size == 0 {
-			t.Fatal("keepOutput=false 不该丢掉 size 统计")
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		process Processer
+		stream  bool
+		body    string
+		want    models.Usage
+	}{
+		{"anthropic stream", ProcesserAnthropic, true, usageStream(`{"input_tokens":23,"cache_read_input_tokens":7}`, `{"output_tokens":8}`), wantUsage(30, 8, 7)},
+		{"openai nonstream", ProcesserOpenAI, false, `{"usage":{"prompt_tokens":23,"completion_tokens":8,"total_tokens":31}}`, wantUsage(23, 8, 0)},
+		{"openaires stream", ProcesserOpenAiRes, true, "event: response.completed\ndata: " + `{"response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}` + "\n\n", wantUsage(9, 3, 0)},
+		{"gemini stream", ProcesserGemini, true, `data: {"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n", wantUsage(5, 2, 0)},
+		{"openai chunks", ProcesserOpenAI, true, manyChunkStream(200), models.Usage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSkippedOutput(t, tc.process, tc.body, tc.stream, tc.want)
+		})
+	}
+}
 
-	t.Run("openai nonstream", func(t *testing.T) {
-		body := `{"usage":{"prompt_tokens":23,"completion_tokens":8,"total_tokens":31}}`
-		log, output, err := ProcesserOpenAI(context.Background(), strings.NewReader(body), false, time.Now(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if output.OfString != "" {
-			t.Fatalf("keepOutput=false 不应累积非流式输出，实得 %q", output.OfString)
-		}
-		if want := wantUsage(23, 8, 0); log.Usage != want {
-			t.Fatalf("usage = %+v; want %+v", log.Usage, want)
-		}
-	})
-
-	t.Run("openaires stream", func(t *testing.T) {
-		body := "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":3,\"total_tokens\":12}}}\n\n"
-		log, output, err := ProcesserOpenAiRes(context.Background(), strings.NewReader(body), true, time.Now(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output.OfStringArray) != 0 {
-			t.Fatalf("keepOutput=false 不应累积输出，实得 %d 条", len(output.OfStringArray))
-		}
-		if log.Usage.PromptTokens != 9 || log.Usage.CompletionTokens != 3 || log.Usage.TotalTokens != 12 {
-			t.Fatalf("usage = %+v, want 9/3/12", log.Usage)
-		}
-	})
-
-	t.Run("gemini stream", func(t *testing.T) {
-		body := "data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2,\"totalTokenCount\":7}}\n\n"
-		log, output, err := ProcesserGemini(context.Background(), strings.NewReader(body), true, time.Now(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output.OfStringArray) != 0 {
-			t.Fatalf("keepOutput=false 不应累积输出，实得 %d 条", len(output.OfStringArray))
-		}
-		if want := (models.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}); log.Usage != want {
-			t.Fatalf("usage = %+v; want %+v", log.Usage, want)
-		}
-	})
+func checkSkippedOutput(t *testing.T, process Processer, body string, stream bool, want models.Usage) {
+	t.Helper()
+	log, output, err := process(t.Context(), strings.NewReader(body), stream, time.Now(), false)
+	requireNoError(t, err)
+	if len(output.OfStringArray) != 0 || output.OfString != "" {
+		t.Fatalf("keepOutput=false 不应累积输出，实得 %+v", output)
+	}
+	logEqual(t, "usage", log.Usage, want)
+	if log.Size == 0 {
+		t.Fatal("keepOutput=false 不该丢掉 size 统计")
+	}
 }
 
 // BenchmarkProcesserKeepOutput keep 两档的对照，~2MB 流式响应。
@@ -159,13 +132,9 @@ func TestProcesserAnthropicUsage(t *testing.T) {
 			t.Run("bridged", func(t *testing.T) {
 				converter := bridge.NewAnthropicToOpenAIStream()
 				converted, err := converter.Write([]byte(body))
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, err)
 				end, err := converter.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, err)
 				checkUsage(t, ProcesserOpenAI, string(append(converted, end...)), true, tc.want)
 			})
 		})
@@ -174,9 +143,7 @@ func TestProcesserAnthropicUsage(t *testing.T) {
 	t.Run("nonstream native", func(t *testing.T) { checkUsage(t, ProcesserAnthropic, response, false, wantUsage(23, 8, 7)) })
 	t.Run("nonstream bridged", func(t *testing.T) {
 		body, _, err := bridge.AnthropicResponseToOpenAI([]byte(response))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		checkUsage(t, ProcesserOpenAI, string(body), false, wantUsage(23, 8, 7))
 	})
 }
@@ -221,14 +188,5 @@ func TestProcesserNonStreamReadsWholeBody(t *testing.T) {
 	checkUsage(t, ProcesserAnthropic, anthropicPretty, false, wantUsage(23, 8, 7))
 
 	// ioLog 关闭时不应累积完整响应，但 usage 仍要解析出来。
-	log, output, err := ProcesserOpenAI(context.Background(), strings.NewReader(openaiPretty), false, time.Now(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if output.OfString != "" {
-		t.Fatalf("keepOutput=false 不应累积输出，实得 %q", output.OfString)
-	}
-	if log.Usage != wantUsage(11, 8, 0) {
-		t.Fatalf("usage = %+v, want %+v", log.Usage, wantUsage(11, 8, 0))
-	}
+	checkSkippedOutput(t, ProcesserOpenAI, openaiPretty, false, wantUsage(11, 8, 0))
 }

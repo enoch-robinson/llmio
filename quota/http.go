@@ -2,28 +2,17 @@ package quota
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
-
-// HTTP 适配器：不写代码，纯配置地拉一个接口并映射字段。
-//
-// 移植自 dashboard 的 `adapters/http.js`。它只做两件事：
-//  1. 按配置把请求发出去（占位符插值 + 四型鉴权）
-//  2. 用 itemsPath / map 从响应里挑出条目
-//
-// **不做归一**：产出的仍是"像上游 JSON 那样"的原始行（map），
-// 交给 contract.go 的 Normalize。契约是唯一的归一点，HTTP 类型不另起一套，
-// 否则宽松别名、三者任意两个、状态派生这些语义会出现第二份实现并漂移。
-//
-// 这与原 JS 版一致：那边 runHttp 返回 {items} 后同样交给 normalizeResult。
 
 // HTTPAdapterConfig 是 http 类型数据源的配置。
 //
@@ -39,9 +28,6 @@ type HTTPAdapterConfig struct {
 	Body any      `json:"body"`
 	Auth HTTPAuth `json:"auth"`
 	// Query 是附加在 URL 之后的查询参数，与内置适配器同一套写法（对象或字符串）。
-	//
-	// 这一项原先只有内置适配器有：http 类型的编辑器让你填、配置里也存下来了，
-	// 但 toHTTPConfig 不拷贝、这里也不读，于是填了等于没填，而且没有任何提示。
 	Query any `json:"query"`
 	// ItemsPath 是数组所在的点路径；留空表示整个响应体就是条目容器。
 	ItemsPath string `json:"itemsPath"`
@@ -89,39 +75,21 @@ func Fill(s string, vars HTTPAdapterVars) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		// 找下一个 "{{"
-		if i+1 < len(s) && s[i] == '{' && s[i+1] == '{' {
-			// 找配对的 "}}"
-			end := -1
-			for j := i + 2; j+1 < len(s); j++ {
-				if s[j] == '}' && s[j+1] == '}' {
-					end = j
-					break
+	for len(s) > 0 {
+		if strings.HasPrefix(s, "{{") {
+			key, rest, closed := strings.Cut(s[2:], "}}")
+			if closed && isValidVarName(key) {
+				if value, ok := known[key]; ok {
+					b.WriteString(value)
+				} else {
+					b.WriteString(s[:len(key)+4])
 				}
+				s = rest
+				continue
 			}
-			if end >= 0 {
-				key := s[i+2 : end]
-				if isValidVarName(key) {
-					// 已提供的变量做替换；未提供的原样保留
-					if _, ok := known[key]; ok {
-						b.WriteString(known[key])
-						i = end + 2
-						continue
-					}
-					// 未知变量名：原样保留整段
-					b.WriteString(s[i : end+2])
-					i = end + 2
-					continue
-				}
-			}
-			// 不是合法占位符，按普通字符处理
-			b.WriteByte(s[i])
-			i++
-			continue
 		}
-		b.WriteByte(s[i])
-		i++
+		b.WriteString(s[:1])
+		s = s[1:]
 	}
 	return b.String()
 }
@@ -150,34 +118,24 @@ func Pick(obj any, pathStr string) any {
 	if pathStr == "" {
 		return nil
 	}
-	parts := strings.Split(pathStr, ".")
-	cur := obj
-	for _, p := range parts {
-		if p == "" {
-			// 空段对应 JS 里 filter(p => p !== '') 的忽略
+	for part := range strings.SplitSeq(pathStr, ".") {
+		if part == "" {
 			continue
 		}
-		// 支持数组下标写法 a.0.b —— 上游返回数组时很常见。
-		// 必须先判数组：若先做 map 断言，数组下标分支永远走不到。
-		if arr, ok := cur.([]any); ok {
-			idx, err := parseIndex(p)
-			if err != nil || idx < 0 || idx >= len(arr) {
+		switch cur := obj.(type) {
+		case []any:
+			idx, err := parseIndex(part)
+			if err != nil || idx >= len(cur) {
 				return nil
 			}
-			cur = arr[idx]
-			continue
-		}
-		m, ok := cur.(map[string]any)
-		if !ok {
+			obj = cur[idx]
+		case map[string]any:
+			obj = cur[part]
+		default:
 			return nil
 		}
-		v, ok := m[p]
-		if !ok {
-			return nil
-		}
-		cur = v
 	}
-	return cur
+	return obj
 }
 
 // parseIndex 把纯数字段解析成数组下标。
@@ -237,8 +195,6 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 	if urlStr == "" {
 		return nil, fmt.Errorf("未配置 url")
 	}
-	// 查询参数附加在填好占位符的 URL 之后；两种写法（对象 / 字符串）与内置适配器
-	// 共用 joinURL，因此两边对"空值跳过""已有 ? 时接 &"的判定不会各自漂移。
 	urlStr = joinURL(urlStr, "", cfg.Query)
 
 	headers := map[string]string{"Accept": "application/json"}
@@ -246,49 +202,26 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 		headers[k] = Fill(toStrForHeader(v), vars)
 	}
 
-	// 鉴权
 	authType := strings.ToLower(strings.TrimSpace(cfg.Auth.Type))
-	if authType == "" {
-		if vars.APIKey != "" {
-			authType = "bearer"
-		} else {
-			authType = "none"
-		}
+	if authType == "" && vars.APIKey != "" {
+		authType = "bearer"
 	}
-	tokenTpl := cfg.Auth.Token
-	if tokenTpl == "" {
-		tokenTpl = "{{apiKey}}"
-	}
-	token := Fill(tokenTpl, vars)
+	token := Fill(cmp.Or(cfg.Auth.Token, "{{apiKey}}"), vars)
 	switch authType {
 	case "bearer":
 		if token != "" {
-			name := cfg.Auth.Header
-			if name == "" {
-				name = "Authorization"
-			}
-			headers[name] = "Bearer " + token
+			headers[cmp.Or(cfg.Auth.Header, "Authorization")] = "Bearer " + token
 		}
 	case "header":
 		if token != "" {
-			name := cfg.Auth.Header
-			if name == "" {
-				name = "x-api-key"
-			}
-			headers[name] = token
+			headers[cmp.Or(cfg.Auth.Header, "x-api-key")] = token
 		}
 	case "basic":
 		user := Fill(cfg.Auth.User, vars)
 		headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+token))
-	case "none":
-		// 不加
 	}
 
-	method := strings.ToUpper(strings.TrimSpace(cfg.Method))
-	if method == "" {
-		method = http.MethodGet
-	}
-
+	method := cmp.Or(strings.ToUpper(strings.TrimSpace(cfg.Method)), http.MethodGet)
 	var bodyReader io.Reader
 	if method != http.MethodGet && cfg.Body != nil {
 		if _, ok := headers["Content-Type"]; !ok {
@@ -315,17 +248,9 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 		req.Header.Set(k, v)
 	}
 
-	if client == nil {
-		timeout := DefaultHTTPTimeout
-		if cfg.TimeoutMs > 0 {
-			timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-		}
-		client = &http.Client{Timeout: timeout}
-	}
-
-	res, err := client.Do(req)
+	res, err := sendRequest(req, client, httpTimeout(cfg.TimeoutMs))
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %w", err)
+		return nil, err
 	}
 	defer res.Body.Close()
 
@@ -333,6 +258,28 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 	if err != nil {
 		return nil, err
 	}
+	return mappedResult(data, cfg)
+}
+
+func sendRequest(req *http.Request, client *http.Client, timeout time.Duration) (*http.Response, error) {
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求失败: %w", err)
+	}
+	return res, nil
+}
+
+func httpTimeout(ms int) time.Duration {
+	if ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return DefaultHTTPTimeout
+}
+
+func mappedResult(data any, cfg HTTPAdapterConfig) (*HTTPAdapterResult, error) {
 	items, err := extractItems(data, cfg)
 	if err != nil {
 		return nil, err
@@ -383,15 +330,7 @@ func extractItems(data any, cfg HTTPAdapterConfig) ([]map[string]any, error) {
 	}
 
 	out := make([]map[string]any, 0, len(list))
-	for i, e := range list {
-		row, ok := e.(map[string]any)
-		if !ok {
-			// 非对象元素直接跳过。原 JS 版会为它生成一条空条目，
-			// 到归一那步同样因为没有数值而被丢弃，结果与这里一致；
-			// 但不猜成 remaining —— 数组元素是标量通常意味着 itemsPath 配错了，
-			// 显示成一个看似合理的数字比报错更危险。
-			continue
-		}
+	for i, row := range records(list) {
 		merged := map[string]any{}
 		maps.Copy(merged, cfg.Constants)
 		// 未配字段映射时整行透传，交给契约按别名识别，认不出时明确报错。
@@ -412,10 +351,7 @@ func extractItems(data any, cfg HTTPAdapterConfig) ([]map[string]any, error) {
 }
 
 func itemsPathLabel(p string) string {
-	if p == "" {
-		return "(空)"
-	}
-	return p
+	return cmp.Or(p, "(空)")
 }
 
 // toStrForHeader 把 header 值转成字符串。原实现 String(v)。
@@ -432,10 +368,7 @@ func toStrForHeader(v any) string {
 
 // SortedKeys 返回 map 的排序键，用于需要稳定顺序的场合（如常量回显）。
 func SortedKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.AppendSeq(make([]string, 0, len(m)), maps.Keys(m))
+	slices.Sort(keys)
 	return keys
 }

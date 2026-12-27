@@ -31,16 +31,16 @@ import { toggleValue } from "@/lib/utils"
  * 而滚动窗口才符合"最近"的直觉。混用时唯一的坑是边界日的桶不完整，
  * 因此在页面上用 `range.granularity` 的档位提示来提醒。
  */
-export type RangePreset = "today" | "yesterday" | "last_24h" | "last_7d" | "last_30d" | "custom"
 
-/** 预设里除自定义之外的项，顺序即界面顺序。 */
 export const RANGE_PRESETS = [
   "today",
   "yesterday",
   "last_24h",
   "last_7d",
   "last_30d",
-] as const satisfies readonly Exclude<RangePreset, "custom">[]
+] as const
+
+export type RangePreset = (typeof RANGE_PRESETS)[number] | "custom"
 
 /** 滚动窗口预设对应的回看秒数。日历对齐的两个预设不在此表内。 */
 const ROLLING_SECONDS: Record<"last_24h" | "last_7d" | "last_30d", number> = {
@@ -116,12 +116,16 @@ export type CustomRangeError = "incomplete" | "order"
  * 用户要做的动作不同。过去的右端**不算错误**——查未来等于查到现在为止，
  * 后端会如实返回空桶，不需要在客户端假装它是非法的。
  */
+export function parseCustomRange(start: string, end: string) {
+  const from = fromLocalInput(start)
+  const to = fromLocalInput(end)
+  if (from === null || to === null) return { error: "incomplete", span: null } as const
+  if (from >= to) return { error: "order", span: null } as const
+  return { error: null, span: { from, to } } as const
+}
+
 export function customRangeError(from: string, to: string): CustomRangeError | null {
-  const a = fromLocalInput(from)
-  const b = fromLocalInput(to)
-  if (a === null || b === null) return "incomplete"
-  if (a >= b) return "order"
-  return null
+  return parseCustomRange(from, to).error
 }
 
 // ---------------------------------------------------------------------------
@@ -135,14 +139,8 @@ export function customRangeError(from: string, to: string): CustomRangeError | n
  * （`parseUintCSV`），而名字不唯一——`resolveKeyGroups` 会按名字合并分组，
  * 说明历史上存在同名密钥。存名字再反查 id 会在同名时选错。
  */
-export interface AnalyticsFilter {
-  provider: string[]
-  model: string[]
-  key: string[]
-  name: string[]
-  ua: string[]
-  status: string[]
-}
+export const FILTER_FIELDS = ["provider", "model", "key", "name", "ua", "status"] as const
+export type AnalyticsFilter = Record<(typeof FILTER_FIELDS)[number], string[]>
 
 export const EMPTY_FILTER: AnalyticsFilter = {
   provider: [],
@@ -166,9 +164,7 @@ export const STATUS_VALUES = ["success", "running", "error"] as const
 
 /** 已启用的筛选项数（用于决定是否显示"清除筛选"）。 */
 export function activeFilterCount(f: AnalyticsFilter): number {
-  return (
-    f.provider.length + f.model.length + f.key.length + f.name.length + f.ua.length + f.status.length
-  )
+  return FILTER_FIELDS.reduce((count, field) => count + f[field].length, 0)
 }
 
 /** 在多选里切换一个值。实现在 `lib/utils`（日志页的多选也要用它）。 */
@@ -190,12 +186,10 @@ export function buildStatsQuery(input: {
   if (input.granularity && input.granularity !== "auto") q.granularity = input.granularity
 
   // 空数组不发送——发送空串会被后端的 splitCSV 丢掉，但显式省略意图更清楚
-  if (input.filter.provider.length) q.provider = input.filter.provider.join(",")
-  if (input.filter.model.length) q.model = input.filter.model.join(",")
-  if (input.filter.key.length) q.key_id = input.filter.key.join(",")
-  if (input.filter.name.length) q.name = input.filter.name.join(",")
-  if (input.filter.ua.length) q.ua = input.filter.ua.join(",")
-  if (input.filter.status.length) q.status = input.filter.status.join(",")
+  for (const field of FILTER_FIELDS) {
+    const values = input.filter[field]
+    if (values.length) q[field === "key" ? "key_id" : field] = values.join(",")
+  }
   return q
 }
 
@@ -203,20 +197,18 @@ export function buildStatsQuery(input: {
 // 视图与下钻维度
 // ---------------------------------------------------------------------------
 
-export type AnalyticsView = "trend" | "breakdown" | "latency" | "errors" | "models"
-
 export const VIEWS = [
   "trend",
   "breakdown",
   "latency",
   "errors",
   "models",
-] as const satisfies readonly AnalyticsView[]
-
-export type DimensionKey = "model" | "provider" | "key" | "name" | "ua"
+] as const
+export type AnalyticsView = (typeof VIEWS)[number]
 
 /** 下钻维度的界面顺序。 */
-export const DIMENSIONS = ["model", "provider", "key", "name", "ua"] as const satisfies readonly DimensionKey[]
+export const DIMENSIONS = ["model", "provider", "key", "name", "ua"] as const satisfies readonly (keyof AnalyticsFilter)[]
+export type DimensionKey = (typeof DIMENSIONS)[number]
 
 /**
  * 维度 → 结果字段。
@@ -227,37 +219,22 @@ export const DIMENSIONS = ["model", "provider", "key", "name", "ua"] as const sa
  * 用 `Record` 而不是数组 + `find`：`DimensionKey` 是闭集，查表必然命中，
  * 写成 `find` 会留下一个永远走不到的兜底分支。
  */
-const DIMENSION_STAT: Record<DimensionKey, keyof StatsResult> = {
+const DIMENSION_STAT = {
   model: "byModel",
   provider: "byProvider",
   key: "byKey",
   name: "byName",
   ua: "byUa",
-}
+} as const satisfies Record<DimensionKey, keyof StatsResult>
 
 /** 取某个维度的分组。分组顺序沿用服务端：按请求数降序。 */
 export function dimensionGroups(stats: StatsResult, dim: DimensionKey): GroupStat[] {
-  return stats[DIMENSION_STAT[dim]] as GroupStat[]
-}
-
-/**
- * 维度 → 筛选字段。
- *
- * 两者一一对应（下钻表的每一行都能变成一条筛选条件，这就是"下钻"的字面含义），
- * 但**不要**用 `dim as keyof AnalyticsFilter` 糊过去：那样 `ua` 这种
- * 只在一侧存在的名字会静默通过类型检查，等后端改名时才发现。
- */
-const DIMENSION_FILTER: Record<DimensionKey, keyof AnalyticsFilter> = {
-  model: "model",
-  provider: "provider",
-  key: "key",
-  name: "name",
-  ua: "ua",
+  return stats[DIMENSION_STAT[dim]]
 }
 
 /** 某维度当前已选中的筛选值。 */
 export function dimensionFilterValues(f: AnalyticsFilter, dim: DimensionKey): string[] {
-  return f[DIMENSION_FILTER[dim]]
+  return f[dim]
 }
 
 /** 切换某维度的一个筛选值，返回新的筛选状态。 */
@@ -266,7 +243,10 @@ export function toggleDimensionValue(
   dim: DimensionKey,
   value: string
 ): AnalyticsFilter {
-  const field = DIMENSION_FILTER[dim]
+  return toggleFilterValue(f, dim, value)
+}
+
+export function toggleFilterValue(f: AnalyticsFilter, field: keyof AnalyticsFilter, value: string): AnalyticsFilter {
   return { ...f, [field]: toggleValue(f[field], value) }
 }
 
@@ -366,27 +346,25 @@ export function errorBarWidth(count: number, base: number): number {
  * `providerModel` 是上游模型×实际供应商的联合分布，回答
  * "哪家供应商的哪个上游模型在吃 token"，备用关联接管时也在这里现形。
  */
-export type ModelDimension = "model" | "provider" | "modelProvider" | "providerModel"
-
 /** 界面顺序。 */
 export const MODEL_DIMENSIONS = [
   "model",
   "provider",
   "modelProvider",
   "providerModel",
-] as const satisfies readonly ModelDimension[]
+] as const
+export type ModelDimension = (typeof MODEL_DIMENSIONS)[number]
 
 /** 维度 → 结果字段。与 DIMENSION_STAT 同一套查表办法。 */
-const MODEL_DIMENSION_STAT: Record<ModelDimension, keyof StatsResult> = {
-  model: "byModel",
-  provider: "byProvider",
+const MODEL_DIMENSION_STAT = {
+  ...DIMENSION_STAT,
   modelProvider: "byModelProvider",
   providerModel: "byProviderModel",
-}
+} as const
 
 /** 取某维度下的分组。顺序沿用服务端（按请求数降序）。 */
 export function modelDimensionGroups(stats: StatsResult, dim: ModelDimension): GroupStat[] {
-  return stats[MODEL_DIMENSION_STAT[dim]] as GroupStat[]
+  return stats[MODEL_DIMENSION_STAT[dim]]
 }
 
 /** 一个联合维度组：组头分量及其各行。
@@ -502,8 +480,7 @@ const ZERO_MEANS_NO_SAMPLE: ReadonlySet<ModelSortKey> = new Set([
 
 /** 某列上的某值是否代表"没有样本"。 */
 export function isMissingModelMetric(key: ModelSortKey, value: number): boolean {
-  if (ZERO_MEANS_NO_SAMPLE.has(key)) return value === 0
-  return false
+  return ZERO_MEANS_NO_SAMPLE.has(key) && value === 0
 }
 
 /**
@@ -514,8 +491,7 @@ export function isMissingModelMetric(key: ModelSortKey, value: number): boolean 
  * 降序也直接把答案放在第一行，不必再点一下。
  */
 export function nextModelSort(current: ModelSort, key: ModelSortKey): ModelSort {
-  if (current.key === key) return { key, dir: current.dir === "asc" ? "desc" : "asc" }
-  return { key, dir: "desc" }
+  return { key, dir: current.key === key && current.dir === "desc" ? "asc" : "desc" }
 }
 
 /**

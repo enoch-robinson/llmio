@@ -89,16 +89,19 @@ const ROLE_SLOT: Record<string, number> = {
   developer: 3,
 };
 
-interface CollapsibleSectionProps {
-  title: string;
-  subtitle?: string;
-  badge?: string;
+type CollapsibleProps = {
   defaultOpen?: boolean;
-  children: React.ReactNode;
-}
+  children: React.ReactNode | (() => React.ReactNode);
+} & (
+  | { title: string; subtitle?: string; badge?: string }
+  | { summary: React.ReactNode }
+);
 
-function CollapsibleSection({ title, subtitle, badge, defaultOpen = false, children }: CollapsibleSectionProps) {
-  const [open, setOpen] = useState(defaultOpen);
+function CollapsibleSection(props: CollapsibleProps) {
+  const [open, setOpen] = useState(props.defaultOpen ?? false);
+  const item = "summary" in props;
+  const Chevron = open ? ChevronDown : ChevronRight;
+  const { children } = props;
   return (
     <div className="inset-surface border rounded-md overflow-hidden">
       <button
@@ -106,25 +109,22 @@ function CollapsibleSection({ title, subtitle, badge, defaultOpen = false, child
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
         onClick={() => setOpen(!open)}
       >
-        {open ? <ChevronDown className="h-4 w-4 shrink-0" /> : <ChevronRight className="h-4 w-4 shrink-0" />}
-        <span className="font-medium text-sm">{title}</span>
-        {badge && <Badge variant="secondary" className="text-xs">{badge}</Badge>}
-        {subtitle && <span className="text-xs text-muted-foreground truncate ml-auto">{subtitle}</span>}
+        <Chevron className={item ? "h-3.5 w-3.5 shrink-0" : "h-4 w-4 shrink-0"} />
+        {item ? props.summary : (
+          <>
+            <span className="font-medium text-sm">{props.title}</span>
+            {props.badge && <Badge variant="secondary" className="text-xs">{props.badge}</Badge>}
+            {props.subtitle && <span className="text-xs text-muted-foreground truncate ml-auto">{props.subtitle}</span>}
+          </>
+        )}
       </button>
-      {open && <div className="border-t px-3 py-1.5">{children}</div>}
+      {open && (
+        <div className={cn("border-t px-3 py-1.5", item && "space-y-1.5")}>
+          {typeof children === "function" ? children() : children}
+        </div>
+      )}
     </div>
   );
-}
-
-/**
- * JSON 视图。
- *
- * 改用自绘的 JsonTree 替代语法高亮库：本页内容几乎全是 JSON，而为了染色
- * 要额外加载约 640KB 的样式表。JsonTree 体积归零，且多了可折叠与按节点
- * 定位的能力——大请求体不必一次性铺开。
- */
-function JsonViewer({ data }: { data: unknown }) {
-  return <JsonTree data={data} />;
 }
 
 // ── Raw JSON Toggle ──
@@ -213,7 +213,7 @@ function ToolCallCard({ call }: { call: ToolCall }) {
         <p className="text-xs text-amber-600 dark:text-amber-400">{t("chat_io.parse_error")}</p>
       )}
       {value != null && value !== "" ? (
-        <JsonViewer data={value} />
+        <JsonTree data={value} />
       ) : null}
     </div>
   );
@@ -238,7 +238,7 @@ function ToolResultCard({ result }: { result: { callId: string; content: unknown
         )}
       </div>
       {result.content != null && result.content !== "" ? (
-        <JsonViewer data={result.content} />
+        <JsonTree data={result.content} />
       ) : null}
     </div>
   );
@@ -318,32 +318,12 @@ function ContentPartView({ part, thinkingNo }: { part: ContentPart; thinkingNo?:
           {part.text ? (
             <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{part.text}</pre>
           ) : part.data != null ? (
-            <JsonViewer data={part.data} />
+            <JsonTree data={part.data} />
           ) : null}
         </div>
       );
     }
   }
-}
-
-function CollapsibleItem({ summary, children }: {
-  summary: React.ReactNode;
-  children: () => React.ReactNode;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="inset-surface border rounded-md overflow-hidden">
-      <button
-        type="button"
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-muted/50 transition-colors"
-        onClick={() => setOpen(!open)}
-      >
-        {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-        {summary}
-      </button>
-      {open && <div className="border-t px-3 py-1.5 space-y-1.5">{children()}</div>}
-    </div>
-  );
 }
 
 function MessageView({ msg }: { msg: Message }) {
@@ -357,7 +337,7 @@ function MessageView({ msg }: { msg: Message }) {
   const callNames = msg.toolCalls.map((c) => c.name || "?");
   const preview = textPreview || callNames.join(", ");
   return (
-    <CollapsibleItem summary={
+    <CollapsibleSection summary={
       <>
         <KindBadge name={role} slot={ROLE_SLOT[role] ?? 2} />
         {callNames.length > 0 && (
@@ -379,7 +359,7 @@ function MessageView({ msg }: { msg: Message }) {
           />
         ));
       }}
-    </CollapsibleItem>
+    </CollapsibleSection>
   );
 }
 
@@ -387,7 +367,7 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
   const { t } = useTranslation("logs");
 
   return (
-    <CollapsibleItem summary={
+    <CollapsibleSection summary={
       <>
         <KindBadge name="tool" slot={1} variant="muted" />
         <span className="text-sm font-mono font-medium">{tool.name}</span>
@@ -404,7 +384,7 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
           {tool.parameters != null ? (
             <div>
               <p className="text-xs font-medium text-muted-foreground mb-1">{t("chat_io.parameters")}</p>
-              <JsonViewer data={tool.parameters} />
+              <JsonTree data={tool.parameters} />
             </div>
           ) : null}
           {!tool.description && tool.parameters == null ? (
@@ -412,7 +392,7 @@ function ToolDeclarationItem({ tool }: { tool: ToolDeclaration }) {
           ) : null}
         </>
       )}
-    </CollapsibleItem>
+    </CollapsibleSection>
   );
 }
 
@@ -423,7 +403,7 @@ function SystemView({ value }: { value: unknown }) {
   if (typeof value === "string") {
     return <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{value}</pre>;
   }
-  return <JsonViewer data={value} />;
+  return <JsonTree data={value} />;
 }
 
 /**
@@ -433,12 +413,12 @@ function SystemView({ value }: { value: unknown }) {
  */
 function UsageTable({ usage }: { usage: unknown }) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) {
-    return <JsonViewer data={usage} />;
+    return <JsonTree data={usage} />;
   }
   const entries = Object.entries(usage as Record<string, unknown>).filter(
     ([, v]) => typeof v === "number" || typeof v === "string" || v === null
   );
-  if (entries.length === 0) return <JsonViewer data={usage} />;
+  if (entries.length === 0) return <JsonTree data={usage} />;
 
   return (
     <div className="inset-surface border rounded-md overflow-hidden">
@@ -535,7 +515,7 @@ function InputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | und
             )}
             {paramCount > 0 && (
               <CollapsibleSection title={t("chat_io.parameters")} badge={`${paramCount}`}>
-                <JsonViewer data={params} />
+                <JsonTree data={params} />
               </CollapsibleSection>
             )}
           </>
@@ -628,7 +608,7 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
             )}
 
             {parsed.text && (
-              <CollapsibleSection title={t("chat_io.content")} defaultOpen={true} subtitle={truncate(parsed.text.replace(/\s+/g, " ").trim(), 80)} badge={parsed.text.length > 0 ? String(parsed.text.length) : undefined}>
+              <CollapsibleSection title={t("chat_io.content")} defaultOpen={true} subtitle={truncate(parsed.text.replace(/\s+/g, " ").trim(), 80)} badge={String(parsed.text.length)}>
                 <pre className="whitespace-pre-wrap text-sm leading-relaxed break-words">{parsed.text}</pre>
               </CollapsibleSection>
             )}
@@ -645,7 +625,7 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
 
             {!parsed.stream && parsed.chunks.length > 0 && parsed.chunks.every((c) => typeof c === "object" && c !== null) && (
               <CollapsibleSection title={t("chat_io.full_response")}>
-                <JsonViewer data={parsed.chunks[0]} />
+                <JsonTree data={parsed.chunks[0]} />
               </CollapsibleSection>
             )}
 
@@ -675,50 +655,29 @@ export default function LogChatPage() {
   const { logId } = useParams<{ logId: string }>();
   const navigate = useNavigate();
   const [chatIO, setChatIO] = useState<ChatIO | null>(null);
-  const [loading, setLoading] = useState(true);
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const style = protocolOf(chatIO?.Style);
 
   useEffect(() => {
-    if (!logId) {
-      const message = t("chat_io.missing_log_id");
+    function fail(message: string) {
       toast.error(message);
       setLoadErrorMessage(message);
       setLoading(false);
-      return;
     }
 
-    const parsedId = Number(logId);
-    if (Number.isNaN(parsedId)) {
-      const message = t("chat_io.invalid_log_id");
-      toast.error(message);
-      setLoadErrorMessage(message);
+    if (!logId) return fail(t("chat_io.missing_log_id"));
+    const id = Number(logId);
+    if (Number.isNaN(id)) return fail(t("chat_io.invalid_log_id"));
+
+    void getChatIO(id).then((data) => {
+      setChatIO(data);
+      setLoadErrorMessage(null);
       setLoading(false);
-      return;
-    }
-
-    const fetchChatIO = async () => {
-      try {
-        const data = await getChatIO(parsedId);
-        setChatIO(data);
-        setLoadErrorMessage(null);
-      } catch (fetchError) {
-        let message = t("chat_io.fetch_failed");
-        if (fetchError instanceof Error) {
-          if (fetchError.message.includes("chat io not found")) {
-            message = t("chat_io.io_not_found");
-          } else {
-            message = fetchError.message;
-          }
-        }
-        toast.error(message);
-        setLoadErrorMessage(message);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchChatIO();
+    }, (error: unknown) => {
+      if (!(error instanceof Error)) return fail(t("chat_io.fetch_failed"));
+      fail(error.message.includes("chat io not found") ? t("chat_io.io_not_found") : error.message);
+    });
   }, [logId, t]);
 
   if (loading) {

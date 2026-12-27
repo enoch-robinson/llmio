@@ -72,10 +72,10 @@ func PrepareWithClientTier(raw, client []byte, model string, chat bool, policy s
 		if value, ok := obj[field]; ok {
 			delete(obj, field)
 			if field == "stream_options" && chat {
-				stream, _ := rawBool(obj["stream"])
+				stream, _ := decodeScalar[bool](obj["stream"])
 				var opts map[string]json.RawMessage
 				if stream && json.Unmarshal(value, &opts) == nil && len(opts) == 1 && rawPresent(opts["include_usage"]) {
-					if _, valid := rawBool(opts["include_usage"]); valid {
+					if _, valid := decodeScalar[bool](opts["include_usage"]); valid {
 						continue // handled locally by AdaptWithOptions
 					}
 				}
@@ -167,9 +167,6 @@ func missingField(field string) error {
 }
 
 func parseObject(raw []byte) (map[string]json.RawMessage, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errInvalidBody
-	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, errInvalidBody
@@ -186,28 +183,14 @@ func rawPresent(raw json.RawMessage) bool {
 	return !isNullRaw(raw)
 }
 
+func decodeScalar[T string | bool | int64](raw json.RawMessage) (T, bool) {
+	var value T
+	err := json.Unmarshal(raw, &value)
+	return value, err == nil
+}
+
 func rawString(raw json.RawMessage) (string, bool) {
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-func rawBool(raw json.RawMessage) (bool, bool) {
-	var b bool
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return false, false
-	}
-	return b, true
-}
-
-func rawInt64(raw json.RawMessage) (int64, bool) {
-	var n int64
-	if err := json.Unmarshal(raw, &n); err != nil {
-		return 0, false
-	}
-	return n, true
+	return decodeScalar[string](raw)
 }
 
 func marshalRaw(v any) json.RawMessage {
@@ -255,12 +238,8 @@ func decodeObject(raw json.RawMessage, path string) (map[string]json.RawMessage,
 }
 
 func decodeArray(raw json.RawMessage, path string) ([]json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, invalidField(path, "array")
-	}
 	var arr []json.RawMessage
-	if err := json.Unmarshal(trimmed, &arr); err != nil {
+	if json.Unmarshal(raw, &arr) != nil || arr == nil {
 		return nil, invalidField(path, "array")
 	}
 	return arr, nil
@@ -275,16 +254,16 @@ func isEmptyStringRaw(raw json.RawMessage) bool {
 // the stateless subscription endpoint. Non-critical sampling/telemetry fields
 // are dropped separately.
 func checkForbidden(obj map[string]json.RawMessage) error {
-	if r, ok := obj["previous_response_id"]; ok && rawPresent(r) && !isEmptyStringRaw(r) {
+	if r := obj["previous_response_id"]; rawPresent(r) && !isEmptyStringRaw(r) {
 		return unsupportedField("previous_response_id", "stored responses are not supported by the subscription endpoint")
 	}
 	for _, field := range []string{"conversation", "prompt"} {
-		if r, ok := obj[field]; ok && rawPresent(r) {
+		if r := obj[field]; rawPresent(r) {
 			return unsupportedField(field, "stored server-side state is not supported by the subscription endpoint")
 		}
 	}
-	if r, ok := obj["background"]; ok && rawPresent(r) {
-		b, ok := rawBool(r)
+	if r := obj["background"]; rawPresent(r) {
+		b, ok := decodeScalar[bool](r)
 		if !ok {
 			return invalidField("background", "boolean")
 		}
@@ -292,8 +271,8 @@ func checkForbidden(obj map[string]json.RawMessage) error {
 			return unsupportedField("background", "background responses are not supported by the subscription endpoint")
 		}
 	}
-	if r, ok := obj["n"]; ok && rawPresent(r) {
-		n, ok := rawInt64(r)
+	if r := obj["n"]; rawPresent(r) {
+		n, ok := decodeScalar[int64](r)
 		if !ok {
 			return invalidField("n", "integer")
 		}
@@ -301,26 +280,16 @@ func checkForbidden(obj map[string]json.RawMessage) error {
 			return unsupportedField("n", "multiple choices are not supported by the subscription endpoint")
 		}
 	}
-	if r, ok := obj["stop"]; ok && rawPresent(r) {
-		reject := false
-		if s, ok := rawString(r); ok {
-			reject = s != ""
-		} else {
-			var arr []string
-			if json.Unmarshal(r, &arr) == nil {
-				reject = len(arr) > 0
-			} else {
-				reject = true
-			}
-		}
-		if reject {
+	if r := obj["stop"]; rawPresent(r) && !isEmptyStringRaw(r) {
+		var stops []string
+		if json.Unmarshal(r, &stops) != nil || len(stops) != 0 {
 			return unsupportedField("stop", "stop sequences are not supported by the subscription endpoint")
 		}
 	}
-	if r, ok := obj["audio"]; ok && rawPresent(r) {
+	if r := obj["audio"]; rawPresent(r) {
 		return unsupportedField("audio", "audio output is not supported by the subscription endpoint")
 	}
-	if r, ok := obj["modalities"]; ok && rawPresent(r) {
+	if r := obj["modalities"]; rawPresent(r) {
 		var mods []string
 		if err := json.Unmarshal(r, &mods); err != nil {
 			return invalidField("modalities", "array of strings")
@@ -334,14 +303,14 @@ func checkForbidden(obj map[string]json.RawMessage) error {
 	// Never silently discard a safety policy or an explicit tool budget.
 	for _, field := range []string{"max_tool_calls", "moderation", "multi_agent"} {
 		if r := obj[field]; rawPresent(r) {
-			if b, ok := rawBool(r); field == "multi_agent" && ok && !b {
+			if b, ok := decodeScalar[bool](r); field == "multi_agent" && ok && !b {
 				continue
 			}
 			return unsupportedField(field, "unsupported by the subscription endpoint")
 		}
 	}
 	for _, field := range []string{"programmatic_tool_calling", "tool_search"} {
-		if r, ok := obj[field]; ok && rawPresent(r) {
+		if r := obj[field]; rawPresent(r) {
 			return unsupportedField(field, "top-level tool search and programmatic tool calling are not supported by the subscription endpoint")
 		}
 	}
@@ -357,149 +326,128 @@ var droppedRequestFields = []string{
 	"repetition_penalty", "typical_p", "top_a",
 }
 
-func resolveModel(obj map[string]json.RawMessage, override string) (string, error) {
-	if override != "" {
-		return override, nil
-	}
-	r, ok := obj["model"]
-	if !ok || isNullRaw(r) {
-		return "", missingField("model")
-	}
-	s, ok := rawString(r)
-	if !ok {
-		return "", invalidField("model", "string")
-	}
-	if s == "" {
-		return "", missingField("model")
-	}
-	return s, nil
-}
-
 func prepareRequest(obj map[string]json.RawMessage, model string, chat bool) ([]byte, error) {
-	modelName, err := resolveModel(obj, model)
+	if model == "" {
+		var err error
+		model, err = optionalStringField(obj, "model")
+		if err != nil {
+			return nil, err
+		}
+		if model == "" {
+			return nil, missingField("model")
+		}
+	}
+	input, err := prepareInput(obj, chat)
 	if err != nil {
 		return nil, err
 	}
-
-	inputOut, err := prepareInput(obj, chat)
+	additional, tools, err := splitTools(obj, chat)
 	if err != nil {
 		return nil, err
 	}
-
-	var toolsRaw json.RawMessage
-	var additionalTools []any
-	if r, ok := obj["tools"]; ok && rawPresent(r) {
-		if chat {
-			additionalTools, err = splitChatTools(r)
-		} else {
-			additionalTools, toolsRaw, err = splitResponsesTools(r)
-		}
-		if err != nil {
-			return nil, err
-		}
-	} else if r, ok := obj["functions"]; ok && rawPresent(r) {
-		additionalTools, err = legacyFunctionsAsAdditional(r)
-		if err != nil {
-			return nil, err
-		}
+	if len(additional) != 0 {
+		group := map[string]any{"type": "additional_tools", "role": "developer", "tools": additional}
+		input = append([]any{group}, input...)
 	}
-	inputOut, err = prependAdditionalTools(inputOut, additionalTools)
-	if err != nil {
-		return nil, err
-	}
-
-	var toolChoiceRaw json.RawMessage
-	if r, ok := obj["tool_choice"]; ok && rawPresent(r) {
-		toolChoiceRaw, err = normalizeToolChoice(r, chat)
-		if err != nil {
-			return nil, err
-		}
-	} else if r, ok := obj["function_call"]; ok && rawPresent(r) {
-		toolChoiceRaw, err = convertLegacyFunctionCall(r)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var reasoningRaw json.RawMessage
-	if r, ok := obj["reasoning"]; ok && rawPresent(r) {
-		reasoningRaw = r
-	}
-	if r, ok := obj["reasoning_effort"]; ok && rawPresent(r) {
-		s, ok := rawString(r)
-		if !ok {
-			return nil, invalidField("reasoning_effort", "string")
-		}
-		reasoningRaw, err = mergeField(reasoningRaw, "reasoning", "effort", marshalRaw(s))
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var textRaw json.RawMessage
-	if r, ok := obj["text"]; ok && rawPresent(r) {
-		textRaw = r
-	}
-	if r, ok := obj["response_format"]; ok && rawPresent(r) {
-		formatRaw, err := convertResponseFormat(r)
-		if err != nil {
-			return nil, err
-		}
-		textRaw, err = mergeField(textRaw, "text", "format", formatRaw)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if r, ok := obj["verbosity"]; ok && rawPresent(r) {
-		s, ok := rawString(r)
-		if !ok {
-			return nil, invalidField("verbosity", "string")
-		}
-		textRaw, err = mergeField(textRaw, "text", "verbosity", marshalRaw(s))
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	out := map[string]json.RawMessage{
-		"model":  marshalRaw(modelName),
-		"input":  inputOut,
+		"model":  marshalRaw(model),
+		"input":  marshalRaw(input),
 		"store":  json.RawMessage("false"),
 		"stream": json.RawMessage("true"),
 	}
-	if toolsRaw != nil {
-		out["tools"] = toolsRaw
+	if tools != nil {
+		out["tools"] = tools
 	}
-	if toolChoiceRaw != nil {
-		out["tool_choice"] = toolChoiceRaw
+	choice, err := normalizeToolChoice(obj, chat)
+	if err != nil {
+		return nil, err
 	}
-	if reasoningRaw != nil {
-		out["reasoning"] = reasoningRaw
+	if choice != nil {
+		out["tool_choice"] = choice
 	}
-	if textRaw != nil {
-		out["text"] = textRaw
+	for _, key := range []string{"text", "reasoning"} {
+		if rawPresent(obj[key]) {
+			out[key] = obj[key]
+		}
+	}
+	for _, opt := range []struct{ source, target, field string }{
+		{"reasoning_effort", "reasoning", "effort"},
+		{"response_format", "text", "format"},
+		{"verbosity", "text", "verbosity"},
+	} {
+		value := obj[opt.source]
+		if !rawPresent(value) {
+			continue
+		}
+		if opt.source == "response_format" {
+			value, err = convertResponseFormat(value)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			text, ok := rawString(value)
+			if !ok {
+				return nil, invalidField(opt.source, "string")
+			}
+			value = marshalRaw(text)
+		}
+		out[opt.target], err = mergeField(out[opt.target], opt.target, opt.field, value)
+		if err != nil {
+			return nil, err
+		}
 	}
 	copyRequestFields(out, obj, chat)
 	return json.Marshal(out)
 }
 
-func prepareInput(obj map[string]json.RawMessage, chat bool) (json.RawMessage, error) {
+func stringOrArray(raw json.RawMessage, path string) ([]json.RawMessage, error) {
+	if !rawPresent(raw) {
+		return nil, missingField(path)
+	}
+	if bytes.HasPrefix(raw, []byte("\"")) {
+		return []json.RawMessage{raw}, nil
+	}
+	items, err := decodeArray(raw, path)
+	if err != nil {
+		return nil, invalidField(path, "string or array")
+	}
+	return items, nil
+}
+
+func prepareInput(obj map[string]json.RawMessage, chat bool) ([]any, error) {
+	var items []json.RawMessage
+	var err error
+	key := "input"
 	if chat {
-		if isNullRaw(obj["messages"]) {
+		key = "messages"
+		if !rawPresent(obj["messages"]) {
 			return nil, missingField("messages")
 		}
-		return convertChatMessages(obj["messages"])
+		items, err = decodeArray(obj[key], key)
+		if err == nil && len(items) == 0 {
+			return nil, invalidField("messages", "non-empty array")
+		}
+	} else {
+		items, err = stringOrArray(obj[key], key)
 	}
-	if isNullRaw(obj["input"]) {
-		return nil, missingField("input")
+	if err != nil {
+		return nil, err
 	}
-	return normalizeInput(obj["input"])
+	out := make([]any, 0, len(items))
+	for i, raw := range items {
+		next, err := normalizeInputItem(raw, fmt.Sprintf("%s[%d]", key, i), chat)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, next...)
+	}
+	return out, nil
 }
 
 func copyRequestFields(out, obj map[string]json.RawMessage, chat bool) {
 	if chat {
 		for _, k := range []string{"include", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_options", "instructions", "service_tier"} {
-			if r, ok := obj[k]; ok && rawPresent(r) {
+			if r := obj[k]; rawPresent(r) {
 				out[k] = r
 			}
 		}
@@ -518,38 +466,6 @@ func copyRequestFields(out, obj map[string]json.RawMessage, chat bool) {
 	}
 }
 
-func normalizeInput(raw json.RawMessage) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, missingField("input")
-	}
-	switch trimmed[0] {
-	case '"':
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, invalidField("input", "string or array")
-		}
-		item := newMessageItem("user", []any{map[string]any{"type": "input_text", "text": s}})
-		return marshalRaw([]any{item}), nil
-	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, invalidField("input", "string or array")
-		}
-		out := make([]any, 0, len(items))
-		for i, itemRaw := range items {
-			item, err := normalizeInputItem(itemRaw, fmt.Sprintf("input[%d]", i))
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, item)
-		}
-		return marshalRaw(out), nil
-	default:
-		return nil, invalidField("input", "string or array")
-	}
-}
-
 func newMessageItem(role string, content any) map[string]any {
 	return map[string]any{"type": "message", "role": role, "content": content}
 }
@@ -561,55 +477,108 @@ func textPartType(role string) string {
 	return "input_text"
 }
 
-func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, invalidField(path, "object or string")
-		}
-		return newMessageItem("user", []any{map[string]any{"type": "input_text", "text": s}}), nil
+func normalizeInputItem(raw json.RawMessage, path string, chat bool) ([]any, error) {
+	if !chat && bytes.HasPrefix(raw, []byte("\"")) {
+		text, _ := rawString(raw)
+		return []any{newMessageItem("user", []any{map[string]any{"type": "input_text", "text": text}})}, nil
 	}
-	obj, err := decodeObject(trimmed, path)
+	obj, err := decodeObject(raw, path)
 	if err != nil {
 		return nil, err
 	}
-	typ, _ := optionalStringField(obj, "type")
-	if typ == "" {
-		if _, hasRole := obj["role"]; hasRole {
-			typ = "message"
-		} else {
-			return nil, missingField(path + ".type")
+	if !chat {
+		typ, _ := optionalStringField(obj, "type")
+		if typ == "" {
+			if _, ok := obj["role"]; !ok {
+				return nil, missingField(path + ".type")
+			}
+		} else if typ != "message" {
+			item, err := normalizeHistoryItem(typ, obj, raw, path)
+			if err != nil {
+				return nil, err
+			}
+			return []any{item}, nil
 		}
 	}
-	switch typ {
-	case "message":
-		role, err := requiredStringField(obj, "role", path+".role")
-		if err != nil {
-			return nil, err
-		}
-		if role == "system" {
-			role = "developer"
-		}
-		switch role {
-		case "user", "assistant", "developer":
-		default:
+	role, err := requiredStringField(obj, "role", path+".role")
+	if err != nil {
+		return nil, err
+	}
+	switch role {
+	case "system":
+		role = "developer"
+	case "user", "developer", "assistant":
+	case "tool":
+		if !chat {
 			return nil, unsupportedField(path+".role", "unsupported message role")
 		}
-		parts, err := normalizeMessageContent(obj["content"], role, path+".content", false)
+		callID, err := optionalStringField(obj, "tool_call_id")
+		if err != nil {
+			return nil, invalidField(path+".tool_call_id", "string")
+		}
+		if callID == "" {
+			return nil, missingField(path + ".tool_call_id")
+		}
+		output, err := normalizeToolOutput(obj["content"], path+".content", true)
 		if err != nil {
 			return nil, err
 		}
-		// Copy all original fields so vendor/new fields are not lost; only
-		// type/role/content are normalized.
-		item := make(map[string]any, len(obj))
-		for k, v := range obj {
-			item[k] = v
+		return []any{map[string]any{
+			"type":    "function_call_output",
+			"call_id": callID,
+			"output":  output,
+		}}, nil
+	default:
+		return nil, unsupportedField(path+".role", "unsupported message role")
+	}
+	var parts []any
+	if !chat || role != "assistant" || rawPresent(obj["content"]) {
+		parts, err = normalizeMessageContent(obj["content"], role, path+".content", chat)
+		if err != nil {
+			return nil, err
 		}
-		item["type"] = "message"
-		item["role"] = role
-		item["content"] = parts
-		return item, nil
+	}
+	if !chat {
+		obj["type"] = marshalRaw("message")
+		obj["role"] = marshalRaw(role)
+		obj["content"] = marshalRaw(parts)
+		return []any{obj}, nil
+	}
+	if role != "assistant" {
+		return []any{newMessageItem(role, parts)}, nil
+	}
+	return assistantHistory(obj, parts, path)
+}
+
+func assistantHistory(obj map[string]json.RawMessage, parts []any, path string) ([]any, error) {
+	items := make([]any, 0, 2)
+	if rawPresent(obj["refusal"]) {
+		refusal, ok := rawString(obj["refusal"])
+		if !ok {
+			return nil, invalidField(path+".refusal", "string")
+		}
+		if refusal != "" {
+			parts = append(parts, map[string]any{"type": "refusal", "refusal": refusal})
+		}
+	}
+	if len(parts) > 0 {
+		items = append(items, newMessageItem("assistant", parts))
+	}
+	if tcRaw := obj["tool_calls"]; rawPresent(tcRaw) {
+		tcs, err := convertChatToolCalls(tcRaw, path+".tool_calls")
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, tcs...)
+	}
+	if fcRaw := obj["function_call"]; rawPresent(fcRaw) {
+		return nil, unsupportedField(path+".function_call", "legacy function_call messages are not supported")
+	}
+	return items, nil
+}
+
+func normalizeHistoryItem(typ string, obj map[string]json.RawMessage, raw json.RawMessage, path string) (any, error) {
+	switch typ {
 	case "function_call":
 		if _, err := requiredStringField(obj, "name", path+".name"); err != nil {
 			return nil, err
@@ -618,16 +587,12 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 		if _, err := requiredStringField(obj, "call_id", path+".call_id"); err != nil {
 			return nil, err
 		}
-		item := make(map[string]any, len(obj))
-		for k, v := range obj {
-			item[k] = v
-		}
-		if r, ok := obj["arguments"]; ok && rawPresent(r) {
+		if r := obj["arguments"]; rawPresent(r) {
 			if _, ok := rawString(r); !ok {
-				item["arguments"] = string(bytes.TrimSpace(r))
+				obj["arguments"] = marshalRaw(string(r))
 			}
 		}
-		return item, nil
+		return obj, nil
 	case "function_call_output":
 		if _, err := requiredStringField(obj, "call_id", path+".call_id"); err != nil {
 			return nil, err
@@ -665,11 +630,11 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 				return nil, unsupportedField(path+".action.type", "unsupported web search action")
 			}
 		}
-		return json.RawMessage(trimmed), nil
+		return raw, nil
 	case "reasoning":
 		// Preserve the reasoning item verbatim (including encrypted_content and
 		// any new fields); reasoning is opaque to the converter.
-		return json.RawMessage(trimmed), nil
+		return raw, nil
 	case "additional_tools":
 		// Tool definitions are not message content and cannot mark a breakpoint.
 		if rawPresent(obj["prompt_cache_breakpoint"]) {
@@ -678,11 +643,11 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 		if err := rejectUnsupportedNestedTools(obj, path, 0); err != nil {
 			return nil, err
 		}
-		return json.RawMessage(trimmed), nil
+		return raw, nil
 	case "custom_tool_call", "custom_tool_call_output":
 		// Custom tool history is opaque here; preserve call IDs, names and
 		// inputs exactly instead of translating them into function_call items.
-		return json.RawMessage(trimmed), nil
+		return raw, nil
 	case "item_reference":
 		return nil, unsupportedField(path, "stored item references are not supported by the subscription endpoint")
 	case "mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response",
@@ -695,46 +660,27 @@ func normalizeInputItem(raw json.RawMessage, path string) (any, error) {
 }
 
 func normalizeMessageContent(raw json.RawMessage, role, path string, chat bool) ([]any, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, missingField(path)
+	parts, err := stringOrArray(raw, path)
+	if err != nil {
+		return nil, err
 	}
-	switch trimmed[0] {
-	case '"':
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, invalidField(path, "string or array")
+	out := make([]any, 0, len(parts))
+	for i, p := range parts {
+		part, err := normalizeContentPart(p, role, fmt.Sprintf("%s[%d]", path, i), chat)
+		if err != nil {
+			return nil, err
 		}
-		return []any{map[string]any{"type": textPartType(role), "text": s}}, nil
-	case '[':
-		var parts []json.RawMessage
-		if err := json.Unmarshal(trimmed, &parts); err != nil {
-			return nil, invalidField(path, "string or array")
-		}
-		out := make([]any, 0, len(parts))
-		for i, p := range parts {
-			part, err := normalizeContentPart(p, role, fmt.Sprintf("%s[%d]", path, i), chat)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, part)
-		}
-		return out, nil
-	default:
-		return nil, invalidField(path, "string or array")
+		out = append(out, part)
 	}
+	return out, nil
 }
 
 func normalizeContentPart(raw json.RawMessage, role, path string, chat bool) (any, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, invalidField(path, "object or string")
-		}
-		return map[string]any{"type": textPartType(role), "text": s}, nil
+	if bytes.HasPrefix(raw, []byte("\"")) {
+		text, _ := rawString(raw)
+		return map[string]any{"type": textPartType(role), "text": text}, nil
 	}
-	obj, err := decodeObject(trimmed, path)
+	obj, err := decodeObject(raw, path)
 	if err != nil {
 		return nil, err
 	}
@@ -811,101 +757,76 @@ func normalizeImagePart(obj map[string]json.RawMessage, path string) (any, error
 	if rawPresent(obj["file_id"]) {
 		return nil, unsupportedField(path+".file_id", "stored images are not supported by the subscription endpoint")
 	}
-	out := map[string]any{"type": "input_image"}
-	url := ""
-	detail := ""
-	if r, ok := obj["image_url"]; ok && rawPresent(r) {
+	var url, detail string
+	if r := obj["image_url"]; rawPresent(r) {
 		if s, ok := rawString(r); ok {
 			url = s
 		} else {
-			imgObj, err := decodeObject(r, path+".image_url")
+			image, err := decodeObject(r, path+".image_url")
 			if err != nil {
 				return nil, err
 			}
-			if u, ok := imgObj["url"]; ok && rawPresent(u) {
-				s, ok := rawString(u)
-				if !ok {
-					return nil, invalidField(path+".image_url.url", "string")
-				}
-				url = s
+			url, err = optionalStringField(image, "url")
+			if err != nil {
+				return nil, invalidField(path+".image_url.url", "string")
 			}
-			if d, ok := imgObj["detail"]; ok && rawPresent(d) {
-				s, ok := rawString(d)
-				if !ok {
-					return nil, invalidField(path+".image_url.detail", "string")
-				}
-				detail = s
+			detail, err = optionalStringField(image, "detail")
+			if err != nil {
+				return nil, invalidField(path+".image_url.detail", "string")
 			}
 		}
 	}
-	if url != "" {
-		out["image_url"] = url
-	}
-	if r, ok := obj["detail"]; ok && rawPresent(r) {
-		s, ok := rawString(r)
+	if rawPresent(obj["detail"]) {
+		var ok bool
+		detail, ok = rawString(obj["detail"])
 		if !ok {
 			return nil, invalidField(path+".detail", "string")
 		}
-		detail = s
-	}
-	if detail != "" {
-		out["detail"] = detail
 	}
 	if url == "" {
 		return nil, missingField(path + ".image_url")
+	}
+	out := map[string]any{"type": "input_image", "image_url": url}
+	if detail != "" {
+		out["detail"] = detail
 	}
 	return withCacheBreakpoint(out, obj["prompt_cache_breakpoint"]), nil
 }
 
 func normalizeToolOutput(raw json.RawMessage, path string, chat bool) (any, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, missingField(path)
+	if bytes.HasPrefix(raw, []byte("\"")) {
+		return raw, nil
 	}
-	switch trimmed[0] {
-	case '"':
-		return json.RawMessage(trimmed), nil
-	case '[':
-		var parts []json.RawMessage
-		if err := json.Unmarshal(trimmed, &parts); err != nil {
-			return nil, invalidField(path, "string or array")
+	if chat {
+		parts, err := normalizeMessageContent(raw, "tool", path, true)
+		if err != nil {
+			return nil, err
 		}
-		out := make([]any, 0, len(parts))
-		for i, p := range parts {
-			var nativeMedia bool
-			if !chat {
-				// Responses also carries opaque vendor results. Inspect only
-				// protocol media and references, not arbitrary tool data.
-				var header struct {
-					Type string `json:"type"`
-				}
-				_ = json.Unmarshal(p, &header)
-				switch header.Type {
-				case "input_image", "input_file":
-					nativeMedia = true
-				case "image_url", "file", "item_reference":
-				default:
-					out = append(out, p)
-					continue
-				}
-			}
+		return collapseChatToolText(parts), nil
+	}
+	parts, err := stringOrArray(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	for i, p := range parts {
+		// Responses also carries opaque vendor results. Inspect only
+		// protocol media and references, not arbitrary tool data.
+		var header struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(p, &header)
+		switch header.Type {
+		case "input_image", "input_file", "image_url", "file", "item_reference":
 			part, err := normalizeContentPart(p, "tool", fmt.Sprintf("%s[%d]", path, i), true)
 			if err != nil {
 				return nil, err
 			}
-			if nativeMedia {
-				// Validate without discarding Responses-specific metadata.
-				part = p
+			if header.Type != "input_image" && header.Type != "input_file" {
+				parts[i] = marshalRaw(part)
 			}
-			out = append(out, part)
 		}
-		if chat {
-			return collapseChatToolText(out), nil
-		}
-		return out, nil
-	default:
-		return nil, invalidField(path, "string or array")
 	}
+	return parts, nil
 }
 
 func unsupportedResponsesToolReason(typ string) (string, bool) {
@@ -923,13 +844,6 @@ func unsupportedResponsesToolReason(typ string) (string, bool) {
 func isNamespacedTool(obj map[string]json.RawMessage) bool {
 	r, ok := obj["namespace"]
 	return ok && rawPresent(r) && !isEmptyStringRaw(r)
-}
-
-func toolTypeReason(typ string) string {
-	if reason, ok := unsupportedResponsesToolReason(typ); ok {
-		return reason
-	}
-	return "unsupported tool type"
 }
 
 // Follow only protocol containers. A function schema or custom format can
@@ -970,107 +884,77 @@ func rejectUnsupportedNestedTools(obj map[string]json.RawMessage, path string, d
 	return nil
 }
 
-// splitResponsesTools separates top-level ungrouped function/custom tools
+// splitTools separates top-level ungrouped function/custom tools
 // (which the subscription endpoint takes through additional_tools input items)
 // from other top-level tools such as namespaces and web search. Existing
 // namespace groupings are kept intact and every tool name is preserved.
-func splitResponsesTools(raw json.RawMessage) (additional []any, remaining json.RawMessage, err error) {
-	var remainingList []any
-	arr, err := decodeArray(raw, "tools")
+func splitTools(request map[string]json.RawMessage, chat bool) (additional []any, remaining json.RawMessage, err error) {
+	field := "tools"
+	if !rawPresent(request[field]) {
+		field = "functions"
+		if !rawPresent(request[field]) {
+			return nil, nil, nil
+		}
+	}
+	arr, err := decodeArray(request[field], field)
 	if err != nil {
 		return nil, nil, err
 	}
+	var top []any
 	for i, tr := range arr {
-		path := fmt.Sprintf("tools[%d]", i)
+		path := fmt.Sprintf("%s[%d]", field, i)
 		obj, err := decodeObject(tr, path)
 		if err != nil {
 			return nil, nil, err
 		}
+		if field == "functions" {
+			tool, err := functionDefinition(obj, path)
+			if err != nil {
+				return nil, nil, err
+			}
+			additional = append(additional, tool)
+			continue
+		}
 		typ, _ := optionalStringField(obj, "type")
 		if typ == "" {
-			if _, ok := obj["function"]; ok {
-				typ = "function"
-			} else {
+			if _, ok := obj["function"]; !chat && !ok {
 				return nil, nil, missingField(path + ".type")
 			}
+			typ = "function"
 		}
 		if reason, bad := unsupportedResponsesToolReason(typ); bad {
 			return nil, nil, unsupportedField(path, reason)
 		}
+		if chat && typ != "function" {
+			return nil, nil, unsupportedField(path, "unsupported tool type")
+		}
+		var tool any = tr
 		switch typ {
-		case "function", "custom":
-			var tool any = tr
-			if typ == "function" {
-				tool, err = convertFunctionTool(obj, tr, path)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-			if isNamespacedTool(obj) {
-				remainingList = append(remainingList, tool)
-			} else {
-				additional = append(additional, tool)
-			}
-		default:
-			if typ == "namespace" || typ == "additional_tools" {
-				if err := rejectUnsupportedNestedTools(obj, path, 0); err != nil {
-					return nil, nil, err
-				}
-			}
-			remainingList = append(remainingList, tr)
+		case "function":
+			tool, err = convertFunctionTool(obj, tr, path)
+		case "namespace", "additional_tools":
+			err = rejectUnsupportedNestedTools(obj, path, 0)
 		}
-	}
-	if len(remainingList) == 0 {
-		return additional, nil, nil
-	}
-	return additional, marshalRaw(remainingList), nil
-}
-
-func splitChatTools(raw json.RawMessage) (additional []any, err error) {
-	arr, err := decodeArray(raw, "tools")
-	if err != nil {
-		return nil, err
-	}
-	for i, tr := range arr {
-		path := fmt.Sprintf("tools[%d]", i)
-		obj, err := decodeObject(tr, path)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		typ, _ := optionalStringField(obj, "type")
-		if typ == "" {
-			typ = "function"
+		if chat || (typ == "function" || typ == "custom") && !isNamespacedTool(obj) {
+			additional = append(additional, tool)
+		} else {
+			top = append(top, tool)
 		}
-		if typ != "function" {
-			return nil, unsupportedField(path, toolTypeReason(typ))
+	}
+	if field == "functions" {
+		var legacy []any
+		if json.Unmarshal(marshalRaw(additional), &legacy) != nil {
+			return nil, nil, errInvalidBody
 		}
-		tool, err := convertFunctionTool(obj, tr, path)
-		if err != nil {
-			return nil, err
-		}
-		additional = append(additional, tool)
+		additional = legacy
 	}
-	return additional, nil
-}
-
-func prependAdditionalTools(inputRaw json.RawMessage, tools []any) (json.RawMessage, error) {
-	if len(tools) == 0 {
-		return inputRaw, nil
+	if len(top) > 0 {
+		remaining = marshalRaw(top)
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(inputRaw, &items); err != nil {
-		return nil, errInvalidBody
-	}
-	out := make([]any, 0, len(items)+1)
-	out = append(out, map[string]any{
-		"type":  "additional_tools",
-		"role":  "developer",
-		"tools": tools,
-	})
-	for _, item := range items {
-		out = append(out, json.RawMessage(item))
-	}
-	return marshalRaw(out), nil
+	return additional, remaining, nil
 }
 
 func convertFunctionTool(outer map[string]json.RawMessage, raw json.RawMessage, path string) (any, error) {
@@ -1107,18 +991,22 @@ func functionDefinition(fn map[string]json.RawMessage, path string) (map[string]
 		return nil, err
 	}
 	tool := map[string]any{"type": "function", "name": name}
-	if r, ok := fn["description"]; ok && rawPresent(r) {
+	if r := fn["parameters"]; rawPresent(r) {
+		tool["parameters"] = r
+	}
+	return definitionOptions(fn, tool, path)
+}
+
+func definitionOptions(fn map[string]json.RawMessage, tool map[string]any, path string) (map[string]any, error) {
+	if r := fn["description"]; rawPresent(r) {
 		s, ok := rawString(r)
 		if !ok {
 			return nil, invalidField(path+".description", "string")
 		}
 		tool["description"] = s
 	}
-	if r, ok := fn["parameters"]; ok && rawPresent(r) {
-		tool["parameters"] = r
-	}
-	if r, ok := fn["strict"]; ok && rawPresent(r) {
-		b, ok := rawBool(r)
+	if r := fn["strict"]; rawPresent(r) {
+		b, ok := decodeScalar[bool](r)
 		if !ok {
 			return nil, invalidField(path+".strict", "boolean")
 		}
@@ -1127,118 +1015,64 @@ func functionDefinition(fn map[string]json.RawMessage, path string) (map[string]
 	return tool, nil
 }
 
-func convertLegacyFunctions(raw json.RawMessage) (json.RawMessage, error) {
-	arr, err := decodeArray(raw, "functions")
+func normalizeToolChoice(request map[string]json.RawMessage, chat bool) (json.RawMessage, error) {
+	path := "tool_choice"
+	if !rawPresent(request[path]) {
+		path = "function_call"
+		if !rawPresent(request[path]) {
+			return nil, nil
+		}
+	}
+	raw := request[path]
+	if s, ok := rawString(raw); ok {
+		if s == "auto" || s == "none" || path == "tool_choice" && s == "required" {
+			return raw, nil
+		}
+		if path == "function_call" {
+			return nil, unsupportedField(path, "unsupported function call mode")
+		}
+		return nil, unsupportedField(path, "unsupported tool choice")
+	}
+	obj, err := decodeObject(raw, path)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]any, 0, len(arr))
-	for i, fr := range arr {
-		path := fmt.Sprintf("functions[%d]", i)
-		obj, err := decodeObject(fr, path)
+	if path == "tool_choice" {
+		typ, err := optionalStringField(obj, "type")
+		if err != nil {
+			return nil, invalidField("tool_choice.type", "string")
+		}
+		if typ == "" {
+			return nil, missingField("tool_choice.type")
+		}
+		if !chat && (typ == "allowed_tools" || typ == "namespace" || typ == "additional_tools") {
+			if err := rejectUnsupportedNestedTools(obj, "tool_choice", 0); err != nil {
+				return nil, err
+			}
+			return raw, nil
+		}
+		if typ != "function" {
+			if reason, bad := unsupportedResponsesToolReason(typ); bad {
+				return nil, unsupportedField("tool_choice", reason)
+			}
+			if chat {
+				return nil, unsupportedField("tool_choice", "unsupported tool choice")
+			}
+			return raw, nil
+		}
+		if !rawPresent(obj["function"]) {
+			if _, err := requiredStringField(obj, "name", path+".name"); err != nil {
+				return nil, err
+			}
+			return raw, nil
+		}
+		path += ".function"
+		obj, err = decodeObject(obj["function"], path)
 		if err != nil {
 			return nil, err
 		}
-		tool, err := functionDefinition(obj, path)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, tool)
 	}
-	return marshalRaw(out), nil
-}
-
-func legacyFunctionsAsAdditional(raw json.RawMessage) ([]any, error) {
-	converted, err := convertLegacyFunctions(raw)
-	if err != nil {
-		return nil, err
-	}
-	var tools []any
-	if err := json.Unmarshal(converted, &tools); err != nil {
-		return nil, errInvalidBody
-	}
-	return tools, nil
-}
-
-func normalizeToolChoice(raw json.RawMessage, chat bool) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, missingField("tool_choice")
-	}
-	if trimmed[0] == '"' {
-		s, ok := rawString(trimmed)
-		if !ok {
-			return nil, invalidField("tool_choice", "string or object")
-		}
-		switch s {
-		case "auto", "none", "required":
-			return trimmed, nil
-		default:
-			return nil, unsupportedField("tool_choice", "unsupported tool choice")
-		}
-	}
-	obj, err := decodeObject(trimmed, "tool_choice")
-	if err != nil {
-		return nil, err
-	}
-	typ, err := optionalStringField(obj, "type")
-	if err != nil {
-		return nil, invalidField("tool_choice.type", "string")
-	}
-	if typ == "" {
-		return nil, missingField("tool_choice.type")
-	}
-	if !chat && (typ == "allowed_tools" || typ == "namespace" || typ == "additional_tools") {
-		if err := rejectUnsupportedNestedTools(obj, "tool_choice", 0); err != nil {
-			return nil, err
-		}
-		return trimmed, nil
-	}
-	if typ != "function" {
-		if reason, bad := unsupportedResponsesToolReason(typ); bad {
-			return nil, unsupportedField("tool_choice", reason)
-		}
-		if chat {
-			return nil, unsupportedField("tool_choice", "unsupported tool choice")
-		}
-		return trimmed, nil
-	}
-	if nested, ok := obj["function"]; ok && rawPresent(nested) {
-		fn, err := decodeObject(nested, "tool_choice.function")
-		if err != nil {
-			return nil, err
-		}
-		name, err := requiredStringField(fn, "name", "tool_choice.function.name")
-		if err != nil {
-			return nil, err
-		}
-		return marshalRaw(map[string]any{"type": "function", "name": name}), nil
-	}
-	if _, err := requiredStringField(obj, "name", "tool_choice.name"); err != nil {
-		return nil, err
-	}
-	return trimmed, nil
-}
-
-func convertLegacyFunctionCall(raw json.RawMessage) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if trimmed[0] == '"' {
-		s, ok := rawString(trimmed)
-		if !ok {
-			return nil, invalidField("function_call", "string or object")
-		}
-		switch s {
-		case "auto", "none":
-			return trimmed, nil
-		default:
-			return nil, unsupportedField("function_call", "unsupported function call mode")
-		}
-	}
-	obj, err := decodeObject(trimmed, "function_call")
-	if err != nil {
-		return nil, err
-	}
-	name, err := requiredStringField(obj, "name", "function_call.name")
+	name, err := requiredStringField(obj, "name", path+".name")
 	if err != nil {
 		return nil, err
 	}
@@ -1288,124 +1122,13 @@ func convertResponseFormat(raw json.RawMessage) (json.RawMessage, error) {
 			return nil, missingField("response_format.json_schema.schema")
 		}
 		out := map[string]any{"type": "json_schema", "name": name, "schema": schema}
-		if r, ok := schemaObj["description"]; ok && rawPresent(r) {
-			s, ok := rawString(r)
-			if !ok {
-				return nil, invalidField("response_format.json_schema.description", "string")
-			}
-			out["description"] = s
-		}
-		if r, ok := schemaObj["strict"]; ok && rawPresent(r) {
-			b, ok := rawBool(r)
-			if !ok {
-				return nil, invalidField("response_format.json_schema.strict", "boolean")
-			}
-			out["strict"] = b
+		out, err = definitionOptions(schemaObj, out, "response_format.json_schema")
+		if err != nil {
+			return nil, err
 		}
 		return marshalRaw(out), nil
 	default:
 		return nil, unsupportedField("response_format", "unsupported response format type")
-	}
-}
-
-func convertChatMessages(raw json.RawMessage) (json.RawMessage, error) {
-	msgs, err := decodeArray(raw, "messages")
-	if err != nil {
-		return nil, err
-	}
-	if len(msgs) == 0 {
-		return nil, invalidField("messages", "non-empty array")
-	}
-	out := make([]any, 0, len(msgs))
-	for i, mr := range msgs {
-		items, err := convertChatMessage(mr, fmt.Sprintf("messages[%d]", i))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, items...)
-	}
-	return marshalRaw(out), nil
-}
-
-func convertChatMessage(raw json.RawMessage, path string) ([]any, error) {
-	obj, err := decodeObject(raw, path)
-	if err != nil {
-		return nil, err
-	}
-	role, err := requiredStringField(obj, "role", path+".role")
-	if err != nil {
-		return nil, err
-	}
-	switch role {
-	case "system", "developer", "user":
-		outRole := role
-		if outRole == "system" {
-			outRole = "developer"
-		}
-		parts, err := normalizeMessageContent(obj["content"], outRole, path+".content", true)
-		if err != nil {
-			return nil, err
-		}
-		return []any{newMessageItem(outRole, parts)}, nil
-	case "assistant":
-		items := make([]any, 0, 2)
-		var parts []any
-		if contentRaw, ok := obj["content"]; ok && rawPresent(contentRaw) {
-			parts, err = normalizeMessageContent(contentRaw, "assistant", path+".content", true)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if rawPresent(obj["refusal"]) {
-			refusal, ok := rawString(obj["refusal"])
-			if !ok {
-				return nil, invalidField(path+".refusal", "string")
-			}
-			if refusal != "" {
-				parts = append(parts, map[string]any{"type": "refusal", "refusal": refusal})
-			}
-		}
-		if len(parts) > 0 {
-			items = append(items, newMessageItem("assistant", parts))
-		}
-		if tcRaw, ok := obj["tool_calls"]; ok && rawPresent(tcRaw) {
-			tcs, err := convertChatToolCalls(tcRaw, path+".tool_calls")
-			if err != nil {
-				return nil, err
-			}
-			items = append(items, tcs...)
-		}
-		if fcRaw, ok := obj["function_call"]; ok && rawPresent(fcRaw) {
-			return nil, unsupportedField(path+".function_call", "legacy function_call messages are not supported")
-		}
-		return items, nil
-	case "tool":
-		callIDRaw, ok := obj["tool_call_id"]
-		if !ok || isNullRaw(callIDRaw) {
-			return nil, missingField(path + ".tool_call_id")
-		}
-		callID, ok := rawString(callIDRaw)
-		if !ok {
-			return nil, invalidField(path+".tool_call_id", "string")
-		}
-		if callID == "" {
-			return nil, missingField(path + ".tool_call_id")
-		}
-		contentRaw, ok := obj["content"]
-		if !ok || isNullRaw(contentRaw) {
-			return nil, missingField(path + ".content")
-		}
-		output, err := normalizeToolOutput(contentRaw, path+".content", true)
-		if err != nil {
-			return nil, err
-		}
-		return []any{map[string]any{
-			"type":    "function_call_output",
-			"call_id": callID,
-			"output":  output,
-		}}, nil
-	default:
-		return nil, unsupportedField(path+".role", "unsupported message role")
 	}
 }
 
@@ -1460,7 +1183,7 @@ func convertChatToolCalls(raw json.RawMessage, path string) ([]any, error) {
 			return nil, err
 		}
 		args := ""
-		if r, ok := fn["arguments"]; ok && rawPresent(r) {
+		if r := fn["arguments"]; rawPresent(r) {
 			if s, ok := rawString(r); ok {
 				args = s
 			} else {

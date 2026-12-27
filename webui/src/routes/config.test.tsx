@@ -1,8 +1,8 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { toast } from "sonner"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import ConfigPage from "@/routes/config"
 import {
@@ -518,324 +518,293 @@ describe("系统配置页 · 错误", () => {
 })
 
 describe("系统配置页 · 数据库压缩", () => {
-  function withCompression(over: CompressionFixture = {}) {
+  const MiB = 1024 ** 2
+  const GiB = 1024 ** 3
+  const roomy = { ...reclaimable, file_size: GiB, disk_free_bytes: 8 * GiB }
+  const small = { auto_vacuum: 2, freelist_count: 1000 }
+  const halfway = { pending_rows: 60, framed_rows: 40, file_size: MiB }
+  const backup = { path: "/tmp/llmio.db.bak", size: 0, mtime: "", at: "", source: "missing" } as const
+  type Text = string | RegExp
+
+  function visible(...texts: Text[]) {
+    for (const text of texts) expect(screen.getByText(text)).toBeInTheDocument()
+  }
+
+  function absent(...texts: Text[]) {
+    for (const text of texts) expect(screen.queryByText(text)).not.toBeInTheDocument()
+  }
+
+  function button(name: Text) {
+    return screen.getByRole("button", { name })
+  }
+
+  function withCompression(over: CompressionFixture) {
     mocked.getCompression.mockResolvedValue(compressionStatus(over))
   }
 
-  function renderCompression(over: CompressionFixture) {
+  async function show(over: CompressionFixture = {}) {
+    const user = userEvent.setup()
     withCompression(over)
     renderPage()
+    await screen.findByRole("button", { name: "调整策略" })
+    const click = (name: Text) => user.click(button(name))
+    async function open(name: Text) {
+      await click(name)
+      return within(await screen.findByRole("dialog"))
+    }
+    async function tooltip(name: Text) {
+      await user.hover(button(name))
+      return screen.findByRole("tooltip")
+    }
+    return { user, click, open, tooltip }
   }
 
-  // 逐列求和曾漏掉响应体，补齐后又在 7.6 GiB 库上阻塞写入 4.24 秒。
-  // 直接取 file_size，包含页头、索引和空闲页，不再引入整表读事务。
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function usePollingClock() {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    return () => act(() => vi.advanceTimersByTimeAsync(2000))
+  }
+
+  it.each([
+    ["开始迁移", "确认无备份并继续", mocked.runCompression, "启动迁移失败"],
+    ["回滚为明文", "确认回滚", mocked.rollbackCompression, "回滚失败"],
+    [/^回收 /, "开始回收", mocked.reclaimStorage, "回收失败"],
+    ["立即重整", "开始重整", mocked.vacuumStorage, "重整失败"],
+    ["暂停", null, mocked.pauseCompression, "暂停失败"],
+    ["停止", null, mocked.stopReclaim, "停止回收失败"],
+  ] as const)("%s 请求失败保留操作入口，不刷新状态", async (name, confirm, request, failure) => {
+    request.mockRejectedValueOnce(new Error("busy"))
+    const { click } = await show({
+      running: name === "暂停",
+      reclaiming: name === "停止",
+      db: { ...reclaimable, framed_rows: 1 },
+    })
+    if (name === "回滚为明文") await click("更多操作")
+    await click(name)
+    if (confirm) await click(confirm)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(toast.error).toHaveBeenCalledWith(`${failure}: busy`)
+    expect(mocked.getCompression).toHaveBeenCalledTimes(1)
+    expect(button(confirm ?? name)).toBeEnabled()
+  })
+
+  it.each([
+    ["迁移", { running: true }, "暂停"],
+    ["回收", { reclaiming: true, reclaim: { kind: "vacuum" } }, "停止"],
+    ["重整", { reclaiming: true, reclaiming_kind: "vacuum" }, "重整中"],
+    ["仅历史记录", { state: { status: "running" }, reclaim: { status: "running" } }, null],
+  ] as const)("首次读取失败后重试：%s 按实际运行状态轮询", async (_, fixture, active) => {
+    const tick = usePollingClock()
+    const user = userEvent.setup()
+    mocked.getCompression.mockRejectedValueOnce(new Error("locked"))
+    withCompression(fixture)
+    renderPage()
+    await user.click(await screen.findByRole("button", { name: "重试" }))
+    expect(mocked.getCompression).toHaveBeenCalledTimes(2)
+    if (active) expect(button(active)).toBeInTheDocument()
+    else visible("正在统计待迁移行…")
+    withCompression({})
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(active ? 3 : 2)
+    if (active) expect(screen.queryByRole("button", { name: active })).not.toBeInTheDocument()
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(active ? 3 : 2)
+  })
+
+  it("启动首刷尚未运行时继续轮询，读失败后重试，两类任务各自收尾", async () => {
+    const tick = usePollingClock()
+    const { click } = await show({ reclaiming: true })
+    await click("开始迁移")
+    await click("确认无备份并继续")
+    expect(mocked.getCompression).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    mocked.getCompression.mockRejectedValueOnce(new Error("locked"))
+    await tick()
+    visible("读取压缩状态失败", "locked")
+    withCompression({ running: true })
+    await tick()
+    expect(button("暂停")).toBeEnabled()
+    expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument()
+    withCompression({ state: { status: "running" } })
+    await tick()
+    expect(button("开始迁移")).toBeEnabled()
+    visible("正在统计待迁移行…")
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(5)
+  })
+
   it.each([
     [10, "102.4×", "压缩比", "原始大小 ÷ 实际占用"],
     [512, "2.0×", "数据库占用", "库文件在磁盘上实际占用的大小"],
   ] as const)("原始 1 GiB ÷ 库文件 %i MiB = %s", async (size, ratio, label, tip) => {
-    const user = userEvent.setup()
-    renderCompression({
-      state: { status: "done", bytes_total: 1024 ** 3, bytes_before: 1024 ** 3 },
-      db: { framed_rows: 100, file_size: size * 1024 ** 2 },
+    const { tooltip } = await show({
+      state: { status: "done", bytes_total: GiB, bytes_before: GiB },
+      db: { framed_rows: 100, file_size: size * MiB },
     })
-    expect(await screen.findByText(ratio)).toBeInTheDocument()
-    if (size === 512) expect(screen.queryByText("102.4×")).not.toBeInTheDocument()
-    await user.hover(screen.getByRole("button", { name: label }))
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(tip)
+    visible(ratio)
+    if (size === 512) absent("102.4×")
+    expect(await tooltip(label)).toHaveTextContent(tip)
   })
 
-  // 帧比原文还大的行会保留为明文，迁移完成也不保证 pending_rows 归零。
   it("有压不动而留成明文的行时，压缩比照常显示", async () => {
-    renderCompression({
+    await show({
       state: {
         status: "done",
-        bytes_total: 1024 ** 3,
-        bytes_before: 1024 ** 3,
+        bytes_total: GiB,
+        bytes_before: GiB,
         scanned: 12483,
         total_rows: 12483,
         skipped: 15,
       },
-      db: {
-        pending_rows: 15, // 压不动的那几行，永远还是明文
-        framed_rows: 12468,
-        file_size: 10 * 1024 ** 2,
-      },
+      db: { pending_rows: 15, framed_rows: 12468, file_size: 10 * MiB },
     })
-
-    expect(await screen.findByText("102.4×")).toBeInTheDocument()
-    expect(screen.queryByText("还有未迁移的行，此比值不完整")).not.toBeInTheDocument()
+    visible("102.4×")
+    absent("还有未迁移的行，此比值不完整")
   })
 
-  // bytes_before 只覆盖扫过的行，不能用它除以全库占用。
-  it("迁移跑到一半就给出比值，并说明它还会涨", async () => {
-    renderCompression({
-      state: {
-        status: "running",
-        bytes_total: 2 * 1024 ** 3,
-        bytes_before: 1024 ** 3, // 只扫了一半 —— 它**不是**分子
-        scanned: 40,
-        total_rows: 100,
-      },
-      db: {
-        pending_rows: 60, // 还有 60 行是明文，占了分母的大半
-        framed_rows: 40,
-        file_size: 1024 ** 3,
-      },
+  it("迁移中用原文总量而非已扫描字节算比值，并说明它还会涨", async () => {
+    await show({
+      state: { status: "running", bytes_total: 2 * GiB, bytes_before: GiB, scanned: 40, total_rows: 100 },
+      db: { ...halfway, file_size: GiB },
     })
-
-    // 2 GiB ÷ 1 GiB = 2.0×（若误用 bytes_before 会得到 1.0×）
-    expect(await screen.findByText("2.0×")).toBeInTheDocument()
-    expect(screen.queryByText("1.0×")).not.toBeInTheDocument()
-    expect(
-      screen.getByText("迁移进行中：随着更多数据被压缩，此值会继续上升（刚开始时约为 1.0×）")
-    ).toBeInTheDocument()
+    visible("2.0×", "迁移进行中：随着更多数据被压缩，此值会继续上升（刚开始时约为 1.0×）")
+    absent("1.0×")
   })
 
-  it("还没量过原文合计时如实说没量过，不把点击开始迁移说成只读测量", async () => {
-    renderCompression({
-      db: { pending_rows: 12483, file_size: 5 * 1024 ** 3 },
-    })
-
-    expect(
-      await screen.findByText("原始大小尚未测量。迁移会统计原始大小并改写历史请求体。")
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/只读取记录头部/)).not.toBeInTheDocument()
-    expect(screen.queryByText("0.0×")).not.toBeInTheDocument()
-    expect(screen.getByText("尚未开始迁移：待迁移 12,483 行")).toBeInTheDocument()
+  it("原文未测量时不把迁移说成只读测量", async () => {
+    await show({ db: { pending_rows: 12483, file_size: 5 * GiB } })
+    visible("原始大小尚未测量。迁移会统计原始大小并改写历史请求体。", "尚未开始迁移：待迁移 12,483 行")
+    absent(/只读取记录头部/, "0.0×")
   })
 
-  // 迁移期间 SQLITE_BUSY 会让 db 为 null；不能当成含义相反的 auto_vacuum=0。
-  it("量不到库的现状时如实说量不到，不拿 0 冒充（更不整卡报错）", async () => {
-    const user = userEvent.setup()
-    renderCompression({ db: null })
-
-    expect(
-      await screen.findByText("数据库状态暂时无法读取，尚不能判断是否有待迁移行")
-    ).toBeInTheDocument()
-    expect(screen.queryByText("无待迁移的历史行")).not.toBeInTheDocument()
-    // 进度照常显示：它是另一条读法（读 Config），不该被库现状拖下水
-    expect(screen.getByText("进度")).toBeInTheDocument()
-    expect(screen.queryByText("0 / 0 行")).not.toBeInTheDocument()
+  it.each([
+    ["无法读取", { db: null }, "数据库状态暂时无法读取，尚不能判断是否有待迁移行"],
+    ["从未运行", {}, "无待迁移的历史行"],
+    ["本轮为空", { state: { status: "done" } }, "已完成：本轮没有需要改写的行"],
+    ["暂停", { state: { status: "paused" } }, "已暂停，尚无进度数据"],
+    ["失败", { state: { status: "failed" } }, "上次迁移失败，尚无进度数据"],
+  ] as const)("%s 时不显示虚假进度", async (scenario, fixture, message) => {
+    const { tooltip } = await show(fixture)
+    visible(message)
+    absent("0 / 0 行")
     expect(screen.queryByRole("meter")).not.toBeInTheDocument()
-    // auto_vacuum 那条警告不能出现——我们并不知道它是多少
-    expect(screen.queryByText(/当前数据库的 auto_vacuum 为 0/)).not.toBeInTheDocument()
-    // 真正无法读取的详细原因收在「实际占用」的帮助里
-    await user.hover(screen.getByRole("button", { name: "数据库占用" }))
-    expect((await screen.findByRole("tooltip")).textContent).toMatch(/本次读取被阻塞/)
+    if (scenario === "无法读取") {
+      visible("进度")
+      absent("无待迁移的历史行", /当前数据库的 auto_vacuum 为 0/)
+      expect((await tooltip("数据库占用")).textContent).toMatch(/本次读取被阻塞/)
+    }
+    if (scenario === "从未运行") {
+      visible("执行「开始迁移」后，新日志将直接压缩保存。")
+      expect(button("开始迁移")).toBeEnabled()
+    }
+  })
+
+  it.each(["running", "paused", "failed"] as const)("%s 显示已有进度和失败原因", async status => {
+    const details = status === "failed" ? { attempts: 3, last_error: "disk full" } : { bytes_total: MiB }
+    await show({ state: { status, total_rows: 100, scanned: 40, ...details }, db: halfway })
+    visible("40 / 100 行")
+    expect(screen.getByRole("meter", { name: "迁移进度 40%" })).toBeInTheDocument()
+    absent("0 / 0 行")
+    if (status === "paused") visible("已暂停")
+    if (status === "failed") visible(/连续失败 3 次后停止/, /disk full/)
   })
 
   it("库统计被阻塞时仍能区分写入排队、锁重试和实际丢失", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      db: null,
-      sqlite: { ...sqlite, waiting: 3, billing_queue: 12, audit_queue: 7 },
-    })
-
-    // 积压默认可见，不要求先展开诊断
-    expect(
-      await screen.findByText("写入积压：等待中 3 · 待写入 计费 12 / 审计 7")
-    ).toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: /运行诊断/ }))
-    expect(screen.getByText("3 个事务等待中")).toBeInTheDocument()
-    expect(screen.getByText("待写入：计费 12 · 审计 7")).toBeInTheDocument()
-    expect(screen.getByText("1.25 / 8.75 ms")).toBeInTheDocument()
-    expect(screen.getByText("遇锁 2 · 重试 4")).toBeInTheDocument()
-    expect(screen.getByText("计费失败 0 · 审计丢失 0")).toBeInTheDocument()
-    expect(screen.getByText(/每 1000 页触发自动检查点/)).toBeInTheDocument()
+    const { click } = await show({ db: null, sqlite: { ...sqlite, waiting: 3, billing_queue: 12, audit_queue: 7 } })
+    visible("写入积压：等待中 3 · 待写入 计费 12 / 审计 7")
+    await click(/运行诊断/)
+    visible(
+      "3 个事务等待中",
+      "待写入：计费 12 · 审计 7",
+      "1.25 / 8.75 ms",
+      "遇锁 2 · 重试 4",
+      "计费失败 0 · 审计丢失 0",
+      /每 1000 页触发自动检查点/,
+    )
   })
 
-  it("库的现状是上一次量到的时说清是几点量的", async () => {
+  it("旧读数标注测量时间", async () => {
     const at = new Date("2026-10-02T22:30:00").getTime()
-    renderCompression({
-      db: { stats_at: at, stale: true },
-    })
-
-    const hint = await screen.findByText(/数据库状态为 .* 的读数（当前数据库繁忙，暂时无法重新读取）/)
+    await show({ db: { stats_at: at, stale: true } })
+    const hint = screen.getByText(/数据库状态为 .* 的读数（当前数据库繁忙，暂时无法重新读取）/)
     expect(hint.textContent).toContain(new Date(at).toLocaleTimeString())
   })
 
-  it("auto_vacuum=0 时说清省下的空间还在文件里，要 VACUUM 才能还给磁盘", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      db: {
-        auto_vacuum: 0,
-        page_size: 4096,
-        freelist_count: 256, // 1 MiB
-      },
-    })
-
-    // 原因常显在回收按钮附近
-    expect(await screen.findByText(/回收不会产生任何效果/)).toBeInTheDocument()
-    // 完整概念收在「可回收空间」的帮助里
-    await user.hover(screen.getByRole("button", { name: "可回收空间" }))
-    expect((await screen.findByRole("tooltip")).textContent).toMatch(
+  it("auto_vacuum=0 时解释为何只有 VACUUM 才能归还磁盘空间", async () => {
+    const { tooltip } = await show({ db: { freelist_count: 256 } })
+    visible(/回收不会产生任何效果/)
+    expect((await tooltip("可回收空间")).textContent).toMatch(
       /当前数据库的 auto_vacuum 为 0，文件不会自动缩小，需要执行 VACUUM 才能把空间真正归还磁盘/
     )
   })
 
-  it("从未运行且无待迁移行时不显示 0 / 0 或 100% 进度，并说明开始迁移仍有意义", async () => {
-    renderCompression({ db: { pending_rows: 0, framed_rows: 0, file_size: 0 } })
-
-    expect(await screen.findByText("无待迁移的历史行")).toBeInTheDocument()
-    expect(
-      screen.getByText("执行「开始迁移」后，新日志将直接压缩保存。")
-    ).toBeInTheDocument()
-    expect(screen.queryByText("0 / 0 行")).not.toBeInTheDocument()
-    expect(screen.queryByRole("meter")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "开始迁移" })).toBeEnabled()
-  })
-
-  it.each(["running", "paused"] as const)("%s 显示已有进度而不是 0 / 0", async status => {
-    renderCompression({
-      state: { status, total_rows: 100, scanned: 40, bytes_total: 1024 ** 2 },
-      db: { pending_rows: 60, framed_rows: 40, file_size: 1024 ** 2 },
-    })
-    expect(await screen.findByText("40 / 100 行")).toBeInTheDocument()
-    expect(screen.getByRole("meter", { name: "迁移进度 40%" })).toBeInTheDocument()
-    expect(screen.queryByText("0 / 0 行")).not.toBeInTheDocument()
-    if (status === "paused") expect(screen.getByText("已暂停")).toBeInTheDocument()
-  })
-
-  it("失败时连续失败次数与错误信息在折叠外可见", async () => {
-    renderCompression({
-      state: {
-        status: "failed",
-        total_rows: 100,
-        scanned: 40,
-        attempts: 3,
-        last_error: "disk full",
-      },
-      db: { pending_rows: 60, framed_rows: 40, file_size: 1024 ** 2 },
-    })
-    expect(await screen.findByText(/连续失败 3 次后停止/)).toBeInTheDocument()
-    expect(screen.getByText(/disk full/)).toBeInTheDocument()
-    expect(screen.getByText("40 / 100 行")).toBeInTheDocument()
-  })
-
-  it("已完成但本轮没有任何待改写行时，不显示 0 / 0 的假进度", async () => {
-    renderCompression({
-      state: {
-        status: "done",
-        total_rows: 0,
-        scanned: 0,
-      },
-      db: { pending_rows: 0, framed_rows: 0, file_size: 0 },
-    })
-
-    expect(await screen.findByText("已完成：本轮没有需要改写的行")).toBeInTheDocument()
-    expect(screen.queryByText("0 / 0 行")).not.toBeInTheDocument()
-    expect(screen.queryByRole("meter")).not.toBeInTheDocument()
-  })
-
-  it("默认把 SQLite、分块表与上次回收记录收进「运行诊断」，展开后才显示", async () => {
-    const user = userEvent.setup()
-    renderCompression({
+  it("SQLite、分块表与上次回收记录仅在展开运行诊断后显示", async () => {
+    const { click } = await show({
       db: {
         pending_rows: 10,
         framed_rows: 20,
         block_rows: 5,
         block_group_rows: 2,
         block_group_bytes: 4096,
-        file_size: 8 * 1024 ** 2,
+        file_size: 8 * MiB,
       },
       sqlite,
-      reclaim: {
-        status: "done",
-        kind: "reclaim",
-        source: "manual",
-        freed_bytes: 1024 ** 2,
-        stop_reason: "empty",
-      },
+      reclaim: { status: "done", kind: "reclaim", source: "manual", freed_bytes: MiB, stop_reason: "empty" },
     })
-
-    expect(await screen.findByText("尚未开始迁移：待迁移 10 行")).toBeInTheDocument()
-    expect(screen.queryByText("分块表")).not.toBeInTheDocument()
-    expect(screen.queryByText("P99 等待 / 持锁")).not.toBeInTheDocument()
-    expect(screen.queryByText(/已释放 1/)).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: /运行诊断/ }))
-    expect(screen.getByText("分块表")).toBeInTheDocument()
-    expect(screen.getByText("P99 等待 / 持锁")).toBeInTheDocument()
-    expect(screen.getByText(/已释放 1/)).toBeInTheDocument()
+    const details = ["分块表", "P99 等待 / 持锁", /已释放 1/]
+    visible("尚未开始迁移：待迁移 10 行")
+    absent(...details)
+    await click(/运行诊断/)
+    visible(...details)
   })
 
   it("积压、写入失败与运行中状态在折叠外仍可见", async () => {
-    renderCompression({
+    await show({
       reclaiming: true,
       reclaiming_kind: "reclaim",
-      db: { auto_vacuum: 2, freelist_count: 1000 },
-      sqlite: {
-        ...sqlite,
-        waiting: 2,
-        billing_queue: 5,
-        audit_queue: 1,
-        billing_failures: 3,
-        audit_lost: 1,
-      },
+      db: small,
+      sqlite: { ...sqlite, waiting: 2, billing_queue: 5, audit_queue: 1, billing_failures: 3, audit_lost: 1 },
     })
-
-    expect(
-      await screen.findByText("写入积压：等待中 2 · 待写入 计费 5 / 审计 1")
-    ).toBeInTheDocument()
-    expect(screen.getByText("写入失败：计费 3 · 审计丢失 1")).toBeInTheDocument()
+    visible("写入积压：等待中 2 · 待写入 计费 5 / 审计 1", "写入失败：计费 3 · 审计丢失 1")
     expect(screen.getAllByText("回收中").length).toBeGreaterThan(0)
-    expect(screen.queryByText("P99 等待 / 持锁")).not.toBeInTheDocument()
+    absent("P99 等待 / 持锁")
   })
 
   it("备份路径收在可点击帮助里，卡片仍给出备份警告", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      backup: { path: "/tmp/llmio.db.bak", size: 0, mtime: "", at: "", source: "missing" },
-    })
-
-    expect(await screen.findByText("未找到备份")).toBeInTheDocument()
-    expect(screen.queryByText(/\/tmp\/llmio\.db\.bak/)).not.toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: "备份检测说明" }))
+    const { click } = await show({ backup })
+    visible("未找到备份")
+    absent(/\/tmp\/llmio\.db\.bak/)
+    await click("备份检测说明")
     expect(await screen.findByRole("dialog", { name: "备份检测说明" })).toHaveTextContent("/tmp/llmio.db.bak")
   })
 
   it("回收与重整按钮旁给出短风险提示，完整代价仍在确认窗里", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      db: {
-        auto_vacuum: 2,
-        freelist_count: 336_000,
-        file_size: 1024 ** 3,
-        disk_free_bytes: 8 * 1024 ** 3,
-      },
-    })
-
-    expect(
-      await screen.findByText("回收：写入排队超过 5 秒会失败。")
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText("重整：暂停读写，开始后无法中止。")
-    ).toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: /^回收 / }))
-    const dialog = await screen.findByRole("dialog")
-    expect(within(dialog).getByText(/写入请求会排队并变慢，而不会失败/)).toBeInTheDocument()
+    const { open } = await show({ db: roomy })
+    visible("回收：写入排队超过 5 秒会失败。", "重整：暂停读写，开始后无法中止。")
+    const dialog = await open(/^回收 /)
+    expect(dialog.getByText(/写入请求会排队并变慢，而不会失败/)).toBeInTheDocument()
   })
 
-  // 备份不能替代操作确认；无备份时还须把明确的确认传给后端存证。
   it.each([
     ["manual", 999, "开始迁移", false],
     ["missing", 0, "确认无备份并继续", true],
+    ["stale", 1, "确认无备份并继续", true],
   ] as const)("备份 %s：先确认再提交迁移", async (source, size, confirm, acknowledge) => {
-    const user = userEvent.setup()
-    const backup = { path: "/tmp/llmio.db.bak", size, mtime: "", at: "", source }
+    const detected = { ...backup, source, size }
     mocked.runCompression.mockResolvedValue({
       started: true,
       full: false,
-      backup: acknowledge ? { ...backup, source: "forced", path: "" } : backup,
+      backup: acknowledge ? { ...detected, source: "forced", path: "" } : detected,
     })
-    renderCompression({ backup })
-    await user.click(await screen.findByRole("button", { name: "开始迁移" }))
-    const dialog = within(await screen.findByRole("dialog"))
+    const { user, open } = await show({ backup: detected, db: source === "stale" ? { file_size: GiB } : {} })
+    const dialog = await open("开始迁移")
     if (acknowledge) {
       expect(dialog.getByText("未检测到可用备份")).toBeInTheDocument()
-      expect(dialog.getByText(/未找到备份 · \/tmp\/llmio\.db\.bak/)).toBeInTheDocument()
+      const reason = source === "stale" ? /可能是迁移前的旧备份——用它还原会丢失数据/ : /未找到备份 · \/tmp\/llmio\.db\.bak/
+      expect(dialog.getByText(reason)).toBeInTheDocument()
     } else {
       expect(dialog.queryByText("未检测到可用备份")).not.toBeInTheDocument()
     }
@@ -845,73 +814,49 @@ describe("系统配置页 · 数据库压缩", () => {
     expect(mocked.runCompression).toHaveBeenCalledWith({ full: false, acknowledge_no_backup: acknowledge })
   })
 
-  it("备份比库还小时不许直接开跑（旧备份盖回去会丢数据）", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      backup: { path: "/tmp/llmio.db.bak", size: 1, mtime: "", at: "", source: "stale" },
-      db: { file_size: 1024 ** 3 },
-    })
-    await user.click(await screen.findByRole("button", { name: "开始迁移" }))
-
-    const dialog = await screen.findByRole("dialog")
-    expect(
-      within(dialog).getByText(/可能是迁移前的旧备份——用它还原会丢失数据/)
-    ).toBeInTheDocument()
-    expect(mocked.runCompression).not.toHaveBeenCalled()
-  })
-
   it.each([
     ["调整策略", "批间暂停（毫秒）", 200, 50],
     ["回收策略", "检查周期（秒）", 1800, 600],
   ] as const)("%s：轮询不覆盖草稿，取消再打开取最新策略", async (edit, label, draft, latest) => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
-    try {
-      const user = userEvent.setup()
-      withCompression({ running: true })
-      renderPage()
-      const trigger = await screen.findByRole("button", { name: edit })
-      await user.click(trigger)
-      const input = screen.getByRole("spinbutton", { name: label })
-      await user.clear(input)
-      await user.type(input, String(draft))
-      withCompression({
-        policy: { ...compressionStatus().policy, batch_interval_ms: latest },
-        reclaim_policy: { ...compressionStatus().reclaim_policy, check_interval_sec: latest },
-      })
-      await act(() => vi.advanceTimersByTimeAsync(2000))
-      expect(mocked.getCompression).toHaveBeenCalledTimes(2)
-      expect(input).toHaveValue(draft)
-      await user.click(screen.getByRole("button", { name: "取消" }))
-      await user.click(trigger)
-      expect(screen.getByRole("spinbutton", { name: label })).toHaveValue(latest)
-    } finally {
-      vi.useRealTimers()
-    }
+    const tick = usePollingClock()
+    const { user, click } = await show({ running: true })
+    const trigger = button(edit)
+    await user.click(trigger)
+    const input = screen.getByRole("spinbutton", { name: label })
+    await user.clear(input)
+    await user.type(input, String(draft))
+    const { policy, reclaim_policy } = compressionStatus()
+    withCompression({
+      policy: { ...policy, batch_interval_ms: latest },
+      reclaim_policy: { ...reclaim_policy, check_interval_sec: latest },
+    })
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(2)
+    expect(input).toHaveValue(draft)
+    await click("取消")
+    await user.click(trigger)
+    expect(screen.getByRole("spinbutton", { name: label })).toHaveValue(latest)
   })
 
   it("调整策略失败保留草稿，重提时把批间暂停和其他参数一起提交", async () => {
-    const user = userEvent.setup()
     mocked.updateCompressionPolicy
       .mockRejectedValueOnce(new Error("busy"))
       .mockResolvedValueOnce(compressionStatus().policy)
-
-    renderPage()
-    await user.click(await screen.findByRole("button", { name: "调整策略" }))
-
-    const dialog = await screen.findByRole("dialog")
-    const interval = within(dialog).getByRole("spinbutton", { name: "批间暂停（毫秒）" })
+    const { user, open } = await show()
+    const dialog = await open("调整策略")
+    const interval = dialog.getByRole("spinbutton", { name: "批间暂停（毫秒）" })
+    const save = dialog.getByRole("button", { name: "保存" })
     await user.clear(interval)
     await user.type(interval, "200")
-    const save = within(dialog).getByRole("button", { name: "保存" })
     await user.click(save)
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("保存策略失败: busy")
+    expect(await dialog.findByRole("alert")).toHaveTextContent("保存策略失败: busy")
     expect(interval).toHaveValue(200)
     expect(mocked.getCompression).toHaveBeenCalledTimes(1)
     await user.click(save)
     expect(mocked.updateCompressionPolicy).toHaveBeenLastCalledWith({
       enabled: false,
       batch_rows: 64,
-      batch_bytes: 32 * 1024 * 1024,
+      batch_bytes: 32 * MiB,
       quiesce_sec: 60,
       batch_interval_ms: 200,
     })
@@ -919,41 +864,21 @@ describe("系统配置页 · 数据库压缩", () => {
     expect(mocked.getCompression).toHaveBeenCalledTimes(2)
   })
 
-  it("策略参数收进编辑窗：卡片只留自动策略摘要", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      policy: { ...compressionStatus().policy, batch_interval_ms: 200 },
-    })
-
-    expect(
-      await screen.findByText("自动迁移：未启用")
-    ).toBeInTheDocument()
-    expect(screen.queryByText("批间暂停 200 毫秒")).not.toBeInTheDocument()
-    expect(screen.queryByText(/每批 64 行/)).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: "调整策略" }))
-    const dialog = await screen.findByRole("dialog")
-    expect(
-      within(dialog).getByLabelText("批间暂停（毫秒）", { selector: "input" })
-    ).toHaveValue(200)
-    expect(within(dialog).getByLabelText("每批行数", { selector: "input" })).toHaveValue(64)
-  })
-
-  it("策略参数默认值（批间停顿为 0）时卡片上不出现这一项", async () => {
-    renderPage()
-
-    await screen.findByText("自动迁移：未启用")
-    expect(screen.queryByText(/批间暂?停/)).not.toBeInTheDocument()
+  it.each([0, 200])("批间暂停 %i 毫秒时卡片只留自动策略摘要", async interval => {
+    const { open } = await show({ policy: { ...compressionStatus().policy, batch_interval_ms: interval } })
+    visible("自动迁移：未启用")
+    absent(/批间暂?停/, "批间暂停 200 毫秒", /每批 64 行/)
+    const dialog = await open("调整策略")
+    expect(dialog.getByLabelText("批间暂停（毫秒）", { selector: "input" })).toHaveValue(interval)
+    expect(dialog.getByLabelText("每批行数", { selector: "input" })).toHaveValue(64)
   })
 
   it.each([
     ["调整策略", "批间暂停（毫秒）", "0–5000", "自动调整"],
     ["回收策略", "检查周期（秒）", "60–86400", "3600"],
   ])("%s 的 %s 帮助说明范围与越界或默认行为", async (edit, field, range, detail) => {
-    const user = userEvent.setup()
-    renderPage()
-    await user.click(await screen.findByRole("button", { name: edit }))
-    const dialog = within(await screen.findByRole("dialog"))
+    const { user, open } = await show()
+    const dialog = await open(edit)
     await user.hover(dialog.getByRole("button", { name: field }))
     const tip = await screen.findByRole("tooltip")
     expect(tip).toHaveTextContent(range)
@@ -967,10 +892,8 @@ describe("系统配置页 · 数据库压缩", () => {
       return selector !== ":focus-visible" && realMatches.call(this, selector)
     })
     try {
-      const user = userEvent.setup()
-      renderPage()
-      await user.click(await screen.findByRole("button", { name: "调整策略" }))
-      const dialog = within(await screen.findByRole("dialog"))
+      const { user, open } = await show()
+      const dialog = await open("调整策略")
       expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
       await user.hover(dialog.getByRole("button", { name: "每批行数" }))
       expect(await screen.findByRole("tooltip")).toHaveTextContent("1–4096")
@@ -980,158 +903,231 @@ describe("系统配置页 · 数据库压缩", () => {
   })
 
   it("迁移中禁用再次启动和回滚，暂停成功后刷新状态", async () => {
-    const user = userEvent.setup()
+    const tick = usePollingClock()
     mocked.pauseCompression.mockResolvedValue({ ...idleState, status: "paused" })
-    renderCompression({ running: true, db: { framed_rows: 20 } })
-    const pause = await screen.findByRole("button", { name: "暂停" })
-    expect(screen.getByRole("button", { name: "迁移中…" })).toBeDisabled()
-    await user.click(screen.getByRole("button", { name: "更多操作" }))
-    expect(screen.getByRole("button", { name: "回滚为明文" })).toBeDisabled()
+    const { click } = await show({ running: true, db: { framed_rows: 20 } })
+    expect(button("迁移中…")).toBeDisabled()
+    await click("更多操作")
+    expect(button("回滚为明文")).toBeDisabled()
     withCompression({ state: { status: "paused" } })
-    await user.click(pause)
+    await click("暂停")
     expect(mocked.pauseCompression).toHaveBeenCalledTimes(1)
-    expect(await screen.findByRole("button", { name: "开始迁移" })).toBeEnabled()
+    expect(button("开始迁移")).toBeEnabled()
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(2)
   })
 
   it("一行都没压过时回滚项在更多操作里是禁用的", async () => {
-    const user = userEvent.setup()
-    renderCompression({ db: { framed_rows: 0 } })
-
-    expect(await screen.findByRole("button", { name: "更多操作" })).toBeInTheDocument()
+    const { click } = await show()
+    expect(button("更多操作")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "回滚为明文" })).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: "更多操作" }))
-    const item = await screen.findByRole("button", { name: "回滚为明文" })
-    expect(item).toBeDisabled()
+    await click("更多操作")
+    expect(button("回滚为明文")).toBeDisabled()
   })
 
   it("已有压缩行时回滚要先过一道明确警告", async () => {
-    const user = userEvent.setup()
-    renderCompression({
-      state: { status: "done", bytes_before: 1024 ** 3 },
-      db: { framed_rows: 12468, pending_rows: 0 },
-    })
     mocked.rollbackCompression.mockResolvedValue({ started: true })
-    await user.click(await screen.findByRole("button", { name: "更多操作" }))
-    await user.click(await screen.findByRole("button", { name: "回滚为明文" }))
-
-    const dialog = await screen.findByRole("dialog")
-    expect(within(dialog).getByText(/库文件会明显变大/)).toBeInTheDocument()
-    // 回滚完会重置迁移进度——不说的话，用户回来看到"从未运行"会以为白跑了。
-    expect(within(dialog).getByText(/迁移进度会被重置/)).toBeInTheDocument()
+    const { user, click, open } = await show({
+      state: { status: "done", bytes_before: GiB },
+      db: { framed_rows: 12468 },
+    })
+    await click("更多操作")
+    const dialog = await open("回滚为明文")
+    expect(dialog.getByText(/库文件会明显变大/)).toBeInTheDocument()
+    expect(dialog.getByText(/迁移进度会被重置/)).toBeInTheDocument()
+    expect(dialog.getByText(/12,468 行为压缩形态/)).toBeInTheDocument()
     expect(mocked.rollbackCompression).not.toHaveBeenCalled()
-
-    await user.click(within(dialog).getByRole("button", { name: "确认回滚" }))
-    await waitFor(() => expect(mocked.rollbackCompression).toHaveBeenCalled())
+    await user.click(dialog.getByRole("button", { name: "确认回滚" }))
+    expect(mocked.rollbackCompression).toHaveBeenCalledTimes(1)
   })
 
-  describe("空间回收", () => {
-    it("如实说出上一轮放掉多少、为什么停的、文件变了多少", async () => {
-      const user = userEvent.setup()
-      renderCompression({
-        db: {
-          auto_vacuum: 2,
-          freelist_count: 336_000,
-          file_size: 7.05 * 1024 ** 3,
-        },
-        reclaim: {
-          status: "done",
-          source: "startup",
-          freed_pages: 1_374_982,
-          freed_bytes: 5 * 1024 ** 3,
-          file_size_before: 7.05 * 1024 ** 3,
-          file_size_after: 1.46 * 1024 ** 3,
-          calls: 336,
-          duration_ms: 793_000,
-          stop_reason: "empty",
-        },
-      })
+  it.each([
+    [{ db: { freelist_count: 1_374_982 } }, /^回收 /, [/回收不会产生任何效果/, /DB_AUTO_VACUUM_REBUILD=on/]],
+    [{ db: { auto_vacuum: 2 } }, /^回收空间$/, [/数据库中已不存在空闲页/]],
+    [{ running: true, db: reclaimable }, /^回收 /, [/两者使用同一把维护锁/]],
+    [{ db: null }, "立即重整", [/無法確認磁碟空間是否夠用|无法确认磁盘空间是否够用/]],
+  ] as const)("维护条件 %j：禁用对应按钮并解释原因", async (fixture, name, reasons) => {
+    await show(fixture)
+    expect(button(name)).toBeDisabled()
+    visible(...reasons)
+  })
 
-      await user.click(await screen.findByRole("button", { name: /运行诊断/ }))
-      expect(screen.getByText(/已释放 5/)).toBeInTheDocument()
-      expect(screen.getByText(/空闲空间已全部回收/)).toBeInTheDocument()
-      expect(screen.getByText(/服务启动时执行/)).toBeInTheDocument()
-      // formatBytes 只保留一位小数（7.05 → 7.1），所以这里跟着它写。
-      expect(screen.getByText(/文件大小 7\.1 GB → 1\.5 GB/)).toBeInTheDocument()
+  it.each([
+    [{ ...roomy, auto_vacuum: 0 }, /^回收 /, "立即重整", /回收不會產生任何效果|回收不会产生任何效果/],
+    [{ ...roomy, file_size: 6 * GiB }, "立即重整", /^回收 /, /重整空间不足/],
+  ] as const)("回收与重整的前置条件独立：%j", async (db, blocked, allowed, reason) => {
+    await show({ db })
+    visible(reason)
+    expect(button(blocked)).toBeDisabled()
+    expect(button(allowed)).toBeEnabled()
+  })
+
+  it.each([true, false])("确认前说明写锁代价，按选项提交一次 continuous=%s", async continuous => {
+    mocked.reclaimStorage.mockResolvedValue({ started: true, continuous })
+    const { user, open } = await show({ db: reclaimable })
+    const dialog = await open(/^回收 /)
+    const toggle = dialog.getByRole("switch")
+    expect(toggle).toBeChecked()
+    expect(dialog.getByText(/批與批之間暫停 0\.1 秒|批与批之间暂停 0\.1 秒/)).toBeInTheDocument()
+    expect(dialog.getByText(/写入请求会排队并变慢，而不会失败/)).toBeInTheDocument()
+    if (!continuous) {
+      await user.click(toggle)
+      expect(toggle).not.toBeChecked()
+      expect(dialog.getByText(/超过 5 秒仍未获得写入权限的请求会失败/)).toBeInTheDocument()
+    }
+    expect(mocked.reclaimStorage).not.toHaveBeenCalled()
+    await user.click(dialog.getByRole("button", { name: "开始回收" }))
+    expect(mocked.reclaimStorage).toHaveBeenCalledTimes(1)
+    expect(mocked.reclaimStorage).toHaveBeenCalledWith(continuous)
+  })
+
+  it("点重整要过一次确认，代价与回收分开说清", async () => {
+    const db = { ...reclaimable, file_size: 7 * GiB, disk_free_bytes: 32 * GiB }
+    mocked.vacuumStorage.mockResolvedValue({
+      started: true,
+      plan: { file_size: db.file_size, free_bytes: db.disk_free_bytes, need_bytes: 14 * GiB },
     })
+    const { user, open } = await show({ db })
+    const dialog = await open("立即重整")
+    expect(dialog.getByText(/不是「變慢」|不是「变慢」/)).toBeInTheDocument()
+    expect(dialog.getByText(/無法中途停止|无法中途停止/)).toBeInTheDocument()
+    expect(mocked.vacuumStorage).not.toHaveBeenCalled()
+    await user.click(dialog.getByRole("button", { name: "开始重整" }))
+    expect(mocked.vacuumStorage).toHaveBeenCalledTimes(1)
+  })
 
-    /**
-     * `stalled` 是唯一一个 status=done 却带着 last_error 的收工。
-     * 它的存在理由是：真机上那个 pragma 曾经被驱动**静默忽略参数**（一次只放一页），
-     * 下一次可能变成一页都不放——那时"到点收工、剩余下次再放"和正常收工长得一模一样，
-     * 于是报错必须**跟着它一起显示**，不能因为 status 是 done 就藏起来。
-     */
-    it("原地踏步时：既报出这个理由，也把具体数字显示出来", async () => {
-      const user = userEvent.setup()
-      renderCompression({
-        db: { auto_vacuum: 2, freelist_count: 1_000 },
-        reclaim: {
-          status: "done",
-          freed_pages: 0,
-          stop_reason: "stalled",
-          last_error: "这批放完 freelist 反而没减少：1000 → 1000",
-        },
-      })
+  it("回收中不能再次开始，停止只请求一次并轮询到批次结束", async () => {
+    const tick = usePollingClock()
+    mocked.stopReclaim.mockResolvedValue({ stopping: true })
+    const { click } = await show({ reclaiming: true, db: reclaimable })
+    expect(screen.getAllByText("回收中").length).toBeGreaterThanOrEqual(2)
+    expect(button("回收中")).toBeDisabled()
+    withCompression({ reclaiming: true, reclaim_stopping: true, db: reclaimable })
+    await click("停止")
+    expect(mocked.stopReclaim).toHaveBeenCalledTimes(1)
+    expect(button(/正在停/)).toBeDisabled()
+    withCompression({ db: reclaimable })
+    await tick()
+    expect(button(/^回收 /)).toBeEnabled()
+    await tick()
+    expect(mocked.getCompression).toHaveBeenCalledTimes(3)
+  })
 
-      // 关键：status 是 done，但这句话照样得看得见。
-      expect(await screen.findByText(/1000 → 1000/)).toBeInTheDocument()
-      await user.click(screen.getByRole("button", { name: /运行诊断/ }))
-      expect(screen.getByText(/本批未释放任何空闲页/)).toBeInTheDocument()
+  it("按了停止但那一批还没跑完时，如实说自己正在停", async () => {
+    await show({ reclaiming: true, reclaim_stopping: true, db: reclaimable })
+    expect(button(/正在停/)).toBeDisabled()
+  })
+
+  it.each([
+    ["vacuum", "重整中", "reclaim", "empty"],
+    ["reclaim", "回收中", "vacuum", "vacuumed"],
+  ] as const)("%s 的状态和停止入口不取上一次回执", async (active, text, kind, stop_reason) => {
+    await show({
+      reclaiming: true,
+      reclaiming_kind: active,
+      reclaim: { status: "done", kind, stop_reason },
+      db: reclaimable,
     })
+    expect(screen.getAllByText(text).length).toBeGreaterThanOrEqual(2)
+    expect(button(text)).toBeDisabled()
+    if (active === "vacuum") {
+      expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument()
+      expect(button(/^回收 /)).toBeDisabled()
+    } else {
+      expect(button("停止")).toBeInTheDocument()
+      expect(button("立即重整")).toBeDisabled()
+    }
+  })
 
-    it("库没开 auto_vacuum 时说明回收是空操作，不许人点一个注定没反应的按钮", async () => {
-      renderCompression({
-        // 有空洞，但库是 auto_vacuum=0：这种情况下 `PRAGMA incremental_vacuum`
-        // 实测 0.000 秒返回、文件一字节不缩。按钮亮着才是骗人。
-        db: { auto_vacuum: 0, freelist_count: 1_374_982 },
-      })
-
-      // 「回收 <量>」与旁边那个「回收策略」链接都含"回收"，按前缀取前者。
-      const button = await screen.findByRole("button", { name: /^回收 / })
-      expect(button).toBeDisabled()
-      expect(screen.getByText(/回收不会产生任何效果/)).toBeInTheDocument()
-      expect(screen.getByText(/DB_AUTO_VACUUM_REBUILD=on/)).toBeInTheDocument()
+  it("关掉定时回收仍提交原门槛与周期", async () => {
+    const { user, open } = await show({
+      db: reclaimable,
+      reclaim_policy: { enabled: true, min_bytes: 512 * MiB, check_interval_sec: 1800 },
     })
-
-    it("没有可回收的页时按钮禁用，并说清是没空洞而不是坏了", async () => {
-      renderCompression({ db: { auto_vacuum: 2, freelist_count: 0 } })
-
-      // 没东西可放时不报量，按钮退回"回收空间"——与旁边那个
-      // 「回收策略」链接、以及有量可放时的「回收 <量>」都区分开。
-      const button = await screen.findByRole("button", { name: /^回收空间$/ })
-      expect(button).toBeDisabled()
-      expect(screen.getByText(/数据库中已不存在空闲页/)).toBeInTheDocument()
+    mocked.updateReclaimPolicy.mockResolvedValue({ enabled: false, min_bytes: 0, check_interval_sec: 60 })
+    visible(/可回收空間超過 512 MB 時，每 30 分鐘檢查一次|可回收空间超过 512 MB 时，每 30 分钟检查一次/)
+    const dialog = await open("回收策略")
+    await user.click(dialog.getByRole("switch"))
+    await user.click(dialog.getByRole("button", { name: "保存" }))
+    expect(mocked.updateReclaimPolicy).toHaveBeenCalledWith({
+      enabled: false,
+      min_bytes: 512 * MiB,
+      check_interval_sec: 1800,
     })
+  })
 
-    it("迁移在跑时回收让路，并说明是同一把维护锁", async () => {
-      renderCompression({
-        running: true,
-        db: reclaimable,
-      })
+  async function history(reclaim: Partial<ReclaimState>, db: Partial<CompressionDBStats> = small) {
+    const { click } = await show({ db, reclaim: { status: "done", ...reclaim } })
+    return () => click(/运行诊断/)
+  }
 
-      expect(await screen.findByText(/两者使用同一把维护锁/)).toBeInTheDocument()
+  it("回收记录包含释放量、来源、停止原因与文件变化", async () => {
+    const expand = await history({
+      source: "startup",
+      freed_pages: 1_374_982,
+      freed_bytes: 5 * GiB,
+      file_size_before: 7.05 * GiB,
+      file_size_after: 1.46 * GiB,
+      calls: 336,
+      duration_ms: 793_000,
+      stop_reason: "empty",
+    }, { ...reclaimable, file_size: 7.05 * GiB })
+    await expand()
+    visible(/已释放 5/, /空闲空间已全部回收/, /服务启动时执行/, /文件大小 7\.1 GB → 1\.5 GB/)
+  })
+
+  it("回收原地踏步时即使已完成也在折叠外显示具体错误", async () => {
+    const expand = await history({ stop_reason: "stalled", last_error: "这批放完 freelist 反而没减少：1000 → 1000" })
+    visible(/1000 → 1000/)
+    await expand()
+    visible(/本批未释放任何空闲页/)
+  })
+
+  it.each([
+    ["empty", 2_628, /按计划自动触发/],
+    ["budget", 1, /本轮时间已到/],
+    ["stopped", 12, /已手动停止/],
+    ["busy", 3, /回收已讓出資料庫維護鎖|回收已让出数据库维护锁/],
+  ] as const)("回执区分结束原因 %s，仅持续模式显示批数", async (reason, rounds, text) => {
+    const continuous = reason !== "budget"
+    const expand = await history({
+      source: reason === "empty" ? "scheduled" : "manual",
+      continuous,
+      rounds,
+      freed_pages: reason === "empty" ? 1_345_736 : 512,
+      stop_reason: reason,
     })
+    await expand()
+    visible(text)
+    if (reason === "empty") visible(/2,628 批/)
+    if (!continuous) absent(/1 批/)
+  })
 
-    /**
-     * 持续回收与单轮回收的账**不是一回事**，估算法因此分成两支：
-     *
-     *   - **单轮**：一轮封顶 90 秒，一个 5 GiB 的洞要十轮。这个"轮数"必须说出来——
-     *     不说的话，用户点一次、看到"到点收工、还剩一大截"，只会以为它坏了。
-     *   - **持续**：一轮恒等于一批（512 条语句恰好放 512 页），所以度量单位是**批**，
-     *     而耗时里必须算上每批之间松手的那 0.1 秒。真机那趟 2,628 批，光松手就 4 分多钟——
-     *     把它当零头漏掉，估算会比实际快一整截。
-     */
+  it("重整的回执不说执行了几条语句", async () => {
+    const expand = await history({
+      kind: "vacuum",
+      source: "manual",
+      stop_reason: "vacuumed",
+      file_size_before: 7 * GiB,
+      file_size_after: 128 * MiB,
+      duration_ms: 57_000,
+      calls: 0,
+    }, { auto_vacuum: 2 })
+    await expand()
+    visible(/耗[時时] 57s/)
+    absent(/執行 0 條語句|执行 0 条语句/, /條語句$|条语句$/)
+  })
+
+  describe("回收与重整的估算", () => {
     it("单轮按轮算、持续按批算，松手的等待也要计进去", () => {
       const single = estimateReclaim(RECLAIM_PAGES_PER_SEC * RECLAIM_BUDGET_SEC * 3, false)
       expect(single).toEqual({ rounds: 3, seconds: 3 * RECLAIM_BUDGET_SEC })
 
-      // 不足一轮的零头也占一整轮：一轮跑不满 90 秒就收工，剩下的得下次再点。
       expect(estimateReclaim(1, false)).toEqual({ rounds: 1, seconds: RECLAIM_BUDGET_SEC })
 
       const pages = RECLAIM_PAGES_PER_BATCH * 10
       const continuous = estimateReclaim(pages, true)
       expect(continuous.rounds).toBe(10)
-      // 10 批的搬运时间 + 10 次松手（各 0.1 秒）⇒ 严格大于纯搬运的折算值。
       expect(continuous.seconds).toBeGreaterThan(pages / RECLAIM_PAGES_PER_SEC)
       expect(continuous.seconds).toBe(Math.round(pages / RECLAIM_PAGES_PER_SEC + 10 * 0.1))
     })
@@ -1143,300 +1139,30 @@ describe("系统配置页 · 数据库压缩", () => {
       }
     })
 
-    it.each([true, false])("确认前说明写锁代价，按选项提交一次 continuous=%s", async continuous => {
-      const user = userEvent.setup()
-      mocked.reclaimStorage.mockResolvedValue({ started: true, continuous })
-      renderCompression({ db: reclaimable })
-      await user.click(await screen.findByRole("button", { name: /^回收 / }))
-      const dialog = within(await screen.findByRole("dialog"))
-      const toggle = dialog.getByRole("switch")
-      expect(toggle).toBeChecked()
-      expect(dialog.getByText(/批與批之間暫停 0\.1 秒|批与批之间暂停 0\.1 秒/)).toBeInTheDocument()
-      expect(dialog.getByText(/写入请求会排队并变慢，而不会失败/)).toBeInTheDocument()
-      if (!continuous) {
-        await user.click(toggle)
-        expect(toggle).not.toBeChecked()
-        expect(dialog.getByText(/超过 5 秒仍未获得写入权限的请求会失败/)).toBeInTheDocument()
-      }
-      expect(mocked.reclaimStorage).not.toHaveBeenCalled()
-      await user.click(dialog.getByRole("button", { name: "开始回收" }))
-      expect(mocked.reclaimStorage).toHaveBeenCalledTimes(1)
-      expect(mocked.reclaimStorage).toHaveBeenCalledWith(continuous)
-    })
-
-    it("回收中读数与按钮同步，不能再次开始，按停止只请求一次", async () => {
-      const user = userEvent.setup()
-      mocked.stopReclaim.mockResolvedValue({ stopping: true })
-      renderCompression({ reclaiming: true, db: reclaimable })
-      expect((await screen.findAllByText("回收中")).length).toBeGreaterThanOrEqual(2)
-      expect(screen.getByRole("button", { name: "回收中" })).toBeDisabled()
-      await user.click(screen.getByRole("button", { name: "停止" }))
-      expect(mocked.stopReclaim).toHaveBeenCalledTimes(1)
-    })
-
-    it("按了停止但那一批还没跑完时，如实说自己正在停", async () => {
-      renderCompression({
-        reclaiming: true,
-        reclaim_stopping: true,
-        db: reclaimable,
-      })
-
-      // 那一刻后端还在跑（reclaiming 仍为真），界面若继续显示"回收中"，
-      // 用户会以为按钮没生效、再按一下——后端会把第二下挡掉，
-      // 于是"按了没反应"。
-      expect(await screen.findByRole("button", { name: /正在停/ })).toBeDisabled()
-    })
-
-    it.each([
-      ["empty", 2_628, /按计划自动触发/],
-      ["budget", 1, /本轮时间已到/],
-      ["stopped", 12, /已手动停止/],
-      ["busy", 3, /回收已讓出資料庫維護鎖|回收已让出数据库维护锁/],
-    ] as const)("回执区分结束原因 %s，仅持续模式显示批数", async (reason, rounds, text) => {
-      const user = userEvent.setup()
-      const continuous = reason !== "budget"
-      renderCompression({
-        db: { auto_vacuum: 2, freelist_count: 1_000 },
-        reclaim: {
-          status: "done",
-          source: reason === "empty" ? "scheduled" : "manual",
-          continuous,
-          rounds,
-          freed_pages: reason === "empty" ? 1_345_736 : 512,
-          stop_reason: reason,
-        },
-      })
-      await user.click(await screen.findByRole("button", { name: /运行诊断/ }))
-      expect(screen.getByText(text)).toBeInTheDocument()
-      if (reason === "empty") expect(screen.getByText(/2,628 批/)).toBeInTheDocument()
-      if (!continuous) expect(screen.queryByText(/1 批/)).not.toBeInTheDocument()
-    })
-
-    it("定时回收开着时在读数行上挂一个小标，并提交改过的门槛与周期", async () => {
-      const user = userEvent.setup()
-      renderCompression({
-        db: reclaimable,
-        reclaim_policy: { enabled: true, min_bytes: 512 * 1024 ** 2, check_interval_sec: 1800 },
-      })
-      mocked.updateReclaimPolicy.mockResolvedValue({
-        enabled: false,
-        min_bytes: 0,
-        check_interval_sec: 60,
-      })
-
-      // 后台自己会动这件事必须显示出来：不说的话，用户只能从
-      // "我没点过，它怎么跑过了"里反推。
-      expect(
-        await screen.findByText(/可回收空間超過 512 MB 時，每 30 分鐘檢查一次|可回收空间超过 512 MB 时，每 30 分钟检查一次/)
-      ).toBeInTheDocument()
-
-      await user.click(screen.getByRole("button", { name: "回收策略" }))
-      const dialog = await screen.findByRole("dialog")
-      // 关掉开关后保存：门槛与周期照旧带上去，不被开关连坐清零。
-      await user.click(within(dialog).getByRole("switch"))
-      await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-      await waitFor(() =>
-        expect(mocked.updateReclaimPolicy).toHaveBeenCalledWith({
-          enabled: false,
-          min_bytes: 512 * 1024 ** 2,
-          check_interval_sec: 1800,
-        })
-      )
-    })
-  })
-
-  describe("重整（VACUUM）", () => {
-    /**
-     * 重整与回收是同一个目标的**两条路**，判据完全独立：
-     *
-     *   - 回收要库开 auto_vacuum（否则是一条 0.000 秒的空操作），重整**不要求**；
-     *   - 重整要 2 倍库大小的可用磁盘，回收不需要。
-     *
-     * 所以这张卡上不能只有一个"能不能点"的结论——最常见的现场恰好是
-     * "回收点不动（no_auto_vacuum）但重整可以"。这条用例钉的就是两句话各说各的。
-     */
-    it("库没开 auto_vacuum 时回收点不动，但重整照常可点", async () => {
-      renderCompression({
-        db: {
-          auto_vacuum: 0,
-          freelist_count: 336_000,
-          file_size: 1024 ** 3,
-          disk_free_bytes: 8 * 1024 ** 3,
-        },
-      })
-
-      // 回收那条路断在 auto_vacuum 上。
-      expect(await screen.findByText(/回收不會產生任何效果|回收不会产生任何效果/)).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: /^回收 / })).toBeDisabled()
-      // 重整这条路与它无关。空闲 8 GiB 对 1 GiB 的库绰绰有余（要 2 GiB + 余量）。
-      expect(screen.getByRole("button", { name: "立即重整" })).toBeEnabled()
-    })
-
-    it("磁盘不够时说清差多少，并把按钮禁掉而不是让人白点", async () => {
-      renderCompression({
-        db: {
-          auto_vacuum: 2,
-          freelist_count: 336_000,
-          file_size: 6 * 1024 ** 3,
-          // 6 GiB 的库要 12 GiB + 余量，只给 8 GiB。
-          disk_free_bytes: 8 * 1024 ** 3,
-        },
-      })
-
-      // 理由要写出来：一个灰着的按钮不写原因，只会被当成故障。
-      expect(await screen.findByText(/重整空间不足/)).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: "立即重整" })).toBeDisabled()
-      // 同一条路走不通不该连坐另一条：回收不需要额外磁盘，照样可点。
-      expect(screen.getByRole("button", { name: /^回收 / })).toBeEnabled()
-    })
-
-    it("状态量不到时不猜空间够不够，一律禁掉这条重路", async () => {
-      renderCompression({ db: null })
-
-      // 判据取重整自己那一句：库里另有两处"量不到"的说明，混在一起会找到多个。
-      expect(await screen.findByText(/無法確認磁碟空間是否夠用|无法确认磁盘空间是否够用/)).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: "立即重整" })).toBeDisabled()
-    })
-
-    it("点重整要过一次确认，代价与回收分开说清", async () => {
-      const user = userEvent.setup()
-      renderCompression({
-        db: {
-          auto_vacuum: 2,
-          freelist_count: 336_000,
-          file_size: 7 * 1024 ** 3,
-          disk_free_bytes: 32 * 1024 ** 3,
-        },
-      })
-      mocked.vacuumStorage.mockResolvedValue({
-        started: true,
-        plan: { file_size: 7 * 1024 ** 3, free_bytes: 32 * 1024 ** 3, need_bytes: 14 * 1024 ** 3 },
-      })
-      await user.click(await screen.findByRole("button", { name: "立即重整" }))
-
-      const dialog = await screen.findByRole("dialog")
-      // 它的代价与回收**不是一回事**：回收期间写入排队但多半成功，重整期间读写
-      // 都进不来。说成"变慢"就是把一次真实的不可用轻描淡写了。
-      expect(within(dialog).getByText(/不是「變慢」|不是「变慢」/)).toBeInTheDocument()
-      // 停不了这件事必须在按下之前说：它没有"批次之间"这个时机。
-      expect(within(dialog).getByText(/無法中途停止|无法中途停止/)).toBeInTheDocument()
-      expect(mocked.vacuumStorage).not.toHaveBeenCalled()
-
-      await user.click(within(dialog).getByRole("button", { name: "开始重整" }))
-      await waitFor(() => expect(mocked.vacuumStorage).toHaveBeenCalledTimes(1))
-    })
-
-    /**
-     * 重整在跑时的界面与回收**必须分得开**：
-     *
-     *   - 文案是"重整中"（用户点了重整，看到"回收中"会以为点错了）；
-     *   - **不画「停止」**——VACUUM 是一条语句，没有批间这个时机，后端也会明确
-     *     拒绝。画一个按下去必然报错的按钮，不如不画。
-     *
-     * 判据取 `reclaiming_kind` 而**不是**回执里的 `reclaim.kind`：后者写的是上一次
-     * 跑完的那趟（running 记录要等收工才落库），正在跑的时候它是张冠李戴的旧值。
-     * 这条用例特意把两者**设成相反的**，谁用错了立刻就会红。
-     */
-    it("重整在跑时说的是重整中，而且不画「停止」", async () => {
-      renderCompression({
-        reclaiming: true,
-        reclaiming_kind: "vacuum",
-        // 回执是上一次**回收**留下的：拿它当"正在干什么"是错的。
-        reclaim: { status: "done", kind: "reclaim", stop_reason: "empty" },
-        db: reclaimable,
-      })
-
-      // 两处「重整中」：读数行一处、按钮一处。用 findAllByText 是因为它们说的是
-      // 同一句话——这正是想要的形状（按钮自己报"我在重整中"，而不是回到"立即重整"）。
-      expect((await screen.findAllByText("重整中")).length).toBeGreaterThan(0)
-      expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument()
-      // 重整期间两条路都不该能再点：库被整个独占着。
-      // 重整那颗按钮的文案此刻是「重整中」，所以判据取它而不是「立即重整」。
-      expect(screen.getByRole("button", { name: "重整中" })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /^回收 / })).toBeDisabled()
-    })
-
-    it("回收在跑时照旧给「停止」，且不把上一次的重整回执说成正在重整", async () => {
-      renderCompression({
-        reclaiming: true,
-        reclaiming_kind: "reclaim",
-        reclaim: { status: "done", kind: "vacuum", stop_reason: "vacuumed" },
-        db: reclaimable,
-      })
-
-      // 同上：读数行与按钮都写着「回收中」。
-      expect((await screen.findAllByText("回收中")).length).toBeGreaterThan(0)
-      expect(screen.getByRole("button", { name: "停止" })).toBeInTheDocument()
-    })
-
-    // 回执那一行按 kind 分两套说法：重整没有"执行了几条语句"这回事（它是整库重写），
-    // 而回收那套里的批量读数正是它的诊断价值所在。混着说的话，一次重整会显示成
-    // "执行 0 条语句"，看起来像什么事都没干。
-    it("重整的回执不说「执行了几条语句」", async () => {
-      const user = userEvent.setup()
-      renderCompression({
-        reclaim: {
-          status: "done",
-          kind: "vacuum",
-          source: "manual",
-          stop_reason: "vacuumed",
-          file_size_before: 7 * 1024 ** 3,
-          file_size_after: 128 * 1024 ** 2,
-          duration_ms: 57_000,
-          calls: 0,
-        },
-        db: { auto_vacuum: 2, freelist_count: 0 },
-      })
-
-      await user.click(await screen.findByRole("button", { name: /运行诊断/ }))
-      // 耗时由 formatDurationMs 给，单位是**拉丁 s**（`57s` 而非「57 秒」）——
-      // 那句 "实测 7 GiB 的库约 57 秒" 是估算行的说明文案，不是这里要判的读数。
-      expect(screen.getByText(/耗[時时] 57s/)).toBeInTheDocument()
-      expect(screen.queryByText(/執行 0 條語句|执行 0 条语句/)).not.toBeInTheDocument()
-      expect(screen.queryByText(/條語句$|条语句$/)).not.toBeInTheDocument()
-    })
-  })
-
-  // ── 重整那几个纯函数 ──
-  //
-  // 它们是"能被算错而不会报错"的那一类：算错了界面照样渲染，只是给出的
-  // "约多久 / 够不够"是错的。所以判据单独钉一遍。
-  describe("重整的估算", () => {
     it("耗时按库文件大小折算，实测基准是 7.06 GiB / 57 秒", () => {
-      // 基准点自己：7.06 GiB 应当落在 55–59 秒那一档。
-      const sevenGiB = 7.06 * 1024 ** 3
+      const sevenGiB = 7.06 * GiB
       const sec = estimateVacuumSec(sevenGiB)
       expect(sec).toBeGreaterThanOrEqual(55)
       expect(sec).toBeLessThanOrEqual(59)
-      // 常量本身要贴着这个基准：取整到秒会差几百字节，所以用相对误差判，
-      // 钉的是"它就是 7.06 GiB / 57 秒"这件事，不是某一位小数。
       expect(VACUUM_BYTES_PER_SEC).toBeCloseTo(sevenGiB / 57, -6)
 
-      // 空库与坏值不给假时间。
       expect(estimateVacuumSec(0)).toBe(0)
       expect(estimateVacuumSec(Number.NaN)).toBe(0)
-      // 再小也至少 1 秒：界面上给一个 0 秒的"预计"和没给一样。
       expect(estimateVacuumSec(1)).toBe(1)
     })
 
     it("要的磁盘是 2 倍库大小加余量，与后端 enoughDisk 同一套算术", () => {
-      const oneGiB = 1024 ** 3
-      expect(vacuumNeedBytes(oneGiB)).toBe(2 * oneGiB + VACUUM_DISK_MARGIN)
+      expect(vacuumNeedBytes(GiB)).toBe(2 * GiB + VACUUM_DISK_MARGIN)
       expect(vacuumNeedBytes(0)).toBe(0)
 
-      expect(hasRoomForVacuum(oneGiB, 2 * oneGiB + VACUUM_DISK_MARGIN)).toBe(true)
-      // 差一个字节也算不够：这条判据错了的后果是 VACUUM 中途磁盘满，
-      // 而那是唯一能把库留在说不清状态的做法。
-      expect(hasRoomForVacuum(oneGiB, 2 * oneGiB + VACUUM_DISK_MARGIN - 1)).toBe(false)
+      expect(hasRoomForVacuum(GiB, 2 * GiB + VACUUM_DISK_MARGIN)).toBe(true)
+      expect(hasRoomForVacuum(GiB, 2 * GiB + VACUUM_DISK_MARGIN - 1)).toBe(false)
     })
 
     it("空闲磁盘量不到（0）时一律算不够，不把未知当充足", () => {
-      // 后端量不到时给 0。把它当"空间无限"的代价是让用户白点一次、
-      // 甚至写盘写到一半满；反过来误禁的代价只是这条路暂时不能用。
-      expect(hasRoomForVacuum(1024 ** 2, 0)).toBe(false)
-      expect(hasRoomForVacuum(1024 ** 2, -1)).toBe(false)
-      expect(hasRoomForVacuum(1024 ** 2, Number.NaN)).toBe(false)
+      expect(hasRoomForVacuum(MiB, 0)).toBe(false)
+      expect(hasRoomForVacuum(MiB, -1)).toBe(false)
+      expect(hasRoomForVacuum(MiB, Number.NaN)).toBe(false)
     })
   })
 })

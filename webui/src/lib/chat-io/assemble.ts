@@ -14,41 +14,24 @@ export function emptyAssembled(): AssembledResponse {
   return { text: "", thinking: "", toolCalls: [], toolResults: [], unknown: [] };
 }
 
-/**
- * 唯一的装配器。
- *
- * 流式（逐条 SSE 增量）与非流式（整包被拆成 delta 后再进来）都走这里，所以
- * 两条路径不会出现"流式有 thinking 卡片、非流式没有"这类分叉。参照项目只
- * 覆盖 OpenAI 的 choices 形状；这里按 kind 分发，四协议共用一套。
- *
- * 不变式：text 与 thinking 都是**累加**的——分片按到达顺序拼接，一个响应
- * 只有一段正文、一段思考。旧实现把流式 delta.tool_calls 直接 JSON.stringify
- * 塞进正文字符串，读者看到的是正文中间夹着一坨 JSON——那条路径已经不存在了。
- */
+/** 四协议的流式与整包响应共用装配器，正文与思考各自按到达顺序累加。 */
 export function applyChunk(out: AssembledResponse, d: Delta): AssembledResponse {
   switch (d.kind) {
     case "text":
-      if (d.text) out.text += d.text;
-      break;
     case "thinking":
-      // 与 text 同一个加法：思考在流式里是几十上百个 delta，逐个存一项就会
-      // 在界面上裂成几百张卡片。
-      if (d.text) out.thinking += d.text;
+      if (d.text) out[d.kind] += d.text;
       break;
     case "tool_call": {
       // 按 id 建索引，找不到再退回 index：id 跨分片稳定，index 只在"同一响应
       // 的多个并发调用"里有意义。两者都没有时才新建条目。
-      const incoming: ToolCall = { name: d.name ?? "", arguments: d.arguments };
-      if (d.id) incoming.id = d.id;
-      if (d.index !== undefined) incoming.index = d.index;
-
       let target = d.id ? out.toolCalls.find((c) => c.id === d.id) : undefined;
       if (!target && d.index !== undefined) target = out.toolCalls.find((c) => c.index === d.index);
       if (!target) {
+        const incoming: ToolCall = { name: d.name ?? "", arguments: d.arguments };
+        if (d.id) incoming.id = d.id;
+        if (d.index !== undefined) incoming.index = d.index;
         out.toolCalls.push(incoming);
       } else if (d.final) {
-        // "最终"增量（Responses 的 output_item.added 带完整 arguments、Anthropic
-        // 的 content_block_start 带完整 id/name）：整体替换，不跟前面的分片拼。
         if (d.name) target.name = d.name;
         if (d.arguments !== undefined) target.arguments = d.arguments;
       } else {
@@ -76,7 +59,7 @@ export function applyChunk(out: AssembledResponse, d: Delta): AssembledResponse 
  */
 function accumulate(prev: unknown, next: unknown): unknown {
   if (next === undefined || next === null) return prev;
-  if (prev === undefined || prev === null) return next;
+
   return typeof prev === "string" && typeof next === "string" ? prev + next : next;
 }
 

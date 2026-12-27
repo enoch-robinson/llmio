@@ -55,22 +55,16 @@ func TestChatGPTGateway(t *testing.T) {
 	t.Cleanup(func() {
 		waitFor(t, "gateway async logs", func() bool { return len(service.RunningLogs()) == 0 })
 	})
-	if err := models.DB.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.AutoMigrate(&models.AuthKey{}))
 	// Match startup: seed IDs before any success and failure logs overlap.
-	if err := service.InitLogRecorder(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.InitLogRecorder(t.Context()))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32)))
 	t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY_FILE", "")
 	if local {
 		t.Setenv("LLMIO_CREDENTIAL_ENCRYPTION_KEY", "")
 	}
 	m, err := chatgpt.OpenManaged(models.DB, true, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	old, transport := chatgpt.Default, http.DefaultTransport
 	t.Cleanup(func() { chatgpt.Default, http.DefaultTransport = old, transport; service.InvalidateAuthKeyCache() })
 	chatgpt.Default = m
@@ -140,13 +134,9 @@ func TestChatGPTGateway(t *testing.T) {
 		start = post("/oauth/chatgpt/start", "", gin.H{"code": code, "port": 1455})
 	}
 	u, err := url.Parse(start["url"])
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	signing, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	encode := base64.RawURLEncoding.EncodeToString
 	const issued = "oaiapp_1234567890abcdef"
 	now := time.Now()
@@ -154,9 +144,7 @@ func TestChatGPTGateway(t *testing.T) {
 	parts := encode([]byte(`{"alg":"RS256","kid":"test"}`)) + "." + encode(claims)
 	hash := sha256.Sum256([]byte(parts))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, signing, crypto.SHA256, hash[:])
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	calls := 0
 	var tiers []string
 	rejectFast := false
@@ -360,9 +348,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if !s.Connected || len(s.Models) != 1 {
 		t.Fatal("authorization or sync failed")
 	}
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Updates(map[string]any{"provider_id": s.ProviderID, "provider_model": "upstream", "tool_call": true}).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Updates(map[string]any{"provider_id": s.ProviderID, "provider_model": "upstream", "tool_call": true}).Error)
 	keyIDs := map[string]uint{}
 	for _, key := range []string{"device", "second", "broad", "other"} {
 		var allowed []string
@@ -375,9 +361,7 @@ func TestChatGPTGateway(t *testing.T) {
 			allowed = []string{"personal"}
 		}
 		authKey := models.AuthKey{Name: key, Key: key, Models: allowed, Status: new(true), AllowAll: new(key == "broad")}
-		if err := models.DB.Create(&authKey).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&authKey).Error)
 		keyIDs[key] = authKey.ID
 	}
 	service.InvalidateAuthKeyCache()
@@ -498,9 +482,7 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatalf("unexpected inference count after quota removal: %d", calls)
 	}
 	var usageRows []models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusSuccess).Find(&usageRows).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Where("status=?", consts.StatusSuccess).Find(&usageRows).Error)
 	for _, row := range usageRows {
 		if row.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
 			t.Errorf("unexpected subscription notes: %q", row.BridgeNotes)
@@ -516,9 +498,7 @@ func TestChatGPTGateway(t *testing.T) {
 	// The ordinary association makes the model available to administrators
 	// without expanding the scope of restricted device keys.
 	paid := models.ModelWithProvider{ModelID: 1, ProviderID: 1, ProviderModel: "paid", Status: new(true), Weight: 1, ToolCall: new(true)}
-	if err := models.DB.Create(&paid).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&paid).Error)
 	service.InvalidateModelRouteCache()
 	for _, key := range []string{"device", "broad", "administrator", "other"} {
 		want := 1
@@ -537,9 +517,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if w := request("POST", "/v1/responses", "other", input); w.Code != 403 || calls != 4 {
 		t.Fatal("unauthorized mixed route")
 	}
-	if err := models.DB.Delete(&paid).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Delete(&paid).Error)
 	service.InvalidateModelRouteCache()
 	if w := request("GET", "/v1/models", "device", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "personal") {
 		t.Fatal("subscription not restored after removing paid association")
@@ -572,9 +550,7 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Errorf("false successes: %d", n-4)
 	}
 	var failedRows []models.ChatLog
-	if err := models.DB.Where("status = ?", consts.StatusError).Find(&failedRows).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Where("status = ?", consts.StatusError).Find(&failedRows).Error)
 	metered := 0
 	for _, row := range failedRows {
 		if row.Usage.PromptTokens == 13 && row.Usage.CompletionTokens == 2 && row.Usage.TotalTokens == 15 {
@@ -617,9 +593,7 @@ func TestChatGPTGateway(t *testing.T) {
 		waitFor(t, "terminal subscription log", func() bool { return len(service.RunningLogs()) == 0 })
 		flushAsyncLogs(t)
 		var row models.ChatLog
-		if err := models.DB.Last(&row).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Last(&row).Error)
 		return row
 	}
 	partialEvent := `data: {"type":"response.incomplete","response":{"id":"resp_partial","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}` + "\n\n"
@@ -721,17 +695,11 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Errorf("recovered model not advertised to %s", key)
 		}
 	}
-	if err := models.DB.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}))
 	path := filepath.Join(t.TempDir(), "privacy.key")
-	if err := os.WriteFile(path, bytes.Repeat([]byte{8}, 32), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(path, bytes.Repeat([]byte{8}, 32), 0600))
 	t.Setenv("LLMIO_PRIVACY_KEY_FILE", path)
-	if err := service.InitPrivacy(models.DB, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.InitPrivacy(models.DB, true))
 	cfg := privacy.Default()
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Policies[0].Personal = true
@@ -803,9 +771,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if row := lastSubscriptionLog(); row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: unknown" || row.TotalTokens != 9 {
 		t.Errorf("protected partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
 	}
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("fast_fallback", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("fast_fallback", true).Error)
 	service.InvalidateModelRouteCache()
 	rejectFast = true
 	beforeFast := calls
@@ -869,9 +835,7 @@ func TestDisabledSubscriptionRemoval(t *testing.T) {
 	chatgpt.Default = nil
 	defer func() { chatgpt.Default = old }()
 	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
-	if err := models.DB.Create(&p).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&p).Error)
 	for _, tc := range []struct {
 		id   uint
 		code string
@@ -892,9 +856,7 @@ func TestDisabledSubscriptionRemoval(t *testing.T) {
 func TestMixedRouteWrites(t *testing.T) {
 	setupModelDB(t, "https://example.invalid", 30, 1, "ordinary")
 	p := models.Provider{Name: "plan", Type: consts.StyleChatGPT, Config: `{}`}
-	if err := models.DB.Create(&p).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&p).Error)
 	body := map[string]any{"model_id": 1, "provider_id": p.ID, "provider_name": "plan-model", "weight": 1}
 	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
 	CreateModelProvider(c)
@@ -902,13 +864,9 @@ func TestMixedRouteWrites(t *testing.T) {
 		t.Error("mixed create failed")
 	}
 	plan := models.Model{Name: "plan-only"}
-	if err := models.DB.Create(&plan).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&plan).Error)
 	route := models.ModelWithProvider{ModelID: plan.ID, ProviderID: p.ID, ProviderModel: "plan-model", Status: new(true)}
-	if err := service.CreateRoute(t.Context(), &route); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.CreateRoute(t.Context(), &route))
 	backup := models.ModelWithProvider{ModelID: plan.ID, ProviderID: 1, ProviderModel: "paid", Backup: new(true), Status: new(true), Weight: 1}
 	if err := service.CreateRoute(t.Context(), &backup); err != nil {
 		t.Fatalf("paid backup on subscription: %v", err)

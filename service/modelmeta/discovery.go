@@ -1,6 +1,7 @@
 package modelmeta
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/atopos31/llmio/models"
@@ -21,83 +22,55 @@ func (m *Manager) LookupDiscovery(q Query, policy models.ModelAutofillPolicy) (E
 	if !policy.Enabled {
 		return Entry{}, false
 	}
-	policy = normalizePolicy(policy)
 	baseURL := baseURLFromConfig(q.ProviderConfig)
-	baseHost := hostOf(baseURL)
-
-	type cachedSnapshot struct {
-		name string
-		cat  *Catalog
-	}
-	// 只在取快照时持有锁；实际匹配在锁外进行，避免慢查询阻塞刷新/其他请求。
-	m.mu.Lock()
-	snapshots := make([]cachedSnapshot, 0, len(policy.Sources))
-	for _, name := range policy.Sources {
-		if cat := m.cache[name]; cat != nil {
-			snapshots = append(snapshots, cachedSnapshot{name: name, cat: cat})
-		}
-	}
-	m.mu.Unlock()
-
 	var merged Entry
-	found := false
-	reasoningLocked := false
-	for _, snapshot := range snapshots {
-		if !sourceEligibleForHost(snapshot.name, baseHost) {
+	var found, reasoningLocked bool
+	for _, cat := range m.snapshots(eligibleSources(policy, hostOf(baseURL))) {
+		refs := alignProviders(cat, q.ProviderType, baseURL)
+		hit := cat.match(refs, q.ProviderModel, policy.AllowDeprecated, true)
+		if hit.entry == nil {
 			continue
 		}
-		refs := alignProviders(snapshot.cat, q.ProviderType, baseURL)
-		if len(refs) == 0 {
-			continue
-		}
-		entry, ok := lookupTrustedDiscoveryEntry(snapshot.cat, refs, q.ProviderModel, policy.AllowDeprecated)
-		if !ok {
-			continue
-		}
-		entryLocked := applyOfficialReasoning(&entry, q.ProviderType)
+		entry := *hit.entry
+		locked := applyOfficialReasoning(&entry, q.ProviderType)
 		if !found {
-			merged = cloneEntry(entry)
+			merged = entry
 			found = true
-			reasoningLocked = entryLocked
-			continue
+		} else {
+			merged.fillMissing(entry, reasoningLocked)
 		}
-		if reasoningLocked {
-			// 已按协议约束，后续来源只能补其他字段。
-			entry.Reasoning, entry.ReasoningEfforts, entry.DefaultReasoningEffort = nil, nil, ""
-		}
-		fillMissingEntry(&merged, entry)
-		if entryLocked {
-			reasoningLocked = true
-		}
+		reasoningLocked = reasoningLocked || locked
 	}
-	return merged, found
+	return cloneEntry(merged), found
 }
 
-// lookupTrustedDiscoveryEntry 只接受 base_url/host_alias 对齐的明确上游，
-// 且模型命中不能是弱别名、去版本、后缀归一化或跨渠道同名。
-func lookupTrustedDiscoveryEntry(cat *Catalog, refs []providerRef, model string, allowDeprecated bool) (Entry, bool) {
-	for _, ref := range refs {
-		if ref.Rule == ProviderRuleTypeFallback {
-			continue
-		}
-		idx, rule, weakAlias, ok := cat.lookupInProviderDetailed(ref.ID, model)
-		if !ok || rule == RuleCrossProvider {
-			continue
-		}
-		modelWeak := isWeakModelRule(rule)
-		if rule == RuleIDPrefix {
-			modelWeak = weakAlias
-		}
-		if modelWeak {
-			continue
-		}
-		entry := cat.entries[idx]
-		if entry.Status == "deprecated" && !allowDeprecated {
-			continue
-		}
-		return entry, true
+func (e *Entry) fillMissing(src Entry, reasoningLocked bool) {
+	e.ToolCall = cmp.Or(e.ToolCall, src.ToolCall)
+	e.StructuredOutput = cmp.Or(e.StructuredOutput, src.StructuredOutput)
+	e.Image = cmp.Or(e.Image, src.Image)
+	e.PDF = cmp.Or(e.PDF, src.PDF)
+	e.ContextLimit = cmp.Or(e.ContextLimit, src.ContextLimit)
+	e.OutputLimit = cmp.Or(e.OutputLimit, src.OutputLimit)
+	if reasoningLocked {
+		return
 	}
-	return Entry{}, false
+	e.Reasoning = cmp.Or(e.Reasoning, src.Reasoning)
+	e.DefaultReasoningEffort = cmp.Or(e.DefaultReasoningEffort, src.DefaultReasoningEffort)
+	if len(e.ReasoningEfforts) == 0 && len(src.ReasoningEfforts) > 0 {
+		e.ReasoningEfforts = src.ReasoningEfforts
+	}
+}
+
+func (m *Manager) snapshots(names []string) []*Catalog {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snapshots := make([]*Catalog, 0, len(names))
+	for _, name := range names {
+		if state := m.sources[name]; state != nil && state.cat != nil {
+			snapshots = append(snapshots, state.cat)
+		}
+	}
+	return snapshots
 }
 
 func cloneValue[T any](p *T) *T {
@@ -108,43 +81,14 @@ func cloneValue[T any](p *T) *T {
 }
 
 func cloneEntry(e Entry) Entry {
-	out := e
-	out.ToolCall = cloneValue(e.ToolCall)
-	out.StructuredOutput = cloneValue(e.StructuredOutput)
-	out.Image = cloneValue(e.Image)
-	out.Reasoning = cloneValue(e.Reasoning)
-	out.PDF = cloneValue(e.PDF)
-	out.ReasoningEfforts = slices.Clone(e.ReasoningEfforts)
-	out.InputPrice = cloneValue(e.InputPrice)
-	out.CacheReadPrice = cloneValue(e.CacheReadPrice)
-	out.OutputPrice = cloneValue(e.OutputPrice)
-	return out
-}
-
-// fillMissingEntry 只补能力/上限类未知字段。身份字段、状态与价格组
-// （InputPrice / CacheReadPrice / OutputPrice / Currency / PriceReferenceOnly）
-// 一律保持主条目的值，不从低优先源合并。
-func fillMissingEntry(dst *Entry, src Entry) {
-	fillBool := func(d **bool, s *bool) {
-		if *d == nil && s != nil {
-			*d = new(*s)
-		}
-	}
-	fillBool(&dst.ToolCall, src.ToolCall)
-	fillBool(&dst.StructuredOutput, src.StructuredOutput)
-	fillBool(&dst.Image, src.Image)
-	fillBool(&dst.Reasoning, src.Reasoning)
-	fillBool(&dst.PDF, src.PDF)
-	if len(dst.ReasoningEfforts) == 0 && len(src.ReasoningEfforts) > 0 {
-		dst.ReasoningEfforts = slices.Clone(src.ReasoningEfforts)
-	}
-	if dst.DefaultReasoningEffort == "" && src.DefaultReasoningEffort != "" {
-		dst.DefaultReasoningEffort = src.DefaultReasoningEffort
-	}
-	if dst.ContextLimit == 0 && src.ContextLimit != 0 {
-		dst.ContextLimit = src.ContextLimit
-	}
-	if dst.OutputLimit == 0 && src.OutputLimit != 0 {
-		dst.OutputLimit = src.OutputLimit
-	}
+	e.ToolCall = cloneValue(e.ToolCall)
+	e.StructuredOutput = cloneValue(e.StructuredOutput)
+	e.Image = cloneValue(e.Image)
+	e.Reasoning = cloneValue(e.Reasoning)
+	e.PDF = cloneValue(e.PDF)
+	e.ReasoningEfforts = slices.Clone(e.ReasoningEfforts)
+	e.InputPrice = cloneValue(e.InputPrice)
+	e.CacheReadPrice = cloneValue(e.CacheReadPrice)
+	e.OutputPrice = cloneValue(e.OutputPrice)
+	return e
 }

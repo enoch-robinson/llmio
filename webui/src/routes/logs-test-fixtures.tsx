@@ -1,4 +1,4 @@
-import type { ChatLog } from "@/lib/api"
+import type { ChatIO, ChatLog } from "@/lib/api"
 
 export function log(over: Partial<ChatLog> = {}): ChatLog {
   return {
@@ -30,4 +30,13 @@ export function log(over: Partial<ChatLog> = {}): ChatLog {
     currency: "CNY",
     ...over,
   }
+}
+
+const INPUT = JSON.stringify({
+  model: "deepseek-chat",
+  messages: [{ role: "user", content: "你好" }],
+})
+
+export function io(over: Partial<ChatIO> = {}): ChatIO {
+  return { ID: 1, CreatedAt: "", UpdatedAt: "", LogId: 1, Input: INPUT, Style: "openai", ...over }
 }

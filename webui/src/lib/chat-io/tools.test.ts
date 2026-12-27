@@ -3,104 +3,64 @@
 import { describe, expect, it } from "vitest"
 
 import { paramsOf, parseToolDeclarations } from "./tools"
+import type { Protocol, ToolDeclaration } from "./types"
 
 describe("parseToolDeclarations", () => {
-  it("非数组给空列表", () => {
-    for (const value of [null, undefined, {}, "x", 3]) expect(parseToolDeclarations(value, "openai")).toEqual([])
+  it.each([null, undefined, {}, "x", 3])("非数组 %j 给空列表", (value) => {
+    expect(parseToolDeclarations(value, "openai")).toEqual([])
   })
 
-  it("OpenAI：function 包裹式取 name / description / parameters", () => {
-    const out = parseToolDeclarations(
+  it.each<[Protocol, unknown[], ToolDeclaration[]]>([
+    [
+      "openai",
       [{ type: "function", function: { name: "get_weather", description: "查天气", parameters: { type: "object" } } }],
-      "openai",
-    )
-    expect(out).toEqual([{ name: "get_weather", description: "查天气", parameters: { type: "object" } }])
-  })
-
-  it("OpenAI：内置工具没有函数名，直接过滤掉", () => {
-    const out = parseToolDeclarations(
-      [{ type: "web_search", search_context_size: "medium" }, { type: "computer_use" }],
-      "openai",
-    )
-    expect(out).toEqual([])
-  })
-
-  it("Responses：顶层 name 形状 + web_search 过滤", () => {
-    const out = parseToolDeclarations(
+      [{ name: "get_weather", description: "查天气", parameters: { type: "object" } }],
+    ],
+    ["openai", [{ type: "web_search", search_context_size: "medium" }, { type: "computer_use" }], []],
+    [
+      "openai-res",
       [
         { type: "function", name: "get_weather", input_schema: { type: "object" } },
         { type: "web_search" },
         { type: "computer_use" },
         { name: "another", description: "d", parameters: { a: 1 } },
       ],
-      "openai-res",
-    )
-    expect(out).toEqual([
-      { name: "get_weather", description: undefined, parameters: { type: "object" } },
-      { name: "another", description: "d", parameters: { a: 1 } },
-    ])
-  })
-
-  it("Anthropic：name + input_schema", () => {
-    const out = parseToolDeclarations([{ name: "get_weather", input_schema: { type: "object" } }], "anthropic")
-    expect(out).toEqual([{ name: "get_weather", description: undefined, parameters: { type: "object" } }])
-  })
-
-  it("Gemini：functionDeclarations 展开成多条", () => {
-    const out = parseToolDeclarations(
+      [
+        { name: "get_weather", description: undefined, parameters: { type: "object" } },
+        { name: "another", description: "d", parameters: { a: 1 } },
+      ],
+    ],
+    [
+      "anthropic",
+      [{ name: "get_weather", input_schema: { type: "object" } }],
+      [{ name: "get_weather", description: undefined, parameters: { type: "object" } }],
+    ],
+    [
+      "gemini",
       [
         { functionDeclarations: [{ name: "a", parameters: { p: 1 } }, { name: "b", description: "dd" }] },
         { googleSearch: {} },
         { name: "loose", parameters: { q: 1 } },
       ],
-      "gemini",
-    )
-    expect(out).toEqual([
-      { name: "a", description: undefined, parameters: { p: 1 } },
-      { name: "b", description: "dd", parameters: undefined },
-      { name: "loose", description: undefined, parameters: { q: 1 } },
-    ])
-  })
-
-  it("既没有 function 也没有 name 也没有 declarations 的项落成空名，不算丢", () => {
-    const out = parseToolDeclarations([{ type: "mystery_tool", extra: 1 }], "anthropic")
-    expect(out).toEqual([{ name: "" }])
-  })
-
-  it("非对象的条目被跳过", () => {
-    expect(parseToolDeclarations(["str", null, 3, { name: "ok" }], "anthropic")).toEqual([{ name: "ok", description: undefined, parameters: undefined }])
-  })
-
-  it("OpenAI：function 包裹没有 name 时给空名", () => {
-    const out = parseToolDeclarations(
-      [{ type: "function", function: { description: "d" } }],
-      "openai",
-    )
-    expect(out).toEqual([{ name: "", description: "d", parameters: undefined }])
-  })
-
-  it("Gemini：functionDeclarations 条目没有 name 时给空名", () => {
-    const out = parseToolDeclarations(
-      [{ functionDeclarations: [{ description: "no name" }] }],
-      "gemini",
-    )
-    expect(out).toEqual([{ name: "", description: "no name", parameters: undefined }])
+      [
+        { name: "a", description: undefined, parameters: { p: 1 } },
+        { name: "b", description: "dd", parameters: undefined },
+        { name: "loose", description: undefined, parameters: { q: 1 } },
+      ],
+    ],
+    ["anthropic", [{ type: "mystery_tool", extra: 1 }], [{ name: "" }]],
+    ["anthropic", ["str", null, 3, { name: "ok" }], [{ name: "ok", description: undefined, parameters: undefined }]],
+    ["openai", [{ type: "function", function: { description: "d" } }], [{ name: "", description: "d", parameters: undefined }]],
+    ["gemini", [{ functionDeclarations: [{ description: "no name" }] }], [{ name: "", description: "no name", parameters: undefined }]],
+  ])("%s 展开声明并过滤内置工具：%j", (protocol, tools, expected) => {
+    expect(parseToolDeclarations(tools, protocol)).toStrictEqual(expected)
   })
 })
 
-describe("paramsOf", () => {
-  it("保留集之外的字段全部收进 params", () => {
-    expect(paramsOf({ model: "m", messages: [], temperature: 0.3, seed: 7 }, ["model", "messages"])).toEqual({
-      temperature: 0.3,
-      seed: 7,
-    })
-  })
-
-  it("空保留集收全部", () => {
-    expect(paramsOf({ a: 1 }, [])).toEqual({ a: 1 })
-  })
-
-  it("body 为空给空对象", () => {
-    expect(paramsOf({}, ["model"])).toEqual({})
-  })
+it.each([
+  [{ model: "m", messages: [], temperature: 0.3, seed: 7 }, ["model", "messages"], { temperature: 0.3, seed: 7 }],
+  [{ a: 1 }, [], { a: 1 }],
+  [{}, ["model"], {}],
+])("paramsOf 从 %j 排除 %j", (body, reserved, expected) => {
+  expect(paramsOf(body, reserved)).toEqual(expected)
 })

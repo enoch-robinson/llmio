@@ -1,4 +1,4 @@
-import type { AnalyticsFilter, RangePreset } from "@/lib/analytics"
+import { FILTER_FIELDS, observedOptions, type AnalyticsFilter, type RangePreset } from "@/lib/analytics"
 import type { StatsResult } from "@/lib/api"
 
 /**
@@ -20,21 +20,15 @@ export const ANALYTICS_STATS_CACHE_LIMIT = 8
 export const ANALYTICS_UNIVERSE_CACHE_LIMIT = 1
 
 /** 筛选选项只需各维度的分组名，不保留整份未加筛选的结果。 */
-export interface FilterUniverseOptions {
-  provider: string[]
-  model: string[]
-  key: string[]
-  name: string[]
-  ua: string[]
-}
+export type FilterUniverseOptions = Omit<AnalyticsFilter, "status">
 
 export function filterUniverseOptions(stats: StatsResult): FilterUniverseOptions {
   return {
-    provider: stats.byProvider.map((g) => g.name),
-    model: stats.byModel.map((g) => g.name),
-    key: stats.byKey.map((g) => g.name),
-    name: stats.byName.map((g) => g.name),
-    ua: stats.byUa.map((g) => g.name),
+    provider: observedOptions(stats.byProvider),
+    model: observedOptions(stats.byModel),
+    key: observedOptions(stats.byKey),
+    name: observedOptions(stats.byName),
+    ua: observedOptions(stats.byUa),
   }
 }
 
@@ -52,18 +46,9 @@ export interface AnalyticsScope {
  * 若按数组当前顺序拼键会命中不了缓存/把同一查询当成两次身份。
  * 键的顺序固定，避免对象属性插入顺序影响身份。
  */
-const FILTER_KEYS: readonly (keyof AnalyticsFilter)[] = [
-  "provider",
-  "model",
-  "key",
-  "name",
-  "ua",
-  "status",
-]
-
 export function canonicalFilterKey(filter: AnalyticsFilter): string {
   return JSON.stringify(
-    FILTER_KEYS.map((key) => [key, [...filter[key]].sort()])
+    FILTER_FIELDS.map((key) => [key, [...filter[key]].sort()])
   )
 }
 

@@ -1,11 +1,11 @@
 package planbridge
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,29 +23,27 @@ func realisticSSE() string {
 	const messageItem = `{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"It is sunny"}]}`
 	const completed = `{"type":"response.completed","response":{"id":"resp_test","object":"response","created_at":1700000000,"status":"completed","model":"gpt-5-codex","output":[` + reasoningItem + `,` + functionItem + `,` + messageItem + `],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":7}}}}`
 
-	var b strings.Builder
-	b.WriteString(sse("response.created", created))
-	b.WriteString(sse("response.in_progress", `{"type":"response.in_progress","response":{"id":"resp_test","status":"in_progress"}}`))
-	b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}`))
-	b.WriteString(sse("response.reasoning_summary_part.added", `{"type":"response.reasoning_summary_part.added","item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`))
-	b.WriteString(sse("response.reasoning_summary_text.delta", `{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Think "}`))
-	b.WriteString(sse("response.reasoning_summary_text.delta", `{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"hard"}`))
-	b.WriteString(sse("response.reasoning_summary_text.done", `{"type":"response.reasoning_summary_text.done","item_id":"rs_1","output_index":0,"summary_index":0,"text":"Think hard"}`))
-	b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":`+reasoningItem+`}`))
-	b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_abc","name":"get_weather","arguments":""}}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"city\":"}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"\"Paris\"}"}`))
-	b.WriteString(sse("response.function_call_arguments.done", `{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}`))
-	b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":1,"item":`+functionItem+`}`))
-	b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":2,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}`))
-	b.WriteString(sse("response.content_part.added", `{"type":"response.content_part.added","item_id":"msg_1","output_index":2,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`))
-	b.WriteString(sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":2,"content_index":0,"delta":"It is"}`))
-	b.WriteString(sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":2,"content_index":0,"delta":" sunny"}`))
-	b.WriteString(sse("response.output_text.done", `{"type":"response.output_text.done","item_id":"msg_1","output_index":2,"content_index":0,"text":"It is sunny"}`))
-	b.WriteString(sse("response.content_part.done", `{"type":"response.content_part.done","item_id":"msg_1","output_index":2,"content_index":0,"part":{"type":"output_text","text":"It is sunny"}}`))
-	b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":2,"item":`+messageItem+`}`))
-	b.WriteString(sse("response.completed", completed))
-	return b.String()
+	return sse("response.created", created) +
+		sse("response.in_progress", `{"type":"response.in_progress","response":{"id":"resp_test","status":"in_progress"}}`) +
+		outputItemAdded(`{"id":"rs_1","type":"reasoning","summary":[]}`) +
+		sse("response.reasoning_summary_part.added", `{"type":"response.reasoning_summary_part.added","item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`) +
+		sse("response.reasoning_summary_text.delta", `{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Think "}`) +
+		sse("response.reasoning_summary_text.delta", `{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"hard"}`) +
+		sse("response.reasoning_summary_text.done", `{"type":"response.reasoning_summary_text.done","item_id":"rs_1","output_index":0,"summary_index":0,"text":"Think hard"}`) +
+		sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":`+reasoningItem+`}`) +
+		sse("response.output_item.added", `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_abc","name":"get_weather","arguments":""}}`) +
+		sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"city\":"}`) +
+		sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"\"Paris\"}"}`) +
+		sse("response.function_call_arguments.done", `{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}`) +
+		sse("response.output_item.done", `{"type":"response.output_item.done","output_index":1,"item":`+functionItem+`}`) +
+		sse("response.output_item.added", `{"type":"response.output_item.added","output_index":2,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}`) +
+		sse("response.content_part.added", `{"type":"response.content_part.added","item_id":"msg_1","output_index":2,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`) +
+		sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":2,"content_index":0,"delta":"It is"}`) +
+		sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":2,"content_index":0,"delta":" sunny"}`) +
+		sse("response.output_text.done", `{"type":"response.output_text.done","item_id":"msg_1","output_index":2,"content_index":0,"text":"It is sunny"}`) +
+		sse("response.content_part.done", `{"type":"response.content_part.done","item_id":"msg_1","output_index":2,"content_index":0,"part":{"type":"output_text","text":"It is sunny"}}`) +
+		sse("response.output_item.done", `{"type":"response.output_item.done","output_index":2,"item":`+messageItem+`}`) +
+		sse("response.completed", completed)
 }
 
 type trackingReadCloser struct {
@@ -56,6 +54,9 @@ type trackingReadCloser struct {
 func (t *trackingReadCloser) Read(p []byte) (int, error) { return t.r.Read(p) }
 func (t *trackingReadCloser) Close() error {
 	t.closed = true
+	if c, ok := t.r.(io.Closer); ok {
+		return c.Close()
+	}
 	return nil
 }
 
@@ -71,71 +72,66 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-func mustReadAdapted(t *testing.T, raw string, chat, stream bool) []byte {
+func source(raw string, size int) io.ReadCloser {
+	return io.NopCloser(&chunkReader{r: strings.NewReader(raw), size: size})
+}
+
+func readBody(t *testing.T, body io.ReadCloser) []byte {
 	t.Helper()
-	body := io.NopCloser(strings.NewReader(raw))
-	got, err := io.ReadAll(Adapt(body, chat, stream))
+	got, err := io.ReadAll(body)
 	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
+		t.Fatal(err)
 	}
 	return got
 }
 
+func mustReadAdapted(t *testing.T, raw string, chat, stream bool) []byte {
+	t.Helper()
+	return readBody(t, Adapt(source(raw, 0), chat, stream))
+}
+
 func readChunkedPassthrough(t *testing.T, raw string, size int) []byte {
 	t.Helper()
-	body := io.NopCloser(strings.NewReader(raw))
-	if size > 0 {
-		body = &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
+	return readBody(t, Adapt(source(raw, size), false, true))
+}
+
+func checkClosed(t *testing.T, out io.ReadCloser, body *trackingReadCloser) {
+	t.Helper()
+	if err := out.Close(); err != nil || !body.closed {
+		t.Fatalf("Close: %v, upstream closed: %t", err, body.closed)
 	}
-	got, err := io.ReadAll(Adapt(body, false, true))
-	if err != nil {
-		t.Fatalf("chunk %d: ReadAll: %v", size, err)
-	}
-	return got
 }
 
 func TestAdaptResponsesStreamPassthroughAndClose(t *testing.T) {
 	fixture := realisticSSE()
 	body := &trackingReadCloser{r: strings.NewReader(fixture)}
 	out := Adapt(body, false, true)
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if string(got) != fixture {
-		t.Fatalf("passthrough changed bytes\nwant %q\ngot  %q", fixture, got)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if !body.closed {
-		t.Fatalf("Close did not close upstream body")
-	}
+	requireEqual(t, string(readBody(t, out)), fixture)
+	checkClosed(t, out, body)
 }
 
 func TestAdaptResponsesNonStreamAggregation(t *testing.T) {
 	got := mustReadAdapted(t, realisticSSE(), false, false)
-	var resp responseObject
-	if err := json.Unmarshal(got, &resp); err != nil {
-		t.Fatalf("aggregate is not valid JSON: %v\n%s", err, got)
-	}
-	if resp.ID != "resp_test" || resp.Status != "completed" || resp.Model != "gpt-5-codex" {
-		t.Fatalf("response meta = %+v", resp)
-	}
-	if len(resp.Output) != 3 {
-		t.Fatalf("output length = %d", len(resp.Output))
-	}
-	if resp.Output[0].Type != "reasoning" || resp.Output[0].Summary[0].Text != "Think hard" {
-		t.Fatalf("reasoning output = %+v", resp.Output[0])
-	}
-	if resp.Output[1].Type != "function_call" || resp.Output[1].CallID != "call_abc" || resp.Output[1].Name != "get_weather" || resp.Output[1].Arguments != `{"city":"Paris"}` {
-		t.Fatalf("function call output = %+v", resp.Output[1])
-	}
-	if resp.Output[2].Type != "message" || resp.Output[2].Content[0].Text != "It is sunny" {
-		t.Fatalf("message output = %+v", resp.Output[2])
-	}
-	if resp.Usage == nil || resp.Usage.InputTokens != 100 || resp.Usage.OutputTokens != 20 || resp.Usage.TotalTokens != 120 {
-		t.Fatalf("usage = %+v", resp.Usage)
+	resp := decodeJSON[responseObject](t, got)
+	requireEqual(t, resp.ID, "resp_test")
+	requireEqual(t, resp.Status, "completed")
+	requireEqual(t, resp.Model, "gpt-5-codex")
+	requireEqual(t, len(resp.Output), 3)
+	requireEqual(t, resp.Output[0].Type, "reasoning")
+	requireEqual(t, resp.Output[0].Summary[0].Text, "Think hard")
+	requireEqual(t, resp.Output[1], responseItem{
+		ID: "fc_1", Type: "function_call", Status: "completed",
+		CallID: "call_abc", Name: "get_weather", Arguments: `{"city":"Paris"}`,
+	})
+	requireEqual(t, resp.Output[2].Type, "message")
+	requireEqual(t, resp.Output[2].Content[0].Text, "It is sunny")
+	checkResponseUsage(t, resp.Usage)
+}
+
+func checkResponseUsage(t *testing.T, u *responseUsage) {
+	t.Helper()
+	if u == nil || u.InputTokens != 100 || u.OutputTokens != 20 || u.TotalTokens != 120 {
+		t.Fatalf("usage = %+v", u)
 	}
 }
 
@@ -144,34 +140,23 @@ type parsedChatStream struct {
 	done         bool
 	reasoning    string
 	content      string
-	toolArgs     map[int]string
-	toolIDs      map[int]string
-	toolNames    map[int]string
+	tools        map[int]chatToolCall
+	toolChunks   []chatToolCallDelta
 	finishReason string
 	usage        *chatUsage
 }
 
 func parseChatStream(t *testing.T, raw []byte) parsedChatStream {
 	t.Helper()
-	res := parsedChatStream{
-		toolArgs:  map[int]string{},
-		toolIDs:   map[int]string{},
-		toolNames: map[int]string{},
-	}
+	res := parsedChatStream{tools: make(map[int]chatToolCall)}
 	for _, block := range strings.Split(string(raw), "\n\n") {
-		block = strings.TrimSpace(block)
-		if block == "" {
-			continue
-		}
-		var data string
-		for _, line := range strings.Split(block, "\n") {
-			if strings.HasPrefix(line, "data: ") {
-				if data != "" {
-					data += "\n"
-				}
-				data += strings.TrimPrefix(line, "data: ")
+		var lines []string
+		for _, line := range strings.Split(strings.TrimSpace(block), "\n") {
+			if value, ok := strings.CutPrefix(line, "data: "); ok {
+				lines = append(lines, value)
 			}
 		}
+		data := strings.Join(lines, "\n")
 		if data == "" {
 			continue
 		}
@@ -179,10 +164,7 @@ func parseChatStream(t *testing.T, raw []byte) parsedChatStream {
 			res.done = true
 			continue
 		}
-		var chunk chatChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			t.Fatalf("invalid chat chunk %q: %v", data, err)
-		}
+		chunk := decodeJSON[chatChunk](t, []byte(data))
 		res.chunks = append(res.chunks, chunk)
 		if chunk.Usage != nil {
 			res.usage = chunk.Usage
@@ -194,46 +176,55 @@ func parseChatStream(t *testing.T, raw []byte) parsedChatStream {
 				res.finishReason = *ch.FinishReason
 			}
 			for _, tc := range ch.Delta.ToolCalls {
+				res.toolChunks = append(res.toolChunks, tc)
+				call := res.tools[tc.Index]
 				if tc.ID != "" {
-					res.toolIDs[tc.Index] = tc.ID
+					call.ID = tc.ID
+				}
+				if tc.Type != "" {
+					call.Type = tc.Type
 				}
 				if tc.Function.Name != "" {
-					res.toolNames[tc.Index] = tc.Function.Name
+					call.Function.Name = tc.Function.Name
 				}
-				res.toolArgs[tc.Index] += tc.Function.Arguments
+				call.Function.Arguments += tc.Function.Arguments
+				res.tools[tc.Index] = call
 			}
 		}
 	}
 	return res
 }
 
+func readChatStream(t *testing.T, raw string) parsedChatStream {
+	t.Helper()
+	return parseChatStream(t, mustReadAdapted(t, raw, true, true))
+}
+
+func wantTool(id, name, args string) chatToolCall {
+	return chatToolCall{ID: id, Type: "function", Function: chatFunction{Name: name, Arguments: args}}
+}
+
+func checkChatUsage(t *testing.T, u *chatUsage) {
+	t.Helper()
+	if u == nil || u.PromptTokens != 100 || u.CompletionTokens != 20 || u.TotalTokens != 120 {
+		t.Fatalf("usage = %+v", u)
+	}
+	if u.PromptTokensDetails == nil || u.PromptTokensDetails.CachedTokens != 5 {
+		t.Fatalf("cached tokens = %+v", u.PromptTokensDetails)
+	}
+	if u.CompletionTokensDetails == nil || u.CompletionTokensDetails.ReasoningTokens != 7 {
+		t.Fatalf("reasoning tokens = %+v", u.CompletionTokensDetails)
+	}
+}
+
 func TestAdaptChatStreamConversion(t *testing.T) {
-	got := mustReadAdapted(t, realisticSSE(), true, true)
-	parsed := parseChatStream(t, got)
-	if !parsed.done {
-		t.Fatalf("missing [DONE]")
-	}
-	if parsed.content != "It is sunny" {
-		t.Fatalf("content = %q", parsed.content)
-	}
-	if parsed.reasoning != "Think hard" {
-		t.Fatalf("reasoning = %q", parsed.reasoning)
-	}
-	if parsed.toolIDs[0] != "call_abc" || parsed.toolNames[0] != "get_weather" || parsed.toolArgs[0] != `{"city":"Paris"}` {
-		t.Fatalf("tool call = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
-	}
-	if parsed.finishReason != "tool_calls" {
-		t.Fatalf("finish_reason = %q", parsed.finishReason)
-	}
-	if parsed.usage == nil || parsed.usage.PromptTokens != 100 || parsed.usage.CompletionTokens != 20 || parsed.usage.TotalTokens != 120 {
-		t.Fatalf("usage = %+v", parsed.usage)
-	}
-	if parsed.usage.PromptTokensDetails == nil || parsed.usage.PromptTokensDetails.CachedTokens != 5 {
-		t.Fatalf("cached tokens = %+v", parsed.usage.PromptTokensDetails)
-	}
-	if parsed.usage.CompletionTokensDetails == nil || parsed.usage.CompletionTokensDetails.ReasoningTokens != 7 {
-		t.Fatalf("reasoning tokens = %+v", parsed.usage.CompletionTokensDetails)
-	}
+	parsed := readChatStream(t, realisticSSE())
+	requireEqual(t, parsed.done, true)
+	requireEqual(t, parsed.content, "It is sunny")
+	requireEqual(t, parsed.reasoning, "Think hard")
+	requireEqual(t, parsed.tools[0], wantTool("call_abc", "get_weather", `{"city":"Paris"}`))
+	requireEqual(t, parsed.finishReason, "tool_calls")
+	checkChatUsage(t, parsed.usage)
 	first := parsed.chunks[0]
 	if len(first.Choices) == 0 || first.Choices[0].Delta.Role != "assistant" {
 		t.Fatalf("first chunk missing assistant role: %+v", first)
@@ -245,96 +236,131 @@ func TestAdaptChatStreamConversion(t *testing.T) {
 	}
 }
 
+func readCompletion(t *testing.T, raw string) chatCompletion {
+	t.Helper()
+	comp := decodeJSON[chatCompletion](t, mustReadAdapted(t, raw, true, false))
+	requireEqual(t, len(comp.Choices), 1)
+	return comp
+}
+
 func TestAdaptChatNonStreamConversion(t *testing.T) {
-	got := mustReadAdapted(t, realisticSSE(), true, false)
-	var comp chatCompletion
-	if err := json.Unmarshal(got, &comp); err != nil {
-		t.Fatalf("invalid chat completion: %v\n%s", err, got)
-	}
-	if comp.ID != "resp_test" || comp.Object != "chat.completion" || comp.Model != "gpt-5-codex" {
-		t.Fatalf("completion header = %+v", comp)
-	}
-	if len(comp.Choices) != 1 {
-		t.Fatalf("choices = %+v", comp.Choices)
-	}
-	choice := comp.Choices[0]
-	if choice.FinishReason != "tool_calls" {
-		t.Fatalf("finish_reason = %q", choice.FinishReason)
-	}
-	if choice.Message.Content == nil || *choice.Message.Content != "It is sunny" {
-		t.Fatalf("content = %v", choice.Message.Content)
-	}
-	if choice.Message.ReasoningContent != "Think hard" {
-		t.Fatalf("reasoning_content = %q", choice.Message.ReasoningContent)
-	}
-	if len(choice.Message.ToolCalls) != 1 {
-		t.Fatalf("tool_calls = %+v", choice.Message.ToolCalls)
-	}
-	tc := choice.Message.ToolCalls[0]
-	if tc.ID != "call_abc" || tc.Type != "function" || tc.Function.Name != "get_weather" || tc.Function.Arguments != `{"city":"Paris"}` {
-		t.Fatalf("tool call = %+v", tc)
-	}
-	if comp.Usage == nil || comp.Usage.PromptTokens != 100 || comp.Usage.CompletionTokens != 20 || comp.Usage.TotalTokens != 120 {
-		t.Fatalf("usage = %+v", comp.Usage)
-	}
-	if comp.Usage.PromptTokensDetails == nil || comp.Usage.PromptTokensDetails.CachedTokens != 5 ||
-		comp.Usage.CompletionTokensDetails == nil || comp.Usage.CompletionTokensDetails.ReasoningTokens != 7 {
-		t.Fatalf("usage details = %+v", comp.Usage)
-	}
+	comp := readCompletion(t, realisticSSE())
+	requireEqual(t, comp.ID, "resp_test")
+	requireEqual(t, comp.Model, "gpt-5-codex")
+	requireEqual(t, comp.Object, "chat.completion")
+	requireEqual(t, comp.Choices[0].FinishReason, "tool_calls")
+	requireEqual(t, comp.Choices[0].Message, chatMessage{
+		Role:             "assistant",
+		Content:          new("It is sunny"),
+		ReasoningContent: "Think hard",
+		ToolCalls:        []chatToolCall{wantTool("call_abc", "get_weather", `{"city":"Paris"}`)},
+	})
+	checkChatUsage(t, comp.Usage)
 }
 
 func TestAdaptChatStreamInterleavedParallelToolCalls(t *testing.T) {
-	var b strings.Builder
-	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_p","created_at":1700000001,"status":"in_progress","model":"m","output":[]}}`))
-	b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_a","type":"function_call","call_id":"call_a","name":"tool_a","arguments":""}}`))
-	b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_b","type":"function_call","call_id":"call_b","name":"tool_b","arguments":""}}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"{\"a\":"}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"{\"b\":"}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"1}"}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"2}"}`))
-	b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_p","created_at":1700000001,"status":"completed","model":"m","output":[{"id":"fc_a","type":"function_call","call_id":"call_a","name":"tool_a","arguments":"{\"a\":1}"},{"id":"fc_b","type":"function_call","call_id":"call_b","name":"tool_b","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`))
+	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_p","created_at":1700000001,"status":"in_progress","model":"m","output":[]}}`) +
+		outputItemAdded(`{"id":"fc_a","type":"function_call","call_id":"call_a","name":"tool_a","arguments":""}`) +
+		sse("response.output_item.added", `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_b","type":"function_call","call_id":"call_b","name":"tool_b","arguments":""}}`) +
+		toolDelta("fc_a", `{"a":`) +
+		sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"{\"b\":"}`) +
+		toolDelta("fc_a", `1}`) +
+		sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"2}"}`) +
+		sse("response.completed", `{"type":"response.completed","response":{"id":"resp_p","created_at":1700000001,"status":"completed","model":"m","output":[{"id":"fc_a","type":"function_call","call_id":"call_a","name":"tool_a","arguments":"{\"a\":1}"},{"id":"fc_b","type":"function_call","call_id":"call_b","name":"tool_b","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)
+	parsed := readChatStream(t, raw)
+	requireEqual(t, parsed.tools[0], wantTool("call_a", "tool_a", `{"a":1}`))
+	requireEqual(t, parsed.tools[1], wantTool("call_b", "tool_b", `{"b":2}`))
+	requireEqual(t, parsed.finishReason, "tool_calls")
+}
 
-	got := mustReadAdapted(t, b.String(), true, true)
-	parsed := parseChatStream(t, got)
-	if parsed.toolIDs[0] != "call_a" || parsed.toolNames[0] != "tool_a" || parsed.toolArgs[0] != `{"a":1}` {
-		t.Fatalf("tool 0 = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
+func TestAdaptChatStreamMessageFallback(t *testing.T) {
+	const first = `{"id":"a","type":"message","content":[{"type":"output_text","text":"A"}]}`
+	const second = `{"id":"b","type":"message","content":[{"type":"output_text","text":"B"}]}`
+	done := func(fields, item string) string {
+		return sse("response.output_item.done", `{`+fields+`"item":`+item+`}`)
 	}
-	if parsed.toolIDs[1] != "call_b" || parsed.toolNames[1] != "tool_b" || parsed.toolArgs[1] != `{"b":2}` {
-		t.Fatalf("tool 1 = id %q name %q args %q", parsed.toolIDs[1], parsed.toolNames[1], parsed.toolArgs[1])
+	noID := strings.NewReplacer(`"item_id":"a",`, "", `"id":"a",`, "", `"id":"b",`, "").Replace
+	delta := sse("response.output_text.delta", `{"item_id":"a","output_index":0,"delta":"A"}`)
+	a, b := done(`"output_index":0,`, first), done(`"output_index":1,`, second)
+	for _, tc := range []struct{ name, prefix, output, want string }{
+		{"mixed", delta + a + b, first + "," + second, "AB"},
+		{"done_only", a + b + b, "", "AB"},
+		{"terminal_only_second", delta, first + "," + second, "AB"},
+		{"id_only", done("", first) + done("", second), first + "," + second, "AB"},
+		{"index_only", noID(delta + a + b), noID(first + "," + second), "AB"},
+		{"id_arrives_late", noID(delta) + a + b, first + "," + second, "AB"},
+		{"anonymous_delta", sse("response.output_text.delta", `{"delta":"A"}`) + a + b, first + "," + second, "AB"},
+		{"anonymous_then_other", sse("response.output_text.delta", `{"delta":"A"}`) + b, first + "," + second, "AB"},
+		{"missing_content_index", sse("response.output_text.delta", `{"output_index":0,"content_index":0,"delta":"A"}`) + sse("response.output_text.done", `{"output_index":0,"text":"A"}`) + b, first + "," + second, "AB"},
+		{"anonymous_items", noID(done("", first) + done("", second)), noID(first + "," + second), "AB"},
+		{"anonymous_replay", noID(done("", first) + done("", first)), first + "," + second, "AB"},
+		{"id_only_then_index", sse("response.output_text.delta", `{"item_id":"a","delta":"A"}`) + noID(b), first + "," + second, "AB"},
+		{"anonymous_after_reasoning", sse("response.output_text.delta", `{"delta":"A"}`), `{"type":"reasoning"},` + first + "," + second, "AB"},
+		{"anonymous_done_after_id", delta + noID(done("", first)), first + "," + second, "AB"},
+		{"anonymous_done_after_index", sse("response.output_text.delta", `{"output_index":1,"delta":"A"}`) + noID(done("", first)), `{"type":"reasoning"},` + noID(first), "A"},
+		{"identical_text", a, first + "," + strings.Replace(second, `"B"`, `"A"`, 1), "AA"},
+		{"partial_delta", delta + done(`"output_index":0,`, strings.Replace(first, `"A"`, `"AB"`, 1)), "", "AB"},
+		{"different_snapshot", delta + done(`"output_index":0,`, strings.Replace(first, `"A"`, `"draft"`, 1)), "", "A"},
+		{"part_done", delta + sse("response.output_text.done", `{"output_index":1,"text":"B"}`), "", "AB"},
+		{"multiple_parts", delta, `{"id":"a","type":"message","content":[{"type":"output_text","text":"A"},{"type":"output_text","text":"B"}]}`, "AB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.prefix + sse("response.completed", `{"response":{"status":"completed","output":[`+tc.output+`]}}`)
+			got := readBody(t, AdaptWithObserver(source(raw, 3), true, true, false, ResponseObserver{}))
+			parsed := parseChatStream(t, got)
+			requireEqual(t, parsed.content, tc.want)
+			requireEqual(t, parsed.finishReason, "stop")
+			requireEqual(t, strings.Count(string(got), "[DONE]"), 1)
+		})
 	}
-	if parsed.finishReason != "tool_calls" {
-		t.Fatalf("finish_reason = %q", parsed.finishReason)
+}
+
+func TestAdaptChatStreamMixedParts(t *testing.T) {
+	const item = `{"id":"a","type":"message","content":[{"type":"output_text","text":"hello"},{"type":"refusal","refusal":"no"}]}`
+	raw := outputItemAdded(`{"id":"a","type":"message"}`) +
+		sse("response.output_text.delta", `{"item_id":"a","delta":"he"}`) +
+		sse("response.output_text.delta", `{"output_index":0,"delta":"ll"}`) +
+		sse("response.output_text.done", `{"item_id":"a","text":"hello"}`) +
+		sse("response.refusal.delta", `{"output_index":0,"delta":"no"}`) +
+		sse("response.output_item.done", `{"item":`+item+`}`) +
+		sse("response.completed", `{"response":{"output":[`+item+`,{"type":"message","content":[{"type":"refusal","refusal":"again"}]}]}}`)
+	got := string(mustReadAdapted(t, raw, true, true))
+	requireEqual(t, parseChatStream(t, []byte(got)).content, "hello")
+	requireEqual(t, strings.Count(got, `"refusal":"no"`), 1)
+	requireEqual(t, strings.Count(got, `"refusal":"again"`), 1)
+}
+
+func TestAdaptChatStreamPartLimit(t *testing.T) {
+	old := maxStreamParts
+	maxStreamParts = 1
+	defer func() { maxStreamParts = old }()
+	first := sse("response.output_text.delta", `{"item_id":"a","content_index":0,"delta":"A"}`)
+	for _, next := range []string{`{"item_id":"b","delta":"B"}`, `{"item_id":"a","content_index":1,"delta":"B"}`} {
+		raw := first + first + sse("response.output_text.delta", next) + sse("response.completed", `{"response":{"status":"completed"}}`)
+		got := readBody(t, AdaptWithObserver(source(raw, 0), true, true, false, ResponseObserver{}))
+		parsed := parseChatStream(t, got)
+		requireEqual(t, parsed.content, "AA")
+		requireEqual(t, parsed.done, false)
+		requireEqual(t, strings.Count(string(got), errMsgTooLarge), 1)
 	}
 }
 
 func TestAdaptChatStreamIncompleteLength(t *testing.T) {
-	var b strings.Builder
-	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_i","created_at":1700000002,"status":"in_progress","model":"m","output":[]}}`))
-	b.WriteString(sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"partial"}`))
-	b.WriteString(sse("response.incomplete", `{"type":"response.incomplete","response":{"id":"resp_i","created_at":1700000002,"status":"incomplete","model":"m","incomplete_details":{"reason":"max_output_tokens"},"output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}`))
-	got := mustReadAdapted(t, b.String(), true, true)
-	parsed := parseChatStream(t, got)
-	if parsed.finishReason != "length" || parsed.content != "partial" {
-		t.Fatalf("finish=%q content=%q", parsed.finishReason, parsed.content)
-	}
-	if parsed.usage == nil || parsed.usage.PromptTokens != 3 || parsed.usage.CompletionTokens != 4 || parsed.usage.TotalTokens != 7 {
-		t.Fatalf("incomplete usage = %+v", parsed.usage)
-	}
+	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_i","created_at":1700000002,"status":"in_progress","model":"m","output":[]}}`) +
+		sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"partial"}`) +
+		sse("response.incomplete", `{"type":"response.incomplete","response":{"id":"resp_i","created_at":1700000002,"status":"incomplete","model":"m","incomplete_details":{"reason":"max_output_tokens"},"output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}`)
+	parsed := readChatStream(t, raw)
+	requireEqual(t, parsed.finishReason, "length")
+	requireEqual(t, parsed.content, "partial")
+	requireEqual(t, parsed.usage, &chatUsage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7})
 }
 
 func TestAdaptChatStreamDataOnlyEventsAndChunkBoundaries(t *testing.T) {
-	var b strings.Builder
-	b.WriteString(sse("", `{"type":"response.created","response":{"id":"resp_d","created_at":1700000003,"status":"in_progress","model":"m","output":[]}}`))
-	b.WriteString(sse("", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`))
-	b.WriteString(sse("", `{"type":"response.completed","response":{"id":"resp_d","created_at":1700000003,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`))
-	raw := b.String()
+	raw := sse("", `{"type":"response.created","response":{"id":"resp_d","created_at":1700000003,"status":"in_progress","model":"m","output":[]}}`) +
+		sse("", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`) +
+		sse("", `{"type":"response.completed","response":{"id":"resp_d","created_at":1700000003,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`)
 	for _, size := range []int{1, 3, 17} {
-		body := &trackingReadCloser{r: &chunkReader{r: strings.NewReader(raw), size: size}}
-		out := Adapt(body, true, true)
-		got, err := io.ReadAll(out)
-		if err != nil {
-			t.Fatalf("size %d: ReadAll: %v", size, err)
-		}
+		got := readBody(t, Adapt(source(raw, size), true, true))
 		parsed := parseChatStream(t, got)
 		if parsed.content != "hi" || parsed.finishReason != "stop" || !parsed.done {
 			t.Fatalf("size %d: parsed = %+v", size, parsed)
@@ -343,13 +369,10 @@ func TestAdaptChatStreamDataOnlyEventsAndChunkBoundaries(t *testing.T) {
 }
 
 func TestSubscriptionDoneIsNotAResponsesTerminal(t *testing.T) {
-	for _, chat := range []bool{true, false} {
-		for _, stream := range []bool{true, false} {
-			src := io.NopCloser(strings.NewReader("data: [DONE]\n\n"))
-			got, err := io.ReadAll(Adapt(src, chat, stream))
-			if stream && !strings.Contains(string(got), `"error"`) || !stream && err == nil {
-				t.Errorf("chat=%t stream=%t: missing failure", chat, stream)
-			}
+	for _, mode := range responseModes {
+		got, err := io.ReadAll(Adapt(source("data: [DONE]\n\n", 0), mode.chat, mode.stream))
+		if mode.stream && !strings.Contains(string(got), `"error"`) || !mode.stream && err == nil {
+			t.Errorf("%s: missing failure", mode.name)
 		}
 	}
 }
@@ -379,60 +402,43 @@ func TestAdaptErrorsDoNotLeakContent(t *testing.T) {
 		sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+secret+`"}`)
 
 	for _, tc := range []struct {
-		name   string
-		body   string
-		chat   bool
-		stream bool
+		name, body string
 	}{
-		{"chat_stream_truncated", truncated, true, true},
-		{"chat_stream_malformed", malformed, true, true},
-		{"chat_stream_upstream_error", upstreamErr, true, true},
-		{"chat_stream_eof", noCompletion, true, true},
-		{"chat_nonstream_eof", noCompletion, true, false},
-		{"responses_nonstream_eof", noCompletion, false, false},
-		{"responses_nonstream_malformed", malformed, false, false},
+		{"truncated", truncated},
+		{"malformed", malformed},
+		{"upstream_error", upstreamErr},
+		{"eof", noCompletion},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := Adapt(io.NopCloser(strings.NewReader(tc.body)), tc.chat, tc.stream)
-			got, err := io.ReadAll(out)
-			if !tc.stream {
-				if err == nil {
-					t.Fatalf("expected explicit aggregate error, got body %q", got)
-				}
-				var aggErr *AggregateError
-				if !errors.As(err, &aggErr) {
-					t.Fatalf("error = %T (%v), want *AggregateError", err, err)
-				}
-				if strings.Contains(string(got), secret) || strings.Contains(err.Error(), secret) {
-					t.Fatalf("aggregate error leaked upstream content: body=%q err=%v", got, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ReadAll: %v", err)
-			}
-			if !strings.Contains(string(got), "error") {
-				t.Fatalf("output missing error payload:\n%s", got)
-			}
-			if tc.chat {
-				// Earlier content deltas are legitimate upstream output. Only
-				// the error chunk itself must not echo content.
-				found := false
-				for _, block := range strings.Split(string(got), "\n\n") {
-					if strings.Contains(block, `"error"`) {
-						found = true
-						if strings.Contains(block, secret) {
-							t.Fatalf("error chunk leaked content: %s", block)
-						}
+			got := mustReadAdapted(t, tc.body, true, true)
+			found := false
+			for _, block := range strings.Split(string(got), "\n\n") {
+				if strings.Contains(block, `"error"`) {
+					found = true
+					if strings.Contains(block, secret) {
+						t.Fatalf("error chunk leaked content: %s", block)
 					}
 				}
-				if !found {
-					t.Fatalf("missing error chunk:\n%s", got)
-				}
-			} else if strings.Contains(string(got), secret) {
-				t.Fatalf("error output leaked upstream content:\n%s", got)
+			}
+			if !found {
+				t.Fatalf("missing error chunk: %s", got)
 			}
 		})
+	}
+	checkAggregateError(t, noCompletion, true, errMsgEOF, secret)
+	checkAggregateError(t, noCompletion, false, errMsgEOF, secret)
+	checkAggregateError(t, malformed, false, errMsgMalformed, secret)
+}
+
+func checkAggregateError(t *testing.T, raw string, chat bool, message, secret string) {
+	t.Helper()
+	got, err := io.ReadAll(Adapt(source(raw, 0), chat, false))
+	var agg *AggregateError
+	if !errors.As(err, &agg) || agg.Message != message {
+		t.Fatalf("got %T (%v), want AggregateError(%q)", err, err, message)
+	}
+	if strings.Contains(string(got), secret) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("leaked content in body %q or error %v", got, err)
 	}
 }
 
@@ -454,61 +460,37 @@ func TestAdaptBoundedReads(t *testing.T) {
 	maxSSELineBytes = 1 << 20
 	maxSSEEventBytes = 16
 	line = sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"`+secret+`"}`)
-	out := Adapt(io.NopCloser(strings.NewReader(line)), false, false)
-	got, err := io.ReadAll(out)
-	if err == nil {
-		t.Fatalf("expected explicit bounded aggregate error, got body %q", got)
-	}
-	var aggErr *AggregateError
-	if !errors.As(err, &aggErr) || aggErr.Message != errMsgTooLarge {
-		t.Fatalf("bounded event error = %T (%v), want *AggregateError(%q)", err, err, errMsgTooLarge)
-	}
-	if strings.Contains(string(got), secret) || strings.Contains(err.Error(), secret) {
-		t.Fatalf("bounded event output leaked content: body=%q err=%v", got, err)
-	}
-}
-
-type pipeBody struct {
-	r       io.Reader
-	closeFn func() error
-	closed  chan struct{}
-}
-
-func (p *pipeBody) Read(b []byte) (int, error) { return p.r.Read(b) }
-func (p *pipeBody) Close() error {
-	select {
-	case <-p.closed:
-	default:
-		close(p.closed)
-	}
-	return p.closeFn()
+	checkAggregateError(t, line, false, errMsgTooLarge, secret)
 }
 
 func TestAdaptCloseCancelsBlockedRead(t *testing.T) {
-	pr, pw := io.Pipe()
-	body := &pipeBody{r: pr, closeFn: func() error { return pw.Close() }, closed: make(chan struct{})}
-	out := Adapt(body, true, true)
-	done := make(chan error, 1)
-	go func() {
-		_, err := out.Read(make([]byte, 64))
-		done <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	if err := out.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	select {
-	case <-body.closed:
-	case <-time.After(time.Second):
-		t.Fatalf("upstream body was not closed")
-	}
-	select {
-	case err := <-done:
-		if err != nil && err != io.EOF {
-			t.Fatalf("Read after Close: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatalf("Read did not unblock after Close")
+	for _, mode := range responseModes {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pr, pw := io.Pipe()
+				defer pw.Close()
+				body := &trackingReadCloser{r: pr}
+				out := Adapt(body, mode.chat, mode.stream)
+				done := make(chan error, 1)
+				go func() {
+					_, err := out.Read(make([]byte, 64))
+					done <- err
+				}()
+				synctest.Wait()
+				if len(done) != 0 {
+					t.Fatal("Read returned before Close")
+				}
+				checkClosed(t, out, body)
+				select {
+				case err := <-done:
+					if err != nil && err != io.EOF {
+						t.Fatalf("Read after Close: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("Read did not unblock after Close")
+				}
+			})
+		})
 	}
 }
 
@@ -524,25 +506,24 @@ func TestAdaptPassthroughErrorEventBoundary(t *testing.T) {
 		if strings.Contains(string(got), `hello"event: error`) {
 			t.Fatalf("chunk %d: error event was concatenated to partial line:\n%s", chunkSize, got)
 		}
-		idx := strings.LastIndex(string(got), "\n\nevent: error\n")
-		if idx < 0 {
-			t.Fatalf("chunk %d: missing separated error event:\n%s", chunkSize, got)
-		}
-		block := strings.TrimSpace(string(got)[idx+2:])
-		var data string
-		for _, line := range strings.Split(block, "\n") {
-			if strings.HasPrefix(line, "data: ") {
-				data = strings.TrimPrefix(line, "data: ")
-			}
-		}
-		var ev responsesErrorEvent
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			t.Fatalf("chunk %d: error event data invalid: %v\n%s", chunkSize, err, block)
-		}
-		if ev.Type != "error" || ev.Message != errMsgEOF {
-			t.Fatalf("chunk %d: error event = %+v", chunkSize, ev)
-		}
+		checkEOFEvent(t, got)
 	}
+}
+
+func checkEOFEvent(t *testing.T, got []byte) {
+	t.Helper()
+	idx := strings.LastIndex(string(got), "\n\nevent: error\n")
+	if idx < 0 {
+		t.Fatalf("missing separated error event: %s", got)
+	}
+	block := strings.TrimSpace(string(got)[idx+2:])
+	_, data, ok := strings.Cut(block, "\ndata: ")
+	if !ok {
+		t.Fatalf("missing error payload: %s", block)
+	}
+	ev := decodeJSON[responsesErrorEvent](t, []byte(data))
+	requireEqual(t, ev.Type, "error")
+	requireEqual(t, ev.Message, errMsgEOF)
 }
 
 func TestAdaptLargeLegalEventsOverOneMiB(t *testing.T) {
@@ -551,224 +532,113 @@ func TestAdaptLargeLegalEventsOverOneMiB(t *testing.T) {
 	deltaData := `{"type":"response.function_call_arguments.delta","item_id":"fc_big","output_index":0,"delta":"` + big + `"}`
 	completed := `{"type":"response.completed","response":{"id":"resp_big","status":"completed","model":"m","output":[{"id":"fc_big","type":"function_call","call_id":"call_big","name":"big_tool","arguments":"` + big + `"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`
 
-	t.Run("passthrough", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", created))
-		b.WriteString(sse("response.function_call_arguments.delta", deltaData))
-		b.WriteString(sse("response.completed", completed))
-		raw := b.String()
-		got := mustReadAdapted(t, raw, false, true)
-		if string(got) != raw {
-			t.Fatalf("large event passthrough was truncated (want %d bytes, got %d)", len(raw), len(got))
-		}
-	})
-
-	t.Run("chat_stream", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", created))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_big","type":"function_call","status":"in_progress","call_id":"call_big","name":"big_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", deltaData))
-		b.WriteString(sse("response.completed", completed))
-		got := mustReadAdapted(t, b.String(), true, true)
-		parsed := parseChatStream(t, got)
-		if parsed.toolIDs[0] != "call_big" || parsed.toolNames[0] != "big_tool" {
-			t.Fatalf("tool metadata = id %q name %q", parsed.toolIDs[0], parsed.toolNames[0])
-		}
-		if parsed.toolArgs[0] != big {
-			t.Fatalf("tool args length = %d, want %d", len(parsed.toolArgs[0]), len(big))
-		}
-	})
-}
-
-func assertNoWrongToolIDs(t *testing.T, chunks []chatChunk, forbidden ...string) {
-	t.Helper()
-	for _, chunk := range chunks {
-		for _, ch := range chunk.Choices {
-			for _, tc := range ch.Delta.ToolCalls {
-				for _, bad := range forbidden {
-					if tc.ID == bad {
-						t.Fatalf("emitted wrong tool id %q: %+v", bad, tc)
-					}
-				}
-			}
-		}
+	prefix := sse("response.created", created)
+	suffix := sse("response.function_call_arguments.delta", deltaData) + sse("response.completed", completed)
+	raw := prefix + suffix
+	got := mustReadAdapted(t, raw, false, true)
+	if string(got) != raw {
+		t.Fatalf("large event passthrough changed: want %d bytes, got %d", len(raw), len(got))
+	}
+	added := outputItemAdded(`{"id":"fc_big","type":"function_call","status":"in_progress","call_id":"call_big","name":"big_tool","arguments":""}`)
+	parsed := readChatStream(t, prefix+added+suffix)
+	if parsed.tools[0] != wantTool("call_big", "big_tool", big) {
+		t.Fatalf("tool metadata or arguments changed, got %d bytes", len(parsed.tools[0].Function.Arguments))
 	}
 }
 
-func firstToolChunk(t *testing.T, chunks []chatChunk) chatToolCallDelta {
-	t.Helper()
-	for _, chunk := range chunks {
-		for _, ch := range chunk.Choices {
-			for _, tc := range ch.Delta.ToolCalls {
-				return tc
-			}
-		}
-	}
-	t.Fatalf("no tool call chunks emitted")
-	return chatToolCallDelta{}
+func outputItemAdded(item string) string {
+	return sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":`+item+`}`)
+}
+
+func toolDelta(id, delta string) string {
+	return sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"`+id+`","output_index":0,"delta":`+string(marshalRaw(delta))+`}`)
 }
 
 func TestAdaptChatStreamBuffersToolUntilRealIDAndName(t *testing.T) {
-	t.Run("delta_before_added", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_buf1","created_at":1700000100,"status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"a\":"}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"1}"}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_real","name":"real_tool","arguments":""}}`))
-		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf1","created_at":1700000100,"status":"completed","model":"m","output":[{"id":"fc_1","type":"function_call","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-
-		got := mustReadAdapted(t, b.String(), true, true)
-		parsed := parseChatStream(t, got)
-		assertNoWrongToolIDs(t, parsed.chunks, "fc_1", "call_0")
-		first := firstToolChunk(t, parsed.chunks)
-		if first.ID != "call_real" || first.Function.Name != "real_tool" {
-			t.Fatalf("first tool chunk = %+v", first)
-		}
-		if parsed.toolIDs[0] != "call_real" || parsed.toolNames[0] != "real_tool" || parsed.toolArgs[0] != `{"a":1}` {
-			t.Fatalf("tool = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
-		}
-		if parsed.finishReason != "tool_calls" {
-			t.Fatalf("finish_reason = %q", parsed.finishReason)
-		}
-	})
-
-	t.Run("added_missing_call_id_resolved_by_done", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_buf2","created_at":1700000101,"status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_2","type":"function_call","status":"in_progress","name":"late_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":0,"delta":"{\"b\":2}"}`))
-		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_2","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf2","created_at":1700000101,"status":"completed","model":"m","output":[{"id":"fc_2","type":"function_call","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-
-		got := mustReadAdapted(t, b.String(), true, true)
-		parsed := parseChatStream(t, got)
-		assertNoWrongToolIDs(t, parsed.chunks, "fc_2", "call_0")
-		first := firstToolChunk(t, parsed.chunks)
-		if first.ID != "call_late" || first.Function.Name != "late_tool" {
-			t.Fatalf("first tool chunk = %+v", first)
-		}
-		if parsed.toolIDs[0] != "call_late" || parsed.toolNames[0] != "late_tool" || parsed.toolArgs[0] != `{"b":2}` {
-			t.Fatalf("tool = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
-		}
-	})
-
-	t.Run("added_missing_call_id_resolved_by_completed_output", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_buf3","created_at":1700000102,"status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_3","type":"function_call","status":"in_progress","name":"out_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_3","output_index":0,"delta":"{\"c\":3}"}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf3","created_at":1700000102,"status":"completed","model":"m","output":[{"id":"fc_3","type":"function_call","call_id":"call_out","name":"out_tool","arguments":"{\"c\":3}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-
-		got := mustReadAdapted(t, b.String(), true, true)
-		parsed := parseChatStream(t, got)
-		assertNoWrongToolIDs(t, parsed.chunks, "fc_3", "call_0")
-		if parsed.toolIDs[0] != "call_out" || parsed.toolNames[0] != "out_tool" || parsed.toolArgs[0] != `{"c":3}` {
-			t.Fatalf("tool = id %q name %q args %q", parsed.toolIDs[0], parsed.toolNames[0], parsed.toolArgs[0])
-		}
-	})
-}
-
-func TestAdaptChatStreamRejectsMissingToolFieldsAtTerminal(t *testing.T) {
-	cases := []struct {
-		name      string
-		itemAdded string
-		completed string
+	for _, tc := range []struct {
+		name, itemID string
+		want         chatToolCall
+		raw          string
 	}{
-		{
-			name:      "missing_call_id",
-			itemAdded: `{"id":"fc_bad","type":"function_call","status":"in_progress","name":"bad_tool","arguments":""}`,
-			completed: `{"id":"fc_bad","type":"function_call","name":"bad_tool","arguments":"{}"}`,
-		},
-		{
-			name:      "missing_name",
-			itemAdded: `{"id":"fc_noname","type":"function_call","status":"in_progress","call_id":"call_noname","arguments":""}`,
-			completed: `{"id":"fc_noname","type":"function_call","call_id":"call_noname","arguments":"{}"}`,
-		},
-	}
-	for _, tc := range cases {
+		{"delta_before_added", "fc_1", wantTool("call_real", "real_tool", `{"a":1}`),
+			sse("response.created", `{"type":"response.created","response":{"id":"resp_buf1","created_at":1700000100,"status":"in_progress","model":"m","output":[]}}`) +
+				toolDelta("fc_1", `{"a":`) +
+				toolDelta("fc_1", `1}`) +
+				outputItemAdded(`{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_real","name":"real_tool","arguments":""}`) +
+				sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}}`) +
+				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf1","created_at":1700000100,"status":"completed","model":"m","output":[{"id":"fc_1","type":"function_call","call_id":"call_real","name":"real_tool","arguments":"{\"a\":1}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)},
+		{"added_missing_call_id_resolved_by_done", "fc_2", wantTool("call_late", "late_tool", `{"b":2}`),
+			sse("response.created", `{"type":"response.created","response":{"id":"resp_buf2","created_at":1700000101,"status":"in_progress","model":"m","output":[]}}`) +
+				outputItemAdded(`{"id":"fc_2","type":"function_call","status":"in_progress","name":"late_tool","arguments":""}`) +
+				toolDelta("fc_2", `{"b":2}`) +
+				sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_2","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}}`) +
+				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf2","created_at":1700000101,"status":"completed","model":"m","output":[{"id":"fc_2","type":"function_call","call_id":"call_late","name":"late_tool","arguments":"{\"b\":2}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)},
+		{"added_missing_call_id_resolved_by_completed_output", "fc_3", wantTool("call_out", "out_tool", `{"c":3}`),
+			sse("response.created", `{"type":"response.created","response":{"id":"resp_buf3","created_at":1700000102,"status":"in_progress","model":"m","output":[]}}`) +
+				outputItemAdded(`{"id":"fc_3","type":"function_call","status":"in_progress","name":"out_tool","arguments":""}`) +
+				toolDelta("fc_3", `{"c":3}`) +
+				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_buf3","created_at":1700000102,"status":"completed","model":"m","output":[{"id":"fc_3","type":"function_call","call_id":"call_out","name":"out_tool","arguments":"{\"c\":3}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var b strings.Builder
-			b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_bad","created_at":1700000110,"status":"in_progress","model":"m","output":[]}}`))
-			b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":`+tc.itemAdded+`}`))
-			b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"`+mustItemID(t, tc.itemAdded)+`","output_index":0,"delta":"{}"}`))
-			b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_bad","created_at":1700000110,"status":"completed","model":"m","output":[`+tc.completed+`],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-
-			got := mustReadAdapted(t, b.String(), true, true)
-			if !strings.Contains(string(got), errMsgToolIncomplete) {
-				t.Fatalf("expected explicit tool error %q, got:\n%s", errMsgToolIncomplete, got)
-			}
-			if strings.Contains(string(got), "fc_bad") || strings.Contains(string(got), "call_bad") || strings.Contains(string(got), "fc_noname") {
-				t.Fatalf("error stream echoed/used item id as call id:\n%s", got)
+			parsed := readChatStream(t, tc.raw)
+			requireEqual(t, parsed.tools[0], tc.want)
+			requireEqual(t, parsed.finishReason, "tool_calls")
+			requireEqual(t, parsed.toolChunks[0].ID, tc.want.ID)
+			requireEqual(t, parsed.toolChunks[0].Function.Name, tc.want.Function.Name)
+			for _, chunk := range parsed.toolChunks {
+				if chunk.ID == tc.itemID || chunk.ID == "call_0" {
+					t.Fatalf("wrong tool id: %+v", chunk)
+				}
 			}
 		})
 	}
 }
 
-func mustItemID(t *testing.T, item string) string {
-	t.Helper()
-	var m map[string]any
-	if err := json.Unmarshal([]byte(item), &m); err != nil {
-		t.Fatalf("bad item fixture: %v", err)
-	}
-	id, _ := m["id"].(string)
-	return id
-}
-
-func assertIncompleteToolError(t *testing.T, raw string, chat bool, itemID string) {
-	t.Helper()
-	got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(raw)), chat, false))
-	if err == nil {
-		t.Fatalf("expected explicit tool error, got body:\n%s", got)
-	}
-	var aggErr *AggregateError
-	if !errors.As(err, &aggErr) || aggErr.Message != errMsgToolIncomplete {
-		t.Fatalf("error = %T (%v), want *AggregateError(%q)", err, err, errMsgToolIncomplete)
-	}
-	if strings.Contains(string(got), itemID) || strings.Contains(err.Error(), itemID) {
-		t.Fatalf("item id was used as tool call id: body=%q err=%v", got, err)
+func TestAdaptChatStreamRejectsMissingToolFieldsAtTerminal(t *testing.T) {
+	for _, tc := range []struct{ name, id, field string }{
+		{"missing_call_id", "fc_bad", `"name":"bad_tool"`},
+		{"missing_name", "fc_noname", `"call_id":"call_noname"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := `{"id":"` + tc.id + `","type":"function_call",` + tc.field
+			raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_bad","created_at":1700000110,"status":"in_progress","model":"m","output":[]}}`) +
+				outputItemAdded(item+`,"status":"in_progress","arguments":""}`) +
+				toolDelta(tc.id, "{}") +
+				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_bad","created_at":1700000110,"status":"completed","model":"m","output":[`+item+`,"arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+			got := string(mustReadAdapted(t, raw, true, true))
+			if !strings.Contains(got, errMsgToolIncomplete) || strings.Contains(got, "fc_bad") || strings.Contains(got, "call_bad") || strings.Contains(got, "fc_noname") {
+				t.Fatalf("missing tool error or leaked tool ID: %s", got)
+			}
+		})
 	}
 }
 
 func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
-	t.Run("chat_missing_call_id_is_error", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_ns","status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_ns","type":"function_call","status":"in_progress","name":"ns_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_ns","output_index":0,"delta":"{}"}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_ns","status":"completed","model":"m","output":[{"id":"fc_ns","type":"function_call","name":"ns_tool","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-		assertIncompleteToolError(t, b.String(), true, `"fc_ns"`)
-	})
-
-	t.Run("chat_late_call_id_from_item_done", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_late","status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_late","type":"function_call","status":"in_progress","name":"late_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_late","output_index":0,"delta":"{\"x\":1}"}`))
-		b.WriteString(sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_late","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"x\":1}"}}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed","response":{"id":"resp_late","status":"completed","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
-		got := mustReadAdapted(t, b.String(), true, false)
-		var comp chatCompletion
-		if err := json.Unmarshal(got, &comp); err != nil {
-			t.Fatalf("invalid completion: %v\n%s", err, got)
-		}
-		if len(comp.Choices) != 1 || len(comp.Choices[0].Message.ToolCalls) != 1 {
-			t.Fatalf("completion = %+v", comp)
-		}
-		tc := comp.Choices[0].Message.ToolCalls[0]
-		if tc.ID != "call_late" || tc.Function.Name != "late_tool" || tc.Function.Arguments != `{"x":1}` {
-			t.Fatalf("tool call = %+v", tc)
-		}
-	})
-
-	t.Run("responses_fallback_missing_call_id_is_error", func(t *testing.T) {
-		var b strings.Builder
-		b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_rf","status":"in_progress","model":"m","output":[]}}`))
-		b.WriteString(sse("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_rf","type":"function_call","status":"in_progress","name":"rf_tool","arguments":""}}`))
-		b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_rf","output_index":0,"delta":"{}"}`))
-		b.WriteString(sse("response.completed", `{"type":"response.completed"}`))
-		assertIncompleteToolError(t, b.String(), false, `"fc_rf"`)
-	})
+	for _, tc := range []struct {
+		name, id, tool, delta, terminal string
+		wantCallID                      string
+		chat                            bool
+	}{
+		{"chat_missing_call_id_is_error", "ns", "ns_tool", "{}",
+			sse("response.completed", `{"type":"response.completed","response":{"id":"resp_ns","status":"completed","model":"m","output":[{"id":"fc_ns","type":"function_call","name":"ns_tool","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`), "", true},
+		{"chat_late_call_id_from_item_done", "late", "late_tool", `{"x":1}`,
+			sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_late","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"x\":1}"}}`) +
+				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_late","status":"completed","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`), "call_late", true},
+		{"responses_fallback_missing_call_id_is_error", "rf", "rf_tool", "{}", sse("response.completed", `{"type":"response.completed"}`), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "fc_" + tc.id
+			raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_`+tc.id+`","status":"in_progress","model":"m","output":[]}}`) +
+				outputItemAdded(`{"id":"`+id+`","type":"function_call","status":"in_progress","name":"`+tc.tool+`","arguments":""}`) +
+				toolDelta(id, tc.delta) + tc.terminal
+			if tc.wantCallID == "" {
+				checkAggregateError(t, raw, tc.chat, errMsgToolIncomplete, `"`+id+`"`)
+				return
+			}
+			comp := readCompletion(t, raw)
+			requireEqual(t, comp.Choices[0].Message.ToolCalls, []chatToolCall{wantTool(tc.wantCallID, "late_tool", `{"x":1}`)})
+		})
+	}
 }
 
 func TestAdaptChatPartialOutputFallback(t *testing.T) {
@@ -778,22 +648,15 @@ func TestAdaptChatPartialOutputFallback(t *testing.T) {
 		sse("response.function_call_arguments.delta", `{"output_index":1,"delta":"{}"}`) +
 		sse("response.output_item.done", `{"output_index":1,"item":{"type":"function_call","id":"item","call_id":"call","name":"f","arguments":"ignored"}}`) +
 		sse("response.completed", `{"response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"final"}]}]}}`)
-	got := mustReadAdapted(t, raw, true, false)
-	var comp chatCompletion
-	if err := json.Unmarshal(got, &comp); err != nil {
-		t.Fatal(err)
-	}
-	if comp.ID != "r" || comp.Model != "m" || comp.Created != 123 || len(comp.Choices) != 1 {
-		t.Fatalf("completion = %+v", comp)
-	}
+	comp := readCompletion(t, raw)
+	requireEqual(t, comp.ID, "r")
+	requireEqual(t, comp.Model, "m")
+	requireEqual(t, comp.Created, int64(123))
 	msg := comp.Choices[0].Message
-	if msg.Content == nil || *msg.Content != "final" || msg.ReasoningContent != "reason" || len(msg.ToolCalls) != 1 {
-		t.Fatalf("message = %s", got)
-	}
-	call := msg.ToolCalls[0]
-	if call.ID != "call" || call.Function.Name != "f" || call.Function.Arguments != "{}" || comp.Choices[0].FinishReason != "tool_calls" {
-		t.Fatalf("tool fallback = %s", got)
-	}
+	requireEqual(t, msg.Content, new("final"))
+	requireEqual(t, msg.ReasoningContent, "reason")
+	requireEqual(t, msg.ToolCalls, []chatToolCall{wantTool("call", "f", "{}")})
+	requireEqual(t, comp.Choices[0].FinishReason, "tool_calls")
 }
 
 func TestAdaptChatStreamBufferedToolArgsAreBounded(t *testing.T) {
@@ -801,11 +664,10 @@ func TestAdaptChatStreamBufferedToolArgsAreBounded(t *testing.T) {
 	defer func() { maxBufferedToolArgs = old }()
 	maxBufferedToolArgs = 16
 
-	var b strings.Builder
-	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_cap","created_at":1700000120,"status":"in_progress","model":"m","output":[]}}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_cap","output_index":0,"delta":"0123456789abcdef"}`))
-	b.WriteString(sse("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","item_id":"fc_cap","output_index":0,"delta":"more"}`))
-	got := mustReadAdapted(t, b.String(), true, true)
+	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_cap","created_at":1700000120,"status":"in_progress","model":"m","output":[]}}`) +
+		toolDelta("fc_cap", `0123456789abcdef`) +
+		toolDelta("fc_cap", `more`)
+	got := mustReadAdapted(t, raw, true, true)
 	if !strings.Contains(string(got), errMsgTooLarge) {
 		t.Fatalf("expected bounded-buffer error, got:\n%s", got)
 	}
@@ -820,105 +682,47 @@ func TestCheckAggregatePassThroughAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckAggregate: %v", err)
 	}
-	got, err := io.ReadAll(out)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	var resp responseObject
-	if err := json.Unmarshal(got, &resp); err != nil {
-		t.Fatalf("aggregate is not valid JSON: %v\n%s", err, got)
-	}
-	if resp.Usage == nil || resp.Usage.InputTokens != 100 || resp.Usage.OutputTokens != 20 || resp.Usage.TotalTokens != 120 {
-		t.Fatalf("usage = %+v", resp.Usage)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if !body.closed {
-		t.Fatalf("Close did not close the original body")
-	}
+	resp := decodeJSON[responseObject](t, readBody(t, out))
+	checkResponseUsage(t, resp.Usage)
+	checkClosed(t, out, body)
 }
 
-func aggregateFailureFixture(responseStatus, dataOnly bool) string {
-	const failedResp = `{"type":"response.failed","response":{"id":"resp_f","status":"failed","model":"m","error":{"code":"server_error","message":"TOP_SECRET_MARKER_FAILED"},"usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}}}`
-	const completedFailedResp = `{"type":"response.completed","response":{"id":"resp_f","status":"failed","model":"m","error":{"code":"server_error","message":"TOP_SECRET_MARKER_FAILED"},"usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}}}`
-	var b strings.Builder
-	b.WriteString(sse("response.created", `{"type":"response.created","response":{"id":"resp_f","status":"in_progress","model":"m","output":[]}}`))
-	data := failedResp
-	event := "response.failed"
-	if responseStatus {
-		data = completedFailedResp
-		event = "response.completed"
+func failureEvents() map[string]string {
+	const failure = `"response":{"id":"resp_f","status":"failed","model":"m","error":{"code":"server_error","message":"TOP_SECRET_MARKER_FAILED"},"usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}}}`
+	created := sse("response.created", `{"type":"response.created","response":{"id":"resp_f","status":"in_progress","model":"m","output":[]}}`)
+	failed := `{"type":"response.failed",` + failure
+	return map[string]string{
+		"failed_event":            created + sse("response.failed", failed),
+		"failed_data_only":        created + sse("", failed),
+		"completed_status_failed": created + sse("response.completed", `{"type":"response.completed",`+failure),
 	}
-	if dataOnly {
-		b.WriteString(sse("", data))
-	} else {
-		b.WriteString(sse(event, data))
-	}
-	return b.String()
 }
 
 func TestCheckAggregateFailedCarriesUsageExplicitError(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		chat     bool
-		response bool
-		dataOnly bool
-	}{
-		{"responses_failed_event", false, false, false},
-		{"responses_failed_data_only", false, false, true},
-		{"responses_completed_status_failed", false, true, false},
-		{"chat_failed_event", true, false, false},
-		{"chat_failed_data_only", true, false, true},
-		{"chat_completed_status_failed", true, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := &trackingReadCloser{r: strings.NewReader(aggregateFailureFixture(tc.response, tc.dataOnly))}
-			out, err := CheckAggregate(Adapt(body, tc.chat, false))
-			if err == nil {
-				if out != nil {
-					out.Close()
+	for name, raw := range failureEvents() {
+		for prefix, chat := range map[string]bool{"responses_": false, "chat_": true} {
+			t.Run(prefix+name, func(t *testing.T) {
+				out, err := CheckAggregate(Adapt(source(raw, 0), chat, false))
+				var agg *AggregateError
+				if out != nil || !errors.As(err, &agg) || strings.Contains(err.Error(), "TOP_SECRET_MARKER_FAILED") {
+					t.Fatalf("unexpected body %v, error %T: %v", out, err, err)
 				}
-				t.Fatalf("expected explicit aggregate failure error")
-			}
-			if out != nil {
-				t.Fatalf("CheckAggregate returned body on error")
-			}
-			var aggErr *AggregateError
-			if !errors.As(err, &aggErr) {
-				t.Fatalf("error = %T (%v), want *AggregateError", err, err)
-			}
-			if aggErr.Message != "upstream response failed" || aggErr.Code != "server_error" {
-				t.Fatalf("aggregate error = %+v", aggErr)
-			}
-			if aggErr.Usage == nil {
-				t.Fatalf("aggregate error lost usage")
-			}
-			if aggErr.Usage.InputTokens != 11 || aggErr.Usage.OutputTokens != 4 ||
-				aggErr.Usage.TotalTokens != 15 || aggErr.Usage.CachedTokens != 3 || aggErr.Usage.ReasoningTokens != 2 {
-				t.Fatalf("aggregate usage = %+v", aggErr.Usage)
-			}
-			if strings.Contains(err.Error(), "TOP_SECRET_MARKER_FAILED") {
-				t.Fatalf("aggregate error leaked upstream message: %v", err)
-			}
-		})
+				requireEqual(t, agg.Message, "upstream response failed")
+				requireEqual(t, agg.Code, "server_error")
+				requireEqual(t, agg.Usage, &AggregateUsage{
+					InputTokens: 11, OutputTokens: 4, TotalTokens: 15,
+					CachedTokens: 3, ReasoningTokens: 2,
+				})
+			})
+		}
 	}
 }
 
 func TestAdaptChatStreamFailureNoFinishMarkerAndKeepsUsage(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		response bool
-		dataOnly bool
-	}{
-		{"failed_event", false, false},
-		{"failed_data_only", false, true},
-		{"completed_status_failed", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, failure := range failureEvents() {
+		t.Run(name, func(t *testing.T) {
 			raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_fs","status":"in_progress","model":"m","output":[]}}`) +
-				sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`) +
-				aggregateFailureFixture(tc.response, tc.dataOnly)
+				sse("response.output_text.delta", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`) + failure
 			got := mustReadAdapted(t, raw, true, true)
 			if strings.Contains(string(got), "data: [DONE]") {
 				t.Fatalf("failed chat stream must not emit [DONE]:\n%s", got)

@@ -2,7 +2,6 @@ package modelmeta
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 
@@ -53,111 +52,77 @@ func (m *Manager) ResolveByName(ctx context.Context, name string, policy models.
 		return NameMetadata{Matched: false, Reason: ReasonDisabled}
 	}
 	spec, official := officialSpecForModel(name)
-	policy = normalizePolicy(policy)
-	var matches []resolveMatch
-	unavailable := false
-	deprecatedSeen := false
-
-	for _, sourceName := range policy.Sources {
-		// 没有渠道主机时，渠道专属官方目录不适用；也不因名称解析触发它们。
-		if !sourceEligibleForHost(sourceName, "") {
+	var matches []*Entry
+	var source string
+	var unavailable, deprecatedSeen, conflict bool
+	for read := range m.catalogs(policy, "") {
+		if read.cat == nil {
+			unavailable = true
 			continue
 		}
-		cat, err := m.Catalog(ctx, sourceName)
-		if err != nil {
-			if errors.Is(err, ErrCatalogPreparing) {
-				unavailable = true
-			}
-			continue
-		}
-		if cat == nil {
-			continue
-		}
-		for _, entry := range cat.entries {
-			// 按名称精确匹配，不做大小写、日期、后缀或相似度归一化。
+		for i := range read.cat.entries {
+			entry := &read.cat.entries[i]
 			if official {
-				if !officialCatalogEntryMatches(entry, spec, name) {
+				if !officialCatalogEntryMatches(*entry, spec, name) {
 					continue
 				}
 			} else if entry.Model != name {
 				continue
 			}
-			if entry.Status == "deprecated" && !policy.AllowDeprecated {
+			if entry.blocked(policy.AllowDeprecated) {
 				deprecatedSeen = true
 				continue
 			}
-			matches = append(matches, resolveMatch{source: cat.Source, entry: entry})
+			if len(matches) == 0 {
+				source = read.cat.Source
+			} else if !conflict && !samePublicMetadata(*matches[0], *entry) {
+				conflict = true
+			}
+			matches = append(matches, entry)
 		}
 	}
 
-	if official && (len(matches) > 0 || !deprecatedSeen) {
-		out := resolveOfficialByName(name, matches)
-		out.Preparing = unavailable
-		return out
-	}
-	if len(matches) > 0 {
-		first := matches[0]
-		for _, other := range matches[1:] {
-			if !samePublicMetadata(first.entry, other.entry) {
-				return NameMetadata{Reason: ReasonNameConflict, Preparing: unavailable}
-			}
-		}
-		out := nameMetadataFromEntry(first.source, first.entry)
-		out.Preparing = unavailable
-		return out
-	}
+	var out NameMetadata
 	switch {
-	case deprecatedSeen:
-		return NameMetadata{Reason: ReasonDeprecatedModel, Preparing: unavailable}
+	case len(matches) == 0 && deprecatedSeen:
+		out.Reason = ReasonDeprecatedModel
+	case official:
+		out.Matched = true
+		out.Source = SourceOfficial
+		out.Model = name
+		if len(matches) != 0 && !conflict {
+			out = nameMetadataFromEntry(source, *matches[0])
+		}
+		out.applyOfficial(spec, matches)
+	case conflict:
+		out.Reason = ReasonNameConflict
+	case len(matches) != 0:
+		out = nameMetadataFromEntry(source, *matches[0])
+		if out.Reasoning != nil && !*out.Reasoning {
+			out.ReasoningEfforts = nil
+		} else if len(out.ReasoningEfforts) > 0 {
+			out.Reasoning = new(true)
+		}
 	case unavailable:
-		return NameMetadata{Matched: false, Reason: ReasonCatalogUnavailable}
+		return NameMetadata{Reason: ReasonCatalogUnavailable}
 	default:
-		return NameMetadata{Matched: false, Reason: ReasonNoModelMatch}
+		out.Reason = ReasonNoModelMatch
 	}
+	if !slices.Contains(out.ReasoningEfforts, out.DefaultReasoningEffort) {
+		out.DefaultReasoningEffort = ""
+	}
+	out.Preparing = unavailable
+	return out
 }
 
-type resolveMatch struct {
-	source string
-	entry  Entry
-}
-
-// resolveOfficialByName 在已启用的通用目录里优先取**同厂商精确 ID** 的安全
-// 字段（上下文、输出上限、PDF 等），再用已核实官方规则补齐推理等级；目录
-// 缺失或同厂商结果冲突时仍保留官方推理信息。其他渠道的同名模型不参与合并，
-// 避免把别家限制当成官方模型的限制。
-func resolveOfficialByName(name string, matches []resolveMatch) NameMetadata {
-	efforts, defaultEffort, hasOfficial := officialNameReasoning(name)
-	out := NameMetadata{Matched: true, Source: SourceOfficial, Model: name}
-	if hasOfficial {
-		out.Reasoning = new(true)
-		out.ReasoningEfforts = append([]string(nil), efforts...)
-		out.DefaultReasoningEffort = defaultEffort
-	}
-
-	if len(matches) > 0 {
-		first := matches[0]
-		consistent := true
-		for _, other := range matches[1:] {
-			if !samePublicMetadata(first.entry, other.entry) {
-				consistent = false
-				break
-			}
-		}
-		if consistent {
-			entry := first.entry
-			out.Source = first.source
-			out.Model = entry.Model
-			out.ContextLimit = entry.ContextLimit
-			out.OutputLimit = entry.OutputLimit
-			out.SupportsPDFInput = cloneValue(entry.PDF)
-			if entry.DefaultReasoningEffort != "" {
-				out.DefaultReasoningEffort = entry.DefaultReasoningEffort
-			}
-		}
+func (out *NameMetadata) applyOfficial(spec officialReasoning, matches []*Entry) {
+	out.Reasoning = new(true)
+	out.ReasoningEfforts = spec.commonEfforts()
+	if out.DefaultReasoningEffort == "" {
+		out.DefaultReasoningEffort = spec.defaultEffort
 	}
 	// 其他字段冲突时，仍须保留各来源对推理等级的限制。
-	for _, match := range matches {
-		entry := match.entry
+	for _, entry := range matches {
 		if entry.Reasoning != nil && !*entry.Reasoning {
 			out.Reasoning = new(false)
 			out.ReasoningEfforts = nil
@@ -170,14 +135,10 @@ func resolveOfficialByName(name string, matches []resolveMatch) NameMetadata {
 			out.DefaultReasoningEffort = ""
 		}
 	}
-	if !slices.Contains(out.ReasoningEfforts, out.DefaultReasoningEffort) {
-		out.DefaultReasoningEffort = ""
-	}
-	return out
 }
 
 func nameMetadataFromEntry(source string, entry Entry) NameMetadata {
-	out := NameMetadata{
+	return NameMetadata{
 		Matched:                true,
 		Source:                 source,
 		Model:                  entry.Model,
@@ -188,15 +149,6 @@ func nameMetadataFromEntry(source string, entry Entry) NameMetadata {
 		ReasoningEfforts:       canonicalOfficialEfforts(entry.ReasoningEfforts),
 		DefaultReasoningEffort: entry.DefaultReasoningEffort,
 	}
-	if out.Reasoning != nil && !*out.Reasoning {
-		out.ReasoningEfforts = nil
-	} else if len(out.ReasoningEfforts) > 0 {
-		out.Reasoning = new(true)
-	}
-	if out.DefaultReasoningEffort != "" && !slices.Contains(out.ReasoningEfforts, out.DefaultReasoningEffort) {
-		out.DefaultReasoningEffort = ""
-	}
-	return out
 }
 
 // samePublicMetadata 只比较会展示给管理端预览的公开能力，不比较价格、
@@ -205,18 +157,11 @@ func samePublicMetadata(a, b Entry) bool {
 	if a.ContextLimit != b.ContextLimit || a.OutputLimit != b.OutputLimit {
 		return false
 	}
-	if !equalBoolPtr(a.Reasoning, b.Reasoning) || !equalBoolPtr(a.PDF, b.PDF) {
+	if !equalPtr(a.Reasoning, b.Reasoning) || !equalPtr(a.PDF, b.PDF) {
 		return false
 	}
 	if a.DefaultReasoningEffort != b.DefaultReasoningEffort {
 		return false
 	}
 	return slices.Equal(canonicalOfficialEfforts(a.ReasoningEfforts), canonicalOfficialEfforts(b.ReasoningEfforts))
-}
-
-func equalBoolPtr(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return *a == *b
 }

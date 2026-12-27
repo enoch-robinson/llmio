@@ -1,3 +1,5 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { apiRequest } from './api'
 import { visibleAuditIssues, type PrivacyEvent } from './privacy'
 import { copyToClipboard } from './utils'
@@ -223,4 +225,49 @@ export async function copyMarkedAudits(traces: string[], prompt: string, signal:
     if (error instanceof SelectionChanged) return 'copyMarkedEmpty'
     throw error
   }
+}
+
+type CopyResult = ReturnType<typeof copyAudit | typeof copyMarkedAudits>
+type Message = Awaited<CopyResult> | 'copyBusy' | 'copyFailed' | 'copyCancelled'
+
+export function useAuditCopy() {
+  const { t } = useTranslation('privacy')
+  const [checked, change] = useState(false)
+  const active = useRef<{ controller: AbortController; id: string } | null>(null)
+  const [notice, setNotice] = useState<{ id: string; message: Message }>()
+  const abort = useCallback(() => {
+    active.current?.controller.abort()
+    active.current = null
+  }, [])
+  useEffect(() => abort, [abort])
+
+  const invalidate = useCallback((id?: string) => {
+    change(false)
+    if (id && active.current?.id === id) {
+      abort()
+      setNotice({ id, message: 'copyCancelled' })
+    } else setNotice(prev => !id || prev?.id === id ? undefined : prev)
+  }, [abort])
+
+  async function copy(id: string, write: (prompt: string, signal: AbortSignal, originals: boolean) => CopyResult) {
+    if (active.current) return
+    const controller = new AbortController()
+    active.current = { controller, id }
+    change(false)
+    setNotice({ id, message: 'copyBusy' })
+    try {
+      const message = await write(t('agentPrompt'), controller.signal, checked)
+      if (!controller.signal.aborted) setNotice({ id, message })
+    } catch {
+      if (!controller.signal.aborted) {
+        controller.abort()
+        setNotice({ id, message: 'copyFailed' })
+      }
+    } finally {
+      if (active.current?.controller === controller) active.current = null
+    }
+  }
+
+  const choice = { checked, change, disabled: notice?.message === 'copyBusy' }
+  return { choice, notice, copy, invalidate, abort }
 }

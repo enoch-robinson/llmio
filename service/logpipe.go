@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"io"
 	"sync"
 )
@@ -13,10 +14,7 @@ const LogPipeBuffer = 256
 
 // LogPipe 把转发侧的字节异步交给 RecordLog，两边只隔一个有界通道。
 //
-// 旧实现是 io.Pipe：写端必须等读端把这一块读走才能返回，而写端排在客户端 Write
-// 之前——日志协程每慢一拍（GC、被抢占、ioLog 的逐块累积），客户端就晚一拍收到
-// 那一块，1:1 传导。有界通道给了缓冲余量：日志侧的短暂卡顿不再传导到客户端。
-//
+
 // 与 io.Pipe 一样的契约：写端 CloseWithError(err) 之后读端读完已入队字节读到 err
 // （nil 视为 EOF）；读端 Close 之后写端立即失败、不再阻塞。
 type LogPipe struct {
@@ -69,7 +67,7 @@ func (p *LogPipe) Write(b []byte) (int, error) {
 // CloseWithError 关闭写端。
 func (p *LogPipe) CloseWithError(err error) {
 	p.closeOnce.Do(func() {
-		p.closeErr = err // happens-before 下面的 close：读端观察到关闭后才读它
+		p.closeErr = cmp.Or(err, io.EOF)
 		close(p.ch)
 	})
 }
@@ -77,28 +75,26 @@ func (p *LogPipe) CloseWithError(err error) {
 // Read 交出入队的字节。实现 io.Reader，供 processer 消费。
 // 读端自己关了之后 Read 一律 ErrClosedPipe（即便还有没交出的字节）。
 func (p *LogPipe) Read(b []byte) (int, error) {
-	for {
-		if p.closed() {
-			return 0, io.ErrClosedPipe
-		}
-		if len(p.remain) > 0 {
-			n := copy(b, p.remain)
-			p.remain = p.remain[n:]
-			return n, nil
-		}
+	if p.closed() {
+		return 0, io.ErrClosedPipe
+	}
+	if len(p.remain) == 0 {
 		select {
-		case c, ok := <-p.ch:
+		case chunk, ok := <-p.ch:
 			if !ok {
-				if p.closeErr != nil {
-					return 0, p.closeErr
-				}
-				return 0, io.EOF
+				return 0, p.closeErr
 			}
-			p.remain = c
+			if p.closed() {
+				return 0, io.ErrClosedPipe
+			}
+			p.remain = chunk
 		case <-p.done:
 			return 0, io.ErrClosedPipe
 		}
 	}
+	n := copy(b, p.remain)
+	p.remain = p.remain[n:]
+	return n, nil
 }
 
 // Close 关闭读端。此后 Read 返回 io.ErrClosedPipe，Write 立即失败。

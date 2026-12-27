@@ -2,25 +2,15 @@ package quota
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
-
-// 内置适配器：官方用量/余额接口。全部归一化为契约行后再交给 Normalize。
-//
-// 为什么复杂登录型的源必须是 Go 内置而不是脚本（计划 §3.4 方案 B）：
-// scnet 要 RSA 加密 SSO 登录 + 逐跳跟随重定向 + cookie jar，opencode 要会话
-// Cookie + x-org-id。这些用 goja 写要么做不了（无 crypto、无 cookie jar），
-// 要么把复杂登录态留在沙箱里难以调试。用 Go 原生实现健壮、可测、可断言。
-// goja 因此退化为「接冷门供应商又不想重编译」的逃生舱——这正是它应有的定位。
-//
-// 「自定义 path」：每个内置适配器都有默认路径，但可在数据源配置里覆盖
-// （path / method / query / headers）。若官方接口返回结构与适配器预期不符，
-// 还可用 itemsPath + map 直接套通用映射（与 HTTP 类型同一套逻辑）。
 
 // BuiltinInfo 描述一个内置适配器，供前端列出可选项。
 type BuiltinInfo struct {
@@ -39,94 +29,73 @@ type BuiltinInfo struct {
 	EnvKeys []string `json:"envKeys,omitempty"`
 }
 
-// builtinSpec 是注册表的一项。
-type builtinSpec struct {
-	info BuiltinInfo
-	// defaultTimeout 该适配器的默认超时（登录型流程较慢）。
-	defaultTimeout time.Duration
-}
-
-// builtinRegistry 是内置适配器注册表。
-//
 // 顺序即前端展示顺序：先已实测的，再未实测的，最后是通用占位。
-var builtinRegistry = []builtinSpec{
+var builtinRegistry = []BuiltinInfo{
 	{
-		info: BuiltinInfo{
-			ID: "deepseek", Label: "DeepSeek 余额", Verified: true,
-			Doc:            "GET /user/balance",
-			DefaultBaseURL: "https://api.deepseek.com",
-			DefaultPath:    "/user/balance",
-		},
-		defaultTimeout: 20 * time.Second,
+		ID: "deepseek", Label: "DeepSeek 余额", Verified: true,
+		Doc:            "GET /user/balance",
+		DefaultBaseURL: "https://api.deepseek.com",
+		DefaultPath:    "/user/balance",
 	},
 	{
-		info: BuiltinInfo{
-			ID: "moonshot", Label: "Moonshot / Kimi 余额", Verified: false,
-			Doc:            "GET /users/me/balance",
-			DefaultBaseURL: "https://api.moonshot.cn/v1",
-			DefaultPath:    "/users/me/balance",
-		},
-		defaultTimeout: 20 * time.Second,
+		ID: "moonshot", Label: "Moonshot / Kimi 余额",
+		Doc:            "GET /users/me/balance",
+		DefaultBaseURL: "https://api.moonshot.cn/v1",
+		DefaultPath:    "/users/me/balance",
 	},
 	{
-		info: BuiltinInfo{
-			ID: "scnet", Label: "国家超算 TokenPlan（登录型）", Verified: false,
-			Doc:            "走控制台会话：RSA 加密 SSO 登录 + cookie jar。需填账号口令",
-			DefaultBaseURL: "https://www.scnet.cn",
-			DefaultPath:    "",
-			NeedsLogin:     true,
-			EnvKeys:        []string{"SCNET_USER", "SCNET_PASS"},
-		},
-		defaultTimeout: 45 * time.Second,
+		ID: "scnet", Label: "国家超算 TokenPlan（登录型）",
+		Doc:            "走控制台会话：RSA 加密 SSO 登录 + cookie jar。需填账号口令",
+		DefaultBaseURL: "https://www.scnet.cn",
+		NeedsLogin:     true,
+		EnvKeys:        []string{"SCNET_USER", "SCNET_PASS"},
 	},
 	{
-		info: BuiltinInfo{
-			ID: "opencode", Label: "opencode.ai 套餐（登录型）", Verified: false,
-			Doc:            "GET /console/api/go/status。需填会话 Cookie 与 x-org-id",
-			DefaultBaseURL: "https://opencode.ai",
-			DefaultPath:    "/console/api/go/status",
-			NeedsLogin:     true,
-			EnvKeys:        []string{"OPENCODE_COOKIE", "OPENCODE_ORG_ID"},
-		},
-		defaultTimeout: 20 * time.Second,
+		ID: "opencode", Label: "opencode.ai 套餐（登录型）",
+		Doc:            "GET /console/api/go/status。需填会话 Cookie 与 x-org-id",
+		DefaultBaseURL: "https://opencode.ai",
+		DefaultPath:    "/console/api/go/status",
+		NeedsLogin:     true,
+		EnvKeys:        []string{"OPENCODE_COOKIE", "OPENCODE_ORG_ID"},
 	},
 	{
-		info: BuiltinInfo{
-			ID: "commandcode", Label: "Command Code 套餐（额度 + 订阅周期）", Verified: true,
-			Doc:            "GET /alpha/billing/credits + /alpha/billing/subscriptions。Bearer API Key 鉴权",
-			DefaultBaseURL: "https://api.commandcode.ai",
-			DefaultPath:    "/alpha/billing/credits",
-		},
-		defaultTimeout: 20 * time.Second,
+		ID: "commandcode", Label: "Command Code 套餐（额度 + 订阅周期）", Verified: true,
+		Doc:            "GET /alpha/billing/credits + /alpha/billing/subscriptions。Bearer API Key 鉴权",
+		DefaultBaseURL: "https://api.commandcode.ai",
+		DefaultPath:    commandCodeCreditsPath,
 	},
 	{
-		info: BuiltinInfo{
-			ID: "custom", Label: "自定义端点（配 path + 字段映射）", Verified: true,
-			Doc:            "自己填 path / 请求头，并用 itemsPath + 字段映射解析响应",
-			DefaultBaseURL: "https://api.example.com",
-			DefaultPath:    "/v1/usage",
-			Generic:        true,
-		},
-		defaultTimeout: 20 * time.Second,
+		ID: "custom", Label: "自定义端点（配 path + 字段映射）", Verified: true,
+		Doc:            "自己填 path / 请求头，并用 itemsPath + 字段映射解析响应",
+		DefaultBaseURL: "https://api.example.com",
+		DefaultPath:    "/v1/usage",
+		Generic:        true,
 	},
 }
 
 // ListBuiltins 返回可用的内置适配器清单。
 func ListBuiltins() []BuiltinInfo {
-	out := make([]BuiltinInfo, 0, len(builtinRegistry))
-	for _, s := range builtinRegistry {
-		out = append(out, s.info)
-	}
-	return out
+	return slices.Clone(builtinRegistry)
 }
 
-func findBuiltin(id string) (builtinSpec, bool) {
-	for _, s := range builtinRegistry {
-		if s.info.ID == id {
-			return s, true
+func findBuiltin(id string) (BuiltinInfo, bool) {
+	for _, info := range builtinRegistry {
+		if info.ID == id {
+			return info, true
 		}
 	}
-	return builtinSpec{}, false
+	return BuiltinInfo{}, false
+}
+
+func checkedBuiltin(id, path string) (BuiltinInfo, error) {
+	info, ok := findBuiltin(id)
+	if !ok {
+		return BuiltinInfo{}, fmt.Errorf("未知内置适配器：%s", id)
+	}
+	if info.Generic && path == "" {
+		return BuiltinInfo{}, fmt.Errorf("「自定义端点」类型需要填写请求路径(path)")
+	}
+	return info, nil
 }
 
 // BuiltinConfig 是调用内置适配器的参数。
@@ -152,25 +121,12 @@ type BuiltinConfig struct {
 //
 // client 为 nil 时按适配器默认超时新建。登录型适配器会自建带 cookie jar 的 client。
 func RunBuiltin(cfg BuiltinConfig, client *http.Client) (*HTTPAdapterResult, error) {
-	spec, ok := findBuiltin(cfg.BuiltinID)
-	if !ok {
-		return nil, fmt.Errorf("未知内置适配器：%s", cfg.BuiltinID)
+	info, err := checkedBuiltin(cfg.BuiltinID, cfg.Path)
+	if err != nil {
+		return nil, err
 	}
-
-	// 自定义端点必须自己给路径
-	if spec.info.Generic && cfg.Path == "" {
-		return nil, fmt.Errorf("「自定义端点」类型需要填写请求路径(path)")
-	}
-
-	base := cfg.BaseURL
-	if base == "" {
-		base = spec.info.DefaultBaseURL
-	}
-	path := cfg.Path
-	if path == "" {
-		path = spec.info.DefaultPath
-	}
-
+	base := cmp.Or(cfg.BaseURL, info.DefaultBaseURL)
+	cfg.Path = cmp.Or(cfg.Path, info.DefaultPath)
 	switch cfg.BuiltinID {
 	case "scnet":
 		return runSCNet(cfg, base)
@@ -180,26 +136,16 @@ func RunBuiltin(cfg BuiltinConfig, client *http.Client) (*HTTPAdapterResult, err
 		return runCommandCode(cfg, base)
 	}
 
-	// deepseek / moonshot / custom：都是「拉一个 JSON 端点再解析」
-	timeout := spec.defaultTimeout
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
-	data, err := fetchJSON(joinURL(base, path, cfg.Query), cfg.APIKey, cfg.Headers, timeout, client)
+	data, err := fetchJSON(joinURL(base, cfg.Path, cfg.Query), cfg.APIKey, cfg.Headers, httpTimeout(cfg.TimeoutMs), client)
 	if err != nil {
 		return nil, err
 	}
 
 	// custom 没有自带解析；内置类型也允许显式映射覆盖官方结构。
-	var items []map[string]any
-	if spec.info.Generic || cfg.ItemsPath != "" || len(cfg.Map) > 0 {
-		items, err = extractItems(data, HTTPAdapterConfig{
-			ItemsPath: cfg.ItemsPath,
-			Map:       cfg.Map,
-		})
-	} else {
-		items, err = parseBuiltin(cfg.BuiltinID, data)
+	if info.Generic || cfg.ItemsPath != "" || len(cfg.Map) > 0 {
+		return mappedResult(data, HTTPAdapterConfig{ItemsPath: cfg.ItemsPath, Map: cfg.Map})
 	}
+	items, err := parseBuiltin(cfg.BuiltinID, data)
 	if err != nil {
 		return nil, err
 	}
@@ -220,21 +166,34 @@ func parseBuiltin(id string, data any) ([]map[string]any, error) {
 	return nil, fmt.Errorf("内置适配器 %s 没有解析实现", id)
 }
 
-// parseDeepseek 解析 DeepSeek 余额。
-//
-// GET {base}/user/balance
-// → { is_available, balance_infos:[{currency,total_balance,granted_balance,topped_up_balance}] }
+func balanceRow(id, label, currency string, amount any, extra map[string]any) map[string]any {
+	status := StatusExhausted
+	if n := toFloat(amount); n != nil && *n > 0 {
+		status = StatusOK
+	}
+	return map[string]any{
+		"id":        id,
+		"label":     label,
+		"unit":      currency,
+		"window":    string(WindowTotal),
+		"format":    "{remaining} {unit}",
+		"status":    string(status),
+		"extra":     extra,
+		"remaining": amount,
+	}
+}
+
 func parseDeepseek(data any) ([]map[string]any, error) {
 	root, ok := data.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("DeepSeek 余额响应不是对象")
 	}
+	available, _ := root["is_available"].(bool)
 	infos, _ := root["balance_infos"].([]any)
 
 	if len(infos) == 0 {
 		// 没有余额明细时，至少把「账户是否可用」报出来——
 		// 不可用是明确信号（欠费/停用），比空列表有用。
-		available := deepseekAvailable(root)
 		row := map[string]any{
 			"id": "available", "label": "账户可用", "unit": "", "window": "total",
 			"extra": map[string]any{"isAvailable": available},
@@ -250,27 +209,14 @@ func parseDeepseek(data any) ([]map[string]any, error) {
 	}
 
 	out := make([]map[string]any, 0, len(infos))
-	for _, e := range infos {
-		b, ok := e.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, b := range records(infos) {
 		currency := toStr(b["currency"])
-		row := map[string]any{
-			"id":        "balance-" + currency,
-			"label":     fmt.Sprintf("余额 (%s)", currency),
-			"unit":      currency,
-			"window":    string(WindowTotal),
-			"format":    "{remaining} {unit}",
-			"status":    string(StatusExhausted),
-			"extra":     map[string]any{"granted": b["granted_balance"], "toppedUp": b["topped_up_balance"], "isAvailable": deepseekAvailable(root)},
-			"remaining": b["total_balance"],
+		extra := map[string]any{
+			"granted":     b["granted_balance"],
+			"toppedUp":    b["topped_up_balance"],
+			"isAvailable": available,
 		}
-		// 余额大于 0 才算 ok；否则保持 exhausted
-		if n := toFloat(b["total_balance"]); n != nil && *n > 0 {
-			row["status"] = string(StatusOK)
-		}
-		out = append(out, row)
+		out = append(out, balanceRow("balance-"+currency, fmt.Sprintf("余额 (%s)", currency), currency, b["total_balance"], extra))
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("DeepSeek 响应里的 balance_infos 没有可用条目")
@@ -278,15 +224,6 @@ func parseDeepseek(data any) ([]map[string]any, error) {
 	return out, nil
 }
 
-func deepseekAvailable(root map[string]any) bool {
-	b, _ := root["is_available"].(bool)
-	return b
-}
-
-// parseMoonshot 解析 Moonshot / Kimi 余额。
-//
-// GET {base}/users/me/balance（base 为 OpenAI 兼容根，含 /v1）
-// → { data: { available_balance, voucher_balance, cash_balance } }
 func parseMoonshot(data any) ([]map[string]any, error) {
 	root, ok := data.(map[string]any)
 	if !ok {
@@ -302,25 +239,31 @@ func parseMoonshot(data any) ([]map[string]any, error) {
 	if total == nil {
 		return nil, fmt.Errorf("Moonshot 响应里没有 available_balance")
 	}
-	row := map[string]any{
-		"id":        "balance",
-		"label":     "账户余额",
-		"remaining": total,
-		"unit":      string(UnitCNY),
-		"window":    string(WindowTotal),
-		"format":    "{remaining} {unit}",
-		"status":    string(StatusExhausted),
-		"extra":     map[string]any{"voucher": d["voucher_balance"], "cash": d["cash_balance"]},
-	}
-	if n := toFloat(total); n != nil && *n > 0 {
-		row["status"] = string(StatusOK)
-	}
-	return []map[string]any{row}, nil
+	extra := map[string]any{"voucher": d["voucher_balance"], "cash": d["cash_balance"]}
+	return []map[string]any{balanceRow("balance", "账户余额", string(UnitCNY), total, extra)}, nil
 }
 
-// ---------------------------------------------------------------------------
-// HTTP 基础设施（内置适配器共用）
-// ---------------------------------------------------------------------------
+type meterWindow struct {
+	key    string
+	window Window
+}
+
+func (m meterWindow) row(used, total *float64) map[string]any {
+	if used == nil && total == nil {
+		return nil
+	}
+	row := map[string]any{
+		"id":    m.key,
+		"label": WindowLabel(m.window) + "限额",
+	}
+	if used != nil {
+		row["used"] = *used
+	}
+	if total != nil {
+		row["total"] = *total
+	}
+	return row
+}
 
 // joinURL 拼接 base 与 path，并附上 query。
 //
@@ -335,27 +278,23 @@ func joinURL(base, path string, query any) string {
 	qs := ""
 	switch q := query.(type) {
 	case map[string]any:
-		// 键排序保证同一配置每次发出同样的 URL（便于缓存与排查）
 		vals := url.Values{}
-		for _, k := range SortedKeys(q) {
-			v := toStr(q[k])
-			if v == "" {
-				continue
+		for key, value := range q {
+			if v := toStr(value); v != "" {
+				vals.Set(key, v)
 			}
-			vals.Set(k, v)
 		}
 		qs = vals.Encode()
 	case string:
 		qs = strings.TrimPrefix(q, "?")
 	}
-	if qs != "" {
-		if strings.Contains(u, "?") {
-			u += "&" + qs
-		} else {
-			u += "?" + qs
-		}
+	if qs == "" {
+		return u
 	}
-	return u
+	if strings.Contains(u, "?") {
+		return u + "&" + qs
+	}
+	return u + "?" + qs
 }
 
 // fetchJSON 拉一个 JSON 端点。失败时错误里带上响应片段。
@@ -372,15 +311,12 @@ func fetchJSON(u, apiKey string, headers map[string]any, timeout time.Duration, 
 		req.Header.Set(k, Fill(toStrForHeader(v), HTTPAdapterVars{APIKey: apiKey}))
 	}
 
-	if client == nil {
-		if timeout <= 0 {
-			timeout = DefaultHTTPTimeout
-		}
-		client = &http.Client{Timeout: timeout}
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
 	}
-	res, err := client.Do(req)
+	res, err := sendRequest(req, client, timeout)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %w", err)
+		return nil, err
 	}
 	defer res.Body.Close()
 	return readJSONResponse(res)

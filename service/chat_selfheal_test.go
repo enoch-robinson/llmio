@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,95 +16,75 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// BalanceChat 内层自愈闭环的伪上游测试（计划 §3.7）。三处核对：
-// 客户端拿到什么（BalanceChat 返回的 res）、上游收到什么（伪上游记录的 body）、
-// 日志记了什么（chat_logs 的失败行与成功行）。
-
-// pickyUpstream 伪上游：按收到的次数回 400（报错文本由脚本给出）或 200。
-type pickyUpstream struct {
-	mu     sync.Mutex
-	bodies []string
-	// errors[i] 是第 i+1 发的 400 报错文本；发完 errors 后一律 200
-	errors []string
-}
-
-func (p *pickyUpstream) handler(w http.ResponseWriter, r *http.Request) {
-	raw, _ := io.ReadAll(r.Body)
-	p.mu.Lock()
-	n := len(p.bodies)
-	p.bodies = append(p.bodies, string(raw))
-	errText := ""
-	if n < len(p.errors) {
-		errText = p.errors[n]
-	}
-	p.mu.Unlock()
-
-	if errText != "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = fmt.Fprintf(w, `{"error":{"message":%q,"type":"invalid_request_error"}}`, errText)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"id":"cmpl","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
-}
-
-func (p *pickyUpstream) requestCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.bodies)
-}
-
-func (p *pickyUpstream) lastBody() string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.bodies[len(p.bodies)-1]
-}
-
-func selfHealFixture(t *testing.T, up *httptest.Server) (ProvidersWithMeta, Before) {
-	t.Helper()
-	provider := models.Provider{Name: "picky", Type: "openai", Config: fmt.Sprintf(`{"base_url":%q,"api_key":"sk-test"}`, up.URL)}
-	if err := models.DB.Create(&provider).Error; err != nil {
-		t.Fatalf("create provider: %v", err)
-	}
-	assoc := models.ModelWithProvider{ModelID: 1, ProviderID: provider.ID, ProviderModel: "picky-model"}
-	if err := models.DB.Create(&assoc).Error; err != nil {
-		t.Fatalf("create assoc: %v", err)
-	}
-	meta := ProvidersWithMeta{
-		ModelWithProviderMap: map[uint]models.ModelWithProvider{assoc.ID: assoc},
-		WeightItems:          map[uint]int{assoc.ID: 1},
-		ProviderMap:          map[uint]models.Provider{provider.ID: provider},
-		MaxRetry:             2,
-		TimeOut:              30,
-		Strategy:             consts.BalancerLottery,
-	}
-	before := Before{Model: "gpt-selfheal", raw: []byte(`{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"}],"top_k":40}`)}
-	return meta, before
-}
+const (
+	paramError = "Unrecognized request argument supplied: "
+	toolError  = "Invalid type for 'content': expected a string, but got an array instead"
+	healBody   = `{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"}],"top_k":40}`
+	healParams = `"top_k":40,"logit_bias":{"a":1},"stop_sequences":["x"],"metadata":{"u":1}`
+)
 
 func waitChatLogs(t *testing.T, name string, want int) []models.ChatLog {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		var rows []models.ChatLog
-		if err := models.DB.Where("name = ?", name).Order("id asc").Find(&rows).Error; err != nil {
-			t.Fatalf("query chat logs: %v", err)
-		}
-		// 失败行走异步 goroutine，等齐 want 行再断言
-		allSettled := len(rows) >= want
-		for _, r := range rows {
-			if r.Status == consts.StatusRunning {
-				allSettled = false
-			}
-		}
-		if allSettled {
-			return rows
-		}
-		time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	requireNoError(t, FlushLogWriter(ctx))
+	var rows []models.ChatLog
+	if err := models.DB.Where("name = ?", name).Order("id asc").Find(&rows).Error; err != nil || len(rows) != want {
+		t.Fatalf("%s: logs=%d want=%d err=%v", name, len(rows), want, err)
 	}
-	t.Fatalf("等不到 %d 条结算日志", want)
-	return nil
+	for _, row := range rows {
+		if row.Status == consts.StatusRunning {
+			t.Fatalf("log %d still running", row.ID)
+		}
+	}
+	return rows
+}
+
+func runHeal(t *testing.T, before Before, style string, status int, complaints ...string) (gjson.Result, string, error) {
+	t.Helper()
+	var mu sync.Mutex
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		i := len(bodies)
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if i < len(complaints) {
+			w.WriteHeader(status)
+			fmt.Fprintf(w, `{"error":{"message":%q,"type":"invalid_request_error"}}`, complaints[i])
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	meta := relayTestMeta(server.URL)
+	p := meta.ProviderMap[1]
+	p.Type = style
+	meta.ProviderMap[1] = p
+	notes := NewBridgeNotes()
+	res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, notes)
+	want := len(complaints)
+	if err == nil {
+		defer cancel(nil)
+		defer res.Body.Close()
+		want++
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("status=%d, want 200", res.StatusCode)
+		}
+		log.Status, log.ID, log.CreatedAt = consts.StatusSuccess, id, time.Now()
+		requireNoError(t, FinishLog(t.Context(), *log, false, nil, nil))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != want {
+		t.Fatalf("requests=%d want=%d err=%v", len(bodies), want, err)
+	}
+	return gjson.Parse(bodies[want-1]), notes.String(), err
 }
 
 func TestBalanceChatSelfHealKeepsOutputContract(t *testing.T) {
@@ -117,261 +96,92 @@ func TestBalanceChatSelfHealKeepsOutputContract(t *testing.T) {
 		{consts.StyleAnthropic, "output_config.format.schema"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			up := &pickyUpstream{errors: []string{"Unsupported parameter: '" + tc.path + "'"}}
-			server := httptest.NewServer(http.HandlerFunc(up.handler))
-			defer server.Close()
-			meta := relayTestMeta(server.URL)
-			provider := meta.ProviderMap[1]
-			provider.Type = tc.style
-			meta.ProviderMap[1] = provider
 			before, err := BeforerOpenAI([]byte(`{"model":"format","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"object"}}}}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			notes := NewBridgeNotes()
-			res, _, id, cancel, err := BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, *before, meta, models.ReqMeta{}, notes)
-			if res != nil {
-				AbandonLog(id)
-				res.Body.Close()
-				cancel(nil)
-			}
-			if up.requestCount() != 1 || !gjson.Get(up.lastBody(), tc.path).Exists() {
-				t.Fatalf("expected one request with %s, got %d requests", tc.path, up.requestCount())
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.path) || strings.Contains(notes.String(), SelfHealNotePrefix) {
-				t.Fatalf("notes=%s, error=%v", notes.String(), err)
+			requireNoError(t, err)
+			last, notes, err := runHeal(t, *before, tc.style, 400, "Unsupported parameter: '"+tc.path+"'")
+			if !last.Get(tc.path).Exists() || err == nil || !strings.Contains(err.Error(), tc.path) || strings.Contains(notes, SelfHealNotePrefix) {
+				t.Fatalf("body=%s notes=%s err=%v", last.Raw, notes, err)
 			}
 		})
 	}
 }
 
-func TestBalanceChatSelfHealsDroppedParam(t *testing.T) {
-	setupBalanceTestDB(t)
-	up := &pickyUpstream{errors: []string{"Unrecognized request argument supplied: top_k"}}
-	server := httptest.NewServer(http.HandlerFunc(up.handler))
-	t.Cleanup(server.Close)
-
-	meta, before := selfHealFixture(t, server)
-	notes := NewBridgeNotes()
-
-	res, log, id, cancel, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, notes)
-	if err != nil {
-		t.Fatalf("BalanceChat: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	// 成功行由 handler 落库（BalanceChat 只返回 log，Status 初始为 running，
-	// RecordLog 按响应补成 success）；测试里替 handler 补齐这两步
-	log.Status = consts.StatusSuccess
-	log.ID = id
-	log.CreatedAt = time.Now()
-	if err := FinishLog(context.Background(), *log, false, nil, nil); err != nil {
-		t.Fatalf("save success log: %v", err)
-	}
-
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("客户端应拿到 200，实得 %d", res.StatusCode)
-	}
-	if up.requestCount() != 2 {
-		t.Fatalf("上游应收 2 发，实得 %d", up.requestCount())
-	}
-	last := up.lastBody()
-	if gjson.GetBytes([]byte(last), "top_k").Exists() {
-		t.Fatalf("重发的 body 仍带 top_k：%s", last)
-	}
-	if !gjson.GetBytes([]byte(last), "messages.0.content").Exists() {
-		t.Fatalf("重发的 body 丢了消息：%s", last)
-	}
-	// 日志：1 条失败行（400 原文 + 自愈标记）+ 1 条成功行（记账 + Retry 计数）
-	rows := waitChatLogs(t, "gpt-selfheal", 2)
-	errRows, okRows := 0, 0
-	for _, r := range rows {
-		switch r.Status {
-		case consts.StatusError:
-			errRows++
-			if !strings.Contains(r.Error, "(self-heal: dropped top_k)") || !strings.Contains(r.Error, "Unrecognized request argument") {
-				t.Fatalf("失败行原文应含 400 报文与自愈标记：%q", r.Error)
-			}
-		case consts.StatusSuccess:
-			okRows++
-			if !strings.Contains(r.BridgeNotes, "self_heal_dropped:top_k") {
-				t.Fatalf("成功行记账缺 self_heal_dropped:top_k，实得 %q", r.BridgeNotes)
-			}
-			if r.Retry != 1 {
-				t.Fatalf("成功行 Retry 应为 1（自愈一次），实得 %d", r.Retry)
+func checkHeal(t *testing.T, raw string, status int, successNote string, complaints ...string) gjson.Result {
+	t.Helper()
+	before := Before{Model: "gpt-selfheal", raw: []byte(raw)}
+	last, _, err := runHeal(t, before, consts.StyleOpenAI, status, complaints...)
+	if successNote == "" {
+		if err == nil || !strings.Contains(err.Error(), "All retry failed") {
+			t.Fatalf("expected retry exhaustion, got %v", err)
+		}
+		for _, row := range waitChatLogs(t, before.Model, len(complaints)) {
+			if row.Status != consts.StatusError {
+				t.Fatalf("unexpected status: %s", row.Status)
 			}
 		}
+		return last
 	}
-	if errRows != 1 || okRows != 1 {
-		t.Fatalf("日志应为 1 失败 + 1 成功，实得 %d/%d", errRows, okRows)
+	requireNoError(t, err)
+	rows := waitChatLogs(t, before.Model, 2)
+	failed, success := rows[0], rows[1]
+	if failed.Status != consts.StatusError || !strings.Contains(failed.Error, complaints[0]) {
+		t.Fatalf("missing upstream rejection: %+v", failed)
+	}
+	if success.Status != consts.StatusSuccess || success.Retry != 1 || success.BridgeNotes != successNote {
+		t.Fatalf("unexpected success attribution: %+v", success)
+	}
+	if successNote == "self_heal_dropped:top_k" && !strings.Contains(failed.Error, "(self-heal: dropped top_k)") {
+		t.Fatalf("missing drop: %q", failed.Error)
+	}
+	return last
+}
+
+func TestBalanceChatSelfHealsDroppedParam(t *testing.T) {
+	setupBalanceTestDB(t)
+	last := checkHeal(t, healBody, 400, "self_heal_dropped:top_k", paramError+"top_k")
+	if last.Get("top_k").Exists() || !last.Get("messages.0.content").Exists() {
+		t.Fatalf("unexpected retry: %s", last.Raw)
+	}
+}
+
+func TestBalanceChatDowngradesToolContentArray(t *testing.T) {
+	setupBalanceTestDB(t)
+	raw := `{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"结果"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]}]}`
+	last := checkHeal(t, raw, 400, "dropped_tool_result_image", toolError)
+	if got := last.Get("messages.1.content"); got.Type != gjson.String || got.String() != "结果" {
+		t.Fatalf("unexpected tool content: %v", got)
 	}
 }
 
 func TestBalanceChatSelfHealBudgetExhausted(t *testing.T) {
 	setupBalanceTestDB(t)
-	// 单次派发内可删三次参数，第四次拒绝时已无外层重试预算。
-	up := &pickyUpstream{errors: []string{
-		"Unrecognized request argument supplied: top_k",
-		"Unrecognized request argument supplied: logit_bias",
-		"Unrecognized request argument supplied: stop_sequences",
-		"Unrecognized request argument supplied: metadata",
-	}}
-	server := httptest.NewServer(http.HandlerFunc(up.handler))
-	t.Cleanup(server.Close)
-
-	meta, before := selfHealFixture(t, server)
-	before.raw = []byte(`{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"}],"top_k":40,"logit_bias":{"a":1},"stop_sequences":["x"],"metadata":{"u":1}}`)
-	meta.MaxRetry = 1
-
-	_, _, _, _, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err == nil {
-		t.Fatal("预算耗尽后应返回错误")
-	}
-	if !strings.Contains(err.Error(), "All retry failed") {
-		t.Fatalf("收尾错误应是 All retry failed，实得 %q", err.Error())
-	}
-	// 上游恰 4 发（3 次删参重发 + 1 次终判），最后一发已无前三个参数
-	if up.requestCount() != 4 {
-		t.Fatalf("上游应收 4 发，实得 %d", up.requestCount())
-	}
-	last := gjson.Parse(up.lastBody())
-	for _, k := range []string{"top_k", "logit_bias", "stop_sequences"} {
-		if last.Get(k).Exists() {
-			t.Fatalf("最后一发仍带 %s", k)
+	raw := `{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"}],` + healParams + `}`
+	last := checkHeal(t, raw, 400, "", paramError+"top_k", paramError+"logit_bias", paramError+"stop_sequences", paramError+"metadata")
+	for _, key := range []string{"top_k", "logit_bias", "stop_sequences"} {
+		if last.Get(key).Exists() {
+			t.Fatalf("last request still includes %s", key)
 		}
 	}
 	if !last.Get("metadata").Exists() {
-		t.Fatal("第四个参数不该被删（预算已尽）")
+		t.Fatal("fourth parameter dropped beyond budget")
 	}
-	waitChatLogs(t, "gpt-selfheal", 4)
+}
+
+func TestBalanceChatWorstCaseStillWritesAllFailRows(t *testing.T) {
+	setupBalanceTestDB(t)
+	raw := `{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"结果"}]}],` + healParams + `}`
+	checkHeal(t, raw, 400, "", paramError+"top_k", paramError+"logit_bias", paramError+"stop_sequences", toolError, paramError+"metadata")
 }
 
 func TestBalanceChatSelfHealDisabled(t *testing.T) {
 	setupBalanceTestDB(t)
-	// 策略关闭：行为与现状一致，1 次 400 即 Delete 换家
-	policy := `{"enabled":false}`
-	if err := models.DB.Create(&models.Config{Key: models.KeySelfHealPolicy, Value: policy}).Error; err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-	// 策略有 TTL 缓存（先跑的用例已把默认策略灌进去），直接改库不会失效
+	requireNoError(t, models.DB.Create(&models.Config{Key: models.KeySelfHealPolicy, Value: `{"enabled":false}`}).Error)
 	InvalidateSelfHealPolicy()
 	t.Cleanup(InvalidateSelfHealPolicy)
-
-	up := &pickyUpstream{errors: []string{"Unrecognized request argument supplied: top_k"}}
-	server := httptest.NewServer(http.HandlerFunc(up.handler))
-	t.Cleanup(server.Close)
-
-	meta, before := selfHealFixture(t, server)
-	meta.MaxRetry = 1
-
-	_, _, _, _, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err == nil {
-		t.Fatal("关闭自愈后应失败")
-	}
-	if up.requestCount() != 1 {
-		t.Fatalf("关闭自愈后上游只应收 1 发，实得 %d", up.requestCount())
-	}
-	waitChatLogs(t, "gpt-selfheal", 1)
-}
-
-func TestBalanceChatDowngradesToolContentArray(t *testing.T) {
-	setupBalanceTestDB(t)
-	// 搬运过去的块数组被上游以类型错点名 → 压回纯文本重发成功
-	up := &pickyUpstream{errors: []string{"Invalid type for 'content': expected a string, but got an array instead"}}
-	server := httptest.NewServer(http.HandlerFunc(up.handler))
-	t.Cleanup(server.Close)
-
-	meta, before := selfHealFixture(t, server)
-	before.raw = []byte(`{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"结果"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]}]}`)
-	notes := NewBridgeNotes()
-
-	res, log, id, cancel, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, notes)
-	if err != nil {
-		t.Fatalf("BalanceChat: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-	log.Status = consts.StatusSuccess
-	log.ID = id
-	log.CreatedAt = time.Now()
-	if err := FinishLog(context.Background(), *log, false, nil, nil); err != nil {
-		t.Fatalf("save success log: %v", err)
-	}
-
-	if up.requestCount() != 2 {
-		t.Fatalf("上游应收 2 发（数组被拒 + 压回字符串成功），实得 %d", up.requestCount())
-	}
-	last := gjson.Parse(up.lastBody())
-	if got := last.Get("messages.1.content"); got.Type != gjson.String || got.String() != "结果" {
-		t.Fatalf("重发的 tool content 应压回字符串，实得 %v", got)
-	}
-	rows := waitChatLogs(t, "gpt-selfheal", 2)
-	for _, r := range rows {
-		if r.Status == consts.StatusSuccess {
-			if !strings.Contains(r.BridgeNotes, "dropped_tool_result_image") {
-				t.Fatalf("成功行记账缺 dropped_tool_result_image，实得 %q", r.BridgeNotes)
-			}
-			if strings.Contains(r.BridgeNotes, "self_heal_dropped") {
-				t.Fatalf("类型错不该走删参，记账里不该有 self_heal 短码：%q", r.BridgeNotes)
-			}
-			if r.Retry != 1 {
-				t.Fatalf("成功行 Retry 应为 1（降级一次），实得 %d", r.Retry)
-			}
-		}
-	}
+	checkHeal(t, healBody, 400, "", paramError+"top_k")
 }
 
 func TestBalanceChat429NotSelfHealed(t *testing.T) {
 	setupBalanceTestDB(t)
-	// 429 不进自愈：即使报错文本命中模式也不删参，走 Reduce 降权
-	server, hits := newUpstream(t, http.StatusTooManyRequests, `{"error":{"message":"Unknown parameter: 'top_k'."}}`)
-	meta, before := selfHealFixture(t, server)
-	meta.MaxRetry = 1
-
-	_, _, _, _, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err == nil {
-		t.Fatal("429 应失败")
-	}
-	if hits := atomic.LoadInt32(hits); hits != 1 {
-		t.Fatalf("429 不该重发，实发 %d 次", hits)
-	}
-	waitChatLogs(t, "gpt-selfheal", 1)
-}
-
-// 最坏情况真的会发生：同一轮里 3 次删参 + 1 次降级 + 1 次终判 = 5 条失败日志。
-// 异步写入器一次全部收下，不靠"给 channel 留够容量"这种脆弱算式。
-func TestBalanceChatWorstCaseStillWritesAllFailRows(t *testing.T) {
-	setupBalanceTestDB(t)
-	up := &pickyUpstream{errors: []string{
-		"Unrecognized request argument supplied: top_k",
-		"Unrecognized request argument supplied: logit_bias",
-		"Unrecognized request argument supplied: stop_sequences",
-		"Invalid type for 'content': expected a string, but got an array instead",
-		"Unrecognized request argument supplied: metadata", // 预算已尽：终判
-	}}
-	server := httptest.NewServer(http.HandlerFunc(up.handler))
-	t.Cleanup(server.Close)
-
-	meta, before := selfHealFixture(t, server)
-	before.raw = []byte(`{"model":"gpt-selfheal","messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"结果"}]}],"top_k":40,"logit_bias":{"a":1},"stop_sequences":["x"],"metadata":{"u":1}}`)
-	meta.MaxRetry = 1
-
-	_, _, _, _, err := BalanceChat(context.Background(), time.Now(), "openai", before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err == nil || !strings.Contains(err.Error(), "All retry failed") {
-		t.Fatalf("预算耗尽后应以 All retry failed 收尾，实得 %v", err)
-	}
-	if up.requestCount() != 5 {
-		t.Fatalf("上游应收 5 发（3 删参 + 1 降级 + 1 终判），实得 %d", up.requestCount())
-	}
-	rows := waitChatLogs(t, "gpt-selfheal", 5)
-	var fails int
-	for _, r := range rows {
-		if r.Status == consts.StatusError {
-			fails++
-		}
-	}
-	if fails != 5 {
-		t.Fatalf("应有 5 条失败日志（一轮里），实得 %d", fails)
-	}
+	checkHeal(t, healBody, 429, "", "Unknown parameter: 'top_k'.")
 }

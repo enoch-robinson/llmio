@@ -15,15 +15,6 @@ var credentialBytes = func() (table [256]bool) {
 	return
 }()
 
-func (r *ruleScan) shouldScanUnlabeled() bool {
-	if !r.policy.UnlabeledCredentials || r.flags&flagDigit == 0 || len(r.text) < 8 {
-		return false
-	}
-	// Lowercase base36 service keys can lack capitals even in the field name.
-	return r.flags&flagUpper != 0 || len(r.text) >= 24 &&
-		(serviceKeyLabel(strings.ToLower(r.key)) || has(r.text, "_key", "-key"))
-}
-
 func (s *scanner) unlabeled(p *compiled, text, key string, labeled map[match]bool) {
 	for i := 0; i < len(text); i++ {
 		if !credentialBytes[text[i]] {

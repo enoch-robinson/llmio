@@ -26,11 +26,7 @@ func openRaw(t *testing.T, path string) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开 %s 失败：%v", path, err)
 	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	closeOnCleanup(t, db)
 	return db
 }
 

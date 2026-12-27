@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -79,11 +78,8 @@ func TestCardContext(t *testing.T) {
 				{"e2e-search-" + ms + " email dev@example.org", ""},
 			} {
 				p := e.Match(1, "m")
-				raw, err := json.Marshal(map[string]string{"content": prefix + tc.text})
-				if err != nil {
-					t.Fatal(err)
-				}
-				out := personalProjection(t, p, string(raw))
+				raw := mustJSON(t, map[string]string{"content": prefix + tc.text})
+				out := projectJSON(t, p, raw)
 				text := prefix + tc.text
 				h := personalDisplayHits(t, p, text, "content")
 				want := tc.card

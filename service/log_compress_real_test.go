@@ -1,14 +1,12 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -32,14 +30,13 @@ import (
 // 源库全程只读（`PRAGMA query_only`），测试在它旁边复制一份可写的工作库再动。
 func TestLogCompress_RealDatabaseInPlaceMigration(t *testing.T) {
 	srcPath := realDBForMigration(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := openReadOnlySQL(t, srcPath)
 	defer src.Close()
 	srcRows := assertSourceIntegrity(t, src)
 
 	work, before := prepareMigrationCopy(t, ctx, srcPath, srcRows, "work-phase4", "migrate.db")
-	t.Logf("")
 	t.Logf("【迁移前】%d 行 / input 列 %s ｜ 块表 %d 行 / 组 %d 个 ｜ 文件 %s",
 		before.rows, humanBytesReal(before.colBytes), before.blocks, before.groups,
 		humanBytesReal(before.fileSize))
@@ -47,15 +44,8 @@ func TestLogCompress_RealDatabaseInPlaceMigration(t *testing.T) {
 		t.Fatalf("源库里已经有 %d 行是 BLOB——这份副本跑过压缩，不是原始生产库", before.blobRows)
 	}
 
-	started := time.Now()
-	state := mustCompress(t, ctx, false)
-	t.Logf("【迁移】%s ｜ 扫 %d 行、改 %d 行、跳过 %d 行 ｜ 行内字节 %s → %s（%.2fx）",
-		time.Since(started).Round(time.Millisecond), state.Scanned, state.Packed, state.Skipped,
-		humanBytesReal(state.BytesBefore), humanBytesReal(state.BytesAfter),
-		float64(state.BytesBefore)/float64(max(state.BytesAfter, 1)))
-	if state.Scanned != before.rows {
-		t.Fatalf("只扫了 %d 行，库里有 %d 行——有行被漏掉了", state.Scanned, before.rows)
-	}
+	state := measureMigration(t, false)
+	logEqual(t, "扫描行数", state.Scanned, before.rows)
 
 	n, checked := verifyAgainstSource(t, ctx, src)
 	t.Logf("【核对】%d 行逐字节还原一致，共 %s", n, humanBytesReal(checked))
@@ -70,7 +60,7 @@ func TestLogCompress_RealDatabaseInPlaceMigration(t *testing.T) {
 		100*float64(before.fileSize-vacuumed.fileSize)/float64(before.fileSize))
 
 	rollStart := time.Now()
-	rollState := mustDecompress(t, ctx, true)
+	rollState := mustMigrate(t, modeUnpack, true)
 	// measureRealDB 将逐行帧从 blobRows 中扣除了，回滚要恢复两类帧。
 	framed := after.blobRows + after.rowFrameRows
 	if rollState.Packed != framed {
@@ -97,12 +87,22 @@ const rpBlockRowBytes = 40
 // 阶段 3 将唯一内容按 256 KiB 离线重打得到的压实上界（56.53 MiB）。
 const phase3PackedCeiling = 59_275_617
 
+func measureMigration(t *testing.T, full bool) *models.LogCompressState {
+	t.Helper()
+	started := time.Now()
+	state := mustMigrate(t, modePack, full)
+	t.Logf("【迁移】%s ｜ 扫 %d 行、改 %d 行、跳过 %d 行 ｜ 行内字节 %s → %s（%.2fx）",
+		time.Since(started).Round(time.Millisecond), state.Scanned, state.Packed, state.Skipped,
+		humanBytesReal(state.BytesBefore), humanBytesReal(state.BytesAfter),
+		float64(state.BytesBefore)/float64(max(state.BytesAfter, 1)))
+	return state
+}
+
 func reportCapacity(t *testing.T, before, after dbMeasure, state *models.LogCompressState) {
 	t.Helper()
 	meta := after.blocks * rpBlockRowBytes
 	storedTotal := after.colBytes + after.groupBytes + meta
 
-	t.Logf("")
 	t.Logf("【迁移后】行形态：块表 %d 行 ｜ 逐行帧 %d 行 ｜ 明文 %d 行 ｜ 空 %d 行",
 		after.blobRows, after.rowFrameRows, after.textRows, after.nullRows)
 	t.Logf("【迁移后】唯一块 %d 个 / %s，平均块 %s",
@@ -112,7 +112,6 @@ func reportCapacity(t *testing.T, before, after dbMeasure, state *models.LogComp
 		after.groups, humanBytesReal(after.groupBytes),
 		humanBytesReal(after.groupRawBytes/max(after.groups, 1)))
 
-	t.Logf("")
 	t.Logf("口径 A（唯一内容，未压、未计引用）：%s → %s（%.2fx）",
 		humanBytesReal(before.colBytes), humanBytesReal(after.blockRawBytes),
 		float64(before.colBytes)/float64(max(after.blockRawBytes, 1)))
@@ -163,34 +162,11 @@ func verifyMigrationBatch(t *testing.T, ctx context.Context, src []models.ChatIO
 	for i, row := range src {
 		ids[i] = row.ID
 	}
-	got, err := gorm.G[models.ChatIO](models.DB).Where("id IN ?", ids).Find(ctx)
-	if err != nil {
-		t.Fatalf("读回行 %d..%d 失败：%v", ids[0], ids[len(ids)-1], err)
-	}
-	byID := make(map[uint]models.ChatIO, len(got))
-	for _, g := range got {
-		byID[g.ID] = g
-	}
-	for _, s := range src {
-		g, ok := byID[s.ID]
-		if !ok {
-			t.Fatalf("行 %d 在目标库里不见了", s.ID)
-		}
-		if !bytes.Equal(g.Input, s.Input) {
-			t.Fatalf("行 %d 的 input 还原不一致：%d 字节 → %d 字节",
-				s.ID, len(s.Input), len(g.Input))
-		}
-		if !checkOutputs {
-			continue
-		}
-		if g.OfString != s.OfString {
-			t.Fatalf("行 %d 的 of_string 还原不一致：%d 字节 → %d 字节",
-				s.ID, len(s.OfString), len(g.OfString))
-		}
-		// 历史 JSON 编码可能不同；比较解码值并区分 nil 与空切片。
-		if !reflect.DeepEqual(g.OfStringArray, s.OfStringArray) {
-			t.Fatalf("行 %d 的 of_string_array 还原不一致：%d 段 → %d 段",
-				s.ID, len(s.OfStringArray), len(g.OfStringArray))
+	got := readBack(t, ctx, ids...)
+	for _, row := range src {
+		got.checkInput(t, row.ID, row.Input)
+		if checkOutputs {
+			got.checkOutputs(t, row.ID, row.OfString, row.OfStringArray)
 		}
 	}
 }
@@ -198,22 +174,16 @@ func verifyMigrationBatch(t *testing.T, ctx context.Context, src []models.ChatIO
 func assertTargetRowCount(t *testing.T, ctx context.Context, seen int64) {
 	t.Helper()
 	var targetRows int64
-	if err := models.DB.WithContext(ctx).
-		Raw(`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL`).Row().Scan(&targetRows); err != nil {
-		t.Fatalf("数目标库失败：%v", err)
-	}
-	if seen != targetRows {
-		t.Fatalf("核对了 %d 行，目标库有 %d 行", seen, targetRows)
-	}
+	requireNoError(t, models.DB.WithContext(ctx).
+		Raw(`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL`).Row().Scan(&targetRows))
+	logEqual(t, "目标库行数", targetRows, seen)
 }
 
 // 阶段 4 的明文和逐行帧可直接解码；块引用必须走源库模型，见 openSourceModel。
 func verifyAgainstSource(t *testing.T, ctx context.Context, src *sql.DB) (int64, int64) {
 	t.Helper()
 	rows, err := src.Query(`SELECT id, input FROM chat_ios WHERE deleted_at IS NULL ORDER BY id`)
-	if err != nil {
-		t.Fatalf("扫源库失败：%v", err)
-	}
+	requireNoError(t, err)
 	defer rows.Close()
 
 	pending := make([]models.ChatIO, 0, migrationCheckBatch)
@@ -221,9 +191,7 @@ func verifyAgainstSource(t *testing.T, ctx context.Context, src *sql.DB) (int64,
 	for rows.Next() {
 		var row models.ChatIO
 		var raw []byte
-		if err := rows.Scan(&row.ID, &raw); err != nil {
-			t.Fatalf("读源库失败：%v", err)
-		}
+		requireNoError(t, rows.Scan(&row.ID, &raw))
 		body, _, err := compress.DecompressBytes(raw)
 		if err != nil {
 			t.Fatalf("源库行 %d 的 input 解不开：%v", row.ID, err)
@@ -237,9 +205,7 @@ func verifyAgainstSource(t *testing.T, ctx context.Context, src *sql.DB) (int64,
 			pending = pending[:0]
 		}
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("源库扫描中断：%v", err)
-	}
+	requireNoError(t, rows.Err())
 	verifyMigrationBatch(t, ctx, pending, false)
 
 	assertTargetRowCount(t, ctx, seen)
@@ -267,37 +233,29 @@ type dbMeasure struct {
 func scanWorkColumn(t *testing.T, ctx context.Context, query string, visit func(uint, []byte)) {
 	t.Helper()
 	rows, err := models.DB.WithContext(ctx).Raw(query).Rows()
-	if err != nil {
-		t.Fatalf("查询工作库失败（%s）：%v", query, err)
-	}
+	requireNoError(t, err)
 	defer rows.Close()
 	for rows.Next() {
 		var id uint
 		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			t.Fatalf("读取工作库列失败（%s）：%v", query, err)
-		}
+		requireNoError(t, rows.Scan(&id, &raw))
 		visit(id, raw)
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("工作库扫描中断（%s）：%v", query, err)
-	}
+	requireNoError(t, rows.Err())
 }
 
 // 裸 SQL 保留存储形态；模型的 AfterFind 会把帧还原为明文。
 func measureRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
 	t.Helper()
 	var m dbMeasure
-	if err := models.DB.WithContext(ctx).Raw(`
+	requireNoError(t, models.DB.WithContext(ctx).Raw(`
 		SELECT count(*),
 		       COALESCE(sum(length(CAST(input AS BLOB))), 0),
 		       COALESCE(sum(CASE WHEN typeof(input) = 'text' THEN 1 ELSE 0 END), 0),
 		       COALESCE(sum(CASE WHEN typeof(input) = 'blob' THEN 1 ELSE 0 END), 0),
 		       COALESCE(sum(CASE WHEN input IS NULL THEN 1 ELSE 0 END), 0)
 		FROM chat_ios WHERE deleted_at IS NULL`).
-		Row().Scan(&m.rows, &m.colBytes, &m.textRows, &m.blobRows, &m.nullRows); err != nil {
-		t.Fatalf("量 input 列失败：%v", err)
-	}
+		Row().Scan(&m.rows, &m.colBytes, &m.textRows, &m.blobRows, &m.nullRows))
 
 	// 两类帧都是 BLOB；区分帧头需要读载荷，只在验收时做。
 	scanWorkColumn(t, ctx, `SELECT id, input FROM chat_ios
@@ -316,17 +274,13 @@ func measureRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
 	})
 	m.blobRows -= m.rowFrameRows // 走块表的引用帧
 
-	if err := models.DB.WithContext(ctx).Raw(
+	requireNoError(t, models.DB.WithContext(ctx).Raw(
 		`SELECT count(*), COALESCE(sum(size), 0) FROM blocks`).
-		Row().Scan(&m.blocks, &m.blockRawBytes); err != nil {
-		t.Fatalf("数块表失败：%v", err)
-	}
-	if err := models.DB.WithContext(ctx).Raw(
+		Row().Scan(&m.blocks, &m.blockRawBytes))
+	requireNoError(t, models.DB.WithContext(ctx).Raw(
 		`SELECT count(*), COALESCE(sum(length(data)), 0), COALESCE(sum(raw_len), 0)
 		 FROM block_groups`).
-		Row().Scan(&m.groups, &m.groupBytes, &m.groupRawBytes); err != nil {
-		t.Fatalf("数组表失败：%v", err)
-	}
+		Row().Scan(&m.groups, &m.groupBytes, &m.groupRawBytes))
 
 	for _, pragma := range []struct {
 		name string
@@ -336,9 +290,7 @@ func measureRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
 		{"freelist_count", &m.freelistCount},
 		{"auto_vacuum", &m.autoVacuum},
 	} {
-		if err := models.DB.WithContext(ctx).Raw("PRAGMA " + pragma.name).Row().Scan(pragma.dst); err != nil {
-			t.Fatalf("读 %s 失败：%v", pragma.name, err)
-		}
+		requireNoError(t, models.DB.WithContext(ctx).Raw("PRAGMA "+pragma.name).Row().Scan(pragma.dst))
 	}
 	m.fileSize = fileSizeOf(t, path)
 	return m
@@ -356,9 +308,7 @@ func vacuumRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
 		}
 	}
 	started := time.Now()
-	if err := models.DB.WithContext(ctx).Exec(`VACUUM`).Error; err != nil {
-		t.Fatalf("VACUUM 失败：%v", err)
-	}
+	requireNoError(t, models.DB.WithContext(ctx).Exec(`VACUUM`).Error)
 	t.Logf("【文件】VACUUM 用了 %s", time.Since(started).Round(time.Millisecond))
 	return measureRealDB(t, ctx, path)
 }
@@ -371,9 +321,7 @@ func realDBForMigration(t *testing.T) string {
 		t.Skip("未设置 LLMIO_REAL_DB_COPY，跳过真机验收")
 	}
 	abs, err := filepath.Abs(path)
-	if err != nil {
-		t.Fatalf("路径不合法：%v", err)
-	}
+	requireNoError(t, err)
 	lower := strings.ToLower(abs)
 	if strings.HasPrefix(lower, `e:\projects\`) {
 		t.Fatalf("拒绝在源目录上跑：%s——那里是原始数据，只能指向副本", abs)
@@ -402,9 +350,7 @@ func restrictSourceToReads(t *testing.T, db *sql.DB) {
 func openReadOnlySQL(t *testing.T, path string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("打开源库失败：%v", err)
-	}
+	requireNoError(t, err)
 	restrictSourceToReads(t, db)
 	return db
 }
@@ -413,9 +359,7 @@ func openReadOnlySQL(t *testing.T, path string) *sql.DB {
 func assertSourceIntegrity(t *testing.T, src *sql.DB) int64 {
 	t.Helper()
 	var integrity string
-	if err := src.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
-		t.Fatalf("完整性自检跑不起来：%v", err)
-	}
+	requireNoError(t, src.QueryRow(`PRAGMA integrity_check`).Scan(&integrity))
 	if integrity != "ok" {
 		t.Fatalf("源库自身是坏的（%s）——先修库，再谈压缩", integrity)
 	}
@@ -445,31 +389,23 @@ func prepareMigrationCopy(t *testing.T, ctx context.Context, src string, srcRows
 func copyForMigrationNamed(t *testing.T, src, dirName, fileName string) string {
 	t.Helper()
 	dir := filepath.Join(filepath.Dir(src), "..", dirName)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("建工作目录失败：%v", err)
-	}
+	requireNoError(t, os.MkdirAll(dir, 0o755))
 	// 每次从源库重新复制，不能复用上次已迁移的工作库。
 	dst := filepath.Join(dir, fileName)
 	_ = os.Remove(dst)
 
 	started := time.Now()
 	in, err := os.Open(src)
-	if err != nil {
-		t.Fatalf("打开源库失败：%v", err)
-	}
+	requireNoError(t, err)
 	defer in.Close()
 	out, err := os.Create(dst)
-	if err != nil {
-		t.Fatalf("建工作库失败：%v", err)
-	}
+	requireNoError(t, err)
 	buf := make([]byte, 8<<20)
 	if _, err := io.CopyBuffer(out, in, buf); err != nil {
 		out.Close()
 		t.Fatalf("复制源库失败：%v", err)
 	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("关闭工作库失败：%v", err)
-	}
+	requireNoError(t, out.Close())
 	t.Logf("工作副本 %s（复制用了 %s）", dst, time.Since(started).Round(time.Millisecond))
 	return dst
 }
@@ -501,7 +437,7 @@ func humanBytesReal(n int64) string {
 //	go test ./service/ -run RealDatabaseOutputColumns -v -timeout 180m
 func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
 	srcPath := realDBForMigration(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := openReadOnlySQL(t, srcPath)
 	defer src.Close()
@@ -513,7 +449,6 @@ func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
 	if outBefore.plainRows == 0 {
 		t.Skip("这份副本的响应体两列已经是压缩形态——这条验收要一份还没迁过的副本")
 	}
-	t.Logf("")
 	t.Logf("【迁移前】input 列 %s（明文 %d 行 / 帧 %d 行）｜文件 %s",
 		humanBytesReal(before.colBytes), before.textRows, before.blobRows,
 		humanBytesReal(before.fileSize))
@@ -522,12 +457,7 @@ func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
 		humanBytesReal(outBefore.plainBytes), before.groups, humanBytesReal(before.groupBytes))
 
 	// input 的水位已到表尾，续跑无法选中旧行的响应体。
-	started := time.Now()
-	state := mustCompress(t, ctx, true)
-	t.Logf("【迁移】用了 %s：扫 %d 行 / 改 %d 行 / 跳过 %d 行（原始 %s ⇒ %s）",
-		time.Since(started).Round(time.Millisecond), state.Scanned, state.Packed, state.Skipped,
-		humanBytesReal(state.BytesBefore), humanBytesReal(state.BytesAfter))
-
+	measureMigration(t, true)
 	outAfter := measureOutputColumns(t, ctx)
 	left := assertRemainingPlainUnpackable(t, ctx)
 	assertNoEmptyText(t, ctx)
@@ -552,8 +482,8 @@ func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
 		humanBytesReal(vacuumed.fileSize),
 		100*float64(vacuumed.fileSize)/float64(max(before.fileSize, 1)))
 
-	started = time.Now()
-	dstate := mustDecompress(t, ctx, true)
+	started := time.Now()
+	dstate := mustMigrate(t, modeUnpack, true)
 	t.Logf("【回滚】用了 %s：还原 %d 行", time.Since(started).Round(time.Millisecond), dstate.Packed)
 
 	assertColumnsPlain(t, ctx)
@@ -576,20 +506,16 @@ type outputMeasure struct {
 func measureOutputColumns(t *testing.T, ctx context.Context) outputMeasure {
 	t.Helper()
 	var m outputMeasure
-	q := fmt.Sprintf(`SELECT
-		   COALESCE(sum(CASE WHEN %s OR %s THEN 1 ELSE 0 END), 0),
-		   COALESCE(sum(CASE WHEN %s OR %s THEN 1 ELSE 0 END), 0),
-		   COALESCE(sum(CASE WHEN %s THEN COALESCE(length(CAST(of_string AS BLOB)), 0) ELSE 0 END
-		                  + CASE WHEN %s THEN COALESCE(length(CAST(of_string_array AS BLOB)), 0) ELSE 0 END), 0),
+	q := `SELECT
+		   count(*) FILTER (WHERE typeof(of_string) = 'text' OR typeof(of_string_array) = 'text'),
+		   count(*) FILTER (WHERE typeof(of_string) = 'blob' OR typeof(of_string_array) = 'blob'),
+		   COALESCE(sum(CASE WHEN typeof(of_string) = 'text' THEN length(CAST(of_string AS BLOB)) ELSE 0 END
+		                  + CASE WHEN typeof(of_string_array) = 'text' THEN length(CAST(of_string_array AS BLOB)) ELSE 0 END), 0),
 		   COALESCE(sum(COALESCE(length(CAST(of_string AS BLOB)), 0)
 		              + COALESCE(length(CAST(of_string_array AS BLOB)), 0)), 0)
-		FROM chat_ios WHERE deleted_at IS NULL`,
-		ofStringPlain, ofArrayPlain, ofStringFramed, ofArrayFramed,
-		ofStringPlain, ofArrayPlain)
-	if err := models.DB.WithContext(ctx).Raw(q).
-		Row().Scan(&m.plainRows, &m.framedRows, &m.plainBytes, &m.storedBytes); err != nil {
-		t.Fatalf("量响应体两列失败：%v", err)
-	}
+		FROM chat_ios WHERE deleted_at IS NULL`
+	requireNoError(t, models.DB.WithContext(ctx).Raw(q).
+		Row().Scan(&m.plainRows, &m.framedRows, &m.plainBytes, &m.storedBytes))
 	return m
 }
 
@@ -602,17 +528,13 @@ func assertRemainingPlainUnpackable(t *testing.T, ctx context.Context) int64 {
 		left    int64
 		longest int
 	)
-	for _, c := range []struct{ col, filter string }{
-		{"of_string", ofStringPlain},
-		{"of_string_array", ofArrayPlain},
-	} {
-		query := fmt.Sprintf(
-			`SELECT id, %s FROM chat_ios WHERE deleted_at IS NULL AND %s ORDER BY id`,
-			c.col, c.filter)
+	for _, col := range []string{"of_string", "of_string_array"} {
+		query := fmt.Sprintf(`SELECT id, %[1]s FROM chat_ios
+			WHERE deleted_at IS NULL AND typeof(%[1]s) = 'text' ORDER BY id`, col)
 		scanWorkColumn(t, ctx, query, func(id uint, raw []byte) {
 			if models.PackColumnValue(raw) != nil {
 				t.Fatalf("行 %d 的 %s 有 %d 字节明文，而且它**压得动**——这一行被漏掉了",
-					id, c.col, len(raw))
+					id, col, len(raw))
 			}
 			segs++
 			left += int64(len(raw))
@@ -630,13 +552,9 @@ func openSourceModel(t *testing.T, path string) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(path),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("按读路径打开源库失败：%v", err)
-	}
+	requireNoError(t, err)
 	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatalf("取源库连接失败：%v", err)
-	}
+	requireNoError(t, err)
 	restrictSourceToReads(t, sqlDB)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return db
@@ -645,10 +563,8 @@ func openSourceModel(t *testing.T, path string) *gorm.DB {
 func verifyAllColumnsAgainstSource(t *testing.T, ctx context.Context, srcDB *gorm.DB) (int64, int64) {
 	t.Helper()
 	var ids []uint
-	if err := srcDB.WithContext(ctx).Raw(
-		`SELECT id FROM chat_ios WHERE deleted_at IS NULL ORDER BY id`).Scan(&ids).Error; err != nil {
-		t.Fatalf("读源库 id 列表失败：%v", err)
-	}
+	requireNoError(t, srcDB.WithContext(ctx).Raw(
+		`SELECT id FROM chat_ios WHERE deleted_at IS NULL ORDER BY id`).Scan(&ids).Error)
 	if len(ids) == 0 {
 		t.Fatal("源库里一行都没有")
 	}
@@ -676,36 +592,20 @@ func verifyAllColumnsAgainstSource(t *testing.T, ctx context.Context, srcDB *gor
 // 旧流式响应曾留下 8,932 个空串。迁移和回滚都要将其写为 NULL，才能只靠 typeof
 // 判断候选行。生产轮询不能读载荷：实测 length 扫描耗时 4.2 秒，在 DELETE 模式下阻塞写入。
 func assertNoEmptyText(t *testing.T, ctx context.Context) {
-	t.Helper()
-	for _, col := range chatIOColumns {
-		var n int64
-		q := fmt.Sprintf(
-			`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL AND typeof(%s) = 'text' AND %s = ''`,
-			col, col)
-		if err := models.DB.WithContext(ctx).Raw(q).Row().Scan(&n); err != nil {
-			t.Fatalf("数 %s 的空 TEXT 行失败：%v", col, err)
-		}
-		if n != 0 {
-			t.Fatalf("%s 还有 %d 行是零长度的 TEXT——空的该写 NULL。"+
-				"TEXT 兼着「空」这个含义，状态页那条判据就非得读载荷量长度，"+
-				"而那正是真机上把整站打成 500 的那 4.2 秒", col, n)
-		}
-	}
+	assertNoColumnMatches(t, ctx, "typeof(%[1]s) = 'text' AND %[1]s = ''")
 }
 
-// assertColumnsPlain 断言三列都回到了明文形态（`typeof` 是 text 或 null）。
 func assertColumnsPlain(t *testing.T, ctx context.Context) {
+	assertNoColumnMatches(t, ctx, "typeof(%s) = 'blob'")
+}
+
+func assertNoColumnMatches(t *testing.T, ctx context.Context, condition string) {
 	t.Helper()
-	for _, col := range chatIOColumns {
+	for _, col := range []string{"input", "of_string", "of_string_array"} {
+		filter := fmt.Sprintf(condition, col)
 		var n int64
-		q := fmt.Sprintf(
-			`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL AND typeof(%s) = 'blob'`, col)
-		if err := models.DB.WithContext(ctx).Raw(q).Row().Scan(&n); err != nil {
-			t.Fatalf("数 %s 的帧行失败：%v", col, err)
-		}
-		if n != 0 {
-			t.Fatalf("回滚之后 %s 还有 %d 行是 BLOB——明文按 BLOB 写回去，读路径照样读得出来，"+
-				"于是这个错会一直躺着，直到下一次迁移把它当成已迁过而漏掉", col, n)
-		}
+		query := "SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL AND " + filter
+		requireNoError(t, models.DB.WithContext(ctx).Raw(query).Row().Scan(&n))
+		logEqual(t, filter, n, 0)
 	}
 }

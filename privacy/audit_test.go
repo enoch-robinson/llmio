@@ -20,10 +20,7 @@ func TestAuditDetails(t *testing.T) {
 				c.Policies[0].Personal = true
 				c.Policies[0].CredentialScope = "expanded"
 				c.Audit = AuditSettings{Level: level, Days: 2}
-				e, err := Compile(c, 7)
-				if err != nil {
-					t.Fatal(err)
-				}
+				e := mustCompile(t, c, 7)
 				p := e.Match(1, "m")
 				out, err := p.Inspect(t.Context(), raw)
 				if err != nil || bytes.Equal(out, raw) != (mode == "observe") || p.Counts["EMAIL"] != 3 {
@@ -70,10 +67,7 @@ func TestAuditCrossKindField(t *testing.T) {
 	cfg.Policies[0].Mode = "observe"
 	cfg.Policies[0].Rules = []Rule{{Kind: "PROJECT", Word: "alice@example.org"}}
 	cfg.Audit = AuditSettings{Level: "details"}
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	p := e.Match(1, "m")
 	inspect(t, p, `{"password":"alice@example.org"}`)
 	hits := p.trail.hits
@@ -87,17 +81,11 @@ func TestAuditHistoryMetadata(t *testing.T) {
 	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "observe"
 	cfg.Audit = AuditSettings{Level: "details"}
-	e, err := Compile(cfg, 793)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 793)
 	for i, role := range []string{"tool", "user"} {
 		p := e.Match(1, "m")
 		text := strings.Repeat("privateNote\n", 220) + "alice@example.org"
-		raw, err := json.Marshal(map[string]any{"messages": []map[string]string{{"role": role, "content": text}}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustJSON(t, map[string]any{"messages": []map[string]string{{"role": role, "content": text}}})
 		inspect(t, p, string(raw))
 		data, _ := p.AuditDetails(time.Now())
 		var hits []struct {
@@ -105,9 +93,7 @@ func TestAuditHistoryMetadata(t *testing.T) {
 			Field    *int   `json:"field_index"`
 			Context  string `json:"context_type"`
 		}
-		if err := json.Unmarshal(data, &hits); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, json.Unmarshal(data, &hits))
 		if e.Version != 793 || p.Profile.Reused != i || len(hits) != 1 {
 			t.Fatal(p.Profile, string(data))
 		}
@@ -149,17 +135,14 @@ func TestAuditLimits(t *testing.T) {
 	cfg.Policies[0].Mode = "observe"
 	cfg.Policies[0].Rules = []Rule{{Kind: "PROJECT", Word: "sample"}}
 	cfg.Audit = AuditSettings{Level: "details", Limit: 2, Separate: true}
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	p := e.Match(1, "m")
-	_, err = p.Inspect(t.Context(), []byte(`{"input":"a@b.co a@b.co a@b.co sample"}`))
+	_, err := p.Inspect(t.Context(), []byte(`{"input":"a@b.co a@b.co a@b.co sample"}`))
 	if err != nil || p.Counts["PROJECT"] != 0 || p.Counts["EMAIL"] != 3 || len(p.trail.hits) != 2 || p.trail.hits[1].Offset != 7 || p.trail.hits[1].Rule != "mailbox" || p.trail.hits[1].Value != 1 {
 		t.Fatalf("%v %#v", err, p.trail)
 	}
 	cfg.Audit.Limit = 101
-	if _, err = Compile(cfg, 1); err == nil {
+	if _, err := Compile(cfg, 1); err == nil {
 		t.Fatal("uncapped hit list")
 	}
 }
@@ -169,10 +152,7 @@ func TestOriginalBounds(t *testing.T) {
 	cfg.Policies[0].Mode = "observe"
 	cfg.Policies[0].Personal = false
 	cfg.Audit = AuditSettings{Level: "original", Context: 1}
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	p := e.Match(1, "m")
 	text := "前" + strings.Repeat("测", 1500) + "后"
 	for i := range 10 {

@@ -90,6 +90,33 @@ function performanceCells(g: GroupStat, tps: (value: number) => string) {
 // 下钻
 // ---------------------------------------------------------------------------
 
+function DimensionPicker<D extends string>({ section, dimensions, value, onChange }: {
+  section: "breakdown" | "models"
+  dimensions: readonly D[]
+  value: D
+  onChange: (dimension: D) => void
+}) {
+  const { t } = useTranslation("analytics")
+  return (
+    <ToggleGroup
+      type="single"
+      variant="outline"
+      value={value}
+      onValueChange={(next) => {
+        if (next) onChange(next as D)
+      }}
+      aria-label={t(`${section}.dimension_label`)}
+      className="flex-wrap"
+    >
+      {dimensions.map((d) => (
+        <ToggleGroupItem key={d} value={d} size="sm" className="px-2">
+          {t(`analytics:${section}.dimensions.${d}` as never)}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  )
+}
+
 const BREAKDOWN_METRICS = [
   "total",
   "success_rate",
@@ -133,23 +160,12 @@ export function BreakdownView({
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <ToggleGroup
-          type="single"
-          variant="outline"
+        <DimensionPicker
+          section="breakdown"
+          dimensions={DIMENSIONS}
           value={dimension}
-          onValueChange={(v) => {
-            if (v) onDimension(v as DimensionKey)
-          }}
-          aria-label={t("breakdown.dimension_label")}
-          // 同上：五个维度在 280px 上比容器宽，不换行会被外壳裁掉
-          className="flex-wrap"
-        >
-          {DIMENSIONS.map((d) => (
-            <ToggleGroupItem key={d} value={d} size="sm" className="px-2">
-              {t(`analytics:breakdown.dimensions.${d}` as never)}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+          onChange={onDimension}
+        />
         <span className="text-[11px] text-muted-foreground">{t("breakdown.row_hint")}</span>
       </div>
 
@@ -593,36 +609,13 @@ export function ModelsView({
   // 混币时成本不是可用金额：不能按成本排序；已有状态若停在成本列，回落默认排序
   const effectiveSort =
     mixedCurrency && sort.key === "cost" ? DEFAULT_MODEL_SORT : sort
-  const handleSort = (key: ModelSortKey) => {
-    if (mixedCurrency && key === "cost") return
-    onSort(key)
-  }
-
-  /**
-   * 维度切换。
-   *
-   * 「请求名 × 提供商」与「上游模型 × 提供商」不是前两项的重复：边际分布
-   * 各自把另一半抹平了——前者回答"这个请求名的几家上游谁快谁慢"，
-   * 后者回答"哪家供应商的哪个上游模型在吃 token"。
-   */
   const picker = (
-    <ToggleGroup
-      type="single"
-      variant="outline"
+    <DimensionPicker
+      section="models"
+      dimensions={MODEL_DIMENSIONS}
       value={dimension}
-      onValueChange={(v) => {
-        if (v) onDimension(v as ModelDimension)
-      }}
-      aria-label={t("models.dimension_label")}
-      // 四个选项在窄屏上比容器宽，不换行会被外壳裁掉
-      className="flex-wrap"
-    >
-      {MODEL_DIMENSIONS.map((d) => (
-        <ToggleGroupItem key={d} value={d} size="sm" className="px-2">
-          {t(`analytics:models.dimensions.${d}` as never)}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
+      onChange={onDimension}
+    />
   )
 
   // 空态与整页的"没有请求"分开：整页空态说的是"窗口内没有请求"，
@@ -637,27 +630,11 @@ export function ModelsView({
     )
   }
 
-  // 两条路径各只做所需计算：普通维度只排序全表，不需要归组；联合维度
-  // 只按**未排序**的原数组归组，再在渲染时排组内行，不需要先排全表。
-  // 组间次序由归组函数按各行合计现算；若改成先排序再归组，组内次序会被
-  // "归组时顺带带进来"，下面那次组内排序就成了永远等效的多余动作。
-  //
-  // 两个联合维度的组头不是同一种东西（A × B 里 A 当组头、B 当行，与
-  // 「请求名 × 提供商」的既有读法一致）：modelProvider 按请求名归组、
-  // 行是各家提供商；providerModel 按提供商归组、行是各个上游模型。
-  const flat = dimension === "model" || dimension === "provider"
-  const rows = flat ? sortModelGroups(groups, effectiveSort) : []
-  const joint = flat
-    ? []
-    : dimension === "providerModel"
-      ? groupByProvider(groups)
-      : groupByRequestName(groups)
-  // 首列的表头跟着维度走：装的是**行**那一侧的名字——modelProvider 的行是
-  // 提供商，providerModel 的行是上游模型（组头那侧已经升到分组行上去了）
-  const nameColumn =
-    dimension === "provider" || dimension === "modelProvider"
-      ? t("models.columns.provider")
-      : t("models.columns.name")
+  const joint = dimension === "providerModel"
+    ? groupByProvider(groups)
+    : dimension === "modelProvider" ? groupByRequestName(groups) : null
+  const providerRows = dimension === "provider" || dimension === "modelProvider"
+  const nameColumn = t(providerRows ? "models.columns.provider" : "models.columns.name")
 
   /**
    * 一行读数。首列的文字由调用方给：联合维度里它是行那一侧的名字。
@@ -709,7 +686,7 @@ export function ModelsView({
                   key={key}
                   column={key}
                   sort={effectiveSort}
-                  onSort={handleSort}
+                  onSort={onSort}
                   disabled={mixedCurrency && key === "cost"}
                 />
               ))}
@@ -725,8 +702,8 @@ export function ModelsView({
               底下每一行才会被读成"属于某个组"，否则那一列只剩
               孤零零的行名，读不出它在跟谁比。
             */}
-            {flat ? (
-              rows.map((g) => row(g, g.name))
+            {!joint ? (
+              sortModelGroups(groups, effectiveSort).map((g) => row(g, g.name))
             ) : (
               joint.map((grp) => (
                 <Fragment key={grp.header}>
@@ -744,7 +721,7 @@ export function ModelsView({
                   {sortModelGroups(grp.rows, effectiveSort).map((g) =>
                     row(
                       g,
-                      dimension === "providerModel" ? (g.model ?? g.name) : (g.provider ?? g.name),
+                      (providerRows ? g.provider : g.model) ?? g.name,
                       true
                     )
                   )}

@@ -67,17 +67,10 @@ func matrixStreamFields(t *testing.T, plan *Plan, content string, args [3]string
 		}
 	}
 	in.WriteString(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n")
-	var out bytes.Buffer
-	stream := plan.Stream(&out)
-	if _, err := stream.Write([]byte(in.String())); err != nil {
-		t.Fatalf("stream write: %v", err)
-	}
-	if err := stream.Finish(); err != nil {
-		t.Fatalf("stream finish: %v", err)
-	}
+	out := terminalStream(t, plan, in.String())
 	var gotContent strings.Builder
 	var gotArgs [3]strings.Builder
-	for line := range strings.SplitSeq(out.String(), "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		payload, ok := strings.CutPrefix(line, "data: ")
 		if !ok || payload == "[DONE]" {
 			continue
@@ -189,9 +182,7 @@ func TestRestoreUnknownAndStaleTags(t *testing.T) {
 	wantArgs := [3]string{matrixArg(keep), matrixArg(staleTag), matrixArg(unknown)}
 	plan.Restored, plan.Missing = 0, 0
 	restored, err := plan.Restore(matrixBody(rawContent, rawArgs))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if content, args := matrixFields(t, restored); content != wantContent || args != wantArgs || plan.Restored != 2 || plan.Missing != 2 {
 		t.Fatalf("ordinary: content=%q args=%v restored=%d missing=%d", content, args, plan.Restored, plan.Missing)
 	}

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -55,9 +54,7 @@ func seedStatsRows(t *testing.T, n int) time.Time {
 			Currency:       "CNY",
 		})
 	}
-	if err := models.DB.CreateInBatches(rows, 50).Error; err != nil {
-		t.Fatalf("seed: %v", err)
-	}
+	requireNoError(t, models.DB.CreateInBatches(rows, 50).Error)
 	return base
 }
 
@@ -73,42 +70,30 @@ func TestComputeStatsMatchesAggregatePath(t *testing.T) {
 		Granularity: "1h",
 	}
 
-	got := computeTestStats(t, f, false)
-
-	logs := loadStatsLogs(t, f, false)
-	assertSameStats(t, f, got, logs)
-
-	// 顺带确认样本量对得上：断言的是"真的读了 120 行"，不是两张空表相等
-	if got.KPI.Total != int64(len(logs)) || got.KPI.Total != 120 {
-		t.Fatalf("KPI.Total = %d，want 120（读到的行数 %d）", got.KPI.Total, len(logs))
+	for _, limit := range []int{StatsScanLimit, 120, 119} {
+		setStatsScanLimit(t, limit)
+		assertSameStats(t, f, min(120, limit), limit < 120)
 	}
 }
 
-// assertSameStats 把"流式直读 + 聚合"的结果与"GORM 参照路径 + 聚合"逐字段比对。
-//
-// 两条路的差别只在**怎么把行读出来**：直读 Scan 用 COALESCE 兜 NULL、自己解
-// JSON 列，GORM 走它自己的 NULL/类型处理。这个断言就是两者口径的合同。
-func assertSameStats(t *testing.T, f StatsFilter, got *StatsResult, want []models.ChatLog) {
+func assertSameStats(t *testing.T, f StatsFilter, count int, truncated bool) *StatsResult {
 	t.Helper()
-
-	wantRes := Aggregate(want, f)
-	fillTrendWindow(&wantRes, f)
-	resolveKeyGroups(context.Background(), &wantRes)
-
-	// GeneratedAt 是墙钟，必然不同
+	got := computeTestStats(t, f, truncated)
+	logs := loadStatsLogs(t, f, truncated)
+	requireStat(t, "GORM 行数", len(logs), count)
+	requireStat(t, "流式行数", got.KPI.Total, int64(count))
+	want := Aggregate(logs, f)
+	want.Truncated = truncated
+	fillTrendWindow(&want, f)
+	resolveKeyGroups(t.Context(), &want)
 	got.GeneratedAt = 0
-	wantRes.GeneratedAt = 0
+	want.GeneratedAt = 0
 	gotJSON, err := json.Marshal(got)
-	if err != nil {
-		t.Fatalf("marshal got: %v", err)
-	}
-	wantJSON, err := json.Marshal(&wantRes)
-	if err != nil {
-		t.Fatalf("marshal want: %v", err)
-	}
-	if string(gotJSON) != string(wantJSON) {
-		t.Fatalf("直读与 GORM 参照路径的结果不一致\n直读: %s\nGORM: %s", gotJSON, wantJSON)
-	}
+	requireNoError(t, err)
+	wantJSON, err := json.Marshal(&want)
+	requireNoError(t, err)
+	requireStat(t, "直读与 GORM 对照", string(gotJSON), string(wantJSON))
+	return got
 }
 
 // 老库里的历史行可能是整片 NULL（tps / token / 单价 / 时段都是后加的列）。
@@ -135,12 +120,13 @@ func TestComputeStatsToleratesLegacyNullColumns(t *testing.T) {
 		t.Fatalf("seed error row: %v", err)
 	}
 
-	f := StatsFilter{From: time.Date(2026, 9, 29, 9, 0, 0, 0, time.UTC), To: time.Date(2026, 9, 29, 11, 0, 0, 0, time.UTC)}
-	got := computeTestStats(t, f, false)
-	if got.KPI.Total != 4 || got.KPI.Failed != 1 {
-		t.Fatalf("NULL 行没被算进 KPI：%+v", got.KPI)
-	}
+	f := StatsFilter{From: statsBaseTime().Add(-time.Hour), To: statsBaseTime().Add(time.Hour)}
+	got := assertSameStats(t, f, 4, false)
+	requireStat(t, "混合失败行", got.KPI.Failed, 1)
 
-	logs := loadStatsLogs(t, f, false)
-	assertSameStats(t, f, got, logs)
+	latest := logAt(9, statsBaseTime().Add(20*time.Minute), consts.StatusSuccess)
+	latest.PromptTokensDetails.CachedTokens = 27
+	insertStatsLogs(t, latest)
+	got = assertSameStats(t, f, 5, false)
+	requireStat(t, "NULL 不沿用上一行", got.KPI.CachedTokens, 27)
 }

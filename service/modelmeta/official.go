@@ -25,6 +25,24 @@ type officialReasoning struct {
 	messages      []string
 }
 
+var (
+	terraLuna = officialReasoning{
+		vendor:        "openai",
+		defaultEffort: "medium",
+		responses:     []string{"none", "low", "medium", "high", "xhigh", "max"},
+	}
+	claude56 = officialReasoning{
+		vendor:        "anthropic",
+		defaultEffort: "medium",
+		messages:      []string{"low", "medium", "high", "xhigh", "max"},
+	}
+	claude46 = officialReasoning{
+		vendor:        "anthropic",
+		defaultEffort: "high",
+		messages:      []string{"low", "medium", "high", "max"},
+	}
+)
+
 var officialReasonings = map[string]officialReasoning{
 	"gpt-6-3-astra": {
 		vendor:        "openai",
@@ -32,36 +50,12 @@ var officialReasonings = map[string]officialReasoning{
 		chat:          []string{"low", "medium", "high", "xhigh"},
 		responses:     []string{"low", "medium", "high", "xhigh", "max"},
 	},
-	"gpt-6-1-terra": {
-		vendor:        "openai",
-		defaultEffort: "medium",
-		responses:     []string{"none", "low", "medium", "high", "xhigh", "max"},
-	},
-	"gpt-6-luna": {
-		vendor:        "openai",
-		defaultEffort: "medium",
-		responses:     []string{"none", "low", "medium", "high", "xhigh", "max"},
-	},
-	"claude-opus-5-6": {
-		vendor:        "anthropic",
-		defaultEffort: "medium",
-		messages:      []string{"low", "medium", "high", "xhigh", "max"},
-	},
-	"claude-sonnet-5-6": {
-		vendor:        "anthropic",
-		defaultEffort: "medium",
-		messages:      []string{"low", "medium", "high", "xhigh", "max"},
-	},
-	"claude-opus-4-6": {
-		vendor:        "anthropic",
-		defaultEffort: "high",
-		messages:      []string{"low", "medium", "high", "max"},
-	},
-	"claude-sonnet-4-6": {
-		vendor:        "anthropic",
-		defaultEffort: "high",
-		messages:      []string{"low", "medium", "high", "max"},
-	},
+	"gpt-6-1-terra":     terraLuna,
+	"gpt-6-luna":        terraLuna,
+	"claude-opus-5-6":   claude56,
+	"claude-sonnet-5-6": claude56,
+	"claude-opus-4-6":   claude46,
+	"claude-sonnet-4-6": claude46,
 }
 
 var officialEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -101,65 +95,19 @@ func officialCatalogEntryMatches(entry Entry, spec officialReasoning, model stri
 	return entryName == target
 }
 
-// officialNameReasoning 给“仅按逻辑模型名”的管理端预览返回已确认协议的
-// 保守交集：没有任何上游/协议信息时，只展示拿到明确代表集的等级，不把未
-// 确认的协议档位补进来。冲突或未知不猜。
-func officialNameReasoning(name string) ([]string, string, bool) {
-	spec, ok := officialSpecForModel(name)
-	if !ok {
-		return nil, "", false
+func (spec officialReasoning) commonEfforts() []string {
+	var common []string
+	for _, levels := range [][]string{spec.chat, spec.responses, spec.messages} {
+		if len(levels) == 0 {
+			continue
+		}
+		if common == nil {
+			common = slices.Clone(levels)
+		} else {
+			common = intersectOfficialEfforts(levels, common)
+		}
 	}
-	var sets [][]string
-	if len(spec.chat) > 0 {
-		sets = append(sets, spec.chat)
-	}
-	if len(spec.responses) > 0 {
-		sets = append(sets, spec.responses)
-	}
-	if len(spec.messages) > 0 {
-		sets = append(sets, spec.messages)
-	}
-	if len(sets) == 0 {
-		return nil, "", false
-	}
-	common := append([]string(nil), sets[0]...)
-	for _, set := range sets[1:] {
-		common = slices.DeleteFunc(common, func(level string) bool { return !slices.Contains(set, level) })
-	}
-	if len(common) == 0 {
-		return nil, "", false
-	}
-	defaultEffort := spec.defaultEffort
-	if defaultEffort != "" && !slices.Contains(common, defaultEffort) {
-		defaultEffort = ""
-	}
-	return common, defaultEffort, true
-}
-
-// verifiedOfficialReasoning 只在可靠实际上游匹配（已核对的上游 id + 原生协议）
-// 时补齐官方核实的推理等级。只接受已确认的协议：OpenAI 普通 Chat 与
-// Responses；Terra/Luna 仅 Responses，不推断 Chat 或决策协议；Claude 只限
-// 原生 Messages。
-func verifiedOfficialReasoning(provider, providerType, model string) ([]string, string, bool) {
-	spec, ok := officialSpecForModel(model)
-	if !ok || spec.vendor != provider {
-		return nil, "", false
-	}
-	var levels []string
-	switch providerType {
-	case consts.StyleOpenAI:
-		levels = spec.chat
-	case consts.StyleOpenAIRes:
-		levels = spec.responses
-	case consts.StyleAnthropic:
-		levels = spec.messages
-	}
-	// 命中型号但协议未核实，空集合也要约束通用目录。
-	defaultEffort := spec.defaultEffort
-	if defaultEffort != "" && !slices.Contains(levels, defaultEffort) {
-		defaultEffort = ""
-	}
-	return levels, defaultEffort, true
+	return common
 }
 
 // intersectOfficialEfforts 取目录等级与已核实协议范围的交集。allowed 保持
@@ -168,36 +116,17 @@ func intersectOfficialEfforts(catalog, allowed []string) []string {
 	if len(catalog) == 0 || len(allowed) == 0 {
 		return nil
 	}
-	present := make(map[string]bool, len(catalog))
-	for _, level := range catalog {
-		present[level] = true
-	}
 	out := make([]string, 0, len(allowed))
 	for _, level := range allowed {
-		if present[level] {
+		if slices.Contains(catalog, level) {
 			out = append(out, level)
 		}
 	}
 	return out
 }
 
-// canonicalOfficialEfforts 仅用于目录条目间的顺序归一化与比较；官方已核实
-// 列表按固定顺序写死，不经过这里。
 func canonicalOfficialEfforts(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(in))
-	for _, level := range in {
-		seen[level] = true
-	}
-	out := make([]string, 0, len(seen))
-	for _, level := range officialEffortOrder {
-		if seen[level] {
-			out = append(out, level)
-		}
-	}
-	return out
+	return intersectOfficialEfforts(in, officialEffortOrder)
 }
 
 // applyOfficialReasoning 把核实过的推理等级补到一条可信匹配条目上。
@@ -208,38 +137,34 @@ func canonicalOfficialEfforts(in []string) []string {
 // 时清空等级并返回 locked=true，阻止后续来源再补出不相交的等级。返回 true
 // 表示推理字段已被约束，调用方合并后续来源时不得再填这些字段。
 func applyOfficialReasoning(entry *Entry, providerType string) bool {
-	if entry == nil {
+	spec, ok := officialSpecForModel(entry.Model)
+	if !ok || spec.vendor != entry.Provider {
 		return false
 	}
-	efforts, defaultEffort, ok := verifiedOfficialReasoning(entry.Provider, providerType, entry.Model)
-	if !ok {
-		return false
+	var levels []string
+	switch providerType {
+	case consts.StyleOpenAI:
+		levels = spec.chat
+	case consts.StyleOpenAIRes:
+		levels = spec.responses
+	case consts.StyleAnthropic:
+		levels = spec.messages
 	}
-	if len(efforts) == 0 || (entry.Reasoning != nil && !*entry.Reasoning) {
+	switch {
+	case len(levels) == 0 || (entry.Reasoning != nil && !*entry.Reasoning):
 		entry.ReasoningEfforts = nil
-		entry.DefaultReasoningEffort = ""
-		return true
+	case len(entry.ReasoningEfforts) > 0:
+		entry.ReasoningEfforts = intersectOfficialEfforts(entry.ReasoningEfforts, levels)
+	default:
+		entry.ReasoningEfforts = slices.Clone(levels)
+		if entry.DefaultReasoningEffort == "" {
+			entry.DefaultReasoningEffort = spec.defaultEffort
+		}
 	}
 	if len(entry.ReasoningEfforts) > 0 {
-		intersected := intersectOfficialEfforts(entry.ReasoningEfforts, efforts)
-		entry.ReasoningEfforts = intersected
-		if len(intersected) == 0 {
-			entry.DefaultReasoningEffort = ""
-			return true
-		}
-		if entry.Reasoning == nil {
-			entry.Reasoning = new(true)
-		}
-		if entry.DefaultReasoningEffort != "" && !slices.Contains(intersected, entry.DefaultReasoningEffort) {
-			entry.DefaultReasoningEffort = ""
-		}
-		return true
+		entry.Reasoning = new(true)
 	}
-	entry.Reasoning = new(true)
-	entry.ReasoningEfforts = slices.Clone(efforts)
-	if entry.DefaultReasoningEffort == "" {
-		entry.DefaultReasoningEffort = defaultEffort
-	} else if !slices.Contains(entry.ReasoningEfforts, entry.DefaultReasoningEffort) {
+	if !slices.Contains(entry.ReasoningEfforts, entry.DefaultReasoningEffort) {
 		entry.DefaultReasoningEffort = ""
 	}
 	return true

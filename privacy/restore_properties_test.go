@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,10 +13,7 @@ import (
 
 func restoreFixture(t *testing.T, doc map[string]string) (*Plan, map[string]string) {
 	t.Helper()
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := mustJSON(t, doc)
 	p := engineFor(t, policy()).Match(1, "m")
 	out := inspect(t, p, string(raw))
 	tags := make(map[string]string, len(doc))
@@ -31,12 +29,9 @@ func restoreFixture(t *testing.T, doc map[string]string) (*Plan, map[string]stri
 
 func restoreContent(t *testing.T, p *Plan, content string) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{
+	raw := mustJSON(t, map[string]any{
 		"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	out, err := p.Restore(raw)
 	if err != nil {
 		t.Fatalf("restore %q: %v", content, err)
@@ -44,11 +39,17 @@ func restoreContent(t *testing.T, p *Plan, content string) string {
 	return gjson.GetBytes(out, "choices.0.message.content").Str
 }
 
-func TestRestoreEquivalenceCountsAndBounds(t *testing.T) {
+func activePair(t *testing.T) (*Plan, string, string) {
+	t.Helper()
 	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org", "b": "bob@example.org"})
 	ta, tb := tags["a"], tags["b"]
-	va, vb := "alice@example.org", "bob@example.org"
 	p.Activate([]byte(`{"x":"` + ta + `","y":"` + tb + `"}`))
+	return p, ta, tb
+}
+
+func TestRestoreEquivalenceCountsAndBounds(t *testing.T) {
+	p, ta, tb := activePair(t)
+	va, vb := "alice@example.org", "bob@example.org"
 	for _, tc := range []struct{ name, text, want string }{
 		{"adjacent", ta + tb, va + vb},
 		{"brackets", "[[[[" + ta + "]] [" + tb + "]", "[[[[" + va + "]] [" + vb + "]"},
@@ -82,12 +83,9 @@ func TestRestoreEquivalenceCountsAndBounds(t *testing.T) {
 	}
 }
 
-func TestRestoreEscapesAndUnicodeValue(t *testing.T) {
-	const value = "秘密\"<\\>&😀\t"
-	raw, err := json.Marshal(map[string]string{"password": value})
-	if err != nil {
-		t.Fatal(err)
-	}
+func escapedFixture(t *testing.T, value string) (*Plan, string, string) {
+	t.Helper()
+	raw := mustJSON(t, map[string]string{"password": value})
 	p := engineFor(t, policy()).Match(1, "m")
 	sent := inspect(t, p, string(raw))
 	tag := gjson.GetBytes(sent, "password").Str
@@ -99,18 +97,19 @@ func TestRestoreEscapesAndUnicodeValue(t *testing.T) {
 	for i := 0; i < len(tag); i++ {
 		fmt.Fprintf(&escaped, `\u%04x`, tag[i])
 	}
+	return p, tag, escaped.String()
+}
+
+func TestRestoreEscapesAndUnicodeValue(t *testing.T) {
+	const value = "秘密\"<\\>&😀\t"
+	p, tag, escaped := escapedFixture(t, value)
 	content := "前😀 [" + tag + "] 后"
-	rawReply, err := json.Marshal(map[string]any{
+	rawReply := mustJSON(t, map[string]any{
 		"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawReply = bytes.Replace(rawReply, []byte(tag), []byte(escaped.String()), 1)
+	rawReply = bytes.Replace(rawReply, []byte(tag), []byte(escaped), 1)
 	out, err := p.Restore(rawReply)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if got, want := gjson.GetBytes(out, "choices.0.message.content").Str, "前😀 ["+value+"] 后"; got != want {
 		t.Fatalf("escaped restore: got %q, want %q", got, want)
 	}
@@ -137,18 +136,8 @@ func TestRestoreLimits(t *testing.T) {
 
 func splitRunes(s string, n int) []string {
 	var parts []string
-	var cur strings.Builder
-	count := 0
-	for _, r := range s {
-		cur.WriteRune(r)
-		if count++; count >= n {
-			parts = append(parts, cur.String())
-			cur.Reset()
-			count = 0
-		}
-	}
-	if cur.Len() > 0 {
-		parts = append(parts, cur.String())
+	for chunk := range slices.Chunk([]rune(s), n) {
+		parts = append(parts, string(chunk))
 	}
 	return parts
 }
@@ -203,19 +192,21 @@ func (w *countWriter) Write(p []byte) (int, error) {
 	return w.Buffer.Write(p)
 }
 
-func runSSE(p *Plan, write func(*Stream) error) (string, int, error) {
+func runSSE(p *Plan, chunks ...string) (string, int, error) {
 	var out countWriter
 	s := p.Stream(&out)
-	if err := write(s); err != nil {
-		return out.String(), out.writes, err
+	for _, chunk := range chunks {
+		if _, err := s.Write([]byte(chunk)); err != nil {
+			return out.String(), out.writes, err
+		}
 	}
 	err := s.Finish()
 	return out.String(), out.writes, err
 }
 
-func checkSSE(t *testing.T, p *Plan, name string, writes int, want map[string]string, write func(*Stream) error) {
+func checkSSE(t *testing.T, p *Plan, name string, writes int, want map[string]string, chunks ...string) {
 	t.Helper()
-	out, n, err := runSSE(p, write)
+	out, n, err := runSSE(p, chunks...)
 	if err != nil || writes >= 0 && n != writes {
 		t.Fatalf("%s: writes=%d err=%v", name, n, err)
 	}
@@ -227,11 +218,30 @@ func checkSSE(t *testing.T, p *Plan, name string, writes int, want map[string]st
 	}
 }
 
+func cutSSE(raw string, k int) []string {
+	if k == len(raw) {
+		return []string{raw}
+	}
+	return []string{raw[:k], raw[k:]}
+}
+
+func checkSSESplits(t *testing.T, p *Plan, raw string, writes int, want map[string]string, sizes ...int) {
+	t.Helper()
+	for k := 0; k <= len(raw); k++ {
+		checkSSE(t, p, fmt.Sprintf("cut-%d", k), writes, want, cutSSE(raw, k)...)
+	}
+	for _, size := range sizes {
+		var chunks []string
+		for i := 0; i < len(raw); i += size {
+			chunks = append(chunks, raw[i:min(len(raw), i+size)])
+		}
+		checkSSE(t, p, fmt.Sprintf("chunk-%d", size), writes, want, chunks...)
+	}
+}
+
 func TestRestoreSSEMultiLaneSplits(t *testing.T) {
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org", "b": "bob@example.org"})
-	ta, tb := tags["a"], tags["b"]
+	p, ta, tb := activePair(t)
 	va, vb := "alice@example.org", "bob@example.org"
-	p.Activate([]byte(`{"x":"` + ta + `","y":"` + tb + `"}`))
 	want := map[string]string{
 		"c0":  "前 [[lp1:bad " + va + " 中 " + vb + " 后",
 		"c0r": "拒绝 " + vb + "!",
@@ -263,124 +273,49 @@ func TestRestoreSSEMultiLaneSplits(t *testing.T) {
 		}
 	}
 	raw.WriteString("data: [DONE]\n\n")
-	stream := raw.String()
-	for k := 0; k <= len(stream); k++ {
-		k := k
-		checkSSE(t, p, fmt.Sprintf("cut-%d", k), -1, want, func(s *Stream) error {
-			if _, err := s.Write([]byte(stream[:k])); err != nil {
-				return err
-			}
-			if k < len(stream) {
-				_, err := s.Write([]byte(stream[k:]))
-				return err
-			}
-			return nil
-		})
-	}
-	for _, chunk := range []int{1, 5, 17} {
-		chunk := chunk
-		checkSSE(t, p, fmt.Sprintf("chunk-%d", chunk), -1, want, func(s *Stream) error {
-			for i := 0; i < len(stream); i += chunk {
-				if _, err := s.Write([]byte(stream[i:min(len(stream), i+chunk)])); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
+	checkSSESplits(t, p, raw.String(), -1, want, 1, 5, 17)
 }
 
 func TestRestoreSSEDeltaSplitsAndTails(t *testing.T) {
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org", "b": "bob@example.org"})
-	ta, tb := tags["a"], tags["b"]
+	p, ta, tb := activePair(t)
 	va, vb := "alice@example.org", "bob@example.org"
-	p.Activate([]byte(`{"x":"` + ta + `","y":"` + tb + `"}`))
 	text := "引言🙂 [[lp1:x " + ta + tb + " [" + ta + "] 尾巴"
 	want := "引言🙂 [[lp1:x " + va + vb + " [" + va + "] 尾巴"
 	runes := []rune(text)
 	for i := 0; i <= len(runes); i++ {
 		raw := sseChoice(0, "content", string(runes[:i]), "\n") +
 			sseChoice(0, "content", string(runes[i:]), "\n") + "data: [DONE]\n\n"
-		checkSSE(t, p, fmt.Sprintf("delta-%d", i), -1, map[string]string{"c0": want},
-			func(s *Stream) error { _, err := s.Write([]byte(raw)); return err })
+		checkSSE(t, p, fmt.Sprintf("delta-%d", i), -1, map[string]string{"c0": want}, raw)
 	}
 	var pieces strings.Builder
 	for _, piece := range []string{"前缀 [[lp1:", ta[:5], ta[5:], tb[:1], tb[1:], "[[lp1:oops ", ta, " 末尾"} {
 		pieces.WriteString(sseChoice(0, "content", piece, "\n"))
 	}
 	pieces.WriteString("data: [DONE]\n\n")
-	checkSSE(t, p, "pieces", -1, map[string]string{"c0": "前缀 [[lp1:" + va + vb + "[[lp1:oops " + va + " 末尾"},
-		func(s *Stream) error { _, err := s.Write([]byte(pieces.String())); return err })
+	checkSSE(t, p, "pieces", -1, map[string]string{"c0": "前缀 [[lp1:" + va + vb + "[[lp1:oops " + va + " 末尾"}, pieces.String())
 	for _, tail := range []string{"[", "[[lp1:NOPE"} {
 		raw := sseChoice(0, "content", "keep "+tail, "\n")
-		checkSSE(t, p, "tail-"+tail, -1, map[string]string{"c0": "keep " + tail},
-			func(s *Stream) error { _, err := s.Write([]byte(raw)); return err })
+		checkSSE(t, p, "tail-"+tail, -1, map[string]string{"c0": "keep " + tail}, raw)
 	}
 	raw := sseChoice(0, "content", "[[lp1:bad "+ta, "\n")
-	checkSSE(t, p, "finish-lookalike", -1, map[string]string{"c0": "[[lp1:bad " + va},
-		func(s *Stream) error { _, err := s.Write([]byte(raw)); return err })
+	checkSSE(t, p, "finish-lookalike", -1, map[string]string{"c0": "[[lp1:bad " + va}, raw)
 }
 
 func TestRestoreSSELineEndings(t *testing.T) {
 	const value = "秘密\"<\\>&😀"
-	raw, err := json.Marshal(map[string]string{"password": value})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := engineFor(t, policy()).Match(1, "m")
-	sent := inspect(t, p, string(raw))
-	tag := gjson.GetBytes(sent, "password").Str
-	p.Activate(sent)
-	var escaped strings.Builder
-	for i := 0; i < len(tag); i++ {
-		fmt.Fprintf(&escaped, `\u%04x`, tag[i])
-	}
-	payload, err := json.Marshal(map[string]any{
+	p, tag, escaped := escapedFixture(t, value)
+	payload := mustJSON(t, map[string]any{
 		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": "前 " + tag + " 后"}}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload = bytes.Replace(payload, []byte(tag), []byte(escaped.String()), 1)
+	payload = bytes.Replace(payload, []byte(tag), []byte(escaped), 1)
 	want := map[string]string{"c0": "前 " + value + " 后"}
 	for _, nl := range []string{"\n", "\r\n", "\r"} {
 		stream := "data: " + string(payload) + nl + nl + "data: [DONE]" + nl + nl
-		check := func(name string, write func(*Stream) error) {
-			checkSSE(t, p, nl+" "+name, 2, want, write)
-		}
-		for k := 0; k <= len(stream); k++ {
-			k := k
-			check(fmt.Sprintf("cut-%d", k), func(s *Stream) error {
-				if _, err := s.Write([]byte(stream[:k])); err != nil {
-					return err
-				}
-				if k < len(stream) {
-					_, err := s.Write([]byte(stream[k:]))
-					return err
-				}
-				return nil
-			})
-		}
-		for _, chunk := range []int{1, 2, 3, 7} {
-			chunk := chunk
-			check(fmt.Sprintf("chunk-%d", chunk), func(s *Stream) error {
-				for i := 0; i < len(stream); i += chunk {
-					if _, err := s.Write([]byte(stream[i:min(len(stream), i+chunk)])); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-		}
-		var out bytes.Buffer
-		s := p.Stream(&out)
+		checkSSESplits(t, p, stream, 2, want, 1, 2, 3, 7)
 		rawErr := "event: error" + nl + `data: {"x":"secret"}` + nl + nl
-		_, werr := s.Write([]byte(rawErr))
-		if werr == nil {
-			werr = s.Finish()
-		}
-		if werr != BadResponse || out.Len() != 0 {
-			t.Fatalf("%q error event forwarded: %v %q", nl, werr, out.String())
+		out, _, err := runSSE(p, rawErr)
+		if err != BadResponse || out != "" {
+			t.Fatalf("%q error event forwarded: %v %q", nl, err, out)
 		}
 	}
 }
@@ -393,21 +328,9 @@ func TestRestoreSSEPassthroughBytes(t *testing.T) {
 		"data: {\"x\":1}\r\r",
 	} {
 		for k := 0; k <= len(input); k++ {
-			var out bytes.Buffer
-			s := p.Stream(&out)
-			if _, err := s.Write([]byte(input[:k])); err != nil {
-				t.Fatalf("%q split %d write 1: %v", input, k, err)
-			}
-			if k < len(input) {
-				if _, err := s.Write([]byte(input[k:])); err != nil {
-					t.Fatalf("%q split %d write 2: %v", input, k, err)
-				}
-			}
-			if err := s.Finish(); err != nil {
-				t.Fatalf("%q split %d finish: %v", input, k, err)
-			}
-			if out.String() != input {
-				t.Fatalf("%q split %d: got %q", input, k, out.String())
+			out, _, err := runSSE(p, cutSSE(input, k)...)
+			if err != nil || out != input {
+				t.Fatalf("%q split %d: got %q, err=%v", input, k, out, err)
 			}
 		}
 	}
@@ -421,42 +344,25 @@ func TestRestoreSSELimitAndEOF(t *testing.T) {
 		n := limit - 2*len(nl) - len(prefix) - len(suffix)
 		exact := prefix + strings.Repeat("a", n) + suffix + nl + nl
 		over := prefix + strings.Repeat("a", n+1) + suffix + nl + nl
-		var out bytes.Buffer
-		s := p.Stream(&out)
-		if _, err := s.Write([]byte(exact)); err != nil {
-			t.Fatalf("%q exact limit: %v", nl, err)
-		}
-		if err := s.Finish(); err != nil || out.Len() == 0 {
-			t.Fatalf("%q exact limit finish: %v len=%d", nl, err, out.Len())
-		}
-		out.Reset()
-		s = p.Stream(&out)
-		if _, err := s.Write([]byte(over)); err != Limit {
-			t.Fatalf("%q over limit: %v", nl, err)
-		}
-		out.Reset()
-		s = p.Stream(&out)
-		if _, err := s.Write([]byte(exact[:len(exact)-1])); err != nil {
-			t.Fatalf("%q exact split write 1: %v", nl, err)
-		}
-		if _, err := s.Write([]byte(exact[len(exact)-1:])); err != nil {
-			t.Fatalf("%q exact split write 2: %v", nl, err)
-		}
-		if err := s.Finish(); err != nil {
-			t.Fatalf("%q exact split finish: %v", nl, err)
-		}
-		out.Reset()
-		s = p.Stream(&out)
-		if _, err := s.Write([]byte(over[:len(over)-1])); err != nil {
-			t.Fatalf("%q over split write 1: %v", nl, err)
-		}
-		if _, err := s.Write([]byte(over[len(over)-1:])); err != Limit {
-			t.Fatalf("%q over split write 2: %v", nl, err)
+		for _, split := range []int{0, 1} {
+			out, _, err := runSSE(p, cutSSE(exact, len(exact)-split)...)
+			if err != nil || out == "" {
+				t.Fatalf("%q exact limit split=%d: %v len=%d", nl, split, err, len(out))
+			}
+			var dst bytes.Buffer
+			s := p.Stream(&dst)
+			last := over
+			if split != 0 {
+				_, err = s.Write([]byte(over[:len(over)-split]))
+				requireNoError(t, err)
+				last = over[len(over)-split:]
+			}
+			if _, err := s.Write([]byte(last)); err != Limit {
+				t.Fatalf("%q over limit split=%d: %v", nl, split, err)
+			}
 		}
 	}
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org"})
-	ta := tags["a"]
-	p.Activate([]byte(`{"x":"` + ta + `"}`))
+	p, ta := terminalPlan(t)
 	for _, nl := range []string{"\n", "\r\n", "\r"} {
 		var out bytes.Buffer
 		s := p.Stream(&out)
@@ -494,43 +400,40 @@ func TestRestoreStreamMissingCounts(t *testing.T) {
 			unknown[half:]+" "+partial, unknown[half:]+" "+partial, unknown[half:]+" "+partial)
 		return masked, payload, stream
 	}
-	t.Run("stream equals ordinary", func(t *testing.T) {
-		p, ta := terminalPlan(t)
-		_, payload, stream := build(ta)
-		p.Restored, p.Missing = 0, 0
-		restored, err := p.Restore([]byte(payload))
-		if err != nil || gjson.GetBytes(restored, "choices.0.message.content").Str != want["c0"] || p.Restored != 2 || p.Missing != 3 {
-			t.Fatalf("ordinary err=%v restored=%d missing=%d out=%s", err, p.Restored, p.Missing, restored)
-		}
-		p.Restored, p.Missing = 0, 0
-		lanes := parseSSELanes(terminalStream(t, p, stream))
-		for lane, text := range want {
-			if lanes[lane] != text {
-				t.Fatalf("lane %s = %q, want %q", lane, lanes[lane], text)
+	for _, tc := range []struct {
+		name              string
+		restore           bool
+		restored, missing int
+	}{
+		{"stream equals ordinary", true, 2, 3},
+		{"no restore", false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ta := terminalPlan(t)
+			masked, payload, stream := build(ta)
+			expected := want
+			if !tc.restore {
+				p.RestoreText = false
+				expected = masked
 			}
-		}
-		if p.Restored != 2 || p.Missing != 3 {
-			t.Fatalf("stream restored=%d missing=%d, want 2/3", p.Restored, p.Missing)
-		}
-	})
-	t.Run("no restore", func(t *testing.T) {
-		p, ta := terminalPlan(t)
-		masked, payload, stream := build(ta)
-		p.RestoreText = false
-		p.Restored, p.Missing = 0, 0
-		if _, err := p.Restore([]byte(payload)); err != nil || p.Restored != 0 || p.Missing != 0 {
-			t.Fatalf("ordinary no_restore err=%v restored=%d missing=%d", err, p.Restored, p.Missing)
-		}
-		lanes := parseSSELanes(terminalStream(t, p, stream))
-		for lane, text := range masked {
-			if lanes[lane] != text {
-				t.Fatalf("no_restore lane %s = %q, want %q", lane, lanes[lane], text)
+			p.Restored, p.Missing = 0, 0
+			out, err := p.Restore([]byte(payload))
+			if err != nil || p.Restored != tc.restored || p.Missing != tc.missing {
+				t.Fatalf("ordinary err=%v restored=%d missing=%d", err, p.Restored, p.Missing)
 			}
-		}
-		if p.Restored != 0 || p.Missing != 0 {
-			t.Fatalf("stream no_restore restored=%d missing=%d", p.Restored, p.Missing)
-		}
-	})
+			p.Restored, p.Missing = 0, 0
+			lanes := parseSSELanes(terminalStream(t, p, stream))
+			for lane, path := range map[string]string{"c0": "0.message.content", "c0r": "0.message.refusal", "c1": "1.message.content"} {
+				ordinary := gjson.GetBytes(out, "choices."+path).Str
+				if ordinary != expected[lane] || lanes[lane] != expected[lane] {
+					t.Fatalf("lane %s: ordinary=%q stream=%q want=%q", lane, ordinary, lanes[lane], expected[lane])
+				}
+			}
+			if p.Restored != tc.restored || p.Missing != tc.missing {
+				t.Fatalf("stream restored=%d missing=%d", p.Restored, p.Missing)
+			}
+		})
+	}
 	t.Run("incomplete tail at end", func(t *testing.T) {
 		p, _ := terminalPlan(t)
 		out := terminalStream(t, p, sseChoice(0, "content", "keep "+partial, "\n")+"data: [DONE]\n\n")

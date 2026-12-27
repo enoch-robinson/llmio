@@ -21,6 +21,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { STATUS_VALUES, logDetailPath } from "@/lib/analytics"
 import { readAnalysisState } from "@/lib/analysis-navigation"
 import {
   cleanLogs,
@@ -30,10 +31,8 @@ import {
   getObservedProviderModels,
   getProviderTemplates,
   getProviders,
-  type AuthKeyItem,
   type ChatLog,
-  type Model,
-  type Provider,
+  type LogsResponse,
 } from "@/lib/api"
 import { compactNumber, formatFull } from "@/lib/format"
 import {
@@ -47,6 +46,7 @@ import {
   type LogsMultiKey,
 } from "@/lib/logs"
 import {
+  type LogColumn,
   LOG_COLUMNS,
   LOG_DEFAULT_VISIBLE_IDS,
   LOG_TOGGLEABLE_IDS,
@@ -69,9 +69,45 @@ const MAX_COMPARE = 6
 /** 自动刷新档位（秒）。0 表示关闭。 */
 const LOGS_REFRESH_SECONDS = [0, 5, 10, 30, 60]
 
-/** 请求状态到 i18n 键的映射。后端的 status 是固定的三个英文值。 */
-function statusKey(status: string): "success" | "error" | "running" | "unknown" {
-  return status === "success" || status === "error" || status === "running" ? status : "unknown"
+interface LogsState {
+  result: LogsResponse | null
+  queryKey: string | null
+  loading: boolean
+  error: string | null
+}
+
+function namedOption(value: string): FilterOption {
+  return { value, label: value }
+}
+
+function useLogOptions(enabled: boolean) {
+  const [options, setOptions] = useState<Partial<Record<LogsMultiKey, FilterOption[]>>>({})
+  useEffect(() => {
+    if (!enabled) return
+    let active = true
+    void Promise.allSettled([
+      getProviders(),
+      getModelOptions(),
+      getObservedProviderModels(),
+      getAuthKeysList(),
+      getProviderTemplates(),
+    ]).then(([providers, models, upstream, keys, templates]) => {
+      if (!active) return
+      const next: typeof options = {}
+      if (providers.status === "fulfilled") next.providerName = providers.value.map((p) => namedOption(p.Name))
+      if (models.status === "fulfilled") next.requestName = models.value.map((m) => namedOption(m.Name))
+      if (upstream.status === "fulfilled") next.providerModel = upstream.value.map(namedOption)
+      if (templates.status === "fulfilled") next.style = templates.value.map((x) => namedOption(x.type))
+      if (keys.status === "fulfilled") {
+        next.authKey = keys.value.map((k) => ({ value: String(k.id), label: k.name }))
+      }
+      setOptions((prev) => ({ ...prev, ...next }))
+    })
+    return () => {
+      active = false
+    }
+  }, [enabled])
+  return options
 }
 
 export default function LogsPage() {
@@ -80,20 +116,16 @@ export default function LogsPage() {
   const location = useLocation()
   const analysis = useMemo(() => readAnalysisState(location.state), [location.state])
 
-  const [logs, setLogs] = useState<ChatLog[]>([])
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [total, setTotal] = useState(0)
-  const [inflightTotal, setInflightTotal] = useState<number>()
-  const [pages, setPages] = useState(0)
-  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null)
+  const options = useLogOptions(!analysis)
+  const [pageState, setPageState] = useState<LogsState>({
+    result: null,
+    queryKey: null,
+    loading: true,
+    error: null,
+  })
+  const { result, loading, error: loadError } = pageState
+  const { data: logs = [], total = 0, inflight_total: inflightTotal, pages = 0 } = result ?? {}
   const requestIdRef = useRef(0)
-  const [providers, setProviders] = useState<Provider[]>([])
-  const [models, setModels] = useState<Model[]>([])
-  // 上游模型名候选来自历史日志（区别于 models 那份本地别名表）
-  const [providerModels, setProviderModels] = useState<string[]>([])
-  const [authKeys, setAuthKeys] = useState<AuthKeyItem[]>([])
-  const [availableStyles, setAvailableStyles] = useState<string[]>([])
 
   // 筛选与分页状态同步到 URL，浏览器返回时自动恢复，链接也可分享
   const [searchParams, setSearchParams] = useSearchParams()
@@ -110,71 +142,42 @@ export default function LogsPage() {
   const sessionIdFilter = searchParams.get("sessionId") ?? ""
   const idFilter = searchParams.get("id") ?? ""
 
-  const patchParams = useCallback(
-    (patch: Record<string, string | number>) => {
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev)
-          for (const [k, v] of Object.entries(patch)) {
-            const s = String(v)
-            // 空串对每个参数都等于"没筛"：多选全取消后拼出来的正是空串，
-            // 于是这个参数从 URL 上消失（旧版是写回 "all" 哨兵值）
-            const isDefault =
-              s === "" || (k === "page" && s === "1") || (k === "pageSize" && s === "20")
-            if (isDefault) next.delete(k)
-            else next.set(k, s)
-          }
-          return next
-        },
-        { replace: true, state: location.state }
-      )
-    },
-    [setSearchParams, location.state]
-  )
-
-  /** 任一筛选变化都回到第 1 页——否则会停在一个可能已不存在的页码上。 */
-  const setFilter = useCallback(
-    (key: string, value: string) => patchParams({ [key]: value, page: 1 }),
-    [patchParams]
-  )
-
-  /**
-   * 多选维度上的一次勾选。
-   *
-   * 读写都发生在 `setSearchParams` 的函数式更新里，而不是"先读当前数组、
-   * 算好新串、再写回去"：连点两下复选框时，后者两次都基于同一份旧 URL 计算，
-   * 第二次会把第一次的结果覆盖掉——表现是"点了两下只选上了一个"。
-   */
-  const toggleMultiFilter = useCallback(
-    (key: LogsMultiKey, value: string) => {
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev)
-          return applyMultiFilter(next, key, toggleMulti(readMultiValue((k) => next.get(k), key), value))
-        },
-        { replace: true, state: location.state }
-      )
-    },
-    [setSearchParams, location.state]
-  )
-
-  const hasActiveFilter =
-    activeMultiCount(multiFilter) > 0 ||
-    traceIdFilter !== "" ||
-    sessionIdFilter !== "" ||
-    idFilter !== ""
-
-  const clearFilters = useCallback(() => {
-    setSearchParams(new URLSearchParams(), { replace: true, state: location.state })
-  }, [setSearchParams, location.state])
+  const navigation = { replace: true, state: location.state }
+  const updateParams = (update: (next: URLSearchParams) => void) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      update(next)
+      return next
+    }, navigation)
+  }
+  const patchParams = (patch: Record<string, string | number>) => {
+    updateParams((next) => {
+      for (const [key, value] of Object.entries(patch)) {
+        const text = String(value)
+        if (!text || (key === "page" && text === "1") || (key === "pageSize" && text === "20")) {
+          next.delete(key)
+        } else {
+          next.set(key, text)
+        }
+      }
+    })
+  }
+  const toggleMultiFilter = (key: LogsMultiKey, value: string) => {
+    updateParams((next) => {
+      const current = readMultiValue((k) => next.get(k), key)
+      applyMultiFilter(next, key, toggleMulti(current, value))
+    })
+  }
+  const clearFilters = () => setSearchParams(new URLSearchParams(), navigation)
+  const hasActiveFilter = activeMultiCount(multiFilter) > 0 || !!(traceIdFilter || sessionIdFilter || idFilter)
 
   const [detailLog, setDetailLog] = useState<ChatLog | null>(null)
 
   const [cleanType, setCleanType] = useState<"count" | "days">("count")
   const [cleanValue, setCleanValue] = useState("1000")
-  const [isCleanDialogOpen, setIsCleanDialogOpen] = useState(false)
-  const [cleanLoading, setCleanLoading] = useState(false)
-  const [cleanFailed, setCleanFailed] = useState(false)
+  const [cleanPhase, setCleanPhase] = useState<"closed" | "editing" | "saving" | "failed">("closed")
+  const cleanLoading = cleanPhase === "saving"
+  const cleanLabel = (type: typeof cleanType) => t(type === "count" ? "clean.by_count" : "clean.by_days")
   const retention = /^[1-9][0-9]*$/.test(cleanValue) ? Number(cleanValue) : NaN
   const retentionLimit = cleanType === "days" ? 365000 : Number.MAX_SAFE_INTEGER
   const validRetention = Number.isSafeInteger(retention) && retention <= retentionLimit
@@ -189,28 +192,13 @@ export default function LogsPage() {
   // 自动刷新档位与可见列落 localStorage：三页共用一份偏好，刷新页面后仍在
   const [uiPrefs, setUiPrefs] = useState(() => readUiPrefs())
   const refreshSec = refreshSecFor(uiPrefs, "logs", LOGS_REFRESH_SECONDS)
+  const columnIds = uiPrefs.logsColumns.length ? uiPrefs.logsColumns : LOG_DEFAULT_VISIBLE_IDS
   const cols = useMemo(() => visibleColumns(uiPrefs.logsColumns), [uiPrefs.logsColumns])
 
   const setPref = (next: UiPrefs) => {
     setUiPrefs(next)
     writeUiPrefs(next)
   }
-
-  const fetchOptions = useCallback(async () => {
-    // 筛选下拉的选项来源与日志本身无关，失败只影响可选范围，不阻断列表
-    const [p, m, pm, a, tpl] = await Promise.allSettled([
-      getProviders(),
-      getModelOptions(),
-      getObservedProviderModels(),
-      getAuthKeysList(),
-      getProviderTemplates(),
-    ])
-    if (p.status === "fulfilled") setProviders(p.value)
-    if (m.status === "fulfilled") setModels(m.value)
-    if (pm.status === "fulfilled") setProviderModels(pm.value)
-    if (a.status === "fulfilled") setAuthKeys(a.value)
-    if (tpl.status === "fulfilled") setAvailableStyles(tpl.value.map((x) => x.type))
-  }, [])
 
   const analysisQuery = useMemo(() => {
     if (!analysis) return null
@@ -246,56 +234,33 @@ export default function LogsPage() {
     () => JSON.stringify([page, pageSize, logsFilters]),
     [page, pageSize, logsFilters]
   )
-
-  const fetchLogs = useCallback(
-    async (silent = false) => {
-      const requestId = ++requestIdRef.current
-      const keyAtStart = queryKey
-      if (!silent) setLoading(true)
-      try {
-        const result = await getLogs(page, pageSize, logsFilters)
-        if (requestIdRef.current !== requestId) return
-        setLogs(result.data)
-        setDetailLog((current) => current && (result.data.find((log) => log.ID === current.ID) ?? current))
-        setTotal(result.total)
-        setInflightTotal(result.inflight_total)
-        setPages(result.pages)
-        setLoadedQueryKey(keyAtStart)
-        setLoadError(null)
-        // 静默刷新（自动刷新）失败不落成页面上的错误：一次网络瞬断就把整页
-        // 换成失败态，比保留上一次的结果更打扰人。手动的取数失败则必须说出来。
-      } catch (err) {
-        if (requestIdRef.current !== requestId) return
-        if (!silent) {
-          setLoadError(err instanceof Error ? err.message : String(err))
-        }
-      } finally {
-        if (requestIdRef.current === requestId) setLoading(false)
-      }
-    },
-    [page, pageSize, logsFilters, queryKey]
-  )
-
-  useEffect(() => {
-    if (analysis) return
-    void fetchOptions()
-  }, [analysis, fetchOptions])
+  const fetchLogs = useCallback(async (silent = false) => {
+    const requestId = ++requestIdRef.current
+    if (!silent) setPageState((prev) => ({ ...prev, loading: true }))
+    try {
+      const result = await getLogs(page, pageSize, logsFilters)
+      if (requestIdRef.current !== requestId) return
+      setPageState({ result, queryKey, loading: false, error: null })
+      setDetailLog((current) => current && (result.data.find((log) => log.ID === current.ID) ?? current))
+    } catch (err) {
+      if (requestIdRef.current !== requestId) return
+      const message = err instanceof Error ? err.message : String(err)
+      setPageState((prev) => ({ ...prev, loading: false, error: silent ? prev.error : message }))
+    }
+  }, [page, pageSize, logsFilters, queryKey])
 
   useEffect(() => {
     void fetchLogs()
+    return () => {
+      requestIdRef.current += 1
+    }
   }, [fetchLogs])
 
-  useEffect(() => () => {
-    requestIdRef.current += 1
-  }, [])
+  useAutoRefresh(refreshSec, () => void fetchLogs(true))
 
-  // 自动刷新走静默取数：不闪骨架、失败不落错误条
-  useAutoRefresh(refreshSec, () => {
-    void fetchLogs(true)
-  })
-
-  const isCurrentPage = loadedQueryKey === queryKey && loadError === null
+  const isCurrentPage = pageState.queryKey === queryKey && loadError === null
   const freshLogs = isCurrentPage ? logs : []
+  const emptyPage = !loading && logs.length === 0
   const runningShown = freshLogs.filter((log) => log.Status === "running").length
   const runningTotal = inflightTotal ?? runningShown
   const selectableLogs = freshLogs.filter((log) => log.Status === "success")
@@ -323,19 +288,16 @@ export default function LogsPage() {
   const handleCleanLogs = async () => {
     if (!validRetention || cleanLoading) return
 
-    setCleanFailed(false)
-    setCleanLoading(true)
+    setCleanPhase("saving")
     try {
       const result = await cleanLogs({ type: cleanType, value: retention })
       toast.success(t("clean.success", { count: result.deleted_count }))
-      setIsCleanDialogOpen(false)
+      setCleanPhase("closed")
       if (result.deleted_count > 0) setSelected(new Map())
       if (page > 1 && result.deleted_count > 0) patchParams({ page: 1 })
       else void fetchLogs()
     } catch {
-      setCleanFailed(true)
-    } finally {
-      setCleanLoading(false)
+      setCleanPhase("failed")
     }
   }
 
@@ -347,14 +309,29 @@ export default function LogsPage() {
       .map((field) => [field, analysis.filter[field].join(", ")] as const)
   }, [analysis])
 
-  const backToAnalysis = () => {
-    if (!analysis) return
-    navigate("/analytics", { state: { analysis } })
+  const renderMetric = (kind: NonNullable<LogColumn["kind"]>, log: ChatLog) => {
+    if (kind === "role") return t(log.Backup ? "role.backup" : "role.primary")
+    if (kind === "status") {
+      const status = STATUS_VALUES.find((s) => s === log.Status) ?? "unknown"
+      return <StatusMark status={log.Status} label={t(`common:status.${status}`)} />
+    }
+    const rate = cacheRate(log)
+    if (rate === null) {
+      return (
+        <span className="text-muted-foreground">
+          {log.prompt_tokens > 0 ? t("table.cache_unreported") : "—"}
+        </span>
+      )
+    }
+    return t("table.cache_value", {
+      percent: rate.toFixed(0),
+      tokens: compactNumber(log.prompt_tokens_details?.cached_tokens ?? 0),
+    })
   }
+
   const exitAnalysisScope = () => {
     navigate("/logs", { replace: true, state: null })
   }
-
 
   /**
    * 一个多选筛选维度。
@@ -363,12 +340,15 @@ export default function LogsPage() {
    * 触发器上的无障碍名字带上已选计数：`getByRole("button", {name})` 因此能
    * 区分"供应商"和"供应商（已选 2 个）"，读屏用户也听得到筛了几项。
    */
-  const renderFilter = (field: LogsMultiKey, label: string, options: FilterOption[]) => {
+  const renderFilter = (field: LogsMultiKey, label: string) => {
     const selected = multiFilter[field]
+    const choices = field === "status"
+      ? STATUS_VALUES.map((value) => ({ value, label: t(`common:status.${value}`) }))
+      : options[field] ?? []
     return (
       <MultiSelectFilter
         label={label}
-        options={options}
+        options={choices}
         selected={selected}
         onToggle={(value) => toggleMultiFilter(field, value)}
         emptyText={t("filters.empty")}
@@ -394,7 +374,7 @@ export default function LogsPage() {
             <Input
               placeholder={placeholder}
               value={value}
-              onChange={(e) => setFilter(field, e.target.value)}
+              onChange={(e) => patchParams({ [field]: e.target.value, page: 1 })}
               className={cn("h-(--control-sm) pl-7.5 text-xs", field === "id" ? "w-40" : "w-44")}
             />
           </div>
@@ -413,7 +393,13 @@ export default function LogsPage() {
               {t("layout:drilldown.note")}
             </span>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
-              <Button type="button" variant="outline" size="sm" className="gap-1.5 text-xs" onClick={backToAnalysis}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1.5 text-xs"
+                onClick={() => navigate("/analytics", { state: { analysis } })}
+              >
                 <ArrowLeft className="size-3.5" aria-hidden="true" />
                 {t("layout:drilldown.backToAnalytics")}
               </Button>
@@ -462,26 +448,12 @@ export default function LogsPage() {
               模型是真正发给上游的 id（取自历史日志）。同名可跨提供商，
               两者的取值集合不同源，混在一个下拉里就会筛到对不上的东西。
             */}
-            {renderFilter("requestName", t("filters.request_name"),
-              models.map((m) => ({ value: m.Name, label: m.Name }))
-            )}
-            {renderFilter("providerModel", t("filters.provider_model"),
-              providerModels.map((m) => ({ value: m, label: m }))
-            )}
-            {renderFilter("authKey", t("filters.project"),
-              authKeys.map((k) => ({ value: String(k.id), label: k.name }))
-            )}
-            {renderFilter("status", t("filters.status"), [
-              { value: "success", label: t("common:status.success") },
-              { value: "running", label: t("common:status.running") },
-              { value: "error", label: t("common:status.error") },
-            ])}
-            {renderFilter("style", t("filters.type"),
-              availableStyles.map((s) => ({ value: s, label: s }))
-            )}
-            {renderFilter("providerName", t("filters.provider"),
-              providers.map((p) => ({ value: p.Name, label: p.Name }))
-            )}
+            {renderFilter("requestName", t("filters.request_name"))}
+            {renderFilter("providerModel", t("filters.provider_model"))}
+            {renderFilter("authKey", t("filters.project"))}
+            {renderFilter("status", t("filters.status"))}
+            {renderFilter("style", t("filters.type"))}
+            {renderFilter("providerName", t("filters.provider"))}
           </>
         )}
 
@@ -512,20 +484,14 @@ export default function LogsPage() {
               </div>
               <div className="space-y-1.5">
                 {LOG_COLUMNS.filter((c) => !c.always && c.labelKey).map((c) => {
-                  const checked = uiPrefs.logsColumns.length === 0
-                    ? c.defaultVisible === true
-                    : uiPrefs.logsColumns.includes(c.id)
                   return (
                     <label key={c.id} className="flex items-center gap-1.5 text-sm cursor-pointer">
                       <Checkbox
-                        checked={checked}
+                        checked={columnIds.includes(c.id)}
                         onCheckedChange={(v) => {
-                          const current = uiPrefs.logsColumns.length === 0
-                            ? LOG_DEFAULT_VISIBLE_IDS
-                            : uiPrefs.logsColumns
                           const next = v
-                            ? [...current, c.id]
-                            : current.filter((id) => id !== c.id)
+                            ? [...columnIds, c.id]
+                            : columnIds.filter((id) => id !== c.id)
                           setPref(withLogsColumns(uiPrefs, next, LOG_TOGGLEABLE_IDS))
                         }}
                       />
@@ -556,10 +522,7 @@ export default function LogsPage() {
           </Button>
           {!analysis && (
             <Button
-              onClick={() => {
-                setCleanFailed(false)
-                setIsCleanDialogOpen(true)
-              }}
+              onClick={() => setCleanPhase("editing")}
               variant="outline"
               size="icon"
               className="size-(--control-sm)"
@@ -654,6 +617,7 @@ export default function LogsPage() {
             <TableBody>
               {logs.map((log) => {
                 const isSelected = selected.has(log.ID)
+                const canViewIO = canViewChatIO(log)
                 return (
                   <TableRow
                     key={log.ID}
@@ -680,45 +644,24 @@ export default function LogsPage() {
                             <RowActions compact>
                               <ActionButton action="detail" label={t("detail.title", { id: log.ID })}
                                 hint={t("table.detail")} onClick={() => setDetailLog(log)} />
-                              <ActionButton action="io" label={t("table.view_io")} disabled={!canViewChatIO(log)}
-                                hint={canViewChatIO(log) ? t("table.view_io") : t("table.io_unavailable")}
-                                onClick={() => navigate(`/logs/${log.ID}/chat-io`)} />
+                              <ActionButton action="io" label={t("table.view_io")} disabled={!canViewIO}
+                                hint={canViewIO ? t("table.view_io") : t("table.io_unavailable")}
+                                onClick={() => navigate(logDetailPath(log.ID))} />
                               {log.TraceID && <PrivacyButton target={{ kind: 'trace', name: log.TraceID }} />}
                             </RowActions>
+                          </TableCell>
+                        )
+                      }
+                      if (col.kind) {
+                        return (
+                          <TableCell key={col.id} className={cn(col.cellClass)}>
+                            {renderMetric(col.kind, log)}
                           </TableCell>
                         )
                       }
                       const value = col.value?.(log) ?? ""
                       const titleAttr = col.cellClass?.includes("truncate") ? value || undefined : undefined
                       const wrapsLong = col.id === "request_name" || col.id === "user_agent"
-                      if (col.kind === "status") {
-                        return (
-                          <TableCell key={col.id} className={cn(col.cellClass)}>
-                            <StatusMark status={log.Status} label={t(`common:status.${statusKey(log.Status)}` as never)} />
-                          </TableCell>
-                        )
-                      }
-                      if (col.kind === "cache") {
-                        const rate = cacheRate(log)
-                        return (
-                          <TableCell key={col.id} className={cn(col.cellClass)}>
-                            {rate === null ? (
-                              <span className="text-muted-foreground">
-                                {log.prompt_tokens > 0 ? t("table.cache_unreported") : "—"}
-                              </span>
-                            ) : (
-                              t("table.cache_value", { percent: rate.toFixed(0), tokens: compactNumber(log.prompt_tokens_details?.cached_tokens ?? 0) })
-                            )}
-                          </TableCell>
-                        )
-                      }
-                      if (col.kind === "role") {
-                        return (
-                          <TableCell key={col.id} className={cn(col.cellClass)}>
-                            {t(log.Backup ? "role.backup" : "role.primary")}
-                          </TableCell>
-                        )
-                      }
                       return (
                         <TableCell
                           key={col.id}
@@ -740,7 +683,7 @@ export default function LogsPage() {
               {t("loading")}
             </div>
           )}
-          {!loading && loadError && logs.length === 0 && (
+          {emptyPage && loadError && (
             /* 失败用失败态而不是空态：空态那句"暂无请求日志"是关于服务端事实的
                断言，不该由一次失败的请求替它说 */
             <ErrorState
@@ -750,7 +693,7 @@ export default function LogsPage() {
               onRetry={() => void fetchLogs()}
             />
           )}
-          {!loading && !loadError && logs.length === 0 && (
+          {emptyPage && !loadError && (
             <div className="flex flex-col items-center gap-1.5 p-(--space-page) text-center">
               <p className="text-sm font-medium">{t("no_data")}</p>
               {(analysis || hasActiveFilter) && (
@@ -820,7 +763,12 @@ export default function LogsPage() {
 
       <LogDetailSheet log={detailLog} peers={freshLogs} onClose={() => setDetailLog(null)} />
 
-      <Dialog open={isCleanDialogOpen} onOpenChange={(open) => !cleanLoading && setIsCleanDialogOpen(open)}>
+      <Dialog
+        open={cleanPhase !== "closed"}
+        onOpenChange={(open) => {
+          if (!cleanLoading) setCleanPhase(open ? "editing" : "closed")
+        }}
+      >
         <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("clean.title")}</DialogTitle>
@@ -837,12 +785,12 @@ export default function LogsPage() {
                   size="sm"
                   className="flex-1 border dark:border-input"
                   onClick={() => {
-                    setCleanFailed(false)
+                    setCleanPhase("editing")
                     setCleanType(type)
                     setCleanValue(type === "count" ? "1000" : "30")
                   }}
                 >
-                  {type === "count" ? t("clean.by_count") : t("clean.by_days")}
+                  {cleanLabel(type)}
                 </Button>
               ))}
             </div>
@@ -851,10 +799,10 @@ export default function LogsPage() {
                 inputMode="numeric"
                 disabled={cleanLoading}
                 aria-invalid={!validRetention}
-                aria-label={cleanType === "count" ? t("clean.by_count") : t("clean.by_days")}
+                aria-label={cleanLabel(cleanType)}
                 value={cleanValue}
                 onChange={(e) => {
-                  setCleanFailed(false)
+                  setCleanPhase("editing")
                   setCleanValue(e.target.value)
                 }}
                 placeholder={cleanType === "count" ? t("clean.count_placeholder") : t("clean.days_placeholder")}
@@ -868,10 +816,10 @@ export default function LogsPage() {
                 ? t(cleanType === "count" ? "clean.keep_count" : "clean.keep_days", { value: cleanValue })
                 : t("clean.invalid", { max: retentionLimit })}
             </p>
-            {cleanFailed && <p role="alert" className="text-sm text-status-critical-ink">{t("clean.failed")}</p>}
+            {cleanPhase === "failed" && <p role="alert" className="text-sm text-status-critical-ink">{t("clean.failed")}</p>}
           </div>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" disabled={cleanLoading} onClick={() => setIsCleanDialogOpen(false)}>
+            <Button variant="outline" disabled={cleanLoading} onClick={() => setCleanPhase("closed")}>
               {t("clean.cancel")}
             </Button>
             <Button

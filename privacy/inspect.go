@@ -1,7 +1,6 @@
 package privacy
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -65,14 +64,19 @@ type patch struct {
 	value      []byte
 }
 
-func apply(raw []byte, edits []patch) ([]byte, error) {
-	if len(edits) == 0 {
-		return raw, nil
-	}
+func patchedSize(raw []byte, edits []patch) int {
 	size := len(raw)
 	for _, m := range edits {
 		size += len(m.value) - (m.end - m.start)
 	}
+	return size
+}
+
+func apply(raw []byte, edits []patch) ([]byte, error) {
+	if len(edits) == 0 {
+		return raw, nil
+	}
+	size := patchedSize(raw, edits)
 	if size > maxBody || size < 0 {
 		return nil, Limit
 	}
@@ -93,80 +97,79 @@ func apply(raw []byte, edits []patch) ([]byte, error) {
 // response processing are separately cloned, including dictionary keys.
 func view(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
 func (s *scanner) tag(m match, v string) (string, error) {
-	kind := m.kind
-	p := s.plan
-	tag := "[REDACTED]"
-	if !s.projection && !s.recheck {
-		if p.propagate[v] == "MIXED" {
-			kind, m.exact = "MIXED", 0
-		}
-		if p.values == nil {
-			rand.Read(p.salt[:])
-			p.values = make(map[string]secret)
-			p.known = make(map[string]string)
-		}
-		if existing := p.known[v]; existing != "" {
-			tag = existing
-			prev := p.values[tag]
-			v = prev.Value
-			if prev.Kind != kind || (!s.knownOnly && prev.exact != m.exact) {
-				if prev.Kind != kind {
-					prev.Kind = "MIXED"
-				}
-				// Propagating a known value is not a new classification.
-				if !s.knownOnly {
-					prev.exact = prev.exact.combine(m.exact)
-				}
-				p.values[tag] = prev
+	if s.projection || s.recheck {
+		return "[REDACTED]", nil
+	}
+	p, kind := s.plan, m.kind
+	if p.propagate[v] == "MIXED" {
+		kind, m.exact = "MIXED", 0
+	}
+	if p.values == nil {
+		rand.Read(p.salt[:])
+		p.values = make(map[string]secret)
+		p.known = make(map[string]string)
+	}
+	tag := p.known[v]
+	if tag != "" {
+		prev := p.values[tag]
+		v = prev.Value
+		if prev.Kind != kind || (!s.knownOnly && prev.exact != m.exact) {
+			if prev.Kind != kind {
+				prev.Kind = "MIXED"
 			}
+			// Propagating a known value is not a new classification.
+			if !s.knownOnly {
+				prev.exact = prev.exact.combine(m.exact)
+			}
+			p.values[tag] = prev
+		}
+	} else {
+		exact := m.exact
+		// A value assembled by overlapping propagation matches is not a
+		// single recognized credential class.
+		if s.knownOnly && p.propagate[v] == "" {
+			kind = "MIXED"
+			exact = 0
+		}
+		p.size += len(v)
+		if p.size > 1<<20 || len(p.values) >= 4096 {
+			return "", Limit
+		}
+		// Reuse only within this scan. Reset retains the per-request
+		// key, but discards all bytes of the previous message.
+		if s.tagMAC == nil {
+			s.tagMAC = hmac.New(sha256.New, p.salt[:])
 		} else {
-			exact := m.exact
-			// A value assembled by overlapping propagation matches is not a
-			// single recognized credential class.
-			if s.knownOnly && p.known[v] == "" && p.propagate[v] == "" {
-				kind = "MIXED"
-				exact = 0
-			}
-			p.size += len(v)
-			if p.size > 1<<20 || len(p.values) >= 4096 {
-				return "", Limit
-			}
-			// Reuse only within this scan. Reset retains the per-request
-			// key, but discards all bytes of the previous message.
-			if s.tagMAC == nil {
-				s.tagMAC = hmac.New(sha256.New, p.salt[:])
-			} else {
-				s.tagMAC.Reset()
-			}
-			mac := s.tagMAC
-			mac.Write([]byte(kind))
-			mac.Write([]byte{0})
-			mac.Write([]byte(v))
-			// Encode directly into a stack buffer, avoiding the intermediate
-			// byte slice and string allocated by EncodeToString.
-			var encoded [22]byte
-			base64.RawURLEncoding.Encode(encoded[:], mac.Sum(nil)[:16])
-			tag = Prefix + kind + ":" + string(encoded[:]) + "]]"
-			if _, exists := p.values[tag]; exists {
-				return "", Unavailable
-			}
-			v = strings.Clone(v)
-			p.values[tag] = secret{Value: v, Kind: kind, exact: exact}
-			p.known[v] = tag
+			s.tagMAC.Reset()
 		}
-		// An overlap can create a new literal on the propagation pass. It
-		// must not become an unbounded substring on subsequent fields.
-		if !s.knownOnly || m.focused {
-			p.recordCopyScope(v, m.focused)
+		mac := s.tagMAC
+		mac.Write([]byte(kind))
+		mac.Write([]byte{0})
+		mac.Write([]byte(v))
+		// Encode directly into a stack buffer, avoiding the intermediate
+		// byte slice and string allocated by EncodeToString.
+		var encoded [22]byte
+		base64.RawURLEncoding.Encode(encoded[:], mac.Sum(nil)[:16])
+		tag = Prefix + kind + ":" + string(encoded[:]) + "]]"
+		if _, exists := p.values[tag]; exists {
+			return "", Unavailable
 		}
-		p.Masked++
-		if p.preview != nil {
-			origin := "parsed"
-			if s.knownOnly {
-				origin = "copy"
-			}
-			p.preview.change(s.auditPath, kind, origin)
+		v = strings.Clone(v)
+		p.values[tag] = secret{Value: v, Kind: kind, exact: exact}
+		p.known[v] = tag
+	}
+	// An overlap can create a new literal on the propagation pass. It
+	// must not become an unbounded substring on subsequent fields.
+	if !s.knownOnly || m.focused {
+		p.recordCopyScope(v, m.focused)
+	}
+	p.Masked++
+	if p.preview != nil {
+		origin := "parsed"
+		if s.knownOnly {
+			origin = "copy"
 		}
+		p.preview.change(s.auditPath, kind, origin)
 	}
 	return tag, nil
 }
@@ -224,25 +227,43 @@ func sortPatches(edits []patch) error {
 	}
 	return nil
 }
-func (s *scanner) replace(text string) (string, error) {
-	h := s.hits
+func (s *scanner) takeSpans(text string) []match {
+	spans := mergeHits(s.hits, s, text)
 	s.hits = nil
-	if len(h) == 0 {
-		return text, nil
+	return spans
+}
+
+// A cross-block match emits its tag only where it starts. Keep the span
+// pending until the last block it covers, including empty blocks in between.
+func (s *scanner) replacePart(text string, start, end int, spans *[]match) (string, error) {
+	if len(*spans) == 0 || (*spans)[0].start >= end {
+		return text[start:end], nil
 	}
 	var out strings.Builder
-	pos := 0
-	for _, m := range mergeHits(h, s, text) {
-		out.WriteString(text[pos:m.start])
-		tag, err := s.tag(m, text[m.start:m.end])
-		if err != nil {
-			return "", err
+	pos := start
+	for len(*spans) > 0 && (*spans)[0].start < end {
+		m := (*spans)[0]
+		if m.start >= start {
+			out.WriteString(text[pos:m.start])
+			tag, err := s.tag(m, text[m.start:m.end])
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(tag)
 		}
-		out.WriteString(tag)
+		if m.end > end {
+			return out.String(), nil
+		}
 		pos = m.end
+		*spans = (*spans)[1:]
 	}
-	out.WriteString(text[pos:])
+	out.WriteString(text[pos:end])
 	return out.String(), nil
+}
+
+func stringPatch(v gjson.Result, text string) patch {
+	encoded, _ := json.Marshal(text)
+	return patch{v.Index, v.Index + len(v.Raw), encoded}
 }
 
 // Preserve offsets in the original string, even after skipping an existing
@@ -250,9 +271,13 @@ func (s *scanner) replace(text string) (string, error) {
 func (s *scanner) scanText(text, key string) error {
 	s.auditField++
 	s.auditKey = key == "@key"
+	if s.knownOnly || len(text) < 512 {
+		return s.scanField(text, key)
+	}
 	// Reuse only a proven negative, within this one walk and at the same
 	// candidate budget. Never skip propagation or path-dependent exceptions.
-	if !s.knownOnly && len(text) >= 512 && s.count == s.cleanCount && key == s.cleanKey && s.cleanText == text {
+	current := cleanScalar{text, key, s.count}
+	if s.clean == current {
 		if s.ctx.Err() != nil {
 			return Unavailable
 		}
@@ -261,10 +286,9 @@ func (s *scanner) scanText(text, key string) error {
 		}
 		return nil
 	}
-	before := s.count
 	err := s.scanField(text, key)
-	if err == nil && !s.knownOnly && len(text) >= 512 && before == s.count && s.cacheableRules() {
-		s.cleanText, s.cleanKey, s.cleanCount = text, key, before
+	if err == nil && current.count == s.count && s.cacheableRules() {
+		s.clean = current
 	}
 	return err
 }
@@ -349,7 +373,8 @@ func (s *scanner) text(text, key string, immutable bool) (string, error) {
 	if immutable && len(s.hits) > 0 {
 		return "", s.reject("immutable")
 	}
-	return s.replace(text)
+	spans := s.takeSpans(text)
+	return s.replacePart(text, 0, len(text), &spans)
 }
 
 // Inspect is called before route resolution. Only an exact marker emitted by
@@ -366,15 +391,28 @@ func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte,
 		}
 	}
 	s := scanner{ctx: ctx, plan: p}
+	return s.transform(raw)
+}
+
+func (p *Plan) hasCopies() bool {
+	return len(p.known) > 0 || len(p.propagate) > 0
+}
+
+func (s *scanner) transform(raw []byte) ([]byte, error) {
 	out, err := s.document(raw, 0)
 	if err != nil {
 		return nil, err
 	}
-	if len(p.known) > 0 || len(p.propagate) > 0 {
-		s.knownOnly = true
-		out, err = s.document(out, 0)
+	p := s.plan
+	if s.projection {
+		s.knownOnly = len(p.sensitive) > 0
+	} else {
+		s.knownOnly = p.hasCopies()
 	}
-	return out, err
+	if !s.knownOnly {
+		return out, nil
+	}
+	return s.document(out, 0)
 }
 
 // SnapshotPreflight returns a one-shot reset for the next provider. Recheck
@@ -405,18 +443,11 @@ func (p *Plan) RecheckConvertedChat(ctx context.Context, raw []byte, domain stri
 func (p *Plan) recheck(ctx context.Context, raw []byte, domain string, association uint, model string, convertedChat bool) ([]byte, error) {
 	s := scanner{ctx: ctx, plan: p, recheck: true, convertedChat: convertedChat}
 	before := p.Route
-	b, err := s.document(raw, 0)
-	if err != nil {
-		return nil, err
-	}
 	// A translator or extra_body can repeat a context-dependent secret in
 	// an otherwise innocuous field. Never grant such copies reverse authority.
-	if len(p.known) > 0 || len(p.propagate) > 0 {
-		s.knownOnly = true
-		b, err = s.document(b, 0)
-		if err != nil {
-			return nil, err
-		}
+	b, err := s.transform(raw)
+	if err != nil {
+		return nil, err
 	}
 	if !p.Permits(domain, association) || before != p.Route && p.Route != model {
 		return nil, Unavailable
@@ -456,13 +487,8 @@ func (p *Plan) project(ctx context.Context, b []byte) ([]byte, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	out, err := s.document(b, 0)
-	if err != nil || len(s.plan.sensitive) == 0 {
-		return out, err
-	}
-	s.knownOnly = true
-	out, err = s.document(out, 0)
-	if err == nil {
+	out, err := s.transform(b)
+	if err == nil && s.knownOnly {
 		// Publish only after both passes succeed. A later response can
 		// repeat a display-only value without its original context.
 		p.displayValues = s.plan.sensitive
@@ -474,51 +500,50 @@ func (p *Plan) union(target string) *Plan {
 	if dest == nil {
 		return nil
 	}
-	src := p.policies
-	next := Plan{Profile: p.Profile, Engine: p.Engine, Key: p.Key, Trace: p.Trace, Route: p.Route, policies: slices.Clone(src), Enforce: p.Enforce || dest.Enforce, Store: p.Store, OCR: p.OCR, RestoreText: p.RestoreText}
-
+	merge := func(src, added []*compiled) []*compiled {
+		out := slices.Clone(src)
+		for _, rule := range added {
+			if !slices.Contains(src, rule) {
+				out = append(out, rule)
+			}
+		}
+		return out
+	}
+	dest.Profile, dest.Trace, dest.Route = p.Profile, p.Trace, p.Route
+	dest.policies = merge(p.policies, dest.policies)
+	dest.conditional = merge(p.conditional, dest.conditional)
+	dest.scoped = p.scoped || dest.scoped
+	dest.Enforce = p.Enforce || dest.Enforce
+	dest.Store = p.Store && dest.Store
+	dest.OCR = p.OCR && dest.OCR
+	dest.RestoreText = p.RestoreText && dest.RestoreText
 	if p.preview != nil {
-		next.preview = new(previewTrace)
+		dest.preview = new(previewTrace)
 	}
-	for _, policy := range dest.policies {
-		if !slices.Contains(src, policy) {
-			next.policies = append(next.policies, policy)
-		}
-	}
-	next.conditional = slices.Clone(p.conditional)
-	for _, rule := range dest.conditional {
-		if !slices.Contains(p.conditional, rule) {
-			next.conditional = append(next.conditional, rule)
-		}
-	}
-	next.scoped = p.scoped || dest.scoped
-	next.Store = next.Store && dest.Store
-	next.OCR = next.OCR && dest.OCR
-	next.RestoreText = next.RestoreText && dest.RestoreText
-
-	return &next
+	return dest
 }
 
 // A plain sample is one scalar. As in Inspect, propagate only through the
 // gaps between verified request markers, before building the display view.
-func (p *Plan) inspectPreviewText(ctx context.Context, text string) error {
-	s := scanner{ctx: ctx, plan: p}
+func (s *scanner) sample(text string) (string, error) {
 	out, err := s.text(text, "", false)
-	if err == nil && (len(p.known) > 0 || len(p.propagate) > 0) {
-		s.knownOnly = true
-		_, err = s.text(out, "", false)
+	if err != nil || !s.projection && !s.plan.hasCopies() {
+		return out, err
 	}
-	return err
+	s.knownOnly = true
+	return s.text(out, "", false)
 }
 
 func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
 	p.preview = new(previewTrace)
-	if err := p.inspectPreviewText(ctx, text); err != nil {
+	s := scanner{ctx: ctx, plan: p}
+	if _, err := s.sample(text); err != nil {
 		return "", err
 	}
 	if p.Route != "" {
 		if next := p.union(p.Route); next != nil {
-			err := next.inspectPreviewText(ctx, text)
+			s = scanner{ctx: ctx, plan: next}
+			_, err := s.sample(text)
 			*p = *next
 			if err != nil {
 				return "", err
@@ -528,18 +553,29 @@ func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
 	if p.Partial {
 		return "", nil
 	}
-	safe := p.displayScanner(ctx)
-	out, err := safe.text(text, "", false)
-	if err == nil {
-		safe.knownOnly = true
-		out, err = safe.text(out, "", false)
-	}
+	out, err := p.displayScanner(ctx).sample(text)
 	if err != nil && ctx.Err() == nil {
 		p.Store = false
 		return "", nil
 	}
 	return out, err
 }
+func nextTag(text string) (int, string) {
+	for pos := 0; pos < len(text); {
+		i := strings.Index(text[pos:], Prefix)
+		if i < 0 {
+			break
+		}
+		start := pos + i
+		window := text[start:min(len(text), start+maxTagScan)]
+		if end := strings.Index(window, "]]"); end >= 0 {
+			return start, window[:end+2]
+		}
+		pos = start + len(Prefix)
+	}
+	return 0, ""
+}
+
 func (p *Plan) Activate(sent []byte) {
 	p.Attempts++
 	p.active = nil
@@ -547,20 +583,16 @@ func (p *Plan) Activate(sent []byte) {
 		return
 	}
 	p.active = make(map[string]secret, len(p.values))
-	for len(sent) > 0 {
-		i := bytes.Index(sent, []byte(Prefix))
-		if i < 0 {
-			break
+	text := view(sent)
+	for {
+		start, tag := nextTag(text)
+		if tag == "" {
+			return
 		}
-		sent = sent[i:]
-		j := bytes.Index(sent[:min(len(sent), maxTagScan)], []byte("]]"))
-		if j > 0 {
-			tag := view(sent[:j+2])
-			if v, ok := p.values[tag]; ok {
-				p.active[strings.Clone(tag)] = v
-			}
+		if v, ok := p.values[tag]; ok {
+			p.active[strings.Clone(tag)] = v
 		}
-		sent = sent[len(Prefix):]
+		text = text[start+len(Prefix):]
 	}
 }
 func (p *Plan) Restricted() bool { return len(p.constraints) > 0 }
@@ -766,8 +798,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 		return err
 	}
 	if out != text {
-		b, _ := json.Marshal(out)
-		*edits = append(*edits, patch{v.Index, v.Index + len(v.Raw), b})
+		*edits = append(*edits, stringPatch(v, out))
 	}
 	return nil
 }
@@ -793,11 +824,12 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 	}
 	var err error
 	v.ForEach(func(_, x gjson.Result) bool {
+		plain := plainText(x)
 		if toolOutput {
 			// Only marked text-only arrays replaced a flattened Chat string.
 			// Mixed results must use the normal walker with the output key
 			// intact so individual JSON strings still get inspected.
-			if !plainText(x) {
+			if !plain {
 				marked = false
 				return false
 			}
@@ -807,7 +839,7 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 			err = Limit
 			return false
 		}
-		if plainText(x) {
+		if plain {
 			run++
 			joined = joined || run > 1
 		} else {
@@ -869,8 +901,7 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 			return true, err
 		}
 		s.blocks = nil
-		spans := mergeHits(s.hits, s, text)
-		s.hits = nil
+		spans := s.takeSpans(text)
 		if sealed && len(spans) != 0 {
 			return true, s.reject("immutable")
 		}
@@ -887,46 +918,19 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 					return false
 				}
 				if k.Str != "text" {
-					auditParent := s.auditPath
-					if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
-						s.auditPath = auditChild(auditParent, strconv.Itoa(n+i), true)
-					}
-					parent := s.path
-					if s.plan.scoped {
-						s.path = pointerChild(parent, strconv.Itoa(n+i))
-					}
+					parent, auditParent := s.enterPath(strconv.Itoa(n+i), true)
 					err = s.child(k.Str, val, k.Str, false, sealed, nested, depth+2, edits)
-					s.path = parent
-					s.auditPath = auditParent
+					s.path, s.auditPath = parent, auditParent
 					return err == nil
 				}
 				end := offset + len(val.Str)
-				var buf strings.Builder
-				pos := offset
-				changed := false
-				for len(spans) > 0 && spans[0].start < end {
-					m := spans[0]
-					changed = true
-					if m.start >= offset {
-						buf.WriteString(val.Str[pos-offset : m.start-offset])
-
-						tag, e := s.tag(m, text[m.start:m.end])
-						if e != nil {
-							err = e
-							return false
-						}
-						buf.WriteString(tag)
+				if len(spans) > 0 && spans[0].start < end {
+					out, e := s.replacePart(text, offset, end, &spans)
+					if e != nil {
+						err = e
+						return false
 					}
-					pos = min(end, m.end)
-					if m.end > end {
-						break
-					}
-					spans = spans[1:]
-				}
-				if changed {
-					buf.WriteString(val.Str[pos-offset:])
-					enc, _ := json.Marshal(buf.String())
-					*edits = append(*edits, patch{val.Index, val.Index + len(val.Raw), enc})
+					*edits = append(*edits, stringPatch(val, out))
 				}
 				offset = end
 				return true

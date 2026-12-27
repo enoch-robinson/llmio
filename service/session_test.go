@@ -236,6 +236,16 @@ func TestConversationRoot(t *testing.T) {
 			want: "退回到 messages",
 		},
 		{
+			name: "多种载荷共存时优先 messages，与字段顺序无关",
+			raw:  `{"contents":[{"parts":[{"text":"第三"}]}],"input":"第二","messages":[{"content":"第一"}]}`,
+			want: "第一",
+		},
+		{
+			name: "空白 input 回落到首条非空 parts",
+			raw:  `{"input":"  ","contents":[{}, {"parts":[{"text":"有效"}]}]}`,
+			want: "有效",
+		},
+		{
 			name: "gemini contents 无 parts",
 			raw:  `{"contents":[{"role":"user"}]}`,
 			want: "",
@@ -319,16 +329,10 @@ func TestRenderHeaderValueUuidIsFreshAndNonEmpty(t *testing.T) {
 }
 
 func TestRenderHeaderValueEmptySessionFallsBack(t *testing.T) {
-	// 已识别占位符但求值为空 → 回落随机值，保证上游不会收到空 header
-	got := renderHeaderValue("{{session}}", HeaderVars{Session: ""})
-	if !strings.HasPrefix(got, sessionKeyPrefix) {
-		t.Fatalf("renderHeaderValue() = %q, want 随机兜底", got)
-	}
-
-	// 纯空白渲染结果同样兜底
-	got = renderHeaderValue("{{session_id}}", HeaderVars{SessionID: ""})
-	if !strings.HasPrefix(got, sessionKeyPrefix) {
-		t.Fatalf("renderHeaderValue() = %q, want 随机兜底", got)
+	for _, value := range []string{"{{session}}", "{{session_id}}", " {{session}} "} {
+		if got := renderHeaderValue(value, HeaderVars{}); !strings.HasPrefix(got, sessionKeyPrefix) {
+			t.Errorf("renderHeaderValue(%q) = %q, want 随机兜底", value, got)
+		}
 	}
 }
 
@@ -419,9 +423,9 @@ func TestSessionHeaderSatisfiesStrictUpstream(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	call := func(t *testing.T, customHeaders map[string]string, vars HeaderVars) (int, string) {
+	call := func(t *testing.T, customHeaders map[string]string, session string, wantStatus int) string {
 		t.Helper()
-		header := BuildHeaders(http.Header{}, false, customHeaders, false, vars)
+		header := BuildHeaders(http.Header{}, false, customHeaders, false, HeaderVars{Session: session})
 		req, err := http.NewRequest(http.MethodPost, upstream.URL, strings.NewReader("{}"))
 		if err != nil {
 			t.Fatalf("new request: %v", err)
@@ -437,25 +441,20 @@ func TestSessionHeaderSatisfiesStrictUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read body: %v", err)
 		}
-		return res.StatusCode, string(body)
+		if res.StatusCode != wantStatus {
+			t.Fatalf("status = %d body=%s, want %d", res.StatusCode, body, wantStatus)
+		}
+		return header.Get(sessionHeader)
 	}
 
 	t.Run("未配置会话头时上游拒绝", func(t *testing.T) {
-		status, _ := call(t, map[string]string{}, HeaderVars{})
-		if status != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400（复现问题现象）", status)
-		}
+		call(t, map[string]string{}, "", http.StatusBadRequest)
 	})
 
 	t.Run("静态值可以通过但会话不区分", func(t *testing.T) {
 		static := map[string]string{sessionHeader: "llmio-fixed"}
-		status, _ := call(t, static, HeaderVars{})
-		if status != http.StatusOK {
-			t.Fatalf("status = %d, want 200", status)
-		}
-		// 静态值不随会话变化，这正是需要模板化的原因
-		first := BuildHeaders(http.Header{}, false, static, false, HeaderVars{}).Get(sessionHeader)
-		second := BuildHeaders(http.Header{}, false, static, false, HeaderVars{Session: "another"}).Get(sessionHeader)
+		first := call(t, static, "", http.StatusOK)
+		second := call(t, static, "another", http.StatusOK)
 		if first != second {
 			t.Errorf("静态值不应随会话变化: %q != %q", first, second)
 		}
@@ -467,14 +466,10 @@ func TestSessionHeaderSatisfiesStrictUpstream(t *testing.T) {
 		raw := []byte(`{"messages":[{"role":"user","content":"端到端对话"}]}`)
 		key := ResolveSessionKey(nil, "", "mock-model", 1, raw)
 
-		status, body := call(t, tmpl, HeaderVars{Session: key})
-		if status != http.StatusOK {
-			t.Fatalf("status = %d body=%s, want 200", status, body)
-		}
-		if got := BuildHeaders(http.Header{}, false, tmpl, false, HeaderVars{Session: key}).Get(sessionHeader); got != key {
+		if got := call(t, tmpl, key, http.StatusOK); got != key {
 			t.Errorf("session header = %q, want %q", got, key)
 		}
-		if other := BuildHeaders(http.Header{}, false, tmpl, false, HeaderVars{Session: "sess-2"}).Get(sessionHeader); other == key {
+		if other := call(t, tmpl, "sess-2", http.StatusOK); other == key {
 			t.Error("不同会话应得到不同的 header 值")
 		}
 	})

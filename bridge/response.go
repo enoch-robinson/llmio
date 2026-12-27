@@ -1,8 +1,10 @@
 package bridge
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -74,7 +76,7 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 		return nil, nil, fmt.Errorf("not a JSON chat completions response: %w", err)
 	}
 	if len(res.Error) > 0 && string(res.Error) != "null" {
-		return openAIErrorToAnthropic(res.Error)
+		return translateError(res.Error, ProtocolAnthropic)
 	}
 	if len(res.Choices) == 0 {
 		return nil, nil, fmt.Errorf("chat completions response has no choices")
@@ -85,14 +87,17 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 		// 请求侧已经拒了 n>1，走到这里说明上游自作主张多给了几份
 		notes = append(notes, NoteDroppedExtraChoices)
 	}
-	choice := pickOpenAIChoice(res.Choices)
+	choice := slices.MinFunc(res.Choices, func(a, b OpenAIChoice) int {
+		return cmp.Compare(a.Index, b.Index)
+	})
+	msg := choice.Message
 
-	content := make([]AnthropicBlock, 0, len(choice.Message.ToolCalls)+1)
-	text, parts, err := openAIContent(choice.Message.Content)
+	content := make([]AnthropicBlock, 0, len(msg.ToolCalls)+1)
+	text, parts, err := openAIContent(msg.Content)
 	if err != nil {
 		// 响应侧的 content 只可能是字符串、块数组或 null；真拿到别的形状（数字、
 		// 对象），原样当文本带过去也比丢掉整段回答强
-		text = string(choice.Message.Content)
+		text = string(msg.Content)
 		notes = append(notes, NoteUnparsableContent)
 	}
 	if parts != nil {
@@ -108,16 +113,16 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 		content = append(content, AnthropicBlock{Type: blockText, Text: text})
 	}
 	// OpenAI 的 refusal 是一段独立的拒绝文本，Anthropic 没有对应的块类型
-	if len(choice.Message.Refusal) > 0 && string(choice.Message.Refusal) != "null" && string(choice.Message.Refusal) != `""` {
+	if len(msg.Refusal) > 0 && string(msg.Refusal) != "null" && string(msg.Refusal) != `""` {
 		notes = append(notes, NoteDroppedRefusal)
 	}
 	// 推理内容要在这里记一笔：Anthropic 只有带签名的 thinking 块，签名给不出来。
 	// 流式那条路径（stream.go）一直是这么做的，非流式少记这一笔的话，同一个请求
 	// 流式与非流式会给出不同的账，谁也不知道该信哪个
-	if choice.Message.hasReasoning() {
+	if msg.hasReasoning() {
 		notes = append(notes, NoteDroppedReasoning)
 	}
-	for i, call := range choice.Message.ToolCalls {
+	for i, call := range msg.ToolCalls {
 		input, err := toolInput(call.Function.Arguments)
 		if err != nil {
 			// 请求侧解不出就拒绝；响应侧拒绝了等于把这次生成整个丢掉，只能落空 input 并
@@ -133,45 +138,29 @@ func OpenAIResponseToAnthropic(raw []byte) ([]byte, []Note, error) {
 		content = append(content, AnthropicBlock{Type: blockToolUse, ID: id, Name: call.Function.Name, Input: input})
 	}
 
-	stopReason := anthropicStopReason(choice.FinishReason, &notes)
-
 	out := AnthropicResponse{
-		ID:           anthropicMessageID(res.ID),
-		Type:         "message",
-		Role:         "assistant",
-		Model:        res.Model,
-		Content:      content,
-		StopReason:   stopReason,
-		StopSequence: nil,
-		Usage:        anthropicUsage(res.Usage),
+		ID:         anthropicMessageID(res.ID),
+		Type:       "message",
+		Role:       "assistant",
+		Model:      res.Model,
+		Content:    content,
+		StopReason: anthropicStopReason(choice.FinishReason, &notes),
+		Usage:      anthropicUsage(res.Usage),
 	}
-	body, _ := json.Marshal(out)
-	return body, dedupeNotes(notes), nil
-}
-
-// pickOpenAIChoice 取要转的那条候选。正常只有一条（请求侧拒了 n>1）；真有多条时取
-// index 最小的那条，而不是切片里的第一条——顺序不保证与 index 一致。
-func pickOpenAIChoice(choices []OpenAIChoice) OpenAIChoice {
-	best := choices[0]
-	for _, c := range choices[1:] {
-		if c.Index < best.Index {
-			best = c
-		}
-	}
-	return best
+	return translatedJSON(out, notes)
 }
 
 // textOfParts 把响应里的块数组拼成文本，非文本块被跳过。
 //
 // 响应侧与请求侧不同：这些块是模型刚吐出来的，无从拒绝，只能带上并记账。
 func textOfParts(parts []OpenAIContentPart) string {
-	out := ""
+	var out strings.Builder
 	for _, p := range parts {
 		if p.Type == "text" || p.Type == "input_text" {
-			out += p.Text
+			out.WriteString(p.Text)
 		}
 	}
-	return out
+	return out.String()
 }
 
 // anthropicStopReason 把 finish_reason 映射成 stop_reason。
@@ -221,13 +210,13 @@ func splitOpenAIUsage(prompt, completion, cached int64) *AnthropicUsage {
 // anthropicMessageID 给 Anthropic 的 id 换个前缀。id 是给客户端做日志关联用的，
 // 这里沿用上游的串，只把 OpenAI 的前缀换掉，方便对照排查。
 func anthropicMessageID(openaiID string) string {
-	if openaiID == "" {
-		return "msg_bridge"
-	}
 	return "msg_" + trimIDPrefix(openaiID)
 }
 
 func trimIDPrefix(id string) string {
+	if id == "" {
+		return "bridge"
+	}
 	for _, prefix := range []string{"chatcmpl-", "msg_"} {
 		if len(id) > len(prefix) && id[:len(prefix)] == prefix {
 			return id[len(prefix):]
@@ -247,16 +236,11 @@ func AnthropicResponseToOpenAI(raw []byte) ([]byte, []Note, error) {
 		return nil, nil, fmt.Errorf("not a JSON messages response: %w", err)
 	}
 	if res.Type == "error" {
-		return anthropicErrorToOpenAI(raw)
+		return translateError(raw, ProtocolOpenAI)
 	}
 
 	var notes []Note
 	texts, calls := anthropicContentToOpenAI(res.Content, &notes)
-
-	message := OpenAIMessage{Role: "assistant", ToolCalls: calls}
-	if len(texts) > 0 {
-		message.Content = stringJSON(strings.Join(texts, ""))
-	}
 
 	out := OpenAIResponse{
 		ID:      openAIChatID(res.ID),
@@ -264,14 +248,16 @@ func AnthropicResponseToOpenAI(raw []byte) ([]byte, []Note, error) {
 		Created: time.Now().Unix(),
 		Model:   res.Model,
 		Choices: []OpenAIChoice{{
-			Index:        0,
-			Message:      message,
+			Message: OpenAIMessage{
+				Role:      "assistant",
+				Content:   openAIContentJSON(texts, nil, &notes),
+				ToolCalls: calls,
+			},
 			FinishReason: openAIFinishReason(res.StopReason, &notes),
 		}},
 		Usage: openAIUsage(res.Usage),
 	}
-	body, _ := json.Marshal(out)
-	return body, dedupeNotes(notes), nil
+	return translatedJSON(out, notes)
 }
 
 // anthropicContentToOpenAI 把响应里的内容块拆成正文段与工具调用。
@@ -283,21 +269,13 @@ func anthropicContentToOpenAI(blocks []AnthropicBlock, notes *[]Note) ([]string,
 		case blockText:
 			texts = append(texts, b.Text)
 		case blockToolUse:
-			input := b.Input
-			if len(input) == 0 || string(input) == "null" {
-				// input 缺失或为空都不是合法 JSON 对象，OpenAI 侧要的是字符串
-				input = json.RawMessage(`{}`)
+			if len(b.Input) == 0 || string(b.Input) == "null" {
 				*notes = append(*notes, NoteUnparsableToolArguments)
 			}
-			id := b.ID
-			if id == "" {
-				id = fmt.Sprintf("call_bridge_%d", i)
+			if b.ID == "" {
+				b.ID = fmt.Sprintf("call_bridge_%d", i)
 			}
-			calls = append(calls, OpenAIToolCall{
-				ID:       id,
-				Type:     "function",
-				Function: OpenAIFunctionCall{Name: b.Name, Arguments: string(input)},
-			})
+			calls = append(calls, openAICall(b))
 		case blockThinking, blockRedacted:
 			// 带签名的思考块不发回客户端：OpenAI 的响应里没有这一档，而丢了签名它就
 			// 再也不能被上游收下
@@ -354,64 +332,35 @@ func openAIUsage(usage *AnthropicUsage) *OpenAIUsage {
 }
 
 func openAIChatID(id string) string {
-	if id == "" {
-		return "chatcmpl-bridge"
-	}
 	return "chatcmpl-" + trimIDPrefix(id)
 }
 
-// ---------------------------------------------------------------------------
-// 错误体
-// ---------------------------------------------------------------------------
-
-// openAIErrorToAnthropic 把上游的错误对象翻成 Anthropic 的形状。
-//
-// llmio 的 ErrorMatcher 认的是 HTTP 200 + 体内 error 这种"假成功"（部分中转站这么
-// 干）。这里不判断该不该重试——那是上游侧的事——只保证客户端看到的是它认识的形状。
-func openAIErrorToAnthropic(raw json.RawMessage) ([]byte, []Note, error) {
-	var payload struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	}
-	_ = json.Unmarshal(raw, &payload)
-	if payload.Message == "" {
-		payload.Message = string(raw)
-	}
-	kind := payload.Type
-	if kind == "" {
-		kind = "api_error"
-	}
-	body, _ := json.Marshal(map[string]any{
-		"type": "error",
-		"error": map[string]string{
-			"type":    kind,
-			"message": payload.Message,
-		},
-	})
-	return body, nil, nil
+type errorDetail struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
 }
 
-// anthropicErrorToOpenAI 反向。Anthropic 的错误类型（invalid_request_error 之类）
-// 在 OpenAI 里没有对应枚举，原样放进 message 里，type 统一成 invalid_request_error
-// 之外的那一档要按 HTTP 语义猜，因此不猜：一律给 "api_error"。
-func anthropicErrorToOpenAI(raw []byte) ([]byte, []Note, error) {
-	var payload struct {
-		Error struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
+func translateError(raw []byte, target Protocol) ([]byte, []Note, error) {
+	var detail errorDetail
+	if target == ProtocolOpenAI {
+		var envelope struct {
+			Error errorDetail `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &envelope)
+		detail = envelope.Error
+	} else {
+		_ = json.Unmarshal(raw, &detail)
 	}
-	_ = json.Unmarshal(raw, &payload)
-	message := payload.Error.Message
-	if message == "" {
-		message = string(raw)
+	if detail.Message == "" {
+		detail.Message = string(raw)
 	}
-	body, _ := json.Marshal(map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    "api_error",
-			"code":    payload.Error.Type,
-		},
-	})
-	return body, nil, nil
+	if target == ProtocolAnthropic {
+		return translatedJSON(map[string]any{
+			"type":  "error",
+			"error": map[string]string{"type": cmp.Or(detail.Type, "api_error"), "message": detail.Message},
+		}, nil)
+	}
+	return translatedJSON(map[string]any{
+		"error": map[string]string{"type": "api_error", "message": detail.Message, "code": detail.Type},
+	}, nil)
 }

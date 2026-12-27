@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"strconv"
+
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
@@ -20,73 +22,106 @@ type ConfigValueRequest struct {
 	Value string `json:"value" binding:"required"`
 }
 
-func GetConfigByKey(c *gin.Context) {
+func parseID(c *gin.Context, raw, message string) (uint64, bool) {
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		common.BadRequest(c, message)
+	}
+	return id, err == nil
+}
+
+func requestID(c *gin.Context) (uint64, bool) {
+	return parseID(c, c.Param("id"), "Invalid ID format")
+}
+
+func bindJSON(c *gin.Context, dest any, prefix string) bool {
+	if err := c.ShouldBindJSON(dest); err != nil {
+		common.BadRequest(c, prefix+err.Error())
+		return false
+	}
+	return true
+}
+
+func bindBody(c *gin.Context, dest any) bool {
+	return bindJSON(c, dest, "Invalid request body: ")
+}
+
+func apiFailed(c *gin.Context, err error, prefix string) bool {
+	if err != nil {
+		common.InternalServerError(c, prefix+err.Error())
+	}
+	return err != nil
+}
+
+func apiResult(c *gin.Context, data any, err error, prefix string) {
+	if !apiFailed(c, err, prefix) {
+		common.Success(c, data)
+	}
+}
+
+func pageParams(c *gin.Context) (common.PaginationParams, bool) {
+	params, err := common.ParsePagination(c)
+	if err != nil {
+		common.BadRequest(c, err.Error())
+	}
+	return params, err == nil
+}
+
+func listPage[T any](c *gin.Context, query *gorm.DB, params common.PaginationParams, label string) {
+	rows := make([]T, 0)
+	total, err := common.PaginateQuery(query.Order("id DESC"), params, &rows)
+	if !apiFailed(c, err, "Failed to query "+label+": ") {
+		common.Success(c, common.NewPaginationResponse(rows, total, params))
+	}
+}
+
+func configByKey(c *gin.Context) (models.Config, bool, bool) {
 	key := c.Param("key")
 	config, err := gorm.G[models.Config](models.DB).Where("key = ?", key).First(c.Request.Context())
-
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.Success(c, map[string]string{
-				"key":   key,
-				"value": "",
-			})
-			return
-		}
-		common.InternalServerError(c, "Failed to get config: "+err.Error())
-		return
+	if err == gorm.ErrRecordNotFound {
+		return models.Config{Key: key}, false, true
 	}
+	return config, true, !apiFailed(c, err, "Failed to get config: ")
+}
 
-	common.Success(c, map[string]string{
-		"key":   config.Key,
-		"value": config.Value,
-	})
+func configResponse(c *gin.Context, config models.Config) {
+	common.Success(c, map[string]string{"key": config.Key, "value": config.Value})
+}
+
+func GetConfigByKey(c *gin.Context) {
+	if config, _, ok := configByKey(c); ok {
+		configResponse(c, config)
+	}
 }
 
 func UpdateConfigByKey(c *gin.Context) {
-	key := c.Param("key")
-
 	var req ConfigValueRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request: "+err.Error())
+	if !bindJSON(c, &req, "Invalid request: ") {
 		return
 	}
-
-	config, err := gorm.G[models.Config](models.DB).Where("key = ?", key).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			config = models.Config{
-				Key:   key,
-				Value: req.Value,
-			}
-			if err := gorm.G[models.Config](models.DB).Create(c.Request.Context(), &config); err != nil {
-				common.InternalServerError(c, "Failed to create config: "+err.Error())
-				return
-			}
-		} else {
-			common.InternalServerError(c, "Failed to get config: "+err.Error())
-			return
-		}
-	} else {
-		config.Value = req.Value
-		if _, err := gorm.G[models.Config](models.DB).Where("key = ?", key).Updates(c.Request.Context(), config); err != nil {
-			common.InternalServerError(c, "Failed to update config: "+err.Error())
-			return
-		}
+	config, found, ok := configByKey(c)
+	if !ok {
+		return
 	}
-
-	// 写入后让相关缓存失效，否则新配置要等 TTL 过期才生效
-	if key == models.KeyPeakCalendar {
+	config.Value = req.Value
+	ctx := c.Request.Context()
+	key := c.Param("key")
+	configs := gorm.G[models.Config](models.DB)
+	if found {
+		_, err := configs.Where("key = ?", key).Updates(ctx, config)
+		if apiFailed(c, err, "Failed to update config: ") {
+			return
+		}
+	} else if apiFailed(c, configs.Create(ctx, &config), "Failed to create config: ") {
+		return
+	}
+	switch key {
+	case models.KeyPeakCalendar:
 		service.InvalidatePeakCalendar()
-	}
-	if key == models.KeySelfHealPolicy {
+	case models.KeySelfHealPolicy:
 		service.InvalidateSelfHealPolicy()
-	}
-	if key == models.KeyAnthropicCountTokens {
+	case models.KeyAnthropicCountTokens:
 		InvalidateCountTokensConfig()
 	}
-
-	common.Success(c, map[string]string{
-		"key":   config.Key,
-		"value": config.Value,
-	})
+	configResponse(c, config)
 }

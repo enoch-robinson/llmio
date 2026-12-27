@@ -9,10 +9,8 @@ import (
 
 func terminalStream(t *testing.T, p *Plan, raw string) string {
 	t.Helper()
-	out, _, err := runSSE(p, func(s *Stream) error { _, err := s.Write([]byte(raw)); return err })
-	if err != nil {
-		t.Fatal(err)
-	}
+	out, _, err := runSSE(p, raw)
+	requireNoError(t, err)
 	return out
 }
 
@@ -28,10 +26,10 @@ func geminiLanes(t *testing.T, raw string) map[string]string {
 	out := map[string]string{}
 	for _, root := range parseResponsesSSE(t, raw) {
 		root.Get("candidates").ForEach(func(_, c gjson.Result) bool {
-			n := idx(c.Get("index"))
+			n := c.Get("index").Int()
 			c.Get("content.parts").ForEach(func(j, part gjson.Result) bool {
 				if text := part.Get("text"); text.Type == gjson.String {
-					out["g"+n+":"+idx(j)] += text.Str
+					out[fmt.Sprintf("g%d:%d", n, j.Int())] += text.Str
 				}
 				return true
 			})

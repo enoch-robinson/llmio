@@ -10,9 +10,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
+
+type rawChatIO struct {
+	ID          uint   `gorm:"column:id"`
+	Input       []byte `gorm:"column:input"`
+	OfString    []byte `gorm:"column:of_string"`
+	OfStringArr []byte `gorm:"column:of_string_array"`
+}
 
 // 真机验收：拿一份**生产库副本**跑，验的是手写种子行验不出来的东西——
 // 真实数据里的每一个字节。
@@ -56,11 +62,7 @@ func realDBCopy(t *testing.T) string {
 func TestCompressSerializer_RealDatabaseIntegrity(t *testing.T) {
 	path := realDBCopy(t)
 
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开副本失败：%v", err)
-	}
-	closeOnCleanup(t, db)
+	db := openRaw(t, path)
 
 	start := time.Now()
 	var results []string
@@ -99,9 +101,8 @@ func TestCompressSerializer_RealDatabaseSchemaUntouched(t *testing.T) {
 	}
 
 	start := time.Now()
-	Init(context.Background(), path)
+	initModelAt(t, path)
 	elapsed := time.Since(start)
-	closeOnCleanup(t, DB)
 
 	t.Logf("启动耗时 %.2f s（%.1f MiB 的库）", elapsed.Seconds(), float64(statBefore.Size())/(1<<20))
 
@@ -122,11 +123,7 @@ func TestCompressSerializer_RealDatabaseSchemaUntouched(t *testing.T) {
 func TestCompressSerializer_RealDatabaseEveryRowReadsBack(t *testing.T) {
 	path := realDBCopy(t)
 
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开副本失败：%v", err)
-	}
-	closeOnCleanup(t, db)
+	db := openRaw(t, path)
 	ctx := context.Background()
 
 	var total int64
@@ -147,13 +144,7 @@ func TestCompressSerializer_RealDatabaseEveryRowReadsBack(t *testing.T) {
 	for {
 		// 列名必须显式写出来：Scan 是按名字映射的，OfStringArr 默认会映成
 		// of_string_arr，那一列就整列读成 nil —— 测试会因此悄悄失去意义。
-		type rawRow struct {
-			ID          uint   `gorm:"column:id"`
-			Input       []byte `gorm:"column:input"`
-			OfString    []byte `gorm:"column:of_string"`
-			OfStringArr []byte `gorm:"column:of_string_array"`
-		}
-		var raws []rawRow
+		var raws []rawChatIO
 		if err := db.Raw(`SELECT id, input, of_string, of_string_array
 			FROM chat_ios WHERE id > ? ORDER BY id LIMIT ?`, lastID, batch).Scan(&raws).Error; err != nil {
 			t.Fatalf("读原始行失败（lastID=%d）：%v", lastID, err)
@@ -233,19 +224,10 @@ func TestCompressSerializer_RealDatabaseEveryRowReadsBack(t *testing.T) {
 func TestCompressSerializer_RealDatabasePayloadsRoundTrip(t *testing.T) {
 	path := realDBCopy(t)
 
-	src, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开副本失败：%v", err)
-	}
-	closeOnCleanup(t, src)
+	src := openRaw(t, path)
 
 	// 取真库里最大的若干个响应体，它们才是空间所在
-	type sample struct {
-		ID          uint   `gorm:"column:id"`
-		OfString    []byte `gorm:"column:of_string"`
-		OfStringArr []byte `gorm:"column:of_string_array"`
-	}
-	var samples []sample
+	var samples []rawChatIO
 	if err := src.Raw(`SELECT id, of_string, of_string_array FROM chat_ios
 		ORDER BY length(of_string_array) DESC LIMIT 200`).Scan(&samples).Error; err != nil {
 		t.Fatalf("取样本失败：%v", err)
@@ -267,10 +249,7 @@ func TestCompressSerializer_RealDatabasePayloadsRoundTrip(t *testing.T) {
 		if err := gorm.G[ChatIO](dst).Create(ctx, &io); err != nil {
 			t.Fatalf("写入失败：%v", err)
 		}
-		got, err := gorm.G[ChatIO](dst).Where("id = ?", io.ID).First(ctx)
-		if err != nil {
-			t.Fatalf("读回失败：%v", err)
-		}
+		got := readChatIO(t, dst, io.ID)
 		gotJSON, _ := json.Marshal(got.OfStringArray)
 		wantJSON, _ := json.Marshal(chunks)
 		if !bytes.Equal(gotJSON, wantJSON) {

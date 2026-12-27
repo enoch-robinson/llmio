@@ -1,22 +1,24 @@
 package service
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/quota"
 )
 
-// ---------------------------------------------------------------------------
-// 纯函数：排序
-// ---------------------------------------------------------------------------
+func quotaEqual[T comparable](t *testing.T, field string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %v，期望 %v", field, got, want)
+	}
+}
 
 func TestSortSourceResults(t *testing.T) {
 	rs := []SourceResult{
@@ -26,249 +28,169 @@ func TestSortSourceResults(t *testing.T) {
 		{Name: "yankee", OK: false},
 	}
 	SortSourceResults(rs)
-
-	// 成功的在前；同组内按名称升序
-	want := []string{"alpha", "beta", "yankee", "zeta"}
-	for i, w := range want {
-		if rs[i].Name != w {
-			t.Fatalf("第 %d 项应为 %s，实得 %s（全量 %v）", i, w, rs[i].Name, names(rs))
-		}
+	for i, want := range []string{"alpha", "beta", "yankee", "zeta"} {
+		quotaEqual(t, "名称排序", rs[i].Name, want)
 	}
 }
-
-func names(rs []SourceResult) []string {
-	out := make([]string, len(rs))
-	for i, r := range rs {
-		out[i] = r.Name
-	}
-	return out
-}
-
-// ---------------------------------------------------------------------------
-// 纯函数：摘要
-// ---------------------------------------------------------------------------
 
 func TestBuildSummary(t *testing.T) {
-	t.Run("空结果", func(t *testing.T) {
-		sum := BuildSummary(nil)
-		if sum.TotalSources != 0 || sum.Worst != nil {
-			t.Fatalf("空结果摘要应全零且无 worst: %#v", sum)
-		}
-	})
+	quotaEqual(t, "空结果", BuildSummary(nil), QuotaSummary{})
+	empty := BuildSummary([]SourceResult{{ID: "a", Name: "A", OK: true}})
+	quotaEqual(t, "成功但无条目", empty, QuotaSummary{TotalSources: 1, OKSources: 1})
 
 	t.Run("失败源不计入条目与最差", func(t *testing.T) {
 		sum := BuildSummary([]SourceResult{
 			{ID: "bad", Name: "挂了的", OK: false, Status: quota.StatusExhausted,
-				Items: []quota.Item{{ID: "x", Status: quota.StatusExhausted, Percent: ptr(99)}}},
+				Items: []quota.Item{{ID: "x", Status: quota.StatusExhausted, Percent: new(99.0)}}},
 			{ID: "good", Name: "好的", OK: true, Status: quota.StatusOK,
-				Items: []quota.Item{{ID: "y", Label: "余额", Status: quota.StatusOK, Percent: ptr(10)}}},
+				Items: []quota.Item{{ID: "y", Label: "余额", Status: quota.StatusOK, Percent: new(10.0)}}},
 		})
-		// 失败源的 exhausted 不该成为"最差"——它没有可信数据
 		if sum.Worst == nil || sum.Worst.ID != "y" {
 			t.Fatalf("最差应取自成功源: %#v", sum.Worst)
 		}
-		if sum.TotalItems != 1 {
-			t.Fatalf("只应统计成功源的条目，实得 %d", sum.TotalItems)
-		}
-		if sum.OKSources != 1 || sum.FailSources != 1 || sum.TotalSources != 2 {
-			t.Fatalf("计数不符: %#v", sum)
-		}
+		quotaEqual(t, "条目数", sum.TotalItems, 1)
+		quotaEqual(t, "成功源", sum.OKSources, 1)
+		quotaEqual(t, "失败源", sum.FailSources, 1)
+		quotaEqual(t, "源总数", sum.TotalSources, 2)
 	})
-
 	t.Run("取状态最差的跨源条目", func(t *testing.T) {
 		sum := BuildSummary([]SourceResult{
 			{ID: "a", Name: "A", OK: true, Items: []quota.Item{
-				{ID: "a1", Status: quota.StatusOK, Percent: ptr(5)},
-				{ID: "a2", Status: quota.StatusWarning, Percent: ptr(85)},
+				{ID: "a1", Status: quota.StatusOK, Percent: new(5.0)},
+				{ID: "a2", Status: quota.StatusWarning, Percent: new(85.0)},
 			}},
 			{ID: "b", Name: "B", OK: true, Items: []quota.Item{
-				{ID: "b1", Status: quota.StatusExhausted, Percent: ptr(100)},
+				{ID: "b1", Status: quota.StatusExhausted, Percent: new(100.0)},
 			}},
 		})
 		if sum.Worst == nil || sum.Worst.ID != "b1" {
 			t.Fatalf("应取 exhausted 那条: %#v", sum.Worst)
 		}
-		// 必须带上来源名，面板要显示"哪个源最紧张"
-		if sum.Worst.SourceID != "b" || sum.Worst.SourceName != "B" {
-			t.Fatalf("worst 应带来源: %#v", sum.Worst)
-		}
+		quotaEqual(t, "来源 ID", sum.Worst.SourceID, "b")
+		quotaEqual(t, "来源名称", sum.Worst.SourceName, "B")
 	})
-
-	t.Run("状态相同比百分比", func(t *testing.T) {
-		sum := BuildSummary([]SourceResult{
-			{ID: "a", Name: "A", OK: true, Items: []quota.Item{
-				{ID: "lo", Status: quota.StatusWarning, Percent: ptr(81)},
-				{ID: "hi", Status: quota.StatusWarning, Percent: ptr(95)},
-			}},
+	for _, tc := range []struct {
+		name          string
+		first, second quota.Item
+		want          string
+	}{
+		{"状态相同比百分比",
+			quota.Item{ID: "lo", Status: quota.StatusWarning, Percent: new(81.0)},
+			quota.Item{ID: "hi", Status: quota.StatusWarning, Percent: new(95.0)}, "hi"},
+		{"缺百分比时取先遇到的",
+			quota.Item{ID: "first", Status: quota.StatusUnknown},
+			quota.Item{ID: "second", Status: quota.StatusUnknown}, "first"},
+		{"先遇到更差条目",
+			quota.Item{ID: "bad", Status: quota.StatusExhausted, Percent: new(100.0)},
+			quota.Item{ID: "good", Status: quota.StatusOK, Percent: new(1.0)}, "bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sum := BuildSummary([]SourceResult{{OK: true, Items: []quota.Item{tc.first, tc.second}}})
+			if sum.Worst == nil || sum.Worst.ID != tc.want {
+				t.Fatalf("期望 %s，得到 %#v", tc.want, sum.Worst)
+			}
+			if tc.first.Percent == nil && sum.Worst.Percent != nil {
+				t.Fatal("缺百分比时应为 nil")
+			}
 		})
-		if sum.Worst == nil || sum.Worst.ID != "hi" {
-			t.Fatalf("同状态应取百分比更高的: %#v", sum.Worst)
-		}
-	})
-
-	t.Run("缺百分比时退化为先遇到的", func(t *testing.T) {
-		sum := BuildSummary([]SourceResult{
-			{ID: "a", Name: "A", OK: true, Items: []quota.Item{
-				{ID: "first", Status: quota.StatusUnknown},
-				{ID: "second", Status: quota.StatusUnknown},
-			}},
-		})
-		if sum.Worst == nil || sum.Worst.ID != "first" {
-			t.Fatalf("无百分比时应取先遇到的: %#v", sum.Worst)
-		}
-		if sum.Worst.Percent != nil {
-			t.Fatalf("缺百分比时应为 nil: %#v", sum.Worst.Percent)
-		}
-	})
-
-	t.Run("成功但无条目", func(t *testing.T) {
-		sum := BuildSummary([]SourceResult{{ID: "a", Name: "A", OK: true}})
-		if sum.Worst != nil {
-			t.Fatalf("没有条目时不应有 worst: %#v", sum.Worst)
-		}
-		if sum.OKSources != 1 || sum.TotalItems != 0 {
-			t.Fatalf("计数不符: %#v", sum)
-		}
-	})
+	}
 }
 
-func ptr(f float64) *float64 { return &f }
-
-// ---------------------------------------------------------------------------
-// Store：配置 CRUD
-// ---------------------------------------------------------------------------
-
-func newTestStore(t *testing.T) *QuotaStore {
+func newTestStore(t *testing.T, sources ...quota.Source) *QuotaStore {
 	t.Helper()
-	return NewQuotaStore(filepath.Join(t.TempDir(), "quota.config.json"))
+	s := NewQuotaStore(filepath.Join(t.TempDir(), "quota.config.json"))
+	for _, src := range sources {
+		_, err := s.UpsertSource(src, false)
+		requireNoError(t, err)
+	}
+	return s
+}
+
+func loadQuota(t *testing.T, s *QuotaStore) *quota.Config {
+	t.Helper()
+	cfg, err := s.Load()
+	requireNoError(t, err)
+	return cfg
+}
+
+func runQuota(t *testing.T, s *QuotaStore, force bool, ids ...string) *RunAllResult {
+	t.Helper()
+	res, err := s.RunAll(t.Context(), force, ids)
+	requireNoError(t, err)
+	return res
 }
 
 func TestStoreUpsertAndRemove(t *testing.T) {
 	s := newTestStore(t)
+	const key = "sk-abcdefghijklmn"
+	src := quota.Source{ID: "s1", Name: "源一", Type: quota.TypeHTTP, URL: "https://x", APIKey: key}
+	got, err := s.UpsertSource(src, true)
+	requireNoError(t, err)
+	if !quota.IsMasked(got.APIKey) {
+		t.Fatal("返回值应掩码")
+	}
+	if loadQuota(t, s).Sources[0].APIKey != key {
+		t.Fatal("落盘应为明文")
+	}
+	_, err = s.UpsertSource(quota.Source{ID: "s1", Type: quota.TypeHTTP, URL: "https://y"}, true)
+	checkQuotaError(t, err, "已存在")
 
-	t.Run("新增", func(t *testing.T) {
-		got, err := s.UpsertSource(quota.Source{
-			ID: "s1", Name: "源一", Type: quota.TypeHTTP, URL: "https://x",
-			APIKey: "sk-abcdefghijklmn",
-		}, true)
-		if err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		// 返回给前端的一律是掩码
-		if !quota.IsMasked(got.APIKey) {
-			t.Fatalf("返回值应掩码: %q", got.APIKey)
-		}
-		// 但落盘的必须是明文
-		cfg, _ := s.Load()
-		if cfg.Sources[0].APIKey != "sk-abcdefghijklmn" {
-			t.Fatalf("落盘应为明文: %q", cfg.Sources[0].APIKey)
-		}
-	})
+	src.Name = "改名了"
+	src.APIKey = quota.MaskSecret(key)
+	_, err = s.UpsertSource(src, false)
+	requireNoError(t, err)
+	saved := loadQuota(t, s).Sources[0]
+	if saved.APIKey != key {
+		t.Fatal("掩码应还原为已保存的密钥")
+	}
+	quotaEqual(t, "更新名称", saved.Name, src.Name)
 
-	t.Run("新增重复 id 报错", func(t *testing.T) {
-		_, err := s.UpsertSource(quota.Source{ID: "s1", Type: quota.TypeHTTP, URL: "https://y"}, true)
-		if err == nil || !strings.Contains(err.Error(), "已存在") {
-			t.Fatalf("应报 id 已存在，实得 %v", err)
+	_, err = s.UpsertSource(quota.Source{ID: "bad", Type: quota.TypeHTTP}, false)
+	checkQuotaError(t, err, "url")
+	for _, item := range loadQuota(t, s).Sources {
+		if item.ID == "bad" {
+			t.Fatal("校验失败的数据源不应被保存")
 		}
-	})
-
-	t.Run("更新时掩码密钥还原成已保存的明文", func(t *testing.T) {
-		_, err := s.UpsertSource(quota.Source{
-			ID: "s1", Name: "改名了", Type: quota.TypeHTTP, URL: "https://x",
-			APIKey: quota.MaskSecret("sk-abcdefghijklmn"),
-		}, false)
-		if err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		cfg, _ := s.Load()
-		if cfg.Sources[0].APIKey != "sk-abcdefghijklmn" {
-			t.Fatalf("掩码应还原，实得 %q", cfg.Sources[0].APIKey)
-		}
-		if cfg.Sources[0].Name != "改名了" {
-			t.Fatalf("名称应更新，实得 %q", cfg.Sources[0].Name)
-		}
-	})
-
-	t.Run("校验失败时不落盘", func(t *testing.T) {
-		_, err := s.UpsertSource(quota.Source{ID: "bad", Type: quota.TypeHTTP}, false)
-		if err == nil {
-			t.Fatal("缺 url 应报错")
-		}
-		cfg, _ := s.Load()
-		for _, src := range cfg.Sources {
-			if src.ID == "bad" {
-				t.Fatal("校验失败的数据源不应被保存")
-			}
-		}
-	})
-
-	t.Run("删除", func(t *testing.T) {
-		ok, err := s.RemoveSource("s1")
-		if err != nil || !ok {
-			t.Fatalf("删除应成功: %v %v", ok, err)
-		}
-		cfg, _ := s.Load()
-		if len(cfg.Sources) != 0 {
-			t.Fatalf("应已删除: %#v", cfg.Sources)
-		}
-	})
-
-	t.Run("删除不存在的返回 false 且不报错", func(t *testing.T) {
-		ok, err := s.RemoveSource("nope")
-		if err != nil || ok {
-			t.Fatalf("应返回 false 且无错: %v %v", ok, err)
-		}
-	})
+	}
+	ok, err := s.RemoveSource("s1")
+	requireNoError(t, err)
+	quotaEqual(t, "删除成功", ok, true)
+	quotaEqual(t, "剩余源数", len(loadQuota(t, s).Sources), 0)
+	ok, err = s.RemoveSource("nope")
+	requireNoError(t, err)
+	quotaEqual(t, "删除不存在的源", ok, false)
 }
 
 func TestStoreSaveValidates(t *testing.T) {
-	s := newTestStore(t)
-	err := s.Save(&quota.Config{Sources: []quota.Source{{ID: "x", Type: quota.TypeHTTP}}})
-	if err == nil || !strings.Contains(err.Error(), "url") {
-		t.Fatalf("保存应校验，实得 %v", err)
-	}
+	err := newTestStore(t).Save(&quota.Config{Sources: []quota.Source{{ID: "x", Type: quota.TypeHTTP}}})
+	checkQuotaError(t, err, "url")
 }
 
 func TestStoreInvalidate(t *testing.T) {
 	s := newTestStore(t)
 	s.cache["a"] = cachedResult{data: SourceResult{ID: "a"}}
 	s.cache["b"] = cachedResult{data: SourceResult{ID: "b"}}
-
 	s.Invalidate("a")
-	if _, ok := s.cache["a"]; ok {
-		t.Fatal("a 应被清掉")
-	}
-	if _, ok := s.cache["b"]; !ok {
-		t.Fatal("b 不该受影响")
-	}
-
+	_, a := s.cache["a"]
+	_, b := s.cache["b"]
+	quotaEqual(t, "清除 a", a, false)
+	quotaEqual(t, "保留 b", b, true)
 	s.Invalidate("")
-	if len(s.cache) != 0 {
-		t.Fatal("空 id 应清空全部")
-	}
+	quotaEqual(t, "清空全部", len(s.cache), 0)
 }
 
 func TestCacheTTLFloor(t *testing.T) {
 	s := newTestStore(t)
-	// 刷新间隔再短也不能低于下限，否则会把上游打穿
-	if got := s.cacheTTL(&quota.Config{RefreshInterval: 1}); got != MinCacheTTL {
-		t.Fatalf("应抬到下限 %v，实得 %v", MinCacheTTL, got)
-	}
-	if got := s.cacheTTL(&quota.Config{RefreshInterval: 300}); got != 300*time.Second {
-		t.Fatalf("应取配置值，实得 %v", got)
-	}
+	quotaEqual(t, "下限", s.cacheTTL(&quota.Config{RefreshInterval: 1}), MinCacheTTL)
+	quotaEqual(t, "配置值", s.cacheTTL(&quota.Config{RefreshInterval: 300}), 300*time.Second)
 }
 
 func TestStoreCacheOnlyStoresSuccess(t *testing.T) {
 	s := newTestStore(t)
-	// 失败常是瞬时的，缓存它会把一次抖动放大成整个 TTL 的持续报错
-	s.store("bad", SourceResult{ID: "bad", OK: false})
-	if _, ok := s.cache["bad"]; ok {
-		t.Fatal("失败结果不应进缓存")
-	}
-	s.store("good", SourceResult{ID: "good", OK: true})
-	if _, ok := s.cache["good"]; !ok {
-		t.Fatal("成功结果应进缓存")
+	for _, src := range []SourceResult{{ID: "bad"}, {ID: "good", OK: true}} {
+		s.store(src.ID, src)
+		_, ok := s.cache[src.ID]
+		quotaEqual(t, src.ID, ok, src.OK)
 	}
 }
 
@@ -276,70 +198,52 @@ func TestStoreCachedRespectsForceAndTTL(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now()
 	s.cache["a"] = cachedResult{ts: now, data: SourceResult{ID: "a", OK: true, Name: "A"}}
-
-	if _, ok := s.cached("a", time.Minute, now, true); ok {
-		t.Fatal("force 时应忽略缓存")
-	}
+	_, ok := s.cached("a", time.Minute, now, true)
+	quotaEqual(t, "强制忽略缓存", ok, false)
 	got, ok := s.cached("a", time.Minute, now, false)
-	if !ok {
-		t.Fatal("未过期应命中")
-	}
-	if !got.Cached {
-		t.Fatal("命中的结果应标记 Cached")
-	}
-	// 过期：把 now 推到 TTL 之后（不能靠传一个极小的 TTL 来制造过期，
-	// 同一纳秒内两次 time.Now() 的差可能是 0，那样并不过期）
-	if _, ok := s.cached("a", time.Second, now.Add(2*time.Second), false); ok {
-		t.Fatal("过期不应命中")
+	quotaEqual(t, "有效命中", ok, true)
+	quotaEqual(t, "命中标记", got.Cached, true)
+	for _, age := range []time.Duration{time.Second, 2 * time.Second} {
+		_, ok = s.cached("a", time.Second, now.Add(age), false)
+		quotaEqual(t, "过期 "+age.String(), ok, false)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 端到端：假上游
-// ---------------------------------------------------------------------------
-
-func writeEnvelope(w http.ResponseWriter, dataJSON string) {
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"code":"0","data":` + dataJSON + `}`))
-}
-
-// newDeepseekStub 起一个假的 DeepSeek 余额接口。
-func newDeepseekStub(t *testing.T, hits *int32) *httptest.Server {
+func quotaStub(t *testing.T, body string, inspect func(*http.Request)) string {
 	t.Helper()
+	var called atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hits != nil {
-			*hits++
+		called.Store(true)
+		if inspect != nil {
+			inspect(r)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":12.5}]}`))
+		_, _ = w.Write([]byte(body))
 	}))
-	t.Cleanup(srv.Close)
-	return srv
+	t.Cleanup(func() {
+		srv.Close()
+		if inspect != nil && !called.Load() {
+			t.Error("未收到待检查的上游请求")
+		}
+	})
+	return srv.URL
+}
+
+func deepseekSource(t *testing.T, id string, hits *atomic.Int32) quota.Source {
+	t.Helper()
+	var count func(*http.Request)
+	if hits != nil {
+		count = func(*http.Request) { hits.Add(1) }
+	}
+	url := quotaStub(t, `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":12.5}]}`, count)
+	return quota.Source{ID: id, Name: "DeepSeek", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: url, Enabled: true}
 }
 
 func TestStoreRunAllEndToEnd(t *testing.T) {
-	srv := newDeepseekStub(t, nil)
-	s := newTestStore(t)
-
-	if _, err := s.UpsertSource(quota.Source{
-		ID: "d", Name: "DeepSeek", Type: quota.TypeBuiltin, Builtin: "deepseek",
-		BaseURL: srv.URL, Enabled: true,
-	}, false); err != nil {
-		t.Fatalf("保存失败: %v", err)
-	}
-	// Enabled 由配置决定，UpsertSource 不会改它，这里确认一下
-	cfg, _ := s.Load()
-	if !cfg.Sources[0].Enabled {
-		t.Fatal("应已启用")
-	}
-
-	res, err := s.RunAll(context.Background(), false, nil)
-	if err != nil {
-		t.Fatalf("不应报错: %v", err)
-	}
-	if len(res.Sources) != 1 {
-		t.Fatalf("应得 1 个源，实得 %d", len(res.Sources))
-	}
+	s := newTestStore(t, deepseekSource(t, "d", nil))
+	quotaEqual(t, "落盘启用", loadQuota(t, s).Sources[0].Enabled, true)
+	res := runQuota(t, s, false)
+	quotaEqual(t, "源数", len(res.Sources), 1)
 	src := res.Sources[0]
 	if !src.OK {
 		t.Fatalf("应成功: %s", src.Error)
@@ -347,97 +251,60 @@ func TestStoreRunAllEndToEnd(t *testing.T) {
 	if len(src.Items) != 1 || src.Items[0].Remaining == nil || *src.Items[0].Remaining != 12.5 {
 		t.Fatalf("条目不符: %#v", src.Items)
 	}
-	if res.Summary.OKSources != 1 || res.Summary.TotalItems != 1 {
-		t.Fatalf("摘要不符: %#v", res.Summary)
-	}
+	quotaEqual(t, "成功源", res.Summary.OKSources, 1)
+	quotaEqual(t, "条目数", res.Summary.TotalItems, 1)
 	if res.Summary.Worst == nil || res.Summary.Worst.SourceName != "DeepSeek" {
 		t.Fatalf("worst 应带来源名: %#v", res.Summary.Worst)
 	}
-	if res.RefreshInterval != quota.DefaultRefreshInterval || res.WarningAt != quota.DefaultWarningAt {
-		t.Fatalf("全局字段不符: %#v", res)
-	}
+	quotaEqual(t, "刷新间隔", res.RefreshInterval, quota.DefaultRefreshInterval)
+	quotaEqual(t, "告警阈值", res.WarningAt, quota.DefaultWarningAt)
 }
 
 func TestStoreRunAllSkipsDisabled(t *testing.T) {
-	srv := newDeepseekStub(t, nil)
 	s := newTestStore(t)
-	cfg := &quota.Config{Sources: []quota.Source{
-		{ID: "on", Name: "启用", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true},
-		{ID: "off", Name: "停用", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: false},
-	}}
-	if err := s.Save(cfg); err != nil {
-		t.Fatalf("保存失败: %v", err)
-	}
-	res, err := s.RunAll(context.Background(), false, nil)
-	if err != nil {
-		t.Fatalf("不应报错: %v", err)
-	}
-	if len(res.Sources) != 1 || res.Sources[0].ID != "on" {
-		t.Fatalf("停用源不该被跑: %#v", res.Sources)
-	}
+	on := deepseekSource(t, "on", nil)
+	off := on
+	off.ID, off.Enabled = "off", false
+	requireNoError(t, s.Save(&quota.Config{Sources: []quota.Source{on, off}}))
+	res := runQuota(t, s, false)
+	quotaEqual(t, "启用源数", len(res.Sources), 1)
+	quotaEqual(t, "启用 ID", res.Sources[0].ID, "on")
 }
 
 func TestStoreRunAllWithIDsFilter(t *testing.T) {
-	srv := newDeepseekStub(t, nil)
 	s := newTestStore(t)
-	cfg := &quota.Config{Sources: []quota.Source{
-		{ID: "a", Name: "A", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true},
-		{ID: "b", Name: "B", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true},
-	}}
-	if err := s.Save(cfg); err != nil {
-		t.Fatalf("保存失败: %v", err)
-	}
-	res, _ := s.RunAll(context.Background(), false, []string{"b"})
-	if len(res.Sources) != 1 || res.Sources[0].ID != "b" {
-		t.Fatalf("应按 id 过滤: %#v", res.Sources)
-	}
+	a := deepseekSource(t, "a", nil)
+	b := a
+	b.ID = "b"
+	requireNoError(t, s.Save(&quota.Config{Sources: []quota.Source{a, b}}))
+	res := runQuota(t, s, false, "b")
+	quotaEqual(t, "过滤后源数", len(res.Sources), 1)
+	quotaEqual(t, "指定 ID", res.Sources[0].ID, "b")
 }
 
 func TestStoreRunAllUsesCacheThenForce(t *testing.T) {
-	var hits int32
-	srv := newDeepseekStub(t, &hits)
-	s := newTestStore(t)
-	if _, err := s.UpsertSource(quota.Source{
-		ID: "d", Name: "D", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true,
-	}, false); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := s.RunAll(context.Background(), false, nil); err != nil {
-		t.Fatal(err)
-	}
-	if hits != 1 {
-		t.Fatalf("首次应实取，命中数 %d", hits)
-	}
-
-	first, _ := s.RunAll(context.Background(), false, nil)
-	if hits != 1 {
-		t.Fatalf("第二次应命中缓存，命中数 %d", hits)
-	}
-	if !first.Sources[0].Cached {
-		t.Fatal("缓存命中应标记 Cached")
-	}
-
-	second, _ := s.RunAll(context.Background(), true, nil)
-	if hits != 2 {
-		t.Fatalf("force 应重新实取，命中数 %d", hits)
-	}
-	if second.Sources[0].Cached {
-		t.Fatal("force 的结果不应标记 Cached")
+	var hits atomic.Int32
+	s := newTestStore(t, deepseekSource(t, "d", &hits))
+	for _, tc := range []struct {
+		name          string
+		force, cached bool
+		hits          int32
+	}{
+		{"首次实取", false, false, 1},
+		{"命中缓存", false, true, 1},
+		{"强制实取", true, false, 2},
+	} {
+		res := runQuota(t, s, tc.force)
+		quotaEqual(t, tc.name, hits.Load(), tc.hits)
+		quotaEqual(t, tc.name, res.Sources[0].Cached, tc.cached)
 	}
 }
 
 func TestStoreRunAllRecordsFailure(t *testing.T) {
-	s := newTestStore(t)
-	if _, err := s.UpsertSource(quota.Source{
+	s := newTestStore(t, quota.Source{
 		ID: "bad", Name: "坏源", Type: quota.TypeHTTP, URL: "http://127.0.0.1:1/x", Enabled: true,
-	}, false); err != nil {
-		t.Fatal(err)
-	}
-	res, err := s.RunAll(context.Background(), false, nil)
-	if err != nil {
-		t.Fatalf("整体不应报错（失败应在单个源里）: %v", err)
-	}
+	})
+	res := runQuota(t, s, false)
 	src := res.Sources[0]
 	if src.OK || src.Status != quota.StatusUnknown || src.Error == "" {
 		t.Fatalf("应记录失败: %#v", src)
@@ -447,116 +314,124 @@ func TestStoreRunAllRecordsFailure(t *testing.T) {
 	}
 }
 
-func TestStoreRefreshSource(t *testing.T) {
-	var hits int32
-	srv := newDeepseekStub(t, &hits)
-	s := newTestStore(t)
-	if _, err := s.UpsertSource(quota.Source{
-		ID: "d", Name: "D", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL, Enabled: true,
-	}, false); err != nil {
-		t.Fatal(err)
-	}
-	// 先让缓存里有值
-	if _, err := s.RunAll(context.Background(), false, nil); err != nil {
-		t.Fatal(err)
-	}
-	before := hits
-	res, err := s.RefreshSource(context.Background(), "d")
-	if err != nil {
-		t.Fatalf("不应报错: %v", err)
-	}
-	if hits != before+1 {
-		t.Fatalf("应只实取该源一次，命中数 %d -> %d", before, hits)
-	}
-	if !res.Sources[0].OK {
-		t.Fatalf("结果应成功: %s", res.Sources[0].Error)
+func TestStoreRefreshSourceFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		age      time.Duration
+		wantHits int32
+		cached   bool
+	}{
+		{"有效旧值", time.Second, 1, true},
+		{"过期重试", time.Hour, 2, false},
+		{"冷启动重试", 0, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer srv.Close()
+			target := quota.Source{ID: "target", Type: quota.TypeHTTP, Enabled: true, URL: srv.URL}
+			peer := target
+			peer.ID = "peer"
+			s := newTestStore(t, target, peer)
+			s.store(peer.ID, SourceResult{ID: peer.ID, Name: peer.ID, OK: true})
+			if tc.age != 0 {
+				s.cache[target.ID] = cachedResult{
+					ts:   time.Now().Add(-tc.age),
+					data: SourceResult{ID: target.ID, Name: target.ID, OK: true, UpdatedAt: 123},
+				}
+			}
+			res, err := s.RefreshSource(t.Context(), target.ID)
+			requireNoError(t, err)
+			quotaEqual(t, "实取次数", hits.Load(), tc.wantHits)
+			quotaEqual(t, "源数", len(res.Sources), 2)
+			other, got := res.Sources[0], res.Sources[1]
+			if other.ID != peer.ID || !other.Cached || !other.OK {
+				t.Fatalf("其他源应复用缓存: %+v", other)
+			}
+			quotaEqual(t, "目标", got.ID, target.ID)
+			quotaEqual(t, "回退缓存", got.Cached, tc.cached)
+			quotaEqual(t, "回退成功", got.OK, tc.cached)
+			if tc.cached {
+				quotaEqual(t, "保留旧值时间", got.UpdatedAt, 123)
+				quotaEqual(t, "回退摘要", res.Summary.FailSources, 0)
+			} else if got.Error == "" || res.Summary.FailSources != 1 {
+				t.Fatalf("重试失败应可见: %+v", res)
+			}
+		})
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 试跑
-// ---------------------------------------------------------------------------
+func TestStoreRefreshSource(t *testing.T) {
+	var hits atomic.Int32
+	s := newTestStore(t, deepseekSource(t, "d", &hits))
+	runQuota(t, s, false)
+	before := hits.Load()
+	res, err := s.RefreshSource(t.Context(), "d")
+	requireNoError(t, err)
+	quotaEqual(t, "只实取一次", hits.Load(), before+1)
+	quotaEqual(t, "刷新成功", res.Sources[0].OK, true)
+	quotaEqual(t, "汇总命中新值", res.Sources[0].Cached, true)
+}
 
 func TestStoreTestSource(t *testing.T) {
-	srv := newDeepseekStub(t, nil)
 	s := newTestStore(t)
-
-	res := s.TestSource(context.Background(), quota.Source{
-		ID: "t", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: srv.URL,
-	})
-	if !res.OK {
-		t.Fatalf("试跑应成功: %s", res.Error)
+	src := deepseekSource(t, "t", nil)
+	src.Enabled = false
+	res := s.TestSource(t.Context(), src)
+	if !res.OK || res.DurationMs < 0 {
+		t.Fatalf("试跑应成功且耗时非负: %+v", res)
 	}
-	if len(res.Items) != 1 {
-		t.Fatalf("应得 1 条，实得 %d", len(res.Items))
-	}
-	if res.DurationMs < 0 {
-		t.Fatal("耗时应非负")
-	}
-	// 试跑不写缓存、不落盘
-	if len(s.cache) != 0 {
-		t.Fatal("试跑不应写缓存")
-	}
-	cfg, _ := s.Load()
-	if len(cfg.Sources) != 0 {
-		t.Fatal("试跑不应落盘")
-	}
-}
-
-func TestStoreTestSourceValidation(t *testing.T) {
-	s := newTestStore(t)
-	res := s.TestSource(context.Background(), quota.Source{ID: "x", Type: quota.TypeHTTP})
-	if res.OK || !strings.Contains(res.Error, "url") {
-		t.Fatalf("缺 url 应报错: %#v", res)
-	}
+	quotaEqual(t, "试跑条目", len(res.Items), 1)
+	quotaEqual(t, "试跑缓存", len(s.cache), 0)
+	quotaEqual(t, "试跑落盘", len(loadQuota(t, s).Sources), 0)
 }
 
 func TestStoreTestSourceFailure(t *testing.T) {
-	s := newTestStore(t)
-	res := s.TestSource(context.Background(), quota.Source{
-		ID: "x", Type: quota.TypeHTTP, URL: "http://127.0.0.1:1/x",
-	})
-	if res.OK || res.Error == "" {
-		t.Fatalf("连不上应报错: %#v", res)
+	for _, tc := range []struct {
+		name string
+		src  quota.Source
+		want string
+	}{
+		{"缺 URL", quota.Source{ID: "x", Type: quota.TypeHTTP}, "url"},
+		{"连不上", quota.Source{ID: "x", Type: quota.TypeHTTP, URL: "http://127.0.0.1:1/x"}, ""},
+		{"脚本无产出", quota.Source{ID: "scr", Type: quota.TypeScript, ScriptSource: `console.log("没有 JSON")`}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := newTestStore(t).TestSource(t.Context(), tc.src)
+			if res.OK || res.Error == "" || !strings.Contains(res.Error, tc.want) {
+				t.Fatalf("试跑应报错: %#v", res)
+			}
+			quotaEqual(t, "失败状态", res.Status, quota.StatusUnknown)
+			if res.RawValue != nil || res.Warning != "" {
+				t.Fatal("采集前或采集失败不应回显原始值或来源")
+			}
+		})
 	}
 }
 
 func TestStoreTestSourceBackfillsMaskedSecret(t *testing.T) {
-	var gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"used":1,"total":4}`))
-	}))
-	defer srv.Close()
-
-	s := newTestStore(t)
-	realKey := "sk-realkey12345"
-	if _, err := s.UpsertSource(quota.Source{
-		ID: "h", Name: "H", Type: quota.TypeHTTP, URL: srv.URL, APIKey: realKey,
-	}, false); err != nil {
-		t.Fatal(err)
-	}
-
-	// 前端回传掩码密钥试跑：必须还原成已保存的真实值，否则试跑永远 401
-	res := s.TestSource(context.Background(), quota.Source{
-		ID: "h", Type: quota.TypeHTTP, URL: srv.URL, APIKey: quota.MaskSecret(realKey),
+	const key = "sk-realkey12345"
+	url := quotaStub(t, `{"used":1,"total":4}`, func(r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			t.Error("未带上已保存的真实密钥")
+		}
 	})
-	if !res.OK {
+	src := quota.Source{ID: "h", Type: quota.TypeHTTP, URL: url, APIKey: key}
+	s := newTestStore(t, src)
+	src.APIKey = quota.MaskSecret(key)
+	if res := s.TestSource(t.Context(), src); !res.OK {
 		t.Fatalf("试跑应成功: %s", res.Error)
-	}
-	if gotAuth != "Bearer "+realKey {
-		t.Fatalf("应带上已保存的真实密钥，实得 %q", gotAuth)
 	}
 }
 
 func TestStoreTestSourceScript(t *testing.T) {
-	s := newTestStore(t)
-	res := s.TestSource(context.Background(), quota.Source{
+	res := newTestStore(t).TestSource(t.Context(), quota.Source{
 		ID: "scr", Type: quota.TypeScript,
 		ScriptSource: `output({used: 3, total: 12, unit: "CREDITS"})`,
 	})
-	// 脚本要拉子进程，用测试二进制的 TestMain 沙箱分支；这里只断言它能跑通
 	if !res.OK {
 		t.Fatalf("脚本试跑应成功: %s", res.Error)
 	}
@@ -565,40 +440,17 @@ func TestStoreTestSourceScript(t *testing.T) {
 	}
 }
 
-func TestStoreTestSourceScriptBadOutput(t *testing.T) {
-	s := newTestStore(t)
-	res := s.TestSource(context.Background(), quota.Source{
-		ID: "scr", Type: quota.TypeScript, ScriptSource: `console.log("没有 JSON")`,
-	})
-	if res.OK || res.Error == "" {
-		t.Fatalf("脚本无产出应报错: %#v", res)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// SafeConfig
-// ---------------------------------------------------------------------------
-
 func TestSafeConfigMasksSecrets(t *testing.T) {
-	s := newTestStore(t)
-	if _, err := s.UpsertSource(quota.Source{
-		ID: "s", Type: quota.TypeHTTP, URL: "https://x", APIKey: "sk-abcdefghijklmn",
-	}, false); err != nil {
-		t.Fatal(err)
-	}
+	const key = "sk-abcdefghijklmn"
+	s := newTestStore(t, quota.Source{ID: "s", Type: quota.TypeHTTP, URL: "https://x", APIKey: key})
 	cfg, err := s.SafeConfig()
-	if err != nil {
-		t.Fatalf("不应报错: %v", err)
-	}
+	requireNoError(t, err)
 	if !quota.IsMasked(cfg.Sources[0].APIKey) {
-		t.Fatalf("下发配置里的密钥必须掩码: %q", cfg.Sources[0].APIKey)
+		t.Fatal("下发配置里的密钥必须掩码")
 	}
-	// 且不能改动原文件
-	raw, _ := os.ReadFile(s.Path())
-	if !strings.Contains(string(raw), "sk-abcdefghijklmn") {
+	raw, err := os.ReadFile(s.Path())
+	requireNoError(t, err)
+	if !strings.Contains(string(raw), key) {
 		t.Fatal("SafeConfig 不应改动磁盘上的配置")
 	}
 }
-
-// 保证 json 包被用到（上游配置解析测试依赖它）
-var _ = json.Marshal

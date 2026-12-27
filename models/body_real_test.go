@@ -3,7 +3,6 @@ package models
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,13 +59,7 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 	dstPath := filepath.Join(filepath.Dir(src), "phase3-input.db")
 	_ = os.Remove(dstPath)
 	t.Cleanup(func() { _ = os.Remove(dstPath) })
-	Init(ctx, dstPath)
-	closeOnCleanup(t, DB)
-	dst := DB
-	// 组缓存只按组 id 索引，而新库的组 id 从 1 重新开始——上一个库里同号的组
-	// 是完全不同的内容。Init 里已经 Reset 过一次，这里再显式写一遍：这条测试
-	// 的每一条结论都建立在"取到的确实是这个库里的组"之上。
-	blockStore.Reset()
+	dst := initModelAt(t, dstPath)
 
 	rows, err := srcDB.Query(`SELECT id, input FROM chat_ios ORDER BY id`)
 	if err != nil {
@@ -85,10 +78,7 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 		seen      int64
 		checkByte int64
 		storedCol int64
-		nBlockRow int64
-		nRowFrame int64
-		nPlain    int64
-		nEmpty    int64
+		shapes    corpusStats
 		nRefs     int64
 		writeDur  time.Duration
 		readDur   time.Duration
@@ -103,22 +93,18 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 		}
 
 		// ── 写：生产写路径。每次 Create 自己一个事务，与线上一个请求一次写入同形 ──
-		created := make([]ChatIO, 0, len(bs))
+		ids := make([]uint, 0, len(bs))
 		w0 := time.Now()
 		for _, s := range bs {
 			io := ChatIO{LogId: uint(s.id), Input: BodyBytes(s.body)}
 			if err := gorm.G[ChatIO](dst).Create(ctx, &io); err != nil {
 				t.Fatalf("源行 %d 写入失败：%v", s.id, err)
 			}
-			created = append(created, io)
+			ids = append(ids, io.ID)
 		}
 		writeDur += time.Since(w0)
 
 		// ── 读：生产读路径（AfterFind → 按引用还原）──
-		ids := make([]uint, 0, len(created))
-		for _, c := range created {
-			ids = append(ids, c.ID)
-		}
 		r0 := time.Now()
 		back, err := gorm.G[ChatIO](dst).Where("id IN ?", ids).Find(ctx)
 		if err != nil {
@@ -131,9 +117,9 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 		}
 
 		for i, s := range bs {
-			got, ok := byID[created[i].ID]
+			got, ok := byID[ids[i]]
 			if !ok {
-				t.Fatalf("源行 %d 读不回来（目标 id %d）", s.id, created[i].ID)
+				t.Fatalf("源行 %d 读不回来（目标 id %d）", s.id, ids[i])
 			}
 			if !bytes.Equal(got.Input, s.body) {
 				t.Fatalf("源行 %d 的 input 还原不一致：%d 字节 → %d 字节，%s",
@@ -143,91 +129,44 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 			seen++
 		}
 
-		// ── 库里到底存成了什么 ──
-		//
 		// typeof 必须与形态一一对上。这是迁移挑候选行（`typeof(input)='text'`）
 		// 的依据，也是"帧按 BLOB 落进 TEXT 亲和列"这条不变量的唯一证明——
 		// 亲和性一旦把帧转成了 TEXT，帧就永久损坏，而上面那次 bytes.Equal
 		// 会照过（它读的是模型层解出来的明文）。
 		shapeQ := `SELECT id, COALESCE(typeof(input), 'null'),
 				COALESCE(length(CAST(input AS BLOB)), 0), input
-			FROM chat_ios WHERE id IN (?` + repeatComma(len(ids)-1) + `)`
-		args := make([]any, len(ids))
-		for i, id := range ids {
-			args[i] = id
-		}
-		srows, err := dst.Raw(shapeQ, args...).Rows()
-		if err != nil {
-			t.Fatalf("读落库形态失败：%v", err)
-		}
-		for srows.Next() {
-			var (
-				id  uint
-				typ string
-				ln  int
-				raw []byte
-			)
-			if err := srows.Scan(&id, &typ, &ln, &raw); err != nil {
-				srows.Close()
-				t.Fatalf("读落库形态失败：%v", err)
-			}
+			FROM chat_ios WHERE id IN ?`
+		for row := range testRows(t, dst, shapeQ, ids) {
+			var id uint
+			var typ string
+			var ln int
+			var raw []byte
+			scanRow(t, row, &id, &typ, &ln, &raw)
 			storedCol += int64(ln)
-			if ln == 0 {
-				// 空 body 保持原样：NULL 仍是 NULL、空串仍是空串。别为了
-				// "顺便压一下"改动历史行的 typeof 分布。
-				if typ != "null" && typ != "text" {
-					srows.Close()
-					t.Fatalf("行 %d 的空 input 落成了 %s", id, typ)
+			if ln != len(raw) {
+				t.Fatalf("行 %d 的 input 长度 %d，读到 %d 字节", id, ln, len(raw))
+			}
+			f := shapes.inspect(t, int64(id), raw)
+			if f == nil {
+				if typ != "text" && !(ln == 0 && typ == "null") {
+					t.Fatalf("行 %d 的明文或空 input 落成了 %s", id, typ)
 				}
-				nEmpty++
 				continue
 			}
-			f, err := compress.Unmarshal(raw)
-			switch {
-			case errors.Is(err, compress.ErrNotFrame):
-				if typ != "text" {
-					srows.Close()
-					t.Fatalf("行 %d 存的是明文，typeof 却是 %s", id, typ)
+			if typ != "blob" {
+				t.Fatalf("行 %d 存的是 %s 帧，typeof 却是 %s", id, f.Type, typ)
+			}
+			if f.Type == compress.TypeBlockRefs {
+				refs, err := DecodeRefsFrame(*f)
+				if err != nil || len(refs) == 0 {
+					t.Fatalf("行 %d 引用序列损坏或为空：%v", id, err)
 				}
-				nPlain++
-			case err != nil:
-				srows.Close()
-				t.Fatalf("行 %d 的帧头不可信：%v", id, err)
-			default:
-				if typ != "blob" {
-					srows.Close()
-					t.Fatalf("行 %d 存的是 %s 帧，typeof 却是 %s——列亲和性把帧转坏了",
-						id, f.Type, typ)
-				}
-				switch f.Type {
-				case compress.TypeBlockRefs:
-					refs, err := DecodeRefsFrame(f)
-					if err != nil {
-						srows.Close()
-						t.Fatalf("行 %d 的引用序列坏了：%v", id, err)
-					}
-					if len(refs) == 0 {
-						srows.Close()
-						t.Fatalf("行 %d 存成了块表形态却一条引用都没有", id)
-					}
-					nRefs += int64(len(refs))
-					nBlockRow++
-					if len(blockRowIDs) < 20 {
-						blockRowIDs = append(blockRowIDs, id)
-					}
-				case compress.TypeRowFrame:
-					nRowFrame++
-				default:
-					srows.Close()
-					t.Fatalf("行 %d 的 input 里装着 %s 帧，这一列不装这种", id, f.Type)
+				nRefs += int64(len(refs))
+				if len(blockRowIDs) < 20 {
+					blockRowIDs = append(blockRowIDs, id)
 				}
 			}
 		}
-		if err := srows.Err(); err != nil {
-			srows.Close()
-			t.Fatalf("读落库形态中断：%v", err)
-		}
-		srows.Close()
 
 		if seen%2048 < batch {
 			t.Logf("已过 %d/%d 行，用时 %.1f s（写完 %.1f s / 读回 %.1f s）",
@@ -291,7 +230,7 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 	t.Logf("")
 	t.Logf("全部 %d 行逐字节还原一致（%s）", seen, humanBytes(checkByte))
 	t.Logf("行形态：块表 %d 行（共 %d 条引用，平均 %.1f 块/行）｜逐行帧 %d 行｜存明文 %d 行｜空 %d 行",
-		nBlockRow, nRefs, float64(nRefs)/float64(max(nBlockRow, 1)), nRowFrame, nPlain, nEmpty)
+		shapes.refFrames, nRefs, float64(nRefs)/float64(max(shapes.refFrames, 1)), shapes.rowFrames, shapes.plains, shapes.empties)
 	t.Logf("唯一块 %d 个 / %s，平均块 %s；组 %d 个，平均一组 %s",
 		nBlocks, humanBytes(uniqBytes), humanBytes(uniqBytes/max(nBlocks, 1)),
 		nGroups, humanBytes(groupBytes/max(nGroups, 1)))
@@ -320,61 +259,21 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 		humanBytes(BlockGroupTarget), p.packedGroups, humanBytes(p.packed), verdict)
 
 	// ── 真实写路径的第二半：Updates(OutputUnion) 不许碰 input（陷阱 A）──
-	assertOutputUpdateKeepsInput(t, dst, ctx, blockRowIDs)
+	assertOutputUpdateKeepsInput(t, dst, blockRowIDs)
 }
 
-// assertOutputUpdateKeepsInput 拿真行验陷阱 A。
-//
-// `service/chat.go` 记完响应体写的就是这一句：
-//
-//	Updates(ctx, models.ChatIO{OutputUnion: *output})
-//
-// 它只为补上输出列。若钩子挂在 BeforeSave 上，这次更新会带着零值 Input 走一遍
-// 钩子，把已经存好的请求体覆盖掉——**静默丢数据，而且体积上还"更省"**。
-// 单测里验过，但那是手写数据；这里拿真行、真字节再验一遍，因为这是这套方案里
-// 最贵的一种错。
-func assertOutputUpdateKeepsInput(t *testing.T, db *gorm.DB, ctx context.Context, ids []uint) {
+func assertOutputUpdateKeepsInput(t *testing.T, db *gorm.DB, ids []uint) {
 	t.Helper()
 	if len(ids) == 0 {
 		t.Fatal("没有一行走块表，陷阱 A 这条断言等于没验")
 	}
-	beforeBlocks := blockCount(t, db)
-
+	before := blockCount(t, db)
 	for _, id := range ids {
-		want, err := gorm.G[ChatIO](db).Where("id = ?", id).First(ctx)
-		if err != nil {
-			t.Fatalf("行 %d 读不出来：%v", id, err)
-		}
-		// 库里此刻的**原始列**（引用帧），不是模型层解出来的明文
-		stored := rawColumn(t, db, id, "input")
-		if !compress.LooksLikeFrame(stored) {
-			t.Fatalf("行 %d 的 input 不是帧，这条断言没验到块表行", id)
-		}
-
-		if _, err := gorm.G[ChatIO](db).Where("id = ?", id).
-			Updates(ctx, ChatIO{OutputUnion: OutputUnion{OfString: "补上的响应体"}}); err != nil {
-			t.Fatalf("行 %d 补响应体失败：%v", id, err)
-		}
-
-		if after := rawColumn(t, db, id, "input"); !bytes.Equal(stored, after) {
-			t.Fatalf("行 %d 的 input 被 Updates(OutputUnion) 改动了：%d 字节 → %d 字节",
-				id, len(stored), len(after))
-		}
-		got, err := gorm.G[ChatIO](db).Where("id = ?", id).First(ctx)
-		if err != nil {
-			t.Fatalf("行 %d 更新后读不回来：%v", id, err)
-		}
-		if !bytes.Equal(got.Input, want.Input) {
-			t.Fatalf("行 %d 补响应体后 input 变了：%d 字节 → %d 字节，%s",
-				id, len(want.Input), len(got.Input), firstDiff(want.Input, got.Input))
-		}
-		if got.OfString != "补上的响应体" {
-			t.Fatalf("行 %d 的响应体没补上：%q", id, got.OfString)
-		}
+		want := readChatIO(t, db, id)
+		checkOutputUpdate(t, db, id, "id = ?", id, want.Input, "补上的响应体")
 	}
-
-	if after := blockCount(t, db); after != beforeBlocks {
-		t.Fatalf("补响应体顺带写了块：%d → %d", beforeBlocks, after)
+	if after := blockCount(t, db); after != before {
+		t.Fatalf("补响应体顺带写了块：%d → %d", before, after)
 	}
 	t.Logf("陷阱 A：%d 行真行补响应体后，input 的原始字节与还原结果都没变，块表也没长", len(ids))
 }
@@ -405,12 +304,6 @@ func measureOnlineVsPacked(t *testing.T, db *gorm.DB) rpPack {
 		t.Fatalf("读线上组失败：%v", err)
 	}
 
-	rows, err := db.Raw(`SELECT group_id, off, size FROM blocks ORDER BY id`).Rows()
-	if err != nil {
-		t.Fatalf("读块表失败：%v", err)
-	}
-	defer rows.Close()
-
 	var (
 		curGID int64 = -1
 		curGrp []byte
@@ -428,20 +321,15 @@ func measureOnlineVsPacked(t *testing.T, db *gorm.DB) rpPack {
 		p.packedGroups++
 		buf = buf[:0]
 	}
-	for rows.Next() {
-		var (
-			gid  int64
-			off  int
-			size int
-		)
-		if err := rows.Scan(&gid, &off, &size); err != nil {
-			t.Fatalf("读块表失败：%v", err)
-		}
+	for rows := range testRows(t, db, "SELECT group_id, off, size FROM blocks ORDER BY id") {
+		var gid int64
+		var off, size int
+		scanRow(t, rows, &gid, &off, &size)
 		if gid != curGID {
 			curGrp = loadGroupPlain(t, db, gid)
 			curGID = gid
 		}
-		if off < 0 || size < 0 || off+size > len(curGrp) {
+		if off < 0 || size < 0 || off > len(curGrp)-size {
 			t.Fatalf("块落在组 %d 的 %d..%d 之外（组长 %d）", gid, off, off+size, len(curGrp))
 		}
 		blk := curGrp[off : off+size]
@@ -449,9 +337,6 @@ func measureOnlineVsPacked(t *testing.T, db *gorm.DB) rpPack {
 			flush()
 		}
 		buf = append(buf, blk...)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("块表遍历中断：%v", err)
 	}
 	flush()
 	return p

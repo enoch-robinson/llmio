@@ -11,17 +11,8 @@ type prefixHint struct {
 	lower, upper []string
 }
 
-// Index the boundary between the first two UTF-8 characters. A suffix
-// like 令 also occurs in ordinary text such as 命令. Share the rare PEM
-// flag without sending these pairs through the ASCII trigram scanner.
 var localPassportLabels = []string{"护照", "護照", "证件号", "證件號", "パスポート"}
 var localPasswordLabels = []string{"密码", "密碼", "口令", "パスワード", "비밀번호"}
-
-func init() {
-	for _, label := range append(localPassportLabels, localPasswordLabels...) {
-		indexHint(prefixHint{flag: flagSecretPrefix, lower: []string{label[1:4]}})
-	}
-}
 
 var (
 	usccHint     = foldedHint(flagScope, "scc")
@@ -138,9 +129,6 @@ func (r *scalarIndex) checkGram(i int) {
 }
 
 func (r *ruleScan) hinted(h *prefixHint) bool {
-	if r.flags&h.flag == 0 {
-		return false
-	}
 	if h.bit != 0 && len(r.text) >= sparseMin {
 		if !r.indexedHints {
 			r.indexHints()
@@ -152,16 +140,15 @@ func (r *ruleScan) hinted(h *prefixHint) bool {
 			return true
 		}
 	}
-	return has(r.text, h.lower...) || r.flags&flagUpper != 0 && has(r.text, h.upper...)
+	return has(r.text, h.lower...) || has(r.text, h.upper...)
 }
 
 func (r *ruleScan) passportLabel() bool {
-	return r.flags&flagUnicode != 0 && (strings.Contains(r.text, "ſ") ||
-		r.flags&flagSecretPrefix != 0 && has(r.text, localPassportLabels...)) || r.hinted(&passportHint)
+	return strings.Contains(r.text, "ſ") || has(r.text, localPassportLabels...) || r.hinted(&passportHint)
 }
 
 func (r *ruleScan) passwordLabel() bool {
-	return r.flags&flagUnicode != 0 && strings.Contains(r.text, "ſ") || r.hinted(&passwordHint)
+	return strings.Contains(r.text, "ſ") || r.hinted(&passwordHint)
 }
 
 // Most tokens do not even contain a possible rule prefix. Classify bytes
@@ -170,15 +157,9 @@ const (
 	flagControl uint16 = 1 << iota
 	flagDigit
 	flagAPI
-	flagWallet
 	flagSeparator
 	flagAt
-	flagSecretPrefix
 	flagScope
-	flagUnicode
-	flagMAC
-	flagUpper
-	flagQuote
 	flagBearer
 	flagXprv
 	flagPassLabel
@@ -189,9 +170,6 @@ var classes = func() (c [256]uint16) {
 	for i := range 32 {
 		c[i] = flagControl
 	}
-	for i := 128; i < 256; i++ {
-		c[i] = flagUnicode
-	}
 	add := func(chars string, bit uint16) {
 		for _, v := range []byte(chars) {
 			c[v] |= bit
@@ -199,13 +177,8 @@ var classes = func() (c [256]uint16) {
 	}
 	add("0123456789", flagDigit)
 	add("-_AS", flagAPI)
-	add("5KL:", flagWallet)
 	add(":=", flagSeparator)
-	add("\"'", flagQuote)
 	add("@", flagAt)
-	add("P", flagSecretPrefix)
-	add(":-", flagMAC)
-	add("ABCDEFGHIJKLMNOPQRSTUVWXYZ", flagUpper)
 	return
 }()
 

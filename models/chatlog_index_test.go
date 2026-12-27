@@ -7,22 +7,6 @@ import (
 	"testing"
 )
 
-// initModelAt 在指定路径上走一次真实初始化，测试结束时关连接、还原包级状态。
-func initModelAt(t *testing.T, path string) {
-	t.Helper()
-	prevDB, prevPath := DB, DBPath
-	closeCurrentDB(t)
-	Init(context.Background(), path)
-	t.Cleanup(func() {
-		if DB != nil {
-			if sqlDB, err := DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
-		DB, DBPath = prevDB, prevPath
-	})
-}
-
 // deleted_at 恒为 NULL，这条索引会被计划器优先选中（详见 DropChatLogsDeletedAtIndex）。
 func TestFreshDBCreatesNoChatLogsDeletedAtIndex(t *testing.T) {
 	initModelAt(t, filepath.Join(t.TempDir(), "fresh.db"))
@@ -48,17 +32,12 @@ func TestInitDropsLegacyChatLogsDeletedAtIndex(t *testing.T) {
 	}
 
 	// 真机上就是"升级镜像后重启"这一步
-	closeCurrentDB(t)
-	Init(context.Background(), path)
+	restartModelAt(t, path)
 
 	if indexExists(t, DB, "idx_chat_logs_deleted_at") {
 		t.Fatal("升级之后旧索引还在：分析页取数会继续全表扫")
 	}
-	var n int64
-	if err := DB.Raw(`SELECT COUNT(*) FROM chat_logs`).Scan(&n).Error; err != nil {
-		t.Fatalf("查行数失败：%v", err)
-	}
-	if n != 1 {
+	if n := countRowsWhere(t, "chat_logs", "1"); n != 1 {
 		t.Fatalf("摘索引动了数据：行数 %d，want 1", n)
 	}
 }
@@ -77,23 +56,15 @@ func TestDropChatLogsDeletedAtIndexIsIdempotent(t *testing.T) {
 	}
 }
 
-// 摘掉三条前缀冗余单列索引，同时复合索引与数据必须原样保留。
+// 摘掉六条前缀冗余单列索引，同时复合索引与数据必须原样保留。
 func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-prefix-idx.db")
 	initModelAt(t, path)
 
 	// 手工补回老版本标签建出来的存量形态
-	legacy := []struct{ name, col string }{
-		{"idx_chat_logs_name", "name"},
-		{"idx_chat_logs_status", "status"},
-		{"idx_chat_logs_auth_key_id", "auth_key_id"},
-		{"idx_chat_logs_provider_name", "provider_name"},
-		{"idx_chat_logs_provider_model", "provider_model"},
-		{"idx_chat_logs_user_agent", "user_agent"},
-	}
-	for _, idx := range legacy {
-		if err := DB.Exec("CREATE INDEX " + idx.name + " ON chat_logs(" + idx.col + ")").Error; err != nil {
-			t.Fatalf("造旧索引 %s 失败：%v", idx.name, err)
+	for _, idx := range chatLogIndexes {
+		if err := DB.Exec("CREATE INDEX " + idx.legacy + " ON chat_logs(" + idx.column + ")").Error; err != nil {
+			t.Fatalf("造旧索引 %s 失败：%v", idx.legacy, err)
 		}
 	}
 	if err := DB.Exec(`INSERT INTO chat_logs (created_at, name, status, auth_key_id)
@@ -102,34 +73,10 @@ func TestInitDropsPrefixRedundantChatLogsIndexes(t *testing.T) {
 	}
 
 	// 真机上就是"升级镜像后重启"这一步
-	closeCurrentDB(t)
-	Init(context.Background(), path)
+	restartModelAt(t, path)
 
-	for _, idx := range legacy {
-		if indexExists(t, DB, idx.name) {
-			t.Fatalf("升级之后冗余单列索引 %s 还在：每次写入都要多付一份维护成本", idx.name)
-		}
-	}
-	// 复合索引与 created_at 单列索引必须原样留住（后者是复合索引的第二列）
-	want := map[string][]string{
-		"idx_chat_logs_created_at":             {"created_at"},
-		"idx_chat_logs_status_created":         {"status", "created_at"},
-		"idx_chat_logs_key_created":            {"auth_key_id", "created_at"},
-		"idx_chat_logs_name_created":           {"name", "created_at"},
-		"idx_chat_logs_provider_name_created":  {"provider_name", "created_at"},
-		"idx_chat_logs_provider_model_created": {"provider_model", "created_at"},
-		"idx_chat_logs_ua_created":             {"user_agent", "created_at"},
-	}
-	for index, wantCols := range want {
-		if got := indexColumns(t, DB, index); strings.Join(got, ",") != strings.Join(wantCols, ",") {
-			t.Fatalf("索引 %s 的列应为 %v，实得 %v", index, wantCols, got)
-		}
-	}
-	var n int64
-	if err := DB.Raw(`SELECT COUNT(*) FROM chat_logs`).Scan(&n).Error; err != nil {
-		t.Fatalf("查行数失败：%v", err)
-	}
-	if n != 1 {
+	checkChatLogIndexes(t, DB)
+	if n := countRowsWhere(t, "chat_logs", "1"); n != 1 {
 		t.Fatalf("摘索引动了数据：行数 %d，want 1", n)
 	}
 }
@@ -155,18 +102,7 @@ func TestChatLogHotPathQueryPlansUseCompositeIndexes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var plan []struct{ Detail string }
-			if err := DB.Raw("EXPLAIN QUERY PLAN " + tc.sql).Scan(&plan).Error; err != nil {
-				t.Fatalf("EXPLAIN QUERY PLAN 失败：%v\nSQL: %s", err, tc.sql)
-			}
-			details := make([]string, 0, len(plan))
-			for _, p := range plan {
-				details = append(details, p.Detail)
-			}
-			joined := strings.Join(details, " | ")
-			if !strings.Contains(joined, tc.wantIndex) {
-				t.Fatalf("没走 %s：%s", tc.wantIndex, joined)
-			}
+			joined := checkQueryIndex(t, tc.wantIndex, tc.sql)
 			if strings.Contains(joined, "TEMP B-TREE") {
 				t.Fatalf("出现了临时 B 树排序（说明索引只用来过滤、没提供顺序）：%s", joined)
 			}

@@ -63,16 +63,13 @@ func assignmentField(text string, sep int) string {
 
 func (s *scanner) hexCredentials(r *ruleScan, key string) {
 	text := r.text
-	if len(text) < 32 || r.flags&flagDigit == 0 {
+	if len(text) < 32 {
 		return
 	}
 	if len(text) == 32 {
 		if r.policy.hexField(key) && businessHex(text) {
 			s.record(r, "SECRET", 0, 32)
 		}
-		return
-	}
-	if r.flags&flagSeparator == 0 {
 		return
 	}
 	// Two byte searches keep the common sparse case vectorized. Each pass

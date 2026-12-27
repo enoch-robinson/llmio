@@ -27,7 +27,7 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	const text = "192.0.2.1 alice@company.cn\nAuthorization: Bearer link-marker"
 	var primaryCalls, backupCalls atomic.Int32
 	var failedTag atomic.Value
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		primaryCalls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		msg := gjson.GetBytes(raw, "messages.0.content").Str
@@ -37,9 +37,8 @@ func TestPrivacyRouteFailover(t *testing.T) {
 		}
 		failedTag.Store(tag)
 		w.WriteHeader(502)
-	}))
-	defer primary.Close()
-	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		backupCalls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		msg := exitInput(raw, "messages.0.content")
@@ -49,26 +48,17 @@ func TestPrivacyRouteFailover(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"type":"message","role":"assistant","content":[{"type":"text","text":%q}],"usage":{"input_tokens":4,"output_tokens":3}}`, msg+" "+prev)
-	}))
-	defer backup.Close()
+	})
 	cfg := setupPrivacy(t, primary.URL)
 	db := models.DB
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var link models.ModelWithProvider
-	must(db.First(&link).Error)
-	must(db.Model(&models.Model{}).Where("id=?", link.ModelID).Updates(map[string]any{"max_retry": 2, "prefer_direct": false}).Error)
-	alt := models.Provider{Name: "backup", Type: consts.StyleAnthropic, Config: `{"base_url":"` + backup.URL + `","api_key":"testing"}`}
-	must(db.Create(&alt).Error)
-	other := models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "target", Weight: 1, Status: new(true), Backup: new(true)}
-	must(db.Create(&other).Error)
+	link := relayLink(t)
+	requireNoError(t, db.Model(&models.Model{}).Where("id=?", link.ModelID).Updates(map[string]any{"max_retry": 2, "prefer_direct": false}).Error)
+	other := relayBackup(t, backup.URL, "backup", consts.StyleAnthropic, models.ModelWithProvider{
+		ModelID: link.ModelID, ProviderModel: "target",
+	})
 	cfg.Policies = []privacy.Policy{
 		{Name: "baseline", Mode: "enforce", Infrastructure: true},
-		{Name: "provider", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{alt.ID}, Keys: []uint{42}}, Personal: true, Infrastructure: true, Actions: map[string]privacy.Action{"INFRA": {Action: "warn"}}},
+		{Name: "provider", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{other.ProviderID}, Keys: []uint{42}}, Personal: true, Infrastructure: true, Actions: map[string]privacy.Action{"INFRA": {Action: "warn"}}},
 		{Name: "link", Mode: "enforce", Bind: privacy.Binding{Associations: []uint{other.ID}, Models: []string{"m-test"}}, Secrets: true},
 	}
 	publish(t, cfg)
@@ -80,11 +70,9 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	}
 	check := func(w *httptest.ResponseRecorder, outcome string, attempts, restored int) {
 		t.Helper()
-		waitFor(t, "completed logs", func() bool { return len(service.RunningLogs()) == 0 })
-		flushAsyncLogs(t)
-		var ev models.PrivacyEvent
-		must(db.Where("trace=?", w.Header().Get("X-LLMIO-Trace")).First(&ev).Error)
-		if ev.Outcome != outcome || ev.Attempts != attempts || ev.Restored != restored || ev.ProviderID != alt.ID || ev.AssociationID != other.ID {
+		waitRelayLogs(t)
+		ev := relayAudit(t, w.Header().Get("X-LLMIO-Trace"))
+		if ev.Outcome != outcome || ev.Attempts != attempts || ev.Restored != restored || ev.ProviderID != other.ProviderID || ev.AssociationID != other.ID {
 			t.Errorf("outcome=%s attempts=%d restored=%d", ev.Outcome, ev.Attempts, ev.Restored)
 		}
 	}
@@ -98,7 +86,7 @@ func TestPrivacyRouteFailover(t *testing.T) {
 	}
 	check(w, "privacy_blocked", 1, 0)
 	var n int64
-	must(db.Model(&models.ChatIO{}).Count(&n).Error)
+	requireNoError(t, db.Model(&models.ChatIO{}).Count(&n).Error)
 	if n != 0 {
 		t.Error("unexpected persisted body")
 	}
@@ -107,17 +95,13 @@ func TestPrivacyRouteFailover(t *testing.T) {
 func TestPrivacyCoverage(t *testing.T) {
 	cfg := setupPrivacy(t, "https://example.org")
 	db := models.DB
-	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.AutoMigrate(&models.AuthKey{}))
 	keys := []models.AuthKey{
 		{Key: "sensitive-key", AllowAll: new(true)},
 		{Key: "other", Models: []string{"other"}},
 		{Key: "shared", Models: []string{"m-test"}},
 	}
-	if err := db.Create(&keys).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&keys).Error)
 	cfg.Policies[0].Bind.Keys = []uint{keys[0].ID}
 	publish(t, cfg)
 	r := gin.New()
@@ -146,7 +130,7 @@ func TestPrivacyCoverage(t *testing.T) {
 
 func TestPrivacyRouteBinding(t *testing.T) {
 	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		v := gjson.GetBytes(raw, "messages.0.content").Str
@@ -154,20 +138,14 @@ func TestPrivacyRouteBinding(t *testing.T) {
 			t.Error("provider-only policy skipped")
 		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, v)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
-	var link models.ModelWithProvider
-	if err := models.DB.First(&link).Error; err != nil {
-		t.Fatal(err)
-	}
+	link := relayLink(t)
 	p := &cfg.Policies[0]
 	p.Bind = privacy.Binding{Providers: []uint{link.ProviderID}, Associations: []uint{link.ID}}
 	p.NoRestore = true
 	publish(t, cfg)
-	if err := service.InitPrivacy(models.DB, true); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.InitPrivacy(models.DB, true))
 	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), privacy.Prefix) || strings.Contains(w.Body.String(), sampleAddress) {
 		t.Errorf("route no_restore ignored: %d", w.Code)
@@ -225,10 +203,7 @@ func TestPrivacyRouteBinding(t *testing.T) {
 
 func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 	cfg := setupPrivacy(t, "http://127.0.0.1:1")
-	var link models.ModelWithProvider
-	if err := models.DB.First(&link).Error; err != nil {
-		t.Fatal(err)
-	}
+	link := relayLink(t)
 	p := &cfg.Policies[0]
 	p.Bind = privacy.Binding{Providers: []uint{link.ProviderID}, Associations: []uint{link.ID}}
 	p.Domains = []string{"private"}
@@ -255,20 +230,16 @@ func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 	const text = sampleAddress + " 192.0.2.2\nAuthorization: Bearer alias-only"
 	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		if bytes.Contains(raw, []byte(sampleAddress)) || bytes.Contains(raw, []byte("192.0.2.2")) || bytes.Contains(raw, []byte("alias-only")) || bytes.Count(raw, []byte(privacy.Prefix)) != 3 {
 			t.Error("reroute lost a source or destination policy")
 		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"total_tokens":1}}`, gjson.GetBytes(raw, "messages.0.content").Str)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
-	var link models.ModelWithProvider
-	if err := models.DB.First(&link).Error; err != nil {
-		t.Fatal(err)
-	}
+	link := relayLink(t)
 	cfg.Policies[0].Bind.Models = []string{"alias"}
 	cfg.Policies[0].Secrets = false
 	cfg.Policies[0].RouteTo = "m-test"
@@ -299,7 +270,7 @@ func TestModelOrderPreservesProtectedStream(t *testing.T) {
 
 	arrived := make(chan struct{})
 	var arrivedOnce sync.Once
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		tag := gjson.GetBytes(raw, "messages.0.content").Str
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -320,21 +291,15 @@ func TestModelOrderPreservesProtectedStream(t *testing.T) {
 		if flusher != nil {
 			flusher.Flush()
 		}
-	}))
-	defer up.Close()
+	})
 	defer releaseUpstream()
 
 	cfg := setupPrivacy(t, up.URL)
 	publish(t, cfg)
 	db := models.DB
-	var link models.ModelWithProvider
-	if err := db.First(&link).Error; err != nil {
-		t.Fatal(err)
-	}
+	link := relayLink(t)
 	other := models.Model{Name: "m-order-other", MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
-	if err := db.Create(&other).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&other).Error)
 
 	raw := strings.Replace(sampleChat, `"model":"m-test"`, `"model":"m-test","stream":true`, 1)
 	done := make(chan *httptest.ResponseRecorder, 1)

@@ -74,18 +74,8 @@ func ValidateChatGPTSetupModels(upstream, modelName, fastModel, device string) e
 }
 
 func validChatGPTSetupString(value string, maxRunes int) bool {
-	if value == "" || !utf8.ValidString(value) || value != strings.TrimSpace(value) {
-		return false
-	}
-	if utf8.RuneCountInString(value) > maxRunes {
-		return false
-	}
-	for _, r := range value {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	return value != "" && utf8.ValidString(value) && value == strings.TrimSpace(value) &&
+		utf8.RuneCountInString(value) <= maxRunes && strings.IndexFunc(value, unicode.IsControl) == -1
 }
 
 // SetupChatGPTDevice creates (or reuses) a logical
@@ -116,9 +106,18 @@ func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, mo
 	if err != nil {
 		return ChatGPTDeviceSetup{}, fmt.Errorf("%w: %v", ErrChatGPTKeyGeneration, err)
 	}
-	rawKey := consts.KeyPrefix + random
-
-	var result ChatGPTDeviceSetup
+	key := models.AuthKey{
+		Name:     device,
+		Key:      consts.KeyPrefix + random,
+		Status:   new(true),
+		IOLog:    new(false),
+		AllowAll: new(false),
+	}
+	type binding struct{ name, policy string }
+	bindings := []binding{{modelName, ""}}
+	if fastModel != "" {
+		bindings = []binding{{modelName, "standard"}, {fastModel, "fast"}}
+	}
 	err = models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var provider models.Provider
 		if err := tx.Where("id = ? AND type = ?", providerID, consts.StyleChatGPT).First(&provider).Error; err != nil {
@@ -128,38 +127,14 @@ func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, mo
 			return fmt.Errorf("load ChatGPT provider: %w", err)
 		}
 
-		names := []string{modelName}
-		basePolicy := ""
-		if fastModel != "" {
-			basePolicy = "standard"
-		}
-		if err := ensureChatGPTModelRoute(tx, providerID, upstream, modelName, basePolicy, capabilities); err != nil {
-			return err
-		}
-		if fastModel != "" {
-			if err := ensureChatGPTModelRoute(tx, providerID, upstream, fastModel, "fast", capabilities); err != nil {
+		for _, b := range bindings {
+			if err := ensureChatGPTModelRoute(tx, providerID, upstream, b.name, b.policy, capabilities); err != nil {
 				return err
 			}
-			names = append(names, fastModel)
+			key.Models = append(key.Models, b.name)
 		}
-
-		authKey := models.AuthKey{
-			Name:     device,
-			Key:      rawKey,
-			Status:   new(true),
-			IOLog:    new(false),
-			AllowAll: new(false),
-			Models:   names,
-		}
-		if err := tx.Create(&authKey).Error; err != nil {
+		if err := tx.Create(&key).Error; err != nil {
 			return fmt.Errorf("create ChatGPT device key: %w", err)
-		}
-		result = ChatGPTDeviceSetup{
-			KeyID:     authKey.ID,
-			Key:       rawKey,
-			Model:     modelName,
-			FastModel: fastModel,
-			Device:    device,
 		}
 		return nil
 	})
@@ -168,7 +143,13 @@ func SetupChatGPTDeviceModels(ctx context.Context, providerID uint, upstream, mo
 	}
 	InvalidateModelRouteCache()
 	InvalidateAuthKeyCache()
-	return result, nil
+	return ChatGPTDeviceSetup{
+		KeyID:     key.ID,
+		Key:       key.Key,
+		Model:     modelName,
+		FastModel: fastModel,
+		Device:    device,
+	}, nil
 }
 
 func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, policy string, capabilities ChatGPTSetupCapabilities) error {
@@ -232,27 +213,17 @@ func validateExistingChatGPTRoute(tx *gorm.DB, modelID, providerID uint, upstrea
 	if err := tx.Where("model_id = ? AND provider_id = ?", modelID, providerID).Limit(2).Find(&routes).Error; err != nil {
 		return fmt.Errorf("load ChatGPT route: %w", err)
 	}
-	if len(routes) != 1 {
+	if len(routes) != 1 || routes[0].ProviderModel != upstream {
 		return ErrChatGPTRouteConflict
 	}
 	route := routes[0]
-	if route.ProviderModel != upstream {
+	switch {
+	case policy == "standard" && route.TierPolicy != "" && route.TierPolicy != "client" && route.TierPolicy != policy,
+		policy == "fast" && route.TierPolicy != policy:
 		return ErrChatGPTRouteConflict
-	}
-	switch policy {
-	case "standard":
-		if route.TierPolicy != "" && route.TierPolicy != "client" && route.TierPolicy != "standard" {
-			return ErrChatGPTRouteConflict
-		}
-	case "fast":
-		if route.TierPolicy != "fast" {
-			return ErrChatGPTRouteConflict
-		}
-	}
-	if route.Status == nil || !*route.Status {
+	case route.Status == nil || !*route.Status:
 		return ErrChatGPTRouteDisabled
-	}
-	if route.Weight <= 0 || (route.Backup != nil && *route.Backup) {
+	case route.Weight <= 0 || (route.Backup != nil && *route.Backup):
 		return ErrChatGPTRouteUnavailable
 	}
 	return nil

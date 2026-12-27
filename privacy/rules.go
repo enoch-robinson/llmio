@@ -21,7 +21,6 @@ type ruleScan struct {
 type scalarIndex struct {
 	text               string
 	lower              string
-	flags              uint16
 	grams              uint16
 	indexedHints       bool
 	keySpace           bool
@@ -63,15 +62,19 @@ func (s *scanner) apply(r *ruleScan, kind string, rx *regexp.Regexp, accept func
 	if s.err != nil {
 		return
 	}
-	remaining := 4097 - s.count
-	pairs := rx.FindAllStringSubmatchIndex(r.text, remaining)
-	if len(pairs) >= remaining {
-		s.err = Limit
-		return
-	}
-	for _, pair := range pairs {
+	for _, pair := range s.submatches(rx, r.text) {
 		s.recordPair(r, kind, pair, 0, accept)
 	}
+}
+
+func (s *scanner) submatches(rx *regexp.Regexp, text string) [][]int {
+	remaining := 4097 - s.count
+	pairs := rx.FindAllStringSubmatchIndex(text, remaining)
+	if len(pairs) >= remaining {
+		s.err = Limit
+		return nil
+	}
+	return pairs
 }
 
 // Convert offsets from a suffix scan before checking context or applying
@@ -91,40 +94,26 @@ func (s *scanner) recordPair(r *ruleScan, kind string, pair []int, base int, acc
 
 func containsDigit(c candidate) (int, int) { return c.keep(hasDigits(c.value(), 1)) }
 
-// Omission is local to built-in detectors. Explicit actions, custom rules,
-// other policies and the sanitized log projection remain authoritative.
-func (s *scanner) includesPersonal(p *compiled, kind string) bool {
-	omitted := kind == "PERSON" && p.OmitNames || kind == "ADDRESS" && p.OmitAddresses
-	if s.projection || !omitted {
-		return true
-	}
-	return p.Actions[kind].Action != ""
-}
-
 func (s *scanner) personal(r *ruleScan, key string) {
-	text, flags := r.text, r.flags
-	if flags&flagUnicode != 0 || flags&flagDigit != 0 {
-		s.chineseIdentifiers(r, key)
-	}
-	if flags&flagAt != 0 {
-		s.emails(r)
-	}
-	if !s.indexed && flags&flagDigit != 0 && key != "" {
+	text := r.text
+	s.chineseIdentifiers(r, key)
+	s.emails(r)
+	if key != "" {
 		s.regionalField(r.policy, key, text)
 	}
-	if flags&flagDigit != 0 && len(text) >= 8 && r.hasNumericPair() {
+	if len(text) >= 8 && r.hasNumericPair() {
 		s.numbers(r, key)
 	}
-	if flags&flagDigit != 0 && len(text) >= 6 && r.passportLabel() && r.possible("pass.", "passport", "pasaport", "passeport", "passaporto", "reisepass", "reisdocument", "paspoort", "passnummer", "护照", "護照", "パスポート", "证件号", "證件號") {
+	if len(text) >= 6 && r.passportLabel() && r.possible("pass.", "passport", "pasaport", "passeport", "passaporto", "reisepass", "reisdocument", "paspoort", "passnummer", "护照", "護照", "パスポート", "证件号", "證件號") {
 		s.apply(r, "PASSPORT", passport, containsDigit)
 		if strings.Contains(text, ":") && has(text, "vo", "Vo", "vO", "VO") {
 			s.apply(r, "PASSPORT", passportExample, nil)
 		}
 	}
-	if flags&flagDigit != 0 && len(text) >= 12 && s.includesPersonal(r.policy, "ADDRESS") {
+	if len(text) >= 12 {
 		s.postalAddresses(r)
 	}
-	if flags&flagMAC != 0 && len(text) >= 17 && macHint(text) {
+	if len(text) >= 17 && macHint(text) {
 		s.apply(r, "MAC", mac, macCandidate)
 	}
 }
@@ -147,7 +136,7 @@ func cardLabelHint(text string) bool {
 	return false
 }
 func (s *scanner) numbers(r *ruleScan, key string) {
-	text, flags := r.text, r.flags
+	text := r.text
 	if len(text) >= sparseMin && onlyHexAssignments(text) {
 		return
 	}
@@ -183,11 +172,11 @@ func (s *scanner) numbers(r *ruleScan, key string) {
 	}
 	if bank && len(text) >= 15 {
 		s.ibans(r.policy, text, strings.EqualFold(key, "iban"))
-		if flags&flagSeparator != 0 && strings.Contains(text, ":") {
+		if strings.Contains(text, ":") {
 			s.apply(r, "IBAN", bankRecord, joinedAccount)
 		}
 	}
-	if dense && (flags&flagSeparator != 0 || flags&flagMAC != 0 || flags&flagUnicode != 0 || has(text, ".", "/")) {
+	if dense {
 		s.apply(r, "BIRTHDAY", birth, nil)
 	}
 }

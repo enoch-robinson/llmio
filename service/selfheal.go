@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,25 +15,20 @@ import (
 	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 
+	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/models"
 )
 
-// 请求体参数自愈：上游因请求体里含有它不认识的参数而报 400/422 时，把被点名
-// 的参数从实发请求体里删掉、同一家上游立即重发。判据与控制流见
-// docs/plans/usage-insights-plan.md §3.4/§3.5；本文件只放纯函数，接线在 chat.go。
-
-// SelfHealMaxDrops 一家上游最多删几个参数（多发自几次请求）。绝大多数请求至多
-// 带一两个非标参数；预算同时是防死循环的硬闸。
+// SelfHealMaxDrops 是单次选路的默认删参预算，工具内容降级另计一次。
 const SelfHealMaxDrops = 3
 
 // SelfHealNotePrefix 自愈记账短码前缀，后接参数路径（self_heal_dropped:top_k）。
 // 经 BridgeNotes 落到 chat_logs.bridge_notes，日志详情抽屉既有通道直接展示。
 const SelfHealNotePrefix = "self_heal_dropped:"
 
-// healableStatusCodes 只有这两个状态码可能是"参数不认识"：OpenAI/Anthropic/
-// vLLM 用 400，FastAPI 系网关默认 422。401/402/404/429/5xx 与参数存在性无关，
-// 一律走既有换家路径。
-var healableStatusCodes = map[int]bool{400: true, 422: true}
+func healableStatus(status int) bool {
+	return status == 400 || status == 422
+}
 
 // paramComplaintPatterns 短语类模式表，捕获组 1 = 参数路径。
 // 数据不是逻辑：新上游措辞 = 加一行正则 + 一条表驱动用例
@@ -89,10 +85,13 @@ func plainParamComplaint(body []byte) bool {
 // DetectParamComplaint 判定一条上游错误是否点名了"我们不认识的参数"。
 // 返回参数路径（JSON 点路径，支持 messages.0.foo 的数组下标写法）。
 func DetectParamComplaint(status int, body []byte) (string, bool) {
-	if !healableStatusCodes[status] {
+	if !healableStatus(status) {
 		return "", false
 	}
-	text := complaintText(body)
+	return complaintPath(complaintText(body))
+}
+
+func complaintPath(text string) (string, bool) {
 	for _, re := range paramComplaintPatterns {
 		if m := re.FindStringSubmatch(text); m != nil {
 			return m[1], true
@@ -111,9 +110,7 @@ func DetectParamComplaint(status int, body []byte) (string, bool) {
 func complaintText(body []byte) string {
 	for _, key := range []string{"error.message", "message"} {
 		v := gjson.GetBytes(body, key)
-		if !v.Exists() {
-			continue
-		}
+
 		switch {
 		case v.Type == gjson.String:
 			return v.String()
@@ -179,6 +176,35 @@ func ApplyDrop(raw []byte, path string) []byte {
 	return out
 }
 
+func (a *chatAttempt) heal(body []byte, contentType string, safe, complete bool) string {
+	text := complaintText(body)
+	if len(a.drops) < a.maxDrops && (safe || complete && !strings.Contains(strings.ToLower(contentType), "text/event-stream") && plainParamComplaint(body)) {
+		if path, ok := complaintPath(text); ok && PlanDrop(a.body, path, a.drops) {
+			if a.drops == nil {
+				a.drops = make(map[string]bool)
+			}
+			a.drops[path] = true
+			a.body = ApplyDrop(a.body, path)
+			a.notes.record([]bridge.Note{bridge.Note(SelfHealNotePrefix + path)})
+			a.log.Retry = a.retry + len(a.drops)
+			return "self-heal: dropped " + path
+		}
+	}
+	if !safe || a.downgraded || !toolContentArrayPattern.MatchString(text) {
+		return ""
+	}
+	next, images := FlattenToolContent(a.body)
+	if images < 0 || bytes.Equal(next, a.body) {
+		return ""
+	}
+	a.body, a.downgraded = next, true
+	if images > 0 {
+		a.notes.record([]bridge.Note{bridge.NoteDroppedToolResultImage})
+	}
+	a.log.Retry = a.retry + len(a.drops) + 1
+	return fmt.Sprintf("downgrade: tool content to text, %d image(s) dropped", images)
+}
+
 // DefaultSelfHealPolicy 默认开启：自愈替代的是"整单失败"，不是某个正常工作的
 // 功能；且每次删参都有记账与失败行可查，不是静默改写。
 func DefaultSelfHealPolicy() *models.SelfHealPolicy {
@@ -227,11 +253,7 @@ func InvalidateSelfHealPolicy() {
 	selfHealMu.Unlock()
 }
 
-// EnsureSelfHealPolicyConfig 在缺行时落一行默认策略。可重复调用。
-//
-// 这条比另外几个策略更要紧：GetSelfHealPolicy 跑在**每个聊天请求**的转发
-// 循环里（service/chat.go 的内层自愈），缺行时每次请求都会打一条
-// `record not found`。把它落成库里的显式行，噪音按请求数刷的问题才会消失。
+// EnsureSelfHealPolicyConfig 在缺行时落一行默认策略，避免每次缓存过期都报 record not found。
 func EnsureSelfHealPolicyConfig(ctx context.Context) error {
 	return models.EnsureConfigIfMissing(ctx, models.KeySelfHealPolicy, DefaultSelfHealPolicy())
 }
@@ -257,24 +279,22 @@ func FlattenToolContent(raw []byte) ([]byte, int) {
 	changed := false
 	i := 0
 	msgs.ForEach(func(_, msg gjson.Result) bool {
-		if msg.Get("role").String() == "tool" && msg.Get("content").IsArray() {
-			var texts []string
-			msg.Get("content").ForEach(func(_, part gjson.Result) bool {
-				if part.Get("type").String() == "image_url" {
+		if content := msg.Get("content"); content.IsArray() && msg.Get("role").String() == "tool" {
+			var text strings.Builder
+			content.ForEach(func(_, part gjson.Result) bool {
+				switch part.Get("type").String() {
+				case "image_url":
 					dropped++
-					return true
-				}
-				if part.Get("type").String() == "text" || part.Get("type").String() == "input_text" {
-					texts = append(texts, part.Get("text").String())
+				case "text", "input_text":
+					text.WriteString(part.Get("text").String())
 				}
 				return true
 			})
-			next, err := sjson.SetBytes(out, fmt.Sprintf("messages.%d.content", i), strings.Join(texts, ""))
+			next, err := sjson.SetBytes(out, fmt.Sprintf("messages.%d.content", i), text.String())
 			if err != nil {
-				return true // 单条失败不动整份 body，保守继续
+				return true
 			}
-			out = next
-			changed = true
+			out, changed = next, true
 		}
 		i++
 		return true

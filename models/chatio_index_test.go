@@ -3,10 +3,8 @@ package models
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -16,18 +14,7 @@ import (
 // 的一步**，只有走一遍真实初始化，"新装的服务有没有这个索引"才是真的被测了。
 func openTestDB(t *testing.T) {
 	t.Helper()
-	prev := DB
-	prevPath := DBPath
-	Init(context.Background(), filepath.Join(t.TempDir(), "chatio-idx.db"))
-	t.Cleanup(func() {
-		if DB != nil {
-			if sqlDB, err := DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
-		DB = prev
-		DBPath = prevPath
-	})
+	initModelAt(t, filepath.Join(t.TempDir(), "chatio-idx.db"))
 }
 
 // TestEnsureChatIOLogIDIndex_Created 新库初始化之后必须带上 log_id 索引。
@@ -51,13 +38,13 @@ func TestEnsureChatIOLogIDIndex_Created(t *testing.T) {
 func TestEnsureChatIOLogIDIndex_Idempotent(t *testing.T) {
 	openTestDB(t)
 
-	before := chatIOLogIDIndexRootpage(t, DB)
+	before := rootpage(t, DB, "index", "idx_chat_ios_log_id")
 	for i := 0; i < 3; i++ {
 		if err := EnsureChatIOLogIDIndex(context.Background()); err != nil {
 			t.Fatalf("第 %d 次重复调用失败：%v", i+1, err)
 		}
 	}
-	after := chatIOLogIDIndexRootpage(t, DB)
+	after := rootpage(t, DB, "index", "idx_chat_ios_log_id")
 
 	if before == 0 {
 		t.Fatal("索引不存在，这条用例的前提不成立")
@@ -141,15 +128,7 @@ func TestEnsureChatIOLogIDIndex_ReplacesWrongDefinition(t *testing.T) {
 		t.Fatal("修正之后索引不存在")
 	}
 
-	var cols []struct {
-		Name string
-	}
-	if err := DB.Raw("PRAGMA index_info('" + chatIOLogIDIndexName + "')").Scan(&cols).Error; err != nil {
-		t.Fatalf("读 index_info 失败：%v", err)
-	}
-	if len(cols) != 1 || cols[0].Name != "log_id" {
-		t.Fatalf("索引列 = %v，want 恰好 [log_id]", cols)
-	}
+	checkColumns(t, DB, chatIOLogIDIndexName, "log_id")
 }
 
 // TestChatIOUpdateUsesLogIDIndex 是这条索引真正要保住的东西：
@@ -166,25 +145,11 @@ func TestChatIOUpdateUsesLogIDIndex(t *testing.T) {
 		t.Fatalf("塞行失败：%v", err)
 	}
 
-	var plan []struct {
-		Detail string
-	}
-	// 与 service.updateChatIOOutput 发出的那条语句同形。
-	if err := DB.Raw(
-		`EXPLAIN QUERY PLAN UPDATE chat_ios SET updated_at = ?
+	checkQueryIndex(t, "idx_chat_ios_log_id",
+		`UPDATE chat_ios SET updated_at = ?
 		 WHERE log_id = ? AND deleted_at IS NULL`,
 		"2026-10-28 00:00:00", 4242,
-	).Scan(&plan).Error; err != nil {
-		t.Fatalf("取执行计划失败：%v", err)
-	}
-
-	var joined string
-	for _, p := range plan {
-		joined += p.Detail + "\n"
-	}
-	if !strings.Contains(joined, "idx_chat_ios_log_id") {
-		t.Fatalf("回填响应体没有走 log_id 索引，执行计划：\n%s", joined)
-	}
+	)
 }
 
 // TestInitDoesNotRebuildChatIOs 守的是这条索引真正的风险面：**不能重建表**。
@@ -203,26 +168,13 @@ func TestInitDoesNotRebuildChatIOs(t *testing.T) {
 	// "在真机上那张老表上跑一次 Init，表不会被重建"。
 	openLegacyDB(t, path)
 
-	seedRoot := rawTableRootpage(t, path, "chat_ios")
-
-	// 走一遍真实的启动迁移。
-	prev := DB
-	prevPath := DBPath
-	Init(context.Background(), path)
-	t.Cleanup(func() {
-		if DB != nil {
-			if sqlDB, err := DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
-		DB = prev
-		DBPath = prevPath
-	})
+	seedRoot := rootpage(t, openRaw(t, path), "table", "chat_ios")
+	initModelAt(t, path)
 
 	if !indexExists(t, DB, "idx_chat_ios_log_id") {
 		t.Fatal("启动之后没有 idx_chat_ios_log_id")
 	}
-	if got := tableRootpage(t, DB, "chat_ios"); got != seedRoot {
+	if got := rootpage(t, DB, "table", "chat_ios"); got != seedRoot {
 		t.Fatalf("chat_ios 的 rootpage 从 %d 变成了 %d：表被重建过（在 7 GB 生产库上是灾难）",
 			seedRoot, got)
 	}
@@ -237,38 +189,11 @@ func TestInitDoesNotRebuildChatIOs(t *testing.T) {
 	}
 }
 
-// rawTableRootpage 用裸连接打开库（不经 Init），只为在 Init 之前读一次结构。
-func rawTableRootpage(t *testing.T, path, table string) int64 {
+func rootpage(t *testing.T, db *gorm.DB, kind, name string) int64 {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("裸开库失败：%v", err)
+	var page int64
+	if err := db.Raw("SELECT rootpage FROM sqlite_master WHERE type = ? AND name = ?", kind, name).Scan(&page).Error; err != nil {
+		t.Fatalf("读 %s 的 rootpage 失败：%v", name, err)
 	}
-	closeOnCleanup(t, db)
-	return tableRootpage(t, db, table)
-}
-
-// tableRootpage 读表的 rootpage。表被重建（建新表-拷数据-删旧表-改名）一定换页。
-func tableRootpage(t *testing.T, db *gorm.DB, table string) int64 {
-	t.Helper()
-	var rootpage int64
-	if err := db.Raw(
-		"SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?", table,
-	).Scan(&rootpage).Error; err != nil {
-		t.Fatalf("读 %s 的 rootpage 失败：%v", table, err)
-	}
-	return rootpage
-}
-
-// chatIOLogIDIndexRootpage 读索引的 rootpage，用来判断"有没有被重建"。
-func chatIOLogIDIndexRootpage(t *testing.T, db *gorm.DB) int64 {
-	t.Helper()
-	var rootpage int64
-	if err := db.Raw(
-		"SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = ?",
-		"idx_chat_ios_log_id",
-	).Scan(&rootpage).Error; err != nil {
-		t.Fatalf("读索引 rootpage 失败：%v", err)
-	}
-	return rootpage
+	return page
 }

@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -38,18 +37,13 @@ func TestEnhancedRecognition(t *testing.T) {
 				// A parsed token can share the same span with a display SECRET.
 				text := pad + tc.before + tc.value + tc.after
 				s := p.displayScanner(t.Context())
-				if err := s.displayRules(text, "content"); err != nil {
-					t.Fatal(err)
-				}
-				projected := personalProjection(t, p, string(contextPayload(t, text)))
+				requireNoError(t, s.displayRules(text, "content"))
+				projected := projectJSON(t, p, contextPayload(t, text))
 				if len(s.hits) != 1 || s.hits[0].kind != tc.kind || s.hits[0].start != len(pad+tc.before) || text[s.hits[0].start:s.hits[0].end] != tc.value || gjson.GetBytes(projected, "content").Str != pad+tc.before+"[REDACTED]"+tc.after {
 					t.Fatalf("%s: %+v", tc.value, s.hits)
 				}
 				// Use a complete field for reversible masking, independent of display labels.
-				raw, err := json.Marshal(map[string]string{"content": pad, "password": tc.value})
-				if err != nil {
-					t.Fatal(err)
-				}
+				raw := mustJSON(t, map[string]string{"content": pad, "password": tc.value})
 				out := inspect(t, p, string(raw))
 				tag := p.known[tc.value]
 				if tag == "" || gjson.GetBytes(out, "password").Str != tag || p.Masked != 1 {
@@ -126,9 +120,7 @@ func TestDictionaryEquivalence(t *testing.T) {
 			for i, engine := range []*Engine{original, e} {
 				p := engine.Match(1, "m")
 				s := p.displayScanner(t.Context())
-				if err := s.customRules(p.policies[0], pad+text); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, s.customRules(p.policies[0], pad+text))
 				if i == 1 && !slices.Equal(previous, s.hits) {
 					t.Fatalf("ordered spans: %v vs %v", previous, s.hits)
 				}
@@ -150,7 +142,7 @@ func TestWideFieldAndExplicitActions(t *testing.T) {
 	for _, raw := range []string{`{"ｐａｓｓｗｏｒｄ":"sample-value"}`, `{"content":"ｐａｓｓｗｏｒｄ＝sample-value"}`} {
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, []byte(raw))
-		got := personalProjection(t, p, raw)
+		got := projectJSON(t, p, raw)
 		if bytes.Contains(got, []byte("sample-value")) || bytes.Count(got, []byte("[REDACTED]")) != 1 {
 			t.Errorf("wide password: %s", got)
 		}
@@ -165,10 +157,7 @@ func TestWidthOriginalAndPolicy(t *testing.T) {
 	cfg.Policies[0].Personal = true
 	cfg.Policies[0].Mode = "enforce"
 	cfg.Audit = AuditSettings{Level: "original", Days: 1}
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	for _, size := range []int{0, 1, 62, 63, 64, 65, 127, 128, 2048} {
 		prefix := strings.Repeat("ｘ", size) + " 甲："
 		text := prefix + mail + " <bob@example.org>"
@@ -213,7 +202,7 @@ func TestWidthOriginalAndPolicy(t *testing.T) {
 	for _, value := range []string{mail, "[2001:db8::8]"} {
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, contextPayload(t, value))
-		if out := personalProjection(t, p, string(contextPayload(t, value))); !bytes.Contains(out, []byte("[REDACTED]")) {
+		if out := projectJSON(t, p, contextPayload(t, value)); !bytes.Contains(out, []byte("[REDACTED]")) {
 			t.Fatal(value)
 		}
 	}

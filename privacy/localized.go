@@ -95,13 +95,7 @@ func (s *scanner) postalAddresses(r *ruleScan) {
 			return
 		}
 	}
-	remaining := 4097 - s.count
-	pairs := addressLine.FindAllStringSubmatchIndex(text, remaining)
-	if len(pairs) >= remaining {
-		s.err = Limit
-		return
-	}
-	for _, pair := range pairs {
+	for _, pair := range s.submatches(addressLine, text) {
 		a, b := pair[2], pair[3]
 		v := strings.TrimRight(text[a:b], " \t")
 		if !contextualValue("ADDRESS", v) {

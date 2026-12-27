@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"github.com/atopos31/llmio/service"
 	"github.com/tidwall/gjson"
 )
 
@@ -31,21 +29,14 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 			continue
 		}
 		t.Run(route.name, func(t *testing.T) {
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
 			var primaryCalls, backupCalls atomic.Int32
-			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				primaryCalls.Add(1)
 				captureExitRequest(t, "primary tool request", r, "messages.0.content")
 				http.Error(w, exitError+" "+exitTicket, 502)
-			}))
-			defer primary.Close()
+			})
 			captured := make(chan string, 3)
-			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				attempt := backupCalls.Add(1)
 				raw := captureExitRequest(t, "backup tool request", r, "messages.0.content")
 				tag := strings.TrimPrefix(exitInput(raw, "messages.0.content"), exitAuth)
@@ -64,18 +55,16 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 				}
 				w.Header().Set("X-Internal", exitError)
 				writeToolReply(w, route.upstream.style, tag, gjson.GetBytes(raw, "stream").Bool(), attempt == 3)
-			}))
-			defer backup.Close()
+			})
 			cfg := setupPrivacyScope(t, primary.URL, scope)
 			db := models.DB
-			var link models.ModelWithProvider
-			must(db.First(&link).Error)
-			must(db.Model(&models.Model{}).Where("id=?", link.ModelID).Updates(map[string]any{"prefer_direct": false, "max_retry": 2}).Error)
-			must(db.Model(&link).Updates(map[string]any{"tool_call": true, "structured_output": true}).Error)
-			must(db.Model(&models.Provider{}).Where("id=?", link.ProviderID).Update("type", route.client.style).Error)
-			alt := models.Provider{Name: "tool-backup", Type: route.upstream.style, Config: `{"base_url":"` + backup.URL + `","api_key":"testing"}`}
-			must(db.Create(&alt).Error)
-			must(db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", ToolCall: new(true), StructuredOutput: new(true), Status: new(true), Weight: 1, Backup: new(true)}).Error)
+			link := relayLink(t)
+			requireNoError(t, db.Model(&models.Model{}).Where("id=?", link.ModelID).Updates(map[string]any{"prefer_direct": false, "max_retry": 2}).Error)
+			requireNoError(t, db.Model(&link).Updates(map[string]any{"tool_call": true, "structured_output": true}).Error)
+			requireNoError(t, db.Model(&models.Provider{}).Where("id=?", link.ProviderID).Update("type", route.client.style).Error)
+			relayBackup(t, backup.URL, "tool-backup", route.upstream.style, models.ModelWithProvider{
+				ModelID: link.ModelID, ProviderModel: "backup-model", ToolCall: new(true), StructuredOutput: new(true),
+			})
 			p := &cfg.Policies[0]
 			p.Retention = "sanitized"
 			p.Tools = []privacy.Permission{
@@ -122,16 +111,14 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 					}
 					checkToolReply(t, route.client.style, body, tag, stream)
 				}
-				waitFor(t, "tool logs", func() bool { return len(service.RunningLogs()) == 0 })
-				flushAsyncLogs(t)
+				waitRelayLogs(t)
 				trace := w.Header().Get("X-LLMIO-Trace")
-				var ev models.PrivacyEvent
-				must(db.Where("trace=?", trace).First(&ev).Error)
+				ev := relayAudit(t, trace)
 				if ev.Attempts != 2 || ev.Protocol != route.client.style || (!invalid && (ev.Restored != 1 || ev.Outcome != "ok")) || invalid && (ev.Restored != 0 || ev.Outcome != "stream_failed") {
 					t.Errorf("%s: attempts=%d restored=%d outcome=%s", mode, ev.Attempts, ev.Restored, ev.Outcome)
 				}
 				var logs []models.ChatLog
-				must(db.Where("trace_id=?", trace).Order("id").Find(&logs).Error)
+				requireNoError(t, db.Where("trace_id=?", trace).Order("id").Find(&logs).Error)
 				if len(logs) != 2 || logs[0].Backup || logs[0].Status != consts.StatusError || logs[0].ChatIO || !logs[1].Backup || logs[1].UpstreamStyle != route.upstream.style {
 					t.Fatal("unexpected failover accounting", mode)
 				}
@@ -148,12 +135,12 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 					streamLog = logs[1].ID
 				}
 				data, err := json.Marshal([]any{ev, logs})
-				must(err)
+				requireNoError(t, err)
 				checkPrivateExit(t, "tool logs", string(data))
 				checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
 			}
 			var ios []models.ChatIO
-			must(db.Find(&ios).Error)
+			requireNoError(t, db.Find(&ios).Error)
 			if len(ios) != 1 || ios[0].LogId != streamLog || ios[0].OfString != "" || len(ios[0].OfStringArray) != 0 {
 				t.Fatalf("io rows=%d", len(ios))
 			}

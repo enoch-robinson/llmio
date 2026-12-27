@@ -51,17 +51,17 @@ func TestHexCredentialFields(t *testing.T) {
 	}
 	for _, short := range []string{strings.Repeat("ab01", 8), strings.Repeat("0123456789", 3) + "12", v[:31], v[:31] + "z"} {
 		raw := `{"ticket":"` + short + `"}`
-		if string(credentialProjection(t, e.Match(1, "m"), []byte(raw))) != raw {
+		if string(projectJSON(t, e.Match(1, "m"), raw)) != raw {
 			t.Error("masked a counter, sentinel or invalid hex")
 		}
 	}
 	raw := `{"nested":{"TiCkEt":"` + v + `"}}`
 	p := e.Match(1, "m")
-	if out := credentialProjection(t, p, []byte(raw)); gjson.GetBytes(out, "nested.TiCkEt").Str != "[REDACTED]" {
+	if out := projectJSON(t, p, raw); gjson.GetBytes(out, "nested.TiCkEt").Str != "[REDACTED]" {
 		t.Error("missed JSON field")
 	}
 	checkCredentialRequestUnchanged(t, p, []byte(raw))
-	if string(credentialProjection(t, engineFor(t, policy()).Match(1, "m"), []byte(raw))) != raw {
+	if string(projectJSON(t, engineFor(t, policy()).Match(1, "m"), raw)) != raw {
 		t.Error("rule not opt-in")
 	}
 }
@@ -85,11 +85,11 @@ func TestHexCredentialScope(t *testing.T) {
 	}{{1, "support", false}, {2, "sales", false}, {2, "support", true}} {
 		p := e.Match(tc.key, tc.model)
 		checkCredentialRequestUnchanged(t, p, raw)
-		if bytes.Contains(credentialProjection(t, p, raw), []byte(logHex)) {
+		if bytes.Contains(projectJSON(t, p, raw), []byte(logHex)) {
 			t.Error("allow bypassed display mask")
 		}
 		scoped := engineFor(t, policy(), cfg).Match(tc.key, tc.model)
-		if bytes.Contains(credentialProjection(t, scoped, raw), []byte(logHex)) == tc.scoped {
+		if bytes.Contains(projectJSON(t, scoped, raw), []byte(logHex)) == tc.scoped {
 			t.Error("incorrect display policy binding", tc)
 		}
 	}
@@ -133,7 +133,7 @@ func TestHexCredentialControls(t *testing.T) {
 				"[relay " + name + `="` + value + `"]`,
 			}[i%4]
 			p := e.Match(1, "m")
-			out := credentialProjection(t, p, contextPayload(t, text))
+			out := projectJSON(t, p, contextPayload(t, text))
 			if bytes.Contains(out, []byte(value)) {
 				continue
 			}
@@ -178,7 +178,7 @@ func TestHexCredentialNumericOverlap(t *testing.T) {
 	} {
 		text := filler + "ticket=47ae82e609cadb03511f9caa62cdf541 " + tc.before + tc.value + tc.after
 		p := e.Match(1, "m")
-		out := credentialProjection(t, p, contextPayload(t, text))
+		out := projectJSON(t, p, contextPayload(t, text))
 		hits := credentialDisplayHits(t, p, text, "content")
 		found := false
 		for _, hit := range hits {

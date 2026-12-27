@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	assertCalls := func(w *httptest.ResponseRecorder, status int, start int, expected ...string) {
 		t.Helper()
 		got := (*tiers)[start:]
-		if w.Code != status || len(got) != len(expected) || strings.Join(got, ",") != strings.Join(expected, ",") || strings.Contains(w.Body.String(), "PRIVATE") {
+		if w.Code != status || !slices.Equal(got, expected) || strings.Contains(w.Body.String(), "PRIVATE") {
 			t.Fatalf("HTTP %d tiers=%q, want %d %q", w.Code, got, status, expected)
 		}
 	}
@@ -50,9 +51,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	}
 	*reject = true
 	check("personal-code", 400, "fast")
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("fast_fallback", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("fast_fallback", true).Error)
 	service.InvalidateModelRouteCache()
 	*event = strings.Replace(completed, `"priority"`, `"default"`, 1)
 	check("personal-code", 200, "fast", "default")
@@ -139,9 +138,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	// Legacy extra_body may set a tier directly or via a JSON path. Neither
 	// may mask an explicit conflict, or opt an unsuspecting client into Fast.
 	for _, extra := range []string{`{"service_tier":"default"}`, `{"service_tier":"fast"}`, `{"service_tier.nested":true}`} {
-		if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("extra_body", extra).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("extra_body", extra).Error)
 		service.InvalidateModelRouteCache()
 		check("standard", 400)
 		start = len(*tiers)

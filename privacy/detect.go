@@ -220,7 +220,7 @@ func (s *scanner) regionalField(p *compiled, key, raw string) {
 	default:
 		return
 	}
-	if s.includesPersonal(p, kind) && contextualValue(kind, text) {
+	if contextualValue(kind, text) {
 		start := strings.Index(raw, text)
 		s.hit(p, raw, kind, start, start+len(text))
 	}
@@ -266,12 +266,7 @@ func matchesLabeledValue(rx *regexp.Regexp, label, text string) bool {
 // An adjacent valid identity and card-like 62-series PAN are common in
 // delimited payment records. Do not classify arbitrary order numbers by BIN.
 func (s *scanner) adjacentCards(p *compiled, text string) {
-	pairs := adjacentCard.FindAllStringSubmatchIndex(text, 4097-s.count)
-	if len(pairs) >= 4097-s.count {
-		s.err = Limit
-		return
-	}
-	for _, pair := range pairs {
+	for _, pair := range s.submatches(adjacentCard, text) {
 		if idCheck(text[pair[2]:pair[3]]) && (pair[1] > pair[5] || !luhn(text[pair[4]:pair[5]])) {
 			s.hit(p, text, "CARD", pair[4], pair[5])
 		}
@@ -311,8 +306,7 @@ type scanner struct {
 	shortClean                     [8]cleanScalar
 	nextClean                      int
 	literals                       literalFilter
-	cleanText, cleanKey            string
-	cleanCount                     int
+	clean                          cleanScalar
 	container                      string
 	auditField                     int
 	auditRole                      string
@@ -351,6 +345,16 @@ func (s *scanner) rememberSensitive(value string) {
 			p.sensitive[strings.Clone(value)] = true
 		}
 	}
+}
+
+func (p *compiled) actionFor(kind string) Action {
+	act := p.Actions[kind]
+	if p.Mode == "observe" {
+		act.Action = "observe"
+	} else if act.Action == "" {
+		act.Action = "mask"
+	}
+	return act
 }
 
 func (s *scanner) hit(policy *compiled, text, kind string, start, end int) {
@@ -400,54 +404,37 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		s.err = Limit
 		return
 	}
-	act := policy.Actions[kind]
-	mask := s.projection
+	act := policy.actionFor(kind)
+	if s.projection {
+		act.Action = "display_only"
+	}
 	if p.preview != nil && !s.knownOnly && !s.recheck {
-		action := act.Action
-		switch {
-		case s.projection:
-			action = "display_only"
-		case policy.Mode == "observe":
-			action = "observe"
-		case action == "":
-			action = "mask"
-		}
-		p.preview.record(policy, kind, action)
+		p.preview.record(policy, kind, act.Action)
 	}
-	if !s.projection {
-		if !s.recheck {
-			if p.Counts == nil {
-				p.Counts = map[string]int{}
-			}
-			p.Counts[kind]++
-			if s.tracking() {
-				s.auditMatch(policy, text, kind, start, end, why)
-			}
+	if !s.projection && !s.recheck {
+		if p.Counts == nil {
+			p.Counts = map[string]int{}
 		}
-		if policy.Mode == "enforce" {
-			if policy.RouteTo != "" {
-				if p.Route != "" && p.Route != policy.RouteTo {
-					s.err = Unavailable
-					return
-				}
-				p.Route = policy.RouteTo
-			}
-			switch act.Action {
-			case "block":
-				s.err = Blocked
-				return
-			case "trusted_only":
-				p.constraints = append(p.constraints, act.Domains)
-			case "warn":
-				p.Warned++
-			default:
-				mask = true
-			}
-		} else {
-			p.Warned++
+		p.Counts[kind]++
+		if s.tracking() {
+			s.auditMatch(policy, text, kind, start, end, why)
 		}
 	}
-	if mask {
+	if !s.projection && policy.Mode == "enforce" && policy.RouteTo != "" {
+		if p.Route != "" && p.Route != policy.RouteTo {
+			s.err = Unavailable
+			return
+		}
+		p.Route = policy.RouteTo
+	}
+	switch act.Action {
+	case "block":
+		s.err = Blocked
+	case "trusted_only":
+		p.constraints = append(p.constraints, act.Domains)
+	case "observe", "warn":
+		p.Warned++
+	default:
 		if focused && s.literalSource != literalNone {
 			s.rememberLiteralAlias(text, start, end)
 		}
@@ -596,41 +583,27 @@ func capturedSpan(pair []int) (int, int) {
 
 func (s *scanner) rules(text, key string) error {
 	s.auditKey = key == "@key"
-	if !s.projection {
-		return s.parsed(text, key)
-	}
-	if err := s.parsed(text, key); err != nil {
+	if err := s.parsed(text, key); err != nil || !s.projection {
 		return err
 	}
 	return s.displayRules(text, key)
 }
 
 func (s *scanner) displayRules(text, key string) error {
-	flags := s.flags
-	if !s.indexed {
-		// The full JSON walker has no byte index. Never exclude a rule
-		// on the basis of missing index information.
-		flags = ^uint16(0)
-	}
 	var index scalarIndex
-	index.init(text, flags)
-	var folded *widthView
+	index.init(text)
+	folded := foldWidth(text)
 	var alternate *scalarIndex
 	alternateKey := key
-	if flags&flagUnicode != 0 {
-		folded = foldWidth(text)
-	}
-	if !s.indexed && len(key) >= 3 {
-		if k := foldWidth(key); k != nil {
-			alternateKey = k.text
-			if folded == nil {
-				folded = &widthView{raw: text, text: text}
-			}
+	if k := foldWidth(key); k != nil {
+		alternateKey = k.text
+		if folded == nil {
+			folded = &widthView{raw: text, text: text}
 		}
 	}
 	if folded != nil {
 		alternate = new(scalarIndex)
-		alternate.init(folded.text, ^uint16(0))
+		alternate.init(folded.text)
 	}
 	for _, p := range s.plan.policies {
 		if folded != nil {
@@ -656,17 +629,17 @@ func (s *scanner) displayRules(text, key string) error {
 	return s.err
 }
 
-func (index *scalarIndex) init(text string, flags uint16) {
-	index.text, index.flags = text, flags
-	if len(text) < sparseMin || flags&flagUnicode != 0 && has(text, "K", "ſ", "’", "'") {
+func (index *scalarIndex) init(text string) {
+	index.text = text
+	if len(text) < sparseMin || has(text, "K", "ſ", "’", "'") {
 		index.api.n = -1
 	}
 }
 
 func (s *scanner) builtins(r *ruleScan, key string) {
 	r.key = key
-	r.checkUnlabeled = r.shouldScanUnlabeled()
 	p := r.policy
+	r.checkUnlabeled = p.UnlabeledCredentials && len(r.text) >= 8
 	s.credentials(r, key)
 	if p.UnlabeledCredentials && s.err == nil {
 		s.auditRule = "log_key"

@@ -8,7 +8,7 @@ import { PrivacyPicker } from './privacy-picker'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import type { Config, Preview, Route, Scope } from '@/lib/privacy'
+import { auditLevels, type Config, type Preview, type Route, type Scope } from '@/lib/privacy'
 import { Choice, Help, InspectionIssues, PrivacySection } from './privacy-controls'
 import { Badge } from './ui/badge'
 
@@ -122,6 +122,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
   const [pending, setPending] = useState<Draft>()
   const active = useRef<AbortController | undefined>(undefined)
   const busy = matches(pending)
+  const missingLink = scope?.kind === 'association_ids' && !link
+  const disabled = busy || missingLink
   if (checks && !current) setChecks(undefined)
   if (pending && !busy) setPending(undefined)
   useEffect(() => () => { active.current?.abort() }, [config, routes, allRoutes])
@@ -212,7 +214,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
           </label>
         )}
         <MissingConditions keyId={key} model={model} />
-        <Button variant="outline" disabled={!model || busy || (scope?.kind === 'association_ids' && !link)}
+        <Button variant="outline" disabled={!model || disabled}
           onClick={() => preview(true)}>
           <Layers />{t('viewSettings')}
         </Button>
@@ -225,7 +227,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
           <span className={muted}>{t('runExample')}</span>
           {(['development', 'contact', 'email', 'picture', 'tool'] as const).map(kind => (
             <Button key={kind} variant="secondary" size="sm" className="h-auto max-w-full whitespace-normal py-2"
-              disabled={busy || (scope?.kind === 'association_ids' && !link)}
+              disabled={disabled}
               onClick={() => {
                 const source = examples[kind]
                 setSample(source)
@@ -255,8 +257,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
             invalidate()
           }}
         />
-        {scope?.kind === 'association_ids' && !link && <p className={muted}>{t('noRoutes')}</p>}
-        <Button disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
+        {missingLink && <p className={muted}>{t('noRoutes')}</p>}
+        <Button disabled={!sample.trim() || disabled} onClick={() => preview()}>
           <ScanSearch />{t('try')}
         </Button>
         {busy && <p role="status" className={muted}>{t('outbound.checking')}</p>}
@@ -317,7 +319,7 @@ function Outcome({ check, routes, config, model, heading }: {
   }
   const summary = decision()
   const level = config.audit?.level || 'counts'
-  const audit = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
+
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2 rounded-md border p-3">
       <h3 className={`text-base font-semibold ${rejected || noCandidate ? 'text-destructive' : ''}`}>
@@ -355,7 +357,7 @@ function Outcome({ check, routes, config, model, heading }: {
       )}
       <h4 className="border-t pt-2 font-medium">{t('outbound.logs')}</h4>
       <span>IO · {t(result.sanitized_log_allowed === undefined ? 'outbound.unknownLog' : result.sanitized_log_allowed ? 'logAllowed' : 'metadataOnly')}</span>
-      <span>{t('auditLevel')} · {t(audit[level])}</span>
+      <span>{t('auditLevel')} · {t(auditLevels[level])}</span>
       {result.restore_allowed !== undefined && <span>{t(result.restore_allowed ? 'restoreAllowed' : 'restoreDenied')}</span>}
       {settingsOnly && <p className={muted}>{t('outbound.logHint')}</p>}
       {!settingsOnly && (!!counts.length || !!decisions.length) && (

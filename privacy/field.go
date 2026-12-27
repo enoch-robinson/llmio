@@ -55,10 +55,14 @@ func pointerChild(parent, key string) string {
 	if parent == "#" || len(parent)+len(key)+1 > 1024 {
 		return "#"
 	}
-	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+	return parent + "/" + pointerToken(key)
 }
 
-func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
+func pointerToken(key string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
+func (s *scanner) enterPath(key string, index bool) (string, string) {
 	auditParent := s.auditPath
 	if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
 		s.auditPath = auditChild(auditParent, key, index)
@@ -67,9 +71,13 @@ func (s *scanner) child(key string, v gjson.Result, name string, index, sealed b
 	if s.plan.scoped && !s.projection {
 		s.path = pointerChild(parent, key)
 	}
+	return parent, auditParent
+}
+
+func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
+	parent, auditParent := s.enterPath(key, index)
 	err := s.walk(v, name, sealed, nested, depth, edits)
-	s.path = parent
-	s.auditPath = auditParent
+	s.path, s.auditPath = parent, auditParent
 	return err
 }
 
@@ -113,11 +121,6 @@ func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
 		s.plan.rememberScopedLiteral(value, kind, c.CredentialScope == "focused" && credentialClass(kind) != 0)
 	}
 	return true
-}
-
-// Do not issue a restoration tag until a literal actually needs masking.
-func (p *Plan) rememberLiteral(value, kind string) {
-	p.rememberScopedLiteral(value, kind, false)
 }
 
 // The supplied key must already be owned by the plan. A single expanded

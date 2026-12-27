@@ -38,10 +38,7 @@ func TestLocalizedPasswordEvidence(t *testing.T) {
 		"The password is now required.", "password was set to expire in 3 days",
 		"password is “required”", "パスワードは未設定です。", "비밀번호는 필수입니다.",
 	} {
-		raw, _ := json.Marshal(map[string]string{"content": text})
-		if out := personalProjection(t, e.Match(1, "m"), string(raw)); !bytes.Equal(out, raw) {
-			t.Errorf("false positive: %s", text)
-		}
+		checkUnchangedProjection(t, e, text)
 	}
 }
 
@@ -113,7 +110,7 @@ func TestLocalizedPersonalFields(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(map[string]string{tc.key: "  " + tc.value + " "})
 		p := e.Match(1, "m")
-		out := personalProjection(t, p, string(raw))
+		out := projectJSON(t, p, raw)
 		h := personalDisplayHits(t, p, "  "+tc.value+" ", tc.key)
 		if tc.kind == "" {
 			if len(h) != 0 || !bytes.Equal(raw, out) {
@@ -130,7 +127,7 @@ func TestLocalizedTablesAndLimits(t *testing.T) {
 	for _, text := range []string{"姓名,密码,护照号码\n甲,example-word,EC3810274\n", "姓名\t密碼\t護照號碼\n乙\texample-word\tEC3810274\n"} {
 		raw, _ := json.Marshal(map[string]string{"content": text})
 		p := e.Match(1, "m")
-		masked := personalProjection(t, p, string(raw))
+		masked := projectJSON(t, p, raw)
 		h := personalDisplayHits(t, p, text, "content")
 		if bytes.Contains(masked, []byte("example-word")) || bytes.Contains(masked, []byte("EC3810274")) || len(h) != 2 || h[0].kind != "SECRET" || h[1].kind != "PASSPORT" {
 			t.Fatal(h)

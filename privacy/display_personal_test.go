@@ -2,27 +2,23 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"testing"
 
 	"github.com/tidwall/gjson"
 )
 
-func personalProjection(t *testing.T, p *Plan, raw string) []byte {
+func checkUnchangedProjection(t *testing.T, e *Engine, text string) {
 	t.Helper()
-	out, err := p.Projection(t.Context(), []byte(raw))
-	if err != nil || !json.Valid(out) {
-		t.Fatalf("projection: %v, %q", err, out)
+	raw := mustJSON(t, map[string]string{"content": text})
+	if got := projectJSON(t, e.Match(1, "m"), raw); !bytes.Equal(got, raw) {
+		t.Errorf("unexpected display change for %q", text)
 	}
-	return out
 }
 
 func personalDisplayHits(t *testing.T, p *Plan, text, key string) []match {
 	t.Helper()
 	s := p.displayScanner(t.Context())
-	if err := s.scanField(text, key); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, s.scanField(text, key))
 	return merged(s.hits)
 }
 
@@ -33,7 +29,7 @@ func checkPersonalSpan(t *testing.T, p *Plan, kind, before, value, after string)
 	if len(h) != 1 || h[0].kind != kind || h[0].start != len(before) || h[0].end != len(before)+len(value) {
 		t.Errorf("%s %q: incorrect display spans %+v", kind, value, h)
 	}
-	out := personalProjection(t, p, string(contextPayload(t, text)))
+	out := projectJSON(t, p, contextPayload(t, text))
 	if gjson.GetBytes(out, "content").Str != before+"[REDACTED]"+after {
 		t.Errorf("%s %q: incorrect projection %s", kind, value, out)
 	}

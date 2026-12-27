@@ -12,31 +12,19 @@ import { DEFAULT_MODEL_SORT, EMPTY_FILTER } from "@/lib/analytics"
 import type { GroupStat, StatsResult } from "@/lib/api"
 import { group, statsFixture as fixture } from "./analytics-test-fixtures"
 
-function renderBreakdown(stats: StatsResult) {
-  return render(
-    <MemoryRouter>
-      <BreakdownView
-        stats={stats}
-        dimension="model"
-        onDimension={() => {}}
-        filter={EMPTY_FILTER}
-        onToggleValue={() => {}}
-      />
-    </MemoryRouter>
-  )
+function renderView(view: React.ReactElement) {
+  return render(view, { wrapper: MemoryRouter })
 }
 
 function renderModels(stats: StatsResult, sort = DEFAULT_MODEL_SORT, onSort = vi.fn()) {
-  return render(
-    <MemoryRouter>
-      <ModelsView
-        stats={stats}
-        sort={sort}
-        onSort={onSort}
-        dimension="model"
-        onDimension={() => {}}
-      />
-    </MemoryRouter>
+  return renderView(
+    <ModelsView
+      stats={stats}
+      sort={sort}
+      onSort={onSort}
+      dimension="model"
+      onDimension={vi.fn()}
+    />
   )
 }
 
@@ -60,27 +48,17 @@ function rowOf(rows: HTMLElement[], name: string): HTMLElement {
 function checkPerformanceCells() {
   const rows = tableRows()
 
-  const failed = cells(rowOf(rows, "仅失败"))
-  expect(failed[2]).toBe("0.0%")
-  expect(failed[3]).toBe("—")
-  expect(failed[4]).toBe("—")
-  expect(failed[5]).toBe("—")
-  expect(failed[6]).toBe("—")
+  function checkRow(name: string, expected: string[]) {
+    const values = cells(rowOf(rows, name))
+    expected.forEach((value, index) => {
+      expect(values[index + 2]).toBe(value)
+    })
+    return values
+  }
 
-  const running = cells(rowOf(rows, "仅在途"))
-  expect(running[2]).toBe("—")
-  expect(running[3]).toBe("—")
-  expect(running[4]).toBe("—")
-  expect(running[5]).toBe("—")
-  expect(running[6]).toBe("—")
-
-  const ok = cells(rowOf(rows, "正常"))
-  expect(ok[2]).toBe("100.0%")
-  expect(ok[3]).toBe("50.0")
-  expect(ok[4]).toBe("60.0")
-  expect(ok[5]).toBe("1.2s")
-  expect(ok[6]).toBe("3s")
-
+  const failed = checkRow("仅失败", ["0.0%", "—", "—", "—", "—"])
+  const running = checkRow("仅在途", ["—", "—", "—", "—", "—"])
+  const ok = checkRow("正常", ["100.0%", "50.0", "60.0", "1.2s", "3s"])
   return { failed, running, ok }
 }
 
@@ -135,7 +113,15 @@ describe("下钻视图 · 缺失读数", () => {
         success({ prompt: 100, cached: 25 }),
       ],
     })
-    renderBreakdown(stats)
+    renderView(
+      <BreakdownView
+        stats={stats}
+        dimension="model"
+        onDimension={vi.fn()}
+        filter={EMPTY_FILTER}
+        onToggleValue={vi.fn()}
+      />
+    )
 
     const { failed, running, ok } = checkPerformanceCells()
     expect(failed[7]).toBe("0.0%")
@@ -148,16 +134,19 @@ describe("下钻视图 · 缺失读数", () => {
 })
 
 describe("模型性能视图 · 缺失读数与混币", () => {
-  it("混币时成本列显示 —，无分母成功率与无成功样本首包等显示 —", () => {
-    const base = fixture()
-    const stats = fixture({
-      kpi: { ...base.kpi, currency: "CNY", mixedCurrency: true },
-      byModel: [
-        noSuccess("仅失败", { error: 2, cost: 0.5 }),
-        noSuccess("仅在途", { total: 1, running: 1, cost: 0.3 }),
-        success(),
-      ],
+  function mixedStats(byModel: GroupStat[]) {
+    return fixture({
+      kpi: { ...fixture().kpi, currency: "CNY", mixedCurrency: true },
+      byModel,
     })
+  }
+
+  it("混币时成本列显示 —，无分母成功率与无成功样本首包等显示 —", () => {
+    const stats = mixedStats([
+      noSuccess("仅失败", { error: 2, cost: 0.5 }),
+      noSuccess("仅在途", { total: 1, running: 1, cost: 0.3 }),
+      success(),
+    ])
     renderModels(stats)
 
     const { failed, running, ok } = checkPerformanceCells()
@@ -176,14 +165,10 @@ describe("模型性能视图 · 缺失读数与混币", () => {
   })
 
   it("混币时禁用成本排序，停在成本排序时回落默认排序", async () => {
-    const base = fixture()
-    const stats = fixture({
-      kpi: { ...base.kpi, currency: "CNY", mixedCurrency: true },
-      byModel: [
-        group("低成本大流量", { total: 10, cost: 0.01 }),
-        group("高成本小流量", { total: 1, cost: 99 }),
-      ],
-    })
+    const stats = mixedStats([
+      group("低成本大流量", { total: 10, cost: 0.01 }),
+      group("高成本小流量", { total: 1, cost: 99 }),
+    ])
     const onSort = vi.fn()
     const user = userEvent.setup()
     renderModels(stats, { key: "cost", dir: "desc" }, onSort)
@@ -218,11 +203,7 @@ describe("延迟视图 · 无成功样本", () => {
         proxyMs: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },
       },
     })
-    render(
-      <MemoryRouter>
-        <LatencyView stats={stats} />
-      </MemoryRouter>
-    )
+    renderView(<LatencyView stats={stats} />)
 
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(12)
     expect(screen.queryByText("0s")).not.toBeInTheDocument()

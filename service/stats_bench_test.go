@@ -14,7 +14,7 @@ const benchmarkRows = 50_000
 
 // buildBenchLogs 构造覆盖聚合全分支的合成日志（状态混合、多维度基数、大并列组）。
 func buildBenchLogs(n int) []models.ChatLog {
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	logs := make([]models.ChatLog, 0, n)
 	for i := 0; i < n; i++ {
 		status := consts.StatusSuccess
@@ -51,7 +51,7 @@ func buildBenchLogs(n int) []models.ChatLog {
 // BenchmarkGroupP95 50k 条成功样本挤进同一分组（最坏基数）。
 func BenchmarkGroupP95(b *testing.B) {
 	const n = 50_000
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	logs := make([]models.ChatLog, 0, n)
 	for i := 0; i < n; i++ {
 		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)
@@ -61,9 +61,10 @@ func BenchmarkGroupP95(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		a := newGroupAcc()
-		for _, l := range logs {
-			a.add("hot-group", l, 0)
+		var a groupAcc
+		for i := range logs {
+			l := &logs[i]
+			a.item("hot-group").add(statsRow{ChatLog: l, firstMs: durationToMs(l.FirstChunkTime)})
 		}
 		_ = a.result()
 	}
@@ -73,7 +74,7 @@ func BenchmarkGroupP95(b *testing.B) {
 // 用来衡量每个分组无条件预分配满蓄水池（K×8B）的固定内存开销。
 func BenchmarkAggregateHighCardinality(b *testing.B) {
 	const n = 2_000
-	base := time.Date(2026, 9, 29, 10, 0, 0, 0, time.UTC)
+	base := statsBaseTime()
 	logs := make([]models.ChatLog, 0, n)
 	for i := 0; i < n; i++ {
 		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)

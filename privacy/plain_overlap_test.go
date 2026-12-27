@@ -24,17 +24,10 @@ func normalizePlainTags(p *Plan, raw []byte) string {
 	})
 }
 
-func plainRequire(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func plainRead(t *testing.T, r io.Reader) []byte {
 	t.Helper()
 	b, err := io.ReadAll(r)
-	plainRequire(t, err)
+	requireNoError(t, err)
 	return b
 }
 
@@ -86,7 +79,7 @@ func TestPlainOverlappingCopies(t *testing.T) {
 				p := engineFor(t, cfg).Match(1, "m")
 				p.scoped = scoped
 				out, err := p.Inspect(t.Context(), []byte(raw))
-				plainRequire(t, err)
+				requireNoError(t, err)
 				if got := normalizePlainTags(p, out); got != want {
 					t.Fatalf("inspect scoped=%v:\n got %s\nwant %s", scoped, got, want)
 				}
@@ -112,17 +105,17 @@ func TestPlainOverlappingCopies(t *testing.T) {
 				p := engineFor(t, cfg).Match(1, "m")
 				p.scoped = scoped
 				body, err := p.Prepare(t.Context(), []byte(raw))
-				plainRequire(t, err)
+				requireNoError(t, err)
 				prepared, err := body.Bytes()
-				plainRequire(t, err)
+				requireNoError(t, err)
 				if got := normalizePlainTags(p, prepared); got != want {
 					t.Fatalf("prepare:\n got %s\nwant %s", got, want)
 				}
 				req := new(http.Request)
-				plainRequire(t, body.Replay(req, "provider-model"))
+				requireNoError(t, body.Replay(req, "provider-model"))
 				got := plainRead(t, req.Body)
 				again, err := req.GetBody()
-				plainRequire(t, err)
+				requireNoError(t, err)
 				second := plainRead(t, again)
 				if !bytes.Equal(got, second) || int64(len(got)) != req.ContentLength {
 					t.Fatalf("replay copy: %q vs %q len=%d", got, second, req.ContentLength)
@@ -160,7 +153,7 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 	raw := `{"model":"alias","content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl"}`
 	p := engineFor(t, cfg).Match(1, "m")
 	body, err := p.Prepare(t.Context(), []byte(raw))
-	plainRequire(t, err)
+	requireNoError(t, err)
 	if _, err := body.Bytes(); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +168,7 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 		`{"index":1,"id":"call-1","function":{"name":"send","arguments":%q}}]}}]}`,
 		`{"address":"`+concat+`"}`, `{"address":"`+original+`"}`)
 	restored, err := p.Restore([]byte(resp))
-	plainRequire(t, err)
+	requireNoError(t, err)
 	first := gjson.GetBytes(restored, "choices.0.message.tool_calls.0.function.arguments").Str
 	second := gjson.GetBytes(restored, "choices.0.message.tool_calls.1.function.arguments").Str
 	if first != `{"address":"`+concat+`"}` || second != `{"address":"abcdefg"}` {

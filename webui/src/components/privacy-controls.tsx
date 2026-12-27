@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, Check, ChevronDown, CircleHelp, Database, Eye, FlaskConical, LockKeyhole, RefreshCw, ScanSearch, ShieldCheck, ShieldOff, TextSearch, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import { detectsKind, includesPersonal, optionalPersonal, parsedKinds, presetOf, presets, uncheckedKinds, type AuditSettings, type InspectionIssue, type Policy } from '@/lib/privacy'
+import { auditLevels, detectsKind, includesPersonal, optionalPersonal, parsedKinds, presetOf, presets, uncheckedKinds, type AuditSettings, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { PrivacyPicker } from './privacy-picker'
 import { Switch } from './ui/switch'
@@ -53,18 +53,6 @@ export function ModeLabel({ mode }: { mode: Policy['mode'] }) {
     }[mode])}>
       <Icon aria-hidden="true" className="size-4 text-current!" />{t(mode)}
     </span>
-  )
-}
-
-function ModeChoice({ mode, change, disabled, inherit }: {
-  inherit?: boolean
-  mode: Policy['mode']; change: (mode: Policy['mode']) => void; disabled?: boolean
-}) {
-  const { t } = useTranslation('privacy')
-  return (
-    <Choice label={t('mode')} value={mode} disabled={disabled}
-      options={(['off', 'observe', 'enforce'] as const).map(k => [k, inherit && k === 'off' ? t('inherit') : <ModeLabel mode={k} />])}
-      onChange={v => change(v as Policy['mode'])} />
   )
 }
 
@@ -136,7 +124,9 @@ export function ModeField({ mode, change, disabled, inherit, inspector }: {
           <FlaskConical aria-hidden />{t('preview')}
         </Button>}
       </span>
-      <ModeChoice inherit={inherit} mode={mode} change={change} disabled={disabled} />
+      <Choice label={t('mode')} value={mode} disabled={disabled}
+        options={(['off', 'observe', 'enforce'] as const).map(k => [k, inherit && k === 'off' ? t('inherit') : <ModeLabel mode={k} />])}
+        onChange={v => change(v as Policy['mode'])} />
     </div>
   )
 }
@@ -266,10 +256,7 @@ export function InspectionIssues({ issues }: { issues?: InspectionIssue[] }) {
     </ul>
   )
 }
-export function ProtectionPreset({ policy, change }: {
-  policy: Policy
-  change: (patch: Partial<Policy>) => void
-}) {
+export function ProtectionPreset({ policy, change }: PolicyFields) {
   const { t } = useTranslation('privacy')
   const selected = presetOf(policy)
   return (
@@ -288,11 +275,10 @@ export function ProtectionPreset({ policy, change }: {
 function AuditLevel({ audit, onAudit }: { audit?: AuditSettings; onAudit?: () => void }) {
   const { t } = useTranslation('privacy')
   const level = audit?.level || 'counts'
-  const labels = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
   return (
     <div className="grid gap-1 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span>{t('auditLevel')} · {t(labels[level])}</span>
+        <span>{t('auditLevel')} · {t(auditLevels[level])}</span>
         <SettingsLink section="audit" label={t('auditSettings')} onClick={onAudit} />
       </div>
       {level === 'original' && <p className="text-status-warning-ink">{t('originalAuditActive')}</p>}
@@ -310,6 +296,17 @@ function DetectionSummary({ policy }: { policy: Policy }) {
   return <p>{t('detectionSummary')} · {items.join(' · ') || t('noDetection')}</p>
 }
 
+export function CredentialHint({ scope, relaxed }: { scope: Policy['credential_scope']; relaxed?: boolean }) {
+  const { t } = useTranslation('privacy')
+  const focused = scope === 'focused'
+  return (
+    <div className={cn('flex items-center gap-1 text-xs text-muted-foreground', relaxed && 'leading-relaxed')}>
+      {t(focused ? 'focusedHint' : 'expandedHint')}
+      <Help label={t('helpFor', { name: t('credentialScope') })}>{t(focused ? 'focusedDetail' : 'expandedDetail')}</Help>
+    </div>
+  )
+}
+
 export function PolicyControls({ policy, change, domains, children, expert, audit, onRegister, onAudit }: PolicyFields & {
   domains: Map<string, string>; children?: ReactNode; expert?: boolean
   audit?: AuditSettings; onRegister?: () => void; onAudit?: () => void
@@ -318,7 +315,7 @@ export function PolicyControls({ policy, change, domains, children, expert, audi
   const restore = useId()
   const enforce = policy.mode === 'enforce'
   const compact = enforce && !expert
-  const focused = policy.credential_scope === 'focused'
+
   const detection = <DetectionSwitches policy={policy} change={change} />
   if (!expert && policy.mode === 'off') return <>
     <PolicyResult policy={policy} />
@@ -339,10 +336,7 @@ export function PolicyControls({ policy, change, domains, children, expert, audi
       {compact && (policy.ocr || presetOf(policy) === 'customPreset') &&
         <div className={hint}><DetectionSummary policy={policy} /></div>}
       {!compact && detection}
-      {policy.secrets && <div className={cn(hint, 'flex items-center gap-1')}>
-        {t(focused ? 'focusedHint' : 'expandedHint')}
-        <Help label={t('helpFor', { name: t('credentialScope') })}>{t(focused ? 'focusedDetail' : 'expandedDetail')}</Help>
-      </div>}
+      {policy.secrets && <CredentialHint scope={policy.credential_scope} relaxed />}
       {compact && <PrivacySection icon={ScanSearch} title={t('adjustDetection')}>{detection}</PrivacySection>}
       <div className="flex items-center justify-between gap-3 text-sm">
         <span className="flex items-center gap-1">
@@ -461,31 +455,9 @@ export function RefreshButton({
 }) {
   const iconRef = useRef<SVGSVGElement>(null)
   const spinRef = useRef<Animation | null>(null)
-  const settleRef = useRef<Animation | null>(null)
-  const timerRef = useRef<number | null>(null)
-  const resultRef = useRef<RefreshResult>(result)
-  const wasLoadingRef = useRef(false)
+  const resultRef = useRef(result)
+  const wasLoading = useRef(false)
   const [badge, setBadge] = useState<RefreshResult>('idle')
-
-  const clearTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-  }, [])
-
-  const showOutcome = useCallback((outcome: RefreshResult) => {
-    clearTimer()
-    if (outcome === 'idle') {
-      setBadge('idle')
-      return
-    }
-    setBadge(outcome)
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null
-      setBadge('idle')
-    }, REFRESH_RESULT_HOLD_MS[outcome])
-  }, [clearTimer])
 
   useEffect(() => {
     resultRef.current = result
@@ -493,69 +465,61 @@ export function RefreshButton({
 
   useEffect(() => {
     const icon = iconRef.current
-    const wasLoading = wasLoadingRef.current
-    wasLoadingRef.current = loading
-
+    const animate = icon && typeof icon.animate === 'function' && !prefersReducedMotion()
     if (loading) {
-      clearTimer()
+      wasLoading.current = true
       setBadge('idle')
-      settleRef.current?.cancel()
-      settleRef.current = null
-      if (!icon || typeof icon.animate !== 'function' || prefersReducedMotion()) return
-      spinRef.current?.cancel()
-      spinRef.current = icon.animate(
-        [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
-        { duration: REFRESH_TURN_MS, iterations: Infinity, easing: 'linear' },
-      )
-      return
-    }
-
-    if (!wasLoading) return
-
-    const outcome = resultRef.current
-    const spin = spinRef.current
-    spinRef.current = null
-
-    if (spin && icon && typeof icon.animate === 'function' && !prefersReducedMotion()) {
-      const elapsed = typeof spin.currentTime === 'number' ? spin.currentTime : 0
-      const angle = ((elapsed % REFRESH_TURN_MS) / REFRESH_TURN_MS) * 360
-      spin.cancel()
-      const remaining = 360 - angle
-      const settleMs = remaining < 24
-        ? Math.max(90, (remaining / 360) * REFRESH_TURN_MS * 1.4)
-        : Math.min(480, Math.max(200, (remaining / 360) * REFRESH_TURN_MS * 1.2))
-      const settle = icon.animate(
-        [{ transform: `rotate(${angle}deg)` }, { transform: 'rotate(360deg)' }],
-        { duration: settleMs, easing: REFRESH_EASE_OUT },
-      )
-      settleRef.current = settle
-      settle.onfinish = () => {
-        if (settleRef.current !== settle) return
-        settleRef.current = null
-        showOutcome(resultRef.current)
+      if (animate) {
+        spinRef.current = icon.animate(
+          [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
+          { duration: REFRESH_TURN_MS, iterations: Infinity, easing: 'linear' },
+        )
       }
       return
     }
+    if (!wasLoading.current) return
+    wasLoading.current = false
+    let timer: number | undefined
+    let settle: Animation | undefined
+    function showOutcome() {
+      const outcome = resultRef.current
+      setBadge(outcome)
+      if (outcome !== 'idle') timer = window.setTimeout(() => setBadge('idle'), REFRESH_RESULT_HOLD_MS[outcome])
+    }
 
+    const spin = spinRef.current
+    const elapsed = typeof spin?.currentTime === 'number' ? spin.currentTime : 0
     spin?.cancel()
-    showOutcome(outcome)
-  }, [loading, clearTimer, showOutcome])
-
-  useEffect(() => () => {
-    spinRef.current?.cancel()
-    settleRef.current?.cancel()
-    clearTimer()
-  }, [clearTimer])
+    spinRef.current = null
+    if (spin && animate) {
+      const angle = ((elapsed % REFRESH_TURN_MS) / REFRESH_TURN_MS) * 360
+      const remaining = 360 - angle
+      const duration = remaining < 24
+        ? Math.max(90, (remaining / 360) * REFRESH_TURN_MS * 1.4)
+        : Math.min(480, Math.max(200, (remaining / 360) * REFRESH_TURN_MS * 1.2))
+      settle = icon.animate(
+        [{ transform: 'rotate(' + angle + 'deg)' }, { transform: 'rotate(360deg)' }],
+        { duration, easing: REFRESH_EASE_OUT },
+      )
+      settle.onfinish = () => {
+        if (!settle) return
+        settle = undefined
+        showOutcome()
+      }
+    } else showOutcome()
+    return () => {
+      settle?.cancel()
+      settle = undefined
+      window.clearTimeout(timer)
+    }
+  }, [loading])
+  useEffect(() => () => spinRef.current?.cancel(), [])
 
   const state = loading ? 'loading' : badge
-  const statusText = state === 'loading'
-    ? (loadingLabel ?? label)
-    : state === 'success'
-      ? (successLabel ?? label)
-      : state === 'error'
-        ? (errorLabel ?? label)
-        : ''
-  const showResultIcon = state === 'success' || state === 'error'
+  const labels = { loading: loadingLabel, success: successLabel, error: errorLabel }
+  const statusText = state === 'idle' ? '' : labels[state] ?? label
+  const icons = { idle: RefreshCw, success: Check, error: AlertCircle }
+  const visible = loading ? 'idle' : badge
 
   return (
     <Button
@@ -576,28 +540,15 @@ export function RefreshButton({
       )}
     >
       <span className="relative inline-flex size-4 items-center justify-center">
-        <RefreshCw
-          ref={iconRef}
-          aria-hidden="true"
-          className={cn(
-            'size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
-            showResultIcon ? 'scale-[0.86] opacity-0 motion-reduce:scale-100' : 'scale-100 opacity-100',
-          )}
-        />
-        <Check
-          aria-hidden="true"
-          className={cn(
-            'absolute inset-0 size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
-            state === 'success' ? 'scale-100 opacity-100' : 'scale-[0.86] opacity-0 motion-reduce:scale-100',
-          )}
-        />
-        <AlertCircle
-          aria-hidden="true"
-          className={cn(
-            'absolute inset-0 size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
-            state === 'error' ? 'scale-100 opacity-100' : 'scale-[0.86] opacity-0 motion-reduce:scale-100',
-          )}
-        />
+        {Object.entries(icons).map(([key, Icon]) => (
+          <Icon key={key} ref={key === 'idle' ? iconRef : undefined} aria-hidden="true"
+            className={cn(
+              'size-4 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+              key !== 'idle' && 'absolute inset-0',
+              key === visible ? 'scale-100 opacity-100' : 'scale-[0.86] opacity-0 motion-reduce:scale-100',
+            )}
+          />
+        ))}
       </span>
       <span className="sr-only" aria-live="polite">{statusText}</span>
     </Button>

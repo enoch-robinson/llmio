@@ -3,7 +3,6 @@ package handler
 import (
 	"encoding/json"
 	"slices"
-	"strconv"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
@@ -62,19 +61,13 @@ func GetModelProviders(c *gin.Context) {
 		return
 	}
 
-	modelID, err := strconv.ParseUint(modelIDStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid model_id format")
+	modelID, ok := parseID(c, modelIDStr, "Invalid model_id format")
+	if !ok {
 		return
 	}
 
 	modelProviders, err := gorm.G[models.ModelWithProvider](models.DB).Where("model_id = ?", modelID).Find(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, err.Error())
-		return
-	}
-
-	common.Success(c, modelProviders)
+	apiResult(c, modelProviders, err, "")
 }
 
 func GetModelProviderStatus(c *gin.Context) {
@@ -87,9 +80,8 @@ func GetModelProviderStatus(c *gin.Context) {
 		return
 	}
 
-	providerID, err := strconv.ParseUint(providerIDStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid provider_id format")
+	providerID, ok := parseID(c, providerIDStr, "Invalid provider_id format")
+	if !ok {
 		return
 	}
 
@@ -122,8 +114,7 @@ func GetModelProviderStatus(c *gin.Context) {
 
 func bindModelProvider(c *gin.Context) (*models.ModelWithProvider, *string, *bool) {
 	var req ModelWithProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindBody(c, &req) {
 		return nil, nil, nil
 	}
 	policy, fallback, err := req.tierSettings()
@@ -188,10 +179,8 @@ func CreateModelProvider(c *gin.Context) {
 }
 
 func UpdateModelProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
 
@@ -211,73 +200,41 @@ func UpdateModelProvider(c *gin.Context) {
 		return
 	}
 
-	updatedModelProvider, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve updated model-provider association: "+err.Error())
-		return
-	}
-
-	common.Success(c, updatedModelProvider)
+	reloadRouteRecord[models.ModelWithProvider](c, id, "model-provider association")
 }
 
 func UpdateModelProviderStatus(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
 
 	var req ModelProviderStatusRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindBody(c, &req) {
 		return
 	}
 
-	existing, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.NotFound(c, "Model-provider association not found")
-			return
-		}
-		common.InternalServerError(c, "Failed to retrieve model-provider association: "+err.Error())
+	existing, ok := routeRecord[models.ModelWithProvider](c, id, "Model-provider association not found", "Failed to retrieve model-provider association: ")
+	if !ok {
 		return
 	}
-
-	status := req.Status
-	updates := models.ModelWithProvider{
-		Status: &status,
-	}
-
-	if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {
-		common.InternalServerError(c, "Failed to update status: "+err.Error())
+	updates := models.ModelWithProvider{Status: &req.Status}
+	_, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates)
+	if apiFailed(c, err, "Failed to update status: ") {
 		return
 	}
 	service.InvalidateModelRouteCache()
 
-	existing.Status = &status
+	existing.Status = &req.Status
 	common.Success(c, existing)
 }
 
 func DeleteModelProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
 
 	result, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Delete(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to delete model-provider association: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	if result == 0 {
-		common.NotFound(c, "Model-provider association not found")
-		return
-	}
-
-	common.Success(c, nil)
+	finishRouteDelete(c, result, err, "model-provider association", "Model-provider association not found")
 }

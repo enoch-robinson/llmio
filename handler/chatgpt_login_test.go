@@ -68,9 +68,7 @@ func TestHelperDownloadPaths(t *testing.T) {
 	dir := t.TempDir()
 	name := helperNames[0]
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(path, []byte("test"), 0600))
 	if checkedHelper(dir, name) != path || helperPath("../llmio") != "" || helperPath(".credential.key") != "" {
 		t.Fatal("invalid helper allowlist")
 	}

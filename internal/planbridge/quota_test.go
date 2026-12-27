@@ -1,7 +1,6 @@
 package planbridge
 
 import (
-	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -16,21 +15,10 @@ func TestRateLimitsEventFilteredInAllModesWithoutLeaking(t *testing.T) {
 	base := created + completed
 	withQuota := created + sse("codex.rate_limits", quotaData) + completed
 
-	for _, tc := range []struct {
-		name   string
-		chat   bool
-		stream bool
-	}{
-		{"responses_stream", false, true},
-		{"responses_nonstream", false, false},
-		{"chat_stream", true, true},
-		{"chat_nonstream", true, false},
-	} {
+	for _, tc := range responseModes {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := mustReadAdapted(t, withQuota, tc.chat, tc.stream)
-			if strings.Contains(string(raw), secret) || strings.Contains(string(raw), "codex.rate_limits") || strings.Contains(string(raw), "used_percent") {
-				t.Fatalf("rate limits leaked to device: %s", raw)
-			}
+			checkQuotaRedaction(t, raw, secret, "usage")
 			ref := mustReadAdapted(t, base, tc.chat, tc.stream)
 			if string(raw) != string(ref) {
 				t.Fatalf("rate limit event changed normal output\nwant %q\ngot  %q", ref, raw)
@@ -105,10 +93,7 @@ func TestPassthroughDropsUnclassifiableRateLimitPayload(t *testing.T) {
 }
 
 func crlfSSE(name, data string) string {
-	if name == "" {
-		return "data: " + data + "\r\n\r\n"
-	}
-	return "event: " + name + "\r\ndata: " + data + "\r\n\r\n"
+	return strings.ReplaceAll(sse(name, data), "\n", "\r\n")
 }
 
 func TestPassthroughRateLimitsFilteringCRLFAndChunks(t *testing.T) {
@@ -129,27 +114,21 @@ func TestPassthroughRateLimitsFilteringCRLFAndChunks(t *testing.T) {
 
 func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 	const secret = "TRUNCATED_QUOTA_SECRET"
-	t.Run("eof_named", func(t *testing.T) {
-		raw := "event: codex.rate_limits\r\ndata: {\"type\":\"codex.rate_limits\",\"secret\":\"" + secret + "\",\"rate_limits\":{\"primary\":{\"used_percent\":12,\"window_minutes\":300,\"reset_at\":4102444800}}}"
-		for _, size := range []int{0, 3} {
-			got := readChunkedPassthrough(t, raw, size)
-			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
-				t.Fatalf("size %d leaked truncated quota: %s", size, got)
+	for _, tc := range []struct {
+		name, prefix string
+		sizes        []int
+	}{
+		{"eof_named", "event: codex.rate_limits\r\n", []int{0, 3}},
+		{"eof_data_only", "", []int{0, 1, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.prefix + `data: {"type":"codex.rate_limits","secret":"` + secret + `","rate_limits":{"primary":{"used_percent":12,"window_minutes":300,"reset_at":4102444800}}}`
+			for _, size := range tc.sizes {
+				got := readChunkedPassthrough(t, raw, size)
+				checkQuotaRedaction(t, got, secret, "event: error\n")
 			}
-			if !strings.Contains(string(got), "event: error\n") {
-				t.Fatalf("size %d missing EOF error event: %s", size, got)
-			}
-		}
-	})
-	t.Run("eof_data_only", func(t *testing.T) {
-		raw := "data: {\"type\":\"codex.rate_limits\",\"secret\":\"" + secret + "\",\"rate_limits\":{\"primary\":{\"used_percent\":12,\"window_minutes\":300}}}"
-		for _, size := range []int{0, 1, 5} {
-			got := readChunkedPassthrough(t, raw, size)
-			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
-				t.Fatalf("size %d leaked truncated data-only quota: %s", size, got)
-			}
-		}
-	})
+		})
+	}
 	t.Run("oversized", func(t *testing.T) {
 		oldEvent, oldLine := maxSSEEventBytes, maxSSELineBytes
 		defer func() { maxSSEEventBytes, maxSSELineBytes = oldEvent, oldLine }()
@@ -158,12 +137,7 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 		payload := `{"type":"codex.rate_limits","secret":"` + secret + `","pad":"` + strings.Repeat("x", 600) + `","rate_limits":{"primary":{"used_percent":12,"window_minutes":300}}}`
 		for _, prefix := range []string{"event: codex.rate_limits\r\ndata: ", "data: "} {
 			got := readChunkedPassthrough(t, prefix+payload+"\r\n\r\n", 11)
-			if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
-				t.Fatalf("oversized quota leaked: %s", got)
-			}
-			if !strings.Contains(string(got), errMsgTooLarge) {
-				t.Fatalf("missing oversize error: %s", got)
-			}
+			checkQuotaRedaction(t, got, secret, errMsgTooLarge)
 		}
 	})
 	t.Run("normal_truncated_still_forwarded", func(t *testing.T) {
@@ -172,22 +146,18 @@ func TestPassthroughTruncatedAndOversizedQuotaNotLeaked(t *testing.T) {
 		if !strings.HasPrefix(string(got), raw) {
 			t.Fatalf("normal truncated prefix changed: %q", got)
 		}
-		var ev responsesErrorEvent
-		idx := strings.LastIndex(string(got), "\n\nevent: error\n")
-		if idx < 0 {
-			t.Fatalf("missing error event: %q", got)
-		}
-		for _, line := range strings.Split(string(got)[idx+2:], "\n") {
-			if strings.HasPrefix(line, "data: ") {
-				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		if ev.Message != errMsgEOF {
-			t.Fatalf("error event = %+v", ev)
-		}
+		checkEOFEvent(t, got)
 	})
+}
+
+func checkQuotaRedaction(t *testing.T, got []byte, secret, want string) {
+	t.Helper()
+	if strings.Contains(string(got), secret) || strings.Contains(string(got), "codex.rate_limits") || strings.Contains(string(got), "used_percent") {
+		t.Fatalf("leaked quota: %s", got)
+	}
+	if !strings.Contains(string(got), want) {
+		t.Fatalf("missing %q in %s", want, got)
+	}
 }
 
 func TestQuotaMultilineNestedType(t *testing.T) {

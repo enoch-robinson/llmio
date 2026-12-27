@@ -1,11 +1,9 @@
 package handler
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,7 +11,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"github.com/atopos31/llmio/service"
 	"github.com/tidwall/gjson"
 )
 
@@ -101,7 +98,7 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 				t.Fatalf("missing protocol fixture for %s", style)
 			}
 			var calls atomic.Int32
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				raw, err := io.ReadAll(r.Body)
 				if err != nil {
@@ -136,14 +133,11 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				fmt.Fprintf(w, proto.reply, content)
-			}))
-			defer up.Close()
+			})
 
 			cfg := setupPrivacy(t, up.URL)
 			cfg.Policies[0].Retention = "sanitized"
-			if err := models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", style).Error; err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", style).Error)
 			publish(t, cfg)
 			router := exitRouter(proto.route, proto.handler)
 
@@ -153,19 +147,8 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 					name = "stream"
 				}
 				t.Run(name, func(t *testing.T) {
-					path := proto.route
-					raw := fmt.Sprintf(proto.request, roundtripText)
-					if style == consts.StyleGemini {
-						action := "generateContent"
-						if stream {
-							action = "streamGenerateContent"
-						}
-						path = strings.Replace(path, "*modelAction", "m-test:"+action, 1)
-					} else if stream {
-						raw = `{"stream":true,` + raw[1:]
-					}
 					before := calls.Load()
-					w := exitRequest(router, path, raw)
+					w := proto.send(router, roundtripText, stream)
 					if calls.Load() != before+1 {
 						t.Errorf("upstream calls=%d, want %d", calls.Load(), before+1)
 					}
@@ -185,15 +168,8 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 					}
 
 					trace := w.Header().Get("X-LLMIO-Trace")
-					if trace == "" {
-						t.Fatal("missing trace header")
-					}
-					waitFor(t, "completed logs", func() bool { return len(service.RunningLogs()) == 0 })
-					flushAsyncLogs(t)
-					var event models.PrivacyEvent
-					if err := models.DB.Where("trace = ?", trace).First(&event).Error; err != nil {
-						t.Fatalf("audit event: %v", err)
-					}
+					waitRelayLogs(t)
+					event := relayAudit(t, trace)
 					if event.Outcome != "ok" || event.Attempts != 1 || event.Masked != 2 || event.Restored != 2 ||
 						event.Missing != 0 || event.Warned != 0 || event.KeyID != 42 ||
 						event.Protocol != style || event.Model != "m-test" {
@@ -202,16 +178,10 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 					if gjson.Get(event.Counts, "SECRET").Int() != 2 {
 						t.Errorf("audit counts: %s", event.Counts)
 					}
-					rawEvent, err := json.Marshal(event)
-					if err != nil {
-						t.Fatal(err)
-					}
-					checkRoundtripLeaks(t, "audit event", string(rawEvent), roundtripLeaks)
+					checkRoundtripLeaks(t, "audit event", relayJSON(t, event), roundtripLeaks)
 
 					var logs []models.ChatLog
-					if err := models.DB.Where("trace_id = ?", trace).Find(&logs).Error; err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, models.DB.Where("trace_id = ?", trace).Find(&logs).Error)
 					if len(logs) != 1 {
 						t.Fatalf("unexpected chat logs: %+v", logs)
 					}
@@ -219,15 +189,9 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 						logs[0].Style != style || logs[0].UpstreamStyle != style {
 						t.Errorf("unexpected chat logs: %+v", logs)
 					}
-					rawLogs, err := json.Marshal(logs)
-					if err != nil {
-						t.Fatal(err)
-					}
-					checkRoundtripLeaks(t, "chat log", string(rawLogs), roundtripLeaks)
+					checkRoundtripLeaks(t, "chat log", relayJSON(t, logs), roundtripLeaks)
 					var ios []models.ChatIO
-					if err := models.DB.Where("log_id = ?", logs[0].ID).Find(&ios).Error; err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, models.DB.Where("log_id = ?", logs[0].ID).Find(&ios).Error)
 					if len(ios) != 1 || ios[0].LogId != logs[0].ID {
 						t.Errorf("unexpected stored copies: %+v", ios)
 					} else {
@@ -238,14 +202,7 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 						checkRoundtripLeaks(t, "stored copy", stored, roundtripLeaks)
 					}
 
-					admin := httptest.NewRecorder()
-					req := httptest.NewRequest("GET", "/api/privacy/events?trace="+trace, nil)
-					req.Header.Set("Authorization", "Bearer admin")
-					router.ServeHTTP(admin, req)
-					adminBody := admin.Body.String()
-					if admin.Code != 200 || !strings.Contains(adminBody, `"outcome":"ok"`) {
-						t.Errorf("management audit view: HTTP %d %s", admin.Code, adminBody)
-					}
+					adminBody := checkExitAdmin(t, router, "privacy/events?trace="+trace, `"outcome":"ok"`)
 					checkRoundtripLeaks(t, "management audit view", adminBody, roundtripLeaks)
 				})
 			}

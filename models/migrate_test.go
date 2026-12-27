@@ -1,18 +1,18 @@
 package models
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -27,47 +27,56 @@ var legacyCreated = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 // upstreamSchemaPath 上游建库语句，文件头有它的来历与重导方法。
 const upstreamSchemaPath = "testdata/upstream_schema.sql"
 
-// openLegacyDB 建一个上游形态的库并塞入旧数据；结构抄自 testdata/upstream_schema.sql，
-// 手写的只能证明"按我以为的旧结构能升级"。
+func legacyDBPath(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	openLegacyDB(t, path)
+	return path
+}
+
 func openLegacyDB(t *testing.T, path string) {
 	t.Helper()
-
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open legacy db: %v", err)
-	}
-	// 中途断言失败也必须释放连接：Windows 上文件被占着，TempDir 的清理会跟着报错，
-	// 盖掉真正的失败原因
-	closeOnCleanup(t, db)
-
+	db := openRaw(t, path)
+	defer closeTestDB(db)
 	statements, err := os.ReadFile(upstreamSchemaPath)
 	if err != nil {
 		t.Fatalf("读上游表结构失败：%v", err)
 	}
-	for _, stmt := range splitStatements(string(statements)) {
+	for line := range strings.Lines(string(statements)) {
+		stmt := strings.TrimSpace(line)
+		if stmt == "" || strings.HasPrefix(stmt, "--") {
+			continue
+		}
 		if err := db.Exec(stmt).Error; err != nil {
 			t.Fatalf("执行上游建库语句失败：%v\n语句：%s", err, stmt)
 		}
 	}
-
 	seedLegacyRows(t, db)
-
-	if sqlDB, err := db.DB(); err == nil {
-		_ = sqlDB.Close()
-	}
 }
 
-// splitStatements 把一行一条的建库语句切成可执行的一条条，跳过注释与空行。
-func splitStatements(content string) []string {
-	var out []string
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "--") {
-			continue
-		}
-		out = append(out, line)
+func legacyRow[T any](t *testing.T, id uint) T {
+	t.Helper()
+	var row T
+	if err := DB.First(&row, id).Error; err != nil {
+		t.Fatalf("读取 %T #%d 失败：%v", row, id, err)
 	}
-	return out
+	return row
+}
+
+func migratedPolicy[T any](t *testing.T, key string) T {
+	t.Helper()
+	if n := countRowsWhere(t, "configs", "key = ?", key); n != 1 {
+		t.Fatalf("策略 %s 应有且只有 1 条，实得 %d 条", key, n)
+	}
+	value, ok := configValue(t, DB, key)
+	if !ok {
+		t.Fatalf("找不到策略 %s", key)
+	}
+	var policy T
+	if err := json.Unmarshal([]byte(value), &policy); err != nil {
+		t.Fatalf("解析策略 %s 失败：%v", key, err)
+	}
+	return policy
 }
 
 // seedLegacyRows 的数据按“升级时最容易被弄坏的地方”挑：每表有行（防表重建）、
@@ -161,12 +170,7 @@ func seedLegacyRows(t *testing.T, db *gorm.DB) {
 }
 
 func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
-	openLegacyDB(t, path)
-
-	// 跑一次真实的启动初始化
-	Init(context.Background(), path)
-	closeOnCleanup(t, DB)
+	initModelAt(t, legacyDBPath(t))
 
 	t.Run("每张表的历史数据都在", func(t *testing.T) {
 		// 这条断言守的是最坏情况：AutoMigrate 走了表重建路径却没搬数据。
@@ -185,48 +189,31 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			"configs":             4,
 			"log_cleanup_records": 1,
 		}
-		names := make([]string, 0, len(want))
-		for name := range want {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			if got := countRows(t, name); got != want[name] {
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			if got := countRowsWhere(t, name, "1"); got != want[name] {
 				t.Fatalf("%s 应有 %d 行，实得 %d 行", name, want[name], got)
 			}
 		}
 
 		// 行数对不代表内容没被改写，再抽查几张非日志表的关键字段
-		var provider Provider
-		if err := DB.First(&provider, 2).Error; err != nil {
-			t.Fatalf("load provider: %v", err)
-		}
+		provider := legacyRow[Provider](t, 2)
 		if provider.Name != "prov-b" || provider.Proxy != "http://proxy.example:8080" ||
 			provider.ErrorMatcher != "rate limit" {
 			t.Fatalf("提供商配置被改写：%+v", provider)
 		}
 
-		var key AuthKey
-		if err := DB.First(&key, 2).Error; err != nil {
-			t.Fatalf("load auth key: %v", err)
-		}
+		key := legacyRow[AuthKey](t, 2)
 		if key.Name != "k2" || key.Key != "sk-llmio-bbbb" || len(key.Models) != 1 ||
 			key.Models[0] != "gpt-4o" {
 			t.Fatalf("密钥被改写：%+v", key)
 		}
 
-		var io ChatIO
-		if err := DB.First(&io, 2).Error; err != nil {
-			t.Fatalf("load chat io: %v", err)
-		}
+		io := legacyRow[ChatIO](t, 2)
 		if string(io.Input) != `{"model":"claude-3"}` || io.LogId != 2 {
 			t.Fatalf("IO 记录被改写：%+v", io)
 		}
 
-		var record LogCleanupRecord
-		if err := DB.First(&record, 1).Error; err != nil {
-			t.Fatalf("load cleanup record: %v", err)
-		}
+		record := legacyRow[LogCleanupRecord](t, 1)
 		if record.RetentionDays != 7 || record.DeletedCount != 123 || record.Source != "schedule" {
 			t.Fatalf("清理历史被改写：%+v", record)
 		}
@@ -239,48 +226,20 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 	})
 
 	t.Run("configs 里用户改过的策略没有被按回默认", func(t *testing.T) {
-		var cfg Config
-		if err := DB.Where("key = ?", KeyLogCleanupPolicy).First(&cfg).Error; err != nil {
-			t.Fatalf("load policy: %v", err)
-		}
-		var policy LogCleanupPolicy
-		if err := json.Unmarshal([]byte(cfg.Value), &policy); err != nil {
-			t.Fatalf("解析策略失败（值：%q）：%v", cfg.Value, err)
-		}
+		policy := migratedPolicy[LogCleanupPolicy](t, KeyLogCleanupPolicy)
 		if !policy.Enabled || policy.RetentionDays != 7 {
 			t.Fatalf("既有清理策略被覆盖：%+v", policy)
-		}
-
-		// 升级也不该凭空多出第二条策略
-		if got := countRowsWhere(t, "configs", "key = ?", KeyLogCleanupPolicy); got != 1 {
-			t.Fatalf("清理策略应有且只有 1 条，实得 %d 条", got)
 		}
 	})
 
 	t.Run("老库升级时补上自动填写策略，且只补一条", func(t *testing.T) {
-		// 上面那条 "configs 应有 4 行" 数的就是"两行历史 + 自动填写策略 + 回填标记"。
-		// 这里把它的来历钉住：补的是**没配过的**那条，值取默认。
-		if got := countRowsWhere(t, "configs", "key = ?", KeyModelAutofillPolicy); got != 1 {
-			t.Fatalf("自动填写策略应有且只有 1 条，实得 %d 条", got)
-		}
-		var cfg Config
-		if err := DB.Where("key = ?", KeyModelAutofillPolicy).First(&cfg).Error; err != nil {
-			t.Fatalf("load policy: %v", err)
-		}
-		var policy ModelAutofillPolicy
-		if err := json.Unmarshal([]byte(cfg.Value), &policy); err != nil {
-			t.Fatalf("解析策略失败（值：%q）：%v", cfg.Value, err)
-		}
+		policy := migratedPolicy[ModelAutofillPolicy](t, KeyModelAutofillPolicy)
 		if !policy.Enabled || policy.Overwrite || policy.AllowDeprecated {
 			t.Fatalf("默认策略不对：%+v", policy)
 		}
 		// 用户那条自己加的配置一个字都没被动过。
-		var userCfg Config
-		if err := DB.Where("key = ?", "some_user_key").First(&userCfg).Error; err != nil {
-			t.Fatalf("load user config: %v", err)
-		}
-		if userCfg.Value != `{"kept":true}` {
-			t.Fatalf("用户配置被改写：%q", userCfg.Value)
+		if value, ok := configValue(t, DB, "some_user_key"); !ok || value != `{"kept":true}` {
+			t.Fatalf("用户配置被改写：%q", value)
 		}
 	})
 
@@ -331,10 +290,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 	})
 
 	t.Run("软删的行既没被硬删也没被复活", func(t *testing.T) {
-		var n int64
-		if err := DB.Raw("SELECT COUNT(*) FROM chat_logs WHERE deleted_at IS NOT NULL").Scan(&n).Error; err != nil {
-			t.Fatalf("count: %v", err)
-		}
+		n := countRowsWhere(t, "chat_logs", "deleted_at IS NOT NULL")
 		if n != 1 {
 			t.Fatalf("软删行应仍是 1 行，实得 %d", n)
 		}
@@ -349,32 +305,17 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 
 	t.Run("新列已补齐且不对历史行编造时段", func(t *testing.T) {
 		// 旧数据没有时段概念，升级后应为空（即按基础价计费），而不是被凭空赋一个时段名
-		var n int64
-		if err := DB.Raw("SELECT COUNT(*) FROM chat_logs WHERE peak_period IS NOT NULL AND peak_period <> ''").
-			Scan(&n).Error; err != nil {
-			t.Fatalf("count: %v", err)
-		}
+		n := countRowsWhere(t, "chat_logs", "peak_period IS NOT NULL AND peak_period <> ''")
 		if n != 0 {
 			t.Fatalf("历史行的 peak_period 应全为空，实得 %d 行非空", n)
 		}
-		var row ChatLog
-		if err := DB.First(&row, 1).Error; err != nil {
-			t.Fatalf("load: %v", err)
-		}
+		row := legacyRow[ChatLog](t, 1)
 		if row.PeakPeriod != "" {
 			t.Fatalf("历史行的 peak_period 应为空，实得 %q", row.PeakPeriod)
 		}
 	})
 
 	t.Run("上游的索引还在，新增索引也建上了", func(t *testing.T) {
-		// 上游那批单列索引必须留住：升级不是"换成新的"，是"在旧的之上加"。
-		// 例外一：idx_chat_logs_deleted_at——chat_logs 的删除路径全是 Unscoped
-		// 硬删除，这一列恒为 NULL，那条索引命中整张表却会被查询计划器优先选中
-		// （分析页取数因此从索引范围扫描退化成全表扫），升级时**有意摘掉**，
-		// 见 DropChatLogsDeletedAtIndex。
-		// 例外二：provider_model / provider_name / user_agent 的单列索引——本分支
-		// 为这三列建了复合索引 (col, created_at)，单列等值查询复合前缀已完全覆盖，
-		// 留着只是双倍写入期维护成本，同 name/status/auth_key_id 一并摘掉。
 		for _, idx := range []string{
 			"idx_chat_logs_trace_id",
 			"idx_chat_logs_session_id",
@@ -386,44 +327,11 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 		if indexExists(t, DB, "idx_chat_logs_deleted_at") {
 			t.Fatal("升级后 idx_chat_logs_deleted_at 还在：它会把分析页取数逼成全表扫描")
 		}
-		// name / status / auth_key_id / provider_name / provider_model / user_agent
-		// 六条单列索引在升级建出各自复合索引之后成了最左前缀的重复品，统一摘掉。
-		for _, idx := range []string{
-			"idx_chat_logs_name",
-			"idx_chat_logs_status",
-			"idx_chat_logs_auth_key_id",
-			"idx_chat_logs_provider_model",
-			"idx_chat_logs_provider_name",
-			"idx_chat_logs_user_agent",
-		} {
-			if indexExists(t, DB, idx) {
-				t.Fatalf("升级后前缀冗余单列索引 %s 还在（复合索引已覆盖它）", idx)
-			}
-		}
-		// 新索引不能只对名字：GORM 会用同一个名字建出**只有前导列**的索引
-		// （丢掉 created_at 的标签就会这样），而那种索引对 `created_at >= ?`
-		// 这种范围过滤没有用处——名字对、列不对，比缺索引更难发现。
-		for index, wantCols := range map[string][]string{
-			"idx_chat_logs_created_at":             {"created_at"},
-			"idx_chat_logs_status_created":         {"status", "created_at"},
-			"idx_chat_logs_key_created":            {"auth_key_id", "created_at"},
-			"idx_chat_logs_name_created":           {"name", "created_at"},
-			"idx_chat_logs_provider_name_created":  {"provider_name", "created_at"},
-			"idx_chat_logs_provider_model_created": {"provider_model", "created_at"},
-			"idx_chat_logs_ua_created":             {"user_agent", "created_at"},
-		} {
-			got := indexColumns(t, DB, index)
-			if strings.Join(got, ",") != strings.Join(wantCols, ",") {
-				t.Fatalf("索引 %s 的列应为 %v，实得 %v（升级时建错了列）", index, wantCols, got)
-			}
-		}
+		checkChatLogIndexes(t, DB)
 	})
 
 	t.Run("兼容回填只补空值", func(t *testing.T) {
-		var mwp ModelWithProvider
-		if err := DB.First(&mwp, 2).Error; err != nil {
-			t.Fatalf("load association: %v", err)
-		}
+		mwp := legacyRow[ModelWithProvider](t, 2)
 		if mwp.Status == nil || !*mwp.Status {
 			t.Fatalf("status 应被回填为 true：%+v", mwp.Status)
 		}
@@ -443,10 +351,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			t.Fatalf("空币种应被回填为 CNY，实得 %q", mwp.Currency)
 		}
 
-		var m Model
-		if err := DB.First(&m, 2).Error; err != nil {
-			t.Fatalf("load model: %v", err)
-		}
+		m := legacyRow[Model](t, 2)
 		if m.Strategy != consts.BalancerDefault {
 			t.Fatalf("空策略应被回填为 %q，实得 %q", consts.BalancerDefault, m.Strategy)
 		}
@@ -458,10 +363,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			t.Fatalf("display_order 应接在最大值之后（6），实得 %d", m.DisplayOrder)
 		}
 
-		var key AuthKey
-		if err := DB.First(&key, 2).Error; err != nil {
-			t.Fatalf("load auth key: %v", err)
-		}
+		key := legacyRow[AuthKey](t, 2)
 		if key.IOLog == nil || *key.IOLog {
 			t.Fatalf("io_log 应被回填为 false：%+v", key.IOLog)
 		}
@@ -469,10 +371,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			t.Fatalf("未用过的密钥不该被写上次数字段：%+v", key)
 		}
 
-		var log ChatLog
-		if err := DB.First(&log, 2).Error; err != nil {
-			t.Fatalf("load log: %v", err)
-		}
+		log := legacyRow[ChatLog](t, 2)
 		if log.AuthKeyID != 0 {
 			t.Fatalf("空的 auth_key_id 应被回填为 0，实得 %d", log.AuthKeyID)
 		}
@@ -487,10 +386,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 	t.Run("兼容回填不碰用户填过的值", func(t *testing.T) {
 		// 回填的 WHERE 条件写错（比如漏掉 IS NULL）就会把下面这些值改掉，
 		// 而且改的是**用户自己的配置**，比丢日志更难被发现。
-		var m Model
-		if err := DB.First(&m, 1).Error; err != nil {
-			t.Fatalf("load model: %v", err)
-		}
+		m := legacyRow[Model](t, 1)
 		if m.Strategy != "rotor" {
 			t.Fatalf("用户选的轮询策略被改成了 %q", m.Strategy)
 		}
@@ -501,18 +397,12 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			t.Fatalf("既有模型配置被改写：%+v", m)
 		}
 
-		var mwp ModelWithProvider
-		if err := DB.First(&mwp, 3).Error; err != nil {
-			t.Fatalf("load association: %v", err)
-		}
+		mwp := legacyRow[ModelWithProvider](t, 3)
 		if mwp.Currency != "USD" || mwp.InputPrice == nil || *mwp.InputPrice != 0.1 {
 			t.Fatalf("用户的美元计价被改成了 %q / %+v", mwp.Currency, mwp.InputPrice)
 		}
 
-		var key AuthKey
-		if err := DB.First(&key, 1).Error; err != nil {
-			t.Fatalf("load auth key: %v", err)
-		}
+		key := legacyRow[AuthKey](t, 1)
 		if key.IOLog == nil || !*key.IOLog {
 			t.Fatalf("用户打开的 IO 记录被关掉了：%+v", key.IOLog)
 		}
@@ -520,10 +410,7 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 			t.Fatalf("既有用量被清零：%+v", key)
 		}
 
-		var log ChatLog
-		if err := DB.First(&log, 1).Error; err != nil {
-			t.Fatalf("load log: %v", err)
-		}
+		log := legacyRow[ChatLog](t, 1)
 		if log.AuthKeyID != 1 {
 			t.Fatalf("既有 auth_key_id 被改写为 %d", log.AuthKeyID)
 		}
@@ -585,58 +472,34 @@ func TestInit_UpgradesLegacySchemaInPlace(t *testing.T) {
 // 比的是**每张表的全部内容**而不是某一列：兼容回填每次启动都会跑一遍，
 // 只要 WHERE 写得不够严，第二次启动就会把第一次的结果再改一次。
 func TestInit_UpgradeIsIdempotent(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
-	openLegacyDB(t, path)
-
-	Init(context.Background(), path)
-	closeCurrentDBOnCleanup(t)
-
-	after := snapshotAll(t)
-
-	// 关掉第一个连接再跑第二次，否则前一个连接会占着库文件
-	closeCurrentDB(t)
-
-	Init(context.Background(), path)
-
-	again := snapshotAll(t)
-	for _, table := range tableNames() {
-		if after[table] != again[table] {
-			t.Fatalf("二次启动改写了 %s：\n第一次 %s\n第二次 %s", table, after[table], again[table])
+	path := legacyDBPath(t)
+	initModelAt(t, path)
+	tables := []string{
+		"auth_keys", "chat_ios", "chat_logs", "configs",
+		"log_cleanup_records", "model_with_providers", "models", "providers",
+	}
+	strict := func(v any) string {
+		return fmt.Sprintf("%T:%v", v, v)
+	}
+	after := snapshotTables(t, DB, tables, strict)
+	restartModelAt(t, path)
+	again := snapshotTables(t, DB, tables, strict)
+	for _, table := range tables {
+		if !reflect.DeepEqual(after.Tables[table], again.Tables[table]) {
+			t.Errorf("二次启动改写了 %s：\n第一次 %v\n第二次 %v", table, after.Tables[table], again.Tables[table])
 		}
 	}
 }
 
 // TestInit_FreshDatabaseStillWorks 新库路径不能被升级逻辑带坏。
 func TestInit_FreshDatabaseStillWorks(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "fresh.db")
-
-	Init(context.Background(), path)
-	closeOnCleanup(t, DB)
-
+	initModelAt(t, filepath.Join(t.TempDir(), "fresh.db"))
 	if !indexExists(t, DB, "idx_chat_logs_status_created") {
 		t.Fatal("新库也应建成复合索引")
 	}
 	if err := DB.Create(&ChatLog{Name: "m", Status: "success"}).Error; err != nil {
 		t.Fatalf("create: %v", err)
 	}
-}
-
-// tableNames 是要在升级测试里逐张核对的表。
-func tableNames() []string {
-	return []string{
-		"auth_keys", "chat_ios", "chat_logs", "configs",
-		"log_cleanup_records", "model_with_providers", "models", "providers",
-	}
-}
-
-// countRows 数一张表的行数，含软删的行（原生 SQL，绕过 GORM 的默认作用域）。
-func countRows(t *testing.T, table string) int64 {
-	t.Helper()
-	var n int64
-	if err := DB.Raw("SELECT COUNT(*) FROM " + table).Scan(&n).Error; err != nil {
-		t.Fatalf("数 %s 失败：%v", table, err)
-	}
-	return n
 }
 
 // countRowsWhere 带条件数行。
@@ -649,32 +512,13 @@ func countRowsWhere(t *testing.T, table, cond string, args ...any) int64 {
 	return n
 }
 
-// snapshotAll 把每张表的全部内容拍成一个字符串，用于比对两次初始化之间有没有改动。
-func snapshotAll(t *testing.T) map[string]string {
-	t.Helper()
-	out := make(map[string]string, len(tableNames()))
-	for _, table := range tableNames() {
-		var rows []map[string]any
-		if err := DB.Raw("SELECT * FROM " + table + " ORDER BY id").Scan(&rows).Error; err != nil {
-			t.Fatalf("快照 %s 失败：%v", table, err)
-		}
-		out[table] = fmt.Sprintf("%v", rows)
-	}
-	return out
-}
-
 // closeCurrentDB 关闭当前包级连接。
 //
 // 多次调用 Init 的测试必须在两次之间调用它：Init 每次都会换一个新的
 // 包级连接，前一个若不关就一直占着文件，Windows 上 t.TempDir 清理会失败。
 func closeCurrentDB(t *testing.T) {
 	t.Helper()
-	if DB == nil {
-		return
-	}
-	if sqlDB, err := DB.DB(); err == nil {
-		_ = sqlDB.Close()
-	}
+	closeTestDB(DB)
 }
 
 // closeCurrentDBOnCleanup 把 closeCurrentDB 注册为清理步骤。

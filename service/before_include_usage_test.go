@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 
@@ -17,6 +18,10 @@ func TestBeforerOpenAIIncludeUsage(t *testing.T) {
 		name string
 		body string
 	}{
+		{"没有 stream_options", `{"model":"gpt-4o","stream":true,"messages":[]}`},
+		{"已有其它选项", `{"model":"gpt-4o","stream":true,"stream_options":{"include_obfuscation":false},"messages":[]}`},
+		{"已经开着", `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true,"include_obfuscation":false},"messages":[]}`},
+		{"已有 stream_options 不重复", `{"model":"m","stream":true,"stream_options":{"include_obfuscation":true},"messages":[]}`},
 		{"普通请求", `{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
 		{"带前导空白", "\n{\"model\":\"gpt-4o\",\"stream\":true,\"messages\":[]}"},
 		{"带尾随空白", `{"model":"gpt-4o","stream":true,"messages":[]} ` + "\n"},
@@ -36,40 +41,29 @@ func TestBeforerOpenAIIncludeUsage(t *testing.T) {
 			if got := gjson.GetBytes(before.raw, "stream_options.include_usage").Bool(); !got {
 				t.Fatalf("include_usage 未生效: %q", before.raw)
 			}
-			// 原有的字段不能被弄丢
-			if got := gjson.GetBytes(before.raw, "model").String(); got != "gpt-4o" {
-				t.Fatalf("model 丢了: %q", before.raw)
+			if bytes.Count(before.raw, []byte(`"stream_options"`)) != 1 {
+				t.Fatalf("stream_options 重复: %q", before.raw)
+			}
+			if before.clientUsage != gjson.Get(tc.body, "stream_options.include_usage").Bool() {
+				t.Fatal("客户端用量偏好被覆盖")
+			}
+			for _, path := range []string{"model", "stream_options.include_obfuscation"} {
+				if gjson.GetBytes(before.raw, path).Raw != gjson.Get(tc.body, path).Raw {
+					t.Fatalf("%s 被改写: %q", path, before.raw)
+				}
 			}
 		})
 	}
 
-	t.Run("已有 stream_options 不重复", func(t *testing.T) {
-		body := `{"model":"m","stream":true,"stream_options":{"include_obfuscation":true},"messages":[]}`
+	for _, body := range []string{`{"model":"m","messages":[]}`, `{"model":"gpt-4o","messages":[]}`} {
 		before, err := BeforerOpenAI([]byte(body))
 		if err != nil {
 			t.Fatalf("BeforerOpenAI: %v", err)
 		}
-		if n := bytesCountKey(before.raw, `"stream_options"`); n != 1 {
-			t.Fatalf("stream_options 出现了 %d 次（应为 1）: %q", n, before.raw)
-		}
-		if !gjson.GetBytes(before.raw, "stream_options.include_usage").Bool() {
-			t.Fatalf("include_usage 未生效: %q", before.raw)
-		}
-		if !gjson.GetBytes(before.raw, "stream_options.include_obfuscation").Bool() {
-			t.Fatalf("原有 include_obfuscation 被冲掉: %q", before.raw)
-		}
-	})
-
-	t.Run("非流式不改写", func(t *testing.T) {
-		body := `{"model":"m","messages":[]}`
-		before, err := BeforerOpenAI([]byte(body))
-		if err != nil {
-			t.Fatalf("BeforerOpenAI: %v", err)
-		}
-		if string(before.raw) != body {
+		if string(before.raw) != body || gjson.GetBytes(before.raw, "stream_options").Exists() {
 			t.Fatalf("非流式请求不该被改写: %q", before.raw)
 		}
-	})
+	}
 }
 
 // 即使预处理时策略尚未启用，后续隐私校验仍可能读取原始请求。
@@ -104,16 +98,6 @@ func TestBeforerOpenAIPreservesOriginal(t *testing.T) {
 	}
 }
 
-func bytesCountKey(b []byte, key string) int {
-	n := 0
-	for i := 0; i+len(key) <= len(b); i++ {
-		if string(b[i:i+len(key)]) == key {
-			n++
-		}
-	}
-	return n
-}
-
 // appendStreamOptions 有两条路径：容量够时原地插入，不够时重新分配。
 // 两条路径必须逐字节产出同一份合法 JSON；原地路径还要求返回的切片仍指向入参。
 func TestAppendStreamOptionsBothPaths(t *testing.T) {
@@ -127,42 +111,26 @@ func TestAppendStreamOptionsBothPaths(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// 无余量：走重新分配分支，且不得改动入参。
-			noRoom := []byte(tc.body)
-			got := appendStreamOptions(noRoom)
-			if string(got) != tc.want {
-				t.Fatalf("分配分支: %q, want %q", got, tc.want)
-			}
-			if string(noRoom) != tc.body {
-				t.Fatalf("分配分支不该改动入参: %q", noRoom)
-			}
-			if !json.Valid(got) {
-				t.Fatalf("分配分支输出不是合法 JSON: %q", got)
-			}
-
-			// 有余量：走原地分支，结果必须与分配分支逐字节相同。
-			room := make([]byte, len(tc.body), len(tc.body)+64)
-			copy(room, tc.body)
-			got = appendStreamOptions(room)
-			if string(got) != tc.want {
-				t.Fatalf("原地分支: %q, want %q", got, tc.want)
-			}
-			if &got[0] != &room[0] {
-				t.Fatal("有余量却重新分配了")
-			}
-			if !json.Valid(got) {
-				t.Fatalf("原地分支输出不是合法 JSON: %q", got)
+			for _, spare := range []int{0, 64} {
+				buf := make([]byte, len(tc.body), len(tc.body)+spare)
+				copy(buf, tc.body)
+				got := appendStreamOptions(buf)
+				if string(got) != tc.want || !json.Valid(got) {
+					t.Fatalf("余量 %d: %q, want %q", spare, got, tc.want)
+				}
+				if spare == 0 && string(buf) != tc.body {
+					t.Fatalf("分配分支不该改动入参: %q", buf)
+				}
+				if spare > 0 && &got[0] != &buf[0] {
+					t.Fatal("有余量却重新分配了")
+				}
 			}
 		})
 	}
 
-	if got := appendStreamOptions([]byte(`{}`)); got != nil {
-		t.Fatalf("空对象应返回 nil: %q", got)
-	}
-	if got := appendStreamOptions([]byte("{  \n\t}")); got != nil {
-		t.Fatalf("带空白的空对象应返回 nil: %q", got)
-	}
-	if got := appendStreamOptions([]byte(`[1,2]`)); got != nil {
-		t.Fatalf("非对象应返回 nil: %q", got)
+	for _, body := range []string{`{}`, "{  \n\t}", `[1,2]`} {
+		if got := appendStreamOptions([]byte(body)); got != nil {
+			t.Fatalf("%q 应返回 nil: %q", body, got)
+		}
 	}
 }

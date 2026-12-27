@@ -70,6 +70,21 @@ var generationExits = []exitProtocol{
 		`{"answers":[{"type":"refusal","refusal":%q}],"usage":{"total_tokens":7}}`, "answers.0.refusal", "", ""},
 }
 
+func (p exitProtocol) send(router *gin.Engine, text string, stream bool) *httptest.ResponseRecorder {
+	path := p.route
+	body := fmt.Sprintf(p.request, text)
+	if p.style == consts.StyleGemini {
+		action := "generateContent"
+		if stream {
+			action = "streamGenerateContent"
+		}
+		path = strings.Replace(path, "*modelAction", "m-test:"+action, 1)
+	} else if stream {
+		body = `{"stream":true,` + body[1:]
+	}
+	return exitRequest(router, path, body)
+}
+
 func exitRequest(router *gin.Engine, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest("POST", path+"?debug="+exitCaller, strings.NewReader(body))
 	for _, name := range []string{"Authorization", "User-Agent", "Cookie", "X-Session-Id", "Baggage", "X-Forwarded-For", "X-Api-Key", "X-Goog-Api-Key"} {
@@ -96,7 +111,7 @@ func exitRouter(path string, handler gin.HandlerFunc) *gin.Engine {
 	return router
 }
 
-func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) {
+func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) string {
 	t.Helper()
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/"+path, nil)
@@ -106,6 +121,7 @@ func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), expected) || strings.Contains(w.Body.String(), privacy.Prefix) {
 		t.Errorf("incomplete management view %s: %d", path, w.Code)
 	}
+	return w.Body.String()
 }
 
 func exitInput(raw []byte, field string) string {
@@ -213,7 +229,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	bridged := tc.style != up.style
 	var primaryCalls, proxyCalls, backupCalls atomic.Int32
 	var rateLimited atomic.Bool
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	primary := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		primaryCalls.Add(1)
 		captureExitRequest(t, "primary", r, up.inputPath)
 		w.Header().Set("X-Internal", exitError)
@@ -222,9 +238,8 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 			return
 		}
 		http.Error(w, exitError+" "+exitTicket, 502)
-	}))
-	defer primary.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	proxy := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		proxyCalls.Add(1)
 		body := captureExitRequest(t, "proxy", r, up.inputPath)
 		if !strings.HasPrefix(r.RequestURI, primary.URL+"/") {
@@ -245,8 +260,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		w.Header().Set("X-Internal", res.Header.Get("X-Internal"))
 		w.WriteHeader(res.StatusCode)
 		io.Copy(w, res.Body)
-	}))
-	defer proxy.Close()
+	})
 	readyForBody := make(chan struct{})
 	pause := func(w http.ResponseWriter, r *http.Request) {
 		w.(http.Flusher).Flush()
@@ -257,7 +271,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		case <-readyForBody:
 		}
 	}
-	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backup := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		attempt := backupCalls.Add(1)
 		body := captureExitRequest(t, "backup", r, up.inputPath)
 		w.Header().Set("X-Internal", exitError)
@@ -299,41 +313,22 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 			pause(w, r)
 		}
 		fmt.Fprintf(w, up.reply, exitInput(body, up.inputPath))
-	}))
-	defer backup.Close()
+	})
 	cfg := setupPrivacyScope(t, primary.URL, scope)
 	db := models.DB
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(db.AutoMigrate(&models.AuthKey{}))
-	var link models.ModelWithProvider
-	must(db.First(&link).Error)
-	must(db.Model(&models.Model{}).Where("id = ?", link.ModelID).Update("max_retry", 2).Error)
-	must(db.Model(&models.Provider{}).Where("id = ?", link.ProviderID).Updates(map[string]any{"proxy": proxy.URL, "type": up.style}).Error)
+	requireNoError(t, db.AutoMigrate(&models.AuthKey{}))
+	link := relayLink(t)
+	requireNoError(t, db.Model(&models.Model{}).Where("id = ?", link.ModelID).Update("max_retry", 2).Error)
+	requireNoError(t, db.Model(&models.Provider{}).Where("id = ?", link.ProviderID).Updates(map[string]any{"proxy": proxy.URL, "type": up.style}).Error)
 	alt := models.Provider{Name: "backup", Type: up.style, Config: `{"base_url":"` + backup.URL + `","api_key":"sk-test"}`}
-	must(db.Create(&alt).Error)
-	must(db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", Weight: 1, Status: new(true), Backup: new(true)}).Error)
+	requireNoError(t, db.Create(&alt).Error)
+	requireNoError(t, db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", Weight: 1, Status: new(true), Backup: new(true)}).Error)
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 
 	router := exitRouter(tc.route, tc.handler)
 	send := func(stream bool) *httptest.ResponseRecorder {
-		path := tc.route
-		raw := fmt.Sprintf(tc.request, strings.Repeat("safe filler ", 160)+"\n"+exitAuth+exitTicket)
-		if tc.style == consts.StyleGemini {
-			action := "generateContent"
-			if stream {
-				action = "streamGenerateContent"
-			}
-			path = strings.Replace(path, "*modelAction", "m-test:"+action, 1)
-		} else if stream {
-			raw = `{"stream":true,` + raw[1:]
-		}
-		return exitRequest(router, path, raw)
+		return tc.send(router, strings.Repeat("safe filler ", 160)+"\n"+exitAuth+exitTicket, stream)
 	}
 	// Non-streaming bridges consume the whole response before registering
 	// the inflight log. Pause the SSE attempt for those routes instead.
@@ -352,7 +347,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 			return false
 		})
 		inflight, err := json.Marshal(service.RunningLogs())
-		must(err)
+		requireNoError(t, err)
 		checkPrivateExit(t, "inflight", string(inflight))
 		checkExitAdmin(t, router, "logs", "backup-model")
 		close(readyForBody)
@@ -375,13 +370,8 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 			t.Fatal("invalid decision error", broken.Code)
 		}
 	} else {
-		var text strings.Builder
-		for line := range strings.SplitSeq(broken.Body.String(), "\n") {
-			if data, ok := strings.CutPrefix(line, "data: "); ok {
-				text.WriteString(gjson.Get(data, tc.deltaPath).Str)
-			}
-		}
-		if broken.Code != 200 || text.String() != "accepted "+exitTicket || strings.Contains(broken.Body.String(), privacy.Prefix) || strings.Count(broken.Body.String(), exitTicket) != 1 {
+		text := streamRoundtripText(t, broken.Body.String(), tc.deltaPath)
+		if broken.Code != 200 || text != "accepted "+exitTicket || strings.Contains(broken.Body.String(), privacy.Prefix) || strings.Count(broken.Body.String(), exitTicket) != 1 {
 			t.Fatal("wrong split marker restoration before stream failure", broken.Code)
 		}
 		checkPrivateExit(t, "broken stream", fmt.Sprint(broken.Header(), strings.ReplaceAll(broken.Body.String(), exitTicket, "")))
@@ -399,9 +389,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	}
 	// Finish the prior phase before publishing a new policy. Lock contention
 	// is exercised separately by checkLockedWriterCancel.
-	if err := service.FlushLogWriter(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, service.FlushLogWriter(t.Context()))
 	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	blocked := send(false)
@@ -414,14 +402,14 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	var logs []models.ChatLog
 	var events []models.PrivacyEvent
 	var ios []models.ChatIO
-	must(db.Find(&logs).Error)
-	must(db.Find(&events).Error)
-	must(db.Find(&ios).Error)
+	requireNoError(t, db.Find(&logs).Error)
+	requireNoError(t, db.Find(&events).Error)
+	requireNoError(t, db.Find(&ios).Error)
 	if len(events) != 4 || len(logs) != 6 {
 		t.Fatalf("audit=%d billing=%d", len(events), len(logs))
 	}
 	data, err := json.Marshal([]any{events, logs})
-	must(err)
+	requireNoError(t, err)
 	checkPrivateExit(t, "billing and audit", string(data))
 	var successID uint
 	for _, row := range logs {
@@ -445,12 +433,8 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		{success, "ok", 2}, {broken, brokenOutcome, 2}, {failed, "privacy_restore_failed", 2}, {blocked, "privacy_blocked", 0},
 	} {
 		trace := expected.response.Header().Get("X-LLMIO-Trace")
-		if trace == "" {
-			t.Fatal("missing trace")
-		}
+		event := relayAudit(t, trace)
 		checkExitAdmin(t, router, "privacy/events?trace="+trace, `"outcome":"`+expected.outcome+`"`)
-		var event models.PrivacyEvent
-		must(db.Where("trace = ?", trace).First(&event).Error)
 		if event.Protocol != tc.style || event.KeyID != 42 {
 			t.Errorf("unexpected protocol/key: %s/%d", event.Protocol, event.KeyID)
 		}
@@ -463,7 +447,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 		t.Fatalf("expected IO only for successful backup, got %d rows", len(ios))
 	}
 	var storage string
-	must(db.Raw("SELECT typeof(input) FROM chat_ios WHERE log_id = ?", successID).Row().Scan(&storage))
+	requireNoError(t, db.Raw("SELECT typeof(input) FROM chat_ios WHERE log_id = ?", successID).Row().Scan(&storage))
 	if storage != "blob" || !strings.Contains(ios[0].OfString, "[REDACTED]") {
 		t.Error("expected compressed input and sanitized output")
 	}
@@ -482,7 +466,7 @@ func checkGenerationExits(t *testing.T, tc, up exitProtocol, scope string) {
 	// Run inside the isolated child so open circuits cannot affect other test databases.
 
 	rateLimited.Store(true)
-	must(db.Model(&models.Model{}).Where("id = ?", link.ModelID).Updates(map[string]any{"max_retry": balancers.MaxFailures + 1, "breaker": true}).Error)
+	requireNoError(t, db.Model(&models.Model{}).Where("id = ?", link.ModelID).Updates(map[string]any{"max_retry": balancers.MaxFailures + 1, "breaker": true}).Error)
 	service.InvalidateModelRouteCache()
 	cfg.Policies[0].Actions = nil
 	publish(t, cfg)
@@ -514,11 +498,10 @@ const countExitRoute = "/anthropic/v1/messages/count_tokens"
 // restoration. Only a single validated count may leave the gateway.
 func checkCountExits(t *testing.T) {
 	var calls, redirected atomic.Int32
-	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	trap := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		redirected.Add(1)
 		w.WriteHeader(500)
-	}))
-	defer trap.Close()
+	})
 	cases := []struct {
 		name, body string
 		code       int
@@ -536,7 +519,7 @@ func checkCountExits(t *testing.T) {
 		{"overflow", `{"input_tokens":18446744073709551617}`, 502, "privacy_restore_failed"},
 		{"duplicate", `{"input_tokens":7,"input\u005ftokens":9}`, 502, "privacy_restore_failed"},
 	}
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		idx := int(calls.Add(1)) - 1
 		captureExitRequest(t, "count_tokens", r, "messages.0.content")
 		if idx >= len(cases) || r.URL.Path != "/messages/count_tokens" || r.URL.RawQuery != "" {
@@ -550,14 +533,10 @@ func checkCountExits(t *testing.T) {
 			return
 		}
 		io.WriteString(w, cases[idx].body)
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
 	db := models.DB
-	if err := db.Create(&models.Config{Key: models.KeyAnthropicCountTokens, Value: `{"base_url":"` + up.URL + `","api_key":"test"}`}).Error; err != nil {
-		t.Fatal(err)
-	}
-	InvalidateCountTokensConfig()
+	configureCounter(t, up.URL, "test")
 	t.Cleanup(InvalidateCountTokensConfig)
 	cfg.Destinations = []privacy.Destination{{Protocol: "count_tokens", BaseURL: up.URL, Domain: "counter"}}
 	cfg.Policies[0].Domains = []string{"counter"}
@@ -597,9 +576,7 @@ func checkCountExits(t *testing.T) {
 		t.Fatalf("counter audit count=%d err=%v", len(events), err)
 	}
 	data, err := json.Marshal(events)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	checkPrivateExit(t, "counter audit", string(data))
 	if calls.Load() != int32(len(cases)) || redirected.Load() != 0 || len(service.RunningLogs()) != 0 {
 		t.Fatalf("count requests=%d redirect=%d", calls.Load(), redirected.Load())
@@ -618,12 +595,6 @@ func checkCountExits(t *testing.T) {
 func checkLockedWriterCancel(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	defer stop()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	await := func(ch <-chan struct{}, what string) {
 		t.Helper()
 		select {
@@ -633,7 +604,7 @@ func checkLockedWriterCancel(t *testing.T) {
 		}
 	}
 	stopped := make(chan struct{})
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		body := captureExitRequest(t, "concurrent upstream", r, "messages.0.content")
 		text := exitInput(body, "messages.0.content")
 		if !gjson.GetBytes(body, "stream").Bool() {
@@ -649,22 +620,21 @@ func checkLockedWriterCancel(t *testing.T) {
 			}
 			w.(http.Flusher).Flush()
 		}
-	}))
-	defer up.Close()
+	})
 	cfg := setupPrivacy(t, up.URL)
 	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 	db := models.DB
-	must(db.AutoMigrate(&models.BlockGroup{}, &models.Block{}))
+	requireNoError(t, db.AutoMigrate(&models.BlockGroup{}, &models.Block{}))
 	// 在组插入之后拒绝块索引，连同已经写入的组一并回滚。
-	must(db.Exec(`CREATE TRIGGER fail_compressed_index BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT,'injected block failure'); END`).Error)
+	requireNoError(t, db.Exec(`CREATE TRIGGER fail_compressed_index BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT,'injected block failure'); END`).Error)
 	busy, resume := make(chan struct{}), make(chan struct{})
 	// A deadline should fail the test, not release the blocked writer before
 	// the assertions. Always unblock it on early exits, before fixture cleanup.
 	resumeWriter := sync.OnceFunc(func() { close(resume) })
 	defer resumeWriter()
 	var busyCount, packErrors atomic.Int32
-	must(db.Callback().Create().After("gorm:create").Register("test:compression_busy", func(tx *gorm.DB) {
+	requireNoError(t, db.Callback().Create().After("gorm:create").Register("test:compression_busy", func(tx *gorm.DB) {
 		if tx.Error == nil {
 			return
 		}
@@ -684,29 +654,29 @@ func checkLockedWriterCancel(t *testing.T) {
 	defer cancel()
 	payload := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
 	req, err := http.NewRequestWithContext(clientCtx, "POST", gw.URL+route, strings.NewReader(`{"stream":true,`+payload[1:]))
-	must(err)
+	requireNoError(t, err)
 	res, err := gw.Client().Do(req)
-	must(err)
+	requireNoError(t, err)
 	defer res.Body.Close()
 	prefix := make([]byte, 160)
 	_, err = io.ReadFull(res.Body, prefix)
-	must(err)
+	requireNoError(t, err)
 	if res.StatusCode != 200 || !bytes.Contains(prefix, []byte(exitTicket)) {
 		t.Fatal("stream was not restored")
 	}
 	streamTrace := res.Header.Get("X-LLMIO-Trace")
 
 	pool, err := db.DB()
-	must(err)
+	requireNoError(t, err)
 	pool.SetMaxOpenConns(2)
 	lock, err := pool.Conn(ctx)
-	must(err)
+	requireNoError(t, err)
 	defer lock.Close()
 	_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
-	must(err)
+	requireNoError(t, err)
 	defer lock.ExecContext(context.Background(), "ROLLBACK")
 	_, err = pool.ExecContext(ctx, "PRAGMA busy_timeout=5")
-	must(err)
+	requireNoError(t, err)
 	fill := strings.Repeat("safe filler ", 1024) + "\n"
 	ok := exitRequest(router, route, fmt.Sprintf(exitMessages, fill+exitAuth+exitTicket))
 	okTrace := ok.Header().Get("X-LLMIO-Trace")
@@ -717,11 +687,7 @@ func checkLockedWriterCancel(t *testing.T) {
 	cancel()
 	res.Body.Close()
 	await(stopped, "upstream cancellation")
-	waitFor(t, "lease release before writer recovery", func() bool {
-		protectedTraffic.mu.Lock()
-		defer protectedTraffic.mu.Unlock()
-		return protectedTraffic.used == 0 && len(protectedTraffic.keys) == 0
-	})
+	waitPrivacyRelease(t)
 	running := service.RunningLogs()
 	inflight := make(map[string]bool)
 	for _, row := range running {
@@ -732,18 +698,18 @@ func checkLockedWriterCancel(t *testing.T) {
 			len(running), streamTrace, inflight[streamTrace], okTrace, inflight[okTrace], busyCount.Load(), ctx.Err())
 	}
 	raw, err := json.Marshal(running)
-	must(err)
+	requireNoError(t, err)
 	checkPrivateExit(t, "locked writer inflight", string(raw))
 	_, err = lock.ExecContext(ctx, "ROLLBACK")
-	must(err)
+	requireNoError(t, err)
 	resumeWriter()
-	must(service.FlushLogWriter(ctx))
+	requireNoError(t, service.FlushLogWriter(ctx))
 	var logs []models.ChatLog
 	var events []models.PrivacyEvent
 	var ios []models.ChatIO
-	must(db.Find(&logs).Error)
-	must(db.Find(&events).Error)
-	must(db.Find(&ios).Error)
+	requireNoError(t, db.Find(&logs).Error)
+	requireNoError(t, db.Find(&events).Error)
+	requireNoError(t, db.Find(&ios).Error)
 	t.Logf("busy=%d pack_errors=%d billing=%d audit=%d io=%d", busyCount.Load(), packErrors.Load(), len(logs), len(events), len(ios))
 	if len(logs) != 2 || len(events) != 2 || len(ios) != 1 || busyCount.Load() != 1 || packErrors.Load() != 1 || len(service.RunningLogs()) != 0 {
 		t.Fatal("missing or duplicate records after recovery")
@@ -774,14 +740,14 @@ func checkLockedWriterCancel(t *testing.T) {
 	}
 	var storage, input string
 	var groups, blocks int
-	must(db.Raw("SELECT typeof(input),input,(SELECT count(*) FROM block_groups),(SELECT count(*) FROM blocks) FROM chat_ios").Row().Scan(&storage, &input, &groups, &blocks))
+	requireNoError(t, db.Raw("SELECT typeof(input),input,(SELECT count(*) FROM block_groups),(SELECT count(*) FROM blocks) FROM chat_ios").Row().Scan(&storage, &input, &groups, &blocks))
 	// 日志投影还会遮盖 Authorization 后的认证方案，出站请求只替换令牌。
 	wantText := fill + "Authorization: [REDACTED] [REDACTED]"
 	if storage != "text" || groups != 0 || blocks != 0 || gjson.Get(input, "messages.0.content").Str != wantText || gjson.Get(ios[0].OfString, "choices.0.message.content").Str != wantText {
 		t.Fatalf("incorrect fallback: storage=%s groups=%d blocks=%d", storage, groups, blocks)
 	}
 	raw, err = json.Marshal([]any{logs, events})
-	must(err)
+	requireNoError(t, err)
 	checkPrivateExit(t, "recovered records", string(raw)+input+ios[0].OfString)
 	checkExitAdmin(t, router, fmt.Sprintf("io/%d", ios[0].LogId), "[REDACTED]")
 }

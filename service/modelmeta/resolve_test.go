@@ -1,7 +1,6 @@
 package modelmeta
 
 import (
-	"context"
 	"reflect"
 	"slices"
 	"testing"
@@ -20,29 +19,25 @@ func TestResolveByNameExactMatchAndNoPricesOrPrivateFields(t *testing.T) {
 		InputPrice: new(1.0), OutputPrice: new(2.0), Currency: CurrencyUSD,
 	}}, map[string]ProviderInfo{"acme": {API: "https://api.acme.example/v1"}})
 	src := &fakeSource{name: SourceModelsDev, cat: cat}
-	m := NewManager(src)
+	m := managerAt(testFetchedAt, src)
 	m.SetCatalog(cat)
 
-	got := m.ResolveByName(context.Background(), "m1", policyFor(SourceModelsDev))
+	got := m.ResolveByName(t.Context(), "m1", policyFor(SourceModelsDev))
 	if !got.Matched || got.Source != SourceModelsDev {
 		t.Fatalf("ResolveByName = %+v，期望命中 models.dev", got)
 	}
-	if got.ContextLimit != 64000 || got.OutputLimit != 8192 {
-		t.Errorf("limits = %d/%d", got.ContextLimit, got.OutputLimit)
-	}
-	if got.Reasoning == nil || !*got.Reasoning || got.SupportsPDFInput == nil || *got.SupportsPDFInput {
-		t.Errorf("capabilities = reasoning %v pdf %v", got.Reasoning, got.SupportsPDFInput)
-	}
+	check(t, "ContextLimit", got.ContextLimit, 64000)
+	check(t, "OutputLimit", got.OutputLimit, 8192)
+	checkPtr(t, "Reasoning", got.Reasoning, new(true))
+	checkPtr(t, "SupportsPDFInput", got.SupportsPDFInput, new(false))
 	if !reflect.DeepEqual(got.ReasoningEfforts, []string{"low", "high"}) || got.DefaultReasoningEffort != "low" {
 		t.Errorf("efforts = %v default=%q", got.ReasoningEfforts, got.DefaultReasoningEffort)
 	}
-	if src.fetchCount() != 0 {
-		t.Errorf("已有缓存时触发了抓取 %d 次", src.fetchCount())
-	}
+	checkNoFetch(t, m, "名称解析已有缓存", src)
 
 	// 名称必须精确：大小写、后缀、相似名称都不匹配。
 	for _, name := range []string{"M1", "m1-20260101", "m"} {
-		if got := m.ResolveByName(context.Background(), name, policyFor(SourceModelsDev)); got.Matched {
+		if got := m.ResolveByName(t.Context(), name, policyFor(SourceModelsDev)); got.Matched {
 			t.Errorf("名称 %q 不应命中：%+v", name, got)
 		}
 	}
@@ -55,18 +50,16 @@ func TestResolveByNameConflictAndUnknownDoNotGuess(t *testing.T) {
 		{Source: SourceModelsDev, Provider: "c", Model: "agree", ContextLimit: 1000},
 		{Source: SourceModelsDev, Provider: "d", Model: "agree", ContextLimit: 1000},
 	}, nil)
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	policy := policyFor(SourceModelsDev)
 
-	if got := m.ResolveByName(context.Background(), "same", policy); got.Matched || got.Reason != ReasonNameConflict {
+	if got := m.ResolveByName(t.Context(), "same", policy); got.Matched || got.Reason != ReasonNameConflict {
 		t.Errorf("冲突模型 = %+v，期望 conflict 且不命中", got)
 	}
-	got := m.ResolveByName(context.Background(), "agree", policy)
-	if !got.Matched || got.ContextLimit != 1000 {
-		t.Errorf("一致的重复条目 = %+v，期望命中并给出共同值", got)
-	}
-	if got := m.ResolveByName(context.Background(), "missing", policy); got.Matched || got.Reason != ReasonNoModelMatch {
+	got := m.ResolveByName(t.Context(), "agree", policy)
+	check(t, "Matched", got.Matched, true)
+	check(t, "ContextLimit", got.ContextLimit, 1000)
+	if got := m.ResolveByName(t.Context(), "missing", policy); got.Matched || got.Reason != ReasonNoModelMatch {
 		t.Errorf("未知模型 = %+v，期望 no_model_match", got)
 	}
 }
@@ -87,7 +80,7 @@ func TestResolveByNameOfficialExceptionsAndConservatism(t *testing.T) {
 		{"claude-sonnet-4-6", []string{"low", "medium", "high", "max"}, "high"},
 	}
 	for _, tc := range cases {
-		got := m.ResolveByName(context.Background(), tc.name, policy)
+		got := m.ResolveByName(t.Context(), tc.name, policy)
 		if !got.Matched || got.Source != SourceOfficial {
 			t.Fatalf("%q = %+v，期望官方例外命中", tc.name, got)
 		}
@@ -119,32 +112,31 @@ func TestResolveOfficialNamePrefersSameVendorCatalogFields(t *testing.T) {
 			Model: "openai/gpt-6-luna", ContextLimit: 888, OutputLimit: 99,
 		},
 	}, nil)
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	policy := policyFor(SourceModelsDev)
 
-	got := m.ResolveByName(context.Background(), "gpt-6.3-astra", policy)
+	got := m.ResolveByName(t.Context(), "gpt-6.3-astra", policy)
 	if !got.Matched || got.Source != SourceModelsDev || got.ContextLimit != 400000 || got.OutputLimit != 128000 {
 		t.Fatalf("官方模型目录安全字段未取到同厂商值: %+v", got)
 	}
-	if got.SupportsPDFInput == nil || !*got.SupportsPDFInput {
-		t.Errorf("PDF = %v，期望同厂商目录值 true", got.SupportsPDFInput)
-	}
+	checkPtr(t, "SupportsPDFInput", got.SupportsPDFInput, new(true))
 	if !slices.Equal(got.ReasoningEfforts, []string{"low", "medium", "high", "xhigh"}) || got.DefaultReasoningEffort != "medium" {
 		t.Errorf("官方推理等级未补充或扩大了 Chat 未确认项: %v default=%q", got.ReasoningEfforts, got.DefaultReasoningEffort)
 	}
 
 	// 目录明确 reasoning=false / 受限等级时保持目录声明，不扩大。
-	got = m.ResolveByName(context.Background(), "gpt-6.1-terra", policy)
-	if !got.Matched || got.ContextLimit != 777 || got.Reasoning == nil || *got.Reasoning || len(got.ReasoningEfforts) != 0 || got.DefaultReasoningEffort != "" {
-		t.Errorf("目录明确不支持推理时被扩大声明: %+v", got)
-	}
+	got = m.ResolveByName(t.Context(), "gpt-6.1-terra", policy)
+	check(t, "Matched", got.Matched, true)
+	check(t, "ContextLimit", got.ContextLimit, 777)
+	checkPtr(t, "Reasoning", got.Reasoning, new(false))
+	check(t, "len(got.ReasoningEfforts)", len(got.ReasoningEfforts), 0)
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "")
 
 	// openai/ 前缀只与指定厂商精确匹配。
-	got = m.ResolveByName(context.Background(), "gpt-6-luna", policy)
-	if !got.Matched || got.ContextLimit != 888 || got.OutputLimit != 99 {
-		t.Errorf("未匹配 openai/ 前缀目录条目: %+v", got)
-	}
+	got = m.ResolveByName(t.Context(), "gpt-6-luna", policy)
+	check(t, "Matched", got.Matched, true)
+	check(t, "ContextLimit", got.ContextLimit, 888)
+	check(t, "OutputLimit", got.OutputLimit, 99)
 	if !slices.Equal(got.ReasoningEfforts, []string{"none", "low", "medium", "high", "xhigh", "max"}) {
 		t.Errorf("luna 推理等级 = %v", got.ReasoningEfforts)
 	}
@@ -155,15 +147,14 @@ func TestResolveOfficialNameIgnoresOtherVendorsWhenOfficialMissing(t *testing.T)
 		Source: SourceModelsDev, Provider: "reseller", ProviderName: "别家",
 		Model: "gpt-6.3-astra", ContextLimit: 999999, OutputLimit: 999, PDF: new(true),
 	}}, nil)
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
-	got := m.ResolveByName(context.Background(), "gpt-6.3-astra", policyFor(SourceModelsDev))
+	m := cachedManager(cat)
+	got := m.ResolveByName(t.Context(), "gpt-6.3-astra", policyFor(SourceModelsDev))
 	if !got.Matched || got.Source != SourceOfficial {
 		t.Fatalf("缺官方厂商目录时仍应保留官方推理信息: %+v", got)
 	}
-	if got.ContextLimit != 0 || got.OutputLimit != 0 || got.SupportsPDFInput != nil {
-		t.Errorf("不应把其他渠道同名项字段并入官方模型: %+v", got)
-	}
+	check(t, "ContextLimit", got.ContextLimit, 0)
+	check(t, "OutputLimit", got.OutputLimit, 0)
+	checkPtr(t, "SupportsPDFInput", got.SupportsPDFInput, nil)
 	if !slices.Equal(got.ReasoningEfforts, []string{"low", "medium", "high", "xhigh"}) || got.DefaultReasoningEffort != "medium" {
 		t.Errorf("官方推理信息缺失: %v default=%q", got.ReasoningEfforts, got.DefaultReasoningEffort)
 	}
@@ -180,28 +171,23 @@ func TestResolveOfficialNameRespectsCatalogRestrictedEfforts(t *testing.T) {
 			Model: "gpt-6.1-terra", ContextLimit: 600, ReasoningEfforts: []string{"low", "medium"},
 		},
 	}, nil)
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	policy := policyFor(SourceModelsDev)
 
-	got := m.ResolveByName(context.Background(), "gpt-6.3-astra", policy)
+	got := m.ResolveByName(t.Context(), "gpt-6.3-astra", policy)
 	if !got.Matched || got.ContextLimit != 500 {
 		t.Fatalf("受限目录字段未取到: %+v", got)
 	}
 	if !slices.Equal(got.ReasoningEfforts, []string{"low"}) {
 		t.Errorf("受限等级被替换或扩大: %v", got.ReasoningEfforts)
 	}
-	if got.DefaultReasoningEffort != "" {
-		t.Errorf("官方默认不在受限等级内时不应保留: %q", got.DefaultReasoningEffort)
-	}
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "")
 
-	got = m.ResolveByName(context.Background(), "gpt-6.1-terra", policy)
+	got = m.ResolveByName(t.Context(), "gpt-6.1-terra", policy)
 	if !slices.Equal(got.ReasoningEfforts, []string{"low", "medium"}) {
 		t.Errorf("受限等级被替换或扩大: %v", got.ReasoningEfforts)
 	}
-	if got.DefaultReasoningEffort != "medium" {
-		t.Errorf("默认等级在受限列表内时应保留: %q", got.DefaultReasoningEffort)
-	}
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "medium")
 }
 
 func TestLookupDiscoveryOfficialReasoningIntersectsCatalogLevels(t *testing.T) {
@@ -209,8 +195,7 @@ func TestLookupDiscoveryOfficialReasoningIntersectsCatalogLevels(t *testing.T) {
 		Source: SourceModelsDev, Provider: "openai", ProviderName: "OpenAI",
 		Model: "gpt-6.3-astra", ReasoningEfforts: []string{"low", "max"},
 	}}, map[string]ProviderInfo{"openai": {API: "https://api.openai.com/v1"}})
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	policy := policyFor(SourceModelsDev)
 	query := func(providerType string) Query {
 		return Query{
@@ -224,9 +209,7 @@ func TestLookupDiscoveryOfficialReasoningIntersectsCatalogLevels(t *testing.T) {
 	if !ok || !reflect.DeepEqual(got.ReasoningEfforts, []string{"low"}) {
 		t.Fatalf("Astra Chat 交集 = %+v ok=%v，期望只剩 [low]", got.ReasoningEfforts, ok)
 	}
-	if got.DefaultReasoningEffort != "" {
-		t.Errorf("目录未给默认值且官方默认不在交集内，应保持为空：%q", got.DefaultReasoningEffort)
-	}
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "")
 
 	// 同一目录等级在 Responses 下与官方范围兼容，保留 max。
 	got, ok = m.LookupDiscovery(query(consts.StyleOpenAIRes), policy)
@@ -244,12 +227,7 @@ func TestLookupDiscoveryOfficialReasoningDoesNotFillDisjointLowerSource(t *testi
 		Source: SourceLiteLLM, Provider: "openai", ProviderName: "OpenAI",
 		Model: "gpt-6.3-astra", ReasoningEfforts: []string{"low"},
 	}}, map[string]ProviderInfo{"openai": {API: "https://api.openai.com/v1"}})
-	m := NewManager(
-		&fakeSource{name: SourceModelsDev, cat: md},
-		&fakeSource{name: SourceLiteLLM, cat: llm},
-	)
-	m.SetCatalog(md)
-	m.SetCatalog(llm)
+	m := cachedManager(md, llm)
 
 	got, ok := m.LookupDiscovery(Query{
 		ProviderType: consts.StyleOpenAI, ProviderModel: "gpt-6.3-astra",
@@ -264,7 +242,7 @@ func TestLookupDiscoveryOfficialReasoningDoesNotFillDisjointLowerSource(t *testi
 }
 
 func TestResolveConstraintsSurviveConflictingCatalogs(t *testing.T) {
-	m := NewManager()
+	m := NewManager(&fakeSource{name: SourceModelsDev}, &fakeSource{name: SourceLiteLLM})
 	for i, source := range []string{SourceModelsDev, SourceLiteLLM} {
 		m.SetCatalog(NewCatalog(source, time.Now(), []Entry{
 			{Provider: "openai", Model: "gpt-6.3-astra", ContextLimit: 100 + i, ReasoningEfforts: []string{"low", "medium"}[:i+1]},
@@ -277,20 +255,19 @@ func TestResolveConstraintsSurviveConflictingCatalogs(t *testing.T) {
 		t.Errorf("conflicting entries: %+v", got)
 	}
 	got = m.ResolveByName(t.Context(), "ordinary", policy)
-	if got.Reasoning == nil || *got.Reasoning || len(got.ReasoningEfforts) != 0 || got.DefaultReasoningEffort != "" {
-		t.Errorf("negative capability: %+v", got)
-	}
+	checkPtr(t, "Reasoning", got.Reasoning, new(false))
+	check(t, "len(got.ReasoningEfforts)", len(got.ReasoningEfforts), 0)
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "")
 }
 
 func TestResolveByNameDisabledAndCatalogPreparing(t *testing.T) {
 	m := NewManager(&fakeSource{name: SourceModelsDev})
-	if got := m.ResolveByName(context.Background(), "m1", models.ModelAutofillPolicy{Enabled: false}); got.Matched || got.Reason != ReasonDisabled {
+	if got := m.ResolveByName(t.Context(), "m1", models.ModelAutofillPolicy{Enabled: false}); got.Matched || got.Reason != ReasonDisabled {
 		t.Errorf("禁用策略 = %+v，期望 disabled", got)
 	}
-	got := m.ResolveByName(context.Background(), "m1", policyFor(SourceModelsDev))
-	if got.Matched || got.Reason != ReasonCatalogUnavailable {
-		t.Errorf("冷启动 = %+v，期望 catalog_unavailable", got)
-	}
+	got := m.ResolveByName(t.Context(), "m1", policyFor(SourceModelsDev))
+	check(t, "Matched", got.Matched, false)
+	check(t, "Reason", got.Reason, ReasonCatalogUnavailable)
 }
 
 func TestLookupDiscoveryFillsVerifiedOfficialReasoningByProtocol(t *testing.T) {
@@ -305,8 +282,7 @@ func TestLookupDiscoveryFillsVerifiedOfficialReasoningByProtocol(t *testing.T) {
 		"openai":    {API: "https://api.openai.com/v1"},
 		"anthropic": {API: "https://api.anthropic.com"},
 	})
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	policy := policyFor(SourceModelsDev)
 
 	lookup := func(providerType, baseURL, model string) (Entry, bool) {
@@ -361,8 +337,7 @@ func TestLookupDiscoveryOfficialRespectsCatalogRestrictions(t *testing.T) {
 		{Source: SourceModelsDev, Provider: "openai", ProviderName: "OpenAI", Model: "gpt-6.3-astra", Reasoning: new(false)},
 		{Source: SourceModelsDev, Provider: "openai", ProviderName: "OpenAI", Model: "gpt-6.1-terra", ReasoningEfforts: []string{"low", "medium"}},
 	}, map[string]ProviderInfo{"openai": {API: "https://api.openai.com/v1"}})
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	q := Query{
 		ProviderType:   consts.StyleOpenAIRes,
 		ProviderConfig: `{"base_url":"https://api.openai.com/v1"}`,
@@ -380,9 +355,7 @@ func TestLookupDiscoveryOfficialRespectsCatalogRestrictions(t *testing.T) {
 	if !ok || !reflect.DeepEqual(got.ReasoningEfforts, []string{"low", "medium"}) {
 		t.Errorf("目录受限等级被替换或扩大：%+v ok=%v", got, ok)
 	}
-	if got.DefaultReasoningEffort != "" {
-		t.Errorf("目录受限列表未给默认值时不应补默认：%q", got.DefaultReasoningEffort)
-	}
+	check(t, "DefaultReasoningEffort", got.DefaultReasoningEffort, "")
 	for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIDecisions} {
 		q.ProviderType = style
 		got, ok = m.LookupDiscovery(q, policy)
@@ -402,10 +375,46 @@ func TestResolveByNameFromOtherSourceOnlyAfterUnavailable(t *testing.T) {
 	)
 	m.now = func() time.Time { return testFetchedAt }
 	m.SetCatalog(cat)
-	got := m.ResolveByName(context.Background(), "m1", models.ModelAutofillPolicy{
+	got := m.ResolveByName(t.Context(), "m1", models.ModelAutofillPolicy{
 		Enabled: true, Sources: []string{SourceModelsDev, SourceLiteLLM},
 	})
 	if !got.Matched || !got.Preparing || got.Source != SourceLiteLLM || got.ContextLimit != 128000 {
 		t.Fatalf("ResolveByName = %+v，期望已有缓存的 litellm 命中", got)
 	}
+}
+
+func TestResolveByNamePendingAndDeprecated(t *testing.T) {
+	catalog := NewCatalog(SourceModelsDev, testFetchedAt, []Entry{
+		{Provider: "openai", Model: "gpt-6.3-astra", Status: "deprecated"},
+		{Provider: "other", Model: "retired", Status: "deprecated"},
+		{Provider: "a", Model: "conflict", ContextLimit: 1},
+		{Provider: "b", Model: "conflict", ContextLimit: 2},
+	}, nil)
+	pending := &fakeSource{name: SourceLiteLLM, unblock: make(chan struct{})}
+	defer close(pending.unblock)
+	m := managerAt(testFetchedAt, &fakeSource{name: SourceModelsDev}, pending)
+	m.SetCatalog(catalog)
+	policy := policyFor(SourceModelsDev, SourceLiteLLM)
+	for _, tc := range []struct {
+		name      string
+		reason    string
+		preparing bool
+	}{
+		{"retired", ReasonDeprecatedModel, true},
+		{"gpt-6.3-astra", ReasonDeprecatedModel, true},
+		{"conflict", ReasonNameConflict, true},
+		{"unknown", ReasonCatalogUnavailable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := m.ResolveByName(t.Context(), tc.name, policy)
+			check(t, "Matched", got.Matched, false)
+			check(t, "Reason", got.Reason, tc.reason)
+			check(t, "Preparing", got.Preparing, tc.preparing)
+		})
+	}
+	policy.AllowDeprecated = true
+	got := m.ResolveByName(t.Context(), "gpt-6.3-astra", policy)
+	check(t, "允许废弃", got.Matched, true)
+	check(t, "来源", got.Source, SourceModelsDev)
+	check(t, "仍在加载", got.Preparing, true)
 }

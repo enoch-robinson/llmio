@@ -51,9 +51,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	revisions := func() []models.PrivacyRevision {
 		t.Helper()
 		var rows []models.PrivacyRevision
-		if err := models.DB.Order("version").Find(&rows).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Order("version").Find(&rows).Error)
 		return rows
 	}
 	before := revisions()
@@ -110,9 +108,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	if service.PrivacyEngine() != current || current.Version != 2 || !reflect.DeepEqual(before, revisions()) {
 		t.Fatal("limits lookup changed active policy or revision history")
 	}
-	if err := models.DB.Model(&models.PrivacyRevision{}).Where("version = ?", 1).Update("payload", []byte("broken")).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.PrivacyRevision{}).Where("version = ?", 1).Update("payload", []byte("broken")).Error)
 	if get("1", "admin", 503) != "" {
 		t.Fatal("unreadable revision returned diagnostic data")
 	}

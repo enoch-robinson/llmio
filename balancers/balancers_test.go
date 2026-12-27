@@ -1,8 +1,6 @@
 package balancers
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestBalancerEligibleWeights(t *testing.T) {
 	for _, tc := range []struct {
@@ -100,63 +98,28 @@ func TestRotor(t *testing.T) {
 }
 
 func BenchmarkLottery(b *testing.B) {
-	items := map[uint]int{
-		1: 10,
-		2: 20,
-		3: 30,
-		4: 40,
-		5: 50,
-	}
-
-	b.Run("Pop", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			w := NewLottery(items)
-			w.Pop()
-		}
-	})
-
-	b.Run("Delete", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			w := NewLottery(items)
-			w.Delete(3)
-		}
-	})
-
-	b.Run("Reduce", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			w := NewLottery(items)
-			w.Reduce(3)
-		}
-	})
+	benchmarkBalancer(b, NewLottery)
 }
 
 func BenchmarkRotor(b *testing.B) {
-	items := map[uint]int{
-		1: 10,
-		2: 20,
-		3: 30,
-		4: 40,
-		5: 50,
-	}
+	benchmarkBalancer(b, NewRotor)
+}
 
+func benchmarkBalancer[B Balancer](b *testing.B, build func(map[uint]int) B) {
+	items := map[uint]int{1: 10, 2: 20, 3: 30, 4: 40, 5: 50}
 	b.Run("Pop", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			wl := NewRotor(items)
-			wl.Pop()
+		for b.Loop() {
+			build(items).Pop()
 		}
 	})
-
 	b.Run("Delete", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			wl := NewRotor(items)
-			wl.Delete(3)
+		for b.Loop() {
+			build(items).Delete(3)
 		}
 	})
-
 	b.Run("Reduce", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			wl := NewRotor(items)
-			wl.Reduce(3)
+		for b.Loop() {
+			build(items).Reduce(3)
 		}
 	})
 }

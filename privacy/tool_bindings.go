@@ -49,6 +49,13 @@ func (b *toolBindings) start(lane, id, name string) bool {
 	return true
 }
 
+func choiceDelta(choice gjson.Result) gjson.Result {
+	if delta := choice.Get("delta"); delta.Exists() {
+		return delta
+	}
+	return choice.Get("message")
+}
+
 func (b *toolBindings) accept(root gjson.Result, event string, bridged bool) bool {
 	kind := root.Get("type").Str
 	if kind == "" {
@@ -81,11 +88,7 @@ func (b *toolBindings) accept(root gjson.Result, event string, bridged bool) boo
 	}
 	valid := true
 	root.Get("choices").ForEach(func(_, choice gjson.Result) bool {
-		delta := choice.Get("delta")
-		if !delta.Exists() {
-			delta = choice.Get("message")
-		}
-		delta.Get("tool_calls").ForEach(func(_, call gjson.Result) bool {
+		choiceDelta(choice).Get("tool_calls").ForEach(func(_, call gjson.Result) bool {
 			ci, ti := choice.Get("index"), call.Get("index")
 			// Messages has only one choice: two OpenAI choices sharing a
 			// call index must never collapse onto the same translated block.

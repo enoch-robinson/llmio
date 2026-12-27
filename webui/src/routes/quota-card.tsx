@@ -9,6 +9,9 @@ import {
   itemOverrideKey,
   itemStyleOf,
   itemsOf,
+  quotaStatusTone,
+  round1,
+  statusForQuota,
   renderItemText,
   resetHint,
   ringLayout,
@@ -21,15 +24,32 @@ import {
   type QuotaSourceResult,
   type QuotaViewPrefs,
 } from "@/lib/quota"
-import { STATUS, type StatusKey } from "@/lib/palette"
+import { formatClock } from "@/lib/format"
+import { STATUS } from "@/lib/palette"
 import { cn } from "@/lib/utils"
 
-/**
- * 一个数据源的余量卡片。
- *
- * 四种图表样式是**卡级**的（不是条目级）：同一个数据源的条目用同一种形态
- * 呈现，读者不必在每张卡里重新学一遍怎么读。
- */
+function CardAction({ label, icon: Icon, busy, disabled, onClick }: {
+  label: string
+  icon: typeof Brush
+  busy?: boolean
+  disabled?: boolean
+  onClick: () => void
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      className="size-7"
+      aria-label={label}
+      title={label}
+      disabled={busy || disabled}
+      onClick={onClick}
+    >
+      {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Icon className="size-3.5" />}
+    </Button>
+  )
+}
+
 export function QuotaCard({
   source,
   prefs,
@@ -49,13 +69,7 @@ export function QuotaCard({
   onView: (source: QuotaSourceResult) => void
   onEditItem: (source: QuotaSourceResult, item: QuotaItem) => void
 }) {
-  // 注意：本组件里有几处动态 key 需要 `as never`（契约名字是运行时才知道的），
-  // 那会把 t 的重载集放宽，于是**带插值的静态调用也必须补 defaultValue**，
-  // 否则类型落在"动态 key"那一支上要求第二参为字符串。看着冗余，但删了会编译失败。
   const { t } = useTranslation(["quota", "common"])
-  const style = styleOf(prefs, source.id)
-  const showMeta = prefs.showMeta
-
   const srcOverride = prefs.overrides[source.id] ?? {}
   const srcName = srcOverride.name || source.name
   const note = srcOverride.note || source.note || ""
@@ -70,7 +84,7 @@ export function QuotaCard({
     <Card className="flex min-w-0 flex-col [--card-inset:var(--space-related)]">
       <CardHeader className="gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className={cn("size-2 shrink-0 rounded-full", dotClass(source.status))} />
+          <span className={cn("size-2 shrink-0 rounded-full", marker(source.status)?.dot)} />
           <span className="min-w-0 truncate text-sm font-semibold" title={srcName}>
             {srcName}
           </span>
@@ -97,43 +111,14 @@ export function QuotaCard({
             )}
             {editable && (
               <>
-                {/* 次要操作只在悬停/聚焦时显形，但键盘 focus 必须等效触发——
-                    否则纯键盘用户根本发现不了这些入口。 */}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-7"
-                  aria-label={t("card.refresh_one")}
-                  title={t("card.refresh_one")}
-                  disabled={refreshing}
+                <CardAction
+                  label={t("card.refresh_one")}
+                  icon={RefreshCw}
+                  busy={refreshing}
                   onClick={() => onRefresh(source.id)}
-                >
-                  {refreshing ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="size-3.5" />
-                  )}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-7"
-                  aria-label={t("card.display_settings")}
-                  title={t("card.display_settings")}
-                  onClick={() => onView(source)}
-                >
-                  <Brush className="size-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-7"
-                  aria-label={t("card.source_settings")}
-                  title={t("card.source_settings")}
-                  onClick={() => onEdit(source)}
-                >
-                  <Settings2 className="size-3.5" />
-                </Button>
+                />
+                <CardAction label={t("card.display_settings")} icon={Brush} onClick={() => onView(source)} />
+                <CardAction label={t("card.source_settings")} icon={Settings2} onClick={() => onEdit(source)} />
               </>
             )}
           </div>
@@ -174,9 +159,9 @@ export function QuotaCard({
               </p>
             ) : (
               <QuotaChart
-                style={style}
+                style={styleOf(prefs, source.id)}
                 items={visibleItems}
-                showMeta={showMeta}
+                showMeta={prefs.showMeta}
                 prefs={prefs}
                 sourceId={source.id}
                 editable={editable}
@@ -188,7 +173,7 @@ export function QuotaCard({
 
         {(note || source.updatedAt > 0) && (
           <div className="mt-0.5 border-t border-dashed border-border pt-1.5 text-xs text-muted-foreground">
-            {note || t("last_updated", { time: clockTime(source.updatedAt) })}
+            {note || t("last_updated", { time: formatClock(source.updatedAt) })}
           </div>
         )}
       </CardContent>
@@ -196,17 +181,6 @@ export function QuotaCard({
   )
 }
 
-/**
- * 已停用数据源的卡片。
- *
- * 它存在的理由是**别处都没有它的落点**：停用源不进取数结果（服务端只跑
- * 启用源），于是卡片、条目、摘要条上都没有它。停用本身是个可逆的开关，
- * 界面上就必须留着一条走回去的路——否则用户只能去 shell 里改
- * db/quota.config.json，而那正是这张卡要消掉的事。
- *
- * 与正常卡的差别刻意做成"看得出、但不像坏掉"：虚线边框 + 中性徽标，
- * 不用红色——停用是用户的意图，不是故障。
- */
 export function QuotaDisabledCard({
   source,
   prefs,
@@ -223,7 +197,6 @@ export function QuotaDisabledCard({
   onEdit: (source: QuotaSource) => void
 }) {
   const { t } = useTranslation(["quota", "common"])
-  // 改名覆盖与正常卡同一口径：停用不该把用户起的显示名丢回原名
   const srcName = prefs.overrides[source.id]?.name || source.name
 
   return (
@@ -239,7 +212,6 @@ export function QuotaDisabledCard({
           >
             {srcName}
           </span>
-          {/* 状态靠文字而不是靠"整张卡发灰"：灰度对读屏与色觉障碍都不成立 */}
           <Badge variant="secondary" className="font-normal">
             {t("card.disabled")}
           </Badge>
@@ -263,17 +235,12 @@ export function QuotaDisabledCard({
                 )}
                 {t("card.enable")}
               </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-7"
-                aria-label={t("card.source_settings")}
-                title={t("card.source_settings")}
+              <CardAction
+                label={t("card.source_settings")}
+                icon={Settings2}
                 disabled={busy}
                 onClick={() => onEdit(source)}
-              >
-                <Settings2 className="size-3.5" />
-              </Button>
+              />
             </div>
           )}
         </div>
@@ -291,12 +258,6 @@ export function QuotaDisabledCard({
   )
 }
 
-/**
- * 卡片内的图表。四种样式各自成体，共用同一份条目数据。
- *
- * 图表一律**不把颜色当作唯一编码**：每条同时给出名称与数值文本；
- * 填充色只承载严重度，且与状态徽标（图标 + 文字）配对出现。
- */
 export function QuotaChart({
   style,
   items,
@@ -316,28 +277,23 @@ export function QuotaChart({
 }) {
   const { t } = useTranslation("quota")
 
-  const labelOf = (it: QuotaItem) =>
-    prefs.overrides[itemOverrideKey(sourceId, it.id)]?.label || it.label
-  const textOf = (it: QuotaItem) =>
-    renderItemText(it, prefs.overrides[itemOverrideKey(sourceId, it.id)]?.format)
+  const override = (it: QuotaItem) => prefs.overrides[itemOverrideKey(sourceId, it.id)]
+  const labelOf = (it: QuotaItem) => override(it)?.label || it.label
+  const textOf = (it: QuotaItem) => renderItemText(it, override(it)?.format)
+  const meter = (it: QuotaItem) => it.percent !== null && (
+    <Meter
+      value={it.percent}
+      fill={fillFor(it.percent)}
+      trackLabel={`${labelOf(it)} ${percentText(it)}`}
+    />
+  )
 
-  /**
-   * 什么时候重置。这是余量卡上唯一会随时间自己变旧的读数，也是用户看这
-   * 一页最想知道的答案——"还要等多久"。opencode 这类套餐按 5 小时/周/月
-   * 三档放量，接口本来就回了 resetsAt，只是此前没有一处渲染它。
-   *
-   * 按渲染时刻现算：卡片每次取数都会重渲染，读数跟着刷新的节奏走。
-   * 因此不额外挂定时器——秒级跳动的倒计时对一个"多久"的问题没有增益。
-   */
   const resetOf = (it: QuotaItem) => {
     const hint = resetHint(it.resetAt, Date.now())
     if (!hint) return ""
     if (hint.kind === "due") return t("card.reset_due")
     return t(`card.reset_in_${hint.unit}s` as never, { n: hint.value })
   }
-
-  const withPercent = items.filter((it) => it.percent !== null)
-  const withoutPercent = items.filter((it) => it.percent === null)
 
   const itemRow = (it: QuotaItem, extra?: React.ReactNode) => (
     <div key={it.id} className="group/item flex min-w-0 flex-col gap-1">
@@ -370,51 +326,19 @@ export function QuotaChart({
     </div>
   )
 
-  // 纯文字：最紧凑，连进度条都不画
-  if (style === "text") {
+  if (style === "text" || style === "progress") {
     return (
-      <div className="flex flex-col gap-1.5">
-        {items.map((it) =>
-          itemRow(
-            it,
-            <div className="flex items-center gap-2">
-              <span className="reading text-xs text-muted-foreground">
-                {percentText(it)}
-              </span>
-              <QuotaStatusBadge status={it.status} compact />
-            </div>
-          )
-        )}
+      <div className={cn("flex flex-col", style === "text" ? "gap-1.5" : "gap-2")}>
+        {items.map((it) => itemRow(it, style === "progress" ? meter(it) : (
+          <div className="flex items-center gap-2">
+            <span className="reading text-xs text-muted-foreground">{percentText(it)}</span>
+            <QuotaStatusBadge status={it.status} compact />
+          </div>
+        )))}
       </div>
     )
   }
 
-  // 进度条：每条一行，信息最全
-  if (style === "progress") {
-    return (
-      <div className="flex flex-col gap-2">
-        {items.map((it) =>
-          itemRow(
-            it,
-            it.percent === null ? null : (
-              <Meter
-                value={it.percent}
-                fill={fillFor(it.percent)}
-                trackLabel={`${labelOf(it)} ${percentText(it)}`}
-              />
-            )
-          )
-        )}
-      </div>
-    )
-  }
-
-  // 用量环：meter（单一比例对上限），不是仪表盘。
-  //
-  // 画哪几条由条目自己的样式决定（`ringLayout`）：用户在条目对话框里勾了
-  // "用量环"的就画环，没勾过时回落到最紧张的那一条——一张卡上放不下几个环，
-  // 因此默认仍然只挑一个。其余的画进度条而不是只列文字：同一份数据，
-  // 有比例的至少该把比例画出来，"其余一律退化成文字"是旧版固定死的取舍。
   if (style === "ring") {
     const { rings, rest } = ringLayout(prefs, sourceId, items)
     if (!rings.length) {
@@ -448,20 +372,10 @@ export function QuotaChart({
             )
           })}
         </div>
-        {/* 画环之外的条目仍要能看到，否则"隐藏了几条"就成了信息黑洞 */}
         {rest.length > 0 && (
           <div className="flex flex-col gap-2 border-t border-dashed border-border pt-2">
             {rest.map((it) =>
-              itemRow(
-                it,
-                it.percent === null || itemStyleOf(prefs, sourceId, it.id) === "text" ? null : (
-                  <Meter
-                    value={it.percent}
-                    fill={fillFor(it.percent)}
-                    trackLabel={`${labelOf(it)} ${percentText(it)}`}
-                  />
-                )
-              )
+              itemRow(it, itemStyleOf(prefs, sourceId, it.id) !== "text" && meter(it))
             )}
           </div>
         )}
@@ -469,9 +383,8 @@ export function QuotaChart({
     )
   }
 
-  // 条形对比：把多条余量按同一坐标（0-100%）横排。
-  // 用 HTML 而不是图表库：这里是"几条同构的条"，DOM 版本可键盘遍历、
-  // 可选中复制，也不必为此加载一个图表库。
+  const withPercent = items.filter((it) => it.percent !== null)
+  const withoutPercent = items.filter((it) => it.percent === null)
   return (
     <div className="flex flex-col gap-2">
       {withPercent.length === 0 ? (
@@ -488,13 +401,7 @@ export function QuotaChart({
               >
                 {labelOf(it)}
               </span>
-              <div className="min-w-0 flex-1">
-                <Meter
-                  value={it.percent as number}
-                  fill={fillFor(it.percent as number)}
-                  trackLabel={`${labelOf(it)} ${percentText(it)}`}
-                />
-              </div>
+              <div className="min-w-0 flex-1">{meter(it)}</div>
               <span className="reading w-24 shrink-0 text-right text-xs">
                 {textOf(it)}
               </span>
@@ -507,16 +414,6 @@ export function QuotaChart({
   )
 }
 
-/**
- * 用量环。
- *
- * 画的是 meter 的环形表达（单值占上限的比例），**不是仪表盘**：
- * 没有指针、没有刻度区间。数值在环心，名称在环下——环本身不承载文字，
- * 因为环越长可读区域越窄。
- *
- * 用 SVG 而不是图表库：一个圆 + 一段弧，用 dasharray 就能表达，
- * 为此引入一整个图表库不划算，而且库通常只提供 gauge（正是这里要避开的）。
- */
 function UsageRing({
   percent,
   fill,
@@ -530,8 +427,6 @@ function UsageRing({
   const r = 34
   const c = 2 * Math.PI * r
   return (
-    // data-slot 与 Meter 的那一处同义：环是装饰性的 SVG，
-    // 无障碍树上没有可依赖的 role，"哪几条画了环"只能靠它数出来
     <div data-slot="usage-ring" className="relative size-20 shrink-0">
       <svg viewBox="0 0 80 80" className="size-20 -rotate-90">
         <circle cx="40" cy="40" r={r} fill="none" stroke="var(--muted)" strokeWidth="8" />
@@ -552,7 +447,6 @@ function UsageRing({
       >
         {round1(clamped)}%
       </span>
-      {/* 环本身对读屏是装饰：真实数值由旁边的文字与下方的 meter 语义承载 */}
       <span className="sr-only">{`${label} ${round1(clamped)}%`}</span>
     </div>
   )
@@ -571,111 +465,46 @@ export function QuotaStatusBadge({
       variant="outline"
       className={cn(
         "gap-1 border-current/30 bg-transparent font-normal",
-        toneClass(status),
+        quotaStatusTone(status),
         compact && "px-1.5 py-0 text-[11px]"
       )}
     >
-      <StatusGlyph status={status} />
+      <svg viewBox="0 0 12 12" className="size-3 shrink-0" aria-hidden="true">
+        {marker(status)?.glyph}
+      </svg>
       {t(`quota:status.${status}` as never, { defaultValue: status })}
     </Badge>
   )
 }
 
-/**
- * 状态字形。
- *
- * 图标与文字必须同时出现（调色板的既定取舍）：warning 与 serious 的填充色
- * 在浅色面上低于 3:1，且红绿对立对色盲用户不可用。因此这里不用圆点，
- * 而是给每种状态一个形状不同的字形。
- */
-function StatusGlyph({ status }: { status: QuotaSourceResult["status"] }) {
-  const common = "size-3 shrink-0"
-  switch (status) {
-    case "ok":
-      return (
-        <svg viewBox="0 0 12 12" className={common} aria-hidden="true">
-          <circle cx="6" cy="6" r="5" fill="currentColor" />
-        </svg>
-      )
-    case "warning":
-      return (
-        <svg viewBox="0 0 12 12" className={common} aria-hidden="true">
-          <path d="M6 1 L11.2 10.5 H0.8 Z" fill="currentColor" />
-        </svg>
-      )
-    case "exhausted":
-      return (
-        <svg viewBox="0 0 12 12" className={common} aria-hidden="true">
-          <path d="M2 2 L10 10 M10 2 L2 10" stroke="currentColor" strokeWidth="2" />
-        </svg>
-      )
-    default:
-      return (
-        <svg viewBox="0 0 12 12" className={common} aria-hidden="true">
-          <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2 1.5" />
-        </svg>
-      )
-  }
+const markers = new Map([
+  ["good", {
+    dot: "bg-status-good",
+    glyph: <circle cx="6" cy="6" r="5" fill="currentColor" />,
+  }],
+  ["warning", {
+    dot: "bg-status-warning",
+    glyph: <path d="M6 1 L11.2 10.5 H0.8 Z" fill="currentColor" />,
+  }],
+  ["critical", {
+    dot: "bg-status-critical",
+    glyph: <path d="M2 2 L10 10 M10 2 L2 10" stroke="currentColor" strokeWidth="2" />,
+  }],
+  ["muted", {
+    dot: "bg-muted-foreground",
+    glyph: <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2 1.5" />,
+  }],
+])
+
+function marker(status: QuotaSourceResult["status"]) {
+  return markers.get(statusForQuota(status))
 }
 
-// ---------------------------------------------------------------------------
-// 小工具
-// ---------------------------------------------------------------------------
-
-const TOKEN_KEY: Record<StatusKey | "muted", string> = {
-  good: "text-status-good-ink",
-  warning: "text-status-warning-ink",
-  serious: "text-status-serious-ink",
-  critical: "text-status-critical-ink",
-  muted: "text-muted-foreground",
-}
-
-function statusToken(status: QuotaSourceResult["status"]): StatusKey | "muted" {
-  switch (status) {
-    case "ok":
-      return "good"
-    case "warning":
-      return "warning"
-    case "exhausted":
-      return "critical"
-    default:
-      return "muted"
-  }
-}
-
-function toneClass(status: QuotaSourceResult["status"]): string {
-  return TOKEN_KEY[statusToken(status)]
-}
-
-function dotClass(status: QuotaSourceResult["status"]): string {
-  switch (status) {
-    case "ok":
-      return "bg-status-good"
-    case "warning":
-      return "bg-status-warning"
-    case "exhausted":
-      return "bg-status-critical"
-    default:
-      return "bg-muted-foreground"
-  }
-}
-
-/**
- * 进度填充色。
- *
- * 用**状态色**而不是连续顺序色阶：余量的填充承载的是"还剩多少 → 是否该
- * 采取行动"，这是一个状态语义而不是量级语义。但颜色只做增强——
- * 旁边的文字与状态徽标已经说明了同样的事。
- */
 function fillFor(percent: number | null): string {
   if (percent === null) return "var(--muted-foreground)"
   if (percent >= 100) return STATUS.critical.fill
   if (percent >= 80) return STATUS.warning.fill
   return STATUS.good.fill
-}
-
-function round1(v: number): number {
-  return Math.round(v * 10) / 10
 }
 
 function percentText(it: QuotaItem): string {
@@ -685,10 +514,4 @@ function percentText(it: QuotaItem): string {
 
 function firstLine(s?: string): string {
   return String(s ?? "").split("\n")[0]
-}
-
-function clockTime(ms: number): string {
-  if (!ms) return ""
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
 }

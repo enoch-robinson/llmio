@@ -9,6 +9,18 @@ import (
 	"testing"
 )
 
+type responseMode struct {
+	name         string
+	chat, stream bool
+}
+
+var responseModes = []responseMode{
+	{"responses_stream", false, true},
+	{"responses_nonstream", false, false},
+	{"chat_stream", true, true},
+	{"chat_nonstream", true, false},
+}
+
 func TestSubscriptionPrematureMarker(t *testing.T) {
 	for _, marker := range []string{"data: [DONE]\n\n", "data: [DONE]", "event: message\ndata: [DONE]\r\n\r\n", "event: response.completed\ndata: [DONE]\n\n", "data: [DONE]\nevent: end\n\n"} {
 		got, err := io.ReadAll(Adapt(io.NopCloser(strings.NewReader(marker)), false, true))
@@ -18,16 +30,28 @@ func TestSubscriptionPrematureMarker(t *testing.T) {
 	}
 }
 
+func (m responseMode) readFailure(t *testing.T, raw string, size int, include bool, wantCode string) (string, error) {
+	t.Helper()
+	var codes []string
+	body := AdaptWithOptions(source(raw, size), m.chat, m.stream, include, func(code, _ string) {
+		codes = append(codes, code)
+	}, nil, nil)
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	out := string(data)
+	if !slices.Equal(codes, []string{wantCode}) || (err == nil) != m.stream || strings.Contains(strings.ToLower(out), "private") {
+		t.Fatalf("%s codes=%v out=%s err=%v", m.name, codes, out, err)
+	}
+	return out, err
+}
+
 func TestSubscriptionValidatedTerminal(t *testing.T) {
 	for _, prefix := range []string{"event: response.completed\n\n", "event: response.completed\ndata: {bad}\n\n", "event: response.completed\ndata: {}\n\n"} {
 		for _, size := range []int{1, 1024} {
 			src := prefix + "data: [DONE]\n\n" + sse("response.failed", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"private"},"usage":{"input_tokens":5}}}`)
-			var code string
-			body := AdaptWithOptions(io.NopCloser(&chunkReader{r: strings.NewReader(src), size: size}), false, true, false, func(c, _ string) { code = c }, nil, nil)
-			out, err := io.ReadAll(body)
-			body.Close()
-			if err != nil || code != "server_error" || strings.Contains(string(out), "private") || strings.Contains(string(out), "[DONE]") || strings.Contains(string(out), "response.completed") || !strings.Contains(string(out), `"input_tokens":5`) {
-				t.Errorf("code=%q output=%s err=%v", code, out, err)
+			out, _ := (responseMode{stream: true}).readFailure(t, src, size, false, "server_error")
+			if strings.Contains(out, "[DONE]") || strings.Contains(out, "response.completed") || !strings.Contains(out, `"input_tokens":5`) {
+				t.Errorf("unexpected failure output: %s", out)
 			}
 		}
 	}
@@ -42,16 +66,11 @@ func TestSubscriptionInvalidCompletionBeforeLimit(t *testing.T) {
 		sse("response.completed", `{"response":{"usage":{"input_tokens":-1}},"usage":{"input_tokens":1}}`),
 	} {
 		for _, kind := range []string{"", "message", "response.failed"} {
-			for _, chat := range []bool{true, false} {
-				for _, stream := range []bool{true, false} {
-					src := prefix + crlfSSE(kind, `{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"PRIVATE"},"usage":{"input_tokens":"5"}}}`)
-					var code string
-					body := AdaptWithOptions(io.NopCloser(&chunkReader{r: strings.NewReader(src), size: 1}), chat, stream, false, func(c, _ string) { code = c }, nil, nil)
-					out, err := io.ReadAll(body)
-					body.Close()
-					if code != "subscription_sharing_usage_limit_exceeded" || strings.Contains(string(out), "PRIVATE") || strings.Contains(string(out), "response.completed") || (err == nil) != stream {
-						t.Fatalf("chat=%t stream=%t kind=%s code=%q out=%s err=%v", chat, stream, kind, code, out, err)
-					}
+			src := prefix + crlfSSE(kind, `{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"PRIVATE"},"usage":{"input_tokens":"5"}}}`)
+			for _, mode := range responseModes {
+				out, _ := mode.readFailure(t, src, 1, false, "subscription_sharing_usage_limit_exceeded")
+				if strings.Contains(out, "response.completed") {
+					t.Errorf("%s: forwarded invalid completion: %s", mode.name, out)
 				}
 			}
 		}
@@ -60,25 +79,20 @@ func TestSubscriptionInvalidCompletionBeforeLimit(t *testing.T) {
 
 func TestSubscriptionFailureOverridesCompletion(t *testing.T) {
 	for _, label := range []string{"response.completed", "response.output_item.added", "response.failed"} {
-		for _, chat := range []bool{true, false} {
-			for _, stream := range []bool{true, false} {
-				src := sse(label, `{"type":"response.failed","delta":1,"service_tier":[],"response":{"service_tier":{"PRIVATE":1},"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
-				var code string
-				body := AdaptWithOptions(io.NopCloser(strings.NewReader(src)), chat, stream, true, func(c, _ string) { code = c }, nil, nil)
-				out, err := io.ReadAll(body)
-				body.Close()
-				if code != "server_error" || strings.Contains(string(out), "PRIVATE") || strings.Contains(string(out), "[DONE]") || (err == nil) != stream || stream && !strings.Contains(string(out), `"error"`) {
-					t.Errorf("%s chat=%t stream=%t code=%q out=%s err=%v", label, chat, stream, code, out, err)
+		src := sse(label, `{"type":"response.failed","delta":1,"service_tier":[],"response":{"service_tier":{"PRIVATE":1},"error":{"code":"server_error","message":"PRIVATE"},"usage":{"input_tokens":5,"output_tokens":2}}}`)
+		for _, mode := range responseModes {
+			out, err := mode.readFailure(t, src, 0, true, "server_error")
+			if strings.Contains(out, "[DONE]") {
+				t.Fatalf("%s %s: unexpected DONE: %s", mode.name, label, out)
+			}
+			if mode.stream {
+				if !strings.Contains(out, `"error"`) || !strings.Contains(out, `"usage":{`) || !strings.Contains(out, `_tokens":5`) {
+					t.Fatalf("missing streamed failure or usage: %s", out)
 				}
-				if stream {
-					if !strings.Contains(string(out), `"usage":{`) || !strings.Contains(string(out), `_tokens":5`) {
-						t.Errorf("missing streamed failure usage: %s", out)
-					}
-				} else {
-					var agg *AggregateError
-					if !errors.As(err, &agg) || agg.Usage == nil || agg.Usage.TotalTokens != 7 {
-						t.Errorf("missing aggregate failure usage: %v", err)
-					}
+			} else {
+				var agg *AggregateError
+				if !errors.As(err, &agg) || agg.Usage == nil || agg.Usage.TotalTokens != 7 {
+					t.Fatalf("missing aggregate failure usage: %v", err)
 				}
 			}
 		}
@@ -87,17 +101,9 @@ func TestSubscriptionFailureOverridesCompletion(t *testing.T) {
 
 func TestSubscriptionSSEFirstLine(t *testing.T) {
 	for _, newline := range []string{"\n", "\r\n", "\r"} {
-		for _, chat := range []bool{true, false} {
-			for _, stream := range []bool{true, false} {
-				src := "\ufeff" + `data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"PRIVATE"}}}` + newline + newline
-				var calls int
-				body := AdaptWithOptions(io.NopCloser(&chunkReader{r: strings.NewReader(src), size: 1}), chat, stream, false, func(_, _ string) { calls++ }, nil, nil)
-				out, err := io.ReadAll(body)
-				body.Close()
-				if calls != 1 || strings.Contains(string(out), "PRIVATE") || (err == nil) != stream {
-					t.Errorf("newline=%q chat=%t stream=%t calls=%d out=%s err=%v", newline, chat, stream, calls, out, err)
-				}
-			}
+		src := "\ufeff" + `data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"PRIVATE"}}}` + newline + newline
+		for _, mode := range responseModes {
+			mode.readFailure(t, src, 1, false, "server_error")
 		}
 	}
 }
@@ -129,21 +135,24 @@ func TestSubscriptionAdditionalBoundaries(t *testing.T) {
 
 func TestSubscriptionTerminalObserver(t *testing.T) {
 	for _, tc := range []struct{ data, want string }{
+		{`{"type":"response.completed","response":{"status":"completed"}}`, "completed"},
 		{`{"type":"response.failed","response":{"error":{"code":"bad","param":"tools","message":"private"}}}`, "bad:tools"},
 		{`{"type":"error","code":"bad","param":"model","message":"private"}`, "bad:model"},
 		{`{"type":"response.completed","response":{"status":"failed","error":{"code":"bad","param":"input"}}}`, "bad:input"},
 		{`{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}`, "content_filter"},
 		{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, "max_output_tokens"},
 	} {
-		for _, chat := range []bool{false, true} {
-			for _, stream := range []bool{false, true} {
-				var calls []string
-				src := io.NopCloser(strings.NewReader(strings.Repeat("data: "+tc.data+"\n\n", 2)))
-				body := AdaptWithOptions(src, chat, stream, false, func(code, param string) { calls = append(calls, code+":"+param) }, func(reason string) { calls = append(calls, reason) }, nil)
-				_, err := io.ReadAll(body)
-				if (err != nil) != (!stream && strings.Contains(tc.want, ":")) || !slices.Equal(calls, []string{tc.want}) {
-					t.Errorf("chat=%t stream=%t want=%s calls=%v err=%v", chat, stream, tc.want, calls, err)
-				}
+		for _, mode := range responseModes {
+			var calls []string
+			src := source(strings.Repeat(sse("", tc.data), 2), 0)
+			body := AdaptWithObserver(src, mode.chat, mode.stream, false, ResponseObserver{
+				OnFailure:    func(code, param string) { calls = append(calls, code+":"+param) },
+				OnIncomplete: func(reason string) { calls = append(calls, reason) },
+				OnCompleted:  func() { calls = append(calls, "completed") },
+			})
+			_, err := io.ReadAll(body)
+			if (err != nil) != (!mode.stream && strings.Contains(tc.want, ":")) || !slices.Equal(calls, []string{tc.want}) {
+				t.Errorf("%s want=%s calls=%v err=%v", mode.name, tc.want, calls, err)
 			}
 		}
 	}
@@ -152,14 +161,23 @@ func TestSubscriptionTerminalObserver(t *testing.T) {
 func TestSubscriptionUsageObserver(t *testing.T) {
 	for _, event := range []string{"response.completed", "response.failed"} {
 		for _, include := range []bool{true, false} {
-			raw := sse(event, `{"response":{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}`)
-			var calls [][4]int64
-			body := AdaptWithOptions(io.NopCloser(strings.NewReader(raw)), true, true, include, nil, nil, func(u AggregateUsage) {
-				calls = append(calls, [4]int64{u.InputTokens, u.OutputTokens, u.TotalTokens, u.CachedTokens})
-			})
-			got, err := io.ReadAll(body)
-			if err != nil || !slices.Equal(calls, [][4]int64{{4, 2, 6, 3}}) || strings.Contains(string(got), `"usage":`) != include || strings.Contains(string(got), `"choices":[],"usage":`) != include {
-				t.Errorf("include=%t calls=%v output=%s err=%v", include, calls, got, err)
+			for _, cached := range []string{"", "0", "3"} {
+				details := ""
+				if cached != "" {
+					details = `,"input_tokens_details":{"cached_tokens":` + cached + `}`
+				}
+				raw := sse(event, `{"response":{"usage":{"input_tokens":4,"output_tokens":2`+details+`}}}`)
+				var calls []AggregateUsage
+				body := AdaptWithOptions(source(raw, 0), true, true, include, nil, nil, func(u AggregateUsage) { calls = append(calls, u) })
+				got := string(readBody(t, body))
+				want := AggregateUsage{InputTokens: 4, OutputTokens: 2, TotalTokens: 6, CacheUnreported: cached == ""}
+				if cached == "3" {
+					want.CachedTokens = 3
+				}
+				requireEqual(t, calls, []AggregateUsage{want})
+				requireEqual(t, strings.Contains(got, `"usage":`), include)
+				requireEqual(t, strings.Contains(got, `"choices":[],"usage":`), include)
+				requireEqual(t, strings.Contains(got, `"cached_tokens":`), include && cached != "")
 			}
 		}
 	}

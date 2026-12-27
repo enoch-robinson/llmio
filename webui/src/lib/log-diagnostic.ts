@@ -3,10 +3,10 @@ import {
   cacheHitRate,
   commonPrefixEntries,
   describePrefix,
-  divergenceOf,
   toEntries,
   type PromptStructure,
 } from "@/lib/compare"
+import { boundedMarkdown, count, finite, requestCounts, round, timestampOf } from "@/lib/log-diagnostic-values"
 
 /**
  * 日志诊断 Markdown（脱敏白名单）。
@@ -41,15 +41,9 @@ export type DiagnosticLogMetrics = {
   tps: number | null
 }
 
-export type DiagnosticDelta = {
-  proxyMs: number | null
-  firstChunkMs: number | null
-  completionMs: number | null
-  totalTokens: number | null
-  cacheHitRate: number | null
-  tps: number | null
-  retry: number
-}
+export type DiagnosticDelta = Pick<DiagnosticLogMetrics,
+  "proxyMs" | "firstChunkMs" | "completionMs" | "cacheHitRate" | "tps" | "retry"
+> & { totalTokens: number | null }
 
 export type DiagnosticIssue =
   | { code: "statusError" }
@@ -128,17 +122,6 @@ export type CompareDiagnosticInput = {
 
 const EMPTY_STRUCTURE: PromptStructure = { tools: [], system: null, messages: [] }
 
-const finite = (value: unknown): number | null =>
-  typeof value === "number" && Number.isFinite(value) ? value : null
-
-const count = (value: unknown): number => Math.max(0, Math.floor(finite(value) ?? 0))
-
-const round = (value: number, digits: number): number => {
-  const factor = 10 ** digits
-  const result = Math.round(value * factor) / factor
-  return result === 0 ? 0 : result
-}
-
 const nonNegative = (value: unknown, digits: number): number | null => {
   const n = finite(value)
   return n === null || n < 0 ? null : round(n, digits)
@@ -160,9 +143,6 @@ export function sanitizeLogMetadata(log: ChatLog): DiagnosticLogMetrics {
     ? null
     : count(log.prompt_tokens_details?.cached_tokens)
   const rate = cachedTokens === null ? null : cacheHitRate(promptTokens, cachedTokens)
-  const firstChunkMs = nsToMs(log.FirstChunkTime)
-  const completionMs = nsToMs(log.ChunkTime)
-  const tps = nonNegative(log.Tps, 2)
   // 失败/在途（以及未知状态）行没有完成流式输出时，首包/输出耗时与 TPS
   // 会以默认 0 落库；0 不代表观测到 0，标成未知以免与成功样本算出假负差值。
   // 有非零值的有效耗时仍按原值保留。
@@ -181,15 +161,10 @@ export function sanitizeLogMetadata(log: ChatLog): DiagnosticLogMetrics {
     cachedTokens,
     cacheHitRate: rate === null ? null : round(rate, 1),
     proxyMs: nsToMs(log.ProxyTime),
-    firstChunkMs: unobservedZero(firstChunkMs),
-    completionMs: unobservedZero(completionMs),
-    tps: unobservedZero(tps),
+    firstChunkMs: unobservedZero(nsToMs(log.FirstChunkTime)),
+    completionMs: unobservedZero(nsToMs(log.ChunkTime)),
+    tps: unobservedZero(nonNegative(log.Tps, 2)),
   }
-}
-
-function createdTime(log: ChatLog): number {
-  const parsed = Date.parse(log.CreatedAt)
-  return Number.isFinite(parsed) ? parsed : 0
 }
 
 /**
@@ -204,16 +179,9 @@ export function selectSuccessPeer(log: ChatLog, peers?: readonly ChatLog[] | nul
   let best: ChatLog | null = null
   let bestTime = -Infinity
   for (const peer of peers) {
-    if (
-      !peer ||
-      peer.ID === log.ID ||
-      peer.Status !== "success" ||
-      peer.Name !== log.Name ||
-      peer.ProviderModel !== log.ProviderModel
-    ) {
-      continue
-    }
-    const time = createdTime(peer)
+    if (!peer || peer.ID === log.ID || peer.Status !== "success") continue
+    if (peer.Name !== log.Name || peer.ProviderModel !== log.ProviderModel) continue
+    const time = timestampOf(peer) ?? 0
     if (!best || time > bestTime || (time === bestTime && peer.ID > best.ID)) {
       best = peer
       bestTime = time
@@ -222,13 +190,15 @@ export function selectSuccessPeer(log: ChatLog, peers?: readonly ChatLog[] | nul
   return best
 }
 
+const cacheMiss = (log: DiagnosticLogMetrics) => log.promptTokens > 0 && log.cachedTokens === 0
+
 function issueList(log: DiagnosticLogMetrics): DiagnosticIssue[] {
   const issues: DiagnosticIssue[] = []
   if (log.status === "error") issues.push({ code: "statusError" })
   if (log.status === "running") issues.push({ code: "statusRunning" })
   if (!log.hasIO) issues.push({ code: "missingIO" })
   if (log.retry > 0) issues.push({ code: "retries", value: log.retry })
-  if (log.promptTokens > 0 && log.cachedTokens === 0) issues.push({ code: "cacheMiss" })
+  if (cacheMiss(log)) issues.push({ code: "cacheMiss" })
   if (log.promptTokens === 0) issues.push({ code: "cacheUnknown" })
   if (log.backup) issues.push({ code: "backupUsed" })
   if (log.bridged) issues.push({ code: "bridged" })
@@ -271,229 +241,118 @@ export function buildLogDiagnostic(
   }
 }
 
-function structureCounts(structure: PromptStructure): DiagnosticStructureCounts {
-  const total = toEntries(structure).length
-  return {
-    tools: structure.tools.length,
-    system: structure.system ? 1 : 0,
-    messages: structure.messages.length,
-    total,
-  }
+function divergence(entries: ReturnType<typeof toEntries>, prefixLen: number | null): DiagnosticDivergence {
+  if (!entries.length) return { state: "unavailable" }
+  if (prefixLen === null) return { state: "insufficient" }
+  const entry = entries[prefixLen]
+  return entry ? { state: "diverges", at: prefixLen + 1, kind: entry.kind } : { state: "contained" }
 }
 
-function compareTotalRetries(items: readonly CompareDiagnosticInput[]): number {
-  const perRequest = new Map<string, number>()
-  items.forEach((item, index) => {
-    const log = item.log
-    if (!log) return
-    const authKeyId = log.AuthKeyID
-    const traceId = typeof log.TraceID === "string" ? log.TraceID : ""
-    const key =
-      typeof authKeyId === "number" &&
-      Number.isSafeInteger(authKeyId) &&
-      authKeyId >= 0 &&
-      traceId.trim() !== ""
-        ? JSON.stringify([authKeyId, traceId])
-        : `row:${index}`
-    const retry = count(log.Retry)
-    const previous = perRequest.get(key)
-    perRequest.set(key, previous === undefined ? retry : Math.max(previous, retry))
-  })
-  return [...perRequest.values()].reduce((sum, value) => sum + value, 0)
-}
-
-export function buildCompareDiagnostic(
-  items: readonly CompareDiagnosticInput[]
-): CompareDiagnostic {
+export function buildCompareDiagnostic(items: readonly CompareDiagnosticInput[]): CompareDiagnostic {
   const rows = items.map((item) => {
     const structure = item.structure ?? EMPTY_STRUCTURE
-    const entries = toEntries(structure)
-    const validIO = item.io !== null && entries.length > 0
-    return { item, structure, entries, validIO }
+    const entries = item.io === null ? [] : toEntries(structure)
+    return { item, structure, entries }
   })
+  const valid = rows.filter(({ entries }) => entries.length)
+  const entryCount = valid.length < 2 ? null : commonPrefixEntries(valid.map((row) => row.structure))
+  const breakdown = entryCount === null
+    ? { tools: null, system: null, messages: null }
+    : describePrefix(valid[0].entries.slice(0, entryCount))
+  const requests = rows.map(({ item, structure, entries }, index): DiagnosticRequest => ({
+    alias: "request_" + (index + 1),
+    log: item.log ? sanitizeLogMetadata(item.log) : null,
+    failed: item.failed === true,
+    structure: entries.length ? {
+      tools: structure.tools.length,
+      system: structure.system ? 1 : 0,
+      messages: structure.messages.length,
+      total: entries.length,
+    } : null,
+    divergence: divergence(entries, entryCount),
+  }))
 
-  const valid = rows.filter((row) => row.validIO)
-  const enough = valid.length >= 2
-  const prefixLen = enough
-    ? commonPrefixEntries(valid.map((row) => row.structure))
-    : null
-  const prefixEntries =
-    prefixLen !== null && valid[0] ? toEntries(valid[0].structure).slice(0, prefixLen) : []
-  const breakdown = prefixLen !== null ? describePrefix(prefixEntries) : null
-
-  const requests: DiagnosticRequest[] = rows.map((row, index) => {
-    const log = row.item.log ? sanitizeLogMetadata(row.item.log) : null
-    let divergence: DiagnosticDivergence
-    if (!row.validIO) divergence = { state: "unavailable" }
-    else if (prefixLen === null) divergence = { state: "insufficient" }
-    else {
-      const d = divergenceOf(row.structure, prefixLen)
-      divergence =
-        d.divergesAt === null || !d.entry
-          ? { state: "contained" }
-          : { state: "diverges", at: d.divergesAt + 1, kind: d.entry.kind }
-    }
-    return {
-      alias: `request_${index + 1}`,
-      log,
-      failed: row.item.failed === true,
-      structure: row.validIO ? structureCounts(row.structure) : null,
-      divergence,
-    }
-  })
-
-  const missingIO = requests.filter((request) => request.structure === null).length
-  const loadFailed = requests.filter((request) => request.failed).length
-  const failedRequests = requests.filter((request) => request.log?.status === "error").length
-  const totalRetries = compareTotalRetries(items)
-  const cacheMissCount = requests.filter(
-    (request) =>
-      !!request.log && request.log.promptTokens > 0 && request.log.cachedTokens === 0
-  ).length
-  const cacheUnknownCount = requests.filter(
-    (request) => !!request.log && request.log.promptTokens === 0
-  ).length
-
+  const total = requests.length
+  const validIO = valid.length
+  const missingIO = total - validIO
+  const loadFailed = requests.filter((row) => row.failed).length
+  const logs = requests.map((row) => row.log).filter((log) => log !== null)
+  const { retries } = requestCounts(items.map((item) => item.log))
   const issues: DiagnosticIssue[] = []
-  if (!enough) {
-    issues.push({ code: "insufficientIO", valid: valid.length, total: requests.length })
+  const add = (code: Extract<DiagnosticIssue, { value: number }>["code"], value: number) => {
+    if (value > 0) issues.push({ code, value })
   }
-  if (missingIO > 0) issues.push({ code: "missingIOCount", value: missingIO })
-  if (loadFailed > 0) issues.push({ code: "loadFailedCount", value: loadFailed })
-  if (enough && prefixLen === 0) issues.push({ code: "noSharedPrefix" })
-  if (failedRequests > 0) issues.push({ code: "failedRequests", value: failedRequests })
-  if (totalRetries > 0) issues.push({ code: "totalRetries", value: totalRetries })
-  if (cacheMissCount > 0) issues.push({ code: "cacheMissCount", value: cacheMissCount })
-  if (cacheUnknownCount > 0) {
-    issues.push({ code: "cacheUnknownCount", value: cacheUnknownCount })
-  }
-
+  if (entryCount === null) issues.push({ code: "insufficientIO", valid: validIO, total })
+  add("missingIOCount", missingIO)
+  add("loadFailedCount", loadFailed)
+  if (entryCount === 0) issues.push({ code: "noSharedPrefix" })
+  add("failedRequests", logs.filter((log) => log.status === "error").length)
+  add("totalRetries", retries)
+  add("cacheMissCount", logs.filter(cacheMiss).length)
+  add("cacheUnknownCount", logs.filter((log) => log.promptTokens === 0).length)
   return {
     kind: "compare",
-    prefix: {
-      validIO: valid.length,
-      total: requests.length,
-      missingIO,
-      loadFailed,
-      entryCount: prefixLen,
-      tools: breakdown ? breakdown.tools : null,
-      system: breakdown ? breakdown.system : null,
-      messages: breakdown ? breakdown.messages : null,
-    },
+    prefix: { validIO, total, missingIO, loadFailed, entryCount, ...breakdown },
     requests,
     issues,
   }
 }
 
-const unknownText = (t: DiagnosticTranslate): string => t("diagnostic.values.unknown")
+function labelLine(t: DiagnosticTranslate, labels: Record<string, string | number>) {
+  const fields = Object.entries(labels).map(([key, value]) => t("diagnostic.labels." + key) + ": " + value)
+  return "- " + fields.join(" · ")
+}
 
-const numberText = (value: number | null, t: DiagnosticTranslate, digits?: number): string =>
-  value === null ? unknownText(t) : String(digits === undefined ? value : round(value, digits))
-
-const signedText = (value: number | null, t: DiagnosticTranslate, digits: number): string =>
-  value === null ? unknownText(t) : `${value > 0 ? "+" : ""}${round(value, digits)}`
-
-const boolText = (value: boolean, t: DiagnosticTranslate): string =>
-  t(value ? "diagnostic.values.yes" : "diagnostic.values.no")
-
-const percentText = (value: number | null, t: DiagnosticTranslate): string =>
-  value === null
-    ? unknownText(t)
-    : t("diagnostic.values.percent", { value: value.toFixed(1) })
-
-const ppText = (value: number | null, t: DiagnosticTranslate): string =>
-  value === null ? unknownText(t) : t("diagnostic.values.pp", { value: signedText(value, t, 1) })
-
-const msText = (value: number | null, t: DiagnosticTranslate): string =>
-  value === null ? unknownText(t) : t("diagnostic.values.ms", { value: numberText(value, t) })
-
-const bytesText = (value: number, t: DiagnosticTranslate): string =>
-  t("diagnostic.values.bytes", { value })
-
-const yesNoUnknown = (value: boolean, t: DiagnosticTranslate): string => boolText(value, t)
-
-function metricLines(metric: DiagnosticLogMetrics, t: DiagnosticTranslate): string[] {
+function metricLines(m: DiagnosticLogMetrics, t: DiagnosticTranslate) {
+  const unknown = t("diagnostic.values.unknown")
+  const bool = (value: boolean) => t(value ? "diagnostic.values.yes" : "diagnostic.values.no")
+  const ms = (value: number | null) => value === null ? unknown : t("diagnostic.values.ms", { value: String(value) })
   return [
-    `- ${t("diagnostic.labels.status")}: ${t(`diagnostic.status.${metric.status}`)} · ${
-      t("diagnostic.labels.io")
-    }: ${boolText(metric.hasIO, t)} · ${t("diagnostic.labels.retry")}: ${metric.retry}`,
-    `- ${t("diagnostic.labels.backup")}: ${boolText(metric.backup, t)} · ${
-      t("diagnostic.labels.bridged")
-    }: ${boolText(metric.bridged, t)} · ${t("diagnostic.labels.size")}: ${bytesText(metric.sizeBytes, t)}`,
-    `- ${t("diagnostic.labels.promptTokens")}: ${metric.promptTokens} · ${
-      t("diagnostic.labels.cachedTokens")
-    }: ${numberText(metric.cachedTokens, t)} · ${t("diagnostic.labels.completionTokens")}: ${
-      metric.completionTokens
-    } · ${t("diagnostic.labels.totalTokens")}: ${metric.totalTokens}`,
-    `- ${t("diagnostic.labels.cacheRate")}: ${percentText(metric.cacheHitRate, t)} · ${
-      t("diagnostic.labels.proxy")
-    }: ${msText(metric.proxyMs, t)} · ${t("diagnostic.labels.firstChunk")}: ${
-      msText(metric.firstChunkMs, t)
-    } · ${t("diagnostic.labels.chunk")}: ${msText(metric.completionMs, t)} · ${
-      t("diagnostic.labels.tps")
-    }: ${numberText(metric.tps, t)}`,
+    labelLine(t, { status: t("diagnostic.status." + m.status), io: bool(m.hasIO), retry: m.retry }),
+    labelLine(t, {
+      backup: bool(m.backup), bridged: bool(m.bridged), size: t("diagnostic.values.bytes", { value: m.sizeBytes }),
+    }),
+    labelLine(t, {
+      promptTokens: m.promptTokens, cachedTokens: m.cachedTokens ?? unknown,
+      completionTokens: m.completionTokens, totalTokens: m.totalTokens,
+    }),
+    labelLine(t, {
+      cacheRate: m.cacheHitRate === null ? unknown : t("diagnostic.values.percent", { value: m.cacheHitRate.toFixed(1) }),
+      proxy: ms(m.proxyMs), firstChunk: ms(m.firstChunkMs), chunk: ms(m.completionMs), tps: m.tps ?? unknown,
+    }),
   ]
 }
 
-function issueLine(issue: DiagnosticIssue, t: DiagnosticTranslate): string {
-  switch (issue.code) {
-    case "statusError":
-      return t("diagnostic.issues.statusError")
-    case "statusRunning":
-      return t("diagnostic.issues.statusRunning")
-    case "missingIO":
-      return t("diagnostic.issues.missingIO")
-    case "cacheMiss":
-      return t("diagnostic.issues.cacheMiss")
-    case "cacheUnknown":
-      return t("diagnostic.issues.cacheUnknown")
-    case "backupUsed":
-      return t("diagnostic.issues.backupUsed")
-    case "bridged":
-      return t("diagnostic.issues.bridged")
-    case "peerUnavailable":
-      return t("diagnostic.issues.peerUnavailable")
-    case "retries":
-      return t("diagnostic.issues.retries", { value: issue.value })
-    case "insufficientIO":
-      return t("diagnostic.issues.insufficientIO", { valid: issue.valid, total: issue.total })
-    case "missingIOCount":
-      return t("diagnostic.issues.missingIOCount", { value: issue.value })
-    case "loadFailedCount":
-      return t("diagnostic.issues.loadFailedCount", { value: issue.value })
-    case "noSharedPrefix":
-      return t("diagnostic.issues.noSharedPrefix")
-    case "failedRequests":
-      return t("diagnostic.issues.failedRequests", { value: issue.value })
-    case "totalRetries":
-      return t("diagnostic.issues.totalRetries", { value: issue.value })
-    case "cacheMissCount":
-      return t("diagnostic.issues.cacheMissCount", { value: issue.value })
-    case "cacheUnknownCount":
-      return t("diagnostic.issues.cacheUnknownCount", { value: issue.value })
-  }
+function issueLine(issue: DiagnosticIssue, t: DiagnosticTranslate) {
+  const key = "diagnostic.issues." + issue.code
+  if (issue.code === "insufficientIO") return t(key, { valid: issue.valid, total: issue.total })
+  return "value" in issue ? t(key, { value: issue.value }) : t(key)
 }
 
-function issueLines(issues: DiagnosticIssue[], t: DiagnosticTranslate): string[] {
-  return issues.length === 0
-    ? [`- ${t("diagnostic.issues.none")}`]
-    : issues.map((issue) => `- ${issueLine(issue, t)}`)
-}
-
-function finish(lines: string[], t: DiagnosticTranslate): string {
-  const markdown = lines.join("\n")
-  if (markdown.length <= LOG_DIAGNOSTIC_MAX_CHARS) return markdown
-  const marker = `\n... ${t("diagnostic.truncated")}`
-  return `${markdown.slice(0, LOG_DIAGNOSTIC_MAX_CHARS - marker.length)}${marker}`
+function finish(lines: string[], issues: DiagnosticIssue[], t: DiagnosticTranslate) {
+  lines.push("", "## " + t("diagnostic.sections.issues"))
+  if (!issues.length) lines.push("- " + t("diagnostic.issues.none"))
+  for (const issue of issues) lines.push("- " + issueLine(issue, t))
+  return boundedMarkdown(lines, LOG_DIAGNOSTIC_MAX_CHARS, () => t("diagnostic.truncated"))
 }
 
 function divergenceText(divergence: DiagnosticDivergence, t: DiagnosticTranslate): string {
-  if (divergence.state === "unavailable") return t("diagnostic.values.unavailable")
-  if (divergence.state === "insufficient") return t("diagnostic.values.insufficient")
-  if (divergence.state === "contained") return t("diagnostic.values.contained")
+  if (divergence.state !== "diverges") return t("diagnostic.values." + divergence.state)
   return t("diagnostic.values.diverges", {
     n: divergence.at,
     kind: t(`diagnostic.kinds.${divergence.kind}`),
+  })
+}
+
+function deltaText(d: DiagnosticDelta, t: DiagnosticTranslate) {
+  const unknown = t("diagnostic.values.unknown")
+  const signed = (value: number | null, digits = 2) =>
+    value === null ? unknown : (value > 0 ? "+" : "") + round(value, digits)
+  return t("diagnostic.peer.deltaLine", {
+    proxy: signed(d.proxyMs), firstChunk: signed(d.firstChunkMs), chunk: signed(d.completionMs),
+    tokens: signed(d.totalTokens, 0),
+    cacheRate: d.cacheHitRate === null ? unknown : t("diagnostic.values.pp", { value: signed(d.cacheHitRate, 1) }),
+    tps: signed(d.tps), retry: signed(d.retry, 0),
   })
 }
 
@@ -518,23 +377,13 @@ export function renderLogDiagnosticMarkdown(
         `- ${t("diagnostic.peer.available")}`,
         `- ${t("diagnostic.labels.peerSample")}`,
         ...metricLines(data.peer, t).map((line) => `  ${line}`),
-        `- ${t("diagnostic.labels.delta")}: ${t("diagnostic.peer.deltaLine", {
-          proxy: signedText(data.comparison.proxyMs, t, 2),
-          firstChunk: signedText(data.comparison.firstChunkMs, t, 2),
-          chunk: signedText(data.comparison.completionMs, t, 2),
-          tokens: signedText(data.comparison.totalTokens, t, 0),
-          cacheRate: ppText(data.comparison.cacheHitRate, t),
-          tps: signedText(data.comparison.tps, t, 2),
-          retry: signedText(data.comparison.retry, t, 0),
-        })}`
+        labelLine(t, { delta: deltaText(data.comparison, t) })
       )
     } else {
       lines.push(`- ${t("diagnostic.limitations.peerUnavailable")}`)
     }
   }
-
-  lines.push("", `## ${t("diagnostic.sections.issues")}`, ...issueLines(data.issues, t))
-  return finish(lines, t)
+  return finish(lines, data.issues, t)
 }
 
 export function renderCompareDiagnosticMarkdown(
@@ -548,11 +397,7 @@ export function renderCompareDiagnosticMarkdown(
     t("diagnostic.safety"),
     "",
     `## ${t("diagnostic.sections.prefix")}`,
-    `- ${t("diagnostic.labels.requests")}: ${p.total} · ${t("diagnostic.labels.validIO")}: ${
-      p.validIO
-    } · ${t("diagnostic.labels.missingIO")}: ${p.missingIO} · ${
-      t("diagnostic.labels.loadFailed")
-    }: ${p.loadFailed}`,
+    labelLine(t, { requests: p.total, validIO: p.validIO, missingIO: p.missingIO, loadFailed: p.loadFailed }),
   ]
   if (p.entryCount === null) {
     lines.push(`- ${t("diagnostic.limitations.insufficientIO")}`)
@@ -571,29 +416,14 @@ export function renderCompareDiagnosticMarkdown(
   lines.push("", `## ${t("diagnostic.sections.requests")}`)
   for (const request of data.requests) {
     lines.push(`### ${request.alias}`)
-    if (request.failed) {
-      lines.push(`- ${t("diagnostic.labels.loadFailed")}: ${yesNoUnknown(true, t)}`)
-    }
-    if (request.log) {
-      lines.push(...metricLines(request.log, t))
-    } else {
-      lines.push(`- ${t("diagnostic.labels.status")}: ${t("diagnostic.values.missing")}`)
-    }
-    if (request.structure) {
-      const s = request.structure
-      lines.push(
-        `- ${t("diagnostic.labels.structure")}: ${t("diagnostic.labels.structureValue", {
-          tools: s.tools,
-          system: s.system,
-          messages: s.messages,
-        })}`
-      )
-    } else {
-      lines.push(`- ${t("diagnostic.labels.structure")}: ${t("diagnostic.values.unavailable")}`)
-    }
-    lines.push(`- ${t("diagnostic.labels.divergence")}: ${divergenceText(request.divergence, t)}`)
+    if (request.failed) lines.push(labelLine(t, { loadFailed: t("diagnostic.values.yes") }))
+    if (request.log) lines.push(...metricLines(request.log, t))
+    else lines.push(labelLine(t, { status: t("diagnostic.values.missing") }))
+    const s = request.structure
+    const structure = s
+      ? t("diagnostic.labels.structureValue", { tools: s.tools, system: s.system, messages: s.messages })
+      : t("diagnostic.values.unavailable")
+    lines.push(labelLine(t, { structure }), labelLine(t, { divergence: divergenceText(request.divergence, t) }))
   }
-
-  lines.push("", `## ${t("diagnostic.sections.issues")}`, ...issueLines(data.issues, t))
-  return finish(lines, t)
+  return finish(lines, data.issues, t)
 }

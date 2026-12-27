@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/atopos31/llmio/models"
 )
 
 type FastStats struct {
@@ -42,14 +41,10 @@ func (a *speedAverage) add(first time.Duration, tps float64) {
 // grant. Historical rows without tier data aren't evidence of Standard speed.
 func ChatGPTFastStats(ctx context.Context, authorizedAt, now time.Time) (FastStats, error) {
 	var stats FastStats
-	since := now.Add(-24 * time.Hour)
-	if authorizedAt.After(since) {
-		since = authorizedAt
-	}
-	rows, err := models.DB.WithContext(ctx).Model(&models.ChatLog{}).
+	since := chatGPTSince(authorizedAt, now, 24)
+	rows, err := chatGPTAttempts(ctx, since).
 		Select("created_at, status, bridge_notes, COALESCE(first_chunk_time,0), COALESCE(tps,0), COALESCE(total_tokens,0)").
-		Where("upstream_style = ? AND created_at >= ? AND status IN ? AND bridge_notes IS NOT NULL",
-			consts.StyleChatGPT, since.UTC().Add(-24*time.Hour), []string{consts.StatusSuccess, consts.StatusError}).Rows()
+		Where("bridge_notes IS NOT NULL").Rows()
 	if err != nil {
 		return stats, err
 	}
@@ -72,23 +67,25 @@ func ChatGPTFastStats(ctx context.Context, authorizedAt, now time.Time) (FastSta
 		if !requested && !slices.Contains(notes, "tier_request_default") {
 			continue
 		}
+		standardTier := slices.Contains(notes, "tier_actual_default")
 		stats.Requests++
 		if requested {
 			stats.FastRequests++
 			// A fallback attempt may itself fail or omit the actual tier.
-			if slices.Contains(notes, "tier_actual_default") {
+			if standardTier {
 				stats.Downgraded++
 			}
 		}
 		if slices.Contains(notes, "tier_actual_fast") {
 			stats.FastTokens += max(0, tokens)
-			if requested && status == consts.StatusSuccess {
+			if status != consts.StatusSuccess {
+				continue
+			}
+			if requested {
 				stats.Verified++
 			}
-			if status == consts.StatusSuccess {
-				fast.add(first, tps)
-			}
-		} else if status == consts.StatusSuccess && slices.Contains(notes, "tier_actual_default") {
+			fast.add(first, tps)
+		} else if status == consts.StatusSuccess && standardTier {
 			standard.add(first, tps)
 		}
 	}

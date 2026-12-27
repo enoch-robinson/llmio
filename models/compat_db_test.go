@@ -5,10 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,8 +74,7 @@ func TestUpgradeFromReleaseDB(t *testing.T) {
 	}
 
 	// 2. 用当前代码升级它。Init 会自己开新连接并写包级 DB。
-	Init(context.Background(), path)
-	closeCurrentDBOnCleanup(t)
+	initModelAt(t, path)
 
 	// 3. 升级结果断言
 	compatAssertIntegrity(t, tag, DB)
@@ -83,8 +83,7 @@ func TestUpgradeFromReleaseDB(t *testing.T) {
 	upgraded := compatReadSchema(t, DB)
 
 	// 4. 二次 Init 必须幂等：同一个库再启动一次不该改动任何数据
-	closeCurrentDB(t)
-	Init(context.Background(), path)
+	restartModelAt(t, path)
 	again := compatSnapshotDB(t, DB)
 	if !reflect.DeepEqual(after, again) {
 		t.Errorf("[%s] 二次启动改动了数据（Init 必须幂等）：\n%s", tag, strings.Join(compatDiffSnapshots(after, again, 8), "\n"))
@@ -111,8 +110,7 @@ func TestUpgradeFromReleaseDB(t *testing.T) {
 	}
 
 	// 6. 结构必须收敛到当前代码：对照同一个版本/同一份代码新建的空库
-	closeCurrentDB(t)
-	Init(context.Background(), filepath.Join(work, "fresh.db"))
+	restartModelAt(t, filepath.Join(work, "fresh.db"))
 	fresh := compatReadSchema(t, DB)
 	compatAssertSchemaConverged(t, tag, fresh, upgraded)
 
@@ -121,7 +119,6 @@ func TestUpgradeFromReleaseDB(t *testing.T) {
 		tag, len(before.Tables), before.rowCount(), len(after.Tables), after.rowCount(), len(legacyColumns), legacyColumns)
 }
 
-// compatCopyFile 复制库文件（连 -wal/-shm 一起，避免复制出半截事务）。
 func compatCopyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -139,29 +136,17 @@ func compatCopyFile(src, dst string) error {
 	return out.Close()
 }
 
-// ---------------------------------------------------------------------------
-// 表结构读取
-// ---------------------------------------------------------------------------
-
 type compatColumnInfo struct {
 	Name    string `gorm:"column:name"`
 	Type    string `gorm:"column:type"`
-	NotNull int    `gorm:"column:notnull"`
+	Default string `gorm:"column:dflt_value"`
 	PK      int    `gorm:"column:pk"`
 }
 
 type compatIndexInfo struct {
-	Seq     int    `gorm:"column:seq"`
-	Name    string `gorm:"column:name"`
-	Unique  int    `gorm:"column:unique"`
-	Origin  string `gorm:"column:origin"`
-	Partial int    `gorm:"column:partial"`
-}
-
-type compatIndexColumn struct {
-	Seqno int    `gorm:"column:seqno"`
-	Cid   int    `gorm:"column:cid"`
-	Name  string `gorm:"column:name"`
+	Name   string `gorm:"column:name"`
+	Unique int    `gorm:"column:unique"`
+	Origin string `gorm:"column:origin"`
 }
 
 // compatQuote 给标识符加双引号。
@@ -215,14 +200,7 @@ func compatReadSchema(t *testing.T, db *gorm.DB) compatSchema {
 			if index.Origin == "pk" {
 				continue
 			}
-			var idxCols []compatIndexColumn
-			if err := db.Raw("PRAGMA index_info(" + compatQuote(index.Name) + ")").Scan(&idxCols).Error; err != nil {
-				t.Fatalf("读索引 %s 的列失败：%v", index.Name, err)
-			}
-			parts := make([]string, 0, len(idxCols))
-			for _, c := range idxCols {
-				parts = append(parts, c.Name)
-			}
+			parts := indexColumns(t, db, index.Name)
 			signature := table + "(" + strings.Join(parts, ",") + ") unique=" + strconv.Itoa(index.Unique)
 			schema.Indexes[signature] = index.Name
 		}
@@ -249,10 +227,6 @@ func compatAffinity(declared string) string {
 		return "NUMERIC"
 	}
 }
-
-// ---------------------------------------------------------------------------
-// 塞数据
-// ---------------------------------------------------------------------------
 
 // compatSeedRows 按库里的实际列往每张表塞两行。
 //
@@ -330,10 +304,6 @@ func compatSeedValue(table string, col compatColumnInfo, row int) any {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 快照与比对
-// ---------------------------------------------------------------------------
-
 type compatTableSnapshot struct {
 	Columns []string
 	Rows    map[int64]map[string]string
@@ -357,13 +327,18 @@ func (s compatSnapshot) rowCount() int {
 // 而且模型读会按当前类型的解析规则重新编码一遍，掩盖掉存储层的差异。
 func compatSnapshotDB(t *testing.T, db *gorm.DB) compatSnapshot {
 	t.Helper()
+	return snapshotTables(t, db, compatTableNames(t, db), compatCanon)
+}
+
+func snapshotTables(t *testing.T, db *gorm.DB, tables []string, encode func(any) string) compatSnapshot {
+	t.Helper()
 	snap := compatSnapshot{Tables: map[string]*compatTableSnapshot{}}
 
 	sqlDB, err := db.DB()
 	if err != nil {
 		t.Fatalf("取连接失败：%v", err)
 	}
-	for _, table := range compatTableNames(t, db) {
+	for _, table := range tables {
 		cols := compatColumns(t, db, table)
 		names := make([]string, 0, len(cols))
 		quoted := make([]string, 0, len(cols)+1)
@@ -373,37 +348,29 @@ func compatSnapshotDB(t *testing.T, db *gorm.DB) compatSnapshot {
 		}
 		quoted = append(quoted, compatQuote("rowid"))
 
-		rows, err := sqlDB.Query("SELECT " + strings.Join(quoted, ", ") + " FROM " + compatQuote(table) + " ORDER BY rowid")
+		query := "SELECT " + strings.Join(quoted, ", ") + " FROM " + compatQuote(table) + " ORDER BY rowid"
+		tableSnap := &compatTableSnapshot{Columns: names, Rows: map[int64]map[string]string{}}
+		vals := make([]any, len(quoted))
+		ptrs := make([]any, len(vals))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		rows, err := sqlDB.Query(query)
 		if err != nil {
 			t.Fatalf("快照 %s 失败：%v", table, err)
 		}
-		tableSnap := &compatTableSnapshot{Columns: names, Rows: map[int64]map[string]string{}}
-		for rows.Next() {
-			vals := make([]any, len(quoted))
-			ptrs := make([]any, len(vals))
-			for i := range vals {
-				ptrs[i] = &vals[i]
-			}
-			if err := rows.Scan(ptrs...); err != nil {
-				rows.Close()
-				t.Fatalf("读 %s 的行失败：%v", table, err)
-			}
+		for row := range walkRows(t, rows, query) {
+			scanRow(t, row, ptrs...)
 			rowid, ok := vals[len(vals)-1].(int64)
 			if !ok {
-				rows.Close()
 				t.Fatalf("表 %s 的 rowid 不是 int64：%T", table, vals[len(vals)-1])
 			}
 			values := make(map[string]string, len(names))
 			for i, name := range names {
-				values[name] = compatCanon(vals[i])
+				values[name] = encode(vals[i])
 			}
 			tableSnap.Rows[rowid] = values
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			t.Fatalf("遍历 %s 失败：%v", table, err)
-		}
-		rows.Close()
 		snap.Tables[table] = tableSnap
 	}
 	return snap
@@ -453,21 +420,15 @@ func compatAssertIntegrity(t *testing.T, tag string, db *gorm.DB) {
 // compatAssertRowsPreserved 断言旧库的行与值都还在。
 func compatAssertRowsPreserved(t *testing.T, tag string, before, after compatSnapshot) {
 	t.Helper()
-	droppedColumns := map[string]bool{}
-	for _, table := range sortedCompatTables(before) {
+	for _, table := range slices.Sorted(maps.Keys(before.Tables)) {
 		want := before.Tables[table]
 		got, ok := after.Tables[table]
 		if !ok {
 			t.Errorf("[%s] 升级后表 %s 消失了", tag, table)
 			continue
 		}
-		gotColumns := map[string]bool{}
-		for _, col := range got.Columns {
-			gotColumns[col] = true
-		}
 		for _, col := range want.Columns {
-			if !gotColumns[col] && !droppedColumns[table+"."+col] {
-				droppedColumns[table+"."+col] = true
+			if !slices.Contains(got.Columns, col) {
 				t.Errorf("[%s] 升级删掉了列 %s.%s（老列必须留在表上）", tag, table, col)
 			}
 		}
@@ -478,10 +439,7 @@ func compatAssertRowsPreserved(t *testing.T, tag string, before, after compatSna
 				continue
 			}
 			for _, col := range want.Columns {
-				wantVal, ok := wantRow[col]
-				if !ok {
-					continue // 列已被删除，上面报过了
-				}
+				wantVal := wantRow[col]
 				// NULL 与空串是兼容回填的合法改写对象（status NULL → true、
 				// strategy '' → 默认值……），只有非空值才必须原样保留。
 				if wantVal == "<NULL>" || wantVal == "" {
@@ -504,25 +462,14 @@ func compatAssertRowsPreserved(t *testing.T, tag string, before, after compatSna
 // compatAssertSchemaConverged 断言升级后的结构覆盖了当前代码需要的全部列与索引。
 func compatAssertSchemaConverged(t *testing.T, tag string, fresh, upgraded compatSchema) {
 	t.Helper()
-	tables := make([]string, 0, len(fresh.Tables))
-	for table := range fresh.Tables {
-		tables = append(tables, table)
-	}
-	sort.Strings(tables)
-
-	for _, table := range tables {
+	for _, table := range slices.Sorted(maps.Keys(fresh.Tables)) {
 		wantColumns := fresh.Tables[table]
 		gotColumns, ok := upgraded.Tables[table]
 		if !ok {
 			t.Errorf("[%s] 升级后缺表 %s", tag, table)
 			continue
 		}
-		columns := make([]string, 0, len(wantColumns))
-		for col := range wantColumns {
-			columns = append(columns, col)
-		}
-		sort.Strings(columns)
-		for _, col := range columns {
+		for _, col := range slices.Sorted(maps.Keys(wantColumns)) {
 			gotType, ok := gotColumns[col]
 			if !ok {
 				t.Errorf("[%s] 升级后表 %s 缺列 %s（AutoMigrate 没补上）", tag, table, col)
@@ -534,12 +481,7 @@ func compatAssertSchemaConverged(t *testing.T, tag string, fresh, upgraded compa
 		}
 	}
 
-	indexes := make([]string, 0, len(fresh.Indexes))
-	for signature := range fresh.Indexes {
-		indexes = append(indexes, signature)
-	}
-	sort.Strings(indexes)
-	for _, signature := range indexes {
+	for _, signature := range slices.Sorted(maps.Keys(fresh.Indexes)) {
 		if _, ok := upgraded.Indexes[signature]; !ok {
 			t.Errorf("[%s] 升级后缺索引 %s（期望 %s）", tag, fresh.Indexes[signature], signature)
 		}
@@ -563,23 +505,14 @@ func compatLegacyOnlyColumns(before compatSnapshot, fresh compatSchema) []string
 			}
 		}
 	}
-	sort.Strings(cols)
+	slices.Sort(cols)
 	return cols
-}
-
-func sortedCompatTables(snap compatSnapshot) []string {
-	tables := make([]string, 0, len(snap.Tables))
-	for table := range snap.Tables {
-		tables = append(tables, table)
-	}
-	sort.Strings(tables)
-	return tables
 }
 
 // compatDiffSnapshots 给出两份快照前 limit 处差异，失败信息才定位得到。
 func compatDiffSnapshots(want, got compatSnapshot, limit int) []string {
 	var diffs []string
-	for _, table := range sortedCompatTables(want) {
+	for _, table := range slices.Sorted(maps.Keys(want.Tables)) {
 		if len(diffs) >= limit {
 			break
 		}

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -25,7 +24,7 @@ func TestPrivacyUsageProtectedSSE(t *testing.T) {
 		{"multiline CRLF", "\r\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\ndata: \"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n", 4, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				tag := gjson.GetBytes(raw, "messages.0.content").Str
 				if !strings.HasPrefix(tag, privacy.Prefix) || strings.Contains(string(raw), sampleAddress) {
@@ -37,8 +36,7 @@ func TestPrivacyUsageProtectedSSE(t *testing.T) {
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
 				}
-			}))
-			defer up.Close()
+			})
 			cfg := setupPrivacy(t, up.URL)
 			publish(t, cfg)
 			w := gatewayRequest(ChatCompletionsHandler, strings.Replace(sampleChat, `"model"`, `"stream":true,"model"`, 1))

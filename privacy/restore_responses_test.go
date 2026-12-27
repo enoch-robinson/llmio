@@ -1,7 +1,6 @@
 package privacy
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -70,18 +69,11 @@ func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 		wantKinds[i] = event.kind
 		fmt.Fprintf(&input, "event: %s\ndata: %s\n\n", event.kind, event.data)
 	}
-	var out bytes.Buffer
-	stream := plan.Stream(&out)
-	if _, err := stream.Write([]byte(input.String())); err != nil {
-		t.Fatalf("stream write: %v", err)
+	out := terminalStream(t, plan, input.String())
+	if strings.Contains(out, Prefix) {
+		t.Fatalf("restored stream still has mask tag: %s", out)
 	}
-	if err := stream.Finish(); err != nil {
-		t.Fatalf("stream finish: %v", err)
-	}
-	if strings.Contains(out.String(), Prefix) {
-		t.Fatalf("restored stream still has mask tag: %s", out.String())
-	}
-	got := parseResponsesSSE(t, out.String())
+	got := parseResponsesSSE(t, out)
 	kinds := make([]string, len(got))
 	for i, root := range got {
 		kinds[i] = root.Get("type").Str
@@ -154,10 +146,7 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		return fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q,"arguments":%s}`, callID, tool, quote(args))
 	}
 	run := func(plan *Plan, events ...string) (string, error) {
-		out, _, err := runSSE(plan, func(s *Stream) error {
-			_, err := s.Write([]byte("data: " + strings.Join(events, "\n\ndata: ") + "\n\n"))
-			return err
-		})
+		out, _, err := runSSE(plan, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n")
 		return out, err
 	}
 	argsOf := func(tag string) string { return fmt.Sprintf(`{"address":%q}`, tag) }
@@ -167,9 +156,7 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		plan, tag := setup(t)
 		args := argsOf(tag)
 		out, err := run(plan, added, delta(args), delta(" \n\t"), done(args))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		frames := parseResponsesSSE(t, out)
 		want := argsOf(email)
 		got := frames[1].Get("delta").Str + frames[2].Get("delta").Str

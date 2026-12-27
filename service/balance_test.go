@@ -104,6 +104,33 @@ func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *mode
 	}, NewBridgeNotes())
 }
 
+func chatOK(t *testing.T, style string, before Before, meta ProvidersWithMeta) (*http.Response, *models.ChatLog) {
+	t.Helper()
+	res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	requireNoError(t, err)
+	t.Cleanup(func() {
+		res.Body.Close()
+		cancel(nil)
+		AbandonLog(id)
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", res.StatusCode)
+	}
+	return res, log
+}
+
+func chatFailureForTest(t *testing.T, ctx context.Context, before Before, meta ProvidersWithMeta) error {
+	t.Helper()
+	res, _, id, cancel, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil {
+		res.Body.Close()
+		cancel(nil)
+		AbandonLog(id)
+		t.Fatal("expected failure")
+	}
+	return err
+}
+
 func TestBalanceChatPoolWeights(t *testing.T) {
 	setupBalanceTestDB(t)
 	cases := []struct {
@@ -165,6 +192,42 @@ func TestBalanceChatPoolWeights(t *testing.T) {
 	}
 }
 
+func TestBalanceChatMixedReplay(t *testing.T) {
+	setupBalanceTestDB(t)
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		fallback bool
+	}{
+		{"explicit rejection", 503, `{"error":"busy"}`, true},
+		{"possible output", 503, `{"error":"busy","usage":{}}`, false},
+		{"ambiguous rate limit", 429, `partial output`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary, calls := newUpstream(t, tc.status, tc.body)
+			backup, alt := newUpstream(t, 200, `{}`)
+			meta := balanceTestMeta(primary.URL, backup.URL)
+			meta.mixed = true
+			before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
+			if tc.fallback {
+				_, log := chatOK(t, consts.StyleOpenAI, before, meta)
+				if !log.Backup || log.Retry != 1 || atomic.LoadInt32(alt) != 1 {
+					t.Fatalf("unexpected fallback: %+v", log)
+				}
+			} else {
+				err := chatFailureForTest(t, t.Context(), before, meta)
+				if !strings.Contains(err.Error(), "ambiguous upstream response") || atomic.LoadInt32(alt) != 0 {
+					t.Fatalf("unexpected replay or error: %v", err)
+				}
+			}
+			if n := atomic.LoadInt32(calls); n != 1 {
+				t.Fatalf("primary received %d POSTs", n)
+			}
+		})
+	}
+}
+
 func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
 	setupBalanceTestDB(t)
 	old := chatgpt.Default
@@ -188,7 +251,7 @@ func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
 				meta.WeightItems = nil
 			}
 			before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
-			_, _, _, _, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+			err := chatFailureForTest(t, ctx, before, meta)
 			if !tc.withAPI {
 				if !errors.Is(err, chatgpt.ErrUnavailable) || atomic.LoadInt32(calls) != 0 {
 					t.Fatalf("expected local bind rejection: %v", err)
@@ -206,9 +269,7 @@ func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
 func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 	setupBalanceTestDB(t)
 	model := models.Model{Name: "weights", PreferDirect: new(true)}
-	if err := models.DB.Create(&model).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Create(&model).Error)
 	var eligible uint
 	for _, tc := range []struct {
 		style  string
@@ -220,22 +281,16 @@ func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 		{consts.StyleAnthropic, 4, true},
 	} {
 		p := models.Provider{Name: tc.style, Type: tc.style, Config: `{}`}
-		if err := models.DB.Create(&p).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&p).Error)
 		link := models.ModelWithProvider{ModelID: model.ID, ProviderID: p.ID, Weight: tc.weight, Status: new(true), Backup: &tc.backup}
-		if err := models.DB.Create(&link).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Create(&link).Error)
 		if tc.weight > 0 {
 			eligible = link.ID
 		}
 	}
 	check := func(meta *ProvidersWithMeta, err error) {
 		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		if meta.mixed || len(meta.ModelWithProviderMap) != 1 || len(meta.ProviderMap) != 1 || len(meta.WeightItems) != 0 || len(meta.BackupWeightItems) != 1 || meta.BackupWeightItems[eligible] != 4 {
 			t.Fatalf("unexpected pools: primary=%v backup=%v mixed=%t", meta.WeightItems, meta.BackupWeightItems, meta.mixed)
 		}
@@ -247,16 +302,8 @@ func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 	check(loadProvidersWithMeta(t.Context(), modelRouteCacheKey{style: consts.StyleOpenAI, model: model.Name, unfiltered: true}))
 }
 
-// 请求开始时定下的事实（路由、备用标记、计价快照）必须原样活到日志页。
-//
-// 旧实现的危险点是"先 insert 一条 running，再用 processer 返回的空壳 log 做
-// UPDATE"——全靠 GORM「跳过零值字段」的语义才没把 Backup 擦成 false。
-// 现在整条记录在请求结束时一次写出，这些字段来自 BeginLog 时登记的快照，
-// 结构上就不存在"被空壳覆盖"的可能。这条测试守的是那条链路。
 func TestRecordLogPreservesBackupFlag(t *testing.T) {
 	setupBalanceTestDB(t)
-	ctx := context.Background()
-
 	logId, err := BeginLog(models.ChatLog{
 		ID:           mustLogID(t),
 		Name:         "test-model",
@@ -270,26 +317,10 @@ func TestRecordLogPreservesBackupFlag(t *testing.T) {
 	processer := func(_ context.Context, _ io.Reader, _ bool, _ time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
 		return &models.ChatLog{FirstChunkTime: time.Second, Size: 7}, &models.OutputUnion{}, nil
 	}
-	RecordLog(ctx, time.Now(), io.NopCloser(strings.NewReader("data")), processer, logId, Before{}, false, NewBridgeNotes())
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("等待日志落库: %v", err)
-	}
-
-	got, err := gorm.G[models.ChatLog](models.DB).Where("id = ?", logId).First(ctx)
-	if err != nil {
-		t.Fatalf("回查日志失败: %v", err)
-	}
-	if !got.Backup {
-		t.Error("Backup 丢了：请求开始时的事实必须原样落库")
-	}
-	if got.ProviderName != "backup-provider" {
-		t.Errorf("ProviderName = %q, want backup-provider", got.ProviderName)
-	}
-	if got.Status != consts.StatusSuccess {
-		t.Errorf("Status = %q, want %q", got.Status, consts.StatusSuccess)
-	}
-	if got.Size != 7 {
-		t.Errorf("Size = %d, want 7", got.Size)
+	RecordLog(t.Context(), time.Now(), io.NopCloser(strings.NewReader("data")), processer, logId, Before{}, false, NewBridgeNotes())
+	got := waitChatLogs(t, "test-model", 1)[0]
+	if got.ID != logId || !got.Backup || got.ProviderName != "backup-provider" || got.Status != consts.StatusSuccess || got.Size != 7 {
+		t.Errorf("路由快照或结算结果不符: %+v", got)
 	}
 }
 
@@ -312,12 +343,14 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 
 	blocked := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := sync.OnceFunc(func() { close(blocked) })
 	models.DB.Callback().Create().Before("gorm:create").Register("test:block_retry_log", func(tx *gorm.DB) {
 		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "ChatLog" {
 			return
 		}
-		once.Do(func() { close(blocked) })
+		started()
 		<-release
 	})
 	t.Cleanup(func() { models.DB.Callback().Create().Remove("test:block_retry_log") })
@@ -348,8 +381,6 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("失败尝试的日志没有进入写库阶段")
 	}
-	close(release)
-	if err := FlushLogWriter(context.Background()); err != nil {
-		t.Fatalf("FlushLogWriter: %v", err)
-	}
+	unblock()
+	waitChatLogs(t, "test-model", 1)
 }

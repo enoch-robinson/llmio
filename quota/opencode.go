@@ -1,9 +1,11 @@
 package quota
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -23,17 +25,6 @@ import (
 //
 // Cookie 里的 `auth=`（Fe26.2**…）不是必需的，且它带签名有效期，
 // 过期后反而会干扰判断，因此默认不发它。
-//
-// 返回结构（节选）：
-//
-//	{
-//	  product: "go", renewalCurrency: "usd",
-//	  access: { startsAt, endsAt,
-//	    meters: {
-//	      fiveHour: { resetsAt, limitMicroCents, usedMicroCents },
-//	      week:     { resetsAt, limitMicroCents, usedMicroCents },
-//	      month:    { resetsAt, limitMicroCents, usedMicroCents }
-//	    } } }
 //
 // 金额单位是 microCents（微分）：1 USD = 100 分 = 1e8 microCents。
 
@@ -60,9 +51,6 @@ var uuidRe = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 //	③ 裸 uuid                → 补上 st_ 前缀
 func opencodeSessionValue(v string) string {
 	s := strings.TrimSpace(v)
-	if s == "" {
-		return ""
-	}
 	if strings.HasPrefix(s, "st_") {
 		return s
 	}
@@ -80,28 +68,19 @@ func opencodeSessionValue(v string) string {
 // cookie 优先于 session（前者更完整、更可能是自救时贴的整串）。
 func opencodeCookie(cookie, session string) string {
 	raw := strings.TrimSpace(cookie)
-	if raw == "" {
-		if s := opencodeSessionValue(session); s != "" {
-			return "__Host-console_session=" + s
-		}
-		return ""
+	if strings.Contains(raw, "=") {
+		return raw
 	}
-	// 不含 "=" 说明给的是裸 token 而不是整条 Cookie
-	if !strings.Contains(raw, "=") {
-		return "__Host-console_session=" + opencodeSessionValue(raw)
+	if value := opencodeSessionValue(cmp.Or(raw, session)); value != "" {
+		return "__Host-console_session=" + value
 	}
-	return raw
+	return ""
 }
 
-// opencodeMeterMeta 三个额度窗口的展示元信息。顺序固定 5h → 周 → 月。
-var opencodeMeterMeta = []struct {
-	Key    string
-	Label  string
-	Window Window
-}{
-	{"fiveHour", "5 小时限额", Window5h},
-	{"week", "每周限额", WindowWeek},
-	{"month", "每月限额", WindowMonth},
+var opencodeMeterMeta = []meterWindow{
+	{"fiveHour", Window5h},
+	{"week", WindowWeek},
+	{"month", WindowMonth},
 }
 
 // microToUSD 把 microCents 换算成 USD，保留 6 位小数。
@@ -115,15 +94,8 @@ func microToUSD(v any) *float64 {
 	}
 	r := *n / microCentsPerUSD
 	// 手动截到 6 位，避免浮点尾数噪音进到展示文本里
-	r = float64(int64(r*1e6+sign(r)*0.5)) / 1e6
+	r = float64(int64(r*1e6+math.Copysign(0.5, r))) / 1e6
 	return &r
-}
-
-func sign(f float64) float64 {
-	if f < 0 {
-		return -1
-	}
-	return 1
 }
 
 // runOpencode 执行 opencode 取数。
@@ -135,20 +107,8 @@ func runOpencode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
 	}
 	org := strings.TrimSpace(cfg.Env["OPENCODE_ORG_ID"])
 
-	timeout := 20 * time.Second
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
-	if timeout < time.Second {
-		timeout = time.Second
-	}
-
-	path := cfg.Path
-	if path == "" {
-		path = "/console/api/go/status"
-	}
-	u := joinURL(base, path, nil)
-
+	timeout := max(time.Second, httpTimeout(cfg.TimeoutMs))
+	u := joinURL(base, cfg.Path, nil)
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("构造请求失败: %w", err)
@@ -161,10 +121,9 @@ func runOpencode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
 		req.Header.Set("x-org-id", org)
 	}
 
-	client := &http.Client{Timeout: timeout}
-	res, err := client.Do(req)
+	res, err := sendRequest(req, nil, timeout)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %w", err)
+		return nil, err
 	}
 	defer res.Body.Close()
 
@@ -212,15 +171,9 @@ func opencodeStatusHint(status int, hasOrg bool) string {
 // opencodeMeta 提取订阅周期等元信息。
 func opencodeMeta(data map[string]any) map[string]any {
 	product := toStr(data["product"])
-	currency := strings.ToUpper(toStr(data["renewalCurrency"]))
-	if currency == "" {
-		currency = "USD"
-	}
-	var endsAt any
-	if access, ok := data["access"].(map[string]any); ok {
-		endsAt = access["endsAt"]
-	}
-	return map[string]any{"product": product, "currency": currency, "periodEndsAt": endsAt}
+	currency := cmp.Or(strings.ToUpper(toStr(data["renewalCurrency"])), "USD")
+	access, _ := data["access"].(map[string]any)
+	return map[string]any{"product": product, "currency": currency, "periodEndsAt": access["endsAt"]}
 }
 
 // opencodeBuildItems 把 access.meters 转成契约行。
@@ -236,32 +189,15 @@ func opencodeBuildItems(data map[string]any) ([]map[string]any, error) {
 
 	out := []map[string]any{}
 	for _, meta := range opencodeMeterMeta {
-		m, ok := meters[meta.Key].(map[string]any)
-		if !ok {
+		m, _ := meters[meta.key].(map[string]any)
+		row := meta.row(microToUSD(m["usedMicroCents"]), microToUSD(m["limitMicroCents"]))
+		if row == nil {
 			continue
 		}
-		used := microToUSD(m["usedMicroCents"])
-		total := microToUSD(m["limitMicroCents"])
-		if used == nil && total == nil {
-			continue
-		}
-		row := map[string]any{
-			"id":      meta.Key,
-			"label":   meta.Label,
-			"unit":    string(UnitUSD),
-			"window":  meta.Window,
-			"resetAt": m["resetsAt"],
-			// 用更精确的金额展示，避免小额被四舍五入成 0.00
-			"format": "{used:4} / {total:2} USD",
-		}
-		// 必须写**解引用后的 float64**：契约的 toFloat 只认数值本体，
-		// 放 *float64 进去会被当成不可识别的类型，整条被丢弃。
-		if used != nil {
-			row["used"] = *used
-		}
-		if total != nil {
-			row["total"] = *total
-		}
+		row["unit"] = string(UnitUSD)
+		row["window"] = meta.window
+		row["resetAt"] = m["resetsAt"]
+		row["format"] = "{used:4} / {total:2} USD"
 		out = append(out, row)
 	}
 	if len(out) == 0 {

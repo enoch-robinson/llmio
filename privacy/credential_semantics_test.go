@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"maps"
 	"strings"
 	"testing"
@@ -14,13 +13,10 @@ func TestCredentialAssignmentSemantics(t *testing.T) {
 	for _, mode := range []string{"observe", "enforce"} {
 		cfg := policy()
 		cfg.Mode = mode
-		e, err := Compile(Config{
+		e := mustCompile(t, Config{
 			Policies: []Policy{cfg}, RetentionDays: 30,
 			Audit: AuditSettings{Level: "details", Days: 1},
 		}, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
 		for _, tc := range []struct{ name, text, sensitive string }{
 			{"labels", `"Hide access token": "Show access token"`, ""},
 			{"other labels", `"Reveal account password": "Conceal account password"`, ""},
@@ -67,14 +63,9 @@ func TestCredentialAssignmentSemantics(t *testing.T) {
 				if tc.sensitive != "" {
 					text = `password = "` + tc.sensitive + `"`
 				}
-				raw, err := json.Marshal(map[string]any{"messages": []map[string]string{{"role": "tool", "content": text}}})
-				if err != nil {
-					t.Fatal(err)
-				}
+				raw := mustJSON(t, map[string]any{"messages": []map[string]string{{"role": "tool", "content": text}}})
 				out, err := p.Inspect(t.Context(), raw)
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, err)
 				if tc.sensitive == "" {
 					if len(p.Counts) != 0 || p.trail != nil || !bytes.Equal(raw, out) {
 						t.Errorf("unexpected detection: %v", p.Counts)
@@ -111,13 +102,10 @@ func TestCredentialSourceComparisons(t *testing.T) {
 	for _, mode := range []string{"observe", "enforce"} {
 		cfg := policy()
 		cfg.Mode = mode
-		e, err := Compile(Config{
+		e := mustCompile(t, Config{
 			Policies: []Policy{cfg}, RetentionDays: 30,
 			Audit: AuditSettings{Level: "details", Days: 1},
 		}, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
 		for _, tc := range []struct {
 			name      string
 			text      string
@@ -204,9 +192,7 @@ func TestCredentialQuotedBearer(t *testing.T) {
 		p := e.Match(1, "m")
 		raw := []byte(`{"messages":[{"role":"tool","authorization":"Bearer ` + secret + `"}]}`)
 		out, err := p.Inspect(t.Context(), raw)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		if p.Counts["SECRET"] != 1 || p.Counts["TOKEN"] != 1 || len(p.Counts) != 2 {
 			t.Errorf("%s: want one SECRET and one TOKEN, got %v", mode, p.Counts)
 		}
@@ -229,10 +215,7 @@ func TestCredentialQuotedBearer(t *testing.T) {
 	cfg := policy()
 	cfg.Allow = map[string][]string{"SECRET": {"Bearer " + secret}}
 	cfg.Actions = map[string]Action{"SECRET": {Action: "block"}, "TOKEN": {Action: "block"}}
-	e, err := Compile(Config{Policies: []Policy{cfg}, RetentionDays: 30}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := engineFor(t, cfg)
 	raw := []byte(`{"messages":[{"role":"tool","authorization":"Bearer ` + secret + `"}]}`)
 	if _, err := e.Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
 		t.Errorf("allowed full value disabled inner credential protection: %v", err)
@@ -241,10 +224,7 @@ func TestCredentialQuotedBearer(t *testing.T) {
 	// The independent TOKEN detector remains authoritative.
 	cfg = policy()
 	cfg.Actions = map[string]Action{"TOKEN": {Action: "block"}, "SECRET": {Action: "warn"}}
-	e, err = Compile(Config{Policies: []Policy{cfg}, RetentionDays: 30}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e = engineFor(t, cfg)
 	if _, err := e.Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
 		t.Errorf("quoted Bearer lost independent TOKEN blocking: %v", err)
 	}

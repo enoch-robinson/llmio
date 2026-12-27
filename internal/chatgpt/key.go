@@ -47,11 +47,8 @@ func hasCredentialRecord(db *gorm.DB) (bool, error) {
 func ensureAutoKey(dir string, encryptedExists bool) ([]byte, error) {
 	path := filepath.Join(dir, credentialKeyFile)
 	raw, err := loadAutoKey(path)
-	if err == nil {
-		return raw, nil
-	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return raw, err
 	}
 	if encryptedExists {
 		return nil, errors.New("missing ChatGPT key file for existing encrypted credentials")
@@ -61,10 +58,7 @@ func ensureAutoKey(dir string, encryptedExists bool) ([]byte, error) {
 		return nil, errors.New("cannot generate ChatGPT key")
 	}
 	content := []byte(base64.StdEncoding.EncodeToString(raw))
-	if err := createKeyFile(dir, path, content); err != nil {
-		if errors.Is(err, errKeyExists) {
-			return loadAutoKey(path)
-		}
+	if err := createKeyFile(dir, path, content); err != nil && !errors.Is(err, errKeyExists) {
 		return nil, err
 	}
 	return loadAutoKey(path)

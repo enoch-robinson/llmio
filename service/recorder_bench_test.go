@@ -23,19 +23,7 @@ func benchRecorderDB(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := db.AutoMigrate(&models.ChatLog{}, &models.ChatIO{}); err != nil {
-		b.Fatal(err)
-	}
-	prev := models.DB
-	models.DB = db
-	resetRecorderForTest()
-	b.Cleanup(func() {
-		models.DB = prev
-		resetRecorderForTest()
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	installRecorderDB(b, db)
 }
 
 // Begin 只做内存登记：这是客户端开始收流前唯一会执行到的那一段。

@@ -20,7 +20,7 @@ var hanName = regexp.MustCompile(`^\p{Han}{2,4}$`)
 
 func (s *scanner) chineseIdentifiers(r *ruleScan, key string) {
 	text := r.text
-	if !s.indexed && len(text) <= 64 {
+	if len(text) <= 64 {
 		v := strings.TrimSpace(text)
 		if v != "" {
 			a := strings.Index(text, v)
@@ -30,16 +30,10 @@ func (s *scanner) chineseIdentifiers(r *ruleScan, key string) {
 	if s.err != nil || len(text) < 12 {
 		return
 	}
-	if (r.flags&flagUnicode == 0 || !has(text, "姓名", "联系人", "聯絡人", "收件人", "收货人", "收貨人", "车牌", "車牌", "信用代码", "信用代碼")) && !(len(text) >= 22 && r.hinted(&usccHint)) {
+	if !has(text, "姓名", "联系人", "聯絡人", "收件人", "收货人", "收貨人", "车牌", "車牌", "信用代码", "信用代碼") && !(len(text) >= 22 && r.hinted(&usccHint)) {
 		return
 	}
-	remaining := 4097 - s.count
-	pairs := labelledCN.FindAllStringSubmatchIndex(text, remaining)
-	if len(pairs) >= remaining {
-		s.err = Limit
-		return
-	}
-	for _, pair := range pairs {
+	for _, pair := range s.submatches(labelledCN, text) {
 		a, b := pair[6], pair[7]
 		if b < len(text) {
 			c, _ := utf8.DecodeRuneInString(text[b:])
@@ -64,7 +58,7 @@ func (s *scanner) chineseValue(r *ruleScan, key string, a, b int) {
 	var kind, rule string
 	switch key {
 	case "姓名", "真实姓名", "真實姓名", "联系人", "聯絡人", "收件人", "收货人", "收貨人", "real_name", "full_name":
-		if !s.includesPersonal(r.policy, "PERSON") || !hanName.MatchString(v) || nonPerson.MatchString(v) || has(v, "请输入", "請輸入", "未填", "未知", "测试", "測試", "示例", "项目组", "項目組", "匿名", "不详", "不詳", "姓名", "公司", "部门", "部門") {
+		if !hanName.MatchString(v) || nonPerson.MatchString(v) || has(v, "请输入", "請輸入", "未填", "未知", "测试", "測試", "示例", "项目组", "項目組", "匿名", "不详", "不詳", "姓名", "公司", "部门", "部門") {
 			return
 		}
 		kind, rule = "PERSON", "cn_name"

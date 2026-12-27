@@ -32,16 +32,7 @@ func TestPrivacyLogCredentials(t *testing.T) {
 	} {
 		cfg := policy()
 		cfg.UnlabeledCredentials = tc.opt
-		e := engineFor(t, cfg)
-		cfg.Actions = map[string]Action{tc.kind: {Action: "block"}}
-		block := engineFor(t, cfg)
-		for _, n := range []int{0, 4096, 4097} {
-			start := strings.Repeat(" ", n) + tc.before
-			raw := contextPayload(t, start+tc.value+tc.after)
-			p := e.Match(1, "m")
-			checkCredentialDisplay(t, p, start+tc.value+tc.after, tc.value, tc.kind)
-			checkCredentialRequestUnchanged(t, block.Match(1, "m"), raw)
-		}
+		checkDisplayOnlyCredential(t, cfg, tc.before, tc.value, tc.after, tc.kind)
 	}
 }
 
@@ -55,11 +46,7 @@ func TestPrivacyLogCredentialNegatives(t *testing.T) {
 			texts = append(texts, "key="+logHex)
 		}
 		for _, s := range texts {
-			checkCredentialDisplay(t, e.Match(1, "m"), s, "", "")
-			raw := contextPayload(t, s)
-			if out := inspect(t, e.Match(1, "m"), string(raw)); !bytes.Equal(raw, out) {
-				t.Errorf("unexpected mask %q (opt=%v)", s, opt)
-			}
+			checkCredentialNegative(t, e, s)
 		}
 	}
 }
@@ -74,7 +61,7 @@ func TestPrivacyLogQueryBoundaries(t *testing.T) {
 		text := before + key + "&tag=ok&client_secret=" + logHex + "&ACCESS_KEY=" + signedPairValue + "&reply_to=" + mailbox + "&final=1 HTTP/1.1"
 		raw := contextPayload(t, text)
 		p := engineFor(t, cfg).Match(1, "m")
-		out := credentialProjection(t, p, raw)
+		out := projectJSON(t, p, raw)
 		want := text
 		for _, v := range []string{key, logHex, signedPairValue, mailbox} {
 			want = strings.ReplaceAll(want, v, "[REDACTED]")
@@ -117,7 +104,7 @@ func TestPrivacyLogCredentialFields(t *testing.T) {
 		for _, name := range []string{"key", "BeArEr", "cache_key", "meta"} {
 			p := e.Match(1, "m")
 			raw := `{"` + name + `":"` + logHex + `"}`
-			out := credentialProjection(t, p, []byte(raw))
+			out := projectJSON(t, p, raw)
 			checkCredentialRequestUnchanged(t, p, []byte(raw))
 			expected := name == "BeArEr" || (name == "key" && opt)
 			if bytes.Contains(out, []byte(logHex)) == expected {
@@ -132,7 +119,7 @@ func TestPrivacyLogQueryMultipleMailboxes(t *testing.T) {
 	cfg.UnlabeledCredentials = true
 	p := engineFor(t, cfg).Match(1, "m")
 	text := "GET /v2?notify=ops@company.test&ref=ghp_mYk9rZnuQ9&next=qa+1@company.test&tag=ok HTTP/1.1"
-	out := credentialProjection(t, p, contextPayload(t, text))
+	out := projectJSON(t, p, contextPayload(t, text))
 	for _, v := range []string{"ops@company.test", "ghp_mYk9rZnuQ9", "qa+1@company.test"} {
 		text = strings.Replace(text, v, "[REDACTED]", 1)
 	}

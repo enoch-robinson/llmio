@@ -28,6 +28,7 @@ import {
   MODEL_SORT_KEYS,
   nextModelSort,
   observedOptions,
+  parseCustomRange,
   presetRange,
   shortenLabel,
   statsRowNames,
@@ -39,53 +40,16 @@ import {
   type AnalyticsFilter,
   type ModelSort,
 } from "@/lib/analytics"
-import type { AuthKeyItem, ErrorGroup, GroupStat, StatsResult } from "@/lib/api"
+import { group, statsFixture as statsWith } from "@/routes/analytics-test-fixtures"
+import type { AuthKeyItem, ErrorGroup, GroupStat } from "@/lib/api"
 
 /**
  * 这里钉的是**口径**：时间范围的边界、筛选怎么变成查询串、什么情况下
  * 错误类别不该画条形图。它们写歪了页面照样渲染，只是数字的含义变了。
  */
 
-/** 造一个分组，只覆盖用例关心的字段。 */
-function group(over: Partial<GroupStat> = {}): GroupStat {
-  return {
-    name: "g",
-    total: 1,
-    success: 1,
-    error: 0,
-    running: 0,
-    successRate: 100,
-    prompt: 0,
-    completion: 0,
-    totalTokens: 0,
-    cached: 0,
-    cacheHitRate: 0,
-    avgTps: 0,
-    maxTps: 0,
-    avgFirstChunkMs: 0,
-    p95FirstChunkMs: 0,
-    avgProxyMs: 0,
-    retries: 0,
-    cost: 0,
-    ...over,
-  }
-}
-
 function filter(over: Partial<AnalyticsFilter> = {}): AnalyticsFilter {
   return { ...EMPTY_FILTER, ...over }
-}
-
-/** 只有下钻五个数组的结果，够 dimensionGroups 用。 */
-function statsWith(over: Partial<StatsResult> = {}): StatsResult {
-  return {
-    byModel: [],
-    byProvider: [],
-    byKey: [],
-    byName: [],
-    byUa: [],
-    byModelProvider: [],
-    ...over,
-  } as StatsResult
 }
 
 describe("presetRange", () => {
@@ -154,6 +118,16 @@ describe("自定义范围的输入往返", () => {
 })
 
 describe("customRangeError", () => {
+  it("合法范围保留两端的秒，非法范围没有可查询的时间窗", () => {
+    const from = "2026-09-28T08:00:05"
+    const to = "2026-09-28T08:00:09"
+    expect(parseCustomRange(from, to).span).toEqual({
+      from: new Date(2026, 8, 28, 8, 0, 5).getTime() / 1000,
+      to: new Date(2026, 8, 28, 8, 0, 9).getTime() / 1000,
+    })
+    expect(parseCustomRange(from, "").span).toBeNull()
+    expect(parseCustomRange(to, from).span).toBeNull()
+  })
   it("未填全报 incomplete", () => {
     expect(customRangeError("", "2026-09-30T14:30")).toBe("incomplete")
     expect(customRangeError("2026-09-30T14:30", "")).toBe("incomplete")
@@ -265,11 +239,11 @@ describe("下钻维度", () => {
 
   it("每个维度取到对应的数组", () => {
     const s = statsWith({
-      byModel: [group({ name: "m" })],
-      byProvider: [group({ name: "p" })],
-      byKey: [group({ name: "k" })],
-      byName: [group({ name: "n" })],
-      byUa: [group({ name: "u" })],
+      byModel: [group("m")],
+      byProvider: [group("p")],
+      byKey: [group("k")],
+      byName: [group("n")],
+      byUa: [group("u")],
     })
     expect(dimensionGroups(s, "model")[0].name).toBe("m")
     expect(dimensionGroups(s, "provider")[0].name).toBe("p")
@@ -338,11 +312,11 @@ describe("shortenLabel", () => {
 
 describe("observedOptions", () => {
   it("取分组名，保持服务端给的顺序（按请求数降序）", () => {
-    expect(observedOptions([group({ name: "a" }), group({ name: "b" })])).toEqual(["a", "b"])
+    expect(observedOptions([group("a"), group("b")])).toEqual(["a", "b"])
   })
 
   it("保留服务端填的未知值——它是一个真实分组，不是脏数据", () => {
-    expect(observedOptions([group({ name: "未知" })])).toEqual(["未知"])
+    expect(observedOptions([group("未知")])).toEqual(["未知"])
   })
 
   it("没有分组时为空", () => {
@@ -359,14 +333,14 @@ describe("keyFilterOptions", () => {
 
   it("只保留窗口内出现过的密钥", () => {
     // 选了必然返回空结果的选项是把用户往坑里带。
-    expect(keyFilterOptions([group({ name: "生产" })], keys)).toEqual([
+    expect(keyFilterOptions([group("生产")], keys)).toEqual([
       { value: "3", label: "生产" },
     ])
   })
 
   it("admin 出现时置前，并映射到 id 0", () => {
     // admin 是后端 keyLabel(0) 的固定值（管理台 TOKEN 直连），不在 AuthKey 表里。
-    const out = keyFilterOptions([group({ name: "测试" }), group({ name: "admin" })], keys)
+    const out = keyFilterOptions([group("测试"), group("admin")], keys)
     expect(out).toEqual([
       { value: ADMIN_KEY_ID, label: "admin" },
       { value: "7", label: "测试" },
@@ -374,12 +348,12 @@ describe("keyFilterOptions", () => {
   })
 
   it("没有 admin 时不凭空造出这一项", () => {
-    expect(keyFilterOptions([group({ name: "测试" })], keys).map((o) => o.value)).toEqual(["7"])
+    expect(keyFilterOptions([group("测试")], keys).map((o) => o.value)).toEqual(["7"])
   })
 
   it("匹配不上 id 的观测名被丢掉——构造不出可用的筛选条件", () => {
     // 密钥删除后历史日志仍在，分组名会留下。给一个选了没反应的选项更糟。
-    expect(keyFilterOptions([group({ name: "已删除的密钥" })], keys)).toEqual([])
+    expect(keyFilterOptions([group("已删除的密钥")], keys)).toEqual([])
   })
 
   it("没有任何观测数据时为空", () => {
@@ -513,9 +487,9 @@ describe("模型性能排序", () => {
 
   it("降序把最大读数排在前", () => {
     const gs = [
-      group({ name: "slow", avgTps: 10 }),
-      group({ name: "fast", avgTps: 50 }),
-      group({ name: "mid", avgTps: 30 }),
+      group("slow", { avgTps: 10 }),
+      group("fast", { avgTps: 50 }),
+      group("mid", { avgTps: 30 }),
     ]
     expect(names(gs, { key: "avgTps", dir: "desc" })).toEqual(["fast", "mid", "slow"])
   })
@@ -524,44 +498,44 @@ describe("模型性能排序", () => {
     // 这是本表与普通数字表最要紧的区别：若按升序把小值放前面，
     // avgTps=0 会跑到第一行，读出来就是"这个模型最快"，与事实相反。
     const gs = [
-      group({ name: "slow", avgTps: 10 }),
-      group({ name: "fast", avgTps: 50 }),
-      group({ name: "nosample", avgTps: 0 }),
+      group("slow", { avgTps: 10 }),
+      group("fast", { avgTps: 50 }),
+      group("nosample", { avgTps: 0 }),
     ]
     expect(names(gs, { key: "avgTps", dir: "desc" })).toEqual(["fast", "slow", "nosample"])
     expect(names(gs, { key: "avgTps", dir: "asc" })).toEqual(["slow", "fast", "nosample"])
   })
 
   it("缺值行之间的先后也稳定（按名称），不会随输入顺序跳", () => {
-    const a = group({ name: "z", avgTps: 0 })
-    const b = group({ name: "a", avgTps: 0 })
+    const a = group("z", { avgTps: 0 })
+    const b = group("a", { avgTps: 0 })
     expect(names([a, b], { key: "avgTps", dir: "asc" })).toEqual(["a", "z"])
     expect(names([b, a], { key: "avgTps", dir: "asc" })).toEqual(["a", "z"])
   })
 
   it("缺值与非缺值成对出现时两个方向都被判定（两种入参顺序）", () => {
-    const none = group({ name: "none", avgTps: 0 })
-    const some = group({ name: "some", avgTps: 5 })
+    const none = group("none", { avgTps: 0 })
+    const some = group("some", { avgTps: 5 })
     expect(names([none, some], { key: "avgTps", dir: "desc" })).toEqual(["some", "none"])
     expect(names([some, none], { key: "avgTps", dir: "desc" })).toEqual(["some", "none"])
   })
 
   it("同值时按名称定序，且不改动入参数组", () => {
-    const input = [group({ name: "b", total: 5 }), group({ name: "a", total: 5 })]
+    const input = [group("b", { total: 5 }), group("a", { total: 5 })]
     expect(names(input, { key: "total", dir: "desc" })).toEqual(["a", "b"])
     // 入参来自 props 里的 stats，就地排序会污染页面的数据
     expect(input.map((g) => g.name)).toEqual(["b", "a"])
   })
 
   it("同名时按 0 处理，不抛错", () => {
-    const gs = [group({ name: "same", total: 1 }), group({ name: "same", total: 1 })]
+    const gs = [group("same", { total: 1 }), group("same", { total: 1 })]
     expect(names(gs, { key: "total", dir: "desc" })).toEqual(["same", "same"])
   })
 
   it("任何列都能排（以成本与重试为例）", () => {
     const gs = [
-      group({ name: "cheap", cost: 0.1, retries: 5 }),
-      group({ name: "pricey", cost: 9, retries: 1 }),
+      group("cheap", { cost: 0.1, retries: 5 }),
+      group("pricey", { cost: 9, retries: 1 }),
     ]
     expect(names(gs, { key: "cost", dir: "desc" })).toEqual(["pricey", "cheap"])
     expect(names(gs, { key: "retries", dir: "asc" })).toEqual(["pricey", "cheap"])
@@ -575,10 +549,10 @@ describe("模型性能的呈现维度", () => {
 
   it("每个维度取到对应的数组", () => {
     const stats = statsWith({
-      byModel: [group({ name: "m" })],
-      byProvider: [group({ name: "p" })],
-      byModelProvider: [group({ name: "m · p" })],
-      byProviderModel: [group({ name: "m · p2" })],
+      byModel: [group("m")],
+      byProvider: [group("p")],
+      byModelProvider: [group("m · p")],
+      byProviderModel: [group("m · p2")],
     })
     expect(modelDimensionGroups(stats, "model").map((g) => g.name)).toEqual(["m"])
     expect(modelDimensionGroups(stats, "provider").map((g) => g.name)).toEqual(["p"])
@@ -587,13 +561,12 @@ describe("模型性能的呈现维度", () => {
   })
 })
 
-describe("联合维度的行按请求名归组", () => {
-  /** 一行「请求名 · 提供商」。分量字段是服务端另填的，这里一并给上。
-   *  字段名仍叫 model：JSON 契约未改，见 groupByRequestName 的说明。 */
-  function joint(requestName: string, provider: string, total: number): GroupStat {
-    return group({ name: `${requestName} · ${provider}`, model: requestName, provider, total })
-  }
+function joint(model: string, provider: string, total: number): GroupStat {
+  return group(`${model} · ${provider}`, { model, provider, total })
+}
 
+
+describe("联合维度的行按请求名归组", () => {
   it("把同一请求名的各家提供商收进一组，并给出组名", () => {
     const groups = groupByRequestName([joint("a", "x", 3), joint("a", "y", 2), joint("b", "x", 1)])
     expect(groups.map((g) => g.header)).toEqual(["a", "b"])
@@ -621,7 +594,7 @@ describe("联合维度的行按请求名归组", () => {
   })
 
   it("分量字段缺失时回落到行名——老接口没有 model 字段也还能摆出来", () => {
-    const groups = groupByRequestName([group({ name: "m · p" }), group({ name: "m · q" })])
+    const groups = groupByRequestName([group("m · p"), group("m · q")])
     expect(groups).toHaveLength(2)
     expect(groups.map((g) => g.header)).toEqual(["m · p", "m · q"])
   })
@@ -632,16 +605,11 @@ describe("联合维度的行按请求名归组", () => {
 })
 
 describe("providerModel 维按提供商归组", () => {
-  /** 一行「上游模型 · 提供商」。providerModel 维的行名拼接与分量字段同款。 */
-  function jointProvider(model: string, provider: string, total: number): GroupStat {
-    return group({ name: `${model} · ${provider}`, model, provider, total })
-  }
-
   it("组头是提供商、行是各个上游模型——与「A × B」的既有读法一致", () => {
     const groups = groupByProvider([
-      jointProvider("m1", "prov-a", 3),
-      jointProvider("m2", "prov-a", 2),
-      jointProvider("m1", "prov-b", 1),
+      joint("m1", "prov-a", 3),
+      joint("m2", "prov-a", 2),
+      joint("m1", "prov-b", 1),
     ])
     expect(groups.map((g) => g.header)).toEqual(["prov-a", "prov-b"])
     expect(groups[0].rows.map((r) => r.model)).toEqual(["m1", "m2"])
@@ -649,15 +617,15 @@ describe("providerModel 维按提供商归组", () => {
 
   it("组的先后按各行合计现算，与 groupByRequestName 同一规则", () => {
     const groups = groupByProvider([
-      jointProvider("m1", "prov-b", 5),
-      jointProvider("m1", "prov-a", 3),
-      jointProvider("m2", "prov-a", 3),
+      joint("m1", "prov-b", 5),
+      joint("m1", "prov-a", 3),
+      joint("m2", "prov-a", 3),
     ])
     expect(groups.map((g) => g.header)).toEqual(["prov-a", "prov-b"])
   })
 
   it("分量字段缺失时回落到行名", () => {
-    const groups = groupByProvider([group({ name: "m · p" })])
+    const groups = groupByProvider([group("m · p")])
     expect(groups.map((g) => g.header)).toEqual(["m · p"])
   })
 })

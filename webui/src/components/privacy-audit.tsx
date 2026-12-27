@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { apiRequest } from '@/lib/api'
 import { Button } from './ui/button'
 import { ChevronDown, ClipboardList, Copy, Eye, EyeOff, Flag, ScanSearch } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { AuditSettings, Config, PrivacyEvent } from '@/lib/privacy'
-import { copyAudit, groupHits, linkedHits, selectHits, type Selection, type Snippet } from '@/lib/privacy-audit-copy'
+import { auditLevels, type AuditSettings, type Config, type PrivacyEvent } from '@/lib/privacy'
+import { copyAudit, useAuditCopy, groupHits, linkedHits, selectHits, type Selection, type Snippet } from '@/lib/privacy-audit-copy'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible'
 import { Choice, PrivacySection } from './privacy-controls'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
@@ -39,7 +39,7 @@ export function AuditOptions({ config, change }: { config: Config; change: (next
       </CardHeader>
       <CardContent className="grid min-w-0 gap-3 px-4 text-sm">
         <Choice label={t('auditLevel')} value={level}
-          options={[['counts', t('auditCounts')], ['details', t('auditDetails')], ['context', t('auditContext')], ['original', t('auditOriginal')]]}
+          options={Object.entries(auditLevels).map(([key, label]) => [key, t(label)])}
           onChange={v => update({ level: v as AuditSettings['level'] })} />
         <p className="text-xs leading-relaxed text-muted-foreground">{t(level === 'original' ? 'originalHint' : 'auditHint')}</p>
         {level !== 'counts' && <>
@@ -176,42 +176,19 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
   const { t } = useTranslation('privacy')
   const category = (kind: string) => t(`category.${kind}`, { defaultValue: kind })
   const [marked, setMarked] = useState(row.false_positives ?? [])
-  const [includeOriginals, setIncludeOriginals] = useState(false)
   const until = Math.min(Date.parse(row.original_until ?? ''), row.details_until ? Date.parse(row.details_until) : Infinity)
-  const active = useRef<{ controller: AbortController; id: string } | null>(null)
-  type Message = Awaited<ReturnType<typeof copyAudit>> | 'copyBusy' | 'copyFailed' | 'copyCancelled'
-  const [notice, setNotice] = useState<{ id: string; message: Message }>()
-  useEffect(() => () => active.current?.controller.abort(), [])
-
-  async function copy(id: string, selection: Selection) {
-    if (active.current) return
-    const controller = new AbortController()
-    active.current = { controller, id }
-    setIncludeOriginals(false)
-    setNotice({ id, message: 'copyBusy' })
-    try {
-      const message = await copyAudit(row, selection, marked, t('agentPrompt'), controller.signal, includeOriginals)
-      if (!controller.signal.aborted) setNotice({ id, message })
-    } catch {
-      if (!controller.signal.aborted) {
-        controller.abort()
-        setNotice({ id, message: 'copyFailed' })
-      }
-    } finally {
-      if (active.current?.controller === controller) active.current = null
-    }
-  }
+  const { copy, choice, notice, invalidate } = useAuditCopy()
 
   function copyButton(id: string, label: string, selection: Selection) {
     const message = notice?.id === id ? notice.message : undefined
     return (
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <Button type="button" size="sm" variant="outline" aria-disabled={notice?.message === 'copyBusy' || undefined}
+        <Button type="button" size="sm" variant="outline" aria-disabled={choice.disabled || undefined}
           disabled={selection.scope === 'false_positives' && !selection.entries.length}
           className="h-auto min-h-8 max-w-full whitespace-normal break-normal py-1 aria-disabled:opacity-50"
-          onClick={() => copy(id, selection)}>
+          onClick={() => copy(id, (prompt, signal, originals) => copyAudit(row, selection, marked, prompt, signal, originals))}>
           <Copy />{label}
-          {includeOriginals && <span className="text-status-warning-ink">{t('copyOriginalTag')}</span>}
+          {choice.checked && <span className="text-status-warning-ink">{t('copyOriginalTag')}</span>}
         </Button>
         {message && <span role={message === 'copyFailed' ? 'alert' : 'status'}
           className={`text-xs break-normal ${message === 'copyFailed' ? 'text-destructive' : 'text-muted-foreground'}`}>
@@ -253,13 +230,8 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
           {copyButton(`hit:${index}`, t('copyOneAgent'), selectHits('single', [{ hit, index }, ...others]))}
           {row.details_until && <Feedback trace={row.trace} index={index} flag={marked.includes(index)}
             onChange={() => {
-              setIncludeOriginals(false)
+              invalidate('marked')
               setMarked(prev => prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index])
-              if (active.current?.id === 'marked') {
-                active.current.controller.abort()
-                active.current = null
-                setNotice({ id: 'marked', message: 'copyCancelled' })
-              } else setNotice(prev => prev?.id === 'marked' ? undefined : prev)
             }} />}
         </div>
         {row.original_until && index < (row.original_count ?? 0) &&
@@ -287,8 +259,7 @@ function RecordHits({ row }: { row: PrivacyEvent }) {
   return (
     <div className="grid min-w-0 gap-2">
       <p className="text-xs leading-relaxed break-normal text-muted-foreground">{t('copyAgentHint')}</p>
-      {!!entries.length && (row.original_count ?? 0) > 0 && <OriginalCopyChoice until={until}
-        checked={includeOriginals} disabled={notice?.message === 'copyBusy'} change={setIncludeOriginals} />}
+      {!!entries.length && (row.original_count ?? 0) > 0 && <OriginalCopyChoice until={until} {...choice} />}
       {copyButton('all', t(entries.length ? 'copyAllAgent' : 'copySummaryAgent'), { scope: 'all', counts, entries })}
       {!!entries.length && copyButton('marked', t('copyMarkedAgent', { n: selected.length }), selectHits('false_positives', selected))}
       {!!selected.length && <p role="status" className="text-xs text-muted-foreground">{t('feedbackHint')}</p>}

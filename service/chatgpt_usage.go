@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"gorm.io/gorm"
 )
 
 type ChatGPTModelUsage struct {
@@ -28,24 +30,33 @@ type ChatGPTPeriod struct {
 	Models   []ChatGPTModelUsage `json:"models"`
 }
 
+func chatGPTSince(authorizedAt, now time.Time, hours int) time.Time {
+	since := now.Add(-time.Duration(hours) * time.Hour)
+	if authorizedAt.After(since) {
+		return authorizedAt
+	}
+	return since
+}
+
+// SQLite stores wall-clock timestamps with offsets. Use an indexed coarse
+// bound, then compare instants, including after a server timezone change.
+func chatGPTAttempts(ctx context.Context, since time.Time) *gorm.DB {
+	return models.DB.WithContext(ctx).Model(&models.ChatLog{}).
+		Where("upstream_style = ? AND created_at >= ? AND status IN ?", consts.StyleChatGPT,
+			since.UTC().Add(-24*time.Hour), []string{consts.StatusSuccess, consts.StatusError})
+}
+
 // ChatGPTUsage summarizes retained, completed gateway attempts, not plan limits.
 // Include failures with usage. Never load prompts, outputs, keys or error text.
 func ChatGPTUsage(ctx context.Context, authorizedAt, now time.Time) ([]ChatGPTPeriod, error) {
 	periods := []ChatGPTPeriod{{Hours: 5}, {Hours: 168}}
 	for i := range periods {
 		p := &periods[i]
-		p.Since = now.Add(-time.Duration(p.Hours) * time.Hour)
-		if authorizedAt.After(p.Since) {
-			p.Since = authorizedAt
-		}
-		p.Models = []ChatGPTModelUsage{}
+		p.Since = chatGPTSince(authorizedAt, now, p.Hours)
+
 	}
-	// SQLite stores wall-clock timestamps with offsets. Use an indexed coarse
-	// bound, then compare instants, including after a server timezone change.
-	rows, err := models.DB.WithContext(ctx).Model(&models.ChatLog{}).
-		Select("created_at, provider_model, prompt_tokens, completion_tokens, prompt_tokens_details").
-		Where("upstream_style = ? AND created_at >= ? AND status IN ?", consts.StyleChatGPT,
-			periods[1].Since.UTC().Add(-24*time.Hour), []string{consts.StatusSuccess, consts.StatusError}).Rows()
+	rows, err := chatGPTAttempts(ctx, periods[1].Since).
+		Select("created_at, provider_model, prompt_tokens, completion_tokens, prompt_tokens_details").Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -92,9 +103,7 @@ func ChatGPTUsage(ctx context.Context, authorizedAt, now time.Time) ([]ChatGPTPe
 	}
 	for i := range periods {
 		p := &periods[i]
-		for _, model := range byModel[i] {
-			p.Models = append(p.Models, model)
-		}
+		p.Models = slices.AppendSeq([]ChatGPTModelUsage{}, maps.Values(byModel[i]))
 		slices.SortFunc(p.Models, func(a, b ChatGPTModelUsage) int {
 			return cmp.Or(cmp.Compare(b.Tokens, a.Tokens), cmp.Compare(a.Name, b.Name))
 		})

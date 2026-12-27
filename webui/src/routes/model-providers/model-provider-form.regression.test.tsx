@@ -1,57 +1,24 @@
 import { act, fireEvent, render, screen } from "@testing-library/react"
-import { Controller } from "react-hook-form"
+import { useController } from "react-hook-form"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import "@/i18n"
-import {
-  configAPI,
-  createModelProvider,
-  getModelMetadata,
-  updateModelProvider,
-  type Model,
-  type ModelMetadataCandidate,
-  type ModelMetadataSuggestion,
-  type ModelWithProvider,
-} from "@/lib/api"
+import * as api from "@/lib/api"
+import type { ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider } from "@/lib/api"
+import { PriceInput } from "./model-provider-form-dialog"
+import { useModelProviderForm } from "./use-model-provider-form"
 
-vi.mock("@/lib/api", () => ({
-  apiRequest: vi.fn().mockResolvedValue({ items: {}, version: 0 }),
-  defaultModelAutofillPolicy: {
-    enabled: true,
-    overwrite: false,
-    allow_deprecated: false,
-    sources: ["models.dev", "litellm"],
-  },
-  configAPI: {
-    getConfig: vi.fn(),
-    updateConfig: vi.fn(),
-  },
-  getModelMetadata: vi.fn(),
-  createModelProvider: vi.fn(),
-  updateModelProvider: vi.fn(),
+vi.mock("@/lib/api")
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
-  previewPeakTerms: vi.fn(),
-}))
-
-vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
-}))
-
-import { PriceInput } from "@/routes/model-providers/model-provider-form-dialog"
-import {
-  useModelProviderForm,
-  type ModelProviderFormValues,
-} from "@/routes/model-providers/use-model-provider-form"
-
-const mocked = {
-  getModelMetadata: vi.mocked(getModelMetadata),
-  getConfig: vi.mocked(configAPI.getConfig),
-  createModelProvider: vi.mocked(createModelProvider),
-  updateModelProvider: vi.mocked(updateModelProvider),
-}
-
-const MODELS: Model[] = [
-  {
+const metadata = vi.mocked(api.getModelMetadata)
+const getConfig = vi.mocked(api.configAPI.getConfig)
+const create = vi.mocked(api.createModelProvider)
+const config = { key: "model_autofill_policy", value: "" }
+const onSaved = vi.fn()
+const params = {
+  selectedModelId: 1,
+  models: [{
     ID: 1,
     Name: "gpt-test",
     Remark: "测试模型",
@@ -60,12 +27,11 @@ const MODELS: Model[] = [
     Strategy: "lottery",
     Breaker: false,
     DisplayOrder: 1,
-  },
-]
-
-const PROVIDER_MODELS_MAP = {}
-const loadProviderModels = vi.fn(async () => {})
-const onSaved = vi.fn()
+  }],
+  providerModelsMap: {},
+  loadProviderModels: vi.fn(async () => {}),
+  onSaved,
+}
 
 function association(over: Partial<ModelWithProvider> = {}): ModelWithProvider {
   return {
@@ -90,884 +56,401 @@ function association(over: Partial<ModelWithProvider> = {}): ModelWithProvider {
   }
 }
 
-function suggestion(
-  model: string,
-  over: Partial<ModelMetadataSuggestion> = {},
-): ModelMetadataSuggestion {
-  return {
-    matched: true,
-    source: "models.dev",
-    provider: "opencode",
-    provider_name: "OpenCode Zen",
-    model,
-    tool_call: null,
-    structured_output: null,
-    image: null,
-    input_price: null,
-    cache_read_price: null,
-    output_price: null,
-    currency: "CNY",
-    ...over,
-  }
+const source = {
+  source: "models.dev",
+  provider: "opencode",
+  provider_name: "OpenCode Zen",
+  tool_call: null,
+  structured_output: null,
+  image: null,
+  input_price: null,
+  cache_read_price: null,
+  output_price: null,
+  currency: "CNY",
 }
 
-function candidate(
-  over: Partial<ModelMetadataCandidate> = {},
-): ModelMetadataCandidate {
-  return {
-    source: "models.dev",
-    provider: "opencode",
-    provider_name: "OpenCode Zen",
-    model: "adopted-model",
-    tool_call: null,
-    structured_output: null,
-    image: null,
-    input_price: null,
-    cache_read_price: null,
-    output_price: null,
-    currency: "CNY",
-    same_protocol: true,
-    ...over,
-  }
+function suggestion(over: Partial<ModelMetadataSuggestion>, model = "model-a"): ModelMetadataSuggestion {
+  return { ...source, matched: true, model, ...over }
 }
 
-type Deferred<T> = {
-  promise: Promise<T>
-  resolve: (value: T) => void
-}
-
-function deferred<T>(): Deferred<T> {
+function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => {
-    resolve = res
-  })
-  return { promise, resolve }
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, finish: (value: T) => act(async () => resolve(value)) }
 }
 
-let currentHook: ReturnType<typeof useModelProviderForm>
+function nextRequest() {
+  const request = deferred<ModelMetadataSuggestion>()
+  metadata.mockReturnValueOnce(request.promise)
+  return request.finish
+}
 
-function HookHarness() {
-  const value = useModelProviderForm({
-    selectedModelId: 1,
-    models: MODELS,
-    providerModelsMap: PROVIDER_MODELS_MAP,
-    loadProviderModels,
-    onSaved,
-  })
-  currentHook = value
+let editor: ReturnType<typeof useModelProviderForm>
+
+function Harness() {
+  editor = useModelProviderForm(params)
+  const { control } = editor.form
+  const price = useController({ control, name: "input_price" }).field
+  const currency = useController({ control, name: "currency" }).field
   return (
     <>
-      <Controller
-        control={value.form.control}
-        name="input_price"
-        render={({ field }) => (
-          <input
-            aria-label="harness-input-price"
-            type="number"
-            value={field.value ?? 0}
-            onChange={(event) => {
-              const raw = event.target.value
-              field.onChange(raw === "" ? 0 : Number(raw))
-            }}
-          />
-        )}
+      <input
+        type="number"
+        value={price.value ?? 0}
+        onChange={event => price.onChange(Number(event.target.value))}
       />
-      <Controller
-        control={value.form.control}
-        name="currency"
-        render={({ field }) => (
-          <select
-            aria-label="harness-currency"
-            value={field.value ?? "CNY"}
-            onChange={(event) => field.onChange(event.target.value)}
-          >
-            <option value="CNY">CNY</option>
-            <option value="USD">USD</option>
-          </select>
-        )}
-      />
+      <select value={currency.value ?? "CNY"} onChange={event => currency.onChange(event.target.value)}>
+        <option>CNY</option>
+        <option>USD</option>
+      </select>
     </>
   )
 }
 
-async function flushMicrotasks() {
+const values = () => editor.form.getValues()
+const expectDraft = (fields: Partial<ReturnType<typeof values>>) => expect(values()).toMatchObject(fields)
+const expectPrice = (price: number) => expect(values().input_price).toBe(price)
+const expectReport = (name: string) => expect(editor.autofill.report?.suggestion.model).toBe(name)
+const refresh = () => act(async () => editor.refreshAutofill())
+const advance = (ms = 400) => act(async () => { vi.advanceTimersByTime(ms) })
+const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
+const changePrice = (value: string) => change(screen.getByRole("spinbutton"), value)
+
+async function open(row?: ModelWithProvider) {
+  render(<Harness />)
   await act(async () => {
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
+    if (row) editor.openEditDialog(row)
+    else editor.openCreateDialog()
   })
 }
 
-async function advance(ms: number) {
+async function target(name: string, id?: number) {
   await act(async () => {
-    vi.advanceTimersByTime(ms)
+    if (id !== undefined) editor.form.setValue("provider_id", id)
+    editor.form.setValue("provider_name", name)
   })
-  await flushMicrotasks()
 }
 
-async function resolveDeferred<T>(pending: Deferred<T>, value: T) {
-  await act(async () => {
-    pending.resolve(value)
-    await pending.promise
-  })
-  await flushMicrotasks()
+async function startCreate() {
+  await open()
+  await target("model-a", 11)
 }
 
-async function openCreate() {
-  render(<HookHarness />)
-  await act(async () => {
-    currentHook.openCreateDialog()
-  })
-  await flushMicrotasks()
+async function startQuery() {
+  await startCreate()
+  await advance()
 }
 
-async function openEdit(value: ModelWithProvider) {
-  render(<HookHarness />)
-  await act(async () => {
-    currentHook.openEditDialog(value)
-  })
-  await flushMicrotasks()
+function adopt(fields: Partial<ModelMetadataCandidate>) {
+  return act(async () => editor.adoptCandidate({
+    ...source,
+    same_protocol: true,
+    model: "adopted-model",
+    ...fields,
+  }))
 }
 
-async function setTarget(providerId: number, providerModel: string) {
-  await act(async () => {
-    currentHook.form.setValue("provider_id", providerId)
-    currentHook.form.setValue("provider_name", providerModel)
-  })
-  await flushMicrotasks()
-}
+beforeEach(() => {
+  vi.clearAllMocks()
+  metadata.mockReset()
+  getConfig.mockResolvedValue(config)
+})
 
-function values(): ModelProviderFormValues {
-  return currentHook.form.getValues()
-}
-
-describe("关联表单 hook · 新建关联", () => {
-  it("额外请求体不是对象时不创建，清空后可提交", async () => {
-    vi.clearAllMocks()
-    mocked.getConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
-    mocked.createModelProvider.mockResolvedValue(association())
-    await openCreate()
-    await setTarget(11, "model-a")
-    await act(async () => {
-      currentHook.form.setValue("extra_body", "[]")
-      await currentHook.submit(values())
-    })
-    expect(mocked.createModelProvider).not.toHaveBeenCalled()
-    expect(currentHook.open).toBe(true)
-    expect(values().extra_body).toBe("[]")
-    await act(async () => {
-      currentHook.form.setValue("extra_body", "")
-      await currentHook.submit(values())
-    })
-    expect(mocked.createModelProvider).toHaveBeenCalledWith(expect.objectContaining({ extra_body: {} }))
-    expect(currentHook.open).toBe(false)
-    expect(onSaved).toHaveBeenCalledWith(1, 1)
+it("关联表单新建时额外请求体不是对象则不创建，清空后可提交", async () => {
+  create.mockResolvedValue(association())
+  await startCreate()
+  const submit = (body: string) => act(async () => {
+    editor.form.setValue("extra_body", body)
+    await editor.submit(values())
   })
+  await submit("[]")
+  expect(create).not.toHaveBeenCalled()
+  expect(editor.open).toBe(true)
+  expect(values().extra_body).toBe("[]")
+  await submit("")
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ extra_body: {} }))
+  expect(editor.open).toBe(false)
+  expect(onSaved).toHaveBeenCalledWith(1, 1)
 })
 
 describe("关联表单 hook · 自动填写竞态回归", () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    vi.useFakeTimers()
-    mocked.getConfig.mockResolvedValue({ key: "model_autofill_policy", value: "" })
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it("换目标后旧响应先到，不写新目标或结束加载", async () => {
+    const finishA = nextRequest()
+    const finishB = nextRequest()
+    await startQuery()
+    expect(metadata).toHaveBeenCalledWith(11, "model-a")
+    await target("model-b", 11)
+    await advance()
+    expect(metadata).toHaveBeenCalledWith(11, "model-b")
+
+    await finishA(suggestion({ tool_call: true, image: true, input_price: 9 }))
+    expectDraft({ tool_call: false, image: false, input_price: 0 })
+    expect(editor.autofill).toMatchObject({ loading: true, report: null })
+
+    await finishB(suggestion({ tool_call: true, input_price: 1 }, "model-b"))
+    expectDraft({ tool_call: true, image: false, input_price: 1 })
+    expectReport("model-b")
+    expect(editor.autofill.manual).toBe(false)
   })
 
-  afterEach(() => {
-    vi.useRealTimers()
+  it("关闭重开后旧响应晚到，不改新值和报告", async () => {
+    const old = nextRequest()
+    const current = nextRequest()
+    await startQuery()
+    await act(async () => editor.setOpen(false))
+    await act(async () => editor.openCreateDialog())
+    await target("model-b", 22)
+    await advance()
+    await current(suggestion({ tool_call: true, image: false, input_price: 2 }, "model-b"))
+    await old(suggestion({ tool_call: false, image: true, input_price: 7 }))
+    expectDraft({ tool_call: true, image: false, input_price: 2 })
+    expectReport("model-b")
   })
 
-  it("切换目标后，旧请求在新请求之前落地也不写新目标", async () => {
-    const pendingA = deferred<ModelMetadataSuggestion>()
-    const pendingB = deferred<ModelMetadataSuggestion>()
-    mocked.getModelMetadata.mockImplementation((_providerId, providerModel) =>
-      providerModel === "model-a" ? pendingA.promise : pendingB.promise,
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(mocked.getModelMetadata).toHaveBeenCalledWith(11, "model-a")
-
-    await setTarget(11, "model-b")
-    await advance(400)
-    expect(mocked.getModelMetadata).toHaveBeenCalledWith(11, "model-b")
-
-    await resolveDeferred(
-      pendingA,
-      suggestion("model-a", {
-        tool_call: true,
-        image: true,
-        input_price: 9,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(false)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(0)
-    expect(currentHook.autofill.loading).toBe(true)
-    expect(currentHook.autofill.report).toBeNull()
-
-    await resolveDeferred(
-      pendingB,
-      suggestion("model-b", {
-        tool_call: true,
-        input_price: 1,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(true)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(1)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("model-b")
-    expect(currentHook.autofill.manual).toBe(false)
+  it("刷新仍按自动策略保护已有价格", async () => {
+    metadata.mockResolvedValue(suggestion({ input_price: 1, tool_call: true }))
+    await open(association({ InputPrice: 9 }))
+    await refresh()
+    expectDraft({ input_price: 9, tool_call: true })
+    expect(editor.autofill.manual).toBe(false)
   })
 
-  it("关闭重开之后，上一次打开的旧响应不能写进新目标", async () => {
-    const oldRequest = deferred<ModelMetadataSuggestion>()
-    const newRequest = deferred<ModelMetadataSuggestion>()
-    let call = 0
-    mocked.getModelMetadata.mockImplementation(() => {
-      call += 1
-      return call === 1 ? oldRequest.promise : newRequest.promise
-    })
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-
-    await act(async () => {
-      currentHook.setOpen(false)
-    })
-    await flushMicrotasks()
-
-    await act(async () => {
-      currentHook.openCreateDialog()
-    })
-    await flushMicrotasks()
-
-    await setTarget(22, "model-b")
-    await advance(400)
-    await resolveDeferred(
-      newRequest,
-      suggestion("model-b", {
-        tool_call: true,
-        image: false,
-        input_price: 2,
-        currency: "CNY",
-      }),
-    )
-
-    await resolveDeferred(
-      oldRequest,
-      suggestion("model-a", {
-        tool_call: false,
-        image: true,
-        input_price: 7,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(true)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(2)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("model-b")
+  it("刷新先返回，旧自动响应不能覆盖刷新结果", async () => {
+    const auto = nextRequest()
+    const latest = nextRequest()
+    await startQuery()
+    await refresh()
+    const result = { input_price: 5, tool_call: true }
+    await latest(suggestion(result, "model-refresh"))
+    expectDraft(result)
+    expectReport("model-refresh")
+    await auto(suggestion({ input_price: 9, tool_call: false, image: true }, "model-auto"))
+    expectDraft({ ...result, image: false })
+    expectReport("model-refresh")
   })
 
-  it("刷新走受保护的自动查询：不强制覆盖已有价格，也不被更早的响应覆盖", async () => {
-    mocked.getModelMetadata.mockResolvedValue(
-      suggestion("model-a", {
-        input_price: 1,
-        tool_call: true,
-        currency: "CNY",
-      }),
-    )
-
-    await openEdit(association({ InputPrice: 9, ProviderModel: "model-a" }))
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-
-    expect(values().input_price).toBe(9)
-    expect(values().tool_call).toBe(true)
-    expect(currentHook.autofill.manual).toBe(false)
+  it("采用后旧响应和后续刷新都不能覆盖已写入和一致的字段", async () => {
+    const auto = nextRequest()
+    const other = suggestion({
+      tool_call: false,
+      structured_output: true,
+      image: true,
+      input_price: 9,
+    }, "model-auto")
+    metadata.mockResolvedValue(other)
+    await startQuery()
+    const accepted = { tool_call: true, structured_output: false, image: false, input_price: 5 }
+    await adopt(accepted)
+    expectDraft(accepted)
+    expect(editor.autofill.manual).toBe(true)
+    expectReport("adopted-model")
+    await auto(other)
+    expectDraft(accepted)
+    expectReport("adopted-model")
+    await refresh()
+    expectDraft(accepted)
   })
 
-  it("刷新期间先落地的响应不会被更早的自动响应覆盖", async () => {
-    const autoRequest = deferred<ModelMetadataSuggestion>()
-    const refreshRequest = deferred<ModelMetadataSuggestion>()
-    let call = 0
-    mocked.getModelMetadata.mockImplementation(() => {
-      call += 1
-      return call === 1 ? autoRequest.promise : refreshRequest.promise
-    })
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-
-    await resolveDeferred(
-      refreshRequest,
-      suggestion("model-refresh", {
-        input_price: 5,
-        tool_call: true,
-        currency: "CNY",
-      }),
-    )
-    expect(values().input_price).toBe(5)
-    expect(values().tool_call).toBe(true)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("model-refresh")
-
-    await resolveDeferred(
-      autoRequest,
-      suggestion("model-auto", {
-        input_price: 9,
-        tool_call: false,
-        image: true,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().input_price).toBe(5)
-    expect(values().tool_call).toBe(true)
-    expect(values().image).toBe(false)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("model-refresh")
-  })
-
-  it("手动采用候选之后，旧自动响应和后续自动查询都不能覆盖采用的值", async () => {
-    const autoRequest = deferred<ModelMetadataSuggestion>()
-    let call = 0
-    mocked.getModelMetadata.mockImplementation(() => {
-      call += 1
-      if (call === 1) return autoRequest.promise
-      return Promise.resolve(
-        suggestion("model-auto", {
-          tool_call: false,
-          structured_output: true,
-          image: true,
-          input_price: 9,
-          currency: "CNY",
-        }),
-      )
-    })
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-
-    await act(async () => {
-      currentHook.adoptCandidate(
-        candidate({
-          tool_call: true,
-          structured_output: false,
-          image: false,
-          input_price: 5,
-        }),
-      )
-    })
-    await flushMicrotasks()
-
-    expect(values().tool_call).toBe(true)
-    expect(values().structured_output).toBe(false)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(5)
-    expect(currentHook.autofill.manual).toBe(true)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("adopted-model")
-
-    await resolveDeferred(
-      autoRequest,
-      suggestion("model-auto", {
-        tool_call: false,
-        structured_output: true,
-        image: true,
-        input_price: 9,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(true)
-    expect(values().structured_output).toBe(false)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(5)
-    expect(currentHook.autofill.report?.suggestion.model).toBe("adopted-model")
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-
-    expect(values().tool_call).toBe(true)
-    expect(values().structured_output).toBe(false)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(5)
-  })
-
-  it("切换目标后旧目标的定时重试被取消，不会多发请求", async () => {
-    mocked.getModelMetadata.mockImplementation(async (_providerId, providerModel) => {
-      if (providerModel === "model-a") {
-        return {
-          ...suggestion("model-a"),
-          matched: false,
-          reason: "catalog_unavailable",
-        }
-      }
-      return suggestion("model-b", { input_price: 4, currency: "CNY" })
-    })
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(currentHook.autofill.failure).toBe("catalog_unavailable")
-
-    await setTarget(11, "model-b")
-    await advance(400)
-    expect(mocked.getModelMetadata).toHaveBeenCalledTimes(2)
-
+  it("换目标取消旧目录重试，不多发请求", async () => {
+    metadata.mockImplementation(async (_, name) => name === "model-a"
+      ? suggestion({ matched: false, reason: "catalog_unavailable" })
+      : suggestion({ input_price: 4 }, "model-b"))
+    await startQuery()
+    expect(editor.autofill.failure).toBe("catalog_unavailable")
+    await target("model-b", 11)
+    await advance()
+    expect(metadata).toHaveBeenCalledTimes(2)
     await advance(5000)
-    await advance(400)
-
-    expect(mocked.getModelMetadata).toHaveBeenCalledTimes(2)
-    expect(mocked.getModelMetadata.mock.calls.map((call) => call[1])).toEqual([
-      "model-a",
-      "model-b",
-    ])
-    expect(values().input_price).toBe(4)
+    await advance()
+    expect(metadata).toHaveBeenCalledTimes(2)
+    expect(metadata.mock.calls.map(([, name]) => name)).toEqual(["model-a", "model-b"])
+    expectPrice(4)
   })
 
-  it("防抖期间切换目标就立即撤回不适用的预填，同时保留人工改动", async () => {
-    const pendingB = deferred<ModelMetadataSuggestion>()
-    mocked.getModelMetadata.mockImplementation((_providerId, providerModel) =>
-      providerModel === "model-b"
-        ? pendingB.promise
-        : Promise.resolve(
-            suggestion("model-a", {
-              tool_call: true,
-              image: true,
-              input_price: 3,
-              currency: "CNY",
-            }),
-          ),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-
-    expect(values().tool_call).toBe(true)
-    expect(values().image).toBe(true)
-    expect(values().input_price).toBe(3)
-
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText("harness-input-price"), {
-        target: { value: "7" },
-      })
-    })
-    await flushMicrotasks()
-    expect(values().input_price).toBe(7)
-
-    await act(async () => {
-      currentHook.form.setValue("provider_name", "model-b")
-    })
-
-    expect(values().tool_call).toBe(false)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(7)
-    expect(currentHook.autofill.report).toBeNull()
-    expect(currentHook.autofill.suggestion).toBeNull()
-    expect(mocked.getModelMetadata).toHaveBeenCalledTimes(1)
-
-    await advance(400)
-    expect(mocked.getModelMetadata).toHaveBeenCalledTimes(2)
-    expect(values().input_price).toBe(7)
-
-    await resolveDeferred(
-      pendingB,
-      suggestion("model-b", {
-        tool_call: true,
-        image: false,
-        input_price: 1,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(true)
-    expect(values().image).toBe(false)
-    expect(values().input_price).toBe(7)
+  it("防抖开始前撤回旧值并保留人工价格，新响应仍保护它", async () => {
+    const original = { tool_call: true, image: true, input_price: 3 }
+    metadata.mockResolvedValueOnce(suggestion(original))
+    const finishB = nextRequest()
+    await startQuery()
+    expectDraft(original)
+    changePrice("7")
+    expectPrice(7)
+    await target("model-b")
+    expectDraft({ tool_call: false, image: false, input_price: 7 })
+    expect(editor.autofill).toMatchObject({ report: null, suggestion: null })
+    expect(metadata).toHaveBeenCalledTimes(1)
+    await advance()
+    expect(metadata).toHaveBeenCalledTimes(2)
+    expectPrice(7)
+    await finishB(suggestion({ tool_call: true, image: false, input_price: 1 }, "model-b"))
+    expectDraft({ tool_call: true, image: false, input_price: 7 })
   })
 
-  it("价格框人工清空为 0（dirty 回到 false）仍受保护，不被后续自动预填覆盖", async () => {
-    mocked.getModelMetadata
-      .mockResolvedValueOnce(
-        suggestion("model-a", { input_price: 3, currency: "CNY" }),
-      )
-      .mockResolvedValueOnce(
-        suggestion("model-a", { input_price: 9, currency: "CNY" }),
-      )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(values().input_price).toBe(3)
-
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText("harness-input-price"), {
-        target: { value: "" },
-      })
-    })
-    await flushMicrotasks()
-
-    expect(values().input_price).toBe(0)
-    expect(currentHook.form.formState.dirtyFields.input_price).toBeFalsy()
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-
-    expect(values().input_price).toBe(0)
+  it("人工清空价格回到 0 仍受保护", async () => {
+    metadata.mockResolvedValueOnce(suggestion({ input_price: 3 }))
+      .mockResolvedValueOnce(suggestion({ input_price: 9 }))
+    await startQuery()
+    expectPrice(3)
+    changePrice("")
+    expectPrice(0)
+    expect(editor.form.formState.dirtyFields.input_price).toBeFalsy()
+    await refresh()
+    expectPrice(0)
   })
 
-  it("策略未落定前不自动预填；策略返回禁用后刷新也不发请求不写表单", async () => {
-    const configRequest = deferred<{ key: string; value: string }>()
-    mocked.getConfig.mockReturnValue(configRequest.promise)
-    mocked.getModelMetadata.mockResolvedValue(
-      suggestion("model-a", { input_price: 3, currency: "CNY" }),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(mocked.getModelMetadata).not.toHaveBeenCalled()
-    expect(values().input_price).toBe(0)
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-    expect(mocked.getModelMetadata).not.toHaveBeenCalled()
-
-    await resolveDeferred(configRequest, {
-      key: "model_autofill_policy",
-      value: JSON.stringify({ enabled: false }),
-    })
-    await advance(400)
-    expect(currentHook.autofill.enabled).toBe(false)
-    expect(mocked.getModelMetadata).not.toHaveBeenCalled()
-    expect(values().input_price).toBe(0)
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-    expect(mocked.getModelMetadata).not.toHaveBeenCalled()
-    expect(values().input_price).toBe(0)
+  it("策略未落定和禁用时自动与刷新均不查询", async () => {
+    const policy = deferred<typeof config>()
+    getConfig.mockReturnValue(policy.promise)
+    metadata.mockResolvedValue(suggestion({ input_price: 3 }))
+    const untouched = () => {
+      expect(metadata).not.toHaveBeenCalled()
+      expectPrice(0)
+    }
+    await startQuery()
+    untouched()
+    await refresh()
+    untouched()
+    await policy.finish({ ...config, value: JSON.stringify({ enabled: false }) })
+    await advance()
+    expect(editor.autofill.enabled).toBe(false)
+    untouched()
+    await refresh()
+    untouched()
   })
 
-  it("策略读取失败按现有约定降级为默认开启，仍会自动预填", async () => {
+  it("策略读取失败按默认开启", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     try {
-      mocked.getConfig.mockRejectedValue(new Error("boom"))
-      mocked.getModelMetadata.mockResolvedValue(
-        suggestion("model-a", { input_price: 3, currency: "CNY" }),
-      )
-
-      await openCreate()
-      await setTarget(11, "model-a")
-      await advance(400)
-
-      expect(mocked.getModelMetadata).toHaveBeenCalledWith(11, "model-a")
-      expect(values().input_price).toBe(3)
+      getConfig.mockRejectedValue(new Error("boom"))
+      metadata.mockResolvedValue(suggestion({ input_price: 3 }))
+      await startQuery()
+      expect(metadata).toHaveBeenCalledWith(11, "model-a")
+      expectPrice(3)
     } finally {
       warn.mockRestore()
     }
   })
 
-  it("换目标时保留人工修改的价格，同时保留该价格对应的币种", async () => {
-    const pendingB = deferred<ModelMetadataSuggestion>()
-    mocked.getModelMetadata.mockImplementation((_providerId, providerModel) =>
-      providerModel === "model-b"
-        ? pendingB.promise
-        : Promise.resolve(
-            suggestion("model-a", {
-              input_price: 3,
-              cache_read_price: 0.3,
-              output_price: 15,
-              currency: "USD",
-            }),
-          ),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(values().currency).toBe("USD")
-    expect(values().input_price).toBe(3)
-
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText("harness-input-price"), {
-        target: { value: "4" },
-      })
+  it.each([
+    { field: "input_price", cache: 0.3, price: 4 },
+    { field: "cache_read_price", cache: null, price: 0.2 },
+  ] as const)("换目标保留手改或补填的 $field 与币种", async ({ field, cache, price }) => {
+    metadata.mockResolvedValueOnce(suggestion({
+      input_price: 3,
+      cache_read_price: cache,
+      output_price: 15,
+      currency: "USD",
+    }))
+    nextRequest()
+    await startQuery()
+    expectDraft({ currency: "USD", input_price: 3, output_price: 15, cache_read_price: cache ?? 0 })
+    if (field === "input_price") changePrice(String(price))
+    else await act(async () => editor.form.setValue(field, price, { shouldDirty: true }))
+    expect(values()[field]).toBe(price)
+    await target("model-b")
+    expectDraft({
+      input_price: 0,
+      cache_read_price: 0,
+      output_price: 0,
+      currency: "USD",
+      [field]: price,
     })
-    await flushMicrotasks()
-    expect(values().input_price).toBe(4)
-
-    await act(async () => {
-      currentHook.form.setValue("provider_name", "model-b")
-    })
-
-    expect(values().input_price).toBe(4)
-    expect(values().cache_read_price).toBe(0)
-    expect(values().output_price).toBe(0)
-    expect(values().currency).toBe("USD")
   })
 
-  it("自动未写缓存档时，用户补填的缓存价也保护其对应币种", async () => {
-    const pendingB = deferred<ModelMetadataSuggestion>()
-    mocked.getModelMetadata.mockImplementation((_providerId, providerModel) =>
-      providerModel === "model-b"
-        ? pendingB.promise
-        : Promise.resolve(
-            suggestion("model-a", {
-              input_price: 3,
-              cache_read_price: null,
-              output_price: 15,
-              currency: "USD",
-            }),
-          ),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-    await advance(400)
-    expect(values().currency).toBe("USD")
-    expect(values().input_price).toBe(3)
-    expect(values().output_price).toBe(15)
-    expect(values().cache_read_price).toBe(0)
-
-    await act(async () => {
-      currentHook.form.setValue("cache_read_price", 0.2, { shouldDirty: true })
-    })
-    await flushMicrotasks()
-    expect(values().cache_read_price).toBe(0.2)
-
-    await act(async () => {
-      currentHook.form.setValue("provider_name", "model-b")
-    })
-
-    expect(values().cache_read_price).toBe(0.2)
-    expect(values().input_price).toBe(0)
-    expect(values().output_price).toBe(0)
-    expect(values().currency).toBe("USD")
+  it("币种冲突拒绝的候选价格不记成人工修改", async () => {
+    metadata.mockResolvedValue(suggestion({ input_price: 2, tool_call: false }, "model-b"))
+    await open(association({ InputPrice: 9 }))
+    await adopt({ input_price: 5, tool_call: true, currency: "USD" })
+    expectDraft({ input_price: 9, currency: "CNY", tool_call: true })
+    await target("model-b")
+    await advance()
+    expectDraft({ input_price: 2, currency: "CNY", tool_call: false })
   })
 
-  it("被币种冲突拒绝的候选价格与币种不记为人工标记，换目标后可被新目标覆盖", async () => {
-    mocked.getModelMetadata.mockResolvedValue(
-      suggestion("model-b", {
-        input_price: 2,
-        tool_call: false,
-        currency: "CNY",
-      }),
-    )
-
-    await openEdit(
-      association({ ProviderModel: "model-a", InputPrice: 9, Currency: "CNY" }),
-    )
-    await act(async () => {
-      currentHook.adoptCandidate(
-        candidate({
-          input_price: 5,
-          tool_call: true,
-          currency: "USD",
-        }),
-      )
-    })
-    await flushMicrotasks()
-
-    expect(values().input_price).toBe(9)
-    expect(values().currency).toBe("CNY")
-    expect(values().tool_call).toBe(true)
-
-    await act(async () => {
-      currentHook.form.setValue("provider_name", "model-b")
-    })
-    await flushMicrotasks()
-    await advance(400)
-
-    expect(values().input_price).toBe(2)
-    expect(values().tool_call).toBe(false)
-    expect(values().currency).toBe("CNY")
+  it("采用报价仅保护当前目标，换目标立即撤回再填写", async () => {
+    const pending = deferred<ModelMetadataSuggestion>()
+    metadata.mockImplementation((_, name) => name === "model-b"
+      ? pending.promise
+      : Promise.reject(new Error("不应请求旧目标")))
+    await startCreate()
+    await adopt({ tool_call: true, input_price: 5, output_price: 6, currency: "USD" })
+    expectDraft({ tool_call: true, input_price: 5, currency: "USD" })
+    await target("model-b")
+    expectDraft({ tool_call: false, input_price: 0, output_price: 0, currency: "CNY" })
+    await advance()
+    expect(metadata).toHaveBeenCalledWith(11, "model-b")
+    await pending.finish(suggestion({ tool_call: true, input_price: 2 }, "model-b"))
+    expectDraft({ tool_call: true, input_price: 2, currency: "CNY" })
   })
 
-  it("手动采用的报价保护只对当前目标有效，切换目标后新上游可正常预填", async () => {
-    const pendingB = deferred<ModelMetadataSuggestion>()
-    mocked.getModelMetadata.mockImplementation((_providerId, providerModel) =>
-      providerModel === "model-b"
-        ? pendingB.promise
-        : Promise.reject(new Error("不应请求旧目标")),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-
+  it("手改币种再改回默认仍拒绝跨币种写价", async () => {
+    metadata.mockResolvedValue(suggestion({ input_price: 5, output_price: 6, currency: "USD" }))
+    await startCreate()
+    const currency = screen.getByRole("combobox")
     await act(async () => {
-      currentHook.adoptCandidate(
-        candidate({
-          tool_call: true,
-          input_price: 5,
-          output_price: 6,
-          currency: "USD",
-        }),
-      )
+      change(currency, "USD")
+      change(currency, "CNY")
     })
-    await flushMicrotasks()
-    expect(values().tool_call).toBe(true)
-    expect(values().input_price).toBe(5)
-    expect(values().currency).toBe("USD")
-
-    await act(async () => {
-      currentHook.form.setValue("provider_name", "model-b")
-    })
-    expect(values().tool_call).toBe(false)
-    expect(values().input_price).toBe(0)
-    expect(values().output_price).toBe(0)
     expect(values().currency).toBe("CNY")
-
-    await advance(400)
-    expect(mocked.getModelMetadata).toHaveBeenCalledWith(11, "model-b")
-    await resolveDeferred(
-      pendingB,
-      suggestion("model-b", {
-        tool_call: true,
-        input_price: 2,
-        currency: "CNY",
-      }),
-    )
-
-    expect(values().tool_call).toBe(true)
-    expect(values().input_price).toBe(2)
-    expect(values().currency).toBe("CNY")
-  })
-
-  it("人工改过币种后（即使改回默认值），自动预填视为跨币种冲突而不写价格", async () => {
-    mocked.getModelMetadata.mockResolvedValue(
-      suggestion("model-a", {
-        input_price: 5,
-        output_price: 6,
-        currency: "USD",
-      }),
-    )
-
-    await openCreate()
-    await setTarget(11, "model-a")
-
-    const currencySelect = screen.getByLabelText("harness-currency")
-    await act(async () => {
-      fireEvent.change(currencySelect, { target: { value: "USD" } })
-      fireEvent.change(currencySelect, { target: { value: "CNY" } })
-    })
-    await flushMicrotasks()
-    expect(values().currency).toBe("CNY")
-    expect(currentHook.form.formState.dirtyFields.currency).toBeFalsy()
-
-    await act(async () => {
-      currentHook.refreshAutofill()
-    })
-    await flushMicrotasks()
-
-    expect(values().input_price).toBe(0)
-    expect(values().output_price).toBe(0)
-    expect(values().currency).toBe("CNY")
+    expect(editor.form.formState.dirtyFields.currency).toBeFalsy()
+    await refresh()
+    expectDraft({ input_price: 0, output_price: 0, currency: "CNY" })
   })
 })
 
 describe("PriceInput · 聚焦同步与小数精度", () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it("聚焦但未输入时外部值更新直接同步，失焦不回写旧值", () => {
+  function price(value: number) {
     const onChange = vi.fn()
-    const { rerender } = render(<PriceInput value={3} onChange={onChange} />)
-    const input = screen.getByRole("spinbutton")
+    const view = (amount: number) => <PriceInput value={amount} onChange={onChange} />
+    const { rerender } = render(view(value))
+    const input = screen.getByRole<HTMLInputElement>("spinbutton")
+    return { input, onChange, update: (amount: number) => rerender(view(amount)) }
+  }
+
+  it.each([
+    { draft: null, amount: 5 },
+    { draft: "7", amount: 9 },
+  ])("聚焦中覆盖草稿 $draft，失焦不回写", ({ draft, amount }) => {
+    const { input, onChange, update } = price(3)
     expect(input).toHaveValue(3)
-
     fireEvent.focus(input)
-    rerender(<PriceInput value={5} onChange={onChange} />)
-    expect(input).toHaveValue(5)
-
+    if (draft) {
+      change(input, draft)
+      expect(onChange).toHaveBeenLastCalledWith(7)
+    }
+    update(amount)
+    expect(input).toHaveValue(amount)
+    if (draft) onChange.mockClear()
     fireEvent.blur(input)
     expect(onChange).not.toHaveBeenCalled()
-    expect(input).toHaveValue(5)
+    expect(input).toHaveValue(amount)
   })
 
-  it("聚焦输入后收到外部覆盖值时同步新值，不把未提交的旧输入写回", () => {
-    const onChange = vi.fn()
-    const { rerender } = render(<PriceInput value={3} onChange={onChange} />)
-    const input = screen.getByRole("spinbutton")
-    fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: "7" } })
-    expect(onChange).toHaveBeenLastCalledWith(7)
-
-    rerender(<PriceInput value={9} onChange={onChange} />)
-    expect(input).toHaveValue(9)
-
-    onChange.mockClear()
-    fireEvent.blur(input)
-    expect(onChange).not.toHaveBeenCalled()
-    expect(input).toHaveValue(9)
-  })
-
-  it("支持小数单价，step 不限制为 0.25，并按 6 位精度提交", () => {
-    const onChange = vi.fn()
-    render(<PriceInput value={0} onChange={onChange} />)
-    const input = screen.getByRole("spinbutton")
+  it.each([
+    { name: "任意步长按 6 位精度提交", samples: [["0.0001234", 0.000123], ["1.23456789", 1.234568]] },
+    { name: "负数原样保留", samples: [["-2.5", -2.5]] },
+  ] as const)("$name", ({ samples }) => {
+    const { input, onChange } = price(0)
     expect(input).toHaveAttribute("step", "any")
-
-    fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: "0.0001234" } })
-    expect(onChange).toHaveBeenLastCalledWith(0.000123)
-
-    fireEvent.blur(input)
-    expect(onChange).toHaveBeenLastCalledWith(0.000123)
-    expect(input).toHaveValue(0.000123)
-
-    fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: "1.23456789" } })
-    expect(onChange).toHaveBeenLastCalledWith(1.234568)
-    fireEvent.blur(input)
-    expect(input).toHaveValue(1.234568)
+    for (const [raw, rounded] of samples) {
+      fireEvent.focus(input)
+      change(input, raw)
+      expect(input).toHaveValue(Number(raw))
+      expect(onChange).toHaveBeenLastCalledWith(rounded)
+      fireEvent.blur(input)
+      expect(onChange).toHaveBeenLastCalledWith(rounded)
+      expect(input).toHaveValue(rounded)
+    }
   })
 
-  it("清空价格立即把表单值同步为 0，不保留旧值等待失焦", () => {
-    const onChange = vi.fn()
-    render(<PriceInput value={3} onChange={onChange} />)
-    const input = screen.getByRole("spinbutton")
+  it("清空立即同步为 0", () => {
+    const { input, onChange } = price(3)
     fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: "" } })
-
+    change(input, "")
     expect(onChange).toHaveBeenLastCalledWith(0)
-    expect((input as HTMLInputElement).value).toBe("")
-  })
-
-  it("负数原样保留，不静默改成 0 或正数", () => {
-    const onChange = vi.fn()
-    render(<PriceInput value={0} onChange={onChange} />)
-    const input = screen.getByRole("spinbutton")
-    fireEvent.focus(input)
-    fireEvent.change(input, { target: { value: "-2.5" } })
-
-    expect(onChange).toHaveBeenLastCalledWith(-2.5)
-    expect(input).toHaveValue(-2.5)
-
-    fireEvent.blur(input)
-    expect(onChange).toHaveBeenLastCalledWith(-2.5)
-    expect(input).toHaveValue(-2.5)
+    expect(input.value).toBe("")
   })
 })

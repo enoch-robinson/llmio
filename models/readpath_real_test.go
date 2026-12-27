@@ -2,14 +2,14 @@ package models
 
 import (
 	"bytes"
-	"container/list"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +59,7 @@ func TestReadPathRealDatabase(t *testing.T) {
 	avgRefs := float64(idx.nRefs) / float64(len(idx.rowIDs))
 	avgRow := float64(idx.rowBytes) / float64(len(idx.rowIDs))
 	uniqBytes := int64(len(idx.uniq))
-	uniqChunks := len(idx.uniqOff)
+	uniqChunks := len(idx.ends)
 	avgChunk := int64(0)
 	if uniqChunks > 0 {
 		avgChunk = uniqBytes / int64(uniqChunks)
@@ -80,17 +80,18 @@ func TestReadPathRealDatabase(t *testing.T) {
 	// 它是"口径 B"里不可省的一项：1,157,485 条引用若原样存是 4.4 MiB。
 	refsStored := measureRefsStored(t, idx)
 
+	sizes := []int{64 << 10, 256 << 10, 1 << 20}
 	sample := rpSampleRows(len(idx.rowIDs), rpRandRows)
 
 	t.Logf("")
 	t.Logf("%-9s %-13s %7s %8s %10s %10s %10s %10s %9s",
 		"组大小", "缓存", "组数", "组压后", "命中组P50", "命中组P95", "解压P50", "解压P95", "延迟P95")
 
-	for _, size := range []int{64 << 10, 256 << 10, 1 << 20} {
+	for _, size := range sizes {
 		g := idx.regroup(t, size)
 		var packed int64
-		for _, f := range g.frames {
-			packed += int64(len(f))
+		for _, group := range g.groups {
+			packed += int64(len(group.Data))
 		}
 		dbPath := filepath.Join(scratchDir, fmt.Sprintf("phase0-group-%d.db", size))
 		writeRPGroups(t, dbPath, g)
@@ -106,19 +107,15 @@ func TestReadPathRealDatabase(t *testing.T) {
 
 		for _, lruBytes := range []int{0, 32 << 20} {
 			r := measureRP(t, src, dbPath, idx, g, sample, lruBytes)
-			label := "关"
-			if lruBytes > 0 {
-				label = humanBytes(int64(lruBytes))
-			}
 			rate := ""
 			if tot := r.hit + r.miss; tot > 0 && lruBytes > 0 {
 				rate = fmt.Sprintf(" 命中%.0f%%", 100*float64(r.hit)/float64(tot))
 			}
 			t.Logf("%-9s %-13s %7d %8s %10d %10d %10s %10s %9s%s",
-				humanBytes(int64(size)), label, g.nGroups, humanBytes(packed),
-				pctInt(r.groups, 0.50), pctInt(r.groups, 0.95),
-				humanBytes(pctI64(r.bytesIn, 0.50)), humanBytes(pctI64(r.bytesIn, 0.95)),
-				pctDur(r.lat, 0.95).Round(100*time.Microsecond), rate)
+				humanBytes(int64(size)), rpLRULabel(lruBytes), len(g.groups), humanBytes(packed),
+				percentile(r.groups, 0.50), percentile(r.groups, 0.95),
+				humanBytes(percentile(r.bytesIn, 0.50)), humanBytes(percentile(r.bytesIn, 0.95)),
+				percentile(r.lat, 0.95).Round(100*time.Microsecond), rate)
 		}
 	}
 
@@ -127,7 +124,7 @@ func TestReadPathRealDatabase(t *testing.T) {
 	t.Logf("")
 	t.Logf("== 顺序浏览（按 id 原序取前 %d 行，模拟顺着会话往下翻）==", rpSeqRows)
 	seq := rpFirstRows(len(idx.rowIDs), rpSeqRows)
-	for _, size := range []int{64 << 10, 256 << 10, 1 << 20} {
+	for _, size := range sizes {
 		g := idx.regroup(t, size)
 		dbPath := filepath.Join(scratchDir, fmt.Sprintf("phase0-group-%d.db", size))
 		for _, lruBytes := range []int{0, 32 << 20} {
@@ -138,9 +135,9 @@ func TestReadPathRealDatabase(t *testing.T) {
 			}
 			t.Logf("  组 %-7s 缓存 %-8s 命中 %-7s 命中组P50 %4d  解压P50 %9s  延迟P50 %9s  延迟P95 %9s",
 				humanBytes(int64(size)), rpLRULabel(lruBytes), rate,
-				pctInt(r.groups, 0.50), humanBytes(pctI64(r.bytesIn, 0.50)),
-				pctDur(r.lat, 0.50).Round(100*time.Microsecond),
-				pctDur(r.lat, 0.95).Round(100*time.Microsecond))
+				percentile(r.groups, 0.50), humanBytes(percentile(r.bytesIn, 0.50)),
+				percentile(r.lat, 0.50).Round(100*time.Microsecond),
+				percentile(r.lat, 0.95).Round(100*time.Microsecond))
 		}
 	}
 }
@@ -148,10 +145,8 @@ func TestReadPathRealDatabase(t *testing.T) {
 // ── 块表：扫一遍整库，攒出「唯一块顺序表」与「每行的块引用序列」 ──────────────
 
 type rpBlockIndex struct {
-	uniq     []byte  // 唯一块内容，按**首次出现**顺序拼接（分组归属由这个顺序决定）
-	uniqOff  []int32 // 每块在 uniq 里的起始偏移
-	uniqLen  []int32 // 每块长度
-	index    map[[16]byte]int32
+	uniq     []byte // 唯一块内容，按**首次出现**顺序拼接（分组归属由这个顺序决定）
+	ends     []int
 	rowIDs   []int64
 	rowRefs  [][]int32
 	rowBytes int64
@@ -170,7 +165,8 @@ func buildRPBlockIndex(t *testing.T, srcPath string) *rpBlockIndex {
 	}
 	defer rows.Close()
 
-	idx := &rpBlockIndex{index: make(map[[16]byte]int32, 1<<16)}
+	idx := &rpBlockIndex{}
+	index := make(map[[16]byte]int32, 1<<16)
 	var cuts []int
 	started := time.Now()
 	for rows.Next() {
@@ -195,13 +191,12 @@ func buildRPBlockIndex(t *testing.T, srcPath string) *rpBlockIndex {
 			ch := in[prev:cut]
 			prev = cut
 			d := compress.Digest(ch)
-			ci, ok := idx.index[d]
+			ci, ok := index[d]
 			if !ok {
-				ci = int32(len(idx.uniqLen))
-				idx.index[d] = ci
-				idx.uniqOff = append(idx.uniqOff, int32(len(idx.uniq)))
-				idx.uniqLen = append(idx.uniqLen, int32(len(ch)))
-				idx.uniq = append(idx.uniq, ch...) // 拷一份：in 下一轮就被复用
+				ci = int32(len(idx.ends))
+				index[d] = ci
+				idx.uniq = append(idx.uniq, ch...)
+				idx.ends = append(idx.ends, len(idx.uniq))
 			}
 			refs = append(refs, ci)
 		}
@@ -254,45 +249,31 @@ type rpChunkLoc struct {
 }
 
 type rpGrouped struct {
-	size    int
-	frames  [][]byte
-	rawLen  []int32
-	loc     []rpChunkLoc
-	nGroups int
+	groups []BlockGroup
+	loc    []rpChunkLoc
 }
 
 func (b *rpBlockIndex) regroup(t *testing.T, size int) *rpGrouped {
 	t.Helper()
-	g := &rpGrouped{size: size, loc: make([]rpChunkLoc, len(b.uniqLen))}
-	var (
-		buf []byte
-		off int
-	)
-	flush := func() {
-		if len(buf) == 0 {
-			return
+	g := &rpGrouped{loc: make([]rpChunkLoc, len(b.ends))}
+	start, prev := 0, 0
+	for i, end := range b.ends {
+		g.loc[i] = rpChunkLoc{
+			group: uint32(len(g.groups)),
+			off:   uint32(prev - start),
+			size:  uint32(end - prev),
 		}
-		// 组用最高档压，并且**落库前自检**（INV-3）——冷数据压一次就长期躺着，
-		// 值得多花这一次解码。生产侧同样走 EncodeVerified。
-		frame, ok := compress.EncodeVerified(buf, compress.TypeGroup, compress.LevelGroup)
+		prev = end
+		if i+1 < len(b.ends) && b.ends[i+1]-start <= size {
+			continue
+		}
+		frame, ok := compress.EncodeVerified(b.uniq[start:end], compress.TypeGroup, compress.LevelGroup)
 		if !ok {
-			t.Fatalf("第 %d 组自检没过，压缩代码有 bug", g.nGroups)
+			t.Fatalf("第 %d 组自检没过，压缩代码有 bug", len(g.groups))
 		}
-		g.frames = append(g.frames, frame)
-		g.rawLen = append(g.rawLen, int32(len(buf)))
-		g.nGroups++
-		buf = buf[:0]
-		off = 0
+		g.groups = append(g.groups, BlockGroup{Data: frame, RawLen: end - start})
+		start = end
 	}
-	for i, ln := range b.uniqLen {
-		if len(buf) > 0 && len(buf)+int(ln) > size {
-			flush()
-		}
-		g.loc[i] = rpChunkLoc{group: uint32(g.nGroups), off: uint32(off), size: uint32(ln)}
-		buf = append(buf, b.uniq[b.uniqOff[i]:b.uniqOff[i]+ln]...)
-		off += int(ln)
-	}
-	flush()
 	return g
 }
 
@@ -319,71 +300,14 @@ func writeRPGroups(t *testing.T, path string, g *rpGrouped) {
 	if err != nil {
 		t.Fatalf("预编译失败：%v", err)
 	}
-	for i, f := range g.frames {
-		if _, err := stmt.Exec(i, f); err != nil {
+	for i, group := range g.groups {
+		if _, err := stmt.Exec(i, group.Data); err != nil {
 			t.Fatalf("写第 %d 组失败：%v", i, err)
 		}
 	}
 	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("提交失败：%v", err)
-	}
-}
-
-// ── LRU：解压后的组 ────────────────────────────────────────────────────────
-//
-// 这层缓存在阶段 3 会搬进生产代码（连同它自己的单测）。放在这里是因为
-// 阶段 0 要先用它量出「缓存到底值不值」，值了才值得搬。
-
-type rpLRU struct {
-	cap   int
-	cur   int
-	items map[uint32]*list.Element
-	order *list.List
-	hit   int64
-	miss  int64
-}
-
-type rpLRUEnt struct {
-	g uint32
-	b []byte
-}
-
-func newRPLRU(capBytes int) *rpLRU {
-	return &rpLRU{cap: capBytes, items: make(map[uint32]*list.Element), order: list.New()}
-}
-
-func (c *rpLRU) get(g uint32) ([]byte, bool) {
-	if c == nil {
-		return nil, false
-	}
-	if e, ok := c.items[g]; ok {
-		c.order.MoveToFront(e)
-		c.hit++
-		return e.Value.(*rpLRUEnt).b, true
-	}
-	c.miss++
-	return nil, false
-}
-
-func (c *rpLRU) put(g uint32, b []byte) {
-	if c == nil || c.cap <= 0 {
-		return
-	}
-	if _, ok := c.items[g]; ok {
-		return
-	}
-	c.items[g] = c.order.PushFront(&rpLRUEnt{g, b})
-	c.cur += len(b)
-	for c.cur > c.cap {
-		e := c.order.Back()
-		if e == nil {
-			return
-		}
-		c.order.Remove(e)
-		ent := e.Value.(*rpLRUEnt)
-		delete(c.items, ent.g)
-		c.cur -= len(ent.b)
 	}
 }
 
@@ -414,19 +338,15 @@ func measureRP(t *testing.T, srcPath, groupDBPath string, b *rpBlockIndex, g *rp
 	}
 	defer srcStmt.Close()
 
-	// 「这一组本行是否已计入」用盖章数组而不是 map：生产读路径也会这么做，
-	// 每行一次的 map 分配会污染耗时测量。
-	stamp := make([]uint32, g.nGroups)
+	// 用盖章数组避免每行分配 map 干扰计时。
+	stamp := make([]uint32, len(g.groups))
 	var (
 		round  uint32
 		uniq   = make([]uint32, 0, 128)
 		misses = make([]uint32, 0, 128)
-		raw    = make([][]byte, g.nGroups)
+		raw    = make([][]byte, len(g.groups))
 	)
-	cache := (*rpLRU)(nil)
-	if lruBytes > 0 {
-		cache = newRPLRU(lruBytes)
-	}
+	cache := newGroupCache(lruBytes)
 
 	res := &rpMeasure{}
 	for _, ri := range sample {
@@ -441,7 +361,7 @@ func measureRP(t *testing.T, srcPath, groupDBPath string, b *rpBlockIndex, g *rp
 			}
 		}
 		// 按组号排序再取：把 87 次随机读压成近似顺序读（计划 §2.7 缓解手段 2）
-		sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
+		slices.Sort(uniq)
 
 		t0 := time.Now()
 		misses = misses[:0]
@@ -452,10 +372,10 @@ func measureRP(t *testing.T, srcPath, groupDBPath string, b *rpBlockIndex, g *rp
 				continue
 			}
 			misses = append(misses, gr)
-			need += int64(g.rawLen[gr])
+			need += int64(g.groups[gr].RawLen)
 		}
 		if len(misses) > 0 {
-			q := `SELECT id, data FROM groups WHERE id IN (?` + repeatComma(len(misses)-1) + `)`
+			q := `SELECT id, data FROM groups WHERE id IN (?` + strings.Repeat(",?", len(misses)-1) + `)`
 			args := make([]any, len(misses))
 			for i, gr := range misses {
 				args[i] = int64(gr)
@@ -464,26 +384,18 @@ func measureRP(t *testing.T, srcPath, groupDBPath string, b *rpBlockIndex, g *rp
 			if err != nil {
 				t.Fatalf("取组失败：%v", err)
 			}
-			for rows.Next() {
+			for row := range walkRows(t, rows, q) {
 				var (
 					id   int64
 					data []byte
 				)
-				if err := rows.Scan(&id, &data); err != nil {
-					rows.Close()
-					t.Fatalf("读组失败：%v", err)
-				}
+				scanRow(t, row, &id, &data)
 				plain, wasFrame, err := compress.DecompressBytes(data)
 				if err != nil || !wasFrame {
-					rows.Close()
 					t.Fatalf("组 %d 解不开（wasFrame=%v）：%v", id, wasFrame, err)
 				}
 				raw[id] = plain
 				cache.put(uint32(id), plain)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				t.Fatalf("遍历组失败：%v", err)
 			}
 		}
 		out := make([]byte, 0, 512<<10)
@@ -512,22 +424,8 @@ func measureRP(t *testing.T, srcPath, groupDBPath string, b *rpBlockIndex, g *rp
 		res.bytesIn = append(res.bytesIn, need)
 		res.lat = append(res.lat, el)
 	}
-	res.hit, res.miss = cache.hits(), cache.misses()
+	res.hit, res.miss = cache.stats()
 	return res
-}
-
-func (c *rpLRU) hits() int64 {
-	if c == nil {
-		return 0
-	}
-	return c.hit
-}
-
-func (c *rpLRU) misses() int64 {
-	if c == nil {
-		return 0
-	}
-	return c.miss
 }
 
 // ── 小工具 ────────────────────────────────────────────────────────────────
@@ -547,10 +445,7 @@ func openRawSQL(t *testing.T, path string) *sql.DB {
 // rpFirstRows 取前 want 行的下标，**保持 id 原序**。顺序浏览那一组必须用它：
 // 随机抽样会把「顺着会话往下翻」这个前提本身抽掉，测出来的缓存命中率就没意义了。
 func rpFirstRows(n, want int) []int {
-	if want > n {
-		want = n
-	}
-	idx := make([]int, want)
+	idx := make([]int, min(want, n))
 	for i := range idx {
 		idx[i] = i
 	}
@@ -576,17 +471,6 @@ func rpLRULabel(b int) string {
 	return humanBytes(int64(b))
 }
 
-func repeatComma(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	out := make([]byte, 0, n*3)
-	for i := 0; i < n; i++ {
-		out = append(out, ',', '?')
-	}
-	return string(out)
-}
-
 func humanBytes(n int64) string {
 	const unit = 1024
 	if n < unit {
@@ -600,29 +484,11 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.2f %ciB", float64(n)/float64(div), "KMGTP"[exp])
 }
 
-func pctInt(v []int, p float64) int {
+func percentile[T ~int | ~int64](v []T, p float64) T {
 	if len(v) == 0 {
 		return 0
 	}
-	c := append([]int(nil), v...)
-	sort.Ints(c)
-	return c[int(float64(len(c)-1)*p)]
-}
-
-func pctI64(v []int64, p float64) int64 {
-	if len(v) == 0 {
-		return 0
-	}
-	c := append([]int64(nil), v...)
-	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
-	return c[int(float64(len(c)-1)*p)]
-}
-
-func pctDur(v []time.Duration, p float64) time.Duration {
-	if len(v) == 0 {
-		return 0
-	}
-	c := append([]time.Duration(nil), v...)
-	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	c := slices.Clone(v)
+	slices.Sort(c)
 	return c[int(float64(len(c)-1)*p)]
 }

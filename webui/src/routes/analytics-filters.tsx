@@ -15,6 +15,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
   activeFilterCount,
+  FILTER_FIELDS,
   RANGE_PRESETS,
   type AnalyticsFilter,
   type CustomRangeError,
@@ -25,18 +26,8 @@ import { cn } from "@/lib/utils"
 export type { FilterOption }
 
 /** 各筛选维度的可选项集合。键名与 `AnalyticsFilter` 的字段一一对应。 */
-export interface FilterOptions {
-  provider: FilterOption[]
-  model: FilterOption[]
-  key: FilterOption[]
-  name: FilterOption[]
-  ua: FilterOption[]
-  status: FilterOption[]
-}
-
+export type FilterOptions = Record<keyof AnalyticsFilter, FilterOption[]>
 export type RangeKey = RangePreset
-
-const FILTER_FIELDS = ["provider", "model", "key", "name", "ua", "status"] as const
 
 /**
  * 筛选行。
@@ -87,6 +78,18 @@ export function FilterRow({
   const { t } = useTranslation(["analytics", "common"])
   const activeCount = activeFilterCount(filter)
 
+  const rangeInput = (value: string, onChange: (value: string) => void, label: string) => (
+    <Input
+      type="datetime-local"
+      step={1}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      aria-label={label}
+      aria-invalid={customError !== null}
+      className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
+    />
+  )
+
   return (
     <PageHeader title={t("analytics:title")}>
       <ToggleGroup
@@ -102,14 +105,11 @@ export function FilterRow({
         // 而外壳是 overflow-hidden——不换行就会被静默裁掉，"近 30 天"够不着
         className="flex-wrap"
       >
-        {RANGE_PRESETS.map((p) => (
+        {[...RANGE_PRESETS, "custom"].map((p) => (
           <ToggleGroupItem key={p} value={p} size="sm" className="px-2.25">
             {t(`analytics:range.${p}` as never)}
           </ToggleGroupItem>
         ))}
-        <ToggleGroupItem value="custom" size="sm" className="px-2.25">
-          {t("analytics:range.custom")}
-        </ToggleGroupItem>
       </ToggleGroup>
 
       {/* 自定义范围只在选中时占位：常驻会白占掉两个控件的位置，而它多数时候是空的 */}
@@ -119,27 +119,11 @@ export function FilterRow({
               交互、跟系统时区一致，且不必为两个输入框引入新的依赖与焦点管理。
               宽度交给 `auto`（原生控件的固有宽度按语言/字号变），并 `shrink-0`
               不参与压缩——写死宽度会切掉右端的日历图标，而压缩它同样会切掉 */}
-          <Input
-            type="datetime-local"
-            step={1}
-            value={customFrom}
-            onChange={(e) => onCustomFrom(e.target.value)}
-            aria-label={t("analytics:range.custom_from")}
-            aria-invalid={customError !== null}
-            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
-          />
+          {rangeInput(customFrom, onCustomFrom, t("analytics:range.custom_from"))}
           <span className="text-xs text-muted-foreground" aria-hidden="true">
             –
           </span>
-          <Input
-            type="datetime-local"
-            step={1}
-            value={customTo}
-            onChange={(e) => onCustomTo(e.target.value)}
-            aria-label={t("analytics:range.custom_to")}
-            aria-invalid={customError !== null}
-            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
-          />
+          {rangeInput(customTo, onCustomTo, t("analytics:range.custom_to"))}
           {/* 非法时说明**不动数据**：正在编辑的半截输入不该把已有视图清空 */}
           {customError && (
             <span className="text-[11px] text-status-warning-ink">

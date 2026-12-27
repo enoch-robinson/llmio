@@ -20,22 +20,36 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func serveDetector(t *testing.T, name string, handler http.HandlerFunc) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	sock, err := net.Listen("unix", path)
+	requireNoError(t, err)
+	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
+	server := http.Server{Handler: handler}
+	go server.Serve(sock)
+	t.Cleanup(func() { server.Close() })
+}
+
+func pngURI(t *testing.T, width, height int, background image.Image) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	if background != nil {
+		draw.Draw(img, img.Bounds(), background, image.Point{}, draw.Src)
+	}
+	var buf bytes.Buffer
+	requireNoError(t, png.Encode(&buf, img))
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
 func localRPCCounter(t *testing.T) *atomic.Int64 {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "unix")
-	sock, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
 	calls := new(atomic.Int64)
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveDetector(t, "unix", func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		t.Errorf("unexpected detector path %q", r.URL.Path)
 		http.NotFound(w, r)
-	})}
-	go server.Serve(sock)
-	t.Cleanup(func() { server.Close() })
+	})
 	return calls
 }
 
@@ -94,10 +108,7 @@ func TestPrivacyLocalNERPolicyReuse(t *testing.T) {
 		warn.Actions = map[string]Action{"PERSON": {Action: "warn"}, "EMAIL": {Action: "warn"}}
 		allow := nerPolicy("allow", "required")
 		allow.Allow = map[string][]string{"PERSON": {"李明"}, "EMAIL": {"me@example.org"}}
-		e, err := Compile(Config{Audit: AuditSettings{Level: "details"}, Policies: []Policy{mask, warn, allow}, RetentionDays: 30}, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
+		e := mustCompile(t, Config{Audit: AuditSettings{Level: "details"}, Policies: []Policy{mask, warn, allow}, RetentionDays: 30}, 1)
 		p := e.Match(1, "m")
 		out := inspect(t, p, `{"text":"李明 me@example.org"}`)
 		if !bytes.Contains(out, []byte("李明")) || bytes.Contains(out, []byte("@")) || p.Counts["PERSON"] != 0 || p.Counts["EMAIL"] != 2 || p.Warned != 1 {
@@ -182,13 +193,7 @@ func TestPrivacyLocalFailClosed(t *testing.T) {
 	}
 }
 func TestPrivacyLocalDetectors(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "unix")
-	sock, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveDetector(t, "unix", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ner":
 			t.Error("unexpected NER RPC")
@@ -197,9 +202,7 @@ func TestPrivacyLocalDetectors(t *testing.T) {
 		default:
 			t.Error(r.URL.Path)
 		}
-	})}
-	go server.Serve(sock)
-	defer server.Close()
+	})
 	cfg := policy()
 	cfg.NER = "required"
 	cfg.Threshold = .8
@@ -210,25 +213,15 @@ func TestPrivacyLocalDetectors(t *testing.T) {
 	cfg.OmitNames = false
 	cfg.OCR = true
 	p := engineFor(t, cfg).Match(1, "m")
-	img := image.NewRGBA(image.Rect(0, 0, 24, 24))
-	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	raw := `{"text":"` + strings.Repeat("a", 1021) + `李明","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(buf.Bytes()) + `"}}`
+	raw := `{"text":"` + strings.Repeat("a", 1021) + `李明","image_url":{"url":"` + pngURI(t, 24, 24, image.White) + `"}}`
 	out := inspect(t, p, raw)
 	if !strings.Contains(string(out), "李明") || len(p.Counts) != 1 || p.Counts["EMAIL"] != 1 {
 		t.Errorf("window boundary: %+v", p.Counts)
 	}
 	data, err := base64.StdEncoding.DecodeString(strings.Split(gjson.GetBytes(out, "image_url.url").Str, ",")[1])
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	result, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if color.GrayModel.Convert(result.At(10, 10)) != (color.Gray{}) || color.GrayModel.Convert(result.At(20, 20)) != (color.Gray{Y: 255}) || color.GrayModel.Convert(result.At(0, 0)) != (color.Gray{Y: 255}) {
 		t.Fatal("OCR region not redacted")
 	}

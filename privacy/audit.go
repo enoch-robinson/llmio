@@ -215,15 +215,9 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 		id = len(a.values) + 1
 		a.values[hash] = id
 	}
-	action := policy.Actions[kind].Action
-	if policy.Mode == "observe" {
-		action = "observe"
-	} else if action == "" {
-		action = "mask"
-	}
 	h := auditHit{
 		why: why, Score: why.score(), Evidence: why.reasons(),
-		FieldIndex: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: action,
+		FieldIndex: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: policy.actionFor(kind).Action,
 		DetectorVersion: consts.Version, MatchBasis: auditBasis(s.auditRule, kind, value),
 		ContextType: auditContextType(s.auditRule, s.auditRole, text, start),
 		Path:        path, Offset: offset, Value: id, Preview: maskedShape(value), Count: 1,

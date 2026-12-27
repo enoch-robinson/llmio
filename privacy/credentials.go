@@ -209,25 +209,22 @@ func serviceCandidate(c candidate) (int, int) {
 }
 
 func (s *scanner) serviceCredentials(r *ruleScan) {
-	if len(r.text) < 12 || r.flags&(flagDigit|flagQuote|flagUpper) == 0 {
+	if len(r.text) < 12 {
 		return
 	}
-	kelvin := r.flags&flagUnicode != 0 && strings.Contains(r.text, "K")
+	kelvin := strings.Contains(r.text, "K")
 	token := r.hinted(&tokenHint) || kelvin
 	key := r.hinted(&keyHint) || kelvin
 	if token && r.possible(" is", "\tis", "invalid") {
 		s.apply(r, "TOKEN", serviceToken, serviceCandidate)
 	}
-	if r.flags&flagSeparator != 0 && r.hinted(&scopeHint) {
+	if r.hinted(&scopeHint) {
 		if key {
 			s.apply(r, "API_KEY", serviceKey, serviceCandidate)
 		}
 		if r.hinted(&credsHint) {
 			s.apply(r, "SECRET", serviceSecret, serviceCandidate)
 		}
-	}
-	if r.flags&(flagUpper|flagDigit) == 0 {
-		return
 	}
 	if token && r.possible("access") {
 		s.apply(r, "TOKEN", accessToken, accessCandidate)
@@ -328,12 +325,9 @@ func (a *candidateStarts) indexAssignments(text string) {
 }
 
 func (r *ruleScan) walletHint() bool {
-	text, flags := r.text, r.flags
+	text := r.text
 	if r.hinted(&xprvHint) || r.hinted(&walletLabel) {
 		return true
-	}
-	if flags&flagWallet == 0 {
-		return false
 	}
 	// The remaining wallet forms require at least 51 base58 bytes.
 	// Check the run length here; the regex validates the alphabet.
@@ -391,7 +385,6 @@ func (s *scanner) credentialField(r *ruleScan, key string) {
 		}
 		// Keep the whole-field SECRET decision and its exceptions. Merging
 		// overlapping hits otherwise loses the bare value for later copies.
-		before := len(s.hits)
 		s.record(r, "SECRET", 0, len(text))
 		if pair := authPayload.FindStringSubmatchIndex(text); pair != nil {
 			a, b := capturedSpan(pair)
@@ -400,10 +393,6 @@ func (s *scanner) credentialField(r *ruleScan, key string) {
 				text, a, b = view.raw, view.offset(a), view.offset(b)
 			}
 			s.rememberSensitive(text[a:b])
-			if !s.projection && len(s.hits) > before {
-				// A copy does not acquire a single-category tool permission.
-				s.plan.rememberLiteral(text[a:b], "MIXED")
-			}
 		}
 		return
 	case "db_password":
@@ -420,32 +409,25 @@ func (s *scanner) credentialField(r *ruleScan, key string) {
 }
 
 func (s *scanner) credentials(r *ruleScan, key string) {
-	text, flags := r.text, r.flags
-	if flags&flagDigit != 0 && flags&flagPassLabel != 0 && r.passwordLabel() && has(text, "cv", "CV", "Cv", "cV") {
+	text := r.text
+	if r.passwordLabel() && has(text, "cv", "CV", "Cv", "cV") {
 		s.apply(r, "SECRET", cardCode, nil)
 	}
-	if flags&(flagDigit|flagQuote) != 0 && r.hinted(&codeHint) {
-		if flags&flagQuote != 0 {
-			s.apply(r, "SECRET", quotedCode, nil)
-		}
-		if flags&flagDigit != 0 {
-			s.apply(r, "SECRET", accessCode, codeCandidate)
-		}
+	if r.hinted(&codeHint) {
+		s.apply(r, "SECRET", quotedCode, nil)
+		s.apply(r, "SECRET", accessCode, codeCandidate)
 	}
-	if !s.indexed && key != "" {
+	if key != "" {
 		s.auditRule = "credential_field"
 		s.credentialField(r, key)
 		s.auditRule = "credentials"
 	}
-	const localHints = flagDigit | flagUnicode | flagSecretPrefix
-	if flags&localHints == localHints {
-		s.localPasswords(r)
-	}
-	if flags&flagSecretPrefix != 0 && strings.Contains(text, "PRIVATE KEY") {
+	s.localPasswords(r)
+	if strings.Contains(text, "PRIVATE KEY") {
 		s.apply(r, "PRIVATE_KEY", pem, nil)
 	}
 	hasAPI := r.hinted(&apiHint)
-	if flags&flagSeparator != 0 && has(text, ":", "=") {
+	if has(text, ":", "=") {
 		s.auditRule = "assignment"
 		if hasAPI {
 			if strings.Contains(text, "{") && strings.Contains(text, "}") {
@@ -472,24 +454,24 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		}
 	}
 	s.auditRule = "credentials"
-	if flags&flagQuote != 0 && r.passwordLabel() && has(text, "\"", "'") {
+	if r.passwordLabel() && has(text, "\"", "'") {
 		s.apply(r, "SECRET", describedQuotedPassword, nil)
 		s.apply(r, "SECRET", spokenPassword, nil)
 	}
-	if len(text) >= 34 && flags&flagAPI != 0 && strings.Contains(text, "SK") {
+	if len(text) >= 34 && strings.Contains(text, "SK") {
 		s.apply(r, "API_KEY", accountAPIKey, nil)
 	}
-	if hasAPI && (len(text) >= 20 && flags&flagDigit != 0 || flags&flagQuote != 0 && has(text, "'", "\"")) {
+	if hasAPI && (len(text) >= 20 || has(text, "'", "\"")) {
 		s.applyAt(r, "API_KEY", &r.api, spokenRule, spokenKeyCandidate)
 	}
-	if len(text) >= 20 && flags&flagDigit != 0 && hasAPI {
-		if flags&flagQuote != 0 && has(text, "\"", "'") && r.possible(" is the", " indica l") {
+	if len(text) >= 20 && hasAPI {
+		if has(text, "\"", "'") && r.possible(" is the", " indica l") {
 			s.apply(r, "API_KEY", describedKey, containsDigit)
 		} else {
 			s.applyAt(r, "API_KEY", &r.api, describedRule, containsDigit)
 		}
 	}
-	if flags&flagDigit != 0 && len(text) >= 15 && r.passwordLabel() {
+	if len(text) >= 15 && r.passwordLabel() {
 		s.apply(r, "SECRET", barePassword, looksLikePassword)
 		s.apply(r, "SECRET", describedPassword, looksLikePassword)
 	}
@@ -497,15 +479,15 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 		s.apply(r, "API_KEY", xmlKey, nil)
 		s.apply(r, "SECRET", xmlPassword, nil)
 	}
-	if flags&flagSeparator != 0 && strings.Contains(text, "://") {
+	if strings.Contains(text, "://") {
 		s.apply(r, "PASSWORD", uriPass, nil)
 	}
-	cookieField := !s.indexed && (strings.EqualFold(key, "cookie") || strings.EqualFold(key, "set-cookie"))
-	if cookieField || flags&flagSeparator != 0 && (r.hinted(&cookieHint) || flags&flagUnicode != 0 && strings.Contains(text, "K")) {
+	cookieField := strings.EqualFold(key, "cookie") || strings.EqualFold(key, "set-cookie")
+	if cookieField || r.hinted(&cookieHint) || strings.Contains(text, "K") {
 		s.auditRule = "cookie"
 		s.sessionCookies(r, cookieField)
 	}
-	if flags&flagUpper != 0 && strings.IndexByte(text, 'J') >= 0 && strings.Contains(text, "eyJ") {
+	if strings.Contains(text, "eyJ") {
 		s.auditRule = "jwt"
 		s.apply(r, "TOKEN", jwt, nil)
 		s.apply(r, "TOKEN", signedPair, signedPairCandidate)
@@ -513,16 +495,16 @@ func (s *scanner) credentials(r *ruleScan, key string) {
 	if r.hinted(&bearerHint) {
 		s.auditRule = "bearer"
 		s.apply(r, "TOKEN", bearer, bearerCandidate)
-		if flags&flagSeparator != 0 && len(text) >= 39 {
+		if len(text) >= 39 {
 			s.apply(r, "TOKEN", bearerField, hexField)
 		}
 	}
-	if flags&flagAPI != 0 && len(text) >= 11 && (has(text, "_", "-") || strings.Contains(text, "AKIA") || strings.Contains(text, "ASIA") || strings.Contains(text, "AIza") || strings.Contains(text, "SG.")) {
+	if len(text) >= 11 && has(text, "_", "-", "AKIA", "ASIA", "AIza", "SG.") {
 		s.auditRule = "provider_key"
 		s.providerKeys(r)
 	}
 	s.auditRule = "credentials"
-	if len(text) >= 50 && flags&flagDigit != 0 && r.hinted(&credsHint) && r.possible("rotated", "issued", "generated") {
+	if len(text) >= 50 && r.hinted(&credsHint) && r.possible("rotated", "issued", "generated") {
 		s.apply(r, "SECRET", rotatedCredential, hexField)
 	}
 	s.serviceCredentials(r)

@@ -1,6 +1,7 @@
 import type { ChatLog } from "@/lib/api"
 import { formatCost } from "@/lib/format"
 import { computeCost } from "@/lib/logs-columns"
+import { count, CURRENCY_CODES, finite, requestCounts, round, scopedId, timestampOf } from "@/lib/log-diagnostic-values"
 
 /**
  * 会话洞察（当前页样本）。
@@ -17,9 +18,7 @@ import { computeCost } from "@/lib/logs-columns"
  * - 不读取 IO、不发起请求；输出对象不含 session/key/trace/名称/原文/错误/URL。
  */
 
-export const KNOWN_CURRENCIES = new Set(
-  "USD CNY EUR GBP JPY HKD TWD KRW SGD AUD CAD CHF INR".split(" ")
-)
+export const KNOWN_CURRENCIES = new Set(CURRENCY_CODES.split(" "))
 
 export type SessionInsightsTranslate = (
   key: string,
@@ -61,161 +60,63 @@ export type SessionInsightsData = {
   ignored: number
 }
 
-const finite = (value: unknown): number | null =>
-  typeof value === "number" && Number.isFinite(value) ? value : null
-
-const count = (value: unknown): number => Math.max(0, Math.floor(finite(value) ?? 0))
-
-const round = (value: number, digits: number): number => {
-  const factor = 10 ** digits
-  const result = Math.round(value * factor) / factor
-  return result === 0 ? 0 : result
-}
-
-function timestampOf(log: ChatLog): number | null {
-  const parsed = Date.parse(log.CreatedAt)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-function groupKey(log: ChatLog): string | null {
-  const sessionId = typeof log.SessionID === "string" ? log.SessionID : ""
-  // 只用 trim 判断是否纯空白；实际分组键保留原始字符串，不合并不同 ID。
-  if (sessionId.trim() === "") return null
-  // undefined/null/字符串/负数/小数/超安全整数都不是明确有效值；0 有效。
-  const authKeyId = log.AuthKeyID
-  if (
-    typeof authKeyId !== "number" ||
-    !Number.isSafeInteger(authKeyId) ||
-    authKeyId < 0
-  ) {
-    return null
-  }
-  return JSON.stringify([sessionId, authKeyId])
-}
-
-function hasTokenUsage(log: ChatLog): boolean {
-  const cached = count(log.prompt_tokens_details?.cached_tokens)
-  return (
-    count(log.prompt_tokens) > 0 ||
-    count(log.completion_tokens) > 0 ||
-    cached > 0
-  )
-}
-
-function hasAnyPricing(log: ChatLog): boolean {
-  const prices = [log.input_price, log.cache_read_price, log.output_price]
-  return prices.some((price) => (finite(price) ?? 0) !== 0)
-}
-
-function summarizeCost(
-  successLogs: ChatLog[]
-): { status: SessionCostStatus; cost: { value: number; currency: string } | null } {
-  if (successLogs.length === 0) return { status: "unknown", cost: null }
+function summarizeCost(logs: ChatLog[]): Pick<SessionGroupSummary, "costStatus" | "cost"> {
+  const unknown = { costStatus: "unknown", cost: null } as const
   const currencies = new Set<string>()
   let total = 0
-  let known = true
-  let unpricedUsage = false
-  for (const log of successLogs) {
-    const currency =
-      typeof log.currency === "string" ? log.currency.trim().toUpperCase() : ""
-    if (!KNOWN_CURRENCIES.has(currency)) {
-      known = false
-      continue
-    }
+  for (const log of logs) {
+    const currency = typeof log.currency === "string" ? log.currency.trim().toUpperCase() : ""
+    if (!KNOWN_CURRENCIES.has(currency)) return unknown
+    const usage = [log.prompt_tokens, log.completion_tokens, log.prompt_tokens_details?.cached_tokens]
+    const prices = [log.input_price, log.cache_read_price, log.output_price]
     // 有用量但三档单价全为 0，很可能是价格未配置：不能把合计写成确定的 0。
-    if (hasTokenUsage(log) && !hasAnyPricing(log)) unpricedUsage = true
+    if (usage.some((v) => count(v) > 0) && prices.every((v) => (finite(v) ?? 0) === 0)) return unknown
     const value = computeCost(log)
-    if (!Number.isFinite(value)) {
-      known = false
-      continue
-    }
+    if (!Number.isFinite(value)) return unknown
     currencies.add(currency)
     total += value
   }
-  if (!known || currencies.size === 0 || unpricedUsage) {
-    return { status: "unknown", cost: null }
-  }
-  if (currencies.size > 1) return { status: "mixed", cost: null }
-  return {
-    status: "available",
-    cost: { value: round(total, 6), currency: [...currencies][0] },
-  }
+  if (!currencies.size) return unknown
+  if (currencies.size > 1) return { costStatus: "mixed", cost: null }
+  return { costStatus: "available", cost: { value: round(total, 6), currency: [...currencies][0] } }
+}
+
+function chronological(a: ChatLog, b: ChatLog) {
+  return (timestampOf(a) ?? -Infinity) - (timestampOf(b) ?? -Infinity) || a.ID - b.ID
 }
 
 function contextGrowth(successLogs: ChatLog[]): SessionContextGrowth | null {
   if (successLogs.length < 2) return null
-  const ordered = successLogs
-    .map((log, index) => ({
-      log,
-      time: timestampOf(log) ?? -Infinity,
-      index,
-    }))
-    .sort((a, b) => {
-      if (a.time !== b.time) return a.time - b.time
-      if (a.log.ID !== b.log.ID) return a.log.ID - b.log.ID
-      return a.index - b.index
-    })
-  const first = count(ordered[0].log.prompt_tokens)
-  const last = count(ordered[ordered.length - 1].log.prompt_tokens)
+  const ordered = [...successLogs].sort(chronological)
+  const first = count(ordered[0].prompt_tokens)
+  const last = count(ordered[ordered.length - 1].prompt_tokens)
   // 首或末成功项输入 Token 为 0 时可能是 usage 缺失，不能把 0 -> 2000 当作增长。
   if (first === 0 || last === 0) return null
   return { firstPromptTokens: first, lastPromptTokens: last, delta: last - first }
 }
 
 function summarizeGroup(logs: ChatLog[]): Omit<SessionGroupSummary, "alias"> {
-  const attempts = logs.length
-  const failedAttempts = logs.filter((log) => log.Status === "error").length
   const successLogs = logs.filter((log) => log.Status === "success")
-
-  const requestRetries = new Map<string, number>()
-  logs.forEach((log, index) => {
-    const traceId = typeof log.TraceID === "string" ? log.TraceID : ""
-    // 纯空白视为空 TraceID（按行）；非空 TraceID 保留原值作为去重键。
-    const requestKey = traceId.trim() === "" ? `row:${index}` : `trace:${traceId}`
-    const retry = count(log.Retry)
-    const previous = requestRetries.get(requestKey)
-    requestRetries.set(requestKey, previous === undefined ? retry : Math.max(previous, retry))
-  })
-  const retries = [...requestRetries.values()].reduce((sum, value) => sum + value, 0)
-
-  const successTokens = successLogs.reduce(
-    (sum, log) => ({
-      input: sum.input + count(log.prompt_tokens),
-      output: sum.output + count(log.completion_tokens),
-      cached: sum.cached + count(log.prompt_tokens_details?.cached_tokens),
-    }),
-    { input: 0, output: 0, cached: 0 }
-  )
-
-  const times = logs
-    .map(timestampOf)
-    .filter((time): time is number => time !== null)
-  const firstAt = times.length > 0 ? Math.min(...times) : null
-  const lastAt = times.length > 0 ? Math.max(...times) : null
-
-  let latest = logs[0]
-  let latestTime = timestampOf(latest) ?? -Infinity
-  for (const log of logs.slice(1)) {
-    const time = timestampOf(log) ?? -Infinity
-    if (time > latestTime || (time === latestTime && log.ID > latest.ID)) {
-      latest = log
-      latestTime = time
-    }
+  const successTokens = { input: 0, output: 0, cached: 0 }
+  for (const log of successLogs) {
+    successTokens.input += count(log.prompt_tokens)
+    successTokens.output += count(log.completion_tokens)
+    successTokens.cached += count(log.prompt_tokens_details?.cached_tokens)
   }
-
-  const { status: costStatus, cost } = summarizeCost(successLogs)
+  const times = logs.map(timestampOf).filter((time) => time !== null)
+  const latest = logs.reduce((a, b) => chronological(a, b) < 0 ? b : a)
+  const { requests, retries } = requestCounts(logs)
   return {
     latestLogId: latest.ID,
-    firstAt,
-    lastAt,
-    attempts,
-    requests: requestRetries.size,
-    failedAttempts,
+    firstAt: times.length ? Math.min(...times) : null,
+    lastAt: timestampOf(latest),
+    attempts: logs.length,
+    requests,
+    failedAttempts: logs.filter((log) => log.Status === "error").length,
     retries,
     successCount: successLogs.length,
     successTokens,
-    costStatus,
-    cost,
+    ...summarizeCost(successLogs),
     contextGrowth: contextGrowth(successLogs),
   }
 }
@@ -224,11 +125,7 @@ export function buildSessionInsights(logs: readonly ChatLog[]): SessionInsightsD
   const buckets = new Map<string, ChatLog[]>()
   let ignored = 0
   for (const log of logs) {
-    if (!log) {
-      ignored++
-      continue
-    }
-    const key = groupKey(log)
+    const key = log ? scopedId(log.AuthKeyID, log.SessionID) : null
     if (key === null) {
       ignored++
       continue
@@ -252,11 +149,7 @@ export function sessionCostText(
   if (group.costStatus === "available" && group.cost) {
     return `${formatCost(group.cost.value, group.cost.currency)} (${group.cost.currency})`
   }
-  return t(
-    group.costStatus === "mixed"
-      ? "sessionInsights.costUnavailableMixed"
-      : "sessionInsights.costUnavailableUnknown"
-  )
+  return t(group.costStatus === "mixed" ? "sessionInsights.costUnavailableMixed" : "sessionInsights.costUnavailableUnknown")
 }
 
 export function sessionGrowthText(
@@ -264,13 +157,9 @@ export function sessionGrowthText(
   t: SessionInsightsTranslate
 ): string {
   if (!group.contextGrowth) return t("sessionInsights.contextInsufficient")
+  const { firstPromptTokens: first, lastPromptTokens: last, delta } = group.contextGrowth
   return t("sessionInsights.contextGrowthValue", {
-    first: group.contextGrowth.firstPromptTokens,
-    last: group.contextGrowth.lastPromptTokens,
-    delta:
-      group.contextGrowth.delta > 0
-        ? `+${group.contextGrowth.delta}`
-        : group.contextGrowth.delta,
+    first, last, delta: delta > 0 ? "+" + delta : delta,
   })
 }
 

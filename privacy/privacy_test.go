@@ -20,10 +20,27 @@ import (
 func policy() Policy { return Policy{Name: "test", Mode: "enforce", Secrets: true, Personal: true} }
 func engineFor(t testing.TB, ps ...Policy) *Engine {
 	t.Helper()
-	e, err := Compile(Config{Policies: ps, RetentionDays: 30}, 1)
+	return mustCompile(t, Config{Policies: ps, RetentionDays: 30}, 1)
+}
+
+func requireNoError(t testing.TB, err error) {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func mustJSON(t testing.TB, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	requireNoError(t, err)
+	return raw
+}
+
+func mustCompile(t testing.TB, cfg Config, version uint) *Engine {
+	t.Helper()
+	e, err := Compile(cfg, version)
+	requireNoError(t, err)
 	return e
 }
 func inspect(t testing.TB, plan *Plan, raw string) []byte {
@@ -146,6 +163,27 @@ func BenchmarkInspect(b *testing.B) {
 	}
 }
 
+func TestPrivacyCancelledScan(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	e := engineFor(t, policy())
+	for _, raw := range []string{`{"content":"alice@example.org"}`, `{"text":"alice@example.org"}`} {
+		p := e.Match(1, "m")
+		if out, err := p.Inspect(ctx, []byte(raw)); err != Unavailable || out != nil {
+			t.Fatalf("cancelled inspection: %v", err)
+		}
+		if out, err := p.Recheck(ctx, []byte(raw), "", 1, "m"); err != Unavailable || out != nil {
+			t.Fatalf("cancelled recheck: %v", err)
+		}
+		if out, err := p.PreviewDocument(ctx, []byte(raw)); err != Unavailable || out != nil {
+			t.Fatalf("cancelled preview: %v", err)
+		}
+		if p.Masked != 0 || len(p.Counts)+len(p.values)+len(p.displayValues) != 0 || p.HasMapping() {
+			t.Fatal("cancelled scan retained findings")
+		}
+	}
+}
+
 func TestPrivacyBoundaries(t *testing.T) {
 	for _, raw := range []string{
 		`{"conversation":{"id":"prior"}}`,
@@ -173,13 +211,9 @@ func TestPrivacyReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	orig, err := io.ReadAll(req.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	replay, err := req.GetBody()
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	var out bytes.Buffer
 	if _, err = io.CopyBuffer(struct{ io.Writer }{&out}, replay, make([]byte, 1)); err != nil {
 		t.Fatal(err)
@@ -201,15 +235,19 @@ func TestPrivacySanitizedProjection(t *testing.T) {
 		t.Errorf("leaking duplicate %s", b)
 	}
 }
+func checkRejectedFrame(t *testing.T, p *Plan, raw string) {
+	t.Helper()
+	var out bytes.Buffer
+	if _, err := p.Stream(&out).Write([]byte(raw)); err == nil || out.Len() != 0 {
+		t.Errorf("forwarded SSE failure %q", out.String())
+	}
+}
+
 func TestPrivacyStreamError(t *testing.T) {
 	p := engineFor(t, policy()).Match(42, "m")
 	inspect(t, p, `{"text":"test@example.org"}`)
 	for _, raw := range []string{`{"error":{"message":"sensitive"}}`, `{"type":"response.failed","response":{"error":{"message":"sensitive"}}}`} {
-		var b bytes.Buffer
-		s := p.Stream(&b)
-		if _, err := s.Write([]byte("data: " + raw + "\n\n")); err == nil || b.Len() != 0 {
-			t.Errorf("error forwarded %s", b.String())
-		}
+		checkRejectedFrame(t, p, "data: "+raw+"\n\n")
 	}
 }
 
@@ -290,9 +328,7 @@ func TestPrivacyNoPrivilegesFromRecheck(t *testing.T) {
 	p := engineFor(t, policy()).Match(1, "m")
 	tag := gjson.GetBytes(inspect(t, p, `{"text":"test@example.org"}`), "text").Str
 	b, err := p.Recheck(t.Context(), []byte(`{"content":"config@example.org"}`), "", 1, "m")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	p.Activate(b)
 	if p.HasMapping() || bytes.Contains(b, []byte("@")) || bytes.Contains(b, []byte(tag)) {
 		t.Fatal("unexpected mapping")
@@ -413,40 +449,30 @@ func TestPrivacyOutboundBoundaries(t *testing.T) {
 func TestPrivacyMultilineSSE(t *testing.T) {
 	p := engineFor(t, policy()).Match(1, "m")
 	tag := gjson.GetBytes(inspect(t, p, `{"text":"demo@example.org"}`), "text").Str
-	var out bytes.Buffer
-	s := p.Stream(&out)
 	raw := "event: chunk\ndata: {\"choices\":[\ndata: {\"delta\":{\"content\":\"" + tag + "\"}}]}\n\n"
-	if _, err := s.Write([]byte(raw)); err != nil || s.Finish() != nil {
-		t.Fatal(err)
-	}
+	out := terminalStream(t, p, raw)
 	var payload []string
-	for line := range strings.SplitSeq(out.String(), "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if v, ok := strings.CutPrefix(line, "data:"); ok {
 			payload = append(payload, v)
 		}
 	}
 	text := strings.Join(payload, "\n")
 	if !json.Valid([]byte(text)) || gjson.Get(text, "choices.0.delta.content").Str != "demo@example.org" {
-		t.Errorf("invalid event: %s", out.String())
+		t.Errorf("invalid event: %s", out)
 	}
 }
 
 func TestPrivacySSETerminal(t *testing.T) {
 	p := engineFor(t, policy()).Match(42, "m")
 	inspect(t, p, `{"text":"demo@example.org"}`)
-	var b bytes.Buffer
-	s := p.Stream(&b)
 	input := "data: {\"choices\":[{\"index\":2,\"delta\":{\"content\":\"example [\"}}]}\n\ndata: {\"choices\":[{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-	_, err := s.Write([]byte(input))
-	if err != nil || s.Finish() != nil || !strings.Contains(b.String(), `"content":"["`) || strings.Index(b.String(), `"content":"["`) > strings.Index(b.String(), "finish_reason") {
-		t.Errorf("lost trailing bracket: %v %q", err, b.String())
+	out := terminalStream(t, p, input)
+	if !strings.Contains(out, `"content":"["`) || strings.Index(out, `"content":"["`) > strings.Index(out, "finish_reason") {
+		t.Errorf("lost trailing bracket: %q", out)
 	}
 	for _, raw := range []string{"event: error\ndata: {\"message\":\"sensitive\"}\n\n", "data: {\"status\":\"failed\",\"message\":\"sensitive\"}\n\n", "data: {\"type\":\"response.failed\",\"message\":\"sensitive\"}\n\n"} {
-		b.Reset()
-		s = p.Stream(&b)
-		if _, err := s.Write([]byte(raw)); err == nil || b.Len() != 0 {
-			t.Errorf("forwarded SSE failure %q", b.String())
-		}
+		checkRejectedFrame(t, p, raw)
 	}
 }
 func TestPrivacyResponsesToolIdentity(t *testing.T) {

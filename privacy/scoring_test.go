@@ -36,7 +36,7 @@ func TestRegionalEvidence(t *testing.T) {
 			}
 		}
 		p := e.Match(1, "m")
-		out := personalProjection(t, p, `{"`+tc.key+`":"`+tc.value+`"}`)
+		out := projectJSON(t, p, `{"`+tc.key+`":"`+tc.value+`"}`)
 		if h := personalDisplayHits(t, p, tc.value, tc.key); len(h) != 1 || h[0].kind != tc.kind || gjson.GetBytes(out, tc.key).Str != "[REDACTED]" {
 			t.Error(tc.key, h)
 		}
@@ -53,11 +53,9 @@ func checkPersonalKeyEvidence(t *testing.T, p *Plan, before, value, after string
 	t.Helper()
 	text := before + value + after
 	s := p.displayScanner(t.Context())
-	if err := s.displayRules(text, "content"); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, s.displayRules(text, "content"))
 	h := merged(s.hits)
-	out := personalProjection(t, p, string(contextPayload(t, text)))
+	out := projectJSON(t, p, contextPayload(t, text))
 	if len(h) != 1 || h[0].exact != exact || h[0].start != len(before) || h[0].end != len(before)+len(value) || gjson.GetBytes(out, "content").Str != before+"[REDACTED]"+after {
 		t.Errorf("%s: wrong credential boundaries or classes: %+v", before, h)
 	}
@@ -80,7 +78,7 @@ func TestServiceKeyContext(t *testing.T) {
 	} {
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, []byte(input))
-		out := personalProjection(t, p, input)
+		out := projectJSON(t, p, input)
 		key := "content"
 		if !gjson.Get(input, key).Exists() {
 			key = "widget_key"
@@ -93,7 +91,7 @@ func TestServiceKeyContext(t *testing.T) {
 	}
 	for _, field := range []string{"trace_id", "cache_key", "public_key", "public-key", "partition_key", "primary_key", "sort_key", "object_key", "key_id"} {
 		raw := `{"content":"` + field + `=` + value + `"}`
-		if string(personalProjection(t, e.Match(1, "m"), raw)) != raw {
+		if string(projectJSON(t, e.Match(1, "m"), raw)) != raw {
 			t.Error(field)
 		}
 	}
@@ -102,7 +100,7 @@ func TestServiceKeyContext(t *testing.T) {
 func TestEntropyFallback(t *testing.T) {
 	const token = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZ"
 	raw := contextPayload(t, "signing_key: "+token)
-	if !bytes.Equal(personalProjection(t, engineFor(t, policy()).Match(1, "m"), string(raw)), raw) {
+	if !bytes.Equal(projectJSON(t, engineFor(t, policy()).Match(1, "m"), raw), raw) {
 		t.Fatal("opt-in")
 	}
 	cfg := policy()
@@ -121,7 +119,7 @@ func TestEntropyFallback(t *testing.T) {
 	}
 	for _, field := range []string{"request_id", "traceId", "customer-id", "sha256"} {
 		raw := `{"` + field + `":"` + token + `"}`
-		if string(personalProjection(t, e.Match(1, "m"), raw)) != raw {
+		if string(projectJSON(t, e.Match(1, "m"), raw)) != raw {
 			t.Error(field)
 		}
 	}
@@ -142,10 +140,7 @@ func TestScoredAuditReplay(t *testing.T) {
 	cfg.Policies[0].UnlabeledCredentials = true
 	cfg.Policies[0].OmitNames = false
 	cfg.Policies[0].OmitAddresses = false
-	e, err := Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := mustCompile(t, cfg, 1)
 	for _, tc := range []struct {
 		label, value, rule string
 		score              int
@@ -161,7 +156,7 @@ func TestScoredAuditReplay(t *testing.T) {
 		for i := range 2 {
 			p := e.Match(1, "m")
 			personalRequestUnchanged(t, p, raw)
-			out := personalProjection(t, p, string(raw))
+			out := projectJSON(t, p, raw)
 			audit, _ := p.AuditDetails(time.Now())
 			if p.Profile.Reused != i || p.trail != nil || len(audit) != 0 || bytes.Contains(out, []byte(tc.value)) {
 				t.Fatal(tc.rule, p.Profile, p.Counts)
@@ -189,7 +184,7 @@ func TestEvidencePolicyScopes(t *testing.T) {
 	for _, raw := range []string{`{"姓名":"张三"}`, `{"content":"车牌号：粤Ｂ１２３４５"}`, `{"content":"USCC=91110108MA0123456G"}`} {
 		p := e.Match(1, "m")
 		personalRequestUnchanged(t, p, []byte(raw))
-		if out := personalProjection(t, p, raw); bytes.Count(out, []byte("[REDACTED]")) != 1 {
+		if out := projectJSON(t, p, raw); bytes.Count(out, []byte("[REDACTED]")) != 1 {
 			t.Errorf("missing display protection: %s", out)
 		}
 	}
@@ -222,7 +217,7 @@ func TestOptionalPersonalScope(t *testing.T) {
 		if len(p.Counts) != 1 || p.Counts["EMAIL"] != 1 || bytes.Contains(out, []byte("alice@example.org")) {
 			t.Error(tc, p.Counts)
 		}
-		safe := personalProjection(t, p, raw)
+		safe := projectJSON(t, p, raw)
 		for _, v := range []string{"张三", "李明", "123 Example Street", "示例路12号"} {
 			if !bytes.Contains(out, []byte(v)) || bytes.Contains(safe, []byte(v)) {
 				t.Error(tc, v)
@@ -251,12 +246,12 @@ func TestIdentifierEvidence(t *testing.T) {
 	e := engineFor(t, cfg)
 	const token = "Xt7aQ9pMcVb3Lz0Yk2Rw8NgFj6Hs4DeZB3XF0p1R7jQ9mkZt"
 	for _, raw := range []string{`{"trace_id":"` + token + `"}`, `{"content":"request_id: \"` + token + `\""}`, `{"content":"ssh-ed25519 ` + token + `"}`, `{"content":"trace_id: ` + token + `"}`, `{"content":"request-id=` + token + `"}`, `{"content":"value: ` + token[:32] + `"}`} {
-		if out := personalProjection(t, e.Match(1, "m"), raw); string(out) != raw {
+		if out := projectJSON(t, e.Match(1, "m"), raw); string(out) != raw {
 			t.Errorf("identifier masked: %s", out)
 		}
 	}
 	for _, raw := range []string{`{"content":"trace_id: ` + token + ` token = \"` + token + `\""}`, `{"content":"token = \"` + token + `\""}`} {
-		if out := personalProjection(t, e.Match(1, "m"), raw); bytes.Contains(out, []byte(token)) {
+		if out := projectJSON(t, e.Match(1, "m"), raw); bytes.Contains(out, []byte(token)) {
 			t.Error("credential or duplicate leaked")
 		}
 	}
@@ -277,7 +272,7 @@ func TestPublicEncodingContext(t *testing.T) {
 	}
 	for _, text := range []string{"-----BEGIN PUBLIC KEY-----\n" + v + "\n-----END CERTIFICATE-----", "-----BEGIN PRIVATE KEY-----\n" + v + "\n-----END PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----\npassword = \"" + v + "\"\n-----END CERTIFICATE-----"} {
 		p := e.Match(1, "m")
-		if bytes.Contains(personalProjection(t, p, string(contextPayload(t, text))), []byte(v)) {
+		if bytes.Contains(projectJSON(t, p, contextPayload(t, text)), []byte(v)) {
 			t.Error("lost detection")
 		}
 	}

@@ -2,7 +2,9 @@ package modelmeta
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -10,11 +12,73 @@ import (
 	"github.com/atopos31/llmio/providers"
 )
 
-// fetchTimeout 是一次抓取的响应头超时。
-//
-// 5.3 MB（gzip 后约 531 KB）在慢线路上也可能要十几秒，30 秒是照着
-// 「最慢的正常情况 + 余量」定的，不是照着快照定的。
-const fetchTimeout = 30 * time.Second
+const (
+	fetchTimeout      = 30 * time.Second
+	fetchTotalTimeout = 90 * time.Second
+)
+
+type endpoint struct {
+	url     string
+	timeout time.Duration
+	decode  func([]byte) (*Catalog, error)
+}
+
+var endpoints = map[string]endpoint{
+	SourceModelsDev: {modelsDevURL, fetchTotalTimeout, decodeMap(SourceModelsDev, parseModelsDev)},
+	SourceLiteLLM:   {liteLLMURL, fetchTotalTimeout, decodeMap(SourceLiteLLM, parseLiteLLM)},
+	SourceVercel:    {vercelURL, fetchTimeout, parseVercel},
+	SourceHuggingFace: {huggingFaceURL, fetchTimeout, func(body []byte) (*Catalog, error) {
+		return parseHuggingFace(body, time.Now())
+	}},
+}
+
+func decodeMap[T any](name string, parse func(map[string]T, time.Time) *Catalog) func([]byte) (*Catalog, error) {
+	return func(body []byte) (*Catalog, error) {
+		var raw map[string]T
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, fmt.Errorf("%s: decode: %w", name, err)
+		}
+		cat := parse(raw, time.Now())
+		if len(cat.entries) == 0 {
+			return nil, fmt.Errorf("%s: empty model catalog", name)
+		}
+		return cat, nil
+	}
+}
+
+type remoteSource struct {
+	name   string
+	client httpDoer
+}
+
+func (s remoteSource) Name() string { return s.name }
+
+func (s remoteSource) Fetch(ctx context.Context) (*Catalog, error) {
+	ep := endpoints[s.name]
+	ctx, cancel := context.WithTimeout(ctx, ep.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	res, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("%s: empty response", s.name)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: status code %d", s.name, res.StatusCode)
+	}
+	body, err := readBoundedBody(res.Body, maxResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%s: read body: %w", s.name, err)
+	}
+	return ep.decode(body)
+}
 
 // errFetchHeaderTimeout 表示在预算内未等到响应头，与上游断开（context.Canceled）
 // 区分开，避免后台刷新把网络抖动误判成别的原因。
@@ -38,16 +102,11 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 	return body, nil
 }
 
-// httpDoer 让两个 Source 的抓取可以被测试换掉。
 type httpDoer interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
-// timeoutDoer 在 httpDoer 外补回按请求的响应头超时。providers.GetClient 不再
-// 把超时配进 Transport（避免按超时值碎片化连接池），头阶段限时改由这里以
-// AfterFunc + WithCancelCause 实现：收到响应头即停止计时，不限制 body 传输；
-// cancel 挂在包装的响应体上，读完或关闭时释放。后台刷新的 ctx 来自
-// context.WithoutCancel(Background)，不补这一层 cancel 就会随抓取泄漏。
+// 共享连接池不设响应头超时，收到响应头后停止计时，读完或关闭响应体再释放 context。
 type timeoutDoer struct {
 	doer  httpDoer
 	limit time.Duration
@@ -59,15 +118,14 @@ func (d timeoutDoer) Do(req *http.Request) (*http.Response, error) {
 
 	timer := time.AfterFunc(d.limit, func() { cancel(errFetchHeaderTimeout) })
 	res, err := d.doer.Do(req)
-	if err != nil {
-		timer.Stop()
+	timer.Stop()
+	if err != nil || res == nil {
 		if context.Cause(attemptCtx) == errFetchHeaderTimeout {
 			err = errFetchHeaderTimeout
 		}
 		cancel(nil)
 		return nil, err
 	}
-	timer.Stop()
 	res.Body = &cancelBody{ReadCloser: res.Body, cancel: cancel}
 	return res, nil
 }
@@ -92,14 +150,7 @@ func (b *cancelBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// defaultHTTPClient 复用 providers 的客户端缓存，从而继承同一份代理配置。
-//
-// proxy 传空串走 http.ProxyFromEnvironment —— 这两个端点没有"属于哪个上游"
-// 可言，环境变量里的代理是唯一合理的来源。
-//
-// 关于 gzip：**不显式设 Accept-Encoding**。Go 的 Transport 会在请求没有
-// 该头时自己加上 gzip 并透明解压，效果与手写一遍相同（5,315,044 B → 530,868 B），
-// 但少一处"设了头就得自己解压"的坑。
+// 复用环境代理和连接池，保留 Transport 自动协商、解压 gzip 的行为。
 func defaultHTTPClient() httpDoer {
 	return timeoutDoer{doer: providers.GetClient(""), limit: fetchTimeout}
 }
