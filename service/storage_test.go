@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -35,7 +36,7 @@ func makeOldDatabase(t *testing.T, rows int) string {
 func seedOldDatabase(t *testing.T, path string, rows int) {
 	t.Helper()
 	seed := openTestSQLite(t, path)
-	defer closeLogTestDB(t, seed)
+	defer testdb.Close(t, seed)
 	requireNoError(t, seed.Exec(`CREATE TABLE seed (id INTEGER PRIMARY KEY, body BLOB)`).Error)
 	// 只需撑出页数。传 string 避免驱动将 []byte 展开成多列。
 	body := string(make([]byte, 16<<10))
@@ -53,7 +54,7 @@ func autoVacuumOf(t *testing.T, path string) int64 {
 	t.Helper()
 	// 另开连接验证 auto_vacuum 确实写进了文件头。
 	db := openTestSQLite(t, path)
-	defer closeLogTestDB(t, db)
+	defer testdb.Close(t, db)
 	var v int64
 	requireNoError(t, db.Raw(`PRAGMA auto_vacuum`).Row().Scan(&v))
 	return v

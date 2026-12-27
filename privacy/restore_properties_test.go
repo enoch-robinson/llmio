@@ -153,12 +153,15 @@ func sseChoice(index int, field, text, nl string) string {
 	return "data: " + ssePayload(index, field, text) + nl + nl
 }
 
-func parseSSELanes(raw string) map[string]string {
+// Decode the wire output independently of the production SSE framer.
+// Multiple data lines in one event form a single JSON document.
+func sseFrames(t *testing.T, raw string) []gjson.Result {
+	t.Helper()
 	raw = strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
-	out := make(map[string]string)
-	for _, frame := range strings.Split(raw, "\n\n") {
+	var frames []gjson.Result
+	for frame := range strings.SplitSeq(raw, "\n\n") {
 		var data []string
-		for _, line := range strings.Split(frame, "\n") {
+		for line := range strings.SplitSeq(frame, "\n") {
 			if v, ok := strings.CutPrefix(line, "data:"); ok {
 				data = append(data, strings.TrimPrefix(v, " "))
 			}
@@ -167,7 +170,18 @@ func parseSSELanes(raw string) map[string]string {
 		if payload == "" || payload == "[DONE]" {
 			continue
 		}
-		gjson.Parse(payload).Get("choices").ForEach(func(_, ch gjson.Result) bool {
+		if !gjson.Valid(payload) {
+			t.Fatalf("invalid SSE payload: %q", payload)
+		}
+		frames = append(frames, gjson.Parse(payload))
+	}
+	return frames
+}
+
+func chatLanes(frames []gjson.Result) map[string]string {
+	out := make(map[string]string)
+	for _, frame := range frames {
+		frame.Get("choices").ForEach(func(_, ch gjson.Result) bool {
 			idx := ch.Get("index").Int()
 			d := ch.Get("delta")
 			if c := d.Get("content"); c.Type == gjson.String {
@@ -210,7 +224,7 @@ func checkSSE(t *testing.T, p *Plan, name string, writes int, want map[string]st
 	if err != nil || writes >= 0 && n != writes {
 		t.Fatalf("%s: writes=%d err=%v", name, n, err)
 	}
-	got := parseSSELanes(out)
+	got := chatLanes(sseFrames(t, out))
 	for lane, exp := range want {
 		if got[lane] != exp {
 			t.Fatalf("%s lane %s: got %q, want %q", name, lane, got[lane], exp)
@@ -312,6 +326,8 @@ func TestRestoreSSELineEndings(t *testing.T) {
 	for _, nl := range []string{"\n", "\r\n", "\r"} {
 		stream := "data: " + string(payload) + nl + nl + "data: [DONE]" + nl + nl
 		checkSSESplits(t, p, stream, 2, want, 1, 2, 3, 7)
+		multiline := strings.Replace(stream, `"choices":`, `"choices":`+nl+"data: ", 1)
+		checkSSE(t, p, "multiline", 2, want, multiline)
 		rawErr := "event: error" + nl + `data: {"x":"secret"}` + nl + nl
 		out, _, err := runSSE(p, rawErr)
 		if err != BadResponse || out != "" {
@@ -422,7 +438,7 @@ func TestRestoreStreamMissingCounts(t *testing.T) {
 				t.Fatalf("ordinary err=%v restored=%d missing=%d", err, p.Restored, p.Missing)
 			}
 			p.Restored, p.Missing = 0, 0
-			lanes := parseSSELanes(terminalStream(t, p, stream))
+			lanes := chatLanes(sseFrames(t, terminalStream(t, p, stream)))
 			for lane, path := range map[string]string{"c0": "0.message.content", "c0r": "0.message.refusal", "c1": "1.message.content"} {
 				ordinary := gjson.GetBytes(out, "choices."+path).Str
 				if ordinary != expected[lane] || lanes[lane] != expected[lane] {
@@ -437,7 +453,7 @@ func TestRestoreStreamMissingCounts(t *testing.T) {
 	t.Run("incomplete tail at end", func(t *testing.T) {
 		p, _ := terminalPlan(t)
 		out := terminalStream(t, p, sseChoice(0, "content", "keep "+partial, "\n")+"data: [DONE]\n\n")
-		if got := parseSSELanes(out)["c0"]; got != "keep "+partial || p.Missing != 0 {
+		if got := chatLanes(sseFrames(t, out))["c0"]; got != "keep "+partial || p.Missing != 0 {
 			t.Fatalf("c0=%q missing=%d", got, p.Missing)
 		}
 	})

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/compress"
 	"github.com/atopos31/llmio/pkg/env"
@@ -60,10 +61,10 @@ func newLogTestDB(t *testing.T) *logTestDB {
 
 func snapshotEmptyLogDB(t *testing.T, path string) []byte {
 	t.Helper()
-	restore := saveModelDB()
+	restore := testdb.SaveGlobals()
 	defer restore()
 	models.Init(t.Context(), path)
-	closeLogTestDB(t, models.DB)
+	testdb.Close(t, models.DB)
 	data, err := os.ReadFile(path)
 	requireNoError(t, err)
 	return data
@@ -71,7 +72,7 @@ func snapshotEmptyLogDB(t *testing.T, path string) []byte {
 
 func initLogTestDB(t *testing.T, path string) *logTestDB {
 	t.Helper()
-	restore := saveModelDB()
+	restore := testdb.SaveGlobals()
 	models.Init(context.Background(), path)
 	fixture := &logTestDB{db: models.DB}
 	clearCompressSignals()
@@ -83,7 +84,7 @@ func initLogTestDB(t *testing.T, path string) *logTestDB {
 		clearCompressSignals()
 		deferPackHotPath.Store(false)
 		restore()
-		closeLogTestDB(t, fixture.db)
+		testdb.Close(t, fixture.db)
 	})
 	return fixture
 }
@@ -548,7 +549,7 @@ func TestStartLogCompress_ReleasesReservationWhenRunFails(t *testing.T) {
 	db := setupLogCompressTestDB(t)
 	ctx := t.Context()
 	// 占位不读库；让后台读取策略失败，验证失败路径也释放占位。
-	closeLogTestDB(t, db)
+	testdb.Close(t, db)
 	requireNoError(t, StartLogCompress(ctx, false))
 	awaitCompressIdleForTest(t)
 
@@ -960,7 +961,7 @@ func TestShouldRescanFromZero(t *testing.T) {
 	seedBigRows(t, ctx, 1, 1, 8<<10)
 	mustMigrate(t, modePack, false)
 	logEqual(t, "迁移结束", ShouldRescanFromZero(ctx), true)
-	closeLogTestDB(t, db)
+	testdb.Close(t, db)
 	logEqual(t, "状态不可读", ShouldRescanFromZero(ctx), false)
 }
 

@@ -1,14 +1,14 @@
 import type { Scope } from "@/lib/privacy";
-import type { Provider } from "@/lib/api";
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { useEditor } from "@/hooks/use-editor";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useFieldArray, useForm, type UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { z } from "zod";
 import { configAPI, createModelProvider, defaultModelAutofillPolicy, getModelMetadata, updateModelProvider } from "@/lib/api";
-import type { Model, ModelAutofillPolicy, ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider, ProviderModel } from "@/lib/api";
+import type { Model, ModelAutofillPolicy, ModelMetadataCandidate, ModelMetadataSuggestion, ModelWithProvider, Provider } from "@/lib/api";
 import {
   AUTOFILL_FIELDS,
   classifyFailure,
@@ -67,9 +67,8 @@ type UseModelProviderFormParams = {
   selectedModelId: number | null;
   models: Model[];
   providers?: Provider[];
-  providerModelsMap: Record<number, ProviderModel[]>;
-  loadProviderModels: (providerId: number, force?: boolean) => Promise<void>;
   onSaved: (modelId: number, delta: 0 | 1) => void;
+  onConfigure?: (scope: Scope) => void;
 };
 
 const AUTOFILL_DEBOUNCE_MS = 400;
@@ -237,7 +236,7 @@ function createAutofill(
     const request: Lookup = {};
     lookup = request;
     const ready = idle(policy);
-    const current = () => lookup === request && readTarget().key === key;
+    const current = () => isOpen() && lookup === request && readTarget().key === key;
     let retries = 0;
 
     async function query(targetChanged: boolean) {
@@ -280,6 +279,7 @@ function createAutofill(
       policy = null;
       void readPolicy().then(next => {
         policy = next;
+        if (!isOpen()) return;
         publish(prev => ({ ...prev, enabled: next.enabled, overwrite: next.overwrite }));
         sync();
       });
@@ -354,9 +354,8 @@ export const useModelProviderForm = ({
   selectedModelId,
   models,
   providers = [],
-  providerModelsMap,
-  loadProviderModels,
   onSaved,
+  onConfigure,
 }: UseModelProviderFormParams) => {
   const { t } = useTranslation("models");
   const schema = useMemo(() => createAssociationSchema(t), [t]);
@@ -371,60 +370,37 @@ export const useModelProviderForm = ({
   });
   const selectedProviderId = form.watch("provider_id");
   const providerName = form.watch("provider_name");
-  const [showProviderModels, setShowProviderModels] = useState(false);
   const [peakTerms, setPeakTerms] = useState<PeakTermsForm | null>(null);
   const [peakSubmitAttempt, setPeakSubmitAttempt] = useState(0);
   const [autofill, publish] = useState(() => idle(defaultModelAutofillPolicy));
 
-  const [dialog, renderDialog] = useState<{
-    open: boolean;
-    saving: boolean;
-    editingAssociation: ModelWithProvider | null;
-  }>({ open: false, saving: false, editingAssociation: null });
-  const session = useRef(dialog);
-  const [fill] = useState(() => createAutofill(form, publish, () => session.current.open));
-  const { open, editingAssociation } = dialog;
+  const { open, editing, saving, begin, close, isOpen, save } = useEditor<ModelWithProvider>();
+  const [fill] = useState(() => createAutofill(form, publish, isOpen));
 
-  const transition = useCallback((next: typeof dialog) => {
-    session.current = next;
-    if (!next.open) fill.cancel();
-    renderDialog(next);
-  }, [fill]);
-
-  const setOpen = useCallback((next: boolean) => {
-    transition({ ...session.current, open: next, saving: false });
-  }, [transition]);
-
+  useLayoutEffect(() => close(), [selectedModelId, close]);
   useEffect(() => {
-    setOpen(false);
-    return () => {
-      session.current = { ...session.current, open: false };
-      fill.cancel();
-    };
-  }, [selectedModelId, fill, setOpen]);
-
-  useEffect(() => {
-    if (open && selectedProviderId > 0) void loadProviderModels(selectedProviderId);
-    setShowProviderModels(false);
-  }, [open, selectedProviderId, loadProviderModels]);
+    if (open) return fill.cancel;
+  }, [fill, open]);
 
   useEffect(() => fill.subscribe(), [fill]);
-  useEffect(() => fill.sync(), [fill, open, selectedProviderId, providerName]);
+  useEffect(() => fill.sync(), [fill, selectedProviderId, providerName]);
 
   function openDialog(modelId = defaultModelId, row?: ModelWithProvider) {
     form.reset(initialValues(modelId, row));
     setPeakTerms(row?.Peak ? termsToForm(row.Peak) : null);
     setPeakSubmitAttempt(0);
     fill.reset();
-    transition({ open: true, saving: false, editingAssociation: row ?? null });
+    begin(row);
+    // 即使同一批更新中重新打开相同目标，也要启动新查询。
+    fill.sync();
   }
 
-  async function submit(values: ModelProviderFormValues, configure?: (scope: Scope) => void) {
+  async function submit(values: ModelProviderFormValues, configure = false) {
+    if (!isOpen() || saving) return;
     if (peakTerms && validateTermsForm(peakTerms).length) {
       setPeakSubmitAttempt(n => n + 1);
       return;
     }
-    if (!session.current.open || session.current.saving) return;
     const extraBody = parseExtraBody(values.extra_body);
     if (!extraBody) {
       form.setError("extra_body", {
@@ -438,80 +414,64 @@ export const useModelProviderForm = ({
       const name = key.trim();
       if (name) headers[name] = value ?? "";
     }
+    const { tier_policy, fast_fallback, ...base } = values;
     const target = providers.find(p => p.ID === values.provider_id);
     const subscription = target?.Type === CHATGPT_OAUTH_PROVIDER_TYPE;
-    const leaving = editingAssociation && target && !subscription && providers.some(p =>
-      p.ID === editingAssociation.ProviderID && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE
+    const leaving = editing && target && !subscription && providers.some(p =>
+      p.ID === editing.ProviderID && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE
     );
     const payload = {
-      model_id: editingAssociation?.ModelID ?? values.model_id,
-      provider_name: values.provider_name,
-      provider_id: values.provider_id,
+      ...base,
+      model_id: editing?.ModelID ?? values.model_id,
       ...(subscription && {
-        tier_policy: values.tier_policy ?? "client",
-        fast_fallback: values.tier_policy !== "standard" && !!values.fast_fallback,
+        tier_policy: tier_policy ?? "client",
+        fast_fallback: tier_policy !== "standard" && !!fast_fallback,
       }),
-      tool_call: values.tool_call,
-      structured_output: values.structured_output,
-      image: values.image,
-      with_header: values.with_header,
       backup: values.backup ?? false,
       customer_headers: headers,
       extra_body: extraBody,
-      weight: values.weight,
       input_price: values.input_price ?? 0,
       cache_read_price: values.cache_read_price ?? 0,
       output_price: values.output_price ?? 0,
       currency: values.currency ?? "CNY",
       peak: peakTerms ? termsFormToPayload(peakTerms) : null,
     };
-    const submitted = { ...session.current, saving: true };
-    transition(submitted);
-    try {
-      const saved = editingAssociation
-        ? await updateModelProvider(editingAssociation.ID, leaving
-          ? { ...payload, tier_policy: "", fast_fallback: false }
-          : payload)
-        : await createModelProvider(payload);
-      onSaved(payload.model_id, editingAssociation ? 0 : 1);
-      if (session.current !== submitted) return;
-      if (!editingAssociation) {
-        configure?.({ kind: "association_ids", id: saved.ID, name: saved.ProviderModel });
-      }
-      toast.success(t(editingAssociation ? "toast.association_updated" : "toast.association_created"));
-      setOpen(false);
-    } catch (err) {
-      if (session.current !== submitted) return;
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t(editingAssociation ? "toast.association_update_failed" : "toast.association_create_failed", { message }));
-    } finally {
-      if (session.current === submitted) transition({ ...submitted, saving: false });
-    }
-  }
-
-  function sortProviderModels(providerId: number, query: string): ProviderModel[] {
-    const choices = providerModelsMap[providerId] ?? [];
-    if (!query) return choices;
-    const normalized = query.toLowerCase();
-    const score = (id: string) => {
-      const value = id.toLowerCase();
-      if (value === normalized) return 1000;
-      const match = value.startsWith(normalized) ? 700 : value.includes(normalized) ? 200 : 0;
-      return match - Math.abs(value.length - normalized.length);
-    };
-    return [...choices].sort((a, b) => score(b.id) - score(a.id));
+    return save(
+      async () => {
+        const saved = editing
+          ? await updateModelProvider(editing.ID, leaving
+            ? { ...payload, tier_policy: "", fast_fallback: false }
+            : payload)
+          : await createModelProvider(payload);
+        onSaved(payload.model_id, editing ? 0 : 1);
+        return saved;
+      },
+      saved => {
+        if (!editing && configure) {
+          onConfigure?.({ kind: "association_ids", id: saved.ID, name: saved.ProviderModel });
+        }
+        toast.success(t(editing ? "toast.association_updated" : "toast.association_created"));
+      },
+      error => {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.error(t(editing ? "toast.association_update_failed" : "toast.association_create_failed", { message }));
+      },
+    );
   }
 
   return {
-    ...dialog,
+    open,
+    editing,
+    saving,
+    close,
     form,
-    setOpen,
-    showProviderModels,
-    setShowProviderModels,
+    models,
+    providers,
     headerFields,
     appendHeader,
     removeHeader,
     selectedProviderId,
+    providerName,
     peakTerms,
     setPeakTerms,
     peakSubmitAttempt,
@@ -521,6 +481,5 @@ export const useModelProviderForm = ({
     openEditDialog: (row: ModelWithProvider) => openDialog(row.ModelID, row),
     openCreateDialog: (modelId?: number) => openDialog(modelId),
     submit,
-    sortProviderModels,
   };
 };

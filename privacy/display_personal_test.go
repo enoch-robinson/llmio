@@ -3,8 +3,6 @@ package privacy
 import (
 	"bytes"
 	"testing"
-
-	"github.com/tidwall/gjson"
 )
 
 func checkUnchangedProjection(t *testing.T, e *Engine, text string) {
@@ -26,13 +24,7 @@ func checkPersonalSpan(t *testing.T, p *Plan, kind, before, value, after string)
 	t.Helper()
 	text := before + value + after
 	h := personalDisplayHits(t, p, text, "content")
-	if len(h) != 1 || h[0].kind != kind || h[0].start != len(before) || h[0].end != len(before)+len(value) {
-		t.Errorf("%s %q: incorrect display spans %+v", kind, value, h)
-	}
-	out := projectJSON(t, p, contextPayload(t, text))
-	if gjson.GetBytes(out, "content").Str != before+"[REDACTED]"+after {
-		t.Errorf("%s %q: incorrect projection %s", kind, value, out)
-	}
+	checkDisplaySpan(t, p, h, text, len(before), value, kind)
 }
 
 func personalRequestUnchanged(t *testing.T, p *Plan, raw []byte) {

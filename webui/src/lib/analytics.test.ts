@@ -40,6 +40,7 @@ import {
   type AnalyticsFilter,
   type ModelSort,
 } from "@/lib/analytics"
+import { filterUniverseOptions } from "@/lib/analytics-snapshot"
 import { group, jointGroup, statsFixture as statsWith } from "@/routes/analytics-test-fixtures"
 import type { AuthKeyItem, ErrorGroup, GroupStat } from "@/lib/api"
 
@@ -75,15 +76,14 @@ describe("presetRange", () => {
     expect(to.getHours()).toBe(0)
   })
 
-  it("近 N 小时是滚动窗口，右端是此刻", () => {
-    const r = presetRange("last_24h", now)
-    expect(r.to - r.from).toBe(24 * 3600)
+  it.each([
+    ["last_24h", 1],
+    ["last_7d", 7],
+    ["last_30d", 30],
+  ] as const)("%s 按整天数滚动，右端是此刻", (preset, days) => {
+    const r = presetRange(preset, now)
+    expect(r.to - r.from).toBe(days * 24 * 3600)
     expect(r.to).toBe(Math.floor(now.getTime() / 1000))
-  })
-
-  it("近 7 天 / 近 30 天按整日数给窗口", () => {
-    expect(presetRange("last_7d", now).to - presetRange("last_7d", now).from).toBe(7 * 24 * 3600)
-    expect(presetRange("last_30d", now).to - presetRange("last_30d", now).from).toBe(30 * 24 * 3600)
   })
 })
 
@@ -128,26 +128,15 @@ describe("customRangeError", () => {
     expect(parseCustomRange(from, "").span).toBeNull()
     expect(parseCustomRange(to, from).span).toBeNull()
   })
-  it("未填全报 incomplete", () => {
-    expect(customRangeError("", "2026-09-30T14:30")).toBe("incomplete")
-    expect(customRangeError("2026-09-30T14:30", "")).toBe("incomplete")
-  })
-
-  it("前后颠倒报 order", () => {
-    expect(customRangeError("2026-09-30T14:30", "2026-09-30T10:00")).toBe("order")
-  })
-
-  it("起止相同也算颠倒（窗口宽度为零，查不出东西）", () => {
-    expect(customRangeError("2026-09-30T14:30", "2026-09-30T14:30")).toBe("order")
-  })
-
-  it("过去 → 未来是合法的", () => {
-    // 查未来等于查到现在为止，后端如实返回空桶；不在客户端假装它非法
-    expect(customRangeError("2026-09-29T00:00", "2030-01-01T00:00")).toBeNull()
-  })
-
-  it("合法窗口返回 null", () => {
-    expect(customRangeError("2026-09-29T00:00", "2026-09-30T00:00")).toBeNull()
+  it.each([
+    ["", "2026-09-30T14:30", "incomplete"],
+    ["2026-09-30T14:30", "", "incomplete"],
+    ["2026-09-30T14:30", "2026-09-30T10:00", "order"],
+    ["2026-09-30T14:30", "2026-09-30T14:30", "order"],
+    ["2026-09-29T00:00", "2030-01-01T00:00", null],
+    ["2026-09-29T00:00", "2026-09-30T00:00", null],
+  ] as const)("%s → %s 的校验结果为 %s", (from, to, error) => {
+    expect(customRangeError(from, to)).toBe(error)
   })
 })
 
@@ -222,12 +211,7 @@ describe("buildStatsQuery", () => {
 
   it("未选中的维度不出现在查询里", () => {
     const q = buildStatsQuery({ ...base, filter: filter({ status: ["error"] }) })
-    expect(q.provider).toBeUndefined()
-    expect(q.model).toBeUndefined()
-    expect(q.name).toBeUndefined()
-    expect(q.ua).toBeUndefined()
-    expect(q.key_id).toBeUndefined()
-    expect(q.status).toBe("error")
+    expect(q).toStrictEqual({ from: "100", to: "200", status: "error" })
   })
 })
 
@@ -237,34 +221,30 @@ describe("下钻维度", () => {
     expect(DIMENSIONS).toEqual(["model", "provider", "key", "name", "ua"])
   })
 
-  it("每个维度取到对应的数组", () => {
-    const s = statsWith({
-      byModel: [group("m")],
-      byProvider: [group("p")],
-      byKey: [group("k")],
-      byName: [group("n")],
-      byUa: [group("u")],
-    })
-    expect(dimensionGroups(s, "model")[0].name).toBe("m")
-    expect(dimensionGroups(s, "provider")[0].name).toBe("p")
-    expect(dimensionGroups(s, "key")[0].name).toBe("k")
-    expect(dimensionGroups(s, "name")[0].name).toBe("n")
-    expect(dimensionGroups(s, "ua")[0].name).toBe("u")
+  const stats = statsWith({
+    byModel: [group("m")],
+    byProvider: [group("p")],
+    byKey: [group("k")],
+    byName: [group("n")],
+    byUa: [group("u")],
+  })
+  const selected = filter({ model: ["m"], provider: ["p"], key: ["3"], name: ["n"], ua: ["u"] })
+  it.each([
+    ["model", "m", "m"],
+    ["provider", "p", "p"],
+    ["key", "k", "3"],
+    ["name", "n", "n"],
+    ["ua", "u", "u"],
+  ] as const)("%s 的下钻分组、筛选选项与已选值", (dim, name, value) => {
+    expect(dimensionGroups(stats, dim)[0].name).toBe(name)
+    expect(filterUniverseOptions(stats)[dim]).toEqual([name])
+    expect(dimensionFilterValues(selected, dim)).toEqual([value])
   })
 
   it("没有数据时是空数组而不是 undefined", () => {
     // 页面直接 .map 它；服务端对空结果给的是 [] 而不是 null，
     // 但类型上仍要保证这里可迭代。
     expect(dimensionGroups(statsWith(), "ua")).toEqual([])
-  })
-
-  it("每个维度都能读回自己在筛选里的值", () => {
-    const f = filter({ model: ["m"], provider: ["p"], key: ["3"], name: ["n"], ua: ["u"] })
-    expect(dimensionFilterValues(f, "model")).toEqual(["m"])
-    expect(dimensionFilterValues(f, "provider")).toEqual(["p"])
-    expect(dimensionFilterValues(f, "key")).toEqual(["3"])
-    expect(dimensionFilterValues(f, "name")).toEqual(["n"])
-    expect(dimensionFilterValues(f, "ua")).toEqual(["u"])
   })
 
   it("点一行切换的是该维度自己的字段，不碰其他维度", () => {
@@ -462,14 +442,10 @@ describe("模型性能排序", () => {
     ])
   })
 
-  it("缺值判定只对「0 表示没有样本」的列成立", () => {
-    // 这几个只在成功请求上累加，0 就是没有样本
-    expect(isMissingModelMetric("avgTps", 0)).toBe(true)
-    expect(isMissingModelMetric("avgTps", 40)).toBe(false)
-    // 而 0 次重试、0 成本是真实读数，不是缺值
-    expect(isMissingModelMetric("total", 0)).toBe(false)
-    expect(isMissingModelMetric("retries", 0)).toBe(false)
-    expect(isMissingModelMetric("cost", 0)).toBe(false)
+  it.each(MODEL_SORT_KEYS)("%s 的零读数仅在吞吐和首包列算缺值", (key) => {
+    const missing = ["avgTps", "maxTps", "avgFirstChunkMs", "p95FirstChunkMs"].includes(key)
+    expect(isMissingModelMetric(key, 0)).toBe(missing)
+    expect(isMissingModelMetric(key, 40)).toBe(false)
   })
 
   it("点同一列翻转方向，换一列从降序起步", () => {
@@ -494,17 +470,18 @@ describe("模型性能排序", () => {
     expect(names(gs, { key: "avgTps", dir: "desc" })).toEqual(["fast", "mid", "slow"])
   })
 
-  it("【关键】没有样本（0）的模型在升序与降序下都必须排在最后，不能被当成最快", () => {
-    // 这是本表与普通数字表最要紧的区别：若按升序把小值放前面，
-    // avgTps=0 会跑到第一行，读出来就是"这个模型最快"，与事实相反。
-    const gs = [
-      group("slow", { avgTps: 10 }),
-      group("fast", { avgTps: 50 }),
-      group("nosample", { avgTps: 0 }),
-    ]
-    expect(names(gs, { key: "avgTps", dir: "desc" })).toEqual(["fast", "slow", "nosample"])
-    expect(names(gs, { key: "avgTps", dir: "asc" })).toEqual(["slow", "fast", "nosample"])
-  })
+  it.each(["avgTps", "maxTps", "avgFirstChunkMs", "p95FirstChunkMs"] as const)(
+    "%s 没有样本的行在升序与降序下都排在最后",
+    (key) => {
+      const gs = [
+        group("low", { [key]: 10 }),
+        group("high", { [key]: 50 }),
+        group("nosample", { [key]: 0 }),
+      ]
+      expect(names(gs, { key, dir: "desc" })).toEqual(["high", "low", "nosample"])
+      expect(names(gs, { key, dir: "asc" })).toEqual(["low", "high", "nosample"])
+    }
+  )
 
   it("缺值行之间的先后也稳定（按名称），不会随输入顺序跳", () => {
     const a = group("z", { avgTps: 0 })

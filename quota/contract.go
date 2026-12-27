@@ -15,7 +15,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -242,17 +242,20 @@ func Normalize(raw any, opts NormalizeOptions) ([]Item, error) {
 
 	items := make([]Item, 0, len(rows))
 	for i, row := range rows {
-		base := opts.IDPrefix + "item-" + strconv.Itoa(i+1)
-		item, ok := normItem(row, opts)
-		if !ok {
-			// 一行里装着多个窗口是上游的常见形态
-			// （{"usage": {"rolling": {...}, "weekly": {...}}}），逐窗口摊开；
-			// 摊不开就还是"认不出"，由下面的错误说明
-			items = append(items, expandWindows(row, opts, base)...)
+		if item, ok := normItem(row, opts); ok {
+			if item.ID == "" {
+				item.ID = opts.IDPrefix + itemID(i)
+			}
+			items = append(items, item)
 			continue
 		}
-		item.ID = cmp.Or(item.ID, base)
-		items = append(items, item)
+		// 只有父行没有可识别的数值时才展开窗口，避免重复计数。
+		prefix := opts.IDPrefix + cmp.Or(toStr(lookup(row, "id")), itemID(i))
+		for child := range windowRows(row, prefix) {
+			if item, ok := normItem(child, opts); ok {
+				items = append(items, item)
+			}
+		}
 	}
 
 	if len(items) == 0 {
@@ -261,40 +264,36 @@ func Normalize(raw any, opts NormalizeOptions) ([]Item, error) {
 	return items, nil
 }
 
+func itemID(index int) string {
+	return "item-" + strconv.Itoa(index+1)
+}
+
 // extractRows 把各种外层容器摊平成一列条目对象。
 //
 // 同时接受 []any 与 []map[string]any：JSON 反序列化得到前者，
 // 而 Go 侧适配器（HTTP / 内置）构造出的行天然是后者。
 // 只认 []any 会让「上游 JSON 能归一、适配器产出反而不能」这种怪事发生。
 func extractRows(raw any) ([]map[string]any, error) {
-	switch v := raw.(type) {
-	case nil:
+	if raw == nil {
 		return nil, fmt.Errorf("数据源没有返回任何内容")
-	case []any:
-		return filterRecords(v), nil
-	case []map[string]any:
-		return v, nil
-	case map[string]any:
-		// 先看有无 items / data 容器
-		for _, key := range []string{"items", "data", "list", "result", "results"} {
-			var rows []map[string]any
-			switch inner := v[key].(type) {
-			case []any:
-				rows = filterRecords(inner)
-			case []map[string]any:
-				rows = inner
-			case map[string]any:
-				return rowsFromMap(inner), nil
-			}
-			if len(rows) > 0 {
-				return rows, nil
-			}
-		}
-		// 不是容器，那就当成单条
-		return []map[string]any{v}, nil
-	default:
+	}
+	if rows, ok := arrayRows(raw); ok {
+		return rows, nil
+	}
+	row, ok := raw.(map[string]any)
+	if !ok {
 		return nil, fmt.Errorf("数据源返回的 JSON 既不是对象也不是数组")
 	}
+	for _, key := range []string{"items", "data", "list", "result", "results"} {
+		// 对象映射直接采用；数组过滤后为空则继续查找下一个容器。
+		if fields, ok := row[key].(map[string]any); ok {
+			return rowsFromMap(fields), nil
+		}
+		if rows, _ := arrayRows(row[key]); len(rows) > 0 {
+			return rows, nil
+		}
+	}
+	return []map[string]any{row}, nil
 }
 
 func records(arr []any) iter.Seq2[int, map[string]any] {
@@ -307,12 +306,16 @@ func records(arr []any) iter.Seq2[int, map[string]any] {
 	}
 }
 
-func filterRecords(arr []any) []map[string]any {
-	out := make([]map[string]any, 0, len(arr))
-	for _, row := range records(arr) {
-		out = append(out, row)
+func arrayRows(value any) ([]map[string]any, bool) {
+	if arr, ok := value.([]any); ok {
+		rows := make([]map[string]any, 0, len(arr))
+		for _, row := range records(arr) {
+			rows = append(rows, row)
+		}
+		return rows, true
 	}
-	return out
+	rows, ok := value.([]map[string]any)
+	return rows, ok
 }
 
 // rowsFromMap 把对象映射摊成条目。键序不稳定，因此排序后输出——
@@ -344,18 +347,7 @@ var containerAliases = []string{
 	"quotas", "quota", "periods", "period", "detail", "details",
 }
 
-// expandWindows 把"一行装着多个窗口"摊成多条。
-//
-// 只在整行认不出任何余量数值时才调用：认得出就说明用的是平铺写法，
-// 再去摊父级只会凭空多出条目。
-func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Item {
-	// 父级自己给了 id 就用它做前缀，条目标识才追得回原始数据；
-	// 没给才退回"第几条"的生成式 id（与 Normalize 的默认一致）
-	prefix := base
-	if id := toStr(lookup(row, "id")); id != "" {
-		prefix = opts.IDPrefix + id
-	}
-
+func windowContainers(row map[string]any) []map[string]any {
 	containers := make([]map[string]any, 0, 2)
 	for _, key := range containerAliases {
 		if m, ok := row[key].(map[string]any); ok && len(m) > 0 {
@@ -371,49 +363,52 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 		}
 	}
 
-	var items []Item
-	for _, container := range containers {
-		expanded := false
-		for _, key := range windowOrder(container) {
-			sub, ok := container[key].(map[string]any)
-			if !ok {
+	return containers
+}
+
+// 每个子窗口继承父级 ID 前缀。没有对象子项时，容器本身可能就是一条用量。
+func windowRows(row map[string]any, prefix string) iter.Seq[map[string]any] {
+	return func(yield func(map[string]any) bool) {
+		for _, container := range windowContainers(row) {
+			expanded := false
+			for _, key := range windowOrder(container) {
+				sub, ok := container[key].(map[string]any)
+				if !ok {
+					continue
+				}
+				expanded = true
+				child := map[string]any{
+					"id":     prefix + ":" + key,
+					"window": key,
+					"label":  cmp.Or(WindowLabel(NormalizeWindow(key)), key),
+				}
+				maps.Copy(child, sub)
+				if !yield(child) {
+					return
+				}
+			}
+			if expanded {
 				continue
 			}
-			expanded = true
-			child := map[string]any{
-				"id":     prefix + ":" + key,
-				"window": key,
-				"label":  cmp.Or(WindowLabel(NormalizeWindow(key)), key),
+			child := map[string]any{"id": prefix}
+			maps.Copy(child, container)
+			if lookup(child, "label") == nil {
+				child["label"] = lookup(row, "label")
 			}
-			maps.Copy(child, sub)
-			if item, ok := normItem(child, opts); ok {
-				items = append(items, item)
+			if !yield(child) {
+				return
 			}
-		}
-		if expanded {
-			continue
-		}
-		// 容器里一个对象子项都没有：它本身可能就是一条
-		// （{"usage": {"used": 5, "total": 10}}）。补上父级的 id/label 再试。
-		child := map[string]any{"id": prefix}
-		maps.Copy(child, container)
-		if lookup(child, "label") == nil {
-			child["label"] = lookup(row, "label")
-		}
-		if item, ok := normItem(child, opts); ok {
-			items = append(items, item)
 		}
 	}
-	return items
 }
 
 // windowOrder 给摊开后的条目定序：短窗口在前，认不出的键按名字排在最后。
 //
 // 不定序的话顺序随 map 遍历变化，同一个源每刷一次卡片上的条目就重排一次。
 func windowOrder(container map[string]any) []string {
-	keys := SortedKeys(container)
-	sort.SliceStable(keys, func(i, j int) bool {
-		return windowRank(keys[i]) < windowRank(keys[j])
+	keys := slices.Collect(maps.Keys(container))
+	slices.SortFunc(keys, func(a, b string) int {
+		return cmp.Or(windowRank(a)-windowRank(b), strings.Compare(a, b))
 	})
 	return keys
 }

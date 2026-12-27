@@ -68,7 +68,7 @@ func (s *scanner) apply(r *ruleScan, kind string, rx *regexp.Regexp, accept func
 }
 
 func (s *scanner) submatches(rx *regexp.Regexp, text string) [][]int {
-	remaining := 4097 - s.count
+	remaining := maxScanHits + 1 - s.count
 	pairs := rx.FindAllStringSubmatchIndex(text, remaining)
 	if len(pairs) >= remaining {
 		s.err = Limit

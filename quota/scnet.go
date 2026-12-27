@@ -299,9 +299,9 @@ func hasScnetSessionCookie(jar http.CookieJar, u *url.URL) bool {
 //
 // 上游约定 { code: "0", data: ... }，code 非 0 表示业务失败（多半是会话失效）。
 func scnetAPIGet(client *http.Client, base, p string) (any, error) {
-	req, err := http.NewRequest(http.MethodGet, base+p, nil)
+	req, err := newRequest(http.MethodGet, base+p, nil)
 	if err != nil {
-		return nil, fmt.Errorf("构造请求失败: %w", err)
+		return nil, err
 	}
 	req.Header.Set("User-Agent", scnetUserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
@@ -313,8 +313,7 @@ func scnetAPIGet(client *http.Client, base, p string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("请求 %s 失败: %w", p, err)
 	}
-	defer res.Body.Close()
-	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
+	text, err := readResponseBody(res)
 	if err != nil {
 		return nil, fmt.Errorf("读取 %s 响应失败: %w", p, err)
 	}
@@ -332,18 +331,15 @@ func scnetAPIGet(client *http.Client, base, p string) (any, error) {
 }
 
 // runSCNet 执行 scnet 取数。
-func runSCNet(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
+func runSCNet(cfg BuiltinConfig, _ *http.Client) (*HTTPAdapterResult, error) {
+	base := cfg.BaseURL
 	user := cfg.Env["SCNET_USER"]
 	pass := cfg.Env["SCNET_PASS"]
 	if user == "" || pass == "" {
 		return nil, fmt.Errorf("缺少账号或口令：请在数据源的 env 里配置 SCNET_USER 与 SCNET_PASS")
 	}
 
-	timeout := 45 * time.Second
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
-	client, err := newScnetClient(timeout)
+	client, err := newScnetClient(httpTimeout(cfg.TimeoutMs, 45*time.Second))
 	if err != nil {
 		return nil, err
 	}

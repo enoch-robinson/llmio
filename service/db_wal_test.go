@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -15,10 +16,10 @@ import (
 func TestDBFileSizeAndBackupCountWAL(t *testing.T) {
 	t.Setenv(models.WALEnv, "true")
 	path := filepath.Join(t.TempDir(), "wal-size.db")
-	t.Cleanup(saveModelDB())
+	t.Cleanup(testdb.SaveGlobals())
 	models.Init(context.Background(), path)
 	db := models.DB
-	t.Cleanup(func() { closeLogTestDB(t, db) })
+	t.Cleanup(func() { testdb.Close(t, db) })
 	if !models.WALEnabled() {
 		t.Fatalf("开关打开后库没进 WAL：journal_mode=%q", models.JournalMode)
 	}

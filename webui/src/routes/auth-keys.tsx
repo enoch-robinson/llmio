@@ -1,22 +1,18 @@
 import { PageContainer, PageHeader } from "@/components/page"
 import { Link } from "react-router-dom"
-import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"
-import { withPrivacyChoice } from "@/lib/privacy"
-import { BatchPrivacy, PrivacyAfterCreate } from "@/components/privacy-setup"
-import { CreatedPrivacy } from "@/components/privacy-button"
+import { formatExpiryMoment } from "@/routes/auth-key-expiry"
+import { AuthKeyForm, IoLogHelp } from "@/routes/auth-keys/auth-key-form"
 import type { Scope } from "@/lib/privacy"
+import { BatchPrivacy } from "@/components/privacy-setup"
+import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
-import { HelpPopover } from "@/components/help-popover"
+import { useEditor } from "@/hooks/use-editor"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { PrivacyButton } from "@/components/privacy-button"
 import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog"
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useKeyedResource, useResource } from "@/lib/use-resource";
 import { useTranslation } from "react-i18next";
-import { z } from "zod";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -24,19 +20,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog";
-import {
-  Form,
-  FormControl,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage
-} from "@/components/ui/form";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import {
   Table,
@@ -61,11 +47,9 @@ import {
   Check,
   Copy,
   Plus,
-  RefreshCw,
   Search,
   ChevronLeft,
   ChevronRight,
-  ChevronDownIcon,
   Eye
 } from "lucide-react";
 import { Panel } from "@/components/panel";
@@ -74,7 +58,6 @@ import { MobileInfoItem } from "@/components/mobile-info-item";
 import { toast } from "sonner";
 import { cn, copyToClipboard } from "@/lib/utils";
 import { formatNumber } from "@/lib/format";
-import { Calendar } from "@/components/ui/calendar";
 import {
   getAuthKeys,
   createAuthKey,
@@ -84,32 +67,14 @@ import {
   getModelOptions,
   getOpenCodeModels,
   type AuthKey,
+  type AuthKeyPayload,
 } from "@/lib/api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-const formSchema = z.object({
-  name: z.string().min(1),
-  key: z.string().optional(),
-  status: z.boolean(),
-  io_log: z.boolean(),
-  allow_all: z.boolean(),
-  models: z.array(z.string()),
-  expires_at: z.string().nullable().optional(),
-}).refine((value) => value.allow_all || value.models.length > 0, {
-  path: ["models"],
-});
-
-type AuthKeyFormValues = z.infer<typeof formSchema>;
-
-const defaultFormValues: AuthKeyFormValues = {
-  name: "",
-  status: true,
-  io_log: false,
-  allow_all: true,
-  models: [],
-  expires_at: null,
-};
+type KeyDialog =
+  | { kind: "preview" | "opencode" | "delete"; item: AuthKey }
+  | { kind: "privacy"; scope: Scope };
 
 type KeyMaskLayout = "desktop" | "mobile";
 
@@ -161,13 +126,6 @@ function MaskedKey({ value, layout }: { value: string; layout: KeyMaskLayout }) 
       )}
       {suffix && <span>{suffix}</span>}
     </span>
-  );
-}
-
-function IoLogHelp() {
-  const { t } = useTranslation('auth-keys');
-  return (
-    <HelpPopover label={t('table.io_log_help_label')}>{t('table.io_log_help')}</HelpPopover>
   );
 }
 
@@ -253,44 +211,32 @@ function ExpiryValue({ item }: { item: AuthKey }) {
 }
 
 export default function AuthKeysPage() {
-  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
-  const [list, setList] = useState({ data: [] as AuthKey[], total: 0, pages: 0 });
-  const { total, pages } = list;
-  const [saving, setSaving] = useState(false);
-  const activeSave = useRef<symbol | null>(null);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
-  const [filters, setFilters] = useState<{
+  const editor = useEditor<AuthKey>();
+  const [dialog, setDialog] = useState<KeyDialog>();
+  const closeDialog = () => setDialog(undefined);
+  const previewKey = dialog?.kind === "preview" ? dialog.item : undefined;
+  const openCodeKey = dialog?.kind === "opencode" ? dialog.item : undefined;
+  const pendingDelete = dialog?.kind === "delete" ? dialog.item : undefined;
+  const [query, setQuery] = useState<{
+    page: number;
+    pageSize: number;
+    search: string;
     status: "all" | "active" | "inactive";
     scope: "all" | "allow" | "restricted";
-  }>({ status: "all", scope: "all" });
-  const { status: statusFilter, scope: allowAllFilter } = filters;
+  }>({ page: 1, pageSize: 20, search: "", status: "all", scope: "all" });
+  const { page, pageSize, search, status, scope } = query;
+  const [{ total, pages }, setPagination] = useState({ total: 0, pages: 0 });
   const [searchInput, setSearchInput] = useState("");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [editingKey, setEditingKey] = useState<AuthKey | "new" | null>(null);
-  const [modelSearch, setModelSearch] = useState("");
-  const [pendingDelete, setPendingDelete] = useState<AuthKey | null>(null);
-  const [toggleLoadingId, setToggleLoadingId] = useState<number | null>(null);
+  const [pendingStatus, setPendingStatus] = useState(() => new Map<number, boolean>());
   const [deleteLoading, setDeleteLoading] = useState(false);
-  const [open, setOpen] = useState(false);
-  const [previewKey, setPreviewKey] = useState<AuthKey | null>(null);
   const previewFocus = useDialogReturnFocus();
+  const editorFocus = useDialogReturnFocus();
   const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyRequest = useRef(0);
-  const [openCodeKey, setOpenCodeKey] = useState<AuthKey | null>(null);
   const openCode = useKeyedResource(getOpenCodeModels, openCodeKey?.ID);
-  const { data: models = [], error: modelsError, retry: fetchModels } = useResource(getModelOptions, {
-    report: console.error,
-  });
-
-  const form = useForm<AuthKeyFormValues>({
-    resolver: zodResolver(formSchema),
-    defaultValues: defaultFormValues,
-  });
-
-  const allowAll = form.watch("allow_all");
+  const modelOptions = useResource(getModelOptions, { report: console.error });
 
   const filterOptions = {
     status: { active: t("filters.status_active"), inactive: t("filters.status_inactive") },
@@ -302,21 +248,26 @@ export default function AuthKeysPage() {
       const response = await getAuthKeys({
         page,
         page_size: pageSize,
-        status: statusFilter === "all" ? undefined : statusFilter,
-        allow_all: allowAllFilter === "all" ? undefined : allowAllFilter === "allow" ? "true" : "false",
-        search: searchTerm || undefined,
+        status: status === "all" ? undefined : status,
+        allow_all: scope === "all" ? undefined : scope === "allow" ? "true" : "false",
+        search: search || undefined,
       });
       if (signal.aborted) return;
       const lastPage = Math.max(response.pages, 1);
       if (page > lastPage) {
-        setPage(lastPage);
+        setQuery(current => ({ ...current, page: lastPage }));
         return;
       }
-      setList(response);
+      // 纠偏、加载和重试期间只保留上次有效的分页统计。
+      setPagination({ total: response.total, pages: response.pages });
+      return response.data;
     },
-  }), [page, pageSize, statusFilter, allowAllFilter, searchTerm]);
-  const { loading, error: loadError, retry: refreshList } = useResource(loadList, { report: console.error });
-  const authKeys = loading || loadError !== undefined ? [] : list.data;
+  }), [page, pageSize, status, scope, search]);
+  const { data: list = [], loading, error: loadError, retry: refreshList } = useResource(loadList, {
+    report: console.error,
+    keep: "always",
+  });
+  const authKeys = loading || loadError !== undefined ? [] : list;
 
   useEffect(() => () => {
     copyRequest.current += 1;
@@ -325,41 +276,12 @@ export default function AuthKeysPage() {
 
   useEffect(() => {
     const term = searchInput.trim();
-    if (term === searchTerm) return;
+    if (term === search) return;
     const timer = setTimeout(() => {
-      setSearchTerm(term);
-      setPage(1);
+      setQuery(current => ({ ...current, search: term, page: 1 }));
     }, 400);
     return () => clearTimeout(timer);
-  }, [searchInput, searchTerm]);
-
-  const filteredModels = useMemo(() => {
-    if (!modelSearch) return models;
-    return models.filter((model) =>
-      model.Name.toLowerCase().includes(modelSearch.toLowerCase())
-    );
-  }, [models, modelSearch]);
-
-  const closeForm = () => {
-    activeSave.current = null;
-    setSaving(false);
-    setEditingKey(null);
-    setModelSearch("");
-    form.reset(defaultFormValues);
-  };
-
-  const openForm = (key: AuthKey | null) => {
-    setEditingKey(key ?? "new");
-    form.reset(key ? {
-      name: key.Name,
-      key: key.Key,
-      status: key.Status,
-      io_log: key.IOLog,
-      allow_all: key.AllowAll,
-      models: key.Models ?? [],
-      expires_at: key.ExpiresAt,
-    } : defaultFormValues);
-  };
+  }, [searchInput, search]);
 
   const handleCopyKey = async (item: AuthKey) => {
     const request = ++copyRequest.current;
@@ -391,51 +313,37 @@ export default function AuthKeysPage() {
     toast.error(t(`toast.${action}`, { message }));
   };
 
-  const onSubmit = async (values: AuthKeyFormValues, configure: boolean) => {
-    if (!editingKey || activeSave.current) return;
-    const request = Symbol();
-    activeSave.current = request;
-    setSaving(true);
-    try {
-      const payload = {
-        ...values,
-        key: values.key?.trim() || undefined,
-        models: values.allow_all ? [] : values.models,
-        expires_at: values.expires_at ?? undefined,
-      };
-      const saved = editingKey === "new"
-        ? await createAuthKey(payload)
-        : await updateAuthKey(editingKey.ID, payload);
-      refreshList();
-      if (activeSave.current !== request) return;
-      if (editingKey === "new" && configure) {
-        setCreatedPrivacy({ kind: 'auth_key_ids', id: saved.ID, name: saved.Name });
-      }
-      closeForm();
-    } catch (error) {
-      if (activeSave.current !== request) return;
-      activeSave.current = null;
-      setSaving(false);
-      reportFailure("save_failed", error);
-    }
+  const onSubmit = (payload: AuthKeyPayload, configure: boolean) => {
+    return editor.save(
+      async () => {
+        const saved = editor.editing
+          ? await updateAuthKey(editor.editing.ID, payload)
+          : await createAuthKey(payload);
+        refreshList();
+        return saved;
+      },
+      saved => {
+        if (!editor.editing && configure) {
+          setDialog({ kind: "privacy", scope: { kind: "auth_key_ids", id: saved.ID, name: saved.Name } });
+        }
+      },
+      error => reportFailure("save_failed", error),
+    );
   };
 
-  const handleToggleStatus = async (item: AuthKey, checked: boolean) => {
-    const changeStatus = (update: (key: AuthKey) => AuthKey) => setList(current => ({
-      ...current,
-      data: current.data.map(key => key.ID === item.ID ? update(key) : key),
-    }));
-    setToggleLoadingId(item.ID);
-    changeStatus(key => ({ ...key, Status: checked }));
+  const handleToggleStatus = async (id: number, checked: boolean) => {
+    setPendingStatus(current => new Map(current).set(id, checked));
     try {
-      const updated = await toggleAuthKeyStatus(item.ID);
-      changeStatus(() => updated);
+      await toggleAuthKeyStatus(id);
       refreshList();
     } catch (error) {
-      changeStatus(key => ({ ...key, Status: item.Status }));
       reportFailure("toggle_failed", error);
     } finally {
-      setToggleLoadingId(null);
+      setPendingStatus(current => {
+        const next = new Map(current);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -450,14 +358,12 @@ export default function AuthKeysPage() {
       reportFailure("delete_failed", error);
     } finally {
       setDeleteLoading(false);
-      setPendingDelete(null);
     }
   };
 
   const handlePageSizeChange = (size: number) => {
     if (size === pageSize) return;
-    setPage(1);
-    setPageSize(size);
+    setQuery({ ...query, page: 1, pageSize: size });
   };
 
   /**
@@ -465,18 +371,15 @@ export default function AuthKeysPage() {
    * 此时说"暂无数据"是错的，说"没有符合筛选条件"才对。
    */
   const hasFilter =
-    searchInput.trim() !== "" || statusFilter !== "all" || allowAllFilter !== "all";
+    searchInput.trim() !== "" || status !== "all" || scope !== "all";
 
-  const coverage = usePrivacyCoverage('auth_key_ids', list.data)
-  const renderPrivacy = (item: AuthKey) => (
-    <PrivacyButton summary={coverage(item.ID)} target={{ kind: 'auth_key_ids', id: item.ID, name: item.Name }} />
-  )
+  const coverage = usePrivacyCoverage("auth_key_ids", list);
 
   const renderActions = (item: AuthKey) => (
     <RowActions>
-      <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => openForm(item)} />
-      <ActionButton action="list" label={t("opencode.action")} onClick={() => setOpenCodeKey(item)} />
-      <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => setPendingDelete(item)} />
+      <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => editor.begin(item)} />
+      <ActionButton action="list" label={t("opencode.action")} onClick={() => setDialog({ kind: "opencode", item })} />
+      <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => setDialog({ kind: "delete", item })} />
     </RowActions>
   );
 
@@ -487,7 +390,7 @@ export default function AuthKeysPage() {
       <div className={cn("flex min-w-0 items-center justify-between", layout === "desktop" ? "gap-3" : "gap-1.5")}>
         <MaskedKey value={item.Key} layout={layout} />
         <div className="flex shrink-0 items-center gap-1.5">
-          <KeyIconButton label={t("aria.show_key")} onClick={() => setPreviewKey(item)} icon={Eye} />
+          <KeyIconButton label={t("aria.show_key")} onClick={() => setDialog({ kind: "preview", item })} icon={Eye} />
           <KeyIconButton
             label={copied ? t("aria.copied_key") : t("aria.copy_key")}
             onClick={() => void handleCopyKey(item)}
@@ -499,13 +402,20 @@ export default function AuthKeysPage() {
     );
   };
 
-  const rows = authKeys.map(item => {
+  const rows = authKeys.map(key => {
+    const pending = pendingStatus.get(key.ID);
+    const item = pending === undefined ? key : { ...key, Status: pending };
     const models = item.Models ?? [];
     const uses = formatNumber(item.UsageCount);
     return {
       item,
+      actions: renderActions(item),
+      privacy: (
+        <PrivacyButton summary={coverage(item.ID)} target={{ kind: "auth_key_ids", id: item.ID, name: item.Name }} />
+      ),
       status: item.Status ? filterOptions.status.active : filterOptions.status.inactive,
-      modelBadges: models.length > 0 && (
+      allModels: item.AllowAll && <Badge>{t("table.all_models")}</Badge>,
+      modelBadges: !item.AllowAll && models.length > 0 && (
         <div className="flex flex-wrap gap-1.5 sm:max-w-56 sm:gap-(--space-micro)">
           {models.slice(0, 3).map(model => <Badge key={model} variant="outline">{model}</Badge>)}
           {models.length > 3 && <Badge variant="outline">+{models.length - 3}</Badge>}
@@ -530,8 +440,8 @@ export default function AuthKeysPage() {
       toggle: (
         <Switch
           checked={item.Status}
-          disabled={toggleLoadingId === item.ID}
-          onCheckedChange={checked => handleToggleStatus(item, checked)}
+          disabled={pending !== undefined}
+          onCheckedChange={checked => handleToggleStatus(item.ID, checked)}
           aria-label={t("aria.toggle_status")}
         />
       ),
@@ -540,11 +450,11 @@ export default function AuthKeysPage() {
 
   return (
     <PageContainer>
-      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
+      {dialog?.kind === "privacy" && <CreatedPrivacy scope={dialog.scope} close={closeDialog} />}
       <PageHeader title={t('title')}>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <BatchPrivacy kind="auth_key_ids" options={() => new Map(authKeys.map(k => [String(k.ID), k.Name]))} />
-          <Button onClick={() => openForm(null)} className="shrink-0 gap-1.5">
+          <Button onClick={() => editor.begin()} className="shrink-0 gap-1.5">
             <Plus className="size-4" aria-hidden="true" />
             {t('form.create_title')}
           </Button>
@@ -572,10 +482,7 @@ export default function AuthKeysPage() {
             return (
               <div key={name} className={cn("flex flex-col gap-1.5 text-xs lg:min-w-0", name === "scope" && "col-span-2 sm:col-span-1")}>
                 <Label htmlFor={id} className="text-xs text-muted-foreground">{label}</Label>
-                <Select value={filters[name]} onValueChange={value => {
-                  setFilters({ ...filters, [name]: value });
-                  setPage(1);
-                }}>
+                <Select value={query[name]} onValueChange={value => setQuery({ ...query, [name]: value, page: 1 })}>
                   <SelectTrigger id={id} className="w-full">
                     <SelectValue placeholder={label} />
                   </SelectTrigger>
@@ -637,40 +544,36 @@ export default function AuthKeysPage() {
                         </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {rows.map(({ item, modelBadges, ioLog, expiry, usage, lastUsed, toggle }) => (
-                          <TableRow key={item.ID}>
-                            <TableCell>
-                              <div className="flex flex-col gap-(--space-micro)">
-                                <span className="font-medium">{item.Name}</span>
-                              </div>
-                            </TableCell>
-                            <TableCell className="w-[320px] min-w-[288px]">
-                              {renderKey(item, "desktop")}
-                            </TableCell>
-                            <TableCell>{item.AllowAll ? <Badge>{t("table.all_models")}</Badge> : modelBadges}</TableCell>
-                            <TableCell>{ioLog}</TableCell>
-                            <TableCell>{expiry}</TableCell>
-                            <TableCell>
-                              <div className="flex flex-col">{usage}</div>
-                            </TableCell>
-                            <TableCell className="max-2xl:[&_time]:block max-2xl:[&_time]:max-w-24 max-2xl:[&_time]:whitespace-normal">
-                              {lastUsed}
-                            </TableCell>
-                            <TableCell>
-                              <div className="flex items-center gap-1.5">{toggle}</div>
-                            </TableCell>
-                            <TableCell>{renderPrivacy(item)}</TableCell>
-                            <TableCell>
-                              {renderActions(item)}
-                            </TableCell>
-                          </TableRow>
+                      {rows.map(row => (
+                        <TableRow key={row.item.ID}>
+                          <TableCell className="font-medium">{row.item.Name}</TableCell>
+                          <TableCell className="w-[320px] min-w-[288px]">
+                            {renderKey(row.item, "desktop")}
+                          </TableCell>
+                          <TableCell>{row.allModels || row.modelBadges}</TableCell>
+                          <TableCell>{row.ioLog}</TableCell>
+                          <TableCell>{row.expiry}</TableCell>
+                          <TableCell>
+                            <div className="flex flex-col">{row.usage}</div>
+                          </TableCell>
+                          <TableCell className="max-2xl:[&_time]:block max-2xl:[&_time]:max-w-24 max-2xl:[&_time]:whitespace-normal">
+                            {row.lastUsed}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1.5">{row.toggle}</div>
+                          </TableCell>
+                          <TableCell>{row.privacy}</TableCell>
+                          <TableCell>{row.actions}</TableCell>
+                        </TableRow>
                       ))}
                     </TableBody>
                   </Table>
                 </div>
               </div>
               <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
-                {rows.map(({ item, status, modelBadges, ioLog, expiry, usage, lastUsed, toggle }) => (
+                {rows.map(row => {
+                  const { item, status } = row;
+                  return (
                     <div key={item.ID} className="py-3 space-y-3">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
@@ -695,30 +598,34 @@ export default function AuthKeysPage() {
                       <div className="grid grid-cols-2 gap-3 text-xs">
                         <MobileInfoItem
                           label={t('mobile.scope')}
-                          value={item.AllowAll ? <Badge>{t('table.all_models')}</Badge> : <Badge variant="outline">{t('table.specified_models')}</Badge>}
+                          value={row.allModels || <Badge variant="outline">{t('table.specified_models')}</Badge>}
                         />
                         <div className="space-y-1">
                           <div className="flex items-center gap-(--space-micro)">
                             <p className="text-[11px] text-muted-foreground uppercase tracking-wide">{t('mobile.io_log')}</p>
                             <IoLogHelp />
                           </div>
-                          <div className="text-sm font-medium break-words">{ioLog}</div>
+                          <div className="text-sm font-medium break-words">{row.ioLog}</div>
                         </div>
-                        <MobileInfoItem label={t("mobile.expires_at")} value={expiry} />
-                        <MobileInfoItem label={t("mobile.usage_count")} value={usage} />
-                        <MobileInfoItem label={t("mobile.last_used")} value={lastUsed} />
+                        <MobileInfoItem label={t("mobile.expires_at")} value={row.expiry} />
+                        <MobileInfoItem label={t("mobile.usage_count")} value={row.usage} />
+                        <MobileInfoItem label={t("mobile.last_used")} value={row.lastUsed} />
                       </div>
-                      {!item.AllowAll && modelBadges}
+                      {row.modelBadges}
                       <div className="inset-surface flex items-center justify-between rounded-md border bg-muted/30 px-3 py-1.5">
                         <p className="text-xs text-muted-foreground">{t('mobile.enable_status')}</p>
                         <div className="flex items-center gap-1.5">
                           <span className="text-sm font-medium">{status}</span>
-                          {toggle}
+                          {row.toggle}
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">{renderPrivacy(item)}{renderActions(item)}</div>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                        {row.privacy}
+                        {row.actions}
+                      </div>
                     </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -753,7 +660,7 @@ export default function AuthKeysPage() {
                   key={direction}
                   variant="outline"
                   size="icon"
-                  onClick={() => setPage(page + (prev ? -1 : 1))}
+                  onClick={() => setQuery({ ...query, page: page + (prev ? -1 : 1) })}
                   disabled={prev ? page === 1 : page >= pages}
                   aria-label={t(prev ? "common:pagination.prev" : "common:pagination.next")}
                 >
@@ -765,7 +672,7 @@ export default function AuthKeysPage() {
         </div>
       </div>
 
-      <Dialog open={previewKey !== null} onOpenChange={(open) => !open && setPreviewKey(null)}>
+      <Dialog open={Boolean(previewKey)} onOpenChange={closeDialog}>
         {/* 只有标题没有说明文字，显式声明"没有描述"，否则 Radix 会在控制台告警 */}
         <DialogContent {...previewFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-xl" aria-describedby={undefined}>
           <DialogHeader>
@@ -781,7 +688,7 @@ export default function AuthKeysPage() {
         <OpenCodeConfigDialog
           key={openCodeKey.ID}
           open
-          onOpenChange={open => { if (!open) setOpenCodeKey(null); }}
+          onOpenChange={closeDialog}
           keyName={openCodeKey.Name}
           allowAll={openCodeKey.AllowAll}
           keyModels={openCodeKey.Models}
@@ -792,199 +699,23 @@ export default function AuthKeysPage() {
         />
       )}
 
-      <Dialog open={editingKey !== null} onOpenChange={open => { if (!open) closeForm(); }}>
-        {/* 这个对话框只有标题没有说明文字，显式声明"没有描述"。
-            不写的话 Radix 会在控制台告警，而告警多了就没人看了。 */}
-        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
+      <Dialog open={editor.open} onOpenChange={editor.close}>
+        <DialogContent {...editorFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
           <DialogHeader>
-            <DialogTitle>{editingKey && editingKey !== "new" ? t('form.edit_title') : t('form.create_title')}</DialogTitle>
+            <DialogTitle>{t(editor.editing ? "form.edit_title" : "form.create_title")}</DialogTitle>
           </DialogHeader>
-          <Form {...form}>
-            <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="min-w-0 space-y-3">
-              <FormField
-                control={form.control}
-                name="name"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('form.name_label')}</FormLabel>
-                    <FormControl>
-                      <Input {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="io_log"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex flex-row items-center justify-between rounded-md border p-3">
-                    <div className="flex items-center gap-1.5">
-                      <FormLabel>{t('form.io_log_label')}</FormLabel>
-                      <IoLogHelp />
-                    </div>
-                    <FormControl>
-                      <Switch checked={field.value} onCheckedChange={field.onChange} />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="models"
-                render={({ field }) => (
-                  <FormItem className="rounded-lg space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <FormLabel>{t('form.models_label')}</FormLabel>
-                      <FormField
-                        control={form.control}
-                        name="allow_all"
-                        render={({ field: allowAllField }) => (
-                          <FormControl>
-                            <div className="flex items-center gap-1.5 text-sm">
-                              <span className="text-muted-foreground">{t('form.allow_all_label')}</span>
-                              <Checkbox
-                                aria-label={t('form.allow_all_label')}
-                                aria-describedby={allowAll ? "all-models-hint" : undefined}
-                                checked={allowAllField.value}
-                                onCheckedChange={(checked) => allowAllField.onChange(checked === true)}
-                              />
-                            </div>
-                          </FormControl>
-                        )}
-                      />
-                    </div>
-                    {allowAll && (
-                      <p id="all-models-hint" className="text-xs text-muted-foreground">
-                        {t("form.allow_all_hint")}
-                      </p>
-                    )}
-                    <FormControl>
-                      <div className="space-y-3">
-                        <Input
-                          placeholder={t('form.search_model_placeholder')}
-                          value={modelSearch}
-                          onChange={(event) => setModelSearch(event.target.value)}
-                          disabled={allowAll}
-                        />
-                        <div className={cn(
-                          "inset-surface border rounded-md p-3 h-48 overflow-y-auto space-y-1.5",
-                          allowAll ? "opacity-50 pointer-events-none" : ""
-                        )}>
-                          {modelsError ? (
-                            // 取模型失败时说"无匹配模型"是把失败说成了没有，
-                            // 而且这里正等着勾选，更不能让人以为自己没找到
-                            <div className="flex flex-col items-start gap-1.5">
-                              <p className="text-sm text-status-critical-ink">{t('form.models_load_failed')}</p>
-                              <p className="reading break-all text-xs text-muted-foreground">{modelsError}</p>
-                              <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => void fetchModels()}>
-                                <RefreshCw className="size-3.5" aria-hidden="true" />
-                                {t('retry')}
-                              </Button>
-                            </div>
-                          ) : filteredModels.length === 0 ? (
-                            <p className="text-sm text-muted-foreground">{t('form.no_model_match')}</p>
-                          ) : (
-                            filteredModels.map(({ ID, Name }) => (
-                              <label key={ID} className="flex items-center gap-1.5 text-sm cursor-pointer">
-                                <Checkbox
-                                  checked={field.value.includes(Name)}
-                                  onCheckedChange={checked => {
-                                    const next = new Set(field.value);
-                                    if (checked === true) next.add(Name);
-                                    else next.delete(Name);
-                                    field.onChange([...next]);
-                                  }}
-                                  className="border-muted-foreground/50"
-                                />
-                                <span className="text-foreground">{Name}</span>
-                              </label>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="expires_at"
-                render={({ field }) => {
-                  const selected = field.value ? new Date(field.value) : undefined;
-                  const isValidDate = selected && !Number.isNaN(selected.getTime()) ? selected : undefined;
-                  const selectDate = (date?: Date) => {
-                    field.onChange(date ? localEndOfDayIso(date) : null);
-                    setOpen(false);
-                  };
-                  return (
-                    <FormItem className="grid gap-1.5">
-                      <FormLabel>{t('form.expires_label')}</FormLabel>
-                      <FormControl>
-                        <div className="flex flex-col gap-3">
-                          <div className="flex items-center gap-1.5">
-                            <Popover open={open} onOpenChange={setOpen} modal={true}>
-                              <PopoverTrigger asChild>
-                                <Button
-                                  variant="outline"
-                                  id="date"
-                                  className="min-w-0 max-w-48 flex-1 justify-between font-normal"
-                                >
-                                  {isValidDate ? isValidDate.toLocaleDateString() : t('form.select_date')}
-                                  <ChevronDownIcon />
-                                </Button>
-                              </PopoverTrigger>
-                              <PopoverContent className="w-auto overflow-hidden p-0" align="start">
-                                <Calendar
-                                  mode="single"
-                                  selected={isValidDate}
-                                  captionLayout="dropdown"
-                                  startMonth={new Date()}
-                                  disabled={{ before: new Date(new Date().setDate(new Date().getDate() + 1)) }}
-                                  endMonth={new Date(new Date().getFullYear() + 10, 11, 31)}
-                                  onSelect={selectDate}
-                                />
-                              </PopoverContent>
-                            </Popover>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className="ml-auto text-muted-foreground"
-                              onClick={() => selectDate(undefined)}
-                              disabled={!field.value}
-                            >
-                              {t('common:actions.reset')}
-                            </Button>
-                          </div>
-                          <p className="text-xs text-muted-foreground">{t('form.expires_hint')}</p>
-                        </div>
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  );
-                }}
-              />
-
-              {editingKey === "new" && <PrivacyAfterCreate />}
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={closeForm}>
-                  {t('form.cancel')}
-                </Button>
-                <Button type="submit" disabled={saving}>
-                  {saving ? t('form.saving') : t('form.save')}
-                </Button>
-              </DialogFooter>
-            </form>
-          </Form>
+          {editor.open && (
+            <AuthKeyForm
+              editing={editor.editing}
+              saving={editor.saving}
+              options={modelOptions}
+              onSubmit={onSubmit}
+            />
+          )}
         </DialogContent>
       </Dialog>
 
-      <AlertDialog open={Boolean(pendingDelete)} onOpenChange={(open) => { if (!open) setPendingDelete(null); }}>
+      <AlertDialog open={Boolean(pendingDelete)} onOpenChange={closeDialog}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
@@ -993,10 +724,7 @@ export default function AuthKeysPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel
-              onClick={() => setPendingDelete(null)}
-              disabled={deleteLoading}
-            >
+            <AlertDialogCancel disabled={deleteLoading}>
               {t('delete_dialog.cancel')}
             </AlertDialogCancel>
             <AlertDialogAction

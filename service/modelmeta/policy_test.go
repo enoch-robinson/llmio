@@ -5,39 +5,16 @@ import (
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
 
-func tempMetaDBPath(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "meta.db")
-	prev, prevPath := models.DB, models.DBPath
-	mode, checkpoint := models.JournalMode, models.WALAutoCheckpoint
-	t.Cleanup(func() {
-		if models.DB != nil && models.DB != prev {
-			// 先关连接再让 t.TempDir 清理（Windows 上文件被占用会导致清理失败）
-			if sqlDB, err := models.DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
-		models.DB, models.DBPath = prev, prevPath
-		models.JournalMode, models.WALAutoCheckpoint = mode, checkpoint
-	})
-	return path
-}
-
 func setupPolicyDB(t *testing.T) {
 	t.Helper()
-	path := tempMetaDBPath(t)
-	db, err := models.OpenSQLite(path+"?_pragma=synchronous(OFF)", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	models.DB, models.DBPath = db, path
-	if err := db.AutoMigrate(&models.Config{}); err != nil {
-		t.Fatal(err)
-	}
+	path := filepath.Join(t.TempDir(), "meta.db")
+	testdb.Use(t, testdb.Guarded(t, path+testdb.Disposable), &models.Config{})
+	models.DBPath = path
 	if err := models.EnsureConfigIfMissing(t.Context(), models.KeyModelAutofillPolicy, DefaultPolicy()); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +54,10 @@ func TestDefaultPolicy(t *testing.T) {
 
 func TestLoadPolicyAfterInit(t *testing.T) {
 	// 默认策略行必须由真实启动流程写入，不能用 setupPolicyDB 预置。
-	models.Init(t.Context(), tempMetaDBPath(t))
+	path := filepath.Join(t.TempDir(), "meta.db")
+	t.Cleanup(testdb.SaveGlobals())
+	models.Init(t.Context(), path)
+	t.Cleanup(func() { testdb.Close(t, models.DB) })
 
 	p := LoadPolicy(t.Context())
 	check(t, "p.Enabled", p.Enabled, true)

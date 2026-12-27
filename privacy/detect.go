@@ -4,7 +4,6 @@ import (
 	"context"
 	"hash"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -19,6 +18,22 @@ type match struct {
 	exact      credentialSet
 	focused    bool
 }
+
+// Copies are a second pass within the same stage. They share its budget
+// and never upgrade a forwarding or display scan to a reversible input scan.
+type scanStage uint8
+
+const (
+	inputScan scanStage = iota
+	forwardScan
+	displayScan
+)
+
+const (
+	maxScanHits   = 4096
+	maxScanWork   = 256 << 20
+	maxValueBytes = 1 << 20
+)
 
 var (
 	cardValue     = regexp.MustCompile(`^(?:\d[ -]?){11,18}\d$`)
@@ -125,7 +140,7 @@ func ibanCheck(s string) bool {
 // Match each country/check-digit prefix independently: a preceding reference
 // or a second account must not get consumed by a greedy alphanumeric tail.
 func (s *scanner) ibans(p *compiled, text string, field bool) {
-	remaining := 4096 - s.count
+	remaining := maxScanHits - s.count
 	for offset := 0; offset < len(text); {
 		pair := iban.FindStringIndex(text[offset:])
 		if pair == nil {
@@ -275,17 +290,17 @@ func (s *scanner) adjacentCards(p *compiled, text string) {
 		}
 	}
 }
-func boundary(s string, start, end int) bool {
-	before, _ := utf8.DecodeLastRuneInString(s[:start])
-	after, _ := utf8.DecodeRuneInString(s[end:])
-	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
-	return !word(before) && !word(after)
+func displayWord(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
-func copyBoundary(s string, start, end int) bool {
-	word := func(r rune) bool {
-		return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.Pc, r)
-	}
+// Focused credentials also exclude marks, non-decimal numbers and all
+// connector punctuation. Keep this stricter than display whole-word rules.
+func copyWord(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.Pc, r)
+}
+
+func boundary(s string, start, end int, word func(rune) bool) bool {
 	before, _ := utf8.DecodeLastRuneInString(s[:start])
 	after, _ := utf8.DecodeRuneInString(s[end:])
 	return !word(before) && !word(after)
@@ -301,49 +316,68 @@ func has(s string, needles ...string) bool {
 }
 
 type scanner struct {
-	width                          *widthMatches
-	history                        historyScan
-	shortClean                     [8]cleanScalar
-	nextClean                      int
-	clean                          cleanScalar
-	container                      string
-	auditField                     int
-	auditRole                      string
-	auditPath, auditRule           string
-	auditKey                       bool
-	literalSource                  literalSource
-	tagMAC                         hash.Hash
-	path                           string
-	scalarBytes, segmentStart      int
-	blocks                         []textField
-	plan                           *Plan
-	flags                          uint16
-	indexed                        bool
-	ctx                            context.Context
-	hits                           []match
-	markers                        []match
-	count                          int
-	projection, recheck, knownOnly bool
-	convertedChat                  bool
-	err                            error
+	width                     *widthMatches
+	history                   historyScan
+	shortClean                [8]cleanScalar
+	nextClean                 int
+	clean                     cleanScalar
+	container                 string
+	auditField                int
+	auditRole                 string
+	auditPath, auditRule      string
+	auditKey                  bool
+	literalSource             literalSource
+	tagMAC                    hash.Hash
+	path                      string
+	scalarBytes, segmentStart int
+	blocks                    []textField
+	plan                      *Plan
+	flags                     uint16
+	indexed                   bool
+	ctx                       context.Context
+	hits                      []match
+	markers                   []match
+	count                     int
+	stage                     scanStage
+	knownOnly                 bool
+	convertedChat             bool
+	err                       error
+}
+
+func (s *scanner) countHit() error {
+	s.count++
+	if s.count > maxScanHits {
+		return Limit
+	}
+	return nil
+}
+
+// Work is cumulative across forwarding attempts, including a failed search.
+func (p *Plan) chargeWork(size int) error {
+	p.work += size
+	if p.work > maxScanWork {
+		return Limit
+	}
+	return nil
 }
 
 func (s *scanner) rememberSensitive(value string) {
 	p := s.plan
-	if (s.projection || p.Store || p.preview != nil) && !p.sensitive[value] {
-		if p.sensitive == nil {
-			p.sensitive = make(map[string]bool)
-		}
-		p.sensitiveBytes += len(value)
-		if p.sensitiveBytes > 1<<20 || len(p.sensitive) >= 4096 {
-			p.Partial = true
-			if s.projection {
-				s.err = Limit
-			}
-		} else {
-			p.sensitive[strings.Clone(value)] = true
-		}
+	if (s.stage != displayScan && !p.Store && p.preview == nil) || p.sensitive[value] {
+		return
 	}
+	p.sensitiveBytes += len(value)
+	if p.sensitiveBytes > maxValueBytes || len(p.sensitive) >= maxScanHits {
+		p.Partial = true
+		if s.stage == displayScan {
+			s.err = Limit
+		}
+		return
+	}
+	if p.sensitive == nil {
+		p.sensitive = make(map[string]bool)
+	}
+	p.sensitive[strings.Clone(value)] = true
 }
 
 func (p *compiled) actionFor(kind string) Action {
@@ -363,7 +397,6 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 	if s.err != nil || start >= end {
 		return
 	}
-	p := s.plan
 	if w := s.width; w != nil {
 		if v := w.view; v != nil {
 			text, start, end = v.raw, v.offset(start), v.offset(end)
@@ -371,7 +404,7 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 				return
 			}
 		} else {
-			if len(w.seen) >= 4096 {
+			if len(w.seen) >= maxScanHits {
 				s.err = Limit
 				return
 			}
@@ -382,47 +415,67 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 		s.rememberMatch(policy, kind, start, end, why)
 	}
 	s.rememberSensitive(text[start:end])
-	focused := !s.projection && policy.CredentialScope == "focused" && credentialClass(kind) != 0
-	// The enclosing authorization value has already been dispatched.
-	// Its actual mask protects copies even if the payload's own policy
-	// only warns or permits it.
-	if n := len(s.hits); !s.projection && s.auditRule == "http_auth" && n > 0 {
-		outer := s.hits[n-1]
-		if outer.focused == focused && outer.start < start && outer.end >= end {
-			p.rememberMixed(text[start:end], focused)
+	m := match{start: start, end: end, kind: kind}
+	if s.stage != displayScan {
+		m.focused = policy.CredentialScope == "focused" && credentialClass(kind) != 0
+		// The enclosing authorization mask protects payload copies even
+		// when the payload's own policy only warns or exempts it.
+		if n := len(s.hits); s.auditRule == "http_auth" && n > 0 {
+			outer := s.hits[n-1]
+			if outer.focused == m.focused && outer.start < start && outer.end >= end {
+				s.plan.rememberMixed(text[start:end], m.focused)
+			}
+		}
+		if s.exempt(policy, m, text[start:end]) {
+			return
 		}
 	}
-	if !s.projection && (slices.Contains(policy.Allow[kind], text[start:end]) || s.exempt(policy, kind, text[start:end], start, end)) {
-		if p.preview != nil {
-			p.preview.record(policy, kind, "exempt")
+	if err := s.countHit(); err != nil {
+		s.err = err
+		return
+	}
+	if s.stage == displayScan {
+		// Display always masks, without consulting the request policy.
+		if s.plan.preview != nil && !s.knownOnly {
+			s.plan.preview.record(policy, kind, "display_only")
 		}
+	} else if !s.applyPolicy(policy, text, m, why) {
 		return
 	}
-	s.count++
-	if s.count > 4096 {
-		s.err = Limit
-		return
+	if m.focused && s.literalSource != literalNone {
+		s.rememberLiteralAlias(text, start, end)
 	}
-	act := policy.actionFor(kind)
-	if s.projection {
-		act.Action = "display_only"
+	if s.auditRule == "url_credential" {
+		s.rememberURLAlias(text, start, end, m.focused)
 	}
-	if p.preview != nil && !s.knownOnly && !s.recheck {
-		p.preview.record(policy, kind, act.Action)
+	if s.stage == forwardScan && text[start:end] != "[REDACTED]" {
+		// Forwarding-only values never receive a reversible tag.
+		s.plan.rememberScopedLiteral(text[start:end], kind, m.focused)
 	}
-	if !s.projection && !s.recheck {
+	s.hits = append(s.hits, m)
+}
+
+// Both input and forwarding evaluate destination restrictions. Only the
+// initial request contributes detector counts and audit details.
+func (s *scanner) applyPolicy(policy *compiled, text string, m match, why evidence) bool {
+	p := s.plan
+	act := policy.actionFor(m.kind)
+	if s.stage == inputScan {
+		if p.preview != nil && !s.knownOnly {
+			p.preview.record(policy, m.kind, act.Action)
+		}
 		if p.Counts == nil {
 			p.Counts = map[string]int{}
 		}
-		p.Counts[kind]++
+		p.Counts[m.kind]++
 		if s.tracking() {
-			s.auditMatch(policy, text, kind, start, end, why)
+			s.auditMatch(policy, text, m.kind, m.start, m.end, why)
 		}
 	}
-	if !s.projection && policy.Mode == "enforce" && policy.RouteTo != "" {
+	if policy.Mode == "enforce" && policy.RouteTo != "" {
 		if p.Route != "" && p.Route != policy.RouteTo {
 			s.err = Unavailable
-			return
+			return false
 		}
 		p.Route = policy.RouteTo
 	}
@@ -434,18 +487,9 @@ func (s *scanner) hitWithEvidence(policy *compiled, text, kind string, start, en
 	case "observe", "warn":
 		p.Warned++
 	default:
-		if focused && s.literalSource != literalNone {
-			s.rememberLiteralAlias(text, start, end)
-		}
-		if s.auditRule == "url_credential" {
-			s.rememberURLAlias(text, start, end, focused)
-		}
-		if s.recheck && text[start:end] != "[REDACTED]" {
-			// Forwarding-only values never receive a reversible tag.
-			p.rememberScopedLiteral(text[start:end], kind, focused)
-		}
-		s.hits = append(s.hits, match{start: start, end: end, kind: kind, focused: focused})
+		return true
 	}
+	return false
 }
 
 // An alias or nested payload is not a single-category restoration grant,
@@ -467,7 +511,7 @@ func (s *scanner) detect(text, key string) error {
 		return Unavailable
 	}
 	if s.knownOnly {
-		if s.projection {
+		if s.stage == displayScan {
 			for v := range s.plan.sensitive {
 				if err := s.known(text, v, copyRule{alias: "REDACTED"}); err != nil {
 					return err
@@ -477,11 +521,10 @@ func (s *scanner) detect(text, key string) error {
 		}
 		if n := len(s.plan.copies); n > 1 && s.plan.excludes(text) {
 			// Keep the same virtual work budget as individual searches.
-			if n > ((256<<20)-s.plan.work)/len(text) {
+			if n > (maxScanWork-s.plan.work)/len(text) {
 				return Limit
 			}
-			s.plan.work += n * len(text)
-			return nil
+			return s.plan.chargeWork(len(text) * n)
 		}
 		for v, rule := range s.plan.copies {
 			if err := s.known(text, v, rule); err != nil {
@@ -490,7 +533,7 @@ func (s *scanner) detect(text, key string) error {
 		}
 		return nil
 	}
-	if !s.indexed && !s.projection && len(text) <= 128 && (s.recheck || key == "@key" || key == "role") {
+	if !s.indexed && s.stage != displayScan && len(text) <= 128 && (s.stage == forwardScan || key == "@key" || key == "role") {
 		return s.shortRules(text, key)
 	}
 	if s.canIndex(text) {
@@ -500,9 +543,8 @@ func (s *scanner) detect(text, key string) error {
 }
 
 func (s *scanner) known(text, v string, rule copyRule) error {
-	s.plan.work += len(text)
-	if s.plan.work > 256<<20 {
-		return Limit
+	if err := s.plan.chargeWork(len(text)); err != nil {
+		return err
 	}
 	if len(text) >= 512 && len(v) <= 128 && strings.Contains(v, "@") && !strings.Contains(text, "@") {
 		return nil
@@ -518,10 +560,9 @@ func (s *scanner) known(text, v string, rule copyRule) error {
 		if rule.tag != "" && offset == 0 {
 			kind = s.plan.values[rule.tag].Kind
 		}
-		if (!bounded || copyBoundary(text, i, i+len(v))) && !s.exemptKnown(v, kind, rule.alias, i, i+len(v)) {
-			s.count++
-			if s.count > 4096 {
-				return Limit
+		if (!bounded || boundary(text, i, i+len(v), copyWord)) && !s.exemptKnown(v, kind, rule.alias, i, i+len(v)) {
+			if err := s.countHit(); err != nil {
+				return err
 			}
 			s.hits = append(s.hits, match{start: i, end: i + len(v), kind: kind, focused: bounded})
 		}
@@ -529,9 +570,8 @@ func (s *scanner) known(text, v string, rule copyRule) error {
 		// Count the bytes rechecked by the next search against the budget.
 		offset = i + 1
 		if len(v) > 1 {
-			s.plan.work += len(v) - 1
-			if s.plan.work > 256<<20 {
-				return Limit
+			if err := s.plan.chargeWork(len(v) - 1); err != nil {
+				return err
 			}
 		}
 	}
@@ -551,7 +591,7 @@ func capturedSpan(pair []int) (int, int) {
 
 func (s *scanner) rules(text, key string) error {
 	s.auditKey = key == "@key"
-	if err := s.parsed(text, key); err != nil || !s.projection {
+	if err := s.parsed(text, key); err != nil || s.stage != displayScan {
 		return err
 	}
 	return s.displayRules(text, key)
@@ -630,9 +670,8 @@ func (s *scanner) builtins(r *ruleScan, key string) {
 }
 
 func (s *scanner) customRules(p *compiled, text string) error {
-	s.plan.work += len(p.rules) * len(text)
-	if s.plan.work > 256<<20 {
-		return Limit
+	if err := s.plan.chargeWork(len(text) * len(p.rules)); err != nil {
+		return err
 	}
 	var candidates ruleBits
 	indexed := p.dictionary != nil && len(text) >= 256
@@ -650,12 +689,13 @@ func (s *scanner) customRules(p *compiled, text string) error {
 			s.auditRule = "custom:" + strconv.Itoa(i+1)
 		}
 		if r.re != nil {
-			pairs := r.re.FindAllStringIndex(text, 4097-s.count)
-			if len(pairs) >= 4097-s.count {
+			remaining := maxScanHits + 1 - s.count
+			pairs := r.re.FindAllStringIndex(text, remaining)
+			if len(pairs) >= remaining {
 				return Limit
 			}
 			for _, pair := range pairs {
-				if !r.Whole || boundary(text, pair[0], pair[1]) {
+				if !r.Whole || boundary(text, pair[0], pair[1], displayWord) {
 					s.hit(p, text, r.Kind, pair[0], pair[1])
 				}
 			}
@@ -667,7 +707,7 @@ func (s *scanner) customRules(p *compiled, text string) error {
 				}
 				i += pos
 				pos = i + len(r.Word)
-				if !r.Whole || boundary(text, i, pos) {
+				if !r.Whole || boundary(text, i, pos, displayWord) {
 					s.hit(p, text, r.Kind, i, pos)
 				}
 			}

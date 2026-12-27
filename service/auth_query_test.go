@@ -11,21 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
 func openAuthTestDB(t *testing.T, dsn string, cfg *gorm.Config) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(dsn), cfg)
-	if err != nil {
-		t.Fatalf("open sqlite %s: %v", dsn, err)
-	}
-	pool, err := db.DB()
-	requireNoError(t, err)
-	t.Cleanup(func() { requireNoError(t, pool.Close()) })
+	db := testdb.Open(t, dsn, cfg)
 	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
 		t.Fatalf("migrate AuthKey %s: %v", dsn, err)
 	}
@@ -34,7 +28,7 @@ func openAuthTestDB(t *testing.T, dsn string, cfg *gorm.Config) *gorm.DB {
 
 func openAuthFileDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
-	return openAuthTestDB(t, filepath.Join(t.TempDir(), name)+disposableSQLiteOptions, &gorm.Config{})
+	return openAuthTestDB(t, filepath.Join(t.TempDir(), name)+testdb.Disposable, &gorm.Config{})
 }
 
 func setupLoggedAuthDB(t *testing.T) (*gorm.DB, *bytes.Buffer) {

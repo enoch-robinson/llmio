@@ -75,7 +75,7 @@ func local(ctx context.Context, path string, data []byte, out any) error {
 }
 
 func (s *scanner) image(text string) (string, error) {
-	if s.recheck && s.plan.safeImages[text] {
+	if s.stage == forwardScan && s.plan.safeImages[text] {
 		return text, nil
 	}
 	select {

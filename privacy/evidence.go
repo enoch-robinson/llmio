@@ -15,6 +15,15 @@ func credentialClass(kind string) credentialSet {
 	return 0
 }
 
+// A conflicting category permanently removes single-kind tool authority.
+// Exact credential counts are tracked separately from this decision.
+func mergeKind(a, b string) string {
+	if a != b {
+		return "MIXED"
+	}
+	return a
+}
+
 // Zero is sticky: an unrelated detector or non-identical boundary cannot
 // become an exact credential by merging another hit later.
 func (a credentialSet) combine(b credentialSet) credentialSet {

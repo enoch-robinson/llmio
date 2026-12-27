@@ -2,10 +2,10 @@ package service
 
 import (
 	"cmp"
-	"container/heap"
 	"context"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -445,15 +445,12 @@ type statsAccumulator struct {
 	filter                                   StatsFilter
 	bucket                                   time.Duration
 	generatedAt                              int64
-	total                                    TrendPoint
-	retries                                  int64
-	currency                                 string
-	mixed, costWithoutCurrency               bool
+	summary                                  kpiAccumulator
 	first, tps, proxy                        *latencyDigest
-	buckets                                  map[int64]*TrendPoint
+	buckets                                  trendBuckets
 	byModel, byProvider, byName, byKey, byUA groupAcc
 	byModelProvider, byProviderModel         groupAcc
-	errors                                   map[string]*ErrorGroup
+	errors                                   errorGroups
 	top, slow, recent                        leaderTopK
 }
 
@@ -465,8 +462,8 @@ func newStatsAccumulator(f StatsFilter, bucket time.Duration) *statsAccumulator 
 		first:       newLatencyDigest(true),
 		tps:         newLatencyDigest(false),
 		proxy:       newLatencyDigest(false),
-		buckets:     make(map[int64]*TrendPoint),
-		errors:      make(map[string]*ErrorGroup),
+		buckets:     make(trendBuckets),
+		errors:      make(errorGroups),
 	}
 }
 
@@ -497,25 +494,8 @@ func (a *statsAccumulator) add(l *models.ChatLog) {
 		return
 	}
 	row := statsRow{l, logCost(l), durationToMs(l.FirstChunkTime), durationToMs(l.ProxyTime)}
-	a.total.count(row)
-	a.retries += int64(l.Retry)
-	if l.Currency == "" {
-		a.costWithoutCurrency = a.costWithoutCurrency || row.cost != 0
-	} else {
-		a.currency = cmp.Or(a.currency, l.Currency)
-		a.mixed = a.mixed || l.Currency != a.currency
-	}
-
-	ts := bucketStart(l.CreatedAt, a.bucket).UnixMilli()
-	p := a.buckets[ts]
-	if p == nil {
-		p = &TrendPoint{Ts: ts}
-		a.buckets[ts] = p
-	}
-	p.count(row)
-	p.AvgTps += l.Tps
-	p.AvgFirstChunkMs += row.firstMs
-
+	a.summary.add(row)
+	a.buckets.add(bucketStart(l.CreatedAt, a.bucket).UnixMilli(), row)
 	keyName := keyLabel(l.AuthKeyID)
 	a.byModel.item(l.ProviderModel).add(row)
 	a.byProvider.item(l.ProviderName).add(row)
@@ -525,7 +505,24 @@ func (a *statsAccumulator) add(l *models.ChatLog) {
 	a.byKey.item(keyName).add(row)
 	a.byUA.item(l.UserAgent).add(row)
 
-	entry := LogRow{
+	switch l.Status {
+	case consts.StatusSuccess:
+		// 首包分布沿用秒，分组、趋势与榜单用毫秒。
+		a.first.add(row.firstMs / 1000)
+		a.tps.add(l.Tps)
+		a.proxy.add(row.proxyMs)
+		entry := row.logRow(keyName)
+		a.top.add(entry, l.Tps)
+		a.slow.add(entry, row.firstMs)
+	case consts.StatusError:
+		entry := row.logRow(keyName)
+		a.recent.add(entry, float64(entry.CreatedAt))
+		a.errors.add(entry)
+	}
+}
+
+func (l statsRow) logRow(keyName string) LogRow {
+	return LogRow{
 		ID:              l.ID,
 		CreatedAt:       l.CreatedAt.UnixMilli(),
 		Model:           l.ProviderModel,
@@ -533,53 +530,21 @@ func (a *statsAccumulator) add(l *models.ChatLog) {
 		Provider:        l.ProviderName,
 		KeyName:         keyName,
 		Tps:             l.Tps,
-		FirstChunkMs:    row.firstMs,
+		FirstChunkMs:    l.firstMs,
 		CompletionToken: l.CompletionTokens,
 		PromptToken:     l.PromptTokens,
 		Error:           l.Error,
 		Retry:           l.Retry,
 	}
-	switch l.Status {
-	case consts.StatusSuccess:
-		a.first.add(row.firstMs / 1000)
-		a.tps.add(l.Tps)
-		a.proxy.add(row.proxyMs)
-		a.top.add(entry, l.Tps)
-		a.slow.add(entry, row.firstMs)
-	case consts.StatusError:
-		a.recent.add(entry, float64(entry.CreatedAt))
-		class, sample := ClassifyError(l.Error)
-		g := a.errors[class.Code]
-		if g == nil {
-			g = &ErrorGroup{Type: class.Type, Code: class.Code}
-			a.errors[class.Code] = g
-		}
-		g.Count++
-		g.Providers = bump(g.Providers, l.ProviderName)
-		g.Models = bump(g.Models, l.ProviderModel)
-		if len(g.Samples) < maxErrorSamples {
-			g.Samples = append(g.Samples, ErrorSample{ID: l.ID, CreatedAt: entry.CreatedAt, Error: sample})
-		}
-	}
 }
 
 func (a *statsAccumulator) result(window StatsFilter, truncated bool) StatsResult {
-	t := a.total
 	res := StatsResult{
-		GeneratedAt: a.generatedAt,
-		BucketMs:    a.bucket.Milliseconds(),
-		Range:       RangeInfo{From: unixMilliOrZero(a.filter.From), To: unixMilliOrZero(a.filter.To)},
-		Truncated:   truncated,
-		KPI: KPI{
-			Total: t.Total, Success: t.Success, Failed: t.Error, Running: t.Running,
-			Finished:     t.Success + t.Error,
-			SuccessRate:  ratio(t.Success, t.Success+t.Error) * 100,
-			PromptTokens: t.Prompt, CompletionTokens: t.Completion, TotalTokens: t.Tokens,
-			CachedTokens: t.Cached, CacheHitRate: ratio(t.Cached, t.Prompt) * 100,
-			Cost: t.Cost, Currency: a.currency,
-			MixedCurrency: a.mixed || a.costWithoutCurrency && a.currency != "",
-			TotalRetries:  a.retries, AvgRetries: ratio(a.retries, t.Total),
-		},
+		GeneratedAt:     a.generatedAt,
+		BucketMs:        a.bucket.Milliseconds(),
+		Range:           RangeInfo{From: unixMilliOrZero(a.filter.From), To: unixMilliOrZero(a.filter.To)},
+		Truncated:       truncated,
+		KPI:             a.summary.result(),
 		ByModel:         a.byModel.result(),
 		ByProvider:      a.byProvider.result(),
 		ByModelProvider: a.byModelProvider.result(),
@@ -591,93 +556,112 @@ func (a *statsAccumulator) result(window StatsFilter, truncated bool) StatsResul
 		TopTps:          a.top.result(),
 		Slowest:         a.slow.result(),
 		RecentError:     a.recent.result(),
-		Errors:          make([]ErrorGroup, 0, len(a.errors)),
-		Trend:           make([]TrendPoint, 0, len(a.buckets)),
-		ErrorTrend:      []TrendPoint{},
+		Errors:          a.errors.result(),
 	}
-	for _, g := range a.errors {
-		g.Providers = topN(g.Providers, topGroupLimit)
-		g.Models = topN(g.Models, topGroupLimit)
-		res.Errors = append(res.Errors, *g)
-	}
-	sort.Slice(res.Errors, func(i, j int) bool {
-		x, y := &res.Errors[i], &res.Errors[j]
-		return rankedBefore(x.Count, x.Code, y.Count, y.Code)
-	})
-	for _, p := range a.buckets {
-		p.AvgTps /= float64(p.Total)
-		p.AvgFirstChunkMs /= float64(p.Total)
-		res.Trend = append(res.Trend, *p)
-	}
-	sort.Slice(res.Trend, func(i, j int) bool { return res.Trend[i].Ts < res.Trend[j].Ts })
-	for _, p := range res.Trend {
-		if p.Error > 0 {
-			res.ErrorTrend = append(res.ErrorTrend, TrendPoint{Ts: p.Ts, Error: p.Error})
-		}
-	}
+	res.Trend, res.ErrorTrend = a.buckets.result()
 	fillTrendWindow(&res, window)
 	return res
 }
 
-// leaderEntry 记录行的原始到达序号 seq，分数并列时保持与全量稳定排序一致的
-// “先到者在前”次序。
+type kpiAccumulator struct {
+	TrendPoint
+	retries                    int64
+	currency                   string
+	mixed, costWithoutCurrency bool
+}
+
+func (k *kpiAccumulator) add(row statsRow) {
+	k.count(row)
+	k.retries += int64(row.Retry)
+	if row.Currency == "" {
+		k.costWithoutCurrency = k.costWithoutCurrency || row.cost != 0
+		return
+	}
+	k.currency = cmp.Or(k.currency, row.Currency)
+	k.mixed = k.mixed || row.Currency != k.currency
+}
+
+func (k *kpiAccumulator) result() KPI {
+	successRate, cacheHitRate := statsRates(k.Success, k.Error, k.Cached, k.Prompt)
+	return KPI{
+		Total: k.Total, Success: k.Success, Failed: k.Error, Running: k.Running,
+		Finished: k.Success + k.Error, SuccessRate: successRate,
+		PromptTokens: k.Prompt, CompletionTokens: k.Completion, TotalTokens: k.Tokens,
+		CachedTokens: k.Cached, CacheHitRate: cacheHitRate,
+		Cost: k.Cost, Currency: k.currency,
+		MixedCurrency: k.mixed || k.costWithoutCurrency && k.currency != "",
+		TotalRetries:  k.retries, AvgRetries: ratio(k.retries, k.Total),
+	}
+}
+
+func statsRates(success, failed, cached, prompt int64) (successRate, cacheHitRate float64) {
+	return ratio(success, success+failed) * 100, ratio(cached, prompt) * 100
+}
+
+type trendBuckets map[int64]*TrendPoint
+
+func (b trendBuckets) add(ts int64, row statsRow) {
+	p := b[ts]
+	if p == nil {
+		p = &TrendPoint{Ts: ts}
+		b[ts] = p
+	}
+	p.count(row)
+	// 趋势均值覆盖全部请求，分组均值只覆盖成功请求。
+	p.addTiming(row)
+}
+
+func (p *TrendPoint) addTiming(row statsRow) {
+	p.AvgTps += row.Tps
+	p.AvgFirstChunkMs += row.firstMs
+}
+
+func (b trendBuckets) result() (trend, errors []TrendPoint) {
+	trend = make([]TrendPoint, 0, len(b))
+	errors = []TrendPoint{}
+	for _, ts := range slices.Sorted(maps.Keys(b)) {
+		p := *b[ts]
+		p.AvgTps /= float64(p.Total)
+		p.AvgFirstChunkMs /= float64(p.Total)
+		trend = append(trend, p)
+		if p.Error > 0 {
+			errors = append(errors, TrendPoint{Ts: p.Ts, Error: p.Error})
+		}
+	}
+	return trend, errors
+}
+
 type leaderEntry struct {
 	row   LogRow
 	score float64
-	seq   int
 }
 
-// leaderWorse 分数低者差；并列分时后到者差（与全量稳定排序的并列语义一致）。
-func leaderWorse(a, b leaderEntry) bool {
-	if a.score != b.score {
-		return a.score < b.score
-	}
-	return a.seq > b.seq
-}
-
-type leaderHeap []leaderEntry
-
-func (h leaderHeap) Len() int           { return len(h) }
-func (h leaderHeap) Less(i, j int) bool { return leaderWorse(h[i], h[j]) }
-func (h leaderHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *leaderHeap) Push(x any)        { *h = append(*h, x.(leaderEntry)) }
-func (h *leaderHeap) Pop() any {
-	last := len(*h) - 1
-	x := (*h)[last]
-	*h = (*h)[:last]
-	return x
-}
-
-type leaderTopK struct {
-	heap leaderHeap
-	seq  int
-}
+// 榜单固定十行，按分数降序插入。只越过严格低分，保留同分时的到达顺序。
+type leaderTopK []leaderEntry
 
 func (k *leaderTopK) add(row LogRow, score float64) {
-	k.seq++
-	e := leaderEntry{row: row, score: score, seq: k.seq}
-	if len(k.heap) < leaderboardLimit {
-		k.heap = append(k.heap, e)
-		heap.Fix(&k.heap, len(k.heap)-1)
+	entries := *k
+	i := len(entries)
+	for i > 0 && entries[i-1].score < score {
+		i--
+	}
+	if i == leaderboardLimit {
 		return
 	}
-	if leaderWorse(k.heap[0], e) {
-		k.heap[0] = e
-		heap.Fix(&k.heap, 0)
+	if entries == nil {
+		entries = make(leaderTopK, 0, leaderboardLimit)
+	} else if len(entries) == leaderboardLimit {
+		entries = entries[:leaderboardLimit-1]
 	}
+	*k = slices.Insert(entries, i, leaderEntry{row, score})
 }
 
-// result 分数降序、并列分按 seq 升序；只在聚合收尾调用一次，可原地排序。
-func (k *leaderTopK) result() []LogRow {
-	entries := k.heap
-	sort.SliceStable(entries, func(i, j int) bool {
-		return leaderWorse(entries[j], entries[i])
-	})
-	out := make([]LogRow, len(entries))
-	for i := range entries {
-		out[i] = entries[i].row
+func (k leaderTopK) result() []LogRow {
+	rows := make([]LogRow, len(k))
+	for i := range k {
+		rows[i] = k[i].row
 	}
-	return out
+	return rows
 }
 
 func durationToMs(d time.Duration) float64 {
@@ -851,8 +835,7 @@ func (it *groupItem) add(l statsRow) {
 		it.maxTps = l.Tps
 	}
 	if l.Status == consts.StatusSuccess {
-		it.AvgTps += l.Tps
-		it.AvgFirstChunkMs += l.firstMs
+		it.addTiming(l)
 		it.p95Samples.add(l.firstMs)
 		it.proxySum += l.proxyMs
 	}
@@ -881,8 +864,7 @@ func (a *groupAcc) result() []GroupStat {
 }
 
 func (s *GroupStat) updateRates() {
-	s.SuccessRate = ratio(s.Success, s.Success+s.Error) * 100
-	s.CacheHitRate = ratio(s.Cached, s.Prompt) * 100
+	s.SuccessRate, s.CacheHitRate = statsRates(s.Success, s.Error, s.Cached, s.Prompt)
 }
 
 func rankedBefore(count int64, name string, otherCount int64, otherName string) bool {
@@ -895,38 +877,65 @@ func sortGroupStats(groups []GroupStat) {
 	})
 }
 
-// bump 在 CountItem 列表中加一。
-func bump(items []CountItem, name string) []CountItem {
-	name = cmp.Or(name, "-")
-	for i := range items {
-		if items[i].Name == name {
-			items[i].Count++
-			return items
-		}
-	}
-	return append(items, CountItem{Name: name, Count: 1})
+type errorGroups map[string]*errorBucket
+
+type errorBucket struct {
+	ErrorGroup
+	providers, models nameCounts
 }
 
-// topN 取计数最高的 n 项（同数量按名称稳定排序）。
-func topN(items []CountItem, n int) []CountItem {
-	sort.SliceStable(items, func(i, j int) bool {
+func (groups errorGroups) add(row LogRow) {
+	class, sample := ClassifyError(row.Error)
+	g := groups[class.Code]
+	if g == nil {
+		g = &errorBucket{
+			ErrorGroup: ErrorGroup{Type: class.Type, Code: class.Code},
+			providers:  make(nameCounts),
+			models:     make(nameCounts),
+		}
+		groups[class.Code] = g
+	}
+	g.Count++
+	g.providers.add(row.Provider)
+	g.models.add(row.Model)
+	if len(g.Samples) < maxErrorSamples {
+		g.Samples = append(g.Samples, ErrorSample{ID: row.ID, CreatedAt: row.CreatedAt, Error: sample})
+	}
+}
+
+func (groups errorGroups) result() []ErrorGroup {
+	out := make([]ErrorGroup, 0, len(groups))
+	for _, g := range groups {
+		item := g.ErrorGroup
+		item.Providers = g.providers.top(topGroupLimit)
+		item.Models = g.models.top(topGroupLimit)
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return rankedBefore(out[i].Count, out[i].Code, out[j].Count, out[j].Code)
+	})
+	return out
+}
+
+// 按名称累计，避免每次错误都扫描全部受影响的供应商或模型。
+type nameCounts map[string]int64
+
+func (counts nameCounts) add(name string) {
+	counts[cmp.Or(name, "-")]++
+}
+
+func (counts nameCounts) top(n int) []CountItem {
+	items := make([]CountItem, 0, len(counts))
+	for name, count := range counts {
+		items = append(items, CountItem{Name: name, Count: count})
+	}
+	sort.Slice(items, func(i, j int) bool {
 		return rankedBefore(items[i].Count, items[i].Name, items[j].Count, items[j].Name)
 	})
-	return head(items, n)
-}
-
-// head 取前 n 项。nil 入参返回非 nil 空切片。
-//
-// "非 nil" 是刻意的：这些切片会直接序列化给前端，nil 会变成 JSON `null`，
-// 迫使前端对每个集合都做空值判断；统一为 `[]` 可以让前端只判断长度。
-func head[T any](s []T, n int) []T {
-	if s == nil {
-		return []T{}
+	if len(items) > n {
+		return slices.Clone(items[:n])
 	}
-	if len(s) > n {
-		return slices.Clone(s[:n])
-	}
-	return s
+	return items
 }
 
 // firstChunkHistogramEdges 首包直方图的桶边界（秒），与原 webui 前端分桶一致。
@@ -940,8 +949,6 @@ func ratio(a, b int64) float64 {
 	return float64(a) / float64(b)
 }
 
-var histogramCount = len(firstChunkHistogramEdges)
-
 type latencyDigest struct {
 	res  reservoirP95
 	sum  float64
@@ -952,7 +959,7 @@ type latencyDigest struct {
 func newLatencyDigest(withHistogram bool) *latencyDigest {
 	d := &latencyDigest{res: newReservoirP95("kpi-latency")}
 	if withHistogram {
-		d.hist = make([]int64, histogramCount)
+		d.hist = make([]int64, len(firstChunkHistogramEdges))
 	}
 	return d
 }
@@ -971,12 +978,12 @@ func (d *latencyDigest) add(v float64) {
 
 // histogramBucket 把首包秒数映射到直方图桶。
 func histogramBucket(s float64) int {
-	for j := 0; j < histogramCount-1; j++ {
+	for j := 0; j < len(firstChunkHistogramEdges)-1; j++ {
 		if s >= firstChunkHistogramEdges[j] && s < firstChunkHistogramEdges[j+1] {
 			return j
 		}
 	}
-	return histogramCount - 1
+	return len(firstChunkHistogramEdges) - 1
 }
 
 func (d *latencyDigest) result() LatencyStat {

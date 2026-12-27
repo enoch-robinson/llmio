@@ -22,9 +22,9 @@ func terminalPlan(t *testing.T) (*Plan, string) {
 	return p, ta
 }
 
-func geminiLanes(t *testing.T, raw string) map[string]string {
+func geminiLanes(frames []gjson.Result) map[string]string {
 	out := map[string]string{}
-	for _, root := range parseResponsesSSE(t, raw) {
+	for _, root := range frames {
 		root.Get("candidates").ForEach(func(_, c gjson.Result) bool {
 			n := c.Get("index").Int()
 			c.Get("content.parts").ForEach(func(j, part gjson.Result) bool {
@@ -163,9 +163,10 @@ func TestRestoreTerminalFixtures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _ := terminalPlan(t)
 			out := terminalStream(t, p, tc.raw)
-			lanes, frames := parseSSELanes(out), parseResponsesSSE(t, out)
+			frames := sseFrames(t, out)
+			lanes := chatLanes(frames)
 			if tc.gemini {
-				lanes = geminiLanes(t, out)
+				lanes = geminiLanes(frames)
 			}
 			if len(frames) != tc.frames {
 				t.Fatalf("frames=%d, want %d; out=%s", len(frames), tc.frames, out)

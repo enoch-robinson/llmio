@@ -25,16 +25,10 @@ function Harness({ initial }: { initial: Model | null }) {
   const editor = useModelEditor({ onUpdated: setValue, onCreated: setValue })
   return (
     <>
-      <button type="button" onClick={() => (value ? editor.openEdit(value) : editor.openCreate())}>
+      <button type="button" onClick={() => editor.begin(value)}>
         {value ? "编辑模型" : "添加模型"}
       </button>
-      <ModelFormDialog
-        open={editor.open}
-        editingModel={editor.editingModel}
-        saving={editor.saving}
-        onClose={editor.close}
-        onSubmit={(values, configure) => editor.submit(values, configure ? vi.fn() : undefined)}
-      />
+      <ModelFormDialog editor={editor} />
     </>
   )
 }

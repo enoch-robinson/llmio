@@ -30,12 +30,13 @@ func TestParsedCodeBindings(t *testing.T) {
 		token = "after";`, "TOKEN", "after"},
 	} {
 		count := 0
-		parseCode(tc.src, func(kind, rule string, start, end int) {
+		parser := credentialParser{emit: func(kind, rule string, start, end int) {
 			count++
 			if kind != tc.kind || rule != "code_literal" || start != strings.Index(tc.src, tc.value) || end != start+len(tc.value) {
 				t.Errorf("%q: got %s %s [%d:%d]", tc.src, kind, rule, start, end)
 			}
-		})
+		}}
+		parser.code(tc.src)
 		if count != 1 {
 			t.Errorf("%q: got %d bindings", tc.src, count)
 		}
@@ -66,8 +67,9 @@ func TestParsedCodeNonBindings(t *testing.T) {
 		`let token = "unterminated`, `let token = "x" trailing words`,
 		strings.Repeat("(", 1000000) + `token = "x"`,
 	} {
-		parseCode(src, func(kind, rule string, start, end int) {
+		parser := credentialParser{emit: func(kind, rule string, start, end int) {
 			t.Errorf("unexpected %s %s [%d:%d] in %.80q", kind, rule, start, end, src)
-		})
+		}}
+		parser.code(src)
 	}
 }

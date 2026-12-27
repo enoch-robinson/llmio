@@ -231,6 +231,51 @@ func TestFocusedCopyScope(t *testing.T) {
 	}
 }
 
+func TestFocusedCopyAndDisplayBoundaries(t *testing.T) {
+	// A whole-word display rule and a focused copy do not use the same
+	// Unicode word definition. Exercise both ends of the same literal.
+	cfg := focusedPolicy()
+	cfg.Rules = []Rule{{Kind: "CUSTOM", Word: "demo", Whole: true}}
+	e := engineFor(t, cfg)
+	for _, tc := range []struct {
+		name, neighbor string
+		copy, display  bool
+	}{
+		{"letter", "中", false, false},
+		{"digit", "２", false, false},
+		{"underscore", "_", false, false},
+		{"mark", "\u0301", false, true},
+		{"connector", "\u203f", false, true},
+		{"number", "Ⅳ", false, true},
+		{"punctuation", "-", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			note := tc.neighbor + "demo demo" + tc.neighbor
+			raw := `{"model":"alias","content":"password='demo'","instructions":"` + note + `"}`
+			for _, scoped := range []bool{false, true} {
+				p := e.Match(1, "m")
+				p.scoped = scoped
+				out := inspect(t, p, raw)
+				want := note
+				if tc.copy {
+					want = strings.ReplaceAll(note, "demo", p.copies["demo"].tag)
+				}
+				if got := gjson.GetBytes(out, "instructions").Str; got != want || p.copies["demo"].tag == "" {
+					t.Fatalf("scoped=%v copy=%q want=%q", scoped, got, want)
+				}
+			}
+			out := projectJSON(t, e.Match(1, "m"), contextPayload(t, note))
+			want := note
+			if tc.display {
+				want = strings.ReplaceAll(note, "demo", "[REDACTED]")
+			}
+			if got := gjson.GetBytes(out, "content").Str; got != want {
+				t.Fatalf("display=%q want=%q", got, want)
+			}
+		})
+	}
+}
+
 func TestFocusedOverlappingCopies(t *testing.T) {
 	for _, scope := range []string{"focused", "expanded", ""} {
 		cfg := policy()

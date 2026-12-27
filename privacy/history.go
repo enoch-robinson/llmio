@@ -146,7 +146,7 @@ func (s *scanner) cacheableRules() bool {
 }
 
 func (s *scanner) canIndex(text string) bool {
-	return !s.indexed && !s.projection && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
+	return !s.indexed && s.stage != displayScan && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
 }
 
 // The complete marker changes per request, but the short segments either

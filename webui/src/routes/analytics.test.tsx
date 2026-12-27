@@ -11,8 +11,9 @@ import {
   getStatsGranularities,
   type StatsQuery,
   type StatsResult,
+  type TrendPoint,
 } from "@/lib/api"
-import { advanceTime, deferred, deferNext } from "@/test/async"
+import { advanceTime, deferNext } from "@/test/async"
 import { group, jointGroup, statsFixture, type StatsOverrides } from "./analytics-test-fixtures"
 import {
   ANALYTICS_CACHE_TTL_MS,
@@ -64,22 +65,25 @@ const mocked = {
   getChatgptStatus: vi.mocked(getChatgptStatus),
 }
 
-/**
- * 分析页的四态测试（方案 §5.2 的 C 层）。
- *
- * 断言的是**页面在什么条件下说什么话**，而不是排版：加载时不能说"没有数据"、
- * 失败时要给出原文而不是"加载失败"四个字、筛选之后选项不能跟着缩水。
- * 这些是这一页对外承诺的语义，用四个状态各钉一遍。
- */
-
-function fixture({ kpi, ...over }: StatsOverrides = {}): StatsResult {
-  const base = statsFixture({ kpi })
+function point(ts: number, total: number, error: number, cost: number): TrendPoint {
   return {
-    ...base,
-    trend: [
-      { ts: 1_759_980_000_000, total: 6, success: 6, error: 0, running: 0, tokens: 900, prompt: 600, completion: 300, cached: 150, cost: 0.08, avgTps: 40, avgFirstChunkMs: 1200 },
-      { ts: 1_759_981_800_000, total: 4, success: 3, error: 1, running: 0, tokens: 600, prompt: 400, completion: 200, cached: 100, cost: 0.04, avgTps: 40, avgFirstChunkMs: 1200 },
-    ],
+    ts, total, error, cost,
+    success: total - error,
+    running: 0,
+    tokens: total * 150,
+    prompt: total * 100,
+    completion: total * 50,
+    cached: total * 25,
+    avgTps: total ? 40 : 0,
+    avgFirstChunkMs: total ? 1200 : 0,
+  }
+}
+
+function fixture(over: StatsOverrides = {}): StatsResult {
+  const start = 1_759_980_000_000
+  const end = 1_759_981_800_000
+  return statsFixture({
+    trend: [point(start, 6, 0, 0.08), point(end, 4, 1, 0.04)],
     byProvider: [group("prov-a"), group("prov-b")],
     byKey: [group("admin"), group("dev-key")],
     byName: [group("dev")],
@@ -91,35 +95,12 @@ function fixture({ kpi, ...over }: StatsOverrides = {}): StatsResult {
         count: 1,
         providers: [{ name: "prov-b", count: 1 }],
         models: [{ name: "gpt-test", count: 1 }],
-        samples: [{ id: 42, createdAt: 1_759_981_800_000, error: "429 too many requests" }],
+        samples: [{ id: 42, createdAt: end, error: "429 too many requests" }],
       },
     ],
-    errorTrend: [
-      { ts: 1_759_980_000_000, total: 0, success: 0, error: 0, running: 0, tokens: 0, prompt: 0, completion: 0, cached: 0, cost: 0, avgTps: 0, avgFirstChunkMs: 0 },
-      { ts: 1_759_981_800_000, total: 1, success: 0, error: 1, running: 0, tokens: 0, prompt: 0, completion: 0, cached: 0, cost: 0, avgTps: 0, avgFirstChunkMs: 0 },
-    ],
-    latency: {
-      ...base.latency,
-      firstChunk: {
-        ...base.latency.firstChunk,
-        histogram: {
-          edges: [0, 0.5, 1, 2, 3, 5, 8, 10, 15, 20, 30, 60],
-          counts: [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
-          total: 5,
-        },
-      },
-    },
-    topTps: [
-      { id: 7, createdAt: 1_759_981_800_000, model: "gpt-test", provider: "prov-a", keyName: "admin", tps: 88, firstChunkMs: 900, completionTokens: 500, promptTokens: 1000, retry: 0 },
-    ],
-    slowest: [
-      { id: 8, createdAt: 1_759_981_800_000, model: "gpt-test", provider: "prov-b", keyName: "admin", tps: 20, firstChunkMs: 5000, completionTokens: 100, promptTokens: 100, retry: 1 },
-    ],
-    recentErrors: [
-      { id: 42, createdAt: 1_759_981_800_000, model: "gpt-test", provider: "prov-b", keyName: "admin", tps: 0, firstChunkMs: 0, completionTokens: 0, promptTokens: 0, error: "429 too many requests", retry: 0 },
-    ],
+    errorTrend: [point(start, 0, 0, 0), { ...point(end, 0, 0, 0), total: 1, error: 1 }],
     ...over,
-  }
+  })
 }
 
 function withTotal(total: number) {
@@ -172,6 +153,7 @@ async function drillModel() {
 async function expectCachedDrill() {
   await openTrend()
   expect(mocked.getStats).toHaveBeenCalledTimes(1)
+  mocked.getStats.mockResolvedValueOnce(fixture({ byProvider: [group("prov-a")] }))
   await drillModel()
   await expectRequests(2)
   expect(queries().filter((q) => q.model === "gpt-test")).toHaveLength(1)
@@ -182,7 +164,7 @@ function renderPage() {
   return render(<AnalyticsPage />, { wrapper: MemoryRouter })
 }
 
-function LocationProbe({ back = false }: { back?: boolean }) {
+function LocationProbe() {
   const location = useLocation()
   const navigate = useNavigate()
   return (
@@ -192,7 +174,7 @@ function LocationProbe({ back = false }: { back?: boolean }) {
         data-path={location.pathname}
         data-state={JSON.stringify(location.state ?? null)}
       />
-      {back && <button type="button" onClick={() => navigate(-1)}>back</button>}
+      {location.pathname === "/logs" && <button type="button" onClick={() => navigate(-1)}>back</button>}
     </>
   )
 }
@@ -222,16 +204,17 @@ function bodyRows(): string[] {
     .map((r) => r.textContent ?? "")
 }
 
-function expectJointRows(names: string[]) {
+function expectRows(names: string[]) {
   const rows = bodyRows()
   expect(rows).toHaveLength(names.length)
   names.forEach((name, index) => expect(rows[index]).toContain(name))
+  return rows
 }
 
 async function openSnapshot(total: number) {
   mocked.getStats.mockResolvedValueOnce(withTotal(total))
   const view = renderPage()
-  expect(await screen.findByTestId("agent-snapshot")).toHaveAttribute("data-total", String(total))
+  await expectSnapshotTotal(total)
   return view
 }
 
@@ -320,7 +303,7 @@ describe("分析页 · 空", () => {
     expect(screen.getByTestId("snapshot-history")).toBeInTheDocument()
 
     await chooseRange("自定义")
-    fireEvent.change(screen.getByLabelText("结束时间"), { target: { value: "2000-01-01T00:00:00" } })
+    invalidateRange()
     expect(await screen.findByText("起始必须早于结束")).toBeInTheDocument()
     expect(screen.queryByTestId("snapshot-history")).not.toBeInTheDocument()
   })
@@ -416,8 +399,10 @@ describe("分析页 · 有数据", () => {
     expect(queries().every((q) => q.model === undefined)).toBe(true)
   })
 
-  it("筛选生效时另取一份未加筛选的切片，选项才不会自我缩水", async () => {
+  it("筛选生效时沿用未加筛选切片的完整选项", async () => {
     await expectCachedDrill()
+    await user.click(headerButton("提供商"))
+    expect(await screen.findByRole("checkbox", { name: "prov-b" })).toBeInTheDocument()
   })
 
   it("自定义范围：切过来时预填当前预设的窗口，改了就按新窗口取数", async () => {
@@ -438,22 +423,10 @@ describe("分析页 · 有数据", () => {
     expect(queries().every((q) => q.from === expected)).toBe(true)
   })
 
-  it("自定义范围非法时不发请求，也不把已有视图清空", async () => {
+  it.each([true, false])("密钥筛选只传 id（粒度可用：%s）", async (hasGranularities) => {
+    if (!hasGranularities) mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
     await openTrend()
-    await chooseRange("自定义")
-    mocked.getStats.mockClear()
-    invalidateRange()
-
-    expect(await screen.findByText("起始必须早于结束")).toBeInTheDocument()
-    expect(mocked.getStats).not.toHaveBeenCalled()
-    // 正在编辑的半截输入不该把已有内容打成空白
-    expect(screen.getByText("请求趋势")).toBeInTheDocument()
-  })
-
-  it("密钥筛选传 id 而不传展示名", async () => {
-    renderPage()
-    await screen.findByText("请求趋势")
-
+    if (!hasGranularities) expect(screen.queryByLabelText("分桶粒度")).not.toBeInTheDocument()
     await selectFilter("密钥", "dev-key")
 
     await waitFor(() => expect(queries().some((q) => q.key_id === "3")).toBe(true))
@@ -469,55 +442,20 @@ async function openModels(dimension?: string) {
 
 describe("分析页 · 模型性能", () => {
   /** 三个模型：有快有慢，还有一个没有成功样本（avgTps 为 0）。 */
-  function modelFixture(): StatsResult {
-    return fixture({
-      byModel: [
-        group("fast", {
-          total: 3,
-          successRate: 100,
-          avgTps: 50,
-          maxTps: 80,
-          avgFirstChunkMs: 800,
-          p95FirstChunkMs: 1500,
-          retries: 0,
-          cost: 0.5,
-          totalTokens: 2000,
-        }),
-        group("slow", {
-          total: 2,
-          successRate: 50,
-          avgTps: 10,
-          maxTps: 20,
-          avgFirstChunkMs: 4000,
-          p95FirstChunkMs: 6000,
-          retries: 3,
-          cost: 0.25,
-          totalTokens: 1000,
-        }),
-        group("nosample", {
-          total: 1,
-          successRate: 0,
-          avgTps: 0,
-          maxTps: 0,
-          avgFirstChunkMs: 0,
-          p95FirstChunkMs: 0,
-          retries: 0,
-          cost: 0,
-          totalTokens: 0,
-        }),
-      ],
-    })
+  async function openRankedModels() {
+    const byModel = [
+      group("fast", { total: 3, successRate: 100, avgTps: 50, cost: 0.5, totalTokens: 2000 }),
+      group("slow", { total: 2, successRate: 50, avgTps: 10, cost: 0.25, totalTokens: 1000 }),
+      group("nosample", { total: 1, success: 0, successRate: 0, avgTps: 0, cost: 0, totalTokens: 0 }),
+    ]
+    mocked.getStats.mockResolvedValue(fixture({ byModel }))
+    await openModels()
   }
 
   it("默认按请求数降序，且数字沿用本页的格式化口径", async () => {
-    mocked.getStats.mockResolvedValue(modelFixture())
-    await openModels()
+    await openRankedModels()
 
-    const rows = bodyRows()
-    expect(rows).toHaveLength(3)
-    expect(rows[0]).toContain("fast")
-    expect(rows[1]).toContain("slow")
-    expect(rows[2]).toContain("nosample")
+    const rows = expectRows(["fast", "slow", "nosample"])
     // TPS 一位小数、成功率一位小数、成本带币种符号、Token 千分位
     expect(rows[0]).toContain("50.0")
     expect(rows[0]).toContain("100.0%")
@@ -531,40 +469,35 @@ describe("分析页 · 模型性能", () => {
   })
 
   it("点表头排序：同列换方向，没有样本的模型两个方向都不排到最前", async () => {
-    mocked.getStats.mockResolvedValue(modelFixture())
-    await openModels()
+    await openRankedModels()
 
     const tpsHead = screen.getByRole("columnheader", { name: /平均 TPS/ })
     expect(tpsHead).toHaveAttribute("aria-sort", "none")
 
     await user.click(within(tpsHead).getByRole("button"))
     expect(tpsHead).toHaveAttribute("aria-sort", "descending")
-    expect(bodyRows()[0]).toContain("fast")
+    expectRows(["fast", "slow", "nosample"])
 
     // 再点一次 → 升序：慢的被排到前面，但 avgTps 为 0 的 nosample 仍在最后
     await user.click(within(tpsHead).getByRole("button"))
     expect(tpsHead).toHaveAttribute("aria-sort", "ascending")
-    const rows = bodyRows()
-    expect(rows[0]).toContain("slow")
-    expect(rows[2]).toContain("nosample")
+    expectRows(["slow", "fast", "nosample"])
   })
 
-  it("byModel 为空时说的是窗口内没有模型数据，而不是加载失败", async () => {
-    mocked.getStats.mockResolvedValue(fixture({ byModel: [] }))
-    await openModels()
-
+  it.each([
+    { dimension: "模型", byModel: [] },
+    { dimension: "请求名 × 提供商", byModel: [group("alpha")] },
+  ])("$dimension 为空时保留切换器并区分空态和失败", async ({ dimension, byModel }) => {
+    mocked.getStats.mockResolvedValue(fixture({ byModel }))
+    await openModels(dimension)
     expect(await screen.findByText("所选范围内没有模型数据")).toBeInTheDocument()
     expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
+    expect(radio("行按什么维度摆", "模型")).toBeInTheDocument()
+    expect(radio("行按什么维度摆", "请求名 × 提供商")).toBeInTheDocument()
   })
 })
 
-describe("分析页 · 在同一请求名的各家提供商之间比", () => {
-  /**
-   * alpha 走两家提供商（一快一慢），beta 只走一家。
-   *
-   * 合计：alpha 8 条、beta 4 条——两组的分量都不如 beta 的单行大，
-   * 于是"组顺序按合计现算"与"按分量算"会给出不同的答案。
-   */
+describe("分析页 · 模型性能联合维度", () => {
   function jointFixture(): StatsResult {
     return fixture({
       byModel: [group("alpha", { total: 8 }), group("beta", { total: 4 })],
@@ -574,40 +507,39 @@ describe("分析页 · 在同一请求名的各家提供商之间比", () => {
         jointGroup("alpha", "fast-up", { total: 3, avgTps: 60, cost: 0.5 }),
         jointGroup("beta", "fast-up", { total: 4, avgTps: 30, cost: 0.75 }),
       ],
+      byProviderModel: [
+        jointGroup("gpt-4o", "prov-a", { total: 6, cost: 1.2, avgTps: 8 }),
+        jointGroup("gpt-4o", "prov-b", { total: 2, cost: 0.4, avgTps: 30 }),
+        jointGroup("claude-sonnet", "prov-a", { total: 4, cost: 0.8, avgTps: 60 }),
+      ],
     })
   }
 
-  it("同一请求名的各家提供商挨在一起，请求名升成组头", async () => {
+  it.each([
+    {
+      dimension: "请求名 × 提供商",
+      column: "提供商",
+      rows: ["alpha", "slow-up", "fast-up", "beta", "fast-up"],
+      cost: "$0.5000",
+    },
+    {
+      dimension: "提供商 × 模型",
+      column: "模型",
+      rows: ["prov-a", "gpt-4o", "claude-sonnet", "prov-b", "gpt-4o"],
+      cost: "$0.8000",
+    },
+  ])("$dimension 按首分量归组，切换排序只影响组内行序", async ({ dimension, column, rows, cost }) => {
     mocked.getStats.mockResolvedValue(jointFixture())
-    await openModels("请求名 × 提供商")
-
-    expectJointRows(["alpha", "slow-up", "fast-up", "beta", "fast-up"])
-    // 组头是行组的表头：读屏时底下每行才会被读成"属于 alpha"
-    expect(screen.getByRole("rowheader", { name: "alpha" })).toBeInTheDocument()
-  })
-
-  it("组内按列排序，但组的先后始终按请求数——第一名的请求名不换人", async () => {
-    mocked.getStats.mockResolvedValue(jointFixture())
-    await openModels("请求名 × 提供商")
-
-    // 默认按请求数降序：alpha 合计 8 > beta 4，两组都不受分量影响
-    const initialRows = bodyRows()
-    expect(initialRows[0]).toContain("alpha")
-    expect(initialRows[3]).toContain("beta")
-
-    // 切到 TPS 降序：alpha 组内翻成快的在前（服务端给的是请求数序），
-    // 但 alpha 这一组仍排在第一——排序键动不了组的先后
+    await openModels(dimension)
+    expectRows(rows)
+    expect(screen.getByRole("columnheader", { name: column })).toBeInTheDocument()
+    expect(screen.getByRole("rowheader", { name: rows[0] })).toBeInTheDocument()
+    expect(screen.getByRole("rowheader", { name: rows[3] })).toBeInTheDocument()
     const tpsHead = screen.getByRole("columnheader", { name: /平均 TPS/ })
     await user.click(within(tpsHead).getByRole("button"))
     expect(tpsHead).toHaveAttribute("aria-sort", "descending")
-
-    const rows = bodyRows()
-    expect(rows[0]).toContain("alpha")
-    expect(rows[1]).toContain("fast-up")
-    expect(rows[2]).toContain("slow-up")
-    expect(rows[3]).toContain("beta")
-    // 行名与读数仍是本页口径，不是原始字段
-    expect(rows[1]).toContain("$0.5000")
+    const sorted = expectRows([rows[0], rows[2], rows[1], rows[3], rows[4]])
+    expect(sorted[1]).toContain(cost)
   })
 
   it("切到提供商维度看的是另一份边际，首列表头跟着换", async () => {
@@ -619,38 +551,6 @@ describe("分析页 · 在同一请求名的各家提供商之间比", () => {
     expect(rows).toHaveLength(2)
     expect(rows[0]).toContain("fast-up")
     expect(screen.queryByRole("rowheader")).not.toBeInTheDocument()
-  })
-
-  it("该维度没有数据时，切换器留着，说的是没有数据而不是加载失败", async () => {
-    // byModel 有数据、联合维度没有：旧接口或还没落地的服务端就是这样
-    mocked.getStats.mockResolvedValue(fixture({ byModel: [group("alpha")] }))
-    await openModels("请求名 × 提供商")
-
-    expect(await screen.findByText("所选范围内没有模型数据")).toBeInTheDocument()
-    expect(screen.queryByText("数据加载失败")).not.toBeInTheDocument()
-    // 切换器不能跟着消失，否则切进来就出不去了
-    const dimensions = within(screen.getByRole("radiogroup", { name: "行按什么维度摆" }))
-    expect(dimensions.getByRole("radio", { name: "模型" })).toBeInTheDocument()
-    expect(dimensions.getByRole("radio", { name: "请求名 × 提供商" })).toBeInTheDocument()
-  })
-})
-
-describe("分析页 · 提供商×模型联合用量", () => {
-  it("同一提供商的各个上游模型挨在一起，提供商名升成组头", async () => {
-    // prov-a 跑两个模型、prov-b 只跑一个：「A × B」的 A 当组头、B 当行
-    mocked.getStats.mockResolvedValue(
-      fixture({
-        byProviderModel: [
-          jointGroup("gpt-4o", "prov-a", { total: 6, cost: 1.2 }),
-          jointGroup("gpt-4o", "prov-b", { total: 2, cost: 0.4 }),
-          jointGroup("claude-sonnet", "prov-a", { total: 4, cost: 0.8 }),
-        ],
-      })
-    )
-    await openModels("提供商 × 模型")
-
-    expectJointRows(["prov-a", "gpt-4o", "claude-sonnet", "prov-b", "gpt-4o"])
-    expect(screen.getByRole("rowheader", { name: "prov-a" })).toBeInTheDocument()
   })
 
   it("首列表头是模型（行那一侧），提供商维度平铺不受影响", async () => {
@@ -737,23 +637,6 @@ describe("分析页 · 取消取数", () => {
   })
 })
 
-describe("分析页 · 结果缓存", () => {
-  it("切回刚看过的范围时先用缓存出图，不等请求", async () => {
-    mocked.getStats.mockResolvedValueOnce(withTotal(111))
-    renderPage()
-    expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
-
-    mocked.getStats.mockResolvedValueOnce(withTotal(222))
-    await chooseRange("近 30 天")
-    expect(await screen.findByText(/共 222 次/)).toBeInTheDocument()
-
-    // 第三次请求永远不返回：能出 111 就只可能来自缓存
-    mocked.getStats.mockReturnValue(new Promise(() => {}))
-    await chooseRange("近 24 小时")
-    expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
-  })
-})
-
 /**
  * 多数取数几百毫秒就回来。立刻显示"长时加载"再立刻收回，只会让页面闪一下、
  * 看着像出了故障——所以那一组信息（已用时间 / 取消 / 进度条）延迟 2 秒出现。
@@ -818,6 +701,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
 
   it("缓存命中先出旧图时仍在刷新，不把缓存当成当前快照", async () => {
     await openSnapshot(111)
+    expect(screen.getByText(/共 111 次/)).toBeInTheDocument()
 
     mocked.getStats.mockResolvedValueOnce(withTotal(222))
     await chooseRange("近 30 天")
@@ -826,6 +710,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
 
     mocked.getStats.mockReturnValue(new Promise(() => {}))
     await chooseRange("近 24 小时")
+    await expectRequests(3)
     expect(await screen.findByText(/共 111 次/)).toBeInTheDocument()
     await waitFor(() =>
       expect(screen.queryByTestId("agent-snapshot")).not.toBeInTheDocument()
@@ -833,8 +718,8 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
   })
 
   it("自定义范围非法时不渲染快照、不发请求且保留旧图", async () => {
-    renderPage()
-    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    await openSnapshot(10)
+    expect(screen.getByText("请求趋势")).toBeInTheDocument()
     await chooseRange("自定义")
     // 预填范围合法，会取一次数并让快照属于自定义窗口
     expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
@@ -888,9 +773,7 @@ describe("分析页 · 快照身份与 Agent 交接", () => {
   })
 
   it("换了条件后失败不拿旧图充当当前结果，显示错误态且不渲染快照", async () => {
-    mocked.getStats.mockResolvedValueOnce(withTotal(111))
-    renderPage()
-    expect(await screen.findByTestId("agent-snapshot")).toBeInTheDocument()
+    await openSnapshot(111)
 
     mocked.getStats.mockRejectedValueOnce(new Error("窗口失败"))
     await chooseRange("近 7 天")
@@ -979,16 +862,6 @@ describe("分析页 · 请求预算与缓存", () => {
     expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["自动", "15m"])
   })
 
-  it("粒度请求失败时仍可按密钥筛选", async () => {
-    mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
-    renderPage()
-    await screen.findByText("请求趋势")
-
-    expect(screen.queryByLabelText("分桶粒度")).not.toBeInTheDocument()
-    await selectFilter("密钥", "dev-key")
-    await waitFor(() => expect(queries().some(q => q.key_id === "3")).toBe(true))
-  })
-
   it("粒度与密钥选项请求失败只降级，不遮挡主数据", async () => {
     mocked.getStatsGranularities.mockRejectedValue(new Error("gran 失败"))
     mocked.getAuthKeysList.mockRejectedValue(new Error("keys 失败"))
@@ -1052,27 +925,20 @@ describe("分析页 · 慢选项请求", () => {
     await selectFilter("状态", "成功")
     await expectSnapshotTotal(222)
 
-    let universe: ReturnType<typeof deferred<StatsResult>>
-    let universeSignal: AbortSignal | undefined
-    mocked.getStats.mockImplementation((q, signal) => {
-      if (q?.status === "success") return Promise.resolve(withTotal(333))
-      universeSignal = signal
-      universe = deferred<StatsResult>()
-      return universe.promise
-    })
+    mocked.getStats.mockResolvedValueOnce(withTotal(333))
+    const universe = deferNext(mocked.getStats)
     await chooseRange("近 7 天")
     await expectSnapshotTotal(333)
-    return {
-      view,
-      release: universe!.resolve,
-      signal: universeSignal,
-    }
+    expect(mocked.getStats).toHaveBeenCalledTimes(4)
+    const [options, signal] = mocked.getStats.mock.calls[3]
+    expect(queries()[2].status).toBe("success")
+    expect(options?.status).toBeUndefined()
+    expect(signal?.aborted).toBe(false)
+    return { view, release: universe.resolve, signal }
   }
 
   it("慢选项不阻塞主数据，迟到结果只补全同一快照的选项", async () => {
     const slow = await startSlowUniverse()
-    expect(mocked.getStats).toHaveBeenCalledTimes(4)
-    expect(slow.signal?.aborted).toBe(false)
     // 选项请求还没回来，主视图与交接快照已经可用
     expect(screen.getByText(/共 333 次/)).toBeInTheDocument()
     expect(screen.getByTestId("agent-snapshot")).toHaveAttribute("data-total", "333")
@@ -1085,11 +951,8 @@ describe("分析页 · 慢选项请求", () => {
 
   it("慢选项未归时切换查询会取消它，晚到结果不污染新快照", async () => {
     const slow = await startSlowUniverse()
-    const oldSignal = slow.signal
-    expect(oldSignal?.aborted).toBe(false)
-
     await chooseRange("近 30 天")
-    await waitFor(() => expect(oldSignal?.aborted).toBe(true))
+    await waitFor(() => expect(slow.signal?.aborted).toBe(true))
 
     slow.release(fixture({ byProvider: [group("stale-provider")] }))
     await user.click(headerButton("提供商"))
@@ -1099,11 +962,8 @@ describe("分析页 · 慢选项请求", () => {
 
   it("慢选项未归时卸载页面会取消它，迟到结果不再落屏", async () => {
     const slow = await startSlowUniverse()
-    const oldSignal = slow.signal
-    expect(oldSignal?.aborted).toBe(false)
-
     slow.view.unmount()
-    expect(oldSignal?.aborted).toBe(true)
+    expect(slow.signal?.aborted).toBe(true)
     await act(async () => slow.release(fixture({ byProvider: [group("late-provider")] })))
   })
 })
@@ -1163,12 +1023,19 @@ describe("分析页 · 路由状态与日志交接", () => {
   function renderWithLogs(state?: AnalysisRouteState) {
     return render(
       <MemoryRouter initialEntries={[{ pathname: "/analytics", state }]}>
+        <LocationProbe />
         <Routes>
           <Route path="/analytics" element={<AnalyticsPage />} />
-          <Route path="/logs" element={<LocationProbe back />} />
+          <Route path="/logs" element={null} />
         </Routes>
       </MemoryRouter>
     )
+  }
+
+  function routeState(path: string) {
+    const probe = screen.getByTestId("location-probe")
+    expect(probe).toHaveAttribute("data-path", path)
+    return JSON.parse(probe.getAttribute("data-state") ?? "null")
   }
 
   it("从路由状态初始化固定范围、筛选与视图，并保留自定义输入的秒", async () => {
@@ -1207,7 +1074,7 @@ describe("分析页 · 路由状态与日志交接", () => {
     const state: AnalysisRouteState = {
       analysis: {
         range: { from: 1_760_000_000_123, to: 1_760_003_600_456 },
-        filter: { ...FILTER, status: ["error"] },
+        filter: FILTER,
         view: "trend",
         granularity: "auto",
       },
@@ -1216,59 +1083,28 @@ describe("分析页 · 路由状态与日志交接", () => {
     renderWithLogs(state)
 
     await user.click(await screen.findByRole("button", { name: "查看对应日志" }))
-    const logs = await screen.findByTestId("location-probe")
-    expect(JSON.parse(logs.getAttribute("data-state") ?? "null")).toEqual({
-      analysis: {
-        range: statsRange,
-        filter: { ...FILTER, status: ["error"] },
-        view: "trend",
-        granularity: "auto",
-      },
+    expect(routeState("/logs")).toEqual({
+      analysis: { range: statsRange, filter: FILTER, view: "trend", granularity: "auto" },
     })
   })
 
-  it("错误视图冲突时阻止跳转，跳转始终传原筛选", async () => {
+  it.each([
+    { status: [], path: "/logs" },
+    { status: ["success"], path: "/analytics" },
+  ])("错误视图状态筛选 $status 点击日志后保留原筛选，位于 $path", async ({ status, path }) => {
     const range = { from: 1_760_000_000_000, to: 1_760_000_100_000 }
+    const filter = { provider: ["prov-a"], model: [], key: [], name: [], ua: [], status }
     mocked.getStats.mockResolvedValue(fixture({ range }))
-    function renderErrors(status: string[]) {
-      const state: AnalysisRouteState = {
-        analysis: {
-          range,
-          filter: { provider: ["prov-a"], model: [], key: [], name: [], ua: [], status },
-          view: "errors",
-          granularity: "auto",
-        },
-      }
-      return render(
-        <MemoryRouter initialEntries={[{ pathname: "/analytics", state }]}>
-          <AnalyticsPage />
-          <LocationProbe />
-        </MemoryRouter>
-      )
+    renderWithLogs({ analysis: { range, filter, view: "errors", granularity: "auto" } })
+    const button = await screen.findByRole("button", { name: "查看对应日志" })
+    if (path === "/logs") {
+      expect(button).toBeEnabled()
+    } else {
+      expect(button).toBeDisabled()
+      expect(screen.getByText("当前状态筛选不含错误，无法转到错误日志")).toBeInTheDocument()
     }
-
-    const allowed = renderErrors([])
-    const allowedButton = await screen.findByRole("button", { name: "查看对应日志" })
-    await waitFor(() => expect(allowedButton).toBeEnabled())
-    await user.click(allowedButton)
-    const allowedProbe = screen.getByTestId("location-probe")
-    expect(allowedProbe).toHaveAttribute("data-path", "/logs")
-    const allowedState = JSON.parse(allowedProbe.getAttribute("data-state") ?? "null")
-    expect(allowedState.analysis.filter).toEqual({
-      provider: ["prov-a"], model: [], key: [], name: [], ua: [], status: [],
-    })
-    allowed.unmount()
-
-    mocked.getStats.mockClear()
-    renderErrors(["success"])
-    const blockedButton = await screen.findByRole("button", { name: "查看对应日志" })
-    await waitFor(() => expect(blockedButton).toBeDisabled())
-    expect(screen.getByText("当前状态筛选不含错误，无法转到错误日志")).toBeInTheDocument()
-    await user.click(blockedButton)
-    const blockedProbe = screen.getByTestId("location-probe")
-    expect(blockedProbe).toHaveAttribute("data-path", "/analytics")
-    expect(JSON.parse(blockedProbe.getAttribute("data-state") ?? "null").analysis.filter.status)
-      .toEqual(["success"])
+    await user.click(button)
+    expect(routeState(path).analysis.filter).toEqual(filter)
   })
 
   it("去日志后浏览器后退恢复当时筛选视图，同步 history state 不触发重复取数", async () => {
@@ -1287,9 +1123,7 @@ describe("分析页 · 路由状态与日志交接", () => {
     expect(mocked.getStats).toHaveBeenCalledTimes(2)
 
     await user.click(await screen.findByRole("button", { name: "查看对应日志" }))
-    const logs = await screen.findByTestId("location-probe")
-    const logState = JSON.parse(logs.getAttribute("data-state") ?? "null")
-    expect(logState.analysis).toEqual({
+    expect(routeState("/logs").analysis).toEqual({
       range: statsRange,
       filter: { provider: ["prov-a"], model: [], key: [], name: [], ua: [], status: [] },
       view: "errors",

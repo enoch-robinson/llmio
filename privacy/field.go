@@ -3,6 +3,7 @@ package privacy
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,6 +19,15 @@ type FieldException struct {
 	Value string `json:"value"`
 }
 type fieldMatch struct{ path, kind, value string }
+
+func immutableField(key string) bool {
+	switch key {
+	case "model", "id", "call_id", "name", "type", "role", "tool_call_id", "tool_use_id",
+		"enum", "required", "signature", "thoughtSignature", "thought_signature", "finish_reason":
+		return true
+	}
+	return false
+}
 
 func validPointer(path string) bool {
 	if !strings.HasPrefix(path, "/") || len(path) > 1024 || strings.ContainsAny(path, "*\r\n\x00") {
@@ -64,11 +74,11 @@ func pointerToken(key string) string {
 
 func (s *scanner) enterPath(key string, index bool) (string, string) {
 	auditParent := s.auditPath
-	if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
+	if s.stage != displayScan && (!s.knownOnly || s.plan.preview != nil) {
 		s.auditPath = auditChild(auditParent, key, index)
 	}
 	parent := s.path
-	if s.plan.scoped && !s.projection {
+	if s.plan.scoped && s.stage != displayScan {
 		s.path = pointerChild(parent, key)
 	}
 	return parent, auditParent
@@ -85,7 +95,7 @@ func (s *scanner) child(key string, v gjson.Result, name string, index, sealed b
 type textField struct{ start, end, index int }
 
 func (s *scanner) exactPath(start, end int) string {
-	if !s.plan.scoped || s.projection || start == end {
+	if !s.plan.scoped || s.stage == displayScan || start == end {
 		return ""
 	}
 	start += s.segmentStart
@@ -107,18 +117,19 @@ func (s *scanner) exactPath(start, end int) string {
 	return ""
 }
 
-func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
-	if len(c.fields) == 0 || s.projection {
-		return false
+func (s *scanner) exempt(c *compiled, m match, value string) bool {
+	// Global allowances take precedence. Only a field exception protects
+	// copies elsewhere, without granting restoration for this occurrence.
+	if !slices.Contains(c.Allow[m.kind], value) {
+		if len(c.fields) == 0 || !c.fields[fieldMatch{s.exactPath(m.start, m.end), m.kind, value}] {
+			return false
+		}
+		if c.Mode == "enforce" {
+			s.plan.rememberScopedLiteral(value, m.kind, m.focused)
+		}
 	}
-	key := fieldMatch{s.exactPath(start, end), kind, value}
-	if !c.fields[key] {
-		return false
-	}
-	if c.Mode == "enforce" {
-		// Remember the value for same-value propagation, without granting
-		// restoration authority unless a non-exempt occurrence is actually masked.
-		s.plan.rememberScopedLiteral(value, kind, c.CredentialScope == "focused" && credentialClass(kind) != 0)
+	if s.plan.preview != nil {
+		s.plan.preview.record(c, m.kind, "exempt")
 	}
 	return true
 }
@@ -174,8 +185,8 @@ func (d *copyIndex) excludes(text string) bool {
 func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
 	prev := p.copies[value]
 	rule := prev
-	if rule.alias != "" && rule.alias != kind {
-		kind = "MIXED"
+	if rule.alias != "" {
+		kind = mergeKind(rule.alias, kind)
 	}
 	rule.alias = kind
 	rule.include(focused)
@@ -185,7 +196,7 @@ func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
 }
 
 func (s *scanner) exemptKnown(v, kind, alias string, start, end int) bool {
-	if s.projection || alias != kind || kind == "MIXED" {
+	if s.stage == displayScan || alias != kind || kind == "MIXED" {
 		return false
 	}
 	key := fieldMatch{s.exactPath(start, end), kind, v}

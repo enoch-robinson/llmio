@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/atopos31/llmio/service"
@@ -26,17 +27,9 @@ func discoveryOK(t *testing.T, err error) {
 // Run through the real gateway router, including its API-key middleware and SPA fallback.
 func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Result {
 	t.Helper()
-	db, err := models.OpenSQLite(t.TempDir()+"/gateway.db", false)
-	discoveryOK(t, err)
-	old := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = old
-		service.InvalidateAuthKeyCache()
-		sqlDB, _ := db.DB()
-		sqlDB.Close()
-	})
-	discoveryOK(t, db.AutoMigrate(&models.Model{}, &models.ModelWithProvider{}, &models.Provider{}, &models.AuthKey{}, &models.Config{}))
+	db := testdb.Guarded(t, t.TempDir()+"/gateway.db")
+	t.Cleanup(service.InvalidateAuthKeyCache)
+	testdb.Use(t, db, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{}, &models.AuthKey{}, &models.Config{})
 	add := func(row any) {
 		t.Helper()
 		discoveryOK(t, db.Create(row).Error)

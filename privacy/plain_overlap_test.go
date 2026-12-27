@@ -74,59 +74,57 @@ func TestPlainOverlappingCopies(t *testing.T) {
 			if creds == nil {
 				creds = map[string]int{"SECRET": 2}
 			}
-			cfg := policy()
-			inspect := func(scoped bool) *Plan {
-				p := engineFor(t, cfg).Match(1, "m")
-				p.scoped = scoped
-				out, err := p.Inspect(t.Context(), []byte(raw))
-				requireNoError(t, err)
+			e := engineFor(t, policy())
+			check := func(t *testing.T, p *Plan, out []byte) {
+				t.Helper()
 				if got := normalizePlainTags(p, out); got != want {
-					t.Fatalf("inspect scoped=%v:\n got %s\nwant %s", scoped, got, want)
+					t.Fatalf("got %s\nwant %s", got, want)
 				}
-				return p
-			}
-			plain, general := inspect(false), inspect(true)
-			if !maps.Equal(plain.Counts, general.Counts) ||
-				!maps.Equal(plain.MaskedCredentialCounts(), general.MaskedCredentialCounts()) ||
-				plain.Masked != general.Masked {
-				t.Fatalf("plain/general metadata differ: %v/%v/%d vs %v/%v/%d",
-					plain.Counts, plain.MaskedCredentialCounts(), plain.Masked,
-					general.Counts, general.MaskedCredentialCounts(), general.Masked)
-			}
-			tag := plain.copies[tc.concat].tag
-			s := plain.values[tag]
-			if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
-				plain.Masked != tc.masked || !maps.Equal(plain.Counts, counts) ||
-				!maps.Equal(plain.MaskedCredentialCounts(), creds) {
-				t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, plain.Masked,
-					plain.Counts, plain.MaskedCredentialCounts())
-			}
-			prepare := func(t *testing.T, scoped bool) {
-				p := engineFor(t, cfg).Match(1, "m")
-				p.scoped = scoped
-				body, err := p.Prepare(t.Context(), []byte(raw))
-				requireNoError(t, err)
-				prepared, err := body.Bytes()
-				requireNoError(t, err)
-				if got := normalizePlainTags(p, prepared); got != want {
-					t.Fatalf("prepare:\n got %s\nwant %s", got, want)
-				}
-				req := new(http.Request)
-				requireNoError(t, body.Replay(req, "provider-model"))
-				got := plainRead(t, req.Body)
-				again, err := req.GetBody()
-				requireNoError(t, err)
-				second := plainRead(t, again)
-				if !bytes.Equal(got, second) || int64(len(got)) != req.ContentLength {
-					t.Fatalf("replay copy: %q vs %q len=%d", got, second, req.ContentLength)
-				}
-				if got := normalizePlainTags(p, got); got != wantReplay {
-					t.Fatalf("replay:\n got %s\nwant %s", got, wantReplay)
+				tag := p.copies[tc.concat].tag
+				s := p.values[tag]
+				if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
+					p.Masked != tc.masked || !maps.Equal(p.Counts, counts) || !maps.Equal(p.MaskedCredentialCounts(), creds) {
+					t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, p.Masked, p.Counts, p.MaskedCredentialCounts())
 				}
 			}
-			t.Run("plain", func(t *testing.T) { prepare(t, false) })
-			t.Run("general", func(t *testing.T) { prepare(t, true) })
+			for _, path := range []string{"plain", "general"} {
+				t.Run(path, func(t *testing.T) {
+					p := e.Match(1, "m")
+					p.scoped = path == "general"
+					out, err := p.Inspect(t.Context(), []byte(raw))
+					requireNoError(t, err)
+					check(t, p, out)
+
+					p = e.Match(1, "m")
+					p.scoped = path == "general"
+					body, err := p.Prepare(t.Context(), []byte(raw))
+					requireNoError(t, err)
+					if body.Segmented() != (path == "plain") {
+						t.Fatal("fixture did not exercise the intended walker")
+					}
+					prepared, err := body.Bytes()
+					requireNoError(t, err)
+					check(t, p, prepared)
+					checkReplay(t, p, body, wantReplay)
+				})
+			}
 		})
+	}
+}
+
+func checkReplay(t *testing.T, p *Plan, body *Body, want string) {
+	t.Helper()
+	req := new(http.Request)
+	requireNoError(t, body.Replay(req, "provider-model"))
+	got := plainRead(t, req.Body)
+	again, err := req.GetBody()
+	requireNoError(t, err)
+	second := plainRead(t, again)
+	if !bytes.Equal(got, second) || int64(len(got)) != req.ContentLength {
+		t.Fatalf("replay copy: %q vs %q len=%d", got, second, req.ContentLength)
+	}
+	if normalized := normalizePlainTags(p, got); normalized != want {
+		t.Fatalf("replay:\n got %s\nwant %s", normalized, want)
 	}
 }
 

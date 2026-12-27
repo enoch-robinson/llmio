@@ -302,48 +302,76 @@ func TestParsedAuthorizationOverlap(t *testing.T) {
 	const value = "syntheticPayload42"
 	const header = "Bearer " + value
 	const raw = `{"before":"` + value + `","authorization":"` + header + `","after":"copy ` + value + `"}`
-	for _, action := range []string{"mask", "warn", "observe"} {
+	checkAuthorizationCopies(t, raw, header, value, "TOKEN", "text")
+	for _, fields := range []string{
+		`"authorization":"` + header + `","content":"Authorization: ` + header + `"`,
+		`"content":"Authorization: ` + header + `","authorization":"` + header + `"`,
+	} {
 		cfg := policy()
 		cfg.Tools = []Permission{{"send", "/value", "SECRET"}, {"send", "/value", "TOKEN"}}
-		if action == "observe" {
-			cfg.Mode = "observe"
-		} else {
-			cfg.Actions = map[string]Action{"SECRET": {Action: action}, "TOKEN": {Action: action}}
+		cfg.Actions = map[string]Action{"SECRET": {Action: "mask"}, "TOKEN": {Action: "mask"}}
+		next := engineFor(t, cfg).Match(1, "m")
+		inspect(t, next, `{`+fields+`}`)
+		if v := next.values[next.copies[value].tag]; v.Kind != "MIXED" || v.exact != 0 {
+			t.Fatal("independent payload restored a single-category grant")
 		}
-		p := engineFor(t, cfg).Match(1, "m")
-		out := inspect(t, p, raw)
-		if action != "mask" {
-			if string(out) != raw || len(p.values)+len(p.copies) != 0 {
-				t.Fatal("non-mask action propagated", action)
+	}
+}
+
+func checkAuthorizationCopies(t *testing.T, raw, header, value, kind, copyField string) {
+	t.Helper()
+	grants := []Permission{{"send", "/value", "SECRET"}, {"send", "/value", kind}}
+	for _, tc := range []struct {
+		name, action string
+		tools        []Permission
+	}{
+		{"default", "mask", nil},
+		{"mask_granted", "mask", grants},
+		{"warn", "warn", nil},
+		{"warn_granted", "warn", grants},
+		{"observe", "observe", nil},
+		{"observe_granted", "observe", grants},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := policy()
+			cfg.Tools = tc.tools
+			if tc.action == "observe" {
+				cfg.Mode = tc.action
+			} else if len(tc.tools) > 0 {
+				cfg.Actions = map[string]Action{"SECRET": {Action: tc.action}, kind: {Action: tc.action}}
+			} else if tc.action == "warn" {
+				cfg.Actions = map[string]Action{"SECRET": {Action: "warn"}, "TOKEN": {Action: "warn"}, "API_KEY": {Action: "warn"}}
 			}
-			continue
-		}
-		if bytes.Contains(out, []byte(value)) || p.Masked != 3 {
-			t.Fatal("unmasked payload", p.Masked)
-		}
-		if checked, err := p.Recheck(t.Context(), []byte(`{"text":"`+value+`"}`), "", 1, "m"); err != nil || bytes.Contains(checked, []byte(value)) {
-			t.Fatal("payload escaped recheck", err)
-		}
-		for _, v := range []string{header, value} {
-			tag := p.copies[v].tag
-			if tag == "" || p.values[tag].Kind != "MIXED" || p.values[tag].exact != 0 {
-				t.Fatal("overlap acquired credential class")
+			p := engineFor(t, cfg).Match(1, "m")
+			out := inspect(t, p, raw)
+			if len(p.Counts) != 2 || p.Counts["SECRET"] != 1 || p.Counts[kind] != 1 {
+				t.Fatalf("header and payload counts: %v", p.Counts)
 			}
-			tool := []byte(`{"content":[{"type":"tool_use","name":"send","input":{"value":"` + tag + `"}}]}`)
-			if restored, err := p.Restore(tool); err != nil || !bytes.Equal(restored, tool) {
-				t.Fatal("tool grant from overlap", err)
+			if tc.action != "mask" {
+				if string(out) != raw || len(p.values)+len(p.copies) != 0 || p.Masked != 0 || p.Warned != 2 {
+					t.Fatal("non-mask action propagated or lost warnings")
+				}
+				return
 			}
-		}
-		for _, fields := range []string{
-			`"authorization":"` + header + `","content":"Authorization: ` + header + `"`,
-			`"content":"Authorization: ` + header + `","authorization":"` + header + `"`,
-		} {
-			next := engineFor(t, cfg).Match(1, "m")
-			inspect(t, next, `{`+fields+`}`)
-			if v := next.values[next.copies[value].tag]; v.Kind != "MIXED" || v.exact != 0 {
-				t.Fatal("independent payload restored a single-category grant")
+			if bytes.Contains(out, []byte(value)) || p.Masked != 3 {
+				t.Fatal("unmasked payload", p.Masked)
 			}
-		}
+			copyDoc := mustJSON(t, map[string]string{copyField: value})
+			checked, err := p.Recheck(t.Context(), copyDoc, "", 1, "m")
+			if err != nil || !bytes.Equal(checked, bytes.ReplaceAll(copyDoc, []byte(value), []byte("[REDACTED]"))) {
+				t.Fatal("payload escaped recheck", err)
+			}
+			for _, v := range []string{header, value} {
+				tag := p.copies[v].tag
+				if tag == "" || p.values[tag].Kind != "MIXED" || p.values[tag].exact != 0 || p.active[tag] != p.values[tag] {
+					t.Fatal("missing active tag or overlap acquired credential class")
+				}
+				tool := []byte(`{"content":[{"type":"tool_use","name":"send","input":{"value":"` + tag + `"}}]}`)
+				if restored, err := p.Restore(tool); err != nil || !bytes.Equal(restored, tool) {
+					t.Fatal("tool grant from overlap", err)
+				}
+			}
+		})
 	}
 }
 

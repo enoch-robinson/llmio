@@ -29,7 +29,7 @@ import { ProviderModelsDialog } from "./providers/provider-models-dialog"
 
 type DialogState =
   | { kind: "form"; trigger: HTMLButtonElement; provider?: Provider }
-  | { kind: "models"; id: number }
+  | { kind: "models"; id: number; name: string }
   | { kind: "privacy"; scope: Scope }
   | { kind: "chatgpt" }
 
@@ -75,9 +75,11 @@ export default function ProvidersPage() {
   const filtered = name.trim() !== "" || type !== "all"
 
   useEffect(() => {
-    const timer = setTimeout(() => setTerm(name.trim()), 300)
+    const search = name.trim()
+    if (search === term) return
+    const timer = setTimeout(() => setTerm(search), 300)
     return () => clearTimeout(timer)
-  }, [name])
+  }, [name, term])
 
   const load = useCallback(() => getProviders({
     name: term || undefined,
@@ -112,7 +114,6 @@ export default function ProvidersPage() {
     }
   }
 
-
   function renderActions(provider: Provider) {
     const managed = provider.Type === CHATGPT_OAUTH_PROVIDER_TYPE
     return (
@@ -128,7 +129,7 @@ export default function ProvidersPage() {
         <ActionButton
           action="models"
           label={t("models_dialog.title", { name: provider.Name })}
-          onClick={() => setDialog({ kind: "models", id: provider.ID })}
+          onClick={() => setDialog({ kind: "models", id: provider.ID, name: provider.Name })}
         />
         <AlertDialog>
           <AlertDialogTrigger asChild>
@@ -158,9 +159,16 @@ export default function ProvidersPage() {
     )
   }
 
-  function renderPrivacy({ ID, Name }: Provider) {
-    return <PrivacyButton summary={coverage(ID)} target={{ kind: "provider_ids", id: ID, name: Name }} />
-  }
+  const rows = loading || error !== undefined ? [] : providers.map(provider => ({
+    provider,
+    actions: renderActions(provider),
+    privacy: (
+      <PrivacyButton
+        summary={coverage(provider.ID)}
+        target={{ kind: "provider_ids", id: provider.ID, name: provider.Name }}
+      />
+    ),
+  }))
 
   return (
     <PageContainer>
@@ -231,7 +239,7 @@ export default function ProvidersPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {providers.map(provider => (
+                    {rows.map(({ provider, privacy, actions }) => (
                       <TableRow key={provider.ID}>
                         <TableCell className="font-mono text-xs text-muted-foreground">{provider.ID}</TableCell>
                         <TableCell className="font-medium">{provider.Name}</TableCell>
@@ -240,15 +248,15 @@ export default function ProvidersPage() {
                           {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
                         <TableCell><ConsoleLink url={provider.Console} /></TableCell>
-                        <TableCell>{renderPrivacy(provider)}</TableCell>
-                        <TableCell>{renderActions(provider)}</TableCell>
+                        <TableCell>{privacy}</TableCell>
+                        <TableCell>{actions}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
               </div>
               <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
-                {providers.map(provider => (
+                {rows.map(({ provider, privacy, actions }) => (
                   <div key={provider.ID} className="py-3 space-y-3">
                     <div className="flex items-start justify-between gap-1.5">
                       <div className="min-w-0 flex-1">
@@ -261,9 +269,9 @@ export default function ProvidersPage() {
                           <p>{t("filters.type")}: {provider.Type || t("common:unknown")}</p>
                         </div>
                       </div>
-                      {renderActions(provider)}
+                      {actions}
                     </div>
-                    {renderPrivacy(provider)}
+                    {privacy}
                   </div>
                 ))}
               </div>
@@ -295,7 +303,7 @@ export default function ProvidersPage() {
         <ProviderModelsDialog
           key={dialog.id}
           id={dialog.id}
-          name={providers.find(provider => provider.ID === dialog.id)?.Name}
+          name={providers.find(provider => provider.ID === dialog.id)?.Name ?? dialog.name}
           close={close}
         />
       )}

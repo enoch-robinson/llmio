@@ -6,41 +6,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 type testDBMode string
 
 const (
 	defaultSQLite   testDBMode = ""
-	syntheticSQLite testDBMode = "?_pragma=synchronous(OFF)"
+	syntheticSQLite testDBMode = testdb.Disposable
 )
 
 func (mode testDBMode) dsn(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "handler.db") + string(mode)
-}
-
-func openHandlerDB(t *testing.T, mode testDBMode) *gorm.DB {
-	t.Helper()
-	db, err := gorm.Open(sqlite.Open(mode.dsn(t)), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	return db
-}
-
-func migrateHandlerDB(t *testing.T, db *gorm.DB, tables ...any) {
-	t.Helper()
-	pool, err := db.DB()
-	requireNoError(t, err)
-	t.Cleanup(func() { requireNoError(t, pool.Close()) })
-	if err := db.AutoMigrate(tables...); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
 }
 
 func setupHandlerDB(t *testing.T, tables ...any) {
@@ -50,11 +30,7 @@ func setupHandlerDB(t *testing.T, tables ...any) {
 
 func setupHandlerDBWithMode(t *testing.T, mode testDBMode, tables ...any) {
 	t.Helper()
-	db := openHandlerDB(t, mode)
-	migrateHandlerDB(t, db, tables...)
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() { models.DB = prev })
+	testdb.Use(t, testdb.Open(t, mode.dsn(t)), tables...)
 	t.Cleanup(func() { flushAsyncLogs(t) })
 }
 

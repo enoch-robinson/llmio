@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/internal/siwc"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
@@ -50,8 +51,8 @@ func connectedManager(t *testing.T) *Manager {
 
 func responseManager(t *testing.T) *Manager {
 	t.Helper()
-	dsn := filepath.Join(t.TempDir(), "response.db") + "?_pragma=synchronous(OFF)"
-	return connectedManagerWithDB(t, openTestDB(t, dsn))
+	dsn := filepath.Join(t.TempDir(), "response.db") + testdb.Disposable
+	return connectedManagerWithDB(t, testdb.Open(t, dsn))
 }
 
 func connectedManagerWithDB(t *testing.T, db *gorm.DB) *Manager {

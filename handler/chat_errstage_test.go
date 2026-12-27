@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
@@ -17,26 +18,26 @@ import (
 
 func setupErrstageDB(t *testing.T, baseURL string, mode testDBMode) {
 	t.Helper()
-	db, err := models.OpenSQLite(mode.dsn(t), false)
-	requireNoError(t, err)
+	db := testdb.Guarded(t, mode.dsn(t))
 	seedRelayDB(t, db, models.Provider{Name: "prov-errstage"}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
 }
 
 func setupErrorBodyDB(t *testing.T, baseURL, matcher string) {
 	t.Helper()
-	db := openHandlerDB(t, syntheticSQLite)
+	db := testdb.Open(t, syntheticSQLite.dsn(t))
 	seedRelayDB(t, db, models.Provider{Name: "prov-errorbody", ErrorMatcher: matcher}, baseURL, "sk-test", "test-model", models.Model{Name: "m-test", MaxRetry: 1, TimeOut: 5})
 }
 
 func setupModelDB(t *testing.T, baseURL string, timeOut, maxRetry int, model string, mode testDBMode) {
 	t.Helper()
-	db := openHandlerDB(t, mode)
+	db := testdb.Open(t, mode.dsn(t))
 	seedRelayDB(t, db, models.Provider{Name: "p"}, baseURL, "k", "u", models.Model{Name: model, MaxRetry: maxRetry, TimeOut: timeOut})
 }
 
 func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, upstream string, model models.Model) {
 	t.Helper()
-	migrateHandlerDB(t, db, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{})
+	t.Cleanup(service.InvalidateModelRouteCache)
+	testdb.Use(t, db, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.ChatLog{}, &models.Config{})
 	provider.Type = consts.StyleOpenAI
 	provider.Config = `{"base_url":"` + url + `","api_key":"` + key + `"}`
 	model.Strategy = consts.BalancerDefault
@@ -46,13 +47,7 @@ func seedRelayDB(t *testing.T, db *gorm.DB, provider models.Provider, url, key, 
 		ModelID: model.ID, ProviderID: provider.ID, ProviderModel: upstream,
 		Status: new(true), Weight: 1,
 	}).Error)
-	prev := models.DB
-	models.DB = db
 	service.InvalidateModelRouteCache()
-	t.Cleanup(func() {
-		models.DB = prev
-		service.InvalidateModelRouteCache()
-	})
 	requireNoError(t, service.InitLogRecorder(t.Context()))
 	checkRelayLogsOnCleanup(t)
 }

@@ -210,25 +210,22 @@ export type AnalyticsView = (typeof VIEWS)[number]
 export const DIMENSIONS = ["model", "provider", "key", "name", "ua"] as const satisfies readonly (keyof AnalyticsFilter)[]
 export type DimensionKey = (typeof DIMENSIONS)[number]
 
-/**
- * 维度 → 结果字段。
- *
- * 五个维度共用一张映射表而不是五个分支：列定义、排序、空值处理对五者完全相同，
- * 差别只有"取哪个数组"。写成映射后，表格组件只认这一张表，加维度不必动组件。
- *
- * 用 `Record` 而不是数组 + `find`：`DimensionKey` 是闭集，查表必然命中，
- * 写成 `find` 会留下一个永远走不到的兜底分支。
- */
+/** 下钻、筛选选项和模型性能表共用服务端的分组字段，顺序由各视图决定。 */
 const DIMENSION_STAT = {
   model: "byModel",
   provider: "byProvider",
   key: "byKey",
   name: "byName",
   ua: "byUa",
-} as const satisfies Record<DimensionKey, keyof StatsResult>
+  modelProvider: "byModelProvider",
+  providerModel: "byProviderModel",
+} as const satisfies Record<DimensionKey | ModelDimension, keyof StatsResult>
 
-/** 取某个维度的分组。分组顺序沿用服务端：按请求数降序。 */
 export function dimensionGroups(stats: StatsResult, dim: DimensionKey): GroupStat[] {
+  return stats[DIMENSION_STAT[dim]]
+}
+
+export function modelDimensionGroups(stats: StatsResult, dim: ModelDimension): GroupStat[] {
   return stats[DIMENSION_STAT[dim]]
 }
 
@@ -355,18 +352,6 @@ export const MODEL_DIMENSIONS = [
 ] as const
 export type ModelDimension = (typeof MODEL_DIMENSIONS)[number]
 
-/** 维度 → 结果字段。与 DIMENSION_STAT 同一套查表办法。 */
-const MODEL_DIMENSION_STAT = {
-  ...DIMENSION_STAT,
-  modelProvider: "byModelProvider",
-  providerModel: "byProviderModel",
-} as const
-
-/** 取某维度下的分组。顺序沿用服务端（按请求数降序）。 */
-export function modelDimensionGroups(stats: StatsResult, dim: ModelDimension): GroupStat[] {
-  return stats[MODEL_DIMENSION_STAT[dim]]
-}
-
 /** 一个联合维度组：组头分量及其各行。
  *
  * `header` 这个名字是刻意的：两个联合维度的组头不是同一种东西——
@@ -391,37 +376,32 @@ export interface JointGroup {
  * （service/stats.go 的 `GroupStat.Model`，历史命名），按内容装东西：
  * `modelProvider` 维里它装请求名，`providerModel` 维里它装上游模型名。
  */
-function groupJoint(joint: GroupStat[], pickHeader: (g: GroupStat) => string): JointGroup[] {
-  const byHeader = new Map<string, GroupStat[]>()
+function groupJoint(joint: GroupStat[], field: "model" | "provider"): JointGroup[] {
+  const byHeader = new Map<string, JointGroup & { total: number }>()
   for (const g of joint) {
-    const header = pickHeader(g)
-    const rows = byHeader.get(header)
-    if (rows) rows.push(g)
-    else byHeader.set(header, [g])
+    const header = g[field] ?? g.name
+    const group = byHeader.get(header)
+    if (group) {
+      group.rows.push(g)
+      group.total += g.total
+    } else {
+      byHeader.set(header, { header, rows: [g], total: g.total })
+    }
   }
 
-  // 合计跟组一起存，不再另开一张 Map 反查：反查的键必然命中，
-  // 于是 `?? 0` 那类兜底永远走不到，只是给覆盖率留一条假分支。
-  const groups = Array.from(byHeader, ([header, rows]) => ({
-    header,
-    rows,
-    total: rows.reduce((n, r) => n + r.total, 0),
-  }))
-  groups.sort((a, b) =>
-    a.total === b.total ? compareName(a.header, b.header) : b.total - a.total
-  )
-
-  return groups.map(({ header, rows }) => ({ header, rows }))
+  return [...byHeader.values()]
+    .sort((a, b) => b.total - a.total || compareName(a.header, b.header))
+    .map(({ header, rows }) => ({ header, rows }))
 }
 
 /** `modelProvider` 维（请求名 × 提供商）：按请求名归组，行是各家提供商。 */
 export function groupByRequestName(joint: GroupStat[]): JointGroup[] {
-  return groupJoint(joint, (g) => g.model ?? g.name)
+  return groupJoint(joint, "model")
 }
 
 /** `providerModel` 维（提供商 × 模型）：按提供商归组，行是各个上游模型。 */
 export function groupByProvider(joint: GroupStat[]): JointGroup[] {
-  return groupJoint(joint, (g) => g.provider ?? g.name)
+  return groupJoint(joint, "provider")
 }
 
 /**

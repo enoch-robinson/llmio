@@ -162,8 +162,8 @@ func (s *scanner) emails(r *ruleScan) {
 		}
 		if rx == email && lastMailbox != "" && text[a:b] == lastMailbox {
 			// Grow only after observing a dense run of actual masked matches.
-			if len(s.hits) == growAt && cap(s.hits) < 4096 && len(text)-a > 1024 {
-				n := min(4096-len(s.hits), strings.Count(text[a:], lastMailbox))
+			if len(s.hits) == growAt && cap(s.hits) < maxScanHits && len(text)-a > 1024 {
+				n := min(maxScanHits-len(s.hits), strings.Count(text[a:], lastMailbox))
 				if n > 64 && len(s.hits)+n > cap(s.hits) {
 					hits := make([]match, len(s.hits), len(s.hits)+n)
 					copy(hits, s.hits)

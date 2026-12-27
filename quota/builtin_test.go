@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -21,7 +22,6 @@ import (
 
 func TestListBuiltins(t *testing.T) {
 	list := ListBuiltins()
-	requireEqual(t, len(list), len(builtinRegistry))
 	want := []string{"deepseek", "moonshot", "scnet", "opencode", "commandcode", "custom"}
 	requireEqual(t, len(list), len(want))
 	for i, info := range list {
@@ -31,23 +31,26 @@ func TestListBuiltins(t *testing.T) {
 	}
 }
 
-func TestFindBuiltin(t *testing.T) {
-	if _, ok := findBuiltin("deepseek"); !ok {
-		t.Fatal("应找到 deepseek")
+func TestRunBuiltinConfigErrors(t *testing.T) {
+	// 登录信息只能来自配置白名单。
+	for _, key := range []string{"SCNET_USER", "SCNET_PASS", "OPENCODE_COOKIE", "OPENCODE_SESSION"} {
+		t.Setenv(key, "process-value")
 	}
-	if _, ok := findBuiltin("nope"); ok {
-		t.Fatal("不存在的适配器不应被找到")
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{"nope", "未知内置适配器"},
+		{"custom", "请求路径"},
+		{"scnet", "SCNET_USER"},
+		{"opencode", "OPENCODE_COOKIE"},
+		{"commandcode", "apiKey"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			_, err := RunBuiltin(BuiltinConfig{BuiltinID: tc.id, BaseURL: "http://[::1]:named"}, nil)
+			requireErrorContains(t, err, tc.want)
+		})
 	}
-}
-
-func TestRunBuiltinUnknown(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "nope"}, nil)
-	requireErrorContains(t, err, "未知内置适配器")
-}
-
-func TestRunBuiltinGenericRequiresPath(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "custom"}, nil)
-	requireErrorContains(t, err, "请求路径")
 }
 
 func TestJoinURL(t *testing.T) {
@@ -82,90 +85,32 @@ func TestFormEncode(t *testing.T) {
 	requireEqual(t, string(data), "a=1+2&b=x%26y")
 }
 
-// deepseek / moonshot 解析
-
-func parseBalances(t *testing.T, id, body string, count int) []map[string]any {
-	t.Helper()
-	items, err := parseBuiltin(id, parseJSON(t, body))
-	requireNoError(t, err)
-	requireEqual(t, len(items), count)
-	return items
-}
-
-func TestParseDeepseek(t *testing.T) {
-	t.Run("有余额明细", func(t *testing.T) {
-		items := parseBalances(t, "deepseek", `{
-   "is_available":true,
-   "balance_infos":[
-    {"currency":"CNY","total_balance":12.5,"granted_balance":1,"topped_up_balance":11.5},
-    {"currency":"USD","total_balance":0}
-   ]}`, 2)
-		requireEqual(t, items[0]["id"], "balance-CNY")
-		requireEqual(t, items[0]["label"], "余额 (CNY)")
-		requireEqual(t, items[0]["status"], "ok")
-		requireEqual(t, items[1]["status"], "exhausted")
-		norm := mustNormalize(t, items, NormalizeOptions{})
-		requireEqual(t, len(norm), 2)
-		requireEqual(t, norm[0].Remaining, new(12.5))
-	})
-	t.Run("无明细但账户可用", func(t *testing.T) {
-		item := parseBalances(t, "deepseek", `{"is_available":true}`, 1)[0]
-		requireEqual(t, item["id"], "available")
-		requireEqual(t, item["status"], "unknown")
-	})
-	t.Run("无明细且账户不可用", func(t *testing.T) {
-		item := parseBalances(t, "deepseek", `{"is_available":false}`, 1)[0]
-		requireEqual(t, item["status"], "exhausted")
-		requireEqual(t, item["remaining"], 0.0)
-	})
-	t.Run("响应不是对象", func(t *testing.T) {
-		_, err := parseBuiltin("deepseek", []any{})
-		requireErrorContains(t, err, "不是对象")
-	})
-	t.Run("明细里含非对象元素则跳过", func(t *testing.T) {
-		parseBalances(t, "deepseek", `{"is_available":true,"balance_infos":[42,{"currency":"CNY","total_balance":1}]}`, 1)
-	})
-	t.Run("全部明细都不是对象时报错", func(t *testing.T) {
-		_, err := parseBuiltin("deepseek", parseJSON(t, `{"balance_infos":[1,2]}`))
-		requireErrorContains(t, err, "没有可用条目")
-	})
-}
-
-func TestParseMoonshot(t *testing.T) {
+func TestRunBuiltinBalances(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		body    string
-		balance float64
-		status  string
+		name, provider, body string
+		id, unit, status     string
+		remaining            any
 	}{
-		{"包一层 data", `{"data":{"available_balance":8.25,"voucher_balance":1,"cash_balance":7.25}}`, 8.25, "ok"},
-		{"驼峰别名", `{"availableBalance":3}`, 3, "ok"},
-		{"零余额为 exhausted", `{"available_balance":0}`, 0, "exhausted"},
+		{"账户可用但无明细", "deepseek", `{"is_available":true}`, "available", "", "unknown", nil},
+		{"账户不可用", "deepseek", `{"is_available":false}`, "available", "", "exhausted", 0.0},
+		{"跳过无效明细", "deepseek", `{"balance_infos":[42,{"currency":"USD","total_balance":"1"}]}`,
+			"balance-USD", "USD", "ok", "1"},
+		{"包一层 data", "moonshot", `{"data":{"available_balance":8.25,"voucher_balance":1,"cash_balance":7.25}}`,
+			"balance", "CNY", "ok", 8.25},
+		{"驼峰别名", "moonshot", `{"availableBalance":3}`, "balance", "CNY", "ok", 3.0},
+		{"零余额", "moonshot", `{"available_balance":0}`, "balance", "CNY", "exhausted", 0.0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			item := parseBalances(t, "moonshot", tc.body, 1)[0]
-			requireEqual(t, item["remaining"], tc.balance)
-			requireEqual(t, item["unit"], "CNY")
+			res, _ := runBuiltinJSON(t, BuiltinConfig{BuiltinID: tc.provider}, tc.body)
+			requireEqual(t, res.Raw, parseJSON(t, tc.body))
+			requireEqual(t, len(res.Items), 1)
+			item := res.Items[0]
+			requireEqual(t, item["id"], tc.id)
+			requireEqual(t, item["remaining"], tc.remaining)
+			requireEqual(t, item["unit"], tc.unit)
 			requireEqual(t, item["window"], "total")
 			requireEqual(t, item["status"], tc.status)
 		})
-	}
-	t.Run("缺字段报错", func(t *testing.T) {
-		_, err := parseBuiltin("moonshot", parseJSON(t, `{"x":1}`))
-		requireErrorContains(t, err, "available_balance")
-	})
-	t.Run("非对象报错", func(t *testing.T) {
-		_, err := parseBuiltin("moonshot", "str")
-		requireErrorContains(t, err, "不是对象")
-	})
-}
-
-func TestParseBuiltinDispatch(t *testing.T) {
-	if _, err := parseBuiltin("custom", nil); err == nil {
-		t.Fatal("custom 不应走到内置解析")
-	}
-	if _, err := parseBuiltin("nope", nil); err == nil {
-		t.Fatal("未知 id 应报错")
 	}
 }
 
@@ -331,59 +276,42 @@ func TestScnetBuildItems(t *testing.T) {
 	checkNormalizedPercent(t, items, 30)
 }
 
-func TestScnetBuildItemsFiltersDisabled(t *testing.T) {
+func TestScnetBuildItemsFallbacks(t *testing.T) {
+	// 缺少定义的套餐仍要显示，跳过无效元素和停用套餐后保留原下标。
 	plans := []any{
-		map[string]any{"status": "disabled", "resourceId": "p", "name": "停用", "usedAmount": 1, "totalAmount": 2},
-		map[string]any{"status": "enable", "resourceId": "q", "name": "启用", "usedAmount": 1, "totalAmount": 2},
+		map[string]any{"status": "enable", "usedAmount": 1, "totalAmount": 2},
+		42,
+		map[string]any{"status": "disabled", "name": "停用", "usedAmount": 1, "totalAmount": 2},
+		map[string]any{"status": "enable", "resourceId": "unknown", "name": "启用", "usedAmount": 1, "totalAmount": 2},
 	}
 	items := scnetBuildItems(plans, nil)
-	requireEqual(t, len(items), 1)
-	requireEqual(t, items[0]["label"], "启用")
-}
-
-func TestScnetBuildItemsFallbacks(t *testing.T) {
-	t.Run("无 id 与名称时给默认值", func(t *testing.T) {
-		items := scnetBuildItems([]any{
-			map[string]any{"status": "enable", "usedAmount": 1, "totalAmount": 2},
-		}, nil)
-		requireEqual(t, len(items), 1)
-		requireEqual(t, items[0]["id"], "plan-0")
-		requireEqual(t, items[0]["label"], "TokenPlan")
-		requireEqual(t, items[0]["unit"], string(UnitCredits))
-	})
-
-	t.Run("非对象套餐被跳过", func(t *testing.T) {
-		items := scnetBuildItems([]any{42}, nil)
-		requireEqual(t, len(items), 0)
-	})
+	requireEqual(t, len(items), 2)
+	requireEqual(t, items[0]["id"], "plan-0")
+	requireEqual(t, items[0]["label"], "TokenPlan")
+	requireEqual(t, items[0]["unit"], string(UnitCredits))
+	requireEqual(t, items[1]["id"], "plan-3")
+	requireEqual(t, items[1]["label"], "启用")
+	requireEqual(t, items[1]["window"], WindowNone)
 }
 
 func TestScnetBuildItemsFromDefinitionOnly(t *testing.T) {
 	// 没有套餐记录但有套餐定义时，至少把限额结构报出来
-	overview := []any{
-		map[string]any{
-			"code": "p1", "name": "TokenPlan X",
-			"request": []any{
-				map[string]any{"unit": "month", "time": 1, "limit": 100},
-				map[string]any{"unit": "day", "time": 1, "limit": 5},
-			},
-		},
-	}
+	overview := parseJSON(t, `[
+		42,
+		{"code":"p1","name":"TokenPlan X","request":[
+			{"unit":"month","time":1,"limit":100},
+			{"unit":"day","time":1,"limit":5}
+		]},
+		{"code":"p2","request":[7,{"unit":"week","limit":3}]},
+		{"code":"p","name":"P","request":[{"unit":"fortnight","time":2,"limit":5}]}
+	]`).([]any)
 	items := scnetBuildItems(nil, overview)
-	requireEqual(t, len(items), 2)
-	requireEqual(t, items[0]["status"], string(StatusUnknown))
-	requireEqual(t, items[0]["label"], "TokenPlan X 1每月额度")
-	// time 缺失时按 1 处理
-	items2 := scnetBuildItems(nil, []any{
-		map[string]any{"code": "p2", "request": []any{map[string]any{"unit": "week", "limit": 3}}},
-	})
-	requireEqual(t, items2[0]["label"], "TokenPlan 1每周额度")
-}
-
-func TestScnetBuildItemsDefinitionNonObjectSkipped(t *testing.T) {
-	// overview 里混入非对象、request 里混入非对象，都不该 panic
-	items := scnetBuildItems(nil, []any{42, map[string]any{"request": []any{7}}})
-	requireEqual(t, len(items), 0)
+	want := []string{"TokenPlan X 1每月额度", "TokenPlan X 1每日额度", "TokenPlan 1每周额度", "P 2fortnight额度"}
+	requireEqual(t, len(items), len(want))
+	for i, label := range want {
+		requireEqual(t, items[i]["status"], string(StatusUnknown))
+		requireEqual(t, items[i]["label"], label)
+	}
 }
 
 // opencode
@@ -423,6 +351,7 @@ func TestMicroToUSD(t *testing.T) {
 	}{
 		{"零", float64(0), new(0.0)},
 		{"一美元", float64(1e8), new(1.0)},
+		{"负一美元", float64(-1e8), new(-1.0)},
 		{"小额保留小数", float64(1e4), new(0.0001)},
 		{"非法值", "abc", nil},
 		{"nil", nil, nil},
@@ -436,41 +365,71 @@ func TestMicroToUSD(t *testing.T) {
 
 const opencodeMonthPayload = `{"access":{"meters":{"month":{"usedMicroCents":1e8,"limitMicroCents":1e8}}}}`
 
-func TestOpencodeBuildItems(t *testing.T) {
-	t.Run("三档齐全", func(t *testing.T) {
-		items, err := opencodeBuildItems(parseJSON(t, `{
-			"access":{"meters":{
-				"fiveHour":{"usedMicroCents":2.5e8,"limitMicroCents":5e8,"resetsAt":"2026-01-01T00:00:00Z"},
-				"week":{"usedMicroCents":1e8,"limitMicroCents":1e9},
-				"month":{"usedMicroCents":0,"limitMicroCents":2e9}
-			}}}`).(map[string]any))
-		requireNoError(t, err)
-		requireEqual(t, len(items), 3)
-		requireEqual(t, items[0]["window"], Window5h)
-		for i, id := range []string{"fiveHour", "week", "month"} {
-			requireEqual(t, items[i]["id"], id)
-		}
-		norm := mustNormalize(t, items, NormalizeOptions{})
-		requireEqual(t, norm[0].Percent, new(50.0))
-	})
-	t.Run("缺档位时只出有的", func(t *testing.T) {
-		items, err := opencodeBuildItems(parseJSON(t, opencodeMonthPayload).(map[string]any))
-		requireNoError(t, err)
-		requireEqual(t, len(items), 1)
-		requireEqual(t, items[0]["id"], "month")
-	})
+func TestBuiltinMeterRows(t *testing.T) {
+	command := func(data map[string]any) ([]map[string]any, error) {
+		return commandCodeBuildItems(data, commandCodePlan{})
+	}
 	for _, tc := range []struct {
-		name string
-		body string
-		want string
+		name   string
+		build  func(map[string]any) ([]map[string]any, error)
+		body   string
+		ids    []string
+		window any
+		used   *float64
+		total  *float64
+		status Status
 	}{
-		{"两个字段都取不到则跳过", `{"access":{"meters":{"month":{"resetsAt":"x"}}}}`, "没有可用"},
-		{"缺 access", `{}`, "access"},
-		{"有 access 无 meters", `{"access":{}}`, "meters"},
+		{
+			name:  "OpenCode 按窗口顺序换算为美元",
+			build: opencodeBuildItems,
+			body: `{"access":{"meters":{
+				"month":{"usedMicroCents":0,"limitMicroCents":2e9},
+				"week":{"usedMicroCents":1e8,"limitMicroCents":1e9},
+				"fiveHour":{"usedMicroCents":2.5e8,"limitMicroCents":5e8}
+			}}}`,
+			ids: []string{"fiveHour", "week", "month"}, window: Window5h,
+			used: new(2.5), total: new(5.0), status: StatusOK,
+		},
+		{
+			name: "OpenCode 仅月度", build: opencodeBuildItems, body: opencodeMonthPayload,
+			ids: []string{"month"}, window: WindowMonth,
+			used: new(1.0), total: new(1.0), status: StatusExhausted,
+		},
+		{
+			name:  "OpenCode 已用为零且没有上限",
+			build: opencodeBuildItems,
+			body:  `{"access":{"meters":{"week":{"usedMicroCents":"0"},"month":42}}}`,
+			ids:   []string{"week"}, window: WindowWeek,
+			used: new(0.0), status: StatusUnknown,
+		},
+		{
+			name:  "Command Code 只有上限",
+			build: command,
+			body:  `{"windowLimits":{"fiveHour":{},"weekly":{"used":"bad","cap":"10"}}}`,
+			ids:   []string{"weekly"}, window: "week",
+			total: new(10.0), status: StatusUnknown,
+		},
+		{
+			name:  "Command Code 上游提前判满",
+			build: command,
+			body:  `{"windowLimits":{"fiveHour":{"used":1,"cap":2,"exceeded":true}}}`,
+			ids:   []string{"fiveHour"}, window: "5h",
+			used: new(1.0), total: new(2.0), status: StatusExhausted,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := opencodeBuildItems(parseJSON(t, tc.body).(map[string]any))
-			requireErrorContains(t, err, tc.want)
+			rows, err := tc.build(parseJSON(t, tc.body).(map[string]any))
+			requireNoError(t, err)
+			requireEqual(t, len(rows), len(tc.ids))
+			for i, id := range tc.ids {
+				requireEqual(t, rows[i]["id"], id)
+			}
+			requireEqual(t, rows[0]["window"], tc.window)
+			items := mustNormalize(t, rows, NormalizeOptions{})
+			requireEqual(t, len(items), len(tc.ids))
+			checkOptionalFloat(t, items[0].Used, tc.used, "used")
+			checkOptionalFloat(t, items[0].Total, tc.total, "total")
+			requireEqual(t, items[0].Status, tc.status)
 		})
 	}
 }
@@ -526,22 +485,6 @@ func TestOpencodeMeta(t *testing.T) {
 	}
 }
 
-func TestOpencodeStatusHint(t *testing.T) {
-	if !strings.Contains(opencodeStatusHint(400, false), "OPENCODE_ORG_ID") {
-		t.Fatal("400 且无 org 应提示配 org")
-	}
-	if !strings.Contains(opencodeStatusHint(400, true), "不合法") {
-		t.Fatal("400 且有 org 应提示请求不合法")
-	}
-	if !strings.Contains(opencodeStatusHint(401, true), "会话失效") {
-		t.Fatal("401 应提示会话失效")
-	}
-	if !strings.Contains(opencodeStatusHint(404, true), "x-org-id") {
-		t.Fatal("404 应提示 x-org-id")
-	}
-	requireEqual(t, opencodeStatusHint(500, true), "")
-}
-
 func runBuiltinJSON(t *testing.T, cfg BuiltinConfig, body string) (*HTTPAdapterResult, *recordedReq) {
 	t.Helper()
 	srv, rec := newJSONServer(t, 200, body)
@@ -552,40 +495,76 @@ func runBuiltinJSON(t *testing.T, cfg BuiltinConfig, body string) (*HTTPAdapterR
 }
 
 func TestRunBuiltinDeepseekEndToEnd(t *testing.T) {
-	cfg := BuiltinConfig{BuiltinID: "deepseek", APIKey: "sk-d"}
-	res, rec := runBuiltinJSON(t, cfg, `{"is_available":true,"balance_infos":[
-  {"currency":"CNY","total_balance":9.5}]}`)
-	requireEqual(t, len(res.Items), 1)
-	requireEqual(t, rec.Headers.Get("Authorization"), "Bearer sk-d")
-}
-
-func TestRunBuiltinCustomEndpoint(t *testing.T) {
-	res, _ := runBuiltinJSON(t, BuiltinConfig{
-		BuiltinID: "custom",
-		Path:      "/whatever",
-		ItemsPath: "data.list",
-		Map:       map[string]any{"used": "a"},
-	}, `{"data":{"list":[{"a":1},{"a":2}]}}`)
-	requireEqual(t, len(res.Items), 2)
-	requireEqual(t, res.Items[1]["used"], 2.0)
-}
-
-func TestRunBuiltinGenericMappingOverridesParser(t *testing.T) {
-	res, _ := runBuiltinJSON(t, BuiltinConfig{
+	cfg := BuiltinConfig{
 		BuiltinID: "deepseek",
-		ItemsPath: "rows",
-		Map:       map[string]any{"label": "v", "used": "=1", "total": "=2"},
-	}, `{"rows":[{"v":"x"}]}`)
-	requireEqual(t, len(res.Items), 1)
-	requireEqual(t, res.Items[0]["label"], "x")
+		APIKey:    "sk-d",
+		Headers:   map[string]any{"X-H": "{{apiKey}}"},
+		Query:     map[string]any{"q": "a b"},
+		TimeoutMs: 5000,
+	}
+	res, rec := runBuiltinJSON(t, cfg, `{
+		"is_available":true,
+		"balance_infos":[
+			{"currency":"CNY","total_balance":12.5,"granted_balance":1,"topped_up_balance":11.5},
+			{"currency":"USD","total_balance":0}
+		]}`)
+	requireEqual(t, rec.Path, "/user/balance")
+	requireEqual(t, rec.RawQuery, "q=a+b")
+	requireEqual(t, rec.Headers.Get("Authorization"), "Bearer sk-d")
+	requireEqual(t, rec.Headers.Get("X-H"), "sk-d")
+	requireEqual(t, len(res.Items), 2)
+	requireEqual(t, res.Items[0]["id"], "balance-CNY")
+	requireEqual(t, res.Items[0]["label"], "余额 (CNY)")
+	requireEqual(t, res.Items[0]["status"], "ok")
+	requireEqual(t, res.Items[1]["status"], "exhausted")
+	norm := mustNormalize(t, res.Items, NormalizeOptions{})
+	requireEqual(t, len(norm), 2)
+	requireEqual(t, norm[0].Remaining, new(12.5))
+	requireEqual(t, norm[0].Extra["granted"], 1.0)
 }
 
-func TestRunBuiltinCustomWithoutMapPassesRowThrough(t *testing.T) {
-	cfg := BuiltinConfig{BuiltinID: "custom", Path: "/x"}
-	res, _ := runBuiltinJSON(t, cfg, `{"used":25,"total":100}`)
-	requireEqual(t, len(res.Items), 1)
-	requireEqual(t, res.Items[0]["used"], 25.0)
-	checkNormalizedPercent(t, res.Items, 25)
+func TestRunBuiltinMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  BuiltinConfig
+		body string
+		want []map[string]any
+	}{
+		{
+			name: "自定义端点按路径取数组",
+			cfg: BuiltinConfig{
+				BuiltinID: "custom", Path: "/whatever",
+				ItemsPath: "data.list", Map: map[string]any{"used": "a"},
+			},
+			body: `{"data":{"list":[{"a":1},{"a":2}]}}`,
+			want: []map[string]any{
+				{"id": "item-1", "label": "item-1", "used": 1.0},
+				{"id": "item-2", "label": "item-2", "used": 2.0},
+			},
+		},
+		{
+			name: "显式映射覆盖余额解析",
+			cfg: BuiltinConfig{
+				BuiltinID: "deepseek",
+				ItemsPath: "rows",
+				Map:       map[string]any{"label": "v", "used": "=1", "total": "=2"},
+			},
+			body: `{"rows":[{"v":"x"}]}`,
+			want: []map[string]any{{"id": "item-1", "label": "x", "used": "1", "total": "2"}},
+		},
+		{
+			name: "只配路径时透传",
+			cfg:  BuiltinConfig{BuiltinID: "moonshot", ItemsPath: "rows"},
+			body: `{"rows":[null,{"used":25,"total":100}]}`,
+			want: []map[string]any{{"id": "item-2", "label": "item-2", "used": 25.0, "total": 100.0}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _ := runBuiltinJSON(t, tc.cfg, tc.body)
+			requireEqual(t, res.Items, tc.want)
+			requireEqual(t, res.Raw, parseJSON(t, tc.body))
+		})
+	}
 }
 
 func TestRunBuiltinCustomUnrecognizableShapeReportsClearError(t *testing.T) {
@@ -595,19 +574,46 @@ func TestRunBuiltinCustomUnrecognizableShapeReportsClearError(t *testing.T) {
 	requireErrorContains(t, err, "没有任何可识别")
 }
 
-func TestRunBuiltinUpstreamError(t *testing.T) {
-	for id, body := range map[string]string{"deepseek": "boom", "moonshot": "x"} {
-		t.Run(id, func(t *testing.T) {
-			srv, _ := newJSONServer(t, 500, body)
-			_, err := RunBuiltin(BuiltinConfig{BuiltinID: id, BaseURL: srv.URL}, nil)
-			requireErrorContains(t, err, "500")
+func TestRunBuiltinResponseErrors(t *testing.T) {
+	deepseek := BuiltinConfig{BuiltinID: "deepseek"}
+	moonshot := BuiltinConfig{BuiltinID: "moonshot"}
+	custom := BuiltinConfig{BuiltinID: "custom", Path: "/x", ItemsPath: "nope"}
+	session := opencodeConfig("")
+	org := opencodeConfig("")
+	org.Env["OPENCODE_ORG_ID"] = "wrk_1"
+	for _, tc := range []struct {
+		name   string
+		cfg    BuiltinConfig
+		status int
+		body   string
+		want   string
+	}{
+		{"DeepSeek 服务错误", deepseek, 500, "boom", "HTTP 500: boom"},
+		{"Moonshot 服务错误", moonshot, 500, "x", "HTTP 500: x"},
+		{"非 JSON", deepseek, 200, "nope", "响应不是 JSON"},
+		{"DeepSeek 非对象", deepseek, 200, `[]`, "DeepSeek 余额响应不是对象"},
+		{"明细全无效", deepseek, 200, `{"balance_infos":[1,2]}`, "没有可用条目"},
+		{"Moonshot 非对象", moonshot, 200, `"str"`, "Moonshot 余额响应不是对象"},
+		{"缺余额", moonshot, 200, `{"x":1}`, "available_balance"},
+		{"路径取不到", custom, 200, `{"a":1}`, "nope"},
+		{"缺组织", session, 400, "bad request", "OPENCODE_ORG_ID"},
+		{"有组织", org, 400, "bad request", "不合法"},
+		{"会话失效", org, 401, "login", "会话失效"},
+		{"组织无效", org, 404, "missing", "x-org-id"},
+		{"返回登录页", org, 200, "<html>login</html>", "上游返回的不是 JSON"},
+		{"非对象", org, 200, `[]`, "上游返回的不是 JSON"},
+		{"缺 access", session, 200, `{}`, "没有 access"},
+		{"缺 meters", session, 200, `{"access":{}}`, "meters"},
+		{"窗口没有用量字段", session, 200, `{"access":{"meters":{"month":{"resetsAt":"x"}}}}`, "没有可用"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newJSONServer(t, tc.status, tc.body)
+			tc.cfg.BaseURL = srv.URL
+			_, err := RunBuiltin(tc.cfg, nil)
+			requireErrorContains(t, err, tc.want)
 		})
 	}
-}
-
-func TestRunBuiltinWithTimeoutConfig(t *testing.T) {
-	cfg := BuiltinConfig{BuiltinID: "deepseek", TimeoutMs: 5000}
-	runBuiltinJSON(t, cfg, `{"is_available":true}`)
+	requireEqual(t, opencodeStatusHint(500, true), "")
 }
 
 // scnet 登录链路（httptest 模拟真实流程）
@@ -667,6 +673,9 @@ func runScnetFixture(t *testing.T, opts scnetTestOpts, timeout int) (*HTTPAdapte
 	return runBuiltinServer(cfg, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path != "/sso/login":
+			if _, err := r.Cookie("TGC"); err != nil {
+				t.Errorf("%s 未携带登录会话", r.URL.Path)
+			}
 			if opts.disconnect {
 				dropConnection(w)
 				return
@@ -714,11 +723,6 @@ func TestScnetLoginAndFetch(t *testing.T) {
 		"/acx/charge/account/currentuser/tokenplan/list",
 		"/acx/llm/api/package/overview",
 	})
-}
-
-func TestScnetMissingCredentials(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "scnet"}, nil)
-	requireErrorContains(t, err, "SCNET_USER")
 }
 
 func dropConnection(w http.ResponseWriter) {
@@ -774,12 +778,11 @@ func TestScnetOverviewFailureIsNonFatal(t *testing.T) {
 }
 
 func TestScnetExecutionFromSecondRegexForm(t *testing.T) {
-	res, _, err := runScnetFixture(t, scnetTestOpts{
-		loginPage: `<input value="EXEC-2" name="execution"/>`,
-		user:      envelope(`{"id":"u"}`),
-		plans:     envelope(`[{"status":"enable","resourceId":"p","name":"n","usedAmount":1,"totalAmount":2}]`),
-		overview:  envelope("[]"),
-	}, 0)
+	opts := scnetConsole()
+	opts.loginPage = `<input value="EXEC-2" name="execution"/>`
+	opts.user = `{"code":0,"data":{"id":"u"}}`
+	opts.overview = envelope("[]")
+	res, _, err := runScnetFixture(t, opts, 8000)
 	requireNoError(t, err)
 	requireEqual(t, len(res.Items), 1)
 }
@@ -787,28 +790,27 @@ func TestScnetExecutionFromSecondRegexForm(t *testing.T) {
 // opencode 端到端
 
 func TestRunOpencodeEndToEnd(t *testing.T) {
-	srv, rec := newJSONServer(t, 200, `{"product":"go","renewalCurrency":"usd",
+	cfg := BuiltinConfig{
+		BuiltinID: "opencode",
+		Env:       map[string]string{"OPENCODE_SESSION": "st_abc", "OPENCODE_ORG_ID": "wrk_1"},
+		APIKey:    "unused",
+		Query:     "unused=1",
+	}
+	res, rec := runBuiltinJSON(t, cfg, `{"product":"go","renewalCurrency":"usd",
 			"access":{"endsAt":"2026-08-01","meters":{
 				"fiveHour":{"usedMicroCents":2.5e8,"limitMicroCents":5e8},
 				"month":{"usedMicroCents":1e8,"limitMicroCents":1e9}}}}`)
-
-	res, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "opencode", BaseURL: srv.URL,
-		Env: map[string]string{"OPENCODE_SESSION": "st_abc", "OPENCODE_ORG_ID": "wrk_1"},
-	}, nil)
-	requireNoError(t, err)
 	requireEqual(t, len(res.Items), 2)
+	requireEqual(t, rec.RawQuery, "")
+	requireEqual(t, rec.Headers.Get("Authorization"), "")
 	requireEqual(t, rec.Headers.Get("Cookie"), "__Host-console_session=st_abc")
 	requireEqual(t, rec.Headers.Get("x-org-id"), "wrk_1")
-	meta := res.Raw.(map[string]any)["meta"].(map[string]any)
-	if meta["currency"] != "USD" || meta["product"] != "go" {
-		t.Fatalf("元信息不符: %#v", meta)
-	}
-}
-
-func TestRunOpencodeMissingSession(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "opencode"}, nil)
-	requireErrorContains(t, err, "OPENCODE_COOKIE")
+	requireEqual(t, Pick(res.Raw, "meta"), map[string]any{
+		"currency": "USD", "product": "go", "periodEndsAt": "2026-08-01",
+	})
+	items := mustNormalize(t, res.Items, NormalizeOptions{})
+	requireEqual(t, items[0].Percent, new(50.0))
+	requireEqual(t, items[0].Text, "2.5000 / 5.00 USD")
 }
 
 func opencodeConfig(base string) BuiltinConfig {
@@ -816,30 +818,6 @@ func opencodeConfig(base string) BuiltinConfig {
 		BuiltinID: "opencode",
 		BaseURL:   base,
 		Env:       map[string]string{"OPENCODE_COOKIE": "st_x"},
-	}
-}
-
-func TestRunOpencodeResponseErrors(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		org    string
-		want   string
-	}{
-		{"缺 org 时提示配置", 400, "bad request", "", "OPENCODE_ORG_ID"},
-		{"返回登录页", 200, "<html>login</html>", "wrk_1", "不是 JSON"},
-		{"meters 不可用时报错透出", 200, `{"access":{}}`, "", "meters"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, _ := newJSONServer(t, tc.status, tc.body)
-			cfg := opencodeConfig(srv.URL)
-			if tc.org != "" {
-				cfg.Env["OPENCODE_ORG_ID"] = tc.org
-			}
-			_, err := RunBuiltin(cfg, nil)
-			requireErrorContains(t, err, tc.want)
-		})
 	}
 }
 
@@ -876,51 +854,37 @@ const commandCodeCreditsPayload = `{"credits":{"belowThreshold":false,"creditThr
 
 const commandCodeSubsPayload = `{"success":true,"data":{"planId":"individual-goat","status":"active","currentPeriodStart":"2026-10-20T06:05:41.000Z","currentPeriodEnd":"2026-11-20T06:05:41.000Z","cancelAtPeriodEnd":false}}`
 
-type commandFixture struct {
-	credits             string
-	subscriptions       string
-	creditsStatus       int
-	subscriptionsStatus int
-}
-
-func commandSuccess() commandFixture {
-	return commandFixture{
-		credits:             commandCodeCreditsPayload,
-		subscriptions:       commandCodeSubsPayload,
-		creditsStatus:       200,
-		subscriptionsStatus: 200,
-	}
-}
-
-func (f commandFixture) run(t *testing.T, key, path string, wantSubscriptions bool) (*HTTPAdapterResult, error) {
+func runCommandBilling(t *testing.T, path string, subscriptionStatus int) *HTTPAdapterResult {
 	t.Helper()
-	cfg := BuiltinConfig{BuiltinID: "commandcode", Path: path, APIKey: key}
+	cfg := BuiltinConfig{
+		BuiltinID: "commandcode",
+		APIKey:    " user_test_key ",
+		Path:      path,
+		Query:     "page=1",
+	}
 	if path == "" {
 		path = "/alpha/billing/credits"
 	}
 	const subscriptions = "/alpha/billing/subscriptions"
 	res, paths, err := runBuiltinServer(cfg, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+key {
+		if r.Header.Get("Authorization") != "Bearer user_test_key" {
 			t.Errorf("%s 的鉴权头不符", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case path:
-			w.WriteHeader(f.creditsStatus)
-			_, _ = io.WriteString(w, f.credits)
+		switch r.URL.RequestURI() {
+		case path + "?page=1":
+			_, _ = io.WriteString(w, commandCodeCreditsPayload)
 		case subscriptions:
-			w.WriteHeader(f.subscriptionsStatus)
-			_, _ = io.WriteString(w, f.subscriptions)
+			w.WriteHeader(subscriptionStatus)
+			_, _ = io.WriteString(w, commandCodeSubsPayload)
 		default:
+			t.Errorf("意外请求 %s", r.URL.RequestURI())
 			http.NotFound(w, r)
 		}
 	})
-	want := []string{path}
-	if wantSubscriptions {
-		want = append(want, subscriptions)
-	}
-	requireEqual(t, paths, want)
-	return res, err
+	requireNoError(t, err)
+	requireEqual(t, paths, []string{path, subscriptions})
+	return res
 }
 
 func checkAmount(t *testing.T, row map[string]any, key string, want float64) {
@@ -933,13 +897,9 @@ func checkAmount(t *testing.T, row map[string]any, key string, want float64) {
 }
 
 func TestRunCommandCodeEndToEnd(t *testing.T) {
-	res, err := commandSuccess().run(t, "user_test_key", "", true)
-	requireNoError(t, err)
-	requireEqual(t, len(res.Items), 3)
-	monthly := res.Items[2]
-	requireEqual(t, monthly["id"], "monthly")
-	requireEqual(t, monthly["total"], 70.0)
-	checkAmount(t, monthly, "used", 70-69.7968224856)
+	res := runCommandBilling(t, "", 200)
+	checkCommandRows(t, res.Items)
+	checkCommandNormalized(t, mustNormalize(t, res.Items, NormalizeOptions{}))
 	raw, ok := res.Raw.(map[string]any)
 	requireEqual(t, ok, true)
 	_, hasError := raw["subscriptionsError"]
@@ -951,52 +911,50 @@ func TestRunCommandCodeEndToEnd(t *testing.T) {
 	requireEqual(t, meta["status"], "active")
 }
 
-func TestRunCommandCodeMissingAPIKey(t *testing.T) {
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "commandcode", BaseURL: "http://127.0.0.1:1"}, nil)
-	requireErrorContains(t, err, "apiKey")
-}
-
-func TestRunCommandCodeCreditsNotObject(t *testing.T) {
-	fixture := commandSuccess()
-	fixture.credits = "[1,2]"
-	_, err := fixture.run(t, "k", "", false)
-	requireErrorContains(t, err, "不是对象")
-}
-
 func TestRunCommandCodeSubscriptionsFailureTolerated(t *testing.T) {
-	fixture := commandSuccess()
-	fixture.subscriptions = `{"error":"boom"}`
-	fixture.subscriptionsStatus = 500
-	res, err := fixture.run(t, "k", "", true)
-	requireNoError(t, err)
+	res := runCommandBilling(t, "", 500)
 	requireEqual(t, len(res.Items), 3)
 	raw := res.Raw.(map[string]any)
 	_, failed := raw["subscriptionsError"]
 	requireEqual(t, failed, true)
 	monthly := res.Items[2]
 	requireEqual(t, monthly["remaining"], 69.7968224856)
+	_, hasUsed := monthly["used"]
+	requireEqual(t, hasUsed, false)
 	requireEqual(t, monthly["total"], nil)
 	requireEqual(t, monthly["format"], "{remaining:2} CREDITS")
 	requireEqual(t, raw["meta"].(map[string]any)["monthlyCapKnown"], false)
 }
 
-func TestRunCommandCodeStatusHints(t *testing.T) {
-	for status, hint := range map[int]string{
-		401: "API Key 无效",
-		404: "path 覆盖",
-		429: "刷新间隔",
+func TestRunCommandCodeCreditsFailures(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   []string
+	}{
+		{200, `[1,2]`, []string{"不是对象"}},
+		{401, "boom", []string{"取 credits 失败", "API Key 无效"}},
+		{403, "boom", []string{"取 credits 失败", "API Key 无效"}},
+		{404, "boom", []string{"取 credits 失败", "path 覆盖"}},
+		{429, "boom", []string{"取 credits 失败", "刷新间隔"}},
 	} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			fixture := commandFixture{"boom", "boom", status, status}
-			_, err := fixture.run(t, "k", "", false)
-			requireErrorContains(t, err, "取 credits 失败", hint)
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			cfg := BuiltinConfig{BuiltinID: "commandcode", APIKey: "k"}
+			_, paths, err := runBuiltinServer(cfg, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer k" {
+					t.Error("credits 鉴权头不符")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			requireErrorContains(t, err, tc.want...)
+			requireEqual(t, paths, []string{"/alpha/billing/credits"})
 		})
 	}
 }
 
 func TestRunCommandCodeCustomPath(t *testing.T) {
-	_, err := commandSuccess().run(t, "k", "/custom/credits", true)
-	requireNoError(t, err)
+	runCommandBilling(t, "/custom/credits", 200)
 }
 
 func TestCommandCodePlanCredits(t *testing.T) {
@@ -1066,76 +1024,51 @@ func TestCommandCodeParseSubscription(t *testing.T) {
 	})
 }
 
-func commandItems(t *testing.T, body string, plan commandCodePlan, count int) []map[string]any {
+func checkCommandRows(t *testing.T, items []map[string]any) {
 	t.Helper()
-	credits, ok := parseJSON(t, body).(map[string]any)
-	requireEqual(t, ok, true)
-	items, err := commandCodeBuildItems(credits, plan)
-	requireNoError(t, err)
-	requireEqual(t, len(items), count)
-	return items
+	requireEqual(t, len(items), 3)
+	for i, id := range []string{"fiveHour", "weekly", "monthly"} {
+		requireEqual(t, items[i]["id"], id)
+	}
+	fiveHour := items[0]
+	requireEqual(t, fiveHour["label"], "5 小时限额")
+	requireEqual(t, fiveHour["window"], "5h")
+	requireEqual(t, fiveHour["unit"], "CREDITS")
+	checkAmount(t, fiveHour, "used", 0.2031775144)
+	requireEqual(t, fiveHour["total"], 14.0)
+	requireEqual(t, fiveHour["resetAt"], float64(1792494834039))
+	_, hasStatus := fiveHour["status"]
+	requireEqual(t, hasStatus, false)
+	requireEqual(t, items[1]["total"], 35.0)
+
+	monthly := items[2]
+	requireEqual(t, monthly["label"], "每月额度")
+	requireEqual(t, monthly["window"], "month")
+	checkAmount(t, monthly, "used", 70-69.7968224856)
+	requireEqual(t, monthly["total"], 70.0)
+	extra := monthly["extra"].(map[string]any)
+	requireEqual(t, extra["planName"], "GOAT")
+	requireEqual(t, extra["note"], "GOAT 套餐")
+	requireEqual(t, extra["periodStart"], "2026-10-20T06:05:41Z")
+	requireEqual(t, extra["periodEnd"], "2026-11-20T06:05:41Z")
 }
 
 func TestCommandCodeBuildItems(t *testing.T) {
-	t.Run("真实载荷三行", func(t *testing.T) {
-		plan := commandCodeParseSubscription(parseJSON(t, commandCodeSubsPayload))
-		items := commandItems(t, commandCodeCreditsPayload, plan, 3)
-		for i, id := range []string{"fiveHour", "weekly", "monthly"} {
-			requireEqual(t, items[i]["id"], id)
-		}
-		fiveHour := items[0]
-		requireEqual(t, fiveHour["label"], "5 小时限额")
-		requireEqual(t, fiveHour["window"], "5h")
-		requireEqual(t, fiveHour["unit"], "CREDITS")
-		checkAmount(t, fiveHour, "used", 0.2031775144)
-		requireEqual(t, fiveHour["total"], 14.0)
-		requireEqual(t, fiveHour["resetAt"], float64(1792494834039))
-		_, hasStatus := fiveHour["status"]
-		requireEqual(t, hasStatus, false)
-		requireEqual(t, items[1]["total"], 35.0)
+	credits := parseJSON(t, `{"credits":{"monthlyCredits":5,"belowThreshold":true}}`).(map[string]any)
+	items, err := commandCodeBuildItems(credits, commandCodePlan{ID: "unknown"})
+	requireNoError(t, err)
+	requireEqual(t, len(items), 1)
+	requireEqual(t, items[0]["id"], "monthly")
+	requireEqual(t, items[0]["status"], "warning")
+	requireEqual(t, items[0]["remaining"], 5.0)
+	requireEqual(t, items[0]["format"], "{remaining:2} CREDITS")
 
-		monthly := items[2]
-		requireEqual(t, monthly["label"], "每月额度")
-		requireEqual(t, monthly["window"], "month")
-		checkAmount(t, monthly, "used", 70-69.7968224856)
-		requireEqual(t, monthly["total"], 70.0)
-		extra := monthly["extra"].(map[string]any)
-		requireEqual(t, extra["planName"], "GOAT")
-		requireEqual(t, extra["note"], "GOAT 套餐")
-		requireEqual(t, extra["periodStart"], "2026-10-20T06:05:41Z")
-		requireEqual(t, extra["periodEnd"], "2026-11-20T06:05:41Z")
-	})
-	t.Run("认不出套餐时月度只报剩余", func(t *testing.T) {
-		monthly := commandItems(t, commandCodeCreditsPayload, commandCodePlan{}, 3)[2]
-		checkAmount(t, monthly, "remaining", 69.7968224856)
-		_, hasUsed := monthly["used"]
-		requireEqual(t, hasUsed, false)
-		requireEqual(t, monthly["format"], "{remaining:2} CREDITS")
-	})
-	t.Run("低于阈值标记预警", func(t *testing.T) {
-		raw := strings.Replace(commandCodeCreditsPayload, `"belowThreshold":false`, `"belowThreshold":true`, 1)
-		items := commandItems(t, raw, commandCodePlan{}, 3)
-		requireEqual(t, items[2]["status"], "warning")
-	})
-	t.Run("窗口超限标记用尽", func(t *testing.T) {
-		raw := strings.Replace(commandCodeCreditsPayload, `"exceeded":false`, `"exceeded":true`, 1)
-		items := commandItems(t, raw, commandCodePlan{}, 3)
-		requireEqual(t, items[0]["status"], "exhausted")
-	})
-	t.Run("缺 windowLimits 仍有月度", func(t *testing.T) {
-		items := commandItems(t, `{"credits":{"monthlyCredits":5}}`, commandCodePlan{}, 1)
-		requireEqual(t, items[0]["id"], "monthly")
-	})
-	t.Run("两者皆空报错", func(t *testing.T) {
-		_, err := commandCodeBuildItems(map[string]any{}, commandCodePlan{})
-		requireErrorContains(t, err, "没有可识别的额度")
-	})
+	_, err = commandCodeBuildItems(map[string]any{}, commandCodePlan{})
+	requireErrorContains(t, err, "没有可识别的额度")
 }
 
-func TestRunCommandCodeNormalizes(t *testing.T) {
-	res, err := commandSuccess().run(t, "k", "", true)
-	requireNoError(t, err)
-	items := mustNormalize(t, res.Items, NormalizeOptions{})
+func checkCommandNormalized(t *testing.T, items []Item) {
+	t.Helper()
 	requireEqual(t, len(items), 3)
 	fiveHour := items[0]
 	approx(t, fiveHour.Used, 0.2031775144, "5h used")
@@ -1157,69 +1090,30 @@ func TestRunCommandCodeNormalizes(t *testing.T) {
 	requireEqual(t, monthly.ResetAt, "2026-11-20T06:05:41Z")
 }
 
-// fetchJSON 的各条分支（内置适配器共用的基础设施）
-
-func TestFetchJSONBranches(t *testing.T) {
-	t.Run("构造请求失败", func(t *testing.T) {
-		_, err := fetchJSON("http://[::1]:named/x", "", nil, time.Second, nil)
-		requireErrorContains(t, err, "构造请求失败")
-	})
-
-	t.Run("非 2xx", func(t *testing.T) {
-		srv, _ := newJSONServer(t, 503, `down`)
-		_, err := fetchJSON(srv.URL, "", nil, time.Second, nil)
-		requireErrorContains(t, err, "503")
-	})
-
-	t.Run("非 JSON", func(t *testing.T) {
-		srv, _ := newJSONServer(t, 200, `nope`)
-		_, err := fetchJSON(srv.URL, "", nil, time.Second, nil)
-		requireErrorContains(t, err, "不是 JSON")
-	})
-
-	t.Run("超过体积上限", func(t *testing.T) {
-		prev := maxHTTPBodyBytes
-		maxHTTPBodyBytes = 8
-		t.Cleanup(func() { maxHTTPBodyBytes = prev })
-		srv, _ := newJSONServer(t, 200, `{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":1}`)
-		_, err := fetchJSON(srv.URL, "", nil, time.Second, nil)
-		requireErrorContains(t, err, "上限")
-	})
-
-	t.Run("读取响应失败", func(t *testing.T) {
-		_, err := fetchJSON("http://example.com/x", "", nil, time.Second,
-			&http.Client{Transport: brokenTransport{}})
-		requireErrorContains(t, err, "读取响应失败")
-	})
-
-	t.Run("带 apiKey 与自定义头", func(t *testing.T) {
-		srv, rec := newJSONServer(t, 200, `{}`)
-		if _, err := fetchJSON(srv.URL, "sk-k", map[string]any{"X-H": "{{apiKey}}"}, time.Second, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-		requireEqual(t, rec.Headers.Get("Authorization"), "Bearer sk-k")
-		requireEqual(t, rec.Headers.Get("X-H"), "sk-k")
-	})
-
-	t.Run("nil client 且超时为零走默认", func(t *testing.T) {
-		srv, _ := newJSONServer(t, 200, `{}`)
-		if _, err := fetchJSON(srv.URL, "", nil, 0, nil); err != nil {
-			t.Fatalf("不应报错: %v", err)
-		}
-	})
-
-	t.Run("传入 client 时由其负责超时", func(t *testing.T) {
-		srv, _ := newJSONServer(t, 200, `{"a":1}`)
-		got, err := fetchJSON(srv.URL, "", nil, time.Second, &http.Client{})
-		requireNoError(t, err)
-		if m, ok := got.(map[string]any); !ok || m["a"] != float64(1) {
-			t.Fatalf("响应不符: %#v", got)
-		}
-	})
+func TestRunBuiltinBodySizeCap(t *testing.T) {
+	prev := maxHTTPBodyBytes
+	maxHTTPBodyBytes = 8
+	t.Cleanup(func() { maxHTTPBodyBytes = prev })
+	srv, _ := newJSONServer(t, 503, `{"a":1}      `)
+	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "deepseek", BaseURL: srv.URL}, nil)
+	requireErrorContains(t, err, "上限")
 }
 
-func TestMicroToUSDNegative(t *testing.T) {
-	requireEqual(t, microToUSD(float64(-1e8)), new(-1.0))
+func TestRunBuiltinCustomWithoutMapPassesRowThrough(t *testing.T) {
+	srv, rec := newJSONServer(t, 200, `{"used":25,"total":100}`)
+	cfg := BuiltinConfig{
+		BuiltinID: "custom",
+		BaseURL:   srv.URL,
+		Path:      "/x",
+		APIKey:    "key",
+		Headers:   map[string]any{"authorization": "Custom {{apiKey}}"},
+	}
+	res, err := RunBuiltin(cfg, srv.Client())
+	requireNoError(t, err)
+	requireEqual(t, rec.Headers.Get("Authorization"), "Custom key")
+	requireEqual(t, res.Raw, map[string]any{"used": 25.0, "total": 100.0})
+	requireEqual(t, res.Items[0]["used"], 25.0)
+	checkNormalizedPercent(t, res.Items, 25)
 }
 
 func TestHasScnetSessionCookieNilJar(t *testing.T) {
@@ -1249,76 +1143,34 @@ func TestNewScnetClientRedirectCap(t *testing.T) {
 	}
 }
 
-func TestScnetAPIGetRequestFailures(t *testing.T) {
-	t.Run("构造请求失败", func(t *testing.T) {
-		_, err := scnetAPIGet(&http.Client{}, "", "http://[::1]:named/x")
-		requireErrorContains(t, err, "构造请求失败")
-	})
-
-	t.Run("读取响应失败", func(t *testing.T) {
-		_, err := scnetAPIGet(&http.Client{Transport: brokenTransport{}}, "http://example.com", "/x")
-		requireErrorContains(t, err, "读取")
-	})
-}
-
-func TestScnetLoginFailures(t *testing.T) {
-	t.Run("登录页地址非法", func(t *testing.T) {
-		c, _ := newScnetClient(time.Second)
-		err := scnetLogin(c, "http://[::1]:named", "u", "p")
-		requireErrorContains(t, err, "构造登录页请求失败")
-	})
-
-	t.Run("连不上登录页", func(t *testing.T) {
-		c, _ := newScnetClient(2 * time.Second)
-		err := scnetLogin(c, "http://127.0.0.1:1", "u", "p")
-		requireErrorContains(t, err, "打开登录页失败")
-	})
-
-	t.Run("读取登录页失败", func(t *testing.T) {
-		c := &http.Client{Transport: brokenTransport{}}
-		err := scnetLogin(c, "http://example.com", "u", "p")
-		requireErrorContains(t, err, "读取登录页失败")
-	})
-}
-
-func TestRunOpencodeBadURL(t *testing.T) {
-	_, err := RunBuiltin(opencodeConfig("http://[::1]:named"), nil)
+func TestRunBuiltinRequestFailures(t *testing.T) {
+	const invalid = "http://[::1]:named"
+	const closed = "http://127.0.0.1:1"
+	for _, tc := range []struct {
+		cfg  BuiltinConfig
+		want string
+	}{
+		{BuiltinConfig{BuiltinID: "deepseek", BaseURL: invalid}, "构造请求失败"},
+		{opencodeConfig(invalid), "构造请求失败"},
+		{opencodeConfig(closed), "请求失败"},
+		{scnetConfig(invalid), "构造登录页请求失败"},
+		{scnetConfig(closed), "打开登录页失败"},
+	} {
+		t.Run(tc.cfg.BuiltinID+"/"+tc.want, func(t *testing.T) {
+			_, err := RunBuiltin(tc.cfg, nil)
+			requireErrorContains(t, err, tc.want)
+		})
+	}
+	_, err := scnetAPIGet(&http.Client{}, "", invalid+"/x")
 	requireErrorContains(t, err, "构造请求失败")
 }
 
-func TestRunSCNetLoginFailureSurface(t *testing.T) {
-	// 连不上时错误应能透出，而不是变成"未查询到套餐"
-	_, err := RunBuiltin(scnetConfig("http://127.0.0.1:1"), nil)
-	requireErrorContains(t, err, "打开登录页失败")
-}
-
-func TestRunSCNetTimeoutConfig(t *testing.T) {
-	_, _, err := runScnetFixture(t, scnetConsole(), 8000)
-	requireNoError(t, err)
-}
-
-func TestRunOpencodeTransportErrors(t *testing.T) {
-	t.Run("请求失败", func(t *testing.T) {
-		_, err := RunBuiltin(opencodeConfig("http://127.0.0.1:1"), nil)
-		requireErrorContains(t, err, "请求失败")
+func TestRunOpencodeShortBody(t *testing.T) {
+	_, _, err := runBuiltinServer(opencodeConfig(""), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		_, _ = io.WriteString(w, "short")
 	})
-
-	t.Run("读取响应失败", func(t *testing.T) {
-		// runOpencode 自建 client，无法注入 Transport —— 用提前关闭的服务端制造读取错误
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				return
-			}
-			conn, _, _ := hj.Hijack()
-			// 声明一个大 body 却立刻断开，客户端读取时就会出错
-			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort"))
-			_ = conn.Close()
-		}))
-		defer srv.Close()
-		_, err := RunBuiltin(opencodeConfig(srv.URL), nil)
-		requireErrorContains(t, err, "读取响应失败")
-	})
+	requireErrorContains(t, err, "读取响应失败")
 }
 
 func TestScnetRandHexSourceFailure(t *testing.T) {
@@ -1333,46 +1185,62 @@ func TestScnetRandHexSourceFailure(t *testing.T) {
 	}
 }
 
-// errorTransport 让任何请求在传输层失败，用来覆盖 client.Do 的错误分支。
-type errorTransport struct{}
+// 在真正发出请求之前记录 client 设定的截止时间并返回错误，避免等待超时。
+type errorTransport struct {
+	deadline time.Time
+}
 
-func (errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
+func (tr *errorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.deadline, _ = req.Context().Deadline()
 	return nil, errors.New("模拟传输失败")
 }
 
-func TestFetchJSONTransportError(t *testing.T) {
-	_, err := fetchJSON("http://example.com/x", "", nil, time.Second,
-		&http.Client{Transport: errorTransport{}})
-	requireErrorContains(t, err, "请求失败")
+func TestRunBuiltinTimeoutOverflow(t *testing.T) {
+	// 用默认 Transport 观察 RunBuiltin 自建的 client，不能并行修改。
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	check := func(t *testing.T, ms int, want time.Duration) {
+		t.Helper()
+		tr := &errorTransport{}
+		http.DefaultTransport = tr
+		cfg := BuiltinConfig{BuiltinID: "deepseek", BaseURL: "http://example.invalid", TimeoutMs: ms}
+		start := time.Now()
+		_, err := RunBuiltin(cfg, nil)
+		requireErrorContains(t, err, "模拟传输失败")
+		if tr.deadline.Before(start.Add(want)) || tr.deadline.After(time.Now().Add(want)) {
+			t.Fatalf("timeoutMs=%d：期望超时 %v，实际截止时间 %v", ms, want, tr.deadline)
+		}
+	}
+	check(t, 0, 20*time.Second)
+	check(t, -1, 20*time.Second)
+	check(t, 250, 250*time.Millisecond)
+	if strconv.IntSize == 64 {
+		// 乘以 1e6 后可能回绕为负数、零，甚至很小的正数。
+		check(t, math.MaxInt, 20*time.Second)
+		zero := int64(1) << 58
+		check(t, int(zero), 20*time.Second)
+		check(t, int(zero+1), 20*time.Second)
+	}
 }
 
-func TestRunBuiltinTransportError(t *testing.T) {
-	// 走 fetchJSON 的适配器：传入的 client 在传输层直接失败
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "deepseek", BaseURL: "http://example.com",
-	}, &http.Client{Transport: errorTransport{}})
-	requireErrorContains(t, err, "请求失败")
-}
-
-func TestRunBuiltinGenericExtractError(t *testing.T) {
-	// 通用映射分支里 extractItems 失败应把错误带出来
-	srv, _ := newJSONServer(t, 200, `{"a":1}`)
-	_, err := RunBuiltin(BuiltinConfig{
-		BuiltinID: "custom", BaseURL: srv.URL, Path: "/x", ItemsPath: "nope",
-	}, nil)
-	requireErrorContains(t, err, "nope")
-}
-
-func TestRunBuiltinParserError(t *testing.T) {
-	// 走自带解析的适配器：响应是合法 JSON 但解析不出来
-	srv, _ := newJSONServer(t, 200, `{"balance_infos":[1,2]}`)
-	_, err := RunBuiltin(BuiltinConfig{BuiltinID: "deepseek", BaseURL: srv.URL}, nil)
-	requireErrorContains(t, err, "没有可用条目")
-}
-
-func TestScnetAPIGetTransportError(t *testing.T) {
-	_, err := scnetAPIGet(&http.Client{Transport: errorTransport{}}, "http://example.com", "/x")
-	requireErrorContains(t, err, "请求")
+func TestBuiltinTransportErrors(t *testing.T) {
+	const base = "http://example.com"
+	for _, tc := range []struct {
+		transport           http.RoundTripper
+		balance, api, login string
+	}{
+		{&errorTransport{}, "请求失败", "请求 /x 失败", "打开登录页失败"},
+		{brokenTransport{}, "读取响应失败", "读取 /x 响应失败", "读取登录页失败"},
+	} {
+		t.Run(tc.balance, func(t *testing.T) {
+			client := &http.Client{Transport: tc.transport}
+			_, err := RunBuiltin(BuiltinConfig{BuiltinID: "deepseek", BaseURL: base}, client)
+			requireErrorContains(t, err, tc.balance)
+			_, err = scnetAPIGet(client, base, "/x")
+			requireErrorContains(t, err, tc.api)
+			requireErrorContains(t, scnetLogin(client, base, "u", "p"), tc.login)
+		})
+	}
 }
 
 func TestScnetModelsCappedAt60(t *testing.T) {
@@ -1394,28 +1262,6 @@ func TestScnetModelsCappedAt60(t *testing.T) {
 	if got := extra["models"].([]string); len(got) != 60 {
 		t.Fatalf("models 应截到 60 条，实得 %d", len(got))
 	}
-}
-
-func TestScnetBuildItemsUnknownWindowUnit(t *testing.T) {
-	// 定义里出现契约不认识的时间单位时，窗口标签回退成原文而不是空串
-	overview := []any{map[string]any{
-		"code": "p", "name": "P",
-		"request": []any{map[string]any{"unit": "fortnight", "time": 2, "limit": 5}},
-	}}
-	items := scnetBuildItems(nil, overview)
-	requireEqual(t, len(items), 1)
-	requireEqual(t, items[0]["label"], "P 2fortnight额度")
-}
-
-func TestScnetBuildItemsPlanWithoutOverviewEntry(t *testing.T) {
-	// 套餐记录找不到对应的定义时，窗口应为空但条目仍要出
-	plans := []any{map[string]any{
-		"status": "enable", "resourceId": "unknown", "name": "孤儿套餐",
-		"usedAmount": 1, "totalAmount": 2,
-	}}
-	items := scnetBuildItems(plans, nil)
-	requireEqual(t, len(items), 1)
-	requireEqual(t, items[0]["window"], WindowNone)
 }
 
 // failReader 立刻报错，用来覆盖读取失败的分支。

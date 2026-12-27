@@ -11,33 +11,18 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
 func openAuthDB(t *testing.T, dsn string, options ...gorm.Option) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(dsn), options...)
-	if err != nil {
-		t.Fatalf("open auth database: %v", err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := models.DB
-	t.Cleanup(func() {
-		models.DB = previous
-		service.InvalidateAuthKeyCache()
-		sqlDB.Close()
-	})
-	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate auth_keys: %v", err)
-	}
-	models.DB = db
+	db := testdb.Open(t, dsn, options...)
+	t.Cleanup(service.InvalidateAuthKeyCache)
+	testdb.Use(t, db, &models.AuthKey{})
 	service.InvalidateAuthKeyCache()
 	return db
 }

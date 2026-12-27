@@ -177,7 +177,7 @@ func (s *scanner) applyAt(r *ruleScan, kind string, starts *candidateStarts, rul
 	if s.err != nil {
 		return
 	}
-	if starts.n < 0 || s.count+starts.n > 4096 {
+	if starts.n < 0 || s.count+starts.n > maxScanHits {
 		s.apply(r, kind, rule.full, accept)
 		return
 	}
@@ -273,7 +273,7 @@ func (s *scanner) providerKeys(r *ruleScan) {
 	if !r.indexedHints && len(r.text) >= sparseMin {
 		r.indexHints()
 	}
-	if !r.indexedHints || r.providers.n < 0 || s.count+r.providers.maxMatches > 4096 {
+	if !r.indexedHints || r.providers.n < 0 || s.count+r.providers.maxMatches > maxScanHits {
 		s.apply(r, "API_KEY", api, apiCandidate)
 		return
 	}

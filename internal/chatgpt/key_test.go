@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/glebarez/sqlite"
+	"github.com/atopos31/llmio/internal/testdb"
 	"gorm.io/gorm"
 )
 
@@ -29,17 +29,7 @@ func managedEnv(t *testing.T) {
 
 func managedDB(t *testing.T, dir string) *gorm.DB {
 	t.Helper()
-	return openTestDB(t, filepath.Join(dir, "llmio-test.db"))
-}
-
-func openTestDB(t *testing.T, dsn string) *gorm.DB {
-	t.Helper()
-	db, err := gorm.Open(sqlite.Open(dsn))
-	checkErr(t, err)
-	sqlDB, err := db.DB()
-	checkErr(t, err)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	return db
+	return testdb.Open(t, filepath.Join(dir, "llmio-test.db"))
 }
 
 func managedKeyPath(dir string) string { return filepath.Join(dir, credentialKeyFile) }

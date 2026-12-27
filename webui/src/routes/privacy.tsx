@@ -3,7 +3,7 @@ import { PrivacyButton } from '@/components/privacy-button'
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
 import { Link, useBeforeUnload, useBlocker } from 'react-router-dom'
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ArrowUpRight, Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, Route as RouteIcon,
@@ -16,6 +16,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
+import { useResource } from '@/lib/use-resource'
 import { copyMarkedAudits, useAuditCopy } from '@/lib/privacy-audit-copy'
 import { PrivacyPicker } from '@/components/privacy-picker'
 import { Button } from '@/components/ui/button'
@@ -354,21 +355,8 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   const { days, field, filter, slow, until } = selection
   const [input, setInput] = useState(filter)
   const [cursors, setCursors] = useState<string[]>([])
-  const [rows, setRows] = useState<Event[]>()
-  const outcomes = new Map<string, string>(outcomeCodes.map(code => [code, t(`outcomes.${code}`)] as const))
-  for (const code of [field === 'outcome' ? filter : '', ...(rows ?? []).map(row => row.outcome)]) {
-    if (code && !outcomes.has(code)) outcomes.set(code, code)
-  }
-  const [result, setResult] = useState<{ query: string; data: AuditStats }>()
-  const [failed, setFailed] = useState(false)
   const [revision, setRevision] = useState(0)
-  const [refreshResult, setRefreshResult] = useState<RefreshResult>('idle')
-  const manualRefreshRef = useRef(false)
-  function finishRefresh(result: RefreshResult) {
-    if (!manualRefreshRef.current) return
-    manualRefreshRef.current = false
-    setRefreshResult(result)
-  }
+  const [refreshResult, setRefreshResult] = useState<RefreshResult | 'pending'>('idle')
   const params = new URLSearchParams({ days })
   if (filter) params.set(field, filter)
   if (selection.feedback) params.set('feedback', '1')
@@ -376,12 +364,33 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
   if (slow) params.set('slow', '1')
   if (until) params.set('until', until)
   const query = params.toString()
-  const stats = result?.query === query ? result.data : undefined
-  const refreshing = !stats && !failed
+  const summary = useMemo(() => ({
+    revision,
+    withSignal: (signal: AbortSignal) => apiRequest<AuditStats>('/privacy/stats?' + query + (overview ? '&group=model' : ''), { signal }),
+  }), [query, overview, revision])
+  const { data: stats, loading: refreshing, error: statsError } = useResource(summary)
+  useEffect(() => setCursors([]), [summary])
+  useEffect(() => {
+    if (!refreshing && refreshResult === 'pending') setRefreshResult(statsError === undefined ? 'success' : 'error')
+  }, [refreshing, refreshResult, statsError])
+
+  const cursor = cursors.at(-1)
+  const events = useMemo(() => {
+    if (overview || !stats?.checked) return
+    const page = new URLSearchParams(query)
+    page.set('until', stats.until)
+    if (cursor) page.set('before', cursor)
+    return { withSignal: (signal: AbortSignal) => apiRequest<Event[]>('/privacy/events?' + page, { signal }) }
+  }, [cursor, stats, overview, query])
+  const { data: rows, error: eventsError } = useResource(events)
+  const failed = statsError !== undefined || eventsError !== undefined
+  const outcomes = new Map<string, string>(outcomeCodes.map(code => [code, t(`outcomes.${code}`)] as const))
+  for (const code of [field === 'outcome' ? filter : '', ...(rows ?? []).map(row => row.outcome)]) {
+    if (code && !outcomes.has(code)) outcomes.set(code, code)
+  }
   const lostLogs = (stats?.log_queue_drops ?? 0) + (stats?.log_write_failures ?? 0)
   function refresh() {
-    manualRefreshRef.current = true
-    setRefreshResult('idle')
+    setRefreshResult('pending')
     select({ ...selection, until: undefined })
     setRevision(n => n + 1)
   }
@@ -393,31 +402,11 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     const timer = setTimeout(() => select({ ...selection, filter: input.trim() }), 300)
     return () => clearTimeout(timer)
   }, [field, input, filter, select, selection])
-  useEffect(() => {
-    const controller = new AbortController()
-    const { signal } = controller
-    setResult(undefined)
-    setCursors([])
-    setFailed(false)
-    apiRequest<AuditStats>('/privacy/stats?' + query + (overview ? '&group=model' : ''), { signal })
-      .then(data => {
-        if (signal.aborted) return
-        setResult({ query, data })
-        finishRefresh('success')
-      })
-      .catch(() => {
-        if (signal.aborted) return
-        setFailed(true)
-        finishRefresh('error')
-      })
-    return () => controller.abort()
-  }, [query, overview, revision])
   function auditReason(row: Event) {
     const issues = visibleAuditIssues(row.issues)
     const issue = issues.find(i => i.decision === 'reject') ?? issues[0]
     return issue && t(`reason.${issue.reason}`)
   }
-  const cursor = cursors.at(-1)
   const [selected, setSelected] = useState<string[]>([])
   const { copy, choice, notice, invalidate, abort } = useAuditCopy()
   const selectable = selection.feedback && !!rows?.length && input.trim() === filter
@@ -435,20 +424,6 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
     return copy('batch', (prompt, signal, originals) =>
       copyMarkedAudits(selected, prompt, signal, originals && possibleUntil > Date.now()))
   }
-  useEffect(() => {
-    setRows(undefined)
-    if (overview || !stats?.checked) return
-    const controller = new AbortController()
-    const { signal } = controller
-    setFailed(false)
-    const page = new URLSearchParams(query)
-    page.set('until', stats.until)
-    if (cursor) page.set('before', cursor)
-    apiRequest<Event[]>('/privacy/events?' + page, { signal })
-      .then(data => { if (!signal.aborted) setRows(data) })
-      .catch(() => { if (!signal.aborted) setFailed(true) })
-    return () => controller.abort()
-  }, [cursor, stats, overview, query])
   async function clear() {
     try {
       await apiRequest('/privacy/events', { method: 'DELETE' })
@@ -466,7 +441,7 @@ function Activity({ lost, overview, routes, version, selection, select, openAudi
             options={[7, 30].map(n => [String(n), t('period', { days: n })])} />
           <RefreshButton
             loading={refreshing}
-            result={refreshResult}
+            result={refreshResult === 'pending' ? 'idle' : refreshResult}
             label={t('reload')}
             loadingLabel={t('reloading')}
             successLabel={t('reloaded')}

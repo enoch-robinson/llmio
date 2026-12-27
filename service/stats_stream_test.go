@@ -15,44 +15,31 @@ import (
 func seedStatsRows(t *testing.T, n int) time.Time {
 	t.Helper()
 	base := statsBaseTime()
-	rows := make([]models.ChatLog, 0, n)
+	rows := make([]models.ChatLog, n)
 	for i := range n {
-		status := consts.StatusSuccess
-		errText := ""
+		l := logAt(0, base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess)
 		switch i % 5 {
 		case 2:
-			status = consts.StatusError
-			errText = `status: 429, body: rate limited`
+			l.Status = consts.StatusError
+			l.Error = `status: 429, body: rate limited`
 		case 4:
-			status = consts.StatusRunning
+			l.Status = consts.StatusRunning
 		}
-		rows = append(rows, models.ChatLog{
-			Name:           fmt.Sprintf("model-%d", i%3),
-			ProviderName:   fmt.Sprintf("provider-%d", i%2),
-			ProviderModel:  fmt.Sprintf("pm-%d", i%3),
-			Status:         status,
-			UserAgent:      fmt.Sprintf("ua-%d", i%4),
-			Style:          consts.StyleOpenAI,
-			UpstreamStyle:  consts.StyleOpenAI,
-			CreatedAt:      base.Add(time.Duration(i) * time.Minute),
-			ProxyTime:      time.Duration(100+i) * time.Millisecond,
-			FirstChunkTime: time.Duration(50+i%40) * time.Millisecond,
-			Tps:            float64(20 + i%30),
-			Size:           1000 + i,
-			Retry:          i % 3,
-			Backup:         i%7 == 0,
-			Error:          errText,
-			Usage: models.Usage{
-				PromptTokens:        100,
-				CompletionTokens:    50,
-				TotalTokens:         150,
-				PromptTokensDetails: models.PromptTokensDetails{CachedTokens: 10},
-			},
-			InputPrice:     1.5,
-			OutputPrice:    4,
-			CacheReadPrice: 0.5,
-			Currency:       "CNY",
-		})
+		l.Name = fmt.Sprintf("model-%d", i%3)
+		l.ProviderName = fmt.Sprintf("provider-%d", i%2)
+		l.ProviderModel = fmt.Sprintf("pm-%d", i%3)
+		l.UserAgent = fmt.Sprintf("ua-%d", i%4)
+		l.Style = consts.StyleOpenAI
+		l.UpstreamStyle = consts.StyleOpenAI
+		l.ProxyTime = time.Duration(100+i) * time.Millisecond
+		l.FirstChunkTime = time.Duration(50+i%40) * time.Millisecond
+		l.Tps = float64(20 + i%30)
+		l.Size = 1000 + i
+		l.Retry = i % 3
+		l.Backup = i%7 == 0
+		l.Usage = statsUsage(100, 10, 50)
+		setStatsRates(&l, 1.5, 0.5, 4)
+		rows[i] = l
 	}
 	requireNoError(t, models.DB.CreateInBatches(rows, 50).Error)
 	return base
@@ -88,6 +75,7 @@ func assertSameStats(t *testing.T, f StatsFilter, count int, truncated bool) *St
 	resolveKeyGroups(t.Context(), &want)
 	got.GeneratedAt = 0
 	want.GeneratedAt = 0
+	requireStat(t, "直读与 GORM 字段", *got, want)
 	gotJSON, err := json.Marshal(got)
 	requireNoError(t, err)
 	wantJSON, err := json.Marshal(&want)

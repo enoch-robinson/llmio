@@ -9,31 +9,23 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
 
 func setupRecorderDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := models.OpenSQLite(filepath.Join(t.TempDir(), "recorder.db")+disposableSQLiteOptions, false)
-	requireNoError(t, err)
+	db := testdb.Guarded(t, filepath.Join(t.TempDir(), "recorder.db")+testdb.Disposable)
 	installRecorderDB(t, db)
 	return db
 }
 
 func installRecorderDB(t testing.TB, db *gorm.DB) {
 	t.Helper()
-	requireNoError(t, db.AutoMigrate(&models.ChatLog{}, &models.ChatIO{}))
-	prev := models.DB
 	resetRecorderForTest(t)
-	models.DB = db
-	t.Cleanup(func() {
-		resetRecorderForTest(t)
-		models.DB = prev
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	testdb.Use(t, db, &models.ChatLog{}, &models.ChatIO{})
+	t.Cleanup(func() { resetRecorderForTest(t) })
 }
 
 func resetRecorderForTest(t testing.TB) {

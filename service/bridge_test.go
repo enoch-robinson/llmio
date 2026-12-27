@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/bridge"
@@ -163,21 +162,11 @@ func TestBalanceChatBridgeUnsupported(t *testing.T) {
 	meta.Breaker = true
 	meta.MaxRetry = 1
 	unsupported := Before{Model: "bridge-skip", raw: []byte(`{"model":"bridge-skip","n":4,"messages":[{"role":"user","content":"hi"}]}`)}
-	run := func(t *testing.T, before Before, routes ProvidersWithMeta) (*models.ChatLog, error) {
-		t.Helper()
-		res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, before, routes, models.ReqMeta{}, NewBridgeNotes())
-		if err == nil {
-			res.Body.Close()
-			cancel(nil)
-			AbandonLog(id)
-		}
-		return log, err
-	}
 	t.Run("one POST budget", func(t *testing.T) {
-		log, err := run(t, unsupported, *deepCopyProvidersWithMeta(&meta))
-		if err != nil || !log.Backup || log.Retry != 0 || log.BridgeNotes != "" ||
+		_, log := chatOK(t, consts.StyleOpenAI, unsupported, *deepCopyProvidersWithMeta(&meta))
+		if !log.Backup || log.Retry != 0 || log.BridgeNotes != "" ||
 			log.ProviderName != "backup-provider" || atomic.LoadInt32(backupCalls) != 1 {
-			t.Fatalf("expected clean first dispatch to backup, log=%+v err=%v", log, err)
+			t.Fatalf("expected clean first dispatch to backup, log=%+v", log)
 		}
 		rows := waitChatLogs(t, unsupported.Model, 1)
 		if len(rows) != 1 || rows[0].TraceID != log.TraceID || rows[0].ProviderName != "primary-provider" || rows[0].Backup || !strings.Contains(rows[0].Error, "cannot bridge") {
@@ -193,8 +182,8 @@ func TestBalanceChatBridgeUnsupported(t *testing.T) {
 		before := unsupported
 		before.Model = "no-match"
 		calls := atomic.LoadInt32(backupCalls)
-		_, err := run(t, before, *routes)
-		if err == nil || !strings.Contains(err.Error(), "cannot bridge") || !strings.Contains(err.Error(), "backup providers exhausted") || atomic.LoadInt32(backupCalls) != calls {
+		err := chatFailureForTest(t, t.Context(), before, *routes)
+		if !strings.Contains(err.Error(), "cannot bridge") || !strings.Contains(err.Error(), "backup providers exhausted") || atomic.LoadInt32(backupCalls) != calls {
 			t.Fatalf("expected bounded exhaustion without POST: %v", err)
 		}
 		if rows := waitChatLogs(t, before.Model, 2); len(rows) != 2 || rows[0].TraceID != rows[1].TraceID || rows[0].Retry != 0 || rows[1].Retry != 0 {
@@ -208,7 +197,7 @@ func TestBalanceChatBridgeUnsupported(t *testing.T) {
 		other := routes.ProviderMap[2]
 		other.Type = consts.StyleAnthropic
 		routes.ProviderMap[2] = other
-		_, err := run(t, unsupported, routes)
+		err := chatFailureForTest(t, t.Context(), unsupported, routes)
 		if relay, ok := errors.AsType[*RelayError](err); !ok || relay.Status != http.StatusUnprocessableEntity || !strings.Contains(err.Error(), "original rejection") || atomic.LoadInt32(calls) != 1 {
 			t.Fatalf("lost last upstream failure: %v", err)
 		}
@@ -217,13 +206,13 @@ func TestBalanceChatBridgeUnsupported(t *testing.T) {
 		for range balancers.MaxFailures {
 			routes := deepCopyProvidersWithMeta(&meta)
 			routes.BackupWeightItems = nil
-			if _, err := run(t, unsupported, *routes); err == nil || !strings.Contains(err.Error(), "cannot bridge") {
+			if err := chatFailureForTest(t, t.Context(), unsupported, *routes); !strings.Contains(err.Error(), "cannot bridge") {
 				t.Errorf("expected local rejection: %v", err)
 			}
 		}
-		log, err := run(t, Before{Model: "test-model", raw: []byte(balanceTestBody)}, *deepCopyProvidersWithMeta(&meta))
-		if err != nil || log.Backup || atomic.LoadInt32(primaryCalls) != 1 {
-			t.Fatalf("compatible request missed primary: log=%+v err=%v", log, err)
+		_, log := chatOK(t, consts.StyleOpenAI, relayInput(), *deepCopyProvidersWithMeta(&meta))
+		if log.Backup || atomic.LoadInt32(primaryCalls) != 1 {
+			t.Fatalf("compatible request missed primary: log=%+v", log)
 		}
 	})
 }

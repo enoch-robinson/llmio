@@ -48,6 +48,13 @@ const table = () => screen.findByRole("table")
 const button = (name: string | RegExp, root = document.body) => within(root).getByRole("button", { name })
 const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
 
+async function mobileAction(name: string) {
+  const list = await table()
+  const actions = screen.getAllByRole("button", { name }).filter(node => !list.contains(node))
+  expect(actions).toHaveLength(1)
+  return actions[0]
+}
+
 function filterByName(input: HTMLElement, value: string) {
   return runDebounced(300, () => change(input, value))
 }
@@ -146,10 +153,9 @@ describe("供应商页 · 表单", () => {
 
   it("移动卡片关闭后返回卡片按钮，重新编辑时不沿用已取消的草稿", async () => {
     const user = renderPage()
-    const list = await table()
-    const trigger = screen.getAllByRole("button", { name: "编辑" }).find(button => !list.contains(button))
+    const trigger = await mobileAction("编辑")
     expect(trigger).toBeEnabled()
-    await user.click(trigger!)
+    await user.click(trigger)
     const dialog = within(await screen.findByRole("dialog"))
     const apiKey = dialog.getByRole("textbox", { name: "api_key" })
     await user.click(apiKey)
@@ -368,6 +374,22 @@ describe("供应商页 · 加载", () => {
     expect(toast.error).not.toHaveBeenCalled()
     expect(dialog.queryByText("old")).not.toBeInTheDocument()
     expect(dialog.getByText("current")).toBeVisible()
+  })
+
+  it("移动卡片打开模型列表，读取失败提供原文和就地重试，不显示空态", async () => {
+    mocked.getProviderModels.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([model("retry-ok")])
+    const user = renderPage()
+    const trigger = await mobileAction("prov-a 模型列表")
+    await user.click(trigger)
+    const dialog = await screen.findByRole("dialog", { name: "prov-a 模型列表" })
+    expect(await within(dialog).findByText(/offline/)).toBeVisible()
+    expect(within(dialog).queryByText("暂无模型数据")).not.toBeInTheDocument()
+    expect(toast.error).toHaveBeenCalledWith("获取提供商模型失败: offline")
+    await user.click(button("重试", dialog))
+    expect(await within(dialog).findByText("retry-ok")).toBeVisible()
+    expect(mocked.getProviderModels.mock.calls).toEqual([[11], [11]])
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(trigger).toHaveFocus())
   })
 
   it("长模型列表在弹窗内滚动，筛选后仍可定位复制按钮和关闭操作", async () => {

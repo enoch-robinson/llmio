@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
@@ -14,9 +14,10 @@ import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { useResource } from "@/lib/use-resource"
 import { HomeEmpty } from "@/routes/home/HomeEmpty"
 import { getStats, type StatsResult } from "@/lib/api"
-import { EMPTY_FILTER, statsRowNames } from "@/lib/analytics"
+import { buildStatsQuery, EMPTY_FILTER, presetRange, statsRowNames } from "@/lib/analytics"
 import {
   compactNumber,
   formatClockSeconds,
@@ -39,50 +40,47 @@ import {
   type UiPrefs,
 } from "@/lib/prefs"
 
-/** 时间范围的选项清单在 lib/prefs 的 HOME_RANGES 里，取值即后端的换算口径。 */
-const RANGE_HOURS: Record<HomeRange, number | "today"> = {
-  today: "today",
-  last_24h: 24,
-  last_7d: 24 * 7,
-  last_30d: 24 * 30,
-}
-
 // 0 关闭轮询。总览按窗口聚合最多 20 万条日志（StatsScanLimit），不沿用日志分页的 5 秒档。
 const HOME_REFRESH_SECONDS = [0, 10, 30, 60, 300]
 
 /** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
 const DASH = "—"
 
-function rangeToQuery(key: HomeRange): { from: string; to: string } {
-  const now = new Date()
-  const to = Math.floor(now.getTime() / 1000)
-  const spec = RANGE_HOURS[key]
-  const from = spec === "today"
-    ? Math.floor(now.setHours(0, 0, 0, 0) / 1000)
-    : to - spec * 3600
-  return { from: String(from), to: String(to) }
-}
-
 export default function Home() {
   const { t } = useTranslation(["home", "common"])
   const [prefs, setPrefs] = useState(readUiPrefs)
   const range = prefs.homeRange
   const sec = refreshSecFor(prefs, "home", HOME_REFRESH_SECONDS)
-  const [snapshot, setSnapshot] = useState<{
-    range: HomeRange
-    stats: StatsResult
-    updatedAt: number
-    checkHistory: boolean
-  } | null>(null)
-  const request = useRef<AbortController | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const checkHistory = useRef(true)
+  const [slowRefresh, setSlowRefresh] = useState(false)
+  const load = useMemo(() => ({
+    async withSignal(signal: AbortSignal) {
+      const timer = window.setTimeout(() => {
+        if (!signal.aborted) setSlowRefresh(true)
+      }, 200)
+      try {
+        const windowRange = presetRange(range, new Date())
+        const stats = await getStats(buildStatsQuery({ ...windowRange, granularity: "auto", filter: EMPTY_FILTER }), signal)
+        // 只在默认窗口一直为空时探测历史，切换范围或出现记录后不再重复探测。
+        if (!signal.aborted) {
+          checkHistory.current &&= range === DEFAULT_UI_PREFS.homeRange &&
+            stats.kpi.total === 0 && !stats.liveInFlight && !stats.truncated
+        }
+        return { range, stats, updatedAt: Date.now(), checkHistory: checkHistory.current }
+      } finally {
+        window.clearTimeout(timer)
+        if (!signal.aborted) setSlowRefresh(false)
+      }
+    },
+  }), [range])
+  const { data: snapshot, loading, refreshing: pending, error: loadError, retry: reload, poll } =
+    useResource(load, { keep: "always" })
+  useAutoRefresh(sec, poll)
   // 切换范围时沿用旧快照的范围标记，避免把旧数据误读为新结果。
   const stats = snapshot?.stats
   const displayedRange = snapshot && snapshot.range !== range ? snapshot.range : null
   // 静默轮询时统计值可能不变，用图标和秒级时间戳区分正在刷新与上次成功刷新。
-  const [refresh, setRefresh] = useState<"idle" | "pending" | "slow">("idle")
-  const refreshing = refresh !== "idle"
-  const slowRefresh = refresh === "slow"
+  const refreshing = loading || pending
   const spinning = refreshing && (!displayedRange || slowRefresh)
 
   const setPref = (next: UiPrefs) => {
@@ -90,56 +88,7 @@ export default function Home() {
     writeUiPrefs(next)
   }
 
-  const load = useCallback(
-    async (silent = false) => {
-      // 轮询不抢占用户查询；切换范围则取消之前的请求，连迟到的错误也丢弃。
-      if (silent && request.current) return
-      request.current?.abort()
-      const controller = new AbortController()
-      request.current = controller
-      setRefresh(current => current === "slow" ? current : "pending")
-      if (!silent) setLoadError(null)
-      const timer = window.setTimeout(() => {
-        if (!controller.signal.aborted) setRefresh("slow")
-      }, 200)
-      try {
-        const data = await getStats(rangeToQuery(range), controller.signal)
-        if (controller.signal.aborted) return
-        const updatedAt = Date.now()
-        setSnapshot((previous) => ({
-          range,
-          stats: data,
-          updatedAt,
-          checkHistory:
-            (previous?.checkHistory ?? true) &&
-            range === DEFAULT_UI_PREFS.homeRange &&
-            data.kpi.total === 0 && !data.liveInFlight && !data.truncated,
-        }))
-        setLoadError(null)
-      } catch (err) {
-        if (controller.signal.aborted) return
-        // 主动查询失败须留在页面上，不能误报为空；轮询遇到瞬时故障则保留上次结果。
-        if (!silent) setLoadError(err instanceof Error ? err.message : String(err))
-      } finally {
-        window.clearTimeout(timer)
-        if (request.current === controller) {
-          request.current = null
-          setRefresh("idle")
-        }
-      }
-    },
-    [range]
-  )
-
-  useEffect(() => {
-    void load()
-    return () => request.current?.abort()
-  }, [load])
-
-  useAutoRefresh(sec, () => void load(true))
-
   const hasData = stats && stats.kpi.total > 0
-  const reload = () => void load()
 
   return (
     <PageContainer>

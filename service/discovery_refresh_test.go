@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service/modelmeta"
 )
@@ -22,16 +23,8 @@ func (s discoverySource) Fetch(context.Context) (*modelmeta.Catalog, error) {
 }
 
 func TestWarmDiscoveryUsesConfiguredSources(t *testing.T) {
-	db, err := models.OpenSQLite(t.TempDir()+"/catalog.db", false)
-	requireNoError(t, err)
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prev
-		sqlDB, _ := db.DB()
-		sqlDB.Close()
-	})
-	requireNoError(t, db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}))
+	db := testdb.Guarded(t, t.TempDir()+"/catalog.db")
+	testdb.Use(t, db, &models.Config{}, &models.ModelWithProvider{})
 	t.Setenv("LLMIO_DISCOVERY_AUTO", "true")
 	ctx := t.Context()
 	cfg := models.Config{Key: models.KeyModelAutofillPolicy}

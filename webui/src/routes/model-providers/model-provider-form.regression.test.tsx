@@ -22,8 +22,6 @@ const onSaved = vi.fn()
 const params = {
   selectedModelId: 1,
   models: [model({ Remark: "测试模型", DisplayOrder: 1 })],
-  providerModelsMap: {},
-  loadProviderModels: vi.fn(async () => {}),
   onSaved,
 }
 
@@ -160,7 +158,7 @@ describe("关联表单 hook · 自动填写竞态回归", () => {
     const old = nextRequest()
     const current = nextRequest()
     await startQuery()
-    await act(async () => editor.setOpen(false))
+    await act(async () => editor.close())
     await act(async () => editor.openCreateDialog())
     await target("model-b", 22)
     await advance()
@@ -168,6 +166,25 @@ describe("关联表单 hook · 自动填写竞态回归", () => {
     await old(suggestion({ tool_call: false, image: true, input_price: 7 }))
     expectDraft({ tool_call: true, image: false, input_price: 2 })
     expectReport("model-b")
+  })
+
+  it("同一轮关闭再编辑同一关联，重新查询并丢弃上次结果", async () => {
+    const old = nextRequest()
+    const current = nextRequest()
+    const row = association()
+    await open(row)
+    await advance()
+    await act(async () => {
+      editor.close()
+      editor.openEditDialog(row)
+    })
+    await advance()
+    expect(metadata.mock.calls).toEqual([[11, "model-a"], [11, "model-a"]])
+    await old(suggestion({ input_price: 8 }))
+    expectPrice(0)
+    expect(editor.autofill.loading).toBe(true)
+    await current(suggestion({ input_price: 2 }))
+    expectPrice(2)
   })
 
   it("刷新仍按自动策略保护已有价格", async () => {

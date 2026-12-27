@@ -50,9 +50,7 @@ function checkPerformanceCells() {
 
   function checkRow(name: string, expected: string[]) {
     const values = cells(rowOf(rows, name))
-    expected.forEach((value, index) => {
-      expect(values[index + 2]).toBe(value)
-    })
+    expect(values.slice(2, 7)).toEqual(expected)
     return values
   }
 
@@ -124,12 +122,9 @@ describe("下钻视图 · 缺失读数", () => {
     )
 
     const { failed, running, ok } = checkPerformanceCells()
-    expect(failed[7]).toBe("0.0%")
-    expect(failed[10]).toBe("—")
-    expect(running[7]).toBe("—")
-    expect(running[10]).toBe("—")
-    expect(ok[7]).toBe("25.0%")
-    expect(ok[10]).toBe("1.5s")
+    expect(failed.slice(7)).toEqual(["0.0%", "0", "0", "—"])
+    expect(running.slice(7)).toEqual(["—", "0", "0", "—"])
+    expect(ok.slice(7)).toEqual(["25.0%", "1,500", "0", "1.5s"])
   })
 })
 
@@ -150,9 +145,9 @@ describe("模型性能视图 · 缺失读数与混币", () => {
     renderModels(stats)
 
     const { failed, running, ok } = checkPerformanceCells()
-    expect(failed[8]).toBe("—")
-    expect(running[8]).toBe("—")
-    expect(ok[8]).toBe("—")
+    for (const values of [failed, running, ok]) {
+      expect(values.slice(7)).toEqual(["0", "—", "1,500"])
+    }
 
     expect(screen.queryByText("$0.5000")).not.toBeInTheDocument()
     expect(screen.queryByText("¥0.5000")).not.toBeInTheDocument()
@@ -192,15 +187,38 @@ describe("模型性能视图 · 缺失读数与混币", () => {
   })
 })
 
-describe("延迟视图 · 无成功样本", () => {
+describe("延迟视图", () => {
+  it("首包分布按秒、榜单按毫秒换算，并保留成功请求的别名与详情路径", () => {
+    const row = {
+      id: 7,
+      createdAt: 1_759_981_800_000,
+      model: "gpt-test",
+      requestName: "alias",
+      provider: "prov-a",
+      keyName: "admin",
+      tps: 88,
+      firstChunkMs: 1250,
+      completionTokens: 500,
+      promptTokens: 1000,
+      retry: 0,
+    }
+    const stats = fixture({ topTps: [row], slowest: [{ ...row, id: 8 }] })
+    stats.latency.firstChunk.histogram = { edges: [0, 0.5, 1], counts: [1, 2, 6], total: 9 }
+    renderView(<LatencyView stats={stats} />)
+    expect(screen.getByText("4s")).toBeInTheDocument()
+    const [top, slow] = screen.getAllByRole("link")
+    expect(top).toHaveAttribute("href", "/logs/7/chat-io")
+    expect(top).toHaveTextContent("gpt-test（alias） · prov-a")
+    expect(top).toHaveTextContent("88.0")
+    expect(slow).toHaveAttribute("href", "/logs/8/chat-io")
+    expect(slow).toHaveTextContent("1.3s")
+  })
+
   it("首包分位、TPS 与代理耗时都显示 —", () => {
+    const empty = { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 }
     const stats = fixture({
       kpi: { success: 0, failed: 2, finished: 2, successRate: 0 },
-      latency: {
-        firstChunk: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },
-        tps: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },
-        proxyMs: { p50: 0, p90: 0, p95: 0, p99: 0, avg: 0, max: 0 },
-      },
+      latency: { firstChunk: empty, tps: empty, proxyMs: empty },
     })
     renderView(<LatencyView stats={stats} />)
 

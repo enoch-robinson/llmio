@@ -9,7 +9,7 @@ import {
 } from "@/lib/api";
 import { redirectToLogin } from "@/lib/login-return";
 
-type TestResultState = Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
+type ConnectivityState = { loading: boolean; result: ConnectivityTestResult | null };
 
 type ReactTestState = {
   loading: boolean;
@@ -26,18 +26,15 @@ const defaultReactTestState: ReactTestState = {
 };
 
 export const useModelProviderTesting = (modelId: number | null = null) => {
-  const [testResults, setTestResults] = useState<TestResultState>({});
-
+  const [connectivity, setConnectivity] = useState<ConnectivityState>();
   const [selectedTestId, setSelectedTestId] = useState<number | null>(null);
   const [testType, setTestType] = useState<"connectivity" | "react">("connectivity");
   const [reactTestResult, setReactTestResult] = useState<ReactTestState>(defaultReactTestState);
   const currentControllerRef = useRef<AbortController | null>(null);
   const connectivitySeqRef = useRef(0);
-  const reactSeqRef = useRef(0);
 
   const invalidate = useCallback(() => {
     connectivitySeqRef.current += 1;
-    reactSeqRef.current += 1;
     currentControllerRef.current?.abort();
     currentControllerRef.current = null;
   }, []);
@@ -49,7 +46,7 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
 
   const openTestDialog = (id: number) => {
     invalidate();
-    setTestResults({});
+    setConnectivity(undefined);
     setSelectedTestId(id);
     setTestType("connectivity");
 
@@ -63,51 +60,37 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
 
   const handleConnectivityTest = async (id: number) => {
     const seq = ++connectivitySeqRef.current;
+    setConnectivity({ loading: true, result: null });
     try {
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: true, result: null },
-      }));
-
       const result = await testModelProvider(id);
-      if (seq !== connectivitySeqRef.current) return result;
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: false, result },
-      }));
-      return result;
+      if (seq === connectivitySeqRef.current) setConnectivity({ loading: false, result });
     } catch (err) {
+      if (seq !== connectivitySeqRef.current) return;
       const error = err instanceof Error ? err.message : String(err);
-      const failure = { error: i18n.t("models:test_dialog.test_failed_prefix", { error }) };
-      if (seq !== connectivitySeqRef.current) return failure;
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: false, result: failure },
-      }));
+      const result = { error: i18n.t("models:test_dialog.test_failed_prefix", { error }) };
+      setConnectivity({ loading: false, result });
       console.error(err);
-      return failure;
     }
   };
 
   const handleReactTest = async (id: number) => {
     currentControllerRef.current?.abort();
-    const seq = ++reactSeqRef.current;
+    const controller = new AbortController();
+    currentControllerRef.current = controller;
+    const { signal } = controller;
     setReactTestResult({
       ...defaultReactTestState,
       loading: true,
     });
 
     try {
-      const controller = new AbortController();
-      currentControllerRef.current = controller;
-
       await fetchEventSource(`/api/test/react/${id}`, {
         method: "GET",
         headers: adminAuthHeaders(),
         redirect: "error",
-        signal: controller.signal,
+        signal,
         async onopen(response) {
-          if (seq !== reactSeqRef.current) return;
+          if (signal.aborted) return;
           const fail = (message: string) => {
             setReactTestResult((prev) => ({
               ...prev,
@@ -139,7 +122,7 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
           }
         },
         onmessage(event) {
-          if (seq !== reactSeqRef.current) return;
+          if (signal.aborted) return;
           const { event: kind, data } = event;
           if (kind === "message") {
             if (data.trim()) setReactTestResult(prev => ({ ...prev, messages: prev.messages + data }));
@@ -155,14 +138,14 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
           }));
         },
         onclose() {
-          if (seq !== reactSeqRef.current) return;
+          if (signal.aborted) return;
           setReactTestResult((prev) => ({
             ...prev,
             loading: false,
           }));
         },
         onerror(err) {
-          if (seq === reactSeqRef.current) {
+          if (!signal.aborted) {
             setReactTestResult((prev) => ({
               ...prev,
               loading: false,
@@ -174,7 +157,7 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
         },
       });
     } catch (err) {
-      if (seq !== reactSeqRef.current) return;
+      if (signal.aborted) return;
       setReactTestResult((prev) => ({
         ...prev,
         loading: false,
@@ -197,8 +180,7 @@ export const useModelProviderTesting = (modelId: number | null = null) => {
   };
 
   return {
-    testResults,
-
+    connectivity,
     selectedTestId,
     testType,
     setTestType,

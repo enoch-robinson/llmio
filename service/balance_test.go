@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -87,12 +88,8 @@ func balanceTestMeta(primaryBaseURL, backupBaseURL string) ProvidersWithMeta {
 
 func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
 	t.Helper()
-	before := Before{
-		Model:     "test-model",
-		Stream:    false,
-		SessionID: "session-for-test",
-		raw:       []byte(balanceTestBody),
-	}
+	before := relayInput()
+	before.SessionID = "session-for-test"
 	return BalanceChat(context.Background(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{
 		Header:    http.Header{},
 		RemoteIP:  "127.0.0.1",
@@ -100,15 +97,23 @@ func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *mode
 	}, NewBridgeNotes())
 }
 
+func tryChat(t *testing.T, ctx context.Context, style string, before Before, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, error) {
+	t.Helper()
+	res, log, id, cancel, err := BalanceChat(ctx, time.Now(), style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil {
+		t.Cleanup(func() {
+			res.Body.Close()
+			cancel(nil)
+			AbandonLog(id)
+		})
+	}
+	return res, log, err
+}
+
 func chatOK(t *testing.T, style string, before Before, meta ProvidersWithMeta) (*http.Response, *models.ChatLog) {
 	t.Helper()
-	res, log, id, cancel, err := BalanceChat(t.Context(), time.Now(), style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	res, log, err := tryChat(t, t.Context(), style, before, meta)
 	requireNoError(t, err)
-	t.Cleanup(func() {
-		res.Body.Close()
-		cancel(nil)
-		AbandonLog(id)
-	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d, want 200", res.StatusCode)
 	}
@@ -117,11 +122,8 @@ func chatOK(t *testing.T, style string, before Before, meta ProvidersWithMeta) (
 
 func chatFailureForTest(t *testing.T, ctx context.Context, before Before, meta ProvidersWithMeta) error {
 	t.Helper()
-	res, _, id, cancel, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	_, _, err := tryChat(t, ctx, consts.StyleOpenAI, before, meta)
 	if err == nil {
-		res.Body.Close()
-		cancel(nil)
-		AbandonLog(id)
 		t.Fatal("expected failure")
 	}
 	return err
@@ -129,49 +131,53 @@ func chatFailureForTest(t *testing.T, ctx context.Context, before Before, meta P
 
 func TestBalanceChatPoolWeights(t *testing.T) {
 	setupBalanceTestDB(t)
+	type route struct {
+		weight, status int
+		calls          int32
+	}
 	cases := []struct {
-		name                        string
-		primaryWeight, backupWeight int
-		primaryStatus, backupStatus int
-		primaryCalls, backupCalls   int32
-		winner                      string
+		name            string
+		primary, backup route
+		winner          string
+		mixedBody       string
 	}{
-		{"healthy primary", 1, 1, 200, 200, 1, 0, "primary"},
-		{"fallback", 1, 1, 500, 200, 1, 1, "backup"},
-		{"both exhausted", 1, 1, 500, 500, 1, 1, ""},
-		{"no backup", 1, 0, 500, 0, 1, 0, ""},
-		{"zero primary", 0, 1, 200, 200, 0, 1, "backup"},
-		{"negative primary", -2, 1, 200, 200, 0, 1, "backup"},
-		{"invalid backup", 1, 0, 500, 200, 1, 0, ""},
-		{"no candidates", 0, -1, 200, 200, 0, 0, ""},
-		{"rate limit", 1, 1, 429, 200, 3, 0, ""},
+		{"healthy primary", route{1, 200, 1}, route{1, 200, 0}, "primary", ""},
+		{"fallback", route{1, 500, 1}, route{1, 200, 1}, "backup", ""},
+		{"both exhausted", route{1, 500, 1}, route{1, 500, 1}, "", ""},
+		{"no backup", route{1, 500, 1}, route{}, "", ""},
+		{"zero primary", route{0, 200, 0}, route{1, 200, 1}, "backup", ""},
+		{"negative primary", route{-2, 200, 0}, route{1, 200, 1}, "backup", ""},
+		{"invalid backup", route{1, 500, 1}, route{0, 200, 0}, "", ""},
+		{"no candidates", route{0, 200, 0}, route{-1, 200, 0}, "", ""},
+		{"rate limit", route{1, 429, 3}, route{1, 200, 0}, "", ""},
+		{"mixed explicit rejection", route{1, 503, 1}, route{1, 200, 1}, "backup", `{"error":"busy"}`},
+		{"mixed possible output", route{1, 503, 1}, route{1, 200, 0}, "", `{"error":"busy","usage":{}}`},
+		{"mixed ambiguous rate limit", route{1, 429, 1}, route{1, 200, 0}, "", "partial output"},
 	}
 	for _, strategy := range []string{consts.BalancerLottery, consts.BalancerRotor} {
 		for _, tc := range cases {
 			t.Run(strategy+"/"+tc.name, func(t *testing.T) {
-				primary, primaryCalls := newUpstream(t, tc.primaryStatus, "primary response")
-				backup, backupCalls := newUpstream(t, tc.backupStatus, "backup response")
+				primary, primaryCalls := newUpstream(t, tc.primary.status, cmp.Or(tc.mixedBody, "primary response"))
+				backup, backupCalls := newUpstream(t, tc.backup.status, "backup response")
 				meta := balanceTestMeta(primary.URL, backup.URL)
-				meta.Strategy = strategy
-				meta.WeightItems[101], meta.BackupWeightItems[102] = tc.primaryWeight, tc.backupWeight
-				if tc.backupStatus == 0 {
+				meta.Strategy, meta.mixed = strategy, tc.mixedBody != ""
+				meta.WeightItems[101], meta.BackupWeightItems[102] = tc.primary.weight, tc.backup.weight
+				if tc.backup.status == 0 {
 					meta.BackupWeightItems = nil
 					delete(meta.ModelWithProviderMap, 102)
 				}
-				res, log, id, cancel, err := runBalanceChat(t, meta)
-				if err == nil {
-					defer AbandonLog(id)
-					defer cancel(nil)
-					defer res.Body.Close()
-				}
-				if got, alt := atomic.LoadInt32(primaryCalls), atomic.LoadInt32(backupCalls); got != tc.primaryCalls || alt != tc.backupCalls {
-					t.Fatalf("calls=%d/%d want=%d/%d, err=%v", got, alt, tc.primaryCalls, tc.backupCalls, err)
+				res, log, err := tryChat(t, t.Context(), consts.StyleOpenAI, relayInput(), meta)
+				if got, alt := atomic.LoadInt32(primaryCalls), atomic.LoadInt32(backupCalls); got != tc.primary.calls || alt != tc.backup.calls {
+					t.Fatalf("calls=%d/%d want=%d/%d, err=%v", got, alt, tc.primary.calls, tc.backup.calls, err)
 				}
 				if tc.winner == "" {
-					if err == nil || strings.Contains(err.Error(), "backup providers exhausted") != (tc.backupCalls > 0) {
+					if err == nil || strings.Contains(err.Error(), "backup providers exhausted") != (tc.backup.calls > 0) {
 						t.Fatalf("unexpected terminal error: %v", err)
 					}
-					if tc.backupCalls > 0 && !strings.Contains(err.Error(), "backup response") {
+					if meta.mixed && !strings.Contains(err.Error(), "ambiguous upstream response") {
+						t.Fatalf("missing replay guard: %v", err)
+					}
+					if tc.backup.calls > 0 && !strings.Contains(err.Error(), "backup response") {
 						t.Fatalf("missing final failure: %v", err)
 					}
 					return
@@ -180,47 +186,11 @@ func TestBalanceChatPoolWeights(t *testing.T) {
 					t.Fatalf("expected success, err=%v", err)
 				}
 				if log.ProviderName != tc.winner+"-provider" || log.ProviderModel != tc.winner+"-model" ||
-					log.Backup != (tc.winner == "backup") || log.Retry != int(tc.primaryCalls+tc.backupCalls)-1 {
+					log.Backup != (tc.winner == "backup") || log.Retry != int(tc.primary.calls+tc.backup.calls)-1 {
 					t.Fatalf("unexpected route: %s/%s backup=%t retry=%d", log.ProviderName, log.ProviderModel, log.Backup, log.Retry)
 				}
 			})
 		}
-	}
-}
-
-func TestBalanceChatMixedReplay(t *testing.T) {
-	setupBalanceTestDB(t)
-	for _, tc := range []struct {
-		name     string
-		status   int
-		body     string
-		fallback bool
-	}{
-		{"explicit rejection", 503, `{"error":"busy"}`, true},
-		{"possible output", 503, `{"error":"busy","usage":{}}`, false},
-		{"ambiguous rate limit", 429, `partial output`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			primary, calls := newUpstream(t, tc.status, tc.body)
-			backup, alt := newUpstream(t, 200, `{}`)
-			meta := balanceTestMeta(primary.URL, backup.URL)
-			meta.mixed = true
-			before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
-			if tc.fallback {
-				_, log := chatOK(t, consts.StyleOpenAI, before, meta)
-				if !log.Backup || log.Retry != 1 || atomic.LoadInt32(alt) != 1 {
-					t.Fatalf("unexpected fallback: %+v", log)
-				}
-			} else {
-				err := chatFailureForTest(t, t.Context(), before, meta)
-				if !strings.Contains(err.Error(), "ambiguous upstream response") || atomic.LoadInt32(alt) != 0 {
-					t.Fatalf("unexpected replay or error: %v", err)
-				}
-			}
-			if n := atomic.LoadInt32(calls); n != 1 {
-				t.Fatalf("primary received %d POSTs", n)
-			}
-		})
 	}
 }
 
@@ -246,8 +216,7 @@ func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
 			if !tc.withAPI {
 				meta.WeightItems = nil
 			}
-			before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
-			err := chatFailureForTest(t, ctx, before, meta)
+			err := chatFailureForTest(t, ctx, relayInput(), meta)
 			if !tc.withAPI {
 				if !errors.Is(err, chatgpt.ErrUnavailable) || atomic.LoadInt32(calls) != 0 {
 					t.Fatalf("expected local bind rejection: %v", err)

@@ -1,7 +1,7 @@
 import { withPrivacyChoice } from "@/lib/privacy"
 import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
 import {
@@ -18,20 +18,48 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { RefreshCw } from "lucide-react";
-import type { Model, Provider, ProviderModel } from "@/lib/api";
-import type { ModelProviderFormValues, useModelProviderForm } from "./use-model-provider-form";
+import { toast } from "sonner";
+import { getProviderModels, type ProviderModel } from "@/lib/api";
+import { useResource } from "@/lib/use-resource";
+import type { useModelProviderForm } from "./use-model-provider-form";
 import { ModelAutofillPanel } from "./model-autofill-panel";
 import { PeakTermsEditor } from "./peak-terms-editor";
 
-type ModelProviderFormDialogProps = {
-  editor: ReturnType<typeof useModelProviderForm>;
-  onSubmit: (values: ModelProviderFormValues, configure: boolean) => Promise<void>;
-  models: Model[];
-  providers: Provider[];
-  providerModelsMap: Record<number, ProviderModel[]>;
-  providerModelsLoading: Record<number, boolean>;
-  loadProviderModels: (providerId: number, force?: boolean) => Promise<void>;
-};
+function useProviderModels(id: number, name?: string) {
+  const { t } = useTranslation("models");
+  const cache = useRef(new Map<number, ProviderModel[]>());
+  const load = useMemo(() => id > 0 ? {
+    async withSignal(signal: AbortSignal) {
+      const models = cache.current.get(id) ?? await getProviderModels(id);
+      if (!signal.aborted) cache.current.set(id, models);
+      return models;
+    },
+  } : undefined, [id]);
+  const report = useCallback((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    toast.warning(t("toast.provider_models_failed", { name: name ?? id, message }));
+  }, [id, name, t]);
+  const { data = [], loading, retry } = useResource(load, { report });
+
+  function refresh() {
+    cache.current.delete(id);
+    retry();
+  }
+
+  return { data, loading, refresh };
+}
+
+function sortProviderModels(choices: ProviderModel[], query: string) {
+  if (!query) return choices;
+  const normalized = query.toLowerCase();
+  const score = (id: string) => {
+    const value = id.toLowerCase();
+    if (value === normalized) return 1000;
+    const match = value.startsWith(normalized) ? 700 : value.includes(normalized) ? 200 : 0;
+    return match - Math.abs(value.length - normalized.length);
+  };
+  return [...choices].sort((a, b) => score(b.id) - score(a.id));
+}
 
 const PRICE_PRECISION = 1_000_000;
 
@@ -89,24 +117,21 @@ export function PriceInput({ value, onChange, onBlur, name }: {
   );
 }
 
-export function ModelProviderFormDialog({
-  editor,
-  onSubmit,
-  models,
-  providers,
-  providerModelsMap,
-  providerModelsLoading,
-  loadProviderModels,
-}: ModelProviderFormDialogProps) {
+export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof useModelProviderForm> }) {
   const {
-    open, saving, setOpen, form, editingAssociation,
+    open, saving, close, form, editing, submit,
     headerFields, appendHeader, removeHeader,
-    showProviderModels, setShowProviderModels, selectedProviderId, sortProviderModels,
+    models, providers, selectedProviderId, providerName,
     peakTerms, setPeakTerms, peakSubmitAttempt,
     autofill, refreshAutofill, adoptCandidate,
   } = editor;
   const { t } = useTranslation(['models', 'common']);
   const returnFocus = useDialogReturnFocus();
+  const provider = providers.find(p => p.ID === selectedProviderId);
+  const choices = useProviderModels(open ? selectedProviderId : 0, provider?.Name);
+  const [showProviderModels, setShowProviderModels] = useState(false);
+  useEffect(() => setShowProviderModels(false), [open, selectedProviderId]);
+
   function selectEntity(name: "model_id" | "provider_id") {
     const isModel = name === "model_id";
     const options = isModel ? models : providers;
@@ -119,7 +144,7 @@ export function ModelProviderFormDialog({
             <FormLabel>{t(isModel ? "association_form.model_label" : "association_form.provider_label")}</FormLabel>
             <Select
               value={isModel || field.value ? String(field.value) : ""}
-              disabled={isModel && !!editingAssociation}
+              disabled={isModel && !!editing}
               onValueChange={(value) => {
                 field.onChange(parseInt(value));
                 if (isModel) return;
@@ -170,16 +195,16 @@ export function ModelProviderFormDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={next => { if (!next) close(); }}>
       <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
-            {editingAssociation ? t('association_form.edit_title') : t('association_form.add_title')}
+            {editing ? t('association_form.edit_title') : t('association_form.add_title')}
           </DialogTitle>
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit))} className="flex min-h-0 flex-1 flex-col gap-3">
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(submit))} className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {selectEntity("model_id")}
@@ -204,9 +229,9 @@ export function ModelProviderFormDialog({
                             setShowProviderModels(true);
                           }}
                         />
-                        {showProviderModels && (providerModelsMap[selectedProviderId] || []).length > 0 && (
+                        {showProviderModels && choices.data.length > 0 && (
                           <div className="inset-menu absolute z-10 mt-1.5 max-h-54 w-full overflow-y-auto rounded-md border bg-popover p-(--frame-pad) text-popover-foreground shadow-sm">
-                            {sortProviderModels(selectedProviderId, field.value || "").map((model) => (
+                            {sortProviderModels(choices.data, field.value).map((model) => (
                               <button
                                 key={model.id}
                                 type="button"
@@ -231,10 +256,10 @@ export function ModelProviderFormDialog({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          onClick={() => loadProviderModels(selectedProviderId, true)}
-                          disabled={!!providerModelsLoading[selectedProviderId]}
+                          onClick={choices.refresh}
+                          disabled={choices.loading}
                         >
-                          {providerModelsLoading[selectedProviderId] ? (
+                          {choices.loading ? (
                             <Spinner className="size-4" />
                           ) : (
                             <RefreshCw className="size-4" />
@@ -266,7 +291,7 @@ export function ModelProviderFormDialog({
                   </FormItem>
                 )}
               />
-              {providers.some(p => p.ID === selectedProviderId && p.Type === CHATGPT_OAUTH_PROVIDER_TYPE) && (
+              {provider?.Type === CHATGPT_OAUTH_PROVIDER_TYPE && (
                 <div className="space-y-3">
                   <FormField control={form.control} name="tier_policy" render={({ field }) => (
                     <FormItem>
@@ -302,7 +327,7 @@ export function ModelProviderFormDialog({
 
               <ModelAutofillPanel
                 state={autofill}
-                canRefresh={!!selectedProviderId && !!form.watch('provider_name')?.trim()}
+                canRefresh={!!selectedProviderId && !!providerName?.trim()}
                 onRefresh={refreshAutofill}
                 onAdopt={adoptCandidate}
               />
@@ -442,13 +467,13 @@ export function ModelProviderFormDialog({
               />
             </div>
 
-            {!editingAssociation && <PrivacyAfterCreate />}
+            {!editing && <PrivacyAfterCreate />}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+              <Button type="button" variant="outline" onClick={close}>
                 {t('association_form.cancel')}
               </Button>
               <Button type="submit" disabled={saving}>
-                {saving ? t('model_form.saving') : editingAssociation ? t('common:actions.update') : t('common:actions.create')}
+                {saving ? t('model_form.saving') : editing ? t('common:actions.update') : t('common:actions.create')}
               </Button>
             </DialogFooter>
           </form>

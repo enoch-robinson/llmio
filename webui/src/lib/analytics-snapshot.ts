@@ -1,4 +1,10 @@
-import { FILTER_FIELDS, observedOptions, type AnalyticsFilter, type RangePreset } from "@/lib/analytics"
+import {
+  dimensionGroups,
+  FILTER_FIELDS,
+  observedOptions,
+  type AnalyticsFilter,
+  type RangePreset,
+} from "@/lib/analytics"
 import type { StatsResult } from "@/lib/api"
 
 /**
@@ -22,14 +28,12 @@ export const ANALYTICS_UNIVERSE_CACHE_LIMIT = 1
 /** 筛选选项只需各维度的分组名，不保留整份未加筛选的结果。 */
 export type FilterUniverseOptions = Omit<AnalyticsFilter, "status">
 
+const optionFields = FILTER_FIELDS.filter((field) => field !== "status")
+
 export function filterUniverseOptions(stats: StatsResult): FilterUniverseOptions {
-  return {
-    provider: observedOptions(stats.byProvider),
-    model: observedOptions(stats.byModel),
-    key: observedOptions(stats.byKey),
-    name: observedOptions(stats.byName),
-    ua: observedOptions(stats.byUa),
-  }
+  return Object.fromEntries(
+    optionFields.map((dim) => [dim, observedOptions(dimensionGroups(stats, dim))])
+  ) as FilterUniverseOptions
 }
 
 export interface AnalyticsScope {

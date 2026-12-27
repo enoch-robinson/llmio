@@ -10,27 +10,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func parseResponsesSSE(t *testing.T, raw string) []gjson.Result {
-	t.Helper()
-	var out []gjson.Result
-	for _, frame := range strings.Split(raw, "\n\n") {
-		payload := ""
-		for _, line := range strings.Split(frame, "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "data:"); ok {
-				payload = strings.TrimSpace(v)
-			}
-		}
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		if !gjson.Valid(payload) {
-			t.Fatalf("invalid SSE payload: %q", payload)
-		}
-		out = append(out, gjson.Parse(payload))
-	}
-	return out
-}
-
 func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 	const (
 		email  = "responses.case@example.org"
@@ -73,7 +52,7 @@ func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 	if strings.Contains(out, Prefix) {
 		t.Fatalf("restored stream still has mask tag: %s", out)
 	}
-	got := parseResponsesSSE(t, out)
+	got := sseFrames(t, out)
 	kinds := make([]string, len(got))
 	for i, root := range got {
 		kinds[i] = root.Get("type").Str
@@ -157,7 +136,7 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		args := argsOf(tag)
 		out, err := run(plan, added, delta(args), delta(" \n\t"), done(args))
 		requireNoError(t, err)
-		frames := parseResponsesSSE(t, out)
+		frames := sseFrames(t, out)
 		want := argsOf(email)
 		got := frames[1].Get("delta").Str + frames[2].Get("delta").Str
 		if len(frames) != 4 || got != want+" \n\t" || frames[3].Get("arguments").Str != want || !gjson.Valid(got) || gjson.Get(got, "address").Str != email {

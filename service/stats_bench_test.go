@@ -12,19 +12,25 @@ import (
 // benchmarkRows 与真机 30 天窗口同一量级（实测约 9 万行，取 ~5 万折中）。
 const benchmarkRows = 50_000
 
+func benchLogs(n int, customize func(*models.ChatLog, int)) []models.ChatLog {
+	base := statsBaseTime()
+	logs := make([]models.ChatLog, n)
+	for i := range logs {
+		logs[i] = logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)
+		customize(&logs[i], i)
+	}
+	return logs
+}
+
 // buildBenchLogs 构造覆盖聚合全分支的合成日志（状态混合、多维度基数、大并列组）。
 func buildBenchLogs(n int) []models.ChatLog {
-	base := statsBaseTime()
-	logs := make([]models.ChatLog, 0, n)
-	for i := 0; i < n; i++ {
-		status := consts.StatusSuccess
+	return benchLogs(n, func(l *models.ChatLog, i int) {
 		switch i % 20 {
 		case 3, 7:
-			status = consts.StatusError
+			l.Status = consts.StatusError
 		case 11:
-			status = consts.StatusRunning
+			l.Status = consts.StatusRunning
 		}
-		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), status)
 		l.ProviderName = fmt.Sprintf("prov-%d", i%5)
 		l.ProviderModel = fmt.Sprintf("model-%d", i%25)
 		l.Name = fmt.Sprintf("alias-%d", i%10)
@@ -35,29 +41,16 @@ func buildBenchLogs(n int) []models.ChatLog {
 		l.ProxyTime = time.Duration(i%900) * time.Millisecond
 		l.FirstChunkTime = time.Duration(i%1500) * time.Millisecond
 		l.Tps = float64(i % 97)
-		l.PromptTokens = int64(200 + i%1000)
-		l.CompletionTokens = int64(100 + i%500)
-		l.TotalTokens = l.PromptTokens + l.CompletionTokens
-		l.PromptTokensDetails.CachedTokens = int64(i % 100)
-		l.InputPrice = 2.5
-		l.CacheReadPrice = 1.25
-		l.OutputPrice = 10
-		l.Currency = "CNY"
-		logs = append(logs, l)
-	}
-	return logs
+		l.Usage = statsUsage(int64(200+i%1000), int64(i%100), int64(100+i%500))
+		setStatsRates(l, 2.5, 1.25, 10)
+	})
 }
 
 // BenchmarkGroupP95 50k 条成功样本挤进同一分组（最坏基数）。
 func BenchmarkGroupP95(b *testing.B) {
-	const n = 50_000
-	base := statsBaseTime()
-	logs := make([]models.ChatLog, 0, n)
-	for i := 0; i < n; i++ {
-		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)
+	logs := benchLogs(benchmarkRows, func(l *models.ChatLog, i int) {
 		l.FirstChunkTime = time.Duration(i%3000) * time.Millisecond
-		logs = append(logs, l)
-	}
+	})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -74,22 +67,15 @@ func BenchmarkGroupP95(b *testing.B) {
 // 用来衡量每个分组无条件预分配满蓄水池（K×8B）的固定内存开销。
 func BenchmarkAggregateHighCardinality(b *testing.B) {
 	const n = 2_000
-	base := statsBaseTime()
-	logs := make([]models.ChatLog, 0, n)
-	for i := 0; i < n; i++ {
-		l := logAt(uint(i+1), base.Add(time.Duration(i)*time.Second), consts.StatusSuccess)
+	logs := benchLogs(n, func(l *models.ChatLog, i int) {
 		l.ProviderName = fmt.Sprintf("prov-%d", i%5)
 		l.ProviderModel = fmt.Sprintf("model-%d", i%500)
 		l.Name = fmt.Sprintf("alias-%d", i)
 		l.UserAgent = fmt.Sprintf("ua-%d", i)
 		l.AuthKeyID = uint(i % 8)
 		l.FirstChunkTime = time.Duration(i%1500) * time.Millisecond
-		l.PromptTokens = int64(200 + i%1000)
-		l.CompletionTokens = int64(100 + i%500)
-		l.TotalTokens = l.PromptTokens + l.CompletionTokens
-		l.Currency = "CNY"
-		logs = append(logs, l)
-	}
+		l.Usage = statsUsage(int64(200+i%1000), 0, int64(100+i%500))
+	})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

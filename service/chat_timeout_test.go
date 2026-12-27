@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,13 +60,55 @@ func protectChat(t *testing.T, before *Before) {
 	requireNoError(t, before.Protect(t.Context(), e.Match(42, before.Model)))
 }
 
+func TestBalanceChatMixedTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		err          error
+		subscription bool
+		fallback     bool
+		next         chatAction
+		route        routeAction
+		attempts     int
+	}{
+		{"dial", &net.OpError{Op: "dial", Err: io.EOF}, false, false, retryChat, removeRoute, 1},
+		{"lost response", &net.OpError{Op: "read", Err: io.EOF}, false, false, stopChat, removeRoute, 1},
+		{"header timeout", errResponseHeaderTimeout, false, false, stopChat, removeRoute, 1},
+		{"local denial", chatgpt.ErrBusy, true, false, rejectLocal, skipRoute, 0},
+		{"denial after Fast POST", chatgpt.ErrBusy, true, true, retryChat, skipRoute, 1},
+		{"admission timeout", errAdmissionTimeout, true, false, stopChat, keepRoute, 0},
+		{"unmarked subscription failure", chatgpt.ErrResponse, true, false, stopChat, keepRoute, 1},
+		{"tier rejected", chatgpt.ErrFastRejected, true, false, retryChat, skipRoute, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &privacy.Plan{Attempts: 1}
+			if tc.fallback {
+				plan.Attempts++ // Fast 派发和标准档预记各一次。
+			}
+			r := chatRequest{Before: &Before{plan: plan}, meta: &ProvidersWithMeta{mixed: true}}
+			a := chatAttempt{chatRequest: &r, subscription: tc.subscription, fallback: tc.fallback}
+			result := a.transportError(t.Context(), tc.err)
+			err := a.advance(result)
+			if result.next != tc.next || result.route != tc.route || plan.Attempts != tc.attempts ||
+				(err != nil) != (tc.next == stopChat) || (r.retry == 1) != (tc.next == retryChat) {
+				t.Fatalf("next=%d route=%d attempts=%d retry=%d err=%v", result.next, result.route, plan.Attempts, r.retry, err)
+			}
+			if tc.subscription && err == nil {
+				err = r.exhausted(t.Context(), a.log, nil)
+			}
+			if tc.subscription && !errors.Is(err, tc.err) {
+				t.Fatalf("lost subscription error: %v", err)
+			}
+		})
+	}
+}
+
 func TestBalanceChatAPIHeaderCancellation(t *testing.T) {
 	setupBalanceTestDB(t)
 	const proxy = "http://api-cancel.test.invalid"
 	client := providers.GetClient(proxy)
 	old := client.Transport
 	defer func() { client.Transport = old }()
-	before := Before{Model: "test-model", raw: []byte(balanceTestBody)}
+	before := relayInput()
 	meta := relayTestMeta("https://example.invalid")
 	meta.Breaker = true
 	p := meta.ProviderMap[1]

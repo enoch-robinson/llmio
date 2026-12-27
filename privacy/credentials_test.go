@@ -342,31 +342,16 @@ func TestPrivacyExplicitAPIKeyValues(t *testing.T) {
 
 func TestAuthorizationValuePropagation(t *testing.T) {
 	for _, scheme := range []string{"Bearer", "Basic", "ApiKey"} {
-		const value = "ZGVtbzpvbmx5"
-		header := scheme + " " + value
-		raw := `{"before":"` + value + `","headers":{"Authorization":"` + header + `"},"after":"copy ` + value + `"}`
-		p := engineFor(t, policy()).Match(1, "m")
-		out := inspect(t, p, raw)
-		if bytes.Contains(out, []byte(value)) || p.copies[header].tag == "" || p.copies[value].tag == "" {
-			t.Errorf("%s: missing protection for header or copy", scheme)
-		}
-		if p.values[p.copies[value].tag].Kind != "MIXED" {
-			t.Error("propagated copy acquired single-category permission")
-		}
-		checked, err := p.Recheck(t.Context(), []byte(`{"result":"`+value+`"}`), "", 1, "m")
-		if err != nil || bytes.Contains(checked, []byte(value)) {
-			t.Errorf("%s: copy visible on recheck: %v", scheme, err)
-		}
-		cfg := policy()
-		cfg.Mode = "observe"
-		if string(inspect(t, engineFor(t, cfg).Match(1, "m"), raw)) != raw {
-			t.Error("observe altered a copy")
-		}
-		cfg = policy()
-		cfg.Actions = map[string]Action{"SECRET": {Action: "warn"}, "TOKEN": {Action: "warn"}, "API_KEY": {Action: "warn"}}
-		if string(inspect(t, engineFor(t, cfg).Match(1, "m"), raw)) != raw {
-			t.Error("warning altered a copy")
-		}
+		t.Run(scheme, func(t *testing.T) {
+			const value = "ZGVtbzpvbmx5"
+			header := scheme + " " + value
+			raw := `{"before":"` + value + `","headers":{"Authorization":"` + header + `"},"after":"copy ` + value + `"}`
+			kind := "TOKEN"
+			if scheme == "ApiKey" {
+				kind = "API_KEY"
+			}
+			checkAuthorizationCopies(t, raw, header, value, kind, "result")
+		})
 	}
 }
 

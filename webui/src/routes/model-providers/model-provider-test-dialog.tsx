@@ -42,7 +42,8 @@ type ModelProviderTestDialogProps = {
 };
 
 export function ModelProviderTestDialog({ testing, supportsReactTest }: ModelProviderTestDialogProps) {
-  const { closeTestDialog, testType, setTestType, selectedTestId, testResults, reactTestResult, executeTest } = testing;
+  const { closeTestDialog, testType, setTestType, selectedTestId, connectivity, reactTestResult, executeTest } = testing;
+  const loading = testType === "connectivity" ? connectivity?.loading : reactTestResult.loading;
   const { t } = useTranslation('models');
   const returnFocus = useDialogReturnFocus();
 
@@ -89,21 +90,21 @@ export function ModelProviderTestDialog({ testing, supportsReactTest }: ModelPro
 
         {testType === "connectivity" && (
           <div className="min-h-12 min-w-0 overflow-y-auto [overflow-wrap:anywhere]">
-            {selectedTestId && testResults[selectedTestId]?.loading ? (
+            {connectivity?.loading ? (
               <TestingIndicator label={t('test_dialog.testing')} />
-            ) : selectedTestId && testResults[selectedTestId] ? (
-              testResults[selectedTestId].result?.error ? (
+            ) : connectivity ? (
+              connectivity.result?.error ? (
                 <div className="inset-surface rounded-md border border-destructive/40 bg-destructive/10 p-3">
                   <p className="text-xs text-destructive uppercase tracking-wide mb-1">{t('test_dialog.error_title')}</p>
                   <div className="text-destructive whitespace-pre-wrap break-all text-sm max-w-full">
-                    {formatErrorText(testResults[selectedTestId].result?.error)}
+                    {formatErrorText(connectivity.result.error)}
                   </div>
                 </div>
               ) : (
                 <div className="inset-surface rounded-md border border-status-good/40 bg-status-good/5 p-3 text-status-good-ink">
                   <p>{t('test_dialog.test_success')}</p>
-                  {testResults[selectedTestId].result?.message && (
-                    <p className="mt-1.5 whitespace-pre-wrap">{testResults[selectedTestId].result.message}</p>
+                  {connectivity.result?.message && (
+                    <p className="mt-1.5 whitespace-pre-wrap">{connectivity.result.message}</p>
                   )}
                 </div>
               )
@@ -155,15 +156,8 @@ export function ModelProviderTestDialog({ testing, supportsReactTest }: ModelPro
           <Button variant="outline" onClick={closeTestDialog}>
             {t('test_dialog.close')}
           </Button>
-          <Button
-            onClick={executeTest}
-            disabled={testType === "connectivity"
-              ? (selectedTestId ? testResults[selectedTestId]?.loading : false)
-              : reactTestResult.loading}
-          >
-            {testType === "connectivity"
-              ? (selectedTestId && testResults[selectedTestId]?.loading ? t('test_dialog.testing') : t('test_dialog.execute'))
-              : (reactTestResult.loading ? t('test_dialog.testing') : t('test_dialog.execute'))}
+          <Button onClick={executeTest} disabled={loading}>
+            {loading ? t('test_dialog.testing') : t('test_dialog.execute')}
           </Button>
         </DialogFooter>
       </DialogContent>

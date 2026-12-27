@@ -1,4 +1,4 @@
-import { Fragment } from "react"
+import { Fragment, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { ArrowDown, ArrowUp, ArrowUpRight, ChevronsUpDown } from "lucide-react"
@@ -53,33 +53,113 @@ import type { ErrorGroup, GroupStat, LatencyStat, StatsResult, StatsLogRow } fro
 /** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
 const DASH = "—"
 
-/** 成功率的分母是 success + error（不含在途），无分母时返回占位。 */
-function formatSuccessRate(g: Pick<GroupStat, "success" | "error" | "successRate">): string {
-  return g.success + g.error > 0 ? formatPercent(g.successRate) : DASH
+type GroupMetric = ModelSortKey | "cacheHitRate" | "avgProxyMs"
+
+/** 下钻表的字段顺序和对应的翻译键。模型表直接使用 MODEL_SORT_KEYS。 */
+const BREAKDOWN_LABELS = {
+  total: "total",
+  successRate: "success_rate",
+  avgTps: "avg_tps",
+  maxTps: "max_tps",
+  avgFirstChunkMs: "avg_first_chunk",
+  p95FirstChunkMs: "p95_first_chunk",
+  cacheHitRate: "cache_hit",
+  totalTokens: "tokens",
+  retries: "retries",
+  avgProxyMs: "avg_proxy",
+} as const satisfies Record<Exclude<GroupMetric, "cost">, string>
+
+const breakdownKeys = Object.keys(BREAKDOWN_LABELS) as (keyof typeof BREAKDOWN_LABELS)[]
+
+/** 展示按分母判断是否缺样本。排序对 0 的处理独立，见 isMissingModelMetric。 */
+function groupReading(g: GroupStat, key: GroupMetric, kpi: StatsResult["kpi"], tps: (value: number) => string) {
+  switch (key) {
+    case "successRate":
+      return g.success + g.error > 0 ? formatPercent(g.successRate) : DASH
+    case "cacheHitRate":
+      return g.prompt > 0 ? formatPercent(g.cacheHitRate) : DASH
+    case "avgTps":
+    case "maxTps":
+      return g.success > 0 ? tps(g[key]) : DASH
+    case "avgFirstChunkMs":
+    case "p95FirstChunkMs":
+    case "avgProxyMs":
+      return g.success > 0 ? formatDurationMs(g[key]) : DASH
+    case "cost":
+      return kpi.mixedCurrency === true ? DASH : formatCost(g.cost, kpi.currency)
+    default:
+      return formatNumber(g[key])
+  }
 }
 
-function performanceCells(g: GroupStat, tps: (value: number) => string) {
-  // 延迟/吞吐只在成功请求上统计；无成功样本时是"不适用"，不是 0
-  const hasSuccess = g.success > 0
+/** 平铺表只有一个无标题区段。联合维度保持组头顺序，排序只作用于组内。 */
+function GroupTable({ kpi, nameColumn, sections, renderName, sorting }: {
+  kpi: StatsResult["kpi"]
+  nameColumn: string
+  sections: { header?: string; rows: GroupStat[] }[]
+  renderName: (group: GroupStat) => ReactNode
+  sorting?: { sort: ModelSort; onSort: (key: ModelSortKey) => void }
+}) {
+  const { t } = useTranslation("analytics")
+  const mixed = kpi.mixedCurrency === true
+  const sort = mixed && sorting?.sort.key === "cost" ? DEFAULT_MODEL_SORT : sorting?.sort
+  const keys = sorting ? MODEL_SORT_KEYS : breakdownKeys
+  const tps = sorting ? formatTps : (value: number) => value.toFixed(1)
   return (
-    <>
-      <TableCell className="reading text-right">{formatNumber(g.total)}</TableCell>
-      <TableCell className="reading text-right">{formatSuccessRate(g)}</TableCell>
-      <TableCell className="reading text-right">{hasSuccess ? tps(g.avgTps) : DASH}</TableCell>
-      <TableCell className="reading text-right">{hasSuccess ? tps(g.maxTps) : DASH}</TableCell>
-      <TableCell className="reading text-right">
-        {hasSuccess ? formatDurationMs(g.avgFirstChunkMs) : DASH}
-      </TableCell>
-      <TableCell className="reading text-right">
-        {hasSuccess ? formatDurationMs(g.p95FirstChunkMs) : DASH}
-      </TableCell>
-    </>
+    <div className="overflow-x-auto">
+      <Table className={sorting ? "min-w-[920px]" : "min-w-[960px]"}>
+        <TableHeader>
+          <TableRow>
+            <TableHead>{nameColumn}</TableHead>
+            {sorting && sort ? MODEL_SORT_KEYS.map((key) => (
+              <SortableHead
+                key={key}
+                column={key}
+                sort={sort}
+                onSort={sorting.onSort}
+                disabled={mixed && key === "cost"}
+              />
+            )) : breakdownKeys.map((key) => (
+              <TableHead key={key} className="text-right">
+                {t(`breakdown.columns.${BREAKDOWN_LABELS[key]}`)}
+              </TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {sections.map(({ header, rows }) => (
+            <Fragment key={header ?? ""}>
+              {header !== undefined && (
+                <TableRow className="bg-muted/50 hover:bg-muted/50">
+                  <TableHead scope="rowgroup" colSpan={keys.length + 1} className="max-w-[220px] font-medium">
+                    <span className="block truncate" title={header}>{header}</span>
+                  </TableHead>
+                </TableRow>
+              )}
+              {(sort ? sortModelGroups(rows, sort) : rows).map((g) => (
+                <TableRow key={g.name}>
+                  <TableCell className="max-w-[220px]">{renderName(g)}</TableCell>
+                  {keys.map((key) => (
+                    <TableCell
+                      key={key}
+                      className="reading text-right"
+                      title={!sorting && key === "totalTokens" ? t("breakdown.columns.tokens_title", {
+                        prompt: formatNumber(g.prompt),
+                        completion: formatNumber(g.completion),
+                      }) : undefined}
+                    >
+                      {groupReading(g, key, kpi, tps)}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </Fragment>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
   )
 }
-
-// ---------------------------------------------------------------------------
-// 下钻
-// ---------------------------------------------------------------------------
 
 function DimensionPicker<D extends string>({ section, dimensions, value, onChange }: {
   section: "breakdown" | "models"
@@ -108,29 +188,7 @@ function DimensionPicker<D extends string>({ section, dimensions, value, onChang
   )
 }
 
-const BREAKDOWN_METRICS = [
-  "total",
-  "success_rate",
-  "avg_tps",
-  "max_tps",
-  "avg_first_chunk",
-  "p95_first_chunk",
-  "cache_hit",
-  "tokens",
-  "retries",
-  "avg_proxy",
-] as const
-
-/**
- * 五维下钻表。
- *
- * 五个维度共用一张表：列定义、排序、空值处理对五者完全相同，差别只有
- * "取哪个数组"（见 lib 里的 `dimensionGroups`）。写成一份而不是五份，
- * 是为了让"加一个维度"和"改一列"都只发生在一个地方。
- *
- * 点行首的名称即把该值加进筛选——这就是"下钻"的字面含义，也是这一页
- * 从聚合数字走到具体请求的入口。再次点击取消。
- */
+/** 下钻表保留服务端顺序，点行名切换对应的筛选值。 */
 export function BreakdownView({
   stats,
   dimension,
@@ -147,6 +205,25 @@ export function BreakdownView({
   const { t } = useTranslation("analytics")
   const groups = dimensionGroups(stats, dimension)
   const selected = dimensionFilterValues(filter, dimension)
+
+  function renderName({ name }: GroupStat) {
+    const active = selected.includes(name)
+    return (
+      <button
+        type="button"
+        onClick={() => onToggleValue(dimension, name)}
+        aria-pressed={active}
+        title={t(active ? "breakdown.filter_off" : "breakdown.filter_on", { value: name })}
+        className={
+          active
+            ? "block w-full truncate rounded-sm bg-primary px-1.5 py-0.5 text-left text-primary-foreground"
+            : "block w-full truncate rounded-sm px-1.5 py-0.5 text-left hover:bg-accent"
+        }
+      >
+        {dimension === "ua" ? shortenLabel(name) : name}
+      </button>
+    )
+  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -166,69 +243,12 @@ export function BreakdownView({
             {t("breakdown.empty")}
           </p>
         ) : (
-          // 十一列在窄屏上放不下，横向滚动而不是砍列：砍掉的列往往是
-          // 用户正在找的那一列，而横向滚动至少保证信息都在
-          <div className="overflow-x-auto">
-            <Table className="min-w-[960px]">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("breakdown.columns.name")}</TableHead>
-                  {BREAKDOWN_METRICS.map((column) => (
-                    <TableHead key={column} className="text-right">
-                      {t(`breakdown.columns.${column}`)}
-                    </TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {groups.map((g) => {
-                  const isSelected = selected.includes(g.name)
-                  const shown = dimension === "ua" ? shortenLabel(g.name) : g.name
-                  return (
-                    <TableRow key={g.name}>
-                      <TableCell className="max-w-[220px]">
-                        <button
-                          type="button"
-                          onClick={() => onToggleValue(dimension, g.name)}
-                          aria-pressed={isSelected}
-                          title={t(
-                            isSelected ? "breakdown.filter_off" : "breakdown.filter_on",
-                            { value: g.name }
-                          )}
-                          className={
-                            isSelected
-                              ? "block w-full truncate rounded-sm bg-primary px-1.5 py-0.5 text-left text-primary-foreground"
-                              : "block w-full truncate rounded-sm px-1.5 py-0.5 text-left hover:bg-accent"
-                          }
-                        >
-                          {shown}
-                        </button>
-                      </TableCell>
-                      {performanceCells(g, (value) => value.toFixed(1))}
-                      {/* 缓存命中率的分母是 prompt（后端口径），因此列名用"缓存命中"
-                          而不是"缓存率"——它说的是输入的哪一部分来自缓存 */}
-                      <TableCell className="reading text-right">
-                        {g.prompt > 0 ? formatPercent(g.cacheHitRate) : DASH}
-                      </TableCell>
-                      <TableCell
-                        className="reading text-right"
-                        title={t("breakdown.columns.tokens_title", {
-                          prompt: formatNumber(g.prompt),
-                          completion: formatNumber(g.completion),
-                        })}
-                      >
-                        {formatNumber(g.totalTokens)}
-                      </TableCell>
-                      <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
-                      <TableCell className="reading text-right">
-                        {g.success > 0 ? formatDurationMs(g.avgProxyMs) : DASH}
-                      </TableCell>
-                    </TableRow>
-                  )
-                })}
-              </TableBody>
-            </Table>
-          </div>
+          <GroupTable
+            kpi={stats.kpi}
+            nameColumn={t("breakdown.columns.name")}
+            sections={[{ rows: groups }]}
+            renderName={renderName}
+          />
         )}
       </Panel>
     </div>
@@ -345,6 +365,7 @@ export function Board({
         <ul className="space-y-1.5">
           {rows.map((r) => {
             const names = statsRowNames(r)
+            const reading = metric(r)
             // 别名与上游模型名不同时补在模型名后面；括号即"同一件事的两个名字"
             const alias = names.requestName ? `（${names.requestName}）` : ""
             return (
@@ -358,8 +379,8 @@ export function Board({
                     {alias ? <span className="text-muted-foreground">{alias}</span> : null}
                     <span className="text-muted-foreground"> · {r.provider}</span>
                   </span>
-                  <span className="reading min-w-0 shrink truncate" title={metric(r)}>
-                    {metric(r)}
+                  <span className="reading min-w-0 shrink truncate" title={reading}>
+                    {reading}
                   </span>
                 </Link>
               </li>
@@ -530,19 +551,14 @@ function sharePercent(count: number, total: number): string {
 // 模型性能
 // ---------------------------------------------------------------------------
 
-/**
- * 模型性能视图。
- *
- * 与"下钻"里的模型维度不重复：那张表是把模型当作一个分组数**计数**，
- * 这张表回答的是"哪个慢、哪个贵、哪个在重试"——列按性能口径挑，
- * 且可按任意一列排序。数字全部取自服务端算好的 `GroupStat`
- * （均值只统计成功请求、p95 为最近秩），前端只排序与呈现，不重新聚合。
- *
- * 成本列必须带上 `kpi.currency`：`formatCost` 没有默认币种，漏传会把金额
- * 显示成没有符号的裸数字，读者分不清是美元还是人民币。混币时各行 cost
- * 仍保留 API 兼容的原始数值，但不是可用金额，也不是被置 0：整列显示占位符，
- * 并禁用成本列排序；若当前排序状态仍是成本排序则回落默认排序。
- */
+/** 联合维度的行名取自分量字段，兼容缺少分量的历史结果。 */
+const modelLayouts = {
+  model: { name: "name", note: "models.note_model", group: null },
+  provider: { name: "provider", note: "models.note", group: null },
+  modelProvider: { name: "provider", note: "models.note_joint", group: groupByRequestName },
+  providerModel: { name: "model", note: "models.note_joint_provider_model", group: groupByProvider },
+} as const
+
 export function ModelsView({
   stats,
   sort,
@@ -558,133 +574,38 @@ export function ModelsView({
 }) {
   const { t } = useTranslation("analytics")
   const groups = modelDimensionGroups(stats, dimension)
-  const currency = stats.kpi.currency
-  const mixedCurrency = stats.kpi.mixedCurrency === true
-  // 混币时成本不是可用金额：不能按成本排序；已有状态若停在成本列，回落默认排序
-  const effectiveSort =
-    mixedCurrency && sort.key === "cost" ? DEFAULT_MODEL_SORT : sort
-  const picker = (
-    <DimensionPicker
-      section="models"
-      dimensions={MODEL_DIMENSIONS}
-      value={dimension}
-      onChange={onDimension}
-    />
-  )
-
-  // 空态与整页的"没有请求"分开：整页空态说的是"窗口内没有请求"，
-  // 而这里是"窗口内有请求、但所选维度没有数据"，两句话不能被读成同一件事，
-  // 更不该被读成"加载失败"。切换器在空态里也要留着，否则切进去就出不来了。
-  if (groups.length === 0) {
+  const layout = modelLayouts[dimension]
+  const empty = groups.length === 0
+  function renderName(g: GroupStat) {
+    const label = layout.group ? g[layout.name] ?? g.name : g.name
     return (
-      <Panel title={t("models.title")}>
-        <div className="mb-3">{picker}</div>
-        <p className="py-8 text-center text-sm text-muted-foreground">{t("models.empty")}</p>
-      </Panel>
-    )
-  }
-
-  const joint = dimension === "providerModel"
-    ? groupByProvider(groups)
-    : dimension === "modelProvider" ? groupByRequestName(groups) : null
-  const providerRows = dimension === "provider" || dimension === "modelProvider"
-  const nameColumn = t(providerRows ? "models.columns.provider" : "models.columns.name")
-
-  /**
-   * 一行读数。首列的文字由调用方给：联合维度里它是行那一侧的名字。
-   * `sub` 标记联合维度的成员行：比组头缩进两个汉字宽，层级一眼可读——
-   * 组头与成员行都是同一列的文字，不缩进的话谁属于谁只能靠背景色猜。
-   */
-  const row = (g: GroupStat, label: string, sub = false) => {
-    return (
-      <TableRow key={g.name}>
-        <TableCell className="max-w-[220px]">
-          <span className={`block truncate${sub ? " pl-8" : ""}`} title={label}>
-            {label}
-          </span>
-        </TableCell>
-        {performanceCells(g, formatTps)}
-        <TableCell className="reading text-right">{formatNumber(g.retries)}</TableCell>
-        <TableCell className="reading text-right">
-          {mixedCurrency ? DASH : formatCost(g.cost, currency)}
-        </TableCell>
-        <TableCell className="reading text-right">{formatNumber(g.totalTokens)}</TableCell>
-      </TableRow>
+      <span className={`block truncate${layout.group ? " pl-8" : ""}`} title={label}>
+        {label}
+      </span>
     )
   }
 
   return (
-    <Panel
-      title={t("models.title")}
-      // 联合维度的排序语义与另外两维不同（组内排序），得说出来
-      // 模型维多一句术语说明：模型是上游模型名，请求名是客户端写的名字
-      note={t(
-        dimension === "modelProvider"
-          ? "models.note_joint"
-          : dimension === "providerModel"
-            ? "models.note_joint_provider_model"
-            : dimension === "model"
-              ? "models.note_model"
-              : "models.note"
-      )}
-    >
-      <div className="mb-3">{picker}</div>
-      {/* 十列在窄屏放不下：横向滚动而不是砍列，砍掉的往往是用户要找的那列 */}
-      <div className="overflow-x-auto">
-        <Table className="min-w-[920px]">
-          <TableHeader>
-            <TableRow>
-              <TableHead>{nameColumn}</TableHead>
-              {MODEL_SORT_KEYS.map((key) => (
-                <SortableHead
-                  key={key}
-                  column={key}
-                  sort={effectiveSort}
-                  onSort={onSort}
-                  disabled={mixedCurrency && key === "cost"}
-                />
-              ))}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {/*
-              联合维度按组头归组渲染：组头一行放请求名（或提供商名），
-              底下是它的各行读数。平铺也能看，但同属一组的行会被别的组隔开
-              ——要"对比"就得先把它们挪到一起。
-
-              组头用 th + scope="rowgroup" 而不是普通单元格加粗：读屏时
-              底下每一行才会被读成"属于某个组"，否则那一列只剩
-              孤零零的行名，读不出它在跟谁比。
-            */}
-            {!joint ? (
-              sortModelGroups(groups, effectiveSort).map((g) => row(g, g.name))
-            ) : (
-              joint.map((grp) => (
-                <Fragment key={grp.header}>
-                  <TableRow className="bg-muted/50 hover:bg-muted/50">
-                    <TableHead
-                      scope="rowgroup"
-                      colSpan={MODEL_SORT_KEYS.length + 1}
-                      className="max-w-[220px] font-medium"
-                    >
-                      <span className="block truncate" title={grp.header}>
-                        {grp.header}
-                      </span>
-                    </TableHead>
-                  </TableRow>
-                  {sortModelGroups(grp.rows, effectiveSort).map((g) =>
-                    row(
-                      g,
-                      (providerRows ? g.provider : g.model) ?? g.name,
-                      true
-                    )
-                  )}
-                </Fragment>
-              ))
-            )}
-          </TableBody>
-        </Table>
+    <Panel title={t("models.title")} note={empty ? undefined : t(layout.note)}>
+      <div className="mb-3">
+        <DimensionPicker
+          section="models"
+          dimensions={MODEL_DIMENSIONS}
+          value={dimension}
+          onChange={onDimension}
+        />
       </div>
+      {empty ? (
+        <p className="py-8 text-center text-sm text-muted-foreground">{t("models.empty")}</p>
+      ) : (
+        <GroupTable
+          kpi={stats.kpi}
+          nameColumn={t(layout.name === "provider" ? "models.columns.provider" : "models.columns.name")}
+          sections={layout.group?.(groups) ?? [{ rows: groups }]}
+          renderName={renderName}
+          sorting={{ sort, onSort }}
+        />
+      )}
     </Panel>
   )
 }

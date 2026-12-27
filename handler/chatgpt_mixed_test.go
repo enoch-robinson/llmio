@@ -82,8 +82,12 @@ func updateMixedRoute(t *testing.T, row any, field string, value any) {
 }
 
 func testMixedGateway(t *testing.T, router http.Handler, request func(string, string, string, any) *httptest.ResponseRecorder, planID uint, restricted string, tiers *[]string, event *string) {
+	type paidReply struct {
+		status int
+		body   string
+	}
 	var paidCalls atomic.Int32
-	var failure atomic.Int32
+	var failure atomic.Pointer[paidReply]
 	var expectStandard, expectStream atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paidCalls.Add(1)
@@ -114,46 +118,23 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 				io.WriteString(w, `{"error":{"message":["Unrecognized request argument supplied: top_k","fix it"]}}`)
 				return
 			}
-			switch failure.Load() {
-			case 1:
-				w.WriteHeader(503)
-				io.WriteString(w, `{"error":{"code":"server_error"},"choices":[{"message":{"content":"partial"}}],"usage":{"total_tokens":5}}`)
-				return
-			case 2:
-				io.WriteString(w, `{"choices":[{"message":{"content":"matched text"}}],"usage":{"total_tokens":5}}`)
-				return
-			case 3:
+			reply := failure.Load()
+			switch {
+			case reply.status == 0:
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
 					return
 				}
 				conn.Close() // accepted the POST but lost the response
-				return
-			case 4:
+			case reply.status == http.StatusTemporaryRedirect:
 				http.Redirect(w, r, "/already-processed", http.StatusTemporaryRedirect)
-				return
-			case 5:
-				w.WriteHeader(504)
-				return
-			case 6:
-				w.WriteHeader(429)
-				io.WriteString(w, `{"error":{"code":"rate_limit_exceeded"}}`)
-				return
-			case 7:
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			case 8:
-				w.WriteHeader(502)
-				io.WriteString(w, `{"error":{"type":"upstream_error","message":"ChatGPT upstream response failed"}}`)
-				return
-			case 9:
-				w.WriteHeader(http.StatusNotFound)
-				io.WriteString(w, `{"error":{"code":"model_not_found","message":"paid model missing"}}`)
-				return
+			case reply.status == http.StatusTooManyRequests && reply.body == "":
+				http.Error(w, "Too Many Requests", reply.status)
+			default:
+				w.WriteHeader(reply.status)
+				io.WriteString(w, reply.body)
 			}
-			w.WriteHeader(503)
-			io.WriteString(w, mixedUnavailable)
 		case "/responses":
 			if body["max_output_tokens"] != float64(23) || body["input"] != "hello" || body["store"] != true {
 				t.Error("subscription rewrites leaked into ordinary Responses request")
@@ -238,16 +219,25 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	// Keep PreferDirect at its default with a native ordinary API in each direction.
 	*event = ""
 	chat := gin.H{"model": model.Name, "messages": []gin.H{{"role": "user", "content": "hello"}}, "max_tokens": 17, "stream": false, "service_tier": "priority"}
+	failure.Store(&paidReply{503, mixedUnavailable})
 	check("/v1/chat/completions", key.Key, chat, 200, `"choices"`, 1, 1)
-	for _, mode := range []int32{1, 2, 3, 4, 5, 8} {
-		failure.Store(mode)
+	partial := paidReply{503, `{"error":{"code":"server_error"},"choices":[{"message":{"content":"partial"}}],"usage":{"total_tokens":5}}`}
+	for _, reply := range []paidReply{
+		partial,
+		{200, `{"choices":[{"message":{"content":"matched text"}}],"usage":{"total_tokens":5}}`},
+		{0, ""},
+		{504, ""},
+		{502, `{"error":{"type":"upstream_error","message":"ChatGPT upstream response failed"}}`},
+		{http.StatusTemporaryRedirect, ""},
+	} {
+		failure.Store(&reply)
 		check("/v1/chat/completions", key.Key, chat, 502, "", 1, 0)
 	}
-	failure.Store(4)
+	failure.Store(&paidReply{http.StatusTemporaryRedirect, ""})
 	check("/v1/chat/completions", "administrator", chat, 502, "", 1, 0)
 	// A definite 400 supports same-route parameter healing. The second
 	// response contains output and must still stop before switching channels.
-	failure.Store(1)
+	failure.Store(&partial)
 	for _, k := range []int{7, 8} {
 		chat["top_k"] = k
 		check("/v1/chat/completions", key.Key, chat, 502, "", 2, 0)
@@ -255,12 +245,12 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	delete(chat, "top_k")
 	// The existing ordinary API policy reduces weight on 429; the primary
 	// is still in the pool and must not be replaced by a backup.
-	for _, mode := range []int32{6, 7} {
-		failure.Store(mode)
+	for _, body := range []string{`{"error":{"code":"rate_limit_exceeded"}}`, ""} {
+		failure.Store(&paidReply{429, body})
 		check("/v1/chat/completions", key.Key, chat, 429, "", 2, 0)
 	}
 
-	failure.Store(9)
+	failure.Store(&paidReply{404, `{"error":{"code":"model_not_found","message":"paid model missing"}}`})
 	updateMixedRoute(t, &plan, "tier_policy", "standard")
 	check("/v1/chat/completions", key.Key, chat, 404, "paid model missing", 1, 0)
 	requireNoError(t, models.DB.Model(&plan).Update("tier_policy", "client").Error)

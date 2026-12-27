@@ -1,7 +1,7 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -21,6 +21,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { useResource } from "@/lib/use-resource"
 import { STATUS_VALUES, logDetailPath } from "@/lib/analytics"
 import { readAnalysisState } from "@/lib/analysis-navigation"
 import {
@@ -32,7 +33,6 @@ import {
   getProviderTemplates,
   getProviders,
   type ChatLog,
-  type LogsResponse,
 } from "@/lib/api"
 import { MAX_COMPARE } from "@/lib/compare"
 import { compactNumber, formatFull } from "@/lib/format"
@@ -67,13 +67,6 @@ import { cn } from "@/lib/utils"
 
 /** 自动刷新档位（秒）。0 表示关闭。 */
 const LOGS_REFRESH_SECONDS = [0, 5, 10, 30, 60]
-
-interface LogsState {
-  result: LogsResponse | null
-  queryKey: string | null
-  loading: boolean
-  error: string | null
-}
 
 function namedOption(value: string): FilterOption {
   return { value, label: value }
@@ -116,15 +109,6 @@ export default function LogsPage() {
   const analysis = useMemo(() => readAnalysisState(location.state), [location.state])
 
   const options = useLogOptions(!analysis)
-  const [pageState, setPageState] = useState<LogsState>({
-    result: null,
-    queryKey: null,
-    loading: true,
-    error: null,
-  })
-  const { result, loading, error: loadError } = pageState
-  const { data: logs = [], total = 0, inflight_total: inflightTotal, pages = 0 } = result ?? {}
-  const requestIdRef = useRef(0)
 
   // 筛选与分页状态同步到 URL，浏览器返回时自动恢复，链接也可分享
   const [searchParams, setSearchParams] = useSearchParams()
@@ -233,31 +217,19 @@ export default function LogsPage() {
     () => JSON.stringify([page, pageSize, logsFilters]),
     [page, pageSize, logsFilters]
   )
-  const fetchLogs = useCallback(async (silent = false) => {
-    const requestId = ++requestIdRef.current
-    if (!silent) setPageState((prev) => ({ ...prev, loading: true }))
-    try {
+  const load = useMemo(() => ({
+    withSignal: async (signal: AbortSignal) => {
       const result = await getLogs(page, pageSize, logsFilters)
-      if (requestIdRef.current !== requestId) return
-      setPageState({ result, queryKey, loading: false, error: null })
-      setDetailLog((current) => current && (result.data.find((log) => log.ID === current.ID) ?? current))
-    } catch (err) {
-      if (requestIdRef.current !== requestId) return
-      const message = err instanceof Error ? err.message : String(err)
-      setPageState((prev) => ({ ...prev, loading: false, error: silent ? prev.error : message }))
-    }
-  }, [page, pageSize, logsFilters, queryKey])
-
-  useEffect(() => {
-    void fetchLogs()
-    return () => {
-      requestIdRef.current += 1
-    }
-  }, [fetchLogs])
-
-  useAutoRefresh(refreshSec, () => void fetchLogs(true))
-
-  const isCurrentPage = pageState.queryKey === queryKey && loadError === null
+      if (!signal.aborted) {
+        setDetailLog(current => current && (result.data.find(log => log.ID === current.ID) ?? current))
+      }
+      return { ...result, queryKey }
+    },
+  }), [page, pageSize, logsFilters, queryKey])
+  const { data: result, loading, error: loadError, stale, retry, poll } = useResource(load, { keep: "always" })
+  useAutoRefresh(refreshSec, poll)
+  const { data: logs = [], total = 0, inflight_total: inflightTotal, pages = 0 } = result ?? {}
+  const isCurrentPage = result?.queryKey === queryKey && !stale
   const freshLogs = isCurrentPage ? logs : []
   const emptyPage = !loading && logs.length === 0
   const runningShown = freshLogs.filter((log) => log.Status === "running").length
@@ -294,7 +266,7 @@ export default function LogsPage() {
       setCleanPhase("closed")
       if (result.deleted_count > 0) setSelected(new Map())
       if (page > 1 && result.deleted_count > 0) patchParams({ page: 1 })
-      else void fetchLogs()
+      else retry()
     } catch {
       setCleanPhase("failed")
     }
@@ -510,7 +482,7 @@ export default function LogsPage() {
           )}
 
           <Button
-            onClick={() => void fetchLogs()}
+            onClick={retry}
             variant="outline"
             size="icon"
             className="size-(--control-sm)"
@@ -543,7 +515,7 @@ export default function LogsPage() {
           <span className="reading min-w-0 flex-1 truncate text-xs text-muted-foreground" title={loadError}>
             {loadError}
           </span>
-          <Button variant="outline" size="sm" onClick={() => void fetchLogs()}>
+          <Button variant="outline" size="sm" onClick={retry}>
             {t("retry")}
           </Button>
         </div>
@@ -689,7 +661,7 @@ export default function LogsPage() {
               title={t("error.load")}
               message={loadError}
               retryLabel={t("retry")}
-              onRetry={() => void fetchLogs()}
+              onRetry={retry}
             />
           )}
           {emptyPage && !loadError && (

@@ -2,7 +2,7 @@ import { PageContainer, PageHeader } from "@/components/page"
 import { BatchPrivacy } from "@/components/privacy-setup"
 import { CreatedPrivacy } from "@/components/privacy-button"
 import type { Scope } from "@/lib/privacy"
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -17,9 +17,8 @@ import {
   deleteModel,
   getModelsWithCounts,
   getProviders,
-  getProviderModels
 } from "@/lib/api";
-import type { ModelSummary, Provider, ProviderModel } from "@/lib/api";
+import type { ModelSummary, Provider } from "@/lib/api";
 import { toast } from "sonner";
 import { ArrowLeft, Search } from "lucide-react";
 import { useAssociations } from "@/routes/model-providers/use-associations";
@@ -72,8 +71,6 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
   const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['models', 'common']);
   const [models, setModels] = useState(initialModels);
-  const [providerModelsMap, setProviderModelsMap] = useState<Record<number, ProviderModel[]>>({});
-  const [providerModelsLoading, setProviderModelsLoading] = useState<Record<number, boolean>>({});
   const [searchParams, setSearchParams] = useSearchParams();
   const [selectedProviderType, setSelectedProviderType] = useState<string>("all");
   const [providerSearchInput, setProviderSearchInput] = useState("");
@@ -105,27 +102,6 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
   const hasModelOverviewFilter =
     modelSearchTerm.length > 0 || modelStrategyFilter !== "all";
 
-  const loadProviderModels = useCallback(async (providerId: number, force = false) => {
-    if (!providerId) return;
-    if (!force && providerModelsMap[providerId]) return;
-
-    setProviderModelsLoading((prev) => ({ ...prev, [providerId]: true }));
-    try {
-      const data = await getProviderModels(providerId);
-      setProviderModelsMap((prev) => ({ ...prev, [providerId]: data }));
-    } catch (err) {
-      const name = providers.find(p => p.ID === providerId)?.Name ?? providerId;
-      toast.warning(t("toast.provider_models_failed", { name, message: messageOf(err) }));
-      setProviderModelsMap((prev) => ({ ...prev, [providerId]: [] }));
-    } finally {
-      setProviderModelsLoading((prev) => {
-        const next = { ...prev };
-        delete next[providerId];
-        return next;
-      });
-    }
-  }, [providerModelsMap, providers, t]);
-
   const order = useModelOrder(models, {
     filtering: hasModelOverviewFilter,
     onOrderSaved: ids => {
@@ -138,6 +114,7 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
   });
 
   const modelEditor = useModelEditor({
+    onConfigure: setCreatedPrivacy,
     onUpdated: updated => changeModel(updated.ID, model => ({
       ...updated,
       DisplayOrder: model.DisplayOrder,
@@ -149,6 +126,8 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
       setModels(prev => sortModelsByOrder([...prev, { ...created, association_count: 0 }]));
     },
   });
+  const { close: closeModel } = modelEditor;
+  useLayoutEffect(() => closeModel(), [selectedModelId, closeModel]);
 
   const testing = useModelProviderTesting(selectedModelId);
 
@@ -156,16 +135,16 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
     if (delta) {
       changeModel(id, model => ({ ...model, association_count: Math.max(0, model.association_count + delta) }));
     }
-    if (id === selectedModelId) associations.reload(id);
+    // 回执可能跨页面选择；按写入目标递增版本，只有当前选中的模型会发起读取。
+    associations.reload(id);
   };
 
   const associationForm = useModelProviderForm({
     selectedModelId,
     models,
     providers,
-    providerModelsMap,
-    loadProviderModels,
     onSaved: associationChanged,
+    onConfigure: setCreatedPrivacy,
   });
 
   useEffect(() => {
@@ -317,7 +296,7 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
                 </Select>
               </div>
               <div className="flex items-end">
-                <Button onClick={modelEditor.openCreate} className="shrink-0">
+                <Button onClick={() => modelEditor.begin()} className="shrink-0">
                   {t('actions.add_model')}
                 </Button>
               </div>
@@ -401,7 +380,7 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
           order={order}
           onSelect={handleModelSelect}
           onCopyModelName={copyModelName}
-          onEdit={modelEditor.openEdit}
+          onEdit={modelEditor.begin}
           onAddAssociation={associationForm.openCreateDialog}
           onDelete={setModelDeleteId}
         />
@@ -432,23 +411,9 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
         onConfirm={handleDeleteModel}
       />
 
-      <ModelFormDialog
-        open={modelEditor.open}
-        editingModel={modelEditor.editingModel}
-        saving={modelEditor.saving}
-        onClose={modelEditor.close}
-        onSubmit={(values, configure) => modelEditor.submit(values, configure ? setCreatedPrivacy : undefined)}
-      />
+      <ModelFormDialog editor={modelEditor} />
 
-      <ModelProviderFormDialog
-        editor={associationForm}
-        onSubmit={(values, configure) => associationForm.submit(values, configure ? setCreatedPrivacy : undefined)}
-        models={models}
-        providers={providers}
-        providerModelsMap={providerModelsMap}
-        providerModelsLoading={providerModelsLoading}
-        loadProviderModels={loadProviderModels}
-      />
+      <ModelProviderFormDialog editor={associationForm} />
 
       <ModelProviderTestDialog
         testing={testing}

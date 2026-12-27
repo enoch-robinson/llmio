@@ -1,10 +1,10 @@
 import type { Scope } from "@/lib/privacy"
-import { useState } from "react"
 import { toast } from "sonner"
 import type { TFunction } from "i18next"
 import { useTranslation } from "react-i18next"
 import { z } from "zod"
 
+import { useEditor } from "@/hooks/use-editor"
 import { createModel, updateModel, type Model } from "@/lib/api"
 import {
   discoveryRequestPayload,
@@ -24,6 +24,7 @@ const booleanOverrideSchema = z.enum(["auto", "true", "false"])
  * 切换语言后由对话框重新生成 schema。
  */
 export function createModelEditSchema(t: TFunction<"models">) {
+  const price = z.string().refine(isValidPrice, { message: t("model_form.discovery.errors.price_invalid") })
   const discoveryFormSchema = z
     .object({
       display_name: z.string().refine(
@@ -42,15 +43,9 @@ export function createModelEditSchema(t: TFunction<"models">) {
         .refine(isValidTokenLimit, { message: t("model_form.discovery.errors.output_limit_invalid") }),
       reasoning: booleanOverrideSchema,
       supports_pdf_input: booleanOverrideSchema,
-      input_price: z
-        .string()
-        .refine(isValidPrice, { message: t("model_form.discovery.errors.price_invalid") }),
-      output_price: z
-        .string()
-        .refine(isValidPrice, { message: t("model_form.discovery.errors.price_invalid") }),
-      cache_read_price: z
-        .string()
-        .refine(isValidPrice, { message: t("model_form.discovery.errors.price_invalid") }),
+      input_price: price,
+      output_price: price,
+      cache_read_price: price,
       reasoning_efforts: z.array(z.enum(REASONING_EFFORTS)),
       default_reasoning_effort: z.enum(["", ...REASONING_EFFORTS]),
     })
@@ -129,73 +124,36 @@ export function toFormValues(model: Model): ModelFormValues {
 type Options = {
   onUpdated: (model: Model) => void
   onCreated: (model: Model) => void
+  onConfigure?: (scope: Scope) => void
 }
 
-/**
- * 模型（不是"模型-提供商关联"）的新建 / 编辑 / 保存。
- *
- * 只管对话框的开合与提交；新建出来的模型怎么并进列表由页面决定，
- * 因为模型列表的顺序与关联数都归页面所有。
- */
-export function useModelEditor({ onUpdated, onCreated }: Options) {
+export function useModelEditor({ onUpdated, onCreated, onConfigure }: Options) {
   const { t } = useTranslation("models")
-  const [open, setOpen] = useState(false)
-  const [editingModel, setEditingModel] = useState<Model | null>(null)
-  const [saving, setSaving] = useState(false)
+  const { open, editing, saving, begin, close, save } = useEditor<Model>()
 
-  const openEdit = (model: Model) => {
-    setEditingModel(model)
-    setOpen(true)
+  function submit({ discovery: fields, ...base }: ModelFormValues, configure = false) {
+    return save(
+      async () => {
+        const discovery = discoveryRequestPayload(fields, {
+          editing: editing !== null,
+          initial: editing?.discovery,
+        })
+        const payload = discovery === undefined ? base : { ...base, discovery }
+        const saved = editing ? await updateModel(editing.ID, payload) : await createModel(payload)
+        if (editing) onUpdated(saved)
+        else onCreated(saved)
+        return saved
+      },
+      saved => {
+        if (!editing && configure) onConfigure?.({ kind: "models", id: saved.ID, name: saved.Name })
+        toast.success(t(editing ? "toast.model_updated" : "toast.model_created", { name: saved.Name }))
+      },
+      error => {
+        const message = error instanceof Error ? error.message : String(error)
+        toast.error(t("toast.model_save_failed", { message }))
+      },
+    )
   }
 
-  const openCreate = () => {
-    setEditingModel(null)
-    setOpen(true)
-  }
-
-  const close = () => {
-    setOpen(false)
-    setEditingModel(null)
-    setSaving(false)
-  }
-
-  const submit = async (values: ModelFormValues, configure?: (scope: Scope) => void) => {
-    setSaving(true)
-    try {
-      const editing = editingModel !== null
-      const discovery = discoveryRequestPayload(values.discovery, {
-        editing,
-        initial: editingModel?.discovery,
-      })
-      const basePayload = {
-        name: values.name,
-        remark: values.remark,
-        max_retry: values.max_retry,
-        time_out: values.time_out,
-        strategy: values.strategy,
-        breaker: values.breaker,
-        prefer_direct: values.prefer_direct,
-      }
-      const payload = discovery === undefined ? basePayload : { ...basePayload, discovery }
-
-      if (editingModel) {
-        const updated = await updateModel(editingModel.ID, payload)
-        onUpdated(updated)
-        toast.success(t("toast.model_updated", { name: updated.Name }))
-      } else {
-        const created = await createModel(payload)
-        onCreated(created)
-        configure?.({ kind: 'models', id: created.ID, name: created.Name })
-        toast.success(t("toast.model_created", { name: created.Name }))
-      }
-      close()
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      toast.error(t("toast.model_save_failed", { message }))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return { open, editingModel, saving, openEdit, openCreate, close, submit }
+  return { open, editing, saving, begin, close, submit }
 }

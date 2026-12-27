@@ -79,6 +79,7 @@ func TestParsedPersonalRejects(t *testing.T) {
 		{"", "13800138000 4111111111111111 1700000000000"},
 		{"phone", "1700000000000"}, {"phone", "12345678901"},
 		{"", "a11010519491231002X 11010519491231002Xb"}, {"id_card", "110105194912310021"},
+		{"id_card", "110105-19491231-002X"},
 		// Valid checksums, invalid province, sequence or date.
 		{"", "990105194912310023 110105194912310003 110105194902310026"},
 		{"", "/search?to=a@example.org https:///path?to=a@example.org"},

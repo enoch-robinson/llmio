@@ -25,10 +25,10 @@ import { Loader2 } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import { useDialogReturnFocus } from '@/hooks/use-dialog-return-focus';
+import { useKeyedResource } from '@/lib/use-resource';
 import {
   type AnthropicCountTokens,
   type LogCleanupPolicy,
-  type LogCleanupRecord,
   getCleanupHistory,
   testCountTokens,
 } from '@/lib/api';
@@ -105,16 +105,15 @@ function safeHostname(baseUrl?: string): string | null {
   }
 }
 
+const historySize = 10;
+const loadHistory = (page: number) => getCleanupHistory({ page, page_size: historySize });
+
 export default function ConfigPage() {
   const { t } = useTranslation(['config', 'common']);
   const [testing, setTesting] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const dialogFocus = useDialogReturnFocus();
-  const [history, setHistory] = useState<LogCleanupRecord[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const [historyPage, setHistoryPage] = useState(1);
-  const [historyTotal, setHistoryTotal] = useState(0);
+  const [page, setPage] = useState<number>();
+  const { data: history, loading, error, retry } = useKeyedResource(loadHistory, page);
 
   const anthropicForm = useForm<AnthropicCountTokens>({
     resolver: zodResolver(anthropicConfigSchema, {
@@ -142,23 +141,6 @@ export default function ConfigPage() {
       toast.error(t('toast.test_failed', { message: errorMessage }));
     } finally {
       setTesting(false);
-    }
-  };
-
-  const fetchHistory = async (page: number = 1) => {
-    try {
-      setHistoryLoading(true);
-      setHistoryError(null);
-      const response = await getCleanupHistory({ page, page_size: 10 });
-      setHistory(response.data);
-      setHistoryTotal(response.total);
-      setHistoryPage(response.page);
-    } catch (error) {
-      // 同样不能静默：失败之后这张表会说"暂无数据"，而那是一句关于
-      // 服务端事实的断言，不该由一次失败的请求替它说
-      setHistoryError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setHistoryLoading(false);
     }
   };
 
@@ -231,14 +213,7 @@ export default function ConfigPage() {
               parse={storedCleanupPolicy.parse}
               summary={cleanupSummary}
               actions={() => (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    fetchHistory(1);
-                    setHistoryOpen(true);
-                  }}
-                >
+                <Button variant="outline" size="sm" onClick={() => setPage(1)}>
                   {t('log_cleanup.view_history')}
                 </Button>
               )}
@@ -285,7 +260,7 @@ export default function ConfigPage() {
         </section>
       </PageContent>
 
-      <Dialog open={historyOpen} onOpenChange={setHistoryOpen}>
+      <Dialog open={page !== undefined} onOpenChange={() => setPage(undefined)}>
         <DialogContent {...dialogFocus} className="sm:max-w-4xl max-h-[80vh] flex flex-col">
           <DialogHeader>
             <DialogTitle>{t('log_cleanup.history_title')}</DialogTitle>
@@ -293,16 +268,16 @@ export default function ConfigPage() {
           </DialogHeader>
 
           <div className="flex-1 min-h-0 overflow-auto">
-            {historyLoading ? (
+            {loading ? (
               <ListSkeleton label={t('common:loading')} rows={4} />
-            ) : historyError ? (
+            ) : error !== undefined ? (
               <ErrorState
                 title={t('log_cleanup.history_load_failed')}
-                message={historyError}
+                message={error}
                 retryLabel={t('retry')}
-                onRetry={() => void fetchHistory(historyPage)}
+                onRetry={retry}
               />
-            ) : history.length === 0 ? (
+            ) : !history?.data.length ? (
               <p className="text-center text-muted-foreground py-6">{t('common:no_data')}</p>
             ) : (
               <Table>
@@ -317,7 +292,7 @@ export default function ConfigPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {history.map((record) => (
+                  {history.data.map((record) => (
                     <TableRow key={record.ID}>
                       <TableCell className="whitespace-nowrap">{new Date(record.CreatedAt).toLocaleString()}</TableCell>
                       <TableCell>
@@ -340,16 +315,16 @@ export default function ConfigPage() {
             )}
           </div>
 
-          {historyTotal > 10 && (
+          {history && history.total > historySize && (
             <div className="flex items-center justify-between pt-3 border-t">
               <span className="text-sm text-muted-foreground">
-                {t('common:pagination.summary', { total: historyTotal, page: historyPage, pages: Math.ceil(historyTotal / 10) })}
+                {t('common:pagination.summary', { total: history.total, page: history.page, pages: Math.ceil(history.total / historySize) })}
               </span>
               <div className="flex gap-2">
-                <Button variant="outline" size="sm" disabled={historyPage <= 1} onClick={() => fetchHistory(historyPage - 1)}>
+                <Button variant="outline" size="sm" disabled={history.page <= 1} onClick={() => setPage(history.page - 1)}>
                   {t('common:pagination.prev')}
                 </Button>
-                <Button variant="outline" size="sm" disabled={historyPage * 10 >= historyTotal} onClick={() => fetchHistory(historyPage + 1)}>
+                <Button variant="outline" size="sm" disabled={history.page * historySize >= history.total} onClick={() => setPage(history.page + 1)}>
                   {t('common:pagination.next')}
                 </Button>
               </div>

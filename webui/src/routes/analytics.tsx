@@ -18,10 +18,8 @@ import { BreakdownView, ErrorsView, LatencyView, ModelsView } from "@/routes/ana
 import {
   activeFilterCount,
   buildStatsQuery,
-
   DEFAULT_MODEL_SORT,
   EMPTY_FILTER,
-
   keyFilterOptions,
   nextModelSort,
   parseCustomRange,
@@ -68,8 +66,8 @@ import { getChatgptStatus } from "@/routes/providers/chatgpt-api"
 /** 一次成功加载并落屏的结果，连同它对应的查询身份。 */
 interface LoadedSnapshot {
   stats: StatsResult
-  /** 未加筛选的同窗口选项名，仅用于筛选选项；失败时可为 null */
-  universeOptions: FilterUniverseOptions | null
+  /** 优先展示同窗口未筛选的选项；不可用时暂用当前切片。 */
+  universeOptions: FilterUniverseOptions
   /** 成功结果对应的完整查询身份（窗口 + 规范化筛选） */
   queryKey: string
 }
@@ -183,9 +181,11 @@ function useAnalyticsStats(scope: AnalyticsScope, filter: AnalyticsFilter) {
 
     const cached = statsCache.get(queryKey, now)
     const preview = universeCache.get(windowKey, now)?.value ?? null
-    if (cached) setSnapshot({ stats: cached.value, universeOptions: preview, queryKey })
+    const publish = (stats: StatsResult, options: FilterUniverseOptions | null) => {
+      setSnapshot({ stats, queryKey, universeOptions: options ?? filterUniverseOptions(stats) })
+    }
+    if (cached) publish(cached.value, preview)
     setRequest({ ...idle, startedAt: now })
-
 
     const fetchStats = (filter: AnalyticsFilter) =>
       getStats(buildStatsQuery({ ...span, granularity, filter }), ac.signal)
@@ -198,20 +198,21 @@ function useAnalyticsStats(scope: AnalyticsScope, filter: AnalyticsFilter) {
       const stats = await main
       if (!isCurrent()) return
 
+      // 仅未筛选结果可写入窗口缓存，主数据落屏无需等选项请求。
       let universeOptions = preview
       if (!filtered) {
         universeOptions = filterUniverseOptions(stats)
         universeCache.set(windowKey, universeOptions)
       }
       statsCache.set(queryKey, stats)
-      setSnapshot({ stats, universeOptions, queryKey })
+      publish(stats, universeOptions)
       setRequest(idle)
 
       if (!options) return
       const fresh = await options
       if (!isCurrent() || !fresh) return
       universeCache.set(windowKey, fresh)
-      setSnapshot({ stats, universeOptions: fresh, queryKey })
+      publish(stats, fresh)
     } catch (err) {
       if (!isCurrent() || isAbortError(err)) return
       const message = err instanceof Error ? err.message : String(err)
@@ -235,18 +236,52 @@ function useAnalyticsStats(scope: AnalyticsScope, filter: AnalyticsFilter) {
   const loadedQueryKey = snapshot?.queryKey ?? null
   const staleError = queryKey !== null && loadedQueryKey === queryKey ? error : null
   const blockingError = error !== null && staleError === null && (!snapshot || queryKey !== null)
-  const historyReady = canRenderSnapshot({
+  // 空结果也允许展示本地历史；导出和日志跳转仍要求非空结果。
+  const ready = canRenderSnapshot({
     queryKey,
     loadedQueryKey,
     phase,
     error,
     canceled,
-    hasData: true,
+    hasData: snapshot !== null,
   })
   return {
-    snapshot, customError, loading, busy, elapsedSec, canceled, error,
-    staleError, blockingError, historyReady, load, cancel,
+    stats: snapshot?.stats,
+    universeOptions: snapshot?.universeOptions,
+    ready, customError, loading, busy, elapsedSec, canceled, error,
+    staleError, blockingError, load, cancel,
   }
+}
+
+/** 同一份已加载范围用于浏览器后退和转到日志，保留服务端的毫秒精度。 */
+function useAnalysisHistory(
+  current: StatsResult | undefined,
+  filter: AnalyticsFilter,
+  view: AnalyticsView,
+  granularity: string
+) {
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const analysis = useMemo(() => {
+    if (!current) return null
+    const { from, to } = current.range
+    return { range: { from, to }, filter, view, granularity }
+  }, [current, filter, view, granularity])
+  const synced = useRef<string | null>(null)
+  useEffect(() => {
+    if (!analysis) return
+    const key = JSON.stringify(analysis)
+    if (synced.current === key) return
+    synced.current = key
+    navigate(pathname, { replace: true, state: { analysis } })
+  }, [analysis, pathname, navigate])
+
+  // 错误视图冲突只阻止跳转，不改写路由中保存的原筛选。
+  const logsConflict = logsFilterForView(filter, view) === null
+  const goLogs = () => {
+    if (analysis && !logsConflict) navigate("/logs", { state: { analysis } })
+  }
+  return { logsConflict, goLogs }
 }
 
 /**
@@ -261,7 +296,6 @@ function useAnalyticsStats(scope: AnalyticsScope, filter: AnalyticsFilter) {
  */
 export default function AnalyticsPage() {
   const { t } = useTranslation(["analytics", "common", "home"])
-  const navigate = useNavigate()
   const location = useLocation()
   const [initial] = useState(() => readAnalysisState(location.state))
 
@@ -292,11 +326,16 @@ export default function AnalyticsPage() {
   const { data: chatgptStatus } = useResource(getChatgptStatus)
 
   const {
-    snapshot, customError, loading, busy, elapsedSec, canceled, error,
-    staleError, blockingError, historyReady, load, cancel,
+    stats, universeOptions, ready, customError, loading, busy, elapsedSec, canceled, error,
+    staleError, blockingError, load, cancel,
   } = useAnalyticsStats(scope, filter)
-  const stats = snapshot?.stats ?? null
-  const universeOptions = snapshot?.universeOptions ?? null
+  const hasData = stats !== undefined && stats.kpi.total > 0
+  const current = ready && hasData ? stats : undefined
+  const { logsConflict, goLogs } = useAnalysisHistory(current, filter, view, granularity)
+  const historyData = useMemo(
+    () => ready && !hasData && stats ? buildAgentSnapshot({ stats, filter, view }) : null,
+    [ready, hasData, stats, filter, view]
+  )
 
   // 档位列表来自服务端（`service.BucketGranularities` 是档位的唯一真相来源）。
   // 拿不到时**不退回本地写死的一份**——那会造出第二份真相来源，在服务端改档位后
@@ -307,18 +346,17 @@ export default function AnalyticsPage() {
   const { data: authKeys } = useResource(getAuthKeysList)
 
   const options: FilterOptions = useMemo(() => {
-    const src = universeOptions ?? (stats ? filterUniverseOptions(stats) : null)
     const opts = (values: string[] = []): FilterOption[] =>
       values.map((v) => ({ value: v, label: v }))
     return {
-      provider: opts(src?.provider),
-      model: opts(src?.model),
-      key: src ? keyFilterOptions(src.key.map((name) => ({ name })), authKeys ?? []) : [],
-      name: opts(src?.name),
-      ua: opts(src?.ua),
+      provider: opts(universeOptions?.provider),
+      model: opts(universeOptions?.model),
+      key: keyFilterOptions(universeOptions?.key.map((name) => ({ name })) ?? [], authKeys ?? []),
+      name: opts(universeOptions?.name),
+      ua: opts(universeOptions?.ua),
       status: STATUS_VALUES.map((s) => ({ value: s, label: t(`common:status.${s}` as never) })),
     }
-  }, [universeOptions, stats, authKeys, t])
+  }, [universeOptions, authKeys, t])
 
   const handleToggle = (field: keyof AnalyticsFilter, value: string) => {
     setFilter((f) => toggleFilterValue(f, field, value))
@@ -344,39 +382,8 @@ export default function AnalyticsPage() {
     }
   }
 
-  const hasData = stats !== null && stats.kpi.total > 0
   const slow = loading && elapsedSec >= slowHintAfterSec
   const rangeLabel = t(`analytics:range.${preset}`)
-  const snapshotReady = historyReady && hasData
-  const historyData = useMemo(
-    () => historyReady && !hasData && stats ? buildAgentSnapshot({ stats, filter, view }) : null,
-    [historyReady, hasData, stats, filter, view]
-  )
-  const analysisForHistory = useMemo(() => {
-    if (!snapshotReady || !stats) return null
-    return {
-      range: { from: stats.range.from, to: stats.range.to },
-      filter,
-      view,
-      granularity,
-    }
-  }, [snapshotReady, stats, filter, view, granularity])
-  const syncedHistoryKey = useRef<string | null>(null)
-  useEffect(() => {
-    if (!analysisForHistory) return
-    const key = JSON.stringify(analysisForHistory)
-    if (syncedHistoryKey.current === key) return
-    syncedHistoryKey.current = key
-    navigate(location.pathname, { replace: true, state: { analysis: analysisForHistory } })
-  }, [analysisForHistory, location.pathname, navigate])
-
-  // 错误视图若与已有状态筛选冲突只阻止跳转；跳转状态始终保留原筛选，
-  // 仅错误日志在请求处固定为 error，回到分析页后筛选不被改写。
-  const logsConflict = logsFilterForView(filter, view) === null
-  const goLogs = () => {
-    if (!analysisForHistory || logsConflict) return
-    navigate("/logs", { state: { analysis: analysisForHistory } })
-  }
 
   const cancelButton = (
     <Button size="sm" variant="ghost" className="px-2.25 text-xs" onClick={cancel}>
@@ -499,7 +506,7 @@ export default function AnalyticsPage() {
       {/* 页面自己拥有滚动区：外壳不再滚（见 index.css 的说明），
           否则右边缘会出现两条并排的滚动条 */}
       <PageContent>
-        {snapshotReady && stats && (
+        {current && (
           <div className="mb-3 grid min-w-0 gap-1.5">
             <div className="flex flex-wrap items-center justify-end gap-1.5">
               {logsConflict && (
@@ -521,7 +528,7 @@ export default function AnalyticsPage() {
                 <span>{t("home:view_logs")}</span>
               </Button>
             </div>
-            <AgentSnapshot stats={stats} filter={filter} view={view} />
+            <AgentSnapshot stats={current} filter={filter} view={view} />
           </div>
         )}
         {blockingError ? (

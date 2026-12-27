@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, Loader2, RefreshCw, Trash2 } from "lucide-react"
@@ -16,6 +16,8 @@ import {
 import { Input } from "@/components/ui/input"
 import { HelpPopover } from "@/components/help-popover"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
+import { useEditor } from "@/hooks/use-editor"
+import { useResource } from "@/lib/use-resource"
 import { Skeleton } from "@/components/ui/skeleton"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { getPeakCalendar, syncPeakHolidays, updatePeakCalendar } from "@/lib/api"
@@ -81,26 +83,9 @@ function CalendarSummary({ config }: { config: PeakCalendar }) {
   )
 }
 
-type CalendarRead = { config: PeakCalendar; error?: never } | { error: string; config?: never }
-
 export function PeakCalendarCard() {
   const { t } = useTranslation(["peak", "common"])
-  const [read, setRead] = useState<CalendarRead | null>(null)
-  const [open, setOpen] = useState(false)
-  const config = read?.config
-
-  const load = useCallback(async () => {
-    setRead(null)
-    try {
-      setRead({ config: await getPeakCalendar() })
-    } catch (err) {
-      setRead({ error: err instanceof Error ? err.message : String(err) })
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const { data: config, loading, error, retry, commit, writing } = useResource(getPeakCalendar)
 
   return (
     <div className="flex flex-col gap-3 p-(--card-inset) sm:flex-row sm:items-center sm:justify-between">
@@ -111,21 +96,21 @@ export function PeakCalendarCard() {
             <p>{t("help")}</p>
           </HelpPopover>
         </div>
-        {!read && (
+        {loading && (
           <div role="status" aria-busy="true" className="space-y-1.5">
             <span className="sr-only">{t("common:loading")}</span>
             <Skeleton className="h-4 w-48 max-w-full" />
             <Skeleton className="h-3 w-64 max-w-full" />
           </div>
         )}
-        {read?.error && (
+        {error !== undefined && (
           <div className="inset-surface flex flex-wrap items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-1.5">
             <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
             <div className="min-w-0 flex-1 space-y-0.5">
               <p className="text-xs font-medium text-status-warning-ink">{t("load_failed")}</p>
-              <p className="reading break-all text-xs text-muted-foreground">{read.error}</p>
+              <p className="reading break-all text-xs text-muted-foreground">{error}</p>
             </div>
-            <Button variant="outline" size="sm" onClick={load}>
+            <Button variant="outline" size="sm" onClick={retry}>
               {t("retry")}
             </Button>
           </div>
@@ -139,18 +124,8 @@ export function PeakCalendarCard() {
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
         </Button>
-        <Button size="sm" disabled={!config} onClick={() => setOpen(true)}>
-          {t("edit")}
-        </Button>
+        <PeakCalendarDialog config={config} commit={commit} writing={writing} />
       </div>
-      {config && (
-        <PeakCalendarDialog
-          open={open}
-          onOpenChange={setOpen}
-          config={config}
-          onConfigChange={next => setRead({ config: next })}
-        />
-      )}
     </div>
   )
 }
@@ -211,29 +186,31 @@ function Holidays({ rows, onChange }: {
   )
 }
 
-export function PeakCalendarDialog({ open, onOpenChange, config, onConfigChange }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  config: PeakCalendar
-  onConfigChange: (next: PeakCalendar) => void
+function PeakCalendarDialog({ config, commit, writing }: {
+  config?: PeakCalendar
+  writing: boolean
+  commit: (write: () => Promise<PeakCalendar>) => Promise<void>
 }) {
   const { t } = useTranslation(["peak", "common"])
   const dialogFocus = useDialogReturnFocus()
-  const [form, setForm] = useState(() => calendarToForm(config))
+  const [form, setForm] = useState<PeakCalendarForm>({ timezone: "", weekdays: [], holidays: [] })
   const [attempted, setAttempted] = useState(false)
   const [syncYear, setSyncYear] = useState(() => String(new Date().getFullYear()))
-  const { clear: clearSave, ...save } = usePeakAction()
-  const { clear: clearSync, ...sync } = usePeakAction()
+  const editor = useEditor<PeakCalendar>()
+  const [saveError, setSaveError] = useState<string>()
+  const sync = usePeakAction()
   const issues = validateCalendarForm(form)
+  const changed = editor.open && editor.editing !== config
+  const busy = writing || sync.pending || editor.saving
 
-  useEffect(() => {
-    if (!open) return
+  function edit() {
+    if (!config) return
     setForm(calendarToForm(config))
     setAttempted(false)
-    clearSave()
-    clearSync()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 同步也会更换 config，只有重新打开才重置草稿
-  }, [open, clearSave, clearSync])
+    setSaveError(undefined)
+    sync.clear(true)
+    editor.begin(config)
+  }
 
   function patch(changes: Partial<PeakCalendarForm>) {
     setForm(current => ({ ...current, ...changes }))
@@ -241,26 +218,31 @@ export function PeakCalendarDialog({ open, onOpenChange, config, onConfigChange 
 
   function doSave() {
     setAttempted(true)
-    if (issues.length) return clearSave()
-    return save.run(async () => {
-      onConfigChange(await updatePeakCalendar(calendarFormToPayload(form)))
-      toast.success(t("toast_calendar_saved"))
-      onOpenChange(false)
-    })
+    setSaveError(undefined)
+    if (issues.length) return
+    return editor.save(
+      () => commit(() => updatePeakCalendar(calendarFormToPayload(form))),
+      () => toast.success(t("toast_calendar_saved")),
+      error => setSaveError(error instanceof Error ? error.message : String(error)),
+    )
   }
 
   function doSync() {
-    return sync.run(async () => {
+    return sync.run(() => commit(async () => {
       const { calendar, count, source } = await syncPeakHolidays(Number(syncYear))
-      const { holidays, holidaySyncedAt, holidaySource } = calendarToForm(calendar)
-      patch({ holidays, holidaySyncedAt, holidaySource })
-      onConfigChange(calendar)
-      toast.success(t("toast_synced", { n: count, source }))
-    })
+      if (editor.isCurrent()) {
+        editor.begin(calendar)
+        const { holidays, holidaySyncedAt, holidaySource } = calendarToForm(calendar)
+        patch({ holidays, holidaySyncedAt, holidaySource })
+        toast.success(t("toast_synced", { n: count, source }))
+      }
+      return calendar
+    }))
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={editor.open} onOpenChange={editor.close}>
+      <Button size="sm" disabled={!config} onClick={edit}>{t("edit")}</Button>
       <DialogContent {...dialogFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("edit_title")}</DialogTitle>
@@ -303,7 +285,7 @@ export function PeakCalendarDialog({ open, onOpenChange, config, onConfigChange 
                 type="button"
                 variant="outline"
                 className="gap-1.5"
-                disabled={sync.pending}
+                disabled={busy || changed}
                 onClick={doSync}
               >
                 {sync.pending ? (
@@ -319,7 +301,7 @@ export function PeakCalendarDialog({ open, onOpenChange, config, onConfigChange 
                 </span>
               ) : null}
             </div>
-            {sync.error && (
+            {sync.error && !busy && !changed && (
               <RetryError
                 title={t("holiday_sync_failed")}
                 error={sync.error}
@@ -331,17 +313,18 @@ export function PeakCalendarDialog({ open, onOpenChange, config, onConfigChange 
           </div>
         </div>
         <DialogFooter>
-          {save.error && (
+          {changed && <p role="alert" className="text-xs text-status-warning-ink">{t("common:config_changed")}</p>}
+          {saveError && (
             <span className="reading min-w-0 flex-1 break-all text-xs text-status-critical-ink">
-              {save.error}
+              {saveError}
             </span>
           )}
-          <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+          <Button type="button" variant="ghost" onClick={editor.close}>
             {t("common:actions.cancel")}
           </Button>
-          <Button type="button" disabled={save.pending} onClick={doSave}>
-            {save.pending && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
-            {save.pending ? t("common:actions.saving") : t("common:actions.save")}
+          <Button type="button" disabled={busy || changed} onClick={doSave}>
+            {editor.saving && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
+            {editor.saving ? t("common:actions.saving") : t("common:actions.save")}
           </Button>
         </DialogFooter>
       </DialogContent>

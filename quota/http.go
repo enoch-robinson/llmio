@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -240,43 +241,53 @@ func RunHTTP(cfg HTTPAdapterConfig, vars HTTPAdapterVars, client *http.Client) (
 		}
 	}
 
-	req, err := http.NewRequest(method, urlStr, bodyReader)
+	req, err := newRequest(method, urlStr, bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("构造请求失败: %w", err)
+		return nil, err
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 
-	res, err := sendRequest(req, client, httpTimeout(cfg.TimeoutMs))
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	data, err := readJSONResponse(res)
+	data, err := requestJSON(client, req, httpTimeout(cfg.TimeoutMs, DefaultHTTPTimeout))
 	if err != nil {
 		return nil, err
 	}
 	return mappedResult(data, cfg)
 }
 
-func sendRequest(req *http.Request, client *http.Client, timeout time.Duration) (*http.Response, error) {
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
-	res, err := client.Do(req)
+func newRequest(method, url string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequest(method, url, body)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %w", err)
+		return nil, fmt.Errorf("构造请求失败: %w", err)
 	}
-	return res, nil
+	return req, nil
 }
 
-func httpTimeout(ms int) time.Duration {
-	if ms > 0 {
-		return time.Duration(ms) * time.Millisecond
+// 控制台接口有各自的状态码和错误格式，仅共用有界读取与关闭。
+func readResponseBody(res *http.Response) ([]byte, error) {
+	defer res.Body.Close()
+	return io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
+}
+
+func sendRequest(client *http.Client, req *http.Request) (int, []byte, error) {
+	res, err := client.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("请求失败: %w", err)
 	}
-	return DefaultHTTPTimeout
+	body, err := readResponseBody(res)
+	if err != nil {
+		return 0, nil, fmt.Errorf("读取响应失败: %w", err)
+	}
+	return res.StatusCode, body, nil
+}
+
+func httpTimeout(ms int, fallback time.Duration) time.Duration {
+	// 在换算前检查，避免溢出后意外关闭超时或变成极短的正数。
+	if ms <= 0 || int64(ms) > math.MaxInt64/int64(time.Millisecond) {
+		return fallback
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func mappedResult(data any, cfg HTTPAdapterConfig) (*HTTPAdapterResult, error) {
@@ -287,16 +298,19 @@ func mappedResult(data any, cfg HTTPAdapterConfig) (*HTTPAdapterResult, error) {
 	return &HTTPAdapterResult{Items: items, Raw: data}, nil
 }
 
-func readJSONResponse(res *http.Response) (any, error) {
-	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
+func requestJSON(client *http.Client, req *http.Request, timeout time.Duration) (any, error) {
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	status, text, err := sendRequest(client, req)
 	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+		return nil, err
 	}
 	if int64(len(text)) > maxHTTPBodyBytes {
 		return nil, fmt.Errorf("响应体超过 %d 字节上限", maxHTTPBodyBytes)
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", res.StatusCode, truncateForError(string(text)))
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", status, truncateForError(string(text)))
 	}
 
 	var data any
@@ -340,7 +354,7 @@ func extractItems(data any, cfg HTTPAdapterConfig) ([]map[string]any, error) {
 		maps.Copy(merged, row)
 		// id 按**原始下标**编号（跳过元素后不重排），与原实现一致
 		if s := toStr(merged["id"]); s == "" {
-			merged["id"] = fmt.Sprintf("item-%d", i+1)
+			merged["id"] = itemID(i)
 		}
 		if s := toStr(merged["label"]); s == "" {
 			merged["label"] = toStr(merged["id"])

@@ -710,6 +710,8 @@ func TestExtractRowsContainerFallback(t *testing.T) {
 		"data":  []any{map[string]any{"used": 9}},
 	}, "used", 9)
 	checkExtractedRow(t, map[string]any{"items": []any{"不是对象"}, "total": 3}, "total", 3)
+	_, err := Normalize(parseJSON(t, `{"items":{},"data":[{"used":9}]}`), NormalizeOptions{})
+	requireErrorContains(t, err, "没有任何可识别")
 }
 
 // opencode / commandcode 的用量接口只给一个百分比。percent 是**已用**百分比，
@@ -818,6 +820,25 @@ func TestNormalizeWindowFallbacks(t *testing.T) {
 	requireEqual(t, items[0].Window, WindowDay)
 	requireEqual(t, items[1].Window, WindowNone)
 	requireEqual(t, items[1].Label, "custom")
+}
+
+func TestNormalizeMultipleWindowContainers(t *testing.T) {
+	t.Parallel()
+	raw := parseJSON(t, `{
+		"key":"plan","name":"套餐",
+		"usage":{"weekly":{"used":2},"week":{"used":1,"id":"override"},"remaining":99},
+		"meters":{"remaining":3},
+		"other":{"month":{"used":4}}
+	}`)
+	items := mustNormalize(t, raw, NormalizeOptions{IDPrefix: "src:"})
+	requireEqual(t, len(items), 3)
+	requireEqual(t, items[0].ID, "override")
+	requireEqual(t, items[0].Used, new(1.0))
+	requireEqual(t, items[1].ID, "src:plan:weekly")
+	requireEqual(t, items[1].Used, new(2.0))
+	requireEqual(t, items[2].ID, "src:plan")
+	requireEqual(t, items[2].Label, "套餐")
+	requireEqual(t, items[2].Remaining, new(3.0))
 }
 
 // 数嵌在容器里（usage 里直接放 used/total）也是常见形状：容器本身当一条看。

@@ -161,13 +161,12 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	}
 	s := scanner{ctx: ctx, plan: p}
 	var edits []patch
-	for pass := range 2 {
-		s.knownOnly = pass == 1
+	for {
 		original := edits
 		for _, f := range d.fields[:d.n] {
 			text := view(raw[f.start:f.end])
 			if s.knownOnly {
-				if len(p.values) > (256<<20)/len(raw) {
+				if len(p.values) > maxScanWork/len(raw) {
 					return nil, true, Limit
 				}
 				// Values found by context can occur before the finding as well.
@@ -191,16 +190,16 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 			if len(s.hits) == 0 {
 				continue
 			}
-			if f.key == "model" || f.key == "role" {
+			if immutableField(f.key) {
 				s.auditPath = "/" + f.key
 				return nil, true, s.reject("immutable")
 			}
-			matches := mergeHits(s.hits, &s, text)
+			matches := s.takeSpans(text)
 			if len(edits) == 0 && len(matches) > 32 {
 				edits = make([]patch, 0, len(matches))
 			}
 			for _, m := range matches {
-				if len(edits) >= 4096 {
+				if len(edits) >= maxScanHits {
 					return nil, true, Limit
 				}
 				tag, err := s.tag(m, text[m.start:m.end])
@@ -209,10 +208,14 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 				}
 				edits = append(edits, patch{f.start + m.start, f.start + m.end, tag})
 			}
-			s.hits = s.hits[:0]
+			// No nested fields can retain a pending span in the plain walker.
+			s.hits = matches[:0]
 		}
 		if len(edits) == 0 {
 			return raw, true, nil
+		}
+		if !s.beginCopies() {
+			break
 		}
 	}
 	if err := sortPatches(edits); err != nil {

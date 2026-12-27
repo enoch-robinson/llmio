@@ -60,6 +60,16 @@ function page(path = "/model-providers", content = <ModelProvidersPage />) {
   render(<MemoryRouter initialEntries={[path]}>{content}</MemoryRouter>)
 }
 
+function navigablePage(path: string) {
+  let navigate!: NavigateFunction
+  function Page() {
+    navigate = useNavigate()
+    return <ModelProvidersPage />
+  }
+  page(path, <Page />)
+  return navigate
+}
+
 async function list() {
   page(details)
   const rows = await table()
@@ -82,24 +92,18 @@ async function editFromList() {
 }
 
 async function edit(over?: Partial<ModelWithProvider>, providers = [provider()]) {
-  const options = {
+  const params = {
+    selectedModelId: 1,
     models: [model()],
     providers,
-    providerModelsMap: {},
-    loadProviderModels: vi.fn(async () => {}),
+    onSaved: vi.fn(),
   }
-  const params = { ...options, selectedModelId: 1, onSaved: vi.fn() }
   function Form() {
     const editor = useModelProviderForm(params)
     return (
       <>
         <button onClick={() => editor.openEditDialog(association(over))}>编辑</button>
-        <ModelProviderFormDialog
-          {...options}
-          editor={editor}
-          providerModelsLoading={{}}
-          onSubmit={values => editor.submit(values)}
-        />
+        <ModelProviderFormDialog editor={editor} />
       </>
     )
   }
@@ -348,12 +352,7 @@ describe("模型切换隔离", () => {
   it("历史 A → B → A 保留停用，不沿用测试弹窗和近期记录", async () => {
     const old = deferNext(recent)
     const write = deferNext(toggle)
-    let navigate!: NavigateFunction
-    function Page() {
-      navigate = useNavigate()
-      return <ModelProvidersPage />
-    }
-    page(details, <Page />)
+    const navigate = navigablePage(details)
     const first = await table()
     fireEvent.click(first.getByRole("switch"))
     fireEvent.click(button("测试", first))
@@ -430,6 +429,24 @@ describe("模型切换隔离", () => {
     await waitFor(() => expect(trigger).toHaveFocus())
   })
 
+  it("提供商 A → B → A 只展示最新请求的候选模型", async () => {
+    getProviders.mockResolvedValue([provider(), provider({ ID: 12, Name: "prov-b" })])
+    const read = vi.mocked(api.getProviderModels)
+    const old = deferNext(read)
+    const choice = { id: "current", object: "model", created: 0, owned_by: "prov-a" }
+    read.mockResolvedValueOnce([]).mockResolvedValueOnce([choice])
+    const form = await editFromList()
+    for (const name of ["prov-b", "prov-a"]) {
+      await user.click(form.getByRole("combobox", { name: "提供商" }))
+      await user.click(await screen.findByRole("option", { name }))
+    }
+    expect(read.mock.calls).toEqual([[11], [12], [11]])
+    await act(async () => old.resolve([{ ...choice, id: "stale" }]))
+    await user.click(upstream(form))
+    expect(button("current", form)).toBeVisible()
+    absent(form.queryByText("stale"))
+  })
+
   it("关闭 A 编辑再切到 B，旧保存不关表单或重载 B", async () => {
     const old = deferNext(update)
     await save(await editFromList())
@@ -462,8 +479,7 @@ describe("模型切换隔离", () => {
     expect(update).toHaveBeenLastCalledWith(101, expect.objectContaining({ provider_name: "draft" }))
   })
 
-  it("总览添加关联只更新目标摘要", async () => {
-    vi.mocked(api.createModelProvider).mockResolvedValue(b)
+  async function addFromOverview(configure = false) {
     page()
     const row = await screen.findByRole("row", { name: /model-b/ })
     await click("添加关联", within(row))
@@ -471,10 +487,53 @@ describe("模型切换隔离", () => {
     await user.click(form.getByRole("combobox", { name: "提供商" }))
     await user.click(await screen.findByRole("option", { name: "prov-a" }))
     change(upstream(form), "b-upstream")
+    if (configure) await user.click(form.getByRole("switch", { name: "创建后打开隐私设置" }))
     await click("创建", form)
+    return row
+  }
+
+  it("总览添加关联只更新目标摘要", async () => {
+    vi.mocked(api.createModelProvider).mockResolvedValue(b)
+    const row = await addFromOverview()
     await waitFor(() => expect(cell(row, 3)).toBe("1"))
     expect(cell(screen.getByRole("row", { name: /gpt-test/ }), 3)).toBe("0")
     expect(associations).not.toHaveBeenCalled()
+  })
+
+  it("从总览提交后进入目标模型，旧创建回执刷新该模型并保留新草稿", async () => {
+    const created = deferNext(vi.mocked(api.createModelProvider))
+    const row = await addFromOverview(true)
+    await user.keyboard("{Escape}")
+    await user.click(within(row).getByText("model-b"))
+    await click("编辑", await associationRow("b-upstream"))
+    change(await screen.findByDisplayValue("b-upstream"), "new-draft")
+    associations.mockResolvedValueOnce([b, { ...b, ID: 202, ProviderModel: "new-upstream" }])
+    await act(async () => created.resolve({ ...b, ID: 202 }))
+    expect(screen.getByDisplayValue("new-draft")).toBeVisible()
+    absent(screen.queryByText("#202 · b-upstream"))
+    expect(associations.mock.calls).toEqual([[2], [2]])
+    await user.keyboard("{Escape}")
+    await text("new-upstream", await table())
+  })
+
+  it("新建模型时进入关联页，回执更新总览且不弹出旧模型的隐私设置", async () => {
+    const created = deferNext(createModel)
+    const navigate = navigablePage("/model-providers")
+    await table()
+    await click("添加模型")
+    const form = await dialog()
+    change(form.getByLabelText("名称"), "new-model")
+    await user.click(form.getByRole("switch", { name: "创建后打开隐私设置" }))
+    await click("创建", form)
+    expect(createModel).toHaveBeenCalledTimes(1)
+    expect(createModel.mock.calls[0][0]).not.toHaveProperty("configurePrivacy")
+    await act(async () => { await navigate(details) })
+    await closed()
+    await act(async () => created.resolve(model({ ID: 3, Name: "new-model" })))
+    absent(screen.queryByRole("dialog"))
+    await text("gpt-4o", await table())
+    await click("返回模型列表")
+    await text("new-model", await table())
   })
 
   it("删除后刷新失败仍更新总览数量", async () => {

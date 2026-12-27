@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -77,10 +76,12 @@ func opencodeCookie(cookie, session string) string {
 	return ""
 }
 
-var opencodeMeterMeta = []meterWindow{
-	{"fiveHour", Window5h},
-	{"week", WindowWeek},
-	{"month", WindowMonth},
+func opencodeMeter(fields map[string]any) meterReading {
+	return meterReading{
+		used:    microToUSD(fields["usedMicroCents"]),
+		total:   microToUSD(fields["limitMicroCents"]),
+		resetAt: fields["resetsAt"],
+	}
 }
 
 // microToUSD 把 microCents 换算成 USD，保留 6 位小数。
@@ -99,7 +100,7 @@ func microToUSD(v any) *float64 {
 }
 
 // runOpencode 执行 opencode 取数。
-func runOpencode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
+func runOpencode(cfg BuiltinConfig, _ *http.Client) (*HTTPAdapterResult, error) {
 	cookie := opencodeCookie(cfg.Env["OPENCODE_COOKIE"], cfg.Env["OPENCODE_SESSION"])
 	if cookie == "" {
 		return nil, fmt.Errorf("缺少会话：请在该数据源的 env 里配置 OPENCODE_COOKIE" +
@@ -107,11 +108,9 @@ func runOpencode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
 	}
 	org := strings.TrimSpace(cfg.Env["OPENCODE_ORG_ID"])
 
-	timeout := max(time.Second, httpTimeout(cfg.TimeoutMs))
-	u := joinURL(base, cfg.Path, nil)
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	req, err := newRequest(http.MethodGet, joinURL(cfg.BaseURL, cfg.Path, nil), nil)
 	if err != nil {
-		return nil, fmt.Errorf("构造请求失败: %w", err)
+		return nil, err
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("User-Agent", opencodeUserAgent)
@@ -121,19 +120,14 @@ func runOpencode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
 		req.Header.Set("x-org-id", org)
 	}
 
-	res, err := sendRequest(req, nil, timeout)
+	client := &http.Client{Timeout: max(time.Second, httpTimeout(cfg.TimeoutMs, DefaultHTTPTimeout))}
+	status, text, err := sendRequest(client, req)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-
-	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("上游 %d: %s%s", res.StatusCode,
-			truncateForError(string(text)), opencodeStatusHint(res.StatusCode, org != ""))
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("上游 %d: %s%s", status,
+			truncateForError(string(text)), opencodeStatusHint(status, org != ""))
 	}
 
 	var data map[string]any
@@ -187,19 +181,10 @@ func opencodeBuildItems(data map[string]any) ([]map[string]any, error) {
 		return nil, fmt.Errorf("响应里没有 access.meters（套餐可能未生效，或接口结构变了）")
 	}
 
-	out := []map[string]any{}
-	for _, meta := range opencodeMeterMeta {
-		m, _ := meters[meta.key].(map[string]any)
-		row := meta.row(microToUSD(m["usedMicroCents"]), microToUSD(m["limitMicroCents"]))
-		if row == nil {
-			continue
-		}
-		row["unit"] = string(UnitUSD)
-		row["window"] = meta.window
-		row["resetAt"] = m["resetsAt"]
-		row["format"] = "{used:4} / {total:2} USD"
-		out = append(out, row)
-	}
+	out := meterRows[Window](
+		meters, []string{"fiveHour", "week", "month"},
+		UnitUSD, "{used:4} / {total:2} USD", opencodeMeter,
+	)
 	if len(out) == 0 {
 		return nil, fmt.Errorf("access.meters 存在但没有可用的用量字段")
 	}

@@ -218,10 +218,7 @@ func parsedCNIdentity(s string) bool {
 	if date, err := time.Parse("20060102", s[6:14]); err != nil || date.Year() < 1800 || date.After(time.Now()) {
 		return false
 	}
-	sum := 0
-	for i, weight := range [...]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2} {
-		sum += int(s[i]-'0') * weight
-	}
-	check := "10X98765432"[sum%11]
-	return s[17] == check || check == 'X' && s[17] == 'x'
+	// The strict 18-byte and digit checks above exclude the separators
+	// accepted by display rules. Only the checksum is shared.
+	return idCheck(s)
 }

@@ -7,10 +7,9 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestTrustedGapDestinationBinding(t *testing.T) {
@@ -50,15 +49,7 @@ func TestTrustedGapRevisionCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("LLMIO_PRIVACY_KEY_FILE", key)
-	db, err := gorm.Open(sqlite.Open(filepath.Join(dir, "revisions.db")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	db := testdb.Open(t, filepath.Join(dir, "revisions.db"))
 	if err := db.AutoMigrate(&models.PrivacyRevision{}, &models.Config{}, &models.Provider{}); err != nil {
 		t.Fatal(err)
 	}

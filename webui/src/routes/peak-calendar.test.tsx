@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import i18n from "@/i18n"
+import { deferNextInAct } from "@/test/async"
 import * as api from "@/lib/api"
 import { defaultCalendar, holidaySync, saveFailure, syncFailure } from "@/lib/peak-test-fixtures"
 import { PeakCalendarCard } from "@/routes/peak-calendar"
@@ -219,9 +220,40 @@ describe("日历草稿与保存", () => {
     expect(button("保存")).toBeEnabled()
     expect(screen.queryByText(/同步自/)).not.toBeInTheDocument()
   })
+
+  it("前一次保存晚到时不关闭重新打开的编辑器", async () => {
+    const pending = deferNextInAct(update)
+    const first = await edit()
+    await first.save()
+    await first.click("取消")
+    const second = await openEditor()
+    await second.changeZone("UTC")
+    await pending.resolve(synced.calendar)
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(second.timezone()).toHaveValue("UTC")
+    await second.click("取消")
+    expect((await openEditor()).rows()).toHaveLength(2)
+  })
 })
 
 describe("节假日同步", () => {
+  it("同步和保存互斥；同步迟到只更新持久化结果，不改写新草稿", async () => {
+    const pending = deferNextInAct(sync)
+    const first = await edit()
+    await first.click("从上游同步")
+    expect(first.button("保存")).toBeDisabled()
+    await first.click("取消")
+    const second = await openEditor()
+    expect(second.button("保存")).toBeDisabled()
+    await pending.resolve(synced)
+    expect(second.form.queryByRole("list", list)).not.toBeInTheDocument()
+    expect(second.form.getByRole("alert")).toHaveTextContent("已保存的配置有更新")
+    expect(second.button("保存")).toBeDisabled()
+    await second.click("取消")
+    const latest = await openEditor()
+    expect(latest.rows()).toHaveLength(2)
+    expect(latest.button("保存")).toBeEnabled()
+  })
   it("失败保留原文，重试同时更新草稿与卡片，取消不能撤销同步", async () => {
     sync.mockRejectedValueOnce(new Error(syncFailure))
     const { form, click, button } = await edit()

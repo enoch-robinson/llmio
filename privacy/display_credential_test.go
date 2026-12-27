@@ -9,6 +9,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func merged(hits []match) []match {
+	s := scanner{stage: displayScan, hits: hits}
+	return s.takeSpans("")
+}
+
 // Isolate the display-only rules for classification: the full projection
 // also includes parsed hits, sometimes on the very same bytes.
 func credentialDisplayHits(t testing.TB, p *Plan, text, key string) []match {
@@ -30,17 +35,27 @@ func projectJSON[T string | []byte](t testing.TB, p *Plan, raw T) []byte {
 func checkCredentialDisplay(t *testing.T, p *Plan, text, value, kind string) {
 	t.Helper()
 	hits := merged(credentialDisplayHits(t, p, text, "content"))
+	checkDisplaySpan(t, p, hits, text, strings.Index(text, value), value, kind)
+}
+
+// Keep the source of hits explicit: some fixtures exercise display-only
+// detectors, others require the full parsed and display projection.
+func checkDisplaySpan(t *testing.T, p *Plan, hits []match, text string, start int, value, kind string) {
+	t.Helper()
 	want := text
 	if value == "" {
 		if len(hits) != 0 {
 			t.Errorf("unexpected display hits in %.100q: %v", text, hits)
 		}
 	} else {
-		start := strings.Index(text, value)
-		if start < 0 || len(hits) != 1 || hits[0].start != start || hits[0].end != start+len(value) || kind != "" && hits[0].kind != kind {
+		if start < 0 || start > len(text) || !strings.HasPrefix(text[start:], value) {
+			t.Fatalf("fixture missing %q at %d", value, start)
+		}
+		end := start + len(value)
+		if len(hits) != 1 || hits[0].start != start || hits[0].end != end || kind != "" && hits[0].kind != kind {
 			t.Errorf("display hits for %q at %d: %v, want %s", value, start, hits, kind)
 		}
-		want = strings.Replace(text, value, "[REDACTED]", 1)
+		want = text[:start] + "[REDACTED]" + text[end:]
 	}
 	out := projectJSON(t, p, contextPayload(t, text))
 	if got := gjson.GetBytes(out, "content").Str; got != want {

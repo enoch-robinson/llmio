@@ -258,10 +258,7 @@ func TestCost(t *testing.T) {
 		{"全零", 0, 0, 0, 0, 0, 0, 0},
 		{"负数单价", 1_000_000, 0, 0, -1, 0, 0, -1},
 	} {
-		var l models.ChatLog
-		l.PromptTokens = tc.prompt
-		l.CompletionTokens = tc.completion
-		l.PromptTokensDetails.CachedTokens = tc.cached
+		l := models.ChatLog{Usage: statsUsage(tc.prompt, tc.cached, tc.completion)}
 		setStatsRates(&l, tc.inputPrice, tc.cacheReadPrice, tc.outputPrice)
 		requireStatNear(t, tc.name, Cost(l), tc.want, 1e-9)
 	}
@@ -361,7 +358,59 @@ func TestAggregateKPI(t *testing.T) {
 	requireStat(t, "CachedTokens", kpi.CachedTokens, 150)
 	requireStatNear(t, "CacheHitRate", kpi.CacheHitRate, 150.0/1050.0*100, 1e-9)
 	requireStat(t, "TotalRetries", kpi.TotalRetries, 3)
+	requireStat(t, "平均重试按全部请求", kpi.AvgRetries, 0.6)
 	requireStat(t, "首个非空 Currency", kpi.Currency, "CNY")
+}
+
+func TestAggregateMetricScopes(t *testing.T) {
+	t.Parallel()
+	base := statsBaseTime()
+	logs := []models.ChatLog{
+		timedLog(1, base, consts.StatusSuccess, 10, 1250*time.Microsecond),
+		timedLog(2, base, consts.StatusError, 80, 2*time.Millisecond),
+		timedLog(3, base, consts.StatusRunning, 30, 5*time.Millisecond),
+	}
+	for i := range logs {
+		logs[i].ProxyTime = time.Duration(i+1) * time.Millisecond
+		logs[i].Usage = statsUsage(4, 1, 2)
+		logs[i].Retry = i
+	}
+	res := hourlyStats(logs...)
+	requireStat(t, "全部请求的趋势", res.Trend, []TrendPoint{{
+		Ts: base.UnixMilli(), Total: 3, Success: 1, Error: 1, Running: 1,
+		Prompt: 12, Completion: 6, Tokens: 18, Cached: 3, AvgTps: 40, AvgFirstChunkMs: 2.75,
+	}})
+	requireStat(t, "首包分布 (s)", res.Latency.FirstChunk.Avg, 0.00125)
+	requireStat(t, "首包榜单 (ms)", res.Slowest[0].FirstChunkMs, 1.25)
+	requireStat(t, "代理分布 (ms)", res.Latency.Proxy.Avg, 1)
+	requireStat(t, "KPI 成功率", res.KPI.SuccessRate, 50)
+	requireStat(t, "KPI 缓存命中率", res.KPI.CacheHitRate, 25)
+	metrics := GroupStat{
+		Total: 3, Success: 1, Error: 1, Running: 1, SuccessRate: 50,
+		Prompt: 12, Completion: 6, TotalTokens: 18, Cached: 3, CacheHitRate: 25,
+		AvgTps: 10, MaxTps: 80, AvgFirstChunkMs: 1.25, P95FirstChunkMs: 1.25,
+		AvgProxyMs: 1, Retries: 3,
+	}
+	for _, tc := range []struct {
+		groups []GroupStat
+		name   string
+		model  string
+	}{
+		{res.ByModel, "gpt-4o-2024", ""},
+		{res.ByProvider, "prov-a", ""},
+		{res.ByKey, "admin", ""},
+		{res.ByName, "gpt-4o", ""},
+		{res.ByUserAgent, "-", ""},
+		{res.ByModelProvider, "gpt-4o · prov-a", "gpt-4o"},
+		{res.ByProviderModel, "gpt-4o-2024 · prov-a", "gpt-4o-2024"},
+	} {
+		want := metrics
+		want.Name = tc.name
+		if tc.model != "" {
+			want.Model, want.Provider = tc.model, "prov-a"
+		}
+		requireStat(t, tc.name, tc.groups, []GroupStat{want})
+	}
 }
 
 func TestAggregateMixedCurrency(t *testing.T) {
@@ -494,11 +543,8 @@ func TestAggregateTrendBuckets(t *testing.T) {
 
 func TestAggregateTrendCostPinnedByThreeTierPricing(t *testing.T) {
 	t.Parallel()
-	base := statsBaseTime()
-	l := logAt(1, base, consts.StatusSuccess)
-	l.PromptTokens = 1000
-	l.PromptTokensDetails = models.PromptTokensDetails{CachedTokens: 400}
-	l.CompletionTokens = 200
+	l := logAt(1, statsBaseTime(), consts.StatusSuccess)
+	l.Usage = statsUsage(1000, 400, 200)
 	setStatsRates(&l, 3, 0.3, 15)
 
 	res := hourlyStats(l)
@@ -566,20 +612,24 @@ func requireJointGroup(t *testing.T, groups []GroupStat, model, provider string)
 	return GroupStat{}
 }
 
-func namedProviderLog(at time.Time, name, provider string, tps float64, first time.Duration) models.ChatLog {
-	l := timedLog(1, at, consts.StatusSuccess, tps, first)
-	l.Name, l.ProviderModel, l.ProviderName = name, name+"-v1", provider
+func routedLog(name, model, provider string) models.ChatLog {
+	l := logAt(1, statsBaseTime(), consts.StatusSuccess)
+	l.Name, l.ProviderModel, l.ProviderName = name, model, provider
 	return l
 }
 
 func TestAggregateByNameProvider(t *testing.T) {
 	t.Parallel()
-	base := time.Now()
+	mk := func(name, provider string, tps float64, first time.Duration) models.ChatLog {
+		l := routedLog(name, name+"-v1", provider)
+		l.Tps, l.FirstChunkTime = tps, first
+		return l
+	}
 	logs := []models.ChatLog{
-		namedProviderLog(base, "claude", "快上游", 40, 300*time.Millisecond),
-		namedProviderLog(base, "claude", "快上游", 60, 500*time.Millisecond),
-		namedProviderLog(base, "claude", "慢上游", 10, 3*time.Second),
-		namedProviderLog(base, "gpt", "快上游", 5, time.Second),
+		mk("claude", "快上游", 40, 300*time.Millisecond),
+		mk("claude", "快上游", 60, 500*time.Millisecond),
+		mk("claude", "慢上游", 10, 3*time.Second),
+		mk("gpt", "快上游", 5, time.Second),
 	}
 	res := hourlyStats(logs...)
 	joint := res.ByModelProvider
@@ -600,22 +650,22 @@ func TestAggregateByNameProvider(t *testing.T) {
 	requireGroupTotals(t, "同一请求名下的不同上游模型", reRouted.ByModelProvider, map[string]int64{"claude · 快上游": 2})
 }
 
+func providerModelLogs() []models.ChatLog {
+	logs := []models.ChatLog{
+		routedLog("chat", "gpt-4o", "openai"),
+		routedLog("chat", "gpt-4o-mini", "openai"),
+		routedLog("chat", "claude-sonnet", "anthropic"),
+		routedLog("chat", "claude-sonnet", "proxy-a"),
+	}
+	for i, tokens := range []int64{10, 20, 40, 80} {
+		logs[i].Usage = statsUsage(tokens, 0, 0)
+	}
+	return logs
+}
+
 func TestAggregateByProviderModel(t *testing.T) {
 	t.Parallel()
-	base := time.Now()
-	mk := func(providerModel, provider string, total int64) models.ChatLog {
-		l := logAt(1, base, consts.StatusSuccess)
-		l.ProviderModel, l.ProviderName = providerModel, provider
-		l.Usage = statsUsage(total, 0, 0)
-		return l
-	}
-
-	res := hourlyStats(
-		mk("gpt-4o", "openai", 10),
-		mk("gpt-4o-mini", "openai", 20),
-		mk("claude-sonnet", "anthropic", 40),
-		mk("claude-sonnet", "proxy-a", 80),
-	)
+	res := hourlyStats(providerModelLogs()...)
 
 	requireStat(t, "模型供应商分组数", len(res.ByProviderModel), 4)
 	joint := requireJointGroup(t, res.ByProviderModel, "claude-sonnet", "anthropic")
@@ -631,37 +681,20 @@ func TestAggregateByProviderModel(t *testing.T) {
 		sumByModel[g.Model] += g.TotalTokens
 		sumByProvider[g.Provider] += g.TotalTokens
 	}
-	for _, tc := range []struct {
-		name   string
-		groups []GroupStat
-		joint  map[string]int64
-	}{
-		{"byModel", res.ByModel, sumByModel},
-		{"byProvider", res.ByProvider, sumByProvider},
-	} {
+	tokensByName := func(groups []GroupStat) map[string]int64 {
 		sums := map[string]int64{}
-		for _, g := range tc.groups {
+		for _, g := range groups {
 			sums[g.Name] += g.TotalTokens
 		}
-		requireStat(t, tc.name, tc.joint, sums)
+		return sums
 	}
-	blank := hourlyStats(mk("m1", "", 5))
-	requireStat(t, "空供应商", len(blank.ByProviderModel), 1)
-	requireJointGroup(t, blank.ByProviderModel, "m1", "-")
+	requireStat(t, "byModel", sumByModel, tokensByName(res.ByModel))
+	requireStat(t, "byProvider", sumByProvider, tokensByName(res.ByProvider))
 }
 
 func TestAggregateByModelUsesProviderModel(t *testing.T) {
 	t.Parallel()
-	mk := func(name, providerModel string) models.ChatLog {
-		l := logAt(1, time.Now(), consts.StatusSuccess)
-		l.Name, l.ProviderModel = name, providerModel
-		return l
-	}
-	logs := []models.ChatLog{
-		mk("chat", "gpt-4o"),
-		mk("chat", "gpt-4o-mini"),
-		mk("chat", "claude-sonnet"),
-	}
+	logs := providerModelLogs()[:3]
 	res := hourlyStats(logs...)
 
 	requireGroupTotals(t, "按上游模型名（前缀同名不能合并）", res.ByModel, map[string]int64{
@@ -679,32 +712,24 @@ func TestAggregateByModelUsesProviderModel(t *testing.T) {
 	requireStat(t, "按模型下钻", wrong.KPI.Total, 0)
 }
 
-func TestAggregateModelProviderFieldsOnlyOnJoint(t *testing.T) {
-	t.Parallel()
-	res := hourlyStats(logAt(1, time.Now(), consts.StatusSuccess))
-	requireStat(t, "联合分组数", len(res.ByModelProvider), 1)
-	requireJointGroup(t, res.ByModelProvider, "gpt-4o", "prov-a")
-	for _, groups := range [][]GroupStat{res.ByModel, res.ByProvider} {
-		requireStat(t, "分组数", len(groups), 1)
-		requireJointGroup(t, groups, "", "")
-	}
-}
-
 func TestAggregateJointLabelDashesEmptyParts(t *testing.T) {
 	t.Parallel()
-	base := statsBaseTime()
 	logs := []models.ChatLog{
-		namedProviderLog(base, "", "p", 0, 0),
-		namedProviderLog(base, "m", "", 0, 0),
-		namedProviderLog(base, "", "", 0, 0),
+		routedLog("", "", "p"),
+		routedLog("m", "m1", ""),
+		routedLog("", "", ""),
 	}
+	logs[1].Usage = statsUsage(5, 0, 0)
+	emptyProvider := hourlyStats(logs[1])
+	requireStat(t, "空供应商", len(emptyProvider.ByProviderModel), 1)
+	requireJointGroup(t, emptyProvider.ByProviderModel, "m1", "-")
 	requireGroupTotals(t, "空名联合分组", hourlyStats(logs...).ByModelProvider, map[string]int64{
 		"- · p": 1,
 		"m · -": 1,
 		"- · -": 1,
 	})
 	blank := hourlyStats(logs[2])
-	for _, g := range [][]GroupStat{blank.ByName, blank.ByProvider, blank.ByUserAgent} {
+	for _, g := range [][]GroupStat{blank.ByName, blank.ByModel, blank.ByProvider, blank.ByUserAgent} {
 		requireGroupTotals(t, "空名称", g, map[string]int64{"-": 1})
 	}
 }
@@ -745,16 +770,16 @@ func TestAggregateErrors(t *testing.T) {
 	requireStat(t, "429 数量", first.Count, 2)
 	requireStat(t, "第二个错误码", second.Code, "402")
 	requireStat(t, "402 数量", second.Count, 1)
-	requireStat(t, "429 受影响供应商数", len(first.Providers), 2)
-	requireStat(t, "429 受影响模型数", len(first.Models), 2)
-	requireStat(t, "429 样本数", len(first.Samples), 2)
-	requireStat(t, "首个样本的日志 ID", first.Samples[0].ID, 1)
-	if first.Samples[0].Error == "" {
-		t.Fatal("样本应保留错误文本")
-	}
-	requireStat(t, "错误趋势桶数", len(res.ErrorTrend), 2)
-	requireStat(t, "错误趋势只填 Error 字段（首桶）", res.ErrorTrend[0], TrendPoint{Ts: base.UnixMilli(), Error: 2})
-	requireStat(t, "错误趋势第二桶", res.ErrorTrend[1], TrendPoint{Ts: base.Add(time.Hour).UnixMilli(), Error: 1})
+	requireStat(t, "429 供应商", first.Providers, []CountItem{{"p1", 1}, {"p2", 1}})
+	requireStat(t, "429 模型", first.Models, []CountItem{{"claude", 1}, {"gpt", 1}})
+	requireStat(t, "429 样本", first.Samples, []ErrorSample{
+		{ID: 1, CreatedAt: base.UnixMilli(), Error: "status: 429, body: rate limited"},
+		{ID: 2, CreatedAt: base.UnixMilli(), Error: "status: 429, body: rate limited"},
+	})
+	requireStat(t, "错误趋势只填 Ts 与 Error", res.ErrorTrend, []TrendPoint{
+		{Ts: base.UnixMilli(), Error: 2},
+		{Ts: base.Add(time.Hour).UnixMilli(), Error: 1},
+	})
 }
 
 func TestAggregateErrorTrendObservedWindow(t *testing.T) {
@@ -974,6 +999,9 @@ func TestAggregateLeaderboardTieOrder(t *testing.T) {
 	check(increasing, []uint{25, 24, 23, 22, 21, 20, 19, 18, 17, 16})
 	check([]float64{5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 1, 3}, []uint{5, 6, 7, 8, 9, 10, 1, 2, 3, 4})
 	check([]float64{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}, firstK)
+	// 榜满后替换末位、插入中间、追平边界，先到的同分项仍然在前。
+	check([]float64{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 3, 4},
+		[]uint{6, 13, 12, 8, 5, 9, 11, 3, 15, 1})
 
 	errors := make([]models.ChatLog, 12)
 	for i := range errors {
@@ -1151,20 +1179,11 @@ func TestRatioMeanMaxOf(t *testing.T) {
 	requireStat(t, "最大值", got.Max, 3)
 }
 
-func TestHead(t *testing.T) {
+func TestAggregateErrorNameCounts(t *testing.T) {
 	t.Parallel()
-	requireStat(t, "nil", head([]int(nil), 5), []int{})
-	requireStat(t, "不足上限", head([]int{1, 2}, 5), []int{1, 2})
-	big := []int{1, 2, 3, 4, 5}
-	got := head(big, 2)
-	requireStat(t, "截取", got, []int{1, 2})
-	got[0] = 99
-	requireStat(t, "原数组", big[0], 1)
-}
-
-func TestBump(t *testing.T) {
-	t.Parallel()
-	var items []CountItem
+	var counts nameCounts
+	requireStat(t, "nil", counts.top(5), []CountItem{})
+	counts = make(nameCounts)
 	for _, tc := range []struct {
 		name string
 		want []CountItem
@@ -1172,18 +1191,17 @@ func TestBump(t *testing.T) {
 		{"a", []CountItem{{"a", 1}}},
 		{"a", []CountItem{{"a", 2}}},
 		{"b", []CountItem{{"a", 2}, {"b", 1}}},
-		{"", []CountItem{{"a", 2}, {"b", 1}, {"-", 1}}},
+		{"", []CountItem{{"a", 2}, {"-", 1}, {"b", 1}}},
 	} {
-		items = bump(items, tc.name)
-		requireStat(t, tc.name, items, tc.want)
+		counts.add(tc.name)
+		requireStat(t, tc.name, counts.top(5), tc.want)
 	}
-}
-
-func TestTopN(t *testing.T) {
-	t.Parallel()
-	items := []CountItem{{"b", 1}, {"a", 3}, {"d", 3}, {"c", 2}}
-	requireStat(t, "并列排序", topN(items, 3), []CountItem{{"a", 3}, {"d", 3}, {"c", 2}})
-	requireStat(t, "不足上限", topN([]CountItem{{"x", 1}}, 5), []CountItem{{"x", 1}})
+	counts = nameCounts{"b": 1, "a": 3, "d": 3, "c": 2}
+	got := counts.top(3)
+	requireStat(t, "并列排序与截取", got, []CountItem{{"a", 3}, {"d", 3}, {"c", 2}})
+	got[0].Count = 99
+	requireStat(t, "截取不影响后续结果", counts.top(2), []CountItem{{"a", 3}, {"d", 3}})
+	requireStat(t, "不足上限", nameCounts{"x": 1}.top(5), []CountItem{{"x", 1}})
 }
 
 func insertStatsLogs(t *testing.T, rows ...models.ChatLog) {
@@ -1239,19 +1257,24 @@ func TestLoadChatLogsNewestFirst(t *testing.T) {
 }
 
 func TestLoadChatLogsFilters(t *testing.T) {
-	setupStatsDB(t)
+	setupStatsKeys(t)
 	base := statsBaseTime()
+	row := func(id uint, status, name, suffix string, key uint) models.ChatLog {
+		l := logAt(id, base.Add(time.Duration(id)*time.Minute), status)
+		l.Name, l.ProviderName, l.ProviderModel = name, "prov-"+suffix, "m-"+suffix
+		l.UserAgent, l.AuthKeyID = "ua-"+suffix, key
+		return l
+	}
 	seed := []models.ChatLog{
-		{CreatedAt: base.Add(1 * time.Minute), Status: consts.StatusSuccess, Name: "gpt-4o", ProviderName: "prov-a", ProviderModel: "m-a", UserAgent: "ua-a", AuthKeyID: 1, Currency: "CNY"},
-		{CreatedAt: base.Add(2 * time.Minute), Status: consts.StatusError, Name: "claude", ProviderName: "prov-b", ProviderModel: "m-b", UserAgent: "ua-b", AuthKeyID: 2, Currency: "CNY"},
-		{CreatedAt: base.Add(3 * time.Minute), Status: consts.StatusRunning, Name: "gpt-4o", ProviderName: "prov-a", ProviderModel: "m-a", UserAgent: "ua-a", AuthKeyID: 0, Currency: "CNY"},
+		row(1, consts.StatusSuccess, "gpt-4o", "a", 1),
+		row(2, consts.StatusError, "claude", "b", 2),
+		row(3, consts.StatusRunning, "gpt-4o", "a", 0),
 	}
 	insertStatsLogs(t, seed...)
 
 	check := func(name string, filter StatsFilter, want int) {
 		t.Run(name, func(t *testing.T) {
-			logs := loadStatsLogs(t, filter, false)
-			requireStat(t, "匹配日志数", len(logs), want)
+			assertSameStats(t, filter, want, false)
 			requireStat(t, "内存筛选", Aggregate(seed, filter).KPI.Total, int64(want))
 		})
 	}
@@ -1284,37 +1307,25 @@ func TestComputeStats(t *testing.T) {
 	bad.Error = `status: 429, body: rate limited`
 
 	insertStatsLogs(t, ok, bad)
-	res := computeTestStats(t, StatsFilter{}, false)
-	if res.KPI.Total != 2 || res.KPI.Success != 1 || res.KPI.Failed != 1 {
-		t.Fatalf("KPI 不符：%+v", res.KPI)
-	}
-	if res.KPI.SuccessRate != 50 {
-		t.Fatalf("成功率应为 50，实得 %v", res.KPI.SuccessRate)
-	}
-	if len(res.Errors) != 1 || res.Errors[0].Code != "429" {
-		t.Fatalf("错误归类不符：%+v", res.Errors)
-	}
-}
+	res := assertSameStats(t, StatsFilter{}, 2, false)
+	requireStat(t, "成功数", res.KPI.Success, 1)
+	requireStat(t, "失败数", res.KPI.Failed, 1)
+	requireStat(t, "成功率", res.KPI.SuccessRate, 50)
+	requireStat(t, "错误类别数", len(res.Errors), 1)
+	requireStat(t, "错误码", res.Errors[0].Code, "429")
 
-func TestComputeStatsFillsTrendWindow(t *testing.T) {
-	setupStatsDB(t)
-	base := statsBaseTime()
-	insertStatsLogs(t,
-		logAt(1, base, consts.StatusSuccess),
-		logAt(2, base.Add(time.Minute), consts.StatusError),
-	)
 	f := StatsFilter{From: base, To: base.Add(4 * time.Hour), Granularity: "1h"}
-	res := computeTestStats(t, f, false)
+	res = assertSameStats(t, f, 2, false)
 	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 2, 0, 0, 0)
-	if len(res.ErrorTrend) != 4 || res.ErrorTrend[1].Error != 0 {
-		t.Fatalf("错误序列应补到同一窗口：%+v", res.ErrorTrend)
+	requireStat(t, "错误序列桶数", len(res.ErrorTrend), 4)
+	for i, p := range res.Trend {
+		requireStat(t, "错误桶", res.ErrorTrend[i], TrendPoint{Ts: p.Ts, Error: p.Error})
 	}
 
 	setStatsScanLimit(t, 1)
-	res = computeTestStats(t, f, true)
-	if len(res.Trend) != 1 {
-		t.Fatalf("触顶时不该补零，want 1 个桶，got %d：%+v", len(res.Trend), res.Trend)
-	}
+	res = assertSameStats(t, f, 1, true)
+	requireHourlyTotals(t, res.Trend, base.UnixMilli(), 1)
+	requireStat(t, "触顶只保留最新错误", res.ErrorTrend, []TrendPoint{{Ts: base.UnixMilli(), Error: 1}})
 }
 
 func TestComputeStatsPropagatesDBError(t *testing.T) {
@@ -1329,11 +1340,13 @@ func TestComputeStatsPropagatesDBError(t *testing.T) {
 	}
 }
 
-func setupStatsKeys(t *testing.T, keys ...models.AuthKey) []models.AuthKey {
+func setupStatsKeys(t *testing.T, names ...string) []models.AuthKey {
 	t.Helper()
 	setupStatsDB(t)
 	requireNoError(t, models.DB.AutoMigrate(&models.AuthKey{}))
-	for i := range keys {
+	keys := make([]models.AuthKey, len(names))
+	for i, name := range names {
+		keys[i] = models.AuthKey{Name: name, Key: fmt.Sprintf("test-key-%d", i)}
 		requireNoError(t, models.DB.Create(&keys[i]).Error)
 	}
 	return keys
@@ -1347,11 +1360,7 @@ func resolvedKeyGroups(t *testing.T, groups []GroupStat) []GroupStat {
 }
 
 func TestResolveKeyGroups(t *testing.T) {
-	keys := setupStatsKeys(t,
-		models.AuthKey{Name: "  前端项目  ", Key: "k1"}, // 带空白，应被 trim
-		models.AuthKey{Name: "后端项目", Key: "k2"},
-		models.AuthKey{Name: "   ", Key: "k3"}, // 空名，应保留 ID
-	)
+	keys := setupStatsKeys(t, "  前端项目  ", "后端项目", "   ")
 	blank := fmt.Sprint(keys[2].ID)
 	groups := resolvedKeyGroups(t, []GroupStat{
 		{Name: "admin"},
@@ -1379,23 +1388,18 @@ func TestResolveKeyGroupsQueryErrorKeepsIDs(t *testing.T) {
 }
 
 func TestComputeStatsResolvesKeyGroups(t *testing.T) {
-	keys := setupStatsKeys(t, models.AuthKey{Name: "报表项目", Key: "sk-test"})
+	keys := setupStatsKeys(t, "报表项目")
 	l := logAt(1, time.Now(), consts.StatusSuccess)
 	l.AuthKeyID = keys[0].ID
 	insertStatsLogs(t, l)
 
-	res := computeTestStats(t, StatsFilter{}, false)
-	if len(res.ByKey) != 1 || res.ByKey[0].Name != "报表项目" {
-		t.Fatalf("ByKey 应解析为名称：%+v", res.ByKey)
-	}
+	res := assertSameStats(t, StatsFilter{}, 1, false)
+	requireGroupTotals(t, "密钥名", res.ByKey, map[string]int64{"报表项目": 1})
 }
 
 func TestResolveKeyGroupsMergesSameName(t *testing.T) {
 
-	keys := setupStatsKeys(t,
-		models.AuthKey{Name: "同一项目", Key: "k-a"},
-		models.AuthKey{Name: "同一项目", Key: "k-b"},
-	)
+	keys := setupStatsKeys(t, "同一项目", "同一项目")
 
 	groups := resolvedKeyGroups(t, []GroupStat{
 		{
@@ -1422,10 +1426,7 @@ func TestResolveKeyGroupsMergesSameName(t *testing.T) {
 
 func TestResolveKeyGroupsKeepsDistinctNames(t *testing.T) {
 
-	keys := setupStatsKeys(t,
-		models.AuthKey{Name: "甲项目", Key: "k0"},
-		models.AuthKey{Name: "乙项目", Key: "k1"},
-	)
+	keys := setupStatsKeys(t, "甲项目", "乙项目")
 
 	groups := resolvedKeyGroups(t, []GroupStat{
 		{Name: fmt.Sprint(keys[0].ID), Total: 1},

@@ -1,4 +1,5 @@
 {
+  "config_changed": "The saved settings have changed. Note your edits, then cancel and reopen the editor to review the latest settings.",
   "actions": {
     "save": "Save",
     "saving": "Saving...",

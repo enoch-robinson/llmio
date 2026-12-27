@@ -251,5 +251,5 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 }
 
 func (s *scanner) tracking() bool {
-	return !s.projection && !s.recheck && !s.knownOnly && s.plan.Engine != nil && s.plan.audit.enabled()
+	return s.stage == inputScan && !s.knownOnly && s.plan.Engine != nil && s.plan.audit.enabled()
 }

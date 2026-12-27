@@ -654,7 +654,7 @@ func apiCandidate(c candidate) (int, int) {
 		(end == len(c.text) || c.text[end] <= ' ') && buildLog.MatchString(c.text[start:end]) {
 		return 0, 0
 	}
-	return c.keep(!(compound.MatchString(c.text[c.start-2:c.end]) && boundary(c.text, c.start-2, c.end)))
+	return c.keep(!(compound.MatchString(c.text[c.start-2:c.end]) && boundary(c.text, c.start-2, c.end, displayWord)))
 }
 
 func labelCandidate(c candidate) (int, int) {

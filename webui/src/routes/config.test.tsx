@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom"
 import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { deferred, deferNext } from "@/test/async"
+import { deferred, deferNext, deferNextInAct } from "@/test/async"
 import { CompressionCard } from "@/routes/compression-card"
 import ConfigPage from "@/routes/config"
 import { ModelAutofillCard } from "@/routes/model-autofill-card"
@@ -19,19 +19,8 @@ import {
   VACUUM_BYTES_PER_SEC,
   VACUUM_DISK_MARGIN,
 } from "@/lib/compression"
+import * as api from "@/lib/api"
 import {
-  configAPI,
-  getCleanupHistory,
-  getCompression,
-  getPeakCalendar,
-  pauseCompression,
-  reclaimStorage,
-  rollbackCompression,
-  runCompression,
-  stopReclaim,
-  updateCompressionPolicy,
-  updateReclaimPolicy,
-  vacuumStorage,
   type AnthropicCountTokens,
   type CompressionDBStats,
   type CompressionStatus,
@@ -69,21 +58,7 @@ vi.mock("@/lib/api", () => ({
   vacuumStorage: vi.fn(),
 }))
 
-const mocked = {
-  getConfig: vi.mocked(configAPI.getConfig),
-  updateConfig: vi.mocked(configAPI.updateConfig),
-  getCleanupHistory: vi.mocked(getCleanupHistory),
-  getPeakCalendar: vi.mocked(getPeakCalendar),
-  getCompression: vi.mocked(getCompression),
-  runCompression: vi.mocked(runCompression),
-  pauseCompression: vi.mocked(pauseCompression),
-  rollbackCompression: vi.mocked(rollbackCompression),
-  updateCompressionPolicy: vi.mocked(updateCompressionPolicy),
-  reclaimStorage: vi.mocked(reclaimStorage),
-  stopReclaim: vi.mocked(stopReclaim),
-  updateReclaimPolicy: vi.mocked(updateReclaimPolicy),
-  vacuumStorage: vi.mocked(vacuumStorage),
-}
+const mocked = vi.mocked({ ...api, ...api.configAPI })
 
 const connection = {
   base_url: "https://saved.example.com",
@@ -488,6 +463,21 @@ describe("系统配置页 · 错误", () => {
     expect(await screen.findByText("已配置 · new.example.com")).toBeInTheDocument()
     expect(toast.success).toHaveBeenCalledWith("Anthropic 令牌计数配置已保存")
     expect(cleanup.getByText("已启用 · 保留最近 7 天")).toBeInTheDocument()
+  })
+
+  it("重新打开清理历史后，上一轮的迟到响应不能覆盖新记录", async () => {
+    const user = userEvent.setup()
+    const old = deferNextInAct(mocked.getCleanupHistory)
+    mocked.getCleanupHistory.mockResolvedValueOnce(historyPage([historyRecord()]))
+    renderPage()
+    const history = row("日志定时清理").getByRole("button", { name: "查看清理历史" })
+    await user.click(history)
+    await user.keyboard("{Escape}")
+    await user.click(history)
+    const dialog = within(await screen.findByRole("dialog"))
+    await dialog.findByText("12")
+    await old.resolve(historyPage([]))
+    expect(dialog.getByText("12")).toBeInTheDocument()
   })
 
   it("清理历史失败时保留原文而不显示空，重试就地恢复记录", async () => {
@@ -1264,6 +1254,23 @@ describe("系统配置页 · 自动填写", () => {
     expect(dialog.queryByRole("textbox")).not.toBeInTheDocument()
     await save(["litellm"], false)
     expect(screen.queryByText(/自定义来源：litellm/)).not.toBeInTheDocument()
+  })
+
+  it("取消后保存回执仍更新已存策略，不影响新草稿", async () => {
+    const pending = deferNextInAct(mocked.updateConfig)
+    const { user, click, expand } = await openAutofill()
+    fireEvent.change(await expand(), { target: { value: "litellm" } })
+    await click("保存")
+    await click("取消")
+    await user.click(screen.getByRole("button", { name: "编辑配置" }))
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled()
+    await pending.resolve(config(""))
+    expect(screen.getByRole("dialog")).toHaveTextContent("推荐来源（自动匹配）")
+    expect(screen.getByRole("alert")).toHaveTextContent("已保存的配置有更新")
+    await user.keyboard("{Enter}")
+    expect(mocked.updateConfig).toHaveBeenCalledTimes(1)
+    await user.keyboard("{Escape}")
+    expect(screen.getByText(/自定义来源：litellm/)).toBeInTheDocument()
   })
 
   it("未配置时展示推荐来源摘要，高级来源默认折叠", async () => {

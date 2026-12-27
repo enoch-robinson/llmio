@@ -4,31 +4,18 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestRouterAdminTokenIsolation(t *testing.T) {
 	t.Setenv("LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE", "false")
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatal(err)
-	}
-	old := models.DB
-	models.DB = db
+	db := testdb.Open(t, ":memory:")
+	t.Cleanup(service.InvalidateAuthKeyCache)
+	testdb.Use(t, db, &models.AuthKey{})
 	service.InvalidateAuthKeyCache()
-	defer func() { models.DB = old; service.InvalidateAuthKeyCache() }()
 	router := newRouter("console")
 	for _, tc := range []struct {
 		method, path, header, value string
