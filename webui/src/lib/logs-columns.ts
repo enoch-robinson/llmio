@@ -13,7 +13,7 @@ import { formatBytes, formatCost, formatDurationNs, formatFull, formatNumber, fo
  * 被注册表移除的列 id 会在 prefs 侧被 `keepKnownColumns` 修剪掉。
  */
 
-export interface LogColumn {
+interface ColumnLayout {
   /** 稳定标识，同时是 localStorage 里的列 id。 */
   id: string
   /** i18n 键（`logs:table.<id>`）。特殊列（勾选框、操作）留空。 */
@@ -26,14 +26,14 @@ export interface LogColumn {
   headClass?: string
   /** 数据单元格的附加类名。 */
   cellClass?: string
-  /**
-   * 取值函数：把一条日志变成显示文本。纯函数，无 IO。
-   * 特殊列（勾选框、操作、状态、缓存）不需要取值函数，渲染层按 `kind` 或 `id` 处理。
-   */
-  value?: (log: ChatLog) => string
-  /** 特殊渲染器提示。缺省即纯文本。 */
-  kind?: "status" | "cache" | "role"
 }
+
+// 每列必须指定取值函数或特殊渲染器；仅选择和操作列由页面直接绘制。
+export type LogColumn = ColumnLayout & (
+  | { value: (log: ChatLog) => string; kind?: never }
+  | { kind: "status" | "cache" | "role"; value?: never }
+  | { id: "select" | "actions"; always: true; kind?: never; value?: never }
+)
 
 /** 计算一条日志的总成本。单价按每 1M tokens 计，与 log-detail-sheet 同口径。 */
 export function computeCost(log: ChatLog): number {
@@ -92,9 +92,6 @@ export const LOG_COLUMNS: readonly LogColumn[] = [
   { id: "upstream_style", labelKey: "table.upstream_style", cellClass: "text-xs", value: (l) => l.upstream_style || "-" },
   { id: "bridge_notes", labelKey: "table.bridge_notes", cellClass: "max-w-[160px] truncate text-xs", value: (l) => l.bridge_notes || "-" },
 ]
-
-/** 当前所有列的 id，按注册顺序排列。用于 prefs 的 `keepKnownColumns`。 */
-export const LOG_COLUMN_IDS: readonly string[] = LOG_COLUMNS.map((c) => c.id)
 
 /** 所有可切换的列 id（不含 `always` 的列——它们不需要持久化）。 */
 export const LOG_TOGGLEABLE_IDS: readonly string[] = LOG_COLUMNS.filter((c) => !c.always).map((c) => c.id)

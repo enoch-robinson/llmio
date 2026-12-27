@@ -350,7 +350,7 @@ func dropRequestFields(obj rawObject, chat bool) []string {
 			opts, _ := parseObject(value)
 			usage := string(opts["include_usage"])
 			if len(opts) == 1 && (usage == "true" || usage == "false") {
-				continue // handled locally by AdaptWithOptions
+				continue // handled locally by AdaptWithObserver
 			}
 		}
 		dropped = append(dropped, field)

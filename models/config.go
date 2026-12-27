@@ -1,6 +1,13 @@
 package models
 
-import "gorm.io/gorm"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"gorm.io/gorm"
+)
 
 type Config struct {
 	gorm.Model
@@ -13,8 +20,6 @@ const (
 	KeyAnthropicCountTokens = "anthropic_count_tokens"
 	KeyLogCleanupPolicy     = "log_cleanup_policy"
 	// KeyLogCompressPolicy / KeyLogCompressState 是数据库压缩的迁移策略与进度。
-	// 进度落在 Config 里而不是新开一张表：迁移状态就是一行 JSON，而新表要走
-	// AutoMigrate——在 7 GB 的库上，能不加表就不加表。
 	KeyLogCompressPolicy  = "log_compress_policy"
 	KeyLogCompressState   = "log_compress_state"
 	KeyLogDecompressState = "log_decompress_state"
@@ -32,10 +37,36 @@ const (
 	// KeySelfHealPolicy 是"上游拒收请求体参数时的同家删参重试"策略。
 	// 见 SelfHealPolicy。
 	KeySelfHealPolicy = "self_heal_policy"
-	// KeyChatLogsBackfillState 标记 chat_logs 两条兼容回填已完成；只对加列前的
-	// 存量行有意义，标记在则启动时整段跳过。见 init.go 的回填门槛。
-	KeyChatLogsBackfillState = "chat_logs_backfill_state"
 )
+
+func SaveConfigValue(ctx context.Context, key, value string) error {
+	var row Config
+	err := DB.WithContext(ctx).Where("key = ?", key).First(&row).Error
+	switch {
+	case err == nil:
+		row.Value = value
+		return DB.WithContext(ctx).Save(&row).Error
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		return DB.WithContext(ctx).Create(&Config{Key: key, Value: value}).Error
+	default:
+		return err
+	}
+}
+
+// EnsureConfigIfMissing 只填缺失的默认配置。Key 没有唯一约束，检查与插入须在同一条 SQL 内完成。
+func EnsureConfigIfMissing(ctx context.Context, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	return DB.WithContext(ctx).Exec(
+		"INSERT INTO configs (`key`, `value`, `created_at`, `updated_at`) "+
+			"SELECT ?, ?, ?, ? WHERE NOT EXISTS ("+
+			"SELECT 1 FROM configs WHERE `key` = ? AND `deleted_at` IS NULL)",
+		key, string(raw), now, now, key,
+	).Error
+}
 
 type AnthropicCountTokens struct {
 	BaseURL string `json:"base_url"`

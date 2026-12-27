@@ -51,14 +51,14 @@ docker compose ps
 curl -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" http://127.0.0.1:7070/api/version
 ```
 
-升级：
+升级前停服并备份 `./db`，用副本核对[数据库结构](../docs/db-schema.md)。当前版本不升级旧库；结构不匹配时应继续使用原版本与原目录，或给新实例挂载独立空目录。
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-容器重建不会删除 `./db`。升级前建议先停止容器并复制这个目录。
+容器重建会保留挂载的 `./db`。
 
 ## Docker
 

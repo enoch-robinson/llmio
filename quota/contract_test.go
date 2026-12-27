@@ -229,64 +229,29 @@ func TestNormalizeErrorIsNotSilentEmpty(t *testing.T) {
 	requireErrorContains(t, err, "没有任何可识别")
 }
 
-// 三者任意两个
-
 func TestNormalizeCompletion(t *testing.T) {
 	t.Parallel()
 	used, total, remaining := new(6.0), new(10.0), new(4.0)
-	tests := []struct {
-		name                               string
-		raw                                string
-		wantUsed, wantTotal, wantRemaining *float64
-	}{
-		{"给 total 与 remaining，推出 used", `{"total":10,"remaining":4}`, used, total, remaining},
-		{"给 used 与 remaining，推出 total", `{"used":6,"remaining":4}`, used, total, remaining},
-		{"给 used 与 total，推出 remaining", `{"used":6,"total":10}`, used, total, remaining},
-		{"三个都给，原样保留", `{"used":6,"total":10,"remaining":4}`, used, total, remaining},
-		{"只给 total", `{"total":10}`, nil, total, nil},
-		{"只给 used", `{"used":6}`, used, nil, nil},
-		{"只给 remaining", `{"remaining":4}`, nil, nil, remaining},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			it := normalizeOne(t, tc.raw)
-			checkOptionalFloat(t, it.Used, tc.wantUsed, "used")
-			checkOptionalFloat(t, it.Total, tc.wantTotal, "total")
-			checkOptionalFloat(t, it.Remaining, tc.wantRemaining, "remaining")
+	check := func(raw string, u, total, left *float64) {
+		t.Run(raw, func(t *testing.T) {
+			it := normalizeOne(t, raw)
+			checkOptionalFloat(t, it.Used, u, "used")
+			checkOptionalFloat(t, it.Total, total, "total")
+			checkOptionalFloat(t, it.Remaining, left, "remaining")
 		})
 	}
-}
+	check(`{"total":10,"remaining":4}`, used, total, remaining)
+	check(`{"used":6,"remaining":4}`, used, total, remaining)
+	check(`{"used":6,"total":10}`, used, total, remaining)
+	check(`{"used":6,"total":10,"remaining":3}`, used, total, new(3.0))
+	check(`{"total":10}`, nil, total, nil)
+	check(`{"used":6}`, used, nil, nil)
+	check(`{"remaining":4}`, nil, nil, remaining)
+	check(`{"used":"abc","total":10,"remaining":4}`, used, total, remaining)
+	check(`{"used":"6","total":"10.5"}`, used, new(10.5), new(4.5))
+	check(`{"remaining":"42%","total":100}`, new(58.0), new(100.0), new(42.0))
 
-func TestNormalizeNonNumericFieldsIgnored(t *testing.T) {
-	t.Parallel()
-	// 字段存在但不是数值：应当视为"没给"，而不是当成 0
-	it := normalizeOne(t, `{"used": "abc", "total": 10, "remaining": 4}`)
-	// used 被视作未提供，由 total - remaining 补出
-	approx(t, it.Used, 6, "used")
-}
-
-func TestNormalizeNumericStrings(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used": "6", "total": "10.5"}`)
-	approx(t, it.Used, 6, "used")
-	approx(t, it.Total, 10.5, "total")
-}
-
-func TestNormalizePercentSuffixStripped(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"remaining": "42%", "total": 100}`)
-	approx(t, it.Remaining, 42, "remaining")
-}
-
-func TestNormalizeFloatEdgeValues(t *testing.T) {
-	t.Parallel()
-	// NaN / Inf 不是合法数值，应视为未提供
-	raw := map[string]any{
-		"used":      math.NaN(),
-		"total":     math.Inf(1),
-		"remaining": 4.0,
-	}
+	raw := map[string]any{"used": math.NaN(), "total": math.Inf(1), "remaining": 4.0}
 	items := mustNormalize(t, raw, NormalizeOptions{})
 	checkOptionalFloat(t, items[0].Used, nil, "NaN")
 	checkOptionalFloat(t, items[0].Total, nil, "Inf")
@@ -320,32 +285,26 @@ func TestNormalizeRemainingAliases(t *testing.T) {
 	}
 }
 
-func TestNormalizeLabelFallsBackToID(t *testing.T) {
+func TestNormalizeMetadata(t *testing.T) {
 	t.Parallel()
-	it := normalizeOne(t, `{"items": {"mykey": {"used": 1, "total": 2}}}`)
+	it := normalizeOne(t, `{"items": {"mykey": {
+		"used":1, "total":2, "window":"每月", "extra":{"a":1,"b":"x"},
+		"resetAt":"2025-01-01 00:00:00", "expireAt":1735689600000
+	}}}`)
 	requireEqual(t, it.ID, "mykey")
 	requireEqual(t, it.Label, "mykey")
-}
+	requireEqual(t, it.Window, WindowMonth)
+	requireEqual(t, it.ResetAt, "2025-01-01T00:00:00Z")
+	requireEqual(t, it.ExpireAt, "2025-01-01T00:00:00Z")
+	requireEqual(t, it.Extra, map[string]any{"a": 1.0, "b": "x"})
 
-func TestNormalizeIDGeneration(t *testing.T) {
-	t.Parallel()
-	items := mustNormalize(t, parseJSON(t, `[{"used":1,"total":2},{"used":3,"total":4}]`),
-		NormalizeOptions{IDPrefix: "src-"})
+	raw := parseJSON(t, `[{"used":1,"extra":"not a map","resetAt":"下个月"},{"total":4}]`)
+	items := mustNormalize(t, raw, NormalizeOptions{IDPrefix: "src-"})
+	requireEqual(t, len(items), 2)
+	requireEqual(t, items[0].ResetAt, "")
+	requireEqual(t, len(items[0].Extra), 0)
 	requireEqual(t, items[0].ID, "src-item-1")
 	requireEqual(t, items[1].ID, "src-item-2")
-}
-
-func TestNormalizeNonMapExtraIgnored(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used":1,"total":2,"extra":"not a map"}`)
-	requireEqual(t, len(it.Extra), 0)
-}
-
-func TestNormalizeExtraPreserved(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used":1,"total":2,"extra":{"a":1,"b":"x"}}`)
-	requireEqual(t, it.Extra["a"], 1.0)
-	requireEqual(t, it.Extra["b"], "x")
 }
 
 func TestNormalizeStatus(t *testing.T) {
@@ -371,6 +330,7 @@ func TestStatusDerivation(t *testing.T) {
 		{name: "达到告警线", raw: `{"used": 85, "total": 100}`, warningAt: 80, want: StatusWarning},
 		{name: "恰好用完", raw: `{"used": 100, "total": 100}`, warningAt: 80, want: StatusExhausted},
 		{name: "超额", raw: `{"used": 120, "total": 100}`, warningAt: 80, want: StatusExhausted},
+		{name: "无剩余字段时按百分比判断用尽", raw: `{"used": 5, "percent": 120}`, warningAt: 80, want: StatusExhausted},
 		{name: "未设告警线则不低于告警", raw: `{"used": 85, "total": 100}`, warningAt: 0, want: StatusOK},
 		{name: "告警线为100时只有用尽才告警", raw: `{"used": 99, "total": 100}`, warningAt: 100, want: StatusOK},
 		{name: "剩余归零", raw: `{"remaining": 0}`, want: StatusExhausted},
@@ -420,34 +380,16 @@ func TestDefaultFormat(t *testing.T) {
 	})
 }
 
-func TestRenderItemNoDanglingSeparator(t *testing.T) {
+func TestNormalizeText(t *testing.T) {
 	t.Parallel()
-	// 这条用例钉的是一个被修掉的真实瑕疵：额度类默认模板在缺 total 时
-	// 会渲染成 "42 /  tokens"。它不是显示偏好问题，而是默认路径上的脏输出。
-	cases := []struct {
-		body string
-		want string
-	}{
-		{`{"remaining":42,"unit":"tokens"}`, "42"},
-		{`{"remaining":42,"currency":"CNY"}`, "42.00 CNY"},
-		{`{"used":3,"total":10,"unit":"tokens"}`, "7 / 10 tokens"},
-	}
-	for _, tc := range cases {
-		it := normalizeOne(t, tc.body)
-		requireEqual(t, it.Text, tc.want)
-	}
-}
-
-func TestTryRenderItem(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"remaining":7,"unit":"tokens"}`)
-	if text, ok := TryRenderItem(it); !ok || text != "7" {
-		t.Fatalf("应可展示，实得 %q %v", text, ok)
-	}
-
-	// 什么都没有 -> 空串，且明确回报"不可展示"，界面据此隐藏该条目
-	if text, ok := TryRenderItem(Item{}); ok || text != "" {
-		t.Fatalf("无分量时应隐藏，实得 %q %v", text, ok)
+	requireEqual(t, RenderItem(Item{}), "")
+	for body, want := range map[string]string{
+		`{"remaining":42,"unit":"tokens"}`:                                     "42",
+		`{"remaining":42,"currency":"CNY"}`:                                    "42.00 CNY",
+		`{"used":3,"total":10,"unit":"tokens"}`:                                "7 / 10 tokens",
+		`{"used":300,"total":1000,"unit":"tokens","format":"额度 {percent:0}%"}`: "额度 30%",
+	} {
+		requireEqual(t, normalizeOne(t, body).Text, want)
 	}
 }
 
@@ -472,28 +414,7 @@ func TestRenderTemplate(t *testing.T) {
 		{"未知占位符保留", "{nope}", "{nope}"},
 		{"未闭合花括号保留", "abc{used", "abc{used"},
 	})
-}
-
-func TestRenderTemplateMissingFieldsBecomeEmpty(t *testing.T) {
-	t.Parallel()
-	// 引用了没值的字段 → 该处渲染成空串，而不是 "0"
-	item := Item{Unit: UnitTokens}
-	requireEqual(t, RenderTemplate("{used}|{total}", item), "|")
-	requireEqual(t, RenderTemplate("{percent}", item), "")
-}
-
-func TestRenderItemUsesDefaultWhenNoFormat(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used":300,"total":1000,"unit":"tokens"}`)
-	if !strings.Contains(it.Text, "700") {
-		t.Fatalf("默认模板应渲染出剩余量，实得 %q", it.Text)
-	}
-}
-
-func TestRenderItemHonorsCustomFormat(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used":300,"total":1000,"unit":"tokens","format":"额度 {percent:0}%"}`)
-	requireEqual(t, it.Text, "额度 30%")
+	requireEqual(t, RenderTemplate("{used}|{total}|{percent}", Item{}), "||")
 }
 
 func TestHumanizeAmount(t *testing.T) {
@@ -591,88 +512,34 @@ func TestNormalizeIsDeterministic(t *testing.T) {
 	}
 }
 
-// percent 是"已用百分比"而非"剩余百分比"。
-// 这个方向搞反会让状态判断整体反转——用尽的显示成健康、健康的显示成用尽。
-func TestPercentMeansConsumedNotRemaining(t *testing.T) {
+// percent 表示已用比例。显式值优先，不能据此改写上游实际给出的用量。
+func TestNormalizePercent(t *testing.T) {
 	t.Parallel()
-	items := mustNormalize(t, parseJSON(t, `{"used": 90, "total": 100}`), NormalizeOptions{WarningAt: 80})
-	it := items[0]
-	approx(t, it.Percent, 90, "percent 应为已用百分比")
-	requireEqual(t, it.Status, StatusWarning)
-
-	// 反过来：只用了一成
-	items = mustNormalize(t, parseJSON(t, `{"used": 10, "total": 100}`), NormalizeOptions{WarningAt: 80})
-	requireEqual(t, items[0].Status, StatusOK)
-}
-
-// 字段透传
-
-func TestNormalizeWindowField(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used":1,"total":2,"window":"每月"}`)
-	requireEqual(t, it.Window, WindowMonth)
-}
-
-func TestNormalizeTimeFields(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{
-		"used":1,"total":2,
-		"resetAt":"2025-01-01 00:00:00",
-		"expireAt":1735689600000
-	}`)
-	requireEqual(t, it.ResetAt, "2025-01-01T00:00:00Z")
-	requireEqual(t, it.ExpireAt, "2025-01-01T00:00:00Z")
-}
-
-func TestNormalizeTimeFieldUnparsableBecomesEmpty(t *testing.T) {
-	t.Parallel()
-	// 解析不了的时间应当留空，而不是原样塞给前端
-	it := normalizeOne(t, `{"used":1,"total":2,"resetAt":"下个月"}`)
-	requireEqual(t, it.ResetAt, "")
-}
-
-// % 单位只给一个数时的行为：total 默认 100，因此给的是"已用"还是"剩余"
-// 由字段名决定，不做猜测。
-func TestCompleteSinglePercentValue(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name      string
-		raw       string
-		remaining float64
-		percent   float64
-	}{
-		{"只给 used", `{"used": 25, "unit": "%"}`, 75, 25},
-		{"只给 remaining", `{"remaining": 25, "unit": "%"}`, 25, 75},
-		{"默认总量为 100", `{"used": 30, "unit": "%"}`, 70, 30},
-		{"剩余 42%", `{"remaining": 42, "unit": "%"}`, 42, 58},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			it := normalizeOne(t, tc.raw)
+	check := func(raw string, used, percent float64, status Status) {
+		t.Run(raw, func(t *testing.T) {
+			items := mustNormalize(t, parseJSON(t, raw), NormalizeOptions{WarningAt: 80})
+			requireEqual(t, len(items), 1)
+			it := items[0]
 			approx(t, it.Total, 100, "total")
-			approx(t, it.Remaining, tc.remaining, "remaining")
-			approx(t, it.Percent, tc.percent, "percent")
+			approx(t, it.Used, used, "used")
+			approx(t, it.Remaining, 100-used, "remaining")
+			approx(t, it.Percent, percent, "percent")
+			requireEqual(t, it.Status, status)
 		})
 	}
+	check(`{"used":90,"total":100}`, 90, 90, StatusWarning)
+	check(`{"used":10,"total":100}`, 10, 10, StatusOK)
+	check(`{"used":25,"unit":"%"}`, 25, 25, StatusOK)
+	check(`{"remaining":25,"unit":"%"}`, 75, 75, StatusOK)
+	check(`{"used":50,"total":100,"percent":12}`, 50, 12, StatusOK)
+	check(`{"percent":73}`, 73, 73, StatusOK)
+	check(`{"percent":100}`, 100, 100, StatusExhausted)
 
-	t.Run("只给 total 时剩余未知", func(t *testing.T) {
-		it := normalizeOne(t, `{"total": 50, "unit": "%"}`)
-		checkOptionalFloat(t, it.Remaining, nil, "remaining")
-		requireEqual(t, it.Status, StatusUnknown)
-	})
-}
-
-// percent >= 100 这条分支只在"没有 remaining 可比"时可达——
-// 有 remaining 时"剩余归零"会先命中。
-func TestStatusExhaustedFromPercentWithoutRemaining(t *testing.T) {
-	t.Parallel()
-	raw := map[string]any{"used": 120.0, "total": 100.0}
-	items := mustNormalize(t, raw, NormalizeOptions{WarningAt: 80})
-	it := items[0]
-	// complete 会推出 remaining = -20，因此这里其实走了"剩余归零"分支；
-	// 直接构造一个没有 remaining 的条目来覆盖 percent 分支
-	it.Remaining = nil
-	it.Percent = new(120.0)
-	requireEqual(t, deriveStatus(map[string]any{}, it, 80), StatusExhausted)
+	it := normalizeOne(t, `{"total":50,"unit":"%"}`)
+	checkOptionalFloat(t, it.Remaining, nil, "remaining")
+	requireEqual(t, it.Status, StatusUnknown)
+	_, err := Normalize(parseJSON(t, `{"percent":50,"unit":"CREDITS"}`), NormalizeOptions{})
+	requireErrorContains(t, err)
 }
 
 func TestExtractRowsAcceptsMapSlice(t *testing.T) {
@@ -714,49 +581,6 @@ func TestExtractRowsContainerFallback(t *testing.T) {
 	requireErrorContains(t, err, "没有任何可识别")
 }
 
-// opencode / commandcode 的用量接口只给一个百分比。percent 是**已用**百分比，
-// 补齐出来的三个数必须与这条口径一致——搞反了面板会把"用掉 73%"读成"还剩 73%"。
-func TestNormalizePercentOnlyRow(t *testing.T) {
-	t.Parallel()
-	items := mustNormalize(t, parseJSON(t, `{
-		"id": "weekly", "label": "每周",
-		"percent": 73, "resetsAt": "2026-10-05T00:00:00Z", "status": "ok"
-	}`), NormalizeOptions{WarningAt: 80})
-	it := items[0]
-	approx(t, it.Percent, 73, "percent")
-	approx(t, it.Used, 73, "used")
-	approx(t, it.Total, 100, "total")
-	approx(t, it.Remaining, 27, "remaining")
-	requireEqual(t, it.Unit, UnitPercent)
-	requireEqual(t, it.ResetAt, "2026-10-05T00:00:00Z")
-	requireEqual(t, it.Status, StatusOK)
-
-	// 用满：状态必须跟着百分比走，而不是因为"没有剩余数值"变成 unknown
-	items = mustNormalize(t, parseJSON(t, `{"percent": 100}`), NormalizeOptions{WarningAt: 80})
-	requireEqual(t, items[0].Status, StatusExhausted)
-	approx(t, items[0].Remaining, 0, "remaining")
-}
-
-// 显式给的百分比优先于按 used/total 反推的那个值。
-func TestNormalizeExplicitPercentWins(t *testing.T) {
-	t.Parallel()
-	it := normalizeOne(t, `{"used": 50, "total": 100, "percent": 12}`)
-	approx(t, it.Percent, 12, "percent 应取显式值")
-	// 另外三个数仍按上游给的原样保留，不因为有个 percent 就被改写成 12/100
-	approx(t, it.Used, 50, "used")
-	approx(t, it.Total, 100, "total")
-	approx(t, it.Remaining, 50, "remaining")
-}
-
-// 单位写着别的（且没有任何额度数字）时，一个光秃秃的 percent 无从解释：
-// 当成 CREDITS 会显示成"用掉 50 CREDITS"，那是在编数据。
-func TestNormalizePercentWithNonPercentUnitIsUnrecognized(t *testing.T) {
-	t.Parallel()
-	if _, err := Normalize(parseJSON(t, `{"percent": 50, "unit": "CREDITS"}`), NormalizeOptions{}); err == nil {
-		t.Fatal("单位不是百分比时应算认不出，而不是编一个条目出来")
-	}
-}
-
 // `{"usage": {"rolling": ..., "weekly": ..., "monthly": ...}}` 是 opencode 的 /usage
 // 形状，也是用户脚本最容易原样丢回来的形状。整行认不出数值时才摊开——
 // 认得出来说明用的是平铺写法，再摊一次就会凭空多出条目。
@@ -788,9 +612,12 @@ func TestNormalizeWindowContainer(t *testing.T) {
 		requireEqual(t, it.ID, w.id)
 		requireEqual(t, it.Label, w.label)
 		requireEqual(t, it.Window, w.window)
+		requireEqual(t, it.Unit, UnitPercent)
+		requireEqual(t, it.Status, StatusOK)
 		approx(t, it.Percent, w.percent, "percent")
 	}
 	// 时间与状态一并带过来：摊开不该丢掉窗口自己的字段
+	requireEqual(t, items[1].ResetAt, "2026-10-05T00:00:00Z")
 	requireEqual(t, items[2].ResetAt, "2026-10-28T01:22:15Z")
 }
 

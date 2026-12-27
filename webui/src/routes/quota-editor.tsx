@@ -46,14 +46,14 @@ import {
 import { Field, QuotaNumberField } from "./quota-settings"
 
 const SCRIPT_SAMPLE = `// 取数契约：
-//   - 把结果交给 output()，或直接 return 一个值
+//   - 把结果交给 output()
 //   - text 由服务端按 format 渲染，这里不用管
 //   - 字段别名很宽松（used/已用、total/总量、remaining/剩余、unit/单位…，任二补一）
 //   - console.log 会作为调试日志回传，不影响取数
-const res = await fetch("https://example.com/api/usage", {
+const res = fetch("https://example.com/api/usage", {
   headers: { Authorization: "Bearer " + env.API_KEY },
 });
-const data = await res.json();
+const data = res.json;
 
 output({
   items: [{ label: "套餐余量", used: data.used, total: data.total, unit: "CREDITS" }],

@@ -86,17 +86,7 @@ func ResolveSessionKey(header http.Header, sessionID, model string, authKeyID ui
 // 都为 `[]byte("|")` 做一次转换（编译器大多能静态化，这里只是把意图写明）。
 var sessionKeySeparator = []byte("|")
 
-// conversationSessionKey 由 authKeyID、模型名与对话根派生会话键。
-//
-// 旧实现是 `sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", ...)))`：fmt.Sprintf
-// 会把整段 root 复制进新建字符串，`[]byte(...)` 再复制一次。对话根可能是一段
-// 几十 MB 的粘贴内容，于是每个没有会话头的请求要多付两份整包内存。
-//
-// 现在把三段直接写进同一个 sha256：SHA-256 是流式哈希，
-// H("a" || "b" || "c") 与分三次 Write 的结果**逐字节相同**；数字用
-// strconv.AppendUint 生成的十进制表示与 `%d` 也完全一致。因此新实现与旧实现
-// 对任意输入产生同一个会话键，历史会话键不会漂移（见 session_test.go 的等价性
-// 用例）。root 用 stringToBytes 零拷贝喂给哈希，不再复制。
+// 以十进制 authKeyID|模型名|对话根派生会话键，分段写入避免复制大段对话。
 func conversationSessionKey(authKeyID uint, model, root string) string {
 	h := sha256.New()
 	var num [20]byte

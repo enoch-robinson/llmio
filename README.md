@@ -61,6 +61,8 @@ Clients include OpenClaw, Claude Code, Codex, Gemini CLI, Cherry Studio and Open
 
 ## Deployment
 
+**Database requirement:** Use an empty database or a database matching the [current SQLite schema](docs/db-schema.md). Startup rejects incompatible schemas. Keep the original binary and data directory, and test a copy or mount a separate empty directory for a new instance.
+
 Use [Docker](#docker), Compose or a binary. Before upgrading, check image compatibility and back up `./db` (credentials and logs). The image downloads the pinned ChatGPT OAuth helper on demand and verifies SHA256. Offline, mount trusted helpers at `/app/helpers:ro` and set `LLMIO_AUTH_HELPER_DOWNLOAD=0`.
 
 ### Docker Compose (Recommended)
@@ -251,6 +253,8 @@ for the database file after VACUUM, and roughly 1,500 pages/second for increment
 Measurements: [read baseline](docs/db-compression-phase0.md), [chunk deduplication](docs/db-compression-phase3.md), [migration scheduling](docs/db-compression-phase4.md), [storage and reclamation](docs/db-compression-phase5.md), [backfilling both response columns](docs/db-compression-phase6.md), [adaptive batches and rebuild impact on writers](docs/db-compression-phase7.md), [frame safety](docs/db-compression-safety.md) and [why per-row gzip used too much space](docs/db-compression-replacement-evaluation.md).
 
 ## Quota & Balance
+
+List data sources under `sources` in the configuration file. Unknown fields cause a read error. Scripts submit results with `output({used: 1, total: 2})`. `console.log` is for diagnostics only. When enabled, `fetch` returns synchronously with parsed JSON in `res.json`.
 
 Normalizes the many different "usage / balance" APIs of upstreams into one structure: any two of used,
 total and remaining derive the third, the status follows from the used percentage and the remaining value,

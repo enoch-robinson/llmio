@@ -222,18 +222,6 @@ func TestAdaptRepeatedInvalidUsage(t *testing.T) {
 	}
 }
 
-func TestAdaptRepeatedLegacyError(t *testing.T) {
-	for _, tc := range []struct{ data, code string }{
-		{`{"response":{"error":{"code":"server_error"},"ERROR":{"param":"input"}}}`, "server_error"},
-		{`{"response":{"error":{"code":1},"error":{"code":"server_error"}},"code":"rate_limit"}`, "rate_limit"},
-		{`{"error":{"code":"server_error"},"error":{"param":"input"},"code":"rate_limit"}`, "rate_limit"},
-	} {
-		raw := sse("response.failed", tc.data)
-		_, err := io.ReadAll(Adapt(source(raw, 1), true, false))
-		requireEqual(t, err, &AggregateError{Message: "upstream response failed", Code: tc.code})
-	}
-}
-
 func TestAdaptRepeatedTerminalMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name, label, data string

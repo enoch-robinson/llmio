@@ -139,13 +139,6 @@ func TestPercentile(t *testing.T) {
 	}
 }
 
-func TestSortFloats(t *testing.T) {
-	t.Parallel()
-	v := []float64{3, 1, 2}
-	SortFloats(v)
-	requireStat(t, "升序", v, []float64{1, 2, 3})
-}
-
 func TestParseStatusCode(t *testing.T) {
 	t.Parallel()
 	check := func(name, input string, code int, valid bool) {
@@ -260,73 +253,16 @@ func TestCost(t *testing.T) {
 	} {
 		l := models.ChatLog{Usage: statsUsage(tc.prompt, tc.cached, tc.completion)}
 		setStatsRates(&l, tc.inputPrice, tc.cacheReadPrice, tc.outputPrice)
-		requireStatNear(t, tc.name, Cost(l), tc.want, 1e-9)
+		requireStatNear(t, tc.name, logCost(&l), tc.want, 1e-9)
 	}
-}
-
-func TestStatsFilterMatch(t *testing.T) {
-	t.Parallel()
-	base := time.Date(2026, 9, 29, 12, 0, 0, 0, time.UTC)
-	log := logAt(1, base, consts.StatusSuccess)
-	log.UserAgent = "claude-cli/1.0"
-	log.AuthKeyID = 7
-
-	check := func(name string, filter StatsFilter, want bool) {
-		t.Run(name, func(t *testing.T) {
-			requireStat(t, name, filter.match(&log), want)
-		})
-	}
-	check("空筛选全通过", StatsFilter{}, true)
-	check("From 之前被排除", StatsFilter{From: base.Add(time.Second)}, false)
-	check("恰在 From 上保留", StatsFilter{From: base}, true)
-	check("恰在 To 上排除", StatsFilter{To: base}, false)
-	check("To 之后被排除", StatsFilter{To: base.Add(-time.Second)}, false)
-	check("落在窗口内保留", StatsFilter{From: base.Add(-time.Hour), To: base.Add(time.Hour)}, true)
-	check("状态命中", StatsFilter{Statuses: []string{consts.StatusSuccess}}, true)
-	check("状态多值其一命中", StatsFilter{Statuses: []string{consts.StatusError, consts.StatusSuccess}}, true)
-	check("状态未命中", StatsFilter{Statuses: []string{consts.StatusError}}, false)
-	check("状态不做子串匹配", StatsFilter{Statuses: []string{"succ"}}, false)
-	check("供应商精确命中", StatsFilter{Providers: []string{"prov-a"}}, true)
-	check("供应商多值其一命中", StatsFilter{Providers: []string{"zzz", "prov-a"}}, true)
-	check("供应商前缀不再命中", StatsFilter{Providers: []string{"prov"}}, false)
-	check("供应商未命中", StatsFilter{Providers: []string{"other"}}, false)
-	check("模型精确命中", StatsFilter{Models: []string{"gpt-4o-2024"}}, true)
-	check("模型前缀不再命中", StatsFilter{Models: []string{"gpt-4o"}}, false)
-	check("模型同名不同后缀不命中", StatsFilter{Models: []string{"gpt-4o-mini"}}, false)
-	check("模型未命中", StatsFilter{Models: []string{"claude"}}, false)
-	check("请求名精确命中", StatsFilter{Names: []string{"gpt-4o"}}, true)
-	check("请求名前缀不再命中", StatsFilter{Names: []string{"gpt"}}, false)
-	check("请求名未命中", StatsFilter{Names: []string{"llama"}}, false)
-	check("UA 精确命中", StatsFilter{UserAgents: []string{"claude-cli/1.0"}}, true)
-	check("UA 前缀不再命中", StatsFilter{UserAgents: []string{"claude"}}, false)
-	check("UA 未命中", StatsFilter{UserAgents: []string{"curl"}}, false)
-	check("KeyID 命中", StatsFilter{KeyIDs: []uint{7}}, true)
-	check("KeyID 多值其一命中", StatsFilter{KeyIDs: []uint{1, 7}}, true)
-	check("KeyID 未命中", StatsFilter{KeyIDs: []uint{99}}, false)
-	check("KeyID 为 0 时未命中非 0 日志", StatsFilter{KeyIDs: []uint{0}}, false)
-}
-
-func TestStatsFilterMatchAdminKeyID(t *testing.T) {
-	t.Parallel()
-	l := logAt(1, time.Now(), consts.StatusSuccess)
-	l.AuthKeyID = 0
-	if !(&StatsFilter{KeyIDs: []uint{0}}).match(&l) {
-		t.Fatal("KeyID 0（admin）应可被显式选中")
-	}
-}
-
-func TestContainsExact(t *testing.T) {
-	t.Parallel()
-	values := []string{"a", "b"}
-	requireStat(t, "命中", matchesAny(values, "b"), true)
-	requireStat(t, "子串", matchesAny(values, "ab"), false)
-	requireStat(t, "前缀", matchesAny([]string{"gpt"}, "gpt-4o"), false)
-	requireStat(t, "空集合不包含元素", slices.Contains([]string(nil), "a"), false)
-	requireStat(t, "未指定时不筛选", matchesAny(nil, "a"), true)
 }
 
 func hourlyStats(logs ...models.ChatLog) StatsResult {
-	return AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+	a := newStatsAccumulator(StatsFilter{Granularity: "1h"})
+	for i := range logs {
+		a.add(&logs[i])
+	}
+	return a.result(false)
 }
 
 func TestAggregateKPI(t *testing.T) {
@@ -613,7 +549,7 @@ func requireJointGroup(t *testing.T, groups []GroupStat, model, provider string)
 }
 
 func routedLog(name, model, provider string) models.ChatLog {
-	l := logAt(1, statsBaseTime(), consts.StatusSuccess)
+	l := logAt(0, statsBaseTime(), consts.StatusSuccess)
 	l.Name, l.ProviderModel, l.ProviderName = name, model, provider
 	return l
 }
@@ -693,9 +629,10 @@ func TestAggregateByProviderModel(t *testing.T) {
 }
 
 func TestAggregateByModelUsesProviderModel(t *testing.T) {
-	t.Parallel()
+	setupStatsDB(t)
 	logs := providerModelLogs()[:3]
-	res := hourlyStats(logs...)
+	insertStatsLogs(t, logs...)
+	res := computeTestStats(t, StatsFilter{}, false)
 
 	requireGroupTotals(t, "按上游模型名（前缀同名不能合并）", res.ByModel, map[string]int64{
 		"gpt-4o":        1,
@@ -704,11 +641,11 @@ func TestAggregateByModelUsesProviderModel(t *testing.T) {
 	})
 	requireGroupTotals(t, "按请求名", res.ByName, map[string]int64{"chat": 3})
 
-	drill := AggregateWithBucket(logs, StatsFilter{Models: []string{"gpt-4o"}}, time.Hour)
+	drill := computeTestStats(t, StatsFilter{Models: []string{"gpt-4o"}}, false)
 	requireGroupTotals(t, "按模型下钻", drill.ByModel, map[string]int64{"gpt-4o": 1})
-	byName := AggregateWithBucket(logs, StatsFilter{Names: []string{"chat"}}, time.Hour)
+	byName := computeTestStats(t, StatsFilter{Names: []string{"chat"}}, false)
 	requireStat(t, "按请求名下钻", byName.KPI.Total, 3)
-	wrong := AggregateWithBucket(logs, StatsFilter{Models: []string{"chat"}}, time.Hour)
+	wrong := computeTestStats(t, StatsFilter{Models: []string{"chat"}}, false)
 	requireStat(t, "按模型下钻", wrong.KPI.Total, 0)
 }
 
@@ -922,7 +859,7 @@ func TestAggregateKPILatencyBounded(t *testing.T) {
 	small := firstChunkLogs(100, func(i int) int { return (i + 1) * 10 })
 	requireStat(t, "小样本 KPI P95", hourlyStats(small...).Latency.FirstChunk.P95, 0.95)
 	logs := firstChunkLogs(50_000, func(i int) int { return i%3000 + 1 })
-	a := newStatsAccumulator(StatsFilter{}, time.Hour)
+	a := newStatsAccumulator(StatsFilter{Granularity: "1h"})
 	for i := range logs {
 		a.add(&logs[i])
 	}
@@ -931,7 +868,7 @@ func TestAggregateKPILatencyBounded(t *testing.T) {
 		requireStat(t, "采样上限", len(pool.sample), reservoirP95K)
 	}
 	const exactP95Millis = 2844.0
-	res := a.result(StatsFilter{}, false)
+	res := a.result(false)
 	fc := res.Latency.FirstChunk
 	requireStat(t, "全量直方图", fc.Histogram.Total, int64(len(logs)))
 	requireStatNear(t, "分组 P95", res.ByName[0].P95FirstChunkMs, exactP95Millis, exactP95Millis*0.1)
@@ -1011,27 +948,14 @@ func TestAggregateLeaderboardTieOrder(t *testing.T) {
 	requireLeaderboardIDs(t, "同刻错误", hourlyStats(errors...).RecentError, firstK...)
 }
 
-func TestAggregateAppliesFilter(t *testing.T) {
-	t.Parallel()
-	base := time.Now()
-	keep := logAt(1, base, consts.StatusSuccess)
-	keep.ProviderName = "target"
-	drop := logAt(2, base, consts.StatusSuccess)
-	drop.ProviderName = "other"
-
-	res := AggregateWithBucket([]models.ChatLog{keep, drop}, StatsFilter{Providers: []string{"target"}}, time.Hour)
-	requireStat(t, "筛选后总数", res.KPI.Total, 1)
-	requireGroupTotals(t, "供应商筛选", res.ByProvider, map[string]int64{"target": 1})
-}
-
 func TestAggregateResolvesBucketFromFilter(t *testing.T) {
 	t.Parallel()
-	base := time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC)
-	res := Aggregate(nil, StatsFilter{
+	base := statsBaseTime()
+	res := newStatsAccumulator(StatsFilter{
 		From:        base,
 		To:          base.Add(30 * 24 * time.Hour),
 		Granularity: "6h",
-	})
+	}).result(false)
 	requireStat(t, "BucketMs (6h)", res.BucketMs, (6 * time.Hour).Milliseconds())
 	requireStat(t, "Range.From", res.Range.From, base.UnixMilli())
 	requireStat(t, "Range.To", res.Range.To, base.Add(30*24*time.Hour).UnixMilli())
@@ -1218,14 +1142,6 @@ func setStatsScanLimit(t *testing.T, limit int) {
 	t.Cleanup(func() { StatsScanLimit = prev })
 }
 
-func loadStatsLogs(t *testing.T, f StatsFilter, wantTruncated bool) []models.ChatLog {
-	t.Helper()
-	logs, truncated, err := LoadChatLogs(t.Context(), f)
-	requireNoError(t, err)
-	requireStat(t, "LoadChatLogs 截断标记", truncated, wantTruncated)
-	return logs
-}
-
 func computeTestStats(t *testing.T, f StatsFilter, wantTruncated bool) *StatsResult {
 	t.Helper()
 	res, truncated, err := ComputeStats(t.Context(), f)
@@ -1234,29 +1150,7 @@ func computeTestStats(t *testing.T, f StatsFilter, wantTruncated bool) *StatsRes
 	return res
 }
 
-func TestLoadChatLogsNewestFirst(t *testing.T) {
-	check := func(name string, rows, limit int, truncated bool, wantIDs ...uint) {
-		t.Run(name, func(t *testing.T) {
-			setupStatsDB(t)
-			setStatsScanLimit(t, limit)
-			base := statsBaseTime()
-			for i := 1; i <= rows; i++ {
-				insertStatsLogs(t, logAt(uint(i), base.Add(time.Duration(i)*time.Minute), consts.StatusSuccess))
-			}
-			logs := loadStatsLogs(t, StatsFilter{}, truncated)
-			requireStat(t, "返回日志数", len(logs), len(wantIDs))
-			for i, id := range wantIDs {
-				if logs[i].ID != id || (i > 0 && !logs[i-1].CreatedAt.After(logs[i].CreatedAt)) {
-					t.Fatalf("按 created_at 倒序期望 ID %v，第 %d 行实得 ID %d 时间 %v", wantIDs, i+1, logs[i].ID, logs[i].CreatedAt)
-				}
-			}
-		})
-	}
-	check("无筛选按 created_at 倒序", 3, StatsScanLimit, false, 3, 2, 1)
-	check("截断保留最新记录", 4, 2, true, 4, 3)
-}
-
-func TestLoadChatLogsFilters(t *testing.T) {
+func TestComputeStatsFilters(t *testing.T) {
 	setupStatsKeys(t)
 	base := statsBaseTime()
 	row := func(id uint, status, name, suffix string, key uint) models.ChatLog {
@@ -1272,29 +1166,44 @@ func TestLoadChatLogsFilters(t *testing.T) {
 	}
 	insertStatsLogs(t, seed...)
 
-	check := func(name string, filter StatsFilter, want int) {
+	check := func(name string, filter StatsFilter, want ...uint) {
 		t.Run(name, func(t *testing.T) {
-			assertSameStats(t, filter, want, false)
-			requireStat(t, "内存筛选", Aggregate(seed, filter).KPI.Total, int64(want))
+			for i := range seed {
+				requireStat(t, "内存筛选", filter.match(&seed[i]), slices.Contains(want, seed[i].ID))
+			}
+			got := computeTestStats(t, filter, false)
+			a := newStatsAccumulator(filter)
+			for _, id := range want {
+				a.add(&seed[id-1])
+			}
+			requireStat(t, "筛选行数", got.KPI.Total, int64(len(want)))
+			requireStatsResult(t, got, a.result(false))
 		})
 	}
-	check("按状态", StatsFilter{Statuses: []string{consts.StatusError}}, 1)
-	check("按状态多值", StatsFilter{Statuses: []string{consts.StatusError, consts.StatusRunning}}, 2)
-	check("按供应商精确", StatsFilter{Providers: []string{"prov-a"}}, 2)
-	check("按供应商多值（OR）", StatsFilter{Providers: []string{"prov-a", "prov-b"}}, 3)
-	check("按模型精确", StatsFilter{Models: []string{"m-b"}}, 1)
-	check("按请求名精确", StatsFilter{Names: []string{"gpt-4o"}}, 2)
-	check("按 UA 精确", StatsFilter{UserAgents: []string{"ua-b"}}, 1)
-	check("供应商前缀不命中", StatsFilter{Providers: []string{"prov"}}, 0)
-	check("模型前缀不命中", StatsFilter{Models: []string{"m"}}, 0)
-	check("请求名前缀不命中", StatsFilter{Names: []string{"gpt"}}, 0)
-	check("UA 前缀不命中", StatsFilter{UserAgents: []string{"ua"}}, 0)
-	check("按 KeyID", StatsFilter{KeyIDs: []uint{2}}, 1)
-	check("按 KeyID 多值", StatsFilter{KeyIDs: []uint{2, 0}}, 2)
-	check("按窗口 From", StatsFilter{From: base.Add(150 * time.Second)}, 1)
+	check("空筛选", StatsFilter{}, 3, 2, 1)
+	check("按状态", StatsFilter{Statuses: []string{consts.StatusError}}, 2)
+	check("按状态多值", StatsFilter{Statuses: []string{consts.StatusError, consts.StatusRunning}}, 3, 2)
+	check("按供应商精确", StatsFilter{Providers: []string{"prov-a"}}, 3, 1)
+	check("按供应商多值（OR）", StatsFilter{Providers: []string{"prov-a", "prov-b"}}, 3, 2, 1)
+	check("按模型精确", StatsFilter{Models: []string{"m-b"}}, 2)
+	check("按请求名精确", StatsFilter{Names: []string{"gpt-4o"}}, 3, 1)
+	check("按 UA 精确", StatsFilter{UserAgents: []string{"ua-b"}}, 2)
+	check("状态前缀不命中", StatsFilter{Statuses: []string{"succ"}})
+	check("供应商前缀不命中", StatsFilter{Providers: []string{"prov"}})
+	check("模型前缀不命中", StatsFilter{Models: []string{"m"}})
+	check("请求名前缀不命中", StatsFilter{Names: []string{"gpt"}})
+	check("UA 前缀不命中", StatsFilter{UserAgents: []string{"ua"}})
+	check("按 KeyID", StatsFilter{KeyIDs: []uint{2}}, 2)
+	check("仅管理员", StatsFilter{KeyIDs: []uint{0}}, 3)
+	check("按 KeyID 多值", StatsFilter{KeyIDs: []uint{2, 0}}, 3, 2)
+	check("按窗口 From（左闭）", StatsFilter{From: base.Add(2 * time.Minute)}, 3, 2)
 	check("按窗口 To（右开）", StatsFilter{To: base.Add(2 * time.Minute)}, 1)
-	check("按窗口 From+To", StatsFilter{From: base.Add(90 * time.Second), To: base.Add(150 * time.Second)}, 1)
-	check("混合筛选无结果", StatsFilter{Providers: []string{"prov-a"}, Statuses: []string{consts.StatusError}}, 0)
+	check("按窗口 From+To", StatsFilter{From: base.Add(90 * time.Second), To: base.Add(150 * time.Second)}, 2)
+	check("混合筛选无结果", StatsFilter{Providers: []string{"prov-a"}, Statuses: []string{consts.StatusError}})
+	setStatsScanLimit(t, 2)
+	got := computeTestStats(t, StatsFilter{}, true)
+	requireGroupTotals(t, "截断保留最新两条", got.ByProvider, map[string]int64{"prov-a": 1, "prov-b": 1})
+	requireStat(t, "最早的成功行已截断", got.KPI.Success, 0)
 }
 
 func TestComputeStats(t *testing.T) {
@@ -1334,9 +1243,6 @@ func TestComputeStatsPropagatesDBError(t *testing.T) {
 
 	if _, _, err := ComputeStats(t.Context(), StatsFilter{}); err == nil {
 		t.Fatal("表不存在时 ComputeStats 应返回错误")
-	}
-	if _, _, err := LoadChatLogs(t.Context(), StatsFilter{}); err == nil {
-		t.Fatal("表不存在时 LoadChatLogs 应返回错误")
 	}
 }
 

@@ -447,10 +447,15 @@ func TestCompressedCorpus_HasNoRealContent(t *testing.T) {
 	}
 
 	// 第 3 层：所有表的 TEXT 值。
-	for _, tbl := range compatTableNames(t, db) {
-		for _, col := range compatColumns(t, db, tbl) {
-			name := compatQuote(col.Name)
-			q := fmt.Sprintf("SELECT %s FROM %s WHERE typeof(%s) = ? AND %s IS NOT NULL", name, compatQuote(tbl), name, name)
+	quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	var tables []string
+	mustDB(t, db.Raw("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'").Scan(&tables).Error)
+	for _, tbl := range tables {
+		var columns []string
+		mustDB(t, db.Raw("SELECT name FROM pragma_table_info(?)", tbl).Scan(&columns).Error)
+		for _, col := range columns {
+			name := quote(col)
+			q := fmt.Sprintf("SELECT %s FROM %s WHERE typeof(%s) = ?", name, quote(tbl), name)
 			for rows := range testRows(t, db, q, "text") {
 				var v sql.NullString
 				scanRow(t, rows, &v)
@@ -461,7 +466,7 @@ func TestCompressedCorpus_HasNoRealContent(t *testing.T) {
 					if v.String[i] >= 0x80 {
 						t.Fatalf("%s.%s 第 %d 字节是 %#x：TEXT 列里出现非 ASCII"+
 							"（中文原文的特征就是 UTF-8 三字节），脱敏没盖到这一列",
-							tbl, col.Name, i, v.String[i])
+							tbl, col, i, v.String[i])
 					}
 				}
 				textValsChecked++

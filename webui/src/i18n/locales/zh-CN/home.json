@@ -117,12 +117,6 @@
     "monthly_tokens": "本月 Tokens",
     "monthly_tokens_desc": "最近30天处理的 Tokens 总数"
   },
-  "errors_legacy": {
-    "today_metrics": "获取今日指标失败: {{message}}",
-    "total_metrics": "获取总指标失败: {{message}}",
-    "model_counts": "获取模型调用统计失败: {{message}}",
-    "project_counts": "获取项目调用统计失败: {{message}}"
-  },
   "view_logs": "查看对应日志",
   "view_logs_blocked": "当前状态筛选不含错误，无法转到错误日志",
   "retry": "重试"

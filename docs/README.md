@@ -13,7 +13,7 @@
 | 新上游 / 新协议 | [类型](../consts/consts.go)、[Provider 工厂](../providers/provider.go) 的 `BuildReq` / `Models`、[表单](../webui/src/routes/providers/)。新增协议还要检查 `main.go`、预处理、转换和响应处理。 | `go test -tags=devui ./providers ./bridge ./handler` |
 | 订阅与流式响应 | [订阅说明](chatgpt-oauth.md)、[账号](../internal/chatgpt/)、[协议适配](../internal/planbridge/)、[记录](../service/process.go) | `make test-race`；涉及真实账号、网络或额度时先确认授权 |
 | 管理接口 | [路由](../main.go) → [处理器](../handler/) → [业务](../service/) → [分域客户端](../webui/src/lib/api/) → [页面](../webui/src/routes/) | 操作对应的 handler 测试、页面测试与 `make check-plan` |
-| 数据库与日志维护 | [兼容验证](db-compat-ci.md)、[并发策略](sqlite-concurrency.md)、[压缩安全边界](db-compression-safety.md) | `go test -tags=devui ./models ./service`；旧库验证按兼容文档单独执行，不能用空库代替 |
+| 数据库与日志维护 | [启动与结构检查](db-schema.md)、[并发策略](sqlite-concurrency.md)、[压缩安全边界](db-compression-safety.md) | `go test -tags=devui ./models ./service`；验证空库、当前库重启与不兼容库拒绝启动 |
 | 隐私策略 | [边界](gateway-privacy.md)、[测试语料](gateway-privacy-corpus.md)、[执行引擎](../privacy/) | `go test -race -tags=devui ./privacy ./service ./handler` |
 
 ## 文档适用范围

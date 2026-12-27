@@ -309,55 +309,26 @@ func TestModelProviderRejectsInvalidPeakTerms(t *testing.T) {
 	}
 }
 
-func TestModelProviderPeakCompatibility(t *testing.T) {
+func TestModelProviderPeakReplacement(t *testing.T) {
 	setupPeakHandlerDB(t)
 	created := createAssociation(t, map[string]any{"model_id": 1, "provider_id": 2, "provider_name": "plain", "peak": nil})
 	if storedAssociation(t, created.ID).Peak != nil {
 		t.Fatal("创建时 peak 为 null 不应生成条款")
 	}
 
-	legacy := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
-		{Start: "08:00", End: "08:00", Multiplier: 2},
-	}}
 	overnight := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
 		{Start: "22:00", End: "06:00", Multiplier: 0.5},
 	}}
-	for _, replacement := range []*models.PeakTerms{nil, &overnight} {
-		seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, Weight: 3, Peak: &legacy}
-		insertFixture(t, &seed)
-		row := updateAssociation(t, seed.ID, map[string]any{"peak": replacement}, http.StatusOK)
-		checkHandlerValue(t, "替换旧峰谷条款", row.Peak, replacement)
-		checkHandlerValue(t, "省略权重", row.Weight, 3)
-	}
-}
-
-func TestCreateModelProviderKeepsPeakTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	created := createAssociation(t, associationPeakBody("gpt-4o", 0.25))
+	created = createAssociation(t, associationPeakBody("gpt-4o", 0.25))
 	requireAssociationPeak(t, storedAssociation(t, created.ID), "gpt-4o", 0.25)
-}
-
-func TestUpdateModelProviderKeepsPeakTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o"}
-	insertFixture(t, &seed)
-	row := updateAssociation(t, seed.ID, associationPeakBody("gpt-4o-mini", 1.5), http.StatusOK)
+	row := updateAssociation(t, created.ID, associationPeakBody("gpt-4o-mini", 1.5), http.StatusOK)
 	requireAssociationPeak(t, row, "gpt-4o-mini", 1.5)
-}
-
-func TestUpdateModelProviderClearsPeakTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
 	for _, fields := range []map[string]any{{"weight": 1}, {"peak": nil}} {
-		seed := models.ModelWithProvider{
-			ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o", Weight: 2,
-			Peak: &models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
-				{Name: "夜间", Start: "00:30", End: "08:30", Multiplier: 0.25},
-			}},
-		}
-		insertFixture(t, &seed)
-		row := updateAssociation(t, seed.ID, fields, http.StatusOK)
+		weight := row.Weight
+		row = updateAssociation(t, created.ID, map[string]any{"peak": overnight}, http.StatusOK)
+		checkHandlerValue(t, "跨夜条款", row.Peak, &overnight)
+		checkHandlerValue(t, "省略权重", row.Weight, weight)
+		row = updateAssociation(t, created.ID, fields, http.StatusOK)
 		if row.Peak != nil {
 			t.Fatalf("更新 %v 后仍保留旧条款：%+v", fields, row.Peak)
 		}

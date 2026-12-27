@@ -29,13 +29,7 @@ const Base = "https://api.openai.com/v1"
 
 var ErrUnavailable = errors.New("ChatGPT subscription unavailable")
 
-type record struct {
-	ID      uint `gorm:"primaryKey"`
-	Version uint64
-	Sealed  []byte
-}
-
-func (record) TableName() string { return "chatgpt_credentials" }
+type record = models.ChatGPTCredential
 
 type Model struct {
 	ID         string `json:"id"`
@@ -222,8 +216,10 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	} else {
 		return nil, nil
 	}
-	if err := db.AutoMigrate(&record{}); err != nil {
-		return nil, err
+	if !db.Migrator().HasTable(&record{}) {
+		if err := db.Migrator().CreateTable(&record{}); err != nil {
+			return nil, err
+		}
 	}
 	limits := []int{4, 20, 60, 0, 120, 0}
 	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS", "FAST_CONCURRENCY"} {
@@ -285,7 +281,7 @@ func (m *Manager) save(a account) error {
 		return ErrUnavailable
 	}
 	v := m.version + 1
-	r := record{1, v, m.key.Seal(nil, nil, raw, aad(v))}
+	r := record{ID: 1, Version: v, Sealed: m.key.Seal(nil, nil, raw, aad(v))}
 	var result *gorm.DB
 	if m.version == 0 {
 		result = m.db.Create(&r)

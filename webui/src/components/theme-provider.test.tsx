@@ -4,7 +4,8 @@ import type { ReactNode } from "react"
 import { describe, expect, it } from "vitest"
 
 import { ThemeProvider, useTheme } from "@/components/theme-provider"
-import { THEME_STORAGE_KEY, themeInitScript } from "@/lib/theme"
+import html from "../../index.html?raw"
+import { THEME_STORAGE_KEY } from "@/lib/theme"
 import { isSystemDark, setSystemDark } from "@/test/theme-harness"
 
 const wrapper = ({ children }: { children: ReactNode }) => (
@@ -77,24 +78,6 @@ describe("ThemeProvider · 三态", () => {
     expect(htmlTheme()).toBe("light")
   })
 
-  it("不再使用已废弃的 .dark 类", () => {
-    const { result } = renderHook(() => useTheme(), { wrapper })
-
-    act(() => result.current.setTheme("dark"))
-
-    // 类名与 index.css 的 @custom-variant 声明曾经不匹配，是本次修正的缺陷
-    expect(document.documentElement.classList.contains("dark")).toBe(false)
-    expect(document.documentElement.classList.contains("light")).toBe(false)
-  })
-
-  it("清掉可能残留的 .dark/.light 类", () => {
-    document.documentElement.classList.add("dark")
-    const { result } = renderHook(() => useTheme(), { wrapper })
-
-    act(() => result.current.setTheme("light"))
-
-    expect(document.documentElement.classList.contains("dark")).toBe(false)
-  })
 })
 
 describe("ThemeProvider · 环境缺失", () => {
@@ -218,38 +201,18 @@ describe("useTheme", () => {
 })
 
 describe("首屏初始化脚本", () => {
-  it("内联脚本只处理显式选择，system 时不动属性", () => {
-    // 脚本在 <html> 上直接跑。这里用 Function 构造执行它，验证真实行为。
-    const run = new Function(themeInitScript + ";")
+  const script = new DOMParser().parseFromString(html, "text/html").head.querySelector("script")!
+  const run = new Function(script.textContent ?? "")
 
-    localStorage.removeItem(THEME_STORAGE_KEY)
+  it.each([null, "system", "dark", "light"])("从 index.html 应用 %s", (theme) => {
+    if (theme === null) localStorage.removeItem(THEME_STORAGE_KEY)
+    else localStorage.setItem(THEME_STORAGE_KEY, theme)
     document.documentElement.removeAttribute("data-theme")
     run()
-    expect(document.documentElement.getAttribute("data-theme")).toBeNull()
-
-    localStorage.setItem(THEME_STORAGE_KEY, "dark")
-    document.documentElement.removeAttribute("data-theme")
-    run()
-    expect(document.documentElement.getAttribute("data-theme")).toBe("dark")
-
-    localStorage.setItem(THEME_STORAGE_KEY, "light")
-    document.documentElement.removeAttribute("data-theme")
-    run()
-    expect(document.documentElement.getAttribute("data-theme")).toBe("light")
-
-    // system 不该写属性：写死会让系统切换失去作用
-    localStorage.setItem(THEME_STORAGE_KEY, "system")
-    document.documentElement.removeAttribute("data-theme")
-    run()
-    expect(document.documentElement.getAttribute("data-theme")).toBeNull()
-  })
-
-  it("与 ThemeProvider 使用同一个 storageKey", () => {
-    expect(themeInitScript).toContain(THEME_STORAGE_KEY)
+    expect(htmlTheme()).toBe(theme === "system" ? null : theme)
   })
 
   it("localStorage 不可用时静默失败", () => {
-    const run = new Function(themeInitScript + ";")
     const original = Storage.prototype.getItem
     Storage.prototype.getItem = () => {
       throw new Error("denied")

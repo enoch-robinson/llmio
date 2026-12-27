@@ -10,53 +10,24 @@ import (
 
 	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
-func openTestSQLite(t *testing.T, path string) *gorm.DB {
+func databaseWithoutAutoVacuum(t *testing.T, rows int) string {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path))
-	requireNoError(t, err)
-	return db
-}
-
-// 老库必须在 models.Init 前就有页，否则会走新库免费开启 ptrmap 的路径。
-// 默认启动不能触发全库重写；转换要显式设置 DB_AUTO_VACUUM_REBUILD=on。
-func makeOldDatabase(t *testing.T, rows int) string {
-	t.Helper()
-	t.Setenv(models.StorageRebuildEnv, "")
+	t.Setenv(models.StorageRebuildEnv, "off")
 	t.Setenv(models.DBVacuumEnv, "")
-	path := filepath.Join(t.TempDir(), "old.db")
-	seedOldDatabase(t, path, rows)
+	path := filepath.Join(t.TempDir(), "manual.db")
 	initLogTestDB(t, path)
+	t.Setenv(models.StorageRebuildEnv, "")
+	seedBigRows(t, t.Context(), 0, rows, 16<<10)
 	return path
-}
-
-func seedOldDatabase(t *testing.T, path string, rows int) {
-	t.Helper()
-	seed := openTestSQLite(t, path)
-	defer testdb.Close(t, seed)
-	requireNoError(t, seed.Exec(`CREATE TABLE seed (id INTEGER PRIMARY KEY, body BLOB)`).Error)
-	// 只需撑出页数。传 string 避免驱动将 []byte 展开成多列。
-	body := string(make([]byte, 16<<10))
-	requireNoError(t, seed.Transaction(func(tx *gorm.DB) error {
-		for range rows {
-			if err := tx.Exec(`INSERT INTO seed (body) VALUES (?)`, body).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
 }
 
 func autoVacuumOf(t *testing.T, path string) int64 {
 	t.Helper()
 	// 另开连接验证 auto_vacuum 确实写进了文件头。
-	db := openTestSQLite(t, path)
-	defer testdb.Close(t, db)
-	var v int64
-	requireNoError(t, db.Raw(`PRAGMA auto_vacuum`).Row().Scan(&v))
+	v, err := models.ReadAutoVacuum(testdb.Open(t, path))
+	requireNoError(t, err)
 	return v
 }
 
@@ -119,13 +90,9 @@ func mustReclaimState(t *testing.T) *models.LogReclaimState {
 	return rec
 }
 
-func TestStorage_NewDatabaseGetsIncrementalForFree(t *testing.T) {
-	initLogTestDB(t, filepath.Join(t.TempDir(), "new.db"))
-	logEqual(t, "autoVacuumOf", autoVacuumOf(t, models.DBPath), models.AutoVacuumIncremental)
-}
-
 func TestStorage_ReclaimShrinksFileOnIncrementalDatabase(t *testing.T) {
 	before, _ := setupReclaimDB(t, 60)
+	logEqual(t, "新库 auto_vacuum", autoVacuumOf(t, models.DBPath), 2)
 	rec := mustReclaim(t)
 	logEqual(t, "StopReason", rec.StopReason, "empty")
 	logEqual(t, "FreelistAfter", rec.FreelistAfter, 0)
@@ -135,28 +102,26 @@ func TestStorage_ReclaimShrinksFileOnIncrementalDatabase(t *testing.T) {
 	}
 }
 
-func TestStorage_OldDatabaseIsLeftAloneByDefault(t *testing.T) {
-	path := makeOldDatabase(t, 40)
-	logEqual(t, "autoVacuumOf", autoVacuumOf(t, path), models.AutoVacuumNone)
+func TestStorage_NoImplicitConversionOrReclaim(t *testing.T) {
+	path := databaseWithoutAutoVacuum(t, 40)
+	logEqual(t, "off", autoVacuumOf(t, path), 0)
 	sizeBefore := fileSizeOf(t, path)
 
+	initLogTestDB(t, path)
 	PrepareStorage(t.Context())
 	logEqual(t, "autoVacuumOf", autoVacuumOf(t, path), models.AutoVacuumNone)
 	logEqual(t, "fileSizeOf", fileSizeOf(t, path), sizeBefore)
-}
 
-func TestStorage_ReclaimIsNoopWithoutAutoVacuum(t *testing.T) {
-	path := makeOldDatabase(t, 40)
-	counters := deleteForReclaim(t, "DELETE FROM seed WHERE id % 2 = 0")
+	counters := deleteForReclaim(t, "DELETE FROM chat_ios WHERE id % 2 = 0")
 	rec := mustReclaim(t)
 	logEqual(t, "StopReason", rec.StopReason, "no_auto_vacuum")
 	logEqual(t, "FreedPages", rec.FreedPages, 0)
 	logEqual(t, "fileSizeOf", fileSizeOf(t, path), counters.fileSize)
 }
 
-func convertOldDatabase(t *testing.T, vacuum string) string {
+func enableAutoVacuum(t *testing.T, vacuum string) string {
 	t.Helper()
-	path := makeOldDatabase(t, 60)
+	path := databaseWithoutAutoVacuum(t, 60)
 	t.Setenv(models.StorageRebuildEnv, "on")
 	t.Setenv(models.DBVacuumEnv, vacuum)
 	PrepareStorage(t.Context())
@@ -167,13 +132,9 @@ func convertOldDatabase(t *testing.T, vacuum string) string {
 	return path
 }
 
-func TestStorage_ConvertsOldDatabaseOnlyWhenAsked(t *testing.T) {
-	convertOldDatabase(t, "")
-}
-
 func TestStorage_ReclaimWorksAfterConversion(t *testing.T) {
-	path := convertOldDatabase(t, "")
-	deleteForReclaim(t, "DELETE FROM seed")
+	path := enableAutoVacuum(t, "")
+	deleteForReclaim(t, "DELETE FROM chat_ios")
 	before := fileSizeOf(t, path)
 	rec := mustReclaim(t)
 	if rec.StopReason != "empty" || rec.FreedPages == 0 {
@@ -184,9 +145,9 @@ func TestStorage_ReclaimWorksAfterConversion(t *testing.T) {
 
 // 保留 DB_VACUUM=true 单独开启时的启动期 VACUUM 语义。
 func TestStorage_StartupVacuumStillWorks(t *testing.T) {
-	makeOldDatabase(t, 60)
+	databaseWithoutAutoVacuum(t, 60)
 	t.Setenv(models.DBVacuumEnv, "true")
-	deleteForReclaim(t, "DELETE FROM seed")
+	deleteForReclaim(t, "DELETE FROM chat_ios")
 
 	PrepareStorage(t.Context())
 	logEqual(t, "启动期 VACUUM", mustStorageCounters(t).freelist, 0)
@@ -196,7 +157,7 @@ func TestStorage_StartupVacuumStillWorks(t *testing.T) {
 
 // 转换开着、VACUUM 也开着：只该做**一次**全库重写（转换本身就是 VACUUM）。
 func TestStorage_ConversionSubsumesStartupVacuum(t *testing.T) {
-	convertOldDatabase(t, "true")
+	enableAutoVacuum(t, "true")
 }
 
 func TestStorage_InsufficientDiskIsSkipped(t *testing.T) {
@@ -236,8 +197,8 @@ func TestStorage_ReclaimClearsInFlightAfterFinishing(t *testing.T) {
 
 // VACUUM 会重排页、合并空洞，必须比较文件大小，不能用 FreedPages 代替。
 func TestStorage_VacuumIsRecordedAsVacuum(t *testing.T) {
-	path := makeOldDatabase(t, 60)
-	before := deleteForReclaim(t, "DELETE FROM seed")
+	path := databaseWithoutAutoVacuum(t, 60)
+	before := deleteForReclaim(t, "DELETE FROM chat_ios")
 	run := reclaimRun{kind: models.ReclaimKindVacuum}
 	rec, err := run.reclaimFreePages(t.Context(), ReclaimOptions{Source: "manual"})
 	requireNoError(t, err)

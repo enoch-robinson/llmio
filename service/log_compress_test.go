@@ -383,41 +383,6 @@ func TestLogCompress_KeepsOriginalTotalAcrossResumes(t *testing.T) {
 	logEqual(t, "BytesTotal", got.BytesTotal, full)
 }
 
-// 旧格式没有 bytes_total，水位在表尾时即使没有候选行也要补齐。
-func TestLogCompress_BackfillsLegacyTotalOnResume(t *testing.T) {
-	const legacyBefore = 4242
-	ids := setupBigRows(t, 1, 2, 16<<10)
-	savePackState(t, models.LogCompressState{
-		Status: compressDone, LastID: ids[1], Scanned: 2, Packed: 2,
-		BytesBefore: legacyBefore,
-	})
-
-	got := mustMigrate(t, modePack, false)
-	logEqual(t, "BytesTotal", got.BytesTotal, legacyBefore)
-}
-
-// 已完成的旧库应能直接显示压缩比，无需用户重新迁移。
-func TestLogCompress_ReadBackfillsLegacyTotalWithoutRerun(t *testing.T) {
-	setupLogCompressTestDB(t)
-	const legacyBefore = 6058628881
-	savePackState(t, models.LogCompressState{
-		Status: compressDone, LastID: 12530, Scanned: 12483, Packed: 12468,
-		BytesBefore: legacyBefore,
-	})
-	got := mustPackState(t)
-	logEqual(t, "BytesTotal", got.BytesTotal, legacyBefore)
-}
-
-// 未完成时 bytes_before 仅包含已扫描的行，不能代替全表总量。
-func TestLogCompress_DoesNotBackfillLegacyTotalMidRun(t *testing.T) {
-	setupLogCompressTestDB(t)
-	savePackState(t, models.LogCompressState{
-		Status: compressRunning, LastID: 6000, Scanned: 5000, BytesBefore: 5 << 30,
-	})
-	got := mustPackState(t)
-	logEqual(t, "BytesTotal", got.BytesTotal, 0)
-}
-
 func setupBrokenBlockTable(t *testing.T, first, count int) []uint {
 	t.Helper()
 	ids := setupBigRows(t, first, count, 32<<10)
@@ -864,7 +829,7 @@ func writeRawColumn(t *testing.T, ctx context.Context, id uint, column string, v
 	requireNoError(t, models.DB.WithContext(ctx).Exec(q, value, id).Error)
 }
 
-// 旧库可能已迁完 input，水位在表尾，但响应体仍是明文。
+// 请求体已压缩，响应体仍可能是明文。
 func TestLogCompress_MigratesOutputColumns(t *testing.T) {
 	ctx := t.Context()
 	ids := seedMigratedInputs(t, 96<<10, 40<<10, 72<<10)

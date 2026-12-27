@@ -41,9 +41,9 @@ func TestSubscriptionPrematureMarker(t *testing.T) {
 func (m responseMode) readFailure(t *testing.T, raw string, size int, include bool, wantCode string) (string, error) {
 	t.Helper()
 	var codes []string
-	body := AdaptWithOptions(source(raw, size), m.chat, m.stream, include, func(code, _ string) {
-		codes = append(codes, code)
-	}, nil, nil)
+	body := AdaptWithObserver(source(raw, size), m.chat, m.stream, include, ResponseObserver{
+		OnFailure: func(code, _ string) { codes = append(codes, code) },
+	})
 	defer body.Close()
 	data, err := io.ReadAll(body)
 	out := string(data)
@@ -162,7 +162,9 @@ func TestSubscriptionUsageObserver(t *testing.T) {
 			} {
 				raw := sse(event, `{"response":{"usage":{"input_tokens":4,"output_tokens":2`+tc.details+`}}}`)
 				var calls []AggregateUsage
-				body := AdaptWithOptions(source(raw, 0), true, true, include, nil, nil, func(u AggregateUsage) { calls = append(calls, u) })
+				body := AdaptWithObserver(source(raw, 0), true, true, include, ResponseObserver{
+					OnUsage: func(u AggregateUsage) { calls = append(calls, u) },
+				})
 				got := string(readBody(t, body))
 				requireEqual(t, calls, []AggregateUsage{tc.want})
 				requireEqual(t, strings.Contains(got, `"usage":`), include)

@@ -61,6 +61,8 @@ curl http://127.0.0.1:7070/openai/v1/chat/completions \
 
 ## 部署
 
+**数据库限制**：仅支持空库与[当前结构的 SQLite 库](docs/db-schema.md)。不兼容的库会被拒绝，无法原地升级。保留原程序和数据目录，用副本验证或为新实例挂载独立空目录。
+
 [Docker](#docker)、Compose、二进制任选其一。升级前检查镜像兼容性并[备份 `./db`](wiki/Deployment.md#数据备份与恢复)（含凭据和日志）。镜像不含 ChatGPT 授权助手，点击下载时网关获取固定版本并校验 SHA256。离线时[只读挂载可信助手](docs/chatgpt-oauth.md#设置服务)到 `/app/helpers:ro`，设置 `LLMIO_AUTH_HELPER_DOWNLOAD=0`。
 
 ### Docker Compose (推荐)
@@ -237,6 +239,8 @@ SQLite 删除行后把页放回空闲列表。`auto_vacuum=0` 时文件不会缩
 实测与取舍：[读路径基准](docs/db-compression-phase0.md)、[块表与去重](docs/db-compression-phase3.md)、[迁移调度](docs/db-compression-phase4.md)、[存储与增量回收](docs/db-compression-phase5.md)、[响应体两列原地回填](docs/db-compression-phase6.md)、[自适应批量与重整对写入的影响](docs/db-compression-phase7.md)、[帧格式与安全边界](docs/db-compression-safety.md)、[逐行 gzip 因体积过大未采用](docs/db-compression-replacement-evaluation.md)。
 
 ## 配额与余量
+
+配置文件用 `sources` 列出数据源，未知字段会导致读取失败。脚本用 `output({used: 1, total: 2})` 提交结果；`console.log` 只记调试日志。启用的 `fetch` 同步返回，JSON 结果在 `res.json` 属性中。
 
 把各家上游形态各异的「用量 / 余额」接口归一成同一种结构：已用、总量、剩余三者给出任意两个即可推算出第三个，
 状态由已用百分比与剩余值推导，最紧张的一条上浮为整页摘要。展示文本由服务端渲染后下发。

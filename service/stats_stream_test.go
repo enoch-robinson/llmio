@@ -1,7 +1,6 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -45,9 +44,8 @@ func seedStatsRows(t *testing.T, n int) time.Time {
 	return base
 }
 
-// ComputeStats 现在走流式读，LoadChatLogs + Aggregate 走切片读。两条路必须
-// 逐字段给出**完全相同**的结果——否则"省内存"就成了"悄悄换了口径"。
-func TestComputeStatsMatchesAggregatePath(t *testing.T) {
+// GORM 独立解码完整行，核对手写 Scan 的列顺序、空值与截断边界。
+func TestComputeStatsMatchesGORM(t *testing.T) {
 	setupStatsDB(t)
 	base := seedStatsRows(t, 120)
 
@@ -66,55 +64,41 @@ func TestComputeStatsMatchesAggregatePath(t *testing.T) {
 func assertSameStats(t *testing.T, f StatsFilter, count int, truncated bool) *StatsResult {
 	t.Helper()
 	got := computeTestStats(t, f, truncated)
-	logs := loadStatsLogs(t, f, truncated)
-	requireStat(t, "GORM 行数", len(logs), count)
+	var logs []models.ChatLog
+	requireNoError(t, statsLogsQuery(models.DB, f).Find(&logs).Error)
+	requireStat(t, "GORM 多读一条探测截断", len(logs) > StatsScanLimit, truncated)
+	requireStat(t, "GORM 行数", min(len(logs), StatsScanLimit), count)
 	requireStat(t, "流式行数", got.KPI.Total, int64(count))
-	want := Aggregate(logs, f)
-	want.Truncated = truncated
-	fillTrendWindow(&want, f)
-	resolveKeyGroups(t.Context(), &want)
-	got.GeneratedAt = 0
-	want.GeneratedAt = 0
-	requireStat(t, "直读与 GORM 字段", *got, want)
-	gotJSON, err := json.Marshal(got)
-	requireNoError(t, err)
-	wantJSON, err := json.Marshal(&want)
-	requireNoError(t, err)
-	requireStat(t, "直读与 GORM 对照", string(gotJSON), string(wantJSON))
+	a := newStatsAccumulator(f)
+	for i := range logs {
+		if i > 0 && logs[i].CreatedAt.After(logs[i-1].CreatedAt) {
+			t.Fatalf("日志未按时间倒序：%v 排在 %v 之后", logs[i].CreatedAt, logs[i-1].CreatedAt)
+		}
+		if i < count {
+			a.add(&logs[i])
+		}
+	}
+	requireStatsResult(t, got, a.result(truncated))
 	return got
 }
 
-// 老库里的历史行可能是整片 NULL（tps / token / 单价 / 时段都是后加的列）。
-// 直读 Scan 必须与 GORM 一样把它们当零值——否则分析页在老库上直接 500。
-func TestComputeStatsToleratesLegacyNullColumns(t *testing.T) {
+func requireStatsResult(t *testing.T, got *StatsResult, want StatsResult) {
+	t.Helper()
+	resolveKeyGroups(t.Context(), &want)
+	want.GeneratedAt = got.GeneratedAt
+	requireStat(t, "统计结果", *got, want)
+}
+
+func TestComputeStatsResetsNullableFields(t *testing.T) {
 	setupStatsDB(t)
-
-	// 除了必备的几列，其余一律留 NULL，模拟十几代迁移之前写下的行
-	for _, ts := range []string{"2026-09-29 10:00:00", "2026-09-29 10:05:00", "2026-09-29 10:10:00"} {
-		if err := models.DB.Exec(`INSERT INTO chat_logs
-			(created_at, name, provider_name, provider_model, status, user_agent, auth_key_id, retry,
-			 proxy_time, first_chunk_time, tps, prompt_tokens, completion_tokens, total_tokens,
-			 prompt_tokens_details, input_price, output_price, cache_read_price, currency, error)
-			VALUES (?, 'legacy', 'p', 'pm', 'success', NULL, NULL, NULL, NULL, NULL, NULL,
-			        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`, ts).Error; err != nil {
-			t.Fatalf("seed legacy row: %v", err)
-		}
-	}
-
-	// 再混一条正常的失败行：确认 NULL 与有值的行混在一起也一致
-	if err := models.DB.Exec(`INSERT INTO chat_logs
-		(created_at, name, provider_name, provider_model, status, error, retry)
-		VALUES ('2026-09-29 10:15:00', 'legacy', 'p', 'pm', 'error', 'status: 429, body: rate limited', 2)`).Error; err != nil {
-		t.Fatalf("seed error row: %v", err)
-	}
-
-	f := StatsFilter{From: statsBaseTime().Add(-time.Hour), To: statsBaseTime().Add(time.Hour)}
-	got := assertSameStats(t, f, 4, false)
-	requireStat(t, "混合失败行", got.KPI.Failed, 1)
-
+	requireNoError(t, models.DB.Exec(`INSERT INTO chat_logs (created_at, status, error, retry) VALUES
+		('2026-09-29 10:00:00', 'success', NULL, NULL),
+		('2026-09-29 10:15:00', 'error', 'status: 429, body: rate limited', 2)`).Error)
 	latest := logAt(9, statsBaseTime().Add(20*time.Minute), consts.StatusSuccess)
 	latest.PromptTokensDetails.CachedTokens = 27
 	insertStatsLogs(t, latest)
-	got = assertSameStats(t, f, 5, false)
+	f := StatsFilter{From: statsBaseTime().Add(-time.Hour), To: statsBaseTime().Add(time.Hour)}
+	got := assertSameStats(t, f, 3, false)
+	requireStat(t, "混合失败行", got.KPI.Failed, 1)
 	requireStat(t, "NULL 不沿用上一行", got.KPI.CachedTokens, 27)
 }

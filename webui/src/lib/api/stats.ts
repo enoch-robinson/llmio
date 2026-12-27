@@ -123,8 +123,8 @@ export interface StatsLogRow {
 }
 
 export interface StatsResult {
-  /** 网关当前的在途数量，独立于历史窗口与筛选。旧服务端不返回此字段。 */
-  liveInFlight?: number;
+  /** 网关当前的在途数量，独立于历史窗口与筛选。 */
+  liveInFlight: number;
   generatedAt: number;
   bucketMs: number;
   /** 命中单次扫描上限时为 true，说明时间窗太宽，数字可能不完整 */

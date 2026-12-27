@@ -1,8 +1,6 @@
 package service
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -30,15 +28,10 @@ func TestResolveSessionKeyPriority(t *testing.T) {
 		{"无请求体时取 x-opencode-session", http.Header{"X-Opencode-Session": {"from-opencode"}}, "", "from-opencode"},
 		{"无 opencode 头时取 x-session-id", http.Header{"X-Session-Id": {"from-session-id"}}, "", "from-session-id"},
 		{"无 x-session-id 时取 session_id 头", http.Header{"Session_id": {"from-snake"}}, "", "from-snake"},
-		{"空值与空白值的头被跳过", http.Header{"X-Opencode-Session": {"   "}, "X-Session-Id": {""}}, "", ""},
+		{"空值与空白值的头被跳过", http.Header{"X-Opencode-Session": {"   "}, "X-Session-Id": {""}}, "", "llmio-e4fc8209292e296b"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolveSessionKey(tt.header, tt.sessionID, "m", 1, raw)
-			if tt.want == "" {
-				if !strings.HasPrefix(got, sessionKeyPrefix) {
-					t.Fatalf("ResolveSessionKey() = %q, want 对话根哈希兜底（前缀 %q）", got, sessionKeyPrefix)
-				}
-			} else if got != tt.want {
+			if got := ResolveSessionKey(tt.header, tt.sessionID, "m", 1, raw); got != tt.want {
 				t.Fatalf("ResolveSessionKey() = %q, want %q", got, tt.want)
 			}
 		})
@@ -65,25 +58,15 @@ func TestResolveSessionKeyFromConversationRootIsStable(t *testing.T) {
 	}
 }
 
-// 该用例把旧公式原样保留在测试里，钉住"会话键不因这次优化而漂移"。
-func TestConversationSessionKeyMatchesLegacyFormula(t *testing.T) {
-	for _, tc := range []struct {
-		id    uint
-		model string
-		root  string
-	}{
-		{1, "gpt-4o", "hello world"},
-		{0, "", ""},
-		{42, "model-a", strings.Repeat("粘贴的对话根 ", 1024)},
-		{7, "模型-带中文", "root|with|separator"},
-	} {
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", tc.id, tc.model, tc.root)))
-		want := sessionKeyPrefix + hex.EncodeToString(sum[:8])
-		if got := conversationSessionKey(tc.id, tc.model, tc.root); got != want {
-			t.Fatalf("conversationSessionKey(%d,%q,%d bytes) = %q, want %q",
-				tc.id, tc.model, len(tc.root), got, want)
-		}
+func TestConversationSessionKey(t *testing.T) {
+	check := func(id uint, model, root, want string) {
+		t.Helper()
+		logEqual(t, "会话键", conversationSessionKey(id, model, root), want)
 	}
+	check(1, "gpt-4o", "hello world", "llmio-4d73577a79dd634b")
+	check(0, "", "", "llmio-72b4abaee3cdf325")
+	check(42, "model-a", strings.Repeat("粘贴的对话根 ", 1024), "llmio-b6ab3d53fe1d2bf1")
+	check(7, "模型-带中文", "root|with|separator", "llmio-84cd5cfbdc671ebe")
 }
 
 func TestResolveSessionKeyRandomFallback(t *testing.T) {

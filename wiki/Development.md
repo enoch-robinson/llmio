@@ -199,7 +199,6 @@ GOFLAGS=-tags=devui LLMIO_DISCOVERY_AUTO=false python3 e2e/run_matrix.py --upstr
 其他工作流：
 
 - `cicd.yml`：镜像构建与发布。
-- `db-compat.yml`：数据库兼容性测试。
 - `releaser.yml`：发布包。
 - `auth-helpers.yml`：独立发布授权助手。
 
@@ -226,10 +225,7 @@ GOFLAGS=-tags=devui LLMIO_DISCOVERY_AUTO=false python3 e2e/run_matrix.py --upstr
 
 ## 数据库变更
 
-- 实体定义在 `models/`。变更前先读[数据库兼容性检查](../docs/db-compat-ci.md)。
-- 启动时通过 GORM `AutoMigrate` 自动迁移。
-- 新增列时注意 SQLite 的 `AutoMigrate` 行为：列类型、可空性、主键变化可能触发表重建。大表上要避免。
-- 压缩相关列使用 `type:text` 固定列类型，避免 AutoMigrate 重建大表。
+- 实体定义在 `models/`。变更前先读 [SQLite 启动与结构检查](../docs/db-schema.md)。只在空库建表，结构不匹配的已有库会被拒绝。
 - 新增大表或索引时，先在真实规模的库副本上测量，再提交。
 
 ## 提交规范

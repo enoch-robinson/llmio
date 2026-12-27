@@ -39,38 +39,6 @@ var (
 	errStop           = errors.New("planbridge: stop")
 )
 
-// Adapt wraps an upstream subscription Responses SSE body and presents it in
-// the shape the client asked for.
-//
-//   - chat=false, stream=true: suppress rate-limit metadata events and preserve
-//     the original bytes of ordinary Responses SSE events. Stream failures can append an error.
-//   - chat=true, stream=true: Responses SSE is converted to Chat Completions
-//     chunks (including reasoning_content, tool_calls and usage).
-//   - stream=false: the stream is aggregated into one JSON response, either
-//     the final Responses object or a Chat Completion.
-//
-// Close closes the underlying body, which cancels an in-flight upstream
-// request. Read never exposes upstream payload bytes in an error message.
-func Adapt(body io.ReadCloser, chat, stream bool) io.ReadCloser {
-	a := newAdapter(body, chat, stream)
-	a.legacy = true
-	return a
-}
-
-// AdaptWithOptions reports terminal metadata synchronously while reading.
-// Chat streaming usage is metered independently of its visibility to clients.
-func AdaptWithOptions(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(AggregateUsage)) io.ReadCloser {
-	return AdaptWithTier(body, chat, stream, includeUsage, onFailure, onIncomplete, onUsage, nil)
-}
-
-// AdaptWithTier also reports a known service tier from the first validated
-// terminal event. Missing or unrecognized tiers never trigger onTier.
-func AdaptWithTier(body io.ReadCloser, chat, stream, includeUsage bool, onFailure func(code, param string), onIncomplete func(reason string), onUsage func(AggregateUsage), onTier func(string)) io.ReadCloser {
-	return AdaptWithObserver(body, chat, stream, includeUsage, ResponseObserver{
-		OnFailure: onFailure, OnIncomplete: onIncomplete, OnUsage: onUsage, OnTier: onTier,
-	})
-}
-
 // ResponseObserver receives upstream metadata as the response is read. Only
 // a validated, successfully adapted completion triggers OnCompleted, even
 // when the server omits usage or the service tier.
@@ -82,14 +50,6 @@ type ResponseObserver struct {
 	OnCompleted  func()
 }
 
-func AdaptWithObserver(body io.ReadCloser, chat, stream, includeUsage bool, observer ResponseObserver) io.ReadCloser {
-	a := newAdapter(body, chat, stream)
-	a.includeUsage = includeUsage
-	a.lp.normalize = true
-	a.observer = observer
-	return a
-}
-
 type adapterMode uint8
 
 const (
@@ -99,15 +59,20 @@ const (
 	responsesAggregate
 )
 
-func newAdapter(body io.ReadCloser, chat, stream bool) *adapter {
+// AdaptWithObserver converts subscription SSE to Responses or Chat, streaming
+// or aggregated. Usage metering is independent of client visibility. Closing
+// the returned body cancels the upstream read.
+func AdaptWithObserver(body io.ReadCloser, chat, stream, includeUsage bool, observer ResponseObserver) io.ReadCloser {
 	if body == nil {
 		body = io.NopCloser(bytes.NewReader(nil))
 	}
 	a := &adapter{
-		src:      body,
-		buf:      make([]byte, 32<<10),
-		maxEvent: maxSSEEventBytes,
-		mode:     passthrough,
+		includeUsage: includeUsage,
+		observer:     observer,
+		src:          body,
+		buf:          make([]byte, 32<<10),
+		maxEvent:     maxSSEEventBytes,
+		mode:         passthrough,
 	}
 	a.lp.maxLine = maxSSELineBytes
 	if stream && !chat {
@@ -180,7 +145,7 @@ func aggregateUsageFrom(u *responseUsage) *AggregateUsage {
 }
 
 // CheckAggregate reads a non-stream adapted body to completion and converts an
-// explicit aggregate failure (returned as a read error by Adapt) into an
+// explicit aggregate failure (returned as a read error) into an
 // error. On success it returns a replayable body whose Close closes the
 // original body. Callers own closing body on error.
 func CheckAggregate(body io.ReadCloser) (io.ReadCloser, error) {
@@ -207,7 +172,6 @@ type checkedBody struct {
 }
 
 type adapter struct {
-	legacy       bool // Adapt preserves the older framing and usage contract.
 	includeUsage bool
 	observer     ResponseObserver
 	tier         string
@@ -229,10 +193,9 @@ type adapter struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	terminal terminalKind
-	ptTail   []byte
-	ptMode   uint8
-	ptRaw    []byte
+	terminal  terminalKind
+	dropFrame bool
+	ptRaw     []byte
 	*conversion
 }
 
@@ -308,14 +271,14 @@ func (a *adapter) handleLine(line, raw []byte) error {
 	ev := a.frame
 	a.frame = sseEvent{data: ev.data[:0]}
 	if a.mode == passthrough {
-		buffered := a.ptMode == ptBuffer
-		a.ptMode = ptBuffer
+		buffered := !a.dropFrame
+		a.dropFrame = false
 		drop := (ev.hasData || ev.name != "") && a.observePassthroughEvent(&ev)
 		if buffered && !drop {
-			a.appendPassRaw(a.ptRaw)
+			a.pending = append(a.pending, a.ptRaw...)
 		}
 		a.ptRaw = a.ptRaw[:0]
-		if buffered && a.terminal != notTerminal && !a.legacy {
+		if buffered && a.terminal != notTerminal {
 			a.end = io.EOF
 		}
 	} else if len(ev.data) != 0 {
@@ -338,9 +301,9 @@ func (a *adapter) fail(message, code string) {
 		a.emitUsage()
 		a.pending = appendSSE(a.pending, "", errorJSONBytes(message, publicErrorCode(code)))
 	default:
-		a.flushPassthroughRaw()
+		// Only complete, classified frames are ever forwarded.
+		a.ptRaw = nil
 		if a.terminal == notTerminal {
-			a.ensurePassthroughBoundary()
 			data, _ := json.Marshal(responsesErrorEvent{Type: "error", Code: "upstream_error", Message: message})
 			a.pending = appendSSE(a.pending, "error", data)
 		}
@@ -358,11 +321,10 @@ func (a *adapter) Close() error {
 // Line and SSE parsing
 
 type lineParser struct {
-	maxLine   int
-	line      []byte
-	started   bool
-	normalize bool
-	skipLF    bool
+	maxLine int
+	line    []byte
+	started bool
+	skipLF  bool
 }
 
 // The adapter owns the read buffer. Normalize SSE CR and CRLF to LF before
@@ -398,9 +360,7 @@ func (lp *lineParser) emit(raw []byte, onLine func(line, raw []byte) error) erro
 }
 
 func (lp *lineParser) feed(data []byte, onLine func(line, raw []byte) error) error {
-	if lp.normalize {
-		data = lp.normalizeEndings(data)
-	}
+	data = lp.normalizeEndings(data)
 	for len(data) > 0 {
 		segment, rest, complete := bytes.Cut(data, []byte("\n"))
 		if len(lp.line)+len(segment) > lp.maxLine {
@@ -670,27 +630,8 @@ func extractErrorCode(raw json.RawMessage, fallbackCode, fallbackType string) st
 }
 
 // Passthrough Responses stream
-const (
-	ptBuffer uint8 = iota
-	ptStream
-	ptDrop
-)
-
 func maxPassthroughEventBytes() int {
 	return maxSSEEventBytes*4 + maxSSELineBytes
-}
-
-func (a *adapter) appendPassRaw(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	a.pending = append(a.pending, data...)
-	if len(data) >= 3 {
-		a.ptTail = append(a.ptTail[:0], data[len(data)-3:]...)
-	} else {
-		a.ptTail = append(a.ptTail, data...)
-		a.ptTail = a.ptTail[max(0, len(a.ptTail)-3):]
-	}
 }
 
 func (ev *sseEvent) decodeHeader() (*eventHeader, error) {
@@ -762,57 +703,20 @@ func (a *adapter) emitFailure(name, code string, usage *responseUsage) {
 }
 
 func (a *adapter) passLine(field string, value, raw []byte) error {
+	if a.dropFrame {
+		return nil
+	}
 	sentinel := a.terminal == notTerminal && field == "data" && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]"))
-	switch a.ptMode {
-	case ptStream:
-		if !sentinel {
-			a.appendPassRaw(raw)
-		}
-	case ptBuffer:
-		if sentinel || field == "event" && string(value) == "codex.rate_limits" {
-			a.ptMode = ptDrop
-			a.ptRaw = a.ptRaw[:0]
-			break
-		}
-		if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
-			a.ptRaw = a.ptRaw[:0]
-			return errEventTooLarge
-		}
-		a.ptRaw = append(a.ptRaw, raw...)
-		if a.legacy && field == "event" && len(value) > 0 && string(value) != "message" && !terminalName(string(value)) {
-			a.ptMode = ptStream
-			a.appendPassRaw(a.ptRaw)
-			a.ptRaw = a.ptRaw[:0]
-		}
+	if sentinel || field == "event" && string(value) == "codex.rate_limits" {
+		a.dropFrame = true
+		a.ptRaw = a.ptRaw[:0]
+		return nil
 	}
+	if len(a.ptRaw)+len(raw) > maxPassthroughEventBytes() {
+		return errEventTooLarge
+	}
+	a.ptRaw = append(a.ptRaw, raw...)
 	return nil
-}
-
-// Never flush unclassified JSON metadata on EOF.
-func (a *adapter) flushPassthroughRaw() {
-	if a.legacy && a.ptMode == ptBuffer && !terminalName(a.frame.name) && !a.frame.suppressed(a.frame.decodeHeader()) {
-		a.appendPassRaw(a.ptRaw)
-	}
-	a.ptRaw = a.ptRaw[:0]
-}
-
-func hasSSEEventBoundary(tail []byte) bool {
-	return bytes.HasSuffix(tail, []byte("\n\n")) || bytes.HasSuffix(tail, []byte("\n\r\n"))
-}
-
-func (a *adapter) ensurePassthroughBoundary() {
-	if len(a.ptTail) == 0 {
-		return
-	}
-	tail := a.ptTail
-	if hasSSEEventBoundary(tail) {
-		return
-	}
-	if tail[len(tail)-1] == '\n' {
-		a.pending = append(a.pending, '\n')
-		return
-	}
-	a.pending = append(a.pending, '\n', '\n')
 }
 
 // Chat Completions stream conversion
@@ -1071,7 +975,7 @@ func (a *adapter) emitChunk(delta chatDelta, finish *string, usage *chatUsage) {
 	if finish != nil {
 		chunk.Tier = a.tier
 	}
-	if usage != nil && !a.legacy {
+	if usage != nil {
 		chunk.Choices = []chatChoice{}
 	}
 	b, _ := json.Marshal(chunk)
@@ -1088,7 +992,7 @@ func (a *adapter) emitUsage() {
 		u.ReasoningTokens = 0
 		a.observer.OnUsage(*u)
 	}
-	if a.legacy || a.includeUsage {
+	if a.includeUsage {
 		a.emitChunk(chatDelta{}, nil, convertUsage(a.usage))
 	}
 }
@@ -1101,7 +1005,7 @@ func (a *adapter) handleEvent(ev *sseEvent) error {
 	defer func() { *env = eventEnvelope{} }()
 	err := json.Unmarshal(ev.data, env)
 	name := ev.eventName(env.Type)
-	if !a.legacy && (terminalName(name) || terminalName(env.Type)) {
+	if terminalName(name) || terminalName(env.Type) {
 		header, decodeErr := ev.decodeHeader()
 		a.terminal = a.transition(name, header, decodeErr)
 		if a.terminal == invalidTerminal || a.terminal == terminalFailed {
@@ -1500,12 +1404,8 @@ func (a *adapter) finish(name string, resp *responseObject, raw json.RawMessage)
 	if a.mode == chatStream {
 		a.start()
 		reason := resp.finishReason(incomplete, hasResponse && len(a.tools) > 0)
-		if a.legacy {
-			a.emitChunk(chatDelta{}, &reason, convertUsage(a.usage))
-		} else {
-			a.emitChunk(chatDelta{}, &reason, nil)
-			a.emitUsage()
-		}
+		a.emitChunk(chatDelta{}, &reason, nil)
+		a.emitUsage()
 		a.pending = append(a.pending, "data: [DONE]\n\n"...)
 	}
 	a.end = io.EOF

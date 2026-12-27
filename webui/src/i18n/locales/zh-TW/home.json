@@ -117,12 +117,6 @@
     "monthly_tokens": "本月 Tokens",
     "monthly_tokens_desc": "最近 30 天處理的 Tokens 總數"
   },
-  "errors_legacy": {
-    "today_metrics": "取得今日指標失敗: {{message}}",
-    "total_metrics": "取得總指標失敗: {{message}}",
-    "model_counts": "取得模型呼叫統計失敗: {{message}}",
-    "project_counts": "取得專案呼叫統計失敗: {{message}}"
-  },
   "view_logs": "查看對應日誌",
   "view_logs_blocked": "目前狀態篩選不含錯誤，無法轉到錯誤日誌",
   "retry": "重試"

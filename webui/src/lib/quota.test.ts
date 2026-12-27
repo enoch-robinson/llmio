@@ -170,10 +170,9 @@ describe("renderItemText", () => {
 
 describe("loadQuotaView", () => {
   const version = quota.QUOTA_VIEW_VERSION
-  const read = (overrides: unknown, storedVersion?: number) =>
-    quota.loadQuotaView(JSON.stringify({ overrides, version: storedVersion }))
+  const read = (overrides: unknown) => quota.loadQuotaView(JSON.stringify({ overrides, version }))
 
-  it.each([null, "", "{不是 json"])("未存或损坏的 %j 回落到默认值", (raw) => {
+  it.each([null, "", "{不是 json", '{"version":99,"chartStyle":"ring"}'])("缺失、损坏或版本不符的 %j 回落到默认值", (raw) => {
     expect(quota.loadQuotaView(raw)).toEqual({
       chartStyle: "progress",
       showMeta: true,
@@ -190,30 +189,14 @@ describe("loadQuotaView", () => {
   })
 
   it.each([{}, { chartStyle: "pie" }])("非法或缺失样式 %j 使用默认值，元信息默认显示", (data) => {
-    const got = quota.loadQuotaView(JSON.stringify(data))
+    const got = quota.loadQuotaView(JSON.stringify({ version, ...data }))
     expect(got.chartStyle).toBe("progress")
     expect(got.showMeta).toBe(true)
   })
 
-  it.each([
-    [undefined, { chartStyle: "ring" }],
-    [undefined, { chartStyle: "ring", label: "自定义" }],
-    [version, { chartStyle: "ring" }],
-  ] as const)("版本 %s 保留条目 %j，只有旧版提升样式", (stored, entry) => {
-    const got = read({ "s1::i1": entry }, stored)
-    if (stored === undefined) expect(got.overrides.s1).toEqual({ chartStyle: "ring" })
-    else expect(got.overrides.s1).toBeUndefined()
-    expect(got.overrides["s1::i1"]).toEqual(entry)
-    expect(got.version).toBe(version)
-  })
-
-  it("迁移时已有源级样式不变", () => {
-    const got = read({ s1: { chartStyle: "bar" }, "s1::i1": { chartStyle: "ring" } })
-    expect(got.overrides.s1).toEqual({ chartStyle: "bar" })
-  })
-
-  it("非 :: 的键原样保留", () => {
-    expect(read({ s2: { name: "改名" } }).overrides.s2).toEqual({ name: "改名" })
+  it("条目样式独立于数据源", () => {
+    const overrides = { "s1::i1": { chartStyle: "ring" }, s2: { name: "改名" } }
+    expect(read(overrides).overrides).toEqual(overrides)
   })
 
   it.each([null, "x", { s: "x", n: 1 }])("过滤无效覆盖 %j", (data) => {

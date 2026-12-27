@@ -1,7 +1,6 @@
 package quota
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,9 +23,14 @@ func TestLoadConfigMissingFileReturnsDefaults(t *testing.T) {
 func TestLoadConfigInvalidJSON(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bad.json")
-	requireNoError(t, os.WriteFile(path, []byte("{not json"), 0o600))
-	_, err := LoadConfig(path)
-	requireErrorContains(t, err, "不是合法 JSON")
+	for raw, message := range map[string]string{
+		"{not json": "不是合法 JSON", "{}{}": "不是合法 JSON",
+		`{"sources":[123]}`: "格式错误", `{"unknown":[]}`: "unknown field",
+	} {
+		requireNoError(t, os.WriteFile(path, []byte(raw), 0o600))
+		_, err := LoadConfig(path)
+		requireErrorContains(t, err, message)
+	}
 }
 
 func TestLoadConfigReadError(t *testing.T) {
@@ -383,37 +387,6 @@ func TestWriteAllowed(t *testing.T) {
 	}
 }
 
-func TestLoadConfigAcceptsLegacyProvidersField(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "legacy.json")
-	// 旧 dashboard 的配置用 providers 这个字段名，应当能直接读进来
-	legacy := `{"refreshInterval":30,"warningAt":70,"providers":[
-		{"id":"old-1","name":"老数据源","type":"builtin","builtin":"deepseek"}]}`
-	requireNoError(t, os.WriteFile(path, []byte(legacy), 0o600))
-	cfg, err := LoadConfig(path)
-	requireNoError(t, err)
-	if len(cfg.Sources) != 1 || cfg.Sources[0].ID != "old-1" {
-		t.Fatalf("旧 providers 字段应被接住: %#v", cfg.Sources)
-	}
-	requireEqual(t, cfg.RefreshInterval, 30)
-}
-
-func TestConfigUnmarshalPrefersSourcesOverProviders(t *testing.T) {
-	// 两个字段都在时应以新的 sources 为准
-	var c Config
-	requireNoError(t, json.Unmarshal([]byte(`{"sources":[{"id":"new"}],"providers":[{"id":"old"}]}`), &c))
-	if len(c.Sources) != 1 || c.Sources[0].ID != "new" {
-		t.Fatalf("应以 sources 为准: %#v", c.Sources)
-	}
-}
-
-func TestConfigUnmarshalInvalidJSON(t *testing.T) {
-	var c Config
-	if err := json.Unmarshal([]byte("{oops"), &c); err == nil {
-		t.Fatal("非法 JSON 应报错")
-	}
-}
-
 func TestSaveConfigErrors(t *testing.T) {
 	t.Run("写入失败", func(t *testing.T) {
 		// 拿一个文件当"目录"，它下面的路径必然写不进去
@@ -439,15 +412,6 @@ func TestSaveConfigErrors(t *testing.T) {
 			t.Fatal("失败后不应残留 .tmp")
 		}
 	})
-}
-
-func TestConfigUnmarshalElementTypeError(t *testing.T) {
-	// 数组元素类型不对时 UnmarshalJSON 应把错误抛出来，而不是静默吞掉
-	var c Config
-	err := json.Unmarshal([]byte(`{"sources":[123]}`), &c)
-	if err == nil {
-		t.Fatal("元素类型错误应报错")
-	}
 }
 
 func TestSaveConfigMarshalError(t *testing.T) {

@@ -240,7 +240,7 @@ export default function Home() {
   )
 }
 
-function HeroRow({ inFlight }: { inFlight?: number }) {
+function HeroRow({ inFlight }: { inFlight: number }) {
   const { t } = useTranslation("home")
   return (
     <Card className="mb-3">
@@ -249,7 +249,7 @@ function HeroRow({ inFlight }: { inFlight?: number }) {
           <div className="text-xs text-muted-foreground">{t("in_flight")}</div>
           {/* 比例数字而非 tnum：等宽数字在大号时看起来松散 */}
           <div className="text-5xl font-semibold leading-none tracking-tight">
-            {inFlight === undefined ? DASH : formatNumber(inFlight)}
+            {formatNumber(inFlight)}
           </div>
           <div className="mt-1 text-xs text-muted-foreground">{t("in_flight_hint")}</div>
         </div>

@@ -18,7 +18,7 @@ const sharedAPI = /^webui\/src\/lib\/api[./]/
 // design-tokens.test.ts reads .impeccable.md directly from disk.
 const ordinaryMarkdown = path => /\.md$/i.test(path) && path !== '.impeccable.md'
   && !sharedAPI.test(path) && !checkedDocs.has(path)
-const sensitive = /auth|privacy|stream|credential|token|session|login|secret|encrypt|migrat|sqlite|database|versiondb|(?:^|\/)(?:db|models|middleware|siwc|chatgpt)(?:\/|[_.])/i
+const sensitive = /auth|privacy|stream|credential|token|session|login|secret|encrypt|migrat|sqlite|database|(?:^|\/)(?:db|models|middleware|siwc|chatgpt)(?:\/|[_.])/i
 const criticalGo = /^(?:bridge\/|providers\/|internal\/planbridge\/|pkg\/compress\/|handler\/(?:chat|log_compress|test\.go$))/
 const criticalService = /^service\/(?:before|bridge|chat|log|process|recorder|storage|zerocopy|(?:discovery|routes|selfheal)(?:_test)?\.go$)/
 

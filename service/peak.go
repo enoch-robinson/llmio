@@ -74,25 +74,12 @@ func (r PeakResolver) IsWorkday(t time.Time) bool {
 	return slices.Contains(weekdays, int(t.Weekday())) // 0=周日
 }
 
-// ResolvePeriod 返回指定时刻命中的时段。未命中任何时段时返回 nil。
-//
-// 按配置顺序首个命中者胜出，因此 Periods 的顺序即优先级。
-func (r PeakResolver) ResolvePeriod(t time.Time) *models.PeakPeriod {
-	if len(r.clocks) == 0 {
-		return nil
-	}
-	p, _ := r.resolve(t, true)
-	return p
-}
-
-func (r PeakResolver) resolve(local time.Time, applyPeriods bool) (*models.PeakPeriod, bool) {
+// 计费和预览共用同一判定。按配置顺序取首个命中的时段，未命中时使用基础价。
+func (r PeakResolver) resolveSchedulePoint(local time.Time) (float64, string, bool) {
 	if r.loc != nil {
 		local = local.In(r.loc)
 	}
 	workday := r.IsWorkday(local)
-	if !applyPeriods {
-		return nil, workday
-	}
 	minutes := local.Hour()*60 + local.Minute()
 	wd := int(local.Weekday())
 
@@ -100,26 +87,15 @@ func (r PeakResolver) resolve(local time.Time, applyPeriods bool) (*models.PeakP
 		p := clock.period
 		if InClockWindow(minutes, clock.start, clock.end) &&
 			(p.Workday == nil || *p.Workday == workday) && matchesAny(p.Days, wd) {
-			return p, workday
+			return p.Multiplier, p.Name, workday
 		}
 	}
-	return nil, workday
-}
-
-// ResolveMultiplier 返回指定时刻适用的价格乘数与命中的时段名。
-// 未命中任何时段时返回 1 与空名（即基础价）。
-func (r PeakResolver) ResolveMultiplier(t time.Time) (float64, string) {
-	if !r.terms.Enabled || len(r.clocks) == 0 {
-		return 1, ""
-	}
-	multiplier, period, _ := r.resolveSchedulePoint(t)
-	return multiplier, period
+	return 1, "", workday
 }
 
 // PeakResolver 在条款与日历之上封装判定逻辑；条款按上游，日历全局共用。
 type PeakResolver struct {
-	terms models.PeakTerms
-	cal   models.PeakCalendar
+	cal models.PeakCalendar
 	// loc 为 nil 表示时区未配置或加载失败，判定按原值。
 	loc    *time.Location
 	clocks []resolvedClock
@@ -152,7 +128,10 @@ func tzLocation(name string) *time.Location {
 
 // NewPeakResolver 构造判定器，时区加载与时钟解析在此一次性完成。
 func NewPeakResolver(terms models.PeakTerms, cal models.PeakCalendar) PeakResolver {
-	r := PeakResolver{terms: terms, cal: cal, loc: tzLocation(cal.Timezone)}
+	r := PeakResolver{cal: cal, loc: tzLocation(cal.Timezone)}
+	if !terms.Enabled {
+		return r
+	}
 	r.clocks = make([]resolvedClock, 0, len(terms.Periods))
 	for i := range terms.Periods {
 		p := &terms.Periods[i]
@@ -167,12 +146,6 @@ func NewPeakResolver(terms models.PeakTerms, cal models.PeakCalendar) PeakResolv
 	return r
 }
 
-// Terms 返回底层条款。
-func (r PeakResolver) Terms() models.PeakTerms { return r.terms }
-
-// Calendar 返回底层日历。
-func (r PeakResolver) Calendar() models.PeakCalendar { return r.cal }
-
 // SchedulePoint 是时间轴上的一段（同一时段连续区间的合并结果）。
 type SchedulePoint struct {
 	Start      int64   `json:"start"`      // Unix 毫秒
@@ -180,14 +153,6 @@ type SchedulePoint struct {
 	Period     string  `json:"period"`     // 时段名，空表示基础价
 	Multiplier float64 `json:"multiplier"` // 该段的乘数
 	Workday    bool    `json:"workday"`    // 该段起始日是否为工作日
-}
-
-func (r PeakResolver) resolveSchedulePoint(t time.Time) (multiplier float64, period string, workday bool) {
-	p, workday := r.resolve(t, r.terms.Enabled)
-	if p != nil {
-		return p.Multiplier, p.Name, workday
-	}
-	return 1, "", workday
 }
 
 // PreviewSchedule 从 start 起按分钟步进采样 days 天，把相邻同结果的采样
@@ -280,7 +245,7 @@ func ResolvePricingFor(ctx context.Context, at time.Time, terms *models.PeakTerm
 	if terms == nil || !terms.Enabled {
 		return inputPrice, cacheReadPrice, outputPrice, ""
 	}
-	multiplier, period := NewPeakResolver(*terms, GetPeakCalendar(ctx)).ResolveMultiplier(at)
+	multiplier, period, _ := NewPeakResolver(*terms, GetPeakCalendar(ctx)).resolveSchedulePoint(at)
 	i, c, o := ApplyPeakMultiplier(inputPrice, cacheReadPrice, outputPrice, multiplier)
 	return i, c, o, period
 }

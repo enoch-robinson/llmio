@@ -383,11 +383,7 @@ func (s *QuotaStore) fetchRows(ctx context.Context, src quota.Source) (any, stri
 		if err != nil {
 			return nil, "", err
 		}
-		warning := ""
-		if result.Source != "" {
-			warning = "取值来自 " + result.Source
-		}
-		return result.Value, warning, nil
+		return result.Value, "取值来自 output()", nil
 	default:
 		return nil, "", fmt.Errorf("未知数据源类型：%s", src.Type)
 	}

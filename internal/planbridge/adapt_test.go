@@ -108,14 +108,18 @@ func readBody(t *testing.T, body io.ReadCloser) []byte {
 	return got
 }
 
+func adaptBody(body io.ReadCloser, chat, stream bool) io.ReadCloser {
+	return AdaptWithObserver(body, chat, stream, true, ResponseObserver{})
+}
+
 func mustReadAdapted(t *testing.T, raw string, chat, stream bool) []byte {
 	t.Helper()
-	return readBody(t, Adapt(source(raw, 0), chat, stream))
+	return readBody(t, adaptBody(source(raw, 0), chat, stream))
 }
 
 func readChunkedPassthrough(t *testing.T, raw string, size int) []byte {
 	t.Helper()
-	return readBody(t, Adapt(source(raw, size), false, true))
+	return readBody(t, adaptBody(source(raw, size), false, true))
 }
 
 func checkClosed(t *testing.T, out io.ReadCloser, body *trackingReadCloser) {
@@ -128,7 +132,7 @@ func checkClosed(t *testing.T, out io.ReadCloser, body *trackingReadCloser) {
 func TestAdaptResponsesStreamPassthroughAndClose(t *testing.T) {
 	fixture := realisticSSE()
 	body := &trackingReadCloser{ReadCloser: source(fixture, 0)}
-	out := Adapt(body, false, true)
+	out := adaptBody(body, false, true)
 	requireEqual(t, string(readBody(t, out)), fixture)
 	checkClosed(t, out, body)
 }
@@ -374,7 +378,7 @@ func TestAdaptChatStreamDataOnlyEventsAndChunkBoundaries(t *testing.T) {
 		sse("", `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi"}`) +
 		sse("", `{"type":"response.completed","response":{"id":"resp_d","created_at":1700000003,"status":"completed","model":"m","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`)
 	for _, size := range []int{1, 3, 17} {
-		got := readBody(t, Adapt(source(raw, size), true, true))
+		got := readBody(t, adaptBody(source(raw, size), true, true))
 		parsed := parseChatStream(t, got)
 		if parsed.content != "hi" || parsed.finishReason != "stop" || !parsed.done {
 			t.Fatalf("size %d: parsed = %+v", size, parsed)
@@ -384,7 +388,7 @@ func TestAdaptChatStreamDataOnlyEventsAndChunkBoundaries(t *testing.T) {
 
 func TestSubscriptionDoneIsNotAResponsesTerminal(t *testing.T) {
 	for _, mode := range responseModes {
-		got, err := io.ReadAll(Adapt(source("data: [DONE]\n\n", 0), mode.chat, mode.stream))
+		got, err := io.ReadAll(adaptBody(source("data: [DONE]\n\n", 0), mode.chat, mode.stream))
 		if mode.stream && !strings.Contains(string(got), `"error"`) || !mode.stream && err == nil {
 			t.Errorf("%s: missing failure", mode.name)
 		}
@@ -394,7 +398,7 @@ func TestSubscriptionDoneIsNotAResponsesTerminal(t *testing.T) {
 func TestAdaptResponsesStreamAbnormalEOF(t *testing.T) {
 	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_e","status":"in_progress","output":[]}}`) +
 		sse("response.output_text.delta", `{"type":"response.output_text.delta","delta":"partial"}`)
-	checkPassthroughEOF(t, raw, 0)
+	checkPassthroughEOF(t, raw, raw, 0)
 }
 
 func TestAdaptErrorsDoNotLeakContent(t *testing.T) {
@@ -427,7 +431,7 @@ func TestAdaptErrorsDoNotLeakContent(t *testing.T) {
 
 func checkAggregateError(t *testing.T, raw string, chat bool, message, secret string) {
 	t.Helper()
-	got, err := io.ReadAll(Adapt(source(raw, 0), chat, false))
+	got, err := io.ReadAll(adaptBody(source(raw, 0), chat, false))
 	if agg, ok := errors.AsType[*AggregateError](err); !ok || agg.Message != message {
 		t.Fatalf("got %T (%v), want AggregateError(%q)", err, err, message)
 	}
@@ -458,7 +462,7 @@ func TestAdaptCloseCancelsBlockedRead(t *testing.T) {
 			pr, pw := io.Pipe()
 			defer pw.Close()
 			body := &trackingReadCloser{ReadCloser: pr}
-			out := Adapt(body, mode.chat, mode.stream)
+			out := adaptBody(body, mode.chat, mode.stream)
 			done := make(chan error, 1)
 			go func() {
 				_, err := out.Read(make([]byte, 64))
@@ -485,15 +489,14 @@ func TestAdaptPassthroughErrorEventBoundary(t *testing.T) {
 	head := sse("response.created", `{"type":"response.created","response":{"id":"resp_t","status":"in_progress","output":[]}}`)
 	const partial = "event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","delta":"hello"`
 	for _, size := range []int{0, 7, 64} {
-		got := checkPassthroughEOF(t, head+partial, size)
-		requireAbsent(t, got, `hello"event: error`)
+		checkPassthroughEOF(t, head+partial, head, size)
 	}
 }
 
-func checkPassthroughEOF(t *testing.T, raw string, size int) string {
+func checkPassthroughEOF(t *testing.T, raw, complete string, size int) {
 	t.Helper()
 	got := string(readChunkedPassthrough(t, raw, size))
-	if !strings.HasPrefix(got, raw) {
+	if !strings.HasPrefix(got, complete+"event: error\n") {
 		t.Fatalf("chunk %d: passthrough prefix changed:\n%s", size, got)
 	}
 	requireContains(t, got, errMsgEOF)
@@ -506,7 +509,6 @@ func checkPassthroughEOF(t *testing.T, raw string, size int) string {
 	ev := decodeJSON[responsesErrorEvent](t, []byte(data))
 	requireEqual(t, ev.Type, "error")
 	requireEqual(t, ev.Message, errMsgEOF)
-	return got
 }
 
 func TestAdaptLargeLegalEventsOverOneMiB(t *testing.T) {
@@ -610,7 +612,7 @@ func TestAdaptNonStreamToolIDAndMissingFields(t *testing.T) {
 		{"chat_late_call_id_from_item_done", "late", "late_tool", `{"x":1}`,
 			sse("response.output_item.done", `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_late","type":"function_call","status":"completed","call_id":"call_late","name":"late_tool","arguments":"{\"x\":1}"}}`) +
 				sse("response.completed", `{"type":"response.completed","response":{"id":"resp_late","status":"completed","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`), "call_late", true},
-		{"responses_fallback_missing_call_id_is_error", "rf", "rf_tool", "{}", sse("response.completed", `{"type":"response.completed"}`), "", false},
+		{"responses_fallback_missing_call_id_is_error", "rf", "rf_tool", "{}", sse("response.completed", `{"type":"response.completed","usage":{"output_tokens":1}}`), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := "fc_" + tc.id
@@ -658,7 +660,7 @@ func TestAdaptChatStreamBufferedToolArgsAreBounded(t *testing.T) {
 
 func TestCheckAggregatePassThroughAndClose(t *testing.T) {
 	body := &trackingReadCloser{ReadCloser: source(realisticSSE(), 0)}
-	out, err := CheckAggregate(Adapt(body, false, false))
+	out, err := CheckAggregate(adaptBody(body, false, false))
 	requireEqual(t, err, nil)
 	resp := decodeJSON[responseObject](t, readBody(t, out))
 	checkResponseUsage(t, resp.Usage)
@@ -680,7 +682,7 @@ func TestCheckAggregateFailedCarriesUsageExplicitError(t *testing.T) {
 	for name, raw := range failureEvents() {
 		for prefix, chat := range map[string]bool{"responses_": false, "chat_": true} {
 			t.Run(prefix+name, func(t *testing.T) {
-				out, err := CheckAggregate(Adapt(source(raw, 0), chat, false))
+				out, err := CheckAggregate(adaptBody(source(raw, 0), chat, false))
 				agg, ok := errors.AsType[*AggregateError](err)
 				if out != nil || !ok || strings.Contains(err.Error(), "TOP_SECRET_MARKER_FAILED") {
 					t.Fatalf("unexpected body %v, error %T: %v", out, err, err)
@@ -724,7 +726,7 @@ func TestAdaptChatStreamFailureNoFinishMarkerAndKeepsUsage(t *testing.T) {
 func TestAdaptChatStreamErrorEventNoDone(t *testing.T) {
 	raw := sse("response.created", `{"type":"response.created","response":{"id":"resp_e","status":"in_progress","model":"m","output":[]}}`) +
 		sse("error", `{"type":"error","code":"TOP_SECRET_MARKER_ERR","message":"TOP_SECRET_MARKER_ERR","usage":{"input_tokens":6,"output_tokens":3}}`)
-	_, failure := CheckAggregate(Adapt(source(raw, 0), false, false))
+	_, failure := CheckAggregate(adaptBody(source(raw, 0), false, false))
 	agg, ok := errors.AsType[*AggregateError](failure)
 	if !ok || agg.Usage == nil || agg.Usage.TotalTokens != 9 || strings.Contains(agg.Code, "TOP_SECRET") {
 		t.Error("missing usage or unsafe aggregate error")

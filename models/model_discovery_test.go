@@ -3,24 +3,7 @@ package models
 import (
 	"encoding/json"
 	"testing"
-
-	"github.com/atopos31/llmio/consts"
-	"gorm.io/gorm"
 )
-
-type legacyModelForDiscoveryTest struct {
-	gorm.Model
-	Name         string
-	Remark       string
-	MaxRetry     int
-	TimeOut      int
-	Strategy     string
-	Breaker      *bool
-	DisplayOrder int
-	PreferDirect *bool
-}
-
-func (legacyModelForDiscoveryTest) TableName() string { return "models" }
 
 func TestModelDiscoveryJSONContract(t *testing.T) {
 	full := ModelDiscovery{
@@ -71,59 +54,15 @@ func TestModelDiscoveryJSONContract(t *testing.T) {
 	}
 }
 
-func TestModelAutoMigrateAddsDiscoveryWithoutChangingOldRows(t *testing.T) {
-	db := openMigratedDB(t, "legacy.db", &legacyModelForDiscoveryTest{})
-	if err := db.Create(&legacyModelForDiscoveryTest{
-		Name:     "legacy",
-		MaxRetry: 3,
-		TimeOut:  60,
-		Strategy: consts.BalancerDefault,
-	}).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := db.AutoMigrate(&Model{}); err != nil {
-		t.Fatal(err)
-	}
-	if !db.Migrator().HasColumn(&Model{}, "Discovery") {
-		t.Fatal("AutoMigrate 应新增 discovery 列")
-	}
-	var got Model
-	if err := db.First(&got, 1).Error; err != nil {
-		t.Fatal(err)
-	}
-	if got.Name != "legacy" || got.Discovery != nil {
-		t.Fatalf("旧行迁移后应保留原字段且 discovery 为 nil: %+v", got)
-	}
-
-	// 显式空对象与未配置可区分：前者落库为 {}，后者保持 NULL。
-	empty := Model{Name: "empty", MaxRetry: 3, TimeOut: 60, Strategy: consts.BalancerDefault, Discovery: &ModelDiscovery{}}
-	if err := db.Create(&empty).Error; err != nil {
-		t.Fatal(err)
-	}
-	var rawEmpty string
-	if err := db.Raw("SELECT discovery FROM models WHERE id = ?", empty.ID).Scan(&rawEmpty).Error; err != nil {
-		t.Fatal(err)
-	}
-	if rawEmpty != "{}" {
-		t.Fatalf("显式 {} 应序列化为 {}，实得 %q", rawEmpty)
-	}
-	var nullCount int64
-	if err := db.Raw("SELECT COUNT(*) FROM models WHERE id = 1 AND discovery IS NULL").Scan(&nullCount).Error; err != nil {
-		t.Fatal(err)
-	}
-	if nullCount != 1 {
-		t.Fatalf("未配置 discovery 的旧行应保持 NULL，count=%d", nullCount)
-	}
-
-	// 旧管理台只更新其他字段时不覆盖已有 discovery。
-	if err := db.Model(&Model{}).Where("id = ?", empty.ID).Updates(Model{Name: "empty", Remark: "old console"}).Error; err != nil {
-		t.Fatal(err)
-	}
-	var reloaded Model
-	if err := db.First(&reloaded, empty.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if reloaded.Discovery == nil {
-		t.Fatal("省略 discovery 的更新不应清空原值")
+func TestModelDiscoveryStorage(t *testing.T) {
+	db := openTestDB(t)
+	rows := []Model{{Name: "unset"}, {Name: "empty", Discovery: &ModelDiscovery{}}}
+	mustDB(t, db.Create(&rows).Error)
+	mustDB(t, db.Model(&rows[1]).Updates(Model{Remark: "edited"}).Error)
+	var ok bool
+	mustDB(t, db.Raw(`SELECT a.discovery IS NULL AND b.discovery = '{}' FROM models a, models b
+		WHERE a.name='unset' AND b.name='empty'`).Row().Scan(&ok))
+	if !ok {
+		t.Fatal("未配置和显式空对象应分别保留为 NULL 和 {}")
 	}
 }

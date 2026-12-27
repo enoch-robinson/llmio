@@ -18,7 +18,7 @@
 | 4 | `handler/api.go:1056` | `Unscoped().Where("log_id IN (...)").Delete(&ChatIO{})` |
 | 5 | `service/log_cleanup.go:58-60` | 同上的清理任务版（在事务里） |
 
-全仓库**没有任何生产代码对 `chat_ios` 发裸 SQL**（只有 `models/migrate_test.go`）[码]。
+压缩维护直接操作 `chat_ios` 的存储值，业务读取经过序列化器和块引用解码。
 `service/process.go` 里 6 处 `OfString/OfStringArray` 赋值都发生在**内存结构上、写库之前**，
 不是"从库里读出来再用"[码]。**接触面就这么大，这是本方案可控的根本原因。**
 
@@ -41,10 +41,9 @@ PRAGMA table_info(chat_ios)
 typeof 分布：('text','text','null')×3593  ('text','text','text')×8890   —— 无一个 blob
 ```
 
-GORM 的 AutoMigrate 在 SQLite 上改列类型 = 建新表 / 拷数据 / 删旧表 / 改名。
-**在 7 GB 表上这就是灾难**。所以：
+已有库仅执行[结构校验](db-schema.md)，不会在启动时重建正文表：
 
-- 三个 body 字段一律钉 `gorm:"type:text"`，让 AutoMigrate 对它们**无事可做**；
+- 三个 body 字段均使用 `gorm:"type:text"`，允许明文和二进制帧共存；
 - **放弃 `compress_level` 列**（计划 v2 原设计）——见 §三.1，判形态只靠帧头，完全不需要它；
 - 新增的块表是 `CREATE TABLE`，安全。
 
@@ -262,8 +261,7 @@ zstd 帧几乎必然含非法 UTF-8 序列 ⇒ 若把帧当字符串塞进这个
    全部必须"当明文返回"或"明确报错"，**不得静默返回垃圾**。
 3. **陷阱 B 回归**：`of_string_array` 存入含非法 UTF-8 的帧 → 读回**逐字节相等**
    （这一条在改 serializer 之前**必然失败**，是回归护栏）。
-4. **AutoMigrate 守卫（真库副本）**：对 7 GB 副本跑一次启动 → 断言
-   `PRAGMA table_info(chat_ios)` 与启动前**完全一致**、库文件大小不变、启动耗时 < 10 s。
+4. **启动检查（真库副本）**：对当前结构的副本跑一次启动，检查 `chat_ios` 的 DDL、索引与根页不变、启动耗时不超过 10 s。
 5. **中断注入**：迁移跑到第 N 批时 `kill -9` → 重启续跑 → 完成后
    **整库逐行与原库比对**（照 `verify.exe -mode=verify` 的两遍法：第二遍按哈希回填比对）。
 6. **幂等**：迁移连跑三次，断言第二次、第三次"0 行改动"。
@@ -283,7 +281,7 @@ zstd 帧几乎必然含非法 UTF-8 序列 ⇒ 若把帧当字符串塞进这个
 |---|---|---|
 | 2 帧判定对抗样本 | ✅ | `pkg/compress` 单测，语句覆盖率 100%，含故障注入分支 |
 | 3 陷阱 B 回归 | ✅ | `TestChatIOCompress_RoundTripThroughFrames`：帧写进库后 `DecompressBytes` 仍与原字节相等；改序列化器之前此条必然失败 |
-| 4 AutoMigrate 守卫（单库） | ✅ | `TestChatIOCompress_AutoMigrateLeavesChatIOsAlone`；另用变异测试坐实过它抓得住——把 `type:text` 改成 `type:varchar(255)` 即刻建表重建 |
+| 4 启动结构检查 | ✅ | `TestInitReopensCurrentDatabase`、`TestInitRejectsIncompatibleDatabaseBeforeWAL` |
 | 4 AutoMigrate 守卫（真库副本） | ✅ | 7217.5 MiB 副本上跑 `Init`：耗时 0.01 s，`chat_ios` 的 DDL / `table_info` / 索引**一字不变** |
 | 9 并发（`-race`） | ✅ | 全仓 `go test -race ./...` 通过。此前"本机没有 cgo/gcc"的缺口已补（MinGW-w64 16.2.0） |
 | 9 泛型 API 触发钩子 | ✅ | `TestChatIOInput_HooksFireOnBothAPIs`：经典 `db.Create`/`First` 与 `gorm.G[ChatIO]` 的 `Create`/`First`/`Find` 四条路径上 `BeforeCreate`/`AfterFind` 都触发（生产代码走的正是泛型 API） |

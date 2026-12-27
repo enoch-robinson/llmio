@@ -94,8 +94,7 @@ function parseSnapshot(raw: unknown): SnapshotHistorySnapshot | null {
   if (!counts.every(isCount)) return null
   const [provider, model, key, name, ua, status, total] = counts as number[]
   if (total !== provider + model + key + name + ua + status) return null
-  if (typeof statsTruncated !== "boolean" || typeof outputTruncated !== "boolean" || typeof truncated !== "boolean") return null
-  if (truncated !== (statsTruncated || outputTruncated)) return null
+  if (typeof statsTruncated !== "boolean" || outputTruncated !== false || truncated !== statsTruncated) return null
   if (!isRecord(keyData) || !exactKeys(keyData, KEY_KEYS) || !COUNT_KEYS.every((field) => isCount(keyData[field]))) return null
   const kTotal = keyData.total as number, kSuccess = keyData.success as number, kFailed = keyData.failed as number
   if (keyData.finished !== kSuccess + kFailed || kFailed > kTotal || (keyData.finished as number) > kTotal || (keyData.running as number) > kTotal) return null

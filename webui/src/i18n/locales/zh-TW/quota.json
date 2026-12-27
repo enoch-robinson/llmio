@@ -126,7 +126,7 @@
     "constants": "固定欄位",
     "constants_placeholder": "每行「欄位=值」，如\nwindow=month\nunit=CNY",
     "script_source": "腳本內容",
-    "script_hint": "把一段 JSON 交給 output()（或直接 return）即可；console.log 會留作除錯紀錄。金鑰請用下面的環境變數傳入，不要寫死在腳本裡。",
+    "script_hint": "用 output() 提交結果，console.log 只記錄除錯資訊。透過下方環境變數傳入金鑰，避免寫在指令碼裡。",
     "script_sample": "載入範例",
     "env": "環境變數",
     "env_placeholder": "每行一條，KEY=VALUE，例如\nSCNET_USER=your_user\nSCNET_PASS=your_pass",

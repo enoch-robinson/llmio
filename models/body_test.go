@@ -59,25 +59,6 @@ func inputFrameType(t *testing.T, db *gorm.DB, id uint) (compress.Type, bool) {
 	return f.Type, true
 }
 
-func TestChatIOInput_LargeBodyGoesToBlockTable(t *testing.T) {
-	db := openTestDB(t)
-	body := largeInput()
-	id := createInput(t, db, 1, body)
-	raw := rawColumn(t, db, id, "input")
-	f, err := compress.Unmarshal(raw)
-	if err != nil || f.Type != compress.TypeBlockRefs {
-		t.Fatalf("大 body 应落成引用帧，实际 %s / %v", f.Type, err)
-	}
-	checkInputType(t, db, id, "blob")
-	if bytes.Contains(raw, []byte("chatcmpl-abc")) {
-		t.Fatal("input 列里还能直接搜到正文，压缩没生效")
-	}
-	if n := blockCount(t, db); n == 0 {
-		t.Fatal("走了块表却没有块")
-	}
-	checkInput(t, db, id, body)
-}
-
 func TestChatIOInput_SmallBodyStaysOutOfBlockTable(t *testing.T) {
 	db := openTestDB(t)
 	body := BodyBytes(strings.Repeat(`{"role":"user","content":"你好"}`, 40))
@@ -96,24 +77,32 @@ func TestChatIOInput_SmallBodyStaysOutOfBlockTable(t *testing.T) {
 
 func TestChatIOInput_HooksFireOnBothAPIs(t *testing.T) {
 	db := openTestDB(t)
-	ctx := context.Background()
 	body := largeInput()
-	classic := ChatIO{LogId: 1, Input: bytes.Clone(body)}
-	if err := db.Create(&classic).Error; err != nil {
-		t.Fatalf("经典 API 写入失败：%v", err)
+	plain := ChatIO{LogId: 1, Input: bytes.Clone(body), SkipCompress: true}
+	mustDB(t, db.Create(&plain).Error)
+	checkInputType(t, db, plain.ID, "text")
+	if blockCount(t, db) != 0 {
+		t.Fatal("明文降级不应写块表")
 	}
-	genericID := createInput(t, db, 2, body)
+	classic := ChatIO{LogId: 2, Input: bytes.Clone(body)}
+	mustDB(t, db.Create(&classic).Error)
+	if blockCount(t, db) == 0 {
+		t.Fatal("默认写入大正文应产生块")
+	}
+	genericID := createInput(t, db, 3, body)
 	for _, id := range []uint{classic.ID, genericID} {
-		if typ, ok := inputFrameType(t, db, id); !ok || typ != compress.TypeBlockRefs {
-			t.Fatalf("行 %d 的 input 没被 BeforeCreate 处理（typ=%v ok=%v）", id, typ, ok)
+		checkInputType(t, db, id, "blob")
+		raw := rawColumn(t, db, id, "input")
+		f, err := compress.Unmarshal(raw)
+		mustDB(t, err)
+		if f.Type != compress.TypeBlockRefs || bytes.Contains(raw, []byte("chatcmpl-abc")) {
+			t.Fatalf("行 %d 应只含块引用，实际类型 %s", id, f.Type)
 		}
 	}
 	checkInput(t, db, genericID, body)
-	many, err := gorm.G[ChatIO](db).Where("id IN ?", []uint{genericID, classic.ID}).Find(ctx)
-	if err != nil {
-		t.Fatalf("泛型 Find 失败：%v", err)
-	}
-	if len(many) != 2 {
+	many, err := gorm.G[ChatIO](db).Find(t.Context())
+	mustDB(t, err)
+	if len(many) != 3 {
 		t.Fatalf("Find 出了 %d 行", len(many))
 	}
 	for _, r := range many {
@@ -122,42 +111,27 @@ func TestChatIOInput_HooksFireOnBothAPIs(t *testing.T) {
 		}
 	}
 	var viaClassic ChatIO
-	if err := db.First(&viaClassic, genericID).Error; err != nil {
-		t.Fatalf("经典 First 失败：%v", err)
-	}
+	mustDB(t, db.First(&viaClassic, genericID).Error)
 	if !bytes.Equal(viaClassic.Input, body) {
 		t.Fatal("经典 First 读回的内容不对")
 	}
 }
 
 func TestChatIOInput_HooksAreIdempotent(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
+	db := openTestDB(t).WithContext(t.Context())
 	body := largeInput()
-
-	io := ChatIO{LogId: 1, Input: append(BodyBytes(nil), body...)}
-	if err := io.BeforeCreate(db.WithContext(ctx)); err != nil {
-		t.Fatalf("第一次 BeforeCreate 失败：%v", err)
-	}
-	packed := append(BodyBytes(nil), io.Input...)
-	if err := io.BeforeCreate(db.WithContext(ctx)); err != nil {
-		t.Fatalf("第二次 BeforeCreate 失败：%v", err)
-	}
+	io := ChatIO{LogId: 1, Input: bytes.Clone(body)}
+	mustDB(t, io.BeforeCreate(db))
+	packed := bytes.Clone(io.Input)
+	mustDB(t, io.BeforeCreate(db))
 	if !bytes.Equal(packed, io.Input) {
 		t.Fatal("BeforeCreate 不幂等：第二次把已经压好的值又动了一遍")
 	}
-	if err := io.AfterFind(db.WithContext(ctx)); err != nil {
-		t.Fatalf("AfterFind 失败：%v", err)
-	}
-	if !bytes.Equal(io.Input, body) {
-		t.Fatal("AfterFind 没还原出原文")
-	}
-	// 再跑一遍 AfterFind：此时 Input 已是明文，必须原样放行
-	if err := io.AfterFind(db.WithContext(ctx)); err != nil {
-		t.Fatalf("对明文再跑一次 AfterFind 失败：%v", err)
-	}
-	if !bytes.Equal(io.Input, body) {
-		t.Fatal("对明文再跑一次 AfterFind 把内容改了")
+	for i := range 2 {
+		mustDB(t, io.AfterFind(db))
+		if !bytes.Equal(io.Input, body) {
+			t.Fatalf("第 %d 次 AfterFind 后正文不一致", i+1)
+		}
 	}
 }
 
@@ -177,23 +151,6 @@ func TestChatIOInput_KillSwitchStopsNewWritesOnly(t *testing.T) {
 	checkInputType(t, db, after, "text")
 	checkInput(t, db, before, body)
 	checkInput(t, db, after, body)
-}
-
-// 历史明文行 + 新压缩行混在同一张表里，两种都要读对。
-// 这是迁移可以分批、可以中断的前提。
-func TestChatIOInput_MixedOldAndNewRows(t *testing.T) {
-	db := openTestDB(t)
-	body := largeInput()
-
-	// 造一条"历史行"：绕过钩子直接写原文（迁移前的库就是这个样子）
-	execFixture(t, db, `INSERT INTO chat_ios (log_id, input, created_at, updated_at) VALUES (?, ?, datetime('now'), datetime('now'))`,
-		1, string(body),
-	)
-	checkInputType(t, db, 1, "text")
-	fresh := createInput(t, db, 2, body)
-	checkInputType(t, db, fresh, "blob")
-	checkInput(t, db, 1, body)
-	checkInput(t, db, fresh, body)
 }
 
 func TestChatIOInput_EdgeCases(t *testing.T) {

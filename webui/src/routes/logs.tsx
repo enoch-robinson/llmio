@@ -42,7 +42,7 @@ import {
   applyMultiFilter,
   joinMulti,
   readMultiFilter,
-  readMultiValue,
+  parseMulti,
   toggleMulti,
   type LogsMultiKey,
 } from "@/lib/logs"
@@ -147,7 +147,7 @@ export default function LogsPage() {
   }
   const toggleMultiFilter = (key: LogsMultiKey, value: string) => {
     updateParams((next) => {
-      const current = readMultiValue((k) => next.get(k), key)
+      const current = parseMulti(next.get(key))
       applyMultiFilter(next, key, toggleMulti(current, value))
     })
   }

@@ -19,7 +19,7 @@
 两条路各起一次 llmio：
 
     新库  空目录 → 白拿 auto_vacuum=2 → 种明文 → 迁移 → 回收，文件真的变小
-    老库  非空且 auto_vacuum=0 → 默认启动**一个字节都不动** → 要回收就明说
+    已有库  当前结构且 auto_vacuum=0 → 默认启动不转换 → 要回收就明说
           "没开 auto_vacuum" → 显式 on 才转换
 
 用法：
@@ -178,7 +178,10 @@ class Llmio:
 
     def start(self):
         env = dict(os.environ, TOKEN=TOKEN, LLMIO_SERVER_PORT=str(self.port),
-                   GIN_MODE="release", TZ="Asia/Shanghai", **self.env_extra)
+                   LLMIO_DB_PATH=self.db, LLMIO_QUOTA_CONFIG=os.path.join(self.workdir, "quota.json"),
+                   DB_WAL="false", DB_VACUUM="false", DB_AUTO_VACUUM_REBUILD="auto",
+                   GIN_MODE="release", TZ="Asia/Shanghai")
+        env.update(self.env_extra)
         self.proc = subprocess.Popen(
             [BIN], cwd=self.workdir, env=env,
             stdout=open(os.path.join(self.workdir, "llmio.log"), "ab"),
@@ -260,7 +263,6 @@ def check_new(work):
 
         bodies = seed_bodies()
         seed_plaintext(db, bodies)
-        sha_before = [hashlib.sha256(b.encode()).hexdigest() for b in bodies]
         size_before = os.path.getsize(db)
 
         case("种下的 40 行是明文 TEXT（迁移前）", lambda: (
@@ -292,7 +294,7 @@ def check_new(work):
             bad = []
             for i, want in enumerate(bodies, 1):
                 got = http(NEW_PORT, "GET", f"/api/logs/{i}/chat-io")["data"]["Input"]
-                if hashlib.sha256(got.encode()).hexdigest() != sha_before[i - 1]:
+                if got != want:
                     bad.append(i)
             need(not bad, f"第 {bad[:5]} 行从接口读回来与种下去的不是同一份字节")
             return "40 行经 HTTP 读回，逐字节与原文相同"
@@ -331,33 +333,26 @@ def check_new(work):
             need(q1(ro(db), "PRAGMA freelist_count")[0] == 0, "回收完 freelist 还非空")
             return (f"{size_before_reclaim / 1024:.0f} KiB → {size_after / 1024:.0f} KiB，"
                     f"放掉 {r['freed_pages']} 页 / {r['duration_ms']}ms")
+
+        case("增量回收释放所有空闲页并截断文件", reclaim_verdict)
     finally:
         llmio.stop()
 
 
-# ── 老库那条路 ─────────────────────────────────────────────────────────────
+def check_manual(work):
+    print("\n【已有库】非空 + auto_vacuum=0 起 llmio（默认开关）")
+    initial = Llmio(work, OLD_PORT, env_extra={"DB_AUTO_VACUUM_REBUILD": "off"})
+    initial.start()
+    initial.stop()
+    db = initial.db
+    bodies = [str(i).ljust(8192, "x") for i in range(200)]
+    seed_plaintext(db, bodies)
 
+    def inputs():
+        with ro(db) as conn:
+            return [row[0] for row in conn.execute("SELECT input FROM chat_ios ORDER BY id")]
 
-def make_old_db(db):
-    """造一份**老库**：非空、auto_vacuum=0。
-
-    关键在于**不经过 llmio**——走它的话空库会被设上 pragma，那就不是老库了。
-    这里用驱动自己建表塞行，文件里从头到尾没出现过 auto_vacuum。
-    """
-    os.makedirs(os.path.dirname(db), exist_ok=True)
-    with rw(db) as c:
-        c.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY, pad BLOB)")
-        for i in range(200):
-            c.execute("INSERT INTO legacy (pad) VALUES (?)", (bytes([i % 251]) * 8192,))
-        c.commit()
-
-
-def check_old(work):
-    print("\n【老库】非空 + auto_vacuum=0 起 llmio（默认开关）")
-    db = os.path.join(work, "db", "llmio.db")
-    make_old_db(db)
-
-    case("造出来的确实是一份老库", lambda: (
+    case("off 创建的库没有启用增量回收", lambda: (
         need(pragma_vacuum(db) == 0, f"PRAGMA auto_vacuum={pragma_vacuum(db)}"),
         need(header_flag(db)[1] == 0, f"文件头增量标志={header_flag(db)[1]}"),
         f"{os.path.getsize(db) / 1024 / 1024:.1f} MiB，auto_vacuum=0",
@@ -366,14 +361,13 @@ def check_old(work):
     llmio = Llmio(work, OLD_PORT)
     llmio.start()
     try:
-        case("默认启动不动老库的 auto_vacuum", lambda: (
+        case("默认启动保留 auto_vacuum", lambda: (
             need(pragma_vacuum(db) == 0, f"被改成了 {pragma_vacuum(db)}"),
             need(header_flag(db)[1] == 0, f"文件头增量标志变成了 {header_flag(db)[1]}"),
             "pragma=0，文件头标志=0",
         ))
-        case("老库的历史行一行没动", lambda: (
-            need(q1(ro(db), "SELECT count(*), sum(length(pad)) FROM legacy") == (200, 200 * 8192),
-                 "legacy 表的行数或字节数变了"),
+        case("重启保留所有正文", lambda: (
+            need(inputs() == bodies, "chat_ios 的正文有变化"),
             "200 行 / 1.6 MiB 原样",
         ))
         case("默认启动没留下任何存储层记录（idle 才是实话）", lambda: (
@@ -382,10 +376,9 @@ def check_old(work):
             "reclaim.status=idle",
         ))
 
-        # 造一个真实的 freelist，再让用户点回收——老库上它必须是**空操作**，
-        # 而且要把这件事说出来，而不是"点了、秒回、什么都没变"。
+        # 未启用增量回收时即使有空闲页也不能自动重建。
         with rw(db) as c:
-            c.execute("DELETE FROM legacy WHERE id % 2 = 0")
+            c.execute("DELETE FROM chat_ios WHERE id % 2 = 0")
             c.commit()
             free_before = q1(c, "PRAGMA freelist_count")[0]
         need(free_before > 0, "现场没造对：freelist 是空的")
@@ -395,7 +388,7 @@ def check_old(work):
         wait_idle(OLD_PORT, "reclaiming")
         r = status(OLD_PORT)["reclaim"]
 
-        case("老库上点回收：如实报 no_auto_vacuum，且文件一字节不变", lambda: (
+        case("未启用时回收报告 no_auto_vacuum，文件大小不变", lambda: (
             need(r["stop_reason"] == "no_auto_vacuum", f"报的是 {r['stop_reason']}"),
             need(r["freed_pages"] == 0, f"说放掉了 {r['freed_pages']} 页"),
             need(os.path.getsize(db) == size_before, "文件大小变了"),
@@ -404,9 +397,6 @@ def check_old(work):
     finally:
         llmio.stop()
 
-    # 默认启动的**幂等性**：同一份库连起两次，第二次必须一个字节都不改。
-    # 这条比"哈希等于原始文件"更能说明问题——llmio 启动本来就会建它自己的表、
-    # 补它自己的配置行，那些是既有行为；这里要钉的是"存储层不再多写任何东西"。
     sha_first = file_sha(db)
 
     again = Llmio(work, OLD_PORT)
@@ -420,12 +410,9 @@ def check_old(work):
     # 显式要求时才转换。
     conv = Llmio(work, OLD_PORT, env_extra={"DB_AUTO_VACUUM_REBUILD": "on"})
     conv.start()
-    # 抄在**服务还开着**的时候：下面那条"拼错的开关不写新记录"要用它当基线，
-    # 而这段 try 一退出去服务就没了。原先这一行写在 stop 之后，车直接崩在
-    # "连接被拒绝"上——那不是被测对象的问题，是车自己的问题。
-    record_before_typo = status(OLD_PORT)["reclaim"]
     try:
         st = status(OLD_PORT)
+        record_before_typo = st["reclaim"]
         case("显式 on 才转换，且转换落进文件头（新连接也读得到）", lambda: (
             need(pragma_vacuum(db) == 2, f"PRAGMA auto_vacuum={pragma_vacuum(db)}"),
             need(header_flag(db)[1] == 1, f"文件头增量标志={header_flag(db)[1]}"),
@@ -434,8 +421,7 @@ def check_old(work):
             f"converted / {st['reclaim']['duration_ms']}ms",
         ))
         case("转换（VACUUM）之后老数据完好，而且页已归位", lambda: (
-            need(q1(ro(db), "SELECT count(*), sum(length(pad)) FROM legacy") == (100, 100 * 8192),
-                 "转换后 legacy 表的内容对不上"),
+            need(inputs() == bodies[::2], "转换后 chat_ios 表的内容对不上"),
             need(q1(ro(db), "PRAGMA freelist_count")[0] == 0, "VACUUM 之后 freelist 还非空"),
             "100 行 / 819200 字节原样，freelist=0",
         ))
@@ -475,7 +461,7 @@ def main():
     subprocess.run(["go", "build", "-o", BIN, "."], cwd=REPO, check=True)
 
     check_new(os.path.join(RUN_DIR, "new"))
-    check_old(os.path.join(RUN_DIR, "old"))
+    check_manual(os.path.join(RUN_DIR, "old"))
 
     failed = [r for r in RESULTS if r[1] == "fail"]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} 通过")

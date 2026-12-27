@@ -409,31 +409,6 @@ describe("日志页 · 多选筛选", () => {
     await expectFilters({ providerModel: "deepseek-chat-v3.1", name: undefined })
   })
 
-  it("旧链接上的 model 仍按请求名解释（只读别名）", async () => {
-    // 老书签的 `?model=x` 装的是请求名。改键名后它仍得按原意生效，
-    // 而不是变成"什么都没筛"——那是静默的行为回归。
-    renderPage("/logs?model=gpt-4o")
-
-    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
-    await expectFilters({ name: "gpt-4o", providerModel: undefined })
-    // 触发器上能看到这个已选项，说明它不是"请求带着但界面看不见"
-    expect(screen.getByRole("button", { name: "请求名，已选 1 项" })).toBeInTheDocument()
-  })
-
-  it("旧链接里的 all 当作没筛，而不是筛一个叫 all 的值", async () => {
-    // 单值时代的链接是 `?status=all`。若按字面理解，读者会得到一个空表，
-    // 而筛选器上什么也看不出来——这是最难自查的一类错。
-    renderPage("/?status=all&model=all")
-
-    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
-    expect(mocked.getLogs).toHaveBeenCalledWith(
-      1,
-      20,
-      expect.objectContaining({ status: undefined })
-    )
-    expect(mocked.getLogs).toHaveBeenCalledWith(1, 20, expect.objectContaining({ name: undefined }))
-    expect(screen.queryByRole("button", { name: "清空筛选" })).not.toBeInTheDocument()
-  })
 })
 
 /**

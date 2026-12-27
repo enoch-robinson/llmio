@@ -90,6 +90,7 @@ describe("snapshot history serialization", () => {
     ["stats truncation", patch({ statsTruncated: true })],
     ["truncation", patch({ truncated: true })],
     ["output truncation", patch({ outputTruncated: true })],
+    ["truncated output in aggregate snapshot", patch({ outputTruncated: true, truncated: true })],
     ["view", patch({ view: "SECRET_VIEW" })],
     ["range", patch({ range: { from: RANGE.to, to: RANGE.from } })],
     ["flag type", patch({ statsTruncated: "yes" })],
@@ -102,7 +103,7 @@ describe("snapshot history serialization", () => {
 })
 
 describe("snapshot history comparison", () => {
-  it("ignores previous-period truncation and top5 omission, including older files", () => {
+  it("ignores previous-period truncation and top5 omission when exporting aggregates", () => {
     const current = makeData({
       previous: { ...base.previous, truncated: true },
       outputTruncated: true,
@@ -113,12 +114,6 @@ describe("snapshot history comparison", () => {
     })
     expect(compareSnapshotHistory(current, history)).toMatchObject({
       truncated: false, totalsComparable: true, deltas: { total: 10, cost: 0.02 },
-    })
-    const legacy = { ...history, outputTruncated: true, truncated: true }
-    const parsed = parseSnapshotHistory(JSON.stringify({ ...file, snapshot: legacy }))
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok) expect(compareSnapshotHistory(makeData(), parsed.snapshot)).toMatchObject({
-      totalsComparable: true, deltas: { total: 10 },
     })
   })
 

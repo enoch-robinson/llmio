@@ -168,7 +168,7 @@ func TestFetchRowsScriptNoOutput(t *testing.T) {
 func TestFetchRowsScriptWarningSurfaces(t *testing.T) {
 	raw, warning, err := newTestStore(t).fetchRows(t.Context(), quota.Source{
 		ID: "scr", Type: quota.TypeScript,
-		ScriptSource: `console.log(JSON.stringify({used: 2, total: 8}))`,
+		ScriptSource: `output({used: 2, total: 8})`,
 	})
 	requireNoError(t, err)
 	if raw == nil {

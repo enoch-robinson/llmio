@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -100,29 +101,6 @@ type Config struct {
 	Sources []Source `json:"sources"`
 }
 
-// UnmarshalJSON 额外兼容旧字段名 providers。
-//
-// 原 dashboard 的配置里这个数组叫 providers。手工编辑过的存量配置
-// 应当能直接拿来用，而不是"打开面板发现数据源全没了"。
-func (c *Config) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		RefreshInterval int      `json:"refreshInterval"`
-		WarningAt       float64  `json:"warningAt"`
-		Sources         []Source `json:"sources"`
-		Providers       []Source `json:"providers"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	c.RefreshInterval = raw.RefreshInterval
-	c.WarningAt = raw.WarningAt
-	c.Sources = raw.Sources
-	if len(c.Sources) == 0 {
-		c.Sources = raw.Providers
-	}
-	return nil
-}
-
 // ConfigPath 返回配置文件路径，LLMIO_QUOTA_CONFIG 可覆盖。
 func ConfigPath() string {
 	return cmp.Or(strings.TrimSpace(os.Getenv("LLMIO_QUOTA_CONFIG")), DefaultConfigPath)
@@ -144,8 +122,14 @@ func LoadConfig(path string) (*Config, error) {
 	var cfg Config
 	raw, err := os.ReadFile(path)
 	if err == nil {
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return nil, fmt.Errorf("配额配置不是合法 JSON: %w", err)
+		// 拒绝未识别的配置，防止下次保存时丢失数据源。
+		if !json.Valid(raw) {
+			return nil, fmt.Errorf("配额配置不是合法 JSON")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("配额配置格式错误（数据源请使用 sources）: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("读取配额配置失败: %w", err)

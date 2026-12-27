@@ -79,7 +79,7 @@ func BenchmarkAggregateHighCardinality(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res := AggregateWithBucket(logs, StatsFilter{}, time.Hour)
+		res := hourlyStats(logs...)
 		if res.KPI.Total != n {
 			b.Fatalf("聚合行数不符：%d != %d", res.KPI.Total, n)
 		}
@@ -92,11 +92,10 @@ func BenchmarkAggregateHighCardinality(b *testing.B) {
 // BenchmarkAggregateWithBucket 排行榜有界化前后的内存对照基准。
 func BenchmarkAggregateWithBucket(b *testing.B) {
 	logs := buildBenchLogs(benchmarkRows)
-	bucket := time.Hour
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		res := AggregateWithBucket(logs, StatsFilter{}, bucket)
+		res := hourlyStats(logs...)
 		if res.KPI.Total != benchmarkRows {
 			b.Fatalf("聚合行数不符：%d != %d", res.KPI.Total, benchmarkRows)
 		}

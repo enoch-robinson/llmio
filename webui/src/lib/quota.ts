@@ -318,11 +318,12 @@ export const DEFAULT_QUOTA_VIEW: QuotaViewPrefs = {
 export function loadQuotaView(raw: string | null): QuotaViewPrefs {
   try {
     const parsed = JSON.parse(raw || "{}") as Partial<QuotaViewPrefs>
+    if (parsed.version !== QUOTA_VIEW_VERSION) return { ...DEFAULT_QUOTA_VIEW, overrides: {} }
     const style = CHART_STYLES.find(({ value }) => value === parsed.chartStyle)
     return {
       chartStyle: style?.value ?? DEFAULT_QUOTA_VIEW.chartStyle,
       showMeta: parsed.showMeta !== false,
-      overrides: normalizeOverrides(parsed.overrides, parsed.version !== QUOTA_VIEW_VERSION),
+      overrides: normalizeOverrides(parsed.overrides),
       version: QUOTA_VIEW_VERSION,
     }
   } catch {
@@ -330,21 +331,11 @@ export function loadQuotaView(raw: string | null): QuotaViewPrefs {
   }
 }
 
-function normalizeOverrides(input: unknown, promoteLegacy: boolean) {
-  const out: QuotaViewPrefs["overrides"] = {}
-  if (!input || typeof input !== "object") return out
-  for (const [key, value] of Object.entries(input)) {
-    if (!value || typeof value !== "object" || !Object.keys(value).length) continue
-    const patch: QuotaOverride = value
-    if (promoteLegacy && key.includes("::") && patch.chartStyle) {
-      const [sourceId] = key.split("::")
-      if (!out[sourceId]?.chartStyle) {
-        out[sourceId] = { ...out[sourceId], chartStyle: patch.chartStyle }
-      }
-    }
-    out[key] = { ...out[key], ...patch }
-  }
-  return out
+function normalizeOverrides(input: unknown): QuotaViewPrefs["overrides"] {
+  if (!input || typeof input !== "object") return {}
+  return Object.fromEntries(Object.entries(input).filter(([, value]) =>
+    value && typeof value === "object" && Object.keys(value).length
+  ))
 }
 
 export function saveQuotaView(prefs: QuotaViewPrefs): string {

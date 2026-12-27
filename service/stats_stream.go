@@ -8,11 +8,7 @@ import (
 	"github.com/atopos31/llmio/models"
 )
 
-// COALESCE 把历史行里的 NULL 收成零值：老库里 tps / token / 单价 / 用户代理都
-// 可能是 NULL（这些列都是后加的，AutoMigrate 不给存量行填默认值），而直接 Scan
-// 到 string/float64 遇到 NULL 会报错。GORM 那边是自己把 NULL 落成零值，两边口径
-// 必须一致——由 TestComputeStatsToleratesLegacyNullColumns 与
-// TestComputeStatsMatchesAggregatePath 逐字段比对保证。
+// 当前表允许 NULL，直接 Scan 到基本类型会失败。零值与 GORM 读取口径一致。
 const statsLogColumns = `id, created_at,
 	COALESCE(name, ''), COALESCE(provider_name, ''), COALESCE(provider_model, ''),
 	COALESCE(user_agent, ''), COALESCE(status, ''),
@@ -55,13 +51,12 @@ func ComputeStats(ctx context.Context, f StatsFilter) (*StatsResult, bool, error
 	if err != nil {
 		return nil, false, err
 	}
-	bucket, _ := ResolveBucket(f.Granularity, f.To.Sub(f.From))
-	a := newStatsAccumulator(f, bucket)
+	a := newStatsAccumulator(f)
 	truncated, err := a.scan(rows)
 	if err != nil {
 		return nil, false, err
 	}
-	res := a.result(f, truncated)
+	res := a.result(truncated)
 	resolveKeyGroups(ctx, &res)
 	return &res, truncated, nil
 }

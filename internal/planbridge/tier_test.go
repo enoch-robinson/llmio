@@ -59,7 +59,9 @@ func TestSubscriptionTierTerminal(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			premature := "data: [DONE]\n\n"
-			body := AdaptWithTier(io.NopCloser(strings.NewReader(premature)), chat, stream, false, nil, nil, nil, func(v string) { t.Errorf("premature tier %q", v) })
+			body := AdaptWithObserver(source(premature, 0), chat, stream, false, ResponseObserver{
+				OnTier: func(v string) { t.Errorf("premature tier %q", v) },
+			})
 			out, err := io.ReadAll(body)
 			body.Close()
 			if stream && !strings.Contains(string(out), `"error"`) || !stream && err == nil {
@@ -77,7 +79,9 @@ func TestSubscriptionTierTerminal(t *testing.T) {
 				src := sse("response.created", `{"response":{"service_tier":"fast"}}`) +
 					sse("response.completed", `{"response":{"service_tier":"fast"}}`) + final
 				var calls []string
-				body := AdaptWithTier(io.NopCloser(strings.NewReader(src)), chat, stream, false, nil, nil, nil, func(v string) { calls = append(calls, v) })
+				body := AdaptWithObserver(source(src, 0), chat, stream, false, ResponseObserver{
+					OnTier: func(v string) { calls = append(calls, v) },
+				})
 				out, err := io.ReadAll(body)
 				body.Close()
 				if err != nil || len(calls) > 1 || strings.Join(calls, "") != tc.want || len(calls) == 1 && tc.want == "" {

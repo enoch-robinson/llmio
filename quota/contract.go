@@ -679,16 +679,6 @@ func RenderItem(it Item) string {
 	return RenderTemplate(format, it)
 }
 
-// TryRenderItem 渲染并回报是否有可展示的内容。
-//
-// 保留 RenderItem 只返回字符串（`text` 字段的形状不变），把"有没有内容"
-// 单独回给调用方：条目三个分量全缺时应被界面隐藏，而不是显示一个像样的
-// 假值或一个空白的进度条行。
-func TryRenderItem(it Item) (string, bool) {
-	text := RenderItem(it)
-	return text, text != ""
-}
-
 // RenderTemplate 按模板渲染。未知占位符原样保留——
 // 静默吞掉会让"模板写错了"看起来像"没数据"。
 func RenderTemplate(format string, it Item) string {

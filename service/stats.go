@@ -74,9 +74,6 @@ func Percentile(sorted []float64, p float64) float64 {
 	return sorted[int(float64(n-1)*p)]
 }
 
-// SortFloats 原地升序排序，便于在聚合中统一用法（避免各处重复 sort.Float64s）。
-func SortFloats(v []float64) { sort.Float64s(v) }
-
 type ErrorClass struct {
 	Type string `json:"type"` // 人类可读类别
 	Code string `json:"code"` // 稳定代码，供前端分组与稳定映射，不受文案变化影响
@@ -190,14 +187,7 @@ func Truncate(s string, max int) string {
 
 const tokensPerMillion = 1e6
 
-// Cost 计算单条日志的费用（单位由 Currency 决定）。
-//
-// 口径：非缓存输入 × input_price + 缓存读 × cache_read_price + 输出 × output_price，
-// 均按每百万 token 计价。三档单价是**请求时的快照**，已随行落库，无需 join 关联表。
-func Cost(l models.ChatLog) float64 {
-	return logCost(&l)
-}
-
+// 按请求时保存的三档单价计费，价格单位为每百万 token。
 func logCost(l *models.ChatLog) float64 {
 	nonCached := max(0, l.PromptTokens-l.PromptTokensDetails.CachedTokens)
 	return (float64(nonCached)*l.InputPrice +
@@ -248,10 +238,7 @@ type KPI struct {
 	CacheHitRate     float64 `json:"cacheHitRate"`
 	Cost             float64 `json:"cost"`
 	Currency         string  `json:"currency"`
-	// MixedCurrency 为 true 表示同一窗口出现多个不同的非空币种（含非零未知币种），
-	// 或空币种但 Cost != 0 的行与非空币种同窗。为兼容旧客户端，Currency 仍保留
-	// 首个非空币种、Cost 仍保留既有相加结果；二者此时不代表真实总价，UI/导出应据
-	// 本标记忽略混币成本。
+	// 混币时 Currency 为首个非空币种，Cost 为未换算的数值和，展示和导出须忽略该成本。
 	MixedCurrency bool  `json:"mixedCurrency"`
 	TotalRetries  int64 `json:"totalRetries"`
 	// AvgRetries 是"平均每请求重试次数"，**不是比率**。
@@ -416,31 +403,7 @@ const (
 	topGroupLimit    = 5 // 每个错误类别的"受影响供应商/模型"条数上限，与 dashboard 一致
 )
 
-// Aggregate 对一批日志做完整聚合。纯函数，无 IO。
-//
-// 关键口径：
-//   - 成功率分母 = success + failed，**排除 running**（在途请求不应拉低成功率）
-//   - 缓存命中率 = cached / prompt（prompt 为 0 时为 0）
-//   - 分组内延迟分位用最近秩法（Percentile）
-//   - 每个分组与时间序列的时间字段统一用**毫秒**，纳秒按 1e6 换算
-//   - 分组维度与筛选是同一口径：byModel 按 provider_model（上游模型名），
-//     byName 按 name（请求名），筛选也按各自的列精确匹配。点分组名下钻
-//     才会回到「恰好这个组」的行，否则名字与上游 id 不同就筛出 0 行。
-func Aggregate(logs []models.ChatLog, f StatsFilter) StatsResult {
-	bucket, _ := ResolveBucket(f.Granularity, f.To.Sub(f.From))
-	return AggregateWithBucket(logs, f, bucket)
-}
-
-// AggregateWithBucket 与 Aggregate 相同，但显式指定分桶宽度，
-// 便于测试与复用（调用方已解析过档位时避免重复解析）。
-func AggregateWithBucket(logs []models.ChatLog, f StatsFilter, bucket time.Duration) StatsResult {
-	a := newStatsAccumulator(f, bucket)
-	for i := range logs {
-		a.add(&logs[i])
-	}
-	return a.result(StatsFilter{}, false)
-}
-
+// 流式聚合与下钻使用同一筛选窗口；byModel 按上游模型分组，byName 按请求名分组。
 type statsAccumulator struct {
 	filter                                   StatsFilter
 	bucket                                   time.Duration
@@ -454,7 +417,8 @@ type statsAccumulator struct {
 	top, slow, recent                        leaderTopK
 }
 
-func newStatsAccumulator(f StatsFilter, bucket time.Duration) *statsAccumulator {
+func newStatsAccumulator(f StatsFilter) *statsAccumulator {
+	bucket, _ := ResolveBucket(f.Granularity, f.To.Sub(f.From))
 	return &statsAccumulator{
 		filter:      f,
 		bucket:      bucket,
@@ -538,7 +502,7 @@ func (l statsRow) logRow(keyName string) LogRow {
 	}
 }
 
-func (a *statsAccumulator) result(window StatsFilter, truncated bool) StatsResult {
+func (a *statsAccumulator) result(truncated bool) StatsResult {
 	res := StatsResult{
 		GeneratedAt:     a.generatedAt,
 		BucketMs:        a.bucket.Milliseconds(),
@@ -559,7 +523,7 @@ func (a *statsAccumulator) result(window StatsFilter, truncated bool) StatsResul
 		Errors:          a.errors.result(),
 	}
 	res.Trend, res.ErrorTrend = a.buckets.result()
-	fillTrendWindow(&res, window)
+	fillTrendWindow(&res, a.filter)
 	return res
 }
 
@@ -789,7 +753,7 @@ func (r *reservoirP95) growSample() {
 
 // percentile 无样本时返回 0（与 Percentile 空入参行为一致）。
 func (r *reservoirP95) percentile(p float64) float64 {
-	SortFloats(r.sample)
+	slices.Sort(r.sample)
 	return Percentile(r.sample, p)
 }
 
@@ -988,7 +952,7 @@ func histogramBucket(s float64) int {
 
 func (d *latencyDigest) result() LatencyStat {
 	sample := d.res.sample
-	SortFloats(sample)
+	slices.Sort(sample)
 	stat := LatencyStat{
 		P50: Percentile(sample, 0.50),
 		P90: Percentile(sample, 0.90),
@@ -1034,18 +998,6 @@ func statsLogsQuery(tx *gorm.DB, f StatsFilter) *gorm.DB {
 	q = whereStatsIn(q, "name", f.Names)
 	q = whereStatsIn(q, "user_agent", f.UserAgents)
 	return q.Order("created_at DESC").Limit(StatsScanLimit + 1)
-}
-
-// LoadChatLogs 按筛选条件把日志读成完整切片（走 GORM 的 Find）。
-func LoadChatLogs(ctx context.Context, f StatsFilter) ([]models.ChatLog, bool, error) {
-	var logs []models.ChatLog
-	if err := statsLogsQuery(models.DB.WithContext(ctx), f).Find(&logs).Error; err != nil {
-		return nil, false, err
-	}
-	if len(logs) > StatsScanLimit {
-		return logs[:StatsScanLimit], true, nil
-	}
-	return logs, false, nil
 }
 
 const maxTrendFill = 10_000

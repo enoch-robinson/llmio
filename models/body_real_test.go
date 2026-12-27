@@ -13,6 +13,19 @@ import (
 	"gorm.io/gorm"
 )
 
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit && exp < 4; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %ciB", float64(n)/float64(div), "KMGTP"[exp])
+}
+
 // 阶段 3 的真机验收：生产库副本里**每一行** input 都走一遍生产写路径
 // （BeforeCreate → 分块 → 块表 → 引用帧），再走一遍生产读路径逐字节读回来。
 //
@@ -29,15 +42,15 @@ import (
 // 默认跳过（要一份 7 GB 的库）。跑法：
 //
 //	$env:LLMIO_REAL_DB_COPY="D:\llmio-test\work-phase3\real.db"
-//	go test ./models/ -run InputRealDatabase -v -timeout 120m
+//	go test ./models/ -run TestChatIOInput_RealDatabase -v -timeout 120m
 //
 // 全程只读源库；中转库建在源库旁边（它会有几百 MiB，别塞进 C 盘临时目录）。
 func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 	src := realDBCopy(t)
 	ctx := context.Background()
 
-	srcDB := openRawSQL(t, src)
-	defer srcDB.Close()
+	srcDB, err := openRaw(t, src).DB()
+	mustDB(t, err)
 
 	var (
 		srcRows  int64
@@ -224,7 +237,7 @@ func TestChatIOInput_RealDatabaseEveryRowRoundTrips(t *testing.T) {
 	}
 	// 块表每行的开销沿用 Phase 0 的估算常数（block id + 摘要 + 长度 + 索引）。
 	// 是估的：这个常数翻一倍也只多几 MiB，不影响任何结论。
-	metaBytes := nBlocks * rpBlockRowBytes
+	metaBytes := nBlocks * 40
 	storedTotal := storedCol + groupBytes + metaBytes
 
 	t.Logf("")

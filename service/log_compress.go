@@ -166,16 +166,7 @@ func getCompressState(ctx context.Context, mode *compressMode) (*models.LogCompr
 	if state.Status == "" {
 		state.Status = compressIdle
 	}
-	if mode == modePack && state.Status == compressDone {
-		backfillCompressTotal(state)
-	}
 	return state, nil
-}
-
-func backfillCompressTotal(state *models.LogCompressState) {
-	if state.BytesTotal == 0 && state.BytesBefore > 0 {
-		state.BytesTotal = state.BytesBefore
-	}
 }
 
 // saveCompressStateTx 把状态写进**迁移批次自己的事务**。
@@ -247,8 +238,6 @@ func startCompressState(ctx context.Context, mode *compressMode, full bool) (*mo
 	}
 	if full {
 		state = &models.LogCompressState{BytesTotal: state.BytesTotal}
-	} else if state.LastID > 0 {
-		backfillCompressTotal(state)
 	}
 	db := models.DB.WithContext(ctx)
 	if err := db.Raw(`SELECT COALESCE(MAX(id), 0) FROM chat_ios`).Row().Scan(&state.MaxID); err != nil {

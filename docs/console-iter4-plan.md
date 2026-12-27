@@ -37,7 +37,7 @@
 
 - 总览页（`webui/src/routes/home.tsx`）只有 `useEffect(() => void load(), [load])` 与一个手动刷新按钮（:114-123），全文件没有一处 `setInterval`。
 - 日志页 `logs.tsx:166`（`const [refreshSec, setRefreshSec] = useState(0)`）与配额页 `quota.tsx:74`（`const [interval, setIntervalSec] = useState(0)`）的档位都是裸的组件状态——组件卸载即丢失，于是**刷新页面就回到「不自动」**。
-- 全项目没有共享的轮询 hook：`src/hooks/` 里只有 `use-series-color.ts`。日志页（`logs.tsx:222-238`）与配额页（`quota.tsx:161-176`）各自手写了一遍 `window.setInterval` + `visibilitychange` 监听，是同一段逻辑的复制粘贴。
+- 日志页和配额页共用轮询逻辑，页面分别管理筛选和编辑状态。
 
 **方案。**
 
@@ -148,7 +148,7 @@ interface ParsedResponse { protocol; model?; stream: boolean; text: string
 
 **为什么错误日志没有请求内容。** `ChatIO.Input` 是在 `service/chat.go` 的 `RecordLog`（:292-330）里写的，而 `RecordLog` 只在 `BalanceChat` 成功之后才被 `chatHandler` 起 goroutine 调用；失败路径在 `handler/chat.go:117-120` 直接 return，`ChatIO` 行压根不创建。
 
-> 决定：本轮**不改后端**，失败路径不补记请求体（避免失败风暴时占用存储）。抽屉只展示已有信息；若日后要补，方案是失败路径按 `AuthKey.IOLog` 开关只写 `ChatIO.Input`（不写响应），走 `models/init.go` 的迁移与 `models/migrate_test.go` 的幂等用例。
+> 当前失败路径按 `AuthKey.IOLog` 开关只写 `ChatIO.Input`，抽屉只展示已有信息。
 
 **方案。**
 
@@ -241,7 +241,7 @@ interface ParsedResponse { protocol; model?; stream: boolean; text: string
 - 本轮所有新查询（`/api/logs?provider_model=`、`GET /api/provider-models`、stats 的分组与筛选）只读既有列，并吃这条既有索引；
 - 不新增列、不加索引、不改 `gorm` tag、不新增 `AutoMigrate` 的表。
 
-**纪律（若实施中发现确需加列或加索引，必须走这条线）**：改 `models/model.go` 的 gorm tag → 补 `models/migrate_test.go` 的升级用例（用 `testdata/upstream_schema.sql` 起旧库 → `Init` → 断言列与索引存在、顺序正确）→ 保住 `TestInit_UpgradeIsIdempotent` 与 `TestChatLogIndexes` → 在 `docs/` 留迁移说明。**禁止只改模型不打测试**——前几轮的教训就是 schema 漂移没人发现。
+列或索引变更按 [SQLite 启动与结构检查](db-schema.md) 验证。
 
 **回归命令**：`go test ./models/...`；`python e2e/check_compression.py`、`python e2e/check_vacuum.py`（两者都会走「旧库启动路径」，并且直接读 SQLite 文件字节校验）。
 

@@ -34,7 +34,7 @@ func BenchmarkResolvePricingPerRequest(b *testing.B) {
 	at := time.Date(2026, 5, 11, 10, 30, 0, 0, time.UTC) // 周一上午，命中 peak
 	b.ReportAllocs()
 	for b.Loop() {
-		NewPeakResolver(terms, cal).ResolveMultiplier(at)
+		NewPeakResolver(terms, cal).resolveSchedulePoint(at)
 	}
 }
 

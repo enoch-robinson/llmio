@@ -117,12 +117,6 @@
     "monthly_tokens": "Monthly tokens",
     "monthly_tokens_desc": "Tokens handled in the last 30 days"
   },
-  "errors_legacy": {
-    "today_metrics": "Failed to load today's metrics: {{message}}",
-    "total_metrics": "Failed to load totals: {{message}}",
-    "model_counts": "Failed to load model counts: {{message}}",
-    "project_counts": "Failed to load project counts: {{message}}"
-  },
   "view_logs": "View matching logs",
   "view_logs_blocked": "Current status filter excludes errors; cannot open matching error logs",
   "retry": "Retry"

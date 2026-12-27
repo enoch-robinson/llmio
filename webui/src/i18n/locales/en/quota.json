@@ -126,7 +126,7 @@
     "constants": "Constants",
     "constants_placeholder": "One per line: \"field=value\", e.g.\nwindow=month\nunit=CNY",
     "script_source": "Script",
-    "script_hint": "Hand a piece of JSON to output() (or just return it). console.log is kept as debug output. Read secrets from the environment variables below rather than hardcoding them.",
+    "script_hint": "Submit results with output(). Use console.log for debugging only. Pass secrets through the environment variables below to keep them out of the script.",
     "script_sample": "Load sample",
     "env": "Environment",
     "env_placeholder": "One per line: KEY=VALUE, e.g.\nSCNET_USER=your_user\nSCNET_PASS=your_pass",

@@ -34,6 +34,7 @@ export type StatsOverrides = Partial<Omit<StatsResult, "kpi">> & { kpi?: Partial
 
 export function statsFixture({ kpi, ...over }: StatsOverrides = {}): StatsResult {
   return {
+    liveInFlight: 0,
     generatedAt: 1_760_000_000_000,
     bucketMs: 30 * 60 * 1000,
     truncated: false,

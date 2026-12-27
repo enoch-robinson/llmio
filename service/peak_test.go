@@ -117,7 +117,7 @@ func TestIsWorkday(t *testing.T) {
 	check("仅周二工作时周一休息", custom, monday, false)
 }
 
-func TestResolvePeriod(t *testing.T) {
+func TestResolveSchedulePoint(t *testing.T) {
 	t.Parallel()
 	weekdays := models.PeakCalendar{Weekdays: []int{1, 2, 3, 4, 5}}
 	plain := models.PeakCalendar{}
@@ -149,12 +149,6 @@ func TestResolvePeriod(t *testing.T) {
 	saturday := sh(t, 2026, 10, 3, 12, 0)
 	check := func(name string, r PeakResolver, at time.Time, period string, multiplier float64) {
 		t.Run(name, func(t *testing.T) {
-			p := r.ResolvePeriod(at)
-			requireStat(t, "时段缺失", p == nil, period == "")
-			if p != nil {
-				requireStat(t, "时段", p.Name, period)
-				requireStat(t, "乘数", p.Multiplier, multiplier)
-			}
 			checkPeakPrice(t, r, at, multiplier, period)
 		})
 	}
@@ -172,40 +166,20 @@ func TestResolvePeriod(t *testing.T) {
 	check("跳过非法起点", badStart, monday, "好东西", 1.5)
 	check("跳过非法终点", badEnd, monday, "正常", 1.5)
 	check("无时段", NewPeakResolver(enabledPeakTerms(), plain), monday, "", 1)
+	terms := enabledPeakTerms(nightDiscount())
+	at := time.Date(2026, 9, 27, 18, 0, 0, 0, time.UTC)
+	check("上海次日凌晨命中", NewPeakResolver(terms, models.PeakCalendar{Timezone: "Asia/Shanghai"}), at, "夜间", 0.25)
+	check("同一时刻 UTC 不命中", NewPeakResolver(terms, models.PeakCalendar{Timezone: "UTC"}), at, "", 1)
+	check("未知时区不阻断判定", NewPeakResolver(allDayTerms("全天", 2), models.PeakCalendar{Timezone: "Not/AZone"}), monday, "全天", 2)
+	terms.Enabled = false
+	check("未启用时恒为基础价", NewPeakResolver(terms, plain), sh(t, 2026, 9, 28, 2, 0), "", 1)
 }
 
 func checkPeakPrice(t *testing.T, r PeakResolver, at time.Time, multiplier float64, period string) {
 	t.Helper()
-	m, name := r.ResolveMultiplier(at)
+	m, name, _ := r.resolveSchedulePoint(at)
 	requireStat(t, "乘数", m, multiplier)
 	requireStat(t, "时段", name, period)
-	m, name, _ = r.resolveSchedulePoint(at)
-	requireStat(t, "预览乘数", m, multiplier)
-	requireStat(t, "预览时段", name, period)
-}
-
-func TestResolveMultiplier(t *testing.T) {
-	t.Parallel()
-	night := enabledPeakTerms(nightDiscount())
-	off := night
-	off.Enabled = false
-	allDay := allDayTerms("全天", 2)
-	early := sh(t, 2026, 9, 28, 2, 0)
-	noon := sh(t, 2026, 9, 28, 12, 0)
-
-	at := time.Date(2026, 9, 27, 18, 0, 0, 0, time.UTC)
-	check := func(name string, terms models.PeakTerms, zone string, at time.Time, multi float64, period string) {
-		t.Run(name, func(t *testing.T) {
-			r := NewPeakResolver(terms, models.PeakCalendar{Timezone: zone})
-			checkPeakPrice(t, r, at, multi, period)
-		})
-	}
-	check("启用且命中", night, "", early, 0.25, "夜间")
-	check("启用但未命中回落基础价", night, "", noon, 1, "")
-	check("未启用时恒为基础价", off, "", early, 1, "")
-	check("上海次日凌晨命中", night, "Asia/Shanghai", at, 0.25, "夜间")
-	check("同一时刻 UTC 不命中", night, "UTC", at, 1, "")
-	check("未知时区不阻断判定", allDay, "Not/AZone", noon, 2, "全天")
 }
 
 func TestTzLocationCache(t *testing.T) {
@@ -218,16 +192,6 @@ func TestTzLocationCache(t *testing.T) {
 	requireStat(t, "空时区", tzLocation(""), nil)
 	requireStat(t, "无效时区", tzLocation("Not/AZone"), nil)
 	requireStat(t, "UTC", tzLocation("UTC") == time.UTC, true)
-}
-
-func TestResolverReturnsBothHalves(t *testing.T) {
-	t.Parallel()
-	terms := enabledPeakTerms(models.PeakPeriod{Name: "夜间", Start: "00:00", End: "08:00", Multiplier: 0.25})
-	cal := models.PeakCalendar{Timezone: "UTC", Weekdays: []int{6}}
-	r := NewPeakResolver(terms, cal)
-
-	requireStat(t, "条款", r.Terms(), terms)
-	requireStat(t, "日历", r.Calendar(), cal)
 }
 
 func TestApplyPeakMultiplier(t *testing.T) {
