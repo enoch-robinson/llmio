@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"database/sql"
 	"slices"
 	"time"
 
@@ -13,25 +14,20 @@ import (
 
 // Keep the original array response for trace lookups. Dashboard requests
 // use a fixed cutoff and keyset pagination, including timestamp ties.
-func auditQuery(c *gin.Context, stats bool) (*gorm.DB, time.Time, int, bool) {
-	filtered := false
+func auditQuery(c *gin.Context, stats bool) (*gorm.DB, time.Time, int) {
 	db := models.DB.WithContext(c.Request.Context()).Model(&models.PrivacyEvent{})
 	for _, field := range []string{"key_id", "model", "domain", "trace", "outcome", "protocol", "provider_id", "association_id"} {
 		if v := c.Query(field); v != "" {
-			filtered = true
 			db = db.Where(field+" = ?", v)
 		}
 	}
 	if c.Query("feedback") == "1" {
-		filtered = true
 		db = db.Where("false_positives IS NOT NULL AND details_until > ?", time.Now())
 	}
 	if c.Query("partial") == "1" {
-		filtered = true
 		db = db.Where("partial = ?", true)
 	}
 	if c.Query("slow") == "1" {
-		filtered = true
 		db = db.Where("inspect_us >= ?", 1000)
 	}
 	days := 7
@@ -45,11 +41,11 @@ func auditQuery(c *gin.Context, stats bool) (*gorm.DB, time.Time, int, bool) {
 		}
 		db = db.Where("created_at BETWEEN ? AND ?", end.AddDate(0, 0, -days), end)
 	}
-	return db.Session(&gorm.Session{}), end, days, filtered
+	return db.Session(&gorm.Session{}), end, days
 }
 
 func privacyEvents(c *gin.Context) {
-	db, _, _, _ := auditQuery(c, false)
+	db, _, _ := auditQuery(c, false)
 	if trace := c.Query("before"); trace != "" {
 		db = db.Where("(created_at,rowid) < (SELECT created_at,rowid FROM privacy_events WHERE trace = ?)", trace)
 	}
@@ -75,7 +71,6 @@ func privacyEvents(c *gin.Context) {
 			rows[i].OriginalCount = 0
 		}
 	}
-	c.Header("Cache-Control", "no-store")
 	common.Success(c, rows)
 }
 
@@ -93,6 +88,21 @@ type auditBucket struct {
 	Fast          int64  `json:"fast"`
 	Medium        int64  `json:"medium"`
 	Slow          int64  `json:"slow"`
+}
+
+func (b *auditBucket) add(v auditBucket) {
+	b.Checked += v.Checked
+	b.Sensitive += v.Sensitive
+	b.Masked += v.Masked
+	b.Blocked += v.Blocked
+	b.Uninspectable += v.Uninspectable
+	b.Partial += v.Partial
+	b.Restored += v.Restored
+	b.InspectTotal += v.InspectTotal
+	b.Peak = max(b.Peak, v.Peak)
+	b.Fast += v.Fast
+	b.Medium += v.Medium
+	b.Slow += v.Slow
 }
 
 const rankMetrics = `COUNT(*) checked,
@@ -118,35 +128,28 @@ type auditStats struct {
 	AuditLost  uint64        `json:"audit_lost"`
 	LogDropped uint64        `json:"log_queue_drops"`
 	LogFailed  uint64        `json:"log_write_failures"`
-	auditLatency
+	Samples    int           `json:"inspect_samples"`
+	P50        *int64        `json:"inspect_p50_us,omitempty"`
+	P95        *int64        `json:"inspect_p95_us,omitempty"`
+	P99        *int64        `json:"inspect_p99_us,omitempty"`
 }
 
-type auditLatency struct {
-	Samples int    `json:"inspect_samples"`
-	P50     *int64 `json:"inspect_p50_us,omitempty"`
-	P95     *int64 `json:"inspect_p95_us,omitempty"`
-	P99     *int64 `json:"inspect_p99_us,omitempty"`
-}
-
-func (cache *auditCache) stats(c *gin.Context) {
-	var out auditStats
-	db, end, days, filtered := auditQuery(c, true)
-	out.Until = end
+func privacyStats(c *gin.Context) {
 	group := c.Query("group")
-	dimension := slices.Index(dimensions[:], group)
-	if group != "" && dimension < 0 {
+	switch group {
+	case "", "model", "key_id", "provider_id", "association_id":
+	default:
 		c.AbortWithStatus(400)
 		return
 	}
+	db, end, days := auditQuery(c, true)
+	out := auditStats{Until: end}
 	rankOnly := group != "" && c.Query("only") == "ranking"
-	// Filtered slices are never served from the global dashboard snapshot.
-	err := errUseSQL
-	if !filtered {
-		err = cache.overview(c.Request.Context(), days, dimension, rankOnly, &out)
-	}
-	if err == errUseSQL {
-		err = out.query(db, group, rankOnly)
-	}
+	// ReadOnly makes the SQLite driver use BEGIN instead of BEGIN IMMEDIATE.
+	// Daily totals, ranks and latency samples must see the same audit rows.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return out.query(tx, group, rankOnly)
+	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		c.AbortWithStatus(503)
 		return
@@ -156,20 +159,17 @@ func (cache *auditCache) stats(c *gin.Context) {
 		return
 	}
 	if group != "" {
-		daily := make([]auditBucket, days+1)
-		for i := range daily {
-			daily[i].Label = end.AddDate(0, 0, i-days).Format(time.DateOnly)
-		}
+		byDate := make(map[string]auditBucket, len(out.Daily))
 		for _, d := range out.Daily {
-			for i := range daily {
-				if daily[i].Label == d.Label {
-					daily[i] = d
-					break
-				}
-			}
-			out.add(&d)
+			byDate[d.Label] = d
+			out.add(d)
 		}
-		out.Daily = daily
+		out.Daily = make([]auditBucket, days+1)
+		for i := range out.Daily {
+			date := end.AddDate(0, 0, i-days).Format(time.DateOnly)
+			out.Daily[i] = byDate[date]
+			out.Daily[i].Label = date
+		}
 	}
 	out.AuditLost = service.AuditLost()
 	out.LogDropped = service.LogQueueDrops()
@@ -177,7 +177,7 @@ func (cache *auditCache) stats(c *gin.Context) {
 	common.Success(c, out)
 }
 
-// The group identifier is validated against dimensions before interpolation.
+// privacyStats validates the group identifier before interpolation.
 func (out *auditStats) query(db *gorm.DB, group string, rankOnly bool) error {
 	if group == "" {
 		if err := db.Select(auditMetrics).Scan(&out.auditBucket).Error; err != nil {
@@ -188,7 +188,7 @@ func (out *auditStats) query(db *gorm.DB, group string, rankOnly bool) error {
 			Group(group).Order("checked DESC,label").Limit(20).Scan(&out.Ranking).Error; err != nil || rankOnly {
 			return err
 		}
-		if err := db.Select("substr(created_at,1,10) AS label," + auditMetrics).Group("label").Order("label").Scan(&out.Daily).Error; err != nil {
+		if err := db.Select("substr(created_at,1,10) AS label," + auditMetrics).Group("label").Scan(&out.Daily).Error; err != nil {
 			return err
 		}
 		if err := db.Where("counts NOT IN ('','null','{}')").
@@ -202,14 +202,11 @@ func (out *auditStats) query(db *gorm.DB, group string, rankOnly bool) error {
 	if err := db.Order("created_at DESC, rowid DESC").Limit(4096).Pluck("inspect_us", &recent).Error; err != nil {
 		return err
 	}
-	out.measure(recent)
-	return nil
-}
-func (out *auditLatency) measure(recent []int64) {
 	out.Samples = len(recent)
 	if len(recent) > 0 {
 		slices.Sort(recent)
 		quantile := func(p int) *int64 { return new(recent[(p*len(recent)-1)/100]) }
 		out.P50, out.P95, out.P99 = quantile(50), quantile(95), quantile(99)
 	}
+	return nil
 }

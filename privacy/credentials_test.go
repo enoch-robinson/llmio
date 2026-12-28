@@ -35,10 +35,12 @@ func TestPrivacyAPIKeyAssignmentActions(t *testing.T) {
 			p := e.Match(1, "m")
 			checkCredentialRequestUnchanged(t, p, []byte(raw))
 		}
-		if _, err := e.Match(1, "m").Prepare(t.Context(), []byte(`{"authorization":"ApiKey AB12CD34"}`)); err != Blocked {
-			t.Errorf("missed %s block: %v", kind, err)
+		for _, raw := range []string{`{"content":"Authorization: ApiKey AB12CD34"}`, `{"authorization":"ApiKey AB12CD34"}`} {
+			if _, err := e.Match(1, "m").Inspect(t.Context(), []byte(raw)); err != Blocked {
+				t.Errorf("%s: %s: %v", kind, raw, err)
+			}
 		}
-		_, err := e.Match(1, "m").Prepare(t.Context(), []byte(`{"api-key":"AB12CD34"}`))
+		_, err := e.Match(1, "m").Inspect(t.Context(), []byte(`{"api-key":"AB12CD34"}`))
 		if kind == "API_KEY" && err != Blocked || kind == "SECRET" && err != nil {
 			t.Errorf("wrong structured field action for %s: %v", kind, err)
 		}
@@ -131,24 +133,22 @@ func TestQuotedBearerProtectionBoundary(t *testing.T) {
 		t.Error("whole-block exception changed inner credential protection")
 	}
 
-	cfg = policy()
-	cfg.Actions = map[string]Action{"TOKEN": {Action: "block"}}
-	if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
-		t.Fatalf("independent TOKEN block lost: %v", err)
+	for _, action := range []string{"mask", "warn", "block"} {
+		cfg := policy()
+		cfg.Actions = map[string]Action{"TOKEN": {Action: "block"}, "SECRET": {Action: action}}
+		if action == "block" {
+			cfg.Allow = map[string][]string{"SECRET": {full}}
+		}
+		e := engineFor(t, cfg)
+		for _, doc := range [][]byte{raw, []byte(`{"messages":[{"role":"tool","authorization":"` + full + `"}]}`)} {
+			if _, err := e.Match(1, "m").Inspect(t.Context(), doc); err != Blocked {
+				t.Fatalf("SECRET %s disabled independent TOKEN block: %v", action, err)
+			}
+		}
 	}
 }
 
 func TestPrivacyAPIKeySchemePolicies(t *testing.T) {
-	for _, kind := range []string{"SECRET", "API_KEY"} {
-		cfg := policy()
-		cfg.Actions = map[string]Action{kind: {Action: "block"}}
-		e := engineFor(t, cfg)
-		for _, raw := range []string{`{"content":"Authorization: ApiKey AB12CD34"}`, `{"authorization":"ApiKey AB12CD34"}`} {
-			if _, err := e.Match(1, "m").Prepare(t.Context(), []byte(raw)); err != Blocked {
-				t.Errorf("%s: %s: %v", kind, raw, err)
-			}
-		}
-	}
 	for _, text := range []string{"Authorization: ApiKey\nHost: localhost", "authorization: apikeys AB12CD34", "password=ApiKey AB12CD34", "authorization: ApiKey", "authorization: Bearer AB12CD34"} {
 		raw := contextPayload(t, text)
 		p := engineFor(t, policy()).Match(1, "m")

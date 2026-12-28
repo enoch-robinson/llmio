@@ -12,7 +12,6 @@ import (
 )
 
 type Before struct {
-	prepared         *privacy.Body
 	original         []byte
 	plan             *privacy.Plan
 	protected        bool

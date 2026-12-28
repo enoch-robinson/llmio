@@ -16,10 +16,12 @@ func terminalStream(t *testing.T, p *Plan, raw string) string {
 
 func terminalPlan(t *testing.T) (*Plan, string) {
 	t.Helper()
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org"})
-	ta := tags["a"]
-	p.Activate([]byte(`{"x":"` + ta + `"}`))
-	return p, ta
+	p := engineFor(t, policy()).Match(1, "m")
+	tag := gjson.GetBytes(inspect(t, p, `{"a":"alice@example.org"}`), "a").Str
+	if !p.HasMapping() || tag != p.copies["alice@example.org"].tag {
+		t.Fatal("missing active email tag")
+	}
+	return p, tag
 }
 
 func geminiLanes(frames []gjson.Result) map[string]string {
@@ -78,10 +80,11 @@ func TestRestoreTerminalFixtures(t *testing.T) {
 			map[string]string{"c0": want}, false, 1,
 			func(f []gjson.Result) bool { return f[0].Get("usage.total_tokens").Int() == 9 }},
 		{"chat empty terminal flush",
-			sseChoice(0, "content", "end[", "\n") + `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":7}}` + "\n\n" + "data: [DONE]\n\n",
-			map[string]string{"c0": want}, false, 3,
+			sseChoice(2, "content", "end[", "\n") + `data: {"choices":[{"index":2,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":7}}` + "\n\n" + "data: [DONE]\n\n",
+			map[string]string{"c2": want}, false, 3,
 			func(f []gjson.Result) bool {
-				return f[1].Get("choices.0.delta.content").Str == "[" && f[2].Get("choices.0.finish_reason").Str == "stop" && f[2].Get("usage.total_tokens").Int() == 7
+				return f[1].Get("choices.0.index").Int() == 2 && f[1].Get("choices.0.delta.content").Str == "[" &&
+					f[2].Get("choices.0.finish_reason").Str == "stop" && f[2].Get("usage.total_tokens").Int() == 7
 			}},
 		{"gemini same-frame",
 			`data: {"candidates":[{"index":0,"content":{"parts":[{"text":"end["}]},"finishReason":"STOP"}]}` + "\n\n",

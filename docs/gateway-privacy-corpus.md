@@ -46,9 +46,9 @@ python3 tools/privacy/evaluate.py "$d/zh.jsonl" "$d/chat.jsonl" "$d"/*.parquet \
 
 ## 开发上下文与凭据默认值
 
-以 `e44770b` 为基线，用合成的长消息组合进程循环、信号掩码、构建日志、Rust 关联函数和错误处理闭包、英文认证术语及两类 E2E 测试标识符。观察模式下旧版计入 `CARD` 12 次、`API_KEY` 6 次、`SECRET` 2 次、`TOKEN` 1 次，新版均未命中。这里按规则计数，同一位置被两类命中时算两次。单项正反例见 `TestCardContext`、`TestBuildOutputCredentials`、`TestCredentialRustToolReferences` 与 `TestCredentialCodeLiterals`。另对 `development.jsonl` 和 `requests.jsonl` 的普通及增强模式进行逐文档回归，四组统计与基线一致。这些合成样本不用于推算生产误报率。
+以 `e44770b` 为基线，用合成的长消息组合进程循环、信号掩码、构建日志、Rust 关联函数和错误处理闭包、英文认证术语及两类 E2E 测试标识符。观察模式下旧版计入 `CARD` 12 次、`API_KEY` 6 次、`SECRET` 2 次、`TOKEN` 1 次，新版均未命中。这里按规则计数，同一位置被两类命中时算两次。单项正反例见 `TestCardContext`、`TestBuildOutputCredentials`、`TestCredentialCodeExpressions` 与 `TestParsedCodeBindings`。另对 `development.jsonl` 和 `requests.jsonl` 的普通及增强模式进行逐文档回归，四组统计与基线一致。这些合成样本不用于推算生产误报率。
 
-针对 `cf21ea4` 中的代码误报，`TestCredentialToolReferences` 使用短消息和带长前缀的工具消息，覆盖 `CancelToken::new()` 和 `requestTokenRef.current` 等表达式；`TestCredentialCodeLiterals` 用引号、配置、URL、构造参数和回退字面量做对照。原版会把截图中的三种写法全部识别为 `SECRET`，修订后这六个长短样本均无命中。另将 `development.jsonl` 和 `requests.jsonl` 分别在基础和增强模式下与该提交逐文档比对，四组统计均无变化；这不代表消除了其他场景的漏报。
+针对 `cf21ea4` 中的代码误报，`TestCredentialCodeExpressions` 使用短消息和带长前缀的工具消息，覆盖 `CancelToken::new()` 和 `requestTokenRef.current` 等表达式；`TestParsedCodeBindings` 用代码中的凭据字面量做对照。原版会把截图中的三种写法全部识别为 `SECRET`，修订后这六个长短样本均无命中。另将 `development.jsonl` 和 `requests.jsonl` 分别在基础和增强模式下与该提交逐文档比对，四组统计均无变化；这不代表消除了其他场景的漏报。
 
 第二轮补充了指标行、请求标识、日期构建号、数量与卡号相邻、链式凭据回退等用例。对照第一轮工作区，四套既有语料两种模式的逐文档评分没有变化。下列为独立构造的开发压力样本，每组 1,000 条，`i` 从 0 到 999，表中数字为被当作卡号的样本数：
 

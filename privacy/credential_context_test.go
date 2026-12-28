@@ -9,7 +9,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Preserve literal '&' so long queries exercise the byte index, too.
+// Preserve literal '&' so query separators stay unescaped on the wire.
 func contextPayload(t *testing.T, text string) []byte {
 	t.Helper()
 	var b bytes.Buffer
@@ -51,7 +51,7 @@ func TestPrivacyCredentialQueryActions(t *testing.T) {
 			cfg := policy()
 			cfg.Allow = map[string][]string{kind: {"first123"}}
 			cfg.Actions = map[string]Action{kind: {Action: "block"}}
-			if _, err := engineFor(t, cfg).Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+			if _, err := engineFor(t, cfg).Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
 				t.Errorf("%s: %v", kind, err)
 			}
 		}
@@ -70,7 +70,7 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 		p := e.Match(1, "m")
 		checkCredentialRequestUnchanged(t, p, []byte(raw))
 	}
-	if _, err := e.Match(1, "m").Prepare(t.Context(), contextPayload(t, "Authorization: Bearer session42")); err != Blocked {
+	if _, err := e.Match(1, "m").Inspect(t.Context(), contextPayload(t, "Authorization: Bearer session42")); err != Blocked {
 		t.Fatal(err)
 	}
 	cfg = policy()
@@ -80,14 +80,14 @@ func TestPrivacyCredentialContextPolicy(t *testing.T) {
 		raw := contextPayload(t, text)
 		p := e.Match(1, "m")
 		if text == `API_KEY="${KEY}"` {
-			if _, err := p.Prepare(t.Context(), raw); err != Blocked {
+			if _, err := p.Inspect(t.Context(), raw); err != Blocked {
 				t.Errorf("parsed quoted literal: %v", err)
 			}
 		} else {
 			checkCredentialRequestUnchanged(t, p, raw)
 		}
 		parsed := mustJSON(t, map[string]string{"api_key": text})
-		if _, err := e.Match(1, "m").Prepare(t.Context(), parsed); err != Blocked {
+		if _, err := e.Match(1, "m").Inspect(t.Context(), parsed); err != Blocked {
 			t.Errorf("missed block: %s", text)
 		}
 	}

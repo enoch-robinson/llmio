@@ -364,7 +364,6 @@ type chatAttempt struct {
 	translator   *bridge.Translator
 	log          models.ChatLog
 	body         []byte
-	segmented    bool
 	tier         string
 	fallback     bool
 	drops        map[string]bool
@@ -530,14 +529,6 @@ func (a *chatAttempt) prepare() chatResult {
 	raw := a.raw
 	extra := a.link.ExtraBody
 	var err error
-	if a.prepared != nil {
-		a.segmented = !a.subscription && a.translator == nil && len(extra) == 0 && !a.hasSessionID
-		if a.segmented {
-			raw = []byte(`{"model":""}`)
-		} else if raw, err = a.prepared.Bytes(); err != nil {
-			return stopWith(err)
-		}
-	}
 	if a.translator != nil {
 		slog.Debug("bridging protocols", "from", a.log.Style, "to", a.provider.Type, "provider", a.provider.Name)
 		var notes []bridge.Note
@@ -637,10 +628,9 @@ func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Prov
 		if a.meta.generation != routeGeneration.Load() || plan.Engine != PrivacyEngine() || !safeEndpoint(req, a.provider, a.link.ProviderModel) {
 			return stopWith(privacy.Unavailable)
 		}
-		if a.segmented {
-			if err := a.prepared.Replay(req, a.link.ProviderModel); err != nil {
-				return stopWith(err)
-			}
+		// The provider's model name can expand the inspected request.
+		if req.ContentLength > privacy.MaxBodyBytes {
+			return stopWith(privacy.Limit)
 		}
 	} else if current := PrivacyEngine().MatchRequest(a.log.AuthKeyID, a.Model); current != nil && current.AppliesTo(a.provider.ID, a.id) {
 		return stopWith(privacy.Unavailable)
@@ -651,11 +641,7 @@ func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Prov
 	}
 	// Activate 计入审计派发次数，准备阶段超时不得计数。
 	if plan != nil {
-		if a.segmented {
-			plan.ActivatePrepared()
-		} else {
-			plan.Activate(a.body)
-		}
+		plan.Activate(a.body)
 	}
 	if a.meta.mixed && !a.subscription {
 		// 禁止 Transport 因 Idempotency-Key 在预算之外重放 POST。
@@ -739,13 +725,6 @@ func (a *chatAttempt) rejectionDecision(status int, h http.Header, body []byte, 
 		return chatResult{cause: invalid, direct: invalid}
 	}
 	if healableStatus(status) && a.maxDrops > 0 {
-		if a.segmented {
-			raw, readErr := a.prepared.Bytes()
-			if readErr != nil {
-				return stopWith(readErr)
-			}
-			a.body, a.segmented = raw, false
-		}
 		if change := a.heal(body, contentType, safe, complete); change != "" {
 			return chatResult{next: sendRequest, cause: fmt.Errorf("status: %d, body: %s (%s)", status, body, change)}
 		}
@@ -799,7 +778,7 @@ func (a *chatAttempt) response(ctx context.Context) chatResult {
 		tr.StrictResponses = a.plan != nil
 		tr.CheckResponse = a.plan.ToolResponseGuard(a.Stream)
 		if a.plan != nil && !a.Stream {
-			res.Body = http.MaxBytesReader(nil, res.Body, 32<<20)
+			res.Body = http.MaxBytesReader(nil, res.Body, privacy.MaxBodyBytes)
 		}
 		if err := bridgeResponse(tr, res, a.Stream, a.notes); err != nil {
 			// 非流式转换已经关闭原始响应体，流式转换在读取时才会报错。

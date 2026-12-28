@@ -64,8 +64,17 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		privacyOriginalResponse(c, item, err)
 	})
 	r.POST("/events/:trace/originals", privacyOriginals)
-	cache := &auditCache{gate: make(chan struct{}, 1)}
-	r.GET("/stats", cache.stats)
+	// Keep concurrent dashboard scans from occupying the SQLite pool.
+	stats := make(chan struct{}, 1)
+	r.GET("/stats", func(c *gin.Context) {
+		select {
+		case stats <- struct{}{}:
+			defer func() { <-stats }()
+			privacyStats(c)
+		case <-c.Request.Context().Done():
+			c.AbortWithStatus(503)
+		}
+	})
 	r.DELETE("/events", func(c *gin.Context) {
 		if err := service.DeletePrivacyEvents(c.Request.Context(), models.DB, time.Now(), true); err != nil {
 			c.AbortWithStatus(500)

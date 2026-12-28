@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -142,10 +141,6 @@ func (s *scanner) cacheableRules() bool {
 		}
 	}
 	return true
-}
-
-func (s *scanner) canIndex(text string) bool {
-	return !s.indexed && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
 }
 
 // The complete marker changes per request, but the short segments either

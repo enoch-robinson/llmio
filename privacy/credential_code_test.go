@@ -1,7 +1,6 @@
 package privacy
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -58,58 +57,26 @@ func TestCredentialCodeExpressions(t *testing.T) {
 			`api_key: Option<String>,`,
 			`secret = TextEdit::new("");`,
 		} {
-			p := e.Match(1, "m")
-			raw := contextPayload(t, text)
-			out, err := p.Inspect(t.Context(), raw)
-			if err != nil || len(p.Counts) != 0 || !bytes.Equal(out, raw) {
-				t.Errorf("%s %s: %v %v", mode, text, p.Counts, err)
-			}
+			checkCredentialRequestUnchanged(t, e.Match(1, "m"), contextPayload(t, text))
 		}
-	}
-}
-
-func TestCredentialRustToolReferences(t *testing.T) {
-	for _, mode := range []string{"observe", "enforce"} {
-		cfg := policy()
-		cfg.Mode = mode
-		cfg.Actions = map[string]Action{"SECRET": {Action: "block"}, "API_KEY": {Action: "block"}}
-		e := engineFor(t, cfg)
 		for _, text := range []string{
 			`credential: Credential::dev_fixture(),`,
 			"let api_key = api_key.ok_or_else(|| {\n anyhow::anyhow!(\"missing\")\n})?;",
+			`let cancel = CancelToken::new();`,
+			`CancelToken::new(),`,
+			`CancelToken::new()`,
+			"fn cancel() -> CancelToken {\n    CancelToken::new() \r\n}",
+			"CancelToken::new()\nnext()",
+			`fn cancel() -> CancelToken { CancelToken::new() }`,
+			`Some(CancelToken::new())`,
+			`const token = requestTokenRef.current;`,
+			`const token = requestTokenRef.current!;`,
+			`const token = requestTokenRef?.current;`,
+			`const token: string = requestTokenRef.current;`,
 		} {
 			for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
-				raw := fmt.Sprintf(`{"messages":[{"role":"tool","content":%q}]}`, fill+text)
-				p := e.Match(1, "m")
-				out, err := p.Inspect(t.Context(), []byte(raw))
-				if err != nil || string(out) != raw || len(p.Counts) != 0 {
-					t.Errorf("%s %s (%d): %v %v", mode, text, len(fill), p.Counts, err)
-				}
-			}
-		}
-	}
-}
-
-func TestCredentialToolReferences(t *testing.T) {
-	e := engineFor(t, policy())
-	for _, text := range []string{
-		`let cancel = CancelToken::new();`,
-		`CancelToken::new(),`,
-		`CancelToken::new()`,
-		"fn cancel() -> CancelToken {\n    CancelToken::new() \r\n}",
-		"CancelToken::new()\nnext()",
-		`fn cancel() -> CancelToken { CancelToken::new() }`,
-		`Some(CancelToken::new())`,
-		`const token = requestTokenRef.current;`,
-		`const token = requestTokenRef.current!;`,
-		`const token = requestTokenRef?.current;`,
-		`const token: string = requestTokenRef.current;`,
-	} {
-		for _, fill := range []string{"", strings.Repeat("plain ", 800)} {
-			raw := fmt.Sprintf(`{"messages":[{"role":"tool","content":%q}]}`, fill+text)
-			p := e.Match(1, "m")
-			if out := inspect(t, p, raw); string(out) != raw || len(p.Counts) != 0 {
-				t.Errorf("%s (%d): %v", text, len(fill), p.Counts)
+				raw := fmt.Appendf(nil, `{"messages":[{"role":"tool","content":%q}]}`, fill+text)
+				checkCredentialRequestUnchanged(t, e.Match(1, "m"), raw)
 			}
 		}
 	}

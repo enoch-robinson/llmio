@@ -519,29 +519,15 @@ func (b *Before) Protect(ctx context.Context, p *privacy.Plan) error {
 		b.original, b.raw = b.raw, nil
 		return nil
 	}
-	original := b.raw
-	if err := b.prepareBody(ctx); err != nil {
-		return err
-	}
-	if p.HasRoutes() || p.Route != "" {
-		b.original = original
-	}
-	return nil
-}
-
-func (b *Before) prepareBody(ctx context.Context) error {
-	body, err := b.plan.Prepare(ctx, b.raw)
+	body, err := p.Inspect(ctx, b.raw)
 	if err != nil {
 		return err
 	}
-	b.prepared = nil
-	if body.Segmented() {
-		b.prepared = body
-		b.raw = nil
-	} else {
-		b.raw, err = body.Bytes()
+	if p.HasRoutes() || p.Route != "" {
+		b.original = b.raw
 	}
-	return err
+	b.raw = body
+	return nil
 }
 
 // The balancer works on a value copy of Before. Each candidate gets a fresh
@@ -552,8 +538,8 @@ func (b *Before) prepareRoute(ctx context.Context, base *privacy.Plan, provider,
 	b.plan = base.ForRoute(provider, link)
 	b.plan.Profile = prev.Profile
 	b.plan.Attempts = prev.Attempts
-	b.raw, b.prepared = b.original, nil
-	err := b.prepareBody(ctx)
+	var err error
+	b.raw, err = b.plan.Inspect(ctx, b.original)
 	b.plan.RouteDuration = prev.RouteDuration + time.Since(start)
 	if err == nil && b.plan.Route != base.Route {
 		return privacy.Unavailable

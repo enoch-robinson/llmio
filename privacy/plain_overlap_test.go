@@ -1,37 +1,15 @@
 package privacy
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"maps"
-	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
 )
 
-var plainTagRE = regexp.MustCompile(regexp.QuoteMeta(Prefix) + `[^]]*]]`)
-
-func normalizePlainTags(p *Plan, raw []byte) string {
-	return plainTagRE.ReplaceAllStringFunc(string(raw), func(tag string) string {
-		if v, ok := p.values[tag]; ok {
-			return fmt.Sprintf("[%s:%s]", v.Kind, v.Value)
-		}
-		return tag
-	})
-}
-
-func plainRead(t *testing.T, r io.Reader) []byte {
-	t.Helper()
-	b, err := io.ReadAll(r)
-	requireNoError(t, err)
-	return b
-}
-
-func TestPlainOverlappingCopies(t *testing.T) {
+func TestOverlappingCopies(t *testing.T) {
 	const model = `"model":"alias",`
 	cases := []struct {
 		name, fields, want string
@@ -63,7 +41,6 @@ func TestPlainOverlappingCopies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `{` + model + tc.fields + `}`
 			want := `{` + model + tc.want + `}`
-			wantReplay := strings.Replace(want, `"model":"alias"`, `"model":"provider-model"`, 1)
 			kind, counts, creds := tc.kind, tc.counts, tc.creds
 			if kind == "" {
 				kind = "SECRET"
@@ -74,57 +51,21 @@ func TestPlainOverlappingCopies(t *testing.T) {
 			if creds == nil {
 				creds = map[string]int{"SECRET": 2}
 			}
-			e := engineFor(t, policy())
-			check := func(t *testing.T, p *Plan, out []byte) {
-				t.Helper()
-				if got := normalizePlainTags(p, out); got != want {
-					t.Fatalf("got %s\nwant %s", got, want)
-				}
-				tag := p.copies[tc.concat].tag
-				s := p.values[tag]
-				if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
-					p.Masked != tc.masked || !maps.Equal(p.Counts, counts) || !maps.Equal(p.MaskedCredentialCounts(), creds) {
-					t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, p.Masked, p.Counts, p.MaskedCredentialCounts())
-				}
+			p := engineFor(t, policy()).Match(1, "m")
+			got := string(inspect(t, p, raw))
+			for tag, v := range p.values {
+				got = strings.ReplaceAll(got, tag, fmt.Sprintf("[%s:%s]", v.Kind, v.Value))
 			}
-			for _, path := range []string{"plain", "general"} {
-				t.Run(path, func(t *testing.T) {
-					p := e.Match(1, "m")
-					p.scoped = path == "general"
-					out, err := p.Inspect(t.Context(), []byte(raw))
-					requireNoError(t, err)
-					check(t, p, out)
-
-					p = e.Match(1, "m")
-					p.scoped = path == "general"
-					body, err := p.Prepare(t.Context(), []byte(raw))
-					requireNoError(t, err)
-					if body.Segmented() != (path == "plain") {
-						t.Fatal("fixture did not exercise the intended walker")
-					}
-					prepared, err := body.Bytes()
-					requireNoError(t, err)
-					check(t, p, prepared)
-					checkReplay(t, p, body, wantReplay)
-				})
+			if got != want {
+				t.Fatalf("got %s\nwant %s", got, want)
+			}
+			tag := p.copies[tc.concat].tag
+			s := p.values[tag]
+			if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
+				p.Masked != tc.masked || !maps.Equal(p.Counts, counts) || !maps.Equal(p.MaskedCredentialCounts(), creds) {
+				t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, p.Masked, p.Counts, p.MaskedCredentialCounts())
 			}
 		})
-	}
-}
-
-func checkReplay(t *testing.T, p *Plan, body *Body, want string) {
-	t.Helper()
-	req := new(http.Request)
-	requireNoError(t, body.Replay(req, "provider-model"))
-	got := plainRead(t, req.Body)
-	again, err := req.GetBody()
-	requireNoError(t, err)
-	second := plainRead(t, again)
-	if !bytes.Equal(got, second) || int64(len(got)) != req.ContentLength {
-		t.Fatalf("replay copy: %q vs %q len=%d", got, second, req.ContentLength)
-	}
-	if normalized := normalizePlainTags(p, got); normalized != want {
-		t.Fatalf("replay:\n got %s\nwant %s", normalized, want)
 	}
 }
 
@@ -155,12 +96,7 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 	cfg.Tools = []Permission{{Tool: "send", Path: "/address", Kind: "SECRET"}}
 	raw := `{"model":"alias","content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl"}`
 	p := engineFor(t, cfg).Match(1, "m")
-	body, err := p.Prepare(t.Context(), []byte(raw))
-	requireNoError(t, err)
-	if _, err := body.Bytes(); err != nil {
-		t.Fatal(err)
-	}
-	p.ActivatePrepared()
+	inspect(t, p, raw)
 	concat, original := p.copies["abcdefgijkl"].tag, p.copies["abcdefg"].tag
 	if concat == "" || original == "" || p.values[concat].Kind != "MIXED" ||
 		!p.AllowsTool("send", "/address", "SECRET") || p.AllowsTool("send", "/address", "MIXED") {

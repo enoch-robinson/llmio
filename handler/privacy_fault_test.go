@@ -173,55 +173,18 @@ func TestPrivacyAnalysis(t *testing.T) {
 	if s := privacyData(t, r, "stats?days=30&model=m&group=model"); s.Get("checked").Int() != 102 || s.Get("daily.#").Int() != 31 {
 		t.Fatal("unexpected 30-day count or daily buckets")
 	}
-}
-
-func TestAuditRollupMatchesSQL(t *testing.T) {
-	setupPrivacy(t, "http://localhost:1234")
-	r := privacyRouter()
-	now := time.Now().Truncate(time.Hour).Add(-100 * time.Minute)
-	write := func(id int, when time.Time) {
-		t.Helper()
-		ev := models.PrivacyEvent{Trace: fmt.Sprint(id), CreatedAt: when, Model: fmt.Sprint(id % 3), ProviderID: uint(id % 4), KeyID: uint(id % 31), AssociationID: uint(id % 25), Protocol: "test", Counts: `{"EMAIL":2,"SECRET":1}`, Partial: id%2 == 0, Masked: id % 7, Restored: id % 3, InspectUS: int64(id * 64)}
-		if id%5 == 0 {
-			ev.Outcome = "privacy_uninspectable"
-		}
-		if id%3 == 0 {
-			ev.Counts = "null"
-			ev.Outcome = "privacy_blocked"
-		}
-		requireNoError(t, models.DB.Create(&ev).Error)
-	}
-	get := func(q string) string {
-		t.Helper()
-		return privacyData(t, r, "stats?"+q).Raw
-	}
-	compare := func(end time.Time) {
-		t.Helper()
-		for _, group := range []string{"model", "key_id", "association_id", "provider_id", ""} {
-			q := "days=7&group=" + group + "&until=" + url.QueryEscape(end.Format(time.RFC3339Nano))
-			// Every row has this protocol; an explicit filter forces the SQL path.
-			a, b := get(q), get(q+"&protocol=test")
-			if a != b {
-				t.Fatalf("%s until %s: rollup differs from SQL (%d vs %d bytes)", group, end, len(a), len(b))
-			}
+	// The cutoff is inclusive on both ends, even for late audit writes.
+	q := "stats?group=model&until=" + url.QueryEscape(now.Format(time.RFC3339Nano))
+	requireNoError(t, models.DB.Create(&[]models.PrivacyEvent{
+		{Trace: "late", CreatedAt: now.AddDate(0, 0, -7), Partial: true, Masked: 3, Restored: 2, Outcome: "privacy_uninspectable"},
+		{Trace: "later", CreatedAt: now.Add(time.Second)},
+	}).Error)
+	s := privacyData(t, r, q)
+	for k, want := range map[string]int64{"checked": 103, "daily.0.checked": 1, "daily.7.checked": 102, "partial": 1, "masked": 3, "restored": 2, "uninspectable": 1, "inspect_samples": 103} {
+		if got := s.Get(k).Int(); got != want {
+			t.Errorf("%s=%d, want %d", k, got, want)
 		}
 	}
-	for i := range 36 {
-		write(i, now.Add(-time.Minute))
-	}
-	write(41, now.AddDate(0, 0, -7))
-	compare(now)
-	compare(now.Add(time.Second))
-	write(42, now.Add(-time.Second))
-	write(43, now.Add(3*time.Minute))
-	compare(now.Add(2 * time.Minute))
-	compare(now.Add(4 * time.Minute))
-	compare(now.Add(-time.Second))
-	compare(now.Add(time.Hour))
-	requireNoError(t, models.DB.Where("created_at <= ?", now.Add(-time.Minute)).Delete(&models.PrivacyEvent{}).Error)
-	compare(now.Add(time.Hour))
-	requireNoError(t, models.DB.Where("1=1").Delete(&models.PrivacyEvent{}).Error)
-	compare(now.Add(time.Hour))
 }
 
 func TestPrivacyDetailsWithoutIO(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +14,8 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
+	"github.com/atopos31/llmio/providers"
+	"github.com/tidwall/gjson"
 )
 
 // Production takes its write lock at BEGIN IMMEDIATE, before any GORM
@@ -58,19 +59,19 @@ func TestPrivacyQueuedMetadataBusyRetry(t *testing.T) {
 	before, err := BeforerOpenAI(input)
 	must(err)
 	must(before.Protect(ctx, p))
-	if !before.prepared.Segmented() {
-		t.Fatal("replay path not exercised")
-	}
-	req := new(http.Request)
-	must(before.prepared.Replay(req, "provider"))
-	p.ActivatePrepared()
+	const model = `model/"test"`
+	req, err := (&providers.OpenAI{BaseURL: "https://example.org"}).BuildReq(ctx, nil, model, before.raw)
+	must(err)
+	p.Activate(before.raw)
 	retry, err := req.GetBody()
 	must(err)
 	body, err := io.ReadAll(req.Body)
 	must(err)
-	again, err := io.ReadAll(retry)
+	var again bytes.Buffer
+	_, err = io.CopyBuffer(struct{ io.Writer }{&again}, retry, make([]byte, 1))
 	must(err)
-	if !bytes.Equal(body, again) || bytes.Contains(body, []byte(ticket)) || !bytes.Contains(body, []byte(privacy.Prefix)) {
+	if !bytes.Equal(body, again.Bytes()) || int64(len(body)) != req.ContentLength || gjson.GetBytes(body, "model").Str != model ||
+		bytes.Contains(body, []byte(ticket)) || !bytes.Contains(body, []byte(privacy.Prefix)) {
 		t.Fatal("unsafe replay")
 	}
 	before.Release()

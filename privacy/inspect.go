@@ -20,7 +20,9 @@ import (
 
 const Prefix = "[[lp1:"
 const maxTagScan = 84
-const maxBody = 32 << 20
+
+// MaxBodyBytes bounds inspected documents and protected HTTP bodies.
+const MaxBodyBytes = 32 << 20
 
 type secret struct {
 	Value, Kind string
@@ -61,13 +63,6 @@ type patch struct {
 	value      string
 }
 
-func patchedSize(size int, edits []patch) int {
-	for _, m := range edits {
-		size += len(m.value) - (m.end - m.start)
-	}
-	return size
-}
-
 func apply(raw []byte, edits []patch) ([]byte, error) {
 	if len(edits) == 0 {
 		return raw, nil
@@ -84,8 +79,11 @@ func applyText(raw string, edits []patch) (string, error) {
 }
 
 func patchBytes(raw string, edits []patch) ([]byte, error) {
-	size := patchedSize(len(raw), edits)
-	if size > maxBody || size < 0 {
+	size := len(raw)
+	for _, m := range edits {
+		size += len(m.value) - (m.end - m.start)
+	}
+	if size > MaxBodyBytes || size < 0 {
 		return nil, Limit
 	}
 	out := make([]byte, 0, size)
@@ -224,16 +222,6 @@ func (s *scanner) takeSpans(text string) []match {
 	return spans
 }
 
-func sortPatches(edits []patch) error {
-	slices.SortFunc(edits, func(a, b patch) int { return a.start - b.start })
-	for i := 1; i < len(edits); i++ {
-		if edits[i].start < edits[i-1].end {
-			return Opaque
-		}
-	}
-	return nil
-}
-
 // A cross-block match emits its tag only where it starts. Keep the span
 // pending until the last block it covers, including empty blocks in between.
 func (s *scanner) replacePart(text string, start, end int, spans *[]match) (string, error) {
@@ -349,30 +337,20 @@ func (s *scanner) scanField(text, key string) error {
 	return s.detectSegment(text, key, pos, len(text))
 }
 
-func (s *scanner) text(text, key string, immutable bool) (string, error) {
+func (s *scanner) checkImmutable(text, key string) error {
 	if err := s.scanText(text, key); err != nil {
-		return "", err
+		return err
 	}
-	if immutable && len(s.hits) > 0 {
-		return "", s.reject("immutable")
+	if len(s.hits) > 0 {
+		return s.reject("immutable")
 	}
-	spans := s.takeSpans(text)
-	return s.replacePart(text, 0, len(text), &spans)
+	return nil
 }
 
 // Inspect is called before route resolution. Only an exact marker emitted by
 // this pass can acquire a reverse mapping. Later, configuration-supplied data
 // is redacted irreversibly.
 func (p *Plan) Inspect(ctx context.Context, raw []byte) ([]byte, error) {
-	return p.inspect(ctx, raw, nil)
-}
-func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte, error) {
-	// The fast index has no paths. Preview needs them on both walks.
-	if p.preview == nil {
-		if b, ok, err := p.simple(ctx, raw, prepared); ok {
-			return b, err
-		}
-	}
 	s := scanner{ctx: ctx, plan: p}
 	return s.transform(raw)
 }
@@ -390,6 +368,11 @@ func (s *scanner) transform(raw []byte) ([]byte, error) {
 		edits, err := s.documentEdits(view(raw), 0)
 		if err != nil {
 			return nil, err
+		}
+		// Bound the propagation pass up front. Individual searches also
+		// charge cumulative work, including overlaps and forwarding retries.
+		if s.stage == inputScan && !s.knownOnly && len(s.plan.values) > maxScanWork/len(raw) {
+			return nil, Limit
 		}
 		raw, err = apply(raw, edits)
 		if err != nil || !s.beginCopies() {
@@ -468,11 +451,17 @@ func (p *Plan) union(target string) *Plan {
 // A plain sample is one scalar. As in Inspect, propagate only through the
 // gaps between verified request markers.
 func (s *scanner) sample(text string) error {
-	out, err := s.text(text, "", false)
-	if err == nil && s.beginCopies() {
-		_, err = s.text(out, "", false)
+	for {
+		if err := s.scanText(text, ""); err != nil {
+			return err
+		}
+		spans := s.takeSpans(text)
+		var err error
+		text, err = s.replacePart(text, 0, len(text), &spans)
+		if err != nil || !s.beginCopies() {
+			return err
+		}
 	}
-	return err
 }
 
 func (p *Plan) Preview(ctx context.Context, text string) error {
@@ -533,7 +522,7 @@ func (p *Plan) Restricted() bool { return len(p.constraints) > 0 }
 func (p *Plan) HasMapping() bool { return p != nil && len(p.active) > 0 }
 
 func (s *scanner) documentEdits(raw string, depth int) ([]patch, error) {
-	if len(raw) > maxBody {
+	if len(raw) > MaxBodyBytes {
 		return nil, Limit
 	}
 	if depth > 8 || !utf8.ValidString(raw) || depth == 0 && !gjson.Valid(raw) {
@@ -659,7 +648,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 					err = Limit
 					return false
 				}
-				if _, err = s.text(name, "@key", true); err != nil {
+				if err = s.checkImmutable(name, "@key"); err != nil {
 					return false
 				}
 			}
@@ -673,8 +662,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 		return err
 	}
 	if v.Type == gjson.Number {
-		_, err := s.text(v.Raw, key, true)
-		return err
+		return s.checkImmutable(v.Raw, key)
 	}
 	if v.Type != gjson.String || v.Str == "" {
 		return nil
@@ -684,7 +672,6 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 		return Invalid
 	}
 
-	immutable := sealed || immutableField(key)
 	var out string
 	var err error
 	switch {
@@ -704,18 +691,32 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 				return s.reject("image_decode")
 			}
 		}
+	case sealed || immutableField(key):
+		return s.checkImmutable(text, key)
 	case embedded:
-		if sealed {
-			_, err = s.text(text, key, true)
-			return err
-		}
 		out, err = s.nestedDocument(text, nested+1)
 	default:
-		if !immutable && s.plan.scoped {
-			s.scalarBytes = len(text)
-		}
-		out, err = s.text(text, key, immutable)
+		s.scalarBytes = len(text)
+		err = s.scanText(text, key)
 		s.scalarBytes = 0
+		if err != nil || len(s.hits) == 0 {
+			return err
+		}
+		spans := s.takeSpans(text)
+		// With no escapes the decoded offsets are wire offsets. Tags contain
+		// only JSON-safe ASCII, so untouched bytes need no re-encoding.
+		if len(v.Raw) == len(text)+2 {
+			base := v.Index + 1
+			for _, m := range spans {
+				tag, err := s.tag(m, text[m.start:m.end])
+				if err != nil {
+					return err
+				}
+				*edits = append(*edits, patch{base + m.start, base + m.end, tag})
+			}
+			return nil
+		}
+		out, err = s.replacePart(text, 0, len(text), &spans)
 	}
 	if err != nil {
 		return err
@@ -837,7 +838,7 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 					return false
 				}
 				seen[k.Str] = true
-				if _, err = s.text(k.Str, "@key", true); err != nil {
+				if err = s.checkImmutable(k.Str, "@key"); err != nil {
 					return false
 				}
 				if k.Str != "text" {

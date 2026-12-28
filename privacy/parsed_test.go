@@ -239,6 +239,8 @@ func TestParsedAuthorizationOverlap(t *testing.T) {
 	const header = "Bearer " + value
 	const raw = `{"before":"` + value + `","authorization":"` + header + `","after":"copy ` + value + `"}`
 	checkAuthorizationCopies(t, raw, header, value, "TOKEN", "text")
+	tool := `{"messages":[{"role":"tool","authorization":"` + header + `","content":"` + value + ` ` + value + `"}]}`
+	checkAuthorizationCopies(t, tool, header, value, "TOKEN", "text")
 	for _, fields := range []string{
 		`"authorization":"` + header + `","content":"Authorization: ` + header + `"`,
 		`"content":"Authorization: ` + header + `","authorization":"` + header + `"`,
@@ -291,6 +293,9 @@ func checkAuthorizationCopies(t *testing.T, raw, header, value, kind, copyField 
 			}
 			if bytes.Contains(out, []byte(value)) || p.Masked != 3 {
 				t.Fatal("unmasked payload", p.Masked)
+			}
+			if checked, err := p.Recheck(t.Context(), out, "", 1, "m"); err != nil || !bytes.Equal(checked, out) {
+				t.Fatalf("recheck changed payload: %v", err)
 			}
 			copyDoc := mustJSON(t, map[string]string{copyField: value})
 			checked, err := p.Recheck(t.Context(), copyDoc, "", 1, "m")
@@ -409,7 +414,7 @@ func TestPrivacyLongTextPolicyIntersection(t *testing.T) {
 		p := e.Match(1, "m")
 		checkCredentialRequestUnchanged(t, p, raw)
 		raw = contextPayload(t, text+"\nhttps://example.test/?api_key="+v)
-		if _, err := e.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+		if _, err := e.Match(1, "m").Inspect(t.Context(), raw); err != Blocked {
 			t.Fatalf("missed block: %v", err)
 		}
 	}

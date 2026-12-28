@@ -29,7 +29,7 @@ func (p *Plan) expand(text string) (string, error) {
 		}
 		b.WriteString(text[:start])
 		if v, ok := p.active[tag]; ok {
-			if b.Len()+len(v.Value) > maxBody {
+			if b.Len()+len(v.Value) > MaxBodyBytes {
 				return "", Limit
 			}
 			b.WriteString(v.Value)
@@ -46,7 +46,7 @@ func (p *Plan) expand(text string) (string, error) {
 		text = text[start+len(tag):]
 	}
 	b.WriteString(text)
-	if b.Len() > maxBody {
+	if b.Len() > MaxBodyBytes {
 		return "", Limit
 	}
 	return b.String(), nil
@@ -58,7 +58,7 @@ func (p *Plan) Restore(body []byte) ([]byte, error) {
 }
 
 func (p *Plan) RestoreResponse(body io.Reader) (raw, restored []byte, err error) {
-	raw, err = io.ReadAll(io.LimitReader(body, maxBody+1))
+	raw, err = io.ReadAll(io.LimitReader(body, MaxBodyBytes+1))
 	if errors.Is(err, Unavailable) {
 		return nil, nil, err
 	}
@@ -84,7 +84,7 @@ func (r *restorer) set(v gjson.Result, s string) {
 		return
 	}
 	r.size += len(s)
-	if r.size > maxBody {
+	if r.size > MaxBodyBytes {
 		r.err = Limit
 		return
 	}
@@ -252,7 +252,7 @@ func (r *restorer) block(v gjson.Result, lane string, stream *Stream) {
 func (r *restorer) json(raw []byte, s *Stream, httpResponse bool) ([]byte, error) {
 	passthrough := s == nil && !r.plan.HasMapping()
 	checkEnvelope := httpResponse || !passthrough
-	if (checkEnvelope && len(raw) > maxBody) || !gjson.ValidBytes(raw) {
+	if (checkEnvelope && len(raw) > MaxBodyBytes) || !gjson.ValidBytes(raw) {
 		return nil, BadResponse
 	}
 	root := gjson.Parse(view(raw))

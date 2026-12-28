@@ -89,7 +89,7 @@ func TestPrivacyCorpus(t *testing.T) {
 			}
 		}
 		p := e.Match(1, "m")
-		body, err := p.Prepare(t.Context(), raw)
+		out, err := p.Inspect(t.Context(), raw)
 		_, credentialSet := row.Gold["CREDENTIAL"]
 		if credentialSet {
 			// Score exact evidence separately, preserving historical single-kind scores.
@@ -108,10 +108,6 @@ func TestPrivacyCorpus(t *testing.T) {
 		case err != nil:
 			t.Fatalf("inspection failed at row %d: %v", n, err)
 		default:
-			out, err := body.Bytes()
-			if err != nil {
-				t.Fatal(err)
-			}
 			if row.Request != nil {
 				out, err = p.Recheck(t.Context(), out, "", 1, "m")
 				if err != nil {

@@ -34,7 +34,7 @@ func BenchmarkDenseCopies(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				p := e.Match(1, "m")
-				_, err := p.Prepare(context.Background(), raw)
+				_, err := p.Inspect(context.Background(), raw)
 				if err != nil || p.Masked != n {
 					b.Fatal(p.Masked, err)
 				}
@@ -102,11 +102,7 @@ func TestDenseCopiesKeepContextAndBoundaries(t *testing.T) {
 	for _, n := range []int{2, 127, 4096} {
 		p := e.Match(1, "m")
 		raw := []byte(`{"model":"m","content":"` + strings.Repeat("x@example.org ", n) + `"}`)
-		body, err := p.Prepare(context.Background(), raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		masked, err := body.Bytes()
+		masked, err := p.Inspect(t.Context(), raw)
 		if err != nil || p.Counts["EMAIL"] != n || strings.Count(string(masked), Prefix) != n || strings.Contains(string(masked), "x@example.org") {
 			t.Fatal(n, err)
 		}

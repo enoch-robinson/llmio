@@ -11,22 +11,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func restoreFixture(t *testing.T, doc map[string]string) (*Plan, map[string]string) {
-	t.Helper()
-	raw := mustJSON(t, doc)
-	p := engineFor(t, policy()).Match(1, "m")
-	out := inspect(t, p, string(raw))
-	tags := make(map[string]string, len(doc))
-	for key := range doc {
-		tag := gjson.GetBytes(out, key).Str
-		if !strings.HasPrefix(tag, Prefix) {
-			t.Fatalf("%s not masked: %s", key, out)
-		}
-		tags[key] = tag
-	}
-	return p, tags
-}
-
 func restoreContent(t *testing.T, p *Plan, content string) string {
 	t.Helper()
 	raw := mustJSON(t, map[string]any{
@@ -41,9 +25,12 @@ func restoreContent(t *testing.T, p *Plan, content string) string {
 
 func activePair(t *testing.T) (*Plan, string, string) {
 	t.Helper()
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org", "b": "bob@example.org"})
-	ta, tb := tags["a"], tags["b"]
-	p.Activate([]byte(`{"x":"` + ta + `","y":"` + tb + `"}`))
+	p := engineFor(t, policy()).Match(1, "m")
+	inspect(t, p, `{"a":"alice@example.org","b":"bob@example.org"}`)
+	ta, tb := p.copies["alice@example.org"].tag, p.copies["bob@example.org"].tag
+	if !strings.HasPrefix(ta, Prefix) || !strings.HasPrefix(tb, Prefix) || ta == tb {
+		t.Fatal("missing or identical tags")
+	}
 	return p, ta, tb
 }
 
@@ -92,7 +79,6 @@ func escapedFixture(t *testing.T, value string) (*Plan, string, string) {
 	if !strings.HasPrefix(tag, Prefix) || p.values[tag].Value != value {
 		t.Fatalf("unicode secret not masked: %s", sent)
 	}
-	p.Activate(sent)
 	var escaped strings.Builder
 	for i := 0; i < len(tag); i++ {
 		fmt.Fprintf(&escaped, `\u%04x`, tag[i])
@@ -117,17 +103,17 @@ func TestRestoreEscapesAndUnicodeValue(t *testing.T) {
 
 func TestRestoreLimits(t *testing.T) {
 	const tag = Prefix + "EMAIL:limittag]]"
-	big := strings.Repeat("x", maxBody+1)
+	big := strings.Repeat("x", MaxBodyBytes+1)
 	p := &Plan{RestoreText: true, active: map[string]secret{tag: {Value: big}}}
 	if _, err := p.expand("pre " + tag); err != Limit || p.Restored != 0 {
 		t.Fatalf("expected Limit without count, got %v restored=%d", err, p.Restored)
 	}
 	const tag2 = Prefix + "EMAIL:limittag2]]"
-	p = &Plan{RestoreText: true, active: map[string]secret{tag2: {Value: big[:maxBody]}}}
+	p = &Plan{RestoreText: true, active: map[string]secret{tag2: {Value: big[:MaxBodyBytes]}}}
 	if _, err := p.expand(tag2 + "tail"); err != Limit {
 		t.Fatalf("expected trailing Limit, got %v", err)
 	}
-	body := make([]byte, maxBody+1)
+	body := make([]byte, MaxBodyBytes+1)
 	body[0] = '{'
 	if _, err := p.Restore(body); err != BadResponse {
 		t.Fatalf("oversized body: expected BadResponse, got %v", err)
@@ -262,28 +248,25 @@ func TestRestoreSSEMultiLaneSplits(t *testing.T) {
 		"c1":  "😀 " + va + vb + " [[[[" + va + "]] [[lp1:" + strings.Repeat("x", 40) + va,
 	}
 	type lane struct {
-		index           int
-		field, id, text string
-		size            int
+		index int
+		field string
+		parts []string
 	}
 	ls := []lane{
-		{0, "content", "c0", "前 [[lp1:bad " + ta + " 中 " + tb + " 后", 60},
-		{0, "refusal", "c0r", "拒绝 " + tb + "!", 20},
-		{1, "content", "c1", "😀 " + ta + tb + " [[[[" + ta + "]] [[lp1:" + strings.Repeat("x", 40) + ta, 20},
-	}
-	parts := make([][]string, len(ls))
-	for i, l := range ls {
-		parts[i] = splitRunes(l.text, l.size)
+		{0, "content", splitRunes("前 [[lp1:bad "+ta+" 中 "+tb+" 后", 60)},
+		{0, "refusal", splitRunes("拒绝 "+tb+"!", 20)},
+		{1, "content", splitRunes("😀 "+ta+tb+" [[[["+ta+"]] [[lp1:"+strings.Repeat("x", 40)+ta, 20)},
 	}
 	var raw strings.Builder
-	for more := true; more; {
-		more = false
-		for i, l := range ls {
-			if len(parts[i]) > 0 {
-				raw.WriteString(sseChoice(l.index, l.field, parts[i][0], "\n"))
-				parts[i] = parts[i][1:]
-				more = true
+	for i := 0; ; i++ {
+		before := raw.Len()
+		for _, l := range ls {
+			if i < len(l.parts) {
+				raw.WriteString(sseChoice(l.index, l.field, l.parts[i], "\n"))
 			}
+		}
+		if raw.Len() == before {
+			break
 		}
 	}
 	raw.WriteString("data: [DONE]\n\n")
@@ -293,6 +276,15 @@ func TestRestoreSSEMultiLaneSplits(t *testing.T) {
 func TestRestoreSSEDeltaSplitsAndTails(t *testing.T) {
 	p, ta, tb := activePair(t)
 	va, vb := "alice@example.org", "bob@example.org"
+	// Interleave another choice at every tag split, one wire byte per write.
+	for i := 0; i <= len(ta); i++ {
+		raw := sseChoice(0, "content", "hello "+ta[:i], "\r\n") + sseChoice(1, "content", "world", "\r\n") +
+			sseChoice(0, "content", ta[i:]+"!", "\r\n") + "data: [DONE]\n\n"
+		out, _, err := runSSE(p, strings.Split(raw, "")...)
+		if err != nil || strings.Count(out, va) != 1 || strings.Contains(out, Prefix) || chatLanes(sseFrames(t, out))["c1"] != "world" {
+			t.Fatalf("split %d: %v %s", i, err, out)
+		}
+	}
 	text := "引言🙂 [[lp1:x " + ta + tb + " [" + ta + "] 尾巴"
 	want := "引言🙂 [[lp1:x " + va + vb + " [" + va + "] 尾巴"
 	runes := []rune(text)
@@ -326,7 +318,7 @@ func TestRestoreSSELineEndings(t *testing.T) {
 	for _, nl := range []string{"\n", "\r\n", "\r"} {
 		stream := "data: " + string(payload) + nl + nl + "data: [DONE]" + nl + nl
 		checkSSESplits(t, p, stream, 2, want, 1, 2, 3, 7)
-		multiline := strings.Replace(stream, `"choices":`, `"choices":`+nl+"data: ", 1)
+		multiline := "event: chunk" + nl + strings.Replace(stream, `"choices":`, `"choices":`+nl+"data: ", 1)
 		checkSSE(t, p, "multiline", 2, want, multiline)
 		rawErr := "event: error" + nl + `data: {"x":"secret"}` + nl + nl
 		out, _, err := runSSE(p, rawErr)

@@ -56,7 +56,6 @@ type scanner struct {
 	scalarBytes, segmentStart int
 	blocks                    []textField
 	plan                      *Plan
-	indexed                   bool
 	ctx                       context.Context
 	hits                      []match
 	markers                   []match
@@ -204,10 +203,10 @@ func (s *scanner) detect(text, key string) error {
 		}
 		return nil
 	}
-	if !s.indexed && len(text) <= 128 && (s.stage == forwardScan || key == "@key" || key == "role") {
+	if len(text) <= 128 && (s.stage == forwardScan || key == "@key" || key == "role") {
 		return s.shortRules(text, key)
 	}
-	if s.canIndex(text) {
+	if len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix) {
 		return s.historyRules(text, key)
 	}
 	return s.parsed(text, key)
