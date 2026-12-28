@@ -2,6 +2,8 @@
 
 [首次调用](../wiki/Getting-Started.md) · [本地开发](../wiki/Development.md) · [管理台](../webui/README.md) · [检查范围](commit-check.md) · [分支与发布](fork-maintenance.md)
 
+涉及换路、协议互转、出站复查或回复还原时，先看[网关、协议转换与隐私扫描的职责边界](gateway-boundaries.md)。
+
 从仓库根目录运行下表的 Go 检查。新克隆没有 `webui/dist` 时使用 `-tags=devui`。`[no tests to run]` 不代表目标行为已验证。
 
 | 任务 | 从哪里跟踪 | 最小验证 |
