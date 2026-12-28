@@ -1,11 +1,11 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/atopos31/llmio/internal/testdb"
@@ -65,12 +65,6 @@ func deleteForReclaim(t *testing.T, query string) storageCounters {
 func setupReclaimDB(t *testing.T, rows int) (int64, storageCounters) {
 	t.Helper()
 	setupLogCompressTestDB(t)
-	return seedReclaimPages(t, rows)
-}
-
-// 正文各不相同，避免去重改变页数。
-func seedReclaimPages(t *testing.T, rows int) (int64, storageCounters) {
-	t.Helper()
 	seedBigRows(t, t.Context(), 0, rows, 16<<10)
 	size := fileSizeOf(t, models.DBPath)
 	return size, deleteForReclaim(t, "DELETE FROM chat_ios")
@@ -90,12 +84,15 @@ func mustReclaimState(t *testing.T) *models.LogReclaimState {
 	return rec
 }
 
-func TestStorage_ReclaimShrinksFileOnIncrementalDatabase(t *testing.T) {
+func TestStorage_ReclaimStatementsMatchFreedPages(t *testing.T) {
 	before, _ := setupReclaimDB(t, 60)
 	logEqual(t, "新库 auto_vacuum", autoVacuumOf(t, models.DBPath), 2)
 	rec := mustReclaim(t)
+	logEqual(t, "已释放", ReclaimRunning(), false)
 	logEqual(t, "StopReason", rec.StopReason, "empty")
 	logEqual(t, "FreelistAfter", rec.FreelistAfter, 0)
+	logEqual(t, "Calls", rec.Calls, int(rec.FreedPages))
+	logEqual(t, "Calls", rec.Calls, int(rec.FreelistBefore))
 	requireFileShrank(t, before, rec.FileSizeAfter)
 	if rec.FreedPages <= 0 || rec.FreedBytes <= 0 {
 		t.Fatalf("放掉的页数/字节数没记上：pages=%d bytes=%d", rec.FreedPages, rec.FreedBytes)
@@ -178,28 +175,11 @@ func TestStorage_ReclaimRefusesWhenMaintenanceBusy(t *testing.T) {
 	requireMaintenanceError(t, "维护锁被占时回收", err, ErrMaintenanceBusy)
 }
 
-// 轮间会释放维护锁，仍需 CAS 阻止另一趟回收插入。
-func TestStorage_ReclaimRefusesWhenAlreadyInFlight(t *testing.T) {
-	setupLogCompressTestDB(t)
-	activeReclaim.Store(&reclaimRun{kind: models.ReclaimKindReclaim})
-	t.Cleanup(func() { activeReclaim.Store(nil) })
-
-	logEqual(t, "已占位", ReclaimRunning(), true)
-	_, err := ReclaimFreePages(t.Context())
-	requireMaintenanceError(t, "已有一轮在回收", err, ErrReclaimRunning)
-}
-
-func TestStorage_ReclaimClearsInFlightAfterFinishing(t *testing.T) {
-	setupLogCompressTestDB(t)
-	mustReclaim(t)
-	logEqual(t, "已释放", ReclaimRunning(), false)
-}
-
 // VACUUM 会重排页、合并空洞，必须比较文件大小，不能用 FreedPages 代替。
 func TestStorage_VacuumIsRecordedAsVacuum(t *testing.T) {
 	path := databaseWithoutAutoVacuum(t, 60)
 	before := deleteForReclaim(t, "DELETE FROM chat_ios")
-	run := reclaimRun{kind: models.ReclaimKindVacuum}
+	run := newBatchRun(models.ReclaimKindVacuum)
 	rec, err := run.reclaimFreePages(t.Context(), ReclaimOptions{Source: "manual"})
 	requireNoError(t, err)
 	logEqual(t, "Kind", rec.Kind, models.ReclaimKindVacuum)
@@ -240,19 +220,24 @@ func TestStorage_VacuumPlaceholderIsTakenBeforeReturn(t *testing.T) {
 
 // 运行中的任务类型不能取自回执：落盘的仍是上一轮记录。
 func TestReclaimingKind(t *testing.T) {
-	setupLogCompressTestDB(t)
-	t.Cleanup(func() { activeReclaim.Store(nil) })
-	logEqual(t, "空闲", ReclaimingKind(), "")
-	logEqual(t, "空闲停止", StopReclaim(), false)
+	kind, stopping := ReclaimStatus()
+	logEqual(t, "空闲", kind, "")
+	logEqual(t, "空闲无停止请求", stopping, false)
+	logEqual(t, "空闲停止", StopReclaim(), "")
 	check := func(kind, want string, stoppable bool) {
 		t.Helper()
 		_, err := beginReclaim(kind)
 		requireNoError(t, err)
-		logEqual(t, kind, ReclaimingKind(), want)
-		logEqual(t, "新任务不继承上一次停止请求", ReclaimStopping(), false)
-		logEqual(t, "停止请求", StopReclaim(), stoppable)
-		logEqual(t, "停止中", ReclaimStopping(), stoppable)
-		activeReclaim.Store(nil)
+		defer activeReclaim.Store(nil)
+		got, stopping := ReclaimStatus()
+		logEqual(t, kind, got, want)
+		logEqual(t, "新任务不继承上一次停止请求", stopping, false)
+		logEqual(t, "已占位", ReclaimRunning(), true)
+		_, err = ReclaimFreePages(t.Context())
+		requireMaintenanceError(t, "已有一轮在回收", err, ErrReclaimRunning)
+		logEqual(t, "停止请求", StopReclaim(), want)
+		_, stopping = ReclaimStatus()
+		logEqual(t, "停止中", stopping, stoppable)
 	}
 	check(models.ReclaimKindVacuum, models.ReclaimKindVacuum, false)
 	check(models.ReclaimKindReclaim, models.ReclaimKindReclaim, true)
@@ -338,35 +323,18 @@ func TestReclaimBatchFreesExactlyOnePagePerStatement(t *testing.T) {
 	}
 }
 
-func TestStorage_ReclaimStatementsMatchFreedPages(t *testing.T) {
-	setupReclaimDB(t, 60)
-	rec := mustReclaim(t)
-	logEqual(t, "StopReason", rec.StopReason, "empty")
-	logEqual(t, "Calls", rec.Calls, int(rec.FreedPages))
-	logEqual(t, "Calls", rec.Calls, int(rec.FreelistBefore))
-}
-
-func TestStorage_ReclaimStateDefaultsToIdle(t *testing.T) {
-	setupLogCompressTestDB(t)
-	rec := mustReclaimState(t)
-	logEqual(t, "初始回执存在", rec != nil, true)
-	logEqual(t, "初始状态", rec.Status, "idle")
-}
-
 func TestStorage_ManualReclaimIsRecorded(t *testing.T) {
-	setupLogCompressTestDB(t)
-	mustReclaim(t)
+	setupReclaimDB(t, 400)
+	logEqual(t, "初始状态", mustReclaimState(t).Status, "idle")
+	got := mustReclaim(t)
+	logEqual(t, "Continuous", got.Continuous, false)
+	logEqual(t, "Rounds", got.Rounds, 1)
 	rec := mustReclaimState(t)
 	logEqual(t, "Status", rec.Status, "done")
 	logEqual(t, "Source", rec.Source, "manual")
 	if rec.StartedAt == "" || rec.FinishedAt == "" {
 		t.Fatalf("起止时刻都要记：%+v", rec)
 	}
-}
-
-// 损坏的记录不能降级为 idle，后者表示从未回收。
-func TestStorage_ReclaimStateCorruptIsAnError(t *testing.T) {
-	checkInvalidConfig(t, models.KeyLogReclaimState, GetLogReclaimState)
 }
 
 // 持续模式一批一轮，限制连续持有写锁的时间；单轮模式只受时间预算约束。
@@ -399,89 +367,26 @@ func TestStorage_ContinuousReclaimDrainsInManyRounds(t *testing.T) {
 	}
 }
 
-func TestStorage_SingleRoundReclaimDoesNotContinue(t *testing.T) {
-	setupReclaimDB(t, 400)
-	rec := mustReclaim(t)
-	logEqual(t, "Continuous", rec.Continuous, false)
-	logEqual(t, "Rounds", rec.Rounds, 1)
-}
-
-func startContinuousReclaim(t *testing.T) (storageCounters, func() *models.LogReclaimState) {
-	t.Helper()
-	fixture := newLogTestDB(t)
-	_, before := seedReclaimPages(t, 400)
-	if before.freelist <= reclaimBatchMax {
-		t.Fatalf("现场没造对：freelist 只有 %d 页，跑不满两轮", before.freelist)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	var rec *models.LogReclaimState
-	var err error
-	fixture.stopWorker = func() {
-		StopReclaim()
-		cancel()
-		awaitWorkerExit(t, done, 5*time.Second, "取消持续回收后")
-		if err != nil {
-			t.Errorf("持续回收失败：%v", err)
-		} else if rec.Status == "failed" {
-			t.Errorf("持续回收失败：%s", rec.LastError)
-		}
-	}
-	go func() {
-		defer close(done)
-		rec, err = ReclaimUntilDone(ctx)
-	}()
-	return before, func() *models.LogReclaimState {
-		t.Helper()
-		awaitWorkerExit(t, done, 10*time.Second, "请求停止持续回收后")
-		requireNoError(t, err)
-		return rec
-	}
-}
-
-// CAS 占位早于第一批写入，此时既可能误判让锁，也可能在释放任何页之前就叫停。
-func firstReclaimBatchCommitted(before storageCounters) bool {
-	if !ReclaimRunning() {
-		return false
-	}
-	counters, err := readStorageCounters()
-	return err == nil && counters.freelist <= before.freelist-reclaimBatchStart
-}
-
 func TestStorage_ContinuousReclaimStopsOnRequest(t *testing.T) {
-	before, wait := startContinuousReclaim(t)
-	waitUntil(t, 2*time.Second, ReclaimRunning, "持续回收没能起跑")
-	waitUntil(t, 10*time.Second, func() bool {
-		return firstReclaimBatchCommitted(before)
-	}, "停止前未观察到首批回收提交")
-	logEqual(t, "接受停止请求", StopReclaim(), true)
-
-	rec := wait()
-	logEqual(t, "StopReason", rec.StopReason, "stopped")
-	logEqual(t, "Status", rec.Status, "done")
-	// empty 优先于 stopped；自适应批次没有固定轮数，以剩余页数区分停止与自然结束。
-	if rec.FreelistAfter == 0 {
-		t.Fatal("现场没造对：一轮就放完了，这条测不到「剩着没放」")
-	}
-	if rec.FreelistAfter >= before.freelist {
-		t.Fatalf("叫停之前跑的那几批应当有成效：%d → %d", before.freelist, rec.FreelistAfter)
-	}
-	if ReclaimRunning() || ReclaimStopping() {
-		t.Fatal("退出来了却还报在跑/正在停——界面会永远停在「回收中」")
-	}
-}
-
-// 迁移会阻塞取维护锁，持续回收不能在轮间休眠时霸占它。
-func TestStorage_ContinuousReclaimYieldsMaintenanceLock(t *testing.T) {
-	before, _ := startContinuousReclaim(t)
-	waitUntil(t, 10*time.Second, func() bool {
-		if !firstReclaimBatchCommitted(before) || !maintenanceMu.TryLock() {
-			return false
+	synctest.Test(t, func(t *testing.T) {
+		_, before := setupReclaimDB(t, 400)
+		requireNoError(t, StartReclaim(t.Context(), ReclaimOptions{Source: "manual", Continuous: true}))
+		logEqual(t, "启动即占位", ReclaimRunning(), true)
+		synctest.Wait() // 首批已提交，虚拟时钟停在批间休眠。
+		if !maintenanceMu.TryLock() {
+			t.Fatal("持续回收在批间没有释放维护锁")
 		}
 		maintenanceMu.Unlock()
-		return true
-	}, "连续回收跑了几轮，维护锁却一次都没空出来——迁移会被饿死")
+		logEqual(t, "接受停止请求", StopReclaim(), models.ReclaimKindReclaim)
+		synctest.Wait()
+		rec := mustReclaimState(t)
+		logEqual(t, "StopReason", rec.StopReason, "stopped")
+		logEqual(t, "Status", rec.Status, "done")
+		logEqual(t, "只回收首批", before.freelist-rec.FreelistAfter, reclaimBatchStart)
+		if kind, stopping := ReclaimStatus(); kind != "" || stopping || ReclaimRunning() {
+			t.Fatal("任务结束后仍报回收中")
+		}
+	})
 }
 
 func TestReclaimDue(t *testing.T) {
@@ -509,10 +414,16 @@ func saveReclaimPolicy(t *testing.T, policy models.LogReclaimPolicy) {
 	requireNoError(t, SaveLogReclaimPolicy(t.Context(), &policy))
 }
 
+func isolateReclaimWake(t *testing.T) {
+	previous := reclaimWake
+	reclaimWake = make(chan struct{}, 1)
+	t.Cleanup(func() { reclaimWake = previous })
+}
+
 // 周期为零会让调度器空转，越界值必须在保存和读回时都受限。
 func TestLogReclaimPolicy_ClampAndRoundTrip(t *testing.T) {
 	setupLogCompressTestDB(t)
-	t.Cleanup(drainReclaimWake)
+	isolateReclaimWake(t)
 	check := func(name string, want models.LogReclaimPolicy) {
 		t.Helper()
 		got, err := GetLogReclaimPolicy(t.Context())
@@ -528,53 +439,26 @@ func TestLogReclaimPolicy_ClampAndRoundTrip(t *testing.T) {
 
 // 旧周期可能长达 24 小时；只在下一轮重读策略不能及时响应这次保存。
 func TestStorage_ReclaimSchedulerWakesOnPolicySave(t *testing.T) {
-	fixture := newLogTestDB(t)
-	ctx := t.Context()
-	// 旧提醒会让首次唤醒假通过。零门槛让空库也能写回执，不依赖多轮回收耗时。
-	drainReclaimWake()
-	t.Cleanup(drainReclaimWake)
-	policy := models.LogReclaimPolicy{Enabled: true, MinBytes: 0, CheckIntervalSec: reclaimMaxCheckSec}
-	saveReclaimPolicy(t, policy)
-
-	done := startLogReclaimScheduler(ctx)
-	fixture.stopWorker = func() {
-		awaitWorkerExit(t, done, 5*time.Second, "取消回收调度器后")
-		// StartReclaim 独立于调度器的取消信号。换库前必须等它交还库句柄。
-		waitUntil(t, 10*time.Second, func() bool { return !ReclaimRunning() }, "回收未退出")
-	}
-
-	waitScheduled := func(msg string) *models.LogReclaimState {
-		t.Helper()
-		var rec *models.LogReclaimState
-		waitUntil(t, 10*time.Second, func() bool {
-			var err error
-			rec, err = GetLogReclaimState(ctx)
-			return err == nil && rec.Source == "scheduled" && !ReclaimRunning()
-		}, msg)
-		return rec
-	}
-	waitScheduled("首次保存策略没有唤醒调度器")
-
-	// 覆盖首次回执，第二次断言只能由新一趟调度满足。
-	saveLogReclaimState(models.LogReclaimState{Status: "done", Source: "manual"})
-	logEqual(t, "首次调度回执已覆盖", mustReclaimState(t).Source, "manual")
-	saveReclaimPolicy(t, policy)
-	rec := waitScheduled("再次保存策略后 10 秒内没有唤醒调度器")
-	logEqual(t, "Continuous", rec.Continuous, true)
-}
-
-func drainReclaimWake() {
-	for {
-		select {
-		case <-reclaimWake:
-		default:
-			return
+	synctest.Test(t, func(t *testing.T) {
+		isolateReclaimWake(t)
+		setupLogCompressTestDB(t)
+		StartLogReclaimScheduler(t.Context())
+		t.Cleanup(synctest.Wait)
+		synctest.Wait()
+		// 零门槛让空库也能写回执；不推进虚拟时钟，只允许保存动作唤醒。
+		for _, enabled := range []bool{true, false, true} {
+			saveLogReclaimState(models.LogReclaimState{Status: "done", Source: "manual"})
+			saveReclaimPolicy(t, models.LogReclaimPolicy{Enabled: enabled, CheckIntervalSec: reclaimMaxCheckSec})
+			synctest.Wait()
+			rec := mustReclaimState(t)
+			if enabled {
+				logEqual(t, "启用即回收", rec.Source, "scheduled")
+				logEqual(t, "持续回收", rec.Continuous, true)
+			} else {
+				logEqual(t, "关闭后保留原回执", rec.Source, "manual")
+			}
 		}
-	}
-}
-
-func TestLogReclaimPolicy_CorruptIsAnError(t *testing.T) {
-	checkInvalidConfig(t, models.KeyLogReclaimPolicy, GetLogReclaimPolicy)
+	})
 }
 
 func waitUntil(t *testing.T, limit time.Duration, cond func() bool, msg string) {

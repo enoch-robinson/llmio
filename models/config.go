@@ -40,14 +40,20 @@ const (
 )
 
 func SaveConfigValue(ctx context.Context, key, value string) error {
+	return SaveConfigValueTx(DB.WithContext(ctx), key, value)
+}
+
+// SaveConfigValueTx 让批次水位与数据在同一个事务内提交。
+func SaveConfigValueTx(tx *gorm.DB, key, value string) error {
+	db := tx.Session(&gorm.Session{NewDB: true})
 	var row Config
-	err := DB.WithContext(ctx).Where("key = ?", key).First(&row).Error
+	err := db.Where("key = ?", key).First(&row).Error
 	switch {
 	case err == nil:
 		row.Value = value
-		return DB.WithContext(ctx).Save(&row).Error
+		return db.Save(&row).Error
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		return DB.WithContext(ctx).Create(&Config{Key: key, Value: value}).Error
+		return db.Create(&Config{Key: key, Value: value}).Error
 	default:
 		return err
 	}

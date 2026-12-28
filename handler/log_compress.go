@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
+	"sync/atomic"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/models"
@@ -14,6 +14,7 @@ import (
 )
 
 type compressStatus struct {
+	path            string
 	SQLite          service.SQLiteStatus      `json:"sqlite"`
 	Policy          *models.LogCompressPolicy `json:"policy"`
 	State           *models.LogCompressState  `json:"state"`
@@ -32,14 +33,13 @@ type compressStatus struct {
 func (st *compressStatus) refreshLive() {
 	st.SQLite = service.ReadSQLiteStatus()
 	st.Running = service.CompressRunning()
-	st.ReclaimingKind = service.ReclaimingKind()
+	st.ReclaimingKind, st.ReclaimStopping = service.ReclaimStatus()
 	st.Reclaiming = st.ReclaimingKind != ""
-	st.ReclaimStopping = service.ReclaimStopping()
 }
 
 func GetCompressionStatus(c *gin.Context) {
 	// VACUUM 持排他锁，轮询不能每次都等满 busy_timeout。
-	if service.ReclaimingKind() == models.ReclaimKindVacuum && serveCachedStatus(c) {
+	if kind, _ := service.ReclaimStatus(); kind == models.ReclaimKindVacuum && serveCachedStatus(c) {
 		return
 	}
 	st, err := buildCompressionStatus(c.Request.Context())
@@ -50,12 +50,13 @@ func GetCompressionStatus(c *gin.Context) {
 		common.InternalServerError(c, err.Error())
 		return
 	}
-	rememberCompressionStatus(st)
+	// 构造完成后只读；缓存回退只修改副本。
+	lastGoodStatus.Store(&st)
 	common.Success(c, st)
 }
 
 func buildCompressionStatus(ctx context.Context) (compressStatus, error) {
-	var st compressStatus
+	st := compressStatus{path: models.DBPath}
 	var err error
 	if st.Policy, err = service.GetLogCompressPolicy(ctx); err != nil {
 		return compressStatus{}, fmt.Errorf("Failed to load compression policy: %w", err)
@@ -80,37 +81,11 @@ func buildCompressionStatus(ctx context.Context) (compressStatus, error) {
 	return st, nil
 }
 
-var (
-	statusMu           sync.Mutex
-	lastGoodStatus     *compressStatus
-	lastGoodStatusPath string
-)
-
-func snapshotCopy[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	return new(*p)
-}
-
-func rememberCompressionStatus(st compressStatus) {
-	st.Policy = snapshotCopy(st.Policy)
-	st.State = snapshotCopy(st.State)
-	st.DecompressState = snapshotCopy(st.DecompressState)
-	st.Reclaim = snapshotCopy(st.Reclaim)
-	st.ReclaimPolicy = snapshotCopy(st.ReclaimPolicy)
-	st.DB = snapshotCopy(st.DB)
-	statusMu.Lock()
-	lastGoodStatus = &st
-	lastGoodStatusPath = models.DBPath
-	statusMu.Unlock()
-}
+var lastGoodStatus atomic.Pointer[compressStatus]
 
 func serveCachedStatus(c *gin.Context) bool {
-	statusMu.Lock()
-	st, path := lastGoodStatus, lastGoodStatusPath
-	statusMu.Unlock()
-	if st == nil || path != models.DBPath {
+	st := lastGoodStatus.Load()
+	if st == nil || st.path != models.DBPath {
 		return false
 	}
 	out := *st
@@ -267,10 +242,10 @@ func humanBytes(n int64) string {
 
 // 停止请求在批间生效，成功不等于已经停了。
 func StopReclaim(c *gin.Context) {
-	switch {
-	case service.StopReclaim():
+	switch service.StopReclaim() {
+	case models.ReclaimKindReclaim:
 		common.Success(c, gin.H{"stopping": true})
-	case service.ReclaimingKind() == models.ReclaimKindVacuum:
+	case models.ReclaimKindVacuum:
 		common.BadRequest(c, "重整不能中途停止：它是一条 VACUUM 语句，没有批间这个时机")
 	default:
 		common.BadRequest(c, "当前没有回收在跑")

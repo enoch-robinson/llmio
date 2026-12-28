@@ -6,18 +6,16 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/compress"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 const compressionPath = "/api/logs/compression"
@@ -25,32 +23,13 @@ const compressionPath = "/api/logs/compression"
 func setupCompressHandlerDB(t *testing.T) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "compress-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	requireNoError(t, err)
-	sqlDB, err := db.DB()
-	requireNoError(t, err)
-	prevDB, prevPath := models.DB, models.DBPath
+	testdb.Use(t, testdb.Open(t, path), &models.ChatIO{}, &models.Config{}, &models.Block{}, &models.BlockGroup{})
+	models.DBPath = path
 	t.Cleanup(func() {
 		// 两类任务都在响应前占位，退出后才能还原全局库和路径。
-		awaitIdle(t, "迁移", service.CompressRunning)
-		awaitIdle(t, "回收", service.ReclaimRunning)
-		models.DB, models.DBPath = prevDB, prevPath
+		waitFor(t, "后台维护结束", func() bool { return !service.CompressRunning() && !service.ReclaimRunning() })
 		flushAsyncLogs(t)
-		requireNoError(t, sqlDB.Close())
 	})
-	requireNoError(t, db.AutoMigrate(&models.ChatIO{}, &models.Config{}, &models.Block{}, &models.BlockGroup{}))
-	models.DB, models.DBPath = db, path
-}
-
-func awaitIdle(t *testing.T, task string, running func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for running() {
-		if time.Now().After(deadline) {
-			t.Fatalf("后台%s 5 秒还没退出", task)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }
 
 func startMaintenance(t *testing.T, h gin.HandlerFunc, path, body string) map[string]any {
@@ -126,7 +105,6 @@ func TestRunCompression_RescansFromZeroAfterDone(t *testing.T) {
 	checkHandlerValue(t, "上次迁移", st.Status, "done")
 	data := startMaintenance(t, RunCompression, "/run", forceMigration)
 	checkHandlerValue[any](t, "完成后整表重扫", data["full"], true)
-	awaitIdle(t, "迁移", service.CompressRunning)
 }
 
 func TestRunCompression_MissingFile(t *testing.T) {
@@ -212,12 +190,10 @@ func statusJSON(t *testing.T) map[string]any {
 // EXCLUSIVE 才能挡住读；BEGIN 与 ROLLBACK 必须落在同一条连接上。
 func holdExclusiveLock(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", models.DBPath)
+	db, err := sql.Open("sqlite", models.DBPath+"?_pragma=busy_timeout(5000)")
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA busy_timeout = 5000`)
-	requireNoError(t, err)
 	_, err = db.Exec(`BEGIN EXCLUSIVE`)
 	requireNoError(t, err)
 	t.Cleanup(func() {
@@ -234,7 +210,8 @@ func TestGetCompressionStatus_SurvivesAVacuumHoldingTheLock(t *testing.T) {
 	holdExclusiveLock(t)
 	_, err := service.StartVacuum(t.Context())
 	requireNoError(t, err)
-	checkHandlerValue(t, "同步占位", service.ReclaimingKind(), models.ReclaimKindVacuum)
+	kind, _ := service.ReclaimStatus()
+	checkHandlerValue(t, "同步占位", kind, models.ReclaimKindVacuum)
 
 	started := time.Now()
 	second := statusJSON(t)
@@ -303,13 +280,4 @@ func frameBytes() []byte {
 		RawLen:  uint32(len(payload)),
 		Payload: payload,
 	})
-}
-
-func TestVerifyBackup_JudgesStaleBySize(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "x.db.bak")
-	requireNoError(t, os.WriteFile(path, make([]byte, 10), 0o644))
-	checkHandlerValue(t, "比库小", service.VerifyBackup(path, 1024).Source, "stale")
-	checkHandlerValue(t, "不小于库", service.VerifyBackup(path, 10).Source, "manual")
-	checkHandlerValue(t, "不存在", service.VerifyBackup(filepath.Join(dir, "nope"), 10).Source, "missing")
 }

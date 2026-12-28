@@ -37,9 +37,43 @@ var ErrCompressRunning = errors.New("log compress: 已经有一轮在跑")
 
 // maintenanceMu 让所有"改数据形态/删数据"的维护任务互斥。
 var maintenanceMu sync.Mutex
-var compressInFlight atomic.Bool
-var compressPauseRequested atomic.Bool
+var activeCompress atomic.Pointer[batchRun]
+var idlePause = &batchRun{} // 空闲时修复遗留的 running 记录，期间不能启动下一轮。
 var deferPackHotPath atomic.Bool
+
+// 停止信号只属于本轮，只在批次之间生效，不取消正在提交的事务。
+type batchRun struct {
+	kind string
+	done <-chan struct{}
+	stop func()
+}
+
+func newBatchRun(kind string) *batchRun {
+	done := make(chan struct{})
+	return &batchRun{kind: kind, done: done, stop: sync.OnceFunc(func() { close(done) })}
+}
+
+func (run *batchRun) stopped() bool {
+	select {
+	case <-run.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (run *batchRun) wait(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+	case <-time.After(d):
+		return true
+	}
+	return false
+}
 
 func loadLogConfig[T any](ctx context.Context, key, name string, value *T) (*T, error) {
 	config, err := gorm.G[models.Config](models.DB).Where("key = ?", key).First(ctx)
@@ -56,11 +90,15 @@ func loadLogConfig[T any](ctx context.Context, key, name string, value *T) (*T, 
 }
 
 func saveLogConfig(ctx context.Context, key string, value any) error {
+	return saveLogConfigTx(models.DB.WithContext(ctx), key, value)
+}
+
+func saveLogConfigTx(tx *gorm.DB, key string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return models.SaveConfigValue(ctx, key, string(raw))
+	return models.SaveConfigValueTx(tx, key, string(raw))
 }
 
 func DefaultLogCompressPolicy() *models.LogCompressPolicy {
@@ -169,85 +207,66 @@ func getCompressState(ctx context.Context, mode *compressMode) (*models.LogCompr
 	return state, nil
 }
 
-// saveCompressStateTx 把状态写进**迁移批次自己的事务**。
-func saveCompressStateTx(tx *gorm.DB, mode *compressMode, state *models.LogCompressState) error {
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	db := tx.Session(&gorm.Session{NewDB: true})
-	var row models.Config
-	switch err := db.Where("key = ?", mode.key).First(&row).Error; {
-	case err == nil:
-		row.Value = string(raw)
-		return db.Save(&row).Error
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		return db.Create(&models.Config{Key: mode.key, Value: string(raw)}).Error
-	default:
-		return err
-	}
-}
-
 func ShouldRescanFromZero(ctx context.Context) bool {
 	state, err := GetLogCompressState(ctx)
 	return err == nil && state.Status == compressDone
 }
 
+type compressStart uint8
+
+const (
+	manualRun compressStart = iota
+	backgroundRun
+	scheduledRun
+)
+
 func RunLogCompress(ctx context.Context, full bool) (*models.LogCompressState, error) {
-	return modePack.run(ctx, full, false)
+	return modePack.run(ctx, full, manualRun)
 }
 
 func RunLogDecompress(ctx context.Context, full bool) (*models.LogCompressState, error) {
-	return modeUnpack.run(ctx, full, false)
+	return modeUnpack.run(ctx, full, manualRun)
 }
 
 func StartLogCompress(ctx context.Context, full bool) error {
-	_, err := modePack.run(ctx, full, true)
+	_, err := modePack.run(ctx, full, backgroundRun)
 	return err
 }
 
 func StartLogDecompress(ctx context.Context, full bool) error {
-	_, err := modeUnpack.run(ctx, full, true)
+	_, err := modeUnpack.run(ctx, full, backgroundRun)
 	return err
 }
 
-func (mode *compressMode) run(ctx context.Context, full, background bool) (*models.LogCompressState, error) {
-	if !compressInFlight.CompareAndSwap(false, true) {
+func (mode *compressMode) run(ctx context.Context, full bool, start compressStart) (*models.LogCompressState, error) {
+	job := newBatchRun(mode.name)
+	if !activeCompress.CompareAndSwap(nil, job) {
 		return nil, fmt.Errorf("%w（%s）", ErrCompressRunning, mode)
 	}
-	compressPauseRequested.Store(false)
-	run := func(ctx context.Context) (*models.LogCompressState, error) {
-		defer compressInFlight.Store(false)
-		state, err := runCompressMode(ctx, mode, full)
-		if background && err != nil {
+	if start != backgroundRun {
+		return job.migrate(ctx, mode, full, start)
+	}
+	go func() {
+		if _, err := job.migrate(context.WithoutCancel(ctx), mode, full, start); err != nil {
 			slog.Error("log compress run failed", "error", err, "mode", mode)
 		}
-		return state, err
-	}
-	if !background {
-		return run(ctx)
-	}
-	go run(context.WithoutCancel(ctx))
+	}()
 	return nil, nil
 }
 
-func startCompressState(ctx context.Context, mode *compressMode, full bool) (*models.LogCompressState, error) {
-	state, err := getCompressState(ctx, mode)
-	if err != nil {
-		return nil, err
-	}
+func (mode *compressMode) start(ctx context.Context, state *models.LogCompressState, full bool) error {
 	if full {
-		state = &models.LogCompressState{BytesTotal: state.BytesTotal}
+		*state = models.LogCompressState{BytesTotal: state.BytesTotal}
 	}
 	db := models.DB.WithContext(ctx)
 	if err := db.Raw(`SELECT COALESCE(MAX(id), 0) FROM chat_ios`).Row().Scan(&state.MaxID); err != nil {
-		return nil, fmt.Errorf("read max id: %w", err)
+		return fmt.Errorf("read max id: %w", err)
 	}
 	query := fmt.Sprintf(`SELECT count(*), COALESCE(sum(%s), 0) FROM chat_ios
 		WHERE deleted_at IS NULL AND id > ? AND id <= ? AND %s`, plaintextBytesExpr, mode.filter)
 	var plainBytes int64
 	if err := db.Raw(query, state.LastID, state.MaxID).Row().Scan(&state.TotalRows, &plainBytes); err != nil {
-		return nil, fmt.Errorf("count candidates: %w", err)
+		return fmt.Errorf("count candidates: %w", err)
 	}
 	state.TotalRows += state.Scanned
 	if mode == modePack && state.LastID == 0 {
@@ -259,44 +278,59 @@ func startCompressState(ctx context.Context, mode *compressMode, full bool) (*mo
 	state.FinishedAt = ""
 	state.Status = compressRunning
 	if err := saveLogConfig(ctx, mode.key, state); err != nil {
-		return nil, err
+		return err
 	}
 	slog.Info("log compress run started", "mode", mode.name, "full", full,
 		"last_id", state.LastID, "max_id", state.MaxID, "total_rows", state.TotalRows, "bytes_total", state.BytesTotal)
-	return state, nil
+	return nil
 }
 
-func runCompressMode(ctx context.Context, mode *compressMode, full bool) (*models.LogCompressState, error) {
+func (mode *compressMode) finish(ctx context.Context, state *models.LogCompressState, full bool) (*models.LogCompressState, error) {
+	done := *state
+	done.Status, done.Attempts, done.LastError = compressDone, 0, ""
+	done.FinishedAt = time.Now().Format(time.RFC3339)
+	// 全量回滚的完成回执与压缩水位复位必须一起提交，否则下一轮会跳过已还原的明文。
+	err := models.DB.WithContext(sqlitex.Maintenance(ctx)).Transaction(func(tx *gorm.DB) error {
+		if err := saveLogConfigTx(tx, mode.key, &done); err != nil {
+			return err
+		}
+		if mode == modeUnpack && full {
+			return saveLogConfigTx(tx, modePack.key, DefaultLogCompressState())
+		}
+		return nil
+	})
+	if err != nil {
+		return state, fmt.Errorf("finish %s: %w", mode, err)
+	}
+	slog.Info("log compress done", "mode", mode.name, "scanned", done.Scanned, "packed", done.Packed,
+		"bytes_before", done.BytesBefore, "bytes_after", done.BytesAfter)
+	return &done, nil
+}
+
+func (job *batchRun) migrate(ctx context.Context, mode *compressMode, full bool, start compressStart) (*models.LogCompressState, error) {
+	defer activeCompress.Store(nil)
+	state, err := getCompressState(ctx, mode)
+	if err != nil {
+		return nil, err
+	}
+	// 先占位再判断能否自动续跑，避免越过刚落盘的暂停。
+	if start == scheduledRun && (state.Status == compressPaused || state.Status == compressFailed) {
+		return state, nil
+	}
 	policy, err := GetLogCompressPolicy(ctx)
 	if err != nil {
 		return nil, err
 	}
-	state, err := startCompressState(ctx, mode, full)
-	if err != nil {
+	if err := mode.start(ctx, state, full); err != nil {
 		return nil, err
 	}
-	for !compressPauseRequested.Load() {
+	for !job.stopped() {
 		rows, err := fetchCompressCandidates(ctx, mode, *policy, state.LastID, state.MaxID)
 		if err != nil {
 			return state, err
 		}
 		if len(rows) == 0 {
-			state.Status = compressDone
-			state.Attempts = 0
-			state.LastError = ""
-			state.FinishedAt = time.Now().Format(time.RFC3339)
-			if err := saveLogConfig(ctx, mode.key, state); err != nil {
-				return state, err
-			}
-			if mode == modeUnpack && full {
-				if err := saveLogConfig(ctx, modePack.key, DefaultLogCompressState()); err != nil {
-					return nil, err
-				}
-				slog.Info("log compress 水位随回滚复位", "mode", modePack.name)
-			}
-			slog.Info("log compress done", "mode", mode.name, "scanned", state.Scanned, "packed", state.Packed,
-				"bytes_before", state.BytesBefore, "bytes_after", state.BytesAfter)
-			return state, nil
+			return mode.finish(ctx, state, full)
 		}
 		if err := applyCompressBatch(ctx, mode, rows, state); err != nil {
 			state.Attempts++
@@ -311,32 +345,13 @@ func runCompressMode(ctx context.Context, mode *compressMode, full bool) (*model
 				"last_id", state.LastID, "error", err)
 			return state, err
 		}
-		sleepBetweenBatches(ctx, time.Duration(policy.BatchIntervalMs)*time.Millisecond, &compressPauseRequested)
+		job.wait(ctx, time.Duration(policy.BatchIntervalMs)*time.Millisecond)
 	}
 	paused, err := pauseCompressState(ctx, mode, state)
 	if err == nil {
 		slog.Info("log compress paused", "mode", mode.name, "last_id", state.LastID)
 	}
 	return paused, err
-}
-
-func sleepBetweenBatches(ctx context.Context, d time.Duration, stop *atomic.Bool) bool {
-	if d <= 0 {
-		return true
-	}
-	deadline := time.Now().Add(d)
-	for !stop.Load() {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(min(remaining, 50*time.Millisecond)):
-		}
-	}
-	return false
 }
 
 type compressRow struct {
@@ -469,7 +484,7 @@ func applyCompressBatch(ctx context.Context, mode *compressMode, rows []compress
 		}
 		next.Attempts = 0
 		next.LastError = ""
-		return saveCompressStateTx(tx, mode, &next)
+		return saveLogConfigTx(tx, mode.key, &next)
 	})
 	if err == nil {
 		*state = next
@@ -502,7 +517,10 @@ func (r compressRow) apply(ctx context.Context, tx *gorm.DB, patches columnPatch
 	return nil
 }
 
-func CompressRunning() bool { return compressInFlight.Load() }
+func CompressRunning() bool {
+	run := activeCompress.Load()
+	return run != nil && run != idlePause
+}
 
 func RecordBackup(ctx context.Context, rec models.LogCompressBackup) error {
 	return saveLogConfig(ctx, models.KeyLogCompressBackup, rec)
@@ -517,12 +535,20 @@ func pauseCompressState(ctx context.Context, mode *compressMode, state *models.L
 }
 
 func PauseLogCompress(ctx context.Context) (*models.LogCompressState, error) {
-	compressPauseRequested.Store(true)
+	for !activeCompress.CompareAndSwap(nil, idlePause) {
+		if run := activeCompress.Load(); run != nil {
+			if run != idlePause {
+				run.stop()
+			}
+			return GetLogCompressState(ctx)
+		}
+	}
+	defer activeCompress.Store(nil)
 	state, err := GetLogCompressState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !CompressRunning() && state.Status == compressRunning {
+	if state.Status == compressRunning {
 		return pauseCompressState(ctx, modePack, state)
 	}
 	return state, nil
@@ -568,15 +594,7 @@ func scheduleCompress(ctx context.Context) {
 	if !policy.Enabled {
 		return
 	}
-	state, err := GetLogCompressState(ctx)
-	if err != nil {
-		slog.Error("load log compress state failed", "error", err)
-		return
-	}
-	if state.Status == compressPaused || state.Status == compressFailed {
-		return
-	}
-	if _, err := RunLogCompress(ctx, false); err != nil && !errors.Is(err, ErrCompressRunning) {
+	if _, err := modePack.run(ctx, false, scheduledRun); err != nil && !errors.Is(err, ErrCompressRunning) {
 		slog.Error("scheduled log compress failed", "error", err)
 	}
 }

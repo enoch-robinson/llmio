@@ -37,38 +37,28 @@ const (
 	reclaimMaxMinBytes     = 1 << 40
 )
 
-type reclaimRun struct {
-	kind string
-	stop atomic.Bool
-}
-
-var activeReclaim atomic.Pointer[reclaimRun]
+var activeReclaim atomic.Pointer[batchRun]
 
 func ReclaimRunning() bool { return activeReclaim.Load() != nil }
 
-func ReclaimingKind() string {
+func ReclaimStatus() (kind string, stopping bool) {
+	run := activeReclaim.Load()
+	if run == nil {
+		return "", false
+	}
+	return run.kind, run.stopped()
+}
+
+// StopReclaim 返回本次请求命中的任务类型。只有增量回收能在批间停止。
+func StopReclaim() string {
 	run := activeReclaim.Load()
 	if run == nil {
 		return ""
 	}
-	if run.kind == models.ReclaimKindVacuum {
-		return run.kind
+	if run.kind == models.ReclaimKindReclaim {
+		run.stop()
 	}
-	return models.ReclaimKindReclaim
-}
-
-func ReclaimStopping() bool {
-	run := activeReclaim.Load()
-	return run != nil && run.stop.Load()
-}
-
-func StopReclaim() bool {
-	run := activeReclaim.Load()
-	if run == nil || run.kind == models.ReclaimKindVacuum {
-		return false
-	}
-	run.stop.Store(true)
-	return true
+	return run.kind
 }
 
 type ReclaimOptions struct {
@@ -236,8 +226,11 @@ func ReclaimUntilDone(ctx context.Context) (*models.LogReclaimState, error) {
 	return reclaimGuarded(ctx, ReclaimOptions{Continuous: true, Source: "manual"})
 }
 
-func beginReclaim(kind string) (*reclaimRun, error) {
-	run := &reclaimRun{kind: kind}
+func beginReclaim(kind string) (*batchRun, error) {
+	if kind != models.ReclaimKindVacuum {
+		kind = models.ReclaimKindReclaim
+	}
+	run := newBatchRun(kind)
 	if !activeReclaim.CompareAndSwap(nil, run) {
 		return nil, ErrReclaimRunning
 	}
@@ -275,7 +268,7 @@ func startStorage(ctx context.Context, kind string, opts ReclaimOptions) error {
 	return nil
 }
 
-func (run *reclaimRun) reclaimFreePages(ctx context.Context, opts ReclaimOptions) (*models.LogReclaimState, error) {
+func (run *batchRun) reclaimFreePages(ctx context.Context, opts ReclaimOptions) (*models.LogReclaimState, error) {
 	if !maintenanceMu.TryLock() {
 		return nil, ErrMaintenanceBusy
 	}
@@ -311,7 +304,7 @@ func (run *reclaimRun) reclaimFreePages(ctx context.Context, opts ReclaimOptions
 		}
 		maintenanceMu.Unlock()
 		locked = false
-		if !sleepBetweenBatches(ctx, reclaimContinuousPause, &run.stop) {
+		if !run.wait(ctx, reclaimContinuousPause) {
 			rec.StopReason = "stopped"
 			break
 		}
@@ -340,9 +333,9 @@ func (run *reclaimRun) reclaimFreePages(ctx context.Context, opts ReclaimOptions
 	return rec, nil
 }
 
-func (run *reclaimRun) round(ctx context.Context, rec *models.LogReclaimState, freelist int64) (string, error) {
+func (run *batchRun) round(ctx context.Context, rec *models.LogReclaimState, freelist int64) (string, error) {
 	start := time.Now()
-	for !run.stop.Load() {
+	for !run.stopped() {
 		batch := reclaimNextBatch(freelist, rec.BatchSize)
 		if batch == 0 {
 			return "empty", nil
@@ -567,29 +560,30 @@ func reclaimDue(policy *models.LogReclaimPolicy, autoVacuum int64, freelistBytes
 }
 
 func StartLogReclaimScheduler(ctx context.Context) {
-	startLogReclaimScheduler(ctx)
-}
-
-func startLogReclaimScheduler(ctx context.Context) <-chan struct{} {
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
-		for {
+		readPolicy := func() *models.LogReclaimPolicy {
 			policy, err := GetLogReclaimPolicy(ctx)
 			if err != nil {
 				slog.Error("storage: 读回收策略失败", "error", err)
-				policy = DefaultLogReclaimPolicy()
+				return DefaultLogReclaimPolicy()
 			}
+			return policy
+		}
+		policy := readPolicy()
+		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(time.Duration(policy.CheckIntervalSec) * time.Second):
 			case <-reclaimWake:
 			}
-			scheduleReclaim(ctx, policy)
+			// 保存策略会唤醒旧定时器，本轮就要按新开关和门槛判断。
+			policy = readPolicy()
+			if policy.Enabled {
+				scheduleReclaim(ctx, policy)
+			}
 		}
 	}()
-	return done
 }
 
 func scheduleReclaim(ctx context.Context, policy *models.LogReclaimPolicy) {

@@ -113,7 +113,7 @@ export function ChatGptPairingSteps({
   command,
   code,
   started,
-  countdown,
+  remaining,
   helperOs,
   helperArch,
   helperName,
@@ -131,8 +131,7 @@ export function ChatGptPairingSteps({
 }: ChatGptPairingStepsProps) {
   const { t } = useTranslation("providers");
   const copiedLabel = t("chatgpt.pairing.copied");
-  const remaining = countdown.remainingSeconds;
-  const expired = !started && countdown.expired;
+  const expired = remaining === 0;
   const expiringSoon = !expired && remaining !== null && remaining <= 60;
 
   return (
@@ -270,7 +269,7 @@ export function ChatGptPairingSteps({
                 disabled={disabled}
                 onCopy={onCopy}
               />
-              {countdown.hasDeadline && remaining !== null ? (
+              {remaining !== null ? (
                 <p
                   role="status"
                   className={cn(

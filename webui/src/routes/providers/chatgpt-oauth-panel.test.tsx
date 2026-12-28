@@ -97,6 +97,7 @@ function panel(initial: Partial<Status> = {}, open?: boolean) {
   const view = render(<ChatGptOAuthPanel {...callbacks} open={open} />)
   return {
     ...callbacks,
+    unmount: view.unmount,
     setOpen: (open: boolean) => view.rerender(<ChatGptOAuthPanel {...callbacks} open={open} />),
   }
 }
@@ -247,31 +248,24 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
   })
 
   it.each([
-    ["disabled", "未启用"],
-    ["disconnected", "未连接"],
-    ["connected", "已连接"],
-    ["reauthorize", "需要重新授权"],
-    ["limited", "请求受限"],
-    ["refresh_failed", "刷新失败"],
-    ["sync_failed", "同步失败"],
-    ["restricted", "账号受限"],
-    ["unknown_state", "unknown_state"],
-  ])("显示状态 %s 的文案", async (value, label) => {
+    ["disabled", "未启用", false],
+    ["disconnected", "未连接", false],
+    ["connected", "已连接", true],
+    ["reauthorize", "需要重新授权", false],
+    ["limited", "请求受限", true],
+    ["refresh_failed", "刷新失败", true],
+    ["sync_failed", "同步失败", true],
+    ["restricted", "账号受限", false],
+    ["exhausted", "已达用量上限", false],
+    ["unknown_state", "unknown_state", undefined],
+  ] as const)("有目录时 %s 的状态文案和快速配置入口", async (value, label, setup) => {
     const enabled = value !== "disabled"
     const linked = enabled && value !== "disconnected"
-    panel({ enabled, connected: linked, status: value, provider_id: linked ? 11 : 0 })
+    panel({ ...fastAccount, enabled, connected: linked, status: value, provider_id: linked ? 11 : 0 })
     expect(await screen.findByText(label)).toBeInTheDocument()
-  })
-
-  it.each([
-    ["disconnected", "未连接"],
-    ["restricted", "账号受限"],
-    ["reauthorize", "需要重新授权"],
-    ["exhausted", "已达用量上限"],
-  ])("%s 即使有目录也不展示快速配置", async (value, label) => {
-    panel({ ...fastAccount, connected: value !== "disconnected", status: value, models: [model] })
-    await screen.findByText(label)
-    noButtons(quickSetup)
+    if (setup === true) expect(button(quickSetup)).toBeEnabled()
+    if (setup === false) noButtons(quickSetup)
+    if (value === "refresh_failed") expect(button("刷新凭据")).toBeVisible()
   })
 
   it("状态读取失败时显示原文与重试入口", async () => {
@@ -281,15 +275,6 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
     present("网关超时")
     await click(/重试/)
     expect(await findButton(connect)).toBeInTheDocument()
-  })
-
-  it("首次未连接时隐藏官方用量与用量分析入口", async () => {
-    panel()
-    expect(await screen.findByText("未连接")).toBeInTheDocument()
-    for (const name of ["官方用量", "用量分析"]) {
-      expect(screen.queryByRole("link", { name })).not.toBeInTheDocument()
-    }
-    expect(button(connect)).toBeInTheDocument()
   })
 
   it("已连接时直接展示账号与模型，隐藏无关信息，操作收进更多操作菜单", async () => {
@@ -365,12 +350,6 @@ describe("ChatGPT OAuth 面板 · 状态", () => {
     if (value === "limited") present("ChatGPT 暂时限制了请求，请稍后重试。")
     if (value === "exhausted") expect(button("同步模型")).toBeEnabled()
     present(/subscription_sharing_usage_unavailable/)
-  })
-
-  it("刷新失败状态直接显示刷新凭据，不藏在更多操作里", async () => {
-    panel(account({ status: "refresh_failed" }))
-    expect(await screen.findByText("刷新失败")).toBeInTheDocument()
-    expect(button("刷新凭据")).toBeVisible()
   })
 
   it.each([true, false])("解除授权需确认，成功与失败都重读并刷新供应商：成功 %s", async success => {
@@ -491,11 +470,17 @@ describe("ChatGPT OAuth 面板 · 配对与轮询", () => {
 
   it("发起配对后展示配对码与运行命令，取消时调用 DELETE /pair", async () => {
     panel()
+    await screen.findByText("未连接")
+    for (const name of ["官方用量", "用量分析"]) {
+      expect(screen.queryByRole("link", { name })).not.toBeInTheDocument()
+    }
     await click(connect)
     const code = await screen.findByText("PAIR-1")
     expect(code).toBeInTheDocument()
     expect(code).toHaveClass("break-all")
-    present(`llmio-auth -server ${window.location.origin}`)
+    present(`llmio-auth -server ${window.location.origin}`, /请从源码构建 llmio-auth/)
+    absent(/剩余有效时间/, /即将过期/)
+    noButtons("下载助手")
     await click("取消授权")
     await waitFor(() => expect(api.cancelChatgptPairing).toHaveBeenCalledTimes(1))
     await waitFor(() => absent("PAIR-1"))
@@ -573,6 +558,16 @@ describe("ChatGPT OAuth 面板 · 配对与轮询", () => {
     absent("Old Model", /正在同步可用模型/)
   })
 
+  it("离开页面后忽略账号操作的回执", async () => {
+    const view = await timedPanel(account())
+    const sync = deferNextInAct(api.syncChatgpt)
+    await press("同步模型")
+    view.unmount()
+    await sync.resolve(undefined)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
   it.each(["挂起", "失败"])("一次轮询%s不会阻塞后续授权", async kind => {
     const view = await pair()
     const stale = kind === "挂起" ? nextRead() : null
@@ -629,22 +624,21 @@ describe("ChatGPT OAuth 面板 · 到期与重试", () => {
     expect(toast.error).not.toHaveBeenCalled()
   })
 
-  it("迟到的到期确认不能领取新发起的配对码", async () => {
-    await pair({}, 1000)
+  it.each([1000, 3000])("重试后忽略旧配对的回执：期限 %i", async lifetime => {
+    const view = await pair({}, lifetime)
     const stale = nextRead()
+    if (lifetime > 2000) {
+      await advance()
+      read.mockRejectedValueOnce(new Error("offline"))
+    }
     await advance(1000)
     api.createChatgptPairing.mockResolvedValueOnce({ code: "PAIR-2", expires_at: after(60_000) })
     await press("重新发起授权")
-    await stale(claimed)
+    await stale(lifetime > 2000 ? authorized : claimed)
+    expect(view.onStatusChange).toHaveBeenCalledTimes(1)
+    expect(view.onProvidersChanged).not.toHaveBeenCalled()
     present("PAIR-2")
     expect(button("复制配对码")).toBeEnabled()
-  })
-
-  it("未提供 expires_at 时不显示倒计时", async () => {
-    panel()
-    await click(connect)
-    expect(await screen.findByText("PAIR-1")).toBeInTheDocument()
-    absent(/剩余有效时间/, /即将过期/)
   })
 })
 
@@ -728,12 +722,6 @@ describe("ChatGPT OAuth 面板 · 助手下载与平台命令", () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32")
     await pair({ helpers: ["llmio-auth-windows-amd64.exe"] })
     present(`.\\llmio-auth-windows-amd64.exe -server ${window.location.origin}`)
-  })
-
-  it("服务端未提供对应版本时提示构建", async () => {
-    await pair()
-    present(/请从源码构建 llmio-auth/)
-    noButtons("下载助手")
   })
 
   it("配对步骤纵向排列，平台可切换，命令横滚不折词并显示复制反馈", async () => {
