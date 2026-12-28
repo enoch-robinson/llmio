@@ -51,7 +51,7 @@ docker compose ps
 curl -H "X-LLMIO-Admin-Token: ${TOKEN:?请先设置管理密钥 TOKEN}" http://127.0.0.1:7070/api/version
 ```
 
-升级前停服并备份 `./db`，用副本核对[数据库结构](../docs/db-schema.md)。当前版本不升级旧库；结构不匹配时应继续使用原版本与原目录，或给新实例挂载独立空目录。
+升级前先停服，[备份完整数据目录和密钥](#数据备份与恢复)，再用副本验证目标版本。支持 [SQLite 启动迁移](../docs/db-schema.md#启动迁移) 的版本会自动升级 V1，未标版本的 V2 只标号；遇到未知结构或未来版本会拒绝启动。
 
 ```bash
 docker compose pull
@@ -187,15 +187,16 @@ llmio.example.com {
 | `quota.config.json` | 配额与余量数据源配置，包含凭据。 |
 | `.credential.key`、`.privacy.key` | 分别用于订阅凭据和隐私策略加密。保留对应密钥的独立安全副本，限制文件访问权限。 |
 
-备份步骤：
+程序不会自动备份或降级。以 Docker Compose 为例，停服后复制整个目录：
 
 ```bash
 docker compose stop
 cp -a db "db-backup-$(date +%Y%m%d-%H%M%S)"
-docker compose start
 ```
 
-先停止容器再复制，避免复制到写入中的数据库文件。恢复时停止容器，用备份目录替换 `db`，再启动。
+日常备份后可执行 `docker compose start`。升级时保留原备份，用另一份副本验证启动和数据，停止验证实例后再升级正式实例。
+
+回退时先停服，保留升级后的数据目录，再恢复升级前的完整备份和对应密钥，用原版本启动。备份后的写入不会自动恢复，回退前请核对并另行保存。
 
 `llmio.db.bak` 这个文件名有特殊含义：数据库压缩页面会自动探测它，并在迁移前检查它是否不小于当前数据库。不要把其他备份随意命名为这个文件。
 

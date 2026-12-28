@@ -80,7 +80,7 @@ Fast 调整同一模型的处理速度，不降低 `reasoning.effort`，也不�
 
 ## 提示缓存
 
-升级已有数据库前，先按 [SQLite 结构检查](db-schema.md) 在备份副本上确认 `model_with_providers.cache_session_policy`。程序不会自动为旧库加列。
+升级前先停服，备份完整数据目录和加密密钥，再用副本验证[SQLite 启动迁移](db-schema.md#启动迁移)。支持迁移的版本会自动将 V1 升至 V2，新增 `model_with_providers.cache_session_policy`，已有关联默认使用 `passthrough`。
 
 在「模型管理 → 模型关联」编辑 ChatGPT OAuth 线路。「透传（默认）」（`passthrough`）不增加会话头。「增强会话关联」（`affinity`）是可选实验，不保证命中。只有客户端和最终请求体中的 `prompt_cache_key` 相同且为 1–64 位 ASCII 字母、数字或 `_.:-` 时，才从授权时间、设备 Key 的内部编号、实际模型和缓存键生成稳定摘要，作为官方推理请求的 `session_id` 头。摘要只用于会话分组，不用于鉴权；不会改变请求体缓存键、日志 Session ID 或请求追踪标识。切回默认策略即可停用。启用隐私计划、缓存键缺失或不适合关联时跳过增强，不透传设备头、不补键、不为此重试。
 

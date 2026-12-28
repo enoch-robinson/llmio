@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -85,64 +84,6 @@ type ChatGPTCredential struct {
 }
 
 func (ChatGPTCredential) TableName() string { return "chatgpt_credentials" }
-
-func prepareSchema(db *gorm.DB) error {
-	tables := []any{
-		&Provider{}, &PrivacyRevision{}, &PrivacyEvent{}, &Model{}, &ModelWithProvider{},
-		&ChatLog{}, &ChatIO{}, &Config{}, &AuthKey{}, &LogCleanupRecord{}, &Block{}, &BlockGroup{},
-	}
-	var empty, credentials bool
-	if err := db.Raw(`SELECT count(*) = 0, count(*) FILTER (WHERE name = 'chatgpt_credentials' COLLATE NOCASE) > 0
-		FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'`).Row().Scan(&empty, &credentials); err != nil {
-		return fmt.Errorf("读取 SQLite 结构: %w", err)
-	}
-	if empty {
-		// 只有第一张表创建前可直接启用增量回收。已有库的转换须显式请求。
-		if StorageRebuildMode() != "off" {
-			if err := db.Exec("PRAGMA auto_vacuum = INCREMENTAL").Error; err != nil {
-				slog.Error("storage: 设 auto_vacuum 失败", "error", err)
-			}
-		}
-		return db.Transaction(func(tx *gorm.DB) error {
-			return tx.Migrator().CreateTable(tables...)
-		})
-	}
-
-	// 用同一份模型在内存生成参照，按列名与索引顺序比较，忽略 DDL 排版和建列顺序。
-	ref, err := gorm.Open(sqlite.Open(":memory:"))
-	if err != nil {
-		return err
-	}
-	pool, err := ref.DB()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-	if credentials {
-		tables = append(tables, &ChatGPTCredential{})
-	}
-	if err := ref.Migrator().CreateTable(tables...); err != nil {
-		return err
-	}
-	for _, model := range tables {
-		stmt := &gorm.Statement{DB: ref}
-		if err := stmt.Parse(model); err != nil {
-			return err
-		}
-		want, err := tableShape(ref, stmt.Table)
-		if err != nil {
-			return err
-		}
-		got, err := tableShape(db, stmt.Table)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(got, want) {
-			return fmt.Errorf("SQLite 表 %s 缺失或结构不兼容；不支持旧库升级，请保留原库并使用新库或匹配的程序版本", stmt.Table)
-		}
-	}
-	return nil
-}
 
 // table_xinfo 无法区分 INTEGER PRIMARY KEY 和 AUTOINCREMENT，复用旧 ID 会
 // 跳过压缩水位。只识别 DDL 中独立的关键字，跳过注释、字符串和引用的标识符。
