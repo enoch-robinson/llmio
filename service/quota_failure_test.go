@@ -25,7 +25,7 @@ func TestStoreSaveFailuresSurface(t *testing.T) {
 	})
 	t.Run("UpsertSource 更新已有项", func(t *testing.T) {
 		s := newUnwritableStore(t)
-		s.store("a", SourceResult{ID: "a", OK: true})
+		s.store(1, SourceResult{ID: "a", OK: true})
 		_, err := s.UpsertSource(quota.Source{ID: "a", Name: "A2", Type: quota.TypeHTTP, URL: "https://a2"}, false)
 		checkQuotaError(t, err, "写入配额配置失败")
 		if _, ok := s.cache["a"]; !ok {

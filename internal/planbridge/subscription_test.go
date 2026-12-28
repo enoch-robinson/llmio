@@ -137,14 +137,24 @@ func TestSubscriptionTerminalObserver(t *testing.T) {
 		{`{"type":"error","code":"bad","param":"model","message":"private"}`, failureCall{"bad", "model"}},
 		{`{"type":"response.completed","response":{"status":"failed","error":{"code":"bad","param":"input"}}}`, failureCall{"bad", "input"}},
 		{`{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}`, "incomplete:content_filter"},
+		{`{"type":"response.incomplete","response":{"output":[],"incomplete_details":{"reason":"max_output_tokens"}}}`, "incomplete:max_output_tokens"},
+		{`{"type":"response.incomplete","response":{"status":"incomplete"},"incomplete_details":{"reason":"max_output_tokens"}}`, "incomplete:max_output_tokens"},
 		{`{"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, "incomplete:max_output_tokens"},
 	} {
 		raw := sse("", tc.data)
 		_, failed := tc.want.(failureCall)
 		testResponseModes(t, func(t *testing.T, mode responseMode) {
-			_, calls, err := mode.observe(raw+raw, 0, false)
+			out, calls, err := mode.observe(raw+raw, 0, false)
 			requireEqual(t, calls, []any{tc.want})
 			requireEqual(t, err != nil, failed && !mode.stream)
+			if mode.chat {
+				switch tc.want {
+				case "incomplete:content_filter":
+					requireContains(t, string(out), `"finish_reason":"content_filter"`)
+				case "incomplete:max_output_tokens":
+					requireContains(t, string(out), `"finish_reason":"length"`)
+				}
+			}
 		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,6 +167,30 @@ func TestStoreSaveValidates(t *testing.T) {
 	checkQuotaError(t, err, "url")
 }
 
+func TestStoreConcurrentEdits(t *testing.T) {
+	s := newTestStore(t)
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	go func() {
+		<-start
+		_, err := s.UpdateConfig(300, 72)
+		done <- err
+	}()
+	go func() {
+		<-start
+		_, err := s.UpsertSource(quota.Source{ID: "added", Type: quota.TypeHTTP, URL: "https://example.org"}, true)
+		done <- err
+	}()
+	close(start)
+	first, second := <-done, <-done
+	requireNoError(t, first)
+	requireNoError(t, second)
+	cfg := loadQuota(t, s)
+	quotaEqual(t, "刷新间隔", cfg.RefreshInterval, 300)
+	quotaEqual(t, "告警阈值", cfg.WarningAt, 72)
+	quotaEqual(t, "新增数据源", len(cfg.Sources), 1)
+}
+
 func TestStoreInvalidate(t *testing.T) {
 	s := newTestStore(t)
 	s.cache["a"] = cachedResult{data: SourceResult{ID: "a"}}
@@ -185,13 +210,16 @@ func TestCacheTTLFloor(t *testing.T) {
 	quotaEqual(t, "配置值", s.cacheTTL(&quota.Config{RefreshInterval: 300}), 300*time.Second)
 }
 
-func TestStoreCacheOnlyStoresSuccess(t *testing.T) {
+func TestStoreCacheOnlyStoresCurrentSuccess(t *testing.T) {
 	s := newTestStore(t)
-	for _, src := range []SourceResult{{ID: "bad"}, {ID: "good", OK: true}} {
-		s.store(src.ID, src)
-		_, ok := s.cache[src.ID]
-		quotaEqual(t, src.ID, ok, src.OK)
-	}
+	s.sequence = 1
+	s.Invalidate("a")
+	s.store(1, SourceResult{ID: "a", OK: true})
+	s.store(2, SourceResult{ID: "bad"})
+	quotaEqual(t, "失效或失败的结果不入缓存", len(s.cache), 0)
+	s.store(3, SourceResult{ID: "a", Name: "new", OK: true})
+	s.store(2, SourceResult{ID: "a", Name: "old", OK: true})
+	quotaEqual(t, "保留较新成功结果", s.cache["a"].data.Name, "new")
 }
 
 func TestStoreCachedRespectsForceAndTTL(t *testing.T) {
@@ -300,6 +328,41 @@ func TestStoreRunAllUsesCacheThenForce(t *testing.T) {
 	}
 }
 
+func TestStoreLateResultAfterEdit(t *testing.T) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	url := quotaStub(t, `{"balance_infos":[{"currency":"CNY","total_balance":14}]}`, func(*http.Request) {
+		close(started)
+		<-resume
+	})
+	defer release()
+	s := newTestStore(t, quota.Source{ID: "d", Name: "before", Type: quota.TypeBuiltin, Builtin: "deepseek", BaseURL: url, Enabled: true})
+	done := make(chan *RunAllResult, 1)
+	go func() {
+		res, err := s.RunAll(t.Context(), false, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- res
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("旧请求未到达上游")
+	}
+	next := deepseekSource(t, "d", nil)
+	_, err := s.UpsertSource(next, false)
+	requireNoError(t, err)
+	quotaEqual(t, "强刷", runQuota(t, s, true).Sources[0].Name, next.Name)
+	release()
+	if old := <-done; old == nil || len(old.Sources) != 1 || !old.Sources[0].OK {
+		t.Fatal("旧请求须成功返回才能验证缓存写入顺序")
+	}
+	got := runQuota(t, s, false).Sources[0]
+	quotaEqual(t, "缓存命中", got.Cached, true)
+	quotaEqual(t, "缓存来源", got.Name, next.Name)
+}
+
 func TestStoreRunAllRecordsFailure(t *testing.T) {
 	s := newTestStore(t, quota.Source{
 		ID: "bad", Name: "坏源", Type: quota.TypeHTTP, URL: "http://127.0.0.1:1/x", Enabled: true,
@@ -336,7 +399,7 @@ func TestStoreRefreshSourceFailure(t *testing.T) {
 			peer := target
 			peer.ID = "peer"
 			s := newTestStore(t, target, peer)
-			s.store(peer.ID, SourceResult{ID: peer.ID, Name: peer.ID, OK: true})
+			s.store(1, SourceResult{ID: peer.ID, Name: peer.ID, OK: true})
 			if tc.age != 0 {
 				s.cache[target.ID] = cachedResult{
 					ts:   time.Now().Add(-tc.age),

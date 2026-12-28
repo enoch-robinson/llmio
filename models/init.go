@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -143,6 +144,10 @@ func prepareSchema(db *gorm.DB) error {
 	return nil
 }
 
+// table_xinfo 无法区分 INTEGER PRIMARY KEY 和 AUTOINCREMENT，复用旧 ID 会
+// 跳过压缩水位。只识别 DDL 中独立的关键字，跳过注释、字符串和引用的标识符。
+var ddlTokens = regexp.MustCompile(`--[^\n]*|(?s:/\*.*?\*/)|'[^']*'|"[^"]*"|` + "`[^`]*`" + `|\[[^\]]*\]|[\w$\x80-\x{10FFFF}]+`)
+
 func tableShape(db *gorm.DB, table string) ([]string, error) {
 	var rows []string
 	err := db.Raw(`
@@ -154,7 +159,20 @@ func tableShape(db *gorm.DB, table string) ([]string, error) {
 		SELECT json_array('index', i.name, i."unique", i.partial, x.seqno, x.name, x."desc", x.coll)
 		FROM pragma_index_list(?) i JOIN pragma_index_xinfo(i.name) x WHERE x.key = 1
 		ORDER BY 1`, table, table, table).Scan(&rows).Error
-	return rows, err
+	if err != nil || len(rows) == 0 {
+		return rows, err
+	}
+	var ddl string
+	if err := db.Raw("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", table).Row().Scan(&ddl); err != nil {
+		return nil, fmt.Errorf("读取 SQLite 表 %s 定义: %w", table, err)
+	}
+	for _, token := range ddlTokens.FindAllString(ddl, -1) {
+		if strings.EqualFold(token, "AUTOINCREMENT") {
+			rows = append(rows, "AUTOINCREMENT")
+			break
+		}
+	}
+	return rows, nil
 }
 
 func requireInit(err error) {

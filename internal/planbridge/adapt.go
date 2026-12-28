@@ -771,22 +771,23 @@ type responseSummary struct {
 }
 
 type eventEnvelope struct {
-	Type         string          `json:"type"`
-	Refusal      string          `json:"refusal"`
-	Delta        string          `json:"delta"`
-	Text         string          `json:"text"`
-	ItemID       string          `json:"item_id"`
-	CallID       string          `json:"call_id"`
-	OutputIndex  *int            `json:"output_index"`
-	ContentIndex *int            `json:"content_index"`
-	SummaryIndex *int            `json:"summary_index"`
-	Name         string          `json:"name"`
-	Arguments    string          `json:"arguments"`
-	Item         json.RawMessage `json:"item"`
-	Response     json.RawMessage `json:"response"`
-	Usage        json.RawMessage `json:"usage"`
-	Code         string          `json:"code"`
-	Message      string          `json:"message"`
+	Details      *incompleteDetails `json:"incomplete_details"`
+	Type         string             `json:"type"`
+	Refusal      string             `json:"refusal"`
+	Delta        string             `json:"delta"`
+	Text         string             `json:"text"`
+	ItemID       string             `json:"item_id"`
+	CallID       string             `json:"call_id"`
+	OutputIndex  *int               `json:"output_index"`
+	ContentIndex *int               `json:"content_index"`
+	SummaryIndex *int               `json:"summary_index"`
+	Name         string             `json:"name"`
+	Arguments    string             `json:"arguments"`
+	Item         json.RawMessage    `json:"item"`
+	Response     json.RawMessage    `json:"response"`
+	Usage        json.RawMessage    `json:"usage"`
+	Code         string             `json:"code"`
+	Message      string             `json:"message"`
 }
 
 type chatChunk struct {
@@ -1322,6 +1323,9 @@ func (a *adapter) handleResponse(kind terminalKind, env *eventEnvelope) error {
 	if a.usage == nil {
 		a.usage = decodeUsage(env.Usage)
 	}
+	if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason == "" {
+		resp.IncompleteDetails = env.Details
+	}
 	return a.finish(kind, &resp, env.Response)
 }
 
@@ -1330,7 +1334,8 @@ func (a *adapter) finish(kind terminalKind, resp *responseObject, raw json.RawMe
 		a.created = time.Now().Unix()
 	}
 	hasResponse := rawPresent(raw)
-	incomplete := resp.Status == "incomplete" || kind == terminalIncomplete && (a.mode == chatStream || !hasResponse)
+	// 终态由事件和响应共同判定。上游可以省略 response.status。
+	incomplete := kind == terminalIncomplete
 	var err error
 	switch {
 	case a.mode == chatStream:

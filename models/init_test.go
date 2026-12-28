@@ -118,6 +118,20 @@ func TestInitRejectsIncompatibleDatabaseBeforeWAL(t *testing.T) {
 	Init(t.Context(), DBPath)
 }
 
+func TestInitRequiresMonotonicChatIOIDs(t *testing.T) {
+	db := openTestDB(t)
+	var ddl []string
+	mustDB(t, db.Raw(`SELECT sql FROM sqlite_schema WHERE tbl_name='chat_ios' AND sql IS NOT NULL ORDER BY type DESC`).Scan(&ddl).Error)
+	execFixture(t, db, "DROP TABLE chat_ios")
+	for _, stmt := range ddl {
+		// 保留列、主键和索引；注释中的关键字不能决定自增语义。
+		execFixture(t, db, strings.Replace(stmt, "AUTOINCREMENT", "/* AUTOINCREMENT */", 1))
+	}
+	if err := prepareSchema(db); err == nil || !strings.Contains(err.Error(), "chat_ios") {
+		t.Fatalf("应拒绝可复用 ID 的 chat_ios：%v", err)
+	}
+}
+
 func TestHotPathIndexes(t *testing.T) {
 	db := openTestDB(t)
 	check := func(name, query string, columns ...string) {

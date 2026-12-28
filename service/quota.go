@@ -115,14 +115,18 @@ func BuildSummary(results []SourceResult) QuotaSummary {
 }
 
 type QuotaStore struct {
-	path  string
-	mu    sync.Mutex
-	cache map[string]cachedResult
+	path string
+	// 串行化配置的读改写和缓存失效。上游取数期间不持锁。
+	mu          sync.Mutex
+	cache       map[string]cachedResult
+	sequence    uint64
+	invalidated uint64
 }
 
 type cachedResult struct {
-	ts   time.Time
-	data SourceResult
+	ts       time.Time
+	data     SourceResult
+	sequence uint64
 }
 
 func NewQuotaStore(path string) *QuotaStore {
@@ -146,11 +150,11 @@ func (s *QuotaStore) SafeConfig() (*quota.Config, error) {
 	return quota.MaskConfig(cfg), nil
 }
 
-func (s *QuotaStore) persist(cfg *quota.Config, id string) error {
+func (s *QuotaStore) persistLocked(cfg *quota.Config, id string) error {
 	if err := quota.SaveConfig(s.path, cfg); err != nil {
 		return err
 	}
-	s.Invalidate(id)
+	s.invalidateLocked(id)
 	return nil
 }
 
@@ -158,7 +162,9 @@ func (s *QuotaStore) Save(cfg *quota.Config) error {
 	if err := quota.ValidateConfig(cfg); err != nil {
 		return err
 	}
-	return s.persist(cfg, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.persistLocked(cfg, "")
 }
 
 // 传 0 表示用默认值（归一层会填上），因此这里只拒绝负数与越界。
@@ -169,13 +175,15 @@ func (s *QuotaStore) UpdateConfig(refreshInterval int, warningAt float64) (*quot
 	if warningAt < 0 || warningAt > 100 {
 		return nil, fmt.Errorf("告警阈值应在 0 到 100 之间")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cfg, err := s.Load()
 	if err != nil {
 		return nil, err
 	}
 	cfg.RefreshInterval = refreshInterval
 	cfg.WarningAt = warningAt
-	if err := s.persist(cfg, ""); err != nil {
+	if err := s.persistLocked(cfg, ""); err != nil {
 		return nil, err
 	}
 	return quota.MaskConfig(cfg), nil
@@ -185,6 +193,11 @@ func (s *QuotaStore) UpdateConfig(refreshInterval int, warningAt float64) (*quot
 func (s *QuotaStore) Invalidate(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateLocked(id)
+}
+
+func (s *QuotaStore) invalidateLocked(id string) {
+	s.invalidated = s.sequence
 	if id == "" {
 		clear(s.cache)
 		return
@@ -207,6 +220,8 @@ func savedSource(cfg *quota.Config, id string) *quota.Source {
 
 // 先归一 id，再回填密钥和落盘。空 id 在 Invalidate 中表示清空全部。
 func (s *QuotaStore) UpsertSource(incoming quota.Source, isNew bool) (quota.Source, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cfg, err := s.Load()
 	if err != nil {
 		return quota.Source{}, err
@@ -232,13 +247,15 @@ func (s *QuotaStore) UpsertSource(incoming quota.Source, isNew bool) (quota.Sour
 	} else {
 		cfg.Sources = append(cfg.Sources, merged)
 	}
-	if err := s.persist(cfg, merged.ID); err != nil {
+	if err := s.persistLocked(cfg, merged.ID); err != nil {
 		return quota.Source{}, err
 	}
 	return quota.MaskSource(merged), nil
 }
 
 func (s *QuotaStore) RemoveSource(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cfg, err := s.Load()
 	if err != nil {
 		return false, err
@@ -250,7 +267,7 @@ func (s *QuotaStore) RemoveSource(id string) (bool, error) {
 	if len(cfg.Sources) == before {
 		return false, nil
 	}
-	err = s.persist(cfg, id)
+	err = s.persistLocked(cfg, id)
 	return err == nil, err
 }
 
@@ -266,7 +283,11 @@ func (s *QuotaStore) RunAll(ctx context.Context, force bool, ids []string) (*Run
 }
 
 func (s *QuotaStore) collect(ctx context.Context, force bool, ids []string) (*RunAllResult, error) {
+	s.mu.Lock()
 	cfg, err := s.Load()
+	s.sequence++
+	seq := s.sequence
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +309,7 @@ func (s *QuotaStore) collect(ctx context.Context, force bool, ids []string) (*Ru
 				return
 			}
 			res, _ := s.runSource(ctx, src, cfg.WarningAt)
-			s.store(src.ID, res)
+			s.store(seq, res)
 			results[i] = res
 		})
 	}
@@ -315,13 +336,17 @@ func (s *QuotaStore) cached(id string, ttl time.Duration, now time.Time, force b
 	return hit.data, true
 }
 
-func (s *QuotaStore) store(id string, res SourceResult) {
+func (s *QuotaStore) store(seq uint64, res SourceResult) {
 	if !res.OK {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cache[id] = cachedResult{ts: time.Now(), data: res}
+	// 旧配置的结果和晚于新一轮成功刷新才返回的结果都不能回写。
+	if seq <= s.invalidated || seq < s.cache[res.ID].sequence {
+		return
+	}
+	s.cache[res.ID] = cachedResult{ts: time.Now(), data: res, sequence: seq}
 }
 
 // RefreshSource 先强刷单源，再按当前配置汇总。失败不覆盖旧值：有效则命中，否则重试。
