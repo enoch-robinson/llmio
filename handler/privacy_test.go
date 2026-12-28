@@ -20,6 +20,7 @@ import (
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"golang.org/x/time/rate"
 )
 
 func privacyRouter(auth ...gin.HandlerFunc) *gin.Engine {
@@ -107,7 +108,11 @@ func setupPrivacyScope(t *testing.T, url, scope string, mode testDBMode) privacy
 	requireNoError(t, os.WriteFile(key, bytes.Repeat([]byte{8}, 32), 0600))
 	t.Setenv("LLMIO_PRIVACY_KEY_FILE", key)
 	requireNoError(t, service.InitPrivacy(db, true))
+	// 每个用例独立计算试算额度，避免快速连续执行时互相触发 429。
+	previous := previewLimit
+	previewLimit = rate.NewLimiter(previous.Limit(), previous.Burst())
 	t.Cleanup(func() {
+		previewLimit = previous
 		// Wait for the producer before flushing the writer. The usage reader
 		// can still be preparing a row when the HTTP handler has returned.
 		waitPrivacyRelease(t)
