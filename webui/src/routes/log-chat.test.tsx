@@ -39,6 +39,50 @@ it("展开消息后可以在结构化内容和原始 JSON 之间切换", async (
   expect(getChatIO).toHaveBeenCalledTimes(1)
 })
 
+it.each([true, false])("用量保留总数与嵌套的缓存、推理计数，流式：%s", async (stream) => {
+  const user = userEvent.setup()
+  const usage = {
+    prompt_tokens: 100,
+    prompt_tokens_details: {
+      cached_tokens: 12, cache_write_tokens: 8,
+      cache_write_tokens_details: { ttl_30m_tokens: 8, ttl_12h_tokens: 0 },
+    },
+    completion_tokens_details: { reasoning_tokens: 7 },
+  }
+  const body = JSON.stringify({ choices: [], usage })
+  vi.mocked(getChatIO).mockResolvedValueOnce(io(stream ? { OfStringArray: [body] } : { OfString: body }))
+  renderPage()
+  await user.click(await screen.findByRole("button", { name: "用量" }))
+  const table = screen.getByRole("table")
+  expect(table).toHaveTextContent("prompt_tokens100")
+  expect(table).toHaveTextContent("prompt_tokens_details.cached_tokens12")
+  expect(table).toHaveTextContent("prompt_tokens_details.cache_write_tokens8")
+  expect(table).toHaveTextContent("cache_write_tokens_details.ttl_30m_tokens8")
+  expect(table).toHaveTextContent("cache_write_tokens_details.ttl_12h_tokens0")
+  expect(table).toHaveTextContent("completion_tokens_details.reasoning_tokens7")
+})
+
+it("用量区分异常计数和零值，不展开诊断载荷或输出字符串", async () => {
+  const user = userEvent.setup()
+  const usage = {
+    input_tokens: 100,
+    input_tokens_details: {
+      cached_tokens: 0, cache_write_tokens: "SECRET_COUNT",
+      cache_write_tokens_details: { ttl_30m_tokens: -1, ttl_12h_tokens: false },
+      cache_diagnostic: { session_policy: "SECRET_POLICY", SECRET_EXTRA: 42 },
+    },
+  }
+  vi.mocked(getChatIO).mockResolvedValueOnce(io({ Style: "openai-res", OfString: JSON.stringify({ output: [], usage }) }))
+  renderPage()
+  await user.click(await screen.findByRole("button", { name: "用量" }))
+  const table = screen.getByRole("table")
+  expect(table).toHaveTextContent("input_tokens_details.cached_tokens0")
+  expect(table).toHaveTextContent("cache_write_tokens异常")
+  expect(table).toHaveTextContent("ttl_30m_tokens异常")
+  expect(table).toHaveTextContent("ttl_12h_tokens异常")
+  expect(table).not.toHaveTextContent(/SECRET_|cache_diagnostic/)
+})
+
 it("无效 ID 不取数", async () => {
   renderPage("bad")
   expect(await screen.findByText("无效的日志 ID")).toBeVisible()

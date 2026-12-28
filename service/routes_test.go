@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -22,6 +23,30 @@ func TestRouteWeightAndCacheInvalidation(t *testing.T) {
 	}
 	if got := routeGeneration.Load() - before; got != 1 {
 		t.Errorf("expected only successful create to invalidate, got %d invalidations", got)
+	}
+}
+
+func TestUpdateRouteCacheSessionPolicy(t *testing.T) {
+	db := setupChatGPTSetupDB(t)
+	first := seedSetupProvider(t, db, "first", consts.StyleChatGPT)
+	second := seedSetupProvider(t, db, "second", consts.StyleChatGPT)
+	ordinary := seedSetupProvider(t, db, "ordinary", consts.StyleOpenAI)
+	route := models.ModelWithProvider{ProviderID: first.ID, TierPolicy: "fast", CacheSessionPolicy: "affinity"}
+	requireNoError(t, CreateRoute(t.Context(), &route))
+	requireNoError(t, UpdateRoute(t.Context(), route.ID, models.ModelWithProvider{ProviderID: second.ID}))
+	before := routeGeneration.Load()
+	for _, update := range []models.ModelWithProvider{
+		{CacheSessionPolicy: "invalid"},
+		{ProviderID: ordinary.ID, CacheSessionPolicy: "affinity"},
+	} {
+		if err := UpdateRoute(t.Context(), route.ID, update); err != ErrInvalidCacheSessionPolicy {
+			t.Fatalf("policy %q: %v", update.CacheSessionPolicy, err)
+		}
+	}
+	var saved models.ModelWithProvider
+	requireNoError(t, db.First(&saved, route.ID).Error)
+	if saved.ProviderID != second.ID || saved.TierPolicy != "fast" || saved.CacheSessionPolicy != "affinity" || routeGeneration.Load() != before {
+		t.Fatal("failed update changed route or invalidated cache")
 	}
 }
 

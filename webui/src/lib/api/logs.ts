@@ -34,7 +34,7 @@ export interface ChatLog {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
-  prompt_tokens_details: PromptTokensDetails;
+  prompt_tokens_details?: PromptTokensDetails;
   key_name: string;
   input_price: number;
   cache_read_price: number;
@@ -43,8 +43,22 @@ export interface ChatLog {
 }
 
 export interface PromptTokensDetails {
-  cached_tokens: number;
+  cached_tokens?: number;
+  cache_write_tokens?: number;
+  cache_write_tokens_details?: {
+    ttl_30m_tokens?: number;
+    ttl_12h_tokens?: number;
+  };
   cache_unreported?: boolean;
+  cache_diagnostic?: {
+    session_policy: "passthrough" | "affinity";
+    key_present: boolean;
+    upstream_key_present: boolean;
+    session_header_applied: boolean;
+    cache_mode: "implicit" | "explicit" | "unknown";
+    explicit_breakpoints: number;
+    skip_reason?: "protected" | "missing_key" | "invalid_key";
+  };
 }
 
 export interface ChatIO {

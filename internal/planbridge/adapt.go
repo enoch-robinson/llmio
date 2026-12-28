@@ -97,12 +97,14 @@ func AdaptWithObserver(body io.ReadCloser, chat, stream, includeUsage bool, obse
 // AggregateUsage preserves the counters observed at the subscription boundary,
 // even when the downstream client did not request a usage chunk.
 type AggregateUsage struct {
-	InputTokens     int64
-	OutputTokens    int64
-	TotalTokens     int64
-	CachedTokens    int64
-	CacheUnreported bool
-	ReasoningTokens int64
+	InputTokens             int64
+	OutputTokens            int64
+	TotalTokens             int64
+	CachedTokens            int64
+	CacheUnreported         bool
+	CacheWriteTokens        *int64
+	CacheWriteTokensDetails *CacheWriteTokensDetails
+	ReasoningTokens         int64
 }
 
 // AggregateError is the explicit error returned for a failed non-stream
@@ -133,10 +135,14 @@ func aggregateUsageFrom(u *responseUsage) *AggregateUsage {
 		OutputTokens: u.OutputTokens,
 		TotalTokens:  total,
 	}
-	if d := u.InputTokensDetails; d != nil && d.CachedTokens != nil {
-		out.CachedTokens = *d.CachedTokens
-	} else {
-		out.CacheUnreported = true
+	out.CacheUnreported = true
+	if d := u.InputTokensDetails; d != nil {
+		if d.CachedTokens != nil {
+			out.CachedTokens = *d.CachedTokens
+			out.CacheUnreported = false
+		}
+		out.CacheWriteTokens = d.CacheWriteTokens
+		out.CacheWriteTokensDetails = d.CacheWriteTokensDetails
 	}
 	if u.OutputTokensDetails != nil {
 		out.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
@@ -579,8 +585,55 @@ func decodeUsage(raw json.RawMessage) *responseUsage {
 	return &usage
 }
 
+type CacheWriteTokensDetails = struct {
+	TTL30mTokens *int64 `json:"ttl_30m_tokens,omitempty"`
+	TTL12hTokens *int64 `json:"ttl_12h_tokens,omitempty"`
+}
+
 type responseInputTokenDetails struct {
-	CachedTokens *int64 `json:"cached_tokens,omitempty"`
+	CachedTokens            *int64                   `json:"cached_tokens,omitempty"`
+	CacheWriteTokens        *int64                   `json:"-"`
+	CacheWriteTokensDetails *CacheWriteTokensDetails `json:"-"`
+}
+
+func cacheCounter(raw json.RawMessage) *int64 {
+	var n *int64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil || n == nil || *n < 0 {
+		return nil
+	}
+	return n
+}
+
+func (d *responseInputTokenDetails) UnmarshalJSON(data []byte) error {
+	var fields struct {
+		Cached  json.RawMessage `json:"cached_tokens"`
+		Write   json.RawMessage `json:"cache_write_tokens"`
+		Details json.RawMessage `json:"cache_write_tokens_details"`
+	}
+	if json.Unmarshal(data, &fields) != nil {
+		return nil
+	}
+	if fields.Cached != nil {
+		d.CachedTokens = cacheCounter(fields.Cached)
+	}
+	if fields.Write != nil {
+		d.CacheWriteTokens = cacheCounter(fields.Write)
+	}
+	if fields.Details == nil {
+		return nil
+	}
+	d.CacheWriteTokensDetails = nil
+	var ttl struct {
+		Short json.RawMessage `json:"ttl_30m_tokens"`
+		Long  json.RawMessage `json:"ttl_12h_tokens"`
+	}
+	if json.Unmarshal(fields.Details, &ttl) == nil {
+		short, long := cacheCounter(ttl.Short), cacheCounter(ttl.Long)
+		if short != nil || long != nil {
+			d.CacheWriteTokensDetails = &CacheWriteTokensDetails{TTL30mTokens: short, TTL12hTokens: long}
+		}
+	}
+	return nil
 }
 
 type responseOutputTokenDetails struct {
@@ -778,8 +831,9 @@ func (a *adapter) emitUsage() {
 	if u == nil {
 		return
 	}
-	if a.observer.OnUsage != nil && u.TotalTokens > 0 && u.InputTokens >= 0 && u.OutputTokens >= 0 {
-		u.CachedTokens = max(0, u.CachedTokens)
+	cacheReported := !u.CacheUnreported || u.CacheWriteTokens != nil || u.CacheWriteTokensDetails != nil
+	if a.observer.OnUsage != nil && u.InputTokens >= 0 && u.OutputTokens >= 0 &&
+		(u.TotalTokens > 0 || u.TotalTokens == 0 && cacheReported) {
 		u.ReasoningTokens = 0
 		a.observer.OnUsage(*u)
 	}

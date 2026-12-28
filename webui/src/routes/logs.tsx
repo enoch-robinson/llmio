@@ -35,7 +35,8 @@ import {
   type ChatLog,
 } from "@/lib/api"
 import { MAX_COMPARE } from "@/lib/compare"
-import { compactNumber, formatFull } from "@/lib/format"
+import { compactNumber, formatFull, formatNumber } from "@/lib/format"
+import { cacheCounts, type CacheCount } from "@/lib/log-cache"
 import {
   activeMultiCount,
   canViewChatIO,
@@ -286,18 +287,17 @@ export default function LogsPage() {
       const status = STATUS_VALUES.find((s) => s === log.Status) ?? "unknown"
       return <StatusMark status={log.Status} label={t(`common:status.${status}`)} />
     }
-    const rate = cacheRate(log)
-    if (rate === null) {
-      return (
-        <span className="text-muted-foreground">
-          {log.prompt_tokens > 0 ? t("table.cache_unreported") : "—"}
-        </span>
-      )
-    }
-    return t("table.cache_value", {
-      percent: rate.toFixed(0),
-      tokens: compactNumber(log.prompt_tokens_details?.cached_tokens ?? 0),
-    })
+    const counts = cacheCounts(log)
+    const rate = cacheRate(log, counts)
+    const display = (value: CacheCount) => typeof value === "number" ? formatNumber(value)
+      : value === "invalid" ? t("cache.invalid") : t("table.cache_unreported")
+    const hint = [`${t("cache.read")}: ${display(counts.read)}`, `${t("cache.write")}: ${display(counts.write)}`]
+    if (counts.ttl30m !== null) hint.push(`${t("cache.ttl30m")}: ${display(counts.ttl30m)}`)
+    if (counts.ttl12h !== null) hint.push(`${t("cache.ttl12h")}: ${display(counts.ttl12h)}`)
+    const summary = rate !== null && typeof counts.read === "number"
+      ? t("table.cache_value", { percent: rate.toFixed(0), tokens: compactNumber(counts.read) })
+      : counts.read === "invalid" || log.prompt_tokens > 0 ? display(counts.read) : "—"
+    return <span title={hint.join(" · ")} className={rate === null ? "text-muted-foreground" : undefined}>{summary}</span>
   }
 
   const exitAnalysisScope = () => {

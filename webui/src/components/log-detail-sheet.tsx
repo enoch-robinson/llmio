@@ -17,6 +17,8 @@ import {
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
 import { canViewChatIO } from "@/lib/logs"
+import { cacheCount, cacheFields, cacheMetadata } from "@/lib/log-cache"
+import { cacheRate } from "@/lib/logs-columns"
 import { useKeyedResource } from "@/lib/use-resource"
 import { cn, copyToClipboard } from "@/lib/utils"
 
@@ -120,7 +122,13 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
       toast.error(tCompare("diagnostic.copyFailed" as never))
     }
   }
+  const cache = cacheMetadata(log)
+  const rate = cacheRate(log, cache)
+  const prompt = cacheCount(log.prompt_tokens)
+  const regular = typeof prompt === "number" && typeof cache.read === "number" && typeof cache.write === "number"
+    ? prompt - cache.read - cache.write : null
   const cached = log.prompt_tokens_details?.cached_tokens ?? 0
+  const fields = cacheFields(cache, translate)
   const hasPricing = (log.input_price ?? 0) > 0 || (log.output_price ?? 0) > 0
   const bridged = isBridged(log)
   const subscription = log.upstream_style === "chatgpt-oauth"
@@ -223,15 +231,28 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <DetailField label={t("logs:detail.input")} value={formatNumber(log.prompt_tokens)} />
           <DetailField
-            label={t("logs:detail.cached")}
-            value={log.prompt_tokens_details?.cache_unreported
-              ? log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"
-              : formatNumber(cached)}
+            label={t("logs:cache.read")}
+            value={cache.read === "invalid" ? t("logs:cache.invalid")
+              : cache.read !== null ? formatNumber(cache.read)
+              : log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"}
           />
           <DetailField label={t("logs:detail.output")} value={formatNumber(log.completion_tokens)} />
           <DetailField label={t("logs:detail.total")} value={formatNumber(log.total_tokens)} />
+          <DetailField
+            label={translate("diagnostic.labels.cacheRate")}
+            value={rate === null ? "—" : translate("diagnostic.values.percent", { value: rate.toFixed(1) })}
+          />
+          {regular !== null && <DetailField label={t("logs:cache.regular")} value={formatNumber(regular)} />}
         </div>
       </Section>
+
+      {fields.length > 0 && (
+        <Section title={t("logs:cache.title")}>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {fields.map(([label, value]) => <DetailField key={label} label={label} value={value} />)}
+          </div>
+        </Section>
+      )}
 
       <Section title={t("logs:detail.billing")}>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

@@ -14,6 +14,7 @@ import (
 type subscriptionOutcome struct {
 	incomplete string
 	usage      *models.Usage
+	cache      *models.CacheDiagnostic
 	failure    error
 	requested  string
 	actual     string
@@ -31,6 +32,7 @@ func (b *BridgeNotes) tierContext(ctx context.Context, tier string, fallback boo
 		b.subscription.requested = tier
 	}
 	b.subscription.fallback = fallback
+	b.subscription.cache = nil
 	b.mu.Unlock()
 	return chatgpt.WithTier(ctx, tier, fallback, func(actual string) {
 		b.mu.Lock()
@@ -72,7 +74,10 @@ func (s subscriptionOutcome) tierNotes(notes string) string {
 func subscriptionUsage(u planbridge.AggregateUsage) models.Usage {
 	return models.Usage{
 		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens,
-		PromptTokensDetails: models.PromptTokensDetails{CachedTokens: u.CachedTokens, CacheUnreported: u.CacheUnreported},
+		PromptTokensDetails: models.PromptTokensDetails{
+			CachedTokens: u.CachedTokens, CacheUnreported: u.CacheUnreported,
+			CacheWriteTokens: u.CacheWriteTokens, CacheWriteTokensDetails: u.CacheWriteTokensDetails,
+		},
 	}
 }
 
@@ -100,6 +105,15 @@ func (b *BridgeNotes) subscriptionContext(ctx context.Context, includeUsage bool
 	})
 }
 
+func (b *BridgeNotes) recordCache(d models.CacheDiagnostic) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.subscription.cache = &d
+}
+
 func (b *BridgeNotes) subscriptionResult() subscriptionOutcome {
 	if b == nil {
 		return subscriptionOutcome{}
@@ -113,5 +127,8 @@ func (s subscriptionOutcome) meter(log *models.ChatLog, start time.Time) {
 	if s.usage != nil {
 		log.Usage = *s.usage
 		log.Tps = float64(log.CompletionTokens) / time.Since(start).Seconds()
+	}
+	if s.cache != nil {
+		log.PromptTokensDetails.CacheDiagnostic = s.cache
 	}
 }

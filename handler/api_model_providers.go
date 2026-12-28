@@ -82,7 +82,7 @@ func CreateModelProvider(c *gin.Context) {
 		return
 	}
 	route, err := service.RouteForm(req).Create(c.Request.Context())
-	if err == service.ErrInvalidTierPolicy || err == service.ErrInvalidRouteWeight {
+	if err == service.ErrInvalidTierPolicy || err == service.ErrInvalidCacheSessionPolicy || err == service.ErrInvalidRouteWeight {
 		common.BadRequest(c, err.Error())
 		return
 	}
@@ -99,7 +99,7 @@ func UpdateModelProvider(c *gin.Context) {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrInvalidTierPolicy, service.ErrInvalidRouteWeight:
+		case service.ErrBoundRoute, service.ErrInvalidTierPolicy, service.ErrInvalidCacheSessionPolicy, service.ErrInvalidRouteWeight:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())

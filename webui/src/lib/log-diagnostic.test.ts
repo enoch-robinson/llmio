@@ -40,6 +40,56 @@ function expectPrivate(data: unknown, markdown: string, ids: string[]) {
 }
 
 describe("log diagnostic · single log", () => {
+  it.each([undefined, {}, { cached_tokens: -1 }, { cached_tokens: 101 }, { cached_tokens: "SECRET_COUNT" }])(
+    "never reports missing or invalid reads as misses: %j", (details) => {
+      const row = log({ prompt_tokens: 100, prompt_tokens_details: details as ChatLog["prompt_tokens_details"] })
+      const data = buildLogDiagnostic(row)
+      expect(data.sample.cachedTokens).toBeNull()
+      expect(data.sample.cacheHitRate).toBeNull()
+      expect(data.issues).not.toContainEqual({ code: "cacheMiss" })
+    }
+  )
+
+  it("does not derive a hit rate from conflicting read and write counts", () => {
+    const data = buildLogDiagnostic(log({ prompt_tokens: 100, prompt_tokens_details: {
+      cached_tokens: 65, cache_write_tokens: 36,
+    } }))
+    expect(data.sample.cacheHitRate).toBeNull()
+    expectText(renderLogDiagnosticMarkdown(data, t), ["Cached tokens: Invalid", "Cache write: Invalid"])
+  })
+
+  it.each([
+    [101, undefined, undefined, "invalid", null, null],
+    [40, 20, 19, "invalid", "invalid", "invalid"],
+    [40, 20, 21, "invalid", "invalid", "invalid"],
+    [40, 41, undefined, "invalid", "invalid", null],
+    [40, undefined, 0, 40, null, 0],
+    [40, 20, 20, 40, 20, 20],
+    [undefined, 20, 20, null, 20, 20],
+    [undefined, 60, 41, null, "invalid", "invalid"],
+  ] as const)("checks reported write %s against TTLs %s and %s without filling gaps", (write, short, long, expectedWrite, ttl30m, ttl12h) => {
+    const sample = sanitizeLogMetadata(log({ prompt_tokens: 100, prompt_tokens_details: {
+      cache_write_tokens: write, cache_write_tokens_details: { ttl_30m_tokens: short, ttl_12h_tokens: long },
+    } }))
+    expect(sample.cache).toMatchObject({ read: null, write: expectedWrite, ttl30m, ttl12h })
+  })
+
+  it("rejects extra fields, invalid enums and coerced cache counts before rendering", () => {
+    const details = {
+      cached_tokens: 4, cache_write_tokens: "SECRET_COUNT",
+      cache_write_tokens_details: { ttl_30m_tokens: -1, ttl_12h_tokens: 9, extra: "SECRET_TTL" },
+      cache_diagnostic: {
+        session_policy: "SECRET_POLICY", key_present: "SECRET_BOOL", upstream_key_present: false,
+        session_header_applied: 1, cache_mode: "constructor", explicit_breakpoints: 1.5,
+        skip_reason: "SECRET_REASON", key: "SECRET_KEY",
+      },
+    }
+    const data = buildLogDiagnostic(log({ prompt_tokens: 100, prompt_tokens_details: details as unknown as ChatLog["prompt_tokens_details"] }))
+    const markdown = renderLogDiagnosticMarkdown(data, t)
+    expectPrivate(data, markdown, ["constructor"])
+    expectText(markdown, ["Cache write: Invalid", "30 min write: Invalid", "12 h write: 9", "Explicit breakpoints: Invalid"])
+  })
+
   it("keeps only whitelisted numbers/status and picks the most recent matching success peer", () => {
     const failed = log()
     const recentPeer = privateLog({

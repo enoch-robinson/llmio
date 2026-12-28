@@ -206,6 +206,12 @@
       "fast_hint": "Reject requests that explicitly ask for Standard. Fast may use more subscription quota.",
       "fallback": "Retry once on Standard if the upstream explicitly rejects Fast"
     },
+    "cache_session": {
+      "label": "ChatGPT cache session policy",
+      "passthrough": "Pass through (default)",
+      "affinity": "Enhance session affinity",
+      "hint": "Enhanced affinity uses only a valid cache key already in the request to signal session affinity upstream. Cache hits are not guaranteed."
+    },
     "add_title": "Add Association",
     "edit_title": "Edit Association",
     "model_label": "Model",

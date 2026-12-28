@@ -13,28 +13,30 @@ import (
 )
 
 var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback setting")
+var ErrInvalidCacheSessionPolicy = errors.New("invalid cache_session_policy: use passthrough or affinity (ChatGPT OAuth only)")
 var ErrBoundRoute = errors.New("update the privacy policy before moving this association")
 var ErrInvalidRouteWeight = errors.New("weight must be greater than 0")
 
 type RouteForm struct {
-	ModelID          uint              `json:"model_id"`
-	ProviderModel    string            `json:"provider_name"`
-	ProviderID       uint              `json:"provider_id"`
-	ToolCall         bool              `json:"tool_call"`
-	StructuredOutput bool              `json:"structured_output"`
-	Image            bool              `json:"image"`
-	WithHeader       bool              `json:"with_header"`
-	Backup           bool              `json:"backup"`
-	TierPolicy       json.RawMessage   `json:"tier_policy,omitempty"`
-	FastFallback     json.RawMessage   `json:"fast_fallback,omitempty"`
-	CustomerHeaders  map[string]string `json:"customer_headers"`
-	ExtraBody        map[string]any    `json:"extra_body"`
-	Weight           json.RawMessage   `json:"weight,omitempty"`
-	InputPrice       float64           `json:"input_price"`
-	CacheReadPrice   float64           `json:"cache_read_price"`
-	OutputPrice      float64           `json:"output_price"`
-	Currency         string            `json:"currency"`
-	Peak             *models.PeakTerms `json:"peak"`
+	ModelID            uint              `json:"model_id"`
+	ProviderModel      string            `json:"provider_name"`
+	ProviderID         uint              `json:"provider_id"`
+	ToolCall           bool              `json:"tool_call"`
+	StructuredOutput   bool              `json:"structured_output"`
+	Image              bool              `json:"image"`
+	WithHeader         bool              `json:"with_header"`
+	Backup             bool              `json:"backup"`
+	TierPolicy         json.RawMessage   `json:"tier_policy,omitempty"`
+	FastFallback       json.RawMessage   `json:"fast_fallback,omitempty"`
+	CacheSessionPolicy json.RawMessage   `json:"cache_session_policy,omitempty"`
+	CustomerHeaders    map[string]string `json:"customer_headers"`
+	ExtraBody          map[string]any    `json:"extra_body"`
+	Weight             json.RawMessage   `json:"weight,omitempty"`
+	InputPrice         float64           `json:"input_price"`
+	CacheReadPrice     float64           `json:"cache_read_price"`
+	OutputPrice        float64           `json:"output_price"`
+	Currency           string            `json:"currency"`
+	Peak               *models.PeakTerms `json:"peak"`
 }
 
 func (r RouteForm) fields() *models.ModelWithProvider {
@@ -72,7 +74,17 @@ func (r RouteForm) newRoute(policy string, fallback bool, weight int) *models.Mo
 	return route
 }
 
-// Legacy clients omit both fields. Only "" and false explicitly reset them, never JSON null.
+func (r RouteForm) cacheSessionPolicy() (string, error) {
+	if r.CacheSessionPolicy == nil {
+		return "", nil
+	}
+	var policy *string
+	if json.Unmarshal(r.CacheSessionPolicy, &policy) != nil || policy == nil {
+		return "", ErrInvalidCacheSessionPolicy
+	}
+	return cmp.Or(*policy, "passthrough"), nil
+}
+
 func (r RouteForm) decode() (*string, *bool, int, error) {
 	var policy *string
 	var fallback *bool
@@ -95,6 +107,10 @@ func (r RouteForm) Create(ctx context.Context) (*models.ModelWithProvider, error
 		return nil, err
 	}
 	route := r.newRoute(lo.FromPtr(policy), lo.FromPtr(fallback), weight)
+	route.CacheSessionPolicy, err = r.cacheSessionPolicy()
+	if err != nil {
+		return nil, err
+	}
 	return route, CreateRoute(ctx, route)
 }
 
@@ -105,6 +121,10 @@ func (r RouteForm) Replace(ctx context.Context, id uint) error {
 	}
 	route := r.fields()
 	route.Weight = weight
+	route.CacheSessionPolicy, err = r.cacheSessionPolicy()
+	if err != nil {
+		return err
+	}
 	return ReplaceRouteWithTier(ctx, id, *route, policy, fallback)
 }
 
@@ -114,17 +134,22 @@ func validRouteWeight(weight int) bool {
 	return weight > 0
 }
 
-func validateRouteTier(tx *gorm.DB, providerID uint, policy string, fallback bool) error {
-	switch policy {
+func validateRoutePolicies(tx *gorm.DB, providerID uint, route *models.ModelWithProvider) error {
+	switch route.CacheSessionPolicy {
+	case "", "passthrough", "affinity":
+	default:
+		return ErrInvalidCacheSessionPolicy
+	}
+	switch route.TierPolicy {
 	case "", "client", "prefer_fast", "fast":
 	case "standard":
-		if fallback {
+		if route.FastFallback {
 			return ErrInvalidTierPolicy
 		}
 	default:
 		return ErrInvalidTierPolicy
 	}
-	if policy == "" && !fallback {
+	if route.TierPolicy == "" && !route.FastFallback && route.CacheSessionPolicy != "affinity" {
 		return nil
 	}
 	var count int64
@@ -132,6 +157,9 @@ func validateRouteTier(tx *gorm.DB, providerID uint, policy string, fallback boo
 		return err
 	}
 	if count == 0 {
+		if route.CacheSessionPolicy == "affinity" {
+			return ErrInvalidCacheSessionPolicy
+		}
 		return ErrInvalidTierPolicy
 	}
 	return nil
@@ -151,7 +179,7 @@ func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
 		return ErrInvalidRouteWeight
 	}
 	return writeRoute(ctx, func(tx *gorm.DB) error {
-		if err := validateRouteTier(tx, route.ProviderID, route.TierPolicy, route.FastFallback); err != nil {
+		if err := validateRoutePolicies(tx, route.ProviderID, route); err != nil {
 			return err
 		}
 		return tx.Create(route).Error
@@ -197,19 +225,23 @@ func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider,
 		// subscription-only fields. Reset omitted values only when leaving
 		// the subscription; still reject explicit nonempty settings below.
 		clearTier := false
-		if providerID != current.ProviderID && (current.TierPolicy != "" || current.FastFallback) {
+		if providerID != current.ProviderID && (current.TierPolicy != "" || current.FastFallback || current.CacheSessionPolicy == "affinity") {
 			var target models.Provider
 			if err := tx.Select("type").First(&target, providerID).Error; err != nil {
 				return err
 			}
 			if target.Type != consts.StyleChatGPT {
 				current.TierPolicy, current.FastFallback = "", false
+				if current.CacheSessionPolicy == "affinity" && updates.CacheSessionPolicy == "" {
+					updates.CacheSessionPolicy = "passthrough"
+				}
 				clearTier = true
 			}
 		}
 		current.TierPolicy = lo.FromPtrOr(policy, current.TierPolicy)
 		current.FastFallback = lo.FromPtrOr(fallback, current.FastFallback)
-		if err := validateRouteTier(tx, providerID, current.TierPolicy, current.FastFallback); err != nil {
+		current.CacheSessionPolicy = cmp.Or(updates.CacheSessionPolicy, current.CacheSessionPolicy)
+		if err := validateRoutePolicies(tx, providerID, &current); err != nil {
 			return err
 		}
 		if err := tx.Model(&current).Omit("tier_policy", "fast_fallback").Updates(&updates).Error; err != nil {

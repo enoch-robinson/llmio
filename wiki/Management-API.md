@@ -187,6 +187,8 @@ curl -X POST http://localhost:7070/api/models \
 
 `GET /api/model-providers/metadata` 是只读建议。`matched` 表示匹配到模型，并不意味着可直接采用报价。`price_reference_only: true` 表示价格只供参考，客户端不应自动写入；该字段为假时可省略。`source` 表示实际使用的目录，`provider_match_rule` 和 `match_rule` 分别说明提供商和模型的匹配依据。`input_price`、`cache_read_price`、`output_price` 为每百万 Token 价格，`null` 表示缺失，不能用 0 替代。`candidates` 需要用户明确采用。
 
+关联的 POST 和 PUT 可传 `cache_session_policy`，返回字段为 `CacheSessionPolicy`。默认 `passthrough`，旧空串等价；仅 ChatGPT OAuth 关联可设 `affinity`。PUT 省略时保留原值，但切换到非 ChatGPT OAuth 供应商时自动关闭 `affinity`。显式传 `""` 或 `"passthrough"` 可重置。传 `null`、非字符串、未知值或在普通供应商上显式启用 `affinity` 返回业务码 400。
+
 创建示例：
 
 ```bash

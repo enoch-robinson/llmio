@@ -752,9 +752,28 @@ it.each([
   expect(update).not.toHaveBeenCalled()
 })
 
-describe("关联表单 · ChatGPT Fast", () => {
+describe("关联表单 · ChatGPT OAuth", () => {
+  const cache = "ChatGPT 缓存会话策略"
   const tier = "ChatGPT 服务档位"
   const subscription = provider({ Type: "chatgpt-oauth" })
+
+  it("旧关联的空策略默认透传，可改为增强会话关联", async () => {
+    const form = await edit({ CacheSessionPolicy: "" }, [subscription])
+    const policy = form.getByRole("combobox", { name: cache })
+    expect(policy).toHaveTextContent("透传（默认）")
+    await user.click(policy)
+    await user.click(screen.getByRole("option", { name: "增强会话关联" }))
+    await expectUpdate(form, { cache_session_policy: "affinity" })
+  })
+
+  it("回填增强会话关联，可改回透传", async () => {
+    const form = await edit({ CacheSessionPolicy: "affinity" }, [subscription])
+    const policy = form.getByRole("combobox", { name: cache })
+    expect(policy).toHaveTextContent("增强会话关联")
+    await user.click(policy)
+    await user.click(screen.getByRole("option", { name: "透传（默认）" }))
+    await expectUpdate(form, { cache_session_policy: "passthrough" })
+  })
 
   it("回填策略与降级，仅标准时清除降级", async () => {
     const form = await edit({ TierPolicy: "prefer_fast", FastFallback: true }, [subscription])
@@ -764,26 +783,29 @@ describe("关联表单 · ChatGPT Fast", () => {
     await user.click(policy)
     await user.click(screen.getByRole("option", { name: "仅标准" }))
     absent(form.queryByText(/上游明确拒绝/))
-    await expectUpdate(form, { tier_policy: "standard", fast_fallback: false })
+    await expectUpdate(form, { tier_policy: "standard", fast_fallback: false, cache_session_policy: "passthrough" })
   })
 
   it("订阅转普通显式清空策略与降级", async () => {
     update.mockResolvedValue(association({ ProviderID: 12 }))
-    const form = await edit({ TierPolicy: "fast", FastFallback: true }, [subscription, provider({ ID: 12, Name: "prov-b" })])
+    const form = await edit({ TierPolicy: "fast", FastFallback: true, CacheSessionPolicy: "affinity" }, [subscription, provider({ ID: 12, Name: "prov-b" })])
     expect(form.getByRole("combobox", { name: tier })).toHaveTextContent("强制 Fast")
     await user.click(form.getByRole("combobox", { name: "提供商" }))
     await user.click(screen.getByRole("option", { name: "prov-b" }))
     absent(form.queryByText(tier))
+    absent(form.queryByText(cache))
     change(upstream(form), "regular")
-    await expectUpdate(form, { provider_id: 12, tier_policy: "", fast_fallback: false })
+    await expectUpdate(form, { provider_id: 12, tier_policy: "", fast_fallback: false, cache_session_policy: "" })
   })
 
-  it("普通关联不显示或发送档位", async () => {
+  it("普通关联不显示或发送订阅策略", async () => {
     const form = await edit({})
+    absent(form.queryByText(cache))
     absent(form.queryByText(tier))
     const payload = await save(form)
     expect(payload).not.toHaveProperty("tier_policy")
     expect(payload).not.toHaveProperty("fast_fallback")
+    expect(payload).not.toHaveProperty("cache_session_policy")
   })
 })
 

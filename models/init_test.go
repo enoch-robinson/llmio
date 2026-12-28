@@ -84,6 +84,27 @@ func TestInitReopensCurrentDatabase(t *testing.T) {
 	}
 }
 
+func TestInitCacheSessionPolicySchema(t *testing.T) {
+	db := openTestDB(t)
+	route := ModelWithProvider{ProviderModel: "existing"}
+	mustDB(t, db.Create(&route).Error)
+	if route.CacheSessionPolicy != "passthrough" {
+		t.Fatalf("new route default: %q", route.CacheSessionPolicy)
+	}
+	execFixture(t, db, `ALTER TABLE model_with_providers DROP COLUMN cache_session_policy`)
+	if err := prepareSchema(db); err == nil || !strings.Contains(err.Error(), "model_with_providers") {
+		t.Fatalf("missing cache_session_policy: %v", err)
+	}
+	execFixture(t, db, `ALTER TABLE model_with_providers ADD COLUMN cache_session_policy TEXT NOT NULL DEFAULT "passthrough"`)
+	closeTestDB(db)
+	Init(t.Context(), DBPath)
+	var saved ModelWithProvider
+	mustDB(t, DB.First(&saved, route.ID).Error)
+	if saved.ProviderModel != "existing" || saved.CacheSessionPolicy != "passthrough" {
+		t.Fatalf("reopened route: %q policy=%q", saved.ProviderModel, saved.CacheSessionPolicy)
+	}
+}
+
 func TestStorageRebuildMode(t *testing.T) {
 	for _, value := range []string{"", "auto", "true", "yes", "ON", "1", "enable", "auto ", "off", "on"} {
 		t.Setenv(StorageRebuildEnv, value)

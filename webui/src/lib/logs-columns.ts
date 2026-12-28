@@ -1,4 +1,5 @@
 import type { ChatLog } from "@/lib/api"
+import { cacheCounts } from "@/lib/log-cache"
 import { formatBytes, formatCost, formatDurationNs, formatFull, formatNumber, formatTps } from "@/lib/format"
 
 /**
@@ -51,10 +52,10 @@ export function computeCost(log: ChatLog): number {
 }
 
 /** 无输入或上游未上报时没有可计算的命中率，不能显示为 0%。 */
-export function cacheRate(log: ChatLog): number | null {
-  const prompt = log.prompt_tokens ?? 0
-  if (prompt <= 0 || log.prompt_tokens_details?.cache_unreported) return null
-  return ((log.prompt_tokens_details?.cached_tokens ?? 0) / prompt) * 100
+export function cacheRate(log: ChatLog, { read } = cacheCounts(log)): number | null {
+  const prompt = log.prompt_tokens
+  if (!Number.isSafeInteger(prompt) || prompt <= 0 || typeof read !== "number") return null
+  return (read / prompt) * 100
 }
 
 /**

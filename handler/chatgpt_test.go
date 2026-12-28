@@ -155,6 +155,7 @@ func TestChatGPTGateway(t *testing.T) {
 	var tiers []string
 	rejectFast := false
 	checkCache := false
+	wantAffinity := false
 	checkToolPrivacy := false
 	var failure string
 	restricted := false
@@ -201,6 +202,9 @@ func TestChatGPTGateway(t *testing.T) {
 					blocks[0].Breakpoint != nil || string(blocks[1].Breakpoint) != `{"mode":"explicit"}` {
 					t.Error("split tool result not redacted at the original cache boundary")
 				}
+			}
+			if got := req.Header.Get("session_id"); (wantAffinity && len(got) != 64) || (!wantAffinity && got != "") {
+				t.Fatal("unexpected upstream cache session header")
 			}
 			if checkCache && (!bytes.Contains(raw, []byte(`"prompt_cache_options":{"mode":"explicit"}`)) ||
 				!bytes.Contains(raw, []byte(`"prompt_cache_breakpoint":{"mode":"explicit"}`)) ||
@@ -630,6 +634,11 @@ func TestChatGPTGateway(t *testing.T) {
 	// input was cached. Check the serialized log, not just the client stream.
 	checkCache = true
 	for _, stream := range []bool{false, true} {
+		if stream {
+			requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("cache_session_policy", "affinity").Error)
+			service.InvalidateModelRouteCache()
+			wantAffinity = true
+		}
 		for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
 			field := "input"
 			if path == "/v1/chat/completions" {
@@ -646,13 +655,18 @@ func TestChatGPTGateway(t *testing.T) {
 				details string
 				missing bool
 				cached  int64
+				write   string
+				ttls    string
 			}{
-				{`{}`, true, 0},
-				{`null`, true, 0},
-				{"", true, 0},
-				{`{"cached_tokens":null}`, true, 0},
-				{`{"cached_tokens":0}`, false, 0},
-				{`{"cached_tokens":192000}`, false, 192000},
+				{`{}`, true, 0, "", ""},
+				{`null`, true, 0, "", ""},
+				{"", true, 0, "", ""},
+				{`{"cached_tokens":null}`, true, 0, "", ""},
+				{`{"cached_tokens":0}`, false, 0, "", ""},
+				{`{"cached_tokens":192000}`, false, 192000, "", ""},
+				{`{"cache_write_tokens":0}`, true, 0, "0", ""},
+				{`{"cached_tokens":192000,"cache_write_tokens":8,"cache_write_tokens_details":{"ttl_30m_tokens":8,"ttl_12h_tokens":0}}`, false, 192000, "8", `{"ttl_30m_tokens":8,"ttl_12h_tokens":0}`},
+				{`{"cached_tokens":1,"cache_write_tokens":-1,"cache_write_tokens_details":{"ttl_30m_tokens":"bad","ttl_12h_tokens":2}}`, false, 1, "", `{"ttl_12h_tokens":2}`},
 			} {
 				details := ""
 				if tc.details != "" {
@@ -663,6 +677,18 @@ func TestChatGPTGateway(t *testing.T) {
 					t.Fatalf("%s stream=%t: HTTP %d", path, stream, w.Code)
 				}
 				row := lastSubscriptionLog()
+				d := row.PromptTokensDetails.CacheDiagnostic
+				if d == nil || d.SessionHeaderApplied != wantAffinity || !d.KeyPresent || !d.UpstreamKeyPresent || d.CacheMode != "explicit" || d.ExplicitBreakpoints != 1 || (d.SessionPolicy == "affinity") != wantAffinity {
+					t.Fatalf("%s stream=%t cache diagnostic: %+v", path, stream, d)
+				}
+				encoded, err := json.Marshal(row.PromptTokensDetails)
+				var logged map[string]json.RawMessage
+				if err != nil || json.Unmarshal(encoded, &logged) != nil {
+					t.Fatalf("invalid logged details: %s (%v)", encoded, err)
+				}
+				if string(logged["cache_write_tokens"]) != tc.write || string(logged["cache_write_tokens_details"]) != tc.ttls {
+					t.Errorf("%s stream=%t upstream=%s logged=%s", path, stream, tc.details, encoded)
+				}
 				if row.PromptTokens != 200000 || row.CompletionTokens != 2006 || row.TotalTokens != 202006 ||
 					row.PromptTokensDetails.CachedTokens != tc.cached ||
 					row.PromptTokensDetails.CacheUnreported != tc.missing {
@@ -672,6 +698,7 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 	}
 	checkCache = false
+	wantAffinity = false
 	failure = ""
 	for _, usage := range []bool{false, true} {
 		payload := gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "stream": true, "stream_options": gin.H{"include_usage": usage}}
@@ -707,7 +734,7 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
 	}
 	failure = ""
-	protectedInput := gin.H{"model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243, "max_completion_tokens": 10, "max_tokens": 5}
+	protectedInput := gin.H{"prompt_cache_key": "test-prefix", "model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243, "max_completion_tokens": 10, "max_tokens": 5}
 	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
 		t.Fatalf("protected OpenCode request: %d", w.Code)
 	}
@@ -715,6 +742,9 @@ func TestChatGPTGateway(t *testing.T) {
 	var protectedLog models.ChatLog
 	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens,tier_request_default,tier_actual_unknown" {
 		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
+	}
+	if d := protectedLog.PromptTokensDetails.CacheDiagnostic; d == nil || d.SessionHeaderApplied || d.SkipReason != "protected" {
+		t.Fatalf("protected cache diagnostic: %+v", d)
 	}
 	checkToolPrivacy = true
 	left, right, _ := strings.Cut(sampleAddress, "@")
