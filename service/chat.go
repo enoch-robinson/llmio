@@ -254,93 +254,6 @@ func (m *ProvidersWithMeta) balancer(items map[uint]int) balancers.Balancer {
 	return b
 }
 
-// 线路健康和重放许可相互独立。例如含糊的 429 仍要降权，但不能再发一次。
-type chatAction uint8
-type routeAction uint8
-
-const (
-	stopChat chatAction = iota
-	rejectLocal
-	retryChat
-	sendRequest
-	forwardResponse
-)
-
-const (
-	keepRoute routeAction = iota
-	skipRoute
-	removeRoute
-	reduceRoute
-)
-
-type chatResult struct {
-	next  chatAction
-	route routeAction
-	relayFailure
-	cause        error // 记录后只保留可公开的诊断
-	direct       error // 订阅、隐私等协议要求原样返回的错误
-	subscription bool
-}
-
-func stopWith(err error) chatResult {
-	return chatResult{direct: err}
-}
-
-func retryWithoutRoute(err error) chatResult {
-	return chatResult{next: retryChat, route: removeRoute, cause: err}
-}
-
-// 同路自愈和 Fast 回退在 run 内完成。重新选路时只对 retryChat 扣预算；
-// 本地拒绝不能覆盖之前实发的失败，也不能重置上一条线路的超时归因。
-func (a *chatAttempt) advance(result chatResult) error {
-	switch result.next {
-	case rejectLocal:
-		a.local = cmp.Or(result.direct, result.cause)
-		if a.subscription && a.last.cause == nil {
-			a.last.direct = a.local
-		}
-	case retryChat:
-		result.subscription = a.subscription
-		a.last, a.local = result, nil
-		a.retry++
-	case stopChat:
-		if result.direct != nil {
-			return result.direct
-		}
-		return makeTerminalError(result.cause.Error(), result.relayFailure, true, a.plan == nil)
-	}
-	return nil
-}
-
-func (r *chatRequest) exhausted(ctx context.Context, log models.ChatLog, popErr error) error {
-	f := r.last
-	if f.direct != nil {
-		return f.direct
-	}
-	cause := f.cause
-	if popErr != nil {
-		cause = cmp.Or(cause, r.local)
-	}
-	// 错误体可能是整份上游报文，沿用 ClassifyError 的 500 字符上限。
-	var suffix string
-	if cause != nil {
-		suffix = ", last error: " + Truncate(cause.Error(), 500)
-	}
-	if log.Backup {
-		suffix += " (backup providers exhausted)"
-	}
-	msg := "All retry failed, trace ID: " + log.TraceID + suffix
-	if popErr != nil {
-		msg = fmt.Sprintf("balancer pop err: %v, traceID: %s%s", popErr, log.TraceID, suffix)
-	}
-	if popErr != nil && r.local == nil {
-		if _, err := saveFailedLog(ctx, log.Style, *r.Before, msg); err != nil {
-			slog.Error("save failed log error", "error", err)
-		}
-	}
-	return makeTerminalError(msg, f.relayFailure, cause != nil, r.plan == nil && !f.subscription)
-}
-
 type chatRequest struct {
 	*Before
 	meta     *ProvidersWithMeta
@@ -351,8 +264,8 @@ type chatRequest struct {
 	session  string
 	maxDrops int
 	retry    int
-	last     chatResult
-	local    error
+	last     chatFailure
+	local    chatFailure
 }
 
 type chatAttempt struct {
@@ -372,17 +285,9 @@ type chatAttempt struct {
 	cancel       context.CancelCauseFunc
 }
 
-func canceledChat(ctx context.Context, stage ErrStage) chatResult {
-	err := MarkStage(stage, ctx, ctx.Err())
-	if context.Cause(ctx) == privacy.Unavailable {
-		err = privacy.Unavailable
-	}
-	return chatResult{cause: err, direct: err}
-}
-
 func (r *chatRequest) checkBudget(ctx context.Context, subscription bool) error {
 	if ctx.Err() != nil {
-		return canceledChat(ctx, StageUpstreamRequest).direct
+		return cancellationError(ctx, StageUpstreamRequest)
 	}
 	_, err := r.remaining(subscription)
 	return err
@@ -403,16 +308,10 @@ func (a *chatAttempt) record(ctx context.Context, result chatResult) chatResult 
 	if result.cause == nil {
 		return result
 	}
+	result.cause = a.diagnostic(ctx, result.cause)
 	log := a.log
-	switch {
-	case a.plan == nil:
+	if a.plan == nil {
 		log.BridgeNotes = a.notes.String()
-	case context.Cause(ctx) == privacy.Unavailable:
-		result.cause = privacy.Unavailable
-	case a.meta.mixed && IsClientCancel(ctx, result.cause):
-		result.cause = errors.New(errClientCancelReason)
-	default:
-		result.cause = errors.New("protected upstream attempt failed")
 	}
 	if a.subscription {
 		log.BridgeNotes = a.notes.subscriptionResult().tierNotes(log.BridgeNotes)
@@ -442,7 +341,7 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 		transport, boundAt, err := chatgpt.Default.BindForLog(p.ID, a.log.AuthKeyID, link.ProviderModel, a.log.Style == consts.StyleOpenAI, a.Stream)
 		if err != nil {
 			if a.meta.mixed {
-				return chatResult{next: rejectLocal, route: skipRoute, direct: err}
+				return chatFailure{direct: err}.reject()
 			}
 			return stopWith(err)
 		}
@@ -534,7 +433,7 @@ func (a *chatAttempt) prepare() chatResult {
 		var notes []bridge.Note
 		raw, notes, err = a.translator.Request(raw, bridge.Options{})
 		if _, unsupported := errors.AsType[*bridge.Unsupported](err); unsupported {
-			return chatResult{next: rejectLocal, route: skipRoute, cause: fmt.Errorf("bridge request: %w", err)}
+			return chatFailure{cause: fmt.Errorf("bridge request: %w", err)}.reject()
 		}
 		a.notes.record(notes)
 		if err != nil {
@@ -555,11 +454,11 @@ func (a *chatAttempt) prepare() chatResult {
 	var dropped []string
 	a.body, dropped, a.tier, err = planbridge.PrepareWithClientTier(a.body, raw, a.link.ProviderModel, a.log.Style == consts.StyleOpenAI, a.link.TierPolicy)
 	if err != nil {
-		invalid := fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)
+		failure := chatFailure{cause: err, direct: fmt.Errorf("%w: %v", chatgpt.ErrInvalid, err)}
 		if a.meta.mixed && planbridge.TierConflict(err) {
-			return chatResult{next: rejectLocal, route: skipRoute, cause: err, direct: invalid}
+			return failure.reject()
 		}
-		return chatResult{cause: err, direct: invalid}
+		return failure.stop(keepRoute)
 	}
 	for i, field := range dropped {
 		dropped[i] = "dropped_" + field
@@ -657,47 +556,6 @@ func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Prov
 	return a.response(ctx)
 }
 
-func (a *chatAttempt) transportError(ctx context.Context, err error) chatResult {
-	denied := a.subscription && chatgpt.AdmissionDenied(err)
-	if a.plan != nil && a.subscription && (denied || errors.Is(err, errAdmissionTimeout)) {
-		a.plan.Attempts--
-	}
-	if a.meta.mixed && ctx.Err() != nil {
-		return canceledChat(ctx, StageUpstreamRequest)
-	}
-	staged := MarkStage(StageUpstreamRequest, ctx, err)
-	if !a.subscription {
-		result := retryWithoutRoute(staged)
-		result.timedOut = isTimeoutFailure(err)
-		if a.meta.mixed && !replay.DialFailed(err) {
-			result.next = stopChat
-		} else if !a.meta.mixed && IsClientCancel(ctx, err) {
-			result.route = skipRoute
-		}
-		return result
-	}
-	if a.tier == "fast" && a.link.FastFallback && errors.Is(err, chatgpt.ErrFastRejected) {
-		body, setErr := sjson.SetBytes(a.body, "service_tier", "default")
-		if setErr != nil {
-			return chatResult{cause: chatgpt.ErrInvalid, direct: chatgpt.ErrInvalid}
-		}
-		a.body, a.tier, a.fallback = body, "default", true
-		return chatResult{next: sendRequest}
-	}
-	result := chatResult{cause: staged, direct: err}
-	if !a.meta.mixed || !chatgpt.CanFailover(err) {
-		return result
-	}
-	result.next, result.route = retryChat, skipRoute
-	if denied && !a.fallback {
-		// 回退标准档时 Fast 已经实发，不能再退还选路预算。
-		result.next = rejectLocal
-	} else if errors.Is(err, chatgpt.ErrResponse) {
-		result.route = removeRoute
-	}
-	return result
-}
-
 func (a *chatAttempt) release() {
 	a.res.Body.Close()
 	a.cancel(nil)
@@ -716,32 +574,6 @@ func (a *chatAttempt) rejection(ctx context.Context) chatResult {
 	return a.rejectionDecision(status, h, body, err)
 }
 
-func (a *chatAttempt) rejectionDecision(status int, h http.Header, body []byte, err error) chatResult {
-	contentType := h.Get("Content-Type")
-	complete := err == nil && len(body) < errorBodyLimit
-	safe := !a.meta.mixed || status >= 400 && complete && replay.Rejection(status, contentType, body)
-	if healableStatus(status) && a.log.Style == consts.StyleOpenAIDecisions {
-		invalid := &DecisionInputError{Status: status, Body: body}
-		return chatResult{cause: invalid, direct: invalid}
-	}
-	if healableStatus(status) && a.maxDrops > 0 {
-		if change := a.heal(body, contentType, safe, complete); change != "" {
-			return chatResult{next: sendRequest, cause: fmt.Errorf("status: %d, body: %s (%s)", status, body, change)}
-		}
-	}
-	var result chatResult
-	if safe {
-		result = retryWithoutRoute(fmt.Errorf("status: %d, body: %s", status, body))
-	} else {
-		result.cause = fmt.Errorf("status: %d, ambiguous upstream response", status)
-	}
-	result.relayFailure = relayFailure{status: status, retryAfter: h.Get("Retry-After"), timedOut: errors.Is(err, errResponseBodyTimeout)}
-	if status == http.StatusTooManyRequests {
-		result.route = reduceRoute
-	}
-	return result
-}
-
 func (a *chatAttempt) response(ctx context.Context) chatResult {
 	res := a.res
 	if a.subscription && !a.Stream {
@@ -752,7 +584,7 @@ func (a *chatAttempt) response(ctx context.Context) chatResult {
 				a.log.Usage = subscriptionUsage(*failed.Usage)
 			}
 			reason := cmp.Or(a.notes.subscriptionResult().failure, chatgpt.ErrResponse)
-			return chatResult{cause: MarkStage(StageResponseStream, ctx, reason), direct: reason}
+			return chatFailure{cause: MarkStage(StageResponseStream, ctx, reason), direct: reason}.stop(keepRoute)
 		}
 		res.Body = body
 	}
@@ -766,7 +598,7 @@ func (a *chatAttempt) response(ctx context.Context) chatResult {
 		if matched, sample := matchProviderBodyError(string(head), matcher); matched || err != nil {
 			a.release()
 			if a.meta.mixed && (!complete || !replay.Rejection(res.StatusCode, contentType, head)) {
-				return chatResult{route: removeRoute, cause: errors.New("ambiguous upstream response during provider error check")}
+				return chatFailure{cause: errors.New("ambiguous upstream response during provider error check")}.stop(removeRoute)
 			}
 			if err != nil {
 				return retryWithoutRoute(fmt.Errorf("read body failed: %w", err))
@@ -788,10 +620,10 @@ func (a *chatAttempt) response(ctx context.Context) chatResult {
 			}
 			wrapped := fmt.Errorf("bridge response: %w", err)
 			if errors.Is(err, bridge.ErrInvalidResponse) {
-				return chatResult{route: removeRoute, cause: wrapped, direct: privacy.BadResponse}
+				return chatFailure{cause: wrapped, direct: privacy.BadResponse}.stop(removeRoute)
 			}
 			if a.meta.mixed {
-				return chatResult{route: removeRoute, cause: wrapped}
+				return chatFailure{cause: wrapped}.stop(removeRoute)
 			}
 			return retryWithoutRoute(wrapped)
 		}

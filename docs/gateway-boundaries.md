@@ -47,7 +47,7 @@
 | 本地 `bridge.Unsupported` | `rejectLocal + skipRoute`：仅跳过当前关联，不扣外层重试预算、不记全局熔断失败，也不覆盖上一次实发错误。 |
 | 混合池出现含糊的 429 | `stopChat + reduceRoute`：可以降权，禁止重放。混合属性在请求级过滤前确定。[replay](../internal/replay/replay.go) 只判断未连接或明确拒绝的证据，`transportError` / `rejectionDecision` 决定下一步。 |
 | 取消、超时或策略撤销 | `checkBudget`、`MarkStage` 与 `canceledChat` 区分调用方取消、上游等待和撤销。流已提交时由 `relayBody` 中断传输，不能改发另一条响应或补成功终帧。 |
-| 订阅返回 HTTP 200 | 流式和非流式都消费 SSE。[transition](../internal/planbridge/adapt.go) 判定终态，成功还须通过对应模式的解码。线路健康由订阅回调更新，不能收到响应头就记成功。 |
+| 订阅返回 HTTP 200 | 流式和非流式都消费 SSE。[eventHeader.classify](../internal/planbridge/transition.go) 判定终态，成功还须通过对应模式的解码。线路健康由订阅回调更新，不能收到响应头就记成功。 |
 
 **终态与输出字段分开处理。** `response.incomplete` 有有效的 `max_output_tokens` 原因时，两种 Chat 输出均返回 `length`，即使省略 `response.status`。若重复的嵌套 `incomplete_details` 最后为 `null`，观察器仍能看到先前的原因，客户端则保留 `stop`。这条差异由 [TestAdaptRepeatedTerminalMetadata](../internal/planbridge/transition_test.go) 明确约束。
 
@@ -55,12 +55,12 @@
 
 **回复与计量分开。** 非流式 `RestoreResponse` 返回还原前后两份数据；流式 `forwardChunks` 将转换后的字节分别送入 `Plan.Stream` 和日志管道。仅客户端分支还原。匹配观察或保护策略时，`recordProtected` 和 `RecordLog` 禁用 IO 正文留存，原文审计由独立配置控制。`inspection.finish` 负责结束审计，后台计量持有的内存配额由它自己释放。
 
-## 后续调整顺序（建议）
+## 修改入口与定向验证
 
-| 顺序 | 当前交叉点和建议 | 优先复用的验证 |
+| 模块 | 决策与状态归属 | 优先复用的验证 |
 |---|---|---|
-| 1. 网关 | `chatResult` 可自由组合下一步、线路动作和错误。先收拢结果构造，保留 `BalanceChat` 应用线路动作、`advance` 消费预算的分工。 | `service`：`TestBalanceChatMixedTransport`、`TestBalanceChatMixedClientCancellation`；`handler`：`TestPrivacyMixedRoutesRetainReplayGuard` |
-| 2. 订阅协议 | `adapt.go` 同时解析事件、判断终态和编码多种输出。把各模式的输出组装与终态判定分开，保留重复字段、缺失字段和工具身份的处理差异。 | `internal/planbridge`：`TestAdaptTerminalTransitions`、`TestAdaptRepeatedTerminalMetadata`、`TestSubscriptionTerminalObserver` |
-| 3. 隐私扫描 | `scanner.walk` 负责识别报文结构，`tag` 和 `Activate` 掌握还原权限。先隔离结构遍历与局部改写，保持授权、同值传播和预算由同一 `Plan` 管理。 | `privacy`：`TestCopySnapshotAndBudget`、`TestParsedAuthorizationMixedActions`；`handler`：`TestPrivacyCrossProviderTools`、`TestPrivacyRouteFailover` |
+| 网关 | [chat_decision.go](../service/chat_decision.go) 用 `chatFailure` 构造停止、换路和本地拒绝结果。`BalanceChat` 应用线路动作，`advance` 消费重试预算，分别保留本地拒绝与上次重试失败。 | `service`：`TestBalanceChatMixedTransport`、`TestBalanceChatMixedClientCancellation`、`TestBalanceChatSubscriptionBindRejection`；`handler`：`TestPrivacyMixedRoutesRetainReplayGuard` |
+| 订阅协议 | `classify` 只读事件头，`transition` 处理计量和观察器回调。[adapt.go](../internal/planbridge/adapt.go) 校验流式工具完整性，[aggregate.go](../internal/planbridge/aggregate.go) 组装非流式输出。只有校验或组装成功后才报告完成。 | `internal/planbridge`：`TestAdaptTerminalTransitions`、`TestAdaptRepeatedTerminalMetadata`、`TestSubscriptionTerminalObserver` |
+| 隐私扫描 | [document.go](../privacy/document.go) 按每层 JSON 的字节偏移收集改写。嵌套文档共享 `scanner` 和 `Plan`，由 `tag` 和 `Activate` 控制可逆映射，嵌套不会重置扫描阶段或预算。 | `privacy`：`TestCopySnapshotAndBudget`、`TestParsedAuthorizationMixedActions`、`TestNestedDepthAndJoinedAudit`；`handler`：`TestPrivacyCrossProviderTools`、`TestPrivacyRouteFailover` |
 
 每步只改一个决策点。先跑对应包的具名测试，再按[任务地图](README.md)补跨层验证；涉及流式或隐私时加 `-race`。验证时同时看实际派发次数、上游收到的内容、客户端结果和落库记录。

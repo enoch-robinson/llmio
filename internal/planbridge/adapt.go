@@ -421,160 +421,6 @@ func adaptErrorMessage(err error) string {
 	}
 }
 
-func terminalName(name string) bool {
-	switch name {
-	case "response.completed", "response.incomplete", "response.failed", "error":
-		return true
-	}
-	return false
-}
-
-type descriptor struct {
-	Code  string `json:"code"`
-	Param string `json:"param"`
-	Type  string `json:"type"`
-}
-
-type terminalFields struct {
-	Tier    json.RawMessage   `json:"service_tier"`
-	Error   *descriptor       `json:"error"`
-	Usage   json.RawMessage   `json:"usage"`
-	Details incompleteDetails `json:"incomplete_details"`
-}
-
-type eventHeader struct {
-	descriptor
-	terminalFields
-	Response *responseHeader `json:"response"`
-}
-
-type responseHeader struct {
-	terminalFields
-	Status string      `json:"status"`
-	Output outputShape `json:"output"`
-}
-
-type outputShape struct {
-	array   bool
-	invalid bool
-}
-
-func (o *outputShape) UnmarshalJSON(raw []byte) error {
-	o.array = raw[0] == '['
-	o.invalid = !o.array && raw[0] != 'n'
-	return nil
-}
-
-type terminalKind uint8
-
-const (
-	notTerminal terminalKind = iota
-	invalidTerminal
-	terminalUnverified
-	terminalCompleted
-	terminalIncomplete
-	terminalFailed
-)
-
-func hasUsageCounters(raw json.RawMessage) bool {
-	var counters struct {
-		Input  *int64 `json:"input_tokens"`
-		Output *int64 `json:"output_tokens"`
-		Total  *int64 `json:"total_tokens"`
-	}
-	if len(raw) == 0 || json.Unmarshal(raw, &counters) != nil {
-		return false
-	}
-	seen := false
-	for _, n := range []*int64{counters.Input, counters.Output, counters.Total} {
-		if n != nil {
-			if *n < 0 {
-				return false
-			}
-			seen = true // Explicit zero is a valid counter.
-		}
-	}
-	return seen
-}
-
-func (a *adapter) transition(name string, ev *eventHeader, err error) terminalKind {
-	if !terminalName(name) && !terminalName(ev.Type) {
-		return notTerminal
-	}
-	r := cmp.Or(ev.Response, &responseHeader{})
-	valid := err == nil && (ev.Type == "" || ev.Type == name)
-	// A broken optional field must not downgrade a failure to passthrough.
-	// Conversely a bare event label isn't proof of successful inference.
-	failed := name == "error" || name == "response.failed" || ev.Type == "error" || ev.Type == "response.failed" ||
-		r.Status == "failed" || r.Error != nil || ev.Error != nil
-	rawUsage := r.Usage
-	if !rawPresent(rawUsage) {
-		rawUsage = ev.Usage
-	}
-	counters := hasUsageCounters(rawUsage)
-	hasResult := r.Status == "completed" || r.Status == "incomplete" ||
-		r.Status == "" && (r.Output.array || counters || r.Details.Reason != "")
-	if !failed && (!valid || !hasResult) {
-		return invalidTerminal
-	}
-	if valid && !r.Output.invalid {
-		tier := r.Tier
-		if !rawPresent(tier) {
-			tier = ev.Tier
-		}
-		if rawPresent(tier) {
-			value, _ := rawString(tier)
-			a.tier = normalizeTier(value)
-		}
-	}
-	// Meter before downstream aggregation loses event-level fields or hides
-	// missing counters. Chat streams meter their final usage in emitUsage.
-	var usage *responseUsage
-	meter := a.mode != chatStream && a.observer.OnUsage != nil
-	if counters && (failed || meter) {
-		usage = decodeUsage(rawUsage)
-		if meter && usage != nil {
-			a.observer.OnUsage(*aggregateUsageFrom(usage))
-		}
-	}
-	switch {
-	case failed:
-		nested := cmp.Or(r.Error, &descriptor{})
-		top := cmp.Or(ev.Error, &descriptor{})
-		code := cmp.Or(nested.Code, top.Code, ev.Code, nested.Type, top.Type)
-		if a.observer.OnFailure != nil {
-			a.observer.OnFailure(code, cmp.Or(nested.Param, top.Param, ev.Param))
-		}
-		a.reportTerminal(terminalFailed)
-		if a.mode == passthrough {
-			a.emitFailure(name, code, usage)
-		} else {
-			a.usage = usage
-			a.fail("upstream response failed", code)
-		}
-		return terminalFailed
-	case name == "response.incomplete" || r.Status == "incomplete":
-		if a.observer.OnIncomplete != nil {
-			a.observer.OnIncomplete(cmp.Or(r.Details.Reason, ev.Details.Reason))
-		}
-		return terminalIncomplete
-	case r.Output.invalid:
-		return terminalUnverified
-	default:
-		return terminalCompleted
-	}
-}
-
-// Success must survive the mode-specific decoder before it becomes evidence.
-func (a *adapter) reportTerminal(kind terminalKind) {
-	if kind == terminalCompleted && a.observer.OnCompleted != nil {
-		a.observer.OnCompleted()
-	}
-	if a.tier != "" && a.observer.OnTier != nil {
-		a.observer.OnTier(a.tier)
-	}
-}
-
 // Error payloads
 
 type apiError struct {
@@ -618,12 +464,6 @@ func publicErrorCode(code string) string {
 // Passthrough Responses stream
 func maxPassthroughEventBytes() int {
 	return maxSSEEventBytes*4 + maxSSELineBytes
-}
-
-func (ev *sseEvent) decodeHeader() (*eventHeader, error) {
-	var header eventHeader
-	err := json.Unmarshal(ev.data, &header)
-	return &header, err
 }
 
 func (ev *sseEvent) suppressed(header *eventHeader, err error) bool {
@@ -836,41 +676,6 @@ type chatUsage struct {
 
 type chatPromptTokensDetails struct {
 	CachedTokens int64 `json:"cached_tokens"`
-}
-
-type chatCompletion struct {
-	Tier    string           `json:"service_tier,omitempty"`
-	ID      string           `json:"id"`
-	Object  string           `json:"object"`
-	Created int64            `json:"created"`
-	Model   string           `json:"model"`
-	Choices []chatChoiceFull `json:"choices"`
-	Usage   *chatUsage       `json:"usage,omitempty"`
-}
-
-type chatChoiceFull struct {
-	Index        int         `json:"index"`
-	Message      chatMessage `json:"message"`
-	FinishReason string      `json:"finish_reason"`
-}
-
-type chatMessage struct {
-	Role             string         `json:"role"`
-	Content          *string        `json:"content"`
-	ReasoningContent string         `json:"reasoning_content,omitempty"`
-	Refusal          *string        `json:"refusal,omitempty"`
-	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
-}
-
-type chatToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function chatFunction `json:"function"`
-}
-
-type chatFunction struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
 }
 
 func convertUsage(u *responseUsage) *chatUsage {
@@ -1323,6 +1128,8 @@ func (a *adapter) handleResponse(kind terminalKind, env *eventEnvelope) error {
 	if a.usage == nil {
 		a.usage = decodeUsage(env.Usage)
 	}
+	// 客户端按完整响应解码。重复字段最后为 null 会清除嵌套原因，
+	// 不能用观察器从事件头收集的原因覆盖它。
 	if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason == "" {
 		resp.IncompleteDetails = env.Details
 	}
@@ -1333,42 +1140,18 @@ func (a *adapter) finish(kind terminalKind, resp *responseObject, raw json.RawMe
 	if a.created == 0 {
 		a.created = time.Now().Unix()
 	}
-	hasResponse := rawPresent(raw)
-	// 终态由事件和响应共同判定。上游可以省略 response.status。
-	incomplete := kind == terminalIncomplete
 	var err error
-	switch {
-	case a.mode == chatStream:
-		for i := range resp.Output {
-			if err := a.applyItem(&resp.Output[i], &i, true); err != nil {
-				return err
-			}
+	switch a.mode {
+	case chatStream:
+		err = a.completeStreamItems(resp.Output)
+	case chatAggregate:
+		a.pending, err = a.conversion.aggregateChat(kind, resp, a.tier)
+	case responsesAggregate:
+		if rawPresent(raw) {
+			a.pending = raw
+		} else {
+			a.pending, err = a.conversion.buildResponsesFallback(kind == terminalIncomplete)
 		}
-		for _, tool := range a.tools {
-			if !tool.started {
-				return errToolIncomplete
-			}
-		}
-	case a.mode == chatAggregate:
-		msg := a.message(resp.Output)
-		for _, tool := range msg.ToolCalls {
-			if tool.ID == "" || tool.Function.Name == "" {
-				return errToolIncomplete
-			}
-		}
-		a.pending, err = json.Marshal(chatCompletion{
-			Tier:    a.tier,
-			ID:      cmp.Or(a.id, "chatcmpl-planbridge"),
-			Object:  "chat.completion",
-			Created: a.created,
-			Model:   a.model,
-			Choices: []chatChoiceFull{{Message: msg, FinishReason: resp.finishReason(incomplete, len(msg.ToolCalls) > 0)}},
-			Usage:   convertUsage(a.usage),
-		})
-	case hasResponse:
-		a.pending = raw
-	default:
-		a.pending, err = a.buildResponsesFallback(incomplete)
 	}
 	if err != nil {
 		return err
@@ -1376,7 +1159,7 @@ func (a *adapter) finish(kind terminalKind, resp *responseObject, raw json.RawMe
 	a.reportTerminal(kind)
 	if a.mode == chatStream {
 		a.start()
-		reason := resp.finishReason(incomplete, hasResponse && len(a.tools) > 0)
+		reason := resp.finishReason(kind, rawPresent(raw) && len(a.tools) > 0)
 		a.emitChunk(chatDelta{}, &reason, nil)
 		a.emitUsage()
 		a.pending = append(a.pending, "data: [DONE]\n\n"...)
@@ -1385,41 +1168,18 @@ func (a *adapter) finish(kind terminalKind, resp *responseObject, raw json.RawMe
 	return nil
 }
 
-func (a *adapter) message(items []responseItem) chatMessage {
-	msg := chatMessage{Role: "assistant"}
-	addTool := func(id, name, args string) {
-		msg.ToolCalls = append(msg.ToolCalls, chatToolCall{
-			ID:       id,
-			Type:     "function",
-			Function: chatFunction{Name: name, Arguments: args},
-		})
-	}
-	var text, refusal, reasoning strings.Builder
+func (a *adapter) completeStreamItems(items []responseItem) error {
 	for i := range items {
-		item := &items[i]
-		switch item.Type {
-		case "message":
-			item.writeMessage(&text, &refusal)
-		case "reasoning":
-			reasoning.WriteString(reasoningText(item))
-		case "function_call":
-			addTool(item.CallID, item.Name, item.Arguments)
+		if err := a.applyItem(&items[i], &i, true); err != nil {
+			return err
 		}
 	}
-	if len(msg.ToolCalls) == 0 {
-		for _, t := range a.tools {
-			addTool(t.callID, t.name, t.args.String())
+	for _, tool := range a.tools {
+		if !tool.started {
+			return errToolIncomplete
 		}
 	}
-	content := cmp.Or(text.String(), a.text.value.String())
-	if content != "" || len(msg.ToolCalls) == 0 {
-		msg.Content = &content
-	}
-	if value := cmp.Or(refusal.String(), a.refusal.value.String()); value != "" {
-		msg.Refusal = &value
-	}
-	msg.ReasoningContent = cmp.Or(reasoning.String(), a.reasoning.value.String())
-	return msg
+	return nil
 }
 
 func reasoningText(item *responseItem) string {
@@ -1448,8 +1208,8 @@ func (item *responseItem) writeMessage(text, refusal *strings.Builder) {
 	}
 }
 
-func (r *responseObject) finishReason(incomplete, tools bool) string {
-	if incomplete {
+func (r *responseObject) finishReason(kind terminalKind, tools bool) string {
+	if kind == terminalIncomplete {
 		if r.IncompleteDetails == nil {
 			return "stop"
 		}
@@ -1463,61 +1223,4 @@ func (r *responseObject) finishReason(incomplete, tools bool) string {
 		return "tool_calls"
 	}
 	return "stop"
-}
-
-func (a *adapter) buildResponsesFallback(incomplete bool) ([]byte, error) {
-	output := make([]any, 0, 3)
-	if a.reasoning.value.Len() > 0 {
-		output = append(output, map[string]any{
-			"type": "reasoning",
-			"summary": []any{
-				map[string]any{"type": "summary_text", "text": a.reasoning.value.String()},
-			},
-		})
-	}
-	if a.text.value.Len() > 0 || a.refusal.value.Len() > 0 {
-		content := make([]any, 0, 2)
-		if a.text.value.Len() > 0 {
-			content = append(content, map[string]any{"type": "output_text", "text": a.text.value.String()})
-		}
-		if a.refusal.value.Len() > 0 {
-			content = append(content, map[string]any{"type": "refusal", "refusal": a.refusal.value.String()})
-		}
-		output = append(output, map[string]any{
-			"type":    "message",
-			"role":    "assistant",
-			"content": content,
-		})
-	}
-	for _, t := range a.tools {
-		if t.callID == "" || t.name == "" {
-			return nil, errToolIncomplete
-		}
-		item := map[string]any{
-			"type":      "function_call",
-			"call_id":   t.callID,
-			"name":      t.name,
-			"arguments": t.args.String(),
-		}
-		if t.id != "" {
-			item["id"] = t.id
-		}
-		output = append(output, item)
-	}
-	status := "completed"
-	if incomplete {
-		status = "incomplete"
-	}
-	resp := map[string]any{
-		"id":         cmp.Or(a.id, "resp_planbridge"),
-		"object":     "response",
-		"created_at": a.created,
-		"status":     status,
-		"model":      a.model,
-		"output":     output,
-	}
-	if a.usage != nil {
-		resp["usage"] = a.usage
-	}
-	return json.Marshal(resp)
 }

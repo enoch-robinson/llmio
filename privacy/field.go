@@ -5,8 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/tidwall/gjson"
 )
 
 // FieldException binds one complete decoded string to a canonical JSON
@@ -81,13 +79,6 @@ func (s *scanner) enterPath(key string, index bool) (string, string) {
 		s.path = pointerChild(parent, key)
 	}
 	return parent, auditParent
-}
-
-func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
-	parent, auditParent := s.enterPath(key, index)
-	err := s.walk(v, name, sealed, nested, depth, edits)
-	s.path, s.auditPath = parent, auditParent
-	return err
 }
 
 // A hit spanning two adjacent blocks can never use one block's exception.
