@@ -32,6 +32,7 @@ func (b *BridgeNotes) tierContext(ctx context.Context, tier string, fallback boo
 		b.subscription.requested = tier
 	}
 	b.subscription.fallback = fallback
+	b.subscription.cache = nil
 	b.mu.Unlock()
 	return chatgpt.WithTier(ctx, tier, fallback, func(actual string) {
 		b.mu.Lock()
