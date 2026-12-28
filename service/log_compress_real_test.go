@@ -7,10 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/compress"
@@ -19,215 +17,140 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// 阶段 4 从整库明文起跑。阶段 3 只验证新库写入，这里要在独立工作副本上
-// 验证原地迁移、VACUUM 前后容量和 L2 回滚，迁移与回滚都要逐行对照源库。
-//
-// 默认跳过（要一份 7 GB 的库，跑一轮十几分钟）。跑法：
-//
-//	$env:LLMIO_REAL_DB_COPY="D:\llmio-test\work-phase3\real.db"
-//	go test ./service/ -run RealDatabaseInPlaceMigration -v -timeout 180m
-//
-// 源库全程只读（`PRAGMA query_only`），测试在它旁边复制一份可写的工作库再动。
+// 两种起点共用压缩、逐行比对、VACUUM 和完整回滚流程。
+// 通过 LLMIO_REAL_DB_COPY 指定已关库的副本，每次只选对应的验收入口。
 func TestLogCompress_RealDatabaseInPlaceMigration(t *testing.T) {
-	srcPath := realDBForMigration(t)
+	checkMigrationCopy(t, false)
+}
+
+func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
+	checkMigrationCopy(t, true)
+}
+
+func checkMigrationCopy(t *testing.T, outputs bool) {
+	t.Helper()
 	ctx := t.Context()
-
-	src := openReadOnlySQL(t, srcPath)
-	defer src.Close()
-	srcRows := assertSourceIntegrity(t, src)
-
-	work, before := prepareMigrationCopy(t, ctx, srcPath, srcRows, "work-phase4", "migrate.db")
-	t.Logf("【迁移前】%d 行 / input 列 %s ｜ 块表 %d 行 / 组 %d 个 ｜ 文件 %s",
-		before.rows, humanBytesReal(before.colBytes), before.blocks, before.groups,
-		humanBytesReal(before.fileSize))
-	if before.blobRows != 0 {
-		t.Fatalf("源库里已经有 %d 行是 BLOB——这份副本跑过压缩，不是原始生产库", before.blobRows)
-	}
-
-	state := measureMigration(t, false)
-	logEqual(t, "扫描行数", state.Scanned, before.rows)
-
-	n, checked := verifyAgainstSource(t, ctx, src)
-	t.Logf("【核对】%d 行逐字节还原一致，共 %s", n, humanBytesReal(checked))
-
-	after := measureRealDB(t, ctx, work)
-	reportCapacity(t, before, after, state)
-
-	vacuumed := vacuumRealDB(t, ctx, work)
-	t.Logf("【文件】VACUUM 后 %s（迁移前 %s，省 %s / %.1f%%）",
-		humanBytesReal(vacuumed.fileSize), humanBytesReal(before.fileSize),
-		humanBytesReal(before.fileSize-vacuumed.fileSize),
-		100*float64(before.fileSize-vacuumed.fileSize)/float64(before.fileSize))
-
-	rollStart := time.Now()
-	rollState := mustMigrate(t, modeUnpack, true)
-	// measureRealDB 将逐行帧从 blobRows 中扣除了，回滚要恢复两类帧。
-	framed := after.blobRows + after.rowFrameRows
-	if rollState.Packed != framed {
-		t.Fatalf("只还原了 %d 行，库里本来有 %d 行是帧（引用帧 %d + 逐行帧 %d）",
-			rollState.Packed, framed, after.blobRows, after.rowFrameRows)
-	}
-	n2, checked2 := verifyAgainstSource(t, ctx, src)
-	t.Logf("【回滚】%s ｜ 还原 %d 行 ｜ %d 行逐字节还原一致，共 %s",
-		time.Since(rollStart).Round(time.Millisecond), rollState.Packed, n2, humanBytesReal(checked2))
-
-	restored := measureRealDB(t, ctx, work)
-	if restored.blobRows != 0 {
-		t.Fatalf("回滚之后还有 %d 行是 BLOB", restored.blobRows)
-	}
-	if restored.colBytes != before.colBytes {
-		t.Fatalf("回滚后 input 列 %s，原始是 %s——往返不闭合",
-			humanBytesReal(restored.colBytes), humanBytesReal(before.colBytes))
-	}
-}
-
-// 沿用阶段 0 的块表单行开销估算；翻倍也只影响几 MiB。
-const rpBlockRowBytes = 40
-
-// 阶段 3 将唯一内容按 256 KiB 离线重打得到的压实上界（56.53 MiB）。
-const phase3PackedCeiling = 59_275_617
-
-func measureMigration(t *testing.T, full bool) *models.LogCompressState {
-	t.Helper()
-	started := time.Now()
-	state := mustMigrate(t, modePack, full)
-	t.Logf("【迁移】%s ｜ 扫 %d 行、改 %d 行、跳过 %d 行 ｜ 行内字节 %s → %s（%.2fx）",
-		time.Since(started).Round(time.Millisecond), state.Scanned, state.Packed, state.Skipped,
-		humanBytesReal(state.BytesBefore), humanBytesReal(state.BytesAfter),
-		float64(state.BytesBefore)/float64(max(state.BytesAfter, 1)))
-	return state
-}
-
-func reportCapacity(t *testing.T, before, after dbMeasure, state *models.LogCompressState) {
-	t.Helper()
-	meta := after.blocks * rpBlockRowBytes
-	storedTotal := after.colBytes + after.groupBytes + meta
-
-	t.Logf("【迁移后】行形态：块表 %d 行 ｜ 逐行帧 %d 行 ｜ 明文 %d 行 ｜ 空 %d 行",
-		after.blobRows, after.rowFrameRows, after.textRows, after.nullRows)
-	t.Logf("【迁移后】唯一块 %d 个 / %s，平均块 %s",
-		after.blocks, humanBytesReal(after.blockRawBytes),
-		humanBytesReal(after.blockRawBytes/max(after.blocks, 1)))
-	t.Logf("【迁移后】组 %d 个 / %s，**平均一组 %s**（线上逐行写入是 7.70 KiB）",
-		after.groups, humanBytesReal(after.groupBytes),
-		humanBytesReal(after.groupRawBytes/max(after.groups, 1)))
-
-	t.Logf("口径 A（唯一内容，未压、未计引用）：%s → %s（%.2fx）",
-		humanBytesReal(before.colBytes), humanBytesReal(after.blockRawBytes),
-		float64(before.colBytes)/float64(max(after.blockRawBytes, 1)))
-	t.Logf("口径 B（真正落库）= input 列 %s + 组 %s + 块表 %s = %s ⇒ **%.2fx**（仅 input 一列）",
-		humanBytesReal(after.colBytes), humanBytesReal(after.groupBytes),
-		humanBytesReal(meta), humanBytesReal(storedTotal),
-		float64(before.colBytes)/float64(max(storedTotal, 1)))
-
-	// 组写入必须与行同事务（INV-1），每批尾组可能不满，和离线上界的差距可用于调整批量。
-	if after.groups > 0 {
-		avg := after.groupRawBytes / after.groups
-		fill := 100 * float64(avg) / float64(models.BlockGroupTarget)
-		verdict := "打包到位"
-		switch {
-		case avg < 32<<10:
-			verdict = "**几乎没打包**——批量那条路没走上？"
-		case avg < 128<<10:
-			verdict = "打包了，但每批的尾巴占比不小；调大 batch_rows/batch_bytes 能再省"
-		}
-		t.Logf("【组】平均一组 %s / 目标 %s（填充率 %.1f%%）⇒ %s",
-			humanBytesReal(avg), humanBytesReal(models.BlockGroupTarget), fill, verdict)
-		t.Logf("【组】对照阶段 3 离线上界 %s（同内容按 256 KiB 重打）：现为 %s，多 %s（%.1f%%）",
-			humanBytesReal(phase3PackedCeiling), humanBytesReal(after.groupBytes),
-			humanBytesReal(after.groupBytes-phase3PackedCeiling),
-			100*float64(after.groupBytes-phase3PackedCeiling)/float64(phase3PackedCeiling))
-	}
-
-	// 行内字节不含组表和块表，不能把行内压缩比当作整库压缩比。
-	t.Logf("【账】原始 input 列 %s ⇒ 真正落库 %s（%.2fx）：省掉的是重复（%s），"+
-		"剩下的是唯一内容压完的净占（组 %s + 块表 %s + 行内 %s）",
-		humanBytesReal(before.colBytes), humanBytesReal(storedTotal),
-		float64(before.colBytes)/float64(max(storedTotal, 1)),
-		humanBytesReal(state.BytesBefore-state.BytesAfter),
-		humanBytesReal(after.groupBytes), humanBytesReal(meta), humanBytesReal(after.colBytes))
-	t.Logf("【账】行内那一列的 %s⇒%s 只是中间态：真正省下的是组表",
-		humanBytesReal(state.BytesBefore), humanBytesReal(state.BytesAfter))
-}
-
-// 只在内存中保留一批原文，避免一次解出整库的数 GiB 数据。
-const migrationCheckBatch = 64
-
-func verifyMigrationBatch(t *testing.T, ctx context.Context, src []models.ChatIO, checkOutputs bool) {
-	t.Helper()
-	if len(src) == 0 {
-		return
-	}
-	ids := make([]uint, len(src))
-	for i, row := range src {
-		ids[i] = row.ID
-	}
-	got := readBack(t, ctx, ids...)
-	for _, row := range src {
-		got.checkInput(t, row.ID, row.Input)
-		if checkOutputs {
-			got.checkOutputs(t, row.ID, row.OfString, row.OfStringArray)
-		}
-	}
-}
-
-func assertTargetRowCount(t *testing.T, ctx context.Context, seen int64) {
-	t.Helper()
-	var targetRows int64
-	requireNoError(t, models.DB.WithContext(ctx).
-		Raw(`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL`).Row().Scan(&targetRows))
-	logEqual(t, "目标库行数", targetRows, seen)
-}
-
-// 阶段 4 的明文和逐行帧可直接解码；块引用必须走源库模型，见 openSourceModel。
-func verifyAgainstSource(t *testing.T, ctx context.Context, src *sql.DB) (int64, int64) {
-	t.Helper()
-	rows, err := src.Query(`SELECT id, input FROM chat_ios WHERE deleted_at IS NULL ORDER BY id`)
+	path := realDBForMigration(t)
+	src, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	requireNoError(t, err)
-	defer rows.Close()
+	db, err := src.DB()
+	requireNoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, "PRAGMA query_only = ON")
+	requireNoError(t, err)
+	var integrity string
+	requireNoError(t, db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity))
+	logEqual(t, "源库完整性", integrity, "ok")
 
-	pending := make([]models.ChatIO, 0, migrationCheckBatch)
-	var seen, checked int64
+	const countRows = "SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL"
+	var rows int64
+	requireNoError(t, db.QueryRowContext(ctx, countRows).Scan(&rows))
+	if rows == 0 {
+		t.Fatal("源库里没有可核对的 chat_ios")
+	}
+	work := copyForMigration(t, path)
+	initLogTestDB(t, work)
+	before := measureRealDB(t, ctx)
+	logEqual(t, "复制行数", before.rows, rows)
+	var plainBytes int64
+	if outputs {
+		out := measureOutputColumns(t, ctx)
+		if out.plainRows == 0 {
+			t.Skip("需要包含明文响应体的副本")
+		}
+		plainBytes = out.plainBytes
+	} else {
+		logEqual(t, "源库 input 帧数", before.inputs, 0)
+	}
+
+	// 响应体可能在 input 已处理过的水位之前，必须从零开始。
+	state := mustMigrate(t, modePack, outputs)
+	if outputs {
+		left := assertRemainingPlainUnpackable(t, ctx)
+		if left > max(plainBytes/100, 1) {
+			t.Fatalf("响应体残留明文 %d 字节，超过原明文 %d 字节的 1%%", left, plainBytes)
+		}
+		assertNoEmptyText(t, ctx)
+	} else {
+		logEqual(t, "扫描行数", state.Scanned, rows)
+	}
+	after := measureRealDB(t, ctx)
+	logEqual(t, "压缩后行数", after.rows, rows)
+	verifyMigrationRows(t, src, rows, outputs)
+	t.Logf("扫描 %d 行，改写 %d 行，行内字节 %d → %d，块组占用 %d 字节",
+		state.Scanned, state.Packed, state.BytesBefore, state.BytesAfter, after.groupBytes)
+	vacuumRealDB(t, ctx, work)
+
+	rolled := mustMigrate(t, modeUnpack, true)
+	logEqual(t, "还原含帧的行数", rolled.Packed, after.framed)
+	assertColumnsPlain(t, ctx)
+	if outputs {
+		assertNoEmptyText(t, ctx)
+	}
+	restored := measureRealDB(t, ctx)
+	logEqual(t, "回滚后行数", restored.rows, rows)
+	if !outputs {
+		logEqual(t, "回滚后 input 字节", restored.inputBytes, before.inputBytes)
+	}
+	verifyMigrationRows(t, src, rows, outputs)
+}
+
+// 每批最多保留 64 行原文。纯明文库独立走裸 SQL；混合库需要由源库自己的
+// AfterFind 读取块引用，避免误用迁移后工作库的块表。
+func verifyMigrationRows(t *testing.T, src *gorm.DB, want int64, outputs bool) {
+	t.Helper()
+	ctx := t.Context()
+	var last uint
+	var seen int64
+	for seen < want {
+		var rows []models.ChatIO
+		query := src.WithContext(ctx).Order("id").Limit(64)
+		if seen != 0 {
+			query = query.Where("id > ?", last)
+		}
+		if outputs {
+			requireNoError(t, query.Find(&rows).Error)
+		} else {
+			raw, err := query.Model(&models.ChatIO{}).Select("id, input").Rows()
+			requireNoError(t, err)
+			rows = readPlainInputs(t, raw)
+		}
+		if len(rows) == 0 {
+			t.Fatalf("源库在 %d 行后提前结束，期望 %d 行", seen, want)
+		}
+		ids := make([]uint, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		got := readBack(t, ctx, ids...)
+		for _, row := range rows {
+			got.checkInput(t, row.ID, row.Input)
+			if outputs {
+				got.checkOutputs(t, row.ID, row.OfString, row.OfStringArray)
+			}
+		}
+		seen += int64(len(rows))
+		last = ids[len(ids)-1]
+	}
+	logEqual(t, "逐行核对", seen, want)
+}
+
+func readPlainInputs(t *testing.T, rows *sql.Rows) []models.ChatIO {
+	t.Helper()
+	defer rows.Close()
+	var batch []models.ChatIO
 	for rows.Next() {
 		var row models.ChatIO
 		var raw []byte
 		requireNoError(t, rows.Scan(&row.ID, &raw))
 		body, _, err := compress.DecompressBytes(raw)
-		if err != nil {
-			t.Fatalf("源库行 %d 的 input 解不开：%v", row.ID, err)
-		}
+		requireNoError(t, err)
 		row.Input = body
-		pending = append(pending, row)
-		seen++
-		checked += int64(len(body))
-		if len(pending) == migrationCheckBatch {
-			verifyMigrationBatch(t, ctx, pending, false)
-			pending = pending[:0]
-		}
+		batch = append(batch, row)
 	}
 	requireNoError(t, rows.Err())
-	verifyMigrationBatch(t, ctx, pending, false)
-
-	assertTargetRowCount(t, ctx, seen)
-	return seen, checked
-}
-
-type dbMeasure struct {
-	rows          int64
-	colBytes      int64 // input 一列此刻真实占的字节
-	textRows      int64 // 明文（含"压不动所以留明文"的行）
-	rowFrameRows  int64 // 逐行帧
-	blobRows      int64 // 走块表的引用帧
-	nullRows      int64
-	blocks        int64
-	blockRawBytes int64 // 块表里唯一块的原文字节（口径 A 的分子）
-	groups        int64
-	groupBytes    int64 // 组表落库字节（帧）
-	groupRawBytes int64 // 组的原始字节，用来算"平均一组多大"
-	fileSize      int64
-	pageCount     int64
-	freelistCount int64
-	autoVacuum    int64
+	return batch
 }
 
 func scanWorkColumn(t *testing.T, ctx context.Context, query string, visit func(uint, []byte)) {
@@ -244,76 +167,43 @@ func scanWorkColumn(t *testing.T, ctx context.Context, query string, visit func(
 	requireNoError(t, rows.Err())
 }
 
-// 裸 SQL 保留存储形态；模型的 AfterFind 会把帧还原为明文。
-func measureRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
+type dbMeasure struct {
+	rows, inputs, framed, inputBytes, groupBytes int64
+}
+
+// 回滚按行计数，同一行的三列可以同时是帧。
+func measureRealDB(t *testing.T, ctx context.Context) dbMeasure {
 	t.Helper()
 	var m dbMeasure
 	requireNoError(t, models.DB.WithContext(ctx).Raw(`
-		SELECT count(*),
+		SELECT count(*), count(*) FILTER (WHERE typeof(input) = 'blob'),
+		       count(*) FILTER (WHERE typeof(input) = 'blob' OR typeof(of_string) = 'blob' OR typeof(of_string_array) = 'blob'),
 		       COALESCE(sum(length(CAST(input AS BLOB))), 0),
-		       COALESCE(sum(CASE WHEN typeof(input) = 'text' THEN 1 ELSE 0 END), 0),
-		       COALESCE(sum(CASE WHEN typeof(input) = 'blob' THEN 1 ELSE 0 END), 0),
-		       COALESCE(sum(CASE WHEN input IS NULL THEN 1 ELSE 0 END), 0)
+		       (SELECT COALESCE(sum(length(data)), 0) FROM block_groups)
 		FROM chat_ios WHERE deleted_at IS NULL`).
-		Row().Scan(&m.rows, &m.colBytes, &m.textRows, &m.blobRows, &m.nullRows))
-
-	// 两类帧都是 BLOB；区分帧头需要读载荷，只在验收时做。
+		Row().Scan(&m.rows, &m.inputs, &m.framed, &m.inputBytes, &m.groupBytes))
 	scanWorkColumn(t, ctx, `SELECT id, input FROM chat_ios
 		WHERE deleted_at IS NULL AND typeof(input) = 'blob'`, func(id uint, raw []byte) {
 		f, err := compress.Unmarshal(raw)
-		if err != nil {
-			t.Fatalf("行 %d 是 BLOB 却解不出帧头：%v", id, err)
-		}
-		switch f.Type {
-		case compress.TypeRowFrame:
-			m.rowFrameRows++
-		case compress.TypeBlockRefs:
-		default:
+		requireNoError(t, err)
+		if f.Type != compress.TypeRowFrame && f.Type != compress.TypeBlockRefs {
 			t.Fatalf("行 %d 的 input 里装着 %s 帧", id, f.Type)
 		}
 	})
-	m.blobRows -= m.rowFrameRows // 走块表的引用帧
-
-	requireNoError(t, models.DB.WithContext(ctx).Raw(
-		`SELECT count(*), COALESCE(sum(size), 0) FROM blocks`).
-		Row().Scan(&m.blocks, &m.blockRawBytes))
-	requireNoError(t, models.DB.WithContext(ctx).Raw(
-		`SELECT count(*), COALESCE(sum(length(data)), 0), COALESCE(sum(raw_len), 0)
-		 FROM block_groups`).
-		Row().Scan(&m.groups, &m.groupBytes, &m.groupRawBytes))
-
-	for _, pragma := range []struct {
-		name string
-		dst  *int64
-	}{
-		{"page_count", &m.pageCount},
-		{"freelist_count", &m.freelistCount},
-		{"auto_vacuum", &m.autoVacuum},
-	} {
-		requireNoError(t, models.DB.WithContext(ctx).Raw("PRAGMA "+pragma.name).Row().Scan(pragma.dst))
-	}
-	m.fileSize = fileSizeOf(t, path)
 	return m
 }
 
-// auto_vacuum=0 时释放页只进 freelist。实测 7 GB 库 VACUUM 峰值约为库大小的两倍。
-func vacuumRealDB(t *testing.T, ctx context.Context, path string) dbMeasure {
+func vacuumRealDB(t *testing.T, ctx context.Context, path string) {
 	t.Helper()
-	info, err := os.Stat(path)
-	if err == nil && info.Size() > 0 {
-		if free, ok := freeSpace(path); ok && free < 2*info.Size() {
-			t.Logf("【文件】剩余空间 %s 不足 2× 库大小（%s），跳过 VACUUM",
-				humanBytesReal(free), humanBytesReal(2*info.Size()))
-			return measureRealDB(t, ctx, path)
-		}
+	before := fileSizeOf(t, path)
+	if free, err := diskFree(filepath.Dir(path)); err == nil && free < 2*before {
+		t.Logf("剩余空间 %d 不足库大小的两倍，跳过 VACUUM", free)
+		return
 	}
-	started := time.Now()
 	requireNoError(t, models.DB.WithContext(ctx).Exec(`VACUUM`).Error)
-	t.Logf("【文件】VACUUM 用了 %s", time.Since(started).Round(time.Millisecond))
-	return measureRealDB(t, ctx, path)
+	t.Logf("VACUUM 文件字节 %d → %d", before, fileSizeOf(t, path))
 }
 
-// 只接受指定的副本，禁止对原始数据目录和只读参考副本运行验收。
 func realDBForMigration(t *testing.T) string {
 	t.Helper()
 	path := os.Getenv("LLMIO_REAL_DB_COPY")
@@ -323,96 +213,34 @@ func realDBForMigration(t *testing.T) string {
 	abs, err := filepath.Abs(path)
 	requireNoError(t, err)
 	lower := strings.ToLower(abs)
-	if strings.HasPrefix(lower, `e:\projects\`) {
-		t.Fatalf("拒绝在源目录上跑：%s——那里是原始数据，只能指向副本", abs)
+	if strings.HasPrefix(lower, `e:\projects\`) || strings.HasPrefix(filepath.Base(lower), "llmio-repaired") {
+		t.Fatalf("拒绝使用原始数据目录或只读参考副本：%s", abs)
 	}
-	if strings.HasPrefix(strings.ToLower(filepath.Base(abs)), "llmio-repaired") {
-		t.Fatalf("拒绝在只读参考副本上跑：%s", abs)
-	}
-	if _, err := os.Stat(abs); err != nil {
-		t.Fatalf("副本不存在：%v", err)
+	info, err := os.Stat(abs)
+	requireNoError(t, err)
+	if !info.Mode().IsRegular() {
+		t.Fatalf("副本不是普通文件：%s", abs)
 	}
 	return abs
 }
 
-// query_only 是连接级设置。固定单连接，不能只依赖驱动对只读 DSN 的支持。
-func restrictSourceToReads(t *testing.T, db *sql.DB) {
+// 独立工作目录隔离每次运行，避免复用旧 WAL 或覆盖指定的源库。
+func copyForMigration(t *testing.T, src string) string {
 	t.Helper()
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(0)
-	if _, err := db.Exec(`PRAGMA query_only = ON`); err != nil {
-		db.Close()
-		t.Fatalf("关闭源库写权限失败：%v", err)
-	}
-}
-
-func openReadOnlySQL(t *testing.T, path string) *sql.DB {
-	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	dir, err := os.MkdirTemp(filepath.Dir(src), "llmio-check-")
 	requireNoError(t, err)
-	restrictSourceToReads(t, db)
-	return db
-}
-
-// 曾遇到传输损坏的副本。先排除坏页，避免把源库损坏判成迁移错误。
-func assertSourceIntegrity(t *testing.T, src *sql.DB) int64 {
-	t.Helper()
-	var integrity string
-	requireNoError(t, src.QueryRow(`PRAGMA integrity_check`).Scan(&integrity))
-	if integrity != "ok" {
-		t.Fatalf("源库自身是坏的（%s）——先修库，再谈压缩", integrity)
-	}
-	var rows int64
-	if err := src.QueryRow(
-		`SELECT count(*) FROM chat_ios WHERE deleted_at IS NULL`).Scan(&rows); err != nil {
-		t.Fatalf("数源库行数失败：%v", err)
-	}
-	if rows == 0 {
-		t.Fatal("源库里一行 chat_ios 都没有，这份副本不对劲")
-	}
-	return rows
-}
-
-func prepareMigrationCopy(t *testing.T, ctx context.Context, src string, srcRows int64, dir, name string) (string, dbMeasure) {
-	t.Helper()
-	work := copyForMigrationNamed(t, src, dir, name)
-	initLogTestDB(t, work)
-	before := measureRealDB(t, ctx, work)
-	if before.rows != srcRows {
-		t.Fatalf("工作库 %d 行、源库 %d 行，复制没拷全", before.rows, srcRows)
-	}
-	return work, before
-}
-
-// 各阶段的可写工作副本必须分开，重跑不能覆盖其他阶段的中间态。
-func copyForMigrationNamed(t *testing.T, src, dirName, fileName string) string {
-	t.Helper()
-	dir := filepath.Join(filepath.Dir(src), "..", dirName)
-	requireNoError(t, os.MkdirAll(dir, 0o755))
-	// 每次从源库重新复制，不能复用上次已迁移的工作库。
-	dst := filepath.Join(dir, fileName)
-	_ = os.Remove(dst)
-
-	started := time.Now()
+	t.Cleanup(func() { requireNoError(t, os.RemoveAll(dir)) })
+	dst := filepath.Join(dir, "work.db")
 	in, err := os.Open(src)
 	requireNoError(t, err)
 	defer in.Close()
 	out, err := os.Create(dst)
 	requireNoError(t, err)
-	buf := make([]byte, 8<<20)
-	if _, err := io.CopyBuffer(out, in, buf); err != nil {
-		out.Close()
-		t.Fatalf("复制源库失败：%v", err)
-	}
-	requireNoError(t, out.Close())
-	t.Logf("工作副本 %s（复制用了 %s）", dst, time.Since(started).Round(time.Millisecond))
+	_, err = io.Copy(out, in)
+	closeErr := out.Close()
+	requireNoError(t, err)
+	requireNoError(t, closeErr)
 	return dst
-}
-
-func freeSpace(path string) (int64, bool) {
-	n, err := diskFree(filepath.Dir(path))
-	return n, err == nil
 }
 
 func humanBytesReal(n int64) string {
@@ -428,169 +256,39 @@ func humanBytesReal(n int64) string {
 	return fmt.Sprintf("%.2f %ciB", float64(n)/float64(div), "KMGTP"[exp])
 }
 
-// 阶段 6 从 input 已迁移、响应体仍为明文的副本起跑。历史库曾在仍有
-// 1.36 GiB 响应体明文时报告完成，迁移和回滚都要通过模型逐行比对三列。
-//
-// 跑法（源库只读，测试在它旁边复制一份工作库再动）：
-//
-//	$env:LLMIO_REAL_DB_COPY="D:\llmio-test\work-phase4\real.db"
-//	go test ./service/ -run RealDatabaseOutputColumns -v -timeout 180m
-func TestLogCompress_RealDatabaseOutputColumnsInPlace(t *testing.T) {
-	srcPath := realDBForMigration(t)
-	ctx := t.Context()
-
-	src := openReadOnlySQL(t, srcPath)
-	defer src.Close()
-	srcRows := assertSourceIntegrity(t, src)
-	srcDB := openSourceModel(t, srcPath)
-
-	work, before := prepareMigrationCopy(t, ctx, srcPath, srcRows, "work-phase6", "output.db")
-	outBefore := measureOutputColumns(t, ctx)
-	if outBefore.plainRows == 0 {
-		t.Skip("这份副本的响应体两列已经是压缩形态——这条验收要一份还没迁过的副本")
-	}
-	t.Logf("【迁移前】input 列 %s（明文 %d 行 / 帧 %d 行）｜文件 %s",
-		humanBytesReal(before.colBytes), before.textRows, before.blobRows,
-		humanBytesReal(before.fileSize))
-	t.Logf("【迁移前】响应体两列 %s：其中 %d 行还有明文（原始 %s）｜组 %d 个 / %s",
-		humanBytesReal(outBefore.storedBytes), outBefore.plainRows,
-		humanBytesReal(outBefore.plainBytes), before.groups, humanBytesReal(before.groupBytes))
-
-	// input 的水位已到表尾，续跑无法选中旧行的响应体。
-	measureMigration(t, true)
-	outAfter := measureOutputColumns(t, ctx)
-	left := assertRemainingPlainUnpackable(t, ctx)
-	assertNoEmptyText(t, ctx)
-	if left > max(outBefore.plainBytes/100, 1) {
-		t.Fatalf("残留明文 %s 超过原明文的 1%%（%s）——这个量级不像是压不动，像是漏迁",
-			humanBytesReal(left), humanBytesReal(outBefore.plainBytes))
-	}
-	t.Logf("【迁移后】响应体两列 %s（原始 %s ⇒ **%.1fx**）",
-		humanBytesReal(outAfter.storedBytes), humanBytesReal(outBefore.plainBytes),
-		float64(outBefore.plainBytes)/float64(max(outAfter.storedBytes, 1)))
-
-	checked, checkedOut := verifyAllColumnsAgainstSource(t, ctx, srcDB)
-	t.Logf("【核对】%d 行三列逐一相等（响应体两列解出来 %s）", checked,
-		humanBytesReal(checkedOut))
-
-	after := measureRealDB(t, ctx, work)
-	t.Logf("【文件】迁移后 %s（freelist %d 页）；不 VACUUM 文件不会缩",
-		humanBytesReal(after.fileSize), after.freelistCount)
-	vacuumed := vacuumRealDB(t, ctx, work)
-	t.Logf("【文件】VACUUM 后 %s：整库 %s ⇒ %s（%.1f%%）",
-		humanBytesReal(vacuumed.fileSize), humanBytesReal(before.fileSize),
-		humanBytesReal(vacuumed.fileSize),
-		100*float64(vacuumed.fileSize)/float64(max(before.fileSize, 1)))
-
-	started := time.Now()
-	dstate := mustMigrate(t, modeUnpack, true)
-	t.Logf("【回滚】用了 %s：还原 %d 行", time.Since(started).Round(time.Millisecond), dstate.Packed)
-
-	assertColumnsPlain(t, ctx)
-	assertNoEmptyText(t, ctx)
-	verifyAllColumnsAgainstSource(t, ctx, srcDB)
-	rolled := measureRealDB(t, ctx, work)
-	t.Logf("【回滚后】input 列 %s（明文 %d 行 / 帧 %d 行）｜文件 %s",
-		humanBytesReal(rolled.colBytes), rolled.textRows, rolled.blobRows,
-		humanBytesReal(rolled.fileSize))
-}
-
 type outputMeasure struct {
-	plainRows   int64 // 至少一列还是明文的行数
-	framedRows  int64 // 至少一列已是帧的行数
-	plainBytes  int64 // 明文列的原文字节合计
-	storedBytes int64 // 两列此刻真实占的字节（压过的算帧的大小）
+	plainRows, plainBytes int64
 }
 
-// 沿用迁移的候选判据，避免对剩余明文的定义不一致。
 func measureOutputColumns(t *testing.T, ctx context.Context) outputMeasure {
 	t.Helper()
 	var m outputMeasure
-	q := `SELECT
+	const query = `SELECT
 		   count(*) FILTER (WHERE typeof(of_string) = 'text' OR typeof(of_string_array) = 'text'),
-		   count(*) FILTER (WHERE typeof(of_string) = 'blob' OR typeof(of_string_array) = 'blob'),
 		   COALESCE(sum(CASE WHEN typeof(of_string) = 'text' THEN length(CAST(of_string AS BLOB)) ELSE 0 END
-		                  + CASE WHEN typeof(of_string_array) = 'text' THEN length(CAST(of_string_array AS BLOB)) ELSE 0 END), 0),
-		   COALESCE(sum(COALESCE(length(CAST(of_string AS BLOB)), 0)
-		              + COALESCE(length(CAST(of_string_array AS BLOB)), 0)), 0)
+		              + CASE WHEN typeof(of_string_array) = 'text' THEN length(CAST(of_string_array AS BLOB)) ELSE 0 END), 0)
 		FROM chat_ios WHERE deleted_at IS NULL`
-	requireNoError(t, models.DB.WithContext(ctx).Raw(q).
-		Row().Scan(&m.plainRows, &m.framedRows, &m.plainBytes, &m.storedBytes))
+	requireNoError(t, models.DB.WithContext(ctx).Raw(query).Row().Scan(&m.plainRows, &m.plainBytes))
 	return m
 }
 
-// 短响应体成帧后反而更大，不能要求零明文。逐段用生产打包器复核，
-// 调用方再独立限制残留字节不超过 1%，避免打包器自身故障造成假通过。
+// 短响应体成帧后反而更大。逐段用生产打包器复核，调用方另设 1% 字节上限。
 func assertRemainingPlainUnpackable(t *testing.T, ctx context.Context) int64 {
 	t.Helper()
-	var (
-		segs    int64
-		left    int64
-		longest int
-	)
+	var left int64
 	for _, col := range []string{"of_string", "of_string_array"} {
 		query := fmt.Sprintf(`SELECT id, %[1]s FROM chat_ios
 			WHERE deleted_at IS NULL AND typeof(%[1]s) = 'text' ORDER BY id`, col)
 		scanWorkColumn(t, ctx, query, func(id uint, raw []byte) {
 			if models.PackColumnValue(raw) != nil {
-				t.Fatalf("行 %d 的 %s 有 %d 字节明文，而且它**压得动**——这一行被漏掉了",
-					id, col, len(raw))
+				t.Fatalf("行 %d 的 %s 仍有 %d 字节可压缩明文", id, col, len(raw))
 			}
-			segs++
 			left += int64(len(raw))
-			longest = max(longest, len(raw))
 		})
 	}
-	t.Logf("【核对】残留明文 %d 段 / %s（最长 %d 字节）：都是压不动的短响应体，符合规则 1",
-		segs, humanBytesReal(left), longest)
 	return left
 }
 
-// 阶段 6 源库的 input 可能已是块引用。DecompressBytes 只解逐行帧，
-// 必须让两侧的 AfterFind 各自用查询所在的事务读取各自的块表。
-func openSourceModel(t *testing.T, path string) *gorm.DB {
-	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	requireNoError(t, err)
-	sqlDB, err := db.DB()
-	requireNoError(t, err)
-	restrictSourceToReads(t, sqlDB)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	return db
-}
-
-func verifyAllColumnsAgainstSource(t *testing.T, ctx context.Context, srcDB *gorm.DB) (int64, int64) {
-	t.Helper()
-	var ids []uint
-	requireNoError(t, srcDB.WithContext(ctx).Raw(
-		`SELECT id FROM chat_ios WHERE deleted_at IS NULL ORDER BY id`).Scan(&ids).Error)
-	if len(ids) == 0 {
-		t.Fatal("源库里一行都没有")
-	}
-
-	var seen, outSize int64
-	for chunk := range slices.Chunk(ids, migrationCheckBatch) {
-		src, err := gorm.G[models.ChatIO](srcDB).Where("id IN ?", chunk).Find(ctx)
-		if err != nil {
-			t.Fatalf("读源库行 %d..%d 失败：%v", chunk[0], chunk[len(chunk)-1], err)
-		}
-		if len(src) != len(chunk) {
-			t.Fatalf("源库行 %d..%d 只读到 %d 行，期望 %d", chunk[0], chunk[len(chunk)-1], len(src), len(chunk))
-		}
-		verifyMigrationBatch(t, ctx, src, true)
-		for _, s := range src {
-			seen++
-			outSize += int64(len(s.OfString)) + int64(len(s.OfStringArray))
-		}
-	}
-
-	assertTargetRowCount(t, ctx, seen)
-	return seen, outSize
-}
-
-// 旧流式响应曾留下 8,932 个空串。迁移和回滚都要将其写为 NULL，才能只靠 typeof
-// 判断候选行。生产轮询不能读载荷：实测 length 扫描耗时 4.2 秒，在 DELETE 模式下阻塞写入。
 func assertNoEmptyText(t *testing.T, ctx context.Context) {
 	assertNoColumnMatches(t, ctx, "typeof(%[1]s) = 'text' AND %[1]s = ''")
 }

@@ -54,7 +54,6 @@ function renderDialog(source: QuotaSource | null) {
       onOpenChange={() => {}}
       source={source}
       builtins={BUILTINS}
-      defaults={{ refresh: 60, warning: 80 }}
       onSaved={onSaved}
     />
   )
@@ -86,31 +85,11 @@ describe("数据源编辑器 · 新增", () => {
 })
 
 describe("数据源编辑器 · 登录型内置适配器", () => {
-  it("超算给出环境变量输入框，占位符直接写明要填哪两个键", () => {
-    // 键名由适配器读死，界面不写出来用户只能靠猜或者翻源码
-    renderDialog(login)
-    expect(screen.getByText("环境变量")).toBeInTheDocument()
-    expect(envInput()).toBeInTheDocument()
-  })
-
-  it("填好的账号口令随保存提交", async () => {
+  it("按占位符里的环境变量名填写并提交账号口令", async () => {
     const { user, save } = renderDialog(login)
+    expect(screen.getByText("环境变量")).toBeInTheDocument()
     await user.type(envInput(), "SCNET_USER=alice{enter}SCNET_PASS=hunter2")
     expect((await save()).env).toEqual({ SCNET_USER: "alice", SCNET_PASS: "hunter2" })
-  })
-
-  it("已保存的凭据以掩码回填，不动它就是原样回传（由服务端还原）", async () => {
-    // 回填成空会让"保存一个改了超时的源"顺手把口令清掉；回填掩码则服务端
-    // 认得出"没改过"，这正是 MaskSource / ResolveSourceSecrets 的约定
-    const { save } = renderDialog({
-      ...login,
-      baseUrl: "https://www.scnet.cn",
-      env: { SCNET_USER: "alice", SCNET_PASS: "****4321" },
-    })
-
-    expect(screen.getByDisplayValue("https://www.scnet.cn")).toBeInTheDocument()
-    expect(envInput()).toHaveValue("SCNET_USER=alice\nSCNET_PASS=****4321")
-    expect((await save()).env).toEqual({ SCNET_USER: "alice", SCNET_PASS: "****4321" })
   })
 })
 
@@ -132,13 +111,13 @@ describe("数据源编辑器 · 编辑已有源", () => {
   })
 
   it("高级项（请求头 / 查询参数 / 固定字段 / 字段映射）回填后仍在配置里", async () => {
-    const { click, save } = renderDialog({
-      ...http,
+    const fields = {
       headers: { "x-foo": "bar", "x-org": "acme" },
       query: { page: "1" },
       constants: { window: "month" },
       map: { label: "name", unit: "=CREDITS" },
-    })
+    }
+    const { click, save } = renderDialog({ ...http, ...fields })
 
     expect(screen.getByDisplayValue("https://api.example.com/usage")).toBeInTheDocument()
     await click("展开高级")
@@ -146,11 +125,7 @@ describe("数据源编辑器 · 编辑已有源", () => {
     expect(screen.getByDisplayValue("page=1")).toBeInTheDocument()
     expect(screen.getByDisplayValue("window=month")).toBeInTheDocument()
     expect(screen.getByDisplayValue(/label=name\s*unit==CREDITS/)).toBeInTheDocument()
-    const sent = await save()
-    expect(sent.headers).toEqual({ "x-foo": "bar", "x-org": "acme" })
-    expect(sent.query).toEqual({ page: "1" })
-    expect(sent.constants).toEqual({ window: "month" })
-    expect(sent.map).toEqual({ label: "name", unit: "=CREDITS" })
+    expect(await save()).toEqual({ ...http, ...fields })
   })
 
   it("多行填写的请求头与查询参数随保存提交", async () => {
@@ -188,8 +163,8 @@ describe("数据源编辑器 · 编辑已有源", () => {
     expect(screen.getByDisplayValue("Authorization")).toBeInTheDocument()
   })
 
-  it("改一处、存一次，别的字段不受牵连", async () => {
-    const { user, save } = renderDialog({
+  it("只改名称时，回填的凭据掩码和其余配置原样提交", async () => {
+    const source = {
       ...login,
       id: "s4",
       baseUrl: "https://www.scnet.cn",
@@ -197,20 +172,14 @@ describe("数据源编辑器 · 编辑已有源", () => {
       timeout: 45,
       warningAt: 90,
       env: { SCNET_USER: "alice", SCNET_PASS: "****4321" },
-    })
-
+    }
+    const { user, save } = renderDialog(source)
+    expect(screen.getByDisplayValue(source.baseUrl)).toBeInTheDocument()
+    expect(envInput()).toHaveValue("SCNET_USER=alice\nSCNET_PASS=****4321")
     const name = screen.getByDisplayValue("超算")
     await user.clear(name)
     await user.type(name, "超算（主）")
-    expect(await save()).toMatchObject({
-      id: "s4",
-      name: "超算（主）",
-      builtin: "scnet",
-      baseUrl: "https://www.scnet.cn",
-      path: "/console/api/plan",
-      timeout: 45,
-      warningAt: 90,
-    })
+    expect(await save()).toEqual({ ...source, name: "超算（主）" })
   })
 })
 

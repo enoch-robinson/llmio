@@ -119,7 +119,6 @@ export function QuotaEditorDialog({
   onOpenChange: (open: boolean) => void
   source: QuotaSource | null
   builtins: QuotaBuiltinInfo[]
-  defaults: { refresh: number; warning: number }
   onSaved: (saved: QuotaSource, deleted?: boolean) => void
 }) {
   const { t } = useTranslation(["quota", "common"])
@@ -128,11 +127,10 @@ export function QuotaEditorDialog({
   const [form, setForm] = useState(() => ({ ...(source ?? newSource) }))
   const [texts, setTexts] = useState(() => textsOf(source))
   const [advanced, setAdvanced] = useState(false)
-  const [testing, setTesting] = useState(false)
-  const [test, setTest] = useState<QuotaTestResult | null>(null)
-  const [writing, setWriting] = useState<"save" | "delete" | null>(null)
-  const saving = writing === "save"
-  const removing = writing === "delete"
+  const [pending, setPending] = useState<"test" | "save" | "delete">()
+  const [trial, setTrial] = useState<{ form: QuotaSource; texts: typeof texts; result: QuotaTestResult }>()
+  const testing = pending === "test"
+  const saving = pending === "save"
   const { auth } = form
   const authField = auth?.type === "basic" ? "user" : "header"
   const curBuiltin = builtins.find((b) => b.id === form.builtin)
@@ -200,26 +198,15 @@ export function QuotaEditorDialog({
     return out
   }
 
-  const doTest = async () => {
-    setTesting(true)
-    setTest(null)
+  const perform = async (action: "test" | "save" | "delete") => {
+    setPending(action)
     try {
-      const res = await testQuotaSource(build())
-      setTest(res)
-      if (!res.ok) toast.error(t("test.fail"), { description: res.error })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setTest({ ok: false, items: [], status: "unknown", error: msg, durationMs: 0 })
-      toast.error(t("error.test"), { description: msg })
-    } finally {
-      setTesting(false)
-    }
-  }
-
-  const write = async (action: "save" | "delete") => {
-    setWriting(action)
-    try {
-      if (action === "delete") {
+      if (action === "test") {
+        setTrial(undefined)
+        const result = await testQuotaSource(build())
+        setTrial({ form, texts, result })
+        if (!result.ok) toast.error(t("test.fail"), { description: result.error })
+      } else if (action === "delete") {
         if (!source) return
         await deleteQuotaSource(source.id)
         onSaved({ ...form, id: source.id }, true)
@@ -228,11 +215,13 @@ export function QuotaEditorDialog({
         onSaved(await save(build()))
       }
     } catch (err) {
-      toast.error(t(action === "save" ? "error.save" : "error.delete"), {
-        description: err instanceof Error ? err.message : String(err),
-      })
+      const error = err instanceof Error ? err.message : String(err)
+      if (action === "test") {
+        setTrial({ form, texts, result: { ok: false, items: [], status: "unknown", error, durationMs: 0 } })
+      }
+      toast.error(t(`error.${action}`), { description: error })
     } finally {
-      setWriting(null)
+      setPending(undefined)
     }
   }
 
@@ -456,7 +445,7 @@ export function QuotaEditorDialog({
 
           {input("note", t("editor.note"), t("editor.note_placeholder"))}
 
-          {test && <TestPanel result={test} />}
+          {trial?.form === form && trial.texts === texts && <TestPanel result={trial.result} />}
         </div>
 
         <DialogFooter className="gap-2 sm:justify-end">
@@ -464,21 +453,21 @@ export function QuotaEditorDialog({
             <Button
               variant="destructive"
               className="sm:mr-auto"
-              disabled={!!writing}
-              onClick={() => write("delete")}
+              disabled={!!pending}
+              onClick={() => perform("delete")}
             >
-              {removing && <Loader2 className="size-3.5 animate-spin" />}
+              {pending === "delete" && <Loader2 className="size-3.5 animate-spin" />}
               {t("common:actions.delete")}
             </Button>
           )}
-          <Button variant="outline" disabled={testing || saving} onClick={() => void doTest()}>
+          <Button variant="outline" disabled={!!pending} onClick={() => perform("test")}>
             {testing && <Loader2 className="size-3.5 animate-spin" />}
             {testing ? t("test.running") : t("test.run")}
           </Button>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common:actions.cancel")}
           </Button>
-          <Button disabled={!!writing} onClick={() => write("save")}>
+          <Button disabled={!!pending} onClick={() => perform("save")}>
             {saving && <Loader2 className="size-3.5 animate-spin" />}
             {saving ? t("common:actions.saving") : t("common:actions.save")}
           </Button>
@@ -490,7 +479,6 @@ export function QuotaEditorDialog({
 
 function TestPanel({ result }: { result: QuotaTestResult }) {
   const { t } = useTranslation(["quota", "common"])
-  const [rawOpen, setRawOpen] = useState(false)
   const items = itemsOf(result)
 
   return (
@@ -544,19 +532,17 @@ function TestPanel({ result }: { result: QuotaTestResult }) {
         result.ok && <p className="text-xs text-muted-foreground">{t("test.no_items")}</p>
       )}
 
-      {(result.rawValue !== undefined || result.error) && (
-        <Collapsible open={rawOpen} onOpenChange={setRawOpen}>
+      {result.rawValue !== undefined && (
+        <Collapsible>
           <CollapsibleTrigger asChild>
             <Button variant="ghost" size="sm" className="justify-start px-0 text-xs">
               {t("test.raw")}
             </Button>
           </CollapsibleTrigger>
           <CollapsibleContent className="pt-2">
-            {result.rawValue !== undefined && (
-              <div className="max-h-56 overflow-auto rounded-sm border border-border bg-background p-2">
-                <JsonTree data={result.rawValue} />
-              </div>
-            )}
+            <div className="max-h-56 overflow-auto rounded-sm border border-border bg-background p-2">
+              <JsonTree data={result.rawValue} />
+            </div>
           </CollapsibleContent>
         </Collapsible>
       )}

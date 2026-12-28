@@ -193,7 +193,7 @@ type adapter struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	terminal  terminalKind
+	observed  bool // Passthrough can observe a terminal inside a suppressed frame.
 	dropFrame bool
 	ptRaw     []byte
 	*conversion
@@ -278,7 +278,7 @@ func (a *adapter) handleLine(line, raw []byte) error {
 			a.pending = append(a.pending, a.ptRaw...)
 		}
 		a.ptRaw = a.ptRaw[:0]
-		if buffered && a.terminal != notTerminal {
+		if buffered && a.observed {
 			a.end = io.EOF
 		}
 	} else if len(ev.data) != 0 {
@@ -303,7 +303,7 @@ func (a *adapter) fail(message, code string) {
 	default:
 		// Only complete, classified frames are ever forwarded.
 		a.ptRaw = nil
-		if a.terminal == notTerminal {
+		if !a.observed {
 			data, _ := json.Marshal(responsesErrorEvent{Type: "error", Code: "upstream_error", Message: message})
 			a.pending = appendSSE(a.pending, "error", data)
 		}
@@ -615,20 +615,6 @@ func publicErrorCode(code string) string {
 	return ""
 }
 
-func extractErrorCode(raw json.RawMessage, fallbackCode, fallbackType string) string {
-	var eb apiError
-	if json.Unmarshal(raw, &eb) != nil {
-		eb = apiError{}
-	}
-	if eb.Type == "error" {
-		eb.Type = ""
-	}
-	if fallbackType == "error" {
-		fallbackType = ""
-	}
-	return cmp.Or(eb.Code, eb.Type, fallbackCode, fallbackType)
-}
-
 // Passthrough Responses stream
 func maxPassthroughEventBytes() int {
 	return maxSSEEventBytes*4 + maxSSELineBytes
@@ -668,7 +654,7 @@ func (ev *sseEvent) eventName(typ string) string {
 
 func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	if bytes.Equal(bytes.TrimSpace(ev.data), []byte("[DONE]")) {
-		return a.terminal == notTerminal
+		return !a.observed
 	}
 	header, err := ev.decodeHeader()
 	if ev.suppressed(header, err) {
@@ -683,7 +669,7 @@ func (a *adapter) observePassthroughEvent(ev *sseEvent) bool {
 	case terminalCompleted, terminalIncomplete:
 		a.reportTerminal(kind)
 	}
-	a.terminal = kind
+	a.observed = true
 	a.observer = ResponseObserver{}
 	return kind == terminalFailed
 }
@@ -706,7 +692,7 @@ func (a *adapter) passLine(field string, value, raw []byte) error {
 	if a.dropFrame {
 		return nil
 	}
-	sentinel := a.terminal == notTerminal && field == "data" && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]"))
+	sentinel := !a.observed && field == "data" && bytes.Equal(bytes.TrimSpace(value), []byte("[DONE]"))
 	if sentinel || field == "event" && string(value) == "codex.rate_limits" {
 		a.dropFrame = true
 		a.ptRaw = a.ptRaw[:0]
@@ -798,7 +784,6 @@ type eventEnvelope struct {
 	Arguments    string          `json:"arguments"`
 	Item         json.RawMessage `json:"item"`
 	Response     json.RawMessage `json:"response"`
-	Error        json.RawMessage `json:"error"`
 	Usage        json.RawMessage `json:"usage"`
 	Code         string          `json:"code"`
 	Message      string          `json:"message"`
@@ -1005,19 +990,21 @@ func (a *adapter) handleEvent(ev *sseEvent) error {
 	defer func() { *env = eventEnvelope{} }()
 	err := json.Unmarshal(ev.data, env)
 	name := ev.eventName(env.Type)
+	kind := notTerminal
 	if terminalName(name) || terminalName(env.Type) {
 		header, decodeErr := ev.decodeHeader()
-		a.terminal = a.transition(name, header, decodeErr)
-		if a.terminal == invalidTerminal || a.terminal == terminalFailed {
+		kind = a.transition(name, header, decodeErr)
+		if kind == invalidTerminal || kind == terminalFailed {
 			return nil
 		}
 	}
 	if err != nil {
 		return errMalformed
 	}
+	if kind != notTerminal || name == "response.created" {
+		return a.handleResponse(kind, env)
+	}
 	switch name {
-	case "response.created", "response.completed", "response.incomplete", "response.failed", "error":
-		return a.handleResponse(name, env)
 	case "response.output_text.delta":
 		return a.eventPart(env, &a.text, env.Delta, false)
 	case "response.output_text.done":
@@ -1315,16 +1302,11 @@ func (a *adapter) emitTool(call chatToolCallDelta) {
 	a.emitChunk(chatDelta{ToolCalls: []chatToolCallDelta{call}}, nil, nil)
 }
 
-func (a *adapter) handleResponse(name string, env *eventEnvelope) error {
-	failed := name == "response.failed" || name == "error"
+func (a *adapter) handleResponse(kind terminalKind, env *eventEnvelope) error {
 	var resp responseObject
-	hasResponse := rawPresent(env.Response)
-	if hasResponse {
+	if rawPresent(env.Response) {
 		if err := json.Unmarshal(env.Response, &resp); err != nil {
-			if !failed {
-				return errMalformed
-			}
-			resp = responseObject{}
+			return errMalformed
 		}
 		a.id = cmp.Or(resp.ID, a.id)
 		a.model = cmp.Or(resp.Model, a.model)
@@ -1332,7 +1314,7 @@ func (a *adapter) handleResponse(name string, env *eventEnvelope) error {
 			a.created = resp.CreatedAt
 		}
 	}
-	if name == "response.created" {
+	if kind == notTerminal {
 		a.start()
 		return nil
 	}
@@ -1340,29 +1322,15 @@ func (a *adapter) handleResponse(name string, env *eventEnvelope) error {
 	if a.usage == nil {
 		a.usage = decodeUsage(env.Usage)
 	}
-	if failed || resp.Status == "failed" {
-		message, code := "upstream response failed", ""
-		if resp.Error != nil {
-			code = resp.Error.Code
-		}
-		if failed && code == "" {
-			code = extractErrorCode(env.Error, env.Code, env.Type)
-		}
-		if a.mode == chatStream && name == "error" {
-			message = "upstream error"
-		}
-		a.fail(message, code)
-		return nil
-	}
-	return a.finish(name, &resp, env.Response)
+	return a.finish(kind, &resp, env.Response)
 }
 
-func (a *adapter) finish(name string, resp *responseObject, raw json.RawMessage) error {
+func (a *adapter) finish(kind terminalKind, resp *responseObject, raw json.RawMessage) error {
 	if a.created == 0 {
 		a.created = time.Now().Unix()
 	}
 	hasResponse := rawPresent(raw)
-	incomplete := resp.Status == "incomplete" || name == "response.incomplete" && (a.mode == chatStream || !hasResponse)
+	incomplete := resp.Status == "incomplete" || kind == terminalIncomplete && (a.mode == chatStream || !hasResponse)
 	var err error
 	switch {
 	case a.mode == chatStream:
@@ -1400,7 +1368,7 @@ func (a *adapter) finish(name string, resp *responseObject, raw json.RawMessage)
 	if err != nil {
 		return err
 	}
-	a.reportTerminal(a.terminal)
+	a.reportTerminal(kind)
 	if a.mode == chatStream {
 		a.start()
 		reason := resp.finishReason(incomplete, hasResponse && len(a.tools) > 0)

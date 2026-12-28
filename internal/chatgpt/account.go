@@ -130,6 +130,14 @@ func (a *account) note(action string) {
 	a.View.Events = a.View.Events[:min(50, len(a.View.Events))]
 }
 
+type pendingWrite uint8
+
+const (
+	writeClean pendingWrite = iota
+	retryProtection
+	retryRotation
+)
+
 type Manager struct {
 	db           *gorm.DB
 	key          cipher.AEAD
@@ -156,8 +164,7 @@ type Manager struct {
 	endSession   context.CancelFunc
 	// Serialize credential mutations, not status reads or stream cleanup.
 	mutations    chan struct{}
-	unsaved      bool
-	dirty        bool
+	pendingWrite pendingWrite
 	planRevision uint64
 	syncing      bool
 }
@@ -299,31 +306,23 @@ func (m *Manager) save(a account) error {
 		m.session, m.endSession = context.WithCancel(context.Background())
 	}
 	m.version, m.data = v, a
-	m.unsaved = false
-	m.dirty = false
+	m.pendingWrite = writeClean
 	return nil
 }
 
 // Unlike granting access, a protective state must take effect even when the
 // database is unavailable. Run retries the same state without unblocking it.
 func (m *Manager) protect(a account) {
-	if m.unsaved {
-		// Merge late grant decisions into the pending rotation. Persisting
-		// its transient reauthorize marker would strand the new credentials.
+	if m.pendingWrite == retryRotation {
+		// Keep dispatch blocked until the replacement and any late plan
+		// decisions are durable. Only the copy sent to save is unblocked.
 		m.data = a
-		m.retryRotationLocked()
-		return
+		a.View.Status = "connected"
+		a.note("refresh_saved")
+		_ = m.save(a)
+	} else if m.save(a) != nil {
+		m.data, m.pendingWrite = a, retryProtection
 	}
-	if m.save(a) != nil {
-		m.data, m.dirty = a, true
-	}
-}
-
-func (m *Manager) retryRotationLocked() {
-	a := m.data
-	a.View.Status = "connected"
-	a.note("refresh_saved")
-	_ = m.save(a) // On failure retain the blocked state and retry in Run.
 }
 
 func (m *Manager) beginMutation(ctx context.Context) error {
@@ -491,8 +490,7 @@ func (m *Manager) finishRefreshLocked(previous string, next siwc.Credentials, er
 		// Keep the replacement, but do not dispatch until it is durable.
 		a.View.Status = "reauthorize"
 		a.note("refresh_save_failed")
-		m.data = a
-		m.unsaved = true
+		m.data, m.pendingWrite = a, retryRotation
 		return "", err
 	}
 	return next.AccessToken, nil
@@ -538,10 +536,8 @@ func (m *Manager) Run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		m.mu.Lock()
-		if m.unsaved {
-			m.retryRotationLocked()
-		} else if m.dirty {
-			_ = m.save(m.data)
+		if m.pendingWrite != writeClean {
+			m.protect(m.data)
 		}
 		s, synced := m.data.status(), m.data.Synced
 		if m.pending != nil && time.Now().After(m.pending.until) {

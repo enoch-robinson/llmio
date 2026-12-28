@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"strings"
@@ -27,15 +28,10 @@ import (
 func TestWAL_RealCopyAcceptance(t *testing.T) {
 	srcPath := realDBForMigration(t)
 
-	work := copyForMigrationNamed(t, srcPath, "work-wal", "wal.db")
-	t.Cleanup(func() {
-		_ = os.Remove(work)
-		_ = os.Remove(work + "-wal")
-		_ = os.Remove(work + "-shm")
-	})
+	work := copyForMigration(t, srcPath)
 
 	srcMode := journalMode(t, work)
-	t.Logf("源库 %s（%s，journal_mode=%s）", srcPath, humanBytesReal(fileSize(t, srcPath)), srcMode)
+	t.Logf("源库 %s（%s，journal_mode=%s）", srcPath, humanBytesReal(fileSizeOf(t, srcPath)), srcMode)
 
 	t.Run("长读不再挡写", func(t *testing.T) { walRealReadBlocksWriter(t, work) })
 	t.Run("wal峰值与checkpoint推进", func(t *testing.T) { walRealCheckpointGrowth(t, work) })
@@ -122,11 +118,11 @@ func realWriteTarget(t *testing.T, db *sql.DB) (string, uint) {
 // 但「读还挡不挡写」这个机制在副本上就能验死。读用的是 db_stats_real_test 里
 // 那句闯过祸的全表载荷求和——它就是生产长读的形状。
 func walRealReadBlocksWriter(t *testing.T, work string) {
-	writer := openSQL(t, walRealDSN(work), 1)
+	writer := openSQL(t, walRealDSN(work))
 	defer writer.Close()
 	requireWALMode(t, writer)
 
-	reader := openSQL(t, walRealDSN(work), 1)
+	reader := openSQL(t, walRealDSN(work))
 	defer reader.Close()
 
 	table, victim := realWriteTarget(t, reader)
@@ -135,16 +131,13 @@ func walRealReadBlocksWriter(t *testing.T, work string) {
 
 	// 热身：刚复制出来的库全是脏页，不热身的话第一次写会把内核刷盘的账
 	// 算到 WAL 头上（db_stats_real_test 同款理由）。
-	warmup := runWriter(t, writer, victim, 3*time.Second, nil)
+	warmup := runWriter(t, writer, table, victim, 3*time.Second, nil)
 	t.Logf("【写】热身 %d 次（不计）：%s", warmup.count, warmup.stall())
 
-	win := runWriter(t, writer, victim, 30*time.Second, func(done <-chan struct{}) {
+	win := runWriter(t, writer, table, victim, 30*time.Second, func(ctx context.Context) {
 		// 小库上一句重读毫秒就完，按固定次数跑窗口会空转；读到窗口收工为止。
-		// 注意 runWriter 的契约是 payload 自己返回（返回时才 close done），
-		// 所以这里必须自带墙钟上限，不能等 done。
-		deadline := time.Now().Add(30 * time.Second)
 		reads := 0
-		for !isClosed(done) && time.Now().Before(deadline) {
+		for ctx.Err() == nil {
 			reads++
 			if _, err := reader.Exec(heavyQ); err != nil {
 				t.Logf("【读】第 %d 次失败（WAL 下读不该被写挡，记下现场）：%v", reads, err)
@@ -171,12 +164,12 @@ func walRealReadBlocksWriter(t *testing.T, work string) {
 // 增长量本身是磁盘相关的观察值，只报不判；判的是两个硬下限：写零失败、
 // 读释放后 TRUNCATE 能把 -wal 截到 0。
 func walRealCheckpointGrowth(t *testing.T, work string) {
-	writer := openSQL(t, walRealDSN(work), 1)
+	writer := openSQL(t, walRealDSN(work))
 	defer writer.Close()
 	requireWALMode(t, writer)
-	reader := openSQL(t, walRealDSN(work), 1)
+	reader := openSQL(t, walRealDSN(work))
 	defer reader.Close()
-	ckptr := openSQL(t, walRealDSN(work), 1)
+	ckptr := openSQL(t, walRealDSN(work))
 	defer ckptr.Close()
 
 	table, victim := realWriteTarget(t, reader)
@@ -217,12 +210,10 @@ func walRealCheckpointGrowth(t *testing.T, work string) {
 		}
 	}()
 
-	win := runWriter(t, writer, victim, 10*time.Second, func(done <-chan struct{}) {
+	win := runWriter(t, writer, table, victim, 10*time.Second, func(ctx context.Context) {
 		// 长读还持着、写入还在流：周期性 PASSIVE 就是第 4 条问的现场。
 		// 小库上一次写几 KB，只有持续写 + 周期 checkpoint 才看得到推进/追赶。
-		// 同样自带墙钟上限：done 由本函数的返回触发，不能反过来等它。
-		deadline := time.Now().Add(10 * time.Second)
-		for i := 1; !isClosed(done) && time.Now().Before(deadline); i++ {
+		for i := 1; ctx.Err() == nil; i++ {
 			busy, logPages, ckptPages, err := runCheckpoint(ckptr, "PASSIVE")
 			if err != nil {
 				t.Logf("【checkpoint】第 %d 次失败：%v", i, err)
@@ -230,7 +221,7 @@ func walRealCheckpointGrowth(t *testing.T, work string) {
 			}
 			t.Logf("【checkpoint】第 %d 次（长读持锁 + 并发写）：busy=%d，WAL %d 页，已并回 %d 页", i, busy, logPages, ckptPages)
 			select {
-			case <-done:
+			case <-ctx.Done():
 			case <-time.After(2 * time.Second):
 			}
 		}
@@ -286,7 +277,7 @@ func runCheckpoint(db *sql.DB, mode string) (int64, int64, int64, error) {
 // 「要不要把日志写入挪出响应路径」——数字小到不需要，就不动契约。
 // 探针表用完即删，不碰业务表。
 func walRealCommitThroughput(t *testing.T, work string) {
-	db := openSQL(t, walRealDSN(work), 1)
+	db := openSQL(t, walRealDSN(work))
 	defer db.Close()
 	requireWALMode(t, db)
 
@@ -296,9 +287,7 @@ func walRealCommitThroughput(t *testing.T, work string) {
 	if _, err := db.Exec(`CREATE TABLE wal_probe (id INTEGER PRIMARY KEY, payload TEXT)`); err != nil {
 		t.Fatalf("建探针表失败：%v", err)
 	}
-	t.Cleanup(func() {
-		db.Exec(`DROP TABLE wal_probe`)
-	})
+	defer db.Exec(`DROP TABLE wal_probe`)
 
 	payload := strings.Repeat("x", 1024)
 	const n = 2000
@@ -321,7 +310,7 @@ func walRealCommitThroughput(t *testing.T, work string) {
 // 而且做完之后旧的 -wal 要被截干净，写入要照常工作。子测试排在最后，
 // 正是因为前面所有连接此时都已关闭。
 func walRealRollbackToDelete(t *testing.T, work string) {
-	db := openSQL(t, work, 1)
+	db := openSQL(t, work)
 	table, victim := realWriteTarget(t, db)
 	var mode string
 	if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
@@ -335,7 +324,7 @@ func walRealRollbackToDelete(t *testing.T, work string) {
 	}
 
 	// 重开验证：模式确实是 delete，-wal 截干净，写入照常。
-	db = openSQL(t, work, 1)
+	db = openSQL(t, work)
 	defer db.Close()
 	if journalMode(t, work) != "delete" {
 		t.Fatal("重开后 journal_mode 不是 delete")
@@ -369,14 +358,9 @@ func TestWAL_RealCopyVacuumOnWAL(t *testing.T) {
 	}
 	src := realDBForMigration(t)
 
-	work := copyForMigrationNamed(t, src, "work-wal-vacuum", "vacuum.db")
-	t.Cleanup(func() {
-		_ = os.Remove(work)
-		_ = os.Remove(work + "-wal")
-		_ = os.Remove(work + "-shm")
-	})
+	work := copyForMigration(t, src)
 
-	db := openSQL(t, walRealDSN(work), 1)
+	db := openSQL(t, walRealDSN(work))
 	defer db.Close()
 	requireWALMode(t, db)
 
@@ -387,7 +371,7 @@ func TestWAL_RealCopyVacuumOnWAL(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pagesBefore); err != nil {
 		t.Fatalf("读 page_count 失败：%v", err)
 	}
-	sizeBefore := fileSize(t, work)
+	sizeBefore := fileSizeOf(t, work)
 	t.Logf("【前】%s，%d 页，freelist %d 页，journal_mode=%s",
 		humanBytesReal(sizeBefore), pagesBefore, freelistBefore, journalMode(t, work))
 
@@ -414,7 +398,7 @@ func TestWAL_RealCopyVacuumOnWAL(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pagesAfter); err != nil {
 		t.Fatalf("读 page_count 失败：%v", err)
 	}
-	sizeAfter := fileSize(t, work)
+	sizeAfter := fileSizeOf(t, work)
 	t.Logf("【后】%s（Δ %s），%d→%d 页，freelist %d 页，VACUUM 用了 %s，-wal %s",
 		humanBytesReal(sizeAfter), humanBytesReal(sizeAfter-sizeBefore),
 		pagesBefore, pagesAfter, freelistAfter, elapsed,

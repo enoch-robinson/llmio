@@ -92,9 +92,6 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 		}
 	}
 	a.SyncFailed = false
-	if a.View.Status == "sync_failed" { // Records saved before catalog state was separated.
-		a.View.Status = "connected"
-	}
 	if recheck && revision == m.planRevision {
 		a.Restricted, a.Exhausted = false, false
 	}

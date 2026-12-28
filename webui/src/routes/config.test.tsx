@@ -901,12 +901,15 @@ describe("系统配置页 · 数据库压缩", () => {
     expect(button("迁移中…")).toBeDisabled()
     await click("更多操作")
     expect(button("回滚为明文")).toBeDisabled()
+    const stale = deferNextInAct(mocked.getCompression)
+    await tick()
     withCompression({ state: { status: "paused" } })
     await click("暂停")
     expect(mocked.pauseCompression).toHaveBeenCalledTimes(1)
+    await stale.resolve(compressionStatus({ running: true }))
     expect(button("开始迁移")).toBeEnabled()
     await tick()
-    expect(mocked.getCompression).toHaveBeenCalledTimes(2)
+    expect(mocked.getCompression).toHaveBeenCalledTimes(3)
   })
 
   it("一行都没压过时回滚项在更多操作里是禁用的", async () => {

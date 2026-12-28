@@ -350,7 +350,7 @@ func TestUnsavedRefreshPlanFailure(t *testing.T) {
 				return c, nil
 			}
 			m.version++ // simulate a failed version-checked write
-			if m.Refresh(t.Context()) == nil || !m.unsaved {
+			if m.Refresh(t.Context()) == nil || m.Status().Status != "reauthorize" {
 				t.Fatal("rotation unexpectedly durable")
 			}
 			if code == "rate_limit_exceeded" {
@@ -369,7 +369,7 @@ func TestUnsavedRefreshPlanFailure(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			m.Run(ctx) // first maintenance pass still runs on shutdown
-			if m.unsaved || m.Status().Status != want {
+			if m.pendingWrite != writeClean || m.Status().Status != want {
 				t.Fatalf("recovery lost plan decision: %s", m.Status().Status)
 			}
 			next, err := Open(m.db, true)
@@ -555,6 +555,14 @@ func TestFailedSaveProtectsAccount(t *testing.T) {
 	mockFailure(t, 429, "rate_limit_exceeded")
 	if requestFailure(t, m) == nil || m.Status().Status != "limited" {
 		t.Fatal("failed persistence bypassed cooldown")
+	}
+	m.version--
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.Run(ctx)
+	next, err := Open(m.db, true)
+	if err != nil || next.Status().Status != "limited" {
+		t.Fatal("maintenance lost the pending cooldown")
 	}
 }
 

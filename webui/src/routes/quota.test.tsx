@@ -1,6 +1,7 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { render, screen, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { deferNextInAct } from "@/test/async"
 
 import QuotaPage from "@/routes/quota"
 import { QuotaEditorDialog } from "@/routes/quota-editor"
@@ -210,7 +211,7 @@ describe("后台刷新配置", () => {
     const dialog = () => (
       <QuotaEditorDialog
         open source={{ id: "s1", type: "http", name: "源", enabled: true }}
-        builtins={[]} defaults={{ refresh: 60, warning: 80 }} onOpenChange={vi.fn()} onSaved={vi.fn()}
+        builtins={[]} onOpenChange={vi.fn()} onSaved={vi.fn()}
       />
     )
     const { rerender } = render(dialog())
@@ -226,52 +227,41 @@ describe("后台刷新配置", () => {
 })
 
 describe("额度页", () => {
-  it("余量还没落地时不宣称「没有配置数据源」，并声明正在读取", () => {
-    run.mockReturnValue(new Promise(() => {}))
+  it("读取结束后才显示空态和手动添加入口", async () => {
+    const pending = deferNextInAct(run)
     render(<QuotaPage />)
-
     expect(screen.getByRole("status")).toHaveTextContent("正在读取余量")
     expect(screen.queryByText("还没有配置数据源")).not.toBeInTheDocument()
-  })
-
-  it("没有数据源时给出去处，而不是一片空白", async () => {
-    run.mockResolvedValue(runResult([]))
-    render(<QuotaPage />)
-
-    expect(await screen.findByText("还没有配置数据源")).toBeInTheDocument()
+    await pending.resolve(runResult([]))
+    expect(screen.getByText("还没有配置数据源")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "手动添加" })).toBeInTheDocument()
     expect(screen.queryByText("最紧张")).not.toBeInTheDocument()
   })
 
-  it("取数失败给出原文，而不是装成空态", async () => {
-    run.mockRejectedValue(new Error("上游 502"))
-    render(<QuotaPage />)
-
-    expect(await screen.findByText("读取余量失败")).toBeInTheDocument()
-    expect(screen.getByText("上游 502")).toBeInTheDocument()
-    expect(screen.queryByText("还没有配置数据源")).not.toBeInTheDocument()
-  })
-
-  it("重试按钮再跑一轮，且是强制取数（不走缓存）", async () => {
-    run.mockRejectedValueOnce(new Error("网络不可达"))
-    const user = userEvent.setup()
+  it("取数失败显示原文，重试强制刷新", async () => {
+    run.mockRejectedValueOnce(new Error("上游 502"))
     render(<QuotaPage />)
     const card = (await screen.findByText("读取余量失败")).parentElement!
-    run.mockClear()
-    await user.click(within(card).getByRole("button", { name: "刷新" }))
-
-    await waitFor(() => expect(run).toHaveBeenCalledWith({ force: true }))
+    expect(screen.getByText("上游 502")).toBeInTheDocument()
+    expect(screen.queryByText("还没有配置数据源")).not.toBeInTheDocument()
+    await userEvent.setup().click(within(card).getByRole("button", { name: "刷新" }))
+    expect(run).toHaveBeenLastCalledWith({ force: true })
     expect(await screen.findByText("最紧张")).toBeInTheDocument()
   })
 
-  it("单源刷新替换结果但不重读配置", async () => {
-    vi.mocked(refreshQuotaSource).mockResolvedValue(runResult([source({ latencyMs: 77 })]))
+  it("单源刷新不重读配置，早发的全量刷新不能覆盖单源结果", async () => {
+    const user = userEvent.setup()
     render(<QuotaPage />)
-    await userEvent.setup().click(await screen.findByRole("button", { name: /只刷新/ }))
-    expect(await screen.findByText("77ms")).toBeInTheDocument()
+    const single = await screen.findByRole("button", { name: /只刷新/ })
+    const slow = deferNextInAct(run)
+    await user.click(screen.getByRole("button", { name: "刷新" }))
+    vi.mocked(refreshQuotaSource).mockResolvedValueOnce(runResult([source({ latencyMs: 77 })]))
+    await user.click(single)
     expect(refreshQuotaSource).toHaveBeenCalledWith("s1")
-    expect(getConfig).toHaveBeenCalledTimes(1)
-    expect(run).toHaveBeenCalledTimes(1)
+    expect(getConfig).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenCalledTimes(2)
+    await slow.resolve(runResult([]))
+    expect(screen.getByText("77ms")).toBeInTheDocument()
   })
 
   it("摘要条把最紧张那条的名字与状态都写出来，状态不只靠颜色", async () => {
@@ -282,12 +272,13 @@ describe("额度页", () => {
     expect(bar).toHaveTextContent("85%")
   })
 
-  it("数据源照常渲染，条数与正常源数写进摘要", async () => {
+  it("正常源写进摘要，未给重置时间时省略倒计时", async () => {
     render(<QuotaPage />)
 
     expect(await screen.findByText(/共 1 条余量/)).toBeInTheDocument()
     expect(screen.getByText(/1\/1 个数据源正常/)).toBeInTheDocument()
     expect(screen.getByText("12ms")).toBeInTheDocument()
+    expect(screen.queryByText(/重置/)).not.toBeInTheDocument()
   })
 })
 
@@ -309,28 +300,12 @@ describe("额度页 · 用量环卡片", () => {
   })
 })
 
-describe("额度页 · 重置时间", () => {
-  it("报告还有多久重置——这是唯一会随时间变旧的读数", async () => {
-    showItems(item({
-      id: "fiveHour",
-      label: "5 小时限额",
-      window: "5h",
-      resetAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
-    }))
-    expect(await screen.findByText(/2 小时后重置/)).toBeInTheDocument()
-  })
-
-  it("重置时间已过时说「已到重置时间」，而不是负数或空白", async () => {
-    showItems(item({ resetAt: new Date(Date.now() - 60_000).toISOString() }))
-    expect(await screen.findByText(/已到重置时间/)).toBeInTheDocument()
-  })
-
-  it("没给重置时间的源不显示这一段，也不显示成 0", async () => {
-    render(<QuotaPage />)
-
-    await screen.findByText(/共 1 条余量/)
-    expect(screen.queryByText(/重置/)).not.toBeInTheDocument()
-  })
+it.each([
+  [2 * 3600_000, /2 小时后重置/],
+  [-60_000, /已到重置时间/],
+] as const)("重置时间偏移 %i 毫秒", async (offset, expected) => {
+  showItems(item({ window: "5h", resetAt: new Date(Date.now() + offset).toISOString() }))
+  expect(await screen.findByText(expected)).toBeInTheDocument()
 })
 
 it.each([
@@ -343,23 +318,29 @@ it.each([
 })
 
 describe("额度页 · 编辑入口", () => {
-  it("交给编辑器的是配置里那份完整源，而不是卡片上的取数结果", async () => {
+  it("用完整配置打开编辑器，旧保存回执不关闭重新打开的草稿", async () => {
     getConfig.mockResolvedValue(config([{ ...disabled, id: "s1", name: "测试源", enabled: true }]))
     const user = userEvent.setup()
     render(<QuotaPage />)
 
-    await user.click(
-      await screen.findByRole("button", { name: "数据源配置（接口 / 脚本 / 密钥）" })
-    )
+    const edit = () => screen.findByRole("button", { name: "数据源配置（接口 / 脚本 / 密钥）" })
+    await user.click(await edit())
 
     expect(screen.getByDisplayValue("https://api.example.com/usage")).toBeInTheDocument()
     expect(screen.getByDisplayValue("45")).toBeInTheDocument()
+
+    const saved = deferNextInAct(update)
+    await user.click(screen.getByRole("button", { name: "保存" }))
+    await user.click(screen.getByRole("button", { name: "取消" }))
+    await user.click(await edit())
+    await user.type(screen.getByDisplayValue("测试源"), "草稿")
+    await saved.resolve({ ...disabled, id: "s1" })
+    expect(screen.getByDisplayValue("测试源草稿")).toBeInTheDocument()
   })
 })
 
 describe("额度页 · 停用的数据源", () => {
   const enabled = { ...disabled, enabled: true }
-  const enable = async () => userEvent.setup().click(await screen.findByRole("button", { name: "启用" }))
 
   beforeEach(() => {
     getConfig.mockResolvedValue(config([disabled]))
@@ -367,35 +348,18 @@ describe("额度页 · 停用的数据源", () => {
     update.mockResolvedValue(enabled)
   })
 
-  it("停用源仍然是一张卡，而不是从页面上消失", async () => {
-    render(<QuotaPage />)
-
-    expect(await screen.findByText("备用的超算")).toBeInTheDocument()
-    expect(screen.getByText("已停用")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "启用" })).toBeInTheDocument()
-    expect(screen.queryByText("还没有配置数据源")).not.toBeInTheDocument()
-  })
-
-  it("一个都没启用时说清是「全停了」，而不是说「还没配置」", async () => {
-    render(<QuotaPage />)
-
-    expect(await screen.findByText(/所有数据源都已停用/)).toBeInTheDocument()
-    expect(screen.queryByText(/个数据源正常/)).not.toBeInTheDocument()
-  })
-
-  it("点「启用」发出的是配置里那一份完整源，而不是只有 id 与开关", async () => {
-    render(<QuotaPage />)
-    await enable()
-    await waitFor(() => expect(update).toHaveBeenCalledWith({ ...disabled, enabled: true }))
-  })
-
-  it("启用后连配置一起重取，卡片当场变成正常卡", async () => {
+  it("全停时显示停用卡，启用提交完整配置并刷新为正常卡", async () => {
     getConfig.mockResolvedValueOnce(config([disabled])).mockResolvedValue(config([enabled]))
     run.mockResolvedValueOnce(runResult([])).mockResolvedValue(
       runResult([source({ id: "s2", name: "备用的超算" })])
     )
     render(<QuotaPage />)
-    await enable()
+    expect(await screen.findByText("备用的超算")).toBeInTheDocument()
+    expect(screen.getByText("已停用")).toBeInTheDocument()
+    expect(screen.getByText(/所有数据源都已停用/)).toBeInTheDocument()
+    expect(screen.queryByText(/个数据源正常|还没有配置数据源/)).not.toBeInTheDocument()
+    await userEvent.setup().click(screen.getByRole("button", { name: "启用" }))
+    expect(update).toHaveBeenCalledWith(enabled)
     expect(getConfig).toHaveBeenCalledTimes(2)
     expect(await screen.findByText("12ms")).toBeInTheDocument()
     expect(screen.queryByText("已停用")).not.toBeInTheDocument()

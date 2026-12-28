@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import {
   AlertTriangle,
@@ -18,6 +18,7 @@ import { QuotaSettingsDialog } from "@/routes/quota-settings"
 import { QuotaSourceViewDialog } from "@/routes/quota-source-view"
 import { RefreshSelect } from "@/components/refresh-select"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { useResource } from "@/lib/use-resource"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
 import {
@@ -51,7 +52,6 @@ import {
   type QuotaChartStyle,
   type QuotaItem,
   type QuotaOverridePatch,
-  type QuotaRunResult,
   type QuotaSource,
   type QuotaSourceResult,
   type QuotaViewPrefs,
@@ -75,7 +75,15 @@ import { formatClock } from "@/lib/format"
 
 /** 自动刷新档位（秒）。0 = 关闭。余量接口普遍较慢，因而起点比日志页高。 */
 const QUOTA_REFRESH_SECONDS = [0, 60, 120, 300, 600]
-type Refresh = "initial" | "auto" | "force" | "afterWrite" | { id: string }
+type Refresh =
+  | { kind: "initial" | "auto" | "force" }
+  | { kind: "afterWrite"; enabledId?: string }
+  | { kind: "single"; id: string; config: QuotaConfigResponse }
+
+type QuotaDialog =
+  | { kind: "edit"; source: QuotaSource | null }
+  | { kind: "settings" }
+  | { kind: "view"; source: QuotaSourceResult; item?: QuotaItem }
 
 function summarize(sources: QuotaSourceResult[]) {
   const ok = sources.filter((source) => source.ok)
@@ -93,8 +101,25 @@ function summarize(sources: QuotaSourceResult[]) {
 export default function QuotaPage() {
   const { t } = useTranslation("quota")
 
-  const [cfg, setCfg] = useState<QuotaConfigResponse | null>(null)
-  const [result, setResult] = useState<QuotaRunResult>()
+  const [request, load] = useState<Refresh>({ kind: "initial" })
+  const read = useCallback(async () => {
+    if (request.kind === "single") {
+      return { cfg: request.config, result: await refreshQuotaSource(request.id) }
+    }
+    const [cfg, result] = await Promise.all([
+      getQuotaConfig(), runQuotaSources({ force: request.kind === "force" || undefined }),
+    ])
+    return { cfg, result }
+  }, [request])
+  const report = useCallback((err: unknown) => {
+    toast.error(t("error.load"), { description: err instanceof Error ? err.message : String(err) })
+  }, [t])
+  const { data, loading: pending, error: loadError } = useResource(read, {
+    keep: "always", report: request.kind === "auto" ? undefined : report,
+  })
+  const { cfg, result } = data ?? {}
+  const loading = pending && !data
+  const refreshing = pending && request.kind === "force"
   const { sources, updatedAt, summary, entries } = useMemo(() => {
     const sources = result?.sources ?? []
     return {
@@ -104,10 +129,6 @@ export default function QuotaPage() {
       entries: quotaCardEntries(sources, cfg?.config),
     }
   }, [result, cfg])
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
-  const [refreshingId, setRefreshingId] = useState<string | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
   const [uiPrefs, setUiPrefs] = useState(() => readUiPrefs())
   const interval = refreshSecFor(uiPrefs, "quota", QUOTA_REFRESH_SECONDS)
 
@@ -124,90 +145,57 @@ export default function QuotaPage() {
       return { ...DEFAULT_QUOTA_VIEW, overrides: {} }
     }
   })
-  const [editing, setEditing] = useState<QuotaSource | null>()
-  const [viewing, setViewing] = useState<QuotaSourceResult | null>(null)
-  const [busyId, setBusyId] = useState<string | null>(null)
-  const [itemCtx, setItemCtx] = useState<{
-    source: QuotaSourceResult
-    item: QuotaItem
-  } | null>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [dialog, setDialog] = useState<QuotaDialog>()
+  const [enabling, setEnabling] = useState<string[]>([])
+  const afterWrite = pending && request.kind === "afterWrite"
+  // 关闭后再编辑同一条记录，也属于新的会话。
+  const close = () => setDialog(current => current === dialog ? undefined : current)
+  const refresh = () => load({ kind: "force" })
+  useAutoRefresh(interval, () => {
+    if (!pending && !enabling.length) load({ kind: "auto" })
+  })
 
-  const prefsRef = useRef(prefs)
-  prefsRef.current = prefs
-
-  const persist = useCallback((next: QuotaViewPrefs) => {
-    setPrefs(next)
+  useEffect(() => {
+    if (!data) return
+    const ids = [...data.cfg.config.sources, ...(data.result.sources ?? [])].map(s => s.id)
+    setPrefs(current => pruneOverrides(current, ids))
+  }, [data])
+  useEffect(() => {
     try {
-      localStorage.setItem(QUOTA_VIEW_STORAGE_KEY, saveQuotaView(next))
+      localStorage.setItem(QUOTA_VIEW_STORAGE_KEY, saveQuotaView(prefs))
     } catch {
       // 存不进去不影响本次会话的展示
     }
-  }, [])
-
-  const load = useCallback(async (mode: Refresh) => {
-    const single = typeof mode === "object"
-    const force = mode === "force" || undefined
-    if (single) setRefreshingId(mode.id)
-    else if (force) setRefreshing(true)
-    else if (mode !== "afterWrite") setLoading(true)
-
-    try {
-      const [config, run] = single
-        ? [null, await refreshQuotaSource(mode.id)] as const
-        : await Promise.all([getQuotaConfig(), runQuotaSources({ force })])
-      setResult(run)
-      if (config) {
-        setCfg(config)
-        setLoadError(null)
-        const ids = [...config.config.sources, ...(run.sources ?? [])].map((s) => s.id)
-        persist(pruneOverrides(prefsRef.current, ids))
-      }
-    } catch (err) {
-      const description = err instanceof Error ? err.message : String(err)
-      if (!single) setLoadError(description)
-      if (mode !== "auto") toast.error(t("error.load"), { description })
-    } finally {
-      if (single) setRefreshingId(null)
-      else {
-        setLoading(false)
-        setRefreshing(false)
-      }
-    }
-  }, [persist, t])
-
-  useEffect(() => {
-    void load("initial")
-  }, [load])
-  useAutoRefresh(interval, () => load("auto"))
-  const refresh = () => load("force")
+  }, [prefs])
 
   const enableSource = async (source: QuotaSource) => {
-    setBusyId(source.id)
+    setEnabling(ids => [...ids, source.id])
     try {
       await updateQuotaSource({ ...source, enabled: true })
-      await load("afterWrite")
+      load({ kind: "afterWrite", enabledId: source.id })
     } catch (err) {
       toast.error(t("error.save"), { description: err instanceof Error ? err.message : String(err) })
     } finally {
-      setBusyId(null)
+      setEnabling(ids => ids.filter(id => id !== source.id))
     }
   }
 
   const setOverride = (key: string, patch: QuotaOverridePatch) =>
-    persist(applyOverride(prefsRef.current, key, patch))
+    setPrefs(current => applyOverride(current, key, patch))
 
   const viewProps = (key: string) => ({
+    open: true,
+    onOpenChange: close,
     override: prefs.overrides[key] ?? {},
     onChange: (patch: QuotaOverridePatch) => setOverride(key, patch),
   })
 
   const resetView = () => {
-    persist({ ...DEFAULT_QUOTA_VIEW, overrides: {} })
+    setPrefs({ ...DEFAULT_QUOTA_VIEW, overrides: {} })
     toast.success(t("menu.reset_view"))
   }
   const resetSourceView = (id: string) => {
-    persist(clearSourceOverrides(prefsRef.current, id))
+    setPrefs(current => clearSourceOverrides(current, id))
     toast.success(t("source_view.reset"))
   }
 
@@ -219,10 +207,10 @@ export default function QuotaPage() {
   }
   const disabledCount = entries.length - sources.length
   const editable = cfg?.writeEnabled !== false
-  const openManual = () => setEditing(null)
+  const openManual = () => setDialog({ kind: "edit", source: null })
   const openEdit = (source: QuotaSource) => {
     const config = cfg?.config.sources.find((s) => s.id === source.id)
-    setEditing(editableSource(source, config))
+    setDialog({ kind: "edit", source: editableSource(source, config) })
   }
 
   return (
@@ -233,7 +221,7 @@ export default function QuotaPage() {
           variant="outline"
           size="sm"
           value={prefs.chartStyle}
-          onValueChange={(v) => v && persist({ ...prefs, chartStyle: v as QuotaChartStyle })}
+          onValueChange={(v) => v && setPrefs({ ...prefs, chartStyle: v as QuotaChartStyle })}
           aria-label={t("chart_style_label")}
         >
           {CHART_STYLES.map((s) => (
@@ -246,7 +234,7 @@ export default function QuotaPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => persist({ ...prefs, showMeta: !prefs.showMeta })}
+          onClick={() => setPrefs({ ...prefs, showMeta: !prefs.showMeta })}
           aria-pressed={prefs.showMeta}
           className={cn(!prefs.showMeta && "text-muted-foreground")}
         >
@@ -276,7 +264,7 @@ export default function QuotaPage() {
             <DropdownMenuItem onSelect={openManual}>{t("menu.manual")}</DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuLabel>{t("settings.title")}</DropdownMenuLabel>
-            <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+            <DropdownMenuItem onSelect={() => setDialog({ kind: "settings" })}>
               <Settings2 className="size-4" />
               {t("menu.settings")}
             </DropdownMenuItem>
@@ -389,11 +377,11 @@ export default function QuotaPage() {
                     source={entry.result}
                     prefs={prefs}
                     editable={editable}
-                    refreshing={refreshingId === entry.result.id}
-                    onRefresh={(id) => load({ id })}
+                    refreshing={pending && request.kind === "single" && request.id === entry.result.id}
+                    onRefresh={cfg && !afterWrite ? id => load({ kind: "single", id, config: cfg }) : undefined}
                     onEdit={openEdit}
-                    onView={setViewing}
-                    onEditItem={(source, item) => setItemCtx({ source, item })}
+                    onView={source => setDialog({ kind: "view", source })}
+                    onEditItem={(source, item) => setDialog({ kind: "view", source, item })}
                   />
                 ) : (
                   <QuotaDisabledCard
@@ -401,7 +389,7 @@ export default function QuotaPage() {
                     source={entry.source}
                     prefs={prefs}
                     editable={editable}
-                    busy={busyId === entry.source.id}
+                    busy={enabling.includes(entry.source.id) || (afterWrite && request.enabledId === entry.source.id)}
                     onEnable={enableSource}
                     onEdit={openEdit}
                   />
@@ -429,50 +417,35 @@ export default function QuotaPage() {
       </PageContent>
 
       {/* 每次打开时挂载并初始化草稿；后台刷新替换配置对象不应重置编辑内容。 */}
-      {editing !== undefined && (
+      {dialog?.kind === "edit" && (
         <QuotaEditorDialog
           open
-          onOpenChange={(o) => !o && setEditing(undefined)}
-          source={editing}
+          onOpenChange={close}
+          source={dialog.source}
           builtins={cfg?.builtins ?? []}
-          defaults={{
-            refresh: cfg?.defaultRefresh ?? 20,
-            warning: cfg?.defaultWarning ?? 80,
-          }}
           onSaved={() => {
-            setEditing(undefined)
-            void load("afterWrite")
+            close()
+            load({ kind: "afterWrite" })
           }}
         />
       )}
 
-      {viewing && (
-        <QuotaSourceViewDialog
-          open
-          onOpenChange={(o) => !o && setViewing(null)}
-          source={viewing}
-          {...viewProps(viewing.id)}
-          onReset={() => resetSourceView(viewing.id)}
-        />
-      )}
-
-      {itemCtx && (
+      {dialog?.kind === "view" && (dialog.item ? (
         <QuotaItemDialog
-          open
-          onOpenChange={(o) => !o && setItemCtx(null)}
-          source={itemCtx.source}
-          item={itemCtx.item}
-          {...viewProps(itemOverrideKey(itemCtx.source.id, itemCtx.item.id))}
+          source={dialog.source}
+          item={dialog.item}
+          {...viewProps(itemOverrideKey(dialog.source.id, dialog.item.id))}
         />
-      )}
+      ) : (
+        <QuotaSourceViewDialog
+          source={dialog.source}
+          {...viewProps(dialog.source.id)}
+          onReset={() => resetSourceView(dialog.source.id)}
+        />
+      ))}
 
-      {settingsOpen && cfg && (
-        <QuotaSettingsDialog
-          open
-          onOpenChange={setSettingsOpen}
-          config={cfg}
-          onSaved={refresh}
-        />
+      {dialog?.kind === "settings" && cfg && (
+        <QuotaSettingsDialog open onOpenChange={close} config={cfg} onSaved={refresh} />
       )}
     </PageContainer>
   )

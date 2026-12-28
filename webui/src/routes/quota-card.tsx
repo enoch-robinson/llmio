@@ -64,7 +64,7 @@ export function QuotaCard({
   prefs: QuotaViewPrefs
   editable: boolean
   refreshing: boolean
-  onRefresh: (id: string) => void
+  onRefresh?: (id: string) => void
   onEdit: (source: QuotaSourceResult) => void
   onView: (source: QuotaSourceResult) => void
   onEditItem: (source: QuotaSourceResult, item: QuotaItem) => void
@@ -115,7 +115,8 @@ export function QuotaCard({
                   label={t("card.refresh_one")}
                   icon={RefreshCw}
                   busy={refreshing}
-                  onClick={() => onRefresh(source.id)}
+                  disabled={!onRefresh}
+                  onClick={() => onRefresh?.(source.id)}
                 />
                 <CardAction label={t("card.display_settings")} icon={Brush} onClick={() => onView(source)} />
                 <CardAction label={t("card.source_settings")} icon={Settings2} onClick={() => onEdit(source)} />

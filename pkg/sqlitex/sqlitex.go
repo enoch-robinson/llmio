@@ -175,12 +175,7 @@ func (t *guardedTx) Commit() (err error) {
 	if t.writes != nil {
 		defer func() { t.writes.finish(t.queued, t.started, err) }()
 	}
-	err = t.Tx.Commit()
-	if err == nil {
-		return nil
-	}
-	if !t.abort() {
-		// 回滚不掉：这条连接不可信，让 database/sql 直接 Close 掉它。
+	if err = t.Tx.Commit(); err != nil && !t.abort() {
 		return driver.ErrBadConn
 	}
 	return err
@@ -191,27 +186,15 @@ func (t *guardedTx) Rollback() (err error) {
 	if t.writes != nil {
 		defer func() { t.writes.finish(t.queued, t.started, err) }()
 	}
-	err = t.Tx.Rollback()
-	if err == nil {
-		return nil
+	if t.Tx.Rollback() != nil && !t.abort() {
+		return driver.ErrBadConn
 	}
-	if t.abort() {
-		return nil
-	}
-	return driver.ErrBadConn
+	return nil
 }
 
 // abort 尽最大努力结束 SQLite 侧的事务。返回 false 表示连接必须丢弃。
 func (t *guardedTx) abort() bool {
-	// 1) 正规路径：驱动自己的 Rollback。
-	if err := t.Tx.Rollback(); err == nil || isNoActiveTx(err) {
-		return true
-	}
-	// 2) 兜底：COMMIT 失败后事务通常还开着，用 SQL 再回滚一次。
-	if err := t.execRollback(); err == nil || isNoActiveTx(err) {
-		return true
-	}
-	return false
+	return isNoActiveTx(t.Tx.Rollback()) || isNoActiveTx(t.execRollback())
 }
 
 func (t *guardedTx) execRollback() error {

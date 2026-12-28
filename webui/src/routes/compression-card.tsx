@@ -61,8 +61,7 @@ import { formatBytes, formatDurationMs } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const RUNNING_POLL_MS = 2000
-const starts = ["run", "rollback", "reclaim", "vacuum"] as const
-type Start = (typeof starts)[number]
+type Start = "run" | "rollback" | "reclaim" | "vacuum"
 type Action = Start | "pause" | "stop"
 type EditablePolicy = CompressionStatus["policy" | "reclaim_policy"]
 
@@ -73,42 +72,43 @@ function errorText(err: unknown) {
 function useMaintenance() {
   const { t } = useTranslation("config", { keyPrefix: "compression" })
   const [status, setStatus] = useState<CompressionStatus | null>(null)
-  const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [watching, setWatching] = useState(false)
-  const [watchingReclaim, setWatchingReclaim] = useState(false)
+  const current = useRef<Promise<CompressionStatus> | null>(null)
+  const [starting, setStarting] = useState<Start>()
   const [busy, setBusy] = useState(false)
-  const [confirmation, setConfirmation] = useState<Start | null>(null)
+  const [confirmation, show] = useState<{ action: Start } | null>(null)
+  const setConfirmation = (action: Start | null) => show(action && { action })
   const [continuous, setContinuous] = useState(true)
 
-  const load = useCallback(async (mode: "discover" | "poll" | "refresh") => {
+  const load = useCallback(async (poll = false) => {
+    if (poll && current.current) return
+    const request = getCompression()
+    current.current = request
     setLoadError(null)
     try {
-      const next = await getCompression()
+      const next = await request
+      if (current.current !== request) return
       setStatus(next)
-      if (mode === "discover") {
-        if (next.running) setWatching(true)
-        if (next.reclaiming) setWatchingReclaim(true)
-      } else if (mode === "poll") {
-        if (!next.running) setWatching(false)
-        if (!next.reclaiming) setWatchingReclaim(false)
-      }
+      // 启动回执可能早于后台任务；至少等一次成功的轮询再判定已结束。
+      if (poll) setStarting(undefined)
     } catch (err) {
-      setLoadError(errorText(err))
+      if (current.current === request) setLoadError(errorText(err))
     } finally {
-      setLoading(false)
+      if (current.current === request) current.current = null
     }
   }, [])
 
   useEffect(() => {
-    void load("discover")
+    void load()
+    return () => { current.current = null }
   }, [load])
 
+  const watching = !!starting || status?.running || status?.reclaiming
   useEffect(() => {
-    if (!watching && !watchingReclaim) return
-    const id = window.setInterval(() => void load("poll"), RUNNING_POLL_MS)
+    if (!watching || busy) return
+    const id = window.setInterval(() => void load(true), RUNNING_POLL_MS)
     return () => window.clearInterval(id)
-  }, [watching, watchingReclaim, load])
+  }, [watching, busy, load])
 
   const noBackup = status !== null && status.backup.source !== "manual"
   async function perform(action: Action) {
@@ -129,12 +129,10 @@ function useMaintenance() {
     setBusy(true)
     try {
       await request()
-      if (action === "run" || action === "rollback") setWatching(true)
-      if (action === "pause") setWatching(false)
-      if (action === "reclaim" || action === "vacuum") setWatchingReclaim(true)
+      setStarting(action === "pause" || action === "stop" ? undefined : action)
       toast.success(t(`toast.${success}`))
-      setConfirmation(current => current === action ? null : current)
-      await load("refresh")
+      show(current => current === confirmation ? null : current)
+      await load()
     } catch (err) {
       toast.error(t(`toast.${failure}`, { message: errorText(err) }))
     } finally {
@@ -147,14 +145,14 @@ function useMaintenance() {
   const view = status && {
     ...status,
     phase: status.running ? "running" : status.state.status,
-    storage: watchingReclaim || status.reclaiming ? storageKind : null,
+    storage: status.reclaiming ? storageKind : starting === "vacuum" || starting === "reclaim" ? starting : null,
     freeBytes: status.db ? status.db.freelist_count * status.db.page_size : null,
     noBackup,
     backupText,
     backupDetail: [backupText, status.backup.path].filter(Boolean).join(" · "),
   } as const
   const actions = { busy, perform, confirmation, setConfirmation, continuous, setContinuous }
-  return { view, loading, loadError, load, actions }
+  return { view, loading: !status && loadError === null, loadError, load, actions }
 }
 
 type Maintenance = ReturnType<typeof useMaintenance>
@@ -202,7 +200,7 @@ export function CompressionCard() {
             title={t("compression.load_failed")}
             message={loadError}
             retryLabel={t("retry")}
-            onRetry={() => void load("discover")}
+            onRetry={() => void load()}
           />
         ) : view && (
           <div className="space-y-3">
@@ -254,15 +252,15 @@ export function CompressionCard() {
         </CardFooter>
       )}
       {editing && (
-        <PolicyDialog policy={editing} onClose={() => setEditing(null)} onSaved={() => load("refresh")} />
+        <PolicyDialog policy={editing} onClose={() => setEditing(null)} onSaved={load} />
       )}
-      {view && starts.map(action => (
-        <Dialog key={action} open={confirmation === action} onOpenChange={() => setConfirmation(null)}>
+      {view && confirmation && (
+        <Dialog open onOpenChange={() => setConfirmation(null)}>
           <DialogContent className="max-h-[90dvh] overflow-y-auto">
-            <ActionDetails action={action} view={view} actions={actions} />
+            <ActionDetails action={confirmation.action} view={view} actions={actions} />
           </DialogContent>
         </Dialog>
-      ))}
+      )}
     </Card>
   )
 }
