@@ -10,7 +10,6 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
-	"github.com/gin-gonic/gin"
 )
 
 func TestPrivacyRevisionLimits(t *testing.T) {
@@ -48,31 +47,18 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	current := service.PrivacyEngine()
 	revisions := func() []models.PrivacyRevision {
 		t.Helper()
-		var rows []models.PrivacyRevision
-		requireNoError(t, models.DB.Order("version").Find(&rows).Error)
-		return rows
+		return privacyRows[models.PrivacyRevision](t, models.DB.Order("version"), 2)
 	}
 	before := revisions()
 
-	router := gin.New()
-	RegisterPrivacy(router.Group("/api", middleware.Auth("admin")), true)
+	router := privacyRouter(middleware.Auth("admin"))
 	RegisterPrivacy(router.Group("/disabled"), false)
-	disabled := serveRequest(router, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil))
-	if disabled.Code != 403 || disabled.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("limits must be unavailable without a configured admin token")
-	}
+	privacyResponse(t, router, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil), 403)
 	get := func(version, token string, status int) string {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/api/privacy/policies/"+version+"/limits", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
-		w := serveRequest(router, req)
-		if w.Code != status {
-			t.Fatalf("version %s: got %d, want %d", version, w.Code, status)
-		}
-		if status != 401 && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatal("missing no-store")
-		}
-		return w.Body.String()
+		return privacyResponse(t, router, req, status)
 	}
 	check := func(version, want string) {
 		t.Helper()

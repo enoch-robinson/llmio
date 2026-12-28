@@ -38,7 +38,6 @@ type gatewayProtocol struct {
 	request, inputPath string
 	reply, outputPath  string
 	delta, deltaPath   string
-	sampleReply        string
 }
 
 const exitMessages = `{"model":"m-test","messages":[{"role":"user","content":%q}]}`
@@ -46,27 +45,20 @@ const exitMessages = `{"model":"m-test","messages":[{"role":"user","content":%q}
 var (
 	chatProtocol = gatewayProtocol{consts.StyleOpenAI, "/v1/chat/completions", ChatCompletionsHandler, exitMessages, "messages.0.content",
 		`{"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`, "choices.0.message.content",
-		`{"choices":[{"index":0,"delta":{"content":%q}}]}`, "choices.0.delta.content",
-		`{"choices":[{"message":{"content":"%s"}}],"usage":{"total_tokens":3}}`}
+		`{"choices":[{"index":0,"delta":{"content":%q}}]}`, "choices.0.delta.content"}
 	messagesProtocol = gatewayProtocol{consts.StyleAnthropic, "/anthropic/v1/messages", Messages, exitMessages, "messages.0.content",
 		`{"type":"message","role":"assistant","content":[{"type":"text","text":%q}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":3}}`, "content.0.text",
-		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, "delta.text",
-		`{"content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":3}}`}
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, "delta.text"}
 	responsesProtocol = gatewayProtocol{consts.StyleOpenAIRes, "/openai/v1/responses", ResponsesHandler, `{"model":"m-test","input":%q}`, "input",
 		`{"output":[{"type":"message","content":[{"type":"output_text","text":%q}]}],"usage":{"total_tokens":7}}`, "output.0.content.0.text",
-		`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":%q}`, "delta",
-		`{"output":[{"type":"message","content":[{"type":"output_text","text":"%s"}]}],"usage":{"total_tokens":3}}`}
+		`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":%q}`, "delta"}
 	geminiProtocol = gatewayProtocol{consts.StyleGemini, "/gemini/v1beta/models/*modelAction", GeminiGenerateContentHandler, `{"contents":[{"role":"user","parts":[{"text":%q}]}]}`, "contents.0.parts.0.text",
 		`{"candidates":[{"content":{"parts":[{"text":%q}]}}],"usageMetadata":{"totalTokenCount":7}}`, "candidates.0.content.parts.0.text",
-		`{"candidates":[{"index":0,"content":{"parts":[{"text":%q}]}}]}`, "candidates.0.content.parts.0.text",
-		`{"candidates":[{"content":{"parts":[{"text":"%s"}]}}],"usageMetadata":{"totalTokenCount":3}}`}
+		`{"candidates":[{"index":0,"content":{"parts":[{"text":%q}]}}]}`, "candidates.0.content.parts.0.text"}
 	decisionsProtocol = gatewayProtocol{consts.StyleOpenAIDecisions, "/openai/v1/decisions", DecisionsHandler, `{"model":"m-test","input":%q,"questions":[{"type":"predicate","instructions":"Refund?"}]}`, "input",
-		`{"answers":[{"type":"refusal","refusal":%q}],"usage":{"total_tokens":7}}`, "answers.0.refusal", "", "",
-		`{"answers":[{"type":"refusal","refusal":"%s"}],"usage":{"total_tokens":3}}`}
-	countProtocol = gatewayProtocol{style: "count_tokens", route: countExitRoute, handler: CountTokens, request: exitMessages, inputPath: "messages.0.content", sampleReply: `{"input_tokens":3,"echo":"%s"}`}
+		`{"answers":[{"type":"refusal","refusal":%q}],"usage":{"total_tokens":7}}`, "answers.0.refusal", "", ""}
+	countProtocol = gatewayProtocol{style: "count_tokens", route: countExitRoute, handler: CountTokens, request: exitMessages, inputPath: "messages.0.content"}
 )
-
-var gatewayMatrix = []gatewayProtocol{chatProtocol, messagesProtocol, geminiProtocol, responsesProtocol, decisionsProtocol, countProtocol}
 
 type exitRoute struct {
 	name             string
@@ -81,29 +73,6 @@ var exitRoutes = []exitRoute{
 	{consts.StyleOpenAIRes, responsesProtocol, responsesProtocol},
 	{consts.StyleGemini, geminiProtocol, geminiProtocol},
 	{consts.StyleOpenAIDecisions, decisionsProtocol, decisionsProtocol},
-}
-
-func (p gatewayProtocol) sampleServer(t *testing.T, reply func(http.ResponseWriter, string)) *privacyPeer {
-	t.Helper()
-	return privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
-		tag := r.get(p.inputPath).Str
-		if !strings.HasPrefix(tag, privacy.Prefix) || strings.Contains(r.body, sampleAddress) || strings.Contains(fmt.Sprint(r.Header), "caller-secret") {
-			t.Error("unsafe outbound payload or headers")
-			return
-		}
-		reply(w, tag)
-	})
-}
-
-func (p gatewayProtocol) setup(t *testing.T, url string) privacy.Config {
-	t.Helper()
-	cfg := setupPrivacyScope(t, url, "expanded", syntheticSQLite)
-	if p.style == "count_tokens" {
-		configureCounter(t, url, "test")
-	} else {
-		requireNoError(t, models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", p.style).Error)
-	}
-	return cfg
 }
 
 func gatewayContext(ctx context.Context) context.Context {
@@ -142,7 +111,7 @@ func (p gatewayProtocol) send(router *gin.Engine, text string, stream bool) *htt
 
 func exitRequest(router *gin.Engine, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest("POST", path+"?debug="+exitCaller, strings.NewReader(body))
-	for _, name := range []string{"Authorization", "User-Agent", "Cookie", "X-Session-Id", "Baggage", "X-Forwarded-For", "X-Api-Key", "X-Goog-Api-Key"} {
+	for _, name := range []string{"Authorization", "User-Agent", "Cookie", "X-Session-Id", "X-Trace", "Baggage", "X-Forwarded-For", "X-Api-Key", "X-Goog-Api-Key"} {
 		req.Header.Set(name, exitCaller)
 	}
 	return serveRequest(router, req)
@@ -214,17 +183,7 @@ func (r privacyRequest) checkExit(t *testing.T, where, field string) string {
 	return text
 }
 
-func sampleStream(t *testing.T, reply func(http.ResponseWriter, string)) *httptest.ResponseRecorder {
-	t.Helper()
-	up := chatProtocol.sampleServer(t, func(w http.ResponseWriter, tag string) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		reply(w, tag)
-	})
-	publish(t, setupPrivacy(t, up.URL))
-	return gatewayRequest(ChatCompletionsHandler, chatProtocol.payload(sampleAddress, true))
-}
-
-func checkPrivacyChatLog(t *testing.T, trace string) {
+func checkPrivacyChatLog(t *testing.T, trace string) models.ChatLog {
 	t.Helper()
 	if trace == "" {
 		t.Fatal("missing chat trace")
@@ -234,6 +193,7 @@ func checkPrivacyChatLog(t *testing.T, trace string) {
 		t.Fatalf("chat log %d: status=%s IO=%t, want success without IO", log.ID, log.Status, log.ChatIO)
 	}
 	checkNoRows(t, &models.ChatIO{})
+	return log
 }
 
 func writeSlowStream(w http.ResponseWriter, r privacyRequest, text string, stopped chan struct{}) {
@@ -349,6 +309,40 @@ func (p gatewayProtocol) checkAudit(t *testing.T, ev models.PrivacyEvent, outcom
 		t.Errorf("audit %s/%s: protocol match=%t key match=%t outcome match=%t attempts=%d want %d",
 			p.style, outcome, ev.Protocol == p.style, ev.KeyID == 42, ev.Outcome == outcome, ev.Attempts, attempts)
 	}
+}
+
+// Check both attempts on the same trace, or no dispatch for a blocked request.
+func (r exitRoute) checkExchange(t *testing.T, router *gin.Engine, w *httptest.ResponseRecorder, primaryStyle string, step exitStep) string {
+	t.Helper()
+	body := step.checkReply(t, w)
+	waitRelayLogs(t)
+	trace := w.Header().Get("X-LLMIO-Trace")
+	ev := relayAudit(t, trace)
+	r.client.checkAudit(t, ev, step.outcome, step.attempts)
+	if ev.Restored != step.tickets {
+		t.Errorf("%s: restored=%d, want %d", step.name, ev.Restored, step.tickets)
+	}
+	logs := privacyRows[models.ChatLog](t, models.DB.Where("trace_id = ?", trace).Order("id"), step.attempts)
+	for i, row := range logs {
+		style := primaryStyle
+		if i == 1 {
+			style = r.upstream.style
+		}
+		if row.ID == 0 || row.Backup != (i == 1) || row.Style != r.client.style || row.UpstreamStyle != style {
+			t.Errorf("unexpected route for attempt %d", i+1)
+		}
+		status := consts.StatusError
+		if i == 1 && step.outcome == "ok" {
+			status = consts.StatusSuccess
+		}
+		checkBilling(t, row, status)
+	}
+	checkPrivateExit(t, "billing and audit", relayJSON(t, []any{ev, logs}))
+	view := checkExitAdmin(t, router, "privacy/events?trace="+trace, `"outcome":"`+step.outcome+`"`)
+	if !strings.Contains(view, trace) {
+		t.Fatal("audit view missing request trace")
+	}
+	return body
 }
 
 func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) string {

@@ -2,7 +2,6 @@ package handler
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -75,46 +74,28 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 			request := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
 			request = request[:len(request)-1] + `,"tools":[` + fmt.Sprintf(schema, "send") + `,` + fmt.Sprintf(schema, "preview") + `]`
 			var prior string
-			for i, mode := range []string{"json", "sse", "invalid_identity"} {
-				stream := i != 0
+			for i, step := range []exitStep{
+				{"json", 200, "ok", 2, 1},
+				{"sse", 200, "ok", 2, 1},
+				{"invalid_identity", 200, "stream_failed", 2, 0},
+			} {
+				stream := step.name != "json"
 				w := exitRequest(router, route.client.route, fmt.Sprintf(`%s,"stream":%t}`, request, stream))
-				checkCalls(t, mode, int32(i+1), primary, backup)
-				var tag string
-				select {
-				case tag = <-captured:
-				default:
-					t.Fatal("missing backup marker")
+				checkCalls(t, step.name, int32(i+1), primary, backup)
+				if len(captured) != 1 {
+					t.Fatal("expected one backup marker")
 				}
+				tag := <-captured
 				if tag == prior {
 					t.Fatal("mapping reused across requests")
 				}
 				prior = tag
-				invalid := i == 2
-				if invalid {
-					checkPrivateExit(t, mode, fmt.Sprint(w.Header(), strings.ReplaceAll(w.Body.String(), exitTicket, "")))
-					checkAbsent(t, mode, w.Body.String(), exitTicket, "[DONE]", "message_stop")
+				body := route.checkExchange(t, router, w, route.client.style, step)
+				if step.outcome != "ok" {
+					checkAbsent(t, step.name, body, "[DONE]", "message_stop")
 				} else {
-					body := exitStep{name: mode, code: 200, tickets: 1}.checkReply(t, w)
 					checkToolReply(t, route.client.style, body, tag, stream)
 				}
-				waitRelayLogs(t)
-				trace := w.Header().Get("X-LLMIO-Trace")
-				ev := relayAudit(t, trace)
-				if ev.Attempts != 2 || ev.Protocol != route.client.style || (!invalid && (ev.Restored != 1 || ev.Outcome != "ok")) || invalid && (ev.Restored != 0 || ev.Outcome != "stream_failed") {
-					t.Errorf("%s: attempts=%d restored=%d or unexpected protocol/outcome", mode, ev.Attempts, ev.Restored)
-				}
-				logs := privacyRows[models.ChatLog](t, db.Where("trace_id=?", trace).Order("id"), 2)
-				if logs[0].Backup || !logs[1].Backup || logs[1].UpstreamStyle != route.upstream.style {
-					t.Fatal("unexpected failover accounting", mode)
-				}
-				checkBilling(t, logs[0], consts.StatusError)
-				if invalid {
-					checkBilling(t, logs[1], consts.StatusError)
-				} else {
-					checkBilling(t, logs[1], consts.StatusSuccess)
-				}
-				checkPrivateExit(t, "tool logs", relayJSON(t, []any{ev, logs}))
-				checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
 			}
 			checkNoRows(t, &models.ChatIO{})
 		})
@@ -134,8 +115,7 @@ func writeToolReply(w http.ResponseWriter, style, tag string, stream, invalid bo
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	emit := func(data string) {
-		io.WriteString(w, "data: "+data+"\n\n")
-		w.(http.Flusher).Flush()
+		writeFrame(w, "data: "+data+"\n\n")
 	}
 	cut := strings.Index(args, tag) + 8
 	if style == consts.StyleOpenAI {
@@ -176,12 +156,7 @@ func checkToolReply(t *testing.T, style, body, tag string, stream bool) {
 	t.Helper()
 	names, args := map[int]string{}, map[int]string{}
 	if stream {
-		for line := range strings.SplitSeq(body, "\n") {
-			data, ok := strings.CutPrefix(line, "data: ")
-			if !ok || data == "[DONE]" {
-				continue
-			}
-			v := gjson.Parse(data)
+		for _, v := range replyFrames(t, body) {
 			if style == consts.StyleOpenAI {
 				v.Get("choices.0.delta.tool_calls").ForEach(func(_, call gjson.Result) bool {
 					i := int(call.Get("index").Int())

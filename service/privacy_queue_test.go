@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,26 +11,12 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
 	"github.com/tidwall/gjson"
 )
-
-// Production takes its write lock at BEGIN IMMEDIATE, before any GORM
-// create callback. Observe the real driver error without faking a failure.
-type releaseOnBusyPool struct {
-	*sql.DB
-	release func()
-}
-
-func (p releaseOnBusyPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
-	tx, err := p.DB.BeginTx(ctx, opts)
-	if err != nil && IsBusyErr(err) {
-		p.release()
-	}
-	return tx, err
-}
 
 // Stop the consumer at the real channel boundary so both pending records
 // can be checked before any SQLite hooks, serializers or compression.
@@ -106,24 +91,18 @@ func TestPrivacyQueuedMetadataBusyRetry(t *testing.T) {
 	if bill.ioStored || bill.log.ChatIO || bill.input != nil || bill.output != nil || audit.event.Masked != 1 {
 		t.Fatal("unexpected IO or missing audit")
 	}
-	sqlDB, err := db.DB()
-	must(err)
-	lock, err := sqlDB.Conn(ctx)
-	must(err)
-	defer lock.Close()
-	_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
-	must(err)
-	defer lock.ExecContext(context.Background(), "ROLLBACK")
+	sqlDB, release := lockRecorderDB(t, ctx)
 	// Only the test writer uses the other connection. Avoid the driver's
 	// multi-second default; the contention itself is deterministic.
 	_, err = sqlDB.ExecContext(ctx, "PRAGMA busy_timeout = 5")
 	must(err)
 	busy := 0
 	bill.db = db.WithContext(context.Background())
-	bill.db.Statement.ConnPool = releaseOnBusyPool{sqlDB, func() {
-		busy++
-		_, err := lock.ExecContext(ctx, "ROLLBACK")
-		must(err)
+	bill.db.Statement.ConnPool = testdb.BeginObserver{DB: sqlDB, OnError: func(err error) {
+		if IsBusyErr(err) {
+			busy++
+			release()
+		}
 	}}
 	w.writeBatch([]pendingLog{bill})
 	w.writeBatch([]pendingLog{audit.entry()})

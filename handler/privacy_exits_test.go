@@ -19,12 +19,12 @@ import (
 
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
-	"gorm.io/gorm"
 )
 
 // Capture real process descriptors, including output from the router, database
@@ -40,7 +40,7 @@ func TestPrivacyExitMatrix(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
 	t.Setenv("DB_COMPRESS", "true")
 	for _, tc := range exitRoutes {
-		t.Run(tc.name, func(t *testing.T) { checkGenerationExits(t, tc.client, tc.upstream, scope) })
+		t.Run(tc.name, func(t *testing.T) { checkGenerationExits(t, tc, scope) })
 	}
 	if scope == "expanded" {
 		t.Run("count_tokens", checkCountExits)
@@ -78,7 +78,8 @@ func captureExitMatrix(t *testing.T, scope string) {
 	}
 }
 
-func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
+func checkGenerationExits(t *testing.T, route exitRoute, scope string) {
+	tc, up := route.client, route.upstream
 	bridged := tc.style != up.style
 	var rateLimited atomic.Bool
 	primary := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
@@ -168,9 +169,7 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 	link := relayLink(t)
 	requireNoError(t, db.Model(&models.Model{}).Where("id = ?", link.ModelID).Update("max_retry", 2).Error)
 	requireNoError(t, db.Model(&models.Provider{}).Where("id = ?", link.ProviderID).Updates(map[string]any{"proxy": proxy.URL, "type": up.style}).Error)
-	alt := models.Provider{Name: "backup", Type: up.style, Config: `{"base_url":"` + backup.URL + `","api_key":"sk-test"}`}
-	requireNoError(t, db.Create(&alt).Error)
-	requireNoError(t, db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", Weight: 1, Status: new(true), Backup: new(true)}).Error)
+	relayBackup(t, backup.URL, "backup", up.style, models.ModelWithProvider{ModelID: link.ModelID, ProviderModel: "backup-model"})
 	publish(t, cfg)
 
 	router := tc.router()
@@ -192,15 +191,9 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 		return <-done
 	}
 
-	type observation struct {
-		step  exitStep
-		trace string
-	}
-	var observed []observation
 	record := func(step exitStep, w *httptest.ResponseRecorder) string {
 		t.Helper()
-		observed = append(observed, observation{step, w.Header().Get("X-LLMIO-Trace")})
-		return step.checkReply(t, w)
+		return route.checkExchange(t, router, w, up.style, step)
 	}
 	// Non-streaming bridges consume the whole response before registering
 	// the inflight log. Pause the SSE attempt for those routes instead.
@@ -209,9 +202,6 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 	body := record(exitStep{"authorized response", 200, "ok", 2, 1}, success)
 	if !strings.HasSuffix(gjson.Get(body, tc.outputPath).Str, exitAuth+exitTicket) || strings.Contains(body, privacy.Prefix) {
 		t.Fatal("missing authorized restoration")
-	}
-	if bridged {
-		waitRelayLogs(t)
 	}
 	if tc.style == consts.StyleOpenAIDecisions {
 		body = record(exitStep{"decision input error", 422, "failed", 2, 0}, send(false, false))
@@ -232,9 +222,6 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 		t.Fatal("expected a generic gateway error")
 	}
 	checkCalls(t, "before block", 3, primary, proxy, backup)
-	// Finish the prior phase before publishing a new policy. Lock contention
-	// is exercised separately by checkLockedWriterCancel.
-	waitRelayLogs(t)
 	cfg.Policies[0].Actions = map[string]privacy.Action{"TOKEN": {Action: "block"}}
 	publish(t, cfg)
 	body = record(exitStep{"blocked response", 400, "privacy_blocked", 0, 0}, send(false, false))
@@ -242,30 +229,9 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 		t.Fatal("missing block reason")
 	}
 	checkCalls(t, "after block", 3, primary, proxy, backup)
-	waitRelayLogs(t)
-	logs := privacyRows[models.ChatLog](t, db, 6)
-	events := privacyRows[models.PrivacyEvent](t, db, 4)
-	checkPrivateExit(t, "billing and audit", relayJSON(t, []any{events, logs}))
-	var successID uint
-	for _, row := range logs {
-		if row.Style != tc.style || row.UpstreamStyle != up.style {
-			t.Errorf("unexpected route for log %d: want %s to %s", row.ID, tc.style, up.style)
-		}
-		if row.Backup && row.TraceID == successTrace {
-			successID = row.ID
-			checkBilling(t, row, consts.StatusSuccess)
-		} else {
-			checkBilling(t, row, consts.StatusError)
-		}
-	}
-	for _, o := range observed {
-		tc.checkAudit(t, relayAudit(t, o.trace), o.step.outcome, o.step.attempts)
-		checkExitAdmin(t, router, "privacy/events?trace="+o.trace, `"outcome":"`+o.step.outcome+`"`)
-	}
 	checkExitAdmin(t, router, "logs", successTrace)
-	if successID == 0 {
-		t.Fatal("missing successful backup log")
-	}
+	privacyRows[models.ChatLog](t, db, 6)
+	privacyRows[models.PrivacyEvent](t, db, 4)
 	checkNoRows(t, &models.ChatIO{})
 
 	if bridged || tc.style != consts.StyleOpenAI {
@@ -331,9 +297,9 @@ func checkCountExits(t *testing.T) {
 		}
 		io.WriteString(w, cases[idx].body)
 	})
-	cfg := countProtocol.setup(t, up.URL)
+	cfg := setupPrivacyScope(t, up.URL, "expanded", syntheticSQLite)
+	configureCounter(t, up.URL, "test")
 	db := models.DB
-	t.Cleanup(InvalidateCountTokensConfig)
 	cfg.Destinations = []privacy.Destination{{Protocol: "count_tokens", BaseURL: up.URL, Domain: "counter"}}
 	cfg.Policies[0].Domains = []string{"counter"}
 	publish(t, cfg)
@@ -406,15 +372,16 @@ func checkLockedWriterCancel(t *testing.T) {
 	resumeWriter := sync.OnceFunc(func() { close(resume) })
 	defer resumeWriter()
 	var busyCount atomic.Int32
-	requireNoError(t, db.Callback().Create().After("gorm:create").Register("test:writer_busy", func(tx *gorm.DB) {
-		if tx.Error == nil {
-			return
-		}
-		if service.IsBusyErr(tx.Error) && busyCount.Add(1) == 1 {
+	pool, err := db.DB()
+	requireNoError(t, err)
+	// Billing can reach BEGIN before the audit is queued. Pause whichever
+	// transaction hits the lock first, before it spends its retry budget.
+	db.Statement.ConnPool = testdb.BeginObserver{DB: pool, OnError: func(err error) {
+		if service.IsBusyErr(err) && busyCount.Add(1) == 1 {
 			close(busy)
 			<-resume
 		}
-	}))
+	}}
 	route := chatProtocol.route
 	router := chatProtocol.router()
 	streamDone := make(chan struct{})
@@ -429,8 +396,6 @@ func checkLockedWriterCancel(t *testing.T) {
 	defer res.Body.Close()
 	streamTrace := res.Header.Get("X-LLMIO-Trace")
 
-	pool, err := db.DB()
-	requireNoError(t, err)
 	pool.SetMaxOpenConns(2)
 	lock, err := pool.Conn(ctx)
 	requireNoError(t, err)

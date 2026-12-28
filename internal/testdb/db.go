@@ -3,6 +3,8 @@
 package testdb
 
 import (
+	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/atopos31/llmio/models"
@@ -12,6 +14,23 @@ import (
 
 // Disposable 只用于不检查断电耐久性的临时文件。保留回滚日志、锁和真实提交。
 const Disposable = "?_pragma=synchronous(OFF)"
+
+// BeginObserver sees real BEGIN IMMEDIATE failures before GORM can run a
+// create callback, including transactions opened explicitly by the writer.
+type BeginObserver struct {
+	*sql.DB
+	OnError func(error)
+}
+
+func (p BeginObserver) GetDBConn() (*sql.DB, error) { return p.DB, nil }
+
+func (p BeginObserver) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		p.OnError(err)
+	}
+	return tx, err
+}
 
 func Open(t testing.TB, dsn string, options ...gorm.Option) *gorm.DB {
 	t.Helper()

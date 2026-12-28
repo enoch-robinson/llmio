@@ -1,13 +1,12 @@
 package handler
 
 import (
-	"bytes"
+	"bufio"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,11 +106,10 @@ func TestPrivacyCoverage(t *testing.T) {
 		{"association_ids", "1.conditional", 1},
 		{"provider_ids", "1.enforce", 0},
 	} {
-		w := serveRequest(r, httptest.NewRequest("GET", "/api/privacy/coverage?scope="+tc.scope, nil))
-		body := w.Body.String()
+		body := privacyResponse(t, r, httptest.NewRequest("GET", "/api/privacy/coverage?scope="+tc.scope, nil), 200, "sensitive-key", "sk-test")
 		v := gjson.Get(body, "data.items."+tc.path)
-		if w.Code != 200 || !v.Exists() || v.Int() != tc.want || strings.Contains(body, "sensitive-key") || strings.Contains(body, "sk-test") {
-			t.Errorf("%s/%s: HTTP %d, got %v", tc.scope, tc.path, w.Code, v)
+		if !v.Exists() || v.Int() != tc.want {
+			t.Errorf("%s/%s: got %v", tc.scope, tc.path, v)
 		}
 	}
 }
@@ -146,28 +144,24 @@ func TestPrivacyRouteBinding(t *testing.T) {
 	if w.Code != 200 || gjson.Get(w.Body.String(), "data.routes.0.id").Uint() != uint64(link.ID) || strings.Contains(w.Body.String(), "sk-test") {
 		t.Errorf("missing or unsafe route choices: %d", w.Code)
 	}
-	preview := func(id uint, action string) {
+	preview := func(id uint, settings bool, action string) {
 		t.Helper()
-		w := privacyPreview(t, r, gin.H{"config": cfg, "sample": sampleChat, "model": "m-test", "document": true, "association_id": id})
-		if w.Code != 200 || gjson.Get(w.Body.String(), "data.action").Str != action || strings.Contains(w.Body.String(), sampleAddress) {
-			t.Errorf("preview HTTP %d, action=%s want %s", w.Code, gjson.Get(w.Body.String(), "data.action").Str, action)
+		body := gin.H{"config": cfg, "model": "m-test", "association_id": id, "settings_only": settings}
+		if !settings {
+			body["document"], body["sample"] = true, sampleChat
+		}
+		data := privacyPreview(t, r, body, sampleAddress)
+		if data.Get("action").Str != action || data.Get("masked").Exists() ||
+			settings && id != 0 && (data.Get("restore_allowed").Type != gjson.False || data.Get("policies.0").Str != p.Name) {
+			t.Errorf("preview settings=%t action=%s want %s", settings, data.Get("action").Str, action)
 		}
 	}
-	checkSettings := func(id uint, action string) {
-		t.Helper()
-		w := privacyPreview(t, r, gin.H{"config": cfg, "settings_only": true, "model": "m-test", "association_id": id})
-		body := w.Body.String()
-		if w.Code != 200 || gjson.Get(body, "data.action").Str != action || gjson.Get(body, "data.masked").Exists() ||
-			(id != 0 && (gjson.Get(body, "data.restore_allowed").Type != gjson.False || gjson.Get(body, "data.policies.0").Str != p.Name)) {
-			t.Errorf("settings preview HTTP %d, action=%s", w.Code, gjson.Get(body, "data.action").Str)
-		}
-	}
-	checkSettings(0, "select_route")
-	checkSettings(link.ID, "enforce")
-	preview(0, "select_route")
-	preview(link.ID, "unavailable")
+	preview(0, true, "select_route")
+	preview(link.ID, true, "enforce")
+	preview(0, false, "select_route")
+	preview(link.ID, false, "unavailable")
 	p.Actions = nil
-	preview(link.ID, "mask")
+	preview(link.ID, false, "mask")
 	p.Bind.Associations = []uint{link.ID + 99}
 	if _, err := service.PublishPrivacy(models.DB, cfg, 2, 0); err == nil {
 		t.Fatal("published missing link")
@@ -192,10 +186,7 @@ func TestPrivacyRouteAuditAndReassignment(t *testing.T) {
 		t.Error("all destinations excluded without an audited refusal")
 	}
 	flushAsyncLogs(t)
-	var event models.PrivacyEvent
-	if err := models.DB.First(&event).Error; err != nil || event.Attempts != 0 || event.Outcome != "privacy_unavailable" {
-		t.Error("missing zero-dispatch decision")
-	}
+	chatProtocol.checkAudit(t, relayAudit(t, w.Header().Get("X-LLMIO-Trace")), "privacy_unavailable", 0)
 	router := gin.New()
 	router.PUT("/links/:id", UpdateModelProvider)
 	path := fmt.Sprintf("/links/%d", link.ID)
@@ -244,62 +235,48 @@ func TestPrivacyRouteRerouteAndScope(t *testing.T) {
 
 func TestModelOrderPreservesProtectedStream(t *testing.T) {
 	proceed := make(chan struct{})
-	releaseUpstream := sync.OnceFunc(func() { close(proceed) })
-
-	arrived := make(chan struct{})
-	var arrivedOnce sync.Once
-	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		tag := gjson.GetBytes(raw, "messages.0.content").Str
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
-		_, _ = io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"first "},"finish_reason":null}]}`+"\n\n")
-		if flusher != nil {
-			flusher.Flush()
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		tag := r.text(chatProtocol.inputPath)
+		if !strings.HasPrefix(tag, privacy.Prefix) {
+			t.Error("missing protected marker before reordering")
 		}
-		arrivedOnce.Do(func() { close(arrived) })
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\n", "first "))
 		select {
 		case <-proceed:
 		case <-r.Context().Done():
 			return
+		case <-time.After(10 * time.Second):
+			t.Error("model order update timed out")
+			return
 		}
-		_, _ = fmt.Fprintf(w, `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":%q},"finish_reason":"stop"}]}`+"\n\n", tag)
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
+		writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\ndata: [DONE]\n\n", tag))
 	})
-	defer releaseUpstream()
-
-	cfg := setupPrivacy(t, up.URL)
-	publish(t, cfg)
+	publish(t, setupPrivacy(t, up.URL))
 	db := models.DB
 	link := relayLink(t)
 	other := models.Model{Name: "m-order-other", MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
 	requireNoError(t, db.Create(&other).Error)
 
-	raw := strings.Replace(sampleChat, `"model":"m-test"`, `"model":"m-test","stream":true`, 1)
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- gatewayRequest(ChatCompletionsHandler, raw) }()
-
-	select {
-	case <-arrived:
-	case resp := <-done:
-		t.Fatalf("request ended before reaching upstream: HTTP %d", resp.Code)
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for upstream")
+	res, _ := relayRequest(t, chatProtocol.payload(sampleAddress, true))
+	defer res.Body.Close()
+	reader := bufio.NewReader(res.Body)
+	first, err := reader.ReadString('\n')
+	requireNoError(t, err)
+	if res.StatusCode != 200 || streamRoundtripText(t, first, chatProtocol.deltaPath) != "first " {
+		t.Fatalf("expected visible text before reordering: HTTP %d", res.StatusCode)
 	}
 	router := gin.New()
 	router.PATCH("/models/order", UpdateModelOrder)
-	payload := marshalJSON(t, gin.H{"model_ids": []uint{other.ID, link.ModelID}})
-	req := httptest.NewRequest(http.MethodPatch, "/models/order", bytes.NewReader(payload))
+	req := jsonRequest(t, "PATCH", "/models/order", gin.H{"model_ids": []uint{other.ID, link.ModelID}})
 	checkEnvelope(t, req.RequestURI, serveRequest(router, req), 200, 200, nil)
-	releaseUpstream()
-	resp := <-done
-	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "first ") || !strings.Contains(resp.Body.String(), sampleAddress) || strings.Contains(resp.Body.String(), privacy.Prefix) {
-		t.Fatalf("order update interrupted protected stream: HTTP %d, body=%s", resp.Code, resp.Body.String())
+	close(proceed)
+	body, err := io.ReadAll(reader)
+	requireNoError(t, err)
+	if streamRoundtripText(t, string(body), chatProtocol.deltaPath) != sampleAddress {
+		t.Fatal("order update interrupted protected stream")
 	}
+	checkAbsent(t, "ordered stream", string(body), privacy.Prefix)
 	var ordered []models.Model
 	if err := db.Order("display_order DESC").Find(&ordered).Error; err != nil || len(ordered) < 2 || ordered[0].ID != other.ID || ordered[1].ID != link.ModelID {
 		t.Fatalf("display order not saved: %v, %v", ordered, err)

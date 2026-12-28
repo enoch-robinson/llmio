@@ -8,35 +8,50 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 )
 
 func TestPrivacyUsageProtectedSSE(t *testing.T) {
-	for _, tc := range []struct {
-		name, eol, template string
-		prompt, completion  int64
+	const multiline = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\ndata: \"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n"
+	cases := []struct {
+		name, template            string
+		prompt, completion, total int64
 	}{
-		{"multiline LF", "\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\ndata: \"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n", 4, 3},
-		{"no-space LF", "\n", "data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata:[DONE]\n\n", 5, 2},
-		{"multiline CRLF", "\r\n", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\ndata: \"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\ndata: [DONE]\n\n", 4, 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := sampleStream(t, func(w http.ResponseWriter, tag string) {
-				writeFrame(w, strings.ReplaceAll(fmt.Sprintf(tc.template, tag), "\n", tc.eol))
-			})
-			checkGateway(t, tc.name, w, 200, sampleAddress, privacy.Prefix)
-			waitFor(t, "protected usage", func() bool {
-				var l models.ChatLog
-				return models.DB.Limit(1).Find(&l).Error == nil && l.Status == consts.StatusSuccess && l.TotalTokens == 7
-			})
-			log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
-			if log.PromptTokens != tc.prompt || log.CompletionTokens != tc.completion || log.TotalTokens != 7 || log.ChatIO {
-				t.Fatalf("prompt=%d completion=%d total=%d IO=%t", log.PromptTokens, log.CompletionTokens, log.TotalTokens, log.ChatIO)
-			}
-		})
+		{"multiline LF", multiline, 4, 3, 7},
+		{"multiline CRLF", strings.ReplaceAll(multiline, "\n", "\r\n"), 4, 3, 7},
+		{"no-space LF", "data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata:[DONE]\n\n", 5, 2, 7},
+		{"split tag and separate usage", "", 0, 0, 11},
 	}
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		tag := r.text(chatProtocol.inputPath)
+		checkAbsent(t, "upstream", fmt.Sprint(r.Header, r.body), sampleAddress, "caller-secret")
+		if !strings.HasPrefix(tag, privacy.Prefix) || len(tag) < 12 || int(r.attempt) > len(cases) {
+			t.Error("missing email marker or unexpected retry")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if template := cases[r.attempt-1].template; template != "" {
+			writeFrame(w, fmt.Sprintf(template, tag))
+			return
+		}
+		for _, part := range []string{tag[:1], tag[1:11], tag[11:]} {
+			writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\n", part))
+		}
+		writeFrame(w, "data: {\"choices\":[],\"usage\":{\"total_tokens\":11}}\n\ndata: [DONE]\n\n")
+	})
+	publish(t, setupPrivacy(t, up.URL))
+	for i, tc := range cases {
+		w := gatewayRequest(ChatCompletionsHandler, chatProtocol.payload(sampleAddress, true))
+		checkCalls(t, tc.name, int32(i+1), up)
+		checkGateway(t, tc.name, w, 200, sampleAddress, privacy.Prefix)
+		waitRelayLogs(t)
+		log := checkPrivacyChatLog(t, w.Header().Get("X-LLMIO-Trace"))
+		if log.PromptTokens != tc.prompt || log.CompletionTokens != tc.completion || log.TotalTokens != tc.total || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: prompt=%d completion=%d total=%d cache=%q", tc.name, log.PromptTokens, log.CompletionTokens, log.TotalTokens, w.Header().Get("Cache-Control"))
+		}
+	}
+	privacyRows[models.ChatLog](t, models.DB, len(cases))
 }
 
 func TestProtectedSSEReadAfterTruncation(t *testing.T) {

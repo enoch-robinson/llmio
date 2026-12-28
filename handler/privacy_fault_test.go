@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,23 +53,6 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	}
 }
 
-func TestPrivacyTruncatedStream(t *testing.T) {
-	w := sampleStream(t, func(w http.ResponseWriter, tag string) {
-		if len(tag) < 10 {
-			t.Error("missing marker")
-			return
-		}
-		writeFrame(w, fmt.Sprintf("data: "+chatProtocol.delta+"\n\n", "ok"+tag[:10]))
-		io.WriteString(w, `data: {"choices":[{"delta":{"content":"alice@company.cn`)
-	})
-	checkGateway(t, "truncated stream", w, 200, "ok", "alice", privacy.Prefix)
-	flushAsyncLogs(t)
-	var event models.PrivacyEvent
-	if err := models.DB.First(&event).Error; err != nil || event.Outcome != "stream_failed" {
-		t.Fatalf("expected stream_failed audit: err=%v", err)
-	}
-}
-
 func TestPrivacySlowReaderCancel(t *testing.T) {
 	stopped := make(chan struct{})
 	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
@@ -102,11 +84,7 @@ func TestPrivacySlowReaderCancel(t *testing.T) {
 func privacyData(t *testing.T, router http.Handler, path string) gjson.Result {
 	t.Helper()
 	req := httptest.NewRequest("GET", "/api/privacy/"+path, nil)
-	w := serveRequest(router, req)
-	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("%s: HTTP %d, Cache-Control %q", path, w.Code, w.Header().Get("Cache-Control"))
-	}
-	return gjson.GetBytes(w.Body.Bytes(), "data")
+	return gjson.Get(privacyResponse(t, router, req, 200), "data")
 }
 
 func TestPrivacyStatsRecentInspections(t *testing.T) {
@@ -269,11 +247,7 @@ func TestPrivacyOriginal(t *testing.T) {
 		if auth {
 			req.Header.Set("Authorization", "Bearer admin-test")
 		}
-		w := serveRequest(router, req)
-		if w.Code != code || auth && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s %s auth=%t: got %d (cache %q), want %d", req.Method, req.RequestURI, auth, w.Code, w.Header().Get("Cache-Control"), code)
-		}
-		return w.Body.String()
+		return privacyResponse(t, router, req, code)
 	}
 	get := func(path string, auth bool, code int) string {
 		t.Helper()

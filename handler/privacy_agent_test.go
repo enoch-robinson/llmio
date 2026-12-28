@@ -39,10 +39,8 @@ func TestPrivacyAgentDefaults(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q,"tool_calls":[{"id":"second","type":"function","function":{"name":"run","arguments":%q}}]}}],"usage":{"total_tokens":3}}`, tag, `{"password":"`+tag+`"}`)
 	})
-	setupPrivacy(t, up.URL)
+	cfg := setupPrivacyScope(t, up.URL, "focused", defaultSQLite)
 	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("id=1").Update("tool_call", true).Error)
-	cfg := privacy.Default()
-	cfg.Policies[0].Mode = "enforce"
 	publish(t, cfg)
 	body := fmt.Sprintf(`{"model":"m-test","messages":[
 		{"role":"user","content":%q},
@@ -107,10 +105,10 @@ func TestPrivacyAgentUncheckedImage(t *testing.T) {
 		id     uint
 		action string
 	}{{0, "select_route"}, {main.ID, "unavailable"}, {link.ID, "trusted_only"}} {
-		w := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id})
-		data := gjson.Get(w.Body.String(), "data")
-		if w.Code != 200 || data.Get("action").Str != tc.action || primary.calls.Load() != 0 || backup.calls.Load() != 0 {
-			t.Fatalf("preview route=%d HTTP %d action=%s calls=%d/%d", tc.id, w.Code, data.Get("action"), primary.calls.Load(), backup.calls.Load())
+		data := privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": image, "model": "m-test", "association_id": tc.id}, imageURL)
+		checkCalls(t, "preview", 0, primary, backup)
+		if data.Get("action").Str != tc.action {
+			t.Fatalf("preview route=%d action=%s", tc.id, data.Get("action"))
 		}
 		if tc.id == 0 && (data.Get("eligible.#").Int() != 1 || data.Get("eligible.0").Uint() != uint64(link.ID)) {
 			t.Fatalf("preflight must select only the trusted backup: %s", data.Get("eligible"))
