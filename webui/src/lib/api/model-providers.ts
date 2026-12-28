@@ -3,6 +3,8 @@ import { apiRequest, sendJson } from "./request";
 
 export type TierPolicy = "client" | "standard" | "prefer_fast" | "fast";
 
+export type CacheSessionPolicy = "passthrough" | "affinity";
+
 export interface ModelWithProvider {
   ID: number;
   ModelID: number;
@@ -11,6 +13,7 @@ export interface ModelWithProvider {
   ToolCall: boolean;
   TierPolicy?: TierPolicy | "";
   FastFallback?: boolean;
+  CacheSessionPolicy?: CacheSessionPolicy | "";
   StructuredOutput: boolean;
   Image: boolean;
   WithHeader: boolean;
@@ -37,12 +40,13 @@ export async function getModelProviderStatuses(modelId: number): Promise<Record<
   return apiRequest(`/model-providers/status?model_id=${modelId}`);
 }
 
-type AssociationPayload<Policy extends TierPolicy | "" = TierPolicy> = {
+type AssociationPayload<Clear extends "" = never> = {
   model_id: number;
   provider_name: string;
   provider_id: number;
   tool_call: boolean;
-  tier_policy?: Policy;
+  tier_policy?: TierPolicy | Clear;
+  cache_session_policy?: CacheSessionPolicy | Clear;
   fast_fallback?: boolean;
   structured_output: boolean;
   image: boolean;
@@ -65,7 +69,7 @@ export async function createModelProvider(association: AssociationPayload): Prom
 
 export async function updateModelProvider(
   id: number,
-  association: AssociationPayload<TierPolicy | "">
+  association: AssociationPayload<"">
 ): Promise<ModelWithProvider> {
   return sendJson(`/model-providers/${id}`, "PUT", association);
 }

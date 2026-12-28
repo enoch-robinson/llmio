@@ -1,6 +1,7 @@
 import type { ChatIO, ChatLog } from "@/lib/api"
+import { cacheFields, cacheMetadata, type CacheMetadata } from "@/lib/log-cache"
+import { cacheRate } from "@/lib/logs-columns"
 import {
-  cacheHitRate,
   commonPrefixEntries,
   describePrefix,
   toEntries,
@@ -34,6 +35,7 @@ export type DiagnosticLogMetrics = {
   completionTokens: number
   totalTokens: number
   cachedTokens: number | null
+  cache: CacheMetadata
   cacheHitRate: number | null
   proxyMs: number | null
   firstChunkMs: number | null
@@ -139,10 +141,9 @@ const safeStatus = (value: unknown): DiagnosticStatus =>
 export function sanitizeLogMetadata(log: ChatLog): DiagnosticLogMetrics {
   const status = safeStatus(log.Status)
   const promptTokens = count(log.prompt_tokens)
-  const cachedTokens = log.prompt_tokens_details?.cache_unreported
-    ? null
-    : count(log.prompt_tokens_details?.cached_tokens)
-  const rate = cachedTokens === null ? null : cacheHitRate(promptTokens, cachedTokens)
+  const cache = cacheMetadata(log)
+  const cachedTokens = typeof cache.read === "number" ? cache.read : null
+  const rate = cacheRate(log, cache)
   // 失败/在途（以及未知状态）行没有完成流式输出时，首包/输出耗时与 TPS
   // 会以默认 0 落库；0 不代表观测到 0，标成未知以免与成功样本算出假负差值。
   // 有非零值的有效耗时仍按原值保留。
@@ -159,6 +160,7 @@ export function sanitizeLogMetadata(log: ChatLog): DiagnosticLogMetrics {
     completionTokens: count(log.completion_tokens),
     totalTokens: count(log.total_tokens),
     cachedTokens,
+    cache,
     cacheHitRate: rate === null ? null : round(rate, 1),
     proxyMs: nsToMs(log.ProxyTime),
     firstChunkMs: unobservedZero(nsToMs(log.FirstChunkTime)),
@@ -313,9 +315,10 @@ function metricLines(m: DiagnosticLogMetrics, t: DiagnosticTranslate) {
       backup: bool(m.backup), bridged: bool(m.bridged), size: t("diagnostic.values.bytes", { value: m.sizeBytes }),
     }),
     labelLine(t, {
-      promptTokens: m.promptTokens, cachedTokens: m.cachedTokens ?? unknown,
+      promptTokens: m.promptTokens, cachedTokens: m.cache.read === "invalid" ? t("logs:cache.invalid") : m.cachedTokens ?? unknown,
       completionTokens: m.completionTokens, totalTokens: m.totalTokens,
     }),
+    ...cacheFields(m.cache, t).map(([label, value]) => `- ${label}: ${value}`),
     labelLine(t, {
       cacheRate: m.cacheHitRate === null ? unknown : t("diagnostic.values.percent", { value: m.cacheHitRate.toFixed(1) }),
       proxy: ms(m.proxyMs), firstChunk: ms(m.firstChunkMs), chunk: ms(m.completionMs), tps: m.tps ?? unknown,
@@ -324,6 +327,7 @@ function metricLines(m: DiagnosticLogMetrics, t: DiagnosticTranslate) {
 }
 
 function issueLine(issue: DiagnosticIssue, t: DiagnosticTranslate) {
+  if (issue.code === "cacheMiss") return t("logs:cache.zeroRead")
   const key = "diagnostic.issues." + issue.code
   if (issue.code === "insufficientIO") return t(key, { valid: issue.valid, total: issue.total })
   return "value" in issue ? t(key, { value: issue.value }) : t(key)

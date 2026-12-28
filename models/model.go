@@ -85,16 +85,17 @@ type ModelWithProvider struct {
 	WithHeader       *bool // 是否透传header
 	Status           *bool // 是否启用
 	// Backup 是否为备用关联：不参与日常轮询，仅当主关联在本请求内全部不可用后接管。
-	Backup          *bool
-	TierPolicy      string            `gorm:"not null;default:''"` // 空值与 client 等价，老关联不主动加速
-	FastFallback    bool              `gorm:"not null;default:false"`
-	CustomerHeaders map[string]string `gorm:"serializer:json"` // 自定义headers
-	ExtraBody       map[string]any    `gorm:"serializer:json"` // 额外请求体参数
-	Weight          int
-	InputPrice      *float64
-	CacheReadPrice  *float64
-	OutputPrice     *float64
-	Currency        string
+	Backup             *bool
+	TierPolicy         string            `gorm:"not null;default:''"` // 空值与 client 等价，老关联不主动加速
+	FastFallback       bool              `gorm:"not null;default:false"`
+	CacheSessionPolicy string            `gorm:"not null;default:'passthrough'"`
+	CustomerHeaders    map[string]string `gorm:"serializer:json"` // 自定义headers
+	ExtraBody          map[string]any    `gorm:"serializer:json"` // 额外请求体参数
+	Weight             int
+	InputPrice         *float64
+	CacheReadPrice     *float64
+	OutputPrice        *float64
+	Currency           string
 	// Peak 这一条关联的峰谷计费条款，nil 表示没配（按基础价计费）。
 	//
 	// 与三档单价同处一行是刻意的：乘数就是乘在它们上面的，
@@ -172,9 +173,15 @@ type Usage struct {
 }
 
 type PromptTokensDetails struct {
-	CachedTokens    int64 `json:"cached_tokens"`
-	AudioTokens     int64 `json:"audio_tokens"`
-	CacheUnreported bool  `json:"cache_unreported,omitempty"`
+	CachedTokens            int64  `json:"cached_tokens"`
+	AudioTokens             int64  `json:"audio_tokens"`
+	CacheUnreported         bool   `json:"cache_unreported,omitempty"`
+	CacheWriteTokens        *int64 `json:"cache_write_tokens,omitempty"`
+	CacheWriteTokensDetails *struct {
+		TTL30mTokens *int64 `json:"ttl_30m_tokens,omitempty"`
+		TTL12hTokens *int64 `json:"ttl_12h_tokens,omitempty"`
+	} `json:"cache_write_tokens_details,omitempty"`
+	CacheDiagnostic *CacheDiagnostic `json:"cache_diagnostic,omitempty"`
 }
 
 type ChatIO struct {

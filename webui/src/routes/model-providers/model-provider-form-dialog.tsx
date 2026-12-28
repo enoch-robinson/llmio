@@ -150,6 +150,7 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
                 if (isModel) return;
                 form.setValue("provider_name", "");
                 form.setValue("tier_policy", "client");
+                form.setValue("cache_session_policy", "passthrough");
                 form.setValue("fast_fallback", false);
               }}
             >
@@ -318,6 +319,20 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
                       </FormItem>
                     )} />
                   )}
+                  <FormField control={form.control} name="cache_session_policy" render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t("association_form.cache_session.label")}</FormLabel>
+                      <Select value={field.value} onValueChange={field.onChange}>
+                        <FormControl><SelectTrigger className="w-full"><SelectValue /></SelectTrigger></FormControl>
+                        <SelectContent>
+                          {(["passthrough", "affinity"] as const).map(policy => (
+                            <SelectItem key={policy} value={policy}>{t(`association_form.cache_session.${policy}`)}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <FormDescription>{t("association_form.cache_session.hint")}</FormDescription>
+                    </FormItem>
+                  )} />
                 </div>
               )}
               <FormLabel>{t('association_form.capabilities')}</FormLabel>

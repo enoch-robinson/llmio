@@ -314,7 +314,9 @@ func (a *chatAttempt) record(ctx context.Context, result chatResult) chatResult 
 		log.BridgeNotes = a.notes.String()
 	}
 	if a.subscription {
-		log.BridgeNotes = a.notes.subscriptionResult().tierNotes(log.BridgeNotes)
+		outcome := a.notes.subscriptionResult()
+		log.BridgeNotes = outcome.tierNotes(log.BridgeNotes)
+		log.PromptTokensDetails.CacheDiagnostic = outcome.cache
 	}
 	if qerr := enqueueLog(context.Background(), log.WithError(result.cause), log.ChatIO, a.raw, nil); qerr != nil {
 		slog.Error("enqueue retry log error", "log_id", log.ID, "error", qerr)
@@ -545,6 +547,9 @@ func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Prov
 	if a.meta.mixed && !a.subscription {
 		// 禁止 Transport 因 Idempotency-Key 在预算之外重放 POST。
 		req.GetBody = nil
+	}
+	if a.subscription {
+		attemptCtx = chatgpt.WithCacheOptions(attemptCtx, a.raw, a.body, a.link.CacheSessionPolicy, plan != nil || a.protected, a.notes.recordCache)
 	}
 	a.res, a.cancel, err = doWithHeaderTimeout(attemptCtx, client, req, timeout)
 	if err != nil {

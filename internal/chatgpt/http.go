@@ -159,6 +159,7 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 		}
 		var timer *time.Timer
 		if inference != nil {
+			inference.applyCacheOptions(r)
 			timer = time.AfterFunc(m.idleTimeout, inference.timeout)
 		}
 		res, err := client.Do(r)
@@ -244,6 +245,7 @@ func (m *Manager) send(req *http.Request, id uint, session context.Context, infe
 type boundTransport struct {
 	manager       *Manager
 	session       context.Context
+	authorizedAt  time.Time
 	model         string
 	ProviderID    uint
 	DeviceID      uint
@@ -274,6 +276,7 @@ func (m *Manager) BindForLog(providerID, deviceID uint, model string, chat, stre
 	if err := t.checkLocked(); err != nil {
 		return nil, time.Time{}, err
 	}
+	t.authorizedAt = m.data.View.AuthorizedAt
 	return t, time.Now(), nil
 }
 

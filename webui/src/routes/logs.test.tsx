@@ -344,6 +344,30 @@ describe("日志页 · 有数据", () => {
     expect(cells).toEqual(["未上报", "0%（0）", "25%（250）", "—"])
   })
 
+  it("缓存列悬浮展示读写，不将缺失或异常计数视为零", async () => {
+    mocked.getLogs.mockResolvedValue(response([
+      log({ ID: 1, prompt_tokens_details: { cached_tokens: 250, cache_write_tokens: 0 } }),
+      log({ ID: 2, prompt_tokens_details: { cache_write_tokens: 22 } }),
+      log({ ID: 3, prompt_tokens_details: { cached_tokens: 1001, cache_write_tokens: -1 } }),
+    ]))
+    renderPage()
+    expect(await screen.findByTitle("缓存读取: 250 · 缓存写入: 0")).toHaveTextContent("25%（250）")
+    expect(screen.getByTitle("缓存读取: 未上报 · 缓存写入: 22")).toHaveTextContent("未上报")
+    expect(screen.getByTitle("缓存读取: 异常 · 缓存写入: 异常")).toHaveTextContent("异常")
+  })
+
+  it("悬浮只展示已上报的 TTL，保留零值并标出矛盾", async () => {
+    mocked.getLogs.mockResolvedValue(response([
+      log({ ID: 1, prompt_tokens_details: { cached_tokens: 250, cache_write_tokens: 40,
+        cache_write_tokens_details: { ttl_12h_tokens: 0 } } }),
+      log({ ID: 2, prompt_tokens_details: { cached_tokens: 250, cache_write_tokens: 40,
+        cache_write_tokens_details: { ttl_30m_tokens: 10, ttl_12h_tokens: 20 } } }),
+    ]))
+    renderPage()
+    expect(await screen.findByTitle("缓存读取: 250 · 缓存写入: 40 · 12 小时写入: 0")).toHaveTextContent("25%（250）")
+    expect(screen.getByTitle("缓存读取: 250 · 缓存写入: 异常 · 30 分钟写入: 异常 · 12 小时写入: 异常")).toBeVisible()
+  })
+
   it("一行一条，给出模型、供应商与状态", async () => {
     renderPage()
 

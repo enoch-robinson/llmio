@@ -47,6 +47,7 @@ function createAssociationSchema(t: TFunction<"models">) {
     tool_call: z.boolean(),
     tier_policy: z.enum(["client", "standard", "prefer_fast", "fast"]).optional(),
     fast_fallback: z.boolean().optional(),
+    cache_session_policy: z.enum(["passthrough", "affinity"]),
     structured_output: z.boolean(),
     image: z.boolean(),
     with_header: z.boolean(),
@@ -335,6 +336,7 @@ function initialValues(modelId: number, row?: ModelWithProvider): ModelProviderF
     provider_name: row?.ProviderModel ?? "",
     tool_call: row?.ToolCall ?? false,
     tier_policy: row?.TierPolicy || "client",
+    cache_session_policy: row?.CacheSessionPolicy || "passthrough",
     fast_fallback: row?.TierPolicy !== "standard" && !!row?.FastFallback,
     structured_output: row?.StructuredOutput ?? false,
     image: row?.Image ?? false,
@@ -414,7 +416,7 @@ export const useModelProviderForm = ({
       const name = key.trim();
       if (name) headers[name] = value ?? "";
     }
-    const { tier_policy, fast_fallback, ...base } = values;
+    const { tier_policy, fast_fallback, cache_session_policy, ...base } = values;
     const target = providers.find(p => p.ID === values.provider_id);
     const subscription = target?.Type === CHATGPT_OAUTH_PROVIDER_TYPE;
     const leaving = editing && target && !subscription && providers.some(p =>
@@ -425,6 +427,7 @@ export const useModelProviderForm = ({
       model_id: editing?.ModelID ?? values.model_id,
       ...(subscription && {
         tier_policy: tier_policy ?? "client",
+        cache_session_policy,
         fast_fallback: tier_policy !== "standard" && !!fast_fallback,
       }),
       backup: values.backup ?? false,
@@ -440,7 +443,7 @@ export const useModelProviderForm = ({
       async () => {
         const saved = editing
           ? await updateModelProvider(editing.ID, leaving
-            ? { ...payload, tier_policy: "", fast_fallback: false }
+            ? { ...payload, tier_policy: "", fast_fallback: false, cache_session_policy: "" }
             : payload)
           : await createModelProvider(payload);
         onSaved(payload.model_id, editing ? 0 : 1);

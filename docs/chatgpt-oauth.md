@@ -80,6 +80,16 @@ Fast 调整同一模型的处理速度，不降低 `reasoning.effort`，也不�
 
 ## 提示缓存
 
+升级已有数据库前，先按 [SQLite 结构检查](db-schema.md) 在备份副本上确认 `model_with_providers.cache_session_policy`。程序不会自动为旧库加列。
+
+在「模型管理 → 模型关联」编辑 ChatGPT OAuth 线路。「透传（默认）」（`passthrough`）不增加会话头。「增强会话关联」（`affinity`）是可选实验，不保证命中。只有客户端和最终请求体中的 `prompt_cache_key` 相同且为 1–64 位 ASCII 字母、数字或 `_.:-` 时，才从授权时间、设备 Key 的内部编号、实际模型和缓存键生成稳定摘要，作为官方推理请求的 `session_id` 头。摘要只用于会话分组，不用于鉴权；不会改变请求体缓存键、日志 Session ID 或请求追踪标识。切回默认策略即可停用。启用隐私计划、缓存键缺失或不适合关联时跳过增强，不透传设备头、不补键、不为此重试。
+
+不开启 IO 也可在日志详情和复制诊断中查看缓存键是否存在、出站请求是否设置会话头、缓存模式、输入内容与工具结果的显式断点数以及跳过原因。这些状态描述网关准备的请求，不代表上游接受或复用了缓存。诊断不保存缓存键或会话头值；单独开启 IO 记录时，请求正文仍可能包含原始缓存键。
+
+读取量取自终态 `usage.input_tokens_details.cached_tokens`。写入量取自同一对象的 `cache_write_tokens`，`cache_write_tokens_details` 可分别报告 `ttl_30m_tokens` 和 `ttl_12h_tokens`。缺失不按零处理，旧日志不回填。读取和写入均属于输入，不重复计入总量。仅在计数完整且一致时展示普通输入（输入减去读取和写入）；写入不算命中。不要把 IO 中单条消息的细分统计相加。
+
+要比较两种策略，请在确认额度开销后，使用同一授权、设备、模型和档位，为每组准备不同但等长的合成长前缀，保持各组内的键和工具定义不变。顺序发送一次预热和三次仅在末尾追加内容的请求，对比后续读取、写入和首包时间。若上游未报告写入量，不能据此认定没有建立缓存。
+
 Responses 和 Chat Completions 的订阅请求会保留 `prompt_cache_key`、`prompt_cache_options` 及输入内容块上的 `prompt_cache_breakpoint`，包括带断点的工具结果。网关不会自行添加断点或开启延长保留。若使用 `explicit` 模式，请在可复用内容块上设置断点，而不是放在 `additional_tools` 上。是否支持、是否命中和额度消耗由上游决定。参见 [OpenAI 缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching/)和[订阅预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。
 
 新订阅请求有输入用量时，日志的「未上报」表示终态没有提供 `usage.input_tokens_details.cached_tokens` 数值（日志 API 的 `prompt_tokens_details.cache_unreported` 为 `true`），`0%（0）` 表示明确报告零读取。没有输入时列表显示 `—`。旧日志不能追溯区分未上报和零命中。下图为模拟数据：

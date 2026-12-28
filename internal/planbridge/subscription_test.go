@@ -159,6 +159,66 @@ func TestSubscriptionTerminalObserver(t *testing.T) {
 	}
 }
 
+func TestSubscriptionCacheWriteUsage(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		cached  int64
+		missing bool
+		write   *int64
+		details *CacheWriteTokensDetails
+	}{
+		{`false`, 0, true, nil, nil},
+		{`{"cached_tokens":-1,"cache_write_tokens":0}`, 0, true, new(int64(0)), nil},
+		{`{"cached_tokens":"bad","cache_write_tokens":3,"cache_write_tokens_details":false}`, 0, true, new(int64(3)), nil},
+		{`{"cached_tokens":2,"cache_write_tokens":null,"cache_write_tokens_details":{"ttl_30m_tokens":null,"ttl_12h_tokens":-1}}`, 2, false, nil, nil},
+		{`{"cached_tokens":0,"cache_write_tokens":-2,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":1.5}}`, 0, false, nil, &CacheWriteTokensDetails{TTL30mTokens: new(int64(0))}},
+		{`{"cached_tokens":1,"cache_write_tokens":{},"cache_write_tokens_details":{"ttl_30m_tokens":9223372036854775808,"ttl_12h_tokens":2}}`, 1, false, nil, &CacheWriteTokensDetails{TTL12hTokens: new(int64(2))}},
+	} {
+		raw := sse("response.completed", `{"response":{"status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":`+tc.input+`}}}`)
+		for _, stream := range []bool{false, true} {
+			var calls []AggregateUsage
+			body := AdaptWithObserver(source(raw, 0), true, stream, true, ResponseObserver{
+				OnUsage: func(u AggregateUsage) { calls = append(calls, u) },
+			})
+			got := string(readBody(t, body))
+			requireEqual(t, strings.Contains(got, `"cache_write_tokens`), false)
+			requireEqual(t, calls, []AggregateUsage{{InputTokens: 4, OutputTokens: 2, TotalTokens: 6,
+				CachedTokens: tc.cached, CacheUnreported: tc.missing, CacheWriteTokens: tc.write, CacheWriteTokensDetails: tc.details}})
+		}
+	}
+}
+
+func TestSubscriptionChatStreamZeroCacheUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		details string
+		want    []AggregateUsage
+	}{
+		{"read", `{"cached_tokens":0}`, []AggregateUsage{{}}},
+		{"write", `{"cache_write_tokens":0}`, []AggregateUsage{{CacheUnreported: true, CacheWriteTokens: new(int64(0))}}},
+		{"ttl", `{"cache_write_tokens_details":{"ttl_12h_tokens":0}}`, []AggregateUsage{{CacheUnreported: true, CacheWriteTokensDetails: &CacheWriteTokensDetails{TTL12hTokens: new(int64(0))}}}},
+		{"absent", `{}`, nil},
+		{"invalid", `{"cached_tokens":-1,"cache_write_tokens":"bad"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, event := range []string{"response.completed", "response.failed"} {
+				for _, include := range []bool{false, true} {
+					raw := sse(event, `{"response":{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":`+tc.details+`}}}`)
+					var calls []AggregateUsage
+					body := AdaptWithObserver(source(raw, 0), true, true, include, ResponseObserver{
+						OnUsage: func(u AggregateUsage) { calls = append(calls, u) },
+					})
+					got := string(readBody(t, body))
+					requireEqual(t, calls, tc.want)
+					requireEqual(t, strings.Contains(got, `"choices":[],"usage":`), include)
+					requireEqual(t, strings.Contains(got, `"cached_tokens":0`), include && tc.name == "read")
+					requireEqual(t, strings.Contains(got, `"cache_write_tokens`), false)
+				}
+			}
+		})
+	}
+}
+
 func TestSubscriptionUsageObserver(t *testing.T) {
 	for _, event := range []string{"response.completed", "response.failed"} {
 		for _, include := range []bool{true, false} {

@@ -369,9 +369,25 @@ func (u *responseUsage) tokens(style consts.Style) (models.Usage, error) {
 		tokens.CompletionTokens = v.Get("candidatesTokenCount").Int() + v.Get("thoughtsTokenCount").Int()
 		tokens.TotalTokens = v.Get("totalTokenCount").Int()
 	default:
-		if err := decodeUsage(u.raw, &tokens); err != nil {
+		var v struct {
+			PromptTokens        int64 `json:"prompt_tokens"`
+			CompletionTokens    int64 `json:"completion_tokens"`
+			TotalTokens         int64 `json:"total_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens    int64 `json:"cached_tokens"`
+				AudioTokens     int64 `json:"audio_tokens"`
+				CacheUnreported bool  `json:"cache_unreported"`
+			} `json:"prompt_tokens_details"`
+		}
+		if err := decodeUsage(u.raw, &v); err != nil {
 			return tokens, err
 		}
+		tokens.PromptTokens = v.PromptTokens
+		tokens.CompletionTokens = v.CompletionTokens
+		tokens.TotalTokens = v.TotalTokens
+		tokens.PromptTokensDetails.CachedTokens = v.PromptTokensDetails.CachedTokens
+		tokens.PromptTokensDetails.AudioTokens = v.PromptTokensDetails.AudioTokens
+		tokens.PromptTokensDetails.CacheUnreported = v.PromptTokensDetails.CacheUnreported
 	}
 	return tokens, nil
 }

@@ -11,6 +11,7 @@ import { parseRequest, parseResponse } from "@/lib/chat-io/parse";
 import type { ContentPart, Message, ParsedRequest, ParsedResponse, Protocol, ToolCall, ToolDeclaration } from "@/lib/chat-io/types";
 import { KNOWN_PROTOCOLS } from "@/lib/chat-io/types";
 import { parseArgs } from "@/lib/chat-io/util";
+import { cacheCount, type CacheCount } from "@/lib/log-cache";
 import { copyToClipboard, cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Copy, Check, ChevronRight, ChevronDown, Code } from "lucide-react";
@@ -411,23 +412,37 @@ function SystemView({ value }: { value: unknown }) {
  * Gemini 的 promptTokenCount），这里不做统一——把对象当作有序键值对展示，
  * 原字段名就是最准确的解释。
  */
-function UsageTable({ usage }: { usage: unknown }) {
-  if (!usage || typeof usage !== "object" || Array.isArray(usage)) {
-    return <JsonTree data={usage} />;
+function usageRows(data: object, prefix = "", depth = 0): [string, CacheCount | boolean][] {
+  const rows: [string, CacheCount | boolean][] = [];
+  for (const [key, value] of Object.entries(data)) {
+    if (key === "cache_diagnostic") continue;
+    const path = prefix + key;
+    if (key.endsWith("_tokens") || key.endsWith("TokenCount")) {
+      rows.push([path, cacheCount(value)]);
+    } else if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      rows.push([path, value]);
+    } else if (typeof value === "object" && depth < 5) {
+      for (const row of usageRows(value, path + ".", depth + 1)) rows.push(row);
+    }
   }
-  const entries = Object.entries(usage as Record<string, unknown>).filter(
-    ([, v]) => typeof v === "number" || typeof v === "string" || v === null
-  );
-  if (entries.length === 0) return <JsonTree data={usage} />;
+  return rows;
+}
+
+function UsageTable({ usage }: { usage: unknown }) {
+  const { t } = useTranslation("logs");
+  const entries = usage && typeof usage === "object" ? usageRows(usage) : [];
+  if (!entries.length) return <span>{t("table.cache_unreported")}</span>;
 
   return (
     <div className="inset-surface border rounded-md overflow-hidden">
       <table className="w-full text-sm">
         <tbody>
-          {entries.map(([k, v]) => (
-            <tr key={k} className="border-b last:border-b-0">
-              <td className="px-2 py-1 font-mono text-xs text-muted-foreground">{k}</td>
-              <td className="px-2 py-1 font-mono text-right">{String(v)}</td>
+          {entries.map(([k, v], index) => (
+            <tr key={`${index}:${k}`} className="border-b last:border-b-0">
+              <td className="px-2 py-1 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{k}</td>
+              <td className="px-2 py-1 font-mono text-right">
+                {v === "invalid" ? t("cache.invalid") : v === null ? t("table.cache_unreported") : String(v)}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -542,6 +557,9 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
   const rawToggle = useRawJsonToggle();
 
   const { thinking, toolCalls, toolResults } = parsed;
+  const whole = parsed.chunks[0];
+  const usage = parsed.usage ?? (!parsed.stream && parsed.protocol === "openai" &&
+    whole && typeof whole === "object" && "usage" in whole ? whole.usage : undefined);
   const hasMeta = parsed.model || parsed.finishReason;
 
   return (
@@ -617,9 +635,9 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
               <p className="text-xs text-muted-foreground">{t("chat_io.empty")}</p>
             )}
 
-            {parsed.usage && (
+            {!!usage && (
               <CollapsibleSection title={t("chat_io.usage")}>
-                <UsageTable usage={parsed.usage} />
+                <UsageTable usage={usage} />
               </CollapsibleSection>
             )}
 

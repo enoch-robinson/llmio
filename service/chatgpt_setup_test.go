@@ -124,7 +124,8 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	want := models.ModelWithProvider{
 		Model: routes[0].Model, ModelID: model.ID, ProviderID: provider.ID, ProviderModel: "gpt-5-codex",
 		Status: new(true), Backup: new(false), ToolCall: new(true), Weight: 1,
-		StructuredOutput: new(false), Image: new(false), WithHeader: new(false),
+		CacheSessionPolicy: "passthrough",
+		StructuredOutput:   new(false), Image: new(false), WithHeader: new(false),
 		CustomerHeaders: map[string]string{}, ExtraBody: map[string]any{},
 		InputPrice: new(0.0), CacheReadPrice: new(0.0), OutputPrice: new(0.0),
 	}

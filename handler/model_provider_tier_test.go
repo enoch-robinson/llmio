@@ -1,12 +1,73 @@
 package handler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 )
+
+func TestModelProviderCacheSessionPolicy(t *testing.T) {
+	setupWritePathDB(t)
+	t.Cleanup(service.InvalidateModelRouteCache)
+	sub := models.Provider{Name: "subscription", Type: consts.StyleChatGPT}
+	insertFixture(t, &sub)
+	for _, value := range []any{nil, false, 1, "unknown", "Affinity"} {
+		postAssociation(t, map[string]any{"model_id": 1, "provider_id": sub.ID, "cache_session_policy": value}, 400, nil)
+	}
+	postAssociation(t, map[string]any{"model_id": 1, "provider_id": 1, "cache_session_policy": "affinity"}, 400, nil)
+	var data map[string]any
+	postAssociation(t, map[string]any{
+		"model_id": 1, "provider_id": sub.ID, "provider_name": "upstream", "cache_session_policy": "affinity",
+	}, 200, &data)
+	if data["CacheSessionPolicy"] != "affinity" {
+		t.Fatalf("create policy: %v", data["CacheSessionPolicy"])
+	}
+	req := httptest.NewRequest(http.MethodGet, associationsPath+"?model_id=1", nil)
+	var routes []models.ModelWithProvider
+	checkEnvelope(t, "list associations", callHandler(GetModelProviders, req), 200, 200, &routes)
+	if len(routes) != 1 || routes[0].CacheSessionPolicy != "affinity" {
+		t.Fatal("list did not return the affinity association")
+	}
+	id := routes[0].ID
+	for _, tc := range []struct {
+		fields map[string]any
+		code   int
+		want   string
+	}{
+		{map[string]any{"weight": 3}, 200, "affinity"},
+		{map[string]any{"cache_session_policy": nil}, 400, "affinity"},
+		{map[string]any{"cache_session_policy": "invalid"}, 400, "affinity"},
+		{map[string]any{"provider_id": 1, "cache_session_policy": "affinity"}, 400, "affinity"},
+		{map[string]any{"cache_session_policy": ""}, 200, "passthrough"},
+		{map[string]any{"cache_session_policy": "affinity"}, 200, "affinity"},
+		{map[string]any{"cache_session_policy": "passthrough"}, 200, "passthrough"},
+		{map[string]any{"cache_session_policy": "affinity"}, 200, "affinity"},
+	} {
+		putAssociation(t, id, tc.fields, tc.code)
+		meta, err := service.ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAIRes, service.Before{Model: "gpt-4o"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		route := meta.ModelWithProviderMap[id]
+		if route.ProviderID != sub.ID || route.CacheSessionPolicy != tc.want {
+			t.Fatalf("update %v: provider=%d policy=%q", tc.fields, route.ProviderID, route.CacheSessionPolicy)
+		}
+	}
+	moved := updateAssociation(t, id, map[string]any{"provider_id": 1}, 200)
+	if moved.ProviderID != 1 || moved.CacheSessionPolicy != "passthrough" {
+		t.Fatalf("moved provider=%d policy=%q", moved.ProviderID, moved.CacheSessionPolicy)
+	}
+	requireNoError(t, models.DB.Model(&moved).Update("cache_session_policy", "").Error)
+	putAssociation(t, id, map[string]any{"weight": 2}, 200)
+	ordinary := createAssociation(t, map[string]any{"model_id": 1, "provider_id": 1})
+	if ordinary.CacheSessionPolicy != "passthrough" {
+		t.Fatalf("default policy: %q", ordinary.CacheSessionPolicy)
+	}
+}
 
 func TestModelProviderTierPolicy(t *testing.T) {
 	setupWritePathDB(t)

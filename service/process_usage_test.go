@@ -148,6 +148,25 @@ func TestProcesserAnthropicUsage(t *testing.T) {
 	})
 }
 
+func TestProcesserOpenAIIgnoresSubscriptionUsage(t *testing.T) {
+	want := wantUsage(11, 8, 3)
+	want.PromptTokensDetails.AudioTokens = 2
+	want.PromptTokensDetails.CacheUnreported = true
+	for name, extra := range map[string]string{
+		"diagnostic": `"cache_diagnostic":{"key_present":true}`,
+		"writes":     `"cache_write_tokens":5,"cache_write_tokens_details":{"ttl_30m_tokens":5}`,
+		"malformed":  `"cache_write_tokens":"bad","cache_write_tokens_details":false`,
+	} {
+		body := `{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":8,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":3,"audio_tokens":2,"cache_unreported":true,` + extra + `}}}`
+		t.Run(name+"/nonstream", func(t *testing.T) {
+			checkUsage(t, ProcesserOpenAI, body, false, want)
+		})
+		t.Run(name+"/stream", func(t *testing.T) {
+			checkUsage(t, ProcesserOpenAI, "data: "+body+"\n\ndata: [DONE]\n\n", true, want)
+		})
+	}
+}
+
 func TestProcesserOpenAIUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -109,6 +109,44 @@ describe("LogDetailSheet · 按 ID 读取", () => {
 })
 
 describe("LogDetailSheet · 复制诊断", () => {
+  it("详情和复制诊断保留缓存写入、TTL、布尔值和零断点，只陈述已知事实", async () => {
+    const user = userEvent.setup()
+    renderSheet({ log: log({ prompt_tokens_details: {
+      cached_tokens: 0, cache_write_tokens: 37,
+      cache_write_tokens_details: { ttl_30m_tokens: 37, ttl_12h_tokens: 0 },
+      cache_diagnostic: {
+        session_policy: "affinity", key_present: true, upstream_key_present: false,
+        session_header_applied: false, cache_mode: "explicit", explicit_breakpoints: 0, skip_reason: "protected",
+      },
+    } }) })
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    for (const [label, value] of [
+      ["缓存写入", "37"], ["30 分钟写入", "37"], ["12 小时写入", "0"], ["会话策略", "亲和"],
+      ["存在缓存键", "是"], ["上游存在缓存键", "否"], ["已应用会话头", "否"], ["缓存模式", "显式"],
+      ["显式断点", "0"], ["跳过原因", "受保护"],
+    ]) {
+      expect(screen.getByText(label).parentElement).toHaveTextContent(value)
+      expect(markdown).toContain(`${label}: ${value}`)
+    }
+    expect(markdown).not.toMatch(/SECRET_|可能未生效/)
+  })
+
+  it.each([
+    [{ cached_tokens: 25, cache_write_tokens: 10 }, "65", "25.0%"],
+    [{ cached_tokens: 25, cache_write_tokens: 75 }, "0", "25.0%"],
+    [{ cached_tokens: 0, cache_write_tokens: 0 }, "100", "0.0%"],
+    [{ cached_tokens: 25 }, null, "25.0%"],
+    [{ cache_write_tokens: 10 }, null, "—"],
+    [{ cached_tokens: 25, cache_write_tokens: 76 }, null, "—"],
+    [{ cached_tokens: 25, cache_write_tokens: 10, cache_write_tokens_details: { ttl_30m_tokens: 11 } }, null, "25.0%"],
+  ] as const)("普通输入只取完整有效的读写，命中率独立校验：%j", (details, regular, rate) => {
+    renderSheet({ log: log({ prompt_tokens: 100, prompt_tokens_details: details }) })
+    expect(screen.getByText("缓存命中率").nextElementSibling).toHaveTextContent(rate)
+    if (regular === null) expect(screen.queryByText("普通输入")).not.toBeInTheDocument()
+    else expect(screen.getByText("普通输入").nextElementSibling?.textContent).toBe(regular)
+  })
+
   it("未上报缓存时详情和复制诊断都不视为零命中", async () => {
     const user = userEvent.setup()
     renderSheet({ log: log({ prompt_tokens_details: { cached_tokens: 0, cache_unreported: true } }) })
