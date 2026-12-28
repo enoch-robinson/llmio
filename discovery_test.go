@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/atopos31/llmio/service"
@@ -16,28 +17,22 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Run through the real gateway router, including its API-key middleware and SPA fallback.
-func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Result {
+func discoveryOK(t *testing.T, err error) {
 	t.Helper()
-	db, err := models.OpenSQLite(t.TempDir()+"/gateway.db", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = old
-		service.InvalidateAuthKeyCache()
-		sqlDB, _ := db.DB()
-		sqlDB.Close()
-	})
-	if err := db.AutoMigrate(&models.Model{}, &models.ModelWithProvider{}, &models.Provider{}, &models.AuthKey{}, &models.Config{}); err != nil {
-		t.Fatal(err)
-	}
+}
+
+// Run through the real gateway router, including its API-key middleware and SPA fallback.
+func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Result {
+	t.Helper()
+	db := testdb.Guarded(t, t.TempDir()+"/gateway.db")
+	t.Cleanup(service.InvalidateAuthKeyCache)
+	testdb.Use(t, db, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{}, &models.AuthKey{}, &models.Config{})
 	add := func(row any) {
-		if err := db.Create(row).Error; err != nil {
-			t.Fatal(err)
-		}
+		t.Helper()
+		discoveryOK(t, db.Create(row).Error)
 	}
 	add(&models.AuthKey{Key: "limited", Status: new(true), Models: []string{"org/chat"}})
 	add(&models.AuthKey{Key: "empty", Status: new(true)})
@@ -55,7 +50,7 @@ func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Resul
 	link := func(mid, pid uint, enabled, tools, vision, structured bool) {
 		add(&models.ModelWithProvider{
 			ModelID: mid, ProviderID: pid, ProviderModel: "private-upstream", InputPrice: new(987654.0),
-			Status: new(enabled), ToolCall: new(tools), Image: new(vision), StructuredOutput: new(structured),
+			Status: new(enabled), Weight: 1, ToolCall: new(tools), Image: new(vision), StructuredOutput: new(structured),
 		})
 	}
 	link(1, 1, true, true, false, true)
@@ -68,9 +63,7 @@ func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Resul
 	link(3, 1, false, true, true, true)
 	link(4, 4, true, false, true, false)
 	link(5, 1, true, true, true, true)
-	if err := db.Delete(&models.Model{}, 5).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, db.Delete(&models.Model{}, 5).Error)
 
 	router := newRouter("admin")
 	return func(path, key string, code int) gjson.Result {
@@ -269,12 +262,8 @@ func TestGatewayDiscoveryLogicalIdentity(t *testing.T) {
 	// highest display order, and an empty name cannot be used for inference.
 	for _, name := range []string{"org/chat", "", "off"} {
 		m := models.Model{Name: name, DisplayOrder: 10, Discovery: &models.ModelDiscovery{DisplayName: "shadow"}}
-		if err := models.DB.Create(&m).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := models.DB.Create(&models.ModelWithProvider{ModelID: m.ID, ProviderID: 1, Status: new(true)}).Error; err != nil {
-			t.Fatal(err)
-		}
+		discoveryOK(t, models.DB.Create(&m).Error)
+		discoveryOK(t, models.DB.Create(&models.ModelWithProvider{ModelID: m.ID, ProviderID: 1, Status: new(true), Weight: 1}).Error)
 	}
 	if got := get("/v1/models", "admin", 200); got.Get("data.#").Int() != 3 || got.Get("data.0.name").Str != "Chat" {
 		t.Fatalf("non-routable identities in catalog: %s", got)
@@ -316,41 +305,65 @@ func TestGatewayDiscoveryConfigChanges(t *testing.T) {
 	if info := get("/v1/models/org/chat", "limited", 200); info.Get("pricing").Exists() || info.Get("name").Str != "org/chat" {
 		t.Fatal(info)
 	}
-	if err := models.DB.Delete(&models.Provider{}, 2).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, models.DB.Delete(&models.Provider{}, 2).Error)
 	// The remaining Responses route must not add vision to Chat.
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = ?", 4).Update("image", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = ?", 4).Update("image", true).Error)
 	if info := get("/v1/models/org/chat", "limited", 200); info.Get("architecture.modality").Str != "text->text" {
 		t.Fatal(info)
 	}
-	if err := models.DB.Where("provider_id = ?", 1).Delete(&models.ModelWithProvider{}).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, models.DB.Where("provider_id = ?", 1).Delete(&models.ModelWithProvider{}).Error)
 	get("/anthropic/v1/models/org/chat", "limited", 404)
 	if info := get("/v1/models/org/chat", "limited", 200); info.Get("architecture.modality").Str != "text+image->text" {
 		t.Fatal(info)
 	}
 }
 
+func TestGatewayDiscoveryNonPositiveWeights(t *testing.T) {
+	get := discoveryFixture(t)
+	for _, route := range []struct {
+		model, provider uint
+		weight          int
+		backup          bool
+	}{
+		{1, 1, 1, true},
+		{1, 2, 0, false},
+		{1, 4, -1, true},
+		{2, 2, -1, false},
+		{4, 4, 0, true},
+	} {
+		result := models.DB.Model(&models.ModelWithProvider{}).
+			Where("model_id = ? AND provider_id = ?", route.model, route.provider).
+			Updates(map[string]any{"weight": route.weight, "backup": route.backup})
+		if result.Error != nil || result.RowsAffected != 1 {
+			t.Fatalf("update route %+v: rows=%d err=%v", route, result.RowsAffected, result.Error)
+		}
+	}
+	if ids := get("/v1/models", "admin", 200).Get("data.#.id"); ids.Raw != `["org/chat"]` {
+		t.Errorf("unexpected OpenAI catalog: %s", ids)
+	}
+	info := get("/v1/model/info", "limited", 200).Get("data.0.model_info")
+	if !info.Get("supports_function_calling").Bool() || info.Get("supports_vision").Bool() ||
+		info.Get("supported_endpoints").Raw != `["/v1/chat/completions"]` {
+		t.Errorf("capabilities should come only from the positive-weight Chat backup: %s", info)
+	}
+	if got := get("/v1/discovery/responses/model/info", "admin", 200).Get("data"); got.Raw != `[]` {
+		t.Errorf("invalid Responses routes still visible: %s", got)
+	}
+	get("/v1/models/other", "admin", 404)
+	get("/v1/models/responses", "admin", 404)
+}
+
 func TestGatewayDiscoveryRouteCapabilities(t *testing.T) {
 	get := discoveryFixture(t)
 	// Legacy associations can have NULL capability columns.
-	if err := models.DB.Create(&models.ModelWithProvider{ModelID: 3, ProviderID: 1, Status: new(true)}).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, models.DB.Create(&models.ModelWithProvider{ModelID: 3, ProviderID: 1, Status: new(true), Weight: 1}).Error)
 	if m := get("/v1/models/off", "admin", 200); m.Get("supported_parameters").Raw != "[]" {
 		t.Fatal(m)
 	}
 	// A offers only tools; B only images. No route can honor both.
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = 2").Update("tool_call", false).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = 1").Updates(map[string]any{"image": false, "structured_output": false}).Error; err != nil {
-		t.Fatal(err)
-	}
+	discoveryOK(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = 2").Update("tool_call", false).Error)
+	discoveryOK(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_id = 1").
+		Updates(map[string]any{"image": false, "structured_output": false}).Error)
 	info := get("/v1/model/info", "limited", 200).Get("data.0.model_info")
 	if !info.Get("supports_function_calling").Bool() || info.Get("supports_vision").Bool() {
 		t.Fatalf("incompatible capabilities combined: %s", info)
@@ -363,35 +376,39 @@ func TestGatewayDiscoveryRouteCapabilities(t *testing.T) {
 	}
 }
 
+func enableDiscoveryCatalog(t *testing.T, policy string) {
+	t.Helper()
+	t.Setenv("LLMIO_DISCOVERY_AUTO", "true")
+	discoveryOK(t, models.DB.Create(&models.Config{Key: models.KeyModelAutofillPolicy, Value: policy}).Error)
+	discoveryOK(t, models.DB.Model(&models.Model{}).Where("id = 1").Update("discovery", nil).Error)
+}
+
+func seedDiscoveryCatalog(t *testing.T, entries []modelmeta.Entry) {
+	t.Helper()
+	manager := modelmeta.Default()
+	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), entries, nil))
+	t.Cleanup(func() { manager.Invalidate(modelmeta.SourceModelsDev) })
+}
+
 func TestGatewayDiscoveryCatalog(t *testing.T) {
 	get := discoveryFixture(t)
-	t.Setenv("LLMIO_DISCOVERY_AUTO", "true")
+	enableDiscoveryCatalog(t, `{"enabled":true,"sources":["models.dev","litellm"]}`)
 	db := models.DB
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(db.Create(&models.Config{Key: models.KeyModelAutofillPolicy, Value: `{"enabled":true,"sources":["models.dev","litellm"]}`}).Error)
-	must(db.Model(&models.Model{}).Where("id = 1").Update("discovery", nil).Error)
-	must(db.Model(&models.Provider{}).Where("id IN (1,2)").Updates(map[string]any{
+	discoveryOK(t, db.Model(&models.Provider{}).Where("id IN (1,2)").Updates(map[string]any{
 		"type": consts.StyleOpenAI, "config": `{"base_url":"https://api.openai.com/v1","api_key":"private-secret"}`,
 	}).Error)
-	must(db.Model(&models.ModelWithProvider{}).Where("model_id = 1 AND provider_id = 2").
+	discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id = 1 AND provider_id = 2").
 		Updates(map[string]any{"provider_model": "private-backup", "backup": true}).Error)
 	// Cold cache: no made-up context length. Discovery must not fetch on demand.
 	if m := get("/v1/model/info", "limited", 200); m.Get("data.0.model_info.max_input_tokens").Exists() {
 		t.Fatal(m)
 	}
-	manager := modelmeta.Default()
-	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), []modelmeta.Entry{
+	seedDiscoveryCatalog(t, []modelmeta.Entry{
 		{Provider: "openai", Model: "private-upstream", ContextLimit: 128000, OutputLimit: 8192, Reasoning: new(true), PDF: new(true),
 			ReasoningEfforts: []string{"low", "medium", "high"}, DefaultReasoningEffort: "medium", InputPrice: new(987654.0)},
 		{Provider: "openai", Model: "private-backup", ContextLimit: 64000, OutputLimit: 16000, Reasoning: new(true), PDF: new(true),
 			ReasoningEfforts: []string{"medium", "high", "private-untrusted"}, DefaultReasoningEffort: "medium"},
-	}, nil))
-	t.Cleanup(func() { manager.Invalidate(modelmeta.SourceModelsDev) })
+	})
 	m := get("/v1/model/info", "limited", 200).Get("data.0.model_info")
 	if m.Get("max_input_tokens").Int() != 64000 || m.Get("max_output_tokens").Int() != 8192 || !m.Get("supports_pdf_input").Bool() ||
 		!m.Get("supports_reasoning").Bool() || m.Get("default_reasoning_effort").Str != "medium" || m.Get("reasoning_efforts").Raw != `["medium","high"]` ||
@@ -408,18 +425,19 @@ func TestGatewayDiscoveryCatalog(t *testing.T) {
 	if ant.Get("max_input_tokens").Int() != 64000 || ant.Get("capabilities.thinking").Exists() || ant.Get("capabilities.pdf_input").Exists() {
 		t.Fatal(ant)
 	}
-	must(db.Model(&models.Model{}).Where("id = 1").Update("discovery", `{"context_limit":32000,"supports_pdf_input":false,"reasoning":false,"input_price":0}`).Error)
+	discoveryOK(t, db.Model(&models.Model{}).Where("id = 1").
+		Update("discovery", `{"context_limit":32000,"supports_pdf_input":false,"reasoning":false,"input_price":0}`).Error)
 	info := get("/v1/model/info", "limited", 200).Get("data.0.model_info")
 	if info.Get("max_input_tokens").Int() != 32000 || info.Get("max_output_tokens").Int() != 8192 ||
 		info.Get("supports_pdf_input").Raw != "false" || info.Get("supports_reasoning").Raw != "false" ||
 		info.Get("reasoning_efforts").Exists() || info.Get("input_cost_per_token").Raw != "0" {
 		t.Fatalf("admin overrides: %s", info)
 	}
-	must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=2").Update("provider_model", "unknown").Error)
+	discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=2").Update("provider_model", "unknown").Error)
 	if m := get("/v1/models/org/chat", "limited", 200); m.Get("top_provider.max_completion_tokens").Exists() {
 		t.Fatalf("unknown backup over-promised: %s", m)
 	}
-	must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=2").Update("status", false).Error)
+	discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=2").Update("status", false).Error)
 	if m := get("/v1/models/org/chat", "limited", 200); m.Get("top_provider.max_completion_tokens").Int() != 8192 {
 		t.Fatalf("disabled unknown backup counted: %s", m)
 	}
@@ -431,25 +449,15 @@ func TestGatewayDiscoveryCatalog(t *testing.T) {
 
 func TestGatewayDiscoveryMixedResponsesPool(t *testing.T) {
 	get := discoveryFixture(t)
-	t.Setenv("LLMIO_DISCOVERY_AUTO", "true")
 	t.Cleanup(service.InvalidateModelRouteCache)
+	enableDiscoveryCatalog(t, `{"enabled":true,"sources":["models.dev"]}`)
 	db := models.DB
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(db.Create(&models.Config{Key: models.KeyModelAutofillPolicy, Value: `{"enabled":true,"sources":["models.dev"]}`}).Error)
-	must(db.Model(&models.Model{}).Where("id = 1").Update("discovery", nil).Error)
-	must(db.Model(&models.Provider{}).Where("id IN (1,2,4)").Update("config", `{"base_url":"https://api.openai.com/v1"}`).Error)
-	must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=4").Update("provider_model", "private-responses").Error)
-	manager := modelmeta.Default()
-	manager.SetCatalog(modelmeta.NewCatalog(modelmeta.SourceModelsDev, time.Now(), []modelmeta.Entry{
+	discoveryOK(t, db.Model(&models.Provider{}).Where("id IN (1,2,4)").Update("config", `{"base_url":"https://api.openai.com/v1"}`).Error)
+	discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=4").Update("provider_model", "private-responses").Error)
+	seedDiscoveryCatalog(t, []modelmeta.Entry{
 		{Provider: "openai", Model: "private-upstream", ContextLimit: 64000, OutputLimit: 8000, Reasoning: new(true), PDF: new(true)},
 		{Provider: "openai", Model: "private-responses", ContextLimit: 16000, OutputLimit: 2000},
-	}, nil))
-	t.Cleanup(func() { manager.Invalidate(modelmeta.SourceModelsDev) })
+	})
 	for _, tc := range []struct {
 		name                                                 string
 		prefer, direct, bridge, responsesImage, imageRequest bool
@@ -462,10 +470,10 @@ func TestGatewayDiscoveryMixedResponsesPool(t *testing.T) {
 		{"no Chat image route", true, true, false, true, true, 0},
 	} {
 		t.Log(tc.name)
-		must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=4").Update("image", tc.responsesImage).Error)
-		must(db.Model(&models.Model{}).Where("id=1").Update("prefer_direct", tc.prefer).Error)
+		discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=4").Update("image", tc.responsesImage).Error)
+		discoveryOK(t, db.Model(&models.Model{}).Where("id=1").Update("prefer_direct", tc.prefer).Error)
 		for id, enabled := range map[int]bool{1: tc.direct, 2: tc.bridge} {
-			must(db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=?", id).Update("status", enabled).Error)
+			discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id=1 AND provider_id=?", id).Update("status", enabled).Error)
 		}
 		service.InvalidateModelRouteCache()
 		body := `{"model":"org/chat","messages":[]}`
@@ -473,9 +481,9 @@ func TestGatewayDiscoveryMixedResponsesPool(t *testing.T) {
 			body = `{"model":"org/chat","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/pic"}}]}]}`
 		}
 		before, err := service.BeforerOpenAI([]byte(body))
-		must(err)
+		discoveryOK(t, err)
 		pool, err := service.ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, *before)
-		must(err)
+		discoveryOK(t, err)
 		if tc.wantChatProvider == 0 {
 			if len(pool.ProviderMap)+len(pool.WeightItems)+len(pool.BackupWeightItems) != 0 {
 				t.Fatal("Responses-only image route entered the Chat pool")

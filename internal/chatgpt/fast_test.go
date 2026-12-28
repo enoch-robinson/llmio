@@ -13,13 +13,10 @@ import (
 )
 
 func TestFastLogTimeBoundToGrant(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := connectedManager(t)
 	id := m.Status().ProviderID
 	_, before, err := m.BindForLog(id, 1, "visible", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	checkErr(t, err)
 	// A request waiting to bind must use the replacement grant's window,
 	// not the time it started waiting for the manager lock.
 	m.mu.Lock()
@@ -43,10 +40,7 @@ func TestFastLogTimeBoundToGrant(t *testing.T) {
 }
 
 func TestFastProbeRecovery(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := responseManager(t)
 	stamp := m.Status().AuthorizedAt
 	probe := func(response string) error {
 		http.DefaultTransport = mockHTTP(quotaTestResponse(quotaSSE("response.completed", `{"response":`+response+`}`), nil))
@@ -81,10 +75,7 @@ func TestFastProbeRecovery(t *testing.T) {
 }
 
 func TestFastFallbackDispatchBudget(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := connectedManager(t)
 	calls := 0
 	http.DefaultTransport = mockHTTP(func(req *http.Request) (*http.Response, error) {
 		calls++
@@ -95,7 +86,7 @@ func TestFastFallbackDispatchBudget(t *testing.T) {
 		return c, nil
 	}
 	ctx := WithTier(t.Context(), "default", true, nil)
-	req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader(`{"service_tier":"default"}`))
+	req := responseRequest(ctx, `{"service_tier":"default"}`)
 	if _, err := bindTest(t, m, 1).RoundTrip(req); !errors.Is(err, ErrUnavailable) || calls != 1 || !m.data.Rejected {
 		t.Fatalf("fallback replay or rejected token not blocked: %d %v", calls, err)
 	}
@@ -113,12 +104,9 @@ func TestFastAmbiguousRejection(t *testing.T) {
 	if !plainRejection([]byte(`{"error":{"message":"unsupported","type":"invalid_request_error","param":"service_tier","code":"unsupported_parameter"}}`)) {
 		t.Fatal("ordinary unsupported_parameter response rejected")
 	}
-	m := testManager(t)
-	connect(t, m)
+	m := responseManager(t)
 	tr := bindTest(t, m, 1).(boundTransport)
 	m.observeFast(&tr, "verified", "")
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
 	for _, body := range []string{
 		`{"error":{"code":"unsupported_parameter","param":"service_tier"},"usage":{"input_tokens":1}}`,
 		`{"error":{"code":"unsupported_parameter","param":"service_tier"},"response":{"output":[]}}`,
@@ -142,8 +130,7 @@ func TestFastAmbiguousRejection(t *testing.T) {
 }
 
 func TestFastOnlyErrorOnImplicitTier(t *testing.T) {
-	m := testManager(t)
-	connect(t, m)
+	m := responseManager(t)
 	for _, code := range []string{"fast_usage_limit_exceeded", "service_tier_usage_limit_exceeded"} {
 		mockFailure(t, 429, code)
 		if err := requestFailure(t, m); !errors.Is(err, ErrFastExhausted) || m.Status().Status != "connected" {
@@ -174,10 +161,7 @@ func TestFastFailureIsolation(t *testing.T) {
 		{"subscription_sharing_user_not_eligible", "service_tier", "restricted", "unknown", 403, ErrRestricted},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			m := testManager(t)
-			connect(t, m)
-			old := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = old })
+			m := responseManager(t)
 			body := `{"error":{"code":"` + tc.code + `","param":"` + tc.param + `","message":"PRIVATE"}}`
 			if tc.status == 200 {
 				body = quotaSSE("response.failed", `{"type":"response.failed","response":`+body+`}`)
@@ -196,10 +180,7 @@ func TestFastFailureIsolation(t *testing.T) {
 
 func TestFastCapacityAndEvidence(t *testing.T) {
 	t.Setenv("LLMIO_CHATGPT_FAST_CONCURRENCY", "1")
-	m := testManager(t)
-	connect(t, m)
-	old := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	m := responseManager(t)
 	http.DefaultTransport = mockHTTP(quotaTestResponse(`{"models":[{"slug":"visible","visibility":"list","supported_service_tiers":["priority"]}]}`, nil))
 	if m.Sync(t.Context()) != nil || m.Status().Models[0].FastStatus != "declared" {
 		t.Fatal("catalog declaration not recognized")
@@ -210,11 +191,9 @@ func TestFastCapacityAndEvidence(t *testing.T) {
 		t.Fatal("accepted stale grant")
 	}
 	ctx := WithTier(t.Context(), "fast", false, nil)
-	req, _ := http.NewRequestWithContext(ctx, "POST", Base+"/responses", strings.NewReader(`{"service_tier":"fast"}`))
+	req := responseRequest(ctx, `{"service_tier":"fast"}`)
 	res, err := bindTest(t, m, 1).RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	checkErr(t, err)
 	defer res.Body.Close()
 	if _, err := m.TestFast(t.Context(), stamp, "visible"); !errors.Is(err, ErrFastBusy) || m.Status().FastActive != 1 {
 		t.Fatal("missing independent Fast limit")

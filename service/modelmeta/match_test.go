@@ -7,63 +7,38 @@ import (
 	"github.com/atopos31/llmio/consts"
 )
 
-// 模型 id 归一化是这套建议里唯一"猜"的地方，所以每一条规则都得能被单独
-// 指名道姓地测出来。这一组做两件事：逐步验证六步阶梯本身，以及验证
-// **报出来的规则名是实话**——把大小写差异报成 exact 会让用户高估可信度。
-
-func rulesOf(forms []normalizeForm) []string {
-	out := make([]string, 0, len(forms))
-	for _, f := range forms {
-		out = append(out, f.rule)
-	}
-	return out
-}
-
 func TestNormalizeFormsLadder(t *testing.T) {
-	// 这一个查询同时触发全部六步，且每一步都真的产生了差异。
-	got := rulesOf(normalizeForms("models/Claude-Opus-4.5-20251101:free"))
-	want := []string{
-		RuleExact, RuleCase, RuleModelsPrefix, RuleSuffixStrip, RuleDateStrip, RuleDotDash,
+	want := []normalizeForm{
+		{"models/Claude-Opus-4.5-20251101:free", RuleExact},
+		{"models/claude-opus-4.5-20251101:free", RuleCase},
+		{"claude-opus-4.5-20251101:free", RuleModelsPrefix},
+		{"claude-opus-4.5-20251101", RuleSuffixStrip},
+		{"claude-opus-4.5", RuleDateStrip},
+		{"claude-opus-4-5", RuleDotDash},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("阶梯 = %v，期望 %v", got, want)
+	got := normalizeForms(want[0].value)
+	if len(got) != len(want) {
+		t.Fatalf("阶梯 = %v，期望 %v", got, want)
 	}
-
-	forms := normalizeForms("models/Claude-Opus-4.5-20251101:free")
-	values := make([]string, 0, len(forms))
-	for _, f := range forms {
-		values = append(values, f.value)
-	}
-	wantValues := []string{
-		"models/Claude-Opus-4.5-20251101:free",
-		"models/claude-opus-4.5-20251101:free",
-		"claude-opus-4.5-20251101:free",
-		"claude-opus-4.5-20251101",
-		"claude-opus-4.5",
-		"claude-opus-4-5",
-	}
-	if !reflect.DeepEqual(values, wantValues) {
-		t.Errorf("阶梯取值 = %v，期望 %v", values, wantValues)
+	for i, form := range got {
+		check(t, want[i].value+" 规则", form.rule, want[i].rule)
+		check(t, want[i].rule+" 取值", form.value, want[i].value)
 	}
 }
 
-// TestNormalizeFormsNoGhostSteps：没发生的变换不能记。
-//
-// 这是"规则名是实话"的地基：查询已经全小写时报 case，等于给一个精确命中
-// 贴了张"我们做过归一化"的标签；反过来，用户看到 dot_dash 才知道
-// "这条是按点号↔横线换过来的"，那正是他需要复核的时候。
 func TestNormalizeFormsNoGhostSteps(t *testing.T) {
-	// 已经小写、无点号、无后缀、无日期：一步都不该有。
-	if got := rulesOf(normalizeForms("glm-5")); !reflect.DeepEqual(got, []string{RuleExact}) {
-		t.Errorf("glm-5 的阶梯 = %v，期望只有 exact", got)
-	}
-	// 有点号才该出现 dot_dash。
-	if got := rulesOf(normalizeForms("gpt-5.4")); !reflect.DeepEqual(got, []string{RuleExact, RuleDotDash}) {
-		t.Errorf("gpt-5.4 的阶梯 = %v，期望 [exact dot_dash]", got)
-	}
-	// 只有真正去掉了 :free 才有 suffix_strip。
-	if got := rulesOf(normalizeForms("gpt-5.4:free")); !reflect.DeepEqual(got, []string{RuleExact, RuleSuffixStrip, RuleDotDash}) {
-		t.Errorf("gpt-5.4:free 的阶梯 = %v，期望 [exact suffix_strip dot_dash]", got)
+	for model, want := range map[string][]string{
+		"glm-5":        {RuleExact},
+		"gpt-5.4":      {RuleExact, RuleDotDash},
+		"gpt-5.4:free": {RuleExact, RuleSuffixStrip, RuleDotDash},
+	} {
+		var got []string
+		for _, form := range normalizeForms(model) {
+			got = append(got, form.rule)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s 阶梯 = %v，期望 %v", model, got, want)
+		}
 	}
 }
 
@@ -128,8 +103,6 @@ func TestPathTail(t *testing.T) {
 	}
 }
 
-// TestCanonicalID 是跨上游候选的判据。它必须把"同一个模型的几种写法"
-// 压到同一个串上——压不到就漏候选，压过头就把不同模型混成一谈。
 func TestCanonicalID(t *testing.T) {
 	// 同一个 Claude，四种写法（源里的原样、带点号、带日期、带 :free）
 	// 必须全部压成同一个形状。
@@ -183,7 +156,6 @@ func TestHostOf(t *testing.T) {
 	}
 }
 
-// TestLookupRules 是六步阶梯在真索引上的逐个点名。
 func TestLookupRules(t *testing.T) {
 	md := modelsDevCatalog(t)
 
@@ -207,24 +179,12 @@ func TestLookupRules(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s/%s 该命中", tc.provider, tc.model)
 			}
-			if rule != tc.rule {
-				t.Errorf("rule = %q，期望 %q", rule, tc.rule)
-			}
-			if got := md.entries[idx].Model; got != tc.entry {
-				t.Errorf("命中的是源里的 %q，期望 %q", got, tc.entry)
-			}
+			check(t, "rule", rule, tc.rule)
+			check(t, "命中模型", md.entries[idx].Model, tc.entry)
 		})
 	}
 }
 
-// TestLookupCaseInsensitiveBothWays：大小写两个方向都要通。
-//
-// 这条钉的是一个真实存在的不对称：源里有一批键带大写（models.dev 把 DeepInfra
-// 记作 `stepfun-ai/Step-3.7-Flash`、Poe 记作 `GPT-5.4`），而用户在 llmio 里
-// 多半照小写填。反过来（用户填大写、源里是小写）一直是对的，因为 case 那一步
-// 会被记进阶梯；但查询本身已是小写时那一步"没产生差异"、不会被记，
-// 小写表就再也轮不到——于是唯独"源大写、查询小写"这个方向不通，
-// 用户看到的是"数据源里没这个模型"，而那条记录就在他配的那个上游下面。
 func TestLookupCaseInsensitiveBothWays(t *testing.T) {
 	md := modelsDevCatalog(t)
 
@@ -243,9 +203,7 @@ func TestLookupCaseInsensitiveBothWays(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s/%s 该命中", tc.provider, tc.model)
 			}
-			if got := md.entries[idx].Model; got != tc.entry {
-				t.Errorf("命中的是源里的 %q，期望 %q", got, tc.entry)
-			}
+			check(t, "命中模型", md.entries[idx].Model, tc.entry)
 			if rule != RuleCase && rule != RuleIDPrefix {
 				t.Errorf("rule = %q，期望靠忽略大小写命中（case 或 id_prefix）", rule)
 			}
@@ -258,9 +216,6 @@ func TestLookupCaseInsensitiveBothWays(t *testing.T) {
 	}
 }
 
-// TestLookupNoSimilarityMatching：归一化只做**确定性的格式换算**，
-// 不做任何相似度。这几个查询在实测里都被当成过"应该能匹配上"，
-// 但它们对应的是已退役或不同版本的模型，编一个最接近的结果比空着更糟。
 func TestLookupNoSimilarityMatching(t *testing.T) {
 	md := modelsDevCatalog(t)
 	for _, model := range []string{
@@ -279,9 +234,6 @@ func TestLookupNoSimilarityMatching(t *testing.T) {
 	}
 }
 
-// TestLookupUnknownProvider：没对齐上的上游不该命中任何东西。
-// exact / lower 里没有这个键时是 nil map 查找，必须安全返回 false——
-// 这不是理论问题，"类型兜底"那一步随时会喂进来一个源里不存在的 id。
 func TestLookupUnknownProvider(t *testing.T) {
 	md := modelsDevCatalog(t)
 	if _, _, ok := md.lookupInProvider("no-such-provider", "gpt-5.4"); ok {
@@ -292,7 +244,6 @@ func TestLookupUnknownProvider(t *testing.T) {
 	}
 }
 
-// TestCrossProviderCandidates 钉的是候选的判据：**完整归一化后同名**。
 func TestCrossProviderCandidates(t *testing.T) {
 	md := modelsDevCatalog(t)
 
@@ -308,29 +259,12 @@ func TestCrossProviderCandidates(t *testing.T) {
 		t.Fatalf("期望恰好 1 条 qiniu-ai 的候选，得到 %v", got)
 	}
 
-	// 同一个模型在多个上游下时，每个上游只出一条。
-	//
-	// 这里的重点是**两个形态都要查**：openrouter 的键是
-	// `anthropic/claude-opus-4.5`（带厂商命名空间 + 点号），anthropic 的键是
-	// 裸名 `claude-opus-4-5`。只按完整形态查会只找到 openrouter 自己，
-	// 只按尾名查则会漏掉用户直接填全名的那种情况。
-	got = md.crossProviderCandidates("anthropic/claude-opus-4.5", nil)
-	var providers []string
-	for _, i := range got {
-		providers = append(providers, md.entries[i].Provider)
-	}
-	if !reflect.DeepEqual(providers, []string{"anthropic", "openrouter"}) {
-		t.Errorf("候选上游 = %v，期望 [anthropic openrouter]", providers)
-	}
-
-	// 裸名查询得到同一批（尾名索引优先，每个上游一条）。
-	got = md.crossProviderCandidates("claude-opus-4-5", nil)
-	providers = nil
-	for _, i := range got {
-		providers = append(providers, md.entries[i].Provider)
-	}
-	if !reflect.DeepEqual(providers, []string{"anthropic", "openrouter"}) {
-		t.Errorf("裸名查询的候选上游 = %v，期望 [anthropic openrouter]", providers)
+	for _, model := range []string{"anthropic/claude-opus-4.5", "claude-opus-4-5"} {
+		var providers []string
+		for _, i := range md.crossProviderCandidates(model, nil) {
+			providers = append(providers, md.entries[i].Provider)
+		}
+		checkStrings(t, model+" providers", providers, []string{"anthropic", "openrouter"})
 	}
 }
 
@@ -339,13 +273,12 @@ func TestAlignProviders(t *testing.T) {
 	llm := liteLLMCatalog(t)
 
 	for _, tc := range []struct {
-		name       string
-		cat        *Catalog
-		style      string
-		baseURL    string
-		wantIDs    []string
-		wantRules  []string
-		reasonNote string
+		name      string
+		cat       *Catalog
+		style     string
+		baseURL   string
+		wantIDs   []string
+		wantRules []string
 	}{
 		{
 			name: "base_url 精确命中", cat: md, style: consts.StyleOpenAI,
@@ -408,34 +341,17 @@ func TestAlignProviders(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refs := alignProviders(tc.cat, tc.style, tc.baseURL)
-			ids := make([]string, 0, len(refs))
-			rules := make([]string, 0, len(refs))
+			var ids, rules []string
 			for _, r := range refs {
 				ids = append(ids, r.ID)
 				rules = append(rules, r.Rule)
 			}
-			if len(tc.wantIDs) == 0 {
-				if len(refs) != 0 {
-					t.Fatalf("期望没有候选上游，得到 %v", ids)
-				}
-				return
-			}
-			if !reflect.DeepEqual(ids, tc.wantIDs) {
-				t.Errorf("候选上游 = %v，期望 %v", ids, tc.wantIDs)
-			}
-			if !reflect.DeepEqual(rules, tc.wantRules) {
-				t.Errorf("对齐规则 = %v，期望 %v", rules, tc.wantRules)
-			}
+			checkStrings(t, "ids", ids, tc.wantIDs)
+			checkStrings(t, "rules", rules, tc.wantRules)
 		})
 	}
 }
 
-// TestPreferProvider：同一主机挂多个上游时选谁。
-//
-// 实测会撞上的形态是"基名 + 变体"：open.bigmodel.cn 同时挂在 zhipuai 与
-// zhipuai-coding-plan 下，api.z.ai 挂在 zai 与 zai-coding-plan 下，
-// ark.cn-beijing.volces.com 挂在 volcengine 与 volcengine-coding-plan 下。
-// 变体的 id 总是以基名开头并且更长，所以"短优先、同长字典序"这三处都选基名。
 func TestPreferProvider(t *testing.T) {
 	for _, tc := range []struct {
 		current, candidate string
@@ -456,11 +372,6 @@ func TestPreferProvider(t *testing.T) {
 	}
 }
 
-// TestBuildCatalogHostCollisionDeterministic：两张对齐索引都必须是确定的。
-//
-// 建索引时迭代的是 infos 这个 map，顺序随机。用"先写的赢"会让同一个主机 /
-// 同一个 URL 上的多个上游每次启动换一个人。跑多轮才能暴露——单跑一次
-// 大概率"碰巧是对的"。
 func TestBuildCatalogHostCollisionDeterministic(t *testing.T) {
 	infos := map[string]ProviderInfo{
 		"zhipuai":             {API: "https://open.bigmodel.cn/api/paas/v4"},
@@ -521,8 +432,6 @@ func TestAlignProvidersPrefersBaseProvider(t *testing.T) {
 	}
 }
 
-// TestNpmStyle：npm 包名折协议风格，只服务跨上游候选的排序。
-// 折不出来的返回空串——宁可排在后面，也不猜。
 func TestNpmStyle(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"@ai-sdk/anthropic", consts.StyleAnthropic},
@@ -540,9 +449,6 @@ func TestNpmStyle(t *testing.T) {
 	}
 }
 
-// TestHostAliasForSource：同一台主机在两个源里的 id 并不一样
-// （实测 138 个 litellm_provider 与 226 个 models.dev 上游只有 32 个同名）。
-// 别名表查错了，等于拿另一个上游的价格往用户表单里填。
 func TestHostAliasForSource(t *testing.T) {
 	for _, tc := range []struct {
 		host, source, want string
@@ -610,4 +516,9 @@ func TestTypeFallbackFor(t *testing.T) {
 			t.Errorf("typeFallbackFor(%q, %q) = (%q, %v)，期望 %q", tc.source, tc.style, got, ok, tc.want)
 		}
 	}
+}
+
+func (c *Catalog) lookupInProvider(provider, model string) (int, string, bool) {
+	hit := c.lookup(provider, model)
+	return hit.idx, hit.rule, hit.rule != ""
 }

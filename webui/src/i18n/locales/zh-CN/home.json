@@ -93,6 +93,16 @@
     "no_data": "该时间范围内没有请求",
     "no_data_hint": "换一个时间范围，或确认网关是否已有流量"
   },
+  "guide": {
+    "title": "发送第一个请求",
+    "next": "下一步",
+    "providers": "确认已添加上游提供商。已有提供商可直接配置模型。",
+    "models": "创建模型，并将它关联到提供商的上游模型。",
+    "associate": "选择已有模型，添加上游关联。",
+    "auth_keys": "创建或启用未过期的访问密钥，授权它访问该模型。",
+    "quickstart": "选择密钥和 API 格式，查看可见模型。若找不到目标模型，请核对密钥授权，并确认上游关联已启用且支持该格式。",
+    "logs": "查看请求状态。如果调用失败，打开日志详情查看错误信息。"
+  },
   "error": {
     "load": "读取统计失败",
     "stale": "这次没取到，下面是上一次的结果"
@@ -106,12 +116,6 @@
     "monthly_requests_desc": "最近30天处理的请求总数",
     "monthly_tokens": "本月 Tokens",
     "monthly_tokens_desc": "最近30天处理的 Tokens 总数"
-  },
-  "errors_legacy": {
-    "today_metrics": "获取今日指标失败: {{message}}",
-    "total_metrics": "获取总指标失败: {{message}}",
-    "model_counts": "获取模型调用统计失败: {{message}}",
-    "project_counts": "获取项目调用统计失败: {{message}}"
   },
   "view_logs": "查看对应日志",
   "view_logs_blocked": "当前状态筛选不含错误，无法转到错误日志",

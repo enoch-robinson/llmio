@@ -11,10 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// defaultStatsWindow 未指定 from 时的默认回看窗口。
-//
-// 有意设默认窗口而非"不限时间"：聚合在内存中完成且有 StatsScanLimit 上限，
-// 不限时间会在长期运行的实例上命中上限并静默给出不完整的数字。
 const defaultStatsWindow = 7 * 24 * time.Hour
 
 // Stats 分析聚合端点。用单端点而非按维度拆多个，是为了让一次请求对应一个
@@ -50,65 +46,53 @@ func StatsGranularities(c *gin.Context) {
 	common.Success(c, service.BucketGranularities())
 }
 
-// parseStatsFilter 从查询参数构造筛选条件。
-// 抽取为独立函数以便表驱动测试，不依赖 gin 的运行时。
+func statsTime(c *gin.Context, key string, fallback time.Time) (time.Time, error) {
+	raw := strings.TrimSpace(c.Query(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	t, err := parseFlexibleTime(raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid %s parameter: %w", key, err)
+	}
+	return t, nil
+}
+
 func parseStatsFilter(c *gin.Context) (service.StatsFilter, error) {
 	var f service.StatsFilter
-
-	to := time.Now()
-	if raw := strings.TrimSpace(c.Query("to")); raw != "" {
-		t, err := parseFlexibleTime(raw)
-		if err != nil {
-			return f, fmt.Errorf("invalid to parameter: %w", err)
-		}
-		to = t
+	to, err := statsTime(c, "to", time.Now())
+	if err != nil {
+		return f, err
 	}
-
-	from := to.Add(-defaultStatsWindow)
-	if raw := strings.TrimSpace(c.Query("from")); raw != "" {
-		t, err := parseFlexibleTime(raw)
-		if err != nil {
-			return f, fmt.Errorf("invalid from parameter: %w", err)
-		}
-		from = t
+	from, err := statsTime(c, "from", to.Add(-defaultStatsWindow))
+	if err != nil {
+		return f, err
 	}
 	if !from.Before(to) {
 		return f, fmt.Errorf("from must be earlier than to")
 	}
-	f.From = from
-	f.To = to
-
+	f.From, f.To = from, to
 	granularity := strings.TrimSpace(c.Query("granularity"))
-	if granularity != "" {
-		// 早失败：非法档位在此拦下，而不是等到聚合时静默退化为 auto
-		if _, err := service.ResolveBucket(granularity, f.To.Sub(f.From)); err != nil {
-			return f, err
-		}
+	if _, err := service.ResolveBucket(granularity, to.Sub(from)); err != nil {
+		return f, err
 	}
 	f.Granularity = granularity
-
 	f.Statuses = splitCSV(c.Query("status"))
 	f.Providers = splitCSV(c.Query("provider"))
 	f.Models = splitCSV(c.Query("model"))
 	f.Names = splitCSV(c.Query("name"))
 	f.UserAgents = splitCSV(c.Query("ua"))
 
-	keyIDs, err := parseUintCSV(c.Query("key_id"))
-	if err != nil {
-		return f, err
-	}
-	f.KeyIDs = keyIDs
-
-	return f, nil
+	f.KeyIDs, err = parseUintCSV(c.Query("key_id"))
+	return f, err
 }
 
-// splitCSV 拆分逗号分隔的多值参数，去除空白并丢弃空项。
 func splitCSV(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
+	out := parts[:0]
 	for _, p := range parts {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
@@ -140,8 +124,8 @@ func parseUintCSV(raw string) ([]uint, error) {
 
 // timeLayouts 额外接受的时间格式。RFC3339 由 time.Parse 单独处理。
 var timeLayouts = []string{
-	"2006-01-02",
-	"2006-01-02 15:04:05",
+	time.DateOnly,
+	time.DateTime,
 	"2006-01-02T15:04:05",
 	"2006-01-02 15:04",
 }
@@ -184,13 +168,10 @@ func parseFlexibleTime(raw string) (time.Time, error) {
 }
 
 func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
 	for _, r := range s {
 		if r < '0' || r > '9' {
 			return false
 		}
 	}
-	return true
+	return s != ""
 }

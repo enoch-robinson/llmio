@@ -6,23 +6,22 @@ import {
   adminFetch,
   apiRequest,
   checkLatestRelease,
+  configAPI,
+  getAuthKeys,
   getLogs,
+  getModelOptions,
+  getModelProviderStatuses,
+  getModels,
+  getModelsWithCounts,
   getRetryAfterSeconds,
+  getStats,
   getVersion,
+  runCompression,
+  updateModelProvider,
 } from "@/lib/api"
 
-/**
- * api 客户端核心行为测试。
- *
- * 只覆盖 apiRequest 这条公共通路（所有 38 个端点函数都走它）与唯一绕过它的
- * checkLatestRelease。端点函数本身是同构的 URL/查询串拼接，逐条枚举测试的
- * 收益低于成本；它们的 URL 正确性由页面集成测试与后端联调保证。
- * 这一取舍记录在 vitest.config.ts 的覆盖率说明里。
- */
 
-type FetchArgs = [input: string, init?: RequestInit]
-
-const fetchMock = vi.fn<(...args: FetchArgs) => Promise<Response>>()
+const fetchMock = vi.fn<(input: string, init: RequestInit) => Promise<Response>>()
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -31,102 +30,65 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   })
 }
 
-let originalLocation: Location
-
 beforeEach(async () => {
-  fetchMock.mockReset()
+  fetchMock.mockReset().mockResolvedValue(jsonResponse({ code: 200, data: "dev" }))
   vi.stubGlobal("fetch", fetchMock)
   localStorage.clear()
-  originalLocation = window.location
   await i18n.changeLanguage("en-US")
 })
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  // 某些用例会替换 window.location（jsdom 的 location 不可直接赋值），
-  // 这里确保后续测试拿到的是原始对象
-  Object.defineProperty(window, "location", { value: originalLocation, configurable: true, writable: true })
-  sessionStorage.removeItem("loginReturn")
 })
 
 describe("apiRequest · 请求构造", () => {
-  it("拼接 /api 前缀", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "dev" }))
-    await getVersion()
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/version")
-  })
+  it.each([undefined, "secret-token"])("拼接 /api，默认 JSON、禁止重定向，令牌为 %s", async (token) => {
+    if (token) localStorage.setItem("authToken", token)
+    await expect(getVersion()).resolves.toBe("dev")
 
-  it("默认带 JSON 内容类型且禁止跟随重定向", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "dev" }))
-    await getVersion()
-    const init = fetchMock.mock.calls[0][1]!
-    expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json")
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe("/api/version")
     expect(init.redirect).toBe("error")
+    expect(init.headers).toStrictEqual({
+      "Content-Type": "application/json",
+      ...(token ? { "X-LLMIO-Admin-Token": token } : {}),
+    })
   })
 
-  it("localStorage 有 token 时附上专用头且不发送 Authorization", async () => {
+  it("保留隐私发布的 If-Match 和鉴权头", async () => {
     localStorage.setItem("authToken", "secret-token")
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "dev" }))
-
-    await getVersion()
-
-    const init = fetchMock.mock.calls[0][1]!
-    const headers = init.headers as Record<string, string>
-    expect(headers["X-LLMIO-Admin-Token"]).toBe("secret-token")
-    expect(headers["Authorization"]).toBeUndefined()
-  })
-
-  it("无 token 时不附专用头也不发送 Authorization", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "dev" }))
-
-    await getVersion()
-
-    const init = fetchMock.mock.calls[0][1]!
-    const headers = init.headers as Record<string, string>
-    expect(headers["X-LLMIO-Admin-Token"]).toBeUndefined()
-    expect(headers["Authorization"]).toBeUndefined()
-  })
-
-  it("保留调用方附加的头（例如隐私发布的 If-Match）", async () => {
-    localStorage.setItem("authToken", "secret-token")
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: {} }))
-
     await apiRequest("/privacy/policies/current", {
       method: "PUT",
       headers: { "If-Match": '"7"' },
       body: "{}",
     })
+    expect(fetchMock.mock.calls[0][1].headers).toStrictEqual({
+      "If-Match": '"7"',
+      "Content-Type": "application/json",
+      "X-LLMIO-Admin-Token": "secret-token",
+    })
+  })
 
-    const init = fetchMock.mock.calls[0][1]!
-    const headers = init.headers as Record<string, string>
-    expect(headers["If-Match"]).toBe('"7"')
-    expect(headers["X-LLMIO-Admin-Token"]).toBe("secret-token")
-    expect(headers["Authorization"]).toBeUndefined()
+  it("Headers 保留版本条件，自定义内容类型不被默认值覆盖", async () => {
+    const headers = new Headers({ "If-Match": '"8"', "Content-Type": "text/plain" })
+    await apiRequest("/privacy/policies", { headers })
+    const sent = new Headers(fetchMock.mock.calls[0][1].headers)
+    expect(sent.get("Content-Type")).toBe("text/plain")
+    expect(sent.get("If-Match")).toBe('"8"')
   })
 })
 
 describe("adminAuthHeaders", () => {
-  it("无令牌时返回空对象", () => {
+  it("无令牌时返回空对象，显式令牌优先于存储值且不带 Bearer 前缀", () => {
     expect(adminAuthHeaders()).toEqual({})
-  })
-
-  it("传入令牌时返回专用头且不带 Bearer 前缀", () => {
-    expect(adminAuthHeaders("abc")).toEqual({ "X-LLMIO-Admin-Token": "abc" })
-  })
-
-  it("从 localStorage 读取令牌", () => {
     localStorage.setItem("authToken", "stored")
     expect(adminAuthHeaders()).toEqual({ "X-LLMIO-Admin-Token": "stored" })
+    expect(adminAuthHeaders("abc")).toEqual({ "X-LLMIO-Admin-Token": "abc" })
+    expect(adminAuthHeaders(null)).toEqual({})
   })
 })
 
 describe("adminFetch · 本地路径与头合并", () => {
-  it("通用 API 的 Headers 实例也能保留版本条件", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ code: 200, data: {} }))
-    await apiRequest("/privacy/policies", { headers: new Headers({ "If-Match": '"8"' }) })
-    expect(new Headers(fetchMock.mock.calls[0][1]!.headers).get("If-Match")).toBe('"8"')
-  })
-
   it.each([
     "https://evil.example/api/version",
     "//evil.example/api/version",
@@ -142,207 +104,184 @@ describe("adminFetch · 本地路径与头合并", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it("合并 Headers 实例时保留自定义头（含 If-Match）而不丢值", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "ok" }))
-    await adminFetch(
-      "/api/privacy/policies/current",
-      { method: "PUT", headers: new Headers({ "If-Match": '"7"', "X-Custom": "value" }) },
-      "token-1"
-    )
-    const init = fetchMock.mock.calls[0][1]!
-    const headers = new Headers(init.headers)
-    expect(headers.get("X-LLMIO-Admin-Token")).toBe("token-1")
-    expect(headers.get("If-Match")).toBe('"7"')
-    expect(headers.get("X-Custom")).toBe("value")
-    expect(headers.get("Authorization")).toBeNull()
+  it.each(["Headers", "tuple"])("合并 %s，保留调用方条件和专用头，禁止跟随重定向", async (kind) => {
+    const entries: [string, string][] = [["If-Match", '"7"'], ["X-Custom", "value"]]
+    const headers = kind === "Headers" ? new Headers(entries) : entries
+    await adminFetch("/api/privacy/policies/current", { method: "PUT", headers, redirect: "follow" }, "token-1")
+    const init = fetchMock.mock.calls[0][1]
+    const sent = new Headers(init.headers)
+    expect(sent.get("X-LLMIO-Admin-Token")).toBe("token-1")
+    expect(sent.get("If-Match")).toBe('"7"')
+    expect(sent.get("X-Custom")).toBe("value")
+    expect(sent.get("Authorization")).toBeNull()
     expect(init.redirect).toBe("error")
-  })
-
-  it("合并 [key, value] 元组头时保留自定义头", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data: "ok" }))
-    await adminFetch(
-      "/api/privacy/policies/current",
-      { headers: [["If-Match", '"8"'], ["X-Custom", "tuple"]] },
-      "token-2"
-    )
-    const headers = new Headers(fetchMock.mock.calls[0][1]!.headers)
-    expect(headers.get("If-Match")).toBe('"8"')
-    expect(headers.get("X-Custom")).toBe("tuple")
-    expect(headers.get("X-LLMIO-Admin-Token")).toBe("token-2")
   })
 })
 
-describe("getRetryAfterSeconds", () => {
-  it("读取正整数秒数，缺失或非法时返回 null", () => {
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "17" } }))).toBe(17)
-    expect(getRetryAfterSeconds(new Response("", { status: 429 }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "0" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "abc" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "17.5" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "17s" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "-1" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "1e2" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": "999999999999999999999999" } }))).toBeNull()
-    expect(getRetryAfterSeconds(new Response("", { status: 429, headers: { "Retry-After": " 17 " } }))).toBe(17)
-  })
+it.each([
+  ["17", 17],
+  [" 17 ", 17],
+  [undefined, null],
+  ["0", null],
+  ["abc", null],
+  ["17.5", null],
+  ["17s", null],
+  ["-1", null],
+  ["1e2", null],
+  ["999999999999999999999999", null],
+] as const)("Retry-After 只接受正整数秒：%s", (value, expected) => {
+  const headers = value === undefined ? undefined : { "Retry-After": value }
+  expect(getRetryAfterSeconds(new Response(null, { status: 429, headers }))).toBe(expected)
 })
 
 describe("apiRequest · 响应处理", () => {
-  it("返回信封里的 data，而不是整个响应体", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ code: 200, message: "success", data: "v1.2.3" }))
-    await expect(getVersion()).resolves.toBe("v1.2.3")
+  // jsdom 不支持直接导航，替换整个 location，由 unstubAllGlobals 恢复。
+  beforeEach(() => {
+    vi.stubGlobal("location", { href: "/logs", pathname: "/logs", search: "?page=3" })
   })
 
-  it("业务码非 200 时抛出信封里的 message", async () => {
-    // 后端的 BadRequest / NotFound 以 HTTP 200 + 业务码返回，
-    // 因此只判断 HTTP 状态会漏掉这些错误
-    fetchMock.mockResolvedValue(jsonResponse({ code: 400, message: "参数不合法" }))
+  it.each([400, 401])("HTTP 200 遇到业务码 %i 只抛 message，不触发登录跳转", async (code) => {
+    fetchMock.mockResolvedValue(jsonResponse({ code, message: "参数不合法" }))
     await expect(getVersion()).rejects.toThrow("参数不合法")
+    expect(window.location.href).toBe("/logs")
+    expect(sessionStorage.getItem("loginReturn")).toBeNull()
   })
 
-  it("HTTP 非 2xx 时抛出状态信息", async () => {
+  it("HTTP 非 2xx 且无 JSON 时抛出状态信息", async () => {
     fetchMock.mockResolvedValue(new Response("boom", { status: 500, statusText: "Server Error" }))
-    await expect(getVersion()).rejects.toThrow(/500/)
+    await expect(getVersion()).rejects.toThrow("API request failed: 500 Server Error")
   })
 
-  it("保留 JSON 错误原因以及 HTTP 状态", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ error: { message: "route disabled" } }, 403))
-    await expect(getVersion()).rejects.toThrow(/403.*route disabled/)
+  it("JSON 错误优先取嵌套原因，最多保留 300 字符和 HTTP 状态", async () => {
+    const reason = "route disabled".padEnd(300, "!")
+    fetchMock.mockResolvedValue(jsonResponse({ message: "other", error: { message: reason + "extra" } }, 403))
+    await expect(getVersion()).rejects.toThrow(new Error(`API request failed: 403 ${reason}`))
   })
 
-  it("401 时跳转登录页、记录返回路径并抛 Unauthorized", async () => {
-    // jsdom 不允许直接赋值 location.href，用 defineProperty 替换整个 location
-    const replace = vi.fn()
-    Object.defineProperty(window, "location", {
-      value: { href: "", pathname: "/logs", search: "?page=3", replace },
-      configurable: true,
-      writable: true,
-    })
-
-    fetchMock.mockResolvedValue(new Response("", { status: 401 }))
-
+  // 鉴权中间件用 ErrorWithHttpStatus 返回真实 HTTP 401，业务码 401 不触发跳转。
+  it.each([null, { code: 401, message: "expired" }])("HTTP 401 优先于信封，记录返回路径并跳转：%j", async (body) => {
+    fetchMock.mockResolvedValue(body ? jsonResponse(body, 401) : new Response(null, { status: 401 }))
     await expect(getVersion()).rejects.toThrow("Unauthorized")
-    // 后端必须返回真实 HTTP 401 才会走到这里，这也是它用 ErrorWithHttpStatus
-    // 而非统一信封的原因
     expect(window.location.href).toBe("/login")
     expect(sessionStorage.getItem("loginReturn")).toBe("/logs?page=3")
-  })
-
-  it("401 优先于业务码判断", async () => {
-    Object.defineProperty(window, "location", {
-      value: { href: "" },
-      configurable: true,
-      writable: true,
-    })
-    fetchMock.mockResolvedValue(jsonResponse({ code: 401, message: "expired" }, 401))
-
-    await expect(getVersion()).rejects.toThrow("Unauthorized")
-  })
-
-  it("429 时读取 Retry-After 抛出可读错误且不跳转登录页", async () => {
-    Object.defineProperty(window, "location", {
-      value: { href: "/logs", pathname: "/logs", search: "" },
-      configurable: true,
-      writable: true,
-    })
-    fetchMock.mockResolvedValue(
-      jsonResponse(
-        { code: 429, message: "Too many failed authentication attempts, retry later" },
-        429,
-        { "Retry-After": "30" }
-      )
-    )
-
-    await expect(getVersion()).rejects.toThrow("Retry after 30 second(s)")
-    expect(window.location.href).toBe("/logs")
-    expect(sessionStorage.getItem("loginReturn")).toBeNull()
-  })
-
-  it("429 缺少 Retry-After 时仍给出可读错误且不跳转", async () => {
-    Object.defineProperty(window, "location", {
-      value: { href: "/logs", pathname: "/logs", search: "" },
-      configurable: true,
-      writable: true,
-    })
-    fetchMock.mockResolvedValue(jsonResponse({ code: 429, message: "rate limited" }, 429))
-
-    await expect(getVersion()).rejects.toThrow("Retry later")
-    expect(window.location.href).toBe("/logs")
-    expect(sessionStorage.getItem("loginReturn")).toBeNull()
-  })
-
-  it("隐私预览并发已满时不把空响应 429 误报为登录失败", async () => {
-    fetchMock.mockResolvedValue(new Response(null, { status: 429 }))
-    await expect(apiRequest("/privacy/preview", { method: "POST" })).rejects.toThrow("Too many requests. Retry later.")
   })
 
   it.each([
     ["zh-CN", "请求过于频繁，请在 30 秒后重试"],
     ["zh-TW", "請求過於頻繁，請在 30 秒後重試"],
     ["en-US", "Too many requests. Retry after 30 second(s)."],
-  ])("429 用户提示支持三语：%s", async (language, expected) => {
+  ])("429 按 Retry-After 提示且不跳转：%s", async (language, expected) => {
     await i18n.changeLanguage(language)
-    fetchMock.mockResolvedValue(
-      jsonResponse({ code: 429 }, 429, { "Retry-After": "30" })
-    )
+    const body = { code: 429, message: "Too many failed authentication attempts, retry later" }
+    fetchMock.mockResolvedValue(jsonResponse(body, 429, { "Retry-After": "30" }))
     await expect(getVersion()).rejects.toThrow(expected)
+    expect(window.location.href).toBe("/logs")
+    expect(sessionStorage.getItem("loginReturn")).toBeNull()
+  })
+
+  it.each([
+    ["版本检查", getVersion, jsonResponse({ code: 429, message: "rate limited" }, 429)],
+    ["隐私预览", () => apiRequest("/privacy/preview", { method: "POST" }), new Response(null, { status: 429 })],
+  ] as const)("%s 遇到无 Retry-After 或空响应的 429 不误报登录失败", async (_, request, response) => {
+    fetchMock.mockResolvedValue(response)
+    await expect(request()).rejects.toThrow("Too many requests. Retry later.")
+    expect(window.location.href).toBe("/logs")
+    expect(sessionStorage.getItem("loginReturn")).toBeNull()
   })
 })
 
-describe("getLogs · 查询串序列化", () => {
-  it("from/to/ua 原样传入查询串", async () => {
-    fetchMock.mockResolvedValue(
-      jsonResponse({ code: 200, data: { data: [], total: 0, page: 1, page_size: 20, pages: 0 } })
-    )
-
-    await getLogs(1, 20, {
-      from: "2026-01-01T00:00:00Z",
-      to: "2026-01-02 03:04:05",
-      ua: "ua-1,ua-2",
-    })
-
-    const url = new URL(fetchMock.mock.calls[0][0], "http://localhost")
-    expect(url.pathname).toBe("/api/logs")
-    expect(url.searchParams.get("from")).toBe("2026-01-01T00:00:00Z")
-    expect(url.searchParams.get("to")).toBe("2026-01-02 03:04:05")
-    expect(url.searchParams.get("ua")).toBe("ua-1,ua-2")
+describe("端点契约", () => {
+  it("getModelsWithCounts 只请求一次带计数的列表，保留零值和非零值", async () => {
+    const data = [{ ID: 1, association_count: 0 }, { ID: 2, association_count: 3 }]
+    localStorage.setItem("authToken", "stored")
+    fetchMock.mockResolvedValue(jsonResponse({ code: 200, data }))
+    await expect(getModelsWithCounts()).resolves.toEqual(data)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe("/api/models/select?with_counts=1")
+    expect(init.method ?? "GET").toBe("GET")
+    expect(init.body).toBeUndefined()
+    expect(init.redirect).toBe("error")
+    expect(new Headers(init.headers).get("X-LLMIO-Admin-Token")).toBe("stored")
   })
 
-  it("未传 from/to/ua 时不附加这些参数", async () => {
-    fetchMock.mockResolvedValue(
-      jsonResponse({ code: 200, data: { data: [], total: 0, page: 1, page_size: 20, pages: 0 } })
-    )
+  it.each([
+    [() => getModelProviderStatuses(7), "/model-providers/status?model_id=7"],
+    [() => getModelOptions(), "/models/select"],
+    [() => getModelOptions("a+b", "b"), "/models/select?type=a%2Bb&type=b"],
+    [() => getModels({ page: 0, search: "" }), "/models"],
+    [
+      () => getAuthKeys({ page: 2, page_size: 5, allow_all: "false" }),
+      "/auth-keys?page=2&page_size=5&allow_all=false",
+    ],
+    [() => getLogs(1, 20, { name: "alpha" }), "/logs?page=1&page_size=20&name=alpha"],
+    [
+      () => getLogs(1, 20, { from: "2026-01-01T00:00:00Z", to: "2026-01-02 03:04:05", ua: "ua-1,ua-2" }),
+      "/logs?page=1&page_size=20&from=2026-01-01T00%3A00%3A00Z&to=2026-01-02+03%3A04%3A05&ua=ua-1%2Cua-2",
+    ],
+  ] as const)("查询参数：%s → %s", async (request, path) => {
+    await request()
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api${path}`)
+  })
 
-    await getLogs(1, 20, { name: "alpha" })
+  it("分析请求透传取消信号，忽略空筛选项", async () => {
+    const { signal } = new AbortController()
+    await getStats({ name: "", key_id: "0" }, signal)
+    expect(fetchMock).toHaveBeenCalledWith("/api/metrics/stats?key_id=0", expect.objectContaining({ signal }))
+  })
 
-    const url = new URL(fetchMock.mock.calls[0][0], "http://localhost")
-    expect(url.searchParams.has("from")).toBe(false)
-    expect(url.searchParams.has("to")).toBe(false)
-    expect(url.searchParams.has("ua")).toBe(false)
-    expect(url.searchParams.get("name")).toBe("alpha")
+  const association = {
+    model_id: 1, provider_name: "up", provider_id: 2, weight: 1,
+    tool_call: true, structured_output: true, image: false, with_header: false, backup: false,
+    customer_headers: {}, extra_body: {}, input_price: 1, cache_read_price: 0, output_price: 2, currency: "USD",
+  }
+  it.each([
+    [
+      () => updateModelProvider(7, { ...association, peak: null, tier_policy: "", fast_fallback: false }),
+      "/model-providers/7",
+      "PUT",
+      { ...association, peak: null, tier_policy: "", fast_fallback: false },
+    ],
+    [
+      () => configAPI.updateConfig("policy", { enabled: false }),
+      "/config/policy",
+      "PUT",
+      { value: '{"enabled":false}' },
+    ],
+    [
+      () => runCompression(),
+      "/logs/compression/run",
+      "POST",
+      { full: false, acknowledge_no_backup: false },
+    ],
+  ] as const)("保留写入载荷：%s → %s", async (request, path, method, body) => {
+    await request()
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe(`/api${path}`)
+    expect(init.method).toBe(method)
+    expect(JSON.parse(String(init.body))).toEqual(body)
   })
 })
 
 describe("checkLatestRelease", () => {
-  it("走 GitHub 公共 API，不带本站 token", async () => {
+  it("走 GitHub 公共 API，绝不能把本站令牌发给第三方", async () => {
     localStorage.setItem("authToken", "secret")
-    fetchMock.mockResolvedValue(
-      jsonResponse({ tag_name: "v1.0.0", html_url: "https://example.com", name: "v1.0.0", published_at: "2026-01-01" })
-    )
-
-    await checkLatestRelease("atopos31", "llmio")
-
+    const release = {
+      tag_name: "v1.0.0",
+      html_url: "https://example.com",
+      name: "v1.0.0",
+      published_at: "2026-01-01",
+      body: "",
+    }
+    fetchMock.mockResolvedValue(jsonResponse(release))
+    await expect(checkLatestRelease("atopos31", "llmio")).resolves.toEqual(release)
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe("https://api.github.com/repos/atopos31/llmio/releases/latest")
-    const headers = (init?.headers ?? {}) as Record<string, string>
-    expect(headers["Accept"]).toBe("application/vnd.github+json")
-    // 绝不能把本站 token 发给第三方
-    expect(headers["Authorization"]).toBeUndefined()
-    expect(headers["X-LLMIO-Admin-Token"]).toBeUndefined()
+    expect(init.headers).toStrictEqual({ Accept: "application/vnd.github+json" })
   })
 
-  it("失败时返回 null 而不是抛错", async () => {
-    // 版本提示是附属功能，离线或限流时不应影响界面
+  // 版本提示是附属功能，离线或限流时不应影响界面。
+  it("网络失败时返回 null 而不是抛错", async () => {
     fetchMock.mockRejectedValue(new Error("network"))
     await expect(checkLatestRelease("a", "b")).resolves.toBeNull()
   })

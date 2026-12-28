@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { getChatIO, getLogById, type ChatIO, type ChatLog } from "@/lib/api"
 import {
+  MAX_COMPARE,
   cacheHitRate,
   commonPrefixEntries,
   describePrefix,
@@ -26,10 +27,9 @@ import {
   renderCompareDiagnosticMarkdown,
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
-import { cn, copyToClipboard } from "@/lib/utils"
+import { useKeyedResource } from "@/lib/use-resource"
+import { copyToClipboard } from "@/lib/utils"
 
-/** 对比上限。与日志页的 MAX_COMPARE 保持一致。 */
-const MAX_COMPARE = 6
 
 type Item = {
   id: number
@@ -40,6 +40,30 @@ type Item = {
   error: string | null
 }
 
+const EMPTY_ITEMS: Item[] = []
+
+function loadItems(ids: number[]) {
+  return Promise.all(
+    ids.map(async (id): Promise<Item> => {
+      const [logRes, ioRes] = await Promise.allSettled([getLogById(id), getChatIO(id)])
+      const log = logRes.status === "fulfilled" ? logRes.value : null
+      const io = ioRes.status === "fulfilled" ? ioRes.value : null
+      return {
+        id,
+        log,
+        io,
+        structure: io ? extractStructure(io.Input) : { tools: [], system: null, messages: [] },
+        error:
+          logRes.status === "rejected"
+            ? String(logRes.reason)
+            : ioRes.status === "rejected"
+              ? String(ioRes.reason)
+              : null,
+      }
+    })
+  )
+}
+
 export default function ComparePage() {
   const { t } = useTranslation(["compare", "common"])
   const translate = useCallback<DiagnosticTranslate>(
@@ -48,72 +72,32 @@ export default function ComparePage() {
     [t]
   )
   const [searchParams] = useSearchParams()
-
+  const raw = searchParams.get("ids") ?? ""
   const ids = useMemo(() => {
-    const raw = searchParams.get("ids") ?? ""
-    const seen = new Set<number>()
-    const unique: number[] = []
+    const unique = new Set<number>()
     for (const part of raw.split(",")) {
-      const n = Number(part.trim())
-      // 重复 id 不是独立样本：去重后再计有效请求数，避免同一条请求被算两次
-      if (!Number.isInteger(n) || n <= 0 || seen.has(n)) continue
-      seen.add(n)
-      unique.push(n)
-      if (unique.length >= MAX_COMPARE) break
+      const id = Number(part.trim())
+      if (Number.isInteger(id) && id > 0) unique.add(id)
+      if (unique.size === MAX_COMPARE) break
     }
-    return unique
-  }, [searchParams])
+    return [...unique]
+  }, [raw])
 
-  const [items, setItems] = useState<Item[]>([])
-  const [loading, setLoading] = useState(true)
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    const results = await Promise.all(
-      ids.map(async (id): Promise<Item> => {
-        const [logRes, ioRes] = await Promise.allSettled([getLogById(id), getChatIO(id)])
-        const log = logRes.status === "fulfilled" ? logRes.value : null
-        const io = ioRes.status === "fulfilled" ? ioRes.value : null
-        return {
-          id,
-          log,
-          io,
-          structure: io ? extractStructure(io.Input) : { tools: [], system: null, messages: [] },
-          error:
-            logRes.status === "rejected"
-              ? String(logRes.reason)
-              : ioRes.status === "rejected"
-                ? String(ioRes.reason)
-                : null,
-        }
-      })
-    )
-    setItems(results)
-    setLoading(false)
-  }, [ids])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const { data: items = EMPTY_ITEMS, loading, retry } = useKeyedResource(loadItems, ids.length ? ids : undefined)
 
   // 只对有内容的请求做前缀分析：一条没记录 IO 的请求会把前缀误算成 0
-  const analyzable = useMemo(() => items.filter((i) => toEntries(i.structure).length > 0), [items])
-  // 公共前缀与分叉至少要有两条有效请求才有意义：单条请求会把自己的全长
-  // 误报成"公共前缀"，并得出"没有分叉"的结论。
-  const enoughToCompare = analyzable.length >= 2
-  const missingCount = items.length - analyzable.length
-  const prefixLen = useMemo(
-    () => (analyzable.length >= 2 ? commonPrefixEntries(analyzable.map((i) => i.structure)) : 0),
-    [analyzable]
-  )
-  const prefixEntries = useMemo(
-    () =>
-      analyzable.length >= 2 && analyzable[0]
-        ? toEntries(analyzable[0].structure).slice(0, prefixLen)
-        : [],
-    [analyzable, prefixLen]
-  )
-  const prefixBreakdown = useMemo(() => describePrefix(prefixEntries), [prefixEntries])
+  const { enoughToCompare, missingCount, prefixEntries, rows } = useMemo(() => {
+    const valid = items.filter((item) => toEntries(item.structure).length > 0)
+    const enoughToCompare = valid.length >= 2
+    const length = enoughToCompare ? commonPrefixEntries(valid.map((item) => item.structure)) : 0
+    return {
+      enoughToCompare,
+      missingCount: items.length - valid.length,
+      prefixEntries: length ? toEntries(valid[0].structure).slice(0, length) : [],
+      rows: items.map((item) => ({ item, divergence: divergenceOf(item.structure, length) })),
+    }
+  }, [items])
+  const prefixLen = prefixEntries.length
   const copyDiagnostic = async () => {
     try {
       // 只有点击复制时才构造诊断包，避免页面加载/重载就预先渲染 Markdown。
@@ -148,13 +132,13 @@ export default function ComparePage() {
           variant="outline"
           size="sm"
           className="h-8 gap-1 text-xs"
-          disabled={loading || ids.length === 0}
+          disabled={items.length === 0}
           onClick={() => void copyDiagnostic()}
         >
           <Copy className="size-3.5" aria-hidden="true" />
           {t("diagnostic.copy")}
         </Button>
-        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => void load()}>
+        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={retry}>
           {t("reload")}
         </Button>
       </PageHeader>
@@ -204,11 +188,7 @@ export default function ComparePage() {
                       <div className="text-2xl font-semibold">{prefixLen}</div>
                     </div>
                     <div className="text-sm text-muted-foreground">
-                      {t("prefix.composition", {
-                        tools: prefixBreakdown.tools,
-                        system: prefixBreakdown.system,
-                        messages: prefixBreakdown.messages,
-                      })}
+                      {t("prefix.composition", describePrefix(prefixEntries))}
                     </div>
                   </div>
                   <EntryList entries={prefixEntries} max={8} />
@@ -238,9 +218,7 @@ export default function ComparePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {items.map((item) => {
-                    const entries = toEntries(item.structure)
-                    const d = divergenceOf(item.structure, prefixLen)
+                  {rows.map(({ item, divergence: d }) => {
                     const rate =
                       item.log && cacheHitRate(item.log.prompt_tokens ?? 0, item.log.prompt_tokens_details?.cached_tokens ?? 0)
                     return (
@@ -266,7 +244,7 @@ export default function ComparePage() {
                         <td className="py-1.5 pr-3 text-xs">
                           {item.error ? (
                             <span className="text-status-critical-ink">{t("table.load_failed")}</span>
-                          ) : !enoughToCompare || entries.length === 0 ? (
+                          ) : !enoughToCompare || d.total === 0 ? (
                             <span className="text-muted-foreground">—</span>
                           ) : d.divergesAt === null ? (
                             <span className="text-status-good-ink">{t("table.no_diverge")}</span>
@@ -308,12 +286,12 @@ export default function ComparePage() {
 
           {/* 逐条列出分叉之后的条目，方便直接看出差在哪 */}
           <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-            {items.map((item) => (
+            {rows.map(({ item, divergence }) => (
               <DivergenceCard
                 key={item.id}
                 item={item}
-                prefixLen={prefixLen}
-                compareable={enoughToCompare}
+                divergence={divergence}
+                comparable={enoughToCompare}
               />
             ))}
           </div>
@@ -341,23 +319,31 @@ function kindIcon(kind: PromptEntry["kind"]) {
  * 直接标注每一条的种类与名称，而不是只靠颜色区分——颜色在色盲下不可依赖，
  * 而"这是工具还是消息"恰恰是本页最关键的区分。
  */
+function EntryRows({ entries, offset, variant }: {
+  entries: PromptEntry[]
+  offset: number
+  variant: "secondary" | "outline"
+}) {
+  const { t } = useTranslation("compare")
+  return entries.map((e, i) => (
+    <li key={`${e.kind}-${e.label}-${i}`} className="flex items-center gap-2 text-xs">
+      <span className="reading w-6 shrink-0 text-muted-foreground">{offset + i + 1}</span>
+      <Badge variant={variant} className="shrink-0 gap-1 font-normal">
+        {kindIcon(e.kind)}
+        {entryLabel(e, t)}
+      </Badge>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
+        {preview(e)}
+      </span>
+    </li>
+  ))
+}
+
 function EntryList({ entries, max }: { entries: PromptEntry[]; max: number }) {
   const { t } = useTranslation("compare")
-  const shown = entries.slice(0, max)
   return (
     <ol className="space-y-1.5">
-      {shown.map((e, i) => (
-        <li key={`${e.kind}-${e.label}-${i}`} className="flex items-center gap-2 text-xs">
-          <span className="reading w-6 shrink-0 text-muted-foreground">{i + 1}</span>
-          <Badge variant="secondary" className="shrink-0 gap-1 font-normal">
-            {kindIcon(e.kind)}
-            {entryLabel(e, t as never)}
-          </Badge>
-          <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
-            {preview(e)}
-          </span>
-        </li>
-      ))}
+      <EntryRows entries={entries.slice(0, max)} offset={0} variant="secondary" />
       {entries.length > max && (
         <li className="pl-8 text-[11px] text-muted-foreground">{t("more", { count: entries.length - max })}</li>
       )}
@@ -373,17 +359,15 @@ function preview(e: PromptEntry): string {
 
 function DivergenceCard({
   item,
-  prefixLen,
-  compareable,
+  divergence: d,
+  comparable,
 }: {
   item: Item
-  prefixLen: number
-  compareable: boolean
+  divergence: ReturnType<typeof divergenceOf>
+  comparable: boolean
 }) {
   const { t } = useTranslation("compare")
-  const entries = toEntries(item.structure)
-  const d = divergenceOf(item.structure, prefixLen)
-  const tail = d.divergesAt === null ? [] : entries.slice(d.divergesAt)
+  const tail = d.divergesAt === null ? [] : toEntries(item.structure).slice(d.divergesAt)
 
   return (
     <Card className="min-w-0">
@@ -401,30 +385,19 @@ function DivergenceCard({
       <CardContent className="min-w-0 space-y-3">
         {item.error ? (
           <p className="text-xs text-status-critical-ink">{item.error}</p>
-        ) : entries.length === 0 ? (
+        ) : d.total === 0 ? (
           <p className="text-xs text-muted-foreground">{t("detail.no_content")}</p>
-        ) : !compareable ? (
+        ) : !comparable ? (
           <p className="text-xs text-muted-foreground">—</p>
         ) : d.divergesAt === null ? (
           <p className="text-xs text-status-good-ink">{t("detail.contains_prefix")}</p>
         ) : (
           <>
             <p className="text-xs text-muted-foreground">
-              {t("detail.share", { n: d.divergesAt, total: entries.length })}
+              {t("detail.share", { n: d.divergesAt, total: d.total })}
             </p>
             <ol className="space-y-1.5 border-l border-border pl-3">
-              {tail.slice(0, 12).map((e, i) => (
-                <li key={`${e.kind}-${e.label}-${i}`} className={cn("flex items-center gap-2 text-xs")}>
-                  <span className="reading w-6 shrink-0 text-muted-foreground">{prefixLen + i + 1}</span>
-                  <Badge variant="outline" className="shrink-0 gap-1 font-normal">
-                    {kindIcon(e.kind)}
-                    {entryLabel(e, t as never)}
-                  </Badge>
-                  <span className="min-w-0 flex-1 truncate text-muted-foreground" title={e.text}>
-                    {preview(e)}
-                  </span>
-                </li>
-              ))}
+              <EntryRows entries={tail.slice(0, 12)} offset={d.prefixLen} variant="outline" />
             </ol>
             {tail.length > 12 && (
               <p className="pl-8 text-[11px] text-muted-foreground">{t("more", { count: tail.length - 12 })}</p>

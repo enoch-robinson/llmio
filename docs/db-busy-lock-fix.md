@@ -71,7 +71,7 @@ DSN 追加 `_txlock=immediate`。deferred 事务是"先拿 SHARED、写时再升
 BEGIN IMMEDIATE 在事务开头就拿到 RESERVED，并发写者改由 busy_timeout 排队。
 读路径不受影响（GORM 单条查询不开事务）。
 
-### 4.3 写入韧性：`service/chat.go`
+### 4.3 当时的写入策略（v0.9.5-fixbusy）
 
 - `createChatIO`：第一次正常写（可能走块表），撞锁后**退回明文**（`SkipCompress`，
   不写块表）重试；仍失败只记日志——**IO 记录是观测性功能，不再把成功的聊天标成 error**。
@@ -83,10 +83,9 @@ BEGIN IMMEDIATE 在事务开头就拿到 RESERVED，并发写者改由 busy_time
 - `models.ChatIO.SkipCompress` 是 `gorm:"-"` 的非持久字段，只影响当次写入形态；
   读路径仍只认帧头。
 
-### 4.4 重启收尾：`models.ReconcileInterruptedLogs`
+### 4.4 当前日志写入
 
-启动时把上次进程留下的 `status=running` 日志标成 error（"服务重启：该请求在记录结束前
-被中断"）。只在启动路径调用——那一刻没有在途请求，这是事实而不是猜测。
+在途状态只保存在内存，结束时一次写入终态。启动时不再扫描和更新历史日志。
 
 ## 五、验证
 
@@ -127,6 +126,4 @@ BEGIN IMMEDIATE 在事务开头就拿到 RESERVED，并发写者改由 busy_time
 2. 入块表 / 写日志仍可能偶发失败（此时会降级为明文或只丢 IO 记录），但请求本身
    不会再被标成 error。
 3. 热替换的二进制不随镜像升级，见第六节。
-4. **多实例/滚动部署**：启动收尾是无条件把全库 `running` 置 error。单实例
-   "停旧起新"没有问题；若新旧两个进程短暂共用同一个库，新进程会把旧进程真正在途的
-   日志标成"被中断"。部署必须停旧再起新（当前 docker 单容器即如此）。
+4. **多实例/滚动部署**：当前版本在进程内分配日志 ID，两个进程共用一个库可能分配出相同的 ID。部署必须停旧再起新。

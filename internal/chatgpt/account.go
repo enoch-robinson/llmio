@@ -29,13 +29,7 @@ const Base = "https://api.openai.com/v1"
 
 var ErrUnavailable = errors.New("ChatGPT subscription unavailable")
 
-type record struct {
-	ID      uint `gorm:"primaryKey"`
-	Version uint64
-	Sealed  []byte
-}
-
-func (record) TableName() string { return "chatgpt_credentials" }
+type record = models.ChatGPTCredential
 
 type Model struct {
 	ID         string `json:"id"`
@@ -79,10 +73,19 @@ type Status struct {
 	FastActive        int `json:"fast_active"`
 }
 
+func (s Status) granted() bool {
+	return s.Connected && s.Status != "reauthorize"
+}
+
 // CatalogAvailable excludes grants that require explicit action to resume.
 // A transient cooldown does not change model visibility.
 func (s Status) CatalogAvailable() bool {
-	return s.Connected && s.Status != "reauthorize" && s.Status != "restricted" && s.Status != "exhausted"
+	return s.granted() && planBlocks[s.Status] == nil
+}
+
+var planBlocks = map[string]error{
+	"restricted": ErrRestricted,
+	"exhausted":  ErrExhausted,
 }
 
 // AllowsModel checks the last successfully fetched catalog. It never triggers
@@ -104,12 +107,36 @@ type account struct {
 	View        Status
 }
 
+func (a account) disconnected() account {
+	return account{Host: a.Host, View: Status{Enabled: true, Status: "disconnected", Events: a.View.Events}}
+}
+
+func (a account) planBlock() string {
+	if a.Restricted {
+		return "restricted"
+	}
+	if a.Exhausted {
+		return "exhausted"
+	}
+	return ""
+}
+
+func (a account) syncAllowed(recheck bool) bool {
+	return a.View.granted() && (recheck || a.planBlock() == "" && !a.View.RetryAt.After(time.Now()))
+}
+
 func (a *account) note(action string) {
 	a.View.Events = append([]Event{{Time: time.Now().UTC(), Action: action}}, a.View.Events...)
-	if len(a.View.Events) > 50 {
-		a.View.Events = a.View.Events[:50]
-	}
+	a.View.Events = a.View.Events[:min(50, len(a.View.Events))]
 }
+
+type pendingWrite uint8
+
+const (
+	writeClean pendingWrite = iota
+	retryProtection
+	retryRotation
+)
 
 type Manager struct {
 	db           *gorm.DB
@@ -137,8 +164,7 @@ type Manager struct {
 	endSession   context.CancelFunc
 	// Serialize credential mutations, not status reads or stream cleanup.
 	mutations    chan struct{}
-	unsaved      bool
-	dirty        bool
+	pendingWrite pendingWrite
 	planRevision uint64
 	syncing      bool
 }
@@ -197,8 +223,10 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 	} else {
 		return nil, nil
 	}
-	if err := db.AutoMigrate(&record{}); err != nil {
-		return nil, err
+	if !db.Migrator().HasTable(&record{}) {
+		if err := db.Migrator().CreateTable(&record{}); err != nil {
+			return nil, err
+		}
 	}
 	limits := []int{4, 20, 60, 0, 120, 0}
 	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS", "FAST_CONCURRENCY"} {
@@ -224,8 +252,8 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 		return nil, err
 	}
 	if r.ID == 0 {
-		a := account{Host: "urn:uuid:" + uuid.NewString(), View: Status{Enabled: true, Status: "disconnected"}}
-		return m, m.save(a)
+		a := account{Host: "urn:uuid:" + uuid.NewString()}
+		return m, m.save(a.disconnected())
 	}
 	m.version = r.Version
 	if m.load(r, m.key) {
@@ -260,7 +288,7 @@ func (m *Manager) save(a account) error {
 		return ErrUnavailable
 	}
 	v := m.version + 1
-	r := record{1, v, m.key.Seal(nil, nil, raw, aad(v))}
+	r := record{ID: 1, Version: v, Sealed: m.key.Seal(nil, nil, raw, aad(v))}
 	var result *gorm.DB
 	if m.version == 0 {
 		result = m.db.Create(&r)
@@ -278,31 +306,23 @@ func (m *Manager) save(a account) error {
 		m.session, m.endSession = context.WithCancel(context.Background())
 	}
 	m.version, m.data = v, a
-	m.unsaved = false
-	m.dirty = false
+	m.pendingWrite = writeClean
 	return nil
 }
 
 // Unlike granting access, a protective state must take effect even when the
 // database is unavailable. Run retries the same state without unblocking it.
 func (m *Manager) protect(a account) {
-	if m.unsaved {
-		// Merge late grant decisions into the pending rotation. Persisting
-		// its transient reauthorize marker would strand the new credentials.
+	if m.pendingWrite == retryRotation {
+		// Keep dispatch blocked until the replacement and any late plan
+		// decisions are durable. Only the copy sent to save is unblocked.
 		m.data = a
-		m.retryRotationLocked()
-		return
+		a.View.Status = "connected"
+		a.note("refresh_saved")
+		_ = m.save(a)
+	} else if m.save(a) != nil {
+		m.data, m.pendingWrite = a, retryProtection
 	}
-	if m.save(a) != nil {
-		m.data, m.dirty = a, true
-	}
-}
-
-func (m *Manager) retryRotationLocked() {
-	a := m.data
-	a.View.Status = "connected"
-	a.note("refresh_saved")
-	_ = m.save(a) // On failure retain the blocked state and retry in Run.
 }
 
 func (m *Manager) beginMutation(ctx context.Context) error {
@@ -338,7 +358,7 @@ func (m *Manager) Status() Status {
 	s := m.data.status()
 	s.Active, s.Queued = len(m.slots), len(m.queue)
 	s.FastActive, s.FastConcurrency = m.fastActive, m.fastLimit
-	s.Models = slices.Clone(s.Models)
+	s.Models = append([]Model{}, s.Models...)
 	for i, model := range s.Models {
 		s.Models[i].FastStatus = cmp.Or(m.fastStateLocked(model.ID).status, model.FastStatus, "unknown")
 	}
@@ -356,29 +376,38 @@ func (m *Manager) Status() Status {
 	if s.Events == nil {
 		s.Events = []Event{}
 	}
-	if s.Models == nil {
-		s.Models = []Model{}
-	}
+
 	return s
 }
 
 // Catalog refreshes and rate limits must never override an invalid grant.
 func (a account) status() Status {
 	s := a.View
-	switch {
-	case !s.Connected || s.Status == "reauthorize":
-	case a.Restricted:
-		s.Status = "restricted"
-	case a.Exhausted:
-		s.Status = "exhausted"
-	case a.Temporary && s.RetryAt.After(time.Now()):
-		s.Status = "temporary"
+	switch block := a.planBlock(); {
+	case !s.granted():
+	case block != "":
+		s.Status = block
 	case s.RetryAt.After(time.Now()):
 		s.Status = "limited"
+		if a.Temporary {
+			s.Status = "temporary"
+		}
 	case a.SyncFailed && s.Status == "connected":
 		s.Status = "sync_failed"
 	}
 	return s
+}
+
+func (m *Manager) currentBearerLocked(session context.Context, token string) bool {
+	return session == m.session && token == m.data.Credentials.AccessToken && m.data.View.Status != "reauthorize"
+}
+
+func (m *Manager) rejectBearerLocked() {
+	a := m.data
+	if !a.Rejected {
+		a.Rejected = true
+		m.protect(a)
+	}
 }
 
 // Token refresh is serialized with reauthorization and logout. The caller's
@@ -401,7 +430,7 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 		return "", err
 	}
 	a := m.data
-	if (session != nil && session != m.session) || !a.View.Connected || id != a.View.ProviderID || a.View.Status == "reauthorize" {
+	if (session != nil && session != m.session) || !a.View.granted() || id != a.View.ProviderID {
 		return "", ErrUnavailable
 	}
 	c := a.Credentials
@@ -416,9 +445,8 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 	if time.Now().Before(after) {
 		return "", ErrUnavailable
 	}
-	if !manual && rejected != "" && rejected == c.AccessToken && !a.Rejected {
-		a.Rejected = true
-		m.protect(a)
+	if !manual && rejected != "" && rejected == c.AccessToken {
+		m.rejectBearerLocked()
 	}
 	// A client disconnect must not lose a newly rotated refresh token.
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
@@ -426,10 +454,14 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 	m.mu.Unlock()
 	next, err := m.refresh(refreshCtx, c)
 	m.mu.Lock()
-	a = m.data
+	return m.finishRefreshLocked(c.AccessToken, next, err)
+}
+
+func (m *Manager) finishRefreshLocked(previous string, next siwc.Credentials, err error) (string, error) {
+	a := m.data
 	// Pairing and logout are serialized with refresh. A concurrent rejection
 	// here applies to the old bearer, not a successful replacement.
-	if err == nil && a.Rejected && (next.AccessToken == c.AccessToken || next.AccessToken == "") {
+	if err == nil && a.Rejected && (next.AccessToken == previous || next.AccessToken == "") {
 		// A successful refresh response is not enough if it cannot replace
 		// the rejected bearer. Preserve a rotated refresh token for recovery.
 		a.Credentials.RefreshToken = next.RefreshToken
@@ -438,9 +470,10 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 	if err != nil {
 		m.refreshDelay = min(15*time.Minute, max(30*time.Second, 2*m.refreshDelay))
 		m.refreshAfter = time.Now().Add(m.refreshDelay)
-		a.View.Status = "refresh_failed"
-		if m.data.View.Status == "reauthorize" || errors.Is(err, siwc.ErrReauthorize) {
+		if a.View.Status == "reauthorize" || errors.Is(err, siwc.ErrReauthorize) {
 			a.View.Status = "reauthorize"
+		} else {
+			a.View.Status = "refresh_failed"
 		}
 		a.note(a.View.Status)
 		m.protect(a)
@@ -457,8 +490,7 @@ func (m *Manager) sessionToken(ctx, session context.Context, id uint, rejected s
 		// Keep the replacement, but do not dispatch until it is durable.
 		a.View.Status = "reauthorize"
 		a.note("refresh_save_failed")
-		m.data = a
-		m.unsaved = true
+		m.data, m.pendingWrite = a, retryRotation
 		return "", err
 	}
 	return next.AccessToken, nil
@@ -480,7 +512,7 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	m.mu.Lock()
 	m.clearPairLocked()
 	old := m.data
-	a := account{Host: old.Host, View: Status{Enabled: true, Status: "disconnected", Events: old.View.Events}}
+	a := old.disconnected()
 	a.note("disconnected")
 	if err := m.save(a); err != nil {
 		m.mu.Unlock()
@@ -504,10 +536,8 @@ func (m *Manager) Run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		m.mu.Lock()
-		if m.unsaved {
-			m.retryRotationLocked()
-		} else if m.dirty {
-			_ = m.save(m.data)
+		if m.pendingWrite != writeClean {
+			m.protect(m.data)
 		}
 		s, synced := m.data.status(), m.data.Synced
 		if m.pending != nil && time.Now().After(m.pending.until) {

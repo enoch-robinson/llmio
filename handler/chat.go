@@ -24,13 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// streamHeartbeatIdle 上游静默多久给客户端发一帧 SSE 注释。
-//
-// 推理模型思考几十秒才吐第一个 token 是常态；期间 llmio 对客户端一个字节都不发，
-// 中间的 nginx（proxy_read_timeout 默认 60s）/ 云负载均衡（常见 60~100s）会把
-// 连接当成空闲掐掉——用户看到的是"流断了"。注释帧（以 : 开头的行）是 SSE 规范
-// 定义的心跳，合规的解析器都忽略它。只在静默时发：忙着的流一个字节都不多。
-// 是 var 而非 const：测试会调小。
+// 仅在上游静默时发 SSE 注释，避免代理因长时间没有输出而断流。
 var streamHeartbeatIdle = 15 * time.Second
 
 // streamHeartbeat 发给客户端的心跳帧。只发给客户端、不进日志管道——它不是上游说的话。
@@ -45,15 +39,6 @@ type streamChunk struct {
 	buf []byte
 	n   int
 	err error
-}
-
-// forwardResponse 把上游响应体转发给客户端，同时把字节抄送给日志管道。
-//
-// 读上游放在 goroutine 里（pump）：Read 本身不可超时，转发侧要在"有新字节"与
-// "心跳到点"之间 select，只能靠另一个 goroutine 读。stream 为真时上游静默超过
-// streamHeartbeatIdle 就给客户端写一帧注释；flush 为真时每段写出后立刻 Flush。
-func forwardResponse(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, stream, flush bool) error {
-	return forwardChunks(w, body, log, stream, flush, nil)
 }
 
 // SSE 事件以空行结束。Read 可能切在行中、两行之间，甚至 CRLF 中间。
@@ -95,13 +80,24 @@ func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, s
 		idleC = idle.C
 	}
 	write := func(b []byte) error {
-		if _, err := w.Write(b); err != nil {
-			return err
-		}
-		if flush {
+		_, err := w.Write(b)
+		if err == nil && flush {
 			w.Flush()
 		}
-		return nil
+		return err
+	}
+	forward := func(data []byte) error {
+		if restore != nil {
+			_, err := restore.Write(data)
+			if err == nil && w.Written() {
+				w.Flush()
+			}
+			return err
+		}
+		if stream {
+			boundary.observe(data)
+		}
+		return write(data)
 	}
 
 	for {
@@ -109,32 +105,22 @@ func forwardChunks(w gin.ResponseWriter, body io.Reader, log *service.LogPipe, s
 		case c := <-ch:
 			var werr error
 			if c.n > 0 {
-				if restore != nil {
-					_, werr = restore.Write(c.buf[:c.n])
-					if werr == nil && w.Written() {
-						w.Flush()
-					}
-				} else {
-					if stream {
-						boundary.observe(c.buf[:c.n])
-					}
-					werr = write(c.buf[:c.n])
-				}
-				// 先客户端后日志：日志侧卡住不能挡住这一段已经发出去的字节。
-				// 客户端写失败也照记——日志记的是上游说了什么，不是客户端收到了什么
-				_, _ = log.Write(c.buf[:c.n])
+				data := c.buf[:c.n]
+				werr = forward(data)
+				// 先发客户端；即使写失败，日志也只接收上游原始字节。
+				_, _ = log.Write(data)
 			}
 			copyBufPool.Put(&c.buf)
 			if werr != nil {
 				return werr
 			}
-			if c.err != nil {
-				if errors.Is(c.err, io.EOF) {
-					if restore != nil {
-						return restore.Finish()
-					}
-					return nil
+			if errors.Is(c.err, io.EOF) {
+				if restore != nil {
+					return restore.Finish()
 				}
+				return nil
+			}
+			if c.err != nil {
 				return c.err
 			}
 			if idle != nil {
@@ -180,11 +166,6 @@ func isSSE(h http.Header) bool {
 	return strings.Contains(strings.ToLower(h.Get("Content-Type")), "text/event-stream")
 }
 
-// copyBufPool 复用转发用的 32 KiB 缓冲。
-//
-// io.Copy 每次调用都会新分配一个 32 KiB 缓冲（标准库 copyBuffer 的默认大小），
-// 而每个聊天请求都要走一次这条路。网关是"请求多、每个都不大"的形态，按请求数
-// 计的 32 KiB 就是白白的 GC 压力。
 var copyBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, 32<<10)
@@ -224,13 +205,8 @@ func GeminiGenerateContentHandler(c *gin.Context) {
 		common.BadRequest(c, "Invalid Gemini model action")
 		return
 	}
-	stream := false
-	switch method {
-	case "generateContent":
-		stream = false
-	case "streamGenerateContent":
-		stream = true
-	default:
+	stream := method == "streamGenerateContent"
+	if !stream && method != "generateContent" {
 		common.BadRequest(c, "Unsupported Gemini method")
 		return
 	}
@@ -247,123 +223,114 @@ var maxChatBodyBytes = int64(32 << 20)
 // 给 bytes.Buffer.ReadFrom 留出预读容量，避免探测 EOF 时把缓冲区扩一倍。
 const chatBodyHeadroom = 1024
 
-// readChatBody 读完整请求体，并在 Content-Length 可知时一次性按它预分配。
-//
-// 正确性：hint<=0 时与 io.ReadAll 完全等价；hint>0 时只是把最终缓冲区提前
-// 扩到 hint+固定余量，读到的字节与错误都与 io.ReadAll 相同。hint 由上面的
-// Content-Length 检查保证不超过 maxChatBodyBytes，不会因为伪造的头申请超大内存。
+// 仅使用已通过长度上限检查的 hint 做预分配。
 func readChatBody(r io.Reader, hint int64) ([]byte, error) {
 	if hint <= 0 {
 		return io.ReadAll(r)
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, int(hint)+chatBodyHeadroom))
-	if _, err := io.Copy(buf, r); err != nil {
-		return buf.Bytes(), err
-	}
-	return buf.Bytes(), nil
+	_, err := io.Copy(buf, r)
+	return buf.Bytes(), err
 }
 
-// Preserve the top-level fields for existing gateway clients while exposing
-// the same failure to SDKs that only read error.type and error.message.
-func subscriptionError(c *gin.Context, status int, kind string, reason error) {
-	c.JSON(status, gin.H{
-		"code": status, "message": reason.Error(),
-		"error": gin.H{"type": kind, "message": reason.Error()},
-	})
+func bodyTooLarge(c *gin.Context, limit int64) {
+	common.ErrorWithHttpStatus(c, http.StatusRequestEntityTooLarge, http.StatusRequestEntityTooLarge,
+		fmt.Sprintf("request body too large (max %d bytes)", limit))
 }
 
-// Match local admission errors before ErrLimited: a busy device must not
-// inherit the account's retry deadline or look like an exhausted plan.
-func handleSubscriptionError(c *gin.Context, audit *inspection, err error) bool {
-	var status int
-	var kind string
-	var reason error
-	switch {
-	case errors.Is(err, chatgpt.ErrFastBusy):
-		status, kind, reason = 429, "subscription_fast_busy", chatgpt.ErrFastBusy
-	case errors.Is(err, chatgpt.ErrFastUnsupported):
-		status, kind, reason = 400, "subscription_fast_unsupported", chatgpt.ErrFastUnsupported
-	case errors.Is(err, chatgpt.ErrFastRestricted):
-		status, kind, reason = 403, "subscription_fast_restricted", chatgpt.ErrFastRestricted
-	case errors.Is(err, chatgpt.ErrFastTemporary):
-		status, kind, reason = 503, "subscription_fast_unavailable", chatgpt.ErrFastTemporary
-	case errors.Is(err, chatgpt.ErrFastExhausted):
-		status, kind, reason = 429, "subscription_fast_exhausted", chatgpt.ErrFastExhausted
-	case errors.Is(err, chatgpt.ErrBusy):
-		status, kind, reason = 429, "subscription_busy", chatgpt.ErrBusy
-	case errors.Is(err, chatgpt.ErrExhausted):
-		status, kind, reason = 429, "subscription_usage_limit_exceeded", chatgpt.ErrExhausted
-	case errors.Is(err, chatgpt.ErrTemporary):
-		status, kind, reason = 503, "subscription_temporarily_unavailable", chatgpt.ErrTemporary
-	case errors.Is(err, chatgpt.ErrIdleTimeout):
-		status, kind, reason = 504, "subscription_idle_timeout", chatgpt.ErrIdleTimeout
-	case errors.Is(err, chatgpt.ErrRestricted):
-		status, kind, reason = 403, "subscription_restricted", chatgpt.ErrRestricted
-	case errors.Is(err, chatgpt.ErrResponse):
-		status, kind, reason = 502, "upstream_error", chatgpt.ErrResponse
-	case errors.Is(err, chatgpt.ErrForbidden):
-		status, kind, reason = 403, "model_forbidden", chatgpt.ErrForbidden
-	case errors.Is(err, chatgpt.ErrInvalid):
-		status, kind, reason = 400, "invalid_request_error", err
-	case errors.Is(err, chatgpt.ErrLimited):
-		status, kind, reason = 429, "subscription_limited", chatgpt.ErrLimited
-	case errors.Is(err, chatgpt.ErrUnavailable):
-		status, kind, reason = 503, "subscription_unavailable", chatgpt.ErrUnavailable
-	default:
-		return false
-	}
-	if reason == chatgpt.ErrLimited || reason == chatgpt.ErrTemporary {
-		if wait := time.Until(chatgpt.Default.Status().RetryAt); wait > 0 {
-			c.Header("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+func readRelayRequest(c *gin.Context, privateCount bool) ([]byte, bool) {
+	req := c.Request
+	if req.ContentLength <= maxChatBodyBytes {
+		if err := service.WaitForLogCapacity(req.Context()); err != nil {
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return nil, false
+		}
+		limited := http.MaxBytesReader(c.Writer, req.Body, maxChatBodyBytes)
+		if !privateCount {
+			req.Body = limited
+		}
+		body, err := readChatBody(limited, req.ContentLength)
+		if err == nil {
+			if !privateCount {
+				limited.Close()
+			}
+			return body, true
+		}
+		if _, oversized := errors.AsType[*http.MaxBytesError](err); !privateCount && !oversized {
+			common.InternalServerError(c, err.Error())
+			return nil, false
 		}
 	}
-	if audit != nil {
-		switch kind {
-		case "invalid_request_error":
-			kind = "invalid_request"
-		case "upstream_error":
-			kind = "upstream_response_failed"
-		}
-		audit.fail(c, &privacy.Failure{Status: status, Code: kind})
-	} else if status == 400 || reason == chatgpt.ErrRestricted || reason == chatgpt.ErrResponse {
-		c.JSON(status, gin.H{"error": gin.H{"type": kind, "message": reason.Error()}})
+	if privateCount {
+		privacyError(c, privacy.Limit)
 	} else {
-		subscriptionError(c, status, kind, reason)
+		bodyTooLarge(c, maxChatBodyBytes)
 	}
-	return true
+	return nil, false
+}
+
+// 本地并发限制包装了 ErrLimited，必须先匹配，不能继承账号重试期限。
+var subscriptionFailures = []struct {
+	reason error
+	status int
+	kind   string
+}{
+	{chatgpt.ErrFastBusy, 429, "subscription_fast_busy"},
+	{chatgpt.ErrFastUnsupported, 400, "subscription_fast_unsupported"},
+	{chatgpt.ErrFastRestricted, 403, "subscription_fast_restricted"},
+	{chatgpt.ErrFastTemporary, 503, "subscription_fast_unavailable"},
+	{chatgpt.ErrFastExhausted, 429, "subscription_fast_exhausted"},
+	{chatgpt.ErrBusy, 429, "subscription_busy"},
+	{chatgpt.ErrExhausted, 429, "subscription_usage_limit_exceeded"},
+	{chatgpt.ErrTemporary, 503, "subscription_temporarily_unavailable"},
+	{chatgpt.ErrIdleTimeout, 504, "subscription_idle_timeout"},
+	{chatgpt.ErrRestricted, 403, "subscription_restricted"},
+	{chatgpt.ErrResponse, 502, "upstream_error"},
+	{chatgpt.ErrForbidden, 403, "model_forbidden"},
+	{chatgpt.ErrInvalid, 400, "invalid_request_error"},
+	{chatgpt.ErrLimited, 429, "subscription_limited"},
+	{chatgpt.ErrUnavailable, 503, "subscription_unavailable"},
+}
+
+func handleSubscriptionError(c *gin.Context, audit *inspection, err error) bool {
+	for _, rule := range subscriptionFailures {
+		if !errors.Is(err, rule.reason) {
+			continue
+		}
+		reason, status, kind := rule.reason, rule.status, rule.kind
+		if reason == chatgpt.ErrLimited || reason == chatgpt.ErrTemporary {
+			if wait := time.Until(chatgpt.Default.Status().RetryAt); wait > 0 {
+				c.Header("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+			}
+		}
+		if audit != nil {
+			switch reason {
+			case chatgpt.ErrInvalid:
+				kind = "invalid_request"
+			case chatgpt.ErrResponse:
+				kind = "upstream_response_failed"
+			}
+			audit.fail(c, &privacy.Failure{Status: status, Code: kind})
+			return true
+		}
+		if reason == chatgpt.ErrInvalid {
+			reason = err
+		}
+		body := gin.H{"error": gin.H{"type": kind, "message": reason.Error()}}
+		if status != 400 && reason != chatgpt.ErrRestricted && reason != chatgpt.ErrResponse {
+			body["code"], body["message"] = status, reason.Error()
+		}
+		c.JSON(status, body)
+		return true
+	}
+	return false
 }
 
 func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor service.Processer, style string) {
-	// Content-Length 已经明确超限时直接拒绝，不必先把最多 32 MB 读进内存再报错。
-	// 正确性：超限判据与 MaxBytesReader 完全一致（max 本身是允许的，> max 才拒）；
-	// ContentLength <= 0（chunked/未知）时跳过，仍由下面的 MaxBytesReader 兜底。
-	if c.Request.ContentLength > maxChatBodyBytes {
-		common.ErrorWithHttpStatus(c, http.StatusRequestEntityTooLarge, http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("request body too large (max %d bytes)", maxChatBodyBytes))
+	reqBody, ok := readRelayRequest(c, false)
+	if !ok {
 		return
 	}
-
-	if err := service.WaitForLogCapacity(c.Request.Context()); err != nil {
-		c.AbortWithStatus(http.StatusServiceUnavailable)
-		return
-	}
-
-	// 读取原始请求体。已知 Content-Length 时按它预分配，避免 io.ReadAll 在
-	// 32 MB 上反复扩容（实测 32 MB body 会累计分配约 77 MB）。
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxChatBodyBytes)
-	reqBody, err := readChatBody(c.Request.Body, c.Request.ContentLength)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			common.ErrorWithHttpStatus(c, http.StatusRequestEntityTooLarge, http.StatusRequestEntityTooLarge,
-				fmt.Sprintf("request body too large (max %d bytes)", maxChatBodyBytes))
-			return
-		}
-		common.InternalServerError(c, err.Error())
-		return
-	}
-	c.Request.Body.Close()
-	// 预处理、提取模型参数
 	before, err := preProcessor(reqBody)
 	if err != nil {
 		if service.PrivacyEngine().Active() {
@@ -379,7 +346,6 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	}
 
 	ctx := c.Request.Context()
-	// 校验 authKey 是否有权限使用该模型
 	valid, err := validateAuthKey(ctx, before.Model)
 	if err != nil {
 		if service.PrivacyEngine().Active() {
@@ -391,7 +357,7 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	}
 	if !valid {
 		if service.PrivacyEngine().Active() {
-			privacyError(c, &privacy.Failure{Status: 403, Code: "model_forbidden"})
+			privacyError(c, modelForbidden)
 			return
 		}
 		common.ErrorWithHttpStatus(c, http.StatusForbidden, http.StatusForbidden, fmt.Sprintf("auth key has no permission to use %s", before.Model))
@@ -399,56 +365,38 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	}
 	key, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
 	plan := service.PrivacyEngine().MatchRequest(key, before.Model)
-	var providersWithMeta *service.ProvidersWithMeta
+	var routes *service.ProvidersWithMeta
 	if plan != nil && !plan.HasBaseline() {
 		var applies bool
-		providersWithMeta, applies, err = before.ConditionalRoutes(ctx, style, plan)
+		routes, applies, err = before.ConditionalRoutes(ctx, style, plan)
 		if err == nil && !applies {
 			plan = nil
 		}
 	}
-	audit := beginInspection(c, style, plan)
+	audit := beginInspection(c, style, before.Model, plan)
 	if audit == nil && service.PrivacyEngine().Active() && style != consts.StyleGemini && !privacy.UnambiguousModel(reqBody, before.Model) {
 		privacyError(c, privacy.Invalid)
 		return
 	}
 	if audit != nil {
-		audit.model = before.Model
 		defer audit.finish()
 		if err != nil {
 			audit.fail(c, privacy.Unavailable)
 			return
 		}
-		if err := audit.reserve(len(reqBody)); err != nil {
+		ctx, err = audit.dispatch(ctx, len(reqBody))
+		if err != nil {
 			audit.fail(c, err)
 			return
 		}
-		scoped, release, e := service.DispatchContext(ctx, audit.plan)
-		if e != nil {
-			audit.fail(c, e)
-			return
-		}
-		defer release()
-		ctx = scoped
 		c.Request = c.Request.WithContext(ctx)
 		if err := audit.inspect(ctx, before); err != nil {
 			audit.fail(c, err)
 			return
 		}
-		if target := audit.plan.Route; target != "" && target != before.Model {
-			if ok, _ := validateAuthKey(ctx, target); !ok {
-				audit.fail(c, &privacy.Failure{Status: 403, Code: "model_forbidden"})
-				return
-			}
-			if err := before.Reroute(ctx, target); err != nil {
-				audit.fail(c, err)
-				return
-			}
-		}
 	}
-	// 按模型获取可用 provider
-	if providersWithMeta == nil {
-		providersWithMeta, err = service.ProvidersWithMetaBymodelsName(ctx, style, *before)
+	if routes == nil {
+		routes, err = service.ProvidersWithMetaBymodelsName(ctx, style, *before)
 	}
 	if err != nil {
 		if audit != nil {
@@ -466,44 +414,13 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	// 协议互转的记账盒：转发路径往里写"改了什么"，日志落库时读
 	bridgeNotes := service.NewBridgeNotes()
 	// 调用负载均衡后的 provider 并转发
-	res, log, logId, cancelUpstream, err := service.BalanceChat(ctx, startReq, style, *before, *providersWithMeta, models.ReqMeta{
+	res, log, logId, cancelUpstream, err := service.BalanceChat(ctx, startReq, style, *before, *routes, models.ReqMeta{
 		Header:    c.Request.Header,
 		RemoteIP:  c.ClientIP(),
 		UserAgent: c.Request.UserAgent(),
 	}, bridgeNotes)
 	if err != nil {
-		if handleSubscriptionError(c, audit, err) {
-			return
-		}
-		if audit != nil {
-			audit.fail(c, err)
-			return
-		}
-		if errors.Is(err, privacy.Unavailable) {
-			privacyError(c, err)
-			return
-		}
-		var inputErr *service.DecisionInputError
-		if errors.As(err, &inputErr) {
-			if json.Valid(inputErr.Body) {
-				c.Data(inputErr.Status, "application/json", inputErr.Body)
-			} else {
-				c.JSON(inputErr.Status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "upstream rejected decision input"}})
-			}
-			return
-		}
-		var relayErr *service.RelayError
-		if errors.As(err, &relayErr) {
-			if relayErr.RetryAfter != "" {
-				c.Header("Retry-After", relayErr.RetryAfter)
-			}
-			// 保留既有诊断字段，SDK 可按 HTTP 状态决定是否重试。
-			c.JSON(relayErr.Status, common.Response{
-				Code: relayErr.Status, Error: relayErr.Error(), Message: relayErr.Error(),
-			})
-			return
-		}
-		common.InternalServerError(c, err.Error())
+		relayError(c, audit, err)
 		return
 	}
 	defer cancelUpstream(nil)
@@ -526,30 +443,75 @@ func chatHandler(c *gin.Context, preProcessor service.Beforer, postProcessor ser
 	c.Status(res.StatusCode)
 	writeHeader(c, before.Stream, res.Header)
 
-	// 客户端要流式、或上游本来就在流式吐：每段写出后 Flush。后者是给"客户端没要
-	// stream 但上游按 SSE 回"的形状兜底——不 Flush 的话 net/http 的 4KB 缓冲会把
-	// 帧攒成一团一团地到。
-	if err := forwardResponse(c.Writer, res.Body, logPipe, before.Stream, before.Stream || isSSE(res.Header)); err != nil {
-		// 转发给客户端失败（多半是客户端/中间代理断开）。这里离请求 ctx 最近，
-		// 由它负责打上阶段与「客户端断开」归因——错误经管道传给 RecordLog 落库，
-		// 那边拿到的已是 Background ctx，补不出归因。
-		logPipe.CloseWithError(service.MarkStage(service.StageResponseStream, c.Request.Context(), err))
-		slog.Error("io copy", "err:", err)
-		abortRelay(c)
+	if !relayBody(c, res, logPipe, before.Stream, nil) {
 		return
 	}
-	logPipe.CloseWithError(nil)
-
-	// 这次转发改过什么（丢了参数、补了默认值）在这里提示一次：客户端从响应里看不出
-	// 差别，日志是唯一能对上号的地方。同协议路径没有记账，不会有这条
 	if notes := bridgeNotes.String(); notes != "" {
 		slog.Warn("protocol bridged",
 			"traceID", log.TraceID, "from", log.Style, "to", log.UpstreamStyle, "notes", notes)
 	}
 }
 
-// 已提交响应后由 net/http 中断传输。策略撤销也会取消请求上下文，
-// 不能凭 ctx.Err() 判断客户端已断开。
+func relayError(c *gin.Context, audit *inspection, err error) {
+	if handleSubscriptionError(c, audit, err) {
+		return
+	}
+	if audit != nil || errors.Is(err, privacy.Unavailable) {
+		audit.fail(c, err)
+		return
+	}
+	if inputErr, ok := errors.AsType[*service.DecisionInputError](err); ok {
+		if json.Valid(inputErr.Body) {
+			c.Data(inputErr.Status, "application/json", inputErr.Body)
+		} else {
+			c.JSON(inputErr.Status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "upstream rejected decision input"}})
+		}
+		return
+	}
+	if relayErr, ok := errors.AsType[*service.RelayError](err); ok {
+		if relayErr.RetryAfter != "" {
+			c.Header("Retry-After", relayErr.RetryAfter)
+		}
+		// 保留既有诊断字段，SDK 可按 HTTP 状态决定是否重试。
+		c.JSON(relayErr.Status, common.Response{
+			Code: relayErr.Status, Error: relayErr.Error(), Message: relayErr.Error(),
+		})
+		return
+	}
+	common.InternalServerError(c, err.Error())
+}
+
+func relayBody(c *gin.Context, res *http.Response, pipe *service.LogPipe, stream bool, audit *inspection) bool {
+	var restore *privacy.Stream
+	if audit != nil {
+		restore = audit.plan.Stream(c.Writer)
+	}
+	err := forwardChunks(c.Writer, res.Body, pipe, stream, stream || isSSE(res.Header), restore)
+	if err == nil {
+		pipe.CloseWithError(nil)
+		if audit != nil {
+			audit.outcome = "ok"
+		}
+		return true
+	}
+	if audit == nil {
+		// 后台记账拿不到请求上下文，必须在这里识别客户端取消。
+		pipe.CloseWithError(service.MarkStage(service.StageResponseStream, c.Request.Context(), err))
+		slog.Error("io copy", "err:", err)
+	} else {
+		pipe.CloseWithError(privacy.BadResponse)
+		audit.outcome = "stream_failed"
+		if !c.Writer.Written() {
+			c.Header("Content-Type", "application/json")
+			privacyError(c, privacy.BadResponse)
+			return false
+		}
+	}
+	abortRelay(c)
+	return false
+}
+
+// 策略撤销也会取消请求上下文，已提交的响应仍须由 net/http 中断传输。
 func abortRelay(c *gin.Context) {
 	if c.Request.Context().Value(http.ServerContextKey) != nil {
 		panic(http.ErrAbortHandler)
@@ -573,19 +535,23 @@ func writeHeader(c *gin.Context, stream bool, header http.Header) {
 	}
 
 	if stream {
-		c.Writer.Header().Del("Content-Length") // 心跳可能改变实际传输长度
-		c.Header("Content-Type", "text/event-stream")
-		if header.Get("Cache-Control") != "no-store" {
-			c.Header("Cache-Control", "no-cache")
+		cache := header.Get("Cache-Control")
+		if cache != "no-store" {
+			cache = "no-cache"
 		}
-		c.Header("X-Accel-Buffering", "no")
+		streamHeaders(c, cache)
 	}
 	c.Writer.Flush()
 }
 
-// 校验auhtKey的模型使用权限
+func streamHeaders(c *gin.Context, cache string) {
+	c.Writer.Header().Del("Content-Length")
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", cache)
+	c.Header("X-Accel-Buffering", "no")
+}
+
 func validateAuthKey(ctx context.Context, model string) (bool, error) {
-	// 验证是否为允许全部模型
 	allowAll, ok := ctx.Value(consts.ContextKeyAllowAllModel).(bool)
 	if !ok {
 		return false, errors.New("invalid auth key")
@@ -593,7 +559,6 @@ func validateAuthKey(ctx context.Context, model string) (bool, error) {
 	if allowAll {
 		return true, nil
 	}
-	// 验证是否有权限使用该模型
 	allowedModels, ok := ctx.Value(consts.ContextKeyAllowModels).([]string)
 	if !ok {
 		return false, errors.New("invalid auth key")

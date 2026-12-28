@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,27 +18,20 @@ import (
 	"github.com/atopos31/llmio/models"
 )
 
-// ---------------------------------------------------------------------------
-// 时段解析（纯函数，无 IO）
-// ---------------------------------------------------------------------------
-
-// minutesPerDay 一天的总分钟数。
-const minutesPerDay = 24 * 60
-
 // ParseClock 把 "HH:MM" 解析为一天中的分钟数。
 //
 // 接受 "24:00" 并返回 1440，便于把一整天写成 "00:00"-"24:00"。
 func ParseClock(s string) (int, error) {
 	s = strings.TrimSpace(s)
-	parts := strings.Split(s, ":")
-	if len(parts) != 2 {
+	hour, minute, ok := strings.Cut(s, ":")
+	if !ok || strings.Contains(minute, ":") {
 		return 0, fmt.Errorf("invalid clock %q: expected HH:MM", s)
 	}
-	h, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, err := strconv.Atoi(strings.TrimSpace(hour))
 	if err != nil {
 		return 0, fmt.Errorf("invalid hour in %q", s)
 	}
-	m, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	m, err := strconv.Atoi(strings.TrimSpace(minute))
 	if err != nil {
 		return 0, fmt.Errorf("invalid minute in %q", s)
 	}
@@ -53,111 +48,62 @@ func ParseClock(s string) (int, error) {
 //
 // start == end 视为覆盖全天；start > end 视为跨零点（如 22:00-06:00）。
 func InClockWindow(minutes, start, end int) bool {
-	if start == end {
-		return true
-	}
 	if start < end {
 		return minutes >= start && minutes < end
 	}
 	return minutes >= start || minutes < end
 }
 
-var defaultWorkdays = []int{1, 2, 3, 4, 5}
+var defaultWorkdays = models.DefaultPeakCalendar().Weekdays
 
 // IsWorkday 判断某个日期是否为工作日，日期覆盖优先于星期几规则。
 func (r PeakResolver) IsWorkday(t time.Time) bool {
 	if len(r.cal.DateOverrides) > 0 {
-		if override, ok := r.cal.DateOverrides[t.Format("2006-01-02")]; ok {
-			switch override {
-			case models.DateOverrideWork:
-				return true
-			case models.DateOverrideRest:
-				return false
-			}
-			// 无法识别的取值不阻断判定，回落到星期几规则
+		var date [len(time.DateOnly)]byte
+		switch r.cal.DateOverrides[string(t.AppendFormat(date[:0], time.DateOnly))] {
+		case models.DateOverrideWork:
+			return true
+		case models.DateOverrideRest:
+			return false
 		}
 	}
 	weekdays := r.cal.Weekdays
 	if len(weekdays) == 0 {
 		weekdays = defaultWorkdays
 	}
-	wd := int(t.Weekday()) // 0=周日
-	for _, d := range weekdays {
-		if d == wd {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(weekdays, int(t.Weekday())) // 0=周日
 }
 
-// ResolvePeriod 返回指定时刻命中的时段。未命中任何时段时返回 nil。
-//
-// 按配置顺序首个命中者胜出，因此 Periods 的顺序即优先级。
-func (r PeakResolver) ResolvePeriod(t time.Time) *models.PeakPeriod {
-	if len(r.clocks) == 0 {
-		return nil
+// 计费和预览共用同一判定。按配置顺序取首个命中的时段，未命中时使用基础价。
+func (r PeakResolver) resolveSchedulePoint(local time.Time) (float64, string, bool) {
+	if r.loc != nil {
+		local = local.In(r.loc)
 	}
-	local := r.effectiveTime(t)
+	workday := r.IsWorkday(local)
 	minutes := local.Hour()*60 + local.Minute()
 	wd := int(local.Weekday())
-	workday := r.IsWorkday(local)
 
-	for i := range r.clocks {
-		rc := &r.clocks[i]
-		p := rc.period
-
-		if len(p.Days) > 0 && !containsInt(p.Days, wd) {
-			continue
-		}
-		if p.Workday != nil && *p.Workday != workday {
-			continue
-		}
-		// 坏时钟跳过该时段，不阻断整体判定
-		if !rc.valid {
-			continue
-		}
-		if InClockWindow(minutes, rc.start, rc.end) {
-			return p
+	for _, clock := range r.clocks {
+		p := clock.period
+		if InClockWindow(minutes, clock.start, clock.end) &&
+			(p.Workday == nil || *p.Workday == workday) && matchesAny(p.Days, wd) {
+			return p.Multiplier, p.Name, workday
 		}
 	}
-	return nil
-}
-
-// ResolveMultiplier 返回指定时刻适用的价格乘数与命中的时段名。
-// 未命中任何时段时返回 1 与空名（即基础价）。
-func (r PeakResolver) ResolveMultiplier(t time.Time) (float64, string) {
-	if !r.terms.Enabled {
-		return 1, ""
-	}
-	p := r.ResolvePeriod(t)
-	if p == nil {
-		return 1, ""
-	}
-	return p.Multiplier, p.Name
+	return 1, "", workday
 }
 
 // PeakResolver 在条款与日历之上封装判定逻辑；条款按上游，日历全局共用。
 type PeakResolver struct {
-	terms models.PeakTerms
-	cal   models.PeakCalendar
+	cal models.PeakCalendar
 	// loc 为 nil 表示时区未配置或加载失败，判定按原值。
-	loc *time.Location
-	// clocks 与 terms.Periods 一一对应的预解析时钟。
+	loc    *time.Location
 	clocks []resolvedClock
 }
 
 type resolvedClock struct {
 	period     *models.PeakPeriod
 	start, end int
-	valid      bool
-}
-
-// effectiveTime 与 models.PeakCalendar.EffectiveTime 语义一致，但时区只在构造时加载一次。
-func (r PeakResolver) effectiveTime(t time.Time) time.Time {
-	if r.loc == nil {
-		return t
-	}
-	return t.In(r.loc)
 }
 
 // tzCache 按 IANA 名缓存 *time.Location：LoadLocation 每次调用都可能重付
@@ -182,35 +128,22 @@ func tzLocation(name string) *time.Location {
 
 // NewPeakResolver 构造判定器，时区加载与时钟解析在此一次性完成。
 func NewPeakResolver(terms models.PeakTerms, cal models.PeakCalendar) PeakResolver {
-	r := PeakResolver{terms: terms, cal: cal}
-	r.loc = tzLocation(cal.Timezone)
-	r.clocks = make([]resolvedClock, len(terms.Periods))
+	r := PeakResolver{cal: cal, loc: tzLocation(cal.Timezone)}
+	if !terms.Enabled {
+		return r
+	}
+	r.clocks = make([]resolvedClock, 0, len(terms.Periods))
 	for i := range terms.Periods {
 		p := &terms.Periods[i]
-		rc := resolvedClock{period: p}
-		if s, err := ParseClock(p.Start); err == nil {
-			if e, err := ParseClock(p.End); err == nil {
-				rc.start, rc.end, rc.valid = s, e, true
-			}
+		start, err := ParseClock(p.Start)
+		if err != nil {
+			continue
 		}
-		r.clocks[i] = rc
+		if end, err := ParseClock(p.End); err == nil {
+			r.clocks = append(r.clocks, resolvedClock{p, start, end})
+		}
 	}
 	return r
-}
-
-// Terms 返回底层条款。
-func (r PeakResolver) Terms() models.PeakTerms { return r.terms }
-
-// Calendar 返回底层日历。
-func (r PeakResolver) Calendar() models.PeakCalendar { return r.cal }
-
-func containsInt(hay []int, needle int) bool {
-	for _, v := range hay {
-		if v == needle {
-			return true
-		}
-	}
-	return false
 }
 
 // SchedulePoint 是时间轴上的一段（同一时段连续区间的合并结果）。
@@ -222,72 +155,26 @@ type SchedulePoint struct {
 	Workday    bool    `json:"workday"`    // 该段起始日是否为工作日
 }
 
-// resolveSchedulePoint 是 PreviewSchedule 的内部路径：一次 effectiveTime +
-// IsWorkday 同时算出乘数、时段名与工作日状态。分开调 ResolveMultiplier 和
-// IsWorkday 会让每分钟采样各跑一遍时区换算和 Format（每次分配一个字符串），
-// 30 天预览因此多出 4 万多次分配。
-func (r PeakResolver) resolveSchedulePoint(t time.Time) (multiplier float64, period string, workday bool) {
-	local := r.effectiveTime(t)
-	workday = r.IsWorkday(local)
-	if !r.terms.Enabled || len(r.clocks) == 0 {
-		return 1, "", workday
-	}
-	minutes := local.Hour()*60 + local.Minute()
-	wd := int(local.Weekday())
-	for i := range r.clocks {
-		rc := &r.clocks[i]
-		p := rc.period
-		if len(p.Days) > 0 && !containsInt(p.Days, wd) {
-			continue
-		}
-		if p.Workday != nil && *p.Workday != workday {
-			continue
-		}
-		if !rc.valid {
-			continue
-		}
-		if InClockWindow(minutes, rc.start, rc.end) {
-			return p.Multiplier, p.Name, workday
-		}
-	}
-	return 1, "", workday
-}
-
 // PreviewSchedule 从 start 起按分钟步进采样 days 天，把相邻同结果的采样
 // 合并为连续区间返回（逐分钟是 4 万多条，前端读不懂；合并后通常只剩十几段）。
 func PreviewSchedule(r PeakResolver, start time.Time, days int) []SchedulePoint {
-	if days < 1 {
-		days = 1
-	}
-	const step = time.Minute
-
-	local := start.Truncate(step)
-	end := local.AddDate(0, 0, days)
-
+	start = start.Truncate(time.Minute)
+	end := start.AddDate(0, 0, max(days, 1))
 	out := make([]SchedulePoint, 0, 16)
-	var cur *SchedulePoint
-
-	for t := local; t.Before(end); t = t.Add(step) {
+	for t := start; t.Before(end); t = t.Add(time.Minute) {
 		multiplier, period, workday := r.resolveSchedulePoint(t)
 		ms := t.UnixMilli()
-
-		if cur != nil && cur.Period == period && cur.Multiplier == multiplier && cur.Workday == workday {
-			cur.End = ms + step.Milliseconds()
-			continue
+		if n := len(out); n > 0 {
+			last := &out[n-1]
+			if last.Period == period && last.Multiplier == multiplier && last.Workday == workday {
+				last.End = ms + time.Minute.Milliseconds()
+				continue
+			}
 		}
-		if cur != nil {
-			out = append(out, *cur)
-		}
-		cur = &SchedulePoint{
-			Start:      ms,
-			End:        ms + step.Milliseconds(),
-			Period:     period,
-			Multiplier: multiplier,
-			Workday:    workday,
-		}
-	}
-	if cur != nil {
-		out = append(out, *cur)
+		out = append(out, SchedulePoint{
+			Start: ms, End: ms + time.Minute.Milliseconds(),
+			Period: period, Multiplier: multiplier, Workday: workday,
+		})
 	}
 	return out
 }
@@ -299,13 +186,12 @@ var (
 	peakMu       sync.RWMutex
 	peakCached   models.PeakCalendar
 	peakCachedAt time.Time
-	peakLoaded   bool
 )
 
 // GetPeakCalendar 读取全局工作日日历，带短 TTL 缓存；读取失败或配置为空时返回默认日历。
 func GetPeakCalendar(ctx context.Context) models.PeakCalendar {
 	peakMu.RLock()
-	if peakLoaded && time.Since(peakCachedAt) < peakCacheTTL {
+	if time.Since(peakCachedAt) < peakCacheTTL {
 		cfg := peakCached
 		peakMu.RUnlock()
 		return cfg
@@ -317,7 +203,6 @@ func GetPeakCalendar(ctx context.Context) models.PeakCalendar {
 	peakMu.Lock()
 	peakCached = cfg
 	peakCachedAt = time.Now()
-	peakLoaded = true
 	peakMu.Unlock()
 	return cfg
 }
@@ -325,17 +210,14 @@ func GetPeakCalendar(ctx context.Context) models.PeakCalendar {
 func loadPeakCalendar(ctx context.Context) models.PeakCalendar {
 	var row models.Config
 	err := models.DB.WithContext(ctx).Where("key = ?", models.KeyPeakCalendar).First(&row).Error
-	if err != nil {
-		return models.DefaultPeakCalendar()
-	}
-	if strings.TrimSpace(row.Value) == "" {
-		return models.DefaultPeakCalendar()
-	}
 	var cfg models.PeakCalendar
-	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
-		// 日历损坏时回落默认而非报错：计费配置不该让代理请求失败
+	if err != nil || json.Unmarshal([]byte(row.Value), &cfg) != nil {
 		return models.DefaultPeakCalendar()
 	}
+	return normalizedCalendar(cfg)
+}
+
+func normalizedCalendar(cfg models.PeakCalendar) models.PeakCalendar {
 	if cfg.DateOverrides == nil {
 		cfg.DateOverrides = map[string]string{}
 	}
@@ -345,7 +227,6 @@ func loadPeakCalendar(ctx context.Context) models.PeakCalendar {
 // InvalidatePeakCalendar 使日历缓存失效。
 func InvalidatePeakCalendar() {
 	peakMu.Lock()
-	peakLoaded = false
 	peakCachedAt = time.Time{}
 	peakMu.Unlock()
 }
@@ -364,7 +245,7 @@ func ResolvePricingFor(ctx context.Context, at time.Time, terms *models.PeakTerm
 	if terms == nil || !terms.Enabled {
 		return inputPrice, cacheReadPrice, outputPrice, ""
 	}
-	multiplier, period := NewPeakResolver(*terms, GetPeakCalendar(ctx)).ResolveMultiplier(at)
+	multiplier, period, _ := NewPeakResolver(*terms, GetPeakCalendar(ctx)).resolveSchedulePoint(at)
 	i, c, o := ApplyPeakMultiplier(inputPrice, cacheReadPrice, outputPrice, multiplier)
 	return i, c, o, period
 }
@@ -387,18 +268,14 @@ func SyncHolidays(ctx context.Context, year int, fetch HolidayFetcher) (models.P
 
 	cfg := GetPeakCalendar(ctx)
 
-	// 先清掉该年份的旧覆盖，再写入新的
 	prefix := fmt.Sprintf("%04d-", year)
 	merged := make(map[string]string, len(cfg.DateOverrides)+len(overrides))
 	for date, v := range cfg.DateOverrides {
-		if strings.HasPrefix(date, prefix) {
-			continue
+		if !strings.HasPrefix(date, prefix) {
+			merged[date] = v
 		}
-		merged[date] = v
 	}
-	for date, v := range overrides {
-		merged[date] = v
-	}
+	maps.Copy(merged, overrides)
 	cfg.DateOverrides = merged
 	cfg.HolidaySyncedAt = time.Now().Unix()
 	cfg.HolidaySource = source
@@ -411,10 +288,7 @@ func SyncHolidays(ctx context.Context, year int, fetch HolidayFetcher) (models.P
 
 // SavePeakCalendar 持久化全局日历并使其缓存失效。
 func SavePeakCalendar(ctx context.Context, cfg models.PeakCalendar) error {
-	if cfg.DateOverrides == nil {
-		cfg.DateOverrides = map[string]string{}
-	}
-	raw, err := json.Marshal(cfg)
+	raw, err := json.Marshal(normalizedCalendar(cfg))
 	if err != nil {
 		return err
 	}

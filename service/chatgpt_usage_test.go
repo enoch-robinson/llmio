@@ -11,9 +11,7 @@ import (
 
 func TestChatGPTUsage(t *testing.T) {
 	db := setupChatGPTSetupDB(t)
-	if err := db.AutoMigrate(&models.ChatLog{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.AutoMigrate(&models.ChatLog{}))
 	now := time.Date(2026, 1, 15, 12, 30, 0, 0, time.UTC)
 	row := func(age time.Duration, input int64) models.ChatLog {
 		return models.ChatLog{
@@ -31,9 +29,7 @@ func TestChatGPTUsage(t *testing.T) {
 	rows[4].Usage = models.Usage{}
 	rows[5].UpstreamStyle = consts.StyleOpenAI
 	rows[7].Status = consts.StatusRunning
-	if err := db.Create(&rows).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&rows).Error)
 	get := func(age time.Duration) []ChatGPTPeriod {
 		t.Helper()
 		p, err := ChatGPTUsage(t.Context(), now.Add(-age), now)
@@ -58,9 +54,7 @@ func TestChatGPTUsage(t *testing.T) {
 	for _, name := range []string{"z", "j", "i", "h", "g", "f"} {
 		item := row(time.Minute, 2)
 		item.ProviderModel = name
-		if err := db.Create(&item).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, db.Create(&item).Error)
 	}
 	if b := get(time.Minute)[1]; b.Requests != 6 || b.Input != 12 || b.Cached != 12 ||
 		len(b.Models) != 5 || b.Models[0].Name != "f" || b.Models[4].Name != "j" {
@@ -76,9 +70,7 @@ func TestChatGPTUsage(t *testing.T) {
 func TestChatGPTUsageKeepsDispatchTime(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
 	id, err := BeginLog(models.ChatLog{CreatedAt: start, UpstreamStyle: consts.StyleChatGPT})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer AbandonLog(id)
 	if row, ok := theRecorder.get(id); !ok || !row.CreatedAt.Equal(start) {
 		t.Fatal("slow response would move into the next authorization")

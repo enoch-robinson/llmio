@@ -1,455 +1,318 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+import { useTranslation } from "react-i18next"
+import { ExternalLink } from "lucide-react"
+import { toast } from "sonner"
 import { PageContainer, PageHeader } from "@/components/page"
+import { Panel } from "@/components/panel"
 import { BatchPrivacy } from "@/components/privacy-setup"
-import { CreatedPrivacy } from "@/components/privacy-button"
+import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
+import { ActionButton, RowActions } from "@/components/row-actions"
+import { ErrorState, ListSkeleton } from "@/components/state-views"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { deleteProvider, getProviders, getProviderTemplates, type Provider } from "@/lib/api"
 import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
-import { ActionButton, RowActions } from "@/components/row-actions"
-import { PrivacyButton } from "@/components/privacy-button"
-import { useState, useEffect } from "react";
-import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow
-} from "@/components/ui/table";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import { Panel } from "@/components/panel";
-import { ErrorState, ListSkeleton } from "@/components/state-views";
-import { Label } from "@/components/ui/label";
-import {
-  getProviders,
-  deleteProvider,
-  getProviderTemplates,
-  getProviderModels
-} from "@/lib/api";
-import type { Provider, ProviderTemplate, ProviderModel } from "@/lib/api";
-import { copyToClipboard } from "@/lib/utils";
-import { toast } from "sonner";
-import { ExternalLink } from "lucide-react";
-import { ProviderFormDialog } from "@/routes/providers/provider-form-dialog";
-import { ProviderModelsDialog } from "@/routes/providers/provider-models-dialog";
-import { useProviderForm } from "@/routes/providers/use-provider-form";
-import { getConfigBaseUrl } from "@/routes/providers/provider-form-utils";
-import { ChatGptOAuthPanel } from "@/routes/providers/chatgpt-oauth-panel";
-import {
-  CHATGPT_OAUTH_PROVIDER_TYPE,
-  type ChatgptStatus,
-} from "@/routes/providers/chatgpt-api";
+import { useResource } from "@/lib/use-resource"
+import { CHATGPT_OAUTH_PROVIDER_TYPE, type ChatgptStatus } from "./providers/chatgpt-api"
+import { ChatGptOAuthPanel } from "./providers/chatgpt-oauth-panel"
+import { ProviderFormDialog } from "./providers/provider-form-dialog"
+import { getConfigBaseUrl } from "./providers/provider-form-utils"
+import { ProviderModelsDialog } from "./providers/provider-models-dialog"
+
+type DialogState =
+  | { kind: "form"; trigger: HTMLButtonElement; provider?: Provider }
+  | { kind: "models"; id: number; name: string }
+  | { kind: "privacy"; scope: Scope }
+  | { kind: "chatgpt" }
+
+function accountDeletion(account: ChatgptStatus | null) {
+  const status = account && (account.status || (account.connected ? "connected" : "disconnected"))
+  const disabled = status !== "disconnected"
+  const hint = status === "disabled" || account?.enabled === false
+    ? "chatgpt.provider.delete_disabled_restore_key"
+    : disabled ? "chatgpt.provider.delete_disabled" : undefined
+  return { disabled, hint } as const
+}
+
+async function loadTemplates() {
+  const templates = await getProviderTemplates()
+  return templates.some(item => item.type === CHATGPT_OAUTH_PROVIDER_TYPE)
+    ? templates
+    : [...templates, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }]
+}
+
+function ConsoleLink({ url, mobile = false }: { url: string; mobile?: boolean }) {
+  return (
+    <Button
+      title={mobile ? undefined : url || undefined}
+      variant="ghost"
+      size="icon"
+      disabled={!url}
+      className={mobile ? "h-5 w-5" : undefined}
+      onClick={() => window.open(url, "_blank")}
+    >
+      <ExternalLink className={mobile ? "size-3.5" : "size-4"} opacity={url ? 1 : 0.5} />
+    </Button>
+  )
+}
 
 export default function ProvidersPage() {
-  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
-  const { t } = useTranslation(['providers', 'common', 'privacy']);
-  const [providers, setProviders] = useState<Provider[]>([]);
-  const [providerTemplates, setProviderTemplates] = useState<ProviderTemplate[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [deleteId, setDeleteId] = useState<number | null>(null);
-  const [modelsOpen, setModelsOpen] = useState(false);
-  const [modelsOpenId, setModelsOpenId] = useState<number | null>(null);
-  const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [chatgptStatus, setChatgptStatus] = useState<ChatgptStatus | null>(null);
-  const [chatgptOpen, setChatgptOpen] = useState(false);
-
-  // 筛选条件。名称有 300ms 防抖：不防抖就是每敲一个字符发一次请求
-  const [nameFilter, setNameFilter] = useState<string>("");
-  const [nameTerm, setNameTerm] = useState<string>("");
-  const [typeFilter, setTypeFilter] = useState<string>("all");
-  const [availableTypes, setAvailableTypes] = useState<string[]>([]);
-
-  const {
-    form,
-    open,
-    setOpen,
-    editingProvider,
-    structuredConfigEnabled,
-    configFields,
-    openEditDialog,
-    openCreateDialog,
-    handleConfigFieldChange,
-    submit,
-  } = useProviderForm({
-    providerTemplates,
-    refreshProviders: () => fetchProviders(),
-  });
+  const { t } = useTranslation(["providers", "common", "privacy"])
+  const [dialog, setDialog] = useState<DialogState>()
+  const [deletion, setDeletion] = useState(() => accountDeletion(null))
+  const [name, setName] = useState("")
+  const [term, setTerm] = useState("")
+  const [type, setType] = useState("all")
+  const nameInput = useRef<HTMLInputElement>(null)
+  const filtered = name.trim() !== "" || type !== "all"
 
   useEffect(() => {
-    fetchProviderTemplates();
-  }, []);
+    const search = name.trim()
+    if (search === term) return
+    const timer = setTimeout(() => setTerm(search), 300)
+    return () => clearTimeout(timer)
+  }, [name, term])
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setNameTerm(nameFilter.trim());
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [nameFilter]);
+  const load = useCallback(() => getProviders({
+    name: term || undefined,
+    type: type === "all" ? undefined : type,
+  }), [term, type])
+  const { data: providers = [], loading, error, retry: refresh } = useResource(load, { keep: "always" })
+  const templates = useResource(loadTemplates, { keep: "always" })
+  const coverage = usePrivacyCoverage("provider_ids", providers)
+  const close = () => setDialog(undefined)
+  const manage = () => setDialog({ kind: "chatgpt" })
 
-  // 取数只挂在筛选条件上：初次挂载也走这里，不再另有一条会重复请求的初始化 effect
-  useEffect(() => {
-    fetchProviders();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nameTerm, typeFilter]);
+  const templateNotice = templates.error !== undefined ? (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <span role="alert" className="text-status-critical-ink">{t("templates_failed")}</span>
+      <Button type="button" size="sm" variant="outline" onClick={templates.retry}>
+        {t("templates_retry")}
+      </Button>
+    </div>
+  ) : templates.loading ? (
+    <p aria-live="polite" className="text-sm text-muted-foreground">{t("templates_loading")}</p>
+  ) : null
 
-  const fetchProviders = async () => {
+  async function remove(provider: Provider) {
     try {
-      setLoading(true);
-      setLoadError(null);
-      // 处理筛选条件，"all"表示不过滤，空字符串表示不过滤
-      const name = nameTerm || undefined;
-      const type = typeFilter === "all" ? undefined : typeFilter;
-
-      const data = await getProviders({ name, type });
-      setProviders(data);
-    } catch (err) {
-      // 失败留在面板上：只弹一条会自己消失的提示，正文照旧显示"暂无提供商数据"，
-      // 等于把取数失败说成了确实没有
-      console.error(err);
-      setLoadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+      await deleteProvider(provider.ID)
+      refresh()
+      toast.success(t("toast.delete_success", { name: provider.Name }))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      toast.error(t("toast.delete_failed", { message }))
+      console.error(error)
     }
-  };
+  }
 
-  const fetchProviderTemplates = async () => {
-    try {
-      const data = await getProviderTemplates();
-      const templates = data.some((template) => template.type === CHATGPT_OAUTH_PROVIDER_TYPE)
-        ? data
-        : [...data, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }];
-      setProviderTemplates(templates);
-      const types = templates.map((template) => template.type);
-      setAvailableTypes(types);
-    } catch (err) {
-      console.error("fetch provider templates failed", err);
-    }
-  };
-
-  const fetchProviderModels = async (providerId: number) => {
-    try {
-      setModelsLoading(true);
-      const data = await getProviderModels(providerId);
-      setProviderModels(data);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('toast.fetch_model_failed', { message }));
-      setProviderModels([]);
-    } finally {
-      setModelsLoading(false);
-    }
-  };
-
-  const openModelsDialog = async (providerId: number) => {
-    setModelsOpen(true);
-    setModelsOpenId(providerId);
-    await fetchProviderModels(providerId);
-  };
-
-  const copyModelName = async (modelName: string) => {
-    try {
-      await copyToClipboard(modelName);
-      toast.success(t('toast.copy_model', { name: modelName }));
-    } catch {
-      toast.error(t('toast.copy_failed'));
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!deleteId) return;
-    try {
-      const targetProvider = providers.find((provider) => provider.ID === deleteId);
-      await deleteProvider(deleteId);
-      setDeleteId(null);
-      fetchProviders();
-      toast.success(t('toast.delete_success', { name: targetProvider?.Name ?? deleteId }));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('toast.delete_failed', { message }));
-      console.error(err);
-    }
-  };
-
-  const openDeleteDialog = (id: number) => {
-    setDeleteId(id);
-  };
-
-  const hasFilter = nameFilter.trim() !== "" || typeFilter !== "all";
-
-  const coverage = usePrivacyCoverage('provider_ids', providers)
-  const renderPrivacy = (provider: Provider) => (
-    <PrivacyButton summary={coverage(provider.ID)} target={{ kind: 'provider_ids', id: provider.ID, name: provider.Name }} />
-  )
-
-  const chatgptStatusValue = (status: ChatgptStatus | null) =>
-    status ? status.status || (status.connected ? "connected" : "disconnected") : null;
-
-  const isChatgptDeleteLocked = (provider: Provider) => {
-    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return false;
-    const statusValue = chatgptStatusValue(chatgptStatus);
-    if (statusValue === null) return true;
-    return statusValue !== "disconnected";
-  };
-
-  const chatgptDeleteHint = (provider: Provider) => {
-    if (provider.Type !== CHATGPT_OAUTH_PROVIDER_TYPE) return t('common:actions.delete');
-    if (!chatgptStatus) return t('chatgpt.provider.delete_disabled');
-    const statusValue = chatgptStatusValue(chatgptStatus);
-    if (statusValue === "disabled" || !chatgptStatus.enabled) {
-      return t('chatgpt.provider.delete_disabled_restore_key');
-    }
-    if (statusValue !== "disconnected") {
-      return t('chatgpt.provider.delete_disabled');
-    }
-    return t('common:actions.delete');
-  };
-
-  const renderActions = (provider: Provider) => {
-    const managed = provider.Type === CHATGPT_OAUTH_PROVIDER_TYPE;
-    const deleteLocked = isChatgptDeleteLocked(provider);
+  function renderActions(provider: Provider) {
+    const managed = provider.Type === CHATGPT_OAUTH_PROVIDER_TYPE
     return (
       <RowActions>
-        {managed ? (
-          <ActionButton
-            action="detail"
-            label={t('chatgpt.provider.manage')}
-            hint={t('chatgpt.provider.manage')}
-            onClick={() => setChatgptOpen(true)}
-          />
-        ) : null}
+        {managed && <ActionButton action="detail" label={t("chatgpt.provider.manage")} onClick={manage} />}
         <ActionButton
           action="edit"
-          label={t('common:actions.edit')}
-          hint={managed ? t('chatgpt.provider.edit_disabled') : t('common:actions.edit')}
+          label={t("common:actions.edit")}
+          hint={managed ? t("chatgpt.provider.edit_disabled") : undefined}
           disabled={managed}
-          onClick={() => openEditDialog(provider)}
+          onClick={event => setDialog({ kind: "form", trigger: event.currentTarget, provider })}
         />
-        <ActionButton action="models" label={t('models_dialog.title', { name: provider.Name })}
-          onClick={() => openModelsDialog(provider.ID)} />
+        <ActionButton
+          action="models"
+          label={t("models_dialog.title", { name: provider.Name })}
+          onClick={() => setDialog({ kind: "models", id: provider.ID, name: provider.Name })}
+        />
         <AlertDialog>
           <AlertDialogTrigger asChild>
             <ActionButton
               action="delete"
-              label={t('common:actions.delete')}
-              hint={chatgptDeleteHint(provider)}
-              disabled={deleteLocked}
-              onClick={() => openDeleteDialog(provider.ID)}
+              label={t("common:actions.delete")}
+              hint={managed && deletion.hint ? t(deletion.hint) : undefined}
+              disabled={managed && deletion.disabled}
             />
           </AlertDialogTrigger>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>{t('delete_dialog.title')}</AlertDialogTitle>
+              <AlertDialogTitle>{t("delete_dialog.title")}</AlertDialogTitle>
               <AlertDialogDescription>
-                {t('delete_dialog.description', { name: provider.Name })}
+                {t("delete_dialog.description", { name: provider.Name })}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={() => setDeleteId(null)}>{t('common:actions.cancel')}</AlertDialogCancel>
-              <AlertDialogAction onClick={handleDelete}>{t('common:actions.confirm_delete')}</AlertDialogAction>
+              <AlertDialogCancel>{t("common:actions.cancel")}</AlertDialogCancel>
+              <AlertDialogAction onClick={() => remove(provider)}>
+                {t("common:actions.confirm_delete")}
+              </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
       </RowActions>
-    );
-  };
+    )
+  }
+
+  const rows = loading || error !== undefined ? [] : providers.map(provider => ({
+    provider,
+    actions: renderActions(provider),
+    privacy: (
+      <PrivacyButton
+        summary={coverage(provider.ID)}
+        target={{ kind: "provider_ids", id: provider.ID, name: provider.Name }}
+      />
+    ),
+  }))
 
   return (
     <PageContainer>
-      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
-      <PageHeader title={t('title')}>
+      <PageHeader title={t("title")}>
         <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
       </PageHeader>
-      <div className="flex flex-col gap-2 flex-shrink-0">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
-          <div className="flex flex-col gap-1 text-xs">
-            <Label htmlFor="provider-name-filter" className="text-xs text-muted-foreground">{t('filters.name')}</Label>
-            <Input
-              id="provider-name-filter"
-              placeholder={t('filters.name_placeholder')}
-              value={nameFilter}
-              onChange={(e) => setNameFilter(e.target.value)}
-              className="w-full"
-            />
-          </div>
-          <div className="flex flex-col gap-1 text-xs">
-            <Label htmlFor="provider-type-filter" className="text-xs text-muted-foreground">{t('filters.type')}</Label>
-            <Select value={typeFilter} onValueChange={setTypeFilter}>
-              <SelectTrigger id="provider-type-filter" className="w-full">
-                <SelectValue placeholder={t('filters.type_placeholder')} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">{t('common:status.all')}</SelectItem>
-                {availableTypes.map((type) => (
-                  <SelectItem key={type} value={type}>
-                    {type}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="flex items-end col-span-2 sm:col-span-1 sm:justify-end">
-            <Button
-              onClick={openCreateDialog}
-              className="w-full sm:w-auto sm:ml-auto"
-              disabled={providerTemplates.length === 0}
-            >
-              {t('actions.add')}
-            </Button>
-          </div>
+      <div className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
+        <div className="flex flex-col gap-1 text-xs">
+          <Label htmlFor="provider-name-filter" className="text-xs text-muted-foreground">{t("filters.name")}</Label>
+          <Input
+            ref={nameInput}
+            id="provider-name-filter"
+            placeholder={t("filters.name_placeholder")}
+            value={name}
+            onChange={event => setName(event.target.value)}
+            className="w-full"
+          />
         </div>
+        <div className="flex flex-col gap-1 text-xs">
+          <Label htmlFor="provider-type-filter" className="text-xs text-muted-foreground">{t("filters.type")}</Label>
+          <Select value={type} onValueChange={setType}>
+            <SelectTrigger id="provider-type-filter" className="w-full">
+              <SelectValue placeholder={t("filters.type_placeholder")} />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t("common:status.all")}</SelectItem>
+              {templates.data?.map(({ type }) => <SelectItem key={type} value={type}>{type}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+        <Button
+          onClick={event => setDialog({ kind: "form", trigger: event.currentTarget })}
+          className="col-span-2 w-full self-end sm:col-span-1 sm:w-auto sm:ml-auto"
+          disabled={!templates.data?.length}
+        >
+          {t("actions.add")}
+        </Button>
       </div>
-      {loadError ? (
-        <ErrorState
-          title={t('load_failed')}
-          message={loadError}
-          retryLabel={t('retry')}
-          onRetry={() => void fetchProviders()}
-        />
+      {dialog?.kind !== "form" && templateNotice}
+      {error !== undefined ? (
+        <ErrorState title={t("load_failed")} message={error} retryLabel={t("retry")} onRetry={refresh} />
       ) : (
         <Panel
-          title={t('list_title')}
-          note={hasFilter ? t("count_filtered", { total: providers.length }) : t("count", { total: providers.length })}
+          title={t("list_title")}
+          note={t(filtered ? "count_filtered" : "count", { total: providers.length })}
           className="flex min-h-0 flex-1 flex-col"
           bodyClassName="flex min-h-0 flex-1 flex-col p-0"
         >
           {loading ? (
-            <ListSkeleton label={t('loading')} />
-          ) : providers.length === 0 ? (
+            <ListSkeleton label={t("loading")} />
+          ) : !providers.length ? (
             <div className="flex h-full items-center justify-center text-muted-foreground text-sm text-center px-6">
-              {hasFilter ? t('no_match') : t('no_data')}
+              {t(filtered ? "no_match" : "no_data")}
             </div>
           ) : (
-            <div className="h-full flex flex-col">
-            <div className="hidden sm:block flex-1 overflow-y-auto">
-              <div className="w-full">
+            <>
+              <div className="hidden sm:block flex-1 overflow-y-auto">
                 <Table className="min-w-[1200px] panel-table">
                   <TableHeader className="z-10 sticky top-0 bg-secondary/80 text-secondary-foreground">
                     <TableRow>
-                      <TableHead>{t('table.id')}</TableHead>
-                      <TableHead>{t('table.name')}</TableHead>
-                      <TableHead>{t('table.type')}</TableHead>
-                      <TableHead>{t('table.config')}</TableHead>
-                      <TableHead>{t('table.console')}</TableHead>
-                      <TableHead>{t('privacy:title')}</TableHead>
-                      <TableHead>{t('table.actions')}</TableHead>
+                      <TableHead>{t("table.id")}</TableHead>
+                      <TableHead>{t("table.name")}</TableHead>
+                      <TableHead>{t("table.type")}</TableHead>
+                      <TableHead>{t("table.config")}</TableHead>
+                      <TableHead>{t("table.console")}</TableHead>
+                      <TableHead>{t("privacy:title")}</TableHead>
+                      <TableHead>{t("table.actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {providers.map((provider) => (
+                    {rows.map(({ provider, privacy, actions }) => (
                       <TableRow key={provider.ID}>
                         <TableCell className="font-mono text-xs text-muted-foreground">{provider.ID}</TableCell>
                         <TableCell className="font-medium">{provider.Name}</TableCell>
                         <TableCell className="text-sm">{provider.Type}</TableCell>
                         <TableCell className="text-xs text-muted-foreground font-mono">
-                          {getConfigBaseUrl(provider.Config)}
+                          {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
-                        <TableCell>
-                          {provider.Console ? (
-                            <Button
-                              title={provider.Console}
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => window.open(provider.Console, '_blank')}
-                            >
-                              <ExternalLink className="size-4" />
-                            </Button>
-                          ) : (
-                            <Button variant="ghost" size="icon" disabled>
-                              <ExternalLink className="size-4 opacity-50" />
-                            </Button>
-                          )}
-                        </TableCell>
-                        <TableCell>{renderPrivacy(provider)}</TableCell>
-                        <TableCell>
-                          {renderActions(provider)}
-                        </TableCell>
+                        <TableCell><ConsoleLink url={provider.Console} /></TableCell>
+                        <TableCell>{privacy}</TableCell>
+                        <TableCell>{actions}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
               </div>
-            </div>
-            <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
-              {providers.map((provider) => (
-                <div key={provider.ID} className="py-3 space-y-3">
-                  <div className="flex items-start justify-between gap-1.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-(--space-micro)">
-                        <h3 className="font-semibold text-sm truncate">{provider.Name}</h3>
-                        {provider.Console ? (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-5 w-5"
-                            onClick={() => window.open(provider.Console, '_blank')}
-                          >
-                            <ExternalLink className="size-3.5" />
-                          </Button>
-                        ) : (
-                          <Button variant="ghost" size="icon" disabled className="h-5 w-5">
-                            <ExternalLink className="size-3.5 opacity-50" />
-                          </Button>
-                        )}
+              <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
+                {rows.map(({ provider, privacy, actions }) => (
+                  <div key={provider.ID} className="py-3 space-y-3">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-(--space-micro)">
+                          <h3 className="font-semibold text-sm truncate">{provider.Name}</h3>
+                          <ConsoleLink url={provider.Console} mobile />
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <p>ID: {provider.ID}</p>
+                          <p>{t("filters.type")}: {provider.Type || t("common:unknown")}</p>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <p className="text-[11px] text-muted-foreground">ID: {provider.ID}</p>
-                        <p className="text-[11px] text-muted-foreground">{t('filters.type')}: {provider.Type || t('common:unknown')}</p>
-                      </div>
+                      {actions}
                     </div>
-                    {renderActions(provider)}
+                    {privacy}
                   </div>
-                  {renderPrivacy(provider)}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+                ))}
+              </div>
+            </>
+          )}
         </Panel>
       )}
-
-      <ProviderFormDialog
-        open={open}
-        onOpenChange={setOpen}
-        form={form}
-        editingProvider={editingProvider}
-        providerTemplates={providerTemplates}
-        structuredConfigEnabled={structuredConfigEnabled}
-        configFields={configFields}
-        onConfigFieldChange={handleConfigFieldChange}
-        onSubmit={(values, configure) => submit(values, configure ? setCreatedPrivacy : undefined)}
-        onManageChatgpt={() => setChatgptOpen(true)}
-      />
-
+      {dialog?.kind === "form" && (
+        <ProviderFormDialog
+          provider={dialog.provider}
+          templates={templates.data ?? []}
+          templateNotice={templateNotice}
+          close={close}
+          manage={manage}
+          restoreFocus={event => {
+            event.preventDefault()
+            if (document.activeElement !== document.body) return
+            if (dialog.trigger.isConnected && !dialog.trigger.disabled) dialog.trigger.focus()
+            if (document.activeElement === document.body) nameInput.current?.focus()
+          }}
+          onSaved={scope => {
+            setDialog(scope ? { kind: "privacy", scope } : undefined)
+            refresh()
+          }}
+        />
+      )}
+      {dialog?.kind === "privacy" && <CreatedPrivacy scope={dialog.scope} close={close} />}
+      {dialog?.kind === "models" && (
+        <ProviderModelsDialog
+          key={dialog.id}
+          id={dialog.id}
+          name={providers.find(provider => provider.ID === dialog.id)?.Name ?? dialog.name}
+          close={close}
+        />
+      )}
       <ChatGptOAuthPanel
-        open={chatgptOpen}
-        onOpenChange={setChatgptOpen}
-        onStatusChange={setChatgptStatus}
-        onProvidersChanged={() => fetchProviders()}
-      />
-
-      <ProviderModelsDialog
-        open={modelsOpen}
-        onOpenChange={setModelsOpen}
-        providerId={modelsOpenId ?? undefined}
-        providerName={providers.find((v) => v.ID === modelsOpenId)?.Name}
-        modelsLoading={modelsLoading}
-        providerModels={providerModels}
-        onCopyModelName={copyModelName}
+        open={dialog?.kind === "chatgpt"}
+        onOpenChange={open => open ? manage() : close()}
+        onStatusChange={account => setDeletion(accountDeletion(account))}
+        onProvidersChanged={refresh}
       />
     </PageContainer>
-  );
+  )
 }

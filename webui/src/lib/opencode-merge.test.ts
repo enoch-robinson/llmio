@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { parse } from "jsonc-parser"
 import { describe, expect, it } from "vitest"
 import { buildOpenCodeProvider } from "./opencode-config"

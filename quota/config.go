@@ -1,8 +1,11 @@
 package quota
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -98,35 +101,9 @@ type Config struct {
 	Sources []Source `json:"sources"`
 }
 
-// UnmarshalJSON 额外兼容旧字段名 providers。
-//
-// 原 dashboard 的配置里这个数组叫 providers。手工编辑过的存量配置
-// 应当能直接拿来用，而不是"打开面板发现数据源全没了"。
-func (c *Config) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		RefreshInterval int      `json:"refreshInterval"`
-		WarningAt       float64  `json:"warningAt"`
-		Sources         []Source `json:"sources"`
-		Providers       []Source `json:"providers"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	c.RefreshInterval = raw.RefreshInterval
-	c.WarningAt = raw.WarningAt
-	c.Sources = raw.Sources
-	if len(c.Sources) == 0 {
-		c.Sources = raw.Providers
-	}
-	return nil
-}
-
 // ConfigPath 返回配置文件路径，LLMIO_QUOTA_CONFIG 可覆盖。
 func ConfigPath() string {
-	if p := strings.TrimSpace(os.Getenv("LLMIO_QUOTA_CONFIG")); p != "" {
-		return p
-	}
-	return DefaultConfigPath
+	return cmp.Or(strings.TrimSpace(os.Getenv("LLMIO_QUOTA_CONFIG")), DefaultConfigPath)
 }
 
 // WriteAllowed 表示是否允许写操作。
@@ -142,19 +119,20 @@ func WriteAllowed() bool {
 // LoadConfig 读配置。文件不存在时返回带默认值的空配置（不是错误）——
 // 首次部署没有这个文件是正常的。
 func LoadConfig(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			c := &Config{}
-			normalizeConfig(c)
-			return c, nil
-		}
-		return nil, fmt.Errorf("读取配额配置失败: %w", err)
-	}
-
 	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("配额配置不是合法 JSON: %w", err)
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		// 拒绝未识别的配置，防止下次保存时丢失数据源。
+		if !json.Valid(raw) {
+			return nil, fmt.Errorf("配额配置不是合法 JSON")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("配额配置格式错误（数据源请使用 sources）: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("读取配额配置失败: %w", err)
 	}
 	normalizeConfig(&cfg)
 	return &cfg, nil
@@ -209,10 +187,7 @@ func normalizeSource(s *Source) {
 	if s.ID == "" {
 		s.ID = newSourceID()
 	}
-	s.Name = strings.TrimSpace(s.Name)
-	if s.Name == "" {
-		s.Name = s.ID
-	}
+	s.Name = cmp.Or(strings.TrimSpace(s.Name), s.ID)
 	switch s.Type {
 	case TypeBuiltin, TypeHTTP, TypeScript:
 		// ok
@@ -222,9 +197,7 @@ func normalizeSource(s *Source) {
 	if s.Type == TypeBuiltin && strings.TrimSpace(s.Builtin) == "" {
 		s.Builtin = "deepseek"
 	}
-	if s.Method != "" {
-		s.Method = strings.ToUpper(strings.TrimSpace(s.Method))
-	}
+	s.Method = strings.ToUpper(strings.TrimSpace(s.Method))
 }
 
 // newSourceID 生成数据源 id。
@@ -280,29 +253,19 @@ func IsMasked(v string) bool {
 // （凭据应从 env 读）。
 func MaskSource(s Source) Source {
 	out := s
-	if out.APIKey != "" {
-		out.APIKey = MaskSecret(out.APIKey)
-	}
-	// auth.token 支持写死一个字面量令牌（留空才回落到 {{apiKey}}），
-	// 因此它也是一处凭据，与 apiKey 同样打码。
-	//
-	// HTTPAuth 是指针，脱敏必须换一个新对象赋值：直接改 out.Auth.Token
-	// 会顺着指针改到调用方手里那份配置上（MaskConfig 的不变量是"只读副本"）。
+	out.APIKey = MaskSecret(s.APIKey)
 	if out.Auth != nil && out.Auth.Token != "" {
 		auth := *out.Auth
 		auth.Token = MaskSecret(auth.Token)
 		out.Auth = &auth
 	}
 	if len(out.Env) > 0 {
-		masked := make(map[string]string, len(out.Env))
-		for k, v := range out.Env {
+		out.Env = maps.Clone(s.Env)
+		for k, v := range s.Env {
 			if secretKeyRe.MatchString(k) {
-				masked[k] = MaskSecret(v)
-			} else {
-				masked[k] = v
+				out.Env[k] = MaskSecret(v)
 			}
 		}
-		out.Env = masked
 	}
 	return out
 }
@@ -349,15 +312,12 @@ func ResolveSourceSecrets(incoming Source, saved *Source) Source {
 		out.Auth = &auth
 	}
 	if len(out.Env) > 0 {
-		resolved := make(map[string]string, len(out.Env))
-		for k, v := range out.Env {
+		out.Env = maps.Clone(incoming.Env)
+		for k, v := range incoming.Env {
 			if IsMasked(v) {
-				resolved[k] = saved.Env[k]
-				continue
+				out.Env[k] = saved.Env[k]
 			}
-			resolved[k] = v
 		}
-		out.Env = resolved
 	}
 	return out
 }
@@ -372,16 +332,12 @@ func ResolveSourceSecrets(incoming Source, saved *Source) Source {
 func ValidateSource(s Source) error {
 	switch s.Type {
 	case TypeBuiltin:
-		if _, ok := findBuiltin(s.Builtin); !ok {
-			return fmt.Errorf("未知内置适配器：%s", s.Builtin)
+		info, err := checkedBuiltin(s.Builtin, strings.TrimSpace(s.Path))
+		if err != nil {
+			return err
 		}
-		spec, _ := findBuiltin(s.Builtin)
-		if spec.info.Generic && strings.TrimSpace(s.Path) == "" {
-			return fmt.Errorf("「自定义端点」类型需要填写请求路径(path)")
-		}
-		if spec.info.NeedsLogin && len(s.Env) == 0 {
-			return fmt.Errorf("「%s」需要账号会话，请在 env 里配置 %s",
-				spec.info.Label, strings.Join(spec.info.EnvKeys, " / "))
+		if info.NeedsLogin && len(s.Env) == 0 {
+			return fmt.Errorf("「%s」需要账号会话，请在 env 里配置 %s", info.Label, strings.Join(info.EnvKeys, " / "))
 		}
 	case TypeHTTP:
 		if strings.TrimSpace(s.URL) == "" {

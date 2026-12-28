@@ -1,15 +1,13 @@
 # Repository Guidelines
 
-## 项目结构与模块组织
-- `main.go` 负责启动 HTTP 服务与路由注册；核心业务拆分在 `service/` `handler/` `middleware/` 与 `providers/` ，对应业务服务、请求处理、拦截器和多模型供应商适配。
-- `common/` 汇聚通用工具，`models/` 定义 GORM 实体并连接 `db/llmio.db` SQLite 数据库。
-- 前端代码位于 `webui/` ，使用 React + TypeScript + Tailwind + Vite；构建产物输出至 `webui/dist/` 并由 Go 服务托管。
-- 运维说明存放在 `docs/`，`balancers/` 封装调度策略；`internal/chatgpt/` 管理订阅账号，`internal/planbridge/` 适配协议。
+## 按任务定位
+- 路由、调度、协议、订阅、隐私与存储：先查[任务地图和定向测试](docs/README.md)。HTTP 注册在 `main.go`，拦截器在 `middleware/`，公共工具在 `common/`，GORM 实体在 `models/`。
+- 管理台：读 [前端规则](webui/AGENTS.md) 和[页面入口](webui/README.md)。开发环境与操作手册见 [Wiki](wiki/Home.md)。
 
 ## 构建、测试与开发命令
 - 首次开发：`make doctor` 检查 go.mod、Node 22.12+（22.x）与 webui/package.json 指定的 Bun；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
 - `make build` 构建正式二进制。已有 `webui/dist` 才能 `make run`（`go run .`，默认打开实际库）。启动和检查不做 fmt、tidy 或 git add。
-- 开发中按范围验证：`go test -tags=devui ./handler -run 'Test名称'` 不依赖 dist；在 `webui/` 用 `bun run lint:changed`、`bun run test <文件>`、`bun run typecheck`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 `docs/db-compat-ci.md`。
+- `make check-plan` 只读预览分流，不代替验证。开发中用 `go test -tags=devui ./handler -run '^TestModelProviderWeight$'` 这类定向命令，不依赖 dist；前端命令见[管理台验证](webui/README.md#验证)。工具与示例用 `make test-tools`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 [SQLite 启动与结构检查](docs/db-schema.md)。
 - 普通提交先核对暂存差异和敏感信息，在仓库根执行 `make commit-check`。仅提交检查过的暂存内容，不用 `git commit -a` 或路径参数。检查失败先解决，不能顺带暂存或清理他人的改动。分流、隔离和复用条件见 [本地检查](docs/commit-check.md)。
 - 同一会话已通过 `make commit-check` 且 HEAD、暂存树、工作区输入、依赖和环境均未变时，复用结果。鉴权、隐私、流式和数据库仍需上面的专项验证；影响不明时执行 `make ci`。
 - Push / PR 由 `test.yml` 跑全量检查。正式发布前必须执行 `make ci`，不复用增量结果。失败看 `.artifacts/checks.jsonl` 指向的当次日志，勿上传凭据或完整敏感日志。

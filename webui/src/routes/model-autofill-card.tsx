@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
@@ -21,20 +21,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { HelpPopover } from "@/components/help-popover";
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
+import { useEditor } from "@/hooks/use-editor";
+import { useResource } from "@/lib/use-resource";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { configAPI, defaultModelAutofillPolicy } from "@/lib/api";
 import type { ModelAutofillPolicy } from "@/lib/api";
-
-/**
- * 「模型能力与价格自动填写」设置行。
- *
- * 自带取数，与峰谷日历、数据库压缩一样：并进配置页那次 Promise.all 的话，
- * 它读失败会把整页说成"读取现有配置失败"，而另外几项其实好着。
- *
- * 读失败时不摆默认策略（默认是"已启用"），也不允许编辑——否则保存会把
- * 未知的已存配置整份覆盖成默认值。
- */
 
 const CONFIG_KEY = "model_autofill_policy";
 
@@ -55,46 +47,37 @@ const toForm = (policy: ModelAutofillPolicy): FormValues => ({
   sources: (policy.sources ?? []).join(", "),
 });
 
-const parseSources = (value: string): string[] => {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const name of value.split(/[,，]/)) {
-    const trimmed = name.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    result.push(trimmed);
-  }
-  return result;
-};
+const parseSources = (value: string) =>
+  [...new Set(value.split(/[,，]/).map(name => name.trim()).filter(Boolean))];
 
 const unsupportedSources = (sources: string[]): string[] =>
   sources.filter((name) => !defaultModelAutofillPolicy.sources.includes(name));
 
-const sameSources = (left: string[], right: string[]): boolean =>
-  left.length === right.length && left.every((name, index) => name === right[index]);
+function recommended(sources: string[]) {
+  const defaults = defaultModelAutofillPolicy.sources;
+  return !sources.length || (sources.length === defaults.length && sources.every((name, i) => name === defaults[i]));
+}
 
-const toPolicy = (values: FormValues): ModelAutofillPolicy => ({
-  enabled: values.enabled,
-  overwrite: values.overwrite,
-  allow_deprecated: values.allow_deprecated,
-  sources: parseSources(values.sources),
-});
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+async function readPolicy(): Promise<ModelAutofillPolicy> {
+  const { value } = await configAPI.getConfig(CONFIG_KEY);
+  if (!value) return defaultModelAutofillPolicy;
+  const parsed = JSON.parse(value) as Partial<ModelAutofillPolicy>;
+  return {
+    ...defaultModelAutofillPolicy,
+    ...parsed,
+    sources: parsed.sources?.length ? parsed.sources : defaultModelAutofillPolicy.sources,
+  };
 }
 
 export function ModelAutofillCard() {
   const { t } = useTranslation(["config", "common"]);
-  const [policy, setPolicy] = useState<ModelAutofillPolicy>(defaultModelAutofillPolicy);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [open, setOpen] = useState(false);
+  const { data: policy = defaultModelAutofillPolicy, loading, error: loadError, retry, commit, writing } =
+    useResource(readPolicy, { report: console.error });
+  const editor = useEditor<ModelAutofillPolicy>();
   const dialogFocus = useDialogReturnFocus();
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [baselineSources, setBaselineSources] = useState(
-    () => toForm(defaultModelAutofillPolicy).sources
-  );
+  const baselineSources = editor.editing?.sources.join(", ");
+  const changed = editor.open && editor.editing !== policy;
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -102,65 +85,35 @@ export function ModelAutofillCard() {
   });
   const enabled = form.watch("enabled");
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const response = await configAPI.getConfig(CONFIG_KEY);
-      if (!response.value) {
-        // 这一行是新装时还没有：默认策略就是"开"，不是"没配过"。
-        setPolicy(defaultModelAutofillPolicy);
-        return;
-      }
-      const parsed = JSON.parse(response.value) as Partial<ModelAutofillPolicy>;
-      setPolicy({
-        ...defaultModelAutofillPolicy,
-        ...parsed,
-        sources: parsed.sources?.length ? parsed.sources : defaultModelAutofillPolicy.sources,
-      });
-    } catch (error) {
-      // 失败不能静默，更不能把默认值当成已保存的状态
-      console.error("读取自动填写策略失败：", error);
-      setLoadError(errorText(error));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
   const openDialog = () => {
-    const nextForm = toForm(policy);
-    setBaselineSources(nextForm.sources);
-    form.reset(nextForm);
+    form.reset(toForm(policy));
     setAdvancedOpen(false);
-    setOpen(true);
+    editor.begin(policy);
   };
 
   const onSubmit = async (values: FormValues) => {
+    if (changed || writing) return;
     // Disabling hides advanced fields. Do not submit or validate hidden drafts.
-    const next = values.enabled ? toPolicy(values) : { ...policy, enabled: false };
+    const next = values.enabled ? { ...values, sources: parseSources(values.sources) } : { ...policy, enabled: false };
     // 已有旧配置里的未知值若不改 sources 就不强迫迁移；用户实际改过才拦住。
     if (values.enabled && values.sources !== baselineSources && unsupportedSources(next.sources).length > 0) {
       setAdvancedOpen(true);
       return;
     }
-    try {
-      await configAPI.updateConfig(CONFIG_KEY, next);
-      setPolicy(next);
-      toast.success(t("toast.save_success"));
-      setOpen(false);
-    } catch (error) {
-      console.error("保存自动填写策略失败：", error);
-      toast.error(t("toast.save_failed"));
-    }
+    await editor.save(
+      () => commit(async () => {
+        await configAPI.updateConfig(CONFIG_KEY, next);
+        return next;
+      }),
+      () => toast.success(t("toast.save_success")),
+      error => {
+        console.error("保存自动填写策略失败：", error);
+        toast.error(t("toast.save_failed"));
+      },
+    );
   };
 
-  const isRecommendedSources =
-    policy.sources.length === 0 || sameSources(policy.sources, defaultModelAutofillPolicy.sources);
-  const sourcesSummary = isRecommendedSources
+  const sourcesSummary = recommended(policy.sources)
     ? t("model_autofill.sources_recommended_short")
     : t("model_autofill.sources_short", { sources: policy.sources.join(" → ") });
   const summary = policy.enabled
@@ -186,7 +139,7 @@ export function ModelAutofillCard() {
             <span className="sr-only">{t("common:loading")}</span>
             <Skeleton className="h-4 w-56 max-w-full" />
           </div>
-        ) : loadError ? (
+        ) : loadError !== undefined ? (
           <div className="inset-surface flex flex-wrap items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 px-3 py-1.5">
             <AlertTriangle
               className="mt-0.5 size-4 shrink-0 text-status-warning-ink"
@@ -195,7 +148,7 @@ export function ModelAutofillCard() {
             <p role="alert" className="reading min-w-0 flex-1 break-all text-xs text-status-warning-ink">
               {t("model_autofill.load_failed", { message: loadError })}
             </p>
-            <Button variant="outline" size="sm" onClick={() => void load()}>
+            <Button variant="outline" size="sm" onClick={retry}>
               {t("retry")}
             </Button>
           </div>
@@ -205,12 +158,12 @@ export function ModelAutofillCard() {
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
-        <Button size="sm" disabled={loading || !!loadError} onClick={openDialog}>
+        <Button size="sm" disabled={loading || loadError !== undefined} onClick={openDialog}>
           {t("model_autofill.edit")}
         </Button>
       </div>
 
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog open={editor.open} onOpenChange={editor.close}>
         <DialogContent {...dialogFocus} className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{t("model_autofill.edit_title")}</DialogTitle>
@@ -219,82 +172,35 @@ export function ModelAutofillCard() {
 
           <Form {...form}>
             <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-3">
-              <FormField
-                control={form.control}
-                name="enabled"
-                render={({ field }) => (
-                  <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
-                    <div className="flex min-w-0 items-center gap-1">
-                      <FormLabel>{t("model_autofill.enabled")}</FormLabel>
-                      <HelpPopover
-                        label={t("model_autofill.field_help_label", {
-                          field: t("model_autofill.enabled"),
-                        })}
-                      >
-                        <p>{t("model_autofill.enabled_help")}</p>
-                      </HelpPopover>
-                    </div>
-                    <FormControl>
-                      <Switch checked={field.value} onCheckedChange={field.onChange} />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-
+              {(["enabled", "overwrite", "allow_deprecated"] as const).map(name =>
+                (name === "enabled" || enabled) && (
+                  <FormField
+                    key={name}
+                    control={form.control}
+                    name={name}
+                    render={({ field }) => (
+                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <FormLabel>{t(`model_autofill.${name}`)}</FormLabel>
+                          <HelpPopover label={t("model_autofill.field_help_label", { field: t(`model_autofill.${name}`) })}>
+                            <p>{t(`model_autofill.${name}_help`)}</p>
+                          </HelpPopover>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                )
+              )}
               {enabled ? (
-                <>
-                  <FormField
-                    control={form.control}
-                    name="overwrite"
-                    render={({ field }) => (
-                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
-                        <div className="flex min-w-0 items-center gap-1">
-                          <FormLabel>{t("model_autofill.overwrite")}</FormLabel>
-                          <HelpPopover
-                            label={t("model_autofill.field_help_label", {
-                              field: t("model_autofill.overwrite"),
-                            })}
-                          >
-                            <p>{t("model_autofill.overwrite_help")}</p>
-                          </HelpPopover>
-                        </div>
-                        <FormControl>
-                          <Switch checked={field.value} onCheckedChange={field.onChange} />
-                        </FormControl>
-                      </FormItem>
-                    )}
-                  />
-
-                  <FormField
-                    control={form.control}
-                    name="allow_deprecated"
-                    render={({ field }) => (
-                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
-                        <div className="flex min-w-0 items-center gap-1">
-                          <FormLabel>{t("model_autofill.allow_deprecated")}</FormLabel>
-                          <HelpPopover
-                            label={t("model_autofill.field_help_label", {
-                              field: t("model_autofill.allow_deprecated"),
-                            })}
-                          >
-                            <p>{t("model_autofill.allow_deprecated_help")}</p>
-                          </HelpPopover>
-                        </div>
-                        <FormControl>
-                          <Switch checked={field.value} onCheckedChange={field.onChange} />
-                        </FormControl>
-                      </FormItem>
-                    )}
-                  />
-
                   <FormField
                     control={form.control}
                     name="sources"
                     render={({ field }) => {
                       const sources = parseSources(field.value);
-                      const isRecommended =
-                        sources.length === 0 ||
-                        sameSources(sources, defaultModelAutofillPolicy.sources);
+                      const isRecommended = recommended(sources);
                       const unsupported = unsupportedSources(sources);
                       const showUnsupported =
                         field.value !== baselineSources && unsupported.length > 0;
@@ -378,14 +284,14 @@ export function ModelAutofillCard() {
                       );
                     }}
                   />
-                </>
               ) : null}
 
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+                {changed && <p role="alert" className="text-xs text-status-warning-ink">{t("common:config_changed")}</p>}
+                <Button type="button" variant="outline" onClick={editor.close}>
                   {t("common:actions.cancel")}
                 </Button>
-                <Button type="submit">{t("common:actions.save")}</Button>
+                <Button type="submit" disabled={changed || writing || editor.saving}>{t("common:actions.save")}</Button>
               </DialogFooter>
             </form>
           </Form>

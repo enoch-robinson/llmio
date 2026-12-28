@@ -33,6 +33,7 @@ import {
 import { toast } from "sonner"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { getVersion, checkLatestRelease, type GitHubRelease } from "@/lib/api"
+import { useResource } from "@/lib/use-resource"
 import { isNewerForkRelease, parseForkVersion } from "@/routes/layout-version"
 import { cn } from "@/lib/utils"
 import {
@@ -166,7 +167,7 @@ export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   // 窄屏：抽屉是否打开。默认关闭，因为它是浮层。
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const [version, setVersion] = useState("dev")
+  const version = useResource(getVersion).data || "dev"
   const [latestRelease, setLatestRelease] = useState<GitHubRelease | null>(null)
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
   const updateCheckRef = useRef<string | null>(null)
@@ -180,23 +181,6 @@ export default function Layout() {
     void i18n.changeLanguage(code)
   }
 
-  useEffect(() => {
-    let active = true
-
-    const fetchVersion = async () => {
-      try {
-        const value = await getVersion()
-        if (active && value) setVersion(value)
-      } catch {
-        // 拿不到版本就用默认值，不应影响界面
-      }
-    }
-
-    void fetchVersion()
-    return () => {
-      active = false
-    }
-  }, [])
 
   // 检查更新。仅在总览页，且提示改为**非模态**：
   // 这是常驻挂机的自托管工具，进来就被弹窗拦住很打扰；

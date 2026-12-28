@@ -2,40 +2,19 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/atopos31/llmio/models"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func setupCountTokensDB(t *testing.T) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "count-tokens-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Config{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
-	prev := models.DB
-	models.DB = db
+	setupHandlerDB(t, &models.Config{})
 	InvalidateCountTokensConfig()
-	t.Cleanup(func() {
-		models.DB = prev
-		InvalidateCountTokensConfig()
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(InvalidateCountTokensConfig)
 }
 
 func TestCountTokensConfigCache(t *testing.T) {
@@ -98,20 +77,6 @@ func TestCountTokensConfigParseError(t *testing.T) {
 func TestCountTokensHandlerMissingConfig(t *testing.T) {
 	setupCountTokensDB(t)
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
-	CountTokens(c)
-
-	// common.NotFound 是 HTTP 200 + body code=404 的既有约定
-	var env struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
-		t.Fatalf("unmarshal: %v body=%s", err, w.Body.String())
-	}
-	if w.Code != http.StatusOK || env.Code != 404 {
-		t.Fatalf("缺配置应回 code=404 envelope，实得 http=%d body=%s", w.Code, w.Body.String())
-	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
+	checkEnvelope(t, req.RequestURI, callHandler(CountTokens, req), 200, 404, nil)
 }

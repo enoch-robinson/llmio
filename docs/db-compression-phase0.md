@@ -5,8 +5,7 @@
 > 后面全部不动。**」
 >
 > 实测结论：**过，而且余量很大**——256 KiB 档无缓存 P95 是 **22.6 ms**。
-> 下面的数字全部出自 `models/readpath_real_test.go` 在**生产库副本**上的实测，
-> 源库全程只读。
+> 本文保留当时的测量结果。用于选型的分组模拟器已经移除，当前生产读写路径的逐行验证见 `models/body_real_test.go`。
 
 ## 一、为什么必须单独量读路径
 
@@ -16,7 +15,7 @@
 
 ## 二、跑的是什么
 
-`go test ./models/ -run TestReadPathRealDatabase`，语料是生产库副本（`chat_ios`
+当时使用生产库副本（`chat_ios`
 的 `input` 列，12,483 行 / **5.64 GiB**）。三件事与早先那套探针不同，缺一条结论就不作数：
 
 1. **用生产分块器**：`pkg/compress` 的 gear 表 + `CutPoints` + SHA-256 截断到 128 位，

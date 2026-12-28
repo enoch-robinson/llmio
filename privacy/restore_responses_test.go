@@ -1,36 +1,14 @@
 package privacy
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
 )
-
-func parseResponsesSSE(t *testing.T, raw string) []gjson.Result {
-	t.Helper()
-	var out []gjson.Result
-	for _, frame := range strings.Split(raw, "\n\n") {
-		payload := ""
-		for _, line := range strings.Split(frame, "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "data:"); ok {
-				payload = strings.TrimSpace(v)
-			}
-		}
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		if !gjson.Valid(payload) {
-			t.Fatalf("invalid SSE payload: %q", payload)
-		}
-		out = append(out, gjson.Parse(payload))
-	}
-	return out
-}
 
 func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 	const (
@@ -52,88 +30,45 @@ func TestRestoreResponsesStreamEquivalence(t *testing.T) {
 	textMasked, textWant := "Contact "+tag+" now", "Contact "+email+" now"
 	cut := len(tag) / 2
 
-	events := []struct{ kind, data string }{
-		{"response.output_item.added", fmt.Sprintf(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":""}}`, callID, callID, tool)},
-		{"response.function_call_arguments.delta", fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":%q,"delta":%q}`, callID, `{"address":"`+tag[:cut])},
-		{"response.function_call_arguments.delta", fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":%q,"delta":%q}`, callID, tag[cut:]+`"}`)},
-		{"response.function_call_arguments.done", fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q,"arguments":%q}`, callID, tool, argsMasked)},
-		{"response.output_item.done", fmt.Sprintf(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":%q}}`, callID, callID, tool, argsMasked)},
-		{"response.output_item.added", fmt.Sprintf(`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":%q,"role":"assistant","content":[]}}`, msgID)},
-		{"response.output_text.delta", fmt.Sprintf(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":%q,"delta":%q}`, msgID, "Contact "+tag[:cut])},
-		{"response.output_text.delta", fmt.Sprintf(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":%q,"delta":%q}`, msgID, tag[cut:]+" now")},
-		{"response.output_text.done", fmt.Sprintf(`{"type":"response.output_text.done","output_index":1,"content_index":0,"item_id":%q,"text":%q}`, msgID, textMasked)},
-		{"response.completed", fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":%q},{"type":"message","id":%q,"role":"assistant","content":[{"type":"output_text","text":%q}]}]}}`, callID, callID, tool, argsMasked, msgID, textMasked)},
+	events := []string{
+		fmt.Sprintf(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":""}}`, callID, callID, tool),
+		fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":%q,"delta":%q}`, callID, `{"address":"`+tag[:cut]),
+		fmt.Sprintf(`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":%q,"delta":%q}`, callID, tag[cut:]+`"}`),
+		fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q,"arguments":%q}`, callID, tool, argsMasked),
+		fmt.Sprintf(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":%q}}`, callID, callID, tool, argsMasked),
+		fmt.Sprintf(`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":%q,"role":"assistant","content":[]}}`, msgID),
+		fmt.Sprintf(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":%q,"delta":%q}`, msgID, "Contact "+tag[:cut]),
+		fmt.Sprintf(`{"type":"response.output_text.delta","output_index":1,"content_index":0,"item_id":%q,"delta":%q}`, msgID, tag[cut:]+" now"),
+		fmt.Sprintf(`{"type":"response.output_text.done","output_index":1,"content_index":0,"item_id":%q,"text":%q}`, msgID, textMasked),
+		fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","id":%q,"call_id":%q,"name":%q,"arguments":%q},{"type":"message","id":%q,"role":"assistant","content":[{"type":"output_text","text":%q}]}]}}`, callID, callID, tool, argsMasked, msgID, textMasked),
 	}
 	var input strings.Builder
-	wantKinds := make([]string, len(events))
-	for i, event := range events {
-		wantKinds[i] = event.kind
-		fmt.Fprintf(&input, "event: %s\ndata: %s\n\n", event.kind, event.data)
+	for _, data := range events {
+		fmt.Fprintf(&input, "event: %s\ndata: %s\n\n", gjson.Get(data, "type").Str, data)
 	}
-	var out bytes.Buffer
-	stream := plan.Stream(&out)
-	if _, err := stream.Write([]byte(input.String())); err != nil {
-		t.Fatalf("stream write: %v", err)
+	out := terminalStream(t, plan, input.String())
+	frames := sseFrames(t, out)
+	if strings.Contains(out, Prefix) || len(frames) != len(events) {
+		t.Fatalf("incomplete restoration: %s", out)
 	}
-	if err := stream.Finish(); err != nil {
-		t.Fatalf("stream finish: %v", err)
-	}
-	if strings.Contains(out.String(), Prefix) {
-		t.Fatalf("restored stream still has mask tag: %s", out.String())
-	}
-	got := parseResponsesSSE(t, out.String())
-	kinds := make([]string, len(got))
-	for i, root := range got {
-		kinds[i] = root.Get("type").Str
-	}
-	if len(got) != len(events) || !slices.Equal(kinds, wantKinds) {
-		t.Fatalf("sequence = %v (%d), want %v (%d)", kinds, len(got), wantKinds, len(events))
-	}
-	var toolDelta, textDelta strings.Builder
-	for i, root := range got {
-		switch root.Get("type").Str {
-		case "response.output_item.added":
-			if i == 0 {
-				if root.Get("output_index").Int() != 0 || root.Get("item.id").Str != callID || root.Get("item.name").Str != tool {
-					t.Fatalf("call binding changed: %s", root.Raw)
-				}
-			} else if root.Get("output_index").Int() != 1 || root.Get("item.id").Str != msgID {
-				t.Fatalf("message binding changed: %s", root.Raw)
-			}
-		case "response.function_call_arguments.delta":
-			if root.Get("output_index").Int() != 0 || root.Get("item_id").Str != callID {
-				t.Fatalf("tool delta binding changed: %s", root.Raw)
-			}
-			toolDelta.WriteString(root.Get("delta").Str)
-		case "response.function_call_arguments.done":
-			if root.Get("output_index").Int() != 0 || root.Get("item_id").Str != callID || root.Get("name").Str != tool || root.Get("arguments").Str != argsWant {
-				t.Fatalf("tool done not restored: %s", root.Raw)
-			}
-		case "response.output_item.done":
-			if root.Get("output_index").Int() != 0 || root.Get("item.id").Str != callID || root.Get("item.name").Str != tool || root.Get("item.arguments").Str != argsWant {
-				t.Fatalf("tool item done not restored: %s", root.Raw)
-			}
-		case "response.output_text.delta":
-			if root.Get("output_index").Int() != 1 || root.Get("content_index").Int() != 0 || root.Get("item_id").Str != msgID {
-				t.Fatalf("text delta binding changed: %s", root.Raw)
-			}
-			textDelta.WriteString(root.Get("delta").Str)
-		case "response.output_text.done":
-			if root.Get("output_index").Int() != 1 || root.Get("content_index").Int() != 0 || root.Get("item_id").Str != msgID || root.Get("text").Str != textWant {
-				t.Fatalf("text done not restored: %s", root.Raw)
-			}
-		case "response.completed":
-			if root.Get("response.output.1.id").Str != msgID || root.Get("response.output.1.content.0.text").Str != textWant ||
-				root.Get("response.output.0.id").Str != callID || root.Get("response.output.0.name").Str != tool || root.Get("response.output.0.arguments").Str != argsWant {
-				t.Fatalf("completed copy not restored: %s", root.Raw)
-			}
+	// Restore every complete value in place. Deltas may move bytes between
+	// frames, but their concatenation and all binding metadata must agree.
+	deltas := map[string]string{}
+	for i, frame := range frames {
+		var want, got map[string]any
+		requireNoError(t, json.Unmarshal([]byte(strings.ReplaceAll(events[i], tag, email)), &want))
+		requireNoError(t, json.Unmarshal([]byte(frame.Raw), &got))
+		if _, split := want["delta"]; split {
+			deltas[frame.Get("type").Str] += frame.Get("delta").Str
+			delete(want, "delta")
+			delete(got, "delta")
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("event %d: got %v, want %v", i, got, want)
 		}
 	}
-	if toolDelta.String() != argsWant {
-		t.Fatalf("tool delta concatenation = %q, want %q", toolDelta.String(), argsWant)
-	}
-	if textDelta.String() != textWant {
-		t.Fatalf("text delta concatenation = %q, want %q", textDelta.String(), textWant)
+	if deltas["response.function_call_arguments.delta"] != argsWant || deltas["response.output_text.delta"] != textWant {
+		t.Fatalf("wrong restored deltas: %v", deltas)
 	}
 }
 
@@ -154,10 +89,7 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		return fmt.Sprintf(`{"type":"response.function_call_arguments.done","output_index":0,"item_id":%q,"name":%q,"arguments":%s}`, callID, tool, quote(args))
 	}
 	run := func(plan *Plan, events ...string) (string, error) {
-		out, _, err := runSSE(plan, func(s *Stream) error {
-			_, err := s.Write([]byte("data: " + strings.Join(events, "\n\ndata: ") + "\n\n"))
-			return err
-		})
+		out, _, err := runSSE(plan, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n")
 		return out, err
 	}
 	argsOf := func(tag string) string { return fmt.Sprintf(`{"address":%q}`, tag) }
@@ -167,10 +99,8 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		plan, tag := setup(t)
 		args := argsOf(tag)
 		out, err := run(plan, added, delta(args), delta(" \n\t"), done(args))
-		if err != nil {
-			t.Fatal(err)
-		}
-		frames := parseResponsesSSE(t, out)
+		requireNoError(t, err)
+		frames := sseFrames(t, out)
 		want := argsOf(email)
 		got := frames[1].Get("delta").Str + frames[2].Get("delta").Str
 		if len(frames) != 4 || got != want+" \n\t" || frames[3].Get("arguments").Str != want || !gjson.Valid(got) || gjson.Get(got, "address").Str != email {
@@ -186,7 +116,6 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 		{"whitespace done", func(string) []string { return []string{added, done(" \n\t")} }},
 		{"non-JSON whitespace", func(args string) []string { return []string{added, delta(args), delta("\v")} }},
 		{"invalid JSON", func(args string) []string { return []string{added, delta(`{"address":`), done(args)} }},
-		{"identity conflict", func(args string) []string { return []string{added, replace(delta(args), callID, "call_other")} }},
 		{"name conflict", func(args string) []string {
 			return []string{added, delta(args), replace(done(args), `"name":"`+tool+`"`, `"name":"other"`)}
 		}},
@@ -198,6 +127,13 @@ func TestRestoreResponsesArgumentsTrailingWhitespace(t *testing.T) {
 			}
 		})
 	}
+	t.Run("identity conflict", func(t *testing.T) {
+		plan, tag := setup(t)
+		out, err := run(plan, added, replace(delta(argsOf(tag)), callID, "call_other"))
+		if err != BadResponse || strings.Contains(out, email) {
+			t.Fatalf("tool inherited permission from another item: %v", err)
+		}
+	})
 	t.Run("whitespace byte limit", func(t *testing.T) {
 		plan, tag := setup(t)
 		chunk := strings.Repeat(" ", 800<<10)

@@ -54,21 +54,12 @@ func LoadPolicy(ctx context.Context) models.ModelAutofillPolicy {
 // 空列表退回默认。它同时被 LoadPolicy 与 handler 用，所以策略的来源集合
 // 在两条路上是同一套判定。
 func normalizePolicy(policy models.ModelAutofillPolicy) models.ModelAutofillPolicy {
-	known := make(map[string]bool, len(DefaultSources)+1)
-	// 认识的来源就是 Manager 里注册的那几个。OpenRouter 不是直连来源，
-	// 它继续经 models.dev / litellm 的目录匹配，所以这里不认它。
-	for _, s := range DefaultSources {
-		known[s] = true
-	}
-	known[SourceVercel] = true
-	known[SourceHuggingFace] = true
-	known[SourceModelsDev] = true
-	known[SourceLiteLLM] = true
 
 	out := make([]string, 0, len(policy.Sources))
 	for _, s := range policy.Sources {
 		name := strings.TrimSpace(s)
-		if name == "" || !known[name] || slices.Contains(out, name) {
+		_, known := endpoints[name]
+		if name == "" || (!known && !slices.Contains(DefaultSources, name)) || slices.Contains(out, name) {
 			continue
 		}
 		out = append(out, name)

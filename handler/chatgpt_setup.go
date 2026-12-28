@@ -3,7 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
-	"strings"
+
 	"time"
 
 	"github.com/atopos31/llmio/common"
@@ -45,12 +45,8 @@ func SetupChatGPT(m *chatgpt.Manager) gin.HandlerFunc {
 			common.BadRequest(c, chatGPTSetupErrorMessage(err))
 			return
 		}
-		if req.AuthorizedAt == "" || len(req.AuthorizedAt) > 64 || req.AuthorizedAt != strings.TrimSpace(req.AuthorizedAt) {
-			common.BadRequest(c, "Invalid authorized_at")
-			return
-		}
 		authorizedAt, err := time.Parse(time.RFC3339Nano, req.AuthorizedAt)
-		if err != nil || authorizedAt.IsZero() {
+		if err != nil || len(req.AuthorizedAt) > 64 || authorizedAt.IsZero() {
 			common.BadRequest(c, "Invalid authorized_at")
 			return
 		}
@@ -70,26 +66,23 @@ func SetupChatGPT(m *chatgpt.Manager) gin.HandlerFunc {
 }
 
 func chatGPTSetupErrorMessage(err error) string {
-	switch {
-	case errors.Is(err, chatgpt.ErrUnavailable):
-		return "ChatGPT authorization or model is unavailable"
-	case errors.Is(err, service.ErrChatGPTInvalidUpstream):
-		return "Invalid upstream model"
-	case errors.Is(err, service.ErrChatGPTInvalidModel):
-		return "Invalid model name"
-	case errors.Is(err, service.ErrChatGPTInvalidDevice):
-		return "Invalid device name"
-	case errors.Is(err, service.ErrChatGPTProviderUnavailable):
-		return "ChatGPT provider is unavailable"
-	case errors.Is(err, service.ErrChatGPTRouteConflict):
-		return "Model conflicts with existing configuration"
-	case errors.Is(err, service.ErrChatGPTRouteDisabled):
-		return "Model route is disabled"
-	case errors.Is(err, service.ErrChatGPTRouteUnavailable):
-		return "Model route is not usable"
-	case errors.Is(err, service.ErrChatGPTKeyGeneration):
-		return "Failed to generate device key"
-	default:
-		return "Failed to set up ChatGPT device"
+	for _, failure := range []struct {
+		cause   error
+		message string
+	}{
+		{chatgpt.ErrUnavailable, "ChatGPT authorization or model is unavailable"},
+		{service.ErrChatGPTInvalidUpstream, "Invalid upstream model"},
+		{service.ErrChatGPTInvalidModel, "Invalid model name"},
+		{service.ErrChatGPTInvalidDevice, "Invalid device name"},
+		{service.ErrChatGPTProviderUnavailable, "ChatGPT provider is unavailable"},
+		{service.ErrChatGPTRouteConflict, "Model conflicts with existing configuration"},
+		{service.ErrChatGPTRouteDisabled, "Model route is disabled"},
+		{service.ErrChatGPTRouteUnavailable, "Model route is not usable"},
+		{service.ErrChatGPTKeyGeneration, "Failed to generate device key"},
+	} {
+		if errors.Is(err, failure.cause) {
+			return failure.message
+		}
 	}
+	return "Failed to set up ChatGPT device"
 }

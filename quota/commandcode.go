@@ -2,6 +2,7 @@ package quota
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -13,22 +14,6 @@ import (
 //	GET {base}/alpha/billing/credits        必需：三档窗口的已用量与剩余月度额度
 //	GET {base}/alpha/billing/subscriptions  可选：套餐名、月度上限的依据与计费周期
 //
-// 为什么内置适配器要打两个端点：cc-switch 的自定义用量查询只允许一次请求，
-// 社区里那两个脚本（usage-credits.js / usage-subscription.js）因此只能二选一——
-// 要么知道 5 小时/周各用了多少，要么只知道套餐名与周期。内置适配器不受这个
-// 限制：一次刷新连着打两个端点，三档已用量、月度总额度、周期结束时间就能
-// 落在同一张卡上。
-//
-// credits 返回（实测节选）：
-//
-//	{
-//	  credits: { monthlyCredits: 69.7968, purchasedCredits: 0, freeCredits: 0,
-//	             belowThreshold: false, creditThreshold: 0 },
-//	  windowLimits: {
-//	    limited: true,
-//	    fiveHour: { used: 0.2032, cap: 14, exceeded: false, resetAt: 1792494834039 },
-//	    weekly:   { used: 0.2032, cap: 35, exceeded: false, resetAt: 1793081634039 } } }
-//
 // 两处容易读错的地方：
 //
 //   - credits.monthlyCredits 是**剩余**月度额度，不是上限；上限只能由订阅的
@@ -36,18 +21,11 @@ import (
 //   - windowLimits 里 used / cap 都是「已用 / 总量」，resetAt 是毫秒 epoch；
 //     实测 5h cap = 月额度/5、weekly cap = 月额度/2（GOAT 70 → 14 / 35），
 //     与套餐额度自洽，因此不需要再拿月额度去校正。
-//
-// subscriptions 返回（实测节选）：
-//
-//	{ success: true, data: { planId: "individual-goat", status: "active",
-//	    currentPeriodStart: "2026-10-20T06:05:41.000Z",
-//	    currentPeriodEnd:   "2026-11-20T06:05:41.000Z", cancelAtPeriodEnd: false } }
 
 const (
 	commandCodeCreditsPath       = "/alpha/billing/credits"
 	commandCodeSubscriptionsPath = "/alpha/billing/subscriptions"
-	// commandCodeDefaultTimeout 与注册表里该适配器的默认超时保持一致。
-	commandCodeDefaultTimeout = 20 * time.Second
+	commandCodeUsageFormat       = "{used:2} / {total:2} CREDITS"
 )
 
 // commandCodePlanCredits 各套餐的月度额度上限（credits）。
@@ -65,17 +43,15 @@ var commandCodePlanCredits = map[string]float64{
 	"teams-pro":           40,
 }
 
-// commandCodeWindowMeta 两档滚动窗口的展示元信息。顺序固定 5 小时 → 每周。
-//
-// 月度那档不在这里：它的总量来自订阅端点而不是 windowLimits，
-// 见 commandCodeMonthlyRow。
-var commandCodeWindowMeta = []struct {
-	Key    string
-	Label  string
-	Window Window
-}{
-	{"fiveHour", "5 小时限额", Window5h},
-	{"weekly", "每周限额", WindowWeek},
+func commandCodeMeter(fields map[string]any) meterReading {
+	// 上游可能提前判满，应优先于按百分比推导的状态。
+	exceeded, _ := fields["exceeded"].(bool)
+	return meterReading{
+		used:     toFloat(fields["used"]),
+		total:    toFloat(fields["cap"]),
+		resetAt:  fields["resetAt"],
+		exceeded: exceeded,
+	}
 }
 
 // commandCodePlan 是从订阅端点读出来的套餐信息。
@@ -92,26 +68,15 @@ type commandCodePlan struct {
 }
 
 // runCommandCode 执行 Command Code 取数。
-func runCommandCode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" {
+func runCommandCode(cfg BuiltinConfig, _ *http.Client) (*HTTPAdapterResult, error) {
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("缺少 API Key：Command Code 的用量接口用 Bearer 鉴权，" +
 			"请在该数据源的 apiKey 里填入 Command Code 的 API Key")
 	}
 
-	timeout := commandCodeDefaultTimeout
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
-	if timeout < time.Second {
-		timeout = time.Second
-	}
-
-	creditsPath := cfg.Path
-	if creditsPath == "" {
-		creditsPath = commandCodeCreditsPath
-	}
-	creditsRaw, err := fetchJSON(joinURL(base, creditsPath, cfg.Query), apiKey, cfg.Headers, timeout, nil)
+	client := &http.Client{Timeout: max(time.Second, httpTimeout(cfg.TimeoutMs, DefaultHTTPTimeout))}
+	creditsRaw, err := cfg.fetchJSON(client)
 	if err != nil {
 		return nil, fmt.Errorf("取 credits 失败: %w%s", err, commandCodeStatusHint(err.Error()))
 	}
@@ -122,24 +87,20 @@ func runCommandCode(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) 
 
 	// 订阅端点只用来补「月度上限」与「周期结束」，失败不致命：少了它，
 	// 5 小时/每周照常显示，月度那行退化为只显示剩余额度。
-	plan := commandCodePlan{}
-	subsRaw, subsErr := fetchJSON(joinURL(base, commandCodeSubscriptionsPath, nil), apiKey, cfg.Headers, timeout, nil)
-	if subsErr == nil {
-		plan = commandCodeParseSubscription(subsRaw)
+	raw := map[string]any{"credits": credits}
+	var plan commandCodePlan
+	cfg.Path, cfg.Query = commandCodeSubscriptionsPath, nil
+	if subs, err := cfg.fetchJSON(client); err != nil {
+		raw["subscriptionsError"] = err.Error()
+	} else {
+		raw["subscriptions"] = subs
+		plan = commandCodeParseSubscription(subs)
 	}
-
 	items, err := commandCodeBuildItems(credits, plan)
 	if err != nil {
 		return nil, err
 	}
-
-	raw := map[string]any{"credits": credits, "meta": commandCodeMeta(plan)}
-	if subsErr != nil {
-		// 失败原因留在试跑面板里，别让「月度上限缺失」看起来像上游没给
-		raw["subscriptionsError"] = subsErr.Error()
-	} else {
-		raw["subscriptions"] = subsRaw
-	}
+	raw["meta"] = commandCodeMeta(plan)
 	return &HTTPAdapterResult{Items: items, Raw: raw}, nil
 }
 
@@ -165,22 +126,14 @@ func commandCodeStatusHint(msg string) string {
 //
 // 结构不符时返回零值：调用方按「上限未知」处理，仍能出数。
 func commandCodeParseSubscription(data any) commandCodePlan {
-	out := commandCodePlan{}
-	root, ok := data.(map[string]any)
-	if !ok {
-		return out
-	}
-	d, ok := root["data"].(map[string]any)
-	if !ok {
-		return out
-	}
+	root, _ := data.(map[string]any)
+	d, _ := root["data"].(map[string]any)
+	var out commandCodePlan
 	out.ID = toStr(d["planId"])
 	out.Status = toStr(d["status"])
 	out.PeriodStart = d["currentPeriodStart"]
 	out.PeriodEnd = d["currentPeriodEnd"]
-	if b, ok := d["cancelAtPeriodEnd"].(bool); ok {
-		out.CancelAtPeriod = b
-	}
+	out.CancelAtPeriod, _ = d["cancelAtPeriodEnd"].(bool)
 	if monthly, ok := commandCodePlanCredits[out.ID]; ok && monthly > 0 {
 		out.MonthlyCap = monthly
 		out.CapKnown = true
@@ -219,42 +172,11 @@ func commandCodeMeta(plan commandCodePlan) map[string]any {
 // 三行：5 小时限额、每周限额、每月额度。前两行的总量由 windowLimits 直接给出；
 // 月度那行的总量来自订阅的 planId（认不出时只显示剩余额度）。
 func commandCodeBuildItems(credits map[string]any, plan commandCodePlan) ([]map[string]any, error) {
-	out := []map[string]any{}
-
 	windows, _ := credits["windowLimits"].(map[string]any)
-	for _, meta := range commandCodeWindowMeta {
-		w, ok := windows[meta.Key].(map[string]any)
-		if !ok {
-			continue
-		}
-		used := toFloat(w["used"])
-		total := toFloat(w["cap"])
-		if used == nil && total == nil {
-			continue
-		}
-		row := map[string]any{
-			"id":      meta.Key,
-			"label":   meta.Label,
-			"unit":    string(UnitCredits),
-			"window":  string(meta.Window),
-			"format":  "{used:2} / {total:2} CREDITS",
-			"resetAt": w["resetAt"],
-		}
-		// exceeded 是上游自己的判定，比按百分比猜更准（额度可能提前判满）
-		if exceeded, _ := w["exceeded"].(bool); exceeded {
-			row["status"] = string(StatusExhausted)
-		}
-		// 必须写**解引用后的 float64**：契约的 toFloat 只认数值本体，
-		// 放 *float64 进去会被当成不可识别的类型，整条被丢弃。
-		if used != nil {
-			row["used"] = *used
-		}
-		if total != nil {
-			row["total"] = *total
-		}
-		out = append(out, row)
-	}
-
+	out := meterRows[string](
+		windows, []string{"fiveHour", "weekly"},
+		UnitCredits, commandCodeUsageFormat, commandCodeMeter,
+	)
 	if row := commandCodeMonthlyRow(credits, plan); row != nil {
 		out = append(out, row)
 	}
@@ -272,9 +194,6 @@ func commandCodeBuildItems(credits map[string]any, plan commandCodePlan) ([]map[
 // 看起来像真的。
 func commandCodeMonthlyRow(credits map[string]any, plan commandCodePlan) map[string]any {
 	bag, _ := credits["credits"].(map[string]any)
-	if bag == nil {
-		return nil
-	}
 	remaining := toFloat(bag["monthlyCredits"])
 	if remaining == nil {
 		return nil
@@ -314,7 +233,7 @@ func commandCodeMonthlyRow(credits map[string]any, plan commandCodePlan) map[str
 		}
 		row["used"] = used
 		row["total"] = plan.MonthlyCap
-		row["format"] = "{used:2} / {total:2} CREDITS"
+		row["format"] = commandCodeUsageFormat
 	} else {
 		row["remaining"] = *remaining
 		row["format"] = "{remaining:2} CREDITS"

@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
@@ -47,9 +46,7 @@ func seedRoute(ctx context.Context, t *testing.T, modelName, providerName, provi
 }
 
 func TestModelRouteCache(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "route-cache.db"))
-	InvalidateModelRouteCache()
-	t.Cleanup(InvalidateModelRouteCache)
+	setupBalanceTestDB(t)
 	ctx := context.Background()
 
 	seedRoute(ctx, t, "gpt-cache", "p-cache", "upstream-cache", true)
@@ -93,9 +90,7 @@ func TestModelRouteCache(t *testing.T) {
 }
 
 func TestModelRouteCacheKeyIsolation(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "route-cache-isolation.db"))
-	InvalidateModelRouteCache()
-	t.Cleanup(InvalidateModelRouteCache)
+	setupBalanceTestDB(t)
 	ctx := context.Background()
 
 	seedRoute(ctx, t, "gpt-iso", "p-iso", "upstream-tc", true)
@@ -175,9 +170,7 @@ func TestModelRouteCacheKeyIsolation(t *testing.T) {
 }
 
 func TestModelRouteCacheNotFound(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "route-cache-notfound.db"))
-	InvalidateModelRouteCache()
-	t.Cleanup(InvalidateModelRouteCache)
+	setupBalanceTestDB(t)
 	ctx := context.Background()
 
 	before := Before{Model: "gpt-missing"}
@@ -190,9 +183,7 @@ func TestModelRouteCacheNotFound(t *testing.T) {
 	}
 	// 每次未命中都各落一条失败日志，行为与加缓存前一致。
 	// 失败日志现在是异步落库，先等队列排空再查。
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("等待失败日志落库: %v", err)
-	}
+	requireNoError(t, flushTestLogs(t.Context()))
 	failed, err := gorm.G[models.ChatLog](models.DB).Where("name = ?", "gpt-missing").Count(ctx, "id")
 	if err != nil {
 		t.Fatalf("Count: %v", err)
@@ -216,9 +207,7 @@ func TestModelRouteCacheNotFound(t *testing.T) {
 // 深拷贝契约：缓存母本绝不能被消费方写穿。Lottery balancer 会按引用持有 WeightItems
 // 并在转发路径上 Delete/Reduce，这里模拟该行为，确认拷贝件被改写后母本与缓存不受影响。
 func TestModelRouteCacheDeepCopy(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "route-cache-copy.db"))
-	InvalidateModelRouteCache()
-	t.Cleanup(InvalidateModelRouteCache)
+	setupBalanceTestDB(t)
 	ctx := context.Background()
 
 	seedRoute(ctx, t, "gpt-copy", "p-copy", "upstream-copy", true)

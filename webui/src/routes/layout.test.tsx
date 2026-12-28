@@ -95,6 +95,17 @@ it("keeps navigation open when Escape dismisses the language picker, then closes
   await waitFor(() => expect(drawer).not.toBeInTheDocument())
 })
 
+it.each(["", new Error("版本不可用")])("版本为空或请求失败时沿用 dev：%s", async (result) => {
+  if (result instanceof Error) mockedApi.getVersion.mockRejectedValueOnce(result)
+  else mockedApi.getVersion.mockResolvedValueOnce(result)
+  const user = await renderLayout(false)
+  await user.click(screen.getByRole("button", { name: "Collapse Menu" }))
+
+  expect(screen.getByRole("button", { name: "dev" })).toBeInTheDocument()
+  expect(mockedApi.getVersion).toHaveBeenCalledTimes(1)
+  expect(mockedApi.checkLatestRelease).not.toHaveBeenCalled()
+})
+
 it.each(["dev", "sha-0123456789ab"])(
   "版本 %s 不请求更新检查，也不显示新版本提示",
   async (version) => {
@@ -127,6 +138,8 @@ it("只有查到 Fork 仓库中真正更新的正式版本才提示", async () =
 
   await user.click(screen.getByRole("button", { name: /v0.10.4-enoch\.9/ }))
   expect(await screen.findByText("New Version Available: v0.10.4-enoch.10")).toBeInTheDocument()
+  expect(mockedApi.getVersion).toHaveBeenCalledTimes(1)
+  expect(mockedApi.checkLatestRelease).toHaveBeenCalledTimes(1)
 })
 
 it.each([

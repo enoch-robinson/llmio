@@ -7,10 +7,9 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestTrustedGapDestinationBinding(t *testing.T) {
@@ -43,6 +42,14 @@ func TestTrustedGapInvalidFormat(t *testing.T) {
 	}
 }
 
+func TestPrivacyStoredDisplayOptions(t *testing.T) {
+	const raw = `{"policies":[{"name":"test","mode":"enforce","secrets":true,"retention":"sanitized","rules":[{"kind":"PROJECT","word":"example"}],"omit_names":true,"ner":"required","threshold":0.8,"unchecked_domains":["local"]}],"retention_days":30}`
+	cfg, err := decodePolicy([]byte(domainPolicyPrefix + raw))
+	if err != nil || !cfg.Policies[0].Secrets || cfg.Policies[0].Mode != "enforce" || len(cfg.Policies[0].UncheckedDomains) != 1 || cfg.Policies[0].UncheckedDomains[0] != "local" {
+		t.Fatal("lost active policy when reading retired options", err)
+	}
+}
+
 func TestTrustedGapRevisionCompatibility(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "key")
@@ -50,15 +57,7 @@ func TestTrustedGapRevisionCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("LLMIO_PRIVACY_KEY_FILE", key)
-	db, err := gorm.Open(sqlite.Open(filepath.Join(dir, "revisions.db")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	db := testdb.Open(t, filepath.Join(dir, "revisions.db"))
 	if err := db.AutoMigrate(&models.PrivacyRevision{}, &models.Config{}, &models.Provider{}); err != nil {
 		t.Fatal(err)
 	}

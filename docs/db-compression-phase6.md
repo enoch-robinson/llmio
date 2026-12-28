@@ -37,9 +37,8 @@ var chatIOColumns = [colCount]string{"input", "of_string", "of_string_array"}
 
 候选判据当时写的是 `length(input) > 0`，于是 **NUL 打头的行被判成空而漏出候选集**——
 SQLite 的 `length()` 对 TEXT 数到第一个 NUL 为止，而帧 magic 的首字节恰好是 `\x00`。
-当时的修法是全部改成 `length(CAST(列 AS BLOB)) > 0`，并留了一条回归用例
-（`TestLogCompress_NulLeadingBodyIsStillACandidate`，现在仍然留着，判据换成
-`typeof` 之后它照样成立）。
+当时的修法是全部改成 `length(CAST(列 AS BLOB)) > 0`。现在
+`TestLogCompress_DecompressRoundTrip` 用 NUL 开头的正文验证 `typeof` 判据和逐字节往返。
 
 那个修法是对的，但它把成本带进来了：`length(CAST(...))` 要**把载荷读出来**。
 真机上一次 4.24 秒的长读就足以把整站打成 500，根因与破法见第八节。

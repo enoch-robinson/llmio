@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"slices"
-	"strconv"
+
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +13,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
@@ -31,12 +29,10 @@ func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
 		seedOpenCodeRoute(t, m.ID, seedOpenCodeProvider(t, name, style).ID, "internal-only", true)
 	}
 	for _, mode := range []string{"chat", "responses"} {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
 		ctx := context.WithValue(context.Background(), consts.ContextKeyAllowAllModel, false)
 		ctx = context.WithValue(ctx, consts.ContextKeyAllowModels, []string{"chat", "responses"})
-		c.Request = httptest.NewRequestWithContext(ctx, "GET", "/?endpoints=responses", nil)
-		OpenCodeDiscovery(mode == "responses")(c)
+		req := httptest.NewRequestWithContext(ctx, "GET", "/?endpoints=responses", nil)
+		w := callHandler(OpenCodeDiscovery(mode == "responses"), req)
 		var result struct {
 			Data []struct {
 				Name string `json:"model_name"`
@@ -54,65 +50,41 @@ func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
 		}
 	}
 	key := seedOpenCodeAuthKey(t, "preview", "preview-secret", true, nil, false, []string{"chat", "responses"})
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Params = gin.Params{{Key: "id", Value: uintString(key.ID)}}
-	c.Request = httptest.NewRequest("GET", "/?details=1", nil)
-	GetOpenCodeModels(c)
+	req := httptest.NewRequest("GET", "/?details=1", nil)
+	w := callHandler(GetOpenCodeModels, req, idParam(uintString(key.ID)))
 	var preview struct {
-		Data struct {
-			Metadata map[string]map[string]struct {
-				Efforts []string `json:"efforts"`
-				Tools   bool     `json:"tools"`
-			} `json:"metadata"`
-		} `json:"data"`
+		Metadata map[string]map[string]struct {
+			Efforts []string `json:"efforts"`
+			Tools   bool     `json:"tools"`
+		} `json:"metadata"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil ||
-		strings.Contains(w.Body.String(), "hidden") || strings.Contains(w.Body.String(), "secret") ||
+	checkEnvelope(t, "OpenCode preview", w, 200, 200, &preview)
+	if strings.Contains(w.Body.String(), "hidden") || strings.Contains(w.Body.String(), "secret") ||
 		strings.Contains(w.Body.String(), "internal-only") {
 		t.Fatalf("unsafe or invalid preview: %s", w.Body.String())
 	}
 	for _, mode := range []string{"chat", "responses"} {
-		details := preview.Data.Metadata[mode]
+		details := preview.Metadata[mode]
 		if len(details) != 1 || !details[mode].Tools || !slices.Equal(details[mode].Efforts, []string{"low", "high"}) {
 			t.Fatalf("wrong preview for %s: %s", mode, w.Body.String())
 		}
 	}
 }
 
-type openCodeModelsResponse struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    struct {
-		Responses []string `json:"responses"`
-		Chat      []string `json:"chat"`
-	} `json:"data"`
+type openCodeModels struct {
+	Responses []string `json:"responses"`
+	Chat      []string `json:"chat"`
 }
 
 func setupOpenCodeModelsDB(t *testing.T) {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/opencode-models.db"), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.AutoMigrate(
+	setupHandlerDB(t,
 		&models.Provider{},
 		&models.Model{},
 		&models.ModelWithProvider{},
 		&models.AuthKey{},
 		&models.Config{},
-	); err != nil {
-		t.Fatal(err)
-	}
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prev
-		sqlDB, err := db.DB()
-		if err == nil {
-			sqlDB.Close()
-		}
-	})
+	)
 }
 
 func seedOpenCodeProvider(t *testing.T, name, typ string) models.Provider {
@@ -122,9 +94,7 @@ func seedOpenCodeProvider(t *testing.T, name, typ string) models.Provider {
 		Type:   typ,
 		Config: `{"base_url":"https://upstream.example.com/v1"}`,
 	}
-	if err := models.DB.Create(&provider).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &provider)
 	return provider
 }
 
@@ -137,9 +107,7 @@ func seedOpenCodeModel(t *testing.T, name string, order int) models.Model {
 		Strategy:     consts.BalancerDefault,
 		DisplayOrder: order,
 	}
-	if err := models.DB.Create(&model).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &model)
 	return model
 }
 
@@ -150,33 +118,21 @@ func seedOpenCodeRoute(t *testing.T, modelID, providerID uint, providerModel str
 		ProviderID:    providerID,
 		ProviderModel: providerModel,
 		Status:        new(enabled),
+		Weight:        1,
 		ToolCall:      new(true),
 	}
-	if err := models.DB.Create(&route).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &route)
 	return route
 }
 
-func requestCatalog(t *testing.T, id string, handler gin.HandlerFunc, response any) *httptest.ResponseRecorder {
+func requestCatalog(t *testing.T, id string, handler gin.HandlerFunc, code int, data any) string {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Params = gin.Params{{Key: "id", Value: id}}
-	c.Request = httptest.NewRequest("GET", "/api/models/opencode/"+id, nil)
-	handler(c)
-	if err := json.Unmarshal(w.Body.Bytes(), response); err != nil {
-		t.Fatalf("decode response: %v; body=%s", err, w.Body.String())
+	req := httptest.NewRequest("GET", "/api/models/opencode/"+id, nil)
+	w := callHandler(handler, req, idParam(id))
+	if strings.Contains(w.Body.String(), "sk-") || w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("catalog for id=%s: secret returned or unsafe Cache-Control %q", id, w.Header().Get("Cache-Control"))
 	}
-	return w
-}
-
-func requestOpenCodeModels(t *testing.T, id string) (*httptest.ResponseRecorder, openCodeModelsResponse) {
-	t.Helper()
-	var resp openCodeModelsResponse
-	w := requestCatalog(t, id, GetOpenCodeModels, &resp)
-	return w, resp
+	return checkEnvelope(t, req.RequestURI, w, 200, code, data)
 }
 
 func sortedNames(values []string) []string {
@@ -216,37 +172,34 @@ func TestGetOpenCodeModelsUsesKeyAuthorizationAndProtocolDiscovery(t *testing.T)
 	seedOpenCodeRoute(t, offboarded.ID, deletedProvider.ID, "chat", true)
 	seedOpenCodeRoute(t, mixed.ID, chatgpt.ID, "plan", true)
 	seedOpenCodeRoute(t, mixed.ID, openai.ID, "chat", true)
+	invalid := []models.ModelWithProvider{
+		{ModelID: chatOnly.ID, ProviderID: responses.ID, Status: new(true), Weight: 0},
+		{ModelID: responsesOnly.ID, ProviderID: openai.ID, Status: new(true), Weight: -1, Backup: new(true)},
+	}
+	insertFixture(t, &invalid)
 
 	allowAll := seedOpenCodeAuthKey(t, "all-models", "sk-secret-allow-all", true, nil, true, nil)
-	_, allResp := requestOpenCodeModels(t, uintString(allowAll.ID))
-	if allResp.Code != 200 {
-		t.Fatalf("allow-all key should succeed, code=%d msg=%s", allResp.Code, allResp.Message)
-	}
-	if got, want := sortedNames(allResp.Data.Responses), []string{"responses-only", "shared"}; !slices.Equal(got, want) {
+	var allResp openCodeModels
+	requestCatalog(t, uintString(allowAll.ID), GetOpenCodeModels, 200, &allResp)
+	if got, want := sortedNames(allResp.Responses), []string{"responses-only", "shared"}; !slices.Equal(got, want) {
 		t.Fatalf("responses models = %v, want %v", got, want)
 	}
-	if got, want := sortedNames(allResp.Data.Chat), []string{"chat-only", "mixed-subscription", "shared"}; !slices.Equal(got, want) {
+	if got, want := sortedNames(allResp.Chat), []string{"chat-only", "mixed-subscription", "shared"}; !slices.Equal(got, want) {
 		t.Fatalf("chat models = %v, want %v", got, want)
 	}
 
 	restricted := seedOpenCodeAuthKey(t, "device", "sk-secret-device", true, nil, false, []string{
 		"chat-only", "responses-only", "disabled-assoc", "deleted-assoc", "deleted-provider", "mixed-subscription",
 	})
-	w, restrictedResp := requestOpenCodeModels(t, uintString(restricted.ID))
-	if restrictedResp.Code != 200 {
-		t.Fatalf("restricted key should succeed, code=%d msg=%s", restrictedResp.Code, restrictedResp.Message)
-	}
-	if got, want := sortedNames(restrictedResp.Data.Responses), []string{"responses-only"}; !slices.Equal(got, want) {
+	var restrictedResp openCodeModels
+	requestCatalog(t, uintString(restricted.ID), GetOpenCodeModels, 200, &restrictedResp)
+	if got, want := sortedNames(restrictedResp.Responses), []string{"responses-only"}; !slices.Equal(got, want) {
 		t.Fatalf("restricted responses models = %v, want %v", got, want)
 	}
-	if got, want := sortedNames(restrictedResp.Data.Chat), []string{"chat-only", "mixed-subscription"}; !slices.Equal(got, want) {
+	if got, want := sortedNames(restrictedResp.Chat), []string{"chat-only", "mixed-subscription"}; !slices.Equal(got, want) {
 		t.Fatalf("restricted chat models = %v, want %v", got, want)
 	}
-	for _, secret := range []string{"sk-secret-allow-all", "sk-secret-device"} {
-		if strings.Contains(w.Body.String(), secret) {
-			t.Fatalf("response must not include auth key secret: %s", w.Body.String())
-		}
-	}
+
 }
 
 func TestGetOpenCodeModelsRejectsUnavailableKeys(t *testing.T) {
@@ -262,29 +215,21 @@ func TestGetOpenCodeModelsRejectsUnavailableKeys(t *testing.T) {
 	cases := []struct {
 		name    string
 		id      string
+		code    int
 		wantMsg string
 	}{
-		{"disabled", uintString(disabled.ID), "disabled"},
-		{"expired", uintString(expired.ID), "expired"},
-		{"missing", "99999", "not found"},
-		{"invalid id", "abc", "Invalid ID"},
+		{"disabled", uintString(disabled.ID), 400, "disabled"},
+		{"expired", uintString(expired.ID), 400, "expired"},
+		{"missing", "99999", 404, "not found"},
+		{"invalid id", "abc", 400, "Invalid ID"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var quickstart openCodeModelsResponse
-			q := requestCatalog(t, tc.id, GetQuickstartModels, &quickstart)
-			w, resp := requestOpenCodeModels(t, tc.id)
-			if quickstart.Code != resp.Code || quickstart.Message != resp.Message || strings.Contains(q.Body.String(), "sk-") {
-				t.Fatal("quickstart must reject the same unavailable keys without returning secrets")
-			}
-			if resp.Code == 200 {
-				t.Fatalf("expected rejection, body=%s", w.Body.String())
-			}
-			if !strings.Contains(strings.ToLower(resp.Message), strings.ToLower(tc.wantMsg)) {
-				t.Fatalf("message = %q, want substring %q", resp.Message, tc.wantMsg)
-			}
-			if strings.Contains(w.Body.String(), "sk-") {
-				t.Fatalf("rejection must not leak secret: %s", w.Body.String())
+			var quickstart, openCode openCodeModels
+			quickMsg := requestCatalog(t, tc.id, GetQuickstartModels, tc.code, &quickstart)
+			msg := requestCatalog(t, tc.id, GetOpenCodeModels, tc.code, &openCode)
+			if quickMsg != msg || !strings.Contains(strings.ToLower(msg), strings.ToLower(tc.wantMsg)) {
+				t.Fatalf("quickstart = %q, opencode = %q, want identical messages containing %q", quickMsg, msg, tc.wantMsg)
 			}
 		})
 	}
@@ -301,14 +246,9 @@ func TestGetQuickstartModels(t *testing.T) {
 	all := seedOpenCodeAuthKey(t, "all", "sk-all", true, nil, true, nil)
 	device := seedOpenCodeAuthKey(t, "device", "sk-device", true, nil, false, []string{consts.StyleOpenAI})
 	for _, key := range []models.AuthKey{all, device} {
-		var resp struct {
-			Code int
-			Data map[string][]string
-		}
-		w := requestCatalog(t, uintString(key.ID), GetQuickstartModels, &resp)
-		if resp.Code != 200 || len(resp.Data) != 5 || strings.Contains(w.Body.String(), "sk-") || w.Header().Get("Cache-Control") != "private, no-store" {
-			t.Fatalf("unexpected catalog for %s", key.Name)
-		}
+		var data map[string][]string
+		requestCatalog(t, uintString(key.ID), GetQuickstartModels, 200, &data)
+		checkHandlerValue(t, key.Name+" formats", len(data), 5)
 		for format, want := range map[string][]string{
 			"openai-completions": {consts.StyleOpenAI, consts.StyleAnthropic},
 			"openai-responses":   {consts.StyleOpenAIRes},
@@ -319,7 +259,7 @@ func TestGetQuickstartModels(t *testing.T) {
 			if key.ID == device.ID {
 				want = slices.DeleteFunc(want, func(s string) bool { return s != consts.StyleOpenAI })
 			}
-			if got := resp.Data[format]; got == nil || !slices.Equal(got, want) {
+			if got := data[format]; got == nil || !slices.Equal(got, want) {
 				t.Errorf("%s %s: got %v, want %v", key.Name, format, got, want)
 			}
 		}
@@ -337,12 +277,6 @@ func seedOpenCodeAuthKey(t *testing.T, name, key string, status bool, expiresAt 
 		Models:    allowed,
 		ExpiresAt: expiresAt,
 	}
-	if err := models.DB.Create(&authKey).Error; err != nil {
-		t.Fatal(err)
-	}
+	insertFixture(t, &authKey)
 	return authKey
-}
-
-func uintString(v uint) string {
-	return strconv.FormatUint(uint64(v), 10)
 }

@@ -93,11 +93,9 @@ type ScriptResponse struct {
 
 // ScriptResult 是父进程侧的脚本执行结果。
 type ScriptResult struct {
-	// Value 是最终拿到的原始值：优先 output()，否则从日志里提取。
+	// Value 是脚本通过 output() 提交的原始值。
 	Value any
-	// Source 说明值是怎么来的，供排查用。
-	Source string
-	Logs   []string
+	Logs  []string
 	// Truncated 表示日志或输出被截断。
 	Truncated bool
 	Duration  time.Duration
@@ -189,24 +187,10 @@ func interpretSubprocessResult(stdoutRaw []byte, stderrText string, runErr error
 
 	res := &ScriptResult{Logs: resp.Logs, Truncated: resp.Truncated, Duration: elapsed}
 
-	// 优先显式 output()；没有再退回原来的"从日志里找 JSON"，
-	// 以兼容现存脚本的 console.log(JSON.stringify(x)) 写法
-	if len(resp.Output) > 0 && string(resp.Output) != "null" {
-		var v any
-		if err := json.Unmarshal(resp.Output, &v); err == nil {
-			res.Value = v
-			res.Source = "output()"
-			return res, nil
-		}
+	if len(resp.Output) == 0 || string(resp.Output) == "null" {
+		return res, fmt.Errorf("脚本没有产出可识别的余量数据，请用 output(...) 提交结果")
 	}
-	if v, ok := ExtractFromLogs(resp.Logs); ok {
-		res.Value = v
-		res.Source = "console 输出"
-		return res, nil
-	}
-
-	return res, fmt.Errorf("脚本没有产出可识别的余量数据：既未调用 output(...)，" +
-		"输出里也找不到 JSON。请用 output(...) 提交结果")
+	return res, json.Unmarshal(resp.Output, &res.Value)
 }
 
 func truncateForError(s string) string {

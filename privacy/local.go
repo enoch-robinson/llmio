@@ -75,7 +75,7 @@ func local(ctx context.Context, path string, data []byte, out any) error {
 }
 
 func (s *scanner) image(text string) (string, error) {
-	if s.recheck && s.plan.safeImages[text] {
+	if s.stage == forwardScan && s.plan.safeImages[text] {
 		return text, nil
 	}
 	select {
@@ -167,7 +167,7 @@ func (s *scanner) image(text string) (string, error) {
 			return "", Unavailable
 		}
 		for value := range literals {
-			if err := s.known(r.Text, value, "MIXED"); err != nil {
+			if err := s.known(r.Text, value, s.plan.copies[value]); err != nil {
 				return "", err
 			}
 		}
@@ -195,12 +195,9 @@ func (s *scanner) image(text string) (string, error) {
 
 // Health never sends a sample. Probe the actual listener rather than
 // reporting a leftover socket file as a healthy detector.
-func DetectorHealth(ctx context.Context) (ner, ocr bool) {
+func DetectorHealth(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	var h struct{ OCR bool }
-	if local(ctx, "health", []byte("{}"), &h) != nil {
-		return false, false
-	}
-	return false, h.OCR
+	return local(ctx, "health", []byte("{}"), &h) == nil && h.OCR
 }

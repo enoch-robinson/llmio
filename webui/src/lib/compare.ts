@@ -21,6 +21,9 @@
  * 若在此处排序，就会把"其实没命中"报成"命中"，那是主动误导。
  */
 
+/** 对比上限。与后端一次返回的详情体积、以及人眼能同时比较的条数都有关。 */
+export const MAX_COMPARE = 6
+
 /** 请求体里参与前缀比较的一段。 */
 export type PromptEntry = {
   /** 在请求体中的位置。顺序即 tools → system → messages。 */

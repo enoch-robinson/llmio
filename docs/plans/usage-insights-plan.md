@@ -484,8 +484,7 @@ Anthropic 侧有原生结构化输出后，O→A 的 `response_format: json_sche
 **零 schema 变更。**
 
 - 功能 A / B：`TrendPoint.Cost` 是 JSON 响应字段，不是列；不新增列 / 索引 /
-  `gorm` tag / `AutoMigrate` 目标。tokens 与价格列（`models/model.go:110-114`）
-  早在库里，stats 全量加载后内存累计（`LoadChatLogs`，扫描上限
+  `gorm` tag。tokens 与价格列已存在，`ComputeStats` 流式读取并累计（扫描上限
   `StatsScanLimit = 200_000`），不需要新索引。
 - 功能 C：只加代码与 `configs` 表**一行 KV**（运行时写入，非 schema；与
   `log_cleanup_policy` 同性质）。

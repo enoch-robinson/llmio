@@ -36,16 +36,24 @@ func benchOpenAIStream() []byte {
 
 // benchAnthropicStream 拼一条 Anthropic 的重 text_delta 流，开场与收尾事件齐全。
 func benchAnthropicStream() []byte {
-	delta := `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"` + benchDeltaText + `"}}`
+	return benchAnthropicText(
+		encodeSSE("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		encodeSSE("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":`+strconv.Itoa(benchDeltaChunks*len(benchDeltaText))+`}}`),
+	)
+}
+
+func benchAnthropicText(beforeStop ...string) []byte {
+	delta := encodeSSE("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"`+benchDeltaText+`"}}`)
 	var b strings.Builder
 	b.Grow((len(delta) + 64) * (benchDeltaChunks + 4))
 	b.WriteString(encodeSSE("message_start", `{"type":"message_start","message":{"id":"msg_bench","type":"message","role":"assistant","model":"bench-model","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}`))
 	b.WriteString(encodeSSE("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`))
-	for i := 0; i < benchDeltaChunks; i++ {
-		b.WriteString(encodeSSE("content_block_delta", delta))
+	for range benchDeltaChunks {
+		b.WriteString(delta)
 	}
-	b.WriteString(encodeSSE("content_block_stop", `{"type":"content_block_stop","index":0}`))
-	b.WriteString(encodeSSE("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":`+strconv.Itoa(benchDeltaChunks*len(benchDeltaText))+`}}`))
+	for _, event := range beforeStop {
+		b.WriteString(event)
+	}
 	b.WriteString(encodeSSE("message_stop", `{"type":"message_stop"}`))
 	return []byte(b.String())
 }
@@ -68,8 +76,7 @@ func drainBridged(b *testing.B, body io.Reader) {
 	}
 }
 
-// benchmarkBridged 走 BridgedBody 转发路径：上游按 4KB 分片（chunkedReader 与
-// BridgedBody 内部 4KB 缓冲对齐，模拟真实上游的读块大小）。
+// benchmarkBridged 走 BridgedBody 转发路径：模拟上游按 4 KiB 分片，不受内部读缓冲大小影响。
 func benchmarkBridged(b *testing.B, newStream func() Streamer, input []byte) {
 	b.Helper()
 	b.SetBytes(int64(len(input)))

@@ -93,6 +93,16 @@
     "no_data": "此時間範圍內沒有請求",
     "no_data_hint": "換一個時間範圍，或確認閘道是否已有流量"
   },
+  "guide": {
+    "title": "傳送第一個請求",
+    "next": "下一步",
+    "providers": "確認已新增上游供應商。已有供應商可直接設定模型。",
+    "models": "建立模型，並將它關聯到供應商的上游模型。",
+    "associate": "選擇現有模型，新增上游關聯。",
+    "auth_keys": "建立或啟用未過期的存取金鑰，授權它存取該模型。",
+    "quickstart": "選擇金鑰和 API 格式，查看可見模型。若找不到目標模型，請檢查金鑰授權，並確認上游關聯已啟用且支援該格式。",
+    "logs": "查看請求狀態。如果呼叫失敗，開啟日誌詳細資料查看錯誤訊息。"
+  },
   "error": {
     "load": "讀取統計失敗",
     "stale": "這次沒取到，下面是上一次的結果"
@@ -106,12 +116,6 @@
     "monthly_requests_desc": "最近 30 天處理的請求總數",
     "monthly_tokens": "本月 Tokens",
     "monthly_tokens_desc": "最近 30 天處理的 Tokens 總數"
-  },
-  "errors_legacy": {
-    "today_metrics": "取得今日指標失敗: {{message}}",
-    "total_metrics": "取得總指標失敗: {{message}}",
-    "model_counts": "取得模型呼叫統計失敗: {{message}}",
-    "project_counts": "取得專案呼叫統計失敗: {{message}}"
   },
   "view_logs": "查看對應日誌",
   "view_logs_blocked": "目前狀態篩選不含錯誤，無法轉到錯誤日誌",

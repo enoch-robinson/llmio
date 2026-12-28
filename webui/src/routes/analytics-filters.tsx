@@ -15,6 +15,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
   activeFilterCount,
+  FILTER_FIELDS,
   RANGE_PRESETS,
   type AnalyticsFilter,
   type CustomRangeError,
@@ -22,54 +23,11 @@ import {
 } from "@/lib/analytics"
 import { cn } from "@/lib/utils"
 
-// 组件本身是共享的（日志页也用同一个），这里只是按分析页的命名空间转发一次。
 export type { FilterOption }
 
 /** 各筛选维度的可选项集合。键名与 `AnalyticsFilter` 的字段一一对应。 */
-export interface FilterOptions {
-  provider: FilterOption[]
-  model: FilterOption[]
-  key: FilterOption[]
-  name: FilterOption[]
-  ua: FilterOption[]
-  status: FilterOption[]
-}
-
+export type FilterOptions = Record<keyof AnalyticsFilter, FilterOption[]>
 export type RangeKey = RangePreset
-
-/**
- * 一个筛选维度：把共享组件的三处文案接到分析页的命名空间上。
- *
- * 取值与切换都由调用方给（`FilterRow` 从 `filter` / `onToggle` 里取），
- * 这里只负责"用哪套词"。
- */
-function Dimension({
-  label,
-  options,
-  selected,
-  onToggle,
-}: {
-  label: string
-  options: FilterOption[]
-  selected: string[]
-  onToggle: (value: string) => void
-}) {
-  const { t } = useTranslation("analytics")
-  return (
-    <MultiSelectFilter
-      label={label}
-      options={options}
-      selected={selected}
-      onToggle={onToggle}
-      emptyText={t("filter.empty")}
-      ariaLabel={
-        selected.length > 0
-          ? t("filter.active", { label, count: selected.length })
-          : label
-      }
-    />
-  )
-}
 
 /**
  * 筛选行。
@@ -120,6 +78,18 @@ export function FilterRow({
   const { t } = useTranslation(["analytics", "common"])
   const activeCount = activeFilterCount(filter)
 
+  const rangeInput = (value: string, onChange: (value: string) => void, label: string) => (
+    <Input
+      type="datetime-local"
+      step={1}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      aria-label={label}
+      aria-invalid={customError !== null}
+      className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
+    />
+  )
+
   return (
     <PageHeader title={t("analytics:title")}>
       <ToggleGroup
@@ -135,14 +105,11 @@ export function FilterRow({
         // 而外壳是 overflow-hidden——不换行就会被静默裁掉，"近 30 天"够不着
         className="flex-wrap"
       >
-        {RANGE_PRESETS.map((p) => (
+        {[...RANGE_PRESETS, "custom"].map((p) => (
           <ToggleGroupItem key={p} value={p} size="sm" className="px-2.25">
             {t(`analytics:range.${p}` as never)}
           </ToggleGroupItem>
         ))}
-        <ToggleGroupItem value="custom" size="sm" className="px-2.25">
-          {t("analytics:range.custom")}
-        </ToggleGroupItem>
       </ToggleGroup>
 
       {/* 自定义范围只在选中时占位：常驻会白占掉两个控件的位置，而它多数时候是空的 */}
@@ -152,27 +119,11 @@ export function FilterRow({
               交互、跟系统时区一致，且不必为两个输入框引入新的依赖与焦点管理。
               宽度交给 `auto`（原生控件的固有宽度按语言/字号变），并 `shrink-0`
               不参与压缩——写死宽度会切掉右端的日历图标，而压缩它同样会切掉 */}
-          <Input
-            type="datetime-local"
-            step={1}
-            value={customFrom}
-            onChange={(e) => onCustomFrom(e.target.value)}
-            aria-label={t("analytics:range.custom_from")}
-            aria-invalid={customError !== null}
-            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
-          />
+          {rangeInput(customFrom, onCustomFrom, t("analytics:range.custom_from"))}
           <span className="text-xs text-muted-foreground" aria-hidden="true">
             –
           </span>
-          <Input
-            type="datetime-local"
-            step={1}
-            value={customTo}
-            onChange={(e) => onCustomTo(e.target.value)}
-            aria-label={t("analytics:range.custom_to")}
-            aria-invalid={customError !== null}
-            className="h-(--control-sm) w-auto max-w-full px-1.5 text-xs"
-          />
+          {rangeInput(customTo, onCustomTo, t("analytics:range.custom_to"))}
           {/* 非法时说明**不动数据**：正在编辑的半截输入不该把已有视图清空 */}
           {customError && (
             <span className="text-[11px] text-status-warning-ink">
@@ -200,42 +151,25 @@ export function FilterRow({
         </Select>
       )}
 
-      <Dimension
-        label={t("analytics:filter.provider")}
-        options={options.provider}
-        selected={filter.provider}
-        onToggle={(v) => onToggle("provider", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.model")}
-        options={options.model}
-        selected={filter.model}
-        onToggle={(v) => onToggle("model", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.key")}
-        options={options.key}
-        selected={filter.key}
-        onToggle={(v) => onToggle("key", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.name")}
-        options={options.name}
-        selected={filter.name}
-        onToggle={(v) => onToggle("name", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.ua")}
-        options={options.ua}
-        selected={filter.ua}
-        onToggle={(v) => onToggle("ua", v)}
-      />
-      <Dimension
-        label={t("analytics:filter.status")}
-        options={options.status}
-        selected={filter.status}
-        onToggle={(v) => onToggle("status", v)}
-      />
+      {FILTER_FIELDS.map((field) => {
+        const label = t(`analytics:filter.${field}`)
+        const selected = filter[field]
+        return (
+          <MultiSelectFilter
+            key={field}
+            label={label}
+            options={options[field]}
+            selected={selected}
+            onToggle={(value) => onToggle(field, value)}
+            emptyText={t("analytics:filter.empty")}
+            ariaLabel={
+              selected.length > 0
+                ? t("analytics:filter.active", { label, count: selected.length })
+                : label
+            }
+          />
+        )
+      })}
 
       {activeCount > 0 && (
         <Button

@@ -44,6 +44,22 @@ func failedField(key, value gjson.Result) bool {
 		key.Str == "status" && value.Str == "failed"
 }
 
+func validJSONObject(root gjson.Result) bool {
+	return root.IsObject() && gjson.Valid(root.Raw)
+}
+
+func validResponse(root gjson.Result, name string, check func(gjson.Result, string) bool) bool {
+	if check != nil && !check(root, name) {
+		return false
+	}
+	var failed bool
+	root.ForEach(func(key, value gjson.Result) bool {
+		failed = failedField(key, value)
+		return !failed
+	})
+	return !failed
+}
+
 // NewTranslator 返回两端之间的翻译器。两端相同、或有一端不认识时返回 false，意思是
 // **照原样转发**——同协议路径一个字节都不该动。
 func NewTranslator(client, upstream Protocol) (*Translator, bool) {
@@ -72,15 +88,7 @@ func (t *Translator) Request(raw []byte, opts Options) ([]byte, []Note, error) {
 func (t *Translator) Response(raw []byte) ([]byte, []Note, error) {
 	if t.StrictResponses {
 		root := gjson.ParseBytes(raw)
-		if !validJSONObject(root) || !utf8.Valid(raw) || t.CheckResponse != nil && !t.CheckResponse(root, "") {
-			return nil, nil, ErrInvalidResponse
-		}
-		var failed bool
-		root.ForEach(func(key, value gjson.Result) bool {
-			failed = failedField(key, value)
-			return !failed
-		})
-		if failed {
+		if !validJSONObject(root) || !utf8.Valid(raw) || !validResponse(root, "", t.CheckResponse) {
 			return nil, nil, ErrInvalidResponse
 		}
 	}

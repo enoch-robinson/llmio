@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
 
 	"github.com/atopos31/llmio/privacy"
+	"github.com/atopos31/llmio/service"
 )
 
 // Limit concurrent inspection/response working sets independently of the
@@ -62,14 +64,16 @@ func (l *privacyLease) release() {
 	}
 }
 
-// Charge space for input, a rewritten view, and a projection/bridge copy.
+// Charge space for input, a rewritten view, and a protocol bridge copy.
 // The 64 KiB floor covers small responses without another lock.
-func (a *inspection) reserve(input int) error {
+func (a *inspection) dispatch(ctx context.Context, input int) (context.Context, error) {
 	a.lease = protectedTraffic.acquire(a.plan.Key, 3*input+64<<10)
 	if a.lease == nil {
-		return privacy.Unavailable
+		return nil, privacy.Unavailable
 	}
-	return nil
+	var err error
+	ctx, a.cancel, err = service.DispatchContext(ctx, a.plan)
+	return ctx, err
 }
 
 type protectedReader struct {

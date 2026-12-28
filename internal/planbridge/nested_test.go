@@ -35,6 +35,19 @@ func TestNestedToolContainers(t *testing.T) {
 	}
 }
 
+func TestNestedFunctionFields(t *testing.T) {
+	raw := []byte(`{"input":[],"tools":[
+		{"name":"outer","description":"fallback","strict":true,"extra":null,
+		 "function":{"name":"inner","description":null,"strict":false,"ignored":true}},
+		{"type":"function","name":"flat","function":null,"parameters":null}],
+		"tool_choice":{"type":"function","function":{"name":"inner","strict":1},"extra":true}}`)
+	got := mustPrepareBody(t, raw, "m", false)
+	requireJSON(t, got["input"], `[{"type":"additional_tools","role":"developer","tools":[
+		{"type":"function","name":"inner","description":"fallback","strict":false,"extra":null},
+		{"type":"function","name":"flat","function":null,"parameters":null}]}]`)
+	requireJSON(t, got["tool_choice"], `{"type":"function","name":"inner"}`)
+}
+
 func TestNestedToolResults(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		template := `{"input":[{"type":"function_call_output","call_id":"c","output":[%s]}]}`

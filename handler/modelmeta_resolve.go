@@ -20,8 +20,7 @@ type ResolveModelMetadataRequest struct {
 
 func ResolveModelMetadata(c *gin.Context) {
 	var req ResolveModelMetadataRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindBody(c, &req) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)

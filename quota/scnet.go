@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -298,9 +299,9 @@ func hasScnetSessionCookie(jar http.CookieJar, u *url.URL) bool {
 //
 // 上游约定 { code: "0", data: ... }，code 非 0 表示业务失败（多半是会话失效）。
 func scnetAPIGet(client *http.Client, base, p string) (any, error) {
-	req, err := http.NewRequest(http.MethodGet, base+p, nil)
+	req, err := newRequest(http.MethodGet, base+p, nil)
 	if err != nil {
-		return nil, fmt.Errorf("构造请求失败: %w", err)
+		return nil, err
 	}
 	req.Header.Set("User-Agent", scnetUserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
@@ -312,8 +313,7 @@ func scnetAPIGet(client *http.Client, base, p string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("请求 %s 失败: %w", p, err)
 	}
-	defer res.Body.Close()
-	text, err := io.ReadAll(io.LimitReader(res.Body, maxHTTPBodyBytes+1))
+	text, err := readResponseBody(res)
 	if err != nil {
 		return nil, fmt.Errorf("读取 %s 响应失败: %w", p, err)
 	}
@@ -331,18 +331,15 @@ func scnetAPIGet(client *http.Client, base, p string) (any, error) {
 }
 
 // runSCNet 执行 scnet 取数。
-func runSCNet(cfg BuiltinConfig, base string) (*HTTPAdapterResult, error) {
+func runSCNet(cfg BuiltinConfig, _ *http.Client) (*HTTPAdapterResult, error) {
+	base := cfg.BaseURL
 	user := cfg.Env["SCNET_USER"]
 	pass := cfg.Env["SCNET_PASS"]
 	if user == "" || pass == "" {
 		return nil, fmt.Errorf("缺少账号或口令：请在数据源的 env 里配置 SCNET_USER 与 SCNET_PASS")
 	}
 
-	timeout := 45 * time.Second
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
-	client, err := newScnetClient(timeout)
+	client, err := newScnetClient(httpTimeout(cfg.TimeoutMs, 45*time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -391,25 +388,15 @@ func scnetWindowOf(def map[string]any) (Window, []map[string]any) {
 		return WindowNone, nil
 	}
 	first, _ := reqs[0].(map[string]any)
-	if first == nil {
-		return WindowNone, nil
-	}
 	unit := toStr(first["unit"])
 	if unit == "" {
 		return WindowNone, nil
 	}
 
 	windows := make([]map[string]any, 0, len(reqs))
-	for _, r := range reqs {
-		rm, ok := r.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, rm := range records(reqs) {
 		u := toStr(rm["unit"])
-		label := scnetWindowLabels[u]
-		if label == "" {
-			label = u
-		}
+		label := cmp.Or(scnetWindowLabels[u], u)
 		n := toFloat(rm["time"])
 		text := label
 		if n != nil && *n > 1 {
@@ -421,41 +408,26 @@ func scnetWindowOf(def map[string]any) (Window, []map[string]any) {
 	}
 
 	// hour → 5h：TokenPlan 的小时档实为 5 小时窗
-	switch unit {
-	case "month":
-		return WindowMonth, windows
-	case "week":
-		return WindowWeek, windows
-	case "hour":
+	if unit == "hour" {
 		return Window5h, windows
-	default:
-		return NormalizeWindow(unit), windows
 	}
+	return NormalizeWindow(unit), windows
 }
 
 // scnetBuildItems 把套餐记录与定义组装成契约行。
 func scnetBuildItems(plans, overview []any) []map[string]any {
 	defByKey := map[string]map[string]any{}
-	for _, o := range overview {
-		d, ok := o.(map[string]any)
-		if !ok {
-			continue
-		}
-		if k := toStr(d["code"]); k != "" {
-			defByKey[k] = d
-		}
-		if k := toStr(d["name"]); k != "" {
-			defByKey[k] = d
+	definitions := records(overview)
+	for _, def := range definitions {
+		for _, field := range []string{"code", "name"} {
+			if key := toStr(def[field]); key != "" {
+				defByKey[key] = def
+			}
 		}
 	}
 
 	out := []map[string]any{}
-	for i, p := range plans {
-		plan, ok := p.(map[string]any)
-		if !ok {
-			continue
-		}
-		// 只取启用中的套餐（原实现默认过滤 status !== 'enable'）
+	for i, plan := range records(plans) {
 		if toStr(plan["status"]) != "enable" {
 			continue
 		}
@@ -469,44 +441,24 @@ func scnetBuildItems(plans, overview []any) []map[string]any {
 			win, windows = scnetWindowOf(def)
 		}
 
-		id := toStr(plan["resourceAccountId"])
-		if id == "" {
-			id = fmt.Sprint(i)
-		}
-		label := toStr(plan["name"])
-		if label == "" {
-			label = "TokenPlan"
-		}
-
 		windowTexts := make([]string, 0, len(windows))
 		for _, w := range windows {
 			windowTexts = append(windowTexts, fmt.Sprintf("%s 上限 %s", toStr(w["text"]), toStr(w["limit"])))
 		}
 
 		models := []string{}
-		if def != nil {
-			for _, m := range strings.Split(toStr(def["models"]), ",") {
-				if m = strings.TrimSpace(m); m != "" {
-					models = append(models, m)
-				}
+		for model := range strings.SplitSeq(toStr(def["models"]), ",") {
+			if model = strings.TrimSpace(model); model != "" {
+				models = append(models, model)
 			}
-		}
-		modelsCapped := models
-		if len(modelsCapped) > 60 {
-			modelsCapped = modelsCapped[:60]
-		}
-
-		unit := toStr(plan["unit"])
-		if unit == "" {
-			unit = string(UnitCredits)
 		}
 
 		out = append(out, map[string]any{
-			"id":       "plan-" + id,
-			"label":    label,
+			"id":       "plan-" + cmp.Or(toStr(plan["resourceAccountId"]), fmt.Sprint(i)),
+			"label":    cmp.Or(toStr(plan["name"]), "TokenPlan"),
 			"used":     plan["usedAmount"],
 			"total":    plan["totalAmount"],
-			"unit":     unit,
+			"unit":     cmp.Or(toStr(plan["unit"]), string(UnitCredits)),
 			"window":   win,
 			"expireAt": plan["maxExpireTime"],
 			"extra": map[string]any{
@@ -518,49 +470,33 @@ func scnetBuildItems(plans, overview []any) []map[string]any {
 				"windows":           windows,
 				"windowText":        strings.Join(windowTexts, "、"),
 				"modelCount":        len(models),
-				"models":            modelsCapped,
+				"models":            models[:min(len(models), 60)],
 			},
 		})
 	}
 
 	// 套餐定义里有窗口、但账号没有任何套餐记录时，至少把限额结构报出来
-	if len(out) == 0 && len(overview) > 0 {
-		for _, o := range overview {
-			def, ok := o.(map[string]any)
-			if !ok {
-				continue
-			}
-			reqs, _ := def["request"].([]any)
-			for _, r := range reqs {
-				rm, ok := r.(map[string]any)
-				if !ok {
-					continue
-				}
-				u := toStr(rm["unit"])
-				label := scnetWindowLabels[u]
-				if label == "" {
-					label = u
-				}
-				n := toStr(rm["time"])
-				if n == "" {
-					n = "1"
-				}
-				name := toStr(def["name"])
-				if name == "" {
-					name = "TokenPlan"
-				}
-				out = append(out, map[string]any{
-					"id":     fmt.Sprintf("def-%s-%s-%s", toStr(def["code"]), u, toStr(rm["time"])),
-					"label":  fmt.Sprintf("%s %s%s额度", name, n, label),
-					"total":  rm["limit"],
-					"unit":   string(UnitCredits),
-					"window": NormalizeWindow(u),
-					"status": string(StatusUnknown),
-					"extra": map[string]any{
-						"note": "仅有套餐定义，账号暂无可用套餐记录", "planCode": def["code"],
-					},
-				})
-			}
+	if len(out) != 0 {
+		return out
+	}
+	for _, def := range definitions {
+		reqs, _ := def["request"].([]any)
+		name := cmp.Or(toStr(def["name"]), "TokenPlan")
+		for _, rm := range records(reqs) {
+			u := toStr(rm["unit"])
+			label := cmp.Or(scnetWindowLabels[u], u)
+			n := toStr(rm["time"])
+			out = append(out, map[string]any{
+				"id":     fmt.Sprintf("def-%s-%s-%s", toStr(def["code"]), u, n),
+				"label":  fmt.Sprintf("%s %s%s额度", name, cmp.Or(n, "1"), label),
+				"total":  rm["limit"],
+				"unit":   string(UnitCredits),
+				"window": NormalizeWindow(u),
+				"status": string(StatusUnknown),
+				"extra": map[string]any{
+					"note": "仅有套餐定义，账号暂无可用套餐记录", "planCode": def["code"],
+				},
+			})
 		}
 	}
 	return out

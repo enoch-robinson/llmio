@@ -2,17 +2,53 @@ package planbridge
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-func decodePrepared(t *testing.T, raw []byte) map[string]any {
+func decodeJSON[T any](t *testing.T, raw []byte) T {
 	t.Helper()
-	var out map[string]any
+	var out T
 	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("prepared body is not a JSON object: %v", err)
+		t.Fatalf("decode %T: %v\n%s", out, err, raw)
 	}
 	return out
+}
+
+func requireEqual(t *testing.T, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func decodePrepared(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	return decodeJSON[map[string]any](t, raw)
+}
+
+func mustPrepareBody(t *testing.T, raw []byte, model string, chat bool) map[string]any {
+	t.Helper()
+	out, err := Prepare(raw, model, chat)
+	if err != nil {
+		t.Fatalf("Prepare(chat=%t): %v", chat, err)
+	}
+	return decodePrepared(t, out)
+}
+
+func requireOmitted(t *testing.T, obj map[string]any, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		if v, ok := obj[key]; ok {
+			t.Errorf("unexpected %q: %v", key, v)
+		}
+	}
+}
+
+func requireJSON(t *testing.T, got any, want string) {
+	t.Helper()
+	requireEqual(t, got, decodeJSON[any](t, []byte(want)))
 }
 
 func mustMap(t *testing.T, v any) map[string]any {
@@ -49,43 +85,46 @@ func TestPrepareResponsesStringInputAndMandatoryFields(t *testing.T) {
 		"reasoning":{"effort":"medium","summary":"auto"},
 		"include":["reasoning.encrypted_content"]
 	}`)
-	out, err := Prepare(raw, "gpt-5-codex", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
-	if body["model"] != "gpt-5-codex" {
-		t.Fatalf("model = %v", body["model"])
-	}
-	if body["store"] != false || body["stream"] != true {
-		t.Fatalf("store/stream = %v/%v", body["store"], body["stream"])
-	}
-	for _, k := range []string{"temperature", "top_p", "top_k", "seed", "user", "metadata"} {
-		if _, ok := body[k]; ok {
-			t.Fatalf("field %q should be dropped", k)
-		}
-	}
-	if body["instructions"] != "be concise" {
-		t.Fatalf("instructions = %v", body["instructions"])
-	}
-	if body["reasoning"] == nil || body["include"] == nil {
-		t.Fatalf("reasoning/include should be preserved: %v", body)
-	}
-	input := mustSlice(t, body["input"])
-	if len(input) != 1 {
-		t.Fatalf("input length = %d", len(input))
-	}
-	msg := mustMap(t, input[0])
-	if msg["type"] != "message" || msg["role"] != "user" {
-		t.Fatalf("input message = %v", msg)
-	}
-	parts := mustSlice(t, msg["content"])
-	if len(parts) != 1 {
-		t.Fatalf("content parts = %v", parts)
-	}
-	part := mustMap(t, parts[0])
-	if part["type"] != "input_text" || part["text"] != "hello" {
-		t.Fatalf("content part = %v", part)
+	body := mustPrepareBody(t, raw, "gpt-5-codex", false)
+	requireOmitted(t, body, "temperature", "top_p", "top_k", "seed", "user", "metadata")
+	requireEqual(t, body["model"], "gpt-5-codex")
+	requireEqual(t, body["store"], false)
+	requireEqual(t, body["stream"], true)
+	requireEqual(t, body["instructions"], "be concise")
+	requireJSON(t, body["reasoning"], `{"effort":"medium","summary":"auto"}`)
+	requireJSON(t, body["include"], `["reasoning.encrypted_content"]`)
+	requireJSON(t, body["input"], `[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]`)
+}
+
+func TestPrepareSharedOptionsAndModeSpecificFields(t *testing.T) {
+	for chat, key := range map[bool]string{true: "messages", false: "input"} {
+		t.Run(key, func(t *testing.T) {
+			raw := `{"` + key + `":[{"role":"assistant","content":[{"type":"text","text":"ok","annotations":[]}]}],
+				"extension":true,"reasoning":{"summary":"auto","effort":"low"},"reasoning_effort":"high",
+				"text":{"other":true,"verbosity":"low"},"verbosity":"medium","response_format":{"type":"json_object"},
+				"tools":[{"type":"function","namespace":"ns","function":{"name":"f"}}],
+				"functions":false,"tool_choice":"auto","function_call":false}`
+			body := mustPrepareBody(t, []byte(raw), "m", chat)
+			requireJSON(t, body["reasoning"], `{"summary":"auto","effort":"high"}`)
+			requireJSON(t, body["text"], `{"other":true,"verbosity":"medium","format":{"type":"json_object"}}`)
+			requireEqual(t, body["tool_choice"], "auto")
+			input := mustSlice(t, body["input"])
+			if chat {
+				if len(input) != 2 || mustMap(t, input[0])["type"] != "additional_tools" {
+					t.Fatalf("chat input = %v", input)
+				}
+			} else if len(input) != 1 {
+				t.Fatalf("responses input = %v", input)
+			}
+			parts := mustSlice(t, mustMap(t, input[len(input)-1])["content"])
+			_, annotations := mustMap(t, parts[0])["annotations"]
+			_, extension := body["extension"]
+			_, tools := body["tools"]
+			wantPreserved := !chat
+			if annotations != wantPreserved || extension != wantPreserved || tools != wantPreserved {
+				t.Fatalf("mode-specific fields = %v", body)
+			}
+		})
 	}
 }
 
@@ -110,101 +149,49 @@ func TestPrepareResponsesSystemRoleAndToolsPreserved(t *testing.T) {
 		],
 		"tool_choice":{"type":"function","name":"ns.tool"}
 	}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
-	if body["model"] != "m" {
-		t.Fatalf("model = %v", body["model"])
-	}
-	if body["store"] != false || body["stream"] != true {
-		t.Fatalf("store/stream = %v/%v", body["store"], body["stream"])
-	}
-
+	body := mustPrepareBody(t, raw, "", false)
+	original := decodePrepared(t, raw)
+	requireEqual(t, body["model"], "m")
+	requireEqual(t, body["store"], false)
+	requireEqual(t, body["stream"], true)
 	input := mustSlice(t, body["input"])
-	if len(input) != 9 {
-		t.Fatalf("input length = %d", len(input))
-	}
-	prepended := mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
-		t.Fatalf("prepended additional_tools item = %v", prepended)
-	}
-	prependedTools := mustSlice(t, prepended["tools"])
-	if len(prependedTools) != 1 {
-		t.Fatalf("prepended additional_tools length = %d", len(prependedTools))
-	}
-	if mustMap(t, prependedTools[0])["type"] != "custom" || mustMap(t, prependedTools[0])["name"] != "ns.custom" {
-		t.Fatalf("prepended additional tool = %v", prependedTools[0])
-	}
-	sys := mustMap(t, input[1])
-	if sys["role"] != "developer" {
-		t.Fatalf("system role not converted: %v", sys)
-	}
-	user := mustMap(t, input[2])
-	userParts := mustSlice(t, user["content"])
-	if mustMap(t, userParts[0])["type"] != "input_text" {
-		t.Fatalf("user text part not normalized: %v", userParts)
-	}
-	fc := mustMap(t, input[3])
-	if fc["call_id"] != "call_1" || fc["id"] != "fc_1" || fc["name"] != "ns.tool" || fc["namespace"] != "ns" {
-		t.Fatalf("function_call fields were rewritten: %v", fc)
-	}
-	fco := mustMap(t, input[4])
-	if fco["call_id"] != "call_1" || fco["id"] != "fco_1" || fco["output"] != "ok" {
-		t.Fatalf("function_call_output fields were rewritten: %v", fco)
-	}
-	ctc := mustMap(t, input[5])
-	if ctc["call_id"] != "call_custom" || ctc["name"] != "ns.custom" || ctc["input"] != "raw input" {
-		t.Fatalf("custom_tool_call was rewritten: %v", ctc)
-	}
-	ctco := mustMap(t, input[6])
-	if ctco["call_id"] != "call_custom" || ctco["output"] != "done" {
-		t.Fatalf("custom_tool_call_output was rewritten: %v", ctco)
-	}
-	reasoning := mustMap(t, input[7])
-	if reasoning["encrypted_content"] != "enc" || reasoning["id"] != "rs_1" {
-		t.Fatalf("reasoning item was rewritten: %v", reasoning)
-	}
-	additional := mustMap(t, input[8])
-	if additional["type"] != "additional_tools" {
-		t.Fatalf("additional_tools item = %v", additional)
-	}
-	additionalTools := mustSlice(t, additional["tools"])
-	if mustMap(t, additionalTools[0])["name"] != "extra.tool" {
-		t.Fatalf("additional_tools was rewritten: %v", additionalTools)
-	}
+	requireEqual(t, len(input), 9)
+	tools := mustSlice(t, original["tools"])
+	requireEqual(t, input[0], map[string]any{
+		"type":  "additional_tools",
+		"role":  "developer",
+		"tools": tools[1:2],
+	})
+	requireJSON(t, input[1], `{"type":"message","role":"developer","content":[{"type":"input_text","text":"system prompt"}]}`)
+	requireJSON(t, input[2], `{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}`)
+	requireEqual(t, input[3:], mustSlice(t, original["input"])[2:])
+	requireEqual(t, body["tools"], []any{tools[0], tools[2], tools[3]})
+	requireEqual(t, body["tool_choice"], original["tool_choice"])
+}
 
-	tools := mustSlice(t, body["tools"])
-	if len(tools) != 3 {
-		t.Fatalf("tools length = %d: %v", len(tools), tools)
-	}
-	if mustMap(t, tools[0])["name"] != "ns.tool" || mustMap(t, tools[0])["namespace"] != "ns" {
-		t.Fatalf("namespaced function tool was rewritten: %v", tools[0])
-	}
-	ns := mustMap(t, tools[1])
-	if ns["type"] != "namespace" || ns["name"] != "ns" {
-		t.Fatalf("namespace tool was rewritten: %v", ns)
-	}
-	nsTools := mustSlice(t, ns["tools"])
-	if mustMap(t, nsTools[0])["name"] != "ns.tool" || mustMap(t, nsTools[1])["name"] != "ns.custom" {
-		t.Fatalf("namespace tools were rewritten: %v", nsTools)
-	}
-	if mustMap(t, tools[2])["type"] != "web_search" {
-		t.Fatalf("web_search tool = %v", tools[2])
-	}
-	tc := mustMap(t, body["tool_choice"])
-	if tc["type"] != "function" || tc["name"] != "ns.tool" {
-		t.Fatalf("tool_choice = %v", tc)
+type rejectedRequest struct {
+	name  string
+	body  string
+	field string
+}
+
+func checkRejectedRequests(t *testing.T, chat bool, cases []rejectedRequest) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Prepare([]byte(tc.body), "", chat)
+			if err == nil {
+				t.Fatalf("expected error")
+			}
+			if !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("error %q does not mention %q", err, tc.field)
+			}
+		})
 	}
 }
 
 func TestPrepareResponsesRejectsUnsupported(t *testing.T) {
-	cases := []struct {
-		name  string
-		body  string
-		field string
-	}{
+	cases := []rejectedRequest{
 		{"previous_response_id", `{"model":"m","input":"hi","previous_response_id":"resp_1"}`, "previous_response_id"},
 		{"conversation", `{"model":"m","input":"hi","conversation":"conv_1"}`, "conversation"},
 		{"prompt", `{"model":"m","input":"hi","prompt":{"id":"p"}}`, "prompt"},
@@ -225,17 +212,7 @@ func TestPrepareResponsesRejectsUnsupported(t *testing.T) {
 		{"tool_search", `{"model":"m","input":"hi","tool_search":{}}`, "tool_search"},
 		{"top_level_tool_search_type", `{"model":"m","input":"hi","tools":[{"type":"tool_search"}]}`, "tools[0]"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Prepare([]byte(tc.body), "", false)
-			if err == nil {
-				t.Fatalf("expected error")
-			}
-			if !strings.Contains(err.Error(), tc.field) {
-				t.Fatalf("error %q does not mention %q", err, tc.field)
-			}
-		})
-	}
+	checkRejectedRequests(t, false, cases)
 }
 
 func TestOmitUnsupportedCacheAndTruncation(t *testing.T) {
@@ -244,34 +221,17 @@ func TestOmitUnsupportedCacheAndTruncation(t *testing.T) {
 		if chat {
 			input = `"messages":[{"role":"user","content":"hello"}]`
 		}
-		out, err := Prepare([]byte(`{`+input+`,"truncation":"auto","prompt_cache_retention":"24h","multi_agent":false}`), "m", chat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := decodePrepared(t, out)
-		for _, field := range []string{"truncation", "prompt_cache_retention", "multi_agent"} {
-			if _, ok := got[field]; ok {
-				t.Errorf("chat=%t: sent %s", chat, field)
-			}
-		}
+		got := mustPrepareBody(t, []byte(`{`+input+`,"truncation":"auto","prompt_cache_retention":"24h","multi_agent":false}`), "m", chat)
+		requireOmitted(t, got, "truncation", "prompt_cache_retention", "multi_agent")
 	}
 }
 
 func TestPrepareResponsesAllowsNonCriticalCompatibility(t *testing.T) {
 	raw := []byte(`{"model":"m","input":"hi","background":false,"n":1,"store":true,"stream":false,"temperature":1}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
-	if body["store"] != false || body["stream"] != true {
-		t.Fatalf("store/stream = %v/%v", body["store"], body["stream"])
-	}
-	for _, k := range []string{"background", "n", "temperature"} {
-		if _, ok := body[k]; ok {
-			t.Fatalf("field %q should be dropped", k)
-		}
-	}
+	body := mustPrepareBody(t, raw, "", false)
+	requireEqual(t, body["store"], false)
+	requireEqual(t, body["stream"], true)
+	requireOmitted(t, body, "background", "n", "temperature")
 }
 
 func TestPrepareChatToResponsesMultiTurnTools(t *testing.T) {
@@ -302,90 +262,33 @@ func TestPrepareChatToResponsesMultiTurnTools(t *testing.T) {
 		"top_p":0.8,
 		"stream":false
 	}`)
-	out, err := Prepare(raw, "gpt-sub", true)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
-	if body["model"] != "gpt-sub" || body["store"] != false || body["stream"] != true {
-		t.Fatalf("mandatory fields wrong: %v", body)
-	}
-	for _, k := range []string{"temperature", "top_p", "response_format", "reasoning_effort"} {
-		if _, ok := body[k]; ok {
-			t.Fatalf("chat-only field %q should be dropped/translated", k)
-		}
-	}
-	input := mustSlice(t, body["input"])
-	if len(input) != 7 {
-		t.Fatalf("input length = %d: %v", len(input), input)
-	}
-	if _, ok := body["tools"]; ok {
-		t.Fatalf("chat tools should be moved into additional_tools: %v", body["tools"])
-	}
-	prepended := mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
-		t.Fatalf("prepended additional_tools item = %v", prepended)
-	}
-	tools := mustSlice(t, prepended["tools"])
-	if len(tools) != 2 {
-		t.Fatalf("tools length = %d", len(tools))
-	}
-	tool0 := mustMap(t, tools[0])
-	if tool0["type"] != "function" || tool0["name"] != "ns.tool" || tool0["description"] != "desc" || tool0["strict"] != true {
-		t.Fatalf("tool0 = %v", tool0)
-	}
-	if mustMap(t, tools[1])["name"] != "second.tool" {
-		t.Fatalf("tool1 = %v", tools[1])
-	}
-	if mustMap(t, input[1])["role"] != "developer" {
-		t.Fatalf("system not developer: %v", input[1])
-	}
-	user := mustMap(t, input[2])
-	userParts := mustSlice(t, user["content"])
-	if mustMap(t, userParts[0])["type"] != "input_text" || mustMap(t, userParts[0])["text"] != "hello" {
-		t.Fatalf("user text part = %v", userParts[0])
-	}
-	img := mustMap(t, userParts[1])
-	if img["type"] != "input_image" || img["image_url"] != "https://example.invalid/a.png" || img["detail"] != "high" {
-		t.Fatalf("image part = %v", img)
-	}
-	assistant := mustMap(t, input[3])
-	if assistant["role"] != "assistant" || mustMap(t, mustSlice(t, assistant["content"])[0])["type"] != "output_text" {
-		t.Fatalf("assistant message = %v", assistant)
-	}
-	fc := mustMap(t, input[4])
-	if fc["type"] != "function_call" || fc["call_id"] != "call_abc" || fc["name"] != "ns.tool" || fc["arguments"] != `{"x":1}` {
-		t.Fatalf("function_call = %v", fc)
-	}
-	fco := mustMap(t, input[5])
-	if fco["type"] != "function_call_output" || fco["call_id"] != "call_abc" || fco["output"] != "42" {
-		t.Fatalf("function_call_output = %v", fco)
-	}
-	fc2 := mustMap(t, input[6])
-	if fc2["call_id"] != "call_def" || fc2["name"] != "second.tool" {
-		t.Fatalf("second function_call = %v", fc2)
-	}
-	tc := mustMap(t, body["tool_choice"])
-	if tc["type"] != "function" || tc["name"] != "ns.tool" {
-		t.Fatalf("tool_choice = %v", tc)
-	}
-	reasoning := mustMap(t, body["reasoning"])
-	if reasoning["effort"] != "high" {
-		t.Fatalf("reasoning = %v", reasoning)
-	}
-	text := mustMap(t, body["text"])
-	format := mustMap(t, text["format"])
-	if format["type"] != "json_schema" || format["name"] != "out" || format["strict"] != true {
-		t.Fatalf("text.format = %v", format)
-	}
+	body := mustPrepareBody(t, raw, "gpt-sub", true)
+	requireOmitted(t, body, "temperature", "top_p", "response_format", "reasoning_effort", "tools")
+	requireEqual(t, body["model"], "gpt-sub")
+	requireEqual(t, body["store"], false)
+	requireEqual(t, body["stream"], true)
+	requireJSON(t, body["input"], `[
+  {"type":"additional_tools","role":"developer","tools":[
+   {"type":"function","name":"ns.tool","description":"desc","parameters":{"type":"object","properties":{}},"strict":true},
+   {"type":"function","name":"second.tool","parameters":{"type":"object"}}
+  ]},
+  {"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},
+  {"type":"message","role":"user","content":[
+   {"type":"input_text","text":"hello"},
+   {"type":"input_image","image_url":"https://example.invalid/a.png","detail":"high"}
+  ]},
+  {"type":"message","role":"assistant","content":[{"type":"output_text","text":"calling"}]},
+  {"type":"function_call","call_id":"call_abc","name":"ns.tool","arguments":"{\"x\":1}"},
+  {"type":"function_call_output","call_id":"call_abc","output":"42"},
+  {"type":"function_call","call_id":"call_def","name":"second.tool","arguments":"{}"}
+ ]`)
+	requireJSON(t, body["tool_choice"], `{"type":"function","name":"ns.tool"}`)
+	requireJSON(t, body["reasoning"], `{"effort":"high"}`)
+	requireJSON(t, body["text"], `{"format":{"type":"json_schema","name":"out","schema":{"type":"object"},"strict":true}}`)
 }
 
 func TestPrepareChatRejectsUnsupported(t *testing.T) {
-	cases := []struct {
-		name  string
-		body  string
-		field string
-	}{
+	cases := []rejectedRequest{
 		{"n", `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":2}`, "n"},
 		{"stop", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["x"]}`, "stop"},
 		{"background", `{"model":"m","messages":[{"role":"user","content":"hi"}],"background":true}`, "background"},
@@ -396,17 +299,7 @@ func TestPrepareChatRejectsUnsupported(t *testing.T) {
 		{"code_interpreter", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"code_interpreter"}]}`, "tools[0]"},
 		{"audio", `{"model":"m","messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"]}`, "modalities"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Prepare([]byte(tc.body), "", true)
-			if err == nil {
-				t.Fatalf("expected error")
-			}
-			if !strings.Contains(err.Error(), tc.field) {
-				t.Fatalf("error %q does not mention %q", err, tc.field)
-			}
-		})
-	}
+	checkRejectedRequests(t, true, cases)
 }
 
 func TestPrepareDropsSubscriptionOutputLimits(t *testing.T) {
@@ -421,15 +314,7 @@ func TestPrepareDropsSubscriptionOutputLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("chat=%t limits=%s: %v", chat, limits, err)
 			}
-			var body map[string]json.RawMessage
-			if err := json.Unmarshal(out, &body); err != nil {
-				t.Fatal(err)
-			}
-			for _, field := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
-				if _, ok := body[field]; ok {
-					t.Errorf("forwarded %s", field)
-				}
-			}
+			requireOmitted(t, decodePrepared(t, out), "max_output_tokens", "max_tokens", "max_completion_tokens")
 			if !strings.Contains(string(out), `"max_tokens":{"type":"number"}`) {
 				t.Fatalf("lost nested tool parameter: %s", out)
 			}
@@ -471,103 +356,107 @@ func TestPrepareResponsesUngroupedToolsBecomeAdditionalTools(t *testing.T) {
 			{"type":"web_search"}
 		]
 	}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
+	body := mustPrepareBody(t, raw, "", false)
+	tools := mustSlice(t, decodePrepared(t, raw)["tools"])
 	input := mustSlice(t, body["input"])
-	if len(input) != 2 {
-		t.Fatalf("input length = %d: %v", len(input), input)
-	}
-	prepended := mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
-		t.Fatalf("prepended item = %v", prepended)
-	}
-	additional := mustSlice(t, prepended["tools"])
-	if len(additional) != 2 {
-		t.Fatalf("additional tools = %v", additional)
-	}
-	fn := mustMap(t, additional[0])
-	if fn["type"] != "function" || fn["name"] != "plain.fn" || fn["description"] != "fn desc" || fn["strict"] != false {
-		t.Fatalf("function tool was rewritten: %v", fn)
-	}
-	custom := mustMap(t, additional[1])
-	if custom["type"] != "custom" || custom["name"] != "plain.custom" || custom["description"] != "custom desc" {
-		t.Fatalf("custom tool was rewritten: %v", custom)
-	}
-	if mustMap(t, input[1])["role"] != "user" {
-		t.Fatalf("user message was not preserved after prepend: %v", input[1])
-	}
+	requireEqual(t, len(input), 2)
+	requireEqual(t, input[0], map[string]any{
+		"type":  "additional_tools",
+		"role":  "developer",
+		"tools": tools[:2],
+	})
+	requireEqual(t, mustMap(t, input[1])["role"], "user")
+	requireEqual(t, body["tools"], tools[2:])
+}
 
-	tools := mustSlice(t, body["tools"])
-	if len(tools) != 2 {
-		t.Fatalf("remaining tools length = %d: %v", len(tools), tools)
-	}
-	ns := mustMap(t, tools[0])
-	if ns["type"] != "namespace" || ns["name"] != "ns" {
-		t.Fatalf("namespace grouping was rewritten: %v", ns)
-	}
-	nsTools := mustSlice(t, ns["tools"])
-	if mustMap(t, nsTools[0])["name"] != "ns.fn" || mustMap(t, nsTools[1])["name"] != "ns.custom" {
-		t.Fatalf("namespace tool names were rewritten: %v", nsTools)
-	}
-	if mustMap(t, tools[1])["type"] != "web_search" {
-		t.Fatalf("web_search tool = %v", tools[1])
+func TestPrepareRawNumbersAndFallbacks(t *testing.T) {
+	const numbers = `[9007199254740993,1.2300e-42,1e400]`
+	for chat, input := range map[bool]string{
+		false: `"input":[]`,
+		true:  `"messages":[{"role":"assistant","content":null}]`,
+	} {
+		raw := `{` + input + `,"tools":null,"functions":[{"name":"f","parameters":{"enum":[0],"enum":` + numbers + `},"strict":false}],
+			"tool_choice":null,"function_call":{"name":"f"},"reasoning":null,"reasoning_effort":"high",
+			"text":{"extension":` + numbers + `},"verbosity":"low","response_format":{"type":"json_schema",
+			"json_schema":{"name":"out","schema":{"enum":` + numbers + `},"description":null}}}`
+		got, err := Prepare([]byte(raw), "m", chat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := decodeJSON[map[string]json.RawMessage](t, got)
+		requireEqual(t, string(body["input"]), `[{"role":"developer","tools":[{"name":"f","parameters":{"enum":`+numbers+`},"strict":false,"type":"function"}],"type":"additional_tools"}]`)
+		requireEqual(t, string(body["tool_choice"]), `{"name":"f","type":"function"}`)
+		requireEqual(t, string(body["reasoning"]), `{"effort":"high"}`)
+		requireEqual(t, string(body["text"]), `{"extension":`+numbers+`,"format":{"name":"out","schema":{"enum":`+numbers+`},"type":"json_schema"},"verbosity":"low"}`)
 	}
 }
 
-func TestPrepareResponsesOnlyFunctionToolsOmitsTopLevelTools(t *testing.T) {
-	raw := []byte(`{"model":"m","input":"hi","tools":[{"type":"function","name":"only.fn","parameters":{"type":"object"}}]}`)
-	out, err := Prepare(raw, "", false)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	body := decodePrepared(t, out)
-	if _, ok := body["tools"]; ok {
-		t.Fatalf("top-level tools should be omitted when all moved to additional_tools: %v", body["tools"])
-	}
-	input := mustSlice(t, body["input"])
-	prepended := mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" {
-		t.Fatalf("prepended item = %v", prepended)
-	}
-	if mustMap(t, mustSlice(t, prepended["tools"])[0])["name"] != "only.fn" {
-		t.Fatalf("tool name changed: %v", prepended["tools"])
+func TestPrepareClientTierAndDrops(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		dropped bool
+	}{
+		{`null`, false},
+		{`{"include_usage":false}`, false},
+		{`{"include_usage":null}`, true},
+		{`{"include_usage":true,"other":false}`, true},
+	} {
+		raw := `{"messages":[{"role":"user","content":"hi"}],"service_tier":"fast","stream":true,
+			"min_p":0,"seed":null,"stream_options":` + tc.options + `,"multi_agent":false,"max_tokens":0}`
+		body, drops, tier, err := PrepareWithClientTier([]byte(raw), []byte(`{}`), "m", true, "standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"max_tokens", "multi_agent"}
+		if tc.dropped {
+			want = append(want, "stream_options")
+		}
+		requireEqual(t, drops, append(want, "min_p"))
+		requireEqual(t, tier, "default")
+		requireEqual(t, decodePrepared(t, body)["service_tier"], "default")
 	}
 }
 
-func TestPrepareLegacyFunctionsBecomeAdditionalTools(t *testing.T) {
-	responses := []byte(`{"model":"m","input":"hi","functions":[{"name":"legacy.fn","description":"d","parameters":{"type":"object"}}]}`)
-	out, err := Prepare(responses, "", false)
-	if err != nil {
-		t.Fatalf("Prepare responses: %v", err)
+func TestPrepareValidationOrder(t *testing.T) {
+	for _, tc := range []struct {
+		fields, want string
+		conflict     bool
+	}{
+		{`"background":1,"service_tier":"fast"`, `invalid field "background": expected boolean`, false},
+		{`"service_tier":"fast","input":null`, `unsupported field "service_tier": only standard speed is allowed`, true},
+		{`"input":null,"tools":1`, `missing field "input"`, false},
+		{`"input":[],"tools":[{"function":{"name":"f","description":1,"strict":1}}],"tool_choice":1`, `invalid field "tools[0].function.description": expected string`, false},
+		{`"input":[],"tool_choice":{"type":""},"reasoning_effort":1`, `missing field "tool_choice.type"`, false},
+		{`"input":[],"reasoning":1,"reasoning_effort":1`, `invalid field "reasoning_effort": expected string`, false},
+		{`"input":[],"text":1,"response_format":{},"verbosity":1`, `unsupported field "response_format": unsupported response format type`, false},
+		{`"input":[],"text":1,"response_format":{"type":"text"},"verbosity":1`, `invalid field "text": expected object`, false},
+	} {
+		body, drops, tier, err := PrepareWithTier([]byte(`{"temperature":0,`+tc.fields+`}`), "m", false, "standard")
+		if err == nil || err.Error() != "planbridge: "+tc.want || TierConflict(err) != tc.conflict || body != nil || drops != nil || tier != "" {
+			t.Errorf("%s: got %s, %v, %q, %v; want only %s", tc.fields, body, drops, tier, err, tc.want)
+		}
 	}
-	body := decodePrepared(t, out)
-	input := mustSlice(t, body["input"])
-	prepended := mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
-		t.Fatalf("legacy functions item = %v", prepended)
-	}
-	if mustMap(t, mustSlice(t, prepended["tools"])[0])["name"] != "legacy.fn" {
-		t.Fatalf("legacy function tool = %v", prepended["tools"])
-	}
-	if _, ok := body["functions"]; ok {
-		t.Fatalf("legacy functions field should be removed")
-	}
+}
 
-	chat := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[{"name":"legacy.chat","parameters":{"type":"object"}}]}`)
-	out, err = Prepare(chat, "", true)
-	if err != nil {
-		t.Fatalf("Prepare chat: %v", err)
-	}
-	body = decodePrepared(t, out)
-	input = mustSlice(t, body["input"])
-	prepended = mustMap(t, input[0])
-	if prepended["type"] != "additional_tools" || prepended["role"] != "developer" {
-		t.Fatalf("chat legacy functions item = %v", prepended)
-	}
-	if mustMap(t, mustSlice(t, prepended["tools"])[0])["name"] != "legacy.chat" {
-		t.Fatalf("chat legacy function tool = %v", prepended["tools"])
+func TestPrepareFunctionsBecomeAdditionalTools(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		chat bool
+		body string
+	}{
+		{"only.fn", false, `{"model":"m","input":"hi","tools":[{"type":"function","name":"only.fn","parameters":{"type":"object"}}]}`},
+		{"legacy.fn", false, `{"model":"m","input":"hi","functions":[{"name":"legacy.fn","description":"d","parameters":{"type":"object"}}]}`},
+		{"legacy.chat", true, `{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[{"name":"legacy.chat","parameters":{"type":"object"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := mustPrepareBody(t, []byte(tc.body), "", tc.chat)
+			requireOmitted(t, body, "tools", "functions")
+			group := mustMap(t, mustSlice(t, body["input"])[0])
+			requireEqual(t, group["type"], "additional_tools")
+			requireEqual(t, group["role"], "developer")
+			tools := mustSlice(t, group["tools"])
+			requireEqual(t, len(tools), 1)
+			requireEqual(t, mustMap(t, tools[0])["name"], tc.name)
+		})
 	}
 }

@@ -33,7 +33,7 @@
 ./db/quota.config.json
 ```
 
-可以用环境变量 `LLMIO_QUOTA_CONFIG` 修改路径。
+可以用环境变量 `LLMIO_QUOTA_CONFIG` 修改路径。数据源数组使用 `sources`。读取时拒绝未知字段，避免再次保存时丢失配置。
 
 特性：
 
@@ -78,7 +78,7 @@
 7. 保存。
 8. 点击「刷新」或开启自动刷新。
 
-试跑结果会显示耗时、解析出的条目数、原始产出、退出码、STDOUT 与 STDERR，便于排查脚本或字段映射。
+试跑结果会显示耗时、解析出的条目数和错误信息。展开原始产出可以检查脚本提交的值或接口字段映射。
 
 ## HTTP 数据源
 
@@ -161,13 +161,13 @@ unit==CREDITS
 
 脚本没有堆上限，隔离依靠进程边界。脚本失控只影响子进程，超时后被杀，网关不受影响。默认超时 30 秒，可在数据源中覆盖。
 
-脚本把结果传给 `output()`，或直接 `return`：
+脚本必须调用 `output()` 提交结果。`console.log` 只用于调试。`fetch` 同步返回，解析后的 JSON 在 `res.json` 属性中：
 
 ```javascript
-const res = await fetch(env.API_URL + "/usage", {
+const res = fetch(env.API_URL + "/usage", {
   headers: { Authorization: "Bearer " + env.API_KEY }
 });
-const data = await res.json();
+const data = res.json;
 output({
   items: [
     { label: "月度额度", used: data.used, total: data.total, unit: "USD", window: "month" }
@@ -186,7 +186,7 @@ output({
 - 隐藏某个条目。隐藏只影响展示，数据仍会查询。
 - 每个条目的图表样式；数据源样式为「跟随全局」或固定一档。
 
-显示名、格式与图表样式保存在浏览器本地，不写服务端。换浏览器后会回到默认展示。
+显示名、格式与图表样式保存在浏览器本地，不写服务端。换浏览器或偏好格式版本不匹配时使用默认展示。
 
 图表样式：
 

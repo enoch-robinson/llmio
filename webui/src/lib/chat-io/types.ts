@@ -38,9 +38,7 @@ export interface Delta {
    */
   arguments?: unknown;
   /**
-   * true 表示这是一个"最终"的工具调用增量（Responses 的 output_item.added
-   * 带完整 arguments、Anthropic 的 content_block_start 带完整 id/name），
-   * 装配器要整体替换而不是分片相接。
+   * Responses 的 output_item.added 带完整调用，替换已提供的字段，不拼接。
    */
   final?: boolean;
 }
@@ -61,7 +59,7 @@ export interface ToolCall {
   /** 流式里区分同一段响应中多个并发工具调用的下标。 */
   index?: number;
   name: string;
-  /** 原始参数：OpenAI 是 JSON 字符串，Anthropic / Gemini 已经是对象。 */
+  /** Chat 和 Gemini 保留参数字符串，Anthropic 和 Responses 请求会解析 JSON。 */
   arguments: unknown;
   /** 参数是字符串但 JSON 解析失败（流式尾部的半截片段常见）。 */
   parseError?: boolean;
@@ -79,7 +77,7 @@ export type ContentPart =
 export interface Message {
   role: string;
   parts: ContentPart[];
-  /** 便捷视图：本条消息里的工具调用（渲染与 tool_result 回填都从这里读）。 */
+  /** Responses 请求的工具调用只保存在 parts，其他协议在这里提供调用列表。 */
   toolCalls: ToolCall[];
 }
 

@@ -1,44 +1,15 @@
 package privacy
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"maps"
-	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
 )
 
-var plainTagRE = regexp.MustCompile(regexp.QuoteMeta(Prefix) + `[^]]*]]`)
-
-func normalizePlainTags(p *Plan, raw []byte) string {
-	return plainTagRE.ReplaceAllStringFunc(string(raw), func(tag string) string {
-		if v, ok := p.values[tag]; ok {
-			return fmt.Sprintf("[%s:%s]", v.Kind, v.Value)
-		}
-		return tag
-	})
-}
-
-func plainRequire(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func plainRead(t *testing.T, r io.Reader) []byte {
-	t.Helper()
-	b, err := io.ReadAll(r)
-	plainRequire(t, err)
-	return b
-}
-
-func TestPlainOverlappingCopies(t *testing.T) {
+func TestOverlappingCopies(t *testing.T) {
 	const model = `"model":"alias",`
 	cases := []struct {
 		name, fields, want string
@@ -70,7 +41,6 @@ func TestPlainOverlappingCopies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `{` + model + tc.fields + `}`
 			want := `{` + model + tc.want + `}`
-			wantReplay := strings.Replace(want, `"model":"alias"`, `"model":"provider-model"`, 1)
 			kind, counts, creds := tc.kind, tc.counts, tc.creds
 			if kind == "" {
 				kind = "SECRET"
@@ -81,58 +51,20 @@ func TestPlainOverlappingCopies(t *testing.T) {
 			if creds == nil {
 				creds = map[string]int{"SECRET": 2}
 			}
-			cfg := policy()
-			inspect := func(scoped bool) *Plan {
-				p := engineFor(t, cfg).Match(1, "m")
-				p.scoped = scoped
-				out, err := p.Inspect(t.Context(), []byte(raw))
-				plainRequire(t, err)
-				if got := normalizePlainTags(p, out); got != want {
-					t.Fatalf("inspect scoped=%v:\n got %s\nwant %s", scoped, got, want)
-				}
-				return p
+			p := engineFor(t, policy()).Match(1, "m")
+			got := string(inspect(t, p, raw))
+			for tag, v := range p.values {
+				got = strings.ReplaceAll(got, tag, fmt.Sprintf("[%s:%s]", v.Kind, v.Value))
 			}
-			plain, general := inspect(false), inspect(true)
-			if !maps.Equal(plain.Counts, general.Counts) ||
-				!maps.Equal(plain.MaskedCredentialCounts(), general.MaskedCredentialCounts()) ||
-				plain.Masked != general.Masked {
-				t.Fatalf("plain/general metadata differ: %v/%v/%d vs %v/%v/%d",
-					plain.Counts, plain.MaskedCredentialCounts(), plain.Masked,
-					general.Counts, general.MaskedCredentialCounts(), general.Masked)
+			if got != want {
+				t.Fatalf("got %s\nwant %s", got, want)
 			}
-			tag := plain.known[tc.concat]
-			s := plain.values[tag]
+			tag := p.copies[tc.concat].tag
+			s := p.values[tag]
 			if tag == "" || s.Kind != kind || s.exact != tc.exact || s.Value != tc.concat ||
-				plain.Masked != tc.masked || !maps.Equal(plain.Counts, counts) ||
-				!maps.Equal(plain.MaskedCredentialCounts(), creds) {
-				t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, plain.Masked,
-					plain.Counts, plain.MaskedCredentialCounts())
+				p.Masked != tc.masked || !maps.Equal(p.Counts, counts) || !maps.Equal(p.MaskedCredentialCounts(), creds) {
+				t.Fatalf("secret=%+v masked=%d counts=%v creds=%v", s, p.Masked, p.Counts, p.MaskedCredentialCounts())
 			}
-			prepare := func(t *testing.T, scoped bool) {
-				p := engineFor(t, cfg).Match(1, "m")
-				p.scoped = scoped
-				body, err := p.Prepare(t.Context(), []byte(raw))
-				plainRequire(t, err)
-				prepared, err := body.Bytes()
-				plainRequire(t, err)
-				if got := normalizePlainTags(p, prepared); got != want {
-					t.Fatalf("prepare:\n got %s\nwant %s", got, want)
-				}
-				req := new(http.Request)
-				plainRequire(t, body.Replay(req, "provider-model"))
-				got := plainRead(t, req.Body)
-				again, err := req.GetBody()
-				plainRequire(t, err)
-				second := plainRead(t, again)
-				if !bytes.Equal(got, second) || int64(len(got)) != req.ContentLength {
-					t.Fatalf("replay copy: %q vs %q len=%d", got, second, req.ContentLength)
-				}
-				if got := normalizePlainTags(p, got); got != wantReplay {
-					t.Fatalf("replay:\n got %s\nwant %s", got, wantReplay)
-				}
-			}
-			t.Run("plain", func(t *testing.T) { prepare(t, false) })
-			t.Run("general", func(t *testing.T) { prepare(t, true) })
 		})
 	}
 }
@@ -140,16 +72,21 @@ func TestPlainOverlappingCopies(t *testing.T) {
 func TestKnownOverlapLimits(t *testing.T) {
 	text := strings.Repeat("a", 4096)
 	v := strings.Repeat("a", 1024)
-	p := &Plan{work: 256<<20 - len(text) - 100}
-	if err := (&scanner{plan: p}).known(text, v, "SECRET"); err != Limit {
+	newScanner := func() *scanner {
+		return &scanner{plan: &Plan{values: map[string]secret{"tag": {Kind: "SECRET"}}}}
+	}
+	rule := copyRule{tag: "tag"}
+	s := newScanner()
+	s.plan.work = 256<<20 - len(text) - 100
+	if err := s.known(text, v, rule); err != Limit {
 		t.Fatalf("rescan budget: %v", err)
 	}
-	s := scanner{plan: &Plan{}}
-	if err := s.known(strings.Repeat("a", 4097), "a", "SECRET"); err != Limit {
+	s = newScanner()
+	if err := s.known(strings.Repeat("a", 4097), "a", rule); err != Limit {
 		t.Fatalf("hit cap: %v", err)
 	}
-	s = scanner{plan: &Plan{}}
-	if err := s.known(strings.Repeat("a", 4096), "a", "SECRET"); err != nil || len(s.hits) != 4096 {
+	s = newScanner()
+	if err := s.known(strings.Repeat("a", 4096), "a", rule); err != nil || len(s.hits) != 4096 {
 		t.Fatalf("boundary: err=%v hits=%d", err, len(s.hits))
 	}
 }
@@ -159,13 +96,8 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 	cfg.Tools = []Permission{{Tool: "send", Path: "/address", Kind: "SECRET"}}
 	raw := `{"model":"alias","content":"password='abcdefg'; password='efgijkl'","instructions":"abcdefgijkl"}`
 	p := engineFor(t, cfg).Match(1, "m")
-	body, err := p.Prepare(t.Context(), []byte(raw))
-	plainRequire(t, err)
-	if _, err := body.Bytes(); err != nil {
-		t.Fatal(err)
-	}
-	p.ActivatePrepared()
-	concat, original := p.known["abcdefgijkl"], p.known["abcdefg"]
+	inspect(t, p, raw)
+	concat, original := p.copies["abcdefgijkl"].tag, p.copies["abcdefg"].tag
 	if concat == "" || original == "" || p.values[concat].Kind != "MIXED" ||
 		!p.AllowsTool("send", "/address", "SECRET") || p.AllowsTool("send", "/address", "MIXED") {
 		t.Fatalf("authorization setup: concat=%q original=%q values=%v", concat, original, p.values)
@@ -175,7 +107,7 @@ func TestPropagatedOverlapToolAuthorization(t *testing.T) {
 		`{"index":1,"id":"call-1","function":{"name":"send","arguments":%q}}]}}]}`,
 		`{"address":"`+concat+`"}`, `{"address":"`+original+`"}`)
 	restored, err := p.Restore([]byte(resp))
-	plainRequire(t, err)
+	requireNoError(t, err)
 	first := gjson.GetBytes(restored, "choices.0.message.tool_calls.0.function.arguments").Str
 	second := gjson.GetBytes(restored, "choices.0.message.tool_calls.1.function.arguments").Str
 	if first != `{"address":"`+concat+`"}` || second != `{"address":"abcdefg"}` {

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -15,20 +14,13 @@ import (
 
 func TestPrivacyGuidancePublish(t *testing.T) {
 	cfg := setupPrivacy(t, "http://localhost:1234")
-	r := gin.New()
-	RegisterPrivacy(r.Group("/api"), true)
+	r := privacyRouter()
 	put := func(version string, body gin.H, want int) {
 		t.Helper()
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest("PUT", "/api/privacy/policies/current", strings.NewReader(string(raw)))
+		req := httptest.NewRequest("PUT", "/api/privacy/policies/current", strings.NewReader(relayJSON(t, body)))
 		req.Header.Set("If-Match", `"`+version+`"`)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != want || want == 428 && !strings.Contains(w.Body.String(), "supports_unchecked_domains") {
-			t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
+		if reply := privacyResponse(t, r, req, want); want == 428 && !strings.Contains(reply, "supports_unchecked_domains") {
+			t.Fatal("missing unchecked domain compatibility guidance")
 		}
 	}
 	put("0", gin.H{"config": cfg}, 200)
@@ -72,19 +64,14 @@ func TestPrivacyGuidanceGateway(t *testing.T) {
 			trace == "" || e.Get("trace_id").Str != trace || e.Get("reason").Str != tc.reason || e.Get("hint").Str == "" {
 			t.Errorf("%s: HTTP %d %s", tc.reason, w.Code, body)
 		}
-		for _, bad := range []string{"private", "never-return-policy", "localhost", sampleAddress, "EMAIL", "/function", "previous_response_id"} {
-			if strings.Contains(body, bad) {
-				t.Errorf("leaked details: %s", body)
-			}
-		}
+		checkAbsent(t, "guidance", body, "private", "never-return-policy", "localhost", sampleAddress, "EMAIL", "/function", "previous_response_id")
 	}
 }
 
 func TestPrivacyGuidanceAllowlist(t *testing.T) {
 	for _, failure := range []*privacy.Failure{privacy.Limit, privacy.Opaque} {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		a := beginInspection(c, "test", &privacy.Plan{Issues: []privacy.InspectionIssue{
+		c, w := handlerContext(nil)
+		a := beginInspection(c, "test", "m-test", &privacy.Plan{Issues: []privacy.InspectionIssue{
 			{Decision: "partial", Reason: "image"},
 			{Decision: "reject", Reason: "never-return", Policy: "never-return", Path: "/never-return"},
 		}})
@@ -103,13 +90,8 @@ func TestPrivacyGuidancePreviewReject(t *testing.T) {
 	cfg.Policies[0].UncheckedDomains = []string{"internal"}
 	cfg.Destinations = []privacy.Destination{{Provider: 1, Domain: "internal", Protocol: "openai", BaseURL: "http://localhost:1234"}}
 	cfg.Policies = append(cfg.Policies, privacy.Policy{Name: "route", Mode: "enforce", Bind: privacy.Binding{Providers: []uint{1}}})
-	raw, err := json.Marshal(gin.H{"config": cfg, "model": "m-test", "document": true, "sample": `{"previous_response_id":"private"}`})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := gatewayRequest(previewPrivacy, string(raw))
-	data := gjson.Get(w.Body.String(), "data")
-	if w.Code != 200 || data.Get("action").Str != "unavailable" || data.Get("error_code").Str != privacy.Opaque.Code || data.Get("http_status").Int() != 422 {
-		t.Fatalf("preflight rejection hidden: HTTP %d %s", w.Code, w.Body.String())
+	data := privacyPreview(t, privacyRouter(), gin.H{"config": cfg, "model": "m-test", "document": true, "sample": `{"previous_response_id":"private"}`})
+	if data.Get("action").Str != "unavailable" || data.Get("error_code").Str != privacy.Opaque.Code || data.Get("http_status").Int() != 422 {
+		t.Fatal("preflight rejection hidden")
 	}
 }

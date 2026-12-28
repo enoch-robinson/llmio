@@ -1,5 +1,12 @@
-import type { Protocol, ToolDeclaration } from "./types";
-import { arrayFrom, isObj, str } from "./util";
+import type { ContentPart, Protocol, ToolCall, ToolDeclaration } from "./types";
+import { arrayFrom, isObj, parseArgs, str } from "./util";
+
+export function toolUse(id: string | undefined, name: unknown, raw: unknown): ContentPart {
+  const { value, error } = parseArgs(raw);
+  const call: ToolCall = { id, name: str(name) ?? "", arguments: value };
+  if (error) call.parseError = true;
+  return { type: "tool_use", call };
+}
 
 /**
  * 内置工具没有可展示的函数名与参数（Google 的内置检索、OpenAI 的 web_search），
@@ -24,7 +31,6 @@ const GEMINI_BUILTIN_KEYS = ["googleSearch", "google_search", "googleMaps", "goo
  * 后者在 OpenAI Responses 与 Anthropic 里就是原生形状。
  */
 export function parseToolDeclarations(tools: unknown, style: Protocol): ToolDeclaration[] {
-  if (!Array.isArray(tools)) return [];
   const builtins = new Set(BUILTIN_TOOLS[style]);
   const out: ToolDeclaration[] = [];
 
@@ -34,26 +40,13 @@ export function parseToolDeclarations(tools: unknown, style: Protocol): ToolDecl
     if (builtins.has(str(tool.type) ?? "")) continue;
     if (style === "gemini" && GEMINI_BUILTIN_KEYS.some((k) => tool[k] !== undefined)) continue;
 
-    const fn = isObj(tool.function) ? (tool.function as Record<string, unknown>) : undefined;
-
-    if (fn) {
-      out.push(declFrom(fn));
-      continue;
-    }
-    if (str(tool.name)) {
-      out.push({
-        name: str(tool.name)!,
-        description: str(tool.description) ?? undefined,
-        parameters: tool.parameters ?? tool.input_schema ?? undefined,
-      });
-      continue;
-    }
-    const decls = arrayFrom(tool.functionDeclarations);
-    if (decls.length > 0) {
+    if (isObj(tool.function)) out.push(declFrom(tool.function));
+    else if (str(tool.name)) out.push(declFrom(tool));
+    else {
+      const decls = arrayFrom(tool.functionDeclarations);
+      if (!decls.length) out.push({ name: "" });
       for (const d of decls) out.push(declFrom(d));
-      continue;
     }
-    out.push({ name: "" });
   }
   return out;
 }
@@ -61,18 +54,12 @@ export function parseToolDeclarations(tools: unknown, style: Protocol): ToolDecl
 function declFrom(d: Record<string, unknown>): ToolDeclaration {
   return {
     name: str(d.name) ?? "",
-    description: str(d.description) ?? undefined,
+    description: str(d.description),
     parameters: d.parameters ?? d.input_schema ?? undefined,
   };
 }
 
-/**
- * 剩余参数：请求体里除已知字段之外的部分。
- *
- * 各协议的"已知字段"不同（OpenAI 的 messages 与 Anthropic 的 messages 同名但
- * 形状不同），所以每个解析器传自己的保留集。generationConfig 这类复合配置由
- * gemini 的保留集单独处理，避免和参数混在一栏里看不清。
- */
+/** 各协议保留字段之外的参数，包括 Gemini 的 generationConfig。 */
 export function paramsOf(body: Record<string, unknown>, reserved: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(body)) {

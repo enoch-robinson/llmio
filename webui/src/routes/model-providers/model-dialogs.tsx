@@ -41,29 +41,14 @@ import {
   emptyModelForm,
   toFormValues,
   type ModelFormValues,
+  type useModelEditor,
 } from "@/routes/model-providers/use-model-editor"
 import { ModelDiscoveryFields } from "@/routes/model-providers/model-discovery-fields"
 import { useModelMetadataPreview } from "@/routes/model-providers/use-model-metadata-preview"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 
-type ModelFormDialogProps = {
-  open: boolean
-  /** 有值即编辑，无值即新建——标题、说明与提交后的动作都由它决定 */
-  editingModel: Model | null
-  saving: boolean
-  onClose: () => void
-  onSubmit: (values: ModelFormValues, configure: boolean) => void
-}
-
-/**
- * 模型的新建 / 编辑对话框。
- *
- * 表单实例放在对话框内部：它在页面里只被这个对话框使用（页面另一处
- * `setValue` 操作的是"关联"那张表单，与此无关），留在页面只会让页面多背一个
- * 与它无关的 useForm。初值在**打开时**铺，而不是在父组件里预先 reset——
- * 打开是唯一需要初值的时刻。
- */
-export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit }: ModelFormDialogProps) {
+export function ModelFormDialog({ editor }: { editor: ReturnType<typeof useModelEditor> }) {
+  const { open, editing, saving, close, submit } = editor
   const { t } = useTranslation(["models", "common"])
   const { t: tModels } = useTranslation("models")
   const schema = useMemo(() => createModelEditSchema(tModels), [tModels])
@@ -78,122 +63,82 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
 
   useEffect(() => {
     if (open) {
-      form.reset(editingModel ? toFormValues(editingModel) : emptyModelForm)
+      form.reset(editing ? toFormValues(editing) : emptyModelForm)
       setDiscoveryOpen(false)
     }
-  }, [open, editingModel, form])
+  }, [open, editing, form])
 
   const handleInvalid = (errors: FieldErrors<ModelFormValues>) => {
     if (errors.discovery) setDiscoveryOpen(true)
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
-      <DialogContent {...returnFocus} className="max-h-[90dvh] overflow-y-auto">
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !saving) close() }}>
+      <DialogContent {...returnFocus} showCloseButton={!saving} className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{editingModel ? t("model_form.edit_title") : t("model_form.add_title")}</DialogTitle>
+          <DialogTitle>{editing ? t("model_form.edit_title") : t("model_form.add_title")}</DialogTitle>
           <DialogDescription>
-            {editingModel ? t("model_form.edit_desc") : t("model_form.add_desc")}
+            {editing ? t("model_form.edit_desc") : t("model_form.add_desc")}
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(onSubmit), handleInvalid)} className="space-y-4">
-            <FormField
-              control={form.control}
-              name="name"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t("model_form.name")}</FormLabel>
-                  <FormControl>
-                    <Input {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-
-            <FormField
-              control={form.control}
-              name="remark"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t("model_form.remark")}</FormLabel>
-                  <FormControl>
-                    <Textarea {...field} rows={3} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+          <form onSubmit={form.handleSubmit(withPrivacyChoice(submit), handleInvalid)} className="space-y-4">
+            {(["name", "remark"] as const).map(name => (
+              <FormField
+                key={name}
+                control={form.control}
+                name={name}
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t(`model_form.${name}`)}</FormLabel>
+                    <FormControl>
+                      {name === "remark" ? <Textarea {...field} rows={3} /> : <Input {...field} />}
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            ))}
 
             <div className="grid grid-cols-2 gap-4">
-              <FormField
-                control={form.control}
-                name="max_retry"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t("model_form.max_retry")}</FormLabel>
-                    <FormControl>
-                      <Input
-                        type="number"
-                        {...field}
-                        onChange={(e) => field.onChange(+e.target.value)}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name="time_out"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t("model_form.timeout")}</FormLabel>
-                    <FormControl>
-                      <Input
-                        type="number"
-                        {...field}
-                        onChange={(e) => field.onChange(+e.target.value)}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
+              {(["max_retry", "time_out"] as const).map(name => (
+                <FormField
+                  key={name}
+                  control={form.control}
+                  name={name}
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t(name === "max_retry" ? "model_form.max_retry" : "model_form.timeout")}</FormLabel>
+                      <FormControl>
+                        <Input type="number" {...field} onChange={e => field.onChange(+e.target.value)} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              ))}
             </div>
 
-            <FormField
-              control={form.control}
-              name="breaker"
-              render={({ field }) => (
-                <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                  <div className="space-y-0.5">
-                    <FormLabel className="text-base">{t("model_form.breaker")}</FormLabel>
-                  </div>
-                  <FormControl>
-                    <Checkbox checked={field.value} onCheckedChange={field.onChange} />
-                  </FormControl>
-                </FormItem>
-              )}
-            />
-
-            <FormField
-              control={form.control}
-              name="prefer_direct"
-              render={({ field }) => (
-                <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                  <div className="space-y-0.5">
-                    <FormLabel className="text-base">{t("model_form.prefer_direct")}</FormLabel>
-                    <p className="text-[13px] text-muted-foreground">{t("model_form.prefer_direct_desc")}</p>
-                  </div>
-                  <FormControl>
-                    <Checkbox checked={field.value} onCheckedChange={field.onChange} />
-                  </FormControl>
-                </FormItem>
-              )}
-            />
+            {(["breaker", "prefer_direct"] as const).map(name => (
+              <FormField
+                key={name}
+                control={form.control}
+                name={name}
+                render={({ field }) => (
+                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
+                    <div className="space-y-0.5">
+                      <FormLabel className="text-base">{t(`model_form.${name}`)}</FormLabel>
+                      {name === "prefer_direct" && (
+                        <p className="text-[13px] text-muted-foreground">{t("model_form.prefer_direct_desc")}</p>
+                      )}
+                    </div>
+                    <FormControl>
+                      <Checkbox checked={field.value} onCheckedChange={field.onChange} />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+            ))}
 
             <FormField
               control={form.control}
@@ -204,33 +149,22 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
                     <FormLabel className="text-base">{t("model_form.strategy")}</FormLabel>
                   </div>
                   <div className="grid gap-2 sm:grid-cols-2">
-                    {[
-                      {
-                        value: "lottery",
-                        title: t("model_form.strategy_lottery_title"),
-                        desc: t("model_form.strategy_lottery_desc"),
-                      },
-                      {
-                        value: "rotor",
-                        title: t("model_form.strategy_rotor_title"),
-                        desc: t("model_form.strategy_rotor_desc"),
-                      },
-                    ].map((option) => (
+                    {(["lottery", "rotor"] as const).map(strategy => (
                       <label
-                        key={option.value}
+                        key={strategy}
                         className="flex cursor-pointer items-start gap-3 rounded-md border p-3 hover:bg-accent"
                       >
                         <FormControl>
                           <Checkbox
-                            checked={field.value === option.value}
+                            checked={field.value === strategy}
                             onCheckedChange={(checked) => {
-                              if (checked) field.onChange(option.value);
+                              if (checked) field.onChange(strategy)
                             }}
                           />
                         </FormControl>
                         <div className="space-y-1">
-                          <p className="font-medium leading-none">{option.title}</p>
-                          <p className="text-[13px] text-muted-foreground">{option.desc}</p>
+                          <p className="font-medium leading-none">{t(`model_form.strategy_${strategy}_title`)}</p>
+                          <p className="text-[13px] text-muted-foreground">{t(`model_form.strategy_${strategy}_desc`)}</p>
                         </div>
                       </label>
                     ))}
@@ -246,13 +180,13 @@ export function ModelFormDialog({ open, editingModel, saving, onClose, onSubmit 
               metadata={metadataPreview}
             />
 
-            {!editingModel && <PrivacyAfterCreate />}
+            {!editing && <PrivacyAfterCreate />}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
+              <Button type="button" variant="outline" onClick={close} disabled={saving}>
                 {t("model_form.cancel")}
               </Button>
               <Button type="submit" disabled={saving}>
-                {saving ? t("model_form.saving") : editingModel ? t("common:actions.update") : t("common:actions.create")}
+                {saving ? t("model_form.saving") : editing ? t("common:actions.update") : t("common:actions.create")}
               </Button>
             </DialogFooter>
           </form>

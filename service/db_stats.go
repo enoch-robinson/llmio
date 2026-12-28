@@ -9,42 +9,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/sqlitex"
 )
 
-// 本文件量"库的现状"，供状态页使用。两条规矩都是真机打出来的：
-//
-//  1. **它不许失败。** 状态页在迁移期间每 2 秒轮询一次，而迁移正在写同一张表。
-//     原先这里一撞锁就 `InternalServerError`，前端整块报错、用户得手动刷新；
-//     更要命的是"开始迁移"那个动作**也走这条读**（只为了拿一个文件大小去做备份
-//     校验），于是撞一次锁连迁移都起不来——实测反馈就是这个形状。
-//  2. **它不许每次轮询都扫全表。** 这一组数里最难的是全表聚合（`pending_rows`
-//     要扫整表 typeof，真库 1 854 000 页）。挂个 2 秒轮询、每次都真扫，
-//     等于自己给自己制造锁竞争——读越慢，下一次撞锁的概率越高。
-//     由此派生出一条硬规矩：**这一句里只许出现 `typeof`**。它读记录头、
-//     不读载荷；任何 `length()` / `列 <> ''` 都要把载荷读出来，成正比于字节数
-//     （实测 1.36 GiB 要 0.80 秒），而这条路径在真机上一次 4.24 秒的长读
-//     就足以把整站打成 500——`journal_mode=delete` 下读事务挡写。
-//
-// 所以：常数级的那部分（pragma、文件大小）每次真读；全表聚合那部分带 TTL。
-// runtime 里没有"半真半假"的选项，两者失效原因是同一个（撞锁），
-// 所以合在一组：要么整体新鲜，要么整体是上一次的并标上 stale。
-
+// 维护期间界面每两秒轮询，整份统计一起缓存。迁移水位另从 Config 实时读取。
 const (
-	// dbStatsTTL 是这一组数的冷却期。5 秒对一张进度卡足够新鲜
-	// （真正会动的进度条走的是 state，那份读的是 Config，廉价且不缓存）。
-	dbStatsTTL = 5 * time.Second
-
-	// dbStatsMaxStale 是"拿上一次的数顶一顶"的上界。再老就不给了：
-	// 刚 VACUUM 完却显示十分钟前的大小，比不显示更容易让人得出错误结论。
-	dbStatsMaxStale = time.Minute
-
-	// dbStatsAttempts 是撞锁后的总尝试次数。一次 SQLITE_BUSY 要等满
-	// busy_timeout（实测驱动默认给 5000ms），所以次数不能多——状态页是
-	// 2 秒轮询的，读得比它慢只会让请求叠起来。
+	dbStatsTTL       = 5 * time.Second
+	dbStatsMaxStale  = time.Minute
 	dbStatsAttempts  = 3
 	dbStatsRetryGap  = 250 * time.Millisecond
 	dbStatsStmtLimit = 6 * time.Second
@@ -70,76 +45,36 @@ type DBStats struct {
 	PageSize  int64  `json:"page_size"`
 	PageCount int64  `json:"page_count"`
 	Freelist  int64  `json:"freelist_count"`
-	// DiskFree 是库所在卷的空闲字节数。给界面用来**提前算**重整（VACUUM）
-	// 够不够——它要 2× 库大小的可用空间，而这个数只有服务端问得到。
-	// 不提前给的话，用户点下去才被拒，而"差多少"还得再问一次。
-	//
-	// 它是一次 Windows API / statfs，比这组里任何一个 SQL 都便宜，
-	// 加进来不会让这条本来就是"常数量级"的读变贵。
+	// 库所在卷的空闲字节数，用于 VACUUM 空间预检。
 	DiskFree   int64 `json:"disk_free_bytes"`
 	AutoVacuum int64 `json:"auto_vacuum"`
 	Rows       int64 `json:"rows"`
-	// PendingRows / FramedRows 数的是**行**，判据取三列的并集：一行里只要还有
-	// 一列是明文就算待迁，只要有一列是帧就算已压。按单列数会让"input 迁完了、
-	// 响应体还没"这种最常见的中间态读成"待迁移 0 行"，而那正是真机上发生过的
-	// 那件事（界面报已完成，1.4 GiB 明文一行没动）。
+	// 三列取并集，输入已成帧、响应仍是明文的行会同时计入两项。
 	PendingRows int64 `json:"pending_rows"`
 	FramedRows  int64 `json:"framed_rows"`
 	BlockRows   int64 `json:"block_rows"`
 	GroupRows   int64 `json:"block_group_rows"`
 	GroupBytes  int64 `json:"block_group_bytes"`
-	// 这里**没有**"这三列此刻占多少字节"。
-	//
-	// 曾经有（`input_column_bytes` / `output_column_bytes`），是为了让界面别像
-	// 阶段 6 之前那样只报 62 MB——那时「实际占用」只算请求体列 + 组表，而库文件
-	// 是 1.47 GiB，因为响应体两列的 1.36 GiB 根本没进那个口径。
-	//
-	// 但那个数**只能靠读载荷算**：`sum(length(CAST(列 AS BLOB)))`（帧另说，
-	// 明文部分实测正比于字节数：1.36 GiB 要 0.80 秒）。它按秒轮询，就成了一次
-	// 长读事务；库跑在 `journal_mode=delete` 下读事务挡写，聊天请求等锁 5 秒
-	// 超时——整站 500。真机回执：回滚后的 7.6 GiB 库上这条聚合 4.24 秒。
-	//
-	// 界面需要的那件事有更准也更便宜的答案：**`file_size`（库占多少字节）**。
-	// 它本来就是常数量级的 pragma + os.Stat，而且比"三列加总"更全——把块表索引、
-	// freelist、别的东西都算进去了。阶段 6 想修的那个"界面少报 1.4 GiB"，
-	// 至此是由 file_size 直接回答的。WAL 下它还含 `-wal`（见 DBFileSize），
-	// 所以这个数始终是"此刻在磁盘上占多少"，而不是"主库文件多大"。
-	//
-	// 分块的字节（GroupBytes）留着：`block_groups` 是张小表（真机 57 MiB / 891 行），
-	// 聚合它 0.03 秒，而且它没有别的口径能替代。
-
-	// StatsAt 是这组数字量出来的时刻（unix 毫秒）。前端据此说明"数据截至"。
-	StatsAt int64 `json:"stats_at"`
-	// Stale 表示这一组是**上一次**量到的（本次真读失败，拿旧的顶了一下）。
-	Stale bool `json:"stale"`
+	StatsAt     int64 `json:"stats_at"` // 采样时刻，Unix 毫秒。
+	Stale       bool  `json:"stale"`    // 刷新中、读取失败或重整时回退到旧值。
 }
 
-var (
-	dbStatsMu    sync.Mutex // 保护下面两个
-	dbStatsCache *DBStats
-	dbStatsAt    time.Time
-)
+type dbStatsSnapshot struct {
+	stats DBStats
+	at    time.Time
+}
+
+var dbStatsCache atomic.Pointer[dbStatsSnapshot]
+var dbStatsMu sync.Mutex // 只允许一个请求刷新；其他请求直接读快照。
 
 // ReadDBStats 返回库的现状。**它不返回错误**：量不到就返回 nil，
 // 让调用方把整块画成"量不到"，而不是把 500 甩给一个只是想知道进度的人。
 func ReadDBStats(ctx context.Context) *DBStats {
-	if s, ok := cachedDBStats(dbStatsTTL); ok {
-		return s
-	}
-
-	// 同一瞬间可能有好几个轮询进来（多标签页、或上一次还没回来）。
-	// 抢不到就别排队——直接拿上一次的：为一个已经迟到的数再等 5 秒不值得。
 	if !dbStatsMu.TryLock() {
-		if s, ok := cachedDBStats(0); ok {
-			s.Stale = true
-			return s
-		}
-		return nil
+		return cachedDBStats()
 	}
 	defer dbStatsMu.Unlock()
-
-	// 再查一次：等锁的这段时间里可能已经有别的请求量好了。
-	if s, ok := cachedDBStats(dbStatsTTL); ok {
+	if s := cachedDBStats(); s != nil && !s.Stale {
 		return s
 	}
 
@@ -149,41 +84,29 @@ func ReadDBStats(ctx context.Context) *DBStats {
 	defer cancel()
 
 	stats, err := readDBStatsWithRetry(readCtx)
-	if err == nil {
-		stats.StatsAt = time.Now().UnixMilli()
-		// 存进缓存的是**副本**：调用方（handler）会在这份 DTO 上写 Stale，
-		// 直接把同一个指针塞进缓存的话，下一次来的人拿到的就是被人改过的数。
-		cached := *stats
-		dbStatsCache, dbStatsAt = &cached, time.Now()
-		return stats
+	if err != nil {
+		slog.Warn("db stats: 量库现状失败", "error", err)
+		return cachedDBStats()
 	}
-
-	slog.Warn("db stats: 量库现状失败，拿上一次的顶替", "error", err)
-	if s, ok := cachedDBStats(dbStatsMaxStale); ok {
-		s.Stale = true
-		return s
-	}
-	return nil
+	now := time.Now()
+	stats.StatsAt = now.UnixMilli()
+	dbStatsCache.Store(&dbStatsSnapshot{stats: *stats, at: now})
+	return stats
 }
 
-// cachedDBStats 取缓存。maxAge<=0 表示"多老都要"。
-// 返回副本：调用方（handler）会往上写 Stale，不该改到缓存本体。
-//
-// **换了库就不算数。** 这份缓存是进程级的，而这组数说的是**某一个库文件**的
-// 事：某一行的三列，某个 freelist 的页数。库路径一旦换了还接着用，症状是
-// "形状都对、内容全是另一个库的"——它不会报错，只会让界面说假话。
-// 生产里路径是写死的（`./db/llmio.db`），这条判断不花什么代价；测试里每个
-// 用例一份 TempDir 下的库，正是靠它互不串味。`models/block.go` 的组缓存
-// 出于同样的理由在 Init 时整个丢掉。
-func cachedDBStats(maxAge time.Duration) (*DBStats, bool) {
-	if dbStatsCache == nil || dbStatsCache.Path != models.DBPath {
-		return nil, false
+// 时间与数值一起发布；读者只修改自己的副本，换库或超龄后一律不复用。
+func cachedDBStats() *DBStats {
+	snapshot := dbStatsCache.Load()
+	if snapshot == nil || snapshot.stats.Path != models.DBPath {
+		return nil
 	}
-	if maxAge > 0 && time.Since(dbStatsAt) > maxAge {
-		return nil, false
+	age := time.Since(snapshot.at)
+	if age > dbStatsMaxStale {
+		return nil
 	}
-	cp := *dbStatsCache
-	return &cp, true
+	stats := snapshot.stats
+	stats.Stale = age > dbStatsTTL
+	return &stats
 }
 
 // DBFileSize 只量库占用的字节数，**不碰数据库**。
@@ -285,18 +208,8 @@ func readDBStatsOnce(ctx context.Context) (*DBStats, error) {
 		}
 	}
 
-	// 判据直接复用迁移那一套（plaintextFilter / framedFilter）：两处口径要是
-	// 分头写，界面就会给出一个与迁移自己认的候选集不一样的"待迁移行数"，
-	// 而这两个数**必须**对得上——它们说的是同一件事。
-	//
-	// **这一句里不许出现任何读载荷的东西。** 两条判据只读 `typeof`（记录头里，
-	// 真机 7.6 GiB 全表 0.076 秒），这一条是硬要求，不是优化：这个接口在任务
-	// 进行中是每 2 秒被轮询一次的，而 `journal_mode=delete` 下长读事务挡写。
-	// 曾经的形状里有个 `sum(length(CAST(列 AS BLOB)))`，在回滚后的库上要 4.24 秒
-	// ——聊天请求的写等锁超时，整站 500。那段历史写在 DBStats 的字段说明里。
-	//
-	// 判据能瘦成纯 `typeof`，靠的是那条不变量：这三列里 **TEXT 只表示非空明文**
-	// （空值一律 NULL），详细推导见 log_compress.go 六个判据常量上面那段。
+	// 与迁移共用 typeof 判据，只读记录头。DELETE 模式下扫描正文曾阻塞写入
+	// 4.24 秒；磁盘用量由 DBFileSize 提供，禁止在这里按正文长度聚合。
 	rowQ := fmt.Sprintf(`
 		SELECT count(*),
 		       COALESCE(sum(CASE WHEN %s THEN 1 ELSE 0 END), 0),
@@ -307,8 +220,6 @@ func readDBStatsOnce(ctx context.Context) (*DBStats, error) {
 		return nil, err
 	}
 
-	// 两张块表由 AutoMigrate 建，永远存在（即便是空表），所以这里不处理
-	// "表不存在"——`SELECT count(*)` 也永远不会返回零行。
 	if err := models.DB.WithContext(ctx).Raw(`SELECT count(*) FROM blocks`).
 		Row().Scan(&stats.BlockRows); err != nil {
 		return nil, err

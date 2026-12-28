@@ -3,6 +3,7 @@
   "list_title": "模型列表",
   "association_title": "模型关联列表",
   "visible_count": "显示 {{total}} 条",
+  "loading_overview": "加载模型和提供商",
   "loading_models": "加载模型列表",
   "loading_associations": "加载关联数据",
   "no_models": "暂无可关联模型",
@@ -11,6 +12,7 @@
   "no_associations_filtered": "当前筛选条件暂无关联",
   "load_failed_models": "模型与提供商加载失败",
   "load_failed_associations": "关联列表加载失败",
+  "load_failed_status": "近期记录加载失败",
   "retry": "重试",
   "filters": {
     "search": "搜索",
@@ -302,6 +304,11 @@
     "rate_limited": "请求过于频繁，请在 {{seconds}} 秒后重试",
     "rate_limited_unknown": "请求过于频繁，请稍后重试",
     "close": "关闭",
+    "start": "开始测试",
+    "toolcall": "调用工具",
+    "toolres": "工具输出",
+    "error": "错误",
+    "success": "成功",
     "execute": "执行测试"
   },
   "delete_model_dialog": {
@@ -321,11 +328,25 @@
     "association_delete_failed": "删除关联失败: {{message}}",
     "order_save_failed": "保存排序失败: {{message}}",
     "copy_model": "已复制模型名称: {{name}}",
+    "provider_models_failed": "无法加载 {{name}} 的模型列表，请手动输入模型名称：{{message}}",
+    "status_failed": "更新启用状态失败，已恢复原状态：{{message}}",
+    "association_created": "关联已创建",
+    "association_updated": "关联已更新",
+    "association_deleted": "关联已删除",
+    "association_create_failed": "创建关联失败：{{message}}",
+    "association_update_failed": "更新关联失败：{{message}}",
+    "order_saved": "模型排序已保存",
     "copy_failed": "复制失败"
   },
   "validation": {
     "name_required": "名称不能为空",
     "max_retry_required": "重试次数不能为空",
+    "model_required": "请选择模型",
+    "provider_required": "请选择提供商",
+    "provider_model_required": "请输入提供商模型名称",
+    "header_required": "请输入请求头名称",
+    "weight_positive": "权重必须大于 0",
+    "price_nonnegative": "价格不能为负数",
     "time_out_required": "超时时间不能为空"
   }
 }

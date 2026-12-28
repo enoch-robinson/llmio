@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,14 +14,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// 块表的单测盯四件事：
-//
-//  1. **还原得回来**，而且是逐字节。这是整个方案的地基。
-//  2. **同一份内容全局只存一份**。去重是收益的全部来源，退化成"每行各存各的"
-//     就等于白干（体积还比逐行压缩更差）。
-//  3. **块与行同事务**（INV-1）。行插入失败时块必须跟着回滚，否则块表会被
-//     孤儿撑爆——而孤儿是无法与"还没被引用"区分的。
-//  4. **落库的确实是帧**，不是被转义过的文本（陷阱 B）。
+func openUncachedBlockStore(t *testing.T) (*gorm.DB, *BlockStore) {
+	t.Helper()
+	return openTestDB(t), NewBlockStore(0)
+}
 
 // blockCount / groupCount 直接数表，绕过任何缓存与模型层。
 func blockCount(t *testing.T, db *gorm.DB) int64 {
@@ -41,172 +38,124 @@ func groupCount(t *testing.T, db *gorm.DB) int64 {
 	return n
 }
 
-// putGet 走一遍完整的存/取，并断言逐字节一致。
+func checkBlockRead(t *testing.T, db *gorm.DB, s *BlockStore, refs []uint32, want []byte) {
+	t.Helper()
+	got, err := s.Get(t.Context(), db, refs)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("还原不一致：%d 字节 vs %d 字节，%s", len(got), len(want), firstDiff(want, got))
+	}
+}
+
 func putGet(t *testing.T, db *gorm.DB, s *BlockStore, plain []byte) []uint32 {
 	t.Helper()
-	ctx := context.Background()
-	refs, err := s.Put(ctx, db, plain)
+	refs, err := s.Put(t.Context(), db, plain)
 	if err != nil {
-		t.Fatalf("Put 失败：%v", err)
+		t.Fatalf("Put: %v", err)
 	}
-	back, err := s.Get(ctx, db, refs)
+	if len(plain) == 0 && refs != nil {
+		t.Fatalf("空 body 应当没有引用，得到 %v", refs)
+	}
+	if len(plain) > 0 && len(refs) == 0 {
+		t.Fatal("非空 body 没有引用")
+	}
+	checkBlockRead(t, db, s, refs, plain)
+	return refs
+}
+
+func putBatchGet(t *testing.T, db *gorm.DB, s *BlockStore, input [][]byte) [][]uint32 {
+	t.Helper()
+	refs, err := s.PutBatch(t.Context(), db, input)
 	if err != nil {
-		t.Fatalf("Get 失败：%v", err)
+		t.Fatalf("PutBatch: %v", err)
 	}
-	if !bytes.Equal(back, plain) {
-		t.Fatalf("还原不一致：%d 字节 vs %d 字节", len(back), len(plain))
+	if len(refs) != len(input) {
+		t.Fatalf("返回 %d 条，输入 %d 条", len(refs), len(input))
+	}
+	for i, want := range input {
+		if (len(refs[i]) == 0) != (len(want) == 0) {
+			t.Fatalf("第 %d 行 %d 字节，引用数 %d", i, len(want), len(refs[i]))
+		}
+		checkBlockRead(t, db, s, refs[i], want)
 	}
 	return refs
 }
 
-// 主体：多行长文本（含非法 UTF-8 与内嵌 NUL），存进去再取回来必须分毫不差。
-func TestBlockStore_RoundTrip(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(1 << 20)
-	ctx := context.Background()
+func checkRefs(t *testing.T, got, want []uint32) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("引用序列 = %v，want %v", got, want)
+	}
+}
 
-	// 非法 UTF-8 与内嵌 0x00 是刻意加的：body 列里真有二进制 base64 之外的脏字节，
-	// 而 0x00 又恰好是帧 magic 的首字节，是最容易出事的一类输入。
+func TestBlockStore_RoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	s := NewBlockStore(1 << 20)
 	payloads := [][]byte{
 		[]byte(""),
 		[]byte("x"),
 		[]byte(strings.Repeat("hello world ", 100)),
 		[]byte(fmt.Sprintf("%s\x00\xff\xfe%s", bigText(20), strings.Repeat("尾巴", 900))),
-		[]byte(strings.Repeat(bigText(50), 30)),
+		[]byte(bigText(1500)),
 	}
-	for i, p := range payloads {
-		refs, err := s.Put(ctx, db, p)
-		if err != nil {
-			t.Fatalf("第 %d 份 Put 失败：%v", i, err)
-		}
-		if len(p) == 0 {
-			if refs != nil {
-				t.Fatalf("空 body 应当没有引用，得到 %d 条", len(refs))
-			}
-			continue
-		}
-		if len(refs) == 0 {
-			t.Fatalf("第 %d 份 body 非空却没有引用", i)
-		}
-		back, err := s.Get(ctx, db, refs)
-		if err != nil {
-			t.Fatalf("第 %d 份 Get 失败：%v", i, err)
-		}
-		if !bytes.Equal(back, p) {
-			t.Fatalf("第 %d 份还原不一致：%d 字节 vs %d 字节", i, len(back), len(p))
-		}
+	for _, p := range payloads {
+		putGet(t, db, s, p)
 	}
 }
 
 // 去重：第 N 轮请求体 = 第 N−1 轮 + 尾部增量，多存几轮，块表不该跟着线性涨。
 func TestBlockStore_DedupsAcrossRows(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0) // 关缓存：这条测的是块表，不是缓存
-	ctx := context.Background()
-
-	base := strings.Repeat(`{"role":"user","content":"请解释这段代码的行为与边界条件。"}`, 400)
-	var (
-		refsAll [][]uint32
-		last    = base
-	)
-	for i := 0; i < 8; i++ {
-		last = last + fmt.Sprintf("\n{\"turn\":%d, \"content\":\"第 %d 轮的增量\"}", i, i)
-		refs, err := s.Put(ctx, db, []byte(last))
-		if err != nil {
-			t.Fatalf("第 %d 轮 Put 失败：%v", i, err)
-		}
-		refsAll = append(refsAll, refs)
-		back, err := s.Get(ctx, db, refs)
-		if err != nil {
-			t.Fatalf("第 %d 轮 Get 失败：%v", i, err)
-		}
-		if !bytes.Equal(back, []byte(last)) {
-			t.Fatalf("第 %d 轮还原不一致", i)
-		}
-	}
-
+	db, s := openUncachedBlockStore(t) // 关缓存：这条测的是块表，不是缓存
 	distinct := map[uint32]bool{}
 	total := 0
-	for _, r := range refsAll {
-		for _, id := range r {
-			distinct[id] = true
-			total++
+	last := strings.Repeat(`{"role":"user","content":"请解释这段代码的行为与边界条件。"}`, 400)
+	for i := range 8 {
+		last += fmt.Sprintf("\n{\"turn\":%d, \"content\":\"第 %d 轮的增量\"}", i, i)
+		refs := putGet(t, db, s, []byte(last))
+		if i == 7 {
+			fresh := 0
+			for _, id := range refs {
+				if !distinct[id] {
+					fresh++
+				}
+			}
+			if fresh > 4 {
+				t.Fatalf("最后一轮新增了 %d 个块（共 %d 条引用）", fresh, len(refs))
+			}
 		}
+		for _, id := range refs {
+			distinct[id] = true
+		}
+		total += len(refs)
 	}
-	// 8 轮里前 7 轮的正文是完全重叠的：总引用数应当远多于唯一块数，
-	// 而且唯一块数不应随轮数线性增长（那说明去重根本没生效）。
 	if len(distinct) >= total {
 		t.Fatalf("引用 %d 条、唯一块 %d 个：完全没有去重", total, len(distinct))
 	}
 	if got := blockCount(t, db); int(got) != len(distinct) {
-		t.Fatalf("块表 %d 行，引用里出现 %d 个不同块 id：两者必须相等", got, len(distinct))
-	}
-	// 最后一轮的引用应当绝大部分是前三轮已经写过的老块。
-	lastRefs := refsAll[len(refsAll)-1]
-	fresh := 0
-	for _, id := range lastRefs {
-		if !sawIn(refsAll[:len(refsAll)-1], id) {
-			fresh++
-		}
-	}
-	if fresh > 4 {
-		t.Fatalf("最后一轮新增了 %d 个块（共 %d 条引用）——尾部增量不该产生这么多新块",
-			fresh, len(lastRefs))
+		t.Fatalf("块表 %d 行，引用中出现 %d 个不同块", got, len(distinct))
 	}
 }
 
-func sawIn(all [][]uint32, id uint32) bool {
-	for _, r := range all {
-		for _, x := range r {
-			if x == id {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// 幂等：同一份内容存两遍，块表一行都不该多。
 func TestBlockStore_PutIsIdempotent(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-	body := []byte(strings.Repeat(bigText(30), 20))
+	db, s := openUncachedBlockStore(t)
+	body := []byte(bigText(600))
 
-	first, err := s.Put(ctx, db, body)
-	if err != nil {
-		t.Fatalf("第一次 Put 失败：%v", err)
-	}
+	first := putGet(t, db, s, body)
 	before := blockCount(t, db)
-	second, err := s.Put(ctx, db, body)
-	if err != nil {
-		t.Fatalf("第二次 Put 失败：%v", err)
-	}
+	second := putGet(t, db, s, body)
 	if after := blockCount(t, db); after != before {
 		t.Fatalf("重复写入让块表从 %d 涨到 %d", before, after)
 	}
-	if len(first) != len(second) {
-		t.Fatalf("两次引用数不同：%d vs %d", len(first), len(second))
-	}
-	for i := range first {
-		if first[i] != second[i] {
-			t.Fatalf("第 %d 条引用不同：%d vs %d", i, first[i], second[i])
-		}
-	}
+	checkRefs(t, second, first)
 }
 
-// INV-1：行事务回滚，块必须跟着回滚。
-//
-// 这条不成立的话，任何一次失败的请求都会在块表里留下永远没人引用的孤儿，
-// 而孤儿和"已被未提交事务写入的块"在库面上长得一模一样，事后无从分辨。
-func TestBlockStore_RollsBackWithTransaction(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-
+func checkBlockRollback(t *testing.T, db *gorm.DB, write func(*gorm.DB) error) {
+	t.Helper()
 	boom := errors.New("行插入失败")
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if _, err := s.Put(ctx, tx, []byte(strings.Repeat(bigText(30), 20))); err != nil {
+		if err := write(tx); err != nil {
 			return err
 		}
 		if blockCount(t, tx) == 0 {
@@ -225,18 +174,21 @@ func TestBlockStore_RollsBackWithTransaction(t *testing.T) {
 	}
 }
 
+func TestBlockStore_RollsBackWithTransaction(t *testing.T) {
+	db, s := openUncachedBlockStore(t)
+	checkBlockRollback(t, db, func(tx *gorm.DB) error {
+		_, err := s.Put(t.Context(), tx, []byte(bigText(600)))
+		return err
+	})
+}
+
 // 落库的组必须是**真帧**，不是被 JSON 转义过的文本（陷阱 B）。
 func TestBlockStore_GroupsAreFramesInDB(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	putGet(t, db, s, []byte(strings.Repeat(bigText(40), 25)))
+	db, s := openUncachedBlockStore(t)
+	putGet(t, db, s, []byte(bigText(1000)))
 
 	// 字段名要能被 GORM 映射回列名（RawLen → raw_len），否则扫出来恒为零。
-	var rows []struct {
-		ID     uint
-		Data   []byte
-		RawLen int
-	}
+	var rows []BlockGroup
 	if err := db.Raw(`SELECT id, data, raw_len FROM block_groups`).Scan(&rows).Error; err != nil {
 		t.Fatalf("读组表失败：%v", err)
 	}
@@ -263,8 +215,7 @@ func TestBlockStore_GroupsAreFramesInDB(t *testing.T) {
 // 组超过 BlockGroupTarget 要拆开，别攒成一个巨大的 BLOB——
 // 那会让"随机读只解一组"的代价失去上界。
 func TestBlockStore_SplitsLargeGroups(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	// 随机内容不可压，能确保原始字节真的超过一个组的目标。
 	body := randomBytes(3 * BlockGroupTarget)
 	putGet(t, db, s, body)
@@ -283,17 +234,14 @@ func TestBlockStore_SplitsLargeGroups(t *testing.T) {
 
 // 引用指向不存在的块必须**明确报错**，不能悄悄返回半截数据。
 func TestBlockStore_DanglingRefErrors(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
+	db, s := openUncachedBlockStore(t)
 	ctx := context.Background()
 	if _, err := s.Get(ctx, db, []uint32{999999}); err == nil {
 		t.Fatal("引用指向不存在的块，Get 却成功了")
 	}
 	// 组被删掉（GC 出错）也要报错，而不是拼出短一截的 body。
-	refs := putGet(t, db, s, []byte(strings.Repeat(bigText(30), 20)))
-	if err := db.Exec(`DELETE FROM block_groups`).Error; err != nil {
-		t.Fatalf("删组失败：%v", err)
-	}
+	refs := putGet(t, db, s, []byte(bigText(600)))
+	execFixture(t, db, `DELETE FROM block_groups`)
 	fresh := NewBlockStore(0) // 换个没缓存的实例，避免旧缓存把删掉的组挡住
 	if _, err := fresh.Get(ctx, db, refs); err == nil {
 		t.Fatal("组已被删，Get 却成功了")
@@ -311,23 +259,14 @@ func TestEncodeRefs_RoundTrip(t *testing.T) {
 		{0xFFFFFFFF, 0, 1 << 31},
 	} {
 		frame := EncodeRefs(refs)
-		if len(refs) == 0 {
-			if frame == nil {
-				continue // 空序列允许编码成 nil
-			}
+		if len(refs) == 0 && frame == nil {
+			continue
 		}
 		got, err := DecodeRefs(frame)
 		if err != nil {
 			t.Fatalf("解引用失败：%v", err)
 		}
-		if len(got) != len(refs) {
-			t.Fatalf("引用数 %d，解出 %d", len(refs), len(got))
-		}
-		for i := range refs {
-			if got[i] != refs[i] {
-				t.Fatalf("第 %d 条引用 %d，解出 %d", i, refs[i], got[i])
-			}
-		}
+		checkRefs(t, got, refs)
 	}
 }
 
@@ -445,16 +384,8 @@ func distinctRow(i, n int) []byte {
 	return out
 }
 
-// 这一条是阶段 3 真机发现（线上组平均只有 **7.70 KiB**，按 256 KiB 打包能再省
-// **35.9%**）在单测里的缩影：**逐行写是一行一个组，批量写是一批几个组。**
-//
-// 组越小，每组 16 字节帧头的占比越高，组间的短程重复也越吃不到。历史行迁移
-// 必须走批量那条，否则迁完还是这个 7.70 KiB 的形态，等于白迁。
 func TestBlockStore_PutBatchPacksInsteadOfPerRow(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-
+	db, s := openUncachedBlockStore(t)
 	const rows, each = 8, 100 << 10
 
 	// 逐行写：每行各封各的组
@@ -466,19 +397,7 @@ func TestBlockStore_PutBatchPacksInsteadOfPerRow(t *testing.T) {
 		t.Fatalf("逐行写 %d 行应当是 %d 个组，得到 %d——分组规则变了？", rows, rows, perRow)
 	}
 
-	// 同样规模、不同内容，一次批量写
-	batch := make([][]byte, rows)
-	for i := range batch {
-		batch[i] = distinctRow(100+i, each)
-	}
-	refs, err := s.PutBatch(ctx, db, batch)
-	if err != nil {
-		t.Fatalf("PutBatch 失败：%v", err)
-	}
-	if len(refs) != rows {
-		t.Fatalf("返回 %d 行的引用，输入是 %d 行", len(refs), rows)
-	}
-
+	putBatchGet(t, db, s, distinctRows(100, rows, each))
 	batched := groupCount(t, db) - perRow
 	// 8 × 100 KiB = 800 KiB，按 256 KiB 封口至少 4 个、最多 5 个
 	if batched > int64(rows*each/BlockGroupTarget)+1 {
@@ -488,154 +407,55 @@ func TestBlockStore_PutBatchPacksInsteadOfPerRow(t *testing.T) {
 	if batched >= perRow {
 		t.Fatalf("批量 %d 个组、逐行 %d 个组——批量没有起到打包作用", batched, perRow)
 	}
-
-	// 每一行都要能原样取回来
-	for i, b := range batch {
-		back, err := s.Get(ctx, db, refs[i])
-		if err != nil {
-			t.Fatalf("第 %d 行取回失败：%v", i, err)
-		}
-		if !bytes.Equal(back, b) {
-			t.Fatalf("第 %d 行还原不一致：%d 字节 vs %d 字节", i, len(back), len(b))
-		}
-	}
 }
 
-// 空行必须保持下标对齐：返回的引用序列与输入一一对应，否则调用方会把 A 行的
-// 引用写到 B 行身上——那是静默的数据错位，两条路径都不会报错。
-//
-// 注意"分不出块"这件事在这一层不存在：CutPoints 对任何非空输入都会切出至少
-// 一块（末尾那一刀是补的）。"小于 4 KiB 就不进块表"是钩子层（inputBlockMin）
-// 的决定，不是存储层的。
 func TestBlockStore_PutBatchKeepsAlignment(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-
+	db, s := openUncachedBlockStore(t)
 	a := distinctRow(21, 64<<10)
 	b := distinctRow(22, 40<<10)
 	plains := [][]byte{nil, a, {}, b, nil}
-
-	refs, err := s.PutBatch(ctx, db, plains)
-	if err != nil {
-		t.Fatalf("PutBatch 失败：%v", err)
-	}
-	if len(refs) != len(plains) {
-		t.Fatalf("返回 %d 条，输入 %d 条", len(refs), len(plains))
-	}
-	for i, want := range []bool{false, true, false, true, false} {
-		if got := len(refs[i]) > 0; got != want {
-			t.Fatalf("第 %d 行（%d 字节）该不该有引用：期望 %v，得到 %v",
-				i, len(plains[i]), want, got)
-		}
-	}
-	// 两个大行各取一次、分别比对：引用一旦错位，这里必炸
-	for _, tc := range []struct {
-		i    int
-		want []byte
-	}{{1, a}, {3, b}} {
-		back, err := s.Get(ctx, db, refs[tc.i])
-		if err != nil {
-			t.Fatalf("第 %d 行取回失败：%v", tc.i, err)
-		}
-		if !bytes.Equal(back, tc.want) {
-			t.Fatalf("第 %d 行的引用指向了别的行：取回 %d 字节，该行是 %d 字节",
-				tc.i, len(back), len(tc.want))
-		}
-	}
+	putBatchGet(t, db, s, plains)
 }
 
-// 一批里两行内容相同：只该插一份块，两行的引用序列完全相同。
-//
-// 这是批量相对逐行多出来的那份收益（批内去重），也是迁移里最常见的情形——
-// 历史行彼此高度重叠。
 func TestBlockStore_PutBatchDedupsWithinBatch(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-
+	db, s := openUncachedBlockStore(t)
 	one := distinctRow(3, 80<<10)
-	refs, err := s.PutBatch(ctx, db, [][]byte{one, one, distinctRow(4, 80<<10)})
-	if err != nil {
-		t.Fatalf("PutBatch 失败：%v", err)
-	}
-	if len(refs[0]) != len(refs[1]) {
-		t.Fatalf("两行内容相同，引用数却不同：%d vs %d", len(refs[0]), len(refs[1]))
-	}
-	for i := range refs[0] {
-		if refs[0][i] != refs[1][i] {
-			t.Fatalf("第 %d 条引用不同：%d vs %d", i, refs[0][i], refs[1][i])
-		}
-	}
-	// 块表行数 = 两行内容合起来的唯一块数，不能是两份
-	var want int64
+	refs := putBatchGet(t, db, s, [][]byte{one, one, distinctRow(4, 80<<10)})
+	checkRefs(t, refs[1], refs[0])
 	seen := map[uint32]bool{}
-	for _, r := range refs {
-		for _, id := range r {
-			if !seen[id] {
-				seen[id] = true
-				want++
-			}
+	for _, row := range refs {
+		for _, id := range row {
+			seen[id] = true
 		}
 	}
+	want := int64(len(seen))
 	if got := blockCount(t, db); got != want {
 		t.Fatalf("块表 %d 行，引用里只出现 %d 个不同块——批内没有去重", got, want)
 	}
 }
 
-// INV-1 对批量路径同样成立：事务回滚，这一批写的块与组一个都不许留。
 func TestBlockStore_PutBatchRollsBackWithTransaction(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
-
-	batch := make([][]byte, 6)
-	for i := range batch {
-		batch[i] = distinctRow(200+i, 60<<10)
-	}
-
-	boom := errors.New("这一批里有一行写失败")
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if _, err := s.PutBatch(ctx, tx, batch); err != nil {
-			return err
-		}
-		if blockCount(t, tx) == 0 {
-			t.Fatal("事务内应当已经写进了块")
-		}
-		return boom
+	db, s := openUncachedBlockStore(t)
+	batch := distinctRows(200, 6, 60<<10)
+	checkBlockRollback(t, db, func(tx *gorm.DB) error {
+		_, err := s.PutBatch(t.Context(), tx, batch)
+		return err
 	})
-	if !errors.Is(err, boom) {
-		t.Fatalf("期望事务因 %v 回滚，实际 %v", boom, err)
-	}
-	if n := blockCount(t, db); n != 0 {
-		t.Fatalf("事务回滚后块表还剩 %d 行（INV-1 破了）", n)
-	}
-	if n := groupCount(t, db); n != 0 {
-		t.Fatalf("事务回滚后组表还剩 %d 行", n)
-	}
 }
 
-// 单行 Put 必须就是"一批只有一行"的 PutBatch，两条路的引用序列要逐个相同。
-//
-// 这条守的是**线上写路径没有被批量那条路带偏**：线上每个请求一次 Put，
-// 它打出来的 7.70 KiB 小组是阶段 3 真机量过的既成事实，不能被顺手改掉。
+func distinctRows(start, count, size int) [][]byte {
+	rows := make([][]byte, count)
+	for i := range rows {
+		rows[i] = distinctRow(start+i, size)
+	}
+	return rows
+}
+
 func TestBlockStore_PutMatchesPutBatchOfOne(t *testing.T) {
-	db := openCompressDB(t)
-	s := NewBlockStore(0)
-	ctx := context.Background()
+	db, s := openUncachedBlockStore(t)
 
 	body := distinctRow(9, 120<<10)
 	putRefs := putGet(t, db, s, body)
-	batchRefs, err := s.PutBatch(ctx, db, [][]byte{body})
-	if err != nil {
-		t.Fatalf("PutBatch 失败：%v", err)
-	}
-	if len(putRefs) != len(batchRefs[0]) {
-		t.Fatalf("两条路的引用数不同：%d vs %d", len(putRefs), len(batchRefs[0]))
-	}
-	for i := range putRefs {
-		if putRefs[i] != batchRefs[0][i] {
-			t.Fatalf("第 %d 条引用不同：%d vs %d", i, putRefs[i], batchRefs[0][i])
-		}
-	}
+	batchRefs := putBatchGet(t, db, s, [][]byte{body})
+	checkRefs(t, batchRefs[0], putRefs)
 }

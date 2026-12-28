@@ -20,16 +20,13 @@ func codeBindingKind(name string) string {
 	return credentialSchema(name)
 }
 
-func parseCode(text string, emit func(kind, rule string, start, end int)) {
-	parseScopedCode(text, emit, nil)
-}
-
-func parseScopedCode(text string, emit, literal credentialEmitter) {
+func (p credentialParser) code(text string) {
 	// Never truncate into a comment, literal or unfinished expression.
-	if len(text) == 0 || len(text) > 64<<10 || emit == nil {
+	if len(text) == 0 || len(text) > 64<<10 || p.emit == nil {
 		return
 	}
-	focused := literal != nil
+	focused, emit := p.focused, p.emit
+	literal := p.literalSink(literalCode)
 	bind := func(name string, start, end int, envFallback bool) {
 		if end-start <= 2 {
 			return

@@ -2,8 +2,6 @@ package handler
 
 import (
 	"errors"
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,246 +24,156 @@ type AuthKeyRequest struct {
 }
 
 func GetAuthKeys(c *gin.Context) {
-	// 解析分页参数
-	params, err := common.ParsePagination(c)
-	if err != nil {
-		common.BadRequest(c, err.Error())
+	params, ok := pageParams(c)
+	if !ok {
 		return
 	}
-
-	// 构建查询
 	query := models.DB.Model(&models.AuthKey{})
-
-	// 搜索过滤
 	if search := strings.TrimSpace(c.Query("search")); search != "" {
 		like := "%" + search + "%"
 		query = query.Where("name LIKE ? OR key LIKE ?", like, like)
 	}
-
-	// 状态过滤
-	if status := strings.TrimSpace(c.Query("status")); status != "" {
-		switch status {
-		case "active":
-			query = query.Where("status = ?", true)
-		case "inactive":
-			query = query.Where("status = ?", false)
+	for _, filter := range []struct{ key, yes, no string }{
+		{"status", "active", "inactive"},
+		{"allow_all", "true", "false"},
+	} {
+		switch value := strings.TrimSpace(c.Query(filter.key)); value {
+		case "":
+		case filter.yes, filter.no:
+			query = query.Where(filter.key+" = ?", value == filter.yes)
 		default:
-			common.BadRequest(c, "Invalid status filter")
+			common.BadRequest(c, "Invalid "+filter.key+" filter")
 			return
 		}
 	}
+	listPage[models.AuthKey](c, query, params, "auth keys")
+}
 
-	// AllowAll 过滤
-	if allowAll := strings.TrimSpace(c.Query("allow_all")); allowAll != "" {
-		switch allowAll {
-		case "true":
-			query = query.Where("allow_all = ?", true)
-		case "false":
-			query = query.Where("allow_all = ?", false)
-		default:
-			common.BadRequest(c, "Invalid allow_all filter")
-			return
+func authKeyID(c *gin.Context) (uint64, bool) {
+	return parseID(c, c.Param("id"), "Invalid ID")
+}
+
+func loadAuthKey(c *gin.Context, id uint64) (models.AuthKey, bool) {
+	key, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(c.Request.Context())
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.NotFound(c, "Auth key not found")
+		return key, false
+	}
+	return key, !apiFailed(c, err, "Failed to load auth key: ")
+}
+
+func bindAuthKey(c *gin.Context, req *AuthKeyRequest) bool {
+	if !bindBody(c, req) {
+		return false
+	}
+	if err := validateAuthKeyRequest(*req); err != nil {
+		common.BadRequest(c, err.Error())
+		return false
+	}
+	return true
+}
+
+func (req AuthKeyRequest) values(c *gin.Context) *models.AuthKey {
+	var expiresAt *time.Time
+	if req.ExpiresAt != nil {
+		parsed, err := time.Parse(time.RFC3339, *req.ExpiresAt)
+		if err != nil {
+			common.BadRequest(c, "Invalid expires_at format, must be RFC3339")
+			return nil
 		}
+		expiresAt = &parsed
 	}
-
-	// 执行分页查询
-	keys := make([]models.AuthKey, 0)
-	total, err := common.PaginateQuery(
-		query.Order("id DESC"),
-		params,
-		&keys,
-	)
-	if err != nil {
-		common.InternalServerError(c, "Failed to query auth keys: "+err.Error())
-		return
+	return &models.AuthKey{
+		Name:      req.Name,
+		Status:    req.Status,
+		IOLog:     new(req.IOLog != nil && *req.IOLog),
+		AllowAll:  req.AllowAll,
+		Models:    sanitizeModels(req.Models),
+		ExpiresAt: expiresAt,
 	}
-
-	// 返回分页响应
-	response := common.NewPaginationResponse(keys, total, params)
-	common.Success(c, response)
 }
 
 func CreateAuthKey(c *gin.Context) {
 	var req AuthKeyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindAuthKey(c, &req) {
 		return
 	}
-
-	if err := validateAuthKeyRequest(req); err != nil {
-		common.BadRequest(c, err.Error())
-		return
-	}
-
 	key, err := token.GenerateRandomChars(36)
-	if err != nil {
-		common.InternalServerError(c, "Failed to generate key: "+err.Error())
+	if apiFailed(c, err, "Failed to generate key: ") {
 		return
 	}
-	var expiresAt *time.Time
-	if req.ExpiresAt != nil {
-		parsedExpiresAt, err := time.Parse(time.RFC3339, *req.ExpiresAt)
-		if err != nil {
-			common.BadRequest(c, "Invalid expires_at format, must be RFC3339")
-			return
-		}
-		expiresAt = &parsedExpiresAt
-	}
-
-	ctx := c.Request.Context()
-	ioLog := false
-	if req.IOLog != nil {
-		ioLog = *req.IOLog
-	}
-
-	authKey := models.AuthKey{
-		Name:      req.Name,
-		Key:       fmt.Sprintf("%s%s", consts.KeyPrefix, key),
-		Status:    req.Status,
-		IOLog:     new(ioLog),
-		AllowAll:  req.AllowAll,
-		Models:    sanitizeModels(req.Models),
-		ExpiresAt: expiresAt,
-	}
-
-	if err := gorm.G[models.AuthKey](models.DB).Create(ctx, &authKey); err != nil {
-		common.InternalServerError(c, "Failed to create auth key: "+err.Error())
+	authKey := req.values(c)
+	if authKey == nil {
 		return
 	}
-	service.InvalidateAuthKeyCache()
-
-	common.Success(c, authKey)
+	authKey.Key = consts.KeyPrefix + key
+	err = gorm.G[models.AuthKey](models.DB).Create(c.Request.Context(), authKey)
+	if !apiFailed(c, err, "Failed to create auth key: ") {
+		service.InvalidateAuthKeyCache()
+		common.Success(c, *authKey)
+	}
 }
 
 func UpdateAuthKey(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID")
-		return
-	}
-
+	id, ok := authKeyID(c)
 	var req AuthKeyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !ok || !bindAuthKey(c, &req) {
 		return
 	}
-
-	if err := validateAuthKeyRequest(req); err != nil {
-		common.BadRequest(c, err.Error())
+	if _, ok := loadAuthKey(c, id); !ok {
 		return
 	}
-
+	update := req.values(c)
+	if update == nil {
+		return
+	}
 	ctx := c.Request.Context()
-
-	if _, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			common.NotFound(c, "Auth key not found")
-			return
-		}
-		common.InternalServerError(c, "Failed to load auth key: "+err.Error())
-		return
-	}
-
-	var expiresAt *time.Time
-	if req.ExpiresAt != nil {
-		parsedExpiresAt, err := time.Parse(time.RFC3339, *req.ExpiresAt)
-		if err != nil {
-			common.BadRequest(c, "Invalid expires_at format, must be RFC3339")
-			return
-		}
-		expiresAt = &parsedExpiresAt
-	}
-
-	ioLog := false
-	if req.IOLog != nil {
-		ioLog = *req.IOLog
-	}
-
-	update := models.AuthKey{
-		Name:      req.Name,
-		Status:    req.Status,
-		IOLog:     new(ioLog),
-		AllowAll:  req.AllowAll,
-		Models:    sanitizeModels(req.Models),
-		ExpiresAt: expiresAt,
-	}
-
+	keys := gorm.G[models.AuthKey](models.DB).Where("id = ?", id)
 	if update.ExpiresAt == nil {
-		if _, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Update(ctx, "expires_at", nil); err != nil {
-			common.InternalServerError(c, "Failed to update expires_at: "+err.Error())
+		_, err := keys.Update(ctx, "expires_at", nil)
+		if apiFailed(c, err, "Failed to update expires_at: ") {
 			return
 		}
 	}
-
-	if _, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Updates(ctx, update); err != nil {
-		common.InternalServerError(c, "Failed to update auth key: "+err.Error())
+	_, err := keys.Updates(ctx, *update)
+	if apiFailed(c, err, "Failed to update auth key: ") {
 		return
 	}
-
-	updated, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx)
-	if err != nil {
-		common.InternalServerError(c, "Failed to load updated auth key: "+err.Error())
-		return
+	updated, err := keys.First(ctx)
+	if !apiFailed(c, err, "Failed to load updated auth key: ") {
+		service.InvalidateAuthKeyCache()
+		common.Success(c, updated)
 	}
-	service.InvalidateAuthKeyCache()
-
-	common.Success(c, updated)
 }
 
 func DeleteAuthKey(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID")
+	id, ok := authKeyID(c)
+	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-	if _, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Delete(ctx); err != nil {
-		common.InternalServerError(c, "Failed to delete auth key: "+err.Error())
-		return
+	_, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Delete(c.Request.Context())
+	if !apiFailed(c, err, "Failed to delete auth key: ") {
+		service.InvalidateAuthKeyCache()
+		common.SuccessWithMessage(c, "Deleted", gin.H{"id": id})
 	}
-	service.InvalidateAuthKeyCache()
-	common.SuccessWithMessage(c, "Deleted", gin.H{"id": id})
 }
 
-// ToggleAuthKeyStatus 切换 AuthKey 状态
 func ToggleAuthKeyStatus(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID")
+	id, ok := authKeyID(c)
+	if !ok {
 		return
 	}
-
-	ctx := c.Request.Context()
-
-	// 获取当前的 AuthKey
-	authKey, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			common.NotFound(c, "Auth key not found")
-			return
-		}
-		common.InternalServerError(c, "Failed to load auth key: "+err.Error())
+	authKey, ok := loadAuthKey(c, id)
+	if !ok {
 		return
 	}
-
-	// 切换状态
-	newStatus := !*authKey.Status
-	update := models.AuthKey{
-		Status: &newStatus,
+	authKey.Status = new(!*authKey.Status)
+	update := models.AuthKey{Status: authKey.Status}
+	_, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Updates(c.Request.Context(), update)
+	if !apiFailed(c, err, "Failed to update status: ") {
+		service.InvalidateAuthKeyCache()
+		common.Success(c, authKey)
 	}
-
-	if _, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Updates(ctx, update); err != nil {
-		common.InternalServerError(c, "Failed to update status: "+err.Error())
-		return
-	}
-	service.InvalidateAuthKeyCache()
-
-	// 返回更新后的记录
-	authKey.Status = &newStatus
-	common.Success(c, authKey)
 }
 
 // GetAuthKeysList 获取所有项目（AuthKey）的简化列表（ID 和 Name）。

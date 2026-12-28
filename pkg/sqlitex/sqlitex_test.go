@@ -1,146 +1,203 @@
 package sqlitex
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
-
-	_ "github.com/glebarez/go-sqlite"
+	"time"
 )
 
-// 本文件钉住线上那次"整库死锁到重启"的根因，以及本包的修复。
-//
-// 复现的形状（与生产同一份驱动、同一种回滚日志模式）：
-//
-//	读者池：BEGIN + SELECT，一直持着 SHARED（模拟一次慢查询）
-//	写者池：BEGIN + INSERT（拿到 RESERVED），COMMIT 时等不到 EXCLUSIVE，
-//	        等满 busy_timeout 返回 SQLITE_BUSY——**事务此时仍然开着**
-//
-// 原生驱动下，database/sql 会把这条带着未结束事务的连接放回池子：
-// 下一次 Begin 直接报 "cannot start a transaction within a transaction (1)"，
-// 而且那条事务的锁一直不放——线上所有读写都等满 5 秒然后 500。
-//
-// 受保护驱动下，COMMIT 失败会先自己 ROLLBACK，连接干净地回池，下一笔事务正常。
-
-func openPool(t *testing.T, driverName, dsn string) *sql.DB {
+func checkSQL(t *testing.T, err error) {
 	t.Helper()
-	db, err := sql.Open(driverName, dsn)
 	if err != nil {
-		t.Fatalf("打开 %s 失败：%v", driverName, err)
+		t.Fatal(err)
 	}
+}
+
+func openPool(t *testing.T, name, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open(name, dsn)
+	checkSQL(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
 	return db
 }
 
-// commitBusy 制造一次"COMMIT 撞 BUSY"，返回写者池。读者事务由调用方收尾。
-func commitBusy(t *testing.T, writer, reader *sql.DB) {
+func begin(t *testing.T, db *sql.DB) *sql.Tx {
 	t.Helper()
-
-	if _, err := writer.Exec(`CREATE TABLE IF NOT EXISTS t (x INTEGER)`); err != nil {
-		t.Fatalf("建表失败：%v", err)
-	}
-
-	readerTx, err := reader.Begin()
-	if err != nil {
-		t.Fatalf("读者 Begin 失败：%v", err)
-	}
-	var n int
-	// 一句读就让这条连接持住 SHARED，直到它回滚。
-	if err := readerTx.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
-		t.Fatalf("读者查询失败：%v", err)
-	}
-
-	writerTx, err := writer.Begin()
-	if err != nil {
-		t.Fatalf("写者 Begin 失败：%v", err)
-	}
-	if _, err := writerTx.Exec(`INSERT INTO t (x) VALUES (1)`); err != nil {
-		t.Fatalf("写者 INSERT 失败：%v", err)
-	}
-	commitErr := writerTx.Commit()
-	if commitErr == nil {
-		t.Fatalf("期望 COMMIT 撞上读者的 SHARED 报 SQLITE_BUSY，实际成功")
-	}
-	if !strings.Contains(commitErr.Error(), "SQLITE_BUSY") && !strings.Contains(commitErr.Error(), "database is locked") {
-		t.Fatalf("期望 COMMIT 报锁冲突，实际：%v", commitErr)
-	}
-	if err := readerTx.Rollback(); err != nil {
-		t.Fatalf("读者回滚失败：%v", err)
-	}
+	tx, err := db.Begin()
+	checkSQL(t, err)
+	return tx
 }
 
-func TestGuardedDriver_CommitBusyDoesNotPoisonConn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "guarded.db")
+func execSQL(t *testing.T, db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, stmt string) {
+	t.Helper()
+	_, err := db.Exec(stmt)
+	checkSQL(t, err)
+}
+
+// 同一写连接上复现 COMMIT 等不到读者释放 SHARED 锁的故障。
+// 另开连接池验证 PENDING 锁已释放，避免只看到写者自己的事务状态。
+func TestCommitBusy(t *testing.T) {
 	Register()
+	for _, name := range []string{"sqlite", DriverName} {
+		t.Run(name, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "busy.db") + "?_pragma=busy_timeout(150)&_pragma=journal_mode(delete)"
+			writer := openPool(t, name, dsn)
+			reader := openPool(t, "sqlite", dsn)
+			execSQL(t, writer, "CREATE TABLE t (v TEXT NOT NULL)")
+			read := begin(t, reader)
+			defer read.Rollback()
+			var count int
+			checkSQL(t, read.QueryRow("SELECT count(*) FROM t").Scan(&count))
 
-	writer := openPool(t, DriverName, path+"?_pragma=busy_timeout(150)")
-	reader := openPool(t, "sqlite", path+"?_pragma=busy_timeout(150)")
+			tx := begin(t, writer)
+			execSQL(t, tx, "INSERT INTO t VALUES ('uncommitted')")
+			err := tx.Commit()
+			if err == nil || errors.Is(err, driver.ErrBadConn) ||
+				!strings.Contains(err.Error(), "SQLITE_BUSY") && !strings.Contains(err.Error(), "database is locked") {
+				t.Fatalf("Commit = %v, want original busy error", err)
+			}
+			if name == "sqlite" {
+				checkSQL(t, read.Rollback())
+				_, err := writer.Begin()
+				if err == nil || !strings.Contains(err.Error(), "cannot start a transaction within a transaction") {
+					t.Fatalf("stock driver did not reproduce leaked transaction: %v", err)
+				}
+				return
+			}
 
-	commitBusy(t, writer, reader)
-
-	// 修复的核心断言：撞过 BUSY 之后，池里那条连接仍然能开新事务并写完。
-	// 原生驱动在这里会报 "cannot start a transaction within a transaction (1)"。
-	for i := 0; i < 3; i++ {
-		tx, err := writer.Begin()
-		if err != nil {
-			t.Fatalf("第 %d 次 Begin 失败（连接被泄漏的事务污染了）：%v", i+1, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO t (x) VALUES (?)`, i+2); err != nil {
-			t.Fatalf("第 %d 次 INSERT 失败：%v", i+1, err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("第 %d 次 COMMIT 失败：%v", i+1, err)
-		}
-	}
-
-	var got int
-	if err := writer.QueryRow(`SELECT count(*) FROM t`).Scan(&got); err != nil {
-		t.Fatalf("收尾查询失败：%v", err)
-	}
-	// 撞 BUSY 的那一笔必须整笔回滚（不是"半行"）：库里的 3 行只可能来自后面
-	// 三次成功提交。多出来的那一行说明失败的事务其实被提交了一部分——那是最糟的形状。
-	if got != 3 {
-		t.Fatalf("期望 3 行（失败那笔已完整回滚 + 3 次成功提交），实际 %d", got)
+			const hangBound = 1500 * time.Millisecond
+			clean := openPool(t, DriverName, dsn)
+			start := time.Now()
+			checkSQL(t, clean.QueryRow("SELECT count(*) FROM t").Scan(&count))
+			if took := time.Since(start); count != 0 || took > hangBound {
+				t.Fatalf("independent read: count=%d elapsed=%s", count, took)
+			}
+			checkSQL(t, read.Rollback())
+			start = time.Now()
+			execSQL(t, clean, "INSERT INTO t VALUES ('clean')")
+			if took := time.Since(start); took > hangBound {
+				t.Fatalf("independent insert took %s", took)
+			}
+			for range 3 {
+				tx := begin(t, writer)
+				execSQL(t, tx, "INSERT INTO t VALUES ('retry')")
+				checkSQL(t, tx.Commit())
+			}
+			checkSQL(t, clean.QueryRow("SELECT count(*) FROM t").Scan(&count))
+			if count != 4 {
+				t.Fatalf("got %d rows, want clean insert and three retries", count)
+			}
+		})
 	}
 }
 
-// 对照：原生驱动必须复现出用户看到的那句话。这条不是"测别人的 bug"，
-// 而是证明上面的修复确实针对了一个真实存在的失败路径。
-func TestStockDriver_CommitBusyPoisonsConn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "stock.db")
-	writer := openPool(t, "sqlite", path+"?_pragma=busy_timeout(150)")
-	reader := openPool(t, "sqlite", path+"?_pragma=busy_timeout(150)")
+var driverSeq atomic.Int64
 
-	commitBusy(t, writer, reader)
-
-	_, err := writer.Begin()
-	if err == nil {
-		t.Fatalf("原生驱动下期望下一次 Begin 报 cannot start a transaction within a transaction，实际成功——" +
-			"这条测试没抓住它要抓的路径")
-	}
-	if !strings.Contains(err.Error(), "cannot start a transaction within a transaction") {
-		t.Fatalf("期望 BEGIN 报 'cannot start a transaction within a transaction'，实际：%v", err)
-	}
+type failingDriver struct {
+	opens, closes atomic.Int32
+	txErr, sqlErr error
 }
 
-func TestIsNoActiveTx(t *testing.T) {
+func (d *failingDriver) Open(string) (driver.Conn, error) {
+	d.opens.Add(1)
+	return &failingConn{d}, nil
+}
+
+type failingConn struct{ *failingDriver }
+
+func (c *failingConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (c *failingConn) Begin() (driver.Tx, error)           { return c, nil }
+func (c *failingConn) Commit() error                       { return c.txErr }
+func (c *failingConn) Rollback() error                     { return c.txErr }
+func (c *failingConn) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func (c *failingConn) ExecContext(_ context.Context, stmt string, _ []driver.NamedValue) (driver.Result, error) {
+	if stmt != "ROLLBACK" {
+		return nil, fmt.Errorf("unexpected SQL: %s", stmt)
+	}
+	return nil, c.sqlErr
+}
+
+// 让 database/sql 实际归还或丢弃连接，再用 Ping 确认是否复用。
+func TestRollbackFallback(t *testing.T) {
+	busy := errors.New("database is locked (5) (SQLITE_BUSY)")
+	ended := errors.New("SQL logic error: cannot rollback - no transaction is active (1)")
 	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
+		name                string
+		finish              func(*sql.Tx) error
+		txErr, sqlErr, want error
 	}{
-		{"nil", nil, true},
-		{"标准说法", errString("cannot rollback - no transaction is active"), true},
-		{"别的说法", errString("database is locked (5) (SQLITE_BUSY)"), false},
+		{"commit/discard", (*sql.Tx).Commit, busy, busy, driver.ErrBadConn},
+		{"commit/reuse", (*sql.Tx).Commit, busy, nil, busy},
+		{"commit/ended", (*sql.Tx).Commit, ended, ended, ended},
+		{"rollback/discard", (*sql.Tx).Rollback, busy, busy, driver.ErrBadConn},
+		{"rollback/reuse", (*sql.Tx).Rollback, busy, nil, nil},
 	} {
-		if got := isNoActiveTx(tc.err); got != tc.want {
-			t.Fatalf("%s：期望 %v，实际 %v", tc.name, tc.want, got)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			d := &failingDriver{txErr: tc.txErr, sqlErr: tc.sqlErr}
+			name := fmt.Sprintf("failed-tx-%d", driverSeq.Add(1))
+			sql.Register(name, &guardedDriver{base: d})
+			db := openPool(t, name, ":memory:")
+			var discard int32
+			if tc.want == driver.ErrBadConn {
+				discard = 1
+			}
+			if err := tc.finish(begin(t, db)); err != tc.want {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			checkPool := func(want int32) {
+				t.Helper()
+				if opens, closes := d.opens.Load(), d.closes.Load(); opens != want || closes != discard {
+					t.Fatalf("opened/closed %d/%d, want %d/%d", opens, closes, want, discard)
+				}
+			}
+			checkPool(1)
+			checkSQL(t, db.Ping())
+			checkPool(1 + discard)
+		})
 	}
 }
 
-type errString string
+func TestConnForwarding(t *testing.T) {
+	Register()
+	db := openPool(t, DriverName, filepath.Join(t.TempDir(), "forward.db"))
+	checkSQL(t, db.Ping())
+	execSQL(t, db, "CREATE TABLE f (v TEXT)")
+	stmt, err := db.Prepare("INSERT INTO f VALUES (?)")
+	checkSQL(t, err)
+	_, err = stmt.Exec("prepared")
+	checkSQL(t, err)
+	checkSQL(t, stmt.Close())
 
-func (e errString) Error() string { return string(e) }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	read, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	checkSQL(t, err)
+	var got string
+	checkSQL(t, read.QueryRowContext(ctx, "SELECT v FROM f").Scan(&got))
+	checkSQL(t, read.Commit())
+	if got != "prepared" {
+		t.Fatalf("got %q, want prepared", got)
+	}
+	tx := begin(t, db)
+	execSQL(t, tx, "INSERT INTO f VALUES ('rolled-back')")
+	checkSQL(t, tx.Rollback())
+	var count int
+	checkSQL(t, db.QueryRow("SELECT count(*) FROM f").Scan(&count))
+	if count != 1 {
+		t.Fatalf("got %d rows after rollback, want 1", count)
+	}
+}

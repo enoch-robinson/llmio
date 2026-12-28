@@ -1,23 +1,21 @@
-import type {
-  AgentSnapshotData, AgentSnapshotFilterCounts, AgentSnapshotKeyData, AgentSnapshotView, SnapshotRange,
+import {
+  compareKeyData, costComparison, LATENCY_KEYS,
+  type AgentSnapshotData, type AgentSnapshotKeyData, type AgentSnapshotView, type SnapshotRange,
 } from "@/lib/agent-snapshot"
+import { CURRENCY_CODES } from "@/lib/log-diagnostic-values"
 export const SNAPSHOT_HISTORY_VERSION = 1
 export const SNAPSHOT_HISTORY_MAX_BYTES = 32 * 1024
 const FORMAT = "llmio.agent-snapshot-history", MAX_TIME = 8_640_000_000_000_000, MAX_METRIC = 1e15
 const VIEWS = new Set<AgentSnapshotView>(["trend", "breakdown", "latency", "errors", "models", "other"])
-const CURRENCIES = new Set("USD CNY EUR GBP JPY HKD TWD KRW SGD AUD CAD CHF INR".split(" "))
+const CURRENCIES = new Set(CURRENCY_CODES.split(" "))
 const FILTER_KEYS = ["provider", "model", "key", "name", "ua", "status", "total"] as const
 const COUNT_KEYS = ["total", "finished", "success", "failed", "running", "promptTokens", "completionTokens", "totalTokens", "cachedTokens", "totalRetries", "errorCategoryCount"] as const
 const KEY_KEYS = [...COUNT_KEYS, "successRate", "cacheHitRate", "avgRetries", "mixedCurrency", "currency", "cost", "firstChunkMs", "tps", "proxyMs"] as const
-const LATENCY_KEYS = ["p50", "p90", "p95", "p99", "avg", "max"] as const
+
 const SNAPSHOT_KEYS = ["generatedAt", "range", "view", "filter", "statsTruncated", "outputTruncated", "truncated", "keyData"] as const
 export type SnapshotHistoryError = "tooLarge" | "invalidJson" | "unsupportedVersion" | "invalidSchema"
 export type SnapshotHistoryCostStatus = "comparable" | "mixed" | "differentCurrency" | "unavailable"
-export interface SnapshotHistorySnapshot {
-  generatedAt: number | null; range: SnapshotRange | null; view: AgentSnapshotView
-  filter: AgentSnapshotFilterCounts; statsTruncated: boolean; outputTruncated: boolean
-  truncated: boolean; keyData: AgentSnapshotKeyData
-}
+export type SnapshotHistorySnapshot = Pick<AgentSnapshotData, (typeof SNAPSHOT_KEYS)[number]>
 export interface SnapshotHistoryFile {
   format: typeof FORMAT; version: typeof SNAPSHOT_HISTORY_VERSION; snapshot: SnapshotHistorySnapshot
 }
@@ -46,12 +44,12 @@ const copyLatency = (value: Latency): Latency => ({
 })
 const safeCurrency = (value: unknown): string | null =>
   typeof value === "string" && CURRENCIES.has(value) ? value : null
-const round = (value: number, digits: number) => Math.round(value * 10 ** digits) / 10 ** digits
+
 /** Whitelisted export: time, filter counts, truncation, aggregates and restricted currency only. */
 export function buildSnapshotHistory(data: AgentSnapshotData): SnapshotHistoryFile {
   const k = data.keyData, f = data.filter, mixedCurrency = k.mixedCurrency === true
   const currency = mixedCurrency ? null : safeCurrency(k.currency)
-  const cost = !mixedCurrency && currency !== null && k.cost !== null && isMetric(k.cost) ? k.cost : null
+  const cost = currency !== null && isMetric(k.cost) ? k.cost : null
   // 持久化的是本期聚合快照：不含上期对照与长尾分组，截断只反映本期扫描。
   const statsTruncated = data.statsTruncated === true
   return {
@@ -79,9 +77,7 @@ export function serializeSnapshotHistory(data: AgentSnapshotData): string {
 function parseLatency(value: unknown): Latency | null {
   if (!isRecord(value) || !exactKeys(value, LATENCY_KEYS)) return null
   if (!LATENCY_KEYS.every((key) => value[key] === null || isMetric(value[key]))) return null
-  const out = {} as Latency
-  for (const key of LATENCY_KEYS) out[key] = value[key] as number | null
-  return out
+  return copyLatency(value as Latency)
 }
 function parseSnapshot(raw: unknown): SnapshotHistorySnapshot | null {
   if (!isRecord(raw) || !exactKeys(raw, SNAPSHOT_KEYS)) return null
@@ -98,12 +94,11 @@ function parseSnapshot(raw: unknown): SnapshotHistorySnapshot | null {
   if (!counts.every(isCount)) return null
   const [provider, model, key, name, ua, status, total] = counts as number[]
   if (total !== provider + model + key + name + ua + status) return null
-  if (typeof statsTruncated !== "boolean" || typeof outputTruncated !== "boolean" || typeof truncated !== "boolean") return null
-  if (truncated !== (statsTruncated || outputTruncated)) return null
+  if (typeof statsTruncated !== "boolean" || outputTruncated !== false || truncated !== statsTruncated) return null
   if (!isRecord(keyData) || !exactKeys(keyData, KEY_KEYS) || !COUNT_KEYS.every((field) => isCount(keyData[field]))) return null
   const kTotal = keyData.total as number, kSuccess = keyData.success as number, kFailed = keyData.failed as number
   if (keyData.finished !== kSuccess + kFailed || kFailed > kTotal || (keyData.finished as number) > kTotal || (keyData.running as number) > kTotal) return null
-  const rate = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100)
+  const rate = (v: unknown) => v === null || (isMetric(v) && v <= 100)
   if (!rate(keyData.successRate) || !rate(keyData.cacheHitRate)) return null
   if (keyData.avgRetries !== null && !isMetric(keyData.avgRetries)) return null
   if (typeof keyData.mixedCurrency !== "boolean") return null
@@ -138,26 +133,20 @@ export function parseSnapshotHistory(text: string): SnapshotHistoryParseResult {
 export function compareSnapshotHistory(data: AgentSnapshotData, history: SnapshotHistorySnapshot): SnapshotHistoryComparison {
   const current = buildSnapshotHistory(data).snapshot
   const duration = (range: SnapshotRange | null) => range ? range.to - range.from : null
-  const curDuration = duration(current.range), historyDuration = duration(history.range)
-  const sameWindow = curDuration !== null && historyDuration !== null && curDuration === historyDuration
+  const sameWindow = current.range !== null && duration(current.range) === duration(history.range)
   const truncated = current.statsTruncated || history.statsTruncated
   const totalsComparable = sameWindow && !truncated
-  const ck = current.keyData, hk = history.keyData
-  const delta = (cur: number | null, prev: number | null, digits: number) =>
-    totalsComparable && cur !== null && prev !== null ? round(cur - prev, digits) : null
-  let costStatus: SnapshotHistoryCostStatus = "unavailable"
-  if (ck.mixedCurrency || hk.mixedCurrency) costStatus = "mixed"
-  else if (ck.currency !== null && hk.currency !== null && ck.currency !== hk.currency) costStatus = "differentCurrency"
-  else if (ck.currency !== null && hk.currency !== null && ck.cost !== null && hk.cost !== null) costStatus = "comparable"
+  const costStatus = costComparison(current.keyData, history.keyData)
+  const delta = totalsComparable ? compareKeyData(current.keyData, history.keyData) : null
   return {
     sameWindow, truncated, totalsComparable, costStatus,
     deltas: {
-      total: totalsComparable ? ck.total - hk.total : null,
-      failed: totalsComparable ? ck.failed - hk.failed : null,
-      successRate: delta(ck.successRate, hk.successRate, 1),
-      totalTokens: totalsComparable ? ck.totalTokens - hk.totalTokens : null,
-      firstChunkP95: delta(ck.firstChunkMs.p95, hk.firstChunkMs.p95, 2),
-      cost: totalsComparable && costStatus === "comparable" ? round(ck.cost as number - (hk.cost as number), 6) : null,
+      total: delta?.totalDelta ?? null,
+      failed: delta?.failedDelta ?? null,
+      successRate: delta?.successRateDelta ?? null,
+      totalTokens: delta?.totalTokensDelta ?? null,
+      firstChunkP95: delta?.firstChunkP95Delta ?? null,
+      cost: delta?.costDelta ?? null,
     },
   }
 }

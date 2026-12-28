@@ -63,6 +63,11 @@ type fastObservation struct {
 	revision uint64
 }
 
+var fastPauses = map[string]error{
+	"temporary": ErrFastTemporary,
+	"exhausted": ErrFastExhausted,
+}
+
 func (m *Manager) fastStateLocked(model string) fastObservation {
 	v := m.fastEvidence[model]
 	if !v.until.IsZero() && !time.Now().Before(v.until) {
@@ -80,7 +85,7 @@ func (m *Manager) observeFast(t *boundTransport, status, retry string) {
 	}
 	prev := m.fastStateLocked(t.model)
 	recovered := t.probe && status == "verified" && prev.revision == t.probeRevision
-	if !recovered && status != "exhausted" && (prev.status == "exhausted" || prev.status == "temporary" && status != "temporary") {
+	if !recovered && fastPauses[prev.status] != nil && status != "exhausted" && status != prev.status {
 		return // A delayed response must not undo a newer pause.
 	}
 	m.fastRevision++
@@ -112,59 +117,72 @@ func plainRejection(raw []byte) bool {
 	return fields["param"] == "" || fields["param"] == "service_tier"
 }
 
-func fastFailure(requested bool, status int, code, param string) (string, error) {
+func fastFailure(requested bool, status int, code, param string) error {
 	if status == http.StatusUnauthorized {
-		return "", nil
+		return nil
 	}
 	// Use explicit machine signals only. A generic 429 or plan-wide failure
 	// still belongs to the account, even on a Fast request.
 	switch code {
 	case "fast_usage_limit_exceeded", "service_tier_usage_limit_exceeded":
-		return "exhausted", ErrFastExhausted
+		return ErrFastExhausted
 	case "fast_unavailable", "service_tier_unavailable", "fast_rate_limit_exceeded":
-		return "temporary", ErrFastTemporary
+		return ErrFastTemporary
 	case "fast_not_allowed", "service_tier_not_allowed":
-		return "restricted", ErrFastRestricted
+		return ErrFastRestricted
 	}
 	// Rejection of the parameter itself is not evidence against Fast unless
 	// we actually requested it. In particular it never authorizes replay of
 	// a standard request.
 	if !requested {
-		return "", nil
+		return nil
 	}
-	switch code {
-	case "unsupported_service_tier", "service_tier_not_supported":
-	case "unsupported_parameter", "unsupported_value", "invalid_value", "subscription_sharing_unsupported_capability":
+	if code != "unsupported_service_tier" && code != "service_tier_not_supported" {
 		if param != "service_tier" {
-			return "", nil
+			return nil
 		}
-	case "rate_limit_exceeded":
-		if param == "service_tier" {
-			return "temporary", ErrFastTemporary
+		switch code {
+		case "rate_limit_exceeded":
+			return ErrFastTemporary
+		case "unsupported_parameter", "unsupported_value", "invalid_value", "subscription_sharing_unsupported_capability":
+		default:
+			return nil
 		}
-		return "", nil
-	default:
-		return "", nil
 	}
 	switch status {
 	case 400, 422:
-		return "unsupported", ErrFastRejected
+		return ErrFastRejected
 	case 403:
-		return "restricted", ErrFastRestricted
+		return ErrFastRestricted
 	case 200:
-		return "unsupported", ErrFastUnsupported
+		return ErrFastUnsupported
 	}
-	return "", nil
+	return nil
+}
+
+func fastErrorStatus(err error) string {
+	switch {
+	case errors.Is(err, ErrFastUnsupported):
+		return "unsupported"
+	case errors.Is(err, ErrFastRestricted):
+		return "restricted"
+	}
+	for status, pause := range fastPauses {
+		if errors.Is(err, pause) {
+			return status
+		}
+	}
+	return "unknown"
 }
 
 func (m *Manager) requestFailure(t *boundTransport, session context.Context, token string, status int, code, param, requestID, retry string, rotating bool, rejection []byte) error {
 	if t != nil {
-		if state, err := fastFailure(t.fast, status, code, param); err != nil {
+		if err := fastFailure(t.fast, status, code, param); err != nil {
 			if err == ErrFastRejected && !plainRejection(rejection) {
 				// An ambiguous error proves neither unsupported Fast nor safe replay.
 				return ErrInvalid
 			}
-			m.observeFast(t, state, retry)
+			m.observeFast(t, fastErrorStatus(err), retry)
 			return err
 		}
 	}
@@ -219,17 +237,7 @@ func (m *Manager) TestFast(ctx context.Context, authorized time.Time, model stri
 		return "unknown", ErrUnavailable
 	}
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrFastUnsupported):
-			return "unsupported", err
-		case errors.Is(err, ErrFastRestricted):
-			return "restricted", err
-		case errors.Is(err, ErrFastTemporary):
-			return "temporary", err
-		case errors.Is(err, ErrFastExhausted):
-			return "exhausted", err
-		}
-		return "unknown", err
+		return fastErrorStatus(err), err
 	}
 	status := servedFast(actual)
 	m.observeFast(&t, status, "")
@@ -238,7 +246,7 @@ func (m *Manager) TestFast(ctx context.Context, authorized time.Time, model stri
 	if m.session != t.session {
 		return "unknown", ErrUnavailable
 	}
-	if current := m.fastStateLocked(model).status; current == "exhausted" || current == "temporary" {
+	if current := m.fastStateLocked(model).status; fastPauses[current] != nil {
 		return current, nil
 	}
 	return status, nil

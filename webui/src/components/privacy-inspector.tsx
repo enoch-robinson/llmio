@@ -8,7 +8,7 @@ import { PrivacyPicker } from './privacy-picker'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import type { Config, Preview, Route, Scope } from '@/lib/privacy'
+import { auditLevels, type Config, type Preview, type Route, type Scope } from '@/lib/privacy'
 import { Choice, Help, InspectionIssues, PrivacySection } from './privacy-controls'
 import { Badge } from './ui/badge'
 
@@ -34,12 +34,6 @@ const examples = {
 }
 const columns = 'grid gap-4 sm:grid-cols-2'
 
-function combinedExposure(rows: NonNullable<Preview['decisions']>) {
-  const exposed = rows.filter(row => row.action !== 'mask' && row.action !== 'block')
-  return exposed.some(row => ['PERSON', 'ADDRESS'].includes(row.kind)) &&
-    exposed.filter(row => ['PERSON', 'ADDRESS', 'PHONE', 'EMAIL', 'ID', 'CARD', 'PASSPORT'].includes(row.kind)).length >= 2
-}
-
 function DecisionSummary({ rows }: { rows: NonNullable<Preview['decisions']> }) {
   const { t } = useTranslation('privacy')
   return (
@@ -55,7 +49,7 @@ function DecisionSummary({ rows }: { rows: NonNullable<Preview['decisions']> }) 
               </Badge>
             </div>
             <div className={muted}>
-              {sources?.map(s => `${s.policy} · ${t(s.action)}`).join(' / ') || t('displayOnlyHint')}
+              {sources?.map(s => `${s.policy} · ${t(s.action)}`).join(' / ')}
             </div>
           </li>
         ))}
@@ -122,6 +116,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
   const [pending, setPending] = useState<Draft>()
   const active = useRef<AbortController | undefined>(undefined)
   const busy = matches(pending)
+  const missingLink = scope?.kind === 'association_ids' && !link
+  const disabled = busy || missingLink
   if (checks && !current) setChecks(undefined)
   if (pending && !busy) setPending(undefined)
   useEffect(() => () => { active.current?.abort() }, [config, routes, allRoutes])
@@ -149,9 +145,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
         body: JSON.stringify({ config, key_id: Number(key), association_id: target, model, settings_only: settingsOnly, sample: settingsOnly ? undefined : source, document: !settingsOnly && json }),
       })
       if (controller.signal.aborted) return
-      // The gateway's display projection may retain arbitrary unrecognized input.
-      const masked = Object.values(examples).includes(source) ? result.masked : undefined
-      const check = { result: { ...result, masked }, link: target, settingsOnly }
+      const check = { result, link: target, settingsOnly }
       // A requested or redirected route resolves the original request.
       // Keep the initial candidate list: subsequent responses only describe one route.
       if (!compare || !current) setChecks({ config, routes, allRoutes, request: check })
@@ -212,7 +206,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
           </label>
         )}
         <MissingConditions keyId={key} model={model} />
-        <Button variant="outline" disabled={!model || busy || (scope?.kind === 'association_ids' && !link)}
+        <Button variant="outline" disabled={!model || disabled}
           onClick={() => preview(true)}>
           <Layers />{t('viewSettings')}
         </Button>
@@ -225,7 +219,7 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
           <span className={muted}>{t('runExample')}</span>
           {(['development', 'contact', 'email', 'picture', 'tool'] as const).map(kind => (
             <Button key={kind} variant="secondary" size="sm" className="h-auto max-w-full whitespace-normal py-2"
-              disabled={busy || (scope?.kind === 'association_ids' && !link)}
+              disabled={disabled}
               onClick={() => {
                 const source = examples[kind]
                 setSample(source)
@@ -255,8 +249,8 @@ export function Inspector({ config, routes, allRoutes = routes, scope }: Omit<Dr
             invalidate()
           }}
         />
-        {scope?.kind === 'association_ids' && !link && <p className={muted}>{t('noRoutes')}</p>}
-        <Button disabled={!sample.trim() || busy || (scope?.kind === 'association_ids' && !link)} onClick={() => preview()}>
+        {missingLink && <p className={muted}>{t('noRoutes')}</p>}
+        <Button disabled={!sample.trim() || disabled} onClick={() => preview()}>
           <ScanSearch />{t('try')}
         </Button>
         {busy && <p role="status" className={muted}>{t('outbound.checking')}</p>}
@@ -317,7 +311,7 @@ function Outcome({ check, routes, config, model, heading }: {
   }
   const summary = decision()
   const level = config.audit?.level || 'counts'
-  const audit = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
+
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2 rounded-md border p-3">
       <h3 className={`text-base font-semibold ${rejected || noCandidate ? 'text-destructive' : ''}`}>
@@ -337,7 +331,6 @@ function Outcome({ check, routes, config, model, heading }: {
           {result.restricted && action !== 'trusted_only' && <Badge variant="outline">{t('trusted_only')}</Badge>}
           {result.partial && <p>{!rejected && result.issues?.length ? t('uncheckedWarning') : t('partial')}</p>}
           <InspectionIssues issues={result.issues} />
-          {combinedExposure(decisions) && <p className="rounded-md bg-muted px-3 py-2">{t('combinedHint')}</p>}
           {rewrites && <RewriteLocations result={result} />}
           {!rejected && !noCandidate && action !== 'select_route' && !eligible?.length && <span>{t('outbound.unknown')}</span>}
           {!!eligible?.length && (
@@ -354,8 +347,8 @@ function Outcome({ check, routes, config, model, heading }: {
         </>
       )}
       <h4 className="border-t pt-2 font-medium">{t('outbound.logs')}</h4>
-      <span>IO · {t(result.sanitized_log_allowed === undefined ? 'outbound.unknownLog' : result.sanitized_log_allowed ? 'logAllowed' : 'metadataOnly')}</span>
-      <span>{t('auditLevel')} · {t(audit[level])}</span>
+      <span>IO · {t(action === 'off' ? 'offHint' : action === 'select_route' ? 'outbound.unknownLog' : 'metadataOnly')}</span>
+      <span>{t('auditLevel')} · {t(auditLevels[level])}</span>
       {result.restore_allowed !== undefined && <span>{t(result.restore_allowed ? 'restoreAllowed' : 'restoreDenied')}</span>}
       {settingsOnly && <p className={muted}>{t('outbound.logHint')}</p>}
       {!settingsOnly && (!!counts.length || !!decisions.length) && (
@@ -370,12 +363,6 @@ function Outcome({ check, routes, config, model, heading }: {
         </PrivacySection>
       )}
       {!!result.policies?.length && <Sources config={config} policies={result.policies} showNames={!settingsOnly} />}
-      {!settingsOnly && !rejected && result.masked && (
-        <PrivacySection icon={ScanSearch} title={t('outbound.maskedExample')}>
-          <p className={muted}>{t('outbound.safe')}</p>
-          <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{result.masked}</pre>
-        </PrivacySection>
-      )}
     </section>
   )
 }
@@ -385,13 +372,12 @@ function Sources({ config, policies, showNames }: { config: Config; policies: st
   return (
     <PrivacySection icon={Layers} title={t('effective')} count={policies.length}>
       {showNames && <span>{policies.join(' / ')}</span>}
-      {(['secrets', 'personal', 'infrastructure', 'no_restore', 'store'] as const).map(field => {
-        const sources = config.policies.filter(p => policies.includes(p.name) &&
-          (field === 'store' ? p.retention !== 'sanitized' : p[field]))
+      {(['secrets', 'personal', 'infrastructure', 'no_restore'] as const).map(field => {
+        const sources = config.policies.filter(p => policies.includes(p.name) && p[field])
         if (!sources.length) return null
         return (
           <div key={field} className="grid gap-1">
-            <span className="font-medium">{t(field === 'store' ? 'metadataOnly' : field === 'no_restore' ? 'restoreDenied' : field)}</span>
+            <span className="font-medium">{t(field === 'no_restore' ? 'restoreDenied' : field)}</span>
             {sources.map(p => <span key={p.name} className={muted}>{p.name} · {t(p.mode)}</span>)}
           </div>
         )

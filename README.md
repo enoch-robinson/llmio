@@ -2,60 +2,79 @@
 
 English | [中文](README_cn.md)
 
-Develop on short-lived branches from `origin/main` and open PRs against this fork's `main` for integration and release. `master` only mirrors upstream. Use `ghcr.io/enoch-robinson/llmio:latest` for the customized build. See [branch and release procedures](docs/fork-maintenance.md) (Chinese).
+LLMIO is a self-hosted Go gateway for OpenAI, Anthropic and Gemini. Route requests across providers by weight and inspect usage, latency and cost in the console.
 
-LLMIO is a Go-based LLM load‑balancing gateway that provides a unified REST API, weighted scheduling, observability, and a modern admin UI for LLM clients (openclaw / claude code / codex / gemini cli / cherry studio / open webui). It helps you integrate OpenAI, Anthropic, Gemini, and other model capabilities in a single service.
+[First request](#first-request) · [Deployment](#deployment) · [API endpoints](#api-endpoints) · [Development](#development) · [Wiki (中文)](wiki/Home.md)
+
+## Quick start
+
+### Docker
+
+Use a Docker runtime and registry proxy that support OCI Zstd. Set `TOKEN` to a long random admin secret in your shell. An empty token disables both management and inference authentication. Keep port `7070` local; use a [TLS reverse proxy](wiki/Deployment.md#反向代理) for remote access.
+
+```bash
+docker run -d --name llmio \
+  -p 127.0.0.1:7070:7070 -v "$PWD/db:/app/db" \
+  -e GIN_MODE=release -e TZ=Asia/Shanghai \
+  -e TOKEN="${TOKEN:?Set the admin token first}" \
+  ghcr.io/enoch-robinson/llmio:latest
+```
+
+### First request
+
+1. Sign in at <http://127.0.0.1:7070/> with `TOKEN`. In **Providers**, add an `openai` provider with its API base URL (e.g. `https://api.openai.com/v1`) and upstream API key.
+2. In **Models**, create `gpt-4o-mini` as the client-facing name. Add an enabled association to that provider and an actual Chat Completions model ID your account can use. Set weight to `1`.
+3. In **API Keys**, create an enabled AuthKey restricted to `gpt-4o-mini`. Set `LLMIO_API_KEY` to that key, not the admin or upstream secret. This request consumes upstream quota.
+
+```bash
+curl http://127.0.0.1:7070/openai/v1/chat/completions \
+  -H "Authorization: Bearer ${LLMIO_API_KEY:?Set the client AuthKey first}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Check the reply and **Request Logs**. See the [illustrated setup](wiki/Getting-Started.md) and [protocol examples](wiki/API-Access.md) (Chinese).
+
+**Personal ChatGPT OAuth (experimental):** Review the [requirements and setup](docs/chatgpt-oauth.md) before connecting in **Providers**. Requires `TOKEN`; encryption keys are managed automatically by default. **Existing all-model AuthKeys also gain access to published ChatGPT models.** Review permissions before upgrading. Subscription inference requires an AuthKey, not `TOKEN`. Set `LLMIO_CHATGPT_DISABLED=true` to disable the integration.
 
 **QQ group: 1083599685**
 
 ## Live Demo
 
-A demo instance is deployed on Vercel: **https://llmio-rust.vercel.app/**
-
-Console token: `demo`
-
-It is a showcase, not a service to rely on. The console is fully interactive — three
-providers, two models with weighted routing, and a day of request logs are seeded so
-every page has something to show. Two things are deliberately not real: every
-provider credential is a placeholder (`sk-demo-*`), so "test connectivity" fails; and
-the database lives in the function's temporary storage, so it resets whenever the
-instance is recycled. Background scheduling (log retention, compression, space
-reclamation) does not run there. See [docs/vercel-demo.md](docs/vercel-demo.md) for
-how the deployment is put together and why it is demo-only.
+[Vercel demo](https://llmio-rust.vercel.app/) · Console token: `demo`. Explore three providers, two weighted models and a day of logs. **Do not enter real credentials.** Connectivity tests fail with the `sk-demo-*` placeholders. Recycling resets the temporary database; scheduled retention, compression and reclamation are disabled. [Demo deployment and limits](docs/vercel-demo.md).
 
 ## Architecture
 
 ![LLMIO Architecture](./docs/llmio.svg)
 
 ## Features
-- **Unified API**: Compatible with OpenAI Chat Completions, OpenAI Responses, Gemini Native, and Anthropic Messages. Supports both streaming and non‑streaming passthrough.
-- **Protocol bridge**: When the client protocol differs from the upstream protocol, requests are translated automatically (OpenAI ⇄ Anthropic, streaming events included). Anything that cannot be carried across is either rejected outright (the router moves on) or recorded field by field — never dropped silently. See [Protocol Bridge](#protocol-bridge).
-- **Custom headers & session keys**: Each model–provider association can carry headers with `{{...}}` placeholders, and a session key is derived in stages from the request body, an inbound session header or a conversation root hash, always non-empty — so upstreams that require a session header (opencode, for example) work out of the box. See [Custom Headers & Session Keys](#custom-headers--session-keys).
-- **Weighted scheduling**: `balancers/` provides two strategies (random by weight / priority by weight). You can route based on tool calling, structured output, and multimodal capability.
-- **Admin Web UI**: React + TypeScript + Tailwind + Vite console covering the dashboard, analytics, quick start, providers, model routing, request logs, session comparison, quota, auth keys, and system configuration.
-- **Quota & balance**: Normalizes the many different usage / balance APIs of upstreams into one structure, with three kinds of data source: built-in adapters, HTTP, and sandboxed JavaScript. See [Quota & Balance](#quota--balance).
-- **Time-of-day pricing**: Multipliers for the input / cache-read / output prices by period, configured per model–provider association, with one global workday calendar and holiday syncing. See [Time-of-Day Pricing](#time-of-day-pricing).
-- **Usage analytics**: Five views — time series, multi-dimensional breakdown, latency distribution, error grouping and model performance — with a custom time range and multi-value filters. See [Usage Analytics](#usage-analytics).
-- **Request logs & session comparison**: Multi-select filters on the log page, full request / response inspection per entry, and a comparison page that analyzes up to 6 logs at once in the order a cache actually builds a prefix.
-- **Access keys**: Issue a separate key per client, each with its own enable / disable state, expiry, model allow-list and whether request bodies are recorded. Usage count and last-used time are tracked per key, and both the log and analytics pages can filter by it.
-- **Log retention**: The Settings page sets the retention window and the scheduled-cleanup switch (checked hourly in the background); the log page also offers a manual cleanup, and past runs are listed in a cleanup history.
-- **Rate limiting & failure handling**: Built‑in rate‑limit fallback, a per-model circuit breaker, and provider connectivity checks for fault isolation.
-- **Local persistence**: Pure Go SQLite (`db/llmio.db`) for config and request logs, ready to use out of the box.
-- **Database compression & space reclamation**: Request bodies are content-defined chunked and globally deduplicated; historical rows can be migrated in place, paused, resumed, and rolled back. Freed space can be returned to the filesystem while the service keeps running, and a large hole can be reclaimed in one pass with a full rebuild (which needs an offline window and about twice the database size on disk). Measured on a copy of a production database: 7.06 GiB → 1.47 GiB. See [Database Compression & Space Reclamation](#database-compression--space-reclamation).
-- **Session tracking**: Pass `session_id` in any request body (works with `extra_body` in OpenAI SDK) to tag logs with a session identifier. Filter and search by `session_id` in the admin UI or via `GET /api/logs?session_id=`.
-- **Observability**: Every request is recorded with TraceID, latency breakdown (proxy / first-chunk / completion time), TPS, token usage (input / cached / output), and optional full IO logging. Per-request cost is calculated from configurable per-million-token prices (CNY / USD) and shown in the log detail view alongside provider and model metadata.
+
+Clients include OpenClaw, Claude Code, Codex, Gemini CLI, Cherry Studio and Open WebUI.
+
+- **REST API:** Streaming and non-streaming passthrough for OpenAI Chat Completions, Responses, Anthropic Messages and Gemini Native. [OpenAI Decisions](docs/openai-decisions.md) preserves per-question answers and probabilities for judgments, classification and scoring.
+- **Routing:** `balancers/` supports weighted random selection or priority, with filters for tools, structured output and multimodal input, rate-limit fallback, per-model circuit breakers and provider connectivity tests. See [Protocol Bridge](#protocol-bridge) and [Custom Headers & Session Keys](#custom-headers--session-keys).
+- **Console:** React, TypeScript, Tailwind and Vite power the dashboard, quickstart, provider and model routing, keys, settings, [quota & balance](#quota--balance), [time-of-day pricing](#time-of-day-pricing) and [usage analytics](#usage-analytics) with multi-select filters.
+- **Access:** Enable or disable each client key, set expiry, allowed models and IO recording. Track use count and last use; filter logs and analytics by key.
+- **Logs:** Inspect TraceID, provider, model, proxy/first-chunk/completion times, TPS, input/cached/output tokens and cost (configurable CNY or USD per million tokens). Multi-select filters narrow results. Inspect recorded requests and responses or compare up to 6 logs in cache-prefix order.
+- **Sessions:** Send `session_id` in the request body (OpenAI SDK: `extra_body`). Search in the console or via `GET /api/logs?session_id=`.
+- **Storage:** Pure Go SQLite stores configuration and logs. Set retention and automatic cleanup in Settings (checked hourly); run cleanup manually and view history in Request Logs. See [Database Compression & Space Reclamation](#database-compression--space-reclamation).
 
 ## Deployment
 
-GHCR images use OCI Zstd layers. Check that your runtime and registry proxy support them before upgrading. The gateway downloads a pinned ChatGPT OAuth helper only when requested and verifies its SHA256. For offline installs, mount trusted helpers at `/app/helpers:ro` and set `LLMIO_AUTH_HELPER_DOWNLOAD=0`.
+**Database requirement:** Use an empty database or a database matching the [current SQLite schema](docs/db-schema.md). Startup rejects incompatible schemas. Keep the original binary and data directory, and test a copy or mount a separate empty directory for a new instance.
+
+Use [Docker](#docker), Compose or a binary. Before upgrading, check image compatibility and back up `./db` (credentials and logs). The image downloads the pinned ChatGPT OAuth helper on demand and verifies SHA256. Offline, mount trusted helpers at `/app/helpers:ro` and set `LLMIO_AUTH_HELPER_DOWNLOAD=0`.
 
 ### Docker Compose (Recommended)
+
+Export `TOKEN` in your shell and create `docker-compose.yml`:
+
 ```yaml
 services:
   llmio:
     image: ghcr.io/enoch-robinson/llmio:latest
     ports:
-      - 7070:7070
+      - "127.0.0.1:7070:7070"
     volumes:
       - ./db:/app/db
     environment:
@@ -67,41 +86,18 @@ services:
 docker compose up -d
 ```
 
-### Docker
-```bash
-docker run -d \
-  --name llmio \
-  -p 7070:7070 \
-  -v $(pwd)/db:/app/db \
-  -e GIN_MODE=release \
-  -e TOKEN="${TOKEN:?Set the admin token first}" \
-  -e TZ=Asia/Shanghai \
-  ghcr.io/enoch-robinson/llmio:latest
-```
+Next: [first request](#first-request).
 
 ### Local Run
-Download the release package for your OS/arch from [releases](https://github.com/enoch-robinson/llmio/releases). Example for linux amd64:
-```bash
-wget https://github.com/enoch-robinson/llmio/releases/download/v0.10.4-enoch.6/llmio_0.10.4-enoch.6_linux_amd64.tar.gz
-```
-Extract:
-```bash
-tar -xzf ./llmio_0.10.4-enoch.6_linux_amd64.tar.gz
-```
-Start:
+
+Extract your platform’s app archive from [this fork’s Releases](https://github.com/enoch-robinson/llmio/releases) ([Linux amd64 example](wiki/Deployment.md#发布包)). Keep `helpers/` beside the executable. No matching archive? Use GHCR or `make build`. Restrict access before starting: the binary listens on all interfaces by default.
 ```bash
 GIN_MODE=release TOKEN="${TOKEN:?Set the admin token first}" ./llmio
 ```
-The service will create `./db/llmio.db` in the current directory as the SQLite persistence file. See [SQLite concurrency and monitoring](docs/sqlite-concurrency.md) for write scheduling, queue metrics, and lock contention diagnostics.
 
-> **Container image note (since v0.10.4-enoch.3).** The image is built on
-> `distroless/static-debian12` instead of Alpine. It is a single static binary with
-> no shell, so `docker exec -it <container> sh` no longer works — inspect it with
-> `docker logs`, the `/api/metrics/*` endpoints, or by mounting the `db` volume from
-> the host. The container still runs as root to keep existing bind mounts writable.
-> This is also why `docs/db-wal-evaluation.md` §7.2 item 3 requires checking the
-> filesystem type from the host (`findmnt -T <mounted db dir>`) rather than inside
-> the container.
+LLMIO creates `./db/llmio.db`; grant the service account read/write access to `./db`. See [SQLite write scheduling, queue metrics and lock diagnostics](docs/sqlite-concurrency.md).
+
+> Since `v0.10.4-enoch.3`, images use `distroless/static-debian12` instead of Alpine: one static binary, no shell (`docker exec -it <container> sh` won’t work). They still run as root for writable bind mounts. Use `docker logs`, `/api/metrics/*` or the host’s `db` mount. Check the filesystem **on the host** with `findmnt -T <mounted db dir>` (`docs/db-wal-evaluation.md` §7.2, item 3).
 
 ## Environment Variables
 
@@ -113,7 +109,7 @@ The service will create `./db/llmio.db` in the current directory as the SQLite p
 | `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | Failed admin attempts per client in the sliding window | `10` | `0` disables, maximum `1000` |
 | `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | Failed admin authentication window | `1m` | `1s` to `24h` |
 | `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
-| `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker only (NER disabled) | Disabled | Unix socket path; extracted text uses the same local parsers |
+| `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
 | `LLMIO_SERVER_PORT` | Server listen port | `7070` | Service listen port |
 | `LLMIO_DISCOVERY_AUTO` | Automatically enrich public model capabilities | `true` | Follows the model auto-fill policy. Set to `false` to disable discovery downloads and enrichment without changing form auto-fill or manual overrides |
@@ -138,69 +134,33 @@ Trust only controlled proxies and overwrite inbound `X-Forwarded-For` and `X-Rea
 
 **Off by default.** Set `TOKEN` and open **Privacy**. First restrict destinations to trusted endpoints, then choose what to mask and what to retain. New drafts recommend `secrets: true` with `credential_scope: "focused"`; enable personal data and IP checks as needed. Existing policies with omitted scope or `expanded` keep broader credential matching.
 
-**Check what can leave unchanged.** In `focused` mode, JSON field or variable names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. In absolute URLs, `token`, `pwd` and `secret` query parameters are still checked, but `seed` alone no longer triggers protection. Real secrets in skipped values or embedded in words may reach providers unchanged. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals; a masked preview is not proof of masking upstream.
+**Check what can leave unchanged.** In `focused` mode, JSON field or variable names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. In absolute URLs, `token`, `pwd` and `secret` query parameters are still checked, but `seed` alone no longer triggers protection. Real secrets in skipped values or embedded in words may reach providers unchanged. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals. Simulations report decisions and rewrite locations without returning the sample.
 
-Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. IO defaults to metadata only under protection; audit originals are a separate setting. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
+Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. Observe and enforce modes keep only metadata in IO logs. Original audit excerpts are configured separately. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
 
 ## Protocol Bridge
 
-When the client protocol and the upstream protocol differ, the gateway inserts a translation layer between
-them; when both ends speak the same protocol the request is forwarded unchanged and never enters that layer.
+Chat Completions and Messages can both use `openai` and `anthropic`. Each attempt translates only if protocols differ. With **Prefer the same protocol** enabled (default per model), only matching providers compete if available; otherwise translation is the fallback. Disable it to weight both protocols together.
 
-- **The direction is determined automatically**: it follows the client protocol and the upstream type
-  actually selected for that attempt, and is re-evaluated for each candidate. The candidate pool is built
-  from the client protocol: an OpenAI client may use `openai` / `openai-res` / `anthropic` upstreams, an
-  Anthropic client `anthropic` / `openai`; Gemini and OpenAI Responses upstreams never take part.
-- **Prefer the same protocol**: the per-model "Prefer the same protocol" switch (on by default) decides
-  whether both protocols join the same draw. When it is on, upstreams speaking the client protocol are used
-  whenever the model has any, and translation is only a fallback for models without one; when it is off, the
-  whole pool is drawn by weight.
-- **What is translated**: request bodies, non-streaming responses and streaming events — Anthropic's
-  `message_start` / `content_block_*` / `message_delta` / `message_stop` and OpenAI's chunk sequence can be
-  produced and consumed in either direction, including tool calls, stop reasons and token-usage accounting.
-- **What cannot be carried over is never dropped silently**: when the request as a whole cannot be
-  expressed it is **rejected** and the router moves on to the next provider; when only individual fields are
-  lost they are **recorded** as short codes in the request log. Rejection covers `n>1`, structured output,
-  non-zero penalties and logprobs; recording covers `top_k`, `thinking` and `reasoning_content`.
-- **Where to look**: when the upstream protocol differs from the client's, the log detail view shows an
-  "Upstream Protocol" field and a "Protocol Bridge" section that translates each short code into a sentence;
-  the backend also emits one `protocol bridged` warning.
+Responses and Chat share a catalog, but neither Responses nor Gemini uses the bridge. The separate ChatGPT adapter supports Chat and Responses.
 
-A cross-protocol upstream request gets `max_tokens` defaulted to 8192 (required on the Anthropic side, and
-recorded as `defaulted_max_tokens` when the client did not provide it). The complete field-by-field mapping,
-the trade-off behind that default and the streaming state machine are in
-[docs/protocol-bridge.md](docs/protocol-bridge.md); the end-to-end acceptance run is `e2e/run_matrix.py`.
+- **Translation** covers request bodies, non-streaming replies, tools, stop reasons, token accounting and OpenAI chunks ↔ Anthropic `message_start` / `content_block_*` / `message_delta` / `message_stop`.
+- **To Anthropic:** `json_object` and `json_schema` map to `output_config.format`. Missing required `max_tokens` defaults to 8192 (`defaulted_max_tokens`).
+- **Limits:** `n>1`, unknown `response_format.type`, non-zero penalties or requested logprobs reject that candidate. The router tries another. Dropped fields such as `top_k`, `thinking` and `reasoning_content` get individual log codes.
+- **Diagnostics:** Log details show “Upstream Protocol” and explain codes under “Protocol Bridge”. The backend emits a `protocol bridged` warning.
+
+[Field mappings, defaults and streaming state machine](docs/protocol-bridge.md) · End-to-end tests: `e2e/run_matrix.py`.
 
 ## Custom Headers & Session Keys
 
-- **Custom headers**: each model–provider association can carry request headers whose values support `{{...}}`
-  placeholders. A value without `{{` is sent literally (existing configurations keep their behaviour); one
-  with placeholders is evaluated per request. Available placeholders are `{{session}}`, `{{session_id}}`,
-  `{{model}}`, `{{provider_model}}`, `{{trace_id}}`, `{{auth_key_id}}` and `{{uuid}}`. Unrecognised
-  placeholders are left as they are, so a typo shows up instead of silently losing a value. An empty result
-  is replaced by a random string, so a configured header always carries a non-empty value.
-- **Session key derivation**: `{{session}}` is resolved by priority and is always non-empty — request-body
-  `session_id` → inbound session header (`x-opencode-session` / `x-session-id` / `session_id`) → conversation
-  root hash → random string. The root hash fingerprints the first user message in the body, so with no
-  cooperation from the client every turn of the same conversation still gets the same value, while different
-  conversations get different ones.
-- **Why it is needed**: some upstreams (opencode, for example) require a session header on every request and
-  return 400 when it is missing or empty; hardcoding one value collapses every client and every conversation
-  on that upstream into a single session, causing context bleed and cache overwrites.
-- **Header precedence**: provider configuration > custom headers > passthrough client headers. The
-  passthrough switch decides whether the client's original headers are carried over; either way auth headers
-  and `Accept-Encoding` are removed — the former so credentials never leak, the latter because Go's transport
-  must negotiate it itself or the response will not be transparently decompressed.
+- **Per association:** Header values expand `{{session}}`, `{{session_id}}`, `{{model}}`, `{{provider_model}}`, `{{trace_id}}`, `{{auth_key_id}}` and `{{uuid}}` per request. Values without `{{` and unknown placeholders stay literal. Empty results become random strings.
+- **Session priority:** `{{session}}` uses body `session_id` → inbound `x-opencode-session` / `x-session-id` / `session_id` → hash of key ID, model and first user message → random ID. The hash stays stable across turns but identical openings can share it. `{{session_id}}` reads only the body.
+- **Why:** OpenCode can return 400 for missing or empty session headers. Hardcoding one value merges clients and conversations, risking context leaks and cache overwrites.
+- **Precedence:** Provider settings > custom headers > optional client passthrough. Client credentials never pass through. Even custom headers cannot restore `X-LLMIO-Admin-Token` or `Accept-Encoding`; Go must negotiate encoding for transparent decompression.
 
 ## Database Compression & Space Reclamation
 
-Almost all of the request-log volume comes from three body columns of the `chat_ios` table (`input`,
-`of_string`, `of_string_array`). Coding clients resend the entire conversation history on every turn, so
-the request body of round N contains the request body of round N−1 almost byte for byte, and the same
-passage reappears hundreds of times across rounds. Row-wise compression cannot exploit this (each row is
-an independent compression window), and whole-row hashing does not hit either (byte-identical rows are
-less than 1% of the table). The effective approach is **content-defined chunking followed by global
-deduplication**: identical content is stored once.
+Three `chat_ios` columns account for nearly all log volume: `input`, `of_string` and `of_string_array`. Coding clients resend history, repeating passages hundreds of times across rows. Per-row compression misses shared prefixes and fewer than 1% of rows are byte-identical, so LLMIO deduplicates chunks globally.
 
 ### Migration: rewriting historical bodies into compressed form
 
@@ -229,49 +189,22 @@ deduplication**: identical content is stored once.
 
 ### Space reclamation: returning freed pages to the filesystem
 
-Deleting rows in SQLite only returns pages to the free list; with the default configuration
-(`auto_vacuum=0`) the file never shrinks. There are two ways to give those pages back to the filesystem,
-and they need different things:
+SQLite deletes return pages to the free list. With `auto_vacuum=0` the file does not shrink and incremental controls are disabled. Writes waiting longer than the 5-second busy timeout fail.
 
-- **Incremental reclamation** needs the database to be in `auto_vacuum=INCREMENTAL` (value 2). On a
-  database with `auto_vacuum=0` it is a no-op, so its controls are shown **disabled** with that reason.
-  - **New databases**: Set to INCREMENTAL before any table is created, at no extra cost.
-  - **Existing databases**: Left **untouched** by default. To convert, set `DB_AUTO_VACUUM_REBUILD=on`; the
-    service then runs a single VACUUM before it starts listening (about 1 minute for a 7 GiB database on the
-    development machine). The conversion holds an exclusive write lock and needs free disk of about 2× the
-    database size; if disk space is insufficient it is skipped and the reason is recorded, without
-    preventing the service from starting.
-  - **What a round does**: Returns free pages to the filesystem one at a time (the driver ignores the
-    argument the pragma is given, so a "batch" is a number of statements inside one transaction). A batch
-    starts at 64 statements and adapts between 16 and 512 to stay near 2.5 seconds — batches must follow
-    the database, because the same 512 statements took 1.1 seconds on one database and 8.9 seconds on
-    another, and anything past 5 seconds makes write requests fail. It does not modify data and can be
-    repeated or interrupted. A single round runs for at most 90 seconds and leaves the remainder for the
-    next round; in continuous mode every batch is followed by a 0.1 second pause, so write requests queue
-    and slow down rather than fail. Reads are unaffected, writes are slower while it runs.
-- **Full rebuild (VACUUM)**: Needs no `auto_vacuum` setting. Rewrites the whole database in one statement
-  and returns every free page at once. It is much faster than incremental reclamation (measured on the same
-  7 GiB database: 895 ms against a file that was almost entirely free pages, 56 seconds against 7 GiB of
-  live pages — the time follows the **live data**, not the file size), but it holds the database
-  exclusively for the whole run: reads and writes cannot get in, and a write request fails once its
-  5-second busy timeout runs out. It needs free disk of about 2× the database size (checked before it
-  starts) and **cannot be stopped once started**, because a single statement has no point at which to stop.
-  Use it after the holes are large (a migration, a rollback, a bulk delete).
-- **Choosing between the two**: Use VACUUM for a large amount of free space (one pass, but requires
-  downtime and 2× disk); use incremental reclamation for the small holes that accumulate day to day
-  (online, no extra disk, but it needs the conversion above).
+- **Routine cleanup:** Incremental reclamation runs online without extra disk or data changes. Reads continue; you can stop between batches and repeat. A single round runs up to 90 seconds, defers remaining pages and **can time out writes**. Continuous mode pauses 0.1 seconds between batches to let queued writes through.
+- **After migration, rollback or bulk deletion:** For large gaps, schedule downtime for a faster, single-pass **VACUUM**. It works in any `auto_vacuum` mode, blocks reads and writes, and **cannot be stopped**. Disk preflight requires twice the database size plus 64 MiB free. Duration depends on live data: the same 7 GiB file took 895 ms almost empty and 56 seconds full.
+
+**Enabling incremental reclamation:** New databases use `auto_vacuum=INCREMENTAL` (2) before table creation, without a rebuild. Existing databases stay unchanged unless `DB_AUTO_VACUUM_REBUILD=on` requests one exclusive VACUUM before listening (about a minute for 7 GiB in testing). Insufficient space skips conversion, logs the reason and allows startup.
+
+**Batch sizing:** The driver ignores the pragma argument, reclaiming one page per statement. Transactions start at 64 statements and adapt between 16 and 512 to target 2.5 seconds. The same 512 statements took 1.1 seconds on one database and 8.9 on another.
 
 ### Console
 
-The **Database Compression** card on the Settings page shows migration progress and compression ratio,
-database file size and reclaimable space, and provides five actions: "Start migration", "Pause", "Revert to
-plaintext", "Reclaim space", and "Vacuum now". Each of the two reclamation actions states its own cost
-before it is confirmed: reclamation says write requests queue and slow down, a rebuild says reads and
-writes cannot get in and write requests fail. Migration policy (background auto-advance, rows per batch,
-bytes per batch, pause between batches, quiescence window) is configured under "Adjust policy", and
-reclamation policy (background auto-reclaim, minimum reclaimable space, check interval) under "Reclaim
-policy". The "?" next to each field label shows the accepted range and out-of-range behaviour on hover or
-keyboard focus.
+**Settings → Database Compression** shows migration progress, compression ratio, file size and reclaimable space. Use **Start migration**, **Pause** or **Revert to plaintext**. **Reclaim space** and **Compact now** show their respective write and downtime risks before confirmation.
+
+- **Adjust policy:** automatic migration, rows and bytes per batch, pause and quiescence window.
+- **Reclaim policy:** automatic reclamation, minimum reclaimable space and check interval.
+- Hover over or focus **?** for limits and handling of out-of-range values.
 
 ### Admin endpoints
 
@@ -315,19 +248,13 @@ clamped to the accepted range instead of being rejected:
 
 Compression ratio and duration depend on the corpus. On a copy of a production database of 12,483 rows
 (5.64 GiB of bodies) the development machine measured: 36 seconds for the migration, 7.06 GiB → 1.47 GiB
-for the database file after VACUUM, and roughly 1,500 pages/second for incremental reclamation. The full
-set of measurements and trade-offs is in [docs/db-compression-phase0.md](docs/db-compression-phase0.md)
-(read-path baseline), [docs/db-compression-phase3.md](docs/db-compression-phase3.md) (chunk table and
-deduplication), [docs/db-compression-phase4.md](docs/db-compression-phase4.md) (migration and scheduling),
-[docs/db-compression-phase5.md](docs/db-compression-phase5.md) (storage layer and incremental
-reclamation), [docs/db-compression-phase6.md](docs/db-compression-phase6.md) (backfilling the two response
-body columns), [docs/db-compression-phase7.md](docs/db-compression-phase7.md) (rebuild, adaptive
-reclamation batches, and what a rebuild costs concurrent write requests), and
-[docs/db-compression-safety.md](docs/db-compression-safety.md) (frame format and safety boundaries).
-A standard per-row gzip replacement was evaluated and rejected on measured storage cost; see
-[docs/db-compression-replacement-evaluation.md](docs/db-compression-replacement-evaluation.md).
+for the database file after VACUUM, and roughly 1,500 pages/second for incremental reclamation.
+
+Measurements: [read baseline](docs/db-compression-phase0.md), [chunk deduplication](docs/db-compression-phase3.md), [migration scheduling](docs/db-compression-phase4.md), [storage and reclamation](docs/db-compression-phase5.md), [backfilling both response columns](docs/db-compression-phase6.md), [adaptive batches and rebuild impact on writers](docs/db-compression-phase7.md), [frame safety](docs/db-compression-safety.md) and [why per-row gzip used too much space](docs/db-compression-replacement-evaluation.md).
 
 ## Quota & Balance
+
+List data sources under `sources` in the configuration file. Unknown fields cause a read error. Scripts submit results with `output({used: 1, total: 2})`. `console.log` is for diagnostics only. When enabled, `fetch` returns synchronously with parsed JSON in `res.json`.
 
 Normalizes the many different "usage / balance" APIs of upstreams into one structure: any two of used,
 total and remaining derive the third, the status follows from the used percentage and the remaining value,
@@ -449,46 +376,29 @@ chart styles are kept per source and per item in the browser, not on the server.
 
 ## Development
 
-Clone:
+[makefile](makefile) · [Local checks](docs/commit-check.md) · [Development and testing](wiki/Development.md) · [Branch and release procedures](docs/fork-maintenance.md)
+
+Use the Go version in [go.mod](go.mod), Node 22.12+ (22.x) and the Bun version in [webui/package.json](webui/package.json). Develop on short-lived branches from `origin/main` and open PRs against this fork’s `main` for integration and release. `master` only mirrors upstream.
+
 ```bash
 git clone https://github.com/enoch-robinson/llmio.git
 cd llmio
-```
-Use Go from go.mod, Node 22 (≥22.12) and the Bun version in webui/package.json.
-Install from `webui/bun.lock` with lifecycle scripts disabled. Keep the Radix layer and scroll lock overrides to avoid duplicate modal state. Use `bun run test` to run Vitest rather than Bun's built-in test runner.
-```bash
+make doctor
 make setup
 make dev
 ```
-Open `http://127.0.0.1:5173/`. The loopback API uses port 17070 and `.artifacts/dev.db`.
-Use `make preview` for a disposable demo (enter `preview` at login), `make build` for
-the production binary, or `make run` with an existing bundle and the real database.
 
-Tests
-```bash
-make check
-make commit-check  # staged changes only; see docs/commit-check.md
-make ci  # full source gates; see .artifacts/checks.jsonl
-python e2e/run_matrix.py --upstream stub
-```
-
-- `go test ./...` runs the backend suite; frontend tests and the coverage gate run through
-  `bun run test:coverage`, with the threshold in `webui/vitest.config.ts` — below it the run fails.
-- `e2e/run_matrix.py` is the end-to-end acceptance run for protocol bridging. It uses a local stub
-  upstream by default and needs no external credentials; `--upstream opencode` runs a smaller matrix
-  against a real upstream (consuming quota). `e2e/check_compression.py` does not trust what the API reports
-  about itself — it opens the database file and checks that the compressed form and `auto_vacuum` really
-  landed on disk. `e2e/check_vacuum.py` measures what a rebuild costs concurrent traffic: it copies a
-  database, deletes rows to open a hole, rebuilds it, and counts how many write requests failed and how
-  long the longest one waited. It refuses to point at a database under the repository and only ever writes
-  to its own copy (`--leave` prepares an instance with an un-rebuilt hole for manual testing).
-- CI is `.github/workflows/test.yml`: on every push and pull request it runs the frontend lint, the
-  frontend tests with the coverage gate, the frontend build, a `gofmt` check, `go vet`, `go test` and a
-  single-binary build check.
+- **Local:** <http://127.0.0.1:5173/>, loopback API `17070`, `.artifacts/dev.db`. `make preview` uses a disposable database (login `preview`). Neither mode needs `webui/dist`.
+- **Production:** `make build` embeds the UI. `make run` (`go run .`) needs `make webui` first. By default it opens the **real database** and listens on all interfaces. Set `TOKEN` and restrict access.
+- **Frontend:** Setup freezes `webui/bun.lock` and disables install scripts. Keep Radix layer and scroll lock overrides to avoid duplicate modal state. In `webui/` use `bun run test` (Vitest, not Bun’s runner) or `bun run test:coverage` ([thresholds](webui/vitest.config.ts)).
+- **Tests:** `make check` (lint, types, vet), `make test-tools` (Node and Python 3), `make test` (tools, Go and UI). Go only, no `dist`: `go test -tags=devui ./...`.
+- **Checks:** `make check-plan` only previews scope. Review staged changes before `make commit-check`. Releases require fresh `make ci` results (`.artifacts/checks.jsonl`). Authorize commit, push and release separately.
+- **Acceptance:** [Bridge matrix](wiki/Development.md#协议互转端到端测试) defaults to a local stub without credentials; `--upstream opencode` consumes quota. [Storage checks](wiki/Development.md#其他验收脚本) verify compression and `auto_vacuum` on disk and measure write failures and delays during rebuilds. Use isolated copies only; `--leave` keeps a pre-rebuild instance for manual tests.
+- **[Push and PR checks](.github/workflows/test.yml):** frontend lint, coverage and build, `gofmt`, `go vet`, Go tests (≥70% coverage) and single-binary build.
 
 ## API Endpoints
 
-LLMIO provides a multi‑provider REST API with the following endpoints:
+[Client examples](wiki/API-Access.md) · [Management API](wiki/Management-API.md) · [Model and provider setup](wiki/Providers-and-Models.md)
 
 | Provider | Path | Method | Description | Auth |
 |---|---|---|---|---|
@@ -497,6 +407,7 @@ LLMIO provides a multi‑provider REST API with the following endpoints:
 | LiteLLM | `/v1/model/info`, `/openai/v1/model/info` | GET | Capabilities and public prices, optionally `?model={id}` | Bearer Token |
 | OpenAI | `/openai/v1/chat/completions` | POST | Create chat completion | Bearer Token |
 | OpenAI | `/openai/v1/responses` | POST | Create response | Bearer Token |
+| OpenAI | `/openai/v1/decisions`, `/v1/decisions` | POST | Decisions (non-streaming) | Bearer Token |
 | Anthropic | `/anthropic/v1/models`, `/anthropic/v1/models/{id}` | GET | List or retrieve models | x-api-key or Bearer Token |
 | Anthropic | `/anthropic/v1/messages` | POST | Create message | x-api-key or Bearer Token |
 | Anthropic | `/anthropic/v1/messages/count_tokens` | POST | Count tokens | x-api-key or Bearer Token |
@@ -514,7 +425,7 @@ LLMIO provides a multi‑provider REST API with the following endpoints:
 
 Set an OpenAI-compatible base URL to `http://localhost:7070/v1` or `/openai/v1`. The same `/models` response includes OpenAI fields plus OpenRouter's `architecture`, `supported_parameters`, `endpoints` and optional `context_length`, `top_provider` and `pricing`. Where supported, select discovery format `openrouter` to read these fields or `litellm` for `/model/info`. `/api/v1` is an OpenRouter discovery alias only, not an inference base URL. Namespaced IDs also work at `/v1/model/org/model` and `/openai/v1/model/org/model`. For Claude Code, set `ANTHROPIC_BASE_URL=http://localhost:7070/anthropic` and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; the client applies its own ID filters.
 
-Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. Responses routes that can enter the Chat pool constrain its automatic limits without adding Chat features. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
+Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. A Responses-only route does not make a model callable through Chat Completions. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
 
 **OpenCode V2**: in API key management, copy the OpenCode provider fragment into the existing `providers` object. Use an unused ID; don't replace your file. Alternatively, select `opencode.json` or `opencode.jsonc` for a local browser merge. The downloaded copy retains existing credentials; keep it private. Set the environment variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) and choose a model in `/models` without changing your configured default.
 
@@ -562,36 +473,35 @@ Admins can also include **public** metadata in the usual `POST /api/models` or `
 
 ### Authentication
 
-LLMIO uses different auth headers depending on the endpoint:
+Use the client AuthKey from your [first request](#first-request). The examples list models; [sending a message](wiki/API-Access.md#anthropic-messages) requires `POST` and a JSON body.
 
 #### 1. OpenAI‑style endpoints (Bearer Token)
 Applies to `/openai/v1/*` and OpenAI‑compatible endpoints under `/v1/*`.
 ```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" http://localhost:7070/openai/v1/models
+curl -H "Authorization: Bearer $LLMIO_API_KEY" http://localhost:7070/openai/v1/models
 ```
 
 #### 2. Anthropic‑style endpoints (x-api-key or Bearer Token)
 Accepts both: Claude Code sends `x-api-key` when `ANTHROPIC_API_KEY` is set and `Authorization: Bearer` when `ANTHROPIC_AUTH_TOKEN` is set. If both headers are present, `x-api-key` wins.
 Applies to `/anthropic/v1/*` and Anthropic‑compatible endpoints under `/v1/*`.
 ```bash
-curl -H "x-api-key: YOUR_TOKEN" http://localhost:7070/anthropic/v1/messages
-# same token, sent the way ANTHROPIC_AUTH_TOKEN sends it:
-curl -H "Authorization: Bearer YOUR_TOKEN" http://localhost:7070/anthropic/v1/messages
+curl -H "x-api-key: $LLMIO_API_KEY" http://localhost:7070/anthropic/v1/models
+curl -H "Authorization: Bearer $LLMIO_API_KEY" http://localhost:7070/anthropic/v1/models
 ```
 
 #### 3. Gemini Native endpoints (x-goog-api-key)
 Applies to `/gemini/v1beta/*` endpoints.
 ```bash
-curl -H "x-goog-api-key: YOUR_TOKEN" http://localhost:7070/gemini/v1beta/models
+curl -H "x-goog-api-key: $LLMIO_API_KEY" http://localhost:7070/gemini/v1beta/models
 ```
 
-For claude code or codex, use these environment variables:
+Point your client at the [trusted gateway URL](wiki/API-Access.md#客户端环境变量) first. Choose the line for your client (only one for Claude Code):
+
 ```bash
-export OPENAI_API_KEY=<YOUR_TOKEN>
-export ANTHROPIC_API_KEY=<YOUR_TOKEN>
-# optional: ANTHROPIC_AUTH_TOKEN is also accepted (it is sent as Authorization: Bearer)
-export ANTHROPIC_AUTH_TOKEN=<YOUR_TOKEN>
-export GEMINI_API_KEY=<YOUR_TOKEN>
+export OPENAI_API_KEY="$LLMIO_API_KEY"
+export ANTHROPIC_API_KEY="$LLMIO_API_KEY"
+export ANTHROPIC_AUTH_TOKEN="$LLMIO_API_KEY"
+export GEMINI_API_KEY="$LLMIO_API_KEY"
 ```
 > **Note**: `/v1/*` paths are kept for compatibility. Prefer the provider‑specific routes.
 

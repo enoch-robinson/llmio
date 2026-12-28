@@ -20,23 +20,14 @@ const (
 	literalCode
 )
 
-func (s *scanner) literalEmitter(emit credentialEmitter, source literalSource) credentialEmitter {
-	return func(kind, rule string, start, end int) {
-		s.literalSource = source
-		emit(kind, rule, start, end)
-		s.literalSource = literalNone
-	}
-}
-
 // Parse each enabled scope once, then apply its policies independently.
 // Only the parsers supply spans. Syntax preconditions below can skip work,
 // but cannot produce a finding or switch to a legacy detector.
 func (s *scanner) parsed(text, key string) error {
-	// Display scans must still cover credentials and personal data even
-	// when the corresponding request-side policy switches are off.
-	expanded, focused, personal, infra := s.projection, false, s.projection, false
+	s.auditKey = key == "@key"
+	var expanded, focused, personal, infra bool
 	for _, p := range s.plan.policies {
-		if p.Secrets && !s.projection {
+		if p.Secrets {
 			if p.CredentialScope == "focused" {
 				focused = true
 			} else {
@@ -46,38 +37,27 @@ func (s *scanner) parsed(text, key string) error {
 		personal = personal || p.Personal
 		infra = infra || p.Infrastructure
 	}
-	// The plain walker admits no personal field names. Without these
-	// bytes neither a mailbox, a numeric identity nor a URL query can parse.
-	if s.indexed && s.flags&(flagAt|flagDigit|flagSeparator) == 0 {
-		personal = false
-	}
-	var pass struct {
-		seen    map[match]bool
-		focused bool
-	}
+	var seen map[match]bool
+	var focusedPass bool
 	dispatch := func(kind, rule string, start, end int) {
 		if s.err != nil {
 			return
 		}
 		m := match{start: start, end: end, kind: kind}
-		if pass.seen[m] {
+		if seen[m] {
 			return
 		}
-		if len(pass.seen) >= 4096 {
+		if len(seen) >= maxScanHits {
 			s.err = Limit
 			return
 		}
-		if pass.seen == nil {
-			pass.seen = make(map[match]bool)
+		if seen == nil {
+			seen = make(map[match]bool)
 		}
-		pass.seen[m] = true
+		seen[m] = true
 		s.auditRule = rule
 		for _, p := range s.plan.policies {
-			if s.projection {
-				s.hit(p, text, kind, start, end)
-				return
-			}
-			enabled := p.Secrets && (p.CredentialScope == "focused") == pass.focused
+			enabled := p.Secrets && (p.CredentialScope == "focused") == focusedPass
 			switch rule {
 			case "ip_address":
 				enabled = p.Infrastructure
@@ -116,27 +96,25 @@ func (s *scanner) parsed(text, key string) error {
 		at := time.Now()
 		input := s.credentialInput(text)
 		code := strings.Contains(text, "=") && strings.ContainsAny(text, "\"'`")
-		if expanded {
-			parseCredentials(input, key, emit)
+		// Expanded fields can enclose focused protocol records. Dispatch
+		// expanded first, with independent deduplication in each scope.
+		scan := func(focus bool) {
+			clear(seen)
+			focusedPass = focus
+			parser := credentialParser{emit: emit, focused: focus}
+			if focus && strings.Contains(text, `\`) {
+				parser.source = &s.literalSource
+			}
+			parser.credentials(input, key)
 			if code && s.err == nil {
-				parseCode(text, emit)
+				parser.code(text)
 			}
 		}
+		if expanded {
+			scan(false)
+		}
 		if focused && s.err == nil {
-			pass.focused = true
-			clear(pass.seen)
-			// Only the grammar can attest an escaped literal.
-			jsonLiteral, codeLiteral := emit, emit
-			if strings.Contains(text, `\`) {
-				jsonLiteral = s.literalEmitter(emit, literalJSON)
-				if code {
-					codeLiteral = s.literalEmitter(emit, literalCode)
-				}
-			}
-			parseScopedCredentials(input, key, emit, jsonLiteral)
-			if code && s.err == nil {
-				parseScopedCode(text, emit, codeLiteral)
-			}
+			scan(true)
 		}
 		s.plan.Profile.Credentials += time.Since(at)
 	}
@@ -183,10 +161,7 @@ func (s *scanner) rememberLiteralAlias(text string, start, end int) {
 	default:
 		return
 	}
-	if value != "" && value != raw && utf8.ValidString(value) {
-		s.rememberSensitive(value)
-		s.plan.rememberMixed(value, true)
-	}
+	s.rememberAlias(raw, value, true)
 }
 
 // Brackets in a gateway marker are illegal in URL userinfo. Keep the
@@ -249,11 +224,14 @@ func (s *scanner) rememberURLAlias(text string, start, end int, focused bool) {
 	default:
 		return
 	}
-	if err != nil || value == "" || value == raw || !utf8.ValidString(value) {
+	if err == nil {
+		s.rememberAlias(raw, value, focused)
+	}
+}
+
+func (s *scanner) rememberAlias(raw, value string, focused bool) {
+	if value == "" || value == raw || !utf8.ValidString(value) {
 		return
 	}
-	s.rememberSensitive(value)
-	if !s.projection {
-		s.plan.rememberMixed(value, focused)
-	}
+	s.plan.rememberMixed(value, focused)
 }

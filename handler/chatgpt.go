@@ -40,53 +40,29 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 		return
 	}
 	group := api.Group("/chatgpt", func(c *gin.Context) { c.Header("Cache-Control", "no-store") })
-	group.GET("/usage", func(c *gin.Context) {
-		s := m.Status()
-		if !s.Connected || s.AuthorizedAt.IsZero() {
-			common.BadRequest(c, "ChatGPT is not connected")
-			return
-		}
-		now := time.Now().UTC()
-		periods, err := service.ChatGPTUsage(c.Request.Context(), s.AuthorizedAt, now)
-		if err != nil {
-			common.InternalServerError(c, "Could not load ChatGPT usage")
-			return
-		}
-		if current := m.Status(); !current.Connected || !current.AuthorizedAt.Equal(s.AuthorizedAt) {
-			common.BadRequest(c, "ChatGPT authorization changed")
-			return
-		}
-		common.Success(c, gin.H{
-			"authorized_at": s.AuthorizedAt, "as_of": now, "periods": periods,
-		})
-	})
+	group.GET("/usage", chatGPTReport(m, false))
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))
 	group.POST("/fast/test", testChatGPTFast(m))
-	group.GET("/fast/stats", chatGPTFastStats(m))
+	group.GET("/fast/stats", chatGPTReport(m, true))
 	group.POST("/pair", func(c *gin.Context) {
 		code, expiresAt := m.PairWithExpiry()
 		common.Success(c, gin.H{"code": code, "expires_at": expiresAt})
 	})
 	group.DELETE("/pair", func(c *gin.Context) { m.Cancel(); common.Success(c, nil) })
-	for path, action := range map[string]func(*gin.Context) error{
-		"/sync":    func(c *gin.Context) error { return m.Sync(c.Request.Context()) },
-		"/refresh": func(c *gin.Context) error { return m.Refresh(c.Request.Context()) },
-		"":         func(c *gin.Context) error { return m.Disconnect(c.Request.Context()) },
-	} {
-		method := http.MethodPost
-		if path == "" {
-			method = http.MethodDelete
-		}
-		group.Handle(method, path, func(c *gin.Context) {
-			if err := action(c); err != nil {
+	action := func(run func(context.Context) error) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			if err := run(c.Request.Context()); err != nil {
 				common.BadRequest(c, err.Error())
 				return
 			}
 			common.Success(c, m.Status())
-		})
+		}
 	}
+	group.POST("/sync", action(m.Sync))
+	group.POST("/refresh", action(m.Refresh))
+	group.DELETE("", action(m.Disconnect))
 	// Loopback helper has no administrator token. Its short-lived capabilities
 	// are exchanged once and only in POST bodies (never in access-log URLs).
 	pair := router.Group("/oauth/chatgpt", func(c *gin.Context) {
@@ -129,4 +105,43 @@ func syncAuthorizedAccount(ctx context.Context, m *chatgpt.Manager) {
 	// Closing the callback tab must not interrupt first catalog retrieval.
 	// Manager.Sync applies its own timeout and observes session cancellation.
 	_ = m.Sync(context.WithoutCancel(ctx))
+}
+
+func chatGPTReport(m *chatgpt.Manager, fast bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		s := m.Status()
+		if !s.Connected || s.AuthorizedAt.IsZero() {
+			common.BadRequest(c, "ChatGPT is not connected")
+			return
+		}
+		const changed = "ChatGPT authorization changed"
+		if raw, ok := c.GetQuery("authorized_at"); fast && ok {
+			stamp, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil || !stamp.Equal(s.AuthorizedAt) {
+				common.BadRequest(c, changed)
+				return
+			}
+		}
+		now := time.Now().UTC()
+		var data any
+		var err error
+		report := "usage"
+		if fast {
+			report = "speed statistics"
+			data, err = service.ChatGPTFastStats(c.Request.Context(), s.AuthorizedAt, now)
+		} else {
+			var periods []service.ChatGPTPeriod
+			periods, err = service.ChatGPTUsage(c.Request.Context(), s.AuthorizedAt, now)
+			data = gin.H{"authorized_at": s.AuthorizedAt, "as_of": now, "periods": periods}
+		}
+		if err != nil {
+			common.InternalServerError(c, "Could not load ChatGPT "+report)
+			return
+		}
+		if current := m.Status(); !current.Connected || !current.AuthorizedAt.Equal(s.AuthorizedAt) {
+			common.BadRequest(c, changed)
+			return
+		}
+		common.Success(c, data)
+	}
 }

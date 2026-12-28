@@ -24,19 +24,7 @@ func (a hostAlias) forSource(source string) string {
 	}
 }
 
-// hostAliases 是手工维护的别名表（§3.3 第 2 步）。
-//
-// 它要盖两类主机：
-//
-//  1. **官方上游**。它们在 models.dev 里的 api 字段是空的——官方 SDK 自带
-//     base_url，不需要填。实测 226 家里 200 家带 api，填了值的又只有
-//     @ai-sdk/openai-compatible 的那 185 家，anthropic / openai / google /
-//     xai / mistral / groq 全都不在其中。
-//  2. **带路径的上游**。models.dev 记的是 `https://open.bigmodel.cn/api/paas/v4`，
-//     而用户在 llmio 里很可能只填主机名。按主机对齐这一步专收这种差异。
-//
-// 表里查不到的主机不做上游对齐，转而在别的上游里找同名模型当候选（§3.4.2）——
-// 那不是"没查出来"，而是"这一家不在数据源里"，两者给用户的说法完全不同。
+// 官方 SDK 常省略 API 地址；用户也可能只填主机名而省略路径。
 var hostAliases = map[string]hostAlias{
 	// 官方上游（源里 api 字段为空）
 	"api.anthropic.com":                 {ModelsDev: "anthropic", LiteLLM: "anthropic"},
@@ -80,33 +68,19 @@ func hostAliasFor(host string) (hostAlias, bool) {
 //
 // 这一步最容易误配——**任何** OpenAI 兼容上游都会被判成 openai——所以它排在
 // 候选序列的最后，并且只有在"这个上游里确实找到了这个模型"时才会被选中。
-var typeFallback = map[string]map[string]string{
-	SourceModelsDev: {
-		consts.StyleOpenAI:          "openai",
-		consts.StyleOpenAIRes:       "openai",
-		consts.StyleOpenAIDecisions: "openai",
-		consts.StyleAnthropic:       "anthropic",
-		consts.StyleGemini:          "google",
-	},
-	SourceLiteLLM: {
-		consts.StyleOpenAI:          "openai",
-		consts.StyleOpenAIRes:       "openai",
-		consts.StyleOpenAIDecisions: "openai",
-		consts.StyleAnthropic:       "anthropic",
-		consts.StyleGemini:          "gemini",
-	},
+var typeFallback = map[string]hostAlias{
+	consts.StyleOpenAI:          {"openai", "openai"},
+	consts.StyleOpenAIRes:       {"openai", "openai"},
+	consts.StyleOpenAIDecisions: {"openai", "openai"},
+	consts.StyleAnthropic:       {"anthropic", "anthropic"},
+	consts.StyleGemini:          {"google", "gemini"},
 }
 
 func typeFallbackFor(source, providerType string) (string, bool) {
-	id, ok := typeFallback[source][providerType]
-	return id, ok
+	id := typeFallback[providerType].forSource(source)
+	return id, id != ""
 }
 
-// npmStyle 把 models.dev 的 npm 包名折成 llmio 的协议风格。
-//
-// 它只服务一件事：跨上游候选的排序（§4.1.1「按提供商是否与当前上游同 Type
-// 排序——同协议的在前面，因为转售通常同协议」）。折不出来就返回空串，
-// 那种候选排在后面，不做任何猜测。
 func npmStyle(npm string) string {
 	switch npm {
 	case "@ai-sdk/anthropic":

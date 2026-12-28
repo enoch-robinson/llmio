@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import {
   AlertTriangle,
@@ -18,6 +18,7 @@ import { QuotaSettingsDialog } from "@/routes/quota-settings"
 import { QuotaSourceViewDialog } from "@/routes/quota-source-view"
 import { RefreshSelect } from "@/components/refresh-select"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { useResource } from "@/lib/use-resource"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
 import {
@@ -32,18 +33,21 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
   CHART_STYLES,
+  applyOverride,
   cardEntryId,
   cardEntryName,
   clearSourceOverrides,
   DEFAULT_QUOTA_VIEW,
   editableSource,
+  itemOverrideKey,
   itemsOf,
   loadQuotaView,
   pruneOverrides,
   QUOTA_VIEW_STORAGE_KEY,
   quotaCardEntries,
+  round1,
   saveQuotaView,
-  statusRank,
+  tightestItem,
   type QuotaCardEntry,
   type QuotaChartStyle,
   type QuotaItem,
@@ -67,21 +71,64 @@ import {
   type UiPrefs,
 } from "@/lib/prefs"
 import { cn } from "@/lib/utils"
+import { formatClock } from "@/lib/format"
 
 /** 自动刷新档位（秒）。0 = 关闭。余量接口普遍较慢，因而起点比日志页高。 */
 const QUOTA_REFRESH_SECONDS = [0, 60, 120, 300, 600]
+type Refresh =
+  | { kind: "initial" | "auto" | "force" }
+  | { kind: "afterWrite"; enabledId?: string }
+  | { kind: "single"; id: string; config: QuotaConfigResponse }
+
+type QuotaDialog =
+  | { kind: "edit"; source: QuotaSource | null }
+  | { kind: "settings" }
+  | { kind: "view"; source: QuotaSourceResult; item?: QuotaItem }
+
+function summarize(sources: QuotaSourceResult[]) {
+  const ok = sources.filter((source) => source.ok)
+  const items = ok.flatMap(itemsOf)
+  const worst = tightestItem(items)
+  const source = worst && ok.find((source) => source.items?.includes(worst))
+  return {
+    okCount: ok.length,
+    failCount: sources.length - ok.length,
+    items: items.length,
+    worst: source && worst ? { source, it: worst } : null,
+  }
+}
 
 export default function QuotaPage() {
   const { t } = useTranslation("quota")
 
-  const [cfg, setCfg] = useState<QuotaConfigResponse | null>(null)
-  const [sources, setSources] = useState<QuotaSourceResult[]>([])
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
-  const [refreshingId, setRefreshingId] = useState<string | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [updatedAt, setUpdatedAt] = useState(0)
-  // 刷新档位落 localStorage：三页共用一份偏好，刷新页面后仍在
+  const [request, load] = useState<Refresh>({ kind: "initial" })
+  const read = useCallback(async () => {
+    if (request.kind === "single") {
+      return { cfg: request.config, result: await refreshQuotaSource(request.id) }
+    }
+    const [cfg, result] = await Promise.all([
+      getQuotaConfig(), runQuotaSources({ force: request.kind === "force" || undefined }),
+    ])
+    return { cfg, result }
+  }, [request])
+  const report = useCallback((err: unknown) => {
+    toast.error(t("error.load"), { description: err instanceof Error ? err.message : String(err) })
+  }, [t])
+  const { data, loading: pending, error: loadError } = useResource(read, {
+    keep: "always", report: request.kind === "auto" ? undefined : report,
+  })
+  const { cfg, result } = data ?? {}
+  const loading = pending && !data
+  const refreshing = pending && request.kind === "force"
+  const { sources, updatedAt, summary, entries } = useMemo(() => {
+    const sources = result?.sources ?? []
+    return {
+      sources,
+      updatedAt: result?.generatedAt ?? 0,
+      summary: summarize(sources),
+      entries: quotaCardEntries(sources, cfg?.config),
+    }
+  }, [result, cfg])
   const [uiPrefs, setUiPrefs] = useState(() => readUiPrefs())
   const interval = refreshSecFor(uiPrefs, "quota", QUOTA_REFRESH_SECONDS)
 
@@ -98,281 +145,83 @@ export default function QuotaPage() {
       return { ...DEFAULT_QUOTA_VIEW, overrides: {} }
     }
   })
+  const [dialog, setDialog] = useState<QuotaDialog>()
+  const [enabling, setEnabling] = useState<string[]>([])
+  const afterWrite = pending && request.kind === "afterWrite"
+  // 关闭后再编辑同一条记录，也属于新的会话。
+  const close = () => setDialog(current => current === dialog ? undefined : current)
+  const refresh = () => load({ kind: "force" })
+  useAutoRefresh(interval, () => {
+    if (!pending && !enabling.length) load({ kind: "auto" })
+  })
 
-  const [editing, setEditing] = useState<QuotaSourceResult | QuotaSource | null>(null)
-  const [editorOpen, setEditorOpen] = useState(false)
-  const [viewing, setViewing] = useState<QuotaSourceResult | null>(null)
-  // 正在启用/停用的那一个源：按钮要禁用，免得点两下发出两次写请求
-  const [busyId, setBusyId] = useState<string | null>(null)
-  const [itemCtx, setItemCtx] = useState<{
-    source: QuotaSourceResult
-    item: QuotaItem
-  } | null>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
-
-  const prefsRef = useRef(prefs)
-  prefsRef.current = prefs
-
-  const persist = useCallback((next: QuotaViewPrefs) => {
-    setPrefs(next)
+  useEffect(() => {
+    if (!data) return
+    const ids = [...data.cfg.config.sources, ...(data.result.sources ?? [])].map(s => s.id)
+    setPrefs(current => pruneOverrides(current, ids))
+  }, [data])
+  useEffect(() => {
     try {
-      localStorage.setItem(QUOTA_VIEW_STORAGE_KEY, saveQuotaView(next))
+      localStorage.setItem(QUOTA_VIEW_STORAGE_KEY, saveQuotaView(prefs))
     } catch {
       // 存不进去不影响本次会话的展示
     }
-  }, [])
+  }, [prefs])
 
-  // -------------------------------------------------------------------------
-  // 取数
-  // -------------------------------------------------------------------------
+  const enableSource = async (source: QuotaSource) => {
+    setEnabling(ids => [...ids, source.id])
+    try {
+      await updateQuotaSource({ ...source, enabled: true })
+      load({ kind: "afterWrite", enabledId: source.id })
+    } catch (err) {
+      toast.error(t("error.save"), { description: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setEnabling(ids => ids.filter(id => id !== source.id))
+    }
+  }
 
-  /**
-   * 跑一轮。
-   *
-   * silent 用于自动刷新：失败时不弹 toast（网络瞬断就弹一次会让面板
-   * 一直在冒泡），但**仍要**把错误留在页面上。
-   *
-   * quiet 用于"这只是个附带动作"的重取（启用/停用之后、保存之后）：不摆
-   * 骨架屏。骨架说的是"这一页还没数据"，而这些时候页面上本来就有数据，
-   * 把整页闪成占位块只会让人觉得刚才那一下把页面弄丢了。
-   */
-  const load = useCallback(
-    async (opts: { force?: boolean; silent?: boolean; quiet?: boolean } = {}) => {
-      if (opts.force) setRefreshing(true)
-      else if (!opts.quiet) setLoading(true)
-      try {
-        const [conf, res] = await Promise.all([
-          getQuotaConfig(),
-          runQuotaSources({ force: opts.force }),
-        ])
-        setCfg(conf)
-        setSources(res.sources ?? [])
-        setUpdatedAt(res.generatedAt)
-        setLoadError(null)
-        // 展示覆盖按"配置里的源 ∪ 这一轮跑过的源"清，而不是只按取数结果清：
-        // 停用源不在结果里，只按结果清会把它的显示名与图表样式一并抹掉——
-        // 那意味着"停用一下再启用，这张卡就变回原样了"。配置才是"这个源还在
-        // 不在"的权威，保留结果那一份是反过来兜底：两份名单不一致时
-        // （配置被别处改过）宁可多留几条覆盖，也不要一次清空用户设置。
-        const keep = new Set([
-          ...conf.config.sources.map((s) => s.id),
-          ...(res.sources ?? []).map((s) => s.id),
-        ])
-        persist(pruneOverrides(prefsRef.current, [...keep]))
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        setLoadError(msg)
-        if (!opts.silent) toast.error(t("error.load"), { description: msg })
-      } finally {
-        setLoading(false)
-        setRefreshing(false)
-      }
-    },
-    [persist, t]
-  )
+  const setOverride = (key: string, patch: QuotaOverridePatch) =>
+    setPrefs(current => applyOverride(current, key, patch))
 
-  useEffect(() => {
-    void load()
-  }, [load])
-
-  // 自动刷新：页面隐藏时不打上游，回到前台立刻补一轮
-  useAutoRefresh(interval, () => {
-    void load({ silent: true })
+  const viewProps = (key: string) => ({
+    open: true,
+    onOpenChange: close,
+    override: prefs.overrides[key] ?? {},
+    onChange: (patch: QuotaOverridePatch) => setOverride(key, patch),
   })
 
-  const refreshOne = useCallback(
-    async (id: string) => {
-      setRefreshingId(id)
-      try {
-        const res = await refreshQuotaSource(id)
-        setSources(res.sources ?? [])
-        setUpdatedAt(res.generatedAt)
-      } catch (err) {
-        toast.error(t("error.load"), {
-          description: err instanceof Error ? err.message : String(err),
-        })
-      } finally {
-        setRefreshingId(null)
-      }
-    },
-    [t]
-  )
-
-  // -------------------------------------------------------------------------
-  // 展示偏好
-  // -------------------------------------------------------------------------
-
-  const setChartStyle = (style: QuotaChartStyle) => persist({ ...prefs, chartStyle: style })
-  const setShowMeta = (on: boolean) => persist({ ...prefs, showMeta: on })
-
-  const setOverride = useCallback(
-    (key: string, patch: QuotaOverridePatch) => {
-      // 与 applyOverride 同样的规则：空值表示清除该字段
-      const cur = { ...(prefsRef.current.overrides[key] ?? {}) }
-      for (const [k, v] of Object.entries(patch)) {
-        if (v === "" || v === null || v === undefined || v === false) {
-          delete (cur as Record<string, unknown>)[k]
-        } else {
-          ;(cur as Record<string, unknown>)[k] = v
-        }
-      }
-      const overrides = { ...prefsRef.current.overrides }
-      if (Object.keys(cur).length) overrides[key] = cur
-      else delete overrides[key]
-      persist({ ...prefsRef.current, overrides })
-    },
-    [persist]
-  )
-
   const resetView = () => {
-    persist({ ...DEFAULT_QUOTA_VIEW, overrides: {} })
+    setPrefs({ ...DEFAULT_QUOTA_VIEW, overrides: {} })
     toast.success(t("menu.reset_view"))
   }
-
-  /** 清掉单个数据源的全部覆盖，含条目级——卡片上的"重置"用这个。 */
-  const resetSourceView = useCallback(
-    (sourceId: string) => {
-      persist(clearSourceOverrides(prefsRef.current, sourceId))
-      toast.success(t("source_view.reset"))
-    },
-    [persist, t]
-  )
-
-  // -------------------------------------------------------------------------
-  // 派生
-  // -------------------------------------------------------------------------
-
-  const summary = useMemo(() => {
-    const ok = sources.filter((s) => s.ok)
-    const items = ok.flatMap((s) =>
-      itemsOf(s).map((it) => ({ it, source: s }))
-    )
-    const comparable = items.filter((x) => x.it.percent !== null)
-    const worst = comparable.reduce<{ it: QuotaItem; source: QuotaSourceResult } | null>(
-      (acc, cur) => {
-        if (!acc) return cur
-        const d = statusRank(cur.it.status) - statusRank(acc.it.status)
-        if (d !== 0) return d > 0 ? cur : acc
-        return (cur.it.percent ?? 0) > (acc.it.percent ?? 0) ? cur : acc
-      },
-      null
-    )
-    return {
-      total: sources.length,
-      okCount: ok.length,
-      failCount: sources.length - ok.length,
-      items: items.length,
-      worst,
-    }
-  }, [sources])
-
-  /**
-   * 网格里的全部卡片：跑过一轮的源 + 配置里停用的源。
-   *
-   * 停用源必须并进来，否则它在这页上就没有落点（见 `quotaCardEntries`）。
-   * 它不进 `sources`——摘要条与"最差"都只该看真的取到了数的那几个源。
-   */
-  const entries = useMemo(() => quotaCardEntries(sources, cfg?.config), [sources, cfg])
-
-  const { visible, hidden, disabledCount } = useMemo(() => {
-    const vis: QuotaCardEntry[] = []
-    const hid: QuotaCardEntry[] = []
-    for (const e of entries) {
-      if (prefs.overrides[cardEntryId(e)]?.hidden) hid.push(e)
-      else vis.push(e)
-    }
-    return {
-      visible: vis,
-      hidden: hid,
-      disabledCount: entries.filter((e) => e.kind === "disabled").length,
-    }
-  }, [entries, prefs.overrides])
-
-  const editable = cfg?.writeEnabled !== false
-
-  const openManual = () => {
-    setEditing(null)
-    setEditorOpen(true)
+  const resetSourceView = (id: string) => {
+    setPrefs(current => clearSourceOverrides(current, id))
+    toast.success(t("source_view.reset"))
   }
-  const openEdit = useCallback((s: QuotaSourceResult | QuotaSource) => {
-    setEditing(s)
-    setEditorOpen(true)
-  }, [])
 
-  /**
-   * 启用 / 停用一个已保存的源。
-   *
-   * 写入走的是**整份替换**的更新端点，因此必须带上配置里那一份完整源
-   * （密钥是掩码，服务端会还原），不能只发 id 与 enabled——
-   * 那会把 url、headers、env 通通抹掉。
-   *
-   * 写完之后重取一轮配置：`enabled` 在两个地方各有一份（配置说这个源是否
-   * 启用，取数结果说它这一轮跑没跑），只更新结果的话，页面会拿旧配置继续
-   * 把它当成停用（反之亦然），这个开关就会看起来时灵时不灵。
-   */
-  const setSourceEnabled = useCallback(
-    async (source: QuotaSource, enabled: boolean) => {
-      setBusyId(source.id)
-      try {
-        await updateQuotaSource({ ...source, enabled })
-        await load({ quiet: true })
-      } catch (err) {
-        toast.error(t("error.save"), {
-          description: err instanceof Error ? err.message : String(err),
-        })
-      } finally {
-        setBusyId(null)
-      }
-    },
-    [load, t]
-  )
-
-  /**
-   * 交给编辑器的初值。
-   *
-   * 卡片上那份是**取数结果**，只有展示字段；配置里那一份才是完整的（密钥已
-   * 脱敏）。编辑器必须拿完整的，否则保存时"整份替换"会把它没回填的字段
-   * 一并清掉。cfg 与 sources 每次加载成对更新，因此正常情况下都找得到。
-   */
-  const editingSource = useMemo(
-    () =>
-      editing
-        ? editableSource(
-            editing,
-            cfg?.config.sources.find((s) => s.id === editing.id)
-          )
-        : null,
-    [editing, cfg]
-  )
-
-  /**
-   * 编辑器保存/删除之后重取一轮。
-   *
-   * 保存后必须**连配置一起重取**，不能只重取这一个源：`enabled` 两处都有
-   * （配置那份决定它进不进网格，结果那份决定卡片画什么），只更新结果的话，
-   * 在编辑器里把开关一关，页面会拿旧配置继续把它当成启用的——卡片照旧
-   * 画着上一轮的读数，直到下次整页刷新才消失。这条路径与停用卡片上的
-   * "启用"是同一个道理。
-   *
-   * 不走 force：其余源命中缓存，只有刚动过的那一个（服务端在保存时已把
-   * 它的缓存清了）会重新取数，因此"保存后立刻看到新结果"仍然成立。
-   */
-  const onSaved = useCallback(() => {
-    setEditorOpen(false)
-    void load({ quiet: true })
-  }, [load])
+  const visible: QuotaCardEntry[] = []
+  const hidden: QuotaCardEntry[] = []
+  for (const entry of entries) {
+    const target = prefs.overrides[cardEntryId(entry)]?.hidden ? hidden : visible
+    target.push(entry)
+  }
+  const disabledCount = entries.length - sources.length
+  const editable = cfg?.writeEnabled !== false
+  const openManual = () => setDialog({ kind: "edit", source: null })
+  const openEdit = (source: QuotaSource) => {
+    const config = cfg?.config.sources.find((s) => s.id === source.id)
+    setDialog({ kind: "edit", source: editableSource(source, config) })
+  }
 
   return (
     <PageContainer>
-      {/* ---- 标题行 ---- */}
       <PageHeader title={t("title")}>
-        {/* 图表样式：切换的是同一视图的呈现参数，因此用分段控件而非 tabs */}
         <ToggleGroup
           type="single"
           variant="outline"
           size="sm"
           value={prefs.chartStyle}
-          onValueChange={(v) => v && setChartStyle(v as QuotaChartStyle)}
+          onValueChange={(v) => v && setPrefs({ ...prefs, chartStyle: v as QuotaChartStyle })}
           aria-label={t("chart_style_label")}
         >
           {CHART_STYLES.map((s) => (
@@ -385,7 +234,7 @@ export default function QuotaPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => setShowMeta(!prefs.showMeta)}
+          onClick={() => setPrefs({ ...prefs, showMeta: !prefs.showMeta })}
           aria-pressed={prefs.showMeta}
           className={cn(!prefs.showMeta && "text-muted-foreground")}
         >
@@ -398,7 +247,7 @@ export default function QuotaPage() {
           onChange={(s) => setUiPref(withRefreshSec(uiPrefs, "quota", s))}
         />
 
-        <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void load({ force: true })}>
+        <Button variant="outline" size="sm" disabled={refreshing} onClick={refresh}>
           <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
           {refreshing ? t("refreshing") : t("refresh")}
         </Button>
@@ -415,7 +264,7 @@ export default function QuotaPage() {
             <DropdownMenuItem onSelect={openManual}>{t("menu.manual")}</DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuLabel>{t("settings.title")}</DropdownMenuLabel>
-            <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+            <DropdownMenuItem onSelect={() => setDialog({ kind: "settings" })}>
               <Settings2 className="size-4" />
               {t("menu.settings")}
             </DropdownMenuItem>
@@ -429,7 +278,6 @@ export default function QuotaPage() {
 
       {/* 提示和摘要与卡片一起滚动，数据返回时不改变滚动区域的位置。 */}
       <PageContent className="space-y-(--space-related)">
-        {/* ---- 只读提示 ---- */}
         {cfg && !cfg.writeEnabled && (
           <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 p-3 text-sm">
             <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" />
@@ -437,27 +285,22 @@ export default function QuotaPage() {
           </div>
         )}
 
-        {/* ---- 摘要条 ---- */}
         {!loading && sources.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 text-sm">
             {summary.worst ? (
               <>
                 <span className="text-muted-foreground">{t("summary.worst")}</span>
                 <span className="flex items-center gap-1.5 font-medium">
-                  {/* 状态用卡片那枚"字形 + 文字"的徽标，而不是只换颜色的小圆点：
-                      红绿对立对色盲用户不可用，圆点也不带任何可读的文字 */}
                   <QuotaStatusBadge status={summary.worst.it.status} compact />
                   {summary.worst.source.name} · {summary.worst.it.label}
                   {summary.worst.it.percent !== null && (
-                    <span className="reading">
-                      {Math.round(summary.worst.it.percent * 10) / 10}%
-                    </span>
+                    <span className="reading">{round1(summary.worst.it.percent)}%</span>
                   )}
                 </span>
               </>
             ) : (
               <span className="text-muted-foreground">
-                {sources.some((s) => s.ok) ? t("summary.no_items") : t("summary.all_ok")}
+                {summary.okCount ? t("summary.no_items") : t("summary.all_ok")}
               </span>
             )}
             <span className="text-muted-foreground">
@@ -467,7 +310,7 @@ export default function QuotaPage() {
               ·{" "}
               {t("summary.sources_ok", {
                 ok: summary.okCount,
-                total: summary.total,
+                total: sources.length,
                 defaultValue: "{{ok}}/{{total}} ok",
               })}
             </span>
@@ -487,23 +330,17 @@ export default function QuotaPage() {
             )}
             {updatedAt > 0 && (
               <span className="text-xs text-muted-foreground">
-                · {t("summary.gen_time", { time: clock(updatedAt), defaultValue: "{{time}}" })}
+                · {t("summary.gen_time", { time: formatClock(updatedAt), defaultValue: "{{time}}" })}
               </span>
             )}
           </div>
         )}
 
-        {/* 一个启用的源都没有时，摘要条整条不出现（0/0 个数据源正常没有意义）。
-            但"没有可比数字"不等于"什么都没发生"：这页上有停用源，就得说出来，
-            否则用户看到的是一片空，而空态又只在真的一个源都没配时才该出现。 */}
         {!loading && !loadError && sources.length === 0 && disabledCount > 0 && (
           <p className="text-sm text-muted-foreground">{t("all_disabled")}</p>
         )}
 
-        {/* ---- 内容 ---- */}
         {loading ? (
-          /* 骨架对读屏等于空白：不声明 role="status"，"正在读取余量"与
-             "还没有配置数据源"在无障碍树上就是同一件事 */
           <div role="status" aria-busy="true" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <span className="sr-only">{t("loading")}</span>
             {[0, 1, 2].map((i) => (
@@ -511,18 +348,13 @@ export default function QuotaPage() {
             ))}
           </div>
         ) : loadError && sources.length === 0 ? (
-          /* 失败用失败态而不是空态：空态没有原文、也没有重试。原先这两态
-             长得一样，"没取到"就被读成了"没有配置数据源" */
           <ErrorState
             title={t("error.load")}
             message={loadError}
             retryLabel={t("refresh")}
-            onRetry={() => void load({ force: true })}
+            onRetry={refresh}
           />
         ) : entries.length === 0 ? (
-          /* 空态的门槛是"一个源都没有"，而不是"一张卡都没有"：只剩停用源时
-             这一页仍然有东西可看、有事可做（把它们打开），给一句"还没有配置
-             数据源"会让人以为配置丢了——他明明刚把它关掉。 */
           <EmptyState
             title={t("empty.title")}
             hint={t("empty.desc")}
@@ -545,11 +377,11 @@ export default function QuotaPage() {
                     source={entry.result}
                     prefs={prefs}
                     editable={editable}
-                    refreshing={refreshingId === entry.result.id}
-                    onRefresh={(id) => void refreshOne(id)}
+                    refreshing={pending && request.kind === "single" && request.id === entry.result.id}
+                    onRefresh={cfg && !afterWrite ? id => load({ kind: "single", id, config: cfg }) : undefined}
                     onEdit={openEdit}
-                    onView={setViewing}
-                    onEditItem={(source, item) => setItemCtx({ source, item })}
+                    onView={source => setDialog({ kind: "view", source })}
+                    onEditItem={(source, item) => setDialog({ kind: "view", source, item })}
                   />
                 ) : (
                   <QuotaDisabledCard
@@ -557,8 +389,8 @@ export default function QuotaPage() {
                     source={entry.source}
                     prefs={prefs}
                     editable={editable}
-                    busy={busyId === entry.source.id}
-                    onEnable={(s) => void setSourceEnabled(s, true)}
+                    busy={enabling.includes(entry.source.id) || (afterWrite && request.enabledId === entry.source.id)}
+                    onEnable={enableSource}
                     onEdit={openEdit}
                   />
                 )
@@ -585,60 +417,36 @@ export default function QuotaPage() {
       </PageContent>
 
       {/* 每次打开时挂载并初始化草稿；后台刷新替换配置对象不应重置编辑内容。 */}
-      {editorOpen && (
+      {dialog?.kind === "edit" && (
         <QuotaEditorDialog
           open
-          onOpenChange={(o) => !o && setEditorOpen(false)}
-          source={editingSource}
+          onOpenChange={close}
+          source={dialog.source}
           builtins={cfg?.builtins ?? []}
-          defaults={{
-            refresh: cfg?.defaultRefresh ?? 20,
-            warning: cfg?.defaultWarning ?? 80,
+          onSaved={() => {
+            close()
+            load({ kind: "afterWrite" })
           }}
-          onSaved={onSaved}
         />
       )}
 
-      {viewing && (
-        <QuotaSourceViewDialog
-          open
-          onOpenChange={(o) => !o && setViewing(null)}
-          source={viewing}
-          override={prefs.overrides[viewing.id] ?? {}}
-          onChange={(patch) => setOverride(viewing.id, patch)}
-          onReset={() => resetSourceView(viewing.id)}
-        />
-      )}
-
-      {itemCtx && (
+      {dialog?.kind === "view" && (dialog.item ? (
         <QuotaItemDialog
-          open
-          onOpenChange={(o) => !o && setItemCtx(null)}
-          source={itemCtx.source}
-          item={itemCtx.item}
-          override={
-            prefs.overrides[`${itemCtx.source.id}::${itemCtx.item.id}`] ?? {}
-          }
-          onChange={(patch) =>
-            setOverride(`${itemCtx.source.id}::${itemCtx.item.id}`, patch)
-          }
+          source={dialog.source}
+          item={dialog.item}
+          {...viewProps(itemOverrideKey(dialog.source.id, dialog.item.id))}
         />
-      )}
+      ) : (
+        <QuotaSourceViewDialog
+          source={dialog.source}
+          {...viewProps(dialog.source.id)}
+          onReset={() => resetSourceView(dialog.source.id)}
+        />
+      ))}
 
-      {settingsOpen && cfg && (
-        <QuotaSettingsDialog
-          open
-          onOpenChange={setSettingsOpen}
-          config={cfg}
-          onSaved={() => void load({ force: true })}
-        />
+      {dialog?.kind === "settings" && cfg && (
+        <QuotaSettingsDialog open onOpenChange={close} config={cfg} onSaved={refresh} />
       )}
     </PageContainer>
   )
-}
-
-
-function clock(ms: number): string {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
 }

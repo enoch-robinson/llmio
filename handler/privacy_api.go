@@ -64,8 +64,17 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		privacyOriginalResponse(c, item, err)
 	})
 	r.POST("/events/:trace/originals", privacyOriginals)
-	cache := &auditCache{gate: make(chan struct{}, 1)}
-	r.GET("/stats", cache.stats)
+	// Keep concurrent dashboard scans from occupying the SQLite pool.
+	stats := make(chan struct{}, 1)
+	r.GET("/stats", func(c *gin.Context) {
+		select {
+		case stats <- struct{}{}:
+			defer func() { <-stats }()
+			privacyStats(c)
+		case <-c.Request.Context().Done():
+			c.AbortWithStatus(503)
+		}
+	})
 	r.DELETE("/events", func(c *gin.Context) {
 		if err := service.DeletePrivacyEvents(c.Request.Context(), models.DB, time.Now(), true); err != nil {
 			c.AbortWithStatus(500)
@@ -74,8 +83,8 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		common.Success(c, true)
 	})
 	r.GET("/health", func(c *gin.Context) {
-		ner, ocr := privacy.DetectorHealth(c.Request.Context())
-		common.Success(c, gin.H{"enabled": service.PrivacyEngine().Active(), "detector_socket": ner || ocr, "ner": ner, "ocr": ocr, "audit_lost": service.AuditLost()})
+		ocr := privacy.DetectorHealth(c.Request.Context())
+		common.Success(c, gin.H{"enabled": service.PrivacyEngine().Active(), "ocr": ocr, "audit_lost": service.AuditLost()})
 	})
 }
 
@@ -374,19 +383,17 @@ func previewPrivacy(c *gin.Context) {
 		if p.Enforce {
 			mode = "enforce"
 		}
-		common.Success(c, gin.H{"action": mode, "policies": p.Sources(), "restore_allowed": p.RestoreText, "sanitized_log_allowed": p.Store})
+		common.Success(c, gin.H{"action": mode, "policies": p.Sources(), "restore_allowed": p.RestoreText})
 		return
 	}
-	inspect := func(plan *privacy.Plan) (string, error) {
+	inspect := func(plan *privacy.Plan) error {
 		if req.Document {
-			safe, err := plan.PreviewDocument(ctx, []byte(req.Sample))
-			return string(safe), err
+			return plan.PreviewDocument(ctx, []byte(req.Sample))
 		}
 		return plan.Preview(ctx, req.Sample)
 	}
-	var out string
 	if !p.HasRoutes() || p.NeedsPreflight() {
-		out, err = inspect(p)
+		err = inspect(p)
 	}
 	target := req.Model
 	if p.Route != "" {
@@ -420,7 +427,7 @@ func previewPrivacy(c *gin.Context) {
 					common.Success(c, gin.H{"action": "off", "eligible": []uint{link.ID}})
 					return
 				}
-				out, err = inspect(p)
+				err = inspect(p)
 				if err != nil {
 					break
 				}
@@ -432,7 +439,6 @@ func previewPrivacy(c *gin.Context) {
 			eligible = append(eligible, link.ID)
 		}
 		if p.HasRoutes() && req.Association == 0 {
-			// Do not echo a sample under an incomplete set of masking rules.
 			common.Success(c, gin.H{"action": "select_route", "eligible": eligible, "route_to": p.Route})
 			return
 		}
@@ -444,10 +450,8 @@ func previewPrivacy(c *gin.Context) {
 	switch {
 	case errors.Is(err, privacy.Blocked):
 		decision = "block"
-		out = ""
 	case err != nil:
 		decision = "unavailable"
-		out = ""
 	case !p.Enforce:
 		decision = "observe"
 	case p.Masked > 0:
@@ -457,7 +461,7 @@ func previewPrivacy(c *gin.Context) {
 	case p.Warned > 0:
 		decision = "warn"
 	}
-	result := gin.H{"policies": p.Sources(), "action": decision, "masked": out, "counts": p.Counts, "route_to": p.Route, "partial": p.Partial, "restricted": p.Restricted(), "eligible": eligible}
+	result := gin.H{"policies": p.Sources(), "action": decision, "counts": p.Counts, "route_to": p.Route, "partial": p.Partial, "restricted": p.Restricted(), "eligible": eligible}
 	if len(p.Issues) > 0 {
 		result["issues"] = p.Issues
 	}
@@ -476,7 +480,6 @@ func previewPrivacy(c *gin.Context) {
 			result["changes_omitted"] = omitted
 		}
 		result["restore_allowed"] = p.RestoreText
-		result["sanitized_log_allowed"] = p.Store
 		result["masked_credentials"] = p.MaskedCredentialCounts()
 		if !p.Partial {
 			result["decisions"] = p.PreviewDecisions()

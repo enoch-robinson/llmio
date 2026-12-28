@@ -3,13 +3,10 @@ package handler
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/atopos31/llmio/service"
 )
 
 const relayStreamRequest = `{"model":"m-test","stream":true,"messages":[{"role":"user","content":"hi"}]}`
@@ -17,28 +14,16 @@ const relayStreamRequest = `{"model":"m-test","stream":true,"messages":[{"role":
 func TestRelayStatus(t *testing.T) {
 	for _, status := range []int{201, 202, 400, 422, 429} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if status == 429 {
-					w.Header().Set("Retry-After", "10")
-				}
-				w.WriteHeader(status)
-				if status < 300 {
-					io.WriteString(w, largeCompletionBody(5))
-				} else {
-					io.WriteString(w, `{"error":{"message":"invalid request"}}`)
-				}
-			}))
-			defer up.Close()
-			setupErrorBodyDB(t, up.URL, "")
-			w := doChatRequest(t)
-			if w.Code != status || (status == 429 && w.Header().Get("Retry-After") != "10") {
-				t.Errorf("status=%d retry=%q", w.Code, w.Header().Get("Retry-After"))
+			body := `{"error":{"message":"invalid request"}}`
+			if status < 300 {
+				body = largeCompletionBody(5)
 			}
-			if status < 300 && w.Body.String() != largeCompletionBody(5) {
-				t.Errorf("success body=%q", w.Body.String())
+			retry := ""
+			if status == 429 {
+				retry = "10"
 			}
-			waitFor(t, "relay logs", func() bool { return len(service.RunningLogs()) == 0 })
+			checkRelayResponse(t, status, "application/json", body, "", retry, status)
+			waitRelayLogs(t)
 		})
 	}
 }
@@ -46,7 +31,7 @@ func TestRelayStatus(t *testing.T) {
 func TestRelayInterruptedBody(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					io.WriteString(w, sseFrame(0))
@@ -55,15 +40,14 @@ func TestRelayInterruptedBody(t *testing.T) {
 				}
 				w.(http.Flusher).Flush()
 				panic(http.ErrAbortHandler)
-			}))
-			defer up.Close()
+			})
 			setupErrorBodyDB(t, up.URL, "")
 			body := strings.Replace(relayStreamRequest, "true", strconv.FormatBool(stream), 1)
-			res, _ := streamRequest(t, serveLLMIO(t).URL, "/v1/chat/completions", body)
+			res, _ := relayRequest(t, body)
 			if b, err := io.ReadAll(res.Body); err == nil {
 				t.Errorf("unexpected clean EOF after upstream abort: %q", b)
 			}
-			waitFor(t, "relay logs", func() bool { return len(service.RunningLogs()) == 0 })
+			waitRelayLogs(t)
 		})
 	}
 }
@@ -82,7 +66,7 @@ func TestRelayIntegrity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withHeartbeat(t, 50*time.Millisecond)
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				if tc.sample {
 					w.Header().Set("Content-Type", "application/json")
@@ -96,10 +80,9 @@ func TestRelayIntegrity(t *testing.T) {
 					time.Sleep(140 * time.Millisecond)
 				}
 				io.WriteString(w, tc.last)
-			}))
-			defer up.Close()
+			})
 			setupErrorBodyDB(t, up.URL, "not-a-match")
-			res, _ := streamRequest(t, serveLLMIO(t).URL, "/v1/chat/completions", relayStreamRequest)
+			res, _ := relayRequest(t, relayStreamRequest)
 			b, err := io.ReadAll(res.Body)
 			got := string(b)
 			if tc.length {
@@ -111,7 +94,7 @@ func TestRelayIntegrity(t *testing.T) {
 			if err != nil || got != tc.first+tc.last {
 				t.Errorf("response damaged: %q, err=%v", b, err)
 			}
-			waitFor(t, "relay logs", func() bool { return len(service.RunningLogs()) == 0 })
+			waitRelayLogs(t)
 		})
 	}
 }

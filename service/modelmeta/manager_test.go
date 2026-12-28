@@ -8,41 +8,6 @@ import (
 	"time"
 )
 
-// 这一组钉的是缓存的三条规则（§3.2），它们直接决定"弹窗点开时会不会卡住"：
-//
-//   - 新鲜  → 直接用
-//   - 陈旧  → **先返回陈旧的**，后台刷新
-//   - 没有  → 起后台抓取并立刻返回 ErrCatalogPreparing
-//
-// 5.3 MB 的下载不能挂在一个弹窗的请求上，所以"没有缓存时立刻返回"不是
-// 优化而是正确性。
-
-// blockingSource 是一个会卡住的 Source，用来观察"抓取起了几次"。
-type blockingSource struct {
-	name string
-	cat  *Catalog
-
-	mu      sync.Mutex
-	started int
-	unblock chan struct{}
-}
-
-func (b *blockingSource) Name() string { return b.name }
-
-func (b *blockingSource) Fetch(context.Context) (*Catalog, error) {
-	b.mu.Lock()
-	b.started++
-	b.mu.Unlock()
-	<-b.unblock
-	return b.cat, nil
-}
-
-func (b *blockingSource) startedCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.started
-}
-
 // waitUntil 轮询一个条件，超时就失败。用于等后台 goroutine 的效果，
 // 不用固定 sleep——固定 sleep 在慢机器上会假失败。
 func waitUntil(t *testing.T, what string, cond func() bool) {
@@ -66,9 +31,7 @@ func TestManagerCatalogUnknownSource(t *testing.T) {
 
 func TestManagerCatalogFreshServesCache(t *testing.T) {
 	src := &fakeSource{name: SourceModelsDev, cat: modelsDevCatalog(t)}
-	src.cat.FetchedAt = testFetchedAt
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt.Add(time.Hour) }
+	m := managerAt(testFetchedAt.Add(time.Hour), src)
 	m.SetCatalog(src.cat)
 
 	cat, err := m.Catalog(context.Background(), SourceModelsDev)
@@ -79,17 +42,12 @@ func TestManagerCatalogFreshServesCache(t *testing.T) {
 		t.Error("新鲜缓存该原样返回")
 	}
 	// 新鲜就不该去打扰上游。
-	if n := src.fetchCount(); n != 0 {
-		t.Errorf("新鲜缓存下抓取了 %d 次，期望 0 次", n)
-	}
+	checkNoFetch(t, m, "新鲜缓存", src)
 }
 
-// TestManagerCatalogNoCacheReturnsImmediately 是这条纪律的核心：
-// 没有缓存时**立刻**返回 ErrCatalogPreparing，抓取丢到后台。
 func TestManagerCatalogNoCacheReturnsImmediately(t *testing.T) {
-	src := &blockingSource{name: SourceModelsDev, cat: modelsDevCatalog(t), unblock: make(chan struct{})}
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	src := &fakeSource{name: SourceModelsDev, cat: modelsDevCatalog(t), unblock: make(chan struct{})}
+	m := managerAt(testFetchedAt, src)
 
 	done := make(chan error, 1)
 	go func() {
@@ -109,13 +67,9 @@ func TestManagerCatalogNoCacheReturnsImmediately(t *testing.T) {
 	close(src.unblock)
 }
 
-// TestManagerKickDeduplicates：同一次抓取不会并发跑两遍。
-//
-// 没有这层去重，控制台上十个页签同时打开就是十份 5.3 MB 的下载。
 func TestManagerKickDeduplicates(t *testing.T) {
-	src := &blockingSource{name: SourceModelsDev, cat: modelsDevCatalog(t), unblock: make(chan struct{})}
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	src := &fakeSource{name: SourceModelsDev, cat: modelsDevCatalog(t), unblock: make(chan struct{})}
+	m := managerAt(testFetchedAt, src)
 
 	for i := 0; i < 5; i++ {
 		if _, err := m.Catalog(context.Background(), SourceModelsDev); !errors.Is(err, ErrCatalogPreparing) {
@@ -124,12 +78,12 @@ func TestManagerKickDeduplicates(t *testing.T) {
 	}
 
 	// 等第一次抓取真的跑起来，再多打几次。
-	waitUntil(t, "第一次抓取开始", func() bool { return src.startedCount() == 1 })
+	waitUntil(t, "第一次抓取开始", func() bool { return src.fetchCount() == 1 })
 	for i := 0; i < 5; i++ {
 		_, _ = m.Catalog(context.Background(), SourceModelsDev)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if got := src.startedCount(); got != 1 {
+	if got := src.fetchCount(); got != 1 {
 		t.Errorf("抓取起了 %d 次，期望 1 次", got)
 	}
 
@@ -141,16 +95,12 @@ func TestManagerKickDeduplicates(t *testing.T) {
 	})
 }
 
-// TestManagerRefreshKeepsStaleOnError：抓取失败**保留**上一次成功的缓存。
-//
-// 这是"一次网络抖动不该让用户看到空建议"的实现处。
 func TestManagerRefreshKeepsStaleOnError(t *testing.T) {
 	stale := modelsDevCatalog(t)
 	stale.FetchedAt = testFetchedAt.Add(-72 * time.Hour)
 
 	src := &fakeSource{name: SourceModelsDev, err: errors.New("network down")}
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	m := managerAt(testFetchedAt, src)
 	m.SetCatalog(stale)
 
 	cat, err := m.Refresh(context.Background(), SourceModelsDev)
@@ -166,7 +116,6 @@ func TestManagerRefreshKeepsStaleOnError(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshReplacesOnSuccess：抓成功就换新的，并把上次的错误清掉。
 func TestManagerRefreshReplacesOnSuccess(t *testing.T) {
 	old := modelsDevCatalog(t)
 	old.FetchedAt = testFetchedAt.Add(-72 * time.Hour)
@@ -174,10 +123,13 @@ func TestManagerRefreshReplacesOnSuccess(t *testing.T) {
 	fresh.FetchedAt = testFetchedAt
 	fresh.EntryCount = 999 // 故意改一个可见的标记
 
-	src := &fakeSource{name: SourceModelsDev, cat: fresh}
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	src := &fakeSource{name: SourceModelsDev, cat: fresh, err: errors.New("first failure")}
+	m := managerAt(testFetchedAt, src)
 	m.SetCatalog(old)
+	if _, err := m.Refresh(t.Context(), SourceModelsDev); err == nil || m.sourceError(SourceModelsDev) == nil {
+		t.Fatal("首次刷新应记录失败")
+	}
+	src.err = nil
 
 	cat, err := m.Refresh(context.Background(), SourceModelsDev)
 	if err != nil {
@@ -187,10 +139,7 @@ func TestManagerRefreshReplacesOnSuccess(t *testing.T) {
 		t.Fatal("成功后该换成新抓的")
 	}
 
-	m.mu.Lock()
-	_, hasErr := m.lastErr[SourceModelsDev]
-	m.mu.Unlock()
-	if hasErr {
+	if m.sourceError(SourceModelsDev) != nil {
 		t.Error("成功后该清掉上次的错误")
 	}
 }
@@ -204,9 +153,7 @@ func TestManagerRefreshUnknownSource(t *testing.T) {
 
 func TestManagerInvalidate(t *testing.T) {
 	src := &fakeSource{name: SourceModelsDev, cat: modelsDevCatalog(t)}
-	src.cat.FetchedAt = testFetchedAt
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	m := managerAt(testFetchedAt, src)
 	m.SetCatalog(src.cat)
 
 	m.Invalidate(SourceModelsDev)
@@ -217,11 +164,9 @@ func TestManagerInvalidate(t *testing.T) {
 	}
 }
 
-// TestSetCatalogNilIsNoop：装空索引不该把已有的缓存清掉。
 func TestSetCatalogNilIsNoop(t *testing.T) {
 	cat := modelsDevCatalog(t)
-	m := NewManager(&fakeSource{name: SourceModelsDev, cat: cat})
-	m.SetCatalog(cat)
+	m := cachedManager(cat)
 	m.SetCatalog(nil)
 
 	got, err := m.Catalog(context.Background(), SourceModelsDev)
@@ -230,38 +175,34 @@ func TestSetCatalogNilIsNoop(t *testing.T) {
 	}
 }
 
-// TestNewManagerRegistersSources：按名字注册，重复名字后者覆盖前者。
 func TestNewManagerRegistersSources(t *testing.T) {
 	a := &fakeSource{name: SourceModelsDev}
 	b := &fakeSource{name: SourceModelsDev}
 	m := NewManager(a, b)
+	if m.sources[SourceModelsDev].source != b {
+		t.Error("同名来源应以后注册的为准")
+	}
 	if len(m.sources) != 1 {
 		t.Errorf("注册了 %d 个源，期望 1 个（同名覆盖）", len(m.sources))
 	}
 }
 
-// TestManagerConcurrentCatalog 是一个并发冒烟：多个弹窗同时打开时
-// 管理器的加锁路径不能崩、不能漏。配合 -race 跑才真正有意义。
 func TestManagerConcurrentCatalog(t *testing.T) {
 	cat := modelsDevCatalog(t)
-	cat.FetchedAt = testFetchedAt
 	src := &fakeSource{name: SourceModelsDev, cat: cat}
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
+	m := managerAt(testFetchedAt, src)
 	m.SetCatalog(cat)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 16 {
+		wg.Go(func() {
 			for j := 0; j < 20; j++ {
 				if _, err := m.Catalog(context.Background(), SourceModelsDev); err != nil {
 					t.Errorf("Catalog: %v", err)
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

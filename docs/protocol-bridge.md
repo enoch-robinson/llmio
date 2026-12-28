@@ -1,13 +1,10 @@
-# OpenAI ↔ Anthropic 协议互转（`feat/protocol-bridge`）
+# OpenAI ↔ Anthropic 协议互转
 
-> 拟稿 2026-10-01 · 探索阶段（**只做纯函数层，不动转发路径**）
-> 前置：`docs/merge-dashboard-plan.md`、`providers/`、`service/chat.go`
+本文记录 Chat Completions 与 Messages 的互转规则和设计取舍。选路、订阅适配、隐私检查与日志见[网关职责边界](gateway-boundaries.md)。
 
 ## 1. 要解决的问题
 
-llmio 现在是**透明转发**：客户端发什么 body，就原样带给上游，只改 `model` 字段
-（`providers/*.go` 的 `BuildReq` 用 `sjson` 做这件事）。这在「客户端协议 = 上游协议」
-时是对的，也最省事。
+客户端与普通 API 上游使用相同协议时，可以跳过 `bridge`。网关仍会按线路配置和隐私策略处理请求体，最后由 `BuildReq` 设置上游模型。
 
 OpenCode 那类上游把这条路堵死了一半：
 
@@ -32,7 +29,7 @@ OpenCode 那类上游把这条路堵死了一半：
    能精确映射就映射；不能的**不许猜**。
 2. **模型要读的内容搬不过去就拒绝，提示与参数丢了才记账**。
    - 客户端要 `n=4`（四份候选），上游只给一份 → 结果里少三份，调用方看得见 → **拒绝**
-     （返回错误，路由器当作"这家服务不了"，换下一家，与 `BuildReq` 失败同一条路）
+     （返回 `Unsupported`，路由器仅在本次请求中跳过这家，不计熔断失败）
    - 工具结果里夹着图片（截图类工具天天这么发），而 OpenAI 的 tool 消息正文只有
      字符串 → 也要**拒绝**：模型少看一张图，答案就不一样了，而调用方从响应里看不出来
    - 客户端带 `user: "abc"`（滥用追踪提示）、`seed`（尽力而为的确定性提示）、
@@ -75,7 +72,7 @@ OpenCode 那类上游把这条路堵死了一半：
 | `tool_choice:"none"` | **丢掉 `tools`** | Anthropic 没有"禁用工具"这一档；不传 tools 等价于此 |
 | `tool_choice:{type:function,function:{name}}` | `{type:tool,name}` | |
 | `response_format:{type:text}` | （丢） | 与默认行为一致 |
-| `response_format:{type:json_object|json_schema}` | **拒绝** | Anthropic 没有 JSON 模式；静默丢掉等于让调用方以为拿到了保证 |
+| `response_format` 的 `json_object` 或 `json_schema` | `output_config.format` | 前者合成对象 Schema，后者搬运原 Schema；记 `translated_output_format` |
 | `n>1` | **拒绝** | 见原则 2 |
 | `presence_penalty` / `frequency_penalty` ≠ 0 | **拒绝** | Anthropic 无此参数 |
 | `logprobs:true` / `top_logprobs` | **拒绝** | 同上 |
@@ -155,6 +152,22 @@ Claude Code 开着 `ENABLE_TOOL_SEARCH` 时，几乎每个会话都会按
 
 出现在 user / assistant 位置的仍然拒绝：这两块在 Anthropic 侧也只允许放进 system
 消息，别处出现属于客户端的坏请求，静默通关没有意义。
+
+### 3.6 Anthropic → OpenAI：结构化输出
+
+`/v1/messages` 的 `output_config.format` 与旧版顶层 `output_format` 接受同一种格式对象。
+当 `type` 为 `json_schema` 时，桥接层将 `schema` 原样放入 Chat Completions 的
+`response_format.json_schema.schema`，设置 `response_format.type = "json_schema"`、
+`json_schema.name = "response"` 和 `json_schema.strict = true`。名称是 OpenAI 必需的标识；
+严格模式用来保留 Anthropic 的输出保证，不能退成 `json_object` 或普通文本。流式和非流式
+使用同一规则，成功时记一次 `translated_output_format`。
+
+- 两个格式字段都缺失或为 `null` 时，不生成 `response_format`，也不记格式转换。
+  `output_config` 的其他参数（如 `effort`）仍忽略，不影响旧格式的识别。
+- `output_config` 或格式值形状错误、类型缺失或未知、`schema` 缺失或不是 JSON 对象，
+  或两个格式字段都非 `null` 时，返回带源字段路径的 `*bridge.Unsupported`，不派发这次转换。
+- 桥接层不改写 Schema 来适配模型。具体上游支持的 JSON Schema 子集由上游校验；
+  已派发后若被拒绝，不能删除约束重试。同协议直连不经过上述解析与转换。
 
 ## 4. `max_tokens` 的默认值是个有损决定
 
@@ -248,36 +261,35 @@ OpenAI Chat Completions 使用最后一个带明确 `total_tokens` 的用量对�
 翻译层是纯函数（`bridge` 包，只依赖标准库），**不碰转发路径**。接线是单独一步，落在
 `service/bridge.go`（判断与记账）与 `service/chat.go`（转发路径上的三个接入点）：
 
-- **谁进候选池**：`ServableTypes(style)` 决定 provider 查询的 `type IN (...)`。OpenAI 客户端
-  的池子是 `openai / openai-res / anthropic`，Anthropic 客户端的池子是 `anthropic / openai`；
-  `openai-res` 与 `gemini` 不参与（形状差得远，翻过去只会得到一个像模像样的错答案）。
-  模型列表接口用同一份类型表，因此"能调用的模型"与"列表里能看见的模型"永远一致——
-  否则 Anthropic 上游上的模型对 OpenAI 客户端根本不可见。
+- **谁进候选池**：先按启用状态、正权重和请求能力筛选关联，再按 `inferenceTypes(style)`
+  选择上游。只有 Chat Completions 与 Anthropic Messages 互转。公开目录 `ServableTypes`
+  可合并 Chat 与 Responses，但普通 `openai-res` 不接收 Chat 请求。订阅有独立适配器。
 
-- **直连优先、转换为兜底**：`poolFor` 在池子里只要有一个说客户端话的上游，就**只留**
-  它们。转换只在该模型下"没人说客户端的话"时启用。这样现有部署（上游与客户端同协议）
+- **直连优先、转换为兜底**：`poolFor` 有同协议 API 时排除互转候选，保留同协议 API
+  和适用的订阅适配器。只有订阅时不会排除互转候选。这样现有部署（上游与客户端同协议）
   的候选集与转换功能上线前完全一致，转换带来的语义损失不会悄悄落到本来直连的请求上。
   模型上的 `PreferDirect` 开关可以关掉这条：关掉后整池按权重摇，本协议与可转换协议的
   上游一起参与（给"我就要按权重分配"留的口子）。该列为 NULL（转换功能上线前建的模型）
   时按**开**处理，升级不会静默改变既有流量分配。
 
-- **方向按候选项逐个判**：候选池里可能混着两种协议（开关关掉时是必然，开关打开时
-  也可能——池子里没有本协议的，只剩 `openai-res` 与 `anthropic` 两家可转换的），所以
+- **方向按候选项逐个判**：关闭直连优先后，同一候选池可能混有直连和互转上游，所以
   `TranslatorFor(style, provider.Type)` 在每次 `balancer.Pop()` 之后重新判一次，
   而不是在循环外算一次。
 
 - **请求体：先翻译，再套 `extra_body`**。顺序不能反——`extra_body` 挂在"模型 × 上游"的
   关联行上，是按**上游协议**写的；先套再翻的话，翻译层会把这些键当成不认识的字段丢掉。
-  翻译失败（`Unsupported`）与 `BuildReq` 失败同路：`balancer.Delete` + 换下一家。
+  本地 `bridge.Unsupported` 使用 `balancers.Skip`，只移除当前请求中的关联并记录拒绝原因，
+  不计全局熔断失败、不消耗外层派发预算。每次跳过都会缩小主池或备用池，两池耗尽即结束。
+  上游返回 400/422 后由网关判断能否自愈或换路；自愈不能删除 `response_format`、`output_config`、
+  `output_format` 或其子路径来换取成功。`top_k` 等可选参数仍可按原策略删除。
 
 - **响应体：翻完再交出去**，且必须在转发与记录**之前**——客户端看到的和 ChatLog 记的
   都得是客户端协议（记录用的 processer 是按客户端协议选的）。流式走 `bridge.BridgedBody`，
   读挂或解不开时先发已翻好的字节，下一次 `Read` 再把错误透出去，不补收尾事件。
 
-- **落库与提示**：`ChatLog.UpstreamStyle` 记上游协议（直连时等于 `Style`，不同即说明转过），
-  `ChatLog.BridgeNotes` 记这次改过什么（逗号分隔的短码）。响应侧的记账要到流读完才完整，
-  所以取值的时机是 `RecordLog` 里日志落库之前。日志页详情把短码译成人话展示；转发结束后
-  还有一条 `slog.Warn("protocol bridged", ...)`，同协议路径没有记账，也就不会有这条。
+- **落库与提示**：`ChatLog.UpstreamStyle` 记上游类型。普通路径由 `RecordLog` 在读完响应后收集
+  `BridgeNotes`，同协议上的自愈也可能产生短码。匹配隐私策略时不保存通用转换明细或 IO 正文，
+  订阅适配仍可记录固定短码和档位信息。
 - **重试时记账跟着尝试走**：一次请求可能试好几家上游，而记账描述的是**产出这次响应的那
   一家**——每次尝试开头清空（`BridgeNotes.reset`），失败的那次把自己的快照进它自己的
   重试日志。不这么做的话，前一家的记账会挂到最终这条日志上，读起来像"产出响应的上游丢了
@@ -354,7 +366,7 @@ OpenAI Chat Completions 使用最后一个带明确 `total_tokens` 的用量对�
 | 转换·Anthropic 客户端→OpenAI 端点 | anthropic → openai | （空） | 161 / 3 |
 | 流式·同上 | anthropic → openai | `dropped_reasoning` | 161 / 14 |
 | 转换·OpenAI 客户端→Anthropic 端点 | openai → anthropic | `defaulted_max_tokens` | 161 / 3 |
-| 拒绝·结构化输出 | openai → anthropic | （空） | 0 / 0 |
+| 拒绝·结构化输出（旧版行为，现行映射见 §3.1） | openai → anthropic | （空） | 0 / 0 |
 
 两处细节值得记下来：**直连那一行没有任何记账**（原则 3 的"纯结构重排不记账"）；
 **被拒绝的那一发 token 是 0**，因为它一个字节都没发给上游——拒绝发生在翻译层，

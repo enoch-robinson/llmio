@@ -9,7 +9,10 @@
 // 逐字段映射表与设计取舍见 docs/protocol-bridge.md。
 package bridge
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // DefaultMaxTokens 是 Anthropic 方向缺省 max_tokens 时的兜底值。
 //
@@ -102,8 +105,8 @@ const (
 	// ToolResultImage）、降级在后：网关不猜上游支不支持，让上游的实际反应裁决。
 	// 与自愈删参同一认识论——先发完整形状，被点名拒收才降级且留痕。
 	NoteDroppedToolResultImage Note = "dropped_tool_result_image"
-	// NoteTranslatedOutputFormat OpenAI 的 response_format 被翻译成 Anthropic 的
-	// output_config.format（2025-11 起原生结构化输出，审计 §3.11 表第 3 行）。
+	// NoteTranslatedOutputFormat 表示 OpenAI 的 response_format 与 Anthropic 的
+	// output_config.format 互转（兼容旧 output_format）。
 	// 保证级契约：上游不认而 400 时不降级不静默丢——静默丢等于装作答应了。
 	NoteTranslatedOutputFormat Note = "translated_output_format"
 
@@ -140,13 +143,26 @@ const (
 	NoteDroppedReasoning Note = "dropped_reasoning"
 )
 
+type noteList []Note
+
+func (notes *noteList) record(n Note) {
+	if !slices.Contains(*notes, n) {
+		*notes = append(*notes, n)
+	}
+}
+
+func (notes *noteList) recordIf(condition bool, n Note) {
+	if condition {
+		notes.record(n)
+	}
+}
+
 // Unsupported 表示这份请求**无法在目标协议里表达**，换个说法就是"这家上游服务不了"。
 //
-// 它同时承担两种情形，因为调用方的处置完全一样（当作 provider 失败，换下一家重试）：
+// 它同时承担两种情形，调用方都在派发前跳过当前候选：
 //
-//   - 语义表达不了：客户端要 n=4，Anthropic 只给一份；要 response_format 的 JSON 保证，
-//     Anthropic 没有 JSON 模式。这种情况**必须拒绝**——静默丢掉等于让调用方以为拿到了
-//     它要的东西（Anthropic 自己的 OpenAI 兼容层就是这么做的，正是这里要避免的）。
+//   - 语义表达不了：客户端要 n=4，Anthropic 只给一份；或输出格式无法等价转换。
+//     这种情况必须拒绝，静默丢掉约束会让调用方误以为拿到了保证。
 //   - 形状转不过去：历史以 assistant 开头、空消息序列，这些 Anthropic 会直接 400。
 //     与其编一条消息塞进去（模型会看见一段凭空捏造的内容），不如把话说清楚。
 type Unsupported struct {

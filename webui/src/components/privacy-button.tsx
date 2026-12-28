@@ -6,9 +6,9 @@ import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
 import { Choice, InspectionIssues, PolicyControls, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
-import { toast } from 'sonner'
+import { notifyPrivacyPublished, useDrawerPublish } from '@/lib/privacy-publish'
 import { apiRequest } from '@/lib/api'
-import { inspectionTime, invalidDomains, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
+import { inspectionTime, invalidDomains, registeredDomains, removedGapLimits, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
@@ -107,7 +107,10 @@ export function PrivacyButton({ target, summary, text = false }: { target: Targe
             <SheetDescription className="break-all pr-6">{label}</SheetDescription>
           </SheetHeader>
           <SheetBody key={label}>
-            {target.kind === 'trace' ? <Audit trace={target.name} /> : <Settings scope={target} summary={summary} onDirty={setDirty} close={() => { setDirty(false); summary?.refresh(); setOpen(false) }} />}
+            {target.kind === 'trace' ? <Audit trace={target.name} /> : (
+              <Settings scope={target} summary={summary} onDirty={setDirty} notify={summary?.refresh}
+                close={() => { setDirty(false); setOpen(false) }} />
+            )}
           </SheetBody>
         </SheetContent>
       )}
@@ -141,7 +144,14 @@ function usePrivacy<T>(endpoint: string) {
   return { data, fallback, retry }
 }
 
-function Settings({ scope, summary, close, onDirty }: { scope: Scope; summary?: SummaryProps; close: () => void; onDirty: (dirty: boolean) => void }) {
+type DrawerProps = {
+  scope: Scope
+  close: () => void
+  notify?: () => void
+  onDirty: (dirty: boolean) => void
+}
+
+function Settings({ summary, ...drawer }: DrawerProps & { summary?: SummaryProps }) {
   const { t } = useTranslation('privacy')
   const { data, fallback, retry } = usePrivacy<Snapshot>('policies')
   if (!data) return fallback
@@ -151,19 +161,18 @@ function Settings({ scope, summary, close, onDirty }: { scope: Scope; summary?: 
         <div className="mb-4 grid gap-1 rounded-md bg-muted p-3 text-xs">
           <strong>{t('publishedCoverage')} · v{data.version}</strong>
           {summary.coverage.total
-            ? <CoverageDetails coverage={summary.coverage} forKey={scope.kind === 'auth_key_ids'} />
+            ? <CoverageDetails coverage={summary.coverage} forKey={drawer.scope.kind === 'auth_key_ids'} />
             : <span>{t('noRoutes')}</span>}
           <span className="text-muted-foreground">{t('configurationOnly')}</span>
         </div>
       )}
-      <Editor onDirty={onDirty} snapshot={data} scope={scope} close={close} reload={retry} />
+      <Editor {...drawer} snapshot={data} reload={retry} />
     </>
   )
 }
 
-function Editor({ snapshot, scope, close, reload, onDirty }: {
-  onDirty: (dirty: boolean) => void
-  snapshot: Snapshot; scope: Scope; close: () => void; reload: () => void
+function Editor({ snapshot, scope, close, notify, reload, onDirty }: DrawerProps & {
+  snapshot: Snapshot; reload: () => void
 }) {
   const { t } = useTranslation('privacy')
   const { direct, related, draft, routes } = useMemo(() => scopedPolicies(snapshot, scope), [snapshot, scope])
@@ -173,8 +182,7 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   const original = direct[index] ?? draft
   const others = [...direct.filter(p => p !== original && p.mode !== 'off'), ...related]
   const [patch, setPatch] = useState<Partial<Policy>>({})
-  const [busy, setBusy] = useState(false)
-  const [conflict, setConflict] = useState(false)
+
   const [confirmReload, setConfirmReload] = useState(false)
   const [confirmPublish, setConfirmPublish] = useState(false)
   const policy = useMemo(() => ({ ...original, ...patch }), [original, patch])
@@ -188,10 +196,9 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
   }, [dirty, onDirty])
-  const advanced = invalid || policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
+  const advanced = invalid || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
-    policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
-    policy.unlabeled_credentials || policy.hex_credential_fields?.length || policy.retention === 'sanitized'
+    policy.association_ids?.length || policy.route_to || policy.ocr
   const config = useMemo(() => {
     const { config } = snapshot
     const policies = direct.length
@@ -200,20 +207,9 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
     return { ...config, policies }
   }, [snapshot, direct, policy, original])
 
-  async function publish() {
-    if (busy || conflict || invalid) return
-    setBusy(true)
-    try {
-      await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, { config }))
-      toast.success(t('saved'))
-      close()
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('409')) setConflict(true)
-      else toast.error(t('error'))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const { busy, conflict, publish } = useDrawerPublish(snapshot, invalid ? undefined : config, close, notify)
+  const locked = busy || conflict
+  const change = (changes: Partial<Policy>) => setPatch({ ...patch, ...changes })
 
   function switchPolicy(next: number) {
     setIndex(next)
@@ -221,11 +217,11 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
   }
   return (
     <div className="grid min-w-0 grid-cols-1 gap-4 text-sm">
-      <fieldset disabled={busy || conflict} className="grid min-w-0 gap-3">
+      <fieldset disabled={locked} className="grid min-w-0 gap-3">
         <legend className="mb-2 font-medium">{t('dedicated')} · v{snapshot.version}</legend>
         {direct.length > 1 ? (
           <>
-            <Choice label={t('settings')} value={String(index)} disabled={busy || conflict}
+            <Choice label={t('settings')} value={String(index)} disabled={locked}
               options={direct.map((p, i) => [String(i), p.name + ' · ' + t(p.mode)])}
               onChange={v => dirty ? setPending(Number(v)) : switchPolicy(Number(v))} />
             <PrivacyConfirm open={pending !== undefined} action={t('switchPolicy')} description={t('discard')}
@@ -244,10 +240,9 @@ function Editor({ snapshot, scope, close, reload, onDirty }: {
             {t('advancedSettings')}<ArrowUpRight className="size-3.5" />
           </a>
         )}
-        <ModeField inherit inspector={inspector} mode={policy.mode} disabled={busy || conflict} change={mode => setPatch({ ...patch, mode })} />
+        <ModeField inherit inspector={inspector} mode={policy.mode} disabled={locked} change={mode => change({ mode })} />
         {policy.mode !== 'enforce' && <p className="text-xs text-muted-foreground">{t(policy.mode === 'off' ? 'inheritHint' : 'scopedObserveHint')}</p>}
-        <PolicyControls key={index} policy={policy} domains={domains} audit={snapshot.config.audit}
-          change={changes => setPatch({ ...patch, ...changes })} />
+        <PolicyControls key={index} policy={policy} domains={domains} audit={snapshot.config.audit} change={change} />
         {invalid && <p role="alert" className="text-xs text-destructive">{t('invalidDomains')}</p>}
       </fieldset>
       {others.length > 0 && (
@@ -343,7 +338,7 @@ export function CreatedPrivacy({ scope, close }: { scope: Scope; close: () => vo
           <SheetDescription className="break-all">#{scope.id} · {scope.name}</SheetDescription>
         </SheetHeader>
         <SheetBody>
-          <Settings scope={scope} onDirty={setDirty} close={() => { window.dispatchEvent(new Event('privacy-published')); close() }} />
+          <Settings scope={scope} onDirty={setDirty} close={close} notify={notifyPrivacyPublished} />
         </SheetBody>
       </SheetContent>
     </Sheet>

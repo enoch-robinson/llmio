@@ -9,10 +9,13 @@
 package quota
 
 import (
+	"cmp"
 	"fmt"
+	"iter"
+	"maps"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,10 +100,6 @@ type Item struct {
 	Text string `json:"text"`
 }
 
-// ---------------------------------------------------------------------------
-// 单位
-// ---------------------------------------------------------------------------
-
 // unitAliases 把各家写法映射到归一单位。键统一小写去空格后比较。
 var unitAliases = map[string]Unit{
 	"%": UnitPercent, "percent": UnitPercent, "percentage": UnitPercent, "百分比": UnitPercent,
@@ -111,14 +110,9 @@ var unitAliases = map[string]Unit{
 	"time": UnitCount, "count": UnitCount, "次": UnitCount, "times": UnitCount,
 }
 
-// NormalizeUnit 归一单位。无法识别时返回 UnitUnknown 并原样保留原文——
-// 丢掉原文会让"未知单位"变得无法排查。
+// NormalizeUnit 归一单位。无法识别时返回 UnitUnknown。
 func NormalizeUnit(raw string) Unit {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if u, ok := unitAliases[key]; ok {
-		return u
-	}
-	return UnitUnknown
+	return unitAliases[strings.ToLower(strings.TrimSpace(raw))]
 }
 
 // UnitKindOf 把单位归类，决定默认格式化。
@@ -135,10 +129,6 @@ func UnitKindOf(u Unit) UnitKind {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 窗口
-// ---------------------------------------------------------------------------
-
 var windowAliases = map[string]Window{
 	"5h": Window5h, "5小时": Window5h, "五小时": Window5h,
 	// rolling 是 opencode 对"5 小时滚动窗口"的叫法（它的 usage.rolling 与
@@ -151,36 +141,26 @@ var windowAliases = map[string]Window{
 	"total": WindowTotal, "总额": WindowTotal, "余额": WindowTotal, "all": WindowTotal, "总计": WindowTotal,
 }
 
-// WindowLabel 把窗口转成中文展示名。界面用中文，因此不返回内部标识。
+var windowInfo = map[Window]struct {
+	label string
+	rank  int
+}{
+	Window5h:    {"5 小时", 0},
+	WindowDay:   {"每日", 1},
+	WindowWeek:  {"每周", 2},
+	WindowMonth: {"每月", 3},
+	WindowTotal: {"总额", 4},
+	WindowNone:  {"", 5},
+}
+
 func WindowLabel(w Window) string {
-	switch w {
-	case Window5h:
-		return "5 小时"
-	case WindowDay:
-		return "每日"
-	case WindowWeek:
-		return "每周"
-	case WindowMonth:
-		return "每月"
-	case WindowTotal:
-		return "总额"
-	default:
-		return ""
-	}
+	return windowInfo[w].label
 }
 
 // NormalizeWindow 归一窗口。无法识别返回 WindowNone。
 func NormalizeWindow(raw string) Window {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if w, ok := windowAliases[key]; ok {
-		return w
-	}
-	return WindowNone
+	return windowAliases[strings.ToLower(strings.TrimSpace(raw))]
 }
-
-// ---------------------------------------------------------------------------
-// 时间
-// ---------------------------------------------------------------------------
 
 // CoerceTime 把各种时间表示归一成 ISO8601。
 //
@@ -189,29 +169,25 @@ func NormalizeWindow(raw string) Window {
 // 无法解析时返回空串（而不是原样返回），因为调用方会把它当作时间使用。
 func CoerceTime(v any) string {
 	switch t := v.(type) {
-	case nil:
-		return ""
 	case string:
 		s := strings.TrimSpace(t)
 		if s == "" {
 			return ""
 		}
-		// 纯数字字符串按时间戳处理
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return fromEpoch(n)
 		}
-		// 先试标准布局，再试几种常见的宽松写法
-		if parsed, ok := parseLoose(s); ok {
-			return parsed.UTC().Format(time.RFC3339)
+		for _, layout := range looseLayouts {
+			if parsed, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+				return parsed.UTC().Format(time.RFC3339)
+			}
 		}
-		return ""
 	case float64:
 		return fromEpoch(int64(t))
 	case int64:
 		return fromEpoch(t)
-	default:
-		return ""
 	}
+	return ""
 }
 
 func fromEpoch(n int64) string {
@@ -237,19 +213,6 @@ var looseLayouts = []string{
 	"2006/01/02 15:04:05",
 	"2006/01/02",
 }
-
-func parseLoose(s string) (time.Time, bool) {
-	for _, layout := range looseLayouts {
-		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
-
-// ---------------------------------------------------------------------------
-// 归一
-// ---------------------------------------------------------------------------
 
 // NormalizeOptions 影响状态推导与展示。
 type NormalizeOptions struct {
@@ -279,19 +242,20 @@ func Normalize(raw any, opts NormalizeOptions) ([]Item, error) {
 
 	items := make([]Item, 0, len(rows))
 	for i, row := range rows {
-		base := opts.IDPrefix + "item-" + strconv.Itoa(i+1)
-		item, ok := normItem(row, opts)
-		if !ok {
-			// 一行里装着多个窗口是上游的常见形态
-			// （{"usage": {"rolling": {...}, "weekly": {...}}}），逐窗口摊开；
-			// 摊不开就还是"认不出"，由下面的错误说明
-			items = append(items, expandWindows(row, opts, base)...)
+		if item, ok := normItem(row, opts); ok {
+			if item.ID == "" {
+				item.ID = opts.IDPrefix + itemID(i)
+			}
+			items = append(items, item)
 			continue
 		}
-		if item.ID == "" {
-			item.ID = base
+		// 只有父行没有可识别的数值时才展开窗口，避免重复计数。
+		prefix := opts.IDPrefix + cmp.Or(toStr(lookup(row, "id")), itemID(i))
+		for child := range windowRows(row, prefix) {
+			if item, ok := normItem(child, opts); ok {
+				items = append(items, item)
+			}
 		}
-		items = append(items, item)
 	}
 
 	if len(items) == 0 {
@@ -300,81 +264,72 @@ func Normalize(raw any, opts NormalizeOptions) ([]Item, error) {
 	return items, nil
 }
 
+func itemID(index int) string {
+	return "item-" + strconv.Itoa(index+1)
+}
+
 // extractRows 把各种外层容器摊平成一列条目对象。
 //
 // 同时接受 []any 与 []map[string]any：JSON 反序列化得到前者，
 // 而 Go 侧适配器（HTTP / 内置）构造出的行天然是后者。
 // 只认 []any 会让「上游 JSON 能归一、适配器产出反而不能」这种怪事发生。
 func extractRows(raw any) ([]map[string]any, error) {
-	switch v := raw.(type) {
-	case nil:
+	if raw == nil {
 		return nil, fmt.Errorf("数据源没有返回任何内容")
-	case []any:
-		return filterRecords(v), nil
-	case []map[string]any:
-		return v, nil
-	case map[string]any:
-		// 先看有无 items / data 容器
-		for _, key := range []string{"items", "data", "list", "result", "results"} {
-			inner, ok := v[key]
-			if !ok {
-				continue
-			}
-			if arr, ok := inner.([]any); ok {
-				if rows := filterRecords(arr); len(rows) > 0 {
-					return rows, nil
-				}
-				continue
-			}
-			if rows, ok := inner.([]map[string]any); ok && len(rows) > 0 {
-				return rows, nil
-			}
-			// {"items": {"k": v}} 形式：每个键一条，键作为 id
-			if m, ok := inner.(map[string]any); ok {
-				return rowsFromMap(m), nil
+	}
+	if rows, ok := arrayRows(raw); ok {
+		return rows, nil
+	}
+	row, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("数据源返回的 JSON 既不是对象也不是数组")
+	}
+	for _, key := range []string{"items", "data", "list", "result", "results"} {
+		// 对象映射直接采用；数组过滤后为空则继续查找下一个容器。
+		if fields, ok := row[key].(map[string]any); ok {
+			return rowsFromMap(fields), nil
+		}
+		if rows, _ := arrayRows(row[key]); len(rows) > 0 {
+			return rows, nil
+		}
+	}
+	return []map[string]any{row}, nil
+}
+
+func records(arr []any) iter.Seq2[int, map[string]any] {
+	return func(yield func(int, map[string]any) bool) {
+		for i, v := range arr {
+			if row, ok := v.(map[string]any); ok && !yield(i, row) {
+				return
 			}
 		}
-		// 不是容器，那就当成单条
-		return []map[string]any{v}, nil
-	default:
-		return nil, fmt.Errorf("数据源返回的 JSON 既不是对象也不是数组")
 	}
 }
 
-func filterRecords(arr []any) []map[string]any {
-	out := make([]map[string]any, 0, len(arr))
-	for _, e := range arr {
-		if m, ok := e.(map[string]any); ok {
-			out = append(out, m)
+func arrayRows(value any) ([]map[string]any, bool) {
+	if arr, ok := value.([]any); ok {
+		rows := make([]map[string]any, 0, len(arr))
+		for _, row := range records(arr) {
+			rows = append(rows, row)
 		}
+		return rows, true
 	}
-	return out
+	rows, ok := value.([]map[string]any)
+	return rows, ok
 }
 
 // rowsFromMap 把对象映射摊成条目。键序不稳定，因此排序后输出——
 // 否则同一个数据源每次刷新条目顺序都可能不同，界面上会跳。
 func rowsFromMap(m map[string]any) []map[string]any {
-	keys := sortedKeys(m)
-
-	out := make([]map[string]any, 0, len(keys))
-	for _, k := range keys {
-		switch val := m[k].(type) {
-		case map[string]any:
-			row := make(map[string]any, len(val)+1)
-			for kk, vv := range val {
-				row[kk] = vv
-			}
-			if _, ok := row["id"]; !ok {
-				row["id"] = k
-			}
-			if _, ok := row["label"]; !ok {
-				row["label"] = k
-			}
-			out = append(out, row)
-		default:
-			// 键 → 标量：当成一条"该键的值就是剩余量"的条目
-			out = append(out, map[string]any{"id": k, "label": k, "remaining": val})
+	out := make([]map[string]any, 0, len(m))
+	for _, key := range SortedKeys(m) {
+		row := map[string]any{"id": key, "label": key}
+		if fields, ok := m[key].(map[string]any); ok {
+			maps.Copy(row, fields)
+		} else {
+			row["remaining"] = m[key]
 		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -392,20 +347,7 @@ var containerAliases = []string{
 	"quotas", "quota", "periods", "period", "detail", "details",
 }
 
-// expandWindows 把"一行装着多个窗口"摊成多条。
-//
-// 只在整行认不出任何余量数值时才调用：认得出就说明用的是平铺写法，
-// 再去摊父级只会凭空多出条目。
-func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Item {
-	// 父级自己给了 id 就用它做前缀，条目标识才追得回原始数据；
-	// 没给才退回"第几条"的生成式 id（与 Normalize 的默认一致）
-	prefix := base
-	if v, ok := lookup(row, "id"); ok {
-		if s := toStr(v); s != "" {
-			prefix = opts.IDPrefix + s
-		}
-	}
-
+func windowContainers(row map[string]any) []map[string]any {
 	containers := make([]map[string]any, 0, 2)
 	for _, key := range containerAliases {
 		if m, ok := row[key].(map[string]any); ok && len(m) > 0 {
@@ -413,7 +355,7 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 		}
 	}
 	if len(containers) == 0 {
-		for _, key := range sortedKeys(row) {
+		for _, key := range SortedKeys(row) {
 			m, ok := row[key].(map[string]any)
 			if ok && len(m) > 0 && allObjects(m) {
 				containers = append(containers, m)
@@ -421,87 +363,58 @@ func expandWindows(row map[string]any, opts NormalizeOptions, base string) []Ite
 		}
 	}
 
-	var items []Item
-	for _, container := range containers {
-		expanded := false
-		for _, key := range windowOrder(container) {
-			sub, ok := container[key].(map[string]any)
-			if !ok {
-				continue
-			}
-			expanded = true
-			child := make(map[string]any, len(sub)+3)
-			for k, v := range sub {
-				child[k] = v
-			}
-			if _, ok := child["id"]; !ok {
-				child["id"] = prefix + ":" + key
-			}
-			if _, ok := child["window"]; !ok {
-				child["window"] = key
-			}
-			if _, ok := child["label"]; !ok {
-				if label := WindowLabel(NormalizeWindow(key)); label != "" {
-					child["label"] = label
-				} else {
-					// 认不出的窗口键：原样当标签，别让它变成空标题
-					child["label"] = key
+	return containers
+}
+
+// 每个子窗口继承父级 ID 前缀。没有对象子项时，容器本身可能就是一条用量。
+func windowRows(row map[string]any, prefix string) iter.Seq[map[string]any] {
+	return func(yield func(map[string]any) bool) {
+		for _, container := range windowContainers(row) {
+			expanded := false
+			for _, key := range windowOrder(container) {
+				sub, ok := container[key].(map[string]any)
+				if !ok {
+					continue
+				}
+				expanded = true
+				child := map[string]any{
+					"id":     prefix + ":" + key,
+					"window": key,
+					"label":  cmp.Or(WindowLabel(NormalizeWindow(key)), key),
+				}
+				maps.Copy(child, sub)
+				if !yield(child) {
+					return
 				}
 			}
-			if item, ok := normItem(child, opts); ok {
-				items = append(items, item)
+			if expanded {
+				continue
 			}
-		}
-		if expanded {
-			continue
-		}
-		// 容器里一个对象子项都没有：它本身可能就是一条
-		// （{"usage": {"used": 5, "total": 10}}）。补上父级的 id/label 再试。
-		child := make(map[string]any, len(container)+2)
-		for k, v := range container {
-			child[k] = v
-		}
-		if _, ok := child["id"]; !ok {
-			child["id"] = prefix
-		}
-		if _, ok := lookup(child, "label"); !ok {
-			if label, ok := lookup(row, "label"); ok {
-				child["label"] = label
+			child := map[string]any{"id": prefix}
+			maps.Copy(child, container)
+			if lookup(child, "label") == nil {
+				child["label"] = lookup(row, "label")
 			}
-		}
-		if item, ok := normItem(child, opts); ok {
-			items = append(items, item)
+			if !yield(child) {
+				return
+			}
 		}
 	}
-	return items
 }
 
 // windowOrder 给摊开后的条目定序：短窗口在前，认不出的键按名字排在最后。
 //
 // 不定序的话顺序随 map 遍历变化，同一个源每刷一次卡片上的条目就重排一次。
 func windowOrder(container map[string]any) []string {
-	keys := sortedKeys(container)
-	sort.SliceStable(keys, func(i, j int) bool {
-		return windowRank(keys[i]) < windowRank(keys[j])
+	keys := slices.Collect(maps.Keys(container))
+	slices.SortFunc(keys, func(a, b string) int {
+		return cmp.Or(windowRank(a)-windowRank(b), strings.Compare(a, b))
 	})
 	return keys
 }
 
 func windowRank(key string) int {
-	switch NormalizeWindow(key) {
-	case Window5h:
-		return 0
-	case WindowDay:
-		return 1
-	case WindowWeek:
-		return 2
-	case WindowMonth:
-		return 3
-	case WindowTotal:
-		return 4
-	default:
-		return 5
-	}
+	return windowInfo[NormalizeWindow(key)].rank
 }
 
 // allObjects 判断对象里每个值都是对象——"容器"的形状判据。
@@ -514,21 +427,7 @@ func allObjects(m map[string]any) bool {
 	return true
 }
 
-// sortedKeys 按键名排序，让依赖 map 遍历的输出稳定下来。
-func sortedKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // fieldAliases 各语义字段的别名。
-//
-// percent 是**已用**百分比（见 normItem 的说明）：上游只报百分比时，这一个数
-// 就是全部的余量信息——不认它，opencode 那种用量窗口整源认不出。
-// 注意：别在这个字面量内部插注释，注释会把 gofmt 的对齐分组切断。
 var fieldAliases = map[string][]string{
 	"used":      {"used", "usedAmount", "used_amount", "usage", "已用", "使用量", "consumed"},
 	"percent":   {"percent", "percentage", "usedPercent", "used_percent", "usagePercent", "百分比", "使用率", "已用百分比"},
@@ -545,43 +444,42 @@ var fieldAliases = map[string][]string{
 	"extra":     {"extra", "detail", "details", "额外"},
 }
 
-// lookup 按别名顺序取第一个存在的字段。
-func lookup(row map[string]any, kind string) (any, bool) {
-	for _, alias := range fieldAliases[kind] {
-		if v, ok := row[alias]; ok && v != nil {
-			return v, true
+func firstPresent(row map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if v := row[key]; v != nil {
+			return v
 		}
 	}
-	return nil, false
+	return nil
+}
+
+func lookup(row map[string]any, kind string) any {
+	return firstPresent(row, fieldAliases[kind]...)
 }
 
 // toFloat 把字段值转成浮点。非数值返回 nil。
 func toFloat(v any) *float64 {
+	var f float64
 	switch n := v.(type) {
 	case float64:
-		if math.IsNaN(n) || math.IsInf(n, 0) {
-			return nil
-		}
-		return &n
+		f = n
 	case int64:
-		f := float64(n)
-		return &f
+		return new(float64(n))
 	case int:
-		f := float64(n)
-		return &f
+		return new(float64(n))
 	case string:
-		s := strings.TrimSpace(strings.TrimSuffix(n, "%"))
-		if s == "" {
+		var err error
+		f, err = strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(n, "%")), 64)
+		if err != nil {
 			return nil
 		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil
-		}
-		return &f
 	default:
 		return nil
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil
+	}
+	return &f
 }
 
 func toStr(v any) string {
@@ -597,21 +495,10 @@ func toStr(v any) string {
 	case int64:
 		return strconv.FormatInt(s, 10)
 	case int:
-		// 与 toFloat 对称：JSON 只会给出 float64，但 Go 侧适配器
-		// 构造行时可能用 int。缺这一支会让数值静默变成空串。
 		return strconv.Itoa(s)
 	case bool:
-		if s {
-			return "true"
-		}
-		return "false"
+		return strconv.FormatBool(s)
 	}
-	// 命名 string 类型（Window / Unit 这些）不匹配上面的 `case string`，
-	// 原先落到 default 就静默变空串——与 `case int` 那条注释说的同一种病。
-	// opencode 与 scnet 的 window 就是这样丢的：适配器明明填了
-	// `"window": WindowWeek`，出口却是 `"window": ""`，卡片上既不显示
-	// 「每周」也不显示 {window}。按 kind 判而不是逐个列类型，
-	// 新加的命名类型才不会再踩一次。
 	if rv := reflect.ValueOf(v); rv.Kind() == reflect.String {
 		return strings.TrimSpace(rv.String())
 	}
@@ -622,95 +509,28 @@ func toStr(v any) string {
 //
 // 返回 ok=false 表示这条完全没有可识别的数值——按契约应当跳过。
 func normItem(row map[string]any, opts NormalizeOptions) (Item, bool) {
-	item := Item{Extra: map[string]any{}}
-
-	if v, ok := lookup(row, "id"); ok {
-		item.ID = toStr(v)
+	item := Item{
+		ID:        toStr(lookup(row, "id")),
+		Label:     toStr(lookup(row, "label")),
+		Used:      toFloat(lookup(row, "used")),
+		Total:     toFloat(lookup(row, "total")),
+		Remaining: toFloat(lookup(row, "remaining")),
+		Percent:   toFloat(lookup(row, "percent")),
+		Unit:      NormalizeUnit(toStr(lookup(row, "unit"))),
 	}
-	if v, ok := lookup(row, "label"); ok {
-		item.Label = toStr(v)
-	}
-	if item.Label == "" {
-		item.Label = item.ID
-	}
-
-	used, hasUsed := lookupFloat(row, "used")
-	total, hasTotal := lookupFloat(row, "total")
-	remaining, hasRemaining := lookupFloat(row, "remaining")
-	// 上游可能只报一个百分比（opencode 的用量窗口就是 {percent, resetsAt, status}）。
-	// 它与按 used/total 推出来的那一个是同一个口径：**已用**百分比。
-	percent, hasPercent := lookupFloat(row, "percent")
-
-	if raw, ok := lookup(row, "unit"); ok {
-		item.Unit = NormalizeUnit(toStr(raw))
-	}
-	// 只有百分比：把另外三个数补出来，让它与"给了数"的行同构。unit 为 % 的条目
-	// 在下游一律是 remaining = 剩余百分比（DefaultFormat 也按这个渲染），
-	// 所以 used 取百分比本身、remaining 取它的补数。
-	if hasPercent && !hasUsed && !hasTotal && !hasRemaining &&
-		(item.Unit == UnitUnknown || item.Unit == UnitPercent) {
-		if item.Unit == UnitUnknown {
-			item.Unit = UnitPercent
-		}
-		p := *percent
-		hundred := 100.0
-		rest := 100 - p
-		used, hasUsed = &p, true
-		total, hasTotal = &hundred, true
-		remaining, hasRemaining = &rest, true
-	}
-	// 单位给了 % 但没给总量时，总量按 100 算——否则百分比无从比较
-	if item.Unit == UnitPercent && !hasTotal {
-		hundred := 100.0
-		total, hasTotal = &hundred, true
-	}
-
-	// "三者任意两个"补全：余量接口经常只给其中两个
-	used, total, remaining, ok := complete(used, hasUsed, total, hasTotal, remaining, hasRemaining)
-	if !ok {
+	item.Label = cmp.Or(item.Label, item.ID)
+	if !complete(&item) {
 		return Item{}, false
 	}
-	item.Used, item.Total, item.Remaining = used, total, remaining
 
-	// Percent 是**已用**百分比，不是剩余百分比。
-	//
-	// 这个方向很重要：告警阈值按"用了多少"设定（warningAt=80 意为用掉八成即告警），
-	// 状态推导也按已用判断。若算成剩余百分比，100% 剩余会被判成"用尽"，
-	// 而 0% 剩余会被判成"健康"——完全反过来。
-	switch {
-	case hasPercent:
-		// 显式给的百分比优先：上游知道得比我们按 used/total 反推的准
-		p := *percent
-		item.Percent = &p
-	case item.Unit == UnitPercent:
-		// 单位是 % 时 remaining 本身就是剩余百分比，已用即其补数
-		if item.Remaining != nil {
-			p := 100 - *item.Remaining
-			item.Percent = &p
-		}
-	default:
-		if item.Used != nil && item.Total != nil && *item.Total > 0 {
-			p := (*item.Used / *item.Total) * 100
-			item.Percent = &p
-		}
-	}
-
-	if raw, ok := lookup(row, "window"); ok {
-		item.Window = NormalizeWindow(toStr(raw))
-	}
-	if raw, ok := lookup(row, "resetAt"); ok {
-		item.ResetAt = CoerceTime(raw)
-	}
-	if raw, ok := lookup(row, "expireAt"); ok {
-		item.ExpireAt = CoerceTime(raw)
-	}
-	if raw, ok := lookup(row, "format"); ok {
-		item.Format = toStr(raw)
-	}
-	if raw, ok := lookup(row, "extra"); ok {
-		if m, ok := raw.(map[string]any); ok {
-			item.Extra = m
-		}
+	item.Window = NormalizeWindow(toStr(lookup(row, "window")))
+	item.ResetAt = CoerceTime(lookup(row, "resetAt"))
+	item.ExpireAt = CoerceTime(lookup(row, "expireAt"))
+	item.Format = toStr(lookup(row, "format"))
+	if extra, ok := lookup(row, "extra").(map[string]any); ok {
+		item.Extra = extra
+	} else {
+		item.Extra = map[string]any{}
 	}
 
 	item.Status = deriveStatus(row, item, opts.WarningAt)
@@ -718,96 +538,57 @@ func normItem(row map[string]any, opts NormalizeOptions) (Item, bool) {
 	return item, true
 }
 
-func lookupFloat(row map[string]any, kind string) (*float64, bool) {
-	v, ok := lookup(row, kind)
-	if !ok {
-		return nil, false
+func complete(item *Item) bool {
+	// opencode 的用量窗口可能只报已用百分比，不能把它当成其他单位的额度。
+	if item.Percent != nil && item.Used == nil && item.Total == nil && item.Remaining == nil &&
+		(item.Unit == UnitUnknown || item.Unit == UnitPercent) {
+		item.Unit = UnitPercent
+		item.Used = new(*item.Percent)
 	}
-	f := toFloat(v)
-	if f == nil {
-		return nil, false
-	}
-	return f, true
-}
-
-// complete 做"三者任意两个"补全。
-//
-// 返回 ok=false 表示三者一个都没有——这条应当被跳过。
-func complete(
-	used *float64, hasUsed bool,
-	total *float64, hasTotal bool,
-	remaining *float64, hasRemaining bool,
-) (*float64, *float64, *float64, bool) {
-	// 借本地变量避免直接改指针指向的值
-	var u, t, r *float64
-	if hasUsed {
-		u = used
-	}
-	if hasTotal {
-		t = total
-	}
-	if hasRemaining {
-		r = remaining
+	// 单位给了 % 但没给总量时，总量按 100 算——否则百分比无从比较
+	if item.Unit == UnitPercent && item.Total == nil {
+		item.Total = new(100.0)
 	}
 
-	count := 0
-	for _, p := range []*float64{u, t, r} {
-		if p != nil {
-			count++
+	switch {
+	case item.Used == nil && item.Total != nil && item.Remaining != nil:
+		item.Used = new(*item.Total - *item.Remaining)
+	case item.Total == nil && item.Used != nil && item.Remaining != nil:
+		item.Total = new(*item.Used + *item.Remaining)
+	case item.Remaining == nil && item.Used != nil && item.Total != nil:
+		item.Remaining = new(*item.Total - *item.Used)
+	}
+	if item.Percent == nil {
+		switch {
+		case item.Unit == UnitPercent && item.Remaining != nil:
+			item.Percent = new(100 - *item.Remaining)
+		case item.Used != nil && item.Total != nil && *item.Total > 0:
+			item.Percent = new(*item.Used / *item.Total * 100)
 		}
 	}
-	if count == 0 {
-		return nil, nil, nil, false
-	}
-
-	if u == nil && t != nil && r != nil {
-		v := *t - *r
-		u = &v
-	}
-	if t == nil && u != nil && r != nil {
-		v := *u + *r
-		t = &v
-	}
-	if r == nil && t != nil && u != nil {
-		v := *t - *u
-		r = &v
-	}
-	// 说明：曾经这里有一条"单位是 % 且只给一个数就当作剩余百分比"的兜底，
-	// 但它不可达也无意义——unit 为 % 时 total 已被默认成 100，
-	// 单值场景走的是上面的 total-remaining 推导；而若唯一的值就是 total，
-	// 该兜底只是把 nil 赋给 nil。已删除。
-	return u, t, r, true
+	return item.Used != nil || item.Total != nil || item.Remaining != nil
 }
 
 // deriveStatus 推导状态。
 //
 // 优先用上游显式给的状态（它知道得比我们多），否则按阈值推。
 func deriveStatus(row map[string]any, item Item, warningAt float64) Status {
-	if raw, ok := lookup(row, "status"); ok {
-		if s := NormalizeStatus(toStr(raw)); s != StatusUnknown {
-			return s
-		}
+	if s := NormalizeStatus(toStr(lookup(row, "status"))); s != StatusUnknown {
+		return s
 	}
 
-	// 剩余归零比百分比更直接，优先判定
-	if item.Remaining != nil && *item.Remaining <= 0 {
+	switch {
+	case item.Remaining != nil && *item.Remaining <= 0:
 		return StatusExhausted
-	}
-	if item.Percent != nil {
-		switch {
-		case *item.Percent >= 100:
-			return StatusExhausted
-		case warningAt > 0 && *item.Percent >= warningAt:
-			return StatusWarning
-		default:
-			return StatusOK
-		}
-	}
-	if item.Remaining != nil {
+	case item.Percent != nil && *item.Percent >= 100:
+		return StatusExhausted
+	case item.Percent != nil && warningAt > 0 && *item.Percent >= warningAt:
+		return StatusWarning
+	case item.Percent != nil || item.Remaining != nil:
 		return StatusOK
+	default:
+		return StatusUnknown
 	}
-	// 三个数一个都没有：无从判断
-	return StatusUnknown
 }
 
 // NormalizeStatus 归一状态。
@@ -851,10 +632,6 @@ func WorstStatus(items []Item) Status {
 	return worst
 }
 
-// ---------------------------------------------------------------------------
-// 展示文本
-// ---------------------------------------------------------------------------
-
 // DefaultFormat 按条目实际拿到的值给出默认格式模板。
 //
 // **不能只看单位**：额度类的默认模板 `{remaining} / {total} {unit}` 在缺 total
@@ -864,41 +641,28 @@ func WorstStatus(items []Item) Status {
 func DefaultFormat(it Item) string {
 	kind := UnitKindOf(it.Unit)
 
-	// 百分比自带单位符号，也不能拼 unit（否则会出 "8% %"）；
-	// 它在归一阶段就固定由 remaining 推出，因此含义恒为"还剩多少"。
 	if kind == KindPercent {
 		return "{remaining}%"
 	}
-
-	// unit 为空时不拼 {unit}，避免模板里留下一个渲染成空串的尾随占位符
-	withUnit := func(base string) string {
-		if it.Unit == "" {
-			return base
-		}
-		return base + " {unit}"
+	suffix := ""
+	if it.Unit != "" {
+		suffix = " {unit}"
 	}
-
 	switch {
 	case it.Used != nil && it.Total != nil:
-		// 与百分比默认同一口径：这是余量面板，主体报"还剩多少"。
-		// 剩余量由 used/total 推出（"任二补一"），因此这里必然有值。
-		return withUnit("{remaining} / {total}")
-	case it.Remaining != nil:
-		// 只有剩余：金额类要报出币种（"12.50" 不如 "12.50 CNY" 有用），
-		// 其余单位本身就无歧义
-		if kind == KindMoney {
-			return withUnit("{remaining}")
+		return "{remaining} / {total}" + suffix
+	case it.Remaining != nil || it.Used != nil:
+		field := "{remaining}"
+		if it.Remaining == nil {
+			field = "{used}"
 		}
-		return "{remaining}"
-	case it.Used != nil:
 		if kind == KindMoney {
-			return withUnit("{used}")
+			return field + suffix
 		}
-		return "{used}"
+		return field
 	case it.Total != nil:
-		return withUnit("{total}")
+		return "{total}" + suffix
 	default:
-		// 三个分量都没有：交给渲染器产出空串，由调用方隐藏该条目
 		return "{remaining}"
 	}
 }
@@ -915,44 +679,33 @@ func RenderItem(it Item) string {
 	return RenderTemplate(format, it)
 }
 
-// TryRenderItem 渲染并回报是否有可展示的内容。
-//
-// 保留 RenderItem 只返回字符串（`text` 字段的形状不变），把"有没有内容"
-// 单独回给调用方：条目三个分量全缺时应被界面隐藏，而不是显示一个像样的
-// 假值或一个空白的进度条行。
-func TryRenderItem(it Item) (string, bool) {
-	text := RenderItem(it)
-	return text, text != ""
-}
-
 // RenderTemplate 按模板渲染。未知占位符原样保留——
 // 静默吞掉会让"模板写错了"看起来像"没数据"。
 func RenderTemplate(format string, it Item) string {
 	var b strings.Builder
-	for i := 0; i < len(format); {
-		if format[i] != '{' {
-			b.WriteByte(format[i])
-			i++
-			continue
-		}
-		end := strings.IndexByte(format[i:], '}')
-		if end < 0 {
-			b.WriteString(format[i:])
+	for {
+		prefix, rest, found := strings.Cut(format, "{")
+		b.WriteString(prefix)
+		if !found {
 			break
 		}
-		token := format[i+1 : i+end]
+		token, tail, closed := strings.Cut(rest, "}")
+		if !closed {
+			b.WriteString("{")
+			b.WriteString(rest)
+			break
+		}
 		b.WriteString(renderToken(token, it))
-		i += end + 1
+		format = tail
 	}
 	return strings.TrimSpace(b.String())
 }
 
 func renderToken(token string, it Item) string {
-	name := token
+	name, precision, specified := strings.Cut(token, ":")
 	digits := -1
-	if idx := strings.IndexByte(token, ':'); idx >= 0 {
-		name = token[:idx]
-		if n, err := strconv.Atoi(token[idx+1:]); err == nil && n >= 0 {
+	if specified {
+		if n, err := strconv.Atoi(precision); err == nil {
 			digits = n
 		}
 	}
@@ -965,13 +718,7 @@ func renderToken(token string, it Item) string {
 	case "remaining":
 		return formatNum(it.Remaining, it.Unit, digits)
 	case "percent":
-		if it.Percent == nil {
-			return ""
-		}
-		if digits < 0 {
-			digits = 1
-		}
-		return strconv.FormatFloat(*it.Percent, 'f', digits, 64)
+		return formatNum(it.Percent, UnitPercent, digits)
 	case "unit":
 		return string(it.Unit)
 	case "label":

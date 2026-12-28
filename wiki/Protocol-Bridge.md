@@ -25,7 +25,7 @@ OpenAI Responses 与 Gemini 不参与互转，只能选择同类型上游。
 - 客户端协议，来自请求路径。
 - 上游协议，来自该关联的提供商类型。
 
-每次尝试独立判断。如果第一条关联需要互转但翻译失败，LLMIO 会把这次尝试记为失败，换下一条关联；下一条可能是同协议，也可能需要另一个方向的互转。
+每条关联独立判断。若请求在本地无法表达（`bridge.Unsupported`），只记录并跳过当前关联，不影响全局熔断。即使 `MaxRetry=1`，仍可继续寻找能完成首次派发的候选；主备候选都不适用时结束。
 
 ## 优先匹配相同协议
 
@@ -46,7 +46,7 @@ OpenAI Responses 与 Gemini 不参与互转，只能选择同类型上游。
 - `tools` 与 `tool_choice` 的对应关系。
 - `stop` 与 `stop_sequences`、`temperature`、`top_p`、`top_k`。
 - `max_tokens` / `max_completion_tokens`。
-- `response_format` 的 JSON 输出约束。
+- OpenAI `response_format` 与 Anthropic `output_config.format` 的 JSON 输出约束。
 - 流式开关与 `stream_options.include_usage`。
 
 ### max_tokens 默认值
@@ -62,7 +62,11 @@ OpenAI 的 `response_format` 会转换为 Anthropic 的 `output_config.format`�
 - `json_schema`：Schema 原样搬运。
 - `json_object`：转换为一个「任意 JSON 对象」的 Schema。
 
-转换成功时记录 `translated_output_format`。如果上游不支持该参数而返回 400，LLMIO 不会静默删除它，而是按失败处理，换下一家或返回错误。
+反向互转时，Anthropic 客户端可以使用 `output_config.format`，也可以使用旧版顶层 `output_format`。`type: "json_schema"` 的 Schema 会原样转到 OpenAI 的 `response_format.json_schema` 中，并补上 `name: "response"` 和 `strict: true`。只设置 `output_config.effort` 等非格式参数时，仍忽略这些参数，不会启用结构化输出。
+
+格式缺失或为 `null` 表示未指定。不要同时指定两种格式字段。若两者都非 `null`、格式无法识别或 `schema` 缺失、不是 JSON 对象，LLMIO 会在派发前跳过该互转候选，不会改发无约束请求。同协议直连不经过这一步。
+
+两个方向转换成功都记录 `translated_output_format`。若上游以 400 或 422 拒绝 `response_format`、`output_config`、`output_format` 或其子路径，自愈不会删掉格式约束重发，而是换下一家或返回错误。这与本地翻译拒绝不同：请求已发往上游，占用一次派发。
 
 ### 无法表达的内容
 
@@ -81,7 +85,7 @@ OpenAI 的 `response_format` 会转换为 Anthropic 的 `output_config.format`�
 | 短码 | 含义 |
 |---|---|
 | `defaulted_max_tokens` | 请求没带最大输出长度，补了 8192。 |
-| `translated_output_format` | `response_format` 被翻译成 Anthropic 结构化输出。 |
+| `translated_output_format` | 在 OpenAI 与 Anthropic 之间转换了结构化输出约束。 |
 | `dropped_seed` | 丢掉了 `seed`。 |
 | `dropped_user` | 丢掉了 `user`。 |
 | `dropped_top_k` | 丢掉了 Anthropic 的 `top_k`。 |
@@ -161,6 +165,6 @@ python e2e/run_matrix.py --upstream opencode
 
 1. 优先给模型配置与客户端同协议的提供商。互转用于缺少同协议上游时的补充，不是常态。
 2. 使用 Anthropic 上游承接 OpenAI 客户端时，注意 `max_tokens` 默认值与截断风险。
-3. 依赖 JSON 结构化输出时，确认上游支持 Anthropic 的 `output_config`；不支持时会直接失败。
+3. 依赖结构化输出时，确认目标模型支持 Anthropic 的 `output_config.format` 或 OpenAI 的严格 `json_schema`，以及请求使用的 Schema 关键字。
 4. 依赖 `seed`、`logprobs`、惩罚项等参数时，不要把这些请求交给可互转的上游；这些参数要么被拒绝，要么被记账后丢弃。
 5. 排查转换问题时，先看日志详情的「协议转换」区块，再对照上游错误原文。

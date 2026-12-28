@@ -5,13 +5,6 @@ import "time"
 // KeyPeakCalendar 工作日日历在 configs 表中的键。
 const KeyPeakCalendar = "peak_calendar"
 
-// KeyPeakPricingLegacy 旧的全局分时段计费配置键。
-//
-// 峰谷条款现在挂在每条「模型 × 上游」关联上（ModelWithProvider.Peak），
-// 全局只剩一份工作日日历。这个键只在升级时读一次，用来把旧配置拆成
-// 日历（搬进 KeyPeakCalendar）与各条的条款（抄到关联行上）。
-const KeyPeakPricingLegacy = "peak_pricing"
-
 // PeakPeriod 一个计费时段。
 //
 // 定价方式是**相对基础价的乘数**，而非另存一套绝对价：

@@ -40,45 +40,30 @@ type Binding struct {
 	Keys         []uint   `json:"auth_key_ids,omitempty"`
 	Models       []string `json:"models,omitempty"`
 }
-type Rule struct {
-	Kind       string `json:"kind"`
-	Pattern    string `json:"pattern,omitempty"`
-	Word       string `json:"word,omitempty"`
-	IgnoreCase bool   `json:"ignore_case,omitempty"`
-	Whole      bool   `json:"whole,omitempty"`
-}
 type Permission struct {
 	Tool string `json:"tool"`
 	Path string `json:"path"`
 	Kind string `json:"kind"`
 }
 type Policy struct {
-	AllowUnchecked       []string            `json:"allow_unchecked,omitempty"`
-	UncheckedDomains     []string            `json:"unchecked_domains,omitempty"`
-	Name                 string              `json:"name"`
-	Mode                 string              `json:"mode"`
-	Bind                 Binding             `json:"bind"`
-	Secrets              bool                `json:"secrets"`
-	CredentialScope      string              `json:"credential_scope,omitempty"`
-	UnlabeledCredentials bool                `json:"unlabeled_credentials,omitempty"`
-	HexCredentialFields  []string            `json:"hex_credential_fields,omitempty"`
-	Personal             bool                `json:"personal"`
-	OmitNames            bool                `json:"omit_names,omitempty"`
-	OmitAddresses        bool                `json:"omit_addresses,omitempty"`
-	Infrastructure       bool                `json:"infrastructure"`
-	Rules                []Rule              `json:"rules,omitempty"`
-	FieldAllow           []FieldException    `json:"field_allow,omitempty"`
-	Allow                map[string][]string `json:"allow,omitempty"`
-	Actions              map[string]Action   `json:"actions,omitempty"`
-	Domains              []string            `json:"domains,omitempty"`
-	Associations         []uint              `json:"association_ids,omitempty"`
-	RouteTo              string              `json:"route_to,omitempty"`
-	Retention            string              `json:"retention,omitempty"`
-	NoRestore            bool                `json:"no_restore,omitempty"`
-	Tools                []Permission        `json:"tool_fields,omitempty"`
-	NER                  string              `json:"ner,omitempty"`
-	Threshold            float64             `json:"threshold,omitempty"`
-	OCR                  bool                `json:"ocr,omitempty"`
+	AllowUnchecked   []string            `json:"allow_unchecked,omitempty"`
+	UncheckedDomains []string            `json:"unchecked_domains,omitempty"`
+	Name             string              `json:"name"`
+	Mode             string              `json:"mode"`
+	Bind             Binding             `json:"bind"`
+	Secrets          bool                `json:"secrets"`
+	CredentialScope  string              `json:"credential_scope,omitempty"`
+	Personal         bool                `json:"personal"`
+	Infrastructure   bool                `json:"infrastructure"`
+	FieldAllow       []FieldException    `json:"field_allow,omitempty"`
+	Allow            map[string][]string `json:"allow,omitempty"`
+	Actions          map[string]Action   `json:"actions,omitempty"`
+	Domains          []string            `json:"domains,omitempty"`
+	Associations     []uint              `json:"association_ids,omitempty"`
+	RouteTo          string              `json:"route_to,omitempty"`
+	NoRestore        bool                `json:"no_restore,omitempty"`
+	Tools            []Permission        `json:"tool_fields,omitempty"`
+	OCR              bool                `json:"ocr,omitempty"`
 }
 type Destination struct {
 	Provider  uint   `json:"provider_id"` // 0 is the dedicated count_tokens endpoint.
@@ -95,21 +80,13 @@ type Config struct {
 }
 
 func Default() Config {
-	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, CredentialScope: "focused", OmitNames: true, OmitAddresses: true, Retention: "metadata"}}, RetentionDays: 30}
+	return Config{Policies: []Policy{{Name: "default", Mode: "off", Secrets: true, CredentialScope: "focused"}}, RetentionDays: 30}
 }
 
-type compiledRule struct {
-	Rule
-	re     *regexp.Regexp
-	prefix string
-}
 type compiled struct {
 	index uint8
 	Policy
-	hexFields  map[string]bool
-	fields     map[fieldMatch]bool
-	rules      []compiledRule
-	dictionary *dictionary
+	fields map[fieldMatch]bool
 }
 
 // Compile caps enabled policies at 64. A bit retains its original position,
@@ -164,7 +141,6 @@ func Compile(c Config, version uint) (*Engine, error) {
 	}
 	names := map[string]bool{}
 	nfields := 0
-	nrules := 0
 	for i, p := range c.Policies {
 		if p.Name == "" || len(p.Name) > 80 || names[p.Name] || !slices.Contains([]string{"off", "observe", "enforce"}, p.Mode) {
 			return nil, fmt.Errorf("policy %d: invalid name or mode", i+1)
@@ -188,9 +164,6 @@ func Compile(c Config, version uint) (*Engine, error) {
 			}
 		}
 		p.UncheckedDomains = slices.Clone(p.UncheckedDomains)
-		if !slices.Contains([]string{"", "off", "optional", "required"}, p.NER) || p.Threshold < 0 || p.Threshold > 1 || !slices.Contains([]string{"", "metadata", "sanitized"}, p.Retention) {
-			return nil, errors.New("invalid detector or retention")
-		}
 		if p.Mode != "enforce" && p.RouteTo != "" && p.Mode != "off" {
 			return nil, errors.New("routing requires enforcement")
 		}
@@ -245,7 +218,6 @@ func Compile(c Config, version uint) (*Engine, error) {
 		p.Tools = slices.Clone(p.Tools)
 		p.Associations = slices.Clone(p.Associations)
 		p.Domains = slices.Clone(p.Domains)
-		p.Rules = slices.Clone(p.Rules)
 		p.Actions = maps.Clone(p.Actions)
 		for k, a := range p.Actions {
 			a.Domains = slices.Clone(a.Domains)
@@ -261,51 +233,10 @@ func Compile(c Config, version uint) (*Engine, error) {
 		}
 		p.FieldAllow = slices.Clone(p.FieldAllow)
 		pc := compiled{Policy: p}
-		if len(p.HexCredentialFields) > 0 {
-			if len(p.HexCredentialFields) > 32 {
-				return nil, fmt.Errorf("policy %d: at most 32 hex credential fields", i+1)
-			}
-			pc.HexCredentialFields = slices.Clone(p.HexCredentialFields)
-			pc.hexFields = make(map[string]bool, len(p.HexCredentialFields))
-			for _, name := range p.HexCredentialFields {
-				lower := strings.ToLower(name)
-				if !identifier.MatchString(name) || pc.hexFields[lower] {
-					return nil, fmt.Errorf("policy %d: invalid or duplicate hex credential field", i+1)
-				}
-				pc.hexFields[lower] = true
-			}
-		}
 		if err := pc.compileFields(); err != nil {
 			return nil, err
 		}
-		nrules += len(p.Rules)
-		if nrules > 256 {
-			return nil, errors.New("too many custom rules")
-		}
-		for j, r := range p.Rules {
-			if !identifier.MatchString(r.Kind) || (r.Word == "") == (r.Pattern == "") || len(r.Pattern)+len(r.Word) > 512 {
-				return nil, fmt.Errorf("policy %d rule %d: use one word or RE2 pattern", i+1, j+1)
-			}
-			cr := compiledRule{Rule: r, prefix: r.Word}
-			if r.Pattern != "" || r.IgnoreCase {
-				pattern := r.Pattern
-				if r.Word != "" {
-					pattern = regexp.QuoteMeta(r.Word)
-				}
-				if r.IgnoreCase {
-					pattern = "(?i)" + pattern
-				}
-				re, err := regexp.Compile(pattern)
-				if err != nil || re.MatchString("") {
-					return nil, fmt.Errorf("policy %d rule %d: invalid or empty match", i+1, j+1)
-				}
-				cr.re = re
-				cr.prefix, _ = re.LiteralPrefix()
-			}
-			pc.rules = append(pc.rules, cr)
-		}
 		if p.Mode != "off" {
-			pc.dictionary = buildDictionary(pc.rules)
 			pc.index = uint8(len(e.policies))
 			bit := uint64(1) << len(e.policies)
 			b := p.Bind
@@ -346,14 +277,13 @@ func (b Binding) matchesRoute(provider, association uint) bool {
 func (p *Plan) addPolicy(rule *compiled) {
 	p.policies = append(p.policies, rule)
 	p.scoped = p.scoped || len(rule.fields) > 0
-	p.Store = p.Store && rule.Retention == "sanitized"
 	p.RestoreText = p.RestoreText && !rule.NoRestore
 	p.OCR = p.OCR && rule.OCR
 	p.Enforce = p.Enforce || rule.Mode == "enforce"
 }
 
 func (e *Engine) newPlan(key uint) *Plan {
-	return &Plan{Engine: e, scoped: e.audit.enabled(), Key: key, Store: true, RestoreText: true, OCR: true}
+	return &Plan{Engine: e, Key: key, RestoreText: true, OCR: true}
 }
 
 // Match resolves the request-wide policies, including for the independent
@@ -430,7 +360,6 @@ func (p *Plan) ForRoute(provider, association uint) *Plan {
 	next.Trace, next.Route = p.Trace, p.Route
 	next.ProviderID, next.AssociationID = provider, association
 	next.constraints = slices.Clone(p.constraints)
-	next.Store = p.Store
 	for _, rule := range p.policies {
 		next.addPolicy(rule)
 	}
@@ -438,10 +367,6 @@ func (p *Plan) ForRoute(provider, association uint) *Plan {
 		if rule.Bind.matchesRoute(provider, association) {
 			next.addPolicy(rule)
 		}
-	}
-	if !next.HasBaseline() {
-		// An unmatched member of a mixed pool still uses guarded transport.
-		next.Store = false
 	}
 	return next
 }

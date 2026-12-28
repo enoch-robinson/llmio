@@ -3,6 +3,7 @@
   "list_title": "模型列表",
   "association_title": "模型關聯列表",
   "visible_count": "顯示 {{total}} 筆",
+  "loading_overview": "載入模型和供應商",
   "loading_models": "載入模型列表",
   "loading_associations": "載入關聯資料",
   "no_models": "暫無可關聯模型",
@@ -11,6 +12,7 @@
   "no_associations_filtered": "目前篩選條件暫無關聯",
   "load_failed_models": "模型與供應商載入失敗",
   "load_failed_associations": "關聯列表載入失敗",
+  "load_failed_status": "近期記錄載入失敗",
   "retry": "重試",
   "filters": {
     "search": "搜尋",
@@ -302,6 +304,11 @@
     "rate_limited": "請求過於頻繁，請在 {{seconds}} 秒後重試",
     "rate_limited_unknown": "請求過於頻繁，請稍後重試",
     "close": "關閉",
+    "start": "開始測試",
+    "toolcall": "呼叫工具",
+    "toolres": "工具輸出",
+    "error": "錯誤",
+    "success": "成功",
     "execute": "執行測試"
   },
   "delete_model_dialog": {
@@ -321,11 +328,25 @@
     "association_delete_failed": "刪除關聯失敗: {{message}}",
     "order_save_failed": "儲存排序失敗: {{message}}",
     "copy_model": "已複製模型名稱: {{name}}",
+    "provider_models_failed": "無法載入 {{name}} 的模型清單，請手動輸入模型名稱：{{message}}",
+    "status_failed": "更新啟用狀態失敗，已還原原狀態：{{message}}",
+    "association_created": "已建立關聯",
+    "association_updated": "已更新關聯",
+    "association_deleted": "已刪除關聯",
+    "association_create_failed": "建立關聯失敗：{{message}}",
+    "association_update_failed": "更新關聯失敗：{{message}}",
+    "order_saved": "已儲存模型排序",
     "copy_failed": "複製失敗"
   },
   "validation": {
     "name_required": "名稱不能為空",
     "max_retry_required": "重試次數不能為空",
+    "model_required": "請選擇模型",
+    "provider_required": "請選擇供應商",
+    "provider_model_required": "請輸入供應商模型名稱",
+    "header_required": "請輸入請求標頭名稱",
+    "weight_positive": "權重必須大於 0",
+    "price_nonnegative": "價格不能為負數",
     "time_out_required": "逾時時間不能為空"
   }
 }

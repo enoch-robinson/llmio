@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -20,10 +19,27 @@ import (
 func policy() Policy { return Policy{Name: "test", Mode: "enforce", Secrets: true, Personal: true} }
 func engineFor(t testing.TB, ps ...Policy) *Engine {
 	t.Helper()
-	e, err := Compile(Config{Policies: ps, RetentionDays: 30}, 1)
+	return mustCompile(t, Config{Policies: ps, RetentionDays: 30}, 1)
+}
+
+func requireNoError(t testing.TB, err error) {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func mustJSON(t testing.TB, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	requireNoError(t, err)
+	return raw
+}
+
+func mustCompile(t testing.TB, cfg Config, version uint) *Engine {
+	t.Helper()
+	e, err := Compile(cfg, version)
+	requireNoError(t, err)
 	return e
 }
 func inspect(t testing.TB, plan *Plan, raw string) []byte {
@@ -109,26 +125,6 @@ func TestRestoreIsolationAndTools(t *testing.T) {
 		t.Errorf("wrong scope: %v %s", err, r)
 	}
 }
-func TestSSESplits(t *testing.T) {
-	p := engineFor(t, policy()).Match(1, "m")
-	tag := gjson.GetBytes(inspect(t, p, `{"text":"demo@site.com"}`), "text").Str
-	event := func(i int, txt string) string {
-		return fmt.Sprintf("data: {\"choices\":[{\"index\":%d,\"delta\":{\"content\":%q}}]}\r\n\r\n", i, txt)
-	}
-	for i := 0; i <= len(tag); i++ {
-		raw := event(0, "hello "+tag[:i]) + event(1, "world") + event(0, tag[i:]+"!") + "data: [DONE]\n\n"
-		var out bytes.Buffer
-		s := p.Stream(&out)
-		for j := 0; j < len(raw); j++ {
-			if _, err := s.Write([]byte{raw[j]}); err != nil {
-				t.Fatalf("split %d: %v", i, err)
-			}
-		}
-		if err := s.Finish(); err != nil || strings.Count(out.String(), "demo@site.com") != 1 || strings.Contains(out.String(), Prefix) {
-			t.Fatalf("%d %v %s", i, err, out.String())
-		}
-	}
-}
 func BenchmarkInspect(b *testing.B) {
 	e := engineFor(b, policy())
 	for _, n := range []int{0, 16} {
@@ -143,6 +139,27 @@ func BenchmarkInspect(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrivacyCancelledScan(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	e := engineFor(t, policy())
+	for _, raw := range []string{`{"content":"alice@example.org"}`, `{"text":"alice@example.org"}`} {
+		p := e.Match(1, "m")
+		if out, err := p.Inspect(ctx, []byte(raw)); err != Unavailable || out != nil {
+			t.Fatalf("cancelled inspection: %v", err)
+		}
+		if out, err := p.Recheck(ctx, []byte(raw), "", 1, "m"); err != Unavailable || out != nil {
+			t.Fatalf("cancelled recheck: %v", err)
+		}
+		if err := p.PreviewDocument(ctx, []byte(raw)); err != Unavailable {
+			t.Fatalf("cancelled preview: %v", err)
+		}
+		if p.Masked != 0 || len(p.Counts)+len(p.values) != 0 || p.HasMapping() {
+			t.Fatal("cancelled scan retained findings")
+		}
 	}
 }
 
@@ -161,85 +178,22 @@ func TestPrivacyBoundaries(t *testing.T) {
 		}
 	}
 }
-func TestPrivacyReplay(t *testing.T) {
-	p := engineFor(t, policy()).Match(1, "m")
-	raw := []byte(`{"messages":[{"content":"alice@example.org and bob@test.dev"}],"model":"alias"}`)
-	b, err := p.Prepare(t.Context(), raw)
-	if err != nil || !b.Segmented() {
-		t.Fatal(err)
-	}
-	req := new(http.Request)
-	if err = b.Replay(req, `model/"test"`); err != nil {
-		t.Fatal(err)
-	}
-	orig, err := io.ReadAll(req.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replay, err := req.GetBody()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if _, err = io.CopyBuffer(struct{ io.Writer }{&out}, replay, make([]byte, 1)); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(out.Bytes(), orig) || int64(out.Len()) != req.ContentLength || bytes.Contains(orig, []byte("@")) || gjson.GetBytes(orig, "model").Str != `model/"test"` {
-		t.Fatalf("replay: %s vs %s", orig, out.String())
-	}
-}
-func TestPrivacySanitizedProjection(t *testing.T) {
-	cfg := policy()
-	cfg.Mode = "observe"
-	p := engineFor(t, cfg).Match(42, "m")
-	raw := `{"password":"verySensitive","messages":[{"content":"verySensitive"}]}`
-	if b := inspect(t, p, raw); string(b) != raw {
-		t.Fatal("observe modified body")
-	}
-	b, err := p.Projection(t.Context(), []byte(raw))
-	if err == nil && bytes.Contains(b, []byte("verySensitive")) {
-		t.Errorf("leaking duplicate %s", b)
-	}
-}
 func TestPrivacyStreamError(t *testing.T) {
-	p := engineFor(t, policy()).Match(42, "m")
-	inspect(t, p, `{"text":"test@example.org"}`)
-	for _, raw := range []string{`{"error":{"message":"sensitive"}}`, `{"type":"response.failed","response":{"error":{"message":"sensitive"}}}`} {
-		var b bytes.Buffer
-		s := p.Stream(&b)
-		if _, err := s.Write([]byte("data: " + raw + "\n\n")); err == nil || b.Len() != 0 {
-			t.Errorf("error forwarded %s", b.String())
+	p, _ := terminalPlan(t)
+	for _, frame := range []string{
+		"event: error\ndata: " + `{"message":"sensitive"}`,
+		`data: {"error":{"message":"sensitive"}}`,
+		`data: {"type":"response.failed","response":{"error":{"message":"sensitive"}}}`,
+		`data: {"type":"response.failed","message":"sensitive"}`,
+		`data: {"status":"failed","message":"sensitive"}`,
+	} {
+		var out bytes.Buffer
+		if _, err := p.Stream(&out).Write([]byte(frame + "\n\n")); err != BadResponse || out.Len() != 0 {
+			t.Errorf("SSE failure: %v, output %q", err, out.String())
 		}
 	}
 }
 
-func BenchmarkPrepared(b *testing.B) {
-	e := engineFor(b, policy())
-	for _, n := range []int{0, 16} {
-		raw := samplePayload(n)
-		b.Run(fmt.Sprintf("64K/%d", n), func(b *testing.B) {
-			b.SetBytes(int64(len(raw)))
-			b.ReportAllocs()
-			for b.Loop() {
-				p := e.Match(1, "test")
-				body, err := p.Prepare(context.Background(), raw)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if n > 0 {
-					req := new(http.Request)
-					if err := body.Replay(req, "provider-model"); err != nil {
-						b.Fatal(err)
-					}
-					p.ActivatePrepared()
-					if len(p.active) != 8 || p.Masked != n {
-						b.Fatal("incorrect mask")
-					}
-				}
-			}
-		})
-	}
-}
 func BenchmarkRestoreSSE(b *testing.B) {
 	p := engineFor(b, policy()).Match(1, "test")
 	tag := gjson.GetBytes(inspect(b, p, `{"text":"test@company.cn"}`), "text").Str
@@ -290,9 +244,7 @@ func TestPrivacyNoPrivilegesFromRecheck(t *testing.T) {
 	p := engineFor(t, policy()).Match(1, "m")
 	tag := gjson.GetBytes(inspect(t, p, `{"text":"test@example.org"}`), "text").Str
 	b, err := p.Recheck(t.Context(), []byte(`{"content":"config@example.org"}`), "", 1, "m")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	p.Activate(b)
 	if p.HasMapping() || bytes.Contains(b, []byte("@")) || bytes.Contains(b, []byte(tag)) {
 		t.Fatal("unexpected mapping")
@@ -323,15 +275,11 @@ func BenchmarkInspectionLatency(b *testing.B) {
 			for b.Loop() {
 				start := time.Now()
 				p := e.Match(1, "test")
-				body, err := p.Prepare(context.Background(), raw)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if body.Segmented() {
-					if err := body.Replay(new(http.Request), "provider-model"); err != nil {
-						b.Fatal(err)
-					}
-					p.ActivatePrepared()
+				body, err := p.Inspect(b.Context(), raw)
+				requireNoError(b, err)
+				p.Activate(body)
+				if len(p.active) != min(n, 8) || p.Masked != n {
+					b.Fatal("incorrect mask")
 				}
 				if len(samples) < cap(samples) {
 					samples = append(samples, time.Since(start).Nanoseconds())
@@ -374,7 +322,6 @@ func TestPrivacySnapshotAndToolOverlap(t *testing.T) {
 	cfg.Bind.Keys = []uint{10}
 	cfg.Actions = map[string]Action{"PHONE": {Action: "block"}}
 	cfg.Tools = []Permission{{"send", "/field", "EMAIL"}}
-	cfg.Rules = []Rule{{Kind: "ACCOUNT", Word: "sample@example.org"}}
 	e := engineFor(t, cfg)
 	p := e.Match(10, "m")
 	cfg.Bind.Keys[0] = 11
@@ -387,7 +334,7 @@ func TestPrivacySnapshotAndToolOverlap(t *testing.T) {
 	}
 	p = engineFor(t, cfg).Match(11, "m")
 	tag := gjson.GetBytes(inspect(t, p, `{"password":"sample@example.org"}`), "password").Str
-	if p.values[tag].Kind != "MIXED" || p.Counts["ACCOUNT"] != 0 {
+	if p.values[tag].Kind != "MIXED" {
 		t.Fatal(p.Counts, p.values)
 	}
 	raw := []byte(`{"content":[{"type":"tool_use","name":"send","input":{"field":"` + tag + `"}}]}`)
@@ -408,64 +355,6 @@ func TestPrivacyOutboundBoundaries(t *testing.T) {
 		if _, err := e.Match(1, "test").Inspect(t.Context(), []byte(raw)); err == nil {
 			t.Errorf("opaque data sent: %s", raw)
 		}
-	}
-}
-func TestPrivacyMultilineSSE(t *testing.T) {
-	p := engineFor(t, policy()).Match(1, "m")
-	tag := gjson.GetBytes(inspect(t, p, `{"text":"demo@example.org"}`), "text").Str
-	var out bytes.Buffer
-	s := p.Stream(&out)
-	raw := "event: chunk\ndata: {\"choices\":[\ndata: {\"delta\":{\"content\":\"" + tag + "\"}}]}\n\n"
-	if _, err := s.Write([]byte(raw)); err != nil || s.Finish() != nil {
-		t.Fatal(err)
-	}
-	var payload []string
-	for line := range strings.SplitSeq(out.String(), "\n") {
-		if v, ok := strings.CutPrefix(line, "data:"); ok {
-			payload = append(payload, v)
-		}
-	}
-	text := strings.Join(payload, "\n")
-	if !json.Valid([]byte(text)) || gjson.Get(text, "choices.0.delta.content").Str != "demo@example.org" {
-		t.Errorf("invalid event: %s", out.String())
-	}
-}
-
-func TestPrivacySSETerminal(t *testing.T) {
-	p := engineFor(t, policy()).Match(42, "m")
-	inspect(t, p, `{"text":"demo@example.org"}`)
-	var b bytes.Buffer
-	s := p.Stream(&b)
-	input := "data: {\"choices\":[{\"index\":2,\"delta\":{\"content\":\"example [\"}}]}\n\ndata: {\"choices\":[{\"index\":2,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-	_, err := s.Write([]byte(input))
-	if err != nil || s.Finish() != nil || !strings.Contains(b.String(), `"content":"["`) || strings.Index(b.String(), `"content":"["`) > strings.Index(b.String(), "finish_reason") {
-		t.Errorf("lost trailing bracket: %v %q", err, b.String())
-	}
-	for _, raw := range []string{"event: error\ndata: {\"message\":\"sensitive\"}\n\n", "data: {\"status\":\"failed\",\"message\":\"sensitive\"}\n\n", "data: {\"type\":\"response.failed\",\"message\":\"sensitive\"}\n\n"} {
-		b.Reset()
-		s = p.Stream(&b)
-		if _, err := s.Write([]byte(raw)); err == nil || b.Len() != 0 {
-			t.Errorf("forwarded SSE failure %q", b.String())
-		}
-	}
-}
-func TestPrivacyResponsesToolIdentity(t *testing.T) {
-	cfg := policy()
-	cfg.Tools = []Permission{{"deliver", "/address", "EMAIL"}}
-	p := engineFor(t, cfg).Match(1, "m")
-	tag := gjson.GetBytes(inspect(t, p, `{"text":"demo@example.org"}`), "text").Str
-	var b bytes.Buffer
-	s := p.Stream(&b)
-	for _, event := range []string{
-		`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"id1","name":"deliver"}}`,
-		`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"id2","delta":"{\"address\":\"` + tag + `\"}"}`,
-	} {
-		if _, err := s.Write([]byte("data: " + event + "\n\n")); err != nil {
-			break
-		}
-	}
-	if strings.Contains(b.String(), "demo@example.org") {
-		t.Fatal("tool inherited permission from another item")
 	}
 }
 

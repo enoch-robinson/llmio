@@ -68,11 +68,9 @@ type Model struct {
 	DisplayOrder int    // 模型展示顺序，值越大越靠前
 	// PreferDirect 优先匹配相同协议：候选池里先挑说客户端协议的提供商，一个都没有
 	// 才退回可转换的那些。关掉则整池按权重摇（见 service.poolFor）。
-	// nil 表示没配过（迁移上来的老行），按**开**处理——转换功能上线前候选池只有
-	// 本协议的，这样老模型的行为不会因为多出一列而改变。
+	// 未指定时默认开启。
 	PreferDirect *bool
-	// Discovery 可选的公开模型元数据。nil 表示未配置（老行迁移后也是 nil）；
-	// 显式空对象 {} 表示清空全部可选项。列可空，AutoMigrate 只加列，不改存量行。
+	// Discovery 是可选的公开模型元数据。nil 表示未配置，{} 表示清空全部可选项。
 	Discovery *ModelDiscovery `gorm:"serializer:json" json:"discovery,omitempty"`
 }
 
@@ -87,7 +85,6 @@ type ModelWithProvider struct {
 	WithHeader       *bool // 是否透传header
 	Status           *bool // 是否启用
 	// Backup 是否为备用关联：不参与日常轮询，仅当主关联在本请求内全部不可用后接管。
-	// nil（迁移上来的老行）按 false 处理，见 models/init.go 的回填。
 	Backup          *bool
 	TierPolicy      string            `gorm:"not null;default:''"` // 空值与 client 等价，老关联不主动加速
 	FastFallback    bool              `gorm:"not null;default:false"`
@@ -116,16 +113,13 @@ type ChatLog struct {
 	ID        uint      `gorm:"primarykey"`
 	CreatedAt time.Time `gorm:"index;index:idx_chat_logs_status_created,priority:2;index:idx_chat_logs_key_created,priority:2;index:idx_chat_logs_name_created,priority:2;index:idx_chat_logs_provider_name_created,priority:2;index:idx_chat_logs_provider_model_created,priority:2;index:idx_chat_logs_ua_created,priority:2"`
 	UpdatedAt time.Time
-	// DeletedAt 保留这一列以兼容历史库，但**故意不建索引**：chat_logs 的每一条
+	// DeletedAt 故意不建索引：chat_logs 的每一条
 	// 删除路径都是 Unscoped 硬删除（定时清理、按 id 清理），这一列恒为 NULL。
 	// 那条索引命中整张表，却因为"看起来选择性很高"永远排在查询计划器首选，
 	// 把按时间窗取数的那类查询从索引范围扫描逼成全表扫 + 临时 B 树排序。
-	// 存量库上的旧索引由 DropChatLogsDeletedAtIndex 在启动时摘掉。
 	DeletedAt gorm.DeletedAt
 
-	// Name / Status / AuthKeyID / ProviderModel / ProviderName / UserAgent 不再带单列
-	// index 标签：复合索引的最左前缀已覆盖单列等值查询，存量库旧索引由
-	// DropChatLogsPrefixRedundantIndexes 启动时摘掉。
+	// 复合索引的最左前缀已覆盖单列等值查询。
 	Name          string `gorm:"index:idx_chat_logs_name_created,priority:1"`
 	TraceID       string `gorm:"index"`
 	ProviderModel string `gorm:"index:idx_chat_logs_provider_model_created,priority:1"`
@@ -144,7 +138,6 @@ type ChatLog struct {
 	SessionID   string `gorm:"index"`                                      // 请求体中的session_id
 	ChatIO      bool   // 是否开启IO记录
 	// Backup 本次响应由备用关联提供：主关联在本请求内全部失败出局后降级接管。
-	// 非指针 bool 是后加列，AutoMigrate 不给存量行填默认值，NULL 由 init.go 回填 false。
 	Backup bool
 
 	Error          string        // if status is error, this field will be set
@@ -186,11 +179,11 @@ type PromptTokensDetails struct {
 
 type ChatIO struct {
 	gorm.Model
-	LogId uint
+	LogId uint `gorm:"index"`
 	// Input 是请求体。它是三列里唯一走**块表**的（见 docs/db-compression-phase0.md
 	// 与 models/body.go），因为只有它带着 97% 的跨行重复。
 	//
-	// `type:text` 与 OutputUnion 同理：钉死列类型，AutoMigrate 才不会重建 7 GB 的表。
+	// `type:text` 与 OutputUnion 同理，保持 TEXT 亲和性。
 	// 钉的是 TEXT，但帧按 BLOB 落进去——SQLite 的列亲和性只转换 TEXT↔数字，
 	// 不碰 BLOB，所以 `typeof(input)` 仍然分得清明文与帧。
 	Input BodyBytes `gorm:"type:text"`
@@ -209,8 +202,7 @@ type ChatIO struct {
 // 两列都走 compress 序列化器：库里存压缩帧，Go 侧仍是 string / []string，
 // 前端契约（OfStringArray 必须是真数组）完全不受影响。
 //
-// `type:text` 是**必须的**，不是顺手写的：它把列类型钉死在 TEXT，
-// AutoMigrate 在 7 GB 表上才不会去做"建新表-拷数据-删旧表"那套重建。
+// `type:text` 固定列类型，明文和 BLOB 帧可共存。
 // 详见 docs/db-compression-safety.md §1.1 C1。
 type OutputUnion struct {
 	OfString      string   `gorm:"type:text;serializer:compress"`

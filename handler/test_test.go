@@ -1,38 +1,18 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
-
-// flushAsyncLogs 在测试关库前把请求日志的异步写入器排空。
-//
-// 日志现在由进程级写入器落库；测试关掉临时库、t.TempDir 开始删目录时，
-// 它可能还在写最后一笔，SQLite 随即在目录里重建 journal，表现为
-// "TempDir RemoveAll cleanup: directory not empty"（与测试断言无关的假失败）。
-func flushAsyncLogs(t *testing.T) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := service.FlushLogWriter(ctx); err != nil {
-		t.Logf("异步日志未在关库前排空: %v", err)
-	}
-}
 
 // 这一组测试钉住两处"测试端点与真实转发不是同一条路"的地方：
 //
@@ -42,80 +22,87 @@ func flushAsyncLogs(t *testing.T) {
 // SDK 配了 base_url 与 api_key，自定义头与代理都没带——在强制自定义头的上游
 // （如 opencode）上必然失败。
 
-// upstreamRecorder 记录假上游收到的请求头。
-//
-// 假上游在 httptest 的另一个 goroutine 里跑，读写的先后没有必然次序，
-// 因此用锁而不是裸变量（裸变量在 -race 下会报数据竞争）。
-type upstreamRecorder struct {
-	mu      sync.Mutex
-	headers []http.Header
-}
-
-func (u *upstreamRecorder) record(h http.Header) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.headers = append(u.headers, h.Clone())
-}
-
-func (u *upstreamRecorder) first(t *testing.T) http.Header {
-	t.Helper()
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if len(u.headers) == 0 {
-		t.Fatal("上游没有收到任何请求")
-	}
-	return u.headers[0]
-}
-
 // setupTestHandlerDB 建一张只含 Provider 与 ModelWithProvider 的库：
 // 两个测试端点都只读这两张表。
 func setupTestHandlerDB(t *testing.T, providerType, providerConfig, proxy string, customerHeaders map[string]string, withHeader bool) {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "test-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Provider{}, &models.ModelWithProvider{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
+	setupHandlerDB(t, &models.Provider{}, &models.ModelWithProvider{})
 
 	provider := models.Provider{Name: "prov-test", Type: providerType, Config: providerConfig, Proxy: proxy}
-	if err := db.Create(&provider).Error; err != nil {
-		t.Fatalf("create provider: %v", err)
-	}
+	insertFixture(t, &provider)
 	association := models.ModelWithProvider{
 		ProviderModel:   "test-model",
 		ProviderID:      provider.ID,
 		WithHeader:      &withHeader,
 		CustomerHeaders: customerHeaders,
 	}
-	if err := db.Create(&association).Error; err != nil {
-		t.Fatalf("create association: %v", err)
-	}
-
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prev
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	insertFixture(t, &association)
 }
 
-// testCtx 构造带 id 路径参数的 gin 上下文。
-func testCtx(t *testing.T, id string) (*gin.Context, *httptest.ResponseRecorder) {
+func probeRequest(h gin.HandlerFunc, admin string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/test/1", nil)
+	req.Header.Set("X-From-Client", "1")
+	if admin != "" {
+		req.Header.Set("X-LLMIO-Admin-Token", admin)
+	}
+	return callHandler(h, req, idParam("1"))
+}
+
+func probeUpstream(t *testing.T, contentType, reply string, custom map[string]string, forward bool) <-chan http.Header {
 	t.Helper()
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/test/"+id, nil)
-	// 入站请求头：with_header 为真时它会被透传，为假时不该出现在上游
-	c.Request.Header.Set("X-From-Client", "1")
-	c.Params = gin.Params{{Key: "id", Value: id}}
-	return c, w
+	first := make(chan http.Header, 1)
+	upstream := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case first <- r.Header.Clone():
+		default:
+		}
+		w.Header().Set("Content-Type", contentType)
+		fmt.Fprint(w, reply)
+	})
+	setupTestHandlerDB(t, consts.StyleOpenAI,
+		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "", custom, forward)
+	return first
+}
+
+func connectivityHeaders(t *testing.T, custom map[string]string, forward bool, admin string) http.Header {
+	t.Helper()
+	first := probeUpstream(t, "application/json", `{"ok":true}`, custom, forward)
+	w := probeRequest(ProviderTestHandler, admin)
+	if w.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，响应 = %s", w.Code, w.Body)
+	}
+	select {
+	case got := <-first:
+		return got
+	default:
+		t.Fatal("上游没有收到任何请求")
+		return nil
+	}
+}
+
+func reactHeaders(t *testing.T, custom map[string]string, forward bool, admin string) http.Header {
+	t.Helper()
+	first := probeUpstream(t, "text/event-stream", sseChunk("test-model"), custom, forward)
+	w := probeRequest(TestReactHandler, admin)
+	if body := w.Body.String(); !strings.Contains(body, "event:start") {
+		t.Errorf("SSE 响应应以 start 事件开头，实际 %q", body)
+	}
+	select {
+	case got := <-first:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("上游在 5 秒内没有收到能力测试的请求")
+		return nil
+	}
+}
+
+func customProbeHeaders() map[string]string {
+	return map[string]string{
+		"X-Opencode-Session": "{{session}}",
+		"X-Provider-Tag":     "abc",
+		"Authorization":      "Bearer should-be-overwritten",
+	}
 }
 
 // assertCustomHeaders 断言这套请求头符合真实转发的语义。
@@ -136,29 +123,7 @@ func assertCustomHeaders(t *testing.T, got http.Header, wantSession string) {
 }
 
 func TestProviderTestHandlerSendsCustomHeaders(t *testing.T) {
-	recorder := &upstreamRecorder{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder.record(r.Header)
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true}`)
-	}))
-	defer upstream.Close()
-
-	setupTestHandlerDB(t, consts.StyleOpenAI,
-		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "",
-		map[string]string{
-			"X-Opencode-Session": "{{session}}",
-			"X-Provider-Tag":     "abc",
-			"Authorization":      "Bearer should-be-overwritten",
-		}, false)
-
-	c, w := testCtx(t, "1")
-	ProviderTestHandler(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("状态码 = %d，响应 = %s", w.Code, w.Body.String())
-	}
-	got := recorder.first(t)
+	got := connectivityHeaders(t, customProbeHeaders(), false, "")
 	assertCustomHeaders(t, got, "llmio-connectivity-test")
 	// with_header 为假时不得透传入站请求头
 	if got.Get("X-From-Client") != "" {
@@ -167,24 +132,8 @@ func TestProviderTestHandlerSendsCustomHeaders(t *testing.T) {
 }
 
 func TestProviderTestHandlerForwardsIncomingHeadersWhenEnabled(t *testing.T) {
-	recorder := &upstreamRecorder{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder.record(r.Header)
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true}`)
-	}))
-	defer upstream.Close()
-
-	setupTestHandlerDB(t, consts.StyleOpenAI,
-		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "", nil, true)
-
-	c, w := testCtx(t, "1")
-	ProviderTestHandler(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("状态码 = %d，响应 = %s", w.Code, w.Body.String())
-	}
-	if got := recorder.first(t).Get("X-From-Client"); got != "1" {
+	headers := connectivityHeaders(t, nil, true, "")
+	if got := headers.Get("X-From-Client"); got != "1" {
 		t.Errorf("with_header 为真时应透传入站请求头，实际 %q", got)
 	}
 }
@@ -200,45 +149,14 @@ func sseChunk(model string) string {
 }
 
 func TestTestReactHandlerSendsCustomHeaders(t *testing.T) {
-	recorder := &upstreamRecorder{}
-	seen := make(chan struct{}, 64)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder.record(r.Header)
-		seen <- struct{}{}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, sseChunk("test-model"))
-	}))
-	defer upstream.Close()
-
-	setupTestHandlerDB(t, consts.StyleOpenAI,
-		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "",
-		map[string]string{
-			"X-Opencode-Session": "{{session}}",
-			"X-Provider-Tag":     "abc",
-			"Authorization":      "Bearer should-be-overwritten",
-		}, false)
-
-	c, w := testCtx(t, "1")
-	TestReactHandler(c)
-
-	// 等到上游确实收到了请求，再断言头；否则会把"没发出去"读成"没带头"
-	select {
-	case <-seen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("上游在 5 秒内没有收到能力测试的请求")
-	}
-
-	assertCustomHeaders(t, recorder.first(t), "llmio-react-test")
-	if body := w.Body.String(); !strings.Contains(body, "event:start") {
-		t.Errorf("SSE 响应应以 start 事件开头，实际 %q", body)
-	}
+	got := reactHeaders(t, customProbeHeaders(), false, "")
+	assertCustomHeaders(t, got, "llmio-react-test")
 }
 
 func TestTestReactHandlerRejectsNonOpenAIStyle(t *testing.T) {
 	setupTestHandlerDB(t, consts.StyleAnthropic, `{"base_url":"http://example.invalid"}`, "", nil, false)
 
-	c, w := testCtx(t, "1")
-	TestReactHandler(c)
+	w := probeRequest(TestReactHandler, "")
 
 	if body := w.Body.String(); !strings.Contains(body, "该测试仅支持 OpenAI 类型") {
 		t.Errorf("非 OpenAI 类型应明确拒绝，实际 %q", body)
@@ -276,65 +194,20 @@ func TestFindChatModelCarriesHeaderConfig(t *testing.T) {
 	}
 }
 
-func TestProviderTestHandlerStripsAdminTokenHeader(t *testing.T) {
-	const adminSecret = "console-admin-secret"
-	recorder := &upstreamRecorder{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder.record(r.Header)
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true}`)
-	}))
-	defer upstream.Close()
-
-	setupTestHandlerDB(t, consts.StyleOpenAI,
-		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "", nil, true)
-
-	c, w := testCtx(t, "1")
-	c.Request.Header.Set("X-LLMIO-Admin-Token", adminSecret)
-	ProviderTestHandler(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("状态码 = %d，响应 = %s", w.Code, w.Body.String())
-	}
-	got := recorder.first(t)
+func assertAdminTokenStripped(t *testing.T, got http.Header) {
+	t.Helper()
 	if leaked := got.Get("X-LLMIO-Admin-Token"); leaked != "" {
-		t.Fatalf("ProviderTestHandler leaked X-LLMIO-Admin-Token=%q to upstream", leaked)
+		t.Fatalf("leaked X-LLMIO-Admin-Token=%q to upstream", leaked)
 	}
 	if v := got.Get("X-From-Client"); v != "1" {
 		t.Errorf("X-From-Client = %q, want 1", v)
 	}
 }
 
+func TestProviderTestHandlerStripsAdminTokenHeader(t *testing.T) {
+	assertAdminTokenStripped(t, connectivityHeaders(t, nil, true, "console-admin-secret"))
+}
+
 func TestTestReactHandlerStripsAdminTokenHeader(t *testing.T) {
-	const adminSecret = "console-admin-secret"
-	recorder := &upstreamRecorder{}
-	seen := make(chan struct{}, 64)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder.record(r.Header)
-		seen <- struct{}{}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, sseChunk("test-model"))
-	}))
-	defer upstream.Close()
-
-	setupTestHandlerDB(t, consts.StyleOpenAI,
-		fmt.Sprintf(`{"base_url":%q,"api_key":"sk-provider"}`, upstream.URL), "", nil, true)
-
-	c, _ := testCtx(t, "1")
-	c.Request.Header.Set("X-LLMIO-Admin-Token", adminSecret)
-	TestReactHandler(c)
-
-	select {
-	case <-seen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("上游在 5 秒内没有收到能力测试的请求")
-	}
-
-	got := recorder.first(t)
-	if leaked := got.Get("X-LLMIO-Admin-Token"); leaked != "" {
-		t.Fatalf("TestReactHandler leaked X-LLMIO-Admin-Token=%q to upstream", leaked)
-	}
-	if v := got.Get("X-From-Client"); v != "1" {
-		t.Errorf("X-From-Client = %q, want 1", v)
-	}
+	assertAdminTokenStripped(t, reactHeaders(t, nil, true, "console-admin-secret"))
 }

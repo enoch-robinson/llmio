@@ -20,6 +20,8 @@
     "duplicate": "This key name is already in use. Choose another.",
     "permission": "The new key can only access this model.",
     "conflict": "A different mapping uses this name. Choose another public model name.",
+    "route_unusable": "Quick setup can’t reuse this model association. In Models, check that its weight is greater than 0 and that it isn’t marked as a backup.",
+    "route_disabled": "This model association is disabled. In Models, check why it was disabled. Don’t enable it without approval.",
     "failed": "Setup failed: {{message}}",
     "create": "Create model and key",
     "success": "Setup complete",

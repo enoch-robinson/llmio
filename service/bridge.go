@@ -78,22 +78,24 @@ func providerTypes(style string, combinedCatalog bool) []string {
 	return slices.Compact(types)
 }
 
+type protocolPool struct {
+	style             string
+	preferDirect      *bool
+	excludeConverters bool
+}
+
+func (p *protocolPool) consider(providerType string) {
+	// nil = 没配过（转换功能上线前建的模型），按开处理
+	if providerType == p.style && (p.preferDirect == nil || *p.preferDirect) {
+		p.excludeConverters = true
+	}
+}
+
 // ChatGPT has its own adapter for both OpenAI endpoints. It shares the pool
 // with same-protocol API routes without displacing other usable converters
 // when no same-protocol API exists.
-func preferDirect(providers []models.Provider, style string) []models.Provider {
-	var direct []models.Provider
-	hasDirect := false
-	for _, p := range providers {
-		if p.Type == style || p.Type == consts.StyleChatGPT {
-			direct = append(direct, p)
-			hasDirect = hasDirect || p.Type == style
-		}
-	}
-	if hasDirect {
-		return direct
-	}
-	return providers
+func (p protocolPool) accepts(providerType string) bool {
+	return !p.excludeConverters || providerType == p.style || providerType == consts.StyleChatGPT
 }
 
 // poolFor 决定这个模型的候选池：优先同协议开着就只挑本协议的（转换为兜底），
@@ -102,11 +104,23 @@ func preferDirect(providers []models.Provider, style string) []models.Provider {
 // 关掉是给"我就要按权重分配"的场景留的口子：比如同协议的几家都不太稳，宁可让流量
 // 按权重分到另一协议的上游上，而不是被优先级挡在外面。
 func poolFor(providers []models.Provider, style string, preferSameProtocol *bool) []models.Provider {
-	// nil = 没配过（转换功能上线前建的模型），按开处理
-	if preferSameProtocol == nil || *preferSameProtocol {
-		return preferDirect(providers, style)
+	pool := protocolPool{style: style, preferDirect: preferSameProtocol}
+	for i := range providers {
+		pool.consider(providers[i].Type)
+		if pool.excludeConverters {
+			break
+		}
 	}
-	return providers
+	if !pool.excludeConverters {
+		return providers
+	}
+	var direct []models.Provider
+	for _, provider := range providers {
+		if pool.accepts(provider.Type) {
+			direct = append(direct, provider)
+		}
+	}
+	return direct
 }
 
 // BridgeNotes 收集一次协议互转的记账（"改了什么"）。

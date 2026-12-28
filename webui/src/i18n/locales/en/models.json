@@ -3,6 +3,7 @@
   "list_title": "Models",
   "association_title": "Model associations",
   "visible_count": "Showing {{total}}",
+  "loading_overview": "Loading models and providers",
   "loading_models": "Loading models",
   "loading_associations": "Loading associations",
   "no_models": "No models available",
@@ -11,6 +12,7 @@
   "no_associations_filtered": "No associations match the current filters",
   "load_failed_models": "Failed to load models and providers",
   "load_failed_associations": "Failed to load associations",
+  "load_failed_status": "Failed to load recent requests",
   "retry": "Retry",
   "filters": {
     "search": "Search",
@@ -302,6 +304,11 @@
     "rate_limited": "Too many requests. Retry in {{seconds}} seconds.",
     "rate_limited_unknown": "Too many requests. Retry later.",
     "close": "Close",
+    "start": "Test started",
+    "toolcall": "Tool call",
+    "toolres": "Tool output",
+    "error": "Error",
+    "success": "Success",
     "execute": "Run Test"
   },
   "delete_model_dialog": {
@@ -321,11 +328,25 @@
     "association_delete_failed": "Failed to delete association: {{message}}",
     "order_save_failed": "Failed to save order: {{message}}",
     "copy_model": "Copied model name: {{name}}",
+    "provider_models_failed": "Could not load models for {{name}}. Enter the model name manually. {{message}}",
+    "status_failed": "Could not update the enabled state. Restored the previous setting. {{message}}",
+    "association_created": "Association created",
+    "association_updated": "Association updated",
+    "association_deleted": "Association deleted",
+    "association_create_failed": "Could not create association: {{message}}",
+    "association_update_failed": "Could not update association: {{message}}",
+    "order_saved": "Model order saved",
     "copy_failed": "Copy failed"
   },
   "validation": {
     "name_required": "Name is required",
     "max_retry_required": "Max retries is required",
+    "model_required": "Select a model",
+    "provider_required": "Select a provider",
+    "provider_model_required": "Enter a provider model name",
+    "header_required": "Enter a header name",
+    "weight_positive": "Weight must be greater than 0",
+    "price_nonnegative": "Price cannot be negative",
     "time_out_required": "Timeout is required"
   }
 }

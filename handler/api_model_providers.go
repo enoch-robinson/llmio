@@ -1,58 +1,17 @@
 package handler
 
 import (
-	"encoding/json"
-	"slices"
-	"strconv"
-
 	"github.com/atopos31/llmio/common"
-	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
-type ModelWithProviderRequest struct {
-	ModelID          uint   `json:"model_id"`
-	ProviderModel    string `json:"provider_name"`
-	ProviderID       uint   `json:"provider_id"`
-	ToolCall         bool   `json:"tool_call"`
-	StructuredOutput bool   `json:"structured_output"`
-	Image            bool   `json:"image"`
-	WithHeader       bool   `json:"with_header"`
-	// Backup 是否为备用关联：不参与日常轮询，仅当主关联在本请求内全部不可用后接管。
-	// 老客户端不传即 false，天然兼容。
-	Backup          bool              `json:"backup"`
-	TierPolicy      json.RawMessage   `json:"tier_policy,omitempty"`
-	FastFallback    json.RawMessage   `json:"fast_fallback,omitempty"`
-	CustomerHeaders map[string]string `json:"customer_headers"`
-	ExtraBody       map[string]any    `json:"extra_body"`
-	Weight          int               `json:"weight"`
-	InputPrice      float64           `json:"input_price"`
-	CacheReadPrice  float64           `json:"cache_read_price"`
-	OutputPrice     float64           `json:"output_price"`
-	Currency        string            `json:"currency"`
-	// Peak 这一条关联自己的峰谷条款，nil 表示没配（按基础价计费）。
-	Peak *models.PeakTerms `json:"peak"`
-}
+type ModelWithProviderRequest service.RouteForm
 
 type ModelProviderStatusRequest struct {
 	Status bool `json:"status"`
-}
-
-// Legacy clients omit both fields. JSON null is not an instruction to keep
-// or clear a billing-related setting; only "" and false explicitly reset it.
-func (r *ModelWithProviderRequest) tierSettings() (*string, *bool, error) {
-	var policy *string
-	var fallback *bool
-	if r.TierPolicy != nil && (json.Unmarshal(r.TierPolicy, &policy) != nil || policy == nil) {
-		return nil, nil, service.ErrInvalidTierPolicy
-	}
-	if r.FastFallback != nil && (json.Unmarshal(r.FastFallback, &fallback) != nil || fallback == nil) {
-		return nil, nil, service.ErrInvalidTierPolicy
-	}
-	return policy, fallback, nil
 }
 
 func GetModelProviders(c *gin.Context) {
@@ -62,179 +21,85 @@ func GetModelProviders(c *gin.Context) {
 		return
 	}
 
-	modelID, err := strconv.ParseUint(modelIDStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid model_id format")
+	modelID, ok := parseID(c, modelIDStr, "Invalid model_id format")
+	if !ok {
 		return
 	}
 
 	modelProviders, err := gorm.G[models.ModelWithProvider](models.DB).Where("model_id = ?", modelID).Find(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, err.Error())
-		return
-	}
-
-	common.Success(c, modelProviders)
+	apiResult(c, modelProviders, err, "")
 }
 
 func GetModelProviderStatus(c *gin.Context) {
+	ctx := c.Request.Context()
 	providerIDStr := c.Query("provider_id")
 	modelName := c.Query("model_name")
 	providerModel := c.Query("provider_model")
 
+	if raw, batch := c.GetQuery("model_id"); batch && providerIDStr == "" && modelName == "" && providerModel == "" {
+		id, ok := parseID(c, raw, "Invalid model_id format")
+		if !ok {
+			return
+		}
+		status, err := service.ModelRouteStatuses(ctx, id)
+		apiResult(c, status, err, "Failed to retrieve chat log: ")
+		return
+	}
 	if providerIDStr == "" || modelName == "" || providerModel == "" {
 		common.BadRequest(c, "provider_id, model_name and provider_model query parameters are required")
 		return
 	}
 
-	providerID, err := strconv.ParseUint(providerIDStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid provider_id format")
+	providerID, ok := parseID(c, providerIDStr, "Invalid provider_id format")
+	if !ok {
 		return
 	}
 
-	provider, err := gorm.G[models.Provider](models.DB).Where("id = ?", providerID).First(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve provider: "+err.Error())
+	status, err := service.ModelRouteStatus(ctx, providerID, modelName, providerModel)
+	if err == gorm.ErrRecordNotFound {
+		common.InternalServerError(c, "Failed to retrieve provider: "+gorm.ErrRecordNotFound.Error())
 		return
 	}
+	apiResult(c, status, err, "Failed to retrieve chat log: ")
+}
 
-	logs, err := gorm.G[models.ChatLog](models.DB).
-		Where("provider_name = ?", provider.Name).
-		Where("provider_model = ?", providerModel).
-		Where("name = ?", modelName).
-		Where("status != ?", consts.StatusRunning).
-		Limit(10).
-		Order("created_at DESC").
-		Find(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve chat log: "+err.Error())
-		return
+func bindModelProvider(c *gin.Context, req *ModelWithProviderRequest) bool {
+	if !bindBody(c, req) {
+		return false
 	}
-
-	status := make([]bool, 0)
-	for _, log := range logs {
-		status = append(status, log.Status == consts.StatusSuccess)
+	if req.Peak != nil {
+		if err := validatePeakTerms(*req.Peak); err != nil {
+			common.BadRequest(c, err.Error())
+			return false
+		}
 	}
-	slices.Reverse(status)
-	common.Success(c, status)
+	return true
 }
 
 func CreateModelProvider(c *gin.Context) {
 	var req ModelWithProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindModelProvider(c, &req) {
 		return
 	}
-
-	customerHeaders := req.CustomerHeaders
-	if customerHeaders == nil {
-		customerHeaders = map[string]string{}
-	}
-
-	extraBody := req.ExtraBody
-	if extraBody == nil {
-		extraBody = map[string]any{}
-	}
-
-	modelProvider := models.ModelWithProvider{
-		ModelID:          req.ModelID,
-		ProviderModel:    req.ProviderModel,
-		ProviderID:       req.ProviderID,
-		ToolCall:         &req.ToolCall,
-		StructuredOutput: &req.StructuredOutput,
-		Image:            &req.Image,
-		WithHeader:       &req.WithHeader,
-		Backup:           &req.Backup,
-		CustomerHeaders:  customerHeaders,
-		ExtraBody:        extraBody,
-		Weight:           req.Weight,
-		InputPrice:       &req.InputPrice,
-		CacheReadPrice:   &req.CacheReadPrice,
-		OutputPrice:      &req.OutputPrice,
-		Currency:         req.Currency,
-		Peak:             req.Peak,
-	}
-
-	policy, fallback, err := req.tierSettings()
-	if err != nil {
+	route, err := service.RouteForm(req).Create(c.Request.Context())
+	if err == service.ErrInvalidTierPolicy || err == service.ErrInvalidRouteWeight {
 		common.BadRequest(c, err.Error())
 		return
 	}
-	if policy != nil {
-		modelProvider.TierPolicy = *policy
-	}
-	if fallback != nil {
-		modelProvider.FastFallback = *fallback
-	}
-	defaultStatus := true
-	modelProvider.Status = &defaultStatus
-
-	if err := service.CreateRoute(c.Request.Context(), &modelProvider); err != nil {
-		if err == service.ErrInvalidTierPolicy {
-			common.BadRequest(c, err.Error())
-			return
-		}
-		common.InternalServerError(c, "Failed to create model-provider association: "+err.Error())
-		return
-	}
-
-	common.Success(c, modelProvider)
+	apiResult(c, route, err, "Failed to create model-provider association: ")
 }
 
 func UpdateModelProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
-		return
-	}
-
+	id, ok := requestID(c)
 	var req ModelWithProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !ok || !bindModelProvider(c, &req) {
 		return
 	}
-
-	customerHeaders := req.CustomerHeaders
-	if customerHeaders == nil {
-		customerHeaders = map[string]string{}
-	}
-
-	extraBody := req.ExtraBody
-	if extraBody == nil {
-		extraBody = map[string]any{}
-	}
-
-	updates := models.ModelWithProvider{
-		ModelID:          req.ModelID,
-		ProviderID:       req.ProviderID,
-		ProviderModel:    req.ProviderModel,
-		ToolCall:         &req.ToolCall,
-		StructuredOutput: &req.StructuredOutput,
-		Image:            &req.Image,
-		WithHeader:       &req.WithHeader,
-		Backup:           &req.Backup,
-		CustomerHeaders:  customerHeaders,
-		ExtraBody:        extraBody,
-		Weight:           req.Weight,
-		InputPrice:       &req.InputPrice,
-		CacheReadPrice:   &req.CacheReadPrice,
-		OutputPrice:      &req.OutputPrice,
-		Currency:         req.Currency,
-		Peak:             req.Peak,
-	}
-
-	policy, fallback, err := req.tierSettings()
-	if err != nil {
-		common.BadRequest(c, err.Error())
-		return
-	}
-	if err := service.UpdateRouteWithTier(c.Request.Context(), uint(id), updates, policy, fallback); err != nil {
+	if err := service.RouteForm(req).Replace(c.Request.Context(), uint(id)); err != nil {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrInvalidTierPolicy:
+		case service.ErrBoundRoute, service.ErrInvalidTierPolicy, service.ErrInvalidRouteWeight:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())
@@ -242,85 +107,41 @@ func UpdateModelProvider(c *gin.Context) {
 		return
 	}
 
-	// 结构体更新会跳过零值，指针为 nil 正是"没配峰谷"的表达，因此它会被
-	// 整条跳过——用户把峰谷关掉后旧条款仍留在库里，下次开启会拿回一份陈年配置。
-	// 这里补一次显式清空。
-	if req.Peak == nil {
-		if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).
-			Update(c.Request.Context(), "peak", nil); err != nil {
-			common.InternalServerError(c, "Failed to clear peak terms: "+err.Error())
-			return
-		}
-		service.InvalidateModelRouteCache()
-	}
-
-	updatedModelProvider, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve updated model-provider association: "+err.Error())
-		return
-	}
-
-	common.Success(c, updatedModelProvider)
+	reloadRouteRecord[models.ModelWithProvider](c, id, "model-provider association")
 }
 
 func UpdateModelProviderStatus(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
 
 	var req ModelProviderStatusRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindBody(c, &req) {
 		return
 	}
 
-	existing, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.NotFound(c, "Model-provider association not found")
-			return
-		}
-		common.InternalServerError(c, "Failed to retrieve model-provider association: "+err.Error())
+	existing, ok := routeRecord[models.ModelWithProvider](c, id, "Model-provider association not found", "Failed to retrieve model-provider association: ")
+	if !ok {
 		return
 	}
-
-	status := req.Status
-	updates := models.ModelWithProvider{
-		Status: &status,
-	}
-
-	if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {
-		common.InternalServerError(c, "Failed to update status: "+err.Error())
+	updates := models.ModelWithProvider{Status: &req.Status}
+	_, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates)
+	if apiFailed(c, err, "Failed to update status: ") {
 		return
 	}
 	service.InvalidateModelRouteCache()
 
-	existing.Status = &status
+	existing.Status = &req.Status
 	common.Success(c, existing)
 }
 
 func DeleteModelProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
 
 	result, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", id).Delete(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to delete model-provider association: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	if result == 0 {
-		common.NotFound(c, "Model-provider association not found")
-		return
-	}
-
-	common.Success(c, nil)
+	finishRouteDelete(c, result, err, "model-provider association", "Model-provider association not found")
 }

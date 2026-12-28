@@ -145,10 +145,10 @@ go test -race ./privacy ./bridge ./handler \
 
 | 范围 | 已检查的结果 | 复核位置 |
 | --- | --- | --- |
-| 六个转发入口 | Chat、Messages、Responses、Gemini、Decisions、count_tokens 上游请求不含原邮箱；五种生成协议在获准字段还原。计数仅返回数字 | `handler/privacy_test.go` 的 `TestPrivacyGateway` |
-| 可信域与重试 | 未授权直连被排除，合规桥接、主备切换、双向协议转换、改投、撤销、重定向、额外参数和自愈删参；失败尝试里独有的标签没有还原权限 | `TestPrivacyTrustedBridgeAndBackup`、`TestPrivacyMessagesToChat`、`TestPrivacyRerouteAndRevocation`、`TestPrivacyExtraBodyAndRedirect`、`TestPrivacyHealingDropsAuthority`、`TestPrivacyCountEndpointRevokedDuringRead` |
-| 流式与工具 | 按字节交付、遍历标签全部切分点、交错 choice、CRLF、多行 data、尾部字面方括号、错误帧、不同工具 ID、混合类别和异请求映射；流式使用未还原事件提取 usage | `privacy/privacy_test.go`、`TestPrivacyGatewayStream` |
-| 留存、权限、版本 | 阻断零上游调用、安全 IO 副本、原值重复出现、策略加密、无权限、冲突及回退；特意触发审计主键冲突时，17 条计费日志全部落库且正确累计 17 条审计缺口 | `TestPrivacyLimitsAndErrors`、`TestPrivacyStoredCopies`、`TestPrivacyManagement`、`TestPrivacyBatchKeepsBillingOnAuditFailure` |
+| 六个转发入口 | Chat、Messages、Responses、Gemini、Decisions、count_tokens 上游请求不含原邮箱；五种生成协议在获准字段还原。计数仅返回数字 | `TestPrivacyGateway`、`TestCountTokensCredentialBoundary` |
+| 可信域与重试 | 未授权直连被排除，合规桥接、主备切换、双向协议转换、改投、撤销、重定向、额外参数和自愈删参；失败尝试里独有的标签没有还原权限 | `TestPrivacyTrustedBridgeAndBackup`、`TestPrivacyExitMatrix`、`TestPrivacyRouteFailover`、`TestPrivacyRerouteAndRevocation`、`TestPrivacyExtraBodyAndRedirect`、`TestPrivacyHealingDropsAuthority`、`TestCountTokensCredentialBoundary` |
+| 流式与工具 | 按字节交付、遍历标签全部切分点、交错 choice、CRLF、多行 data、尾部字面方括号、错误帧、不同工具 ID、混合类别和异请求映射；流式使用未还原事件提取 usage | `TestRestoreSSEDeltaSplitsAndTails`、`TestPrivacyUsageProtectedSSE`、`TestPrivacyCrossProviderTools`、`TestPrivacyRelayInterruptedAfterEvent` |
+| 留存、权限、版本 | 阻断零上游调用、匹配策略仅留 IO 元数据、策略加密、无权限、冲突及回退；特意触发审计主键冲突时，17 条计费日志全部落库且正确累计 17 条审计缺口 | `TestPrivacyLimitsAndErrors`、`TestPrivacyMetadataOnly`、`TestPrivacyManagement`、`TestPrivacyBatchKeepsBillingOnAuditFailure` |
 | 资源和故障 | 不可检查媒体、映射权限、异常 JSON、检测器不可用、窗口边界、OCR 坐标、其他 Key 仍可申请额度、异步消费者退出后额度归零 | `privacy/local_test.go`、`TestPrivacyBoundaries`、`TestPrivacyTrafficBudget` |
 | 管理台 | 本机 Go 服务 + Chromium：策略、健康、试算、发布、审计及统计 200；无凭证 401，另一管理请求发布后旧版本 409 且界面提示冲突；修改草稿后旧试算失效，样本未写入 localStorage；390 px 宽度横向溢出为 0 | `webui/src/routes/privacy.tsx`，临时数据库，桌面与窄屏浏览器手测 |
 

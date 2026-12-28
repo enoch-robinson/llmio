@@ -1,9 +1,6 @@
 package bridge
 
-import (
-	"strconv"
-	"unicode/utf8"
-)
+import "unicode/utf8"
 
 // 手写 JSON 输出。
 //
@@ -90,9 +87,4 @@ func appendJSONString(dst []byte, s string) []byte {
 	}
 	dst = append(dst, s[start:]...)
 	return append(dst, '"')
-}
-
-// appendInt 追加一个十进制整数。
-func appendInt(dst []byte, v int64) []byte {
-	return strconv.AppendInt(dst, v, 10)
 }

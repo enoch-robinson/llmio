@@ -1,13 +1,8 @@
 package handler
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,71 +10,20 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
-
-// 峰谷的两半各有归属，测试也按这条线分开：
-//
-//	工作日日历（时区 / 星期几 / 日期覆盖 / 节假日同步）是全局的 → /api/peak-calendar
-//	计费条款（开关 + 时段）是**上游的商务条款** → 挂在「模型 × 上游」关联行上
-//
-// 因此除了日历端点的四态，这里还要钉住"条款确实随关联落库、也确实能被清掉"。
 
 func setupPeakHandlerDB(t *testing.T) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "peak-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Config{}, &models.ModelWithProvider{}, &models.Provider{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
-	prev := models.DB
-	models.DB = db
+	setupPeakHandlerDBWithMode(t, syntheticSQLite)
+}
+
+func setupPeakHandlerDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.Config{}, &models.ModelWithProvider{}, &models.Provider{})
 	service.InvalidatePeakCalendar()
-	t.Cleanup(func() {
-		models.DB = prev
-		service.InvalidatePeakCalendar()
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(service.InvalidatePeakCalendar)
 }
 
-// jsonCtx 构造带 JSON 请求体的 gin 上下文。
-func jsonCtx(t *testing.T, method, target string, body any) (*gin.Context, *httptest.ResponseRecorder) {
-	t.Helper()
-	var buf bytes.Buffer
-	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			t.Fatalf("encode body: %v", err)
-		}
-	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(method, target, &buf)
-	c.Request.Header.Set("Content-Type", "application/json")
-	return c, w
-}
-
-func decodeEnvelope(t *testing.T, w *httptest.ResponseRecorder, out any) {
-	t.Helper()
-	if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
-		t.Fatalf("unmarshal response: %v body=%s", err, w.Body.String())
-	}
-}
-
-// withPathParam 补上路径参数（jsonCtx 只造请求体，路径由路由器负责，
-// 这里不经路由器直接调 handler，需手动挂上）。
-func withPathParam(c *gin.Context, key, value string) {
-	c.Params = gin.Params{{Key: key, Value: value}}
-}
-
-// offlineHolidays 把节假日数据源指向必然连不上的地址，
-// 逼取数走内置数据：既离线又确定，结论不跟着外网变。
 func offlineHolidays(t *testing.T) {
 	t.Helper()
 	prev := service.HolidaySourceURLs
@@ -87,44 +31,25 @@ func offlineHolidays(t *testing.T) {
 	t.Cleanup(func() { service.HolidaySourceURLs = prev })
 }
 
-func peakBool(v bool) *bool { return &v }
-
-// ---------------------------------------------------------------------------
-// 全局工作日日历
-// ---------------------------------------------------------------------------
+const (
+	calendarPath = "/api/peak-calendar"
+	previewPath  = calendarPath + "/preview"
+	syncPath     = calendarPath + "/holidays/sync"
+)
 
 func TestGetPeakCalendarHandler(t *testing.T) {
 	setupPeakHandlerDB(t)
-
-	c, w := jsonCtx(t, http.MethodGet, "/api/peak-calendar", nil)
-	GetPeakCalendar(c)
-
-	var env struct {
-		Code int                 `json:"code"`
-		Data models.PeakCalendar `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d", env.Code)
-	}
-	// 未配置时应返回可用默认值而非空对象
-	if env.Data.Timezone == "" {
-		t.Fatal("默认应带时区：留空会让部署机时区悄悄决定峰谷窗口落在哪几个小时")
-	}
-	if len(env.Data.Weekdays) == 0 {
-		t.Fatal("默认应带工作日定义")
-	}
-	if env.Data.DateOverrides == nil {
-		t.Fatal("默认应带非 nil 的覆盖表，省得每个调用方各判一次空")
+	var got models.PeakCalendar
+	checkAPI(t, GetPeakCalendar, http.MethodGet, calendarPath, nil, 200, &got)
+	if got.Timezone == "" || len(got.Weekdays) == 0 || got.DateOverrides == nil {
+		t.Fatalf("默认日历缺少时区、工作日或日期覆盖表：%+v", got)
 	}
 }
 
 func TestUpdatePeakCalendarHandler(t *testing.T) {
 	setupPeakHandlerDB(t)
 
-	// 先读一次把默认日历灌进缓存：写入端点若不失效缓存，下面的读取会拿到它
-	if warm := service.GetPeakCalendar(context.Background()); warm.Timezone == "UTC" {
+	if warm := service.GetPeakCalendar(t.Context()); warm.Timezone == "UTC" {
 		t.Fatal("前置条件不成立：默认日历不该已经是 UTC")
 	}
 
@@ -133,680 +58,279 @@ func TestUpdatePeakCalendarHandler(t *testing.T) {
 		Weekdays:      []int{1, 3, 5},
 		DateOverrides: map[string]string{"2026-10-10": models.DateOverrideWork},
 	}
-	c, w := jsonCtx(t, http.MethodPut, "/api/peak-calendar", body)
-	UpdatePeakCalendar(c)
-
-	var env struct {
-		Code int                 `json:"code"`
-		Data models.PeakCalendar `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d：%s", env.Code, w.Body.String())
-	}
-	if env.Data.Timezone != "UTC" || len(env.Data.Weekdays) != 3 {
-		t.Fatalf("返回的应是已保存日历：%+v", env.Data)
-	}
-
-	// 重新读取应拿到同样的值（写入时缓存已失效）
-	c2, w2 := jsonCtx(t, http.MethodGet, "/api/peak-calendar", nil)
-	GetPeakCalendar(c2)
-	var env2 struct {
-		Data models.PeakCalendar `json:"data"`
-	}
-	decodeEnvelope(t, w2, &env2)
-	if env2.Data.DateOverrides["2026-10-10"] != models.DateOverrideWork {
-		t.Fatalf("持久化后读取不符：%+v", env2.Data)
-	}
-}
-
-func TestUpdatePeakCalendarHandlerInvalidJSON(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPut, "/api/peak-calendar", strings.NewReader("{not json"))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	UpdatePeakCalendar(c)
-
-	var env struct {
-		Code int `json:"code"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 400 {
-		t.Fatalf("非法 JSON 应返回 400 业务码，实得 %d", env.Code)
-	}
+	var saved, loaded models.PeakCalendar
+	checkAPI(t, UpdatePeakCalendar, http.MethodPut, calendarPath, body, 200, &saved)
+	checkAPI(t, GetPeakCalendar, http.MethodGet, calendarPath, nil, 200, &loaded)
+	checkHandlerValue(t, "保存响应", saved, body)
+	checkHandlerValue(t, "重新读取", loaded, body)
 }
 
 func TestUpdatePeakCalendarHandlerSaveError(t *testing.T) {
+	setupPeakHandlerDBWithMode(t, defaultSQLite)
+	requireNoError(t, models.DB.Exec("DROP TABLE configs").Error)
+	checkAPI(t, UpdatePeakCalendar, http.MethodPut, calendarPath, models.DefaultPeakCalendar(), 500, nil)
+}
+
+func TestPeakHandlerInvalidRequests(t *testing.T) {
 	setupPeakHandlerDB(t)
-
-	if err := models.DB.Exec("DROP TABLE configs").Error; err != nil {
-		t.Fatalf("drop: %v", err)
+	offlineHolidays(t)
+	for _, body := range []any{[]byte("{not json"), models.PeakCalendar{Timezone: "Mars/Olympus"}} {
+		checkAPI(t, UpdatePeakCalendar, http.MethodPut, calendarPath, body, 400, nil)
 	}
-
-	c, w := jsonCtx(t, http.MethodPut, "/api/peak-calendar", models.DefaultPeakCalendar())
-	UpdatePeakCalendar(c)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("持久化失败应返回 500，实得 %d", w.Code)
+	invalid := models.PeakTerms{Periods: []models.PeakPeriod{{Name: "坏", Start: "99:99", End: "10:00"}}}
+	for _, body := range []any{[]byte("{"), invalid} {
+		checkAPI(t, PreviewPeakTerms, http.MethodPost, previewPath, body, 400, nil)
+	}
+	for _, days := range []string{"0", "-1", "32", "abc"} {
+		checkAPI(t, PreviewPeakTerms, http.MethodPost, previewPath+"?days="+days, models.DefaultPeakTerms(), 400, nil)
+	}
+	for _, year := range []string{"1999", "2101", "abc"} {
+		checkAPI(t, SyncPeakHolidays, http.MethodPost, syncPath+"?year="+year, nil, 400, nil)
 	}
 }
 
-func TestUpdatePeakCalendarHandlerRejectsInvalidCalendar(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	body := models.PeakCalendar{Timezone: "Mars/Olympus"}
-	c, w := jsonCtx(t, http.MethodPut, "/api/peak-calendar", body)
-	UpdatePeakCalendar(c)
-
-	var env struct {
-		Code int `json:"code"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 400 {
-		t.Fatalf("非法日历应被拦下并返回 400，实得 %d", env.Code)
+func checkPeakValidation(t *testing.T, err error, want string) {
+	t.Helper()
+	if want == "" {
+		requireNoError(t, err)
+	} else if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("错误信息应含 %q，实得 %v", want, err)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// 校验
-// ---------------------------------------------------------------------------
 
 func TestValidatePeakTerms(t *testing.T) {
 	t.Parallel()
-
-	valid := models.PeakTerms{
-		Enabled: true,
-		Periods: []models.PeakPeriod{{Name: "ok", Start: "08:00", End: "20:00", Multiplier: 1}},
-	}
-
-	tests := []struct {
-		name    string
-		mutate  func(*models.PeakTerms)
-		wantErr string
+	for _, tc := range []struct {
+		enabled    bool
+		start, end string
+		days       []int
+		want       string
 	}{
-		{name: "合法条款", mutate: func(*models.PeakTerms) {}},
-		{
-			name:    "起始时间非法",
-			mutate:  func(p *models.PeakTerms) { p.Periods[0].Start = "25:00" },
-			wantErr: "start",
-		},
-		{
-			name:    "结束时间非法",
-			mutate:  func(p *models.PeakTerms) { p.Periods[0].End = "abc" },
-			wantErr: "end",
-		},
-		{
-			name:    "起止相同会覆盖全天",
-			mutate:  func(p *models.PeakTerms) { p.Periods[0].End = p.Periods[0].Start },
-			wantErr: "same",
-		},
-		{
-			name:    "时段星期越界",
-			mutate:  func(p *models.PeakTerms) { p.Periods[0].Days = []int{7} },
-			wantErr: "weekday 7 out of range",
-		},
-		{
-			// 关掉的条款也照拦：否则用户填错后一开开关就是一段坏配置生效，
-			// 而错误要到算出成本时才会被发现
-			name:    "关闭状态的坏条款同样拦下",
-			mutate:  func(p *models.PeakTerms) { p.Enabled = false; p.Periods[0].End = p.Periods[0].Start },
-			wantErr: "same",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := valid
-			cfg.Periods = append([]models.PeakPeriod(nil), valid.Periods...)
-			tc.mutate(&cfg)
-
-			err := validatePeakTerms(cfg)
-			if tc.wantErr == "" {
-				if err != nil {
-					t.Fatalf("应通过校验，实得 %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("应校验失败")
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("错误信息应含 %q，实得 %q", tc.wantErr, err.Error())
-			}
-		})
+		{true, "08:00", "20:00", nil, ""},
+		{true, "25:00", "20:00", nil, "start"},
+		{true, "08:00", "abc", nil, "end"},
+		{true, "08:00", "08:00", nil, "same"},
+		{true, "08:00", "20:00", []int{7}, "weekday 7 out of range"},
+		{false, "08:00", "08:00", nil, "same"},
+	} {
+		period := models.PeakPeriod{Name: "ok", Start: tc.start, End: tc.end, Days: tc.days, Multiplier: 1}
+		terms := models.PeakTerms{Enabled: tc.enabled, Periods: []models.PeakPeriod{period}}
+		checkPeakValidation(t, validatePeakTerms(terms), tc.want)
 	}
 }
 
 func TestValidatePeakCalendar(t *testing.T) {
 	t.Parallel()
-
-	valid := models.PeakCalendar{
-		Timezone:      "Asia/Shanghai",
-		Weekdays:      []int{1, 2, 3, 4, 5},
-		DateOverrides: map[string]string{"2026-10-10": models.DateOverrideWork},
-	}
-
-	tests := []struct {
-		name    string
-		mutate  func(*models.PeakCalendar)
-		wantErr string
+	for _, tc := range []struct {
+		zone, date, override string
+		weekday              int
+		want                 string
 	}{
-		{name: "合法日历", mutate: func(*models.PeakCalendar) {}},
-		{
-			name:    "工作日星期越界",
-			mutate:  func(p *models.PeakCalendar) { p.Weekdays = []int{-1} },
-			wantErr: "weekday -1 out of range",
-		},
-		{
-			name: "日期覆盖键非法",
-			mutate: func(p *models.PeakCalendar) {
-				p.DateOverrides = map[string]string{"2026/10/01": models.DateOverrideRest}
-			},
-			wantErr: "invalid date override key",
-		},
-		{
-			name: "日期覆盖值非法",
-			mutate: func(p *models.PeakCalendar) {
-				p.DateOverrides = map[string]string{"2026-10-01": "holiday"}
-			},
-			wantErr: "invalid date override for",
-		},
-		{
-			name:    "时区非法",
-			mutate:  func(p *models.PeakCalendar) { p.Timezone = "Mars/Olympus" },
-			wantErr: "invalid timezone",
-		},
-		{
-			name:    "空时区允许（回落本地时区）",
-			mutate:  func(p *models.PeakCalendar) { p.Timezone = "" },
-			wantErr: "",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := valid
-			cfg.Weekdays = append([]int(nil), valid.Weekdays...)
-			tc.mutate(&cfg)
-
-			err := validatePeakCalendar(cfg)
-			if tc.wantErr == "" {
-				if err != nil {
-					t.Fatalf("应通过校验，实得 %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("应校验失败")
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("错误信息应含 %q，实得 %q", tc.wantErr, err.Error())
-			}
-		})
+		{"Asia/Shanghai", "2026-10-10", "work", 1, ""},
+		{"Asia/Shanghai", "2026-10-10", "work", -1, "weekday -1 out of range"},
+		{"Asia/Shanghai", "2026/10/01", "rest", 1, "invalid date override key"},
+		{"Asia/Shanghai", "2026-10-01", "holiday", 1, "invalid date override for"},
+		{"Mars/Olympus", "2026-10-10", "work", 1, "invalid timezone"},
+		{"", "2026-10-10", "work", 1, ""},
+	} {
+		cal := models.PeakCalendar{
+			Timezone: tc.zone, Weekdays: []int{tc.weekday, 2, 3, 4, 5},
+			DateOverrides: map[string]string{tc.date: tc.override},
+		}
+		checkPeakValidation(t, validatePeakCalendar(cal), tc.want)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 时间轴预览
-// ---------------------------------------------------------------------------
+func previewPoints(t *testing.T, cal models.PeakCalendar, query string, periods ...models.PeakPeriod) []service.SchedulePoint {
+	t.Helper()
+	setupPeakHandlerDB(t)
+	requireNoError(t, service.SavePeakCalendar(t.Context(), cal))
+	var data struct {
+		Timezone string
+		Points   []service.SchedulePoint
+	}
+	terms := models.PeakTerms{Enabled: true, Periods: periods}
+	checkAPI(t, PreviewPeakTerms, http.MethodPost, previewPath+query, terms, 200, &data)
+	checkHandlerValue(t, "时区", data.Timezone, cal.Timezone)
+	for i := 1; i < len(data.Points); i++ {
+		checkHandlerValue(t, "相邻时段", data.Points[i].Start, data.Points[i-1].End)
+	}
+	return data.Points
+}
 
 func TestPreviewPeakTermsHandler(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	// 预览按**已保存**的日历算，条款来自请求体
-	if err := service.SavePeakCalendar(context.Background(), models.DefaultPeakCalendar()); err != nil {
-		t.Fatalf("seed calendar: %v", err)
+	points := previewPoints(t, models.DefaultPeakCalendar(), "?days=1",
+		models.PeakPeriod{Name: "夜间", Start: "00:00", End: "08:00", Multiplier: 0.25},
+		models.PeakPeriod{Name: "白天", Start: "08:00", End: "24:00", Multiplier: 1},
+	)
+	if len(points) < 2 || points[len(points)-1].End-points[0].Start < (23*time.Hour).Milliseconds() {
+		t.Fatalf("预览未覆盖全天两时段：%+v", points)
 	}
-
-	body := models.PeakTerms{
-		Enabled: true,
-		Periods: []models.PeakPeriod{
-			{Name: "夜间", Start: "00:00", End: "08:00", Multiplier: 0.25},
-			{Name: "白天", Start: "08:00", End: "24:00", Multiplier: 1},
-		},
-	}
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/preview?days=1", body)
-	PreviewPeakTerms(c)
-
-	var env struct {
-		Code int `json:"code"`
-		Data struct {
-			Timezone string                  `json:"timezone"`
-			Points   []service.SchedulePoint `json:"points"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d：%s", env.Code, w.Body.String())
-	}
-	// 判定所用的时区必须回传：调用方手上没有全局日历，不回传就只能按浏览器
-	// 本地时区渲染，时间轴会与时段名自相矛盾
-	if env.Data.Timezone != models.DefaultPeakCalendar().Timezone {
-		t.Fatalf("应回传判定所用的时区，实得 %q", env.Data.Timezone)
-	}
-	points := env.Data.Points
-	if len(points) < 2 {
-		t.Fatalf("一天两个时段应至少切出 2 段：%+v", points)
-	}
-
-	// 预览从"当前时刻"起算而非零点，因此不能断言首段是哪个时段。
-	// 改为断言两个时段都出现且各自乘数正确。
 	byName := map[string]float64{}
 	for _, p := range points {
 		byName[p.Period] = p.Multiplier
 	}
-	if byName["夜间"] != 0.25 {
-		t.Fatalf("夜间时段乘数应为 0.25：%+v", points)
-	}
-	if byName["白天"] != 1 {
-		t.Fatalf("白天时段乘数应为 1：%+v", points)
-	}
-
-	// 各段首尾相接且覆盖所请求的跨度
-	for i := 1; i < len(points); i++ {
-		if points[i].Start != points[i-1].End {
-			t.Fatalf("相邻段应首尾相接：%+v", points)
-		}
-	}
-	span := points[len(points)-1].End - points[0].Start
-	if span < (23 * time.Hour).Milliseconds() {
-		t.Fatalf("预览 1 天应覆盖近 24 小时，实得 %d ms", span)
-	}
+	checkHandlerValue(t, "时段乘数", byName, map[string]float64{"夜间": 0.25, "白天": 1})
 }
 
-// 预览的日历必须取自库里那份：条款在别的页面存、日历在全局维护，
-// 若这里改用内置默认日历，用户改完日历回到编辑器预览时看到的会是另一套。
-//
-// 构造：把"每天都是工作日"存进日历，再要求时段只在工作日生效。
-// 默认日历（周一~周五）下 7 天的窗口必然被周末切成多段，因此段数就是判据。
 func TestPreviewPeakTermsHandlerUsesSavedCalendar(t *testing.T) {
-	setupPeakHandlerDB(t)
-
 	cal := models.DefaultPeakCalendar()
 	cal.Weekdays = []int{0, 1, 2, 3, 4, 5, 6}
-	if err := service.SavePeakCalendar(context.Background(), cal); err != nil {
-		t.Fatalf("seed calendar: %v", err)
-	}
-
-	body := models.PeakTerms{
-		Enabled: true,
-		Periods: []models.PeakPeriod{{
-			Name: "全天", Start: "00:00", End: "24:00", Multiplier: 1.5,
-			Workday: peakBool(true),
-		}},
-	}
-
-	// 不传 days，走默认的 7 天：一周里必然包含周末
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/preview", body)
-	PreviewPeakTerms(c)
-
-	var env struct {
-		Code int `json:"code"`
-		Data struct {
-			Timezone string                  `json:"timezone"`
-			Points   []service.SchedulePoint `json:"points"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d：%s", env.Code, w.Body.String())
-	}
-	if len(env.Data.Points) != 1 {
-		t.Fatalf("按已保存的日历（每天都是工作日）整周应合并成一段，实得 %d 段：%+v",
-			len(env.Data.Points), env.Data.Points)
-	}
-	if env.Data.Points[0].Multiplier != 1.5 || !env.Data.Points[0].Workday {
-		t.Fatalf("整段都应命中全天时段且为工作日：%+v", env.Data.Points[0])
-	}
+	points := previewPoints(t, cal, "", models.PeakPeriod{
+		Name: "全天", Start: "00:00", End: "24:00", Multiplier: 1.5, Workday: new(true),
+	})
+	checkHandlerValue(t, "整周合并", len(points), 1)
+	checkHandlerValue(t, "整周乘数", points[0].Multiplier, 1.5)
+	checkHandlerValue(t, "每天都是工作日", points[0].Workday, true)
 }
 
-func TestPreviewPeakTermsHandlerInvalidDays(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	for _, days := range []string{"0", "-1", "32", "abc"} {
-		c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/preview?days="+days, models.DefaultPeakTerms())
-		PreviewPeakTerms(c)
-
-		var env struct {
-			Code int `json:"code"`
-		}
-		decodeEnvelope(t, w, &env)
-		if env.Code != 400 {
-			t.Fatalf("days=%s 应被拒绝，实得业务码 %d", days, env.Code)
-		}
-	}
+type syncResult struct {
+	Year, Count int
+	Source      string
+	Calendar    models.PeakCalendar
 }
-
-func TestPreviewPeakTermsHandlerInvalidBody(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/peak-calendar/preview", strings.NewReader("{"))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	PreviewPeakTerms(c)
-
-	var env struct {
-		Code int `json:"code"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 400 {
-		t.Fatalf("非法请求体应返回 400，实得 %d", env.Code)
-	}
-}
-
-func TestPreviewPeakTermsHandlerInvalidTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	body := models.PeakTerms{Periods: []models.PeakPeriod{{Name: "坏", Start: "99:99", End: "10:00"}}}
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/preview", body)
-	PreviewPeakTerms(c)
-
-	var env struct {
-		Code int `json:"code"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != 400 {
-		t.Fatalf("非法条款应返回 400，实得 %d", env.Code)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// 节假日同步
-// ---------------------------------------------------------------------------
 
 func TestSyncPeakHolidaysHandler(t *testing.T) {
 	setupPeakHandlerDB(t)
 	offlineHolidays(t)
-
-	// 内置数据覆盖 2024-2026，因此该年份即使离线也应同步成功
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/holidays/sync?year=2026", nil)
-	SyncPeakHolidays(c)
-
-	var env struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Year     int                 `json:"year"`
-			Count    int                 `json:"count"`
-			Source   string              `json:"source"`
-			Calendar models.PeakCalendar `json:"calendar"`
-		} `json:"data"`
+	var data syncResult
+	msg := checkAPI(t, SyncPeakHolidays, http.MethodPost, syncPath+"?year=2026", nil, 200, &data)
+	checkHandlerValue(t, "消息", msg, "synced")
+	checkHandlerValue(t, "年份", data.Year, 2026)
+	if data.Count == 0 || !strings.HasPrefix(data.Source, "bundled:") {
+		t.Fatalf("应同步内置数据：%+v", data)
 	}
-	decodeEnvelope(t, w, &env)
-
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d：%s", env.Code, w.Body.String())
-	}
-	if env.Message != "synced" {
-		t.Fatalf("消息应为 synced，实得 %q", env.Message)
-	}
-	if env.Data.Year != 2026 || env.Data.Count == 0 {
-		t.Fatalf("同步结果不符：%+v", env.Data)
-	}
-	// 数据源强制指向必然失败的地址，来源必然是内置那份；
-	// 也顺带钉住"同步的是日历本身"而不是别的载荷
-	if !strings.HasPrefix(env.Data.Source, "bundled:") {
-		t.Fatalf("来源应为内置数据，实得 %q", env.Data.Source)
-	}
-	// 调休日必须在结果里
-	if env.Data.Calendar.DateOverrides["2026-10-10"] != models.DateOverrideWork {
-		t.Fatalf("调休日未写入：%v", env.Data.Calendar.DateOverrides)
-	}
-
-	// 同步结果要立刻对热路径可见（写入时缓存已失效）
-	saved := service.GetPeakCalendar(context.Background())
-	if saved.DateOverrides["2026-10-10"] != models.DateOverrideWork {
-		t.Fatalf("同步后日历缓存未失效：%+v", saved.DateOverrides)
+	for _, cal := range []models.PeakCalendar{data.Calendar, service.GetPeakCalendar(t.Context())} {
+		checkHandlerValue(t, "调休日", cal.DateOverrides["2026-10-10"], models.DateOverrideWork)
 	}
 }
 
-// 不传年份时按当前年份同步——这个分支此前没有覆盖，
-// 而它正是前端"一键同步今年"按钮走的那条路。
 func TestSyncPeakHolidaysHandlerDefaultYear(t *testing.T) {
 	setupPeakHandlerDB(t)
 
-	// 假数据源按请求的年份回数据：既不依赖内置数据覆盖到哪一年，
-	// 也不用联网
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
 		year := strings.TrimSuffix(filepath.Base(r.URL.Path), ".json")
 		_, _ = w.Write([]byte(`{"year":` + year + `,"days":[{"date":"` + year + `-01-01","name":"元旦","isOffDay":true}]}`))
-	}))
-	defer srv.Close()
+	})
 
 	prev := service.HolidaySourceURLs
 	service.HolidaySourceURLs = []string{srv.URL + "/%d.json"}
 	t.Cleanup(func() { service.HolidaySourceURLs = prev })
 
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/holidays/sync", nil)
-	SyncPeakHolidays(c)
-
-	var env struct {
-		Code int `json:"code"`
-		Data struct {
-			Year   int    `json:"year"`
-			Count  int    `json:"count"`
-			Source string `json:"source"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	if env.Code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d：%s", env.Code, w.Body.String())
-	}
-	if env.Data.Year != time.Now().Year() {
-		t.Fatalf("不传年份时应同步当前年份，实得 %d", env.Data.Year)
-	}
-	if env.Data.Count != 1 {
-		t.Fatalf("应写入 1 条覆盖，实得 %d", env.Data.Count)
-	}
-}
-
-func TestSyncPeakHolidaysHandlerInvalidYear(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	for _, year := range []string{"1999", "2101", "abc"} {
-		c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/holidays/sync?year="+year, nil)
-		SyncPeakHolidays(c)
-
-		var env struct {
-			Code int `json:"code"`
-		}
-		decodeEnvelope(t, w, &env)
-		if env.Code != 400 {
-			t.Fatalf("year=%s 应被拒绝，实得业务码 %d", year, env.Code)
-		}
-	}
+	var data syncResult
+	checkAPI(t, SyncPeakHolidays, http.MethodPost, syncPath, nil, 200, &data)
+	checkHandlerValue(t, "默认年份", data.Year, time.Now().Year())
+	checkHandlerValue(t, "覆盖数", data.Count, 1)
 }
 
 func TestSyncPeakHolidaysHandlerUpstreamFailure(t *testing.T) {
 	setupPeakHandlerDB(t)
-
-	// 把远端指向必然失败的地址，并请求一个未内置的年份 →
-	// 远端与内置都不可用，应返回 502（失败源自外部数据源，非本服务内部错误）
-	prev := service.HolidaySourceURLs
-	service.HolidaySourceURLs = []string{"http://127.0.0.1:1/%d.json"}
-	t.Cleanup(func() { service.HolidaySourceURLs = prev })
-
-	c, w := jsonCtx(t, http.MethodPost, "/api/peak-calendar/holidays/sync?year=2020", nil)
-	SyncPeakHolidays(c)
-
-	if w.Code != http.StatusBadGateway {
-		t.Fatalf("外部数据源失败应返回 502，实得 %d：%s", w.Code, w.Body.String())
-	}
-	if !strings.Contains(w.Body.String(), "Failed to sync holidays") {
-		t.Fatalf("错误信息不符：%s", w.Body.String())
+	offlineHolidays(t)
+	msg := checkAPI(t, SyncPeakHolidays, http.MethodPost, syncPath+"?year=2020", nil, 502, nil)
+	if !strings.Contains(msg, "Failed to sync holidays") {
+		t.Fatal(msg)
 	}
 }
 
-// 配置写入后必须让缓存失效，否则界面改完要等 TTL 过期才生效。
 func TestUpdateConfigByKeyInvalidatesPeakCache(t *testing.T) {
 	setupPeakHandlerDB(t)
-
-	// 先读一次把默认值灌进缓存
-	c0, _ := jsonCtx(t, http.MethodGet, "/api/peak-calendar", nil)
-	GetPeakCalendar(c0)
-
-	// 通过通用 config 端点写入日历
+	checkAPI(t, GetPeakCalendar, http.MethodGet, calendarPath, nil, 200, nil)
 	cfg := models.DefaultPeakCalendar()
 	cfg.Timezone = "UTC"
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPut, "/api/config/"+models.KeyPeakCalendar,
-		strings.NewReader(`{"value":`+string(mustJSONString(t, string(raw)))+`}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-	withPathParam(c, "key", models.KeyPeakCalendar)
-	UpdateConfigByKey(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("写入配置失败：%d %s", w.Code, w.Body.String())
-	}
-
-	// 缓存应已失效，紧接着读取必须拿到新值
-	got := service.GetPeakCalendar(context.Background())
-	if got.Timezone != "UTC" {
-		t.Fatalf("配置写入后缓存未失效，新值要等 TTL 才生效：%+v", got)
-	}
+	req := jsonRequest(t, http.MethodPut, "/api/config/"+models.KeyPeakCalendar, gin.H{"value": string(marshalJSON(t, cfg))})
+	w := callHandler(UpdateConfigByKey, req, gin.Param{Key: "key", Value: models.KeyPeakCalendar})
+	checkEnvelope(t, req.RequestURI, w, 200, 200, nil)
+	checkHandlerValue(t, "缓存失效", service.GetPeakCalendar(t.Context()).Timezone, "UTC")
 }
 
-func mustJSONString(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := json.Marshal(s)
-	if err != nil {
-		t.Fatalf("marshal string: %v", err)
-	}
-	return b
-}
-
-// ---------------------------------------------------------------------------
-// 条款随「模型 × 上游」关联走
-// ---------------------------------------------------------------------------
-
-// peakBody 造一份关联请求体；peak 为 nil 时整个字段缺席（= 没配峰谷）。
-func peakBody(providerModel string, peak map[string]any) map[string]any {
-	body := map[string]any{
-		"model_id":         1,
-		"provider_id":      2,
-		"provider_name":    providerModel,
-		"weight":           1,
-		"input_price":      1.0,
-		"cache_read_price": 0.1,
-		"output_price":     2.0,
-	}
-	if peak != nil {
-		body["peak"] = peak
-	}
-	return body
-}
-
-func TestCreateModelProviderKeepsPeakTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	body := peakBody("gpt-4o", map[string]any{
-		"enabled": true,
-		"periods": []map[string]any{
-			{"name": "夜间", "start": "00:30", "end": "08:30", "multiplier": 0.25},
+func associationPeakBody(providerModel string, multiplier float64) map[string]any {
+	return map[string]any{
+		"model_id": 1, "provider_id": 2, "provider_name": providerModel, "weight": 1,
+		"peak": map[string]any{
+			"enabled": true,
+			"periods": []map[string]any{
+				{"name": "夜间", "start": "00:30", "end": "08:30", "multiplier": multiplier},
+			},
 		},
-	})
-	c, w := jsonCtx(t, http.MethodPost, "/api/model-providers", body)
-	CreateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("创建应成功，实得 %d：%s", w.Code, w.Body.String())
 	}
+}
 
-	// 条款要落在这一条关联自己的行上，而不是某个全局配置里
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("provider_model = ?", "gpt-4o").First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
+func requireAssociationPeak(t *testing.T, row models.ModelWithProvider, providerModel string, multiplier float64) {
+	t.Helper()
+	if row.ProviderModel != providerModel {
+		t.Fatalf("关联 %d 的上游模型名为 %q，期望 %q", row.ID, row.ProviderModel, providerModel)
 	}
 	if row.Peak == nil || !row.Peak.Enabled || len(row.Peak.Periods) != 1 {
-		t.Fatalf("条款未随关联落库：%+v", row.Peak)
+		t.Fatalf("关联 %d 的峰谷条款不符：%+v", row.ID, row.Peak)
 	}
-	if row.Peak.Periods[0].Multiplier != 0.25 {
-		t.Fatalf("乘数不符：%+v", row.Peak.Periods[0])
-	}
-}
-
-func TestUpdateModelProviderKeepsPeakTerms(t *testing.T) {
-	setupPeakHandlerDB(t)
-
-	seed := models.ModelWithProvider{ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o"}
-	if err := models.DB.Create(&seed).Error; err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	body := peakBody("gpt-4o", map[string]any{
-		"enabled": true,
-		"periods": []map[string]any{
-			{"name": "峰时", "start": "09:00", "end": "18:00", "multiplier": 1.5},
-		},
-	})
-	c, w := jsonCtx(t, http.MethodPut, "/api/model-providers/"+strconv.FormatUint(uint64(seed.ID), 10), body)
-	withPathParam(c, "id", strconv.FormatUint(uint64(seed.ID), 10))
-	UpdateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("更新应成功，实得 %d：%s", w.Code, w.Body.String())
-	}
-
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("id = ?", seed.ID).First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
-	}
-	if row.Peak == nil || len(row.Peak.Periods) != 1 || row.Peak.Periods[0].Multiplier != 1.5 {
-		t.Fatalf("条款未随更新落库：%+v", row.Peak)
+	period := row.Peak.Periods[0]
+	if period.Name != "夜间" || period.Start != "00:30" || period.End != "08:30" || period.Multiplier != multiplier {
+		t.Fatalf("关联 %d 的峰谷时段不符：%+v", row.ID, period)
 	}
 }
 
-// 关掉峰谷（请求体不带 peak）之后，旧条款必须从库里消失。
-//
-// 这条钉的是一个真实的陷阱：GORM 的结构体更新跳过零值，而"没配峰谷"
-// 正好就是一个 nil 指针，于是它会被整条跳过——条款会留在行上，
-// 用户下次打开开关时拿回一份早已作废的陈年配置。
-func TestUpdateModelProviderClearsPeakTerms(t *testing.T) {
+func TestModelProviderRejectsInvalidPeakTerms(t *testing.T) {
 	setupPeakHandlerDB(t)
+	seed := createAssociation(t, associationPeakBody("original", 0.25))
+	for _, tc := range []struct {
+		name       string
+		enabled    bool
+		start, end string
+		days       []int
+	}{
+		{"invalid start", true, "25:00", "08:00", nil},
+		{"invalid end", true, "08:00", "24:01", nil},
+		{"same time", true, "08:00", "08:00", nil},
+		{"invalid weekday", true, "08:00", "20:00", []int{7}},
+		{"disabled", false, "08:00", "08:00", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			terms := models.PeakTerms{Enabled: tc.enabled, Periods: []models.PeakPeriod{
+				{Start: tc.start, End: tc.end, Days: tc.days, Multiplier: 2},
+			}}
+			fields := map[string]any{"model_id": 1, "provider_id": 2, "provider_name": "changed", "weight": 7, "peak": terms}
+			checkAPI(t, PreviewPeakTerms, http.MethodPost, previewPath, terms, 400, nil)
+			t.Run("POST", func(t *testing.T) {
+				postAssociation(t, fields, 400, nil)
+				var count int64
+				requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Count(&count).Error)
+				if count != 1 {
+					t.Fatalf("拒绝创建后应只有原关联，实得 %d 条", count)
+				}
+			})
+			t.Run("PUT", func(t *testing.T) {
+				row := updateAssociation(t, seed.ID, fields, 400)
+				requireAssociationPeak(t, row, "original", 0.25)
+				if row.Weight != 1 {
+					t.Fatalf("拒绝更新后权重变为 %d", row.Weight)
+				}
+			})
+		})
+	}
+}
 
-	terms := models.PeakTerms{
-		Enabled: true,
-		Periods: []models.PeakPeriod{{Name: "夜间", Start: "00:30", End: "08:30", Multiplier: 0.25}},
-	}
-	seed := models.ModelWithProvider{
-		ModelID: 1, ProviderID: 2, ProviderModel: "gpt-4o", Peak: &terms,
-	}
-	if err := models.DB.Create(&seed).Error; err != nil {
-		t.Fatalf("seed: %v", err)
+func TestModelProviderPeakReplacement(t *testing.T) {
+	setupPeakHandlerDB(t)
+	created := createAssociation(t, map[string]any{"model_id": 1, "provider_id": 2, "provider_name": "plain", "peak": nil})
+	if storedAssociation(t, created.ID).Peak != nil {
+		t.Fatal("创建时 peak 为 null 不应生成条款")
 	}
 
-	c, w := jsonCtx(t, http.MethodPut, "/api/model-providers/"+strconv.FormatUint(uint64(seed.ID), 10),
-		peakBody("gpt-4o", nil))
-	withPathParam(c, "id", strconv.FormatUint(uint64(seed.ID), 10))
-	UpdateModelProvider(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("更新应成功，实得 %d：%s", w.Code, w.Body.String())
-	}
-
-	row, err := gorm.G[models.ModelWithProvider](models.DB).
-		Where("id = ?", seed.ID).First(context.Background())
-	if err != nil {
-		t.Fatalf("读回关联：%v", err)
-	}
-	if row.Peak != nil {
-		t.Fatalf("请求未带 peak 时旧条款应被清掉，实得 %+v", row.Peak)
+	overnight := models.PeakTerms{Enabled: true, Periods: []models.PeakPeriod{
+		{Start: "22:00", End: "06:00", Multiplier: 0.5},
+	}}
+	created = createAssociation(t, associationPeakBody("gpt-4o", 0.25))
+	requireAssociationPeak(t, storedAssociation(t, created.ID), "gpt-4o", 0.25)
+	row := updateAssociation(t, created.ID, associationPeakBody("gpt-4o-mini", 1.5), http.StatusOK)
+	requireAssociationPeak(t, row, "gpt-4o-mini", 1.5)
+	for _, fields := range []map[string]any{{"weight": 1}, {"peak": nil}} {
+		weight := row.Weight
+		row = updateAssociation(t, created.ID, map[string]any{"peak": overnight}, http.StatusOK)
+		checkHandlerValue(t, "跨夜条款", row.Peak, &overnight)
+		checkHandlerValue(t, "省略权重", row.Weight, weight)
+		row = updateAssociation(t, created.ID, fields, http.StatusOK)
+		if row.Peak != nil {
+			t.Fatalf("更新 %v 后仍保留旧条款：%+v", fields, row.Peak)
+		}
 	}
 }

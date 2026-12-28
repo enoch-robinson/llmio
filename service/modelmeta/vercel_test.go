@@ -1,11 +1,9 @@
 package modelmeta
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestVercelFetchAndParse(t *testing.T) {
@@ -88,98 +86,48 @@ func TestVercelFetchAndParse(t *testing.T) {
 			}
 		]
 	}`)
-	doer := &stubDoer{body: payload}
-	cat, err := newVercelSource(doer).Fetch(context.Background())
-	if err != nil {
-		t.Fatalf("Fetch: %v", err)
-	}
-	if doer.gotURL != vercelURL {
-		t.Errorf("请求 URL = %q，期望 %q", doer.gotURL, vercelURL)
-	}
-	if doer.gotAccept != "application/json" {
-		t.Errorf("Accept = %q，期望 application/json", doer.gotAccept)
-	}
-	if got := doer.gotHeaders.Get("Authorization"); got != "" {
-		t.Errorf("不该带 Authorization，得到 %q", got)
-	}
-	if cat.EntryCount != 9 {
-		t.Fatalf("EntryCount = %d，期望 9（跳过 embedding）", cat.EntryCount)
-	}
+	cat := fetchSample(t, SourceVercel, payload, vercelURL, fetchTimeout, 9)
 	if _, ok := cat.lower["vercel"]["acme/embedding"]; ok {
 		t.Error("非 language 条目不该进入索引")
 	}
 
 	chat := entryOf(t, cat, SourceVercel, "acme/chat")
-	if chat.ProviderName != "Vercel AI Gateway" {
-		t.Errorf("ProviderName = %q", chat.ProviderName)
-	}
-	if got := floatValue(t, chat.InputPrice); got != 3 {
-		t.Errorf("InputPrice = %v，期望 3", got)
-	}
-	if got := floatValue(t, chat.OutputPrice); got != 15 {
-		t.Errorf("OutputPrice = %v，期望 15", got)
-	}
+	check(t, "chat.ProviderName", chat.ProviderName, "Vercel AI Gateway")
+	checkPtr(t, "chat.InputPrice", chat.InputPrice, new(3.0))
+	checkPtr(t, "chat.OutputPrice", chat.OutputPrice, new(15.0))
 	// 缓存写是附加费用，不能混进 cache_read。
-	if got := floatValue(t, chat.CacheReadPrice); got != 0.3 {
-		t.Errorf("CacheReadPrice = %v，期望 0.3", got)
-	}
-	if !boolValue(t, chat.ToolCall) || !boolValue(t, chat.StructuredOutput) || !boolValue(t, chat.Image) {
-		t.Error("acme/chat 的能力应全部为 true")
-	}
-	if chat.ContextLimit != 128000 || chat.OutputLimit != 4096 {
-		t.Errorf("limits = (%d, %d)", chat.ContextLimit, chat.OutputLimit)
-	}
-	if chat.Currency != CurrencyUSD {
-		t.Errorf("Currency = %q", chat.Currency)
-	}
-	if chat.PriceReferenceOnly {
-		t.Error("普通计费不该标为仅参考")
-	}
+	checkPtr(t, "chat.CacheReadPrice", chat.CacheReadPrice, new(0.3))
+	checkPtr(t, "chat.ToolCall", chat.ToolCall, new(true))
+	checkPtr(t, "chat.StructuredOutput", chat.StructuredOutput, new(true))
+	checkPtr(t, "chat.Image", chat.Image, new(true))
+	check(t, "chat.ContextLimit", chat.ContextLimit, 128000)
+	check(t, "chat.OutputLimit", chat.OutputLimit, 4096)
+	check(t, "chat.Currency", chat.Currency, CurrencyUSD)
+	check(t, "chat.PriceReferenceOnly", chat.PriceReferenceOnly, false)
 
 	free := entryOf(t, cat, SourceVercel, "acme/free")
-	if free.InputPrice == nil || *free.InputPrice != 0 || free.OutputPrice == nil || *free.OutputPrice != 0 {
-		t.Error("显式 0 价应保留为 0")
-	}
-	if free.CacheReadPrice != nil {
-		t.Errorf("缺失的 cache_read 应为 nil，得到 %v", *free.CacheReadPrice)
-	}
-	if free.PriceReferenceOnly {
-		t.Error("精确渠道免费 0 应可用")
-	}
-	if free.ToolCall == nil || *free.ToolCall {
-		t.Error("supported_parameters 为空数组时 ToolCall 应为非 nil 的 false")
-	}
-	if free.StructuredOutput == nil || *free.StructuredOutput {
-		t.Error("supported_parameters 为空数组时 StructuredOutput 应为非 nil 的 false")
-	}
-	if free.Image == nil || *free.Image {
-		t.Error("modalities.input 不含 image 时 Image 应为非 nil 的 false")
-	}
+	checkPtr(t, "free.InputPrice", free.InputPrice, new(0.0))
+	checkPtr(t, "free.OutputPrice", free.OutputPrice, new(0.0))
+	checkPtr(t, "free.CacheReadPrice", free.CacheReadPrice, nil)
+	check(t, "free.PriceReferenceOnly", free.PriceReferenceOnly, false)
+	checkPtr(t, "free.ToolCall", free.ToolCall, new(false))
+	checkPtr(t, "free.StructuredOutput", free.StructuredOutput, new(false))
+	checkPtr(t, "free.Image", free.Image, new(false))
 
 	missing := entryOf(t, cat, SourceVercel, "acme/missing")
-	if missing.InputPrice != nil || missing.OutputPrice != nil || missing.CacheReadPrice != nil {
-		t.Error("缺失价格必须都是 nil")
-	}
-	if missing.ToolCall != nil || missing.StructuredOutput != nil {
-		t.Error("缺失的 supported_parameters 必须保持 nil")
-	}
-	if missing.Image == nil || *missing.Image {
-		t.Error("modalities.input 存在但不含 image 时 Image 应为非 nil 的 false")
-	}
-	if missing.PriceReferenceOnly {
-		t.Error("单纯缺字段不该标为仅参考")
-	}
+	checkPtr(t, "missing.InputPrice", missing.InputPrice, nil)
+	checkPtr(t, "missing.OutputPrice", missing.OutputPrice, nil)
+	checkPtr(t, "missing.CacheReadPrice", missing.CacheReadPrice, nil)
+	checkPtr(t, "missing.ToolCall", missing.ToolCall, nil)
+	checkPtr(t, "missing.StructuredOutput", missing.StructuredOutput, nil)
+	checkPtr(t, "missing.Image", missing.Image, new(false))
+	check(t, "missing.PriceReferenceOnly", missing.PriceReferenceOnly, false)
 
 	dynamic := entryOf(t, cat, SourceVercel, "acme/dynamic")
-	if dynamic.InputPrice != nil || dynamic.CacheReadPrice != nil {
-		t.Error("-1 与非法价格应为 nil，不猜价")
-	}
-	if got := floatValue(t, dynamic.OutputPrice); got != 1 {
-		t.Errorf("OutputPrice = %v，期望 1", got)
-	}
-	if !dynamic.PriceReferenceOnly {
-		t.Error("动态/无效价格应标为仅参考")
-	}
+	checkPtr(t, "dynamic.InputPrice", dynamic.InputPrice, nil)
+	checkPtr(t, "dynamic.CacheReadPrice", dynamic.CacheReadPrice, nil)
+	checkPtr(t, "dynamic.OutputPrice", dynamic.OutputPrice, new(1.0))
+	check(t, "dynamic.PriceReferenceOnly", dynamic.PriceReferenceOnly, true)
 
 	for _, id := range []string{"acme/tiered", "acme/regional", "acme/overrides"} {
 		if !entryOf(t, cat, SourceVercel, id).PriceReferenceOnly {
@@ -191,12 +139,9 @@ func TestVercelFetchAndParse(t *testing.T) {
 	}
 
 	extreme := entryOf(t, cat, SourceVercel, "acme/extreme")
-	if extreme.InputPrice != nil || extreme.OutputPrice != nil {
-		t.Error("溢出成 Inf 或小到变 0 的价格必须为 nil，不能输出非法金额或伪免费")
-	}
-	if !extreme.PriceReferenceOnly {
-		t.Error("非法折算价格应标为仅参考")
-	}
+	checkPtr(t, "extreme.InputPrice", extreme.InputPrice, nil)
+	checkPtr(t, "extreme.OutputPrice", extreme.OutputPrice, nil)
+	check(t, "extreme.PriceReferenceOnly", extreme.PriceReferenceOnly, true)
 }
 
 func TestVercelRegionalZeroStillReferenceOnly(t *testing.T) {
@@ -204,7 +149,7 @@ func TestVercelRegionalZeroStillReferenceOnly(t *testing.T) {
 		"id":"acme/regional-zero","type":"language",
 		"pricing":{"input":"0.000001","output":"0.000002","regional":{"us":{"price":"0"}}}
 	}]}`)
-	cat, err := newVercelSource(&stubDoer{body: payload}).Fetch(context.Background())
+	cat, err := (remoteSource{SourceVercel, &stubDoer{body: payload}}).Fetch(t.Context())
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -214,25 +159,11 @@ func TestVercelRegionalZeroStillReferenceOnly(t *testing.T) {
 }
 
 func TestVercelRefreshEmptyEntriesKeepsOldCache(t *testing.T) {
-	src := newVercelSource(&stubDoer{body: []byte(`{"data":[{"id":"e","type":"embedding"}]}`)})
 	old := NewCatalog(SourceVercel, testFetchedAt, []Entry{{
 		Source: SourceVercel, Provider: SourceVercel, ProviderName: "Vercel AI Gateway",
 		Model: "acme/old", Currency: CurrencyUSD,
 	}}, map[string]ProviderInfo{SourceVercel: {API: vercelAPIBaseURL}})
-	m := NewManager(src)
-	m.now = func() time.Time { return testFetchedAt }
-	m.SetCatalog(old)
-
-	cat, err := m.Refresh(context.Background(), SourceVercel)
-	if err == nil {
-		t.Fatal("全是非语言/坏条目时应报错")
-	}
-	if cat != old {
-		t.Error("抓取失败应保留旧缓存")
-	}
-	if got, err := m.Catalog(context.Background(), SourceVercel); err != nil || got != old {
-		t.Errorf("Catalog = (%v, %v)，期望旧缓存仍在", got, err)
-	}
+	checkFailedRefresh(t, old, []byte(`{"data":[{"id":"e","type":"embedding"}]}`), nil)
 }
 
 func TestVercelFullIDOnly(t *testing.T) {
@@ -254,34 +185,16 @@ func TestVercelFullIDOnly(t *testing.T) {
 }
 
 func TestVercelFetchErrors(t *testing.T) {
-	t.Run("状态码不是 200", func(t *testing.T) {
-		if _, err := newVercelSource(&stubDoer{status: 500, body: []byte(`{"data":[]}`)}).Fetch(context.Background()); err == nil {
-			t.Fatal("期望报错")
-		}
-	})
-	t.Run("空载荷", func(t *testing.T) {
-		if _, err := newVercelSource(&stubDoer{body: []byte(`{"data":[]}`)}).Fetch(context.Background()); err == nil {
-			t.Fatal("期望报错")
-		}
-	})
+	checkFetchErrors(t, SourceVercel, 500, emptyData, "not json", errors.New("boom"))
 	t.Run("全是非语言或坏条目", func(t *testing.T) {
 		for _, body := range []string{
 			`{"data":[{"id":"e","type":"embedding"}]}`,
 			`{"data":[123]}`,
 		} {
-			if _, err := newVercelSource(&stubDoer{body: []byte(body)}).Fetch(context.Background()); err == nil {
+			src := remoteSource{SourceVercel, &stubDoer{body: []byte(body)}}
+			if _, err := src.Fetch(t.Context()); err == nil {
 				t.Errorf("body=%s 期望报错", body)
 			}
-		}
-	})
-	t.Run("不是合法 JSON", func(t *testing.T) {
-		if _, err := newVercelSource(&stubDoer{body: []byte(`not json`)}).Fetch(context.Background()); err == nil {
-			t.Fatal("期望报错")
-		}
-	})
-	t.Run("网络错误", func(t *testing.T) {
-		if _, err := newVercelSource(&stubDoer{err: errors.New("boom")}).Fetch(context.Background()); err == nil {
-			t.Fatal("期望报错")
 		}
 	})
 }

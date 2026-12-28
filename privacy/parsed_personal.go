@@ -187,7 +187,19 @@ func parsedPAN(s string) bool {
 			return false
 		}
 	}
-	return strings.Count(s, s[:1]) != len(s) && luhn(s)
+	// Luhn checksum on the normalized digits.
+	sum := 0
+	for i := range len(s) {
+		v := int(s[i] - '0')
+		if (len(s)-i)%2 == 0 {
+			v *= 2
+			if v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+	}
+	return sum%10 == 0 && strings.Count(s, s[:1]) != len(s)
 }
 
 func parsedPhone(s string) bool {
@@ -219,9 +231,8 @@ func parsedCNIdentity(s string) bool {
 		return false
 	}
 	sum := 0
-	for i, weight := range [...]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2} {
-		sum += int(s[i]-'0') * weight
+	for i, w := range [...]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2} {
+		sum += int(s[i]-'0') * w
 	}
-	check := "10X98765432"[sum%11]
-	return s[17] == check || check == 'X' && s[17] == 'x'
+	return strings.EqualFold(s[17:], "10X98765432"[sum%11:sum%11+1])
 }

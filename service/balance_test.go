@@ -1,12 +1,13 @@
 package service
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"gorm.io/gorm"
 )
@@ -24,22 +26,19 @@ const balanceTestBody = `{"model":"test-model","messages":[{"role":"user","conte
 // BalanceChat 的失败尝试异步落库，关闭临时库前必须等写入器排空。
 func setupBalanceTestDB(t *testing.T) {
 	t.Helper()
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "llmio.db"))
-	// 路由解析缓存是包级的，跨测试会命中上个库的候选（指向已关闭的假上游），先清掉
+	setupServiceDB(t, &models.Config{}, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{},
+		&models.ChatLog{}, &models.ChatIO{}, &models.PrivacyEvent{})
 	InvalidateModelRouteCache()
 	t.Cleanup(InvalidateModelRouteCache)
+	InvalidateSelfHealPolicy()
+	t.Cleanup(InvalidateSelfHealPolicy)
+	failed := LogWriteFailures()
 	t.Cleanup(func() {
-		if models.DB == nil {
-			return
+		if err := flushTestLogs(context.Background()); err != nil {
+			t.Error(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := FlushLogWriter(ctx); err != nil {
-			t.Errorf("等待重试日志落库: %v", err)
-		}
-		// Windows 下文件被占用会导致 TempDir 清理失败，必须先关连接
-		if sqlDB, err := models.DB.DB(); err == nil {
-			_ = sqlDB.Close()
+		if n := LogWriteFailures() - failed; n != 0 {
+			t.Errorf("日志落库失败 %d 条", n)
 		}
 	})
 }
@@ -89,12 +88,8 @@ func balanceTestMeta(primaryBaseURL, backupBaseURL string) ProvidersWithMeta {
 
 func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, uint, context.CancelCauseFunc, error) {
 	t.Helper()
-	before := Before{
-		Model:     "test-model",
-		Stream:    false,
-		SessionID: "session-for-test",
-		raw:       []byte(balanceTestBody),
-	}
+	before := relayInput()
+	before.SessionID = "session-for-test"
 	return BalanceChat(context.Background(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{
 		Header:    http.Header{},
 		RemoteIP:  "127.0.0.1",
@@ -102,117 +97,178 @@ func runBalanceChat(t *testing.T, meta ProvidersWithMeta) (*http.Response, *mode
 	}, NewBridgeNotes())
 }
 
-// 备用关联不参与日常轮询：主关联健康时必须只打主关联，备用上游一次都不能被碰。
-func TestBalanceChatSkipsBackupWhenPrimaryHealthy(t *testing.T) {
-	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-
-	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
-	if err != nil {
-		t.Fatalf("BalanceChat() unexpected error: %v", err)
+func tryChat(t *testing.T, ctx context.Context, style string, before Before, meta ProvidersWithMeta) (*http.Response, *models.ChatLog, error) {
+	t.Helper()
+	res, log, id, cancel, err := BalanceChat(ctx, time.Now(), style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	if err == nil {
+		t.Cleanup(func() {
+			res.Body.Close()
+			cancel(nil)
+			AbandonLog(id)
+		})
 	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	if log.ProviderName != "primary-provider" {
-		t.Fatalf("命中 provider = %q, want primary-provider", log.ProviderName)
-	}
-	if log.Backup {
-		t.Errorf("log.Backup = true, want false（主关联服务时日志不应标记为备用）")
-	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
-	}
-	if got := atomic.LoadInt32(backupCalls); got != 0 {
-		t.Errorf("备用上游调用次数 = %d, want 0（主关联健康时备用不该被触碰）", got)
-	}
+	return res, log, err
 }
 
-// 主关联全部失败出局后由备用接管，并正常拿到 200。
-func TestBalanceChatFallsBackAfterPrimaryExhausted(t *testing.T) {
-	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
-	backup, backupCalls := newUpstream(t, http.StatusOK, `{"ok":true}`)
-
-	res, log, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
-	if err != nil {
-		t.Fatalf("期望降级到备用后成功，实际 error: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
+func chatOK(t *testing.T, style string, before Before, meta ProvidersWithMeta) (*http.Response, *models.ChatLog) {
+	t.Helper()
+	res, log, err := tryChat(t, t.Context(), style, before, meta)
+	requireNoError(t, err)
 	if res.StatusCode != http.StatusOK {
-		t.Errorf("StatusCode = %d, want 200", res.StatusCode)
+		t.Fatalf("status=%d, want 200", res.StatusCode)
 	}
-	if log.ProviderName != "backup-provider" || log.ProviderModel != "backup-model" {
-		t.Fatalf("命中 = %s/%s, want backup-provider/backup-model", log.ProviderName, log.ProviderModel)
-	}
-	if !log.Backup {
-		t.Error("log.Backup = false, want true（走备用关联的请求必须在日志里标出来，否则日志页看不出降级）")
-	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
-	}
-	if got := atomic.LoadInt32(backupCalls); got != 1 {
-		t.Errorf("备用上游调用次数 = %d, want 1", got)
-	}
+	return res, log
 }
 
-// 连备用也挂掉时，错误信息必须标明已经用过备用，
-// 否则和「主关联本身就不够用」完全无从区分。
-func TestBalanceChatReportsBackupExhausted(t *testing.T) {
-	setupBalanceTestDB(t)
-
-	primary, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"primary boom"}`)
-	backup, _ := newUpstream(t, http.StatusInternalServerError, `{"error":"backup boom"}`)
-
-	_, _, _, _, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+func chatFailureForTest(t *testing.T, ctx context.Context, before Before, meta ProvidersWithMeta) error {
+	t.Helper()
+	_, _, err := tryChat(t, ctx, consts.StyleOpenAI, before, meta)
 	if err == nil {
-		t.Fatal("主备全挂时应返回 error")
+		t.Fatal("expected failure")
 	}
-	if !strings.Contains(err.Error(), "backup providers exhausted") {
-		t.Fatalf("error = %q, 期望包含 \"backup providers exhausted\"", err.Error())
-	}
-	if !strings.Contains(err.Error(), "backup boom") {
-		t.Fatalf("error = %q, 期望保留最后一轮的真实原因 \"backup boom\"", err.Error())
-	}
+	return err
 }
 
-// 没配备用关联时行为与改动前一致：主关联耗尽即失败，且错误信息不带降级标记。
-func TestBalanceChatWithoutBackupKeepsLegacyBehavior(t *testing.T) {
+func TestBalanceChatPoolWeights(t *testing.T) {
 	setupBalanceTestDB(t)
-
-	primary, primaryCalls := newUpstream(t, http.StatusInternalServerError, `{"error":"boom"}`)
-
-	meta := balanceTestMeta(primary.URL, "")
-	meta.BackupWeightItems = map[uint]int{}
-	delete(meta.ModelWithProviderMap, 102)
-
-	_, _, _, _, err := runBalanceChat(t, meta)
-	if err == nil {
-		t.Fatal("无备用关联且主关联失败时应返回 error")
+	type route struct {
+		weight, status int
+		calls          int32
 	}
-	if strings.Contains(err.Error(), "backup providers exhausted") {
-		t.Fatalf("error = %q, 未配备用时不应出现降级标记", err.Error())
+	cases := []struct {
+		name            string
+		primary, backup route
+		winner          string
+		mixedBody       string
+	}{
+		{"healthy primary", route{1, 200, 1}, route{1, 200, 0}, "primary", ""},
+		{"fallback", route{1, 500, 1}, route{1, 200, 1}, "backup", ""},
+		{"both exhausted", route{1, 500, 1}, route{1, 500, 1}, "", ""},
+		{"no backup", route{1, 500, 1}, route{}, "", ""},
+		{"zero primary", route{0, 200, 0}, route{1, 200, 1}, "backup", ""},
+		{"negative primary", route{-2, 200, 0}, route{1, 200, 1}, "backup", ""},
+		{"invalid backup", route{1, 500, 1}, route{0, 200, 0}, "", ""},
+		{"no candidates", route{0, 200, 0}, route{-1, 200, 0}, "", ""},
+		{"rate limit", route{1, 429, 3}, route{1, 200, 0}, "", ""},
+		{"mixed explicit rejection", route{1, 503, 1}, route{1, 200, 1}, "backup", `{"error":"busy"}`},
+		{"mixed possible output", route{1, 503, 1}, route{1, 200, 0}, "", `{"error":"busy","usage":{}}`},
+		{"mixed ambiguous rate limit", route{1, 429, 1}, route{1, 200, 0}, "", "partial output"},
 	}
-	if got := atomic.LoadInt32(primaryCalls); got != 1 {
-		t.Errorf("主上游调用次数 = %d, want 1", got)
+	for _, strategy := range []string{consts.BalancerLottery, consts.BalancerRotor} {
+		for _, tc := range cases {
+			t.Run(strategy+"/"+tc.name, func(t *testing.T) {
+				primary, primaryCalls := newUpstream(t, tc.primary.status, cmp.Or(tc.mixedBody, "primary response"))
+				backup, backupCalls := newUpstream(t, tc.backup.status, "backup response")
+				meta := balanceTestMeta(primary.URL, backup.URL)
+				meta.Strategy, meta.mixed = strategy, tc.mixedBody != ""
+				meta.WeightItems[101], meta.BackupWeightItems[102] = tc.primary.weight, tc.backup.weight
+				if tc.backup.status == 0 {
+					meta.BackupWeightItems = nil
+					delete(meta.ModelWithProviderMap, 102)
+				}
+				res, log, err := tryChat(t, t.Context(), consts.StyleOpenAI, relayInput(), meta)
+				if got, alt := atomic.LoadInt32(primaryCalls), atomic.LoadInt32(backupCalls); got != tc.primary.calls || alt != tc.backup.calls {
+					t.Fatalf("calls=%d/%d want=%d/%d, err=%v", got, alt, tc.primary.calls, tc.backup.calls, err)
+				}
+				if tc.winner == "" {
+					if err == nil || strings.Contains(err.Error(), "backup providers exhausted") != (tc.backup.calls > 0) {
+						t.Fatalf("unexpected terminal error: %v", err)
+					}
+					if meta.mixed && !strings.Contains(err.Error(), "ambiguous upstream response") {
+						t.Fatalf("missing replay guard: %v", err)
+					}
+					if tc.backup.calls > 0 && !strings.Contains(err.Error(), "backup response") {
+						t.Fatalf("missing final failure: %v", err)
+					}
+					return
+				}
+				if err != nil || res.StatusCode != http.StatusOK {
+					t.Fatalf("expected success, err=%v", err)
+				}
+				if log.ProviderName != tc.winner+"-provider" || log.ProviderModel != tc.winner+"-model" ||
+					log.Backup != (tc.winner == "backup") || log.Retry != int(tc.primary.calls+tc.backup.calls)-1 {
+					t.Fatalf("unexpected route: %s/%s backup=%t retry=%d", log.ProviderName, log.ProviderModel, log.Backup, log.Retry)
+				}
+			})
+		}
 	}
 }
 
-// 请求开始时定下的事实（路由、备用标记、计价快照）必须原样活到日志页。
-//
-// 旧实现的危险点是"先 insert 一条 running，再用 processer 返回的空壳 log 做
-// UPDATE"——全靠 GORM「跳过零值字段」的语义才没把 Backup 擦成 false。
-// 现在整条记录在请求结束时一次写出，这些字段来自 BeginLog 时登记的快照，
-// 结构上就不存在"被空壳覆盖"的可能。这条测试守的是那条链路。
+func TestBalanceChatSubscriptionBindRejection(t *testing.T) {
+	setupBalanceTestDB(t)
+	old := chatgpt.Default
+	chatgpt.Default = nil
+	t.Cleanup(func() { chatgpt.Default = old })
+	ctx := context.WithValue(t.Context(), consts.ContextKeyAllowAllModel, true)
+	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(1))
+	for _, tc := range []struct {
+		name    string
+		withAPI bool
+	}{
+		{"bind only", false},
+		{"bind after API rejection", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, calls := newUpstream(t, http.StatusNotFound, `{"error":{"message":"paid model missing"}}`)
+			meta := balanceTestMeta(api.URL, "")
+			meta.mixed = true
+			meta.ProviderMap[2] = models.Provider{Model: gorm.Model{ID: 2}, Type: consts.StyleChatGPT}
+			if !tc.withAPI {
+				meta.WeightItems = nil
+			}
+			err := chatFailureForTest(t, ctx, relayInput(), meta)
+			if !tc.withAPI {
+				if !errors.Is(err, chatgpt.ErrUnavailable) || atomic.LoadInt32(calls) != 0 {
+					t.Fatalf("expected local bind rejection: %v", err)
+				}
+				return
+			}
+			relay, ok := errors.AsType[*RelayError](err)
+			if !ok || relay.Status != http.StatusNotFound || !strings.Contains(err.Error(), "paid model missing") || atomic.LoadInt32(calls) != 1 {
+				t.Fatalf("lost upstream rejection: %v", err)
+			}
+		})
+	}
+}
+
+func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
+	setupBalanceTestDB(t)
+	model := models.Model{Name: "weights", PreferDirect: new(true)}
+	requireNoError(t, models.DB.Create(&model).Error)
+	var eligible uint
+	for _, tc := range []struct {
+		style  string
+		weight int
+		backup bool
+	}{
+		{consts.StyleOpenAI, 0, false},
+		{consts.StyleChatGPT, -1, true},
+		{consts.StyleAnthropic, 4, true},
+	} {
+		p := models.Provider{Name: tc.style, Type: tc.style, Config: `{}`}
+		requireNoError(t, models.DB.Create(&p).Error)
+		link := models.ModelWithProvider{ModelID: model.ID, ProviderID: p.ID, Weight: tc.weight, Status: new(true), Backup: &tc.backup}
+		requireNoError(t, models.DB.Create(&link).Error)
+		if tc.weight > 0 {
+			eligible = link.ID
+		}
+	}
+	check := func(meta *ProvidersWithMeta, err error) {
+		t.Helper()
+		requireNoError(t, err)
+		if meta.mixed || len(meta.ModelWithProviderMap) != 1 || len(meta.ProviderMap) != 1 || len(meta.WeightItems) != 0 || len(meta.BackupWeightItems) != 1 || meta.BackupWeightItems[eligible] != 4 {
+			t.Fatalf("unexpected pools: primary=%v backup=%v mixed=%t", meta.WeightItems, meta.BackupWeightItems, meta.mixed)
+		}
+		delete(meta.BackupWeightItems, eligible)
+	}
+	for range 2 {
+		check(ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, Before{Model: model.Name}))
+	}
+	check(loadProvidersWithMeta(t.Context(), modelRouteCacheKey{style: consts.StyleOpenAI, model: model.Name, unfiltered: true}))
+}
+
 func TestRecordLogPreservesBackupFlag(t *testing.T) {
 	setupBalanceTestDB(t)
-	ctx := context.Background()
-
 	logId, err := BeginLog(models.ChatLog{
 		ID:           mustLogID(t),
 		Name:         "test-model",
@@ -226,26 +282,10 @@ func TestRecordLogPreservesBackupFlag(t *testing.T) {
 	processer := func(_ context.Context, _ io.Reader, _ bool, _ time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
 		return &models.ChatLog{FirstChunkTime: time.Second, Size: 7}, &models.OutputUnion{}, nil
 	}
-	RecordLog(ctx, time.Now(), io.NopCloser(strings.NewReader("data")), processer, logId, Before{}, false, NewBridgeNotes())
-	if err := FlushLogWriter(ctx); err != nil {
-		t.Fatalf("等待日志落库: %v", err)
-	}
-
-	got, err := gorm.G[models.ChatLog](models.DB).Where("id = ?", logId).First(ctx)
-	if err != nil {
-		t.Fatalf("回查日志失败: %v", err)
-	}
-	if !got.Backup {
-		t.Error("Backup 丢了：请求开始时的事实必须原样落库")
-	}
-	if got.ProviderName != "backup-provider" {
-		t.Errorf("ProviderName = %q, want backup-provider", got.ProviderName)
-	}
-	if got.Status != consts.StatusSuccess {
-		t.Errorf("Status = %q, want %q", got.Status, consts.StatusSuccess)
-	}
-	if got.Size != 7 {
-		t.Errorf("Size = %d, want 7", got.Size)
+	RecordLog(t.Context(), time.Now(), io.NopCloser(strings.NewReader("data")), processer, logId, Before{}, false, NewBridgeNotes())
+	got := waitChatLogs(t, "test-model", 1)[0]
+	if got.ID != logId || !got.Backup || got.ProviderName != "backup-provider" || got.Status != consts.StatusSuccess || got.Size != 7 {
+		t.Errorf("路由快照或结算结果不符: %+v", got)
 	}
 }
 
@@ -268,12 +308,14 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 
 	blocked := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := sync.OnceFunc(func() { close(blocked) })
 	models.DB.Callback().Create().Before("gorm:create").Register("test:block_retry_log", func(tx *gorm.DB) {
 		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "ChatLog" {
 			return
 		}
-		once.Do(func() { close(blocked) })
+		started()
 		<-release
 	})
 	t.Cleanup(func() { models.DB.Callback().Create().Remove("test:block_retry_log") })
@@ -284,11 +326,12 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		res, _, _, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
+		res, _, id, cancel, err := runBalanceChat(t, balanceTestMeta(primary.URL, backup.URL))
 		if err != nil {
 			t.Errorf("期望降级到备用后成功，实际 error: %v", err)
 			return
 		}
+		AbandonLog(id)
 		cancel(nil)
 		_ = res.Body.Close()
 	}()
@@ -303,8 +346,6 @@ func TestBalanceChatDoesNotWaitForRetryLogWrites(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("失败尝试的日志没有进入写库阶段")
 	}
-	close(release)
-	if err := FlushLogWriter(context.Background()); err != nil {
-		t.Fatalf("FlushLogWriter: %v", err)
-	}
+	unblock()
+	waitChatLogs(t, "test-model", 1)
 }

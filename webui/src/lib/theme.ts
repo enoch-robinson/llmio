@@ -66,19 +66,4 @@ export function applyThemeToDocument(theme: Theme): void {
   } else {
     root.setAttribute("data-theme", theme)
   }
-  // .dark 类已废弃（index.css 的 dark 变体以 data-theme 为键），
-  // 这里清掉以免与遗留样式叠加
-  root.classList.remove("light", "dark")
 }
-
-/**
- * 在 <html> 上内联执行的首屏主题初始化脚本。
- *
- * 必须内联且早于样式表：否则会先按默认外观绘制一帧再切换，形成闪烁。
- * 与 index.html 里的内联脚本是同一份逻辑，改一处必须同步另一处
- * （由 design-tokens.test.ts 校验两处用的是同一个 storageKey）。
- */
-export const themeInitScript = `(function(){try{
-var s=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});
-if(s==="dark"||s==="light"){document.documentElement.setAttribute("data-theme",s)}
-}catch(e){}})();`

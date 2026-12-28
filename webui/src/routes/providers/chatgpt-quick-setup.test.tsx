@@ -1,9 +1,10 @@
-import { act, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { getAuthKeysList } from "@/lib/api";
 import { copyToClipboard } from "@/lib/utils";
-import { setupChatgpt, type ChatgptStatus, type ChatgptSetupResponse } from "./chatgpt-api";
+import { deferNextInAct } from "@/test/async";
+import { setupChatgpt, type ChatgptStatus } from "./chatgpt-api";
 import { ChatgptQuickSetupDialog } from "./chatgpt-quick-setup";
 
 vi.mock("@/lib/api", () => ({ getAuthKeysList: vi.fn() }));
@@ -115,6 +116,34 @@ it("提示重名，模型映射冲突时保留输入", async () => {
   expect(screen.getByLabelText("对外模型名")).toHaveValue("gpt-test-custom");
 });
 
+it.each([
+  ["zh-CN", "创建模型与密钥", /模型管理.*权重.*大于 0.*备用/, /已禁用.*模型管理.*禁用原因/],
+  ["zh-TW", "建立模型與金鑰", /模型管理.*權重.*大於 0.*備用/, /已停用.*模型管理.*停用原因/],
+  ["en-US", "Create model and key", /Models.*weight.*greater than 0.*backup/, /disabled.*Models.*why/],
+] as const)("%s 区分不可用和禁用的关联，保留快速创建草稿", async (locale, create, unusable, disabled) => {
+  await (await import("@/i18n")).default.changeLanguage(locale);
+  const user = userEvent.setup();
+  render(dialog(true));
+  const name = await screen.findByDisplayValue("ChatGPT-02");
+  const alias = screen.getByDisplayValue("gpt-test");
+  await user.type(name, "-work");
+  await user.type(alias, "-custom");
+
+  for (const [message, feedback] of [
+    ["Model route is not usable", unusable],
+    ["Model route is disabled", disabled],
+  ] as const) {
+    vi.mocked(setupChatgpt).mockRejectedValueOnce(new Error(message));
+    await user.click(button(create));
+    const alert = screen.getByRole("alert");
+    expect.soft(alert).toHaveTextContent(feedback);
+    expect.soft(alert).not.toHaveTextContent(message);
+    expect(alias).toHaveValue("gpt-test-custom");
+    expect(name).toHaveValue("ChatGPT-02-work");
+    expect(button(create)).toBeEnabled();
+  }
+});
+
 it("切换上游时跟随模型 ID，但不覆盖手动输入的别名", async () => {
   const user = userEvent.setup();
   const catalog = { ...status, models: [...status.models, { id: "gpt-other", name: "Other" }] };
@@ -136,14 +165,13 @@ it("切换上游时跟随模型 ID，但不覆盖手动输入的别名", async (
 
 it("关闭后返回的创建结果不会出现在新对话框或剪贴板", async () => {
   const user = userEvent.setup();
-  let resolve!: (value: ChatgptSetupResponse) => void;
-  vi.mocked(setupChatgpt).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  const { resolve } = deferNextInAct(vi.mocked(setupChatgpt));
   const { rerender } = render(dialog(true));
   await screen.findByDisplayValue("ChatGPT-02");
   await user.click(button("创建模型与密钥"));
   rerender(dialog(false));
   rerender(dialog(true));
-  await act(async () => resolve(created));
+  await resolve(created);
   expect(button("创建模型与密钥")).toBeEnabled();
   expect(copyToClipboard).not.toHaveBeenCalled();
 });

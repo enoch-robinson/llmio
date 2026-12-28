@@ -92,6 +92,9 @@ freelist。只看"迁移后文件多大"会以为白做了；只看"文件小了
 `TestLogCompress_FailedBatchRollsBackWatermark` 钉的就是这条：注入一批失败，
 断言水位没动、数据也回滚了。
 
+全量回滚收尾时，回滚的 `done` 和压缩水位复位也在同一个事务中提交。
+复位失败时保留已提交的批次进度，不能向管理台报告回滚完成。
+
 ### 2.3 `typeof` 判形态，不额外加标志列
 
 帧按 BLOB 落进 `TEXT` 亲和列（SQLite 的亲和性只转换 TEXT↔数字，不碰 BLOB），
@@ -110,8 +113,8 @@ freelist。只看"迁移后文件多大"会以为白做了；只看"文件小了
 清理插进来。清理侧用 `TryLock`，抢不到就跳过本轮而不是排队等
 （`TestCleanLogsBusyWhenMigrationHoldsLock`）。
 
-另外，一轮迁移只能有一个，用 `compressInFlight` 这个 CAS 挡——不能复用
-`maintenanceMu`，因为锁是每批一取的，挡不住"两个 run 交替取锁"。
+压缩与回滚共用 `activeCompress`。任务启动前先占位，每轮独立接收暂停请求。
+空闲时修正遗留的 `running` 记录也要先占位，防止旧进度覆盖新任务提交的水位。
 
 ### 2.5 不动 `updated_at`
 

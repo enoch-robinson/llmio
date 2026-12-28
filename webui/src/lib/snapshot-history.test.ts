@@ -1,8 +1,8 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest"
-
-import type { AgentSnapshotData, AgentSnapshotKeyData } from "@/lib/agent-snapshot"
+import { buildAgentSnapshot, type AgentSnapshotData, type AgentSnapshotKeyData } from "@/lib/agent-snapshot"
+import { fixture, PREV_RANGE, RANGE } from "@/lib/agent-snapshot-test-fixtures"
 import {
   SNAPSHOT_HISTORY_MAX_BYTES,
   SNAPSHOT_HISTORY_VERSION,
@@ -12,329 +12,143 @@ import {
   serializeSnapshotHistory,
 } from "@/lib/snapshot-history"
 
-const RANGE = { from: 1_759_996_400_000, to: 1_760_000_000_000 }
-const SHIFTED_SAME_LENGTH = { from: RANGE.from - 3_600_000, to: RANGE.to - 3_600_000 }
-const latency = (value = 1000) => ({ p50: value, p90: value, p95: value, p99: value, avg: value, max: value })
+const latency = (value: number) => ({ p50: value, p90: value, p95: value, p99: value, avg: value, max: value })
+const base = buildAgentSnapshot({
+  stats: fixture({ kpi: { total: 110, success: 90, failed: 10, running: 10 } }),
+  filter: { provider: ["a"], model: ["b", "c"], key: [], name: [], ua: [], status: ["error"] },
+  view: "trend",
+  previous: { status: "ready", stats: fixture({ range: PREV_RANGE }) },
+})
 
-function makeData(over: Partial<AgentSnapshotData> = {}): AgentSnapshotData {
+function makeData(over: Partial<AgentSnapshotData> = {}, key: Partial<AgentSnapshotKeyData> = {}): AgentSnapshotData {
   return {
-    generatedAt: RANGE.to,
-    range: RANGE,
-    view: "trend",
-    statsTruncated: false,
-    outputTruncated: false,
-    truncated: false,
-    filter: { provider: 1, model: 2, key: 0, name: 0, ua: 0, status: 1, total: 4 },
-    keyData: {
-      total: 110, finished: 100, success: 90, failed: 10, running: 10,
-      successRate: 90, promptTokens: 1000, completionTokens: 500, totalTokens: 1500,
-      cachedTokens: 250, cacheHitRate: 25, totalRetries: 2, avgRetries: 0.02,
-      errorCategoryCount: 1, mixedCurrency: false, currency: "USD", cost: 0.12,
-      firstChunkMs: latency(1000), tps: latency(40), proxyMs: latency(1500),
-    },
-    providerCount: 2,
-    providerGroupsOmitted: 0,
-    providerGroups: [{
-      id: "provider_SECRET_ID", aliasIndex: 1, rank: 1, total: 10, finished: 10, success: 9,
-      failed: 1, successRate: 90, totalTokens: 1500, cacheHitRate: 25, retries: 2,
-      avgTps: 40, p95FirstChunkMs: 1000, cost: 0.12,
-    }],
-    issues: ["failures"],
-    previous: {
-      status: "ready", truncated: false, range: SHIFTED_SAME_LENGTH, keyData: null,
-      providerCount: 0, providerGroupsOmitted: 0, providerGroups: [], comparison: null,
-    },
-    definitions: ["successRate"],
+    ...base,
+    providerGroups: [{ ...base.providerGroups[0], id: "provider_SECRET_ID" }],
+    keyData: { ...base.keyData, firstChunkMs: latency(1000), tps: latency(40), proxyMs: latency(1500), ...key },
     ...over,
   }
 }
 
-function historyFrom(over: Partial<AgentSnapshotData> = {}, keyOver: Partial<AgentSnapshotKeyData> = {}) {
-  const data = makeData(over)
-  return buildSnapshotHistory({ ...data, keyData: { ...data.keyData, ...keyOver } }).snapshot
-}
+const file = buildSnapshotHistory(makeData())
+const { snapshot } = file
+const history = buildSnapshotHistory(makeData({ range: PREV_RANGE }, {
+  total: 100, finished: 100, success: 80, failed: 20, successRate: 80,
+  totalTokens: 1000, firstChunkMs: latency(1200), cost: 0.10,
+})).snapshot
 
 describe("snapshot history serialization", () => {
   it("exports a versioned whitelist without groups, identifiers, previous data or free text", () => {
-    const data = makeData({
-      filter: { provider: 1, model: 2, key: 0, name: 0, ua: 0, status: 1, total: 4 },
-      keyData: { ...makeData().keyData, currency: "SECRET_CURRENCY", cost: 9 },
-    })
-    ;(data as AgentSnapshotData & { rawError?: string; filterValues?: string[] }).rawError =
-      "SECRET_RAW_ERROR"
-    ;(data as AgentSnapshotData & { rawError?: string; filterValues?: string[] }).filterValues = [
-      "SECRET_FILTER_VALUE",
-    ]
+    const data = {
+      ...makeData({}, { currency: "SECRET_CURRENCY", cost: 9 }),
+      rawError: "SECRET_RAW_ERROR",
+      filterValues: ["SECRET_FILTER_VALUE"],
+    }
     const text = serializeSnapshotHistory(data)
     const parsed = JSON.parse(text)
-    expect(parsed.format).toBe("llmio.agent-snapshot-history")
-    expect(parsed.version).toBe(SNAPSHOT_HISTORY_VERSION)
+    expect(parsed).toMatchObject({ format: "llmio.agent-snapshot-history", version: SNAPSHOT_HISTORY_VERSION })
     expect(Object.keys(parsed.snapshot).sort()).toEqual([
-      "filter", "generatedAt", "keyData", "outputTruncated", "range",
-      "statsTruncated", "truncated", "view",
+      "filter", "generatedAt", "keyData", "outputTruncated", "range", "statsTruncated", "truncated", "view",
     ])
-    expect(parsed.snapshot.keyData).not.toHaveProperty("providerGroups")
-    expect(parsed.snapshot.keyData.currency).toBeNull()
-    expect(parsed.snapshot.keyData.cost).toBeNull()
-    expect(text).not.toContain("providerGroups")
-    expect(text).not.toContain("previous")
-    expect(text).not.toContain("provider_SECRET_ID")
-    expect(text).not.toContain("SECRET_")
-    expect(text).not.toContain("rawError")
-    expect(text).not.toContain("filterValues")
+    expect(parsed.snapshot.keyData).toMatchObject({ currency: null, cost: null })
+    for (const field of ["providerGroups", "previous", "SECRET_", "rawError", "filterValues"]) {
+      expect(text).not.toContain(field)
+    }
   })
 
   it("round-trips a valid file through strict parsing", () => {
-    const data = makeData()
-    const result = parseSnapshotHistory(serializeSnapshotHistory(data))
-    expect(result).toEqual({ ok: true, snapshot: buildSnapshotHistory(data).snapshot })
+    const result = parseSnapshotHistory(serializeSnapshotHistory(makeData()))
+    expect(result).toEqual({ ok: true, snapshot })
     if (result.ok) expect(result.snapshot.keyData.total).toBe(110)
   })
 
-  it("rejects oversized and malformed payloads with fixed error codes", () => {
-    expect(parseSnapshotHistory("x".repeat(SNAPSHOT_HISTORY_MAX_BYTES + 1))).toEqual({
-      ok: false, error: "tooLarge",
-    })
-    expect(parseSnapshotHistory("{not json")).toEqual({ ok: false, error: "invalidJson" })
-    const base = buildSnapshotHistory(makeData())
-    expect(parseSnapshotHistory(JSON.stringify({ ...base, version: 99 }))).toEqual({
-      ok: false, error: "unsupportedVersion",
-    })
-    expect(parseSnapshotHistory(JSON.stringify({ ...base, version: 0 }))).toEqual({
-      ok: false, error: "invalidSchema",
-    })
-    expect(parseSnapshotHistory(JSON.stringify({ ...base, format: "other" }))).toEqual({
-      ok: false, error: "invalidSchema",
-    })
-    expect(parseSnapshotHistory(JSON.stringify({ ...base, extra: "SECRET" }))).toEqual({
-      ok: false, error: "invalidSchema",
-    })
+  it.each([
+    ["tooLarge", "x".repeat(SNAPSHOT_HISTORY_MAX_BYTES + 1)],
+    ["invalidJson", "{not json"],
+    ["unsupportedVersion", JSON.stringify({ ...file, version: 99 })],
+  ])("reports %s", (error, text) => {
+    expect(parseSnapshotHistory(text)).toEqual({ ok: false, error })
   })
 
-  it("rejects extra fields, invalid values and inconsistent currency state", () => {
-    const base = buildSnapshotHistory(makeData())
-    const bad = (mutate: (file: Record<string, unknown>) => void) => {
-      const copy = JSON.parse(JSON.stringify(base)) as Record<string, unknown>
-      mutate(copy)
-      return parseSnapshotHistory(JSON.stringify(copy))
-    }
-    const snapshotOf = (file: Record<string, unknown>) => file.snapshot as Record<string, unknown>
-    const keyOf = (file: Record<string, unknown>) =>
-      snapshotOf(file).keyData as Record<string, unknown>
-
-    expect(bad((file) => {
-      keyOf(file).name = "SECRET_FREE_TEXT"
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).currency = "SECRET_CURRENCY"
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).currency = "EUR"
-      keyOf(file).cost = 1
-      keyOf(file).mixedCurrency = true
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).currency = null
-      keyOf(file).cost = 1
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).currency = "USD"
-      keyOf(file).cost = -1
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).successRate = 101
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).total = 1.5
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).firstChunkMs = { p50: 1, p90: 2, p95: 3, p99: 4, avg: 5 }
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      const key = keyOf(file)
-      key.total = 5
-      key.success = 90
-      key.failed = 10
-      key.finished = 100
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).finished = 99
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      keyOf(file).running = 111
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).statsTruncated = true
-      snapshotOf(file).outputTruncated = false
-      snapshotOf(file).truncated = false
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).truncated = true
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).outputTruncated = true
-      snapshotOf(file).truncated = false
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).view = "SECRET_VIEW"
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).range = { from: RANGE.to, to: RANGE.from }
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).statsTruncated = "yes"
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      const filter = snapshotOf(file).filter as Record<string, unknown>
-      filter.total = 2
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).generatedAt = -1
-    })).toEqual({ ok: false, error: "invalidSchema" })
-    expect(bad((file) => {
-      snapshotOf(file).extra = null
-    })).toEqual({ ok: false, error: "invalidSchema" })
+  const patch = (over: object) => ({ ...file, snapshot: { ...snapshot, ...over } })
+  const key = (over: object) => patch({ keyData: { ...snapshot.keyData, ...over } })
+  it.each([
+    ["version", { ...file, version: 0 }],
+    ["format", { ...file, format: "other" }],
+    ["extra field", { ...file, extra: "SECRET" }],
+    ["name", key({ name: "SECRET_FREE_TEXT" })],
+    ["currency", key({ currency: "SECRET_CURRENCY" })],
+    ["noncanonical currency", key({ currency: " usd " })],
+    ["mixed", key({ currency: "EUR", cost: 1, mixedCurrency: true })],
+    ["cost without currency", key({ currency: null, cost: 1 })],
+    ["negative cost", key({ currency: "USD", cost: -1 })],
+    ["rate", key({ successRate: 101 })],
+    ["fractional count", key({ total: 1.5 })],
+    ["missing max", key({ firstChunkMs: { p50: 1, p90: 2, p95: 3, p99: 4, avg: 5 } })],
+    ["total", key({ total: 5 })],
+    ["finished", key({ finished: 99 })],
+    ["running", key({ running: 111 })],
+    ["stats truncation", patch({ statsTruncated: true })],
+    ["truncation", patch({ truncated: true })],
+    ["output truncation", patch({ outputTruncated: true })],
+    ["truncated output in aggregate snapshot", patch({ outputTruncated: true, truncated: true })],
+    ["view", patch({ view: "SECRET_VIEW" })],
+    ["range", patch({ range: { from: RANGE.to, to: RANGE.from } })],
+    ["flag type", patch({ statsTruncated: "yes" })],
+    ["filter total", patch({ filter: { ...snapshot.filter, total: 2 } })],
+    ["time", patch({ generatedAt: -1 })],
+    ["snapshot extra", patch({ extra: null })],
+  ])("rejects invalid %s", (_, input) => {
+    expect(parseSnapshotHistory(JSON.stringify(input))).toEqual({ ok: false, error: "invalidSchema" })
   })
 })
 
 describe("snapshot history comparison", () => {
-
-  it("does not block complete current KPI comparison for previous-period truncation or top5 omission", () => {
+  it("ignores previous-period truncation and top5 omission when exporting aggregates", () => {
     const current = makeData({
-      previous: {
-        ...makeData().previous,
-        status: "ready", truncated: true, range: SHIFTED_SAME_LENGTH,
-      },
+      previous: { ...base.previous, truncated: true },
       outputTruncated: true,
       truncated: true,
     })
-    const built = buildSnapshotHistory(current).snapshot
-    expect(built.statsTruncated).toBe(false)
-    expect(built.outputTruncated).toBe(false)
-    expect(built.truncated).toBe(false)
-
-    const history = historyFrom(
-      { range: SHIFTED_SAME_LENGTH },
-      {
-        total: 100, finished: 100, success: 80, failed: 20, successRate: 80,
-        totalTokens: 1000, firstChunkMs: latency(1200), cost: 0.10,
-      },
-    )
-    const result = compareSnapshotHistory(current, history)
-    expect(result.truncated).toBe(false)
-    expect(result.totalsComparable).toBe(true)
-    expect(result.deltas.total).toBe(10)
-    expect(result.deltas.cost).toBe(0.02)
-
-    const file = buildSnapshotHistory(makeData({ range: SHIFTED_SAME_LENGTH }))
-    const raw = JSON.parse(JSON.stringify(file)) as {
-      snapshot: { outputTruncated: boolean; truncated: boolean; keyData: Record<string, number> }
-    }
-    Object.assign(raw.snapshot.keyData, {
-      total: 100, finished: 100, success: 80, failed: 20, successRate: 80,
-      totalTokens: 1000, cost: 0.10,
+    expect(buildSnapshotHistory(current).snapshot).toMatchObject({
+      statsTruncated: false, outputTruncated: false, truncated: false,
     })
-    raw.snapshot.outputTruncated = true
-    raw.snapshot.truncated = true
-    const parsed = parseSnapshotHistory(JSON.stringify(raw))
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    expect(compareSnapshotHistory(makeData(), parsed.snapshot).totalsComparable).toBe(true)
-    expect(compareSnapshotHistory(makeData(), parsed.snapshot).deltas.total).toBe(10)
+    expect(compareSnapshotHistory(current, history)).toMatchObject({
+      truncated: false, totalsComparable: true, deltas: { total: 10, cost: 0.02 },
+    })
   })
-  it("compares deltas for equal-length untruncated snapshots in the same currency", () => {
-    const history = historyFrom(
-      { range: SHIFTED_SAME_LENGTH },
-      {
-        total: 100, finished: 100, success: 80, failed: 20, successRate: 80,
-        totalTokens: 1000, firstChunkMs: latency(1200), cost: 0.10,
-      },
-    )
-    const result = compareSnapshotHistory(makeData(), history)
-    expect(result).toEqual({
-      sameWindow: true,
-      truncated: false,
-      totalsComparable: true,
-      costStatus: "comparable",
+
+  it("compares equal-length complete snapshots in the same currency", () => {
+    expect(compareSnapshotHistory(makeData(), history)).toEqual({
+      sameWindow: true, truncated: false, totalsComparable: true, costStatus: "comparable",
       deltas: {
-        total: 10, failed: -10, successRate: 10, totalTokens: 500,
-        firstChunkP95: -200, cost: 0.02,
+        total: 10, failed: -10, successRate: 10, totalTokens: 500, firstChunkP95: -200, cost: 0.02,
       },
     })
   })
 
-  it("does not compute total deltas when windows differ, ranges are missing, or snapshots are truncated", () => {
-    const longerHistory = historyFrom({
-      range: { from: RANGE.from - 1, to: RANGE.to },
-    })
-    const sameData = makeData()
-    const longer = compareSnapshotHistory(sameData, longerHistory)
-    expect(longer.sameWindow).toBe(false)
-    expect(longer.totalsComparable).toBe(false)
-    expect(Object.values(longer.deltas).every((value) => value === null)).toBe(true)
-
-    const missingRange = compareSnapshotHistory(sameData, historyFrom({ range: null }))
-    expect(missingRange.sameWindow).toBe(false)
-    expect(missingRange.totalsComparable).toBe(false)
-
-    const truncatedHistory = historyFrom({
-      range: SHIFTED_SAME_LENGTH, statsTruncated: true, truncated: true,
-    })
-    const truncated = compareSnapshotHistory(sameData, truncatedHistory)
-    expect(truncated.truncated).toBe(true)
-    expect(truncated.sameWindow).toBe(true)
-    expect(truncated.totalsComparable).toBe(false)
-    expect(Object.values(truncated.deltas).every((value) => value === null)).toBe(true)
-
-    const currentTruncated = compareSnapshotHistory(
-      makeData({ statsTruncated: true, truncated: true }),
-      historyFrom({ range: SHIFTED_SAME_LENGTH })
-    )
-    expect(currentTruncated.truncated).toBe(true)
-    expect(currentTruncated.totalsComparable).toBe(false)
-    expect(currentTruncated.deltas.total).toBeNull()
+  const cut = { statsTruncated: true, truncated: true }
+  it.each([
+    ["longer", makeData(), { ...history, range: { from: RANGE.from - 1, to: RANGE.to } }, { sameWindow: false }],
+    ["missing range", makeData(), { ...history, range: null }, { sameWindow: false }],
+    ["truncated history", makeData(), { ...history, ...cut }, { sameWindow: true, truncated: true }],
+    ["truncated current", makeData(cut), history, { sameWindow: true, truncated: true }],
+  ] as const)("omits deltas for %s", (_, current, prior, expected) => {
+    const result = compareSnapshotHistory(current, prior)
+    expect(result).toMatchObject({ ...expected, totalsComparable: false })
+    expect(Object.values(result.deltas).every((value) => value === null)).toBe(true)
   })
 
-  it("never compares costs across currencies or mixed/unknown currency states", () => {
-    const sameWindow = { range: SHIFTED_SAME_LENGTH }
-    const different = compareSnapshotHistory(
-      makeData(),
-      historyFrom(sameWindow, { currency: "EUR", cost: 0.2, total: 100 })
-    )
-    expect(different.costStatus).toBe("differentCurrency")
-    expect(different.deltas.cost).toBeNull()
-    expect(different.deltas.total).toBe(10)
-
-    const mixed = compareSnapshotHistory(
-      makeData(),
-      historyFrom(sameWindow, { mixedCurrency: true, currency: null, cost: null })
-    )
-    expect(mixed.costStatus).toBe("mixed")
-    expect(mixed.deltas.cost).toBeNull()
-
-    const currentMixed = compareSnapshotHistory(
-      makeData({
-        keyData: {
-          ...makeData().keyData, mixedCurrency: true, currency: null, cost: null,
-        },
-      }),
-      historyFrom(sameWindow)
-    )
-    expect(currentMixed.costStatus).toBe("mixed")
-    expect(currentMixed.deltas.cost).toBeNull()
-
-    const unavailable = compareSnapshotHistory(
-      makeData({ keyData: { ...makeData().keyData, currency: null, cost: null } }),
-      historyFrom(sameWindow)
-    )
-    expect(unavailable.costStatus).toBe("unavailable")
-    expect(unavailable.deltas.cost).toBeNull()
-
-    const differentCurrencyWithoutCost = compareSnapshotHistory(
-      makeData(),
-      historyFrom(sameWindow, { currency: "EUR", cost: null })
-    )
-    expect(differentCurrencyWithoutCost.costStatus).toBe("differentCurrency")
-    expect(differentCurrencyWithoutCost.deltas.cost).toBeNull()
+  const mixed = { mixedCurrency: true, currency: null, cost: null }
+  it.each([
+    ["differentCurrency", {}, { currency: "EUR", cost: 0.2 }],
+    ["mixed", {}, mixed],
+    ["mixed", mixed, {}],
+    ["unavailable", { currency: null, cost: null }, {}],
+    ["differentCurrency", {}, { currency: "EUR", cost: null }],
+  ] as const)("omits cost for %s (#%#)", (costStatus, current, prior) => {
+    const saved = buildSnapshotHistory(makeData({ range: PREV_RANGE }, { total: 100, ...prior }))
+    expect(compareSnapshotHistory(makeData({}, current), saved.snapshot)).toMatchObject({
+      costStatus, deltas: { total: 10, cost: null },
+    })
   })
 })

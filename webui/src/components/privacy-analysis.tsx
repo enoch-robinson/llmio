@@ -126,7 +126,9 @@ export default function PrivacyAnalysis({ stats, days, drill }: {
             <YAxis width={48} allowDecimals={false} tickLine={false} axisLine={false} />
             <ChartTooltip content={<ChartTooltipContent />} />
             <ChartLegend content={<ChartLegendContent />} />
-            {series.map(k => <Bar key={k} dataKey={k} fill={`var(--color-${k})`} maxBarSize={22} isAnimationActive={false} />)}
+            {series.map(k => (
+              <Bar key={k} dataKey={k} fill={config[k].color} maxBarSize={22} isAnimationActive={false} />
+            ))}
           </BarChart>
         </ChartContainer>
       </section>

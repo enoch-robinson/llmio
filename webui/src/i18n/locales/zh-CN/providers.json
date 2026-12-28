@@ -8,6 +8,9 @@
   "count_filtered": "筛选后 {{total}} 个",
   "load_failed": "提供商列表加载失败",
   "retry": "重试",
+  "templates_loading": "正在加载提供商模板…",
+  "templates_failed": "提供商模板加载失败。仍可直接编辑已有提供商的 JSON 配置。",
+  "templates_retry": "重试加载模板",
   "filters": {
     "name": "提供商名称",
     "name_placeholder": "输入名称",
@@ -22,6 +25,7 @@
     "name": "名称",
     "type": "类型",
     "config": "配置",
+    "not_set": "未设置",
     "console": "控制台",
     "actions": "操作"
   },
@@ -36,7 +40,9 @@
     "edit_desc": "修改提供商信息",
     "name_label": "名称",
     "type_label": "类型",
-    "no_types": "暂无可用类型，请先配置模板。",
+    "name_required": "请输入提供商名称",
+    "type_required": "请选择提供商类型",
+    "config_required": "请输入配置",
     "config_label": "配置",
     "no_config": "当前提供商类型暂无额外配置。",
     "type_not_in_template": "当前提供商类型 {{type}} 不在模板列表中，可继续使用或选择其他类型。",
@@ -58,6 +64,10 @@
     "loading": "加载模型列表"
   },
   "toast": {
+    "create_success": "提供商 {{name}} 创建成功",
+    "create_failed": "创建提供商失败：{{message}}",
+    "update_success": "提供商 {{name}} 更新成功",
+    "update_failed": "更新提供商失败：{{message}}",
     "delete_success": "提供商 {{name}} 删除成功",
     "delete_failed": "删除提供商失败: {{message}}",
     "copy_model": "已复制模型名称: {{name}}",
@@ -94,6 +104,7 @@
       "note": "仅统计本次授权以来的网关档位日志，不代表实际订阅扣费。— 表示暂无数据。"
     },
     "title": "ChatGPT OAuth",
+    "description": "查看连接状态，管理 ChatGPT 账号授权。",
     "loading": "加载 ChatGPT OAuth 状态",
     "load_failed": "ChatGPT OAuth 状态加载失败",
     "retry": "重试",

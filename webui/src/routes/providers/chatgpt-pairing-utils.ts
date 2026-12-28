@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer } from "react";
 
 export type HelperOs = "windows" | "darwin" | "linux";
 export type HelperArch = "amd64" | "arm64";
@@ -37,62 +37,23 @@ export function controlledHelpers(helpers: string[] | undefined): string[] {
   return result;
 }
 
-function parseDeadline(expiresAt: string | undefined): number | null {
+export function pairingSeconds(expiresAt?: string): number | null {
   if (!expiresAt) return null;
-  const parsed = Date.parse(expiresAt);
-  return Number.isFinite(parsed) ? parsed : null;
+  const ms = Date.parse(expiresAt) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms / 1000)) : null;
 }
 
-/** True only while the one-time code itself can still expire. */
-export function pairingExpired(
-  expiresAt: string | undefined,
-  started = false,
-  now = Date.now()
-): boolean {
-  if (started) return false;
-  const deadline = parseDeadline(expiresAt);
-  return deadline !== null && now >= deadline;
-}
-
-export type PairingCountdown = {
-  hasDeadline: boolean;
-  remainingSeconds: number | null;
-  expired: boolean;
-};
-
-function readCountdown(deadline: number | null, now: number): PairingCountdown {
-  if (deadline === null) {
-    return { hasDeadline: false, remainingSeconds: null, expired: false };
-  }
-  const remainingMs = deadline - now;
-  return {
-    hasDeadline: true,
-    remainingSeconds: Math.max(0, Math.ceil(remainingMs / 1000)),
-    expired: remainingMs <= 0,
-  };
-}
-
-export function usePairingCountdown(
-  expiresAt: string | undefined,
-  active: boolean
-): PairingCountdown {
-  const deadline = active ? parseDeadline(expiresAt) : null;
-  const [countdown, setCountdown] = useState<PairingCountdown>(() =>
-    readCountdown(deadline, Date.now())
-  );
-
+// 重试时直接按新期限计算，避免上一张卡的倒计时沿用到新配对码。
+export function usePairingCountdown(expiresAt?: string) {
+  const [, tick] = useReducer(n => n + 1, 0);
+  const remaining = pairingSeconds(expiresAt);
+  const ticking = remaining !== null && remaining > 0;
   useEffect(() => {
-    setCountdown(readCountdown(deadline, Date.now()));
-    if (deadline === null) return;
-    const timer = window.setInterval(() => {
-      const next = readCountdown(deadline, Date.now());
-      setCountdown(next);
-      if (next.expired) window.clearInterval(timer);
-    }, 1000);
+    if (!ticking) return;
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [deadline]);
-
-  return countdown;
+  }, [ticking, expiresAt]);
+  return remaining;
 }
 
 export function formatCountdown(seconds: number): string {
@@ -106,7 +67,7 @@ export type ChatGptPairingStepsProps = {
   command: string;
   code?: string;
   started: boolean;
-  countdown: PairingCountdown;
+  remaining: number | null;
   helperOs: HelperOs;
   helperArch: HelperArch;
   helperName: string;

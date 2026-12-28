@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,24 +31,71 @@ func relayTestMeta(baseURL string) ProvidersWithMeta {
 	}
 }
 
-func runRelayChat(t *testing.T, meta ProvidersWithMeta, style string, stream bool) (*http.Response, error) {
+func relayInput() Before {
+	return Before{Model: "test-model", raw: []byte(balanceTestBody)}
+}
+
+func jsonRelayMeta(t *testing.T, status int, retryAfter, body string) ProvidersWithMeta {
 	t.Helper()
-	before := Before{
-		Model:  "test-model",
-		Stream: stream,
-		raw:    []byte(balanceTestBody),
-	}
-	res, _, id, cancel, err := BalanceChat(context.Background(), time.Now(), style, before, meta, models.ReqMeta{}, NewBridgeNotes())
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(up.Close)
+	return relayTestMeta(up.URL)
+}
+
+func checkRelayStatus(t *testing.T, err error, want int) *RelayError {
+	t.Helper()
 	if err == nil {
-		t.Cleanup(func() {
-			AbandonLog(id)
-			cancel(nil)
-			if res != nil && res.Body != nil {
-				_ = res.Body.Close()
-			}
-		})
+		t.Fatal("expected error")
 	}
-	return res, err
+	relayErr, ok := errors.AsType[*RelayError](err)
+	if !ok {
+		t.Fatalf("err = %T %v, want *RelayError", err, err)
+	}
+	if relayErr.Status != want {
+		t.Errorf("Status = %d, want %d", relayErr.Status, want)
+	}
+	return relayErr
+}
+
+func stalledRelayMeta(t *testing.T, status int) ProvidersWithMeta {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status != 0 {
+			w.WriteHeader(status)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+	return relayTestMeta(srv.URL)
+}
+
+func checkRelayTimeout(t *testing.T, meta ProvidersWithMeta, limit time.Duration) {
+	t.Helper()
+	start := time.Now()
+	err := chatFailureForTest(t, t.Context(), relayInput(), meta)
+	elapsed := time.Since(start)
+	checkRelayStatus(t, err, http.StatusGatewayTimeout)
+	if elapsed > limit {
+		t.Fatalf("relay took %v, want at most %v", elapsed, limit)
+	}
 }
 
 func TestRelaySuccessStatusBoundaries(t *testing.T) {
@@ -82,17 +128,9 @@ func TestBalanceChatAcceptsCreatedAndAcceptedSameProtocol(t *testing.T) {
 	setupBalanceTestDB(t)
 	for _, status := range []int{http.StatusCreated, http.StatusAccepted} {
 		t.Run(fmt.Sprintf("status-%d", status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = io.WriteString(w, `{"ok":true}`)
-			}))
-			t.Cleanup(srv.Close)
-
-			res, err := runRelayChat(t, relayTestMeta(srv.URL), consts.StyleOpenAI, false)
-			if err != nil {
-				t.Fatalf("BalanceChat: %v", err)
-			}
+			meta := jsonRelayMeta(t, status, "", `{"ok":true}`)
+			res, _, err := tryChat(t, t.Context(), consts.StyleOpenAI, relayInput(), meta)
+			requireNoError(t, err)
 			if res.StatusCode != status {
 				t.Fatalf("status = %d, want %d", res.StatusCode, status)
 			}
@@ -125,34 +163,45 @@ func TestBalanceChatRelayErrorStatuses(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				if tt.retryAfter != "" {
-					w.Header().Set("Retry-After", tt.retryAfter)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(tt.status)
-				_, _ = fmt.Fprintf(w, `{"error":"upstream-%d"}`, tt.status)
-			}))
-			t.Cleanup(srv.Close)
-
-			_, err := runRelayChat(t, relayTestMeta(srv.URL), consts.StyleOpenAI, false)
-			if err == nil {
-				t.Fatal("expected error")
-			}
-			var relayErr *RelayError
-			if !errors.As(err, &relayErr) {
-				t.Fatalf("err = %T %v, want *RelayError", err, err)
-			}
-			if relayErr.Status != tt.wantStatus {
-				t.Errorf("Status = %d, want %d", relayErr.Status, tt.wantStatus)
-			}
+			body := fmt.Sprintf(`{"error":"upstream-%d"}`, tt.status)
+			meta := jsonRelayMeta(t, tt.status, tt.retryAfter, body)
+			err := chatFailureForTest(t, t.Context(), relayInput(), meta)
+			relayErr := checkRelayStatus(t, err, tt.wantStatus)
 			if relayErr.RetryAfter != tt.wantRetryAfter {
 				t.Errorf("RetryAfter = %q, want %q", relayErr.RetryAfter, tt.wantRetryAfter)
 			}
-			if !strings.Contains(err.Error(), fmt.Sprintf("status: %d, body:", tt.status)) {
+			if !strings.Contains(err.Error(), fmt.Sprintf("status: %d, body: %s", tt.status, body)) {
 				t.Errorf("Error() = %q, want original upstream diagnostic", err.Error())
 			}
 		})
+	}
+}
+
+// net/http 会在写响应前替换换行符，直接传入原始头值验证网关自己的过滤。
+func TestBalanceChatMixedReplay(t *testing.T) {
+	for _, tc := range []struct {
+		body, retryAfter string
+		want             chatAction
+	}{
+		{`{"error":"busy"}`, "1\r\nX-Injected: yes", retryChat},
+		{`{"error":"busy"}`, "99999999999", retryChat},
+		{`{"error":"busy","usage":{}}`, "1\r\nX-Injected: yes", stopChat},
+		{"partial output", "-1", stopChat},
+	} {
+		r := chatRequest{Before: &Before{}, meta: &ProvidersWithMeta{mixed: true}}
+		a := chatAttempt{chatRequest: &r}
+		h := http.Header{"Retry-After": {tc.retryAfter}}
+		result := a.rejectionDecision(http.StatusTooManyRequests, h, []byte(tc.body), nil)
+		err := a.advance(result)
+		if result.route != reduceRoute || result.next != tc.want || (err == nil) != (tc.want == retryChat) {
+			t.Fatalf("body=%s next=%d route=%d err=%v", tc.body, result.next, result.route, err)
+		}
+		if err == nil {
+			err = r.exhausted(t.Context(), a.log, nil)
+		}
+		if relay := checkRelayStatus(t, err, http.StatusTooManyRequests); relay.RetryAfter != "" {
+			t.Errorf("unsafe Retry-After %q returned as %q", tc.retryAfter, relay.RetryAfter)
+		}
 	}
 }
 
@@ -164,63 +213,21 @@ func TestBalanceChatRelayErrorNetworkAndTimeout(t *testing.T) {
 		url := bad.URL
 		bad.Close()
 
-		_, err := runRelayChat(t, relayTestMeta(url), consts.StyleOpenAI, false)
-		var relayErr *RelayError
-		if !errors.As(err, &relayErr) {
-			t.Fatalf("err = %T %v, want *RelayError", err, err)
-		}
-		if relayErr.Status != http.StatusBadGateway {
-			t.Fatalf("Status = %d, want 502", relayErr.Status)
-		}
+		err := chatFailureForTest(t, t.Context(), relayInput(), relayTestMeta(url))
+		checkRelayStatus(t, err, http.StatusBadGateway)
 	})
 
 	t.Run("header timeout", func(t *testing.T) {
-		release := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			case <-time.After(3 * time.Second):
-			}
-		}))
-		t.Cleanup(func() {
-			close(release)
-			srv.Close()
-		})
-
-		meta := relayTestMeta(srv.URL)
+		meta := stalledRelayMeta(t, 0)
 		meta.TimeOut = 1
-		start := time.Now()
-		_, err := runRelayChat(t, meta, consts.StyleOpenAI, false)
-		elapsed := time.Since(start)
-		var relayErr *RelayError
-		if !errors.As(err, &relayErr) {
-			t.Fatalf("err = %T %v, want *RelayError", err, err)
-		}
-		if relayErr.Status != http.StatusGatewayTimeout {
-			t.Fatalf("Status = %d, want 504", relayErr.Status)
-		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("header timeout took %v, want bounded by TimeOut", elapsed)
-		}
+		checkRelayTimeout(t, meta, 2*time.Second)
 	})
 }
 
 func TestBalanceChatRelayErrorEmptyPool(t *testing.T) {
 	setupBalanceTestDB(t)
-	meta := relayTestMeta("http://127.0.0.1:1")
-	meta.WeightItems = map[uint]int{}
-	meta.ModelWithProviderMap = map[uint]models.ModelWithProvider{}
-	meta.ProviderMap = map[uint]models.Provider{}
-
-	_, err := runRelayChat(t, meta, consts.StyleOpenAI, false)
-	var relayErr *RelayError
-	if !errors.As(err, &relayErr) {
-		t.Fatalf("err = %T %v, want *RelayError", err, err)
-	}
-	if relayErr.Status != http.StatusServiceUnavailable {
-		t.Fatalf("Status = %d, want 503", relayErr.Status)
-	}
+	err := chatFailureForTest(t, t.Context(), relayInput(), ProvidersWithMeta{})
+	checkRelayStatus(t, err, http.StatusServiceUnavailable)
 }
 
 func TestBalanceChatErrorBodyReadBounded(t *testing.T) {
@@ -233,38 +240,9 @@ func TestBalanceChatErrorBodyReadBounded(t *testing.T) {
 		{name: "zero timeout uses short deadline", timeout: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
-				select {
-				case <-release:
-				case <-r.Context().Done():
-				case <-time.After(3 * time.Second):
-				}
-			}))
-			t.Cleanup(func() {
-				close(release)
-				srv.Close()
-			})
-
-			meta := relayTestMeta(srv.URL)
+			meta := stalledRelayMeta(t, http.StatusServiceUnavailable)
 			meta.TimeOut = tc.timeout
-			start := time.Now()
-			_, err := runRelayChat(t, meta, consts.StyleOpenAI, false)
-			elapsed := time.Since(start)
-			var relayErr *RelayError
-			if !errors.As(err, &relayErr) {
-				t.Fatalf("err = %T %v, want *RelayError", err, err)
-			}
-			if relayErr.Status != http.StatusGatewayTimeout {
-				t.Fatalf("Status = %d, want 504", relayErr.Status)
-			}
-			if elapsed > 2500*time.Millisecond {
-				t.Fatalf("error body read took %v, want bounded short deadline", elapsed)
-			}
+			checkRelayTimeout(t, meta, 2500*time.Millisecond)
 		})
 	}
 }
@@ -288,19 +266,7 @@ func TestBalanceChatRetryHeaderUsesRemainingBudget(t *testing.T) {
 	meta := relayTestMeta(srv.URL)
 	meta.MaxRetry = 2
 	meta.TimeOut = 1
-	start := time.Now()
-	_, err := runRelayChat(t, meta, consts.StyleOpenAI, false)
-	elapsed := time.Since(start)
-	var relayErr *RelayError
-	if !errors.As(err, &relayErr) {
-		t.Fatalf("err = %T %v, want *RelayError", err, err)
-	}
-	if relayErr.Status != http.StatusGatewayTimeout {
-		t.Fatalf("Status = %d, want 504", relayErr.Status)
-	}
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("retry header wait took %v, want remaining budget", elapsed)
-	}
+	checkRelayTimeout(t, meta, 1500*time.Millisecond)
 }
 
 func TestBalanceChatErrorMatcherReplaysSampledHead(t *testing.T) {
@@ -326,10 +292,9 @@ func TestBalanceChatErrorMatcherReplaysSampledHead(t *testing.T) {
 	p.ErrorMatcher = "quota exceeded"
 	meta.ProviderMap[1] = p
 
-	res, err := runRelayChat(t, meta, consts.StyleOpenAI, true)
-	if err != nil {
-		t.Fatalf("BalanceChat: %v", err)
-	}
+	before := relayInput()
+	before.Stream = true
+	res, _ := chatOK(t, consts.StyleOpenAI, before, meta)
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		t.Fatalf("read body: %v", err)
@@ -341,14 +306,8 @@ func TestBalanceChatErrorMatcherReplaysSampledHead(t *testing.T) {
 
 func TestBalanceChatDecisionInputErrorNotRelayError(t *testing.T) {
 	setupBalanceTestDB(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":{"message":"bad decision input"}}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	_, err := runRelayChat(t, relayTestMeta(srv.URL), consts.StyleOpenAIDecisions, false)
+	meta := jsonRelayMeta(t, http.StatusBadRequest, "", `{"error":{"message":"bad decision input"}}`)
+	_, _, err := tryChat(t, t.Context(), consts.StyleOpenAIDecisions, relayInput(), meta)
 	var inputErr *DecisionInputError
 	if !errors.As(err, &inputErr) {
 		t.Fatalf("err = %T %v, want *DecisionInputError", err, err)

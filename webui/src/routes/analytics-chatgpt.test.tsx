@@ -14,9 +14,7 @@ vi.mock("@/routes/providers/chatgpt-api", () => ({
   getChatgptUsage: vi.fn(),
 }))
 
-const mocked = {
-  getChatgptUsage: vi.mocked(getChatgptUsage),
-}
+const getUsage = vi.mocked(getChatgptUsage)
 
 function period(over: Partial<ChatgptUsagePeriod> = {}): ChatgptUsagePeriod {
   return {
@@ -44,7 +42,8 @@ function usage(over: Partial<ChatgptUsage> = {}): ChatgptUsage {
   }
 }
 
-function renderPage() {
+function renderPage(periods?: ChatgptUsagePeriod[]) {
+  if (periods) getUsage.mockResolvedValue(usage({ periods }))
   return render(
     <MemoryRouter initialEntries={["/analytics/chatgpt"]}>
       <AnalyticsChatgptPage />
@@ -59,14 +58,14 @@ function stat(label: string): HTMLElement {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  mocked.getChatgptUsage.mockResolvedValue(usage())
+  getUsage.mockResolvedValue(usage())
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
 
 describe("ChatGPT 网关用量页", () => {
   it("加载中不显示空态，并有返回分析与更新入口", async () => {
-    mocked.getChatgptUsage.mockReturnValue(new Promise(() => {}))
+    getUsage.mockReturnValue(new Promise(() => {}))
     renderPage()
 
     expect(screen.getByRole("status")).toHaveTextContent("加载网关用量")
@@ -102,21 +101,16 @@ describe("ChatGPT 网关用量页", () => {
   })
 
   it("没有用量记录时显示占位而不是零，模型占比同样不写 0%", async () => {
-    mocked.getChatgptUsage.mockResolvedValue(
-      usage({
-        periods: [
-          period({
-            reported: 0,
-            input: 0,
-            output: 0,
-            cached: 0,
-            requests: 10,
-            models: [{ name: "未记录模型", requests: 10, tokens: 0 }],
-          }),
-        ],
-      })
-    )
-    renderPage()
+    renderPage([
+      period({
+        reported: 0,
+        input: 0,
+        output: 0,
+        cached: 0,
+        requests: 10,
+        models: [{ name: "未记录模型", requests: 10, tokens: 0 }],
+      }),
+    ])
 
     await screen.findByText("用量概览")
     expect(stat("总 Token")).toHaveTextContent("—")
@@ -132,22 +126,17 @@ describe("ChatGPT 网关用量页", () => {
   })
 
   it("前五模型构成只列前五项并给出 Token 占比", async () => {
-    mocked.getChatgptUsage.mockResolvedValue(
-      usage({
-        periods: [
-          period({
-            models: Array.from({ length: 6 }, (_, index) => ({
-              name: `model-${index + 1}`,
-              requests: 1,
-              tokens: 100,
-            })),
-            input: 500,
-            output: 100,
-          }),
-        ],
-      })
-    )
-    renderPage()
+    renderPage([
+      period({
+        models: Array.from({ length: 6 }, (_, index) => ({
+          name: `model-${index + 1}`,
+          requests: 1,
+          tokens: 100,
+        })),
+        input: 500,
+        output: 100,
+      }),
+    ])
 
     expect(await screen.findByText("前五模型")).toBeInTheDocument()
     expect(screen.getByText("model-1")).toBeInTheDocument()
@@ -158,8 +147,7 @@ describe("ChatGPT 网关用量页", () => {
   })
 
   it("该时段无数据时给出空态而不是加载失败", async () => {
-    mocked.getChatgptUsage.mockResolvedValue(usage({ periods: [] }))
-    renderPage()
+    renderPage([])
 
     expect(await screen.findByText("该时段暂无网关用量")).toBeInTheDocument()
     expect(screen.queryByText("加载网关用量失败")).not.toBeInTheDocument()
@@ -171,7 +159,7 @@ describe("ChatGPT 网关用量页", () => {
     expect(await screen.findByText("用量概览")).toBeInTheDocument()
     expect(screen.getByText("gpt-a")).toBeInTheDocument()
 
-    mocked.getChatgptUsage.mockRejectedValueOnce(new Error("网关不可用"))
+    getUsage.mockRejectedValueOnce(new Error("网关不可用"))
     await user.click(screen.getByRole("button", { name: "更新" }))
 
     expect(await screen.findByText("加载网关用量失败")).toBeInTheDocument()
@@ -179,7 +167,7 @@ describe("ChatGPT 网关用量页", () => {
     expect(screen.queryByText("用量概览")).not.toBeInTheDocument()
     expect(screen.queryByText("gpt-a")).not.toBeInTheDocument()
 
-    mocked.getChatgptUsage.mockResolvedValueOnce(usage())
+    getUsage.mockResolvedValueOnce(usage())
     await user.click(screen.getByRole("button", { name: "重试" }))
     expect(await screen.findByText("用量概览")).toBeInTheDocument()
     expect(screen.getByText("gpt-a")).toBeInTheDocument()

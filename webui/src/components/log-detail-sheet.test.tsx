@@ -6,7 +6,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { LogDetailSheet } from "@/components/log-detail-sheet"
 import { getLogById, type ChatLog } from "@/lib/api"
 import { buildLogDiagnostic, renderLogDiagnosticMarkdown } from "@/lib/log-diagnostic"
+import { log as makeLog } from "@/routes/logs-test-fixtures"
 import { copyToClipboard } from "@/lib/utils"
+import { deferNextInAct } from "@/test/async"
 
 vi.mock("@/lib/api", () => ({ getLogById: vi.fn() }))
 vi.mock("@/lib/log-diagnostic", async (importOriginal) => {
@@ -28,7 +30,7 @@ const mocked = {
 }
 
 function log(over: Partial<ChatLog> = {}): ChatLog {
-  return {
+  return makeLog({
     ID: 424242,
     CreatedAt: "2026-10-02T10:00:00+08:00",
     Name: "SECRET_NAME",
@@ -36,45 +38,75 @@ function log(over: Partial<ChatLog> = {}): ChatLog {
     SessionID: "SECRET_SESSION",
     ProviderModel: "SECRET_MODEL",
     ProviderName: "SECRET_PROVIDER",
-    Status: "success",
-    Style: "openai",
     UserAgent: "SECRET_UA",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 1_000_000_000,
-    FirstChunkTime: 200_000_000,
     ChunkTime: 2_000_000_000,
-    Tps: 40,
-    ChatIO: true,
-    Size: 2048,
-    prompt_tokens: 1000,
-    completion_tokens: 500,
-    total_tokens: 1500,
-    prompt_tokens_details: { cached_tokens: 250 },
     key_name: "SECRET_KEY",
-    input_price: 0,
-    cache_read_price: 0,
-    output_price: 0,
     currency: "SECRET_CURRENCY",
     ...over,
-  }
+  })
 }
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  mocked.getLogById.mockResolvedValue(log())
+  mocked.getLogById.mockReset().mockResolvedValue(log())
   mocked.copyToClipboard.mockReset().mockResolvedValue(undefined)
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
 
 function renderSheet(props: { log?: ChatLog | null; logId?: number | null; peers?: ChatLog[] }) {
-  return render(
+  const sheet = (next: typeof props) => (
     <MemoryRouter>
-      <LogDetailSheet {...props} onClose={() => {}} />
+      <LogDetailSheet {...next} onClose={() => {}} />
     </MemoryRouter>
   )
+  const view = render(sheet(props))
+  return (next: typeof props) => view.rerender(sheet(next))
 }
+
+describe("LogDetailSheet · 按 ID 读取", () => {
+  it("切换时隐藏上一条详情和复制操作，区分未找到和读取失败", async () => {
+    const first = deferNextInAct(mocked.getLogById)
+    const second = deferNextInAct(mocked.getLogById)
+    const third = deferNextInAct(mocked.getLogById)
+    const rerender = renderSheet({ logId: 1 })
+    await first.resolve(log({ ID: 1 }))
+    expect(screen.getByText("SECRET_TRACE")).toBeInTheDocument()
+
+    rerender({ logId: 2 })
+    expect(screen.getByText("日志详情: 2")).toBeInTheDocument()
+    expect(screen.getByText("读取这条日志")).toBeInTheDocument()
+    expect(screen.queryByText("SECRET_TRACE")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "复制诊断" })).not.toBeInTheDocument()
+    await second.resolve(null)
+    expect(screen.getByText("这条记录不存在，或已被清理。")).toBeInTheDocument()
+
+    rerender({ logId: 3 })
+    await third.reject(new Error("offline"))
+    expect(screen.getByText("读取这条记录失败。")).toBeInTheDocument()
+    expect(screen.getByText("offline")).toBeInTheDocument()
+    expect(screen.queryByText("读取这条日志")).not.toBeInTheDocument()
+    expect(mocked.getLogById.mock.calls).toEqual([[1], [2], [3]])
+  })
+
+  it("没有错误消息的失败也不当作记录不存在", async () => {
+    mocked.getLogById.mockRejectedValueOnce(new Error(""))
+    renderSheet({ logId: 1 })
+    await waitFor(() => expect(screen.queryByText("读取这条日志")).not.toBeInTheDocument())
+    expect(screen.queryByText("这条记录不存在，或已被清理。")).not.toBeInTheDocument()
+    expect(screen.getByText("读取这条记录失败。")).toBeInTheDocument()
+  })
+
+  it("切回整行时不再加载，迟到的结果不覆盖当前行", async () => {
+    const stale = deferNextInAct(mocked.getLogById)
+    const rerender = renderSheet({ logId: 1 })
+    rerender({ log: log({ ID: 2, TraceID: "current" }) })
+    await stale.resolve(log({ ID: 1 }))
+    expect(screen.getByText("current")).toBeInTheDocument()
+    expect(screen.queryByText("读取这条日志")).not.toBeInTheDocument()
+    expect(mocked.getLogById).toHaveBeenCalledExactlyOnceWith(1)
+  })
+})
 
 describe("LogDetailSheet · 复制诊断", () => {
   it("未上报缓存时详情和复制诊断都不视为零命中", async () => {

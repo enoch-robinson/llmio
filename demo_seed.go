@@ -467,7 +467,7 @@ func demoSeedChatLogs(
 			ua, ip,
 			key.ID, sessionID, false,
 			errText, 0,
-			// Duration 按**纳秒**存（GORM 的约定，见 models/migrate_test.go 的上游夹具），
+			// Duration 按纳秒存，
 			// 所以直接给 time.Duration 本身，不是 Microseconds()。
 			int64(proxyTime), int64(firstChunk), int64(proxyTime),
 			tps, int(completion * 4),

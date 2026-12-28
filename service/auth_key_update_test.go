@@ -2,31 +2,34 @@ package service
 
 import (
 	"context"
-	"path/filepath"
+
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
+
 	"gorm.io/gorm"
 )
 
-func openAuthKeyUpdateTestDB(t *testing.T, name string) *gorm.DB {
+func requireKeyUsageCount(t *testing.T, db *gorm.DB, id uint, want int64) models.AuthKey {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), name)), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
+	var got models.AuthKey
+	if err := db.First(&got, id).Error; err != nil {
+		t.Fatalf("reload auth key %d: %v", id, err)
 	}
-	if err := db.AutoMigrate(&models.AuthKey{}); err != nil {
-		t.Fatalf("migrate: %v", err)
+	if got.UsageCount != want {
+		t.Fatalf("%s.UsageCount = %d, want %d", got.Name, got.UsageCount, want)
 	}
-	t.Cleanup(func() {
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-	return db
+	return got
+}
+
+func requireKeyUsageAt(t *testing.T, db *gorm.DB, id uint, count int64, usedAt time.Time) {
+	t.Helper()
+	got := requireKeyUsageCount(t, db, id, count)
+	if got.LastUsedAt == nil || !got.LastUsedAt.Equal(usedAt) {
+		t.Fatalf("%s.LastUsedAt = %v, want %v", got.Name, got.LastUsedAt, usedAt)
+	}
 }
 
 func resetAuthKeyUpdateState(t *testing.T) {
@@ -47,11 +50,8 @@ func resetAuthKeyUpdateState(t *testing.T) {
 func TestFlushKeyUpdatesDoesNotHoldMutexDuringDBWrite(t *testing.T) {
 	resetAuthKeyUpdateState(t)
 
-	db := openAuthKeyUpdateTestDB(t, "flush-lock.db")
-	key := models.AuthKey{Name: "k1", Key: "k1", Status: new(true), AllowAll: new(true)}
-	if err := db.Create(&key).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	db := openAuthFileDB(t, "flush-lock.db")
+	id := createTestAuthKey(t, db, "k1", "k1")
 
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -66,7 +66,7 @@ func TestFlushKeyUpdatesDoesNotHoldMutexDuringDBWrite(t *testing.T) {
 	}
 
 	models.DB = db
-	KeyUpdate(key.ID, time.Now())
+	KeyUpdate(id, time.Now())
 
 	flushDone := make(chan struct{})
 	go func() {
@@ -84,7 +84,7 @@ func TestFlushKeyUpdatesDoesNotHoldMutexDuringDBWrite(t *testing.T) {
 	enqueueDone := make(chan struct{})
 	go func() {
 		defer close(enqueueDone)
-		KeyUpdate(key.ID, time.Now())
+		KeyUpdate(id, time.Now())
 	}()
 
 	select {
@@ -100,7 +100,7 @@ func TestFlushKeyUpdatesDoesNotHoldMutexDuringDBWrite(t *testing.T) {
 
 	// 阻塞期间新入队的计数应留在 pending map 中，供下一次 flush 写入
 	mu.Lock()
-	remaining := updateCounts[keyUpdateKey{db: db, id: key.ID}].Count
+	remaining := updateCounts[keyUpdateKey{db: db, id: id}].Count
 	mu.Unlock()
 	if remaining != 1 {
 		t.Fatalf("remaining queued count = %d, want 1", remaining)
@@ -110,82 +110,46 @@ func TestFlushKeyUpdatesDoesNotHoldMutexDuringDBWrite(t *testing.T) {
 func TestKeyUpdateTracksDBReinitialization(t *testing.T) {
 	resetAuthKeyUpdateState(t)
 
-	db1 := openAuthKeyUpdateTestDB(t, "db1.db")
-	db2 := openAuthKeyUpdateTestDB(t, "db2.db")
-	k1 := models.AuthKey{Name: "k1", Key: "k1", Status: new(true), AllowAll: new(true)}
-	k2 := models.AuthKey{Name: "k2", Key: "k2", Status: new(true), AllowAll: new(true)}
-	if err := db1.Create(&k1).Error; err != nil {
-		t.Fatalf("create k1: %v", err)
-	}
-	if err := db2.Create(&k2).Error; err != nil {
-		t.Fatalf("create k2: %v", err)
-	}
+	db1 := openAuthFileDB(t, "db1.db")
+	db2 := openAuthFileDB(t, "db2.db")
+	id1 := createTestAuthKey(t, db1, "k1", "k1")
+	id2 := createTestAuthKey(t, db2, "k2", "k2")
 
 	models.DB = db1
-	KeyUpdate(k1.ID, time.Now())
+	KeyUpdate(id1, time.Now())
 	flushKeyUpdates(context.Background())
 
 	models.DB = db2
-	KeyUpdate(k2.ID, time.Now())
+	KeyUpdate(id2, time.Now())
 	flushKeyUpdates(context.Background())
 
-	var got1 models.AuthKey
-	if err := db1.First(&got1, k1.ID).Error; err != nil {
-		t.Fatalf("reload k1: %v", err)
-	}
-	if got1.UsageCount != 1 {
-		t.Fatalf("db1 k1.UsageCount = %d, want 1", got1.UsageCount)
-	}
-	var got2 models.AuthKey
-	if err := db2.First(&got2, k2.ID).Error; err != nil {
-		t.Fatalf("reload k2: %v", err)
-	}
-	if got2.UsageCount != 1 {
-		t.Fatalf("db2 k2.UsageCount = %d, want 1", got2.UsageCount)
-	}
+	requireKeyUsageCount(t, db1, id1, 1)
+	requireKeyUsageCount(t, db2, id2, 1)
 }
 
 func TestFlushKeyUpdatesSeparatesSameIDAcrossDatabases(t *testing.T) {
 	resetAuthKeyUpdateState(t)
 
-	db1 := openAuthKeyUpdateTestDB(t, "pending-db1.db")
-	db2 := openAuthKeyUpdateTestDB(t, "pending-db2.db")
-	k1 := models.AuthKey{Name: "k1", Key: "k1", Status: new(true), AllowAll: new(true)}
-	k2 := models.AuthKey{Name: "k2", Key: "k2", Status: new(true), AllowAll: new(true)}
-	if err := db1.Create(&k1).Error; err != nil {
-		t.Fatalf("create k1: %v", err)
-	}
-	if err := db2.Create(&k2).Error; err != nil {
-		t.Fatalf("create k2: %v", err)
-	}
-	if k1.ID != k2.ID {
-		t.Fatalf("test requires same key ID across databases, got %d and %d", k1.ID, k2.ID)
+	db1 := openAuthFileDB(t, "pending-db1.db")
+	db2 := openAuthFileDB(t, "pending-db2.db")
+	id1 := createTestAuthKey(t, db1, "k1", "k1")
+	id2 := createTestAuthKey(t, db2, "k2", "k2")
+	if id1 != id2 {
+		t.Fatalf("test requires same key ID across databases, got %d and %d", id1, id2)
 	}
 
 	usedAt1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	usedAt2 := usedAt1.Add(time.Minute)
 	models.DB = db1
-	KeyUpdate(k1.ID, usedAt1)
-	KeyUpdate(k1.ID, usedAt1)
+	KeyUpdate(id1, usedAt1)
+	KeyUpdate(id1, usedAt1)
 	models.DB = db2
-	KeyUpdate(k2.ID, usedAt2)
+	KeyUpdate(id2, usedAt2)
 
 	flushKeyUpdates(context.Background())
 
-	var got1 models.AuthKey
-	if err := db1.First(&got1, k1.ID).Error; err != nil {
-		t.Fatalf("reload k1: %v", err)
-	}
-	if got1.UsageCount != 2 || got1.LastUsedAt == nil || !got1.LastUsedAt.Equal(usedAt1) {
-		t.Fatalf("db1 k1 = {UsageCount:%d LastUsedAt:%v}, want {2 %v}", got1.UsageCount, got1.LastUsedAt, usedAt1)
-	}
-	var got2 models.AuthKey
-	if err := db2.First(&got2, k2.ID).Error; err != nil {
-		t.Fatalf("reload k2: %v", err)
-	}
-	if got2.UsageCount != 1 || got2.LastUsedAt == nil || !got2.LastUsedAt.Equal(usedAt2) {
-		t.Fatalf("db2 k2 = {UsageCount:%d LastUsedAt:%v}, want {1 %v}", got2.UsageCount, got2.LastUsedAt, usedAt2)
-	}
+	requireKeyUsageAt(t, db1, id1, 2, usedAt1)
+	requireKeyUsageAt(t, db2, id2, 1, usedAt2)
 	mu.Lock()
 	pending := len(updateCounts)
 	mu.Unlock()
@@ -197,11 +161,8 @@ func TestFlushKeyUpdatesSeparatesSameIDAcrossDatabases(t *testing.T) {
 func TestFlushKeyUpdatesParametersUsageCount(t *testing.T) {
 	resetAuthKeyUpdateState(t)
 
-	db := openAuthKeyUpdateTestDB(t, "flush-parameterized.db")
-	key := models.AuthKey{Name: "k1", Key: "k1", Status: new(true), AllowAll: new(true)}
-	if err := db.Create(&key).Error; err != nil {
-		t.Fatalf("create key: %v", err)
-	}
+	db := openAuthFileDB(t, "flush-parameterized.db")
+	id := createTestAuthKey(t, db, "k1", "k1")
 
 	var gotSQL string
 	var gotVars []any
@@ -218,7 +179,7 @@ func TestFlushKeyUpdatesParametersUsageCount(t *testing.T) {
 	usedAt := time.Now().Truncate(time.Second).UTC()
 	models.DB = db
 	for range 3 {
-		KeyUpdate(key.ID, usedAt)
+		KeyUpdate(id, usedAt)
 	}
 	flushKeyUpdates(context.Background())
 
@@ -235,14 +196,5 @@ func TestFlushKeyUpdatesParametersUsageCount(t *testing.T) {
 		t.Fatalf("usage_count increment missing from SQL vars: %#v", gotVars)
 	}
 
-	var got models.AuthKey
-	if err := db.First(&got, key.ID).Error; err != nil {
-		t.Fatalf("reload key: %v", err)
-	}
-	if got.UsageCount != 3 {
-		t.Fatalf("UsageCount = %d, want 3", got.UsageCount)
-	}
-	if got.LastUsedAt == nil || !got.LastUsedAt.Equal(usedAt) {
-		t.Fatalf("LastUsedAt = %v, want %v", got.LastUsedAt, usedAt)
-	}
+	requireKeyUsageAt(t, db, id, 3, usedAt)
 }

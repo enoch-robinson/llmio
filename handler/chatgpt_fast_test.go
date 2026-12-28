@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	assertCalls := func(w *httptest.ResponseRecorder, status int, start int, expected ...string) {
 		t.Helper()
 		got := (*tiers)[start:]
-		if w.Code != status || len(got) != len(expected) || strings.Join(got, ",") != strings.Join(expected, ",") || strings.Contains(w.Body.String(), "PRIVATE") {
+		if w.Code != status || !slices.Equal(got, expected) || strings.Contains(w.Body.String(), "PRIVATE") {
 			t.Fatalf("HTTP %d tiers=%q, want %d %q", w.Code, got, status, expected)
 		}
 	}
@@ -50,9 +51,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	}
 	*reject = true
 	check("personal-code", 400, "fast")
-	if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("fast_fallback", true).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("fast_fallback", true).Error)
 	service.InvalidateModelRouteCache()
 	*event = strings.Replace(completed, `"priority"`, `"default"`, 1)
 	check("personal-code", 200, "fast", "default")
@@ -82,25 +81,22 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	check("personal-code", 400, "fast")
 	*reject = false
 	*event = completed
-	waitFor(t, "Fast logs", func() bool { return len(service.RunningLogs()) == 0 })
-	flushAsyncLogs(t)
+	waitRelayLogs(t)
 	var stats struct {
-		Data struct {
-			Requests   int `json:"fast_requests"`
-			Verified   int `json:"verified"`
-			Downgraded int `json:"downgraded"`
-			Tokens     int `json:"fast_tokens"`
-		}
+		Requests   int `json:"fast_requests"`
+		Verified   int `json:"verified"`
+		Downgraded int `json:"downgraded"`
+		Tokens     int `json:"fast_tokens"`
 	}
 	const admin = "administrator"
 	const report = "/api/chatgpt/fast/stats"
 	const probe = "/api/chatgpt/fast/test"
-	if w := request("GET", report+"?authorized_at="+url.QueryEscape(authorized.Add(-time.Second).Format(time.RFC3339Nano)), admin, nil); !strings.Contains(w.Body.String(), `"code":400`) {
-		t.Fatal("statistics visible to stale panel")
-	}
+	stale := request("GET", report+"?authorized_at="+url.QueryEscape(authorized.Add(-time.Second).Format(time.RFC3339Nano)), admin, nil)
+	checkEnvelope(t, "Fast statistics for stale panel", stale, 200, 400, nil)
 	w := request("GET", report+"?authorized_at="+url.QueryEscape(authorized.Format(time.RFC3339Nano)), admin, nil)
-	if json.Unmarshal(w.Body.Bytes(), &stats) != nil || stats.Data.Requests != 14 || stats.Data.Verified != 5 || stats.Data.Downgraded != 3 || stats.Data.Tokens != 35 {
-		t.Fatalf("Fast stats: %+v", stats.Data)
+	checkEnvelope(t, report, w, 200, 200, &stats)
+	if stats.Requests != 14 || stats.Verified != 5 || stats.Downgraded != 3 || stats.Tokens != 35 {
+		t.Fatalf("Fast stats: %+v", stats)
 	}
 	start = len(*tiers)
 	payload := gin.H{"upstream": "upstream", "authorized_at": authorized.Add(-time.Second), "confirm": true}
@@ -139,9 +135,7 @@ func testFastGateway(t *testing.T, request func(string, string, string, any) *ht
 	// Legacy extra_body may set a tier directly or via a JSON path. Neither
 	// may mask an explicit conflict, or opt an unsuspecting client into Fast.
 	for _, extra := range []string{`{"service_tier":"default"}`, `{"service_tier":"fast"}`, `{"service_tier.nested":true}`} {
-		if err := models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("extra_body", extra).Error; err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "upstream").Update("extra_body", extra).Error)
 		service.InvalidateModelRouteCache()
 		check("standard", 400)
 		start = len(*tiers)

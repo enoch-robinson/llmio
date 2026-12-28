@@ -5,85 +5,13 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// 请求体里判定各能力标记所需的键名，以 `"key"` 形式预编码。
-//
-// 这些判定（tools / response_format / image_url / session_id）在**每个**聊天
-// 请求上都要跑一遍，而请求体动辄几十 KB。gjson.GetBytes 每次都要从头扫一遍
-// 整个对象，并且把命中路径的整段 raw 复制成字符串——`messages` 一次就是整包
-// 拷贝。绝大多数请求既没有工具、没有结构化输出、也没有图片，于是绝大部分扫描
-// 与拷贝都是白做的。
-//
-// 先用 bytes.Contains 做子串预筛，命中才交给 gjson 解析：键在 JSON 里必然以
-// `"key"` 的形式出现，所以不会漏判；值里恰好出现这个词只会多一次无害的扫描。
-// 与 process.go 里对 SSE chunk 做 error/usage 预筛是同一套思路。
-var (
-	jsonToolsKey          = []byte(`"tools"`)
-	jsonResponseFormatKey = []byte(`"response_format"`)
-	jsonSessionIDKey      = []byte(`"session_id"`)
-	jsonImageURLKey       = []byte(`"image_url"`)
-	jsonImageKey          = []byte(`"image"`)
-	jsonInputImageKey     = []byte(`"input_image"`)
-	jsonInlineDataKey     = []byte(`"inlineData"`)
-	jsonInlineDataSnake   = []byte(`"inline_data"`)
-	jsonFileDataKey       = []byte(`"fileData"`)
-	jsonFileDataSnake     = []byte(`"file_data"`)
-)
-
-// hasKey 报告请求体里是否出现过 key（含引号的预编码形式）。
-func hasKey(data, key []byte) bool { return bytes.Contains(data, key) }
-
-// toolsPresent 判定 tools 字段是否是一个非空集合。
-//
-// 与 `len(tools.Array()) != 0` 等价，但 Array() 会把整个工具数组物化成一个
-// []gjson.Result（每个工具一条），这里只数元素个数，不分配。
-func toolsPresent(data []byte) bool {
-	if !hasKey(data, jsonToolsKey) {
-		return false
-	}
-	tools := gjson.GetBytes(data, "tools")
-	if !tools.Exists() {
-		return false
-	}
-	// 非数组（对象/字符串等）在原实现里 Array() 返回单元素切片，视为“有”。
-	return !tools.IsArray() || tools.Get("#").Int() != 0
-}
-
-// sessionIDFrom 提取 session_id；键不存在时不做整包扫描。返回空串与原地相同。
-func sessionIDFrom(data []byte) string {
-	if !hasKey(data, jsonSessionIDKey) {
-		return ""
-	}
-	return gjson.GetBytes(data, "session_id").String()
-}
-
-// openAIMessagesHaveImage 扫 OpenAI messages，判定是否存在 image_url 内容块。
-func openAIMessagesHaveImage(data []byte) bool {
-	image := false
-	gjson.GetBytes(data, "messages").ForEach(func(_, value gjson.Result) bool {
-		if image {
-			return false
-		}
-		if value.Get("role").String() == "user" {
-			value.Get("content").ForEach(func(_, content gjson.Result) bool {
-				if content.Get("type").String() == "image_url" {
-					image = true
-					return false
-				}
-				return true
-			})
-		}
-		return true
-	})
-	return image
-}
-
 type Before struct {
-	prepared         *privacy.Body
 	original         []byte
 	plan             *privacy.Plan
 	protected        bool
@@ -94,13 +22,7 @@ type Before struct {
 	structuredOutput bool
 	image            bool
 	SessionID        string
-	// hasSessionID 记录请求体顶层是否真的有 session_id 键（与
-	// gjson.GetBytes(data,"session_id").Exists() 同义）。
-	//
-	// 它是给 buildUpstreamBody 用的：删除 session_id 之前的那次存在性检查
-	// 会在 32 MB body 上扫 6 ms，而顶层解析本来就要遍历一遍 body，顺手记下来
-	// 就省掉了每次转发/自愈重发的重复扫描。布尔值必须在解析时定下——转发时
-	// 拿到的 body 可能已被协议转换改写，不能再回头判断。
+	// 转发时 body 可能已被协议转换改写，必须在解析时记录顶层 session_id 是否存在。
 	hasSessionID bool
 	raw          []byte
 }
@@ -112,207 +34,187 @@ func (b *Before) ClearRaw() {
 	b.raw = nil
 }
 
-// NewBeforerGemini 返回一个与现有 pre-processor 风格一致的 Gemini 解析器。
-// 注意：Gemini 模型来自 URL 路径，不在 body 中。
+func takeFirst(dst *gjson.Result, value gjson.Result) {
+	if !dst.Exists() {
+		*dst = value
+	}
+}
+
+func toolsPresent(tools gjson.Result) bool {
+	// 非数组（对象/字符串等）在原实现里 Array() 返回单元素切片，视为“有”。
+	return tools.Exists() && (!tools.IsArray() || tools.Get("#").Int() != 0)
+}
+
+func userImage(body string, messages gjson.Result, kind string) bool {
+	if !strings.Contains(body, `"`+kind+`"`) {
+		return false
+	}
+	var found bool
+	messages.ForEach(func(_, message gjson.Result) bool {
+		if message.Get("role").String() == "user" {
+			message.Get("content").ForEach(func(_, part gjson.Result) bool {
+				found = part.Get("type").String() == kind
+				return !found
+			})
+		}
+		return !found
+	})
+	return found
+}
+
+// NewBeforerGemini 的模型来自 URL 路径，不在 body 中。
 func NewBeforerGemini(model string, stream bool) Beforer {
 	return func(data []byte) (*Before, error) {
 		if model == "" {
 			return nil, errors.New("model is empty")
 		}
-
-		var toolCall bool
-		if toolsPresent(data) {
-			toolCall = true
+		body := bytesToString(data)
+		b := &Before{Model: model, Stream: stream, raw: data}
+		var session, tools, contents gjson.Result
+		seenMIME := map[[2]string]bool{}
+		gjson.Parse(body).ForEach(func(key, value gjson.Result) bool {
+			switch key.Str {
+			case "session_id":
+				takeFirst(&session, value)
+			case "tools":
+				takeFirst(&tools, value)
+			case "toolConfig", "tool_config":
+				b.toolCall = true
+			case "contents":
+				takeFirst(&contents, value)
+			case "generationConfig", "generation_config", "config":
+				b.structuredOutput = b.structuredOutput || geminiStructured(key.Str, value, seenMIME)
+			}
+			return true
+		})
+		b.SessionID, b.hasSessionID = strings.Clone(session.String()), session.Exists()
+		b.toolCall = b.toolCall || toolsPresent(tools) && strings.Contains(body, `"tools"`)
+		checkImage := strings.Contains(body, `"inlineData"`) || strings.Contains(body, `"inline_data"`) ||
+			strings.Contains(body, `"fileData"`) || strings.Contains(body, `"file_data"`)
+		checkTools := strings.Contains(contents.Raw, `"function`) || strings.Contains(contents.Raw, `\`)
+		needParts := func() bool {
+			return checkTools && !b.toolCall || checkImage && !b.image
 		}
-		if gjson.GetBytes(data, "toolConfig").Exists() || gjson.GetBytes(data, "tool_config").Exists() {
-			toolCall = true
-		}
-		if !toolCall {
-			gjson.GetBytes(data, "contents").ForEach(func(_, content gjson.Result) bool {
-				if toolCall {
-					return false
-				}
+		if needParts() {
+			contents.ForEach(func(_, content gjson.Result) bool {
 				content.Get("parts").ForEach(func(_, part gjson.Result) bool {
-					if part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
-						part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
-						toolCall = true
-						return false
+					if checkTools && !b.toolCall {
+						b.toolCall = part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
+							part.Get("functionResponse").Exists() || part.Get("function_response").Exists()
 					}
-					return true
+					if checkImage && !b.image {
+						b.image = geminiImage(part, "inlineData", "inline_data") || geminiImage(part, "fileData", "file_data")
+					}
+					return needParts()
 				})
-				return true
+				return needParts()
 			})
 		}
-
-		var structuredOutput bool
-		if gjson.GetBytes(data, "generationConfig.responseJsonSchema").Exists() ||
-			gjson.GetBytes(data, "generationConfig.response_json_schema").Exists() ||
-			gjson.GetBytes(data, "generation_config.responseJsonSchema").Exists() ||
-			gjson.GetBytes(data, "generation_config.response_json_schema").Exists() ||
-			gjson.GetBytes(data, "config.responseJsonSchema").Exists() ||
-			gjson.GetBytes(data, "config.response_json_schema").Exists() {
-			structuredOutput = true
-		}
-		if strings.EqualFold(gjson.GetBytes(data, "generationConfig.responseMimeType").String(), "application/json") ||
-			strings.EqualFold(gjson.GetBytes(data, "generationConfig.response_mime_type").String(), "application/json") ||
-			strings.EqualFold(gjson.GetBytes(data, "generation_config.responseMimeType").String(), "application/json") ||
-			strings.EqualFold(gjson.GetBytes(data, "generation_config.response_mime_type").String(), "application/json") ||
-			strings.EqualFold(gjson.GetBytes(data, "config.responseMimeType").String(), "application/json") ||
-			strings.EqualFold(gjson.GetBytes(data, "config.response_mime_type").String(), "application/json") {
-			structuredOutput = true
-		}
-
-		var image bool
-		if bytes.Contains(data, jsonInlineDataKey) || bytes.Contains(data, jsonInlineDataSnake) ||
-			bytes.Contains(data, jsonFileDataKey) || bytes.Contains(data, jsonFileDataSnake) {
-			gjson.GetBytes(data, "contents").ForEach(func(_, content gjson.Result) bool {
-				if image {
-					return false
-				}
-				content.Get("parts").ForEach(func(_, part gjson.Result) bool {
-					if image {
-						return false
-					}
-
-					// 支持 camelCase 与 snake_case 两种字段命名
-					inlineData := part.Get("inlineData")
-					if !inlineData.Exists() {
-						inlineData = part.Get("inline_data")
-					}
-					if inlineData.Exists() {
-						mimeType := inlineData.Get("mimeType").String()
-						if mimeType == "" {
-							mimeType = inlineData.Get("mime_type").String()
-						}
-						if strings.HasPrefix(mimeType, "image/") {
-							image = true
-							return false
-						}
-					}
-
-					fileData := part.Get("fileData")
-					if !fileData.Exists() {
-						fileData = part.Get("file_data")
-					}
-					if fileData.Exists() {
-						mimeType := fileData.Get("mimeType").String()
-						if mimeType == "" {
-							mimeType = fileData.Get("mime_type").String()
-						}
-						if strings.HasPrefix(mimeType, "image/") {
-							image = true
-							return false
-						}
-					}
-					return true
-				})
-				return true
-			})
-		}
-
-		session := gjson.GetBytes(data, "session_id")
-		return &Before{
-			Model:            model,
-			Stream:           stream,
-			toolCall:         toolCall,
-			structuredOutput: structuredOutput,
-			image:            image,
-			SessionID:        strings.Clone(session.String()),
-			hasSessionID:     session.Exists(),
-			raw:              data,
-		}, nil
+		return b, nil
 	}
+}
+
+func geminiImage(part gjson.Result, camel, snake string) bool {
+	data := part.Get(camel)
+	if !data.Exists() {
+		data = part.Get(snake)
+	}
+	if !data.Exists() {
+		return false
+	}
+	mime := data.Get("mimeType").String()
+	if mime == "" {
+		mime = data.Get("mime_type").String()
+	}
+	return strings.HasPrefix(mime, "image/")
+}
+
+func geminiStructured(config string, value gjson.Result, seenMIME map[[2]string]bool) bool {
+	if value.Get("responseJsonSchema").Exists() || value.Get("response_json_schema").Exists() {
+		return true
+	}
+	for _, key := range []string{"responseMimeType", "response_mime_type"} {
+		path := [2]string{config, key}
+		if mime := value.Get(key); mime.Exists() && !seenMIME[path] {
+			seenMIME[path] = true
+			if strings.EqualFold(mime.Str, "application/json") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func BeforerOpenAI(data []byte) (*Before, error) {
-	// 一次顶层 ForEach 同时取 model / stream / session_id / response_format / tools。
-	//
-	// 旧实现在解析之外还散着 4~5 次 bytes.Contains 预筛 + 一次 stream_options 预筛，
-	// 每个都要把整段 body 扫一遍——64KB 请求体上这些预筛占了解析阶段 80% 以上的时间，
-	// 比真正的 gjson 解析还贵。顶层键已经在这一遍里拿到，预筛应声消失。
-	//
-	// 解析用 bytesToString 的零拷贝视图：gjson.ParseBytes 每次都会把整段 body 复制
-	// 一份（见 zerocopy.go），而 64KB 上这一步比解析本身还贵。取到的字符串都是暂用值，
-	// 不会越出 data 的生命周期。
-	root := gjson.Parse(bytesToString(data))
-	var model, sessionID string
-	var stream, hasTools, hasStreamOptions, hasResponseFormat, hasSessionID bool
-	root.ForEach(func(key, value gjson.Result) bool {
+	return beforeMessages(data, consts.StyleOpenAI)
+}
+
+func BeforerOpenAIRes(data []byte) (*Before, error) {
+	return beforeMessages(data, consts.StyleOpenAIRes)
+}
+
+func BeforerAnthropic(data []byte) (*Before, error) {
+	return beforeMessages(data, consts.StyleAnthropic)
+}
+
+func beforeMessages(data []byte, style string) (*Before, error) {
+	body := bytesToString(data)
+	b := &Before{raw: data}
+	var tools, messages, input, format, usage gjson.Result
+	var hasStreamOptions bool
+	gjson.Parse(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
-			model = value.Str
+			b.Model = value.Str
 		case "stream":
-			stream = value.Bool()
+			b.Stream = value.Bool()
 		case "session_id":
-			sessionID = value.Str
-			hasSessionID = value.Exists()
+			b.SessionID, b.hasSessionID = value.Str, value.Exists()
 		case "tools":
-			hasTools = true
+			takeFirst(&tools, value)
+		case "messages":
+			takeFirst(&messages, value)
+		case "input":
+			takeFirst(&input, value)
+		case "text":
+			takeFirst(&format, value.Get("format.type"))
 		case "stream_options":
 			hasStreamOptions = true
+			takeFirst(&usage, value.Get("include_usage"))
 		case "response_format":
-			hasResponseFormat = true
+			b.structuredOutput = true
 		}
 		return true
 	})
-	if model == "" {
+	if b.Model == "" {
 		return nil, errors.New("model is empty")
 	}
-	clientUsage := stream && hasStreamOptions && gjson.GetBytes(data, "stream_options.include_usage").Bool()
-	if stream {
-		// 为 processTee 记录 usage 添加选项 PS:很多客户端只会开启 stream 而不会开启 include_usage
-		//
-		// 写子键而不是整个 stream_options：后者会把客户端同时设的其它选项
-		// （如 include_obfuscation）整块冲掉。
-		//
-		// 客户端已经设成 true 时跳过这次整包拷贝；hasStreamOptions 来自上面那一遍，
-		// 只有真有这个键时才去读它。
-		if !clientUsage {
+	// Model/SessionID 来自 gjson 的 body 子串。不复制出来会让整个请求体跟着日志或缓存存活。
+	b.Model, b.SessionID = strings.Clone(b.Model), strings.Clone(b.SessionID)
+	b.toolCall = toolsPresent(tools) && (style == consts.StyleOpenAI || strings.Contains(body, `"tools"`))
+	switch style {
+	case consts.StyleOpenAI:
+		b.clientUsage = b.Stream && usage.Bool()
+		if b.Stream && !b.clientUsage {
 			// 隐私策略可能在预处理之后才启用。限制容量，保证原始 JSON 始终可校验。
-			newData, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
+			updated, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
 			if err != nil {
 				return nil, err
 			}
-			data = newData
+			b.raw = updated
 		}
+		b.image = userImage(body, messages, "image_url")
+	case consts.StyleOpenAIRes:
+		b.structuredOutput = format.Str == "json_schema"
+		b.image = userImage(body, input, "input_image")
+	case consts.StyleAnthropic:
+		b.structuredOutput = b.toolCall
+		b.image = userImage(body, messages, "image")
 	}
-	// tools 只看"是不是非空集合"：值是数组时为空数组不算，其余形状照旧算有。
-	var toolCall bool
-	if hasTools {
-		tools := gjson.GetBytes(data, "tools")
-		toolCall = tools.Exists() && (!tools.IsArray() || tools.Get("#").Int() != 0)
-	}
-	var structuredOutput bool
-	if hasResponseFormat && gjson.GetBytes(data, "response_format").Exists() {
-		structuredOutput = true
-	}
-	var image bool
-	// image 的预筛仍需要：它是一条贯穿 messages 的深层扫描，远超一次线性 Contains。
-	if hasKey(data, jsonImageURLKey) {
-		image = openAIMessagesHaveImage(data)
-	}
-	return &Before{
-		// Model/SessionID 来自 gjson 的 body 子串。不复制出来的话，Go 字符串会
-		// 让整个请求体（可达 32 MB）跟着 ChatLog/路由缓存一起存活，ClearRaw 也救不回来。
-		Model:            strings.Clone(model),
-		Stream:           stream,
-		clientUsage:      clientUsage,
-		toolCall:         toolCall,
-		structuredOutput: structuredOutput,
-		image:            image,
-		SessionID:        strings.Clone(sessionID),
-		hasSessionID:     hasSessionID,
-		raw:              data,
-	}, nil
+	return b, nil
 }
 
-// setIncludeUsage 把 stream_options.include_usage=true 写进请求体。
-//
-// 走两条路，取决于客户端是否已有 stream_options：
-//   - 没有（绝大多数）：直接在末尾补一个键。省掉 sjson 的整包重编码（64KB 实测
-//     约 24µs 与一次 74KB 分配），输出是合法 JSON，只是键序与原实现不同——请求体
-//     的键序对上游没有语义。
-//   - 已有：交给 sjson 合并进那个对象，以免出现重复键（重复键在不同上游行为不一）。
+// 已有 stream_options 时合并子键，保留客户端设置的其他选项。
 func setIncludeUsage(data []byte, hasStreamOptions bool) ([]byte, error) {
 	if !hasStreamOptions {
 		if out := appendStreamOptions(data); out != nil {
@@ -322,64 +224,28 @@ func setIncludeUsage(data []byte, hasStreamOptions bool) ([]byte, error) {
 	return sjson.SetBytes(data, "stream_options.include_usage", true)
 }
 
-// appendStreamOptions 在 JSON 对象末尾追加 `,"stream_options":{"include_usage":true}`。
-//
-// 只在 data 是非空对象（去掉尾部空白后以 '}' 结尾）、且 '{' 之后确有成员（不是 `{}`）
-// 时调用；否则返回 nil 让调用方退回 sjson。请求体已经过 model 解析，正常情况下一定
-// 是带成员的对象——空对象 `{}` 会被 model 检查挡在前面，这里只是防御。
+// 容量足够时原地插入，调用方若需保留原始数据必须先限制切片容量。
 func appendStreamOptions(data []byte) []byte {
-	end := len(data)
-	for end > 0 && (data[end-1] == ' ' || data[end-1] == '\t' || data[end-1] == '\n' || data[end-1] == '\r') {
-		end--
-	}
-	if end == 0 || data[end-1] != '}' {
-		return nil
-	}
-	// 找到开头（跳过前导空白）并确认 '}' 之前不是 '{'，否则补逗号会产生非法 JSON。
-	head := 0
-	for head < end && (data[head] == ' ' || data[head] == '\t' || data[head] == '\n' || data[head] == '\r') {
-		head++
-	}
-	if head >= end-1 || data[head] != '{' {
-		return nil
-	}
-	// 空对象（`{}`、`{  }`）同样不能补逗号：`{, ...}` 不是合法 JSON。
-	// 扫描在第一个非空白字节处停下，正常请求体（`{"model":...`）只走一步。
-	i := head + 1
-	for i < end-1 && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
-		i++
-	}
-	if i >= end-1 {
+	const space = " \t\r\n"
+	trimmed := bytes.TrimRight(data, space)
+	object := bytes.TrimLeft(trimmed, space)
+	if len(object) < 3 || object[0] != '{' || object[len(object)-1] != '}' ||
+		len(bytes.TrimLeft(object[1:len(object)-1], space)) == 0 {
 		return nil
 	}
 	const key = `,"stream_options":{"include_usage":true}`
-	// 新文档 = 原 '}' 之前的内容 + key + '}' + 原 '}' 之后的尾部空白。
-	// 长度与"新建切片再 append"完全一致，只是多了一条容量足够时原地插入的快路径。
-	need := end - 1 + len(key) + 1 + len(data) - end
-
-	// 容量不够（或调用方要求保留原始数据）：一次性分配精确容量。
-	// 容量够且允许原地：把尾部空白右移、原地写入 key 与新的 '}'。
-	//
-	// 原地写的**所有权前提**：调用方在拿到返回值后不再使用传入的 data（尤其是
-	// 不能再按原长度把它当成完整 JSON——原末尾的 '}' 已被逗号覆盖）。
-	// BeforerOpenAI 不拥有原始请求，因此预先限制切片容量。
-	//
-	// 语义与"新建切片再 append"逐字节相同：原 '}' 之前的内容 + key + '}' + 尾部空白。
+	pos := len(trimmed) - 1
+	need := len(data) + len(key)
+	var out []byte
 	if cap(data) < need {
-		out := make([]byte, 0, need)
-		out = append(out, data[:end-1]...)
-		out = append(out, key...)
-		out = append(out, '}')
-		out = append(out, data[end:]...)
-		return out
+		out = make([]byte, need)
+		copy(out, data[:pos])
+	} else {
+		out = data[:need]
 	}
-
-	tail := len(data) - end
-	data = data[:need]
-	copy(data[end-1+len(key)+1:], data[end:end+tail])
-	copy(data[end-1:], key)
-	data[end-1+len(key)] = '}'
-	return data
+	copy(out[pos+len(key):], data[pos:])
+	copy(out[pos:], key)
+	return out
 }
 
 func BeforerOpenAIDecisions(data []byte) (*Before, error) {
@@ -407,7 +273,7 @@ func BeforerOpenAIDecisions(data []byte) (*Before, error) {
 	before := &Before{Model: strings.Clone(model.Str), SessionID: strings.Clone(session.Str), hasSessionID: session.Exists(), raw: data}
 	// Only image parts are routing signals; arbitrary input_json evidence can
 	// itself contain keys like "type": "input_image".
-	if hasKey(data, jsonInputImageKey) {
+	if bytes.Contains(data, []byte(`"input_image"`)) {
 		input.ForEach(func(_, item gjson.Result) bool {
 			before.image = item.Get(`content.#(type=="input_image")`).Exists() || item.Get(`output.#(type=="input_image")`).Exists()
 			return !before.image
@@ -417,116 +283,4 @@ func BeforerOpenAIDecisions(data []byte) (*Before, error) {
 		}
 	}
 	return before, nil
-}
-
-func BeforerOpenAIRes(data []byte) (*Before, error) {
-	root := gjson.Parse(bytesToString(data))
-	var model, sessionID string
-	var stream, hasSessionID bool
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
-		case "model":
-			model = value.Str
-		case "stream":
-			stream = value.Bool()
-		case "session_id":
-			sessionID = value.Str
-			hasSessionID = value.Exists()
-		}
-		return true
-	})
-	if model == "" {
-		return nil, errors.New("model is empty")
-	}
-	var toolCall bool
-	if toolsPresent(data) {
-		toolCall = true
-	}
-	var structuredOutput bool
-	if root.Get("text.format.type").Str == "json_schema" {
-		structuredOutput = true
-	}
-	var image bool
-	if hasKey(data, jsonInputImageKey) {
-		root.Get("input").ForEach(func(_, value gjson.Result) bool {
-			if image {
-				return false
-			}
-			if value.Get("role").String() == "user" {
-				value.Get("content").ForEach(func(_, value gjson.Result) bool {
-					if value.Get("type").String() == "input_image" {
-						image = true
-						return false
-					}
-					return true
-				})
-			}
-			return true
-		})
-	}
-	return &Before{
-		// Model/SessionID 来自 gjson 的 body 子串。不复制出来的话，Go 字符串会
-		// 让整个请求体（可达 32 MB）跟着 ChatLog/路由缓存一起存活，ClearRaw 也救不回来。
-		Model:            strings.Clone(model),
-		Stream:           stream,
-		toolCall:         toolCall,
-		structuredOutput: structuredOutput,
-		image:            image,
-		SessionID:        strings.Clone(sessionID),
-		hasSessionID:     hasSessionID,
-		raw:              data,
-	}, nil
-}
-
-func BeforerAnthropic(data []byte) (*Before, error) {
-	root := gjson.Parse(bytesToString(data))
-	var model, sessionID string
-	var stream, hasSessionID bool
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
-		case "model":
-			model = value.Str
-		case "stream":
-			stream = value.Bool()
-		case "session_id":
-			sessionID = value.Str
-			hasSessionID = value.Exists()
-		}
-		return true
-	})
-	if model == "" {
-		return nil, errors.New("model is empty")
-	}
-	var toolCall bool
-	if toolsPresent(data) {
-		toolCall = true
-	}
-	var image bool
-	if hasKey(data, jsonImageKey) {
-		root.Get("messages").ForEach(func(_, value gjson.Result) bool {
-			if image {
-				return false
-			}
-			if value.Get("role").String() == "user" {
-				value.Get("content").ForEach(func(_, value gjson.Result) bool {
-					if value.Get("type").String() == "image" {
-						image = true
-						return false
-					}
-					return true
-				})
-			}
-			return true
-		})
-	}
-	return &Before{
-		Model:            strings.Clone(model),
-		Stream:           stream,
-		toolCall:         toolCall,
-		structuredOutput: toolCall,
-		image:            image,
-		SessionID:        strings.Clone(sessionID),
-		hasSessionID:     hasSessionID,
-		raw:              data,
-	}, nil
 }

@@ -13,18 +13,31 @@ import (
 
 type credentialEmitter = func(kind, rule string, start, end int)
 
-// key is a decoded field name, never a path or a fragment of surrounding text.
-func parseCredentials(text, key string, emit credentialEmitter) {
-	parseScopedCredentials(text, key, emit, nil)
+// Scope controls recognition. Only a grammar that decoded an escaped
+// literal can attest its source for alias propagation.
+type credentialParser struct {
+	emit    credentialEmitter
+	focused bool
+	source  *literalSource
 }
 
-// Only focused requests distinguish escaped literals from scalar bytes.
-func parseScopedCredentials(text, key string, emit, literal credentialEmitter) {
-	if text == "" || emit == nil {
+func (p credentialParser) literalSink(source literalSource) credentialEmitter {
+	if p.source == nil {
+		return p.emit
+	}
+	return func(kind, rule string, start, end int) {
+		*p.source = source
+		p.emit(kind, rule, start, end)
+		*p.source = literalNone
+	}
+}
+
+// key is a decoded field name, never a path or a fragment of surrounding text.
+func (p credentialParser) credentials(text, key string) {
+	if text == "" || p.emit == nil {
 		return
 	}
-	focused := literal != nil
-	if emitCredentialField(text, text, key, 0, focused, emit) {
+	if emitCredentialField(text, text, key, 0, p.focused, p.emit) {
 		return
 	}
 	doc := strings.TrimSpace(text)
@@ -33,15 +46,12 @@ func parseScopedCredentials(text, key string, emit, literal credentialEmitter) {
 	}
 	if doc[0] == '{' || doc[0] == '[' {
 		if utf8.ValidString(text) && json.Valid([]byte(text)) {
-			if focused {
-				emit = literal
-			}
-			parseCredentialJSON(text, focused, emit)
+			parseCredentialJSON(text, p.focused, p.literalSink(literalJSON))
 		}
 		return
 	}
 
-	parseCredentialRecords(text, focused, emit)
+	parseCredentialRecords(text, p.focused, p.emit)
 }
 
 // Only complete protocol records, not substrings of arbitrary prose.
@@ -127,30 +137,9 @@ func emitCredentialField(raw, decoded, key string, start int, focused bool, emit
 	// Preserve the field policy and separately identify the payload for
 	// copy protection before the caller merges overlapping spans.
 	if strings.EqualFold(key, "authorization") || strings.EqualFold(key, "proxy-authorization") {
-		emitHTTPAuth(decoded, 0, true, func(kind, rule string, a, b int) {
-			if len(raw) != len(decoded) {
-				a, b = authJSONOffset(raw, a), authJSONOffset(raw, b)
-			}
-			emit(kind, rule, start+a, start+b)
-		})
+		emitHTTPAuth(decoded, 0, true, literalOffsets(raw, decoded, start, emit))
 	}
 	return true
-}
-
-// An accepted HTTP authorization value is ASCII. Each decoded byte
-// consumes one literal byte, a two-byte escape or a six-byte JSON escape.
-func authJSONOffset(raw string, decoded int) int {
-	i := 0
-	for range decoded {
-		if raw[i] != '\\' {
-			i++
-		} else if raw[i+1] == 'u' {
-			i += 6
-		} else {
-			i += 2
-		}
-	}
-	return i
 }
 
 // The entire document has already passed json.Valid. Token offsets preserve
@@ -200,6 +189,13 @@ func parseCredentialJSON(text string, focused bool, emit credentialEmitter) {
 }
 
 func parseLiteralRecords(raw, decoded string, offset int, emit credentialEmitter) {
+	// Nested protocol records are only parsed in focused scope.
+	parseCredentialRecords(decoded, true, literalOffsets(raw, decoded, offset, emit))
+}
+
+// Both structured authorization payloads and nested records report decoded
+// byte ranges. Always pass their original, escaped spans to the policy.
+func literalOffsets(raw, decoded string, offset int, emit credentialEmitter) credentialEmitter {
 	// Record offsets are monotone, except for a payload inside a complete
 	// ApiKey header. Map from the start of the last span, not its end.
 	var source, pos int
@@ -231,8 +227,7 @@ func parseLiteralRecords(raw, decoded string, offset int, emit credentialEmitter
 		}
 		return i
 	}
-	// Nested protocol records are only parsed in focused scope.
-	parseCredentialRecords(decoded, true, func(kind, rule string, a, b int) {
+	return func(kind, rule string, a, b int) {
 		if raw != decoded {
 			if a < pos {
 				source, pos = 0, 0
@@ -241,7 +236,7 @@ func parseLiteralRecords(raw, decoded string, offset int, emit credentialEmitter
 			a, b = source, advance(source, pos, b)
 		}
 		emit(kind, rule, offset+a, offset+b)
-	})
+	}
 }
 
 func emitHTTPAuth(value string, offset int, structured bool, emit credentialEmitter) bool {

@@ -34,14 +34,14 @@ var (
 
 	MaxFailures = 5                // 最多失败次数
 	SleepWindow = 60 * time.Second // 冷却时间
-	MaxRequests = 2                // 在 HalfOpen 状态下, 如果请求成功次数超过此数值，熔断器关闭（恢复）；如果有一个失败，重新进入 Open 状态
+	MaxRequests = 2                // HalfOpen 成功次数达到此值即恢复，失败一次立即重新熔断
 )
 
-// getNode 只做 map 读；节点存在时不再碰全局锁，竞争面收敛到单个节点。
 func getNode(key uint) *Node {
 	nodesMu.RLock()
-	defer nodesMu.RUnlock()
-	return nodes[key]
+	node := nodes[key]
+	nodesMu.RUnlock()
+	return node
 }
 
 // initNode 竞争创建时双检，保证同一 key 全局只有一个 Node 实例。
@@ -83,7 +83,7 @@ func (b *Breaker) Pop() (uint, error) {
 		if err != nil {
 			return 0, err
 		}
-		if b.allow(key) {
+		if transition(key, probe) {
 			return key, nil
 		}
 		if skipped == nil {
@@ -99,19 +99,47 @@ func (b *Breaker) Pop() (uint, error) {
 	}
 }
 
-// allow 在节点锁内完成该节点的惰性状态迁移。
-func (b *Breaker) allow(key uint) bool {
-	node := getNode(key)
-	if node == nil {
-		node = initNode(key)
+type breakerEvent uint8
+
+const (
+	probe breakerEvent = iota
+	failure
+	success
+)
+
+func transition(key uint, event breakerEvent) bool {
+	n := getNode(key)
+	if n == nil {
+		if event != probe {
+			return false
+		}
+		n = initNode(key)
 	}
-	node.mu.Lock()
-	defer node.mu.Unlock()
-	if node.state == StateOpen && node.expiry.Before(time.Now()) {
-		node.Reset(StateHalfOpen)
-		return true
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	switch event {
+	case probe:
+		if n.state == StateOpen && n.expiry.Before(time.Now()) {
+			n.Reset(StateHalfOpen)
+		}
+	case failure:
+		n.failCount++
+		if n.state == StateHalfOpen || (n.state == StateClosed && n.failCount >= MaxFailures) {
+			n.Reset(StateOpen)
+			n.expiry = time.Now().Add(SleepWindow)
+		}
+	case success:
+		switch n.state {
+		case StateClosed:
+			n.failCount = 0
+		case StateHalfOpen:
+			n.successCount++
+			if n.successCount >= MaxRequests {
+				n.Reset(StateClosed)
+			}
+		}
 	}
-	return node.state != StateOpen
+	return n.state != StateOpen
 }
 
 func (b *Breaker) Delete(key uint) {
@@ -127,37 +155,10 @@ func (b *Breaker) Reduce(key uint) {
 // RecordFailure updates route health without changing the current request's
 // candidates. A terminal stream failure can only affect future requests.
 func (b *Breaker) RecordFailure(key uint) {
-	node := getNode(key)
-	if node == nil {
-		return
-	}
-	node.mu.Lock()
-	defer node.mu.Unlock()
-	node.failCount += 1
-	if node.state == StateClosed && node.failCount >= MaxFailures {
-		node.Reset(StateOpen)
-		node.expiry = time.Now().Add(SleepWindow)
-	}
-
-	if node.state == StateHalfOpen {
-		node.Reset(StateOpen)
-		node.expiry = time.Now().Add(SleepWindow)
-	}
+	transition(key, failure)
 }
 
 func (b *Breaker) Success(key uint) {
-	if node := getNode(key); node != nil {
-		node.mu.Lock()
-		switch node.state {
-		case StateHalfOpen:
-			node.successCount += 1
-			if node.successCount >= MaxRequests {
-				node.Reset(StateClosed)
-			}
-		case StateClosed:
-			node.failCount = 0
-		}
-		node.mu.Unlock()
-	}
+	transition(key, success)
 	b.Balancer.Success(key)
 }

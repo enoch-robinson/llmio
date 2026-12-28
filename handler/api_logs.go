@@ -25,6 +25,19 @@ type CleanLogsRequest struct {
 	Value int    `json:"value"` // 数量或天数
 }
 
+func logTimeBound(c *gin.Context, key string) (*time.Time, error) {
+	raw, ok := c.GetQuery(key)
+	if !ok {
+		return nil, nil
+	}
+	bound, err := parseFlexibleTime(raw)
+	return &bound, err
+}
+
+func outsideLogFilter[T comparable](values []T, value T) bool {
+	return len(values) > 0 && !slices.Contains(values, value)
+}
+
 func GetRequestLogs(c *gin.Context) {
 	params, err := common.ParsePagination(c)
 	if err != nil {
@@ -32,86 +45,41 @@ func GetRequestLogs(c *gin.Context) {
 		return
 	}
 
-	providerName := c.Query("provider_name")
-	providerModel := c.Query("provider_model")
-	name := c.Query("name")
-	status := c.Query("status")
-	style := c.Query("style")
-	authKeyID := c.Query("auth_key_id")
-	traceID := c.Query("trace_id")
-	sessionID := c.Query("session_id")
-	logID := c.Query("id")
-
-	var (
-		from, to       time.Time
-		fromSet, toSet bool
-	)
-	if raw, ok := c.GetQuery("from"); ok {
-		t, err := parseFlexibleTime(raw)
-		if err != nil {
-			common.BadRequest(c, "Invalid from: "+err.Error())
-			return
-		}
-		from, fromSet = t, true
+	from, err := logTimeBound(c, "from")
+	if err != nil {
+		common.BadRequest(c, "Invalid from: "+err.Error())
+		return
 	}
-	if raw, ok := c.GetQuery("to"); ok {
-		t, err := parseFlexibleTime(raw)
-		if err != nil {
-			common.BadRequest(c, "Invalid to: "+err.Error())
-			return
-		}
-		to, toSet = t, true
+	to, err := logTimeBound(c, "to")
+	if err != nil {
+		common.BadRequest(c, "Invalid to: "+err.Error())
+		return
 	}
-	if fromSet && toSet && !from.Before(to) {
+	if from != nil && to != nil && !from.Before(*to) {
 		common.BadRequest(c, "from must be earlier than to")
 		return
 	}
 
 	query := models.DB.Model(&models.ChatLog{})
 
-	// 这些维度是**多值**的：逗号分隔表示"任一命中"，与 /api/metrics/stats
-	// 的口径一致（那里也是 splitCSV + IN）。维度本身就是一组取值
-	// （上游模型名、请求名、供应商、状态、协议、密钥、UA），看日志时最常见的
-	// 诉求是"这几个一起看"。
-	//
-	// trace_id / session_id / id 保持精确匹配：它们是"某一次具体请求"的标识，
-	// 多选没有语义；它们各自的取值也长，拼成查询串不便于人写。
-	providerNames := splitCSV(providerName)
-	if len(providerNames) > 0 {
-		query = query.Where("provider_name IN ?", providerNames)
+	csv := func(column, raw string) []string {
+		values := splitCSV(raw)
+		if len(values) > 0 {
+			query = query.Where(column+" IN ?", values)
+		}
+		return values
 	}
-
-	// provider_model 是真正发给上游的模型 id。前端很早就在发这个参数（按模型
-	// 下钻时用），后端一直不认，等于静默丢弃——现在补上，与 name 同形。
-	providerModels := splitCSV(providerModel)
-	if len(providerModels) > 0 {
-		query = query.Where("provider_model IN ?", providerModels)
-	}
-
-	names := splitCSV(name)
-	if len(names) > 0 {
-		query = query.Where("name IN ?", names)
-	}
-
-	statuses := splitCSV(status)
-	if len(statuses) > 0 {
-		query = query.Where("status IN ?", statuses)
-	}
-
-	styles := splitCSV(style)
-	if len(styles) > 0 {
-		query = query.Where("style IN ?", styles)
-	}
-
-	userAgents := splitCSV(c.Query("ua"))
-	if len(userAgents) > 0 {
-		query = query.Where("user_agent IN ?", userAgents)
-	}
+	providerNames := csv("provider_name", c.Query("provider_name"))
+	providerModels := csv("provider_model", c.Query("provider_model"))
+	names := csv("name", c.Query("name"))
+	statuses := csv("status", c.Query("status"))
+	styles := csv("style", c.Query("style"))
+	userAgents := csv("user_agent", c.Query("ua"))
 
 	// 密钥 id 走数字解析而不是当成字符串塞进 IN：列是整型，让 SQLite 逐个
 	// 做隐式转换虽然也判得对，但 "abc" 这种输入会静默变成"查不到"，
 	// 用户看到的是空列表而不是"你的筛选值不合法"。
-	keyIDs, err := parseUintCSV(authKeyID)
+	keyIDs, err := parseUintCSV(c.Query("auth_key_id"))
 	if err != nil {
 		common.BadRequest(c, "Invalid auth_key_id: "+err.Error())
 		return
@@ -120,59 +88,24 @@ func GetRequestLogs(c *gin.Context) {
 		query = query.Where("auth_key_id IN ?", keyIDs)
 	}
 
-	if traceID != "" {
-		query = query.Where("trace_id = ?", traceID)
+	// trace_id / session_id / id 保持精确匹配：它们是"某一次具体请求"的标识，
+	// 多选没有语义；它们各自的取值也长，拼成查询串不便于人写。
+	exact := func(column string) string {
+		value := c.Query(column)
+		if value != "" {
+			query = query.Where(column+" = ?", value)
+		}
+		return value
 	}
+	traceID := exact("trace_id")
+	sessionID := exact("session_id")
+	logID := exact("id")
 
-	if sessionID != "" {
-		query = query.Where("session_id = ?", sessionID)
+	if from != nil {
+		query = query.Where("created_at >= ?", *from)
 	}
-
-	if logID != "" {
-		query = query.Where("id = ?", logID)
-	}
-
-	if fromSet {
-		query = query.Where("created_at >= ?", from)
-	}
-	if toSet {
-		query = query.Where("created_at < ?", to)
-	}
-
-	// 无时间窗口的第一页才要并入在途请求；有窗口时只取持久化行，与 stats 口径一致。
-	// 在途请求同样要过一遍上面所有筛选条件，否则按 id/session/ua 等取数会被它顶掉。
-	matchesInflight := func(log models.ChatLog) bool {
-		if len(providerNames) > 0 && !slices.Contains(providerNames, log.ProviderName) {
-			return false
-		}
-		if len(providerModels) > 0 && !slices.Contains(providerModels, log.ProviderModel) {
-			return false
-		}
-		if len(names) > 0 && !slices.Contains(names, log.Name) {
-			return false
-		}
-		if len(statuses) > 0 && !slices.Contains(statuses, log.Status) {
-			return false
-		}
-		if len(styles) > 0 && !slices.Contains(styles, log.Style) {
-			return false
-		}
-		if len(userAgents) > 0 && !slices.Contains(userAgents, log.UserAgent) {
-			return false
-		}
-		if len(keyIDs) > 0 && !slices.Contains(keyIDs, log.AuthKeyID) {
-			return false
-		}
-		if traceID != "" && log.TraceID != traceID {
-			return false
-		}
-		if sessionID != "" && log.SessionID != sessionID {
-			return false
-		}
-		if logID != "" && strconv.FormatUint(uint64(log.ID), 10) != logID {
-			return false
-		}
-		return true
+	if to != nil {
+		query = query.Where("created_at < ?", *to)
 	}
 
 	var logs []models.ChatLog
@@ -189,13 +122,19 @@ func GetRequestLogs(c *gin.Context) {
 	// page_size、total 和 pages 只描述已落库的日志。第一页额外附带在途预览，
 	// 不挤掉下一页 OFFSET 会跳过的历史行；高并发时限制预览大小，保留真实计数。
 	inflightTotal := 0
-	if params.Page == 1 && !fromSet && !toSet {
-		running := service.RunningLogs()
-		if len(running) > 0 {
-			running = slices.DeleteFunc(running, func(log models.ChatLog) bool {
-				return !matchesInflight(log)
-			})
-		}
+	if params.Page == 1 && from == nil && to == nil {
+		running := slices.DeleteFunc(service.RunningLogs(), func(log models.ChatLog) bool {
+			return outsideLogFilter(providerNames, log.ProviderName) ||
+				outsideLogFilter(providerModels, log.ProviderModel) ||
+				outsideLogFilter(names, log.Name) ||
+				outsideLogFilter(statuses, log.Status) ||
+				outsideLogFilter(styles, log.Style) ||
+				outsideLogFilter(userAgents, log.UserAgent) ||
+				outsideLogFilter(keyIDs, log.AuthKeyID) ||
+				(traceID != "" && log.TraceID != traceID) ||
+				(sessionID != "" && log.SessionID != sessionID) ||
+				(logID != "" && strconv.FormatUint(uint64(log.ID), 10) != logID)
+		})
 		if len(running) > 0 {
 			// 稳定的展示顺序：id 大的在前，与列表的 ORDER BY id DESC 一致。
 			slices.SortFunc(running, func(a, b models.ChatLog) int {
@@ -206,27 +145,26 @@ func GetRequestLogs(c *gin.Context) {
 		}
 	}
 
-	keys, err := gorm.G[models.AuthKey](models.DB).Where("id IN ?", lo.Map(logs, func(log models.ChatLog, _ int) uint { return log.AuthKeyID })).Find(c.Request.Context())
+	ids := lo.Map(logs, func(log models.ChatLog, _ int) uint {
+		return log.AuthKeyID
+	})
+	keys, err := gorm.G[models.AuthKey](models.DB).Where("id IN ?", ids).Find(c.Request.Context())
 	if err != nil {
 		common.InternalServerError(c, "Failed to query auth keys: "+err.Error())
 		return
 	}
 
-	keyMap := lo.KeyBy(keys, func(key models.AuthKey) uint { return key.ID })
-
-	wrapLogs := make([]WrapLog, 0)
-	for _, log := range logs {
-		var keyName string
-		if key, ok := keyMap[log.AuthKeyID]; ok {
-			keyName = key.Name
-		}
-		if log.AuthKeyID == 0 {
-			keyName = "admin"
-		}
-		wrapLogs = append(wrapLogs, WrapLog{
+	keyNames := make(map[uint]string, len(keys)+1)
+	for _, key := range keys {
+		keyNames[key.ID] = key.Name
+	}
+	keyNames[0] = "admin"
+	wrapLogs := make([]WrapLog, len(logs))
+	for i, log := range logs {
+		wrapLogs[i] = WrapLog{
 			ChatLog: log,
-			KeyName: keyName,
-		})
+			KeyName: keyNames[log.AuthKeyID],
+		}
 	}
 
 	common.Success(c, struct {

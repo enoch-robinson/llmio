@@ -2,7 +2,6 @@ package handler
 
 import (
 	"errors"
-	"strconv"
 
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/models"
@@ -36,9 +35,8 @@ func GetModelProviderMetadata(c *gin.Context) {
 		return
 	}
 
-	providerID, err := strconv.ParseUint(providerIDStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid provider_id format")
+	providerID, ok := parseID(c, providerIDStr, "Invalid provider_id format")
+	if !ok {
 		return
 	}
 

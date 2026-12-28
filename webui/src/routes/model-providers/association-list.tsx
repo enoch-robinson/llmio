@@ -1,3 +1,5 @@
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
+import { useState } from "react"
 import { Panel } from "@/components/panel"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
@@ -29,6 +31,7 @@ import {
 } from "@/components/ui/table"
 import { Spinner } from "@/components/ui/spinner"
 import type { ModelWithProvider, Provider } from "@/lib/api"
+import type { AssociationRow, useAssociations } from "./use-associations"
 import { MobileInfoItem } from "@/components/mobile-info-item"
 
 /**
@@ -50,55 +53,55 @@ const Mark = ({ ok, label }: { ok: boolean; label: string }) => (
 
 type Props = {
   /** 已筛选、已排序的关联；筛选与排序都在页面里做完 */
-  associations: ModelWithProvider[]
+  associations: AssociationRow[]
+  onToggle: (item: ModelWithProvider, next: boolean) => void
   providers: Provider[]
-  /** 每个关联的近期成败条：缺键即"还没取到"，取到空数组即"没有数据"——两者说法不同 */
-  providerStatus: Record<number, boolean[]>
-  statusUpdating: Record<number, boolean>
-  /** 正在确认删除的那条关联 ID */
-  deleteId: number | null
+  providerStatus: ReturnType<typeof useAssociations>["status"]
   loading: boolean
   /** 取数失败的原文：有值就先说失败，绝不说"这个模型没有关联" */
   error: string | null
   onRetry: () => void
   emptyText: string
-  onRefreshStatus: () => void
+
   onEdit: (association: ModelWithProvider) => void
   onTest: (associationId: number) => void
-  onOpenDelete: (associationId: number) => void
-  onCloseDelete: () => void
-  onConfirmDelete: () => void
-  onStatusToggle: (association: ModelWithProvider, nextStatus: boolean) => void
+  onDelete: (id: number) => void
 }
 
 /**
  * 某个模型下的关联列表（面板整体：加载 / 空 / 有数据）。
  *
  * 与模型列表同样是桌面表格 + 手机卡片两套并行实现，改动要成对改。
- * 状态条有两种"没有"：`providerStatus` 里没有这个键 = 还在取，取到空数组 =
- * 取到了但近期没有记录，所以一处转圈、一处写"无数据"。
+ * 改动要成对改。
  */
 export function AssociationList({
   associations,
+  onToggle,
   providers,
   providerStatus,
-  statusUpdating,
-  deleteId,
   loading,
   error,
   onRetry,
   emptyText,
-  onRefreshStatus,
+
   onEdit,
   onTest,
-  onOpenDelete,
-  onCloseDelete,
-  onConfirmDelete,
-  onStatusToggle,
+  onDelete,
 }: Props) {
   const { t } = useTranslation(["models", "common", "privacy"])
 
-  /** 四个能力列的取值方式一致：支持/不支持 */
+  const returnFocus = useDialogReturnFocus()
+  const [deleteId, setDeleteId] = useState<number | null>(null)
+
+  const renderSwitch = (item: AssociationRow) => (
+    <Switch
+      checked={item.Status ?? false}
+      disabled={item.statusPending}
+      onCheckedChange={value => onToggle(item, value)}
+      aria-label={t("association_table.toggle_status")}
+    />
+  )
+
   const capability = (ok: boolean) => (
     <Mark ok={ok} label={t(ok ? "association_table.supported" : "association_table.unsupported")} />
   )
@@ -110,21 +113,38 @@ export function AssociationList({
    * （条本身只挂了 hover 才出现的 title）。因此小格只作装饰，含义由旁边这行
    * 计数文字承担。
    */
-  const recentSummary = (statusBars: boolean[]) =>
-    t("association_table.recent_summary", {
-      success: statusBars.filter(Boolean).length,
-      total: statusBars.length,
-    })
+  const renderRecent = (id: number) => {
+    if (providerStatus.loading) return <Spinner />
+    if (providerStatus.error !== undefined) return "—"
+    const values = providerStatus.data?.[id]
+    if (!values?.length) return <span className="text-xs text-muted-foreground">{t("association_table.no_data")}</span>
+    return (
+      <div className="flex w-max items-center gap-1.5 sm:flex-col sm:items-start sm:gap-1">
+        <div className="flex h-4 items-end gap-0.5 sm:gap-1" aria-hidden="true">
+          {values.map((ok, index) => (
+            <div
+              key={index}
+              className={ok ? "h-4 w-1 rounded-sm bg-status-good" : "h-4 w-1 rounded-sm bg-status-critical"}
+              title={t(ok ? "association_table.success" : "association_table.failed")}
+            />
+          ))}
+        </div>
+        <span className="text-[11px] text-muted-foreground tabular-nums sm:text-[10px]">
+          {t("association_table.recent_summary", { success: values.filter(Boolean).length, total: values.length })}
+        </span>
+      </div>
+    )
+  }
 
   const deleteConfirm = (
-    <AlertDialogContent>
+    <AlertDialogContent {...returnFocus}>
       <AlertDialogHeader>
         <AlertDialogTitle>{t("association_table.delete_title")}</AlertDialogTitle>
         <AlertDialogDescription>{t("association_table.delete_desc")}</AlertDialogDescription>
       </AlertDialogHeader>
       <AlertDialogFooter>
-        <AlertDialogCancel onClick={onCloseDelete}>{t("common:actions.cancel")}</AlertDialogCancel>
-        <AlertDialogAction onClick={onConfirmDelete}>{t("common:actions.confirm_delete")}</AlertDialogAction>
+        <AlertDialogCancel>{t("common:actions.cancel")}</AlertDialogCancel>
+        <AlertDialogAction onClick={() => deleteId !== null && onDelete(deleteId)}>{t("common:actions.confirm_delete")}</AlertDialogAction>
       </AlertDialogFooter>
     </AlertDialogContent>
   )
@@ -138,21 +158,33 @@ export function AssociationList({
     <RowActions>
       <ActionButton action="edit" label={t("common:actions.edit")} onClick={() => onEdit(item)} />
       <ActionButton action="test" label={t("common:actions.test")} onClick={() => onTest(item.ID)} />
-      <ActionButton action="delete" label={t("common:actions.delete")} onClick={() => onOpenDelete(item.ID)} />
+      <ActionButton action="delete" label={t("common:actions.delete")} onClick={() => setDeleteId(item.ID)} />
     </RowActions>
   )
 
   return (
     <Panel
       title={t("association_title")}
-      note={loading || error ? undefined : t("visible_count", { total: associations.length })}
+      note={loading || error !== null ? undefined : t("visible_count", { total: associations.length })}
       className="min-h-0 flex-1"
       bodyClassName="min-h-0 flex-1 p-0"
     >
-      <AlertDialog open={deleteId !== null} onOpenChange={open => !open && onCloseDelete()}>
+      <AlertDialog open={deleteId !== null} onOpenChange={open => !open && setDeleteId(null)}>
         {deleteConfirm}
       </AlertDialog>
-      {error ? (
+      {associations.map(item => item.statusError !== undefined && (
+        <p key={item.ID} role="alert" className="break-words p-3 text-sm text-destructive">
+          #{item.ID} · {item.ProviderModel} · {t("toast.status_failed", { message: item.statusError })}
+        </p>
+      ))}
+      {providerStatus.error !== undefined && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          <span className="text-destructive">{t("load_failed_status")}</span>
+          <span className="break-words">{providerStatus.error}</span>
+          <Button variant="outline" size="sm" onClick={providerStatus.retry}>{t("retry")}</Button>
+        </div>
+      )}
+      {error !== null ? (
         <div className="p-3">
           <ErrorState
             title={t("load_failed_associations")}
@@ -189,7 +221,7 @@ export function AssociationList({
                     <TableHead>
                       <div className="flex items-center gap-1">{t("association_table.status")}
                         <Button
-                          onClick={onRefreshStatus}
+                          onClick={providerStatus.retry}
                           variant="ghost"
                           size="icon"
                           aria-label={t("actions.refresh_status")}
@@ -208,7 +240,6 @@ export function AssociationList({
                   {associations.map((association) => {
                     const provider = providers.find(p => p.ID === association.ProviderID);
                     const isAssociationEnabled = association.Status ?? false;
-                    const statusBars = providerStatus[association.ID];
                     return (
                       <TableRow key={association.ID}>
                         <TableCell className="font-mono text-xs text-muted-foreground">{association.ID}</TableCell>
@@ -224,43 +255,13 @@ export function AssociationList({
                         <TableCell>{association.Weight}</TableCell>
                         <TableCell>
                           <div className="flex items-center gap-2">
-                            <Switch
-                              checked={isAssociationEnabled}
-                              disabled={!!statusUpdating[association.ID]}
-                              onCheckedChange={(value) => onStatusToggle(association, value)}
-                              aria-label="切换启用状态"
-                            />
+                            {renderSwitch(association)}
                             <span className="text-xs text-muted-foreground">
                               {isAssociationEnabled ? t("association_table.active") : t("association_table.inactive")}
                             </span>
                           </div>
                         </TableCell>
-                        <TableCell>
-                          <div className="flex flex-col gap-1 w-max">
-                            {statusBars ? (
-                              statusBars.length > 0 ? (
-                                <>
-                                  <div className="flex space-x-1 items-end h-4" aria-hidden="true">
-                                    {statusBars.map((isSuccess, index) => (
-                                      <div
-                                        key={index}
-                                        className={`w-1 h-4 rounded-sm ${isSuccess ? "bg-status-good" : "bg-status-critical"}`}
-                                        title={isSuccess ? t("association_table.success") : t("association_table.failed")}
-                                      />
-                                    ))}
-                                  </div>
-                                  <span className="text-[10px] text-muted-foreground tabular-nums">
-                                    {recentSummary(statusBars)}
-                                  </span>
-                                </>
-                              ) : (
-                                <div className="text-xs text-muted-foreground">{t("association_table.no_data")}</div>
-                              )
-                            ) : (
-                              <Spinner />
-                            )}
-                          </div>
-                        </TableCell>
+                        <TableCell>{renderRecent(association.ID)}</TableCell>
                         <TableCell>{renderPrivacy(association, provider)}</TableCell>
                         <TableCell>{renderActions(association)}</TableCell>
                       </TableRow>
@@ -274,7 +275,6 @@ export function AssociationList({
             {associations.map((association) => {
               const provider = providers.find(p => p.ID === association.ProviderID);
               const isAssociationEnabled = association.Status ?? false;
-              const statusBars = providerStatus[association.ID];
               return (
                 <div key={association.ID} className="py-3 space-y-3">
                   <div className="flex items-start justify-between gap-1.5">
@@ -312,43 +312,14 @@ export function AssociationList({
                     />
                     <MobileInfoItem
                       label={t("association_table.mobile.recent_status")}
-                      value={
-                        <div className="flex items-center gap-1.5">
-                          {statusBars ? (
-                            statusBars.length > 0 ? (
-                              <>
-                                <div className="flex items-center gap-0.5" aria-hidden="true">
-                                  {statusBars.map((isSuccess, index) => (
-                                    <div
-                                      key={index}
-                                      className={`w-1 h-4 rounded ${isSuccess ? "bg-status-good" : "bg-status-critical"}`}
-                                    />
-                                  ))}
-                                </div>
-                                <span className="text-[11px] text-muted-foreground tabular-nums">
-                                  {recentSummary(statusBars)}
-                                </span>
-                              </>
-                            ) : (
-                              <span className="text-muted-foreground text-[11px]">{t("association_table.no_data")}</span>
-                            )
-                          ) : (
-                            <Spinner />
-                          )}
-                        </div>
-                      }
+                      value={renderRecent(association.ID)}
                     />
                   </div>
                   <div className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-2">
                     <p className="text-xs text-muted-foreground">{t("association_table.mobile.enable_status")}</p>
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-medium">{isAssociationEnabled ? t("association_table.active") : t("association_table.inactive")}</span>
-                      <Switch
-                        checked={isAssociationEnabled}
-                        disabled={!!statusUpdating[association.ID]}
-                        onCheckedChange={(value) => onStatusToggle(association, value)}
-                        aria-label={t("association_table.toggle_status")}
-                      />
+                      {renderSwitch(association)}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">

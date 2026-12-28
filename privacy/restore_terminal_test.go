@@ -9,29 +9,29 @@ import (
 
 func terminalStream(t *testing.T, p *Plan, raw string) string {
 	t.Helper()
-	out, _, err := runSSE(p, func(s *Stream) error { _, err := s.Write([]byte(raw)); return err })
-	if err != nil {
-		t.Fatal(err)
-	}
+	out, _, err := runSSE(p, raw)
+	requireNoError(t, err)
 	return out
 }
 
 func terminalPlan(t *testing.T) (*Plan, string) {
 	t.Helper()
-	p, tags := restoreFixture(t, map[string]string{"a": "alice@example.org"})
-	ta := tags["a"]
-	p.Activate([]byte(`{"x":"` + ta + `"}`))
-	return p, ta
+	p := engineFor(t, policy()).Match(1, "m")
+	tag := gjson.GetBytes(inspect(t, p, `{"a":"alice@example.org"}`), "a").Str
+	if !p.HasMapping() || tag != p.copies["alice@example.org"].tag {
+		t.Fatal("missing active email tag")
+	}
+	return p, tag
 }
 
-func geminiLanes(t *testing.T, raw string) map[string]string {
+func geminiLanes(frames []gjson.Result) map[string]string {
 	out := map[string]string{}
-	for _, root := range parseResponsesSSE(t, raw) {
+	for _, root := range frames {
 		root.Get("candidates").ForEach(func(_, c gjson.Result) bool {
-			n := idx(c.Get("index"))
+			n := c.Get("index").Int()
 			c.Get("content.parts").ForEach(func(j, part gjson.Result) bool {
 				if text := part.Get("text"); text.Type == gjson.String {
-					out["g"+n+":"+idx(j)] += text.Str
+					out[fmt.Sprintf("g%d:%d", n, j.Int())] += text.Str
 				}
 				return true
 			})
@@ -80,10 +80,11 @@ func TestRestoreTerminalFixtures(t *testing.T) {
 			map[string]string{"c0": want}, false, 1,
 			func(f []gjson.Result) bool { return f[0].Get("usage.total_tokens").Int() == 9 }},
 		{"chat empty terminal flush",
-			sseChoice(0, "content", "end[", "\n") + `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":7}}` + "\n\n" + "data: [DONE]\n\n",
-			map[string]string{"c0": want}, false, 3,
+			sseChoice(2, "content", "end[", "\n") + `data: {"choices":[{"index":2,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":7}}` + "\n\n" + "data: [DONE]\n\n",
+			map[string]string{"c2": want}, false, 3,
 			func(f []gjson.Result) bool {
-				return f[1].Get("choices.0.delta.content").Str == "[" && f[2].Get("choices.0.finish_reason").Str == "stop" && f[2].Get("usage.total_tokens").Int() == 7
+				return f[1].Get("choices.0.index").Int() == 2 && f[1].Get("choices.0.delta.content").Str == "[" &&
+					f[2].Get("choices.0.finish_reason").Str == "stop" && f[2].Get("usage.total_tokens").Int() == 7
 			}},
 		{"gemini same-frame",
 			`data: {"candidates":[{"index":0,"content":{"parts":[{"text":"end["}]},"finishReason":"STOP"}]}` + "\n\n",
@@ -165,9 +166,10 @@ func TestRestoreTerminalFixtures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _ := terminalPlan(t)
 			out := terminalStream(t, p, tc.raw)
-			lanes, frames := parseSSELanes(out), parseResponsesSSE(t, out)
+			frames := sseFrames(t, out)
+			lanes := chatLanes(frames)
 			if tc.gemini {
-				lanes = geminiLanes(t, out)
+				lanes = geminiLanes(frames)
 			}
 			if len(frames) != tc.frames {
 				t.Fatalf("frames=%d, want %d; out=%s", len(frames), tc.frames, out)

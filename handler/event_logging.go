@@ -2,7 +2,6 @@ package handler
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/atopos31/llmio/common"
@@ -62,22 +61,16 @@ func EventLogging(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxEventLoggingBodyBytes)
 	var req EventLoggingRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			common.ErrorWithHttpStatus(c, http.StatusRequestEntityTooLarge, http.StatusRequestEntityTooLarge,
-				fmt.Sprintf("request body too large (max %d bytes)", maxEventLoggingBodyBytes))
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			bodyTooLarge(c, maxEventLoggingBodyBytes)
 			return
 		}
 		common.BadRequest(c, "Invalid request")
 		return
 	}
-	rejected := 0
-	if len(req.Events) > maxEventLoggingEvents {
-		rejected = len(req.Events) - maxEventLoggingEvents
-		req.Events = req.Events[:maxEventLoggingEvents]
-	}
+	accepted := min(len(req.Events), maxEventLoggingEvents)
 	c.JSON(http.StatusOK, gin.H{
-		"accepted_count": len(req.Events),
-		"rejected_count": rejected,
+		"accepted_count": accepted,
+		"rejected_count": len(req.Events) - accepted,
 	})
 }

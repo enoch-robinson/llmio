@@ -102,8 +102,7 @@ type OpenAIFunctionDef struct {
 // Anthropic 的 output_config.format（2025-11 起原生结构化输出）；其余 type 仍拒绝。
 type OpenAIResponseFormat struct {
 	Type string `json:"type"`
-	// JsonSchema 只在 type=json_schema 时有值：name 是 OpenAI 侧的标识
-	// （Anthropic 不收），strict 由 Anthropic 侧默认严格（无显式位），两者都不翻译。
+	// Anthropic 没有 name 和 strict 字段；转到 OpenAI 时必须补名称并显式启用严格模式。
 	JsonSchema *OpenAIJsonSchema `json:"json_schema,omitempty"`
 }
 
@@ -111,4 +110,5 @@ type OpenAIResponseFormat struct {
 type OpenAIJsonSchema struct {
 	Name   string          `json:"name,omitempty"`
 	Schema json.RawMessage `json:"schema,omitempty"`
+	Strict *bool           `json:"strict,omitempty"`
 }

@@ -1,18 +1,10 @@
 package handler
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/atopos31/llmio/models"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 // 这一组守的是 §4.2 那句"**保存路径完全不变**"。
@@ -27,70 +19,41 @@ import (
 
 func setupWritePathDB(t *testing.T) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "writepath.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Model{}, &models.Provider{}, &models.ModelWithProvider{}, &models.Config{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
+	setupWritePathDBWithMode(t, syntheticSQLite)
+}
+
+func setupWritePathDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.Model{}, &models.Provider{}, &models.ModelWithProvider{}, &models.Config{})
 
 	model := models.Model{Name: "gpt-4o"}
 	model.ID = 1
 	provider := models.Provider{Name: "p1", Type: "openai"}
 	provider.ID = 1
-	if err := db.Create(&model).Error; err != nil {
-		t.Fatalf("seed model: %v", err)
-	}
-	if err := db.Create(&provider).Error; err != nil {
-		t.Fatalf("seed provider: %v", err)
-	}
+	insertFixture(t, &model)
+	insertFixture(t, &provider)
 	// 策略显式打开。保存路径**不该读它**——这条测试就是在证明这一点。
-	if err := db.Create(&models.Config{
+	insertFixture(t, &models.Config{
 		Key:   models.KeyModelAutofillPolicy,
 		Value: `{"enabled":true,"overwrite":true,"allow_deprecated":true}`,
-	}).Error; err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prev
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
 	})
 }
 
-// doJSON 与 log_compress_test.go 里的 postJSON 分开：那个不带路径参数，
-// 这个要能塞 :id。
-func doJSON(t *testing.T, handler gin.HandlerFunc, method, path string, body any, params gin.Params) *httptest.ResponseRecorder {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+func manualAssociation(name string, weight int, currency string) map[string]any {
+	return map[string]any{
+		"model_id":          1,
+		"provider_id":       1,
+		"provider_name":     name,
+		"tool_call":         false,
+		"structured_output": false,
+		"image":             false,
+		"with_header":       false,
+		"weight":            weight,
+		"input_price":       0,
+		"cache_read_price":  0,
+		"output_price":      0,
+		"currency":          currency,
 	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(method, path, bytes.NewReader(raw))
-	c.Request.Header.Set("Content-Type", "application/json")
-	c.Params = params
-	handler(c)
-	return w
-}
-
-func envelopeCode(t *testing.T, w *httptest.ResponseRecorder) int {
-	t.Helper()
-	var env struct {
-		Code int `json:"code"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
-		t.Fatalf("解响应: %v（原文 %s）", err, w.Body.String())
-	}
-	return env.Code
 }
 
 // TestCreateModelProviderWritesExactlyWhatIsSent：请求里是什么就写什么，
@@ -100,31 +63,11 @@ func TestCreateModelProviderWritesExactlyWhatIsSent(t *testing.T) {
 
 	// 三档价格全 0、币种留空、三个能力全 false——这正是"源没给"时前端
 	// 保存下来的形态（表单默认值）。服务端若按策略补值，这里就会被改写成别的。
-	w := doJSON(t, CreateModelProvider, http.MethodPost, "/api/model-providers", map[string]any{
-		"model_id":          1,
-		"provider_id":       1,
-		"provider_name":     "gpt-4o",
-		"tool_call":         false,
-		"structured_output": false,
-		"image":             false,
-		"with_header":       false,
-		"weight":            1,
-		"input_price":       0,
-		"cache_read_price":  0,
-		"output_price":      0,
-		"currency":          "",
-	}, nil)
-
-	if code := envelopeCode(t, w); code != http.StatusOK {
-		t.Fatalf("业务码 = %d，期望 200（原文 %s）", code, w.Body.String())
-	}
+	createAssociation(t, manualAssociation("gpt-4o", 1, ""))
 
 	// 注意：请求体的 JSON 键是 provider_name，落库的列却叫 provider_model——
 	// 这是既有契约，不去动它，但测试里得跟着走。
-	row, err := gorm.G[models.ModelWithProvider](models.DB).Where("provider_model = ?", "gpt-4o").First(context.Background())
-	if err != nil {
-		t.Fatalf("load row: %v", err)
-	}
+	row := associationByProviderModel(t, "gpt-4o")
 	// false 是**非 nil 的 false**，不是"没填"。
 	if row.ToolCall == nil || *row.ToolCall {
 		t.Errorf("tool_call = %v，期望非 nil 的 false", row.ToolCall)
@@ -149,38 +92,14 @@ func TestUpdateModelProviderDoesNotFillFromPolicy(t *testing.T) {
 
 	existing := models.ModelWithProvider{
 		ModelID: 1, ProviderID: 1, ProviderModel: "gpt-4o",
-		ToolCall: boolPtr(false), StructuredOutput: boolPtr(false), Image: boolPtr(false),
-		InputPrice: floatPtr(0), CacheReadPrice: floatPtr(0), OutputPrice: floatPtr(0),
+		ToolCall: new(false), StructuredOutput: new(false), Image: new(false),
+		InputPrice: new(0.0), CacheReadPrice: new(0.0), OutputPrice: new(0.0),
 		Currency: "CNY",
 	}
 	existing.ID = 7
-	if err := models.DB.Create(&existing).Error; err != nil {
-		t.Fatalf("seed row: %v", err)
-	}
+	insertFixture(t, &existing)
 
-	w := doJSON(t, UpdateModelProvider, http.MethodPut, "/api/model-providers/7", map[string]any{
-		"model_id":          1,
-		"provider_id":       1,
-		"provider_name":     "gpt-4o-2024",
-		"tool_call":         false,
-		"structured_output": false,
-		"image":             false,
-		"with_header":       false,
-		"weight":            2,
-		"input_price":       0,
-		"cache_read_price":  0,
-		"output_price":      0,
-		"currency":          "CNY",
-	}, gin.Params{{Key: "id", Value: "7"}})
-
-	if code := envelopeCode(t, w); code != http.StatusOK {
-		t.Fatalf("业务码 = %d，期望 200（原文 %s）", code, w.Body.String())
-	}
-
-	row, err := gorm.G[models.ModelWithProvider](models.DB).Where("id = ?", 7).First(context.Background())
-	if err != nil {
-		t.Fatalf("load row: %v", err)
-	}
+	row := updateAssociation(t, 7, manualAssociation("gpt-4o-2024", 2, "CNY"), http.StatusOK)
 	if row.ProviderModel != "gpt-4o-2024" {
 		t.Errorf("provider_model = %q，期望按请求更新", row.ProviderModel)
 	}

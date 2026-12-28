@@ -1,19 +1,12 @@
 package modelmeta
 
 import (
+	"cmp"
 	"net/url"
 	"strings"
 )
 
 // 模型 id 归一化的规则名，也就是响应里的 match_rule。
-//
-// 前六条是方案 §3.4.1 钉住的六步，按代价递增、命中即停。第七条是**索引侧
-// 别名**，不是对查询做的变换：LiteLLM 的键带 `<上游>/` 命名空间（zai 的 16 条
-// 全是 `zai/glm-5` 这种形态），而用户在 llmio 里填的是上游自己的名字 `glm-5`。
-// 它同样是纯格式换算、不涉及语义猜测，所以与六步同属"确定性"档。
-//
-// 第八条 cross_provider 不是"匹配上了"，而是"没本家匹配、只有别家同名"，
-// 它出现时**不返回可填写值**（§3.4.2）。
 const (
 	RuleExact         = "exact"
 	RuleCase          = "case"
@@ -26,9 +19,6 @@ const (
 )
 
 // 上游对齐的规则名，也就是响应里的 provider_match_rule。
-//
-// 它必须回给前端（§3.3 末尾）：对齐错了，模型 id 再准也会取到别家的价格，
-// 用户得看得见"这次是按哪个上游查的、凭什么这么对齐的"。
 const (
 	// ProviderRuleBaseURL 是按 base_url 精确命中 models.dev 的 api 字段。
 	ProviderRuleBaseURL = "base_url"
@@ -39,22 +29,6 @@ const (
 	// 才被采用（§3.3 第 3 条）。
 	ProviderRuleTypeFallback = "type_fallback"
 )
-
-// isWeakModelRule 表示模型匹配用了非确定性或会改变计费语义的归一化。
-// 这类结果可以保留作参考，但不能静默当作可自动填写的基础价格。
-func isWeakModelRule(rule string) bool {
-	switch rule {
-	case RuleIDPrefix, RuleSuffixStrip, RuleDateStrip, RuleDotDash:
-		return true
-	default:
-		return false
-	}
-}
-
-// isWeakMatch 是上游对齐或模型 id 任一侧为弱匹配。
-func isWeakMatch(providerRule, modelRule string) bool {
-	return providerRule == ProviderRuleTypeFallback || isWeakModelRule(modelRule)
-}
 
 // 归一化只认得这两个后缀。计划里点名的是 :free / :batch；
 // 其余带冒号的形态（如 :thinking）在源里是**另一个模型**，不是同一个模型的
@@ -74,19 +48,21 @@ type normalizeForm struct {
 // 报出来的 rule 因此是"第一个真正造成差异的步"。
 func normalizeForms(model string) []normalizeForm {
 	forms := []normalizeForm{{value: model, rule: RuleExact}}
+	current := model
 
 	appendStep := func(next, rule string) {
-		if next == "" || next == forms[len(forms)-1].value {
+		if next == "" || next == current {
 			return
 		}
+		current = next
 		forms = append(forms, normalizeForm{value: next, rule: rule})
 	}
 
 	appendStep(lowerID(model), RuleCase)
-	appendStep(strings.TrimPrefix(forms[len(forms)-1].value, "models/"), RuleModelsPrefix)
-	appendStep(trimKnownSuffix(forms[len(forms)-1].value), RuleSuffixStrip)
-	appendStep(trimDateSuffix(forms[len(forms)-1].value), RuleDateStrip)
-	appendStep(swapDotDash(forms[len(forms)-1].value), RuleDotDash)
+	appendStep(strings.TrimPrefix(current, "models/"), RuleModelsPrefix)
+	appendStep(trimKnownSuffix(current), RuleSuffixStrip)
+	appendStep(trimDateSuffix(current), RuleDateStrip)
+	appendStep(swapDotDash(current), RuleDotDash)
 	return forms
 }
 
@@ -95,13 +71,7 @@ func lowerID(s string) string { return strings.ToLower(s) }
 // trimKnownSuffix 去掉结尾的 :free / :batch。大小写不敏感，
 // 因为它在不同源里的写法并不统一。
 func trimKnownSuffix(s string) string {
-	lower := strings.ToLower(s)
-	for _, suffix := range knownSuffixes {
-		if strings.HasSuffix(lower, suffix) {
-			return s[:len(s)-len(suffix)]
-		}
-	}
-	return s
+	return s[:len(s)-len(billingSuffix(s))]
 }
 
 // trimDateSuffix 去掉结尾的 -YYYYMMDD。
@@ -134,10 +104,7 @@ func swapDotDash(s string) string { return strings.ReplaceAll(s, ".", "-") }
 
 // pathTail 取路径尾名：`zai/glm-5` -> `glm-5`。没有斜杠时原样返回。
 func pathTail(s string) string {
-	if i := strings.LastIndex(s, "/"); i >= 0 {
-		return s[i+1:]
-	}
-	return s
+	return s[strings.LastIndex(s, "/")+1:]
 }
 
 // canonicalID 是"完整归一化"：把能确定应用的变换全部应用一遍。它只用于
@@ -208,119 +175,70 @@ func alignProviders(cat *Catalog, providerType, baseURL string) []providerRef {
 		refs = append(refs, providerRef{ID: id, Rule: rule})
 	}
 
-	// 1. base_url 精确匹配源的 api 字段。
-	if id, ok := cat.providerByURL[normalizeURL(baseURL)]; ok {
-		add(id, ProviderRuleBaseURL)
-	}
-	// 2. base_url 主机名匹配源自己带的 api 字段。用户多写一段 /v1 是常态，
-	//    这一步专门收这种差异。
-	if id, ok := cat.providerByHost[hostOf(baseURL)]; ok {
-		add(id, ProviderRuleHostAlias)
-	}
-	// 3. 手工别名表。官方上游在源里的 api 字段是空的（226 家里 200 家带 api，
-	//    且只有 @ai-sdk/openai-compatible 的那 185 家填了值），所以 anthropic /
-	//    openai / google 这几家只能靠这张表。
-	if alias, ok := hostAliasFor(hostOf(baseURL)); ok {
-		add(alias.forSource(cat.Source), ProviderRuleHostAlias)
-	}
-	// 4. 按协议类型兜底。
-	if id, ok := typeFallbackFor(cat.Source, providerType); ok {
-		add(id, ProviderRuleTypeFallback)
-	}
+	host := hostOf(baseURL)
+	add(cat.providerByURL[normalizeURL(baseURL)], ProviderRuleBaseURL)
+	add(cat.providerByHost[host], ProviderRuleHostAlias)
+	alias, _ := hostAliasFor(host)
+	add(alias.forSource(cat.Source), ProviderRuleHostAlias)
+	id, _ := typeFallbackFor(cat.Source, providerType)
+	add(id, ProviderRuleTypeFallback)
 	return refs
 }
 
-// lookupInProvider 在一个已对齐的上游里按六步找模型。
-//
-// 返回 entries 下标、命中的规则名。第一步（exact）也查一次小写表作为兜底，
-// 其余各步都只查小写表——从 case 那一步开始的形态都是小写的（normalizeForms
-// 保证）。为什么第一步也要兜底，见下面那段注释。
-func (c *Catalog) lookupInProvider(providerID, model string) (int, string, bool) {
-	idx, rule, _, ok := c.lookupInProviderDetailed(providerID, model)
-	return idx, rule, ok
+type providerMatch struct {
+	entry   *Entry
+	ref     providerRef
+	rule    string
+	weak    bool
+	blocked bool
 }
 
-func (c *Catalog) lookupInProviderDetailed(providerID, model string) (int, string, bool, bool) {
-	byProviderExact := c.exact[providerID]
-	byProviderLower := c.lower[providerID]
-	if c.fullIDOnly {
-		// 新官方目录只接受原始完整 ID（org/model 或 org/model:provider），
-		// 不做尾名、后缀、日期、点横线等归一化，避免跨命名空间碰撞。
-		hit, ok := byProviderExact[model]
-		if !ok {
-			return 0, "", false, false
-		}
-		return hit.idx, RuleExact, false, true
-	}
-	for _, f := range normalizeForms(model) {
-		var hit indexHit
-		var ok bool
-		rule := f.rule
-		if f.rule == RuleExact {
-			hit, ok = byProviderExact[f.value]
-			if !ok {
-				// 第一步也要能反着来：源里有一批键带大写（实测 models.dev 把
-				// DeepInfra 记作 `stepfun-ai/Step-3.7-Flash`、Poe 记作 `GPT-5.4`），
-				// 而用户多半照小写填。查询本身已是小写时，case 那一步因为"没产生
-				// 差异"不会被记进阶梯，小写表就永远轮不到——于是"源大写、查询小写"
-				// 这个方向反而不通，恰好与 case 那一步存在的意义相反。
-				//
-				// 报 case 不是编造：这次命中确实只有忽略大小写才成立。写成 exact
-				// 才是谎话——它会让用户以为源里存的就是他填的那个串。
-				hit, ok = byProviderLower[f.value]
-				if ok {
-					rule = RuleCase
-				}
-			}
-		} else {
-			hit, ok = byProviderLower[f.value]
-		}
-		if !ok {
+func (e Entry) blocked(allowDeprecated bool) bool {
+	return e.Status == "deprecated" && !allowDeprecated
+}
+
+func (c *Catalog) match(refs []providerRef, model string, allowDeprecated, trustedOnly bool) providerMatch {
+	for _, ref := range refs {
+		hit := c.lookup(ref.ID, model)
+		if hit.rule == "" {
 			continue
 		}
-		if hit.aliased {
-			return hit.idx, RuleIDPrefix, hit.weakAlias || isWeakModelRule(rule), true
+		entry := &c.entries[hit.idx]
+		weak := ref.Rule == ProviderRuleTypeFallback || hit.weak
+		blocked := entry.blocked(allowDeprecated)
+		if trustedOnly && (weak || blocked) {
+			continue
 		}
-		return hit.idx, rule, false, true
+		return providerMatch{entry, ref, hit.rule, weak, blocked}
 	}
-	return 0, "", false, false
+	return providerMatch{}
 }
 
-// findInProviders 依次在候选上游里找，返回第一个命中的结论。
-func (c *Catalog) findInProviders(refs []providerRef, model string) (int, providerRef, string, bool) {
-	idx, ref, rule, _, ok := c.findInProvidersDetailed(refs, model)
-	return idx, ref, rule, ok
-}
-
-// findInProvidersDetailed 额外返回模型侧是否为弱匹配（例如去后缀/去日期）。
-func (c *Catalog) findInProvidersDetailed(refs []providerRef, model string) (int, providerRef, string, bool, bool) {
-	for _, ref := range refs {
-		if idx, rule, weakAlias, ok := c.lookupInProviderDetailed(ref.ID, model); ok {
-			modelWeak := isWeakModelRule(rule)
-			if rule == RuleIDPrefix {
-				modelWeak = weakAlias
-			}
-			return idx, ref, rule, modelWeak, true
+func (c *Catalog) lookup(provider, model string) indexHit {
+	if hit, ok := c.exact[provider][model]; ok {
+		hit.rule = RuleExact
+		return hit
+	}
+	if c.fullIDOnly {
+		return indexHit{}
+	}
+	for _, form := range normalizeForms(model) {
+		hit, ok := c.lower[provider][form.value]
+		if !ok || hit.idx < 0 {
+			continue
 		}
+		rule := form.rule
+		hit.weak = hit.weak || rule == RuleSuffixStrip || rule == RuleDateStrip || rule == RuleDotDash
+		if rule == RuleExact {
+			rule = RuleCase
+		}
+		hit.rule = cmp.Or(hit.rule, rule)
+		return hit
 	}
-	return 0, providerRef{}, "", false, false
+	return indexHit{}
 }
 
-// crossProviderCandidates 找**同名**的跨上游条目（§3.4.2）。
-//
-// 判据只有一条：完整归一化后字符串相等。没有子串包含、没有编辑距离、
-// 没有按相似度取 top-1——实测到的真实坑是版本退役（claude-3-5-haiku-latest
-// 和 claude-3-5-sonnet-20241022 在 models.dev 全库都不存在），此时任何
-// "最相似"的结果都是编出来的，比空着更糟（§3.4.3）。
-//
-// 键查两个形态，尾名在前。源里有一批键带 `<厂商>/` 命名空间（OpenRouter 的
-// `anthropic/claude-opus-4.5`、DeepInfra 的 `stepfun-ai/Step-3.7-Flash`），
-// 建索引时这类条目在两个形态下都留了格，查询侧就得对称地在两个形态下都查。
-// 只查一个的后果很具体：用户填 `anthropic/claude-opus-4.5` 时能查到
-// OpenRouter 自己，却查不到它真正对应的 anthropic 那条——而把这两条连起来
-// 恰恰是这个功能要做的事。
-//
-// 尾名在前是因为它就是用户最常填的那个形态，也是每个条目都有格的那个索引。
+// crossProviderCandidates 按尾名、完整名查同名候选，每个上游只取第一条。
 func (c *Catalog) crossProviderCandidates(model string, exclude map[string]bool) []int {
 	tail := canonicalID(pathTail(model))
 	keys := []string{tail}
@@ -329,15 +247,9 @@ func (c *Catalog) crossProviderCandidates(model string, exclude map[string]bool)
 	}
 
 	out := make([]int, 0, 8)
-	// 两条键会指向同一批下标（带命名空间的条目两边都有格），要去重。
-	seenIdx := make(map[int]bool, 8)
 	seenProvider := make(map[string]bool, 8)
 	for _, key := range keys {
 		for _, i := range c.byModel[key] {
-			if seenIdx[i] {
-				continue
-			}
-			seenIdx[i] = true
 			p := c.entries[i].Provider
 			if exclude[p] || seenProvider[p] {
 				continue

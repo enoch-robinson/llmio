@@ -23,20 +23,9 @@ func TestPrivacyInstalledWorker(t *testing.T) {
 		t.Skip("requires a local OCR worker")
 	}
 	t.Setenv("LLMIO_PRIVACY_SOCKET", socket)
-	if ner, ocr := DetectorHealth(t.Context()); ner || !ocr {
-		t.Fatalf("detector health: ner=%t ocr=%t", ner, ocr)
+	if !DetectorHealth(t.Context()) {
+		t.Fatal("OCR unavailable")
 	}
-	t.Run("NER", func(t *testing.T) {
-		cfg := policy()
-		cfg.NER = "required"
-		text := strings.Repeat("Alice Johnson moved from London to New York City in September. ", 16)
-		raw := []byte(`{"text":"` + text + strings.Repeat(" ", 1024-len(text)) + `"}`)
-		exerciseWorker(t, cfg, raw, 100, func(p *Plan, out []byte) {
-			if len(p.Counts) != 0 || p.Partial || !bytes.Equal(out, raw) {
-				t.Fatal("disabled NER affected text")
-			}
-		})
-	})
 	t.Run("OCR", func(t *testing.T) {
 		cfg := policy()
 		cfg.OCR = true

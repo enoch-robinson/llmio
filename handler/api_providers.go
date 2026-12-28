@@ -1,14 +1,11 @@
 package handler
 
 import (
-	"strconv"
-
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
-	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -81,12 +78,7 @@ func GetProviders(c *gin.Context) {
 	}
 
 	providerList, err := query.Find(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, err.Error())
-		return
-	}
-
-	common.Success(c, providerList)
+	apiResult(c, providerList, err, "")
 }
 
 func GetProviderModels(c *gin.Context) {
@@ -122,106 +114,54 @@ func GetProviderModels(c *gin.Context) {
 	common.Success(c, modelList)
 }
 
-func CreateProvider(c *gin.Context) {
-	var req ProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
-		return
+func (req ProviderRequest) provider() models.Provider {
+	return models.Provider{
+		Name:         req.Name,
+		Type:         req.Type,
+		Config:       req.Config,
+		Console:      req.Console,
+		Proxy:        req.Proxy,
+		ErrorMatcher: req.ErrorMatcher,
 	}
 
+}
+
+func CreateProvider(c *gin.Context) {
+	var req ProviderRequest
+	if !bindBody(c, &req) {
+		return
+	}
 	if req.Type == consts.StyleChatGPT {
 		common.BadRequest(c, "Use ChatGPT authorization")
 		return
 	}
-	count, err := gorm.G[models.Provider](models.DB).Where("name = ?", req.Name).Count(c.Request.Context(), "id")
-	if err != nil {
-		common.InternalServerError(c, "Database error: "+err.Error())
-		return
+	if nameAvailable[models.Provider](c, req.Name, "Provider already exists") {
+		createRouteRecord(c, req.provider(), "provider")
 	}
-
-	if count > 0 {
-		common.BadRequest(c, "Provider already exists")
-		return
-	}
-
-	provider := models.Provider{
-		Name:         req.Name,
-		Type:         req.Type,
-		Config:       req.Config,
-		Console:      req.Console,
-		Proxy:        req.Proxy,
-		ErrorMatcher: req.ErrorMatcher,
-	}
-
-	if err := gorm.G[models.Provider](models.DB).Create(c.Request.Context(), &provider); err != nil {
-		common.InternalServerError(c, "Failed to create provider: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	common.Success(c, provider)
 }
 
 func UpdateProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
-		return
-	}
-
+	id, ok := requestID(c)
 	var req ProviderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !ok || !bindBody(c, &req) {
 		return
 	}
-
-	existing, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.NotFound(c, "Provider not found")
-			return
-		}
-		common.InternalServerError(c, "Database error: "+err.Error())
+	existing, ok := routeRecord[models.Provider](c, id, "Provider not found", "Database error: ")
+	if !ok {
 		return
 	}
-
 	if req.Type == consts.StyleChatGPT || existing.Type == consts.StyleChatGPT {
 		common.BadRequest(c, "Use ChatGPT authorization")
 		return
 	}
-	updates := models.Provider{
-		Name:         req.Name,
-		Type:         req.Type,
-		Config:       req.Config,
-		Console:      req.Console,
-		Proxy:        req.Proxy,
-		ErrorMatcher: req.ErrorMatcher,
-	}
-
-	if _, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {
-		common.InternalServerError(c, "Failed to update provider: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	updatedProvider, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve updated provider: "+err.Error())
-		return
-	}
-
-	common.Success(c, updatedProvider)
+	updateRouteRecord(c, id, req.provider(), "provider")
 }
 
 func DeleteProvider(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
-
 	if chatgpt.Default == nil {
 		// A disabled or undecryptable integration may still own this provider.
 		n, err := gorm.G[models.Provider](models.DB).Where("id = ? AND type = ?", id, consts.StyleChatGPT).Count(c.Request.Context(), "id")
@@ -241,23 +181,10 @@ func DeleteProvider(c *gin.Context) {
 	}
 	defer release()
 	result, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).Delete(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to delete provider: "+err.Error())
-		return
+	if err == nil {
+		_, err = gorm.G[models.ModelWithProvider](models.DB).Where("provider_id = ?", id).Delete(c.Request.Context())
 	}
-
-	if _, err := gorm.G[models.ModelWithProvider](models.DB).Where("provider_id = ?", id).Delete(c.Request.Context()); err != nil {
-		common.InternalServerError(c, "Failed to delete provider: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	if result == 0 {
-		common.NotFound(c, "Provider not found")
-		return
-	}
-
-	common.Success(c, nil)
+	finishRouteDelete(c, result, err, "provider", "Provider not found")
 }
 
 func GetProviderTemplates(c *gin.Context) {

@@ -7,9 +7,8 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
-	"gorm.io/gorm"
 )
 
 // 记录路径的两段成本，分开量：
@@ -19,23 +18,7 @@ import (
 func benchRecorderDB(b *testing.B) {
 	b.Helper()
 	path := filepath.Join(b.TempDir(), "rec.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	if err := db.AutoMigrate(&models.ChatLog{}, &models.ChatIO{}); err != nil {
-		b.Fatal(err)
-	}
-	prev := models.DB
-	models.DB = db
-	resetRecorderForTest()
-	b.Cleanup(func() {
-		models.DB = prev
-		resetRecorderForTest()
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	installRecorderDB(b, testdb.Open(b, path))
 }
 
 // Begin 只做内存登记：这是客户端开始收流前唯一会执行到的那一段。

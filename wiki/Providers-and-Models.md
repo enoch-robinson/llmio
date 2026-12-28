@@ -10,10 +10,11 @@
 
 ### 类型与请求路径
 
-| 类型 | 聊天请求路径 | 模型列表路径 | 配置字段 |
+| 类型 | 推理请求路径 | 模型列表路径 | 配置字段 |
 |---|---|---|---|
 | `openai` | `{base_url}/chat/completions` | `{base_url}/models` | `base_url`、`api_key` |
 | `openai-res` | `{base_url}/responses` | `{base_url}/models` | `base_url`、`api_key` |
+| `openai-decisions` | `{base_url}/decisions` | `{base_url}/models` | `base_url`、`api_key` |
 | `anthropic` | `{base_url}/messages` | `{base_url}/models` | `base_url`、`api_key`、`version` |
 | `gemini` | `{base_url}/models/{model}:generateContent`；流式为 `:streamGenerateContent?alt=sse` | `{base_url}/models` | `base_url`、`api_key` |
 
@@ -22,11 +23,13 @@
 | 类型 | `base_url` |
 |---|---|
 | `openai` | `https://api.openai.com/v1` |
-| `openai-res` | `https://api.openai.com/v1` |
+| `openai-res`、`openai-decisions` | `https://api.openai.com/v1` |
 | `anthropic` | `https://api.anthropic.com/v1` |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta` |
 
-`openai` 与 `openai-res` 是两个不同的上游类型。`openai` 走 Chat Completions，`openai-res` 走 Responses API。它们不能互相替代。
+`openai` 走 Chat Completions，`openai-res` 走 Responses API。两者共享公开模型目录，但不能互相替代。[OpenAI Decisions](../docs/openai-decisions.md) 只使用 `openai-decisions` 关联。
+
+[ChatGPT OAuth](../docs/chatgpt-oauth.md) 通过授权流程连接，不直接填写上游 API Key。订阅推理必须使用独立 AuthKey；已有全模型密钥也能访问新发布的订阅模型，发布前先核对权限。
 
 ### 添加提供商
 
@@ -89,23 +92,21 @@ API Token has expired
 | 名称 | 客户端请求名。 | 无 |
 | 备注 | 可选说明。 | 无 |
 | 重试次数限制 | 一次请求最多尝试多少次，包含第一次。 | 10 |
-| 超时时间（秒） | 总时间预算。流式请求的响应头等待时间为该值的三分之一。 | 60 |
+| 超时时间（秒） | 各次尝试共享的响应头等待预算，不限制已建立的流式响应传输时长。 | 60 |
 | 熔断 | 是否启用熔断包装。 | 关闭 |
 | 优先匹配相同协议 | 是否优先选择与客户端同协议的提供商。 | 开启 |
 | 负载均衡策略 | `Lottery` 或 `Rotor`。 | `Lottery` |
 
-通过管理 API 创建模型时，`max_retry` 和 `time_out` 必须显式给出大于 0 的值。省略时它们是 0，请求不会尝试任何一次。
+通过[管理 API](Management-API.md#模型) 创建或更新模型时，`max_retry` 和 `time_out` 均须显式传入正整数，省略或小于 `1` 会被拒绝。
 
 ### 负载策略
 
 - `Lottery`：按权重概率抽取。权重越大，被选中的概率越高。适合把流量分散到多家上游。
 - `Rotor`：按权重从大到小排序，每次取队首。成功时队首保持不动；收到 429 时移到队尾；其他失败从队列删除。
 
-当前实现中，`Rotor` 在成功请求上不会主动轮转。只要队首关联持续成功，请求就会一直落在它上面。因此它更接近「按权重排序的优先级」，而不是按比例轮转。需要按权重分散流量时请使用 `Lottery`。
+界面将 `Rotor` 描述为「循环轮转」，实际更接近按权重排序的优先级；要按比例分散流量，请用 `Lottery`。
 
-界面的策略说明写作「循环轮转」；当前实现只在 429 时把队首移到队尾，本文按实际行为描述。
-
-两种策略都支持熔断包装。详细行为见[调度与可靠性](Routing-and-Reliability)。
+两种策略都支持熔断包装。详细行为见[调度与可靠性](Routing-and-Reliability.md)。
 
 ### 优先匹配相同协议
 
@@ -126,7 +127,7 @@ API Token has expired
 
 ![关联列表](images/console-model-associations.png)
 
-进入方式：在模型列表点击「搜索」图标，进入该模型的关联页，再点击「添加关联」。
+在模型列表打开目标模型的关联页，再点击「添加关联」。管理客户端可用 `GET /api/models/select?with_counts=1` 读取每项的 `association_count`，详见[模型接口](Management-API.md#模型)。
 
 ![添加关联](images/console-association-form.png)
 
@@ -153,7 +154,7 @@ API Token has expired
 
 ### 权重
 
-权重必须大于 0。同一模型下多条关联按权重参与调度。
+显式填写的 `weight` 必须是正整数。通过[关联接口](Management-API.md#模型与提供商的关联)省略该字段时，创建默认 `1`，更新保持原权重。显式传 `null`、`0`、负数或小数会被拒绝。历史非正权重不参与调度，编辑时请改为正整数。要停用关联，请修改启用状态。
 
 - `Lottery`：权重是概率比例。
 - `Rotor`：权重决定初始排序；成功时保持队首，429 时移到队尾，其他失败删除。
@@ -167,9 +168,10 @@ API Token has expired
 - `Authorization`
 - `X-Api-Key`
 - `X-Goog-Api-Key`
+- `X-LLMIO-Admin-Token`
 - `Accept-Encoding`
 
-前三个是避免把客户端的网关凭据泄露给上游。`Accept-Encoding` 必须留给 Go 的传输层处理，否则上游返回的压缩响应不会被透明解压，日志中的响应体会变成乱码。
+前四个是避免把客户端的网关凭据泄露给上游。自定义头也不能重新引入 `X-LLMIO-Admin-Token`。`Accept-Encoding` 必须留给 Go 的传输层处理，否则上游返回的压缩响应不会被透明解压，日志中的响应体会变成乱码。
 
 自定义请求头的值支持占位符：
 

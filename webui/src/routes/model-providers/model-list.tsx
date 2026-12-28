@@ -5,8 +5,6 @@ import { PrivacyButton } from "@/components/privacy-button"
 import { Copy } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
-import Loading from "@/components/loading"
-import { ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
 import {
   Table,
@@ -16,7 +14,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import type { Model } from "@/lib/api"
+import type { DragEvent, KeyboardEvent } from "react"
+import type { Model, ModelSummary } from "@/lib/api"
 import { MobileInfoItem } from "@/components/mobile-info-item"
 import type { ModelOrder } from "@/routes/model-providers/use-model-order"
 
@@ -38,14 +37,9 @@ function restoreFocus(row: HTMLElement, modelId: number) {
 
 type Props = {
   /** 已筛选、已排序的模型；筛选在页面里做完，这里只管画 */
-  models: Model[]
-  loading: boolean
-  /** 取数失败的原文：有值就先说失败，绝不说"没有模型" */
-  error: string | null
-  onRetry: () => void
+  models: ModelSummary[]
   /** 空态文案由页面给：筛空与本来就没有是两种说法 */
   emptyText: string
-  associationCountText: (modelId: number) => string
   order: ModelOrder
   onSelect: (modelId: number) => void
   /** 快速复制模型名；复制反馈（toast）由页面统一处理，组件只管触发 */
@@ -55,20 +49,9 @@ type Props = {
   onDelete: (modelId: number) => void
 }
 
-/**
- * 模型列表（面板整体：加载 / 空 / 有数据）。
- *
- * 桌面是表格、手机是卡片，两套并行实现——同一份数据画两遍是既有的选择
- * （表格在手机上横不起来），因此这个文件里每一处字段都出现两次，
- * 改动要成对改。拖拽排序的行、点击进关联列表也都在这两套里各接一遍。
- */
 export function ModelList({
   models,
-  loading,
-  error,
-  onRetry,
   emptyText,
-  associationCountText,
   order,
   onSelect,
   onCopyModelName,
@@ -77,6 +60,20 @@ export function ModelList({
   onDelete,
 }: Props) {
   const { t } = useTranslation(["models", "common", "privacy"])
+
+  const ordering = (id: number) => ({
+    "data-model-id": id,
+    tabIndex: 0,
+    "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
+    draggable: order.dragEnabled,
+    onDragStart: (event: DragEvent<HTMLElement>) => order.onDragStart(event, id),
+    onDragOver: (event: DragEvent<HTMLElement>) => order.onDragOver(event, id),
+    onDrop: order.onDrop,
+    onDragEnd: order.onDragEnd,
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      if (order.onKeyDown(event, id)) restoreFocus(event.currentTarget, id)
+    },
+  })
 
   const coverage = usePrivacyCoverage('models', models)
   const renderPrivacy = (model: Model) => (
@@ -95,26 +92,13 @@ export function ModelList({
   return (
     <Panel
       title={t("list_title")}
-      note={loading || error ? undefined : t("visible_count", { total: models.length })}
+      note={t("visible_count", { total: models.length })}
       className="min-h-0 flex-1"
       bodyClassName="min-h-0 flex-1 p-0"
     >
       {/* 排序结果的播报：读屏软件念这一句，视觉上不占位置 */}
       <div aria-live="polite" aria-atomic="true" className="sr-only">{order.announcement}</div>
-      {error ? (
-        <div className="p-3">
-          <ErrorState
-            title={t("load_failed_models")}
-            message={error}
-            retryLabel={t("retry")}
-            onRetry={onRetry}
-          />
-        </div>
-      ) : loading ? (
-        <div className="flex h-full items-center justify-center">
-          <Loading message={t("loading_models")} />
-        </div>
-      ) : models.length === 0 ? (
+      {models.length === 0 ? (
         <div className="flex h-full items-center justify-center text-muted-foreground">
           {emptyText}
         </div>
@@ -140,25 +124,14 @@ export function ModelList({
                   {models.map((model) => (
                     <TableRow
                       key={model.ID}
-                      data-model-id={model.ID}
-                      tabIndex={0}
-                      aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                      draggable={order.dragEnabled}
-                      onDragStart={(event) => order.onDragStart(event, model.ID)}
-                      onDragOver={(event) => order.onDragOver(event, model.ID)}
-                      onDrop={order.onDrop}
-                      onDragEnd={order.onDragEnd}
-                      onKeyDown={(event) => {
-                        const row = event.currentTarget
-                        if (order.onKeyDown(event, model.ID)) restoreFocus(row, model.ID)
-                      }}
+                      {...ordering(model.ID)}
                       className={`group cursor-pointer transition-colors ${
                         order.draggingModelId === model.ID ? "opacity-60 ring-1 ring-primary/60" : ""
                       } ${
                         order.dragOverModelId === model.ID && order.draggingModelId !== model.ID ? "bg-accent/40" : ""
                       }`}
                       onClick={() => {
-                        if (order.suppressClick || order.orderSaving) return;
+                        if (order.suppressClick) return;
                         onSelect(model.ID);
                       }}
                     >
@@ -184,7 +157,7 @@ export function ModelList({
                       <TableCell className="max-w-[240px] truncate text-sm" title={model.Remark || "-"}>
                         {model.Remark || "-"}
                       </TableCell>
-                      <TableCell className="text-sm text-center">{associationCountText(model.ID)}</TableCell>
+                      <TableCell className="text-sm text-center">{String(model.association_count)}</TableCell>
                       <TableCell className="text-center">{model.MaxRetry}</TableCell>
                       <TableCell className="text-center">{model.TimeOut}</TableCell>
                       <TableCell className="text-sm text-muted-foreground text-center">{renderStrategy(model.Strategy)}</TableCell>
@@ -202,18 +175,7 @@ export function ModelList({
             {models.map((model) => (
               <div
                 key={model.ID}
-                data-model-id={model.ID}
-                tabIndex={0}
-                aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                draggable={order.dragEnabled}
-                onDragStart={(event) => order.onDragStart(event, model.ID)}
-                onDragOver={(event) => order.onDragOver(event, model.ID)}
-                onDrop={order.onDrop}
-                onDragEnd={order.onDragEnd}
-                onKeyDown={(event) => {
-                  const row = event.currentTarget
-                  if (order.onKeyDown(event, model.ID)) restoreFocus(row, model.ID)
-                }}
+                {...ordering(model.ID)}
                 className={`py-3 space-y-3 transition-colors ${
                   order.draggingModelId === model.ID ? "opacity-60" : ""
                 } ${
@@ -248,7 +210,7 @@ export function ModelList({
                   <MobileInfoItem label={t("mobile.max_retry")} value={model.MaxRetry} />
                   <MobileInfoItem label={t("mobile.timeout")} value={t("mobile.timeout_unit", { value: model.TimeOut })} />
                   <MobileInfoItem label={t("mobile.strategy")} value={renderStrategy(model.Strategy)} />
-                  <MobileInfoItem label={t("mobile.associations")} value={associationCountText(model.ID)} />
+                  <MobileInfoItem label={t("mobile.associations")} value={String(model.association_count)} />
                 </div>
               </div>
             ))}

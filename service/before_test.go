@@ -1,59 +1,74 @@
 package service
 
-import (
-	"bytes"
-	"testing"
+import "testing"
 
-	"github.com/tidwall/gjson"
-)
-
-// 流式请求必须带上 stream_options.include_usage（否则上游不回 usage，token 全记 0），
-// 但**只该加这一项**：客户端同时设的其它选项（如 include_obfuscation）不能被冲掉。
-func TestBeforerOpenAIInjectsIncludeUsageOnly(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
+func TestBeforeProtocolCapabilities(t *testing.T) {
+	gemini := NewBeforerGemini("m", false)
+	for _, tc := range []struct {
+		name                     string
+		parse                    Beforer
+		body                     string
+		tools, image, structured bool
 	}{
 		{
-			name: "没有 stream_options",
-			body: `{"model":"gpt-4o","stream":true,"messages":[]}`,
+			name: "responses", parse: BeforerOpenAIRes,
+			body:  `{"model":"m","tools":[{}],"input":[{"role":"user","content":[{"type":"input_image"}]}]}`,
+			tools: true, image: true,
 		},
 		{
-			name: "已有其它选项",
-			body: `{"model":"gpt-4o","stream":true,"stream_options":{"include_obfuscation":false},"messages":[]}`,
+			name: "responses schema", parse: BeforerOpenAIRes,
+			body: `{"model":"m","text":{"format":{"type":"json_schema"}},
+				"input":[{"role":"assistant","content":[{"type":"input_image"}]}]}`,
+			structured: true,
 		},
 		{
-			name: "已经开着",
-			body: `{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true,"include_obfuscation":false},"messages":[]}`,
+			name: "anthropic tools", parse: BeforerAnthropic,
+			body:  `{"model":"m","tools":[{}],"messages":[{"role":"user","content":[{"type":"image"}]}]}`,
+			tools: true, image: true, structured: true,
 		},
-	}
-	for _, tc := range cases {
+		{
+			name: "anthropic format", parse: BeforerAnthropic,
+			body: `{"model":"m","tools":[],"output_config":{"format":{}},
+				"messages":[{"role":"assistant","content":[{"type":"image"}]}]}`,
+		},
+		{
+			name: "gemini mixed parts", parse: gemini,
+			body: `{"contents":[{"parts":[{"functionCall":{}},{"file_data":{"mimeType":"image/png"}}]}],
+				"generation_config":{"responseJsonSchema":{}}}`,
+			tools: true, image: true, structured: true,
+		},
+		{
+			name: "gemini aliases", parse: gemini,
+			body: `{"contents":[{"parts":[{"inlineData":{"mime_type":"image/png"}},{"function_response":{}}]}],
+				"config":{"response_mime_type":"Application/JSON"}}`,
+			tools: true, image: true, structured: true,
+		},
+		{
+			name: "first complete path", parse: BeforerOpenAIRes,
+			body:       `{"model":"m","tools":[],"tools":[{}],"text":{"format":{}},"text":{"format":{"type":"json_schema"}}}`,
+			structured: true,
+		},
+		{
+			name: "gemini first mime", parse: gemini,
+			body: `{"config":{"responseMimeType":"text/plain"},"config":{"responseMimeType":"application/json"}}`,
+		},
+		{
+			name: "gemini escaped tool key", parse: gemini,
+			body:  `{"contents":[{"parts":[{"\u0066unctionCall":{}}]}]}`,
+			tools: true,
+		},
+		{
+			name: "gemini precedence", parse: gemini,
+			body: `{"contents":[{"parts":[{"inlineData":{"mimeType":"text/plain"},"inline_data":{"mime_type":"image/png"}}]}]}`,
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before, err := BeforerOpenAI([]byte(tc.body))
-			if err != nil {
-				t.Fatalf("解析失败：%v", err)
-			}
-			raw := before.raw
-			if got := gjson.GetBytes(raw, "stream_options.include_usage").Bool(); !got {
-				t.Fatalf("没有注入 include_usage：%s", raw)
-			}
-			if bytes.Contains([]byte(tc.body), []byte("include_obfuscation")) {
-				if got := gjson.GetBytes(raw, "stream_options.include_obfuscation").Bool(); got {
-					t.Fatalf("客户端设的 include_obfuscation=false 被冲掉了：%s", raw)
-				}
+			b, err := tc.parse([]byte(tc.body))
+			requireNoError(t, err)
+			if b.toolCall != tc.tools || b.image != tc.image || b.structuredOutput != tc.structured {
+				t.Fatalf("tools=%t image=%t structured=%t", b.toolCall, b.image, b.structuredOutput)
 			}
 		})
-	}
-}
-
-// 非流式请求不该被塞 stream_options：那是流式专用字段，部分上游会直接 400。
-func TestBeforerOpenAINoStreamOptionsWhenNotStreaming(t *testing.T) {
-	before, err := BeforerOpenAI([]byte(`{"model":"gpt-4o","messages":[]}`))
-	if err != nil {
-		t.Fatalf("解析失败：%v", err)
-	}
-	if gjson.GetBytes(before.raw, "stream_options").Exists() {
-		t.Fatalf("非流式不该注入 stream_options：%s", before.raw)
 	}
 }
 

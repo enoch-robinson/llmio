@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { SessionInsights } from "@/components/session-insights"
 import type { ChatLog } from "@/lib/api"
 import { buildSessionInsights } from "@/lib/session-insights"
+import { log as makeLog } from "@/routes/logs-test-fixtures"
 import { copyToClipboard } from "@/lib/utils"
 
 vi.mock("@/lib/session-insights", async (importOriginal) => {
@@ -19,7 +20,7 @@ vi.mock("@/lib/utils", async (importOriginal) => {
 const mockedCopy = vi.mocked(copyToClipboard)
 
 function log(over: Partial<ChatLog> = {}): ChatLog {
-  return {
+  return makeLog({
     ID: 424242,
     CreatedAt: "2026-10-02T10:00:00+08:00",
     Name: "SECRET_NAME",
@@ -28,28 +29,13 @@ function log(over: Partial<ChatLog> = {}): ChatLog {
     AuthKeyID: 0,
     ProviderModel: "SECRET_MODEL",
     ProviderName: "SECRET_PROVIDER",
-    Status: "success",
-    Style: "openai",
     UserAgent: "SECRET_UA",
-    Error: "",
-    Retry: 0,
-    ProxyTime: 1_000_000_000,
-    FirstChunkTime: 200_000_000,
     ChunkTime: 2_000_000_000,
-    Tps: 40,
-    ChatIO: true,
-    Size: 2048,
-    prompt_tokens: 1000,
-    completion_tokens: 500,
-    total_tokens: 1500,
-    prompt_tokens_details: { cached_tokens: 250 },
     key_name: "SECRET_KEY",
     input_price: 1_000_000,
-    cache_read_price: 0,
     output_price: 2_000_000,
-    currency: "CNY",
     ...over,
-  }
+  })
 }
 
 beforeEach(async () => {

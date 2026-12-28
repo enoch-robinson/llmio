@@ -10,7 +10,6 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
-	"github.com/gin-gonic/gin"
 )
 
 func TestPrivacyRevisionLimits(t *testing.T) {
@@ -33,11 +32,9 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 		"EMAIL": {Action: "trusted_only", Domains: []string{"partner"}},
 		"TOKEN": {Action: "block"},
 	}
-	p.Rules = []privacy.Rule{{Kind: "PROJECT", Word: "private-word"}}
 	p.Allow = map[string][]string{"EMAIL": {"private@example.test"}}
 	p.FieldAllow = []privacy.FieldException{{ID: "other", Path: "/note", Kind: "EMAIL", Value: "other@example.test"}}
 	p.Tools = []privacy.Permission{{Tool: "send", Path: "/to", Kind: "TOKEN"}}
-	p.HexCredentialFields = []string{"ticket"}
 	publish(t, cfg)
 	// Keeping the action does not imply its detector is still enabled.
 	next := privacy.Default()
@@ -50,35 +47,18 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	current := service.PrivacyEngine()
 	revisions := func() []models.PrivacyRevision {
 		t.Helper()
-		var rows []models.PrivacyRevision
-		if err := models.DB.Order("version").Find(&rows).Error; err != nil {
-			t.Fatal(err)
-		}
-		return rows
+		return privacyRows[models.PrivacyRevision](t, models.DB.Order("version"), 2)
 	}
 	before := revisions()
 
-	router := gin.New()
-	RegisterPrivacy(router.Group("/api", middleware.Auth("admin")), true)
+	router := privacyRouter(middleware.Auth("admin"))
 	RegisterPrivacy(router.Group("/disabled"), false)
-	disabled := httptest.NewRecorder()
-	router.ServeHTTP(disabled, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil))
-	if disabled.Code != 403 || disabled.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("limits must be unavailable without a configured admin token")
-	}
+	privacyResponse(t, router, httptest.NewRequest("GET", "/disabled/privacy/policies/1/limits", nil), 403)
 	get := func(version, token string, status int) string {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/api/privacy/policies/"+version+"/limits", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != status {
-			t.Fatalf("version %s: got %d, want %d", version, w.Code, status)
-		}
-		if status != 401 && w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatal("missing no-store")
-		}
-		return w.Body.String()
+		return privacyResponse(t, router, req, status)
 	}
 	check := func(version, want string) {
 		t.Helper()
@@ -110,9 +90,7 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 	if service.PrivacyEngine() != current || current.Version != 2 || !reflect.DeepEqual(before, revisions()) {
 		t.Fatal("limits lookup changed active policy or revision history")
 	}
-	if err := models.DB.Model(&models.PrivacyRevision{}).Where("version = ?", 1).Update("payload", []byte("broken")).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, models.DB.Model(&models.PrivacyRevision{}).Where("version = ?", 1).Update("payload", []byte("broken")).Error)
 	if get("1", "admin", 503) != "" {
 		t.Fatal("unreadable revision returned diagnostic data")
 	}

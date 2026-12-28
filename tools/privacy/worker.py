@@ -1,62 +1,19 @@
 #!/usr/bin/env python3
-"""Local-only LLMIO detector. No model downloads, text logging or TCP listener."""
+"""Local-only LLMIO OCR worker. No model downloads, text logging or TCP listener."""
 import csv
 import io
 import json
 import os
-import re
 import shutil
 import socketserver
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler
-from pathlib import Path
 
 SOCKET = os.environ["LLMIO_PRIVACY_SOCKET"]
 LANG = os.getenv("LLMIO_OCR_LANG", "eng")
 MIN_CONF = float(os.getenv("LLMIO_OCR_MIN_CONF", "60"))
 TESSERACT = shutil.which("tesseract")
-MODEL = os.getenv("LLMIO_NER_MODEL")
-nlp = None
-if MODEL:
-    # Only explicitly provided local model directories are accepted.
-    import spacy
-
-    # Only opt in for models with an independent NER head. Shared embeddings
-    # or entity rulers need the normal full pipeline.
-    path = Path(MODEL).resolve(strict=True)
-    if os.getenv("LLMIO_NER_STANDALONE") == "1":
-        config = spacy.util.load_config(path / "config.cfg")
-        pipes = config["components"]
-        ner = pipes.get("ner", {})
-        if (ner.get("factory") != "ner" or "entity_ruler" in pipes or
-                "Listener" in str(ner) or "transformer" in pipes):
-            raise ValueError("standalone mode requires an independent NER head")
-        nlp = spacy.load(path, exclude=[p for p in pipes if p != "ner"])
-    else:
-        nlp = spacy.load(path)
-    if not ({"ner", "entity_ruler"} & set(nlp.pipe_names)):
-        raise ValueError("model has no entity pipeline")
-
-
-def entities(raw):
-    if nlp is None:
-        raise ValueError
-    text = raw.decode("utf-8")
-    if raw.isascii():
-        offsets = range(len(text) + 1)
-    else:
-        offsets = [0]
-        for c in text:
-            offsets.append(offsets[-1] + len(c.encode("utf-8")))
-    result = []
-    for item in nlp(text).ents:
-        kind = re.sub("[^A-Z_]", "_", item.label_.upper())[:32]
-        # spaCy returns hard entity labels rather than calibrated scores.
-        result.append(dict(start=offsets[item.start_char], end=offsets[item.end_char],
-                           kind=kind, score=1.0))
-    return {"entities": result, "complete": True}
-
 
 def recognize(raw):
     if not TESSERACT:
@@ -126,14 +83,13 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 routes = {
-    "/health": (lambda _: {"ner": nlp is not None, "ocr": bool(TESSERACT)}, 16, threading.BoundedSemaphore(1)),
-    "/ner": (entities, 1024, threading.BoundedSemaphore(4)),
+    "/health": (lambda _: {"ocr": bool(TESSERACT)}, 16, threading.BoundedSemaphore(1)),
     "/ocr": (recognize, 24 << 20, threading.BoundedSemaphore(2)),
 }
 
 if __name__ == "__main__":
-    if not nlp and not TESSERACT:
-        raise SystemExit("configure LLMIO_NER_MODEL or install tesseract")
+    if not TESSERACT:
+        raise SystemExit("install tesseract")
     os.umask(0o177)
     with Server(SOCKET, Handler) as server:
         try:

@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -42,6 +43,7 @@ import {
   syncChatgpt,
   testChatgptFast,
   type ChatgptStatus,
+  type ChatgptStatusValue,
 } from "./chatgpt-api";
 import { ChatGptPairingSteps } from "./chatgpt-pairing";
 import {
@@ -49,52 +51,56 @@ import {
   detectHelperArch,
   detectHelperOs,
   helperFileName,
-  pairingExpired,
+  pairingSeconds,
   usePairingCountdown,
-  type HelperArch,
-  type HelperOs,
 } from "./chatgpt-pairing-utils";
 import { ChatgptQuickSetupDialog } from "./chatgpt-quick-setup";
 
 const PAIR_POLL_MS = 2000;
 
-type BusyAction =
-  | "pair"
-  | "local"
-  | "cancel"
-  | "refresh"
-  | "sync"
-  | "fast"
-  | "disconnect"
-  | "helper"
-  | null;
-
-type PairingState = {
-  code: string;
-  authorizedAt: string;
-  started: boolean;
-  expiresAt?: string;
+const accountActions = {
+  refresh: refreshChatgpt,
+  sync: syncChatgpt,
+  disconnect: disconnectChatgpt,
+  cancel: cancelChatgptPairing,
 };
 
-type LocalLoginState = {
-  url: string;
-  authorizedAt: string;
-};
+const statusMarks = {
+  disabled: "unknown",
+  disconnected: "unknown",
+  connected: "success",
+  reauthorize: "running",
+  limited: "running",
+  temporary: "running",
+  exhausted: "error",
+  restricted: "error",
+  refresh_failed: "error",
+  sync_failed: "error",
+} as const satisfies Record<ChatgptStatusValue, string>;
+
+type Attempt = { authorizedAt: string } & (
+  | { kind: "pair"; code: string; expiresAt?: string }
+  | { kind: "claimed" }
+  | { kind: "local"; url: string }
+);
+
+type Start = "pair" | "local";
+type BusyAction = Start | keyof typeof accountActions | "fast" | "helper";
+
+function pending(status: ChatgptStatus) {
+  return status.pairing || status.local_pending;
+}
+
+function expired(attempt: Attempt | null) {
+  return attempt?.kind === "pair" && pairingSeconds(attempt.expiresAt) === 0;
+}
 
 /** Only accept an absolute HTTPS URL on OpenAI's official authorization host. */
 function officialAuthUrl(raw: string): string | null {
   try {
     const url = new URL(raw);
-    if (
-      url.protocol !== "https:" ||
-      url.hostname !== "auth.openai.com" ||
-      url.username !== "" ||
-      url.password !== "" ||
-      (url.port !== "" && url.port !== "443")
-    ) {
-      return null;
-    }
-    return url.toString();
+    if (url.protocol !== "https:" || url.hostname !== "auth.openai.com") return null;
+    return url.username || url.password || url.port ? null : url.toString();
   } catch {
     return null;
   }
@@ -122,9 +128,6 @@ function formatTimestamp(value: string | undefined, locale: string) {
   return new Date(value).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" });
 }
 
-function authorizedAtValue(value: string): string {
-  return usableTimestamp(value) ? value : "";
-}
 
 export function ChatGptOAuthPanel({
   open,
@@ -135,357 +138,190 @@ export function ChatGptOAuthPanel({
   const { t, i18n } = useTranslation(["providers", "common"]);
   const returnFocus = useDialogReturnFocus();
   const [status, setStatus] = useState<ChatgptStatus | null>(null);
-  const [loading, setLoading] = useState(true);
+
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [pairing, setPairing] = useState<PairingState | null>(null);
-  const [localLogin, setLocalLogin] = useState<LocalLoginState | null>(null);
-  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [fastTarget, setFastTarget] = useState("");
-  const testingFast = useRef(false);
-  const [disconnectOpen, setDisconnectOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
+  const mounted = useRef(false);
+  const acting = useRef(false);
+  const [overlay, setOverlay] = useState<"more" | "disconnect" | "setup">();
   const moreButton = useRef<HTMLButtonElement>(null);
-  const [moreOpen, setMoreOpen] = useState(false);
-  const [helperOs, setHelperOs] = useState<HelperOs>(detectHelperOs);
-  const [helperArch, setHelperArch] = useState<HelperArch>(detectHelperArch);
+  const [helperOs, setHelperOs] = useState(detectHelperOs);
+  const [helperArch, setHelperArch] = useState(detectHelperArch);
+  const callbacks = useRef({ onStatusChange, onProvidersChanged });
+  const requests = useRef({ issued: 0, applied: 0, key: "" });
+  const active = useRef<Attempt | null>(null);
 
-  const onStatusChangeRef = useRef(onStatusChange);
-  const onProvidersChangedRef = useRef(onProvidersChanged);
-  const requestSeqRef = useRef(0);
-  const appliedSeqRef = useRef(0);
-  const pairingRef = useRef<PairingState | null>(null);
-  const localLoginRef = useRef<LocalLoginState | null>(null);
-  const previousOpenRef = useRef(open);
-  const lastStatusKeyRef = useRef<string | null>(null);
-
-  const setPairingState = useCallback((next: PairingState | null) => {
-    pairingRef.current = next;
-    setPairing(next);
+  const invalidateReads = useCallback(() => {
+    requests.current.applied = requests.current.issued;
   }, []);
 
-  const setLocalLoginState = useCallback((next: LocalLoginState | null) => {
-    localLoginRef.current = next;
-    setLocalLogin(next);
+  const updateAttempt = useCallback((next: Attempt | null) => {
+    active.current = next;
+    setAttempt(next);
   }, []);
 
   useEffect(() => {
-    onStatusChangeRef.current = onStatusChange;
-    onProvidersChangedRef.current = onProvidersChanged;
+    callbacks.current = { onStatusChange, onProvidersChanged };
   }, [onStatusChange, onProvidersChanged]);
 
-  // Every status request gets a sequence number so an older in-flight reply
-  // can never overwrite a newer state (manual actions and polling can overlap).
-  const applyStatus = useCallback((next: ChatgptStatus, seq: number) => {
-    if (seq <= appliedSeqRef.current) return false;
-    appliedSeqRef.current = seq;
-    setLoadError(null);
-    const key = JSON.stringify(next);
-    if (key === lastStatusKeyRef.current) return true;
-    lastStatusKeyRef.current = key;
-    setStatus(next);
-    onStatusChangeRef.current?.(next);
-    return true;
-  }, []);
-
-  const loadStatus = useCallback(async (silent = false) => {
-    const seq = ++requestSeqRef.current;
-    if (!silent) setLoading(true);
+  // 允许慢轮询与后续读取重叠；静默读取失败时仍可接收较早的有效结果。
+  const loadStatus = useCallback(async (
+    silent = false,
+    settle?: (next: ChatgptStatus) => Promise<void>
+  ) => {
+    if (!mounted.current) return null;
+    const reads = requests.current;
+    const seq = ++reads.issued;
+    if (!silent && !reads.key) setLoadError(null);
     try {
       const next = await getChatgptStatus();
-      if (!applyStatus(next, seq)) return null;
+      if (seq <= reads.applied) return null;
+      reads.applied = seq;
+      setLoadError(null);
+      const key = JSON.stringify(next);
+      if (key !== reads.key) {
+        reads.key = key;
+        setStatus(next);
+        callbacks.current.onStatusChange?.(next);
+      }
+      if (settle) await settle(next);
       return next;
     } catch (err) {
-      if (!silent && seq > appliedSeqRef.current) {
+      if (!silent && seq > reads.applied) {
         // A pre-probe read that arrives late cannot prove the account is
         // still connected after the authoritative refresh failed.
-        appliedSeqRef.current = seq;
+        reads.applied = seq;
         setLoadError(errorMessage(err));
       }
       return null;
-    } finally {
-      if (!silent && seq === requestSeqRef.current) setLoading(false);
     }
-  }, [applyStatus]);
+  }, []);
+
+  useEffect(() => () => {
+    mounted.current = false;
+    invalidateReads();
+  }, [invalidateReads]);
 
   useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
-
-  useEffect(() => {
-    const previous = previousOpenRef.current;
-    previousOpenRef.current = open;
-    if (open === true && previous === false) {
-      void loadStatus(true);
-    }
+    const reopen = mounted.current;
+    mounted.current = true;
+    if (!reopen || open) void loadStatus(reopen);
   }, [open, loadStatus]);
 
   // Server-confirmed authorization always wins, even at the countdown boundary.
   // Without a new authorized_at, a locally expired pairing keeps its retry card
   // instead of being cleared as a generic failure.
-  const settlePairing = useCallback(
-    async (next: ChatgptStatus, current: PairingState): Promise<boolean> => {
-      if (next.pairing || next.local_pending) return false;
-      const baselineAuthorizedAt = authorizedAtValue(current.authorizedAt);
-      const nextAuthorizedAt = authorizedAtValue(next.authorized_at ?? "");
-      const authorizedChanged =
-        nextAuthorizedAt !== "" && nextAuthorizedAt !== baselineAuthorizedAt;
-      if (authorizedChanged) {
-        setPairingState(null);
+  const pollStatus = useCallback((final: boolean) => {
+    if (final !== expired(active.current)) return;
+    void loadStatus(true, async next => {
+      let current = active.current;
+      if (!current || (final && !expired(current))) return;
+      const claimed = next.pairing_started && (!final || next.pairing);
+      if (current.kind === "pair" && claimed) {
+        current = { kind: "claimed", authorizedAt: current.authorizedAt };
+        updateAttempt(current);
+      }
+      if (pending(next)) return;
+      const authorized = usableTimestamp(next.authorized_at) && next.authorized_at !== current.authorizedAt;
+      if (!authorized && expired(current)) return;
+      updateAttempt(null);
+      if (authorized) {
         toast.success(t("chatgpt.toast.connected"));
-        await onProvidersChangedRef.current?.();
-        return true;
+        await callbacks.current.onProvidersChanged?.();
+      } else {
+        toast.error(t(current.kind === "claimed"
+          ? "chatgpt.pairing.not_completed_claimed"
+          : "chatgpt.pairing.not_completed"));
       }
-      if (!current.started && pairingExpired(current.expiresAt)) {
-        return false;
-      }
-      setPairingState(null);
-      toast.error(
-        t(
-          current.started
-            ? "chatgpt.pairing.not_completed_claimed"
-            : "chatgpt.pairing.not_completed"
-        )
-      );
-      return true;
-    },
-    [setPairingState, t]
-  );
+    });
+  }, [loadStatus, updateAttempt, t]);
 
-  const pollStatus = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    try {
-      const next = await getChatgptStatus();
-      if (!applyStatus(next, seq)) return;
-
-      const current = pairingRef.current;
-      const currentLocal = localLoginRef.current;
-      if (current && next.pairing_started && !current.started) {
-        setPairingState({ ...current, started: true });
-      }
-      if (current && !next.pairing && !next.local_pending) {
-        await settlePairing(next, pairingRef.current ?? current);
-      }
-      if (currentLocal && !next.pairing && !next.local_pending) {
-        const baselineAuthorizedAt = authorizedAtValue(currentLocal.authorizedAt);
-        const nextAuthorizedAt = authorizedAtValue(next.authorized_at ?? "");
-        const authorizedChanged =
-          nextAuthorizedAt !== "" && nextAuthorizedAt !== baselineAuthorizedAt;
-        setLocalLoginState(null);
-        if (authorizedChanged) {
-          toast.success(t("chatgpt.toast.connected"));
-          await onProvidersChangedRef.current?.();
-        } else {
-          toast.error(t("chatgpt.pairing.not_completed"));
-        }
-      }
-    } catch {
-      // A transient poll failure should not drop the pairing prompt.
-    }
-  }, [applyStatus, setLocalLoginState, setPairingState, settlePairing, t]);
-
-  const countdown = usePairingCountdown(
-    pairing?.expiresAt,
-    Boolean(pairing && !pairing.started)
-  );
-  const pairingExpiredNow = Boolean(pairing && countdown.expired);
-
-  // Countdown expiry triggers one immediate final status confirmation so an
-  // authorization completed just before the deadline is not lost when polling
-  // stops. If that check cannot confirm success, the expired retry card stays.
-  const confirmExpiry = useCallback(async () => {
-    const current = pairingRef.current;
-    if (!current || current.started || !pairingExpired(current.expiresAt)) return;
-    const seq = ++requestSeqRef.current;
-    try {
-      const next = await getChatgptStatus();
-      if (!applyStatus(next, seq)) return;
-      const latest = pairingRef.current;
-      if (!latest || latest.started || !pairingExpired(latest.expiresAt)) return;
-      if (next.pairing && next.pairing_started) {
-        setPairingState({ ...latest, started: true });
-        return;
-      }
-      await settlePairing(next, latest);
-    } catch {
-      // Keep the expired retry card when the final check cannot complete.
-    }
-  }, [applyStatus, setPairingState, settlePairing]);
-
-  const expiryCheckedRef = useRef(false);
+  const pairing = attempt?.kind === "local" ? null : attempt;
+  const localLogin = attempt?.kind === "local" ? attempt : null;
+  const remaining = usePairingCountdown(pairing?.kind === "pair" ? pairing.expiresAt : undefined);
+  const pairingExpiredNow = remaining === 0;
+  const shouldPoll = Boolean(attempt || (status && pending(status)) || status?.syncing);
+  const suspended = busyAction !== null && busyAction !== "helper";
   useEffect(() => {
-    if (!pairingExpiredNow) {
-      expiryCheckedRef.current = false;
+    if (suspended) return;
+    if (pairingExpiredNow) {
+      pollStatus(true);
       return;
     }
-    if (expiryCheckedRef.current) return;
-    expiryCheckedRef.current = true;
-    void confirmExpiry();
-  }, [pairingExpiredNow, confirmExpiry]);
-
-  // Poll while pairing, and keep polling until an in-progress model sync
-  // finishes (including the first sync after authorization) so status does
-  // not stay stale. Reauthorizing an existing connection keeps
-  // `connected: true`, so success requires `pairing` to end AND a new
-  // non-zero `authorized_at`; a cancel or expiry ends pairing without that
-  // timestamp change and must not be reported as success. A locally expired
-  // pairing stops regular polling after its final confirmation check.
-  const shouldPoll =
-    !pairingExpiredNow &&
-    Boolean(pairing || localLogin || status?.pairing || status?.local_pending || status?.syncing);
-  useEffect(() => {
     if (!shouldPoll) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      if (cancelled) return;
-      void pollStatus();
-    }, PAIR_POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [shouldPoll, pollStatus]);
+    const timer = window.setInterval(() => pollStatus(false), PAIR_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [suspended, pairingExpiredNow, shouldPoll, pollStatus]);
 
-  const startPairing = async () => {
-    setBusyAction("pair");
+  // 同一事件循环内也只能提交一次。授权变更前的轮询不能再更新账号或结束新配对。
+  const run = async (action: BusyAction, work: () => Promise<void>) => {
+    if (acting.current) return;
+    acting.current = true;
+    setBusyAction(action);
+    if (action !== "helper") invalidateReads();
     try {
-      const result = await createChatgptPairing();
-      setLocalLoginState(null);
-      setPairingState({
-        code: result.code,
-        authorizedAt: status?.authorized_at ?? "",
-        started: false,
-        expiresAt: result.expires_at,
-      });
+      await work();
     } catch (err) {
-      toast.error(t("chatgpt.toast.pair_failed", { message: errorMessage(err) }));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const startLocalLogin = async () => {
-    setBusyAction("local");
-    try {
-      const result = await createChatgptLocalLogin();
-      const url = officialAuthUrl(result.url);
-      if (!url) {
-        toast.error(t("chatgpt.toast.local_invalid_url"));
-        return;
+      if (!mounted.current) return;
+      const message = errorMessage(err);
+      if (action === "fast") {
+        toast.error(t("chatgpt.fast.failed"));
+        await loadStatus();
+      } else {
+        const key = action === "helper" ? "chatgpt.helper.download_failed" : `chatgpt.toast.${action}_failed` as const;
+        toast.error(t(key, { message }));
       }
-      setPairingState(null);
-      setLocalLoginState({
-        url,
-        authorizedAt: status?.authorized_at ?? "",
-      });
-    } catch (err) {
-      toast.error(t("chatgpt.toast.local_failed", { message: errorMessage(err) }));
     } finally {
-      setBusyAction(null);
+      acting.current = false;
+      if (mounted.current) setBusyAction(null);
     }
   };
 
-  const cancelPairing = async () => {
-    setBusyAction("cancel");
-    try {
-      await cancelChatgptPairing();
-      setPairingState(null);
-      setLocalLoginState(null);
-    } catch (err) {
-      toast.error(t("chatgpt.toast.cancel_failed", { message: errorMessage(err) }));
-    } finally {
-      const next = await loadStatus(true);
-      if (next && !next.pairing && !next.local_pending) {
-        setPairingState(null);
-        setLocalLoginState(null);
-      }
-      setBusyAction(null);
+  const start = (kind: Start) => run(kind, async () => {
+    const authorizedAt = status?.authorized_at ?? "";
+    if (kind === "pair") {
+      const { code, expires_at } = await createChatgptPairing();
+      if (!mounted.current) return;
+      updateAttempt({ kind, authorizedAt, code, expiresAt: expires_at });
+    } else {
+      const url = officialAuthUrl((await createChatgptLocalLogin()).url);
+      if (!mounted.current) return;
+      if (!url) return void toast.error(t("chatgpt.toast.local_invalid_url"));
+      updateAttempt({ kind, authorizedAt, url });
     }
-  };
+    invalidateReads();
+  });
 
-  const downloadHelper = async (name: string) => {
-    setBusyAction("helper");
+  const downloadHelper = (name: string) => run("helper", async () => {
+    const blob = await fetchChatgptHelper(name);
+    if (!mounted.current) return;
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = name;
     try {
-      const blob = await fetchChatgptHelper(name);
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = name;
       document.body.appendChild(anchor);
       anchor.click();
+    } finally {
       anchor.remove();
       URL.revokeObjectURL(url);
-    } catch (err) {
-      toast.error(t("chatgpt.helper.download_failed", { message: errorMessage(err) }));
-    } finally {
-      setBusyAction(null);
     }
-  };
+  });
 
-  const handleRefresh = async () => {
-    setMoreOpen(false);
-    setBusyAction("refresh");
-    let failed: unknown = null;
+  const runAccountAction = (action: keyof typeof accountActions) => run(action, async () => {
+    if (action === "refresh") setOverlay(undefined);
     try {
-      await refreshChatgpt();
-    } catch (err) {
-      failed = err;
-    }
-    try {
-      await loadStatus(true);
-      if (failed) {
-        toast.error(t("chatgpt.toast.refresh_failed", { message: errorMessage(failed) }));
-      } else {
-        toast.success(t("chatgpt.toast.refresh_success"));
-      }
+      await accountActions[action]();
+      if (mounted.current && action === "cancel") updateAttempt(null);
     } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSync = async () => {
-    setBusyAction("sync");
-    let failed: unknown = null;
-    try {
-      await syncChatgpt();
-    } catch (err) {
-      failed = err;
-    }
-    try {
-      await loadStatus(true);
-      if (failed) {
-        toast.error(t("chatgpt.toast.sync_failed", { message: errorMessage(failed) }));
-      } else {
-        toast.success(t("chatgpt.toast.sync_success"));
-      }
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDisconnect = async () => {
-    setBusyAction("disconnect");
-    let failed: unknown = null;
-    try {
-      await disconnectChatgpt();
-    } catch (err) {
-      failed = err;
-    }
-    try {
       const next = await loadStatus(true);
-      if (next && !next.pairing && !next.local_pending) {
-        setPairingState(null);
-        setLocalLoginState(null);
-      }
-      await onProvidersChangedRef.current?.();
-      if (failed) {
-        toast.error(t("chatgpt.toast.disconnect_failed", { message: errorMessage(failed) }));
-      } else {
-        toast.success(t("chatgpt.toast.disconnect_success"));
-      }
-    } finally {
-      setBusyAction(null);
+      if ((action === "cancel" || action === "disconnect") && next && !pending(next)) updateAttempt(null);
+      if (mounted.current && action === "disconnect") await callbacks.current.onProvidersChanged?.();
     }
-  };
+    if (mounted.current && action !== "cancel") toast.success(t(`chatgpt.toast.${action}_success`));
+  });
 
   const copyText = async (text: string) => {
     try {
@@ -505,6 +341,7 @@ export function ChatGptOAuthPanel({
         <DialogContent {...returnFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-xl">
           <DialogHeader className="pr-8 text-left">
             <DialogTitle>{t("chatgpt.title")}</DialogTitle>
+            <DialogDescription className="sr-only">{t("chatgpt.description")}</DialogDescription>
           </DialogHeader>
           {content}
         </DialogContent>
@@ -512,16 +349,7 @@ export function ChatGptOAuthPanel({
     );
   };
 
-  if (loading && !status) {
-    return wrapContent(
-      <div role="status" aria-busy="true" className="flex items-center gap-1.5 py-1.5 text-sm text-muted-foreground">
-        <Spinner aria-label={t("chatgpt.loading")} />
-        <span>{t("chatgpt.loading")}</span>
-      </div>
-    );
-  }
-
-  if (loadError) {
+  if (loadError !== null) {
     return wrapContent(
       <ErrorState
         title={t("chatgpt.load_failed")}
@@ -532,86 +360,30 @@ export function ChatGptOAuthPanel({
     );
   }
 
-  if (!status) return wrapContent(null);
+  if (!status) {
+    return wrapContent(
+      <div role="status" aria-busy="true" className="flex items-center gap-1.5 py-1.5 text-sm text-muted-foreground">
+        <Spinner aria-label={t("chatgpt.loading")} />
+        <span>{t("chatgpt.loading")}</span>
+      </div>
+    );
+  }
 
   const statusValue = status.status || (status.connected ? "connected" : "disconnected");
   const disabled = !status.enabled || statusValue === "disabled";
   const hasAccount = !disabled && statusValue !== "disconnected";
+  const reauthorize = statusValue === "reauthorize";
+  const syncOnly = statusValue === "restricted" || statusValue === "exhausted";
   const canRefresh = ["connected", "limited", "refresh_failed", "sync_failed"].includes(statusValue);
-  const canSync = canRefresh || statusValue === "restricted" || statusValue === "exhausted";
-  const canConnect = statusValue === "disconnected" || statusValue === "reauthorize";
-
-  let statusLabel = statusValue;
-  let markStatus: "success" | "running" | "error" | "unknown" = "unknown";
-  switch (statusValue) {
-    case "disabled":
-      statusLabel = t("chatgpt.status.disabled");
-      break;
-    case "disconnected":
-      statusLabel = t("chatgpt.status.disconnected");
-      break;
-    case "connected":
-      statusLabel = t("chatgpt.status.connected");
-      markStatus = "success";
-      break;
-    case "reauthorize":
-      statusLabel = t("chatgpt.status.reauthorize");
-      markStatus = "running";
-      break;
-    case "exhausted":
-      statusLabel = t("chatgpt.status.exhausted");
-      markStatus = "error";
-      break;
-    case "temporary":
-      statusLabel = t("chatgpt.status.temporary");
-      markStatus = "running";
-      break;
-    case "limited":
-      statusLabel = t("chatgpt.status.limited");
-      markStatus = "running";
-      break;
-    case "restricted":
-      statusLabel = t("chatgpt.status.restricted");
-      markStatus = "error";
-      break;
-    case "refresh_failed":
-      statusLabel = t("chatgpt.status.refresh_failed");
-      markStatus = "error";
-      break;
-    case "sync_failed":
-      statusLabel = t("chatgpt.status.sync_failed");
-      markStatus = "error";
-      break;
-    default:
-      statusLabel = statusValue || t("chatgpt.status.disconnected");
-  }
-
-  let stateHint: string | null = null;
-  if (!disabled) {
-    switch (statusValue) {
-      case "reauthorize":
-        stateHint = t("chatgpt.reauthorize_hint");
-        break;
-      case "exhausted":
-        stateHint = t("chatgpt.exhausted_hint");
-        break;
-      case "temporary":
-        stateHint = t("chatgpt.temporary_hint");
-        break;
-      case "limited":
-        stateHint = t("chatgpt.limited_hint");
-        break;
-      case "restricted":
-        stateHint = t("chatgpt.restricted_hint");
-        break;
-      case "refresh_failed":
-        stateHint = t("chatgpt.refresh_failed_hint");
-        break;
-      case "sync_failed":
-        stateHint = t("chatgpt.sync_failed_hint");
-        break;
-    }
-  }
+  const canSync = canRefresh || syncOnly;
+  const canConnect = !disabled && !attempt && (statusValue === "disconnected" || reauthorize);
+  const hideDisconnectedMark = statusValue === "disconnected" && Boolean(attempt);
+  const known = Object.hasOwn(statusMarks, statusValue) ? statusValue as ChatgptStatusValue : null;
+  const markStatus = known ? statusMarks[known] : "unknown";
+  const statusLabel = known ? t(`chatgpt.status.${known}`) : statusValue;
+  const stateHint = !disabled && known && known !== "connected" && known !== "disconnected"
+    ? t(`chatgpt.${known}_hint`)
+    : null;
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const models = status.models ?? [];
@@ -621,41 +393,39 @@ export function ChatGptOAuthPanel({
     ? formatTimestamp(status.retry_at, i18n.language)
     : null;
   const actionDisabled = busyAction !== null;
-  const canTestFast = hasAccount && status.connected && statusValue === "connected" &&
-    !!status.authorized_at && !status.syncing && !status.pairing && !status.local_pending &&
-    !loadError && models.length > 0;
+  const hasValidCatalog = hasAccount && status.connected && !syncOnly && !reauthorize && models.length > 0;
+  const showFast = hasAccount && status.connected && status.authorized_at;
+  const canTestFast = showFast && statusValue === "connected" &&
+    !status.syncing && !pending(status) && models.length > 0;
   const upstream = models.find(model => model.id === fastTarget)?.id ?? models[0]?.id;
-  const testFast = async () => {
-    if (!canTestFast || actionDisabled || testingFast.current || !upstream) return;
-    testingFast.current = true;
-    setBusyAction("fast");
-    try {
-      const { fast_status } = await testChatgptFast(upstream, status.authorized_at);
-      const next = await loadStatus();
-      if (next?.authorized_at === status.authorized_at) {
-        const message = `${upstream} · Fast: ${t(`chatgpt.fast.status.${fast_status}`)}`;
-        if (fast_status === "verified") toast.success(message);
-        else toast.info(message);
-      }
-    } catch {
-      toast.error(t("chatgpt.fast.failed"));
-      await loadStatus();
-    } finally {
-      testingFast.current = false;
-      setBusyAction(null);
-    }
+  const testFast = () => run("fast", async () => {
+    if (!canTestFast || !upstream) return;
+    const { fast_status } = await testChatgptFast(upstream, status.authorized_at);
+    const next = await loadStatus();
+    if (next?.authorized_at !== status.authorized_at) return;
+    const message = `${upstream} · Fast: ${t(`chatgpt.fast.status.${fast_status}`)}`;
+    if (fast_status === "verified") toast.success(message);
+    else toast.info(message);
+  });
+
+  const localLabel = reauthorize ? "chatgpt.local.reauthorize_local" : "chatgpt.local.connect";
+  const pairLabel = reauthorize ? "chatgpt.reauthorize" : "chatgpt.connect";
+  const connectButton = (kind: Start, label: string) => {
+    const connecting = busyAction === kind;
+    const progress = t(kind === "local" ? "chatgpt.local.connecting" : "chatgpt.connecting");
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant={kind === "pair" && status.local_login ? "outline" : "default"}
+        disabled={actionDisabled}
+        onClick={() => void start(kind)}
+      >
+        {connecting && <Spinner aria-label={progress} />}
+        {connecting ? progress : label}
+      </Button>
+    );
   };
-  const localLoginEnabled = Boolean(status.local_login);
-  const hideDisconnectedMark =
-    statusValue === "disconnected" && Boolean(pairing || localLogin);
-  const hasValidCatalog =
-    hasAccount &&
-    status.connected &&
-    statusValue !== "restricted" &&
-    statusValue !== "exhausted" &&
-    statusValue !== "reauthorize" &&
-    statusValue !== "disconnected" &&
-    models.length > 0;
   const encryptionMode = status.key_mode === "auto" || status.key_mode === "custom"
     ? status.key_mode
     : null;
@@ -697,7 +467,7 @@ export function ChatGptOAuthPanel({
       variant={refreshFailed ? "outline" : "ghost"}
       className={refreshFailed ? undefined : "w-full justify-start"}
       disabled={actionDisabled}
-      onClick={() => void handleRefresh()}
+      onClick={() => void runAccountAction("refresh")}
     >
       {busyAction === "refresh" ? <Spinner /> : <RefreshCw aria-hidden="true" />}
       {t(busyAction === "refresh" ? "chatgpt.actions.refreshing" : "chatgpt.actions.refresh")}
@@ -714,7 +484,7 @@ export function ChatGptOAuthPanel({
             ) : null}
           </div>
           {hasAccount && (
-            <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+            <Popover open={overlay === "more"} onOpenChange={next => setOverlay(next ? "more" : undefined)}>
               <PopoverTrigger asChild>
                 <Button ref={moreButton} type="button" variant="ghost" size="icon" className="shrink-0" aria-label={t("chatgpt.actions.more")}>
                   <Ellipsis aria-hidden="true" />
@@ -722,7 +492,7 @@ export function ChatGptOAuthPanel({
               </PopoverTrigger>
               <PopoverContent
                 align="end"
-                onCloseAutoFocus={event => { if (disconnectOpen) event.preventDefault(); }}
+                onCloseAutoFocus={event => { if (overlay === "disconnect") event.preventDefault(); }}
                 className="inset-menu max-h-[var(--radix-popover-content-available-height)] w-60 max-w-[calc(100vw-var(--space-block))] overflow-auto p-(--frame-pad) [&_button]:rounded-(--inner-radius)"
               >
                 {!refreshFailed && refresh}
@@ -734,10 +504,7 @@ export function ChatGptOAuthPanel({
                   size="sm"
                   disabled={actionDisabled}
                   className="w-full justify-start text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    setDisconnectOpen(true);
-                  }}
+                  onClick={() => setOverlay("disconnect")}
                 >
                   <Unlink aria-hidden="true" />
                   {t("chatgpt.actions.disconnect")}
@@ -808,8 +575,8 @@ export function ChatGptOAuthPanel({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={busyAction === "cancel"}
-                onClick={() => void cancelPairing()}
+                disabled={actionDisabled}
+                onClick={() => void runAccountAction("cancel")}
               >
                 {t("chatgpt.pairing.cancel")}
               </Button>
@@ -820,9 +587,9 @@ export function ChatGptOAuthPanel({
         {pairing ? (
           <ChatGptPairingSteps
             command={command}
-            code={pairing.code}
-            started={pairing.started}
-            countdown={countdown}
+            code={pairing.kind === "pair" ? pairing.code : undefined}
+            started={pairing.kind === "claimed"}
+            remaining={remaining}
             helperOs={helperOs}
             helperArch={helperArch}
             helperName={helperName}
@@ -835,70 +602,17 @@ export function ChatGptOAuthPanel({
             onHelperArchChange={setHelperArch}
             onDownload={() => void downloadHelper(helperName)}
             onCopy={copyText}
-            onRetry={() => void startPairing()}
-            onCancel={() => void cancelPairing()}
+            onRetry={() => void start("pair")}
+            onCancel={() => void runAccountAction("cancel")}
           />
         ) : null}
 
-        {!disabled && canConnect && !pairing && !localLogin ? (
-          localLoginEnabled ? (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <Button
-                type="button"
-                size="sm"
-                disabled={actionDisabled}
-                onClick={() => void startLocalLogin()}
-              >
-                {busyAction === "local" ? (
-                  <>
-                    <Spinner aria-label={t("chatgpt.local.connecting")} />
-                    {t("chatgpt.local.connecting")}
-                  </>
-                ) : statusValue === "reauthorize" ? (
-                  t("chatgpt.local.reauthorize_local")
-                ) : (
-                  t("chatgpt.local.connect")
-                )}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={actionDisabled}
-                onClick={() => void startPairing()}
-              >
-                {busyAction === "pair" ? (
-                  <>
-                    <Spinner aria-label={t("chatgpt.connecting")} />
-                    {t("chatgpt.connecting")}
-                  </>
-                ) : (
-                  t("chatgpt.use_helper")
-                )}
-              </Button>
-            </div>
-          ) : (
-            <div>
-              <Button
-                type="button"
-                size="sm"
-                disabled={actionDisabled}
-                onClick={() => void startPairing()}
-              >
-                {busyAction === "pair" ? (
-                  <>
-                    <Spinner aria-label={t("chatgpt.connecting")} />
-                    {t("chatgpt.connecting")}
-                  </>
-                ) : statusValue === "reauthorize" ? (
-                  t("chatgpt.reauthorize")
-                ) : (
-                  t("chatgpt.connect")
-                )}
-              </Button>
-            </div>
-          )
-        ) : null}
+      {canConnect && (
+        <div className={status.local_login ? "flex flex-wrap items-center gap-x-3 gap-y-1.5" : undefined}>
+          {status.local_login && connectButton("local", t(localLabel))}
+          {connectButton("pair", t(status.local_login ? "chatgpt.use_helper" : pairLabel))}
+        </div>
+      )}
 
       {hasAccount && (hasValidCatalog || canSync) ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -907,7 +621,7 @@ export function ChatGptOAuthPanel({
               type="button"
               size="sm"
               disabled={actionDisabled}
-              onClick={() => setSetupOpen(true)}
+              onClick={() => setOverlay("setup")}
             >
               <Zap className="size-3.5" aria-hidden="true" />
               {t("chatgpt.quick_setup.open")}
@@ -919,7 +633,7 @@ export function ChatGptOAuthPanel({
               variant="outline"
               size="sm"
               disabled={actionDisabled || status.syncing}
-              onClick={() => void handleSync()}
+              onClick={() => void runAccountAction("sync")}
             >
               {busyAction === "sync" ? (
                 <Spinner aria-label={t("chatgpt.actions.syncing")} />
@@ -935,7 +649,7 @@ export function ChatGptOAuthPanel({
       ) : null}
 
       {hasAccount ? (
-        <AlertDialog open={disconnectOpen} onOpenChange={setDisconnectOpen}>
+        <AlertDialog open={overlay === "disconnect"} onOpenChange={next => setOverlay(next ? "disconnect" : undefined)}>
           <AlertDialogContent onCloseAutoFocus={() => moreButton.current?.focus()}>
             <AlertDialogHeader>
               <AlertDialogTitle>{t("chatgpt.disconnect_dialog.title")}</AlertDialogTitle>
@@ -950,7 +664,7 @@ export function ChatGptOAuthPanel({
               <AlertDialogAction
                 disabled={busyAction === "disconnect"}
                 className="bg-destructive hover:bg-destructive/90"
-                onClick={() => void handleDisconnect()}
+                onClick={() => void runAccountAction("disconnect")}
               >
                 {busyAction === "disconnect"
                   ? t("chatgpt.disconnect_dialog.confirming")
@@ -998,7 +712,7 @@ export function ChatGptOAuthPanel({
         </section>
       )}
 
-      {hasAccount && status.connected && status.authorized_at && (
+      {showFast && (
         <section className="space-y-2 border-t pt-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold">Fast</h3>
@@ -1062,9 +776,9 @@ export function ChatGptOAuthPanel({
       {wrapContent(body)}
       {hasValidCatalog ? (
         <ChatgptQuickSetupDialog
-          open={setupOpen}
+          open={overlay === "setup"}
           status={status}
-          onOpenChange={setSetupOpen}
+          onOpenChange={next => setOverlay(next ? "setup" : undefined)}
         />
       ) : null}
     </>

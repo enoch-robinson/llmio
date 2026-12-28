@@ -23,9 +23,6 @@ var optionalChecks = []string{"image", "attachment", "reference", "encrypted", "
 // All enforcing policies must agree. Exceptions apply to individual fields,
 // never to the request or a failure in a detector, a limit or a block rule.
 func (s *scanner) gap(reason string) error {
-	if s.projection {
-		return Opaque
-	}
 	p := s.plan
 	if s.knownOnly {
 		return nil
@@ -58,21 +55,17 @@ func (s *scanner) gap(reason string) error {
 		}
 	}
 	p.Partial = true
-	p.Store = false
 	return nil
 }
 
 func (s *scanner) noteIssue(issue InspectionIssue) {
-	if s.projection {
-		return
-	}
 	p := s.plan
 	issue.Path = s.auditPath
 	if issue.Path == "" {
 		issue.Path = "/"
 	}
 	issue.Stage = "input"
-	if s.recheck {
+	if s.stage == forwardScan {
 		issue.Stage = "recheck"
 	}
 	if slices.Contains(p.Issues, issue) {
@@ -149,6 +142,22 @@ func imageDataURI(text string) bool {
 	return image
 }
 
+func (s *scanner) classifyField(key string, v gjson.Result) (embedded bool, gap string) {
+	switch key {
+	case "arguments":
+		if v.Str != "" && !gjson.Valid(v.Str) {
+			return false, "arguments"
+		}
+		fallthrough
+	case "partial_json", "output", "content":
+		text := strings.TrimSpace(v.Str)
+		if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+			return key == "arguments" || gjson.Valid(v.Str), ""
+		}
+	}
+	return false, s.opaqueField(key, v)
+}
+
 // A tool's ordinary url parameter is inspectable text. Only a media locator
 // references content that cannot be inspected from the request itself.
 func (s *scanner) opaqueField(key string, v gjson.Result) string {
@@ -168,9 +177,7 @@ func (s *scanner) opaqueField(key string, v gjson.Result) string {
 	if v.Type != gjson.String || v.Str == "" {
 		return ""
 	}
-	if key == "arguments" && !gjson.Valid(v.Str) {
-		return "arguments"
-	}
+
 	if key == "data" && s.container != "" && s.container != "image" {
 		return s.container
 	}

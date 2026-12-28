@@ -5,37 +5,38 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/internal/chatgpt"
-	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
-	"gorm.io/gorm"
 )
 
-type blockedAdmission struct{}
-
 type canceledAttempt struct {
-	status int
-	cancel context.CancelFunc
-	calls  int
+	status        int
+	cancel        context.CancelFunc
+	calls, closes int
 }
 
 func (a *canceledAttempt) RoundTrip(r *http.Request) (*http.Response, error) {
 	a.calls++
 	r.Body.Close()
 	if a.status == 0 {
+		if a.cancel == nil {
+			return nil, context.Canceled
+		}
 		a.cancel()
 		return nil, r.Context().Err()
 	}
-	return &http.Response{StatusCode: a.status, Header: make(http.Header), Body: io.NopCloser(a)}, nil
+	return &http.Response{StatusCode: a.status, Header: make(http.Header), Body: a}, nil
 }
 
 func (a *canceledAttempt) Read([]byte) (int, error) {
@@ -43,58 +44,163 @@ func (a *canceledAttempt) Read([]byte) (int, error) {
 	return 0, context.Canceled
 }
 
-func TestBalanceChatMixedClientCancellation(t *testing.T) {
-	setupBalanceTestDB(t)
-	const proxy = "http://mixed-cancel.test.invalid"
-	client := providers.GetClient(proxy)
-	old := client.Transport
-	defer func() { client.Transport = old }()
-	protected := providers.ProtectedClient(proxy)
-	oldProtected := protected.Transport
-	defer func() { protected.Transport = oldProtected }()
+func (a *canceledAttempt) Close() error {
+	a.closes++
+	return nil
+}
+
+func protectChat(t *testing.T, before *Before) {
+	t.Helper()
 	cfg := privacy.Default()
 	cfg.Policies[0].Mode = "enforce"
 	e, err := privacy.Compile(cfg, 1)
-	if err != nil {
+	requireNoError(t, err)
+	old := engine.Swap(e)
+	t.Cleanup(func() { engine.Store(old) })
+	requireNoError(t, before.Protect(t.Context(), e.Match(42, before.Model)))
+}
+
+func TestBalanceChatMixedTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		err          error
+		subscription bool
+		fallback     bool
+		next         chatAction
+		route        routeAction
+		attempts     int
+	}{
+		{"dial", &net.OpError{Op: "dial", Err: io.EOF}, false, false, retryChat, removeRoute, 1},
+		{"lost response", &net.OpError{Op: "read", Err: io.EOF}, false, false, stopChat, removeRoute, 1},
+		{"header timeout", errResponseHeaderTimeout, false, false, stopChat, removeRoute, 1},
+		{"local denial", chatgpt.ErrBusy, true, false, rejectLocal, skipRoute, 0},
+		{"denial after Fast POST", chatgpt.ErrBusy, true, true, retryChat, skipRoute, 1},
+		{"admission timeout", errAdmissionTimeout, true, false, stopChat, keepRoute, 0},
+		{"unmarked subscription failure", chatgpt.ErrResponse, true, false, stopChat, keepRoute, 1},
+		{"tier rejected", chatgpt.ErrFastRejected, true, false, retryChat, skipRoute, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &privacy.Plan{Attempts: 1}
+			if tc.fallback {
+				plan.Attempts++ // Fast 派发和标准档预记各一次。
+			}
+			r := chatRequest{Before: &Before{plan: plan}, meta: &ProvidersWithMeta{mixed: true}}
+			a := chatAttempt{chatRequest: &r, subscription: tc.subscription, fallback: tc.fallback}
+			result := a.transportError(t.Context(), tc.err)
+			err := a.advance(result)
+			if result.next != tc.next || result.route != tc.route || plan.Attempts != tc.attempts ||
+				(err != nil) != (tc.next == stopChat) || (r.retry == 1) != (tc.next == retryChat) {
+				t.Fatalf("next=%d route=%d attempts=%d retry=%d err=%v", result.next, result.route, plan.Attempts, r.retry, err)
+			}
+			if tc.subscription && err == nil {
+				err = r.exhausted(t.Context(), a.log, nil)
+			}
+			if tc.subscription && !errors.Is(err, tc.err) {
+				t.Fatalf("lost subscription error: %v", err)
+			}
+		})
+	}
+}
+
+func TestBalanceChatAPIHeaderCancellation(t *testing.T) {
+	setupBalanceTestDB(t)
+	const proxy = "http://api-cancel.test.invalid"
+	client := providers.GetClient(proxy)
+	old := client.Transport
+	defer func() { client.Transport = old }()
+	before := relayInput()
+	meta := relayTestMeta("https://example.invalid")
+	meta.Breaker = true
+	p := meta.ProviderMap[1]
+	p.Proxy = proxy
+	meta.ProviderMap[1] = p
+	link := meta.ModelWithProviderMap[1]
+	delete(meta.ModelWithProviderMap, 1)
+	link.ID = uint(time.Now().UnixNano())
+	meta.ModelWithProviderMap[link.ID] = link
+	meta.WeightItems = map[uint]int{link.ID: 1}
+	probe := balancers.BalancerWrapperBreaker(balancers.NewRotor(meta.WeightItems))
+	if _, err := probe.Pop(); err != nil {
 		t.Fatal(err)
 	}
-	oldEngine := engine.Load()
-	defer engine.Store(oldEngine)
+	for range balancers.MaxFailures - 1 {
+		probe.RecordFailure(link.ID)
+	}
+	for _, retries := range []int{1, 2} {
+		ctx, cancel := context.WithCancel(t.Context())
+		attempt := &canceledAttempt{cancel: cancel}
+		client.Transport = attempt
+		meta.MaxRetry = retries
+		err := chatFailureForTest(t, ctx, before, *deepCopyProvidersWithMeta(&meta))
+		cancel()
+		if retries == 1 {
+			if relay, ok := errors.AsType[*RelayError](err); !ok || relay.Status != http.StatusBadGateway || !strings.Contains(err.Error(), "All retry failed") {
+				t.Fatalf("exhausted request: %v", err)
+			}
+		} else if !errors.Is(err, context.Canceled) {
+			t.Fatalf("remaining budget: %v", err)
+		}
+		if attempt.calls != 1 || !strings.Contains(err.Error(), errClientCancelReason) {
+			t.Fatalf("calls=%d error=%v", attempt.calls, err)
+		}
+		if _, err := probe.Pop(); err != nil {
+			t.Fatalf("client cancellation opened the breaker: %v", err)
+		}
+	}
+	for _, row := range waitChatLogs(t, before.Model, 2) {
+		if !strings.Contains(row.Error, "[upstream_request] "+errClientCancelReason) || row.Retry != 0 {
+			t.Fatalf("unexpected cancellation log: %+v", row)
+		}
+	}
+	client.Transport = &canceledAttempt{}
+	meta.MaxRetry = 1
+	err := chatFailureForTest(t, t.Context(), before, meta)
+	if strings.Contains(err.Error(), errClientCancelReason) || !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("unexpected upstream attribution: %v", err)
+	}
+	if _, err := probe.Pop(); err == nil {
+		t.Fatal("upstream failure did not open the breaker")
+	}
+}
+
+func TestBalanceChatMixedClientCancellation(t *testing.T) {
+	setupBalanceTestDB(t)
+	const proxy = "http://mixed-cancel.test.invalid"
 	cases := []struct {
 		status                          int
 		stream, bridge, private, revoke bool
 	}{
 		{}, {status: 503}, {status: 200}, {status: 200, stream: true},
-		{status: 200, bridge: true}, {private: true},
-		{private: true, revoke: true},
+		{status: 200, bridge: true}, {private: true}, {private: true, revoke: true},
 	}
 	for _, tc := range cases {
-		ctx, cancel := context.WithCancel(t.Context())
-		parent := ctx
-		var release func()
-		attempt := &canceledAttempt{status: tc.status, cancel: cancel}
-		client.Transport, protected.Transport = attempt, attempt
-		before, meta := newBalanceChatFixture(t, 1, "https://example.invalid")
-		before.raw = []byte(balanceTestBody)
-		before.Stream = tc.stream
-		meta.mixed, meta.generation = true, routeGeneration.Load()
-		p := meta.ProviderMap[1]
-		p.ID = 1
-		p.Proxy, p.ErrorMatcher = proxy, "unavailable"
-		if tc.bridge {
-			p.Type, p.ErrorMatcher = consts.StyleAnthropic, ""
-		}
-		if tc.private {
-			engine.Store(e)
-			if err := before.Protect(ctx, e.Match(42, before.Model)); err != nil {
-				cancel()
-				t.Fatal(err)
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := parent
+			attempt := &canceledAttempt{status: tc.status, cancel: cancel}
+			for _, client := range []*http.Client{providers.GetClient(proxy), providers.ProtectedClient(proxy)} {
+				old := client.Transport
+				client.Transport = attempt
+				t.Cleanup(func() { client.Transport = old })
 			}
-			revokeDispatch()
-			ctx, release, err = DispatchContext(parent, before.plan)
-			if err != nil {
-				cancel()
-				t.Fatal(err)
+			before := Before{Model: "test-model", Stream: tc.stream, raw: []byte(balanceTestBody)}
+			meta := relayTestMeta("https://example.invalid")
+			meta.mixed, meta.generation, meta.MaxRetry = true, routeGeneration.Load(), 3
+			meta.Strategy = consts.BalancerLottery
+			p := meta.ProviderMap[1]
+			p.Proxy, p.ErrorMatcher = proxy, "unavailable"
+			if tc.bridge {
+				p.Type, p.ErrorMatcher = consts.StyleAnthropic, ""
+			}
+			meta.ProviderMap[1] = p
+			if tc.private {
+				protectChat(t, &before)
+				revokeDispatch()
+				dispatch, release, err := DispatchContext(parent, before.plan)
+				requireNoError(t, err)
+				defer release()
+				ctx = dispatch
 			}
 			if tc.revoke {
 				attempt.cancel = func() {
@@ -106,92 +212,59 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 					}
 				}
 			}
-		}
-		meta.ProviderMap[1] = p
-		res, _, logID, stop, err := BalanceChat(ctx, time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
-		if release != nil {
-			release()
-		}
-		parentErr := parent.Err()
-		engine.Store(oldEngine)
-		if res != nil {
-			res.Body.Close()
-			stop(nil)
-			AbandonLog(logID)
-		}
-		cancel()
-		if tc.revoke {
-			if parentErr != nil || !errors.Is(err, privacy.Unavailable) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
-				t.Errorf("policy revocation: parent=%v err=%v calls=%d remaining=%d", parentErr, err, attempt.calls, len(meta.WeightItems))
+			err := chatFailureForTest(t, ctx, before, meta)
+			if attempt.calls != 1 || len(meta.WeightItems) != 1 || tc.status != 0 && attempt.closes != 1 {
+				t.Errorf("calls=%d closes=%d remaining=%d", attempt.calls, attempt.closes, len(meta.WeightItems))
 			}
-			continue
-		}
-		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) || attempt.calls != 1 || len(meta.WeightItems) != 1 {
-			t.Errorf("%+v: err=%v calls=%d remaining=%d", tc, err, attempt.calls, len(meta.WeightItems))
+			if tc.revoke {
+				if parent.Err() != nil || !errors.Is(err, privacy.Unavailable) {
+					t.Errorf("policy revocation: parent=%v err=%v", parent.Err(), err)
+				}
+			} else if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) {
+				t.Errorf("expected client cancellation: %v", err)
+			}
+		})
+	}
+	protected, revoked := 0, 0
+	for _, row := range waitChatLogs(t, "test-model", len(cases)) {
+		switch row.Error {
+		case privacy.Unavailable.Code:
+			revoked++
+		case errClientCancelReason:
+			protected++
+		default:
+			if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
+				t.Errorf("missing cancellation attribution: %s", row.Error)
+			}
 		}
 	}
-	if err := FlushLogWriter(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var logs []models.ChatLog
-	if err := models.DB.Find(&logs).Error; err != nil || len(logs) != len(cases) {
-		t.Fatalf("cancel logs=%d err=%v", len(logs), err)
-	}
-	protectedLogs, revokedLogs := 0, 0
-	for _, row := range logs {
-		if row.Error == privacy.Unavailable.Code {
-			revokedLogs++
-			continue
-		}
-		if row.Error == errClientCancelReason {
-			protectedLogs++
-		}
-		if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
-			t.Errorf("missing cancellation attribution: %s", row.Error)
-		}
-	}
-	if protectedLogs != 1 || revokedLogs != 1 {
-		t.Errorf("redacted cancellations=%d policy revocations=%d, want one each", protectedLogs, revokedLogs)
+	if protected != 1 || revoked != 1 {
+		t.Errorf("redacted cancellations=%d policy revocations=%d, want one each", protected, revoked)
 	}
 }
 
 type slowRequestBuilder struct{ providers.OpenAI }
 
 func (p *slowRequestBuilder) BuildReq(ctx context.Context, h http.Header, model string, raw []byte) (*http.Request, error) {
-	time.Sleep(1050 * time.Millisecond) // consume the one-second budget before Do
+	time.Sleep(1050 * time.Millisecond)
 	return p.OpenAI.BuildReq(ctx, h, model, raw)
 }
 
 func TestBalanceChatPrivacyDeadlineDuringBuild(t *testing.T) {
 	setupBalanceTestDB(t)
-	cfg := privacy.Default()
-	cfg.Policies[0].Mode = "enforce"
-	e, err := privacy.Compile(cfg, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := engine.Swap(e)
-	defer engine.Store(old)
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("POST sent after the preparation deadline")
-	}))
-	defer up.Close()
-	before, meta := newBalanceChatFixture(t, 1, up.URL)
-	p := e.Match(42, before.Model)
-	before.raw = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
-	if err := before.Protect(t.Context(), p); err != nil {
-		t.Fatal(err)
-	}
+	up, calls := newUpstream(t, http.StatusOK, "")
+	before := Before{Model: "test-model", Stream: true, raw: []byte(balanceTestBody)}
+	protectChat(t, &before)
+	meta := relayTestMeta(up.URL)
 	meta.mixed, meta.TimeOut, meta.generation = true, 1, routeGeneration.Load()
-	provider := meta.ProviderMap[1]
-	provider.ID = 1
-	meta.ProviderMap[1] = provider
 	meta.ParsedProviders = map[uint]providers.Provider{1: &slowRequestBuilder{providers.OpenAI{BaseURL: up.URL}}}
-	_, _, _, _, err = BalanceChat(t.Context(), time.Now(), consts.StyleOpenAI, before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err == nil || !strings.Contains(err.Error(), "retry time out") || p.Attempts != 0 {
-		t.Fatalf("preparation timeout: attempts=%d err=%v", p.Attempts, err)
+	err := chatFailureForTest(t, t.Context(), before, meta)
+	if n := atomic.LoadInt32(calls); !strings.Contains(err.Error(), "retry time out") || before.plan.Attempts != 0 || n != 0 {
+		t.Fatalf("preparation timeout: attempts=%d calls=%d err=%v", before.plan.Attempts, n, err)
 	}
 }
+
+type blockedAdmission struct{}
 
 func (blockedAdmission) RoundTrip(r *http.Request) (*http.Response, error) {
 	<-r.Context().Done()
@@ -207,266 +280,117 @@ func TestDoWithHeaderTimeoutBeforeDispatch(t *testing.T) {
 	}
 }
 
-// TestDoWithHeaderTimeoutFires 验证:响应头超过预算未到达时返回 errResponseHeaderTimeout,
-// 而不是与客户端断开难以区分的 context.Canceled。
+func headerRequest(t *testing.T, ctx context.Context, timeout time.Duration, handler http.HandlerFunc) (*http.Response, error) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+	requireNoError(t, err)
+	res, cancel, err := doWithHeaderTimeout(ctx, server.Client(), req, timeout)
+	if err == nil {
+		t.Cleanup(func() {
+			res.Body.Close()
+			cancel(nil)
+		})
+	}
+	return res, err
+}
+
 func TestDoWithHeaderTimeoutFires(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(500 * time.Millisecond) // 迟迟不回响应头,模拟慢首字供应商
+	_, err := headerRequest(t, t.Context(), 100*time.Millisecond, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(500 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = doWithHeaderTimeout(context.Background(), &http.Client{}, req, 100*time.Millisecond)
-	if !errors.Is(err, errResponseHeaderTimeout) {
-		t.Fatalf("err = %v, want errResponseHeaderTimeout", err)
-	}
-	if errors.Is(err, context.Canceled) {
-		t.Fatal("header timeout must not be reported as context.Canceled")
+	})
+	if !errors.Is(err, errResponseHeaderTimeout) || errors.Is(err, context.Canceled) {
+		t.Fatalf("want header timeout, not client cancellation: %v", err)
 	}
 }
 
-// TestDoWithHeaderTimeoutBodyNotCutOff 验证核心正确性:
-// 头阶段超时只约束响应头等待,不限制流式 body 的传输时长。
-// 服务端先立即返回响应头,随后以慢于头超时的节奏持续输出 SSE,
-// 若超时错误地作用于整个响应,body 会被截断。
-func TestDoWithHeaderTimeoutBodyNotCutOff(t *testing.T) {
-	const chunks = 8
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		for i := 0; i < chunks; i++ {
-			time.Sleep(80 * time.Millisecond)
-			_, _ = io.WriteString(w, "data: chunk\n\n")
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-		}
-	}))
-	defer srv.Close()
-
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, cancel, err := doWithHeaderTimeout(context.Background(), &http.Client{}, req, 150*time.Millisecond)
-	if err != nil {
-		t.Fatalf("do: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	if got := strings.Count(string(body), "data: chunk"); got != chunks {
-		t.Fatalf("streamed %d/%d chunks, body was cut off by header timeout", got, chunks)
-	}
-}
-
-// TestDoWithHeaderTimeoutZeroMeansNoLimit 验证:TimeOut=0 时保持原语义(不限制头等待时间)。
 func TestDoWithHeaderTimeoutZeroMeansNoLimit(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	res, err := headerRequest(t, t.Context(), 0, func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(250 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, cancel, err := doWithHeaderTimeout(context.Background(), &http.Client{}, req, 0)
-	if err != nil {
-		t.Fatalf("do with headerTimeout=0: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", res.StatusCode)
+	})
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("want 200 without timeout: res=%v err=%v", res, err)
 	}
 }
 
-// TestDoWithHeaderTimeoutParentCancelNotMisreported 验证:客户端主动断开
-// 不会被误报为 errResponseHeaderTimeout(保证日志与重试策略的准确性)。
 func TestDoWithHeaderTimeoutParentCancelNotMisreported(t *testing.T) {
-	block := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		<-block // 挂住,永不返回响应头
-	}))
-	defer srv.Close()
-	defer close(block) // 先于 srv.Close 执行,释放 handler
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	go func() {
-		time.Sleep(80 * time.Millisecond)
+	_, err := headerRequest(t, ctx, time.Hour, func(_ http.ResponseWriter, r *http.Request) {
 		cancel()
-	}()
-
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 头超时设为 1h,确保触发的一定是父 ctx 取消
-	_, _, err = doWithHeaderTimeout(ctx, &http.Client{}, req, time.Hour)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
-	}
-	if errors.Is(err, errResponseHeaderTimeout) {
-		t.Fatal("parent cancel must not be reported as errResponseHeaderTimeout")
+		<-r.Context().Done()
+	})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errResponseHeaderTimeout) {
+		t.Fatalf("want parent cancellation, not header timeout: %v", err)
 	}
 }
 
-// newBalanceChatFixture 构造指向测试服务器的 BalanceChat 入参。
-func newBalanceChatFixture(t *testing.T, providerID uint, baseURL string) (Before, ProvidersWithMeta) {
-	t.Helper()
-	before := Before{
-		Model:  "test-model",
-		Stream: true,
-		raw:    []byte(`{"model":"test-model","messages":[]}`),
-	}
-	meta := ProvidersWithMeta{
-		ModelWithProviderMap: map[uint]models.ModelWithProvider{
-			providerID: {Model: gorm.Model{ID: providerID}, ProviderID: providerID, ProviderModel: "provider-model"},
-		},
-		WeightItems: map[uint]int{providerID: 1},
-		ProviderMap: map[uint]models.Provider{
-			providerID: {
-				Name:   fmt.Sprintf("provider-%d", providerID),
-				Type:   string(consts.StyleOpenAI),
-				Config: fmt.Sprintf(`{"base_url":%q,"api_key":"test-key"}`, baseURL),
-			},
-		},
-		MaxRetry: 3,
-		TimeOut:  5,
-	}
-	return before, meta
-}
-
-// TestBalanceChatStreamEndToEnd 集成验证:BalanceChat -> doWithHeaderTimeout -> SSE
-// 全链路可建立流并完整转发慢速 body,且返回的 cancel 在 body 消费后可安全调用。
-func TestBalanceChatStreamEndToEnd(t *testing.T) {
-	const chunks = 5
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func slowSSE(chunks int, delay time.Duration, chunk string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		flush := w.(http.Flusher).Flush
+		flush()
+		for range chunks {
+			time.Sleep(delay)
+			io.WriteString(w, chunk)
+			flush()
 		}
-		for i := 0; i < chunks; i++ {
-			time.Sleep(40 * time.Millisecond)
-			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n")
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-		}
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	before, meta := newBalanceChatFixture(t, 7, srv.URL+"/v1")
-
-	res, log, _, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err != nil {
-		t.Fatalf("BalanceChat: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", res.StatusCode)
-	}
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	if got := strings.Count(string(body), "data: {"); got != chunks {
-		t.Fatalf("forwarded %d/%d chunks", got, chunks)
-	}
-	if !strings.Contains(string(body), "data: [DONE]") {
-		t.Error("body missing [DONE] terminator")
-	}
-	if log.ProviderName != "provider-7" || log.Retry != 0 {
-		t.Errorf("log = provider:%s retry:%d, want provider-7 retry:0", log.ProviderName, log.Retry)
+		io.WriteString(w, "data: [DONE]\n\n")
 	}
 }
 
-// TestBalanceChatFailoverOnFastFailure 集成验证:供应商快速失败(连接拒绝)时
-// 重试机制切换到健康供应商,并写入失败日志。
+func checkStream(t *testing.T, res *http.Response, prefix string, chunks int) {
+	t.Helper()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || strings.Count(string(body), prefix) != chunks || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("expected %d chunks and [DONE], body=%s err=%v", chunks, body, err)
+	}
+}
+
+func TestDoWithHeaderTimeoutBodyNotCutOff(t *testing.T) {
+	const chunks = 8
+	res, err := headerRequest(t, t.Context(), 150*time.Millisecond, slowSSE(chunks, 80*time.Millisecond, "data: chunk\n\n"))
+	requireNoError(t, err)
+	checkStream(t, res, "data: chunk", chunks)
+}
+
+func TestBalanceChatStreamEndToEnd(t *testing.T) {
+	setupBalanceTestDB(t)
+	const chunks = 5
+	srv := httptest.NewServer(slowSSE(chunks, 40*time.Millisecond, "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n"))
+	t.Cleanup(srv.Close)
+	before := Before{Model: "test-model", Stream: true, raw: []byte(`{"model":"test-model","messages":[]}`)}
+	meta := relayTestMeta(srv.URL + "/v1")
+	res, log := chatOK(t, consts.StyleOpenAI, before, meta)
+	checkStream(t, res, "data: {", chunks)
+	if log.ProviderName != "relay-provider" || log.Retry != 0 {
+		t.Errorf("unexpected provider=%s retry=%d", log.ProviderName, log.Retry)
+	}
+}
+
 func TestBalanceChatFailoverOnFastFailure(t *testing.T) {
-	models.Init(context.Background(), filepath.Join(t.TempDir(), "llmio-test.db"))
-	// 路由解析缓存是包级的，跨测试会命中上个库的候选（指向已关闭的假上游），先清掉
-	InvalidateModelRouteCache()
-	t.Cleanup(InvalidateModelRouteCache)
-
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer good.Close()
-
-	// 构造一个已关闭的地址,制造快速失败
-	bad := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	badURL := bad.URL
+	setupBalanceTestDB(t)
+	good, _ := newUpstream(t, http.StatusOK, "data: [DONE]\n\n")
+	bad := httptest.NewServer(http.NotFoundHandler())
 	bad.Close()
-
 	before := Before{Model: "test-model", Stream: true, raw: []byte(`{"model":"test-model"}`)}
-	// rotor 策略按权重降序确定性轮转:bad(权重 2)必先被选中,
-	// 快速失败后 Delete 移除,第二次 Pop 命中 good。
-	meta := ProvidersWithMeta{
-		ModelWithProviderMap: map[uint]models.ModelWithProvider{
-			11: {Model: gorm.Model{ID: 11}, ProviderID: 11, ProviderModel: "pm-bad"},
-			22: {Model: gorm.Model{ID: 22}, ProviderID: 22, ProviderModel: "pm-good"},
-		},
-		WeightItems: map[uint]int{11: 2, 22: 1},
-		Strategy:    consts.BalancerRotor,
-		ProviderMap: map[uint]models.Provider{
-			11: {Name: "bad-provider", Type: string(consts.StyleOpenAI), Config: fmt.Sprintf(`{"base_url":%q,"api_key":"k"}`, badURL+"/v1")},
-			22: {Name: "good-provider", Type: string(consts.StyleOpenAI), Config: fmt.Sprintf(`{"base_url":%q,"api_key":"k"}`, good.URL+"/v1")},
-		},
-		MaxRetry: 3,
-		TimeOut:  5,
+	meta := balanceTestMeta(bad.URL+"/v1", good.URL+"/v1")
+	link := meta.ModelWithProviderMap[102]
+	link.Backup = new(false)
+	meta.ModelWithProviderMap[102] = link
+	meta.ProviderMap[2] = testOpenAIProvider(2, "good-provider", good.URL+"/v1")
+	meta.BackupWeightItems = nil
+	meta.WeightItems = map[uint]int{101: 2, 102: 1}
+	meta.Strategy = consts.BalancerRotor
+	res, log := chatOK(t, consts.StyleOpenAI, before, meta)
+	if log.ProviderName != "good-provider" || log.Backup || log.Retry != 1 || !strings.Contains(res.Request.URL.String(), good.URL) {
+		t.Errorf("unexpected provider=%s retry=%d URL=%s", log.ProviderName, log.Retry, res.Request.URL)
 	}
-
-	res, log, _, cancel, err := BalanceChat(context.Background(), time.Now(), string(consts.StyleOpenAI), before, meta, models.ReqMeta{}, NewBridgeNotes())
-	if err != nil {
-		t.Fatalf("BalanceChat: %v", err)
-	}
-	defer cancel(nil)
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", res.StatusCode)
-	}
-	if log.ProviderName != "good-provider" || log.Retry != 1 {
-		t.Errorf("log = provider:%s retry:%d, want good-provider retry:1 (bad provider fails fast first)", log.ProviderName, log.Retry)
-	}
-	if !strings.Contains(res.Request.URL.String(), good.URL) {
-		t.Errorf("final request host = %s, want good provider %s", res.Request.URL, good.URL)
-	}
-
-	// 失败日志最终异步落库
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		var logs []models.ChatLog
-		logs, err = gorm.G[models.ChatLog](models.DB).Where("provider_name = ?", "bad-provider").Find(context.Background())
-		if err == nil && len(logs) > 0 {
-			if !strings.Contains(logs[0].Error, "connection refused") {
-				t.Errorf("retry log error = %q, want connection refused", logs[0].Error)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("retry log for bad-provider not found: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
+	failed := waitChatLogs(t, before.Model, 1)[0]
+	if failed.ProviderName != "primary-provider" || !strings.Contains(failed.Error, "connection refused") {
+		t.Errorf("unexpected fast failure: %+v", failed)
 	}
 }

@@ -6,35 +6,29 @@ import { fixtures } from "./fixtures"
 import { detectProtocol, parseRequest, parseResponse } from "./parse"
 import type { Protocol } from "./types"
 
-describe("detectProtocol", () => {
-  it("响应体形状优先：choices / output / candidates / content", () => {
-    expect(detectProtocol({ choices: [] })).toBe("openai")
-    expect(detectProtocol({ output: [] })).toBe("openai-res")
-    expect(detectProtocol({ candidates: [] })).toBe("gemini")
-    expect(detectProtocol({ content: [] })).toBe("anthropic")
-  })
-
-  it("响应体判不出来时按请求体形状退而求其次", () => {
-    expect(detectProtocol({ messages: [] })).toBe("anthropic")
-    expect(detectProtocol({ system: "sys" })).toBe("anthropic")
-    expect(detectProtocol({ input: [] })).toBe("openai-res")
-    expect(detectProtocol({ instructions: "ins" })).toBe("openai-res")
-    expect(detectProtocol({ contents: [] })).toBe("gemini")
-    expect(detectProtocol({ systemInstruction: { parts: [] } })).toBe("gemini")
-  })
-
-  it("全部判不出来时回落到 openai", () => {
-    expect(detectProtocol({})).toBe("openai")
-    expect(detectProtocol({ foo: 1 })).toBe("openai")
-  })
+it.each<[Record<string, unknown>, Protocol]>([
+  [{ choices: [] }, "openai"],
+  [{ output: [] }, "openai-res"],
+  [{ candidates: [] }, "gemini"],
+  [{ content: [] }, "anthropic"],
+  [{ messages: [] }, "anthropic"],
+  [{ system: "sys" }, "anthropic"],
+  [{ input: [] }, "openai-res"],
+  [{ instructions: "ins" }, "openai-res"],
+  [{ contents: [] }, "gemini"],
+  [{ systemInstruction: { parts: [] } }, "gemini"],
+  [{}, "openai"],
+  [{ foo: 1 }, "openai"],
+  [{ output: [], messages: [], model: "m" }, "openai-res"],
+  [{ messages: [], model: null, system: "sys" }, "openai"],
+])("detectProtocol %j → %s", (body, protocol) => {
+  expect(detectProtocol(body)).toBe(protocol)
 })
 
 describe("parseRequest", () => {
 
-  it("空输入给空结果", () => {
-    expect(parseRequest({}, "openai")).toEqual({ protocol: "openai", messages: [], tools: [], params: {}, errors: [] })
-    expect(parseRequest({ Input: null }, "openai")).toEqual({ protocol: "openai", messages: [], tools: [], params: {}, errors: [] })
-    expect(parseRequest({ Input: "" }, "openai")).toEqual({ protocol: "openai", messages: [], tools: [], params: {}, errors: [] })
+  it.each([{}, { Input: null }, { Input: "" }])("空请求 %j 给空结果", (io) => {
+    expect(parseRequest(io, "openai")).toStrictEqual({ protocol: "openai", messages: [], tools: [], params: {}, errors: [] })
   })
 
   it("不是 JSON 或不是对象时给错误并保留原文", () => {
@@ -57,14 +51,12 @@ describe("parseRequest", () => {
     expect(req.messages).toHaveLength(1)
   })
 
-  it("Style 缺失时按请求体嗅探出 anthropic / responses / gemini", () => {
-    expect(
-      parseRequest({ Input: JSON.stringify({ system: "s", messages: [{ role: "user", content: "你好" }] }) }, undefined).protocol,
-    ).toBe("anthropic")
-    expect(
-      parseRequest({ Input: JSON.stringify({ instructions: "i", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "x" }] }] }) }, null).protocol,
-    ).toBe("openai-res")
-    expect(parseRequest({ Input: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "x" }] }] }) }, "" as unknown as Protocol).protocol).toBe("gemini")
+  it.each([
+    [undefined, { system: "s", messages: [{ role: "user", content: "你好" }] }, "anthropic"],
+    [null, { instructions: "i", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "x" }] }] }, "openai-res"],
+    ["" as Protocol, { contents: [{ role: "user", parts: [{ text: "x" }] }] }, "gemini"],
+  ] as const)("Style 为 %j 时按请求体 %j 嗅探", (style, body, expected) => {
+    expect(parseRequest({ Input: JSON.stringify(body) }, style).protocol).toBe(expected)
   })
 
   it("Style 是未知值时：请求侧按嗅探，响应侧回落到 openai", () => {
@@ -94,11 +86,11 @@ describe("parseRequest", () => {
 })
 
 describe("parseResponse", () => {
-  it("没有响应内容时给空结果", () => {
-    const empty = { protocol: "openai", stream: false, text: "", thinking: "", toolCalls: [], toolResults: [], chunks: [], malformed: 0, unknown: 0 }
-    expect(parseResponse({}, "openai")).toEqual(empty)
-    expect(parseResponse({ OfString: "" }, "openai")).toEqual(empty)
-    expect(parseResponse({ OfStringArray: [] }, "openai")).toEqual(empty)
+  it.each([{}, { OfString: "" }, { OfStringArray: [] }])("空响应 %j 给空结果", (io) => {
+    expect(parseResponse(io, "openai")).toStrictEqual({
+      protocol: "openai", stream: false, text: "", thinking: "",
+      toolCalls: [], toolResults: [], chunks: [], malformed: 0, unknown: 0,
+    })
   })
 
   it("OpenAI 流式：正文、思考、工具分片、usage 与结束原因都到位", () => {
@@ -126,6 +118,7 @@ describe("parseResponse", () => {
     expect(res.thinking).toBe("思考过程")
     expect(res.toolCalls.map((c) => c.name)).toEqual(["get_weather"])
     expect(res.finishReason).toBe("tool_calls")
+    expect(res.usage).toBeUndefined()
     expect(res.chunks).toHaveLength(1)
   })
 
@@ -199,6 +192,13 @@ describe("parseResponse", () => {
     expect(parseResponse(fixtures.sniffed.gemini, null).text).toBe("嗅探到 gemini")
   })
 
+  it("没有 Style 且所有片段都不是对象时回退 openai，不把合法标量计为坏片段", () => {
+    const res = parseResponse({ OfStringArray: ["null", '"x"', "坏", "42"] }, undefined)
+    expect(res.protocol).toBe("openai")
+    expect(res.chunks).toEqual(["x", "坏"])
+    expect(res.malformed).toBe(1)
+  })
+
   it("响应不是 JSON 时按原文保留并计 malformed，不抛异常", () => {
     const res = parseResponse(fixtures.nonJsonResponse, "openai")
     expect(res.malformed).toBe(1)
@@ -214,10 +214,25 @@ describe("parseResponse", () => {
     expect(res.chunks).toHaveLength(2)
   })
 
-  it("模型名在 response / message 子对象里也能取到", () => {
-    expect(parseResponse({ OfString: JSON.stringify({ response: { model: "nested-res" } }) }, "openai-res").model).toBe("nested-res")
-    expect(parseResponse({ OfString: JSON.stringify({ message: { model: "nested-ant" } }) }, "anthropic").model).toBe("nested-ant")
-    expect(parseResponse({ OfString: JSON.stringify({ model_version: "v1" }) }, "openai").model).toBe("v1")
+  it("跳过噪声后按首个对象判断协议，保留坏片段与 JSON 字符串，只统计无文本和信号的未知块", () => {
+    const first = { candidates: [{ parts: [{ custom: true }, { inlineData: { data: "B64" } }] }] }
+    const next = { model: "later", usageMetadata: { n: 1 } }
+    const chunks = ["", " ", "[]", "null", "坏", '"hi"', JSON.stringify(first), JSON.stringify(next)]
+    const res = parseResponse({ OfStringArray: chunks, OfString: "忽略" }, null)
+    expect(res.protocol).toBe("gemini")
+    expect(res.model).toBe("later")
+    expect(res.chunks).toEqual(["坏", "hi", first, next])
+    expect(res.malformed).toBe(1)
+    expect(res.unknown).toBe(1)
+    expect(res.usage).toEqual({ n: 1 })
+  })
+
+  it.each([
+    ["openai-res", { response: { model: "nested-res" } }, "nested-res"],
+    ["anthropic", { message: { model: "nested-ant" } }, "nested-ant"],
+    ["openai", { model_version: "v1" }, "v1"],
+  ] as const)("%s 提取模型名 %j", (style, body, model) => {
+    expect(parseResponse({ OfString: JSON.stringify(body) }, style).model).toBe(model)
   })
 
   it("tool_result 回挂不到调用名时保留空值，不算错", () => {

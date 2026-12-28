@@ -3,477 +3,292 @@ import { userEvent } from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import i18n from "@/i18n"
+import { deferNextInAct } from "@/test/async"
+import * as api from "@/lib/api"
+import { defaultCalendar, holidaySync, saveFailure, syncFailure } from "@/lib/peak-test-fixtures"
 import { PeakCalendarCard } from "@/routes/peak-calendar"
-import { getPeakCalendar, syncPeakHolidays, updatePeakCalendar } from "@/lib/api"
-import type { PeakCalendar } from "@/lib/peak"
 
-// 这张卡片只有三个端点，全部经 api.ts——切断它就断开了这一页的所有 IO
 vi.mock("@/lib/api", () => ({
   getPeakCalendar: vi.fn(),
   updatePeakCalendar: vi.fn(),
   syncPeakHolidays: vi.fn(),
 }))
 
-const mocked = {
-  get: vi.mocked(getPeakCalendar),
-  update: vi.mocked(updatePeakCalendar),
-  sync: vi.mocked(syncPeakHolidays),
-}
-
-/**
- * 工作日日历卡片与编辑器的 C 层测试（四态 + 关键路径）。
- *
- * 这一层钉的是"改坏了页面照样渲染"的几件事：
- *
- *   1. **后端 message 必须原样透出**。校验失败的定位信息（是时区还是哪一条
- *      覆盖）只有后端那句有，被"保存失败"四个字盖掉就等于让用户自己去猜。
- *   2. **保存/同步后的那一份要回流到卡片**。只更新弹窗里的本地 state，卡片
- *      会继续显示旧值——用户会以为没保存成功，再存一次。
- *   3. **同步不能抹掉手上还没保存的编辑**。同步会把服务端那份回传给卡片，
- *      那是**旧版本**；把它当成回填源，"改时区 → 点同步 → 保存"就会静默
- *      存回时区旧值。
- *   4. **保存是整份覆盖**：漏掉 dateOverrides 就等于把节假日覆盖清空，
- *      漏掉 holidaySyncedAt/holidaySource 界面就退回"从未同步"。
- *
- * 条款（时段、乘数、优先级）不在这里：它挂在「模型 × 上游」关联上，
- * 由 routes/model-providers.test.tsx 覆盖。
- */
-
-/** 与 models.DefaultPeakCalendar 一致：未配置过的服务端就是这个 */
-const 默认日历: PeakCalendar = {
-  timezone: "Asia/Shanghai",
-  weekdays: [1, 2, 3, 4, 5],
-  dateOverrides: {},
-}
-
-const 已同步日历: PeakCalendar = {
-  timezone: "Asia/Shanghai",
-  weekdays: [1, 2, 3, 4, 5],
-  dateOverrides: { "2026-10-01": "rest", "2026-10-08": "work" },
-  holidaySyncedAt: 1759271400,
-  holidaySource: "bundled:holidays/2026.json",
-}
-
-function renderCard() {
-  return render(
-    <MemoryRouter>
-      <PeakCalendarCard />
-    </MemoryRouter>
-  )
-}
-
-/** 打开编辑器并等它回填完成 */
-async function openEditor() {
-  const user = userEvent.setup()
-  const button = await screen.findByRole("button", { name: "编辑日历" })
-  await user.click(button)
-  const dialog = await screen.findByRole("dialog")
-  return { user, dialog }
-}
+const { getPeakCalendar: get, updatePeakCalendar: update, syncPeakHolidays: sync } = vi.mocked(api)
+const synced = holidaySync()
+const source = /同步自 bundled:holidays\/2026\.json/
+const zone = "Asia/Shanghai"
+const weekdays = ["周一", "周二", "周三", "周四", "周五"]
+const list = { name: "按日期覆盖" }
+const editButton = { name: "编辑日历" }
+let user: ReturnType<typeof userEvent.setup>
 
 beforeEach(async () => {
-  vi.clearAllMocks()
-  mocked.get.mockResolvedValue(默认日历)
-  const i18n = (await import("@/i18n")).default
+  vi.resetAllMocks()
+  get.mockResolvedValue(defaultCalendar)
+  sync.mockResolvedValue(synced)
+  update.mockResolvedValue(defaultCalendar)
+  user = userEvent.setup()
   await i18n.changeLanguage("zh-CN")
 })
 
-describe("工作日日历卡片 · 加载", () => {
-  it("取数未落地时声明正在加载，不先摆一份默认日历", async () => {
-    mocked.get.mockReturnValue(new Promise(() => {}))
+function renderCard() {
+  render(<PeakCalendarCard />, { wrapper: MemoryRouter })
+}
 
+async function openEditor() {
+  await user.click(await screen.findByRole("button", editButton))
+  const form = within(await screen.findByRole("dialog"))
+  const button = (name: string) => form.getByRole("button", { name })
+  const click = (name: string) => user.click(button(name))
+  const timezone = () => form.getByPlaceholderText(zone)
+  const rows = () => within(form.getByRole("list", list)).getAllByRole("listitem").map(row => within(row))
+
+  async function changeZone(value: string) {
+    await user.clear(timezone())
+    await user.type(timezone(), value)
+  }
+
+  async function save() {
+    await click("保存")
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    return update.mock.calls[0][0]
+  }
+
+  return { form, button, click, timezone, rows, changeZone, save }
+}
+
+function edit(calendar = defaultCalendar) {
+  get.mockResolvedValue(calendar)
+  renderCard()
+  return openEditor()
+}
+
+function closed() {
+  return waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+}
+
+describe("工作日日历卡片", () => {
+  it("加载期间不展示默认值", async () => {
+    get.mockReturnValue(new Promise(() => {}))
     renderCard()
-
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("加载中"))
-    expect(screen.queryByText("Asia/Shanghai")).not.toBeInTheDocument()
+    expect(screen.queryByText(zone)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", editButton)).toBeDisabled()
   })
-})
 
-describe("工作日日历卡片 · 空（后端返回默认日历）", () => {
-  it("未配置过时摆出服务端的默认日历与具体星期，并按需解释未同步行为", async () => {
-    const user = userEvent.setup()
+  it("默认值、模型入口和按需展开的未同步说明", async () => {
     renderCard()
-
-    // 后端对未配置返回的是默认日历而不是空值，因此"空态"就是"默认时区 + 默认工作日"
-    expect(await screen.findByText("Asia/Shanghai")).toBeInTheDocument()
-    expect(screen.getByText("周一至周五")).toBeInTheDocument()
-    expect(screen.getByText("无")).toBeInTheDocument()
-    expect(screen.getByText("从未同步")).toBeInTheDocument()
+    expect(await screen.findByText(zone)).toBeInTheDocument()
+    for (const text of ["周一至周五", "无", "从未同步"]) {
+      expect(screen.getByText(text)).toBeInTheDocument()
+    }
+    expect(screen.getByRole("link", { name: /配置模型 × 上游时段/ })).toHaveAttribute("href", "/models")
     expect(screen.queryByText(/未同步节假日时/)).not.toBeInTheDocument()
-
     await user.click(screen.getByRole("button", { name: "峰谷工作日日历说明" }))
-    expect(
-      await screen.findByText(/未同步节假日时，不会自动包含法定节假日与调休/)
-    ).toBeInTheDocument()
+    expect(await screen.findByText(/未同步节假日时，不会自动包含法定节假日与调休/)).toBeInTheDocument()
   })
 
-  it("给出指向模型关联页面的入口", async () => {
+  it.each<[number[], string]>([
+    [[1, 3, 6], "周一、周三、周六"],
+    [[0, 6, 5, 4, 2, 1, 1, 9], "周一、周二、周四至周六、周日"],
+    [[], "周一至周五"],
+  ])("工作日 %j 按显示顺序合并连续三天以上", async (days, text) => {
+    get.mockResolvedValue({ ...defaultCalendar, weekdays: days })
     renderCard()
-    await screen.findByText("Asia/Shanghai")
-
-    const link = screen.getByRole("link", { name: /配置模型 × 上游时段/ })
-    expect(link).toHaveAttribute("href", "/models")
+    expect(await screen.findByText(text)).toBeInTheDocument()
   })
 
-  it("自定义工作日显示具体星期而不是只报天数", async () => {
-    mocked.get.mockResolvedValue({
-      ...默认日历,
-      weekdays: [1, 3, 6],
-    })
-
+  it.each(["502 Bad Gateway", "网络不可达"])("读取失败 %s 禁止编辑，重试展示服务端日历", async message => {
+    get.mockRejectedValueOnce(new Error(message))
     renderCard()
-
-    expect(await screen.findByText("周一、周三、周六")).toBeInTheDocument()
-  })
-})
-
-describe("工作日日历卡片 · 错误", () => {
-  it("取数失败给原文与重试，而不是继续显示默认日历", async () => {
-    mocked.get.mockRejectedValueOnce(new Error("502 Bad Gateway"))
-
-    renderCard()
-
-    expect(await screen.findByText("读取工作日日历失败")).toBeInTheDocument()
-    expect(screen.getByText("502 Bad Gateway")).toBeInTheDocument()
-    expect(screen.queryByText("Asia/Shanghai")).not.toBeInTheDocument()
-  })
-
-  it("重试成功后按服务端的值渲染，错误提示随之消失", async () => {
-    const user = userEvent.setup()
-    mocked.get.mockRejectedValueOnce(new Error("网络不可达"))
-    renderCard()
-    await screen.findByText("读取工作日日历失败")
-
-    mocked.get.mockResolvedValue(已同步日历)
+    const failed = "读取工作日日历失败"
+    expect(await screen.findByText(failed)).toBeInTheDocument()
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.queryByText(zone)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", editButton)).toBeDisabled()
+    get.mockResolvedValue(synced.calendar)
     await user.click(screen.getByRole("button", { name: "重试" }))
-
-    expect(await screen.findByText(/同步自 bundled:holidays\/2026\.json/)).toBeInTheDocument()
-    expect(screen.queryByText("读取工作日日历失败")).not.toBeInTheDocument()
+    expect(await screen.findByText(source)).toBeInTheDocument()
+    expect(screen.queryByText(failed)).not.toBeInTheDocument()
   })
 
-  it("读取失败时不给编辑入口（拿一份假日历进去改，保存会把它整份覆盖掉）", async () => {
-    mocked.get.mockRejectedValueOnce(new Error("502 Bad Gateway"))
-
+  it("已保存的日历显示覆盖条数与同步来源", async () => {
+    get.mockResolvedValue(synced.calendar)
     renderCard()
-
-    await screen.findByText("读取工作日日历失败")
-    expect(screen.getByRole("button", { name: "编辑日历" })).toBeDisabled()
-  })
-})
-
-describe("工作日日历卡片 · 有数据", () => {
-  it("已保存的日历逐项显示，含覆盖条数与节假日同步的来源", async () => {
-    mocked.get.mockResolvedValue(已同步日历)
-
-    renderCard()
-
     expect(await screen.findByText("2 天")).toBeInTheDocument()
-    expect(screen.getByText(/同步自 bundled:holidays\/2026\.json/)).toBeInTheDocument()
-    // 有覆盖了，就不该再说"没有覆盖"
+    expect(screen.getByText(source)).toBeInTheDocument()
     expect(screen.queryByText(/还没有按日期的覆盖/)).not.toBeInTheDocument()
   })
 })
 
-describe("工作日日历编辑器 · 回填", () => {
-  it("把已保存的日历回填进表单（时区、工作日、覆盖表、同步元数据）", async () => {
-    mocked.get.mockResolvedValue(已同步日历)
-    renderCard()
-    const { dialog } = await openEditor()
-
-    expect(within(dialog).getByPlaceholderText("Asia/Shanghai")).toHaveValue("Asia/Shanghai")
-    // 周一至周五在分段控件上是按下状态（multiple 型给的是 aria-pressed）
-    for (const day of ["周一", "周二", "周三", "周四", "周五"]) {
-      expect(within(dialog).getByRole("button", { name: day })).toHaveAttribute(
-        "aria-pressed",
-        "true"
-      )
-    }
-    expect(within(dialog).getByRole("button", { name: "周六" })).toHaveAttribute(
-      "aria-pressed",
-      "false"
-    )
-
-    const list = within(dialog).getByRole("list", { name: "按日期覆盖" })
-    const rows = within(list).getAllByRole("listitem")
-    expect(rows).toHaveLength(2)
-    expect(within(rows[0]).getByLabelText("日期")).toHaveValue("2026-10-01")
-    // 放假 / 上班 是分段控件上的两个状态，选中项带 aria-checked
-    expect(within(rows[0]).getByRole("radio", { name: "放假" })).toBeChecked()
-    expect(within(rows[1]).getByRole("radio", { name: "上班" })).toBeChecked()
-
-    // 同步元数据跟着回填：界面上要说得出"最近同步于哪一刻、来自哪里"
-    expect(within(dialog).getByText(/同步自 bundled:holidays\/2026\.json/)).toBeInTheDocument()
+describe("日历草稿与保存", () => {
+  it("回填时区、星期、日期行和同步信息", async () => {
+    const { form, timezone, button, rows } = await edit(synced.calendar)
+    expect(timezone()).toHaveValue(zone)
+    for (const day of weekdays) expect(button(day)).toHaveAttribute("aria-pressed", "true")
+    expect(button("周六")).toHaveAttribute("aria-pressed", "false")
+    const items = rows()
+    expect(items).toHaveLength(2)
+    expect(items[0].getByLabelText("日期")).toHaveValue("2026-10-01")
+    expect(items[0].getByRole("radio", { name: "放假" })).toBeChecked()
+    expect(items[1].getByRole("radio", { name: "上班" })).toBeChecked()
+    expect(form.getByText(source)).toBeInTheDocument()
   })
 
-  it("没有覆盖时摆一句说明而不是一张空表", async () => {
-    renderCard()
-    const { dialog } = await openEditor()
-
-    expect(within(dialog).getByText("还没有任何按日期的覆盖。")).toBeInTheDocument()
-    expect(within(dialog).queryByRole("list", { name: "按日期覆盖" })).not.toBeInTheDocument()
+  it("无覆盖时只显示说明；重新打开丢弃未保存编辑", async () => {
+    const { form, changeZone, click } = await edit()
+    expect(form.getByText("还没有任何按日期的覆盖。")).toBeInTheDocument()
+    expect(form.queryByRole("list", list)).not.toBeInTheDocument()
+    await changeZone("Not/AZone")
+    await click("取消")
+    await closed()
+    expect((await openEditor()).timezone()).toHaveValue(zone)
   })
 
-  it("关掉再打开是重新回填，不是留着上次没保存的改动", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    const tz = within(dialog).getByPlaceholderText("Asia/Shanghai")
-    await user.clear(tz)
-    await user.type(tz, "Not/AZone")
-    await user.click(within(dialog).getByRole("button", { name: "取消" }))
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-
-    await user.click(screen.getByRole("button", { name: "编辑日历" }))
-    const reopened = await screen.findByRole("dialog")
-    expect(within(reopened).getByPlaceholderText("Asia/Shanghai")).toHaveValue("Asia/Shanghai")
-  })
-})
-
-describe("工作日日历编辑器 · 校验", () => {
-  it("时区认不出来时点名原值，并且不提交", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    const tz = within(dialog).getByPlaceholderText("Asia/Shanghai")
-    await user.clear(tz)
-    await user.type(tz, "Not/AZone")
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    expect(await within(dialog).findByText("时区「Not/AZone」无法识别")).toBeInTheDocument()
-    // 本地就拦下了：不该再跑一趟后端，也不该把对话框关掉
-    expect(mocked.update).not.toHaveBeenCalled()
+  it("未识别时区在保存时拦截，保留原值和对话框", async () => {
+    const { form, changeZone, click } = await edit()
+    await changeZone("Not/AZone")
+    expect(form.queryByText(/无法识别/)).not.toBeInTheDocument()
+    await click("保存")
+    expect(await form.findByText("时区「Not/AZone」无法识别")).toBeInTheDocument()
+    expect(update).not.toHaveBeenCalled()
     expect(screen.getByRole("dialog")).toBeInTheDocument()
   })
 
-  it("没填完的日期覆盖拦下保存（空日期落到后端会被整份拒掉）", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    await user.click(within(dialog).getByRole("button", { name: "新增日期" }))
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    expect(await within(dialog).findByText("日期覆盖「」不是 YYYY-MM-DD")).toBeInTheDocument()
-    expect(mocked.update).not.toHaveBeenCalled()
+  it("空日期不提交", async () => {
+    const { form, click } = await edit()
+    await click("新增日期")
+    await click("保存")
+    expect(await form.findByText("日期覆盖「」不是 YYYY-MM-DD")).toBeInTheDocument()
+    expect(update).not.toHaveBeenCalled()
   })
 
-  it("改好之后红色自己消失（不是一直挂着上次的结论）", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    const tz = within(dialog).getByPlaceholderText("Asia/Shanghai")
-    await user.type(tz, "X")
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-    expect(await within(dialog).findByText(/无法识别/)).toBeInTheDocument()
-
-    await user.clear(tz)
-    await user.type(tz, "Asia/Shanghai")
-    expect(within(dialog).queryByText(/无法识别/)).not.toBeInTheDocument()
-    expect(within(dialog).queryByText(/条）/)).not.toBeInTheDocument()
+  it("保存被拦后修正立即清除提示", async () => {
+    const { form, timezone, click, changeZone } = await edit()
+    await user.type(timezone(), "X")
+    await click("保存")
+    expect(await form.findByText(/无法识别/)).toBeInTheDocument()
+    await changeZone(zone)
+    expect(form.queryByText(/无法识别/)).not.toBeInTheDocument()
+    expect(form.queryByText(/条）/)).not.toBeInTheDocument()
   })
 
-  it("工作日一个都不选是合法的：留空表示按后端默认（周一至周五）", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    for (const day of ["周一", "周二", "周三", "周四", "周五"]) {
-      await user.click(within(dialog).getByRole("button", { name: day }))
-    }
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    // 空数组要**省略**（不是发 []）：后端把空当周一至周五，发 [] 是同一个意思，
-    // 但配置文件里就多了一个看不出差别的字段
-    expect(mocked.update.mock.calls[0][0].weekdays).toBeUndefined()
+  it("工作日留空时省略字段", async () => {
+    const { click, save } = await edit()
+    for (const day of weekdays) await click(day)
+    expect((await save()).weekdays).toBeUndefined()
   })
-})
 
-describe("工作日日历编辑器 · 保存", () => {
-  it("保存提交的是归一后的整份日历，成功后卡片跟着更新", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockResolvedValue(已同步日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    await user.click(within(dialog).getByRole("button", { name: "新增日期" }))
-    const row = within(within(dialog).getByRole("list", { name: "按日期覆盖" })).getAllByRole(
-      "listitem"
-    )[0]
-    fireEvent.change(within(row).getByLabelText("日期"), { target: { value: "2026-10-01" } })
-    await user.click(within(row).getByRole("radio", { name: "上班" }))
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    // 整份覆盖：星期原样、覆盖表永远带对象（不带 omitempty）
-    expect(mocked.update.mock.calls[0][0]).toEqual({
-      timezone: "Asia/Shanghai",
+  it.each([
+    ["无覆盖", defaultCalendar],
+    ["已同步", synced.calendar],
+  ] as const)("新增日期整份提交，卡片展示返回值：%s", async (_, result) => {
+    update.mockResolvedValue(result)
+    const { click, rows, save } = await edit()
+    await click("新增日期")
+    const [row] = rows()
+    fireEvent.change(row.getByLabelText("日期"), { target: { value: "2026-10-01" } })
+    await user.click(row.getByRole("radio", { name: "上班" }))
+    expect(await save()).toStrictEqual({
+      timezone: zone,
       weekdays: [1, 2, 3, 4, 5],
       dateOverrides: { "2026-10-01": "work" },
     })
-
-    // 卡片拿到的是**服务端返回的那一份**，不是表单
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(await screen.findByText("2 天")).toBeInTheDocument()
-    expect(screen.getByText(/同步自 bundled:holidays\/2026\.json/)).toBeInTheDocument()
+    await closed()
+    if (result.holidaySource) {
+      expect(await screen.findByText("2 天")).toBeInTheDocument()
+      expect(screen.getByText(source)).toBeInTheDocument()
+    } else {
+      expect(screen.getByText("无")).toBeInTheDocument()
+    }
   })
 
-  it("保存失败时把后端那句话原样摆出来，对话框留着可重试", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockRejectedValueOnce(
-      new Error('invalid date override key "2026-9-1": expected YYYY-MM-DD')
-    )
-    renderCard()
-    const { user, dialog } = await openEditor()
+  it("删除日期后不再提交该行", async () => {
+    const { rows, save } = await edit(synced.calendar)
+    await user.click(rows()[0].getByRole("button", { name: "删除该日期" }))
+    expect((await save()).dateOverrides).toEqual({ "2026-10-08": "work" })
+  })
 
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    expect(
-      await within(dialog).findByText('invalid date override key "2026-9-1": expected YYYY-MM-DD')
-    ).toBeInTheDocument()
-    // 没保存成功就不能当成功：对话框还在，按钮还能按
+  it("保存失败保留原文、重试入口和卡片", async () => {
+    update.mockRejectedValueOnce(new Error(saveFailure))
+    const { form, click, button } = await edit()
+    await click("保存")
+    expect(await form.findByText(saveFailure)).toBeInTheDocument()
     expect(screen.getByRole("dialog")).toBeInTheDocument()
-    expect(within(dialog).getByRole("button", { name: "保存" })).toBeEnabled()
+    expect(button("保存")).toBeEnabled()
     expect(screen.queryByText(/同步自/)).not.toBeInTheDocument()
+  })
+
+  it("前一次保存晚到时不关闭重新打开的编辑器", async () => {
+    const pending = deferNextInAct(update)
+    const first = await edit()
+    await first.save()
+    await first.click("取消")
+    const second = await openEditor()
+    await second.changeZone("UTC")
+    await pending.resolve(synced.calendar)
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(second.timezone()).toHaveValue("UTC")
+    await second.click("取消")
+    expect((await openEditor()).rows()).toHaveLength(2)
   })
 })
 
-describe("工作日日历编辑器 · 节假日同步", () => {
-  it("同步失败（外网不通、后端 502）摆出原文与重试，配置保持原样", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.sync.mockRejectedValueOnce(
-      new Error("Failed to sync holidays: no holiday data for 2026: remote failed")
-    )
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    await user.click(within(dialog).getByRole("button", { name: "从上游同步" }))
-
-    expect(await within(dialog).findByText("节假日同步失败")).toBeInTheDocument()
-    expect(
-      within(dialog).getByText("Failed to sync holidays: no holiday data for 2026: remote failed")
-    ).toBeInTheDocument()
-    // 同步没成功，配置不该被改动
-    expect(mocked.update).not.toHaveBeenCalled()
-    expect(within(dialog).getByRole("button", { name: "重试同步" })).toBeEnabled()
-
-    mocked.sync.mockResolvedValue({
-      year: 2026,
-      count: 2,
-      source: "bundled:holidays/2026.json",
-      syncedAt: 1759271400,
-      calendar: 已同步日历,
-    })
-    await user.click(within(dialog).getByRole("button", { name: "重试同步" }))
-
-    // 同步在服务端就已落盘：返回的那一份要同时进表单与卡片
-    const list = await within(dialog).findByRole("list", { name: "按日期覆盖" })
-    expect(within(list).getAllByRole("listitem")).toHaveLength(2)
-    expect(within(dialog).queryByText("节假日同步失败")).not.toBeInTheDocument()
-    // 关掉对话框后再看卡片：拿到的是同步后的那一份，而不是打开时的旧值
-    await user.click(within(dialog).getByRole("button", { name: "取消" }))
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(screen.getByText(/同步自 bundled:holidays\/2026\.json/)).toBeInTheDocument()
+describe("节假日同步", () => {
+  it("同步和保存互斥；同步迟到只更新持久化结果，不改写新草稿", async () => {
+    const pending = deferNextInAct(sync)
+    const first = await edit()
+    await first.click("从上游同步")
+    expect(first.button("保存")).toBeDisabled()
+    await first.click("取消")
+    const second = await openEditor()
+    expect(second.button("保存")).toBeDisabled()
+    await pending.resolve(synced)
+    expect(second.form.queryByRole("list", list)).not.toBeInTheDocument()
+    expect(second.form.getByRole("alert")).toHaveTextContent("已保存的配置有更新")
+    expect(second.button("保存")).toBeDisabled()
+    await second.click("取消")
+    const latest = await openEditor()
+    expect(latest.rows()).toHaveLength(2)
+    expect(latest.button("保存")).toBeEnabled()
+  })
+  it("失败保留原文，重试同时更新草稿与卡片，取消不能撤销同步", async () => {
+    sync.mockRejectedValueOnce(new Error(syncFailure))
+    const { form, click, button } = await edit()
+    await click("从上游同步")
+    expect(await form.findByText("节假日同步失败")).toBeInTheDocument()
+    expect(form.getByText(syncFailure)).toBeInTheDocument()
+    expect(update).not.toHaveBeenCalled()
+    expect(button("重试同步")).toBeEnabled()
+    await click("重试同步")
+    const table = await form.findByRole("list", list)
+    expect(within(table).getAllByRole("listitem")).toHaveLength(2)
+    expect(form.queryByText("节假日同步失败")).not.toBeInTheDocument()
+    await click("取消")
+    await closed()
+    expect(screen.getByText(source)).toBeInTheDocument()
   })
 
-  it("同步与保存共用同一条路径：同步后保存提交的是同步回来的那份覆盖表", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockResolvedValue(已同步日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    mocked.sync.mockResolvedValue({
-      year: 2026,
-      count: 2,
-      source: "bundled:holidays/2026.json",
-      syncedAt: 1759271400,
-      calendar: 已同步日历,
+  it.each([
+    [zone, false],
+    ["UTC", false],
+    ["UTC", true],
+  ] as const)("同步保留时区 %s、增选周六 %s 和服务端覆盖", async (timezone, saturday) => {
+    update.mockResolvedValue(synced.calendar)
+    const { form, click, changeZone, save, rows } = await edit()
+    if (timezone !== zone) await changeZone(timezone)
+    if (saturday) await click("周六")
+    await click("从上游同步")
+    await form.findByRole("list", list)
+    expect(form.getByPlaceholderText(zone)).toHaveValue(timezone)
+    expect(rows()).toHaveLength(2)
+    expect(await save()).toStrictEqual({
+      ...synced.calendar,
+      timezone,
+      weekdays: saturday ? [1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5],
+      dateOverrides: { "2026-10-01": "rest", "2026-10-08": "work" },
     })
-    await user.click(within(dialog).getByRole("button", { name: "从上游同步" }))
-    await within(dialog).findByRole("list", { name: "按日期覆盖" })
-
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    expect(mocked.update.mock.calls[0][0]).toEqual(已同步日历)
-  })
-
-  it("同步回传服务端那一份时，不能把还没保存的编辑抹掉", async () => {
-    // 同步成功会把服务端那份日历回传给卡片（卡片要立刻显示"最近同步于…"），
-    // 而那一份是**旧的服务端版本**：它里面时区还是服务端那个值。
-    // 早先这里把 config 接进了回填 effect 的依赖，于是"改时区 → 同步 → 保存"
-    // 会静默存回旧时区——用户只会以为"我明明改了"。
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockResolvedValue(已同步日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    const tz = within(dialog).getByPlaceholderText("Asia/Shanghai")
-    await user.clear(tz)
-    await user.type(tz, "UTC")
-
-    mocked.sync.mockResolvedValue({
-      year: 2026,
-      count: 2,
-      source: "bundled:holidays/2026.json",
-      syncedAt: 1759271400,
-      // 服务端那份：时区仍是 Asia/Shanghai，覆盖表已写进去
-      calendar: 已同步日历,
-    })
-    await user.click(within(dialog).getByRole("button", { name: "从上游同步" }))
-    await within(dialog).findByRole("list", { name: "按日期覆盖" })
-
-    // 时区是用户改的，同步不该动它；同步新带回来的覆盖表则要进表单
-    expect(within(dialog).getByPlaceholderText("Asia/Shanghai")).toHaveValue("UTC")
-    expect(
-      within(within(dialog).getByRole("list", { name: "按日期覆盖" })).getAllByRole("listitem")
-    ).toHaveLength(2)
-
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    expect(mocked.update.mock.calls[0][0].timezone).toBe("UTC")
-    expect(mocked.update.mock.calls[0][0].dateOverrides).toEqual({
-      "2026-10-01": "rest",
-      "2026-10-08": "work",
-    })
-  })
-
-  it("手动加一条日期覆盖，随保存提交（日期用原生 date 控件的 YYYY-MM-DD）", async () => {
-    mocked.get.mockResolvedValue(默认日历)
-    mocked.update.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    await user.click(within(dialog).getByRole("button", { name: "新增日期" }))
-    const row = within(within(dialog).getByRole("list", { name: "按日期覆盖" })).getAllByRole(
-      "listitem"
-    )[0]
-    fireEvent.change(within(row).getByLabelText("日期"), { target: { value: "2026-10-01" } })
-    await user.click(within(row).getByRole("radio", { name: "上班" }))
-
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    expect(mocked.update.mock.calls[0][0].dateOverrides).toEqual({ "2026-10-01": "work" })
-  })
-
-  it("删掉一条日期覆盖，不再提交它", async () => {
-    mocked.get.mockResolvedValue(已同步日历)
-    mocked.update.mockResolvedValue(默认日历)
-    renderCard()
-    const { user, dialog } = await openEditor()
-
-    const list = within(dialog).getByRole("list", { name: "按日期覆盖" })
-    await user.click(
-      within(within(list).getAllByRole("listitem")[0]).getByRole("button", { name: "删除该日期" })
-    )
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
-    await waitFor(() => expect(mocked.update).toHaveBeenCalledTimes(1))
-    expect(mocked.update.mock.calls[0][0].dateOverrides).toEqual({ "2026-10-08": "work" })
   })
 })

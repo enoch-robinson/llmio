@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -11,17 +10,10 @@ import (
 
 func TestPrivacyPreviewChanges(t *testing.T) {
 	cfg := setupPrivacy(t, "http://localhost:1234")
+	router := privacyRouter()
 	preview := func(sample string) gjson.Result {
 		t.Helper()
-		raw, err := json.Marshal(gin.H{"config": cfg, "document": true, "sample": sample})
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := gatewayRequest(previewPrivacy, string(raw))
-		if w.Code != 200 {
-			t.Fatalf("preview HTTP %d", w.Code)
-		}
-		return gjson.Get(w.Body.String(), "data")
+		return privacyPreview(t, router, gin.H{"config": cfg, "document": true, "sample": sample})
 	}
 	data := preview(`{"messages":[{"content":"Authorization: Bearer abc"}],"hidden-field":"abc"}`)
 	if data.Get("changes.0.path").Str != "/messages/0/content" || data.Get("changes.0.kind").Str != "TOKEN" ||

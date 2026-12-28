@@ -28,6 +28,14 @@ func (m *Manager) clearPairLocked() {
 	m.pending = nil
 }
 
+func (m *Manager) cancelPair(p *pair) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pending == p {
+		m.clearPairLocked()
+	}
+}
+
 func (m *Manager) Pair() string {
 	code, _ := m.PairWithExpiry()
 	return code
@@ -106,11 +114,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	m.mu.Unlock()
 	c, err := p.attempt.Exchange(ctx, q)
 	if err != nil {
-		m.mu.Lock()
-		if m.pending == p {
-			m.clearPairLocked()
-		}
-		m.mu.Unlock()
+		m.cancelPair(p)
 		return ErrUnavailable
 	}
 	saved := false
@@ -120,11 +124,7 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 		}
 	}()
 	if err = m.beginMutation(ctx); err != nil {
-		m.mu.Lock()
-		if m.pending == p {
-			m.clearPairLocked()
-		}
-		m.mu.Unlock()
+		m.cancelPair(p)
 		return err
 	}
 	defer m.endMutation()
@@ -145,17 +145,18 @@ func (m *Manager) Complete(ctx context.Context, secret, query string) error {
 	if err != nil {
 		return ErrUnavailable
 	}
+	a = a.disconnected()
 	a.Credentials = c
-	a.View = Status{ProviderID: id, Connected: true, Enabled: true, Status: "connected", ExpiresAt: c.ExpiresAt, Events: a.View.Events}
+	a.View.ProviderID = id
+	a.View.Connected = true
+	a.View.Status = "connected"
+	a.View.ExpiresAt = c.ExpiresAt
 	a.View.AuthorizedAt = time.Now().UTC()
 	if user, domain, ok := strings.Cut(c.Email, "@"); ok && user != "" {
 		a.View.Email = string([]rune(user)[0]) + "***@" + domain
 	}
 	a.note("authorized")
-	a.Synced = time.Time{}
-	a.SyncFailed = false
-	a.Restricted = false
-	a.Exhausted, a.Temporary, a.Rejected = false, false, false
+
 	err = m.save(a)
 	saved = err == nil
 	if saved {

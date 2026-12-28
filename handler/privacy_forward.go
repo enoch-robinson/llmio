@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/protectedsse"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
@@ -19,15 +20,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func privacyError(c *gin.Context, err error, issues ...privacy.InspectionIssue) {
-	var failure *privacy.Failure
-	if !errors.As(err, &failure) {
-		failure = privacy.Unavailable
-	}
-	var input *service.DecisionInputError
-	if errors.As(err, &input) {
-		failure = &privacy.Failure{Status: input.Status, Code: "upstream_rejected_input"}
-	}
+var modelForbidden = &privacy.Failure{Status: http.StatusForbidden, Code: "model_forbidden"}
+
+func privacyError(c *gin.Context, failure *privacy.Failure, issues ...privacy.InspectionIssue) {
 	c.Header("Cache-Control", "no-store")
 	detail := gin.H{"type": failure.Code, "message": failure.Code, "trace_id": c.Writer.Header().Get("X-LLMIO-Trace")}
 	switch failure {
@@ -66,114 +61,100 @@ func rejectionGuidance(reason string) (string, string) {
 
 type inspection struct {
 	lease                    *privacyLease
+	cancel                   func()
 	plan                     *privacy.Plan
 	protocol, model, outcome string
 	duration                 time.Duration
 }
 
-func beginInspection(c *gin.Context, protocol string, p *privacy.Plan) *inspection {
+func beginInspection(c *gin.Context, protocol, model string, p *privacy.Plan) *inspection {
 	if p == nil {
 		return nil
 	}
 	p.Trace = service.NewLogTrace()
 	c.Header("X-LLMIO-Trace", p.Trace)
-	return &inspection{plan: p, protocol: protocol, outcome: "failed"}
+	return &inspection{plan: p, protocol: protocol, model: model, outcome: "failed"}
 }
+
 func (a *inspection) finish() {
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.lease.release()
 	service.RecordPrivacy(a.plan, a.model, a.protocol, a.outcome, a.duration+a.plan.RouteDuration)
 }
+
 func (a *inspection) fail(c *gin.Context, err error) {
-	var f *privacy.Failure
+	failure, ok := errors.AsType[*privacy.Failure](err)
 	var issues []privacy.InspectionIssue
-	if a != nil && errors.As(err, &f) {
-		a.outcome = f.Code
+	if !ok {
+		failure = privacy.Unavailable
+	} else if a != nil {
+		a.outcome = failure.Code
 		issues = a.plan.Issues
 	}
-	privacyError(c, err, issues...)
+	if input, ok := errors.AsType[*service.DecisionInputError](err); ok {
+		failure = &privacy.Failure{Status: input.Status, Code: "upstream_rejected_input"}
+	}
+	privacyError(c, failure, issues...)
 }
+
 func (a *inspection) inspect(ctx context.Context, b *service.Before) error {
 	start := time.Now()
-	defer func() { a.duration = time.Since(start) }()
-	return b.Protect(ctx, a.plan)
+	err := b.Protect(ctx, a.plan)
+	a.duration = time.Since(start)
+	target := a.plan.Route
+	if err != nil || target == "" || target == b.Model {
+		return err
+	}
+	if ok, _ := validateAuthKey(ctx, target); !ok {
+		return modelForbidden
+	}
+	return b.Reroute(ctx, target)
 }
 
 // The client and the accounting path deliberately receive different views.
 // Raw response bytes never pass through an encoder that has restored values.
 func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Response, proc service.Processer, notes *service.BridgeNotes, start time.Time, id uint) {
-	ctx := c.Request.Context()
-	p := a.plan
-	stream := b.Stream || isSSE(res.Header)
-	safe, logIO := b.ForLog(ctx)
 	b.Release()
-	res.Header = service.PrivateResponseHeaders(res.Header)
-	if !stream {
+	b.Stream = b.Stream || isSSE(res.Header)
+	var pipe *service.LogPipe
+	var source io.ReadCloser
+	var out []byte
+	if b.Stream {
+		if !a.lease.grow(maxProtectedSSEFrame) {
+			service.FailProtected(id)
+			a.fail(c, privacy.Unavailable)
+			return
+		}
+		pipe = service.NewProtectedLogPipe()
+		source = pipe
+	} else {
 		r := &protectedReader{Reader: res.Body, lease: a.lease, remaining: 16 << 10}
-		raw, err := io.ReadAll(io.LimitReader(r, 32<<20+1))
-		if errors.Is(err, privacy.Unavailable) {
+		raw, restored, err := a.plan.RestoreResponse(r)
+		if err != nil {
 			service.FailProtected(id)
 			a.fail(c, err)
 			return
 		}
-		if err != nil || len(raw) > 32<<20 || !gjson.ValidBytes(raw) || gjson.GetBytes(raw, "error").Type != gjson.Null || gjson.GetBytes(raw, "status").Str == "failed" {
-			service.FailProtected(id)
-			a.fail(c, privacy.BadResponse)
-			return
-		}
-		out, err := p.Restore(raw)
-		if err != nil {
-			service.FailProtected(id)
-			a.fail(c, privacy.BadResponse)
-			return
-		}
-		var projection []byte
-		if logIO {
-			projection, err = p.Projection(ctx, raw)
-			if err != nil {
-				logIO = false
-				safe.ClearRaw()
-			}
-		}
-		a.lease.users.Add(1)
-		go recordProtected(a.lease, start, io.NopCloser(bytes.NewReader(raw)), proc, id, safe, logIO, notes, projection)
-		writeHeader(c, false, res.Header)
-		if _, err = c.Writer.Write(out); err == nil {
-			a.outcome = "ok"
-		}
-		return
+		source = io.NopCloser(bytes.NewReader(raw))
+		out = restored
 	}
-	safe.Stream = true
-	if !a.lease.grow(1 << 20) {
-		service.FailProtected(id)
-		a.fail(c, privacy.Unavailable)
-		return
-	}
-	pipe := service.NewProtectedLogPipe()
 	a.lease.users.Add(1)
-	go recordProtected(a.lease, start, pipe, proc, id, safe, logIO, notes, nil)
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("X-Accel-Buffering", "no")
-	c.Header("Cache-Control", "no-store")
-	restore := p.Stream(c.Writer)
-	err := forwardChunks(c.Writer, res.Body, pipe, true, true, restore)
-	if err != nil {
-		pipe.CloseWithError(privacy.BadResponse)
-		a.outcome = "stream_failed"
-		if !c.Writer.Written() {
-			c.Header("Content-Type", "application/json")
-			privacyError(c, privacy.BadResponse)
-		} else {
-			abortRelay(c)
-		}
+	go recordProtected(a.lease, start, source, proc, id, *b, notes)
+	if pipe != nil {
+		streamHeaders(c, "no-store")
+		relayBody(c, res, pipe, true, a)
 		return
 	}
-	pipe.CloseWithError(nil)
-	a.outcome = "ok"
+	writeHeader(c, false, service.PrivateResponseHeaders(res.Header))
+	if _, err := c.Writer.Write(out); err == nil {
+		a.outcome = "ok"
+	}
 }
-func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, logIO bool, notes *service.BridgeNotes, projection []byte) {
+
+func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes) {
 	defer lease.release()
-	// For SSE, store the safe input only. Individual output fragments are not
-	// safe to archive in isolation: one sensitive value may span many events.
 	process := func(ctx context.Context, r io.Reader, stream bool, at time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
 		var sse *protectedSSEStream
 		if stream {
@@ -189,20 +170,18 @@ func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, p
 				info.FirstChunkTime = first
 			}
 		}
-		if len(projection) > 0 {
-			return info, &models.OutputUnion{OfString: string(projection)}, err
-		}
 		return info, nil, err
 	}
-	service.RecordLog(context.Background(), start, body, process, id, b, logIO, notes)
+	service.RecordLog(context.Background(), start, body, process, id, b, false, notes)
 }
 
 // Only the protected accounting path needs this adapter. Processers consume
 // one JSON object per line; the upstream may split it across SSE data fields.
-const maxProtectedSSEFrame = 1 << 20
+const maxProtectedSSEFrame = protectedsse.MaxFrame
 
 type protectedSSEStream struct {
 	scanner *bufio.Scanner
+	framer  protectedsse.Framer
 	event   []byte
 	out     []byte
 	pending []byte
@@ -213,32 +192,9 @@ type protectedSSEStream struct {
 func newProtectedSSEStream(r io.Reader) *protectedSSEStream {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, service.InitScannerBufferSize), maxProtectedSSEFrame+1)
-	// Keep the line ending to charge the same frame budget as privacy.Stream.
-	// Resume at the previous boundary, even on byte-at-a-time reads.
-	offset := 0
-	scanner.Split(func(b []byte, eof bool) (int, []byte, error) {
-		i := bytes.IndexAny(b[offset:], "\r\n")
-		if i < 0 {
-			if eof && len(b) > 0 {
-				return 0, nil, privacy.BadResponse
-			}
-			offset = len(b)
-			return 0, nil, nil
-		}
-		n := offset + i + 1
-		if b[n-1] == '\r' {
-			if n == len(b) && !eof {
-				offset = n - 1
-				return 0, nil, nil
-			}
-			if n < len(b) && b[n] == '\n' {
-				n++
-			}
-		}
-		offset = 0
-		return n, b[:n], nil
-	})
-	return &protectedSSEStream{scanner: scanner}
+	s := &protectedSSEStream{scanner: scanner}
+	scanner.Split(s.framer.ScanLine)
+	return s
 }
 
 func (s *protectedSSEStream) Read(p []byte) (int, error) {
@@ -260,23 +216,19 @@ func (s *protectedSSEStream) Read(p []byte) (int, error) {
 func (s *protectedSSEStream) next() error {
 	s.out = s.out[:0]
 	s.event = s.event[:0]
-	frame := 0
 	for s.scanner.Scan() {
-		raw := s.scanner.Bytes()
-		frame += len(raw)
-		if frame > maxProtectedSSEFrame {
+		if s.framer.OverLimit() {
 			return privacy.Limit
 		}
-		line := bytes.TrimRight(raw, "\r\n")
-		if len(line) == 0 {
+		if s.framer.AtBoundary() {
 			if len(s.out) > 0 {
 				s.out = append(s.out, '\n')
 				return nil
 			}
-			frame = 0
 			s.event = s.event[:0]
 			continue
 		}
+		line := s.scanner.Bytes()
 		if line[0] == ':' {
 			continue
 		}
@@ -303,7 +255,7 @@ func (s *protectedSSEStream) next() error {
 		}
 		return err
 	}
-	if frame != 0 {
+	if !s.framer.AtBoundary() {
 		return privacy.BadResponse
 	}
 	return io.EOF
@@ -312,23 +264,14 @@ func (s *protectedSSEStream) next() error {
 func privateCountTokens(c *gin.Context, upstream providers.Anthropic, generation uint64) {
 	snapshot := service.PrivacyEngine()
 	ctx := c.Request.Context()
-	if c.Request.ContentLength > maxChatBodyBytes {
-		privacyError(c, privacy.Limit)
-		return
-	}
-	if err := service.WaitForLogCapacity(ctx); err != nil {
-		c.AbortWithStatus(http.StatusServiceUnavailable)
-		return
-	}
-	body, err := readChatBody(http.MaxBytesReader(c.Writer, c.Request.Body, maxChatBodyBytes), c.Request.ContentLength)
-	if err != nil {
-		privacyError(c, privacy.Limit)
+	body, ok := readRelayRequest(c, true)
+	if !ok {
 		return
 	}
 	model := gjson.GetBytes(body, "model").Str
 	valid, err := validateAuthKey(ctx, model)
 	if err != nil || !valid || model == "" {
-		privacyError(c, &privacy.Failure{Status: 403, Code: "model_forbidden"})
+		privacyError(c, modelForbidden)
 		return
 	}
 	if !privacy.UnambiguousModel(body, model) {
@@ -336,9 +279,8 @@ func privateCountTokens(c *gin.Context, upstream providers.Anthropic, generation
 		return
 	}
 	key, _ := ctx.Value(consts.ContextKeyAuthKeyID).(uint)
-	a := beginInspection(c, "count_tokens", snapshot.Match(key, model))
+	a := beginInspection(c, "count_tokens", model, snapshot.Match(key, model))
 	if a != nil {
-		a.model = model
 		defer a.finish()
 	}
 	if !service.ValidCountEndpoint(upstream.BaseURL) {
@@ -346,17 +288,11 @@ func privateCountTokens(c *gin.Context, upstream providers.Anthropic, generation
 		return
 	}
 	if a != nil {
-		if err := a.reserve(len(body)); err != nil {
+		ctx, err = a.dispatch(ctx, len(body))
+		if err != nil {
 			a.fail(c, err)
 			return
 		}
-		scoped, release, e := service.DispatchContext(ctx, a.plan)
-		if e != nil {
-			a.fail(c, e)
-			return
-		}
-		defer release()
-		ctx = scoped
 		start := time.Now()
 		p := a.plan
 		body, err = p.Inspect(ctx, body)

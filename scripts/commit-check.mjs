@@ -1,55 +1,72 @@
-// Local feedback only. Never stage files or infer permission to commit.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join, relative } from 'node:path'
+import path, { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { checkedDocs } from './checked-docs.mjs'
 
 const output = (cmd, ...args) => execFileSync(cmd, args, {
   encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'],
 })
-const git = (...args) => output('git', ...args)
+const git = (...args) => output('git', '--no-optional-locks', ...args)
 function run(cmd, ...args) {
   console.log('+', cmd, ...args)
   execFileSync(cmd, args, { stdio: 'inherit' })
 }
 
-// design-tokens.test.ts reads this file directly from disk.
-const docs = path => /\.md$/i.test(path) && path !== '.impeccable.md'
-const sensitive = /auth|privacy|stream|credential|token|session|login|secret|encrypt|migrat|sqlite|database|versiondb|(?:^|\/)(?:db|models|middleware|siwc|chatgpt)(?:\/|[_.])/i
-const criticalGo = /^(?:bridge\/|providers\/|internal\/planbridge\/|pkg\/compress\/|handler\/(?:chat|log_compress|test\.go$)|service\/(?:before|bridge|chat|log|process|recorder|storage|zerocopy))/
+const sharedAPI = /^webui\/src\/lib\/api[./]/
+// design-tokens.test.ts reads .impeccable.md directly from disk.
+const ordinaryMarkdown = path => /\.md$/i.test(path) && path !== '.impeccable.md'
+  && !sharedAPI.test(path) && !checkedDocs.has(path)
+const sensitive = /auth|privacy|stream|credential|token|session|login|secret|encrypt|migrat|sqlite|database|(?:^|\/)(?:db|models|middleware|siwc|chatgpt)(?:\/|[_.])/i
+const criticalGo = /^(?:bridge\/|providers\/|internal\/planbridge\/|pkg\/compress\/|handler\/(?:chat|log_compress|test\.go$))/
+const criticalService = /^service\/(?:before|bridge|chat|log|process|recorder|storage|zerocopy|(?:discovery|routes|selfheal)(?:_test)?\.go$)/
 
 export function select(changes) {
-  const plan = { web: [], go: [], race: [], full: false }
+  const plan = {
+    web: [], go: [], race: [], reasons: [], docs: false,
+    get full() { return this.reasons.length > 0 },
+    get needsSnapshot() { return this.full || this.docs || this.go.length > 0 || this.web.length > 0 },
+    get goTargets() { return this.full ? this.race : this.go },
+  }
   for (const { path, status, mode } of changes) {
     const go = /^\w[\w/-]*\/[\w-]+\.go$/.test(path)
-    const risk = sensitive.test(path) || criticalGo.test(path)
+    const risk = sensitive.test(path) || criticalGo.test(path) || criticalService.test(path)
     if (risk && path.endsWith('.go')) plan.race.push(path)
     if (mode !== '100644' && mode !== '100755' && status !== 'D') {
-      plan.full = true
-    } else if (docs(path)) {
+      plan.reasons.push(`特殊文件：${path}`)
+    } else if (checkedDocs.has(path)) {
+      plan.docs = true
+    } else if (ordinaryMarkdown(path)) {
       continue
-    } else if (!['A', 'M'].includes(status) || risk || path.startsWith('tools/')) {
-      plan.full = true
+    } else if (risk) {
+      plan.reasons.push(`高风险：${path}`)
+    } else if (!['A', 'M'].includes(status)) {
+      plan.reasons.push(`删除、改名或状态异常：${path}`)
+    } else if (path.startsWith('tools/')) {
+      plan.reasons.push(`工具：${path}`)
     } else if (go) {
       plan.go.push(path)
-    } else if (/^webui\/src\/(routes|components|hooks|lib)\/[\w/-]+(?:\.(?:test|spec))?\.tsx?$/.test(path)
-        && !/^webui\/src\/(?:components\/ui\/|lib\/api\.|routes\/layout\.)/.test(path)) {
+      if (path.endsWith('_test.go')) plan.docs = true
+    } else if (sharedAPI.test(path) || /^webui\/src\/(?:components\/ui\/|routes\/layout\.)/.test(path)) {
+      plan.reasons.push(`共享入口：${path}`)
+    } else if (/^webui\/src\/(routes|components|hooks|lib)\/[\w/-]+(?:\.(?:test|spec))?\.tsx?$/.test(path)) {
       plan.web.push(path.slice('webui/'.length))
     } else {
-      plan.full = true
+      plan.reasons.push(`配置或未知路径：${path}`)
     }
   }
   return plan
 }
 
 // Include test-only imports. Ignore dependencies outside this module.
-export function affected(files, list) {
-  const packages = list.trim().split('\n').map(line => {
+export function affected(files, list, root = '.', paths = path) {
+  const packages = list.trim().split(/\r?\n/).map(line => {
     const [dir, name, sources, imports] = line.split('|')
     return {
       name, imports: imports.split(' '),
-      sources: sources.trim().split(' ').map(file => relative('.', join(dir, file))),
+      sources: sources.trim().split(' ').map(file =>
+        paths.relative(root, paths.join(dir, file)).split(paths.sep).join('/')),
     }
   })
   const changed = new Set()
@@ -84,14 +101,125 @@ function prepareWeb() {
   }
 }
 
-function check() {
-  const tree = git('write-tree').trim()
-  const raw = git('diff', '--cached', '--raw', '--no-renames', '-z').split('\0')
+function diff(...args) {
+  const raw = git('diff', ...args, '--raw', '--no-renames', '--no-ext-diff', '--no-textconv', '-z').split('\0')
   const changes = []
   for (let i = 0; i < raw.length - 1; i += 2) {
     const [, mode, , , status] = raw[i].split(' ')
     changes.push({ path: raw[i + 1], mode, status })
   }
+  return changes
+}
+
+function regular(file) {
+  return lstatSync(file, { throwIfNoEntry: false })?.isFile()
+}
+
+const pageTests = {
+  'components/opencode-config-dialog': ['components/opencode-local-merge.tsx'],
+  'routes/analytics': ['routes/analytics-filters.tsx', 'routes/analytics-test-fixtures.tsx'],
+  'routes/analytics-views': ['routes/analytics-test-fixtures.tsx'],
+  'routes/compare': ['routes/logs-test-fixtures.tsx'],
+  'routes/config': ['routes/compression-card.tsx', 'routes/model-autofill-card.tsx', 'routes/config/ConfigRow.tsx'],
+  'routes/home': ['routes/home/HomeEmpty.tsx'],
+  'routes/logs': ['routes/logs-test-fixtures.tsx'],
+  'routes/quota': ['routes/quota-card.tsx', 'routes/quota-item-dialog.tsx', 'routes/quota-settings.tsx', 'routes/quota-source-view.tsx'],
+  'routes/providers': [
+    'routes/providers/provider-form-dialog.tsx', 'routes/providers/provider-models-dialog.tsx',
+    'routes/providers/provider-form-utils.ts', 'routes/providers/use-provider-form.ts',
+  ],
+  'routes/model-providers': [
+    'routes/model-providers/association-list.tsx', 'routes/model-providers/model-list.tsx',
+    'routes/model-providers/model-dialogs.tsx', 'routes/model-providers/model-provider-form-dialog.tsx',
+    'routes/model-providers/model-provider-test-dialog.tsx', 'routes/model-providers/peak-terms-editor.tsx',
+    'routes/model-providers/use-model-editor.ts', 'routes/model-providers/use-model-order.ts',
+    'routes/model-providers/use-associations.ts', 'routes/model-providers/use-model-provider-form.ts',
+  ],
+  'routes/model-providers/model-discovery-dialog': [
+    'routes/model-providers/model-dialogs.tsx', 'routes/model-providers/model-discovery-fields.tsx',
+    'routes/model-providers/use-model-editor.ts', 'routes/model-providers/use-model-metadata-preview.ts',
+  ],
+  'routes/model-providers/model-provider-form.regression': [
+    'routes/model-providers/model-provider-form-dialog.tsx', 'routes/model-providers/use-model-provider-form.ts',
+  ],
+}
+
+function planChecks(changes) {
+  const plan = select(changes)
+  const related = new Set(plan.web)
+  // This suite scans src/ via fs, outside Vitest's import graph.
+  if (plan.web.length) related.add('src/lib/design-tokens.test.ts')
+  for (const file of plan.web) {
+    if (/\.(test|spec)\.tsx?$/.test(file)) continue
+    const tests = ['test.ts', 'test.tsx', 'spec.ts', 'spec.tsx']
+      .map(ext => file.replace(/tsx?$/, ext))
+      .filter(test => regular('webui/' + test))
+    for (const [page, sources] of Object.entries(pageTests)) {
+      if (!sources.includes(file.slice('src/'.length))) continue
+      const test = `src/${page}.test.tsx`
+      if (!regular('webui/' + test)) plan.reasons.push(`映射测试缺失：${test}`)
+      tests.push(test)
+    }
+    if (!tests.length) plan.reasons.push(`未匹配测试：${file}`)
+    for (const test of tests) related.add(test)
+  }
+  plan.related = related
+  return plan
+}
+
+function commands(plan, packages) {
+  const steps = []
+  if (plan.race.length) steps.push(['go', 'test', '-race', '-tags=devui', ...packages])
+  if (plan.full) return [...steps, ['make', 'ci']]
+  if (plan.docs) steps.push(['node', '--test', 'scripts/docs.test.mjs'])
+  if (plan.go.length) {
+    steps.push(['gofmt', '-l', ...plan.go],
+      ['go', 'vet', '-tags=devui', ...packages], ['go', 'test', '-tags=devui', ...packages])
+  }
+  if (plan.web.length) {
+    const bun = ['bun', 'run', '--cwd', 'webui']
+    steps.push([...bun, 'lint:changed'], [...bun, 'typecheck', '--incremental'],
+      [...bun, 'vitest', 'related', '--run', '--passWithNoTests=false', ...plan.related])
+  }
+  return steps
+}
+
+function preview() {
+  const untracked = git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean)
+  const groups = [
+    ['已暂存', diff('--cached')], ['未暂存', diff()],
+    ['未跟踪', untracked.map(path => ({ path, status: 'A', mode: regular(path) ? '100644' : '120000' }))],
+  ]
+  const changes = []
+  for (const [label, entries] of groups) {
+    for (const entry of entries) console.log(label, entry.status, JSON.stringify(entry.path))
+    changes.push(...entries)
+  }
+  if (!changes.length) return console.log('无变更')
+  const plan = planChecks(changes)
+  const files = plan.goTargets
+  if (plan.full) {
+    console.log('全量：make test-tools、前端 test:coverage、Go make cover 及构建检查')
+    for (const reason of new Set(plan.reasons)) console.log('原因：', JSON.stringify(reason))
+  } else if (plan.needsSnapshot) {
+    console.log('增量：', [
+      plan.docs && '受检文档或示例引用的 Go 测试声明',
+      files.length && '普通 Go 包', plan.web.length && '前端测试或已匹配的源码',
+    ].filter(Boolean).join('、'))
+  } else {
+    return console.log('仅文档：提交时只检查暂存差异')
+  }
+  const deleted = changes.some(c => c.status === 'D' && files.includes(c.path))
+  const scope = files.every(file => file.endsWith('_test.go')) ? '所在包' : '所在包及反向依赖'
+  const packages = [deleted ? './...' : `<${scope}，执行时由 go list 解析>`]
+  for (const step of commands(plan, packages)) console.log(...step)
+  if (!deleted && plan.race.length) console.log('敏感 Go 文件无法定位时改跑全仓 -race')
+  else if (!plan.full && files.length) console.log('Go 文件无法定位时改跑 make ci')
+}
+
+function check() {
+  const tree = git('write-tree').trim()
+  const changes = diff('--cached')
   if (!changes.length) throw new Error('没有暂存变更')
   try { git('diff', '--cached', '--check') } catch {
     throw new Error('暂存差异检查失败，请在本地查看 git diff --cached --check')
@@ -101,64 +229,42 @@ function check() {
       || /^\+.*(?:-----BEGIN [\w ]*PRIVATE KEY-----|sk-[\w-]{24,}|gh[pousr]_[\w]{30,}|github_pat_[\w]{30,}|AKIA[A-Z0-9]{16})/m.test(patch)) {
     throw new Error('暂存内容疑似包含凭据，请人工核查（不打印原文）')
   }
-  const plan = select(changes)
-  const code = plan.full || plan.go.length || plan.web.length
+  const plan = planChecks(changes)
   function verifySnapshot() {
     if (tree !== git('write-tree').trim()) throw new Error('检查期间暂存内容已改变，请重新检查')
-    if (!code) return
+    if (!plan.needsSnapshot) return
     const dirty = git('diff', '--name-only', '-z') + git('ls-files', '--others', '--exclude-standard', '-z')
-    if (dirty.split('\0').some(path => path && !docs(path))) {
-      throw new Error('工作区有未暂存代码，请隔离后检查，不能用工作区结果代替暂存版本')
+    if (dirty.split('\0').some(path => path && !ordinaryMarkdown(path))) {
+      throw new Error('工作区有未暂存或未跟踪的检查输入，请隔离后检查，不能用工作区结果代替暂存版本')
     }
   }
   verifySnapshot()
   let packages = []
-  if (plan.race.length || (!plan.full && plan.go.length)) {
+  if (plan.goTargets.length) {
     const format = '{{.Dir}}|{{.ImportPath}}|' +
       '{{join .GoFiles " "}} {{join .CgoFiles " "}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}|' +
       '{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}'
-    const files = plan.race.length ? plan.race : plan.go
-    packages = affected(files, output('go', 'list', '-tags=devui', '-f', format, './...'))
-    if (!packages.length) plan.full = true
-  }
-  // Explicitly include sibling tests: static import tracing misses file reads and mocks.
-  const related = new Set(plan.web)
-  // This suite scans src/ via fs, outside Vitest's import graph.
-  if (plan.web.length) related.add('src/lib/design-tokens.test.ts')
-  for (const file of plan.web) {
-    if (/\.(test|spec)\.tsx?$/.test(file)) continue
-    const tests = ['test.ts', 'test.tsx', 'spec.ts', 'spec.tsx']
-      .map(ext => file.replace(/tsx?$/, ext))
-      .filter(test => existsSync('webui/' + test))
-    if (!tests.length) plan.full = true
-    for (const test of tests) related.add(test)
+    packages = affected(plan.goTargets, output('go', 'list', '-tags=devui', '-f', format, './...'))
+    if (!packages.length) plan.reasons.push('Go 文件无法定位')
   }
   if (plan.full || plan.web.length) prepareWeb()
-  if (plan.race.length) {
-    // A deleted package or an excluded file cannot be mapped to the current graph.
-    run('go', 'test', '-race', '-tags=devui', ...(packages.length ? packages : ['./...']))
-  }
-  if (plan.full) {
-    run('make', 'ci')
-  } else {
-    if (plan.go.length) {
-      const bad = output('gofmt', '-l', ...plan.go)
+  for (const [cmd, ...args] of commands(plan, packages.length ? packages : ['./...'])) {
+    if (cmd === 'gofmt') {
+      const bad = output(cmd, ...args)
       if (bad) throw new Error(`需要 gofmt：\n${bad}`)
-      run('go', 'vet', '-tags=devui', ...packages)
-      run('go', 'test', '-tags=devui', ...packages)
-    }
-    if (plan.web.length) {
-      run('bun', 'run', '--cwd', 'webui', 'lint:changed')
-      run('bun', 'run', '--cwd', 'webui', 'typecheck', '--incremental')
-      run('bun', 'run', '--cwd', 'webui', 'vitest', 'related', '--run', '--passWithNoTests=false', ...related)
+    } else {
+      run(cmd, ...args)
     }
   }
   verifySnapshot()
   console.log('commit-check OK:', tree)
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { check() } catch (err) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    if (process.argv[2] === '--plan') preview()
+    else check()
+  } catch (err) {
     console.error(err.message)
     process.exitCode = 1
   }

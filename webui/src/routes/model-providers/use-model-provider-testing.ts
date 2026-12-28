@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchEventSource } from "@microsoft/fetch-event-source";
 import i18n from "@/i18n";
 import {
@@ -9,7 +9,7 @@ import {
 } from "@/lib/api";
 import { redirectToLogin } from "@/lib/login-return";
 
-type TestResultState = Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
+type ConnectivityState = { loading: boolean; result: ConnectivityTestResult | null };
 
 type ReactTestState = {
   loading: boolean;
@@ -25,88 +25,72 @@ const defaultReactTestState: ReactTestState = {
   error: null,
 };
 
-export const useModelProviderTesting = () => {
-  const [testResults, setTestResults] = useState<TestResultState>({});
-  const [testDialogOpen, setTestDialogOpen] = useState(false);
+export const useModelProviderTesting = (modelId: number | null = null) => {
+  const [connectivity, setConnectivity] = useState<ConnectivityState>();
   const [selectedTestId, setSelectedTestId] = useState<number | null>(null);
   const [testType, setTestType] = useState<"connectivity" | "react">("connectivity");
   const [reactTestResult, setReactTestResult] = useState<ReactTestState>(defaultReactTestState);
   const currentControllerRef = useRef<AbortController | null>(null);
   const connectivitySeqRef = useRef(0);
-  const reactSeqRef = useRef(0);
 
-  const openTestDialog = (id: number) => {
+  const invalidate = useCallback(() => {
+    connectivitySeqRef.current += 1;
     currentControllerRef.current?.abort();
     currentControllerRef.current = null;
-    connectivitySeqRef.current += 1;
-    reactSeqRef.current += 1;
-    // 重新打开时清掉该提供商上一次的成功/失败，旧的在途请求也不再写回。
-    setTestResults((prev) => {
-      if (!(id in prev)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
+  }, []);
+
+  useEffect(() => {
+    setSelectedTestId(null);
+    return invalidate;
+  }, [modelId, invalidate]);
+
+  const openTestDialog = (id: number) => {
+    invalidate();
+    setConnectivity(undefined);
     setSelectedTestId(id);
     setTestType("connectivity");
-    setTestDialogOpen(true);
+
     setReactTestResult(defaultReactTestState);
   };
 
   const closeTestDialog = () => {
-    currentControllerRef.current?.abort();
-    currentControllerRef.current = null;
-    connectivitySeqRef.current += 1;
-    reactSeqRef.current += 1;
-    setTestDialogOpen(false);
+    invalidate();
+    setSelectedTestId(null);
   };
 
   const handleConnectivityTest = async (id: number) => {
     const seq = ++connectivitySeqRef.current;
+    setConnectivity({ loading: true, result: null });
     try {
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: true, result: null },
-      }));
-
       const result = await testModelProvider(id);
-      if (seq !== connectivitySeqRef.current) return result;
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: false, result },
-      }));
-      return result;
+      if (seq === connectivitySeqRef.current) setConnectivity({ loading: false, result });
     } catch (err) {
-      const failure = { error: `测试失败${err}` };
-      if (seq !== connectivitySeqRef.current) return failure;
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { loading: false, result: failure },
-      }));
+      if (seq !== connectivitySeqRef.current) return;
+      const error = err instanceof Error ? err.message : String(err);
+      const result = { error: i18n.t("models:test_dialog.test_failed_prefix", { error }) };
+      setConnectivity({ loading: false, result });
       console.error(err);
-      return failure;
     }
   };
 
   const handleReactTest = async (id: number) => {
     currentControllerRef.current?.abort();
-    const seq = ++reactSeqRef.current;
+    const controller = new AbortController();
+    currentControllerRef.current = controller;
+    const { signal } = controller;
     setReactTestResult({
       ...defaultReactTestState,
       loading: true,
     });
 
     try {
-      const controller = new AbortController();
-      currentControllerRef.current = controller;
-
       await fetchEventSource(`/api/test/react/${id}`, {
         method: "GET",
         headers: adminAuthHeaders(),
         redirect: "error",
-        signal: controller.signal,
+        signal,
         async onopen(response) {
-          if (seq !== reactSeqRef.current) return;
+          if (signal.aborted) return;
           const fail = (message: string) => {
             setReactTestResult((prev) => ({
               ...prev,
@@ -138,64 +122,34 @@ export const useModelProviderTesting = () => {
           }
         },
         onmessage(event) {
-          if (seq !== reactSeqRef.current) return;
-          setReactTestResult((prev) => {
-            if (event.event === "start") {
-              return {
-                ...prev,
-                messages: `${prev.messages}[开始测试] ${event.data}\n`,
-              };
-            }
-            if (event.event === "toolcall") {
-              return {
-                ...prev,
-                messages: `${prev.messages}\n[调用工具] ${event.data}\n`,
-              };
-            }
-            if (event.event === "toolres") {
-              return {
-                ...prev,
-                messages: `${prev.messages}\n[工具输出] ${event.data}\n`,
-              };
-            }
-            if (event.event === "message") {
-              if (event.data.trim()) {
-                return {
-                  ...prev,
-                  messages: `${prev.messages}${event.data}`,
-                };
-              }
-            }
-            if (event.event === "error") {
-              return {
-                ...prev,
-                success: false,
-                messages: `${prev.messages}\n[错误] ${event.data}\n`,
-              };
-            }
-            if (event.event === "success") {
-              return {
-                ...prev,
-                success: true,
-                messages: `${prev.messages}\n[成功] ${event.data}`,
-              };
-            }
-            return prev;
-          });
+          if (signal.aborted) return;
+          const { event: kind, data } = event;
+          if (kind === "message") {
+            if (data.trim()) setReactTestResult(prev => ({ ...prev, messages: prev.messages + data }));
+            return;
+          }
+          if (kind !== "start" && kind !== "toolcall" && kind !== "toolres" && kind !== "error" && kind !== "success") return;
+          const label = i18n.t(`models:test_dialog.${kind}`);
+          const line = `${kind === "start" ? "" : "\n"}[${label}] ${data}${kind === "success" ? "" : "\n"}`;
+          setReactTestResult(prev => ({
+            ...prev,
+            success: kind === "success" || kind === "error" ? kind === "success" : prev.success,
+            messages: prev.messages + line,
+          }));
         },
         onclose() {
-          if (seq !== reactSeqRef.current) return;
+          if (signal.aborted) return;
           setReactTestResult((prev) => ({
             ...prev,
             loading: false,
           }));
         },
         onerror(err) {
-          if (seq === reactSeqRef.current) {
+          if (!signal.aborted) {
             setReactTestResult((prev) => ({
               ...prev,
               loading: false,
-              error: err.message || "测试过程中发生错误",
+              error: err.message || i18n.t("models:test_dialog.test_failed"),
               success: false,
             }));
           }
@@ -203,11 +157,11 @@ export const useModelProviderTesting = () => {
         },
       });
     } catch (err) {
-      if (seq !== reactSeqRef.current) return;
+      if (signal.aborted) return;
       setReactTestResult((prev) => ({
         ...prev,
         loading: false,
-        error: prev.error ?? "测试失败",
+        error: prev.error ?? i18n.t("models:test_dialog.test_failed"),
         success: false,
       }));
       console.error(err);
@@ -226,9 +180,7 @@ export const useModelProviderTesting = () => {
   };
 
   return {
-    testResults,
-    testDialogOpen,
-    setTestDialogOpen,
+    connectivity,
     selectedTestId,
     testType,
     setTestType,

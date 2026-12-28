@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
 import {
   Dialog,
   DialogContent,
@@ -11,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { ConnectivityTestResult } from "@/lib/api";
+import type { useModelProviderTesting } from "./use-model-provider-testing";
 
 type TestType = "connectivity" | "react";
 
@@ -36,36 +37,15 @@ function TestingIndicator({ label }: { label: string }) {
 }
 
 type ModelProviderTestDialogProps = {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onClose: () => void;
-  testType: TestType;
-  setTestType: (type: TestType) => void;
-  selectedTestId: number | null;
+  testing: ReturnType<typeof useModelProviderTesting>;
   supportsReactTest: boolean;
-  testResults: Record<number, { loading: boolean; result: ConnectivityTestResult | null }>;
-  reactTestResult: {
-    loading: boolean;
-    messages: string;
-    success: boolean | null;
-    error: string | null;
-  };
-  executeTest: () => Promise<void>;
 };
 
-export function ModelProviderTestDialog({
-  open,
-  onOpenChange,
-  onClose,
-  testType,
-  setTestType,
-  selectedTestId,
-  supportsReactTest,
-  testResults,
-  reactTestResult,
-  executeTest,
-}: ModelProviderTestDialogProps) {
+export function ModelProviderTestDialog({ testing, supportsReactTest }: ModelProviderTestDialogProps) {
+  const { closeTestDialog, testType, setTestType, selectedTestId, connectivity, reactTestResult, executeTest } = testing;
+  const loading = testType === "connectivity" ? connectivity?.loading : reactTestResult.loading;
   const { t } = useTranslation('models');
+  const returnFocus = useDialogReturnFocus();
 
   const formatErrorText = (error: unknown) => {
     if (!error) return "";
@@ -82,8 +62,8 @@ export function ModelProviderTestDialog({
     }
   };
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto sm:max-w-2xl">
+    <Dialog open={selectedTestId !== null} onOpenChange={open => !open && closeTestDialog()}>
+      <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto sm:max-w-2xl">
         <DialogHeader className="shrink-0">
           <DialogTitle>{t('test_dialog.title')}</DialogTitle>
           <DialogDescription>
@@ -110,21 +90,21 @@ export function ModelProviderTestDialog({
 
         {testType === "connectivity" && (
           <div className="min-h-12 min-w-0 overflow-y-auto [overflow-wrap:anywhere]">
-            {selectedTestId && testResults[selectedTestId]?.loading ? (
+            {connectivity?.loading ? (
               <TestingIndicator label={t('test_dialog.testing')} />
-            ) : selectedTestId && testResults[selectedTestId] ? (
-              testResults[selectedTestId].result?.error ? (
+            ) : connectivity ? (
+              connectivity.result?.error ? (
                 <div className="inset-surface rounded-md border border-destructive/40 bg-destructive/10 p-3">
                   <p className="text-xs text-destructive uppercase tracking-wide mb-1">{t('test_dialog.error_title')}</p>
                   <div className="text-destructive whitespace-pre-wrap break-all text-sm max-w-full">
-                    {formatErrorText(testResults[selectedTestId].result?.error)}
+                    {formatErrorText(connectivity.result.error)}
                   </div>
                 </div>
               ) : (
                 <div className="inset-surface rounded-md border border-status-good/40 bg-status-good/5 p-3 text-status-good-ink">
                   <p>{t('test_dialog.test_success')}</p>
-                  {testResults[selectedTestId].result?.message && (
-                    <p className="mt-1.5 whitespace-pre-wrap">{testResults[selectedTestId].result.message}</p>
+                  {connectivity.result?.message && (
+                    <p className="mt-1.5 whitespace-pre-wrap">{connectivity.result.message}</p>
                   )}
                 </div>
               )
@@ -173,18 +153,11 @@ export function ModelProviderTestDialog({
         )}
 
         <DialogFooter className="shrink-0">
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={closeTestDialog}>
             {t('test_dialog.close')}
           </Button>
-          <Button
-            onClick={executeTest}
-            disabled={testType === "connectivity"
-              ? (selectedTestId ? testResults[selectedTestId]?.loading : false)
-              : reactTestResult.loading}
-          >
-            {testType === "connectivity"
-              ? (selectedTestId && testResults[selectedTestId]?.loading ? t('test_dialog.testing') : t('test_dialog.execute'))
-              : (reactTestResult.loading ? t('test_dialog.testing') : t('test_dialog.execute'))}
+          <Button onClick={executeTest} disabled={loading}>
+            {loading ? t('test_dialog.testing') : t('test_dialog.execute')}
           </Button>
         </DialogFooter>
       </DialogContent>

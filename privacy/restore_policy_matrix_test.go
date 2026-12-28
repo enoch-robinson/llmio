@@ -67,22 +67,10 @@ func matrixStreamFields(t *testing.T, plan *Plan, content string, args [3]string
 		}
 	}
 	in.WriteString(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n")
-	var out bytes.Buffer
-	stream := plan.Stream(&out)
-	if _, err := stream.Write([]byte(in.String())); err != nil {
-		t.Fatalf("stream write: %v", err)
-	}
-	if err := stream.Finish(); err != nil {
-		t.Fatalf("stream finish: %v", err)
-	}
+	out := terminalStream(t, plan, in.String())
 	var gotContent strings.Builder
 	var gotArgs [3]strings.Builder
-	for line := range strings.SplitSeq(out.String(), "\n") {
-		payload, ok := strings.CutPrefix(line, "data: ")
-		if !ok || payload == "[DONE]" {
-			continue
-		}
-		root := gjson.Parse(payload)
+	for _, root := range sseFrames(t, out) {
 		gotContent.WriteString(root.Get("choices.0.delta.content").Str)
 		root.Get("choices.0.delta.tool_calls").ForEach(func(_, call gjson.Result) bool {
 			gotArgs[int(call.Get("index").Int())].WriteString(call.Get("function.arguments").Str)
@@ -90,6 +78,31 @@ func matrixStreamFields(t *testing.T, plan *Plan, content string, args [3]string
 		})
 	}
 	return gotContent.String(), [3]string{gotArgs[0].String(), gotArgs[1].String(), gotArgs[2].String()}
+}
+
+type matrixResult struct {
+	content           string
+	args              [3]string
+	restored, missing int
+}
+
+func checkMatrixResponse(t *testing.T, plan *Plan, content string, args [3]string, want matrixResult) {
+	t.Helper()
+	for _, path := range []string{"ordinary", "stream"} {
+		plan.Restored, plan.Missing = 0, 0
+		var got matrixResult
+		if path == "ordinary" {
+			body, err := plan.Restore(matrixBody(content, args))
+			requireNoError(t, err)
+			got.content, got.args = matrixFields(t, body)
+		} else {
+			got.content, got.args = matrixStreamFields(t, plan, content, args)
+		}
+		got.restored, got.missing = plan.Restored, plan.Missing
+		if got != want {
+			t.Fatalf("%s: got %+v, want %+v", path, got, want)
+		}
+	}
 }
 
 func TestRestorePolicyMatrixOrderAndIntersections(t *testing.T) {
@@ -135,7 +148,7 @@ func TestRestorePolicyMatrixOrderAndIntersections(t *testing.T) {
 				if bytes.Contains(masked, []byte(matrixEmail)) || bytes.Contains(masked, []byte(matrixMixedKey)) {
 					t.Fatalf("order %v: request not masked: %s", order, masked)
 				}
-				emailTag, mixedTag := plan.known[matrixEmail], plan.known[matrixMixedKey]
+				emailTag, mixedTag := plan.copies[matrixEmail].tag, plan.copies[matrixMixedKey].tag
 				if emailTag == "" || mixedTag == "" || emailTag == mixedTag || plan.values[mixedTag].Kind != "MIXED" {
 					t.Fatalf("order %v: tags %q %q kind %q", order, emailTag, mixedTag, plan.values[mixedTag].Kind)
 				}
@@ -145,23 +158,18 @@ func TestRestorePolicyMatrixOrderAndIntersections(t *testing.T) {
 					matrixArg(mixedTag),
 					matrixArg("before " + emailTag + " after"),
 				}
-				wantContent, wantArgs := rawContent, rawArgs
+				want := matrixResult{content: rawContent, args: rawArgs}
 				if tc.text {
-					wantContent = "Hello " + matrixEmail + " and " + matrixMixedKey + "!"
+					want.content = "Hello " + matrixEmail + " and " + matrixMixedKey + "!"
+					want.restored += 2
 				}
 				if tc.tool {
-					wantArgs[0] = fmt.Sprintf(`{"address":%q,"other":%q}`, matrixEmail, emailTag)
+					want.args[0] = fmt.Sprintf(`{"address":%q,"other":%q}`, matrixEmail, emailTag)
+					want.restored++
 				}
-				restored, err := plan.Restore(matrixBody(rawContent, rawArgs))
-				if err != nil {
-					t.Fatalf("order %v: restore: %v", order, err)
-				}
-				if content, args := matrixFields(t, restored); content != wantContent || args != wantArgs {
-					t.Fatalf("order %v ordinary: content=%q args=%v, want %q %v", order, content, args, wantContent, wantArgs)
-				}
-				if content, args := matrixStreamFields(t, plan, rawContent, rawArgs); content != wantContent || args != wantArgs {
-					t.Fatalf("order %v stream: content=%q args=%v, want %q %v", order, content, args, wantContent, wantArgs)
-				}
+				t.Run(fmt.Sprint(order), func(t *testing.T) {
+					checkMatrixResponse(t, plan, rawContent, rawArgs, want)
+				})
 			}
 		})
 	}
@@ -173,7 +181,7 @@ func TestRestoreUnknownAndStaleTags(t *testing.T) {
 	plan := engineFor(t, cfg).Match(1, "m")
 	const keep, stale = "matrix.keep@example.org", "matrix.expired@example.org"
 	inspect(t, plan, fmt.Sprintf(`{"content":%q}`, keep+" "+stale))
-	keepTag, staleTag := plan.known[keep], plan.known[stale]
+	keepTag, staleTag := plan.copies[keep].tag, plan.copies[stale].tag
 	if keepTag == "" || staleTag == "" || keepTag == staleTag {
 		t.Fatalf("tags %q %q", keepTag, staleTag)
 	}
@@ -187,16 +195,7 @@ func TestRestoreUnknownAndStaleTags(t *testing.T) {
 	wantContent := fmt.Sprintf("keep %s, expired %s, unknown %s!", keep, staleTag, unknown)
 	rawArgs := [3]string{matrixArg(keepTag), matrixArg(staleTag), matrixArg(unknown)}
 	wantArgs := [3]string{matrixArg(keep), matrixArg(staleTag), matrixArg(unknown)}
-	plan.Restored, plan.Missing = 0, 0
-	restored, err := plan.Restore(matrixBody(rawContent, rawArgs))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if content, args := matrixFields(t, restored); content != wantContent || args != wantArgs || plan.Restored != 2 || plan.Missing != 2 {
-		t.Fatalf("ordinary: content=%q args=%v restored=%d missing=%d", content, args, plan.Restored, plan.Missing)
-	}
-	plan.Restored, plan.Missing = 0, 0
-	if content, args := matrixStreamFields(t, plan, rawContent, rawArgs); content != wantContent || args != wantArgs || plan.Restored != 2 || plan.Missing != 2 {
-		t.Fatalf("stream: content=%q args=%v restored=%d missing=%d", content, args, plan.Restored, plan.Missing)
-	}
+	checkMatrixResponse(t, plan, rawContent, rawArgs, matrixResult{
+		content: wantContent, args: wantArgs, restored: 2, missing: 2,
+	})
 }

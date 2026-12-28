@@ -17,12 +17,13 @@ type parsedCredentialHit struct {
 func checkParsedCredentials(t *testing.T, text, key string, want ...parsedCredentialHit) {
 	t.Helper()
 	var got []parsedCredentialHit
-	parseCredentials(text, key, func(kind, rule string, start, end int) {
+	parser := credentialParser{emit: func(kind, rule string, start, end int) {
 		if start < 0 || end <= start || end > len(text) {
 			t.Fatalf("invalid span [%d,%d)", start, end)
 		}
 		got = append(got, parsedCredentialHit{kind, rule, text[start:end]})
-	})
+	}}
+	parser.credentials(text, key)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%q key=%q: got %v, want %v", text, key, got, want)
 	}

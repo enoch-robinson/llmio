@@ -2,11 +2,8 @@ package handler
 
 import (
 	"net/http"
-	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,8 +11,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -30,15 +25,12 @@ import (
 
 func setupLogsHandlerDB(t *testing.T) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "logs-handler.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	// GetRequestLogs 查完日志还会按 auth_key_id 取一次密钥名，因此这张表也得建
-	if err := db.AutoMigrate(&models.ChatLog{}, &models.AuthKey{}); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
+	setupLogsHandlerDBWithMode(t, syntheticSQLite)
+}
+
+func setupLogsHandlerDBWithMode(t *testing.T, mode testDBMode) {
+	t.Helper()
+	setupHandlerDBWithMode(t, mode, &models.ChatLog{}, &models.AuthKey{})
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	seed := []models.ChatLog{
 		{ID: 1, CreatedAt: base, Name: "alpha", ProviderName: "p1", ProviderModel: "gpt-4o", Status: "success", Style: "openai", AuthKeyID: 1, TraceID: "t-1", UserAgent: "ua-1", SessionID: "sess-1"},
@@ -50,64 +42,64 @@ func setupLogsHandlerDB(t *testing.T) {
 		// 假的 TraceID 里带逗号：用来验证请求标识不会被当成多值拆开
 		{ID: 5, CreatedAt: base.Add(4 * time.Minute), Name: "delta", ProviderName: "p4", ProviderModel: "claude-3.5", Status: "success", Style: "openai", AuthKeyID: 0, TraceID: "a,b", UserAgent: "ua-1,ua-2", SessionID: "sess-3"},
 	}
-	if err := db.Create(&seed).Error; err != nil {
-		t.Fatalf("seed logs: %v", err)
-	}
-	prev := models.DB
-	models.DB = db
-	t.Cleanup(func() {
-		models.DB = prev
-		// 先关连接再让 t.TempDir 清理（Windows 上文件被占用会导致清理失败）
-		flushAsyncLogs(t)
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	requireNoError(t, models.DB.Create(&seed).Error)
 }
 
-// queryLogIDs 跑一次列表接口，返回命中的日志 ID（升序）与业务码。
-func queryLogIDs(t *testing.T, rawQuery string) ([]uint, int) {
-	t.Helper()
-	ids, _, code := queryLogPage(t, rawQuery)
-	return ids, code
+type logPage struct {
+	Rows []struct {
+		ID      uint   `json:"ID"`
+		Status  string `json:"Status"`
+		KeyName string `json:"key_name"`
+	} `json:"data"`
+	Total         int64 `json:"total"`
+	Pages         int64 `json:"pages"`
+	InflightTotal int   `json:"inflight_total"`
 }
 
-// queryLogPage 跑一次列表接口，返回命中的日志 ID（升序）、总数与业务码。
-func queryLogPage(t *testing.T, rawQuery string) ([]uint, int64, int) {
+func queryLogPage(t *testing.T, query string) logPage {
 	t.Helper()
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?"+rawQuery, nil)
+	var page logPage
+	checkAPI(t, GetRequestLogs, http.MethodGet, "/api/logs?"+query, nil, http.StatusOK, &page)
+	return page
+}
 
-	GetRequestLogs(c)
-
-	var env struct {
-		Code int `json:"code"`
-		Data struct {
-			Data []struct {
-				ID uint `json:"ID"`
-			} `json:"data"`
-			Total int64 `json:"total"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	ids := make([]uint, 0, len(env.Data.Data))
-	for _, row := range env.Data.Data {
-		ids = append(ids, row.ID)
+func checkLogIDs(t *testing.T, query string, want []uint, total int64) {
+	t.Helper()
+	page := queryLogPage(t, query)
+	ids := make([]uint, len(page.Rows))
+	for i, row := range page.Rows {
+		ids[i] = row.ID
 	}
 	slices.Sort(ids)
-	return ids, env.Data.Total, env.Code
+	checkHandlerValue(t, "日志 ID", ids, want)
+	checkHandlerValue(t, "历史 total", page.Total, total)
+}
+
+type logFilterCase struct {
+	name  string
+	query string
+	want  []uint
+}
+
+func runLogFilters(t *testing.T, tests []logFilterCase) {
+	t.Helper()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkLogIDs(t, tt.query, tt.want, int64(len(tt.want)))
+		})
+	}
+}
+
+func beginInflightLog(t *testing.T, id uint, log models.ChatLog) {
+	t.Helper()
+	requireNoError(t, service.BeginLogAt(id, log))
+	t.Cleanup(func() { service.AbandonLog(id) })
 }
 
 func TestCleanLogsRetention(t *testing.T) {
-	setupLogsHandlerDB(t)
-	if err := models.DB.AutoMigrate(&models.ChatIO{}, &models.LogCleanupRecord{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := models.DB.Exec("INSERT INTO chat_ios (log_id) SELECT id FROM chat_logs").Error; err != nil {
-		t.Fatal(err)
-	}
+	setupLogsHandlerDBWithMode(t, defaultSQLite)
+	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}, &models.LogCleanupRecord{}))
+	requireNoError(t, models.DB.Exec("INSERT INTO chat_ios (log_id) SELECT id FROM chat_logs").Error)
 	for _, tc := range []struct {
 		body    string
 		code    int
@@ -118,20 +110,10 @@ func TestCleanLogsRetention(t *testing.T) {
 		{`{"type":"count","value":3}`, 200, []uint{3, 4, 5}},
 		{`{"type":"count","value":1}`, 200, []uint{5}},
 	} {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodPost, "/api/logs/cleanup", strings.NewReader(tc.body))
-		CleanLogs(c)
-		var env struct{ Code int }
-		decodeEnvelope(t, w, &env)
-		if env.Code != tc.code {
-			t.Errorf("%s: code=%d, want %d", tc.body, env.Code, tc.code)
-		}
+		checkAPI(t, CleanLogs, http.MethodPost, "/api/logs/cleanup", []byte(tc.body), tc.code, nil)
 		for table, column := range map[string]string{"chat_logs": "id", "chat_ios": "log_id"} {
 			var ids []uint
-			if err := models.DB.Table(table).Order(column).Pluck(column, &ids).Error; err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, models.DB.Table(table).Order(column).Pluck(column, &ids).Error)
 			if !slices.Equal(ids, tc.wantIDs) {
 				t.Fatalf("%s: %s=%v, want %v", tc.body, table, ids, tc.wantIDs)
 			}
@@ -142,11 +124,7 @@ func TestCleanLogsRetention(t *testing.T) {
 func TestGetRequestLogsFilters(t *testing.T) {
 	setupLogsHandlerDB(t)
 
-	tests := []struct {
-		name  string
-		query string
-		want  []uint
-	}{
+	runLogFilters(t, []logFilterCase{
 		{name: "不带筛选时全给", query: "", want: []uint{1, 2, 3, 4, 5}},
 
 		// 单值仍然按精确匹配走：旧调用方（与旧链接）的语义不该变
@@ -179,57 +157,26 @@ func TestGetRequestLogsFilters(t *testing.T) {
 		// 请求标识不拆：这一串里真有一条 TraceID 就叫 "a,b"
 		{name: "trace_id 整串匹配不被拆开", query: "trace_id=a%2Cb", want: []uint{5}},
 		{name: "id 仍按单值匹配", query: "id=4", want: []uint{4}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ids, code := queryLogIDs(t, tt.query)
-			if code != 200 {
-				t.Fatalf("业务码应为 200，实得 %d", code)
-			}
-			if !slices.Equal(ids, tt.want) {
-				t.Fatalf("命中的 ID 应为 %v，实得 %v", tt.want, ids)
-			}
-		})
-	}
+	})
 }
 
 func TestGetRequestLogsUAFilter(t *testing.T) {
 	setupLogsHandlerDB(t)
 
-	tests := []struct {
-		name  string
-		query string
-		want  []uint
-	}{
+	runLogFilters(t, []logFilterCase{
 		// 精确匹配：ua-1 不能把 ua-1-pro 带进来
 		{name: "单值 UA 精确命中", query: "ua=ua-1", want: []uint{1}},
 		// 日志里的第 5 行 UA 本身是 "ua-1,ua-2"，不能被拆分后的取值命中
 		{name: "UA 多值取并集", query: "ua=ua-1,ua-2", want: []uint{1, 3}},
 		{name: "空 UA 等于没筛", query: "ua=", want: []uint{1, 2, 3, 4, 5}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ids, code := queryLogIDs(t, tt.query)
-			if code != 200 {
-				t.Fatalf("业务码应为 200，实得 %d", code)
-			}
-			if !slices.Equal(ids, tt.want) {
-				t.Fatalf("命中的 ID 应为 %v，实得 %v", tt.want, ids)
-			}
-		})
-	}
+	})
 }
 
 func TestGetRequestLogsTimeWindow(t *testing.T) {
 	setupLogsHandlerDB(t)
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	tests := []struct {
-		name  string
-		query string
-		want  []uint
-	}{
+	runLogFilters(t, []logFilterCase{
 		// from 含边界、to 不含边界：[base+1m, base+3m) 命中 2、3
 		{name: "半开区间", query: "from=" + unixSeconds(base.Add(time.Minute)) + "&to=" + unixSeconds(base.Add(3*time.Minute)), want: []uint{2, 3}},
 		{name: "只给 from", query: "from=" + unixSeconds(base.Add(time.Minute)), want: []uint{2, 3, 4, 5}},
@@ -237,18 +184,7 @@ func TestGetRequestLogsTimeWindow(t *testing.T) {
 		{name: "边界时刻 to 被排除", query: "to=" + unixSeconds(base.Add(time.Minute)), want: []uint{1}},
 		{name: "边界时刻 from 被包含", query: "from=" + unixSeconds(base.Add(time.Minute)), want: []uint{2, 3, 4, 5}},
 		{name: "不传时间窗仍然无条件", query: "", want: []uint{1, 2, 3, 4, 5}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ids, code := queryLogIDs(t, tt.query)
-			if code != 200 {
-				t.Fatalf("业务码应为 200，实得 %d", code)
-			}
-			if !slices.Equal(ids, tt.want) {
-				t.Fatalf("命中的 ID 应为 %v，实得 %v", tt.want, ids)
-			}
-		})
-	}
+	})
 }
 
 func TestGetRequestLogsInvalidTimeWindow(t *testing.T) {
@@ -267,10 +203,7 @@ func TestGetRequestLogsInvalidTimeWindow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, code := queryLogIDs(t, tt.query)
-			if code != http.StatusBadRequest {
-				t.Fatalf("应返回业务码 400，实得 %d", code)
-			}
+			checkAPI(t, GetRequestLogs, http.MethodGet, "/api/logs?"+tt.query, nil, http.StatusBadRequest, nil)
 		})
 	}
 }
@@ -284,10 +217,7 @@ func TestGetRequestLogsInvalidAuthKeyID(t *testing.T) {
 
 	// 密钥 id 是整型列：把 "abc" 当成字符串塞进 IN 会静默变成"查不到"，
 	// 用户看到空列表而不知道自己的筛选值不合法。
-	_, code := queryLogIDs(t, "auth_key_id=abc")
-	if code != http.StatusBadRequest {
-		t.Fatalf("非法 auth_key_id 应返回业务码 400，实得 %d", code)
-	}
+	checkAPI(t, GetRequestLogs, http.MethodGet, "/api/logs?auth_key_id=abc", nil, http.StatusBadRequest, nil)
 }
 
 func TestGetRequestLogsKeyName(t *testing.T) {
@@ -297,22 +227,17 @@ func TestGetRequestLogsKeyName(t *testing.T) {
 		t.Fatalf("seed auth key: %v", err)
 	}
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?id=1", nil)
-	GetRequestLogs(c)
-
-	var env struct {
-		Data struct {
-			Data []struct {
-				KeyName string `json:"key_name"`
-			} `json:"data"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	if len(env.Data.Data) != 1 || env.Data.Data[0].KeyName != "生产" {
-		t.Fatalf("应带出密钥名，实得 %+v", env.Data.Data)
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"id=1", "生产"},
+		{"id=2", ""},
+		{"id=4", "admin"},
+	} {
+		page := queryLogPage(t, tc.query)
+		checkHandlerValue(t, tc.query, len(page.Rows), 1)
+		checkHandlerValue(t, tc.query, page.Rows[0].KeyName, tc.want)
 	}
 }
 
@@ -323,24 +248,10 @@ func TestGetRequestLogsKeyName(t *testing.T) {
 func TestGetProviderModelList(t *testing.T) {
 	setupLogsHandlerDB(t)
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/provider-models", nil)
-
-	GetProviderModelList(c)
-
-	var env struct {
-		Code int      `json:"code"`
-		Data []string `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Code != http.StatusOK {
-		t.Fatalf("业务码应为 200，实得 %d", env.Code)
-	}
+	var got []string
+	checkAPI(t, GetProviderModelList, http.MethodGet, "/api/provider-models", nil, http.StatusOK, &got)
 	want := []string{"claude-3.5", "gpt-4o", "gpt-4o-mini"}
-	if !slices.Equal(env.Data, want) {
-		t.Fatalf("候选应为 %v（去重、排除空值、字母序），实得 %v", want, env.Data)
-	}
+	checkHandlerValue(t, "候选（去重、排除空值、字母序）", got, want)
 }
 
 // 在途请求还没落库，但必须出现在第一页：它们是最新发生的，也是用户最想看到
@@ -350,144 +261,76 @@ func TestGetRequestLogsIncludesInflightOnFirstPage(t *testing.T) {
 
 	// 333 一定大于夹具里最大的历史 id(5)，模拟"比所有已落库行都新"。
 	const inflightID = 333
-	if err := service.BeginLogAt(inflightID, models.ChatLog{
+	beginInflightLog(t, inflightID, models.ChatLog{
 		Name:         "inflight-model",
 		ProviderName: "p-live",
 		Status:       consts.StatusRunning,
-	}); err != nil {
-		t.Fatalf("BeginLogAt: %v", err)
-	}
-	t.Cleanup(func() { service.AbandonLog(inflightID) })
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=1&page_size=2", nil)
-	GetRequestLogs(c)
-
-	var env struct {
-		Code int `json:"code"`
-		Data struct {
-			Data []struct {
-				ID     uint   `json:"ID"`
-				Status string `json:"Status"`
-			} `json:"data"`
-			Total         int64 `json:"total"`
-			Pages         int64 `json:"pages"`
-			InflightTotal int   `json:"inflight_total"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-
-	if len(env.Data.Data) == 0 {
+	})
+	page := queryLogPage(t, "page=1&page_size=2")
+	if len(page.Rows) == 0 {
 		t.Fatal("第一页为空，在途请求未被并入")
 	}
-	if env.Data.Data[0].ID != inflightID {
-		t.Fatalf("第一行应是 id 最大的在途请求(%d)，实得 %d", inflightID, env.Data.Data[0].ID)
+	if page.Rows[0].ID != inflightID {
+		t.Fatalf("第一行应是 id 最大的在途请求(%d)，实得 %d", inflightID, page.Rows[0].ID)
 	}
-	if env.Data.Data[0].Status != string(consts.StatusRunning) {
-		t.Fatalf("在途行状态 = %q, want running", env.Data.Data[0].Status)
+	if page.Rows[0].Status != string(consts.StatusRunning) {
+		t.Fatalf("在途行状态 = %q, want running", page.Rows[0].Status)
 	}
-	if len(env.Data.Data) != 3 || env.Data.Data[1].ID != 5 || env.Data.Data[2].ID != 4 {
-		t.Fatalf("第一页应包含在途行及完整历史页，实得 %v", env.Data.Data)
+	if len(page.Rows) != 3 || page.Rows[1].ID != 5 || page.Rows[2].ID != 4 {
+		t.Fatalf("第一页应包含在途行及完整历史页，实得 %v", page.Rows)
 	}
-	if env.Data.Total != 5 || env.Data.Pages != 3 || env.Data.InflightTotal != 1 {
-		t.Fatalf("历史分页与在途数量应分开统计，实得 %+v", env.Data)
+	if page.Total != 5 || page.Pages != 3 || page.InflightTotal != 1 {
+		t.Fatalf("历史分页与在途数量应分开统计，实得 %+v", page)
 	}
-	ids, total, _ := queryLogPage(t, "page=2&page_size=2")
-	if !slices.Equal(ids, []uint{2, 3}) || total != 5 {
-		t.Fatalf("翻页后不应漏行或改变总数：%v total=%d", ids, total)
-	}
+	checkLogIDs(t, "page=2&page_size=2", []uint{2, 3}, 5)
 }
 
 func TestGetRequestLogsBoundsInflightPreview(t *testing.T) {
 	setupLogsHandlerDB(t)
 	for i := range common.MaxPageSize + 1 {
-		id := uint(1000 + i)
-		if err := service.BeginLogAt(id, models.ChatLog{}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { service.AbandonLog(id) })
+		beginInflightLog(t, uint(1000+i), models.ChatLog{})
 	}
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page_size=1&status=running", nil)
-	GetRequestLogs(c)
-	var env struct {
-		Data struct {
-			Data          []struct{ ID uint } `json:"data"`
-			InflightTotal int                 `json:"inflight_total"`
-			Total         int64               `json:"total"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-	if env.Data.Total != 0 || env.Data.InflightTotal != common.MaxPageSize+1 ||
-		len(env.Data.Data) != common.MaxPageSize || env.Data.Data[0].ID != 1000+common.MaxPageSize {
-		t.Fatalf("仅预览最新在途行，但保留精确计数：%+v", env.Data)
+	page := queryLogPage(t, "page_size=1&status=running")
+	if page.Total != 0 || page.InflightTotal != common.MaxPageSize+1 ||
+		len(page.Rows) != common.MaxPageSize || page.Rows[0].ID != 1000+common.MaxPageSize {
+		t.Fatalf("仅预览最新在途行，但保留精确计数：%+v", page)
 	}
 }
 
 // 第二页不受在途合并影响：分页仍以持久化行为准，避免翻页时行在页间漂移。
 func TestGetRequestLogsInflightOnlyOnFirstPage(t *testing.T) {
 	setupLogsHandlerDB(t)
-	if err := service.BeginLogAt(333, models.ChatLog{Name: "inflight-model", Status: consts.StatusRunning}); err != nil {
-		t.Fatalf("BeginLogAt: %v", err)
-	}
-	t.Cleanup(func() { service.AbandonLog(333) })
-
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/logs?page=2&page_size=2", nil)
-	GetRequestLogs(c)
-
-	var env struct {
-		Data struct {
-			Data  []struct{ ID uint } `json:"data"`
-			Total int64               `json:"total"`
-		} `json:"data"`
-	}
-	decodeEnvelope(t, w, &env)
-	for _, row := range env.Data.Data {
+	beginInflightLog(t, 333, models.ChatLog{Name: "inflight-model", Status: consts.StatusRunning})
+	page := queryLogPage(t, "page=2&page_size=2")
+	for _, row := range page.Rows {
 		if row.ID == 333 {
 			t.Fatal("在途请求不该出现在第二页")
 		}
 	}
-	if env.Data.Total != 5 {
-		t.Fatalf("第二页 total = %d, want 5（不含在途）", env.Data.Total)
+	if page.Total != 5 {
+		t.Fatalf("第二页 total = %d, want 5（不含在途）", page.Total)
 	}
 }
 
 // 时间窗口查询只取持久化行，口径与 /api/metrics/stats 一致；在途请求不进结果。
 func TestGetRequestLogsTimeWindowExcludesInflight(t *testing.T) {
 	setupLogsHandlerDB(t)
-	const inflightID = 333
-	if err := service.BeginLogAt(inflightID, models.ChatLog{
+	beginInflightLog(t, 333, models.ChatLog{
 		Name:         "u-inflight",
 		ProviderName: "p-live",
 		Status:       consts.StatusRunning,
 		UserAgent:    "ua-1",
 		SessionID:    "sess-1",
-	}); err != nil {
-		t.Fatalf("BeginLogAt: %v", err)
-	}
-	t.Cleanup(func() { service.AbandonLog(inflightID) })
+	})
 
 	// from=0 覆盖所有时间（含在途行的当前时间），仍只能看到持久化行
-	ids, total, code := queryLogPage(t, "page=1&page_size=10&from=0")
-	if code != 200 {
-		t.Fatalf("业务码应为 200，实得 %d", code)
-	}
-	if want := []uint{1, 2, 3, 4, 5}; !slices.Equal(ids, want) {
-		t.Fatalf("时间窗口结果应为 %v，实得 %v", want, ids)
-	}
-	if total != 5 {
-		t.Fatalf("时间窗口 total = %d, want 5（只含持久化行）", total)
-	}
+	checkLogIDs(t, "page=1&page_size=10&from=0", []uint{1, 2, 3, 4, 5}, 5)
 }
 
 func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 	setupLogsHandlerDB(t)
 	const inflightID = 333
-	if err := service.BeginLogAt(inflightID, models.ChatLog{
+	beginInflightLog(t, inflightID, models.ChatLog{
 		Name:          "inflight-model",
 		ProviderName:  "p-live",
 		ProviderModel: "m-live",
@@ -496,10 +339,7 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 		UserAgent:     "ua-live",
 		AuthKeyID:     7,
 		Style:         "live-style",
-	}); err != nil {
-		t.Fatalf("BeginLogAt: %v", err)
-	}
-	t.Cleanup(func() { service.AbandonLog(inflightID) })
+	})
 
 	matchOnlyInflight := []struct {
 		name  string
@@ -518,56 +358,20 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 	}
 	for _, tt := range matchOnlyInflight {
 		t.Run("命中在途/"+tt.name, func(t *testing.T) {
-			ids, total, code := queryLogPage(t, "page=1&page_size=10&"+tt.query)
-			if code != 200 {
-				t.Fatalf("业务码应为 200，实得 %d", code)
-			}
-			if want := []uint{inflightID}; !slices.Equal(ids, want) {
-				t.Fatalf("结果应为 %v，实得 %v", want, ids)
-			}
-			if total != 0 {
-				t.Fatalf("仅命中在途时历史 total = %d, want 0", total)
-			}
+			checkLogIDs(t, "page=1&page_size=10&"+tt.query, []uint{inflightID}, 0)
 		})
 	}
 
-	t.Run("session_id 不匹配时在途被排除", func(t *testing.T) {
-		ids, total, code := queryLogPage(t, "page=1&page_size=10&session_id=sess-1")
-		if code != 200 {
-			t.Fatalf("业务码应为 200，实得 %d", code)
-		}
-		if want := []uint{1, 3}; !slices.Equal(ids, want) {
-			t.Fatalf("结果应为 %v，实得 %v", want, ids)
-		}
-		if total != 2 {
-			t.Fatalf("total = %d, want 2", total)
-		}
-	})
-
-	t.Run("ua 不匹配时在途被排除", func(t *testing.T) {
-		ids, total, code := queryLogPage(t, "page=1&page_size=10&ua=ua-1")
-		if code != 200 {
-			t.Fatalf("业务码应为 200，实得 %d", code)
-		}
-		if want := []uint{1}; !slices.Equal(ids, want) {
-			t.Fatalf("结果应为 %v，实得 %v", want, ids)
-		}
-		if total != 1 {
-			t.Fatalf("total = %d, want 1", total)
-		}
-	})
-
-	// getLogById 用 page_size=1 + id 取单条：在途不能因排在前面而顶掉目标行
-	t.Run("按 id 取单条不会错拿在途", func(t *testing.T) {
-		ids, total, code := queryLogPage(t, "page=1&page_size=1&id=1")
-		if code != 200 {
-			t.Fatalf("业务码应为 200，实得 %d", code)
-		}
-		if want := []uint{1}; !slices.Equal(ids, want) {
-			t.Fatalf("结果应为 %v，实得 %v", want, ids)
-		}
-		if total != 1 {
-			t.Fatalf("total = %d, want 1", total)
-		}
+	runLogFilters(t, []logFilterCase{
+		{name: "session_id 不匹配时在途被排除", query: "page=1&page_size=10&session_id=sess-1", want: []uint{1, 3}},
+		{name: "ua 不匹配时在途被排除", query: "page=1&page_size=10&ua=ua-1", want: []uint{1}},
+		{name: "按 id 取单条不会错拿在途", query: "page=1&page_size=1&id=1", want: []uint{1}},
+		{name: "密钥不匹配时排除在途", query: "auth_key_id=1,2", want: []uint{1, 2, 3}},
+		{name: "状态不匹配时排除在途", query: "status=success", want: []uint{1, 4, 5}},
+		{name: "供应商不匹配时排除在途", query: "provider_name=p1", want: []uint{1, 3}},
+		{name: "上游模型不匹配时排除在途", query: "provider_model=gpt-4o", want: []uint{1, 3}},
+		{name: "请求名不匹配时排除在途", query: "name=alpha", want: []uint{1, 3}},
+		{name: "协议不匹配时排除在途", query: "style=anthropic", want: []uint{3}},
+		{name: "trace_id 不匹配时排除在途", query: "trace_id=a%2Cb", want: []uint{5}},
 	})
 }

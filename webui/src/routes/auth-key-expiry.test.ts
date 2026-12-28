@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest"
 
 import { formatExpiryMoment, localEndOfDayIso } from "@/routes/auth-key-expiry"

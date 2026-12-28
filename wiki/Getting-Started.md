@@ -1,79 +1,22 @@
 # 快速开始
 
-本页从一台空机器开始，完成以下步骤：
-
-1. 启动 LLMIO。
-2. 登录控制台。
-3. 添加一个提供商。
-4. 添加一个模型。
-5. 把模型关联到提供商。
-6. 创建访问密钥。
-7. 发送第一次请求。
-8. 在控制台查看记录。
-
-示例使用 Docker Compose。其他部署方式见[部署](Deployment)。
+用 Docker Compose 启动网关，配置一个 OpenAI Chat Completions 上游，用独立密钥[发送第一次请求](#7-发送第一次请求)并核对日志。已有实例可从[登录控制台](#2-登录控制台)开始。
 
 ## 准备条件
 
-- 一台可以运行 Docker 的机器。
-- 一个可用的上游 API Key。
-- 一个用于登录控制台的令牌。下文用 `<TOKEN>` 表示。
+- 支持 OCI Zstd 镜像的 Docker 和 Compose。
+- 上游 API 根地址、API Key 和该账号可调用的模型 ID。
+- 足够长的随机管理员令牌 `TOKEN`，与上游密钥和客户端密钥分开保管。留空会关闭管理和推理鉴权。
 
 ## 1. 启动服务
 
-创建目录：
-
-```bash
-mkdir -p llmio && cd llmio
-```
-
-创建 `docker-compose.yml`：
-
-```yaml
-services:
-  llmio:
-    image: atopos31/llmio:latest
-    container_name: llmio
-    ports:
-      - "7070:7070"
-    volumes:
-      - ./db:/app/db
-    environment:
-      - GIN_MODE=release
-      - TOKEN=<TOKEN>
-      - TZ=Asia/Shanghai
-    restart: unless-stopped
-```
-
-启动：
-
-```bash
-docker compose up -d
-```
-
-检查服务是否正常。`/api/version` 需要携带令牌：
-
-```bash
-curl -H "Authorization: Bearer <TOKEN>" http://localhost:7070/api/version
-```
-
-正常时返回类似：
-
-```json
-{"code":200,"message":"success","data":"v0.10.3"}
-```
+在终端导出 `TOKEN`，按[部署 → Docker Compose](Deployment.md#docker-compose) 创建目录和 `docker-compose.yml`，使用本 Fork 的 `ghcr.io/enoch-robinson/llmio:latest`。执行 `docker compose up -d` 后，用该节的管理请求检查 `GET /api/version`。成功时 `code` 为 `200`、`message` 为 `success`，`data` 是运行版本。不要直接向公网开放 `7070`。
 
 数据保存在当前目录的 `./db`。删除容器不会删除数据；删除这个目录会删除配置和日志。
 
 ## 2. 登录控制台
 
-浏览器打开：
-
-```text
-http://localhost:7070
-```
-
-输入 `TOKEN` 登录。
+在本机打开 <http://127.0.0.1:7070/>，输入 `TOKEN` 登录。
 
 ![登录后的系统概览](images/console-home.png)
 
@@ -90,23 +33,14 @@ http://localhost:7070
 | 字段 | 说明 |
 |---|---|
 | 名称 | 自定义名称，例如 `OpenAI 主账号`。只用于展示。 |
-| 类型 | `openai`、`openai-res`、`anthropic`、`gemini` 四选一。 |
+| 类型 | 本例选 `openai`，其他协议见[类型与请求路径](Providers-and-Models.md#类型与请求路径)。 |
 | `base_url` | 上游 API 根地址。不要以 `/` 结尾。 |
 | `api_key` | 上游密钥。 |
 | HTTP 代理 | 可选。需要经代理访问上游时填写。 |
 | 响应体错误识别 | 可选。用于「HTTP 200 但响应体是错误」的渠道。每行一个样本，命中任意一个即视为失败。 |
 | 控制台地址 | 可选。填写后，列表中的控制台按钮会打开这个地址。 |
 
-常见类型的 `base_url`：
-
-| 类型 | 示例 |
-|---|---|
-| `openai` | `https://api.openai.com/v1` |
-| `openai-res` | `https://api.openai.com/v1` |
-| `anthropic` | `https://api.anthropic.com/v1` |
-| `gemini` | `https://generativelanguage.googleapis.com/v1beta` |
-
-Anthropic 类型还需要填写 `version`，通常为 `2023-06-01`。
+例如，OpenAI 的 `base_url` 是 `https://api.openai.com/v1`。使用 Anthropic 时还要填写 `version`，通常为 `2023-06-01`。
 
 创建后可以在提供商列表查看上游模型列表。完整的连通性测试在关联保存后进行：进入模型的关联页，点击该关联的「测试」按钮。
 
@@ -121,16 +55,16 @@ Anthropic 类型还需要填写 `version`，通常为 `2023-06-01`。
 | 名称 | 客户端请求中使用的模型名，例如 `gpt-4o-mini`。这是 LLMIO 的请求名，不要求与上游模型名相同。 |
 | 备注 | 可选。 |
 | 重试次数限制 | 一次请求最多尝试多少次。包含第一次尝试，不是「失败后再重试几次」。 |
-| 超时时间（秒） | 一次请求的总时间预算。流式请求的响应头等待时间取该值的三分之一。 |
+| 超时时间（秒） | 各次尝试共享的响应头等待预算，不限制已建立的流式响应传输时长。 |
 | 熔断 | 是否启用熔断。默认关闭。 |
 | 优先匹配相同协议 | 默认开启。开启后，只要该模型下有与客户端同协议的提供商，就只在这些提供商中选择；没有同协议提供商时才使用可互转的协议。 |
 | 负载均衡策略 | `Lottery` 按权重随机；`Rotor` 按权重排序并固定使用队首。 |
 
-新建时表单默认重试 10 次、超时 60 秒。实际值按上游情况调整。
+新建时表单默认最多尝试 10 次（含首次）、超时 60 秒。实际值按上游情况调整。
 
 ## 5. 添加关联
 
-在模型列表中找到刚创建的模型，点击「搜索」图标进入关联页，再点击「添加关联」。
+在模型列表中打开刚创建的模型的关联页，点击「添加关联」。
 
 ![添加关联表单](images/console-association-form.png)
 
@@ -138,14 +72,14 @@ Anthropic 类型还需要填写 `version`，通常为 `2023-06-01`。
 |---|---|
 | 提供商 | 选择第 3 步创建的提供商。 |
 | 提供商模型 | 实际发给上游的模型 ID，例如 `gpt-4o-mini`。可以从下拉列表选择，也可以直接输入。 |
-| 权重 | 大于 0。同一模型下多个关联按权重参与调度。 |
+| 权重 | 填正整数，本例用 `1`。同一模型下多个关联按权重参与调度。通过 API 省略时，创建默认 `1`，更新保持原值。 |
 | 模型能力 | 工具调用、结构化输出、视觉。只有请求需要某项能力时，才会选择勾选了该项的关联。 |
 | 请求头透传 | 是否把客户端的原始请求头带到上游。鉴权头与 `Accept-Encoding` 始终会被移除。 |
-| 自定义请求头 | 可选。值支持占位符，见[提供商与模型](Providers-and-Models#请求头透传与自定义请求头)。 |
+| 自定义请求头 | 可选。值支持占位符，见[提供商与模型](Providers-and-Models.md#请求头透传与自定义请求头)。 |
 | 额外请求体参数 | 可选。JSON 对象，会合并进发往该上游的请求体，并覆盖同名参数。 |
 | 计费配置 | 每百万 Token 的输入、缓存命中、输出单价，以及币种。留空表示不计算费用。 |
 | 备用关联 | 开启后不参与日常轮询，只有主关联在本请求内全部失败后才接管。 |
-| 峰谷计费 | 可选。给这条关联配置分时段价格系数，见[峰谷计费](Peak-Billing)。 |
+| 峰谷计费 | 可选。给这条关联配置分时段价格系数，见[峰谷计费](Peak-Billing.md)。 |
 
 一个模型可以添加多个关联，形成「一个请求名对应多家上游」的候选池。
 
@@ -159,20 +93,20 @@ Anthropic 类型还需要填写 `version`，通常为 `2023-06-01`。
 |---|---|
 | 项目名称 | 用于区分调用方，例如 `测试项目`。 |
 | 记录 IO | 开启后，成功的请求会保存请求体和响应体。默认关闭。 |
-| 模型权限 | 「无限制」允许使用全部模型；关闭后勾选允许的模型。 |
+| 模型权限 | 关闭「无限制」，只勾选第 4 步创建的模型。无限制密钥也能访问以后发布的 ChatGPT 订阅模型。 |
 | 有效期至 | 可选。留空表示永久有效。 |
 
 保存后页面会显示完整 Key，格式为 `sk-llmio-` 加 36 个字符。可以在列表中查看或复制；如果 Key 泄露，删除后重新创建。
 
-也可以跳过这一步，直接使用 `TOKEN` 调用。`TOKEN` 是管理员令牌，拥有全部模型权限。
+不要把管理员 `TOKEN` 分发给客户端。默认允许它调用普通模型，但 `LLMIO_ALLOW_ADMIN_TOKEN_INFERENCE=false` 时会拒绝，ChatGPT 订阅模型始终要求独立 AuthKey。详见[鉴权](API-Access.md#token-与-authkey)。
 
 ## 7. 发送第一次请求
 
-使用刚创建的 Key，请求中的 `model` 填第 4 步创建的请求名：
+将刚创建的 AuthKey 设为 `LLMIO_API_KEY`，请求中的 `model` 填第 4 步创建的请求名。本次调用会消耗上游额度。
 
 ```bash
-curl http://localhost:7070/openai/v1/chat/completions \
-  -H "Authorization: Bearer sk-llmio-xxxxxxxx" \
+curl http://127.0.0.1:7070/openai/v1/chat/completions \
+  -H "Authorization: Bearer ${LLMIO_API_KEY:?请先设置客户端密钥}" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4o-mini",
@@ -214,7 +148,7 @@ curl http://localhost:7070/openai/v1/chat/completions \
 | `not found model xxx` | 请求名与「模型管理」中的名称不一致。 | 使用模型列表里的名称。 |
 | `not provider for model xxx` | 模型没有关联，或关联被停用。 | 在关联页启用至少一条关联。 |
 | 上游返回 `400` | 参数或模型 ID 不被上游接受。 | 查看日志详情中的上游错误原文，检查提供商模型名与上游文档。 |
-| 上游返回 `429` | 上游限流。 | 增加更多关联，或降低请求速率。网关会降低该关联的调度权重。 |
+| 上游返回 `429` | 上游限流。 | 增加关联或降低请求速率。`Lottery` 按整数比例降权，小权重可能不变；`Rotor` 将关联移到队尾。 |
 | 全部尝试失败 | 关联都不可用，或重试次数用尽。 | 查看日志中的最后一次错误。 |
 
-更多排查方法见[故障排查](Troubleshooting)。
+更多排查方法见[故障排查](Troubleshooting.md)。

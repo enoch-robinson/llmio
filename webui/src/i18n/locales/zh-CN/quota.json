@@ -126,7 +126,7 @@
     "constants": "固定字段",
     "constants_placeholder": "每行「字段=值」，如\nwindow=month\nunit=CNY",
     "script_source": "脚本内容",
-    "script_hint": "往 output() 传一段 JSON（或直接 return）即可；console.log 会留作调试日志。密钥请用下面的环境变量传入，不要写死在脚本里。",
+    "script_hint": "用 output() 提交结果，console.log 只记录调试信息。通过下方环境变量传入密钥，避免写在脚本里。",
     "script_sample": "载入示例",
     "env": "环境变量",
     "env_placeholder": "每行一条，KEY=VALUE，例如\nSCNET_USER=your_user\nSCNET_PASS=your_pass",

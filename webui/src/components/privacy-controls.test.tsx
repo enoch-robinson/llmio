@@ -45,7 +45,7 @@ describe('policy disclosure', () => {
     const user = userEvent.setup()
     const custom: Policy = { ...policy, ...presets.strict, tool_fields: [{}], allow_unchecked: ['image'],
       field_allow: [{ id: 'x', kind: 'EMAIL', path: '/input', value: 'private-value' }],
-      actions: { TOKEN: { action: 'warn' } }, rules: [{ kind: 'CUSTOM' }] }
+      actions: { TOKEN: { action: 'warn' }, CUSTOM: { action: 'block' } } }
     const props = { change: vi.fn(), domains: new Map<string, string>() }
     const { rerender } = render(<PolicyControls policy={custom} {...props} />)
     expect(screen.getByRole('button', { name: 'policyResult' })).toHaveAttribute('aria-expanded', 'false')
@@ -63,61 +63,34 @@ describe('policy disclosure', () => {
   })
 })
 
-type FakeAnimation = {
-  currentTime: number
-  onfinish: (() => void) | null
-  cancel: ReturnType<typeof vi.fn>
-}
+const originalAnimate = Object.getOwnPropertyDescriptor(Element.prototype, 'animate')
 
-function installAnimateMock(reducedMotion = false) {
-  const animations: { frames: Keyframe[]; options: KeyframeAnimationOptions; anim: FakeAnimation }[] = []
-  const animate = vi.fn((frames: Keyframe[], options: KeyframeAnimationOptions) => {
-    const anim: FakeAnimation = {
-      currentTime: 0,
-      onfinish: null,
-      cancel: vi.fn(),
-    }
-    animations.push({ frames, options, anim })
-    return anim as unknown as Animation
-  })
-  const prevAnimate = Element.prototype.animate
-  const prevMatchMedia = window.matchMedia
-  Object.defineProperty(Element.prototype, 'animate', {
-    configurable: true,
-    writable: true,
-    value: animate,
-  })
-  window.matchMedia = vi.fn((query: string) => ({
-    matches: query.includes('prefers-reduced-motion: reduce') ? reducedMotion : false,
-    media: query,
-    onchange: null,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    addListener: () => {},
-    removeListener: () => {},
-    dispatchEvent: () => false,
-  })) as typeof window.matchMedia
-  return {
-    animations,
-    animate,
-    restore() {
-      window.matchMedia = prevMatchMedia
-      if (prevAnimate === undefined) {
-        delete (Element.prototype as { animate?: unknown }).animate
-      } else {
-        Object.defineProperty(Element.prototype, 'animate', {
-          configurable: true,
-          writable: true,
-          value: prevAnimate,
-        })
-      }
-    },
+function renderRefresh(loading: boolean, reducedMotion = false) {
+  vi.useFakeTimers()
+  const animationState = () => ({ currentTime: 0, onfinish: null as (() => void) | null, cancel: vi.fn() })
+  const animate = vi.fn<(frames: Keyframe[], options: KeyframeAnimationOptions) => ReturnType<typeof animationState>>(animationState)
+  Object.defineProperty(Element.prototype, 'animate', { configurable: true, value: animate })
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: reducedMotion && query.includes('prefers-reduced-motion: reduce') }))
+  const props = { label: '重新加载', loadingLabel: '正在重新加载…', successLabel: '已重新加载', errorLabel: 'Reload failed', onClick: vi.fn() }
+  const { rerender } = render(<RefreshButton {...props} loading={loading} />)
+  const update = (state: 'loading' | 'success' | 'error') => rerender(
+    <RefreshButton {...props} loading={state === 'loading'} result={state === 'loading' ? 'idle' : state} />,
+  )
+  const button = screen.getByRole('button', { name: props.label })
+  const animation = (index: number) => animate.mock.results[index].value
+  function expectIdleAfter(ms: number) {
+    act(() => { vi.advanceTimersByTime(ms) })
+    expect(button).toHaveAttribute('data-refresh-state', 'idle')
   }
+  return { animate, animation, button, update, expectIdleAfter }
 }
 
 describe('RefreshButton', () => {
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllGlobals()
+    if (originalAnimate) Object.defineProperty(Element.prototype, 'animate', originalAnimate)
+    else Reflect.deleteProperty(Element.prototype, 'animate')
   })
 
   it('uses square icon sizing (size-9) to match default h-9 buttons', () => {
@@ -129,141 +102,51 @@ describe('RefreshButton', () => {
   })
 
   it('spins linearly while loading, settles the turn with ease-out, shows success and allows immediate re-click', () => {
-    vi.useFakeTimers()
-    const mock = installAnimateMock()
-    try {
-      const onClick = vi.fn()
-      const { rerender } = render(
-        <RefreshButton
-          loading={false}
-          result="idle"
-          label="重新加载"
-          loadingLabel="正在重新加载…"
-          successLabel="已重新加载"
-          onClick={onClick}
-        />,
-      )
-      const btn = screen.getByRole('button', { name: '重新加载' })
-
-      rerender(
-        <RefreshButton
-          loading={true}
-          result="idle"
-          label="重新加载"
-          loadingLabel="正在重新加载…"
-          successLabel="已重新加载"
-          onClick={onClick}
-        />,
-      )
-      expect(btn).toBeDisabled()
-      expect(btn).toHaveAttribute('aria-busy', 'true')
-      expect(btn).toHaveAttribute('data-refresh-state', 'loading')
-      expect(mock.animations).toHaveLength(1)
-      expect(mock.animations[0].options).toMatchObject({ iterations: Infinity, easing: 'linear' })
-
-      // Simulate request finishing mid-turn (~160ms into 640ms -> 90deg)
-      mock.animations[0].anim.currentTime = 160
-      rerender(
-        <RefreshButton
-          loading={false}
-          result="success"
-          label="重新加载"
-          loadingLabel="正在重新加载…"
-          successLabel="已重新加载"
-          onClick={onClick}
-        />,
-      )
-      // Immediately clickable again (never blocks repeat actions while settling)
-      expect(btn).not.toBeDisabled()
-      expect(mock.animations[0].anim.cancel).toHaveBeenCalledTimes(1)
-      expect(mock.animations).toHaveLength(2)
-      expect(mock.animations[1].frames).toEqual([
-        { transform: 'rotate(90deg)' },
-        { transform: 'rotate(360deg)' },
-      ])
-
-      // Settle completes -> enters success state, then returns to idle after hold duration
-      act(() => {
-        mock.animations[1].anim.onfinish?.()
-      })
-      expect(btn).toHaveAttribute('data-refresh-state', 'success')
-      expect(btn).not.toBeDisabled()
-
-      act(() => {
-        vi.advanceTimersByTime(1250)
-      })
-      expect(btn).toHaveAttribute('data-refresh-state', 'idle')
-    } finally {
-      mock.restore()
-    }
+    const { button, animate, animation, update, expectIdleAfter } = renderRefresh(false)
+    update('loading')
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('aria-busy', 'true')
+    expect(button).toHaveAttribute('data-refresh-state', 'loading')
+    expect(animate).toHaveBeenCalledTimes(1)
+    expect(animate.mock.calls[0][1]).toMatchObject({ iterations: Infinity, easing: 'linear' })
+    animation(0).currentTime = 160
+    update('success')
+    expect(button).not.toBeDisabled()
+    expect(animation(0).cancel).toHaveBeenCalledTimes(1)
+    expect(animate).toHaveBeenCalledTimes(2)
+    expect(animate.mock.calls[1][0]).toEqual([
+      { transform: 'rotate(90deg)' },
+      { transform: 'rotate(360deg)' },
+    ])
+    act(() => animation(1).onfinish?.())
+    expect(button).toHaveAttribute('data-refresh-state', 'success')
+    expect(button).not.toBeDisabled()
+    expectIdleAfter(1250)
   })
 
   it('cancels pending settle cleanly when interrupted by a new refresh and shows error state on failure', () => {
-    vi.useFakeTimers()
-    const mock = installAnimateMock()
-    try {
-      const { rerender } = render(
-        <RefreshButton loading={true} result="idle" label="Reload" errorLabel="Reload failed" onClick={() => {}} />,
-      )
-      mock.animations[0].anim.currentTime = 100
-      rerender(
-        <RefreshButton loading={false} result="success" label="Reload" errorLabel="Reload failed" onClick={() => {}} />,
-      )
-      const settle = mock.animations[1].anim
-
-      // Interrupt settle with another click before settle finishes
-      rerender(
-        <RefreshButton loading={true} result="idle" label="Reload" errorLabel="Reload failed" onClick={() => {}} />,
-      )
-      expect(settle.cancel).toHaveBeenCalledTimes(1)
-      // Even if a stale onfinish fires, it must be ignored
-      act(() => {
-        settle.onfinish?.()
-      })
-      const btn = screen.getByRole('button', { name: 'Reload' })
-      expect(btn).toHaveAttribute('data-refresh-state', 'loading')
-
-      // Now finish with error
-      mock.animations[2].anim.currentTime = 320
-      rerender(
-        <RefreshButton loading={false} result="error" label="Reload" errorLabel="Reload failed" onClick={() => {}} />,
-      )
-      act(() => {
-        mock.animations[3].anim.onfinish?.()
-      })
-      expect(btn).toHaveAttribute('data-refresh-state', 'error')
-
-      act(() => {
-        vi.advanceTimersByTime(1550)
-      })
-      expect(btn).toHaveAttribute('data-refresh-state', 'idle')
-    } finally {
-      mock.restore()
-    }
+    const { button, animation, update, expectIdleAfter } = renderRefresh(true)
+    animation(0).currentTime = 100
+    update('success')
+    const settle = animation(1)
+    update('loading')
+    expect(settle.cancel).toHaveBeenCalledTimes(1)
+    act(() => settle.onfinish?.())
+    expect(button).toHaveAttribute('data-refresh-state', 'loading')
+    animation(2).currentTime = 320
+    update('error')
+    act(() => animation(3).onfinish?.())
+    expect(button).toHaveAttribute('data-refresh-state', 'error')
+    expectIdleAfter(1550)
   })
 
   it('skips rotation when prefers-reduced-motion is enabled while preserving state feedback', () => {
-    vi.useFakeTimers()
-    const mock = installAnimateMock(true)
-
-    try {
-      const { rerender } = render(
-        <RefreshButton loading={true} result="idle" label="Reload" onClick={() => {}} />,
-      )
-      expect(mock.animate).not.toHaveBeenCalled()
-      const btn = screen.getByRole('button', { name: 'Reload' })
-      expect(btn).toHaveAttribute('data-refresh-state', 'loading')
-
-      rerender(<RefreshButton loading={false} result="success" label="Reload" onClick={() => {}} />)
-      expect(mock.animate).not.toHaveBeenCalled()
-      expect(btn).toHaveAttribute('data-refresh-state', 'success')
-
-      act(() => {
-        vi.advanceTimersByTime(1250)
-      })
-      expect(btn).toHaveAttribute('data-refresh-state', 'idle')
-    } finally {
-      mock.restore()
-    }
+    const { button, animate, update, expectIdleAfter } = renderRefresh(true, true)
+    expect(animate).not.toHaveBeenCalled()
+    expect(button).toHaveAttribute('data-refresh-state', 'loading')
+    update('success')
+    expect(animate).not.toHaveBeenCalled()
+    expect(button).toHaveAttribute('data-refresh-state', 'success')
+    expectIdleAfter(1250)
   })
 })

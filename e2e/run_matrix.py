@@ -146,10 +146,25 @@ class Stub:
             cwd=self.workdir, env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _wait_ready(self):
         for _ in range(60):
-            status, _ = http("GET", f"http://127.0.0.1:{STUB_PORT}/openai/models")
-            if status == 200:
-                return
+            code = self.proc.poll()
+            if code is not None:
+                raise RuntimeError(f"桩上游提前退出，退出码 {code}")
+            try:
+                status, _ = http("GET", f"http://127.0.0.1:{STUB_PORT}/openai/models", timeout=1)
+            except urllib.error.URLError as exc:
+                if not isinstance(exc.reason, ConnectionRefusedError):
+                    raise
+            else:
+                if status == 200:
+                    return
             time.sleep(0.1)
         raise RuntimeError("桩上游没起来")
 
@@ -164,7 +179,11 @@ class Stub:
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
-            self.proc.wait(timeout=10)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
 
 # ── 断言 ───────────────────────────────────────────────────────────────────

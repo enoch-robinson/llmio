@@ -1,9 +1,10 @@
 import { render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
-import { expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, vi } from 'vitest'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import privacy from '@/i18n/locales/zh-CN/privacy.json'
+import { deferNextInAct } from '@/test/async'
 import { apiRequest } from '@/lib/api'
 import { PrivacyButton } from './privacy-button'
 
@@ -11,11 +12,35 @@ vi.mock('@/lib/api', () => ({ apiRequest: vi.fn() }))
 
 const request = vi.mocked(apiRequest)
 const base = { mode: 'enforce', secrets: true, personal: true }
+const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
 const shared = { ...base, name: 'shared', bind: { auth_key_ids: [3, 4] } }
 const combined = { ...base, name: 'combined', bind: { auth_key_ids: [3], models: ['support'] } }
 const own = {
   ...base, name: 'key', bind: { auth_key_ids: [3] }, mode: 'observe',
-  rules: [{ kind: 'ORG', word: '••••' }], actions: { TOKEN: { action: 'block' } },
+  allow: { EMAIL: ['••••'] }, actions: { TOKEN: { action: 'block' } },
+}
+
+let user: ReturnType<typeof userEvent.setup>
+
+beforeEach(() => {
+  request.mockReset()
+  user = userEvent.setup()
+})
+
+async function openKey(config: unknown, version = 7, destinations?: unknown[], refresh?: () => void) {
+  request.mockResolvedValueOnce({ config, version, routes: [], destinations })
+  const summary = refresh && { failed: false, refresh }
+  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} summary={summary} />)
+  expect(request).not.toHaveBeenCalled()
+  const trigger = screen.getByRole('button')
+  await user.click(trigger)
+  return trigger
+}
+
+async function openAudit(trace: string, events: unknown[]) {
+  request.mockResolvedValueOnce(events)
+  render(<PrivacyButton target={{ kind: 'trace', name: trace }} />)
+  await user.click(screen.getByRole('button'))
 }
 
 async function translatedPrivacy() {
@@ -25,10 +50,9 @@ async function translatedPrivacy() {
 }
 
 it.each(['auth_key_ids', 'provider_ids'] as const)('keeps overlapping key conditions separate from published coverage for %s', async kind => {
-  const user = userEvent.setup()
   const i18n = await translatedPrivacy()
   const coverage = { total: 4, enforce: 2, observe: 1, conditional: 2, direct: false, shared: true }
-  request.mockReset().mockResolvedValueOnce({ config: { policies: [shared], audit: { level: 'original' } }, routes: [], version: 5 })
+  request.mockResolvedValueOnce({ config: { policies: [shared], audit: { level: 'original' } }, routes: [], version: 5 })
   render(<I18nextProvider i18n={i18n}>
     <PrivacyButton target={{ kind, id: 3, name: 'QA' }} summary={{ coverage, version: 5, failed: false, refresh: vi.fn() }} />
   </I18nextProvider>)
@@ -43,21 +67,16 @@ it.each(['auth_key_ids', 'provider_ids'] as const)('keeps overlapping key condit
 })
 
 it.each([['privacy_blocked', privacy.outcomes.privacy_blocked], ['future_result', 'future_result']])('renders audit outcome %s', async (outcome, label) => {
-  const user = userEvent.setup()
-  request.mockReset().mockResolvedValueOnce([{ trace: 'future', outcome, version: 2 }])
+  request.mockResolvedValueOnce([{ trace: 'future', outcome, version: 2 }])
   render(<I18nextProvider i18n={await translatedPrivacy()}><PrivacyButton target={{ kind: 'trace', name: 'future' }} /></I18nextProvider>)
   await user.click(screen.getByRole('button'))
   expect(await screen.findByText(`${label} · v2`)).toBeVisible()
 })
 
-it('changes only the dedicated policy, preserving shared scopes, hidden rules and version checks', async () => {
-  const user = userEvent.setup()
+it('changes only the dedicated policy, preserving shared scopes, hidden exceptions and version checks', async () => {
   const config = { policies: [shared, combined, own], retention_days: 7, destinations: [] }
-  request.mockReset().mockResolvedValueOnce({ config, routes: [], version: 7 })
-    .mockRejectedValueOnce(new Error('API request failed: 409 Conflict'))
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  expect(request).not.toHaveBeenCalled()
-  await user.click(screen.getByRole('button'))
+  await openKey(config)
+  request.mockRejectedValueOnce(new Error('API request failed: 409 Conflict'))
   const mode = await screen.findByRole('combobox', { name: /mode|执行方式|Mode/ })
   expect(mode).toHaveTextContent(/observe|观察|Observe/)
   await user.click(mode)
@@ -65,79 +84,84 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
   const restore = screen.getByRole('switch', { name: /no_restore|回复还原|Restore reply text/ })
   expect(restore).toBeChecked()
   await user.click(restore)
-  await user.click(screen.getByRole('button', { name: /logOnly|仅日志或显示|Logs and display/ }))
-  const names = screen.getByRole('switch', { name: /names|姓名|Names/ })
-  expect(names).toBeChecked()
-  await user.click(names)
-  expect(screen.getByRole('switch', { name: /addresses|街道/ })).toBeChecked()
   const publish = screen.getByRole('button', { name: /发布策略|Publish|publish/ })
   await user.click(publish)
   const [url, options] = request.mock.calls[1]
   expect(url).toBe('/privacy/policies/current')
   expect(options?.headers).toEqual({ 'If-Match': '"7"' })
   expect(JSON.parse(String(options?.body)).config).toEqual({
-    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true, omit_names: true }],
+    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true }],
   })
   expect(await screen.findByRole('alert')).toBeVisible()
   expect(mode).toBeDisabled()
   expect(request).toHaveBeenCalledTimes(2)
 })
 
-it('starts a dedicated rule with explicit credentials, metadata and no unchecked exemptions', async () => {
-  const user = userEvent.setup()
-  const config = { policies: [shared], retention_days: 7, destinations: [] }
-  request.mockReset().mockResolvedValueOnce({ config, destinations: [], routes: [], version: 1 }).mockResolvedValueOnce({})
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
+async function chooseMode(name: string) {
   await user.click(await screen.findByRole('combobox', { name: 'mode' }))
-  await user.click(await screen.findByRole('option', { name: 'enforce' }))
+  await user.click(await screen.findByRole('option', { name }))
+}
+
+it('单项发布迟到仍刷新覆盖率，不丢弃重开的草稿', async () => {
+  const refresh = vi.fn()
+  const config = { policies: [], destinations: [] }
+  const trigger = await openKey(config, 7, [], refresh)
+  await chooseMode('enforce')
+  const publish = deferNextInAct<void>(request)
+  await user.click(screen.getByRole('button', { name: 'publish' }))
+  await user.keyboard('{Escape}')
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'leaveDraft' }))
+  request.mockResolvedValueOnce({ config, version: 7, routes: [] })
+  await user.click(trigger)
+  await chooseMode('observe')
+  await publish.resolve()
+  expect(refresh).toHaveBeenCalledOnce()
+  expect(screen.getByRole('combobox', { name: 'mode' })).toHaveTextContent('observe')
+  await user.keyboard('{Escape}')
+  expect(screen.getByRole('alertdialog')).toBeVisible()
+})
+
+it('starts a dedicated rule with explicit credentials, metadata and no unchecked exemptions', async () => {
+  const config = { policies: [shared], retention_days: 7, destinations: [] }
+  await openKey(config, 1, [])
+  request.mockResolvedValueOnce({})
+  await chooseMode('enforce')
   expect(screen.getByRole('combobox', { name: 'preset' })).toHaveTextContent('recommended')
   expect(screen.getByRole('button', { name: 'domains' })).toBeDisabled()
   expect(screen.getByText('registerFirst')).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'publish' }))
   const { policies } = JSON.parse(String(request.mock.calls[1][1]?.body)).config
   expect(policies[0]).toEqual(shared)
-  expect(policies[1]).toMatchObject({ credential_scope: 'focused', retention: 'metadata', personal: false, secrets: true, infrastructure: false })
+  expect(policies[1]).toMatchObject({ credential_scope: 'focused', personal: false, secrets: true, infrastructure: false })
   expect(policies[1]).not.toHaveProperty('allow_unchecked')
 })
 
 it.each(['observe', 'off'])('links to the advanced editor for a stale unchecked domain in %s mode', async mode => {
-  const user = userEvent.setup()
   const policy = { ...base, name: 'key', bind: { auth_key_ids: [3] }, mode, unchecked_domains: ['retired'] }
   const config = { policies: [shared, policy], destinations: [], retention_days: 7 }
-  request.mockReset().mockResolvedValueOnce({ config, destinations: [], routes: [], version: 7 })
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
+  await openKey(config, 7, [])
   expect(await screen.findByRole('alert')).toHaveTextContent('invalidDomains')
   expect(screen.getByRole('link', { name: 'advancedSettings' })).toHaveAttribute('href', '/privacy?version=7&index=1')
 })
 
 it('does not claim custom blocking and confirms switching the only restricted rule to observe', async () => {
-  const user = userEvent.setup()
   const policy = { ...own, personal: false, mode: 'enforce', actions: { CUSTOM: { action: 'block' } },
     unchecked_domains: ['team'], allow_unchecked: ['image'] }
-  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
   const config = { policies: [policy], retention_days: 7, destinations }
-  request.mockReset().mockResolvedValueOnce({ config, destinations, routes: [], version: 7 })
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
+  await openKey(config, 7, destinations)
   expect(await screen.findByText('inactiveSettings')).toBeVisible()
   expect(screen.queryByText(/CUSTOM: block/)).toBeNull()
-  await user.click(screen.getByRole('combobox', { name: 'mode' }))
-  await user.click(await screen.findByRole('option', { name: 'observe' }))
+  await chooseMode('observe')
   await user.click(screen.getByRole('button', { name: 'publish' }))
   expect(within(screen.getByRole('alertdialog')).getByText('uncheckedRisk')).toBeVisible()
   expect(request).toHaveBeenCalledTimes(1)
 })
 
 it('requires a separate publish confirmation for a scoped gap losing its trusted domain', async () => {
-  const user = userEvent.setup()
   const policy = { ...own, mode: 'enforce', unchecked_domains: ['team'], allow_unchecked: ['image'] }
-  const destinations = [{ provider_id: 3, protocol: 'chat', base_url: 'https://example.org', domain: 'team' }]
   const config = { policies: [policy], retention_days: 7, destinations }
-  request.mockReset().mockResolvedValueOnce({ config, destinations, routes: [], version: 7 }).mockResolvedValueOnce({})
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
+  await openKey(config, 7, destinations)
+  request.mockResolvedValueOnce({})
   await user.click(await screen.findByRole('button', { name: /unchecked.*team/ }))
   await user.click(screen.getByRole('button', { name: 'uncheckedDomains' }))
   await user.click(screen.getByRole('button', { name: 'noExtraLimit' }))
@@ -153,31 +177,24 @@ it('requires a separate publish confirmation for a scoped gap losing its trusted
 })
 
 it('never presents a different trace as the audit for the selected request', async () => {
-  const user = userEvent.setup()
-  request.mockReset().mockResolvedValueOnce([{ trace: 'other', model: 'unrelated-model' }])
-  render(<PrivacyButton target={{ kind: 'trace', name: 'a&b' }} />)
-  await user.click(screen.getByRole('button'))
+  await openAudit('a&b', [{ trace: 'other', model: 'unrelated-model' }])
   await screen.findByRole('button', { name: /重新加载|Reload|reload/ })
   expect(request.mock.calls[0][0]).toBe('/privacy/events?trace=a%26b')
   expect(screen.queryByText('unrelated-model')).toBeNull()
 })
 
 it('keeps partial status without alerts or paths for observed images alone', async () => {
-  const user = userEvent.setup()
-  request.mockReset().mockResolvedValueOnce([{
+  await openAudit('pictures', [{
     trace: 'pictures', partial: true,
     issues: ['/first', '/second'].map(path => ({ reason: 'image', decision: 'observe', stage: 'input', path })),
   }])
-  render(<PrivacyButton target={{ kind: 'trace', name: 'pictures' }} />)
-  await user.click(screen.getByRole('button'))
   expect(await screen.findByText('partial')).toBeVisible()
   expect(screen.queryByRole('alert')).toBeNull()
   expect(screen.queryByRole('list')).toBeNull()
 })
 
 it('keeps image failures, rejections and allowed partial checks in mixed audits', async () => {
-  const user = userEvent.setup()
-  request.mockReset().mockResolvedValueOnce([{
+  await openAudit('mixed', [{
     trace: 'mixed', partial: true, enforced: true, issues: [
       { reason: 'image', decision: 'observe', stage: 'input', path: '/quiet' },
       { reason: 'image_decode', decision: 'observe', stage: 'input', path: '/decode' },
@@ -185,16 +202,13 @@ it('keeps image failures, rejections and allowed partial checks in mixed audits'
       { reason: 'image', decision: 'reject', stage: 'recheck', path: '/blocked' },
     ],
   }])
-  render(<PrivacyButton target={{ kind: 'trace', name: 'mixed' }} />)
-  await user.click(screen.getByRole('button'))
   expect(await screen.findByRole('alert')).toHaveTextContent('partial')
   expect(screen.queryByText('/quiet')).toBeNull()
   for (const path of ['/decode', '/allowed', '/blocked']) expect(screen.getByText(path)).toBeVisible()
 })
 
 it('expands grouped masked matches using only the trace audit', async () => {
-  const user = userEvent.setup()
-  request.mockReset().mockResolvedValueOnce([{
+  await openAudit('audit-example', [{
     profile: { credentials_ns: 1200000, personal_ns: 24000, other_ns: 0, reused: 3, eligible: 5, reused_bytes: 8192, local: 0 },
     trace: 'audit-example', details_until: '2099-01-01', counts: '{"EMAIL":2,"USCC":1}', details: [{
       kind: 'EMAIL', rule: 'personal', action: 'observe', policy: 'team-policy', path: '/messages/2/content',
@@ -204,8 +218,6 @@ it('expands grouped masked matches using only the trace audit', async () => {
       score: 6, evidence: ['format', 'label', 'checksum'], preview: '•••', count: 1, value: 2, offset: 0,
     }],
   }])
-  render(<PrivacyButton target={{ kind: 'trace', name: 'audit-example' }} />)
-  await user.click(screen.getByRole('button'))
   const category = await screen.findByText('EMAIL × 2')
   expect(screen.getByText('1.20 ms')).toBeVisible()
   expect(screen.getByText('24 µs')).toBeVisible()
@@ -226,15 +238,13 @@ it('expands grouped masked matches using only the trace audit', async () => {
 })
 
 it('loads the requested original only on reveal and removes it on hide', async () => {
-  const user = userEvent.setup()
   const hit = { rule: 'personal', action: 'observe', policy: 'team', path: '/input', count: 1, offset: 0 }
-  request.mockReset().mockResolvedValueOnce([{
+  await openAudit('private', [{
     trace: 'private', counts: '{"EMAIL":1,"SECRET":1}', original_count: 2,
     original_until: new Date(Date.now() + 3600000).toISOString(),
     details: [{ ...hit, kind: 'SECRET', value: 1 }, { ...hit, kind: 'EMAIL', value: 2 }],
-  }]).mockResolvedValueOnce({ before: 'Hello ', match: 'example@example.org', after: '!' })
-  render(<PrivacyButton target={{ kind: 'trace', name: 'private' }} />)
-  await user.click(screen.getByRole('button'))
+  }])
+  request.mockResolvedValueOnce({ before: 'Hello ', match: 'example@example.org', after: '!' })
   await user.click(await screen.findByText('EMAIL × 1'))
   expect(request).toHaveBeenCalledTimes(1)
   await user.click(screen.getByRole('button', { name: /showOriginal|查看原文|Show original/ }))
@@ -245,15 +255,12 @@ it('loads the requested original only on reveal and removes it on hide', async (
 })
 
 it('publishes a scoped image exception and tests the same draft without publishing it first', async () => {
-  const user = userEvent.setup()
   const policy = { ...base, name: 'pictures', bind: { auth_key_ids: [3] } }
   const config = { policies: [policy], retention_days: 7, destinations: [] }
-  request.mockReset().mockResolvedValueOnce({ config, routes: [], version: 7 })
-    .mockResolvedValueOnce({ action: 'mask', partial: true, replacements: 1,
+  await openKey(config)
+  request.mockResolvedValueOnce({ action: 'mask', partial: true, replacements: 1,
       issues: [{ reason: 'image', stage: 'input', decision: 'partial', path: '/messages/0/content/1/image_url/url' }] })
     .mockResolvedValueOnce({})
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
   await user.click(await screen.findByRole('button', { name: /unchecked|无法检查|Unchecked/ }))
   await user.click(screen.getByRole('switch', { name: /reason.image|图片|Images/ }))
   await user.click(screen.getByRole('button', { name: /example.picture|图片与邮箱|Image and email/ }))
@@ -267,28 +274,18 @@ it('publishes a scoped image exception and tests the same draft without publishi
   expect(JSON.parse(String(request.mock.calls[2][1]?.body)).config).toEqual(draft.config)
 })
 
-it('shows preview-only redactions separately and invalidates results on edits', async () => {
-  const user = userEvent.setup()
+it('shows decisions by policy and invalidates results on edits', async () => {
   const config = { policies: [{ ...base, name: 'team', bind: { auth_key_ids: [3] } }], retention_days: 7, destinations: [] }
-  request.mockReset().mockResolvedValueOnce({ config, routes: [], version: 7 })
-    .mockResolvedValueOnce({ action: 'mask', replacements: 1, decisions: [
-      { kind: 'PERSON', action: 'display_only' },
-      { kind: 'ADDRESS', action: 'display_only' },
+  await openKey(config)
+  request.mockResolvedValueOnce({ action: 'mask', replacements: 1, decisions: [
       { kind: 'EMAIL', action: 'mask', sources: [{ policy: 'team', action: 'mask' }] },
     ] })
-  render(<PrivacyButton target={{ kind: 'auth_key_ids', id: 3, name: 'QA' }} />)
-  await user.click(screen.getByRole('button'))
   await user.click(await screen.findByRole('button', { name: /example.contact|姓名与地址|Name and address/ }))
-  expect(await screen.findByText('combinedHint')).toBeVisible()
   const details = screen.getByRole('button', { name: 'outbound.details' })
   expect(details).toHaveAttribute('aria-expanded', 'false')
-  expect(screen.queryByText('sending.display_only')).toBeNull()
   await user.click(details)
-  expect(await screen.findAllByText('sending.display_only')).toHaveLength(2)
   expect(screen.getByText('team · mask')).toBeVisible()
   expect(JSON.parse(String(request.mock.calls[1][1]?.body)).document).toBe(false)
   await user.clear(screen.getByRole('textbox', { name: 'sample' }))
-  expect(screen.queryByText('combinedHint')).toBeNull()
   expect(screen.queryByRole('button', { name: 'outbound.details' })).toBeNull()
-  expect(screen.queryByText('sending.display_only')).toBeNull()
 })

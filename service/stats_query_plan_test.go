@@ -13,7 +13,7 @@ import (
 //
 // 这条断言值得存在，因为退化不会报错、也不会少数据：语句形状没变，只是查询
 // 计划器被一条"永远命中整张表"的索引引向了全表扫（chat_logs.deleted_at 恒为
-// NULL，见 models.DropChatLogsDeletedAtIndex）。代价是线上 1.34 GB 的库上出现
+// NULL，见 models.ChatLog）。代价是线上 1.34 GB 的库上出现
 // 2 秒的读事务——回滚日志模式读挡写，写请求排满 busy_timeout 后成片报
 // SQLITE_BUSY，积压的请求再把容器顶到 OOM。
 func TestStatsQueryUsesCreatedAtIndex(t *testing.T) {

@@ -1,13 +1,12 @@
 package handler
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -108,12 +107,10 @@ func validateModelDiscovery(discovery *models.ModelDiscovery) error {
 }
 
 func GetModels(c *gin.Context) {
-	params, err := common.ParsePagination(c)
-	if err != nil {
-		common.BadRequest(c, err.Error())
+	params, ok := pageParams(c)
+	if !ok {
 		return
 	}
-
 	query := models.DB.Model(&models.Model{})
 
 	if search := strings.TrimSpace(c.Query("search")); search != "" {
@@ -131,36 +128,22 @@ func GetModels(c *gin.Context) {
 		}
 	}
 
-	list := make([]models.Model, 0)
-	total, err := common.PaginateQuery(query.Order("id DESC"), params, &list)
-	if err != nil {
-		common.InternalServerError(c, "Failed to query models: "+err.Error())
-		return
-	}
-
-	response := common.NewPaginationResponse(list, total, params)
-	common.Success(c, response)
+	listPage[models.Model](c, query, params, "models")
 }
 
 // authKeyDiscoveryContext 按 Auth Key 的数据库 ID 验证密钥当前可用，并构造发现模型
 // 所需的授权上下文。校验失败时已写入响应；成功时返回带授权信息的 context。
 func authKeyDiscoveryContext(c *gin.Context) (context.Context, bool) {
 	c.Header("Cache-Control", "private, no-store")
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
+		return nil, false
+	}
+	authKey, ok := loadAuthKey(c, id)
+	if !ok {
 		return nil, false
 	}
 	ctx := c.Request.Context()
-	authKey, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).First(ctx)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			common.NotFound(c, "Auth key not found")
-			return nil, false
-		}
-		common.InternalServerError(c, "Failed to load auth key: "+err.Error())
-		return nil, false
-	}
 	if authKey.Status == nil || !*authKey.Status {
 		common.BadRequest(c, "Auth key is disabled")
 		return nil, false
@@ -242,153 +225,137 @@ func GetQuickstartModels(c *gin.Context) {
 }
 
 func GetModelList(c *gin.Context) {
-	if styles := c.QueryArray("type"); len(styles) > 0 {
-		list, err := service.ModelsByTypes(c.Request.Context(), styles...)
-		if err != nil {
-			common.InternalServerError(c, err.Error())
-			return
-		}
-		common.Success(c, list)
-		return
+	ctx := c.Request.Context()
+	var list any
+	var err error
+	prefix := "Failed to get models: "
+	switch styles := c.QueryArray("type"); {
+	case len(styles) > 0:
+		list, err = service.ModelsByTypes(ctx, styles...)
+		prefix = ""
+	case c.Query("with_counts") == "1":
+		list, err = service.ModelsWithAssociationCounts(ctx)
+	default:
+		list, err = gorm.G[models.Model](models.DB).Order("id DESC").Find(ctx)
 	}
-	modelsList, err := gorm.G[models.Model](models.DB).Order("id DESC").Find(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to get models: "+err.Error())
-		return
-	}
+	apiResult(c, list, err, prefix)
+}
 
-	common.Success(c, modelsList)
+func nameAvailable[T any](c *gin.Context, name, duplicate string) bool {
+	count, err := gorm.G[T](models.DB).Where("name = ?", name).Count(c.Request.Context(), "id")
+	if apiFailed(c, err, "Database error: ") {
+		return false
+	}
+	if count > 0 {
+		common.BadRequest(c, duplicate)
+		return false
+	}
+	return true
+}
+
+func routeRecord[T any](c *gin.Context, id uint64, missing, prefix string) (T, bool) {
+	record, err := gorm.G[T](models.DB).Where("id = ?", id).First(c.Request.Context())
+	if err == gorm.ErrRecordNotFound {
+		common.NotFound(c, missing)
+		return record, false
+	}
+	return record, !apiFailed(c, err, prefix)
+}
+
+func createRouteRecord[T any](c *gin.Context, record T, label string) {
+	err := gorm.G[T](models.DB).Create(c.Request.Context(), &record)
+	if !apiFailed(c, err, "Failed to create "+label+": ") {
+		service.InvalidateModelRouteCache()
+		common.Success(c, record)
+	}
+}
+
+func updateRouteRecord[T any](c *gin.Context, id uint64, changes T, label string) {
+	_, err := gorm.G[T](models.DB).Where("id = ?", id).Updates(c.Request.Context(), changes)
+	if !apiFailed(c, err, "Failed to update "+label+": ") {
+		service.InvalidateModelRouteCache()
+		reloadRouteRecord[T](c, id, label)
+	}
+}
+
+func reloadRouteRecord[T any](c *gin.Context, id uint64, label string) {
+	record, err := gorm.G[T](models.DB).Where("id = ?", id).First(c.Request.Context())
+	apiResult(c, record, err, "Failed to retrieve updated "+label+": ")
+}
+
+func finishRouteDelete(c *gin.Context, rows int, err error, label, missing string) {
+	if apiFailed(c, err, "Failed to delete "+label+": ") {
+		return
+	}
+	service.InvalidateModelRouteCache()
+	if rows == 0 {
+		common.NotFound(c, missing)
+		return
+	}
+	common.Success(c, nil)
+}
+
+func bindModel(c *gin.Context) *models.Model {
+	var req ModelRequest
+	if !bindBody(c, &req) {
+		return nil
+	}
+	if err := validateModelLimits(req); err != nil {
+		common.BadRequest(c, err.Error())
+		return nil
+	}
+	if err := validateModelDiscovery(req.Discovery); err != nil {
+		common.BadRequest(c, err.Error())
+		return nil
+	}
+	return &models.Model{
+		Name:         req.Name,
+		Remark:       req.Remark,
+		MaxRetry:     req.MaxRetry,
+		TimeOut:      req.TimeOut,
+		Strategy:     cmp.Or(req.Strategy, consts.BalancerDefault),
+		Breaker:      &req.Breaker,
+		PreferDirect: req.PreferDirect,
+		Discovery:    req.Discovery,
+	}
 }
 
 func CreateModel(c *gin.Context) {
-	var req ModelRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	model := bindModel(c)
+	if model == nil || !nameAvailable[models.Model](c, model.Name, fmt.Sprintf("Model: %s already exists", model.Name)) {
 		return
 	}
-	if err := validateModelLimits(req); err != nil {
-		common.BadRequest(c, err.Error())
+	order, err := service.NextModelDisplayOrder(models.DB)
+	if apiFailed(c, err, "Failed to query model order: ") {
 		return
 	}
-	if err := validateModelDiscovery(req.Discovery); err != nil {
-		common.BadRequest(c, err.Error())
-		return
-	}
-
-	count, err := gorm.G[models.Model](models.DB).Where("name = ?", req.Name).Count(c.Request.Context(), "id")
-	if err != nil {
-		common.InternalServerError(c, "Database error: "+err.Error())
-		return
-	}
-	if count > 0 {
-		common.BadRequest(c, fmt.Sprintf("Model: %s already exists", req.Name))
-		return
-	}
-	strategy := req.Strategy
-	if strategy == "" {
-		strategy = consts.BalancerDefault
-	}
-
-	var maxDisplayOrder int
-	if err := models.DB.Model(&models.Model{}).
-		Select("COALESCE(MAX(display_order), 0)").
-		Scan(&maxDisplayOrder).Error; err != nil {
-		common.InternalServerError(c, "Failed to query model order: "+err.Error())
-		return
-	}
-
-	model := models.Model{
-		Name:         req.Name,
-		Remark:       req.Remark,
-		MaxRetry:     req.MaxRetry,
-		TimeOut:      req.TimeOut,
-		Strategy:     strategy,
-		Breaker:      &req.Breaker,
-		PreferDirect: req.PreferDirect,
-		DisplayOrder: maxDisplayOrder + 1,
-		Discovery:    req.Discovery,
-	}
-
-	if err := gorm.G[models.Model](models.DB).Create(c.Request.Context(), &model); err != nil {
-		common.InternalServerError(c, "Failed to create model: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	common.Success(c, model)
+	model.DisplayOrder = order
+	createRouteRecord(c, *model, "model")
 }
 
 func UpdateModel(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
-
-	var req ModelRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	updates := bindModel(c)
+	if updates == nil {
 		return
 	}
-	if err := validateModelLimits(req); err != nil {
-		common.BadRequest(c, err.Error())
+	current, ok := routeRecord[models.Model](c, id, "Model not found", "Database error: ")
+	if !ok {
 		return
 	}
-	if err := validateModelDiscovery(req.Discovery); err != nil {
-		common.BadRequest(c, err.Error())
-		return
-	}
-
-	current, err := gorm.G[models.Model](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			common.NotFound(c, "Model not found")
-			return
-		}
-		common.InternalServerError(c, "Database error: "+err.Error())
-		return
-	}
-
-	if current.Name != req.Name && service.PrivacyEngine().ReferencesModel(current.Name) {
+	if current.Name != updates.Name && service.PrivacyEngine().ReferencesModel(current.Name) {
 		common.BadRequest(c, "Update the privacy policy before renaming this model")
 		return
 	}
-	strategy := req.Strategy
-	if strategy == "" {
-		strategy = consts.BalancerDefault
-	}
-
-	updates := models.Model{
-		Name:         req.Name,
-		Remark:       req.Remark,
-		MaxRetry:     req.MaxRetry,
-		TimeOut:      req.TimeOut,
-		Strategy:     strategy,
-		Breaker:      &req.Breaker,
-		PreferDirect: req.PreferDirect,
-		Discovery:    req.Discovery,
-	}
-
-	if _, err := gorm.G[models.Model](models.DB).Where("id = ?", id).Updates(c.Request.Context(), updates); err != nil {
-		common.InternalServerError(c, "Failed to update model: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	updatedModel, err := gorm.G[models.Model](models.DB).Where("id = ?", id).First(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve updated model: "+err.Error())
-		return
-	}
-
-	common.Success(c, updatedModel)
+	updateRouteRecord(c, id, *updates, "model")
 }
 
 func UpdateModelOrder(c *gin.Context) {
 	var req ModelOrderRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.BadRequest(c, "Invalid request body: "+err.Error())
+	if !bindBody(c, &req) {
 		return
 	}
 	if len(req.ModelIDs) == 0 {
@@ -397,7 +364,7 @@ func UpdateModelOrder(c *gin.Context) {
 	}
 
 	seen := make(map[uint]struct{}, len(req.ModelIDs))
-	modelIDs := make([]uint, 0, len(req.ModelIDs))
+	modelIDs := req.ModelIDs
 	for _, modelID := range req.ModelIDs {
 		if modelID == 0 {
 			common.BadRequest(c, "model_ids contains invalid value 0")
@@ -408,7 +375,6 @@ func UpdateModelOrder(c *gin.Context) {
 			return
 		}
 		seen[modelID] = struct{}{}
-		modelIDs = append(modelIDs, modelID)
 	}
 
 	var existCount int64
@@ -444,13 +410,10 @@ func UpdateModelOrder(c *gin.Context) {
 }
 
 func DeleteModel(c *gin.Context) {
-	idStr := c.Param("id")
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil {
-		common.BadRequest(c, "Invalid ID format")
+	id, ok := requestID(c)
+	if !ok {
 		return
 	}
-
 	if e := service.PrivacyEngine(); e.Active() {
 		var m models.Model
 		if err := models.DB.WithContext(c.Request.Context()).Select("name").Where("id = ?", id).Limit(1).Find(&m).Error; err != nil {
@@ -463,16 +426,5 @@ func DeleteModel(c *gin.Context) {
 		}
 	}
 	result, err := gorm.G[models.Model](models.DB).Where("id = ?", id).Delete(c.Request.Context())
-	if err != nil {
-		common.InternalServerError(c, "Failed to delete model: "+err.Error())
-		return
-	}
-	service.InvalidateModelRouteCache()
-
-	if result == 0 {
-		common.NotFound(c, "Model not found")
-		return
-	}
-
-	common.Success(c, nil)
+	finishRouteDelete(c, result, err, "model", "Model not found")
 }

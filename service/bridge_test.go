@@ -3,13 +3,18 @@ package service
 import (
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/privacy"
 )
 
 // 接线的测试。翻译本身（逐字段映射、有损记账）在 bridge 包里测；这里只测属于本层的
@@ -32,97 +37,182 @@ func TestServableTypes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.style, func(t *testing.T) {
 			got := ServableTypes(tc.style)
-			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			if !slices.Equal(got, tc.want) {
 				t.Fatalf("ServableTypes(%q) = %v，期望 %v", tc.style, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestPreferDirect(t *testing.T) {
-	openaiProvider := models.Provider{Name: "a", Type: consts.StyleOpenAI}
-	anotherOpenAI := models.Provider{Name: "b", Type: consts.StyleOpenAI}
-	anthropicProvider := models.Provider{Name: "c", Type: consts.StyleAnthropic}
-
-	t.Run("订阅与同协议 API 都参与调度", func(t *testing.T) {
-		for _, style := range []string{consts.StyleOpenAI, consts.StyleOpenAIRes} {
-			got := poolFor([]models.Provider{anthropicProvider, {Type: consts.StyleChatGPT}, {Type: style}}, style, nil)
-			if len(got) != 2 || got[0].Type != consts.StyleChatGPT || got[1].Type != style {
-				t.Errorf("%s: direct pool = %v", style, got)
+func TestPoolFor(t *testing.T) {
+	const chat, res, alt, sub = consts.StyleOpenAI, consts.StyleOpenAIRes, consts.StyleAnthropic, consts.StyleChatGPT
+	for _, tc := range []struct {
+		name, style string
+		prefer      *bool
+		input, want []string
+	}{
+		{"empty", chat, nil, nil, nil},
+		{"legacy defaults to direct", chat, nil, []string{alt, chat}, []string{chat}},
+		{"single direct", chat, new(true), []string{chat, alt}, []string{chat}},
+		{"all direct providers", chat, nil, []string{alt, chat, chat}, []string{chat, chat}},
+		{"conversion only", chat, new(true), []string{alt}, []string{alt}},
+		{"weighted mix", chat, new(false), []string{chat, alt}, []string{chat, alt}},
+		{"chat with subscription", chat, nil, []string{alt, sub, chat}, []string{sub, chat}},
+		{"responses with subscription", res, nil, []string{alt, sub, res}, []string{sub, res}},
+		{"subscription does not displace converter", chat, nil, []string{alt, sub}, []string{alt, sub}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var providers []models.Provider
+			for _, style := range tc.input {
+				providers = append(providers, models.Provider{Type: style})
 			}
-		}
-	})
-
-	t.Run("本协议的都在时转换候选不进池", func(t *testing.T) {
-		got := preferDirect([]models.Provider{anthropicProvider, openaiProvider, anotherOpenAI}, consts.StyleOpenAI)
-		if len(got) != 2 {
-			t.Fatalf("应当只剩本协议的两家: %v", got)
-		}
-		for _, p := range got {
-			if p.Type != consts.StyleOpenAI {
-				t.Fatalf("混进了别的协议: %v", got)
+			var got []string
+			for _, p := range poolFor(providers, tc.style, tc.prefer) {
+				got = append(got, p.Type)
 			}
-		}
-	})
-
-	t.Run("只有一家本协议的也要它", func(t *testing.T) {
-		// 现实里最常见的形状就是"这个模型只挂了一家上游，而它正好说客户端的话"。
-		// 判据是"有没有"，不是"够不够多"——按数量挑会让这种模型白白走一趟转换
-		got := preferDirect([]models.Provider{anthropicProvider, openaiProvider}, consts.StyleOpenAI)
-		if len(got) != 1 || got[0].Name != openaiProvider.Name {
-			t.Fatalf("应当只留那家本协议的: %v", got)
-		}
-	})
-
-	t.Run("一个本协议的都没有才退回转换候选", func(t *testing.T) {
-		got := preferDirect([]models.Provider{anthropicProvider}, consts.StyleOpenAI)
-		if len(got) != 1 || got[0].Name != anthropicProvider.Name {
-			t.Fatalf("应当退回转换候选: %v", got)
-		}
-	})
-
-	t.Run("本来就是空的", func(t *testing.T) {
-		if got := preferDirect(nil, consts.StyleOpenAI); len(got) != 0 {
-			t.Fatalf("空候选不该凭空造出东西: %v", got)
-		}
-	})
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("pool=%v want=%v", got, tc.want)
+			}
+		})
+	}
 }
 
-func TestPoolFor(t *testing.T) {
-	openaiProvider := models.Provider{Name: "a", Type: consts.StyleOpenAI}
-	anthropicProvider := models.Provider{Name: "c", Type: consts.StyleAnthropic}
-	all := []models.Provider{openaiProvider, anthropicProvider}
-	on, off := true, false
+func TestRestrictRoutesDirectPreference(t *testing.T) {
+	meta := ProvidersWithMeta{
+		ProviderMap: map[uint]models.Provider{
+			1: {Type: consts.StyleOpenAI},
+			2: {Type: consts.StyleAnthropic},
+			3: {Type: consts.StyleChatGPT},
+		},
+		ModelWithProviderMap: map[uint]models.ModelWithProvider{
+			11: {ProviderID: 1},
+			12: {ProviderID: 2},
+			13: {ProviderID: 3},
+		},
+		WeightItems:       map[uint]int{12: 4, 13: 7},
+		BackupWeightItems: map[uint]int{11: 2},
+	}
+	for _, tc := range []struct {
+		name     string
+		allowed  []uint
+		prefer   *bool
+		noBackup bool
+		primary  map[uint]int
+		backup   map[uint]int
+	}{
+		{
+			name:    "direct backup retains subscription",
+			allowed: []uint{11, 12, 13},
+			primary: map[uint]int{13: 7},
+			backup:  map[uint]int{11: 2},
+		},
+		{
+			name:     "inactive direct cannot displace converter",
+			allowed:  []uint{11, 12, 13},
+			noBackup: true,
+			primary:  map[uint]int{12: 4, 13: 7},
+		},
+		{
+			name:    "denied direct cannot displace converter",
+			allowed: []uint{12, 13},
+			prefer:  new(true),
+			primary: map[uint]int{12: 4, 13: 7},
+		},
+		{
+			name:    "weighted mix still respects permissions",
+			allowed: []uint{11, 12},
+			prefer:  new(false),
+			primary: map[uint]int{12: 4},
+			backup:  map[uint]int{11: 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := privacy.Default()
+			cfg.Policies[0].Mode = "enforce"
+			cfg.Policies[0].Associations = tc.allowed
+			engine, err := privacy.Compile(cfg, 1)
+			requireNoError(t, err)
+			routes := deepCopyProvidersWithMeta(&meta)
+			routes.preferDirect = tc.prefer
+			if tc.noBackup {
+				routes.BackupWeightItems = nil
+			}
+			requireNoError(t, restrictRoutes(routes, engine.MatchRequest(1, "m"), consts.StyleOpenAI))
+			if !maps.Equal(routes.WeightItems, tc.primary) || !maps.Equal(routes.BackupWeightItems, tc.backup) {
+				t.Fatalf("primary=%v backup=%v", routes.WeightItems, routes.BackupWeightItems)
+			}
+		})
+	}
+}
 
-	t.Run("开关打开：只留本协议", func(t *testing.T) {
-		got := poolFor(all, consts.StyleOpenAI, &on)
-		if len(got) != 1 || got[0].Type != consts.StyleOpenAI {
-			t.Fatalf("打开时就该只剩本协议的: %v", got)
+func TestBalanceChatBridgeUnsupported(t *testing.T) {
+	setupBalanceTestDB(t)
+	primary, primaryCalls := newUpstream(t, http.StatusOK, `{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+	backup, backupCalls := newUpstream(t, http.StatusOK, `{"choices":[]}`)
+	const primaryID = 90101
+	meta := balanceTestMeta(primary.URL, backup.URL)
+	link := meta.ModelWithProviderMap[101]
+	delete(meta.ModelWithProviderMap, 101)
+	link.ID = primaryID
+	meta.ModelWithProviderMap[primaryID] = link
+	meta.WeightItems = map[uint]int{primaryID: 1}
+	provider := meta.ProviderMap[1]
+	provider.Type = consts.StyleAnthropic
+	meta.ProviderMap[1] = provider
+	meta.Breaker = true
+	meta.MaxRetry = 1
+	unsupported := Before{Model: "bridge-skip", raw: []byte(`{"model":"bridge-skip","n":4,"messages":[{"role":"user","content":"hi"}]}`)}
+	t.Run("one POST budget", func(t *testing.T) {
+		_, log := chatOK(t, consts.StyleOpenAI, unsupported, *deepCopyProvidersWithMeta(&meta))
+		if !log.Backup || log.Retry != 0 || log.BridgeNotes != "" ||
+			log.ProviderName != "backup-provider" || atomic.LoadInt32(backupCalls) != 1 {
+			t.Fatalf("expected clean first dispatch to backup, log=%+v", log)
+		}
+		rows := waitChatLogs(t, unsupported.Model, 1)
+		if len(rows) != 1 || rows[0].TraceID != log.TraceID || rows[0].ProviderName != "primary-provider" || rows[0].Backup || !strings.Contains(rows[0].Error, "cannot bridge") {
+			t.Fatalf("unexpected skip logs: %+v", rows)
 		}
 	})
-
-	t.Run("开关关掉：整池留下，由权重说话", func(t *testing.T) {
-		got := poolFor(all, consts.StyleOpenAI, &off)
-		if len(got) != 2 {
-			t.Fatalf("关掉后本协议与可转换协议都要在池子里: %v", got)
+	t.Run("all incompatible", func(t *testing.T) {
+		routes := deepCopyProvidersWithMeta(&meta)
+		other := routes.ProviderMap[2]
+		other.Type = consts.StyleAnthropic
+		routes.ProviderMap = map[uint]models.Provider{1: provider, 2: other}
+		routes.Breaker = false
+		before := unsupported
+		before.Model = "no-match"
+		calls := atomic.LoadInt32(backupCalls)
+		err := chatFailureForTest(t, t.Context(), before, *routes)
+		if !strings.Contains(err.Error(), "cannot bridge") || !strings.Contains(err.Error(), "backup providers exhausted") || atomic.LoadInt32(backupCalls) != calls {
+			t.Fatalf("expected bounded exhaustion without POST: %v", err)
+		}
+		if rows := waitChatLogs(t, before.Model, 2); len(rows) != 2 || rows[0].TraceID != rows[1].TraceID || rows[0].Retry != 0 || rows[1].Retry != 0 {
+			t.Fatalf("expected one rejection per route: %+v", rows)
 		}
 	})
-
-	t.Run("没配过（老模型 nil）：按打开处理", func(t *testing.T) {
-		// 转换功能上线前建的模型这一列是空的。若把 nil 当成"关"，这些模型的候选池
-		// 会凭空多出别协议的上游——升级一次就静默改变了既有流量分配
-		got := poolFor(all, consts.StyleOpenAI, nil)
-		if len(got) != 1 || got[0].Type != consts.StyleOpenAI {
-			t.Fatalf("nil 应当等价于打开: %v", got)
+	t.Run("local skip after real rejection", func(t *testing.T) {
+		up, calls := newUpstream(t, http.StatusUnprocessableEntity, `{"error":"original rejection"}`)
+		routes := balanceTestMeta(up.URL, primary.URL)
+		routes.MaxRetry = 2
+		other := routes.ProviderMap[2]
+		other.Type = consts.StyleAnthropic
+		routes.ProviderMap[2] = other
+		err := chatFailureForTest(t, t.Context(), unsupported, routes)
+		if relay, ok := errors.AsType[*RelayError](err); !ok || relay.Status != http.StatusUnprocessableEntity || !strings.Contains(err.Error(), "original rejection") || atomic.LoadInt32(calls) != 1 {
+			t.Fatalf("lost last upstream failure: %v", err)
 		}
 	})
-
-	t.Run("池子里没有本协议的：开关开着也只剩兜底的那家", func(t *testing.T) {
-		// 与 preferDirect 的兜底一致：开着是"优先"，不是"只用本协议"，否则这个
-		// 模型直接变成没有可用上游
-		got := poolFor([]models.Provider{anthropicProvider}, consts.StyleOpenAI, &on)
-		if len(got) != 1 || got[0].Name != anthropicProvider.Name {
-			t.Fatalf("应当退回转换候选: %v", got)
+	t.Run("healthy after local rejections", func(t *testing.T) {
+		for range balancers.MaxFailures {
+			routes := deepCopyProvidersWithMeta(&meta)
+			routes.BackupWeightItems = nil
+			if err := chatFailureForTest(t, t.Context(), unsupported, *routes); !strings.Contains(err.Error(), "cannot bridge") {
+				t.Errorf("expected local rejection: %v", err)
+			}
+		}
+		_, log := chatOK(t, consts.StyleOpenAI, relayInput(), *deepCopyProvidersWithMeta(&meta))
+		if log.Backup || atomic.LoadInt32(primaryCalls) != 1 {
+			t.Fatalf("compatible request missed primary: log=%+v", log)
 		}
 	})
 }

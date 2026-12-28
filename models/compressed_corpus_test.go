@@ -9,24 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/atopos31/llmio/pkg/compress"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
-// 本文件守的是一类**合成语料永远发现不了的错误**：分块或编解码改了，
-// 存量库里的数据就再也读不回来。
-//
-// 为什么合成语料不够：body_test.go / chunker_test.go 那批数据是自己生成、
-// 自己消费的。写与读用的是同一份代码，**永远自洽**：改了帧头布局、换了
-// codec、把引用序列从小端改成大端，它们照样全绿，而线上库里的数据已经
-// 按老格式固化了。
-//
 // 具体能抓到什么、抓不到什么，要分清楚（这决定了它的信任边界）：
 //
 //	能抓到（会导致存量数据读不出来或读出错内容）：
@@ -40,12 +32,6 @@ import (
 //	    off/size 切片，**不重新分块**，所以老库照样读得出来；作废的是
 //	    "新旧内容算不出同样的块"这件事，也就是跨版本去重失效。
 //	    这一类回归要靠体积观测，不是靠本文件。
-//
-// 真机用例同样覆盖不到上面那一段。body_real_test.go 遇到源库里的帧会直接
-// t.Fatalf（"这份副本跑过压缩，不是原始生产库"），serializer_real_test.go
-// 的断言也写明"这份副本是没迁过的生产库"。也就是说：
-// **input 已经是帧的库，读路径没有任何真机覆盖。**
-//
 // 语料有两级，默认跑第二级：
 //
 //  1. **真机全量语料**（环境变量给路径，不入库）。2026-10-27 的生产库备份实测
@@ -121,19 +107,56 @@ func compressedCorpus(t *testing.T) (*gorm.DB, string) {
 		t.Fatalf("语料不存在：%v", err)
 	}
 
-	db, err := gorm.Open(sqlite.Open(abs+"?_pragma=query_only(1)"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("打开语料失败：%v", err)
-	}
-	closeOnCleanup(t, db)
+	db := openRaw(t, abs+"?_pragma=query_only(1)")
 	// 组缓存只按组 id 索引，换库必须作废——否则会读到别的库里同号的组，
 	// 症状是"长度对得上、内容全错"，而且不报任何错。
 	blockStore.Reset()
 	return db, abs
 }
 
-// corpusStats 是遍历语料时顺手统计出来的形态分布。它只进日志，不参与判定；
-// 单独拿出来是为了让失败信息能说"这份语料里有多少行是哪种形态"。
+func testRows(t *testing.T, db *gorm.DB, query string, args ...any) iter.Seq[*sql.Rows] {
+	t.Helper()
+	rows, err := db.Raw(query, args...).Rows()
+	if err != nil {
+		t.Fatalf("查询失败 %s: %v", query, err)
+	}
+	return walkRows(t, rows, query)
+}
+
+func walkRows(t *testing.T, rows *sql.Rows, query string) iter.Seq[*sql.Rows] {
+	return func(yield func(*sql.Rows) bool) {
+		t.Helper()
+		defer rows.Close()
+		for rows.Next() {
+			if !yield(rows) {
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("遍历中断 %s: %v", query, err)
+		}
+	}
+}
+
+func scanRow(t *testing.T, rows *sql.Rows, dest ...any) {
+	t.Helper()
+	if err := rows.Scan(dest...); err != nil {
+		t.Fatalf("扫描失败：%v", err)
+	}
+}
+
+func storedInputFrame(t *testing.T, id int64, raw []byte) *compress.Frame {
+	t.Helper()
+	f, err := compress.Unmarshal(raw)
+	if errors.Is(err, compress.ErrNotFrame) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("行 %d 的帧头不可信：%v", id, err)
+	}
+	return &f
+}
+
 type corpusStats struct {
 	total, rowFrames, refFrames, plains, empties int64
 }
@@ -141,6 +164,25 @@ type corpusStats struct {
 func (s corpusStats) String() string {
 	return fmt.Sprintf("语料 %d 行：逐行帧 %d｜引用帧 %d｜历史明文 %d｜空 %d",
 		s.total, s.rowFrames, s.refFrames, s.plains, s.empties)
+}
+
+func (s *corpusStats) inspect(t *testing.T, id int64, raw []byte) *compress.Frame {
+	t.Helper()
+	s.total++
+	f := storedInputFrame(t, id, raw)
+	switch {
+	case len(raw) == 0:
+		s.empties++
+	case f == nil:
+		s.plains++
+	case f.Type == compress.TypeRowFrame:
+		s.rowFrames++
+	case f.Type == compress.TypeBlockRefs:
+		s.refFrames++
+	default:
+		t.Fatalf("行 %d 的 input 里装着 %s 帧，这一列不装这种", id, f.Type)
+	}
+	return f
 }
 
 // TestCompressedCorpus_EveryRowReadsBack 逐行把 input 的帧解成明文。
@@ -154,50 +196,20 @@ func TestCompressedCorpus_EveryRowReadsBack(t *testing.T) {
 	ctx := context.Background()
 	manifest := loadCorpusManifest(t, corpus)
 
-	rows, err := db.Raw(`SELECT id, input FROM chat_ios ORDER BY id`).Rows()
-	if err != nil {
-		t.Fatalf("扫描语料失败：%v", err)
-	}
-	defer rows.Close()
-
 	var (
 		st            corpusStats
 		checked       int64
 		mismatched    int64
 		firstMismatch string
 	)
-	for rows.Next() {
-		var (
-			id  int64
-			raw []byte
-		)
-		if err := rows.Scan(&id, &raw); err != nil {
-			t.Fatalf("扫描失败：%v", err)
-		}
-		st.total++
-		if len(raw) == 0 {
-			st.empties++
+	for rows := range testRows(t, db, "SELECT id, input FROM chat_ios ORDER BY id") {
+		var id int64
+		var raw []byte
+		scanRow(t, rows, &id, &raw)
+		f := st.inspect(t, id, raw)
+		if f == nil {
 			continue
 		}
-
-		f, ferr := compress.Unmarshal(raw)
-		if errors.Is(ferr, compress.ErrNotFrame) {
-			// 历史明文行：原样放行，什么都不做。2026-10-27 那份备份里有 26 行。
-			st.plains++
-			continue
-		}
-		if ferr != nil {
-			t.Fatalf("行 %d 的帧头不可信：%v", id, ferr)
-		}
-		switch f.Type {
-		case compress.TypeRowFrame:
-			st.rowFrames++
-		case compress.TypeBlockRefs:
-			st.refFrames++
-		default:
-			t.Fatalf("行 %d 的 input 里装着 %s 帧，这一列不装这种", id, f.Type)
-		}
-
 		plain, err := UnpackBody(ctx, db, raw)
 		if err != nil {
 			t.Fatalf("行 %d（%s）解不开：%v", id, f.Type, err)
@@ -213,9 +225,6 @@ func TestCompressedCorpus_EveryRowReadsBack(t *testing.T) {
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("遍历中断：%v", err)
-	}
 
 	t.Logf("%s；比对指纹 %d 行", st, checked)
 	if mismatched > 0 {
@@ -227,23 +236,11 @@ func TestCompressedCorpus_EveryRowReadsBack(t *testing.T) {
 	}
 }
 
-// TestCompressedCorpus_BlockDigestsMatchContent 是这套方案内容正确性的硬判据。
-//
 // 块的 Digest 是 SHA-256 截断到 128 位（compress.Digest），写入时就等于内容
 // 本身。所以"组里的切片重新算一遍摘要，与块表里存的比"同时证明三件事：
 // 组帧没坏、偏移没漂、内容没被改。
-//
-// 反向的后果是设计好的：帧头、codec、引用编码或 off/size 的语义一变，
-// 老库的引用就会指到不对的内容上。读路径那时未必报错（帧头仍合法），
-// 只会读出**错的内容**——所以这条必须逐块核对，不能抽样。
 func TestCompressedCorpus_BlockDigestsMatchContent(t *testing.T) {
 	db, _ := compressedCorpus(t)
-
-	rows, err := db.Raw(`SELECT group_id, id, digest, size, off FROM blocks ORDER BY group_id, off`).Rows()
-	if err != nil {
-		t.Fatalf("读块表失败：%v", err)
-	}
-	defer rows.Close()
 
 	var (
 		nBlocks, nGroups int64
@@ -255,16 +252,17 @@ func TestCompressedCorpus_BlockDigestsMatchContent(t *testing.T) {
 		curGID           int64 = -1
 		curPlain         []byte
 	)
-	for rows.Next() {
-		var (
-			gid, bid int64
-			digest   []byte
-			size     int
-			off      int
-		)
-		if err := rows.Scan(&gid, &bid, &digest, &size, &off); err != nil {
-			t.Fatalf("扫描失败：%v", err)
+	record := func(counter *int64, format string, args ...any) {
+		*counter++
+		if firstBad == "" {
+			firstBad = fmt.Sprintf(format, args...)
 		}
+	}
+	for rows := range testRows(t, db, "SELECT group_id, id, digest, size, off FROM blocks ORDER BY group_id, off") {
+		var gid, bid int64
+		var digest []byte
+		var size, off int
+		scanRow(t, rows, &gid, &bid, &digest, &size, &off)
 		if gid != curGID {
 			var raw []byte
 			var rawLen int
@@ -277,25 +275,16 @@ func TestCompressedCorpus_BlockDigestsMatchContent(t *testing.T) {
 			plain, wasFrame, err := compress.DecompressBytes(raw)
 			switch {
 			case err != nil:
-				badGroup++
-				if firstBad == "" {
-					firstBad = fmt.Sprintf("组 %d 解不开：%v", gid, err)
-				}
+				record(&badGroup, "组 %d 解不开：%v", gid, err)
 				plain = nil
 			case !wasFrame:
-				badGroup++
-				if firstBad == "" {
-					firstBad = fmt.Sprintf("组 %d 存的不是帧", gid)
-				}
+				record(&badGroup, "组 %d 存的不是帧", gid)
 				plain = nil
 			}
 			curPlain = plain
 			// raw_len 是封口时记下的原始长度，必须与解出来的长度一致。
 			if curPlain != nil && rawLen != len(curPlain) {
-				badRLen++
-				if firstBad == "" {
-					firstBad = fmt.Sprintf("组 %d 的 raw_len=%d，解开是 %d 字节", gid, rawLen, len(curPlain))
-				}
+				record(&badRLen, "组 %d 的 raw_len=%d，解开是 %d 字节", gid, rawLen, len(curPlain))
 			}
 			curGID = gid
 		}
@@ -305,29 +294,17 @@ func TestCompressedCorpus_BlockDigestsMatchContent(t *testing.T) {
 			continue // 组已经报过错了，别对每个块重复刷同一条
 		}
 		if len(digest) != 16 {
-			badDigest++
-			if firstBad == "" {
-				firstBad = fmt.Sprintf("块 %d 的摘要长度是 %d，应当是 16", bid, len(digest))
-			}
+			record(&badDigest, "块 %d 的摘要长度是 %d，应当是 16", bid, len(digest))
 			continue
 		}
-		if off < 0 || size < 0 || off+size > len(curPlain) {
-			badRange++
-			if firstBad == "" {
-				firstBad = fmt.Sprintf("块 %d 的范围 %d..%d 超出组长 %d", bid, off, off+size, len(curPlain))
-			}
+		if off < 0 || size < 0 || off > len(curPlain)-size {
+			record(&badRange, "块 %d 的范围 %d..%d 超出组长 %d", bid, off, off+size, len(curPlain))
 			continue
 		}
 		want := compress.Digest(curPlain[off : off+size])
 		if !bytes.Equal(want[:], digest) {
-			badDigest++
-			if firstBad == "" {
-				firstBad = fmt.Sprintf("块 %d 的摘要与组内内容不符（%d 字节）", bid, size)
-			}
+			record(&badDigest, "块 %d 的摘要与组内内容不符（%d 字节）", bid, size)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("遍历中断：%v", err)
 	}
 
 	t.Logf("块 %d 个 / 组 %d 个；摘要不符 %d｜范围越界 %d｜组帧坏 %d｜raw_len 不符 %d",
@@ -341,12 +318,6 @@ func TestCompressedCorpus_BlockDigestsMatchContent(t *testing.T) {
 	}
 }
 
-// TestCompressedCorpus_NoDanglingRefs 每一行引用的块 id 都必须存在。
-//
-// 悬空引用是"块表被清理过、但引用帧没更新"的指纹。危害是"读不出来"而不是
-// "读出错内容"，但它只有在真数据上才查得到——合成语料里块与引用是同一次
-// 写入产生的，永远配得上。
-//
 // 实现上把整张块 id 拉进内存：真机 30 万个 int64 约 2.4 MiB，比一句几千个
 // 占位符的 IN 干净，也不依赖 SQLite 有没有编译进 JSON1。
 func TestCompressedCorpus_NoDanglingRefs(t *testing.T) {
@@ -364,37 +335,19 @@ func TestCompressedCorpus_NoDanglingRefs(t *testing.T) {
 		t.Fatal("块表是空的，这条断言等于没跑")
 	}
 
-	rows, err := db.Raw(`SELECT id, input FROM chat_ios WHERE input IS NOT NULL AND length(input) > 0`).Rows()
-	if err != nil {
-		t.Fatalf("扫描语料失败：%v", err)
-	}
-	defer rows.Close()
-
 	var (
 		refRows, refsChecked, dangling int64
 		firstBad                       string
 	)
-	for rows.Next() {
-		var (
-			id  int64
-			raw []byte
-		)
-		if err := rows.Scan(&id, &raw); err != nil {
-			t.Fatalf("扫描失败：%v", err)
-		}
-		f, err := compress.Unmarshal(raw)
-		if errors.Is(err, compress.ErrNotFrame) {
+	for rows := range testRows(t, db, "SELECT id, input FROM chat_ios WHERE input IS NOT NULL AND length(input) > 0") {
+		var id int64
+		var raw []byte
+		scanRow(t, rows, &id, &raw)
+		f := storedInputFrame(t, id, raw)
+		if f == nil || f.Type != compress.TypeBlockRefs {
 			continue
 		}
-		// 先判错误再判类型：Unmarshal 在 ErrCorrupt 时返回零值 Frame{}，
-		// Type 是 0，先比类型会把坏帧当成"不是引用帧"静默跳过。
-		if err != nil {
-			t.Fatalf("行 %d 的帧头不可信：%v", id, err)
-		}
-		if f.Type != compress.TypeBlockRefs {
-			continue
-		}
-		refs, err := DecodeRefsFrame(f)
+		refs, err := DecodeRefsFrame(*f)
 		if err != nil {
 			t.Fatalf("行 %d 的引用序列坏了：%v", id, err)
 		}
@@ -417,9 +370,6 @@ func TestCompressedCorpus_NoDanglingRefs(t *testing.T) {
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("遍历中断：%v", err)
-	}
 
 	t.Logf("引用帧 %d 行 / %d 条引用；悬空 %d 行", refRows, refsChecked, dangling)
 	if refRows == 0 {
@@ -430,14 +380,7 @@ func TestCompressedCorpus_NoDanglingRefs(t *testing.T) {
 	}
 }
 
-// ── 语料是否真的脱敏干净 ──────────────────────────────────────────────────
-
 // TestCompressedCorpus_HasNoRealContent 守住"这份语料能进公开仓库"。
-//
-// 它是从含真实用户 prompt 的生产库抽的。脱敏一旦失效，泄露是**永久且公开**的
-// ——仓库是 public，git 历史擦不掉，删了文件也没用。所以判据必须是可执行的
-// 硬判据，不能是"生成脚本里写了 sanitize 所以应该没问题"。
-//
 // 三层，从内容到形态：
 //  1. 正文（chat_ios.input / of_string / of_string_array）解开之后，每个字节
 //     都必须是 'a'..'z'。sanitize 的像就是这 26 个字符，任何偏离都意味着有
@@ -455,28 +398,16 @@ func TestCompressedCorpus_HasNoRealContent(t *testing.T) {
 	ctx := context.Background()
 
 	// 第 1 层：正文三列。
-	rows, err := db.Raw(`SELECT id, input, of_string, of_string_array FROM chat_ios ORDER BY id`).Rows()
-	if err != nil {
-		t.Fatalf("读正文失败：%v", err)
-	}
 	var bodies, textValsChecked int64
 	var sample []byte
-	for rows.Next() {
-		var (
-			id       int64
-			in       []byte
-			colStr   []byte
-			colArray []byte
-		)
-		if err := rows.Scan(&id, &in, &colStr, &colArray); err != nil {
-			rows.Close()
-			t.Fatalf("扫描正文失败：%v", err)
-		}
+	for rows := range testRows(t, db, "SELECT id, input, of_string, of_string_array FROM chat_ios ORDER BY id") {
+		var id int64
+		var in, colStr, colArray []byte
+		scanRow(t, rows, &id, &in, &colStr, &colArray)
 		if len(in) > 0 {
 			// input 可能是引用帧，必须走真正的解包（它要查块表）。
 			plain, err := UnpackBody(ctx, db, in)
 			if err != nil {
-				rows.Close()
 				t.Fatalf("行 %d 的 input 解不开（连内容都验不了，谈不上脱敏）：%v", id, err)
 			}
 			assertOnlyLowerAZ(t, plain, fmt.Sprintf("行 %d 的 input", id))
@@ -494,90 +425,52 @@ func TestCompressedCorpus_HasNoRealContent(t *testing.T) {
 			}
 			plain, _, err := compress.DecompressBytes(c.raw)
 			if err != nil {
-				rows.Close()
 				t.Fatalf("行 %d 的 %s 解不开：%v", id, c.name, err)
 			}
 			assertOnlyLowerAZ(t, plain, fmt.Sprintf("行 %d 的 %s", id, c.name))
 			bodies++
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		t.Fatalf("遍历正文中断：%v", err)
-	}
-	rows.Close()
 
 	// 第 2 层：块组。正文是经块表间接落库的，这条路径必须单独走一遍。
 	var groups int64
-	gr, err := db.Raw(`SELECT id, data FROM block_groups ORDER BY id`).Rows()
-	if err != nil {
-		t.Fatalf("读块组失败：%v", err)
-	}
-	for gr.Next() {
-		var (
-			gid int64
-			raw []byte
-		)
-		if err := gr.Scan(&gid, &raw); err != nil {
-			gr.Close()
-			t.Fatalf("扫描块组失败：%v", err)
-		}
+	for rows := range testRows(t, db, "SELECT id, data FROM block_groups ORDER BY id") {
+		var gid int64
+		var raw []byte
+		scanRow(t, rows, &gid, &raw)
 		plain, _, err := compress.DecompressBytes(raw)
 		if err != nil {
-			gr.Close()
 			t.Fatalf("组 %d 解不开：%v", gid, err)
 		}
 		assertOnlyLowerAZ(t, plain, fmt.Sprintf("块组 %d", gid))
 		groups++
 	}
-	if err := gr.Err(); err != nil {
-		gr.Close()
-		t.Fatalf("遍历块组中断：%v", err)
-	}
-	gr.Close()
 
 	// 第 3 层：所有表的 TEXT 值。
+	quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 	var tables []string
-	if err := db.Raw(`SELECT name FROM sqlite_master
-		WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).Scan(&tables).Error; err != nil {
-		t.Fatalf("读表名失败：%v", err)
-	}
+	mustDB(t, db.Raw("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'").Scan(&tables).Error)
 	for _, tbl := range tables {
-		var cols []struct {
-			Name string `gorm:"column:name"`
-			Type string `gorm:"column:type"`
-		}
-		if err := db.Raw(fmt.Sprintf(`PRAGMA table_info("%s")`, tbl)).Scan(&cols).Error; err != nil {
-			t.Fatalf("读 %s 的列信息失败：%v", tbl, err)
-		}
-		for _, col := range cols {
-			// typeof 限定在 SQL 里做：BLOB 帧不进这一层。
-			q := fmt.Sprintf(`SELECT "%s" FROM "%s" WHERE typeof("%s") = 'text' AND "%s" IS NOT NULL`,
-				col.Name, tbl, col.Name, col.Name)
-			r, err := db.Raw(q).Rows()
-			if err != nil {
-				t.Fatalf("读 %s.%s 失败：%v", tbl, col.Name, err)
-			}
-			for r.Next() {
+		var columns []string
+		mustDB(t, db.Raw("SELECT name FROM pragma_table_info(?)", tbl).Scan(&columns).Error)
+		for _, col := range columns {
+			name := quote(col)
+			q := fmt.Sprintf("SELECT %s FROM %s WHERE typeof(%s) = ?", name, quote(tbl), name)
+			for rows := range testRows(t, db, q, "text") {
 				var v sql.NullString
-				if err := r.Scan(&v); err != nil {
-					r.Close()
-					t.Fatalf("扫描 %s.%s 失败：%v", tbl, col.Name, err)
-				}
+				scanRow(t, rows, &v)
 				if !v.Valid {
 					continue
 				}
 				for i := 0; i < len(v.String); i++ {
 					if v.String[i] >= 0x80 {
-						r.Close()
 						t.Fatalf("%s.%s 第 %d 字节是 %#x：TEXT 列里出现非 ASCII"+
 							"（中文原文的特征就是 UTF-8 三字节），脱敏没盖到这一列",
-							tbl, col.Name, i, v.String[i])
+							tbl, col, i, v.String[i])
 					}
 				}
 				textValsChecked++
 			}
-			r.Close()
 		}
 	}
 
@@ -597,10 +490,6 @@ func TestCompressedCorpus_HasNoRealContent(t *testing.T) {
 	}
 }
 
-// assertOnlyLowerAZ 断言 b 的每个字节都在 'a'..'z'。
-//
-// 这正是 sanitize 的值域（'a' + c%26）。写成独立函数是为了失败信息能指出
-// 具体位置——脱敏失效时要能一眼看出漏在第几个字节。
 func assertOnlyLowerAZ(t *testing.T, b []byte, what string) {
 	t.Helper()
 	for i, c := range b {

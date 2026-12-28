@@ -2,81 +2,56 @@ package service
 
 import (
 	"errors"
-	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
 func setupChatGPTSetupDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "chatgpt-setup.db")), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.AutoMigrate(&models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.AuthKey{}); err != nil {
-		t.Fatal(err)
-	}
-	prev := models.DB
-	models.DB = db
+	db := setupServiceDB(t, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{}, &models.AuthKey{})
 	InvalidateModelRouteCache()
+	t.Cleanup(InvalidateModelRouteCache)
 	InvalidateAuthKeyCache()
-	t.Cleanup(func() {
-		InvalidateModelRouteCache()
-		InvalidateAuthKeyCache()
-		models.DB = prev
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(InvalidateAuthKeyCache)
 	return db
 }
 
 func seedSetupProvider(t *testing.T, db *gorm.DB, name, typ string) models.Provider {
 	t.Helper()
 	p := models.Provider{Name: name, Type: typ, Config: `{"base_url":"https://api.openai.com/v1"}`}
-	if err := db.Create(&p).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&p).Error)
 	return p
 }
 
-func seedSetupModelRoute(t *testing.T, db *gorm.DB, name string, providerID uint, upstream string, status, backup bool) (models.Model, models.ModelWithProvider) {
+func setupSubscription(t *testing.T) (*gorm.DB, models.Provider) {
+	t.Helper()
+	db := setupChatGPTSetupDB(t)
+	return db, seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+}
+
+func seedSetupModel(t *testing.T, db *gorm.DB, name string) models.Model {
 	t.Helper()
 	m := models.Model{Name: name, MaxRetry: 3, TimeOut: 45, Strategy: consts.BalancerRotor, Remark: "keep"}
-	if err := db.Create(&m).Error; err != nil {
-		t.Fatal(err)
-	}
-	r := models.ModelWithProvider{
-		ModelID: m.ID, ProviderID: providerID, ProviderModel: upstream,
-		Status: new(status), Backup: new(backup), ToolCall: new(true), Weight: 5,
-	}
-	if err := db.Create(&r).Error; err != nil {
-		t.Fatal(err)
-	}
-	return m, r
+	requireNoError(t, db.Create(&m).Error)
+	return m
 }
 
 func TestSetupChatGPTCapabilitiesMatchDiscoveryAndRouting(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	provider := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+	db, provider := setupSubscription(t)
 	caps := ChatGPTSetupCapabilities{ToolCall: new(false), Image: true, StructuredOutput: true}
-	if _, err := SetupChatGPTDeviceWithCapabilities(t.Context(), provider.ID, "unknown", "personal", "first", caps); err != nil {
-		t.Fatal(err)
-	}
+	_, err := SetupChatGPTDeviceWithCapabilities(t.Context(), provider.ID, "unknown", "personal", "first", caps)
+	requireNoError(t, err)
 	// Adding a second device with defaults must not reset capability settings.
-	if _, err := SetupChatGPTDevice(t.Context(), provider.ID, "unknown", "personal", "second"); err != nil {
-		t.Fatal(err)
-	}
+	_, err = SetupChatGPTDevice(t.Context(), provider.ID, "unknown", "personal", "second")
+	requireNoError(t, err)
 	var route models.ModelWithProvider
-	if err := db.First(&route).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.First(&route).Error)
 	for _, tc := range []struct {
 		style string
 		parse func([]byte) (*Before, error)
@@ -107,12 +82,9 @@ func TestSetupChatGPTCapabilitiesMatchDiscoveryAndRouting(t *testing.T) {
 }
 
 func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
+	db, provider := setupSubscription(t)
 	existing := models.Model{Name: "existing", MaxRetry: 1, TimeOut: 10, Strategy: consts.BalancerDefault, DisplayOrder: 7}
-	if err := db.Create(&existing).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&existing).Error)
 
 	authKeyCacheMu.Lock()
 	authKeyCache["marker"] = authKeyCacheEntry{authKey: &models.AuthKey{Key: "marker"}}
@@ -122,9 +94,7 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	modelRouteCacheMu.Unlock()
 
 	got, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if got.Model != "personal-code" || got.Device != "laptop" || got.KeyID == 0 {
 		t.Fatalf("unexpected result: %+v", got)
 	}
@@ -138,9 +108,7 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	}
 
 	var model models.Model
-	if err := db.Where("name = ?", "personal-code").First(&model).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Where("name = ?", "personal-code").First(&model).Error)
 	if model.MaxRetry < 1 || model.TimeOut < 1 || model.Strategy != consts.BalancerDefault {
 		t.Fatalf("new model violates model constraints: %+v", model)
 	}
@@ -149,28 +117,23 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	}
 
 	var routes []models.ModelWithProvider
-	if err := db.Where("model_id = ?", model.ID).Find(&routes).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Where("model_id = ?", model.ID).Find(&routes).Error)
 	if len(routes) != 1 {
 		t.Fatalf("routes = %d, want 1", len(routes))
 	}
-	route := routes[0]
-	if route.ProviderID != provider.ID || route.ProviderModel != "gpt-5-codex" {
-		t.Fatalf("unexpected route mapping: %+v", route)
+	want := models.ModelWithProvider{
+		Model: routes[0].Model, ModelID: model.ID, ProviderID: provider.ID, ProviderModel: "gpt-5-codex",
+		Status: new(true), Backup: new(false), ToolCall: new(true), Weight: 1,
+		StructuredOutput: new(false), Image: new(false), WithHeader: new(false),
+		CustomerHeaders: map[string]string{}, ExtraBody: map[string]any{},
+		InputPrice: new(0.0), CacheReadPrice: new(0.0), OutputPrice: new(0.0),
 	}
-	if route.Status == nil || !*route.Status || route.Backup == nil || *route.Backup ||
-		route.ToolCall == nil || !*route.ToolCall ||
-		route.StructuredOutput == nil || *route.StructuredOutput ||
-		route.Image == nil || *route.Image ||
-		route.WithHeader == nil || *route.WithHeader {
-		t.Fatalf("unexpected route flags: %+v", route)
+	if !reflect.DeepEqual(routes[0], want) {
+		t.Fatalf("unexpected route: %+v, want %+v", routes[0], want)
 	}
 
 	var key models.AuthKey
-	if err := db.First(&key, got.KeyID).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.First(&key, got.KeyID).Error)
 	if key.Name != "laptop" || key.Key != got.Key ||
 		key.Status == nil || !*key.Status ||
 		key.IOLog == nil || *key.IOLog ||
@@ -191,17 +154,14 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	}
 
 	loaded, err := GetAuthKey(t.Context(), got.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if loaded.ID != key.ID || (loaded.AllowAll != nil && *loaded.AllowAll) || (loaded.IOLog != nil && *loaded.IOLog) {
 		t.Fatalf("unexpected loaded key: %+v", loaded)
 	}
 }
 
 func TestSetupChatGPTDeviceModels(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	p := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+	db, p := setupSubscription(t)
 	setup := func(device string, image bool) ChatGPTDeviceSetup {
 		t.Helper()
 		result, err := SetupChatGPTDeviceModels(t.Context(), p.ID, "real-fast", "base", "express", device, ChatGPTSetupCapabilities{Image: image})
@@ -231,28 +191,21 @@ func TestSetupChatGPTDeviceModels(t *testing.T) {
 }
 
 func TestSetupChatGPTDeviceModelsReuseClientAndPreserveKey(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	p := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
+	db, p := setupSubscription(t)
 	first, err := SetupChatGPTDevice(t.Context(), p.ID, "real", "base", "one")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	var route models.ModelWithProvider
 	if err := db.First(&route).Error; err != nil || route.TierPolicy != "" || route.FastFallback {
 		t.Fatalf("wrong single-model defaults: %v", err)
 	}
-	if _, err := SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "two", ChatGPTSetupCapabilities{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "two", ChatGPTSetupCapabilities{})
+	requireNoError(t, err)
 	if err := db.First(&route, route.ID).Error; err != nil || route.TierPolicy != "" {
 		t.Fatalf("legacy policy was overwritten: %v", err)
 	}
-	if err := db.Model(&route).Updates(map[string]any{"tier_policy": "client", "fast_fallback": true}).Error; err != nil {
-		t.Fatal(err)
-	}
-	if _, err := SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "three", ChatGPTSetupCapabilities{}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Model(&route).Updates(map[string]any{"tier_policy": "client", "fast_fallback": true}).Error)
+	_, err = SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "three", ChatGPTSetupCapabilities{})
+	requireNoError(t, err)
 	key, err := GetAuthKey(t.Context(), first.Key)
 	if err != nil || key.AllowAll == nil || *key.AllowAll || !slices.Equal(key.Models, []string{"base"}) {
 		t.Fatalf("existing device scope changed: %v", err)
@@ -263,101 +216,107 @@ func TestSetupChatGPTDeviceModelsReuseClientAndPreserveKey(t *testing.T) {
 	}
 }
 
+func checkSetupCounts(t *testing.T, db *gorm.DB, names, routes, keys int64) {
+	t.Helper()
+	for model, want := range map[any]int64{&models.Model{}: names, &models.ModelWithProvider{}: routes, &models.AuthKey{}: keys} {
+		var count int64
+		requireNoError(t, db.Model(model).Count(&count).Error)
+		if count != want {
+			t.Fatalf("%T count %d, want %d", model, count, want)
+		}
+	}
+}
+
 func TestSetupChatGPTDeviceModelsConflictRollsBack(t *testing.T) {
-	for _, tc := range []struct{ name, policy string }{
-		{"base", "fast"}, {"base", "prefer_fast"}, {"express", ""}, {"express", "standard"}, {"express", "prefer_fast"},
+	for _, tc := range []struct {
+		name, model, upstream, policy string
+		weight                        int
+		enabled                       bool
+		want                          error
+	}{
+		{"base-fast", "base", "real", "fast", 5, true, ErrChatGPTRouteConflict},
+		{"base-prefer_fast", "base", "real", "prefer_fast", 5, true, ErrChatGPTRouteConflict},
+		{"express-default", "express", "real", "", 5, true, ErrChatGPTRouteConflict},
+		{"express-standard", "express", "real", "standard", 5, true, ErrChatGPTRouteConflict},
+		{"express-prefer_fast", "express", "real", "prefer_fast", 5, true, ErrChatGPTRouteConflict},
+		{"zero weight", "base", "real", "", 0, true, ErrChatGPTRouteUnavailable},
+		{"negative fast weight", "express", "real", "fast", -1, true, ErrChatGPTRouteUnavailable},
+		{"disabled takes precedence", "base", "real", "standard", 0, false, ErrChatGPTRouteDisabled},
+		{"upstream conflict takes precedence", "base", "other", "standard", -1, true, ErrChatGPTRouteConflict},
+		{"tier conflict takes precedence", "express", "real", "standard", 0, false, ErrChatGPTRouteConflict},
 	} {
-		t.Run(tc.name+"-"+tc.policy, func(t *testing.T) {
-			db := setupChatGPTSetupDB(t)
-			p := seedSetupProvider(t, db, "ChatGPT", consts.StyleChatGPT)
-			_, r := seedSetupModelRoute(t, db, tc.name, p.ID, "real", true, false)
-			if err := db.Model(&r).Update("tier_policy", tc.policy).Error; err != nil {
-				t.Fatal(err)
+		t.Run(tc.name, func(t *testing.T) {
+			db, p := setupSubscription(t)
+			m := seedSetupModel(t, db, tc.model)
+			route := models.ModelWithProvider{
+				ModelID: m.ID, ProviderID: p.ID, ProviderModel: tc.upstream, TierPolicy: tc.policy,
+				Status: new(tc.enabled), Backup: new(false), ToolCall: new(true), Weight: tc.weight,
 			}
+			requireNoError(t, db.Create(&route).Error)
+			generation := routeGeneration.Load()
 			got, err := SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "device", ChatGPTSetupCapabilities{})
-			if !errors.Is(err, ErrChatGPTRouteConflict) || got.Key != "" {
-				t.Fatalf("expected conflict without key: %v", err)
+			if !errors.Is(err, tc.want) || got.KeyID != 0 || got.Key != "" {
+				t.Fatalf("expected %v without a device key, got %v", tc.want, err)
 			}
-			for model, want := range map[any]int64{&models.Model{}: 1, &models.ModelWithProvider{}: 1, &models.AuthKey{}: 0} {
-				var count int64
-				if err := db.Model(model).Count(&count).Error; err != nil || count != want {
-					t.Fatalf("%T count %d, want %d: %v", model, count, want, err)
-				}
+			checkSetupCounts(t, db, 1, 1, 0)
+			var saved models.ModelWithProvider
+			requireNoError(t, db.First(&saved, route.ID).Error)
+			if saved.Weight != tc.weight || saved.TierPolicy != tc.policy || routeGeneration.Load() != generation {
+				t.Fatalf("rollback changed route or cache: weight=%d policy=%q", saved.Weight, saved.TierPolicy)
 			}
 		})
 	}
 }
 
+type setupState struct {
+	models []models.Model
+	routes []models.ModelWithProvider
+}
+
+func setupSnapshot(t *testing.T, db *gorm.DB) setupState {
+	t.Helper()
+	var state setupState
+	requireNoError(t, db.Order("id").Find(&state.models).Error)
+	requireNoError(t, db.Order("id").Find(&state.routes).Error)
+	return state
+}
+
 func TestSetupChatGPTDeviceReusesUniqueUsableRouteForAnotherDevice(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
-
+	db, provider := setupSubscription(t)
 	first, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "laptop")
-	if err != nil {
-		t.Fatal(err)
+	requireNoError(t, err)
+	before := setupSnapshot(t, db)
+	if len(before.models) != 1 || before.models[0].Name != "personal-code" || len(before.routes) != 1 || before.routes[0].ModelID != before.models[0].ID {
+		t.Fatal("missing original model route")
 	}
-	var modelBefore models.Model
-	if err := db.Where("name = ?", "personal-code").First(&modelBefore).Error; err != nil {
-		t.Fatal(err)
-	}
-	var routeBefore models.ModelWithProvider
-	if err := db.Where("model_id = ?", modelBefore.ID).First(&routeBefore).Error; err != nil {
-		t.Fatal(err)
-	}
-
 	second, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "desktop")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	if second.KeyID == first.KeyID || second.Key == first.Key || second.Device != "desktop" {
 		t.Fatalf("second device result invalid: first=%+v second=%+v", first, second)
 	}
 
-	var modelsCount, routeCount, keyCount int64
-	if err := db.Model(&models.Model{}).Where("name = ?", "personal-code").Count(&modelsCount).Error; err != nil || modelsCount != 1 {
-		t.Fatalf("models = %d err=%v", modelsCount, err)
-	}
-	if err := db.Model(&models.ModelWithProvider{}).Count(&routeCount).Error; err != nil || routeCount != 1 {
-		t.Fatalf("routes = %d err=%v", routeCount, err)
-	}
-	if err := db.Model(&models.AuthKey{}).Count(&keyCount).Error; err != nil || keyCount != 2 {
-		t.Fatalf("keys = %d err=%v", keyCount, err)
-	}
-
-	var modelAfter models.Model
-	if err := db.First(&modelAfter, modelBefore.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	var routeAfter models.ModelWithProvider
-	if err := db.First(&routeAfter, routeBefore.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if modelAfter.Remark != modelBefore.Remark || modelAfter.MaxRetry != modelBefore.MaxRetry || modelAfter.TimeOut != modelBefore.TimeOut {
-		t.Fatal("existing model was overwritten")
-	}
-	if routeAfter.ProviderID != routeBefore.ProviderID || routeAfter.ProviderModel != routeBefore.ProviderModel ||
-		routeAfter.Weight != routeBefore.Weight || routeAfter.UpdatedAt.After(routeBefore.UpdatedAt) {
-		t.Fatal("existing route was overwritten")
+	checkSetupCounts(t, db, 1, 1, 2)
+	if !reflect.DeepEqual(before, setupSnapshot(t, db)) {
+		t.Fatal("existing model or route was overwritten")
 	}
 
 	var key models.AuthKey
-	if err := db.First(&key, second.KeyID).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.First(&key, second.KeyID).Error)
 	if key.Name != "desktop" || len(key.Models) != 1 || key.Models[0] != "personal-code" || key.AllowAll == nil || *key.AllowAll {
 		t.Fatalf("second key invalid: %+v", key)
 	}
 }
 
 func TestSetupChatGPTDeviceReusesMixedModelWithoutChangingRoutes(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	sub := seedSetupProvider(t, db, "subscription", consts.StyleChatGPT)
+	db, sub := setupSubscription(t)
 	api := seedSetupProvider(t, db, "api", consts.StyleOpenAI)
-	m, _ := seedSetupModelRoute(t, db, "shared", sub.ID, "upstream", true, false)
+	m := seedSetupModel(t, db, "shared")
+	requireNoError(t, db.Create(&models.ModelWithProvider{
+		ModelID: m.ID, ProviderID: sub.ID, ProviderModel: "upstream",
+		Status: new(true), Backup: new(false), ToolCall: new(true), Weight: 5,
+	}).Error)
 	other := models.ModelWithProvider{ModelID: m.ID, ProviderID: api.ID, ProviderModel: "api-model", Weight: 7, Status: new(true)}
-	if err := db.Create(&other).Error; err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, db.Create(&other).Error)
 	result, err := SetupChatGPTDevice(t.Context(), sub.ID, "upstream", m.Name, "desktop")
 	if err != nil || result.Model != m.Name || result.KeyID == 0 {
 		t.Fatalf("reuse mixed model: %v", err)
@@ -370,207 +329,109 @@ func TestSetupChatGPTDeviceReusesMixedModelWithoutChangingRoutes(t *testing.T) {
 }
 
 func TestSetupChatGPTDeviceRejectsConflictingExistingConfiguration(t *testing.T) {
-	cases := []struct {
-		name  string
-		seed  func(t *testing.T, db *gorm.DB, provider models.Provider) uint
-		want  error
-		model string
+	const name = "personal-code"
+	const upstream = "gpt-5-codex"
+	for _, tc := range []struct {
+		name string
+		want error
 	}{
-		{
-			name: "paid route on same model",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				paid := seedSetupProvider(t, db, "paid", consts.StyleOpenAI)
-				m, _ := seedSetupModelRoute(t, db, "personal-code", paid.ID, "gpt-5-codex", true, false)
-				return m.ID
-			},
-			want:  ErrChatGPTRouteConflict,
-			model: "personal-code",
-		},
-		{
-			name: "disabled exact route",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m, _ := seedSetupModelRoute(t, db, "personal-code", provider.ID, "gpt-5-codex", false, false)
-				return m.ID
-			},
-			want:  ErrChatGPTRouteDisabled,
-			model: "personal-code",
-		},
-		{
-			name: "backup exact route",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m, _ := seedSetupModelRoute(t, db, "personal-code", provider.ID, "gpt-5-codex", true, true)
-				return m.ID
-			},
-			want:  ErrChatGPTRouteUnavailable,
-			model: "personal-code",
-		},
-		{
-			name: "different upstream on same name",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m, _ := seedSetupModelRoute(t, db, "personal-code", provider.ID, "other-model", true, false)
-				return m.ID
-			},
-			want:  ErrChatGPTRouteConflict,
-			model: "personal-code",
-		},
-		{
-			name: "multiple routes",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m, _ := seedSetupModelRoute(t, db, "personal-code", provider.ID, "gpt-5-codex", true, false)
-				r := models.ModelWithProvider{ModelID: m.ID, ProviderID: provider.ID, ProviderModel: "gpt-5-codex", Status: new(true), Backup: new(false)}
-				if err := db.Create(&r).Error; err != nil {
-					t.Fatal(err)
-				}
-				return m.ID
-			},
-			want:  ErrChatGPTRouteConflict,
-			model: "personal-code",
-		},
-		{
-			name: "model without route",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m := models.Model{Name: "personal-code", MaxRetry: 3, TimeOut: 45, Strategy: consts.BalancerRotor, Remark: "keep"}
-				if err := db.Create(&m).Error; err != nil {
-					t.Fatal(err)
-				}
-				return m.ID
-			},
-			want:  ErrChatGPTRouteConflict,
-			model: "personal-code",
-		},
-		{
-			name: "duplicate model rows with same name",
-			seed: func(t *testing.T, db *gorm.DB, provider models.Provider) uint {
-				m, _ := seedSetupModelRoute(t, db, "personal-code", provider.ID, "gpt-5-codex", true, false)
-				dup := models.Model{Name: "personal-code", MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
-				if err := db.Create(&dup).Error; err != nil {
-					t.Fatal(err)
-				}
-				return m.ID
-			},
-			want:  ErrChatGPTRouteConflict,
-			model: "personal-code",
-		},
-	}
-
-	for _, tc := range cases {
+		{"paid route on same model", ErrChatGPTRouteConflict},
+		{"disabled exact route", ErrChatGPTRouteDisabled},
+		{"backup exact route", ErrChatGPTRouteUnavailable},
+		{"different upstream on same name", ErrChatGPTRouteConflict},
+		{"multiple routes", ErrChatGPTRouteConflict},
+		{"model without route", ErrChatGPTRouteConflict},
+		{"duplicate model rows with same name", ErrChatGPTRouteConflict},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := setupChatGPTSetupDB(t)
-			provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
-			modelID := tc.seed(t, db, provider)
-			var modelBefore models.Model
-			if err := db.First(&modelBefore, modelID).Error; err != nil {
-				t.Fatal(err)
+			db, provider := setupSubscription(t)
+			m := seedSetupModel(t, db, name)
+			route := models.ModelWithProvider{ModelID: m.ID, ProviderID: provider.ID, ProviderModel: upstream,
+				Status: new(true), Backup: new(false), ToolCall: new(true), Weight: 5}
+			switch tc.name {
+			case "paid route on same model":
+				route.ProviderID = seedSetupProvider(t, db, "paid", consts.StyleOpenAI).ID
+			case "disabled exact route":
+				route.Status = new(false)
+			case "backup exact route":
+				route.Backup = new(true)
+			case "different upstream on same name":
+				route.ProviderModel = "other-model"
+			case "multiple routes":
+				extra := models.ModelWithProvider{ModelID: m.ID, ProviderID: provider.ID, ProviderModel: upstream, Status: new(true), Backup: new(false)}
+				requireNoError(t, db.Create(&extra).Error)
+			case "duplicate model rows with same name":
+				dup := models.Model{Name: name, MaxRetry: 1, TimeOut: 5, Strategy: consts.BalancerDefault}
+				requireNoError(t, db.Create(&dup).Error)
 			}
-			var routesBefore []models.ModelWithProvider
-			if err := db.Where("model_id = ?", modelID).Find(&routesBefore).Error; err != nil {
-				t.Fatal(err)
+			if tc.name != "model without route" {
+				requireNoError(t, db.Create(&route).Error)
 			}
-
-			_, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", tc.model, "laptop")
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("err = %v, want %v", err, tc.want)
+			before := setupSnapshot(t, db)
+			result, err := SetupChatGPTDevice(t.Context(), provider.ID, upstream, name, "laptop")
+			if !errors.Is(err, tc.want) || result.Key != "" {
+				t.Fatalf("err = %v, want %v without a key", err, tc.want)
 			}
-
-			var modelAfter models.Model
-			if err := db.First(&modelAfter, modelID).Error; err != nil {
-				t.Fatal(err)
-			}
-			var routesAfter []models.ModelWithProvider
-			if err := db.Where("model_id = ?", modelID).Find(&routesAfter).Error; err != nil {
-				t.Fatal(err)
-			}
-			var keyCount int64
-			if err := db.Model(&models.AuthKey{}).Count(&keyCount).Error; err != nil || keyCount != 0 {
-				t.Fatalf("failed setup created key: count=%d err=%v", keyCount, err)
-			}
-			if modelAfter.Remark != modelBefore.Remark || modelAfter.MaxRetry != modelBefore.MaxRetry || len(routesAfter) != len(routesBefore) {
+			if !reflect.DeepEqual(before, setupSnapshot(t, db)) {
 				t.Fatal("conflicting setup modified existing configuration")
 			}
+			checkSetupCounts(t, db, int64(len(before.models)), int64(len(before.routes)), 0)
 		})
 	}
 }
 
 func TestSetupChatGPTDeviceRequiresLiveChatGPTProvider(t *testing.T) {
-	t.Run("soft deleted provider", func(t *testing.T) {
-		db := setupChatGPTSetupDB(t)
-		provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
-		if err := db.Delete(&provider).Error; err != nil {
-			t.Fatal(err)
-		}
-		_, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "laptop")
-		if !errors.Is(err, ErrChatGPTProviderUnavailable) {
-			t.Fatalf("err = %v, want provider unavailable", err)
-		}
-		assertSetupNothingWritten(t, db)
-	})
-	t.Run("non ChatGPT provider", func(t *testing.T) {
-		db := setupChatGPTSetupDB(t)
-		provider := seedSetupProvider(t, db, "paid", consts.StyleOpenAI)
-		_, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "laptop")
-		if !errors.Is(err, ErrChatGPTProviderUnavailable) {
-			t.Fatalf("err = %v, want provider unavailable", err)
-		}
-		assertSetupNothingWritten(t, db)
-	})
-}
-
-func assertSetupNothingWritten(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	for name, model := range map[string]any{
-		"models":               &models.Model{},
-		"model_with_providers": &models.ModelWithProvider{},
-		"auth_keys":            &models.AuthKey{},
+	for _, tc := range []struct{ name, typ string }{
+		{"soft deleted provider", consts.StyleChatGPT},
+		{"non ChatGPT provider", consts.StyleOpenAI},
 	} {
-		var n int64
-		if err := db.Model(model).Count(&n).Error; err != nil || n != 0 {
-			t.Fatalf("%s wrote %d rows (err=%v)", name, n, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupChatGPTSetupDB(t)
+			provider := seedSetupProvider(t, db, "provider", tc.typ)
+			if tc.typ == consts.StyleChatGPT {
+				requireNoError(t, db.Delete(&provider).Error)
+			}
+			_, err := SetupChatGPTDevice(t.Context(), provider.ID, "gpt-5-codex", "personal-code", "laptop")
+			if !errors.Is(err, ErrChatGPTProviderUnavailable) {
+				t.Fatalf("err = %v, want provider unavailable", err)
+			}
+			checkSetupCounts(t, db, 0, 0, 0)
+		})
 	}
 }
 
 func TestSetupChatGPTDeviceRollsBackOnKeyFailure(t *testing.T) {
-	db := setupChatGPTSetupDB(t)
-	provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
+	db, provider := setupSubscription(t)
 	injected := errors.New("injected auth key failure")
-	if err := db.Callback().Create().Before("gorm:create").Register("test:fail_chatgpt_auth_key", func(tx *gorm.DB) {
+	requireNoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail_chatgpt_auth_key", func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "auth_keys" {
 			_ = tx.AddError(injected)
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	t.Cleanup(func() { _ = db.Callback().Create().Remove("test:fail_chatgpt_auth_key") })
 
+	generation := routeGeneration.Load()
 	for _, fast := range []string{"", "express"} {
 		_, err := SetupChatGPTDeviceModels(t.Context(), provider.ID, "gpt-5-codex", "personal-code", fast, "laptop", ChatGPTSetupCapabilities{})
 		if !errors.Is(err, injected) {
 			t.Fatalf("err = %v, want injected key failure", err)
 		}
-		assertSetupNothingWritten(t, db)
+		if routeGeneration.Load() != generation {
+			t.Fatal("key failure invalidated route cache")
+		}
+		checkSetupCounts(t, db, 0, 0, 0)
 	}
 }
 
 func TestValidateChatGPTDeviceSetup(t *testing.T) {
-	valid := []struct {
-		name                    string
-		upstream, model, device string
-	}{
-		{"valid simple", "gpt-5-codex", "personal-code", "laptop"},
-		{"valid boundaries", strings.Repeat("a", maxChatGPTSetupUpstreamRunes), strings.Repeat("m", maxChatGPTSetupModelRunes), strings.Repeat("d", maxChatGPTSetupDeviceRunes)},
-		{"internal spaces allowed", "gpt-5-codex", "personal code", "my laptop"},
-	}
-	for _, tc := range valid {
-		if err := ValidateChatGPTDeviceSetup(tc.upstream, tc.model, tc.device); err != nil {
-			t.Fatalf("%s: unexpected error: %v", tc.name, err)
-		}
-	}
-
-	invalid := []struct {
+	for _, tc := range []struct {
 		name                    string
 		upstream, model, device string
 		want                    error
 	}{
+		{"valid simple", "gpt-5-codex", "personal-code", "laptop", nil},
+		{"valid boundaries", strings.Repeat("a", maxChatGPTSetupUpstreamRunes), strings.Repeat("m", maxChatGPTSetupModelRunes), strings.Repeat("d", maxChatGPTSetupDeviceRunes), nil},
+		{"internal spaces allowed", "gpt-5-codex", "personal code", "my laptop", nil},
 		{"empty upstream", "", "personal-code", "laptop", ErrChatGPTInvalidUpstream},
 		{"whitespace upstream", " gpt-5-codex", "personal-code", "laptop", ErrChatGPTInvalidUpstream},
 		{"control upstream", "gpt\n5", "personal-code", "laptop", ErrChatGPTInvalidUpstream},
@@ -584,18 +445,16 @@ func TestValidateChatGPTDeviceSetup(t *testing.T) {
 		{"leading device whitespace", "gpt-5-codex", "personal-code", "\tlaptop", ErrChatGPTInvalidDevice},
 		{"control device", "gpt-5-codex", "personal-code", "lap\ntop", ErrChatGPTInvalidDevice},
 		{"long device", "gpt-5-codex", "personal-code", strings.Repeat("d", maxChatGPTSetupDeviceRunes+1), ErrChatGPTInvalidDevice},
-	}
-	for _, tc := range invalid {
+	} {
 		if err := ValidateChatGPTDeviceSetup(tc.upstream, tc.model, tc.device); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.want)
 		}
 	}
 
-	db := setupChatGPTSetupDB(t)
-	provider := seedSetupProvider(t, db, "ChatGPT OAuth", consts.StyleChatGPT)
+	db, provider := setupSubscription(t)
 	_, err := SetupChatGPTDevice(t.Context(), provider.ID, "", "personal-code", "laptop")
 	if !errors.Is(err, ErrChatGPTInvalidUpstream) {
 		t.Fatalf("invalid input should not reach database: %v", err)
 	}
-	assertSetupNothingWritten(t, db)
+	checkSetupCounts(t, db, 0, 0, 0)
 }

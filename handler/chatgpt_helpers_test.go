@@ -18,10 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type helperTestTransport func(*http.Request) (*http.Response, error)
-
-func (f helperTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func helperTestResponse(req *http.Request, status int, body []byte) *http.Response {
 	return &http.Response{
 		StatusCode:    status,
@@ -45,7 +41,7 @@ func helperManifestFor(target string, data []byte) helperManifest {
 	return m
 }
 
-func helperTestDelivery(manifest helperManifest, transport http.RoundTripper, localPath func(string) string, remote bool) helperDelivery {
+func helperTestDelivery(manifest helperManifest, transport http.RoundTripper, localPath func(string) string) helperDelivery {
 	if localPath == nil {
 		localPath = func(string) string { return "" }
 	}
@@ -53,13 +49,12 @@ func helperTestDelivery(manifest helperManifest, transport http.RoundTripper, lo
 		manifest:      manifest,
 		client:        newRemoteHelperClient(transport),
 		localPath:     localPath,
-		remoteEnabled: remote,
+		remoteEnabled: true,
 		slots:         make(chan struct{}, helperDownloadConcurrency),
 	}
 }
 
-func helperTestContext(name string, ctx context.Context, w *httptest.ResponseRecorder) *gin.Context {
-	c, _ := gin.CreateTestContext(w)
+func requestHelper(d helperDelivery, name string, ctx context.Context) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/api/chatgpt/helpers/"+name, nil)
 	if ctx != nil {
 		req = req.WithContext(ctx)
@@ -67,9 +62,10 @@ func helperTestContext(name string, ctx context.Context, w *httptest.ResponseRec
 	req.Header.Set("Authorization", "Bearer inbound-secret")
 	req.Header.Set("Cookie", "session=inbound-secret")
 	req.Header.Set("X-Forwarded-For", "192.0.2.1")
-	c.Request = req
+	c, w := handlerContext(req)
 	c.Params = gin.Params{{Key: "name", Value: name}}
-	return c
+	serveHelper(c, d)
+	return w
 }
 
 func TestParseHelperManifest(t *testing.T) {
@@ -115,7 +111,7 @@ func TestParseHelperManifest(t *testing.T) {
 
 func TestHelperReleaseURLUsesEmbeddedVersion(t *testing.T) {
 	var got string
-	client := newRemoteHelperClient(helperTestTransport(func(req *http.Request) (*http.Response, error) {
+	client := newRemoteHelperClient(planMock(func(req *http.Request) (*http.Response, error) {
 		got = req.URL.String()
 		return nil, errors.New("stop")
 	}))
@@ -157,12 +153,10 @@ func TestHelperDownloadLocalPriority(t *testing.T) {
 	local := helperNames[0]
 	localData := []byte("local-helper")
 	path := filepath.Join(dir, local)
-	if err := os.WriteFile(path, localData, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(path, localData, 0600))
 	calls := 0
 	manifest := helperManifestFor(local, []byte("remote-helper"))
-	delivery := helperTestDelivery(manifest, helperTestTransport(func(*http.Request) (*http.Response, error) {
+	delivery := helperTestDelivery(manifest, planMock(func(*http.Request) (*http.Response, error) {
 		calls++
 		return nil, errors.New("network used")
 	}), func(name string) string {
@@ -170,15 +164,14 @@ func TestHelperDownloadLocalPriority(t *testing.T) {
 			return path
 		}
 		return ""
-	}, true)
+	})
 	if got := availableHelpersFrom(true, manifest, delivery.localPath, true); !slices.Equal(got, helperNames) {
 		t.Fatalf("helpers status mismatch: %v", got)
 	}
 	if got := availableHelpersFrom(true, manifest, delivery.localPath, false); !slices.Equal(got, []string{local}) {
 		t.Fatalf("local-only status mismatch: %v", got)
 	}
-	w := httptest.NewRecorder()
-	serveHelper(helperTestContext(local, nil, w), delivery)
+	w := requestHelper(delivery, local, nil)
 	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), localData) {
 		t.Fatalf("local helper not served: %d %q", w.Code, w.Body.String())
 	}
@@ -194,7 +187,7 @@ func TestHelperDownloadSuccessAndHeaders(t *testing.T) {
 	name := helperNames[2]
 	payload := []byte("verified helper bytes")
 	calls := 0
-	delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
+	delivery := helperTestDelivery(helperManifestFor(name, payload), planMock(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.Method != http.MethodGet {
 			t.Errorf("unexpected method %s", req.Method)
@@ -207,27 +200,22 @@ func TestHelperDownloadSuccessAndHeaders(t *testing.T) {
 			t.Errorf("inbound headers forwarded: %v", req.Header)
 		}
 		return helperTestResponse(req, http.StatusOK, payload), nil
-	}), nil, true)
+	}), nil)
 	for i := 0; i < 2; i++ {
-		w := httptest.NewRecorder()
-		serveHelper(helperTestContext(name, nil, w), delivery)
+		w := requestHelper(delivery, name, nil)
 		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
 			t.Fatalf("download %d failed: %d %q", i, w.Code, w.Body.String())
 		}
-		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-			t.Errorf("nosniff = %q", got)
-		}
-		if got := w.Header().Get("Content-Type"); got != "application/octet-stream" {
-			t.Errorf("content type = %q", got)
-		}
-		if got := w.Header().Get("Content-Disposition"); got != `attachment; filename="`+name+`"` {
-			t.Errorf("disposition = %q", got)
-		}
-		if got := w.Header().Get("Content-Length"); got != fmt.Sprint(len(payload)) {
-			t.Errorf("content length = %q", got)
-		}
-		if got := w.Header().Get("Cache-Control"); got != "no-store" {
-			t.Errorf("cache control = %q", got)
+		for field, want := range map[string]string{
+			"X-Content-Type-Options": "nosniff",
+			"Content-Type":           "application/octet-stream",
+			"Content-Disposition":    `attachment; filename="` + name + `"`,
+			"Content-Length":         fmt.Sprint(len(payload)),
+			"Cache-Control":          "no-store",
+		} {
+			if got := w.Header().Get(field); got != want {
+				t.Errorf("%s = %q, want %q", field, got, want)
+			}
 		}
 	}
 	if calls != 2 {
@@ -238,40 +226,25 @@ func TestHelperDownloadSuccessAndHeaders(t *testing.T) {
 func TestHelperDownloadRejectsBadDigestAndErrors(t *testing.T) {
 	name := helperNames[1]
 	payload := []byte("tampered helper bytes")
-	tests := map[string]struct {
-		manifest helperManifest
-		respond  func(*http.Request) (*http.Response, error)
+	for _, tc := range []struct {
+		name           string
+		expected, body []byte
+		status         int
 	}{
-		"bad-digest": {
-			manifest: helperManifestFor(name, []byte("expected other bytes")),
-			respond: func(req *http.Request) (*http.Response, error) {
-				return helperTestResponse(req, http.StatusOK, payload), nil
-			},
-		},
-		"offline": {
-			manifest: helperManifestFor(name, payload),
-			respond: func(*http.Request) (*http.Response, error) {
-				return nil, errors.New("dial secret.invalid: refused")
-			},
-		},
-		"http-error": {
-			manifest: helperManifestFor(name, payload),
-			respond: func(req *http.Request) (*http.Response, error) {
-				return helperTestResponse(req, http.StatusInternalServerError, []byte("upstream details")), nil
-			},
-		},
-		"empty": {
-			manifest: helperManifestFor(name, []byte{}),
-			respond: func(req *http.Request) (*http.Response, error) {
-				return helperTestResponse(req, http.StatusOK, nil), nil
-			},
-		},
-	}
-	for label, tc := range tests {
-		t.Run(label, func(t *testing.T) {
-			delivery := helperTestDelivery(tc.manifest, helperTestTransport(tc.respond), nil, true)
-			w := httptest.NewRecorder()
-			serveHelper(helperTestContext(name, nil, w), delivery)
+		{"bad-digest", []byte("expected other bytes"), payload, http.StatusOK},
+		{"offline", payload, nil, 0},
+		{"http-error", payload, []byte("upstream details"), http.StatusInternalServerError},
+		{"empty", nil, nil, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := planMock(func(req *http.Request) (*http.Response, error) {
+				if tc.status == 0 {
+					return nil, errors.New("dial secret.invalid: refused")
+				}
+				return helperTestResponse(req, tc.status, tc.body), nil
+			})
+			delivery := helperTestDelivery(helperManifestFor(name, tc.expected), transport, nil)
+			w := requestHelper(delivery, name, nil)
 			if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError {
 				t.Fatalf("unexpected failure response: %d %q", w.Code, w.Body.String())
 			}
@@ -284,20 +257,18 @@ func TestHelperDownloadRejectsBadDigestAndErrors(t *testing.T) {
 
 func TestHelperDownloadWhitelistAndDisabled(t *testing.T) {
 	calls := 0
-	delivery := helperTestDelivery(helperManifestFor(helperNames[0], []byte("payload")), helperTestTransport(func(*http.Request) (*http.Response, error) {
+	delivery := helperTestDelivery(helperManifestFor(helperNames[0], []byte("payload")), planMock(func(*http.Request) (*http.Response, error) {
 		calls++
 		return nil, errors.New("network used")
-	}), nil, true)
+	}), nil)
 	for _, name := range []string{"unknown", "../llmio", ".credential.key", "https://evil.example/x", ""} {
-		w := httptest.NewRecorder()
-		serveHelper(helperTestContext(name, nil, w), delivery)
+		w := requestHelper(delivery, name, nil)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("invalid name %q returned %d", name, w.Code)
 		}
 	}
 	delivery.remoteEnabled = false
-	w := httptest.NewRecorder()
-	serveHelper(helperTestContext(helperNames[0], nil, w), delivery)
+	w := requestHelper(delivery, helperNames[0], nil)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("remote disabled returned %d", w.Code)
 	}
@@ -308,32 +279,26 @@ func TestHelperDownloadWhitelistAndDisabled(t *testing.T) {
 
 func TestHelperDownloadSizeLimit(t *testing.T) {
 	name := helperNames[3]
-	t.Run("chunked-too-large", func(t *testing.T) {
-		payload := bytes.Repeat([]byte{'x'}, helperMaxBytes+1)
-		delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
-			resp := helperTestResponse(req, http.StatusOK, payload)
-			resp.ContentLength = -1
-			return resp, nil
-		}), nil, true)
-		w := httptest.NewRecorder()
-		serveHelper(helperTestContext(name, nil, w), delivery)
-		if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError {
-			t.Fatalf("oversized body accepted: %d", w.Code)
-		}
-	})
-	t.Run("declared-too-large", func(t *testing.T) {
-		payload := []byte("small")
-		delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
-			resp := helperTestResponse(req, http.StatusOK, payload)
-			resp.ContentLength = helperMaxBytes + 1
-			return resp, nil
-		}), nil, true)
-		w := httptest.NewRecorder()
-		serveHelper(helperTestContext(name, nil, w), delivery)
-		if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError {
-			t.Fatalf("oversized response accepted: %d", w.Code)
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		length  int64
+	}{
+		{"chunked-too-large", bytes.Repeat([]byte("x"), helperMaxBytes+1), -1},
+		{"declared-too-large", []byte("small"), helperMaxBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delivery := helperTestDelivery(helperManifestFor(name, tc.payload), planMock(func(req *http.Request) (*http.Response, error) {
+				resp := helperTestResponse(req, http.StatusOK, tc.payload)
+				resp.ContentLength = tc.length
+				return resp, nil
+			}), nil)
+			w := requestHelper(delivery, name, nil)
+			if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError {
+				t.Fatalf("oversized response accepted: %d", w.Code)
+			}
+		})
+	}
 }
 
 func TestHelperDownloadRedirects(t *testing.T) {
@@ -341,7 +306,7 @@ func TestHelperDownloadRedirects(t *testing.T) {
 	payload := []byte("redirected helper bytes")
 	t.Run("allowed-and-stripped", func(t *testing.T) {
 		calls := 0
-		delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
+		delivery := helperTestDelivery(helperManifestFor(name, payload), planMock(func(req *http.Request) (*http.Response, error) {
 			calls++
 			if calls == 1 {
 				resp := helperTestResponse(req, http.StatusFound, nil)
@@ -355,9 +320,8 @@ func TestHelperDownloadRedirects(t *testing.T) {
 				t.Errorf("redirect carried headers: %v", req.Header)
 			}
 			return helperTestResponse(req, http.StatusOK, payload), nil
-		}), nil, true)
-		w := httptest.NewRecorder()
-		serveHelper(helperTestContext(name, nil, w), delivery)
+		}), nil)
+		w := requestHelper(delivery, name, nil)
 		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) || calls != 2 {
 			t.Fatalf("valid redirect failed: code=%d calls=%d body=%q", w.Code, calls, w.Body.String())
 		}
@@ -371,14 +335,13 @@ func TestHelperDownloadRedirects(t *testing.T) {
 	} {
 		t.Run(label, func(t *testing.T) {
 			calls := 0
-			delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
+			delivery := helperTestDelivery(helperManifestFor(name, payload), planMock(func(req *http.Request) (*http.Response, error) {
 				calls++
 				resp := helperTestResponse(req, http.StatusFound, nil)
 				resp.Header.Set("Location", location)
 				return resp, nil
-			}), nil, true)
-			w := httptest.NewRecorder()
-			serveHelper(helperTestContext(name, nil, w), delivery)
+			}), nil)
+			w := requestHelper(delivery, name, nil)
 			if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError || calls != 1 {
 				t.Fatalf("unsafe redirect accepted: code=%d calls=%d body=%q", w.Code, calls, w.Body.String())
 			}
@@ -389,15 +352,14 @@ func TestHelperDownloadRedirects(t *testing.T) {
 func TestHelperDownloadConcurrencyLimit(t *testing.T) {
 	name := helperNames[5]
 	calls := 0
-	delivery := helperTestDelivery(helperManifestFor(name, []byte("payload")), helperTestTransport(func(*http.Request) (*http.Response, error) {
+	delivery := helperTestDelivery(helperManifestFor(name, []byte("payload")), planMock(func(*http.Request) (*http.Response, error) {
 		calls++
 		return nil, errors.New("network used")
-	}), nil, true)
+	}), nil)
 	for i := 0; i < helperDownloadConcurrency; i++ {
 		delivery.slots <- struct{}{}
 	}
-	w := httptest.NewRecorder()
-	serveHelper(helperTestContext(name, nil, w), delivery)
+	w := requestHelper(delivery, name, nil)
 	if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError || calls != 0 {
 		t.Fatalf("busy download not rejected safely: code=%d calls=%d", w.Code, calls)
 	}
@@ -406,14 +368,13 @@ func TestHelperDownloadConcurrencyLimit(t *testing.T) {
 func TestHelperDownloadHonorsCanceledRequest(t *testing.T) {
 	name := helperNames[0]
 	payload := []byte("payload")
-	delivery := helperTestDelivery(helperManifestFor(name, payload), helperTestTransport(func(req *http.Request) (*http.Response, error) {
+	delivery := helperTestDelivery(helperManifestFor(name, payload), planMock(func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
-	}), nil, true)
+	}), nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	w := httptest.NewRecorder()
-	serveHelper(helperTestContext(name, ctx, w), delivery)
+	w := requestHelper(delivery, name, ctx)
 	if w.Code != http.StatusBadGateway || w.Body.String() != helperDownloadError {
 		t.Fatalf("canceled download response: %d %q", w.Code, w.Body.String())
 	}

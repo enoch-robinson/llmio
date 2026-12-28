@@ -14,46 +14,16 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"gorm.io/gorm"
 )
-
-// 请求日志的落库路径。
-//
-// ---------------------------------------------------------------------------
-// 为什么不是"先 INSERT running、再 UPDATE 结论"
-// ---------------------------------------------------------------------------
-//
-// 旧路径每个请求要写 2~4 次，而且第一条 INSERT 就在**客户端等待路径**上：日志写不
-// 进去，聊天请求就 500（哪怕上游已经跑完了）。分散的多次写还会让 chat_ios 的大
-// body 与 chat_logs 的状态更新互相抢同一个 SQLite 单写者锁，撞到 busy_timeout 时
-// 那条日志就永久停在 running。
-//
-// 现在把语义收拢成一句话：**数据库只存"已经发生完的事实"，在途状态只活在内存里。**
-//
-//   - BeginLog：分配 ID、登记在途。**不碰数据库**，客户端零等待。
-//   - FinishLog：请求结束时把 chat_logs + chat_ios **放进同一个事务**一次写完，
-//     状态直接是终态，中间没有 running 这一行。
-//
-// 好处是三重的：
-//  1. 性能：每请求 1 个事务、客户端路径 0 次写、写锁只在请求结束时短暂持有一瞬。
-//  2. 一致性：一行要么完整存在、要么不存在——"状态与用量对不上""永远卡 running"
-//     这两类 bug 从结构上不再可能。
-//  3. 可恢复：ID 在请求开始时就定下来，"什么时候写"不再影响 id 排序、分页对象与
-//     前端把 ID 当行身份的行为。因此后面可以再加 journal 做崩溃重放（见 recorder 的
-//     设计说明），接口不用变。
-//
-// 在途视图（RunningLogs）供 /api/logs 第一页把正在跑的请求并进去：进程死掉，内存
-// 注册表随之消失，running 条目自动消失，不需要再做"启动时把残留 running 改成
-// error"那一步（ReconcileInterruptedLogs 仍保留，只用于收拾升级前遗留的历史行）。
 
 // ErrRecorderClosed 表示记录器已停止接收新请求（正常关闭流程中）。
 var ErrRecorderClosed = errors.New("log recorder closed")
 
-// logRecorder 是请求日志的唯一写入入口。
+// 在途状态只活在内存中，终态和 IO 一次写入，避免请求路径等待 SQLite 写锁。
 type logRecorder struct {
 	mu       sync.RWMutex
 	inflight map[uint]models.ChatLog
-	closed   bool
+	idle     chan struct{}
 }
 
 var theRecorder = &logRecorder{inflight: make(map[uint]models.ChatLog)}
@@ -68,101 +38,97 @@ func NewLogTrace() string {
 	return hex.EncodeToString(id[:])
 }
 
-// BeginLog 登记一条在途请求并返回它的日志 ID。
-//
-// **不做任何数据库写**：旧实现这里是一次同步 INSERT，是整个请求路径上唯一
-// "日志写失败就 500"的地方。现在只在内存里占一个位置，进程活着就能在
-// /api/logs 的第一页看到它。
-//
-// 返回 error 只有一种情况：记录器已关闭（进程正在退出）。
+// BeginLog 登记一条在途请求并返回它的日志 ID，不做数据库写入。
 func BeginLog(log models.ChatLog) (uint, error) {
-	id, ok := theRecorder.begin(log)
-	if !ok {
-		return 0, ErrRecorderClosed
-	}
-	return id, nil
-}
-
-// BeginLogAt 用调用方预分配的 ID 登记在途请求。ID 必须来自 allocLogID。
-func BeginLogAt(id uint, log models.ChatLog) error {
-	log.ID = id
-	if _, ok := theRecorder.begin(log); !ok {
-		return ErrRecorderClosed
-	}
-	return nil
-}
-
-func (r *logRecorder) begin(log models.ChatLog) (uint, bool) {
+	r := theRecorder
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
-		return 0, false
+	if r.inflight == nil {
+		return 0, ErrRecorderClosed
 	}
-	// ID 由调用方用 allocLogID 预分配后带进来；这里只在缺失时兜底（测试路径）。
 	if log.ID == 0 {
 		log.ID = uint(nextLogID.Add(1))
 	}
-	// CreatedAt 必须在请求开始时定下来：落库推迟到请求结束，若不显式赋值，
-	// GORM 会用**结束时刻**，列表的 id/时间排序就会与实际发起顺序错位。
+	// CreatedAt 必须在请求开始时定下来，不能让 GORM 用落库时刻代替。
 	if log.UpstreamStyle != consts.StyleChatGPT || log.CreatedAt.IsZero() {
 		log.CreatedAt = time.Now()
 	}
 	log.Status = consts.StatusRunning
 	r.inflight[log.ID] = log
-	return log.ID, true
+	return log.ID, nil
 }
 
-// FinishLog 把一条请求的终态原子地写进数据库。
-//
-// chat_logs 与 chat_ios 在**同一个事务**里写：要么都成功，要么都不写。撞锁时整笔
-// 重试；重试的那几轮把 IO 退回明文（SkipCompress），与旧 createChatIO 的策略一致——
-// "压缩是优化，IO 记录是观测"，不该因为压缩失败把整条记录拖挂。
+// BeginLogAt 用调用方预分配的 ID 登记在途请求。ID 必须来自 allocLogID。
+func BeginLogAt(id uint, log models.ChatLog) error {
+	log.ID = id
+	_, err := BeginLog(log)
+	return err
+}
+
+func billingLog(log models.ChatLog, store bool, input []byte, output *models.OutputUnion) pendingLog {
+	switch log.Status {
+	case consts.StatusSuccess, consts.StatusError, consts.StatusRunning:
+	default:
+		log.Status = consts.StatusError
+	}
+	row := pendingLog{db: models.DB, log: log, ioStored: store}
+	if store {
+		row.input = input
+		row.output = output
+	}
+	return row
+}
+
+// FinishLog 把一条请求的终态与 IO 在同一个事务中写入，撞锁时整笔重试。
 func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
-	return finishLogWithDB(ctx, models.DB, log, ioStored, ioInput, ioOutput)
+	return billingLog(log, ioStored, ioInput, ioOutput).finish(ctx)
 }
 
-// finishLogWithDB 是 FinishLog 的显式库句柄版本。异步写入器持有一个入队时的
-// 库快照：批次真正落库时，包级 models.DB 可能已经指向另一个库（测试换库），
-// 不能拿它兜底。
-func finishLogWithDB(ctx context.Context, db *gorm.DB, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
-	defer theRecorder.finish(log.ID)
-	if db == nil {
+func (row pendingLog) finish(ctx context.Context) error {
+	defer AbandonLog(row.log.ID)
+	if row.db == nil {
 		return errors.New("log recorder: no database")
 	}
-
-	log.Status = terminalStatus(log.Status)
-
-	return persistLogRows(ctx, db, []pendingLog{{log: log, ioStored: ioStored, input: ioInput, output: ioOutput}})
-}
-
-// terminalStatus 把意外为空的终态归到 error：一行落库时如果状态仍空着，
-// 列表页会显示成未知状态，不如明确标成失败。
-func terminalStatus(status consts.Status) consts.Status {
-	switch status {
-	case consts.StatusSuccess, consts.StatusError, consts.StatusRunning:
-		return status
-	default:
-		return consts.StatusError
-	}
+	return persistLogRows(ctx, row.db, []pendingLog{row})
 }
 
 // FailLog 是 FinishLog 的失败专用包装：落一条 error 记录，不写 IO。
-//
-// "没进入转发就失败"（模型不存在、没有可用上游、能力不匹配）走这里：
-// 这些请求没有响应体，也没有上游交互，只留结论。
 func FailLog(ctx context.Context, log models.ChatLog, errMsg string) error {
 	log.Status = consts.StatusError
 	log.Error = errMsg
 	return FinishLog(ctx, log, false, nil, nil)
 }
 
-// AbandonLog 从在途注册表里移除一条请求，**不写数据库**。
-//
-// 用于"已经决定不记录这次请求"的情况（例如响应无法交给记录协程）。它与 FailLog
-// 的区别是：FailLog 表示"请求失败了，但值得留一条 error 记录"；AbandonLog 表示
-// "这次不值得留记录"。在途条目必须显式移除，否则会一直出现在 /api/logs 里。
+// AbandonLog 从在途注册表里移除一条请求，不写数据库。
 func AbandonLog(id uint) {
-	theRecorder.finish(id)
+	theRecorder.mu.Lock()
+	delete(theRecorder.inflight, id)
+	theRecorder.notifyIdleLocked()
+	theRecorder.mu.Unlock()
+}
+
+func (r *logRecorder) notifyIdleLocked() {
+	if r.idle != nil && len(r.inflight) == 0 {
+		close(r.idle)
+		r.idle = nil
+	}
+}
+
+// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费和审计写入。它不阻止新请求，也不保证写入成功。
+func WaitForLogIdle(ctx context.Context) error {
+	r := theRecorder
+	r.mu.Lock()
+	if len(r.inflight) != 0 && r.idle == nil {
+		r.idle = make(chan struct{})
+	}
+	idle := r.idle
+	r.mu.Unlock()
+	if idle != nil {
+		if err := waitLogSignal(ctx, idle); err != nil {
+			return err
+		}
+	}
+	return FlushLogWriter(ctx)
 }
 
 // RunningLogCount 只读实时数量，避免概览刷新时复制整个在途列表。
@@ -172,10 +138,7 @@ func RunningLogCount() int {
 	return len(theRecorder.inflight)
 }
 
-// RunningLogs 返回此刻仍在处理中的请求（快照）。
-//
-// 供 /api/logs 把在途请求并进第一页。返回的是副本：调用方随后会补 KeyName 之类的
-// 展示字段，不能让它改到注册表里的原始记录。
+// RunningLogs 返回仍在处理中的请求副本，供 /api/logs 合并到第一页。
 func RunningLogs() []models.ChatLog {
 	theRecorder.mu.RLock()
 	defer theRecorder.mu.RUnlock()
@@ -189,26 +152,6 @@ func RunningLogs() []models.ChatLog {
 	return out
 }
 
-func (r *logRecorder) finish(id uint) {
-	r.mu.Lock()
-	delete(r.inflight, id)
-	r.mu.Unlock()
-}
-
-// finishAll 在进程退出时清空在途注册表。它**不写库**：那些请求的中断是事实，
-// 但把它们写成 error 需要知道"进程被杀了"，而这恰恰是运行的进程自己给不出的。
-// 留空比写一条来历不明的 error 更诚实。
-func (r *logRecorder) finishAll() {
-	r.mu.Lock()
-	r.inflight = make(map[uint]models.ChatLog)
-	r.closed = true
-	r.mu.Unlock()
-}
-
-// ---------------------------------------------------------------------------
-// 日志 ID 预分配
-// ---------------------------------------------------------------------------
-
 var (
 	logIDSeed struct {
 		mu     sync.Mutex
@@ -217,16 +160,13 @@ var (
 	nextLogID atomic.Uint64
 )
 
-// seedLogID 把分配器的起点对齐到库里的 MAX(id)。幂等。
-//
-// 必须在开始监听端口之前成功执行一次：否则第一批请求可能拿到与历史行冲突的 ID。
+// seedLogID 必须在监听端口前对齐 MAX(id)，否则重启后的首批请求可能与历史行冲突。
 func seedLogID(ctx context.Context) error {
 	logIDSeed.mu.Lock()
 	defer logIDSeed.mu.Unlock()
 	if logIDSeed.seeded {
 		return nil
 	}
-	// MAX(id) 在空表上是 NULL，用 COALESCE 落成 0，分配器就从 1 开始。
 	var maxID uint
 	if err := models.DB.WithContext(ctx).Model(&models.ChatLog{}).
 		Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
@@ -237,11 +177,7 @@ func seedLogID(ctx context.Context) error {
 	return nil
 }
 
-// allocLogID 取下一个日志 ID（分配器未播种时先播种）。
-//
-// 分配必须发生在请求开始：客户端把 ID 当行身份（React key、对比勾选、详情抽屉），
-// 而落库时机被推迟到了请求结束。单实例部署下"进程内单调分配"与库自增等价；多实例
-// 需要换成库段号，见文件顶部说明。
+// ID 在请求开始时分配，供前端标识在途行。进程内单调分配只适用于单实例部署。
 func allocLogID(ctx context.Context) (uint, error) {
 	if err := seedLogID(ctx); err != nil {
 		return 0, err
@@ -249,24 +185,23 @@ func allocLogID(ctx context.Context) (uint, error) {
 	return uint(nextLogID.Add(1)), nil
 }
 
-// InitLogRecorder 在启动时把 ID 分配器对齐到库里的 MAX(id)。
-//
-// 只播种、不消费 ID。失败直接返回错误让 main 决定是否退出——带着一个会撞主键的
-// 分配器继续跑，只会制造静默丢日志。
+// InitLogRecorder 在启动时把 ID 分配器对齐到库里的 MAX(id)，不消费 ID。
 func InitLogRecorder(ctx context.Context) error {
 	if err := seedLogID(ctx); err != nil {
 		return err
 	}
-	theLogWriter.ensureStarted()
+	theLogWriter.mu.Lock()
+	theLogWriter.startLocked()
+	theLogWriter.mu.Unlock()
 	return nil
 }
 
-// ShutdownLogRecorder 停止接收新请求、排空异步写入器，并清空在途注册表。
-//
-// 排空有上限：进程退出时不能为了几行观测把整个退出流程挂住。超时后仍未写完
-// 的日志随进程消失——这是"日志是观测"这条总原则的一部分。
+// ShutdownLogRecorder 停止接收新请求、清空在途注册表并限时排空异步写入器。
 func ShutdownLogRecorder() {
-	theRecorder.finishAll()
+	theRecorder.mu.Lock()
+	theRecorder.inflight = nil
+	theRecorder.notifyIdleLocked()
+	theRecorder.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := theLogWriter.shutdown(ctx); err != nil {

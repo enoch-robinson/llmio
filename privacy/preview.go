@@ -1,12 +1,11 @@
 package privacy
 
 import (
+	"context"
 	"slices"
 	"strings"
 )
 
-// PreviewDecision is a per-category policy summary, not a copy of the
-// outgoing payload. In particular the display projection masks more data.
 type PreviewDecision struct {
 	Kind    string          `json:"kind"`
 	Action  string          `json:"action"`
@@ -31,6 +30,17 @@ type previewTrace struct {
 	decisions map[string]map[PreviewSource]bool
 	changes   []PreviewChange
 	omitted   int
+}
+
+// PreviewDocument evaluates the same policies as forwarding. Only the
+// decision and the sanitized locations of changes leave the plan.
+func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) error {
+	p.preview = new(previewTrace)
+	out, err := p.Inspect(ctx, raw)
+	if err != nil || p.Route == "" {
+		return err
+	}
+	return p.Include(ctx, p.Route, raw, &out)
 }
 
 func (t *previewTrace) change(path, kind, origin string) {
@@ -66,9 +76,7 @@ func (t *previewTrace) record(p *compiled, kind, action string) {
 	if t.decisions[kind] == nil {
 		t.decisions[kind] = make(map[PreviewSource]bool)
 	}
-	if action != "display_only" {
-		t.decisions[kind][PreviewSource{p.Name, action}] = true
-	}
+	t.decisions[kind][PreviewSource{p.Name, action}] = true
 }
 
 // PreviewDecisions folds overlapping policies in stable order. A field
@@ -79,7 +87,7 @@ func (p *Plan) PreviewDecisions() []PreviewDecision {
 		return nil
 	}
 	for kind, sources := range p.preview.decisions {
-		row := PreviewDecision{Kind: kind, Action: "display_only"}
+		row := PreviewDecision{Kind: kind}
 		exempt := false
 		for _, action := range []string{"exempt", "observe", "warn", "trusted_only", "mask", "block"} {
 			for _, policy := range p.policies {

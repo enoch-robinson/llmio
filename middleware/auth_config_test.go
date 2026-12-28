@@ -20,6 +20,13 @@ func captureSlog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+type configCase[T any] struct {
+	name        string
+	value       *string
+	want        T
+	wantInvalid bool
+}
+
 // withEnv 设置或取消一个环境变量，测试结束后恢复原值。
 func withEnv(t *testing.T, key string, value *string) {
 	t.Helper()
@@ -38,13 +45,26 @@ func withEnv(t *testing.T, key string, value *string) {
 	_ = os.Setenv(key, *value)
 }
 
+func assertConfigLog(t *testing.T, output, variable, effective string, invalid bool) {
+	t.Helper()
+	if !invalid {
+		if output != "" {
+			t.Errorf("合法配置不应记录错误日志：%q", output)
+		}
+		return
+	}
+	for _, field := range []string{variable, "value_length=", "effective=" + effective} {
+		if !strings.Contains(output, field) {
+			t.Errorf("错误日志缺少 %q：%q", field, output)
+		}
+	}
+	if strings.Contains(output, "value=") || strings.Contains(output, "error=") {
+		t.Errorf("错误日志不应包含原始值或解析错误原文：%q", output)
+	}
+}
+
 func TestLoadAllowAdminTokenInference(t *testing.T) {
-	cases := []struct {
-		name        string
-		value       *string
-		want        bool
-		wantInvalid bool
-	}{
+	cases := []configCase[bool]{
 		{"未设置时默认开启", nil, true, false},
 		{"true", new("true"), true, false},
 		{"1", new("1"), true, false},
@@ -69,24 +89,9 @@ func TestLoadAllowAdminTokenInference(t *testing.T) {
 			}
 
 			output := logs.String()
-			if tc.wantInvalid {
-				if !strings.Contains(output, EnvAllowAdminTokenInference) {
-					t.Errorf("错误日志缺少变量名：%q", output)
-				}
-				if tc.value != nil && len(*tc.value) > 1 && strings.Contains(output, *tc.value) {
-					t.Errorf("错误日志不应回显原始值 %q：%q", *tc.value, output)
-				}
-				if strings.Contains(output, "value=") || strings.Contains(output, "error=") {
-					t.Errorf("错误日志不应包含原始值或 ParseBool 原文 error：%q", output)
-				}
-				if !strings.Contains(output, "effective=false") {
-					t.Errorf("错误日志缺少生效值：%q", output)
-				}
-				if !strings.Contains(output, "value_length=") {
-					t.Errorf("错误日志缺少长度字段：%q", output)
-				}
-			} else if output != "" {
-				t.Errorf("合法配置不应记录错误日志：%q", output)
+			assertConfigLog(t, output, EnvAllowAdminTokenInference, "false", tc.wantInvalid)
+			if tc.wantInvalid && tc.value != nil && len(*tc.value) > 1 && strings.Contains(output, *tc.value) {
+				t.Errorf("错误日志不应回显原始值 %q：%q", *tc.value, output)
 			}
 		})
 	}

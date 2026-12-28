@@ -83,45 +83,40 @@ func safeParam(param string) string {
 	return ""
 }
 
-func safeCode(code string) string {
+func classify(status int, code string) (string, error) {
+	result := ErrResponse
 	switch code {
-	case "usage_limit_exceeded", "usage_unavailable", "user_unavailable", "rate_limit_exceeded",
-		"subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable",
-		"subscription_sharing_user_unavailable", "subscription_sharing_invalid_user", "subscription_sharing_unsupported_capability",
-		"subscription_sharing_user_not_eligible", "subscription_sharing_route_not_supported",
-		"chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context",
-		"invalid_authentication", "invalid_api_key", "invalid_token", "token_expired",
-		"unsupported_parameter", "unsupported_value", "invalid_request_error", "invalid_value",
-		"context_length_exceeded", "model_not_found", "server_error":
-		return code
-	}
-	return ""
-}
-
-func classify(status int, code string) error {
-	switch {
-	case status == 401 || code == "subscription_sharing_invalid_user":
-		return ErrUnavailable
-	case code == "subscription_sharing_unsupported_capability":
-		return ErrInvalid
-	case code == "usage_limit_exceeded" || code == "subscription_sharing_usage_limit_exceeded":
-		return ErrExhausted
-	case code == "usage_unavailable" || code == "user_unavailable" ||
-		code == "subscription_sharing_usage_unavailable" || code == "subscription_sharing_user_unavailable":
-		return ErrTemporary
-	case status == 429 || code == "rate_limit_exceeded":
-		return ErrLimited
-	case status == 403 || code == "subscription_sharing_user_not_eligible" || code == "subscription_sharing_route_not_supported" ||
-		code == "chatpass_v2_scope_not_authorized" || code == "chatpass_v2_invalid_authorization_context":
-		return ErrRestricted
-	case code == "invalid_authentication" || code == "invalid_api_key" || code == "invalid_token" || code == "token_expired":
-		return ErrUnavailable
-	case status == 400 || status == 422 || code == "unsupported_parameter" || code == "unsupported_value" ||
-		code == "invalid_request_error" || code == "invalid_value" || code == "context_length_exceeded" || code == "model_not_found":
-		return ErrInvalid
+	case "subscription_sharing_invalid_user", "invalid_authentication", "invalid_api_key", "invalid_token", "token_expired":
+		result = ErrUnavailable
+	case "usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded":
+		result = ErrExhausted
+	case "usage_unavailable", "user_unavailable", "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable":
+		result = ErrTemporary
+	case "rate_limit_exceeded":
+		result = ErrLimited
+	case "subscription_sharing_user_not_eligible", "subscription_sharing_route_not_supported",
+		"chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
+		result = ErrRestricted
+	case "subscription_sharing_unsupported_capability", "unsupported_parameter", "unsupported_value",
+		"invalid_request_error", "invalid_value", "context_length_exceeded", "model_not_found":
+		result = ErrInvalid
+	case "server_error":
 	default:
-		return ErrResponse
+		code = ""
 	}
+	switch {
+	case status == 401:
+		result = ErrUnavailable
+	case code == "subscription_sharing_invalid_user" || code == "subscription_sharing_unsupported_capability",
+		result == ErrExhausted || result == ErrTemporary || result == ErrLimited:
+	case status == 429:
+		result = ErrLimited
+	case status == 403:
+		result = ErrRestricted
+	case result == ErrResponse && (status == 400 || status == 422):
+		result = ErrInvalid
+	}
+	return code, result
 }
 
 func retryAt(header string, temporary bool) time.Time {
@@ -144,14 +139,13 @@ func retryAt(header string, temporary bool) time.Time {
 // Both HTTP and terminal SSE errors enter here. Only plan decisions survive
 // token rotation; no decision survives a change of grant.
 func (m *Manager) failure(session context.Context, token string, status int, code, param, requestID, retry string, rotating bool) error {
-	code = safeCode(code)
-	result := classify(status, code)
+	code, result := classify(status, code)
 	plan := result == ErrLimited || result == ErrExhausted || result == ErrTemporary ||
 		(result == ErrRestricted && code == "subscription_sharing_user_not_eligible")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a := m.data
-	if session != m.session || (!plan && (token != a.Credentials.AccessToken || a.View.Status == "reauthorize")) {
+	if session != m.session || !plan && !m.currentBearerLocked(session, token) {
 		return result
 	}
 	switch result {

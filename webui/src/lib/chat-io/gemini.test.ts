@@ -6,47 +6,30 @@ import { geminiCandidateDeltas, geminiNonStreamDeltas, geminiParseRequest, partT
 import { fixtures } from "./fixtures"
 
 describe("partToDelta", () => {
-  it("text part 落成 text 或 thinking（thought: true）", () => {
-    expect(partToDelta({ text: "正文" })).toEqual({ kind: "text", text: "正文" })
-    expect(partToDelta({ text: "思考", thought: true })).toEqual({ kind: "thinking", text: "思考" })
+  it.each([
+    [{ text: "正文" }, { kind: "text", text: "正文" }],
+    [{ text: "思考", thought: true }, { kind: "thinking", text: "思考" }],
+    [{ custom: 1 }, { kind: "unknown", data: { custom: 1 }, name: "part" }],
+    [
+      { functionCall: { name: "get_weather", args: { city: "上海" } } },
+      { kind: "tool_call", name: "get_weather", arguments: '{"city":"上海"}' },
+    ],
+    [{ functionCall: { args: { city: "上海" } } }, { kind: "tool_call", name: "", arguments: '{"city":"上海"}' }],
+    [
+      { functionResponse: { name: "get_weather", response: { temp: 31 } } },
+      { kind: "tool_result", callId: "get_weather", data: { temp: 31 } },
+    ],
+    [{ functionResponse: { response: { temp: 31 } } }, { kind: "tool_result", callId: "", data: { temp: 31 } }],
+    [{ functionResponse: { name: "f", responseData: { ok: 1 } } }, { kind: "tool_result", callId: "f", data: { ok: 1 } }],
+  ])("转换 %j", (part, expected) => {
+    expect(partToDelta(part)).toStrictEqual(expected)
   })
 
-  it("inlineData 的 camel 与 snake 两种写法都认，落成带 mime 的 unknown", () => {
-    expect(partToDelta({ inlineData: { mimeType: "image/png", data: "D1" } })).toEqual({
-      kind: "unknown", data: expect.any(Object), name: "inline_data", mimeType: "image/png", text: "D1",
-    })
-    const snake = partToDelta({ inline_data: { mime_type: "image/jpeg", data: "D2" } })
-    expect(snake).toMatchObject({ kind: "unknown", name: "inline_data", mimeType: "image/jpeg", text: "D2" })
-  })
-
-  it("functionCall 落成 tool_call，args 转成 JSON 字符串", () => {
-    const out = partToDelta({ functionCall: { name: "get_weather", args: { city: "上海" } } })
-    expect(out).toEqual({ kind: "tool_call", name: "get_weather", arguments: "{\"city\":\"上海\"}" })
-  })
-
-  it("functionCall 没有 name 时给空名", () => {
-    const out = partToDelta({ functionCall: { args: { city: "上海" } } })
-    expect(out).toEqual({ kind: "tool_call", name: "", arguments: "{\"city\":\"上海\"}" })
-  })
-
-  it("functionResponse 落成 tool_result", () => {
-    expect(partToDelta({ functionResponse: { name: "get_weather", response: { temp: 31 } } })).toEqual({
-      kind: "tool_result", callId: "get_weather", data: { temp: 31 },
-    })
-  })
-
-  it("functionResponse 没有 name 时给空 callId", () => {
-    const out = partToDelta({ functionResponse: { response: { temp: 31 } } })
-    expect(out).toEqual({ kind: "tool_result", callId: "", data: { temp: 31 } })
-  })
-
-  it("不认识的 part 落 unknown", () => {
-    expect(partToDelta({ custom: 1 })).toEqual({ kind: "unknown", data: { custom: 1 }, name: "part" })
-  })
-
-  it("functionResponse 用 responseData 而不是 response 时也能读", () => {
-    const out = partToDelta({ functionResponse: { name: "f", responseData: { ok: 1 } } })
-    expect(out).toEqual({ kind: "tool_result", callId: "f", data: { ok: 1 } })
+  it.each([
+    [{ inlineData: { mimeType: "image/png", data: "D1" } }, "image/png", "D1"],
+    [{ inline_data: { mime_type: "image/jpeg", data: "D2" } }, "image/jpeg", "D2"],
+  ] as const)("%j 保留原始媒体块", (part, mimeType, text) => {
+    expect(partToDelta(part)).toStrictEqual({ kind: "unknown", data: part, name: "inline_data", mimeType, text })
   })
 })
 
@@ -110,17 +93,13 @@ describe("geminiParseRequest", () => {
     expect(req.tools.map((t) => t.name)).toEqual(["get_weather", "get_time"])
   })
 
-  it("systemInstruction 是对象但 parts 为空时回退", () => {
-    expect(geminiParseRequest({ systemInstruction: { text: "只有文本" } }).system).toBe("只有文本")
-    expect(geminiParseRequest({ systemInstruction: { odd: true } }).system).toEqual({ odd: true })
-  })
-
-  it("systemInstruction 是普通字符串时原样保留", () => {
-    expect(geminiParseRequest({ systemInstruction: "直接字符串" }).system).toBe("直接字符串")
-  })
-
-  it("systemInstruction 的 parts 里没有 text 的条目用 JSON 兜底", () => {
-    expect(geminiParseRequest({ systemInstruction: { parts: [{ v: 1 }] } }).system).toBe('{"v":1}')
+  it.each([
+    [{ text: "只有文本" }, "只有文本"],
+    [{ odd: true }, { odd: true }],
+    ["直接字符串", "直接字符串"],
+    [{ parts: [{ v: 1 }] }, '{"v":1}'],
+  ])("systemInstruction %j 的回退值", (systemInstruction, expected) => {
+    expect(geminiParseRequest({ systemInstruction }).system).toEqual(expected)
   })
 
   it("contents 是单个对象而非数组时也能解析", () => {

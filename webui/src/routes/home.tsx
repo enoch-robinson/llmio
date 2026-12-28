@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
@@ -14,8 +14,10 @@ import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
+import { useResource } from "@/lib/use-resource"
+import { HomeEmpty } from "@/routes/home/HomeEmpty"
 import { getStats, type StatsResult } from "@/lib/api"
-import { EMPTY_FILTER, statsRowNames } from "@/lib/analytics"
+import { buildStatsQuery, EMPTY_FILTER, presetRange, statsRowNames } from "@/lib/analytics"
 import {
   compactNumber,
   formatClockSeconds,
@@ -27,6 +29,7 @@ import {
 } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import {
+  DEFAULT_UI_PREFS,
   HOME_RANGES,
   type HomeRange,
   refreshSecFor,
@@ -37,125 +40,55 @@ import {
   type UiPrefs,
 } from "@/lib/prefs"
 
-/** 时间范围的选项清单在 lib/prefs 的 HOME_RANGES 里，取值即后端的换算口径。 */
-const RANGE_HOURS: Record<HomeRange, number | "today"> = {
-  today: "today",
-  last_24h: 24,
-  last_7d: 24 * 7,
-  last_30d: 24 * 30,
-}
-
-/**
- * 自动刷新档位（秒）。0 表示关闭。
- *
- * 起点比日志页高（10 秒而不是 5 秒）：总览的 stats 要把整个窗口内的日志
- * 拉回来做分组聚合（service/stats.go 的 StatsScanLimit 上限 20 万条），
- * 比日志页的分页查询重得多，5 秒一次等于把聚合压力放大到没有收益。
- */
+// 0 关闭轮询。总览按窗口聚合最多 20 万条日志（StatsScanLimit），不沿用日志分页的 5 秒档。
 const HOME_REFRESH_SECONDS = [0, 10, 30, 60, 300]
 
 /** 无分母或无成功样本时的占位，不把"不适用"写成 0。 */
 const DASH = "—"
 
-/** 范围 → 后端接受的秒级时间戳。 */
-function rangeToQuery(key: HomeRange): { from: string; to: string } {
-  const now = new Date()
-  const to = Math.floor(now.getTime() / 1000)
-  const spec = RANGE_HOURS[key]
-  if (spec === "today") {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-    return { from: String(Math.floor(start.getTime() / 1000)), to: String(to) }
-  }
-  return { from: String(to - spec * 3600), to: String(to) }
-}
-
 export default function Home() {
   const { t } = useTranslation(["home", "common"])
-  // 时间范围与刷新档位都落 localStorage：总览是仪表盘，刷新一次就丢掉
-  // 用户挑好的窗口比什么都不记更伤
-  const [prefs, setPrefs] = useState(() => readUiPrefs())
+  const [prefs, setPrefs] = useState(readUiPrefs)
   const range = prefs.homeRange
   const sec = refreshSecFor(prefs, "home", HOME_REFRESH_SECONDS)
-  const [snapshot, setSnapshot] = useState<{ range: HomeRange; stats: StatsResult } | null>(null)
-  const request = useRef<AbortController | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  // 选中项立即跟随用户，内容和范围标记一起保留到新结果落地。
+  const checkHistory = useRef(true)
+  const [slowRefresh, setSlowRefresh] = useState(false)
+  const load = useMemo(() => ({
+    async withSignal(signal: AbortSignal) {
+      const timer = window.setTimeout(() => {
+        if (!signal.aborted) setSlowRefresh(true)
+      }, 200)
+      try {
+        const windowRange = presetRange(range, new Date())
+        const stats = await getStats(buildStatsQuery({ ...windowRange, granularity: "auto", filter: EMPTY_FILTER }), signal)
+        // 只在默认窗口一直为空时探测历史，切换范围或出现记录后不再重复探测。
+        if (!signal.aborted) {
+          checkHistory.current &&= range === DEFAULT_UI_PREFS.homeRange &&
+            stats.kpi.total === 0 && !stats.liveInFlight && !stats.truncated
+        }
+        return { range, stats, updatedAt: Date.now(), checkHistory: checkHistory.current }
+      } finally {
+        window.clearTimeout(timer)
+        if (!signal.aborted) setSlowRefresh(false)
+      }
+    },
+  }), [range])
+  const { data: snapshot, loading, refreshing: pending, error: loadError, retry: reload, poll } =
+    useResource(load, { keep: "always" })
+  useAutoRefresh(sec, poll)
+  // 切换范围时沿用旧快照的范围标记，避免把旧数据误读为新结果。
   const stats = snapshot?.stats
   const displayedRange = snapshot && snapshot.range !== range ? snapshot.range : null
-  /**
-   * "有没有一次取数在飞"与"上次取到是什么时候"。
-   *
-   * 轮询是静默的：不闪骨架、不换错误条，页面上连带状的动静都没有。用户看到的是
-   * 一堆不动的数字，于是只会得出"刷新按钮点了才动"的结论——定时器确实在跑，
-   * 但没有任何东西能证明它在跑。这两项就是那份证据：飞着的取数让图标转起来，
-   * 落地的时间戳让秒数往前走。
-   */
-  const [refreshing, setRefreshing] = useState(false)
-  const [slowRefresh, setSlowRefresh] = useState(false)
+  // 静默轮询时统计值可能不变，用图标和秒级时间戳区分正在刷新与上次成功刷新。
+  const refreshing = loading || pending
   const spinning = refreshing && (!displayedRange || slowRefresh)
-  const [updatedAt, setUpdatedAt] = useState(0)
 
   const setPref = (next: UiPrefs) => {
     setPrefs(next)
     writeUiPrefs(next)
   }
 
-  const load = useCallback(
-    async (silent = false) => {
-      // 轮询不抢占用户查询；切换范围则取消之前的请求，连迟到的错误也丢弃。
-      if (silent && request.current) return
-      request.current?.abort()
-      const controller = new AbortController()
-      request.current = controller
-      setRefreshing(true)
-      if (!silent) setLoadError(null)
-      const timer = window.setTimeout(() => {
-        if (!controller.signal.aborted) setSlowRefresh(true)
-      }, 200)
-      try {
-        const data = await getStats(rangeToQuery(range), controller.signal)
-        if (controller.signal.aborted) return
-        setSnapshot({ range, stats: data })
-        setLoadError(null)
-        setUpdatedAt(Date.now())
-      } catch (err) {
-        if (controller.signal.aborted) return
-        // 失败必须留在页面上。原先只弹一条会自己消失的 toast，而 stats 仍是 null，
-        // 于是 hasData 为假、页面显示"该时间范围内没有请求"——把"没取到"说成了
-        // "确实没有"，而这是打开控制台的第一屏。
-        // 自动刷新的静默失败例外：一次网络瞬断就把整页换成失败态，
-        // 比保留上一次的结果更打扰人（与日志页 fetchLogs(silent) 同一口径）。
-        if (!silent) setLoadError(err instanceof Error ? err.message : String(err))
-      } finally {
-        window.clearTimeout(timer)
-        if (request.current === controller) {
-          request.current = null
-          setRefreshing(false)
-          setSlowRefresh(false)
-        }
-      }
-    },
-    [range]
-  )
-
-  useEffect(() => {
-    void load()
-    return () => request.current?.abort()
-  }, [load])
-
-  // 自动刷新走静默取数：不闪骨架、不落成错误条
-  useAutoRefresh(sec, () => {
-    void load(true)
-  })
-
-  const hasData = (stats?.kpi.total ?? 0) > 0
-
-  // 按实体的稳定全集分配颜色。这里用 stats.byModel 的**全部**名称（而非
-  // 图表里出现的子集）作为 universe，保证筛选后颜色不漂移。
-  const modelNames = useMemo(
-    () => (stats?.byModel ?? []).map((g) => g.name),
-    [stats]
-  )
+  const hasData = stats && stats.kpi.total > 0
 
   return (
     <PageContainer>
@@ -188,21 +121,17 @@ export default function Home() {
           variant="outline"
           size="icon"
           className="size-(--control-sm) disabled:opacity-100"
-          onClick={() => void load()}
+          onClick={reload}
           disabled={refreshing}
           aria-label={t("home:refresh")}
           title={t("home:refresh")}
         >
           <RefreshCw className={cn("size-4 motion-reduce:animate-none", spinning && "animate-spin")} />
         </Button>
-        {/*
-          "更新于 HH:MM:SS"是自动刷新在跑的直接证据。秒级而不是分钟级：
-          stats 是全量聚合，10 秒档下同一份数据来回滚动很常见，分钟粒度下
-          根本看不出这一轮有没有取成。
-        */}
+
         <span className="relative h-9 whitespace-nowrap text-xs text-muted-foreground tabular-nums">
-          {stats && updatedAt > 0 ? (
-            <span className="leading-9">{t("home:updated_at", { time: formatClockSeconds(updatedAt) })}</span>
+          {snapshot && snapshot.updatedAt > 0 ? (
+            <span className="leading-9">{t("home:updated_at", { time: formatClockSeconds(snapshot.updatedAt) })}</span>
           ) : (
             <span aria-hidden="true" className="invisible before:content-[attr(data-clock)]"
               data-clock={t("home:updated_at", { time: "00:00:00" })} />
@@ -210,7 +139,7 @@ export default function Home() {
           <span aria-live="polite" className="absolute end-0 top-6 text-[11px] leading-3">
             {displayedRange && (hasData || slowRefresh || loadError) &&
               t("home:showing", { range: t(`home:range.${displayedRange}` as never) })}
-            </span>
+          </span>
         </span>
       </PageHeader>
 
@@ -221,8 +150,6 @@ export default function Home() {
         </div>
       )}
 
-      {/* 已经有数据时失败不清屏：下面画的仍是上一次的结果，因此要说清这件事，
-          而不是让用户以为看到的是刚切过去的那个时间范围。 */}
       {loadError && stats && (
         <div className="inset-surface flex flex-wrap items-center gap-1.5 rounded-md border border-status-critical/40 bg-status-critical/5 p-3 text-sm">
           <AlertTriangle className="size-4 shrink-0 text-status-critical-ink" aria-hidden="true" />
@@ -230,7 +157,7 @@ export default function Home() {
           <span className="reading min-w-0 flex-1 truncate text-xs text-muted-foreground" title={loadError}>
             {loadError}
           </span>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
+          <Button variant="outline" size="sm" onClick={reload}>
             {t("home:retry")}
           </Button>
         </div>
@@ -238,11 +165,7 @@ export default function Home() {
 
       <PageContent>
         {stats && (hasData || !!stats.liveInFlight) && (
-          <HeroRow
-            inFlight={stats.liveInFlight}
-            inFlightLabel={t("home:in_flight")}
-            inFlightHint={t("home:in_flight_hint")}
-          />
+          <HeroRow inFlight={stats.liveInFlight} />
         )}
         {!stats && !loadError ? (
           <div role="status" aria-busy="true" className="space-y-3">
@@ -255,20 +178,17 @@ export default function Home() {
             title={t("home:error.load")}
             message={loadError}
             retryLabel={t("home:retry")}
-            onRetry={() => void load()}
+            onRetry={reload}
           />
         ) : !hasData && stats?.liveInFlight ? (
           <EmptyState title={t("home:empty.no_history")} />
         ) : !hasData ? (
-          <EmptyState
-            title={t("home:empty.no_data")}
-            hint={t("home:empty.no_data_hint")}
-          />
+          <HomeEmpty checkHistory={snapshot?.checkHistory ?? false} />
         ) : (
           <div className="space-y-3">
-            <KpiRow stats={stats!} />
+            <KpiRow stats={stats} />
 
-            {stats!.kpi.mixedCurrency && (
+            {stats.kpi.mixedCurrency && (
               <div className="inset-surface flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-sm">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
                 <span className="text-status-warning-ink">{t("home:kpi.cost_mixed")}</span>
@@ -280,17 +200,17 @@ export default function Home() {
                 独立成图——它又是一个量级。混币时成本不可合计，整张图隐藏。 */}
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
               <Panel title={t("home:trend.requests")}>
-                <RequestTrendChart data={stats!.trend} />
+                <RequestTrendChart data={stats.trend} />
               </Panel>
               <Panel title={t("home:trend.tokens")}>
-                <TokenTrendChart data={stats!.trend} />
+                <TokenTrendChart data={stats.trend} />
               </Panel>
-              {!stats!.kpi.mixedCurrency && (
+              {!stats.kpi.mixedCurrency && (
                 <Panel
                   className="xl:col-span-2 2xl:col-span-1"
                   title={t("home:trend.cost")}
                 >
-                  <CostTrendChart data={stats!.trend} currency={stats!.kpi.currency} />
+                  <CostTrendChart data={stats.trend} currency={stats.kpi.currency} />
                   <p className="mt-1 text-center text-xs text-muted-foreground">{t("home:kpi.cost_hint")}</p>
                 </Panel>
               )}
@@ -302,46 +222,17 @@ export default function Home() {
                 note={t("home:latency.percentile_note")}
               >
                 <FirstChunkHistogram
-                  histogram={
-                    stats!.latency.firstChunk.histogram ?? {
-                      edges: [],
-                      counts: [],
-                      total: 0,
-                    }
-                  }
+                  histogram={stats.latency.firstChunk.histogram ?? { edges: [], counts: [], total: 0 }}
                 />
-                <PercentileRow stats={stats!} />
+                <PercentileRow stats={stats} />
               </Panel>
 
               <Panel title={t("home:errors.title")}>
-                <ErrorList stats={stats!} unavailable={t("home:errors.empty")} />
+                <ErrorList stats={stats} />
               </Panel>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
-              <LeaderboardCard
-                title={t("home:top.tps")}
-                rows={stats!.topTps}
-                metric={(r) => `${r.tps.toFixed(1)} ${t("home:top.tps")}`}
-                empty={t("home:top.empty")}
-              />
-              <LeaderboardCard
-                title={t("home:top.slowest")}
-                rows={stats!.slowest}
-                metric={(r) => formatSeconds(r.firstChunkMs / 1000)}
-                empty={t("home:top.empty")}
-              />
-              <LeaderboardCard
-                title={t("home:top.recent_errors")}
-                rows={stats!.recentErrors}
-                metric={(r) => r.error?.slice(0, 40) ?? ""}
-                empty={t("home:top.empty")}
-                tone="critical"
-              />
-            </div>
-
-            {/* 与模型名的稳定全集挂钩，保证未来加图表时颜色口径一致 */}
-            <span className="sr-only">{modelNames.join(",")}</span>
+            <Leaderboards stats={stats} />
           </div>
         )}
       </PageContent>
@@ -349,31 +240,18 @@ export default function Home() {
   )
 }
 
-/**
- * 主视觉区。
- *
- * 首屏回答"现在正在发生什么"，所以主角是**在途请求数**而不是累计量——
- * 累计数字说明不了当下是否健康。累计量随后在 KPI 行里呈现。
- */
-function HeroRow({
-  inFlight,
-  inFlightLabel,
-  inFlightHint,
-}: {
-  inFlight: number | undefined
-  inFlightLabel: string
-  inFlightHint: string
-}) {
+function HeroRow({ inFlight }: { inFlight: number }) {
+  const { t } = useTranslation("home")
   return (
     <Card className="mb-3">
       <CardContent className="flex flex-wrap items-end gap-x-6 gap-y-3">
         <div>
-          <div className="text-xs text-muted-foreground">{inFlightLabel}</div>
+          <div className="text-xs text-muted-foreground">{t("in_flight")}</div>
           {/* 比例数字而非 tnum：等宽数字在大号时看起来松散 */}
           <div className="text-5xl font-semibold leading-none tracking-tight">
-            {inFlight === undefined ? DASH : formatNumber(inFlight)}
+            {formatNumber(inFlight)}
           </div>
-          <div className="mt-1 text-xs text-muted-foreground">{inFlightHint}</div>
+          <div className="mt-1 text-xs text-muted-foreground">{t("in_flight_hint")}</div>
         </div>
       </CardContent>
     </Card>
@@ -388,95 +266,48 @@ function KpiRow({ stats }: { stats: StatsResult }) {
   const hasFinished = k.finished > 0 && k.success + k.failed > 0
   // 延迟与吞吐只在成功请求上统计；没有成功样本时不写成 0s / 0.0。
   const hasSuccess = k.success > 0
-  const hasPrompt = k.promptTokens > 0
-
-  const items: { label: string; value: string; hint?: string }[] = [
-    { label: t("kpi.requests"), value: formatNumber(k.total) },
-    {
-      label: t("kpi.success_rate"),
-      value: hasFinished ? formatPercent(k.successRate) : DASH,
-      hint: t("kpi.success_rate_hint"),
-    },
-    {
-      label: t("kpi.tokens"),
-      value: compactNumber(k.totalTokens),
-      hint: t("kpi.tokens_hint", {
-        prompt: formatNumber(k.promptTokens),
-        completion: formatNumber(k.completionTokens),
-      }),
-    },
-    {
-      label: t("kpi.cache_hit"),
-      value: hasPrompt ? formatPercent(k.cacheHitRate) : DASH,
-      hint: t("kpi.cache_hit_hint", {
-        cached: formatNumber(k.cachedTokens),
-        prompt: formatNumber(k.promptTokens),
-      }),
-    },
-    {
-      label: t("kpi.retries"),
-      value: formatNumber(k.totalRetries),
-      hint: t("kpi.retries_hint", { avg: k.avgRetries.toFixed(2) }),
-    },
-    { label: t("kpi.avg_tps"), value: hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH },
-    {
-      label: t("kpi.first_chunk_p50"),
-      value: hasSuccess ? formatSeconds(stats.latency.firstChunk.p50) : DASH,
-    },
-    // 混币时 cost 仍保留 API 兼容的原始数值，但不是可用金额（也不是被置 0）：
-    // 各币种不可相加，不展示金额，只留上方提示。
-    ...(k.mixedCurrency
-      ? []
-      : [
-          {
-            label: t("kpi.cost"),
-            value: formatCost(k.cost, k.currency),
-            hint: t("kpi.cost_hint"),
-          },
-        ]),
-  ]
+  const prompt = formatNumber(k.promptTokens)
+  const metric = (label: string, value: string, hint?: string) => (
+    <Card className="min-w-0">
+      <CardContent className="[overflow-wrap:anywhere]">
+        <div className="text-xs text-muted-foreground">{label}</div>
+        <div className="reading mt-1 text-lg font-semibold">{value}</div>
+        {hint && <div className="mt-1 text-xs text-muted-foreground">{hint}</div>}
+      </CardContent>
+    </Card>
+  )
 
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-8">
-      {items.map((it) => (
-        <Card key={it.label} className="min-w-0">
-          <CardContent className="[overflow-wrap:anywhere]">
-            <div className="text-xs text-muted-foreground">
-              {it.label}
-            </div>
-            {/* 读数列用等宽数字，纵向对齐 */}
-            <div className="reading mt-1 text-lg font-semibold">
-              {it.value}
-            </div>
-            {it.hint && (
-              <div className="mt-1 text-xs text-muted-foreground">
-                {it.hint}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      ))}
+      {metric(t("kpi.requests"), formatNumber(k.total))}
+      {metric(t("kpi.success_rate"), hasFinished ? formatPercent(k.successRate) : DASH, t("kpi.success_rate_hint"))}
+      {metric(t("kpi.tokens"), compactNumber(k.totalTokens), t("kpi.tokens_hint", {
+        prompt,
+        completion: formatNumber(k.completionTokens),
+      }))}
+      {metric(t("kpi.cache_hit"), k.promptTokens > 0 ? formatPercent(k.cacheHitRate) : DASH, t("kpi.cache_hit_hint", {
+        prompt,
+        cached: formatNumber(k.cachedTokens),
+      }))}
+      {metric(t("kpi.retries"), formatNumber(k.totalRetries), t("kpi.retries_hint", { avg: k.avgRetries.toFixed(2) }))}
+      {metric(t("kpi.avg_tps"), hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH)}
+      {metric(t("kpi.first_chunk_p50"), hasSuccess ? formatSeconds(stats.latency.firstChunk.p50) : DASH)}
+      {!k.mixedCurrency && metric(t("kpi.cost"), formatCost(k.cost, k.currency), t("kpi.cost_hint"))}
     </div>
   )
 }
 
 function PercentileRow({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation("home")
-  const l = stats.latency.firstChunk
+  const { firstChunk } = stats.latency
   const hasSuccess = stats.kpi.success > 0
-  const cells = [
-    { label: t("latency.p50"), v: l.p50 },
-    { label: t("latency.p90"), v: l.p90 },
-    { label: t("latency.p95"), v: l.p95 },
-    { label: t("latency.p99"), v: l.p99 },
-  ]
   return (
     <div className="mt-3 grid grid-cols-4 gap-1.5 border-t border-border pt-3">
-      {cells.map((c) => (
-        <div key={c.label}>
-          <div className="text-[11px] text-muted-foreground">{c.label}</div>
+      {(["p50", "p90", "p95", "p99"] as const).map((key) => (
+        <div key={key}>
+          <div className="text-[11px] text-muted-foreground">{t(`latency.${key}`)}</div>
           <div className="reading text-sm font-medium">
-            {hasSuccess ? formatSeconds(c.v) : DASH}
+            {hasSuccess ? formatSeconds(firstChunk[key]) : DASH}
           </div>
         </div>
       ))}
@@ -484,23 +315,15 @@ function PercentileRow({ stats }: { stats: StatsResult }) {
   )
 }
 
-/**
- * 错误列表。
- *
- * 用**列表而非环形图**：错误类别是要比较的量，环形图对接近的值不可靠；
- * 且类别数可能超过 7，那时图表本就不如表格。类别名 + 计数 + 受影响对象
- * 用文字直给，不依赖颜色传达。
- *
- * 每类下面带最多 3 条样本（后端 maxErrorSamples，时间倒序），逐条点开抽屉。
- * ioLog 未开启时失败路径不写 ChatIO，抽屉里看到的是请求元数据与错误原文，而不是请求体；
- * ioLog 开启时失败请求也会落 ChatIO.Input，详情抽屉按 canViewChatIO 提供"查看请求内容"入口。
- */
-function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: string }) {
+// 类别多、计数接近时，文字列表比环形图更容易比较，也不依赖颜色。
+// 每类最多返回最近 3 条样本（maxErrorSamples）。失败请求仅在开启 ioLog 时记录 ChatIO.Input，
+// 由详情抽屉按 canViewChatIO 判断是否提供请求内容入口。
+function ErrorList({ stats }: { stats: StatsResult }) {
   const { t } = useTranslation(["home", "common"])
   const [sampleId, setSampleId] = useState<number | null>(null)
 
   if (stats.errors.length === 0) {
-    return <p className="py-6 text-center text-sm text-muted-foreground">{unavailable}</p>
+    return <p className="py-6 text-center text-sm text-muted-foreground">{t("home:errors.empty")}</p>
   }
 
   return (
@@ -517,18 +340,12 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
               </span>
             </div>
             <div className="mt-(--space-micro) flex flex-wrap gap-x-3 gap-y-(--space-micro) text-[11px] text-muted-foreground">
-              {g.providers.length > 0 && (
-                <span>
-                  {t("home:errors.affected_providers")}：
-                  {g.providers.map((p) => `${p.name}(${p.count})`).join("、")}
+              {(["providers", "models"] as const).map(group => g[group].length > 0 && (
+                <span key={group}>
+                  {t(`home:errors.affected_${group}`)}：
+                  {g[group].map(item => `${item.name}(${item.count})`).join("、")}
                 </span>
-              )}
-              {g.models.length > 0 && (
-                <span>
-                  {t("home:errors.affected_models")}：
-                  {g.models.map((m) => `${m.name}(${m.count})`).join("、")}
-                </span>
-              )}
+              ))}
             </div>
             {g.samples.length > 0 && (
               <ul className="mt-1.5 space-y-0.5" aria-label={t("home:errors.samples")}>
@@ -574,46 +391,28 @@ function ErrorList({ stats, unavailable }: { stats: StatsResult; unavailable: st
   )
 }
 
-/**
- * 排行榜卡片（TPS 榜首 / 最慢首包 / 最近失败）。
- *
- * 三张卡共用一份实现，也共用同一套交互：点开抽屉看那一条的详情。
- * 原先这里是 `<Link to="/logs/:id/chat-io">`，而失败请求没有请求内容，
- * 那条链接进去是张空表——同样的"点了没反应"，而且三张卡里只有一张会踩到。
- * 统一改成抽屉后，能不能看请求内容由抽屉自己按这条日志的状态判断，
- * 首页再没有通往死链的入口。
- *
- * 标签请求名优先：操作台上认得的是 llmio 别名，上游模型 id 只在别名改了
- * 路由时才是必要信息，所以退到括号里。
- */
-function LeaderboardCard({
-  title,
-  rows,
-  metric,
-  empty,
-  tone,
-}: {
-  title: string
-  rows: StatsResult["topTps"]
-  metric: (row: StatsResult["topTps"][number]) => string
-  empty: string
-  tone?: "critical"
-}) {
+// 失败请求不一定有请求体，三个榜单统一打开详情抽屉，不直链 chat-io。
+// 优先显示用户熟悉的 llmio 别名，仅在名称不同时补充上游模型 ID。
+function Leaderboards({ stats }: { stats: StatsResult }) {
+  const { t } = useTranslation("home")
   const [logId, setLogId] = useState<number | null>(null)
-
-  return (
+  const board = (
+    title: string,
+    rows: StatsResult["topTps"],
+    metric: (row: StatsResult["topTps"][number]) => string,
+    critical = false,
+  ) => (
     <Panel title={title}>
       {rows.length === 0 ? (
-        <p className="py-(--space-inset) text-center text-xs text-muted-foreground">{empty}</p>
+        <p className="py-(--space-inset) text-center text-xs text-muted-foreground">{t("top.empty")}</p>
       ) : (
         <ul className="space-y-1.5">
           {rows.map((r) => {
-            const names = statsRowNames(r)
-            const requestName = names.requestName
-            const primary = requestName ?? names.model
-            const title = requestName
-              ? `${requestName}（${names.model}） · ${r.provider}`
-              : `${names.model} · ${r.provider}`
+            const { model, requestName } = statsRowNames(r)
+            const value = metric(r)
+            const primary = requestName ?? model
+            const upstream = requestName ? `（${model}）` : ""
+            const provider = ` · ${r.provider}`
             return (
               <li key={r.id}>
                 <button
@@ -625,22 +424,15 @@ function LeaderboardCard({
                       右列装的是错误原文（等宽字体，可达 300px 以上），
                       `shrink-0` 会让它永不收缩，把整行撑宽后一路顶到内容区——
                       窄卡片上表现为页面内容区出现一条横向滚动条。 */}
-                  <span className="min-w-0 flex-1 truncate" title={title}>
+                  <span className="min-w-0 flex-1 truncate" title={primary + upstream + provider}>
                     {primary}
-                    {requestName && (
-                      <span className="text-muted-foreground">（{names.model}）</span>
-                    )}
-                    <span className="text-muted-foreground"> · {r.provider}</span>
+                    <span className="text-muted-foreground">{upstream}{provider}</span>
                   </span>
                   <span
-                    className={
-                      tone === "critical"
-                        ? "reading min-w-0 shrink truncate text-status-critical-ink"
-                        : "reading min-w-0 shrink truncate"
-                    }
-                    title={metric(r)}
+                    className={cn("reading min-w-0 shrink truncate", critical && "text-status-critical-ink")}
+                    title={value}
                   >
-                    {metric(r)}
+                    {value}
                   </span>
                 </button>
               </li>
@@ -648,9 +440,17 @@ function LeaderboardCard({
           })}
         </ul>
       )}
-
-      <LogDetailSheet logId={logId} onClose={() => setLogId(null)} />
     </Panel>
+  )
+
+  const tps = t("top.tps")
+  return (
+    <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
+      {board(tps, stats.topTps, row => `${row.tps.toFixed(1)} ${tps}`)}
+      {board(t("top.slowest"), stats.slowest, row => formatSeconds(row.firstChunkMs / 1000))}
+      {board(t("top.recent_errors"), stats.recentErrors, row => row.error?.slice(0, 40) ?? "", true)}
+      <LogDetailSheet logId={logId} onClose={() => setLogId(null)} />
+    </div>
   )
 }
 

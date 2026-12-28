@@ -1,12 +1,10 @@
 package privacy
 
 import (
-	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/tidwall/gjson"
 )
 
 // FieldException binds one complete decoded string to a canonical JSON
@@ -18,6 +16,15 @@ type FieldException struct {
 	Value string `json:"value"`
 }
 type fieldMatch struct{ path, kind, value string }
+
+func immutableField(key string) bool {
+	switch key {
+	case "model", "id", "call_id", "name", "type", "role", "tool_call_id", "tool_use_id",
+		"enum", "required", "signature", "thoughtSignature", "thought_signature", "finish_reason":
+		return true
+	}
+	return false
+}
 
 func validPointer(path string) bool {
 	if !strings.HasPrefix(path, "/") || len(path) > 1024 || strings.ContainsAny(path, "*\r\n\x00") {
@@ -55,29 +62,30 @@ func pointerChild(parent, key string) string {
 	if parent == "#" || len(parent)+len(key)+1 > 1024 {
 		return "#"
 	}
-	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+	return parent + "/" + pointerToken(key)
 }
 
-func (s *scanner) child(key string, v gjson.Result, name string, index, sealed bool, nested, depth int, edits *[]patch) error {
+func pointerToken(key string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
+func (s *scanner) enterPath(key string, index bool) (string, string) {
 	auditParent := s.auditPath
-	if !s.projection && (!s.knownOnly || s.plan.preview != nil) {
+	if !s.knownOnly || s.plan.preview != nil {
 		s.auditPath = auditChild(auditParent, key, index)
 	}
 	parent := s.path
-	if s.plan.scoped && !s.projection {
+	if s.plan.scoped {
 		s.path = pointerChild(parent, key)
 	}
-	err := s.walk(v, name, sealed, nested, depth, edits)
-	s.path = parent
-	s.auditPath = auditParent
-	return err
+	return parent, auditParent
 }
 
 // A hit spanning two adjacent blocks can never use one block's exception.
 type textField struct{ start, end, index int }
 
 func (s *scanner) exactPath(start, end int) string {
-	if !s.plan.scoped || s.projection || start == end {
+	if !s.plan.scoped || start == end {
 		return ""
 	}
 	start += s.segmentStart
@@ -99,58 +107,86 @@ func (s *scanner) exactPath(start, end int) string {
 	return ""
 }
 
-func (s *scanner) exempt(c *compiled, kind, value string, start, end int) bool {
-	if len(c.fields) == 0 || s.projection {
-		return false
+func (s *scanner) exempt(c *compiled, m match, value string) bool {
+	// Global allowances take precedence. Only a field exception protects
+	// copies elsewhere, without granting restoration for this occurrence.
+	if !slices.Contains(c.Allow[m.kind], value) {
+		if len(c.fields) == 0 || !c.fields[fieldMatch{s.exactPath(m.start, m.end), m.kind, value}] {
+			return false
+		}
+		if c.Mode == "enforce" {
+			s.plan.rememberScopedLiteral(value, m.kind, m.focused)
+		}
 	}
-	key := fieldMatch{s.exactPath(start, end), kind, value}
-	if !c.fields[key] {
-		return false
-	}
-	if c.Mode == "enforce" {
-		// Remember the value for same-value propagation, without granting
-		// restoration authority unless a non-exempt occurrence is actually masked.
-		s.plan.rememberScopedLiteral(value, kind, c.CredentialScope == "focused" && credentialClass(kind) != 0)
+	if s.plan.preview != nil {
+		s.plan.preview.record(c, m.kind, "exempt")
 	}
 	return true
 }
 
-// Do not issue a restoration tag until a literal actually needs masking.
-func (p *Plan) rememberLiteral(value, kind string) {
-	p.rememberScopedLiteral(value, kind, false)
+type copyRule struct {
+	tag, alias string
+	scope      copyScope
 }
 
-// The supplied key must already be owned by the plan. A single expanded
-// mask wins, irrespective of policy order or where a copy was found.
-func (p *Plan) recordCopyScope(value string, focused bool) {
-	if p.bounded == nil {
-		p.bounded = make(map[string]bool)
+type copyScope uint8
+
+const (
+	copyDerived copyScope = iota
+	copyFocused
+	copyExpanded
+)
+
+// A single expanded mask wins, irrespective of policy order or where a copy was found.
+func (r *copyRule) include(focused bool) {
+	if !focused {
+		r.scope = copyExpanded
+	} else if r.scope == copyDerived {
+		r.scope = copyFocused
 	}
-	if prior, ok := p.bounded[value]; !ok || prior && !focused {
-		p.bounded[value] = focused
+}
+
+type copyIndex struct {
+	copies   map[string]copyRule
+	shortest int
+	suffix   string
+}
+
+// During propagation the dictionary can grow when overlapping spans merge.
+// Any match needs both enough bytes and the suffix shared by every literal.
+func (d *copyIndex) setCopy(owned string, rule copyRule) {
+	if d.copies == nil {
+		d.copies = make(map[string]copyRule)
+		d.shortest = len(owned)
+		d.suffix = owned[max(0, len(owned)-4):]
+	} else {
+		d.shortest = min(d.shortest, len(owned))
+		for !strings.HasSuffix(owned, d.suffix) {
+			d.suffix = d.suffix[1:]
+		}
 	}
+	d.copies[owned] = rule
+}
+
+func (d *copyIndex) excludes(text string) bool {
+	return len(text) < d.shortest || !strings.Contains(text, d.suffix)
 }
 
 func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
-	if p.propagate == nil {
-		p.propagate = make(map[string]string)
+	prev := p.copies[value]
+	rule := prev
+	if rule.alias != "" {
+		kind = mergeKind(rule.alias, kind)
 	}
-	if prev := p.propagate[value]; prev != "" {
-		if !focused && p.bounded[value] {
-			p.bounded[strings.Clone(value)] = false
-		}
-		if prev != kind {
-			p.propagate[value] = "MIXED"
-		}
-		return
+	rule.alias = kind
+	rule.include(focused)
+	if rule != prev {
+		p.setCopy(strings.Clone(value), rule)
 	}
-	value = strings.Clone(value)
-	p.propagate[value] = kind
-	p.recordCopyScope(value, focused)
 }
 
-func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
-	if len(s.plan.propagate) == 0 || s.projection || s.plan.propagate[v] != kind || kind == "MIXED" {
+func (s *scanner) exemptKnown(v, kind, alias string, start, end int) bool {
+	if alias != kind || kind == "MIXED" {
 		return false
 	}
 	key := fieldMatch{s.exactPath(start, end), kind, v}
@@ -160,31 +196,4 @@ func (s *scanner) exemptKnown(v, kind string, start, end int) bool {
 		}
 	}
 	return true
-}
-
-// PreviewDocument runs the input decision, including reroutes, then builds
-// a separate non-reversible view even for fields permitted in cleartext.
-func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) {
-	p.preview = new(previewTrace)
-	out, err := p.Inspect(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	if p.Route != "" {
-		if err = p.Include(ctx, p.Route, raw, &out); err != nil {
-			return nil, err
-		}
-	}
-	// A skipped field cannot be safely displayed. Preserve the forwarding
-	// decision without exposing the sample or misreporting a projection failure.
-	if len(p.Issues) > 0 {
-		return nil, nil
-	}
-	safe, err := p.Projection(ctx, raw)
-	if err == Opaque {
-		// A stricter logging projection must not turn a pass into a rejection.
-		p.Store = false
-		return nil, nil
-	}
-	return safe, err
 }
