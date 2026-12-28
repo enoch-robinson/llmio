@@ -34,8 +34,8 @@ beforeEach(() => { request.mockReset() })
 
 it('shows missing conditions, never echoes custom input and keeps settings queries sample-free', async () => {
   const user = userEvent.setup()
-  request.mockResolvedValueOnce({ action: 'observe', masked: 'private string', eligible: [] })
-    .mockResolvedValueOnce({ action: 'enforce', sanitized_log_allowed: false, restore_allowed: true })
+  request.mockResolvedValueOnce({ action: 'observe', eligible: [] })
+    .mockResolvedValueOnce({ action: 'enforce', restore_allowed: true })
   render(<Inspector config={config} routes={routes} scope={{ kind: 'models', id: 1, name: 'chat' }} />)
   expect(screen.getByText('outbound.missing outbound.missingKey')).toBeVisible()
   expect(screen.getByRole('combobox', { name: 'previewRoute' })).toHaveTextContent('outbound.unselectedRoute')
@@ -48,7 +48,7 @@ it('shows missing conditions, never echoes custom input and keeps settings queri
   expect(outcome.getByText(/outbound.scopeResult/)).toBeVisible()
   expect(screen.getAllByText(/outbound.missingKey/)).toHaveLength(1)
   expect(outcome.getByText('outbound.action.observe')).toBeVisible()
-  expect(outcome.queryByText(/private string|outbound.maskedExample|verdict.observe/)).toBeNull()
+  expect(outcome.queryByText(/verdict.observe/)).toBeNull()
   await user.click(button('viewSettings'))
   expect(body(1)).toMatchObject({ settings_only: true, model: 'chat', document: false })
   expect(body(1)).not.toHaveProperty('sample')
@@ -92,7 +92,7 @@ it.each([
 it.each(['observe', 'warn'])('keeps %s detections separate from rewrites and ignores same-model routing', async action => {
   const user = userEvent.setup()
   request.mockResolvedValueOnce({
-    action, eligible: [1], route_to: 'chat', replacements: 2, counts: { SECRET: 2 }, masked: 'safe projection',
+    action, eligible: [1], route_to: 'chat', replacements: 2, counts: { SECRET: 2 },
     changes: [{ path: '/copy', kind: 'SECRET', origin: 'copy', count: 1 }],
   })
   render(<Inspector {...props} />)
@@ -102,8 +102,6 @@ it.each(['observe', 'warn'])('keeps %s detections separate from rewrites and ign
   expect(screen.queryByText('/copy')).toBeNull()
   await user.click(button(/outbound.details/))
   expect(screen.getByText('凭据 × 2')).toBeVisible()
-  await user.click(button(/outbound.maskedExample/))
-  expect(screen.getByText('outbound.safe')).toBeVisible()
 })
 
 it('resolves a pending route before comparing and limits choices to eligible routes', async () => {
@@ -123,12 +121,11 @@ it('resolves a pending route before comparing and limits choices to eligible rou
   expect(screen.queryByRole('button', { name: /outbound.compare/ })).toBeNull()
 })
 
-it('compares just the requested backup and separates propagated rewrites from display masks', async () => {
+it('compares just the requested backup and shows parsed and propagated rewrites', async () => {
   const user = userEvent.setup()
   request.mockResolvedValueOnce({
-    action: 'mask', eligible: [1], replacements: 3, masked: 'safe projection',
+    action: 'mask', eligible: [1], replacements: 3,
     counts: { SECRET: 1, FUTURE: 2 }, policies: ['test'],
-    decisions: [{ kind: 'PERSON', action: 'display_only' }, { kind: 'ADDRESS', action: 'display_only' }],
     changes: [
       { path: '/password', kind: 'SECRET', origin: 'parsed', count: 1 },
       { path: '/copy', kind: 'SECRET', origin: 'copy', count: 1 },
@@ -143,18 +140,13 @@ it('compares just the requested backup and separates propagated rewrites from di
   expect(request).toHaveBeenCalledTimes(1)
   expect(screen.getByText('/copy')).toBeVisible()
   expect(screen.getByRole('heading', { level: 3 })).toHaveTextContent('outbound.expectedReplacements 3')
-  expect(screen.getByText('combinedHint')).toBeVisible()
   expect(screen.getAllByText('凭据 × 1')).toHaveLength(2)
-  expect(screen.queryByText('safe projection')).toBeNull()
   expect(button(/effective/)).toHaveAttribute('aria-expanded', 'false')
   expect(button(/outbound.details/)).toHaveAttribute('aria-expanded', 'false')
   await user.click(button(/outbound.details/))
   expect(screen.getByText('FUTURE × 2')).toBeVisible()
-  expect(screen.getAllByText('sending.display_only')).toHaveLength(2)
   expect(screen.getByText('outbound.origin.copy')).toBeVisible()
   expect(screen.getByText('outbound.omitted 1')).toBeVisible()
-  await user.click(button(/outbound.maskedExample/))
-  expect(screen.getByText('safe projection')).toBeVisible()
   expect(screen.getAllByRole('button', { name: /outbound.compare/ })).toHaveLength(1)
   await user.click(button(/outbound.compare.*backup.*Fallback/))
   expect(body(1)).toEqual({ ...body(0), association_id: 2 })

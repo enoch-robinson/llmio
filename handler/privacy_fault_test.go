@@ -5,13 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,79 +51,6 @@ func TestPrivacyProxyBindingAndRedirect(t *testing.T) {
 	w = gatewayRequest(ChatCompletionsHandler, sampleChat)
 	if w.Code != 503 || trap.calls.Load() != 0 || proxy.calls.Load() != 1 {
 		t.Fatal("sent after proxy change", w.Code)
-	}
-}
-
-func TestPrivacyLegacyDetectorsDoNotAffectDispatch(t *testing.T) {
-	const legacy = "confidential-omega project-4821 sk-example-0123456789 password is synthetic"
-	body := fmt.Sprintf(exitMessages, legacy+" "+sampleAddress)
-	path := filepath.Join(t.TempDir(), "detector")
-	socket, err := net.Listen("unix", path)
-	requireNoError(t, err)
-	defer socket.Close()
-	t.Setenv("LLMIO_PRIVACY_SOCKET", path)
-	var calls atomic.Int32
-	worker := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		io.Copy(io.Discard, r.Body)
-		c, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		c.Close()
-	})}
-	go worker.Serve(socket)
-	defer worker.Close()
-	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
-		if strings.Contains(r.body, sampleAddress) || !strings.HasPrefix(r.get(chatProtocol.inputPath).Str, legacy+" "+privacy.Prefix) {
-			t.Error("expected only the parsed mailbox to be masked")
-		}
-		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
-	})
-	cfg := setupPrivacy(t, up.URL)
-	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}, {Kind: "CASE", Pattern: `project-[0-9]+`}}
-	cfg.Policies[0].Actions = map[string]privacy.Action{"PROJECT": {Action: "block"}, "CASE": {Action: "block"}}
-	send := func(ner string, sent int32) *httptest.ResponseRecorder {
-		t.Helper()
-		cfg.Policies[0].NER = ner
-		publish(t, cfg)
-		w := gatewayRequest(ChatCompletionsHandler, body)
-		checkGateway(t, ner, w, 200, "")
-		checkCalls(t, ner, sent, up)
-		if calls.Load() != 0 {
-			t.Fatalf("%s: unexpected detector call", ner)
-		}
-		return w
-	}
-	send("required", 1)
-	cfg.Policies[0].Retention = "sanitized"
-	w := send("optional", 2)
-	waitRelayLogs(t)
-	event := relayAudit(t, w.Header().Get("X-LLMIO-Trace"))
-	if event.Partial || event.Masked != 1 || gjson.Get(event.Counts, "EMAIL").Int() != 1 {
-		t.Fatal("unexpected parsed audit")
-	}
-	row := privacyRows[models.ChatIO](t, models.DB, 1)[0]
-	checkAbsent(t, "stored input", string(row.Input), "confidential-omega", "project-4821", "sk-example-0123456789", sampleAddress, privacy.Prefix)
-}
-
-func TestPrivacyPlaintextFallback(t *testing.T) {
-	cfg := storedChat(t, `{"choices":[{"message":{"content":"%s secret@example.org"}}]}`)
-	publish(t, cfg)
-	requireNoError(t, service.SaveLogCompressPolicy(t.Context(), &models.LogCompressPolicy{Enabled: true}))
-	defer func() {
-		if err := service.SaveLogCompressPolicy(t.Context(), service.DefaultLogCompressPolicy()); err != nil {
-			t.Error(err)
-		}
-	}()
-	row := checkStoredChat(t, "plaintext fallback")
-	var kind, text string
-	if err := models.DB.Raw("SELECT typeof(input),input FROM chat_ios WHERE log_id = ?", row.LogId).Row().Scan(&kind, &text); err != nil || kind != "text" || strings.Contains(text, "@") || !strings.Contains(text, "[REDACTED]") {
-		t.Fatalf("unsafe fallback input: storage=%s read error=%v", kind, err)
-	}
-	if strings.Contains(row.OfString, "@") || strings.Count(row.OfString, "[REDACTED]") != 2 {
-		t.Fatal("expected two output redactions")
 	}
 }
 
@@ -319,8 +243,7 @@ func TestPrivacyDetailsWithoutIO(t *testing.T) {
 	checkGateway(t, "observe without IO", w, 200, "")
 	waitRelayLogs(t)
 	trace := w.Header().Get("X-LLMIO-Trace")
-	checkPrivacyChatLog(t, trace, false)
-	checkNoRows(t, &models.ChatIO{})
+	checkPrivacyChatLog(t, trace)
 	ev := relayAudit(t, trace)
 	if bytes.Contains(ev.Details, []byte("alice")) || ev.Enforced {
 		t.Fatal("unsafe or enforced observe audit")

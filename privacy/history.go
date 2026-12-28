@@ -44,7 +44,6 @@ type historyEntry struct {
 }
 
 type historyMatch struct {
-	why           evidence
 	policy        uint8
 	literalSource literalSource
 	kind, rule    string
@@ -58,17 +57,17 @@ type historyScan struct {
 }
 
 // Include all inputs to the deterministic rules, including policy order and
-// the consumed match budget. Protocol walking, table decoding, known-value
-// propagation, field exceptions and IO projections are never memoized.
+// the consumed match budget. Protocol walking, known-value
+// propagation and field exceptions are never memoized.
 func (s *scanner) historyRules(text, key string) error {
 	switch key {
 	case "content", "text", "input", "output", "system", "instructions":
 	default:
-		return s.rules(text, key)
+		return s.parsed(text, key)
 	}
 	p := s.plan
 	if p.Engine == nil || p.history == nil || p.Key == 0 || len(p.policies) == 0 || !s.cacheableRules() {
-		return s.rules(text, key)
+		return s.parsed(text, key)
 	}
 	h := p.history()
 	if s.history.mac == nil {
@@ -104,7 +103,7 @@ func (s *scanner) historyRules(text, key string) error {
 		for _, m := range entry.matches {
 			s.auditRule = m.rule
 			s.literalSource = m.literalSource
-			s.hitWithEvidence(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end, m.why)
+			s.hit(&p.Engine.policies[m.policy], text, m.kind, m.start, m.end)
 			s.literalSource = literalNone
 			if s.err != nil {
 				return s.err
@@ -113,7 +112,7 @@ func (s *scanner) historyRules(text, key string) error {
 		return nil
 	}
 	s.history.pending = &historyEntry{digest: digest}
-	err := s.rules(text, key)
+	err := s.parsed(text, key)
 	if entry := s.history.pending; err == nil && entry != nil {
 		entry.expires = time.Now().Add(5 * time.Minute)
 		slot.Store(entry)
@@ -124,14 +123,14 @@ func (s *scanner) historyRules(text, key string) error {
 
 // Capture only built-in rule identifiers and byte ranges. Replaying hit
 // derives audit role/path, original excerpts and actions from this request.
-func (s *scanner) rememberMatch(p *compiled, kind string, start, end int, why evidence) {
+func (s *scanner) rememberMatch(p *compiled, kind string, start, end int) {
 	entry := s.history.pending
 	if len(entry.matches) >= 8 {
 		s.history.pending = nil
 		return
 	}
 	entry.matches = append(entry.matches, historyMatch{
-		policy: p.index, kind: kind, rule: s.auditRule, start: start, end: end, why: why,
+		policy: p.index, kind: kind, rule: s.auditRule, start: start, end: end,
 		literalSource: s.literalSource,
 	})
 }
@@ -146,7 +145,7 @@ func (s *scanner) cacheableRules() bool {
 }
 
 func (s *scanner) canIndex(text string) bool {
-	return !s.indexed && s.stage != displayScan && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
+	return !s.indexed && len(text) >= 2048 && len(text) <= 256<<10 && !strings.Contains(text, Prefix)
 }
 
 // The complete marker changes per request, but the short segments either
@@ -164,7 +163,7 @@ func (s *scanner) shortRules(text, key string) error {
 			return nil
 		}
 	}
-	if err := s.rules(text, key); err != nil {
+	if err := s.parsed(text, key); err != nil {
 		return err
 	}
 	if s.count == current.count && s.cacheableRules() {

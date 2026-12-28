@@ -17,7 +17,7 @@ const shared = { ...base, name: 'shared', bind: { auth_key_ids: [3, 4] } }
 const combined = { ...base, name: 'combined', bind: { auth_key_ids: [3], models: ['support'] } }
 const own = {
   ...base, name: 'key', bind: { auth_key_ids: [3] }, mode: 'observe',
-  rules: [{ kind: 'ORG', word: '••••' }], actions: { TOKEN: { action: 'block' } },
+  allow: { EMAIL: ['••••'] }, actions: { TOKEN: { action: 'block' } },
 }
 
 let user: ReturnType<typeof userEvent.setup>
@@ -73,7 +73,7 @@ it.each([['privacy_blocked', privacy.outcomes.privacy_blocked], ['future_result'
   expect(await screen.findByText(`${label} · v2`)).toBeVisible()
 })
 
-it('changes only the dedicated policy, preserving shared scopes, hidden rules and version checks', async () => {
+it('changes only the dedicated policy, preserving shared scopes, hidden exceptions and version checks', async () => {
   const config = { policies: [shared, combined, own], retention_days: 7, destinations: [] }
   await openKey(config)
   request.mockRejectedValueOnce(new Error('API request failed: 409 Conflict'))
@@ -84,18 +84,13 @@ it('changes only the dedicated policy, preserving shared scopes, hidden rules an
   const restore = screen.getByRole('switch', { name: /no_restore|回复还原|Restore reply text/ })
   expect(restore).toBeChecked()
   await user.click(restore)
-  await user.click(screen.getByRole('button', { name: /logOnly|仅日志或显示|Logs and display/ }))
-  const names = screen.getByRole('switch', { name: /names|姓名|Names/ })
-  expect(names).toBeChecked()
-  await user.click(names)
-  expect(screen.getByRole('switch', { name: /addresses|街道/ })).toBeChecked()
   const publish = screen.getByRole('button', { name: /发布策略|Publish|publish/ })
   await user.click(publish)
   const [url, options] = request.mock.calls[1]
   expect(url).toBe('/privacy/policies/current')
   expect(options?.headers).toEqual({ 'If-Match': '"7"' })
   expect(JSON.parse(String(options?.body)).config).toEqual({
-    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true, omit_names: true }],
+    ...config, policies: [shared, combined, { ...own, mode: 'enforce', no_restore: true }],
   })
   expect(await screen.findByRole('alert')).toBeVisible()
   expect(mode).toBeDisabled()
@@ -137,7 +132,7 @@ it('starts a dedicated rule with explicit credentials, metadata and no unchecked
   await user.click(screen.getByRole('button', { name: 'publish' }))
   const { policies } = JSON.parse(String(request.mock.calls[1][1]?.body)).config
   expect(policies[0]).toEqual(shared)
-  expect(policies[1]).toMatchObject({ credential_scope: 'focused', retention: 'metadata', personal: false, secrets: true, infrastructure: false })
+  expect(policies[1]).toMatchObject({ credential_scope: 'focused', personal: false, secrets: true, infrastructure: false })
   expect(policies[1]).not.toHaveProperty('allow_unchecked')
 })
 
@@ -279,25 +274,18 @@ it('publishes a scoped image exception and tests the same draft without publishi
   expect(JSON.parse(String(request.mock.calls[2][1]?.body)).config).toEqual(draft.config)
 })
 
-it('shows preview-only redactions separately and invalidates results on edits', async () => {
+it('shows decisions by policy and invalidates results on edits', async () => {
   const config = { policies: [{ ...base, name: 'team', bind: { auth_key_ids: [3] } }], retention_days: 7, destinations: [] }
   await openKey(config)
   request.mockResolvedValueOnce({ action: 'mask', replacements: 1, decisions: [
-      { kind: 'PERSON', action: 'display_only' },
-      { kind: 'ADDRESS', action: 'display_only' },
       { kind: 'EMAIL', action: 'mask', sources: [{ policy: 'team', action: 'mask' }] },
     ] })
   await user.click(await screen.findByRole('button', { name: /example.contact|姓名与地址|Name and address/ }))
-  expect(await screen.findByText('combinedHint')).toBeVisible()
   const details = screen.getByRole('button', { name: 'outbound.details' })
   expect(details).toHaveAttribute('aria-expanded', 'false')
-  expect(screen.queryByText('sending.display_only')).toBeNull()
   await user.click(details)
-  expect(await screen.findAllByText('sending.display_only')).toHaveLength(2)
   expect(screen.getByText('team · mask')).toBeVisible()
   expect(JSON.parse(String(request.mock.calls[1][1]?.body)).document).toBe(false)
   await user.clear(screen.getByRole('textbox', { name: 'sample' }))
-  expect(screen.queryByText('combinedHint')).toBeNull()
   expect(screen.queryByRole('button', { name: 'outbound.details' })).toBeNull()
-  expect(screen.queryByText('sending.display_only')).toBeNull()
 })

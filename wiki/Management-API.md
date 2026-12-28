@@ -314,15 +314,15 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 - **发给谁**：保护模式的 `domains` 限制所有匹配流量，比依赖命中更可靠。`"allow_unchecked":["image"],"unchecked_domains":["internal"]` 允许未检查图片且仅在出现允许的缺口时追加域限制。所有匹配保护策略都须允许该类别，域须已登记，各项约束取交集。只列域不放行，只列类别不额外限域。
 - **改什么**：默认关闭。新草稿推荐 `"secrets":true,"credential_scope":"focused"`，`personal`、`infrastructure` 按需开启。`focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等名称判断，也不向词内传播凭据副本，真实秘密可能原样发送。`password=synthetic-example` 不是带引号的字符串字面量，不保证遮盖。省略范围、空字符串或 `expanded` 保留扩展识别；同值若也被扩展保护要求遮盖，按扩展范围传播。
-- **留下什么**：保护模式默认 `retention: "metadata"`，允许未检查缺口时不存 IO 正文；全局 `audit` 独立，`level: "original"` 可留存加密原文片段。
+- **留下什么**：观察和保护模式的 IO 日志只留元数据。全局 `audit` 独立，`level: "original"` 可留存加密原文片段。历史 IO 不改写。
 
-**升级即对新旧策略统一生效，恢复历史配置也不切换检测器。** 请求仅由本地解析器识别凭据、个人信息和 IP。旧 `rules`、`unlabeled_credentials`、`hex_credential_fields` 不能凭关键词、正则、前缀、熵或自定义字符串触发请求动作。NER 停用，`ner: "required"` 不再构成外发门槛。可选 OCR 只提取文字，仍按相同语法解析。精确例外 `allow`、`field_allow`、同值传播、还原授权和结构检查保留。完整范围和升级风险见[网关隐私保护](../docs/gateway-privacy.md#升级前先核对覆盖范围)。
+**新草稿不再接受 `retention`、`rules`、`unlabeled_credentials`、`hex_credential_fields`、`omit_names`、`omit_addresses`、`ner` 和 `threshold`。** 读取或恢复已存修订时忽略这些字段。请求仅由本地解析器识别凭据、个人信息和 IP。可选 OCR 只提取文字，仍按相同语法解析。精确例外 `allow`、`field_allow`、同值传播、还原授权和结构检查保留。完整范围和升级风险见[网关隐私保护](../docs/gateway-privacy.md#升级前先核对覆盖范围)。
 
 `POST /api/privacy/preview` 使用传入的草稿，不访问模型供应商：
 
 - `config`、`model`、可选的 `key_id` 与 `association_id` 指定策略和线路。`settings_only: true` 只查询合并配置，不检测样本。
 - 试算时 `sample` 为字符串；`document: true` 表示按 JSON 请求体检查。例如传 `"sample":"{\"metadata\":{\"phone\":\"13800138000\"}}"` 并开启个人信息保护，区别于纯文本 `phone: 13800138000`。后者没有对应 JSON 字段，不会单凭标签命中 `PHONE`。
-- 保持草稿、密钥、模型和合成样本不变，分别传主备 `association_id`，比较 `eligible`、`action`、`partial`、`sanitized_log_allowed` 和模拟错误 `http_status`、`error_code`。管理请求成功不代表模拟转发成功。仅检查完整且成功时返回 `decisions`。`masked` 是安全展示副本，`display_only` 不计作请求命中，也不能阻止原文外发。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
+- 保持草稿、密钥、模型和合成样本不变，分别传主备 `association_id`，比较 `eligible`、`action`、`partial` 和模拟错误 `http_status`、`error_code`。管理请求成功不代表模拟转发成功。仅检查完整且成功时返回 `decisions`。试算不返回正文，已移除 `masked`、`sanitized_log_allowed` 和 `display_only` 动作。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
 - 成功试算有改写时，`data.changes` 形如 `[{"path":"/messages/0/content","kind":"TOKEN","origin":"parsed","count":1}]`。`origin` 为 `parsed`（直接识别）、`copy`（同值副本）或 `image`（图片改写）。按脱敏路径、类别和来源最多列 32 组，不含原值或替换值。`sum(changes[].count) + changes_omitted = replacements`，缺省按空数组或 0 计。`changes_omitted` 是未列出的改写次数，不是组数。`counts` 是命中次数，重叠合并、同值传播均可使两者不同。
 
 实际调用被拒时按 `error.type` 判断，`error.hint`、`error.reason` 可选。可将 `error.trace_id` 提供给管理员，不要提交原文。参见[拒绝指引](../docs/gateway-privacy.md#遇到拒绝怎么办)。

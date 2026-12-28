@@ -49,7 +49,6 @@ func TestPrivacyReferenceRetry(t *testing.T) {
 				ModelID: link.ModelID, ProviderModel: "backup-model",
 			})
 			cfg.Destinations = []privacy.Destination{{Provider: link.ProviderID, Protocol: consts.StyleOpenAI, BaseURL: primary.URL, Domain: "internal"}}
-			cfg.Policies[0].Retention = "sanitized"
 			cfg.Policies[0].AllowUnchecked = []string{"reference"}
 			cfg.Policies[0].UncheckedDomains = []string{"internal"}
 			publish(t, cfg)

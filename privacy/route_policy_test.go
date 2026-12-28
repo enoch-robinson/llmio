@@ -7,14 +7,13 @@ import (
 
 func TestPrivacyRouteIntersection(t *testing.T) {
 	base := policy()
-	base.Retention = "sanitized"
 	base.Tools = []Permission{{Tool: "deliver", Path: "/address", Kind: "EMAIL"}}
 	base.Associations = []uint{11, 12, 21}
 	edge := Policy{
 		Name: "edge", Mode: "enforce", Bind: Binding{Keys: []uint{7}, Models: []string{"m"}, Providers: []uint{1}},
-		Domains: []string{"trusted"}, NoRestore: true, Retention: "metadata",
+		Domains: []string{"trusted"}, NoRestore: true,
 	}
-	link := Policy{Name: "line", Mode: "enforce", Bind: Binding{Associations: []uint{11}}, Personal: true, Retention: "sanitized",
+	link := Policy{Name: "line", Mode: "enforce", Bind: Binding{Associations: []uint{11}}, Personal: true,
 		Actions: map[string]Action{"EMAIL": {Action: "warn"}}}
 	engine := engineFor(t, base, edge, link)
 	edge.Bind.Providers[0] = 2
@@ -36,7 +35,7 @@ func TestPrivacyRouteIntersection(t *testing.T) {
 		if !slices.Equal(selected.Sources(), tc.names) || p.PermitsCandidate("", tc.provider, tc.id) == edgeApplies || !p.PermitsCandidate("trusted", tc.provider, tc.id) || selected.Permits("trusted", 22) {
 			t.Fatalf("scope or destination constraints lost: %+v", tc)
 		}
-		if selected.Store == edgeApplies || selected.RestoreText == edgeApplies || selected.AllowsTool("deliver", "/address", "EMAIL") != (len(tc.names) == 1) {
+		if selected.RestoreText == edgeApplies || selected.AllowsTool("deliver", "/address", "EMAIL") != (len(tc.names) == 1) {
 			t.Fatalf("privileges not intersected: %+v", tc)
 		}
 		inspect(t, selected, `{"text":"alice@example.net"}`)

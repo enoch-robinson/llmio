@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { expect, it } from 'vitest'
-import { auditRetention, validDomain, includesPersonal, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
+import { auditRetention, validDomain, batchDraft, invalidDomains, isGlobal, presetOf, presets, privacyPublishOptions, registeredDomains, removedGapLimits, scopedPolicies, type Config, type Snapshot, type VersionLimits } from './privacy'
 
 const config: Config = {
   policies: [{ name: 'default', bind: {}, mode: 'enforce', ...presets.strict }],
@@ -31,27 +31,16 @@ it('never turns a missing batch selection into a global rule and leaves the base
   expect(draft.policies[0]).toBe(config.policies[0])
   expect(draft.policies[1].bind).toEqual({ models: ['chat', 'code'] })
   expect(isGlobal(draft.policies[1])).toBe(false)
-  expect(presetOf({ ...config.policies[0], retention: 'sanitized' })).toBe('customPreset')
-})
-
-it('keeps legacy coverage and distinguishes the optional personal categories', () => {
-  const policy = { ...config.policies[0], ...presets.standard }
-  expect(presetOf(policy)).toBe('standard')
-  expect(includesPersonal(policy, 'names')).toBe(false)
-  expect(includesPersonal(policy, 'addresses')).toBe(false)
-  expect(presetOf({ ...policy, omit_names: undefined, omit_addresses: undefined })).toBe('extended')
-  expect(presetOf({ ...policy, omit_addresses: false })).toBe('customPreset')
-  expect(includesPersonal({ ...policy, actions: { PERSON: { action: 'block' } } }, 'names')).toBe(true)
 })
 
 it('defaults missing scope to expanded and resets all preset-owned flags in either direction', () => {
   const legacy = { ...config.policies[0], ...presets.basic, credential_scope: undefined }
   expect(presetOf(legacy)).toBe('basic')
-  const strict = { ...legacy, ...presets.strict, retention: 'sanitized' }
+  const strict = { ...legacy, ...presets.strict }
   const focused = { ...strict, ...presets.recommended }
   expect(presetOf(focused)).toBe('recommended')
   expect(focused).toMatchObject({ credential_scope: 'focused', personal: false, infrastructure: false,
-    secrets: true, retention: 'metadata', no_restore: false, omit_names: true, omit_addresses: true })
+    secrets: true, no_restore: false })
   expect(presetOf({ ...focused, ...presets.developer })).toBe('developer')
   expect(batchDraft(config, 'models', ['chat'], 'recommended')?.policies.at(-1)).toMatchObject(presets.recommended)
 })

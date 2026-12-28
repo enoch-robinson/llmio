@@ -33,11 +33,9 @@ func TestPrivacyRevisionLimits(t *testing.T) {
 		"EMAIL": {Action: "trusted_only", Domains: []string{"partner"}},
 		"TOKEN": {Action: "block"},
 	}
-	p.Rules = []privacy.Rule{{Kind: "PROJECT", Word: "private-word"}}
 	p.Allow = map[string][]string{"EMAIL": {"private@example.test"}}
 	p.FieldAllow = []privacy.FieldException{{ID: "other", Path: "/note", Kind: "EMAIL", Value: "other@example.test"}}
 	p.Tools = []privacy.Permission{{Tool: "send", Path: "/to", Kind: "TOKEN"}}
-	p.HexCredentialFields = []string{"ticket"}
 	publish(t, cfg)
 	// Keeping the action does not imply its detector is still enabled.
 	next := privacy.Default()

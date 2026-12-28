@@ -13,7 +13,6 @@ export function inspectionTime(us?: number | null) {
 export type Route = { id: number; provider_id: number; provider: string; model: string; backup: boolean; enabled: boolean }
 export const routeLabel = (r: Route, backup: string) => `${r.model} → ${r.provider}${r.backup ? ' · ' + backup : ''}`
 export const isConditional = (p: Policy) => !!(p.bind.provider_ids?.length || p.bind.association_ids?.length)
-export type Rule = { kind: string; word?: string; pattern?: string }
 export const actions = ['mask', 'block', 'warn', 'trusted_only'] as const
 export type Action = { action: (typeof actions)[number]; domains?: string[] }
 export type FieldException = { id: string; kind: string; path: string; value: string }
@@ -40,22 +39,14 @@ export type Policy = {
   mode: 'off' | 'observe' | 'enforce'
   bind: { auth_key_ids?: number[]; models?: string[]; provider_ids?: number[]; association_ids?: number[] }
   secrets: boolean
-  unlabeled_credentials?: boolean
-  hex_credential_fields?: string[]
   personal: boolean
-  omit_names?: boolean
-  omit_addresses?: boolean
   infrastructure?: boolean
   no_restore?: boolean
-  ner?: string
   ocr?: boolean
-  rules?: Rule[]
   actions?: Record<string, Action>
   association_ids?: number[]
-  threshold?: number
   domains?: string[]
   route_to?: string
-  retention?: string
 }
 export const auditLevels = { counts: 'auditCounts', details: 'auditDetails', context: 'auditContext', original: 'auditOriginal' } as const
 export type AuditSettings = {
@@ -80,22 +71,20 @@ export type Snapshot = {
   }[]
   destinations: Endpoint[]
 }
-export type Health = { ner: boolean; ocr: boolean; enabled: boolean; detector_socket: boolean; audit_lost: number }
+export type Health = { ocr: boolean; enabled: boolean; audit_lost: number }
 type PreviewAction = Action['action'] | 'observe' | 'exempt'
 export type Preview = {
   changes?: { path: string; kind: string; origin: 'parsed' | 'copy' | 'image'; count: number }[]
   changes_omitted?: number
-  decisions?: { kind: string; action: PreviewAction | 'display_only' | 'mixed'; sources?: { policy: string; action: PreviewAction }[] }[]
+  decisions?: { kind: string; action: PreviewAction | 'mixed'; sources?: { policy: string; action: PreviewAction }[] }[]
   issues?: InspectionIssue[]
   replacements?: number
   error_code?: string
   http_status?: number
   restore_allowed?: boolean
-  sanitized_log_allowed?: boolean
   policies?: string[]
   restricted?: boolean
   action: Action['action'] | 'off' | 'enforce' | 'observe' | 'pass' | 'unavailable' | 'select_route'
-  masked?: string
   counts?: Record<string, number>
   eligible?: number[]
   partial?: boolean
@@ -202,38 +191,23 @@ export function detectsKind(policy: Partial<Policy>, kind: string) {
   return !!detector && !!policy[detector]
 }
 
-export const optionalPersonal = {
-  names: { field: 'omit_names', kind: 'PERSON' },
-  addresses: { field: 'omit_addresses', kind: 'ADDRESS' },
-} as const
-
-export function includesPersonal(policy: Policy, key: keyof typeof optionalPersonal) {
-  const { field, kind } = optionalPersonal[key]
-  return (policy.personal || policy.ner === 'optional' || policy.ner === 'required') &&
-    (!policy[field] || !!policy.actions?.[kind]?.action)
-}
-
 const basic = {
-  secrets: true, credential_scope: 'expanded', personal: false, omit_names: true, omit_addresses: true,
-  infrastructure: false, no_restore: false, retention: 'metadata',
+  secrets: true, credential_scope: 'expanded', personal: false,
+  infrastructure: false, no_restore: false,
 } as const
-const extended = { ...basic, personal: true, omit_names: false, omit_addresses: false }
 export const presets = {
   recommended: { ...basic, credential_scope: 'focused' },
   basic,
   standard: { ...basic, personal: true },
-  extended,
   developer: { ...basic, infrastructure: true },
-  strict: { ...extended, infrastructure: true, no_restore: true },
+  strict: { ...basic, personal: true, infrastructure: true, no_restore: true },
 } satisfies Record<string, Partial<Policy>>
 
 export function presetOf(policy: Policy) {
   return Object.entries(presets).find(([, preset]) =>
     preset.secrets === policy.secrets && preset.personal === policy.personal &&
-    (!preset.personal || (preset.omit_names === !!policy.omit_names && preset.omit_addresses === !!policy.omit_addresses)) &&
     preset.infrastructure === !!policy.infrastructure && preset.no_restore === !!policy.no_restore &&
-    preset.credential_scope === (policy.credential_scope || 'expanded') &&
-    policy.retention !== 'sanitized')?.[0] ?? 'customPreset'
+    preset.credential_scope === (policy.credential_scope || 'expanded'))?.[0] ?? 'customPreset'
 }
 
 export const validDomain = (domain: string) => /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(domain)

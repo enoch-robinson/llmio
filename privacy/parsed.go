@@ -24,12 +24,10 @@ const (
 // Only the parsers supply spans. Syntax preconditions below can skip work,
 // but cannot produce a finding or switch to a legacy detector.
 func (s *scanner) parsed(text, key string) error {
-	// Display scans must still cover credentials and personal data even
-	// when the corresponding request-side policy switches are off.
-	display := s.stage == displayScan
-	expanded, focused, personal, infra := display, false, display, false
+	s.auditKey = key == "@key"
+	var expanded, focused, personal, infra bool
 	for _, p := range s.plan.policies {
-		if p.Secrets && !display {
+		if p.Secrets {
 			if p.CredentialScope == "focused" {
 				focused = true
 			} else {
@@ -38,11 +36,6 @@ func (s *scanner) parsed(text, key string) error {
 		}
 		personal = personal || p.Personal
 		infra = infra || p.Infrastructure
-	}
-	// The plain walker admits no personal field names. Without these
-	// bytes neither a mailbox, a numeric identity nor a URL query can parse.
-	if s.indexed && s.flags&(flagAt|flagDigit|flagSeparator) == 0 {
-		personal = false
 	}
 	var seen map[match]bool
 	var focusedPass bool
@@ -64,10 +57,6 @@ func (s *scanner) parsed(text, key string) error {
 		seen[m] = true
 		s.auditRule = rule
 		for _, p := range s.plan.policies {
-			if display {
-				s.hit(p, text, kind, start, end)
-				return
-			}
 			enabled := p.Secrets && (p.CredentialScope == "focused") == focusedPass
 			switch rule {
 			case "ip_address":
@@ -244,8 +233,5 @@ func (s *scanner) rememberAlias(raw, value string, focused bool) {
 	if value == "" || value == raw || !utf8.ValidString(value) {
 		return
 	}
-	s.rememberSensitive(value)
-	if s.stage != displayScan {
-		s.plan.rememberMixed(value, focused)
-	}
+	s.plan.rememberMixed(value, focused)
 }

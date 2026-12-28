@@ -23,9 +23,6 @@ var optionalChecks = []string{"image", "attachment", "reference", "encrypted", "
 // All enforcing policies must agree. Exceptions apply to individual fields,
 // never to the request or a failure in a detector, a limit or a block rule.
 func (s *scanner) gap(reason string) error {
-	if s.stage == displayScan {
-		return Opaque
-	}
 	p := s.plan
 	if s.knownOnly {
 		return nil
@@ -58,14 +55,10 @@ func (s *scanner) gap(reason string) error {
 		}
 	}
 	p.Partial = true
-	p.Store = false
 	return nil
 }
 
 func (s *scanner) noteIssue(issue InspectionIssue) {
-	if s.stage == displayScan {
-		return
-	}
 	p := s.plan
 	issue.Path = s.auditPath
 	if issue.Path == "" {

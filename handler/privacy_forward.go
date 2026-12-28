@@ -116,14 +116,12 @@ func (a *inspection) inspect(ctx context.Context, b *service.Before) error {
 // The client and the accounting path deliberately receive different views.
 // Raw response bytes never pass through an encoder that has restored values.
 func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Response, proc service.Processer, notes *service.BridgeNotes, start time.Time, id uint) {
-	ctx := c.Request.Context()
-	safe, logIO := b.ForLog(ctx)
 	b.Release()
-	safe.Stream = safe.Stream || isSSE(res.Header)
+	b.Stream = b.Stream || isSSE(res.Header)
 	var pipe *service.LogPipe
 	var source io.ReadCloser
-	var out, projection []byte
-	if safe.Stream {
+	var out []byte
+	if b.Stream {
 		if !a.lease.grow(maxProtectedSSEFrame) {
 			service.FailProtected(id)
 			a.fail(c, privacy.Unavailable)
@@ -141,16 +139,9 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 		}
 		source = io.NopCloser(bytes.NewReader(raw))
 		out = restored
-		if logIO {
-			projection, err = a.plan.Projection(ctx, raw)
-			if err != nil {
-				logIO = false
-				safe.ClearRaw()
-			}
-		}
 	}
 	a.lease.users.Add(1)
-	go recordProtected(a.lease, start, source, proc, id, safe, logIO, notes, projection)
+	go recordProtected(a.lease, start, source, proc, id, *b, notes)
 	if pipe != nil {
 		streamHeaders(c, "no-store")
 		relayBody(c, res, pipe, true, a)
@@ -162,10 +153,8 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 	}
 }
 
-func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, logIO bool, notes *service.BridgeNotes, projection []byte) {
+func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes) {
 	defer lease.release()
-	// For SSE, store the safe input only. Individual output fragments are not
-	// safe to archive in isolation: one sensitive value may span many events.
 	process := func(ctx context.Context, r io.Reader, stream bool, at time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
 		var sse *protectedSSEStream
 		if stream {
@@ -181,12 +170,9 @@ func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, p
 				info.FirstChunkTime = first
 			}
 		}
-		if len(projection) > 0 {
-			return info, &models.OutputUnion{OfString: string(projection)}, err
-		}
 		return info, nil, err
 	}
-	service.RecordLog(context.Background(), start, body, process, id, b, logIO, notes)
+	service.RecordLog(context.Background(), start, body, process, id, b, false, notes)
 }
 
 // Only the protected accounting path needs this adapter. Processers consume

@@ -54,9 +54,6 @@ func (a AuditSettings) enabled() bool {
 }
 
 type auditHit struct {
-	Score           int      `json:"score,omitempty"`
-	Evidence        []string `json:"evidence,omitempty"`
-	why             evidence
 	FieldIndex      int    `json:"field_index"` // keep distinct fields separate even when their names are hidden
 	DetectorVersion string `json:"detector_version"`
 	MatchBasis      string `json:"match_basis,omitempty"`
@@ -169,7 +166,7 @@ func sketch(text string) string {
 	return b.String()
 }
 
-func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int, why evidence) {
+func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int) {
 	p := s.plan
 	cfg := p.audit
 	if p.trail == nil {
@@ -202,7 +199,7 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 	}
 	if id != 0 && !cfg.Separate {
 		for i, h := range a.hits {
-			if h.FieldIndex == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule && h.why == why {
+			if h.FieldIndex == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule {
 				a.hits[i].Count++
 				return
 			}
@@ -216,9 +213,8 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 		a.values[hash] = id
 	}
 	h := auditHit{
-		why: why, Score: why.score(), Evidence: why.reasons(),
 		FieldIndex: s.auditField, Role: s.auditRole, Kind: kind, Rule: s.auditRule, Policy: policy.Name, Action: policy.actionFor(kind).Action,
-		DetectorVersion: consts.Version, MatchBasis: auditBasis(s.auditRule, kind, value),
+		DetectorVersion: consts.Version, MatchBasis: s.auditRule,
 		ContextType: auditContextType(s.auditRule, s.auditRole, text, start),
 		Path:        path, Offset: offset, Value: id, Preview: maskedShape(value), Count: 1,
 	}

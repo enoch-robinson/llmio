@@ -187,7 +187,19 @@ func parsedPAN(s string) bool {
 			return false
 		}
 	}
-	return strings.Count(s, s[:1]) != len(s) && luhn(s)
+	// Luhn checksum on the normalized digits.
+	sum := 0
+	for i := range len(s) {
+		v := int(s[i] - '0')
+		if (len(s)-i)%2 == 0 {
+			v *= 2
+			if v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+	}
+	return sum%10 == 0 && strings.Count(s, s[:1]) != len(s)
 }
 
 func parsedPhone(s string) bool {
@@ -218,7 +230,9 @@ func parsedCNIdentity(s string) bool {
 	if date, err := time.Parse("20060102", s[6:14]); err != nil || date.Year() < 1800 || date.After(time.Now()) {
 		return false
 	}
-	// The strict 18-byte and digit checks above exclude the separators
-	// accepted by display rules. Only the checksum is shared.
-	return idCheck(s)
+	sum := 0
+	for i, w := range [...]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2} {
+		sum += int(s[i]-'0') * w
+	}
+	return strings.EqualFold(s[17:], "10X98765432"[sum%11:sum%11+1])
 }

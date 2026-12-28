@@ -3,7 +3,6 @@ package privacy
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -16,12 +15,10 @@ import (
 // Unusual fields, escaped input, nested tool payloads and media go through
 // the full protocol walker before any policy decision is made.
 type span struct {
-	flags      uint16
 	start, end int
 	key        string
 }
 type plain struct {
-	flags  uint16
 	b      []byte
 	at     int
 	fields [64]span
@@ -48,28 +45,12 @@ func (d *plain) quoted() (string, bool) {
 	}
 	b := d.b[d.at : d.at+n]
 	d.at += n + 1
-	if bytes.IndexByte(b, '\\') >= 0 {
-		return "", false
+	for _, c := range b {
+		if c < ' ' || c == '\\' {
+			return "", false
+		}
 	}
-	text := view(b)
-	var flags uint16
-	for len(b) >= 8 {
-		flags |= pairClasses[binary.LittleEndian.Uint16(b)] | pairClasses[binary.LittleEndian.Uint16(b[2:])] |
-			pairClasses[binary.LittleEndian.Uint16(b[4:])] | pairClasses[binary.LittleEndian.Uint16(b[6:])]
-		b = b[8:]
-	}
-	for len(b) >= 2 {
-		flags |= pairClasses[binary.LittleEndian.Uint16(b)]
-		b = b[2:]
-	}
-	if len(b) == 1 {
-		flags |= classes[b[0]]
-	}
-	if flags&flagControl != 0 {
-		return "", false
-	}
-	d.flags = flags
-	return text, true
+	return view(b), true
 }
 func (d *plain) value(name string, depth int) bool {
 	if depth > 8 {
@@ -88,7 +69,7 @@ func (d *plain) value(name string, depth int) bool {
 				return false
 			}
 		}
-		d.fields[d.n] = span{d.flags, start, d.at - 1, name}
+		d.fields[d.n] = span{start, d.at - 1, name}
 		d.n++
 		return true
 	case '{', '[':
@@ -159,7 +140,7 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 	if d.peek() != '{' || !d.value("", 0) || d.peek() != 0 || d.at != len(raw) {
 		return nil, false, nil
 	}
-	s := scanner{ctx: ctx, plan: p}
+	s := scanner{ctx: ctx, plan: p, indexed: true}
 	var edits []patch
 	for {
 		original := edits
@@ -182,7 +163,6 @@ func (p *Plan) simple(ctx context.Context, raw []byte, prepared *Body) ([]byte, 
 					return nil, true, err
 				}
 			} else {
-				s.flags, s.indexed = f.flags, true
 				if err := s.detect(text, f.key); err != nil {
 					return nil, true, err
 				}

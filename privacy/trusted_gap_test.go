@@ -5,7 +5,7 @@ import "testing"
 func TestTrustedGapConfig(t *testing.T) {
 	c := Default()
 	p := &c.Policies[0]
-	if p.Mode != "off" || !p.Secrets || p.Personal || p.CredentialScope != "focused" || p.Retention != "metadata" {
+	if p.Mode != "off" || !p.Secrets || p.Personal || p.CredentialScope != "focused" {
 		t.Fatal("unexpected default detectors")
 	}
 	for _, scope := range []string{"focused", "expanded", "", "invalid"} {
@@ -24,7 +24,6 @@ func TestTrustedGapConfig(t *testing.T) {
 
 func TestTrustedGapRouting(t *testing.T) {
 	base := policy()
-	base.Retention = "sanitized"
 	base.AllowUnchecked = []string{"reference", "image"}
 	base.UncheckedDomains = []string{"both", "base", "outside"}
 	base.Domains = []string{"both", "base", "route"}
@@ -39,21 +38,21 @@ func TestTrustedGapRouting(t *testing.T) {
 		t.Error("missing baseline preflight")
 	}
 	inspect(t, p, `{"content":"hello"}`)
-	if p.Restricted() || !p.Permits("route", 1) || !p.Store {
+	if p.Restricted() || !p.Permits("route", 1) {
 		t.Fatal("restricted clean text")
 	}
 	for _, raw := range []string{`{"image_url":"data:image/png;base64,opaque"}`, `{"previous_response_id":"abc"}`} {
 		p = e.MatchRequest(1, "m")
 		inspect(t, p, raw)
-		if !p.Partial || p.Store || !p.Restricted() || p.PermitsCandidate("route", 2, 1) || !p.PermitsCandidate("both", 2, 1) {
+		if !p.Partial || !p.Restricted() || p.PermitsCandidate("route", 2, 1) || !p.PermitsCandidate("both", 2, 1) {
 			t.Fatal("preflight did not restrict gap", raw)
 		}
 		q := p.ForRoute(2, 1)
-		if q.Store || q.Permits("route", 1) {
+		if q.Permits("route", 1) {
 			t.Fatal("lost preflight restrictions")
 		}
 		inspect(t, q, raw)
-		if q.Store || !q.Permits("both", 1) || q.Permits("base", 1) || q.Permits("route", 1) || q.Permits("outside", 1) || !p.Permits("base", 1) {
+		if !q.Permits("both", 1) || q.Permits("base", 1) || q.Permits("route", 1) || q.Permits("outside", 1) || !p.Permits("base", 1) {
 			t.Fatal("incorrect route intersection")
 		}
 	}
@@ -64,26 +63,25 @@ func TestTrustedGapRouting(t *testing.T) {
 
 func TestTrustedGapRecheckAndCount(t *testing.T) {
 	rule := policy()
-	rule.Retention = "sanitized"
 	rule.AllowUnchecked = []string{"reference"}
 	rule.UncheckedDomains = []string{"inside"}
 	raw := `{"previous_response_id":"abc"}`
 	e := engineFor(t, rule)
 	p := e.Match(1, "m")
 	inspect(t, p, raw)
-	if p.Permits("", 0) || !p.Permits("inside", 0) || p.Store {
+	if p.Permits("", 0) || !p.Permits("inside", 0) {
 		t.Error("count endpoint restriction lost")
 	}
 	p = e.MatchRequest(1, "m")
 	inspect(t, p, `{"content":"hello"}`)
-	if _, err := p.Recheck(t.Context(), []byte(raw), "outside", 1, "m"); err != Unavailable || p.Store {
+	if _, err := p.Recheck(t.Context(), []byte(raw), "outside", 1, "m"); err != Unavailable {
 		t.Error("recheck gap escaped", err)
 	}
 	rule.Mode = "observe"
 	p = engineFor(t, rule).Match(1, "m")
 	inspect(t, p, raw)
-	if p.NeedsPreflight() || p.Restricted() || !p.Permits("", 0) || p.Store {
-		t.Fatal("observation changed routing or stored unchecked text")
+	if p.NeedsPreflight() || p.Restricted() || !p.Permits("", 0) {
+		t.Fatal("observation changed routing or missed the inspection gap")
 	}
 }
 

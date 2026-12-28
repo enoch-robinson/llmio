@@ -193,8 +193,7 @@ func TestPrivacyLimitsAndErrors(t *testing.T) {
 
 func TestPrivacyManagement(t *testing.T) {
 	cfg := setupPrivacy(t, "http://localhost:1234")
-	cfg.Policies[0].Rules = []privacy.Rule{{Kind: "PROJECT", Word: "confidential-omega"}}
-	cfg.Policies[0].HexCredentialFields = []string{"ticket"}
+	cfg.Policies[0].Allow = map[string][]string{"SECRET": {"confidential-omega"}}
 	r := privacyRouter(middleware.Auth("admin"))
 	run := func(method, path string, content gin.H, auth string, code int) string {
 		t.Helper()
@@ -209,17 +208,18 @@ func TestPrivacyManagement(t *testing.T) {
 	}
 	run("GET", "policies", nil, "not-admin", 401)
 	preview := run("POST", "preview", gin.H{"config": cfg, "sample": "confidential-omega"}, "admin", 200)
-	if !strings.Contains(preview, "REDACTED") || gjson.Get(preview, "data.action").Str != "pass" {
-		t.Error("legacy word must only affect display")
+	if gjson.Get(preview, "data.masked").Exists() || gjson.Get(preview, "data.sanitized_log_allowed").Exists() || gjson.Get(preview, "data.action").Str != "pass" {
+		t.Fatal("unexpected body in preview")
 	}
+	run("POST", "validate", gin.H{"config": gin.H{"policies": []gin.H{{"name": "test", "mode": "off", "retention": "sanitized"}}, "retention_days": 30}}, "admin", 400)
 	preview = run("POST", "preview", gin.H{"config": cfg, "sample": `[{"api_key":"ghp_mYk9rZnuQ9","password":"synthetic-password"},{"api_key":"ghp_mYk9rZnuQ9"}]`}, "admin", 200)
 	if strings.Contains(preview, "ghp_mYk9rZnuQ9") || strings.Contains(preview, "synthetic-password") || gjson.Get(preview, "data.masked_credentials.API_KEY").Int() != 1 || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 1 {
 		t.Error("preview lost exact credential categories or exposed a value")
 	}
 	const ticket = "e15d0f79be7927c512bbcd0d71ea420c"
-	preview = run("POST", "preview", gin.H{"config": cfg, "sample": "ticket=" + ticket}, "admin", 200)
-	if strings.Contains(preview, ticket) || gjson.Get(preview, "data.masked_credentials.SECRET").Int() != 0 || gjson.Get(preview, "data.action").Str != "pass" {
-		t.Error("legacy hex field must only affect display")
+	preview = run("POST", "preview", gin.H{"config": cfg, "document": true, "sample": `{"password":"` + ticket + `","note":"confidential-omega"}`}, "admin", 200)
+	if strings.Contains(preview, ticket) || gjson.Get(preview, "data.masked").Exists() || gjson.Get(preview, "data.changes.0.path").Str != "/password" {
+		t.Fatal("document preview lost location or exposed body")
 	}
 	body := gin.H{"config": cfg}
 	run("PUT", "policies/current", body, "admin", 200)
@@ -342,16 +342,18 @@ func TestPrivacyRerouteAndRevocation(t *testing.T) {
 	}
 }
 
-func TestPrivacyStoredCopies(t *testing.T) {
-	cfg := storedChat(t, `{"choices":[{"message":{"content":"%s output@company.cn"}}],"usage":{"total_tokens":3}}`)
+func TestPrivacyMetadataOnly(t *testing.T) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s output@company.cn"}}],"usage":{"total_tokens":3}}`, r.get(chatProtocol.inputPath).Str)
+	})
+	cfg := setupPrivacy(t, up.URL)
 	for _, mode := range []string{"observe", "enforce"} {
 		cfg.Policies[0].Mode = mode
 		publish(t, cfg)
-		row := checkStoredChat(t, mode)
-		text := string(row.Input) + row.OfString
-		if strings.Contains(text, "@") || strings.Contains(text, privacy.Prefix) || strings.Count(text, "[REDACTED]") < 3 {
-			t.Fatalf("%s: unsafe stored copy (%d redactions)", mode, strings.Count(text, "[REDACTED]"))
-		}
+		w := gatewayRequest(ChatCompletionsHandler, sampleChat)
+		checkGateway(t, mode, w, 200, sampleAddress)
+		waitRelayLogs(t)
+		checkPrivacyChatLog(t, w.Header().Get("X-LLMIO-Trace"))
 	}
 }
 
@@ -540,8 +542,10 @@ func TestPrivacyFieldExceptionLifecycle(t *testing.T) {
 	checkGateway(t, "field exception", w, 200, "")
 	draft, _, _ = service.PublicPrivacy(models.DB)
 	w = privacyPreview(t, privacyRouter(), gin.H{"config": draft, "document": true, "sample": body})
-	if w.Code != 200 || strings.Contains(w.Body.String(), public) || gjson.Get(w.Body.String(), "data.counts.EMAIL").Int() != 1 || strings.Count(w.Body.String(), "REDACTED") != 2 {
-		t.Fatalf("field preview: HTTP %d redactions=%d", w.Code, strings.Count(w.Body.String(), "REDACTED"))
+	data := gjson.GetBytes(w.Body.Bytes(), "data")
+	if w.Code != 200 || strings.Contains(w.Body.String(), public) || data.Get("counts.EMAIL").Int() != 1 ||
+		data.Get("replacements").Int() != 1 || data.Get("changes.0.path").Str != "/messages/1/content" {
+		t.Fatalf("field preview: HTTP %d, incorrect exception scope or exposed value", w.Code)
 	}
 }
 

@@ -7,7 +7,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useTranslation } from 'react-i18next'
 import {
   ArrowUpRight, Braces, ClipboardList, FileCheck, History, ListFilter, LockKeyhole, Plus, Route as RouteIcon,
-  ScanSearch, ShieldCheck, SlidersHorizontal, TextSearch, Trash2,
+  ScanSearch, ShieldCheck, SlidersHorizontal, Trash2,
 } from 'lucide-react'
 import {
   Choice, DomainPicker, PolicyControls, Help, ModeField, PrivacyConfirm, PrivacySection, RefreshButton,
@@ -37,11 +37,6 @@ import {
 
 const RouteCoverage = lazy(() => import('@/components/privacy-analysis').then(m => ({ default: m.RouteCoverage })))
 const PrivacyAnalysis = lazy(() => import('@/components/privacy-analysis'))
-const list = (v: string) =>
-  v
-    .split(/[,，]/)
-    .map((x) => x.trim())
-    .filter(Boolean)
 const label = 'grid gap-1.5 text-sm font-medium min-w-0'
 const muted = 'text-xs leading-relaxed text-muted-foreground'
 const columns = 'grid gap-3 sm:grid-cols-2'
@@ -200,10 +195,6 @@ function PolicyEditor({
   destinations: Endpoint[]
 }) {
   const { t } = useTranslation('privacy')
-  const rules = p.rules ?? []
-  const [word, setWord] = useState('')
-  const [kind, setKind] = useState('TERM')
-  const [method, setMethod] = useState<'word' | 'pattern'>('word')
   const setAction = (k: string, a: Action) => change({ actions: { ...p.actions, [k]: a } })
   function kindLabel(code: string) {
     const name = t(`category.${code}`, { defaultValue: code })
@@ -243,60 +234,7 @@ function PolicyEditor({
               values={p.route_to ? [p.route_to] : []} change={([route_to]) => change({ route_to })} />
           </div>
         </PrivacySection>
-        <PolicyControls expert policy={p} change={change} domains={domains} audit={audit} onRegister={onRegister} onAudit={onAudit}>
-            <label className="flex items-center justify-between gap-3 text-sm">
-              {t('unlabeled_credentials')}
-              <Switch checked={!!p.unlabeled_credentials} onCheckedChange={on => change({ unlabeled_credentials: on })} />
-            </label>
-            <label className={label}>
-              {t('hexFields')}
-              <Input
-                defaultValue={p.hex_credential_fields?.join(', ')}
-                placeholder="handoff, relay_ticket"
-                spellCheck={false}
-                onChange={(e) => change({ hex_credential_fields: list(e.target.value) })}
-              />
-              <span className={muted}>{t('hexFieldsHint')}</span>
-            </label>
-          <PrivacySection icon={TextSearch} title={t('rule')} count={rules.length}>
-            {rules.map((r, i) => (
-              <div key={i} className="flex items-center gap-2 text-sm">
-                <code className="min-w-0 flex-1 break-all">
-                  {r.kind} · {r.word ?? r.pattern}
-                </code>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => change({ rules: rules.filter((_, n) => n !== i) })}
-                >
-                  {t('remove')}
-                </Button>
-              </div>
-            ))}
-            <div className={columns}>
-              <Input aria-label={t('kind')} value={kind} onChange={(e) => setKind(e.target.value)} />
-              <Choice label={t('rule')} value={method} options={[['word', t('word')], ['pattern', t('pattern')]]}
-                onChange={v => setMethod(v as 'word' | 'pattern')} />
-              <Input
-                aria-label={t(method)}
-                autoComplete="off"
-                value={word}
-                onChange={(e) => setWord(e.target.value)}
-              />
-              <Button
-                variant="outline"
-                disabled={!word || !kind}
-                onClick={() => {
-                  change({ rules: [...rules, { kind, [method]: word }] })
-                  setWord('')
-                }}
-              >
-                <Plus />
-                {t('newRule')}
-              </Button>
-            </div>
-          </PrivacySection>
-        </PolicyControls>
+        <PolicyControls expert policy={p} change={change} domains={domains} audit={audit} onRegister={onRegister} onAudit={onAudit} />
         <div className="grid min-w-0 grid-cols-1 gap-3">
           <PrivacySection icon={ScanSearch} title={t('advancedDetection')} count={Number(!!p.ocr)}>
             <label className="flex items-center justify-between gap-3 text-sm">

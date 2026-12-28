@@ -171,7 +171,6 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 	alt := models.Provider{Name: "backup", Type: up.style, Config: `{"base_url":"` + backup.URL + `","api_key":"sk-test"}`}
 	requireNoError(t, db.Create(&alt).Error)
 	requireNoError(t, db.Create(&models.ModelWithProvider{ModelID: link.ModelID, ProviderID: alt.ID, ProviderModel: "backup-model", Weight: 1, Status: new(true), Backup: new(true)}).Error)
-	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 
 	router := tc.router()
@@ -254,9 +253,9 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 		}
 		if row.Backup && row.TraceID == successTrace {
 			successID = row.ID
-			checkBilling(t, row, consts.StatusSuccess, true)
+			checkBilling(t, row, consts.StatusSuccess)
 		} else {
-			checkBilling(t, row, consts.StatusError, false)
+			checkBilling(t, row, consts.StatusError)
 		}
 	}
 	for _, o := range observed {
@@ -264,12 +263,10 @@ func checkGenerationExits(t *testing.T, tc, up gatewayProtocol, scope string) {
 		checkExitAdmin(t, router, "privacy/events?trace="+o.trace, `"outcome":"`+o.step.outcome+`"`)
 	}
 	checkExitAdmin(t, router, "logs", successTrace)
-	row := checkStoredExit(t, router, successID)
-	var storage string
-	requireNoError(t, db.Raw("SELECT typeof(input) FROM chat_ios WHERE log_id = ?", successID).Row().Scan(&storage))
-	if storage != "blob" || !strings.Contains(row.OfString, "[REDACTED]") {
-		t.Error("expected compressed input and sanitized output")
+	if successID == 0 {
+		t.Fatal("missing successful backup log")
 	}
+	checkNoRows(t, &models.ChatIO{})
 
 	if bridged || tc.style != consts.StyleOpenAI {
 		return
@@ -339,7 +336,6 @@ func checkCountExits(t *testing.T) {
 	t.Cleanup(InvalidateCountTokensConfig)
 	cfg.Destinations = []privacy.Destination{{Protocol: "count_tokens", BaseURL: up.URL, Domain: "counter"}}
 	cfg.Policies[0].Domains = []string{"counter"}
-	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 	router := countProtocol.router()
 	check := func(step exitStep) {
@@ -380,7 +376,6 @@ func checkCountExits(t *testing.T) {
 
 // 两个请求共享同一个真实写入器：让慢读流保持在途，另一条大输入触发
 // 写锁等待。只有客户端取消、上游退出且额度已归还后才放行写入器。
-// 压缩块写入一直失败，重试必须先回滚，再仅用已脱敏的输入落 TEXT。
 func checkLockedWriterCancel(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	defer stop()
@@ -402,24 +397,18 @@ func checkLockedWriterCancel(t *testing.T) {
 		writeSlowStream(w, r, text, stopped)
 	})
 	cfg := setupPrivacy(t, up.URL)
-	cfg.Policies[0].Retention = "sanitized"
 	publish(t, cfg)
 	db := models.DB
 	requireNoError(t, db.AutoMigrate(&models.BlockGroup{}, &models.Block{}))
-	// 在组插入之后拒绝块索引，连同已经写入的组一并回滚。
-	requireNoError(t, db.Exec(`CREATE TRIGGER fail_compressed_index BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT,'injected block failure'); END`).Error)
 	busy, resume := make(chan struct{}), make(chan struct{})
 	// A deadline should fail the test, not release the blocked writer before
 	// the assertions. Always unblock it on early exits, before fixture cleanup.
 	resumeWriter := sync.OnceFunc(func() { close(resume) })
 	defer resumeWriter()
-	var busyCount, packErrors atomic.Int32
-	requireNoError(t, db.Callback().Create().After("gorm:create").Register("test:compression_busy", func(tx *gorm.DB) {
+	var busyCount atomic.Int32
+	requireNoError(t, db.Callback().Create().After("gorm:create").Register("test:writer_busy", func(tx *gorm.DB) {
 		if tx.Error == nil {
 			return
-		}
-		if strings.Contains(tx.Error.Error(), "injected block failure") {
-			packErrors.Add(1)
 		}
 		if service.IsBusyErr(tx.Error) && busyCount.Add(1) == 1 {
 			close(busy)
@@ -479,17 +468,14 @@ func checkLockedWriterCancel(t *testing.T) {
 	requireNoError(t, service.FlushLogWriter(ctx))
 	logs := privacyRows[models.ChatLog](t, db, 2)
 	events := privacyRows[models.PrivacyEvent](t, db, 2)
-	ios := privacyRows[models.ChatIO](t, db, 1)
-	t.Logf("busy=%d pack_errors=%d billing=%d audit=%d io=%d", busyCount.Load(), packErrors.Load(), len(logs), len(events), len(ios))
-	if busyCount.Load() != 1 || packErrors.Load() != 1 || len(service.RunningLogs()) != 0 {
+	if busyCount.Load() != 1 || len(service.RunningLogs()) != 0 {
 		t.Fatal("missing or duplicate records after recovery")
 	}
 	for _, want := range []struct {
 		trace, outcome, status string
-		keepIO                 bool
 	}{
-		{streamTrace, "stream_failed", consts.StatusError, false},
-		{okTrace, "ok", consts.StatusSuccess, true},
+		{streamTrace, "stream_failed", consts.StatusError},
+		{okTrace, "ok", consts.StatusSuccess},
 	} {
 		audit := slices.IndexFunc(events, func(e models.PrivacyEvent) bool { return e.Trace == want.trace })
 		log := slices.IndexFunc(logs, func(l models.ChatLog) bool { return l.TraceID == want.trace })
@@ -497,19 +483,8 @@ func checkLockedWriterCancel(t *testing.T) {
 			t.Fatalf("%s: missing audit or billing trace", want.outcome)
 		}
 		chatProtocol.checkAudit(t, events[audit], want.outcome, 1)
-		checkBilling(t, logs[log], want.status, want.keepIO)
-		if want.keepIO && logs[log].ID != ios[0].LogId {
-			t.Error("wrong success IO association")
-		}
+		checkBilling(t, logs[log], want.status)
 	}
-	var storage, input string
-	var groups, blocks int
-	requireNoError(t, db.Raw("SELECT typeof(input),input,(SELECT count(*) FROM block_groups),(SELECT count(*) FROM blocks) FROM chat_ios").Row().Scan(&storage, &input, &groups, &blocks))
-	// 日志投影还会遮盖 Authorization 后的认证方案，出站请求只替换令牌。
-	wantText := fill + "Authorization: [REDACTED] [REDACTED]"
-	if storage != "text" || groups != 0 || blocks != 0 || gjson.Get(input, "messages.0.content").Str != wantText || gjson.Get(ios[0].OfString, "choices.0.message.content").Str != wantText {
-		t.Fatalf("incorrect fallback: storage=%s groups=%d blocks=%d", storage, groups, blocks)
-	}
-	checkPrivateExit(t, "recovered records", relayJSON(t, []any{logs, events})+input+ios[0].OfString)
-	checkExitAdmin(t, router, fmt.Sprintf("io/%d", ios[0].LogId), "[REDACTED]")
+	checkNoRows(t, &models.ChatIO{}, &models.BlockGroup{}, &models.Block{})
+	checkPrivateExit(t, "recovered records", relayJSON(t, []any{logs, events}))
 }

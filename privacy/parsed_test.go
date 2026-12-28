@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -65,30 +66,6 @@ func TestParsedRecheckCompleteGrammar(t *testing.T) {
 	out, err := p.Recheck(t.Context(), []byte(urlWithMarker), "", 1, "m")
 	if err != nil || !bytes.Contains(out, []byte(tag)) || bytes.Count(out, []byte("[REDACTED]")) != 2 {
 		t.Fatal("masked userinfo obscured a new query password", err, string(out))
-	}
-}
-
-func TestParsedProjectionDictionary(t *testing.T) {
-	e := engineFor(t, policy())
-	p := e.Match(1, "m")
-	raw := []byte(`{"content":"My password is privateOnly823!"}`)
-	bare := []byte(`{"text":"privateOnly823!"}`)
-	if out, err := p.Projection(t.Context(), raw); err != nil || !bytes.Contains(out, []byte("[REDACTED]")) {
-		t.Fatal(err, string(out))
-	}
-	p.ReleaseInput()
-	if out, err := p.Projection(t.Context(), bare); err != nil || string(out) != `{"text":"[REDACTED]"}` {
-		t.Fatal("display-only value lost", err, string(out))
-	}
-	if out, err := p.Recheck(t.Context(), bare, "", 1, "m"); err != nil || !bytes.Equal(out, bare) || p.work != 0 || len(p.sensitive)+len(p.copies) != 0 {
-		t.Fatal("display-only value reached request", err)
-	}
-	next := e.Match(1, "m")
-	if _, err := next.Projection(t.Context(), []byte(`{"password":"privateOnly823!","url":"opaque"}`)); err != Opaque {
-		t.Fatal(err)
-	}
-	if out, err := next.Projection(t.Context(), bare); err != nil || !bytes.Equal(out, bare) {
-		t.Fatal("failed projection or another request persisted findings", err)
 	}
 }
 
@@ -182,9 +159,7 @@ func TestParsedRequestRejectsLegacyTriggers(t *testing.T) {
 		`let credential = Credential::dev_fixture();`, `let api_key = api_key.ok_or_else(|| anyhow::anyhow!("missing"))?;`)
 	for _, mode := range []string{"enforce", "observe"} {
 		cfg := policy()
-		cfg.Mode, cfg.NER, cfg.UnlabeledCredentials = mode, "required", true
-		cfg.HexCredentialFields = []string{"digest"}
-		cfg.Rules = []Rule{{Kind: "CUSTOM", Word: "custom-word"}, {Kind: "CUSTOM", Pattern: `RX\d+`}}
+		cfg.Mode = mode
 		cfg.Actions = make(map[string]Action)
 		for _, kind := range []string{"CUSTOM", "API_KEY", "TOKEN", "SECRET", "PHONE", "CARD", "PERSON"} {
 			cfg.Actions[kind] = Action{Action: "block"}
@@ -205,12 +180,6 @@ func TestParsedRequestRejectsLegacyTriggers(t *testing.T) {
 				t.Fatalf("%s %q: recheck %v %+v", mode, text, err, p.Counts)
 			}
 		}
-		p := e.Match(1, "source")
-		out, err := p.Preview(t.Context(), "custom-word")
-		rows := p.PreviewDecisions()
-		if err != nil || out != "[REDACTED]" || len(rows) != 1 || rows[0].Action != "display_only" || p.Route != "" || len(p.Counts) != 0 {
-			t.Fatal(err, out, rows, p.Counts)
-		}
 	}
 }
 
@@ -218,7 +187,7 @@ func TestParsedRerouteAndPreview(t *testing.T) {
 	source := policy()
 	source.Bind.Models, source.RouteTo = []string{"source"}, "target"
 	target := Policy{Name: "destination", Mode: "enforce", Bind: Binding{Models: []string{"target"}},
-		Rules: []Rule{{Kind: "CUSTOM", Word: "legacy"}}, Actions: map[string]Action{"CUSTOM": {Action: "block"}}}
+		Actions: map[string]Action{"CUSTOM": {Action: "block"}}}
 	e := engineFor(t, source, target)
 	raw := []byte(`{"model":"source","content":"legacy alice@example.org"}`)
 	p := e.MatchRequest(1, "source")
@@ -230,47 +199,14 @@ func TestParsedRerouteAndPreview(t *testing.T) {
 		t.Fatal(err, p.Counts)
 	}
 	p = e.MatchRequest(1, "source")
-	safe, err := p.PreviewDocument(t.Context(), raw)
-	if err != nil || len(safe) == 0 || bytes.Contains(safe, []byte("legacy")) || p.Route != "target" || p.Masked != 1 || len(p.Counts) != 1 {
+	err = p.PreviewDocument(t.Context(), raw)
+	if err != nil || p.Route != "target" || p.Masked != 1 || len(p.Counts) != 1 {
 		t.Fatal(err, p.Route, p.Counts)
-	}
-	p = e.Match(1, "target")
-	safe, err = p.PreviewDocument(t.Context(), []byte(`{"content":"`+strings.Repeat("legacy ", 4100)+`"}`))
-	if err != nil || len(safe) != 0 || len(p.Counts) != 0 || p.Store {
-		t.Fatal("projection budget affected preview decision", err)
-	}
-}
-
-func TestParsedDisplayIsolation(t *testing.T) {
-	cfg := Policy{Name: "log", Mode: "enforce", NER: "required", Rules: []Rule{{Kind: "CUSTOM", Word: "visible-only"}}}
-	p := engineFor(t, cfg).Match(1, "m")
-	p.work = 256 << 20
-	raw := []byte(`{"content":"visible-only sk-aB12cd34 alice@example.org","authorization":"Bearer xy7","note":"copy xy7","text":"let token: &str = \"DisplayExample\";"}`)
-	out, err := p.Projection(t.Context(), raw)
-	if err != nil || len(out) == 0 {
-		t.Fatal(err)
-	}
-	for _, value := range []string{"visible-only", "sk-aB12cd34", "alice@example.org", "Bearer xy7", "copy xy7", "DisplayExample"} {
-		if bytes.Contains(out, []byte(value)) {
-			t.Errorf("unsafe standalone projection: %q", value)
-		}
-	}
-	if _, err := p.Projection(t.Context(), []byte(`{"content":"`+strings.Repeat("visible-only ", 4097)+`"}`)); err != Limit {
-		t.Fatal("projection did not apply its own limit", err)
-	}
-	if p.work != 256<<20 || len(p.sensitive)+len(p.values)+len(p.copies)+len(p.Counts) != 0 || p.Partial || p.Profile != (ScanProfile{}) {
-		t.Fatal("projection mutated request state")
-	}
-	checked, err := p.Recheck(t.Context(), raw, "", 1, "m")
-	if err != nil || !bytes.Equal(checked, raw) {
-		t.Fatal("display-only match affected forwarding", err)
 	}
 }
 
 func TestParsedHistoryPolicyAndRecheck(t *testing.T) {
 	cfg := policy()
-	cfg.NER = "required"
-	cfg.Rules = []Rule{{Kind: "CUSTOM", Word: "legacy"}}
 	cfg.Actions = map[string]Action{"CUSTOM": {Action: "block"}}
 	other := Policy{Name: "only-network", Mode: "enforce", Infrastructure: true, Actions: map[string]Action{"EMAIL": {Action: "block"}}}
 	e := mustCompile(t, Config{Policies: []Policy{cfg, other}, RetentionDays: 1, Audit: AuditSettings{Level: "details"}}, 1)
@@ -399,4 +335,86 @@ func TestParsedAuthorizationMixedActions(t *testing.T) {
 	if bytes.Contains(out, []byte(payload)) || p.copies[header].tag != "" || p.values[p.copies[payload].tag].Kind != "TOKEN" {
 		t.Fatal("payload-only mask treated like a whole header")
 	}
+}
+
+func TestRepeatedFieldsRemainIndependent(t *testing.T) {
+	text := strings.Repeat("let credential = seeded_state(); ", 24)
+	raw, _ := json.Marshal(map[string]any{"messages": []map[string]string{{"content": text}, {"content": text}, {"secret": text}}})
+	p := engineFor(t, policy()).Match(1, "m")
+	out := inspect(t, p, string(raw))
+	if p.Counts["SECRET"] != 1 || bytes.Contains(out, []byte(text)) || p.Masked != 3 {
+		t.Fatal("field key or propagation lost", p.Counts, p.Masked)
+	}
+	cfg := policy()
+	email := strings.Repeat("ordinary ", 100) + "a@example.org"
+	cfg.Mode = "observe"
+	p = engineFor(t, cfg).Match(1, "m")
+	raw, _ = json.Marshal(map[string]any{"messages": []map[string]string{{"content": email}, {"content": email}}})
+	if !bytes.Equal(inspect(t, p, string(raw)), raw) || p.Counts["EMAIL"] != 2 {
+		t.Fatal("repeated observations lost", p.Counts)
+	}
+}
+
+func TestPrivacyUnlabeledRecheck(t *testing.T) {
+	cfg := policy()
+	p := engineFor(t, cfg).Match(1, "m")
+	const secret = "Xe8vP!qmH5#Lb2Z"
+	checkCredentialRequestUnchanged(t, p, contextPayload(t, secret))
+	inspect(t, p, `{"password":"`+secret+`"}`)
+	tag := p.copies[secret].tag
+	if tag == "" {
+		t.Fatal("missing client tag")
+	}
+	const injected = "41AzP^Kn0Yb$swX"
+	body := []byte(`{"content":"` + tag + ` ` + injected + `"}`)
+	unchanged, err := p.Recheck(t.Context(), body, "", 1, "m")
+	if err != nil || !bytes.Equal(unchanged, body) || len(p.values) != 1 {
+		t.Fatalf("unlabeled recheck: %s %v", unchanged, err)
+	}
+	body = []byte(`{"content":"` + tag + `","password":"` + injected + `"}`)
+	rechecked, err := p.Recheck(t.Context(), body, "", 1, "m")
+	if err != nil || bytes.Contains(rechecked, []byte(injected)) || !bytes.Contains(rechecked, []byte(tag)) || len(p.values) != 1 {
+		t.Fatalf("new secret exposed or given restoration rights: %s %v", rechecked, err)
+	}
+}
+
+func TestPrivacyPIIColumns(t *testing.T) {
+	cfg := policy()
+	const raw = `{"content":"Name,passport_number,phone_number,password\nLee,A00000001,2125550101,ordinary","note":"A00000001"}`
+	const structured = `{"phone_number":"2125550101","password":"ordinary"}`
+	for _, personal := range []bool{true, false} {
+		cfg.Secrets, cfg.Personal = !personal, personal
+		e := engineFor(t, cfg)
+		p := e.Match(1, "m")
+		checkCredentialRequestUnchanged(t, p, []byte(raw))
+		p = e.Match(1, "m")
+		got := inspect(t, p, structured)
+		if p.Masked != 1 || (p.Counts["PHONE"] == 1) != personal || (p.Counts["SECRET"] == 1) == personal || bytes.Contains(got, []byte("2125550101")) == personal || bytes.Contains(got, []byte("ordinary")) != personal {
+			t.Errorf("structured selection: %s %v", got, p.Counts)
+		}
+	}
+}
+
+func TestPrivacyLongTextPolicyIntersection(t *testing.T) {
+	filler := strings.Repeat("simple prose. ", 360)
+	v := "AKIA" + strings.Repeat("DEMO", 4)
+	cfg := policy()
+	cfg.Allow = map[string][]string{"API_KEY": {v}}
+	strict := policy()
+	strict.Name = "strict"
+	strict.Actions = map[string]Action{"API_KEY": {Action: "block"}}
+	e := engineFor(t, cfg, strict)
+	for _, text := range []string{filler + v, filler + "API Key: short123", filler + "api_key=short123", filler + strings.Repeat("API Key: short123 ", 65)} {
+		raw := contextPayload(t, text)
+		p := e.Match(1, "m")
+		checkCredentialRequestUnchanged(t, p, raw)
+		raw = contextPayload(t, text+"\nhttps://example.test/?api_key="+v)
+		if _, err := e.Match(1, "m").Prepare(t.Context(), raw); err != Blocked {
+			t.Fatalf("missed block: %v", err)
+		}
+	}
+	// Repeated bare prefixes must not consume the hit budget.
+	raw := contextPayload(t, filler+strings.Repeat("sk-12345678!", 4097))
+	p := engineFor(t, policy()).Match(1, "m")
+	checkCredentialRequestUnchanged(t, p, raw)
 }

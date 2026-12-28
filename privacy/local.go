@@ -195,12 +195,9 @@ func (s *scanner) image(text string) (string, error) {
 
 // Health never sends a sample. Probe the actual listener rather than
 // reporting a leftover socket file as a healthy detector.
-func DetectorHealth(ctx context.Context) (ner, ocr bool) {
+func DetectorHealth(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	var h struct{ OCR bool }
-	if local(ctx, "health", []byte("{}"), &h) != nil {
-		return false, false
-	}
-	return false, h.OCR
+	return local(ctx, "health", []byte("{}"), &h) == nil && h.OCR
 }

@@ -79,10 +79,6 @@ function BatchEditor({ kind, options, close }: {
         onChange={v => { setPreset(v as keyof typeof presets); resetReview() }} />
       <CredentialHint scope={plan.credential_scope} />
       <p className="text-muted-foreground">{t(plan.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
-      {plan.personal && (!plan.omit_names || !plan.omit_addresses) &&
-        <p className="text-xs text-muted-foreground">
-          {[!plan.omit_names && t('names'), !plan.omit_addresses && t('addresses')].filter(Boolean).join(' · ')}
-        </p>}
       {conflict && <p role="alert">{t('conflict')}</p>}
       {snapshot && !conflict && (draft ? (
         <div className="grid min-w-0 gap-2 rounded-md border p-3 [overflow-wrap:anywhere]">

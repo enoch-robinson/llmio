@@ -15,7 +15,7 @@ vi.mock('@/lib/privacy-audit-copy', async importOriginal => ({
 const request = vi.mocked(apiRequest)
 const policy = (name: string) => ({
   name, mode: 'enforce', bind: {}, secrets: true, personal: true,
-  omit_names: true, omit_addresses: true, infrastructure: false, no_restore: false,
+  infrastructure: false, no_restore: false,
 })
 const snapshot = (version: number, names: string[]) => ({
   version,
@@ -24,7 +24,7 @@ const snapshot = (version: number, names: string[]) => ({
   destinations: [],
   config: { policies: names.map(policy), destinations: [], retention_days: 7 },
 })
-const health = { ner: false, ocr: false, enabled: true, detector_socket: false, audit_lost: 0 }
+const health = { ocr: false, enabled: true, audit_lost: 0 }
 const stats = {
   checked: 0, sensitive: 0, masked: 0, blocked: 0, uninspectable: 0, partial: 0, restored: 0,
   audit_lost: 0, log_queue_drops: 0, log_write_failures: 0, inspect_total: 0, inspect_samples: 0,
@@ -302,7 +302,7 @@ it.each([false, true])('reloads B by its published name after deleting A (rename
 it('separates inactive request settings from parsed actions in global and advanced views', async () => {
   const current = snapshot(3, ['default'])
   Object.assign(current.config.policies[0], {
-    personal: false, ner: 'optional', rules: [{ kind: 'CUSTOM', word: 'sample' }, { kind: 'TOKEN', word: 'test' }],
+    personal: false,
     field_allow: [{ id: 'test', kind: 'EMAIL', path: '/note', value: '••••' }, { id: 'other', kind: 'FUTURE', path: '/other', value: '••••' }],
     actions: Object.fromEntries(['CUSTOM', 'PERSON', 'EMAIL', 'INFRA', 'TOKEN', 'FUTURE'].map(k => [k, { action: 'block' }])),
   })
@@ -311,7 +311,7 @@ it('separates inactive request settings from parsed actions in global and advanc
   for (const advanced of [false, true]) {
     if (advanced) await user.click(screen.getByRole('tab', { name: '高级策略' }))
     expect(await screen.findByText(/访问令牌: 拦截/)).not.toHaveTextContent(/CUSTOM|姓名|邮箱|IP 地址|FUTURE/)
-    const inactive = screen.getByText(/请求.*未生效.*自定义.*NER.*CUSTOM.*姓名.*邮箱.*IP 地址.*FUTURE.*无法确认/)
+    const inactive = screen.getByText(/请求.*未生效.*CUSTOM.*姓名.*邮箱.*IP 地址.*FUTURE.*无法确认/)
     expect(inactive).toBeVisible()
     expect(inactive).not.toHaveTextContent('访问令牌')
   }
@@ -324,28 +324,18 @@ it('separates inactive request settings from parsed actions in global and advanc
   expect(textbox('类型')).toHaveValue('EMAIL')
 })
 
-it('retains legacy settings but only warns about an unavailable worker for OCR', async () => {
+it('warns about an unavailable worker only when OCR is enabled', async () => {
   const current = snapshot(3, ['default'])
-  const legacy = {
-    ner: 'required', threshold: 0.8, unlabeled_credentials: true, hex_credential_fields: ['ticket'],
-    rules: [{ kind: 'TERM', word: 'sample' }], actions: { PERSON: { action: 'block' } },
-  }
-  Object.assign(current.config.policies[0], legacy)
   servePage(() => current, url => url === '/privacy/policies/current' ? {} : undefined)
   renderPage()
-  await user.click(await screen.findByRole('button', { name: /仅日志或显示/ }))
-  await user.click(button('仅日志或显示 · 不改变外发内容说明'))
-  expect(await screen.findByText(/包括已有策略.*不回退.*NER 已停用/)).toBeVisible()
-  await user.keyboard('{Escape}')
-  await user.click(screen.getByRole('tab', { name: '高级策略' }))
+  await user.click(await screen.findByRole('tab', { name: '高级策略' }))
   await user.click(button(/图片文字识别（OCR）/))
-  expect(screen.queryByRole('combobox', { name: /实体识别|NER/ })).toBeNull()
   expect(screen.queryByText(/OCR 服务未配置/)).toBeNull()
   await user.click(screen.getByRole('switch', { name: /图片 OCR/ }))
   expect(screen.getByText(/OCR 服务未配置/)).toBeVisible()
   await publishDraft()
   const put = request.mock.calls.find(([url]) => url === '/privacy/policies/current')
-  expect(JSON.parse(String(put?.[1]?.body)).config.policies[0]).toMatchObject({ ...legacy, ocr: true })
+  expect(JSON.parse(String(put?.[1]?.body)).config.policies[0]).toMatchObject({ ocr: true })
 })
 
 it('keeps a conflicting draft until the latest version is successfully loaded with confirmation', async () => {

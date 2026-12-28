@@ -196,10 +196,9 @@ function Editor({ snapshot, scope, close, notify, reload, onDirty }: DrawerProps
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
   }, [dirty, onDirty])
-  const advanced = invalid || policy.rules?.length || policy.field_allow?.length || policy.tool_fields?.length ||
+  const advanced = invalid || policy.field_allow?.length || policy.tool_fields?.length ||
     Object.keys(policy.actions ?? {}).length || Object.keys(policy.allow ?? {}).length || policy.domains?.length ||
-    policy.association_ids?.length || policy.route_to || policy.ocr || (policy.ner && policy.ner !== 'off') ||
-    policy.unlabeled_credentials || policy.hex_credential_fields?.length || policy.retention === 'sanitized'
+    policy.association_ids?.length || policy.route_to || policy.ocr
   const config = useMemo(() => {
     const { config } = snapshot
     const policies = direct.length

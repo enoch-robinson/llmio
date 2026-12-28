@@ -38,7 +38,7 @@ type Plan struct {
 
 	*Engine
 	Key                                         uint
-	Enforce, Store, RestoreText, OCR            bool
+	Enforce, RestoreText, OCR                   bool
 	policies                                    []*compiled
 	constraints                                 [][]string
 	Counts                                      map[string]int
@@ -50,13 +50,11 @@ type Plan struct {
 	salt                                        [32]byte
 	values                                      map[string]secret
 	copyIndex
-	sensitive            map[string]bool
-	displayValues        map[string]bool // committed log findings, never used by request scans
-	sensitiveBytes, work int
-	active               map[string]secret
-	size                 int
-	pixels               int
-	safeImages           map[string]bool
+	work       int
+	active     map[string]secret
+	size       int
+	pixels     int
+	safeImages map[string]bool
 }
 type patch struct {
 	start, end int
@@ -206,7 +204,7 @@ func (s *scanner) takeSpans(text string) []match {
 		if m.start != hit.start || m.end != hit.end {
 			// Expanded fields can cover independently masked protocol
 			// payloads. Keep those copies without tool grants.
-			if s.stage != displayScan && !s.knownOnly && !m.focused && hit.focused && hit.end <= m.end {
+			if !s.knownOnly && !m.focused && hit.focused && hit.end <= m.end {
 				s.plan.rememberMixed(text[hit.start:hit.end], true)
 			}
 			m.exact = 0
@@ -284,9 +282,7 @@ func (s *scanner) scanText(text, key string) error {
 		if s.ctx.Err() != nil {
 			return Unavailable
 		}
-		if s.stage != displayScan {
-			s.plan.Profile.Local++
-		}
+		s.plan.Profile.Local++
 		return nil
 	}
 	err := s.scanField(text, key)
@@ -310,22 +306,12 @@ func (s *scanner) detectSegment(text, key string, start, end int) error {
 }
 
 func (s *scanner) scanField(text, key string) error {
-	// A table can span earlier replacements. Read its columns before
-	// splitting the text at markers for the ordinary scalar rules.
-	if s.stage == displayScan && !s.knownOnly && strings.Contains(text, "\n") && strings.ContainsAny(text, ",;\t") {
-		for _, p := range s.plan.policies {
-			if err := s.tableColumns(p, text); err != nil {
-				return err
-			}
-		}
-	}
 	if (s.stage == inputScan && !s.knownOnly) || !strings.Contains(text, Prefix) {
 		return s.detect(text, key)
 	}
 	// Splitting a quoted literal at a marker invalidates the enclosing
 	// program. Validate markers first, then exclude their bytes from the
-	// parser's findings, not from its input. Literal propagation and log
-	// projection still operate on the gaps between markers.
+	// parser's findings. Literal propagation operates on the gaps between markers.
 	whole := s.stage == forwardScan && !s.knownOnly
 	if whole {
 		defer func() { s.markers = s.markers[:0] }()
@@ -347,12 +333,7 @@ func (s *scanner) scanField(text, key string) error {
 				return err
 			}
 		}
-		if s.stage == displayScan {
-			if err := s.countHit(); err != nil {
-				return err
-			}
-			s.hits = append(s.hits, match{start: a, end: b, kind: "REDACTED"})
-		} else if _, ok := s.plan.values[text[a:b]]; !ok {
+		if _, ok := s.plan.values[text[a:b]]; !ok {
 			return Opaque
 		} else if whole {
 			if len(s.markers) >= maxScanHits {
@@ -396,17 +377,11 @@ func (p *Plan) inspect(ctx context.Context, raw []byte, prepared *Body) ([]byte,
 	return s.transform(raw)
 }
 
-// Only one propagation pass may follow detection. The display dictionary
-// includes unmasked values and stays separate from the outbound copy index.
 func (s *scanner) beginCopies() bool {
 	if s.knownOnly {
 		return false
 	}
-	if s.stage == displayScan {
-		s.knownOnly = len(s.plan.sensitive) > 0
-	} else {
-		s.knownOnly = len(s.plan.copies) > 0
-	}
+	s.knownOnly = len(s.plan.copies) > 0
 	return s.knownOnly
 }
 
@@ -425,7 +400,7 @@ func (s *scanner) transform(raw []byte) ([]byte, error) {
 
 // SnapshotPreflight returns a one-shot reset for the next provider. Recheck
 // can narrow grants and add aliases, but never adds reversible tags. Keep
-// audit findings, display redactions, storage vetoes and scan budgets cumulative.
+// audit findings and scan budgets cumulative.
 func (p *Plan) SnapshotPreflight() func() {
 	route, constraints := p.Route, slices.Clip(p.constraints)
 	values, safeImages := maps.Clone(p.values), maps.Clone(p.safeImages)
@@ -463,46 +438,6 @@ func (p *Plan) recheck(ctx context.Context, raw []byte, domain string, associati
 	return b, nil
 }
 
-// Display-only rules get their own budget and dictionary. Request findings
-// can flow into the display, never back into a later forwarding check.
-func (p *Plan) displayScanner(ctx context.Context) *scanner {
-	// preview.record only adds display_only categories for projection hits.
-	display := &Plan{Engine: p.Engine, policies: p.policies, sensitive: maps.Clone(p.sensitive), sensitiveBytes: p.sensitiveBytes, preview: p.preview}
-	s := &scanner{ctx: ctx, plan: display, stage: displayScan}
-	for value := range p.displayValues {
-		s.rememberSensitive(value)
-		if s.err != nil {
-			break
-		}
-	}
-	return s
-}
-
-func (p *Plan) Projection(ctx context.Context, b []byte) ([]byte, error) {
-	out, err := p.project(ctx, b)
-	if p.preview != nil && err != nil && ctx.Err() == nil {
-		// PreviewDocument treats an unavailable display as metadata only.
-		return nil, Opaque
-	}
-	return out, err
-}
-
-func (p *Plan) project(ctx context.Context, b []byte) ([]byte, error) {
-	if p.Partial {
-		return nil, Unavailable
-	}
-	s := p.displayScanner(ctx)
-	if s.err != nil {
-		return nil, s.err
-	}
-	out, err := s.transform(b)
-	if err == nil && s.knownOnly {
-		// Publish only after both passes succeed. A later response can
-		// repeat a display-only value without its original context.
-		p.displayValues = s.plan.sensitive
-	}
-	return out, err
-}
 func (p *Plan) union(target string) *Plan {
 	dest := p.Engine.MatchRequest(p.Key, target)
 	if dest == nil {
@@ -522,7 +457,6 @@ func (p *Plan) union(target string) *Plan {
 	dest.conditional = merge(p.conditional, dest.conditional)
 	dest.scoped = p.scoped || dest.scoped
 	dest.Enforce = p.Enforce || dest.Enforce
-	dest.Store = p.Store && dest.Store
 	dest.OCR = p.OCR && dest.OCR
 	dest.RestoreText = p.RestoreText && dest.RestoreText
 	if p.preview != nil {
@@ -532,46 +466,30 @@ func (p *Plan) union(target string) *Plan {
 }
 
 // A plain sample is one scalar. As in Inspect, propagate only through the
-// gaps between verified request markers, before building the display view.
-func (s *scanner) sample(text string) (string, error) {
+// gaps between verified request markers.
+func (s *scanner) sample(text string) error {
 	out, err := s.text(text, "", false)
-	if err != nil {
-		return out, err
+	if err == nil && s.beginCopies() {
+		_, err = s.text(out, "", false)
 	}
-	// Plain display samples also recheck markers with an empty dictionary.
-	if s.stage == displayScan {
-		s.knownOnly = true
-	} else if !s.beginCopies() {
-		return out, nil
-	}
-	return s.text(out, "", false)
+	return err
 }
 
-func (p *Plan) Preview(ctx context.Context, text string) (string, error) {
+func (p *Plan) Preview(ctx context.Context, text string) error {
 	p.preview = new(previewTrace)
 	s := scanner{ctx: ctx, plan: p}
-	if _, err := s.sample(text); err != nil {
-		return "", err
+	if err := s.sample(text); err != nil {
+		return err
 	}
 	if p.Route != "" {
 		if next := p.union(p.Route); next != nil {
 			s = scanner{ctx: ctx, plan: next}
-			_, err := s.sample(text)
+			err := s.sample(text)
 			*p = *next
-			if err != nil {
-				return "", err
-			}
+			return err
 		}
 	}
-	if p.Partial {
-		return "", nil
-	}
-	out, err := p.displayScanner(ctx).sample(text)
-	if err != nil && ctx.Err() == nil {
-		p.Store = false
-		return "", nil
-	}
-	return out, err
+	return nil
 }
 func nextTag(text string) (int, string) {
 	for pos := 0; pos < len(text); {
@@ -622,7 +540,7 @@ func (s *scanner) documentEdits(raw string, depth int) ([]patch, error) {
 		return nil, Invalid
 	}
 	root := gjson.Parse(raw)
-	if !root.IsObject() && (!root.IsArray() || depth == 0 && s.stage != displayScan) {
+	if !root.IsObject() && (!root.IsArray() || depth == 0) {
 		return nil, Invalid
 	}
 	var edits []patch
@@ -645,11 +563,6 @@ func dataURI(text string) bool {
 func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth int, edits *[]patch) error {
 	if depth > 128 {
 		return Limit
-	}
-	// URL parameters are inspectable, but may carry opaque query values.
-	// Keep the existing metadata-only fallback for retained IO.
-	if s.stage == displayScan && key == "url" && v.Type == gjson.String && v.Str != "" {
-		return Opaque
 	}
 	embedded, reason := s.classifyField(key, v)
 	if reason != "" {
@@ -706,9 +619,6 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 				sealed = true
 			}
 		}
-		if s.stage == displayScan && sealed {
-			return Opaque
-		}
 		var seen [12]string
 		var extra map[string]bool
 		n := 0
@@ -754,7 +664,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 				}
 			}
 			pathKey := name
-			if !obj && s.stage != displayScan {
+			if !obj {
 				pathKey = k.String()
 			}
 			err = s.child(pathKey, x, name, !obj, sealed, nested, depth+1, edits)
@@ -779,9 +689,7 @@ func (s *scanner) walk(v gjson.Result, key string, sealed bool, nested, depth in
 	var err error
 	switch {
 	case imageDataURI(text) || key == "data":
-		if s.stage == displayScan {
-			out = "[IMAGE]"
-		} else if s.knownOnly {
+		if s.knownOnly {
 			out = text
 		} else if !s.plan.Enforce || !s.plan.OCR {
 			if key == "data" && s.container == "" && !imageDataURI(text) {
@@ -904,12 +812,12 @@ func (s *scanner) joinText(v gjson.Result, sealed, toolOutput bool, nested, dept
 		for n, x := range items[i:j] {
 			start := b.Len()
 			b.WriteString(x.Get("text").Str)
-			if !sealed && s.stage != displayScan && (s.plan.scoped || s.tracking()) {
+			if !sealed && (s.plan.scoped || s.tracking()) {
 				s.blocks = append(s.blocks, textField{start, b.Len(), n + i})
 			}
 		}
 		text := b.String()
-		if (s.plan.Enforce || s.stage == displayScan) && dataURI(text) {
+		if s.plan.Enforce && dataURI(text) {
 			return true, Opaque
 		}
 		if err := s.scanText(text, "text"); err != nil {

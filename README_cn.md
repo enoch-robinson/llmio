@@ -109,7 +109,7 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 | `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | 每个客户端在滑动窗口内允许的管理鉴权失败次数 | `10` | `0` 关闭，最大 `1000` |
 | `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | 管理鉴权失败统计窗口 | `1m` | `1s` 到 `24h` |
 | `LLMIO_PRIVACY_KEY_FILE` | 策略加密密钥文件 | 数据库旁的 `.privacy.key` | 32 字节二进制密钥，建议分卷保管 |
-| `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用（NER 已停用） | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
+| `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用 | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |
 | `LLMIO_SERVER_PORT` | 服务监听端口 | `7070` | 服务监听端口 |
 | `LLMIO_DISCOVERY_AUTO` | 自动补充公开模型能力 | `true` | 遵守模型自动填写策略。设为 `false` 停止模型发现的后台目录下载和自动补充，不影响关联表单或手工覆盖 |
@@ -134,9 +134,9 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 **默认关闭。** 配置 `TOKEN` 后打开「隐私保护」，先用可信域限制发给谁，再选改什么、留下什么。全新草稿推荐 `secrets: true` 和 `credential_scope: "focused"`，个人信息和 IP 按需开启。旧策略省略范围或使用 `expanded` 时保留扩展凭据识别。
 
-**哪些原文可能外发？** `focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等 JSON 字段名或变量名判断。绝对 URL 中仍检查 `token`、`pwd`、`secret` 等查询参数，但 `seed` 参数名不再单独触发保护。未命中的真实秘密和嵌在词内的副本可能明文外发。所有策略仅用本地解析器，裸密钥、姓名、地址、关键词、正则和熵本身不触发保护，卡号和电话须在指定 JSON 字段中。观察模式发送原文；预览打码不证明出站已替换。
+**哪些原文可能外发？** `focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等 JSON 字段名或变量名判断。绝对 URL 中仍检查 `token`、`pwd`、`secret` 等查询参数，但 `seed` 参数名不再单独触发保护。未命中的真实秘密和嵌在词内的副本可能明文外发。所有策略仅用本地解析器，裸密钥、姓名、地址、关键词、正则和熵本身不触发保护，卡号和电话须在指定 JSON 字段中。观察模式发送原文。试算返回决策和改写位置，不返回正文。
 
-发布前用合成样本对比主备线路。切换线路时重新检查原始请求。保护模式下 IO 默认只留元数据，审计原文另设。旧二进制无法读取 `unchecked_domains` 非空的版本，降级前请看[配置、验证与安全回退](docs/gateway-privacy.md)。另见[历史验收记录](docs/gateway-privacy-results.md)。
+发布前用合成样本对比主备线路。切换线路时重新检查原始请求。观察和保护模式的 IO 日志只留元数据，审计原文另设。旧二进制无法读取 `unchecked_domains` 非空的版本，降级前请看[配置、验证与安全回退](docs/gateway-privacy.md)。另见[历史验收记录](docs/gateway-privacy-results.md)。
 
 ## 协议互转
 

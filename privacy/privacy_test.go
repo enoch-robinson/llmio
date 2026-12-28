@@ -175,10 +175,10 @@ func TestPrivacyCancelledScan(t *testing.T) {
 		if out, err := p.Recheck(ctx, []byte(raw), "", 1, "m"); err != Unavailable || out != nil {
 			t.Fatalf("cancelled recheck: %v", err)
 		}
-		if out, err := p.PreviewDocument(ctx, []byte(raw)); err != Unavailable || out != nil {
+		if err := p.PreviewDocument(ctx, []byte(raw)); err != Unavailable {
 			t.Fatalf("cancelled preview: %v", err)
 		}
-		if p.Masked != 0 || len(p.Counts)+len(p.values)+len(p.displayValues) != 0 || p.HasMapping() {
+		if p.Masked != 0 || len(p.Counts)+len(p.values) != 0 || p.HasMapping() {
 			t.Fatal("cancelled scan retained findings")
 		}
 	}
@@ -220,19 +220,6 @@ func TestPrivacyReplay(t *testing.T) {
 	}
 	if !bytes.Equal(out.Bytes(), orig) || int64(out.Len()) != req.ContentLength || bytes.Contains(orig, []byte("@")) || gjson.GetBytes(orig, "model").Str != `model/"test"` {
 		t.Fatalf("replay: %s vs %s", orig, out.String())
-	}
-}
-func TestPrivacySanitizedProjection(t *testing.T) {
-	cfg := policy()
-	cfg.Mode = "observe"
-	p := engineFor(t, cfg).Match(42, "m")
-	raw := `{"password":"verySensitive","messages":[{"content":"verySensitive"}]}`
-	if b := inspect(t, p, raw); string(b) != raw {
-		t.Fatal("observe modified body")
-	}
-	b, err := p.Projection(t.Context(), []byte(raw))
-	if err == nil && bytes.Contains(b, []byte("verySensitive")) {
-		t.Errorf("leaking duplicate %s", b)
 	}
 }
 func checkRejectedFrame(t *testing.T, p *Plan, raw string) {
@@ -410,7 +397,6 @@ func TestPrivacySnapshotAndToolOverlap(t *testing.T) {
 	cfg.Bind.Keys = []uint{10}
 	cfg.Actions = map[string]Action{"PHONE": {Action: "block"}}
 	cfg.Tools = []Permission{{"send", "/field", "EMAIL"}}
-	cfg.Rules = []Rule{{Kind: "ACCOUNT", Word: "sample@example.org"}}
 	e := engineFor(t, cfg)
 	p := e.Match(10, "m")
 	cfg.Bind.Keys[0] = 11
@@ -423,7 +409,7 @@ func TestPrivacySnapshotAndToolOverlap(t *testing.T) {
 	}
 	p = engineFor(t, cfg).Match(11, "m")
 	tag := gjson.GetBytes(inspect(t, p, `{"password":"sample@example.org"}`), "password").Str
-	if p.values[tag].Kind != "MIXED" || p.Counts["ACCOUNT"] != 0 {
+	if p.values[tag].Kind != "MIXED" {
 		t.Fatal(p.Counts, p.values)
 	}
 	raw := []byte(`{"content":[{"type":"tool_use","name":"send","input":{"field":"` + tag + `"}}]}`)

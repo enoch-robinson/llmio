@@ -1,7 +1,6 @@
 package privacy
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -74,11 +73,11 @@ func pointerToken(key string) string {
 
 func (s *scanner) enterPath(key string, index bool) (string, string) {
 	auditParent := s.auditPath
-	if s.stage != displayScan && (!s.knownOnly || s.plan.preview != nil) {
+	if !s.knownOnly || s.plan.preview != nil {
 		s.auditPath = auditChild(auditParent, key, index)
 	}
 	parent := s.path
-	if s.plan.scoped && s.stage != displayScan {
+	if s.plan.scoped {
 		s.path = pointerChild(parent, key)
 	}
 	return parent, auditParent
@@ -95,7 +94,7 @@ func (s *scanner) child(key string, v gjson.Result, name string, index, sealed b
 type textField struct{ start, end, index int }
 
 func (s *scanner) exactPath(start, end int) string {
-	if !s.plan.scoped || s.stage == displayScan || start == end {
+	if !s.plan.scoped || start == end {
 		return ""
 	}
 	start += s.segmentStart
@@ -196,7 +195,7 @@ func (p *Plan) rememberScopedLiteral(value, kind string, focused bool) {
 }
 
 func (s *scanner) exemptKnown(v, kind, alias string, start, end int) bool {
-	if s.stage == displayScan || alias != kind || kind == "MIXED" {
+	if alias != kind || kind == "MIXED" {
 		return false
 	}
 	key := fieldMatch{s.exactPath(start, end), kind, v}
@@ -206,31 +205,4 @@ func (s *scanner) exemptKnown(v, kind, alias string, start, end int) bool {
 		}
 	}
 	return true
-}
-
-// PreviewDocument runs the input decision, including reroutes, then builds
-// a separate non-reversible view even for fields permitted in cleartext.
-func (p *Plan) PreviewDocument(ctx context.Context, raw []byte) ([]byte, error) {
-	p.preview = new(previewTrace)
-	out, err := p.Inspect(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	if p.Route != "" {
-		if err = p.Include(ctx, p.Route, raw, &out); err != nil {
-			return nil, err
-		}
-	}
-	// A skipped field cannot be safely displayed. Preserve the forwarding
-	// decision without exposing the sample or misreporting a projection failure.
-	if len(p.Issues) > 0 {
-		return nil, nil
-	}
-	safe, err := p.Projection(ctx, raw)
-	if err == Opaque {
-		// A stricter logging projection must not turn a pass into a rejection.
-		p.Store = false
-		return nil, nil
-	}
-	return safe, err
 }

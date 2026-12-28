@@ -980,7 +980,7 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	}
 
 	if before.protected {
-		inflight.ChatIO = ioLog
+		ioLog, inflight.ChatIO = false, false
 	}
 	// keepOutput 跟 ioLog 走：ioLog 关闭时（auth key 默认不记 IO）不需要累积响应体，
 	// 省掉每个 chunk 的 string(chunk) 分配；ioLog 打开时保留下来，与日志在同一次事务里落库，
@@ -1011,7 +1011,6 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 		inflight.Status = consts.StatusError
 		output = nil
 		if before.protected {
-			ioLog, inflight.ChatIO = false, false
 			inflight.Error = "[response_stream] protected response failed"
 		} else {
 			inflight.Error = MarkStage(StageResponseStream, ctx, err).Error()

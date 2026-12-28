@@ -34,7 +34,7 @@ func (p releaseOnBusyPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*s
 
 // Stop the consumer at the real channel boundary so both pending records
 // can be checked before any SQLite hooks, serializers or compression.
-func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
+func TestPrivacyQueuedMetadataBusyRetry(t *testing.T) {
 	db := setupRecorderDB(t)
 	must := func(err error) {
 		t.Helper()
@@ -48,7 +48,6 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
 	cfg := privacy.Default()
 	cfg.Policies[0].Mode = "enforce"
-	cfg.Policies[0].Retention = "sanitized"
 	engine, err := privacy.Compile(cfg, 1)
 	must(err)
 	p := engine.Match(42, "alias")
@@ -74,13 +73,7 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	if !bytes.Equal(body, again) || bytes.Contains(body, []byte(ticket)) || !bytes.Contains(body, []byte(privacy.Prefix)) {
 		t.Fatal("unsafe replay")
 	}
-	safe, store := before.ForLog(ctx)
 	before.Release()
-	if !store {
-		t.Fatal("missing projection")
-	}
-	projection, err := p.Projection(ctx, []byte(`{"content":"`+ticket+` `+email+`"}`))
-	must(err)
 	w := newLogWriterWithCapacity(1)
 	theLogWriter = w
 	w.started = true
@@ -89,9 +82,9 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	id, err := BeginLog(models.ChatLog{Name: "alias", TraceID: p.Trace})
 	must(err)
 	proc := func(context.Context, io.Reader, bool, time.Time, bool) (*models.ChatLog, *models.OutputUnion, error) {
-		return &models.ChatLog{Usage: models.Usage{TotalTokens: 7}}, &models.OutputUnion{OfString: string(projection)}, nil
+		return &models.ChatLog{Usage: models.Usage{TotalTokens: 7}}, &models.OutputUnion{OfString: email}, nil
 	}
-	RecordLog(ctx, time.Now(), io.NopCloser(strings.NewReader("")), proc, id, safe, store, nil)
+	RecordLog(ctx, time.Now(), io.NopCloser(strings.NewReader("")), proc, id, *before, true, nil)
 	RecordPrivacy(p, "alias", consts.StyleOpenAI, "ok", time.Millisecond)
 	if len(w.ch) != 1 || len(w.audits) != 1 || w.pending.Load() != 2 {
 		t.Fatal("missing accepted records")
@@ -109,12 +102,9 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 			t.Fatal("sensitive queue data")
 		}
 	}
-	if !bill.ioStored || !bytes.Contains(bill.input, []byte("[REDACTED]")) || bill.output == nil || strings.Count(bill.output.OfString, "[REDACTED]") != 2 || audit.event.Masked != 1 {
-		t.Fatal("missing sanitized IO or audit")
+	if bill.ioStored || bill.log.ChatIO || bill.input != nil || bill.output != nil || audit.event.Masked != 1 {
+		t.Fatal("unexpected IO or missing audit")
 	}
-	// Delay packing as on a migration. Hold a second connection's write lock
-	// through the first real BEGIN, then release on SQLITE_BUSY, without sleeps.
-	defer deferPackHotPath.Store(deferPackHotPath.Swap(true))
 	sqlDB, err := db.DB()
 	must(err)
 	lock, err := sqlDB.Conn(ctx)
@@ -139,15 +129,12 @@ func TestPrivacyQueuedProjectionBusyRetry(t *testing.T) {
 	if busy != 1 || w.failed.Load() != 0 || w.dropped.Load() != 0 || w.pending.Load() != 0 || len(RunningLogs()) != 0 {
 		t.Fatalf("busy=%d failed=%d dropped=%d pending=%d", busy, w.failed.Load(), w.dropped.Load(), w.pending.Load())
 	}
-	var storage, raw string
-	must(db.Raw("SELECT typeof(input),input FROM chat_ios WHERE log_id=?", id).Row().Scan(&storage, &raw))
-	var row models.ChatIO
-	must(db.Where("log_id=?", id).First(&row).Error)
 	var tokens, events int64
 	must(db.Raw("SELECT SUM(total_tokens) FROM chat_logs WHERE trace_id=?", p.Trace).Row().Scan(&tokens))
 	must(db.Model(&models.PrivacyEvent{}).Where("trace=?", p.Trace).Count(&events).Error)
-	if storage != "text" || raw != string(bill.input) || row.OfString != string(projection) || tokens != 7 || events != 1 {
-		t.Fatalf("storage=%s tokens=%d events=%d", storage, tokens, events)
+	var ios int64
+	must(db.Model(&models.ChatIO{}).Count(&ios).Error)
+	if ios != 0 || tokens != 7 || events != 1 {
+		t.Fatalf("IO=%d tokens=%d events=%d", ios, tokens, events)
 	}
-	t.Logf("both queues full; canceled admission; busy=%d fallback=%s tokens=%d audit=%d pending=%d", busy, storage, tokens, events, w.pending.Load())
 }

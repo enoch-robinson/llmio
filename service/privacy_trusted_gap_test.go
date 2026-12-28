@@ -42,6 +42,14 @@ func TestTrustedGapInvalidFormat(t *testing.T) {
 	}
 }
 
+func TestPrivacyStoredDisplayOptions(t *testing.T) {
+	const raw = `{"policies":[{"name":"test","mode":"enforce","secrets":true,"retention":"sanitized","rules":[{"kind":"PROJECT","word":"example"}],"omit_names":true,"ner":"required","threshold":0.8,"unchecked_domains":["local"]}],"retention_days":30}`
+	cfg, err := decodePolicy([]byte(domainPolicyPrefix + raw))
+	if err != nil || !cfg.Policies[0].Secrets || cfg.Policies[0].Mode != "enforce" || len(cfg.Policies[0].UncheckedDomains) != 1 || cfg.Policies[0].UncheckedDomains[0] != "local" {
+		t.Fatal("lost active policy when reading retired options", err)
+	}
+}
+
 func TestTrustedGapRevisionCompatibility(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "key")

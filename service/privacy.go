@@ -79,10 +79,32 @@ func needsDomainFormat(c privacy.Config) bool {
 
 func decodePolicy(raw []byte) (privacy.Config, error) {
 	body, versioned := bytes.CutPrefix(raw, []byte(domainPolicyPrefix))
-	var c privacy.Config
+	// Only persisted revisions may contain retired display settings. Keep
+	// strict decoding for the active policy, including nested permissions.
+	var stored struct {
+		privacy.Config
+		Policies []struct {
+			privacy.Policy
+			Retention     string          `json:"retention"`
+			Rules         json.RawMessage `json:"rules"`
+			Unlabeled     bool            `json:"unlabeled_credentials"`
+			HexFields     []string        `json:"hex_credential_fields"`
+			OmitNames     bool            `json:"omit_names"`
+			OmitAddresses bool            `json:"omit_addresses"`
+			NER           string          `json:"ner"`
+			Threshold     float64         `json:"threshold"`
+		} `json:"policies"`
+	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if !json.Valid(body) || decoder.Decode(&c) != nil || len(c.Policies) == 0 || needsDomainFormat(c) != versioned {
+	if !json.Valid(body) || decoder.Decode(&stored) != nil || len(stored.Policies) == 0 {
+		return privacy.Config{}, errors.New("invalid or unsupported privacy policy format")
+	}
+	c := stored.Config
+	for _, policy := range stored.Policies {
+		c.Policies = append(c.Policies, policy.Policy)
+	}
+	if needsDomainFormat(c) != versioned {
 		return privacy.Config{}, errors.New("invalid or unsupported privacy policy format")
 	}
 	return c, nil
@@ -141,14 +163,6 @@ func PublicPrivacy(db *gorm.DB) (privacy.Config, uint, error) {
 	c, v, err := readPolicy(db, 0)
 	for i := range c.Policies {
 		p := &c.Policies[i]
-		for j, r := range p.Rules {
-			if r.Word != "" {
-				p.Rules[j].Word = "••••"
-			}
-			if r.Pattern != "" {
-				p.Rules[j].Pattern = "••••"
-			}
-		}
 		for j := range p.FieldAllow {
 			p.FieldAllow[j].Value = "••••"
 		}
@@ -160,15 +174,6 @@ func PublicPrivacy(db *gorm.DB) (privacy.Config, uint, error) {
 	}
 	return c, v, err
 }
-func uniqueKind(rules []privacy.Rule, kind string) bool {
-	n := 0
-	for _, r := range rules {
-		if r.Kind == kind {
-			n++
-		}
-	}
-	return n == 1
-}
 func MergePrivate(c *privacy.Config, old privacy.Config) error {
 	for i := range c.Policies {
 		p := &c.Policies[i]
@@ -177,19 +182,6 @@ func MergePrivate(c *privacy.Config, old privacy.Config) error {
 			if o.Name == p.Name {
 				prev = o
 				break
-			}
-		}
-		for j, r := range p.Rules {
-			if r.Word == "••••" || r.Pattern == "••••" {
-				if j >= len(prev.Rules) || prev.Rules[j].Kind != r.Kind || len(p.Rules) < len(prev.Rules) && !uniqueKind(prev.Rules, r.Kind) {
-					return ErrRevision
-				}
-				if r.Word == "••••" {
-					p.Rules[j].Word = prev.Rules[j].Word
-				}
-				if r.Pattern == "••••" {
-					p.Rules[j].Pattern = prev.Rules[j].Pattern
-				}
 			}
 		}
 		for j, x := range p.FieldAllow {
@@ -560,10 +552,6 @@ func (b *Before) prepareRoute(ctx context.Context, base *privacy.Plan, provider,
 	b.plan = base.ForRoute(provider, link)
 	b.plan.Profile = prev.Profile
 	b.plan.Attempts = prev.Attempts
-	if prev.Attempts > 0 {
-		// Do not archive content under a weaker policy after failover.
-		b.plan.Store = false
-	}
 	b.raw, b.prepared = b.original, nil
 	err := b.prepareBody(ctx)
 	b.plan.RouteDuration = prev.RouteDuration + time.Since(start)
@@ -572,31 +560,9 @@ func (b *Before) prepareRoute(ctx context.Context, base *privacy.Plan, provider,
 	}
 	return err
 }
-func (b *Before) SafeInput(ctx context.Context) ([]byte, error) {
-	if b.plan == nil || !b.plan.Store {
-		return nil, nil
-	}
-	// For a conditional route, the handler retains the caller bytes, not
-	// the balancer's private copy. Project them with the winning policy.
-	if b.original != nil {
-		return b.plan.Projection(ctx, b.original)
-	}
-	raw := b.raw
-	if b.prepared != nil {
-		var err error
-		raw, err = b.prepared.Bytes()
-		if err != nil {
-			return nil, err
-		}
-	}
-	return b.plan.Projection(ctx, raw)
-}
 func (p *Before) Release() {
 	p.plan.ReleaseInput()
-	p.plan = nil
-	p.prepared = nil
-	p.original = nil
-	p.ClearRaw()
+	*p = Before{Stream: p.Stream, protected: true}
 }
 
 func SafeSource(h http.Header) http.Header {
@@ -733,17 +699,6 @@ func ExpirePrivacy(ctx context.Context) {
 	}
 }
 
-func (b *Before) ForLog(ctx context.Context) (Before, bool) {
-	safe := Before{Stream: b.Stream, protected: true}
-	enabled, _ := ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
-	if enabled && b.plan.Store {
-		if body, err := b.SafeInput(ctx); err == nil {
-			safe.raw = body
-			return safe, true
-		}
-	}
-	return safe, false
-}
 func FailProtected(id uint) {
 	if log, ok := theRecorder.get(id); ok {
 		log.Status = consts.StatusError

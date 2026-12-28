@@ -31,7 +31,8 @@ class RegressionTest(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["env"]["LLMIO_TEST_CREDENTIAL_SCOPE"], expected)
                 reports[scope] = json.loads(report.read_text())
             self.assertEqual(reports[None], reports["expanded"])
-            self.assertEqual(set(reports[None]["input"]), {"sha256", "unlabeled", "hex_fields"})
+            self.assertEqual(set(reports[None]["input"]), {"sha256", "credential_scope"})
+            self.assertEqual(reports[None]["input"]["credential_scope"], "expanded")
             self.assertEqual(reports["focused"]["input"], dict(reports[None]["input"], credential_scope="focused"))
             with self.assertRaisesRegex(SystemExit, "Incompatible"):
                 check_regression(reports[None], reports["focused"])

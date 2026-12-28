@@ -237,10 +237,6 @@ def main():
     parser.add_argument("--select", help="only score documents matching this local regex; keep original row numbers")
     parser.add_argument("--credential-scope", choices=["expanded", "focused"], default="expanded",
                         help="request credential scope (default: expanded; personal=true)")
-    parser.add_argument("--unlabeled-credentials", action="store_true",
-                        help="legacy compatibility only; does not enable request detection")
-    parser.add_argument("--hex-fields", default="",
-                        help="legacy comma-separated field names; does not enable request detection")
     parser.add_argument("--per-document", action="store_true", help="also gate each document by input position")
     gate = parser.add_mutually_exclusive_group()
     gate.add_argument("--write-baseline", type=Path, help="save aggregate regression counts, never sample values")
@@ -275,17 +271,10 @@ def main():
         if select:
             print(f"Subset only: {len(sources)} distinct documents.\n")
         print(f"credential_scope={args.credential_scope}, personal=true\n")
-        if args.unlabeled_credentials or args.hex_fields:
-            print("Legacy unlabeled/hex settings do not enable request detection.\n")
-        identity = dict(sha256=sha256(path.read_bytes()).hexdigest(), unlabeled=args.unlabeled_credentials,
-                        hex_fields=args.hex_fields)
-        if args.credential_scope == "focused":
-            identity["credential_scope"] = args.credential_scope
+        identity = dict(sha256=sha256(path.read_bytes()).hexdigest(), credential_scope=args.credential_scope)
         run = subprocess.run(["go", "test", "-count=1", "-v", "./privacy", "-run", "^TestPrivacyCorpus$"],
                              env=dict(os.environ, LLMIO_TEST_PRIVACY_CORPUS=str(path),
-                                      LLMIO_TEST_CREDENTIAL_SCOPE=args.credential_scope,
-                                      LLMIO_TEST_HEX_FIELDS=args.hex_fields,
-                                      LLMIO_TEST_UNLABELED_CREDENTIALS=str(int(args.unlabeled_credentials))), cwd=ROOT,
+                                      LLMIO_TEST_CREDENTIAL_SCOPE=args.credential_scope), cwd=ROOT,
                              stdout=subprocess.PIPE, text=True)
         if run.returncode:
             raise SystemExit(run.stdout[-1000:])

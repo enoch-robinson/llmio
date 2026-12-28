@@ -19,7 +19,7 @@ func focusedPolicy() Policy {
 }
 
 func TestFocusedTextPreviewPropagation(t *testing.T) {
-	const text = `{"password":"if","token":"displayOnly","note":"diff if gift displayOnly"}`
+	const text = `{"password":"if","token":"ambiguous","note":"diff if gift ambiguous"}`
 	for _, reroute := range []bool{false, true} {
 		source := focusedPolicy()
 		source.Bind.Models = []string{"source"}
@@ -32,16 +32,16 @@ func TestFocusedTextPreviewPropagation(t *testing.T) {
 		}
 		e := engineFor(t, source, target)
 		p := e.MatchRequest(1, "source")
-		display, err := p.Preview(t.Context(), text)
-		if err != nil || p.Route != source.RouteTo || p.Masked != want || strings.Contains(display, "displayOnly") {
-			t.Errorf("reroute=%v: %v route=%q masks=%d display=%q", reroute, err, p.Route, p.Masked, display)
+		err := p.Preview(t.Context(), text)
+		if err != nil || p.Route != source.RouteTo || p.Masked != want {
+			t.Errorf("reroute=%v: %v route=%q masks=%d", reroute, err, p.Route, p.Masked)
 		}
-		if !reroute && p.copies["displayOnly"].tag != "" {
-			t.Fatal("display-only finding became a request replacement")
+		if !reroute && p.copies["ambiguous"].tag != "" {
+			t.Fatal("ambiguous value became a request replacement")
 		}
 	}
 	p := engineFor(t, focusedPolicy()).Match(1, "m")
-	if _, err := p.Preview(t.Context(), "Authorization: Bearer lp1\n"+Prefix+"unknown]]"); err != Opaque {
+	if err := p.Preview(t.Context(), "Authorization: Bearer lp1\n"+Prefix+"unknown]]"); err != Opaque {
 		t.Errorf("unverified marker accepted: %v", err)
 	}
 }
@@ -57,9 +57,6 @@ func TestFocusedAmbiguousBindings(t *testing.T) {
 		p := engineFor(t, focusedPolicy()).Match(1, "m")
 		if out := inspect(t, p, raw); string(out) != raw || p.Masked != 0 || len(p.Counts) != 0 {
 			t.Errorf("unexpected rewrite: %s", out)
-		}
-		if display, err := p.Projection(t.Context(), []byte(raw)); err != nil || !bytes.Contains(display, []byte("[REDACTED]")) {
-			t.Errorf("missing display protection: %v %s", err, display)
 		}
 		if out, err := p.Recheck(t.Context(), []byte(raw), "", 1, "m"); err != nil || string(out) != raw {
 			t.Errorf("unexpected recheck: %v %s", err, out)
@@ -231,23 +228,20 @@ func TestFocusedCopyScope(t *testing.T) {
 	}
 }
 
-func TestFocusedCopyAndDisplayBoundaries(t *testing.T) {
-	// A whole-word display rule and a focused copy do not use the same
-	// Unicode word definition. Exercise both ends of the same literal.
+func TestFocusedCopyBoundaries(t *testing.T) {
 	cfg := focusedPolicy()
-	cfg.Rules = []Rule{{Kind: "CUSTOM", Word: "demo", Whole: true}}
 	e := engineFor(t, cfg)
 	for _, tc := range []struct {
 		name, neighbor string
-		copy, display  bool
+		copy           bool
 	}{
-		{"letter", "中", false, false},
-		{"digit", "２", false, false},
-		{"underscore", "_", false, false},
-		{"mark", "\u0301", false, true},
-		{"connector", "\u203f", false, true},
-		{"number", "Ⅳ", false, true},
-		{"punctuation", "-", true, true},
+		{"letter", "中", false},
+		{"digit", "２", false},
+		{"underscore", "_", false},
+		{"mark", "\u0301", false},
+		{"connector", "\u203f", false},
+		{"number", "Ⅳ", false},
+		{"punctuation", "-", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			note := tc.neighbor + "demo demo" + tc.neighbor
@@ -263,14 +257,6 @@ func TestFocusedCopyAndDisplayBoundaries(t *testing.T) {
 				if got := gjson.GetBytes(out, "instructions").Str; got != want || p.copies["demo"].tag == "" {
 					t.Fatalf("scoped=%v copy=%q want=%q", scoped, got, want)
 				}
-			}
-			out := projectJSON(t, e.Match(1, "m"), contextPayload(t, note))
-			want := note
-			if tc.display {
-				want = strings.ReplaceAll(note, "demo", "[REDACTED]")
-			}
-			if got := gjson.GetBytes(out, "content").Str; got != want {
-				t.Fatalf("display=%q want=%q", got, want)
 			}
 		})
 	}

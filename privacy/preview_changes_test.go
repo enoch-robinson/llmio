@@ -24,7 +24,7 @@ func TestPreviewChangesPaths(t *testing.T) {
 	e := engineFor(t, focusedPolicy())
 	p := e.Match(1, "m")
 	raw := `{"messages":[{"content":"Authorization: Bearer abc"},{"content":"abc abc"}]}`
-	if _, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
+	if err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
 		t.Fatal(err)
 	}
 	checkPreviewChanges(t, p, 0,
@@ -32,7 +32,7 @@ func TestPreviewChangesPaths(t *testing.T) {
 		PreviewChange{"/messages/1/content", "TOKEN", "copy", 2})
 	p = e.Match(1, "m")
 	raw = `{"private-field":{"arguments":"{\"password\":\"xyz\"}"},"another-private-field":"xyz","token":"displayOnly"}`
-	if _, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
+	if err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
 		t.Fatal(err)
 	}
 	checkPreviewChanges(t, p, 0,
@@ -51,7 +51,7 @@ func TestPreviewChangesText(t *testing.T) {
 	target := policy()
 	target.Name, target.Bind.Models = "target", []string{"target"}
 	p := engineFor(t, source, target).Match(1, "source")
-	if _, err := p.Preview(t.Context(), `{"password":"abc","token":"xyz","note":"abc xyz"}`); err != nil {
+	if err := p.Preview(t.Context(), `{"password":"abc","token":"xyz","note":"abc xyz"}`); err != nil {
 		t.Fatal(err)
 	}
 	checkPreviewChanges(t, p, 0, PreviewChange{"/", "SECRET", "parsed", 2}, PreviewChange{"/", "SECRET", "copy", 2})
@@ -63,7 +63,7 @@ func TestPreviewChangesText(t *testing.T) {
 		if mode == "observe" {
 			sample = `const password="abc";`
 		}
-		if _, err := p.Preview(t.Context(), sample); err != nil {
+		if err := p.Preview(t.Context(), sample); err != nil {
 			t.Fatal(err)
 		}
 		checkPreviewChanges(t, p, 0)
@@ -75,7 +75,7 @@ func TestPreviewChangesPartial(t *testing.T) {
 	cfg.AllowUnchecked = []string{"image"}
 	p := engineFor(t, cfg).Match(1, "m")
 	raw := `{"image_url":"data:image/png;base64,opaque","private-key-name":{"password":"xyz"}}`
-	if safe, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil || len(safe) != 0 || !p.Partial {
+	if err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil || !p.Partial {
 		t.Fatalf("partial preview: %v partial=%v", err, p.Partial)
 	}
 	checkPreviewChanges(t, p, 0, PreviewChange{"/*/password", "SECRET", "parsed", 1})
@@ -84,7 +84,7 @@ func TestPreviewChangesPartial(t *testing.T) {
 func TestPreviewChangesLimit(t *testing.T) {
 	p := engineFor(t, focusedPolicy()).Match(1, "m")
 	raw := `{"messages":[` + strings.Repeat(`{"content":"a@example.org b@example.org"},`, 34) + `{}]}`
-	if _, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
+	if err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
 		t.Fatal(err)
 	}
 	rows, omitted := p.PreviewChanges()
@@ -101,7 +101,7 @@ func TestPreviewChangesImage(t *testing.T) {
 	cfg.OCR = true
 	p := engineFor(t, cfg).Match(1, "m")
 	raw := `{"image_url":"` + pngURI(t, 32, 8, nil) + `"}`
-	if _, err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
+	if err := p.PreviewDocument(t.Context(), []byte(raw)); err != nil {
 		t.Fatal(err)
 	}
 	checkPreviewChanges(t, p, 0, PreviewChange{"/image_url", "TOKEN", "image", 1}, PreviewChange{"/image_url", "MIXED", "image", 1})

@@ -158,7 +158,6 @@ func (p gatewayProtocol) router() *gin.Engine {
 	admin := router.Group("/api", middleware.Auth("admin"))
 	RegisterPrivacy(admin, true)
 	admin.GET("/logs", GetRequestLogs)
-	admin.GET("/io/:id", GetChatIO)
 	return router
 }
 
@@ -225,35 +224,16 @@ func sampleStream(t *testing.T, reply func(http.ResponseWriter, string)) *httpte
 	return gatewayRequest(ChatCompletionsHandler, chatProtocol.payload(sampleAddress, true))
 }
 
-func storedChat(t *testing.T, reply string) privacy.Config {
-	t.Helper()
-	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
-		fmt.Fprintf(w, reply, r.get(chatProtocol.inputPath).Str)
-	})
-	cfg := setupPrivacy(t, up.URL)
-	cfg.Policies[0].Retention = "sanitized"
-	return cfg
-}
-
-func checkPrivacyChatLog(t *testing.T, trace string, wantIO bool) models.ChatLog {
+func checkPrivacyChatLog(t *testing.T, trace string) {
 	t.Helper()
 	if trace == "" {
 		t.Fatal("missing chat trace")
 	}
 	log := privacyRows[models.ChatLog](t, models.DB.Where("trace_id = ?", trace), 1)[0]
-	if log.Status != consts.StatusSuccess || log.ChatIO != wantIO {
-		t.Fatalf("chat log %d: status=%s IO=%t, want success IO=%t", log.ID, log.Status, log.ChatIO, wantIO)
+	if log.Status != consts.StatusSuccess || log.ChatIO {
+		t.Fatalf("chat log %d: status=%s IO=%t, want success without IO", log.ID, log.Status, log.ChatIO)
 	}
-	return log
-}
-
-func checkStoredChat(t *testing.T, mode string) models.ChatIO {
-	t.Helper()
-	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	checkGateway(t, mode, w, 200, sampleAddress)
-	waitRelayLogs(t)
-	log := checkPrivacyChatLog(t, w.Header().Get("X-LLMIO-Trace"), true)
-	return privacyRows[models.ChatIO](t, models.DB.Where("log_id = ?", log.ID), 1)[0]
+	checkNoRows(t, &models.ChatIO{})
 }
 
 func writeSlowStream(w http.ResponseWriter, r privacyRequest, text string, stopped chan struct{}) {
@@ -326,10 +306,10 @@ func (step exitStep) checkReply(t *testing.T, w *httptest.ResponseRecorder) stri
 	return body
 }
 
-func checkBilling(t *testing.T, log models.ChatLog, status string, wantIO bool) {
+func checkBilling(t *testing.T, log models.ChatLog, status string) {
 	t.Helper()
-	if log.Status != status || log.ChatIO != wantIO || status == consts.StatusSuccess && log.TotalTokens != 7 {
-		t.Errorf("log %d: backup=%t status match=%t IO=%t tokens=%d, want %s IO=%t", log.ID, log.Backup, log.Status == status, log.ChatIO, log.TotalTokens, status, wantIO)
+	if log.Status != status || log.ChatIO || status == consts.StatusSuccess && log.TotalTokens != 7 {
+		t.Errorf("log %d: backup=%t status match=%t IO=%t tokens=%d, want %s without IO", log.ID, log.Backup, log.Status == status, log.ChatIO, log.TotalTokens, status)
 	}
 }
 
@@ -379,21 +359,4 @@ func checkExitAdmin(t *testing.T, router *gin.Engine, path, expected string) str
 	view, _, _ := strings.Cut(path, "?")
 	checkPrivateExit(t, view, fmt.Sprint(w.Header(), w.Body.String()))
 	return checkGateway(t, view, w, 200, expected, privacy.Prefix)
-}
-
-func checkProjection(t *testing.T, row models.ChatIO, logID uint, forbidden ...string) {
-	t.Helper()
-	body := string(row.Input) + row.OfString + strings.Join(row.OfStringArray, "")
-	if row.LogId != logID || !strings.Contains(body, "[REDACTED]") {
-		t.Errorf("stored IO: log=%d want %d redacted=%t", row.LogId, logID, strings.Contains(body, "[REDACTED]"))
-	}
-	checkAbsent(t, "decoded SQLite IO", body, forbidden...)
-}
-
-func checkStoredExit(t *testing.T, router *gin.Engine, logID uint) models.ChatIO {
-	t.Helper()
-	row := privacyRows[models.ChatIO](t, models.DB, 1)[0]
-	checkProjection(t, row, logID, exitTicket, exitCaller, exitError, privacy.Prefix)
-	checkExitAdmin(t, router, fmt.Sprintf("io/%d", row.LogId), "[REDACTED]")
-	return row
 }

@@ -61,7 +61,6 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 				ModelID: link.ModelID, ProviderModel: "backup-model", ToolCall: new(true), StructuredOutput: new(true),
 			})
 			p := &cfg.Policies[0]
-			p.Retention = "sanitized"
 			p.Tools = []privacy.Permission{
 				{Tool: "send", Path: "/to", Kind: "TOKEN"},
 				{Tool: "send", Path: "/wrong", Kind: "EMAIL"},
@@ -76,7 +75,6 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 			request := fmt.Sprintf(exitMessages, exitAuth+exitTicket)
 			request = request[:len(request)-1] + `,"tools":[` + fmt.Sprintf(schema, "send") + `,` + fmt.Sprintf(schema, "preview") + `]`
 			var prior string
-			var streamLog uint
 			for i, mode := range []string{"json", "sse", "invalid_identity"} {
 				stream := i != 0
 				w := exitRequest(router, route.client.route, fmt.Sprintf(`%s,"stream":%t}`, request, stream))
@@ -109,23 +107,16 @@ func checkCrossProviderTools(t *testing.T, scope string) {
 				if logs[0].Backup || !logs[1].Backup || logs[1].UpstreamStyle != route.upstream.style {
 					t.Fatal("unexpected failover accounting", mode)
 				}
-				checkBilling(t, logs[0], consts.StatusError, false)
+				checkBilling(t, logs[0], consts.StatusError)
 				if invalid {
-					checkBilling(t, logs[1], consts.StatusError, false)
+					checkBilling(t, logs[1], consts.StatusError)
 				} else {
-					// JSON 的 url 触发不可安全投影，退回元数据；SSE 只保留安全输入。
-					checkBilling(t, logs[1], consts.StatusSuccess, stream)
-					if stream {
-						streamLog = logs[1].ID
-					}
+					checkBilling(t, logs[1], consts.StatusSuccess)
 				}
 				checkPrivateExit(t, "tool logs", relayJSON(t, []any{ev, logs}))
 				checkExitAdmin(t, router, "privacy/events?trace="+trace, trace)
 			}
-			row := checkStoredExit(t, router, streamLog)
-			if row.OfString != "" || len(row.OfStringArray) != 0 {
-				t.Error("tool stream retained output")
-			}
+			checkNoRows(t, &models.ChatIO{})
 		})
 	}
 }

@@ -45,7 +45,7 @@ describe('policy disclosure', () => {
     const user = userEvent.setup()
     const custom: Policy = { ...policy, ...presets.strict, tool_fields: [{}], allow_unchecked: ['image'],
       field_allow: [{ id: 'x', kind: 'EMAIL', path: '/input', value: 'private-value' }],
-      actions: { TOKEN: { action: 'warn' } }, rules: [{ kind: 'CUSTOM' }] }
+      actions: { TOKEN: { action: 'warn' }, CUSTOM: { action: 'block' } } }
     const props = { change: vi.fn(), domains: new Map<string, string>() }
     const { rerender } = render(<PolicyControls policy={custom} {...props} />)
     expect(screen.getByRole('button', { name: 'policyResult' })).toHaveAttribute('aria-expanded', 'false')

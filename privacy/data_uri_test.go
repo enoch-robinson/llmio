@@ -65,7 +65,7 @@ func TestDataURIInspection(t *testing.T) {
 		cfg.AllowUnchecked = []string{tc.reason}
 		p = engineFor(t, cfg).Match(1, "m")
 		out, err := p.Inspect(t.Context(), []byte(tc.raw))
-		if err != nil || string(out) != tc.raw || !p.Partial || p.Store {
+		if err != nil || string(out) != tc.raw || !p.Partial {
 			t.Errorf("%s: %v, %s, %v", tc.raw, err, out, p.Issues)
 		}
 	}

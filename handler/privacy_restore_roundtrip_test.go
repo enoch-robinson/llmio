@@ -27,7 +27,7 @@ const (
 		"}"
 )
 
-// Unescaped fragments appear verbatim in raw JSON, stored copies and admin
+// Unescaped fragments appear verbatim in raw JSON and admin
 // views regardless of how the full synthetic values are encoded.
 var (
 	roundtripMarkers = []string{"cobalt", "heron"}
@@ -106,7 +106,6 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 			})
 
 			cfg := proto.setup(t, up.URL)
-			cfg.Policies[0].Retention = "sanitized"
 			publish(t, cfg)
 			router := proto.router()
 
@@ -142,12 +141,11 @@ func TestPrivacyRestoreRoundtrip(t *testing.T) {
 
 					logs := privacyRows[models.ChatLog](t, models.DB.Where("trace_id = ?", trace), 1)
 					log := logs[0]
-					if log.Status != consts.StatusSuccess || log.Style != proto.style || log.UpstreamStyle != proto.style {
+					if log.ChatIO || log.Status != consts.StatusSuccess || log.Style != proto.style || log.UpstreamStyle != proto.style {
 						t.Error("wrong chat status or protocol")
 					}
 					checkAbsent(t, "chat log", relayJSON(t, logs), roundtripLeaks...)
-					row := privacyRows[models.ChatIO](t, models.DB.Where("log_id = ?", log.ID), 1)[0]
-					checkProjection(t, row, log.ID, roundtripLeaks...)
+					checkNoRows(t, &models.ChatIO{})
 
 					adminBody := checkExitAdmin(t, router, "privacy/events?trace="+trace, `"outcome":"ok"`)
 					checkAbsent(t, "management audit view", adminBody, roundtripLeaks...)

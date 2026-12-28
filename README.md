@@ -109,7 +109,7 @@ LLMIO creates `./db/llmio.db`; grant the service account read/write access to `.
 | `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | Failed admin attempts per client in the sliding window | `10` | `0` disables, maximum `1000` |
 | `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | Failed admin authentication window | `1m` | `1s` to `24h` |
 | `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
-| `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker only (NER disabled) | Disabled | Unix socket path; extracted text uses the same local parsers |
+| `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
 | `LLMIO_SERVER_PORT` | Server listen port | `7070` | Service listen port |
 | `LLMIO_DISCOVERY_AUTO` | Automatically enrich public model capabilities | `true` | Follows the model auto-fill policy. Set to `false` to disable discovery downloads and enrichment without changing form auto-fill or manual overrides |
@@ -134,9 +134,9 @@ Trust only controlled proxies and overwrite inbound `X-Forwarded-For` and `X-Rea
 
 **Off by default.** Set `TOKEN` and open **Privacy**. First restrict destinations to trusted endpoints, then choose what to mask and what to retain. New drafts recommend `secrets: true` with `credential_scope: "focused"`; enable personal data and IP checks as needed. Existing policies with omitted scope or `expanded` keep broader credential matching.
 
-**Check what can leave unchanged.** In `focused` mode, JSON field or variable names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. In absolute URLs, `token`, `pwd` and `secret` query parameters are still checked, but `seed` alone no longer triggers protection. Real secrets in skipped values or embedded in words may reach providers unchanged. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals; a masked preview is not proof of masking upstream.
+**Check what can leave unchanged.** In `focused` mode, JSON field or variable names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. In absolute URLs, `token`, `pwd` and `secret` query parameters are still checked, but `seed` alone no longer triggers protection. Real secrets in skipped values or embedded in words may reach providers unchanged. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals. Simulations report decisions and rewrite locations without returning the sample.
 
-Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. IO defaults to metadata only under protection; audit originals are a separate setting. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
+Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. Observe and enforce modes keep only metadata in IO logs. Original audit excerpts are configured separately. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
 
 ## Protocol Bridge
 

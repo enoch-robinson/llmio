@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { AlertCircle, Check, ChevronDown, CircleHelp, Database, Eye, FlaskConical, LockKeyhole, RefreshCw, ScanSearch, ShieldCheck, ShieldOff, TextSearch, type LucideIcon } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, CircleHelp, Database, Eye, FlaskConical, LockKeyhole, RefreshCw, ScanSearch, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import { auditLevels, detectsKind, includesPersonal, optionalPersonal, parsedKinds, presetOf, presets, uncheckedKinds, type AuditSettings, type InspectionIssue, type Policy } from '@/lib/privacy'
+import { auditLevels, detectsKind, parsedKinds, presetOf, presets, uncheckedKinds, type AuditSettings, type InspectionIssue, type Policy } from '@/lib/privacy'
 import { Button } from './ui/button'
 import { PrivacyPicker } from './privacy-picker'
 import { Switch } from './ui/switch'
@@ -133,32 +133,15 @@ export function ModeField({ mode, change, disabled, inherit, inspector }: {
 
 type PolicyFields = { policy: Policy; change: (patch: Partial<Policy>) => void }
 
-export function DetectionSwitches({ policy, change, logs = false }: PolicyFields & { logs?: boolean }) {
+export function DetectionSwitches({ policy, change }: PolicyFields) {
   const { t } = useTranslation('privacy')
   const id = useId()
-  const items = logs ? [
-    ['names', t('optionalHint')], ['addresses', t('optionalHint')],
-  ] as const : [
+  const items = [
     ['secrets', undefined],
     ['personal', t('personalHint')],
     ['infrastructure', t('infrastructureHint')],
   ] as const
   return items.map(([key, help]) => {
-    if (key === 'names' || key === 'addresses') {
-      const { kind, field } = optionalPersonal[key]
-      const fixed = !!policy.actions?.[kind]?.action
-      return (
-        <div key={key} className="flex items-center justify-between gap-3 border-l pl-4 text-sm">
-          <span className="flex items-center gap-1">
-            <label htmlFor={id + key}>{t(key)}</label>
-            <Help label={t('helpFor', { name: t(key) })}>{fixed
-              ? t('actionOverride', { kind: t(`category.${kind}`, { defaultValue: kind }) }) : help}</Help>
-          </span>
-          <Switch id={id + key} disabled={fixed} checked={includesPersonal(policy, key)}
-            onCheckedChange={on => change({ [field]: !on })} />
-        </div>
-      )
-    }
     return (
       <div key={key} className="grid min-w-0 gap-2 text-sm">
         <div className="flex items-center justify-between gap-3">
@@ -307,8 +290,8 @@ export function CredentialHint({ scope, relaxed }: { scope: Policy['credential_s
   )
 }
 
-export function PolicyControls({ policy, change, domains, children, expert, audit, onRegister, onAudit }: PolicyFields & {
-  domains: Map<string, string>; children?: ReactNode; expert?: boolean
+export function PolicyControls({ policy, change, domains, expert, audit, onRegister, onAudit }: PolicyFields & {
+  domains: Map<string, string>; expert?: boolean
   audit?: AuditSettings; onRegister?: () => void; onAudit?: () => void
 }) {
   const { t } = useTranslation('privacy')
@@ -347,20 +330,8 @@ export function PolicyControls({ policy, change, domains, children, expert, audi
       </div>
       {enforce && !!policy.tool_fields?.length && <p className="text-xs text-status-warning-ink">{t('retainedTools')}</p>}
       <h3 className={heading}><Database aria-hidden />{t('keep')}</h3>
-      <Choice label={t('keep')} value={policy.retention || 'metadata'}
-        options={[['metadata', t('metadataOnly')], ['sanitized', t('logAllowed')]]}
-        onChange={retention => change({ retention })} />
-      {(policy.retention === 'sanitized' || audit?.level !== 'original') &&
-        <p className={hint}>{t(policy.retention === 'sanitized' ? 'storeHint' : 'metadataHint')}</p>}
+      <p className={hint}>{t('metadataHint')}</p>
       <AuditLevel audit={audit} onAudit={onAudit} />
-      {(policy.personal || children) && <PrivacySection icon={TextSearch} title={t('logOnly')}
-        count={(policy.rules?.length ?? 0) + Number(!!policy.unlabeled_credentials) + (policy.hex_credential_fields?.length ?? 0)}>
-        <div className={cn(hint, 'flex items-center gap-1')}>
-          {t('parserHint')}<Help label={t('helpFor', { name: t('logOnly') })}>{t('parserDetail')}</Help>
-        </div>
-        {policy.personal && <DetectionSwitches policy={policy} change={change} logs />}
-        {children}
-      </PrivacySection>}
       {policy.mode === 'observe' ? <InactiveSettings policy={policy} /> : <PolicyResult policy={policy} />}
     </>
   )
@@ -368,17 +339,11 @@ export function PolicyControls({ policy, change, domains, children, expert, audi
 
 function InactiveSettings({ policy }: { policy: Policy }) {
   const { t } = useTranslation('privacy')
-  const items = [
-    !!policy.rules?.length && t('rule'),
-    policy.ner && policy.ner !== 'off' && 'NER',
-    policy.unlabeled_credentials && t('unlabeled_credentials'),
-    !!policy.hex_credential_fields?.length && t('hexFields'),
-    ...Object.keys(policy.actions ?? {}).filter(kind => !detectsKind(policy, kind))
-      .map(kind => {
-        const label = t(`category.${kind}`, { defaultValue: kind })
-        return parsedKinds.has(kind) ? label : t('unconfirmedKind', { kind: label })
-      }),
-  ].filter(Boolean)
+  const items = Object.keys(policy.actions ?? {}).filter(kind => !detectsKind(policy, kind))
+    .map(kind => {
+      const label = t(`category.${kind}`, { defaultValue: kind })
+      return parsedKinds.has(kind) ? label : t('unconfirmedKind', { kind: label })
+    })
   return items.length ? <p className="text-xs text-status-warning-ink [overflow-wrap:anywhere]">
     {t('inactiveSettings', { items: items.join(' · ') })}
   </p> : null
@@ -409,7 +374,7 @@ export function PolicyResult({ policy }: { policy: Policy }) {
           : t('rejectAll')}</p>
         <DetectionSummary policy={policy} />
         {off && notices}
-        <p>{t('keep')} · {t(policy.retention === 'sanitized' ? 'logAllowed' : 'metadataOnly')}</p>
+        <p>{t('keep')} · {t('metadataOnly')}</p>
         <p>{t(policy.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
         {off && !!policy.tool_fields?.length && <p>{t('retainedTools')}</p>}
         {off && <p className={hint}>{t('stackHint')}</p>}

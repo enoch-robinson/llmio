@@ -64,7 +64,7 @@ func (l *privacyLease) release() {
 	}
 }
 
-// Charge space for input, a rewritten view, and a projection/bridge copy.
+// Charge space for input, a rewritten view, and a protocol bridge copy.
 // The 64 KiB floor covers small responses without another lock.
 func (a *inspection) dispatch(ctx context.Context, input int) (context.Context, error) {
 	a.lease = protectedTraffic.acquire(a.plan.Key, 3*input+64<<10)

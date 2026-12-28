@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -12,7 +11,6 @@ import (
 func TestPrivacyFieldAllow(t *testing.T) {
 	const email = "public@example.org"
 	cfg := policy()
-	cfg.Retention = "sanitized"
 	cfg.FieldAllow = []FieldException{{"public", "EMAIL", "/messages/1/content", email}}
 	e := engineFor(t, cfg)
 	cfg.FieldAllow[0].Path = "/messages/0/content"
@@ -21,10 +19,6 @@ func TestPrivacyFieldAllow(t *testing.T) {
 	b := inspect(t, p, raw)
 	if !strings.HasPrefix(gjson.GetBytes(b, "messages.0.content").Str, Prefix) || gjson.GetBytes(b, "messages.1.content").Str != email || p.Masked != 1 {
 		t.Fatalf("field scope: %s", b)
-	}
-	safe, err := p.Projection(t.Context(), b)
-	if err != nil || bytes.Contains(safe, []byte("public")) {
-		t.Fatalf("projection: %v %s", err, safe)
 	}
 	converted, err := p.Recheck(t.Context(), []byte(`{"system":"public@example.org"}`), "", 1, "alias")
 	if err != nil || bytes.Contains(converted, []byte(email)) {
@@ -90,9 +84,9 @@ func TestPrivacyFieldPreview(t *testing.T) {
 	cfg := policy()
 	cfg.FieldAllow = []FieldException{{"public", "EMAIL", "/messages/1/content", "public@example.org"}}
 	p := engineFor(t, cfg).Match(42, "m")
-	out, err := p.PreviewDocument(t.Context(), []byte(`{"messages":[{"content":"public@example.org"},{"content":"public@example.org"}]}`))
-	if err != nil || p.Masked != 1 || !json.Valid(out) || bytes.Contains(out, []byte("public")) || bytes.Contains(out, []byte(Prefix)) {
-		t.Fatalf("preview %s %v", out, err)
+	err := p.PreviewDocument(t.Context(), []byte(`{"messages":[{"content":"public@example.org"},{"content":"public@example.org"}]}`))
+	if rows := p.PreviewDecisions(); err != nil || p.Masked != 1 || len(rows) != 1 || rows[0].Action != "mixed" {
+		t.Fatal(err, rows, p.Masked)
 	}
 }
 

@@ -61,10 +61,6 @@ func TestPrivacyCorpus(t *testing.T) {
 	defer file.Close()
 	cfg := policy()
 	cfg.CredentialScope = os.Getenv("LLMIO_TEST_CREDENTIAL_SCOPE")
-	cfg.UnlabeledCredentials = os.Getenv("LLMIO_TEST_UNLABELED_CREDENTIALS") == "1"
-	if names := os.Getenv("LLMIO_TEST_HEX_FIELDS"); names != "" {
-		cfg.HexCredentialFields = strings.Split(names, ",")
-	}
 	e := engineFor(t, cfg)
 	lines := bufio.NewScanner(file)
 	lines.Buffer(nil, 1<<20)
