@@ -61,7 +61,7 @@ test('GHCR builds both Linux architectures without target-platform execution', (
 test('PR, push and manual checks stay independent and run workflow validation before building', () => {
   assert.deepEqual(ci.permissions, { contents: 'read' })
   assert.ok(ci.concurrency.group.includes('github.event_name'))
-  for (const event of ['push', 'pull_request', 'workflow_dispatch']) assert.equal(ci.on[event], null)
+  for (const event of ['pull_request', 'workflow_dispatch']) assert.equal(ci.on[event], null)
   for (const name of ['test', 'web-tests']) {
     assert.ok(ci.jobs[name])
     assert.equal(ci.jobs[name].if, undefined)
@@ -70,6 +70,12 @@ test('PR, push and manual checks stay independent and run workflow validation be
   const check = steps.findIndex(s => s.run === 'make check-workflows')
   assert.ok(check >= 0 && check < steps.findIndex(s => s.run?.endsWith(' build')))
   assert.ok(!steps[check].if && !steps[check]['continue-on-error'])
+})
+
+test('push CI runs on all branches and excludes only stable release tags', () => {
+  assert.deepEqual(ci.on.push, {
+    'tags-ignore': ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-enoch.[0-9]+'],
+  })
 })
 
 test('only preflight-gated jobs may publish', () => {

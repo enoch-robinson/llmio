@@ -814,13 +814,15 @@ describe("额外请求体参数", () => {
     const form = await edit({})
     const field = form.getByLabelText("额外请求体参数")
     const submit = button("更新", form)
+    const error = "请输入有效的 JSON 对象，或留空以清除。"
     for (const draft of ['{"a":', "[]", "null", "false", "1", '"abc"']) {
       change(field, draft)
+      await waitFor(() => absent(form.queryByText(error)))
       await user.click(submit)
-      expect(update).not.toHaveBeenCalled()
-      expect(field).toHaveValue(draft)
+      expect(await form.findByText(error)).toBeVisible()
       expect(field).toBeInvalid()
-      expect(form.getByText("请输入有效的 JSON 对象，或留空以清除。")).toBeVisible()
+      expect(field).toHaveValue(draft)
+      expect(update).not.toHaveBeenCalled()
     }
     change(field, '{"a":[false,1]}')
     await expectUpdate(form, { extra_body: { a: [false, 1] } })
