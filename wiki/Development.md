@@ -9,6 +9,7 @@
 | Go | 使用 [go.mod](../go.mod) 的 `go` 版本。 |
 | Bun | 使用 [webui/package.json](../webui/package.json) 的 `packageManager` 指定版本。 |
 | Python 3 | `make test-tools` 的隐私评估测试使用 `python3` 标准库，无需额外安装 Python 包。 |
+| ShellCheck | `make check-workflows`、`make check-fast` 和全量 CI 需要 `shellcheck`。优先使用本机 `actionlint`；缺少时通过 `go run` 运行 v1.7.12，首次需下载 Go 模块。离线开发请预装两者。 |
 | SQLite | 不需要单独安装。项目使用纯 Go 驱动。 |
 
 ## 目录结构
@@ -94,6 +95,8 @@ bun run build
 
 | 命令 | 范围 |
 |---|---|
+| `make check-fast` | 格式、工作流和工具回归，不构建前端。 |
+| `make check-workflows` | Bun 校验 Action 版本、运行时版本和发布依赖，用模拟 `gh` 执行发布预检，再运行 ShellCheck、Actionlint。不访问真实发布目标。 |
 | `make check` | 前端 lint、类型检查和 Go vet。 |
 | `make test-tools` | 提交检查工具与隐私评估脚本的回归测试。 |
 | `make test` | 工具回归测试、Go 与前端单测。 |
@@ -186,7 +189,7 @@ GOFLAGS=-tags=devui LLMIO_DISCOVERY_AUTO=false python3 e2e/run_matrix.py --upstr
 
 本地 `make ci` 执行完整源码检查，结果索引在 `.artifacts/checks.jsonl`。[test.yml](../.github/workflows/test.yml) 在 push 与 PR 时并行运行 `web-tests` 与 `test`，覆盖：
 
-- `make test-tools` 工具回归测试。
+- `make check-workflows` 工作流检查和 `make test-tools` 工具回归测试。
 - 前端 lint。
 - 前端单测与覆盖率门禁。
 - 前端构建。
@@ -243,6 +246,6 @@ docs(protocol): describe max_tokens default
 - 提交前确认没有密钥、Token 或请求正文进入版本库。
 - 前端改动至少通过 `bun run build` 或 `bun run preview` 验证。
 - 后端改动通过 `go test -tags=devui ./...`。影响范围不明时执行 `make ci`。
-- 暂存前可用 `make check-plan` 只读预览检查范围，不运行测试，也不能替代正式检查。只暂存本次要提交的改动，核对 `git diff --cached` 后运行 `make commit-check`，只提交检查过的暂存树。提交、推送、发布分别授权。
+- 暂存前先用 `make check-plan` 只读预览，`make check-affected` 可按工作区改动执行检查，不能替代正式检查。只暂存本次要提交的改动，核对 `git diff --cached` 后运行 `make commit-check`，只提交检查过的暂存树。提交、推送、发布分别授权。
 - 从 `origin/main` 创建工作分支，向本 Fork 的 `main` 提 PR，等待 `test` 和 `web-tests` 通过。正式发布前另需 `main` 的 push 检查和完整 `make ci`，不能复用增量检查。
 - PR 描述包含背景、变更点、验证命令与前端截图（如有界面变化）。

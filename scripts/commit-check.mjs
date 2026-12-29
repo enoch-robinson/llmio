@@ -206,7 +206,7 @@ function workspace(preview) {
   }
   const files = plan.goTargets
   if (plan.full) {
-    console.log('全量：make test-tools、前端 test:coverage、Go make cover 及构建检查')
+    console.log('全量：make check-workflows、make test-tools、前端 test:coverage、Go make cover 及构建检查')
     for (const reason of new Set(plan.reasons)) console.log('原因：', JSON.stringify(reason))
   } else if (plan.needsSnapshot) {
     console.log('增量：', [

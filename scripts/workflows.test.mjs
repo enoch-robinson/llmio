@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8')
+const yaml = file => Bun.YAML.parse(read(file))
+const workflows = Object.fromEntries(readdirSync(new URL('../.github/workflows/', import.meta.url))
+  .filter(file => /\.ya?ml$/.test(file)).map(file => [file, yaml('.github/workflows/' + file)]))
+const gate = workflows['release-preflight.yml']
+const ci = workflows['test.yml']
+
+test('external actions are immutable and consistent across jobs and the web setup', () => {
+  const pins = new Map()
+  const steps = [...yaml('.github/actions/setup-web/action.yml').runs.steps]
+  for (const [file, workflow] of Object.entries(workflows)) {
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      if (job['runs-on']) assert.ok(job['timeout-minutes'] > 0, `${file}: ${name} needs a timeout`)
+      if (job.uses) steps.push(job)
+      steps.push(...job.steps ?? [])
+    }
+  }
+  for (const step of steps) {
+    if (!step.uses || step.uses.startsWith('./')) continue
+    assert.match(step.uses, /^[^@]+@[a-f0-9]{40}$/)
+    const [action, sha] = step.uses.split('@')
+    if (pins.has(action)) assert.equal(sha, pins.get(action), action)
+    pins.set(action, sha)
+    if (action === 'actions/checkout') assert.equal(step.with['persist-credentials'], false)
+    if (action === 'actions/setup-go') assert.equal(step.with['go-version-file'], 'go.mod')
+    if (action === 'oven-sh/setup-bun') assert.equal(step.with['bun-version-file'], 'webui/package.json')
+    if (action === 'goreleaser/goreleaser-action') assert.match(step.with.version, /^v\d+\.\d+\.\d+$/)
+  }
+})
+
+test('container and demo builds match the Go and Bun manifests', () => {
+  const go = read('go.mod').match(/^go (\S+)/m)[1]
+  const bun = JSON.parse(read('webui/package.json')).packageManager.match(/^bun@(\d+\.\d+\.\d+)$/)[1]
+  const docker = read('Dockerfile')
+  assert.equal(docker.match(/\bgolang:([^\s@]+)/)[1], go)
+  assert.equal(docker.match(/oven\/bun:([^\s@]+)/)[1], bun)
+  assert.ok(JSON.parse(read('vercel.json')).buildCommand.includes(`/bun-v${bun}/`))
+})
+
+test('PR, push and manual checks stay independent and run workflow validation before building', () => {
+  assert.deepEqual(ci.permissions, { contents: 'read' })
+  assert.ok(ci.concurrency.group.includes('github.event_name'))
+  for (const event of ['push', 'pull_request', 'workflow_dispatch']) assert.equal(ci.on[event], null)
+  for (const name of ['test', 'web-tests']) {
+    assert.ok(ci.jobs[name])
+    assert.equal(ci.jobs[name].if, undefined)
+  }
+  const steps = ci.jobs.test.steps
+  const check = steps.findIndex(s => s.run === 'make check-workflows')
+  assert.ok(check >= 0 && check < steps.findIndex(s => s.run?.endsWith(' build')))
+  assert.ok(!steps[check].if && !steps[check]['continue-on-error'])
+})
+
+test('only preflight-gated jobs may publish', () => {
+  const publishers = new Set(['cicd.yml:build-image', 'auth-helpers.yml:publish', 'releaser.yml:goreleaser'])
+  assert.deepEqual(gate.permissions, { actions: 'read', contents: 'read' })
+  for (const [file, workflow] of Object.entries(workflows)) {
+    assert.notEqual(workflow.permissions, 'write-all', file)
+    assert.ok(!Object.values(workflow.permissions).includes('write'), file)
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      assert.notEqual(job.permissions, 'write-all', name)
+      if (!Object.values(job.permissions ?? {}).includes('write')) continue
+      assert.ok(publishers.delete(`${file}:${name}`), file)
+      assert.equal(workflow.jobs.preflight.uses, './.github/workflows/release-preflight.yml')
+      assert.equal(job.needs, 'preflight')
+      assert.equal(job.if, undefined)
+      assert.equal(workflow.concurrency['cancel-in-progress'], false)
+    }
+  }
+  assert.equal(publishers.size, 0)
+  assert.equal(workflows['releaser.yml'].jobs.preflight.if, "github.ref_type == 'tag'")
+  assert.equal(workflows['auth-helpers.yml'].jobs.preflight.if, "github.ref == 'refs/heads/main'")
+})
+
+test('GHCR only promotes stable tags after verifying the built digest', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'image-tags-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { steps } = workflows['cicd.yml'].jobs['build-image']
+  const source = steps.find(step => step.id === 'source')
+  for (const [tag, stable] of [['v1.2.3', true], ['v1.2.3-enoch.4', true], ['v1.2.3-rc.1', false]]) {
+    const result = spawnSync('/bin/bash', ['-c', source.run], {
+      encoding: 'utf8', timeout: 2000,
+      env: { PATH: '/nonexistent', GITHUB_REPOSITORY: 'enoch-robinson/llmio', GITHUB_SHA: 'abc',
+        GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: tag, GITHUB_OUTPUT: join(dir, tag) },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(readFileSync(join(dir, tag), 'utf8').split('\n').includes(`stable=${stable}`), tag)
+  }
+  const promote = steps.find(step => step.run?.includes('promote latest'))
+  assert.equal(promote.if, "env.PUBLISH == 'true'")
+  assert.match(promote.run, /if \[\[ \$STABLE == true \]\]; then[^]*check "\$TAG"\s+promote latest\s+echo[^]*fi/)
+})
+
+const mock = `gh() {
+  case "$1" in
+    api) test "$2" = repos/enoch-robinson/llmio/commits/main || return 2; echo "$MAIN" ;;
+    run) [[ "$*" == *'--workflow test.yml --event push --branch main --commit abc --limit 1 '* ]] || return 2; echo "$RESULT" ;;
+    *) return 2 ;;
+  esac
+}`
+const main = { GITHUB_REF: 'refs/heads/main', GITHUB_REF_NAME: 'main', GITHUB_EVENT_NAME: 'workflow_dispatch' }
+for (const [scenario, overrides, allowed] of [
+  ['tested tag', {}, true], ['manual main', main, true], ['manual tag', { GITHUB_EVENT_NAME: 'workflow_dispatch' }, true],
+  ['foreign repository', { GITHUB_REPOSITORY: 'other/repo' }, false], ['deleted tag', { DELETED: 'true' }, false],
+  ['invalid version', { GITHUB_REF_NAME: 'v1.x.3' }, false], ['branch', { GITHUB_REF: 'refs/heads/topic' }, false],
+  ['superseded commit', { MAIN: 'def' }, false], ['no push run', { RESULT: '' }, false],
+  ['failed', { RESULT: 'failure' }, false], ['cancelled', { RESULT: 'cancelled' }, false], ['pending', { RESULT: 'null' }, false],
+]) {
+  test(`release preflight: ${scenario}`, () => {
+    const [step] = gate.jobs.verify.steps
+    const result = spawnSync('/bin/bash', ['-c', mock + '\n' + step.run], {
+      encoding: 'utf8', timeout: 2000,
+      env: { PATH: '/nonexistent', GITHUB_REPOSITORY: 'enoch-robinson/llmio', GITHUB_SHA: 'abc',
+        GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_REF_NAME: 'v1.2.3',
+        DELETED: 'false', MAIN: 'abc', RESULT: 'success', ...overrides },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, allowed ? 0 : 1, result.stderr + result.stdout)
+  })
+}

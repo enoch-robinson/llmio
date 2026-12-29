@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help doctor setup dev preview run webui build check check-plan check-affected commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
+.PHONY: help doctor setup dev preview run webui build check check-fast check-workflows check-plan check-affected commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
 
 ifeq ($(shell command -v bun 2>/dev/null),)
 export PATH := $(HOME)/.bun/bin:$(PATH)
@@ -8,7 +8,7 @@ endif
 help:
 	@echo 'Setup: make doctor | setup'
 	@echo 'Run:   make dev | preview | run | build'
-	@echo 'Check: make check | check-plan (read-only) | check-affected (working tree) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
+	@echo 'Check: make check-fast | check-workflows | check | check-plan (read-only) | check-affected (working tree) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
 
 doctor:
 	@go version
@@ -45,6 +45,13 @@ fmt-check:
 		while IFS= read -r -d '' file; do if [[ -f $$file ]]; then printf '%s\0' "$$file"; fi; done | \
 		xargs -0 gofmt -l) || exit 1; \
 	if test -n "$$files"; then echo "$$files"; exit 1; fi
+
+check-workflows:
+	bun test scripts/workflows.test.mjs
+	shellcheck scripts/*.sh
+	@if command -v actionlint >/dev/null 2>&1; then actionlint; else go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12; fi
+
+check-fast: fmt-check check-workflows test-tools
 
 # Fast local feedback. No frontend bundle, installation or source writes.
 check:

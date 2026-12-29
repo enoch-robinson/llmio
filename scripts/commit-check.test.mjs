@@ -112,8 +112,19 @@ test('local CI overlaps independent checks and requires both before building', t
     const rows = readFileSync(join(cwd, '.artifacts/checks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
     assert.equal(rows.find(row => row.check === 'web-tests')?.exit, Number(WEB_STATUS))
     assert.equal(rows.find(row => row.check === 'go-tests')?.exit, Number(GO_STATUS))
-    assert.equal(rows.length, ok ? 8 : 7)
+    assert.equal(rows[1].check, 'workflows')
+    assert.equal(rows.length, ok ? 9 : 8)
   }
+})
+
+test('workflow validation failures stop CI before tests or builds', t => {
+  const { cwd, options, tool } = fixture(t)
+  tool('make', 'if [ "$1" = check-workflows ]; then exit 7; fi')
+  tool('bun', 'exit 9')
+  const result = spawnSync('bash', [fileURLToPath(new URL('./ci.sh', script))], { ...options, timeout: 5000 })
+  assert.equal(result.status, 7)
+  const rows = readFileSync(join(cwd, '.artifacts/checks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.map(row => [row.check, row.exit]), [['format', 0], ['workflows', 7]])
 })
 
 test('import without process.argv[1] does not start a check', t => {
