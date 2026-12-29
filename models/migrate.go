@@ -103,10 +103,17 @@ func migrateSchema(db *gorm.DB, steps []migration) error {
 		case version < current:
 			from := version
 			if from == 0 {
-				if err := tx.Raw(`SELECT 1 + EXISTS (
-					SELECT 1 FROM pragma_table_xinfo('model_with_providers') WHERE name = 'cache_session_policy'
-				)`).Row().Scan(&from); err != nil {
+				var tiers int
+				if err := tx.Raw(`SELECT 1 + count(*) FILTER (WHERE name = 'cache_session_policy'),
+					count(*) FILTER (WHERE name IN ('tier_policy', 'fast_fallback'))
+					FROM pragma_table_xinfo('model_with_providers')`).Row().Scan(&from, &tiers); err != nil {
 					return fmt.Errorf("识别未标版本的 SQLite 结构: %w", err)
+				}
+				if from == 1 && tiers == 0 {
+					if err := tx.Exec(`ALTER TABLE model_with_providers ADD COLUMN tier_policy TEXT NOT NULL DEFAULT "";
+						ALTER TABLE model_with_providers ADD COLUMN fast_fallback NUMERIC NOT NULL DEFAULT false`).Error; err != nil {
+						return fmt.Errorf("升级 enoch.10 模型关联至 SQLite V1: %w", err)
+					}
 				}
 			}
 			if err := validateSchema(tx, credentials, steps[:from]); err != nil {

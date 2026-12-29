@@ -7,7 +7,8 @@
 支持迁移的版本用 SQLite `PRAGMA user_version` 记录结构版本，在切换 WAL 前完成迁移和校验。
 
 - 空库直接创建最新结构并标号，不逐个执行历史脚本。
-- 未标版本的非空库（`user_version = 0`）只按结构识别 V1（`a008398`）或 V2（`5696c45`）。V1 自动升级到 V2，为 `model_with_providers` 添加 `cache_session_policy`，已有关联默认值为 `passthrough`；V2 只标号，不重复加列。
+- 未标版本的非空库（`user_version = 0`）支持 `v0.10.4-enoch.10`、V1（`a008398`）和 V2（`5696c45`）。旧正式版的 `model_with_providers` 同时缺少档位和缓存三列时，先在事务内补 `tier_policy`（空字符串）和 `fast_fallback`（关闭），再按完整 V1 结构校验。不匹配则回滚，不能用来修复部分缺列的库。
+- V1 自动升级到 V2，为 `model_with_providers` 添加 `cache_session_policy`，已有关联默认值为 `passthrough`；V2 只标号，不重复加列。
 - 已标版本的库从记录的版本逐级升级。所有升级步骤、版本写入和最终结构校验在同一事务内完成，失败则回滚并停止启动。未知结构和高于程序支持范围的版本均拒绝启动。
 
 校验覆盖列名、类型、主键及 `AUTOINCREMENT`、可空性、默认值和索引（含顺序与唯一性），不扫描业务行，不要求列顺序一致。可选的订阅凭据表存在时校验并保留，不存在时仍在首次启用订阅时创建。
