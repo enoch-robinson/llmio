@@ -42,6 +42,12 @@
 
 ## 失败和响应的交接
 
+单次选路由 [attemptPhase.transition](../service/chat_decision.go) 判定允许的下一步。`preparingAttempt` 经 `sendRequest` 进入 `sendingAttempt`；同路自愈和 Fast 回退可再次发送，每次都要检查预算和策略。进入下列任一状态后，这次选路不能再接收动作：
+
+- `reselectRoute`：交还外层重选。`rejectLocal` 不扣换路预算，`retryChat` 只扣一次；新候选使用新的 `chatAttempt`。
+- `responseHandedOff`：仅发送阶段可交接响应体与取消函数。此时 handler 还不一定写出了首字节；后续取消、截断或计量失败都不能重新进入派发循环。
+- `attemptStopped`：返回失败，不再派发。非法转换不应用线路动作，也不扣重试预算。
+
 | 情况 | 决定与后果 |
 |---|---|
 | 本地 `bridge.Unsupported` | `rejectLocal + skipRoute`：仅跳过当前关联，不扣外层重试预算、不记全局熔断失败，也不覆盖上一次实发错误。 |

@@ -211,8 +211,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			log:          log,
 			subscription: provider.Type == consts.StyleChatGPT,
 		}
-		result := a.run(ctx, start, pool, reqMeta.Header)
-		switch result.route {
+		route, err := a.run(ctx, start, pool, reqMeta.Header)
+		switch route {
 		case skipRoute:
 			balancers.Skip(pool, id)
 		case removeRoute:
@@ -220,7 +220,10 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 		case reduceRoute:
 			pool.Reduce(id)
 		}
-		if result.next == forwardResponse {
+		if err != nil {
+			return nil, nil, 0, nil, err
+		}
+		if a.phase == responseHandedOff {
 			if !a.subscription {
 				pool.Success(id)
 			}
@@ -234,8 +237,8 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 			}
 			return a.res, &log, logID, a.cancel, nil
 		}
-		if err := a.advance(result); err != nil {
-			return nil, nil, 0, nil, err
+		if a.phase != reselectRoute {
+			return nil, nil, 0, nil, errInvalidChatTransition
 		}
 	}
 	return nil, nil, 0, nil, r.exhausted(ctx, log, nil)
@@ -273,6 +276,7 @@ type chatAttempt struct {
 	id           uint
 	link         models.ModelWithProvider
 	provider     models.Provider
+	phase        attemptPhase
 	subscription bool
 	translator   *bridge.Translator
 	log          models.ChatLog
@@ -324,11 +328,11 @@ func (a *chatAttempt) record(ctx context.Context, result chatResult) chatResult 
 	return result
 }
 
-func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.Balancer, source http.Header) chatResult {
+func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.Balancer, source http.Header) (routeAction, error) {
 	p, link := a.provider, a.link
 	if a.base != nil && a.base.HasRoutes() {
 		if err := a.prepareRoute(ctx, a.base, p.ID, a.id); err != nil {
-			return stopWith(err)
+			return a.advance(stopWith(err))
 		}
 	} else if a.restore != nil {
 		a.restore()
@@ -338,14 +342,14 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 	var client *http.Client
 	if a.subscription {
 		if !subscriptionAllowed(ctx, a.Model) {
-			return stopWith(chatgpt.ErrForbidden)
+			return a.advance(stopWith(chatgpt.ErrForbidden))
 		}
 		transport, boundAt, err := chatgpt.Default.BindForLog(p.ID, a.log.AuthKeyID, link.ProviderModel, a.log.Style == consts.StyleOpenAI, a.Stream)
 		if err != nil {
 			if a.meta.mixed {
-				return chatFailure{direct: err}.reject()
+				return a.advance(chatFailure{direct: err}.reject())
 			}
-			return stopWith(err)
+			return a.advance(stopWith(err))
 		}
 		a.log.CreatedAt = boundAt
 		client = &http.Client{Transport: transport}
@@ -355,7 +359,7 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 			var err error
 			model, err = providers.New(p.Type, p.Config, p.Proxy)
 			if err != nil {
-				return stopWith(err)
+				return a.advance(stopWith(err))
 			}
 		}
 		client = a.apiClient()
@@ -372,21 +376,25 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 	}
 	a.log.ProxyTime = time.Since(start)
 	headers := a.headers(source)
-	result := a.record(ctx, a.prepare())
+	result := a.prepare()
 	attemptCtx := ctx
-	if a.subscription && result.next == sendRequest {
-		attemptCtx = a.subscriptionContext(ctx, pool)
-	}
-	for result.next == sendRequest {
+	for {
+		first := a.phase == preparingAttempt
+		route, err := a.advance(a.record(ctx, result))
+		if err != nil || a.phase != sendingAttempt {
+			return route, err
+		}
+		if first && a.subscription {
+			attemptCtx = a.subscriptionContext(ctx, pool)
+		}
 		if a.fallback {
 			attemptCtx = a.notes.tierContext(attemptCtx, a.tier, true)
 		}
 		if err := a.checkBudget(ctx, a.subscription); err != nil {
-			return stopWith(err)
+			return a.advance(stopWith(err))
 		}
-		result = a.record(ctx, a.send(ctx, attemptCtx, model, headers, client))
+		result = a.send(ctx, attemptCtx, model, headers, client)
 	}
-	return result
 }
 
 func (a *chatAttempt) apiClient() *http.Client {

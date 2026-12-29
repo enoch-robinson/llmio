@@ -57,6 +57,12 @@ func TestRelayChatStreamOutcome(t *testing.T) {
 				io.WriteString(w, tc.tail)
 			})
 			setupModelDB(t, up.URL, 5, 3, "m-test", syntheticSQLite)
+			backup := relayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeFrame(w, done)
+			})
+			relayBackup(t, backup.URL, "backup", consts.StyleOpenAI, models.ModelWithProvider{ModelID: relayLink(t).ModelID, ProviderModel: "fallback"})
 			res, _ := relayRequest(t, relayStreamRequest)
 			body, err := io.ReadAll(res.Body)
 			requireNoError(t, err)

@@ -189,12 +189,12 @@ func TestBalanceChatMixedReplay(t *testing.T) {
 		{"partial output", "-1", stopChat},
 	} {
 		r := chatRequest{Before: &Before{}, meta: &ProvidersWithMeta{mixed: true}}
-		a := chatAttempt{chatRequest: &r}
+		a := chatAttempt{chatRequest: &r, phase: sendingAttempt}
 		h := http.Header{"Retry-After": {tc.retryAfter}}
 		result := a.rejectionDecision(http.StatusTooManyRequests, h, []byte(tc.body), nil)
-		err := a.advance(result)
-		if result.route != reduceRoute || result.next != tc.want || (err == nil) != (tc.want == retryChat) {
-			t.Fatalf("body=%s next=%d route=%d err=%v", tc.body, result.next, result.route, err)
+		route, err := a.advance(result)
+		if route != reduceRoute || result.next != tc.want || (err == nil) != (tc.want == retryChat) {
+			t.Fatalf("body=%s next=%d route=%d err=%v", tc.body, result.next, route, err)
 		}
 		if err == nil {
 			err = r.exhausted(t.Context(), a.log, nil)

@@ -143,6 +143,8 @@ func TestBalanceChatPoolWeights(t *testing.T) {
 	}{
 		{"healthy primary", route{1, 200, 1}, route{1, 200, 0}, "primary", ""},
 		{"fallback", route{1, 500, 1}, route{1, 200, 1}, "backup", ""},
+		{"ordinary 502", route{1, 502, 1}, route{1, 200, 1}, "backup", ""},
+		{"mixed 502", route{1, 502, 1}, route{1, 200, 0}, "", `{"error":"busy"}`},
 		{"both exhausted", route{1, 500, 1}, route{1, 500, 1}, "", ""},
 		{"no backup", route{1, 500, 1}, route{}, "", ""},
 		{"zero primary", route{0, 200, 0}, route{1, 200, 1}, "backup", ""},

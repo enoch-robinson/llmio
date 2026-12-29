@@ -34,10 +34,55 @@ const (
 	reduceRoute
 )
 
+type attemptPhase uint8
+
+const (
+	preparingAttempt attemptPhase = iota
+	sendingAttempt
+	reselectRoute
+	responseHandedOff
+	attemptStopped
+)
+
+var errInvalidChatTransition = errors.New("invalid chat attempt transition")
+
 type chatResult struct {
 	next  chatAction
 	route routeAction
 	chatFailure
+}
+
+func (phase attemptPhase) transition(result chatResult) (attemptPhase, error) {
+	if phase != preparingAttempt && phase != sendingAttempt {
+		return phase, errInvalidChatTransition
+	}
+	if result.route > reduceRoute {
+		return attemptStopped, errInvalidChatTransition
+	}
+	hasFailure := result.direct != nil || result.cause != nil
+	switch result.next {
+	case sendRequest:
+		if result.route == keepRoute {
+			return sendingAttempt, nil
+		}
+	case forwardResponse:
+		if phase == sendingAttempt && result.route == keepRoute && !hasFailure {
+			return responseHandedOff, nil
+		}
+	case rejectLocal:
+		if result.route == skipRoute && hasFailure {
+			return reselectRoute, nil
+		}
+	case retryChat:
+		if hasFailure && result.route != keepRoute {
+			return reselectRoute, nil
+		}
+	case stopChat:
+		if hasFailure {
+			return attemptStopped, nil
+		}
+	}
+	return attemptStopped, errInvalidChatTransition
 }
 
 // 跨尝试只保留错误归因。线路动作只应用一次，不能跟随错误进入下一轮。
@@ -70,7 +115,12 @@ func retryWithoutRoute(err error) chatResult {
 
 // 同路自愈和 Fast 回退在 run 内完成。重新选路时只对 retryChat 扣预算；
 // 本地拒绝不能覆盖之前实发的失败，也不能重置上一条线路的超时归因。
-func (a *chatAttempt) advance(result chatResult) error {
+func (a *chatAttempt) advance(result chatResult) (routeAction, error) {
+	phase, err := a.phase.transition(result)
+	a.phase = phase
+	if err != nil {
+		return keepRoute, err
+	}
 	failure := result.chatFailure
 	failure.subscription = a.subscription
 	switch result.next {
@@ -84,11 +134,11 @@ func (a *chatAttempt) advance(result chatResult) error {
 		a.retry++
 	case stopChat:
 		if failure.direct != nil {
-			return failure.direct
+			return result.route, failure.direct
 		}
-		return makeTerminalError(failure.cause.Error(), failure.relayFailure, true, a.plan == nil)
+		return result.route, makeTerminalError(failure.cause.Error(), failure.relayFailure, true, a.plan == nil)
 	}
-	return nil
+	return result.route, nil
 }
 
 func (r *chatRequest) exhausted(ctx context.Context, log models.ChatLog, popErr error) error {

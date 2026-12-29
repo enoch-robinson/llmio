@@ -60,6 +60,50 @@ func protectChat(t *testing.T, before *Before) {
 	requireNoError(t, before.Protect(t.Context(), e.Match(42, before.Model)))
 }
 
+func TestChatAttemptInvalidActions(t *testing.T) {
+	for _, result := range []chatResult{
+		{}, {next: forwardResponse}, {next: sendRequest, route: removeRoute},
+		{next: rejectLocal, route: keepRoute}, {next: retryChat}, {next: chatAction(255)},
+	} {
+		r := chatRequest{Before: &Before{}}
+		a := chatAttempt{chatRequest: &r}
+		route, err := a.advance(result)
+		if !errors.Is(err, errInvalidChatTransition) || route != keepRoute || a.phase != attemptStopped || r.retry != 0 {
+			t.Errorf("invalid action %d/%d: phase=%d route=%d retry=%d err=%v", result.next, result.route, a.phase, route, r.retry, err)
+		}
+	}
+}
+
+func TestChatAttemptTerminalActions(t *testing.T) {
+	failure := chatFailure{cause: io.ErrUnexpectedEOF}
+	for _, end := range []chatResult{
+		{next: forwardResponse}, failure.reject(), failure.retry(removeRoute), stopWith(context.Canceled),
+	} {
+		r := chatRequest{Before: &Before{}}
+		a := chatAttempt{chatRequest: &r}
+		for range 2 {
+			route, err := a.advance(chatResult{next: sendRequest})
+			requireNoError(t, err)
+			if route != keepRoute || a.phase != sendingAttempt || r.retry != 0 {
+				t.Fatal("same-route send changed route or retry budget")
+			}
+		}
+		if route, err := a.advance(end); route != end.route || (err != nil) != (end.next == stopChat) {
+			t.Fatalf("end=%d err=%v", end.next, err)
+		}
+		wantRetry := 0
+		if end.next == retryChat {
+			wantRetry = 1
+		}
+		terminal := a.phase
+		for _, late := range []chatResult{{next: sendRequest}, {next: forwardResponse}, failure.retry(reduceRoute), failure.reject(), stopWith(context.Canceled)} {
+			if route, err := a.advance(late); !errors.Is(err, errInvalidChatTransition) || route != keepRoute || r.retry != wantRetry || a.phase != terminal {
+				t.Fatalf("end=%d late=%d retry=%d err=%v", end.next, late.next, r.retry, err)
+			}
+		}
+	}
+}
+
 func TestBalanceChatMixedTransport(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -85,12 +129,12 @@ func TestBalanceChatMixedTransport(t *testing.T) {
 				plan.Attempts++ // Fast 派发和标准档预记各一次。
 			}
 			r := chatRequest{Before: &Before{plan: plan}, meta: &ProvidersWithMeta{mixed: true}}
-			a := chatAttempt{chatRequest: &r, subscription: tc.subscription, fallback: tc.fallback}
+			a := chatAttempt{chatRequest: &r, phase: sendingAttempt, subscription: tc.subscription, fallback: tc.fallback}
 			result := a.transportError(t.Context(), tc.err)
-			err := a.advance(result)
-			if result.next != tc.next || result.route != tc.route || plan.Attempts != tc.attempts ||
+			route, err := a.advance(result)
+			if result.next != tc.next || route != tc.route || plan.Attempts != tc.attempts ||
 				(err != nil) != (tc.next == stopChat) || (r.retry == 1) != (tc.next == retryChat) {
-				t.Fatalf("next=%d route=%d attempts=%d retry=%d err=%v", result.next, result.route, plan.Attempts, r.retry, err)
+				t.Fatalf("next=%d route=%d attempts=%d retry=%d err=%v", result.next, route, plan.Attempts, r.retry, err)
 			}
 			if tc.subscription && err == nil {
 				err = r.exhausted(t.Context(), a.log, nil)
