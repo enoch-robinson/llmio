@@ -155,6 +155,25 @@ func TestRecordLogDrainsPipeAfterProcesserReturns(t *testing.T) {
 	<-done
 }
 
+func TestRecordLogLateDeliveryFailure(t *testing.T) {
+	db := setupRecorderDB(t)
+	id := beginTestLog(t, models.ChatLog{Style: consts.StyleOpenAI})
+	pipe := NewLogPipe()
+	_, err := io.WriteString(pipe, "remaining bytes")
+	requireNoError(t, err)
+	pipe.CloseWithError(io.ErrClosedPipe)
+	parsed := func(context.Context, io.Reader, bool, time.Time, bool) (*models.ChatLog, *models.OutputUnion, error) {
+		return &models.ChatLog{Usage: models.Usage{TotalTokens: 17}}, nil, nil
+	}
+	RecordLog(t.Context(), time.Now(), pipe, parsed, id, Before{}, false, nil)
+	requireNoError(t, WaitForLogIdle(t.Context()))
+	var log models.ChatLog
+	requireNoError(t, db.First(&log, id).Error)
+	logEqual(t, "status", log.Status, consts.StatusError)
+	logEqual(t, "tokens", log.TotalTokens, 17)
+	logEqual(t, "delivery error", log.Error, "[response_stream] "+io.ErrClosedPipe.Error())
+}
+
 func TestBeginLogRegistersInflight(t *testing.T) {
 	setupRecorderDB(t)
 	id := beginTestLog(t, models.ChatLog{Name: "m"})

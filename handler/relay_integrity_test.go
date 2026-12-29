@@ -11,6 +11,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -29,6 +30,52 @@ func TestRelayStatus(t *testing.T) {
 			}
 			checkRelayResponse(t, status, "application/json", body, "", retry, status)
 			waitRelayLogs(t)
+		})
+	}
+}
+
+type failedDelivery struct {
+	gin.ResponseWriter
+	writes int
+}
+
+func (w *failedDelivery) Write([]byte) (int, error) {
+	w.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func TestRelayNonStreamDeliveryFailure(t *testing.T) {
+	for _, protected := range []bool{false, true} {
+		t.Run("protected="+strconv.FormatBool(protected), func(t *testing.T) {
+			up := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, largeCompletionBody(16))
+			})
+			if protected {
+				publish(t, setupPrivacy(t, up.URL))
+			} else {
+				setupModelDB(t, up.URL, 5, 3, "m-test", syntheticSQLite)
+				requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
+			}
+			c, _ := relayContext(gatewayContext(t.Context()), sampleChat)
+			client := &failedDelivery{ResponseWriter: c.Writer}
+			c.Writer = client
+			ChatCompletionsHandler(c)
+			waitRelayLogs(t)
+			checkCalls(t, "failed delivery", 1, up)
+			log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
+			if client.writes != 1 || log.Status != consts.StatusError || log.Retry != 0 || log.AuthKeyID != 42 || log.PromptTokens != 1 || log.CompletionTokens != 1 || log.TotalTokens != 2 {
+				t.Errorf("writes=%d status=%s retry=%d key=%d usage=%+v", client.writes, log.Status, log.Retry, log.AuthKeyID, log.Usage)
+			}
+			if protected {
+				waitPrivacyRelease(t)
+				if relayAudit(t, log.TraceID).Outcome == "ok" || log.ChatIO || log.Error != "[response_stream] protected response failed" {
+					t.Error("protected delivery failure not recorded safely")
+				}
+				checkNoRows(t, &models.ChatIO{})
+			} else if !strings.Contains(log.Error, io.ErrClosedPipe.Error()) {
+				t.Errorf("lost write error: %q", log.Error)
+			}
 		})
 	}
 }

@@ -409,14 +409,6 @@ func (w *logWriter) retryRows(rows []pendingLog) {
 	}
 }
 
-type logWriteMode uint8
-
-const (
-	writePreparedIO logWriteMode = iota
-	writePlainIO
-	writeBillingOnly
-)
-
 var (
 	errPackCommit       = errors.New("chat_io compression commit failed")
 	errLogTxUncertain   = errors.New("chat log transaction outcome uncertain")
@@ -461,7 +453,7 @@ func logTransaction(db *gorm.DB, write func(*gorm.DB) error) (err error) {
 // 失败时先回滚块表和计费行，再用同一份输入落库，不重新取请求正文。
 func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) error {
 	deferPack := deferPackHotPath.Load()
-	prepared := make([]*models.PreparedBodies, len(entries))
+	var prepared []*models.PreparedBodies
 	for i := range entries {
 		e := &entries[i]
 		if !e.ioStored || deferPack || len(e.input) == 0 {
@@ -472,20 +464,26 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 			slog.Warn("chat_io 预处理失败，改用未压缩输入", "log_id", e.log.ID, "error", err)
 			continue
 		}
+		if p == nil {
+			continue
+		}
+		if prepared == nil {
+			prepared = make([]*models.PreparedBodies, len(entries))
+		}
 		prepared[i] = p
 	}
 
-	mode := writePreparedIO
+	billingOnly := false
 	for attempt := 0; ; {
 		logs := make([]models.ChatLog, len(entries))
 		for i := range entries {
 			logs[i] = entries[i].log
 		}
-		if mode == writeBillingOnly {
+		if billingOnly {
 			logs[0].ChatIO = false
 		}
 		err := logTransaction(db.WithContext(ctx), func(tx *gorm.DB) error {
-			if err := tx.Create(&logs).Error; err != nil || mode == writeBillingOnly {
+			if err := tx.Create(&logs).Error; err != nil || billingOnly {
 				return err
 			}
 			var ios []models.ChatIO
@@ -502,7 +500,7 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 					Input:        models.BodyBytes(e.input),
 					SkipCompress: true, // 预处理已决定存储形式，禁止钩子在事务里重新压缩。
 				}
-				if mode == writePreparedIO && prepared[i] != nil {
+				if prepared != nil && prepared[i] != nil {
 					packed, err := prepared[i].Commit(ctx, tx)
 					prepared[i] = nil // 一次性计划，之后即使撞锁也不能复用。
 					if err != nil {
@@ -530,19 +528,18 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 		})
 		switch {
 		case err == nil:
-			if mode == writeBillingOnly {
+			if billingOnly {
 				slog.Warn("chat_io 约束冲突，已仅保存计量", "log_id", logs[0].ID)
 			}
 			return nil
 		case errors.Is(err, errLogTxUncertain), ctx != nil && ctx.Err() != nil:
 			return err
-		case err == errPackCommit && mode == writePreparedIO:
-			mode = writePlainIO
-			clear(prepared)
+		case err == errPackCommit && prepared != nil:
+			prepared = nil
 			slog.Warn("chat_io 压缩写入失败，改用未压缩输入", "entries", len(entries))
 			continue
-		case err == errDetailConstraint && len(entries) == 1 && mode != writeBillingOnly:
-			mode = writeBillingOnly
+		case err == errDetailConstraint && len(entries) == 1 && !billingOnly:
+			billingOnly = true
 			continue
 		case !IsBusyErr(err), attempt+1 >= logUpdateAttempts:
 			return err

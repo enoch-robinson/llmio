@@ -54,6 +54,27 @@ func checkFailedStream(t *testing.T, process Processer, body string, want models
 	}
 }
 
+func TestNonStreamUsageOnReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want int64
+	}{
+		{`{"usage":{"total_tokens":17}}`, 17},
+		{`{"usage":{"total_tokens":17},"choices":[`, 0},
+		{`{"usage":{"total_tokens":"invalid"}}`, 0},
+		{`{"choices":[]}`, 0},
+	} {
+		pipe := NewLogPipe()
+		_, err := io.WriteString(pipe, tc.body)
+		requireNoError(t, err)
+		pipe.CloseWithError(io.ErrUnexpectedEOF)
+		log, _, err := ProcesserOpenAI(t.Context(), pipe, false, time.Now(), true)
+		if err != io.ErrUnexpectedEOF || (tc.want == 0 && log != nil) || (tc.want != 0 && (log == nil || log.TotalTokens != tc.want)) {
+			t.Errorf("body=%s log=%+v err=%v", tc.body, log, err)
+		}
+	}
+}
+
 func TestChatStreamTransportFailureKeepsUsage(t *testing.T) {
 	db := setupRecorderDB(t)
 	for _, tail := range []string{"", "data: [DONE]\n\n"} {

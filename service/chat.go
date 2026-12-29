@@ -811,12 +811,11 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 不再有"先建 IO 行、再把 output 回填"那一步。
 	log, output, err := processer(ctx, reader, before.Stream, reqStart, ioLog)
 
-	// processer 可能提前返回：非流式只解析首行（pretty-print 的响应、或单行
-	// 超过 64 MB 被 Scanner 截断时）、流式遇到 error 帧时都会 break/return。
+	// 非流式达到记录上限，或流式遇到终帧、错误帧时，processer 可能提前返回。
 	// 它一停止读取，转发侧抄送进日志管道的字节就没人消费，攒满缓冲后 Write 阻塞。
 	// 因此在这里（落库之前）把剩余字节读完丢弃：日志写库不拖住正在传输的响应。
 	// 日志内容仍只包含 processer 已消费的部分，与之前一致。
-	if _, drainErr := io.Copy(io.Discard, reader); err == nil && before.Stream && inflight.Style == consts.StyleOpenAI {
+	if _, drainErr := io.Copy(io.Discard, reader); err == nil {
 		err = drainErr
 	}
 

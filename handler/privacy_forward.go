@@ -118,42 +118,36 @@ func (a *inspection) inspect(ctx context.Context, b *service.Before) error {
 func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Response, proc service.Processer, notes *service.BridgeNotes, start time.Time, id uint) {
 	b.Release()
 	b.Stream = b.Stream || isSSE(res.Header)
-	var pipe *service.LogPipe
-	var source io.ReadCloser
-	var out []byte
 	if b.Stream {
 		if !a.lease.grow(maxProtectedSSEFrame) {
 			service.FailProtected(id)
 			a.fail(c, privacy.Unavailable)
 			return
 		}
-		pipe = service.NewProtectedLogPipe()
-		source = pipe
-	} else {
-		r := &protectedReader{Reader: res.Body, lease: a.lease, remaining: 16 << 10}
-		raw, restored, err := a.plan.RestoreResponse(r)
-		if err != nil {
-			service.FailProtected(id)
-			a.fail(c, err)
-			return
-		}
-		source = io.NopCloser(bytes.NewReader(raw))
-		out = restored
-	}
-	a.lease.users.Add(1)
-	go recordProtected(a.lease, start, source, proc, id, *b, notes)
-	if pipe != nil {
+		pipe := service.NewProtectedLogPipe()
+		a.lease.users.Add(1)
+		go recordProtected(a.lease, start, pipe, proc, id, *b, notes, false)
 		streamHeaders(c, "no-store")
 		relayBody(c, res, pipe, true, a)
 		return
 	}
+	r := &protectedReader{Reader: res.Body, lease: a.lease, remaining: 16 << 10}
+	raw, restored, err := a.plan.RestoreResponse(r)
+	if err != nil {
+		service.FailProtected(id)
+		a.fail(c, err)
+		return
+	}
 	writeHeader(c, false, service.PrivateResponseHeaders(res.Header))
-	if _, err := c.Writer.Write(out); err == nil {
+	_, writeErr := c.Writer.Write(restored)
+	if writeErr == nil {
 		a.outcome = "ok"
 	}
+	a.lease.users.Add(1)
+	go recordProtected(a.lease, start, io.NopCloser(bytes.NewReader(raw)), proc, id, *b, notes, writeErr != nil)
 }
 
-func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes) {
+func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes, writeFailed bool) {
 	defer lease.release()
 	process := func(ctx context.Context, r io.Reader, stream bool, at time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
 		var sse *protectedSSEStream
@@ -162,6 +156,9 @@ func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, p
 			r = sse
 		}
 		info, _, err := proc(ctx, r, stream, at, false)
+		if writeFailed {
+			return info, nil, privacy.BadResponse
+		}
 		if sse != nil && info != nil {
 			info.Size = sse.size
 			if !sse.first.IsZero() {
