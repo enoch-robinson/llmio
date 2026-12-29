@@ -146,6 +146,8 @@ const pageTests = {
 
 function planChecks(changes) {
   const plan = select(changes)
+  plan.go = [...new Set(plan.go)]
+  plan.race = [...new Set(plan.race)]
   const related = new Set(plan.web)
   // This suite scans src/ via fs, outside Vitest's import graph.
   if (plan.web.length) related.add('src/lib/design-tokens.test.ts')
@@ -171,7 +173,7 @@ function commands(plan, packages) {
   const steps = []
   if (plan.race.length) steps.push(['go', 'test', '-race', '-tags=devui', ...packages])
   if (plan.full) return [...steps, ['make', 'ci']]
-  if (plan.docs) steps.push(['node', '--test', 'scripts/docs.test.mjs'])
+  if (plan.docs) steps.push(['bun', 'test', 'scripts/docs.test.mjs'])
   if (plan.go.length) {
     steps.push(['gofmt', '-l', ...plan.go],
       ['go', 'vet', '-tags=devui', ...packages], ['go', 'test', '-tags=devui', ...packages])
@@ -184,7 +186,7 @@ function commands(plan, packages) {
   return steps
 }
 
-function preview() {
+function workspace(preview) {
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean)
   const groups = [
     ['已暂存', diff('--cached')], ['未暂存', diff()],
@@ -192,14 +194,19 @@ function preview() {
   ]
   const changes = []
   for (const [label, entries] of groups) {
-    for (const entry of entries) console.log(label, entry.status, JSON.stringify(entry.path))
+    if (preview) for (const entry of entries) console.log(label, entry.status, JSON.stringify(entry.path))
     changes.push(...entries)
   }
   if (!changes.length) return console.log('无变更')
   const plan = planChecks(changes)
+  if (!preview) {
+    if (!plan.needsSnapshot) return console.log('仅普通文档，无受影响测试')
+    execute(plan)
+    return console.log('工作区检查通过；提交前仍需 make commit-check')
+  }
   const files = plan.goTargets
   if (plan.full) {
-    console.log('全量：make test-tools、前端 test:coverage、Go make cover 及构建检查')
+    console.log('全量：make check-workflows、make test-tools、前端 test:coverage、Go make cover 及构建检查')
     for (const reason of new Set(plan.reasons)) console.log('原因：', JSON.stringify(reason))
   } else if (plan.needsSnapshot) {
     console.log('增量：', [
@@ -239,6 +246,12 @@ function check() {
     }
   }
   verifySnapshot()
+  execute(plan)
+  verifySnapshot()
+  console.log('commit-check OK:', tree)
+}
+
+function execute(plan) {
   let packages = []
   if (plan.goTargets.length) {
     const format = '{{.Dir}}|{{.ImportPath}}|' +
@@ -256,14 +269,14 @@ function check() {
       run(cmd, ...args)
     }
   }
-  verifySnapshot()
-  console.log('commit-check OK:', tree)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (process.argv[2] === '--plan') preview()
-    else check()
+    const mode = process.argv[2]
+    if (mode === '--plan' || mode === '--affected') workspace(mode === '--plan')
+    else if (!mode) check()
+    else throw new Error('使用 --plan、--affected 或不传参数执行提交检查')
   } catch (err) {
     console.error(err.message)
     process.exitCode = 1

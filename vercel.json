@@ -1,5 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "go",
-  "buildCommand": "cd webui && npx --yes --package=\"$(node -p 'require(\"./package.json\").packageManager')\" -c 'bun install --frozen-lockfile --ignore-scripts && bun run build' && cd .. && CGO_ENABLED=0 go build -trimpath -o server ."
+  "buildCommand": "cd webui && tmp=$(mktemp -d) && curl -fsSL https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip -o \"$tmp/bun.zip\" && unzip -q \"$tmp/bun.zip\" -d \"$tmp\" && export PATH=\"$tmp/bun-linux-x64:$PATH\" && bun -e 'if (require(\"./package.json\").packageManager !== \"bun@\" + Bun.version) throw Error(\"Bun version mismatch\")' && bun install --frozen-lockfile --ignore-scripts && bun run --bun build && cd .. && CGO_ENABLED=0 go build -trimpath -o server ."
 }

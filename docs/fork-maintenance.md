@@ -59,6 +59,6 @@ gh workflow run cicd.yml -R enoch-robinson/llmio --ref main -f publish=false
 gh workflow run cicd.yml -R enoch-robinson/llmio --ref main -f publish=true
 ```
 
-正式发版时在通过测试的 `main` 顶端创建并单独推送新标签（如 `v0.10.4-enoch.10`），同时触发独立的 GitHub Release 流程。镜像保留版本标签和去掉 `v` 的别名。仅 `vX.Y.Z`、`vX.Y.Z-enoch.N` 和手动正式发布更新 `latest`，预发布版本不更新。不要移动旧标签或批量推送本地标签。
+三个发布工作流都先运行只读的 `release-preflight.yml`，核对仓库、来源、当前 `main` 和同一提交的 push 检查。手动重跑 GitHub Release 时选择原版本标签，而非分支；该标签仍须指向当前 `main`。正式发版时在通过测试的 `main` 顶端创建并单独推送新标签（如 `v0.10.4-enoch.10`），同时触发独立的 GitHub Release 流程。镜像保留版本标签和去掉 `v` 的别名。仅 `vX.Y.Z`、`vX.Y.Z-enoch.N` 和手动正式发布更新 `latest`，预发布版本不更新。不要移动旧标签或批量推送本地标签。
 
 推送后工作流核对 Linux amd64、arm64 的架构、源码提交和版本，再按摘要提升同一镜像索引，并比对 `latest`。检查运行摘要，记录部署所用的 `ghcr.io/enoch-robinson/llmio@sha256:…`，回滚时直接使用上一份已验证的摘要。仅看到候选标签不代表发布成功。

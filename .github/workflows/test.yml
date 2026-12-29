@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 # Both jobs run on every ref. cicd.yml requires the whole main push workflow
@@ -17,35 +17,43 @@ concurrency:
 jobs:
   web-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-web
       - name: 前端 lint
         working-directory: webui
-        run: bun run lint
+        run: bun run --bun lint
       - name: 前端单测 + 覆盖率门禁
         working-directory: webui
-        run: bun run test:coverage
+        run: bun run --bun test:coverage
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       LLMIO_REQUIRE_CORPUS: "1"
       GOFLAGS: -tags=nomsgpack
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
       - name: 格式检查
         run: make fmt-check
       - uses: ./.github/actions/setup-web
+      - name: 工作流、发布门禁与工具链契约
+        run: make check-workflows
       - name: 开发工具回归测试
         run: make test-tools
       - name: 类型检查及前端构建
         working-directory: webui
-        run: bun run build
+        run: bun run --bun build
       - name: go vet
         run: go vet ./...
       - name: Go 全量测试及覆盖率门禁

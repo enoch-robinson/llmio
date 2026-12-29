@@ -15,10 +15,11 @@ export default defineConfig({
     minWorkers: 1,
     maxWorkers: 2,
     environment: "jsdom",
+    server: { deps: { inline: ["zod"] } },
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.{test,spec}.{ts,tsx}"],
     coverage: {
-      provider: "v8",
+      provider: "istanbul",
       reporter: ["text", "json-summary"],
       // 页面能渲染不代表解析、筛选或计费正确，因此对这些逻辑要求分支全覆盖。
       // 页面按加载、空、错误和有数据等状态验证；lib/api/ 的公共请求和特殊契约由 api.test.ts 验证。

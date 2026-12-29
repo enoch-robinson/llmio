@@ -694,6 +694,7 @@ export default function AuthKeysPage() {
           keyModels={openCodeKey.Models}
           availableModels={openCode.data ?? { responses: [], chat: [] }}
           modelsLoading={openCode.loading}
+          modelsRefreshing={openCode.refreshing}
           modelsError={openCode.error}
           onRetryModels={openCode.retry}
         />

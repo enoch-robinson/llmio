@@ -378,7 +378,7 @@ chart styles are kept per source and per item in the browser, not on the server.
 
 [makefile](makefile) · [Local checks](docs/commit-check.md) · [Development and testing](wiki/Development.md) · [Branch and release procedures](docs/fork-maintenance.md)
 
-Use the Go version in [go.mod](go.mod), Node 22.12+ (22.x) and the Bun version in [webui/package.json](webui/package.json). Develop on short-lived branches from `origin/main` and open PRs against this fork’s `main` for integration and release. `master` only mirrors upstream.
+Use the Go version in [go.mod](go.mod) and the Bun version in [webui/package.json](webui/package.json). Develop on short-lived branches from `origin/main` and open PRs against this fork’s `main` for integration and release. `master` only mirrors upstream.
 
 ```bash
 git clone https://github.com/enoch-robinson/llmio.git
@@ -391,7 +391,7 @@ make dev
 - **Local:** <http://127.0.0.1:5173/>, loopback API `17070`, `.artifacts/dev.db`. `make preview` uses a disposable database (login `preview`). Neither mode needs `webui/dist`.
 - **Production:** `make build` embeds the UI. `make run` (`go run .`) needs `make webui` first. By default it opens the **real database** and listens on all interfaces. Set `TOKEN` and restrict access.
 - **Frontend:** Setup freezes `webui/bun.lock` and disables install scripts. Keep Radix layer and scroll lock overrides to avoid duplicate modal state. In `webui/` use `bun run test` (Vitest, not Bun’s runner) or `bun run test:coverage` ([thresholds](webui/vitest.config.ts)).
-- **Tests:** `make check` (lint, types, vet), `make test-tools` (Node and Python 3), `make test` (tools, Go and UI). Go only, no `dist`: `go test -tags=devui ./...`.
+- **Tests:** `make check` (lint, types, vet), `make test-tools` (Bun and Python 3), `make test` (tools, Go and UI). Go only, no `dist`: `go test -tags=devui ./...`.
 - **Checks:** `make check-plan` only previews scope. Review staged changes before `make commit-check`. Releases require fresh `make ci` results (`.artifacts/checks.jsonl`). Authorize commit, push and release separately.
 - **Acceptance:** [Bridge matrix](wiki/Development.md#协议互转端到端测试) defaults to a local stub without credentials; `--upstream opencode` consumes quota. [Storage checks](wiki/Development.md#其他验收脚本) verify compression and `auto_vacuum` on disk and measure write failures and delays during rebuilds. Use isolated copies only; `--leave` keeps a pre-rebuild instance for manual tests.
 - **[Push and PR checks](.github/workflows/test.yml):** frontend lint, coverage and build, `gofmt`, `go vet`, Go tests (≥70% coverage) and single-binary build.

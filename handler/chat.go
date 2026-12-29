@@ -519,15 +519,7 @@ func abortRelay(c *gin.Context) {
 }
 
 func writeHeader(c *gin.Context, stream bool, header http.Header) {
-	// 逐跳头只适用于上游连接，不应复制到下游。
-	for _, connection := range header.Values("Connection") {
-		for name := range strings.SplitSeq(connection, ",") {
-			header.Del(strings.TrimSpace(name))
-		}
-	}
-	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
-		header.Del(name)
-	}
+	service.StripHopByHopHeaders(header)
 	for k, values := range header {
 		for _, value := range values {
 			c.Writer.Header().Add(k, value)

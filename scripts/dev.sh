@@ -26,7 +26,7 @@ go build -tags=devui -o "$tmp/llmio" .
 "$tmp/llmio" >"$tmp/server.log" 2>&1 &
 api=$!
 echo "API 127.0.0.1:$LLMIO_SERVER_PORT · log: $tmp/server.log"
-(cd webui && exec node node_modules/vite/bin/vite.js) &
+(cd webui && exec bun node_modules/vite/bin/vite.js) &
 vite=$!
 result=0
 wait -n || result=$?

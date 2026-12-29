@@ -5,30 +5,27 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-auth-helpers
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-preflight.yml
   publish:
-    if: github.ref == 'refs/heads/main' && github.repository == 'enoch-robinson/llmio'
+    needs: preflight
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Require a successful push test on this main revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          result=$(gh run list -R "$GITHUB_REPOSITORY" --workflow test.yml --event push \
-            --branch main --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')
-          test "$result" = success
-
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false

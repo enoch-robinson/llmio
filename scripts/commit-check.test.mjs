@@ -62,7 +62,7 @@ function fixture(t) {
   const cwd = join(root, 'repo')
   mkdirSync(cwd)
   const env = { ...process.env, HOME: root, PATH: root + delimiter + process.env.PATH }
-  for (const key of Object.keys(env)) if (/^(GIT_|MAKEFLAGS|MAKELEVEL|MFLAGS|NODE_TEST_CONTEXT)/.test(key)) delete env[key]
+  for (const key of Object.keys(env)) if (/^(GIT_|MAKEFLAGS|MAKELEVEL|MFLAGS)/.test(key)) delete env[key]
   const options = { cwd, env, encoding: 'utf8' }
   const git = (...args) => execFileSync('git', args, options)
   const check = (...args) => spawnSync(process.execPath, [fileURLToPath(script), ...args], options)
@@ -77,7 +77,12 @@ function fixture(t) {
   }
   const web = (bin = 'bun') => {
     write('webui/package.json', '{"packageManager":"bun@1.5.0"}')
-    tool(bin, 'if [ "$1" = "--version" ]; then echo 1.5.0; fi')
+    env.TEST_BUN = process.execPath
+    tool(bin, `case "$1" in
+      --version) echo 1.5.0 ;;
+      run) exit 0 ;;
+      *) exec "$TEST_BUN" "$@" ;;
+    esac`)
   }
   const commit = () => git('-c', 'user.name=test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'fixture')
   git('init', '-q')
@@ -107,8 +112,19 @@ test('local CI overlaps independent checks and requires both before building', t
     const rows = readFileSync(join(cwd, '.artifacts/checks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
     assert.equal(rows.find(row => row.check === 'web-tests')?.exit, Number(WEB_STATUS))
     assert.equal(rows.find(row => row.check === 'go-tests')?.exit, Number(GO_STATUS))
-    assert.equal(rows.length, ok ? 8 : 7)
+    assert.equal(rows[1].check, 'workflows')
+    assert.equal(rows.length, ok ? 9 : 8)
   }
+})
+
+test('workflow validation failures stop CI before tests or builds', t => {
+  const { cwd, options, tool } = fixture(t)
+  tool('make', 'if [ "$1" = check-workflows ]; then exit 7; fi')
+  tool('bun', 'exit 9')
+  const result = spawnSync('bash', [fileURLToPath(new URL('./ci.sh', script))], { ...options, timeout: 5000 })
+  assert.equal(result.status, 7)
+  const rows = readFileSync(join(cwd, '.artifacts/checks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.map(row => [row.check, row.exit]), [['format', 0], ['workflows', 7]])
 })
 
 test('import without process.argv[1] does not start a check', t => {
@@ -148,7 +164,7 @@ for (const target of ['dev', 'preview']) {
       tool('go', 'cp "$HOME/api" "$4"')
       tool('api', `printf '%s\\n' "$0" "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > api.paths
 exec sleep 5`)
-      tool('node', `printf '%s\\n' "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > ../vite.paths
+      tool('bun', `printf '%s\\n' "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > ../vite.paths
 while [ ! -s ../api.paths ]; do sleep 0.01; done
 exit "$VITE_STATUS"`)
 
@@ -189,10 +205,10 @@ for (const file of toolTests) {
     const missing = make('test-tools')
     assert.notEqual(missing.status, 0)
     assert.ok((missing.stdout + missing.stderr).includes(file), file)
-    write(file, file.endsWith('.py') ? python('self.fail("python fixture")') : 'throw Error("node fixture")')
+    write(file, file.endsWith('.py') ? python('self.fail("python fixture")') : 'throw Error("bun fixture")')
     const failed = make('test-tools')
     assert.notEqual(failed.status, 0)
-    assert.match(failed.stdout + failed.stderr, file.endsWith('.py') ? /python fixture/ : /node fixture/)
+    assert.match(failed.stdout + failed.stderr, file.endsWith('.py') ? /python fixture/ : /bun fixture/)
     pass(file)
     const ok = make('test-tools')
     assert.equal(ok.status, 0, ok.stderr)
@@ -235,17 +251,17 @@ test('checked docs run only the documentation suite and require the staged Go de
   git('add', doc)
   write('notes.md')
   const plan = preview()
-  assert.match(plan, /node --test scripts\/docs\.test\.mjs/)
+  assert.match(plan, /bun test scripts\/docs\.test\.mjs/)
   assert.doesNotMatch(plan, /make ci|go test|bun run/)
   const ok = check()
   assert.equal(ok.status, 0, ok.stderr)
-  assert.match(ok.stdout, /\+ node --test scripts\/docs\.test\.mjs/)
+  assert.match(ok.stdout, /\+ bun test scripts\/docs\.test\.mjs/)
   assert.match(ok.stdout, /commit-check OK/)
   write(go, 'func TestRenamed(t *testing.T) {}\n')
   const dirty = check()
   assert.notEqual(dirty.status, 0)
   assert.match(dirty.stderr, /未暂存/)
-  assert.doesNotMatch(dirty.stdout, /\+ node --test|commit-check OK/)
+  assert.doesNotMatch(dirty.stdout, /\+ bun test|commit-check OK/)
   write(go, declaration)
   commit()
   tool('go', 'if [ "$1" = list ]; then echo "balancers|balancers|example_test.go|fmt"; fi')
@@ -261,7 +277,7 @@ test('checked docs run only the documentation suite and require the staged Go de
   git('add', doc)
   const both = check()
   assert.equal(both.status, 0, both.stderr)
-  assert.equal(both.stdout.match(/\+ node --test scripts\/docs\.test\.mjs/g)?.length, 1)
+  assert.equal(both.stdout.match(/\+ bun test scripts\/docs\.test\.mjs/g)?.length, 1)
   assert.match(both.stdout, /go test -tags=devui balancers/)
 })
 
@@ -301,6 +317,53 @@ test('check-plan previews staged, unstaged and new files without checks, content
   git('add', 'handler')
   rmSync(join(cwd, 'handler/chat.go'))
   assert.match(plan(), /go test -race.*\.\/\.\.\./)
+})
+
+test('working tree formatting skips deleted Go files but includes untracked files', t => {
+  const { cwd, git, write, commit, make, tool } = makeFixture(t)
+  write('old.go')
+  git('add', 'old.go')
+  commit()
+  rmSync(join(cwd, 'old.go'))
+  write('new file.go')
+  tool('gofmt', 'test "$#" = 2 && test "$2" = "new file.go"')
+  assert.equal(make('fmt-check').status, 0)
+  tool('gofmt', 'echo "new file.go"')
+  assert.notEqual(make('fmt-check').status, 0)
+})
+
+test('check-affected runs the working tree without staging or certifying it', t => {
+  const { cwd, git, write, tool, web, commit, make } = makeFixture(t)
+  const check = () => make('check-affected')
+  assert.match(check().stdout, /无变更/)
+  web()
+  write('a/a.go')
+  write('b/b.go')
+  git('add', 'a', 'b', 'webui')
+  commit()
+  write('a/a.go', 'staged')
+  git('add', 'a')
+  write('a/a.go', 'working')
+  write('b/b.go', 'unstaged')
+  write('webui/src/routes/demo.test.ts')
+  tool('go', 'if [ "$1" = list ]; then echo "a|a|a.go|fmt"; echo "b|b|b.go|fmt"; fi')
+  tool('gofmt', 'test "$(cat a/a.go)" = working')
+  const index = () => readFileSync(join(cwd, '.git/index'))
+  const before = index()
+  const result = check()
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /go test -tags=devui a b/)
+  assert.match(result.stdout, /vitest related.*demo.test.ts/)
+  assert.doesNotMatch(result.stdout, /commit-check OK/)
+  assert.deepEqual(index(), before)
+  tool('gofmt', 'echo b/b.go')
+  assert.notEqual(check().status, 0)
+  write('handler/chat.go')
+  write('makefile', readFileSync(new URL('../makefile', script), 'utf8').replace('bash scripts/ci.sh', 'exit 7'))
+  const failed = check()
+  assert.match(failed.stdout, /go test -race -tags=devui \.\/\.\.\.\n\+ make ci/)
+  assert.notEqual(failed.status, 0)
+  assert.deepEqual(index(), before)
 })
 
 test('split components and fixtures select their consumers, not the entire directory', t => {

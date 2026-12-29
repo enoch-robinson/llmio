@@ -4,7 +4,7 @@ import { deferNextInAct } from '@/test/async'
 import { apiRequest } from './api'
 import { usePrivacyCoverage, type Coverage } from './use-privacy-coverage'
 
-vi.mock('./api', () => ({ apiRequest: vi.fn() }))
+vi.mock('@/lib/api', () => ({ apiRequest: vi.fn() }))
 
 const request = vi.mocked(apiRequest)
 const coverage: Coverage = { total: 1, enforce: 1, observe: 0, conditional: 0, direct: false, shared: true }

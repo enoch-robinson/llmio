@@ -1,12 +1,17 @@
 package chatgpt
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/internal/planbridge"
+	"github.com/atopos31/llmio/internal/siwc"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -62,6 +67,56 @@ func TestCacheAffinity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCacheAffinityAcrossTurns(t *testing.T) {
+	m := connectedManager(t)
+	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
+		c.AccessToken = "rotated"
+		return c, nil
+	}
+	var session string
+	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
+		session = r.Header.Get("session_id")
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}, nil
+	})
+	const prefix = `{"prompt_cache_key":"thread","messages":[{"role":"user","content":[{"type":"text","text":"first","prompt_cache_breakpoint":{"mode":"explicit"}}]}`
+	const history = `,{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"text","text":"result","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":"next"}`
+	send := func(turn, policy string, protected bool, count int) string {
+		t.Helper()
+		tr, _, err := m.BindForLog(m.Status().ProviderID, 1, "visible", true, true)
+		checkErr(t, err)
+		raw := []byte(prefix + turn + `]}`)
+		body, _, _, err := planbridge.PrepareWithClientTier(raw, nil, "visible", true, "client")
+		checkErr(t, err)
+		var diag models.CacheDiagnostic
+		ctx := WithCacheOptions(t.Context(), raw, body, policy, protected, func(d models.CacheDiagnostic) { diag = d })
+		req := responseRequest(ctx, string(body))
+		req.Header.Set("session_id", "client")
+		res, err := tr.RoundTrip(req)
+		checkErr(t, err)
+		res.Body.Close()
+		if diag.ExplicitBreakpoints != count || diag.SessionHeaderApplied != (session != "") || session == "client" {
+			t.Fatalf("unexpected outbound cache state: %+v", diag)
+		}
+		return session
+	}
+	first := send("", "affinity", false, 1)
+	if first == "" || send(history, "affinity", false, 2) != first {
+		t.Fatal("history changed affinity")
+	}
+	checkErr(t, m.Refresh(t.Context()))
+	if send(history, "affinity", false, 2) != first {
+		t.Fatal("token refresh changed affinity")
+	}
+	if send(history, "passthrough", false, 2) != "" || send(history, "affinity", true, 2) != "" || send(history, "affinity", false, 2) != first {
+		t.Fatal("policy transition leaked or lost affinity")
+	}
+	checkErr(t, m.Disconnect(t.Context()))
+	connect(t, m)
+	if next := send("", "affinity", false, 1); next == "" || next == first {
+		t.Fatal("replacement grant reused prior affinity")
 	}
 }
 

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help doctor setup dev preview run webui build check check-plan commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
+.PHONY: help doctor setup dev preview run webui build check check-fast check-workflows check-plan check-affected commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
 
 ifeq ($(shell command -v bun 2>/dev/null),)
 export PATH := $(HOME)/.bun/bin:$(PATH)
@@ -8,12 +8,11 @@ endif
 help:
 	@echo 'Setup: make doctor | setup'
 	@echo 'Run:   make dev | preview | run | build'
-	@echo 'Check: make check | check-plan (read-only) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
+	@echo 'Check: make check-fast | check-workflows | check | check-plan (read-only) | check-affected (working tree) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
 
 doctor:
 	@go version
-	@node -e 'const [major, minor] = process.versions.node.split(".").map(Number); console.log("Node",process.version); if (major !== +require("fs").readFileSync(".node-version","utf8") || minor < 12) { console.error("Use Node 22.12+ (22.x)"); process.exit(1) }'
-	@cd webui && version=$$(bun --version) && echo bun $$version && test "bun@$$version" = "$$(node -p 'require("./package.json").packageManager')"
+	@bun -e 'const expected = require("./webui/package.json").packageManager; console.log("Bun", Bun.version); if ("bun@" + Bun.version !== expected) throw Error("Expected " + expected)'
 
 setup: doctor
 	go mod download
@@ -40,20 +39,30 @@ fmt:
 tidy:
 	go mod tidy
 
+fmt-check: SHELL := /bin/bash
 fmt-check:
-	@files=$$(git ls-files -z --cached --others --exclude-standard '*.go' | xargs -0 gofmt -l) || exit 1; \
+	@set -o pipefail; files=$$(git ls-files -z --cached --others --exclude-standard '*.go' | \
+		while IFS= read -r -d '' file; do if [[ -f $$file ]]; then printf '%s\0' "$$file"; fi; done | \
+		xargs -0 gofmt -l) || exit 1; \
 	if test -n "$$files"; then echo "$$files"; exit 1; fi
+
+check-workflows:
+	bun test scripts/workflows.test.mjs
+	shellcheck scripts/*.sh
+	@if command -v actionlint >/dev/null 2>&1; then actionlint; else go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12; fi
+
+check-fast: fmt-check check-workflows test-tools
 
 # Fast local feedback. No frontend bundle, installation or source writes.
 check:
 	cd webui && bun run lint && bun run typecheck
 	go vet -tags=devui ./...
 
-NODE_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
+BUN_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
 PYTHON_TOOL_TESTS := tools/privacy/test_evaluate.py e2e/test_run_matrix.py
 
-test-tools: $(NODE_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
-	node --test $(NODE_TOOL_TESTS)
+test-tools: $(BUN_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
+	bun test $(BUN_TOOL_TESTS)
 	python3 -B -m unittest $(PYTHON_TOOL_TESTS)
 
 test: test-tools
@@ -76,10 +85,13 @@ test-full: test-tools
 	LLMIO_REQUIRE_CORPUS=1 GOFLAGS=-tags=nomsgpack,devui $(MAKE) cover
 
 check-plan:
-	@node scripts/commit-check.mjs --plan
+	@bun scripts/commit-check.mjs --plan
+
+check-affected:
+	@bun scripts/commit-check.mjs --affected
 
 commit-check:
-	@node scripts/commit-check.mjs
+	@bun scripts/commit-check.mjs
 
 ci:
 	bash scripts/ci.sh

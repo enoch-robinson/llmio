@@ -25,6 +25,7 @@ check() {
   fi
 }
 check format make fmt-check
+check workflows make check-workflows
 check tools make test-tools
 check lint bun run --cwd webui lint
 check web-tests bun run --cwd webui test:coverage &

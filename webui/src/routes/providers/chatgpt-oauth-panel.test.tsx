@@ -9,7 +9,7 @@ import { chatgptStatus } from "@/test/routing-fixtures"
 import * as chatgpt from "./chatgpt-api"
 import { ChatGptOAuthPanel } from "./chatgpt-oauth-panel"
 
-vi.mock("./chatgpt-api")
+vi.mock("@/routes/providers/chatgpt-api")
 vi.mock("@/lib/utils", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/utils")>(),
   copyToClipboard: vi.fn(),
