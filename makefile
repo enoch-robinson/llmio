@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help doctor setup dev preview run webui build check check-plan commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
+.PHONY: help doctor setup dev preview run webui build check check-plan check-affected commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
 
 ifeq ($(shell command -v bun 2>/dev/null),)
 export PATH := $(HOME)/.bun/bin:$(PATH)
@@ -8,7 +8,7 @@ endif
 help:
 	@echo 'Setup: make doctor | setup'
 	@echo 'Run:   make dev | preview | run | build'
-	@echo 'Check: make check | check-plan (read-only) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
+	@echo 'Check: make check | check-plan (read-only) | check-affected (working tree) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
 
 doctor:
 	@go version
@@ -39,8 +39,11 @@ fmt:
 tidy:
 	go mod tidy
 
+fmt-check: SHELL := /bin/bash
 fmt-check:
-	@files=$$(git ls-files -z --cached --others --exclude-standard '*.go' | xargs -0 gofmt -l) || exit 1; \
+	@set -o pipefail; files=$$(git ls-files -z --cached --others --exclude-standard '*.go' | \
+		while IFS= read -r -d '' file; do if [[ -f $$file ]]; then printf '%s\0' "$$file"; fi; done | \
+		xargs -0 gofmt -l) || exit 1; \
 	if test -n "$$files"; then echo "$$files"; exit 1; fi
 
 # Fast local feedback. No frontend bundle, installation or source writes.
@@ -76,6 +79,9 @@ test-full: test-tools
 
 check-plan:
 	@bun scripts/commit-check.mjs --plan
+
+check-affected:
+	@bun scripts/commit-check.mjs --affected
 
 commit-check:
 	@bun scripts/commit-check.mjs
