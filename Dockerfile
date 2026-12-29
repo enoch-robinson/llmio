@@ -3,13 +3,13 @@
 # Build stage for the frontend
 # 前端产物与目标架构无关，固定跑在构建机原生平台，
 # 避免在 arm64 目标下经由 QEMU 模拟重复构建一遍
-FROM --platform=$BUILDPLATFORM node:22 AS frontend-build
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS frontend-build
 WORKDIR /app
 COPY webui/package.json webui/bun.lock ./
-RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
+RUN bun -e 'if (require("./package.json").packageManager !== "bun@" + Bun.version) throw Error("Bun version mismatch")'
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile --ignore-scripts
 COPY webui/ .
-RUN bun run build
+RUN bun run --bun build
 
 # Build stage for the backend
 # 同样跑在原生平台：Go 可直接交叉编译出目标架构的二进制，

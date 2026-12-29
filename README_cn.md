@@ -338,7 +338,7 @@ SQLite 删除行后把页放回空闲列表。`auto_vacuum=0` 时文件不会缩
 
 [makefile](makefile) · [本地提交检查](docs/commit-check.md) · [开发与测试](wiki/Development.md) · [分支、同步与发布流程](docs/fork-maintenance.md)
 
-使用 [go.mod](go.mod) 指定的 Go、Node 22.12+（22.x）和 [webui/package.json](webui/package.json) 指定的 Bun。从 `origin/main` 创建工作分支，通过 PR 合入本 Fork 的集成与发布主线 `main`。`master` 只镜像上游。
+使用 [go.mod](go.mod) 指定的 Go和 [webui/package.json](webui/package.json) 指定的 Bun。从 `origin/main` 创建工作分支，通过 PR 合入本 Fork 的集成与发布主线 `main`。`master` 只镜像上游。
 
 ```bash
 git clone https://github.com/enoch-robinson/llmio.git
@@ -351,7 +351,7 @@ make dev
 - **本地**：<http://127.0.0.1:5173/>，API 默认 `127.0.0.1:17070`，开发库 `.artifacts/dev.db`。`make preview` 改用一次性演示库（口令 `preview`，退出即删）。均无需 `webui/dist`。
 - **正式运行**：`make build` 内嵌管理台。`make run`（`go run .`）须先用 `make webui` 构建前端，默认打开**实际库**、监听所有网络接口。先设置 `TOKEN` 并限制访问。
 - **前端**：按 `webui/bun.lock` 冻结安装，禁用安装脚本。保留 Radix 弹层与滚动锁的单版本覆盖，避免关闭菜单后无法点击或滚动。在 `webui/` 用 `bun run test`（Vitest，非 Bun 内置测试器）或 `bun run test:coverage`（[覆盖率门禁](webui/vitest.config.ts)）。
-- **测试**：`make check`（lint、类型检查、vet）、`make test-tools`（Node、Python 3）、`make test`（工具和前后端单测）。无 `dist` 只测 Go：`go test -tags=devui ./...`。
+- **测试**：`make check`（lint、类型检查、vet）、`make test-tools`（Bun、Python 3）、`make test`（工具和前后端单测）。无 `dist` 只测 Go：`go test -tags=devui ./...`。
 - **检查**：`make check-plan` 只读预览，不代替检查。核对暂存差异后执行 `make commit-check`。发布前重跑全量 `make ci`（`.artifacts/checks.jsonl`）。提交、推送、发布分别授权。
 - **验收**：[协议矩阵](wiki/Development.md#协议互转端到端测试)默认用本地桩，无需凭据；`--upstream opencode` 消耗真实额度。[存储脚本](wiki/Development.md#其他验收脚本)核对压缩与 `auto_vacuum` 落盘，测重整期间写入失败与等待时间。只用隔离副本，`--leave` 保留未重整实例供手测。
 - **[Push 与 PR](.github/workflows/test.yml)**：并行检查前端 lint、覆盖率、构建和 Go 格式（`gofmt`）、`go vet`、全仓单测及覆盖率（≥70%）、单二进制构建。

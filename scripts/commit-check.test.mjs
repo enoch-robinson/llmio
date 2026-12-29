@@ -62,7 +62,7 @@ function fixture(t) {
   const cwd = join(root, 'repo')
   mkdirSync(cwd)
   const env = { ...process.env, HOME: root, PATH: root + delimiter + process.env.PATH }
-  for (const key of Object.keys(env)) if (/^(GIT_|MAKEFLAGS|MAKELEVEL|MFLAGS|NODE_TEST_CONTEXT)/.test(key)) delete env[key]
+  for (const key of Object.keys(env)) if (/^(GIT_|MAKEFLAGS|MAKELEVEL|MFLAGS)/.test(key)) delete env[key]
   const options = { cwd, env, encoding: 'utf8' }
   const git = (...args) => execFileSync('git', args, options)
   const check = (...args) => spawnSync(process.execPath, [fileURLToPath(script), ...args], options)
@@ -77,7 +77,12 @@ function fixture(t) {
   }
   const web = (bin = 'bun') => {
     write('webui/package.json', '{"packageManager":"bun@1.5.0"}')
-    tool(bin, 'if [ "$1" = "--version" ]; then echo 1.5.0; fi')
+    env.TEST_BUN = process.execPath
+    tool(bin, `case "$1" in
+      --version) echo 1.5.0 ;;
+      run) exit 0 ;;
+      *) exec "$TEST_BUN" "$@" ;;
+    esac`)
   }
   const commit = () => git('-c', 'user.name=test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'fixture')
   git('init', '-q')
@@ -148,7 +153,7 @@ for (const target of ['dev', 'preview']) {
       tool('go', 'cp "$HOME/api" "$4"')
       tool('api', `printf '%s\\n' "$0" "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > api.paths
 exec sleep 5`)
-      tool('node', `printf '%s\\n' "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > ../vite.paths
+      tool('bun', `printf '%s\\n' "$LLMIO_DB_PATH" "$LLMIO_QUOTA_CONFIG" > ../vite.paths
 while [ ! -s ../api.paths ]; do sleep 0.01; done
 exit "$VITE_STATUS"`)
 
@@ -189,10 +194,10 @@ for (const file of toolTests) {
     const missing = make('test-tools')
     assert.notEqual(missing.status, 0)
     assert.ok((missing.stdout + missing.stderr).includes(file), file)
-    write(file, file.endsWith('.py') ? python('self.fail("python fixture")') : 'throw Error("node fixture")')
+    write(file, file.endsWith('.py') ? python('self.fail("python fixture")') : 'throw Error("bun fixture")')
     const failed = make('test-tools')
     assert.notEqual(failed.status, 0)
-    assert.match(failed.stdout + failed.stderr, file.endsWith('.py') ? /python fixture/ : /node fixture/)
+    assert.match(failed.stdout + failed.stderr, file.endsWith('.py') ? /python fixture/ : /bun fixture/)
     pass(file)
     const ok = make('test-tools')
     assert.equal(ok.status, 0, ok.stderr)
@@ -235,17 +240,17 @@ test('checked docs run only the documentation suite and require the staged Go de
   git('add', doc)
   write('notes.md')
   const plan = preview()
-  assert.match(plan, /node --test scripts\/docs\.test\.mjs/)
+  assert.match(plan, /bun test scripts\/docs\.test\.mjs/)
   assert.doesNotMatch(plan, /make ci|go test|bun run/)
   const ok = check()
   assert.equal(ok.status, 0, ok.stderr)
-  assert.match(ok.stdout, /\+ node --test scripts\/docs\.test\.mjs/)
+  assert.match(ok.stdout, /\+ bun test scripts\/docs\.test\.mjs/)
   assert.match(ok.stdout, /commit-check OK/)
   write(go, 'func TestRenamed(t *testing.T) {}\n')
   const dirty = check()
   assert.notEqual(dirty.status, 0)
   assert.match(dirty.stderr, /未暂存/)
-  assert.doesNotMatch(dirty.stdout, /\+ node --test|commit-check OK/)
+  assert.doesNotMatch(dirty.stdout, /\+ bun test|commit-check OK/)
   write(go, declaration)
   commit()
   tool('go', 'if [ "$1" = list ]; then echo "balancers|balancers|example_test.go|fmt"; fi')
@@ -261,7 +266,7 @@ test('checked docs run only the documentation suite and require the staged Go de
   git('add', doc)
   const both = check()
   assert.equal(both.status, 0, both.stderr)
-  assert.equal(both.stdout.match(/\+ node --test scripts\/docs\.test\.mjs/g)?.length, 1)
+  assert.equal(both.stdout.match(/\+ bun test scripts\/docs\.test\.mjs/g)?.length, 1)
   assert.match(both.stdout, /go test -tags=devui balancers/)
 })
 

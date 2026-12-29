@@ -88,7 +88,7 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 ## 从源码构建
 
-按[环境要求](Development.md#环境要求)准备 Go、Node.js 和 Bun（后两者用于前端）。在仓库根目录执行：
+按[环境要求](Development.md#环境要求)准备 Go 和 Bun。在仓库根目录执行：
 
 ```bash
 make doctor

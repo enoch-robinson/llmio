@@ -2,7 +2,7 @@
 
 ## 暂存前预览
 
-在仓库根运行 `make check-plan`。它合并列出已暂存、未暂存和未跟踪（不含忽略项）的路径，说明选择范围、原因和预计执行的命令。同一文件有两种状态时分别显示。预览只用 Git、Make 和 Node，不写索引、不输出文件内容，不做提交检查，也不运行 Go、Bun 或测试。**预览不是通过记录。**
+在仓库根运行 `make check-plan`。它合并列出已暂存、未暂存和未跟踪（不含忽略项）的路径，说明选择范围、原因和预计执行的命令。同一文件有两种状态时分别显示。预览只用 Git、Make 和 Bun，不写索引、不输出文件内容，不做提交检查，也不运行 Go 或测试。**预览不是通过记录。**
 
 Go 包及反向依赖在正式检查时由 `go list` 解析。仅改测试文件时只查所在包；定位不到时转全量。前端列出传给 Vitest 的源码和显式测试，实际关联集由 Vitest 决定。部分暂存时，预览的合并范围不等于提交范围，正式检查仍要求工作区隔离。
 
@@ -20,8 +20,8 @@ make commit-check
 
 | 暂存内容 | 本地检查 |
 | --- | --- |
-| 仅普通 Markdown | 只查暂存差异，不启动 Go、Bun 或测试。`.impeccable.md` 是设计测试输入，走全量 |
-| `scripts/checked-docs.mjs` 列出的文档（含 Agent 入口和任务地图） | 运行 `node --test scripts/docs.test.mjs`，单改这些文档不需要 Go、Bun 或全量构建 |
+| 仅普通 Markdown | 只查暂存差异，不启动 Go 或测试。`.impeccable.md` 是设计测试输入，走全量 |
+| `scripts/checked-docs.mjs` 列出的文档（含 Agent 入口和任务地图） | 运行 `bun test scripts/docs.test.mjs`，单改这些文档不需要 Go 或全量构建 |
 | 普通 Go 包 | `gofmt -l`、`go vet`、`go test`；使用 `devui` 标签，通过 `go list` 追踪反向依赖和测试导入。仅改测试时 Go 只跑所在包；改动 `*_test.go` 还会检查文档中的具名测试示例 |
 | 普通前端 TS/TSX | 增量 lint、TypeScript 增量类型检查、Vitest `related`（含同名测试、映射测试、改动的测试和直接读取源码的 `design-tokens.test.ts`） |
 | 普通前后端混合 | 两组都跑 |
@@ -46,7 +46,7 @@ make commit-check
 
 `make test-tools` 要求以下四份测试全部存在并通过：
 
-- Node 内置测试器：`scripts/commit-check.test.mjs`、`scripts/docs.test.mjs`。
+- Bun 内置测试器：`scripts/commit-check.test.mjs`、`scripts/docs.test.mjs`。
 - Python 3 标准库 `unittest`：`tools/privacy/test_evaluate.py`、`e2e/test_run_matrix.py`。后者模拟子进程和 HTTP 请求，不启动服务或运行端到端矩阵。
 
 缺文件或测试失败都会阻断 `make test`、`make test-full`、`make ci` 和 Push / PR 的 `test` 作业。全量检查通过 `test-tools` 运行一次文档测试，本地 `make ci` 将这一步记为 `tools`。正式发布前仍运行 `make ci`。

@@ -5,7 +5,7 @@
 - 管理台：读 [前端规则](webui/AGENTS.md) 和[页面入口](webui/README.md)。开发环境与操作手册见 [Wiki](wiki/Home.md)。
 
 ## 构建、测试与开发命令
-- 首次开发：`make doctor` 检查 go.mod、Node 22.12+（22.x）与 webui/package.json 指定的 Bun；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
+- 首次开发：`make doctor` 检查 go.mod 与 webui/package.json 指定的 Bun；`make setup` 下载依赖。`make dev` 使用专用开发库，`make preview` 用一次性演示库。两者只监听本机。
 - `make build` 构建正式二进制。已有 `webui/dist` 才能 `make run`（`go run .`，默认打开实际库）。启动和检查不做 fmt、tidy 或 git add。
 - `make check-plan` 只读预览分流，不代替验证。开发中用 `go test -tags=devui ./handler -run '^TestModelProviderWeight$'` 这类定向命令，不依赖 dist；前端命令见[管理台验证](webui/README.md#验证)。工具与示例用 `make test-tools`。鉴权、隐私、流式改动补定向 `go test -race`，数据库改动查 [SQLite 启动与结构检查](docs/db-schema.md)。
 - 普通提交先核对暂存差异和敏感信息，在仓库根执行 `make commit-check`。仅提交检查过的暂存内容，不用 `git commit -a` 或路径参数。检查失败先解决，不能顺带暂存或清理他人的改动。分流、隔离和复用条件见 [本地检查](docs/commit-check.md)。

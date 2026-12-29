@@ -171,7 +171,7 @@ function commands(plan, packages) {
   const steps = []
   if (plan.race.length) steps.push(['go', 'test', '-race', '-tags=devui', ...packages])
   if (plan.full) return [...steps, ['make', 'ci']]
-  if (plan.docs) steps.push(['node', '--test', 'scripts/docs.test.mjs'])
+  if (plan.docs) steps.push(['bun', 'test', 'scripts/docs.test.mjs'])
   if (plan.go.length) {
     steps.push(['gofmt', '-l', ...plan.go],
       ['go', 'vet', '-tags=devui', ...packages], ['go', 'test', '-tags=devui', ...packages])

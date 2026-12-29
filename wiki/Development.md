@@ -7,7 +7,6 @@
 | 工具 | 版本 |
 |---|---|
 | Go | 使用 [go.mod](../go.mod) 的 `go` 版本。 |
-| Node.js | 22.12+（22.x，主版本见 [.node-version](../.node-version)）。 |
 | Bun | 使用 [webui/package.json](../webui/package.json) 的 `packageManager` 指定版本。 |
 | Python 3 | `make test-tools` 的隐私评估测试使用 `python3` 标准库，无需额外安装 Python 包。 |
 | SQLite | 不需要单独安装。项目使用纯 Go 驱动。 |

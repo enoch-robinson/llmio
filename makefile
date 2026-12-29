@@ -12,8 +12,7 @@ help:
 
 doctor:
 	@go version
-	@node -e 'const [major, minor] = process.versions.node.split(".").map(Number); console.log("Node",process.version); if (major !== +require("fs").readFileSync(".node-version","utf8") || minor < 12) { console.error("Use Node 22.12+ (22.x)"); process.exit(1) }'
-	@cd webui && version=$$(bun --version) && echo bun $$version && test "bun@$$version" = "$$(node -p 'require("./package.json").packageManager')"
+	@bun -e 'const expected = require("./webui/package.json").packageManager; console.log("Bun", Bun.version); if ("bun@" + Bun.version !== expected) throw Error("Expected " + expected)'
 
 setup: doctor
 	go mod download
@@ -49,11 +48,11 @@ check:
 	cd webui && bun run lint && bun run typecheck
 	go vet -tags=devui ./...
 
-NODE_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
+BUN_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
 PYTHON_TOOL_TESTS := tools/privacy/test_evaluate.py e2e/test_run_matrix.py
 
-test-tools: $(NODE_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
-	node --test $(NODE_TOOL_TESTS)
+test-tools: $(BUN_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
+	bun test $(BUN_TOOL_TESTS)
 	python3 -B -m unittest $(PYTHON_TOOL_TESTS)
 
 test: test-tools
@@ -76,10 +75,10 @@ test-full: test-tools
 	LLMIO_REQUIRE_CORPUS=1 GOFLAGS=-tags=nomsgpack,devui $(MAKE) cover
 
 check-plan:
-	@node scripts/commit-check.mjs --plan
+	@bun scripts/commit-check.mjs --plan
 
 commit-check:
-	@node scripts/commit-check.mjs
+	@bun scripts/commit-check.mjs
 
 ci:
 	bash scripts/ci.sh

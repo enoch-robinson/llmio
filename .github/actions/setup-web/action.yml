@@ -1,11 +1,8 @@
 name: Install webui
-description: Use the repository Node major and the exact packageManager in webui/package.json
+description: Install dependencies with the Bun version pinned in webui/package.json
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
-      with:
-        node-version-file: .node-version
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version-file: webui/package.json

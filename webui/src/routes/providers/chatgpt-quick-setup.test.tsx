@@ -8,7 +8,7 @@ import { setupChatgpt, type ChatgptStatus } from "./chatgpt-api";
 import { ChatgptQuickSetupDialog } from "./chatgpt-quick-setup";
 
 vi.mock("@/lib/api", () => ({ getAuthKeysList: vi.fn() }));
-vi.mock("./chatgpt-api", () => ({ setupChatgpt: vi.fn() }));
+vi.mock("@/routes/providers/chatgpt-api", () => ({ setupChatgpt: vi.fn() }));
 vi.mock("@/lib/utils", async (original) => ({
   ...await original<typeof import("@/lib/utils")>(),
   copyToClipboard: vi.fn(),

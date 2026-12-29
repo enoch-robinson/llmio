@@ -23,7 +23,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Build webui
         working-directory: ./webui
-        run: bun run build
+        run: bun run --bun build
       - name: Set up Go
         uses: actions/setup-go@v7
         with:

@@ -11,12 +11,12 @@ Go 后端，产出单个 URL。它不适用于生产——原因见文末。
 4. 环境变量（可选，见下一节）：`TOKEN`。
 5. Deploy。
 
-构建命令在 `vercel.json` 里。用 `npx` 启动 `webui/package.json` 的 `packageManager` 指定的 Bun，执行 `bun install --frozen-lockfile --ignore-scripts` 和 `bun run build`，最后回到仓库根目录构建 Go 服务。
+`vercel.json` 的构建命令使用 `curl` 和 `unzip` 将官方 Bun 1.5.0（Linux x64）下载并解压到临时目录。构建环境需要能访问 GitHub Releases。命令会先核对 Bun 版本与 `webui/package.json` 的 `packageManager` 是否一致，再在 `webui` 下执行 `bun install --frozen-lockfile --ignore-scripts` 和 `bun run --bun build`，最后回到仓库根目录构建 Go 服务。
 
 前端**必须先构建**：`main.go` 用 `//go:embed webui/dist` 把静态资源编进二进制，
 `dist` 不存在时 `go build` 直接失败。
 
-不要依赖构建镜像预装的包管理器版本。Vercel、Docker 和 CI 共用 `webui/bun.lock`，版本不兼容或清单与锁文件不一致时应停止构建。
+Vercel、Docker 和 CI 共用 `webui/bun.lock`。升级 Bun 时，同步更新 `webui/package.json`、`Dockerfile` 的前端镜像标签和 `vercel.json` 的下载地址。CI 直接从清单读取版本。版本或锁文件不匹配时构建会失败。
 
 ## 环境变量
 
