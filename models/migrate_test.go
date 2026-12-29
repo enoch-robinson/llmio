@@ -49,10 +49,14 @@ func TestMigrateKnownSchemas(t *testing.T) {
 		version, marked int
 		credentials     bool
 	}{
-		{1, 0, false}, {1, 1, true}, {2, 0, true}, {2, 2, false},
+		{0, 0, false}, {1, 0, false}, {1, 1, true}, {2, 0, true}, {2, 2, false},
 	} {
 		t.Run(fmt.Sprintf("v%d/marked%d", tc.version, tc.marked), func(t *testing.T) {
 			db := baselineDB(t)
+			if tc.version == 0 {
+				execFixture(t, db, "ALTER TABLE model_with_providers DROP COLUMN tier_policy")
+				execFixture(t, db, "ALTER TABLE model_with_providers DROP COLUMN fast_fallback")
+			}
 			policy := "passthrough"
 			if tc.version == 2 {
 				raw, err := migrationFiles.ReadFile("migrations/0002_cache_session_policy.sql")
@@ -76,6 +80,9 @@ func TestMigrateKnownSchemas(t *testing.T) {
 				mustDB(t, current.First(&route, 42).Error)
 				var log ChatLog
 				mustDB(t, current.First(&log, 7).Error)
+				if tc.version == 0 && (route.TierPolicy != "" || route.FastFallback) {
+					t.Fatal("enoch.10 upgrade changed tier behavior")
+				}
 				if route.ProviderModel != "existing" || route.CacheSessionPolicy != policy || log.Name != "previous" || current.Migrator().HasTable(&ChatGPTCredential{}) != tc.credentials {
 					t.Fatal("migration changed existing records or credential table")
 				}
@@ -87,6 +94,39 @@ func TestMigrateKnownSchemas(t *testing.T) {
 					}
 				}
 				closeTestDB(current)
+			}
+		})
+	}
+}
+
+func TestMigrateRejectsIncompleteLegacySchema(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		change  string
+	}{
+		{"missing only tier", 0, ""},
+		{"wrong version", 1, "ALTER TABLE model_with_providers DROP COLUMN fast_fallback"},
+		{"missing index", 0, "ALTER TABLE model_with_providers DROP COLUMN fast_fallback; DROP INDEX idx_configs_key"},
+		{"cache without tiers", 0, `ALTER TABLE model_with_providers DROP COLUMN fast_fallback; ALTER TABLE model_with_providers ADD COLUMN cache_session_policy TEXT NOT NULL DEFAULT "passthrough"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := baselineDB(t)
+			execFixture(t, db, "ALTER TABLE model_with_providers DROP COLUMN tier_policy")
+			if tc.change != "" {
+				execFixture(t, db, tc.change)
+			}
+			execFixture(t, db, fmt.Sprintf("PRAGMA user_version=%d", tc.version))
+			before, err := tableShape(db, "model_with_providers")
+			mustDB(t, err)
+			if prepareSchema(db) == nil {
+				t.Fatal("accepted incomplete database")
+			}
+			checkVersion(t, db, tc.version)
+			after, err := tableShape(db, "model_with_providers")
+			mustDB(t, err)
+			if !slices.Equal(before, after) {
+				t.Fatal("failed upgrade left partial columns")
 			}
 		})
 	}
