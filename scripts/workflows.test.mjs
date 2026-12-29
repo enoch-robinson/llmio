@@ -74,8 +74,9 @@ test('PR, push and manual checks stay independent and run workflow validation be
 
 test('push CI runs on all branches and excludes only stable release tags', () => {
   assert.deepEqual(ci.on.push, {
+    branches: ['**'],
     'tags-ignore': ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-enoch.[0-9]+'],
-  })
+  }, 'Tag filters require explicit branch coverage, including main and nested work branches')
 })
 
 test('only preflight-gated jobs may publish', () => {
