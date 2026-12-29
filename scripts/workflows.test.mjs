@@ -44,6 +44,20 @@ test('container and demo builds match the Go and Bun manifests', () => {
   assert.ok(JSON.parse(read('vercel.json')).buildCommand.includes(`/bun-v${bun}/`))
 })
 
+test('GHCR builds both Linux architectures without target-platform execution', () => {
+  const { steps } = workflows['cicd.yml'].jobs['build-image']
+  const build = steps.find(step => step.id === 'build')
+  assert.deepEqual(build.with.platforms.split(',').sort(), ['linux/amd64', 'linux/arm64'])
+  const docker = read('Dockerfile')
+  let stage = ''
+  for (const line of docker.split('\n')) {
+    if (/^\s*FROM\s/i.test(line)) stage = line
+    if (/^\s*RUN\s/i.test(line)) assert.match(stage, /--platform=\$BUILDPLATFORM\s/, line)
+  }
+  assert.match(docker, /CGO_ENABLED=0\s+GOOS=\$\{TARGETOS\}\s+GOARCH=\$\{TARGETARCH\}\s+go build/)
+  assert.ok(!steps.some(step => step.uses?.startsWith('docker/setup-qemu-action@')), 'unexpected QEMU setup')
+})
+
 test('PR, push and manual checks stay independent and run workflow validation before building', () => {
   assert.deepEqual(ci.permissions, { contents: 'read' })
   assert.ok(ci.concurrency.group.includes('github.event_name'))
