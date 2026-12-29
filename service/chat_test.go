@@ -74,6 +74,26 @@ func TestBuildUpstreamBodyDeletesSessionID(t *testing.T) {
 // Accept-Encoding 必须被剔除：Go Transport 只在自己协商该头时才透明解压响应。
 // 若透传客户端的 Accept-Encoding，上游返回的 gzip 字节会被记录进 ChatIO（乱码），
 // 且 usage 无法解析（token 统计为 0）。
+func TestBuildHeadersConnectionScope(t *testing.T) {
+	src := http.Header{
+		"Connection": {"keep-alive, X-Local", "x-override"},
+		"X-Local":    {"local"}, "X-Override": {"old"}, "Keep-Alive": {"timeout=5"},
+		"Proxy-Authorization": {"local"}, "X-Opencode-Session": {"session"},
+	}
+	h := BuildHeaders(src, true, map[string]string{"X-Override": "configured"}, true, HeaderVars{})
+	for _, name := range []string{"Connection", "X-Local", "Keep-Alive", "Proxy-Authorization"} {
+		if h.Get(name) != "" {
+			t.Errorf("forwarded hop-by-hop header %s", name)
+		}
+	}
+	if h.Get("X-Override") != "configured" || h.Get("X-Opencode-Session") != "session" || src.Get("X-Local") != "local" {
+		t.Fatal("lost upstream override, end-to-end session or original headers")
+	}
+	if BuildHeaders(src, false, nil, true, HeaderVars{}).Get("X-Opencode-Session") != "" {
+		t.Fatal("session forwarded without opt-in")
+	}
+}
+
 func TestBuildHeadersStripsAcceptEncoding(t *testing.T) {
 	src := http.Header{}
 	src.Set("Accept-Encoding", "gzip, deflate, br")

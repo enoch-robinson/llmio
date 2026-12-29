@@ -274,8 +274,21 @@ describe("OpenCode 配置对话框", () => {
     expect(retry).toHaveBeenCalledTimes(1)
   })
 
+  it("只在另一协议有获准模型时提示切换，不代替用户选择", async () => {
+    const user = userEvent.setup()
+    renderDialog({ availableModels: { responses: ["other-model"], chat: ["allowed-a", "other-model"] } })
+
+    expect(screen.getByText(/OpenCode 会自动发现模型/)).toBeVisible()
+    expect(screen.getByText(/可切换到 Chat Completions/)).toBeVisible()
+    expect(preview()).toContain("/discovery/responses/model/info")
+    await user.click(screen.getByRole("radio", { name: "Chat Completions" }))
+    expect(screen.queryByText(/可切换到/)).toBeNull()
+    expect(screen.getByRole("button", { name: "1 个模型" })).toBeVisible()
+    expect(preview()).toContain("/discovery/chat/model/info")
+  })
+
   it("空模型仍保留可复制的提供商片段", () => {
-    renderDialog({ availableModels: { responses: [], chat: [] } })
+    renderDialog({ availableModels: { responses: [], chat: ["other-model"] } })
 
     expect(screen.getByText("当前 Key 没有可用的逻辑模型。")).toBeInTheDocument()
     expect(preview()).toContain('"llmio-team-a":')

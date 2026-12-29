@@ -74,7 +74,11 @@ func (m *Manager) syncCatalog(ctx context.Context, manual bool) error {
 			Tiers      json.RawMessage `json:"supported_service_tiers"`
 		} `json:"models"`
 	}
-	err = json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&list)
+	const maxCatalogBytes = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxCatalogBytes+1))
+	if err == nil && len(raw) <= maxCatalogBytes {
+		err = json.Unmarshal(raw, &list)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a := m.data

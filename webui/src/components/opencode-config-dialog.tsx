@@ -40,6 +40,7 @@ type Props = {
   keyModels: string[] | null
   availableModels: OpenCodeModels
   modelsLoading?: boolean
+  modelsRefreshing?: boolean
   modelsError?: string | null
   onRetryModels?: () => void | Promise<void>
 }
@@ -66,6 +67,7 @@ export function OpenCodeConfigDialog({
   keyModels,
   availableModels,
   modelsLoading = false,
+  modelsRefreshing = false,
   modelsError,
   onRetryModels,
 }: Props) {
@@ -85,16 +87,18 @@ export function OpenCodeConfigDialog({
   const [modelsExpanded, setModelsExpanded] = useState(false)
 
   const mode = protocol === "responses" ? "responses" : "chat"
-  const protocolModels = availableModels[mode]
   const metadata = availableModels.metadata?.[mode]
-  const allowedModels = useMemo(
-    () => {
-      if (allowAll) return uniqueModels(protocolModels)
-      const available = new Set(protocolModels)
-      return uniqueModels(keyModels ?? []).filter(model => available.has(model))
-    },
-    [allowAll, keyModels, protocolModels]
-  )
+  const models = useMemo(() => {
+    const permitted = allowAll ? null : uniqueModels(keyModels ?? [])
+    function filterModels(list: string[]) {
+      if (!permitted) return uniqueModels(list)
+      const available = new Set(list)
+      return permitted.filter(model => available.has(model))
+    }
+    return { responses: filterModels(availableModels.responses), chat: filterModels(availableModels.chat) }
+  }, [allowAll, keyModels, availableModels])
+  const allowedModels = models[mode]
+  const otherMode = mode === "responses" ? "chat" : "responses"
 
   const { text, env, provider, error } = useMemo(() => {
     try {
@@ -131,7 +135,7 @@ export function OpenCodeConfigDialog({
   const nameInvalid = error === "invalid_name"
   const idInvalid = error === "invalid_id"
 
-  const showModelsLoadError = Boolean(modelsError) && allowedModels.length === 0
+  const showModelsLoadError = !modelsLoading && modelsError != null
 
   const handleNameChange = (value: string) => {
     setProviderName(value)
@@ -238,11 +242,25 @@ export function OpenCodeConfigDialog({
           </div>
 
           <div className="space-y-2">
-            <Label>{t("opencode.models_label")}</Label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label>{t("opencode.models_label")}</Label>
+              {onRetryModels && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={modelsLoading}
+                  onClick={() => void onRetryModels()}
+                >
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  {showModelsLoadError ? t("retry") : t("opencode.refresh_models")}
+                </Button>
+              )}
+            </div>
             <p className="text-xs text-muted-foreground">{t("opencode.models_hint")}</p>
             {modelsLoading ? (
               <p role="status" className="text-sm text-muted-foreground">
-                {t("opencode.models_loading")}
+                {modelsRefreshing ? t("opencode.models_refreshing") : t("opencode.models_loading")}
               </p>
             ) : showModelsLoadError ? (
               <div className="flex flex-col items-start gap-2 rounded-md border p-3">
@@ -250,21 +268,16 @@ export function OpenCodeConfigDialog({
                 {modelsError && (
                   <p className="reading break-all text-xs text-muted-foreground">{modelsError}</p>
                 )}
-                {onRetryModels && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="gap-1.5"
-                    onClick={() => void onRetryModels()}
-                  >
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
-                    {t("retry")}
-                  </Button>
-                )}
+
               </div>
             ) : allowedModels.length === 0 ? (
-              <p className="text-sm text-muted-foreground">{t("opencode.no_allowed_models")}</p>
+              <p className="text-sm text-muted-foreground">
+                {models[otherMode].length > 0
+                  ? t("opencode.switch_protocol", {
+                      protocol: otherMode === "chat" ? t("opencode.protocol_chat_completions") : t("opencode.protocol_responses"),
+                    })
+                  : t("opencode.no_allowed_models")}
+              </p>
             ) : (
               <Collapsible open={modelsExpanded} onOpenChange={setModelsExpanded}>
                 <CollapsibleTrigger asChild>

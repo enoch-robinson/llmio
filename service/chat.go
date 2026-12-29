@@ -863,10 +863,22 @@ func (r *logRecorder) get(id uint) (models.ChatLog, bool) {
 	return log, ok
 }
 
+func StripHopByHopHeaders(header http.Header) {
+	for _, connection := range header.Values("Connection") {
+		for name := range strings.SplitSeq(connection, ",") {
+			header.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		header.Del(name)
+	}
+}
+
 func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]string, stream bool, vars HeaderVars) http.Header {
 	header := http.Header{}
-	if withHeader {
+	if withHeader && source != nil {
 		header = source.Clone()
+		StripHopByHopHeaders(header)
 	}
 
 	if stream {

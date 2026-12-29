@@ -784,6 +784,31 @@ describe("密钥页 · OpenCode 配置", () => {
     expect(mocked.getOpenCodeModels).toHaveBeenLastCalledWith(7)
   })
 
+  it("刷新模型失败后可重试，保留协议、草稿和展开状态", async () => {
+    const { user, dialog } = await openConfig()
+    const view = within(dialog)
+    await user.click(view.getByRole("radio", { name: "Chat Completions" }))
+    await user.type(view.getByLabelText("提供商名称"), "-draft")
+    await user.click(view.getByRole("button", { name: "2 个模型" }))
+    const snippet = dialog.querySelector("pre")?.textContent
+    const pending = deferNextInAct(mocked.getOpenCodeModels)
+    await user.click(view.getByRole("button", { name: "刷新模型列表" }))
+    expect(view.getByRole("button", { name: "刷新模型列表" })).toBeDisabled()
+    expect(view.getByRole("status")).toHaveTextContent("正在刷新模型列表")
+    expect(view.queryByText(/没有可用/)).toBeNull()
+    expect(view.getByRole("button", { name: /复制提供商片段/ })).toBeEnabled()
+
+    await pending.reject(new Error(""))
+    expect(view.getByText("模型列表加载失败")).toBeVisible()
+    expect(view.queryByText(/没有可用/)).toBeNull()
+    mocked.getOpenCodeModels.mockResolvedValueOnce({ responses: [], chat: ["new-chat"] })
+    await user.click(view.getByRole("button", { name: /重试/ }))
+    expect(await view.findByText("new-chat")).toBeVisible()
+    expect(view.getByLabelText("提供商名称")).toHaveValue("team-a-draft")
+    expect(dialog.querySelector("pre")?.textContent).toBe(snippet)
+    expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(3)
+  })
+
   it("在途的旧 Key 结果晚到时不会覆盖当前对话框", async () => {
     mocked.getAuthKeys.mockResolvedValue(
       page([key({ ID: 7, Name: "team-a" }), key({ ID: 8, Name: "team-b" })])

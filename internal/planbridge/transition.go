@@ -60,7 +60,7 @@ const (
 	terminalFailed
 )
 
-func hasUsageCounters(raw json.RawMessage) bool {
+func hasUsageCounters(raw json.RawMessage, allowCacheOnly bool) bool {
 	var counters struct {
 		Input  *int64 `json:"input_tokens"`
 		Output *int64 `json:"output_tokens"`
@@ -78,7 +78,15 @@ func hasUsageCounters(raw json.RawMessage) bool {
 			seen = true // Explicit zero is a valid counter.
 		}
 	}
-	return seen
+	if seen || !allowCacheOnly {
+		return seen
+	}
+	u := decodeUsage(raw)
+	if u == nil || u.InputTokensDetails == nil {
+		return false
+	}
+	d := u.InputTokensDetails
+	return d.CachedTokens != nil || d.CacheWriteTokens != nil || d.CacheWriteTokensDetails != nil
 }
 
 // terminal 只描述上游事件。回调、输出模式和完成时机由 adapter 处理。
@@ -103,11 +111,13 @@ func (ev *eventHeader) classify(name string, err error) terminal {
 	if !rawPresent(rawUsage) {
 		rawUsage = ev.Usage
 	}
-	if !hasUsageCounters(rawUsage) {
-		rawUsage = nil
-	}
 	hasResult := r.Status == "completed" || r.Status == "incomplete" ||
-		r.Status == "" && (r.Output.array || rawUsage != nil || r.Details.Reason != "")
+		r.Status == "" && (r.Output.array || r.Details.Reason != "")
+	if !hasUsageCounters(rawUsage, failed || hasResult) {
+		rawUsage = nil
+	} else if r.Status == "" {
+		hasResult = true
+	}
 	if !failed && (!valid || !hasResult) {
 		return terminal{kind: invalidTerminal}
 	}
