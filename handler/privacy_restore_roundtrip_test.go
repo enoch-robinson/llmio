@@ -76,6 +76,9 @@ func TestPrivacyGateway(t *testing.T) {
 				for chunk := range strings.SplitAfterSeq(content, privacy.Prefix) {
 					writeFrame(w, fmt.Sprintf("data: "+provider.delta+"\n\n", chunk))
 				}
+				if provider.style == consts.StyleOpenAI {
+					writeFrame(w, "data: [DONE]\n\n")
+				}
 			})
 			cfg := setupPrivacyScope(t, up.URL, "expanded", syntheticSQLite)
 			requireNoError(t, models.DB.Model(&models.Provider{}).Where("type = ?", consts.StyleOpenAI).Update("type", provider.style).Error)

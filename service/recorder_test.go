@@ -1,9 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,6 +78,58 @@ func TestFinishLogWritesTerminalRowAndIO(t *testing.T) {
 	}
 	if _, ok := theRecorder.get(log.ID); ok {
 		t.Error("FinishLog 之后仍在途")
+	}
+}
+
+func TestFinishLogDegradesOnlyRejectedIO(t *testing.T) {
+	db := setupRecorderDB(t)
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(previous)
+	requireNoError(t, db.Exec(`CREATE TRIGGER reject_io BEFORE INSERT ON chat_ios
+		BEGIN SELECT RAISE(ABORT, 'private-detail'); END`).Error)
+	log := models.ChatLog{Status: consts.StatusSuccess, ChatIO: true, Usage: models.Usage{TotalTokens: 37}}
+	log.ID = beginTestLog(t, log)
+	requireNoError(t, FinishLog(t.Context(), log, true, []byte("private-input"), &models.OutputUnion{OfString: "private-output"}))
+	if !strings.Contains(buf.String(), "已仅保存计量") || strings.Contains(buf.String(), "private-") {
+		t.Fatal("missing or unsafe degradation warning")
+	}
+	buf.Reset()
+	log.TotalTokens = 99
+	if err := FinishLog(t.Context(), log, true, nil, nil); err == nil {
+		t.Fatal("duplicate log ID accepted")
+	}
+	var got models.ChatLog
+	requireNoError(t, db.First(&got, log.ID).Error)
+	logEqual(t, "tokens", got.TotalTokens, 37)
+	logEqual(t, "IO", got.ChatIO, false)
+	if strings.Contains(buf.String(), "已仅保存计量") {
+		t.Fatal("duplicate reported as degraded")
+	}
+}
+
+func TestFinishLogRejectsNonDetailFailures(t *testing.T) {
+	for name, stmt := range map[string]string{
+		"schema": "DROP TABLE chat_ios",
+		"billing": `CREATE TRIGGER reject_bill BEFORE INSERT ON chat_logs
+			WHEN NEW.chat_io = 1 BEGIN SELECT RAISE(ABORT, 'billing rejected'); END`,
+		"fallback": `CREATE TRIGGER reject_io BEFORE INSERT ON chat_ios BEGIN SELECT RAISE(ABORT, 'rejected'); END;
+			CREATE TRIGGER reject_fallback BEFORE INSERT ON chat_logs WHEN NEW.chat_io = 0 BEGIN SELECT RAISE(ABORT, 'rejected'); END`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setupRecorderDB(t)
+			requireNoError(t, db.Exec(stmt).Error)
+			log := models.ChatLog{ChatIO: true, Status: consts.StatusSuccess}
+			log.ID = beginTestLog(t, log)
+			if err := FinishLog(t.Context(), log, true, nil, nil); err == nil {
+				t.Fatal("write failure hidden")
+			}
+			var count int64
+			requireNoError(t, db.Model(&models.ChatLog{}).Count(&count).Error)
+			logEqual(t, "bills", count, 0)
+			logEqual(t, "running", RunningLogCount(), 0)
+		})
 	}
 }
 

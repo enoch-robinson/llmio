@@ -71,6 +71,7 @@ OpenCode 那类上游把这条路堵死了一半：
 | `tool_choice:"required"` | `{type:any}` | |
 | `tool_choice:"none"` | **丢掉 `tools`** | Anthropic 没有"禁用工具"这一档；不传 tools 等价于此 |
 | `tool_choice:{type:function,function:{name}}` | `{type:tool,name}` | |
+| `parallel_tool_calls:false` | `tool_choice.disable_parallel_tool_use:true` | 仅在保留工具时设置。未指定 `tool_choice` 时补 `type:auto`，否则保留上面的选择和函数名。`none` 或无工具时不补；省略 `parallel_tool_calls` 或传 `true` 时不改写。流式与非流式相同 |
 | `response_format:{type:text}` | （丢） | 与默认行为一致 |
 | `response_format` 的 `json_object` 或 `json_schema` | `output_config.format` | 前者合成对象 Schema，后者搬运原 Schema；记 `translated_output_format` |
 | `n>1` | **拒绝** | 见原则 2 |

@@ -47,6 +47,7 @@
 | 本地 `bridge.Unsupported` | `rejectLocal + skipRoute`：仅跳过当前关联，不扣外层重试预算、不记全局熔断失败，也不覆盖上一次实发错误。 |
 | 混合池出现含糊的 429 | `stopChat + reduceRoute`：可以降权，禁止重放。混合属性在请求级过滤前确定。[replay](../internal/replay/replay.go) 只判断未连接或明确拒绝的证据，`transportError` / `rejectionDecision` 决定下一步。 |
 | 取消、超时或策略撤销 | `checkBudget`、`MarkStage` 与 `canceledChat` 区分调用方取消、上游等待和撤销。流已提交时由 `relayBody` 中断传输，不能改发另一条响应或补成功终帧。 |
+| Chat Completions 流式记录 | `finish_reason` 仅结束候选，仍可跟随用量帧。`[DONE]` 确认整条响应流结束，不要求先出现 `finish_reason`。缺少 `[DONE]` 的正常 EOF 也记为 `response_stream` 错误；已知用量保留。传输失败优先于结束标记。记录路径不改写已交付内容、不触发重放，普通线路的调度健康反馈仍在交付响应时发生。 |
 | 订阅返回 HTTP 200 | 流式和非流式都消费 SSE。[eventHeader.classify](../internal/planbridge/transition.go) 判定终态，成功还须通过对应模式的解码。线路健康由订阅回调更新，不能收到响应头就记成功。 |
 
 **终态与输出字段分开处理。** `response.incomplete` 有有效的 `max_output_tokens` 原因时，两种 Chat 输出均返回 `length`，即使省略 `response.status`。若重复的嵌套 `incomplete_details` 最后为 `null`，观察器仍能看到先前的原因，客户端则保留 `stop`。这条差异由 [TestAdaptRepeatedTerminalMetadata](../internal/planbridge/transition_test.go) 明确约束。

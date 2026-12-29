@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"runtime"
@@ -94,6 +95,97 @@ func TestLogWriterPersistsEveryEnqueuedLog(t *testing.T) {
 	requireNoError(t, db.Raw("SELECT COUNT(*), COUNT(*) - COUNT(DISTINCT id) FROM chat_logs").Row().Scan(&count, &dup))
 	logEqual(t, "落库条数", count, n)
 	logEqual(t, "重复 ID", dup, 0)
+}
+
+func TestLogWriterKeepsUsageOnIOConstraint(t *testing.T) {
+	db := setupRecorderDB(t)
+	requireNoError(t, db.AutoMigrate(&models.AuthKey{}))
+	requireNoError(t, db.Exec(`CREATE TRIGGER reject_detail BEFORE INSERT ON chat_ios
+		WHEN NEW.log_id = 2 BEGIN SELECT RAISE(ABORT, 'database is locked'); END`).Error)
+	var rows []pendingLog
+	for i, tokens := range []int64{11, 37, 5} {
+		log := models.ChatLog{AuthKeyID: 7, Status: consts.StatusSuccess, CreatedAt: time.Now(),
+			ChatIO: i != 2, Usage: models.Usage{PromptTokens: tokens, TotalTokens: tokens}}
+		log.ID = beginTestLog(t, log)
+		rows = append(rows, billingLog(log, log.ChatIO, nil, &models.OutputUnion{OfString: "ok"}))
+	}
+	theLogWriter.pending.Add(int64(len(rows)))
+	theLogWriter.writeBatch(rows)
+	requireNoError(t, FlushLogWriter(t.Context()))
+	stats, truncated, err := ComputeStats(t.Context(), StatsFilter{KeyIDs: []uint{7}})
+	requireNoError(t, err)
+	logEqual(t, "truncated", truncated, false)
+	logEqual(t, "tokens", stats.KPI.TotalTokens, 53)
+	logEqual(t, "lost", LogWriteFailures(), 0)
+	logEqual(t, "running", RunningLogCount(), 0)
+	var logs []models.ChatLog
+	requireNoError(t, db.Order("id").Find(&logs).Error)
+	logEqual(t, "bills", len(logs), 3)
+	logEqual(t, "neighbor IO", logs[0].ChatIO, true)
+	logEqual(t, "degraded IO", logs[1].ChatIO, false)
+	logEqual(t, "status", logs[1].Status, consts.StatusSuccess)
+	var details []models.ChatIO
+	requireNoError(t, db.Find(&details).Error)
+	logEqual(t, "details", len(details), 1)
+	logEqual(t, "detail owner", details[0].LogId, logs[0].ID)
+}
+
+type unacknowledgedLogPool struct {
+	*sql.DB
+	begins int
+}
+
+func (p *unacknowledgedLogPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	p.begins++
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &unacknowledgedLogTx{tx}, nil
+}
+
+type unacknowledgedLogTx struct{ *sql.Tx }
+
+func (tx unacknowledgedLogTx) Commit() error {
+	return errors.Join(tx.Tx.Commit(), errors.New("commit acknowledgement lost"))
+}
+
+func (tx unacknowledgedLogTx) Rollback() error {
+	return errors.Join(tx.Tx.Rollback(), errors.New("rollback acknowledgement lost"))
+}
+
+func TestLogWriterDoesNotReplayUncertainTransaction(t *testing.T) {
+	for _, phase := range []string{"commit", "rollback"} {
+		t.Run(phase, func(t *testing.T) {
+			db := setupRecorderDB(t)
+			want := int64(2)
+			if phase == "rollback" {
+				requireNoError(t, db.Exec(`CREATE TRIGGER reject_io BEFORE INSERT ON chat_ios
+					BEGIN SELECT RAISE(ABORT, 'detail rejected'); END`).Error)
+				want = 0
+			}
+			pool, err := db.DB()
+			requireNoError(t, err)
+			fault := &unacknowledgedLogPool{DB: pool}
+			writerDB := db.WithContext(t.Context())
+			writerDB.Statement.ConnPool = fault
+			var rows []pendingLog
+			for range 2 {
+				log := models.ChatLog{ChatIO: true, Status: consts.StatusSuccess}
+				log.ID = beginTestLog(t, log)
+				rows = append(rows, pendingLog{db: writerDB, log: log, ioStored: true})
+			}
+			theLogWriter.writeBatchDB(writerDB, rows)
+			logEqual(t, "transactions", fault.begins, 1)
+			logEqual(t, "unconfirmed", LogWriteFailures(), 2)
+			logEqual(t, "running", RunningLogCount(), 0)
+			for _, table := range []string{"chat_logs", "chat_ios"} {
+				var count int64
+				requireNoError(t, db.Table(table).Count(&count).Error)
+				logEqual(t, table, count, want)
+			}
+		})
+	}
 }
 
 func TestPrivacyBatchKeepsBillingOnAuditFailure(t *testing.T) {

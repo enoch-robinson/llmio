@@ -79,7 +79,7 @@ func billingLog(log models.ChatLog, store bool, input []byte, output *models.Out
 	return row
 }
 
-// FinishLog 把一条请求的终态与 IO 在同一个事务中写入，撞锁时整笔重试。
+// FinishLog 默认在同一事务写入终态与 IO；明细约束冲突且回滚成功时仅保存终态。
 func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
 	return billingLog(log, ioStored, ioInput, ioOutput).finish(ctx)
 }

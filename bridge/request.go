@@ -47,6 +47,12 @@ func OpenAIRequestToAnthropic(raw []byte, opt Options) ([]byte, []Note, error) {
 	if !dropTools {
 		out.Tools, out.ToolChoice = tools, choice
 	}
+	if len(out.Tools) > 0 && req.ParallelToolCalls != nil && !*req.ParallelToolCalls {
+		if out.ToolChoice == nil {
+			out.ToolChoice = &AnthropicToolChoice{Type: "auto"}
+		}
+		out.ToolChoice.DisableParallelToolUse = true
+	}
 	notes.recordIf(req.Seed != nil, NoteDroppedSeed)
 	notes.recordIf(req.User != "", NoteDroppedUser)
 

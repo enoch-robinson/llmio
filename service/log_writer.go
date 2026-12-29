@@ -10,8 +10,10 @@ import (
 
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/pkg/sqlitex"
+	sqlite "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // 单写者异步批量落库。持续过载时在派发前施加背压，已完成的计费与审计
@@ -75,7 +77,7 @@ func newLogWriterWithCapacity(capacity int) *logWriter {
 
 var theLogWriter = newLogWriter()
 
-// LogWriteFailures counts billing rows lost after exhausting persistence retries.
+// LogWriteFailures counts async billing rows whose persistence could not be confirmed.
 func LogWriteFailures() uint64 { return theLogWriter.failed.Load() }
 
 // LogQueueDrops counts rejected or canceled billing submissions.
@@ -385,26 +387,74 @@ func (w *logWriter) writeBatchDB(db *gorm.DB, entries []pendingLog) {
 	if db == nil {
 		w.failed.Add(uint64(len(rows)))
 	} else if err := persistLogRows(sqlitex.Logging(context.Background()), db, rows); err != nil {
-		if !IsBusyErr(err) {
-			w.retryRows(rows, err)
+		if len(rows) > 1 && !errors.Is(err, errLogTxUncertain) && !IsBusyErr(err) {
+			w.retryRows(rows)
 			return
 		}
 		w.failed.Add(uint64(len(rows)))
-		slog.Error("chat log 批量写入失败，放弃本批", "entries", len(rows), "error", err)
+		slog.Error("chat log 写入失败，放弃本批", "entries", len(rows), "error_type", logWriteErrorKind(err))
 	}
 	for i := range rows {
 		AbandonLog(rows[i].log.ID)
 	}
 }
 
-func (w *logWriter) retryRows(rows []pendingLog, cause error) {
-	slog.Error("chat log 批量写入失败，逐条重试", "entries", len(rows), "error", cause)
+func (w *logWriter) retryRows(rows []pendingLog) {
+	slog.Warn("chat log 批量写入失败，逐条重试", "entries", len(rows))
 	for i := range rows {
 		if err := rows[i].finish(context.Background()); err != nil {
 			w.failed.Add(1)
-			slog.Error("chat log 逐条写入失败", "log_id", rows[i].log.ID, "error", err)
+			slog.Error("chat log 逐条写入失败", "log_id", rows[i].log.ID, "error_type", logWriteErrorKind(err))
 		}
 	}
+}
+
+type logWriteMode uint8
+
+const (
+	writePreparedIO logWriteMode = iota
+	writePlainIO
+	writeBillingOnly
+)
+
+var (
+	errPackCommit       = errors.New("chat_io compression commit failed")
+	errLogTxUncertain   = errors.New("chat log transaction outcome uncertain")
+	errDetailConstraint = errors.New("chat_io constraint violation")
+)
+
+func logWriteErrorKind(err error) string {
+	switch {
+	case errors.Is(err, errLogTxUncertain):
+		return "transaction_uncertain"
+	case IsBusyErr(err):
+		return "busy"
+	default:
+		return "write_failed"
+	}
+}
+
+func logTransaction(db *gorm.DB, write func(*gorm.DB) error) (err error) {
+	tx := db.Begin()
+	if tx.Error != nil {
+		return tx.Error
+	}
+	committing := false
+	defer func() {
+		if !committing {
+			if rollbackErr := tx.Rollback().Error; rollbackErr != nil {
+				err = errors.Join(errLogTxUncertain, err, rollbackErr)
+			}
+		}
+	}()
+	if err := write(tx); err != nil {
+		return err
+	}
+	committing = true
+	if err := tx.Commit().Error; err != nil {
+		return errors.Join(errLogTxUncertain, err)
+	}
+	return nil
 }
 
 // 同步、批写及逐行重试共用事务边界。压缩只处理入队时已有的输入；
@@ -425,14 +475,17 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 		prepared[i] = p
 	}
 
+	mode := writePreparedIO
 	for attempt := 0; ; {
-		packFailed := false
 		logs := make([]models.ChatLog, len(entries))
 		for i := range entries {
 			logs[i] = entries[i].log
 		}
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(&logs).Error; err != nil {
+		if mode == writeBillingOnly {
+			logs[0].ChatIO = false
+		}
+		err := logTransaction(db.WithContext(ctx), func(tx *gorm.DB) error {
+			if err := tx.Create(&logs).Error; err != nil || mode == writeBillingOnly {
 				return err
 			}
 			var ios []models.ChatIO
@@ -449,12 +502,11 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 					Input:        models.BodyBytes(e.input),
 					SkipCompress: true, // 预处理已决定存储形式，禁止钩子在事务里重新压缩。
 				}
-				if prepared[i] != nil {
+				if mode == writePreparedIO && prepared[i] != nil {
 					packed, err := prepared[i].Commit(ctx, tx)
 					prepared[i] = nil // 一次性计划，之后即使撞锁也不能复用。
 					if err != nil {
-						packFailed = true
-						return err
+						return errPackCommit
 					}
 					if len(packed) == 1 && packed[0] != nil {
 						rec.Input = packed[0]
@@ -468,20 +520,36 @@ func persistLogRows(ctx context.Context, db *gorm.DB, entries []pendingLog) erro
 			if len(ios) == 0 {
 				return nil
 			}
-			return tx.Create(&ios).Error
+			err := tx.Session(&gorm.Session{Logger: logger.Discard}).Create(&ios).Error
+			const sqliteConstraint = 19
+			var sqlErr *sqlite.Error
+			if errors.As(err, &sqlErr) && sqlErr.Code()&255 == sqliteConstraint {
+				return errDetailConstraint
+			}
+			return err
 		})
-		if packFailed {
-			// 整批最多一次压缩降级。已回滚的组引用不得带入新事务。
+		switch {
+		case err == nil:
+			if mode == writeBillingOnly {
+				slog.Warn("chat_io 约束冲突，已仅保存计量", "log_id", logs[0].ID)
+			}
+			return nil
+		case errors.Is(err, errLogTxUncertain), ctx != nil && ctx.Err() != nil:
+			return err
+		case err == errPackCommit && mode == writePreparedIO:
+			mode = writePlainIO
 			clear(prepared)
-			slog.Warn("chat_io 压缩写入失败，改用未压缩输入", "entries", len(entries), "error", err)
+			slog.Warn("chat_io 压缩写入失败，改用未压缩输入", "entries", len(entries))
 			continue
-		}
-		if err == nil || !IsBusyErr(err) || attempt+1 >= logUpdateAttempts {
+		case err == errDetailConstraint && len(entries) == 1 && mode != writeBillingOnly:
+			mode = writeBillingOnly
+			continue
+		case !IsBusyErr(err), attempt+1 >= logUpdateAttempts:
 			return err
 		}
 		attempt++
 		billingRetries.Add(1)
-		slog.Warn("chat log 写入撞锁，重试", "attempt", attempt, "entries", len(entries), "error", err)
+		slog.Warn("chat log 写入撞锁，重试", "attempt", attempt, "entries", len(entries))
 		sleepBackoff(ctx, attempt)
 	}
 }

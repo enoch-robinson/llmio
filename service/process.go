@@ -163,7 +163,12 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 		var chunks chunkCollector
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, InitScannerBufferSize), MaxScannerBufferSize)
+		awaitingDone := style == consts.StyleOpenAI
 		for event, data := range responseFrames(scanner, style, start, &log) {
+			if awaitingDone && string(data) == "[DONE]" {
+				awaitingDone = false
+				break
+			}
 			streamErr = usage.consume(style, event, data)
 			if keep && (streamErr == nil || style == consts.StyleOpenAIRes) {
 				chunks.Add(data)
@@ -176,7 +181,12 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return nil, nil, err
+			if style != consts.StyleOpenAI {
+				return nil, nil, err
+			}
+			streamErr = err
+		} else if awaitingDone && streamErr == nil {
+			streamErr = errors.New("chat stream ended before [DONE]")
 		}
 		if streamErr != nil && usage.raw == "" {
 			return nil, nil, streamErr
@@ -201,9 +211,9 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time, log *models.ChatLog) iter.Seq2[string, []byte] {
 	return func(yield func(string, []byte) bool) {
 		var event string
-		responses := style == consts.StyleOpenAIRes
+		openAI := style == consts.StyleOpenAIRes || style == consts.StyleOpenAI
 		eventPrefix, dataPrefix := []byte("event: "), []byte("data: ")
-		if responses {
+		if openAI {
 			eventPrefix, dataPrefix = []byte("event:"), []byte("data:")
 		}
 		for line, n := range ScannerToken(scanner) {
@@ -212,7 +222,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 			}
 			log.Size += n
 			if name, ok := bytes.CutPrefix(line, eventPrefix); ok {
-				if responses {
+				if openAI {
 					name = bytes.TrimSpace(name)
 				}
 				event = sseEventName(name)
@@ -224,7 +234,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 					continue
 				}
 				data = line
-			} else if responses {
+			} else if openAI {
 				data = bytes.TrimSpace(data)
 			}
 			if len(data) == 0 && style != consts.StyleAnthropic {
@@ -235,7 +245,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 				case consts.StyleOpenAIRes:
 					// A truncated Responses stream may still be followed by an error event.
 					continue
-				case consts.StyleOpenAI, consts.StyleGemini:
+				case consts.StyleGemini:
 					return
 				}
 			}

@@ -779,7 +779,7 @@ func deleteSessionID(raw []byte) ([]byte, error) {
 // 终态与 IO 一起入队，由 logWriter 放进同一个事务。请求协程只负责把响应读完
 // 并把记录交出去，不在自己的栈上等数据库。
 //
-// IO 记录失败只降级（写入器的重试轮次会退回明文），不改请求结论。
+// 明细约束冲突且确认回滚后，写入器可仅保存计量，不改请求结论。
 func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, processer Processer, logId uint, before Before, ioLog bool, bridgeNotes *BridgeNotes) {
 	defer reader.Close()
 
@@ -808,7 +808,9 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 	// 它一停止读取，转发侧抄送进日志管道的字节就没人消费，攒满缓冲后 Write 阻塞。
 	// 因此在这里（落库之前）把剩余字节读完丢弃：日志写库不拖住正在传输的响应。
 	// 日志内容仍只包含 processer 已消费的部分，与之前一致。
-	_, _ = io.Copy(io.Discard, reader)
+	if _, drainErr := io.Copy(io.Discard, reader); err == nil && before.Stream && inflight.Style == consts.StyleOpenAI {
+		err = drainErr
+	}
 
 	outcome := bridgeNotes.subscriptionResult()
 	if !before.protected {

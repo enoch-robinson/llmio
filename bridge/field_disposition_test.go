@@ -33,6 +33,7 @@ func TestRequestFieldDispositionsAreExhaustive(t *testing.T) {
 				"StreamOptions":       "ignored by design: Anthropic 流必然带 usage，include_usage 已满足",
 				"Tools":               "translated: tools → tools（参数原样搬运）",
 				"ToolChoice":          "translated/rejected: none 丢 tools，其余按模式映射",
+				"ParallelToolCalls":   "translated: 保留工具时 false → tool_choice.disable_parallel_tool_use=true",
 				"ResponseFormat":      "translated/rejected: json_schema/json_object 翻译并记 Note，其余拒绝",
 				"N":                   "rejected when >1: Anthropic 只返回一条候选",
 				"PresencePenalty":     "rejected when !=0: Anthropic 没有惩罚参数",

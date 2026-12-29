@@ -5,8 +5,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/models"
+	"github.com/tidwall/gjson"
 )
 
 const relayStreamRequest = `{"model":"m-test","stream":true,"messages":[{"role":"user","content":"hi"}]}`
@@ -25,6 +30,83 @@ func TestRelayStatus(t *testing.T) {
 			checkRelayResponse(t, status, "application/json", body, "", retry, status)
 			waitRelayLogs(t)
 		})
+	}
+}
+
+func TestRelayChatStreamOutcome(t *testing.T) {
+	const usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
+	const finish = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, tail, status string
+		tokens             int64
+	}{
+		{"silent EOF", "", consts.StatusError, 0},
+		{"choice only", finish, consts.StatusError, 0},
+		{"usage before EOF", finish + usage, consts.StatusError, 10},
+		{"done without finish reason", done, consts.StatusSuccess, 0},
+		{"usage after choice", finish + usage + done, consts.StatusSuccess, 10},
+		{"compact SSE", "data:[DONE]\r\n\r\n", consts.StatusSuccess, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeFrame(w, sseFrame(0))
+				io.WriteString(w, tc.tail)
+			})
+			setupModelDB(t, up.URL, 5, 3, "m-test", syntheticSQLite)
+			res, _ := relayRequest(t, relayStreamRequest)
+			body, err := io.ReadAll(res.Body)
+			requireNoError(t, err)
+			if res.StatusCode != http.StatusOK || string(body) != sseFrame(0)+tc.tail {
+				t.Fatalf("unexpected delivery: HTTP %d %q", res.StatusCode, body)
+			}
+			waitRelayLogs(t)
+			var logs []models.ChatLog
+			requireNoError(t, models.DB.Find(&logs).Error)
+			if attempts.Load() != 1 || len(logs) != 1 || logs[0].Retry != 0 {
+				t.Fatalf("attempts=%d logs=%d, expected a single attempt", attempts.Load(), len(logs))
+			}
+			log := logs[0]
+			if log.Status != tc.status || log.TotalTokens != tc.tokens || (tc.status == consts.StatusError && !strings.HasPrefix(log.Error, "[response_stream]")) {
+				t.Fatalf("status=%s tokens=%d error=%q, want %s/%d", log.Status, log.TotalTokens, log.Error, tc.status, tc.tokens)
+			}
+		})
+	}
+}
+
+func TestRelaySerialToolAccounting(t *testing.T) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		if r.get("tool_choice.type").Str != "any" || r.get("tool_choice.disable_parallel_tool_use").Type != gjson.True || r.get("tools.0.name").Str != "lookup" {
+			t.Error("upstream did not receive the required serial tool constraint")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"m","type":"message","role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":7,"output_tokens":3}}`)
+	})
+	setupErrstageDB(t, up.URL, syntheticSQLite)
+	db := models.DB
+	requireNoError(t, db.AutoMigrate(&models.ChatIO{}))
+	link := relayLink(t)
+	requireNoError(t, db.Model(&link).Update("tool_call", true).Error)
+	requireNoError(t, db.Model(&models.Provider{}).Where("id = ?", link.ProviderID).Update("type", consts.StyleAnthropic).Error)
+	for i, rejectIO := range []bool{false, true} {
+		if rejectIO {
+			requireNoError(t, db.Exec(`CREATE TRIGGER reject_detail BEFORE INSERT ON chat_ios BEGIN SELECT RAISE(ABORT, 'detail rejected'); END`).Error)
+		}
+		w := gatewayRequest(ChatCompletionsHandler, `{"model":"m-test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":"required","parallel_tool_calls":false}`)
+		choice := gjson.GetBytes(w.Body.Bytes(), "choices.0")
+		if w.Code != http.StatusOK || choice.Get("finish_reason").Str != "tool_calls" || choice.Get("message.tool_calls.#").Int() != 1 || choice.Get("message.tool_calls.0.function.name").Str != "lookup" {
+			t.Fatalf("unexpected tool response: HTTP %d %s", w.Code, w.Body)
+		}
+		waitRelayLogs(t)
+		checkCalls(t, "serial tool", int32(i+1), up)
+		var log models.ChatLog
+		requireNoError(t, db.Last(&log).Error)
+		if log.AuthKeyID != 42 || log.Status != consts.StatusSuccess || log.Retry != 0 || log.ChatIO == rejectIO || log.PromptTokens != 7 || log.CompletionTokens != 3 || log.TotalTokens != 10 {
+			t.Fatalf("rejectIO=%t key=%d status=%s retries=%d IO=%t usage=%+v", rejectIO, log.AuthKeyID, log.Status, log.Retry, log.ChatIO, log.Usage)
+		}
 	}
 }
 
