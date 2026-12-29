@@ -11,6 +11,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -31,6 +32,45 @@ func TestRelayStatus(t *testing.T) {
 			checkRelayResponse(t, status, "application/json", body, "", retry, status)
 			waitRelayLogs(t)
 		})
+	}
+}
+
+type inspectingDelivery struct {
+	gin.ResponseWriter
+	beforeWrite func()
+}
+
+func (w inspectingDelivery) Write(p []byte) (int, error) {
+	w.beforeWrite()
+	return w.ResponseWriter.Write(p)
+}
+
+func TestProtectedUsageBeforeDelivery(t *testing.T) {
+	up := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, largeCompletionBody(16))
+	})
+	publish(t, setupPrivacy(t, up.URL))
+	c, _ := relayContext(gatewayContext(t.Context()), sampleChat)
+	var pending models.ChatLog
+	c.Writer = inspectingDelivery{c.Writer, func() {
+		waitFor(t, "交付前的在途用量", func() bool {
+			logs := service.RunningLogs()
+			if len(logs) != 1 || logs[0].TotalTokens != 2 {
+				return false
+			}
+			pending = logs[0]
+			return true
+		})
+	}}
+	ChatCompletionsHandler(c)
+	waitRelayLogs(t)
+	waitPrivacyRelease(t)
+	log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
+	if pending.Status != consts.StatusRunning || pending.FirstChunkTime <= 0 || pending.Tps <= 0 ||
+		log.ID != pending.ID || log.Status != consts.StatusSuccess || log.TotalTokens != 2 ||
+		log.FirstChunkTime != pending.FirstChunkTime || log.Tps != pending.Tps {
+		t.Errorf("before/after delivery: status=%s/%s first=%v/%v tps=%v/%v usage=%d", pending.Status, log.Status, pending.FirstChunkTime, log.FirstChunkTime, pending.Tps, log.Tps, log.TotalTokens)
 	}
 }
 

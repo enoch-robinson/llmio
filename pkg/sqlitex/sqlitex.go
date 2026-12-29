@@ -170,13 +170,32 @@ type guardedTx struct {
 	queued, started time.Time
 }
 
+type rolledBackCommitBusy struct{ error }
+
+func (e rolledBackCommitBusy) Unwrap() error { return e.error }
+
+func IsRolledBackCommitBusy(err error) bool {
+	_, ok := err.(rolledBackCommitBusy)
+	return ok
+}
+
 // Commit 提交事务。失败时事务仍可能开着，必须收尾后才能把连接交还池子。
 func (t *guardedTx) Commit() (err error) {
 	if t.writes != nil {
 		defer func() { t.writes.finish(t.queued, t.started, err) }()
 	}
-	if err = t.Tx.Commit(); err != nil && !t.abort() {
+	if err = t.Tx.Commit(); err == nil {
+		return nil
+	}
+	if rollbackErr := t.abort(); rollbackErr != nil {
+		if isNoActiveTx(rollbackErr) {
+			return err
+		}
 		return driver.ErrBadConn
+	}
+	const sqliteBusy = 5
+	if cause, ok := err.(*gsqlite.Error); ok && cause.Code()&255 == sqliteBusy {
+		return rolledBackCommitBusy{cause}
 	}
 	return err
 }
@@ -186,15 +205,17 @@ func (t *guardedTx) Rollback() (err error) {
 	if t.writes != nil {
 		defer func() { t.writes.finish(t.queued, t.started, err) }()
 	}
-	if t.Tx.Rollback() != nil && !t.abort() {
+	if t.Tx.Rollback() != nil && !isNoActiveTx(t.abort()) {
 		return driver.ErrBadConn
 	}
 	return nil
 }
 
-// abort 尽最大努力结束 SQLite 侧的事务。返回 false 表示连接必须丢弃。
-func (t *guardedTx) abort() bool {
-	return isNoActiveTx(t.Tx.Rollback()) || isNoActiveTx(t.execRollback())
+func (t *guardedTx) abort() error {
+	if err := t.Tx.Rollback(); isNoActiveTx(err) {
+		return err
+	}
+	return t.execRollback()
 }
 
 func (t *guardedTx) execRollback() error {
@@ -210,7 +231,7 @@ func (t *guardedTx) execRollback() error {
 	return errors.New("sqlitex: 连接不支持直接执行 ROLLBACK")
 }
 
-// isNoActiveTx 判"这句话是在说没有活动事务"——那说明事务已经结束，属于成功。
+// 没有活动事务只说明连接可复用，不能证明事务已回滚。
 func isNoActiveTx(err error) bool {
 	if err == nil {
 		return true

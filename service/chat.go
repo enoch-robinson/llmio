@@ -789,6 +789,19 @@ func deleteSessionID(raw []byte) ([]byte, error) {
 //
 // 明细约束冲突且确认回滚后，写入器可仅保存计量，不改请求结论。
 func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, processer Processer, logId uint, before Before, ioLog bool, bridgeNotes *BridgeNotes) {
+	recordLog(ctx, reqStart, reader, processer, logId, before, ioLog, bridgeNotes, nil)
+}
+
+type ProtectedDelivery struct {
+	Elapsed time.Duration
+	Written <-chan bool
+}
+
+func (d ProtectedDelivery) Record(start time.Time, raw []byte, proc Processer, id uint, before Before, notes *BridgeNotes) {
+	recordLog(context.Background(), start, io.NopCloser(bytes.NewReader(raw)), proc, id, before, false, notes, &d)
+}
+
+func recordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, processer Processer, logId uint, before Before, ioLog bool, bridgeNotes *BridgeNotes, delivery *ProtectedDelivery) {
 	defer reader.Close()
 
 	// 先取出在途记录：它带着 BeginLog 分配的 ID、CreatedAt 与路由快照。
@@ -831,6 +844,21 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 		mergeProcessedLog(&inflight, log)
 	}
 	outcome.meter(&inflight, reqStart)
+	if delivery != nil {
+		if delivery.Elapsed > 0 {
+			inflight.FirstChunkTime = delivery.Elapsed
+			inflight.ChunkTime = 0
+			inflight.Tps = float64(inflight.CompletionTokens) / delivery.Elapsed.Seconds()
+		}
+		theRecorder.mu.Lock()
+		if _, exists := theRecorder.inflight[logId]; exists {
+			theRecorder.inflight[logId] = inflight
+		}
+		theRecorder.mu.Unlock()
+		if !<-delivery.Written {
+			err = privacy.BadResponse
+		}
+	}
 	switch {
 	case err != nil:
 		inflight.Status = consts.StatusError

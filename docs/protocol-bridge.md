@@ -282,7 +282,8 @@ OpenAI Chat Completions 使用最后一个带明确 `total_tokens` 的用量对�
   本地 `bridge.Unsupported` 使用 `balancers.Skip`，只移除当前请求中的关联并记录拒绝原因，
   不计全局熔断失败、不消耗外层派发预算。每次跳过都会缩小主池或备用池，两池耗尽即结束。
   上游返回 400/422 后由网关判断能否自愈或换路；自愈不能删除 `response_format`、`output_config`、
-  `output_format` 或其子路径来换取成功。`top_k` 等可选参数仍可按原策略删除。
+  `output_format`、`tool_choice` 或它们的子路径，也不能删除 `parallel_tool_calls`。
+  这包括转换后的 `tool_choice.disable_parallel_tool_use`。`top_k` 等可选参数仍可按原策略删除。
 
 - **响应体：翻完再交出去**，且必须在转发与记录**之前**——客户端看到的和 ChatLog 记的
   都得是客户端协议（记录用的 processer 是按客户端协议选的）。流式走 `bridge.BridgedBody`，

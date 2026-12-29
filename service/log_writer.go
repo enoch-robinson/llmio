@@ -443,10 +443,11 @@ func logTransaction(db *gorm.DB, write func(*gorm.DB) error) (err error) {
 		return err
 	}
 	committing = true
-	if err := tx.Commit().Error; err != nil {
+	err = tx.Commit().Error
+	if err != nil && !sqlitex.IsRolledBackCommitBusy(err) {
 		return errors.Join(errLogTxUncertain, err)
 	}
-	return nil
+	return err
 }
 
 // 同步、批写及逐行重试共用事务边界。压缩只处理入队时已有的输入；

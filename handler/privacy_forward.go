@@ -126,7 +126,7 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 		}
 		pipe := service.NewProtectedLogPipe()
 		a.lease.users.Add(1)
-		go recordProtected(a.lease, start, pipe, proc, id, *b, notes, false)
+		go recordProtectedStream(a.lease, start, pipe, proc, id, *b, notes)
 		streamHeaders(c, "no-store")
 		relayBody(c, res, pipe, true, a)
 		return
@@ -138,28 +138,27 @@ func (a *inspection) forward(c *gin.Context, b *service.Before, res *http.Respon
 		a.fail(c, err)
 		return
 	}
-	writeHeader(c, false, service.PrivateResponseHeaders(res.Header))
-	_, writeErr := c.Writer.Write(restored)
-	if writeErr == nil {
-		a.outcome = "ok"
-	}
+	written := make(chan bool, 1)
+	defer close(written)
+	delivery := service.ProtectedDelivery{Elapsed: time.Since(start), Written: written}
 	a.lease.users.Add(1)
-	go recordProtected(a.lease, start, io.NopCloser(bytes.NewReader(raw)), proc, id, *b, notes, writeErr != nil)
+	go func(before service.Before) {
+		defer a.lease.release()
+		delivery.Record(start, raw, proc, id, before, notes)
+	}(*b)
+	writeHeader(c, false, service.PrivateResponseHeaders(res.Header))
+	if n, err := c.Writer.Write(restored); err == nil && n == len(restored) {
+		a.outcome = "ok"
+		written <- true
+	}
 }
 
-func recordProtected(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes, writeFailed bool) {
+func recordProtectedStream(lease *privacyLease, start time.Time, body io.ReadCloser, proc service.Processer, id uint, b service.Before, notes *service.BridgeNotes) {
 	defer lease.release()
 	process := func(ctx context.Context, r io.Reader, stream bool, at time.Time, _ bool) (*models.ChatLog, *models.OutputUnion, error) {
-		var sse *protectedSSEStream
-		if stream {
-			sse = newProtectedSSEStream(r)
-			r = sse
-		}
-		info, _, err := proc(ctx, r, stream, at, false)
-		if writeFailed {
-			return info, nil, privacy.BadResponse
-		}
-		if sse != nil && info != nil {
+		sse := newProtectedSSEStream(r)
+		info, _, err := proc(ctx, sse, stream, at, false)
+		if info != nil {
 			info.Size = sse.size
 			if !sse.first.IsZero() {
 				first := sse.first.Sub(at)

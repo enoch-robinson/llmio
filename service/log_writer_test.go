@@ -130,6 +130,40 @@ func TestLogWriterKeepsUsageOnIOConstraint(t *testing.T) {
 	logEqual(t, "detail owner", details[0].LogId, logs[0].ID)
 }
 
+func TestLogWriterRetriesCommitBusy(t *testing.T) {
+	db := setupRecorderDB(t)
+	pool, err := db.DB()
+	requireNoError(t, err)
+	reader, err := pool.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	requireNoError(t, err)
+	defer reader.Rollback()
+	var count int
+	requireNoError(t, reader.QueryRow("SELECT count(*) FROM chat_logs").Scan(&count))
+	requireNoError(t, db.Exec("PRAGMA busy_timeout=5").Error)
+	attempts := 0
+	requireNoError(t, db.Callback().Create().Before("gorm:create").Register("test:release_reader", func(tx *gorm.DB) {
+		if tx.Statement.Table == "chat_logs" {
+			attempts++
+			if attempts == 2 {
+				tx.AddError(reader.Rollback())
+			}
+		}
+	}))
+	before := billingRetries.Load()
+	var rows []pendingLog
+	for range 2 {
+		log := models.ChatLog{ChatIO: true, Usage: models.Usage{TotalTokens: 17}}
+		log.ID = beginTestLog(t, log)
+		rows = append(rows, pendingLog{db: db, log: log, ioStored: true})
+	}
+	theLogWriter.writeBatchDB(db, rows)
+	logEqual(t, "retries", billingRetries.Load()-before, 1)
+	logEqual(t, "lost", LogWriteFailures(), 0)
+	logEqual(t, "running", RunningLogCount(), 0)
+	requireNoError(t, db.Raw("SELECT count(*) FROM chat_logs JOIN chat_ios ON chat_logs.id = chat_ios.log_id WHERE total_tokens = 17").Row().Scan(&count))
+	logEqual(t, "bills with IO", count, 2)
+}
+
 type unacknowledgedLogPool struct {
 	*sql.DB
 	begins int

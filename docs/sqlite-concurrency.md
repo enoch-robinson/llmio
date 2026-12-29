@@ -26,8 +26,11 @@
   不牺牲同批其他请求的 IO。仅当单条 `chat_ios` 插入返回 SQLite `SQLITE_CONSTRAINT`
   且回滚成功时，才用原 ID 在新事务中仅插入计量，保留状态与用量，`chat_io` 设为假。
   成功后告警 `chat_io 约束冲突，已仅保存计量`，只附 `log_id`，不计入 `billing_failures`。
-  主表冲突、缺表、撞锁、磁盘错误不触发此降级。提交报错或回滚未确认时不重放、不拆批，
-  需按原 ID 核对数据库。`FlushLogWriter` 只保证排空，不保证写入成功。
+  主表冲突、缺表、撞锁、磁盘错误不触发此降级。
+- 计量提交失败时，仅当驱动直接返回 SQLite `SQLITE_BUSY`，且同一连接上的驱动回滚或
+  兜底 SQL `ROLLBACK` 明确成功，才按原 ID 整批重试，共用上述 3 次尝试上限。
+  “没有活动事务”只说明连接可复用，不能证明已回滚。其他提交错误或回滚未确认时，
+  不重放、不拆批，需按原 ID 核对数据库。`FlushLogWriter` 只保证排空，不保证写入成功。
 - 审计删除以固定时间点为界，每次最多 256 行；取消时已提交的批次保留。日志清理以
   15 ms 为自适应目标。增量回收执行 10 ms 后若有前台或日志写者等待，就在页边界让出。
   压缩迁移发现积压时下一批最多取 16 行、4 MiB，超大单行仍单独处理。上述目标不是硬上限。
@@ -53,6 +56,7 @@
 ## 复验
 
 ```sh
+go test -tags=devui ./pkg/sqlitex ./service -run '^Test(CommitBusy|RollbackFallback|LogWriterRetriesCommitBusy|LogWriterDoesNotReplayUncertainTransaction)$'
 go test -race ./pkg/sqlitex ./service -run '^Test(WriterAdmission|WriterExternalBusy|WriterFairness|SQLiteMixedWrites|PrivacyQueuedProjectionBusyRetry|PrivacyWriterSaturation)$'
 go test ./handler -run '^TestPrivacyExitMatrix$'
 go test -exec 'env TMPDIR=/dev/shm' ./pkg/sqlitex -run '^$' -bench BenchmarkWriterContention -benchtime=512x -count=3 -benchmem
