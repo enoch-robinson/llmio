@@ -718,13 +718,19 @@ describe("密钥页 · OpenCode 配置", () => {
     return { user, dialog: await screen.findByRole("dialog") }
   }
 
-  it("按数据库 Key ID 获取发现结果，按当前协议只读列出模型", async () => {
+  it("按数据库 Key ID 获取发现结果，在白名单内按所选协议预览原生和转换模型", async () => {
     mocked.getAuthKeys.mockResolvedValue(
-      page([key({ ID: 7, AllowAll: false, Models: ["plan", "responses-only", "chat-only"] })])
+      page([key({ ID: 7, AllowAll: false, Models: ["plan", "responses-only", "chat-only", "claude"] })])
     )
     mocked.getOpenCodeModels.mockResolvedValue({
       responses: ["plan", "responses-only"],
       chat: ["plan", "chat-only"],
+      anthropic: ["plan", "claude", "blocked"],
+      native: {
+        responses: ["responses-only"],
+        chat: ["chat-only"],
+        anthropic: ["claude", "blocked"],
+      },
     })
     const { user, dialog } = await openConfig()
 
@@ -739,11 +745,21 @@ describe("密钥页 · OpenCode 配置", () => {
     expect(await within(dialog).findByText("plan")).toBeInTheDocument()
     expect(within(dialog).getByText("responses-only")).toBeInTheDocument()
     expect(within(dialog).queryByText("chat-only")).not.toBeInTheDocument()
-    expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument()
-
-    await user.click(within(dialog).getByRole("radio", { name: "Chat Completions" }))
-    expect(await within(dialog).findByText("chat-only")).toBeInTheDocument()
-    expect(within(dialog).queryByText("responses-only")).not.toBeInTheDocument()
+    const view = within(dialog)
+    await user.click(view.getByRole("checkbox", { name: "Anthropic" }))
+    expect(view.getByRole("switch", { name: "仅原生" })).toBeChecked()
+    expect(view.getByText("claude")).toBeVisible()
+    expect(view.queryByText("plan")).toBeNull()
+    expect(view.queryByText("blocked")).toBeNull()
+    await user.click(view.getByRole("checkbox", { name: "Chat Completions" }))
+    expect(view.getByText("chat-only")).toBeVisible()
+    expect(view.getByText("responses-only")).toBeVisible()
+    expect(view.getByRole("button", { name: "去重后 3 个模型，其中 0 个支持多个协议" })).toBeVisible()
+    await user.click(view.getByRole("switch"))
+    expect(view.getAllByText("plan")).toHaveLength(3)
+    expect(view.queryByText("blocked")).toBeNull()
+    expect(view.getByRole("button", { name: "去重后 4 个模型，其中 1 个支持多个协议" })).toBeVisible()
+    expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(1)
   })
 
   it("受限 Key 仍按设备白名单过滤端点返回的模型", async () => {
@@ -780,9 +796,10 @@ describe("密钥页 · OpenCode 配置", () => {
   it("刷新模型失败后可重试，保留协议、草稿和展开状态", async () => {
     const { user, dialog } = await openConfig()
     const view = within(dialog)
-    await user.click(view.getByRole("radio", { name: "Chat Completions" }))
+    await user.click(view.getByRole("checkbox", { name: "Chat Completions" }))
+    await user.click(view.getByRole("switch", { name: "仅原生" }))
     await user.type(view.getByLabelText("提供商名称"), "-draft")
-    await user.click(view.getByRole("button", { name: "2 个模型" }))
+    await user.click(view.getByRole("button", { name: "去重后 2 个模型，其中 2 个支持多个协议" }))
     const snippet = dialog.querySelector("pre")?.textContent
     const pending = deferNextInAct(mocked.getOpenCodeModels)
     await user.click(view.getByRole("button", { name: "刷新模型列表" }))
@@ -797,6 +814,8 @@ describe("密钥页 · OpenCode 配置", () => {
     mocked.getOpenCodeModels.mockResolvedValueOnce({ responses: [], chat: ["new-chat"] })
     await user.click(view.getByRole("button", { name: /重试/ }))
     expect(await view.findByText("new-chat")).toBeVisible()
+    expect(view.getByRole("switch", { name: "仅原生" })).not.toBeChecked()
+    expect(view.getByRole("checkbox", { name: "Chat Completions" })).toBeChecked()
     expect(view.getByLabelText("提供商名称")).toHaveValue("team-a-draft")
     expect(dialog.querySelector("pre")?.textContent).toBe(snippet)
     expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(3)

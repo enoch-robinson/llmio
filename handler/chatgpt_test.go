@@ -81,8 +81,9 @@ func TestChatGPTGateway(t *testing.T) {
 	auth := middleware.AuthOpenAI(middleware.AuthConfig{AdminToken: "administrator", AllowAdminTokenInference: true})
 	router.POST("/v1/responses", auth, ResponsesHandler)
 	router.GET("/v1/models", auth, OpenAIModelsHandler)
-	router.GET("/v1/discovery/responses/model/info", auth, OpenCodeDiscovery(true))
-	router.GET("/v1/discovery/chat/model/info", auth, OpenCodeDiscovery(false))
+	discovery := router.Group("/v1/discovery", auth)
+	RegisterOpenCodeDiscovery(discovery, "/responses", consts.StyleOpenAIRes)
+	RegisterOpenCodeDiscovery(discovery, "/chat", consts.StyleOpenAI)
 	router.POST("/v1/chat/completions", auth, ChatCompletionsHandler)
 	request := func(method, path, key string, payload any) *httptest.ResponseRecorder {
 		t.Helper()
@@ -348,17 +349,33 @@ func TestChatGPTGateway(t *testing.T) {
 		keyIDs[key] = authKey.ID
 	}
 	service.InvalidateAuthKeyCache()
-	for _, mode := range []string{"responses", "chat"} {
+	for _, mode := range []string{"responses", "chat", "responses/native", "chat/native"} {
 		for _, key := range []string{"device", "broad", "other", "administrator"} {
 			list := request("GET", "/v1/discovery/"+mode+"/model/info", key, nil)
-			want := key == "device" || key == "broad"
+			want := mode != "chat/native" && (key == "device" || key == "broad")
 			if list.Code != 200 || strings.Contains(list.Body.String(), `"model_name":"personal"`) != want {
 				t.Fatalf("subscription discovery for %s (%s): %d %s", key, mode, list.Code, list.Body)
 			}
 		}
 	}
 	for _, key := range []string{"device", "broad", "other"} {
-		openCode := request("GET", "/api/models/opencode/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
+		path := "/api/models/opencode/" + strconv.Itoa(int(keyIDs[key]))
+		w := request("GET", path+"?details=1", "administrator", nil)
+		var preview struct {
+			Native struct {
+				Chat, Responses, Anthropic []string
+				Metadata                   map[string]map[string]struct{ Tools bool }
+			}
+		}
+		checkEnvelope(t, "subscription preview", w, 200, 200, &preview)
+		native := preview.Native
+		allowed := key != "other"
+		if len(native.Chat) != 0 || len(native.Anthropic) != 0 || len(native.Metadata["chat"]) != 0 || len(native.Metadata["anthropic"]) != 0 ||
+			(len(native.Responses) == 1 && native.Responses[0] == "personal") != allowed || native.Metadata["responses"]["personal"].Tools != allowed ||
+			(!allowed && strings.Contains(w.Body.String(), "personal")) {
+			t.Fatalf("unexpected subscription preview for %s: %s", key, w.Body.String())
+		}
+		openCode := request("GET", path, "administrator", nil)
 		quickstart := request("GET", "/api/models/quickstart/"+strconv.Itoa(int(keyIDs[key])), "administrator", nil)
 		if openCode.Code != 200 || quickstart.Code != 200 {
 			t.Fatalf("%s catalog unavailable: %d %d", key, openCode.Code, quickstart.Code)

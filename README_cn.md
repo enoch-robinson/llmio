@@ -387,7 +387,7 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 
 发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。仅有 Responses 关联的模型不能通过 Chat Completions 调用。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
 
-**OpenCode V2**：在「密钥管理 → OpenCode 配置」复制单个提供商片段，加入现有 `providers`，不要覆盖同名项或替换整个文件。也可在浏览器本地选择 `opencode.json` 或 `opencode.jsonc`，检查新增项后下载合并副本；副本保留原文件中的凭据，不要分享。为 OpenCode 服务设置片段中 `env` 指定的环境变量（下例为 `LLMIO_API_KEY`，若 ID 是 `llmio-hk` 则为 `LLMIO_HK_API_KEY`），在 `/models` 中选择模型，不必修改默认模型。
+**OpenCode V2**：在「密钥管理 → OpenCode 配置」选择一种或多种协议，复制生成的片段并加入现有 `providers`，不要覆盖同名项或替换整个文件。也可在浏览器本地选择 `opencode.json` 或 `opencode.jsonc`，检查新增项后下载合并副本；副本保留原文件中的凭据，不要分享。为 OpenCode 服务设置片段中 `env` 指定的环境变量（下例为 `LLMIO_API_KEY`，若 ID 是 `llmio-hk` 则为 `LLMIO_HK_API_KEY`），在 `/models` 中选择模型，不必修改默认模型。
 
 ```json
 {
@@ -403,7 +403,17 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 }
 ```
 
-使用 Chat Completions 时将 `package` 改为 `@opencode/ai/providers/openai-compatible`，`path` 改为 `/v1/discovery/chat/model/info`。`path` 从域名根目录起算，反向代理前缀也要包含在内。两个接口按当前网关密钥和协议过滤，实测 OpenCode 2.6.7 可识别上下文、输出上限和 `reasoning_effort_levels`，添加或移除模型无需修改配置。[客户端定期刷新](https://opencode.ai/docs/providers#gateway-model-discovery)，列表可能短暂滞后。已有静态 `models` 优先于发现结果，迁移时建议用新 ID 和独立环境变量。不要将网关密钥发送给不信任的地址。
+单选默认包含可转换的模型，原有配置不变。多选时，管理台为同一基础 ID 添加 `-responses`、`-chat` 或 `-anthropic` 后缀，生成的提供商共用基础 ID 对应的环境变量。填写网关的 OpenAI 地址（`/v1` 或 `/openai/v1`），管理台会保留反向代理前缀并为 Messages 改用 `/anthropic/v1`。`path` 从域名根目录起算。
+
+| 协议 | `package`（省略 `@opencode/ai/providers/`） | 默认 `discovery.path` | 仅原生时要求的关联 |
+|---|---|---|---|
+| Responses | `openai-compatible/responses` | `/v1/discovery/responses/model/info` | OpenAI Responses 或 ChatGPT OAuth |
+| Chat Completions | `openai-compatible` | `/v1/discovery/chat/model/info` | OpenAI Chat |
+| Anthropic Messages | `anthropic-compatible` | `/anthropic/v1/discovery/model/info` | Anthropic |
+
+多选默认开启「仅原生」，路径末尾的 `/model/info` 改为 `/native/model/info`。这只筛选当前密钥可见的模型和能力，不改变实际推理的路由策略。存在多种原生关联的模型仍可出现在多个提供商下。关闭后 Chat 与 Anthropic 也可通过互转发现彼此的模型，Chat 还可发现 ChatGPT OAuth。使用多层网关时，目录只取当前网关的关联，不递归读取上游。
+
+三个接口均使用 `litellm` 格式。实测 OpenCode 2.6.7 在原有 OpenAI 接口可识别上下文、输出上限和 `reasoning_effort_levels`，添加或移除模型无需修改配置。[客户端定期刷新](https://opencode.ai/docs/providers#gateway-model-discovery)，列表可能短暂滞后。已有静态 `models` 优先于发现结果，迁移时建议用新 ID 和独立环境变量。不要将网关密钥发送给不信任的地址。
 
 `openai` 格式适合只读取模型 ID。对客户端不认识的逻辑 ID，实测它忽略了 `/models` 返回的 72,000 上下文和 7,000 输出上限，显示的是客户端默认值 200,000 和 32,000。若网关没有声明上限，其他两种格式也可能显示客户端默认值。
 

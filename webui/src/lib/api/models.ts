@@ -55,17 +55,28 @@ export async function getModelOptions(...types: string[]): Promise<Model[]> {
   return apiRequest(withQuery("/models/select", query));
 }
 
-/** 按指定 Auth Key 的实际模型发现结果分协议列出逻辑模型名。 */
-export interface OpenCodeModels {
+type OpenCodeMetadata = Record<string, {
+  context: number;
+  output: number;
+  tools: boolean;
+  efforts: string[];
+  default_effort: string;
+}>;
+
+interface OpenCodeCatalog {
   responses: string[];
   chat: string[];
-  metadata?: Record<"responses" | "chat", Record<string, {
-    context: number;
-    output: number;
-    tools: boolean;
-    efforts: string[];
-    default_effort: string;
-  }>>;
+  anthropic?: string[];
+  metadata?: {
+    responses: OpenCodeMetadata;
+    chat: OpenCodeMetadata;
+    anthropic?: OpenCodeMetadata;
+  };
+}
+
+/** 按指定 Auth Key 的实际模型发现结果分协议列出逻辑模型名。 */
+export interface OpenCodeModels extends OpenCodeCatalog {
+  native?: OpenCodeCatalog;
 }
 
 export async function getOpenCodeModels(id: number): Promise<OpenCodeModels> {

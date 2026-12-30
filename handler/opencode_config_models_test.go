@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"slices"
-
 	"strings"
 	"testing"
 	"time"
@@ -28,11 +27,11 @@ func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
 		}
 		seedOpenCodeRoute(t, m.ID, seedOpenCodeProvider(t, name, style).ID, "internal-only", true)
 	}
-	for _, mode := range []string{"chat", "responses"} {
+	for mode, style := range map[string]string{"chat": consts.StyleOpenAI, "responses": consts.StyleOpenAIRes} {
 		ctx := context.WithValue(context.Background(), consts.ContextKeyAllowAllModel, false)
 		ctx = context.WithValue(ctx, consts.ContextKeyAllowModels, []string{"chat", "responses"})
 		req := httptest.NewRequestWithContext(ctx, "GET", "/?endpoints=responses", nil)
-		w := callHandler(OpenCodeDiscovery(mode == "responses"), req)
+		w := callHandler(OpenCodeDiscovery(style, false), req)
 		var result struct {
 			Data []struct {
 				Name string `json:"model_name"`
@@ -68,6 +67,35 @@ func TestOpenCodeDiscoveryBoundToProtocolAndKey(t *testing.T) {
 		if len(details) != 1 || !details[mode].Tools || !slices.Equal(details[mode].Efforts, []string{"low", "high"}) {
 			t.Fatalf("wrong preview for %s: %s", mode, w.Body.String())
 		}
+	}
+}
+
+func TestGetOpenCodeModelsNativePreview(t *testing.T) {
+	setupOpenCodeModelsDB(t)
+	for _, style := range []string{consts.StyleOpenAI, consts.StyleAnthropic, consts.StyleOpenAIRes, consts.StyleGemini} {
+		model := seedOpenCodeModel(t, style, 1)
+		provider := seedOpenCodeProvider(t, style, style)
+		seedOpenCodeRoute(t, model.ID, provider.ID, "private-id", true)
+	}
+	key := seedOpenCodeAuthKey(t, "preview", "preview-secret", true, nil, true, nil)
+	req := httptest.NewRequest("GET", "/?details=1", nil)
+	w := callHandler(GetOpenCodeModels, req, idParam(uintString(key.ID)))
+	type catalog struct {
+		Chat, Responses, Anthropic []string
+		Metadata                   map[string]map[string]struct{ Tools bool }
+	}
+	var preview struct {
+		catalog
+		Native catalog
+	}
+	checkEnvelope(t, "OpenCode preview", w, 200, 200, &preview)
+	both := []string{"openai", "anthropic"}
+	if !slices.Equal(preview.Chat, both) || !slices.Equal(preview.Anthropic, both) ||
+		!slices.Equal(preview.Native.Chat, []string{"openai"}) || !slices.Equal(preview.Native.Anthropic, []string{"anthropic"}) ||
+		!slices.Equal(preview.Responses, []string{"openai-res"}) || !slices.Equal(preview.Native.Responses, preview.Responses) ||
+		len(preview.Native.Metadata["anthropic"]) != 1 || preview.Native.Metadata["anthropic"]["anthropic"].Tools ||
+		!preview.Native.Metadata["chat"]["openai"].Tools || strings.Contains(w.Body.String(), "private-id") {
+		t.Fatalf("unexpected catalogs: %s", w.Body.String())
 	}
 }
 

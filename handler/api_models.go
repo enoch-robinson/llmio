@@ -173,24 +173,10 @@ func GetOpenCodeModels(c *gin.Context) {
 	}
 
 	if c.Query("details") == "1" {
-		metadata := gin.H{}
-		result := gin.H{"metadata": metadata}
-		for _, mode := range []string{"responses", "chat"} {
-			list, err := openCodeInventory(authCtx, mode == "responses")
-			if err != nil {
-				common.InternalServerError(c, "Failed to discover models")
-				return
-			}
-			names := make([]string, 0, len(list))
-			details := gin.H{}
-			for _, m := range list {
-				names = append(names, m.Name)
-				details[m.Name] = gin.H{
-					"context": m.ContextLimit, "output": m.OutputLimit, "tools": m.ToolCall,
-					"efforts": m.ReasoningEfforts, "default_effort": m.DefaultReasoningEffort,
-				}
-			}
-			result[mode], metadata[mode] = names, details
+		result, err := openCodePreview(authCtx)
+		if err != nil {
+			common.InternalServerError(c, "Failed to discover models")
+			return
 		}
 		common.Success(c, result)
 		return
@@ -201,6 +187,42 @@ func GetOpenCodeModels(c *gin.Context) {
 		return
 	}
 	common.Success(c, gin.H{"responses": names[consts.StyleOpenAIRes], "chat": names[consts.StyleOpenAI]})
+}
+
+func openCodePreview(ctx context.Context) (gin.H, error) {
+	metadata, nativeMetadata := gin.H{}, gin.H{}
+	native := gin.H{"metadata": nativeMetadata}
+	result := gin.H{"metadata": metadata, "native": native}
+	for mode, style := range map[string]string{"responses": consts.StyleOpenAIRes, "chat": consts.StyleOpenAI, "anthropic": consts.StyleAnthropic} {
+		list, err := openCodeInventory(ctx, style, false)
+		if err != nil {
+			return nil, err
+		}
+		result[mode], metadata[mode] = openCodeDetails(list)
+		if style == consts.StyleOpenAIRes {
+			native[mode], nativeMetadata[mode] = result[mode], metadata[mode]
+			continue
+		}
+		list, err = openCodeInventory(ctx, style, true)
+		if err != nil {
+			return nil, err
+		}
+		native[mode], nativeMetadata[mode] = openCodeDetails(list)
+	}
+	return result, nil
+}
+
+func openCodeDetails(list []service.PublicModel) ([]string, gin.H) {
+	names := make([]string, 0, len(list))
+	details := gin.H{}
+	for _, m := range list {
+		names = append(names, m.Name)
+		details[m.Name] = gin.H{
+			"context": m.ContextLimit, "output": m.OutputLimit, "tools": m.ToolCall,
+			"efforts": m.ReasoningEfforts, "default_effort": m.DefaultReasoningEffort,
+		}
+	}
+	return names, details
 }
 
 // GetQuickstartModels exposes only names, not credentials or provider details.

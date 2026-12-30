@@ -429,7 +429,7 @@ Set an OpenAI-compatible base URL to `http://localhost:7070/v1` or `/openai/v1`.
 
 Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. A Responses-only route does not make a model callable through Chat Completions. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
 
-**OpenCode V2**: in API key management, copy the OpenCode provider fragment into the existing `providers` object. Use an unused ID; don't replace your file. Alternatively, select `opencode.json` or `opencode.jsonc` for a local browser merge. The downloaded copy retains existing credentials; keep it private. Set the environment variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) and choose a model in `/models` without changing your configured default.
+**OpenCode V2**: in API key management, select one or more protocols and copy the generated OpenCode entries into the existing `providers` object. Use an unused ID; don't replace your file. Alternatively, select `opencode.json` or `opencode.jsonc` for a local browser merge. The downloaded copy retains existing credentials; keep it private. Set the environment variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) and choose a model in `/models` without changing your configured default.
 
 ```json
 {
@@ -445,7 +445,17 @@ Discovery requests only read local configuration and in-memory catalogs. Results
 }
 ```
 
-For Chat Completions use `@opencode/ai/providers/openai-compatible` and `/v1/discovery/chat/model/info`. The path is host-relative; include any reverse proxy prefix. Both endpoints filter by key and protocol. OpenCode 2.6.7 recognized context and output limits and `reasoning_effort_levels`. Model changes require no config edits, but [periodic refresh](https://opencode.ai/docs/providers#gateway-model-discovery) can lag. Static `models` entries take precedence, so use a new provider ID and a dedicated environment variable when migrating. Only use trusted gateway URLs.
+Single selections include translated models by default, preserving existing configurations. For multiple selections, the console adds `-responses`, `-chat` or `-anthropic` to the provider ID. All entries share the base ID's environment variable. Enter the gateway's OpenAI URL (`/v1` or `/openai/v1`); the console preserves reverse proxy prefixes and switches to `/anthropic/v1` for Messages. Discovery paths are host-relative.
+
+| Protocol | `package` (after `@opencode/ai/providers/`) | Default `discovery.path` | Native routes |
+|---|---|---|---|
+| Responses | `openai-compatible/responses` | `/v1/discovery/responses/model/info` | OpenAI Responses or ChatGPT OAuth |
+| Chat Completions | `openai-compatible` | `/v1/discovery/chat/model/info` | OpenAI Chat |
+| Anthropic Messages | `anthropic-compatible` | `/anthropic/v1/discovery/model/info` | Anthropic |
+
+Multiple selections default to **native only**, replacing the final `/model/info` with `/native/model/info`. This filters the key's model list and capabilities, not inference routing. Models with multiple native routes can still appear under multiple providers. With this option off, Chat and Anthropic can also discover each other's models through translation, and Chat includes ChatGPT OAuth. A chained gateway only lists its own routes, not its upstream's catalog.
+
+All three endpoints use `litellm`. OpenCode 2.6.7 recognized context and output limits and `reasoning_effort_levels` on the original OpenAI endpoints. Model changes require no config edits, but [periodic refresh](https://opencode.ai/docs/providers#gateway-model-discovery) can lag. Static `models` entries take precedence, so use a new provider ID and a dedicated environment variable when migrating. Only use trusted gateway URLs.
 
 Use `openai` for ID-only discovery. For an unfamiliar logical ID, this format ignored the 72,000 context and 7,000 output limits returned by `/models` and displayed client defaults of 200,000 and 32,000. The other two formats may also display client defaults when the gateway omits limits.
 

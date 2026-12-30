@@ -182,32 +182,32 @@ func writeModelInfo(c *gin.Context, list []service.PublicModel) {
 
 // OpenCode imports every returned deployment regardless of its mode. Bind the
 // inventory to the configured adapter, not to user-supplied query parameters.
-func OpenCodeDiscovery(responses bool) gin.HandlerFunc {
+func RegisterOpenCodeDiscovery(group *gin.RouterGroup, prefix, style string) {
+	group.GET(prefix+"/model/info", OpenCodeDiscovery(style, false))
+	group.GET(prefix+"/native/model/info", OpenCodeDiscovery(style, true))
+}
+
+func OpenCodeDiscovery(style string, nativeOnly bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "private, no-store")
-		list, err := openCodeInventory(c.Request.Context(), responses)
+		list, err := openCodeInventory(c.Request.Context(), style, nativeOnly)
 		if err != nil {
-			discoveryError(c, consts.StyleOpenAI, http.StatusInternalServerError)
+			discoveryError(c, style, http.StatusInternalServerError)
 			return
 		}
 		writeModelInfo(c, list)
 	}
 }
 
-func openCodeInventory(ctx context.Context, responses bool) ([]service.PublicModel, error) {
-	style := consts.StyleOpenAI
-	if responses {
-		style = consts.StyleOpenAIRes
-	}
-	list, err := service.DiscoverModels(ctx, style, "")
+func openCodeInventory(ctx context.Context, style string, nativeOnly bool) ([]service.PublicModel, error) {
+	list, err := service.DiscoverProtocolModels(ctx, style, nativeOnly)
 	if err != nil {
 		return nil, err
 	}
-	if !responses {
-		list = slices.DeleteFunc(list, func(m service.PublicModel) bool { return !m.Chat })
-	}
 	for i := range list {
-		list[i].Chat, list[i].Responses = !responses, responses
+		list[i].Chat = style == consts.StyleOpenAI
+		list[i].Responses = style == consts.StyleOpenAIRes
+		list[i].Messages = style == consts.StyleAnthropic
 		// An omitted list invites the client to invent variants for unknown
 		// or mixed deployments. An explicit empty array suppresses inference.
 		if list[i].ReasoningEfforts == nil {

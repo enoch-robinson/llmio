@@ -11,6 +11,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/handler"
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/middleware"
@@ -135,8 +136,8 @@ func newRouter(token string) *gin.Engine {
 		v1.GET("/models", handler.OpenAIModelsHandler)
 		v1.GET("/models/*id", handler.OpenAIModelsHandler)
 		v1.GET("/model/info", handler.LiteLLMModelInfoHandler)
-		v1.GET("/discovery/responses/model/info", handler.OpenCodeDiscovery(true))
-		v1.GET("/discovery/chat/model/info", handler.OpenCodeDiscovery(false))
+		handler.RegisterOpenCodeDiscovery(v1, "/discovery/responses", consts.StyleOpenAIRes)
+		handler.RegisterOpenCodeDiscovery(v1, "/discovery/chat", consts.StyleOpenAI)
 		v1.GET("/model/:author/*id", handler.OpenRouterModelHandler)
 		v1.POST("/chat/completions", handler.ChatCompletionsHandler)
 		v1.POST("/responses", handler.ResponsesHandler)
@@ -154,6 +155,7 @@ func newRouter(token string) *gin.Engine {
 
 		v1 := anthropic.Group("/v1", authAnthropic)
 		{
+			handler.RegisterOpenCodeDiscovery(v1, "/discovery", consts.StyleAnthropic)
 			v1.GET("/models", handler.AnthropicModelsHandler)
 			v1.GET("/models/*id", handler.AnthropicModelsHandler)
 			v1.POST("/messages", handler.Messages)
