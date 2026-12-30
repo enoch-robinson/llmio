@@ -61,6 +61,7 @@
     "affinity": "亲和",
     "keyPresent": "存在缓存键",
     "upstreamKeyPresent": "上游存在缓存键",
+    "keyChanged": "本跳缓存键变化",
     "headerApplied": "已应用会话头",
     "mode": "缓存模式",
     "implicit": "隐式",

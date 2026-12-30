@@ -276,6 +276,10 @@ curl -X POST http://localhost:7070/api/auth-keys \
 | `/api/user-agents` | GET | User-Agent 去重列表。 |
 | `/api/provider-models` | GET | 上游模型名去重列表。 |
 
+普通 Responses 与 ChatGPT 订阅日志的 `prompt_tokens_details` 中，`cache_unreported: true` 表示没有有效的读取计数，此时不能将 `cached_tokens: 0` 视为零命中。`cache_write_tokens` 与 `cache_write_tokens_details` 的 `ttl_30m_tokens`、`ttl_12h_tokens` 缺失时不补零。订阅日志的 `cache_diagnostic.key_changed` 仅在能比较时返回，表示本次转发是否增删或更改缓存键，不包含键值。
+
+`GET /api/chatgpt/usage` 的每个 `periods[]` 返回 `cache_reported_input`（有效上报缓存读取量的输入 Token 总数）。`cached / cache_reported_input` 表示已计量部分的命中率，`cache_reported_input / input` 表示计量覆盖率。分母为零时对应比率未知。
+
 `/api/logs` 查询参数：
 
 | 参数 | 说明 |

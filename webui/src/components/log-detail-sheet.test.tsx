@@ -115,7 +115,7 @@ describe("LogDetailSheet · 复制诊断", () => {
       cached_tokens: 0, cache_write_tokens: 37,
       cache_write_tokens_details: { ttl_30m_tokens: 37, ttl_12h_tokens: 0 },
       cache_diagnostic: {
-        session_policy: "affinity", key_present: true, upstream_key_present: false,
+        session_policy: "affinity", key_present: true, upstream_key_present: false, key_changed: true,
         session_header_applied: false, cache_mode: "explicit", explicit_breakpoints: 0, skip_reason: "protected",
       },
     } }) })
@@ -123,7 +123,7 @@ describe("LogDetailSheet · 复制诊断", () => {
     const markdown = mocked.copyToClipboard.mock.calls[0][0]
     for (const [label, value] of [
       ["缓存写入", "37"], ["30 分钟写入", "37"], ["12 小时写入", "0"], ["会话策略", "亲和"],
-      ["存在缓存键", "是"], ["上游存在缓存键", "否"], ["已应用会话头", "否"], ["缓存模式", "显式"],
+      ["存在缓存键", "是"], ["上游存在缓存键", "否"], ["本跳缓存键变化", "是"], ["已应用会话头", "否"], ["缓存模式", "显式"],
       ["显式断点", "0"], ["跳过原因", "受保护"],
     ]) {
       expect(screen.getByText(label).parentElement).toHaveTextContent(value)

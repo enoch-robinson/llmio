@@ -145,6 +145,7 @@ export interface ChatgptUsagePeriod {
   output: number;
   /** Subset of input tokens. */
   cached: number;
+  cache_reported_input?: number;
   models: ChatgptUsageModel[];
 }
 

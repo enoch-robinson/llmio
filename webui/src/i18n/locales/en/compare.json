@@ -8,6 +8,35 @@
     "go_logs": "Pick some on the logs page"
   },
   "partial": "{{missing}} of {{total}} requests have no recorded body; prefix analysis uses only those that do.",
+  "continuity": {
+    "title": "Responses cache continuity",
+    "direction": "Selection order: #{{from}} → #{{to}}",
+    "scope": "This local comparison uses saved inbound requests and final responses, not outbound requests or raw network captures. It cannot establish a shared session or a cache hit.",
+    "unavailable": "Cannot compare inbound requests because a saved body is missing or unreadable.",
+    "overview": "Request overview",
+    "key": "Inbound cache key",
+    "definitions": "Tool definitions (ignoring order)",
+    "order": "Tool order",
+    "instructions": "Top-level instructions",
+    "developer": "Developer instructions",
+    "reasoning": "Reasoning settings",
+    "same": "Same",
+    "different": "Different",
+    "absent": "Neither provided",
+    "oneMissing": "Only one provided",
+    "unknown": "Unknown",
+    "history": {
+      "same": "Identical input history. Shared leading items: {{common}}",
+      "append": "Append-only input history starting at item {{n}}. Shared leading items: {{common}}",
+      "different": "Input history first differs at item {{n}}. Shared leading items: {{common}}",
+      "unknown": "Cannot compare input history: missing, unsupported or over the comparison limit."
+    },
+    "tokens": "Cache tokens",
+    "read": "Read: final response {{response}} · log {{log}}",
+    "write": "Write: final response {{response}} · log {{log}}",
+    "mismatch": "Counts differ",
+    "keyChanged": "Cache key changed on this hop: {{value}}"
+  },
   "prefix": {
     "title": "Shared cache prefix",
     "length": "Shared prefix entries",

@@ -82,11 +82,7 @@ func hasUsageCounters(raw json.RawMessage, allowCacheOnly bool) bool {
 		return seen
 	}
 	u := decodeUsage(raw)
-	if u == nil || u.InputTokensDetails == nil {
-		return false
-	}
-	d := u.InputTokensDetails
-	return d.CachedTokens != nil || d.CacheWriteTokens != nil || d.CacheWriteTokensDetails != nil
+	return u != nil && u.HasCacheCounters()
 }
 
 // terminal 只描述上游事件。回调、输出模式和完成时机由 adapter 处理。

@@ -126,16 +126,24 @@ func aggregateUsageFrom(u *responseUsage) *AggregateUsage {
 	if u == nil {
 		return nil
 	}
+	out := u.Aggregate()
+	if u.OutputTokensDetails != nil {
+		out.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
+	}
+	return &out
+}
+
+func (u ResponseTokenUsage) Aggregate() AggregateUsage {
 	total := u.TotalTokens
 	if total == 0 {
 		total = u.InputTokens + u.OutputTokens
 	}
-	out := &AggregateUsage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		TotalTokens:  total,
+	out := AggregateUsage{
+		InputTokens:     u.InputTokens,
+		OutputTokens:    u.OutputTokens,
+		TotalTokens:     total,
+		CacheUnreported: true,
 	}
-	out.CacheUnreported = true
 	if d := u.InputTokensDetails; d != nil {
 		if d.CachedTokens != nil {
 			out.CachedTokens = *d.CachedTokens
@@ -143,9 +151,6 @@ func aggregateUsageFrom(u *responseUsage) *AggregateUsage {
 		}
 		out.CacheWriteTokens = d.CacheWriteTokens
 		out.CacheWriteTokensDetails = d.CacheWriteTokensDetails
-	}
-	if u.OutputTokensDetails != nil {
-		out.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
 	}
 	return out
 }
@@ -570,11 +575,41 @@ type incompleteDetails struct {
 }
 
 type responseUsage struct {
-	InputTokens         int64                       `json:"input_tokens"`
-	OutputTokens        int64                       `json:"output_tokens"`
-	TotalTokens         int64                       `json:"total_tokens"`
-	InputTokensDetails  *responseInputTokenDetails  `json:"input_tokens_details"`
+	ResponseTokenUsage
 	OutputTokensDetails *responseOutputTokenDetails `json:"output_tokens_details"`
+}
+
+type ResponseTokenUsage struct {
+	InputTokens        int64                      `json:"input_tokens"`
+	OutputTokens       int64                      `json:"output_tokens"`
+	TotalTokens        int64                      `json:"total_tokens"`
+	InputTokensDetails *responseInputTokenDetails `json:"input_tokens_details"`
+}
+
+func (u ResponseTokenUsage) HasCacheCounters() bool {
+	d := u.InputTokensDetails
+	return d != nil && (d.CachedTokens != nil || d.CacheWriteTokens != nil || d.CacheWriteTokensDetails != nil)
+}
+
+func (u *ResponseTokenUsage) MergeCacheCounters(update ResponseTokenUsage) {
+	next := update.InputTokensDetails
+	if next == nil {
+		return
+	}
+	if u.InputTokensDetails == nil {
+		u.InputTokensDetails = &responseInputTokenDetails{}
+	}
+	d := u.InputTokensDetails
+	d.CachedTokens = cmp.Or(next.CachedTokens, d.CachedTokens)
+	d.CacheWriteTokens = cmp.Or(next.CacheWriteTokens, d.CacheWriteTokens)
+	if ttl := next.CacheWriteTokensDetails; ttl != nil {
+		if d.CacheWriteTokensDetails == nil {
+			d.CacheWriteTokensDetails = &CacheWriteTokensDetails{}
+		}
+		prev := d.CacheWriteTokensDetails
+		prev.TTL30mTokens = cmp.Or(ttl.TTL30mTokens, prev.TTL30mTokens)
+		prev.TTL12hTokens = cmp.Or(ttl.TTL12hTokens, prev.TTL12hTokens)
+	}
 }
 
 func decodeUsage(raw json.RawMessage) *responseUsage {

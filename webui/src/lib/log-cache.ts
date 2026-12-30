@@ -52,6 +52,7 @@ export function cacheMetadata(log: ChatLog) {
       policy: allowed(d.session_policy, ["passthrough", "affinity"]),
       keyPresent: flag(d.key_present),
       upstreamKeyPresent: flag(d.upstream_key_present),
+      keyChanged: flag(d.key_changed),
       headerApplied: flag(d.session_header_applied),
       mode: allowed(d.cache_mode, ["implicit", "explicit", "unknown"]),
       breakpoints: cacheCount(d.explicit_breakpoints),
@@ -80,6 +81,7 @@ export function cacheFields(cache: CacheMetadata, t: (key: string) => string) {
     add("policy", d.policy)
     add("keyPresent", d.keyPresent)
     add("upstreamKeyPresent", d.upstreamKeyPresent)
+    if (d.keyChanged !== null) add("keyChanged", d.keyChanged)
     add("headerApplied", d.headerApplied)
     add("mode", d.mode)
     add("breakpoints", d.breakpoints)

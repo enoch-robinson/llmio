@@ -120,7 +120,6 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
   const { t } = useTranslation("analytics")
   const hasRecords = period.reported > 0
   const totalTokens = period.input + period.output
-  const showCache = hasRecords && period.input > 0
   const tokens = (n: number) => hasRecords ? formatNumber(n) : DASH
   const models = period.models.slice(0, 5)
   const shareBase = hasRecords ? totalTokens : 0
@@ -128,28 +127,18 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
   return (
     <>
       <Panel title={t("chatgpt.overview")}>
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-5">
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
           <Stat label={t("chatgpt.total_tokens")} value={tokens(totalTokens)} />
           <Stat label={t("chatgpt.input")} value={tokens(period.input)} />
           <Stat label={t("chatgpt.output")} value={tokens(period.output)} />
-          <Stat
-            label={t("chatgpt.cache_ratio")}
-            value={showCache ? formatPercent((period.cached / period.input) * 100) : DASH}
-            sub={
-              showCache
-                ? t("chatgpt.cache_detail", {
-                    cached: formatNumber(period.cached),
-                    input: formatNumber(period.input),
-                  })
-                : undefined
-            }
-          />
           <Stat
             label={t("chatgpt.reported_requests")}
             value={`${formatNumber(period.reported)} / ${formatNumber(period.requests)}`}
           />
         </dl>
       </Panel>
+
+      <CacheStats period={period} />
 
       <Panel title={t("chatgpt.models.title")}>
         {models.length === 0 ? (
@@ -202,6 +191,50 @@ function PeriodSections({ period }: { period: ChatgptUsagePeriod }) {
         )}
       </Panel>
     </>
+  )
+}
+
+function CacheStats({ period }: { period: ChatgptUsagePeriod }) {
+  const { t } = useTranslation("analytics")
+  const { input, cached, cache_reported_input: metered } = period
+  const hasInput = period.reported > 0 && Number.isSafeInteger(input) && input > 0
+  const legacy = hasInput && metered === undefined
+  const hasCoverage =
+    hasInput && metered !== undefined && Number.isSafeInteger(metered) && metered >= 0 && metered <= input
+  const validRead = Number.isSafeInteger(cached) && cached >= 0 && cached <= (metered ?? input)
+  const hasHitRate = hasCoverage && metered > 0 && validRead
+  const showShare = hasHitRate || (legacy && validRead && cached > 0)
+  const counts = {
+    input: formatNumber(input),
+    metered: hasCoverage ? formatNumber(metered) : DASH,
+    cached: showShare ? formatNumber(cached) : DASH,
+  }
+
+  let note = t("chatgpt.cache_note")
+  if (legacy) note = t("chatgpt.cache_legacy")
+  else if (hasInput && !hasHitRate) note = t("chatgpt.cache_unreported")
+
+  return (
+    <Panel title={t("chatgpt.cache_title")}>
+      <dl className="grid gap-x-4 gap-y-3 sm:grid-cols-3">
+        <Stat
+          label={t("chatgpt.cache_coverage")}
+          value={hasCoverage ? formatPercent((metered / input) * 100) : DASH}
+          sub={hasCoverage ? t("chatgpt.cache_coverage_detail", counts) : undefined}
+        />
+        <Stat
+          label={t("chatgpt.cache_hit_rate")}
+          value={hasHitRate ? formatPercent((cached / metered) * 100) : DASH}
+          sub={hasHitRate ? t("chatgpt.cache_hit_detail", counts) : undefined}
+        />
+        <Stat
+          label={t("chatgpt.cache_ratio")}
+          value={showShare ? formatPercent((cached / input) * 100) : DASH}
+          sub={showShare ? t("chatgpt.cache_detail", counts) : undefined}
+        />
+      </dl>
+      <p className="mt-3 text-xs text-muted-foreground">{note}</p>
+    </Panel>
   )
 }
 
