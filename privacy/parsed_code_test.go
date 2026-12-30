@@ -22,6 +22,7 @@ func TestParsedCodeBindings(t *testing.T) {
 		{`let password=cfg.primary??backup??'演示';`, "SECRET", "演示"},
 		{`apiKey=a??"fallback"`, "API_KEY", "fallback"},
 		{`db_password = "example"`, "DB_PASSWORD", "example"},
+		{"password = \"demo-only\"\r\npart of the code without credentials", "SECRET", "demo-only"},
 		{`let api_key = api_key.ok_or_else(|| {
 		   let secret = "inside";
 		   anyhow::anyhow!("missing")
@@ -56,6 +57,8 @@ func TestParsedCodeNonBindings(t *testing.T) {
 		"const doc = `\nlet token = \"x\";\n`;",
 		`const doc = 'a; let token = "x";';`,
 		`token = "x" + suffix;`, `let secret = "x".to_owned();`,
+		"password = \"prefix\"\n  + suffix;\nplain text", `password = "prefix" trailing prose`,
+		"const password = \"role\"\n  in permissions;", "const password = \"example\"\n  instanceof String;",
 		`const token = get().value || "no";`, `token = a || get() || "no";`,
 		`let token = a ?? load() ?? 'no';`, `token = a == b || "no";`,
 		`const token = a || b;`, `const token = a || "x" || "no";`,

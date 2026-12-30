@@ -18,6 +18,24 @@ describe('policy disclosure', () => {
     expect(screen.getByText(/detectionSummary.*focused.*OCR/)).toBeVisible()
   })
 
+  it('explains personal limits once in the menu and follows the selected detectors after closing', async () => {
+    const user = userEvent.setup()
+    const props = { change: vi.fn(), domains: new Map<string, string>() }
+    const { rerender } = render(<PolicyControls policy={policy} {...props} />)
+    const preset = screen.getByRole('combobox', { name: 'preset' })
+    expect(preset.compareDocumentPosition(screen.getByText('sendTo')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    await user.click(preset)
+    expect(screen.getByText('personalScope')).toBeVisible()
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(Object.keys(presets))
+    await user.click(screen.getByRole('option', { name: 'strict' }))
+    expect(props.change).toHaveBeenCalledWith(presets.strict)
+    for (const plan of [presets.strict, presets.standard, { ...presets.standard, secrets: false }, presets.developer]) {
+      rerender(<PolicyControls policy={{ ...policy, ...plan }} {...props} />)
+      expect(screen.queryAllByText('personalScope')).toHaveLength(plan.personal ? 1 : 0)
+      expect(screen.getByRole('switch', { name: 'no_restore' })).toHaveAttribute('aria-checked', String(!plan.no_restore))
+    }
+  })
+
   it('keeps the actual scope, credential risk and reply choice outside optional detection edits', async () => {
     const user = userEvent.setup()
     const change = vi.fn()

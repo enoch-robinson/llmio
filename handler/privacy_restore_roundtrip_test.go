@@ -49,6 +49,27 @@ func streamRoundtripText(t *testing.T, body, deltaPath string) string {
 	return text.String()
 }
 
+func TestPrivacyPasswordBeforeProse(t *testing.T) {
+	const text = "password = \"demo-only\"\nplease rotate demo-only today"
+	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
+		content := r.text(chatProtocol.inputPath)
+		checkAbsent(t, "upstream", r.body, "demo-only")
+		if strings.Count(content, privacy.Prefix) != 2 {
+			t.Error("expected both the assignment and its copy to be masked")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, chatProtocol.reply, content)
+	})
+	publish(t, setupPrivacyScope(t, up.URL, "focused", syntheticSQLite))
+	w := chatProtocol.send(chatProtocol.router(), text, false)
+	body := checkGateway(t, "client", w, 200, "", privacy.Prefix)
+	if gjson.Get(body, chatProtocol.outputPath).Str != text {
+		t.Error("client did not receive the original text")
+	}
+	waitRelayLogs(t)
+	checkCalls(t, "password before prose", 1, up)
+}
+
 // One round trip covers personal data, two escaped credentials and code
 // references. Each SSE marker spans two events.
 func TestPrivacyGateway(t *testing.T) {

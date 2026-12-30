@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
 import { batchDraft, presets, type Scope, type Snapshot } from '@/lib/privacy'
 import { notifyPrivacyPublished, useDrawerPublish } from '@/lib/privacy-publish'
-import { Choice, CredentialHint } from './privacy-controls'
+import { DetectionHints, PresetChoice } from './privacy-controls'
 import { PrivacyPicker } from './privacy-picker'
 import { Button } from './ui/button'
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from './ui/sheet'
@@ -75,9 +75,8 @@ function BatchEditor({ kind, options, close }: {
       <PrivacyPicker label={t(label[kind])} empty={t('pickTargets')} values={values} options={options}
         source={source} change={v => { setValues(v); resetReview() }} />
       <span className="-mb-2 font-medium">{t('preset')}</span>
-      <Choice label={t('preset')} value={preset} options={(Object.keys(presets) as (keyof typeof presets)[]).map(k => [k, t(k)])}
-        onChange={v => { setPreset(v as keyof typeof presets); resetReview() }} />
-      <CredentialHint scope={plan.credential_scope} />
+      <PresetChoice value={preset} onChange={v => { setPreset(v); resetReview() }} />
+      <DetectionHints policy={plan} />
       <p className="text-muted-foreground">{t(plan.no_restore ? 'restoreDenied' : 'restoreAllowed')}</p>
       {conflict && <p role="alert">{t('conflict')}</p>}
       {snapshot && !conflict && (draft ? (

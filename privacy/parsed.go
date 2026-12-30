@@ -25,18 +25,7 @@ const (
 // but cannot produce a finding or switch to a legacy detector.
 func (s *scanner) parsed(text, key string) error {
 	s.auditKey = key == "@key"
-	var expanded, focused, personal, infra bool
-	for _, p := range s.plan.policies {
-		if p.Secrets {
-			if p.CredentialScope == "focused" {
-				focused = true
-			} else {
-				expanded = true
-			}
-		}
-		personal = personal || p.Personal
-		infra = infra || p.Infrastructure
-	}
+	plan := s.plan
 	var seen map[match]bool
 	var focusedPass bool
 	dispatch := func(kind, rule string, start, end int) {
@@ -92,7 +81,7 @@ func (s *scanner) parsed(text, key string) error {
 			}
 		}
 	}
-	if expanded || focused {
+	if plan.expanded || plan.focused {
 		at := time.Now()
 		input := s.credentialInput(text)
 		code := strings.Contains(text, "=") && strings.ContainsAny(text, "\"'`")
@@ -110,18 +99,18 @@ func (s *scanner) parsed(text, key string) error {
 				parser.code(text)
 			}
 		}
-		if expanded {
+		if plan.expanded {
 			scan(false)
 		}
-		if focused && s.err == nil {
+		if plan.focused && s.err == nil {
 			scan(true)
 		}
 		s.plan.Profile.Credentials += time.Since(at)
 	}
-	if s.err == nil && (personal || infra) {
+	if s.err == nil && (plan.personal || plan.infrastructure) {
 		at := time.Now()
-		parsePersonal(text, key, personal, infra, emit)
-		if personal {
+		parsePersonal(text, key, plan.personal, plan.infrastructure, emit)
+		if plan.personal {
 			s.plan.Profile.Personal += time.Since(at)
 		} else {
 			s.plan.Profile.Other += time.Since(at)

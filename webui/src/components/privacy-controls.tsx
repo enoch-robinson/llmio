@@ -15,10 +15,11 @@ import {
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from './ui/alert-dialog'
 
-export function Choice({ label, value, options, onChange, className, disabled }: {
+export function Choice({ label, value, options, onChange, className, disabled, menuHint }: {
   label: string
   value: string
   options: [string, ReactNode][]
+  menuHint?: string
   onChange: (value: string) => void
   className?: string
   disabled?: boolean
@@ -31,12 +32,15 @@ export function Choice({ label, value, options, onChange, className, disabled }:
           {typeof selected === 'string' ? <span className="truncate">{selected}</span> : selected}
         </SelectValue>
       </SelectTrigger>
-      <SelectContent className="w-[var(--radix-select-trigger-width)] max-w-[90vw]">
+      <SelectContent className={cn('w-[var(--radix-select-trigger-width)] max-w-[90vw]',
+        menuHint && '[&_[data-radix-select-viewport]]:min-w-0')}>
+        {menuHint && <p className="px-3 py-2 text-xs leading-relaxed text-muted-foreground">{menuHint}</p>}
         {options.map(([key, text]) => (
           <SelectItem key={key} value={key} className="min-w-0 [&>span:last-child]:min-w-0">
             {typeof text === 'string'
               ? <span className="min-w-0 whitespace-normal break-words [overflow-wrap:anywhere]">{text}</span>
               : text}
+
           </SelectItem>
         ))}
       </SelectContent>
@@ -239,6 +243,21 @@ export function InspectionIssues({ issues }: { issues?: InspectionIssue[] }) {
     </ul>
   )
 }
+
+type Preset = keyof typeof presets
+
+export function PresetChoice({ value, onChange }: { value: string; onChange: (preset: Preset) => void }) {
+  const { t } = useTranslation('privacy')
+  const options: [string, ReactNode][] = (Object.keys(presets) as Preset[]).map(key => [key,
+    <span className="min-w-0 whitespace-normal text-start [overflow-wrap:anywhere]">{t(key)}</span>,
+  ])
+  if (value === 'customPreset') options.push([value, t('customPreset')])
+  return <Choice label={t('preset')} value={value} options={options}
+    className="min-h-(--control-md) py-1.5 data-[size=default]:h-auto"
+    menuHint={t('personalScope')}
+    onChange={key => { if (Object.hasOwn(presets, key)) onChange(key as Preset) }} />
+}
+
 export function ProtectionPreset({ policy, change }: PolicyFields) {
   const { t } = useTranslation('privacy')
   const selected = presetOf(policy)
@@ -247,9 +266,7 @@ export function ProtectionPreset({ policy, change }: PolicyFields) {
       <span className="flex items-center gap-1 text-sm font-medium">{t('preset')}
         <Help label={t('helpFor', { name: t('preset') })}>{t('presetHint')}</Help>
       </span>
-      <Choice label={t('preset')} value={selected}
-        options={[...Object.keys(presets) as (keyof typeof presets)[], ...(selected === 'customPreset' ? [selected] as const : [])].map(k => [k, t(k)])}
-        onChange={v => { if (v in presets) change(presets[v as keyof typeof presets]) }} />
+      <PresetChoice value={selected} onChange={key => change(presets[key])} />
       {selected === 'customPreset' && <p className="text-xs text-status-warning-ink">{t('presetReset')}</p>}
     </div>
   )
@@ -279,15 +296,16 @@ function DetectionSummary({ policy }: { policy: Policy }) {
   return <p>{t('detectionSummary')} · {items.join(' · ') || t('noDetection')}</p>
 }
 
-export function CredentialHint({ scope, relaxed }: { scope: Policy['credential_scope']; relaxed?: boolean }) {
+export function DetectionHints({ policy }: { policy: Pick<Policy, 'secrets' | 'credential_scope' | 'personal'> }) {
   const { t } = useTranslation('privacy')
-  const focused = scope === 'focused'
-  return (
-    <div className={cn('flex items-center gap-1 text-xs text-muted-foreground', relaxed && 'leading-relaxed')}>
+  const focused = policy.credential_scope === 'focused'
+  return <>
+    {policy.personal && <p className={hint}>{t('personalScope')}</p>}
+    {policy.secrets && <div className={cn(hint, 'flex items-center gap-1')}>
       {t(focused ? 'focusedHint' : 'expandedHint')}
       <Help label={t('helpFor', { name: t('credentialScope') })}>{t(focused ? 'focusedDetail' : 'expandedDetail')}</Help>
-    </div>
-  )
+    </div>}
+  </>
 }
 
 export function PolicyControls({ policy, change, domains, expert, audit, onRegister, onAudit }: PolicyFields & {
@@ -305,21 +323,23 @@ export function PolicyControls({ policy, change, domains, expert, audit, onRegis
     <AuditLevel audit={audit} onAudit={onAudit} />
   </>
   const heading = 'flex items-center gap-2 border-t pt-4 text-sm font-semibold [&_svg]:size-4 [&_svg]:text-muted-foreground'
+  const destinations = <>
+    <h3 className={heading}><LockKeyhole aria-hidden />{t('sendTo')}</h3>
+    <DomainPicker mode="domains" domains={domains} values={policy.domains} onRegister={onRegister} change={domains => change({ domains })} />
+    {(expert || domains.size > 0 || !!policy.domains?.length) && <p className={hint}>{t('domainHint')}</p>}
+    <UncheckedContent policy={policy} domains={domains} change={change} onRegister={onRegister} />
+    {!enforce && <p className={hint}>{t('enforceOnly')}</p>}
+  </>
   return (
     <>
-      {(enforce || expert) && <>
-        <h3 className={heading}><LockKeyhole aria-hidden />{t('sendTo')}</h3>
-        <DomainPicker mode="domains" domains={domains} values={policy.domains} onRegister={onRegister} change={domains => change({ domains })} />
-        <p className={hint}>{t('domainHint')}</p>
-        <UncheckedContent policy={policy} domains={domains} change={change} onRegister={onRegister} />
-        {!enforce && <p className={hint}>{t('enforceOnly')}</p>}
-      </>}
-      <h3 className={heading}><ScanSearch aria-hidden />{t('modify')}</h3>
+      {expert && destinations}
+      {!compact && <h3 className={heading}><ScanSearch aria-hidden />{t('modify')}</h3>}
       {enforce && <ProtectionPreset policy={policy} change={change} />}
       {compact && (policy.ocr || presetOf(policy) === 'customPreset') &&
         <div className={hint}><DetectionSummary policy={policy} /></div>}
       {!compact && detection}
-      {policy.secrets && <CredentialHint scope={policy.credential_scope} relaxed />}
+      <DetectionHints policy={policy} />
+      {enforce && <p className={hint}>{t('stackHint')}</p>}
       {compact && <PrivacySection icon={ScanSearch} title={t('adjustDetection')}>{detection}</PrivacySection>}
       <div className="flex items-center justify-between gap-3 text-sm">
         <span className="flex items-center gap-1">
@@ -329,6 +349,7 @@ export function PolicyControls({ policy, change, domains, expert, audit, onRegis
         <Switch id={restore} checked={!policy.no_restore} onCheckedChange={on => change({ no_restore: !on })} />
       </div>
       {enforce && !!policy.tool_fields?.length && <p className="text-xs text-status-warning-ink">{t('retainedTools')}</p>}
+      {compact && destinations}
       <h3 className={heading}><Database aria-hidden />{t('keep')}</h3>
       <p className={hint}>{t('metadataHint')}</p>
       <AuditLevel audit={audit} onAudit={onAudit} />
@@ -366,7 +387,6 @@ export function PolicyResult({ policy }: { policy: Policy }) {
   return (
     <div className="grid min-w-0 gap-2 text-sm [overflow-wrap:anywhere]">
       {!off && <div aria-live="polite" className="grid gap-1 text-xs leading-relaxed text-status-warning-ink empty:hidden">{notices}</div>}
-      {!off && <p className={hint}>{t('stackHint')}</p>}
       <PrivacySection key={policy.mode} icon={ShieldCheck} title={t(off ? 'ifEnforced' : 'policyResult')}>
         <p>{t('sendTo')} · {t('domains')}: {policy.domains?.join(', ') || t('unrestricted')}</p>
         <p>{t('unchecked')} · {policy.allow_unchecked?.length

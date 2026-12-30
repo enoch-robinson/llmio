@@ -277,6 +277,11 @@ func (b Binding) matchesRoute(provider, association uint) bool {
 func (p *Plan) addPolicy(rule *compiled) {
 	p.policies = append(p.policies, rule)
 	p.scoped = p.scoped || len(rule.fields) > 0
+	p.hasExceptions = p.hasExceptions || p.scoped || len(rule.Allow) > 0
+	p.focused = p.focused || rule.Secrets && rule.CredentialScope == "focused"
+	p.expanded = p.expanded || rule.Secrets && rule.CredentialScope != "focused"
+	p.personal = p.personal || rule.Personal
+	p.infrastructure = p.infrastructure || rule.Infrastructure
 	p.RestoreText = p.RestoreText && !rule.NoRestore
 	p.OCR = p.OCR && rule.OCR
 	p.Enforce = p.Enforce || rule.Mode == "enforce"

@@ -32,6 +32,20 @@ it('reviews the added protection, IO and independent original audit before any w
   expect(apiRequest).toHaveBeenCalledTimes(1)
 })
 
+it('shows personal limits and requires another review after switching presets', async () => {
+  const { review } = batch()
+  await review('QA')
+  const user = userEvent.setup()
+  const preset = screen.getByRole('combobox', { name: 'preset' })
+  expect(preset).toHaveTextContent('recommended')
+  await user.click(preset)
+  await user.click(screen.getByRole('option', { name: /standard/ }))
+  expect(screen.getByText('personalScope')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'publish' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'reviewBatch' })).toBeEnabled()
+  expect(apiRequest).toHaveBeenCalledTimes(1)
+})
+
 it('批量发布迟到仍通知覆盖率刷新，不关闭重开的草稿', async () => {
   const { review, click, close } = batch()
   await review('QA')

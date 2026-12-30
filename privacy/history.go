@@ -65,7 +65,7 @@ func (s *scanner) historyRules(text, key string) error {
 		return s.parsed(text, key)
 	}
 	p := s.plan
-	if p.Engine == nil || p.history == nil || p.Key == 0 || len(p.policies) == 0 || !s.cacheableRules() {
+	if p.Engine == nil || p.history == nil || p.Key == 0 || len(p.policies) == 0 || p.hasExceptions {
 		return s.parsed(text, key)
 	}
 	h := p.history()
@@ -134,15 +134,6 @@ func (s *scanner) rememberMatch(p *compiled, kind string, start, end int) {
 	})
 }
 
-func (s *scanner) cacheableRules() bool {
-	for _, p := range s.plan.policies {
-		if len(p.fields) != 0 || len(p.Allow) != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // The complete marker changes per request, but the short segments either
 // side of it, JSON keys and roles often recur hundreds of times in one walk.
 type cleanScalar struct {
@@ -161,7 +152,7 @@ func (s *scanner) shortRules(text, key string) error {
 	if err := s.parsed(text, key); err != nil {
 		return err
 	}
-	if s.count == current.count && s.cacheableRules() {
+	if s.count == current.count && !s.plan.hasExceptions {
 		s.shortClean[s.nextClean] = current
 		s.nextClean = (s.nextClean + 1) % len(s.shortClean)
 	}

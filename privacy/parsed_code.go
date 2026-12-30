@@ -191,6 +191,12 @@ func parseCodeStatements(text string, bind func(string, int, int, bool)) {
 	var stack []rune
 	var stmt []codeToken
 	var bindings []codeBinding
+	finishStatement := func() {
+		if binding, ok := codeStatement(stmt); ok {
+			bindings = append(bindings, binding)
+		}
+		stmt = stmt[:0]
+	}
 	for {
 		k := s.Scan()
 		if invalid || len(stack) > 128 {
@@ -219,6 +225,10 @@ func parseCodeStatements(text string, bind func(string, int, int, bool)) {
 			top = stack[len(stack)-1]
 		}
 		switch k {
+		case lex.Ident:
+			if top == 0 && len(stmt) > 0 && startsNewStatement(text, stmt[len(stmt)-1], t) {
+				finishStatement()
+			}
 		case '#', '/':
 			// Unsupported raw-string delimiters and regex literals cannot
 			// safely be treated as ordinary punctuation.
@@ -236,10 +246,7 @@ func parseCodeStatements(text string, bind func(string, int, int, bool)) {
 			stmt = stmt[:0]
 		case ';', lex.EOF:
 			if top == 0 || top == '{' {
-				if binding, ok := codeStatement(stmt); ok {
-					bindings = append(bindings, binding)
-				}
-				stmt = stmt[:0]
+				finishStatement()
 			}
 			if k == lex.EOF {
 				if top == 0 && !invalid {
@@ -257,6 +264,17 @@ func parseCodeStatements(text string, bind func(string, int, int, bool)) {
 			stmt = append(stmt, t)
 		}
 	}
+}
+
+func startsNewStatement(text string, last, next codeToken) bool {
+	if last.kind != lex.String {
+		return false
+	}
+	switch next.text {
+	case "in", "instanceof", "as", "satisfies":
+		return false
+	}
+	return strings.Contains(text[last.pos+len(last.text):next.pos], "\n")
 }
 
 const maxCodeStatement = 128

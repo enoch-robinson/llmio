@@ -35,7 +35,9 @@ type Plan struct {
 	conditional               []*compiled
 	RouteDuration             time.Duration
 	ProviderID, AssociationID uint
-	scoped                    bool
+	scoped, hasExceptions     bool
+	focused, expanded         bool
+	personal, infrastructure  bool
 
 	*Engine
 	Key                                         uint
@@ -273,7 +275,7 @@ func (s *scanner) scanText(text, key string) error {
 		return nil
 	}
 	err := s.scanField(text, key)
-	if err == nil && current.count == s.count && s.cacheableRules() {
+	if err == nil && current.count == s.count && !s.plan.hasExceptions {
 		s.clean = current
 	}
 	return err
@@ -421,26 +423,27 @@ func (p *Plan) recheck(ctx context.Context, raw []byte, domain string, associati
 }
 
 func (p *Plan) union(target string) *Plan {
-	dest := p.Engine.MatchRequest(p.Key, target)
-	if dest == nil {
+	matched := p.Engine.MatchRequest(p.Key, target)
+	if matched == nil {
 		return nil
 	}
-	merge := func(src, added []*compiled) []*compiled {
-		out := slices.Clone(src)
-		for _, rule := range added {
-			if !slices.Contains(src, rule) {
-				out = append(out, rule)
-			}
-		}
-		return out
-	}
+	dest := p.Engine.newPlan(p.Key)
 	dest.Profile, dest.Trace, dest.Route = p.Profile, p.Trace, p.Route
-	dest.policies = merge(p.policies, dest.policies)
-	dest.conditional = merge(p.conditional, dest.conditional)
-	dest.scoped = p.scoped || dest.scoped
-	dest.Enforce = p.Enforce || dest.Enforce
-	dest.OCR = p.OCR && dest.OCR
-	dest.RestoreText = p.RestoreText && dest.RestoreText
+	dest.policies = make([]*compiled, 0, len(p.policies)+len(matched.policies))
+	for _, rule := range p.policies {
+		dest.addPolicy(rule)
+	}
+	for _, rule := range matched.policies {
+		if !slices.Contains(p.policies, rule) {
+			dest.addPolicy(rule)
+		}
+	}
+	dest.conditional = slices.Clone(p.conditional)
+	for _, rule := range matched.conditional {
+		if !slices.Contains(p.conditional, rule) {
+			dest.conditional = append(dest.conditional, rule)
+		}
+	}
 	if p.preview != nil {
 		dest.preview = new(previewTrace)
 	}
