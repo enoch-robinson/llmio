@@ -1,4 +1,3 @@
-import type { Scope } from "@/lib/privacy"
 import { toast } from "sonner"
 import type { TFunction } from "i18next"
 import { useTranslation } from "react-i18next"
@@ -124,14 +123,13 @@ export function toFormValues(model: Model): ModelFormValues {
 type Options = {
   onUpdated: (model: Model) => void
   onCreated: (model: Model) => void
-  onConfigure?: (scope: Scope) => void
 }
 
-export function useModelEditor({ onUpdated, onCreated, onConfigure }: Options) {
+export function useModelEditor({ onUpdated, onCreated }: Options) {
   const { t } = useTranslation("models")
   const { open, editing, saving, begin, close, save } = useEditor<Model>()
 
-  function submit({ discovery: fields, ...base }: ModelFormValues, configure = false) {
+  function submit({ discovery: fields, ...base }: ModelFormValues) {
     return save(
       async () => {
         const discovery = discoveryRequestPayload(fields, {
@@ -145,7 +143,6 @@ export function useModelEditor({ onUpdated, onCreated, onConfigure }: Options) {
         return saved
       },
       saved => {
-        if (!editing && configure) onConfigure?.({ kind: "models", id: saved.ID, name: saved.Name })
         toast.success(t(editing ? "toast.model_updated" : "toast.model_created", { name: saved.Name }))
       },
       error => {

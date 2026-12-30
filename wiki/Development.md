@@ -8,7 +8,7 @@
 |---|---|
 | Go | 使用 [go.mod](../go.mod) 的 `go` 版本。 |
 | Bun | 使用 [webui/package.json](../webui/package.json) 的 `packageManager` 指定版本。 |
-| Python 3 | `make test-tools` 的隐私评估测试使用 `python3` 标准库，无需额外安装 Python 包。 |
+| Python 3 | `make test-tools` 的端到端矩阵脚本单元测试使用 `python3` 标准库，无需额外安装 Python 包。 |
 | ShellCheck | `make check-workflows`、`make check-fast` 和全量 CI 需要 `shellcheck`。优先使用本机 `actionlint`；缺少时通过 `go run` 运行 v1.7.12，首次需下载 Go 模块。离线开发请预装两者。 |
 | SQLite | 不需要单独安装。项目使用纯 Go 驱动。 |
 
@@ -98,7 +98,7 @@ bun run build
 | `make check-fast` | 格式、工作流和工具回归，不构建前端。 |
 | `make check-workflows` | Bun 校验 Action 版本、运行时版本和发布依赖，用模拟 `gh` 执行发布预检，再运行 ShellCheck、Actionlint。不访问真实发布目标。 |
 | `make check` | 前端 lint、类型检查和 Go vet。 |
-| `make test-tools` | 提交检查工具与隐私评估脚本的回归测试。 |
+| `make test-tools` | 提交检查工具与端到端矩阵脚本的回归测试。 |
 | `make test` | 工具回归测试、Go 与前端单测。 |
 | `make test-full` | 工具回归测试和两端覆盖率门禁。 |
 | `make test-race` | 鉴权、隐私、流式改动的竞态检查。默认包见 [makefile](../makefile) 的 `RACE_PACKAGES`，按影响范围补测。 |
@@ -227,7 +227,7 @@ GOFLAGS=-tags=devui LLMIO_DISCOVERY_AUTO=false python3 e2e/run_matrix.py --upstr
 
 ## 数据库变更
 
-- 实体定义在 `models/`。变更前先读 [SQLite 启动与结构检查](../docs/db-schema.md)。只在空库建表，结构不匹配的已有库会被拒绝。
+- 实体定义在 `models/`。变更前先读 [SQLite 启动与结构检查](../docs/db-schema.md)。启动时初始化空库、迁移支持的旧库，拒绝未知结构或未来版本。用副本验证[升级与重启](Deployment.md#升级前确认隐私保护已移除)。
 - 新增大表或索引时，先在真实规模的库副本上测量，再提交。
 
 ## 提交规范

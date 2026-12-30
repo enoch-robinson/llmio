@@ -2,11 +2,6 @@ import { PageContainer, PageHeader } from "@/components/page"
 import { Link } from "react-router-dom"
 import { formatExpiryMoment } from "@/routes/auth-key-expiry"
 import { AuthKeyForm, IoLogHelp } from "@/routes/auth-keys/auth-key-form"
-import type { Scope } from "@/lib/privacy"
-import { BatchPrivacy } from "@/components/privacy-setup"
-import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
-import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
-import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 import { useEditor } from "@/hooks/use-editor"
 import { ActionButton, RowActions } from "@/components/row-actions"
@@ -73,9 +68,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-type KeyDialog =
-  | { kind: "preview" | "opencode" | "delete"; item: AuthKey }
-  | { kind: "privacy"; scope: Scope };
+type KeyDialog = { kind: "preview" | "opencode" | "delete"; item: AuthKey };
 
 type KeyMaskLayout = "desktop" | "mobile";
 
@@ -212,7 +205,7 @@ function ExpiryValue({ item }: { item: AuthKey }) {
 }
 
 export default function AuthKeysPage() {
-  const { t } = useTranslation(['auth-keys', 'common', 'privacy']);
+  const { t } = useTranslation(['auth-keys', 'common']);
   const editor = useEditor<AuthKey>();
   const [dialog, setDialog] = useState<KeyDialog>();
   const closeDialog = () => setDialog(undefined);
@@ -314,20 +307,14 @@ export default function AuthKeysPage() {
     toast.error(t(`toast.${action}`, { message }));
   };
 
-  const onSubmit = (payload: AuthKeyPayload, configure: boolean) => {
+  const onSubmit = (payload: AuthKeyPayload) => {
     return editor.save(
       async () => {
-        const saved = editor.editing
-          ? await updateAuthKey(editor.editing.ID, payload)
-          : await createAuthKey(payload);
+        if (editor.editing) await updateAuthKey(editor.editing.ID, payload);
+        else await createAuthKey(payload);
         refreshList();
-        return saved;
       },
-      saved => {
-        if (!editor.editing && configure) {
-          setDialog({ kind: "privacy", scope: { kind: "auth_key_ids", id: saved.ID, name: saved.Name } });
-        }
-      },
+      () => undefined,
       error => reportFailure("save_failed", error),
     );
   };
@@ -374,8 +361,6 @@ export default function AuthKeysPage() {
   const hasFilter =
     searchInput.trim() !== "" || status !== "all" || scope !== "all";
 
-  const showPrivacy = usePrivacyManagement();
-  const coverage = usePrivacyCoverage("auth_key_ids", list);
 
   const renderActions = (item: AuthKey) => (
     <RowActions>
@@ -412,9 +397,6 @@ export default function AuthKeysPage() {
     return {
       item,
       actions: renderActions(item),
-      privacy: showPrivacy && (
-        <PrivacyButton summary={coverage(item.ID)} target={{ kind: "auth_key_ids", id: item.ID, name: item.Name }} />
-      ),
       status: item.Status ? filterOptions.status.active : filterOptions.status.inactive,
       allModels: item.AllowAll && <Badge>{t("table.all_models")}</Badge>,
       modelBadges: !item.AllowAll && models.length > 0 && (
@@ -452,15 +434,11 @@ export default function AuthKeysPage() {
 
   return (
     <PageContainer>
-      {dialog?.kind === "privacy" && <CreatedPrivacy scope={dialog.scope} close={closeDialog} />}
       <PageHeader title={t('title')}>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <BatchPrivacy kind="auth_key_ids" options={() => new Map(authKeys.map(k => [String(k.ID), k.Name]))} />
-          <Button onClick={() => editor.begin()} className="shrink-0 gap-1.5">
-            <Plus className="size-4" aria-hidden="true" />
-            {t('form.create_title')}
-          </Button>
-        </div>
+        <Button onClick={() => editor.begin()} className="shrink-0 gap-1.5">
+          <Plus className="size-4" aria-hidden="true" />
+          {t('form.create_title')}
+        </Button>
       </PageHeader>
 
       <div className="flex flex-col gap-1.5">
@@ -541,7 +519,6 @@ export default function AuthKeysPage() {
                           <TableHead>{t('table.usage_count')}</TableHead>
                           <TableHead>{t('table.last_used')}</TableHead>
                           <TableHead>{t('table.status')}</TableHead>
-                          {showPrivacy && <TableHead>{t('privacy:title')}</TableHead>}
                           <TableHead>{t('table.actions')}</TableHead>
                         </TableRow>
                     </TableHeader>
@@ -564,7 +541,6 @@ export default function AuthKeysPage() {
                           <TableCell>
                             <div className="flex items-center gap-1.5">{row.toggle}</div>
                           </TableCell>
-                          {showPrivacy && <TableCell>{row.privacy}</TableCell>}
                           <TableCell>{row.actions}</TableCell>
                         </TableRow>
                       ))}
@@ -622,7 +598,6 @@ export default function AuthKeysPage() {
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-                        {row.privacy}
                         {row.actions}
                       </div>
                     </div>

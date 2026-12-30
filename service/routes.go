@@ -14,7 +14,6 @@ import (
 
 var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback setting")
 var ErrInvalidCacheSessionPolicy = errors.New("invalid cache_session_policy: use passthrough or affinity (ChatGPT OAuth only)")
-var ErrBoundRoute = errors.New("update the privacy policy before moving this association")
 var ErrInvalidRouteWeight = errors.New("weight must be greater than 0")
 
 type RouteForm struct {
@@ -203,20 +202,12 @@ func ReplaceRouteWithTier(ctx context.Context, id uint, updates models.ModelWith
 }
 
 func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider, policy *string, fallback *bool, clearPeak bool) error {
-	// Serialize identity changes with publication: a successful binding check
-	// must not race a move of the same link to a different model or provider.
-	policyMu.Lock()
-	defer policyMu.Unlock()
 	return writeRoute(ctx, func(tx *gorm.DB) error {
 		var current models.ModelWithProvider
 		if err := tx.First(&current, id).Error; err != nil {
 			return err
 		}
 		providerID := cmp.Or(updates.ProviderID, current.ProviderID)
-		moving := providerID != current.ProviderID || cmp.Or(updates.ModelID, current.ModelID) != current.ModelID
-		if moving && PrivacyEngine().ReferencesAssociation(id) {
-			return ErrBoundRoute
-		}
 		updates.Weight = cmp.Or(updates.Weight, current.Weight)
 		if !validRouteWeight(updates.Weight) {
 			return ErrInvalidRouteWeight

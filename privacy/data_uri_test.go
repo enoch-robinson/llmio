@@ -24,7 +24,7 @@ func TestParseDataURI(t *testing.T) {
 		{"data:;base64;base64,notes", false, false},
 	} {
 		image, ok := parseDataURI(tc.text)
-		if image != tc.image || ok != tc.ok || imageDataURI(tc.text) != tc.image {
+		if image != tc.image || ok != tc.ok {
 			t.Errorf("%q: got (%v, %v), want (%v, %v)", tc.text, image, ok, tc.image, tc.ok)
 		}
 	}
@@ -38,44 +38,28 @@ func TestDataURIOrdinaryText(t *testing.T) {
 		`{"text":"data:image/ 是图片媒体类型的前缀"}`,
 		`{"content":[{"text":"da"},{"text":"ta: [DONE]"}]}`,
 	} {
-		p := engineFor(t, policy()).Match(1, "m")
-		out, err := p.Inspect(t.Context(), []byte(raw))
-		if err != nil || string(out) != raw || p.Partial || len(p.Issues) != 0 {
-			t.Errorf("%s: %v, %s, %v", raw, err, out, p.Issues)
+		got, err := Analyze(t.Context(), []byte(raw))
+		if err != nil || got.Partial {
+			t.Errorf("%s: %v, %+v", raw, err, got)
 		}
 	}
 }
-
 func TestDataURIInspection(t *testing.T) {
-	for _, tc := range []struct{ reason, raw string }{
-		{"attachment", `{"text":"data:,hello"}`},
-		{"attachment", `{"text":"DaTa:text/plain;charset=UTF-8;BASE64,QQ=="}`},
-		{"image", `{"text":" \tDATA:IMAGE/png;BASE64,QQ=="}`},
-		{"image", `{"image_url":{"url":"data:image/png;base64,QQ=="}}`},
-		{"image", `{"image_url":"data:image/ not a URI"}`},
-		{"image", `{"type":"input_image","url":"data: [DONE]"}`},
-		{"image", `{"inlineData":{"mimeType":"image/png","data":"data:image/"}}`},
-		{"attachment", `{"file_data":"data: 示例资料"}`},
-	} {
-		cfg := policy()
-		p := engineFor(t, cfg).Match(1, "m")
-		if _, err := p.Inspect(t.Context(), []byte(tc.raw)); err != Opaque || len(p.Issues) != 1 || p.Issues[0].Reason != tc.reason {
-			t.Errorf("%s: %v, %v", tc.raw, err, p.Issues)
-		}
-		cfg.AllowUnchecked = []string{tc.reason}
-		p = engineFor(t, cfg).Match(1, "m")
-		out, err := p.Inspect(t.Context(), []byte(tc.raw))
-		if err != nil || string(out) != tc.raw || !p.Partial {
-			t.Errorf("%s: %v, %s, %v", tc.raw, err, out, p.Issues)
-		}
-	}
 	for _, raw := range []string{
+		`{"text":"data:,hello"}`,
+		`{"text":"DaTa:text/plain;charset=UTF-8;BASE64,QQ=="}`,
+		`{"text":" \tDATA:IMAGE/png;BASE64,QQ=="}`,
+		`{"image_url":{"url":"data:image/png;base64,QQ=="}}`,
+		`{"image_url":"data:image/ not a URI"}`,
+		`{"type":"input_image","url":"data: [DONE]"}`,
+		`{"inlineData":{"mimeType":"image/png","data":"data:image/"}}`,
+		`{"file_data":"data: 示例资料"}`,
 		`{"content":[{"text":"da"},{"text":"ta:;base64,QQ=="}]}`,
 		`{"parts":[{"text":"DATA:ima"},{"text":"ge/png;base64,QQ=="}]}`,
 	} {
-		p := engineFor(t, policy()).Match(1, "m")
-		if _, err := p.Inspect(t.Context(), []byte(raw)); err != Opaque {
-			t.Errorf("%s: %v", raw, err)
+		got, err := Analyze(t.Context(), []byte(raw))
+		if err != nil || !got.Partial {
+			t.Errorf("%s: %v, %+v", raw, err, got)
 		}
 	}
 }

@@ -29,7 +29,7 @@ func flushTestLogs(parent context.Context) error {
 	defer cancel()
 	if err := FlushLogWriter(ctx); err != nil {
 		w := theLogWriter
-		return fmt.Errorf("等待日志落库 (pending=%d billing=%d audits=%d): %w", w.pending.Load(), len(w.ch), len(w.audits), err)
+		return fmt.Errorf("等待日志落库 (pending=%d billing=%d): %w", w.pending.Load(), len(w.ch), err)
 	}
 	return nil
 }

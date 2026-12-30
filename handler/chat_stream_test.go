@@ -281,7 +281,7 @@ func checkLogPipe(t *testing.T, chunks, size int, concurrent bool, delay time.Du
 	}
 	w := &discardResp{}
 	start := time.Now()
-	err := forwardChunks(w, &countBody{n: chunks, size: size}, log, true, false, nil)
+	err := forwardChunks(w, &countBody{n: chunks, size: size}, log, true, false)
 	elapsed := time.Since(start)
 	log.CloseWithError(err)
 	if !concurrent {

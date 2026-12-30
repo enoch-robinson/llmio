@@ -41,7 +41,7 @@ func (b *BridgeNotes) tierContext(ctx context.Context, tier string, fallback boo
 	})
 }
 
-// Append only fixed codes, including in protected logs. Never infer a served
+// Append only fixed codes. Never infer a served
 // tier from latency, a model alias, or a missing upstream field.
 func (s subscriptionOutcome) tierNotes(notes string) string {
 	if s.requested == "" {

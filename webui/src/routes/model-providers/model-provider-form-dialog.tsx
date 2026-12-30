@@ -1,5 +1,3 @@
-import { withPrivacyChoice } from "@/lib/privacy"
-import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -205,7 +203,7 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(submit))} className="flex min-h-0 flex-1 flex-col gap-3">
+          <form onSubmit={form.handleSubmit(submit)} className="flex min-h-0 flex-1 flex-col gap-3">
             <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {selectEntity("model_id")}
@@ -482,7 +480,6 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
               />
             </div>
 
-            {!editing && <PrivacyAfterCreate />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={close}>
                 {t('association_form.cancel')}

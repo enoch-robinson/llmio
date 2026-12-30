@@ -5,7 +5,6 @@ import { zodResolver } from "@hookform/resolvers/zod"
 import { ChevronDownIcon, RefreshCw } from "lucide-react"
 import { z } from "zod"
 import { HelpPopover } from "@/components/help-popover"
-import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { Button } from "@/components/ui/button"
 import { Calendar } from "@/components/ui/calendar"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -15,7 +14,6 @@ import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import type { AuthKey, AuthKeyPayload, Model } from "@/lib/api"
-import { withPrivacyChoice } from "@/lib/privacy"
 import type { useResource } from "@/lib/use-resource"
 import { cn } from "@/lib/utils"
 import { localEndOfDayIso } from "@/routes/auth-key-expiry"
@@ -192,7 +190,7 @@ type AuthKeyFormProps = {
   editing: AuthKey | null
   saving: boolean
   options: ModelOptions
-  onSubmit: (payload: AuthKeyPayload, configure: boolean) => Promise<void>
+  onSubmit: (payload: AuthKeyPayload) => Promise<void>
 }
 
 export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormProps) {
@@ -209,12 +207,12 @@ export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormP
       expires_at: editing?.ExpiresAt ?? null,
     },
   })
-  const submit = withPrivacyChoice<AuthKeyPayload>((values, configure) => onSubmit({
+  const submit = (values: AuthKeyPayload) => onSubmit({
     ...values,
     key: values.key?.trim() || undefined,
     models: values.allow_all ? [] : values.models,
     expires_at: values.expires_at ?? undefined,
-  }, configure))
+  })
 
   return (
     <Form {...form}>
@@ -249,7 +247,6 @@ export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormP
         />
         <ModelAccess options={options} />
         <ExpiryField />
-        {!editing && <PrivacyAfterCreate />}
         <DialogFooter>
           <DialogClose asChild>
             <Button type="button" variant="outline">{t("form.cancel")}</Button>

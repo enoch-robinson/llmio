@@ -102,20 +102,20 @@
     "sqlite_connections": "Connections in use: {{n}}",
     "sqlite_queue": "Write queues",
     "sqlite_waiting": "Waiting transactions: {{n}}",
-    "sqlite_backlog": "Pending: {{logs}} billing · {{audits}} audit",
+    "sqlite_backlog": "Pending: {{logs}} billing",
     "sqlite_latency": "P99 wait / hold",
     "sqlite_samples": "Last {{n}} write transactions",
     "sqlite_busy": "Write contention since startup",
     "sqlite_retries": "Busy: {{busy}} · Retries: {{retries}}",
-    "sqlite_failures": "Billing failures: {{logs}} · Lost audits: {{audits}}",
+    "sqlite_failures": "Billing failures: {{logs}}",
     "db_unavailable_short": "Database stats are temporarily unavailable; they refresh automatically",
     "db_stale": "Database stats measured at {{time}} (too busy to measure right now)",
     "diagnostics": {
       "title": "Runtime diagnostics",
       "hint": "SQLite, queue latency, chunk tables and last reclaim record",
       "reclaim_history": "Last reclaim record",
-      "backlog_summary": "Write backlog: {{waiting}} waiting · pending billing {{logs}} / audit {{audits}}",
-      "failure_summary": "Write failures: billing {{logs}} · lost audits {{audits}}"
+      "backlog_summary": "Write backlog: {{waiting}} waiting · pending billing {{logs}}",
+      "failure_summary": "Write failures: billing {{logs}}"
     },
     "reclaim": {
       "label": "Reclaim:",

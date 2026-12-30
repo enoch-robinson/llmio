@@ -20,22 +20,21 @@ func TestCacheAffinity(t *testing.T) {
 	const prepared = `{"prompt_cache_key":"ses_example","input":[{"type":"function_call_output","output":[{"prompt_cache_breakpoint":{"mode":"explicit"}}]},{"content":[{"text":"prompt_cache_breakpoint"}]}]}`
 	for _, tc := range []struct {
 		name, policy, original, body string
-		protected                    bool
-		reason                       string
-		applied                      bool
+
+		reason  string
+		applied bool
 	}{
-		{"legacy", "", client, prepared, false, "", false},
-		{"default", "passthrough", client, prepared, false, "", false},
-		{"enabled", "affinity", client, prepared, false, "", true},
-		{"privacy", "affinity", client, prepared, true, "protected", false},
-		{"missing", "affinity", `{}`, `{}`, false, "missing_key", false},
-		{"extra body only", "affinity", `{}`, prepared, false, "missing_key", false},
-		{"changed", "affinity", client, `{"prompt_cache_key":"other"}`, false, "invalid_key", false},
-		{"removed", "affinity", client, `{}`, false, "missing_key", false},
+		{"legacy", "", client, prepared, "", false},
+		{"default", "passthrough", client, prepared, "", false},
+		{"enabled", "affinity", client, prepared, "", true},
+		{"missing", "affinity", `{}`, `{}`, "missing_key", false},
+		{"extra body only", "affinity", `{}`, prepared, "missing_key", false},
+		{"changed", "affinity", client, `{"prompt_cache_key":"other"}`, "invalid_key", false},
+		{"removed", "affinity", client, `{}`, "missing_key", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var d models.CacheDiagnostic
-			ctx := WithCacheOptions(t.Context(), []byte(tc.original), []byte(tc.body), tc.policy, tc.protected, func(got models.CacheDiagnostic) { d = got })
+			ctx := WithCacheOptions(t.Context(), []byte(tc.original), []byte(tc.body), tc.policy, func(got models.CacheDiagnostic) { d = got })
 			tr := boundTransport{DeviceID: 1, model: "m", authorizedAt: time.Unix(100, 0)}
 			send := func(tr boundTransport) string {
 				r := httptest.NewRequestWithContext(ctx, "POST", "/", nil)
@@ -83,7 +82,7 @@ func TestCacheAffinityAcrossTurns(t *testing.T) {
 	})
 	const prefix = `{"prompt_cache_key":"thread","messages":[{"role":"user","content":[{"type":"text","text":"first","prompt_cache_breakpoint":{"mode":"explicit"}}]}`
 	const history = `,{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"text","text":"result","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":"next"}`
-	send := func(turn, policy string, protected bool, count int) string {
+	send := func(turn, policy string, count int) string {
 		t.Helper()
 		tr, _, err := m.BindForLog(m.Status().ProviderID, 1, "visible", true, true)
 		checkErr(t, err)
@@ -91,7 +90,7 @@ func TestCacheAffinityAcrossTurns(t *testing.T) {
 		body, _, _, err := planbridge.PrepareWithClientTier(raw, nil, "visible", true, "client")
 		checkErr(t, err)
 		var diag models.CacheDiagnostic
-		ctx := WithCacheOptions(t.Context(), raw, body, policy, protected, func(d models.CacheDiagnostic) { diag = d })
+		ctx := WithCacheOptions(t.Context(), raw, body, policy, func(d models.CacheDiagnostic) { diag = d })
 		req := responseRequest(ctx, string(body))
 		req.Header.Set("session_id", "client")
 		res, err := tr.RoundTrip(req)
@@ -102,20 +101,20 @@ func TestCacheAffinityAcrossTurns(t *testing.T) {
 		}
 		return session
 	}
-	first := send("", "affinity", false, 1)
-	if first == "" || send(history, "affinity", false, 2) != first {
+	first := send("", "affinity", 1)
+	if first == "" || send(history, "affinity", 2) != first {
 		t.Fatal("history changed affinity")
 	}
 	checkErr(t, m.Refresh(t.Context()))
-	if send(history, "affinity", false, 2) != first {
+	if send(history, "affinity", 2) != first {
 		t.Fatal("token refresh changed affinity")
 	}
-	if send(history, "passthrough", false, 2) != "" || send(history, "affinity", true, 2) != "" || send(history, "affinity", false, 2) != first {
+	if send(history, "passthrough", 2) != "" || send(history, "affinity", 2) != first {
 		t.Fatal("policy transition leaked or lost affinity")
 	}
 	checkErr(t, m.Disconnect(t.Context()))
 	connect(t, m)
-	if next := send("", "affinity", false, 1); next == "" || next == first {
+	if next := send("", "affinity", 1); next == "" || next == first {
 		t.Fatal("replacement grant reused prior affinity")
 	}
 }
@@ -124,7 +123,7 @@ func TestInvalidCacheKey(t *testing.T) {
 	for _, key := range []any{"", "test\r\nother: value", strings.Repeat("a", 65), "abc def", 42, []string{"test"}} {
 		raw, _ := json.Marshal(map[string]any{"prompt_cache_key": key})
 		var d models.CacheDiagnostic
-		ctx := WithCacheOptions(t.Context(), raw, raw, "affinity", false, func(got models.CacheDiagnostic) { d = got })
+		ctx := WithCacheOptions(t.Context(), raw, raw, "affinity", func(got models.CacheDiagnostic) { d = got })
 		r := httptest.NewRequestWithContext(ctx, "POST", "/", nil)
 		tr := boundTransport{}
 		tr.applyCacheOptions(r)

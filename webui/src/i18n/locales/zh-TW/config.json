@@ -102,20 +102,20 @@
     "sqlite_connections": "使用中連線 {{n}}",
     "sqlite_queue": "寫入佇列",
     "sqlite_waiting": "{{n}} 個交易等待中",
-    "sqlite_backlog": "待寫入：計費 {{logs}} · 稽核 {{audits}}",
+    "sqlite_backlog": "待寫入：計費 {{logs}}",
     "sqlite_latency": "P99 等待 / 持鎖",
     "sqlite_samples": "最近 {{n}} 次寫入交易",
     "sqlite_busy": "啟動以來的寫入競爭",
     "sqlite_retries": "遇鎖 {{busy}} · 重試 {{retries}}",
-    "sqlite_failures": "計費失敗 {{logs}} · 稽核遺失 {{audits}}",
+    "sqlite_failures": "計費失敗 {{logs}}",
     "db_unavailable_short": "資料庫現況暫時量不到，會自動重新整理",
     "db_stale": "資料庫現況量於 {{time}}（此刻繁忙，量不動）",
     "diagnostics": {
       "title": "執行診斷",
       "hint": "SQLite、佇列延遲、分塊表與上次回收紀錄",
       "reclaim_history": "上次回收紀錄",
-      "backlog_summary": "寫入積壓：等待中 {{waiting}} · 待寫入 計費 {{logs}} / 稽核 {{audits}}",
-      "failure_summary": "寫入失敗：計費 {{logs}} · 稽核遺失 {{audits}}"
+      "backlog_summary": "寫入積壓：等待中 {{waiting}} · 待寫入 計費 {{logs}}",
+      "failure_summary": "寫入失敗：計費 {{logs}}"
     },
     "reclaim": {
       "label": "空間回收：",

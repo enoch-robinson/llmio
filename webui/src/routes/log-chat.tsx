@@ -16,7 +16,6 @@ import { copyToClipboard, cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Copy, Check, ChevronRight, ChevronDown, Code } from "lucide-react";
 import { seriesVar } from "@/lib/palette";
-import { usePrivacyAnalysis } from "@/lib/use-privacy-status";
 import { LogPrivacyAnalysis } from "./LogPrivacyAnalysis";
 import { DecisionResults } from "./decision-results";
 
@@ -676,7 +675,7 @@ export default function LogChatPage() {
 }
 
 function LogChatDetail({ logId }: { logId?: string }) {
-  const canAnalyze = usePrivacyAnalysis();
+  const canAnalyze = !!localStorage.getItem("authToken");
   const { t } = useTranslation(["logs", "common"]);
   const navigate = useNavigate();
   const [chatIO, setChatIO] = useState<ChatIO | null>(null);

@@ -18,6 +18,7 @@ vi.mock("@/lib/utils", async importOriginal => ({
 
 beforeEach(async () => {
   vi.clearAllMocks()
+  localStorage.setItem("authToken", "test")
   const i18n = (await import("@/i18n")).default
   await i18n.changeLanguage("zh-CN")
 })
@@ -97,6 +98,15 @@ const finding = { kind: "EMAIL", rule: "email", path: "/messages/0/content", fie
 const analysis = { detector_version: "v1", partial: false, omitted: 0, findings: [finding] }
 const button = (name: string) => screen.getByRole("button", { name })
 
+it("未登录时不显示分析入口，也不探测服务", async () => {
+  localStorage.removeItem("authToken")
+  vi.mocked(getChatIO).mockResolvedValueOnce(io())
+  renderPage()
+  await screen.findByRole("button", { name: /你好/ })
+  expect(screen.queryByText("隐私分析")).toBeNull()
+  expect(apiRequest).not.toHaveBeenCalled()
+})
+
 it.each([io({ Input: "  " }), io({ LogId: 2 })])("没有对应日志的输入时不能分析", async data => {
   vi.mocked(getChatIO).mockResolvedValueOnce(data)
   renderPage()
@@ -139,7 +149,7 @@ it("A → B → A 忽略迟到的 IO 和分析，空结果可报漏报，失败�
   const pendingIO = deferred<ReturnType<typeof io>>()
   const pendingAnalysis = deferred<typeof analysis>()
   vi.mocked(getChatIO).mockResolvedValueOnce(io()).mockReturnValueOnce(pendingIO.promise).mockResolvedValueOnce(io())
-  vi.mocked(apiRequest).mockReturnValueOnce(pendingAnalysis.promise).mockRejectedValueOnce(new Error("PRIVATE_ERROR"))
+  vi.mocked(apiRequest).mockReturnValueOnce(pendingAnalysis.promise).mockRejectedValueOnce(new Error("API request failed: 403 PRIVATE_ERROR"))
     .mockResolvedValueOnce({ ...analysis, findings: [] })
   renderPage()
   await user.click(await screen.findByRole("button", { name: "隐私分析" }))

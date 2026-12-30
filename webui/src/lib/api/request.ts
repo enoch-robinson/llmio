@@ -173,7 +173,7 @@ export async function apiResponse(endpoint: string, options: RequestInit = {}): 
     throw new Error("Unauthorized");
   }
 
-  // 429 也可能来自隐私预览等并发限制，不能当作登录失效。
+  // 429 也可能来自并发限制，不能当作登录失效。
   if (response.status === 429) {
     throw rateLimitError(response);
   }

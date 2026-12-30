@@ -22,7 +22,7 @@ type cacheOptions struct {
 
 var validSessionKey = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 
-func WithCacheOptions(ctx context.Context, original, prepared []byte, policy string, protected bool, report func(models.CacheDiagnostic)) context.Context {
+func WithCacheOptions(ctx context.Context, original, prepared []byte, policy string, report func(models.CacheDiagnostic)) context.Context {
 	clientKey := gjson.GetBytes(original, "prompt_cache_key")
 	key := gjson.GetBytes(prepared, "prompt_cache_key")
 	d := models.CacheDiagnostic{
@@ -60,8 +60,7 @@ func WithCacheOptions(ctx context.Context, original, prepared []byte, policy str
 	if policy == "affinity" {
 		d.SessionPolicy = policy
 		switch {
-		case protected:
-			d.SkipReason = "protected"
+
 		case !d.KeyPresent || !d.UpstreamKeyPresent:
 			d.SkipReason = "missing_key"
 		case key.Str != clientKey.Str || !validSessionKey.MatchString(key.Str):

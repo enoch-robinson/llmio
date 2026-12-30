@@ -114,7 +114,7 @@ func (r *logRecorder) notifyIdleLocked() {
 	}
 }
 
-// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费和审计写入。它不阻止新请求，也不保证写入成功。
+// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费写入。它不阻止新请求，也不保证写入成功。
 func WaitForLogIdle(ctx context.Context) error {
 	r := theRecorder
 	r.mu.Lock()

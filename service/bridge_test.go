@@ -14,7 +14,6 @@ import (
 	"github.com/atopos31/llmio/bridge"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/privacy"
 )
 
 // 接线的测试。翻译本身（逐字段映射、有损记账）在 bridge 包里测；这里只测属于本层的
@@ -77,69 +76,37 @@ func TestPoolFor(t *testing.T) {
 	}
 }
 
-func TestRestrictRoutesDirectPreference(t *testing.T) {
-	meta := ProvidersWithMeta{
-		ProviderMap: map[uint]models.Provider{
-			1: {Type: consts.StyleOpenAI},
-			2: {Type: consts.StyleAnthropic},
-			3: {Type: consts.StyleChatGPT},
-		},
-		ModelWithProviderMap: map[uint]models.ModelWithProvider{
-			11: {ProviderID: 1},
-			12: {ProviderID: 2},
-			13: {ProviderID: 3},
-		},
-		WeightItems:       map[uint]int{12: 4, 13: 7},
-		BackupWeightItems: map[uint]int{11: 2},
+func TestProtocolPoolBackupPreference(t *testing.T) {
+	providers := []models.Provider{
+		{Type: consts.StyleAnthropic}, {Type: consts.StyleChatGPT}, {Type: consts.StyleOpenAI},
+	}
+	for i := range providers {
+		providers[i].ID = uint(i + 1)
+	}
+	links := []models.ModelWithProvider{
+		{ProviderID: 1, Weight: 4}, {ProviderID: 2, Weight: 7}, {ProviderID: 3, Weight: 2, Backup: new(true)},
+	}
+	for i := range links {
+		links[i].ID = uint(i + 11)
 	}
 	for _, tc := range []struct {
-		name     string
-		allowed  []uint
-		prefer   *bool
-		noBackup bool
-		primary  map[uint]int
-		backup   map[uint]int
+		name            string
+		candidates      []models.Provider
+		prefer          *bool
+		primary, backup map[uint]int
 	}{
-		{
-			name:    "direct backup retains subscription",
-			allowed: []uint{11, 12, 13},
-			primary: map[uint]int{13: 7},
-			backup:  map[uint]int{11: 2},
-		},
-		{
-			name:     "inactive direct cannot displace converter",
-			allowed:  []uint{11, 12, 13},
-			noBackup: true,
-			primary:  map[uint]int{12: 4, 13: 7},
-		},
-		{
-			name:    "denied direct cannot displace converter",
-			allowed: []uint{12, 13},
-			prefer:  new(true),
-			primary: map[uint]int{12: 4, 13: 7},
-		},
-		{
-			name:    "weighted mix still respects permissions",
-			allowed: []uint{11, 12},
-			prefer:  new(false),
-			primary: map[uint]int{12: 4},
-			backup:  map[uint]int{11: 2},
-		},
+		{"direct backup retains subscription", providers, nil, map[uint]int{12: 7}, map[uint]int{13: 2}},
+		{"inactive direct cannot displace converter", providers[:2], new(true), map[uint]int{11: 4, 12: 7}, nil},
+		{"weighted mix", providers, new(false), map[uint]int{11: 4, 12: 7}, map[uint]int{13: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := privacy.Default()
-			cfg.Policies[0].Mode = "enforce"
-			cfg.Policies[0].Associations = tc.allowed
-			engine, err := privacy.Compile(cfg, 1)
-			requireNoError(t, err)
-			routes := deepCopyProvidersWithMeta(&meta)
-			routes.preferDirect = tc.prefer
-			if tc.noBackup {
-				routes.BackupWeightItems = nil
+			pool := map[uint]models.Provider{}
+			for _, p := range poolFor(tc.candidates, consts.StyleOpenAI, tc.prefer) {
+				pool[p.ID] = p
 			}
-			requireNoError(t, restrictRoutes(routes, engine.MatchRequest(1, "m"), consts.StyleOpenAI))
-			if !maps.Equal(routes.WeightItems, tc.primary) || !maps.Equal(routes.BackupWeightItems, tc.backup) {
-				t.Fatalf("primary=%v backup=%v", routes.WeightItems, routes.BackupWeightItems)
+			primary, backup := splitWeightItems(links, pool)
+			if !maps.Equal(primary, tc.primary) || !maps.Equal(backup, tc.backup) {
+				t.Fatalf("primary=%v backup=%v", primary, backup)
 			}
 		})
 	}

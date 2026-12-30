@@ -98,7 +98,7 @@ func newRelayError(message string, failure relayFailure, hasFailure bool) *Relay
 	return &RelayError{Status: status, RetryAfter: retryAfter, message: message}
 }
 
-// 已派发的订阅及隐私请求保留原错误路径；派发前空池统一视为不可用。
+// 已派发的订阅请求保留原错误路径；派发前空池统一视为不可用。
 func makeTerminalError(message string, failure relayFailure, hasFailure, relay bool) error {
 	if !relay {
 		return errors.New(message)
@@ -108,12 +108,12 @@ func makeTerminalError(message string, failure relayFailure, hasFailure, relay b
 
 // relaySuccessStatus reports whether an upstream response is a successful
 // relay result. 201/202 are accepted only on ordinary same-protocol paths;
-// protected, subscription and bridged paths keep their 200-only contract.
-func relaySuccessStatus(status int, protected, subscription, bridged bool) bool {
+// subscription and bridged paths keep their 200-only contract.
+func relaySuccessStatus(status int, subscription, bridged bool) bool {
 	if status == http.StatusOK {
 		return true
 	}
-	return !protected && !subscription && !bridged &&
+	return !subscription && !bridged &&
 		(status == http.StatusCreated || status == http.StatusAccepted)
 }
 

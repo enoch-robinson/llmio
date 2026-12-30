@@ -8,7 +8,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { deferNextInAct, runDebounced } from "@/test/async"
 import { chatgptStatus, provider as makeProvider } from "@/test/routing-fixtures"
 import ProvidersPage from "@/routes/providers"
-import { PrivacyAccess } from "@/lib/use-privacy-status"
 import * as api from "@/lib/api"
 import type { Provider, ProviderModel, ProviderTemplate } from "@/lib/api"
 import { getChatgptStatus, type ChatgptStatus } from "@/routes/providers/chatgpt-api"
@@ -75,28 +74,10 @@ async function openForm(name = "编辑", user = renderPage()) {
 
 beforeEach(async () => {
   vi.resetAllMocks()
-  mocked.apiRequest.mockImplementation(async path => path === "/privacy/policies" ? {
-    version: 1,
-    routes: [],
-    history: [],
-    destinations: [],
-    config: { policies: [], destinations: [], retention_days: 7 },
-  } : { items: {}, version: 0 })
   mocked.getProviders.mockResolvedValue([provider()])
   mocked.getProviderTemplates.mockResolvedValue([template])
   readStatus.mockResolvedValue(chatgptStatus({ enabled: false, status: "disabled" }))
   await i18n.changeLanguage("zh-CN")
-})
-
-it("未发布时桌面和移动列表都隐藏隐私操作，创建表单无隐私开关", async () => {
-  render(<PrivacyAccess value="analysis"><ProvidersPage /></PrivacyAccess>, { wrapper: MemoryRouter })
-  const list = await table()
-  expect(within(list).queryByRole("columnheader", { name: i18n.t("privacy:title") })).toBeNull()
-  expect(document.querySelector('[data-action="privacy"]')).toBeNull()
-  expect(screen.queryByText(i18n.t("privacy:batch"))).toBeNull()
-  const { dialog } = await openForm("添加提供商", userEvent.setup())
-  expect(dialog.queryByRole("switch", { name: "创建后打开隐私设置" })).toBeNull()
-  expect(mocked.apiRequest).not.toHaveBeenCalled()
 })
 
 describe("供应商页 · 表单", () => {
@@ -223,15 +204,13 @@ describe("供应商页 · 表单", () => {
     expect(button("创建", next)).toBeEnabled()
   })
 
-  it("创建时连续提交只写一次，保存失败后恢复编辑、隐私选项和重试", async () => {
+  it("创建时连续提交只写一次，保存失败后恢复编辑和重试", async () => {
     const save = deferNextInAct(mocked.createProvider)
     const { user, dialog, action, field, click } = await openForm("添加提供商")
     const name = field("名称")
     const apiKey = field("api_key")
-    const privacy = dialog.getByRole("switch", { name: "创建后打开隐私设置" })
     change(name, "prov-b")
     change(apiKey, "draft")
-    await user.click(privacy)
     const form = name.closest("form")!
     await act(async () => {
       fireEvent.submit(form)
@@ -243,7 +222,6 @@ describe("供应商页 · 表单", () => {
     expect(action("保存中...")).toBeDisabled()
     expect(name).toBeDisabled()
     expect(apiKey).toBeDisabled()
-    expect(privacy).toBeDisabled()
     expect(dialog.getByRole("radio", { name: "ChatGPT" })).toBeDisabled()
     fireEvent.click(dialog.getByText("ChatGPT"))
     expect(dialog.queryByRole("button", { name: "管理账号" })).not.toBeInTheDocument()
@@ -254,8 +232,6 @@ describe("供应商页 · 表单", () => {
     expect(name).toHaveValue("prov-b")
     expect(apiKey).toBeEnabled()
     expect(apiKey).toHaveValue("draft")
-    expect(privacy).toBeEnabled()
-    expect(privacy).toBeChecked()
     expect(action("关闭")).toBeEnabled()
     expect(action("取消")).toBeEnabled()
     await user.type(name, "2")
@@ -263,8 +239,7 @@ describe("供应商页 · 表单", () => {
     await click("创建")
     expect(mocked.createProvider).toHaveBeenCalledTimes(2)
     expect(mocked.createProvider).toHaveBeenLastCalledWith(expect.objectContaining({ name: "prov-b2" }))
-    expect(mocked.createProvider.mock.calls[1][0]).not.toHaveProperty("configurePrivacy")
-    expect(await screen.findByText("#12 · prov-b2")).toBeInTheDocument()
+    expect(screen.queryByRole("dialog")).toBeNull()
   })
 
   it("英文创建校验和操作反馈使用当前语言，失败后保留输入", async () => {

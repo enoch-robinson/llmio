@@ -216,6 +216,15 @@
     "empty": "沒有可讀取的題目或答案，請查看下方原始 JSON。"
   },
   "privacyAnalysis": {
+    "category": {
+      "API_KEY": "API 金鑰",
+      "SECRET": "密碼與憑證",
+      "PRIVATE_KEY": "私密金鑰",
+      "TOKEN": "存取權杖",
+      "PASSWORD": "密碼",
+      "DB_PASSWORD": "資料庫密碼",
+      "EMAIL": "信箱"
+    },
     "start": "隱私分析",
     "busy": "分析中…",
     "retry": "重新分析",

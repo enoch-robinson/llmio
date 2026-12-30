@@ -1,10 +1,10 @@
 # OpenAI ↔ Anthropic 协议互转
 
-本文记录 Chat Completions 与 Messages 的互转规则和设计取舍。选路、订阅适配、隐私检查与日志见[网关职责边界](gateway-boundaries.md)。
+本文记录 Chat Completions 与 Messages 的互转规则和设计取舍。选路、订阅适配与日志见[网关职责边界](gateway-boundaries.md)。
 
 ## 1. 要解决的问题
 
-客户端与普通 API 上游使用相同协议时，可以跳过 `bridge`。网关仍会按线路配置和隐私策略处理请求体，最后由 `BuildReq` 设置上游模型。
+客户端与普通 API 上游使用相同协议时，可以跳过 `bridge`。网关仍会按线路配置处理请求体，最后由 `BuildReq` 设置上游模型。
 
 OpenCode 那类上游把这条路堵死了一半：
 
@@ -290,8 +290,7 @@ OpenAI Chat Completions 使用最后一个带明确 `total_tokens` 的用量对�
   读挂或解不开时先发已翻好的字节，下一次 `Read` 再把错误透出去，不补收尾事件。
 
 - **落库与提示**：`ChatLog.UpstreamStyle` 记上游类型。普通路径由 `RecordLog` 在读完响应后收集
-  `BridgeNotes`，同协议上的自愈也可能产生短码。匹配隐私策略时不保存通用转换明细或 IO 正文，
-  订阅适配仍可记录固定短码和档位信息。
+  `BridgeNotes`，同协议上的自愈也可能产生短码。订阅适配可记录固定短码和档位信息。
 - **重试时记账跟着尝试走**：一次请求可能试好几家上游，而记账描述的是**产出这次响应的那
   一家**——每次尝试开头清空（`BridgeNotes.reset`），失败的那次把自己的快照进它自己的
   重试日志。不这么做的话，前一家的记账会挂到最终这条日志上，读起来像"产出响应的上游丢了

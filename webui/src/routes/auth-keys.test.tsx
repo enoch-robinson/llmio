@@ -81,9 +81,6 @@ function mobileMaskedKey(list: HTMLElement): HTMLElement {
 beforeEach(async () => {
   vi.resetAllMocks()
   copyToClipboard.mockResolvedValue(undefined)
-  mocked.apiRequest.mockImplementation(async path => path === "/privacy/policies"
-    ? { config: { policies: [] }, version: 1, routes: [] }
-    : { items: {}, version: 0 })
   mocked.getAuthKeys.mockResolvedValue(page([key()]))
   mocked.getModelOptions.mockResolvedValue([model()])
   mocked.getOpenCodeModels.mockResolvedValue({
@@ -446,8 +443,7 @@ describe("密钥页 · 有数据", () => {
     expect(screen.getByPlaceholderText("名称或 API Key")).toBeInTheDocument()
 
     await user.click(within(list).getByRole("button", { name: "了解 IO 记录" }))
-    expect(await screen.findByText(/全局隐私策略/)).toBeInTheDocument()
-    expect(screen.getByText(/失败的尝试可能保存请求体/)).toBeInTheDocument()
+    expect(await screen.findByText(/失败的尝试可能保存请求体/)).toBeInTheDocument()
   })
 
   it("使用次数按本地数字格式显示，最后使用默认省秒并可查看完整时间", async () => {
@@ -605,31 +601,28 @@ describe("密钥页 · 有数据", () => {
     }))
   })
 
-  it("连续提交只创建一次，按返回的密钥打开隐私设置且不提交隐私选项", async () => {
+  it("连续提交只创建一次", async () => {
     const saved = deferNextInAct(createAuthKey)
     const user = renderPage()
     await table()
     const draft = within(await newDraft(user, "draft"))
-    await user.click(draft.getByRole("switch", { name: "创建后打开隐私设置" }))
     const form = draft.getByLabelText("项目名称").closest("form")!
     await act(async () => {
       fireEvent.submit(form)
       fireEvent.submit(form)
     })
     expect(createAuthKey).toHaveBeenCalledOnce()
-    expect(createAuthKey.mock.calls[0][0]).not.toHaveProperty("configurePrivacy")
     expect(draft.getByRole("button", { name: /保存中/ })).toBeDisabled()
     await saved.resolve(key({ ID: 12, Name: "created" }))
-    expect(await screen.findByText("#12 · created")).toBeVisible()
+    expect(screen.queryByRole("dialog")).toBeNull()
     expect(mocked.getAuthKeys).toHaveBeenCalledTimes(2)
   })
 
-  it("旧保存迟到时仍刷新列表，不关闭重开的草稿或弹出旧密钥隐私设置", async () => {
+  it("旧保存迟到时仍刷新列表，不关闭重开的草稿", async () => {
     const old = deferNextInAct(createAuthKey)
     const user = renderPage()
     await table()
     const first = within(await newDraft(user, "old"))
-    await user.click(first.getByRole("switch", { name: "创建后打开隐私设置" }))
     await user.click(first.getByRole("button", { name: "保存" }))
     expect(createAuthKey).toHaveBeenCalledTimes(1)
     await user.click(first.getByRole("button", { name: "取消" }))

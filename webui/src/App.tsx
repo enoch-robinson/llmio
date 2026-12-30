@@ -17,7 +17,6 @@ const LogChatPage = lazy(() => import('./routes/log-chat'));
 const ComparePage = lazy(() => import('./routes/compare'));
 const QuotaPage = lazy(() => import('./routes/quota'));
 const LoginPage = lazy(() => import('./routes/login'));
-const PrivacyPage = lazy(() => import('./routes/privacy'));
 const ConfigPage = lazy(() => import('./routes/config'));
 const AuthKeysPage = lazy(() => import('./routes/auth-keys'));
 
@@ -44,7 +43,6 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route path="logs/:logId/chat-io" element={<LogChatPage />} />
       <Route path="compare" element={<ComparePage />} />
       <Route path="quota" element={<QuotaPage />} />
-      <Route path="privacy" element={<PrivacyPage />} />
       <Route path="config" element={<ConfigPage />} />
       <Route path="auth-keys" element={<AuthKeysPage />} />
     </Route>

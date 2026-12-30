@@ -25,20 +25,14 @@ func (p credentialParser) code(text string) {
 	if len(text) == 0 || len(text) > 64<<10 || p.emit == nil {
 		return
 	}
-	focused, emit := p.focused, p.emit
-	literal := p.literalSink(literalCode)
 	bind := func(name string, start, end int, envFallback bool) {
 		if end-start <= 2 {
 			return
 		}
 		kind := codeBindingKind(name)
-		send := emit
-		if focused && text[start] != '`' {
-			send = literal
-		}
-		if kind != "" && (!focused || !ambiguousCredential(name) || kind == "TOKEN" && envFallback) {
-			send(kind, "code_literal", start+1, end-1)
-		} else if focused {
+		if kind != "" && (!ambiguousCredential(name) || kind == "TOKEN" && envFallback) {
+			p.emit(kind, "code_literal", start+1, end-1)
+		} else {
 			raw := text[start+1 : end-1]
 			decoded := raw
 			if text[start] != '`' && strings.Contains(raw, `\`) {
@@ -46,10 +40,7 @@ func (p credentialParser) code(text string) {
 					decoded = v
 				}
 			}
-			if raw == decoded {
-				send = emit
-			}
-			parseLiteralRecords(raw, decoded, start+1, send)
+			parseLiteralRecords(raw, decoded, start+1, p.emit)
 		}
 	}
 	// Parse files and statement lists without accepting Go's error-recovery AST.
@@ -88,7 +79,7 @@ func (p credentialParser) code(text string) {
 			if binary.Op != token.LOR || !codeReferences(binary.X, codeReference) {
 				return
 			}
-			envFallback = focused && codeReferences(binary.X, environmentReference)
+			envFallback = codeReferences(binary.X, environmentReference)
 			expr = binary.Y
 		}
 		lit, ok := expr.(*ast.BasicLit)

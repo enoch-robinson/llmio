@@ -15,12 +15,12 @@
   读查询和 `ReadOnly` 事务不取写入名额。池最多打开 32 个连接、保留 8 个空闲连接。
   写者在取得连接后才排队，因此调度器最多同时容纳 32 个连接；超出部分由 `database/sql`
   等待，受调用方上下文控制。不同进程、其他池和裸 SQL `BEGIN` 不在该调度器内。
-- 管理、日志（计费与审计）、维护按 4:2:1 轮转，同类先进先出，空队列直接跳过。
+- 管理、日志、维护按 4:2:1 轮转，同类先进先出，空队列直接跳过。
   按事务数分配机会，不按毫秒抢占。事务内一律用 `tx`，不要通过根连接池再次发起写事务。
   新增非事务型维护写入时，先固定连接，再调用 `sqlitex.RunMaintenance`，内部不能再开事务。
 - 可取消管理事务在开始前遇到外部锁时，最多尝试 4 个 20 ms 等待片，随后恢复原连接超时。
   这不限制同池排队、事务内 SQL、提交和磁盘同步耗时。禁止自动重放管理事务体。
-  后台计费、审计分别提交，撞锁时各自最多尝试 3 次并退避；转发端仍按两条有界队列背压。
+  后台计费提交撞锁时最多尝试 3 次并退避；转发端通过有界队列背压。
   请求取消不会丢弃已接收的后台记录。磁盘故障或外部长期占锁仍可能耗尽重试。
 - 计量与 IO 明细默认同事务写入。批量插入遇到明细约束冲突时，确认回滚后逐条重试，
   不牺牲同批其他请求的 IO。仅当单条 `chat_ios` 插入返回 SQLite `SQLITE_CONSTRAINT`
@@ -31,8 +31,7 @@
   兜底 SQL `ROLLBACK` 明确成功，才按原 ID 整批重试，共用上述 3 次尝试上限。
   “没有活动事务”只说明连接可复用，不能证明已回滚。其他提交错误或回滚未确认时，
   不重放、不拆批，需按原 ID 核对数据库。`FlushLogWriter` 只保证排空，不保证写入成功。
-- 审计删除以固定时间点为界，每次最多 256 行；取消时已提交的批次保留。日志清理以
-  15 ms 为自适应目标。增量回收执行 10 ms 后若有前台或日志写者等待，就在页边界让出。
+- 日志清理以 15 ms 为自适应目标。增量回收执行 10 ms 后若有前台或日志写者等待，就在页边界让出。
   压缩迁移发现积压时下一批最多取 16 行、4 MiB，超大单行仍单独处理。上述目标不是硬上限。
   整库 `VACUUM` 必须连续执行，安排在低峰期。
 
@@ -46,19 +45,18 @@
 | `journal`、`auto_checkpoint_pages`、`wal_bytes` | 启动时实测模式及自动检查点页阈值、当前 WAL 文件字节数。文件可复用，大小不等于未合并页数 |
 | `connections`、`pool_waits` | 正使用的连接数、池累计等待次数，包含读请求 |
 | `active`、`waiting` | 写入名额是否占用、已取得连接而等待调度的数量 |
-| `billing_queue`、`audit_queue` | 各自等待出队的记录数，不含正在落库的批次 |
+| `billing_queue` | 等待出队的记录数，不含正在落库的批次 |
 | `writes`、`samples` | 已结束的写事务/维护操作数（含回滚），最近最多 512 次用于分位计算 |
 | `wait_p99_us`、`hold_p50_us`、`hold_p95_us`、`hold_p99_us` | 从提交调度到 BEGIN 完成、从 BEGIN 完成到提交或回滚结束的微秒数。非事务维护按整个回调计时。未开始的事务不计时 |
 | `busy`、`canceled` | BEGIN 或事务收尾等向上返回的 Busy/Locked 次数、调度队列中取消次数 |
-| `retries`、`billing_retries`、`audit_retries` | 管理 BEGIN、计费、审计各自追加的尝试次数；一次最终成功也可能有多次重试 |
-| `billing_failures`、`audit_lost` | 后台计费写入失败（含事务结果未确认）、审计损失记录数，审计包含重复 trace 冲突。两者按进程累计 |
+| `retries`、`billing_retries` | 管理 BEGIN 和计费各自追加的尝试次数；一次最终成功也可能有多次重试 |
+| `billing_failures` | 后台计费写入失败次数（含事务结果未确认），按进程累计 |
 
 ## 复验
 
 ```sh
 go test -tags=devui ./pkg/sqlitex ./service -run '^Test(CommitBusy|RollbackFallback|LogWriterRetriesCommitBusy|LogWriterDoesNotReplayUncertainTransaction)$'
-go test -race ./pkg/sqlitex ./service -run '^Test(WriterAdmission|WriterExternalBusy|WriterFairness|SQLiteMixedWrites|PrivacyQueuedProjectionBusyRetry|PrivacyWriterSaturation)$'
-go test ./handler -run '^TestPrivacyExitMatrix$'
+go test -race ./pkg/sqlitex ./service -run '^Test(WriterAdmission|WriterExternalBusy|WriterFairness|SQLiteMixedWrites)$'
 go test -exec 'env TMPDIR=/dev/shm' ./pkg/sqlitex -run '^$' -bench BenchmarkWriterContention -benchtime=512x -count=3 -benchmem
 ```
 

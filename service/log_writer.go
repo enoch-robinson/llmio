@@ -12,17 +12,13 @@ import (
 	"github.com/atopos31/llmio/pkg/sqlitex"
 	sqlite "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
-// 单写者异步批量落库。持续过载时在派发前施加背压，已完成的计费与审计
-// 不因队列已满而直接丢弃。两条队列分别限量。
+// 单写者异步批量落库。持续过载时在派发前施加背压，已完成的计费不因队列已满而直接丢弃。
 const (
-	logQueueCapacity  = 8192
-	logBatchSize      = 256
-	auditCoalesceSize = 8
-	logDropLogEvery   = 1024
+	logQueueCapacity = 8192
+	logBatchSize     = 256
 )
 
 // ErrLogWriterClosed 表示写入器已经停止接收新日志（进程退出流程中）。
@@ -30,7 +26,6 @@ var ErrLogWriterClosed = errors.New("log writer closed")
 
 // db 在入队时快照，批次落库时 models.DB 可能已指向另一个库。
 type pendingLog struct {
-	event    *models.PrivacyEvent
 	db       *gorm.DB
 	log      models.ChatLog
 	ioStored bool
@@ -38,15 +33,7 @@ type pendingLog struct {
 	output   *models.OutputUnion
 }
 
-type pendingAudit struct {
-	db    *gorm.DB
-	event *models.PrivacyEvent
-}
-
-func (a pendingAudit) entry() pendingLog { return pendingLog{db: a.db, event: a.event} }
-
 type logWriter struct {
-	audits  chan pendingAudit
 	ch      chan pendingLog
 	drain   chan struct{}
 	done    chan struct{}
@@ -68,10 +55,9 @@ func newLogWriter() *logWriter {
 func newLogWriterWithCapacity(capacity int) *logWriter {
 	capacity = max(1, capacity)
 	return &logWriter{
-		ch:     make(chan pendingLog, capacity),
-		audits: make(chan pendingAudit, capacity),
-		drain:  make(chan struct{}),
-		done:   make(chan struct{}),
+		ch:    make(chan pendingLog, capacity),
+		drain: make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 }
 
@@ -91,7 +77,7 @@ func WaitForLogCapacity(ctx context.Context) error {
 
 func (w *logWriter) congested() bool {
 	limit := cap(w.ch) - cap(w.ch)/4
-	return len(w.ch) >= limit || len(w.audits) >= limit
+	return len(w.ch) >= limit
 }
 
 func waitLogSignal(ctx context.Context, signal <-chan struct{}) error {
@@ -156,23 +142,17 @@ func (w *logWriter) enqueue(ctx context.Context, p pendingLog) error {
 	err := ErrLogWriterClosed
 	if accepted {
 		defer w.senders.Done()
-		if p.event != nil {
-			err = sendRecord(ctx, w.audits, pendingAudit{p.db, p.event})
-		} else {
-			err = sendRecord(ctx, w.ch, p)
-		}
+		err = sendRecord(ctx, w.ch, p)
 		if err == nil {
 			return nil
 		}
 		w.complete(1)
 	}
-	if p.event == nil {
-		w.dropped.Add(1)
-	}
+	w.dropped.Add(1)
 	return err
 }
 
-func sendRecord[T any](ctx context.Context, queue chan<- T, v T) error {
+func sendRecord(ctx context.Context, queue chan<- pendingLog, v pendingLog) error {
 	select {
 	case queue <- v:
 		return nil
@@ -241,7 +221,7 @@ func (w *logWriter) shutdown(ctx context.Context) error {
 
 func (w *logWriter) run() {
 	defer close(w.done)
-	batch := make([]pendingLog, 0, 2*logBatchSize)
+	batch := make([]pendingLog, 0, logBatchSize)
 	for {
 		batch = w.nextBatch(batch[:0])
 		if len(batch) == 0 {
@@ -252,34 +232,19 @@ func (w *logWriter) run() {
 	}
 }
 
-// Prefer billing after the first record, with a full batch available to each queue.
 func (w *logWriter) nextBatch(batch []pendingLog) []pendingLog {
-	audits := 0
 	select {
 	case p := <-w.ch:
 		batch = append(batch, p)
-	case a := <-w.audits:
-		batch = append(batch, a.entry())
-		audits++
 	case <-w.drain:
 		// No sends remain. Only an empty batch ends the consumer.
 	}
 
-billing:
-	for len(batch)-audits < logBatchSize {
+collect:
+	for len(batch) < logBatchSize {
 		select {
 		case p := <-w.ch:
 			batch = append(batch, p)
-		default:
-			break billing
-		}
-	}
-collect:
-	for audits < logBatchSize {
-		select {
-		case a := <-w.audits:
-			batch = append(batch, a.entry())
-			audits++
 		default:
 			break collect
 		}
@@ -287,26 +252,6 @@ collect:
 	w.mu.Lock()
 	w.notifyRoomLocked()
 	w.mu.Unlock()
-	if audits == 0 || len(batch) >= auditCoalesceSize {
-		return batch
-	}
-
-	// An audit and its billing row arrive from different goroutines. A fixed
-	// deadline bounds added visibility latency even under a continuous trickle.
-	timer := time.NewTimer(2 * time.Millisecond)
-	defer timer.Stop()
-	for len(batch) < auditCoalesceSize {
-		select {
-		case entry := <-w.ch:
-			batch = append(batch, entry)
-		case a := <-w.audits:
-			batch = append(batch, a.entry())
-		case <-timer.C:
-			return batch
-		case <-w.drain:
-			return batch
-		}
-	}
 	return batch
 }
 
@@ -333,58 +278,11 @@ func (w *logWriter) writeBatch(entries []pendingLog) {
 	w.writeBatchDB(db, entries)
 }
 
-var auditRetries, billingRetries atomic.Uint64
+var billingRetries atomic.Uint64
 
-// A duplicate trace must leave neighboring records intact. Audits cannot roll back billing.
-func writeAudits(db *gorm.DB, events []models.PrivacyEvent) {
-	ctx := sqlitex.Logging(db.Statement.Context)
-	for attempt := 0; attempt < logUpdateAttempts && ctx.Err() == nil; attempt++ {
-		if attempt != 0 {
-			auditRetries.Add(1)
-			sleepBackoff(ctx, attempt)
-		}
-		result := db.WithContext(ctx).Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "trace"}}, DoNothing: true,
-		}).Create(&events)
-		if result.Error == nil {
-			if missing := int64(len(events)) - result.RowsAffected; missing > 0 {
-				auditLost.Add(uint64(missing))
-				slog.Warn("privacy duplicate audit trace", "count", missing)
-			}
-			return
-		}
-		if !IsBusyErr(result.Error) {
-			break
-		}
-	}
-	auditLost.Add(uint64(len(events)))
-	slog.Warn("privacy audit batch failed", "count", len(events))
-}
-
-func (w *logWriter) writeBatchDB(db *gorm.DB, entries []pendingLog) {
-	var events []models.PrivacyEvent
-	rows := entries[:0]
-	for i := range entries {
-		e := &entries[i]
-		if e.event == nil {
-			rows = append(rows, *e)
-			continue
-		}
-		if events == nil {
-			events = make([]models.PrivacyEvent, 0, min(len(entries), logBatchSize))
-		}
-		events = append(events, *e.event)
-	}
+func (w *logWriter) writeBatchDB(db *gorm.DB, rows []pendingLog) {
 	if db == nil {
-		slog.Error("日志写入器没有数据库句柄", "entries", len(entries))
-		auditLost.Add(uint64(len(events)))
-	} else if len(events) > 0 {
-		writeAudits(db, events)
-	}
-	if len(rows) == 0 {
-		return
-	}
-	if db == nil {
+		slog.Error("日志写入器没有数据库句柄", "entries", len(rows))
 		w.failed.Add(uint64(len(rows)))
 	} else if err := persistLogRows(sqlitex.Logging(context.Background()), db, rows); err != nil {
 		if len(rows) > 1 && !errors.Is(err, errLogTxUncertain) && !IsBusyErr(err) {

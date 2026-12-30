@@ -63,18 +63,3 @@ func TestChatRouteEmptyPoolStatus(t *testing.T) {
 		t.Fatalf("unexpected upstream requests: %d", calls.Load())
 	}
 }
-
-func TestChatRouteEmptyPoolProtected(t *testing.T) {
-	cfg := setupPrivacy(t, "http://127.0.0.1:1")
-	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("provider_model = ?", "test-model").Update("weight", 0).Error)
-	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, sampleChat)
-	if w.Code != 503 || gjson.Get(w.Body.String(), "error.type").Str != "privacy_unavailable" || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "m-test") {
-		t.Fatalf("protected empty pool: HTTP %d: %s", w.Code, w.Body.String())
-	}
-	flushAsyncLogs(t)
-	var n int64
-	if err := models.DB.Model(&models.ChatLog{}).Count(&n).Error; err != nil || n != 0 {
-		t.Fatalf("unexpected ordinary logs: %d err=%v", n, err)
-	}
-}

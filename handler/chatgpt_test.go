@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,7 +23,6 @@ import (
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 )
@@ -156,7 +154,6 @@ func TestChatGPTGateway(t *testing.T) {
 	rejectFast := false
 	checkCache := false
 	wantAffinity := false
-	checkToolPrivacy := false
 	var failure string
 	restricted := false
 	failSync := true
@@ -184,25 +181,6 @@ func TestChatGPTGateway(t *testing.T) {
 			if json.Unmarshal(raw, &data) != nil || data["store"] != false || data["stream"] != true || data["model"] != "upstream" || req.Header.Get("Authorization") != "Bearer fake-access" {
 				t.Fatal("invalid upstream inference")
 			}
-			if checkToolPrivacy {
-				var wire struct {
-					Input []struct {
-						Output []struct {
-							Text       string
-							Breakpoint json.RawMessage `json:"prompt_cache_breakpoint"`
-						}
-					}
-				}
-				if json.Unmarshal(raw, &wire) != nil || len(wire.Input) != 1 || len(wire.Input[0].Output) != 2 {
-					t.Fatal("missing protected tool blocks")
-				}
-				blocks := wire.Input[0].Output
-				if strings.Contains(blocks[0].Text+blocks[1].Text, sampleAddress) ||
-					!strings.HasPrefix(blocks[0].Text, "contact ") || blocks[1].Text != " now" ||
-					blocks[0].Breakpoint != nil || string(blocks[1].Breakpoint) != `{"mode":"explicit"}` {
-					t.Error("split tool result not redacted at the original cache boundary")
-				}
-			}
 			if got := req.Header.Get("session_id"); (wantAffinity && len(got) != 64) || (!wantAffinity && got != "") {
 				t.Fatal("unexpected upstream cache session header")
 			}
@@ -218,9 +196,6 @@ func TestChatGPTGateway(t *testing.T) {
 			}
 			tier, _ := data["service_tier"].(string)
 			tiers = append(tiers, tier)
-			if !local && bytes.Contains(raw, []byte(sampleAddress)) {
-				t.Fatal("unredacted personal data reached the subscription")
-			}
 			if failure == mixedUnavailable {
 				return &http.Response{Request: req, StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(failure))}, nil
 			}
@@ -715,95 +690,24 @@ func TestChatGPTGateway(t *testing.T) {
 			t.Errorf("recovered model not advertised to %s", key)
 		}
 	}
-	requireNoError(t, models.DB.AutoMigrate(&models.PrivacyEvent{}, &models.PrivacyRevision{}, &models.ChatIO{}))
-	path := filepath.Join(t.TempDir(), "privacy.key")
-	requireNoError(t, os.WriteFile(path, bytes.Repeat([]byte{8}, 32), 0600))
-	t.Setenv("LLMIO_PRIVACY_KEY_FILE", path)
-	requireNoError(t, service.InitPrivacy(models.DB, true))
-	cfg := privacy.Default()
-	cfg.Policies[0].Mode = "enforce"
-	cfg.Policies[0].Personal = true
-	publish(t, cfg)
-	failure = "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"private\"}\n\n"
-	if w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": sampleAddress, "max_output_tokens": 8192}); w.Code != 502 || strings.Contains(w.Body.String(), "private") || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("protected terminal failure: %d", w.Code)
-	}
-	waitRelayLogs(t)
-	var protectedFailure models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusError).Last(&protectedFailure).Error; err != nil || protectedFailure.BridgeNotes != "dropped_max_output_tokens,tier_request_default,tier_actual_unknown" {
-		t.Fatalf("protected failure notes: %q err=%v", protectedFailure.BridgeNotes, err)
-	}
-	failure = ""
-	protectedInput := gin.H{"prompt_cache_key": "test-prefix", "model": "personal", "input": "hi", "stream": true, "max_output_tokens": 120243, "max_completion_tokens": 10, "max_tokens": 5}
-	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") {
-		t.Fatalf("protected OpenCode request: %d", w.Code)
-	}
-	waitRelayLogs(t)
-	var protectedLog models.ChatLog
-	if err := models.DB.Where("status=?", consts.StatusSuccess).Last(&protectedLog).Error; err != nil || protectedLog.BridgeNotes != "dropped_max_output_tokens,dropped_max_tokens,dropped_max_completion_tokens,tier_request_default,tier_actual_unknown" {
-		t.Fatalf("protected subscription notes: %q err=%v", protectedLog.BridgeNotes, err)
-	}
-	if d := protectedLog.PromptTokensDetails.CacheDiagnostic; d == nil || d.SessionHeaderApplied || d.SkipReason != "protected" {
-		t.Fatalf("protected cache diagnostic: %+v", d)
-	}
-	checkToolPrivacy = true
-	left, right, _ := strings.Cut(sampleAddress, "@")
-	tool := gin.H{"role": "tool", "tool_call_id": "call_test", "content": []any{
-		"contact " + left + "@",
-		gin.H{"type": "text", "text": right + " now", "prompt_cache_breakpoint": gin.H{"mode": "explicit"}},
-	}}
-	beforeTool := calls
-	if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code != 200 || calls != beforeTool+1 {
-		t.Fatalf("protected cached tool HTTP %d calls=%d", w.Code, calls-beforeTool)
-	}
-	checkToolPrivacy = false
-	// A native Responses block was never a flattened Chat output string.
-	// Marking it must not turn ordinary text into a nested attachment.
-	native := gin.H{"model": "personal", "input": []gin.H{
-		{"type": "function_call_output", "call_id": "call_native", "output": []gin.H{
-			{"type": "input_text", "text": `{"data":"hello"}`, "prompt_cache_breakpoint": gin.H{"mode": "explicit"}},
-		}},
-	}}
-	beforeNative := calls
-	if w := request("POST", "/v1/responses", "device", native); w.Code != 200 || calls != beforeNative+1 {
-		t.Errorf("protected native cached tool HTTP %d calls=%d", w.Code, calls-beforeNative)
-	}
-	tool["content"] = []any{`{"ok":`, gin.H{"type": "text", "text": "true}", "prompt_cache_breakpoint": gin.H{"mode": "explicit"}}}
-	if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code != 200 {
-		t.Fatalf("benign structured tool HTTP %d", w.Code)
-	}
-	// Before preserving breakpoints, Chat flattened text-only tool results.
-	// Its JSON inspection must still run across the original content blocks.
-	for _, prefix := range []string{"", `{"file_`} {
-		last := gin.H{"type": "text", "text": strings.TrimPrefix(`{"file_id":"abc"}`, prefix), "prompt_cache_breakpoint": gin.H{"mode": "explicit"}}
-		parts := []any{last}
-		if prefix != "" {
-			parts = []any{prefix, last}
-		}
-		tool["content"] = parts
-		start := calls
-		if w := request("POST", "/v1/chat/completions", "device", gin.H{"model": "personal", "messages": []gin.H{tool}}); w.Code < 400 || calls != start {
-			t.Errorf("protected tool attachment HTTP %d calls=%d", w.Code, calls-start)
-		}
-	}
 	failure = `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"not_for_logs"},"output":[],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}` + "\n\n"
-	if w := request("POST", "/v1/responses", "device", protectedInput); w.Code != 200 {
-		t.Fatalf("protected partial output: %d", w.Code)
+	if w := request("POST", "/v1/responses", "device", input); w.Code != 200 {
+		t.Fatalf("partial output: %d", w.Code)
 	}
 	if row := lastSubscriptionLog(); row.Status != consts.StatusError || row.Error != "[response_stream] response.incomplete: unknown" || row.TotalTokens != 9 {
-		t.Errorf("protected partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
+		t.Errorf("partial result: %s %q tokens=%d", row.Status, row.Error, row.TotalTokens)
 	}
 	requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("fast_fallback", true).Error)
 	service.InvalidateModelRouteCache()
 	rejectFast = true
 	beforeFast := calls
 	failure = `data: {"type":"response.completed","response":{"id":"resp_private","status":"completed","service_tier":"default","output":[]}}` + "\n\n"
-	fast := gin.H{"model": "personal", "input": sampleAddress, "service_tier": "fast"}
+	fast := gin.H{"model": "personal", "input": "hi", "service_tier": "fast"}
 	if w := request("POST", "/v1/responses", "device", fast); w.Code != 200 || calls != beforeFast+2 || strings.Contains(w.Body.String(), "PRIVATE") {
-		t.Fatalf("protected Fast fallback HTTP %d calls=%d", w.Code, calls-beforeFast)
+		t.Fatalf("Fast fallback HTTP %d calls=%d", w.Code, calls-beforeFast)
 	}
-	if row := lastSubscriptionLog(); row.BridgeNotes != "tier_request_fast,tier_actual_default,tier_fallback" || row.ChatIO {
-		t.Errorf("protected fallback log notes=%q io=%v", row.BridgeNotes, row.ChatIO)
+	if row := lastSubscriptionLog(); row.BridgeNotes != "tier_request_fast,tier_actual_default,tier_fallback" {
+		t.Errorf("fallback log notes=%q", row.BridgeNotes)
 	}
 	rejectFast = false
 	failure = `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private","param":"not_for_logs"},"usage":{"input_tokens":8,"output_tokens":2}}}` + "\n\n"
@@ -811,7 +715,7 @@ func TestChatGPTGateway(t *testing.T) {
 	for range 2 {
 		w := request("POST", "/v1/responses", "device", fast)
 		if w.Code != 429 || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), "not_for_logs") {
-			t.Fatalf("unexpected protected quota response: HTTP %d", w.Code)
+			t.Fatalf("unexpected quota response: HTTP %d", w.Code)
 		}
 	}
 	if calls != beforeQuota+1 {
@@ -825,19 +729,18 @@ func TestChatGPTGateway(t *testing.T) {
 		t.Fatal("explicit quota recheck failed", err)
 	}
 	beforeMixed := calls
-	testProtectedMixedGateway(t, request, sampleAddress, &failure)
+	testMixedFallback(t, request, "hi", &failure)
 	if calls != beforeMixed+2 {
-		t.Fatal("expected two protected subscription POSTs before local Fast suspension")
+		t.Fatal("expected two subscription POSTs before local Fast suspension")
 	}
 	beforeLimit := calls
 	rateLimited = true
-	input["input"] = sampleAddress
 	for _, tc := range []struct {
 		key    string
 		status int
 	}{{"broad", 429}, {"device", 429}, {"second", 429}} {
-		if w := request("POST", "/v1/responses", tc.key, input); w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || tc.status == 429 && w.Header().Get("Retry-After") == "" {
-			t.Fatalf("privacy %s: %d %.160s", tc.key, w.Code, w.Body.String())
+		if w := request("POST", "/v1/responses", tc.key, input); w.Code != tc.status || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("rate limit %s: %d %.160s", tc.key, w.Code, w.Body.String())
 		}
 	}
 	if w := request("DELETE", "/api/chatgpt", "administrator", nil); w.Code != 200 {

@@ -27,7 +27,7 @@ const balanceTestBody = `{"model":"test-model","messages":[{"role":"user","conte
 func setupBalanceTestDB(t *testing.T) {
 	t.Helper()
 	setupServiceDB(t, &models.Config{}, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{},
-		&models.ChatLog{}, &models.ChatIO{}, &models.PrivacyEvent{})
+		&models.ChatLog{}, &models.ChatIO{})
 	InvalidateModelRouteCache()
 	t.Cleanup(InvalidateModelRouteCache)
 	InvalidateSelfHealPolicy()
@@ -266,7 +266,6 @@ func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 	for range 2 {
 		check(ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, Before{Model: model.Name}))
 	}
-	check(loadProvidersWithMeta(t.Context(), modelRouteCacheKey{style: consts.StyleOpenAI, model: model.Name, unfiltered: true}))
 }
 
 func TestRecordLogPreservesBackupFlag(t *testing.T) {

@@ -2,7 +2,6 @@ import { useId, type ReactNode } from "react"
 import type { ControllerRenderProps } from "react-hook-form"
 import { useTranslation } from "react-i18next"
 import { Check, X } from "lucide-react"
-import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { Button } from "@/components/ui/button"
 import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -159,7 +158,6 @@ export function ProviderFormDialog(props: DialogProps) {
                     </FormControl>
                   ), <p className="text-xs text-muted-foreground">{t("form.error_matcher_hint")}</p>)}
                   {field("console", textInput)}
-                  {!provider && <PrivacyAfterCreate />}
                 </>
               )}
             </fieldset>

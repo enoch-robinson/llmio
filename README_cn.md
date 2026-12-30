@@ -6,6 +6,8 @@ LLMIO 是用 Go 编写的自托管网关，统一接入 OpenAI、Anthropic 和 G
 
 [首次调用](#首次调用) · [部署](#部署) · [API 端点](#api-端点) · [开发](#开发) · [Wiki](wiki/Home.md)
 
+**升级前请停服并备份。** 新版不再执行实时隐私策略。即使有生效策略，启动迁移也会删除全部策略和审计数据。依赖旧保护的实例请先暂停流量，阅读[升级与恢复步骤](wiki/Deployment.md#升级前确认隐私保护已移除)。
+
 ## 快速开始
 
 ### Docker
@@ -61,7 +63,7 @@ curl http://127.0.0.1:7070/openai/v1/chat/completions \
 
 ## 部署
 
-**数据库限制**：仅支持空库与[当前结构的 SQLite 库](docs/db-schema.md)。不兼容的库会被拒绝，无法原地升级。保留原程序和数据目录，用副本验证或为新实例挂载独立空目录。
+**数据库要求**：空库自动初始化，支持的旧库按 [SQLite 启动迁移](docs/db-schema.md) 升级；未知结构或未来版本会被拒绝。
 
 [Docker](#docker)、Compose、二进制任选其一。升级前检查镜像兼容性并[备份 `./db`](wiki/Deployment.md#数据备份与恢复)（含凭据和日志）。镜像不含 ChatGPT 授权助手，点击下载时网关获取固定版本并校验 SHA256。离线时[只读挂载可信助手](docs/chatgpt-oauth.md#设置服务)到 `/app/helpers:ro`，设置 `LLMIO_AUTH_HELPER_DOWNLOAD=0`。
 
@@ -108,8 +110,6 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 | `LLMIO_TRUSTED_PROXIES` | 可信反代 IP 或 CIDR，逗号分隔；直连可设 `none` | `127.0.0.1/32,::1/128` | 非法列表或全地址网段回退到回环地址 |
 | `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | 每个客户端在滑动窗口内允许的管理鉴权失败次数 | `10` | `0` 关闭，最大 `1000` |
 | `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | 管理鉴权失败统计窗口 | `1m` | `1s` 到 `24h` |
-| `LLMIO_PRIVACY_KEY_FILE` | 策略加密密钥文件 | 数据库旁的 `.privacy.key` | 32 字节二进制密钥，建议分卷保管 |
-| `LLMIO_PRIVACY_SOCKET` | 仅供可选本地 OCR 服务使用 | 未启用 | Unix socket 路径；提取的文字仍只用同一套本地解析器检查 |
 | `GIN_MODE` | 控制 Gin 运行模式 | `debug` | 线上请设置为 `release` 获得最佳性能 |
 | `LLMIO_SERVER_PORT` | 服务监听端口 | `7070` | 服务监听端口 |
 | `LLMIO_DISCOVERY_AUTO` | 自动补充公开模型能力 | `true` | 遵守模型自动填写策略。设为 `false` 停止模型发现的后台目录下载和自动补充，不影响关联表单或手工覆盖 |
@@ -130,13 +130,13 @@ GIN_MODE=release TOKEN="${TOKEN:?请先设置管理密钥 TOKEN}" ./llmio
 
 仅信任直接受控的反代，确保入口覆盖外部传入的 `X-Forwarded-For` 与 `X-Real-IP`。容器反代不在回环地址时，需配置实际代理地址，否则客户端会共用限流额度。管理接口按 IPv4 地址或 IPv6 `/64` 在单进程内计数；非空凭据验证失败达到上限后，后续携带凭据的请求返回 `429`，请按 `Retry-After` 秒数等待。配置变更后重启生效。
 
-## 隐私保护
+## 日志隐私分析
 
-**默认关闭。** 配置 `TOKEN` 后打开「隐私保护」，先用可信域限制发给谁，再选改什么、留下什么。全新草稿推荐 `secrets: true` 和 `credential_scope: "focused"`，个人信息和 IP 按需开启。旧策略省略范围或使用 `expanded` 时保留扩展凭据识别。
+启动事务会删除 `privacy_revisions` 和 `privacy_events` 两表及全部数据，包括生效策略、历史版本、审计原文和反馈。普通业务数据、请求日志和已有 IO 保留；磁盘密钥和备份不会自动删除。仅换回旧程序无法恢复数据。先停服备份完整数据目录和外置密钥，用副本验证升级和重启；恢复时停服，使用升级前的备份、匹配的密钥和原版本。
 
-**哪些原文可能外发？** `focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等 JSON 字段名或变量名判断。绝对 URL 中仍检查 `token`、`pwd`、`secret` 等查询参数，但 `seed` 参数名不再单独触发保护。未命中的真实秘密和嵌在词内的副本可能明文外发。所有策略仅用本地解析器，裸密钥、姓名、地址、关键词、正则和熵本身不触发保护，卡号和电话须在指定 JSON 字段中。观察模式发送原文。试算返回决策和改写位置，不返回正文。
+网关不再按隐私策略限制主备线路、遮盖请求、还原回复、执行 OCR 或记录审计。原文可能发往上游，也可能按 AuthKey 的「记录 IO」设置保存。恢复流量前请核对上游、IO 设置和替代防护。
 
-发布前用合成样本对比主备线路。切换线路时重新检查原始请求。观察和保护模式的 IO 日志只留元数据，审计原文另设。旧二进制无法读取 `unchecked_domains` 非空的版本，降级前请看[配置、验证与安全回退](docs/gateway-privacy.md)。另见[历史验收记录](docs/gateway-privacy-results.md)。
+旧隐私管理接口（含状态查询）已移除，仅保留 `POST /api/privacy/analyze/:id`。设置管理员 `TOKEN` 后，在[日志 IO 详情](wiki/Logs-and-Compare.md#按需隐私分析)手动检查已保存的输入中的明确凭据和邮箱，标记确认、误报或漏报并复制给 Agent。反馈仅在当前页面会话有效。分析不影响转发，未命中不代表安全。
 
 ## 协议互转
 

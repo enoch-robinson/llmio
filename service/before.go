@@ -6,15 +6,11 @@ import (
 	"strings"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 type Before struct {
-	original         []byte
-	plan             *privacy.Plan
-	protected        bool
 	Model            string
 	Stream           bool
 	clientUsage      bool // 客户端原始偏好，区别于网关为内部计量补写的 include_usage
@@ -196,7 +192,6 @@ func beforeMessages(data []byte, style string) (*Before, error) {
 	case consts.StyleOpenAI:
 		b.clientUsage = b.Stream && usage.Bool()
 		if b.Stream && !b.clientUsage {
-			// 隐私策略可能在预处理之后才启用。限制容量，保证原始 JSON 始终可校验。
 			updated, err := setIncludeUsage(data[:len(data):len(data)], hasStreamOptions)
 			if err != nil {
 				return nil, err

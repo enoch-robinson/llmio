@@ -134,9 +134,6 @@ func InvalidateAuthKeyCache() {
 	authKeyCacheMu.Lock()
 	authKeyCache = make(map[string]authKeyCacheEntry)
 	authKeyCacheMu.Unlock()
-	if PrivacyEngine().Active() {
-		revokeDispatch()
-	}
 }
 
 type KeyUpdateItem struct {

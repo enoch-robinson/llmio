@@ -1,4 +1,3 @@
-import { PrivacyButton } from "@/components/privacy-button"
 import { useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
@@ -81,7 +80,6 @@ export function LogDetailSheet({
               {log && peers && !peers.some((peer) => peer.ID === log.ID) && (
                 <span className="basis-full text-status-warning-ink">{t("logs:detail.snapshot")}</span>
               )}
-              {active.TraceID && <PrivacyButton target={{ kind: 'trace', name: active.TraceID }} text />}
             </SheetDescription>
           )}
         </SheetHeader>

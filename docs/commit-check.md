@@ -32,7 +32,7 @@ make commit-check
 | 非文档删除或改名、共享入口、配置、锁文件、既无同名测试也无映射的前端源码、映射测试缺失、其他未知路径 | `make ci` |
 | 匹配鉴权、隐私、流式或数据库等敏感路径 | 全量检查；敏感 Go 文件另按受影响包跑 `-race`，删除或无法定位时跑全仓 `-race` |
 
-`webui/src/lib/api.ts` 和 `webui/src/lib/api/` 下的所有文件都是共享入口，即使有同名测试也走全量。`service/routes.go` 承接了隐私绑定和事务逻辑，与 `service/selfheal.go`、`service/discovery.go` 及三者的同名 `_test.go` 一样，先跑 `-race` 再跑全量。
+`webui/src/lib/api.ts` 和 `webui/src/lib/api/` 下的所有文件都是共享入口，即使有同名测试也走全量。`service/routes.go` 处理线路更新事务，与 `service/selfheal.go`、`service/discovery.go` 及三者的同名 `_test.go` 一样，先跑 `-race` 再跑全量。
 
 `scripts/commit-check.mjs` 的 `pageTests` 只按完整相对路径匹配，不按目录推断。例如 `quota-card.tsx` 对应 `quota.test.tsx`，`model-providers/model-provider-form-dialog.tsx` 同时跑页面和表单回归测试。增加映射前核对页面导入和实际交互断言；映射不覆盖高风险规则，也不取代同名测试。
 
@@ -51,6 +51,6 @@ make commit-check
 `make test-tools` 要求以下四份测试全部存在并通过：
 
 - Bun 内置测试器：`scripts/commit-check.test.mjs`、`scripts/docs.test.mjs`。
-- Python 3 标准库 `unittest`：`tools/privacy/test_evaluate.py`、`e2e/test_run_matrix.py`。后者模拟子进程和 HTTP 请求，不启动服务或运行端到端矩阵。
+- Python 3 标准库 `unittest`：`e2e/test_run_matrix.py` 模拟子进程和 HTTP 请求，不启动服务或运行端到端矩阵。
 
 缺文件或测试失败都会阻断 `make test`、`make test-full`、`make ci` 和 Push / PR 的 `test` 作业。全量检查通过 `test-tools` 运行一次文档测试，本地 `make ci` 将这一步记为 `tools`。正式发布前仍运行 `make ci`。

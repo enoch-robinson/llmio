@@ -6,7 +6,6 @@ import { z } from "zod"
 import { MultiSelectFilter } from "@/components/multi-select-filter"
 import { Button } from "@/components/ui/button"
 import { apiRequest } from "@/lib/api/request"
-
 import { copyToClipboard } from "@/lib/utils"
 
 const categorySchema = z.enum(["API_KEY", "SECRET", "PRIVATE_KEY", "TOKEN", "PASSWORD", "DB_PASSWORD", "EMAIL"])
@@ -18,6 +17,7 @@ const analysisSchema = z.object({
   detector_version: z.string(), partial: z.boolean(), omitted: z.int().nonnegative(),
   findings: z.array(findingSchema),
 })
+type Category = z.infer<typeof categorySchema>
 type Analysis = z.infer<typeof analysisSchema>
 type Feedback = "confirmed" | "false_positive"
 
@@ -28,10 +28,9 @@ function findingKey({ kind, rule, path, field_index, offset, count }: Analysis["
 export function LogPrivacyAnalysis({ logId }: { logId: number }) {
   const { t } = useTranslation("logs", { keyPrefix: "privacyAnalysis" })
   const { t: logs } = useTranslation("logs")
-  const { t: privacy } = useTranslation("privacy")
   const [result, setResult] = useState<Analysis>()
   const [marks, setMarks] = useState(new Map<string, Feedback>())
-  const [missed, setMissed] = useState<string[]>([])
+  const [missed, setMissed] = useState<Category[]>([])
   const [status, setStatus] = useState<"idle" | "busy" | "failed">("idle")
   const request = useRef<AbortController | null>(null)
   useEffect(() => () => request.current?.abort(), [])
@@ -80,7 +79,7 @@ export function LogPrivacyAnalysis({ logId }: { logId: number }) {
     }
   }
 
-  const category = (kind: string) => privacy(`category.${kind}`, { defaultValue: kind })
+  const category = (kind: Category) => t(`category.${kind}` as const)
   const current = status === "idle" ? result : undefined
   return (
     <section className="space-y-3 text-sm" aria-label={t("start")}>
@@ -92,7 +91,10 @@ export function LogPrivacyAnalysis({ logId }: { logId: number }) {
         {current && <>
           <MultiSelectFilter label={t("missed")} emptyText={t("missed")} selected={missed}
             options={categorySchema.options.map(value => ({ value, label: category(value) }))}
-            onToggle={value => setMissed(old => old.includes(value) ? old.filter(k => k !== value) : [...old, value])} />
+            onToggle={value => {
+                          const kind = categorySchema.parse(value)
+                          setMissed(old => old.includes(kind) ? old.filter(k => k !== kind) : [...old, kind])
+                        }} />
           <Button size="sm" variant="outline" onClick={() => copy(current)}><Copy />{t("copy")}</Button>
         </>}
       </div>

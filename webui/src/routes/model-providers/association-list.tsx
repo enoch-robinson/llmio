@@ -2,9 +2,6 @@ import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 import { useState } from "react"
 import { Panel } from "@/components/panel"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { PrivacyButton } from "@/components/privacy-button"
-import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
-import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { RefreshCw } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
@@ -89,7 +86,7 @@ export function AssociationList({
   onTest,
   onDelete,
 }: Props) {
-  const { t } = useTranslation(["models", "common", "privacy"])
+  const { t } = useTranslation(["models", "common"])
 
   const returnFocus = useDialogReturnFocus()
   const [deleteId, setDeleteId] = useState<number | null>(null)
@@ -150,12 +147,6 @@ export function AssociationList({
     </AlertDialogContent>
   )
 
-  const showPrivacy = usePrivacyManagement()
-  const coverage = usePrivacyCoverage('association_ids', associations)
-  const renderPrivacy = (item: ModelWithProvider, provider?: Provider) => (
-    <PrivacyButton summary={coverage(item.ID)}
-      target={{ kind: 'association_ids', id: item.ID, name: [provider?.Name, item.ProviderModel].filter(Boolean).join(' · ') }} />
-  )
   const renderActions = (item: ModelWithProvider) => (
     <RowActions>
       <ActionButton action="edit" label={t("common:actions.edit")} onClick={() => onEdit(item)} />
@@ -234,7 +225,6 @@ export function AssociationList({
                         </Button>
                       </div>
                     </TableHead>
-                    {showPrivacy && <TableHead>{t("privacy:title")}</TableHead>}
                     <TableHead>{t("association_table.actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -264,7 +254,6 @@ export function AssociationList({
                           </div>
                         </TableCell>
                         <TableCell>{renderRecent(association.ID)}</TableCell>
-                        {showPrivacy && <TableCell>{renderPrivacy(association, provider)}</TableCell>}
                         <TableCell>{renderActions(association)}</TableCell>
                       </TableRow>
                     );
@@ -325,7 +314,6 @@ export function AssociationList({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {showPrivacy && renderPrivacy(association, provider)}
                     {renderActions(association)}
                   </div>
                 </div>

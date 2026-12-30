@@ -100,15 +100,13 @@ func checkRelayTimeout(t *testing.T, meta ProvidersWithMeta, limit time.Duration
 
 func TestRelaySuccessStatusBoundaries(t *testing.T) {
 	tests := []struct {
-		name                    string
-		status                  int
-		protected, subscription bool
-		bridged                 bool
-		want                    bool
+		name         string
+		status       int
+		subscription bool
+		bridged      bool
+		want         bool
 	}{
-		{name: "200 protected", status: http.StatusOK, protected: true, want: true},
-		{name: "201 protected", status: http.StatusCreated, protected: true, want: false},
-		{name: "202 protected", status: http.StatusAccepted, protected: true, want: false},
+		{name: "200 ordinary", status: http.StatusOK, want: true},
 		{name: "201 ordinary same protocol", status: http.StatusCreated, want: true},
 		{name: "202 ordinary same protocol", status: http.StatusAccepted, want: true},
 		{name: "201 subscription", status: http.StatusCreated, subscription: true, want: false},
@@ -117,7 +115,7 @@ func TestRelaySuccessStatusBoundaries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := relaySuccessStatus(tt.status, tt.protected, tt.subscription, tt.bridged); got != tt.want {
+			if got := relaySuccessStatus(tt.status, tt.subscription, tt.bridged); got != tt.want {
 				t.Fatalf("relaySuccessStatus = %v, want %v", got, tt.want)
 			}
 		})

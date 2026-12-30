@@ -9,26 +9,23 @@ func TestParsedCodeBindings(t *testing.T) {
 	for _, tc := range []struct{ src, kind, value string }{
 		{"package p\nvar API_KEY string = \"测试值\"\n", "API_KEY", "测试值"},
 		{"// 中文\r\nfuncName := 1\r\npassword := `a\r\nb`", "SECRET", "a\r\nb"},
-		{`func() { token = "x" }()`, "TOKEN", "x"},
 		{`func main() { password := "x" }`, "SECRET", "x"},
 		{`const clientSecret = "a\"b";`, "SECRET", `a\"b`},
 		{`let mut api_key = "q";`, "API_KEY", "q"},
-		{`let token: &str = "example";`, "TOKEN", "example"},
 		{`const apiKey = 'a\'bc';`, "API_KEY", `a\'bc`},
 		{`const token=process.env.APP_TOKEN||"test-only";`, "TOKEN", "test-only"},
 		{"const token = process.env.FIRST || process.env.SECOND || 'demo-246';\nconst data = await fetch(url);", "TOKEN", "demo-246"},
-		{`const token = first || second.value || "default";`, "TOKEN", "default"},
-		{`const token = ref || 'z';`, "TOKEN", "z"},
 		{`let password=cfg.primary??backup??'演示';`, "SECRET", "演示"},
 		{`apiKey=a??"fallback"`, "API_KEY", "fallback"},
 		{`db_password = "example"`, "DB_PASSWORD", "example"},
 		{"password = \"demo-only\"\r\npart of the code without credentials", "SECRET", "demo-only"},
 		{`let api_key = api_key.ok_or_else(|| {
-		   let secret = "inside";
+		   let password = "inside";
 		   anyhow::anyhow!("missing")
 		})?;`, "SECRET", "inside"},
 		{`let credential = Credential::dev_fixture();
-		token = "after";`, "TOKEN", "after"},
+				password = "after";`, "SECRET", "after"},
+		{`let token = process.env.FIRST ?? process.env.SECOND ?? 'if';`, "TOKEN", "if"},
 	} {
 		count := 0
 		parser := credentialParser{emit: func(kind, rule string, start, end int) {
@@ -46,6 +43,12 @@ func TestParsedCodeBindings(t *testing.T) {
 
 func TestParsedCodeNonBindings(t *testing.T) {
 	for _, src := range []string{
+		`func() { token = "x" }()`,
+		`let token: &str = "example";`,
+		`const token = first || second.value || "default";`,
+		`const token = ref || 'z';`,
+		`token = process.env.X || parser.kind || "if"`,
+		`const seed = process.env.X || 'if';`,
 		`credential: Credential::dev_fixture("sample"),`,
 		`let token = config.token; let secret = Some("value");`,
 		`let api_key = api_key.ok_or_else(|| { anyhow::anyhow!("missing") })?;`,

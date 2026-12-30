@@ -2,8 +2,27 @@ package privacy
 
 import (
 	"context"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/tidwall/gjson"
+)
+
+type Failure struct {
+	Status int
+	Code   string
+}
+
+func (e *Failure) Error() string { return e.Code }
+
+var (
+	Invalid     = &Failure{400, "privacy_invalid"}
+	Opaque      = &Failure{422, "privacy_uninspectable"}
+	Limit       = &Failure{413, "privacy_limit"}
+	Unavailable = &Failure{503, "privacy_unavailable"}
 )
 
 type Finding struct {
@@ -22,45 +41,103 @@ type Analysis struct {
 	Findings        []Finding `json:"findings"`
 }
 
-const maxAnalysisFindings = 100
+const (
+	MaxBodyBytes        = 32 << 20
+	maxAnalysisFindings = 100
+	maxScanHits         = 4096
+)
 
-type analysisCollector struct {
-	Analysis
-	values []string
+type analyzer struct {
+	ctx         context.Context
+	result      Analysis
+	field, hits int
 }
 
 func Analyze(ctx context.Context, input []byte) (Analysis, error) {
 	if ctx.Err() != nil {
 		return Analysis{}, Unavailable
 	}
-	result := analysisCollector{Analysis: Analysis{DetectorVersion: consts.Version, Findings: []Finding{}}}
-	s := scanner{ctx: ctx, plan: &Plan{focused: true, personal: true}, analysis: &result}
-	if _, err := s.documentEdits(view(input), 0); err != nil {
+	if len(input) > MaxBodyBytes {
+		return Analysis{}, Limit
+	}
+	if !utf8.Valid(input) || !gjson.ValidBytes(input) {
+		return Analysis{}, Invalid
+	}
+	root := gjson.ParseBytes(input)
+	if !root.IsObject() {
+		return Analysis{}, Invalid
+	}
+	a := analyzer{ctx: ctx, result: Analysis{DetectorVersion: consts.Version, Findings: []Finding{}}}
+	d := document{analyzer: &a}
+	if err := d.walk(root, "", "", 0, false); err != nil {
 		return Analysis{}, err
 	}
-	result.Partial = s.plan.Partial
-	return result.Analysis, nil
+	if ctx.Err() != nil {
+		return Analysis{}, Unavailable
+	}
+	return a.result, nil
 }
 
-func (s *scanner) collectFinding(text, kind, rule string, start, end int) error {
-	if err := s.countHit(); err != nil {
-		return err
+type textBlock struct{ start, end, index int }
+
+func (a *analyzer) scan(text, key, path string, blocks []textBlock) error {
+	if a.ctx.Err() != nil {
+		return Unavailable
 	}
-	a := s.analysis
-	path, offset := s.matchLocation(start, end)
-	value := text[start:end]
-	for i := len(a.Findings) - 1; i >= 0 && a.Findings[i].FieldIndex == s.auditField; i-- {
-		f := &a.Findings[i]
-		if f.Kind == kind && f.Rule == rule && f.Path == path && a.values[i] == value {
-			f.Count++
-			return nil
+	a.field++
+	type span struct {
+		kind       string
+		start, end int
+	}
+	var seen map[span]bool
+	type group struct{ kind, rule, path, value string }
+	var groups map[group]int
+	emit := func(kind, rule string, start, end int) {
+		m := span{kind, start, end}
+		if a.hits > maxScanHits || seen[m] {
+			return
 		}
+		if seen == nil {
+			seen = make(map[span]bool)
+		}
+		seen[m] = true
+		a.hits++
+		if a.hits > maxScanHits {
+			return
+		}
+		location, offset := path, start
+		if len(blocks) > 0 {
+			i := sort.Search(len(blocks), func(i int) bool { return blocks[i].end > start })
+			block := blocks[i]
+			location += "/" + strconv.Itoa(block.index) + "/text"
+			offset -= block.start
+			if end > block.end {
+				location += "…"
+			}
+		}
+		g := group{kind, rule, location, text[start:end]}
+		if i, ok := groups[g]; ok {
+			a.result.Findings[i].Count++
+			return
+		}
+		if len(a.result.Findings) == maxAnalysisFindings {
+			a.result.Omitted++
+			return
+		}
+		if groups == nil {
+			groups = make(map[group]int)
+		}
+		groups[g] = len(a.result.Findings)
+		a.result.Findings = append(a.result.Findings, Finding{kind, rule, location, a.field, offset, 1})
 	}
-	if len(a.Findings) == maxAnalysisFindings {
-		a.Omitted++
-		return nil
+	p := credentialParser{emit: emit}
+	p.credentials(text, key)
+	if strings.Contains(text, "=") && strings.ContainsAny(text, "\"'`") {
+		p.code(text)
 	}
-	a.Findings = append(a.Findings, Finding{kind, rule, path, s.auditField, offset, 1})
-	a.values = append(a.values, value)
+	parseMailboxes(text, emit)
+	if a.hits > maxScanHits {
+		return Limit
+	}
 	return nil
 }

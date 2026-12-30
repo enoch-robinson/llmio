@@ -126,7 +126,6 @@ async function expectUpdate(form: Queries, fields: Partial<Parameters<typeof upd
 beforeEach(async () => {
   vi.clearAllMocks()
   user = userEvent.setup({ delay: null })
-  vi.mocked(api.apiRequest).mockResolvedValue({ items: {}, version: 0 })
   overview.mockResolvedValue([model()])
   getProviders.mockResolvedValue([provider()])
   associations.mockImplementation(async id => id === 1 ? pair() : [])
@@ -479,7 +478,7 @@ describe("模型切换隔离", () => {
     expect(update).toHaveBeenLastCalledWith(101, expect.objectContaining({ provider_name: "draft" }))
   })
 
-  async function addFromOverview(configure = false) {
+  async function addFromOverview() {
     page()
     const row = await screen.findByRole("row", { name: /model-b/ })
     await click("添加关联", within(row))
@@ -487,7 +486,6 @@ describe("模型切换隔离", () => {
     await user.click(form.getByRole("combobox", { name: "提供商" }))
     await user.click(await screen.findByRole("option", { name: "prov-a" }))
     change(upstream(form), "b-upstream")
-    if (configure) await user.click(form.getByRole("switch", { name: "创建后打开隐私设置" }))
     await click("创建", form)
     return row
   }
@@ -502,7 +500,7 @@ describe("模型切换隔离", () => {
 
   it("从总览提交后进入目标模型，旧创建回执刷新该模型并保留新草稿", async () => {
     const created = deferNext(vi.mocked(api.createModelProvider))
-    const row = await addFromOverview(true)
+    const row = await addFromOverview()
     await user.keyboard("{Escape}")
     await user.click(within(row).getByText("model-b"))
     await click("编辑", await associationRow("b-upstream"))
@@ -510,23 +508,20 @@ describe("模型切换隔离", () => {
     associations.mockResolvedValueOnce([b, { ...b, ID: 202, ProviderModel: "new-upstream" }])
     await act(async () => created.resolve({ ...b, ID: 202 }))
     expect(screen.getByDisplayValue("new-draft")).toBeVisible()
-    absent(screen.queryByText("#202 · b-upstream"))
     expect(associations.mock.calls).toEqual([[2], [2]])
     await user.keyboard("{Escape}")
     await text("new-upstream", await table())
   })
 
-  it("新建模型时进入关联页，回执更新总览且不弹出旧模型的隐私设置", async () => {
+  it("新建模型时进入关联页，回执更新总览", async () => {
     const created = deferNext(createModel)
     const navigate = navigablePage("/model-providers")
     await table()
     await click("添加模型")
     const form = await dialog()
     change(form.getByLabelText("名称"), "new-model")
-    await user.click(form.getByRole("switch", { name: "创建后打开隐私设置" }))
     await click("创建", form)
     expect(createModel).toHaveBeenCalledTimes(1)
-    expect(createModel.mock.calls[0][0]).not.toHaveProperty("configurePrivacy")
     await act(async () => { await navigate(details) })
     await closed()
     await act(async () => created.resolve(model({ ID: 3, Name: "new-model" })))

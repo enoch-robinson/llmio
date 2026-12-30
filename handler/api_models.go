@@ -342,12 +342,7 @@ func UpdateModel(c *gin.Context) {
 	if updates == nil {
 		return
 	}
-	current, ok := routeRecord[models.Model](c, id, "Model not found", "Database error: ")
-	if !ok {
-		return
-	}
-	if current.Name != updates.Name && service.PrivacyEngine().ReferencesModel(current.Name) {
-		common.BadRequest(c, "Update the privacy policy before renaming this model")
+	if _, ok := routeRecord[models.Model](c, id, "Model not found", "Database error: "); !ok {
 		return
 	}
 	updateRouteRecord(c, id, *updates, "model")
@@ -402,9 +397,6 @@ func UpdateModelOrder(c *gin.Context) {
 		common.InternalServerError(c, "Failed to update model order: "+err.Error())
 		return
 	}
-	// display_order 只影响模型展示顺序，路由解析、隐私绑定与缓存 key 均不读取；
-	// 这里失效路由缓存会触发 revokeDispatch，取消正在进行的受保护请求。
-
 	slog.Info("UpdateModelOrder", "count", len(modelIDs))
 	common.Success(c, map[string]any{"updated": len(modelIDs)})
 }
@@ -413,17 +405,6 @@ func DeleteModel(c *gin.Context) {
 	id, ok := requestID(c)
 	if !ok {
 		return
-	}
-	if e := service.PrivacyEngine(); e.Active() {
-		var m models.Model
-		if err := models.DB.WithContext(c.Request.Context()).Select("name").Where("id = ?", id).Limit(1).Find(&m).Error; err != nil {
-			common.InternalServerError(c, "Database error")
-			return
-		}
-		if e.ReferencesModel(m.Name) {
-			common.BadRequest(c, "Update the privacy policy before deleting this model")
-			return
-		}
 	}
 	result, err := gorm.G[models.Model](models.DB).Where("id = ?", id).Delete(c.Request.Context())
 	finishRouteDelete(c, result, err, "model", "Model not found")

@@ -216,6 +216,15 @@
     "empty": "No readable questions or answers. Check the original JSON below."
   },
   "privacyAnalysis": {
+    "category": {
+      "API_KEY": "API key",
+      "SECRET": "Secret",
+      "PRIVATE_KEY": "Private key",
+      "TOKEN": "Token",
+      "PASSWORD": "Password",
+      "DB_PASSWORD": "Database password",
+      "EMAIL": "Email"
+    },
     "start": "Analyze privacy",
     "busy": "Analyzing…",
     "retry": "Analyze again",

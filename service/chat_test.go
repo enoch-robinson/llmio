@@ -100,13 +100,6 @@ func TestBuildHeadersStripsAcceptEncoding(t *testing.T) {
 	src.Set("Accept", "application/json")
 	src.Set("X-Trace", "keep-me")
 
-	t.Run("隐私模式只保留安全来源头", func(t *testing.T) {
-		h := SafeSource(src)
-		if len(h) != 1 || h.Get("Accept") != "application/json" {
-			t.Fatal("unexpected private source headers")
-		}
-	})
-
 	checkStrippedHeader(t, src, "Accept-Encoding", "gzip")
 	for _, stream := range []bool{false, true} {
 		header := BuildHeaders(src, false, nil, stream, HeaderVars{})

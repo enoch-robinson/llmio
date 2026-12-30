@@ -12,7 +12,6 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import {
-  FaShieldAlt,
   FaHome,
   FaRocket,
   FaCloud,
@@ -33,7 +32,6 @@ import {
 import { toast } from "sonner"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { getVersion, checkLatestRelease, type GitHubRelease } from "@/lib/api"
-import { PrivacyAccess, usePrivacyStatus } from "@/lib/use-privacy-status"
 import { useResource } from "@/lib/use-resource"
 import { isNewerForkRelease, parseForkVersion } from "@/routes/layout-version"
 import { cn } from "@/lib/utils"
@@ -56,7 +54,6 @@ type NavLabelKey =
   | "nav.providers"
   | "nav.models"
   | "nav.auth_keys"
-  | "nav.privacy"
   | "nav.config"
   | "nav.quickstart"
 
@@ -124,7 +121,6 @@ const NAV_GROUPS: { labelKey: NavGroupLabelKey; items: NavItem[] }[] = [
       { to: "/providers", labelKey: "nav.providers", icon: <FaCloud /> },
       { to: "/models", labelKey: "nav.models", icon: <FaRobot /> },
       { to: "/auth-keys", labelKey: "nav.auth_keys", icon: <FaKey /> },
-      { to: "/privacy", labelKey: "nav.privacy", icon: <FaShieldAlt /> },
       { to: "/config", labelKey: "nav.config", icon: <FaCog /> },
       { to: "/quickstart", labelKey: "nav.quickstart", icon: <FaRocket /> },
     ],
@@ -168,7 +164,6 @@ export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   // 窄屏：抽屉是否打开。默认关闭，因为它是浮层。
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const privacy = usePrivacyStatus()
   const version = useResource(getVersion).data || "dev"
   const [latestRelease, setLatestRelease] = useState<GitHubRelease | null>(null)
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
@@ -305,7 +300,6 @@ export default function Layout() {
           </div>
           <ul className="space-y-0.5">
             {group.items.map((item) => {
-              if (item.to === "/privacy" && privacy !== 'legacy') return null
               const isActive = activePath === item.to
               const label = t(item.labelKey)
               return (
@@ -467,9 +461,7 @@ export default function Layout() {
           className="min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/20 p-(--space-related) md:p-(--space-block)"
         >
           <div className="mx-auto h-full min-w-0 max-w-full">
-            <PrivacyAccess value={privacy}>
-              <Outlet />
-            </PrivacyAccess>
+            <Outlet />
           </div>
         </main>
       </div>

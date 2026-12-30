@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -11,7 +13,7 @@ import (
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/service"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -35,45 +37,6 @@ func TestRelayStatus(t *testing.T) {
 	}
 }
 
-type inspectingDelivery struct {
-	gin.ResponseWriter
-	beforeWrite func()
-}
-
-func (w inspectingDelivery) Write(p []byte) (int, error) {
-	w.beforeWrite()
-	return w.ResponseWriter.Write(p)
-}
-
-func TestProtectedUsageBeforeDelivery(t *testing.T) {
-	up := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, largeCompletionBody(16))
-	})
-	publish(t, setupPrivacy(t, up.URL))
-	c, _ := relayContext(gatewayContext(t.Context()), sampleChat)
-	var pending models.ChatLog
-	c.Writer = inspectingDelivery{c.Writer, func() {
-		waitFor(t, "交付前的在途用量", func() bool {
-			logs := service.RunningLogs()
-			if len(logs) != 1 || logs[0].TotalTokens != 2 {
-				return false
-			}
-			pending = logs[0]
-			return true
-		})
-	}}
-	ChatCompletionsHandler(c)
-	waitRelayLogs(t)
-	waitPrivacyRelease(t)
-	log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
-	if pending.Status != consts.StatusRunning || pending.FirstChunkTime <= 0 || pending.Tps <= 0 ||
-		log.ID != pending.ID || log.Status != consts.StatusSuccess || log.TotalTokens != 2 ||
-		log.FirstChunkTime != pending.FirstChunkTime || log.Tps != pending.Tps {
-		t.Errorf("before/after delivery: status=%s/%s first=%v/%v tps=%v/%v usage=%d", pending.Status, log.Status, pending.FirstChunkTime, log.FirstChunkTime, pending.Tps, log.Tps, log.TotalTokens)
-	}
-}
-
 type failedDelivery struct {
 	gin.ResponseWriter
 	writes int
@@ -85,38 +48,30 @@ func (w *failedDelivery) Write([]byte) (int, error) {
 }
 
 func TestRelayNonStreamDeliveryFailure(t *testing.T) {
-	for _, protected := range []bool{false, true} {
-		t.Run("protected="+strconv.FormatBool(protected), func(t *testing.T) {
-			up := privacyUpstream(t, func(w http.ResponseWriter, _ privacyRequest) {
-				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, largeCompletionBody(16))
-			})
-			if protected {
-				publish(t, setupPrivacy(t, up.URL))
-			} else {
-				setupModelDB(t, up.URL, 5, 3, "m-test", syntheticSQLite)
-				requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
-			}
-			c, _ := relayContext(gatewayContext(t.Context()), sampleChat)
-			client := &failedDelivery{ResponseWriter: c.Writer}
-			c.Writer = client
-			ChatCompletionsHandler(c)
-			waitRelayLogs(t)
-			checkCalls(t, "failed delivery", 1, up)
-			log := privacyRows[models.ChatLog](t, models.DB, 1)[0]
-			if client.writes != 1 || log.Status != consts.StatusError || log.Retry != 0 || log.AuthKeyID != 42 || log.PromptTokens != 1 || log.CompletionTokens != 1 || log.TotalTokens != 2 {
-				t.Errorf("writes=%d status=%s retry=%d key=%d usage=%+v", client.writes, log.Status, log.Retry, log.AuthKeyID, log.Usage)
-			}
-			if protected {
-				waitPrivacyRelease(t)
-				if relayAudit(t, log.TraceID).Outcome == "ok" || log.ChatIO || log.Error != "[response_stream] protected response failed" {
-					t.Error("protected delivery failure not recorded safely")
-				}
-				checkNoRows(t, &models.ChatIO{})
-			} else if !strings.Contains(log.Error, io.ErrClosedPipe.Error()) {
-				t.Errorf("lost write error: %q", log.Error)
-			}
-		})
+	var calls atomic.Int32
+	up := relayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, largeCompletionBody(16))
+	})
+	setupModelDB(t, up.URL, 5, 3, "m-test", syntheticSQLite)
+	requireNoError(t, models.DB.AutoMigrate(&models.ChatIO{}))
+	c, _ := relayContext(gatewayContext(t.Context()), `{"model":"m-test","messages":[{"role":"user","content":"hi"}]}`)
+	client := &failedDelivery{ResponseWriter: c.Writer}
+	c.Writer = client
+	ChatCompletionsHandler(c)
+	waitRelayLogs(t)
+	var logs []models.ChatLog
+	requireNoError(t, models.DB.Find(&logs).Error)
+	if calls.Load() != 1 || len(logs) != 1 {
+		t.Fatalf("calls=%d logs=%d", calls.Load(), len(logs))
+	}
+	log := logs[0]
+	if client.writes != 1 || log.Status != consts.StatusError || log.Retry != 0 || log.AuthKeyID != 42 || log.PromptTokens != 1 || log.CompletionTokens != 1 || log.TotalTokens != 2 {
+		t.Errorf("writes=%d status=%s retry=%d key=%d usage=%+v", client.writes, log.Status, log.Retry, log.AuthKeyID, log.Usage)
+	}
+	if !strings.Contains(log.Error, io.ErrClosedPipe.Error()) {
+		t.Errorf("lost write error: %q", log.Error)
 	}
 }
 
@@ -171,8 +126,16 @@ func TestRelayChatStreamOutcome(t *testing.T) {
 }
 
 func TestRelaySerialToolAccounting(t *testing.T) {
-	up := privacyUpstream(t, func(w http.ResponseWriter, r privacyRequest) {
-		if r.get("tool_choice.type").Str != "any" || r.get("tool_choice.disable_parallel_tool_use").Type != gjson.True || r.get("tools.0.name").Str != "lookup" {
+	var calls atomic.Int32
+	up := relayServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		body := gjson.ParseBytes(raw)
+		if body.Get("tool_choice.type").Str != "any" || body.Get("tool_choice.disable_parallel_tool_use").Type != gjson.True || body.Get("tools.0.name").Str != "lookup" {
 			t.Error("upstream did not receive the required serial tool constraint")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -194,7 +157,9 @@ func TestRelaySerialToolAccounting(t *testing.T) {
 			t.Fatalf("unexpected tool response: HTTP %d %s", w.Code, w.Body)
 		}
 		waitRelayLogs(t)
-		checkCalls(t, "serial tool", int32(i+1), up)
+		if calls.Load() != int32(i+1) {
+			t.Fatalf("serial tool calls=%d", calls.Load())
+		}
 		var log models.ChatLog
 		requireNoError(t, db.Last(&log).Error)
 		if log.AuthKeyID != 42 || log.Status != consts.StatusSuccess || log.Retry != 0 || log.ChatIO == rejectIO || log.PromptTokens != 7 || log.CompletionTokens != 3 || log.TotalTokens != 10 {
@@ -272,4 +237,35 @@ func TestRelayIntegrity(t *testing.T) {
 			waitRelayLogs(t)
 		})
 	}
+}
+
+func relayLink(t *testing.T) models.ModelWithProvider {
+	t.Helper()
+	var link models.ModelWithProvider
+	requireNoError(t, models.DB.First(&link).Error)
+	return link
+}
+
+func relayBackup(t *testing.T, url, name, style string, link models.ModelWithProvider) models.ModelWithProvider {
+	t.Helper()
+	alt := models.Provider{Name: name, Type: style, Config: `{"base_url":"` + url + `","api_key":"testing"}`}
+	requireNoError(t, models.DB.Create(&alt).Error)
+	link.ProviderID = alt.ID
+	link.Weight = 1
+	link.Status = new(true)
+	link.Backup = new(true)
+	requireNoError(t, models.DB.Create(&link).Error)
+	return link
+}
+
+func gatewayContext(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, consts.ContextKeyAllowAllModel, true)
+	ctx = context.WithValue(ctx, consts.ContextKeyAuthKeyID, uint(42))
+	return context.WithValue(ctx, consts.ContextKeyAuthKeyIOLog, true)
+}
+
+func gatewayRequest(f gin.HandlerFunc, body string) *httptest.ResponseRecorder {
+	c, w := relayContext(gatewayContext(context.Background()), body)
+	f(c)
+	return w
 }

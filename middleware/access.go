@@ -8,7 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Never format request dumps or raw URIs for privacy or protected endpoints.
+// Log route templates only: raw URIs and request dumps can contain credentials.
 func AccessLog() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
