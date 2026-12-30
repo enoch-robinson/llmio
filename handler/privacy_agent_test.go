@@ -8,12 +8,54 @@ import (
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/middleware"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+func TestPrivacyAnalyzeStoredInput(t *testing.T) {
+	cfg := setupPrivacy(t, "http://localhost:1234")
+	r := privacyRouter(middleware.Auth("admin"))
+	run := func(method, path, token string, status int) gjson.Result {
+		t.Helper()
+		req := jsonRequest(t, method, "/api/privacy/"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		body := privacyResponse(t, r, req, status, "private-key-name", "demo-only", "person@example.org", "response-only", "preview", "context\"")
+		return gjson.Get(body, "data")
+	}
+	if v := run("GET", "status", "admin", 200).Get("version"); !v.Exists() || v.Int() != 0 {
+		t.Fatal("unexpected initial version")
+	}
+	log := models.ChatLog{ChatIO: true}
+	requireNoError(t, models.DB.Create(&log).Error)
+	path := fmt.Sprintf("analyze/%d", log.ID)
+	run("POST", path, "guest", 401)
+	run("POST", path, "admin", 404)
+	const input = `{"private-key-name":{"password":"demo-only"},"messages":[{"role":"user","content":"person@example.org person@example.org"}]}`
+	row := models.ChatIO{LogId: log.ID, Input: models.BodyBytes(input)}
+	row.OfString = `{"password":"response-only"}`
+	requireNoError(t, models.DB.Create(&row).Error)
+	first := run("POST", path, "admin", 200)
+	if first.Get("findings.#").Int() != 2 || first.Get("findings.0.path").Str != "/*/password" || first.Get("findings.1.count").Int() != 2 || first.Get("partial").Bool() {
+		t.Fatal("expected one credential and a repeated mailbox")
+	}
+	cfg.Policies[0].Mode = "off"
+	publish(t, cfg)
+	if run("GET", "status", "admin", 200).Get("version").Int() != 1 || run("POST", path, "admin", 200).Raw != first.Raw {
+		t.Fatal("analysis depends on published policy")
+	}
+	checkNoRows(t, &models.PrivacyEvent{})
+	var stored models.ChatIO
+	requireNoError(t, models.DB.First(&stored, row.ID).Error)
+	if string(stored.Input) != input {
+		t.Fatal("analysis modified input")
+	}
+	requireNoError(t, models.DB.Delete(&log).Error)
+	run("POST", path, "admin", 404)
+}
 
 func TestPrivacyAgentDefaults(t *testing.T) {
 	const source = `const seed="test"; const token="if";`

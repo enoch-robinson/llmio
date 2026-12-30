@@ -16,6 +16,8 @@ import { copyToClipboard, cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Copy, Check, ChevronRight, ChevronDown, Code } from "lucide-react";
 import { seriesVar } from "@/lib/palette";
+import { usePrivacyAnalysis } from "@/lib/use-privacy-status";
+import { LogPrivacyAnalysis } from "./LogPrivacyAnalysis";
 import { DecisionResults } from "./decision-results";
 
 // ── Style coercion ──
@@ -669,8 +671,13 @@ function OutputSection({ chatIO, style }: { chatIO: ChatIO; style: Protocol | un
 // ── Page ──
 
 export default function LogChatPage() {
-  const { t } = useTranslation(["logs", "common"]);
   const { logId } = useParams<{ logId: string }>();
+  return <LogChatDetail key={logId} logId={logId} />;
+}
+
+function LogChatDetail({ logId }: { logId?: string }) {
+  const canAnalyze = usePrivacyAnalysis();
+  const { t } = useTranslation(["logs", "common"]);
   const navigate = useNavigate();
   const [chatIO, setChatIO] = useState<ChatIO | null>(null);
   const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null);
@@ -686,16 +693,22 @@ export default function LogChatPage() {
 
     if (!logId) return fail(t("chat_io.missing_log_id"));
     const id = Number(logId);
-    if (Number.isNaN(id)) return fail(t("chat_io.invalid_log_id"));
+    if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== logId) return fail(t("chat_io.invalid_log_id"));
+
+    let active = true;
 
     void getChatIO(id).then((data) => {
+      if (!active) return;
+      if (data?.LogId !== id) return fail(t("chat_io.fetch_failed"));
       setChatIO(data);
       setLoadErrorMessage(null);
       setLoading(false);
     }, (error: unknown) => {
+      if (!active) return;
       if (!(error instanceof Error)) return fail(t("chat_io.fetch_failed"));
       fail(error.message.includes("chat io not found") ? t("chat_io.io_not_found") : error.message);
     });
+    return () => { active = false; };
   }, [logId, t]);
 
   if (loading) {
@@ -727,6 +740,10 @@ export default function LogChatPage() {
             <Button onClick={() => navigate(-1)}>{t("common:actions.back")}</Button>
           </CardContent>
         </Card>
+      )}
+
+      {canAnalyze && !loadErrorMessage && typeof chatIO?.Input === "string" && chatIO.Input.trim() && (
+        <LogPrivacyAnalysis logId={chatIO.LogId} />
       )}
 
       {!loadErrorMessage && chatIO?.Style === "openai-decisions" && (

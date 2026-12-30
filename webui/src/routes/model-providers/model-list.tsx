@@ -1,5 +1,6 @@
 import { Panel } from "@/components/panel"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { Copy } from "lucide-react"
@@ -75,6 +76,7 @@ export function ModelList({
     },
   })
 
+  const showPrivacy = usePrivacyManagement()
   const coverage = usePrivacyCoverage('models', models)
   const renderPrivacy = (model: Model) => (
     <PrivacyButton summary={coverage(model.ID)} target={{ kind: 'models', id: model.ID, name: model.Name }} />
@@ -116,7 +118,7 @@ export function ModelList({
                     <TableHead className="text-center">{t("model_table.max_retry")}</TableHead>
                     <TableHead className="text-center">{t("model_table.timeout")}</TableHead>
                     <TableHead className="text-center">{t("model_table.strategy")}</TableHead>
-                    <TableHead>{t('privacy:title')}</TableHead>
+                    {showPrivacy && <TableHead>{t('privacy:title')}</TableHead>}
                     <TableHead className="text-center">{t("model_table.actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -161,7 +163,7 @@ export function ModelList({
                       <TableCell className="text-center">{model.MaxRetry}</TableCell>
                       <TableCell className="text-center">{model.TimeOut}</TableCell>
                       <TableCell className="text-sm text-muted-foreground text-center">{renderStrategy(model.Strategy)}</TableCell>
-                      <TableCell>{renderPrivacy(model)}</TableCell>
+                      {showPrivacy && <TableCell>{renderPrivacy(model)}</TableCell>}
                       <TableCell>
                         {renderActions(model)}
                       </TableCell>
@@ -201,7 +203,7 @@ export function ModelList({
                   </div>
                   {renderActions(model)}
                 </div>
-                {renderPrivacy(model)}
+                {showPrivacy && renderPrivacy(model)}
                 <div className="text-xs space-y-1">
                   <p className="text-[11px] text-muted-foreground uppercase tracking-wide">{t("mobile.remark")}</p>
                   <p className="break-words">{model.Remark || "-"}</p>

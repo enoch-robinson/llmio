@@ -4,6 +4,7 @@ import { Panel } from "@/components/panel"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { PrivacyButton } from "@/components/privacy-button"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { RefreshCw } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
@@ -149,6 +150,7 @@ export function AssociationList({
     </AlertDialogContent>
   )
 
+  const showPrivacy = usePrivacyManagement()
   const coverage = usePrivacyCoverage('association_ids', associations)
   const renderPrivacy = (item: ModelWithProvider, provider?: Provider) => (
     <PrivacyButton summary={coverage(item.ID)}
@@ -232,7 +234,7 @@ export function AssociationList({
                         </Button>
                       </div>
                     </TableHead>
-                    <TableHead>{t("privacy:title")}</TableHead>
+                    {showPrivacy && <TableHead>{t("privacy:title")}</TableHead>}
                     <TableHead>{t("association_table.actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -262,7 +264,7 @@ export function AssociationList({
                           </div>
                         </TableCell>
                         <TableCell>{renderRecent(association.ID)}</TableCell>
-                        <TableCell>{renderPrivacy(association, provider)}</TableCell>
+                        {showPrivacy && <TableCell>{renderPrivacy(association, provider)}</TableCell>}
                         <TableCell>{renderActions(association)}</TableCell>
                       </TableRow>
                     );
@@ -323,7 +325,7 @@ export function AssociationList({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {renderPrivacy(association, provider)}
+                    {showPrivacy && renderPrivacy(association, provider)}
                     {renderActions(association)}
                   </div>
                 </div>

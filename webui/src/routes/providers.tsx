@@ -20,6 +20,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { deleteProvider, getProviders, getProviderTemplates, type Provider } from "@/lib/api"
 import type { Scope } from "@/lib/privacy"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { useResource } from "@/lib/use-resource"
 import { CHATGPT_OAUTH_PROVIDER_TYPE, type ChatgptStatus } from "./providers/chatgpt-api"
 import { ChatGptOAuthPanel } from "./providers/chatgpt-oauth-panel"
@@ -87,6 +88,7 @@ export default function ProvidersPage() {
   }), [term, type])
   const { data: providers = [], loading, error, retry: refresh } = useResource(load, { keep: "always" })
   const templates = useResource(loadTemplates, { keep: "always" })
+  const showPrivacy = usePrivacyManagement()
   const coverage = usePrivacyCoverage("provider_ids", providers)
   const close = () => setDialog(undefined)
   const manage = () => setDialog({ kind: "chatgpt" })
@@ -162,7 +164,7 @@ export default function ProvidersPage() {
   const rows = loading || error !== undefined ? [] : providers.map(provider => ({
     provider,
     actions: renderActions(provider),
-    privacy: (
+    privacy: showPrivacy && (
       <PrivacyButton
         summary={coverage(provider.ID)}
         target={{ kind: "provider_ids", id: provider.ID, name: provider.Name }}
@@ -234,7 +236,7 @@ export default function ProvidersPage() {
                       <TableHead>{t("table.type")}</TableHead>
                       <TableHead>{t("table.config")}</TableHead>
                       <TableHead>{t("table.console")}</TableHead>
-                      <TableHead>{t("privacy:title")}</TableHead>
+                      {showPrivacy && <TableHead>{t("privacy:title")}</TableHead>}
                       <TableHead>{t("table.actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -248,7 +250,7 @@ export default function ProvidersPage() {
                           {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
                         <TableCell><ConsoleLink url={provider.Console} /></TableCell>
-                        <TableCell>{privacy}</TableCell>
+                        {showPrivacy && <TableCell>{privacy}</TableCell>}
                         <TableCell>{actions}</TableCell>
                       </TableRow>
                     ))}

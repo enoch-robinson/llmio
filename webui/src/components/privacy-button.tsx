@@ -6,7 +6,8 @@ import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, CircleHelp, Eye, Layers, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
 import { Choice, InspectionIssues, PolicyControls, ModeField, ModeLabel, PrivacyConfirm, PrivacySection } from './privacy-controls'
-import { notifyPrivacyPublished, useDrawerPublish } from '@/lib/privacy-publish'
+import { useDrawerPublish } from '@/lib/privacy-publish'
+import { usePrivacyManagement } from '@/lib/use-privacy-status'
 import { apiRequest } from '@/lib/api'
 import { inspectionTime, invalidDomains, registeredDomains, removedGapLimits, scopedPolicies, visibleAuditIssues, type Scope, type Snapshot, type Policy, type PrivacyEvent } from '@/lib/privacy'
 import { Button } from '@/components/ui/button'
@@ -78,6 +79,7 @@ export function PrivacyButton({ target, summary, text = false }: { target: Targe
   const [open, setOpen] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [discard, setDiscard] = useState(false)
+  if (!usePrivacyManagement()) return null
   const audit = target.kind === 'trace'
   const title = audit ? t('requestAudit') : t('title')
   const label = audit ? target.name : `#${target.id} · ${target.name}`
@@ -328,6 +330,7 @@ export function CreatedPrivacy({ scope, close }: { scope: Scope; close: () => vo
   const { t } = useTranslation('privacy')
   const [dirty, setDirty] = useState(false)
   const [discard, setDiscard] = useState(false)
+  if (!usePrivacyManagement()) return null
   return (
     <Sheet open onOpenChange={open => { if (!open) { if (dirty) setDiscard(true); else close() } }}>
       <PrivacyConfirm open={discard} action={t('leaveDraft')} description={t('discardDraft')}
@@ -338,7 +341,7 @@ export function CreatedPrivacy({ scope, close }: { scope: Scope; close: () => vo
           <SheetDescription className="break-all">#{scope.id} · {scope.name}</SheetDescription>
         </SheetHeader>
         <SheetBody>
-          <Settings scope={scope} onDirty={setDirty} close={close} notify={notifyPrivacyPublished} />
+          <Settings scope={scope} onDirty={setDirty} close={close} />
         </SheetBody>
       </SheetContent>
     </Sheet>

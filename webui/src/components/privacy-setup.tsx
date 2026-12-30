@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { apiRequest } from '@/lib/api'
 import { batchDraft, presets, type Scope, type Snapshot } from '@/lib/privacy'
-import { notifyPrivacyPublished, useDrawerPublish } from '@/lib/privacy-publish'
+import { useDrawerPublish } from '@/lib/privacy-publish'
+import { usePrivacyManagement } from '@/lib/use-privacy-status'
 import { DetectionHints, PresetChoice } from './privacy-controls'
 import { PrivacyPicker } from './privacy-picker'
 import { Button } from './ui/button'
@@ -13,6 +14,7 @@ import { Switch } from './ui/switch'
 
 export function PrivacyAfterCreate() {
   const { t } = useTranslation('privacy')
+  if (!usePrivacyManagement()) return null
   return (
     <label className="flex items-center justify-between gap-3 text-sm">
       <span className="flex items-center gap-2"><ShieldPlus className="size-4" />{t('afterCreate')}</span>
@@ -24,6 +26,7 @@ export function PrivacyAfterCreate() {
 export function BatchPrivacy({ kind, options }: { kind: Scope['kind']; options: () => Map<string, string> }) {
   const { t } = useTranslation('privacy')
   const [open, setOpen] = useState(false)
+  if (!usePrivacyManagement()) return null
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
@@ -50,7 +53,7 @@ function BatchEditor({ kind, options, close }: {
   const [preset, setPreset] = useState<keyof typeof presets>('recommended')
   const [snapshot, setSnapshot] = useState<Snapshot>()
   const draft = snapshot && batchDraft(snapshot.config, kind, values, preset)
-  const { busy, setBusy, conflict, setConflict, publish } = useDrawerPublish(snapshot, draft, close, notifyPrivacyPublished)
+  const { busy, setBusy, conflict, setConflict, publish } = useDrawerPublish(snapshot, draft, close)
   const label = { models: 'model', auth_key_ids: 'keyName', provider_ids: 'bindProvider', association_ids: 'bindLink' } as const
   const source = kind === 'models' ? 'models' : kind === 'auth_key_ids' ? 'keys' : undefined
 

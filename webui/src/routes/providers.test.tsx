@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { deferNextInAct, runDebounced } from "@/test/async"
 import { chatgptStatus, provider as makeProvider } from "@/test/routing-fixtures"
 import ProvidersPage from "@/routes/providers"
+import { PrivacyAccess } from "@/lib/use-privacy-status"
 import * as api from "@/lib/api"
 import type { Provider, ProviderModel, ProviderTemplate } from "@/lib/api"
 import { getChatgptStatus, type ChatgptStatus } from "@/routes/providers/chatgpt-api"
@@ -85,6 +86,17 @@ beforeEach(async () => {
   mocked.getProviderTemplates.mockResolvedValue([template])
   readStatus.mockResolvedValue(chatgptStatus({ enabled: false, status: "disabled" }))
   await i18n.changeLanguage("zh-CN")
+})
+
+it("未发布时桌面和移动列表都隐藏隐私操作，创建表单无隐私开关", async () => {
+  render(<PrivacyAccess value="analysis"><ProvidersPage /></PrivacyAccess>, { wrapper: MemoryRouter })
+  const list = await table()
+  expect(within(list).queryByRole("columnheader", { name: i18n.t("privacy:title") })).toBeNull()
+  expect(document.querySelector('[data-action="privacy"]')).toBeNull()
+  expect(screen.queryByText(i18n.t("privacy:batch"))).toBeNull()
+  const { dialog } = await openForm("添加提供商", userEvent.setup())
+  expect(dialog.queryByRole("switch", { name: "创建后打开隐私设置" })).toBeNull()
+  expect(mocked.apiRequest).not.toHaveBeenCalled()
 })
 
 describe("供应商页 · 表单", () => {

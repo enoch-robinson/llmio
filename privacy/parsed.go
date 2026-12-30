@@ -32,6 +32,9 @@ func (s *scanner) parsed(text, key string) error {
 		if s.err != nil {
 			return
 		}
+		if s.analysis != nil && kind != "EMAIL" && credentialClass(kind) == 0 {
+			return
+		}
 		m := match{start: start, end: end, kind: kind}
 		if seen[m] {
 			return
@@ -44,6 +47,10 @@ func (s *scanner) parsed(text, key string) error {
 			seen = make(map[match]bool)
 		}
 		seen[m] = true
+		if s.analysis != nil {
+			s.err = s.collectFinding(text, kind, rule, start, end)
+			return
+		}
 		s.auditRule = rule
 		for _, p := range s.plan.policies {
 			enabled := p.Secrets && (p.CredentialScope == "focused") == focusedPass

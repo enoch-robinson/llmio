@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react'
 import { apiRequest } from './api'
 import type { Scope } from './privacy'
+import { usePrivacyManagement } from './use-privacy-status'
 import { useResource } from './use-resource'
 
 export type Coverage = {
@@ -39,8 +40,8 @@ function rowsKey(scope: Scope['kind'], rows: CoverageRow[]) {
 
 // One projection per list, shared by mobile cards and desktop rows.
 export function usePrivacyCoverage(scope: Scope['kind'], rows: CoverageRow[], refreshKey: string | number = 0) {
-  const enabled = rows.length > 0
-  const key = rowsKey(scope, rows)
+  const enabled = usePrivacyManagement() && rows.length > 0
+  const key = enabled ? rowsKey(scope, rows) : ''
   const load = useMemo(() => ({
     key,
     refreshKey,

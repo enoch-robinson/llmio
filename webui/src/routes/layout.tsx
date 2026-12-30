@@ -33,6 +33,7 @@ import {
 import { toast } from "sonner"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { getVersion, checkLatestRelease, type GitHubRelease } from "@/lib/api"
+import { PrivacyAccess, usePrivacyStatus } from "@/lib/use-privacy-status"
 import { useResource } from "@/lib/use-resource"
 import { isNewerForkRelease, parseForkVersion } from "@/routes/layout-version"
 import { cn } from "@/lib/utils"
@@ -167,6 +168,7 @@ export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   // 窄屏：抽屉是否打开。默认关闭，因为它是浮层。
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const privacy = usePrivacyStatus()
   const version = useResource(getVersion).data || "dev"
   const [latestRelease, setLatestRelease] = useState<GitHubRelease | null>(null)
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
@@ -303,6 +305,7 @@ export default function Layout() {
           </div>
           <ul className="space-y-0.5">
             {group.items.map((item) => {
+              if (item.to === "/privacy" && privacy !== 'legacy') return null
               const isActive = activePath === item.to
               const label = t(item.labelKey)
               return (
@@ -464,7 +467,9 @@ export default function Layout() {
           className="min-h-0 min-w-0 flex-1 overflow-hidden bg-muted/20 p-(--space-related) md:p-(--space-block)"
         >
           <div className="mx-auto h-full min-w-0 max-w-full">
-            <Outlet />
+            <PrivacyAccess value={privacy}>
+              <Outlet />
+            </PrivacyAccess>
           </div>
         </main>
       </div>

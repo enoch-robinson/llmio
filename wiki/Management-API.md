@@ -306,6 +306,13 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 `value` 为正整数。`type: "count"` 按 ID 降序保留最新的 `value` 条日志；`type: "days"` 保留最近 `value` 天（最多 365000 天）。清理作用于所有项目，忽略列表筛选，并删除对应 IO，不可撤销。
 
+## 按需隐私分析
+
+以下接口需要管理员 `TOKEN`，响应不缓存。
+
+- `GET /api/privacy/status` 返回 `data.version`。`0` 表示从未发布实时策略，正数表示保留原管理入口，不代表策略正在执行。
+- `POST /api/privacy/analyze/:id` 使用请求日志 ID，无需请求体。仅分析已保存的输入。返回 `detector_version`、`partial`（存在未检查内容）、`omitted`（超出 100 组明细上限的命中次数）及 `findings[]`（`kind`、`rule`、`path`、`field_index`、`offset`、`count`）。仅报告明确凭据和邮箱。同一字段、原始文本块、类别和规则下的相同值合并计数，`offset` 为首次命中在解码后文本块中的 UTF-8 字节位置，从 0 开始；跨块路径以 `…` 结尾。不写入审计或反馈。没有可用输入返回 404，超限 413，无法解析 422，分析繁忙 429，读取或服务异常 503。
+
 ## 隐私策略与试算
 
 以下接口使用管理员 `TOKEN`。`GET /api/privacy/policies` 读取配置和版本，`POST /api/privacy/validate` 校验 `{"config": ...}`。`PUT /api/privacy/policies/current` 带 `If-Match: "3"` 提交 `{"config": ...}` 或 `{"rollback": 2}`，版本冲突返回 409。校验通过只说明配置合法，不证明某种内容能被识别。

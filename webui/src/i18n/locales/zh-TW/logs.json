@@ -215,6 +215,20 @@
     "mismatch": "題目與答案不符，請核對原始 JSON。",
     "empty": "沒有可讀取的題目或答案，請查看下方原始 JSON。"
   },
+  "privacyAnalysis": {
+    "start": "隱私分析",
+    "busy": "分析中…",
+    "retry": "重新分析",
+    "failed": "分析失敗",
+    "partial": "部分結果",
+    "omitted": "已省略 {{n}} 項",
+    "empty": "未命中",
+    "position": "欄位 {{index}} · 偏移 {{offset}}",
+    "confirm": "確認",
+    "falsePositive": "誤報",
+    "missed": "漏報",
+    "copy": "複製給 Agent"
+  },
   "chat_io": {
     "request_input": "請求輸入",
     "response_output": "回應輸出",

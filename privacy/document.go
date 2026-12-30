@@ -340,7 +340,7 @@ func (d *document) walkJoined(items []gjson.Result, first int, sealed bool, dept
 	for n, x := range items {
 		start := b.Len()
 		b.WriteString(x.Get("text").Str)
-		if !sealed && (s.plan.scoped || s.tracking()) {
+		if s.analysis != nil || !sealed && (s.plan.scoped || s.tracking()) {
 			s.blocks = append(s.blocks, textField{start, b.Len(), n + first})
 		}
 	}

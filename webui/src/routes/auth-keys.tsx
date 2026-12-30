@@ -6,6 +6,7 @@ import type { Scope } from "@/lib/privacy"
 import { BatchPrivacy } from "@/components/privacy-setup"
 import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
 import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
+import { usePrivacyManagement } from "@/lib/use-privacy-status"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 import { useEditor } from "@/hooks/use-editor"
 import { ActionButton, RowActions } from "@/components/row-actions"
@@ -373,6 +374,7 @@ export default function AuthKeysPage() {
   const hasFilter =
     searchInput.trim() !== "" || status !== "all" || scope !== "all";
 
+  const showPrivacy = usePrivacyManagement();
   const coverage = usePrivacyCoverage("auth_key_ids", list);
 
   const renderActions = (item: AuthKey) => (
@@ -410,7 +412,7 @@ export default function AuthKeysPage() {
     return {
       item,
       actions: renderActions(item),
-      privacy: (
+      privacy: showPrivacy && (
         <PrivacyButton summary={coverage(item.ID)} target={{ kind: "auth_key_ids", id: item.ID, name: item.Name }} />
       ),
       status: item.Status ? filterOptions.status.active : filterOptions.status.inactive,
@@ -539,7 +541,7 @@ export default function AuthKeysPage() {
                           <TableHead>{t('table.usage_count')}</TableHead>
                           <TableHead>{t('table.last_used')}</TableHead>
                           <TableHead>{t('table.status')}</TableHead>
-                          <TableHead>{t('privacy:title')}</TableHead>
+                          {showPrivacy && <TableHead>{t('privacy:title')}</TableHead>}
                           <TableHead>{t('table.actions')}</TableHead>
                         </TableRow>
                     </TableHeader>
@@ -562,7 +564,7 @@ export default function AuthKeysPage() {
                           <TableCell>
                             <div className="flex items-center gap-1.5">{row.toggle}</div>
                           </TableCell>
-                          <TableCell>{row.privacy}</TableCell>
+                          {showPrivacy && <TableCell>{row.privacy}</TableCell>}
                           <TableCell>{row.actions}</TableCell>
                         </TableRow>
                       ))}

@@ -23,6 +23,7 @@ export function useDrawerPublish(snapshot: Snapshot | undefined, config: Config 
     setBusy(true)
     try {
       await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, { config }))
+      notifyPrivacyPublished()
       notify?.()
       toast.success(t('saved'))
       if (mounted.current) close()

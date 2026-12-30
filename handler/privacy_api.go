@@ -27,6 +27,25 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 			return
 		}
 	})
+	r.GET("/status", func(c *gin.Context) {
+		engine := service.PrivacyEngine()
+		if engine == nil {
+			c.AbortWithStatus(503)
+			return
+		}
+		common.Success(c, gin.H{"version": engine.Version})
+	})
+	analysis := make(chan struct{}, 1)
+	r.POST("/analyze/:id", func(c *gin.Context) {
+		select {
+		case analysis <- struct{}{}:
+			defer func() { <-analysis }()
+		default:
+			c.AbortWithStatus(429)
+			return
+		}
+		analyzeStoredInput(c)
+	})
 	r.GET("/coverage", privacyCoverage)
 	r.GET("/policies", privacyPolicies)
 	r.GET("/policies/:version/limits", privacyRevisionLimits)
@@ -86,6 +105,40 @@ func RegisterPrivacy(api *gin.RouterGroup, authenticated bool) {
 		ocr := privacy.DetectorHealth(c.Request.Context())
 		common.Success(c, gin.H{"enabled": service.PrivacyEngine().Active(), "ocr": ocr, "audit_lost": service.AuditLost()})
 	})
+}
+
+func analyzeStoredInput(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, strconv.IntSize)
+	if err != nil || id == 0 {
+		c.AbortWithStatus(400)
+		return
+	}
+	ctx := c.Request.Context()
+	db := models.DB.WithContext(ctx)
+	logs := db.Model(&models.ChatLog{}).Select("id").Where("id = ? AND chat_io = ?", id, true)
+	var row models.ChatIO
+	err = db.Select("input").Where("log_id IN (?)", logs).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && len(row.Input) == 0 {
+		c.AbortWithStatus(404)
+		return
+	}
+	if err != nil {
+		c.AbortWithStatus(503)
+		return
+	}
+	result, err := privacy.Analyze(ctx, row.Input)
+	if err != nil {
+		switch {
+		case errors.Is(err, privacy.Limit):
+			c.AbortWithStatus(413)
+		case errors.Is(err, privacy.Invalid), errors.Is(err, privacy.Opaque):
+			c.AbortWithStatus(422)
+		default:
+			c.AbortWithStatus(503)
+		}
+		return
+	}
+	common.Success(c, result)
 }
 
 func privacyOriginalResponse(c *gin.Context, data any, err error) {

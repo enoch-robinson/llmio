@@ -166,19 +166,7 @@ func sketch(text string) string {
 	return b.String()
 }
 
-func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int) {
-	p := s.plan
-	cfg := p.audit
-	if p.trail == nil {
-		p.trail = &auditTrail{values: make(map[[32]byte]int)}
-	}
-	a := p.trail
-	value := text[start:end]
-	hash := sha256.Sum256([]byte(value))
-	id := a.values[hash]
-	if id == 0 && len(a.hits) >= cfg.Limit {
-		return
-	}
+func (s *scanner) matchLocation(start, end int) (string, int) {
 	path := s.auditPath
 	offset := start + s.segmentStart
 	for _, block := range s.blocks {
@@ -197,6 +185,23 @@ func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int
 	if path == "" {
 		path = "/"
 	}
+	return path, offset
+}
+
+func (s *scanner) auditMatch(policy *compiled, text, kind string, start, end int) {
+	p := s.plan
+	cfg := p.audit
+	if p.trail == nil {
+		p.trail = &auditTrail{values: make(map[[32]byte]int)}
+	}
+	a := p.trail
+	value := text[start:end]
+	hash := sha256.Sum256([]byte(value))
+	id := a.values[hash]
+	if id == 0 && len(a.hits) >= cfg.Limit {
+		return
+	}
+	path, offset := s.matchLocation(start, end)
 	if id != 0 && !cfg.Separate {
 		for i, h := range a.hits {
 			if h.FieldIndex == s.auditField && h.Value == id && h.Kind == kind && h.Path == path && h.Policy == policy.Name && h.Rule == s.auditRule {

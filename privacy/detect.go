@@ -41,6 +41,7 @@ func boundary(s string, start, end int) bool {
 }
 
 type scanner struct {
+	analysis                  *analysisCollector
 	history                   historyScan
 	shortClean                [8]cleanScalar
 	nextClean                 int

@@ -2,7 +2,9 @@ import { AuditOptions, OriginalCopyChoice } from '@/components/privacy-audit'
 import { PrivacyButton } from '@/components/privacy-button'
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import type { AuditStats } from '@/components/privacy-analysis'
-import { Link, useBeforeUnload, useBlocker } from 'react-router-dom'
+import { Link, Navigate, useBeforeUnload, useBlocker } from 'react-router-dom'
+import { notifyPrivacyPublished } from '@/lib/privacy-publish'
+import { usePrivacyManagement } from '@/lib/use-privacy-status'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -623,6 +625,12 @@ function RollbackImpact({ published, target, pending }: { published: Snapshot; t
 }
 
 export default function PrivacyPage() {
+  const privacy = usePrivacyManagement()
+  if (privacy === null) return null
+  return privacy ? <PrivacySettings /> : <Navigate to="/" replace />
+}
+
+function PrivacySettings() {
   const [tab, setTab] = useState('settings')
   const [selection, setSelection] = useState<AuditSelection>({ days: '7', field: 'trace', filter: '', slow: false })
   const openAudit = useCallback((next: AuditSelection) => { setSelection(next); setTab('events') }, [])
@@ -733,6 +741,7 @@ export default function PrivacyPage() {
     try {
       await apiRequest('/privacy/policies/current', privacyPublishOptions(snapshot, rollback !== undefined ? { rollback } : { config }))
       toast.success(t('saved'))
+      notifyPrivacyPublished()
       await load(false, rollback ? publishedName : config?.policies[index]?.name)
     } catch (error) {
       if (error instanceof Error && /\b409\b/.test(error.message)) setConflict(true)

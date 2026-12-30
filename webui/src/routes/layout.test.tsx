@@ -1,6 +1,9 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom"
+import { deferNextInAct } from "@/test/async"
+import { notifyPrivacyPublished } from "@/lib/privacy-publish"
+import PrivacyPage from "./privacy"
 import { toast } from "sonner"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { ThemeProvider } from "@/components/theme-provider"
@@ -9,6 +12,7 @@ import type { GitHubRelease } from "@/lib/api"
 import Layout from "./layout"
 
 const mockedApi = vi.hoisted(() => ({
+  apiRequest: vi.fn(),
   getVersion: vi.fn<() => Promise<string>>(),
   checkLatestRelease: vi.fn(),
 }))
@@ -29,6 +33,7 @@ function release(over: Partial<GitHubRelease> = {}): GitHubRelease {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockedApi.apiRequest.mockReset()
   mockedApi.getVersion.mockResolvedValue("dev")
   mockedApi.checkLatestRelease.mockResolvedValue(null)
   localStorage.clear()
@@ -36,15 +41,67 @@ beforeEach(() => {
 
 afterEach(() => { vi.restoreAllMocks() })
 
-async function renderLayout(mobile: boolean) {
+async function renderLayout(mobile: boolean, entry = "/") {
   await i18n.changeLanguage("en-US")
   const media = window.matchMedia
   vi.spyOn(window, "matchMedia").mockImplementation(query => (
     query.includes("max-width") ? { ...media(query), matches: mobile } : media(query)
   ))
-  render(<MemoryRouter><ThemeProvider><Layout /></ThemeProvider></MemoryRouter>)
+  render(<MemoryRouter initialEntries={[entry]}><ThemeProvider><Routes>
+    <Route path="login" element={<Link to="/">Login</Link>} />
+    <Route element={<Layout />}>
+      <Route index element={<div>home</div>} />
+      <Route path="privacy" element={<PrivacyPage />} />
+    </Route>
+  </Routes></ThemeProvider></MemoryRouter>)
   return userEvent.setup()
 }
+
+it("未登录不读取隐私状态", async () => {
+  await renderLayout(false)
+  expect(mockedApi.apiRequest).not.toHaveBeenCalled()
+})
+
+it("退出时取消状态请求，重新登录后忽略前一会话的迟到响应", async () => {
+  localStorage.setItem("authToken", "first")
+  const first = deferNextInAct<{ version: number }>(mockedApi.apiRequest)
+  const user = await renderLayout(false)
+  await user.click(screen.getByRole("button", { name: "Logout" }))
+  expect(mockedApi.apiRequest.mock.calls[0][1].signal.aborted).toBe(true)
+  localStorage.setItem("authToken", "second")
+  mockedApi.apiRequest.mockResolvedValue({ version: 1 })
+  await user.click(screen.getByRole("link", { name: "Login" }))
+  expect(await screen.findByRole("link", { name: "Privacy" })).toBeVisible()
+  await first.resolve({ version: 0 })
+  expect(screen.getByRole("link", { name: "Privacy" })).toBeVisible()
+  expect(mockedApi.apiRequest).toHaveBeenCalledTimes(2)
+})
+
+it("直达未发布的设置页不加载策略或健康检查，发布后恢复导航", async () => {
+  localStorage.setItem("authToken", "test")
+  const status = deferNextInAct<{ version: number }>(mockedApi.apiRequest)
+  await renderLayout(false, "/privacy?version=1")
+  expect(screen.queryByText("home")).toBeNull()
+  expect(screen.queryByRole("link", { name: "Privacy" })).toBeNull()
+  await status.resolve({ version: 0 })
+  expect(await screen.findByText("home")).toBeVisible()
+  expect(mockedApi.apiRequest.mock.calls.map(([path]) => path)).toEqual(["/privacy/status"])
+  mockedApi.apiRequest.mockResolvedValue({ version: 2, enabled: false })
+  act(notifyPrivacyPublished)
+  expect(await screen.findByRole("link", { name: "Privacy" })).toBeVisible()
+})
+
+it.each([
+  ["API request failed: 403 Forbidden", false],
+  ["API request failed: 500 Internal Server Error", true],
+] as const)("状态读取失败 %s 时区分禁止访问和配置未知", async (message, visible) => {
+  localStorage.setItem("authToken", "test")
+  const status = deferNextInAct(mockedApi.apiRequest)
+  await renderLayout(false)
+  await status.reject(new Error(message))
+  expect(mockedApi.apiRequest).toHaveBeenCalledOnce()
+  expect(!!screen.queryByRole("link", { name: "Privacy" })).toBe(visible)
+})
 
 it("reflects the initial language and subsequent changes on the document", async () => {
   await waitFor(() => expect(document.documentElement.lang).toBe(i18n.resolvedLanguage))
