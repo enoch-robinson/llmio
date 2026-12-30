@@ -26,13 +26,9 @@ type LogPipe struct {
 	doneOnce  sync.Once
 }
 
-func NewLogPipe() *LogPipe { return newLogPipe(LogPipeBuffer) }
-
-// NewProtectedLogPipe limits asynchronous backlog to eight 32 KiB chunks.
-func NewProtectedLogPipe() *LogPipe { return newLogPipe(8) }
-func newLogPipe(capacity int) *LogPipe {
+func NewLogPipe() *LogPipe {
 	return &LogPipe{
-		ch:   make(chan []byte, capacity),
+		ch:   make(chan []byte, LogPipeBuffer),
 		done: make(chan struct{}),
 	}
 }

@@ -42,9 +42,15 @@ func loadMigrations(files fs.FS) ([]migration, error) {
 			return nil, err
 		}
 		sql := strings.TrimSuffix(strings.TrimSpace(string(raw)), ";")
-		for statement := range strings.SplitSeq(sql, ";") {
-			if !additiveDDL.MatchString(strings.TrimSpace(statement)) {
-				return nil, fmt.Errorf("SQLite 迁移 %s 只允许新增表、索引或列", name)
+		if name == "0003_drop_privacy.sql" {
+			if strings.Join(strings.Fields(sql), " ") != "DROP TABLE privacy_events; DROP TABLE privacy_revisions" {
+				return nil, fmt.Errorf("SQLite 迁移 %s 只允许删除指定的两张隐私表", name)
+			}
+		} else {
+			for statement := range strings.SplitSeq(sql, ";") {
+				if !additiveDDL.MatchString(strings.TrimSpace(statement)) {
+					return nil, fmt.Errorf("SQLite 迁移 %s 只允许新增表、索引或列", name)
+				}
 			}
 		}
 		steps[i] = migration{name, sql}
@@ -54,7 +60,7 @@ func loadMigrations(files fs.FS) ([]migration, error) {
 
 func schemaTables() []any {
 	return []any{
-		&Provider{}, &PrivacyRevision{}, &PrivacyEvent{}, &Model{}, &ModelWithProvider{},
+		&Provider{}, &Model{}, &ModelWithProvider{},
 		&ChatLog{}, &ChatIO{}, &Config{}, &AuthKey{}, &LogCleanupRecord{}, &Block{}, &BlockGroup{},
 	}
 }
@@ -104,10 +110,15 @@ func migrateSchema(db *gorm.DB, steps []migration) error {
 			from := version
 			if from == 0 {
 				var tiers int
+				var withoutPrivacy bool
 				if err := tx.Raw(`SELECT 1 + count(*) FILTER (WHERE name = 'cache_session_policy'),
-					count(*) FILTER (WHERE name IN ('tier_policy', 'fast_fallback'))
-					FROM pragma_table_xinfo('model_with_providers')`).Row().Scan(&from, &tiers); err != nil {
+					count(*) FILTER (WHERE name IN ('tier_policy', 'fast_fallback')),
+					NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name IN ('privacy_events', 'privacy_revisions'))
+					FROM pragma_table_xinfo('model_with_providers')`).Row().Scan(&from, &tiers, &withoutPrivacy); err != nil {
 					return fmt.Errorf("识别未标版本的 SQLite 结构: %w", err)
+				}
+				if from == 2 && withoutPrivacy && current >= 3 {
+					from = 3
 				}
 				if from == 1 && tiers == 0 {
 					if err := tx.Exec(`ALTER TABLE model_with_providers ADD COLUMN tier_policy TEXT NOT NULL DEFAULT "";

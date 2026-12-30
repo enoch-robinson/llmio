@@ -1,12 +1,12 @@
 import { createContext, useContext, type ComponentProps, type ReactNode } from 'react'
-import { Boxes, Eye, Link, ListCollapse, MessageSquare, Pencil, ShieldCheck, Trash2, Zap } from 'lucide-react'
+import { Boxes, Eye, Link, ListCollapse, MessageSquare, Pencil, Trash2, Zap } from 'lucide-react'
 import { Button } from './ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { cn } from '@/lib/utils'
 
 const icons = {
   edit: Pencil, test: Zap, associate: Link, list: ListCollapse, models: Boxes,
-  detail: Eye, io: MessageSquare, privacy: ShieldCheck, audit: ShieldCheck, delete: Trash2,
+  detail: Eye, io: MessageSquare, delete: Trash2,
 }
 const Compact = createContext(false)
 

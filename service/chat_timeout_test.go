@@ -16,7 +16,6 @@ import (
 	"github.com/atopos31/llmio/balancers"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/internal/chatgpt"
-	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/providers"
 )
 
@@ -49,15 +48,48 @@ func (a *canceledAttempt) Close() error {
 	return nil
 }
 
-func protectChat(t *testing.T, before *Before) {
-	t.Helper()
-	cfg := privacy.Default()
-	cfg.Policies[0].Mode = "enforce"
-	e, err := privacy.Compile(cfg, 1)
-	requireNoError(t, err)
-	old := engine.Swap(e)
-	t.Cleanup(func() { engine.Store(old) })
-	requireNoError(t, before.Protect(t.Context(), e.Match(42, before.Model)))
+func TestChatAttemptInvalidActions(t *testing.T) {
+	for _, result := range []chatResult{
+		{}, {next: forwardResponse}, {next: sendRequest, route: removeRoute},
+		{next: rejectLocal, route: keepRoute}, {next: retryChat}, {next: chatAction(255)},
+	} {
+		r := chatRequest{Before: &Before{}}
+		a := chatAttempt{chatRequest: &r}
+		route, err := a.advance(result)
+		if !errors.Is(err, errInvalidChatTransition) || route != keepRoute || a.phase != attemptStopped || r.retry != 0 {
+			t.Errorf("invalid action %d/%d: phase=%d route=%d retry=%d err=%v", result.next, result.route, a.phase, route, r.retry, err)
+		}
+	}
+}
+
+func TestChatAttemptTerminalActions(t *testing.T) {
+	failure := chatFailure{cause: io.ErrUnexpectedEOF}
+	for _, end := range []chatResult{
+		{next: forwardResponse}, failure.reject(), failure.retry(removeRoute), stopWith(context.Canceled),
+	} {
+		r := chatRequest{Before: &Before{}}
+		a := chatAttempt{chatRequest: &r}
+		for range 2 {
+			route, err := a.advance(chatResult{next: sendRequest})
+			requireNoError(t, err)
+			if route != keepRoute || a.phase != sendingAttempt || r.retry != 0 {
+				t.Fatal("same-route send changed route or retry budget")
+			}
+		}
+		if route, err := a.advance(end); route != end.route || (err != nil) != (end.next == stopChat) {
+			t.Fatalf("end=%d err=%v", end.next, err)
+		}
+		wantRetry := 0
+		if end.next == retryChat {
+			wantRetry = 1
+		}
+		terminal := a.phase
+		for _, late := range []chatResult{{next: sendRequest}, {next: forwardResponse}, failure.retry(reduceRoute), failure.reject(), stopWith(context.Canceled)} {
+			if route, err := a.advance(late); !errors.Is(err, errInvalidChatTransition) || route != keepRoute || r.retry != wantRetry || a.phase != terminal {
+				t.Fatalf("end=%d late=%d retry=%d err=%v", end.next, late.next, r.retry, err)
+			}
+		}
+	}
 }
 
 func TestBalanceChatMixedTransport(t *testing.T) {
@@ -68,29 +100,24 @@ func TestBalanceChatMixedTransport(t *testing.T) {
 		fallback     bool
 		next         chatAction
 		route        routeAction
-		attempts     int
 	}{
-		{"dial", &net.OpError{Op: "dial", Err: io.EOF}, false, false, retryChat, removeRoute, 1},
-		{"lost response", &net.OpError{Op: "read", Err: io.EOF}, false, false, stopChat, removeRoute, 1},
-		{"header timeout", errResponseHeaderTimeout, false, false, stopChat, removeRoute, 1},
-		{"local denial", chatgpt.ErrBusy, true, false, rejectLocal, skipRoute, 0},
-		{"denial after Fast POST", chatgpt.ErrBusy, true, true, retryChat, skipRoute, 1},
-		{"admission timeout", errAdmissionTimeout, true, false, stopChat, keepRoute, 0},
-		{"unmarked subscription failure", chatgpt.ErrResponse, true, false, stopChat, keepRoute, 1},
-		{"tier rejected", chatgpt.ErrFastRejected, true, false, retryChat, skipRoute, 1},
+		{"dial", &net.OpError{Op: "dial", Err: io.EOF}, false, false, retryChat, removeRoute},
+		{"lost response", &net.OpError{Op: "read", Err: io.EOF}, false, false, stopChat, removeRoute},
+		{"header timeout", errResponseHeaderTimeout, false, false, stopChat, removeRoute},
+		{"local denial", chatgpt.ErrBusy, true, false, rejectLocal, skipRoute},
+		{"denial after Fast POST", chatgpt.ErrBusy, true, true, retryChat, skipRoute},
+		{"admission timeout", errAdmissionTimeout, true, false, stopChat, keepRoute},
+		{"unmarked subscription failure", chatgpt.ErrResponse, true, false, stopChat, keepRoute},
+		{"tier rejected", chatgpt.ErrFastRejected, true, false, retryChat, skipRoute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plan := &privacy.Plan{Attempts: 1}
-			if tc.fallback {
-				plan.Attempts++ // Fast 派发和标准档预记各一次。
-			}
-			r := chatRequest{Before: &Before{plan: plan}, meta: &ProvidersWithMeta{mixed: true}}
-			a := chatAttempt{chatRequest: &r, subscription: tc.subscription, fallback: tc.fallback}
+			r := chatRequest{Before: &Before{}, meta: &ProvidersWithMeta{mixed: true}}
+			a := chatAttempt{chatRequest: &r, phase: sendingAttempt, subscription: tc.subscription, fallback: tc.fallback}
 			result := a.transportError(t.Context(), tc.err)
-			err := a.advance(result)
-			if result.next != tc.next || result.route != tc.route || plan.Attempts != tc.attempts ||
+			route, err := a.advance(result)
+			if result.next != tc.next || route != tc.route ||
 				(err != nil) != (tc.next == stopChat) || (r.retry == 1) != (tc.next == retryChat) {
-				t.Fatalf("next=%d route=%d attempts=%d retry=%d err=%v", result.next, result.route, plan.Attempts, r.retry, err)
+				t.Fatalf("next=%d route=%d retry=%d err=%v", result.next, route, r.retry, err)
 			}
 			if tc.subscription && err == nil {
 				err = r.exhausted(t.Context(), a.log, nil)
@@ -167,26 +194,24 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 	setupBalanceTestDB(t)
 	const proxy = "http://mixed-cancel.test.invalid"
 	cases := []struct {
-		status                          int
-		stream, bridge, private, revoke bool
+		status         int
+		stream, bridge bool
 	}{
 		{}, {status: 503}, {status: 200}, {status: 200, stream: true},
-		{status: 200, bridge: true}, {private: true}, {private: true, revoke: true},
+		{status: 200, bridge: true},
 	}
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
-			parent, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			ctx := parent
 			attempt := &canceledAttempt{status: tc.status, cancel: cancel}
-			for _, client := range []*http.Client{providers.GetClient(proxy), providers.ProtectedClient(proxy)} {
-				old := client.Transport
-				client.Transport = attempt
-				t.Cleanup(func() { client.Transport = old })
-			}
+			client := providers.GetClient(proxy)
+			old := client.Transport
+			client.Transport = attempt
+			t.Cleanup(func() { client.Transport = old })
 			before := Before{Model: "test-model", Stream: tc.stream, raw: []byte(balanceTestBody)}
 			meta := relayTestMeta("https://example.invalid")
-			meta.mixed, meta.generation, meta.MaxRetry = true, routeGeneration.Load(), 3
+			meta.mixed, meta.MaxRetry = true, 3
 			meta.Strategy = consts.BalancerLottery
 			p := meta.ProviderMap[1]
 			p.Proxy, p.ErrorMatcher = proxy, "unavailable"
@@ -194,52 +219,19 @@ func TestBalanceChatMixedClientCancellation(t *testing.T) {
 				p.Type, p.ErrorMatcher = consts.StyleAnthropic, ""
 			}
 			meta.ProviderMap[1] = p
-			if tc.private {
-				protectChat(t, &before)
-				revokeDispatch()
-				dispatch, release, err := DispatchContext(parent, before.plan)
-				requireNoError(t, err)
-				defer release()
-				ctx = dispatch
-			}
-			if tc.revoke {
-				attempt.cancel = func() {
-					revokeDispatch()
-					select {
-					case <-ctx.Done():
-					case <-time.After(2 * time.Second):
-						t.Error("policy change did not stop dispatch")
-					}
-				}
-			}
 			err := chatFailureForTest(t, ctx, before, meta)
 			if attempt.calls != 1 || len(meta.WeightItems) != 1 || tc.status != 0 && attempt.closes != 1 {
 				t.Errorf("calls=%d closes=%d remaining=%d", attempt.calls, attempt.closes, len(meta.WeightItems))
 			}
-			if tc.revoke {
-				if parent.Err() != nil || !errors.Is(err, privacy.Unavailable) {
-					t.Errorf("policy revocation: parent=%v err=%v", parent.Err(), err)
-				}
-			} else if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) {
+			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), errClientCancelReason) {
 				t.Errorf("expected client cancellation: %v", err)
 			}
 		})
 	}
-	protected, revoked := 0, 0
 	for _, row := range waitChatLogs(t, "test-model", len(cases)) {
-		switch row.Error {
-		case privacy.Unavailable.Code:
-			revoked++
-		case errClientCancelReason:
-			protected++
-		default:
-			if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
-				t.Errorf("missing cancellation attribution: %s", row.Error)
-			}
+		if !strings.Contains(row.Error, errClientCancelReason) || strings.Contains(row.Error, "example.invalid") {
+			t.Errorf("missing cancellation attribution: %s", row.Error)
 		}
-	}
-	if protected != 1 || revoked != 1 {
-		t.Errorf("redacted cancellations=%d policy revocations=%d, want one each", protected, revoked)
 	}
 }
 
@@ -250,17 +242,16 @@ func (p *slowRequestBuilder) BuildReq(ctx context.Context, h http.Header, model 
 	return p.OpenAI.BuildReq(ctx, h, model, raw)
 }
 
-func TestBalanceChatPrivacyDeadlineDuringBuild(t *testing.T) {
+func TestBalanceChatDeadlineDuringBuild(t *testing.T) {
 	setupBalanceTestDB(t)
 	up, calls := newUpstream(t, http.StatusOK, "")
 	before := Before{Model: "test-model", Stream: true, raw: []byte(balanceTestBody)}
-	protectChat(t, &before)
 	meta := relayTestMeta(up.URL)
-	meta.mixed, meta.TimeOut, meta.generation = true, 1, routeGeneration.Load()
+	meta.mixed, meta.TimeOut = true, 1
 	meta.ParsedProviders = map[uint]providers.Provider{1: &slowRequestBuilder{providers.OpenAI{BaseURL: up.URL}}}
 	err := chatFailureForTest(t, t.Context(), before, meta)
-	if n := atomic.LoadInt32(calls); !strings.Contains(err.Error(), "retry time out") || before.plan.Attempts != 0 || n != 0 {
-		t.Fatalf("preparation timeout: attempts=%d calls=%d err=%v", before.plan.Attempts, n, err)
+	if n := atomic.LoadInt32(calls); !strings.Contains(err.Error(), "retry time out") || n != 0 {
+		t.Fatalf("preparation timeout: calls=%d err=%v", n, err)
 	}
 }
 

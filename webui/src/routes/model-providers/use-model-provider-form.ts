@@ -1,4 +1,3 @@
-import type { Scope } from "@/lib/privacy";
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
 import { useEffect, useLayoutEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useEditor } from "@/hooks/use-editor";
@@ -69,7 +68,6 @@ type UseModelProviderFormParams = {
   models: Model[];
   providers?: Provider[];
   onSaved: (modelId: number, delta: 0 | 1) => void;
-  onConfigure?: (scope: Scope) => void;
 };
 
 const AUTOFILL_DEBOUNCE_MS = 400;
@@ -357,7 +355,6 @@ export const useModelProviderForm = ({
   models,
   providers = [],
   onSaved,
-  onConfigure,
 }: UseModelProviderFormParams) => {
   const { t } = useTranslation("models");
   const schema = useMemo(() => createAssociationSchema(t), [t]);
@@ -397,7 +394,7 @@ export const useModelProviderForm = ({
     fill.sync();
   }
 
-  async function submit(values: ModelProviderFormValues, configure = false) {
+  async function submit(values: ModelProviderFormValues) {
     if (!isOpen() || saving) return;
     if (peakTerms && validateTermsForm(peakTerms).length) {
       setPeakSubmitAttempt(n => n + 1);
@@ -441,18 +438,16 @@ export const useModelProviderForm = ({
     };
     return save(
       async () => {
-        const saved = editing
-          ? await updateModelProvider(editing.ID, leaving
+        if (editing) {
+          await updateModelProvider(editing.ID, leaving
             ? { ...payload, tier_policy: "", fast_fallback: false, cache_session_policy: "" }
-            : payload)
-          : await createModelProvider(payload);
-        onSaved(payload.model_id, editing ? 0 : 1);
-        return saved;
-      },
-      saved => {
-        if (!editing && configure) {
-          onConfigure?.({ kind: "association_ids", id: saved.ID, name: saved.ProviderModel });
+            : payload);
+        } else {
+          await createModelProvider(payload);
         }
+        onSaved(payload.model_id, editing ? 0 : 1);
+      },
+      () => {
         toast.success(t(editing ? "toast.association_updated" : "toast.association_created"));
       },
       error => {

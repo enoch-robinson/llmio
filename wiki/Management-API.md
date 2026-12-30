@@ -10,7 +10,7 @@
 X-LLMIO-Admin-Token: <TOKEN>
 ```
 
-仅在专用头不存在时回退到 `Authorization: Bearer <TOKEN>`。专用头为空、重复或错误都会失败。留空 `TOKEN` 会关闭管理和推理鉴权，不能用于公网部署；隐私策略和 ChatGPT 授权还要求设置 `TOKEN`。代理与失败限流见[管理鉴权与反向代理](../README_cn.md#管理鉴权与反向代理)。
+仅在专用头不存在时回退到 `Authorization: Bearer <TOKEN>`。专用头为空、重复或错误都会失败。留空 `TOKEN` 会关闭管理和推理鉴权，不能用于公网部署；按需隐私分析和 ChatGPT 授权还要求设置 `TOKEN`。代理与失败限流见[管理鉴权与反向代理](../README_cn.md#管理鉴权与反向代理)。
 
 `/api/v1/models` 和 `/api/v1/model/*` 是模型发现接口，使用[推理鉴权](API-Access.md#鉴权)，不接受管理专用头。以下示例假定已设置环境变量 `TOKEN`，示例 ID 和上游凭据须替换为实际值。
 
@@ -306,45 +306,18 @@ curl -X POST http://localhost:7070/api/logs/cleanup \
 
 `value` 为正整数。`type: "count"` 按 ID 降序保留最新的 `value` 条日志；`type: "days"` 保留最近 `value` 天（最多 365000 天）。清理作用于所有项目，忽略列表筛选，并删除对应 IO，不可撤销。
 
-## 隐私策略与试算
+## 按需隐私分析
 
-以下接口使用管理员 `TOKEN`。`GET /api/privacy/policies` 读取配置和版本，`POST /api/privacy/validate` 校验 `{"config": ...}`。`PUT /api/privacy/policies/current` 带 `If-Match: "3"` 提交 `{"config": ...}` 或 `{"rollback": 2}`，版本冲突返回 409。校验通过只说明配置合法，不证明某种内容能被识别。
+`POST /api/privacy/analyze/:id` 是唯一的隐私接口。需要管理员 `TOKEN`，使用正整数请求日志 ID，不传请求体，响应设置 `Cache-Control: no-store`。旧策略、状态查询和审计接口已移除，请停止轮询，参见[升级影响](Deployment.md#升级前确认隐私保护已移除)。
 
-**兼容要求**：检查 GET 返回的 `data.config.policies`。只要当前已发布版本有任一非空 `unchecked_domains`（含关闭策略），发布和回滚均须在 PUT 请求体顶层声明 `supports_unchecked_domains: true`，例如 `{"rollback":2,"supports_unchecked_domains":true}`。以当前版本而非目标版本为准，首次引入限制时不强制。缺少有效 `If-Match` 或版本匹配但未声明支持时返回 428。请升级客户端、重新读取并核对域限制，不要盲目补标志；校验和试算请求不传此字段。旧二进制不能读取含该限制的修订，参见[安全降级](../docs/gateway-privacy.md#安全降级)。
+仅在本地分析已保存的请求输入，不检查响应，不修改日志，不返回原值，不保存结果或反馈。只报告明确凭据和邮箱。已保存的输入必须是 UTF-8 JSON 对象，大小不超过 32 MiB。每个实例同时只处理一次分析。
 
-每条策略分别配置：
+成功响应的 `data` 包含：
 
-- **发给谁**：保护模式的 `domains` 限制所有匹配流量，比依赖命中更可靠。`"allow_unchecked":["image"],"unchecked_domains":["internal"]` 允许未检查图片且仅在出现允许的缺口时追加域限制。所有匹配保护策略都须允许该类别，域须已登记，各项约束取交集。只列域不放行，只列类别不额外限域。
-- **改什么**：默认关闭。新草稿推荐 `"secrets":true,"credential_scope":"focused"`，`personal`、`infrastructure` 按需开启。`focused` 不单凭 `token`、`seed`、`pwd`、`mnemonic`、`secret`、`credential` 等名称判断，也不向词内传播凭据副本，真实秘密可能原样发送。`password=synthetic-example` 不是带引号的字符串字面量，不保证遮盖。省略范围、空字符串或 `expanded` 保留扩展识别；同值若也被扩展保护要求遮盖，按扩展范围传播。
-- **留下什么**：观察和保护模式的 IO 日志只留元数据。全局 `audit` 独立，`level: "original"` 可留存加密原文片段。历史 IO 不改写。
+- `detector_version`：检测版本。`partial` 为真表示有内容未检查。`omitted` 是超过 100 组明细上限后省略的命中次数，不是组数。
+- `findings[]`：每组包含 `kind`、`rule`、`path`、`field_index`、`offset` 和 `count`。同一字段、原始文本块、类别和规则下的相同值合并计数。`offset` 是首次命中在解码后文本块中的 UTF-8 字节偏移，从 0 开始；跨块路径以 `…` 结尾。
 
-**新草稿不再接受 `retention`、`rules`、`unlabeled_credentials`、`hex_credential_fields`、`omit_names`、`omit_addresses`、`ner` 和 `threshold`。** 读取或恢复已存修订时忽略这些字段。请求仅由本地解析器识别凭据、个人信息和 IP。可选 OCR 只提取文字，仍按相同语法解析。精确例外 `allow`、`field_allow`、同值传播、还原授权和结构检查保留。完整范围和升级风险见[网关隐私保护](../docs/gateway-privacy.md#升级前先核对覆盖范围)。
-
-`POST /api/privacy/preview` 使用传入的草稿，不访问模型供应商：
-
-- `config`、`model`、可选的 `key_id` 与 `association_id` 指定策略和线路。`settings_only: true` 只查询合并配置，不检测样本。
-- 试算时 `sample` 为字符串；`document: true` 表示按 JSON 请求体检查。例如传 `"sample":"{\"metadata\":{\"phone\":\"13800138000\"}}"` 并开启个人信息保护，区别于纯文本 `phone: 13800138000`。后者没有对应 JSON 字段，不会单凭标签命中 `PHONE`。
-- 保持草稿、密钥、模型和合成样本不变，分别传主备 `association_id`，比较 `eligible`、`action`、`partial` 和模拟错误 `http_status`、`error_code`。管理请求成功不代表模拟转发成功。仅检查完整且成功时返回 `decisions`。试算不返回正文，已移除 `masked`、`sanitized_log_allowed` 和 `display_only` 动作。参见[HTTP 试算示例](../docs/gateway-privacy.md#用-http-确认已发布的配置)。
-- 成功试算有改写时，`data.changes` 形如 `[{"path":"/messages/0/content","kind":"TOKEN","origin":"parsed","count":1}]`。`origin` 为 `parsed`（直接识别）、`copy`（同值副本）或 `image`（图片改写）。按脱敏路径、类别和来源最多列 32 组，不含原值或替换值。`sum(changes[].count) + changes_omitted = replacements`，缺省按空数组或 0 计。`changes_omitted` 是未列出的改写次数，不是组数。`counts` 是命中次数，重叠合并、同值传播均可使两者不同。
-
-实际调用被拒时按 `error.type` 判断，`error.hint`、`error.reason` 可选。可将 `error.trace_id` 提供给管理员，不要提交原文。参见[拒绝指引](../docs/gateway-privacy.md#遇到拒绝怎么办)。
-
-## 隐私审计原文
-
-以下接口要求管理端鉴权，响应禁止缓存。普通事件列表不包含原文。
-
-控制台复制单条、分类、全部、已标记或批量误报，默认只复制脱敏信息，不请求 `/originals`。显式选择「下次复制包含可用原文」仅对下一次复制生效。原文和前后文可能包含其他秘密，分享前请核对剪贴板内容。
-
-`GET /api/privacy/events?trace=…` 的 `version` 是策略版本，不是程序版本。新记录的 `details[]` 还提供 `detector_version`（网关构建版本）、`field_index`（本次请求内的扫描字段序号）及可选的 `match_basis`（识别依据）、`context_type`（推测语境）。后两者只使用固定标识，不含用户输入。旧记录可能不含这些字段。
-
-`field_index` 用于区分显示路径相同的不同字段，**不能用作原文或反馈接口的索引**。同处多类别命中仍保留多个 `details` 条目，`false_positives` 指向原数组下标。`GET /api/privacy/events?feedback=1` 可筛选仍有有效误报标记的事件。
-
-| 接口 | 用途 |
-| --- | --- |
-| `GET /api/privacy/events/:trace/original/:index` | 查看一条命中的原文片段。 |
-| `POST /api/privacy/events/:trace/originals` | 按指定索引批量读取同一事件的原文，用于[复制给 Agent 分析误报](../docs/gateway-privacy.md#复制给-agent-分析误报)。不修改记录。 |
-
-批量请求示例：`{"indices":[2,0]}`。索引对应完整 `details` 数组，从 0 开始，不是类别内的序号。一次传入 1–100 个不重复的索引，取值 0–99。`data` 按请求顺序返回片段数组，每项包含 `before`、`match`、`after`，`truncated: true` 表示命中原文已截断。非法索引参数返回 400；原文或明细过期、所选片段不存在返回 404，不返回部分结果。
+无效 ID 返回 400，鉴权失败 401，未配置 `TOKEN` 403，没有可用输入 404，输入或扫描工作量超限 413，无法解析 422，分析繁忙 429，读取或服务异常 503。反馈和[复制给 Agent](Logs-and-Compare.md#按需隐私分析)由页面完成，不是接口返回字段。
 
 ## 数据库压缩
 

@@ -35,7 +35,7 @@
     "not_used": "Never used",
     "expired": "Expired",
     "io_log_help_label": "About IO logging",
-    "io_log_help": "When enabled, requests using this key save the request body and successful response body in request logs for viewing in log details. When off, only request metadata is kept. Failed attempts may save the request body but never the response body; global privacy policies can still restrict or redact saved content."
+    "io_log_help": "When enabled, requests using this key save the request body and successful response body in request logs for viewing in log details. When off, only request metadata is kept. Failed attempts may save the request body but never the response body."
   },
   "mobile": {
     "key_section": "API Key",

@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next"
 import { useForm } from "react-hook-form"
 import { toast } from "sonner"
 import { createProvider, updateProvider, type Provider, type ProviderTemplate } from "@/lib/api"
-import { withPrivacyChoice, type Scope } from "@/lib/privacy"
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "./chatgpt-api"
 import { initialConfig, serializeConfig, type ConfigDraft } from "./provider-form-utils"
 
@@ -11,7 +10,7 @@ export type ProviderEditor = {
   provider?: Provider
   templates: ProviderTemplate[]
   close: () => void
-  onSaved: (privacy?: Scope) => void
+  onSaved: () => void
 }
 
 export type ProviderFormValues = Parameters<typeof createProvider>[0]
@@ -46,23 +45,21 @@ export function useProviderForm({ provider, templates, close, onSaved }: Provide
     else form.clearErrors("config")
   }
 
-  const save = withPrivacyChoice<ProviderFormValues>(async (values, configure) => {
+  async function save(values: ProviderFormValues) {
     const payload = { ...values, config: serializeConfig(draft) }
     try {
-      let privacy: Scope | undefined
       if (provider) {
         await updateProvider(provider.ID, payload)
       } else {
-        const created = await createProvider(payload)
-        if (configure) privacy = { kind: "provider_ids", id: created.ID, name: created.Name }
+        await createProvider(payload)
       }
       toast.success(t(provider ? "toast.update_success" : "toast.create_success", { name: values.name }))
-      onSaved(privacy)
+      onSaved()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       toast.error(t(provider ? "toast.update_failed" : "toast.create_failed", { message }))
     }
-  })
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

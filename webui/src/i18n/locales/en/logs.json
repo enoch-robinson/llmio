@@ -215,6 +215,29 @@
     "mismatch": "Question and answer do not match. Check the original JSON.",
     "empty": "No readable questions or answers. Check the original JSON below."
   },
+  "privacyAnalysis": {
+    "category": {
+      "API_KEY": "API key",
+      "SECRET": "Secret",
+      "PRIVATE_KEY": "Private key",
+      "TOKEN": "Token",
+      "PASSWORD": "Password",
+      "DB_PASSWORD": "Database password",
+      "EMAIL": "Email"
+    },
+    "start": "Analyze privacy",
+    "busy": "Analyzing…",
+    "retry": "Analyze again",
+    "failed": "Analysis failed",
+    "partial": "Partial results",
+    "omitted": "Omitted: {{n}}",
+    "empty": "No matches",
+    "position": "Field {{index}} · Offset {{offset}}",
+    "confirm": "Confirm",
+    "falsePositive": "False positive",
+    "missed": "Missed categories",
+    "copy": "Copy for Agent"
+  },
   "chat_io": {
     "request_input": "Request Input",
     "response_output": "Response Output",

@@ -2,7 +2,7 @@
 
 [首次调用](../wiki/Getting-Started.md) · [本地开发](../wiki/Development.md) · [管理台](../webui/README.md) · [检查范围](commit-check.md) · [分支与发布](fork-maintenance.md)
 
-涉及换路、协议互转、出站复查或回复还原时，先看[网关、协议转换与隐私扫描的职责边界](gateway-boundaries.md)。
+涉及换路、协议互转或响应交接时，先看[网关与协议转换的职责边界](gateway-boundaries.md)。
 
 从仓库根目录运行下表的 Go 检查。新克隆没有 `webui/dist` 时使用 `-tags=devui`。`[no tests to run]` 不代表目标行为已验证。
 
@@ -18,7 +18,7 @@
 | 订阅与流式响应 | [订阅说明](chatgpt-oauth.md)、[账号](../internal/chatgpt/)、[协议适配](../internal/planbridge/)、[记录](../service/process.go) | `make test-race`；涉及真实账号、网络或额度时先确认授权 |
 | 管理接口 | [路由](../main.go) → [处理器](../handler/) → [业务](../service/) → [分域客户端](../webui/src/lib/api/) → [页面](../webui/src/routes/) | 操作对应的 handler 测试、页面测试与 `make check-plan` |
 | 数据库与日志维护 | [启动与结构检查](db-schema.md)、[并发策略](sqlite-concurrency.md)、[压缩安全边界](db-compression-safety.md) | `go test -tags=devui ./models ./service`；验证空库、当前库重启与不兼容库拒绝启动 |
-| 隐私策略 | [边界](gateway-privacy.md)、[测试语料](gateway-privacy-corpus.md)、[执行引擎](../privacy/) | `go test -race -tags=devui ./privacy ./service ./handler` |
+| 日志隐私分析 | [管理接口](../wiki/Management-API.md#按需隐私分析) → [输入分析](../privacy/analysis.go) → [会话反馈与复制](../wiki/Logs-and-Compare.md#按需隐私分析) | `go test -race -tags=devui ./privacy ./handler` |
 
 ## 文档适用范围
 

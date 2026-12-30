@@ -1,5 +1,3 @@
-import { withPrivacyChoice } from "@/lib/privacy"
-import { PrivacyAfterCreate } from "@/components/privacy-setup"
 import { useEffect, useMemo, useState } from "react"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useForm, type FieldErrors } from "react-hook-form"
@@ -82,7 +80,7 @@ export function ModelFormDialog({ editor }: { editor: ReturnType<typeof useModel
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(withPrivacyChoice(submit), handleInvalid)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(submit, handleInvalid)} className="space-y-4">
             {(["name", "remark"] as const).map(name => (
               <FormField
                 key={name}
@@ -180,7 +178,6 @@ export function ModelFormDialog({ editor }: { editor: ReturnType<typeof useModel
               metadata={metadataPreview}
             />
 
-            {!editing && <PrivacyAfterCreate />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={close} disabled={saving}>
                 {t("model_form.cancel")}

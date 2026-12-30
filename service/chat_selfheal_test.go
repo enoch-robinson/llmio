@@ -84,6 +84,17 @@ func runHeal(t *testing.T, before Before, style string, status int, complaints .
 	return gjson.Parse(bodies[want-1]), notes.String(), err
 }
 
+func TestBalanceChatSelfHealKeepsSerialToolCalls(t *testing.T) {
+	setupBalanceTestDB(t)
+	before, err := BeforerOpenAI([]byte(`{"model":"serial","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"parallel_tool_calls":false}`))
+	requireNoError(t, err)
+	const path = "tool_choice.disable_parallel_tool_use"
+	last, notes, err := runHeal(t, *before, consts.StyleAnthropic, 400, "Unsupported parameter: '"+path+"'")
+	if !last.Get(path).Bool() || err == nil || !strings.Contains(err.Error(), path) || strings.Contains(notes, SelfHealNotePrefix) {
+		t.Fatalf("body=%s notes=%s err=%v", last.Raw, notes, err)
+	}
+}
+
 func TestBalanceChatSelfHealKeepsOutputContract(t *testing.T) {
 	setupBalanceTestDB(t)
 	for _, tc := range []struct{ style, path string }{

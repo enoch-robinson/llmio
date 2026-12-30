@@ -12,7 +12,6 @@ import compare from './locales/zh-TW/compare.json'
 import quota from './locales/zh-TW/quota.json'
 import analytics from './locales/zh-TW/analytics.json'
 import peak from './locales/zh-TW/peak.json'
-import privacy from './locales/zh-TW/privacy.json'
 
 export default {
   common,
@@ -29,5 +28,4 @@ export default {
   quota,
   analytics,
   peak,
-  privacy,
 }

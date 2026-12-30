@@ -4,8 +4,6 @@ import { ExternalLink } from "lucide-react"
 import { toast } from "sonner"
 import { PageContainer, PageHeader } from "@/components/page"
 import { Panel } from "@/components/panel"
-import { BatchPrivacy } from "@/components/privacy-setup"
-import { CreatedPrivacy, PrivacyButton } from "@/components/privacy-button"
 import { ActionButton, RowActions } from "@/components/row-actions"
 import { ErrorState, ListSkeleton } from "@/components/state-views"
 import {
@@ -18,8 +16,6 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { deleteProvider, getProviders, getProviderTemplates, type Provider } from "@/lib/api"
-import type { Scope } from "@/lib/privacy"
-import { usePrivacyCoverage } from "@/lib/use-privacy-coverage"
 import { useResource } from "@/lib/use-resource"
 import { CHATGPT_OAUTH_PROVIDER_TYPE, type ChatgptStatus } from "./providers/chatgpt-api"
 import { ChatGptOAuthPanel } from "./providers/chatgpt-oauth-panel"
@@ -30,7 +26,6 @@ import { ProviderModelsDialog } from "./providers/provider-models-dialog"
 type DialogState =
   | { kind: "form"; trigger: HTMLButtonElement; provider?: Provider }
   | { kind: "models"; id: number; name: string }
-  | { kind: "privacy"; scope: Scope }
   | { kind: "chatgpt" }
 
 function accountDeletion(account: ChatgptStatus | null) {
@@ -65,7 +60,7 @@ function ConsoleLink({ url, mobile = false }: { url: string; mobile?: boolean })
 }
 
 export default function ProvidersPage() {
-  const { t } = useTranslation(["providers", "common", "privacy"])
+  const { t } = useTranslation(["providers", "common"])
   const [dialog, setDialog] = useState<DialogState>()
   const [deletion, setDeletion] = useState(() => accountDeletion(null))
   const [name, setName] = useState("")
@@ -87,7 +82,6 @@ export default function ProvidersPage() {
   }), [term, type])
   const { data: providers = [], loading, error, retry: refresh } = useResource(load, { keep: "always" })
   const templates = useResource(loadTemplates, { keep: "always" })
-  const coverage = usePrivacyCoverage("provider_ids", providers)
   const close = () => setDialog(undefined)
   const manage = () => setDialog({ kind: "chatgpt" })
 
@@ -162,19 +156,11 @@ export default function ProvidersPage() {
   const rows = loading || error !== undefined ? [] : providers.map(provider => ({
     provider,
     actions: renderActions(provider),
-    privacy: (
-      <PrivacyButton
-        summary={coverage(provider.ID)}
-        target={{ kind: "provider_ids", id: provider.ID, name: provider.Name }}
-      />
-    ),
   }))
 
   return (
     <PageContainer>
-      <PageHeader title={t("title")}>
-        <BatchPrivacy kind="provider_ids" options={() => new Map(providers.map(p => [String(p.ID), p.Name]))} />
-      </PageHeader>
+      <PageHeader title={t("title")} />
       <div className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-3 lg:gap-4">
         <div className="flex flex-col gap-1 text-xs">
           <Label htmlFor="provider-name-filter" className="text-xs text-muted-foreground">{t("filters.name")}</Label>
@@ -234,12 +220,11 @@ export default function ProvidersPage() {
                       <TableHead>{t("table.type")}</TableHead>
                       <TableHead>{t("table.config")}</TableHead>
                       <TableHead>{t("table.console")}</TableHead>
-                      <TableHead>{t("privacy:title")}</TableHead>
                       <TableHead>{t("table.actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {rows.map(({ provider, privacy, actions }) => (
+                    {rows.map(({ provider, actions }) => (
                       <TableRow key={provider.ID}>
                         <TableCell className="font-mono text-xs text-muted-foreground">{provider.ID}</TableCell>
                         <TableCell className="font-medium">{provider.Name}</TableCell>
@@ -248,7 +233,6 @@ export default function ProvidersPage() {
                           {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
                         <TableCell><ConsoleLink url={provider.Console} /></TableCell>
-                        <TableCell>{privacy}</TableCell>
                         <TableCell>{actions}</TableCell>
                       </TableRow>
                     ))}
@@ -256,7 +240,7 @@ export default function ProvidersPage() {
                 </Table>
               </div>
               <div className="sm:hidden flex-1 min-h-0 overflow-y-auto panel-rows divide-y divide-border">
-                {rows.map(({ provider, privacy, actions }) => (
+                {rows.map(({ provider, actions }) => (
                   <div key={provider.ID} className="py-3 space-y-3">
                     <div className="flex items-start justify-between gap-1.5">
                       <div className="min-w-0 flex-1">
@@ -271,7 +255,6 @@ export default function ProvidersPage() {
                       </div>
                       {actions}
                     </div>
-                    {privacy}
                   </div>
                 ))}
               </div>
@@ -292,13 +275,12 @@ export default function ProvidersPage() {
             if (dialog.trigger.isConnected && !dialog.trigger.disabled) dialog.trigger.focus()
             if (document.activeElement === document.body) nameInput.current?.focus()
           }}
-          onSaved={scope => {
-            setDialog(scope ? { kind: "privacy", scope } : undefined)
+          onSaved={() => {
+            close()
             refresh()
           }}
         />
       )}
-      {dialog?.kind === "privacy" && <CreatedPrivacy scope={dialog.scope} close={close} />}
       {dialog?.kind === "models" && (
         <ProviderModelsDialog
           key={dialog.id}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/gjson"
 )
 
@@ -66,13 +65,10 @@ func TestBeforerOpenAIIncludeUsage(t *testing.T) {
 	}
 }
 
-// 即使预处理时策略尚未启用，后续隐私校验仍可能读取原始请求。
 func TestBeforerOpenAIPreservesOriginal(t *testing.T) {
 	body := `{"model":"m","stream":true,"messages":[]}`
 	buf := make([]byte, len(body), len(body)+64)
 	copy(buf, body)
-	original := buf[:len(body)]
-
 	before, err := BeforerOpenAI(buf)
 	if err != nil {
 		t.Fatalf("BeforerOpenAI: %v", err)
@@ -82,19 +78,6 @@ func TestBeforerOpenAIPreservesOriginal(t *testing.T) {
 	}
 	if !json.Valid(before.raw) || !gjson.GetBytes(before.raw, "stream_options.include_usage").Bool() {
 		t.Fatalf("改写后的 body 无效: %q", before.raw)
-	}
-	if !privacy.UnambiguousModel(original, "m") {
-		t.Fatal("未篡改的原始请求体应通过模型唯一性校验")
-	}
-
-	dup := []byte(`{"model":"m","model":"m","stream":true,"messages":[]}`)
-	dbuf := make([]byte, len(dup), len(dup)+64)
-	copy(dbuf, dup)
-	if _, err := BeforerOpenAI(dbuf); err != nil {
-		t.Fatalf("BeforerOpenAI duplicate: %v", err)
-	}
-	if privacy.UnambiguousModel(dbuf[:len(dup)], "m") {
-		t.Fatal("重复 model 键仍必须被判定为不明确")
 	}
 }
 

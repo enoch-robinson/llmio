@@ -499,18 +499,17 @@ function Measurements({ view }: { view: View }) {
           )}
         </div>
       )}
-      {sqlite && (sqlite.waiting > 0 || sqlite.billing_queue > 0 || sqlite.audit_queue > 0) && (
+      {sqlite && (sqlite.waiting > 0 || sqlite.billing_queue > 0) && (
         <p className="text-[11px] text-status-warning-ink">
           {t("diagnostics.backlog_summary", {
             waiting: sqlite.waiting,
             logs: sqlite.billing_queue,
-            audits: sqlite.audit_queue,
           })}
         </p>
       )}
-      {sqlite && (sqlite.billing_failures > 0 || sqlite.audit_lost > 0) && (
+      {sqlite && sqlite.billing_failures > 0 && (
         <p className="text-[11px] text-status-critical-ink">
-          {t("diagnostics.failure_summary", { logs: sqlite.billing_failures, audits: sqlite.audit_lost })}
+          {t("diagnostics.failure_summary", { logs: sqlite.billing_failures })}
         </p>
       )}
     </>
@@ -670,7 +669,7 @@ function CompressionDiagnostics({ view: { db, sqlite, reclaim } }: { view: View 
             <Reading
               label={t("sqlite_queue")}
               value={t("sqlite_waiting", { n: sqlite.waiting })}
-              hint={t("sqlite_backlog", { logs: sqlite.billing_queue, audits: sqlite.audit_queue })}
+              hint={t("sqlite_backlog", { logs: sqlite.billing_queue })}
             />
             <Reading
               label={t("sqlite_latency")}
@@ -681,9 +680,9 @@ function CompressionDiagnostics({ view: { db, sqlite, reclaim } }: { view: View 
               label={t("sqlite_busy")}
               value={t("sqlite_retries", {
                 busy: sqlite.busy,
-                retries: sqlite.retries + sqlite.billing_retries + sqlite.audit_retries,
+                retries: sqlite.retries + sqlite.billing_retries,
               })}
-              hint={t("sqlite_failures", { logs: sqlite.billing_failures, audits: sqlite.audit_lost })}
+              hint={t("sqlite_failures", { logs: sqlite.billing_failures })}
             />
           </div>
         )}

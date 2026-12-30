@@ -123,16 +123,13 @@ const sqlite: NonNullable<CompressionStatus["sqlite"]> = {
   connections: 4,
   waiting: 0,
   billing_queue: 0,
-  audit_queue: 0,
   samples: 512,
   wait_p99_us: 1250,
   hold_p99_us: 8750,
   busy: 2,
   retries: 1,
   billing_retries: 2,
-  audit_retries: 1,
   billing_failures: 0,
-  audit_lost: 0,
 }
 
 const reclaimable = { auto_vacuum: 2, freelist_count: 336_000 }
@@ -705,15 +702,15 @@ describe("系统配置页 · 数据库压缩", () => {
   })
 
   it("库统计被阻塞时仍能区分写入排队、锁重试和实际丢失", async () => {
-    const { click } = await show({ db: null, sqlite: { ...sqlite, waiting: 3, billing_queue: 12, audit_queue: 7 } })
-    visible("写入积压：等待中 3 · 待写入 计费 12 / 审计 7")
+    const { click } = await show({ db: null, sqlite: { ...sqlite, waiting: 3, billing_queue: 12 } })
+    visible("写入积压：等待中 3 · 待写入 计费 12")
     await click(/运行诊断/)
     visible(
       "3 个事务等待中",
-      "待写入：计费 12 · 审计 7",
+      "待写入：计费 12",
       "1.25 / 8.75 ms",
-      "遇锁 2 · 重试 4",
-      "计费失败 0 · 审计丢失 0",
+      "遇锁 2 · 重试 3",
+      "计费失败 0",
       /每 1000 页触发自动检查点/,
     )
   })
@@ -758,9 +755,9 @@ describe("系统配置页 · 数据库压缩", () => {
       reclaiming: true,
       reclaiming_kind: "reclaim",
       db: small,
-      sqlite: { ...sqlite, waiting: 2, billing_queue: 5, audit_queue: 1, billing_failures: 3, audit_lost: 1 },
+      sqlite: { ...sqlite, waiting: 2, billing_queue: 5, billing_failures: 3 },
     })
-    visible("写入积压：等待中 2 · 待写入 计费 5 / 审计 1", "写入失败：计费 3 · 审计丢失 1")
+    visible("写入积压：等待中 2 · 待写入 计费 5", "写入失败：计费 3")
     expect(screen.getAllByText("回收中").length).toBeGreaterThan(0)
     absent("P99 等待 / 持锁")
   })

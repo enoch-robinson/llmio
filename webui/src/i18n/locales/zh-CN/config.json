@@ -102,20 +102,20 @@
     "sqlite_connections": "使用中连接 {{n}}",
     "sqlite_queue": "写入队列",
     "sqlite_waiting": "{{n}} 个事务等待中",
-    "sqlite_backlog": "待写入：计费 {{logs}} · 审计 {{audits}}",
+    "sqlite_backlog": "待写入：计费 {{logs}}",
     "sqlite_latency": "P99 等待 / 持锁",
     "sqlite_samples": "最近 {{n}} 次写事务",
     "sqlite_busy": "启动以来的写入竞争",
     "sqlite_retries": "遇锁 {{busy}} · 重试 {{retries}}",
-    "sqlite_failures": "计费失败 {{logs}} · 审计丢失 {{audits}}",
+    "sqlite_failures": "计费失败 {{logs}}",
     "db_unavailable_short": "数据库状态暂时无法读取，系统会自动重试",
     "db_stale": "数据库状态为 {{time}} 的读数（当前数据库繁忙，暂时无法重新读取）",
     "diagnostics": {
       "title": "运行诊断",
       "hint": "SQLite、队列延迟、分块表与上次回收记录",
       "reclaim_history": "上次回收记录",
-      "backlog_summary": "写入积压：等待中 {{waiting}} · 待写入 计费 {{logs}} / 审计 {{audits}}",
-      "failure_summary": "写入失败：计费 {{logs}} · 审计丢失 {{audits}}"
+      "backlog_summary": "写入积压：等待中 {{waiting}} · 待写入 计费 {{logs}}",
+      "failure_summary": "写入失败：计费 {{logs}}"
     },
     "reclaim": {
       "label": "空间回收：",

@@ -79,7 +79,7 @@ func billingLog(log models.ChatLog, store bool, input []byte, output *models.Out
 	return row
 }
 
-// FinishLog 把一条请求的终态与 IO 在同一个事务中写入，撞锁时整笔重试。
+// FinishLog 默认在同一事务写入终态与 IO；明细约束冲突且回滚成功时仅保存终态。
 func FinishLog(ctx context.Context, log models.ChatLog, ioStored bool, ioInput []byte, ioOutput *models.OutputUnion) error {
 	return billingLog(log, ioStored, ioInput, ioOutput).finish(ctx)
 }
@@ -114,7 +114,7 @@ func (r *logRecorder) notifyIdleLocked() {
 	}
 }
 
-// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费和审计写入。它不阻止新请求，也不保证写入成功。
+// WaitForLogIdle 用于停止派发后，先等在途记录结束，再排空已接收的计费写入。它不阻止新请求，也不保证写入成功。
 func WaitForLogIdle(ctx context.Context) error {
 	r := theRecorder
 	r.mu.Lock()

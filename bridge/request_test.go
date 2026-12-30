@@ -273,6 +273,29 @@ func TestOpenAIToAnthropicToolChoice(t *testing.T) {
 	}
 }
 
+func TestOpenAIToAnthropicParallelToolCalls(t *testing.T) {
+	const tools = `"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]`
+	const translated = `,"tools":[{"name":"f","input_schema":{"type":"object"}}]`
+	const serial = `"parallel_tool_calls":false`
+	const auto = `,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}`
+	for _, tc := range []struct{ name, in, want string }{
+		{"默认选择", tools + `,` + serial, translated + auto},
+		{"流式 auto", tools + `,"stream":true,"tool_choice":"auto",` + serial, translated + auto + `,"stream":true`},
+		{"required", tools + `,"tool_choice":"required",` + serial, translated + `,"tool_choice":{"type":"any","disable_parallel_tool_use":true}`},
+		{"指定函数", tools + `,"tool_choice":{"type":"function","function":{"name":"f"}},` + serial, translated + `,"tool_choice":{"type":"tool","name":"f","disable_parallel_tool_use":true}`},
+		{"none", tools + `,"tool_choice":"none",` + serial, ""},
+		{"无工具", serial, ""},
+		{"空工具列表", `"tools":[],` + serial, ""},
+		{"未指定并行", tools, translated},
+		{"允许并行", tools + `,"parallel_tool_calls":true`, translated},
+		{"允许并行且必选", tools + `,"tool_choice":"required","parallel_tool_calls":true`, translated + `,"tool_choice":{"type":"any"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkRequest(t, OpenAIRequestToAnthropic, openAIWithFields(tc.in), anthropicHi+tc.want+`}`, NoteDefaultedMaxTokens)
+		})
+	}
+}
+
 func openAIToolHistory(question string, following ...string) string {
 	messages := []string{
 		`{"role":"user","content":"` + question + `"}`,

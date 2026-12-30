@@ -6,6 +6,8 @@ LLMIO is a self-hosted Go gateway for OpenAI, Anthropic and Gemini. Route reques
 
 [First request](#first-request) · [Deployment](#deployment) · [API endpoints](#api-endpoints) · [Development](#development) · [Wiki (中文)](wiki/Home.md)
 
+**Stop and back up before upgrading.** The gateway no longer enforces real-time privacy policies. Startup deletes all policy and audit data, even for active policies. If you rely on these controls, keep traffic paused and [review the upgrade steps](#log-privacy-analysis).
+
 ## Quick start
 
 ### Docker
@@ -61,7 +63,7 @@ Clients include OpenClaw, Claude Code, Codex, Gemini CLI, Cherry Studio and Open
 
 ## Deployment
 
-**Database requirement:** Use an empty database or a database matching the [current SQLite schema](docs/db-schema.md). Startup rejects incompatible schemas. Keep the original binary and data directory, and test a copy or mount a separate empty directory for a new instance.
+**Database requirement:** Startup initializes empty databases and migrates [supported SQLite schemas](docs/db-schema.md). It rejects unknown schemas and newer database versions.
 
 Use [Docker](#docker), Compose or a binary. Before upgrading, check image compatibility and back up `./db` (credentials and logs). The image downloads the pinned ChatGPT OAuth helper on demand and verifies SHA256. Offline, mount trusted helpers at `/app/helpers:ro` and set `LLMIO_AUTH_HELPER_DOWNLOAD=0`.
 
@@ -108,8 +110,6 @@ LLMIO creates `./db/llmio.db`; grant the service account read/write access to `.
 | `LLMIO_TRUSTED_PROXIES` | Comma-separated trusted proxy IPs or CIDRs; use `none` for direct connections | `127.0.0.1/32,::1/128` | Invalid lists or all-address ranges fall back to loopback |
 | `LLMIO_ADMIN_AUTH_FAIL_LIMIT` | Failed admin attempts per client in the sliding window | `10` | `0` disables, maximum `1000` |
 | `LLMIO_ADMIN_AUTH_FAIL_WINDOW` | Failed admin authentication window | `1m` | `1s` to `24h` |
-| `LLMIO_PRIVACY_KEY_FILE` | Encryption key for policy revisions | `.privacy.key` beside the database | 32 raw bytes; keep a separate backup |
-| `LLMIO_PRIVACY_SOCKET` | Optional local OCR worker | Disabled | Unix socket path; extracted text uses the same local parsers |
 | `GIN_MODE` | Gin runtime mode | `debug` | Use `release` in production |
 | `LLMIO_SERVER_PORT` | Server listen port | `7070` | Service listen port |
 | `LLMIO_DISCOVERY_AUTO` | Automatically enrich public model capabilities | `true` | Follows the model auto-fill policy. Set to `false` to disable discovery downloads and enrichment without changing form auto-fill or manual overrides |
@@ -130,13 +130,15 @@ Management endpoints accept `X-LLMIO-Admin-Token: <TOKEN>` and fall back to `Aut
 
 Trust only controlled proxies and overwrite inbound `X-Forwarded-For` and `X-Real-IP` at the edge. Configure non-loopback proxy addresses (including container proxies) to avoid a shared limit. Failed nonempty credentials count per process and IPv4 address or IPv6 `/64`. Once the limit is reached, subsequent credentialed management requests receive `429`; wait `Retry-After` seconds. Restart after configuration changes.
 
-## Gateway privacy
+## Log privacy analysis
 
-**Off by default.** Set `TOKEN` and open **Privacy**. First restrict destinations to trusted endpoints, then choose what to mask and what to retain. New drafts recommend `secrets: true` with `credential_scope: "focused"`; enable personal data and IP checks as needed. Existing policies with omitted scope or `expanded` keep broader credential matching.
+The startup transaction drops `privacy_revisions` and `privacy_events`, including active policies, revision history, original audit excerpts and feedback. It preserves ordinary application data, request logs and stored IO. It does not remove key files or backups from disk.
 
-**Check what can leave unchanged.** In `focused` mode, JSON field or variable names like `token`, `seed`, `pwd`, `mnemonic`, `secret` and `credential` alone do not establish a secret. In absolute URLs, `token`, `pwd` and `secret` query parameters are still checked, but `seed` alone no longer triggers protection. Real secrets in skipped values or embedded in words may reach providers unchanged. All policies use local parsers: bare keys, names, addresses, keywords, regexes and entropy alone do not trigger protection. Card and phone numbers require designated JSON fields. Observe mode sends originals. Simulations report decisions and rewrite locations without returning the sample.
+Stop all writers, back up the entire data directory (including hidden files) and any external keys, and keep the old build. Test startup and restart on a separate copy. To recover, stop the service, preserve any newer writes separately and restore the pre-upgrade backup with matching keys and the old build. Switching binaries alone cannot restore deleted data. Starting the new build on the restored database repeats the deletion.
 
-Compare primary and backup routes with synthetic samples before publishing. Failover rechecks the original request. Observe and enforce modes keep only metadata in IO logs. Original audit excerpts are configured separately. Older binaries cannot read revisions with nonempty `unchecked_domains`. See the [setup and safe downgrade guide](docs/gateway-privacy.md) and [historical validation results](docs/gateway-privacy-results.md) (Chinese).
+Privacy-based routing, request masking, response restoration, OCR, auditing and the old management endpoints (including status) are gone. Sensitive content may reach primary or fallback providers and may be stored when IO logging is enabled. Review destinations, AuthKey IO settings and replacement safeguards before resuming traffic.
+
+The only remaining privacy endpoint is `POST /api/privacy/analyze/:id`. With an admin `TOKEN`, open a log’s IO details to check stored input for explicit credentials and email addresses. Mark confirmed findings, false positives or missed categories in the current view and copy the report for an Agent. This check does not affect forwarding. No findings does not mean the input is safe.
 
 ## Protocol Bridge
 

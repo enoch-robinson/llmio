@@ -19,7 +19,14 @@ func baselineDB(t *testing.T) *gorm.DB {
 	mustDB(t, db.Transaction(func(tx *gorm.DB) error {
 		execFixture(t, tx, string(raw))
 		execFixture(t, tx, `INSERT INTO model_with_providers(id, provider_model) VALUES(42, 'existing')`)
-		execFixture(t, tx, `INSERT INTO chat_logs(id, name) VALUES(7, 'previous')`)
+		execFixture(t, tx, `INSERT INTO auth_keys(id, key, usage_count) VALUES(5, 'fixture', 23);
+			INSERT INTO chat_logs(id, name, trace_id, auth_key_id, chat_io, prompt_tokens, completion_tokens, total_tokens, input_price)
+			VALUES(7, 'previous', 'shared', 5, 1, 12, 8, 20, 0.25);
+			INSERT INTO chat_ios(log_id, input, of_string) VALUES(7, 'request', 'response');
+			INSERT INTO privacy_revisions(version, policies, destinations, payload)
+			VALUES(1, 0, 0, x'7B7D'), (2, 1, 1, CAST('{"enabled":true}' AS BLOB));
+			INSERT INTO privacy_events(trace, version, key_id, enforced, details, original_cipher, original_count, original_until, false_positives)
+			VALUES('shared', 2, 5, 1, x'7B7D', x'00FF12', 1, '2099-01-01', CAST('[1]' AS BLOB))`)
 		return nil
 	}))
 	return db
@@ -34,12 +41,26 @@ func checkVersion(t *testing.T, db *gorm.DB, want int) {
 	}
 }
 
+func checkPrivacyRemoved(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var count int
+	mustDB(t, db.Raw(`SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('privacy_events', 'privacy_revisions')`).Row().Scan(&count))
+	if count != 0 {
+		t.Fatal("privacy tables or indexes remain")
+	}
+}
+
 func TestMigrateNewDatabaseMatchesHistory(t *testing.T) {
 	steps, err := loadMigrations(migrationFiles)
 	mustDB(t, err)
 	db := openTestDB(t)
 	checkVersion(t, db, len(steps))
 	mustDB(t, validateSchema(db, false, steps))
+	checkPrivacyRemoved(t, db)
+	execFixture(t, db, "PRAGMA user_version=0")
+	mustDB(t, prepareSchema(db))
+	checkVersion(t, db, len(steps))
+	checkPrivacyRemoved(t, db)
 }
 
 func TestMigrateKnownSchemas(t *testing.T) {
@@ -76,6 +97,16 @@ func TestMigrateKnownSchemas(t *testing.T) {
 			for range 2 {
 				current := initModelAt(t, path)
 				checkVersion(t, current, len(files))
+				checkPrivacyRemoved(t, current)
+				var retained bool
+				mustDB(t, current.Raw(`SELECT EXISTS (
+					SELECT 1 FROM chat_logs l JOIN chat_ios i ON i.log_id=l.id JOIN auth_keys k ON k.id=l.auth_key_id
+					WHERE l.id=7 AND l.trace_id='shared' AND l.chat_io=1 AND l.prompt_tokens=12 AND l.completion_tokens=8
+					AND l.total_tokens=20 AND l.input_price=0.25 AND i.input='request' AND i.of_string='response'
+					AND k.id=5 AND k.key='fixture' AND k.usage_count=23)`).Row().Scan(&retained))
+				if !retained {
+					t.Fatal("migration changed log, IO, metering or key")
+				}
 				var route ModelWithProvider
 				mustDB(t, current.First(&route, 42).Error)
 				var log ChatLog
@@ -94,6 +125,38 @@ func TestMigrateKnownSchemas(t *testing.T) {
 					}
 				}
 				closeTestDB(current)
+			}
+		})
+	}
+}
+
+func TestMigrateRejectsInconsistentPrivacySchema(t *testing.T) {
+	steps, err := loadMigrations(migrationFiles)
+	mustDB(t, err)
+	for _, tc := range []struct {
+		name, change string
+		version      int
+	}{
+		{"unmarked partial", "DROP TABLE privacy_events", 0},
+		{"marked partial", "DROP TABLE privacy_events", 2},
+		{"unexpected column", "ALTER TABLE privacy_events ADD COLUMN other TEXT", 2},
+		{"old tables marked current", "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := baselineDB(t)
+			mustDB(t, runMigrations(db, steps[1:2]))
+			if tc.change != "" {
+				execFixture(t, db, tc.change)
+			}
+			execFixture(t, db, fmt.Sprintf("PRAGMA user_version=%d", tc.version))
+			if prepareSchema(db) == nil {
+				t.Fatal("accepted inconsistent privacy schema")
+			}
+			checkVersion(t, db, tc.version)
+			var count int
+			mustDB(t, db.Raw("SELECT count(*) FROM privacy_revisions").Row().Scan(&count))
+			if count != 2 {
+				t.Fatal("rejected upgrade lost policy revisions")
 			}
 		})
 	}
@@ -169,6 +232,8 @@ func TestMigrationFiles(t *testing.T) {
 		{"commit", "0003_unsafe.sql", "CREATE TABLE foo(id INTEGER); COMMIT;"},
 		{"version", "0003_unsafe.sql", "PRAGMA user_version = 99"},
 		{"drop", "0003_unsafe.sql", "DROP TABLE chat_logs"},
+		{"wrong file", "0003_unsafe.sql", "DROP TABLE privacy_events; DROP TABLE privacy_revisions;"},
+		{"extra drop", "0003_drop_privacy.sql", "DROP TABLE privacy_events; DROP TABLE privacy_revisions; DROP TABLE chat_logs;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := fstest.MapFS{
@@ -199,7 +264,7 @@ func TestMigrateAtomicChain(t *testing.T) {
 				execFixture(t, db, "DROP INDEX idx_configs_key")
 				chain[0].sql = strings.Replace(chain[0].sql, "CREATE INDEX `idx_configs_key` ON `configs`(`key`);", "", 1)
 			}
-			chain = slices.Insert(chain, 2, migration{tc.name + ".sql", tc.sql})
+			chain = append(chain, migration{tc.name + ".sql", tc.sql})
 			err := migrateSchema(db, chain)
 			if tc.wantError == "" {
 				mustDB(t, err)
@@ -211,6 +276,15 @@ func TestMigrateAtomicChain(t *testing.T) {
 			}
 			checkVersion(t, db, 1)
 			mustDB(t, validateSchema(db, false, steps[:1]))
+			var restored bool
+			mustDB(t, db.Raw(`SELECT EXISTS (
+				SELECT 1 FROM privacy_revisions r JOIN privacy_events e USING(version)
+				WHERE r.version=2 AND r.policies=1 AND CAST(r.payload AS TEXT)='{"enabled":true}'
+				AND e.trace='shared' AND e.enforced=1 AND e.details=x'7B7D' AND e.original_cipher=x'00FF12'
+				AND CAST(e.false_positives AS TEXT)='[1]')`).Row().Scan(&restored))
+			if !restored {
+				t.Fatal("rollback lost privacy data")
+			}
 			var name string
 			mustDB(t, db.Raw("SELECT provider_model FROM model_with_providers WHERE id=42").Row().Scan(&name))
 			if name != "existing" {

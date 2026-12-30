@@ -1,10 +1,12 @@
 package service
 
 import (
+	"io"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 )
 
@@ -49,6 +51,45 @@ func checkFailedStream(t *testing.T, process Processer, body string, want models
 	}
 	if output == nil || len(output.OfStringArray) != 1 || output.OfStringArray[0] != payload {
 		t.Fatalf("wrong payloads for failed stream: %+v", output)
+	}
+}
+
+func TestNonStreamUsageOnReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want int64
+	}{
+		{`{"usage":{"total_tokens":17}}`, 17},
+		{`{"usage":{"total_tokens":17},"choices":[`, 0},
+		{`{"usage":{"total_tokens":"invalid"}}`, 0},
+		{`{"choices":[]}`, 0},
+	} {
+		pipe := NewLogPipe()
+		_, err := io.WriteString(pipe, tc.body)
+		requireNoError(t, err)
+		pipe.CloseWithError(io.ErrUnexpectedEOF)
+		log, _, err := ProcesserOpenAI(t.Context(), pipe, false, time.Now(), true)
+		if err != io.ErrUnexpectedEOF || (tc.want == 0 && log != nil) || (tc.want != 0 && (log == nil || log.TotalTokens != tc.want)) {
+			t.Errorf("body=%s log=%+v err=%v", tc.body, log, err)
+		}
+	}
+}
+
+func TestChatStreamTransportFailureKeepsUsage(t *testing.T) {
+	db := setupRecorderDB(t)
+	for _, tail := range []string{"", "data: [DONE]\n\n"} {
+		pipe := NewLogPipe()
+		_, err := io.WriteString(pipe, "data:{\"usage\":{\"total_tokens\":17}}\n\n"+tail)
+		requireNoError(t, err)
+		pipe.CloseWithError(io.ErrUnexpectedEOF)
+		id := beginTestLog(t, models.ChatLog{Style: consts.StyleOpenAI})
+		RecordLog(t.Context(), time.Now(), pipe, ProcesserOpenAI, id, Before{Stream: true}, false, nil)
+		requireNoError(t, WaitForLogIdle(t.Context()))
+		var log models.ChatLog
+		requireNoError(t, db.First(&log, id).Error)
+		if log.Status != consts.StatusError || !strings.Contains(log.Error, io.ErrUnexpectedEOF.Error()) || log.TotalTokens != 17 {
+			t.Errorf("tail=%q: status=%s tokens=%d error=%q", tail, log.Status, log.TotalTokens, log.Error)
+		}
 	}
 }
 

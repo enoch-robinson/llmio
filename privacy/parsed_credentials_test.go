@@ -37,10 +37,8 @@ func TestParsedCredentialFields(t *testing.T) {
 		parsedCredentialHit{"SECRET", "structured_field", `p\u0031`},
 		parsedCredentialHit{"SECRET", "structured_field", "Bearer abc"},
 		parsedCredentialHit{"TOKEN", "http_auth", "abc"})
-	checkParsedCredentials(t, `{"secret":"x","token":"y"}`, "",
-		parsedCredentialHit{"SECRET", "structured_field", "x"},
-		parsedCredentialHit{"SECRET", "structured_field", "y"})
-	for _, key := range []string{"密码", "口令", "密碼", "パスワード", "비밀번호", "passwd", "pwd", "passphrase", "token", "client-secret", "access_token"} {
+	checkParsedCredentials(t, `{"secret":"x","token":"y","seed":"test","pwd":"a","credential":"b","mnemonic":"c"}`, "")
+	for _, key := range []string{"密码", "口令", "密碼", "パスワード", "비밀번호", "passwd", "passphrase", "client-secret", "access_token"} {
 		checkParsedCredentials(t, "x", key, parsedCredentialHit{"SECRET", "structured_field", "x"})
 	}
 	checkParsedCredentials(t, "x", "db_password", parsedCredentialHit{"DB_PASSWORD", "structured_field", "x"})
@@ -93,7 +91,7 @@ func TestParsedCredentialURL(t *testing.T) {
 		parsedCredentialHit{"API_KEY", "url_credential", "a%2fb+z"},
 		parsedCredentialHit{"TOKEN", "url_credential", "t=="},
 		parsedCredentialHit{"TOKEN", "url_credential", "%41"})
-	for _, raw := range []string{"?token=abc", "https://example.test/?not_token=x&password=%zz", "see https://example.test/?token=x", "https:///?token=x"} {
+	for _, raw := range []string{"?token=abc", "https://example.test/?seed=test", "https://example.test/?not_token=x&password=%zz", "see https://example.test/?token=x", "https:///?token=x"} {
 		checkParsedCredentials(t, raw, "")
 	}
 }

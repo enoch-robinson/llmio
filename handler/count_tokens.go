@@ -14,7 +14,6 @@ import (
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
-	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -75,9 +74,6 @@ func InvalidateCountTokensConfig() {
 	countTokensCfg = models.AnthropicCountTokens{}
 	countTokensAt = time.Time{}
 	countTokensReady = false
-	if service.PrivacyEngine().Active() {
-		service.InvalidateModelRouteCache()
-	}
 	countTokensMu.Unlock()
 }
 
@@ -86,18 +82,13 @@ var countTokensHTTPClient = &http.Client{Timeout: 30 * time.Second}
 func CountTokens(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	generation := countGeneration.Load()
 	config, found, err := loadCountTokensConfig(ctx)
 	if err != nil {
-		if service.PrivacyEngine().Active() {
-			c.AbortWithStatus(503)
-			return
-		}
 		var perr *parseConfigError
 		if errors.As(err, &perr) {
-			common.InternalServerError(c, "Failed to parse Anthropic count tokens config: "+diagnostic(err))
+			common.InternalServerError(c, "Failed to parse Anthropic count tokens config: "+err.Error())
 		} else {
-			common.InternalServerError(c, "Failed to retrieve Anthropic count tokens config: "+diagnostic(err))
+			common.InternalServerError(c, "Failed to retrieve Anthropic count tokens config: "+err.Error())
 		}
 		return
 	}
@@ -111,23 +102,15 @@ func CountTokens(c *gin.Context) {
 		Version: config.Version,
 	}
 
-	if service.PrivacyEngine().Active() {
-		privateCountTokens(c, anthropic, generation)
-		return
-	}
 	req, err := anthropic.BuildCountTokensReq(ctx, c.Request.Header, c.Request.Body)
 	if err != nil {
-		common.InternalServerError(c, "Failed to create request: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to create request: "+err.Error())
 		return
 	}
 
-	if service.PrivacyEngine().Active() {
-		c.AbortWithStatus(503)
-		return
-	}
 	res, err := countTokensHTTPClient.Do(req)
 	if err != nil {
-		common.InternalServerError(c, "Failed to send request: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to send request: "+err.Error())
 		return
 	}
 	defer res.Body.Close()
@@ -142,7 +125,7 @@ func CountTokens(c *gin.Context) {
 	c.Writer.Flush()
 
 	if _, err := copyStream(c.Writer, res.Body); err != nil {
-		common.InternalServerError(c, "Failed to read response: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to read response: "+err.Error())
 		return
 	}
 }
@@ -168,7 +151,7 @@ func TestCountTokens(c *gin.Context) {
 
 	config, found, err := loadCountTokensConfig(ctx)
 	if err != nil {
-		common.InternalServerError(c, "Failed to retrieve Anthropic count tokens config: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to retrieve Anthropic count tokens config: "+err.Error())
 		return
 	}
 	if !found {
@@ -183,33 +166,25 @@ func TestCountTokens(c *gin.Context) {
 
 	req, err := anthropic.BuildCountTokensReq(ctx, nil, strings.NewReader(testBody))
 	if err != nil {
-		common.InternalServerError(c, "Failed to create request: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to create request: "+err.Error())
 		return
 	}
 
-	client := countTokensHTTPClient
-	if service.PrivacyEngine().Active() {
-		client = providers.ProtectedClient("")
-	}
-	res, err := client.Do(req)
+	res, err := countTokensHTTPClient.Do(req)
 	if err != nil {
-		common.InternalServerError(c, "Failed to send request: "+diagnostic(err))
+		common.InternalServerError(c, "Failed to send request: "+err.Error())
 		return
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		if service.PrivacyEngine().Active() {
-			common.ErrorWithHttpStatus(c, 200, res.StatusCode, "upstream request failed")
-			return
-		}
 		content, _ := io.ReadAll(res.Body)
 		common.ErrorWithHttpStatus(c, http.StatusOK, res.StatusCode, "Failed to send request. status: "+res.Status+" content: "+string(content))
 		return
 	}
 	var countTokensRes CountTokensResponse
 	if err := json.NewDecoder(res.Body).Decode(&countTokensRes); err != nil {
-		common.ErrorWithHttpStatus(c, http.StatusOK, res.StatusCode, "Failed to parse response: "+diagnostic(err))
+		common.ErrorWithHttpStatus(c, http.StatusOK, res.StatusCode, "Failed to parse response: "+err.Error())
 		return
 	}
 

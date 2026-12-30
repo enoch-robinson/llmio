@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +15,6 @@ import (
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/privacy"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 )
@@ -26,7 +24,7 @@ const mixedFastLimit = `{"error":{"code":"fast_usage_limit_exceeded"}}`
 const mixedTierRejected = `{"error":{"code":"unsupported_parameter","param":"service_tier"}}`
 const mixedPartial = `data: {"type":"response.output_text.delta","delta":"already sent"}` + "\n\n"
 
-func TestPrivacyMixedRoutesRetainReplayGuard(t *testing.T) {
+func TestMixedRoutesRetainReplayGuard(t *testing.T) {
 	var primary, backup atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/backup/") {
@@ -38,28 +36,18 @@ func TestPrivacyMixedRoutesRetainReplayGuard(t *testing.T) {
 		io.WriteString(w, `{"error":{"type":"upstream_error","message":"ChatGPT upstream response failed"}}`)
 	}))
 	defer up.Close()
-	cfg := setupPrivacy(t, up.URL)
+	setupModelDB(t, up.URL, 5, 2, "m-test", syntheticSQLite)
 	var model models.Model
-	var api models.Provider
-	for _, row := range []any{&model, &api} {
-		requireNoError(t, models.DB.First(row).Error)
-	}
-	requireNoError(t, models.DB.Model(&model).Update("max_retry", 2).Error)
-	cfg.Destinations = []privacy.Destination{{Provider: api.ID, Protocol: api.Type, Domain: "internal", BaseURL: up.URL}}
+	requireNoError(t, models.DB.First(&model).Error)
 	for _, typ := range []string{consts.StyleOpenAI, consts.StyleChatGPT} {
 		p := models.Provider{Name: "extra-" + typ, Type: typ, Config: `{"base_url":"` + up.URL + `/backup","api_key":"test"}`}
 		requireNoError(t, models.DB.Create(&p).Error)
 		route := models.ModelWithProvider{ModelID: model.ID, ProviderID: p.ID, ProviderModel: "other", Weight: 1, Status: new(true), Backup: new(true)}
 		requireNoError(t, models.DB.Create(&route).Error)
-		if typ == consts.StyleOpenAI {
-			cfg.Destinations = append(cfg.Destinations, privacy.Destination{Provider: p.ID, Protocol: typ, Domain: "internal", BaseURL: up.URL + "/backup"})
-		}
 	}
-	cfg.Policies[0].Actions = map[string]privacy.Action{"EMAIL": {Action: "trusted_only", Domains: []string{"internal"}}}
-	publish(t, cfg)
-	w := gatewayRequest(ChatCompletionsHandler, fmt.Sprintf(exitMessages, sampleAddress))
+	w := doChatRequest(t)
 	if w.Code < 400 || primary.Load() != 1 || backup.Load() != 0 {
-		t.Fatalf("filtered mixed model: HTTP %d POSTs primary=%d backup=%d", w.Code, primary.Load(), backup.Load())
+		t.Fatalf("mixed model: HTTP %d POSTs primary=%d backup=%d", w.Code, primary.Load(), backup.Load())
 	}
 }
 
@@ -427,7 +415,7 @@ func testMixedGateway(t *testing.T, router http.Handler, request func(string, st
 	}
 }
 
-func testProtectedMixedGateway(t *testing.T, request func(string, string, string, any) *httptest.ResponseRecorder, address string, event *string) {
+func testMixedFallback(t *testing.T, request func(string, string, string, any) *httptest.ResponseRecorder, address string, event *string) {
 	t.Helper()
 	var hits atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -435,14 +423,14 @@ func testProtectedMixedGateway(t *testing.T, request func(string, string, string
 		var body gin.H
 		err := json.NewDecoder(r.Body).Decode(&body)
 		input, _ := body["input"].(string)
-		if err != nil || input == "" || strings.Contains(input, address) || body["max_output_tokens"] != float64(23) {
-			t.Error("ordinary backup did not receive the redacted original request")
+		if err != nil || input != address || body["max_output_tokens"] != float64(23) {
+			t.Error("ordinary backup did not receive the original request")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"resp_private","object":"response","status":"completed","output":[]}`)
 	}))
 	defer api.Close()
-	p := models.Provider{Name: "protected backup", Type: consts.StyleOpenAIRes, Config: `{"base_url":"` + api.URL + `","api_key":"test"}`}
+	p := models.Provider{Name: "ordinary backup", Type: consts.StyleOpenAIRes, Config: `{"base_url":"` + api.URL + `","api_key":"test"}`}
 	requireNoError(t, models.DB.Create(&p).Error)
 	link := models.ModelWithProvider{ModelID: 1, ProviderID: p.ID, ProviderModel: "ordinary", Weight: 1, Status: new(true), Backup: new(true)}
 	requireNoError(t, models.DB.Create(&link).Error)
@@ -450,21 +438,19 @@ func testProtectedMixedGateway(t *testing.T, request func(string, string, string
 	service.InvalidateModelRouteCache()
 	*event = mixedUnavailable
 	w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": address, "max_output_tokens": 23})
-	if w.Code != 200 || hits.Load() != 1 || w.Header().Get("Cache-Control") != "no-store" {
-		t.Errorf("protected mixed route: HTTP %d API hits=%d", w.Code, hits.Load())
+	if w.Code != 200 || hits.Load() != 1 {
+		t.Errorf("mixed route: HTTP %d API hits=%d", w.Code, hits.Load())
 	}
 	*event = mixedFastLimit
-	for i, attempts := range []int{2, 1} {
+	for i := range 2 {
 		w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": address, "max_output_tokens": 23, "service_tier": "fast"})
 		waitRelayLogs(t)
-		var audit models.PrivacyEvent
-		err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&audit).Error
-		if w.Code != 200 || hits.Load() != int32(i+2) || err != nil || audit.Attempts != attempts {
-			t.Errorf("protected Fast %d: HTTP %d audit attempts=%d err=%v", i, w.Code, audit.Attempts, err)
+		if w.Code != 200 || hits.Load() != int32(i+2) {
+			t.Errorf("Fast %d: HTTP %d API hits=%d", i, w.Code, hits.Load())
 		}
 	}
 	*event = ""
-	// Hold the real credential mutation gate while a protected request waits
+	// Hold the real credential mutation gate while a request waits
 	// for its first token. Neither inference endpoint may receive a POST.
 	requireNoError(t, models.DB.Model(&models.Model{}).Where("id = 1").Update("time_out", 1).Error)
 	service.InvalidateModelRouteCache()
@@ -506,9 +492,7 @@ func testMixedAdmissionTimeout(t *testing.T, request func(string, string, string
 	before := hits.Load()
 	w := request("POST", "/v1/responses", "device", gin.H{"model": "personal", "input": "hello"})
 	flushAsyncLogs(t)
-	var audit models.PrivacyEvent
-	err := models.DB.Where("trace = ?", w.Header().Get("X-LLMIO-Trace")).First(&audit).Error
-	if w.Code < 400 || hits.Load() != before || err != nil || audit.Attempts != 0 {
-		t.Errorf("token wait: HTTP %d backup=%d attempts=%d err=%v", w.Code, hits.Load()-before, audit.Attempts, err)
+	if w.Code < 400 || hits.Load() != before {
+		t.Errorf("token wait: HTTP %d backup=%d", w.Code, hits.Load()-before)
 	}
 }

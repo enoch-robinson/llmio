@@ -17,7 +17,6 @@ import zhCNCompare from './locales/zh-CN/compare.json';
 import zhCNQuota from './locales/zh-CN/quota.json';
 import zhCNAnalytics from './locales/zh-CN/analytics.json';
 import zhCNPeak from './locales/zh-CN/peak.json';
-import zhCNPrivacy from './locales/zh-CN/privacy.json';
 
 export const SUPPORTED_LANGUAGES = [
   { code: 'zh-CN', label: '简体中文' },
@@ -133,13 +132,12 @@ export const i18nReady = i18n
         quota: zhCNQuota,
         analytics: zhCNAnalytics,
         peak: zhCNPeak,
-        privacy: zhCNPrivacy,
       },
     },
     partialBundledLanguages: true,
     fallbackLng: 'zh-CN',
     defaultNS: 'common',
-    ns: ['common', 'layout', 'home', 'quickstart', 'login', 'providers', 'models', 'logs', 'auth-keys', 'config', 'compare', 'quota', 'analytics', 'peak', 'privacy'],
+    ns: ['common', 'layout', 'home', 'quickstart', 'login', 'providers', 'models', 'logs', 'auth-keys', 'config', 'compare', 'quota', 'analytics', 'peak'],
     detection: {
       order: ['localStorage', 'navigator'],
       lookupLocalStorage: 'llmio-language',
@@ -173,7 +171,6 @@ declare module 'i18next' {
       quota: typeof zhCNQuota;
       analytics: typeof zhCNAnalytics;
       peak: typeof zhCNPeak;
-      privacy: typeof zhCNPrivacy;
     };
   }
 }

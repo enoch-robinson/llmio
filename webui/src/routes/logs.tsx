@@ -1,6 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { PrivacyButton } from "@/components/privacy-button"
 import { useEffect, useMemo, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
@@ -618,7 +617,6 @@ export default function LogsPage() {
                               <ActionButton action="io" label={t("table.view_io")} disabled={!canViewIO}
                                 hint={canViewIO ? t("table.view_io") : t("table.io_unavailable")}
                                 onClick={() => navigate(logDetailPath(log.ID))} />
-                              {log.TraceID && <PrivacyButton target={{ kind: 'trace', name: log.TraceID }} />}
                             </RowActions>
                           </TableCell>
                         )

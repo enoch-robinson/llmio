@@ -11,6 +11,36 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestFinishLogCompressionRollbackAndDetailFailure(t *testing.T) {
+	t.Setenv("DB_COMPRESS", "true")
+	db := setupLogCompressTestDB(t)
+	requireNoError(t, db.Exec(`CREATE TRIGGER reject_block BEFORE INSERT ON blocks
+		BEGIN SELECT RAISE(ABORT, 'block rejected'); END`).Error)
+	for _, rejectDetail := range []bool{false, true} {
+		if rejectDetail {
+			requireNoError(t, db.Exec(`CREATE TRIGGER reject_plain BEFORE INSERT ON chat_ios
+				WHEN typeof(NEW.input) = 'text' BEGIN SELECT RAISE(ABORT, 'detail rejected'); END`).Error)
+		}
+		log := models.ChatLog{ID: mustLogID(t), Status: consts.StatusSuccess, ChatIO: true, Usage: models.Usage{TotalTokens: 17}}
+		body := bigRow(int(log.ID), 64<<10)
+		requireNoError(t, FinishLog(t.Context(), log, true, body, nil))
+		var bill models.ChatLog
+		requireNoError(t, db.First(&bill, log.ID).Error)
+		logEqual(t, "tokens", bill.TotalTokens, 17)
+		logEqual(t, "IO available", bill.ChatIO, !rejectDetail)
+		var details []models.ChatIO
+		requireNoError(t, db.Where("log_id = ?", log.ID).Find(&details).Error)
+		if rejectDetail {
+			logEqual(t, "omitted detail", len(details), 0)
+		} else if len(details) != 1 || !bytes.Equal(details[0].Input, body) {
+			t.Fatal("compression failure lost the original input")
+		}
+	}
+	var groups int64
+	requireNoError(t, db.Table("block_groups").Count(&groups).Error)
+	logEqual(t, "rolled back groups", groups, 0)
+}
+
 // 钉住思路契约：请求末尾的一次落库（FinishLog）对 chat_ios 的形态选择——
 //   - 迁移关着（默认）→ 写即压，与压缩迁移上线前的行为一致；
 //   - 迁移开着 → 热路径落明文（压缩离开客户端首包路径），

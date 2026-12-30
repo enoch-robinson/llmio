@@ -1,7 +1,4 @@
 import { PageContainer, PageHeader } from "@/components/page"
-import { BatchPrivacy } from "@/components/privacy-setup"
-import { CreatedPrivacy } from "@/components/privacy-button"
-import type { Scope } from "@/lib/privacy"
 import { useState, useEffect, useCallback, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
@@ -68,7 +65,6 @@ export default function ModelProvidersPage() {
 }
 
 function ModelProviders({ initialModels, providers }: { initialModels: ModelSummary[]; providers: Provider[] }) {
-  const [createdPrivacy, setCreatedPrivacy] = useState<Scope>()
   const { t } = useTranslation(['models', 'common']);
   const [models, setModels] = useState(initialModels);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -114,7 +110,6 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
   });
 
   const modelEditor = useModelEditor({
-    onConfigure: setCreatedPrivacy,
     onUpdated: updated => changeModel(updated.ID, model => ({
       ...updated,
       DisplayOrder: model.DisplayOrder,
@@ -144,7 +139,6 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
     models,
     providers,
     onSaved: associationChanged,
-    onConfigure: setCreatedPrivacy,
   });
 
   useEffect(() => {
@@ -242,14 +236,8 @@ function ModelProviders({ initialModels, providers }: { initialModels: ModelSumm
 
   return (
     <PageContainer>
-      {createdPrivacy && <CreatedPrivacy scope={createdPrivacy} close={() => setCreatedPrivacy(undefined)} />}
       <div className="flex flex-col gap-3 flex-shrink-0">
         <PageHeader title={t('title')}>
-          {selectedModelId ? (
-            <BatchPrivacy key={selectedModelId} kind="association_ids" options={() => new Map(modelProviders.map(r => [String(r.ID), '#' + r.ID + ' · ' + (providers.find(p => p.ID === r.ProviderID)?.Name ?? r.ProviderID) + ' · ' + r.ProviderModel]))} />
-          ) : (
-            <BatchPrivacy key="models" kind="models" options={() => new Map(models.map(m => [m.Name, m.Name]))} />
-          )}
           {selectedModelId && (
             <div className="flex flex-wrap items-center gap-1.5">
               <Button variant="outline" size="sm" className="text-xs" onClick={handleBackToModelCards}>

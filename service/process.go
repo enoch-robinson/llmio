@@ -143,49 +143,67 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 	var usage responseUsage
 	var output models.OutputUnion
 	var log models.ChatLog
-	var streamErr error
+	var responseErr error
 	if !stream {
 		body, err := readNonStreamBody(r)
-		if err != nil {
+		if err != nil && !json.Valid(body) {
 			return nil, nil, err
 		}
 		log.FirstChunkTime = time.Since(start)
 		log.Size = len(body)
-		if keep {
+		if keep && err == nil {
 			output.OfString = string(body)
 		}
 		key := "usage"
 		if style == consts.StyleGemini {
 			key = "usageMetadata"
 		}
-		usage.raw = gjson.GetBytes(body, key).String()
+		snapshot := gjson.GetBytes(body, key)
+		if err != nil && !snapshot.IsObject() {
+			return nil, nil, err
+		}
+		usage.raw = snapshot.String()
+		responseErr = err
 	} else {
 		var chunks chunkCollector
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, InitScannerBufferSize), MaxScannerBufferSize)
+		awaitingDone := style == consts.StyleOpenAI
 		for event, data := range responseFrames(scanner, style, start, &log) {
-			streamErr = usage.consume(style, event, data)
-			if keep && (streamErr == nil || style == consts.StyleOpenAIRes) {
+			if awaitingDone && string(data) == "[DONE]" {
+				awaitingDone = false
+				break
+			}
+			responseErr = usage.consume(style, event, data)
+			if keep && (responseErr == nil || style == consts.StyleOpenAIRes) {
 				chunks.Add(data)
 			}
-			if streamErr != nil {
+			if responseErr != nil {
 				if style == consts.StyleGemini || style == consts.StyleAnthropic {
-					return nil, nil, streamErr
+					return nil, nil, responseErr
 				}
 				break
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return nil, nil, err
+			if style != consts.StyleOpenAI {
+				return nil, nil, err
+			}
+			responseErr = err
+		} else if awaitingDone && responseErr == nil {
+			responseErr = errors.New("chat stream ended before [DONE]")
 		}
-		if streamErr != nil && usage.raw == "" {
-			return nil, nil, streamErr
+		if responseErr != nil && usage.raw == "" {
+			return nil, nil, responseErr
 		}
 		output.OfStringArray = chunks.Strings()
 	}
 
 	tokens, err := usage.tokens(style)
 	if err != nil {
+		if responseErr != nil {
+			return nil, nil, responseErr
+		}
 		return nil, nil, err
 	}
 	if tokens.TotalTokens == 0 {
@@ -195,15 +213,15 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 	log.ChunkTime = elapsed - log.FirstChunkTime
 	log.Tps = float64(tokens.CompletionTokens) / elapsed.Seconds()
 	log.Usage = tokens
-	return &log, &output, streamErr
+	return &log, &output, responseErr
 }
 
 func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time, log *models.ChatLog) iter.Seq2[string, []byte] {
 	return func(yield func(string, []byte) bool) {
 		var event string
-		responses := style == consts.StyleOpenAIRes
+		openAI := style == consts.StyleOpenAIRes || style == consts.StyleOpenAI
 		eventPrefix, dataPrefix := []byte("event: "), []byte("data: ")
-		if responses {
+		if openAI {
 			eventPrefix, dataPrefix = []byte("event:"), []byte("data:")
 		}
 		for line, n := range ScannerToken(scanner) {
@@ -212,7 +230,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 			}
 			log.Size += n
 			if name, ok := bytes.CutPrefix(line, eventPrefix); ok {
-				if responses {
+				if openAI {
 					name = bytes.TrimSpace(name)
 				}
 				event = sseEventName(name)
@@ -224,7 +242,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 					continue
 				}
 				data = line
-			} else if responses {
+			} else if openAI {
 				data = bytes.TrimSpace(data)
 			}
 			if len(data) == 0 && style != consts.StyleAnthropic {
@@ -235,7 +253,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 				case consts.StyleOpenAIRes:
 					// A truncated Responses stream may still be followed by an error event.
 					continue
-				case consts.StyleOpenAI, consts.StyleGemini:
+				case consts.StyleGemini:
 					return
 				}
 			}

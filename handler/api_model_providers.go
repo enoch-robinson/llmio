@@ -99,7 +99,7 @@ func UpdateModelProvider(c *gin.Context) {
 		switch err {
 		case gorm.ErrRecordNotFound:
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrBoundRoute, service.ErrInvalidTierPolicy, service.ErrInvalidCacheSessionPolicy, service.ErrInvalidRouteWeight:
+		case service.ErrInvalidTierPolicy, service.ErrInvalidCacheSessionPolicy, service.ErrInvalidRouteWeight:
 			common.BadRequest(c, err.Error())
 		default:
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())

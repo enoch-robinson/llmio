@@ -100,15 +100,13 @@ func checkRelayTimeout(t *testing.T, meta ProvidersWithMeta, limit time.Duration
 
 func TestRelaySuccessStatusBoundaries(t *testing.T) {
 	tests := []struct {
-		name                    string
-		status                  int
-		protected, subscription bool
-		bridged                 bool
-		want                    bool
+		name         string
+		status       int
+		subscription bool
+		bridged      bool
+		want         bool
 	}{
-		{name: "200 protected", status: http.StatusOK, protected: true, want: true},
-		{name: "201 protected", status: http.StatusCreated, protected: true, want: false},
-		{name: "202 protected", status: http.StatusAccepted, protected: true, want: false},
+		{name: "200 ordinary", status: http.StatusOK, want: true},
 		{name: "201 ordinary same protocol", status: http.StatusCreated, want: true},
 		{name: "202 ordinary same protocol", status: http.StatusAccepted, want: true},
 		{name: "201 subscription", status: http.StatusCreated, subscription: true, want: false},
@@ -117,7 +115,7 @@ func TestRelaySuccessStatusBoundaries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := relaySuccessStatus(tt.status, tt.protected, tt.subscription, tt.bridged); got != tt.want {
+			if got := relaySuccessStatus(tt.status, tt.subscription, tt.bridged); got != tt.want {
 				t.Fatalf("relaySuccessStatus = %v, want %v", got, tt.want)
 			}
 		})
@@ -189,12 +187,12 @@ func TestBalanceChatMixedReplay(t *testing.T) {
 		{"partial output", "-1", stopChat},
 	} {
 		r := chatRequest{Before: &Before{}, meta: &ProvidersWithMeta{mixed: true}}
-		a := chatAttempt{chatRequest: &r}
+		a := chatAttempt{chatRequest: &r, phase: sendingAttempt}
 		h := http.Header{"Retry-After": {tc.retryAfter}}
 		result := a.rejectionDecision(http.StatusTooManyRequests, h, []byte(tc.body), nil)
-		err := a.advance(result)
-		if result.route != reduceRoute || result.next != tc.want || (err == nil) != (tc.want == retryChat) {
-			t.Fatalf("body=%s next=%d route=%d err=%v", tc.body, result.next, result.route, err)
+		route, err := a.advance(result)
+		if route != reduceRoute || result.next != tc.want || (err == nil) != (tc.want == retryChat) {
+			t.Fatalf("body=%s next=%d route=%d err=%v", tc.body, result.next, route, err)
 		}
 		if err == nil {
 			err = r.exhausted(t.Context(), a.log, nil)

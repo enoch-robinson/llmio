@@ -90,10 +90,7 @@ func main() {
 		chatgpt.Default = account
 		go account.Run(context.Background())
 	}
-	if err := service.InitPrivacy(models.DB, token != ""); err != nil {
-		panic(err)
-	}
-	go service.ExpirePrivacy(context.Background())
+
 	// 退出时关掉日志记录器的入队口：在途注册表随之清空（那些请求的中断见
 	// service.ShutdownLogRecorder 的说明——不写库，留空比写一条来历不明的
 	// error 更诚实）。这里没有、也刻意没有优雅退出：见那条注释。

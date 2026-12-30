@@ -11,7 +11,6 @@ import (
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/internal/replay"
 	"github.com/atopos31/llmio/models"
-	"github.com/atopos31/llmio/privacy"
 	"github.com/tidwall/sjson"
 )
 
@@ -34,17 +33,62 @@ const (
 	reduceRoute
 )
 
+type attemptPhase uint8
+
+const (
+	preparingAttempt attemptPhase = iota
+	sendingAttempt
+	reselectRoute
+	responseHandedOff
+	attemptStopped
+)
+
+var errInvalidChatTransition = errors.New("invalid chat attempt transition")
+
 type chatResult struct {
 	next  chatAction
 	route routeAction
 	chatFailure
 }
 
+func (phase attemptPhase) transition(result chatResult) (attemptPhase, error) {
+	if phase != preparingAttempt && phase != sendingAttempt {
+		return phase, errInvalidChatTransition
+	}
+	if result.route > reduceRoute {
+		return attemptStopped, errInvalidChatTransition
+	}
+	hasFailure := result.direct != nil || result.cause != nil
+	switch result.next {
+	case sendRequest:
+		if result.route == keepRoute {
+			return sendingAttempt, nil
+		}
+	case forwardResponse:
+		if phase == sendingAttempt && result.route == keepRoute && !hasFailure {
+			return responseHandedOff, nil
+		}
+	case rejectLocal:
+		if result.route == skipRoute && hasFailure {
+			return reselectRoute, nil
+		}
+	case retryChat:
+		if hasFailure && result.route != keepRoute {
+			return reselectRoute, nil
+		}
+	case stopChat:
+		if hasFailure {
+			return attemptStopped, nil
+		}
+	}
+	return attemptStopped, errInvalidChatTransition
+}
+
 // 跨尝试只保留错误归因。线路动作只应用一次，不能跟随错误进入下一轮。
 type chatFailure struct {
 	relayFailure
 	cause        error // 记录后只保留可公开的诊断
-	direct       error // 订阅、隐私等协议要求原样返回的错误
+	direct       error // 订阅协议要求原样返回的错误
 	subscription bool
 }
 
@@ -70,7 +114,12 @@ func retryWithoutRoute(err error) chatResult {
 
 // 同路自愈和 Fast 回退在 run 内完成。重新选路时只对 retryChat 扣预算；
 // 本地拒绝不能覆盖之前实发的失败，也不能重置上一条线路的超时归因。
-func (a *chatAttempt) advance(result chatResult) error {
+func (a *chatAttempt) advance(result chatResult) (routeAction, error) {
+	phase, err := a.phase.transition(result)
+	a.phase = phase
+	if err != nil {
+		return keepRoute, err
+	}
 	failure := result.chatFailure
 	failure.subscription = a.subscription
 	switch result.next {
@@ -84,11 +133,11 @@ func (a *chatAttempt) advance(result chatResult) error {
 		a.retry++
 	case stopChat:
 		if failure.direct != nil {
-			return failure.direct
+			return result.route, failure.direct
 		}
-		return makeTerminalError(failure.cause.Error(), failure.relayFailure, true, a.plan == nil)
+		return result.route, newRelayError(failure.cause.Error(), failure.relayFailure, true)
 	}
-	return nil
+	return result.route, nil
 }
 
 func (r *chatRequest) exhausted(ctx context.Context, log models.ChatLog, popErr error) error {
@@ -118,40 +167,16 @@ func (r *chatRequest) exhausted(ctx context.Context, log models.ChatLog, popErr 
 			slog.Error("save failed log error", "error", err)
 		}
 	}
-	return makeTerminalError(msg, f.relayFailure, cause != nil, r.plan == nil && !f.subscription)
-}
-
-func cancellationError(ctx context.Context, stage ErrStage) error {
-	if context.Cause(ctx) == privacy.Unavailable {
-		return privacy.Unavailable
-	}
-	return MarkStage(stage, ctx, ctx.Err())
+	return makeTerminalError(msg, f.relayFailure, cause != nil, !f.subscription)
 }
 
 func canceledChat(ctx context.Context, stage ErrStage) chatResult {
-	err := cancellationError(ctx, stage)
+	err := MarkStage(stage, ctx, ctx.Err())
 	return chatFailure{cause: err, direct: err}.stop(keepRoute)
-}
-
-// 在进入重试日志和请求级失败记录前统一清理诊断，不改动协议错误和重放决定。
-func (a *chatAttempt) diagnostic(ctx context.Context, err error) error {
-	switch {
-	case a.plan == nil:
-		return err
-	case context.Cause(ctx) == privacy.Unavailable:
-		return privacy.Unavailable
-	case a.meta.mixed && IsClientCancel(ctx, err):
-		return errors.New(errClientCancelReason)
-	default:
-		return errors.New("protected upstream attempt failed")
-	}
 }
 
 func (a *chatAttempt) transportError(ctx context.Context, err error) chatResult {
 	denied := a.subscription && chatgpt.AdmissionDenied(err)
-	if a.plan != nil && a.subscription && (denied || errors.Is(err, errAdmissionTimeout)) {
-		a.plan.Attempts--
-	}
 	if a.meta.mixed && ctx.Err() != nil {
 		return canceledChat(ctx, StageUpstreamRequest)
 	}

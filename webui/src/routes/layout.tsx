@@ -12,7 +12,6 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import {
-  FaShieldAlt,
   FaHome,
   FaRocket,
   FaCloud,
@@ -55,7 +54,6 @@ type NavLabelKey =
   | "nav.providers"
   | "nav.models"
   | "nav.auth_keys"
-  | "nav.privacy"
   | "nav.config"
   | "nav.quickstart"
 
@@ -123,7 +121,6 @@ const NAV_GROUPS: { labelKey: NavGroupLabelKey; items: NavItem[] }[] = [
       { to: "/providers", labelKey: "nav.providers", icon: <FaCloud /> },
       { to: "/models", labelKey: "nav.models", icon: <FaRobot /> },
       { to: "/auth-keys", labelKey: "nav.auth_keys", icon: <FaKey /> },
-      { to: "/privacy", labelKey: "nav.privacy", icon: <FaShieldAlt /> },
       { to: "/config", labelKey: "nav.config", icon: <FaCog /> },
       { to: "/quickstart", labelKey: "nav.quickstart", icon: <FaRocket /> },
     ],

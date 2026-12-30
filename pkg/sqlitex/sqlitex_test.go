@@ -50,7 +50,7 @@ func TestCommitBusy(t *testing.T) {
 	Register()
 	for _, name := range []string{"sqlite", DriverName} {
 		t.Run(name, func(t *testing.T) {
-			dsn := filepath.Join(t.TempDir(), "busy.db") + "?_pragma=busy_timeout(150)&_pragma=journal_mode(delete)"
+			dsn := filepath.Join(t.TempDir(), "busy.db") + "?_pragma=busy_timeout(5)&_pragma=journal_mode(delete)"
 			writer := openPool(t, name, dsn)
 			reader := openPool(t, "sqlite", dsn)
 			execSQL(t, writer, "CREATE TABLE t (v TEXT NOT NULL)")
@@ -66,7 +66,17 @@ func TestCommitBusy(t *testing.T) {
 				!strings.Contains(err.Error(), "SQLITE_BUSY") && !strings.Contains(err.Error(), "database is locked") {
 				t.Fatalf("Commit = %v, want original busy error", err)
 			}
+			if IsRolledBackCommitBusy(err) != (name == DriverName) {
+				t.Fatalf("unexpected retry decision for %s: %v", name, err)
+			}
 			if name == "sqlite" {
+				for _, fallback := range []error{nil, errors.New("no transaction is active")} {
+					conn := &failingConn{&failingDriver{txErr: err, sqlErr: fallback}}
+					got := (&guardedTx{Tx: conn, conn: conn}).Commit()
+					if !errors.Is(got, err) || IsRolledBackCommitBusy(got) != (fallback == nil) {
+						t.Fatalf("ROLLBACK = %v, unexpected commit result: %v", fallback, got)
+					}
+				}
 				checkSQL(t, read.Rollback())
 				_, err := writer.Begin()
 				if err == nil || !strings.Contains(err.Error(), "cannot start a transaction within a transaction") {

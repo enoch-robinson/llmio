@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react"
 import { userEvent } from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { toast } from "sonner"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { ThemeProvider } from "@/components/theme-provider"
@@ -42,7 +42,11 @@ async function renderLayout(mobile: boolean) {
   vi.spyOn(window, "matchMedia").mockImplementation(query => (
     query.includes("max-width") ? { ...media(query), matches: mobile } : media(query)
   ))
-  render(<MemoryRouter><ThemeProvider><Layout /></ThemeProvider></MemoryRouter>)
+  render(<MemoryRouter><ThemeProvider><Routes>
+    <Route element={<Layout />}>
+      <Route index element={<div>home</div>} />
+    </Route>
+  </Routes></ThemeProvider></MemoryRouter>)
   return userEvent.setup()
 }
 

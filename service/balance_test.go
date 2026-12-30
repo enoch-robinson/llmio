@@ -27,7 +27,7 @@ const balanceTestBody = `{"model":"test-model","messages":[{"role":"user","conte
 func setupBalanceTestDB(t *testing.T) {
 	t.Helper()
 	setupServiceDB(t, &models.Config{}, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{},
-		&models.ChatLog{}, &models.ChatIO{}, &models.PrivacyEvent{})
+		&models.ChatLog{}, &models.ChatIO{})
 	InvalidateModelRouteCache()
 	t.Cleanup(InvalidateModelRouteCache)
 	InvalidateSelfHealPolicy()
@@ -143,6 +143,8 @@ func TestBalanceChatPoolWeights(t *testing.T) {
 	}{
 		{"healthy primary", route{1, 200, 1}, route{1, 200, 0}, "primary", ""},
 		{"fallback", route{1, 500, 1}, route{1, 200, 1}, "backup", ""},
+		{"ordinary 502", route{1, 502, 1}, route{1, 200, 1}, "backup", ""},
+		{"mixed 502", route{1, 502, 1}, route{1, 200, 0}, "", `{"error":"busy"}`},
 		{"both exhausted", route{1, 500, 1}, route{1, 500, 1}, "", ""},
 		{"no backup", route{1, 500, 1}, route{}, "", ""},
 		{"zero primary", route{0, 200, 0}, route{1, 200, 1}, "backup", ""},
@@ -264,7 +266,6 @@ func TestModelRouteCacheFiltersWeightsBeforeDirectPreference(t *testing.T) {
 	for range 2 {
 		check(ProvidersWithMetaBymodelsName(t.Context(), consts.StyleOpenAI, Before{Model: model.Name}))
 	}
-	check(loadProvidersWithMeta(t.Context(), modelRouteCacheKey{style: consts.StyleOpenAI, model: model.Name, unfiltered: true}))
 }
 
 func TestRecordLogPreservesBackupFlag(t *testing.T) {

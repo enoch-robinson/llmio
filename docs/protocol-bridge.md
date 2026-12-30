@@ -1,10 +1,10 @@
 # OpenAI ↔ Anthropic 协议互转
 
-本文记录 Chat Completions 与 Messages 的互转规则和设计取舍。选路、订阅适配、隐私检查与日志见[网关职责边界](gateway-boundaries.md)。
+本文记录 Chat Completions 与 Messages 的互转规则和设计取舍。选路、订阅适配与日志见[网关职责边界](gateway-boundaries.md)。
 
 ## 1. 要解决的问题
 
-客户端与普通 API 上游使用相同协议时，可以跳过 `bridge`。网关仍会按线路配置和隐私策略处理请求体，最后由 `BuildReq` 设置上游模型。
+客户端与普通 API 上游使用相同协议时，可以跳过 `bridge`。网关仍会按线路配置处理请求体，最后由 `BuildReq` 设置上游模型。
 
 OpenCode 那类上游把这条路堵死了一半：
 
@@ -71,6 +71,7 @@ OpenCode 那类上游把这条路堵死了一半：
 | `tool_choice:"required"` | `{type:any}` | |
 | `tool_choice:"none"` | **丢掉 `tools`** | Anthropic 没有"禁用工具"这一档；不传 tools 等价于此 |
 | `tool_choice:{type:function,function:{name}}` | `{type:tool,name}` | |
+| `parallel_tool_calls:false` | `tool_choice.disable_parallel_tool_use:true` | 仅在保留工具时设置。未指定 `tool_choice` 时补 `type:auto`，否则保留上面的选择和函数名。`none` 或无工具时不补；省略 `parallel_tool_calls` 或传 `true` 时不改写。流式与非流式相同 |
 | `response_format:{type:text}` | （丢） | 与默认行为一致 |
 | `response_format` 的 `json_object` 或 `json_schema` | `output_config.format` | 前者合成对象 Schema，后者搬运原 Schema；记 `translated_output_format` |
 | `n>1` | **拒绝** | 见原则 2 |
@@ -281,15 +282,15 @@ OpenAI Chat Completions 使用最后一个带明确 `total_tokens` 的用量对�
   本地 `bridge.Unsupported` 使用 `balancers.Skip`，只移除当前请求中的关联并记录拒绝原因，
   不计全局熔断失败、不消耗外层派发预算。每次跳过都会缩小主池或备用池，两池耗尽即结束。
   上游返回 400/422 后由网关判断能否自愈或换路；自愈不能删除 `response_format`、`output_config`、
-  `output_format` 或其子路径来换取成功。`top_k` 等可选参数仍可按原策略删除。
+  `output_format`、`tool_choice` 或它们的子路径，也不能删除 `parallel_tool_calls`。
+  这包括转换后的 `tool_choice.disable_parallel_tool_use`。`top_k` 等可选参数仍可按原策略删除。
 
 - **响应体：翻完再交出去**，且必须在转发与记录**之前**——客户端看到的和 ChatLog 记的
   都得是客户端协议（记录用的 processer 是按客户端协议选的）。流式走 `bridge.BridgedBody`，
   读挂或解不开时先发已翻好的字节，下一次 `Read` 再把错误透出去，不补收尾事件。
 
 - **落库与提示**：`ChatLog.UpstreamStyle` 记上游类型。普通路径由 `RecordLog` 在读完响应后收集
-  `BridgeNotes`，同协议上的自愈也可能产生短码。匹配隐私策略时不保存通用转换明细或 IO 正文，
-  订阅适配仍可记录固定短码和档位信息。
+  `BridgeNotes`，同协议上的自愈也可能产生短码。订阅适配可记录固定短码和档位信息。
 - **重试时记账跟着尝试走**：一次请求可能试好几家上游，而记账描述的是**产出这次响应的那
   一家**——每次尝试开头清空（`BridgeNotes.reset`），失败的那次把自己的快照进它自己的
   重试日志。不这么做的话，前一家的记账会挂到最终这条日志上，读起来像"产出响应的上游丢了

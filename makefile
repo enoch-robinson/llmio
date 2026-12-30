@@ -59,7 +59,7 @@ check:
 	go vet -tags=devui ./...
 
 BUN_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
-PYTHON_TOOL_TESTS := tools/privacy/test_evaluate.py e2e/test_run_matrix.py
+PYTHON_TOOL_TESTS := e2e/test_run_matrix.py
 
 test-tools: $(BUN_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
 	bun test $(BUN_TOOL_TESTS)

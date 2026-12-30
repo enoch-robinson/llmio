@@ -242,15 +242,12 @@ type SQLiteStatus struct {
 	Connections     int    `json:"connections"`
 	PoolWaits       int64  `json:"pool_waits"`
 	BillingQueue    int    `json:"billing_queue"`
-	AuditQueue      int    `json:"audit_queue"`
 	BillingFailures uint64 `json:"billing_failures"`
-	AuditLost       uint64 `json:"audit_lost"`
 	BillingRetries  uint64 `json:"billing_retries"`
-	AuditRetries    uint64 `json:"audit_retries"`
 }
 
 func ReadSQLiteStatus() SQLiteStatus {
-	out := SQLiteStatus{Journal: models.JournalMode, BillingQueue: len(theLogWriter.ch), AuditQueue: len(theLogWriter.audits), BillingFailures: LogWriteFailures(), AuditLost: AuditLost(), BillingRetries: billingRetries.Load(), AuditRetries: auditRetries.Load()}
+	out := SQLiteStatus{Journal: models.JournalMode, BillingQueue: len(theLogWriter.ch), BillingFailures: LogWriteFailures(), BillingRetries: billingRetries.Load()}
 	if models.WALEnabled() {
 		out.AutoCheckpoint = models.WALAutoCheckpoint
 		if info, err := os.Stat(models.DBPath + "-wal"); err == nil {

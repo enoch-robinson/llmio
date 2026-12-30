@@ -55,9 +55,9 @@ describe("apiRequest · 请求构造", () => {
     })
   })
 
-  it("保留隐私发布的 If-Match 和鉴权头", async () => {
+  it("保留请求的 If-Match 和鉴权头", async () => {
     localStorage.setItem("authToken", "secret-token")
-    await apiRequest("/privacy/policies/current", {
+    await apiRequest("/config", {
       method: "PUT",
       headers: { "If-Match": '"7"' },
       body: "{}",
@@ -71,7 +71,7 @@ describe("apiRequest · 请求构造", () => {
 
   it("Headers 保留版本条件，自定义内容类型不被默认值覆盖", async () => {
     const headers = new Headers({ "If-Match": '"8"', "Content-Type": "text/plain" })
-    await apiRequest("/privacy/policies", { headers })
+    await apiRequest("/config", { headers })
     const sent = new Headers(fetchMock.mock.calls[0][1].headers)
     expect(sent.get("Content-Type")).toBe("text/plain")
     expect(sent.get("If-Match")).toBe('"8"')
@@ -107,7 +107,7 @@ describe("adminFetch · 本地路径与头合并", () => {
   it.each(["Headers", "tuple"])("合并 %s，保留调用方条件和专用头，禁止跟随重定向", async (kind) => {
     const entries: [string, string][] = [["If-Match", '"7"'], ["X-Custom", "value"]]
     const headers = kind === "Headers" ? new Headers(entries) : entries
-    await adminFetch("/api/privacy/policies/current", { method: "PUT", headers, redirect: "follow" }, "token-1")
+    await adminFetch("/api/config", { method: "PUT", headers, redirect: "follow" }, "token-1")
     const init = fetchMock.mock.calls[0][1]
     const sent = new Headers(init.headers)
     expect(sent.get("X-LLMIO-Admin-Token")).toBe("token-1")
@@ -181,7 +181,7 @@ describe("apiRequest · 响应处理", () => {
 
   it.each([
     ["版本检查", getVersion, jsonResponse({ code: 429, message: "rate limited" }, 429)],
-    ["隐私预览", () => apiRequest("/privacy/preview", { method: "POST" }), new Response(null, { status: 429 })],
+    ["日志分析", () => apiRequest("/privacy/analyze/1", { method: "POST" }), new Response(null, { status: 429 })],
   ] as const)("%s 遇到无 Retry-After 或空响应的 429 不误报登录失败", async (_, request, response) => {
     fetchMock.mockResolvedValue(response)
     await expect(request()).rejects.toThrow("Too many requests. Retry later.")

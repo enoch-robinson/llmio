@@ -56,13 +56,14 @@ var paramComplaintPatterns = []*regexp.Regexp{
 // 从来不是"自愈"。嵌套子路径（messages.0.metadata）允许删——删的是消息里的
 // 一个非标准子字段，消息本体保留。
 var protectedFields = map[string]bool{
-	"model":    true,
-	"messages": true,
-	"stream":   true,
-	"tools":    true,
-	"system":   true,
-	"contents": true,
-	"input":    true,
+	"model":               true,
+	"messages":            true,
+	"stream":              true,
+	"tools":               true,
+	"parallel_tool_calls": true,
+	"system":              true,
+	"contents":            true,
+	"input":               true,
 }
 
 var dropPathShape = regexp.MustCompile(`^[A-Za-z_][\w.\-]*$`)
@@ -132,7 +133,7 @@ func dropsOutputContract(sent []byte, path string) bool {
 	root, rest, nested := strings.Cut(path, ".")
 	var fields []string
 	switch root {
-	case "response_format", "output_config", "output_format":
+	case "response_format", "output_config", "output_format", "tool_choice":
 		return true
 	case "text":
 		fields = []string{"format"}

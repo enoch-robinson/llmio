@@ -21,7 +21,7 @@ LLMIO 是一个用 Go 编写的 LLM 网关。它在客户端和上游模型服�
 | 目标 | 页面 |
 |---|---|
 | 从零启动并完成第一次请求 | [快速开始](Getting-Started.md) |
-| Docker、二进制、反向代理、升级与备份 | [部署](Deployment.md) |
+| Docker、二进制、反向代理、升级与备份 | [部署](Deployment.md) · [升级前必读：旧隐私策略与审计数据将删除](Deployment.md#升级前确认隐私保护已移除) |
 | 理解提供商、模型、关联、密钥与日志的关系 | [核心概念](Core-Concepts.md) |
 | 添加提供商与模型，配置能力、权重与价格 | [提供商与模型](Providers-and-Models.md) |
 | 了解调度、重试、熔断、备用关联与参数自愈 | [调度与可靠性](Routing-and-Reliability.md) |
@@ -29,7 +29,7 @@ LLMIO 是一个用 Go 编写的 LLM 网关。它在客户端和上游模型服�
 | 查询端点、鉴权方式与 curl 示例 | [API 接入](API-Access.md) |
 | 逐页了解控制台 | [控制台指南](Console-Guide.md) |
 | 分析页面的指标口径与筛选方式 | [用量分析](Analytics.md) |
-| 请求日志、会话对比、IO 记录与清理 | [日志与对比](Logs-and-Compare.md) |
+| 请求日志、会话对比、IO 记录与清理 | [日志与对比](Logs-and-Compare.md) · [按需隐私分析与复制给 Agent](Logs-and-Compare.md#按需隐私分析) |
 | 配置余额与套餐余量数据源 | [套餐余量](Quota.md) |
 | 配置分时段价格与工作日日历 | [峰谷计费](Peak-Billing.md) |
 | 压缩历史正文、回收空间、重整数据库 | [数据库维护](Database-Maintenance.md) |

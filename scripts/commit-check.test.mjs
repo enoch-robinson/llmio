@@ -194,7 +194,7 @@ exit "$VITE_STATUS"`)
 }
 
 const toolTests = ['scripts/commit-check.test.mjs', 'scripts/docs.test.mjs',
-  'tools/privacy/test_evaluate.py', 'e2e/test_run_matrix.py']
+  'e2e/test_run_matrix.py']
 
 for (const file of toolTests) {
   test(`test-tools requires ${file} and propagates its failure`, t => {
@@ -420,9 +420,9 @@ test('split components and fixtures select their consumers, not the entire direc
   rmSync(join(cwd, routes, 'quota.test.tsx'))
   assert.match(preview(), /映射测试缺失.*quota.test.tsx/)
   write(routes + 'quota.test.tsx')
-  write(routes + 'privacy.tsx')
-  write(routes + 'privacy.test.tsx')
-  assert.match(preview(), /高风险.*privacy.tsx/)
+  write(routes + 'LogPrivacyAnalysis.tsx')
+  write(routes + 'LogPrivacyAnalysis.test.tsx')
+  assert.match(preview(), /高风险.*LogPrivacyAnalysis.tsx/)
 })
 
 test('a shared API with sibling tests still runs CI; protected services add targeted race first', t => {
