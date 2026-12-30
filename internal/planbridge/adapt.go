@@ -591,6 +591,27 @@ func (u ResponseTokenUsage) HasCacheCounters() bool {
 	return d != nil && (d.CachedTokens != nil || d.CacheWriteTokens != nil || d.CacheWriteTokensDetails != nil)
 }
 
+func (u *ResponseTokenUsage) MergeCacheCounters(update ResponseTokenUsage) {
+	next := update.InputTokensDetails
+	if next == nil {
+		return
+	}
+	if u.InputTokensDetails == nil {
+		u.InputTokensDetails = &responseInputTokenDetails{}
+	}
+	d := u.InputTokensDetails
+	d.CachedTokens = cmp.Or(next.CachedTokens, d.CachedTokens)
+	d.CacheWriteTokens = cmp.Or(next.CacheWriteTokens, d.CacheWriteTokens)
+	if ttl := next.CacheWriteTokensDetails; ttl != nil {
+		if d.CacheWriteTokensDetails == nil {
+			d.CacheWriteTokensDetails = &CacheWriteTokensDetails{}
+		}
+		prev := d.CacheWriteTokensDetails
+		prev.TTL30mTokens = cmp.Or(ttl.TTL30mTokens, prev.TTL30mTokens)
+		prev.TTL12hTokens = cmp.Or(ttl.TTL12hTokens, prev.TTL12hTokens)
+	}
+}
+
 func decodeUsage(raw json.RawMessage) *responseUsage {
 	var usage responseUsage
 	if !rawPresent(raw) || json.Unmarshal(raw, &usage) != nil {

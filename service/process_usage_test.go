@@ -209,6 +209,34 @@ func TestProcesserOpenAiResCacheSnapshots(t *testing.T) {
 	checkUsage(t, ProcesserOpenAiRes, cached+totals, true, wantResponsesUsage(11, 8))
 }
 
+func TestProcesserOpenAiResPartialCacheSnapshots(t *testing.T) {
+	const initial = `data: {"response":{"usage":{"input_tokens":20,"output_tokens":8,"total_tokens":28,"input_tokens_details":{"cached_tokens":7,"cache_write_tokens":5,"cache_write_tokens_details":{"ttl_30m_tokens":3,"ttl_12h_tokens":2}}}}}` + "\n\n"
+	frame := func(details string) string {
+		return `data: {"usage":{"input_tokens_details":` + details + `}}` + "\n\n"
+	}
+	for _, tc := range []struct {
+		name, updates            string
+		read, write, short, long int64
+	}{
+		{"write only", frame(`{"cache_write_tokens":5}`), 7, 5, 3, 2},
+		{"zero read", frame(`{"cached_tokens":0}`), 0, 5, 3, 2},
+		{"partial TTLs", frame(`{"cache_write_tokens":6,"cache_write_tokens_details":{"ttl_30m_tokens":6}}`) +
+			frame(`{"cache_write_tokens_details":{"ttl_12h_tokens":0}}`), 7, 6, 6, 0},
+		{"ignore null and invalid", frame(`{"cached_tokens":null,"cache_write_tokens":"bad","cache_write_tokens_details":{"ttl_30m_tokens":3,"ttl_12h_tokens":-1}}`), 7, 5, 3, 2},
+		{"multiple updates", frame(`{"cached_tokens":9}`) + frame(`{"cache_write_tokens":0}`) +
+			frame(`{"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":0}}`), 9, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := wantUsage(20, 8, tc.read)
+			want.PromptTokensDetails.CacheWriteTokens = new(tc.write)
+			want.PromptTokensDetails.CacheWriteTokensDetails = &planbridge.CacheWriteTokensDetails{
+				TTL30mTokens: new(tc.short), TTL12hTokens: new(tc.long),
+			}
+			checkUsage(t, ProcesserOpenAiRes, initial+tc.updates, true, want)
+		})
+	}
+}
+
 func TestProcesserDecisionsUsage(t *testing.T) {
 	const body = `{"answers":[{"type":"refusal"}],"usage":{"input_tokens":11,"output_tokens":8,"input_tokens_details":{"cache_write_tokens":4}}}`
 	checkUsage(t, ProcesserOpenAIDecisions, body, false, wantUsage(11, 8, 0))

@@ -141,7 +141,7 @@ type AnthropicUsage struct {
 
 type responseUsage struct {
 	raw       string
-	cacheOnly *planbridge.ResponseTokenUsage
+	cacheOnly planbridge.ResponseTokenUsage
 	anthropic AnthropicUsage
 }
 
@@ -199,7 +199,7 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 		} else if awaitingDone && responseErr == nil {
 			responseErr = errors.New("chat stream ended before [DONE]")
 		}
-		if responseErr != nil && usage.raw == "" && usage.cacheOnly == nil {
+		if responseErr != nil && usage.raw == "" && !usage.cacheOnly.HasCacheCounters() {
 			return nil, nil, responseErr
 		}
 		output.OfStringArray = chunks.Strings()
@@ -322,11 +322,11 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 			}
 			if v.IsObject() && (v.Get("total_tokens").Exists() || v.Get(input).Exists() || v.Get(output).Exists()) {
 				u.raw = v.String()
-				u.cacheOnly = nil
+				u.cacheOnly = planbridge.ResponseTokenUsage{}
 			} else if style == consts.StyleOpenAIRes && v.Get("input_tokens_details").IsObject() {
 				var usage planbridge.ResponseTokenUsage
 				if json.Unmarshal([]byte(v.Raw), &usage) == nil && usage.HasCacheCounters() {
-					u.cacheOnly = &usage
+					u.cacheOnly.MergeCacheCounters(usage)
 				}
 			}
 		}
@@ -381,9 +381,7 @@ func (u *responseUsage) tokens(style consts.Style) (models.Usage, error) {
 		if err := decodeUsage(u.raw, &v); err != nil {
 			return tokens, err
 		}
-		if u.cacheOnly != nil {
-			v.InputTokensDetails = u.cacheOnly.InputTokensDetails
-		}
+		v.MergeCacheCounters(u.cacheOnly)
 		return subscriptionUsage(v.Aggregate()), nil
 	case consts.StyleOpenAIDecisions:
 		var v OpenAIResUsage

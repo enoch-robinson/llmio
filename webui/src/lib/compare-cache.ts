@@ -72,17 +72,22 @@ export function compareResponseInputs(left: string, right: string) {
   }
 }
 
+function isTerminalStatus(status: unknown) {
+  return status === "completed" || status === "incomplete" || status === "failed"
+}
+
 function terminalUsage(io: Pick<ChatIO, "OfString" | "OfStringArray">) {
   const stream = Array.isArray(io.OfStringArray) && io.OfStringArray.length > 0
   const chunks = stream ? io.OfStringArray! : [io.OfString]
   for (let i = chunks.length - 1; i >= 0; i--) {
     const chunk = obj(toChunk(chunks[i]))
     if (!chunk) continue
-    if (chunk.type === "response.completed" || chunk.type === "response.incomplete" || chunk.type === "response.failed") {
-      return obj(obj(chunk.response)?.usage ?? chunk.usage)
+    const response = obj(chunk.response)
+    const terminalEvent = chunk.type === "response.completed" || chunk.type === "response.incomplete" || chunk.type === "response.failed"
+    if (terminalEvent || (stream && chunk.type == null && isTerminalStatus(response?.status))) {
+      return obj(response?.usage ?? chunk.usage)
     }
-    if (!stream && !chunk.type && (chunk.status == null || chunk.status === "completed" ||
-      chunk.status === "incomplete" || chunk.status === "failed")) return obj(chunk.usage)
+    if (!stream && chunk.type == null && (chunk.status == null || isTerminalStatus(chunk.status))) return obj(chunk.usage)
   }
 }
 

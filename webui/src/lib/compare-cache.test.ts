@@ -80,6 +80,27 @@ describe("已保存的 Responses 终态计数", () => {
     expect(terminalCacheCounts({ OfStringArray: [end, partial] })).toEqual({ read: null, write: 0 })
   })
 
+  it.each(["completed", "incomplete", "failed"])("事件名只在 SSE event 行时，按 response.status=%s 识别终态", status => {
+    const end = JSON.stringify({ response: { status, usage } })
+    const topLevel = JSON.stringify({ response: { status }, usage })
+    for (const frame of [end, topLevel]) {
+      expect(terminalCacheCounts({ OfStringArray: [created, frame, "[DONE]"] })).toEqual({ read: 0, write: 12 })
+    }
+    const missing = JSON.stringify({ response: { status } })
+    expect(terminalCacheCounts({ OfStringArray: [end, missing] })).toEqual({ read: null, write: null })
+  })
+
+  it("不将中间帧、显式非终态事件或缺少终态标识的用量当作终态", () => {
+    const frames = [
+      { response: { status: "in_progress", usage } },
+      { type: "response.created", response: { status: "completed", usage } },
+      { response: { usage } },
+      { status: "completed", usage },
+    ]
+    expect(terminalCacheCounts({ OfStringArray: frames.map(frame => JSON.stringify(frame)) }))
+      .toEqual({ read: null, write: null })
+  })
+
   it("与网关保持一致：优先读 response.usage，缺失时读取同一终态的顶层 usage", () => {
     const end = { type: "response.completed", response: { status: "completed" }, usage }
     expect(terminalCacheCounts({ OfStringArray: [JSON.stringify(end)] })).toEqual({ read: 0, write: 12 })
