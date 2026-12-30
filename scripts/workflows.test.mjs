@@ -75,7 +75,7 @@ test('PR, push and manual checks stay independent and run workflow validation be
 test('push CI runs on all branches and excludes only stable release tags', () => {
   assert.deepEqual(ci.on.push, {
     branches: ['**'],
-    'tags-ignore': ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-enoch.[0-9]+'],
+    'tags-ignore': ['v[0-9]+.[0-9]+.[0-9]+'],
   }, 'Tag filters require explicit branch coverage, including main and nested work branches')
 })
 
@@ -100,12 +100,16 @@ test('only preflight-gated jobs may publish', () => {
   assert.equal(workflows['auth-helpers.yml'].jobs.preflight.if, "github.ref == 'refs/heads/main'")
 })
 
+test('GitHub Releases distinguish candidates from stable versions', () => {
+  assert.equal(yaml('.goreleaser.yml').release.prerelease, 'auto')
+})
+
 test('GHCR only promotes stable tags after verifying the built digest', t => {
   const dir = mkdtempSync(join(tmpdir(), 'image-tags-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { steps } = workflows['cicd.yml'].jobs['build-image']
   const source = steps.find(step => step.id === 'source')
-  for (const [tag, stable] of [['v1.2.3', true], ['v1.2.3-enoch.4', true], ['v1.2.3-rc.1', false]]) {
+  for (const [tag, stable] of [['v1.0.0', true], ['v1.2.3-enoch.4', false], ['v1.2.3-rc.1', false]]) {
     const result = spawnSync('/bin/bash', ['-c', source.run], {
       encoding: 'utf8', timeout: 2000,
       env: { PATH: '/nonexistent', GITHUB_REPOSITORY: 'enoch-robinson/llmio', GITHUB_SHA: 'abc',
@@ -129,6 +133,10 @@ const mock = `gh() {
 const main = { GITHUB_REF: 'refs/heads/main', GITHUB_REF_NAME: 'main', GITHUB_EVENT_NAME: 'workflow_dispatch' }
 for (const [scenario, overrides, allowed] of [
   ['tested tag', {}, true], ['manual main', main, true], ['manual tag', { GITHUB_EVENT_NAME: 'workflow_dispatch' }, true],
+  ['first independent release', { GITHUB_REF_NAME: 'v1.0.0' }, true],
+  ['candidate', { GITHUB_REF_NAME: 'v10.20.30-rc.12' }, true],
+  ...['v0.10.4-enoch.13', 'v1.0.0-enoch.1', 'v0.11.0', 'v01.0.0', 'v1.02.0', 'v1.0.03',
+    'v1.0.0-rc.0', 'v1.0.0-rc.01', 'v1.0.0-beta.1'].map(tag => [`reject ${tag}`, { GITHUB_REF_NAME: tag }, false]),
   ['foreign repository', { GITHUB_REPOSITORY: 'other/repo' }, false], ['deleted tag', { DELETED: 'true' }, false],
   ['invalid version', { GITHUB_REF_NAME: 'v1.x.3' }, false], ['branch', { GITHUB_REF: 'refs/heads/topic' }, false],
   ['superseded commit', { MAIN: 'def' }, false], ['no push run', { RESULT: '' }, false],

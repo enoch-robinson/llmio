@@ -1,6 +1,6 @@
 # 按任务找代码
 
-[首次调用](../wiki/Getting-Started.md) · [本地开发](../wiki/Development.md) · [管理台](../webui/README.md) · [检查范围](commit-check.md) · [分支与发布](fork-maintenance.md)
+[首次调用](../wiki/Getting-Started.md) · [本地开发](../wiki/Development.md) · [管理台](../webui/README.md) · [检查范围](commit-check.md) · [分支与发布](fork-maintenance.md) · [应用版本规则](fork-maintenance.md#应用版本规则)
 
 涉及换路、协议互转或响应交接时，先看[网关与协议转换的职责边界](gateway-boundaries.md)。
 
