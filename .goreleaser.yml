@@ -2,6 +2,9 @@ version: 2
 
 project_name: llmio
 
+release:
+  prerelease: auto
+
 # Keep helpers/ next to the server executable when extracting a release.
 before:
   hooks:

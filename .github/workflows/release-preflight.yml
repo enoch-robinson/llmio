@@ -23,7 +23,10 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/main) test "$GITHUB_EVENT_NAME" = workflow_dispatch ;;
             refs/tags/*)
-              [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9_.-]+)?$ && ${#GITHUB_REF_NAME} -le 128 ]] ;;
+              version='^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+              [[ $GITHUB_REF_NAME =~ $version && ${#GITHUB_REF_NAME} -le 128 ]] || {
+                echo '::error::Expected vX.Y.Z or vX.Y.Z-rc.N (X and N start at 1)'; exit 1;
+              } ;;
             *) echo '::error::Select main or a version tag'; exit 1 ;;
           esac
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA" || {
