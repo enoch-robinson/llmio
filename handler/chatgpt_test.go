@@ -605,6 +605,33 @@ func TestChatGPTGateway(t *testing.T) {
 			}
 		}
 	}
+	previousID := lastSubscriptionLog().ID
+	for _, tc := range []struct {
+		details string
+		cached  int64
+		missing bool
+	}{
+		{`,"input_tokens_details":{"cached_tokens":0}`, 0, false},
+		{`,"input_tokens_details":{"cached_tokens":7}`, 7, false},
+		{"", 0, true},
+	} {
+		failure = `data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":2,"total_tokens":13` + tc.details + `}}}` + "\n\n"
+		w := request("POST", "/v1/responses", "device", input)
+		if w.Code != 200 || w.Body.String() != failure {
+			t.Fatalf("implicit Responses stream changed: HTTP %d body=%q", w.Code, w.Body.String())
+		}
+		row := lastSubscriptionLog()
+		d := row.PromptTokensDetails.CacheDiagnostic
+		if row.ID <= previousID || row.Status != consts.StatusSuccess || row.UpstreamStyle != consts.StyleChatGPT ||
+			d == nil || d.SessionPolicy != "passthrough" || d.SessionHeaderApplied || d.CacheMode != "implicit" {
+			t.Fatalf("implicit Responses log: id=%d status=%s upstream=%s diagnostic=%+v", row.ID, row.Status, row.UpstreamStyle, d)
+		}
+		previousID = row.ID
+		if row.PromptTokens != 11 || row.CompletionTokens != 2 || row.TotalTokens != 13 ||
+			row.PromptTokensDetails.CachedTokens != tc.cached || row.PromptTokensDetails.CacheUnreported != tc.missing {
+			t.Errorf("implicit Responses upstream=%s usage=%+v", tc.details, row.Usage)
+		}
+	}
 	// The subscription can report total usage without saying whether any
 	// input was cached. Check the serialized log, not just the client stream.
 	checkCache = true

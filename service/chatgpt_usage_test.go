@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -53,6 +54,7 @@ func TestChatGPTUsage(t *testing.T) {
 	}
 	for _, name := range []string{"z", "j", "i", "h", "g", "f"} {
 		item := row(time.Minute, 2)
+		item.PromptTokensDetails.CachedTokens = 2
 		item.ProviderModel = name
 		requireNoError(t, db.Create(&item).Error)
 	}
@@ -64,6 +66,54 @@ func TestChatGPTUsage(t *testing.T) {
 	cancel()
 	if _, err := ChatGPTUsage(ctx, now.Add(-h), now); err == nil {
 		t.Fatal("interrupted query reported as a valid empty window")
+	}
+}
+
+func TestChatGPTUsageCacheMetering(t *testing.T) {
+	db := setupChatGPTSetupDB(t)
+	requireNoError(t, db.AutoMigrate(&models.ChatLog{}))
+	now := time.Date(2026, 1, 15, 12, 30, 0, 0, time.UTC)
+	add := func(age time.Duration, status string, input int64, details any) {
+		t.Helper()
+		row := models.ChatLog{
+			CreatedAt: now.Add(-age), UpstreamStyle: consts.StyleChatGPT, ProviderModel: "a", Status: status,
+			Usage: models.Usage{PromptTokens: input, CompletionTokens: 1},
+		}
+		requireNoError(t, db.Create(&row).Error)
+		requireNoError(t, db.Model(&row).UpdateColumn("prompt_tokens_details", details).Error)
+	}
+	for _, details := range []any{
+		nil, `null`, `{}`, `{`, `{"cached_tokens":null}`, `{"cached_tokens":"0"}`,
+		`{"cache_write_tokens":3}`, `{"cached_tokens":0,"cache_unreported":true}`,
+		`{"cached_tokens":3,"cache_unreported":true}`, `{"cached_tokens":-1}`, `{"cached_tokens":11}`,
+		`{"cached_tokens":0,"cache_unreported":null}`, `{"cached_tokens":0,"cache_unreported":"false"}`,
+	} {
+		add(time.Hour, consts.StatusSuccess, 10, details)
+	}
+	add(time.Hour, consts.StatusSuccess, 0, `{"cached_tokens":1}`)
+	add(6*time.Hour, consts.StatusSuccess, 30, `{"cached_tokens":0}`)
+	add(7*time.Hour, consts.StatusError, 60, `{"cached_tokens":25,"cache_unreported":false}`)
+
+	periods, err := ChatGPTUsage(t.Context(), now.Add(-24*time.Hour), now)
+	requireNoError(t, err)
+	if len(periods) != 2 {
+		t.Fatalf("periods=%+v", periods)
+	}
+	for i, want := range []struct{ input, reported, metered, cached int64 }{
+		{130, 14, 0, 0},
+		{220, 16, 90, 25},
+	} {
+		p := periods[i]
+		data, err := json.Marshal(p)
+		requireNoError(t, err)
+		var wire struct {
+			CacheReportedInput *int64 `json:"cache_reported_input"`
+		}
+		requireNoError(t, json.Unmarshal(data, &wire))
+		if wire.CacheReportedInput == nil || *wire.CacheReportedInput != want.metered || p.Cached != want.cached ||
+			p.Input != want.input || p.Reported != want.reported || p.Output != want.reported {
+			t.Errorf("unexpected cache metering: %s", data)
+		}
 	}
 }
 

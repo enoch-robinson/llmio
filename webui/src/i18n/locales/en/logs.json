@@ -61,6 +61,7 @@
     "affinity": "Affinity",
     "keyPresent": "Cache key present",
     "upstreamKeyPresent": "Upstream cache key present",
+    "keyChanged": "Cache key changed on this hop",
     "headerApplied": "Session header applied",
     "mode": "Cache mode",
     "implicit": "Implicit",

@@ -119,6 +119,18 @@ describe("对比页 · 加载", () => {
 })
 
 describe("对比页 · 有数据", () => {
+  it("命中率只将明确上报的零读取显示为 0%", async () => {
+    mocked.getLogById
+      .mockResolvedValueOnce(log({ prompt_tokens_details: { cache_unreported: true, cached_tokens: 0 } }))
+      .mockResolvedValueOnce(log({ prompt_tokens_details: undefined }))
+      .mockResolvedValueOnce(log({ prompt_tokens_details: { cached_tokens: 1001 } }))
+      .mockResolvedValueOnce(log({ prompt_tokens_details: { cached_tokens: 0 } }))
+    renderPage("1,2,3,4")
+
+    await screen.findByRole("table")
+    expect(screen.getAllByRole("cell", { name: "0%" })).toHaveLength(1)
+    expect(screen.getAllByRole("cell", { name: "—" })).toHaveLength(3)
+  })
   async function expectNoPrefixConclusion() {
     expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
     expect(screen.queryByText("公共前缀条目数")).not.toBeInTheDocument()
@@ -176,6 +188,79 @@ describe("对比页 · 有数据", () => {
     expect(screen.getByText("请求对比（1 条）")).toBeInTheDocument()
     expect(mocked.getLogById).toHaveBeenCalledTimes(1)
     expect(mocked.getChatIO).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("对比页 · Responses 缓存连续性", () => {
+  beforeEach(() => {
+    mocked.getLogById.mockImplementation(async id => {
+      const diagnostic = {
+        session_policy: "passthrough", key_present: true, upstream_key_present: true, key_changed: id === 2,
+        session_header_applied: false, cache_mode: "implicit", explicit_breakpoints: 0,
+      } as const
+      return log({ ID: id, Style: "openai-res", prompt_tokens_details: {
+        cached_tokens: 0, cache_unreported: id === 1, cache_write_tokens: 9, cache_diagnostic: diagnostic,
+      } })
+    })
+    mocked.getChatIO.mockImplementation(async id => io({
+      LogId: id, Style: "openai-res",
+      Input: JSON.stringify({
+        prompt_cache_key: "PRIVATE_KEY", instructions: "PRIVATE_INSTRUCTIONS",
+        tools: [{ type: "function", name: "PRIVATE_TOOL" }],
+        input: Array.from({ length: id }, () => ({ role: "developer", content: "PRIVATE_INPUT" })),
+      }),
+      OfStringArray: [JSON.stringify({ type: "response.completed", response: {
+        output: "PRIVATE_OUTPUT", usage: { input_tokens_details: { cached_tokens: 0, cache_write_tokens: 7 } },
+      } })],
+    }))
+  })
+
+  it("按选择顺序对照两条记录，复用 IO，页面和复制结果均不含原文", async () => {
+    const user = userEvent.setup()
+    const { container } = renderPage("1,2")
+    await screen.findByRole("table")
+    expect(screen.getByText("Responses 缓存连续性")).toBeInTheDocument()
+    expect(screen.getByText(/#1 → #2/)).toBeInTheDocument()
+    expect(screen.getByText(/仅追加.*公共前缀 1 项/)).toBeInTheDocument()
+    expect(screen.getByText("入站缓存键").parentElement).toHaveTextContent("相同")
+    expect(screen.getByText("开发者指令").parentElement).toHaveTextContent("不同")
+    expect(screen.getByText("本跳缓存键变化：是")).toBeInTheDocument()
+    expect(screen.getByText("本跳缓存键变化：否")).toBeInTheDocument()
+    expect(screen.getByText("读取：响应终态 0 · 日志 未知")).toBeInTheDocument()
+    expect(screen.getByText("读取：响应终态 0 · 日志 0")).toBeInTheDocument()
+    expect(screen.getAllByText("写入：响应终态 7 · 日志 9")).toHaveLength(2)
+    expect(container.innerHTML).not.toContain("PRIVATE_")
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    expect(mocked.copyToClipboard.mock.calls[0][0]).not.toContain("PRIVATE_")
+    expect(mocked.getChatIO.mock.calls).toEqual([[1], [2]])
+    expect(mocked.getLogById.mock.calls).toEqual([[1], [2]])
+  })
+
+  it("重载立即撤下旧结论，缺失 IO 时保留另一条计数且不展示错误原文", async () => {
+    const user = userEvent.setup()
+    renderPage("2,1")
+    await screen.findByRole("table")
+    expect(screen.getByText(/第 2 项首次不同.*公共前缀 1 项/)).toBeInTheDocument()
+    const pending = deferNextInAct(mocked.getChatIO)
+    await user.click(screen.getByRole("button", { name: "重新加载" }))
+    expect(screen.queryByText(/第 2 项首次不同/)).not.toBeInTheDocument()
+    await pending.reject(new Error("PRIVATE_ERROR"))
+    expect(await screen.findByText(/无法比较入站请求/)).toBeInTheDocument()
+    expect(screen.queryByText(/PRIVATE_ERROR/)).not.toBeInTheDocument()
+    expect(screen.getByText("读取：响应终态 0 · 日志 未知")).toBeInTheDocument()
+  })
+
+  it("不把只有上游协议是 Responses 的请求当作入站 Responses", async () => {
+    mocked.getLogById.mockResolvedValueOnce(log({ Style: "openai", upstream_style: "openai-res" }))
+    renderPage("1,2")
+    await screen.findByRole("table")
+    expect(screen.queryByText("Responses 缓存连续性")).not.toBeInTheDocument()
+  })
+
+  it("不从三条记录自动配对", async () => {
+    renderPage("1,2,3")
+    await screen.findByRole("table")
+    expect(screen.queryByText("Responses 缓存连续性")).not.toBeInTheDocument()
   })
 })
 

@@ -15,6 +15,36 @@ import (
 	"github.com/atopos31/llmio/models"
 )
 
+func TestCacheKeyChangeDiagnostic(t *testing.T) {
+	const original = `{"prompt_cache_key":"private-original"}`
+	const changed = `{"prompt_cache_key":"private-replacement"}`
+	for _, tc := range []struct {
+		name, before, after, want string
+	}{
+		{"same", original, original, "false"},
+		{"override", original, changed, "true"},
+		{"added", `{}`, original, "true"},
+		{"removed", original, `{"prompt_cache_key":null}`, "true"},
+		{"absent", `{}`, `{}`, ""},
+		{"invalid", original, `{"prompt_cache_key":42}`, ""},
+	} {
+		for _, policy := range []string{"passthrough", "affinity"} {
+			t.Run(policy+"/"+tc.name, func(t *testing.T) {
+				var d models.CacheDiagnostic
+				ctx := WithCacheOptions(t.Context(), []byte(tc.before), []byte(tc.after), policy, func(got models.CacheDiagnostic) { d = got })
+				new(boundTransport).applyCacheOptions(httptest.NewRequestWithContext(ctx, "POST", "/", nil))
+				raw, err := json.Marshal(d)
+				checkErr(t, err)
+				var fields map[string]json.RawMessage
+				checkErr(t, json.Unmarshal(raw, &fields))
+				if got := string(fields["key_changed"]); got != tc.want || strings.Contains(string(raw), "private-") {
+					t.Fatalf("key_changed = %q, want %q, or diagnostic contains a key", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestCacheAffinity(t *testing.T) {
 	const client = `{"prompt_cache_key":"ses_example"}`
 	const prepared = `{"prompt_cache_key":"ses_example","input":[{"type":"function_call_output","output":[{"prompt_cache_breakpoint":{"mode":"explicit"}}]},{"content":[{"text":"prompt_cache_breakpoint"}]}]}`

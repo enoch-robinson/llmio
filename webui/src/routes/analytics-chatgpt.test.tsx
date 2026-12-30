@@ -75,17 +75,60 @@ describe("ChatGPT 网关用量页", () => {
     expect(screen.getByText("ChatGPT 网关用量")).toBeInTheDocument()
   })
 
-  it("展示总 Token、输入输出、缓存占比、已记录/请求与数据时间", async () => {
-    renderPage()
+  it("按输入 Token 计算覆盖率，区分已计量输入的命中率和全部输入的读取占比", async () => {
+    renderPage([period({ cache_reported_input: 400 })])
 
     expect(await screen.findByText("用量概览")).toBeInTheDocument()
     expect(stat("总 Token")).toHaveTextContent("1,500")
     expect(stat("输入")).toHaveTextContent("1,000")
     expect(stat("输出")).toHaveTextContent("500")
+    expect(stat("计量覆盖率")).toHaveTextContent("40.0%")
+    expect(stat("计量覆盖率")).toHaveTextContent("已计量输入 400 / 全部输入 1,000")
+    expect(stat("缓存命中率")).toHaveTextContent("62.5%")
+    expect(stat("缓存命中率")).toHaveTextContent("读取 250 / 已计量输入 400")
     expect(stat("输入缓存占比")).toHaveTextContent("25.0%")
-    expect(stat("输入缓存占比")).toHaveTextContent("缓存 250 / 输入 1,000")
+    expect(stat("输入缓存占比")).toHaveTextContent("读取 250 / 全部输入 1,000")
     expect(stat("已记录 / 请求")).toHaveTextContent("8 / 10")
     expect(screen.getByText(/\d.* – .*\d/)).toBeInTheDocument()
+  })
+
+  it("有输入但缓存读取全部未上报时，只有计量覆盖率为零", async () => {
+    renderPage([period({ cache_reported_input: 0, cached: 0 })])
+    await screen.findByText("用量概览")
+
+    expect(stat("输入缓存占比")).toHaveTextContent("—")
+    expect(stat("缓存命中率")).toHaveTextContent("—")
+    expect(stat("计量覆盖率")).toHaveTextContent("0.0%")
+    expect(screen.getByText(/没有有效的缓存读取上报/)).toBeInTheDocument()
+  })
+
+  it("明确上报零读取时显示零命中，只有输出时没有分母", async () => {
+    const user = userEvent.setup()
+    renderPage([
+      period({ cache_reported_input: 1000, cached: 0 }),
+      period({ hours: 168, input: 0, cache_reported_input: 0, cached: 0 }),
+    ])
+    await screen.findByText("用量概览")
+    expect(stat("计量覆盖率")).toHaveTextContent("100.0%")
+    expect(stat("缓存命中率")).toHaveTextContent("0.0%")
+    expect(stat("输入缓存占比")).toHaveTextContent("0.0%")
+
+    await user.click(screen.getByRole("radio", { name: "近 7 天" }))
+    expect(stat("计量覆盖率")).toHaveTextContent("—")
+    expect(stat("缓存命中率")).toHaveTextContent("—")
+    expect(stat("输入缓存占比")).toHaveTextContent("—")
+  })
+
+  it.each([
+    [250, "25.0%"],
+    [0, "—"],
+  ] as const)("旧接口读取为 %i 时不推算覆盖率或命中率", async (cached, share) => {
+    renderPage([period({ cached })])
+    await screen.findByText("用量概览")
+    expect(stat("计量覆盖率")).toHaveTextContent("—")
+    expect(stat("缓存命中率")).toHaveTextContent("—")
+    expect(stat("输入缓存占比")).toHaveTextContent(share)
+    expect(screen.getByText(/旧版接口/)).toBeInTheDocument()
   })
 
   it("切换 7 天沿用同一组读数", async () => {
@@ -116,6 +159,8 @@ describe("ChatGPT 网关用量页", () => {
     expect(stat("总 Token")).toHaveTextContent("—")
     expect(stat("输入")).toHaveTextContent("—")
     expect(stat("输出")).toHaveTextContent("—")
+    expect(stat("计量覆盖率")).toHaveTextContent("—")
+    expect(stat("缓存命中率")).toHaveTextContent("—")
     expect(stat("输入缓存占比")).toHaveTextContent("—")
     expect(stat("已记录 / 请求")).toHaveTextContent("0 / 10")
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/models"
 	"github.com/tidwall/gjson"
 )
@@ -107,6 +108,10 @@ func ProcesserOpenAiRes(ctx context.Context, pr io.Reader, stream bool, start ti
 	return processResponse(consts.StyleOpenAIRes, pr, stream, start, keepOutput)
 }
 
+func ProcesserOpenAIDecisions(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {
+	return processResponse(consts.StyleOpenAIDecisions, pr, stream, start, keepOutput)
+}
+
 func ProcesserAnthropic(ctx context.Context, pr io.Reader, stream bool, start time.Time, keepOutput bool) (*models.ChatLog, *models.OutputUnion, error) {
 	return processResponse(consts.StyleAnthropic, pr, stream, start, keepOutput)
 }
@@ -136,6 +141,7 @@ type AnthropicUsage struct {
 
 type responseUsage struct {
 	raw       string
+	cacheOnly *planbridge.ResponseTokenUsage
 	anthropic AnthropicUsage
 }
 
@@ -193,7 +199,7 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 		} else if awaitingDone && responseErr == nil {
 			responseErr = errors.New("chat stream ended before [DONE]")
 		}
-		if responseErr != nil && usage.raw == "" {
+		if responseErr != nil && usage.raw == "" && usage.cacheOnly == nil {
 			return nil, nil, responseErr
 		}
 		output.OfStringArray = chunks.Strings()
@@ -316,6 +322,12 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 			}
 			if v.IsObject() && (v.Get("total_tokens").Exists() || v.Get(input).Exists() || v.Get(output).Exists()) {
 				u.raw = v.String()
+				u.cacheOnly = nil
+			} else if style == consts.StyleOpenAIRes && v.Get("input_tokens_details").IsObject() {
+				var usage planbridge.ResponseTokenUsage
+				if json.Unmarshal([]byte(v.Raw), &usage) == nil && usage.HasCacheCounters() {
+					u.cacheOnly = &usage
+				}
 			}
 		}
 		if style == consts.StyleOpenAIRes {
@@ -365,6 +377,15 @@ func (u *responseUsage) tokens(style consts.Style) (models.Usage, error) {
 	var tokens models.Usage
 	switch style {
 	case consts.StyleOpenAIRes:
+		var v planbridge.ResponseTokenUsage
+		if err := decodeUsage(u.raw, &v); err != nil {
+			return tokens, err
+		}
+		if u.cacheOnly != nil {
+			v.InputTokensDetails = u.cacheOnly.InputTokensDetails
+		}
+		return subscriptionUsage(v.Aggregate()), nil
+	case consts.StyleOpenAIDecisions:
 		var v OpenAIResUsage
 		if err := decodeUsage(u.raw, &v); err != nil {
 			return tokens, err

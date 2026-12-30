@@ -12,7 +12,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { getChatIO, getLogById, type ChatIO, type ChatLog } from "@/lib/api"
 import {
   MAX_COMPARE,
-  cacheHitRate,
   commonPrefixEntries,
   describePrefix,
   divergenceOf,
@@ -27,9 +26,10 @@ import {
   renderCompareDiagnosticMarkdown,
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
+import { cacheRate } from "@/lib/logs-columns"
 import { useKeyedResource } from "@/lib/use-resource"
 import { copyToClipboard } from "@/lib/utils"
-
+import { ResponseCacheComparison } from "./compare-cache"
 
 type Item = {
   id: number
@@ -84,6 +84,8 @@ export default function ComparePage() {
   }, [raw])
 
   const { data: items = EMPTY_ITEMS, loading, retry } = useKeyedResource(loadItems, ids.length ? ids : undefined)
+
+  const responsePair = items.length === 2 && items.every(item => (item.log?.Style || item.io?.Style) === "openai-res")
 
   // 只对有内容的请求做前缀分析：一条没记录 IO 的请求会把前缀误算成 0
   const { enoughToCompare, missingCount, prefixEntries, rows } = useMemo(() => {
@@ -163,45 +165,46 @@ export default function ComparePage() {
         </div>
       ) : (
         <PageContent className="space-y-3">
-          {missingCount > 0 && (
+          {!responsePair && missingCount > 0 && (
             <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 px-3 py-1.5 text-sm">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
               <span>{t("partial", { missing: missingCount, total: items.length })}</span>
             </div>
           )}
 
-          {/* 头条结论：缓存前缀到底有多长、由什么构成 */}
+          {responsePair ? (
+            <ResponseCacheComparison first={items[0]} second={items[1]} />
+          ) : (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm font-medium">{t("prefix.title")}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {!enoughToCompare ? (
+                  <p className="text-sm text-muted-foreground">{t("prefix.insufficient")}</p>
+                ) : prefixLen === 0 ? (
+                  <p className="text-sm text-muted-foreground">{t("prefix.none")}</p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1">
+                      <div>
+                        <span className="text-xs text-muted-foreground">{t("prefix.length")}</span>
+                        <div className="text-2xl font-semibold">{prefixLen}</div>
+                      </div>
+                      <div className="text-sm text-muted-foreground">
+                        {t("prefix.composition", describePrefix(prefixEntries))}
+                      </div>
+                    </div>
+                    <EntryList entries={prefixEntries} max={8} />
+                    <p className="text-[11px] text-muted-foreground">{t("prefix.note")}</p>
+                  </>
+                )}
+              </CardContent>
+            </Card>
+          )}
           <Card>
             <CardHeader>
-              <CardTitle className="text-sm font-medium">{t("prefix.title")}</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {!enoughToCompare ? (
-                <p className="text-sm text-muted-foreground">{t("prefix.insufficient")}</p>
-              ) : prefixLen === 0 ? (
-                <p className="text-sm text-muted-foreground">{t("prefix.none")}</p>
-              ) : (
-                <>
-                  <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1">
-                    <div>
-                      <span className="text-xs text-muted-foreground">{t("prefix.length")}</span>
-                      <div className="text-2xl font-semibold">{prefixLen}</div>
-                    </div>
-                    <div className="text-sm text-muted-foreground">
-                      {t("prefix.composition", describePrefix(prefixEntries))}
-                    </div>
-                  </div>
-                  <EntryList entries={prefixEntries} max={8} />
-                  <p className="text-[11px] text-muted-foreground">{t("prefix.note")}</p>
-                </>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* 每条请求的分叉点 + 缓存命中率 */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm font-medium">{t("diverge.title")}</CardTitle>
+              <CardTitle className="text-sm font-medium">{t(responsePair ? "continuity.overview" : "diverge.title")}</CardTitle>
             </CardHeader>
             <CardContent className="overflow-x-auto">
               <table className="w-full min-w-[860px] text-sm">
@@ -210,7 +213,7 @@ export default function ComparePage() {
                     <th className="py-1.5 pr-3 font-normal">{t("table.id")}</th>
                     <th className="py-1.5 pr-3 font-normal">{t("table.status")}</th>
                     <th className="py-1.5 pr-3 font-normal">{t("table.model")}</th>
-                    <th className="py-1.5 pr-3 font-normal">{t("table.diverge")}</th>
+                    {!responsePair && <th className="py-1.5 pr-3 font-normal">{t("table.diverge")}</th>}
                     <th className="py-1.5 pr-3 font-normal">{t("table.cache")}</th>
                     <th className="py-1.5 pr-3 text-right font-normal">{t("table.tokens")}</th>
                     <th className="py-1.5 pr-3 text-right font-normal">{t("table.tps")}</th>
@@ -219,8 +222,7 @@ export default function ComparePage() {
                 </thead>
                 <tbody>
                   {rows.map(({ item, divergence: d }) => {
-                    const rate =
-                      item.log && cacheHitRate(item.log.prompt_tokens ?? 0, item.log.prompt_tokens_details?.cached_tokens ?? 0)
+                    const rate = item.log && cacheRate(item.log)
                     return (
                       <tr key={item.id} className="border-b border-border/60 last:border-0">
                         <td className="reading py-1.5 pr-3 text-xs">
@@ -241,7 +243,7 @@ export default function ComparePage() {
                         <td className="max-w-[140px] truncate py-1.5 pr-3 text-xs" title={item.log?.Name}>
                           {item.log?.Name ?? "-"}
                         </td>
-                        <td className="py-1.5 pr-3 text-xs">
+                        {!responsePair && <td className="py-1.5 pr-3 text-xs">
                           {item.error ? (
                             <span className="text-status-critical-ink">{t("table.load_failed")}</span>
                           ) : !enoughToCompare || d.total === 0 ? (
@@ -259,7 +261,7 @@ export default function ComparePage() {
                               )}
                             </span>
                           )}
-                        </td>
+                        </td>}
                         <td className="reading py-1.5 pr-3 text-xs">
                           {rate === null ? (
                             <span className="text-muted-foreground">—</span>
@@ -284,17 +286,18 @@ export default function ComparePage() {
             </CardContent>
           </Card>
 
-          {/* 逐条列出分叉之后的条目，方便直接看出差在哪 */}
-          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-            {rows.map(({ item, divergence }) => (
-              <DivergenceCard
-                key={item.id}
-                item={item}
-                divergence={divergence}
-                comparable={enoughToCompare}
-              />
-            ))}
-          </div>
+          {!responsePair && (
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              {rows.map(({ item, divergence }) => (
+                <DivergenceCard
+                  key={item.id}
+                  item={item}
+                  divergence={divergence}
+                  comparable={enoughToCompare}
+                />
+              ))}
+            </div>
+          )}
         </PageContent>
       )}
     </PageContainer>

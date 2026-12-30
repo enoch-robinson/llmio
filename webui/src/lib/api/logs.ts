@@ -54,6 +54,7 @@ export interface PromptTokensDetails {
     session_policy: "passthrough" | "affinity";
     key_present: boolean;
     upstream_key_present: boolean;
+    key_changed?: boolean;
     session_header_applied: boolean;
     cache_mode: "implicit" | "explicit" | "unknown";
     explicit_breakpoints: number;

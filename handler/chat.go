@@ -173,7 +173,7 @@ func ResponsesHandler(c *gin.Context) {
 }
 
 func DecisionsHandler(c *gin.Context) {
-	chatHandler(c, service.BeforerOpenAIDecisions, service.ProcesserOpenAiRes, consts.StyleOpenAIDecisions)
+	chatHandler(c, service.BeforerOpenAIDecisions, service.ProcesserOpenAIDecisions, consts.StyleOpenAIDecisions)
 }
 
 func Messages(c *gin.Context) {

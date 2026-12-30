@@ -28,18 +28,18 @@ func TestProcesserOpenAiResStreamDataOnlyUsageAndFailures(t *testing.T) {
 		name, prefix, payload string
 		want                  models.Usage
 	}{
-		{"data_only_completed_usage", "", completed, wantUsage(9, 3, 0)},
-		{"data_only_completed_total_fallback", "", `{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":11,"output_tokens":8}}}`, wantUsage(11, 8, 0)},
-		{"event_incomplete_usage", "event: response.incomplete\n", incomplete, wantUsage(4, 2, 0)},
-		{"data_only_incomplete_usage", "", incomplete, wantUsage(4, 2, 0)},
-		{"normal_stream_not_misjudged", normal, completed, wantUsage(9, 3, 0)},
+		{"data_only_completed_usage", "", completed, wantResponsesUsage(9, 3)},
+		{"data_only_completed_total_fallback", "", `{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":11,"output_tokens":8}}}`, wantResponsesUsage(11, 8)},
+		{"event_incomplete_usage", "event: response.incomplete\n", incomplete, wantResponsesUsage(4, 2)},
+		{"data_only_incomplete_usage", "", incomplete, wantResponsesUsage(4, 2)},
+		{"normal_stream_not_misjudged", normal, completed, wantResponsesUsage(9, 3)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkUsage(t, ProcesserOpenAiRes, tc.prefix+"data: "+tc.payload+"\n\n", true, tc.want)
 		})
 	}
 	for _, prefix := range []string{"event: response.failed\n", ""} {
-		checkFailedStream(t, ProcesserOpenAiRes, prefix+"data: "+failed+"\n\n", wantUsage(5, 2, 0), failed)
+		checkFailedStream(t, ProcesserOpenAiRes, prefix+"data: "+failed+"\n\n", wantResponsesUsage(5, 2), failed)
 	}
 }
 

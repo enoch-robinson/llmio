@@ -8,6 +8,35 @@
     "go_logs": "去日誌頁選擇"
   },
   "partial": "共 {{total}} 條請求，其中 {{missing}} 條缺少請求內容記錄；前綴分析只基於有內容的部分。",
+  "continuity": {
+    "title": "Responses 快取連續性",
+    "direction": "選取順序：#{{from}} → #{{to}}",
+    "scope": "僅在本機比較已儲存的傳入請求與回應終態，不代表實際送出的請求或原始網路封包。不能據此認定是同一工作階段或快取命中。",
+    "unavailable": "請求內容缺失或無法解析，無法比較傳入請求。",
+    "overview": "請求概覽",
+    "key": "傳入快取鍵",
+    "definitions": "工具定義（不計順序）",
+    "order": "工具順序",
+    "instructions": "頂層指令（instructions）",
+    "developer": "開發者指令",
+    "reasoning": "推理設定（reasoning）",
+    "same": "相同",
+    "different": "不同",
+    "absent": "兩筆皆未提供",
+    "oneMissing": "僅一筆提供",
+    "unknown": "未知",
+    "history": {
+      "same": "input 歷史相同，公共前綴 {{common}} 項",
+      "append": "input 歷史僅附加，從第 {{n}} 項開始，公共前綴 {{common}} 項",
+      "different": "input 歷史從第 {{n}} 項首次不同，公共前綴 {{common}} 項",
+      "unknown": "input 歷史缺失、格式不支援或超出比較上限，無法判斷公共前綴。"
+    },
+    "tokens": "快取 Token",
+    "read": "讀取：回應終態 {{response}} · 日誌 {{log}}",
+    "write": "寫入：回應終態 {{response}} · 日誌 {{log}}",
+    "mismatch": "計數不一致",
+    "keyChanged": "本次轉送的快取鍵有變化：{{value}}"
+  },
   "prefix": {
     "title": "快取公共前綴",
     "length": "公共前綴條目數",

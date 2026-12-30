@@ -61,6 +61,7 @@
     "affinity": "親和",
     "keyPresent": "存在快取鍵",
     "upstreamKeyPresent": "上游存在快取鍵",
+    "keyChanged": "本次轉送的快取鍵有變動",
     "headerApplied": "已套用工作階段標頭",
     "mode": "快取模式",
     "implicit": "隱式",

@@ -31,6 +31,12 @@ func WithCacheOptions(ctx context.Context, original, prepared []byte, policy str
 		UpstreamKeyPresent: key.Exists() && key.Type != gjson.Null,
 		CacheMode:          "implicit",
 	}
+	switch {
+	case clientKey.Type == gjson.String && key.Type == gjson.String:
+		d.KeyChanged = new(clientKey.Str != key.Str)
+	case !d.KeyPresent && key.Type == gjson.String, !d.UpstreamKeyPresent && clientKey.Type == gjson.String:
+		d.KeyChanged = new(true)
+	}
 	if mode := gjson.GetBytes(prepared, "prompt_cache_options.mode"); mode.Exists() {
 		switch mode.Str {
 		case "implicit", "explicit":

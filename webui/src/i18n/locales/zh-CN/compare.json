@@ -8,6 +8,35 @@
     "go_logs": "去日志页选择"
   },
   "partial": "共 {{total}} 条请求，其中 {{missing}} 条缺少请求内容记录；前缀分析只基于有内容的部分。",
+  "continuity": {
+    "title": "Responses 缓存连续性",
+    "direction": "选择顺序：#{{from}} → #{{to}}",
+    "scope": "仅在本地比较已保存的入站请求和响应终态，不代表实际出站请求或原始网络抓包。不能据此认定是同一会话或发生了缓存命中。",
+    "unavailable": "请求内容缺失或无法解析，无法比较入站请求。",
+    "overview": "请求概览",
+    "key": "入站缓存键",
+    "definitions": "工具定义（不计顺序）",
+    "order": "工具顺序",
+    "instructions": "顶层指令（instructions）",
+    "developer": "开发者指令",
+    "reasoning": "推理配置（reasoning）",
+    "same": "相同",
+    "different": "不同",
+    "absent": "两条均未提供",
+    "oneMissing": "仅一条提供",
+    "unknown": "未知",
+    "history": {
+      "same": "input 历史相同，公共前缀 {{common}} 项",
+      "append": "input 历史仅追加，从第 {{n}} 项开始，公共前缀 {{common}} 项",
+      "different": "input 历史从第 {{n}} 项首次不同，公共前缀 {{common}} 项",
+      "unknown": "input 历史缺失、格式不支持或超出比较上限，无法判断公共前缀。"
+    },
+    "tokens": "缓存 Token",
+    "read": "读取：响应终态 {{response}} · 日志 {{log}}",
+    "write": "写入：响应终态 {{response}} · 日志 {{log}}",
+    "mismatch": "计数不一致",
+    "keyChanged": "本跳缓存键变化：{{value}}"
+  },
   "prefix": {
     "title": "缓存公共前缀",
     "length": "公共前缀条目数",
