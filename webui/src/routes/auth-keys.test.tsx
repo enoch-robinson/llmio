@@ -101,6 +101,42 @@ async function newDraft(user: ReturnType<typeof userEvent.setup>, name?: string)
   return dialog
 }
 
+async function pickExpiry(today: Date, target: Date, flipMonth = false) {
+  vi.useFakeTimers({ toFake: ["Date"] })
+  try {
+    vi.setSystemTime(today)
+    const user = renderPage()
+    await table()
+    const dialog = await newDraft(user, "new-key")
+    await user.click(within(dialog).getByRole("button", { name: /选择日期/ }))
+    if (flipMonth) {
+      await user.click(screen.getByRole("button", { name: "Go to the Next Month" }))
+    }
+    const iso = [
+      target.getFullYear(),
+      String(target.getMonth() + 1).padStart(2, "0"),
+      String(target.getDate()).padStart(2, "0"),
+    ].join("-")
+    const cells = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="gridcell"][data-day]'),
+    ).filter(
+      (cell) =>
+        cell.dataset.day === iso &&
+        !cell.hasAttribute("data-disabled") &&
+        !cell.hasAttribute("data-hidden") &&
+        !cell.hasAttribute("data-outside"),
+    )
+    expect(cells).toHaveLength(1)
+    const dayButton = cells[0].querySelector("button")
+    expect(dayButton).not.toBeNull()
+    await user.click(dayButton!)
+    await user.click(within(dialog).getByRole("button", { name: "保存" }))
+    return localEndOfDayIso(target)
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
 describe("密钥页 · 加载", () => {
   it("筛选器可按名称操作，旧查询不能覆盖新的空结果", async () => {
     const initial = deferNextInAct(mocked.getAuthKeys)
@@ -655,29 +691,16 @@ describe("密钥页 · 有数据", () => {
   })
 
   it("新选择日期时按本地日末保存到期时刻", async () => {
-    const user = renderPage()
-    await table()
-    const dialog = await newDraft(user, "new-key")
-    await user.click(within(dialog).getByRole("button", { name: /选择日期/ }))
-
-    const cells = Array.from(
-      document.querySelectorAll<HTMLElement>('[role="gridcell"][data-day]'),
-    ).filter(
-      (cell) =>
-        !cell.hasAttribute("data-disabled") &&
-        !cell.hasAttribute("data-hidden") &&
-        !cell.hasAttribute("data-outside"),
+    const expected = await pickExpiry(new Date(2026, 2, 15, 12), new Date(2026, 2, 16))
+    await waitFor(() =>
+      expect(createAuthKey).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "new-key", expires_at: expected }),
+      ),
     )
-    const cell = cells[0]
-    expect(cell).toBeDefined()
-    const [year, month, day] = cell.dataset.day!.split("-").map(Number)
-    const expected = localEndOfDayIso(new Date(year, month - 1, day))
-    const dayButton = cell.querySelector("button")
-    expect(dayButton).not.toBeNull()
-    await user.click(dayButton!)
+  })
 
-    await user.click(within(dialog).getByRole("button", { name: "保存" }))
-
+  it("月末选择明天时跨年翻月并按本地日末保存", async () => {
+    const expected = await pickExpiry(new Date(2026, 11, 31, 12), new Date(2027, 0, 1), true)
     await waitFor(() =>
       expect(createAuthKey).toHaveBeenCalledWith(
         expect.objectContaining({ name: "new-key", expires_at: expected }),
