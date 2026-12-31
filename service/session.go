@@ -61,25 +61,30 @@ func (m *ProvidersWithMeta) needsSession() bool {
 // 同一对话的各轮请求应得到相同的值：前两级由客户端保证，第三级以对话的
 // 首条 user 消息为指纹计算哈希，使客户端零配合时依然保持会话内稳定。
 func ResolveSessionKey(header http.Header, sessionID, model string, authKeyID uint, raw []byte) string {
-	// 1. 请求体中显式声明的会话（最权威，客户端可通过 extra_body 传入）
-	if sessionID != "" {
-		return sessionID
-	}
+	key, _ := resolveSessionKey(header, sessionID, model, authKeyID, raw)
+	return key
+}
 
-	// 2. 入站请求头中的会话线索（客户端已自带同名头时直接沿用）
+func explicitSession(header http.Header, sessionID string) (string, string) {
+	if sessionID != "" {
+		return sessionID, "body"
+	}
 	for _, key := range sessionHeaderKeys {
 		if value := strings.TrimSpace(header.Get(key)); value != "" {
-			return value
+			return value, "header"
 		}
 	}
+	return "", ""
+}
 
-	// 3. 对话根哈希：以首条 user 消息为对话指纹，客户端零配合也能获得稳定值
-	if root := conversationRoot(raw); root != "" {
-		return conversationSessionKey(authKeyID, model, root)
+func resolveSessionKey(header http.Header, sessionID, model string, authKeyID uint, raw []byte) (string, string) {
+	if value, source := explicitSession(header, sessionID); value != "" {
+		return value, source
 	}
-
-	// 4. 兜底：保证非空，避免强制会话头的上游拒绝请求
-	return newRandomID()
+	if root := conversationRoot(raw); root != "" {
+		return conversationSessionKey(authKeyID, model, root), "root"
+	}
+	return newRandomID(), "random"
 }
 
 // sessionKeySeparator 是会话键哈希的字段分隔符。包级字节切片，避免每次请求
@@ -199,32 +204,52 @@ func contentText(content gjson.Result) string {
 //   - 未识别的占位符原样保留，便于暴露拼写错误而非静默丢值；
 //   - 识别到占位符但求值结果为空时回落到随机值，避免上游因空值拒绝请求。
 func renderHeaderValue(value string, vars HeaderVars) string {
-	if !strings.Contains(value, "{{") {
-		return value
-	}
+	rendered, _, _ := renderHeader(value, vars, "")
+	return rendered
+}
 
+func renderHeader(value string, vars HeaderVars, sessionSource string) (string, string, bool) {
+	if !strings.Contains(value, "{{") {
+		return value, "custom", false
+	}
+	var source string
+	var fallback bool
+	part := func(text, origin string) string {
+		if text != "" {
+			if source == "" {
+				source = origin
+			} else if source != origin {
+				source = "mixed"
+			}
+		}
+		return text
+	}
 	rendered := placeholderRe.ReplaceAllStringFunc(value, func(match string) string {
 		switch strings.TrimSpace(match[2 : len(match)-2]) {
 		case "session":
-			return vars.Session
+			fallback = sessionSource == "random"
+			return part(vars.Session, sessionSource)
 		case "session_id":
-			return vars.SessionID
+			return part(vars.SessionID, "body")
 		case "model":
-			return vars.Model
+			return part(vars.Model, "custom")
 		case "provider_model":
-			return vars.ProviderModel
+			return part(vars.ProviderModel, "custom")
 		case "trace_id":
-			return vars.TraceID
+			return part(vars.TraceID, "custom")
 		case "auth_key_id":
-			return strconv.FormatUint(uint64(vars.AuthKeyID), 10)
+			return part(strconv.FormatUint(uint64(vars.AuthKeyID), 10), "custom")
 		case "uuid":
-			return newRandomID()
+			return part(newRandomID(), "random")
 		default:
 			return match
 		}
 	})
 	if strings.TrimSpace(rendered) == "" {
-		return newRandomID()
+		return newRandomID(), "random", true
 	}
-	return rendered
+	if source == "" {
+		source = "custom"
+	}
+	return rendered, source, fallback
 }

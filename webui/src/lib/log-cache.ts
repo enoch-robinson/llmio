@@ -10,7 +10,8 @@ export function cacheCount(value: unknown): CacheCount {
 export function cacheCounts(log: ChatLog) {
   const details = log.prompt_tokens_details
   const prompt = cacheCount(log.prompt_tokens)
-  let read = details?.cache_unreported ? null : cacheCount(details?.cached_tokens)
+  let read: CacheCount = details?.cache_invalid === true ? "invalid"
+    : details?.cache_unreported === true ? null : cacheCount(details?.cached_tokens)
   let write = cacheCount(details?.cache_write_tokens)
   const ttl = details?.cache_write_tokens_details
   let ttl30m = cacheCount(ttl?.ttl_30m_tokens)
@@ -44,10 +45,36 @@ function allowed<T extends string>(value: unknown, choices: readonly T[]) {
 
 const flag = (value: unknown) => typeof value === "boolean" ? value : null
 
+const previous = (value: unknown) => allowed(value, ["same", "different", "absent", "unknown"])
+
+function responsesMetadata(log: ChatLog) {
+  const d = log.prompt_tokens_details?.responses_diagnostic
+  if (log.Style !== "openai-res" || (log.upstream_style && log.upstream_style !== "openai-res") ||
+      !d || typeof d !== "object" || Array.isArray(d)) return null
+  const fields = {
+    keyPresent: flag(d.key_present),
+    upstreamKeyPresent: flag(d.upstream_key_present),
+    keyChanged: flag(d.key_changed),
+    headerPresent: flag(d.session_header_present),
+    source: allowed(d.session_source, ["body", "header", "root", "random", "custom", "none", "mixed"]),
+    randomFallback: flag(d.random_fallback),
+    previousKey: previous(d.previous_key),
+    previousHeader: previous(d.previous_header),
+    tools: previous(d.tools),
+    instructions: previous(d.instructions),
+    reasoning: previous(d.reasoning),
+    history: allowed(d.history, ["same", "append", "different", "unknown"]),
+  }
+  return Object.values(fields).some(value => value !== null) ? fields : null
+}
+
 export function cacheMetadata(log: ChatLog) {
-  const d = log.prompt_tokens_details?.cache_diagnostic
+  const details = log.prompt_tokens_details
+  const d = details?.cache_diagnostic
   return {
     ...cacheCounts(log),
+    streamTerminal: allowed(details?.stream_terminal, ["completed", "incomplete", "failed", "unconfirmed"]),
+    responses: responsesMetadata(log),
     diagnostic: d && typeof d === "object" && !Array.isArray(d) ? {
       policy: allowed(d.session_policy, ["passthrough", "affinity"]),
       keyPresent: flag(d.key_present),
@@ -63,6 +90,24 @@ export function cacheMetadata(log: ChatLog) {
 
 export type CacheMetadata = ReturnType<typeof cacheMetadata>
 
+export function responsesFields({ responses }: CacheMetadata, t: (key: string) => string) {
+  const fields: [string, string][] = []
+  if (!responses) return fields
+  const label = (key: string) => t(`logs:cache.responses.${key}`)
+  for (const key of ["keyPresent", "upstreamKeyPresent", "keyChanged", "headerPresent", "source", "randomFallback"] as const) {
+    const value = responses[key]
+    if (value !== null) fields.push([label(key), typeof value === "boolean"
+      ? t(value ? "compare:diagnostic.values.yes" : "compare:diagnostic.values.no") : label(`sources.${value}`)])
+  }
+  const comparisons = ["previousKey", "previousHeader", "tools", "instructions", "reasoning", "history"] as const
+  if (comparisons.some(key => responses[key] !== null)) fields.push([label("baseline"), label("scope")])
+  for (const key of comparisons) {
+    const value = responses[key]
+    if (value !== null) fields.push([label(key), label(`changes.${value}`)])
+  }
+  return fields
+}
+
 export function cacheFields(cache: CacheMetadata, t: (key: string) => string) {
   const { write, ttl30m, ttl12h, diagnostic: d } = cache
   const fields: [string, string][] = []
@@ -72,6 +117,7 @@ export function cacheFields(cache: CacheMetadata, t: (key: string) => string) {
       : value === null ? t("diagnostic.values.unknown") : t(`logs:cache.${value}`)
     fields.push([t(`logs:cache.${key}`), text])
   }
+  if (cache.streamTerminal) add("streamTerminal", `terminal.${cache.streamTerminal}`)
   if (write !== null || ttl30m !== null || ttl12h !== null || d) add("write", write)
   if (ttl30m !== null || ttl12h !== null) {
     add("ttl30m", ttl30m)
@@ -87,5 +133,5 @@ export function cacheFields(cache: CacheMetadata, t: (key: string) => string) {
     add("breakpoints", d.breakpoints)
     if (d.skipReason) add("skipReason", d.skipReason)
   }
-  return fields
+  return fields.concat(responsesFields(cache, t))
 }

@@ -1,5 +1,20 @@
 package models
 
+type ResponsesDiagnostic struct {
+	KeyPresent           *bool  `json:"key_present,omitempty"`
+	UpstreamKeyPresent   *bool  `json:"upstream_key_present,omitempty"`
+	KeyChanged           *bool  `json:"key_changed,omitempty"`
+	SessionHeaderPresent bool   `json:"session_header_present"`
+	RandomFallback       bool   `json:"random_fallback"`
+	SessionSource        string `json:"session_source"`
+	PreviousKey          string `json:"previous_key,omitempty"`
+	PreviousHeader       string `json:"previous_header,omitempty"`
+	Tools                string `json:"tools,omitempty"`
+	Instructions         string `json:"instructions,omitempty"`
+	Reasoning            string `json:"reasoning,omitempty"`
+	History              string `json:"history,omitempty"`
+}
+
 type CacheDiagnostic struct {
 	SessionPolicy        string `json:"session_policy"`
 	KeyPresent           bool   `json:"key_present"`

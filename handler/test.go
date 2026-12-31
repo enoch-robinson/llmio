@@ -360,6 +360,10 @@ func FindChatModel(ctx context.Context, id string) (*ChatModel, error) {
 		return nil, err
 	}
 
+	if err := service.ValidateCustomerHeaders(modelWithProvider.CustomerHeaders); err != nil {
+		return nil, err
+	}
+
 	// Get the Provider
 	provider, err := gorm.G[models.Provider](models.DB).Where("id = ?", modelWithProvider.ProviderID).First(ctx)
 	if err != nil {

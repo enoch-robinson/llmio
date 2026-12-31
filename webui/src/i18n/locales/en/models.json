@@ -351,6 +351,7 @@
     "provider_required": "Select a provider",
     "provider_model_required": "Enter a provider model name",
     "header_required": "Enter a header name",
+    "header_duplicate": "This header name matches row {{row}}. Names are case-insensitive. Rename it or remove this row.",
     "weight_positive": "Weight must be greater than 0",
     "price_nonnegative": "Price cannot be negative",
     "time_out_required": "Timeout is required"

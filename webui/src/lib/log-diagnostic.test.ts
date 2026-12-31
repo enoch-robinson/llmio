@@ -50,6 +50,65 @@ describe("log diagnostic · single log", () => {
     }
   )
 
+  it.each([0, 42, undefined])("invalid reads override both counts and missing flags: %s", cached_tokens => {
+    const row = log({ prompt_tokens: 100, prompt_tokens_details: {
+      cached_tokens, cache_invalid: true, cache_unreported: true, cache_write_tokens: 20,
+    } })
+    const single = buildLogDiagnostic(row)
+    const comparison = buildCompareDiagnostic([{ log: row, io: null, structure: extractStructure("") }])
+    expect(single.sample).toMatchObject({ cache: { read: "invalid", write: 20 }, cachedTokens: null, cacheHitRate: null })
+    expect(single.issues).not.toContainEqual({ code: "cacheMiss" })
+    expect(comparison.issues.map(issue => issue.code)).not.toContain("cacheMissCount")
+    for (const text of [renderLogDiagnosticMarkdown(single, t), renderCompareDiagnosticMarkdown(comparison, t)]) {
+      expectText(text, ["Cached tokens: Invalid", "Cache write: 20"])
+    }
+  })
+
+  it.each(["zh-CN", "zh-TW", "en-US"])("translates all stream outcomes and outbound header sources in %s", async language => {
+    const i18n = (await import("@/i18n")).default
+    await i18n.changeLanguage(language)
+    const translate = i18n.getFixedT(language, "compare")
+    const labels = i18n.getFixedT(language, "logs")
+    const sources = ["body", "header", "root", "random", "custom", "none", "mixed"] as const
+    const terminals = ["completed", "incomplete", "failed", "unconfirmed"] as const
+    for (const [index, source] of sources.entries()) {
+      const terminal = terminals[index % terminals.length]
+      const data = buildLogDiagnostic(log({ Style: "openai-res", upstream_style: "openai-res", prompt_tokens_details: {
+        stream_terminal: terminal, responses_diagnostic: { session_source: source },
+      } }))
+      const markdown = renderLogDiagnosticMarkdown(data, key => String(translate(key as never)))
+      expectText(markdown, [labels(`cache.terminal.${terminal}`), labels(`cache.responses.sources.${source}`)],
+        ["cache.", "diagnostic.", "上次", "vs. previous"])
+    }
+  })
+
+  it("rejects malformed flags, extra fields and enums from other diagnostic fields", () => {
+    const details = {
+      cached_tokens: 12, cache_invalid: "true", cache_unreported: 1, stream_terminal: "constructor",
+      responses_diagnostic: {
+        key_present: "false", upstream_key_present: 1, key_changed: [], session_header_present: {},
+        session_source: "SECRET_HEADER", random_fallback: 0, previous_key: "append", previous_header: "__proto__",
+        tools: "SECRET_TOOLS", instructions: ["same"], reasoning: "random", history: "absent", key: "SECRET_KEY",
+      },
+    }
+    const row = log({ Style: "openai-res", upstream_style: "", prompt_tokens: 100,
+      prompt_tokens_details: details as unknown as ChatLog["prompt_tokens_details"] })
+    const data = buildLogDiagnostic(row)
+    expect(data.sample.cachedTokens).toBe(12)
+    expectPrivate(data, renderLogDiagnosticMarkdown(data, t), ["constructor", "__proto__", "append", "absent"])
+    expect(data.sample.cache).toEqual(sanitizeLogMetadata({ ...row, prompt_tokens_details: { cached_tokens: 12 } }).cache)
+  })
+
+  it.each([["openai", "openai-res"], ["openai-res", "chatgpt-oauth"], ["openai-res", "anthropic"]])(
+    "ignores Responses-only metadata on %s → %s", (Style, upstream_style) => {
+      const row = log({ Style, upstream_style, prompt_tokens_details: { stream_terminal: "failed" } })
+      const sample = sanitizeLogMetadata({ ...row, prompt_tokens_details: {
+        ...row.prompt_tokens_details, responses_diagnostic: { history: "append", random_fallback: true },
+      } })
+      expect(sample).toEqual(sanitizeLogMetadata(row))
+    }
+  )
+
   it("does not derive a hit rate from conflicting read and write counts", () => {
     const data = buildLogDiagnostic(log({ prompt_tokens: 100, prompt_tokens_details: {
       cached_tokens: 65, cache_write_tokens: 36,

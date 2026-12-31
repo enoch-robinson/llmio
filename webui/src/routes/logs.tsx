@@ -35,7 +35,7 @@ import {
 } from "@/lib/api"
 import { MAX_COMPARE } from "@/lib/compare"
 import { compactNumber, formatFull, formatNumber } from "@/lib/format"
-import { cacheCounts, type CacheCount } from "@/lib/log-cache"
+import { cacheMetadata, responsesFields, type CacheCount, type CacheMetadata } from "@/lib/log-cache"
 import {
   activeMultiCount,
   canViewChatIO,
@@ -280,19 +280,25 @@ export default function LogsPage() {
       .map((field) => [field, analysis.filter[field].join(", ")] as const)
   }, [analysis])
 
-  const renderMetric = (kind: NonNullable<LogColumn["kind"]>, log: ChatLog) => {
+  const renderMetric = (kind: NonNullable<LogColumn["kind"]>, log: ChatLog, counts: CacheMetadata) => {
     if (kind === "role") return t(log.Backup ? "role.backup" : "role.primary")
     if (kind === "status") {
       const status = STATUS_VALUES.find((s) => s === log.Status) ?? "unknown"
-      return <StatusMark status={log.Status} label={t(`common:status.${status}`)} />
+      const terminal = counts.streamTerminal
+      return <>
+        <StatusMark status={log.Status} label={t(`common:status.${status}`)} />
+        {terminal && <span className={cn("block text-xs", terminal === "completed" ? "text-muted-foreground" : "text-status-warning-ink")}>
+          {t("cache.streamTerminal")}: {t(`cache.terminal.${terminal}`)}
+        </span>}
+      </>
     }
-    const counts = cacheCounts(log)
     const rate = cacheRate(log, counts)
     const display = (value: CacheCount) => typeof value === "number" ? formatNumber(value)
       : value === "invalid" ? t("cache.invalid") : t("table.cache_unreported")
     const hint = [`${t("cache.read")}: ${display(counts.read)}`, `${t("cache.write")}: ${display(counts.write)}`]
     if (counts.ttl30m !== null) hint.push(`${t("cache.ttl30m")}: ${display(counts.ttl30m)}`)
     if (counts.ttl12h !== null) hint.push(`${t("cache.ttl12h")}: ${display(counts.ttl12h)}`)
+    for (const [label, value] of responsesFields(counts, key => t(key as never))) hint.push(`${label}: ${value}`)
     const summary = rate !== null && typeof counts.read === "number"
       ? t("table.cache_value", { percent: rate.toFixed(0), tokens: compactNumber(counts.read) })
       : counts.read === "invalid" || log.prompt_tokens > 0 ? display(counts.read) : "—"
@@ -588,6 +594,7 @@ export default function LogsPage() {
               {logs.map((log) => {
                 const isSelected = selected.has(log.ID)
                 const canViewIO = canViewChatIO(log)
+                const cache = cacheMetadata(log)
                 return (
                   <TableRow
                     key={log.ID}
@@ -624,7 +631,7 @@ export default function LogsPage() {
                       if (col.kind) {
                         return (
                           <TableCell key={col.id} className={cn(col.cellClass)}>
-                            {renderMetric(col.kind, log)}
+                            {renderMetric(col.kind, log, cache)}
                           </TableCell>
                         )
                       }

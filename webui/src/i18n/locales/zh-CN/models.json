@@ -351,6 +351,7 @@
     "provider_required": "请选择提供商",
     "provider_model_required": "请输入提供商模型名称",
     "header_required": "请输入请求头名称",
+    "header_duplicate": "请求头名称与第 {{row}} 行重复，不区分大小写。请修改名称或删除重复行。",
     "weight_positive": "权重必须大于 0",
     "price_nonnegative": "价格不能为负数",
     "time_out_required": "超时时间不能为空"

@@ -351,6 +351,7 @@
     "provider_required": "請選擇供應商",
     "provider_model_required": "請輸入供應商模型名稱",
     "header_required": "請輸入請求標頭名稱",
+    "header_duplicate": "請求標頭名稱與第 {{row}} 列重複，不區分大小寫。請修改名稱或刪除重複的列。",
     "weight_positive": "權重必須大於 0",
     "price_nonnegative": "價格不能為負數",
     "time_out_required": "逾時時間不能為空"

@@ -147,13 +147,46 @@ describe("LogDetailSheet · 复制诊断", () => {
     else expect(screen.getByText("普通输入").nextElementSibling?.textContent).toBe(regular)
   })
 
+  it("只用日志展示本跳和上次出站诊断，保留独立的旧诊断，不将异常读数当零", async () => {
+    const user = userEvent.setup()
+    const responses = {
+      key_present: false, upstream_key_present: true, key_changed: true, session_header_present: true,
+      random_fallback: false, session_source: "mixed", previous_key: "different", previous_header: "absent",
+      tools: "same", instructions: "unknown", reasoning: "different", history: "append", raw: "PRIVATE_KEY",
+    } as const
+    renderSheet({ log: log({ Style: "openai-res", ChatIO: false, prompt_tokens_details: {
+      cached_tokens: 0, cache_invalid: true, cache_write_tokens: 0, stream_terminal: "unconfirmed",
+      responses_diagnostic: responses,
+      cache_diagnostic: { session_policy: "affinity", key_present: true, upstream_key_present: true,
+        key_changed: false, session_header_applied: false, cache_mode: "implicit", explicit_breakpoints: 0 },
+    } }) })
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    for (const [label, value] of [
+      ["流式终态", "未确认终态"], ["Responses 入站有缓存键", "否"], ["Responses 出站有缓存键", "是"],
+      ["Responses 本跳缓存键变化", "是"], ["出站有会话头", "是"], ["出站会话头来源", "混合来源"], ["随机兜底", "否"],
+      ["出站对比基准", "同一会话线索、调用方和线路的上一次出站请求"], ["缓存键与上次相比", "不同"],
+      ["会话头与上次相比", "两次均无"], ["工具与上次相比", "相同"], ["指令与上次相比", "无法比较"],
+      ["推理配置与上次相比", "不同"], ["输入历史与上次相比", "仅追加"], ["本跳缓存键变化", "否"],
+    ]) {
+      expect(screen.getByText(label).nextElementSibling).toHaveTextContent(value)
+      expect(markdown).toContain(`${label}: ${value}`)
+    }
+    expect(screen.getByText("缓存读取").nextElementSibling).toHaveTextContent("异常")
+    expect(screen.queryByText("普通输入")).not.toBeInTheDocument()
+    expect(markdown).toContain("缓存 Token: 异常")
+    expect(markdown).not.toMatch(/PRIVATE_|SECRET_|缓存读取为 0|缓存命中率: 0/)
+    expect(document.body.innerHTML).not.toContain("PRIVATE_")
+    expect(mocked.getLogById).not.toHaveBeenCalled()
+  })
+
   it("未上报缓存时详情和复制诊断都不视为零命中", async () => {
     const user = userEvent.setup()
     renderSheet({ log: log({ prompt_tokens_details: { cached_tokens: 0, cache_unreported: true } }) })
     await user.click(screen.getByRole("button", { name: "复制诊断" }))
     await waitFor(() => expect(mocked.copyToClipboard).toHaveBeenCalledTimes(1))
     const markdown = mocked.copyToClipboard.mock.calls[0][0]
-    expect.soft(markdown).toContain("缓存 Token: 未知")
+    expect.soft(markdown).toContain("缓存 Token: 未上报")
     expect.soft(markdown).toContain("缓存命中率: 未知")
     expect.soft(markdown).not.toContain("缓存命中为 0")
     expect(screen.getByText("未上报")).toBeInTheDocument()

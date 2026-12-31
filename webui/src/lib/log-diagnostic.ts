@@ -110,6 +110,7 @@ export type DiagnosticPrefix = {
 
 export type CompareDiagnostic = {
   kind: "compare"
+  metadataOnly: boolean
   prefix: DiagnosticPrefix
   requests: DiagnosticRequest[]
   issues: DiagnosticIssue[]
@@ -250,10 +251,10 @@ function divergence(entries: ReturnType<typeof toEntries>, prefixLen: number | n
   return entry ? { state: "diverges", at: prefixLen + 1, kind: entry.kind } : { state: "contained" }
 }
 
-export function buildCompareDiagnostic(items: readonly CompareDiagnosticInput[]): CompareDiagnostic {
+export function buildCompareDiagnostic(items: readonly CompareDiagnosticInput[], metadataOnly = false): CompareDiagnostic {
   const rows = items.map((item) => {
     const structure = item.structure ?? EMPTY_STRUCTURE
-    const entries = item.io === null ? [] : toEntries(structure)
+    const entries = metadataOnly || item.io === null ? [] : toEntries(structure)
     return { item, structure, entries }
   })
   const valid = rows.filter(({ entries }) => entries.length)
@@ -284,8 +285,10 @@ export function buildCompareDiagnostic(items: readonly CompareDiagnosticInput[])
   const add = (code: Extract<DiagnosticIssue, { value: number }>["code"], value: number) => {
     if (value > 0) issues.push({ code, value })
   }
-  if (entryCount === null) issues.push({ code: "insufficientIO", valid: validIO, total })
-  add("missingIOCount", missingIO)
+  if (!metadataOnly) {
+    if (entryCount === null) issues.push({ code: "insufficientIO", valid: validIO, total })
+    add("missingIOCount", missingIO)
+  }
   add("loadFailedCount", loadFailed)
   if (entryCount === 0) issues.push({ code: "noSharedPrefix" })
   add("failedRequests", logs.filter((log) => log.status === "error").length)
@@ -294,6 +297,7 @@ export function buildCompareDiagnostic(items: readonly CompareDiagnosticInput[])
   add("cacheUnknownCount", logs.filter((log) => log.promptTokens === 0).length)
   return {
     kind: "compare",
+    metadataOnly,
     prefix: { validIO, total, missingIO, loadFailed, entryCount, ...breakdown },
     requests,
     issues,
@@ -315,7 +319,9 @@ function metricLines(m: DiagnosticLogMetrics, t: DiagnosticTranslate) {
       backup: bool(m.backup), bridged: bool(m.bridged), size: t("diagnostic.values.bytes", { value: m.sizeBytes }),
     }),
     labelLine(t, {
-      promptTokens: m.promptTokens, cachedTokens: m.cache.read === "invalid" ? t("logs:cache.invalid") : m.cachedTokens ?? unknown,
+      promptTokens: m.promptTokens,
+      cachedTokens: m.cache.read === "invalid" ? t("logs:cache.invalid")
+        : m.cachedTokens ?? (m.promptTokens > 0 ? t("logs:table.cache_unreported") : unknown),
       completionTokens: m.completionTokens, totalTokens: m.totalTokens,
     }),
     ...cacheFields(m.cache, t).map(([label, value]) => `- ${label}: ${value}`),
@@ -390,16 +396,8 @@ export function renderLogDiagnosticMarkdown(
   return finish(lines, data.issues, t)
 }
 
-export function renderCompareDiagnosticMarkdown(
-  data: CompareDiagnostic,
-  t: DiagnosticTranslate = (key) => key
-): string {
-  const p = data.prefix
+function prefixLines(p: DiagnosticPrefix, t: DiagnosticTranslate) {
   const lines = [
-    `# ${t("diagnostic.compareTitle")}`,
-    t("diagnostic.task"),
-    t("diagnostic.safety"),
-    "",
     `## ${t("diagnostic.sections.prefix")}`,
     labelLine(t, { requests: p.total, validIO: p.validIO, missingIO: p.missingIO, loadFailed: p.loadFailed }),
   ]
@@ -416,6 +414,26 @@ export function renderCompareDiagnosticMarkdown(
     )
     if (p.entryCount === 0) lines.push(`- ${t("diagnostic.prefix.none")}`)
   }
+  return lines
+}
+
+export function renderCompareDiagnosticMarkdown(
+  data: CompareDiagnostic,
+  t: DiagnosticTranslate = (key) => key
+): string {
+  const p = data.prefix
+  const lines = [
+    `# ${t("diagnostic.compareTitle")}`,
+    t("diagnostic.task"),
+    t("diagnostic.safety"),
+    "",
+  ]
+  if (data.metadataOnly) {
+    lines.push(t("diagnostic.limitations.noIORead"), labelLine(t, { requests: p.total, loadFailed: p.loadFailed }))
+  } else {
+    lines.push(...prefixLines(p, t))
+  }
+  if (data.requests.some(request => request.log?.cache.responses)) lines.push(t("continuity.outboundScope"))
 
   lines.push("", `## ${t("diagnostic.sections.requests")}`)
   for (const request of data.requests) {
@@ -423,6 +441,7 @@ export function renderCompareDiagnosticMarkdown(
     if (request.failed) lines.push(labelLine(t, { loadFailed: t("diagnostic.values.yes") }))
     if (request.log) lines.push(...metricLines(request.log, t))
     else lines.push(labelLine(t, { status: t("diagnostic.values.missing") }))
+    if (data.metadataOnly) continue
     const s = request.structure
     const structure = s
       ? t("diagnostic.labels.structureValue", { tools: s.tools, system: s.system, messages: s.messages })

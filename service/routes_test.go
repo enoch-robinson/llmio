@@ -1,12 +1,54 @@
 package service
 
 import (
+	"maps"
 	"reflect"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
 )
+
+func TestValidateCustomerHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    error
+	}{
+		{"omitted", nil, nil},
+		{"empty", map[string]string{}, nil},
+		{"distinct", map[string]string{" X-Trace ": "", "X-Trace-Id": "{{session}}"}, nil},
+		{"case", map[string]string{"X-Trace": "", "x-TRACE": ""}, ErrDuplicateCustomerHeader},
+		{"spaces", map[string]string{" X-Trace": "first", "X-Trace\t": "second"}, ErrDuplicateCustomerHeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := maps.Clone(tc.headers)
+			if err := ValidateCustomerHeaders(tc.headers); err != tc.want {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if !maps.Equal(tc.headers, original) {
+				t.Fatal("validation changed the source headers")
+			}
+		})
+	}
+}
+
+func TestRouteRejectsDuplicateCustomerHeaders(t *testing.T) {
+	setupChatGPTSetupDB(t)
+	var route models.ModelWithProvider
+	requireNoError(t, CreateRoute(t.Context(), &route))
+	before := routeGeneration.Load()
+	dupes := map[string]string{"X-Trace": "first", " x-TRACE\t": "second"}
+	if err := CreateRoute(t.Context(), &models.ModelWithProvider{CustomerHeaders: dupes}); err != ErrDuplicateCustomerHeader {
+		t.Error("created route with duplicate headers")
+	}
+	if err := UpdateRoute(t.Context(), route.ID, models.ModelWithProvider{CustomerHeaders: dupes}); err != ErrDuplicateCustomerHeader {
+		t.Error("updated route with duplicate headers")
+	}
+	if routeGeneration.Load() != before {
+		t.Error("rejected headers invalidated the route cache")
+	}
+}
 
 func TestRouteWeightAndCacheInvalidation(t *testing.T) {
 	setupChatGPTSetupDB(t)

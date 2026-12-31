@@ -344,6 +344,18 @@ describe("日志页 · 有数据", () => {
     expect(cells).toEqual(["未上报", "0%（0）", "25%（250）", "—"])
   })
 
+  it("在列表提示未确认终态，悬浮只展示已知的出站信息", async () => {
+    mocked.getLogs.mockResolvedValue(response([log({ Style: "openai-res", prompt_tokens_details: {
+      cached_tokens: 0, cache_invalid: true, cache_write_tokens: 0, stream_terminal: "unconfirmed",
+      responses_diagnostic: { session_source: "custom", random_fallback: false },
+    } })]))
+    renderPage()
+    expect(await screen.findByText(/未确认终态/)).toBeVisible()
+    const cell = screen.getByTitle(/缓存读取: 异常 · 缓存写入: 0.*出站会话头来源: 自定义.*随机兜底: 否/)
+    expect(cell).toHaveTextContent("异常")
+    expect(cell.title).not.toContain("上次")
+  })
+
   it("缓存列悬浮展示读写，不将缺失或异常计数视为零", async () => {
     mocked.getLogs.mockResolvedValue(response([
       log({ ID: 1, prompt_tokens_details: { cached_tokens: 250, cache_write_tokens: 0 } }),

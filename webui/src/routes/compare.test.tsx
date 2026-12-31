@@ -129,7 +129,8 @@ describe("对比页 · 有数据", () => {
 
     await screen.findByRole("table")
     expect(screen.getAllByRole("cell", { name: "0%" })).toHaveLength(1)
-    expect(screen.getAllByRole("cell", { name: "—" })).toHaveLength(3)
+    expect(screen.getAllByRole("cell", { name: "未上报" })).toHaveLength(2)
+    expect(screen.getByRole("cell", { name: "异常" })).toBeVisible()
   })
   async function expectNoPrefixConclusion() {
     expect(await screen.findByText(/不足两条/)).toBeInTheDocument()
@@ -215,6 +216,54 @@ describe("对比页 · Responses 缓存连续性", () => {
     }))
   })
 
+  it("逐条显示日志提供的出站对比，不加载 IO 或推断所选请求之间的关系", async () => {
+    const user = userEvent.setup()
+    mocked.getLogById.mockImplementation(async id => log({ ID: id, Style: "openai-res", ChatIO: id === 1,
+      prompt_tokens_details: id === 1 ? {
+        cached_tokens: 0, cache_invalid: true, stream_terminal: "unconfirmed",
+        responses_diagnostic: { session_source: "random", random_fallback: true, previous_header: "absent", history: "append" },
+      } : { cached_tokens: 0, cache_invalid: false, stream_terminal: "completed",
+        responses_diagnostic: { key_changed: false, session_source: "none" } },
+    }))
+    const { container } = renderPage("1,2")
+    await screen.findByRole("table")
+    expect(screen.getByRole("cell", { name: "异常" })).toBeVisible()
+    expect(screen.getByRole("cell", { name: "0%" })).toBeVisible()
+    expect(container).toHaveTextContent("未确认终态")
+    expect(container).toHaveTextContent("两次均无")
+    expect(container).toHaveTextContent("仅追加")
+    expect(container).not.toHaveTextContent(/PRIVATE_|公共前缀 1 项/)
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    const markdown = mocked.copyToClipboard.mock.calls[0][0]
+    expect(markdown).toContain("流式终态: 未确认终态")
+    expect(markdown).toContain("输入历史与上次相比: 仅追加")
+    expect(markdown).toContain("Responses 本跳缓存键变化: 否")
+    expect(markdown).toContain("共有 1 条请求输入 Token 大于 0，缓存读取为 0")
+    expect(markdown.split("request_2")[1]).not.toContain("与上次相比")
+    expect(markdown).not.toMatch(/PRIVATE_|未命中|命中为 0|缺少有效 IO|分叉位置/)
+    expect(mocked.getChatIO).not.toHaveBeenCalled()
+  })
+
+  it("新日志只在明确选择入站对比后读取已保存的 IO，重载不沿用该选择", async () => {
+    const user = userEvent.setup()
+    mocked.getLogById.mockImplementation(async id => log({ ID: id, Style: "openai-res",
+      prompt_tokens_details: { responses_diagnostic: { history: "different" } },
+    }))
+    const { container } = renderPage("1,2")
+    const load = { name: /对比已保存的入站请求/ }
+    const button = await screen.findByRole("button", load)
+    expect(mocked.getChatIO).not.toHaveBeenCalled()
+    await user.click(button)
+    expect(await screen.findByText(/仅追加.*公共前缀 1 项/)).toBeVisible()
+    expect(screen.getAllByText("输入历史与上次相比")).toHaveLength(2)
+    expect(container.innerHTML).not.toContain("PRIVATE_")
+    expect(mocked.getLogById.mock.calls).toEqual([[1], [2]])
+    await user.click(screen.getByRole("button", { name: "重新加载" }))
+    expect(await screen.findByRole("button", load)).toBeVisible()
+    expect(screen.queryByText(/仅追加.*公共前缀 1 项/)).not.toBeInTheDocument()
+    expect(mocked.getChatIO.mock.calls).toEqual([[1], [2]])
+  })
+
   it("按选择顺序对照两条记录，复用 IO，页面和复制结果均不含原文", async () => {
     const user = userEvent.setup()
     const { container } = renderPage("1,2")
@@ -226,7 +275,7 @@ describe("对比页 · Responses 缓存连续性", () => {
     expect(screen.getByText("开发者指令").parentElement).toHaveTextContent("不同")
     expect(screen.getByText("本跳缓存键变化：是")).toBeInTheDocument()
     expect(screen.getByText("本跳缓存键变化：否")).toBeInTheDocument()
-    expect(screen.getByText("读取：响应终态 0 · 日志 未知")).toBeInTheDocument()
+    expect(screen.getByText("读取：响应终态 0 · 日志 未上报")).toBeInTheDocument()
     expect(screen.getByText("读取：响应终态 0 · 日志 0")).toBeInTheDocument()
     expect(screen.getAllByText("写入：响应终态 7 · 日志 9")).toHaveLength(2)
     expect(container.innerHTML).not.toContain("PRIVATE_")
@@ -247,7 +296,7 @@ describe("对比页 · Responses 缓存连续性", () => {
     await pending.reject(new Error("PRIVATE_ERROR"))
     expect(await screen.findByText(/无法比较入站请求/)).toBeInTheDocument()
     expect(screen.queryByText(/PRIVATE_ERROR/)).not.toBeInTheDocument()
-    expect(screen.getByText("读取：响应终态 0 · 日志 未知")).toBeInTheDocument()
+    expect(screen.getByText("读取：响应终态 0 · 日志 未上报")).toBeInTheDocument()
   })
 
   it("不把只有上游协议是 Responses 的请求当作入站 Responses", async () => {

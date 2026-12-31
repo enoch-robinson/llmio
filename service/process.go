@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/atopos31/llmio/consts"
-	"github.com/atopos31/llmio/internal/planbridge"
 	"github.com/atopos31/llmio/models"
 	"github.com/tidwall/gjson"
 )
@@ -141,7 +140,7 @@ type AnthropicUsage struct {
 
 type responseUsage struct {
 	raw       string
-	cacheOnly planbridge.ResponseTokenUsage
+	responses responsesMeter
 	anthropic AnthropicUsage
 }
 
@@ -152,6 +151,9 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 	var responseErr error
 	if !stream {
 		body, err := readNonStreamBody(r)
+		if err != nil && style == consts.StyleOpenAIRes {
+			err = responsesReadError{err}
+		}
 		if err != nil && !json.Valid(body) {
 			return nil, nil, err
 		}
@@ -168,12 +170,22 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 		if err != nil && !snapshot.IsObject() {
 			return nil, nil, err
 		}
-		usage.raw = snapshot.String()
 		responseErr = err
+		if style == consts.StyleOpenAIRes {
+			usage.responses.update(snapshot)
+			if responseErr == nil {
+				_, responseErr = responsesTerminal("", body, "status")
+			}
+		} else {
+			usage.raw = snapshot.String()
+		}
 	} else {
 		var chunks chunkCollector
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, InitScannerBufferSize), MaxScannerBufferSize)
+		if style == consts.StyleOpenAIRes {
+			usage.responses.terminal = "unconfirmed"
+		}
 		awaitingDone := style == consts.StyleOpenAI
 		for event, data := range responseFrames(scanner, style, start, &log) {
 			if awaitingDone && string(data) == "[DONE]" {
@@ -192,14 +204,18 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			if style != consts.StyleOpenAI {
+			switch style {
+			case consts.StyleOpenAIRes:
+				responseErr = responsesReadError{err}
+			case consts.StyleOpenAI:
+				responseErr = err
+			default:
 				return nil, nil, err
 			}
-			responseErr = err
 		} else if awaitingDone && responseErr == nil {
 			responseErr = errors.New("chat stream ended before [DONE]")
 		}
-		if responseErr != nil && usage.raw == "" && !usage.cacheOnly.HasCacheCounters() {
+		if responseErr != nil && usage.raw == "" && style != consts.StyleOpenAIRes {
 			return nil, nil, responseErr
 		}
 		output.OfStringArray = chunks.Strings()
@@ -266,6 +282,9 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 			if !yield(event, data) {
 				return
 			}
+			if style == consts.StyleOpenAIRes {
+				event = ""
+			}
 		}
 	}
 }
@@ -279,6 +298,8 @@ func sseEventName(b []byte) string {
 		return "message_delta"
 	case "response.completed":
 		return "response.completed"
+	case "response.incomplete":
+		return "response.incomplete"
 	case "response.failed":
 		return "response.failed"
 	case "error":
@@ -308,30 +329,31 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 				u.raw = v.String()
 			}
 		}
-	default:
-		// Keep the latest explicit snapshot, including zero, and ignore null.
-		if bytes.Contains(data, []byte(`"usage"`)) {
-			var v gjson.Result
-			input, output := "prompt_tokens", "completion_tokens"
-			if style == consts.StyleOpenAIRes {
-				v = gjson.GetBytes(data, "response.usage")
-				input, output = "input_tokens", "output_tokens"
+	case consts.StyleOpenAIRes:
+		if !gjson.ValidBytes(data) {
+			if event != "error" && event != "response.failed" {
+				return nil
 			}
-			if !v.Exists() {
+			data = nil
+		}
+		if bytes.Contains(data, []byte(`"usage"`)) {
+			v := gjson.GetBytes(data, "response.usage")
+			if v.Type == gjson.Null {
 				v = gjson.GetBytes(data, "usage")
 			}
-			if v.IsObject() && (v.Get("total_tokens").Exists() || v.Get(input).Exists() || v.Get(output).Exists()) {
-				u.raw = v.String()
-				u.cacheOnly = planbridge.ResponseTokenUsage{}
-			} else if style == consts.StyleOpenAIRes && v.Get("input_tokens_details").IsObject() {
-				var usage planbridge.ResponseTokenUsage
-				if json.Unmarshal([]byte(v.Raw), &usage) == nil && usage.HasCacheCounters() {
-					u.cacheOnly.MergeCacheCounters(usage)
-				}
-			}
+			u.responses.update(v)
 		}
-		if style == consts.StyleOpenAIRes {
-			return responsesFrameError(event, data)
+		terminal, err := responsesTerminal(event, data, "response.status")
+		if terminal != "" {
+			u.responses.terminal = terminal
+		}
+		return err
+	default:
+		if bytes.Contains(data, []byte(`"usage"`)) {
+			v := gjson.GetBytes(data, "usage")
+			if v.IsObject() && (v.Get("total_tokens").Exists() || v.Get("prompt_tokens").Exists() || v.Get("completion_tokens").Exists()) {
+				u.raw = v.String()
+			}
 		}
 		if event == "error" || event == "response.failed" {
 			return errors.New("upstream error")
@@ -351,19 +373,25 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 	return nil
 }
 
-func responsesFrameError(event string, data []byte) error {
-	var typ string
-	if bytes.Contains(data, []byte(`"type"`)) {
-		typ = gjson.GetBytes(data, "type").String()
+type responsesReadError struct{ cause error }
+
+func (e responsesReadError) Error() string { return "upstream response read failed" }
+func (e responsesReadError) Unwrap() error { return e.cause }
+
+func responsesTerminal(event string, data []byte, statusPath string) (string, error) {
+	typ := gjson.GetBytes(data, "type").String()
+	status := gjson.GetBytes(data, statusPath).String()
+	switch {
+	case event == "response.failed" || typ == "response.failed" || status == "failed":
+		return "failed", errors.New("upstream response failed")
+	case event == "error" || typ == "error" || gjson.GetBytes(data, "error").IsObject():
+		return "failed", errors.New("upstream error")
+	case event == "response.incomplete" || typ == "response.incomplete" || status == "incomplete":
+		return "incomplete", nil
+	case event == "response.completed" || typ == "response.completed" || status == "completed":
+		return "completed", nil
 	}
-	if event == "response.failed" || typ == "response.failed" ||
-		((event == "response.completed" || typ == "response.completed") && gjson.GetBytes(data, "response.status").String() == "failed") {
-		return errors.New("upstream response failed")
-	}
-	if event == "error" || typ == "error" {
-		return errors.New("upstream error")
-	}
-	return nil
+	return "", nil
 }
 
 func decodeUsage(raw string, dst any) error {
@@ -377,12 +405,9 @@ func (u *responseUsage) tokens(style consts.Style) (models.Usage, error) {
 	var tokens models.Usage
 	switch style {
 	case consts.StyleOpenAIRes:
-		var v planbridge.ResponseTokenUsage
-		if err := decodeUsage(u.raw, &v); err != nil {
-			return tokens, err
-		}
-		v.MergeCacheCounters(u.cacheOnly)
-		return subscriptionUsage(v.Aggregate()), nil
+		tokens = subscriptionUsage(u.responses.usage.Aggregate())
+		tokens.PromptTokensDetails.StreamTerminal = u.responses.terminal
+		tokens.PromptTokensDetails.CacheInvalid = u.responses.cacheInvalid
 	case consts.StyleOpenAIDecisions:
 		var v OpenAIResUsage
 		if err := decodeUsage(u.raw, &v); err != nil {

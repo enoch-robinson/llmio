@@ -1,10 +1,14 @@
 package handler
 
 import (
+	"encoding/json"
+	"net/http"
+
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -63,9 +67,42 @@ func GetModelProviderStatus(c *gin.Context) {
 	apiResult(c, status, err, "Failed to retrieve chat log: ")
 }
 
+func decodeCustomerHeaders(raw json.RawMessage) (map[string]string, error) {
+	var headers map[string]string
+	if err := json.Unmarshal(raw, &headers); err != nil {
+		return nil, err
+	}
+	if len(headers) == 0 {
+		return headers, nil
+	}
+	keys := 0
+	gjson.ParseBytes(raw).ForEach(func(_, _ gjson.Result) bool {
+		keys++
+		return true
+	})
+	if keys > len(headers) {
+		return nil, service.ErrDuplicateCustomerHeader
+	}
+	return headers, nil
+}
+
 func bindModelProvider(c *gin.Context, req *ModelWithProviderRequest) bool {
-	if !bindBody(c, req) {
+	body := struct {
+		*ModelWithProviderRequest
+		Headers json.RawMessage `json:"customer_headers"`
+	}{ModelWithProviderRequest: req}
+	if !bindBody(c, &body) {
 		return false
+	}
+	if body.Headers != nil {
+		headers, err := decodeCustomerHeaders(body.Headers)
+		if err != nil {
+			if !invalidModelProvider(c, err) {
+				common.BadRequest(c, "Invalid request body: "+err.Error())
+			}
+			return false
+		}
+		req.CustomerHeaders = headers
 	}
 	if req.Peak != nil {
 		if err := validatePeakTerms(*req.Peak); err != nil {
@@ -76,14 +113,25 @@ func bindModelProvider(c *gin.Context, req *ModelWithProviderRequest) bool {
 	return true
 }
 
+func invalidModelProvider(c *gin.Context, err error) bool {
+	switch err {
+	case service.ErrDuplicateCustomerHeader:
+		common.ErrorWithHttpStatus(c, http.StatusBadRequest, http.StatusBadRequest, err.Error())
+	case service.ErrInvalidTierPolicy, service.ErrInvalidCacheSessionPolicy, service.ErrInvalidRouteWeight:
+		common.BadRequest(c, err.Error())
+	default:
+		return false
+	}
+	return true
+}
+
 func CreateModelProvider(c *gin.Context) {
 	var req ModelWithProviderRequest
 	if !bindModelProvider(c, &req) {
 		return
 	}
 	route, err := service.RouteForm(req).Create(c.Request.Context())
-	if err == service.ErrInvalidTierPolicy || err == service.ErrInvalidCacheSessionPolicy || err == service.ErrInvalidRouteWeight {
-		common.BadRequest(c, err.Error())
+	if invalidModelProvider(c, err) {
 		return
 	}
 	apiResult(c, route, err, "Failed to create model-provider association: ")
@@ -96,12 +144,12 @@ func UpdateModelProvider(c *gin.Context) {
 		return
 	}
 	if err := service.RouteForm(req).Replace(c.Request.Context(), uint(id)); err != nil {
-		switch err {
-		case gorm.ErrRecordNotFound:
+		if invalidModelProvider(c, err) {
+			return
+		}
+		if err == gorm.ErrRecordNotFound {
 			common.NotFound(c, "Model-provider association not found")
-		case service.ErrInvalidTierPolicy, service.ErrInvalidCacheSessionPolicy, service.ErrInvalidRouteWeight:
-			common.BadRequest(c, err.Error())
-		default:
+		} else {
 			common.InternalServerError(c, "Failed to update model-provider association: "+err.Error())
 		}
 		return

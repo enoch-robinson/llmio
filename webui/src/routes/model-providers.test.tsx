@@ -804,6 +804,21 @@ describe("关联表单 · ChatGPT OAuth", () => {
   })
 })
 
+it("旧关联保留冲突请求头，提示重复行并在修正后再更新", async () => {
+  const form = await edit({ CustomerHeaders: { "X-Trace": "first", " x-TRACE ": "second" } })
+  const [first, duplicate] = form.getAllByPlaceholderText("Header Key")
+  expect(first).toHaveValue("X-Trace")
+  expect(duplicate).toHaveValue(" x-TRACE ")
+  const message = "请求头名称与第 1 行重复，不区分大小写。请修改名称或删除重复行。"
+  expect(duplicate).toHaveAccessibleDescription(message)
+  await click("更新", form)
+  expect(update).not.toHaveBeenCalled()
+  expect(duplicate).toHaveFocus()
+  change(duplicate, " X-Other ")
+  absent(form.queryByText(message))
+  await expectUpdate(form, { customer_headers: { "X-Trace": "first", "X-Other": "second" } })
+})
+
 describe("额外请求体参数", () => {
   it("无效 JSON 或非对象保留草稿，修正后提交", async () => {
     const form = await edit({})

@@ -219,7 +219,7 @@ curl -X POST http://localhost:7070/api/model-providers \
 - `provider_name` 是历史命名，实际含义是「提供商模型」，不是提供商名称。
 - 显式传入的 `weight` 必须是正整数。省略时，创建（`POST`）默认值为 `1`，更新（`PUT`）保持原权重。`0`、负数、小数和 `null` 都不是省略，会返回 `code=400`。停用请用状态接口。
 - `backup` 为 `true` 时进入备用池。
-- `customer_headers` 是字符串到字符串的映射。
+- `customer_headers` 是字符串到字符串的映射。POST 和 PUT 拒绝重名的自定义请求头（忽略大小写和首尾空白），返回 HTTP 400，不回显值。已有冲突配置需删去重复项再保存；实际转发跳过冲突关联，连通性和能力测试也会拒绝该配置。
 - `extra_body` 是任意 JSON 对象，会合并进上游请求体。
 - `peak` 可选，结构见[峰谷计费](Peak-Billing.md)。
 
@@ -277,6 +277,12 @@ curl -X POST http://localhost:7070/api/auth-keys \
 | `/api/provider-models` | GET | 上游模型名去重列表。 |
 
 普通 Responses 与 ChatGPT 订阅日志的 `prompt_tokens_details` 中，`cache_unreported: true` 表示没有有效的读取计数，此时不能将 `cached_tokens: 0` 视为零命中。`cache_write_tokens` 与 `cache_write_tokens_details` 的 `ttl_30m_tokens`、`ttl_12h_tokens` 缺失时不补零。订阅日志的 `cache_diagnostic.key_changed` 仅在能比较时返回，表示本次转发是否增删或更改缓存键，不包含键值。
+
+普通 Responses 日志在 `prompt_tokens_details` 内另有以下可选字段，旧日志缺失不表示否：
+
+- `cache_invalid: true` 表示读取计数格式、范围或与写入量的关系异常，优先于 `cache_unreported` 显示，不用作零命中。完整计量快照可替换旧值；无效的补充读数不会覆盖此前有效的读数。
+- `stream_terminal` 为 `completed`、`incomplete`、`failed` 或 `unconfirmed`。这是观察到的响应事件，不等于传输状态。无终态的正常 EOF 不推断完成，兼容线路的 HTTP 交付仍可能成功；传输失败时可能已有完成事件和可用计量。
+- `responses_diagnostic` 的 `key_present`、`upstream_key_present`、`key_changed` 只描述本跳；`session_header_present`、`session_source`（`body`、`header`、`root`、`random`、`custom`、`mixed`、`none`）、`random_fallback` 描述已识别的出站会话头。`previous_key`、`previous_header`、`tools`、`instructions`、`reasoning` 比较同一范围的上次出站，可能为 `same`、`different`、`absent`（两次均无）或 `unknown`；`history` 还可为 `append`，不使用 `absent`。没有基准时省略比较字段。详见[诊断范围](Logs-and-Compare.md#无-io-的-responses-诊断)。
 
 `GET /api/chatgpt/usage` 的每个 `periods[]` 返回 `cache_reported_input`（有效上报缓存读取量的输入 Token 总数）。`cached / cache_reported_input` 表示已计量部分的命中率，`cache_reported_input / input` 表示计量覆盖率。分母为零时对应比率未知。
 

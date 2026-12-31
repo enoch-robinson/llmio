@@ -164,7 +164,7 @@ func BalanceChat(ctx context.Context, start time.Time, style string, before Befo
 	log.ChatIO, _ = ctx.Value(consts.ContextKeyAuthKeyIOLog).(bool)
 	log.UserAgent, log.RemoteIP = reqMeta.UserAgent, reqMeta.RemoteIP
 	if meta.needsSession() {
-		r.session = ResolveSessionKey(reqMeta.Header, before.SessionID, before.Model, log.AuthKeyID, before.raw)
+		r.session, r.sessionSource = resolveSessionKey(reqMeta.Header, before.SessionID, before.Model, log.AuthKeyID, before.raw)
 	}
 	if meta.TimeOut > 0 {
 		r.deadline = time.Now().Add(time.Duration(meta.TimeOut) * time.Second)
@@ -245,14 +245,15 @@ func (m *ProvidersWithMeta) balancer(items map[uint]int) balancers.Balancer {
 
 type chatRequest struct {
 	*Before
-	meta     *ProvidersWithMeta
-	notes    *BridgeNotes
-	deadline time.Time
-	session  string
-	maxDrops int
-	retry    int
-	last     chatFailure
-	local    chatFailure
+	meta          *ProvidersWithMeta
+	notes         *BridgeNotes
+	deadline      time.Time
+	session       string
+	sessionSource string
+	maxDrops      int
+	retry         int
+	last          chatFailure
+	local         chatFailure
 }
 
 type chatAttempt struct {
@@ -310,6 +311,9 @@ func (a *chatAttempt) record(result chatResult) {
 
 func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.Balancer, source http.Header) (routeAction, error) {
 	p, link := a.provider, a.link
+	if err := ValidateCustomerHeaders(link.CustomerHeaders); err != nil {
+		return a.advance(chatFailure{direct: err}.reject())
+	}
 	model, ok := a.meta.ParsedProviders[p.ID]
 	var client *http.Client
 	if a.subscription {
@@ -347,7 +351,8 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 		a.log.InputPrice, a.log.CacheReadPrice, a.log.OutputPrice = 0, 0, 0
 	}
 	a.log.ProxyTime = time.Since(start)
-	headers := a.headers(source)
+	var origins sessionOrigins
+	headers := a.headers(source, &origins)
 	result := a.prepare()
 	attemptCtx := ctx
 	for {
@@ -366,7 +371,11 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 		if err := a.checkBudget(ctx, a.subscription); err != nil {
 			return a.advance(stopWith(err))
 		}
+		sent := time.Now()
 		result = a.send(ctx, attemptCtx, model, headers, client)
+		if result.next == forwardResponse && a.log.Style == consts.StyleOpenAIRes && p.Type == consts.StyleOpenAIRes {
+			a.log.PromptTokensDetails.ResponsesDiagnostic = a.responsesDiagnostic(source, headers, origins, sent)
+		}
 	}
 }
 
@@ -381,15 +390,15 @@ func (a *chatAttempt) apiClient() *http.Client {
 	return &local
 }
 
-func (a *chatAttempt) headers(source http.Header) http.Header {
-	return BuildHeaders(source, lo.FromPtrOr(a.link.WithHeader, false), a.link.CustomerHeaders, a.Stream, HeaderVars{
+func (a *chatAttempt) headers(source http.Header, origins *sessionOrigins) http.Header {
+	return buildHeaders(source, lo.FromPtrOr(a.link.WithHeader, false), a.link.CustomerHeaders, a.Stream, HeaderVars{
 		Session:       a.session,
 		SessionID:     a.SessionID,
 		Model:         a.Model,
 		ProviderModel: a.link.ProviderModel,
 		TraceID:       a.log.TraceID,
 		AuthKeyID:     a.log.AuthKeyID,
-	})
+	}, origins, a.sessionSource)
 }
 
 func (a *chatAttempt) prepare() chatResult {
@@ -749,7 +758,9 @@ func RecordLog(ctx context.Context, reqStart time.Time, reader io.ReadCloser, pr
 func mergeProcessedLog(dst *models.ChatLog, processed *models.ChatLog) {
 	dst.FirstChunkTime = processed.FirstChunkTime
 	dst.ChunkTime = processed.ChunkTime
+	diagnostic := dst.PromptTokensDetails.ResponsesDiagnostic
 	dst.Usage = processed.Usage
+	dst.PromptTokensDetails.ResponsesDiagnostic = diagnostic
 	dst.Tps = processed.Tps
 	dst.Size = processed.Size
 }
@@ -774,6 +785,10 @@ func StripHopByHopHeaders(header http.Header) {
 }
 
 func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]string, stream bool, vars HeaderVars) http.Header {
+	return buildHeaders(source, withHeader, customHeaders, stream, vars, nil, "")
+}
+
+func buildHeaders(source http.Header, withHeader bool, customHeaders map[string]string, stream bool, vars HeaderVars, origins *sessionOrigins, sessionSource string) http.Header {
 	header := http.Header{}
 	if withHeader && source != nil {
 		header = source.Clone()
@@ -790,11 +805,12 @@ func BuildHeaders(source http.Header, withHeader bool, customHeaders map[string]
 
 	for key, value := range customHeaders {
 		// 支持 {{...}} 占位符动态求值（如会话键）；字面量值行为不变
-		rendered := renderHeaderValue(value, vars)
+		rendered, origin, fallback := renderHeader(value, vars, sessionSource)
 		if rendered == "" {
-			// 已配置的自定义头必须给出非空值：部分上游（如 opencode）缺少该头
-			// 或值为空都会直接返回 400，空值等同于未配置
-			rendered = newRandomID()
+			rendered, origin, fallback = newRandomID(), "random", true
+		}
+		if origins != nil {
+			origins.record(key, origin, fallback)
 		}
 		header.Set(key, rendered)
 	}

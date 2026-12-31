@@ -11,7 +11,9 @@
   "continuity": {
     "title": "Responses cache continuity",
     "direction": "Selection order: #{{from}} → #{{to}}",
-    "scope": "This local comparison uses saved inbound requests and final responses, not outbound requests or raw network captures. It cannot establish a shared session or a cache hit.",
+    "scope": "This compares saved inbound requests in selection order and lists final response counts. Inbound content may differ from what was sent upstream. It cannot establish a shared session or a cache hit.",
+    "outboundScope": "Each log describes its own hop. Previous means the last outbound request with the same session hint, caller and route, not necessarily another selected request. Without comparison data, changes cannot be determined.",
+    "loadInputs": "Compare saved inbound requests (read IO)",
     "unavailable": "Cannot compare inbound requests because a saved body is missing or unreadable.",
     "overview": "Request overview",
     "key": "Inbound cache key",
@@ -41,9 +43,9 @@
     "title": "Shared cache prefix",
     "length": "Shared prefix entries",
     "composition": "of which tools {{tools}} · system {{system}} · messages {{messages}}",
-    "none": "These requests share no prefix at all - the very first entry differs, so nothing can be reused.",
+    "none": "The saved inbound requests differ at the first entry and share no prefix.",
     "insufficient": "Fewer than two requests with recorded bodies; shared prefix and divergence cannot be determined.",
-    "note": "The prefix follows the cache's actual render order: tools, then system, then messages. Any change inside the prefix invalidates everything after it."
+    "note": "Saved inbound requests are compared in this order: tools, system prompts, messages. This does not establish whether the upstream cache was hit."
   },
   "diverge": {
     "title": "Where each request diverges"
@@ -82,7 +84,8 @@
     "safety": "Strict allowlist: non-identifying numbers, known statuses and structural counts only; no names, raw content, credentials, error text, URLs, trace/session, or raw IDs.",
     "truncated": "Summary reached the limit and was truncated",
     "limitations": {
-      "metadataOnly": "Single-log diagnosis uses metadata only; it does not read request IO or infer a shared prefix. See request comparison for prefix analysis.",
+      "metadataOnly": "Single-log diagnosis uses metadata only; it does not read request IO or infer a shared prefix.",
+      "noIORead": "Only log metadata was compared. Request IO was not read and no inbound prefix or divergence was inferred.",
       "peerUnavailable": "No comparable successful sample with the same request name/model is available on the current page; latency and tokens cannot be compared. No new network request was made.",
       "insufficientIO": "Fewer than 2 requests have valid IO; shared prefix and divergence are not inferred."
     },
@@ -157,9 +160,9 @@
       "none": "No extra notes",
       "statusError": "Request status is failed (raw error text omitted).",
       "statusRunning": "Request is still running.",
-      "missingIO": "Request IO was not recorded, so body structure cannot be analyzed.",
+      "missingIO": "Request IO was not recorded. The request body and the exact point of divergence are unavailable.",
       "retries": "Retried {{value}} time(s).",
-      "cacheMiss": "Prompt tokens are greater than 0 but cached tokens are 0; caching may not be effective.",
+      "cacheMiss": "Prompt tokens are greater than 0 and cache reads are 0.",
       "cacheUnknown": "Prompt tokens are 0, so cache hit rate is unknown.",
       "backupUsed": "This request was served by a backup association.",
       "bridged": "This request went through protocol conversion.",
@@ -170,7 +173,7 @@
       "noSharedPrefix": "At least two requests have valid IO, but the very first entry differs, so there is no shared prefix.",
       "failedRequests": "{{value}} request(s) failed.",
       "totalRetries": "{{value}} retry attempt(s) in total.",
-      "cacheMissCount": "{{value}} request(s) have prompt tokens greater than 0 with 0 cached tokens.",
+      "cacheMissCount": "{{value}} request(s) have positive input token counts and zero cache reads.",
       "cacheUnknownCount": "{{value}} request(s) have 0 prompt tokens, so cache hit rate is unknown."
     }
   }

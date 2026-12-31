@@ -163,6 +163,13 @@ func TestTestReactHandlerRejectsNonOpenAIStyle(t *testing.T) {
 	}
 }
 
+func TestFindChatModelRejectsConflictingHeaders(t *testing.T) {
+	setupTestHandlerDB(t, consts.StyleOpenAI, `{}`, "", map[string]string{"X-Test": "first", "x-test": "second"}, false)
+	if _, err := FindChatModel(t.Context(), "1"); err == nil {
+		t.Fatal("probe must reject conflicting headers")
+	}
+}
+
 // 断言 FindChatModel 把自定义头与透传开关一并取出——两个端点都靠它拿配置。
 func TestFindChatModelCarriesHeaderConfig(t *testing.T) {
 	setupTestHandlerDB(t, consts.StyleOpenAI, `{"base_url":"http://example.invalid","api_key":"k"}`, "http://proxy.invalid:8080",
