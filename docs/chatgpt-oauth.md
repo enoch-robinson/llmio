@@ -82,7 +82,11 @@ Fast 调整同一模型的处理速度，不降低 `reasoning.effort`，也不�
 
 升级前先停服，备份完整数据目录和加密密钥，再用副本验证[SQLite 启动迁移](db-schema.md#启动迁移)。支持迁移的版本会自动将 V1 升至 V2，新增 `model_with_providers.cache_session_policy`，已有关联默认使用 `passthrough`。
 
-在「模型管理 → 模型关联」编辑 ChatGPT OAuth 线路。「透传（默认）」（`passthrough`）不增加会话头。「增强会话关联」（`affinity`）是可选实验，不保证命中。只有客户端和最终请求体中的 `prompt_cache_key` 相同且为 1–64 位 ASCII 字母、数字或 `_.:-` 时，才从授权时间、设备 Key 的内部编号、实际模型和缓存键生成稳定摘要，作为官方推理请求的 `session_id` 头。摘要只用于会话分组，不用于鉴权；不会改变请求体缓存键、日志 Session ID 或请求追踪标识。切回默认策略即可停用。缓存键缺失或不适合关联时跳过增强，不透传设备头、不补键、不为此重试。
+在「模型管理 → 模型关联」编辑 ChatGPT OAuth 线路。「透传（默认）」（`passthrough`）不增加会话头。「增强会话关联」（`affinity`）按 [Codex 的会话头约定](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/requests/headers.rs)向官方推理端点发送 `session-id` 和 `thread-id`，不发送下划线形式的 `session_id`。这是可选实验，不保证命中。切回默认策略即可停用。
+
+- 会话依次取有效的入站 `session-id`、`X-Opencode-Session`、请求体 `prompt_cache_key`。线程依次取有效的 `thread-id`、`X-Opencode-Session`、已选会话。子线程可以共享父会话而保留独立的线程标识。
+- 标识限 1–64 位 ASCII 字母、数字或 `_.:-`。重复或无效的头不参与选择。入站、出站都无缓存键时仍可使用有效会话头；若缓存键被新增、删除、替换或本身无效，则跳过增强。没有会话线索时不随机补值。
+- 头值是按授权时间、设备 Key 内部编号和实际模型隔离的稳定摘要，不原样转发设备头。增强不改变请求体缓存键、日志 Session ID、追踪标识或重试行为。旧日志的「已应用会话头」可能指旧版 `session_id`，请用升级后的新请求验证。
 
 不开启 IO 也可在日志详情和复制诊断中查看缓存键是否存在、出站请求是否设置会话头、缓存模式、输入内容与工具结果的显式断点数以及跳过原因。订阅日志的「本跳缓存键变化」（`prompt_tokens_details.cache_diagnostic.key_changed`）比较本机入站和订阅请求准备后的 `prompt_cache_key`：新增、删除或替换字符串键为 `true`，相同为 `false`；两端均无键、类型无法比较或旧日志没有此字段时不显示。它不比较相邻请求，也不代表上游接受或复用了缓存。诊断不保存键值或摘要；开启 IO 时，保存的入站正文仍可能含原始键。
 

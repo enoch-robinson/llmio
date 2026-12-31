@@ -31,7 +31,7 @@ func TestCacheKeyChangeDiagnostic(t *testing.T) {
 		for _, policy := range []string{"passthrough", "affinity"} {
 			t.Run(policy+"/"+tc.name, func(t *testing.T) {
 				var d models.CacheDiagnostic
-				ctx := WithCacheOptions(t.Context(), []byte(tc.before), []byte(tc.after), policy, func(got models.CacheDiagnostic) { d = got })
+				ctx := WithCacheOptions(t.Context(), []byte(tc.before), []byte(tc.after), nil, policy, func(got models.CacheDiagnostic) { d = got })
 				new(boundTransport).applyCacheOptions(httptest.NewRequestWithContext(ctx, "POST", "/", nil))
 				raw, err := json.Marshal(d)
 				checkErr(t, err)
@@ -64,12 +64,16 @@ func TestCacheAffinity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var d models.CacheDiagnostic
-			ctx := WithCacheOptions(t.Context(), []byte(tc.original), []byte(tc.body), tc.policy, func(got models.CacheDiagnostic) { d = got })
+			ctx := WithCacheOptions(t.Context(), []byte(tc.original), []byte(tc.body), nil, tc.policy, func(got models.CacheDiagnostic) { d = got })
 			tr := boundTransport{DeviceID: 1, model: "m", authorizedAt: time.Unix(100, 0)}
 			send := func(tr boundTransport) string {
 				r := httptest.NewRequestWithContext(ctx, "POST", "/", nil)
 				tr.applyCacheOptions(r)
-				return r.Header.Get("session_id")
+				id := r.Header.Get("session-id")
+				if r.Header.Get("thread-id") != id || r.Header.Get("session_id") != "" {
+					t.Fatal("unexpected subscription session or thread header")
+				}
+				return id
 			}
 			id := send(tr)
 			if (id != "") != tc.applied || d.SessionHeaderApplied != tc.applied || d.SkipReason != tc.reason || d.CacheMode != "implicit" {
@@ -99,6 +103,33 @@ func TestCacheAffinity(t *testing.T) {
 	}
 }
 
+func TestCacheAffinityHeaderBoundaries(t *testing.T) {
+	const key = `{"prompt_cache_key":"client"}`
+	for _, tc := range []struct {
+		name, policy, original, prepared string
+		values                           []string
+	}{
+		{"disabled", "passthrough", key, key, []string{"private-session"}},
+		{"ambiguous", "affinity", `{}`, `{}`, []string{"private-a", "private-b"}},
+		{"changed key", "affinity", key, `{"prompt_cache_key":"other"}`, []string{"private-session"}},
+		{"removed key", "affinity", key, `{}`, []string{"private-session"}},
+		{"added key", "affinity", `{}`, key, []string{"private-session"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := http.Header{"Session-Id": tc.values, "Thread-Id": {"private-thread"}}
+			var d models.CacheDiagnostic
+			ctx := WithCacheOptions(t.Context(), []byte(tc.original), []byte(tc.prepared), source, tc.policy, func(got models.CacheDiagnostic) { d = got })
+			r := httptest.NewRequestWithContext(ctx, "POST", "/", nil)
+			new(boundTransport).applyCacheOptions(r)
+			raw, err := json.Marshal(d)
+			checkErr(t, err)
+			if len(r.Header) != 0 || d.SessionHeaderApplied || strings.Contains(string(raw), "private-") {
+				t.Fatal("unexpected affinity or unredacted session diagnostic")
+			}
+		})
+	}
+}
+
 func TestCacheAffinityAcrossTurns(t *testing.T) {
 	m := connectedManager(t)
 	m.refresh = func(_ context.Context, c siwc.Credentials) (siwc.Credentials, error) {
@@ -107,7 +138,10 @@ func TestCacheAffinityAcrossTurns(t *testing.T) {
 	}
 	var session string
 	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
-		session = r.Header.Get("session_id")
+		session = r.Header.Get("session-id")
+		if r.Header.Get("thread-id") != session || r.Header.Get("session_id") != "" || r.Header.Get("X-Client-Request-Id") != "" {
+			t.Fatal("unexpected outbound session headers")
+		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}, nil
 	})
 	const prefix = `{"prompt_cache_key":"thread","messages":[{"role":"user","content":[{"type":"text","text":"first","prompt_cache_breakpoint":{"mode":"explicit"}}]}`
@@ -120,9 +154,12 @@ func TestCacheAffinityAcrossTurns(t *testing.T) {
 		body, _, _, err := planbridge.PrepareWithClientTier(raw, nil, "visible", true, "client")
 		checkErr(t, err)
 		var diag models.CacheDiagnostic
-		ctx := WithCacheOptions(t.Context(), raw, body, policy, func(d models.CacheDiagnostic) { diag = d })
+		ctx := WithCacheOptions(t.Context(), raw, body, nil, policy, func(d models.CacheDiagnostic) { diag = d })
 		req := responseRequest(ctx, string(body))
 		req.Header.Set("session_id", "client")
+		req.Header.Set("session-id", "client")
+		req.Header.Set("thread-id", "client")
+		req.Header.Set("X-Client-Request-Id", "client")
 		res, err := tr.RoundTrip(req)
 		checkErr(t, err)
 		res.Body.Close()
@@ -153,7 +190,7 @@ func TestInvalidCacheKey(t *testing.T) {
 	for _, key := range []any{"", "test\r\nother: value", strings.Repeat("a", 65), "abc def", 42, []string{"test"}} {
 		raw, _ := json.Marshal(map[string]any{"prompt_cache_key": key})
 		var d models.CacheDiagnostic
-		ctx := WithCacheOptions(t.Context(), raw, raw, "affinity", func(got models.CacheDiagnostic) { d = got })
+		ctx := WithCacheOptions(t.Context(), raw, raw, http.Header{"Session-Id": {"ses_valid"}}, "affinity", func(got models.CacheDiagnostic) { d = got })
 		r := httptest.NewRequestWithContext(ctx, "POST", "/", nil)
 		tr := boundTransport{}
 		tr.applyCacheOptions(r)

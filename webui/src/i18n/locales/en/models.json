@@ -210,7 +210,7 @@
       "label": "ChatGPT cache session policy",
       "passthrough": "Pass through (default)",
       "affinity": "Enhance session affinity",
-      "hint": "Enhanced affinity uses only a valid cache key already in the request to signal session affinity upstream. Cache hits are not guaranteed."
+      "hint": "Enhanced affinity derives upstream session and thread IDs from valid session headers or a cache key. Cache hits are not guaranteed."
     },
     "add_title": "Add Association",
     "edit_title": "Edit Association",
