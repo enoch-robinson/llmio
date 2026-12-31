@@ -748,26 +748,97 @@ it.each([
 })
 
 describe("关联表单 · ChatGPT OAuth", () => {
-  const cache = "ChatGPT 缓存会话策略"
+  const advanced = "高级设置"
+  const cache = "自动关联会话"
   const tier = "ChatGPT 服务档位"
   const subscription = provider({ Type: "chatgpt-oauth" })
+  const regular = provider({ ID: 12, Name: "prov-b" })
+  const create = vi.mocked(api.createModelProvider)
 
-  it("旧关联的空策略默认透传，可改为增强会话关联", async () => {
-    const form = await edit({ CacheSessionPolicy: "" }, [subscription])
-    const policy = form.getByRole("combobox", { name: cache })
-    expect(policy).toHaveTextContent("透传（默认）")
+  async function selectProvider(form: Queries, name: string) {
+    await user.click(form.getByRole("combobox", { name: "提供商" }))
+    await user.click(await screen.findByRole("option", { name }))
+  }
+
+  async function add() {
+    getProviders.mockResolvedValue([subscription, regular])
+    create.mockResolvedValue(association())
+    await list()
+    await click("添加关联")
+    const form = await dialog()
+    await selectProvider(form, subscription.Name)
+    return form
+  }
+
+  async function submitNew(form: Queries) {
+    change(upstream(form), "gpt-new")
+    await click("创建", form)
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+    return create.mock.calls[0][0]
+  }
+
+  it("手动新建订阅关联时默认提交 affinity", async () => {
+    const form = await add()
+    expect(await submitNew(form)).toMatchObject({ provider_id: 11, cache_session_policy: "affinity" })
+  })
+
+  async function openAdvanced(form: Queries) {
+    expect(button(advanced, form)).toHaveAttribute("aria-expanded", "false")
+    absent(form.queryByRole("switch", { name: cache }))
+    await click(advanced, form)
+    return form.getByRole("switch", { name: cache })
+  }
+
+  it("新建默认开启，手动关闭后切到普通提供商再切回仍关闭", async () => {
+    const form = await add()
+    const policy = await openAdvanced(form)
+    expect(policy).toBeChecked()
+    expect(policy).toHaveAccessibleDescription(/关闭不影响缓存参数.*开启不保证缓存命中/)
     await user.click(policy)
-    await user.click(screen.getByRole("option", { name: "增强会话关联" }))
+    await selectProvider(form, regular.Name)
+    absent(form.queryByText(advanced))
+    await selectProvider(form, subscription.Name)
+    expect(await openAdvanced(form)).not.toBeChecked()
+    expect(await submitNew(form)).toMatchObject({ cache_session_policy: "passthrough" })
+  })
+
+  it("新建时切到普通提供商不提交订阅选项", async () => {
+    const form = await add()
+    await selectProvider(form, regular.Name)
+    const payload = await submitNew(form)
+    expect(payload.provider_id).toBe(regular.ID)
+    expect(payload).not.toHaveProperty("tier_policy")
+    expect(payload).not.toHaveProperty("fast_fallback")
+    expect(payload).not.toHaveProperty("cache_session_policy")
+  })
+
+  it("旧关联的空策略默认关闭，可开启后折叠保存", async () => {
+    const form = await edit({ CacheSessionPolicy: "" }, [subscription])
+    const policy = await openAdvanced(form)
+    expect(policy).not.toBeChecked()
+    await user.click(policy)
+    await click(advanced, form)
     await expectUpdate(form, { cache_session_policy: "affinity" })
   })
 
-  it("回填增强会话关联，可改回透传", async () => {
-    const form = await edit({ CacheSessionPolicy: "affinity" }, [subscription])
-    const policy = form.getByRole("combobox", { name: cache })
-    expect(policy).toHaveTextContent("增强会话关联")
+  it("编辑已开启的关联，手动关闭后切换提供商再切回仍提交透传", async () => {
+    const form = await edit({ CacheSessionPolicy: "affinity" }, [subscription, regular])
+    const policy = await openAdvanced(form)
+    expect(policy).toBeChecked()
     await user.click(policy)
-    await user.click(screen.getByRole("option", { name: "透传（默认）" }))
+    await selectProvider(form, regular.Name)
+    await selectProvider(form, subscription.Name)
+    expect(await openAdvanced(form)).not.toBeChecked()
+    change(upstream(form), "gpt-new")
     await expectUpdate(form, { cache_session_policy: "passthrough" })
+  })
+
+  it.each([undefined, "", "passthrough", "affinity"] as const)("只改模型名时省略未变的会话策略 %s", async policy => {
+    const form = await edit({ CacheSessionPolicy: policy }, [subscription])
+    change(upstream(form), "gpt-new")
+    const payload = await save(form)
+    expect(payload.provider_name).toBe("gpt-new")
+    expect(payload).not.toHaveProperty("cache_session_policy")
   })
 
   it("回填策略与降级，仅标准时清除降级", async () => {
@@ -778,15 +849,16 @@ describe("关联表单 · ChatGPT OAuth", () => {
     await user.click(policy)
     await user.click(screen.getByRole("option", { name: "仅标准" }))
     absent(form.queryByText(/上游明确拒绝/))
-    await expectUpdate(form, { tier_policy: "standard", fast_fallback: false, cache_session_policy: "passthrough" })
+    const payload = await save(form)
+    expect(payload).toMatchObject({ tier_policy: "standard", fast_fallback: false })
+    expect(payload).not.toHaveProperty("cache_session_policy")
   })
 
   it("订阅转普通显式清空策略与降级", async () => {
     update.mockResolvedValue(association({ ProviderID: 12 }))
-    const form = await edit({ TierPolicy: "fast", FastFallback: true, CacheSessionPolicy: "affinity" }, [subscription, provider({ ID: 12, Name: "prov-b" })])
+    const form = await edit({ TierPolicy: "fast", FastFallback: true, CacheSessionPolicy: "affinity" }, [subscription, regular])
     expect(form.getByRole("combobox", { name: tier })).toHaveTextContent("强制 Fast")
-    await user.click(form.getByRole("combobox", { name: "提供商" }))
-    await user.click(screen.getByRole("option", { name: "prov-b" }))
+    await selectProvider(form, regular.Name)
     absent(form.queryByText(tier))
     absent(form.queryByText(cache))
     change(upstream(form), "regular")
@@ -795,6 +867,7 @@ describe("关联表单 · ChatGPT OAuth", () => {
 
   it("普通关联不显示或发送订阅策略", async () => {
     const form = await edit({})
+    absent(form.queryByText(advanced))
     absent(form.queryByText(cache))
     absent(form.queryByText(tier))
     const payload = await save(form)

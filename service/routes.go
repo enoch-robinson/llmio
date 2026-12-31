@@ -145,12 +145,13 @@ func (r RouteForm) Replace(ctx context.Context, id uint) error {
 }
 
 const defaultRouteWeight = 1
+const defaultChatGPTSessionPolicy = "affinity"
 
 func validRouteWeight(weight int) bool {
 	return weight > 0
 }
 
-func validateRoutePolicies(tx *gorm.DB, providerID uint, route *models.ModelWithProvider) error {
+func resolveRoutePolicies(tx *gorm.DB, providerID uint, route *models.ModelWithProvider, creating bool) error {
 	switch route.CacheSessionPolicy {
 	case "", "passthrough", "affinity":
 	default:
@@ -165,14 +166,19 @@ func validateRoutePolicies(tx *gorm.DB, providerID uint, route *models.ModelWith
 	default:
 		return ErrInvalidTierPolicy
 	}
-	if route.TierPolicy == "" && !route.FastFallback && route.CacheSessionPolicy != "affinity" {
+	useDefault := creating && route.CacheSessionPolicy == ""
+	requiresSubscription := route.TierPolicy != "" || route.FastFallback || route.CacheSessionPolicy == "affinity"
+	if !useDefault && !requiresSubscription {
 		return nil
 	}
 	var count int64
 	if err := tx.Model(&models.Provider{}).Where("id = ? AND type = ?", providerID, consts.StyleChatGPT).Count(&count).Error; err != nil {
 		return err
 	}
-	if count == 0 {
+	if useDefault && count > 0 {
+		route.CacheSessionPolicy = defaultChatGPTSessionPolicy
+	}
+	if count == 0 && requiresSubscription {
 		if route.CacheSessionPolicy == "affinity" {
 			return ErrInvalidCacheSessionPolicy
 		}
@@ -198,7 +204,7 @@ func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
 		return ErrInvalidRouteWeight
 	}
 	return writeRoute(ctx, func(tx *gorm.DB) error {
-		if err := validateRoutePolicies(tx, route.ProviderID, route); err != nil {
+		if err := resolveRoutePolicies(tx, route.ProviderID, route, true); err != nil {
 			return err
 		}
 		return tx.Create(route).Error
@@ -255,7 +261,7 @@ func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider,
 		current.TierPolicy = lo.FromPtrOr(policy, current.TierPolicy)
 		current.FastFallback = lo.FromPtrOr(fallback, current.FastFallback)
 		current.CacheSessionPolicy = cmp.Or(updates.CacheSessionPolicy, current.CacheSessionPolicy)
-		if err := validateRoutePolicies(tx, providerID, &current); err != nil {
+		if err := resolveRoutePolicies(tx, providerID, &current, false); err != nil {
 			return err
 		}
 		if err := tx.Model(&current).Omit("tier_policy", "fast_fallback").Updates(&updates).Error; err != nil {

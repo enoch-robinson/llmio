@@ -339,6 +339,10 @@ function createAutofill(
   return { subscribe, sync, cancel, reset, adoptCandidate, refreshAutofill: () => search(true) };
 }
 
+function initialCachePolicy(row?: ModelWithProvider) {
+  return row ? row.CacheSessionPolicy || "passthrough" : "affinity";
+}
+
 function initialValues(modelId: number, row?: ModelWithProvider): ModelProviderFormValues {
   const extra = row?.ExtraBody;
   return {
@@ -347,7 +351,7 @@ function initialValues(modelId: number, row?: ModelWithProvider): ModelProviderF
     provider_name: row?.ProviderModel ?? "",
     tool_call: row?.ToolCall ?? false,
     tier_policy: row?.TierPolicy || "client",
-    cache_session_policy: row?.CacheSessionPolicy || "passthrough",
+    cache_session_policy: initialCachePolicy(row),
     fast_fallback: row?.TierPolicy !== "standard" && !!row?.FastFallback,
     structured_output: row?.StructuredOutput ?? false,
     image: row?.Image ?? false,
@@ -442,7 +446,7 @@ export const useModelProviderForm = ({
       model_id: editing?.ModelID ?? values.model_id,
       ...(subscription && {
         tier_policy: tier_policy ?? "client",
-        cache_session_policy,
+        ...(!editing || cache_session_policy !== initialCachePolicy(editing) ? { cache_session_policy } : {}),
         fast_fallback: tier_policy !== "standard" && !!fast_fallback,
       }),
       backup: values.backup ?? false,

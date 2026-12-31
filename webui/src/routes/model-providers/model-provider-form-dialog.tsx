@@ -14,8 +14,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Spinner } from "@/components/ui/spinner";
-import { RefreshCw } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { getProviderModels, type ProviderModel } from "@/lib/api";
 import { useResource } from "@/lib/use-resource";
@@ -148,7 +150,6 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
                 if (isModel) return;
                 form.setValue("provider_name", "");
                 form.setValue("tier_policy", "client");
-                form.setValue("cache_session_policy", "passthrough");
                 form.setValue("fast_fallback", false);
               }}
             >
@@ -317,20 +318,28 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
                       </FormItem>
                     )} />
                   )}
-                  <FormField control={form.control} name="cache_session_policy" render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t("association_form.cache_session.label")}</FormLabel>
-                      <Select value={field.value} onValueChange={field.onChange}>
-                        <FormControl><SelectTrigger className="w-full"><SelectValue /></SelectTrigger></FormControl>
-                        <SelectContent>
-                          {(["passthrough", "affinity"] as const).map(policy => (
-                            <SelectItem key={policy} value={policy}>{t(`association_form.cache_session.${policy}`)}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormDescription>{t("association_form.cache_session.hint")}</FormDescription>
-                    </FormItem>
-                  )} />
+                  <Collapsible className="rounded-lg border">
+                    <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-lg p-3 text-sm font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
+                      <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-data-[state=open]:rotate-180" />
+                      {t("association_form.advanced")}
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="border-t p-3">
+                      <FormField control={form.control} name="cache_session_policy" render={({ field }) => (
+                        <FormItem>
+                          <div className="flex items-center justify-between gap-3">
+                            <FormLabel>{t("association_form.cache_session.label")}</FormLabel>
+                            <FormControl>
+                              <Switch
+                                checked={field.value === "affinity"}
+                                onCheckedChange={checked => field.onChange(checked ? "affinity" : "passthrough")}
+                              />
+                            </FormControl>
+                          </div>
+                          <FormDescription className="text-xs">{t("association_form.cache_session.hint")}</FormDescription>
+                        </FormItem>
+                      )} />
+                    </CollapsibleContent>
+                  </Collapsible>
                 </div>
               )}
               <FormLabel>{t('association_form.capabilities')}</FormLabel>

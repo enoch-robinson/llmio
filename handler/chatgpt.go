@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -44,6 +45,8 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))
+	group.GET("/session-affinity", chatGPTSessionAffinity(m))
+	group.POST("/session-affinity", chatGPTSessionAffinity(m))
 	group.POST("/fast/test", testChatGPTFast(m))
 	group.GET("/fast/stats", chatGPTReport(m, true))
 	group.POST("/pair", func(c *gin.Context) {
@@ -98,6 +101,48 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 		syncAuthorizedAccount(c.Request.Context(), m)
 		common.Success(c, nil)
 	})
+}
+
+func chatGPTSessionAffinity(m *chatgpt.Manager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		apply := c.Request.Method == http.MethodPost
+		var req struct {
+			AuthorizedAt time.Time `json:"authorized_at"`
+			Revision     string    `json:"revision"`
+			Confirm      bool      `json:"confirm"`
+		}
+		if apply {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+			if c.ShouldBindJSON(&req) != nil || !req.Confirm || req.Revision == "" {
+				common.BadRequest(c, "Confirm a session affinity preview first")
+				return
+			}
+		} else {
+			req.AuthorizedAt, _ = time.Parse(time.RFC3339Nano, c.Query("authorized_at"))
+		}
+		var data any
+		ctx := c.Request.Context()
+		err := m.WithAuthorizedProvider(req.AuthorizedAt, func(providerID uint) error {
+			if apply {
+				updated, err := service.EnableChatGPTSessionAffinity(ctx, providerID, req.AuthorizedAt, req.Revision)
+				data = gin.H{"updated": updated}
+				return err
+			}
+			preview, err := service.PreviewChatGPTSessionAffinity(ctx, providerID, req.AuthorizedAt)
+			data = preview
+			return err
+		})
+		switch {
+		case errors.Is(err, chatgpt.ErrUnavailable):
+			common.BadRequest(c, "ChatGPT authorization changed")
+		case errors.Is(err, service.ErrChatGPTRoutesChanged):
+			common.BadRequest(c, service.ErrChatGPTRoutesChanged.Error())
+		case err != nil:
+			common.InternalServerError(c, "Could not process ChatGPT session affinity")
+		default:
+			common.Success(c, data)
+		}
+	}
 }
 
 func syncAuthorizedAccount(ctx context.Context, m *chatgpt.Manager) {

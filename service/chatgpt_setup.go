@@ -188,6 +188,7 @@ func ensureChatGPTModelRoute(tx *gorm.DB, providerID uint, upstream, modelName, 
 		Image:            capabilities.Image,
 	}
 	route := form.newRoute(policy, false, defaultRouteWeight)
+	route.CacheSessionPolicy = defaultChatGPTSessionPolicy
 	if err := tx.Create(route).Error; err != nil {
 		return fmt.Errorf("create ChatGPT route: %w", err)
 	}

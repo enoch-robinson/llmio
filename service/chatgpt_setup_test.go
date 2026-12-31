@@ -124,7 +124,7 @@ func TestSetupChatGPTDeviceCreatesModelRouteAndRestrictedKey(t *testing.T) {
 	want := models.ModelWithProvider{
 		Model: routes[0].Model, ModelID: model.ID, ProviderID: provider.ID, ProviderModel: "gpt-5-codex",
 		Status: new(true), Backup: new(false), ToolCall: new(true), Weight: 1,
-		CacheSessionPolicy: "passthrough",
+		CacheSessionPolicy: "affinity",
 		StructuredOutput:   new(false), Image: new(false), WithHeader: new(false),
 		CustomerHeaders: map[string]string{}, ExtraBody: map[string]any{},
 		InputPrice: new(0.0), CacheReadPrice: new(0.0), OutputPrice: new(0.0),
@@ -185,7 +185,7 @@ func TestSetupChatGPTDeviceModels(t *testing.T) {
 	}
 	for i, policy := range []string{"standard", "fast"} {
 		r := routes[i]
-		if r.ProviderID != p.ID || r.ProviderModel != "real-fast" || r.Image == nil || !*r.Image || r.TierPolicy != policy || r.FastFallback {
+		if r.ProviderID != p.ID || r.ProviderModel != "real-fast" || r.Image == nil || !*r.Image || r.TierPolicy != policy || r.FastFallback || r.CacheSessionPolicy != "affinity" {
 			t.Fatalf("incorrect mapping for %s: %+v", policy, r)
 		}
 	}
@@ -199,9 +199,10 @@ func TestSetupChatGPTDeviceModelsReuseClientAndPreserveKey(t *testing.T) {
 	if err := db.First(&route).Error; err != nil || route.TierPolicy != "" || route.FastFallback {
 		t.Fatalf("wrong single-model defaults: %v", err)
 	}
+	requireNoError(t, db.Model(&route).Update("cache_session_policy", "passthrough").Error)
 	_, err = SetupChatGPTDeviceModels(t.Context(), p.ID, "real", "base", "express", "two", ChatGPTSetupCapabilities{})
 	requireNoError(t, err)
-	if err := db.First(&route, route.ID).Error; err != nil || route.TierPolicy != "" {
+	if err := db.First(&route, route.ID).Error; err != nil || route.TierPolicy != "" || route.CacheSessionPolicy != "passthrough" {
 		t.Fatalf("legacy policy was overwritten: %v", err)
 	}
 	requireNoError(t, db.Model(&route).Updates(map[string]any{"tier_policy": "client", "fast_fallback": true}).Error)

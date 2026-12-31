@@ -54,6 +54,15 @@
     "write": "快取寫入",
     "invalid": "異常",
     "title": "快取與串流診斷",
+    "subscription": {
+      "hit": "已命中",
+      "miss": "本次未命中",
+      "invalid": "無效",
+      "affinity": "自動工作階段關聯",
+      "applied": "已套用",
+      "notApplied": "未套用",
+      "details": "技術細節"
+    },
     "streamTerminal": "串流終態",
     "terminal": {
       "completed": "已完成",

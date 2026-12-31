@@ -108,6 +108,76 @@ describe("LogDetailSheet · 按 ID 读取", () => {
   })
 })
 
+describe("LogDetailSheet · ChatGPT 订阅缓存", () => {
+  const diagnostic = {
+    session_policy: "affinity", key_present: true, upstream_key_present: true, key_changed: false,
+    session_header_applied: true, cache_mode: "implicit", explicit_breakpoints: 0,
+  } as const
+
+  it.each([
+    [100, { cached_tokens: 25 }, "25", "已命中", "25.0%"],
+    [100, { cached_tokens: 0, cache_write_tokens: 20 }, "0", "本次未命中", "0.0%"],
+    [100, { cached_tokens: 0, cache_unreported: true }, "未上报", null, "—"],
+    [100, undefined, "未上报", null, "—"],
+    [100, { cached_tokens: 0, cache_invalid: true }, "无效", null, "—"],
+    [100, { cached_tokens: 101 }, "无效", null, "—"],
+    [0, { cached_tokens: 0 }, "0", null, "—"],
+    [0, undefined, "—", null, "—"],
+  ] as const)("输入 %i，读取和命中率只依据有效计量：%j", (prompt, details, read, result, rate) => {
+    renderSheet({ log: log({ upstream_style: "chatgpt-oauth", prompt_tokens: prompt, prompt_tokens_details: details }) })
+    const reading = screen.getByText("缓存读取").nextElementSibling
+    expect(reading?.textContent).toBe(read + (result ?? ""))
+    expect(screen.getByText("缓存命中率").nextElementSibling?.textContent).toBe(rate)
+    expect(screen.queryByText("自动会话关联")).not.toBeInTheDocument()
+    if (!details) expect(screen.queryByRole("button", { name: "技术细节" })).not.toBeInTheDocument()
+  })
+
+  it("只有 TTL 时也可查看明细，不推断会话关联或读取量", async () => {
+    const user = userEvent.setup()
+    renderSheet({ log: log({ upstream_style: "chatgpt-oauth", prompt_tokens_details: {
+      cache_write_tokens_details: { ttl_30m_tokens: 0 },
+    } }) })
+    expect(screen.getByText("缓存读取").nextElementSibling).toHaveTextContent("未上报")
+    expect(screen.queryByText("自动会话关联")).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "技术细节", expanded: false }))
+    expect(screen.getByText("30 分钟写入").nextElementSibling).toHaveTextContent("0")
+    expect(screen.getByText("12 小时写入").nextElementSibling).toHaveTextContent("未知")
+  })
+
+  it("自动会话关联与命中分开显示，键盘可展开诊断，切换日志后重新折叠", async () => {
+    const user = userEvent.setup()
+    const subscription = log({ upstream_style: "chatgpt-oauth", ChatIO: false, prompt_tokens_details: {
+      cached_tokens: 0, cache_write_tokens: 37, stream_terminal: "completed",
+      cache_write_tokens_details: { ttl_30m_tokens: 37, ttl_12h_tokens: 0 }, cache_diagnostic: diagnostic,
+    } })
+    const rerender = renderSheet({ log: subscription })
+    expect(screen.getByText("自动会话关联").nextElementSibling).toHaveTextContent("已应用")
+    expect(screen.getByText("本次未命中")).toBeVisible()
+    const toggle = screen.getByRole("button", { name: "技术细节", expanded: false })
+    expect(screen.queryByText("会话策略")).not.toBeInTheDocument()
+    expect(screen.queryByText("30 分钟写入")).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: "复制诊断" }))
+    expect(mocked.copyToClipboard.mock.calls[0][0]).toContain("12 小时写入: 0")
+    toggle.focus()
+    await user.keyboard("{Enter}")
+    expect(toggle).toHaveAttribute("aria-expanded", "true")
+    for (const [label, value] of [
+      ["流式终态", "已完成"], ["缓存写入", "37"], ["30 分钟写入", "37"], ["12 小时写入", "0"],
+      ["会话策略", "亲和"], ["本跳缓存键变化", "否"], ["已应用会话头", "是"], ["显式断点", "0"],
+    ]) expect(screen.getByText(label).nextElementSibling).toHaveTextContent(value)
+    await user.keyboard(" ")
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await user.click(toggle)
+    rerender({ log: { ...subscription, ID: 2, prompt_tokens_details: {
+      cached_tokens: 250, cache_diagnostic: { ...diagnostic, session_header_applied: false },
+    } } })
+    expect(screen.getByText("自动会话关联").nextElementSibling).toHaveTextContent("未应用")
+    expect(screen.getByText("已命中")).toBeVisible()
+    expect(screen.getByRole("button", { name: "技术细节", expanded: false })).toBeVisible()
+    expect(mocked.getLogById).not.toHaveBeenCalled()
+  })
+})
+
 describe("LogDetailSheet · 复制诊断", () => {
   it("详情和复制诊断保留缓存写入、TTL、布尔值和零断点，只陈述已知事实", async () => {
     const user = userEvent.setup()
@@ -172,6 +242,8 @@ describe("LogDetailSheet · 复制诊断", () => {
       expect(screen.getByText(label).nextElementSibling).toHaveTextContent(value)
       expect(markdown).toContain(`${label}: ${value}`)
     }
+    expect(screen.queryByText("自动会话关联")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "技术细节" })).not.toBeInTheDocument()
     expect(screen.getByText("缓存读取").nextElementSibling).toHaveTextContent("异常")
     expect(screen.queryByText("普通输入")).not.toBeInTheDocument()
     expect(markdown).toContain("缓存 Token: 异常")

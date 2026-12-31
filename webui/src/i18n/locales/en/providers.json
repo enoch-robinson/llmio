@@ -75,6 +75,18 @@
     "fetch_model_failed": "Failed to fetch provider models: {{message}}"
   },
   "chatgpt": {
+    "session_affinity": {
+      "title": "Automatically link sessions on existing routes?",
+      "scope": "This updates all routes for this provider where automatic session linking is off ({{count}} total), even if you turned it off manually. Disabled routes stay disabled. Linking sessions doesn’t guarantee cache hits.",
+      "dismiss_hint": "Choose “Keep current settings” to stop seeing this suggestion for this provider in this browser.",
+      "keep": "Keep current settings",
+      "enable": "Enable for all",
+      "confirm": "Confirm and enable for all",
+      "updated": "Automatic session linking enabled. Routes updated: {{count}}.",
+      "load_failed": "Could not check session linking settings for existing routes.",
+      "update_failed": "Could not confirm the update. Checking route settings again.",
+      "dismiss_failed": "This browser couldn’t save your preference. You may see this suggestion again."
+    },
     "fast": {
       "status": {
         "unknown": "Unconfirmed",

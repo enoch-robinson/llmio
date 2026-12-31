@@ -74,6 +74,7 @@ let user: ReturnType<typeof userEvent.setup>
 beforeEach(async () => {
   vi.resetAllMocks()
   user = userEvent.setup()
+  api.getChatgptSessionAffinity.mockResolvedValue({ count: 0, revision: "" })
   api.createChatgptPairing.mockResolvedValue({ code: "PAIR-1" })
   api.createChatgptLocalLogin.mockResolvedValue({ url: officialUrl })
   api.cancelChatgptPairing.mockResolvedValue(undefined)
@@ -125,6 +126,145 @@ function externalLink(name: string, href: string) {
   expect(link).toHaveAttribute("target", "_blank")
   expect(link).toHaveAttribute("rel", "noopener noreferrer")
 }
+
+describe("ChatGPT OAuth 面板 · 已有线路自动关联会话", () => {
+  const preview = api.getChatgptSessionAffinity
+  const enable = api.enableChatgptSessionAffinity
+  const suggestion = { count: 3, revision: "revision-a" }
+  const keep = "保持现状"
+  const all = "全部开启"
+  const confirmAll = "确认全部开启"
+
+  beforeEach(() => {
+    preview.mockResolvedValue(suggestion)
+  })
+
+  it("仅在打开并核对当前连接后读取，关闭前的旧结果不能覆盖重开的零条结果", async () => {
+    const { onStatusChange, setOpen } = panel(authorized, false)
+    await waitFor(() => expect(onStatusChange).toHaveBeenCalled())
+    expect(preview).not.toHaveBeenCalled()
+    const disconnected = nextRead()
+    setOpen(true)
+    await disconnected(status())
+    expect(preview).not.toHaveBeenCalled()
+    setOpen(false)
+    const stale = deferNextInAct(preview)
+    setOpen(true)
+    await waitFor(() => expect(preview).toHaveBeenCalledWith(authorized.authorized_at))
+    setOpen(false)
+    const current = nextRead()
+    preview.mockResolvedValueOnce({ count: 0, revision: "" })
+    setOpen(true)
+    expect(preview).toHaveBeenCalledTimes(1)
+    await current(fastAccount)
+    expect(preview.mock.calls).toEqual([[authorized.authorized_at], [authorizedAt]])
+    await stale.resolve(suggestion)
+    noButtons(all, keep)
+  })
+
+  it("保持现状只按供应商保存标记，同一供应商换授权也不再打扰", async () => {
+    const stored = vi.spyOn(Storage.prototype, "setItem")
+    const { setOpen } = panel(authorized, true)
+    await click(keep)
+    noButtons(all, keep)
+    expect(enable).not.toHaveBeenCalled()
+    expect(stored.mock.calls).toEqual([["llmio:chatgpt:session-affinity:dismissed:42", "1"]])
+    setOpen(false)
+    const same = nextRead()
+    setOpen(true)
+    await same(fastAccount)
+    noButtons(all, keep)
+    expect(preview).toHaveBeenCalledTimes(1)
+    setOpen(false)
+    read.mockResolvedValueOnce({ ...fastAccount, provider_id: 43 })
+    setOpen(true)
+    expect(await findButton(all)).toBeEnabled()
+  })
+
+  it("不能保存偏好时仍可关闭本次建议，并提示下次可能再次显示", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked") })
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked") })
+    panel(authorized)
+    await click(keep)
+    noButtons(all, keep)
+    expect(enable).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("无法保存偏好"))
+  })
+
+  it("说明全部范围和缓存限制，取消不提交，确认只发送一次并显示实际更新数", async () => {
+    const pending = deferNextInAct(enable)
+    panel(authorized)
+    await findButton(all)
+    present(/该供应商有 3 条线路.*曾手动关闭.*不保证缓存命中/, /此浏览器不再为该供应商/)
+    await click(all)
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(/3 条线路.*曾手动关闭.*停用线路.*不会重新启用/)
+    await user.keyboard("{Escape}")
+    expect(enable).not.toHaveBeenCalled()
+    await click(all)
+    const submit = await findButton(confirmAll)
+    act(() => { submit.click(); submit.click() })
+    expect(enable.mock.calls).toEqual([[authorized.authorized_at, suggestion.revision]])
+    expect(button(all)).toBeDisabled()
+    expect(button(keep)).toBeDisabled()
+    await pending.resolve({ updated: 2 })
+    expect(toast.success).toHaveBeenCalledWith("已为 2 条线路开启自动关联会话。")
+    noButtons(all, keep)
+  })
+
+  it("读取失败可重试，写入失败必须重读版本并重新确认", async () => {
+    preview.mockRejectedValueOnce(new Error("offline"))
+    enable.mockRejectedValueOnce(new Error("conflict")).mockResolvedValueOnce({ updated: 1 })
+    panel(authorized)
+    expect(await screen.findByText(/无法核对线路/)).toBeVisible()
+    noButtons(all, keep)
+    await click("重试")
+    await click(all)
+    const reload = deferNextInAct(preview)
+    await click(confirmAll)
+    noButtons(all, keep, confirmAll)
+    await reload.resolve({ count: 1, revision: "revision-b" })
+    present(/该供应商有 1 条线路/)
+    expect(enable).toHaveBeenCalledTimes(1)
+    await click(all)
+    await click(confirmAll)
+    expect(enable.mock.calls).toEqual([
+      [authorized.authorized_at, suggestion.revision],
+      [authorized.authorized_at, "revision-b"],
+    ])
+  })
+
+  it("提交中重开并切换账号，忽略旧回执并为新账号重新核对", async () => {
+    const pending = deferNextInAct(enable)
+    const { setOpen } = panel(fastAccount, true)
+    await click(all)
+    await click(confirmAll)
+    setOpen(false)
+    const next = nextRead()
+    setOpen(true)
+    await next(authorized)
+    noButtons(all, keep)
+    expect(preview).toHaveBeenCalledTimes(1)
+    await pending.resolve({ updated: 3 })
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(preview.mock.calls).toEqual([[authorizedAt], [authorized.authorized_at]])
+    expect(button(all)).toBeEnabled()
+  })
+
+  it("授权变化时丢弃旧确认框，新账号只能确认自己的线路版本", async () => {
+    await timedPanel({ ...fastAccount, syncing: true })
+    await press(all)
+    expect(button(confirmAll)).toBeEnabled()
+    preview.mockResolvedValueOnce({ count: 1, revision: "revision-b" })
+    await poll(authorized)
+    noButtons(confirmAll)
+    expect(enable).not.toHaveBeenCalled()
+    expect(preview.mock.calls).toEqual([[authorizedAt], [authorized.authorized_at]])
+    enable.mockResolvedValueOnce({ updated: 1 })
+    await press(all)
+    await press(confirmAll)
+    expect(enable.mock.calls).toEqual([[authorized.authorized_at, "revision-b"]])
+  })
+})
 
 describe("ChatGPT OAuth 面板 · Fast", () => {
   it("只在确认额外消耗后测试，不重复发送，测试后刷新状态", async () => {

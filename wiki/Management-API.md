@@ -187,7 +187,9 @@ curl -X POST http://localhost:7070/api/models \
 
 `GET /api/model-providers/metadata` 是只读建议。`matched` 表示匹配到模型，并不意味着可直接采用报价。`price_reference_only: true` 表示价格只供参考，客户端不应自动写入；该字段为假时可省略。`source` 表示实际使用的目录，`provider_match_rule` 和 `match_rule` 分别说明提供商和模型的匹配依据。`input_price`、`cache_read_price`、`output_price` 为每百万 Token 价格，`null` 表示缺失，不能用 0 替代。`candidates` 需要用户明确采用。
 
-关联的 POST 和 PUT 可传 `cache_session_policy`，返回字段为 `CacheSessionPolicy`。默认 `passthrough`，旧空串等价；仅 ChatGPT OAuth 关联可设 `affinity`。PUT 省略时保留原值，但切换到非 ChatGPT OAuth 供应商时自动关闭 `affinity`。显式传 `""` 或 `"passthrough"` 可重置。传 `null`、非字符串、未知值或在普通供应商上显式启用 `affinity` 返回业务码 400。
+关联的 POST 和 PUT 可传 `cache_session_policy`，返回字段为 `CacheSessionPolicy`。POST 省略时，ChatGPT OAuth 新关联默认 `affinity`（自动关联会话），其他供应商默认 `passthrough`。快速配置遵循相同的新建策略，复用已有线路时保留设置。PUT 省略时保留原值，旧空串仍视为关闭；切换到非 ChatGPT OAuth 供应商时自动关闭 `affinity`。显式传 `""` 或 `"passthrough"` 关闭。传 `null`、非字符串、未知值或在普通供应商上显式启用 `affinity` 返回业务码 400。
+
+仅管理员可为已连接的 ChatGPT 供应商批量开启自动关联。先调用 `GET /api/chatgpt/session-affinity?authorized_at=…`，使用当前账号的授权时间，返回 `count`、`revision`。范围是该供应商下尚未开启的全部未删除关联（包括停用和手动关闭的线路，排除已删除模型）。数量大于零且管理员确认后，调用 `POST /api/chatgpt/session-affinity`，提交同一 `authorized_at`、预览的 `revision` 和 `confirm: true`，返回 `updated`。只改变会话策略，不改变启用状态、权重或其他配置。授权或预览失效、未确认时返回业务码 400；请重新预览再确认，不要自动重试。
 
 创建示例：
 
