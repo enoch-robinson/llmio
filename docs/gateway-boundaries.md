@@ -40,11 +40,14 @@
 | 混合池出现含糊的 429 | `stopChat + reduceRoute`：可以降权，禁止重放。混合属性在请求级过滤前确定。[replay](../internal/replay/replay.go) 只判断未连接或明确拒绝的证据，`transportError` / `rejectionDecision` 决定下一步。 |
 | 取消或超时 | `checkBudget`、`MarkStage` 与 `canceledChat` 区分调用方取消和上游等待超时。流已提交时由 `relayBody` 中断传输，不能改发另一条响应或补成功终帧。 |
 | Chat Completions 流式记录 | `finish_reason` 仅结束候选，仍可跟随用量帧。`[DONE]` 确认整条响应流结束，不要求先出现 `finish_reason`。缺少 `[DONE]` 的正常 EOF 也记为 `response_stream` 错误；已知用量保留。传输失败优先于结束标记。记录路径不改写已交付内容、不触发重放，普通线路的调度健康反馈仍在交付响应时发生。 |
+| 普通 Responses | 交接响应后独立记录传输结果和流式终态。显式失败记错并保留已知计量；正常 EOF 但没有确认终态时标记 `unconfirmed`，不补帧、不重试。完整输入、输出快照替换旧计量；部分更新只修改有效字段，嵌套 `response.usage` 缺失或为 `null` 时回退同帧顶层 `usage`。 |
 | 订阅返回 HTTP 200 | 流式和非流式都消费 SSE。[eventHeader.classify](../internal/planbridge/transition.go) 判定终态，成功还须通过对应模式的解码。线路健康由订阅回调更新，不能收到响应头就记成功。 |
 
 **终态与输出字段分开处理。** `response.incomplete` 有有效的 `max_output_tokens` 原因时，两种 Chat 输出均返回 `length`，即使省略 `response.status`。若重复的嵌套 `incomplete_details` 最后为 `null`，观察器仍能看到先前的原因，客户端则保留 `stop`。这条差异由 [TestAdaptRepeatedTerminalMetadata](../internal/planbridge/transition_test.go) 明确约束。
 
 **写入结果不决定用量。** 非流式响应已包含完整 JSON 和可解析用量时，客户端写入报错仍保留已知用量，记录 `response_stream` 失败，不重放。读取报错且只得到 JSON 前缀时，不从残缺正文推断用量。写入成功只能说明本地写入器接受了数据，不证明客户端已消费。
+
+**出站诊断只做观察。** 普通 Responses 在交接前比较本跳键与所构建的会话头，并按[明确会话线索和线路范围](../wiki/Logs-and-Compare.md#无-io-的-responses-诊断)做短期比较。不得从返回用量中反序列化上游提交的诊断结论，也不得将比较结果用于选路、重试或开启 IO。过期、超限或乱序时宁可缺失比较，也不跨调用方猜测。自定义请求头存在重名时在准备阶段拒绝本关联，不归因给上游。
 
 ## 修改入口与定向验证
 

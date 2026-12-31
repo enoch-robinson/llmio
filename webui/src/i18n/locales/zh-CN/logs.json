@@ -53,7 +53,46 @@
     "read": "缓存读取",
     "write": "缓存写入",
     "invalid": "异常",
-    "title": "缓存诊断",
+    "title": "缓存与流式诊断",
+    "streamTerminal": "流式终态",
+    "terminal": {
+      "completed": "已完成",
+      "incomplete": "未完成",
+      "failed": "失败",
+      "unconfirmed": "未确认终态"
+    },
+    "responses": {
+      "keyPresent": "Responses 入站有缓存键",
+      "upstreamKeyPresent": "Responses 出站有缓存键",
+      "keyChanged": "Responses 本跳缓存键变化",
+      "headerPresent": "出站有会话头",
+      "source": "出站会话头来源",
+      "randomFallback": "随机兜底",
+      "sources": {
+        "body": "请求体",
+        "header": "请求头",
+        "root": "根会话",
+        "random": "随机生成",
+        "custom": "自定义",
+        "none": "无",
+        "mixed": "混合来源"
+      },
+      "baseline": "出站对比基准",
+      "scope": "同一会话线索、调用方和线路的上一次出站请求",
+      "previousKey": "缓存键与上次相比",
+      "previousHeader": "会话头与上次相比",
+      "tools": "工具与上次相比",
+      "instructions": "指令与上次相比",
+      "reasoning": "推理配置与上次相比",
+      "history": "输入历史与上次相比",
+      "changes": {
+        "same": "相同",
+        "different": "不同",
+        "absent": "两次均无",
+        "append": "仅追加",
+        "unknown": "无法比较"
+      }
+    },
     "ttl30m": "30 分钟写入",
     "ttl12h": "12 小时写入",
     "policy": "会话策略",

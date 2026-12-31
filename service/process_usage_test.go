@@ -39,6 +39,11 @@ func wantResponsesUsage(prompt, completion int64) models.Usage {
 	return want
 }
 
+func withStreamTerminal(want models.Usage, terminal string) models.Usage {
+	want.PromptTokensDetails.StreamTerminal = terminal
+	return want
+}
+
 func checkUsage(t *testing.T, processor Processer, body string, stream bool, want models.Usage) {
 	t.Helper()
 	log, output, err := processor(context.Background(), strings.NewReader(body), stream, time.Now(), true)
@@ -76,7 +81,7 @@ func TestProcesserSkipOutput(t *testing.T) {
 	}{
 		{"anthropic stream", ProcesserAnthropic, true, usageStream(`{"input_tokens":23,"cache_read_input_tokens":7}`, `{"output_tokens":8}`), wantUsage(30, 8, 7)},
 		{"openai nonstream", ProcesserOpenAI, false, `{"usage":{"prompt_tokens":23,"completion_tokens":8,"total_tokens":31}}`, wantUsage(23, 8, 0)},
-		{"openaires stream", ProcesserOpenAiRes, true, "event: response.completed\ndata: " + `{"response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}` + "\n\n", wantResponsesUsage(9, 3)},
+		{"openaires stream", ProcesserOpenAiRes, true, "event: response.completed\ndata: " + `{"response":{"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}` + "\n\n", withStreamTerminal(wantResponsesUsage(9, 3), "completed")},
 		{"gemini stream", ProcesserGemini, true, `data: {"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n", wantUsage(5, 2, 0)},
 		{"openai chunks", ProcesserOpenAI, true, manyChunkStream(200), models.Usage{}},
 	} {
@@ -93,7 +98,9 @@ func checkSkippedOutput(t *testing.T, process Processer, body string, stream boo
 	if len(output.OfStringArray) != 0 || output.OfString != "" {
 		t.Fatalf("keepOutput=false 不应累积输出，实得 %+v", output)
 	}
-	logEqual(t, "usage", log.Usage, want)
+	if !reflect.DeepEqual(log.Usage, want) {
+		t.Fatalf("without IO: usage = %+v; want %+v", log.Usage, want)
+	}
 	if log.Size == 0 {
 		t.Fatal("keepOutput=false 不该丢掉 size 统计")
 	}
@@ -170,10 +177,16 @@ func TestProcesserOpenAiResCacheUsage(t *testing.T) {
 		{"read and write", `{"cached_tokens":7,"cache_write_tokens":4,"cache_write_tokens_details":{"ttl_30m_tokens":4,"ttl_12h_tokens":0}}`, models.PromptTokensDetails{
 			CachedTokens: 7, CacheWriteTokens: new(int64(4)), CacheWriteTokensDetails: &planbridge.CacheWriteTokensDetails{TTL30mTokens: new(int64(4)), TTL12hTokens: new(int64(0))},
 		}},
-		{"invalid read", `{"cached_tokens":"0","cache_write_tokens":3,"cache_write_tokens_details":false}`, models.PromptTokensDetails{CacheUnreported: true, CacheWriteTokens: new(int64(3))}},
+		{"invalid read", `{"cached_tokens":"0","cache_write_tokens":3,"cache_write_tokens_details":false}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true, CacheWriteTokens: new(int64(3))}},
 		{"partial ttl", `{"cached_tokens":-1,"cache_write_tokens":1.5,"cache_write_tokens_details":{"ttl_30m_tokens":9223372036854775808,"ttl_12h_tokens":2}}`, models.PromptTokensDetails{
-			CacheUnreported: true, CacheWriteTokensDetails: &planbridge.CacheWriteTokensDetails{TTL12hTokens: new(int64(2))},
+			CacheInvalid: true, CacheUnreported: true, CacheWriteTokensDetails: &planbridge.CacheWriteTokensDetails{TTL12hTokens: new(int64(2))},
 		}},
+		{"fraction", `{"cached_tokens":1.5}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true}},
+		{"boolean", `{"cached_tokens":false}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true}},
+		{"overflow", `{"cached_tokens":9223372036854775808}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true}},
+		{"above input", `{"cached_tokens":12}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true}},
+		{"read write conflict", `{"cached_tokens":8,"cache_write_tokens":4}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true, CacheWriteTokens: new(int64(4))}},
+		{"sum overflow", `{"cached_tokens":1,"cache_write_tokens":9223372036854775807}`, models.PromptTokensDetails{CacheInvalid: true, CacheUnreported: true, CacheWriteTokens: new(int64(9223372036854775807))}},
 		{"invalid writes", `{"cached_tokens":1,"cache_write_tokens":-1,"cache_write_tokens_details":{"ttl_30m_tokens":null,"ttl_12h_tokens":"bad"},"cache_diagnostic":{"key_present":true}}`, models.PromptTokensDetails{CachedTokens: 1}},
 	} {
 		fields := `"input_tokens":11,"output_tokens":8,"total_tokens":19`
@@ -185,9 +198,42 @@ func TestProcesserOpenAiResCacheUsage(t *testing.T) {
 		want.PromptTokensDetails = tc.want
 		t.Run(tc.name+"/nonstream", func(t *testing.T) {
 			checkUsage(t, ProcesserOpenAiRes, body, false, want)
+			checkSkippedOutput(t, ProcesserOpenAiRes, body, false, want)
 		})
 		t.Run(tc.name+"/stream", func(t *testing.T) {
-			checkUsage(t, ProcesserOpenAiRes, `data: {"type":"response.completed","response":`+body+"}\n\n", true, want)
+			frame := `data: {"type":"response.completed","response":` + body + "}\n\n"
+			streamUsage := withStreamTerminal(want, "completed")
+			checkUsage(t, ProcesserOpenAiRes, frame, true, streamUsage)
+			checkSkippedOutput(t, ProcesserOpenAiRes, frame, true, streamUsage)
+		})
+	}
+}
+
+func TestProcesserOpenAiResInvalidCacheUpdates(t *testing.T) {
+	const totals = `data: {"usage":{"input_tokens":11,"output_tokens":8}}` + "\n\n"
+	const bad = `data: {"usage":{"input_tokens":null,"input_tokens_details":{"cached_tokens":12}}}` + "\n\n"
+	const good = `data: {"usage":{"input_tokens_details":{"cached_tokens":7}}}` + "\n\n"
+	const zero = `data: {"usage":{"input_tokens_details":{"cached_tokens":0}}}` + "\n\n"
+	const invalid = `data: {"usage":{"input_tokens_details":{"cached_tokens":"bad"}}}` + "\n\n"
+	wantInvalid := wantResponsesUsage(11, 8)
+	wantInvalid.PromptTokensDetails.CacheInvalid = true
+	wantZero := wantResponsesUsage(0, 0)
+	wantZero.PromptTokensDetails.CacheInvalid = true
+	for _, tc := range []struct {
+		name, frames string
+		want         models.Usage
+	}{
+		{"no previous read", totals + bad, wantInvalid},
+		{"explicit zero input", `data: {"usage":{"input_tokens":0}}` + "\n\n" + good, wantZero},
+		{"unknown input", good, wantUsage(0, 0, 7)},
+		{"malformed read", totals + invalid, wantInvalid},
+		{"keep prior valid", totals + good + bad, wantUsage(11, 8, 7)},
+		{"keep prior zero", totals + zero + bad, wantUsage(11, 8, 0)},
+		{"recover with zero", totals + invalid + zero, wantUsage(11, 8, 0)},
+		{"new snapshot clears invalid", totals + bad + totals, wantResponsesUsage(11, 8)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkUsage(t, ProcesserOpenAiRes, tc.frames, true, withStreamTerminal(tc.want, "unconfirmed"))
 		})
 	}
 }
@@ -196,7 +242,7 @@ func TestProcesserOpenAiResCacheOnly(t *testing.T) {
 	const body = `{"usage":{"input_tokens_details":{"cache_write_tokens_details":{"ttl_12h_tokens":0}}}}`
 	want := wantResponsesUsage(0, 0)
 	want.PromptTokensDetails.CacheWriteTokensDetails = &planbridge.CacheWriteTokensDetails{TTL12hTokens: new(int64(0))}
-	checkUsage(t, ProcesserOpenAiRes, `data: {"type":"response.completed","response":`+body+"}\n\n", true, want)
+	checkUsage(t, ProcesserOpenAiRes, `data: {"type":"response.completed","response":`+body+"}\n\n", true, withStreamTerminal(want, "completed"))
 	checkUsage(t, ProcesserOpenAiRes, body, false, want)
 }
 
@@ -204,9 +250,47 @@ func TestProcesserOpenAiResCacheSnapshots(t *testing.T) {
 	const totals = `data: {"response":{"usage":{"input_tokens":11,"output_tokens":8,"total_tokens":19}}}` + "\n\n"
 	const cached = `data: {"type":"response.completed","response":{"usage":{"input_tokens_details":{"cached_tokens":7}}}}` + "\n\n"
 	const invalid = `data: {"usage":{"input_tokens_details":{"cached_tokens":"bad"}}}` + "\n\n"
-	checkUsage(t, ProcesserOpenAiRes, totals+cached, true, wantUsage(11, 8, 7))
-	checkUsage(t, ProcesserOpenAiRes, totals+cached+invalid, true, wantUsage(11, 8, 7))
-	checkUsage(t, ProcesserOpenAiRes, cached+totals, true, wantResponsesUsage(11, 8))
+	want := withStreamTerminal(wantUsage(11, 8, 7), "completed")
+	checkUsage(t, ProcesserOpenAiRes, totals+cached, true, want)
+	checkUsage(t, ProcesserOpenAiRes, totals+cached+invalid, true, want)
+	checkUsage(t, ProcesserOpenAiRes, cached+totals, true, withStreamTerminal(wantResponsesUsage(11, 8), "completed"))
+}
+
+func TestProcesserOpenAiResIndependentCounters(t *testing.T) {
+	const body = `{"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":"bad","input_tokens_details":{"cached_tokens":80}}}`
+	checkSkippedOutput(t, ProcesserOpenAiRes, body, false, wantUsage(100, 20, 80))
+	const total = `data: {"usage":{"total_tokens":100}}` + "\n\n"
+	for _, extra := range []string{`{"output_tokens":20}`, `{"input_tokens":"bad","output_tokens":20}`} {
+		want := wantResponsesUsage(0, 20)
+		want.TotalTokens = 100
+		checkUsage(t, ProcesserOpenAiRes, total+`data: {"usage":`+extra+"}\n\n", true, withStreamTerminal(want, "unconfirmed"))
+	}
+}
+
+func TestProcesserOpenAiResSnapshotReplacement(t *testing.T) {
+	const initial = `data: {"response":{"usage":{"input_tokens":11,"output_tokens":8,"total_tokens":19,"input_tokens_details":{"cached_tokens":7}}}}` + "\n\n"
+	for _, tc := range []struct {
+		name, update string
+		want         models.Usage
+	}{
+		{"null totals", `{"usage":{"input_tokens":null,"output_tokens":null,"total_tokens":null}}`, wantUsage(11, 8, 7)},
+		{"partial output", `{"usage":{"input_tokens":null,"output_tokens":9,"total_tokens":null}}`, wantUsage(11, 9, 7)},
+		{"partial input and read", `{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":0}}}`, wantUsage(12, 8, 0)},
+		{"total only", `{"usage":{"total_tokens":19}}`, wantUsage(11, 8, 7)},
+		{"inconsistent total", `{"usage":{"total_tokens":1}}`, wantUsage(11, 8, 7)},
+		{"null totals with zero read", `{"usage":{"input_tokens":null,"total_tokens":null,"input_tokens_details":{"cached_tokens":0}}}`, wantUsage(11, 8, 0)},
+		{"invalid totals", `{"usage":{"input_tokens":"bad","total_tokens":-1}}`, wantUsage(11, 8, 7)},
+		{"negative total", `{"usage":{"total_tokens":-1}}`, wantUsage(11, 8, 7)},
+		{"overflow", `{"usage":{"input_tokens":9223372036854775808}}`, wantUsage(11, 8, 7)},
+		{"explicit zero", `{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, wantResponsesUsage(0, 0)},
+		{"replace snapshot", `{"usage":{"input_tokens":5,"output_tokens":2}}`, wantResponsesUsage(5, 2)},
+		{"fallback to top level", `{"response":{"usage":null},"usage":{"input_tokens":4,"output_tokens":1}}`, wantResponsesUsage(4, 1)},
+		{"prefer nested", `{"response":{"usage":{"input_tokens":6,"output_tokens":0}},"usage":{"input_tokens":1}}`, wantResponsesUsage(6, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkUsage(t, ProcesserOpenAiRes, initial+"data: "+tc.update+"\n\n", true, withStreamTerminal(tc.want, "unconfirmed"))
+		})
+	}
 }
 
 func TestProcesserOpenAiResPartialCacheSnapshots(t *testing.T) {
@@ -219,6 +303,9 @@ func TestProcesserOpenAiResPartialCacheSnapshots(t *testing.T) {
 		read, write, short, long int64
 	}{
 		{"write only", frame(`{"cache_write_tokens":5}`), 7, 5, 3, 2},
+		{"invalid read with valid write", frame(`{"cached_tokens":21,"cache_write_tokens":6}`), 7, 6, 3, 2},
+		{"read conflicts with prior write", frame(`{"cached_tokens":16}`), 7, 5, 3, 2},
+		{"write conflicts with prior read", frame(`{"cache_write_tokens":14}`), 7, 5, 3, 2},
 		{"zero read", frame(`{"cached_tokens":0}`), 0, 5, 3, 2},
 		{"partial TTLs", frame(`{"cache_write_tokens":6,"cache_write_tokens_details":{"ttl_30m_tokens":6}}`) +
 			frame(`{"cache_write_tokens_details":{"ttl_12h_tokens":0}}`), 7, 6, 6, 0},
@@ -232,7 +319,7 @@ func TestProcesserOpenAiResPartialCacheSnapshots(t *testing.T) {
 			want.PromptTokensDetails.CacheWriteTokensDetails = &planbridge.CacheWriteTokensDetails{
 				TTL30mTokens: new(tc.short), TTL12hTokens: new(tc.long),
 			}
-			checkUsage(t, ProcesserOpenAiRes, initial+tc.updates, true, want)
+			checkUsage(t, ProcesserOpenAiRes, initial+tc.updates, true, withStreamTerminal(want, "unconfirmed"))
 		})
 	}
 }

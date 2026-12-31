@@ -1,5 +1,5 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
-import { useCallback, useMemo } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -26,10 +26,12 @@ import {
   renderCompareDiagnosticMarkdown,
   type DiagnosticTranslate,
 } from "@/lib/log-diagnostic"
+import { cacheCounts } from "@/lib/log-cache"
+import { canViewChatIO } from "@/lib/logs"
 import { cacheRate } from "@/lib/logs-columns"
 import { useKeyedResource } from "@/lib/use-resource"
 import { copyToClipboard } from "@/lib/utils"
-import { ResponseCacheComparison } from "./compare-cache"
+import { LogCacheComparison, ResponseCacheComparison } from "./compare-cache"
 
 type Item = {
   id: number
@@ -42,30 +44,36 @@ type Item = {
 
 const EMPTY_ITEMS: Item[] = []
 
-function loadItems(ids: number[]) {
-  return Promise.all(
-    ids.map(async (id): Promise<Item> => {
-      const [logRes, ioRes] = await Promise.allSettled([getLogById(id), getChatIO(id)])
-      const log = logRes.status === "fulfilled" ? logRes.value : null
-      const io = ioRes.status === "fulfilled" ? ioRes.value : null
-      return {
-        id,
-        log,
-        io,
-        structure: io ? extractStructure(io.Input) : { tools: [], system: null, messages: [] },
-        error:
-          logRes.status === "rejected"
-            ? String(logRes.reason)
-            : ioRes.status === "rejected"
-              ? String(ioRes.reason)
-              : null,
-      }
-    })
-  )
+async function loadLogs(ids: number[]): Promise<Item[]> {
+  const results = await Promise.allSettled(ids.map(id => getLogById(id)))
+  return results.map((result, index) => ({
+    id: ids[index],
+    log: result.status === "fulfilled" ? result.value : null,
+    io: null,
+    structure: { tools: [], system: null, messages: [] },
+    error: result.status === "rejected" ? String(result.reason) : null,
+  }))
+}
+
+function loadInputs(items: Item[]) {
+  return Promise.all(items.map(async (item): Promise<Item> => {
+    if (!item.log || !canViewChatIO(item.log)) return item
+    try {
+      const io = await getChatIO(item.id)
+      return { ...item, io, structure: extractStructure(io.Input) }
+    } catch (error) {
+      return { ...item, error: String(error) }
+    }
+  }))
+}
+
+function hasDiagnostics({ log }: Item) {
+  const details = log?.prompt_tokens_details
+  return details?.responses_diagnostic != null || details?.stream_terminal != null || details?.cache_invalid != null
 }
 
 export default function ComparePage() {
-  const { t } = useTranslation(["compare", "common"])
+  const { t } = useTranslation(["compare", "common", "logs"])
   const translate = useCallback<DiagnosticTranslate>(
     (key, options) =>
       options ? String(t(key as never, options as never)) : String(t(key as never)),
@@ -83,8 +91,13 @@ export default function ComparePage() {
     return [...unique]
   }, [raw])
 
-  const { data: items = EMPTY_ITEMS, loading, retry } = useKeyedResource(loadItems, ids.length ? ids : undefined)
-
+  const { data: logs, loading: loadingLogs, retry } = useKeyedResource(loadLogs, ids.length ? ids : undefined)
+  const [requestedInputs, setRequestedInputs] = useState<Item[]>()
+  const showDiagnostics = logs?.some(hasDiagnostics)
+  const metadataOnly = !!showDiagnostics && requestedInputs !== logs
+  const inputs = useKeyedResource(loadInputs, metadataOnly ? undefined : logs)
+  const loading = loadingLogs || (!metadataOnly && inputs.loading)
+  const items = (metadataOnly ? logs : inputs.data) ?? EMPTY_ITEMS
   const responsePair = items.length === 2 && items.every(item => (item.log?.Style || item.io?.Style) === "openai-res")
 
   // 只对有内容的请求做前缀分析：一条没记录 IO 的请求会把前缀误算成 0
@@ -99,6 +112,7 @@ export default function ComparePage() {
       rows: items.map((item) => ({ item, divergence: divergenceOf(item.structure, length) })),
     }
   }, [items])
+  const overview = metadataOnly || responsePair
   const prefixLen = prefixEntries.length
   const copyDiagnostic = async () => {
     try {
@@ -110,7 +124,8 @@ export default function ComparePage() {
             io: item.io,
             structure: item.structure,
             failed: item.error !== null,
-          }))
+          })),
+          metadataOnly
         ),
         translate
       )
@@ -165,14 +180,23 @@ export default function ComparePage() {
         </div>
       ) : (
         <PageContent className="space-y-3">
-          {!responsePair && missingCount > 0 && (
+          {showDiagnostics && (
+            <LogCacheComparison items={items}>
+              {metadataOnly && items.filter(item => item.log && canViewChatIO(item.log)).length >= 2 && (
+                <Button variant="outline" size="sm" onClick={() => setRequestedInputs(logs)}>
+                  {t("continuity.loadInputs")}
+                </Button>
+              )}
+            </LogCacheComparison>
+          )}
+          {!overview && missingCount > 0 && (
             <div className="inset-surface flex items-start gap-1.5 rounded-md border border-border bg-accent/40 px-3 py-1.5 text-sm">
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
               <span>{t("partial", { missing: missingCount, total: items.length })}</span>
             </div>
           )}
 
-          {responsePair ? (
+          {metadataOnly ? null : responsePair ? (
             <ResponseCacheComparison first={items[0]} second={items[1]} />
           ) : (
             <Card>
@@ -204,7 +228,7 @@ export default function ComparePage() {
           )}
           <Card>
             <CardHeader>
-              <CardTitle className="text-sm font-medium">{t(responsePair ? "continuity.overview" : "diverge.title")}</CardTitle>
+              <CardTitle className="text-sm font-medium">{t(overview ? "continuity.overview" : "diverge.title")}</CardTitle>
             </CardHeader>
             <CardContent className="overflow-x-auto">
               <table className="w-full min-w-[860px] text-sm">
@@ -213,7 +237,7 @@ export default function ComparePage() {
                     <th className="py-1.5 pr-3 font-normal">{t("table.id")}</th>
                     <th className="py-1.5 pr-3 font-normal">{t("table.status")}</th>
                     <th className="py-1.5 pr-3 font-normal">{t("table.model")}</th>
-                    {!responsePair && <th className="py-1.5 pr-3 font-normal">{t("table.diverge")}</th>}
+                    {!overview && <th className="py-1.5 pr-3 font-normal">{t("table.diverge")}</th>}
                     <th className="py-1.5 pr-3 font-normal">{t("table.cache")}</th>
                     <th className="py-1.5 pr-3 text-right font-normal">{t("table.tokens")}</th>
                     <th className="py-1.5 pr-3 text-right font-normal">{t("table.tps")}</th>
@@ -222,7 +246,8 @@ export default function ComparePage() {
                 </thead>
                 <tbody>
                   {rows.map(({ item, divergence: d }) => {
-                    const rate = item.log && cacheRate(item.log)
+                    const counts = item.log && cacheCounts(item.log)
+                    const rate = item.log && counts && cacheRate(item.log, counts)
                     return (
                       <tr key={item.id} className="border-b border-border/60 last:border-0">
                         <td className="reading py-1.5 pr-3 text-xs">
@@ -243,7 +268,7 @@ export default function ComparePage() {
                         <td className="max-w-[140px] truncate py-1.5 pr-3 text-xs" title={item.log?.Name}>
                           {item.log?.Name ?? "-"}
                         </td>
-                        {!responsePair && <td className="py-1.5 pr-3 text-xs">
+                        {!overview && <td className="py-1.5 pr-3 text-xs">
                           {item.error ? (
                             <span className="text-status-critical-ink">{t("table.load_failed")}</span>
                           ) : !enoughToCompare || d.total === 0 ? (
@@ -264,7 +289,10 @@ export default function ComparePage() {
                         </td>}
                         <td className="reading py-1.5 pr-3 text-xs">
                           {rate === null ? (
-                            <span className="text-muted-foreground">—</span>
+                            <span className="text-muted-foreground">
+                              {counts?.read === "invalid" ? t("logs:cache.invalid")
+                                : item.log && item.log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"}
+                            </span>
                           ) : (
                             formatPercent(rate, 0)
                           )}
@@ -286,7 +314,7 @@ export default function ComparePage() {
             </CardContent>
           </Card>
 
-          {!responsePair && (
+          {!overview && (
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
               {rows.map(({ item, divergence }) => (
                 <DivergenceCard

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/atopos31/llmio/consts"
@@ -60,6 +61,64 @@ func storedAssociation(t *testing.T, id uint) models.ModelWithProvider {
 		t.Fatalf("load association %d: %v", id, err)
 	}
 	return stored
+}
+
+func TestModelProviderDuplicateCustomerHeaders(t *testing.T) {
+	setupWritePathDB(t)
+	seed := models.ModelWithProvider{ModelID: 1, ProviderID: 1, Weight: 2, CustomerHeaders: map[string]string{"X-Old": "a", "x-old": "b"}}
+	insertFixture(t, &seed)
+	id := uintString(seed.ID)
+	fields := map[string]any{"weight": 5, "customer_headers": map[string]string{"X-Trace": "private-one", " x-trace\t": "private-two"}}
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			var w *httptest.ResponseRecorder
+			if method == http.MethodPost {
+				w = callHandler(CreateModelProvider, jsonRequest(t, method, associationsPath, fields))
+			} else {
+				w = callHandler(UpdateModelProvider, jsonRequest(t, method, associationsPath+"/"+id, fields), idParam(id))
+			}
+			message := checkEnvelope(t, method, w, http.StatusBadRequest, http.StatusBadRequest, nil)
+			if !strings.Contains(message, "duplicate") || !strings.Contains(message, "customer_headers") || strings.Contains(w.Body.String(), "private-") {
+				t.Error("expected a clear duplicate header error without header values")
+			}
+		})
+	}
+	var count int64
+	if err := models.DB.Model(&models.ModelWithProvider{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored := storedAssociation(t, seed.ID); count != 1 || stored.Weight != 2 || stored.CustomerHeaders["x-old"] != "b" {
+		t.Fatal("rejected writes changed stored associations")
+	}
+	repaired := updateAssociation(t, seed.ID, map[string]any{"customer_headers": map[string]string{"X-Old": "a"}}, http.StatusOK)
+	if len(repaired.CustomerHeaders) != 1 || repaired.CustomerHeaders["X-Old"] != "a" {
+		t.Fatal("failed to repair legacy headers")
+	}
+}
+
+func TestModelProviderCustomerHeaderCompatibility(t *testing.T) {
+	setupWritePathDB(t)
+	created := createAssociation(t, map[string]any{"customer_headers": nil})
+	if len(created.CustomerHeaders) != 0 {
+		t.Fatal("expected null to represent no custom headers")
+	}
+	updated := updateAssociation(t, created.ID, map[string]any{
+		"customer_headers": map[string]string{"X-Trace": "", "X-Trace-Id": "{{session}}"},
+	}, http.StatusOK)
+	if value, ok := updated.CustomerHeaders["X-Trace"]; !ok || value != "" || updated.CustomerHeaders["X-Trace-Id"] != "{{session}}" {
+		t.Fatal("valid header names or values changed")
+	}
+	postAssociation(t, map[string]any{"customer_headers": map[string]any{"X-Trace": 1}}, http.StatusBadRequest, nil)
+}
+
+func TestModelProviderRepeatedCustomerHeaderKey(t *testing.T) {
+	setupWritePathDB(t)
+	body := []byte(`{"customer_headers":{"X-Trace":"private-one","X-Trace":"private-two"}}`)
+	w := callHandler(CreateModelProvider, jsonRequest(t, http.MethodPost, associationsPath, body))
+	message := checkEnvelope(t, "repeated header key", w, http.StatusBadRequest, http.StatusBadRequest, nil)
+	if !strings.Contains(message, "duplicate") || strings.Contains(w.Body.String(), "private-") {
+		t.Error("expected a duplicate header error without header values")
+	}
 }
 
 func TestModelProviderWeight(t *testing.T) {

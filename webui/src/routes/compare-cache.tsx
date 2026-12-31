@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { useMemo, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -6,10 +6,50 @@ import type { ChatIO, ChatLog } from "@/lib/api"
 
 import { compareResponseInputs, terminalCacheCounts } from "@/lib/compare-cache"
 import { formatNumber } from "@/lib/format"
-import { cacheCounts, type CacheCount } from "@/lib/log-cache"
+import { cacheFields, cacheMetadata, type CacheCount } from "@/lib/log-cache"
 
 type Sample = { id: number; log: ChatLog | null; io: ChatIO | null; error: string | null }
 const fields = ["key", "definitions", "order", "instructions", "developer", "reasoning"] as const
+
+export function LogCacheComparison({ items, children }: { items: Sample[]; children: ReactNode }) {
+  const { t } = useTranslation(["compare", "logs"])
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm font-medium">{t("logs:cache.title")}</CardTitle>
+        <CardDescription>{t("continuity.outboundScope")}</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="grid gap-4 md:grid-cols-2">
+          {items.map(({ id, log, error }) => {
+            const cache = log && cacheMetadata(log)
+            return (
+              <div key={id} className="min-w-0 space-y-1.5 text-xs">
+                <p className="font-medium">#{id}</p>
+                {cache ? (
+                  <dl className="space-y-1.5">
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-muted-foreground">{t("logs:cache.read")}</dt>
+                      <dd>{typeof cache.read === "number" ? formatNumber(cache.read)
+                        : cache.read === "invalid" ? t("logs:cache.invalid") : t("logs:table.cache_unreported")}</dd>
+                    </div>
+                    {cacheFields(cache, key => t(key as never)).map(([label, value]) => (
+                      <div key={label} className="flex justify-between gap-3">
+                        <dt className="text-muted-foreground">{label}</dt>
+                        <dd className="max-w-[60%] text-right">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : <p>{t(error ? "table.load_failed" : "table.missing")}</p>}
+              </div>
+            )
+          })}
+        </div>
+        {children}
+      </CardContent>
+    </Card>
+  )
+}
 
 export function ResponseCacheComparison({ first, second }: { first: Sample; second: Sample }) {
   const { t } = useTranslation("compare")
@@ -59,8 +99,8 @@ export function ResponseCacheComparison({ first, second }: { first: Sample; seco
 function SampleCounts({ id, log, io, error }: Sample) {
   const { t } = useTranslation(["compare", "logs"])
   const response = useMemo(() => terminalCacheCounts(io ?? {}), [io])
-  const counts = log && cacheCounts(log)
-  const changed = log?.prompt_tokens_details?.cache_diagnostic?.key_changed
+  const counts = log && cacheMetadata(log)
+  const changed = counts?.diagnostic?.keyChanged
   const display = (count: CacheCount) => typeof count === "number" ? formatNumber(count)
     : count === "invalid" ? t("logs:cache.invalid") : t("continuity.unknown")
 
@@ -73,7 +113,10 @@ function SampleCounts({ id, log, io, error }: Sample) {
         const logged = counts?.[field] ?? null
         return (
           <p key={field} className="flex flex-wrap gap-x-2">
-            <span>{t(`continuity.${field}`, { response: display(saved), log: display(logged) })}</span>
+            <span>{t(`continuity.${field}`, {
+              response: display(saved),
+              log: logged === null && log && log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : display(logged),
+            })}</span>
             {typeof saved === "number" && typeof logged === "number" && saved !== logged && (
               <span className="text-status-warning-ink">{t("continuity.mismatch")}</span>
             )}

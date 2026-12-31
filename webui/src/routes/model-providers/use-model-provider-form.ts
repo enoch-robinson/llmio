@@ -35,7 +35,7 @@ function parseExtraBody(text?: string): Record<string, unknown> | null {
 function createAssociationSchema(t: TFunction<"models">) {
   const price = z.number().min(0, t("validation.price_nonnegative")).default(0);
   const headerPairSchema = z.object({
-    key: z.string().min(1, t("validation.header_required")),
+    key: z.string().trim().min(1, t("validation.header_required")),
     value: z.string().default(""),
   });
 
@@ -62,6 +62,19 @@ function createAssociationSchema(t: TFunction<"models">) {
 }
 
 export type ModelProviderFormValues = z.input<ReturnType<typeof createAssociationSchema>>;
+
+function duplicateHeaderRows(headers: ModelProviderFormValues["customer_headers"] = []) {
+  const firstRows = new Map<string, number>();
+  const duplicates = new Map<number, number>();
+  headers.forEach(({ key }, index) => {
+    const name = key.trim().toLowerCase();
+    if (!name) return;
+    const first = firstRows.get(name);
+    if (first === undefined) firstRows.set(name, index + 1);
+    else duplicates.set(index, first);
+  });
+  return duplicates;
+}
 
 type UseModelProviderFormParams = {
   selectedModelId: number | null;
@@ -408,6 +421,11 @@ export const useModelProviderForm = ({
       }, { shouldFocus: true });
       return;
     }
+    const [duplicate] = duplicateHeaderRows(values.customer_headers).keys();
+    if (duplicate !== undefined) {
+      form.setFocus(`customer_headers.${duplicate}.key`);
+      return;
+    }
     const headers: Record<string, string> = {};
     for (const { key, value } of values.customer_headers ?? []) {
       const name = key.trim();
@@ -466,6 +484,7 @@ export const useModelProviderForm = ({
     models,
     providers,
     headerFields,
+    duplicateHeaders: duplicateHeaderRows(form.watch("customer_headers")),
     appendHeader,
     removeHeader,
     selectedProviderId,

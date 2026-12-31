@@ -114,6 +114,20 @@ beforeEach(() => {
   getConfig.mockResolvedValue(config)
 })
 
+it("新建关联时同名请求头不能互相覆盖，删除重复行后保留空值", async () => {
+  create.mockResolvedValue(association())
+  await startCreate()
+  const rows = [{ key: "X-Trace", value: "" }, { key: "X-Trace", value: "second" }]
+  act(() => editor.form.setValue("customer_headers", rows))
+  await act(async () => editor.submit(values()))
+  expect(create).not.toHaveBeenCalled()
+  expect(editor.open).toBe(true)
+  expectDraft({ customer_headers: rows })
+  act(() => editor.removeHeader(1))
+  await act(async () => editor.submit(values()))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ customer_headers: { "X-Trace": "" } }))
+})
+
 it("关联表单新建时额外请求体不是对象则不创建，清空后可提交", async () => {
   create.mockResolvedValue(association())
   await startCreate()

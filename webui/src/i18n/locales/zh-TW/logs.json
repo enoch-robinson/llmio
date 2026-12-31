@@ -53,7 +53,46 @@
     "read": "快取讀取",
     "write": "快取寫入",
     "invalid": "異常",
-    "title": "快取診斷",
+    "title": "快取與串流診斷",
+    "streamTerminal": "串流終態",
+    "terminal": {
+      "completed": "已完成",
+      "incomplete": "未完成",
+      "failed": "失敗",
+      "unconfirmed": "尚未確認終態"
+    },
+    "responses": {
+      "keyPresent": "Responses 傳入時有快取鍵",
+      "upstreamKeyPresent": "Responses 送出時有快取鍵",
+      "keyChanged": "Responses 本次轉送的快取鍵有變動",
+      "headerPresent": "送出時有工作階段標頭",
+      "source": "送出的工作階段標頭來源",
+      "randomFallback": "使用隨機備援值",
+      "sources": {
+        "body": "請求本文",
+        "header": "請求標頭",
+        "root": "根工作階段",
+        "random": "隨機產生",
+        "custom": "自訂",
+        "none": "無",
+        "mixed": "混合來源"
+      },
+      "baseline": "送出請求的比較基準",
+      "scope": "工作階段線索、呼叫端與線路皆相同的上一次送出請求",
+      "previousKey": "快取鍵與上次相比",
+      "previousHeader": "工作階段標頭與上次相比",
+      "tools": "工具與上次相比",
+      "instructions": "指令與上次相比",
+      "reasoning": "推理設定與上次相比",
+      "history": "輸入歷程與上次相比",
+      "changes": {
+        "same": "相同",
+        "different": "不同",
+        "absent": "兩次皆無",
+        "append": "僅附加",
+        "unknown": "無法比較"
+      }
+    },
     "ttl30m": "30 分鐘寫入",
     "ttl12h": "12 小時寫入",
     "policy": "工作階段策略",

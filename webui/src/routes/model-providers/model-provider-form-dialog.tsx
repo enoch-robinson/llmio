@@ -118,7 +118,7 @@ export function PriceInput({ value, onChange, onBlur, name }: {
 export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof useModelProviderForm> }) {
   const {
     open, saving, close, form, editing, submit,
-    headerFields, appendHeader, removeHeader,
+    headerFields, duplicateHeaders, appendHeader, removeHeader,
     models, providers, selectedProviderId, providerName,
     peakTerms, setPeakTerms, peakSubmitAttempt,
     autofill, refreshAutofill, adoptCandidate,
@@ -349,58 +349,47 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
               {checkbox("with_header")}
               {checkbox("backup")}
 
-              <FormField
-                control={form.control}
-                name="customer_headers"
-                render={({ field }) => {
-                  const headerValues = field.value ?? [];
+              <fieldset className="min-w-0 space-y-1.5">
+                <legend className="w-full">
+                  <span className="flex items-center justify-between text-sm font-medium">
+                    {t('association_form.custom_headers')}
+                    <Button type="button" variant="outline" size="sm" onClick={() => appendHeader({ key: "", value: "" })}>
+                      {t('association_form.add_header')}
+                    </Button>
+                  </span>
+                </legend>
+                {headerFields.map((header, index) => {
+                  const first = duplicateHeaders.get(index);
+                  const errorMsg = first === undefined
+                    ? form.formState.errors.customer_headers?.[index]?.key?.message
+                    : t('validation.header_duplicate', { row: first });
                   return (
-                    <FormItem>
-                      <div className="flex items-center justify-between">
-                        <FormLabel>{t('association_form.custom_headers')}</FormLabel>
-                        <Button type="button" variant="outline" size="sm" onClick={() => appendHeader({ key: "", value: "" })}>
-                          {t('association_form.add_header')}
+                    <div key={header.id} className="space-y-1.5">
+                      <div className="flex gap-1.5 items-center">
+                        <Input
+                          {...form.register(`customer_headers.${index}.key`)}
+                          placeholder={t('association_form.header_key_placeholder')}
+                          aria-label={t('association_form.header_key_placeholder')}
+                          aria-invalid={!!errorMsg}
+                          aria-describedby={errorMsg ? header.id : undefined}
+                        />
+                        <Input
+                          {...form.register(`customer_headers.${index}.value`)}
+                          placeholder={t('association_form.header_value_placeholder')}
+                          aria-label={t('association_form.header_value_placeholder')}
+                        />
+                        <Button type="button" size="sm" variant="destructive" onClick={() => removeHeader(index)}>
+                          {t('association_form.remove_header')}
                         </Button>
                       </div>
-                      <div className="space-y-1.5">
-                        {headerFields.map((header, index) => {
-                          const errorMsg = form.formState.errors.customer_headers?.[index]?.key?.message;
-                          return (
-                            <div key={header.id} className="space-y-1.5">
-                              <div className="flex gap-1.5 items-center">
-                                {(["key", "value"] as const).map(part => (
-                                  <div key={part} className="flex-1">
-                                    <Input
-                                      placeholder={t(`association_form.header_${part}_placeholder`)}
-                                      value={headerValues[index]?.[part] ?? ""}
-                                      onChange={(e) => {
-                                        const next = [...headerValues];
-                                        next[index] = { ...next[index], [part]: e.target.value };
-                                        field.onChange(next);
-                                      }}
-                                    />
-                                  </div>
-                                ))}
-                                <Button type="button" size="sm" variant="destructive" onClick={() => removeHeader(index)}>
-                                  {t('association_form.remove_header')}
-                                </Button>
-                              </div>
-                              {errorMsg && (
-                                <p className="text-sm text-destructive">
-                                  {errorMsg}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                        <p className="text-sm text-muted-foreground">
-                          {t('association_form.header_priority')}
-                        </p>
-                      </div>
-                    </FormItem>
+                      {errorMsg && <p id={header.id} className="text-sm text-destructive">{errorMsg}</p>}
+                    </div>
                   );
-                }}
-              />
+                })}
+                <p className="text-sm text-muted-foreground">
+                  {t('association_form.header_priority')}
+                </p>
+              </fieldset>
 
               <FormField
                 control={form.control}

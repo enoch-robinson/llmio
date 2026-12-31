@@ -42,6 +42,8 @@ export interface ChatLog {
   currency: string;
 }
 
+type OutboundComparison = "same" | "different" | "absent" | "unknown";
+
 export interface PromptTokensDetails {
   cached_tokens?: number;
   cache_write_tokens?: number;
@@ -50,6 +52,22 @@ export interface PromptTokensDetails {
     ttl_12h_tokens?: number;
   };
   cache_unreported?: boolean;
+  cache_invalid?: boolean;
+  stream_terminal?: "completed" | "incomplete" | "failed" | "unconfirmed";
+  responses_diagnostic?: {
+    key_present?: boolean;
+    upstream_key_present?: boolean;
+    key_changed?: boolean;
+    session_header_present?: boolean;
+    random_fallback?: boolean;
+    session_source?: "body" | "header" | "root" | "random" | "custom" | "none" | "mixed";
+    previous_key?: OutboundComparison;
+    previous_header?: OutboundComparison;
+    tools?: OutboundComparison;
+    instructions?: OutboundComparison;
+    reasoning?: OutboundComparison;
+    history?: "same" | "append" | "different" | "unknown";
+  };
   cache_diagnostic?: {
     session_policy: "passthrough" | "affinity";
     key_present: boolean;

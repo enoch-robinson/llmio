@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/models"
@@ -15,6 +16,22 @@ import (
 var ErrInvalidTierPolicy = errors.New("invalid ChatGPT tier policy or fallback setting")
 var ErrInvalidCacheSessionPolicy = errors.New("invalid cache_session_policy: use passthrough or affinity (ChatGPT OAuth only)")
 var ErrInvalidRouteWeight = errors.New("weight must be greater than 0")
+var ErrDuplicateCustomerHeader = errors.New("duplicate custom header name in customer_headers (ignoring case and surrounding whitespace)")
+
+func ValidateCustomerHeaders(headers map[string]string) error {
+	if len(headers) < 2 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(headers))
+	for key := range headers {
+		name := strings.ToLower(strings.TrimSpace(key))
+		if _, exists := seen[name]; exists {
+			return ErrDuplicateCustomerHeader
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
 
 type RouteForm struct {
 	ModelID            uint              `json:"model_id"`
@@ -173,6 +190,9 @@ func writeRoute(ctx context.Context, write func(*gorm.DB) error) error {
 }
 
 func CreateRoute(ctx context.Context, route *models.ModelWithProvider) error {
+	if err := ValidateCustomerHeaders(route.CustomerHeaders); err != nil {
+		return err
+	}
 	route.Weight = cmp.Or(route.Weight, defaultRouteWeight)
 	if !validRouteWeight(route.Weight) {
 		return ErrInvalidRouteWeight
@@ -202,6 +222,9 @@ func ReplaceRouteWithTier(ctx context.Context, id uint, updates models.ModelWith
 }
 
 func updateRoute(ctx context.Context, id uint, updates models.ModelWithProvider, policy *string, fallback *bool, clearPeak bool) error {
+	if err := ValidateCustomerHeaders(updates.CustomerHeaders); err != nil {
+		return err
+	}
 	return writeRoute(ctx, func(tx *gorm.DB) error {
 		var current models.ModelWithProvider
 		if err := tx.First(&current, id).Error; err != nil {

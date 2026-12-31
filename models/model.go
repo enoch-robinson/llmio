@@ -173,10 +173,13 @@ type Usage struct {
 }
 
 type PromptTokensDetails struct {
-	CachedTokens            int64  `json:"cached_tokens"`
-	AudioTokens             int64  `json:"audio_tokens"`
-	CacheUnreported         bool   `json:"cache_unreported,omitempty"`
-	CacheWriteTokens        *int64 `json:"cache_write_tokens,omitempty"`
+	CachedTokens            int64                `json:"cached_tokens"`
+	AudioTokens             int64                `json:"audio_tokens"`
+	CacheUnreported         bool                 `json:"cache_unreported,omitempty"`
+	CacheInvalid            bool                 `json:"cache_invalid,omitempty"`
+	StreamTerminal          string               `json:"stream_terminal,omitempty"`
+	ResponsesDiagnostic     *ResponsesDiagnostic `json:"responses_diagnostic,omitempty"`
+	CacheWriteTokens        *int64               `json:"cache_write_tokens,omitempty"`
 	CacheWriteTokensDetails *struct {
 		TTL30mTokens *int64 `json:"ttl_30m_tokens,omitempty"`
 		TTL12hTokens *int64 `json:"ttl_12h_tokens,omitempty"`

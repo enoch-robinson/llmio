@@ -53,7 +53,46 @@
     "read": "Cache read",
     "write": "Cache write",
     "invalid": "Invalid",
-    "title": "Cache diagnostics",
+    "title": "Cache and stream diagnostics",
+    "streamTerminal": "Stream outcome",
+    "terminal": {
+      "completed": "Completed",
+      "incomplete": "Incomplete",
+      "failed": "Failed",
+      "unconfirmed": "Final state unconfirmed"
+    },
+    "responses": {
+      "keyPresent": "Responses inbound cache key present",
+      "upstreamKeyPresent": "Responses outbound cache key present",
+      "keyChanged": "Responses cache key changed on this hop",
+      "headerPresent": "Outbound session header present",
+      "source": "Outbound session header source",
+      "randomFallback": "Random fallback used",
+      "sources": {
+        "body": "Request body",
+        "header": "Request header",
+        "root": "Root session",
+        "random": "Randomly generated",
+        "custom": "Custom",
+        "none": "None",
+        "mixed": "Multiple sources"
+      },
+      "baseline": "Outbound comparison baseline",
+      "scope": "Previous outbound request with the same session hint, caller and route",
+      "previousKey": "Cache key vs. previous",
+      "previousHeader": "Session header vs. previous",
+      "tools": "Tools vs. previous",
+      "instructions": "Instructions vs. previous",
+      "reasoning": "Reasoning settings vs. previous",
+      "history": "Input history vs. previous",
+      "changes": {
+        "same": "Same",
+        "different": "Different",
+        "absent": "Absent in both",
+        "append": "Appended only",
+        "unknown": "Cannot compare"
+      }
+    },
     "ttl30m": "30 min write",
     "ttl12h": "12 h write",
     "policy": "Session policy",
