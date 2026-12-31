@@ -19,7 +19,7 @@ type PublicModel struct {
 	CreatedAt time.Time
 	models.ModelDiscovery
 	ToolCall, Image, StructuredOutput bool
-	Chat, Responses                   bool
+	Chat, Responses, Messages         bool
 }
 
 type discoveryRoute struct {
@@ -145,11 +145,23 @@ func DiscoverModelNames(ctx context.Context, styles ...string) (map[string][]str
 // DiscoverModels 与管理台 ModelsByTypes 不同：先按凭据、协议、启用状态和正权重筛选，
 // 再聚合。只查本地数据库，不向上游或元数据服务发送任何请求。
 func DiscoverModels(ctx context.Context, style, name string) ([]PublicModel, error) {
+	return discoverModels(ctx, style, name, ServableTypes(style))
+}
+
+func DiscoverProtocolModels(ctx context.Context, style string, nativeOnly bool) ([]PublicModel, error) {
+	types := inferenceTypes(style)
+	if nativeOnly && style != consts.StyleOpenAIRes {
+		types = []string{style}
+	}
+	return discoverModels(ctx, style, "", types)
+}
+
+func discoverModels(ctx context.Context, style, name string, types []string) ([]PublicModel, error) {
 	q, err := discoveryQuery(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	q = q.Where("p.type IN ?", ServableTypes(style))
+	q = q.Where("p.type IN ?", types)
 	// 只提取匹配目录需要的 base_url，不读取凭据或采购价。
 	var rows []discoveryRoute
 	err = q.Select(`models.name, models.created_at, models.discovery, models.prefer_direct,

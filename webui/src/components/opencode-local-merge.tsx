@@ -4,15 +4,14 @@ import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { ChevronRight } from "lucide-react"
 import { Input } from "@/components/ui/input"
-import type { buildOpenCodeProvider } from "@/lib/opencode-config"
-import { maxConfigBytes, mergeOpenCodeProvider } from "@/lib/opencode-merge"
+import type { OpenCodeProvider } from "@/lib/opencode-config"
+import { maxConfigBytes, mergeOpenCodeProviders, OpenCodeMergeConflict } from "@/lib/opencode-merge"
 
 type Props = {
-  id: string
-  provider: ReturnType<typeof buildOpenCodeProvider>["provider"]
+  providers: Record<string, OpenCodeProvider>
 }
 
-export function OpenCodeLocalMerge({ id, provider }: Props) {
+export function OpenCodeLocalMerge({ providers }: Props) {
   const { t } = useTranslation("auth-keys")
   return (
     <Collapsible>
@@ -21,13 +20,13 @@ export function OpenCodeLocalMerge({ id, provider }: Props) {
         {t("opencode.merge_label")}
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <MergeFile id={id} provider={provider} />
+        <MergeFile providers={providers} />
       </CollapsibleContent>
     </Collapsible>
   )
 }
 
-function MergeFile({ id, provider }: Props) {
+function MergeFile({ providers }: Props) {
   const { t } = useTranslation("auth-keys")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -43,13 +42,16 @@ function MergeFile({ id, provider }: Props) {
     setBusy(true)
     try {
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer())
-      const result = mergeOpenCodeProvider(source, id, provider)
+      const result = mergeOpenCodeProviders(source, providers)
       setMerged(new Blob([result], { type: "application/json" }))
     } catch (err) {
-      const code = err instanceof Error ? err.message : ""
-      if (code === "conflict") setError(t("opencode.merge_conflict", { id }))
-      else if (code === "environment") setError(t("opencode.merge_environment", { env: provider.env[0] }))
-      else setError(t("opencode.merge_invalid"))
+      if (err instanceof OpenCodeMergeConflict) {
+        setError(err.message === "conflict"
+          ? t("opencode.merge_conflict", { id: err.value })
+          : t("opencode.merge_environment", { env: err.value }))
+      } else {
+        setError(t("opencode.merge_invalid"))
+      }
     } finally {
       setBusy(false)
     }
@@ -78,7 +80,7 @@ function MergeFile({ id, provider }: Props) {
       {error && <p role="alert" className="text-destructive">{error}</p>}
       {merged && (
         <div className="space-y-2">
-          <p role="status">{t("opencode.merge_diff", { id })}</p>
+          <p role="status">{t("opencode.merge_diff", { id: Object.keys(providers).join(", providers.") })}</p>
           <Button type="button" variant="outline" onClick={() => download(merged)}>
             {t("opencode.merge_download")}
           </Button>

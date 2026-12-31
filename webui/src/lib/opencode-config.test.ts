@@ -1,11 +1,95 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest"
-import { buildOpenCodeProvider, normalizeOpenCodeBaseURL, suggestProviderID } from "./opencode-config"
+import {
+  buildOpenCodeProvider,
+  buildOpenCodeProviders,
+  normalizeOpenCodeBaseURL,
+  suggestProviderID,
+  type OpenCodeProtocol,
+} from "./opencode-config"
 
 const input = {
   name: "LLMIO-HK", id: "llmio-hk", protocol: "responses" as const,
   baseURL: "https://gateway.example.com/proxy/openai/v1/",
 }
+
+describe("OpenCode 批量生成", () => {
+  const protocols: OpenCodeProtocol[] = ["responses", "chat-completions", "anthropic"]
+  const batch = { ...input, protocols, nativeOnly: false }
+
+  it("按选择顺序生成可直接插入的片段，共用基础 ID 的变量，不带额外字段", () => {
+    const source = { ...batch, key: "private", models: ["legacy"] }
+    const { providers, text, env } = buildOpenCodeProviders(source)
+    expect(JSON.parse(`{${text}}`)).toEqual(providers)
+    expect(Object.keys(providers)).toEqual(["llmio-hk-responses", "llmio-hk-chat", "llmio-hk-anthropic"])
+    expect(env).toBe("LLMIO_HK_API_KEY")
+    const openAI = { baseURL: "https://gateway.example.com/proxy/openai/v1" }
+    expect(providers).toEqual({
+      "llmio-hk-responses": {
+        name: "LLMIO-HK (Responses)", package: "@opencode/ai/providers/openai-compatible/responses",
+        env: [env], settings: openAI,
+        discovery: { format: "litellm", path: "/proxy/openai/v1/discovery/responses/model/info" },
+      },
+      "llmio-hk-chat": {
+        name: "LLMIO-HK (Chat Completions)", package: "@opencode/ai/providers/openai-compatible",
+        env: [env], settings: openAI,
+        discovery: { format: "litellm", path: "/proxy/openai/v1/discovery/chat/model/info" },
+      },
+      "llmio-hk-anthropic": {
+        name: "LLMIO-HK (Anthropic)", package: "@opencode/ai/providers/anthropic-compatible",
+        env: [env], settings: { baseURL: "https://gateway.example.com/proxy/anthropic/v1" },
+        discovery: { format: "litellm", path: "/proxy/anthropic/v1/discovery/model/info" },
+      },
+    })
+  })
+
+  it("从 Anthropic 地址生成多协议配置时保留代理前缀并分别选择协议入口", () => {
+    const { providers } = buildOpenCodeProviders({ ...batch, baseURL: "https://gateway.example.com/proxy/anthropic/v1/" })
+    expect(providers["llmio-hk-responses"].settings.baseURL).toBe("https://gateway.example.com/proxy/v1")
+    expect(providers["llmio-hk-chat"].discovery.path).toBe("/proxy/v1/discovery/chat/model/info")
+    expect(providers["llmio-hk-anthropic"].settings.baseURL).toBe("https://gateway.example.com/proxy/anthropic/v1")
+  })
+
+  it("nativeOnly 只改变三种协议的发现路径末尾", () => {
+    const { providers } = buildOpenCodeProviders({ ...batch, nativeOnly: true })
+    for (const [id, provider] of Object.entries(buildOpenCodeProviders(batch).providers)) {
+      expect(providers[id]).toEqual({
+        ...provider,
+        discovery: { format: "litellm", path: provider.discovery.path.replace(/\/model\/info$/, "/native/model/info") },
+      })
+    }
+  })
+
+  it.each(["/v1", "/openai/v1/", "/anthropic/v1//"])("Anthropic 只映射末尾 %s，单选保留 ID 和名称", suffix => {
+    const baseURL = `http://localhost:7070/team/openai/proxy${suffix}`
+    const { providers } = buildOpenCodeProviders({ ...batch, baseURL, protocols: ["anthropic"] })
+    expect(Object.keys(providers)).toEqual([input.id])
+    expect(providers[input.id]).toMatchObject({
+      name: input.name,
+      settings: { baseURL: "http://localhost:7070/team/openai/proxy/anthropic/v1" },
+      discovery: { path: "/team/openai/proxy/anthropic/v1/discovery/model/info" },
+    })
+  })
+
+  it.each(["responses", "chat-completions"] as const)("%s 单选与原接口一致，保留自定义路径", protocol => {
+    const baseURL = "https://gateway.example.com/custom/api"
+    const single = buildOpenCodeProvider({ ...input, baseURL, protocol })
+    expect(single.provider.settings.baseURL).toBe(baseURL)
+    expect(single.provider.discovery.path).toMatch(/^\/custom\/api\/discovery\//)
+    expect(buildOpenCodeProviders({ ...batch, baseURL, protocols: [protocol] })).toEqual({
+      providers: { [input.id]: single.provider }, text: single.text, env: single.env,
+    })
+  })
+
+  it("拒绝空选择、未知协议和不安全输入", () => {
+    expect(() => buildOpenCodeProviders({ ...batch, protocols: [] })).toThrow("unsupported_protocol")
+    expect(() => buildOpenCodeProviders({ ...batch, protocols: ["responses", "constructor" as OpenCodeProtocol] }))
+      .toThrow("unsupported_protocol")
+    expect(() => buildOpenCodeProviders({ ...batch, id: "openai" })).toThrow("invalid_id")
+    expect(() => buildOpenCodeProviders({ ...batch, name: "{file:path}" })).toThrow("invalid_name")
+    expect(() => buildOpenCodeProviders({ ...batch, baseURL: "https://user@example.org/v1" })).toThrow("base_url_credentials")
+  })
+})
 
 describe("OpenCode provider discovery", () => {
   it("仅添加一个提供商，保留反代路径，不导出密钥和静态模型", () => {

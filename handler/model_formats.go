@@ -79,12 +79,15 @@ func modelEndpoints(m service.PublicModel) []string {
 	if m.Responses {
 		endpoints = append(endpoints, "/v1/responses")
 	}
+	if m.Messages {
+		endpoints = append(endpoints, "/v1/messages")
+	}
 	return endpoints
 }
 
 func liteLLMModel(m service.PublicModel) gin.H {
 	mode := "chat"
-	if !m.Chat {
+	if m.Responses && !m.Chat {
 		mode = "responses"
 	}
 	info := gin.H{

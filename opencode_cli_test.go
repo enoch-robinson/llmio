@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,9 @@ func TestGatewayOpenCodeCLI(t *testing.T) {
 	}
 	discoveryFixture(t)
 	db := models.DB
+	pool, err := db.DB()
+	discoveryOK(t, err)
+	pool.SetMaxOpenConns(1)
 	discoveryOK(t, db.AutoMigrate(&models.ChatLog{}, &models.ChatIO{}))
 	discoveryOK(t, service.InitLogRecorder(t.Context()))
 	t.Cleanup(service.InvalidateModelRouteCache)
@@ -37,6 +41,9 @@ func TestGatewayOpenCodeCLI(t *testing.T) {
 	discoveryOK(t, db.Model(&models.ModelWithProvider{}).Where("model_id = 1").Updates(map[string]any{"tool_call": true, "with_header": true}).Error)
 	gateway := httptest.NewServer(newRouter("admin"))
 	defer gateway.Close()
+	t.Run("three native providers", func(t *testing.T) {
+		testOpenCodeNativeProviders(t, gateway.URL)
+	})
 	for _, protocol := range []string{"responses", "chat-completions"} {
 		t.Run(protocol, func(t *testing.T) {
 			type turn struct{ session, cacheKey string }
@@ -109,7 +116,7 @@ data: [DONE]
 				args := append([]string{"run", "--standalone", "--model", "llmio/org/chat#high"}, extra...)
 				cmd := exec.CommandContext(ctx, "opencode", args...)
 				cmd.Dir = dir
-				cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_STATE_HOME=" + dir, "LLMIO_API_KEY=limited", "OPENCODE_DISABLE_MODELS_FETCH=1", "OPENCODE_DISABLE_AUTOUPDATE=1"}
+				cmd.Env = openCodeTestEnv(dir, "limited")
 				out, err := cmd.CombinedOutput()
 				current := selected.Swap(nil)
 				if err != nil || current == nil || !strings.Contains(string(out), "probe-ok") {
@@ -122,5 +129,74 @@ data: [DONE]
 				first = current
 			}
 		})
+	}
+}
+
+func openCodeTestEnv(dir, key string) []string {
+	return []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
+		"XDG_DATA_HOME=" + dir, "XDG_STATE_HOME=" + dir, "LLMIO_API_KEY=" + key,
+		"OPENCODE_DISABLE_MODELS_FETCH=1", "OPENCODE_DISABLE_AUTOUPDATE=1",
+	}
+}
+
+func testOpenCodeNativeProviders(t *testing.T, gatewayURL string) {
+	key := models.AuthKey{Key: "native-probe", Status: new(true), Models: []string{"org/chat", "other"}}
+	discoveryOK(t, models.DB.Create(&key).Error)
+	var called atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		body := gjson.ParseBytes(raw)
+		if err != nil || r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "upstream" ||
+			!body.Get("stream").Bool() || body.Get("model").Str != "private-upstream" || body.Get("tools.#").Int() == 0 {
+			t.Error("expected native streaming Messages with tools and upstream authorization")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		called.Store(true)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"private-upstream","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":0}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"messages-probe-ok"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}`,
+			`{"type":"message_stop"}`,
+		} {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(event, "type").Str, event)
+		}
+	}))
+	defer up.Close()
+	discoveryOK(t, models.DB.Model(&models.Provider{}).Where("id = 2").Update("config", `{"base_url":"`+up.URL+`/v1","api_key":"upstream","version":"2023-06-01"}`).Error)
+	service.InvalidateModelRouteCache()
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	gen := exec.CommandContext(ctx, "bun", "-e", `import {buildOpenCodeProviders} from './webui/src/lib/opencode-config.ts';
+		const {providers}=buildOpenCodeProviders({id:'llmio',name:'Local',baseURL:process.argv[1],protocols:['responses','chat-completions','anthropic'],nativeOnly:true});
+		console.log(JSON.stringify({providers}))`, gatewayURL+"/openai/v1")
+	config, err := gen.Output()
+	discoveryOK(t, err)
+	discoveryOK(t, os.WriteFile(filepath.Join(dir, "opencode.json"), config, 0600))
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "opencode", args...)
+		cmd.Dir, cmd.Env = dir, openCodeTestEnv(dir, key.Key)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("opencode %s: %v: %.600s", args[0], err, out)
+		}
+		return string(out)
+	}
+	list := run("models", "--standalone")
+	for _, protocol := range []string{"responses", "chat", "anthropic"} {
+		prefix := "llmio-" + protocol + "/"
+		if !strings.Contains(list, prefix+"org/chat") || strings.Contains(list, prefix+"other") != (protocol == "anthropic") || strings.Contains(list, prefix+"responses") {
+			t.Fatalf("unexpected %s model list: %.600s", protocol, list)
+		}
+	}
+	out := run("run", "--standalone", "--model", "llmio-anthropic/org/chat", "--title", "Messages probe", "hello")
+	if !called.Load() || !strings.Contains(out, "messages-probe-ok") {
+		t.Fatalf("Anthropic discovery → Messages → SSE failed: %.600s", out)
 	}
 }

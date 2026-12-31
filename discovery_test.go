@@ -27,7 +27,7 @@ func discoveryOK(t *testing.T, err error) {
 // Run through the real gateway router, including its API-key middleware and SPA fallback.
 func discoveryFixture(t *testing.T) func(path, key string, code int) gjson.Result {
 	t.Helper()
-	db := testdb.Guarded(t, t.TempDir()+"/gateway.db")
+	db := testdb.Guarded(t, t.TempDir()+"/gateway.db"+testdb.Disposable)
 	t.Cleanup(service.InvalidateAuthKeyCache)
 	testdb.Use(t, db, &models.Model{}, &models.ModelWithProvider{}, &models.Provider{}, &models.AuthKey{}, &models.Config{})
 	add := func(row any) {
@@ -111,6 +111,43 @@ func TestGatewayOpenCodeDiscovery(t *testing.T) {
 				info.Get("reasoning_effort_levels").Raw != "[]" || info.Get("supports_function_calling").Bool() != (mode == "chat") {
 				t.Fatalf("%s: wrong adapter metadata %s", path, info)
 			}
+		}
+	}
+}
+
+func TestGatewayOpenCodeDiscoveryNative(t *testing.T) {
+	get := discoveryFixture(t)
+	discoveryOK(t, models.DB.Create(&models.AuthKey{Key: "all", Status: new(true), AllowAll: new(true)}).Error)
+	chat := models.Model{Name: "chat-only"}
+	discoveryOK(t, models.DB.Create(&chat).Error)
+	discoveryOK(t, models.DB.Create(&models.ModelWithProvider{ModelID: chat.ID, ProviderID: 1, ProviderModel: "private-chat", Weight: 1, Status: new(true)}).Error)
+	for _, tc := range []struct{ path, mode, endpoint, names string }{
+		{"/v1/discovery/chat/model/info", "chat", "/v1/chat/completions", `["org/chat","other","chat-only"]`},
+		{"/openai/v1/discovery/chat/native/model/info", "chat", "/v1/chat/completions", `["org/chat","chat-only"]`},
+		{"/v1/discovery/responses/native/model/info", "responses", "/v1/responses", `["org/chat","responses"]`},
+		{"/anthropic/v1/discovery/model/info", "chat", "/v1/messages", `["org/chat","other","chat-only"]`},
+		{"/anthropic/v1/discovery/native/model/info", "chat", "/v1/messages", `["org/chat","other"]`},
+	} {
+		get(tc.path, "", 401)
+		if got := get(tc.path, "empty", 200).Get("data").Raw; got != "[]" {
+			t.Errorf("%s: empty key saw %s", tc.path, got)
+		}
+		if got := get(tc.path+"?endpoints=responses&native=0", "all", 200).Get("data.#.model_name").Raw; got != tc.names {
+			t.Errorf("%s: got %s, want %s", tc.path, got, tc.names)
+		}
+		data := get(tc.path, "limited", 200).Get("data")
+		info := data.Get("0.model_info")
+		if data.Get("#.model_name").Raw != `["org/chat"]` || info.Get("mode").Str != tc.mode ||
+			info.Get("supported_endpoints").Raw != `["`+tc.endpoint+`"]` || info.Get("reasoning_effort_levels").Raw != `[]` {
+			t.Errorf("%s: unexpected deployment %s", tc.path, data)
+		}
+		if tc.endpoint == "/v1/messages" && (!info.Get("supports_function_calling").Bool() || !info.Get("supports_vision").Bool() ||
+			info.Get("max_input_tokens").Int() != 64000 || info.Get("max_output_tokens").Int() != 8192 ||
+			!info.Get("supports_reasoning").Bool() || info.Get("cache_read_input_token_cost").Raw != "0") {
+			t.Errorf("%s: incomplete Anthropic capabilities %s", tc.path, info)
+		}
+		if tc.path == "/openai/v1/discovery/chat/native/model/info" && info.Get("supports_vision").Bool() {
+			t.Error("native Chat borrowed vision from Anthropic")
 		}
 	}
 }

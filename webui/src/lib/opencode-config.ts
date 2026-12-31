@@ -1,8 +1,29 @@
-export type OpenCodeProtocol = "responses" | "chat-completions"
+export type OpenCodeProtocol = "responses" | "chat-completions" | "anthropic"
 
 export const OPENCODE_PACKAGES = {
   responses: "@opencode/ai/providers/openai-compatible/responses",
   "chat-completions": "@opencode/ai/providers/openai-compatible",
+  anthropic: "@opencode/ai/providers/anthropic-compatible",
+}
+
+const protocolNames = {
+  responses: "Responses",
+  "chat-completions": "Chat Completions",
+  anthropic: "Anthropic",
+}
+
+type ProviderInput = {
+  id: string
+  name: string
+  baseURL: string
+}
+
+export type OpenCodeProvider = {
+  name: string
+  package: string
+  env: string[]
+  settings: { baseURL: string }
+  discovery: { format: string; path: string }
 }
 
 export type OpenCodeConfigErrorCode =
@@ -47,28 +68,47 @@ export function suggestProviderID(name: string): string {
   return !slug || slug === "llmio" ? "llmio" : `llmio-${slug.replace(/^llmio-/, "")}`
 }
 
-// 只生成一个 providers 属性，不接受密钥、模型清单或顶层配置。
-export function buildOpenCodeProvider(input: {
-  id: string
-  name: string
-  baseURL: string
-  protocol: OpenCodeProtocol
+export function buildOpenCodeProviders(input: ProviderInput & {
+  protocols: OpenCodeProtocol[]
+  nativeOnly: boolean
 }) {
-  const { id, protocol } = input
+  const { id, nativeOnly } = input
   const name = input.name.trim()
   if (!/^llmio(?:-[a-z0-9]+)*$/.test(id)) throw new OpenCodeConfigError("invalid_id")
   if (!name || name.length > 80 || /[{}\p{Cc}]/u.test(name)) throw new OpenCodeConfigError("invalid_name")
-  if (!Object.hasOwn(OPENCODE_PACKAGES, protocol)) throw new OpenCodeConfigError("unsupported_protocol")
-  const baseURL = normalizeOpenCodeBaseURL(input.baseURL)
-  const prefix = new URL(baseURL).pathname.replace(/\/+$/, "")
-  const mode = protocol === "responses" ? "responses" : "chat"
-  const env = `${id.toUpperCase().replaceAll("-", "_")}_API_KEY`
-  const provider = {
-    name,
-    package: OPENCODE_PACKAGES[protocol],
-    env: [env],
-    settings: { baseURL },
-    discovery: { format: "litellm", path: `${prefix}/discovery/${mode}/model/info` },
+  const protocols = [...new Set(input.protocols)]
+  if (!protocols.length || protocols.some(protocol => !Object.hasOwn(OPENCODE_PACKAGES, protocol))) {
+    throw new OpenCodeConfigError("unsupported_protocol")
   }
-  return { provider, env, text: `${JSON.stringify(id)}: ${JSON.stringify(provider, null, 2)}` }
+
+  const baseURL = normalizeOpenCodeBaseURL(input.baseURL)
+  const { origin, pathname } = new URL(baseURL)
+  const path = pathname.replace(/\/+$/, "")
+  const openAIPath = path.replace(/\/anthropic\/v1$/, "/v1")
+  const anthropicPath = path.replace(/\/(?:(?:openai|anthropic)\/)?v1$/, "") + "/anthropic/v1"
+  const env = `${id.toUpperCase().replaceAll("-", "_")}_API_KEY`
+  const multiple = protocols.length > 1
+  const providers: Record<string, OpenCodeProvider> = {}
+  for (const protocol of protocols) {
+    const suffix = protocol === "chat-completions" ? "chat" : protocol
+    const providerID = multiple ? `${id}-${suffix}` : id
+    const anthropic = protocol === "anthropic"
+    const discovery = anthropic ? `${anthropicPath}/discovery` : `${openAIPath}/discovery/${suffix}`
+    providers[providerID] = {
+      name: multiple ? `${name} (${protocolNames[protocol]})` : name,
+      package: OPENCODE_PACKAGES[protocol],
+      env: [env],
+      settings: { baseURL: origin + (anthropic ? anthropicPath : openAIPath) },
+      discovery: { format: "litellm", path: `${discovery}${nativeOnly ? "/native" : ""}/model/info` },
+    }
+  }
+  const text = Object.entries(providers)
+    .map(([key, provider]) => `${JSON.stringify(key)}: ${JSON.stringify(provider, null, 2)}`)
+    .join(",\n")
+  return { providers, text, env }
+}
+
+export function buildOpenCodeProvider(input: ProviderInput & { protocol: OpenCodeProtocol }) {
+  const { providers, text, env } = buildOpenCodeProviders({ ...input, protocols: [input.protocol], nativeOnly: false })
+  return { provider: providers[input.id], env, text }
 }

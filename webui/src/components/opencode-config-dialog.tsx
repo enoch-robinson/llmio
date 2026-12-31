@@ -4,6 +4,7 @@ import { ChevronRight, Copy, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Collapsible,
   CollapsibleContent,
@@ -19,10 +20,10 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Switch } from "@/components/ui/switch"
 import type { OpenCodeModels } from "@/lib/api"
 import {
-  buildOpenCodeProvider,
+  buildOpenCodeProviders,
   OpenCodeConfigError,
   suggestProviderID,
   type OpenCodeConfigErrorCode,
@@ -47,16 +48,61 @@ type Props = {
 
 type ConfigErrorCode = OpenCodeConfigErrorCode | "unknown"
 
-function uniqueModels(models: string[]): string[] {
-  const result: string[] = []
-  const seen = new Set<string>()
-  for (const raw of models) {
-    const model = raw.trim()
-    if (!model || seen.has(model)) continue
-    seen.add(model)
-    result.push(model)
+const protocolOptions = [
+  { protocol: "responses", mode: "responses", label: "opencode.protocol_responses" },
+  { protocol: "chat-completions", mode: "chat", label: "opencode.protocol_chat_completions" },
+  { protocol: "anthropic", mode: "anthropic", label: "opencode.protocol_anthropic" },
+] as const
+
+function uniqueModels(models: string[]) {
+  return new Set(models.map(model => model.trim()).filter(Boolean))
+}
+
+function getModelPreview(catalog: OpenCodeModels | undefined, protocols: OpenCodeProtocol[], keyModels: string[] | null) {
+  const permitted = keyModels && Array.from(uniqueModels(keyModels))
+  const groups = protocolOptions.map(option => {
+    const available = uniqueModels(catalog?.[option.mode] ?? [])
+    const models = permitted ? permitted.filter(model => available.has(model)) : Array.from(available)
+    return { ...option, models, metadata: catalog?.metadata?.[option.mode] }
+  })
+  const selected = groups.filter(group => protocols.includes(group.protocol))
+  const unique = new Set<string>()
+  const shared = new Set<string>()
+  for (const { models } of selected) {
+    for (const model of models) {
+      if (unique.has(model)) shared.add(model)
+      unique.add(model)
+    }
   }
-  return result
+  return { groups, selected, count: unique.size, shared: shared.size }
+}
+
+function ModelList({ models, metadata, label }: ReturnType<typeof getModelPreview>["groups"][number]) {
+  const { t } = useTranslation("auth-keys")
+  return (
+    <div className="space-y-1.5">
+      <h3 className="text-sm font-medium">{t(label)}</h3>
+      <ul aria-label={t(label)} className="space-y-1.5 font-mono text-xs">
+        {models.map(model => {
+          const info = metadata && Object.hasOwn(metadata, model) ? metadata[model] : null
+          return (
+            <li key={model}>
+              <span>{model}</span>
+              {info && (
+                <p className="font-sans text-muted-foreground">
+                  {t("opencode.limits", { context: info.context || "—", output: info.output || "—" })}
+                  {info.tools && ` · ${t("opencode.tools")}`}
+                  {info.efforts.length > 0 && ` · ${info.efforts.map(level =>
+                    level === info.default_effort ? `${level} (${t("opencode.default")})` : level
+                  ).join(" / ")}`}
+                </p>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
 }
 
 export function OpenCodeConfigDialog({
@@ -83,30 +129,30 @@ export function OpenCodeConfigDialog({
   const [providerID, setProviderID] = useState(() => suggestProviderID(keyName))
   const [providerIDEdited, setProviderIDEdited] = useState(false)
   const [baseURL, setBaseURL] = useState(defaultBaseURL)
-  const [protocol, setProtocol] = useState<OpenCodeProtocol>("responses")
+  const [protocols, setProtocols] = useState<OpenCodeProtocol[]>(["responses"])
+  const [nativePreference, setNativePreference] = useState<boolean>()
   const [modelsExpanded, setModelsExpanded] = useState(false)
+  const nativeOnly = nativePreference ?? (protocols.length > 1)
+  const catalog = nativeOnly ? availableModels.native : availableModels
+  const missingCatalog = !catalog || (protocols.includes("anthropic") && !catalog.anthropic)
+  const { groups, selected, count, shared } = useMemo(
+    () => getModelPreview(catalog, protocols, allowAll ? null : keyModels ?? []),
+    [catalog, protocols, allowAll, keyModels],
+  )
+  const alternative = groups.find(group => group.models.length > 0 && !protocols.includes(group.protocol))
+  const summary = protocols.length > 1
+    ? t("opencode.models_summary", { count, shared })
+    : t("opencode.models_count", { count })
 
-  const mode = protocol === "responses" ? "responses" : "chat"
-  const metadata = availableModels.metadata?.[mode]
-  const models = useMemo(() => {
-    const permitted = allowAll ? null : uniqueModels(keyModels ?? [])
-    function filterModels(list: string[]) {
-      if (!permitted) return uniqueModels(list)
-      const available = new Set(list)
-      return permitted.filter(model => available.has(model))
-    }
-    return { responses: filterModels(availableModels.responses), chat: filterModels(availableModels.chat) }
-  }, [allowAll, keyModels, availableModels])
-  const allowedModels = models[mode]
-  const otherMode = mode === "responses" ? "chat" : "responses"
-
-  const { text, env, provider, error } = useMemo(() => {
+  const { text, env, providers, error } = useMemo(() => {
+    if (missingCatalog) return { text: "", env: "", providers: undefined, error: null }
     try {
-      const result = buildOpenCodeProvider({
+      const result = buildOpenCodeProviders({
         name: providerName,
         id: providerID,
         baseURL,
-        protocol,
+        protocols,
+        nativeOnly,
       })
       return {
         ...result,
@@ -114,9 +160,9 @@ export function OpenCodeConfigDialog({
       }
     } catch (err) {
       const error: ConfigErrorCode = err instanceof OpenCodeConfigError ? err.code : "unknown"
-      return { text: "", env: "", provider: undefined, error }
+      return { text: "", env: "", providers: undefined, error }
     }
-  }, [providerName, providerID, baseURL, protocol])
+  }, [providerName, providerID, baseURL, protocols, nativeOnly, missingCatalog])
 
   const returnFocus = useDialogReturnFocus()
   const errorMessages: Record<ConfigErrorCode, string> = {
@@ -221,24 +267,45 @@ export function OpenCodeConfigDialog({
             )}
           </div>
 
-          <div className="space-y-1">
-            <Label>{t("opencode.protocol_label")}</Label>
-            <ToggleGroup
-              type="single"
-              variant="outline"
-              size="sm"
-              value={protocol}
-              onValueChange={(value) => {
-                if (value) setProtocol(value as OpenCodeProtocol)
-              }}
-              aria-label={t("opencode.protocol_label")}
-            >
-              <ToggleGroupItem value="responses">{t("opencode.protocol_responses")}</ToggleGroupItem>
-              <ToggleGroupItem value="chat-completions">
-                {t("opencode.protocol_chat_completions")}
-              </ToggleGroupItem>
-            </ToggleGroup>
-            <p className="text-xs text-muted-foreground">{t("opencode.protocol_hint")}</p>
+          <fieldset className="min-w-0 space-y-1.5" aria-describedby="opencode-protocol-hint">
+            <legend className="text-sm font-medium">{t("opencode.protocol_label")}</legend>
+            <div className="grid gap-1.5 sm:grid-cols-3">
+              {groups.map(({ protocol, mode, label, models }) => {
+                const checked = protocols.includes(protocol)
+                const showCount = !modelsLoading && !showModelsLoadError && catalog?.[mode] != null
+                return (
+                  <Label
+                    key={protocol}
+                    className="inset-surface min-h-9 gap-1.5 rounded-md border px-3 py-1.5 leading-snug has-data-[state=checked]:bg-muted"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={checked && protocols.length === 1}
+                      aria-label={t(label)}
+                      aria-describedby={showCount ? `opencode-count-${protocol}` : undefined}
+                      onCheckedChange={next => {
+                        setProtocols(next ? [...protocols, protocol] : protocols.filter(item => item !== protocol))
+                      }}
+                    />
+                    {t(label)}
+                    {showCount && (
+                      <span id={`opencode-count-${protocol}`} className="ms-auto text-xs text-muted-foreground tabular-nums">
+                        <span className="sr-only">{t("opencode.models_label")} </span>{models.length}
+                      </span>
+                    )}
+                  </Label>
+                )
+              })}
+            </div>
+            <p id="opencode-protocol-hint" className="text-xs text-muted-foreground">{t("opencode.protocol_hint")}</p>
+          </fieldset>
+
+          <div>
+            <Label className="min-h-9 w-fit gap-1.5">
+              <Switch checked={nativeOnly} onCheckedChange={setNativePreference} aria-describedby="opencode-native-hint" />
+              {t("opencode.native_only")}
+            </Label>
+            <p id="opencode-native-hint" className="text-xs text-muted-foreground">{t("opencode.native_hint")}</p>
           </div>
 
           <div className="space-y-2">
@@ -270,14 +337,17 @@ export function OpenCodeConfigDialog({
                 )}
 
               </div>
-            ) : allowedModels.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                {models[otherMode].length > 0
-                  ? t("opencode.switch_protocol", {
-                      protocol: otherMode === "chat" ? t("opencode.protocol_chat_completions") : t("opencode.protocol_responses"),
-                    })
-                  : t("opencode.no_allowed_models")}
+            ) : missingCatalog ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t(!catalog ? "opencode.native_unavailable" : "opencode.anthropic_unavailable")}
               </p>
+            ) : count === 0 ? (
+              <div role="status" className="text-sm text-muted-foreground">
+                <p>{summary}</p>
+                <p>{alternative
+                  ? t("opencode.switch_protocol", { protocol: t(alternative.label) })
+                  : nativeOnly ? t("opencode.no_native_models") : t("opencode.no_allowed_models")}</p>
+              </div>
             ) : (
               <Collapsible open={modelsExpanded} onOpenChange={setModelsExpanded}>
                 <CollapsibleTrigger asChild>
@@ -285,37 +355,24 @@ export function OpenCodeConfigDialog({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="w-full justify-between gap-2"
+                    className="h-auto min-h-9 w-full justify-start py-1.5 text-start whitespace-normal"
                   >
-                    <span className="flex items-center gap-2">
-                      <ChevronRight
-                        className={`size-4 transition-transform ${modelsExpanded ? "rotate-90" : ""}`}
-                        aria-hidden="true"
-                      />
-                      {t("opencode.models_count", { count: allowedModels.length })}
-                    </span>
+                    <ChevronRight
+                      className={`size-4 transition-transform ${modelsExpanded ? "rotate-90" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span aria-live="polite">{summary}</span>
                   </Button>
                 </CollapsibleTrigger>
                 <CollapsibleContent>
-                  <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto rounded-md border p-3 font-mono text-xs">
-                    {allowedModels.map(model => {
-                      const info = metadata && Object.hasOwn(metadata, model) ? metadata[model] : null
-                      return (
-                        <li key={model} className="break-all">
-                          <span>{model}</span>
-                          {info && (
-                            <p className="font-sans text-muted-foreground [word-break:normal]">
-                              {t("opencode.limits", { context: info.context || "—", output: info.output || "—" })}
-                              {info.tools && ` · ${t("opencode.tools")}`}
-                              {info.efforts.length > 0 && ` · ${info.efforts.map(level =>
-                                level === info.default_effort ? `${level} (${t("opencode.default")})` : level
-                              ).join(" / ")}`}
-                            </p>
-                          )}
-                        </li>
-                      )
-                    })}
-                  </ul>
+                  <div
+                    role="region"
+                    aria-label={t("opencode.models_label")}
+                    tabIndex={0}
+                    className="mt-1.5 max-h-60 space-y-3 overflow-y-auto rounded-md border p-3"
+                  >
+                    {selected.map(group => <ModelList key={group.protocol} {...group} />)}
+                  </div>
                 </CollapsibleContent>
               </Collapsible>
             )}
@@ -325,10 +382,14 @@ export function OpenCodeConfigDialog({
             <p role="alert" className="text-sm text-destructive">{errorMessage}</p>
           )}
 
-          <div className="space-y-2">
+          {!missingCatalog && <div className="space-y-2">
             <Label>{t("opencode.preview_label")}</Label>
             {text ? (
-              <pre className="max-h-64 overflow-auto rounded-md border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap">
+              <pre
+                tabIndex={0}
+                aria-label={t("opencode.preview_label")}
+                className="max-h-64 overflow-auto rounded-md border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap"
+              >
                 {text}
               </pre>
             ) : (
@@ -336,7 +397,7 @@ export function OpenCodeConfigDialog({
                 {t("opencode.preview_unavailable")}
               </div>
             )}
-          </div>
+          </div>}
 
           <div className="space-y-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
             <p className="font-medium text-foreground">{t("opencode.guide_title")}</p>
@@ -344,7 +405,7 @@ export function OpenCodeConfigDialog({
             {env && <p>{t("opencode.guide_env", { env })}</p>}
             <p>{t("opencode.guide_connect")}</p>
           </div>
-          {provider && <OpenCodeLocalMerge key={text} id={providerID} provider={provider} />}
+          {providers && <OpenCodeLocalMerge key={text} providers={providers} />}
         </div>
 
         <DialogFooter>
