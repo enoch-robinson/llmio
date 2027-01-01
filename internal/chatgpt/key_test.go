@@ -22,9 +22,6 @@ func managedEnv(t *testing.T) {
 	t.Setenv(keyEnv+"_FILE", "")
 	t.Setenv(keyEnv+"_PREVIOUS", "")
 	t.Setenv("LLMIO_CHATGPT_DISABLED", "")
-	for _, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY"} {
-		t.Setenv("LLMIO_CHATGPT_"+name, "")
-	}
 }
 
 func managedDB(t *testing.T, dir string) *gorm.DB {

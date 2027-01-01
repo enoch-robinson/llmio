@@ -189,6 +189,10 @@ curl -X POST http://localhost:7070/api/models \
 
 关联的 POST 和 PUT 可传 `cache_session_policy`，返回字段为 `CacheSessionPolicy`。POST 省略时，ChatGPT OAuth 新关联默认 `affinity`（自动关联会话），其他供应商默认 `passthrough`。快速配置遵循相同的新建策略，复用已有线路时保留设置。PUT 省略时保留原值，旧空串仍视为关闭；切换到非 ChatGPT OAuth 供应商时自动关闭 `affinity`。显式传 `""` 或 `"passthrough"` 关闭。传 `null`、非字符串、未知值或在普通供应商上显式启用 `affinity` 返回业务码 400。
 
+**ChatGPT OAuth 并发设置**：管理员通过 `GET /api/chatgpt` 读取 `authorized_at` 和 `concurrency_settings`。后者是原始配置，顶层 `concurrency`、`fast_concurrency` 等为当前有效值；例如未单独设置 Fast 时，顶层 Fast 上限跟随总上限。`active`、`fast_active`、`queued` 为实时计数。
+
+`PUT /api/chatgpt/concurrency` 将原始设置的五个字段与当前 `authorized_at` 放在同一层完整提交。`concurrency`、`fast_concurrency`、`device_concurrency` 为 0–1024 的整数，0 不额外限制；`queue_size` 和 `queue_seconds` 为 1–1024 的整数，总上限为 0 时仍保存这两项但不排队。成功返回五个设置值并立即生效。缺项、无效值、账号未连接或授权已变更返回业务码 400；写入失败返回业务码 500，原设置不变。若网络中断，请先重新读取状态，核对设置后再操作。
+
 仅管理员可为已连接的 ChatGPT 供应商批量开启自动关联。先调用 `GET /api/chatgpt/session-affinity?authorized_at=…`，使用当前账号的授权时间，返回 `count`、`revision`。范围是该供应商下尚未开启的全部未删除关联（包括停用和手动关闭的线路，排除已删除模型）。数量大于零且管理员确认后，调用 `POST /api/chatgpt/session-affinity`，提交同一 `authorized_at`、预览的 `revision` 和 `confirm: true`，返回 `updated`。只改变会话策略，不改变启用状态、权重或其他配置。授权或预览失效、未确认时返回业务码 400；请重新预览再确认，不要自动重试。
 
 创建示例：

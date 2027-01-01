@@ -38,6 +38,14 @@ export type ChatgptKeyMode = "auto" | "custom";
 
 export type ChatgptDisabledReason = "admin_required" | "configuration" | "disabled";
 
+export interface ChatgptConcurrencySettings {
+  concurrency: number;
+  fast_concurrency: number;
+  device_concurrency: number;
+  queue_size: number;
+  queue_seconds: number;
+}
+
 export interface ChatgptStatus {
   enabled: boolean;
   connected: boolean;
@@ -64,6 +72,7 @@ export interface ChatgptStatus {
   active?: number;
   queued?: number;
   concurrency?: number;
+  concurrency_settings?: ChatgptConcurrencySettings;
   fast_active?: number;
   fast_concurrency?: number;
   queue_size?: number;
@@ -178,6 +187,14 @@ export function getChatgptStatus(): Promise<ChatgptStatus> {
   // Polling may overlap a slow request. Bound the number of pending fetches
   // even if the gateway goes offline during pairing.
   return apiRequest<ChatgptStatus>("/chatgpt", { signal: AbortSignal.timeout(10000) });
+}
+
+export function saveChatgptConcurrency(authorized_at: string, settings: ChatgptConcurrencySettings) {
+  return apiRequest<ChatgptConcurrencySettings>("/chatgpt/concurrency", {
+    method: "PUT",
+    body: JSON.stringify({ ...settings, authorized_at }),
+    signal: AbortSignal.timeout(10000),
+  });
 }
 
 export function getChatgptUsage(): Promise<ChatgptUsage> {

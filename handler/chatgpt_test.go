@@ -827,6 +827,7 @@ func TestChatGPTGateway(t *testing.T) {
 	if calls != beforeMixed+2 {
 		t.Fatal("expected two subscription POSTs before local Fast suspension")
 	}
+	checkChatGPTConcurrency(t, request, s.AuthorizedAt)
 	beforeLimit := calls
 	rateLimited = true
 	for _, tc := range []struct {

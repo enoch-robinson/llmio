@@ -416,8 +416,9 @@ func TestErrorBodyIdleTimeout(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: body}, nil
 			})
 			err := requestFailure(t, m)
-			if !errors.Is(err, ErrIdleTimeout) || calls != 1 || m.Status().Status != want || len(m.slots) != 0 {
-				t.Fatalf("got %v, calls=%d status=%s slots=%d", err, calls, m.Status().Status, len(m.slots))
+			s := m.Status()
+			if !errors.Is(err, ErrIdleTimeout) || calls != 1 || s.Status != want || s.Active != 0 {
+				t.Fatalf("got %v, calls=%d status=%s active=%d", err, calls, s.Status, s.Active)
 			}
 			if m.data.Rejected != (status == 401) {
 				t.Fatal("wrong rejection after timeout")
@@ -428,6 +429,7 @@ func TestErrorBodyIdleTimeout(t *testing.T) {
 
 func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 	m := connectedManager(t)
+	setConcurrency(t, m, ConcurrencySettings{Concurrency: 1, QueueSize: 1, QueueSeconds: 1})
 	m.idleTimeout = 60 * time.Millisecond
 	http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
 		r, w := io.Pipe()
@@ -448,8 +450,8 @@ func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
 			checkErr(t, err)
 			out, err := io.ReadAll(res.Body)
 			res.Body.Close()
-			if err != nil || observed != nil || len(out) == 0 || len(m.slots) != 0 {
-				t.Errorf("chat=%t stream=%t read=%v callback=%v slots=%d", chat, stream, err, observed, len(m.slots))
+			if active := m.Status().Active; err != nil || observed != nil || len(out) == 0 || active != 0 {
+				t.Errorf("chat=%t stream=%t read=%v callback=%v active=%d", chat, stream, err, observed, active)
 			}
 		}
 	}
@@ -567,12 +569,12 @@ func TestFailedSaveProtectsAccount(t *testing.T) {
 }
 
 func TestLocalQueueDiagnostic(t *testing.T) {
-	t.Setenv("LLMIO_CHATGPT_QUEUE_SIZE", "20")
 	t.Setenv("LLMIO_CHATGPT_IDLE_SECONDS", "11")
 	m := connectedManager(t)
-	for range cap(m.queue) {
-		m.queue <- struct{}{}
-	}
+	setConcurrency(t, m, ConcurrencySettings{Concurrency: 1, QueueSize: 20, QueueSeconds: 1})
+	m.active = 1
+	m.queue = make([]chan struct{}, 20)
+	http.DefaultTransport = mockHTTP(quotaTestResponse("", nil))
 	err := requestFailure(t, m)
 	data, _ := json.Marshal(m.Status())
 	if !errors.Is(err, ErrLimited) || err == ErrLimited || !strings.Contains(string(data), `"idle_seconds":11`) || !strings.Contains(string(data), `"queued":20`) {
@@ -582,9 +584,8 @@ func TestLocalQueueDiagnostic(t *testing.T) {
 
 func TestQueueCancellation(t *testing.T) {
 	m := connectedManager(t)
-	for range cap(m.slots) {
-		m.slots <- struct{}{}
-	}
+	setConcurrency(t, m, ConcurrencySettings{Concurrency: 1, QueueSize: 1, QueueSeconds: 1})
+	m.active = 1
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	req := responseRequest(ctx, "{}")
@@ -635,7 +636,7 @@ func TestUpstreamIdle(t *testing.T) {
 			}
 		}
 		cancel()
-		if len(m.slots) != 0 || len(m.devices) != 0 {
+		if m.Status().Active != 0 || len(m.devices) != 0 {
 			t.Fatal("leaked admission")
 		}
 	}

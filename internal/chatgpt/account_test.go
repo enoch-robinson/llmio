@@ -498,14 +498,49 @@ func TestCatalogAndTransport(t *testing.T) {
 		t.Fatal("followed redirect")
 	}
 	status = 429
-	if !errors.Is(send(), ErrLimited) || !errors.Is(send(), ErrLimited) || calls != 5 || len(m.slots) != 0 {
+	if !errors.Is(send(), ErrLimited) || m.Status().Active != 0 {
+		t.Fatal("upstream rate limit did not release request")
+	}
+	if !errors.Is(send(), ErrLimited) || calls != 5 || m.Status().Active != 0 {
 		t.Fatal("rate limit not respected")
 	}
 }
 
+func TestConcurrencyUnlimitedByDefault(t *testing.T) {
+	for _, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "FAST_CONCURRENCY"} {
+		t.Setenv("LLMIO_CHATGPT_"+name, "1")
+	}
+	m := responseManager(t)
+	http.DefaultTransport = mockHTTP(quotaTestResponse("", nil))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	tr := bindTest(t, m, 1)
+	var bodies []io.ReadCloser
+	for _, tier := range []string{"default", "fast"} {
+		for range 6 {
+			req := responseRequest(WithTier(ctx, tier, false, nil), `{"service_tier":"`+tier+`"}`)
+			res, err := tr.RoundTrip(req)
+			checkErr(t, err)
+			bodies = append(bodies, res.Body)
+		}
+	}
+	s := m.Status()
+	if s.Active != 12 || s.FastActive != 6 || s.Queued != 0 || s.Concurrency != 0 || s.FastConcurrency != 0 || s.QueueSize != 0 || s.QueueSeconds != 0 {
+		t.Fatalf("active=%d/%d fast=%d/%d queued=%d/%d wait=%d", s.Active, s.Concurrency, s.FastActive, s.FastConcurrency, s.Queued, s.QueueSize, s.QueueSeconds)
+	}
+	for _, body := range bodies {
+		checkErr(t, body.Close())
+	}
+	if s := m.Status(); s.Active != 0 || s.FastActive != 0 {
+		t.Fatalf("remaining active=%d fast=%d", s.Active, s.FastActive)
+	}
+}
+
 func TestDeviceLimitsAndLogoutCancel(t *testing.T) {
-	t.Setenv("LLMIO_CHATGPT_DEVICE_CONCURRENCY", "1")
 	m := connectedManager(t)
+	cfg := m.Status().ConcurrencySettings
+	cfg.DeviceConcurrency = 1
+	setConcurrency(t, m, cfg)
 
 	var active []context.Context
 	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
@@ -564,11 +599,9 @@ func TestSlowRefreshDoesNotBlockStatus(t *testing.T) {
 
 func TestQueueDeadlineIsRateLimit(t *testing.T) {
 	m := connectedManager(t)
-
-	m.queueTimeout = time.Millisecond
-	for range cap(m.slots) {
-		m.slots <- struct{}{}
-	}
+	setConcurrency(t, m, ConcurrencySettings{Concurrency: 1, QueueSize: 1, QueueSeconds: 1})
+	m.active = 1
+	http.DefaultTransport = mockHTTP(quotaTestResponse("", nil))
 	r := responseRequest(t.Context(), "{}")
 	_, err := bindTest(t, m, 1).RoundTrip(r)
 	if !errors.Is(err, ErrLimited) {

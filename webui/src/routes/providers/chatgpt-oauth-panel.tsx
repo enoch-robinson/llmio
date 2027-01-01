@@ -29,6 +29,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ChatgptConcurrencyDialog } from "./ChatgptConcurrencyDialog";
 import { ChatgptFastStats } from "./chatgpt-fast-stats";
 import { ChatgptSessionAffinitySuggestion } from "./chatgpt-session-affinity";
 import { copyToClipboard } from "@/lib/utils";
@@ -144,7 +145,7 @@ export function ChatGptOAuthPanel({
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [fastTarget, setFastTarget] = useState("");
-  const [affinityReady, setAffinityReady] = useState(false);
+  const [accountReady, setAccountReady] = useState(false);
   const [savingAffinity, setSavingAffinity] = useState(false);
   const mounted = useRef(false);
   const acting = useRef(false);
@@ -182,7 +183,7 @@ export function ChatGptOAuthPanel({
       const next = await getChatgptStatus();
       if (seq <= reads.applied) return null;
       reads.applied = seq;
-      if (seq >= reads.openFrom) setAffinityReady(true);
+      if (seq >= reads.openFrom) setAccountReady(true);
       setLoadError(null);
       const key = JSON.stringify(next);
       if (key !== reads.key) {
@@ -213,7 +214,7 @@ export function ChatGptOAuthPanel({
     mounted.current = true;
     requests.current.openFrom = open === false ? Infinity : requests.current.issued + 1;
     if (!reopen || open) void loadStatus(reopen);
-    return () => setAffinityReady(false);
+    return () => setAccountReady(false);
   }, [open, loadStatus]);
 
   // Server-confirmed authorization always wins, even at the countdown boundary.
@@ -400,6 +401,9 @@ export function ChatGptOAuthPanel({
     : null;
   const actionDisabled = busyAction !== null || savingAffinity;
   const hasValidCatalog = hasAccount && status.connected && !syncOnly && !reauthorize && models.length > 0;
+  const currentAccount = open !== false && accountReady && hasAccount && status.connected &&
+    !reauthorize && usableTimestamp(status.authorized_at);
+  const concurrencySettings = currentAccount ? status.concurrency_settings : undefined;
   const showFast = hasAccount && status.connected && status.authorized_at;
   const canTestFast = showFast && statusValue === "connected" &&
     !status.syncing && !pending(status) && models.length > 0;
@@ -528,17 +532,33 @@ export function ChatGptOAuthPanel({
         </div>
       ) : null}
 
-      {hasAccount && (lastError || status.concurrency) ? (
-        <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-          {status.concurrency ? <p>{t("chatgpt.local_load", {
-            active: status.active ?? 0, capacity: status.concurrency,
-            queued: status.queued ?? 0, queueSize: status.queue_size ?? 0,
-          })}</p> : null}
-          {lastError ? <p>{t("chatgpt.last_error", { time: formatTimestamp(lastError.time, i18n.language) })}{" "}
-            <code>{[lastError.code, lastError.param, lastError.request_id].filter(Boolean).join(" · ")}</code>
-          </p> : null}
+      {hasAccount && (status.concurrency != null || concurrencySettings) && (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          {status.concurrency != null && (
+            <p>{status.concurrency === 0
+              ? t("chatgpt.local_load_unlimited", { active: status.active ?? 0 })
+              : t("chatgpt.local_load", {
+                  active: status.active ?? 0, capacity: status.concurrency,
+                  queued: status.queued ?? 0, queueSize: status.queue_size ?? 0,
+                })}</p>
+          )}
+          {concurrencySettings && (
+            <ChatgptConcurrencyDialog
+              key={`${status.provider_id}:${status.authorized_at}`}
+              authorizedAt={status.authorized_at}
+              settings={concurrencySettings}
+              disabled={actionDisabled}
+              refreshAccount={loadStatus}
+            />
+          )}
         </div>
-      ) : null}
+      )}
+      {hasAccount && lastError && (
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {t("chatgpt.last_error", { time: formatTimestamp(lastError.time, i18n.language) })}{" "}
+          <code>{[lastError.code, lastError.param, lastError.request_id].filter(Boolean).join(" · ")}</code>
+        </p>
+      )}
 
       {!disabled && status.syncing ? (
         <p role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -681,8 +701,7 @@ export function ChatGptOAuthPanel({
         </AlertDialog>
       ) : null}
 
-      {open !== false && affinityReady && hasAccount && status.connected && !reauthorize &&
-        status.provider_id > 0 && usableTimestamp(status.authorized_at) && (
+      {currentAccount && status.provider_id > 0 && (
           <ChatgptSessionAffinitySuggestion
             key={`${status.provider_id}:${status.authorized_at}`}
             providerId={status.provider_id}
@@ -736,7 +755,9 @@ export function ChatGptOAuthPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold">Fast</h3>
             {status.fast_concurrency != null && <span className="text-xs text-muted-foreground">
-              {t("chatgpt.fast.load", { active: status.fast_active ?? 0, capacity: status.fast_concurrency })}
+              {status.fast_concurrency === 0
+                ? t("chatgpt.fast.load_unlimited", { active: status.fast_active ?? 0 })
+                : t("chatgpt.fast.load", { active: status.fast_active ?? 0, capacity: status.fast_concurrency })}
             </span>}
             {canTestFast && (
               <AlertDialog key={status.authorized_at}>

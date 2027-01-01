@@ -16,6 +16,7 @@ import {
   getChatgptSessionAffinity,
   getChatgptUsage,
   getFastStats,
+  saveChatgptConcurrency,
   testChatgptFast,
   type ChatgptUsage,
 } from "@/routes/providers/chatgpt-api"
@@ -47,6 +48,15 @@ afterEach(() => {
 })
 
 describe("ChatGPT 用量 API", () => {
+  it("并发设置按授权时间平铺提交五项数值并返回配置", async () => {
+    const stamp = "2026-12-22T09:00:00.123456789+08:00"
+    const settings = { concurrency: 0, fast_concurrency: 2, device_concurrency: 1, queue_size: 20, queue_seconds: 60 }
+    mocked.apiRequest.mockResolvedValueOnce(settings)
+    await expect(saveChatgptConcurrency(stamp, settings)).resolves.toEqual(settings)
+    expect(mocked.apiRequest).toHaveBeenCalledWith("/chatgpt/concurrency", expect.objectContaining({ method: "PUT" }))
+    expect(JSON.parse(String(mocked.apiRequest.mock.calls[0][1]?.body))).toEqual({ authorized_at: stamp, ...settings })
+  })
+
   it("自动关联只提交已预览的版本和当前授权时间", async () => {
     const stamp = "2026-12-22T09:00:00+08:00"
     await getChatgptSessionAffinity(stamp)

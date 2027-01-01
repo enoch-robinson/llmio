@@ -319,32 +319,6 @@ func (t boundTransport) checkLocked() error {
 	return nil
 }
 
-func (t boundTransport) admit(reserve bool) error {
-	m := t.manager
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := t.checkLocked(); err != nil {
-		return admissionDenied{err}
-	}
-	if reserve && m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
-		return ErrBusy
-	}
-	if t.fast && m.fastActive >= m.fastLimit {
-		if !reserve {
-			return admissionDenied{ErrFastBusy}
-		}
-		return ErrFastBusy
-	}
-	if !reserve {
-		return nil
-	}
-	if t.fast {
-		m.fastActive++
-	}
-	m.devices[t.DeviceID]++
-	return nil
-}
-
 // Arm only while waiting for upstream bytes, never while downstream is slow.
 type idleBody struct {
 	io.Reader
@@ -404,39 +378,13 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	speed, _ := req.Context().Value(tierKey{}).(tierOptions)
 	t.fast, t.fallback = speed.fast, speed.fallback
-	if err := t.admit(false); err != nil {
-		return nil, err
-	}
+
 	callCtx, stop := context.WithCancelCause(req.Context())
 	t.timeout = func() { stop(ErrIdleTimeout) }
 	unregister := context.AfterFunc(session, func() { stop(context.Canceled) })
 	closeCall := func() { unregister(); stop(context.Canceled) }
 	req = req.WithContext(callCtx)
-	select {
-	case m.queue <- struct{}{}:
-	default:
-		closeCall()
-		return nil, ErrBusy
-	}
-	ctx, cancel := context.WithTimeout(req.Context(), m.queueTimeout)
-	defer cancel()
-	select {
-	case m.slots <- struct{}{}:
-		<-m.queue
-	case <-ctx.Done():
-		<-m.queue
-		parentErr := callCtx.Err()
-		closeCall()
-		if parentErr != nil {
-			return nil, admissionDenied{parentErr}
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrBusy
-		}
-		return nil, admissionDenied{ctx.Err()}
-	}
-	if err := t.admit(true); err != nil {
-		<-m.slots
+	if err := t.reserve(callCtx); err != nil {
 		closeCall()
 		return nil, err
 	}
@@ -446,12 +394,13 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if t.fast {
 			m.fastActive--
 		}
+		m.active--
 		m.devices[t.DeviceID]--
 		if m.devices[t.DeviceID] == 0 {
 			delete(m.devices, t.DeviceID)
 		}
+		m.wakeNextLocked()
 		m.mu.Unlock()
-		<-m.slots
 	})
 	res, err := m.send(req, t.ProviderID, session, &t, false)
 	if err != nil {
