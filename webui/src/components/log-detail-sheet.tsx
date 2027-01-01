@@ -2,11 +2,12 @@ import { useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { Copy, ExternalLink, MessageSquare } from "lucide-react"
+import { ChevronDown, Copy, ExternalLink, MessageSquare } from "lucide-react"
 
 import { StatusMark } from "@/components/status-mark"
 import { ListSkeleton } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { getLogById, type ChatLog } from "@/lib/api"
 import { formatBytes, formatCost, formatDurationNs, formatFull, formatNumber } from "@/lib/format"
@@ -130,6 +131,7 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
   const hasPricing = (log.input_price ?? 0) > 0 || (log.output_price ?? 0) > 0
   const bridged = isBridged(log)
   const subscription = log.upstream_style === "chatgpt-oauth"
+  const headerApplied = cache.diagnostic?.headerApplied
   const incomplete = subscription && log.Error?.startsWith("[response_stream] response.incomplete:")
   const bridgeCodes = (log.bridge_notes ?? "")
     .split(",")
@@ -139,6 +141,27 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
     (Math.max(0, (log.prompt_tokens ?? 0) - cached) / 1e6) * (log.input_price ?? 0) +
     (cached / 1e6) * (log.cache_read_price ?? 0) +
     ((log.completion_tokens ?? 0) / 1e6) * (log.output_price ?? 0)
+
+  function renderCacheRead() {
+    const { read } = cache
+    if (read === "invalid") return t(subscription ? "logs:cache.subscription.invalid" : "logs:cache.invalid")
+    if (read === null) return log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"
+    if (!subscription || rate === null) return formatNumber(read)
+    return (
+      <span className="flex flex-wrap items-baseline gap-x-1.5">
+        <span>{formatNumber(read)}</span>
+        <span className="text-xs text-muted-foreground">
+          {t(read > 0 ? "logs:cache.subscription.hit" : "logs:cache.subscription.miss")}
+        </span>
+      </span>
+    )
+  }
+
+  const diagnostics = fields.length > 0 && (
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+      {fields.map(([label, value]) => <DetailField key={label} label={label} value={value} />)}
+    </div>
+  )
 
   return (
     <>
@@ -228,12 +251,7 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
       <Section title={t("logs:detail.token_usage")}>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <DetailField label={t("logs:detail.input")} value={formatNumber(log.prompt_tokens)} />
-          <DetailField
-            label={t("logs:cache.read")}
-            value={cache.read === "invalid" ? t("logs:cache.invalid")
-              : cache.read !== null ? formatNumber(cache.read)
-              : log.prompt_tokens > 0 ? t("logs:table.cache_unreported") : "—"}
-          />
+          <DetailField label={t("logs:cache.read")} value={renderCacheRead()} />
           <DetailField label={t("logs:detail.output")} value={formatNumber(log.completion_tokens)} />
           <DetailField label={t("logs:detail.total")} value={formatNumber(log.total_tokens)} />
           <DetailField
@@ -241,16 +259,27 @@ function DetailBody({ log, peers }: { log: ChatLog; peers?: ChatLog[] }) {
             value={rate === null ? "—" : translate("diagnostic.values.percent", { value: rate.toFixed(1) })}
           />
           {regular !== null && <DetailField label={t("logs:cache.regular")} value={formatNumber(regular)} />}
+          {subscription && headerApplied != null && (
+            <DetailField
+              label={t("logs:cache.subscription.affinity")}
+              value={t(headerApplied ? "logs:cache.subscription.applied" : "logs:cache.subscription.notApplied")}
+            />
+          )}
         </div>
+        {subscription && diagnostics && (
+          <Collapsible key={log.ID}>
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" size="sm" className="group -ms-1.5 px-1.5 text-muted-foreground">
+                <ChevronDown aria-hidden="true" className="size-4 -rotate-90 group-data-[state=open]:rotate-0" />
+                {t("logs:cache.subscription.details")}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-3">{diagnostics}</CollapsibleContent>
+          </Collapsible>
+        )}
       </Section>
 
-      {fields.length > 0 && (
-        <Section title={t("logs:cache.title")}>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            {fields.map(([label, value]) => <DetailField key={label} label={label} value={value} />)}
-          </div>
-        </Section>
-      )}
+      {!subscription && diagnostics && <Section title={t("logs:cache.title")}>{diagnostics}</Section>}
 
       <Section title={t("logs:detail.billing")}>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

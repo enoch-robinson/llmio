@@ -54,6 +54,15 @@
     "write": "缓存写入",
     "invalid": "异常",
     "title": "缓存与流式诊断",
+    "subscription": {
+      "hit": "已命中",
+      "miss": "本次未命中",
+      "invalid": "无效",
+      "affinity": "自动会话关联",
+      "applied": "已应用",
+      "notApplied": "未应用",
+      "details": "技术细节"
+    },
     "streamTerminal": "流式终态",
     "terminal": {
       "completed": "已完成",

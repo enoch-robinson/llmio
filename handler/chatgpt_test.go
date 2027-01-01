@@ -155,6 +155,7 @@ func TestChatGPTGateway(t *testing.T) {
 	rejectFast := false
 	checkCache := false
 	wantAffinity := false
+	var sentSession, sentThread string
 	var failure string
 	restricted := false
 	failSync := true
@@ -182,8 +183,17 @@ func TestChatGPTGateway(t *testing.T) {
 			if json.Unmarshal(raw, &data) != nil || data["store"] != false || data["stream"] != true || data["model"] != "upstream" || req.Header.Get("Authorization") != "Bearer fake-access" {
 				t.Fatal("invalid upstream inference")
 			}
-			if got := req.Header.Get("session_id"); (wantAffinity && len(got) != 64) || (!wantAffinity && got != "") {
-				t.Fatal("unexpected upstream cache session header")
+			session, thread := req.Header.Get("session-id"), req.Header.Get("thread-id")
+			if req.Header.Get("session_id") != "" || req.Header.Get("X-Opencode-Session") != "" || req.Header.Get("X-Client-Request-Id") != "" {
+				t.Fatal("unexpected legacy or client headers on subscription request")
+			}
+			sentSession, sentThread = session, thread
+			if wantAffinity {
+				if len(session) != 64 || len(thread) != 64 {
+					t.Fatal("expected scoped session-id and thread-id on subscription request")
+				}
+			} else if session != "" || thread != "" {
+				t.Fatal("unexpected session headers in passthrough mode")
 			}
 			if checkCache && (!bytes.Contains(raw, []byte(`"prompt_cache_options":{"mode":"explicit"}`)) ||
 				!bytes.Contains(raw, []byte(`"prompt_cache_breakpoint":{"mode":"explicit"}`)) ||
@@ -654,8 +664,7 @@ func TestChatGPTGateway(t *testing.T) {
 	checkCache = true
 	for _, stream := range []bool{false, true} {
 		if stream {
-			requireNoError(t, models.DB.Model(&models.ModelWithProvider{}).Where("model_id = 1").Update("cache_session_policy", "affinity").Error)
-			service.InvalidateModelRouteCache()
+			checkChatGPTSessionAffinity(t, request, s.AuthorizedAt)
 			wantAffinity = true
 		}
 		for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
@@ -717,8 +726,49 @@ func TestChatGPTGateway(t *testing.T) {
 		}
 	}
 	checkCache = false
-	wantAffinity = false
 	failure = ""
+	sendSession := func(session, thread, openCode string) (string, string) {
+		t.Helper()
+		r := jsonRequest(t, "POST", "/v1/responses", marshalJSON(t, input))
+		r.Header.Set("Authorization", "Bearer device")
+		r.Header.Set("X-Client-Request-Id", "private-trace")
+		for name, value := range map[string]string{"session-id": session, "thread-id": thread, "X-Opencode-Session": openCode} {
+			if value != "" {
+				r.Header.Set(name, value)
+			}
+		}
+		if w := serveRequest(router, r); w.Code != http.StatusOK {
+			t.Fatalf("affinity request: HTTP %d", w.Code)
+		}
+		d := lastSubscriptionLog().PromptTokensDetails.CacheDiagnostic
+		if d == nil || d.KeyPresent || d.UpstreamKeyPresent || d.SessionHeaderApplied != wantAffinity {
+			t.Fatal("session headers changed cache key presence or diagnostic")
+		}
+		return sentSession, sentThread
+	}
+	parent, root := sendSession("", "", "ses_parent")
+	if parent != root {
+		t.Fatal("OpenCode root session and thread should match")
+	}
+	if s, child := sendSession("ses_parent", "ses_child", "ses_other"); s != parent || child == root {
+		t.Fatal("expected shared session affinity but a distinct child thread")
+	}
+	if s, thread := sendSession("", "", "ses_parent"); s != parent || thread != root {
+		t.Fatal("OpenCode session changed across turns")
+	}
+	if os.Getenv("LLMIO_TEST_OPENCODE") == "1" {
+		failure = openCodeCacheStream
+		checkOpenCodeSubscriptionUsage(t, router)
+		row := lastSubscriptionLog()
+		d := row.PromptTokensDetails
+		if row.PromptTokens != 30000 || d.CacheUnreported || d.CachedTokens != 28000 || d.CacheWriteTokens == nil || *d.CacheWriteTokens != 500 {
+			t.Fatal("subscription log disagrees with OpenCode cache usage")
+		}
+		failure = ""
+	}
+	wantAffinity = false
+	sendSession("invalid header", "", "")
+	sendSession("", "", strings.Repeat("a", 65))
 	for _, usage := range []bool{false, true} {
 		payload := gin.H{"model": "personal", "messages": []gin.H{{"role": "user", "content": "hi"}}, "stream": true, "stream_options": gin.H{"include_usage": usage}}
 		w := request("POST", "/v1/chat/completions", "device", payload)
@@ -793,6 +843,44 @@ func TestChatGPTGateway(t *testing.T) {
 	readUsage(400, nil)
 	if w := request("POST", "/v1/responses", "device", input); w.Code == 200 || calls != beforeLimit+1 {
 		t.Fatal("request after disconnect")
+	}
+}
+
+func checkChatGPTSessionAffinity(t *testing.T, request func(string, string, string, any) *httptest.ResponseRecorder, authorizedAt time.Time) {
+	t.Helper()
+	const path = "/api/chatgpt/session-affinity"
+	query := path + "?authorized_at=" + url.QueryEscape(authorizedAt.Format(time.RFC3339Nano))
+	for _, method := range []string{"GET", "POST"} {
+		if w := request(method, query, "device", nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("device access to %s affinity: %d", method, w.Code)
+		}
+	}
+	var preview struct {
+		Count    int
+		Revision string
+	}
+	w := request("GET", query, "administrator", nil)
+	checkEnvelope(t, "preview affinity", w, 200, 200, &preview)
+	if preview.Count != 1 || preview.Revision == "" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("invalid session affinity preview")
+	}
+	apply := func(stamp time.Time, revision string, confirm bool, code int) {
+		t.Helper()
+		w := request("POST", path, "administrator", gin.H{"authorized_at": stamp, "revision": revision, "confirm": confirm})
+		var result struct{ Updated int }
+		checkEnvelope(t, "enable affinity", w, 200, code, &result)
+		if code == 200 && result.Updated != 1 {
+			t.Fatal("expected exactly one changed subscription route")
+		}
+	}
+	apply(authorizedAt, preview.Revision, false, 400)
+	apply(authorizedAt.Add(-time.Second), preview.Revision, true, 400)
+	apply(authorizedAt, "stale", true, 400)
+	apply(authorizedAt, preview.Revision, true, 200)
+	apply(authorizedAt, preview.Revision, true, 400)
+	checkEnvelope(t, "updated affinity", request("GET", query, "administrator", nil), 200, 200, &preview)
+	if preview.Count != 0 {
+		t.Fatal("enabled route still in preview")
 	}
 }
 

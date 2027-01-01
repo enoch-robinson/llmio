@@ -11,7 +11,9 @@ vi.mock("@/lib/api", async (importOriginal) => {
 import i18n from "@/i18n"
 import { apiRequest } from "@/lib/api"
 import {
+  enableChatgptSessionAffinity,
   fetchChatgptHelper,
+  getChatgptSessionAffinity,
   getChatgptUsage,
   getFastStats,
   testChatgptFast,
@@ -45,6 +47,19 @@ afterEach(() => {
 })
 
 describe("ChatGPT 用量 API", () => {
+  it("自动关联只提交已预览的版本和当前授权时间", async () => {
+    const stamp = "2026-12-22T09:00:00+08:00"
+    await getChatgptSessionAffinity(stamp)
+    expect(mocked.apiRequest).toHaveBeenCalledWith(
+      "/chatgpt/session-affinity?authorized_at=2026-12-22T09%3A00%3A00%2B08%3A00",
+      { signal: expect.any(AbortSignal) }
+    )
+    await enableChatgptSessionAffinity(stamp, "revision-a")
+    expect(mocked.apiRequest).toHaveBeenLastCalledWith("/chatgpt/session-affinity", {
+      method: "POST",
+      body: JSON.stringify({ authorized_at: stamp, revision: "revision-a", confirm: true }),
+    })
+  })
   it("Fast 测试只提交已确认的上游和授权时间，统计单独读取", async () => {
     await testChatgptFast("gpt-test", "2026-12-22T09:00:00Z")
     expect(mocked.apiRequest).toHaveBeenCalledWith("/chatgpt/fast/test", {

@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ChatgptFastStats } from "./chatgpt-fast-stats";
+import { ChatgptSessionAffinitySuggestion } from "./chatgpt-session-affinity";
 import { copyToClipboard } from "@/lib/utils";
 import {
   CHATGPT_USAGE_URL,
@@ -143,6 +144,8 @@ export function ChatGptOAuthPanel({
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [fastTarget, setFastTarget] = useState("");
+  const [affinityReady, setAffinityReady] = useState(false);
+  const [savingAffinity, setSavingAffinity] = useState(false);
   const mounted = useRef(false);
   const acting = useRef(false);
   const [overlay, setOverlay] = useState<"more" | "disconnect" | "setup">();
@@ -150,7 +153,7 @@ export function ChatGptOAuthPanel({
   const [helperOs, setHelperOs] = useState(detectHelperOs);
   const [helperArch, setHelperArch] = useState(detectHelperArch);
   const callbacks = useRef({ onStatusChange, onProvidersChanged });
-  const requests = useRef({ issued: 0, applied: 0, key: "" });
+  const requests = useRef({ issued: 0, applied: 0, key: "", openFrom: Infinity });
   const active = useRef<Attempt | null>(null);
 
   const invalidateReads = useCallback(() => {
@@ -179,6 +182,7 @@ export function ChatGptOAuthPanel({
       const next = await getChatgptStatus();
       if (seq <= reads.applied) return null;
       reads.applied = seq;
+      if (seq >= reads.openFrom) setAffinityReady(true);
       setLoadError(null);
       const key = JSON.stringify(next);
       if (key !== reads.key) {
@@ -207,7 +211,9 @@ export function ChatGptOAuthPanel({
   useEffect(() => {
     const reopen = mounted.current;
     mounted.current = true;
+    requests.current.openFrom = open === false ? Infinity : requests.current.issued + 1;
     if (!reopen || open) void loadStatus(reopen);
+    return () => setAffinityReady(false);
   }, [open, loadStatus]);
 
   // Server-confirmed authorization always wins, even at the countdown boundary.
@@ -392,7 +398,7 @@ export function ChatGptOAuthPanel({
   const retryAt = (statusValue === "limited" || statusValue === "temporary") && Date.parse(status.retry_at) > Date.now()
     ? formatTimestamp(status.retry_at, i18n.language)
     : null;
-  const actionDisabled = busyAction !== null;
+  const actionDisabled = busyAction !== null || savingAffinity;
   const hasValidCatalog = hasAccount && status.connected && !syncOnly && !reauthorize && models.length > 0;
   const showFast = hasAccount && status.connected && status.authorized_at;
   const canTestFast = showFast && statusValue === "connected" &&
@@ -674,6 +680,19 @@ export function ChatGptOAuthPanel({
           </AlertDialogContent>
         </AlertDialog>
       ) : null}
+
+      {open !== false && affinityReady && hasAccount && status.connected && !reauthorize &&
+        status.provider_id > 0 && usableTimestamp(status.authorized_at) && (
+          <ChatgptSessionAffinitySuggestion
+            key={`${status.provider_id}:${status.authorized_at}`}
+            providerId={status.provider_id}
+            authorizedAt={status.authorized_at}
+            disabled={actionDisabled}
+            saving={savingAffinity}
+            onSavingChange={setSavingAffinity}
+            refreshAccount={loadStatus}
+          />
+        )}
 
       {!hasAccount && backup}
       {hasAccount && (models.length > 0 || (!status.syncing && statusValue === "connected")) && (

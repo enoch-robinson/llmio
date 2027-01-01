@@ -75,6 +75,18 @@
     "fetch_model_failed": "获取提供商模型失败: {{message}}"
   },
   "chatgpt": {
+    "session_affinity": {
+      "title": "为已有线路开启自动关联会话？",
+      "scope": "该供应商有 {{count}} 条线路尚未开启自动关联会话。全部开启也会覆盖曾手动关闭此功能的设置。停用线路会更新设置，但不会重新启用。自动关联不保证缓存命中。",
+      "dismiss_hint": "选择「保持现状」后，此浏览器不再为该供应商显示此建议。",
+      "keep": "保持现状",
+      "enable": "全部开启",
+      "confirm": "确认全部开启",
+      "updated": "已为 {{count}} 条线路开启自动关联会话。",
+      "load_failed": "无法核对线路的自动关联设置。",
+      "update_failed": "未能确认更新结果，正在重新核对线路设置。",
+      "dismiss_failed": "此浏览器无法保存偏好，下次打开时可能再次显示此建议。"
+    },
     "fast": {
       "status": {
         "unknown": "未确认",

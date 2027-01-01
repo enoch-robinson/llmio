@@ -54,6 +54,15 @@
     "write": "Cache write",
     "invalid": "Invalid",
     "title": "Cache and stream diagnostics",
+    "subscription": {
+      "hit": "Cache hit",
+      "miss": "Miss on this request",
+      "invalid": "Invalid",
+      "affinity": "Automatic session affinity",
+      "applied": "Applied",
+      "notApplied": "Not applied",
+      "details": "Technical details"
+    },
     "streamTerminal": "Stream outcome",
     "terminal": {
       "completed": "Completed",

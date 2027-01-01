@@ -104,6 +104,25 @@ export interface ChatgptSetupResponse {
   device: string;
 }
 
+export interface ChatgptSessionAffinity {
+  count: number;
+  revision: string;
+}
+
+export function getChatgptSessionAffinity(authorizedAt: string) {
+  const query = new URLSearchParams({ authorized_at: authorizedAt });
+  return apiRequest<ChatgptSessionAffinity>(`/chatgpt/session-affinity?${query}`, {
+    signal: AbortSignal.timeout(10000),
+  });
+}
+
+export function enableChatgptSessionAffinity(authorized_at: string, revision: string) {
+  return apiRequest<{ updated: number }>("/chatgpt/session-affinity", {
+    method: "POST",
+    body: JSON.stringify({ authorized_at, revision, confirm: true }),
+  });
+}
+
 export interface FastStats {
   requests: number;
   fast_requests: number;

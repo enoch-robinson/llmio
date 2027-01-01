@@ -2,6 +2,7 @@ package chatgpt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -15,14 +16,23 @@ import (
 type cacheContextKey struct{}
 
 type cacheOptions struct {
-	key        string
+	session    string
+	thread     string
 	diagnostic models.CacheDiagnostic
 	report     func(models.CacheDiagnostic)
 }
 
 var validSessionKey = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 
-func WithCacheOptions(ctx context.Context, original, prepared []byte, policy string, report func(models.CacheDiagnostic)) context.Context {
+func sessionHeader(source http.Header, name string) string {
+	values := source.Values(name)
+	if len(values) != 1 || !validSessionKey.MatchString(values[0]) {
+		return ""
+	}
+	return values[0]
+}
+
+func WithCacheOptions(ctx context.Context, original, prepared []byte, source http.Header, policy string, report func(models.CacheDiagnostic)) context.Context {
 	clientKey := gjson.GetBytes(original, "prompt_cache_key")
 	key := gjson.GetBytes(prepared, "prompt_cache_key")
 	d := models.CacheDiagnostic{
@@ -62,20 +72,25 @@ func WithCacheOptions(ctx context.Context, original, prepared []byte, policy str
 			return true
 		})
 	}
-	var session string
+	var session, thread string
 	if policy == "affinity" {
 		d.SessionPolicy = policy
 		switch {
-
-		case !d.KeyPresent || !d.UpstreamKeyPresent:
+		case d.KeyPresent != d.UpstreamKeyPresent:
 			d.SkipReason = "missing_key"
-		case key.Str != clientKey.Str || !validSessionKey.MatchString(key.Str):
+		case d.KeyPresent && (key.Type != gjson.String || clientKey.Type != gjson.String || key.Str != clientKey.Str || !validSessionKey.MatchString(key.Str)):
 			d.SkipReason = "invalid_key"
 		default:
-			session = key.Str
+			openCode := sessionHeader(source, "X-Opencode-Session")
+			session = cmp.Or(sessionHeader(source, "session-id"), openCode, key.Str)
+			if session == "" {
+				d.SkipReason = "missing_key"
+			} else {
+				thread = cmp.Or(sessionHeader(source, "thread-id"), openCode, session)
+			}
 		}
 	}
-	return context.WithValue(ctx, cacheContextKey{}, cacheOptions{session, d, report})
+	return context.WithValue(ctx, cacheContextKey{}, cacheOptions{session: session, thread: thread, diagnostic: d, report: report})
 }
 
 func (t *boundTransport) applyCacheOptions(r *http.Request) {
@@ -83,9 +98,13 @@ func (t *boundTransport) applyCacheOptions(r *http.Request) {
 	if !ok {
 		return
 	}
-	if opts.key != "" {
-		scope := fmt.Sprintf("%d:%d:%q:%s", t.authorizedAt.UnixNano(), t.DeviceID, t.model, opts.key)
-		r.Header.Set("session_id", fmt.Sprintf("%x", sha256.Sum256([]byte(scope))))
+	if opts.session != "" {
+		scopedID := func(value string) string {
+			scope := fmt.Sprintf("%d:%d:%q:%s", t.authorizedAt.UnixNano(), t.DeviceID, t.model, value)
+			return fmt.Sprintf("%x", sha256.Sum256([]byte(scope)))
+		}
+		r.Header.Set("session-id", scopedID(opts.session))
+		r.Header.Set("thread-id", scopedID(opts.thread))
 		opts.diagnostic.SessionHeaderApplied = true
 	}
 	if opts.report != nil {

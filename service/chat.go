@@ -371,8 +371,12 @@ func (a *chatAttempt) run(ctx context.Context, start time.Time, pool balancers.B
 		if err := a.checkBudget(ctx, a.subscription); err != nil {
 			return a.advance(stopWith(err))
 		}
+		sendCtx := attemptCtx
+		if a.subscription {
+			sendCtx = chatgpt.WithCacheOptions(attemptCtx, a.raw, a.body, source, a.link.CacheSessionPolicy, a.notes.recordCache)
+		}
 		sent := time.Now()
-		result = a.send(ctx, attemptCtx, model, headers, client)
+		result = a.send(ctx, sendCtx, model, headers, client)
 		if result.next == forwardResponse && a.log.Style == consts.StyleOpenAIRes && p.Type == consts.StyleOpenAIRes {
 			a.log.PromptTokensDetails.ResponsesDiagnostic = a.responsesDiagnostic(source, headers, origins, sent)
 		}
@@ -471,9 +475,6 @@ func (a *chatAttempt) send(ctx, attemptCtx context.Context, model providers.Prov
 	if a.meta.mixed && !a.subscription {
 		// 禁止 Transport 因 Idempotency-Key 在预算之外重放 POST。
 		req.GetBody = nil
-	}
-	if a.subscription {
-		attemptCtx = chatgpt.WithCacheOptions(attemptCtx, a.raw, a.body, a.link.CacheSessionPolicy, a.notes.recordCache)
 	}
 	a.res, a.cancel, err = doWithHeaderTimeout(attemptCtx, client, req, timeout)
 	if err != nil {

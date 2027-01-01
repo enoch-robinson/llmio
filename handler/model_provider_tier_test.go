@@ -10,6 +10,33 @@ import (
 	"github.com/atopos31/llmio/service"
 )
 
+func TestModelProviderCacheSessionDefaults(t *testing.T) {
+	setupWritePathDB(t)
+	t.Cleanup(service.InvalidateModelRouteCache)
+	sub := models.Provider{Name: "subscription", Type: consts.StyleChatGPT}
+	insertFixture(t, &sub)
+	for _, tc := range []struct {
+		policy *string
+		want   string
+	}{
+		{nil, "affinity"},
+		{new("passthrough"), "passthrough"},
+		{new(""), "passthrough"},
+	} {
+		fields := map[string]any{"model_id": 1, "provider_id": sub.ID}
+		if tc.policy != nil {
+			fields["cache_session_policy"] = *tc.policy
+		}
+		route := createAssociation(t, fields)
+		if route.CacheSessionPolicy != tc.want {
+			t.Fatalf("created policy = %q, want %q", route.CacheSessionPolicy, tc.want)
+		}
+		if edited := updateAssociation(t, route.ID, map[string]any{"weight": 2}, 200); edited.CacheSessionPolicy != tc.want {
+			t.Fatalf("unrelated edit changed policy to %q", edited.CacheSessionPolicy)
+		}
+	}
+}
+
 func TestModelProviderCacheSessionPolicy(t *testing.T) {
 	setupWritePathDB(t)
 	t.Cleanup(service.InvalidateModelRouteCache)
