@@ -319,62 +319,6 @@ func (t boundTransport) checkLocked() error {
 	return nil
 }
 
-func (t boundTransport) admit(reserve bool) error {
-	m := t.manager
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := t.checkLocked(); err != nil {
-		return admissionDenied{err}
-	}
-	if reserve && m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
-		return ErrBusy
-	}
-	if t.fast && m.fastLimit > 0 && m.fastActive >= m.fastLimit {
-		if !reserve {
-			return admissionDenied{ErrFastBusy}
-		}
-		return ErrFastBusy
-	}
-	if !reserve {
-		return nil
-	}
-	if t.fast {
-		m.fastActive++
-	}
-	m.active++
-	m.devices[t.DeviceID]++
-	return nil
-}
-
-func (t boundTransport) reserve(ctx context.Context) error {
-	m := t.manager
-	if m.slots == nil {
-		return t.admit(true)
-	}
-	select {
-	case m.queue <- struct{}{}:
-	default:
-		return ErrBusy
-	}
-	wait, cancel := context.WithTimeout(ctx, m.queueTimeout)
-	defer cancel()
-	select {
-	case m.slots <- struct{}{}:
-		<-m.queue
-	case <-wait.Done():
-		<-m.queue
-		if err := ctx.Err(); err != nil {
-			return admissionDenied{err}
-		}
-		return ErrBusy
-	}
-	if err := t.admit(true); err != nil {
-		<-m.slots
-		return err
-	}
-	return nil
-}
-
 // Arm only while waiting for upstream bytes, never while downstream is slow.
 type idleBody struct {
 	io.Reader
@@ -434,9 +378,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	speed, _ := req.Context().Value(tierKey{}).(tierOptions)
 	t.fast, t.fallback = speed.fast, speed.fallback
-	if err := t.admit(false); err != nil {
-		return nil, err
-	}
+
 	callCtx, stop := context.WithCancelCause(req.Context())
 	t.timeout = func() { stop(ErrIdleTimeout) }
 	unregister := context.AfterFunc(session, func() { stop(context.Canceled) })
@@ -457,10 +399,8 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if m.devices[t.DeviceID] == 0 {
 			delete(m.devices, t.DeviceID)
 		}
+		m.wakeNextLocked()
 		m.mu.Unlock()
-		if m.slots != nil {
-			<-m.slots
-		}
 	})
 	res, err := m.send(req, t.ProviderID, session, &t, false)
 	if err != nil {

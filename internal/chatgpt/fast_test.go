@@ -179,8 +179,10 @@ func TestFastFailureIsolation(t *testing.T) {
 }
 
 func TestFastCapacityAndEvidence(t *testing.T) {
-	t.Setenv("LLMIO_CHATGPT_FAST_CONCURRENCY", "1")
 	m := responseManager(t)
+	cfg := m.Status().ConcurrencySettings
+	cfg.FastConcurrency = 1
+	setConcurrency(t, m, cfg)
 	http.DefaultTransport = mockHTTP(quotaTestResponse(`{"models":[{"slug":"visible","visibility":"list","supported_service_tiers":["priority"]}]}`, nil))
 	if m.Sync(t.Context()) != nil || m.Status().Models[0].FastStatus != "declared" {
 		t.Fatal("catalog declaration not recognized")

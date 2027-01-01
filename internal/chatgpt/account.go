@@ -62,15 +62,16 @@ type Status struct {
 	Events         []Event   `json:"events"`
 	RetryAt        time.Time `json:"retry_at"`
 
-	Active            int `json:"active"`
-	Queued            int `json:"queued"`
-	Concurrency       int `json:"concurrency"`
-	QueueSize         int `json:"queue_size"`
-	QueueSeconds      int `json:"queue_seconds"`
-	DeviceConcurrency int `json:"device_concurrency"`
-	IdleSeconds       int `json:"idle_seconds"`
-	FastConcurrency   int `json:"fast_concurrency"`
-	FastActive        int `json:"fast_active"`
+	Active              int                 `json:"active"`
+	Queued              int                 `json:"queued"`
+	Concurrency         int                 `json:"concurrency"`
+	QueueSize           int                 `json:"queue_size"`
+	QueueSeconds        int                 `json:"queue_seconds"`
+	DeviceConcurrency   int                 `json:"device_concurrency"`
+	IdleSeconds         int                 `json:"idle_seconds"`
+	FastConcurrency     int                 `json:"fast_concurrency"`
+	FastActive          int                 `json:"fast_active"`
+	ConcurrencySettings ConcurrencySettings `json:"concurrency_settings,omitzero"`
 }
 
 func (s Status) granted() bool {
@@ -108,7 +109,10 @@ type account struct {
 }
 
 func (a account) disconnected() account {
-	return account{Host: a.Host, View: Status{Enabled: true, Status: "disconnected", Events: a.View.Events}}
+	return account{Host: a.Host, View: Status{
+		Enabled: true, Status: "disconnected", Events: a.View.Events,
+		ConcurrencySettings: a.View.ConcurrencySettings,
+	}}
 }
 
 func (a account) planBlock() string {
@@ -150,13 +154,9 @@ type Manager struct {
 	refreshAfter time.Time
 	refreshDelay time.Duration
 	active       int
-	slots        chan struct{}
-	queue        chan struct{}
-	queueTimeout time.Duration
+	queue        []chan struct{}
 	idleTimeout  time.Duration
-	perDevice    int
 	devices      map[uint]int
-	fastLimit    int
 	fastActive   int
 	fastEvidence map[string]fastObservation
 	fastRevision uint64
@@ -229,26 +229,17 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 			return nil, err
 		}
 	}
-	limits := []int{0, 20, 60, 0, 120, 0}
-	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS", "FAST_CONCURRENCY"} {
-		if value := os.Getenv("LLMIO_CHATGPT_" + name); value != "" {
-			n, err := strconv.Atoi(value)
-			if err != nil || n < 1 || n > 1024 {
-				return nil, fmt.Errorf("invalid LLMIO_CHATGPT_%s: expected 1..1024", name)
-			}
-			limits[i] = n
+	idleSeconds := 120
+	if value := os.Getenv("LLMIO_CHATGPT_IDLE_SECONDS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 1024 {
+			return nil, errors.New("invalid LLMIO_CHATGPT_IDLE_SECONDS: expected 1..1024")
 		}
+		idleSeconds = n
 	}
 	m := &Manager{
 		db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh,
-		perDevice: limits[3], idleTimeout: time.Duration(limits[4]) * time.Second,
-		devices: make(map[uint]int), fastLimit: limits[5],
-	}
-	if total := limits[0]; total > 0 {
-		m.slots = make(chan struct{}, total)
-		m.queue = make(chan struct{}, limits[1])
-		m.queueTimeout = time.Duration(limits[2]) * time.Second
-		m.fastLimit = min(total, cmp.Or(m.fastLimit, total))
+		idleTimeout: time.Duration(idleSeconds) * time.Second, devices: make(map[uint]int),
 	}
 	m.session, m.endSession = context.WithCancel(context.Background())
 	var err error
@@ -365,15 +356,22 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.data.status()
+	if s.ConcurrencySettings == (ConcurrencySettings{}) {
+		s.ConcurrencySettings = ConcurrencySettings{QueueSize: 20, QueueSeconds: 60}
+	}
+	cfg := s.ConcurrencySettings
+	s.Concurrency, s.DeviceConcurrency = cfg.Concurrency, cfg.DeviceConcurrency
 	s.Active, s.Queued = m.active, len(m.queue)
-	s.FastActive, s.FastConcurrency = m.fastActive, m.fastLimit
+	s.FastActive, s.FastConcurrency = m.fastActive, cfg.fastLimit()
+	if cfg.Concurrency > 0 {
+		s.QueueSize, s.QueueSeconds = cfg.QueueSize, cfg.QueueSeconds
+	}
+	s.IdleSeconds = int(m.idleTimeout / time.Second)
 	s.Models = append([]Model{}, s.Models...)
 	for i, model := range s.Models {
 		s.Models[i].FastStatus = cmp.Or(m.fastStateLocked(model.ID).status, model.FastStatus, "unknown")
 	}
-	s.Concurrency, s.QueueSize = cap(m.slots), cap(m.queue)
-	s.QueueSeconds, s.IdleSeconds = int(m.queueTimeout/time.Second), int(m.idleTimeout/time.Second)
-	s.DeviceConcurrency = m.perDevice
+
 	s.KeyMode = m.keyMode
 	s.SyncedAt = m.data.Synced
 	s.Pairing = m.pending != nil && time.Now().Before(m.pending.until)

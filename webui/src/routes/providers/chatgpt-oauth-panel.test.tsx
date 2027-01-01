@@ -286,6 +286,136 @@ describe("ChatGPT OAuth 面板 · 并发", () => {
   })
 })
 
+describe("ChatGPT OAuth 面板 · 并发设置", () => {
+  const settings = { concurrency: 8, fast_concurrency: 0, device_concurrency: 2, queue_size: 32, queue_seconds: 90 }
+  const initial = { ...fastAccount, concurrency: 8, fast_concurrency: 8, queue_size: 32, concurrency_settings: settings }
+  const save = api.saveChatgptConcurrency
+  const entry = "并发设置"
+  const field = (name: string) => screen.getByLabelText(name)
+  const change = (name: string, value: string) => fireEvent.change(field(name), { target: { value } })
+
+  it.each([
+    { ...initial, connected: false },
+    { ...initial, authorized_at: "" },
+    { ...initial, authorized_at: zero },
+    { ...initial, concurrency_settings: undefined },
+  ])("缺少连接、有效授权时间或配置时不提供入口 %#", async state => {
+    panel(state)
+    await screen.findByText(/网关并发/)
+    noButtons(entry)
+  })
+
+  it("读取配置而非有效值，清空总上限保留队列，保存一次后刷新有效值", async () => {
+    const pending = deferNextInAct(save)
+    panel(initial, true)
+    await click(entry)
+    expect(screen.getByRole("dialog", { name: entry })).toBeVisible()
+    expect(field("总并发上限")).toHaveValue("8")
+    expect(field("Fast 并发上限")).toHaveValue("")
+    expect(field("单设备并发上限")).toHaveValue("2")
+    expect(field("排队容量")).toHaveValue("32")
+    expect(field("最长排队时间（秒）")).toHaveValue("90")
+    change("总并发上限", "")
+    change("Fast 并发上限", "1024")
+    change("单设备并发上限", "")
+    expect(field("排队容量")).toBeDisabled()
+    expect(field("最长排队时间（秒）")).toBeDisabled()
+    const submit = button("保存")
+    act(() => { submit.click(); submit.click() })
+    const updated = { ...settings, concurrency: 0, fast_concurrency: 1024, device_concurrency: 0 }
+    expect(save.mock.calls).toEqual([[authorizedAt, updated]])
+    expect(submit).toBeDisabled()
+    await user.keyboard("{Escape}")
+    expect(submit).toBeInTheDocument()
+    read.mockResolvedValueOnce({ ...initial, concurrency: 0, active: 3, fast_concurrency: 1024, concurrency_settings: updated })
+    await pending.resolve(updated)
+    expect(await screen.findByText("网关并发 3（未限制）")).toBeVisible()
+    present("Fast 并发 0/1024")
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole("dialog", { name: entry })).not.toBeInTheDocument()
+  })
+
+  it("拒绝非法整数并定位错误，允许 Fast 配置高于总上限，写入失败保留草稿", async () => {
+    panel(initial)
+    await click(entry)
+    change("总并发上限", "-1")
+    change("Fast 并发上限", "1.5")
+    change("单设备并发上限", "1025")
+    change("排队容量", "0")
+    change("最长排队时间（秒）", "")
+    await click("保存")
+    expect(save).not.toHaveBeenCalled()
+    expect(field("总并发上限")).toHaveFocus()
+    for (const name of ["总并发上限", "Fast 并发上限", "单设备并发上限", "排队容量", "最长排队时间（秒）"]) {
+      expect(field(name)).toBeInvalid()
+      expect(field(name)).toHaveAccessibleDescription(/1024/)
+    }
+    change("总并发上限", "1")
+    change("Fast 并发上限", "4")
+    change("单设备并发上限", "0")
+    change("排队容量", "1024")
+    change("最长排队时间（秒）", "1")
+    save.mockRejectedValueOnce(new Error("offline"))
+    await click("保存")
+    expect(await screen.findByRole("alert")).toHaveTextContent(/保存/)
+    expect(field("Fast 并发上限")).toHaveValue("4")
+    expect(field("排队容量")).toHaveValue("1024")
+    expect(save).toHaveBeenCalledWith(authorizedAt, {
+      concurrency: 1, fast_concurrency: 4, device_concurrency: 0, queue_size: 1024, queue_seconds: 1,
+    })
+    expect(button("保存")).toBeEnabled()
+  })
+
+  it("恢复默认只修改草稿，取消后重新读取，保存时提交默认排队值", async () => {
+    panel(initial)
+    await click(entry)
+    await click("恢复默认")
+    expect(field("总并发上限")).toHaveValue("")
+    expect(field("排队容量")).toHaveValue("20")
+    await click("取消")
+    expect(save).not.toHaveBeenCalled()
+    await click(entry)
+    expect(field("总并发上限")).toHaveValue("8")
+    await click("恢复默认")
+    const defaults = { concurrency: 0, fast_concurrency: 0, device_concurrency: 0, queue_size: 20, queue_seconds: 60 }
+    save.mockResolvedValueOnce(defaults)
+    await click("保存")
+    expect(save.mock.calls).toEqual([[authorizedAt, defaults]])
+  })
+
+  it("保存后较新的轮询先返回时仍关闭表单，不用迟到的刷新覆盖新状态", async () => {
+    await timedPanel({ ...initial, syncing: true })
+    await press(entry)
+    change("总并发上限", "7")
+    const updated = { ...settings, concurrency: 7 }
+    save.mockResolvedValueOnce(updated)
+    const refresh = nextRead()
+    await press("保存")
+    await poll({ ...initial, concurrency_settings: updated, concurrency: 7, active: 3 })
+    await refresh(initial)
+    expect(screen.queryByRole("dialog", { name: entry })).not.toBeInTheDocument()
+    present(/网关并发 3\/7/)
+  })
+
+  it("同一授权的轮询保留草稿，切换授权后忽略旧保存回执", async () => {
+    const pending = deferNextInAct(save)
+    await timedPanel({ ...initial, syncing: true })
+    await press(entry)
+    change("总并发上限", "7")
+    await poll({ ...initial, syncing: true, active: 1 })
+    expect(field("总并发上限")).toHaveValue("7")
+    await press("保存")
+    await poll({ ...initial, authorized_at: authorized.authorized_at })
+    expect(screen.queryByRole("dialog", { name: entry })).not.toBeInTheDocument()
+    await press(entry)
+    expect(field("总并发上限")).toHaveValue("8")
+    await pending.resolve({ ...settings, concurrency: 7 })
+    expect(field("总并发上限")).toHaveValue("8")
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(read).toHaveBeenCalledTimes(3)
+  })
+})
+
 describe("ChatGPT OAuth 面板 · Fast", () => {
   it("只在确认额外消耗后测试，不重复发送，测试后刷新状态", async () => {
     const probe = deferNextInAct(api.testChatgptFast)

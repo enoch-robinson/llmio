@@ -508,7 +508,7 @@ func TestCatalogAndTransport(t *testing.T) {
 
 func TestConcurrencyUnlimitedByDefault(t *testing.T) {
 	for _, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "FAST_CONCURRENCY"} {
-		t.Setenv("LLMIO_CHATGPT_"+name, "")
+		t.Setenv("LLMIO_CHATGPT_"+name, "1")
 	}
 	m := responseManager(t)
 	http.DefaultTransport = mockHTTP(quotaTestResponse("", nil))
@@ -536,33 +536,11 @@ func TestConcurrencyUnlimitedByDefault(t *testing.T) {
 	}
 }
 
-func TestConcurrencyConfiguration(t *testing.T) {
-	for _, tc := range []struct {
-		name, total, fast, queue, seconds           string
-		wantTotal, wantFast, wantQueue, wantSeconds int
-	}{
-		{"queue alone", "", "", "2", "3", 0, 0, 0, 0},
-		{"fast alone", "", "2", "", "", 0, 2, 0, 0},
-		{"total alone", "4", "", "", "", 4, 4, 20, 60},
-		{"fast capped by total", "2", "3", "5", "10", 2, 2, 5, 10},
-		{"lower fast limit", "4", "1", "", "", 4, 1, 20, 60},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("LLMIO_CHATGPT_CONCURRENCY", tc.total)
-			t.Setenv("LLMIO_CHATGPT_FAST_CONCURRENCY", tc.fast)
-			t.Setenv("LLMIO_CHATGPT_QUEUE_SIZE", tc.queue)
-			t.Setenv("LLMIO_CHATGPT_QUEUE_SECONDS", tc.seconds)
-			s := responseManager(t).Status()
-			if s.Concurrency != tc.wantTotal || s.FastConcurrency != tc.wantFast || s.QueueSize != tc.wantQueue || s.QueueSeconds != tc.wantSeconds {
-				t.Fatalf("total=%d fast=%d queue=%d wait=%d", s.Concurrency, s.FastConcurrency, s.QueueSize, s.QueueSeconds)
-			}
-		})
-	}
-}
-
 func TestDeviceLimitsAndLogoutCancel(t *testing.T) {
-	t.Setenv("LLMIO_CHATGPT_DEVICE_CONCURRENCY", "1")
 	m := connectedManager(t)
+	cfg := m.Status().ConcurrencySettings
+	cfg.DeviceConcurrency = 1
+	setConcurrency(t, m, cfg)
 
 	var active []context.Context
 	http.DefaultTransport = mockHTTP(func(r *http.Request) (*http.Response, error) {
@@ -620,13 +598,10 @@ func TestSlowRefreshDoesNotBlockStatus(t *testing.T) {
 }
 
 func TestQueueDeadlineIsRateLimit(t *testing.T) {
-	t.Setenv("LLMIO_CHATGPT_CONCURRENCY", "1")
 	m := connectedManager(t)
-
-	m.queueTimeout = time.Millisecond
-	for range cap(m.slots) {
-		m.slots <- struct{}{}
-	}
+	setConcurrency(t, m, ConcurrencySettings{Concurrency: 1, QueueSize: 1, QueueSeconds: 1})
+	m.active = 1
+	http.DefaultTransport = mockHTTP(quotaTestResponse("", nil))
 	r := responseRequest(t.Context(), "{}")
 	_, err := bindTest(t, m, 1).RoundTrip(r)
 	if !errors.Is(err, ErrLimited) {

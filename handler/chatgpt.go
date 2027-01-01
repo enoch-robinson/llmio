@@ -45,6 +45,7 @@ func RegisterChatGPT(router *gin.Engine, api *gin.RouterGroup, admin bool) {
 	group.GET("/helpers/:name", downloadHelper)
 	group.POST("/local", localLogin(m))
 	group.POST("/setup", SetupChatGPT(m))
+	group.PUT("/concurrency", updateChatGPTConcurrency(m))
 	group.GET("/session-affinity", chatGPTSessionAffinity(m))
 	group.POST("/session-affinity", chatGPTSessionAffinity(m))
 	group.POST("/fast/test", testChatGPTFast(m))
