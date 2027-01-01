@@ -120,6 +120,7 @@
     "models_refreshing": "正在重新整理模型列表…",
     "no_allowed_models": "此 API Key 暫無可用模型。請更換金鑰或檢查模型關聯。",
     "models_load_failed": "模型列表載入失敗",
+    "models_refresh_failed": "重新整理失敗，仍使用上次載入的模型列表。",
     "preview_label": "預覽設定",
     "guide_title": "連線步驟",
     "guide_env": "將以下環境變數設為所選 API Key 的值。請勿將金鑰寫入設定檔。",

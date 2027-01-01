@@ -93,7 +93,7 @@ function NewConfigActions({ config, template }: { config?: ReturnType<typeof bui
 export function OpenCodeSetup({ apiKey }: { apiKey: AuthKeyItem }) {
   const { t } = useTranslation("quickstart")
   const load = useMemo(() => () => getOpenCodeModels(apiKey.id), [apiKey.id])
-  const models = useResource(load, { keep: "loading" })
+  const models = useResource(load, { keep: "always" })
   const [name, setName] = useState(apiKey.name)
   const [customID, setCustomID] = useState<string>()
   const id = customID ?? suggestProviderID(name)
@@ -143,7 +143,7 @@ export function OpenCodeSetup({ apiKey }: { apiKey: AuthKeyItem }) {
     if (models.loading) return <p role="status">{models.refreshing ? t("opencode.models_refreshing") : t("opencode.models_loading")}</p>
     if (models.error !== undefined) return (
       <div role="alert" className="space-y-1">
-        <p className="text-status-critical-ink">{t("opencode.models_load_failed")}</p>
+        <p className="text-status-critical-ink">{models.data ? t("opencode.models_refresh_failed") : t("opencode.models_load_failed")}</p>
         <p className="text-xs text-muted-foreground">{models.error}</p>
       </div>
     )

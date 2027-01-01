@@ -120,6 +120,7 @@
     "models_refreshing": "Refreshing models…",
     "no_allowed_models": "No models are available for this API key. Choose another key or check model routes.",
     "models_load_failed": "Failed to load models",
+    "models_refresh_failed": "Could not refresh models. Using the last loaded list.",
     "preview_label": "Preview config",
     "guide_title": "Setup steps",
     "guide_env": "Set this environment variable to the selected API key. Keep the key out of the config file.",

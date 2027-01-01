@@ -120,6 +120,7 @@
     "models_refreshing": "正在刷新模型列表…",
     "no_allowed_models": "此 API Key 暂无可用模型。请更换密钥或检查模型关联。",
     "models_load_failed": "模型列表加载失败",
+    "models_refresh_failed": "刷新失败，仍使用上次加载的模型列表。",
     "preview_label": "预览配置",
     "guide_title": "接入步骤",
     "guide_env": "将以下环境变量设为所选 API Key 的值。不要把密钥写入配置文件。",
