@@ -2,6 +2,12 @@
 
 在仓库根目录执行 `make help` 查看常用命令。目标定义见 [makefile](../makefile)，暂存检查的分流、隔离和复用条件见[本地提交检查](../docs/commit-check.md)。开始开发前先读[维护流程](../docs/fork-maintenance.md)。
 
+## 工作区与环境诊断
+
+`make status` 只读本地分支、HEAD、本地与远端跟踪的 main、领先/落后数、文件状态和工具版本。`origin/main` 是本地快照，不代表服务器的最新状态；新建分支前按[维护流程](../docs/fork-maintenance.md)刷新。`make check-status` 用于核对上一次检查和当前输入。查询可加 `FORMAT=json`，不安装依赖、不暂存或切换分支。
+
+`make doctor` 检查项目固定的 Go/Bun 版本、基础工具、锁文件、离线 Go 依赖和前端直接依赖。首次缺依赖只提示，确认后用 `make setup`。`make doctor PROFILE=ci` 将缺依赖视为失败，并检查 Python、ShellCheck、语料等。`PROFILE=release` 还会用 `gh` 联网核对本仓库、默认分支、当前登录用户与写权限；不代表标签推送一定被允许。镜像由 Actions 构建，不要求本地有 Docker。
+
 ## 环境要求
 
 | 工具 | 版本 |
@@ -88,6 +94,14 @@ bun run build
 ### 构建二进制
 
 `make build` 先执行 `make webui`，再用 `CGO_ENABLED=0 go build -tags=nomsgpack -o llmio .` 构建正式二进制。Windows 手动构建时指定 `-o llmio.exe`。
+
+新构建的程序可直接执行 `./llmio --version` 或 `./llmio --version --format=json`，无需打开数据库。`make build-info` 默认查询根目录 `./llmio`，也可用 `make build-info BINARY=.artifacts/llmio FORMAT=json` 检查本机 CI 产物。该命令会执行程序，只指定可信的本机二进制；旧版不支持此参数，请先重新构建。输出包含版本、提交、平台、工作区状态与构建模式；未能取得 VCS 状态时 `dirty` 为 `null`，不能当作干净构建。开发版本标识不改变管理 API 的版本契约。
+
+### 浏览器冒烟
+
+本地先构建最新的 `webui/dist`，并准备 Python Playwright（支持 `route_web_socket`）和 Chromium。运行 `make smoke-ui`，或用 `make smoke-ui PAGE=logs FORMAT=json` 只检查单页。支持 `providers`、`model-providers`、`logs`、`quickstart`，分别检查批量确认、关联高级设置、日志技术细节与快速配置示例。脚本不自动安装依赖、构建或启动后端。使用隔离浏览器和合成数据，拦截外部请求，验证桌面和窄屏交互、横向溢出和脚本异常，不验证真实上游或持久化。
+
+报告在 `.artifacts/ui/report.json`，本轮截图以报告引用为准。单页重跑不会删除其他页面截图。失败时检查 `cases[].errors` 或 `error`，截图经人工核对后再用于 PR。
 
 ## 测试
 

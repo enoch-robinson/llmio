@@ -1,4 +1,5 @@
 .DEFAULT_GOAL := help
+.PHONY: status check-status pr-status release-plan release-verify build-info smoke-ui
 .PHONY: help doctor setup dev preview run webui build check check-fast check-workflows check-plan check-affected commit-check fmt-check fmt tidy mkdb test test-tools test-full test-race cover ci
 
 ifeq ($(shell command -v bun 2>/dev/null),)
@@ -6,13 +7,25 @@ export PATH := $(HOME)/.bun/bin:$(PATH)
 endif
 
 help:
-	@echo 'Setup: make doctor | setup'
-	@echo 'Run:   make dev | preview | run | build'
+	@echo 'Setup: make status | doctor [PROFILE=dev|ci|release] | setup'
+	@echo 'Run:   make dev | preview | run | build | build-info [BINARY=./llmio] | smoke-ui [PAGE=logs]'
+	@echo 'Read:  make check-plan [INTENT=work|commit] | check-status | pr-status [PR=20] | release-plan [VERSION=...] | release-verify VERSION=... (FORMAT=json)'
 	@echo 'Check: make check-fast | check-workflows | check | check-plan (read-only) | check-affected (working tree) | commit-check (staged) | test | test-tools | test-full | test-race | ci'
 
-doctor:
-	@go version
-	@bun -e 'const expected = require("./webui/package.json").packageManager; console.log("Bun", Bun.version); if ("bun@" + Bun.version !== expected) throw Error("Expected " + expected)'
+status check-status:
+	@bun scripts/checks.mjs $@
+
+doctor pr-status:
+	@bun scripts/$@.mjs
+
+release-plan release-verify:
+	@bun scripts/release.mjs $(@:release-%=%)
+
+smoke-ui:
+	@python3 -B e2e/ui/smoke.py
+
+build-info:
+	@bun scripts/build-info.mjs
 
 setup: doctor
 	go mod download
@@ -58,7 +71,7 @@ check:
 	cd webui && bun run lint && bun run typecheck
 	go vet -tags=devui ./...
 
-BUN_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs
+BUN_TOOL_TESTS := scripts/commit-check.test.mjs scripts/docs.test.mjs scripts/doctor.test.mjs scripts/pr-status.test.mjs scripts/release.test.mjs
 PYTHON_TOOL_TESTS := e2e/test_run_matrix.py
 
 test-tools: $(BUN_TOOL_TESTS) $(PYTHON_TOOL_TESTS)
@@ -94,4 +107,4 @@ commit-check:
 	@bun scripts/commit-check.mjs
 
 ci:
-	bash scripts/ci.sh
+	@bun scripts/checks.mjs ci

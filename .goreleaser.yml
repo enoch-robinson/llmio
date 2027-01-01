@@ -29,3 +29,6 @@ builds:
     ldflags:
       - -s -w
       - -X github.com/atopos31/llmio/consts.Version={{ .Tag }}
+      - -X github.com/atopos31/llmio/consts.Commit={{ .FullCommit }}
+      - -X github.com/atopos31/llmio/consts.Dirty={{ .IsGitDirty }}
+      - -X github.com/atopos31/llmio/consts.BuildMode=goreleaser

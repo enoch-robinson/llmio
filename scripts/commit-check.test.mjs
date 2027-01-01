@@ -86,6 +86,8 @@ function fixture(t) {
   }
   const commit = () => git('-c', 'user.name=test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'fixture')
   git('init', '-q')
+  delete env.LLMIO_PARENT_CHECK
+  write('.git/info/exclude', '/.artifacts/\n')
   return { cwd, env, git, check, write, tool, web, commit, options }
 }
 
@@ -101,7 +103,7 @@ test('local CI overlaps independent checks and requires both before building', t
     build) await_file testing; touch bundle ;;
   esac`)
   tool('make', 'if [ "$1" = cover ]; then test -f vetted || exit 9; exit "$GO_STATUS"; fi')
-  tool('go', 'case "$1" in vet) test -f bundle && touch vetted ;; build) touch binary ;; esac')
+  tool('go', 'case "$1" in vet) test -f bundle && touch vetted ;; build) touch binary; cp /bin/true .artifacts/llmio ;; esac')
   for (const [WEB_STATUS, GO_STATUS] of [['0', '0'], ['7', '0'], ['0', '8']]) {
     for (const file of ['testing', 'bundle', 'vetted', 'binary']) rmSync(join(cwd, file), { force: true })
     const run = spawnSync('bash', [ci], { ...options, timeout: 5000, env: { ...options.env, WEB_STATUS, GO_STATUS } })
@@ -113,7 +115,7 @@ test('local CI overlaps independent checks and requires both before building', t
     assert.equal(rows.find(row => row.check === 'web-tests')?.exit, Number(WEB_STATUS))
     assert.equal(rows.find(row => row.check === 'go-tests')?.exit, Number(GO_STATUS))
     assert.equal(rows[1].check, 'workflows')
-    assert.equal(rows.length, ok ? 9 : 8)
+    assert.equal(rows.length, ok ? 10 : 8)
   }
 })
 
@@ -136,7 +138,7 @@ test('import without process.argv[1] does not start a check', t => {
 
 function makeFixture(t) {
   const repo = fixture(t)
-  for (const file of ['makefile', 'scripts/commit-check.mjs', 'scripts/checked-docs.mjs']) {
+  for (const file of ['makefile', 'scripts/commit-check.mjs', 'scripts/checked-docs.mjs', 'scripts/checks.mjs']) {
     repo.write(file, readFileSync(new URL('../' + file, script)))
   }
   repo.git('add', 'makefile', 'scripts')
@@ -193,8 +195,8 @@ exit "$VITE_STATUS"`)
   }
 }
 
-const toolTests = ['scripts/commit-check.test.mjs', 'scripts/docs.test.mjs',
-  'e2e/test_run_matrix.py']
+const toolTests = ['scripts/commit-check.test.mjs', 'scripts/docs.test.mjs', 'scripts/doctor.test.mjs',
+  'scripts/pr-status.test.mjs', 'scripts/release.test.mjs', 'e2e/test_run_matrix.py']
 
 for (const file of toolTests) {
   test(`test-tools requires ${file} and propagates its failure`, t => {
@@ -319,6 +321,144 @@ test('check-plan previews staged, unstaged and new files without checks, content
   assert.match(plan(), /go test -race.*\.\/\.\.\./)
 })
 
+test('status sees merged history and separates staged, modified and untracked files without fetching', t => {
+  const { git, write, make, env, commit, cwd } = makeFixture(t)
+  env.FORMAT = 'json'
+  const status = () => JSON.parse(make('status').stdout)
+  assert.equal(status().origin_main, null)
+  const original = status().head
+  git('switch', '-qc', 'feat/work')
+  write('notes.md')
+  git('add', 'notes.md')
+  commit()
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+  git('switch', '-qc', 'fix/merged', original)
+  assert.equal(status().next_action, 'start_from_origin_main')
+  write('space name.md')
+  git('add', 'space name.md')
+  write('space name.md', 'changed again')
+  write('other.md')
+  const report = status()
+  assert.equal(report.remote_freshness, 'not_checked')
+  assert.equal(report.merged_into_origin_main, true)
+  assert.deepEqual(report.changes, { staged: 1, modified: 1, untracked: 1 })
+  assert.equal(report.next_action, 'review_changes')
+  assert.equal(existsSync(join(cwd, '.artifacts')), false)
+})
+
+test('commit intent previews the index and explains missing staging or isolation without running checks', t => {
+  const { git, write, make, env, cwd } = makeFixture(t)
+  env.FORMAT = 'json'
+  env.INTENT = 'commit'
+  const plan = () => JSON.parse(make('check-plan').stdout)
+  write('handler/chat.go')
+  assert.equal(plan().basis, 'workspace')
+  assert.match(plan().blockers[0], /尚未暂存/)
+  write('a/a.go')
+  git('add', 'a')
+  const partial = plan()
+  assert.equal(partial.basis, 'staged')
+  assert.equal(partial.scope, 'incremental')
+  assert.match(partial.blockers[0], /隔离/)
+  git('add', 'handler')
+  const ready = plan()
+  assert.deepEqual(ready.blockers, [])
+  assert.equal(ready.next, 'make commit-check')
+  assert.equal(ready.certified, false)
+  assert.equal(ready.steps[0][2], '-race')
+  assert.deepEqual(ready.steps[1], ['make', 'ci'])
+  assert.equal(existsSync(join(cwd, '.artifacts')), false)
+})
+
+test('check evidence survives subsequent failures, detects content, index and HEAD drift and never grants approval', t => {
+  const { git, write, make, env, cwd, commit } = makeFixture(t)
+  env.FORMAT = 'json'
+  const last = () => JSON.parse(make('check-status').stdout)
+  assert.equal(last().result, 'missing')
+  write('notes.md', 'private-text')
+  git('add', 'notes.md')
+  assert.equal(make('commit-check').status, 0)
+  const pass = last()
+  assert.equal(pass.kind, 'commit-check')
+  assert.equal(pass.ok, true)
+  assert.equal(pass.tree, git('write-tree').trim())
+  assert.equal(pass.approved, undefined)
+  write('notes.md', 'private-text-2')
+  assert.deepEqual(last().changed, ['work'])
+  const modified = last().changed
+  assert.equal(make('commit-check').status, 0)
+  write('notes.md', 'private-text-3')
+  assert.deepEqual(last().changed, modified)
+  git('add', 'notes.md')
+  assert.ok(last().changed.includes('index'))
+  commit()
+  assert.ok(last().changed.includes('head'))
+  assert.notEqual(make('commit-check').status, 0)
+  assert.equal(last().result, 'failed')
+  assert.equal(last().ok, false)
+  const previous = readFileSync(join(cwd, `.artifacts/checks/${pass.id}/summary.json`), 'utf8')
+  assert.equal(JSON.parse(previous).result, 'passed')
+  assert.doesNotMatch(previous, /private-text/)
+})
+
+test('build-info refuses old binaries before startup and queries the selected compatible binary', t => {
+  const { env, make, write, tool, cwd } = makeFixture(t)
+  write('scripts/build-info.mjs', readFileSync(new URL('./build-info.mjs', script)))
+  env.BINARY = join(env.HOME, 'example binary')
+  env.FORMAT = 'json'
+  tool('example binary', 'touch started')
+  const old = make('build-info')
+  assert.notEqual(old.status, 0)
+  assert.equal(JSON.parse(old.stdout).ok, false)
+  assert.equal(existsSync(join(cwd, 'started')), false)
+  tool('example binary', `test "$*" = '--version --format=json' || exit 1
+    marker='llmio version=%s commit=%s'
+    echo '{"version":"dev"}'`)
+  const current = make('build-info')
+  assert.equal(current.status, 0, current.stderr)
+  assert.equal(JSON.parse(current.stdout).version, 'dev')
+})
+
+test('a running or interrupted check exposes completed stages but cannot report a pass', t => {
+  const { git, write, make, env } = makeFixture(t)
+  env.FORMAT = 'json'
+  write('notes.md')
+  git('add', 'notes.md')
+  assert.equal(make('commit-check').status, 0)
+  const previous = JSON.parse(make('check-status').stdout)
+  write('.artifacts/latest-check.json', JSON.stringify({ ...previous, result: 'running', finished: undefined }))
+  write(`.artifacts/checks/${previous.id}/checks.jsonl`, '{"check":"lint","exit":0}\n{"check":')
+  const running = make('check-status')
+  assert.notEqual(running.status, 0)
+  const report = JSON.parse(running.stdout)
+  assert.equal(report.ok, false)
+  assert.deepEqual(report.checks, [{ check: 'lint', exit: 0 }])
+})
+
+test('nested CI preserves the outer check, error log and separate per-run reports', t => {
+  const { git, write, make, env, cwd, tool } = makeFixture(t)
+  env.FORMAT = 'json'
+  write('scripts/ci.sh', readFileSync(new URL('./ci.sh', script)))
+  write('webui/package.json', JSON.stringify({ packageManager: 'bun@' + Bun.version }))
+  git('add', 'scripts', 'webui')
+  tool('gofmt', 'echo invalid.go')
+  const reports = []
+  for (const kind of ['ci', 'check-affected', 'commit-check']) {
+    write('broken.go')
+    git('add', 'broken.go')
+    assert.notEqual(make(kind).status, 0)
+    const r = JSON.parse(make('check-status').stdout)
+    assert.equal(r.kind, kind)
+    assert.equal(r.result, 'failed')
+    assert.equal(r.checks[0].check, 'format')
+    assert.notEqual(r.checks[0].exit, 0)
+    assert.ok(r.checks[0].log.includes(r.id))
+    reports.push(r)
+  }
+  assert.equal(new Set(reports.map(r => r.id)).size, 3)
+  for (const r of reports) assert.ok(existsSync(join(cwd, r.checks[0].log)))
+})
+
 test('working tree formatting skips deleted Go files but includes untracked files', t => {
   const { cwd, git, write, commit, make, tool } = makeFixture(t)
   write('old.go')
@@ -359,7 +499,7 @@ test('check-affected runs the working tree without staging or certifying it', t 
   tool('gofmt', 'echo b/b.go')
   assert.notEqual(check().status, 0)
   write('handler/chat.go')
-  write('makefile', readFileSync(new URL('../makefile', script), 'utf8').replace('bash scripts/ci.sh', 'exit 7'))
+  write('makefile', readFileSync(new URL('../makefile', script), 'utf8').replace('bun scripts/checks.mjs ci', 'exit 7'))
   const failed = check()
   assert.match(failed.stdout, /go test -race -tags=devui \.\/\.\.\.\n\+ make ci/)
   assert.notEqual(failed.status, 0)

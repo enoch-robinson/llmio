@@ -16,6 +16,8 @@ RUN bun run --bun build
 # 无需在 QEMU 模拟环境中执行
 FROM --platform=$BUILDPLATFORM golang:1.26.11 AS backend-build
 ARG VERSION=dev
+ARG COMMIT=unknown
+ARG DIRTY=unknown
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /app
@@ -31,7 +33,11 @@ COPY --from=frontend-build /app/dist ./webui/dist
 # 没有任何 msgpack 入口，去掉它不影响任何客户端。加回来只需删掉这个 tag。
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -tags nomsgpack -ldflags="-s -w -X github.com/atopos31/llmio/consts.Version=${VERSION}" -o llmio .
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -tags nomsgpack \
+    -ldflags="-s -w -X github.com/atopos31/llmio/consts.Version=${VERSION} \
+    -X github.com/atopos31/llmio/consts.Commit=${COMMIT} \
+    -X github.com/atopos31/llmio/consts.Dirty=${DIRTY} \
+    -X github.com/atopos31/llmio/consts.BuildMode=docker" -o llmio .
 
 # Final stage
 # 用 distroless/static 而不是 alpine：二进制是 CGO_ENABLED=0 的完全静态链接
