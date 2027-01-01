@@ -118,7 +118,8 @@ function regular(file) {
 }
 
 const pageTests = {
-  'components/opencode-config-dialog': ['components/opencode-local-merge.tsx'],
+  'routes/quickstart': ['routes/quickstart/ApiExamples.tsx', 'routes/quickstart/CopyButton.tsx', 'lib/quickstart-snippet.ts'],
+  'routes/quickstart/OpenCodeSetup': ['routes/quickstart/OpenCodeLocalMerge.tsx', 'routes/quickstart/CopyButton.tsx'],
   'routes/analytics': ['routes/analytics-filters.tsx', 'routes/analytics-test-fixtures.tsx'],
   'routes/analytics-views': ['routes/analytics-test-fixtures.tsx'],
   'routes/compare': ['routes/logs-test-fixtures.tsx'],

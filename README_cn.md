@@ -387,7 +387,12 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 
 发现请求只读本地配置和内存目录，按管理台展示顺序返回当前密钥有权使用、且存在已启用兼容关联的逻辑模型（含协议转换）。未授权和不存在的详情均返回 404。Chat 和 Responses 同时存在时默认描述 Chat；可用 `?endpoints=/v1/responses` 或 `?endpoints=/v1/chat/completions` 查询指定接口的模型和能力。仅有 Responses 关联的模型不能通过 Chat Completions 调用。Anthropic 的 `capabilities.tool_use` 是扩展字段，不代表服务端工具。
 
-**OpenCode V2**：在「密钥管理 → OpenCode 配置」选择一种或多种协议，复制生成的片段并加入现有 `providers`，不要覆盖同名项或替换整个文件。也可在浏览器本地选择 `opencode.json` 或 `opencode.jsonc`，检查新增项后下载合并副本；副本保留原文件中的凭据，不要分享。为 OpenCode 服务设置片段中 `env` 指定的环境变量（下例为 `LLMIO_API_KEY`，若 ID 是 `llmio-hk` 则为 `LLMIO_HK_API_KEY`），在 `/models` 中选择模型，不必修改默认模型。
+**OpenCode V2**：在「快速开发 → OpenCode」选择已启用且未过期的 API Key。默认使用 Responses，可在高级设置中选择多种协议、开启或关闭「仅显示原生协议模型」。
+
+- **新建配置**：还没有配置文件时，下载 `opencode.json`。
+- **合并已有配置**：选择 `opencode.json` 或 `opencode.jsonc`，在浏览器本地合并，不上传、不覆盖原文件。核对新增项后下载 `opencode.merged.jsonc`。副本会保留原有凭据，请勿分享或提交到仓库。
+
+也可以复制 `providers` 片段，手动加入现有 `providers` 对象。使用未占用的提供商 ID，不要覆盖原文件。生成的条目只引用环境变量，不写入真实密钥。启动 OpenCode 服务前，将 `env` 指定的环境变量设为所选 Key 的值。下例使用 `LLMIO_API_KEY`；若提供商 ID 为 `llmio-hk`，则使用 `LLMIO_HK_API_KEY`。在 `/models` 中选择模型，不必修改默认模型。
 
 ```json
 {
@@ -411,7 +416,7 @@ OpenAI 兼容客户端的 Base URL 使用 `http://localhost:7070/v1` 或 `/opena
 | Chat Completions | `openai-compatible` | `/v1/discovery/chat/model/info` | OpenAI Chat |
 | Anthropic Messages | `anthropic-compatible` | `/anthropic/v1/discovery/model/info` | Anthropic |
 
-多选默认开启「仅原生」，路径末尾的 `/model/info` 改为 `/native/model/info`。这只筛选当前密钥可见的模型和能力，不改变实际推理的路由策略。存在多种原生关联的模型仍可出现在多个提供商下。关闭后 Chat 与 Anthropic 也可通过互转发现彼此的模型，Chat 还可发现 ChatGPT OAuth。使用多层网关时，目录只取当前网关的关联，不递归读取上游。
+多选默认开启「仅显示原生协议模型」，路径末尾的 `/model/info` 改为 `/native/model/info`。这只筛选当前密钥可见的模型和能力，不改变实际推理的路由策略。存在多种原生关联的模型仍可出现在多个提供商下。关闭后 Chat 与 Anthropic 也可通过互转发现彼此的模型，Chat 还可发现 ChatGPT OAuth。使用多层网关时，目录只取当前网关的关联，不递归读取上游。
 
 三个接口均使用 `litellm` 格式。实测 OpenCode 2.6.7 在原有 OpenAI 接口可识别上下文、输出上限和 `reasoning_effort_levels`，添加或移除模型无需修改配置。[客户端定期刷新](https://opencode.ai/docs/providers#gateway-model-discovery)，列表可能短暂滞后。已有静态 `models` 优先于发现结果，迁移时建议用新 ID 和独立环境变量。不要将网关密钥发送给不信任的地址。
 

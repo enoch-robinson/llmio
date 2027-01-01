@@ -83,10 +83,6 @@ beforeEach(async () => {
   copyToClipboard.mockResolvedValue(undefined)
   mocked.getAuthKeys.mockResolvedValue(page([key()]))
   mocked.getModelOptions.mockResolvedValue([model()])
-  mocked.getOpenCodeModels.mockResolvedValue({
-    responses: ["gpt-test", "other-model"],
-    chat: ["gpt-test", "other-model"],
-  })
   await i18n.changeLanguage("zh-CN")
 })
 
@@ -376,6 +372,17 @@ describe("密钥页 · 错误", () => {
 })
 
 describe("密钥页 · 有数据", () => {
+  it("桌面和移动端保留编辑、删除，不再提供 OpenCode 入口或请求其模型", async () => {
+    renderPage()
+    await table()
+
+    expect(screen.getAllByRole("button", { name: "编辑" })).toHaveLength(2)
+    expect(screen.getAllByRole("button", { name: "删除" })).toHaveLength(2)
+    expect(screen.queryAllByRole("button", { name: /OpenCode/i })).toHaveLength(0)
+    expect(screen.queryAllByRole("link", { name: /OpenCode/i })).toHaveLength(0)
+    expect(mocked.getOpenCodeModels).not.toHaveBeenCalled()
+  })
+
   it("列表里只显示经遮蔽的 Key，整串要显式点开", async () => {
     const secret = "sk-abcdef123456"
     renderPage()
@@ -731,163 +738,5 @@ describe("密钥页 · 有数据", () => {
       { timeout: 2000 }
     )
     expect(mocked.getAuthKeys).toHaveBeenCalledTimes(1)
-  })
-})
-
-describe("密钥页 · OpenCode 配置", () => {
-  async function openConfig() {
-    const user = renderPage()
-    await user.click(within(await table()).getByRole("button", { name: "OpenCode 配置" }))
-    return { user, dialog: await screen.findByRole("dialog") }
-  }
-
-  it("按数据库 Key ID 获取发现结果，在白名单内按所选协议预览原生和转换模型", async () => {
-    mocked.getAuthKeys.mockResolvedValue(
-      page([key({ ID: 7, AllowAll: false, Models: ["plan", "responses-only", "chat-only", "claude"] })])
-    )
-    mocked.getOpenCodeModels.mockResolvedValue({
-      responses: ["plan", "responses-only"],
-      chat: ["plan", "chat-only"],
-      anthropic: ["plan", "claude", "blocked"],
-      native: {
-        responses: ["responses-only"],
-        chat: ["chat-only"],
-        anthropic: ["claude", "blocked"],
-      },
-    })
-    const { user, dialog } = await openConfig()
-
-    expect(mocked.getOpenCodeModels).toHaveBeenCalledWith(7)
-    expect(mocked.getModelOptions).not.toHaveBeenCalledWith(
-      "openai",
-      "openai-res",
-      "anthropic",
-      "chatgpt-oauth"
-    )
-    await user.click(await within(dialog).findByRole("button", { name: "2 个模型" }))
-    expect(await within(dialog).findByText("plan")).toBeInTheDocument()
-    expect(within(dialog).getByText("responses-only")).toBeInTheDocument()
-    expect(within(dialog).queryByText("chat-only")).not.toBeInTheDocument()
-    const view = within(dialog)
-    await user.click(view.getByRole("checkbox", { name: "Anthropic" }))
-    expect(view.getByRole("switch", { name: "仅原生" })).toBeChecked()
-    expect(view.getByText("claude")).toBeVisible()
-    expect(view.queryByText("plan")).toBeNull()
-    expect(view.queryByText("blocked")).toBeNull()
-    await user.click(view.getByRole("checkbox", { name: "Chat Completions" }))
-    expect(view.getByText("chat-only")).toBeVisible()
-    expect(view.getByText("responses-only")).toBeVisible()
-    expect(view.getByRole("button", { name: "去重后 3 个模型，其中 0 个支持多个协议" })).toBeVisible()
-    await user.click(view.getByRole("switch"))
-    expect(view.getAllByText("plan")).toHaveLength(3)
-    expect(view.queryByText("blocked")).toBeNull()
-    expect(view.getByRole("button", { name: "去重后 4 个模型，其中 1 个支持多个协议" })).toBeVisible()
-    expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(1)
-  })
-
-  it("受限 Key 仍按设备白名单过滤端点返回的模型", async () => {
-    mocked.getAuthKeys.mockResolvedValue(page([key({ AllowAll: false, Models: ["gpt-test"] })]))
-    const { user, dialog } = await openConfig()
-
-    await user.click(within(dialog).getByRole("button", { name: "1 个模型" }))
-    expect(await within(dialog).findByText("gpt-test")).toBeInTheDocument()
-    expect(within(dialog).queryByText("other-model")).not.toBeInTheDocument()
-  })
-
-  it("模型加载期间显示加载状态，不说没有模型", async () => {
-    mocked.getOpenCodeModels.mockReturnValue(new Promise(() => {}))
-    const { dialog } = await openConfig()
-
-    expect(await within(dialog).findByRole("status")).toHaveTextContent("正在加载模型列表")
-    expect(within(dialog).queryByText("当前 Key 没有可用的逻辑模型。")).not.toBeInTheDocument()
-  })
-
-  it("模型加载失败时就地重试并恢复列表", async () => {
-    mocked.getOpenCodeModels.mockRejectedValueOnce(new Error("模型服务不可用"))
-    const { user, dialog } = await openConfig()
-
-    expect(await within(dialog).findByText("模型列表加载失败")).toBeInTheDocument()
-    expect(within(dialog).getByText("模型服务不可用")).toBeInTheDocument()
-
-    await user.click(within(dialog).getByRole("button", { name: /重试/ }))
-
-    expect(await within(dialog).findByRole("button", { name: "2 个模型" })).toBeInTheDocument()
-    expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(2)
-    expect(mocked.getOpenCodeModels).toHaveBeenLastCalledWith(7)
-  })
-
-  it("刷新模型失败后可重试，保留协议、草稿和展开状态", async () => {
-    const { user, dialog } = await openConfig()
-    const view = within(dialog)
-    await user.click(view.getByRole("checkbox", { name: "Chat Completions" }))
-    await user.click(view.getByRole("switch", { name: "仅原生" }))
-    await user.type(view.getByLabelText("提供商名称"), "-draft")
-    await user.click(view.getByRole("button", { name: "去重后 2 个模型，其中 2 个支持多个协议" }))
-    const snippet = dialog.querySelector("pre")?.textContent
-    const pending = deferNextInAct(mocked.getOpenCodeModels)
-    await user.click(view.getByRole("button", { name: "刷新模型列表" }))
-    expect(view.getByRole("button", { name: "刷新模型列表" })).toBeDisabled()
-    expect(view.getByRole("status")).toHaveTextContent("正在刷新模型列表")
-    expect(view.queryByText(/没有可用/)).toBeNull()
-    expect(view.getByRole("button", { name: /复制提供商片段/ })).toBeEnabled()
-
-    await pending.reject(new Error(""))
-    expect(view.getByText("模型列表加载失败")).toBeVisible()
-    expect(view.queryByText(/没有可用/)).toBeNull()
-    mocked.getOpenCodeModels.mockResolvedValueOnce({ responses: [], chat: ["new-chat"] })
-    await user.click(view.getByRole("button", { name: /重试/ }))
-    expect(await view.findByText("new-chat")).toBeVisible()
-    expect(view.getByRole("switch", { name: "仅原生" })).not.toBeChecked()
-    expect(view.getByRole("checkbox", { name: "Chat Completions" })).toBeChecked()
-    expect(view.getByLabelText("提供商名称")).toHaveValue("team-a-draft")
-    expect(dialog.querySelector("pre")?.textContent).toBe(snippet)
-    expect(mocked.getOpenCodeModels).toHaveBeenCalledTimes(3)
-  })
-
-  it("在途的旧 Key 结果晚到时不会覆盖当前对话框", async () => {
-    mocked.getAuthKeys.mockResolvedValue(
-      page([key({ ID: 7, Name: "team-a" }), key({ ID: 8, Name: "team-b" })])
-    )
-    const a = deferNextInAct(mocked.getOpenCodeModels)
-    const b = deferNextInAct(mocked.getOpenCodeModels)
-    const user = renderPage()
-    const list = await table()
-
-    const buttons = within(list).getAllByRole("button", { name: "OpenCode 配置" })
-    await user.click(buttons[0])
-    const first = within(await screen.findByRole("dialog"))
-    await user.click(first.getByRole("button", { name: "关闭" }))
-    await user.click(buttons[1])
-    const dialog = await screen.findByRole("dialog")
-
-    await b.resolve({ responses: ["model-b"], chat: ["model-b"] })
-    await user.click(await within(dialog).findByRole("button", { name: "1 个模型" }))
-    expect(await within(dialog).findByText("model-b")).toBeInTheDocument()
-
-    await a.resolve({ responses: ["model-a"], chat: ["model-a"] })
-    expect(within(dialog).queryByText("model-a")).not.toBeInTheDocument()
-    expect(within(dialog).getByText("model-b")).toBeInTheDocument()
-  })
-
-  it("从行操作打开配置对话框，生成提供商片段但不输出真实 Key", async () => {
-    const { dialog } = await openConfig()
-
-    const preview = dialog.querySelector("pre")?.textContent ?? ""
-    expect(preview).toContain('"llmio-team-a":')
-    expect(preview).toContain('"name": "team-a"')
-    expect(preview).toContain('"LLMIO_TEAM_A_API_KEY"')
-    expect(preview).toContain('"format": "litellm"')
-    expect(preview).not.toContain('"gpt-test"')
-    expect(preview).not.toContain("sk-abcdef123456")
-    expect(within(dialog).queryByText("sk-abcdef123456")).not.toBeInTheDocument()
-  })
-
-  it("端点返回空结果时说明没有模型，仍可复制提供商片段", async () => {
-    mocked.getOpenCodeModels.mockResolvedValue({ responses: [], chat: [] })
-    const { dialog } = await openConfig()
-
-    expect(await within(dialog).findByText("当前 Key 没有可用的逻辑模型。")).toBeInTheDocument()
-    expect(dialog.querySelector("pre")?.textContent).toContain('"llmio-team-a":')
-    expect(within(dialog).getByRole("button", { name: /复制提供商片段/ })).toBeEnabled()
   })
 })

@@ -105,7 +105,8 @@ export function buildOpenCodeProviders(input: ProviderInput & {
   const text = Object.entries(providers)
     .map(([key, provider]) => `${JSON.stringify(key)}: ${JSON.stringify(provider, null, 2)}`)
     .join(",\n")
-  return { providers, text, env }
+  const configText = JSON.stringify({ providers }, null, 2)
+  return { providers, text, configText, env }
 }
 
 export function buildOpenCodeProvider(input: ProviderInput & { protocol: OpenCodeProtocol }) {

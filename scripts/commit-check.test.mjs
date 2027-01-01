@@ -523,6 +523,9 @@ test('split components and fixtures select their consumers, not the entire direc
     'model-providers/model-provider-form-dialog.tsx': ['model-providers', 'model-providers/model-provider-form.regression'],
     'quota-card.tsx': ['quota', 'quota-card'],
     'quota-settings.tsx': ['quota'],
+    'quickstart/ApiExamples.tsx': ['quickstart'],
+    'quickstart/CopyButton.tsx': ['quickstart', 'quickstart/OpenCodeSetup'],
+    'quickstart/OpenCodeLocalMerge.tsx': ['quickstart/OpenCodeSetup'],
   }
   function assertPages(output, expected, file) {
     const related = output.split('vitest related').at(-1)
@@ -531,7 +534,7 @@ test('split components and fixtures select their consumers, not the entire direc
   }
   const pages = new Set(Object.values(consumers).flat())
   for (const page of pages) write(routes + page + '.test.tsx')
-  write('webui/src/components/opencode-config-dialog.test.tsx')
+
   web()
   git('add', 'webui')
   commit()
@@ -541,7 +544,7 @@ test('split components and fixtures select their consumers, not the entire direc
     rmSync(join(cwd, routes, file))
   }
   for (const file of Object.keys(consumers)) write(routes + file)
-  write('webui/src/components/opencode-local-merge.tsx')
+  write('webui/src/lib/quickstart-snippet.ts')
   const planned = preview()
   assert.match(planned, /增量/)
   git('add', 'webui')
@@ -550,7 +553,7 @@ test('split components and fixtures select their consumers, not the entire direc
   for (const out of [planned, actual.stdout]) {
     assert.doesNotMatch(out, /make ci/)
     assertPages(out, pages)
-    assert.match(out, /vitest related.*opencode-config-dialog.test.tsx/)
+
     assert.match(out, /vitest related.*design-tokens.test.ts/)
   }
   write(routes + 'providers/unknown.tsx')

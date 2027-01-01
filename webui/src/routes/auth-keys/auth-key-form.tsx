@@ -81,7 +81,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
           )}>
             {options.loading ? (
               <p role="status" aria-busy="true" className="text-sm text-muted-foreground">
-                {t("opencode.models_loading")}
+                {t("models_loading")}
               </p>
             ) : options.error !== undefined ? (
               <div className="flex flex-col items-start gap-1.5">

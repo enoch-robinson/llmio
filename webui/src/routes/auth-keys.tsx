@@ -5,9 +5,8 @@ import { AuthKeyForm, IoLogHelp } from "@/routes/auth-keys/auth-key-form"
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus"
 import { useEditor } from "@/hooks/use-editor"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { OpenCodeConfigDialog } from "@/components/opencode-config-dialog"
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useKeyedResource, useResource } from "@/lib/use-resource";
+import { useResource } from "@/lib/use-resource";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -61,14 +60,13 @@ import {
   deleteAuthKey,
   toggleAuthKeyStatus,
   getModelOptions,
-  getOpenCodeModels,
   type AuthKey,
   type AuthKeyPayload,
 } from "@/lib/api";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-type KeyDialog = { kind: "preview" | "opencode" | "delete"; item: AuthKey };
+type KeyDialog = { kind: "preview" | "delete"; item: AuthKey };
 
 type KeyMaskLayout = "desktop" | "mobile";
 
@@ -210,7 +208,6 @@ export default function AuthKeysPage() {
   const [dialog, setDialog] = useState<KeyDialog>();
   const closeDialog = () => setDialog(undefined);
   const previewKey = dialog?.kind === "preview" ? dialog.item : undefined;
-  const openCodeKey = dialog?.kind === "opencode" ? dialog.item : undefined;
   const pendingDelete = dialog?.kind === "delete" ? dialog.item : undefined;
   const [query, setQuery] = useState<{
     page: number;
@@ -229,7 +226,6 @@ export default function AuthKeysPage() {
   const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyRequest = useRef(0);
-  const openCode = useKeyedResource(getOpenCodeModels, openCodeKey?.ID);
   const modelOptions = useResource(getModelOptions, { report: console.error });
 
   const filterOptions = {
@@ -365,7 +361,6 @@ export default function AuthKeysPage() {
   const renderActions = (item: AuthKey) => (
     <RowActions>
       <ActionButton action="edit" label={t('common:actions.edit')} onClick={() => editor.begin(item)} />
-      <ActionButton action="list" label={t("opencode.action")} onClick={() => setDialog({ kind: "opencode", item })} />
       <ActionButton action="delete" label={t('common:actions.delete')} onClick={() => setDialog({ kind: "delete", item })} />
     </RowActions>
   );
@@ -660,22 +655,6 @@ export default function AuthKeysPage() {
           </div>
         </DialogContent>
       </Dialog>
-
-      {openCodeKey && (
-        <OpenCodeConfigDialog
-          key={openCodeKey.ID}
-          open
-          onOpenChange={closeDialog}
-          keyName={openCodeKey.Name}
-          allowAll={openCodeKey.AllowAll}
-          keyModels={openCodeKey.Models}
-          availableModels={openCode.data ?? { responses: [], chat: [] }}
-          modelsLoading={openCode.loading}
-          modelsRefreshing={openCode.refreshing}
-          modelsError={openCode.error}
-          onRetryModels={openCode.retry}
-        />
-      )}
 
       <Dialog open={editor.open} onOpenChange={editor.close}>
         <DialogContent {...editorFocus} className="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
