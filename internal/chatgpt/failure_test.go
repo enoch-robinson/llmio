@@ -416,8 +416,9 @@ func TestErrorBodyIdleTimeout(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: body}, nil
 			})
 			err := requestFailure(t, m)
-			if !errors.Is(err, ErrIdleTimeout) || calls != 1 || m.Status().Status != want || len(m.slots) != 0 {
-				t.Fatalf("got %v, calls=%d status=%s slots=%d", err, calls, m.Status().Status, len(m.slots))
+			s := m.Status()
+			if !errors.Is(err, ErrIdleTimeout) || calls != 1 || s.Status != want || s.Active != 0 {
+				t.Fatalf("got %v, calls=%d status=%s active=%d", err, calls, s.Status, s.Active)
 			}
 			if m.data.Rejected != (status == 401) {
 				t.Fatal("wrong rejection after timeout")
@@ -427,6 +428,7 @@ func TestErrorBodyIdleTimeout(t *testing.T) {
 }
 
 func TestCompletedResponseDoesNotWaitForEOF(t *testing.T) {
+	t.Setenv("LLMIO_CHATGPT_CONCURRENCY", "1")
 	m := connectedManager(t)
 	m.idleTimeout = 60 * time.Millisecond
 	http.DefaultTransport = mockHTTP(func(*http.Request) (*http.Response, error) {
@@ -567,6 +569,7 @@ func TestFailedSaveProtectsAccount(t *testing.T) {
 }
 
 func TestLocalQueueDiagnostic(t *testing.T) {
+	t.Setenv("LLMIO_CHATGPT_CONCURRENCY", "1")
 	t.Setenv("LLMIO_CHATGPT_QUEUE_SIZE", "20")
 	t.Setenv("LLMIO_CHATGPT_IDLE_SECONDS", "11")
 	m := connectedManager(t)
@@ -581,6 +584,7 @@ func TestLocalQueueDiagnostic(t *testing.T) {
 }
 
 func TestQueueCancellation(t *testing.T) {
+	t.Setenv("LLMIO_CHATGPT_CONCURRENCY", "1")
 	m := connectedManager(t)
 	for range cap(m.slots) {
 		m.slots <- struct{}{}
@@ -635,7 +639,7 @@ func TestUpstreamIdle(t *testing.T) {
 			}
 		}
 		cancel()
-		if len(m.slots) != 0 || len(m.devices) != 0 {
+		if m.Status().Active != 0 || len(m.devices) != 0 {
 			t.Fatal("leaked admission")
 		}
 	}

@@ -528,12 +528,16 @@ export function ChatGptOAuthPanel({
         </div>
       ) : null}
 
-      {hasAccount && (lastError || status.concurrency) ? (
+      {hasAccount && (lastError || status.concurrency != null) ? (
         <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-          {status.concurrency ? <p>{t("chatgpt.local_load", {
-            active: status.active ?? 0, capacity: status.concurrency,
-            queued: status.queued ?? 0, queueSize: status.queue_size ?? 0,
-          })}</p> : null}
+          {status.concurrency != null && (
+            <p>{status.concurrency === 0
+              ? t("chatgpt.local_load_unlimited", { active: status.active ?? 0 })
+              : t("chatgpt.local_load", {
+                  active: status.active ?? 0, capacity: status.concurrency,
+                  queued: status.queued ?? 0, queueSize: status.queue_size ?? 0,
+                })}</p>
+          )}
           {lastError ? <p>{t("chatgpt.last_error", { time: formatTimestamp(lastError.time, i18n.language) })}{" "}
             <code>{[lastError.code, lastError.param, lastError.request_id].filter(Boolean).join(" · ")}</code>
           </p> : null}
@@ -736,7 +740,9 @@ export function ChatGptOAuthPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-semibold">Fast</h3>
             {status.fast_concurrency != null && <span className="text-xs text-muted-foreground">
-              {t("chatgpt.fast.load", { active: status.fast_active ?? 0, capacity: status.fast_concurrency })}
+              {status.fast_concurrency === 0
+                ? t("chatgpt.fast.load_unlimited", { active: status.fast_active ?? 0 })
+                : t("chatgpt.fast.load", { active: status.fast_active ?? 0, capacity: status.fast_concurrency })}
             </span>}
             {canTestFast && (
               <AlertDialog key={status.authorized_at}>

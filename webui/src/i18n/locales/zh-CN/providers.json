@@ -99,6 +99,7 @@
         "downgraded": "已降级为标准档"
       },
       "load": "Fast 并发 {{active}}/{{capacity}}",
+      "load_unlimited": "Fast 并发 {{active}}（未限制）",
       "test": "测试 Fast",
       "cost": "将向所选模型发送一次真实的 Fast 请求，可能消耗额外订阅额度。",
       "confirm": "确认发送测试请求",
@@ -138,6 +139,7 @@
     "exhausted_hint": "计划或应用已达用量上限，推理已暂停。请在 ChatGPT 核对用量，确认可用后点击「同步模型」恢复尝试。",
     "temporary_hint": "ChatGPT 暂时无法确认账号或用量。请稍后重试，无需重新登录。",
     "local_load": "网关并发 {{active}}/{{capacity}} · 排队 {{queued}}/{{queueSize}}",
+    "local_load_unlimited": "网关并发 {{active}}（未限制）",
     "last_error": "最近的上游错误（{{time}}）：",
     "restricted_hint": "当前账号不符合 ChatGPT OAuth 使用资格或受策略限制，请勿重复登录；请先核对账号资格，恢复后再手动同步模型重新检查。",
     "refresh_failed_hint": "自动刷新凭据失败。距上次失败满 30 秒后可手动重试。",

@@ -266,6 +266,26 @@ describe("ChatGPT OAuth 面板 · 已有线路自动关联会话", () => {
   })
 })
 
+describe("ChatGPT OAuth 面板 · 并发", () => {
+  it.each([
+    [0, 0, "网关并发 3（未限制）", "Fast 并发 2（未限制）"],
+    [0, 4, "网关并发 3（未限制）", "Fast 并发 2/4"],
+    [8, 0, "网关并发 3/8 · 排队 1/5", "Fast 并发 2（未限制）"],
+    [8, 4, "网关并发 3/8 · 排队 1/5", "Fast 并发 2/4"],
+  ] as const)("分别显示网关和 Fast 并发上限（%i、%i）", async (concurrency, fast_concurrency, gateway, fast) => {
+    panel({ ...fastAccount, active: 3, concurrency, queued: 1, queue_size: 5, fast_active: 2, fast_concurrency })
+    await screen.findByText("Fast")
+    present(gateway, fast)
+    if (concurrency === 0) absent(/排队/)
+  })
+
+  it("上限缺失时不显示并发或排队信息", async () => {
+    panel({ ...fastAccount, active: 3, fast_active: 2 })
+    await screen.findByText("Fast")
+    absent(/网关并发/, /Fast 并发/, /排队/)
+  })
+})
+
 describe("ChatGPT OAuth 面板 · Fast", () => {
   it("只在确认额外消耗后测试，不重复发送，测试后刷新状态", async () => {
     const probe = deferNextInAct(api.testChatgptFast)

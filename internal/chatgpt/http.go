@@ -329,7 +329,7 @@ func (t boundTransport) admit(reserve bool) error {
 	if reserve && m.perDevice > 0 && m.devices[t.DeviceID] >= m.perDevice {
 		return ErrBusy
 	}
-	if t.fast && m.fastActive >= m.fastLimit {
+	if t.fast && m.fastLimit > 0 && m.fastActive >= m.fastLimit {
 		if !reserve {
 			return admissionDenied{ErrFastBusy}
 		}
@@ -341,7 +341,37 @@ func (t boundTransport) admit(reserve bool) error {
 	if t.fast {
 		m.fastActive++
 	}
+	m.active++
 	m.devices[t.DeviceID]++
+	return nil
+}
+
+func (t boundTransport) reserve(ctx context.Context) error {
+	m := t.manager
+	if m.slots == nil {
+		return t.admit(true)
+	}
+	select {
+	case m.queue <- struct{}{}:
+	default:
+		return ErrBusy
+	}
+	wait, cancel := context.WithTimeout(ctx, m.queueTimeout)
+	defer cancel()
+	select {
+	case m.slots <- struct{}{}:
+		<-m.queue
+	case <-wait.Done():
+		<-m.queue
+		if err := ctx.Err(); err != nil {
+			return admissionDenied{err}
+		}
+		return ErrBusy
+	}
+	if err := t.admit(true); err != nil {
+		<-m.slots
+		return err
+	}
 	return nil
 }
 
@@ -412,31 +442,7 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	unregister := context.AfterFunc(session, func() { stop(context.Canceled) })
 	closeCall := func() { unregister(); stop(context.Canceled) }
 	req = req.WithContext(callCtx)
-	select {
-	case m.queue <- struct{}{}:
-	default:
-		closeCall()
-		return nil, ErrBusy
-	}
-	ctx, cancel := context.WithTimeout(req.Context(), m.queueTimeout)
-	defer cancel()
-	select {
-	case m.slots <- struct{}{}:
-		<-m.queue
-	case <-ctx.Done():
-		<-m.queue
-		parentErr := callCtx.Err()
-		closeCall()
-		if parentErr != nil {
-			return nil, admissionDenied{parentErr}
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrBusy
-		}
-		return nil, admissionDenied{ctx.Err()}
-	}
-	if err := t.admit(true); err != nil {
-		<-m.slots
+	if err := t.reserve(callCtx); err != nil {
 		closeCall()
 		return nil, err
 	}
@@ -446,12 +452,15 @@ func (t boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if t.fast {
 			m.fastActive--
 		}
+		m.active--
 		m.devices[t.DeviceID]--
 		if m.devices[t.DeviceID] == 0 {
 			delete(m.devices, t.DeviceID)
 		}
 		m.mu.Unlock()
-		<-m.slots
+		if m.slots != nil {
+			<-m.slots
+		}
 	})
 	res, err := m.send(req, t.ProviderID, session, &t, false)
 	if err != nil {

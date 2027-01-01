@@ -149,6 +149,7 @@ type Manager struct {
 	refresh      func(context.Context, siwc.Credentials) (siwc.Credentials, error)
 	refreshAfter time.Time
 	refreshDelay time.Duration
+	active       int
 	slots        chan struct{}
 	queue        chan struct{}
 	queueTimeout time.Duration
@@ -228,7 +229,7 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 			return nil, err
 		}
 	}
-	limits := []int{4, 20, 60, 0, 120, 0}
+	limits := []int{0, 20, 60, 0, 120, 0}
 	for i, name := range []string{"CONCURRENCY", "QUEUE_SIZE", "QUEUE_SECONDS", "DEVICE_CONCURRENCY", "IDLE_SECONDS", "FAST_CONCURRENCY"} {
 		if value := os.Getenv("LLMIO_CHATGPT_" + name); value != "" {
 			n, err := strconv.Atoi(value)
@@ -238,9 +239,17 @@ func open(db *gorm.DB, admin bool, dir string, auto bool) (*Manager, error) {
 			limits[i] = n
 		}
 	}
-	m := &Manager{db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh, slots: make(chan struct{}, limits[0]), queue: make(chan struct{}, limits[1]),
-		queueTimeout: time.Duration(limits[2]) * time.Second, perDevice: limits[3], idleTimeout: time.Duration(limits[4]) * time.Second, devices: make(map[uint]int)}
-	m.fastLimit = min(cap(m.slots), cmp.Or(limits[5], cap(m.slots)))
+	m := &Manager{
+		db: db, keyMode: mode, mutations: make(chan struct{}, 1), refresh: siwc.Refresh,
+		perDevice: limits[3], idleTimeout: time.Duration(limits[4]) * time.Second,
+		devices: make(map[uint]int), fastLimit: limits[5],
+	}
+	if total := limits[0]; total > 0 {
+		m.slots = make(chan struct{}, total)
+		m.queue = make(chan struct{}, limits[1])
+		m.queueTimeout = time.Duration(limits[2]) * time.Second
+		m.fastLimit = min(total, cmp.Or(m.fastLimit, total))
+	}
 	m.session, m.endSession = context.WithCancel(context.Background())
 	var err error
 	m.key, err = newCipher(raw)
@@ -356,7 +365,7 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.data.status()
-	s.Active, s.Queued = len(m.slots), len(m.queue)
+	s.Active, s.Queued = m.active, len(m.queue)
 	s.FastActive, s.FastConcurrency = m.fastActive, m.fastLimit
 	s.Models = append([]Model{}, s.Models...)
 	for i, model := range s.Models {
