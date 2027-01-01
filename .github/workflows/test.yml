@@ -63,4 +63,6 @@ jobs:
       - name: Go 全量测试及覆盖率门禁
         run: make cover
       - name: 单二进制构建自检
-        run: CGO_ENABLED=0 go build -o /tmp/llmio .
+        run: |
+          CGO_ENABLED=0 go build -ldflags='-X github.com/atopos31/llmio/consts.BuildMode=ci' -o /tmp/llmio .
+          /tmp/llmio --version --format=json | jq -e --arg sha "$GITHUB_SHA" '.build_mode == "ci" and .commit == $sha'

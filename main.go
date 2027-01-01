@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -30,6 +31,14 @@ func main() {
 		if a == quota.SandboxCommand {
 			os.Exit(quota.SandboxMain())
 		}
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		if err := printBuildInfo(os.Stdout, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	// 日志级别走环境变量（默认 info）。热路径的每请求明细（request /

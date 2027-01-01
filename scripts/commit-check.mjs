@@ -4,14 +4,16 @@ import { homedir } from 'node:os'
 import path, { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkedDocs } from './checked-docs.mjs'
+import { withEvidence } from './checks.mjs'
 
 const output = (cmd, ...args) => execFileSync(cmd, args, {
   encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'],
 })
 const git = (...args) => output('git', '--no-optional-locks', ...args)
-function run(cmd, ...args) {
+function run(report, cmd, args) {
   console.log('+', cmd, ...args)
-  execFileSync(cmd, args, { stdio: 'inherit' })
+  const env = cmd === 'make' ? { ...process.env, LLMIO_PARENT_CHECK: report.id } : process.env
+  execFileSync(cmd, args, { stdio: 'inherit', env })
 }
 
 const sharedAPI = /^webui\/src\/lib\/api[./]/
@@ -186,28 +188,51 @@ function commands(plan, packages) {
   return steps
 }
 
-function workspace(preview) {
+function workspace() {
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean)
   const groups = [
-    ['已暂存', diff('--cached')], ['未暂存', diff()],
-    ['未跟踪', untracked.map(path => ({ path, status: 'A', mode: regular(path) ? '100644' : '120000' }))],
+    ['staged', diff('--cached')], ['unstaged', diff()],
+    ['untracked', untracked.map(path => ({ path, status: 'A', mode: regular(path) ? '100644' : '120000' }))],
   ]
-  const changes = []
-  for (const [label, entries] of groups) {
-    if (preview) for (const entry of entries) console.log(label, entry.status, JSON.stringify(entry.path))
-    changes.push(...entries)
-  }
-  if (!changes.length) return console.log('无变更')
-  const plan = planChecks(changes)
-  if (!preview) {
-    if (!plan.needsSnapshot) return console.log('仅普通文档，无受影响测试')
-    execute(plan)
-    return console.log('工作区检查通过；提交前仍需 make commit-check')
+  return groups.flatMap(([source, entries]) => entries.map(entry => ({ source, ...entry })))
+}
+
+function scopeOf(plan) {
+  return plan.full ? 'full' : plan.needsSnapshot ? 'incremental' : 'diff-only'
+}
+
+function preview() {
+  const intent = process.env.INTENT || 'work'
+  const format = process.env.FORMAT || 'text'
+  if (!['work', 'commit'].includes(intent) || !['text', 'json'].includes(format)) throw new Error('需要 INTENT=work|commit，FORMAT=text|json')
+  const changes = workspace()
+  const staged = changes.filter(c => c.source === 'staged')
+  const stagedOnly = intent === 'commit' && staged.length > 0
+  const plan = planChecks(stagedOnly ? staged : changes)
+  const blockers = []
+  if (intent === 'commit' && !stagedOnly) blockers.push('尚未暂存，先核对并只暂存本次文件；当前为工作区估算')
+  if (stagedOnly && plan.needsSnapshot && changes.some(c => c.source !== 'staged' && !ordinaryMarkdown(c.path))) {
+    blockers.push('有未暂存或未跟踪的检查输入，请先隔离')
   }
   const files = plan.goTargets
+  const deleted = changes.some(c => c.status === 'D' && files.includes(c.path))
+  const target = files.every(file => file.endsWith('_test.go')) ? '所在包' : '所在包及反向依赖'
+  const packages = [deleted ? './...' : `<${target}，执行时由 go list 解析>`]
+  const steps = commands(plan, packages)
+  const next = !changes.length ? null : intent === 'commit' ? 'make commit-check' : plan.needsSnapshot ? 'make check-affected' : null
+  const reasons = [...new Set(plan.reasons)]
+  const advice = intent === 'commit' && changes.length ? '正式检查包含暂存范围的验证，无需先跑 make check-affected；另按需补专项测试' : null
+  if (format === 'json') return console.log(JSON.stringify({ intent, changes, basis: stagedOnly ? 'staged' : 'workspace',
+    scope: changes.length ? scopeOf(plan) : 'none', reasons, steps, blockers, next, advice, certified: false }))
+  if (!changes.length) return console.log('无变更')
+  const labels = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' }
+  for (const entry of changes) console.log(labels[entry.source], entry.status, JSON.stringify(entry.path))
+  if (intent === 'commit') console.log(stagedOnly ? '仅预览暂存范围' : '预览工作区', advice)
+  for (const blocker of blockers) console.log('阻断：', blocker)
+  if (next) console.log(blockers.length ? '解除阻断后：' : '建议：', next)
   if (plan.full) {
     console.log('全量：make check-workflows、make test-tools、前端 test:coverage、Go make cover 及构建检查')
-    for (const reason of new Set(plan.reasons)) console.log('原因：', JSON.stringify(reason))
+    for (const reason of reasons) console.log('原因：', JSON.stringify(reason))
   } else if (plan.needsSnapshot) {
     console.log('增量：', [
       plan.docs && '受检文档或示例引用的 Go 测试声明',
@@ -216,15 +241,12 @@ function workspace(preview) {
   } else {
     return console.log('仅文档：提交时只检查暂存差异')
   }
-  const deleted = changes.some(c => c.status === 'D' && files.includes(c.path))
-  const scope = files.every(file => file.endsWith('_test.go')) ? '所在包' : '所在包及反向依赖'
-  const packages = [deleted ? './...' : `<${scope}，执行时由 go list 解析>`]
-  for (const step of commands(plan, packages)) console.log(...step)
+  for (const step of steps) console.log(...step)
   if (!deleted && plan.race.length) console.log('敏感 Go 文件无法定位时改跑全仓 -race')
   else if (!plan.full && files.length) console.log('Go 文件无法定位时改跑 make ci')
 }
 
-function check() {
+function check(report, step) {
   const tree = git('write-tree').trim()
   const changes = diff('--cached')
   if (!changes.length) throw new Error('没有暂存变更')
@@ -245,40 +267,55 @@ function check() {
       throw new Error('工作区有未暂存或未跟踪的检查输入，请隔离后检查，不能用工作区结果代替暂存版本')
     }
   }
+  report.tree = tree
   verifySnapshot()
-  execute(plan)
+  execute(plan, report, step)
   verifySnapshot()
-  console.log('commit-check OK:', tree)
+  return tree
 }
 
-function execute(plan) {
+function execute(plan, report, step) {
   let packages = []
   if (plan.goTargets.length) {
     const format = '{{.Dir}}|{{.ImportPath}}|' +
       '{{join .GoFiles " "}} {{join .CgoFiles " "}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}|' +
       '{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}'
-    packages = affected(plan.goTargets, output('go', 'list', '-tags=devui', '-f', format, './...'))
+    packages = step('go list', () => affected(plan.goTargets, output('go', 'list', '-tags=devui', '-f', format, './...')))
     if (!packages.length) plan.reasons.push('Go 文件无法定位')
   }
+  report.scope = scopeOf(plan)
   if (plan.full || plan.web.length) prepareWeb()
   for (const [cmd, ...args] of commands(plan, packages.length ? packages : ['./...'])) {
-    if (cmd === 'gofmt') {
+    const name = cmd === 'go' && args[1] === '-race' ? 'race' : cmd === 'bun' && args[0] === 'run' ? args[3] : cmd === 'gofmt' ? cmd : `${cmd} ${args[0]}`
+    step(name, () => {
+      if (cmd !== 'gofmt') return run(report, cmd, args)
       const bad = output(cmd, ...args)
       if (bad) throw new Error(`需要 gofmt：\n${bad}`)
-    } else {
-      run(cmd, ...args)
-    }
+    })
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const mode = process.argv[2]
-    if (mode === '--plan' || mode === '--affected') workspace(mode === '--plan')
-    else if (!mode) check()
+    if (mode === '--plan') preview()
+    else if (mode === '--affected') {
+      const changes = workspace()
+      if (!changes.length) console.log('无变更')
+      else {
+        const plan = planChecks(changes)
+        if (!plan.needsSnapshot) console.log('仅普通文档，无受影响测试')
+        else {
+          withEvidence('check-affected', (report, step) => execute(plan, report, step))
+          console.log('工作区检查通过；提交前仍需 make commit-check')
+        }
+      }
+    } else if (!mode) console.log('commit-check OK:', withEvidence('commit-check', check))
     else throw new Error('使用 --plan、--affected 或不传参数执行提交检查')
   } catch (err) {
-    console.error(err.message)
+    if (process.argv[2] === '--plan' && process.env.FORMAT === 'json') {
+      console.log(JSON.stringify({ error: '无法生成计划，请检查 Git 工作区和 INTENT=work|commit', certified: false }))
+    } else console.error(err.message)
     process.exitCode = 1
   }
 }

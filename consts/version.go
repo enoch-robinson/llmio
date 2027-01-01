@@ -1,3 +1,8 @@
 package consts
 
-var Version = "dev"
+var (
+	Version   = "dev"
+	Commit    string
+	Dirty     string
+	BuildMode string
+)

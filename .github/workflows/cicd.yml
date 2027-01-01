@@ -61,6 +61,13 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Verify clean source at the requested revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status=$(git status --porcelain)
+          test -z "$status"
+
       - name: Require the pinned public helper assets before publishing
         if: env.PUBLISH == 'true'
         run: |
@@ -111,6 +118,8 @@ jobs:
           cache-to: type=gha,mode=max
           build-args: |
             VERSION=${{ steps.source.outputs.tag }}
+            COMMIT=${{ github.sha }}
+            DIRTY=false
 
       - name: Verify both revisions and promote the verified index
         if: env.PUBLISH == 'true'

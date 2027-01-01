@@ -58,6 +58,46 @@ test('GHCR builds both Linux architectures without target-platform execution', (
   assert.ok(!steps.some(step => step.uses?.startsWith('docker/setup-qemu-action@')), 'unexpected QEMU setup')
 })
 
+test('release binaries and images embed the source version, full commit and tree state', () => {
+  const mod = read('go.mod').match(/^module (\S+)/m)[1]
+  const release = yaml('.goreleaser.yml').builds.find(b => b.id === 'llmio')
+  const docker = read('Dockerfile')
+  for (const [field, template, arg] of [
+    ['Version', '{{ .Tag }}', '${VERSION}'],
+    ['Commit', '{{ .FullCommit }}', '${COMMIT}'],
+    ['Dirty', '{{ .IsGitDirty }}', '${DIRTY}'],
+    ['BuildMode', 'goreleaser', 'docker'],
+  ]) {
+    const flag = `-X ${mod}/consts.${field}=`
+    assert.ok(release.ldflags.includes(flag + template), field)
+    assert.ok(docker.includes(flag + arg), field)
+  }
+  assert.match(docker, /^ARG DIRTY=unknown$/m)
+  const { steps } = workflows['cicd.yml'].jobs['build-image']
+  const build = steps.find(s => s.id === 'build')
+  const verify = steps.find(s => s.run?.includes('git status --porcelain'))
+  assert.ok(verify && steps.indexOf(verify) < steps.indexOf(build) && !verify.if && !verify['continue-on-error'])
+  const git = `git() {
+    case "$*" in
+      'rev-parse HEAD') echo "$REV" ;;
+      'status --porcelain') echo "$CHANGES"; return "$STATUS" ;;
+      *) return 2 ;;
+    esac
+  }`
+  for (const [rev, changes, status, allowed] of [
+    ['abc', '', '0', true], ['def', '', '0', false], ['abc', ' M main.go', '0', false], ['abc', '', '1', false],
+  ]) {
+    const result = spawnSync('/bin/bash', ['-c', git + '\n' + verify.run], {
+      timeout: 2000, env: { PATH: '/nonexistent', GITHUB_SHA: 'abc', REV: rev, CHANGES: changes, STATUS: status },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status === 0, allowed)
+  }
+  assert.deepEqual(build.with['build-args'].trim().split('\n'), [
+    'VERSION=${{ steps.source.outputs.tag }}', 'COMMIT=${{ github.sha }}', 'DIRTY=false',
+  ])
+})
+
 test('PR, push and manual checks stay independent and run workflow validation before building', () => {
   assert.deepEqual(ci.permissions, { contents: 'read' })
   assert.ok(ci.concurrency.group.includes('github.event_name'))
@@ -67,6 +107,10 @@ test('PR, push and manual checks stay independent and run workflow validation be
     assert.equal(ci.jobs[name].if, undefined)
   }
   const steps = ci.jobs.test.steps
+  const binary = steps.find(s => s.run?.includes('/tmp/llmio --version --format=json'))
+  assert.ok(binary && !binary.if && !binary['continue-on-error'])
+  assert.match(binary.run, /consts\.BuildMode=ci/)
+  assert.ok(binary.run.includes('.commit == $sha') && binary.run.includes('"$GITHUB_SHA"'))
   const check = steps.findIndex(s => s.run === 'make check-workflows')
   assert.ok(check >= 0 && check < steps.findIndex(s => s.run?.endsWith(' build')))
   assert.ok(!steps[check].if && !steps[check]['continue-on-error'])
@@ -109,14 +153,18 @@ test('GHCR only promotes stable tags after verifying the built digest', t => {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { steps } = workflows['cicd.yml'].jobs['build-image']
   const source = steps.find(step => step.id === 'source')
-  for (const [tag, stable] of [['v1.0.0', true], ['v1.2.3-enoch.4', false], ['v1.2.3-rc.1', false]]) {
+  for (const [tag, stable, ref = 'tag'] of [
+    ['v1.0.0', true], ['v1.2.3-enoch.4', false], ['v1.2.3-rc.1', false], ['sha-0123456789ab', true, 'branch'],
+  ]) {
     const result = spawnSync('/bin/bash', ['-c', source.run], {
       encoding: 'utf8', timeout: 2000,
-      env: { PATH: '/nonexistent', GITHUB_REPOSITORY: 'enoch-robinson/llmio', GITHUB_SHA: 'abc',
-        GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: tag, GITHUB_OUTPUT: join(dir, tag) },
+      env: { PATH: '/nonexistent', GITHUB_REPOSITORY: 'enoch-robinson/llmio', GITHUB_SHA: '0123456789abcdef',
+        GITHUB_REF_TYPE: ref, GITHUB_REF_NAME: ref === 'tag' ? tag : 'main', GITHUB_OUTPUT: join(dir, tag) },
     })
     assert.equal(result.status, 0, result.stderr)
-    assert.ok(readFileSync(join(dir, tag), 'utf8').split('\n').includes(`stable=${stable}`), tag)
+    const output = readFileSync(join(dir, tag), 'utf8').split('\n')
+    assert.ok(output.includes(`tag=${tag}`), tag)
+    assert.ok(output.includes(`stable=${stable}`), tag)
   }
   const promote = steps.find(step => step.run?.includes('promote latest'))
   assert.equal(promote.if, "env.PUBLISH == 'true'")

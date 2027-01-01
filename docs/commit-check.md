@@ -6,6 +6,8 @@
 
 Go 包及反向依赖在正式检查时由 `go list` 解析。仅改测试文件时只查所在包；定位不到时转全量。前端列出传给 Vitest 的源码和显式测试，实际关联集由 Vitest 决定。部分暂存时，预览的合并范围不等于提交范围，正式检查仍要求工作区隔离。
 
+准备提交时用 `make check-plan INTENT=commit`。有暂存内容时只按暂存范围分流，并列出需要隔离的工作区输入；没有时以工作区估算，提示先核对并暂存本次文件。无需为了提交先跑一遍同范围的 `make check-affected`。两种预览都可加 `FORMAT=json`，查看 `basis`、`changes`、`scope`、`reasons`、`steps`、`blockers` 和 `next`。预览成功只表示计划生成成功；有阻断项时先解决再执行 `next`，计划中的包范围是说明而非可直接执行的参数。
+
 ## 开发中验证
 
 在仓库根执行 `make check-affected`，使用 `check-plan` 列出的已暂存、未暂存和未跟踪范围，直接检查工作区当前内容。部分暂存时读取磁盘版本，不修改索引。普通文档没有受影响测试；受检文档、代码、敏感路径和未知文件沿用下表分流，可能触发 `-race` 和完整 `make ci`。失败返回非零状态。它不做提交凭据检查，也不签发暂存树通过记录。
@@ -46,11 +48,18 @@ make commit-check
 
 `make ci` 在格式、工具和 lint 通过后，并行执行前端覆盖率与「前端构建 → Go vet → Go 覆盖率」。Go 需要嵌入本轮构建的管理台；两路都通过才构建单二进制。`.artifacts/checks.jsonl` 按完成顺序记录各阶段，耗时有重叠，不能相加当作总耗时。
 
+## 恢复检查现场
+
+`make check-status` 或 `make check-status FORMAT=json` 只读最近一轮记录，返回成功须同时满足 `result=passed` 和 `changed` 为空。失败、未完成、输入不符、记录缺失或损坏都不能视作通过。`kind` 区分 `check-affected`、`commit-check` 和 `ci`；只有正式提交检查才会核验暂存树和凭据。工作区没有测试要执行时不生成通过记录。
+
+- 每轮在 `.artifacts/checks/<id>/` 留下 `summary.json`、阶段记录 `checks.jsonl`（有阶段时）和全量 CI 的分项日志。`.artifacts/latest-check.json` 指向最近状态；根目录下的 `.artifacts/checks.jsonl` 保留最近全量检查的汇总。中断后 `running` 只代表没有完成记录；`make check-status` 会列出已经写完的阶段。不要并发运行多个构建，它们共用 `webui/dist`、覆盖率和二进制输出。
+- 对比 HEAD、Git 索引、未暂存与未跟踪文件内容、平台、Go/Bun 版本及选定构建变量的摘要。已跟踪的锁文件和检查脚本也在范围内。忽略的依赖安装目录、外部语料内容和完整环境不在范围内。不要凭摘要跨会话跳过验证；这些文件不具备授权或防篡改能力。日志仅留本地，分享前脱敏。
+
 ## 工具回归测试
 
-`make test-tools` 要求以下四份测试全部存在并通过：
+`make test-tools` 要求 [makefile](../makefile) 声明的工具测试全部存在并通过：
 
-- Bun 内置测试器：`scripts/commit-check.test.mjs`、`scripts/docs.test.mjs`。
+- Bun 内置测试器：检查分流与证据、文档、环境诊断、PR 状态、发布计划及产物验收。远端场景使用离线夹具。
 - Python 3 标准库 `unittest`：`e2e/test_run_matrix.py` 模拟子进程和 HTTP 请求，不启动服务或运行端到端矩阵。
 
 缺文件或测试失败都会阻断 `make test`、`make test-full`、`make ci` 和 Push / PR 的 `test` 作业。全量检查通过 `test-tools` 运行一次文档测试，本地 `make ci` 将这一步记为 `tools`。正式发布前仍运行 `make ci`。
