@@ -39,7 +39,14 @@
 3. 首次成功后自动创建 `ChatGPT OAuth` 供应商，读取该账号可见的模型。在模型页选择已有逻辑模型或新建模型（如 `personal-code`），关联这个供应商和已同步的上游模型，按实际支持情况开启工具、图片等能力。普通 API 与订阅可以使用同一个对外模型名。同步只更新可选目录，不自动发布新模型，也不覆盖别名。
 4. 在「密钥管理」选择或创建 API Key。**全模型权限包含已发布的 ChatGPT 模型，已有全模型密钥升级后也会生效**。升级前请检查密钥持有者及用途，不希望使用订阅额度的密钥应改为仅授权指定模型。受限密钥需要勾选目标逻辑模型（如 `personal-code`）。管理员 `TOKEN` 不能代替 API Key 访问订阅模型。
 
-   **可选：OpenCode**。使用密钥行的 OpenCode 配置按钮，选择 Responses、网关的 `/v1` 地址和未使用的提供商 ID。将生成的片段加入 OpenCode V2 配置的 `providers`，保留已有默认模型和其他配置。向 OpenCode 服务提供片段指定的环境变量，不要提交密钥。在 `/models` 选择模型，例如 `llmio/personal-code`。模型按密钥权限及协议自动发现，无需逐个登记。
+   **可选：OpenCode V2**。在「快速开发 → OpenCode」选择已启用、未过期且有权访问目标模型的 API Key。使用默认的 Responses、网关的 `/v1` 地址和未占用的提供商 ID。高级设置支持多选协议和切换「仅显示原生协议模型」。
+
+      ![快速开发中的 OpenCode 配置预览和接入步骤（模拟数据）](quickstart-opencode.png)
+
+   - **新建配置**：没有配置文件时，下载 `opencode.json`。
+   - **合并已有配置**：选择 `opencode.json` 或 `opencode.jsonc`，在浏览器本地合并，核对新增项后下载 `opencode.merged.jsonc`。原文件不会上传或被覆盖。副本保留已有凭据，请勿分享或提交到仓库。
+
+   也可以复制 `providers` 片段，手动加入现有 `providers` 对象，不要替换整个文件。生成的条目只引用环境变量，不写入真实密钥。启动 OpenCode 前，将 `env` 指定的环境变量设为所选 API Key 的值。模型按密钥权限和协议自动发现，在 `/models` 中选择模型（如 `llmio/personal-code`）即可，无需修改默认模型。
    **输出上限**：OpenCode 等客户端可能自动附加输出上限。仅在 ChatGPT OAuth 渠道，网关会移除顶层 `max_output_tokens`、`max_tokens` 和 `max_completion_tokens`，并在日志详情的协议转换说明中标记。订阅请求不执行这些上限，实际输出可能更长。需要强制限额时，请使用支持该参数的普通 API 渠道。
 5. 先检查 `GET /v1/models`，再进行一次小请求。后者使用本人 ChatGPT 计划或积分；在 [ChatGPT 用量管理](https://chatgpt.com/settings/usage) 核对。LLMIO 日志按设备 Key 记录调用，订阅用量不是 API 价格，不根据 token 数推算官方剩余额度。
 

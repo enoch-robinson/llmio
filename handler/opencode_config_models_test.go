@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -96,6 +97,59 @@ func TestGetOpenCodeModelsNativePreview(t *testing.T) {
 		len(preview.Native.Metadata["anthropic"]) != 1 || preview.Native.Metadata["anthropic"]["anthropic"].Tools ||
 		!preview.Native.Metadata["chat"]["openai"].Tools || strings.Contains(w.Body.String(), "private-id") {
 		t.Fatalf("unexpected catalogs: %s", w.Body.String())
+	}
+}
+
+func TestGetOpenCodeModelsRestrictedPreview(t *testing.T) {
+	setupOpenCodeModelsDB(t)
+	hidden := seedOpenCodeModel(t, "not-authorized", 3)
+	disabled := seedOpenCodeModel(t, "no-live-route", 2)
+	for _, style := range []string{consts.StyleOpenAI, consts.StyleAnthropic, consts.StyleOpenAIRes} {
+		provider := seedOpenCodeProvider(t, style, style)
+		visible := seedOpenCodeModel(t, style, 1)
+		seedOpenCodeRoute(t, visible.ID, provider.ID, "private-id", true)
+		seedOpenCodeRoute(t, hidden.ID, provider.ID, "private-id", true)
+		seedOpenCodeRoute(t, disabled.ID, provider.ID, "private-id", false)
+	}
+	key := seedOpenCodeAuthKey(t, "device", "sk-preview-secret", true, nil, false, []string{
+		consts.StyleOpenAIRes, consts.StyleAnthropic, consts.StyleOpenAI, disabled.Name,
+	})
+	id := uintString(key.ID)
+	req := httptest.NewRequest("GET", "/api/models/opencode/"+id+"?details=1", nil)
+	w := callHandler(GetOpenCodeModels, req, idParam(id))
+	if w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatal("restricted preview must not be cached")
+	}
+	for _, forbidden := range []string{key.Key, hidden.Name, disabled.Name, "private-id", "upstream.example.com"} {
+		if strings.Contains(w.Body.String(), forbidden) {
+			t.Fatal("restricted preview exposed a credential, unavailable model or upstream detail")
+		}
+	}
+	type catalog struct {
+		Chat, Responses, Anthropic []string
+		Metadata                   map[string]map[string]json.RawMessage
+	}
+	var preview struct {
+		catalog
+		Native catalog
+	}
+	checkEnvelope(t, "restricted preview", w, 200, 200, &preview)
+	both := []string{"openai", "anthropic"}
+	for _, tc := range []struct {
+		name            string
+		got             catalog
+		chat, anthropic []string
+	}{
+		{"ordinary", preview.catalog, both, both},
+		{"native", preview.Native, []string{"openai"}, []string{"anthropic"}},
+	} {
+		checkHandlerValue(t, tc.name+" chat", tc.got.Chat, tc.chat)
+		checkHandlerValue(t, tc.name+" anthropic", tc.got.Anthropic, tc.anthropic)
+		checkHandlerValue(t, tc.name+" responses", tc.got.Responses, []string{"openai-res"})
+		checkHandlerValue(t, tc.name+" metadata protocols", len(tc.got.Metadata), 3)
+		for mode, names := range map[string][]string{"chat": tc.got.Chat, "anthropic": tc.got.Anthropic, "responses": tc.got.Responses} {
+			checkHandlerValue(t, tc.name+" metadata "+mode, slices.Sorted(maps.Keys(tc.got.Metadata[mode])), sortedNames(names))
+		}
 	}
 }
 

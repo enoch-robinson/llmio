@@ -429,7 +429,12 @@ Set an OpenAI-compatible base URL to `http://localhost:7070/v1` or `/openai/v1`.
 
 Discovery requests only read local configuration and in-memory catalogs. Results follow display order and include only logical models permitted by the key with an enabled compatible route, including protocol translation. Missing and unauthorized details both return 404. Chat takes precedence when both Chat and Responses are configured; use `?endpoints=/v1/responses` or `?endpoints=/v1/chat/completions` for a specific endpoint's models and capabilities. A Responses-only route does not make a model callable through Chat Completions. Anthropic's `capabilities.tool_use` is an extension, not server-side tools.
 
-**OpenCode V2**: in API key management, select one or more protocols and copy the generated OpenCode entries into the existing `providers` object. Use an unused ID; don't replace your file. Alternatively, select `opencode.json` or `opencode.jsonc` for a local browser merge. The downloaded copy retains existing credentials; keep it private. Set the environment variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) and choose a model in `/models` without changing your configured default.
+**OpenCode V2**: go to **Developer Quickstart → OpenCode** and select an enabled, unexpired API key. Responses is the default. In advanced settings, you can select multiple protocols and turn **Show only native models** on or off.
+
+- **New configuration:** download `opencode.json` if you don't already have a configuration file.
+- **Merge an existing configuration:** select `opencode.json` or `opencode.jsonc`. The browser merges it locally without uploading or overwriting the original. Review the additions and download `opencode.merged.jsonc`. The copy retains any existing credentials, so don't share or commit it.
+
+You can also copy the `providers` snippet into your existing `providers` object. Use an unused provider ID and don't overwrite the file. Generated entries reference an environment variable, not the key itself. Set the variable listed in `env` for the OpenCode service (`LLMIO_API_KEY` below, or `LLMIO_HK_API_KEY` for `llmio-hk`) to the selected key. Choose a model in `/models` without changing your configured default.
 
 ```json
 {

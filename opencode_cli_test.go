@@ -102,15 +102,12 @@ data: [DONE]
 				}
 			}))
 			defer up.Close()
-			discoveryOK(t, db.Model(&models.Provider{}).Where("id IN ?", []int{1, 4}).Update("config", `{"base_url":"`+up.URL+`","api_key":"upstream"}`).Error)
+			discoveryOK(t, db.Model(&models.Provider{}).Where("id > 0").Update("config", `{"base_url":"`+up.URL+`","api_key":"upstream"}`).Error)
 			service.InvalidateModelRouteCache()
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
-			gen := exec.CommandContext(ctx, "bun", "-e", `import {buildOpenCodeProvider} from './webui/src/lib/opencode-config.ts'; const {provider}=buildOpenCodeProvider({id:'llmio',name:'Local',baseURL:process.argv[1],protocol:process.argv[2]}); console.log(JSON.stringify({providers:{llmio:provider}}))`, gateway.URL+"/v1", protocol)
-			config, err := gen.Output()
-			discoveryOK(t, err)
-			discoveryOK(t, os.WriteFile(filepath.Join(dir, "opencode.json"), config, 0600))
+			writeOpenCodeConfig(t, ctx, dir, gateway.URL+"/v1", "", false, protocol)
 			var first *turn
 			for i, extra := range [][]string{{"--title", "Local probe", "hello"}, {"--continue", "again"}} {
 				args := append([]string{"run", "--standalone", "--model", "llmio/org/chat#high"}, extra...)
@@ -132,9 +129,31 @@ data: [DONE]
 	}
 }
 
+func writeOpenCodeConfig(t *testing.T, ctx context.Context, dir, baseURL, existing string, nativeOnly bool, protocols ...string) {
+	t.Helper()
+	const script = `
+		import { buildOpenCodeProviders } from './webui/src/lib/opencode-config.ts'
+		import { mergeOpenCodeProviders } from './webui/src/lib/opencode-merge.ts'
+		const [baseURL, existing, nativeOnly, ...protocols] = process.argv.slice(1)
+		const { configText, providers } = buildOpenCodeProviders({
+			id: 'llmio', name: 'Local', baseURL, protocols, nativeOnly: nativeOnly === 'true',
+		})
+		process.stdout.write(existing ? mergeOpenCodeProviders(existing, providers) : configText)
+	`
+	args := []string{"--no-install", "--no-env-file", "-e", script, baseURL, existing, fmt.Sprint(nativeOnly)}
+	gen := exec.CommandContext(ctx, "bun", append(args, protocols...)...)
+	gen.Env = openCodeTestEnv(dir, "")
+	config, err := gen.Output()
+	if exit, ok := err.(*exec.ExitError); ok {
+		t.Fatalf("generate opencode.json: %v: %.600s", err, exit.Stderr)
+	}
+	discoveryOK(t, err)
+	discoveryOK(t, os.WriteFile(filepath.Join(dir, "opencode.json"), config, 0600))
+}
+
 func openCodeTestEnv(dir, key string) []string {
 	return []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
+		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
 		"XDG_DATA_HOME=" + dir, "XDG_STATE_HOME=" + dir, "LLMIO_API_KEY=" + key,
 		"OPENCODE_DISABLE_MODELS_FETCH=1", "OPENCODE_DISABLE_AUTOUPDATE=1",
 	}
@@ -167,17 +186,13 @@ func testOpenCodeNativeProviders(t *testing.T, gatewayURL string) {
 		}
 	}))
 	defer up.Close()
-	discoveryOK(t, models.DB.Model(&models.Provider{}).Where("id = 2").Update("config", `{"base_url":"`+up.URL+`/v1","api_key":"upstream","version":"2023-06-01"}`).Error)
+	discoveryOK(t, models.DB.Model(&models.Provider{}).Where("id > 0").Update("config", `{"base_url":"`+up.URL+`/v1","api_key":"upstream","version":"2023-06-01"}`).Error)
 	service.InvalidateModelRouteCache()
 	dir := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	gen := exec.CommandContext(ctx, "bun", "-e", `import {buildOpenCodeProviders} from './webui/src/lib/opencode-config.ts';
-		const {providers}=buildOpenCodeProviders({id:'llmio',name:'Local',baseURL:process.argv[1],protocols:['responses','chat-completions','anthropic'],nativeOnly:true});
-		console.log(JSON.stringify({providers}))`, gatewayURL+"/openai/v1")
-	config, err := gen.Output()
-	discoveryOK(t, err)
-	discoveryOK(t, os.WriteFile(filepath.Join(dir, "opencode.json"), config, 0600))
+	const existing = `{"model":"llmio-anthropic/org/chat","providers":{}}`
+	writeOpenCodeConfig(t, ctx, dir, gatewayURL+"/openai/v1", existing, true, "responses", "chat-completions", "anthropic")
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "opencode", args...)
@@ -195,7 +210,7 @@ func testOpenCodeNativeProviders(t *testing.T, gatewayURL string) {
 			t.Fatalf("unexpected %s model list: %.600s", protocol, list)
 		}
 	}
-	out := run("run", "--standalone", "--model", "llmio-anthropic/org/chat", "--title", "Messages probe", "hello")
+	out := run("run", "--standalone", "--title", "Messages probe", "hello")
 	if !called.Load() || !strings.Contains(out, "messages-probe-ok") {
 		t.Fatalf("Anthropic discovery → Messages → SSE failed: %.600s", out)
 	}

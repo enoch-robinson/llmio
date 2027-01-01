@@ -17,9 +17,11 @@ describe("OpenCode 批量生成", () => {
   const protocols: OpenCodeProtocol[] = ["responses", "chat-completions", "anthropic"]
   const batch = { ...input, protocols, nativeOnly: false }
 
-  it("按选择顺序生成可直接插入的片段，共用基础 ID 的变量，不带额外字段", () => {
+  it("完整文件与可插入片段共用有序的 providers，不导出密钥和静态模型", () => {
     const source = { ...batch, key: "private", models: ["legacy"] }
-    const { providers, text, env } = buildOpenCodeProviders(source)
+    const { providers, text, configText, env } = buildOpenCodeProviders(source)
+    expect(JSON.parse(configText)).toEqual({ providers })
+    expect(configText).toBe(JSON.stringify({ providers }, null, 2))
     expect(JSON.parse(`{${text}}`)).toEqual(providers)
     expect(Object.keys(providers)).toEqual(["llmio-hk-responses", "llmio-hk-chat", "llmio-hk-anthropic"])
     expect(env).toBe("LLMIO_HK_API_KEY")
@@ -51,7 +53,8 @@ describe("OpenCode 批量生成", () => {
   })
 
   it("nativeOnly 只改变三种协议的发现路径末尾", () => {
-    const { providers } = buildOpenCodeProviders({ ...batch, nativeOnly: true })
+    const { providers, configText } = buildOpenCodeProviders({ ...batch, nativeOnly: true })
+    expect(JSON.parse(configText)).toEqual({ providers })
     for (const [id, provider] of Object.entries(buildOpenCodeProviders(batch).providers)) {
       expect(providers[id]).toEqual({
         ...provider,
@@ -76,8 +79,9 @@ describe("OpenCode 批量生成", () => {
     const single = buildOpenCodeProvider({ ...input, baseURL, protocol })
     expect(single.provider.settings.baseURL).toBe(baseURL)
     expect(single.provider.discovery.path).toMatch(/^\/custom\/api\/discovery\//)
+    const providers = { [input.id]: single.provider }
     expect(buildOpenCodeProviders({ ...batch, baseURL, protocols: [protocol] })).toEqual({
-      providers: { [input.id]: single.provider }, text: single.text, env: single.env,
+      providers, text: single.text, env: single.env, configText: JSON.stringify({ providers }, null, 2),
     })
   })
 
