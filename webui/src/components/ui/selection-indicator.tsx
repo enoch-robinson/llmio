@@ -14,7 +14,7 @@ export function SelectionIndicator() {
     let lastInset = ""
     const place = () => {
       const active = list.querySelector<HTMLElement>(
-        ':scope > [data-state="on"], :scope > [data-state="active"]'
+        ':scope > [data-state="on"], :scope > [data-state="active"], :scope > [role="radio"][aria-checked="true"]'
       )
       const item = active?.getBoundingClientRect()
       const box = marker.getBoundingClientRect()
@@ -57,7 +57,11 @@ export function SelectionIndicator() {
       else place()
     })
     observeItems()
-    changes.observe(list, { childList: true, subtree: true, attributeFilter: ["data-state", "dir", "class"] })
+    changes.observe(list, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["data-state", "aria-checked", "dir", "class"],
+    })
     window.addEventListener("resize", place)
     return () => {
       window.removeEventListener("resize", place)
