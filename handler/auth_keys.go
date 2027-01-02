@@ -132,7 +132,10 @@ func UpdateAuthKey(c *gin.Context) {
 	if update == nil {
 		return
 	}
-	fields := []string{"name", "expires_at", "io_log", "models"}
+	fields := []string{"name", "expires_at", "io_log"}
+	if req.Models != nil {
+		fields = append(fields, "models")
+	}
 	if update.Status != nil {
 		fields = append(fields, "status")
 	}

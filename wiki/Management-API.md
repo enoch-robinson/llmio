@@ -275,6 +275,7 @@ curl -X POST http://localhost:7070/api/auth-keys \
 
 - `status`：创建时省略则默认停用（`false`），更新时省略则保留原状态。只有 `status=true` 的密钥才能通过鉴权。
 - `allow_all`：创建时省略则按受限密钥鉴权，更新时省略则保留原设置。显式传 `false` 时必须提供非空 `models`。
+- `models`：更新时省略或传 `null` 则保留原列表，传数组则替换原列表。要清空列表可传 `[]`，但不能同时传 `allow_all=false`。
 - `io_log`：创建或更新时省略均按 `false` 处理。
 
 创建响应中的 `data.Key` 是服务端生成的完整密钥。分页列表也会返回完整密钥，请按敏感信息处理。只需要选项时用 `GET /api/auth-keys/list`。全模型权限包含已发布的 ChatGPT 订阅模型，既有密钥也会生效。

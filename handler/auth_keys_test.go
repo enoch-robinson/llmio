@@ -99,6 +99,33 @@ func TestGetAuthKeysStatusFilterMatchesLegacyNullStatus(t *testing.T) {
 	}
 }
 
+func TestUpdateAuthKeyModelPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want []string
+	}{
+		{"omitted", map[string]any{"name": "renamed"}, []string{"m1"}},
+		{"null", map[string]any{"name": "renamed", "models": nil}, []string{"m1"}},
+		{"replace", map[string]any{"name": "renamed", "models": []string{" m2 ", "m2"}}, []string{"m2"}},
+		{"clear", map[string]any{"name": "renamed", "models": []string{}}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupAuthKeysDB(t)
+			seed := models.AuthKey{Name: "original", AllowAll: new(false), Models: []string{"m1"}}
+			insertFixture(t, &seed)
+			putAuthKey(t, seed.ID, tc.body, 200)
+			got := storedAuthKey(t, seed.ID)
+			if got.Name != "renamed" || got.AllowAll == nil || *got.AllowAll {
+				t.Fatal("expected renamed key to remain restricted")
+			}
+			if !slices.Equal(got.Models, tc.want) {
+				t.Fatalf("models=%v, want %v", got.Models, tc.want)
+			}
+		})
+	}
+}
+
 func TestUpdateAuthKeyClearsExpiresAtomically(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
