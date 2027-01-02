@@ -27,6 +27,8 @@ export interface StatsKPI {
    * 但不是可用金额，也不是被置 0；不能跨币种合计、展示或排序。
    */
   mixedCurrency?: boolean;
+  costByCurrency?: Record<string, number>;
+  unassignedCostCount?: number;
   totalRetries: number;
   /** 平均每请求重试次数。不是比率——该值可以大于 1 */
   avgRetries: number;
@@ -41,13 +43,14 @@ interface UsageMetrics {
   completion: number;
   /** prompt 中命中缓存的部分，供 Token 构成图拆出"非缓存输入" */
   cached: number;
-  /** 桶成本，口径同 kpi.cost（三档价快照计价），单位由 kpi.currency 决定 */
+  /** 兼容旧接口的成本；混币时不可用。 */
   cost: number;
   avgTps: number;
   avgFirstChunkMs: number;
 }
 
 export interface TrendPoint extends UsageMetrics {
+  costByCurrency?: Record<string, number>;
   /** 桶起点，Unix 毫秒 */
   ts: number;
   tokens: number;

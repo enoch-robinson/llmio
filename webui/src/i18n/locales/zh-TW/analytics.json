@@ -61,9 +61,7 @@
     "requests_note": "共 {{total}} 次，成功 {{success}} · 失敗 {{error}} · 在途 {{running}}",
     "tokens": "Token 趨勢",
     "tokens_note": "輸入 {{prompt}} · 輸出 {{completion}}，其中命中快取 {{cached}}",
-    "cost": "成本趨勢",
-    "cost_note": "按請求時的價格快照累計",
-    "cost_mixed": "成本包含多種幣別，不可合計；請篩選為單一幣別後檢視"
+    "cost_note": "按請求時的價格快照累計"
   },
   "breakdown": {
     "dimension_label": "下鑽維度",

@@ -1,4 +1,4 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { cn } from "@/lib/utils"
 
 /**
@@ -11,12 +11,14 @@ import { cn } from "@/lib/utils"
 export function Panel({
   title,
   note,
+  action,
   className,
   bodyClassName,
   children,
 }: {
   title: string
   note?: string
+  action?: React.ReactNode
   className?: string
   /** 正文区的补充类：整块列表要撑满高度时用（`flex-1 min-h-0 p-0`） */
   bodyClassName?: string
@@ -27,6 +29,7 @@ export function Panel({
       <CardHeader>
         <CardTitle className="text-sm font-medium">{title}</CardTitle>
         {note && <p className="text-[11px] text-muted-foreground">{note}</p>}
+        {action && <CardAction>{action}</CardAction>}
       </CardHeader>
       <CardContent className={cn("min-w-0", bodyClassName)}>{children}</CardContent>
     </Card>

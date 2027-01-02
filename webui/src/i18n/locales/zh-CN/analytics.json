@@ -61,9 +61,7 @@
     "requests_note": "共 {{total}} 次，成功 {{success}} · 失败 {{error}} · 在途 {{running}}",
     "tokens": "Token 趋势",
     "tokens_note": "输入 {{prompt}} · 输出 {{completion}}，其中命中缓存 {{cached}}",
-    "cost": "成本趋势",
-    "cost_note": "按请求时的价格快照累计",
-    "cost_mixed": "成本包含多个币种，不可合计；请筛选为单一币种后查看"
+    "cost_note": "按请求时的价格快照累计"
   },
   "breakdown": {
     "dimension_label": "下钻维度",

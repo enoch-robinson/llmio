@@ -6,6 +6,7 @@ import {
   activeFilterCount,
   ADMIN_KEY_ID,
   buildStatsQuery,
+  costTotals,
   customRangeError,
   DEFAULT_MODEL_SORT,
   DIMENSIONS,
@@ -43,6 +44,23 @@ import {
 import { filterUniverseOptions } from "@/lib/analytics-snapshot"
 import { group, jointGroup, statsFixture as statsWith } from "@/routes/analytics-test-fixtures"
 import type { AuthKeyItem, ErrorGroup, GroupStat } from "@/lib/api"
+
+describe("costTotals", () => {
+  it("优先读取按币种统计的金额，并保持币种顺序稳定", () => {
+    const { kpi } = statsWith({ kpi: { costByCurrency: { USD: 3, JPY: 0, CNY: 9 }, mixedCurrency: true } })
+    expect(costTotals(kpi)).toEqual([["CNY", 9], ["JPY", 0], ["USD", 3]])
+    expect(costTotals({ ...kpi, mixedCurrency: false, costByCurrency: { USD: 3 } })).toEqual([["USD", 3]])
+  })
+
+  it("旧接口只展示单币种金额，不合计币种缺失的非零费用", () => {
+    const { kpi } = statsWith()
+    expect(costTotals(kpi)).toEqual([["USD", 0.12]])
+    expect(costTotals({ ...kpi, mixedCurrency: true })).toEqual([])
+    expect(costTotals({ ...kpi, currency: "", unassignedCostCount: 2 })).toEqual([])
+    expect(costTotals({ ...kpi, currency: "" })).toEqual([])
+    expect(costTotals({ ...kpi, currency: "", cost: 0 })).toEqual([["", 0]])
+  })
+})
 
 /**
  * 这里钉的是**口径**：时间范围的边界、筛选怎么变成查询串、什么情况下

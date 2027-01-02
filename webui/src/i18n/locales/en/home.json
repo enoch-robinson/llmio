@@ -32,13 +32,16 @@
     "first_chunk_p50": "First chunk P50",
     "cost": "Cost",
     "cost_hint": "Summed from per-request price snapshots",
-    "cost_mixed": "Costs span multiple currencies and cannot be summed; filter to a single currency to view them"
+    "cost_more": "Show {{count}} more",
+    "cost_unavailable": "This server did not provide costs by currency.",
+    "cost_unassigned": "Requests excluded from costs due to missing currency: {{count}}."
   },
   "trend": {
     "title": "Trend",
     "requests": "Requests",
     "tokens": "Token consumption",
     "cost": "Cost trend",
+    "cost_currency": "Cost trend currency",
     "success": "Success",
     "error": "Failed",
     "running": "In flight",

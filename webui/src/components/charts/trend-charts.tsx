@@ -134,10 +134,18 @@ export function TokenTrendChart({ data }: { data: TrendPoint[] }) {
 }
 
 /** 单桶成本常在 0.01 量级，轴用币种符号和紧凑数，提示框保留四位小数。 */
-export function CostTrendChart({ data, currency }: { data: TrendPoint[]; currency: string }) {
+export function CostTrendChart({ data, currency, byCurrency = false }: {
+  data: TrendPoint[]
+  currency: string
+  byCurrency?: boolean
+}) {
   const { t } = useTranslation("home")
+  const series = useMemo(() => byCurrency ? data.map((point) => {
+    const costs = point.costByCurrency
+    return { ...point, cost: costs && Object.hasOwn(costs, currency) ? costs[currency] : 0 }
+  }) : data, [data, currency, byCurrency])
   const config = { cost: { label: t("trend.cost"), color: seriesVar(4) } }
-  return <TrendChart kind="cost" data={data} currency={currency} config={config} />
+  return <TrendChart key={currency} kind="cost" data={series} currency={currency} config={config} />
 }
 
 export function ErrorTrendChart({ data }: { data: TrendPoint[] }) {

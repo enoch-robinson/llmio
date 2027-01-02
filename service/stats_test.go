@@ -315,6 +315,7 @@ func TestAggregateMetricScopes(t *testing.T) {
 	requireStat(t, "全部请求的趋势", res.Trend, []TrendPoint{{
 		Ts: base.UnixMilli(), Total: 3, Success: 1, Error: 1, Running: 1,
 		Prompt: 12, Completion: 6, Tokens: 18, Cached: 3, AvgTps: 40, AvgFirstChunkMs: 2.75,
+		CostByCurrency: map[string]float64{"CNY": 0},
 	}})
 	requireStat(t, "首包分布 (s)", res.Latency.FirstChunk.Avg, 0.00125)
 	requireStat(t, "首包榜单 (ms)", res.Slowest[0].FirstChunkMs, 1.25)
@@ -347,6 +348,40 @@ func TestAggregateMetricScopes(t *testing.T) {
 		}
 		requireStat(t, tc.name, tc.groups, []GroupStat{want})
 	}
+}
+
+func TestAggregateCostByCurrency(t *testing.T) {
+	t.Parallel()
+	base := statsBaseTime()
+	priced := func(id uint, hour int, currency string, rate float64) models.ChatLog {
+		l := logAt(id, base.Add(time.Duration(hour)*time.Hour), consts.StatusSuccess)
+		l.Currency = currency
+		l.Usage = statsUsage(1_000_000, 0, 0)
+		setStatsRates(&l, rate, 0, 0)
+		return l
+	}
+	res := hourlyStats(
+		priced(1, 0, "USD", 2), priced(2, 0, "CNY", 3), priced(3, 0, "USD", 4),
+		priced(4, 2, "CNY", 5), priced(5, 2, "JPY", 0),
+		priced(6, 2, "", 7), priced(7, 2, "", 0),
+	)
+	data, err := json.Marshal(res)
+	requireNoError(t, err)
+	type costs struct {
+		CostByCurrency      map[string]float64 `json:"costByCurrency"`
+		UnassignedCostCount int64              `json:"unassignedCostCount"`
+	}
+	var body struct {
+		KPI   costs   `json:"kpi"`
+		Trend []costs `json:"trend"`
+	}
+	requireNoError(t, json.Unmarshal(data, &body))
+	requireStat(t, "按原币种累计", body.KPI.CostByCurrency, map[string]float64{"CNY": 8, "USD": 6, "JPY": 0})
+	requireStat(t, "仅提示缺少币种的非零费用", body.KPI.UnassignedCostCount, 1)
+	requireStat(t, "各时间桶独立累计", body.Trend, []costs{
+		{CostByCurrency: map[string]float64{"USD": 6, "CNY": 3}}, {},
+		{CostByCurrency: map[string]float64{"CNY": 5, "JPY": 0}},
+	})
 }
 
 func TestAggregateMixedCurrency(t *testing.T) {
@@ -387,8 +422,13 @@ func TestAggregateMixedCurrency(t *testing.T) {
 			res.GeneratedAt = 0
 			ref.GeneratedAt = 0
 			res.KPI.MixedCurrency = false
+			res.KPI.CostByCurrency = ref.KPI.CostByCurrency
+			res.KPI.UnassignedCostCount = ref.KPI.UnassignedCostCount
+			for i := range res.Trend {
+				res.Trend[i].CostByCurrency = ref.Trend[i].CostByCurrency
+			}
 			if !reflect.DeepEqual(res, ref) {
-				t.Fatalf("除 mixedCurrency 外字段不得变化\nres=%+v\nref=%+v", res, ref)
+				t.Fatalf("除币种统计外字段不得变化\nres=%+v\nref=%+v", res, ref)
 			}
 		})
 	}
