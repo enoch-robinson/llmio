@@ -1,5 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react"
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { flushSync } from "react-dom"
 
+import { createThemeTransition } from "@/lib/theme-transition"
 import {
   THEME_STORAGE_KEY,
   applyThemeToDocument,
@@ -18,7 +20,7 @@ type ThemeProviderState = {
   theme: Theme
   /** 实际生效的外观（system 已解析为 light/dark） */
   resolvedTheme: ResolvedTheme
-  setTheme: (theme: Theme) => void
+  setTheme: (theme: Theme, origin?: HTMLElement) => void
 }
 
 type ThemeProviderProps = {
@@ -55,8 +57,12 @@ export function ThemeProvider({
     theme === "system" ? systemTheme() : theme
   )
 
+  const requested = useRef(theme)
+  const [transition] = useState(createThemeTransition)
+  useLayoutEffect(() => transition.cancel, [transition])
+
   // 应用外观到 <html>
-  useEffect(() => {
+  useLayoutEffect(() => {
     setResolvedTheme(theme === "system" ? systemTheme() : theme)
     applyThemeToDocument(theme)
   }, [theme])
@@ -74,11 +80,16 @@ export function ThemeProvider({
   }, [theme])
 
   const setTheme = useCallback(
-    (next: Theme) => {
-      setThemeState(next)
+    (next: Theme, origin?: HTMLElement) => {
+      if (requested.current === next) return
+      requested.current = next
       persistTheme(storageKey, next)
+      const appearance = next === "system" ? systemTheme() : next
+      transition.run(appearance === resolvedTheme ? undefined : origin, () => {
+        flushSync(() => setThemeState(next))
+      })
     },
-    [storageKey]
+    [resolvedTheme, storageKey, transition]
   )
 
   const value = useMemo(

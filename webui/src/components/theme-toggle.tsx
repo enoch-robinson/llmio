@@ -1,9 +1,11 @@
 import { Monitor, Moon, Sun } from "lucide-react"
+import { useRef } from "react"
 import { useTranslation } from "react-i18next"
 
 import { useTheme } from "@/components/theme-provider"
 import type { Theme } from "@/lib/theme"
 import { Button } from "@/components/ui/button"
+import { SelectionIndicator } from "@/components/ui/selection-indicator"
 import {
   Tooltip,
   TooltipContent,
@@ -31,12 +33,21 @@ const OPTIONS: { value: Theme; icon: typeof Sun; labelKey: ThemeLabelKey }[] = [
 export function ThemeToggle() {
   const { theme, setTheme } = useTheme()
   const { t } = useTranslation("layout")
+  const groupRef = useRef<HTMLDivElement>(null)
+
+  const focusOption = (nextIndex: number) => {
+    const button = groupRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]
+    if (!button) return
+    button.focus()
+    setTheme(OPTIONS[nextIndex].value, button)
+  }
 
   return (
     <div
+      ref={groupRef}
       role="radiogroup"
       aria-label={t("header.theme_label")}
-      className="segment-frame flex items-center border border-border bg-background"
+      className="segment-frame theme-toggle relative isolate flex items-center border border-border bg-background"
     >
       {OPTIONS.map(({ value, icon: Icon, labelKey }, index) => {
         const active = theme === value
@@ -57,17 +68,17 @@ export function ThemeToggle() {
                     ? "bg-accent text-accent-foreground"
                     : "text-muted-foreground hover:text-foreground"
                 )}
-                onClick={() => setTheme(value)}
+                onClick={(e) => setTheme(value, e.currentTarget)}
                 onKeyDown={(e) => {
                   // 方向键相对**当前聚焦**的选项移动，而不是相对当前选中项——
                   // 这是 radiogroup 的标准行为；按选中项算会导致
                   // "聚焦 A、按右键却跳到 C"这类错位。
                   if (e.key === "ArrowRight" || e.key === "ArrowDown") {
                     e.preventDefault()
-                    setTheme(OPTIONS[(index + 1) % OPTIONS.length].value)
+                    focusOption((index + 1) % OPTIONS.length)
                   } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
                     e.preventDefault()
-                    setTheme(OPTIONS[(index - 1 + OPTIONS.length) % OPTIONS.length].value)
+                    focusOption((index - 1 + OPTIONS.length) % OPTIONS.length)
                   }
                 }}
               >
@@ -79,6 +90,7 @@ export function ThemeToggle() {
           </Tooltip>
         )
       })}
+      <SelectionIndicator />
     </div>
   )
 }

@@ -86,6 +86,19 @@
   [data-indicator] > [data-slot="selection-indicator"] {
     visibility: visible;
   }
+  .theme-toggle[data-indicator] > [data-slot="selection-indicator"]::before {
+    background-color: var(--accent);
+  }
+  .theme-toggle[data-indicator] > [role="radio"] {
+    background-color: transparent;
+  }
+  .theme-toggle > [role="radio"] svg {
+    transition: transform 140ms cubic-bezier(.2, .76, .22, 1);
+  }
+  .theme-toggle > [role="radio"]:active svg {
+    transform: scale(.94);
+    transition: transform 90ms cubic-bezier(.2, 0, .4, 1);
+  }
   [data-indicator][data-slot="tabs-list"] > [data-slot="selection-indicator"]::before {
     background-color: var(--background);
   }
@@ -105,6 +118,57 @@
     /* Critically damped step response 1 − (1 + 8t) exp(−8t), no overshoot. */
     transition-timing-function: linear(0, .09, .264, .442, .594, .713, .801, .864,
       .908, .939, .96, .973, .983, .989, .993, .995, 1);
+  }
+}
+
+.theme-toggle > [role="radio"] {
+  transition: color 100ms ease-out;
+}
+.theme-toggle > [role="radio"][aria-checked="false"]:hover {
+  background-color: transparent;
+}
+@media (forced-colors: active) {
+  .theme-toggle > [aria-checked="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+
+@keyframes theme-reveal {
+  from { clip-path: circle(0px at var(--theme-origin)); }
+  to { clip-path: circle(var(--theme-radius) at var(--theme-origin)); }
+}
+
+:root[data-theme-transition] .theme-toggle {
+  view-transition-name: theme-toggle;
+}
+:root[data-theme-transition]::view-transition {
+  pointer-events: none;
+}
+:root[data-theme-transition]::view-transition-group(*) {
+  animation: none;
+}
+:root[data-theme-transition]::view-transition-group(theme-toggle) {
+  z-index: 1;
+}
+:root[data-theme-transition]::view-transition-old(*),
+:root[data-theme-transition]::view-transition-new(*) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+:root[data-theme-transition]::view-transition-old(theme-toggle) {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root[data-theme-transition]::view-transition-new(root) {
+    animation: theme-reveal 320ms cubic-bezier(.4, 0, .2, 1) 40ms both;
+  }
+  @media (width < 640px) {
+    :root[data-theme-transition]::view-transition-new(root) {
+      animation-duration: 270ms;
+      animation-delay: 30ms;
+    }
   }
 }
 
@@ -438,14 +502,10 @@
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
-    /* 亮字压暗底会显得更轻，需要多一点行距 */
     line-height: 1.55;
     text-rendering: optimizeLegibility;
   }
 
-  :root[data-theme="dark"] body {
-    line-height: 1.6;
-  }
 
   /* 焦点环必须始终可见——键盘可用性是一等要求，不随鼠标操作而隐藏 */
   :focus-visible {
