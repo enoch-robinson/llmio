@@ -220,6 +220,7 @@
     "provider_model_label": "提供商模型",
     "provider_model_placeholder": "输入或选择提供商模型",
     "provider_model_hint": "可直接输入，或在下拉列表中选择",
+    "provider_model_refresh": "刷新模型列表",
     "select_provider_first": "请选择提供商以加载模型列表",
     "capabilities": "模型能力",
     "tool_call": "工具调用",

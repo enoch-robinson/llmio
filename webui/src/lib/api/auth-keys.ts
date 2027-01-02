@@ -7,7 +7,7 @@ export interface AuthKey {
   DeletedAt?: string | null;
   Name: string;
   Key: string;
-  Status: boolean;
+  Status: boolean | null;
   IOLog: boolean;
   AllowAll: boolean;
   Models: string[] | null;

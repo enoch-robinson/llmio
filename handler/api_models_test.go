@@ -1,20 +1,50 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/atopos31/llmio/consts"
+	"github.com/atopos31/llmio/internal/testdb"
 	"github.com/atopos31/llmio/models"
+	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
 )
+
+func setupGuardedHandlerDB(t *testing.T, tables ...any) {
+	t.Helper()
+	testdb.Use(t, testdb.Guarded(t, defaultSQLite.dsn(t)), tables...)
+	t.Cleanup(func() { flushAsyncLogs(t) })
+}
 
 func setupModelsDB(t *testing.T) {
 	t.Helper()
 	setupHandlerDB(t, &models.Model{}, &models.ModelWithProvider{})
+	t.Cleanup(service.InvalidateModelRouteCache)
+}
+
+func setupProviderDB(t *testing.T) {
+	t.Helper()
+	setupHandlerDB(t, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{})
+	t.Cleanup(service.InvalidateModelRouteCache)
+}
+
+func setupGuardedModelsDB(t *testing.T) {
+	t.Helper()
+	setupGuardedHandlerDB(t, &models.Model{}, &models.ModelWithProvider{})
+	t.Cleanup(service.InvalidateModelRouteCache)
+}
+
+func setupGuardedProvidersDB(t *testing.T) {
+	t.Helper()
+	setupGuardedHandlerDB(t, &models.Provider{}, &models.Model{}, &models.ModelWithProvider{})
+	t.Cleanup(service.InvalidateModelRouteCache)
 }
 
 func TestModelProviderRecentStatus(t *testing.T) {
@@ -83,6 +113,59 @@ func writeModel(t *testing.T, id, body string, code int) string {
 	return w.Body.String()
 }
 
+func writeModelResponse(t *testing.T, method, id, body string) *httptest.ResponseRecorder {
+	path, handler, params := "/api/models", CreateModel, gin.Params(nil)
+	if method == "PUT" {
+		path, handler, params = path+"/"+id, UpdateModel, gin.Params{idParam(id)}
+	}
+	return callHandler(handler, jsonRequest(t, method, path, []byte(body)), params...)
+}
+
+func writeProviderResponse(t *testing.T, method, id, body string) *httptest.ResponseRecorder {
+	path, handler, params := "/api/providers", CreateProvider, gin.Params(nil)
+	if method == "PUT" {
+		path, handler, params = path+"/"+id, UpdateProvider, gin.Params{idParam(id)}
+	}
+	return callHandler(handler, jsonRequest(t, method, path, []byte(body)), params...)
+}
+
+func runConcurrentName(t *testing.T, workers int, attempt func(int) *httptest.ResponseRecorder) {
+	t.Helper()
+	var wg sync.WaitGroup
+	codes := make([]int, workers)
+	start := make(chan struct{})
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			w := attempt(i)
+			var env struct {
+				Code int `json:"code"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				codes[i] = -1
+				return
+			}
+			codes[i] = env.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	ok := 0
+	for _, code := range codes {
+		if code == 200 {
+			ok++
+		}
+		if code != 200 && code != 400 {
+			t.Fatalf("并发写入出现非预期状态码: %v", codes)
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("并发写入应仅一次成功: %v", codes)
+	}
+}
+
 // MaxRetry=0 / TimeOut=0 会让每个请求秒挂（见 service.BalanceChat），API 必须拒收。
 func TestCreateModelRejectsZeroLimits(t *testing.T) {
 	setupModelsDB(t)
@@ -113,11 +196,16 @@ func seedDiscoveryModel(t *testing.T, name string, discovery *models.ModelDiscov
 
 func loadModelDiscovery(t *testing.T, id uint) *models.ModelDiscovery {
 	t.Helper()
+	return loadModel(t, id).Discovery
+}
+
+func loadModel(t *testing.T, id uint) models.Model {
+	t.Helper()
 	var got models.Model
 	if err := models.DB.First(&got, id).Error; err != nil {
 		t.Fatal(err)
 	}
-	return got.Discovery
+	return got
 }
 
 func TestModelDiscoveryPersistence(t *testing.T) {
@@ -230,6 +318,65 @@ func TestModelDiscoveryDistinguishesUnknownFromExplicitFalseAndZero(t *testing.T
 		if !strings.Contains(response, want) {
 			t.Fatalf("显式值 %s 应出现在响应: %s", want, response)
 		}
+	}
+}
+
+func TestUpdateModelRemarkClearAndPreserve(t *testing.T) {
+	setupModelsDB(t)
+	insertFixture(t, &models.Model{Name: "m", Remark: "note", MaxRetry: 3, TimeOut: 60, Strategy: consts.BalancerDefault})
+	writeModel(t, "1", `{"name":"m","max_retry":3,"time_out":60}`, 200)
+	if got := loadModel(t, 1).Remark; got != "note" {
+		t.Fatalf("省略 remark 应保留原值，got=%q", got)
+	}
+	writeModel(t, "1", `{"name":"m","remark":"","max_retry":3,"time_out":60}`, 200)
+	if got := loadModel(t, 1).Remark; got != "" {
+		t.Fatalf("显式空串 remark 应清空，got=%q", got)
+	}
+	writeModel(t, "1", `{"name":"m","remark":"back","max_retry":3,"time_out":60,"discovery":{}}`, 200)
+	if got := loadModel(t, 1); got.Remark != "back" || got.Discovery == nil {
+		t.Fatalf("remark 应能重新写入且 discovery 保留，got=%+v", got)
+	}
+}
+
+func TestUpdateModelDuplicateName(t *testing.T) {
+	setupModelsDB(t)
+	seedDiscoveryModel(t, "a", nil)
+	seedDiscoveryModel(t, "b", nil)
+	writeModel(t, "2", `{"name":"a","remark":"x","max_retry":3,"time_out":60}`, 400)
+	if got := loadModel(t, 2); got.Name != "b" || got.Remark != "" {
+		t.Fatalf("重名更新应整体拒绝，got=%+v", got)
+	}
+	writeModel(t, "2", `{"name":"b","remark":"same","max_retry":3,"time_out":60}`, 200)
+	if got := loadModel(t, 2); got.Name != "b" || got.Remark != "same" {
+		t.Fatalf("自身不改名应允许，got=%+v", got)
+	}
+}
+
+func TestCreateModelConcurrentDuplicateName(t *testing.T) {
+	setupGuardedModelsDB(t)
+	runConcurrentName(t, 4, func(_ int) *httptest.ResponseRecorder {
+		return writeModelResponse(t, "POST", "", `{"name":"same","max_retry":3,"time_out":60}`)
+	})
+	var count int64
+	requireNoError(t, models.DB.Model(&models.Model{}).Where("name = ?", "same").Count(&count).Error)
+	if count != 1 {
+		t.Fatalf("并发创建同名模型应只落一条，got=%d", count)
+	}
+}
+
+func TestUpdateModelConcurrentRenameConflict(t *testing.T) {
+	setupGuardedModelsDB(t)
+	seedDiscoveryModel(t, "a", nil)
+	seedDiscoveryModel(t, "b", nil)
+	seedDiscoveryModel(t, "c", nil)
+	runConcurrentName(t, 2, func(i int) *httptest.ResponseRecorder {
+		id := []string{"2", "3"}[i]
+		return writeModelResponse(t, "PUT", id, `{"name":"target","max_retry":3,"time_out":60}`)
+	})
+	var dupes int64
+	requireNoError(t, models.DB.Model(&models.Model{}).Where("name = ?", "target").Count(&dupes).Error)
+	if dupes != 1 {
+		t.Fatalf("并发重命名应只成功一个，dupes=%d", dupes)
 	}
 }
 

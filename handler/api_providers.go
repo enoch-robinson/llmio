@@ -1,22 +1,26 @@
 package handler
 
 import (
+	"cmp"
+	"errors"
+
 	"github.com/atopos31/llmio/common"
 	"github.com/atopos31/llmio/consts"
 	"github.com/atopos31/llmio/internal/chatgpt"
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/providers"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
 type ProviderRequest struct {
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	Config       string `json:"config"`
-	Console      string `json:"console"`
-	Proxy        string `json:"proxy"`
-	ErrorMatcher string `json:"error_matcher"`
+	Name         string  `json:"name"`
+	Type         string  `json:"type"`
+	Config       string  `json:"config"`
+	Console      *string `json:"console"`
+	Proxy        *string `json:"proxy"`
+	ErrorMatcher *string `json:"error_matcher"`
 }
 
 type ProviderTemplate struct {
@@ -119,12 +123,13 @@ func (req ProviderRequest) provider() models.Provider {
 		Name:         req.Name,
 		Type:         req.Type,
 		Config:       req.Config,
-		Console:      req.Console,
-		Proxy:        req.Proxy,
-		ErrorMatcher: req.ErrorMatcher,
+		Console:      lo.FromPtr(req.Console),
+		Proxy:        lo.FromPtr(req.Proxy),
+		ErrorMatcher: lo.FromPtr(req.ErrorMatcher),
 	}
-
 }
+
+var errProviderProtected = errors.New("Use ChatGPT authorization")
 
 func CreateProvider(c *gin.Context) {
 	var req ProviderRequest
@@ -132,11 +137,17 @@ func CreateProvider(c *gin.Context) {
 		return
 	}
 	if req.Type == consts.StyleChatGPT {
-		common.BadRequest(c, "Use ChatGPT authorization")
+		common.BadRequest(c, errProviderProtected.Error())
 		return
 	}
-	if nameAvailable[models.Provider](c, req.Name, "Provider already exists") {
-		createRouteRecord(c, req.provider(), "provider")
+	provider := req.provider()
+	if saveRouteRecord(c, "Provider", "Provider already exists", func(tx *gorm.DB) error {
+		if err := checkRouteName[models.Provider](tx, provider.Name, 0); err != nil {
+			return err
+		}
+		return tx.Create(&provider).Error
+	}) {
+		common.Success(c, provider)
 	}
 }
 
@@ -146,15 +157,29 @@ func UpdateProvider(c *gin.Context) {
 	if !ok || !bindBody(c, &req) {
 		return
 	}
-	existing, ok := routeRecord[models.Provider](c, id, "Provider not found", "Database error: ")
-	if !ok {
-		return
+	if saveRouteRecord(c, "Provider", "Provider already exists", func(tx *gorm.DB) error {
+		var current models.Provider
+		if err := tx.First(&current, id).Error; err != nil {
+			return err
+		}
+		if req.Type == consts.StyleChatGPT || current.Type == consts.StyleChatGPT {
+			return errProviderProtected
+		}
+		if req.Name != "" && req.Name != current.Name {
+			if err := checkRouteName[models.Provider](tx, req.Name, id); err != nil {
+				return err
+			}
+		}
+		current.Name = cmp.Or(req.Name, current.Name)
+		current.Type = cmp.Or(req.Type, current.Type)
+		current.Config = cmp.Or(req.Config, current.Config)
+		current.Console = lo.FromPtrOr(req.Console, current.Console)
+		current.Proxy = lo.FromPtrOr(req.Proxy, current.Proxy)
+		current.ErrorMatcher = lo.FromPtrOr(req.ErrorMatcher, current.ErrorMatcher)
+		return tx.Model(&current).Select("name", "type", "config", "console", "proxy", "error_matcher").Updates(&current).Error
+	}) {
+		reloadRouteRecord[models.Provider](c, id, "provider")
 	}
-	if req.Type == consts.StyleChatGPT || existing.Type == consts.StyleChatGPT {
-		common.BadRequest(c, "Use ChatGPT authorization")
-		return
-	}
-	updateRouteRecord(c, id, req.provider(), "provider")
 }
 
 func DeleteProvider(c *gin.Context) {
@@ -180,11 +205,19 @@ func DeleteProvider(c *gin.Context) {
 		return
 	}
 	defer release()
-	result, err := gorm.G[models.Provider](models.DB).Where("id = ?", id).Delete(c.Request.Context())
-	if err == nil {
-		_, err = gorm.G[models.ModelWithProvider](models.DB).Where("provider_id = ?", id).Delete(c.Request.Context())
-	}
-	finishRouteDelete(c, result, err, "provider", "Provider not found")
+	var rows int64
+	err := models.DB.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		result := tx.Where("id = ?", id).Delete(&models.Provider{})
+		if result.Error != nil {
+			return result.Error
+		}
+		rows = result.RowsAffected
+		if rows == 0 {
+			return nil
+		}
+		return tx.Where("provider_id = ?", id).Delete(&models.ModelWithProvider{}).Error
+	})
+	finishRouteDelete(c, int(rows), err, "provider", "Provider not found")
 }
 
 func GetProviderTemplates(c *gin.Context) {

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"testing"
@@ -169,7 +171,41 @@ func TestGetRequestLogsUAFilter(t *testing.T) {
 		// 日志里的第 5 行 UA 本身是 "ua-1,ua-2"，不能被拆分后的取值命中
 		{name: "UA 多值取并集", query: "ua=ua-1,ua-2", want: []uint{1, 3}},
 		{name: "空 UA 等于没筛", query: "ua=", want: []uint{1, 2, 3, 4, 5}},
+		{name: "ua_exact 保留字面量逗号与空白", query: "ua_exact=ua-1%2Cua-2", want: []uint{5}},
+		{name: "ua_exact 多值逐个追加取并集", query: "ua_exact=ua-1%2Cua-2&ua_exact=ua-2", want: []uint{3, 5}},
+		{name: "ua_exact 不做 trim 也不拆分", query: "ua_exact=%20ua-1%20&ua_exact=ua-1", want: []uint{1}},
+		{name: "ua_exact 过滤空串", query: "ua_exact=&ua_exact=", want: []uint{1, 2, 3, 4, 5}},
+		{name: "ua_exact 优先于 ua", query: "ua=ua-2&ua_exact=ua-1", want: []uint{1}},
+		{name: "ua_exact 全为空时回退 ua", query: "ua=ua-2&ua_exact=&ua_exact=", want: []uint{3}},
 	})
+}
+
+func TestGetRequestLogsUAExactLiteral(t *testing.T) {
+	setupLogsHandlerDBWithMode(t, syntheticSQLite)
+	base := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	rows := []models.ChatLog{
+		{ID: 6, CreatedAt: base, Name: "literal", ProviderName: "p1", ProviderModel: "m", Status: "success", Style: "openai", UserAgent: "Mozilla/5.0 (X11), Foo"},
+		{ID: 7, CreatedAt: base.Add(time.Minute), Name: "padded", ProviderName: "p1", ProviderModel: "m", Status: "success", Style: "openai", UserAgent: "  UA with space  "},
+		{ID: 8, CreatedAt: base.Add(2 * time.Minute), Name: "plain", ProviderName: "p1", ProviderModel: "m", Status: "success", Style: "openai", UserAgent: "UA with space"},
+	}
+	requireNoError(t, models.DB.Create(&rows).Error)
+
+	for _, tc := range []logFilterCase{
+		{name: "字面量含逗号命中", query: "ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo"), want: []uint{6}},
+		{name: "前后空格保留不命中去空白版本", query: "ua_exact=" + url.QueryEscape("  UA with space  "), want: []uint{7}},
+		{name: "多选保留字面量与去空白版本", query: "ua_exact=" + url.QueryEscape("  UA with space  ") + "&ua_exact=" + url.QueryEscape("UA with space"), want: []uint{7, 8}},
+		{name: "字面量多选并集", query: "ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo") + "&ua_exact=" + url.QueryEscape("UA with space"), want: []uint{6, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := queryLogPage(t, tc.query)
+			ids := make([]uint, len(page.Rows))
+			for i, row := range page.Rows {
+				ids[i] = row.ID
+			}
+			slices.Sort(ids)
+			checkHandlerValue(t, "日志 ID", ids, tc.want)
+		})
+	}
 }
 
 func TestGetRequestLogsTimeWindow(t *testing.T) {
@@ -354,7 +390,8 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 		{name: "trace_id", query: "trace_id=t-live"},
 		{name: "session_id", query: "session_id=sess-live"},
 		{name: "id", query: "id=333"},
-		{name: "ua", query: "ua=ua-live"},
+		{name: "ua_live", query: "ua=ua-live"},
+		{name: "ua_exact", query: "ua_exact=ua-live"},
 	}
 	for _, tt := range matchOnlyInflight {
 		t.Run("命中在途/"+tt.name, func(t *testing.T) {
@@ -365,6 +402,7 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 	runLogFilters(t, []logFilterCase{
 		{name: "session_id 不匹配时在途被排除", query: "page=1&page_size=10&session_id=sess-1", want: []uint{1, 3}},
 		{name: "ua 不匹配时在途被排除", query: "page=1&page_size=10&ua=ua-1", want: []uint{1}},
+		{name: "ua_exact 不匹配时在途被排除", query: "page=1&page_size=10&ua_exact=ua-1", want: []uint{1}},
 		{name: "按 id 取单条不会错拿在途", query: "page=1&page_size=1&id=1", want: []uint{1}},
 		{name: "密钥不匹配时排除在途", query: "auth_key_id=1,2", want: []uint{1, 2, 3}},
 		{name: "状态不匹配时排除在途", query: "status=success", want: []uint{1, 4, 5}},
@@ -374,4 +412,15 @@ func TestGetRequestLogsInflightFilteredByAllConditions(t *testing.T) {
 		{name: "协议不匹配时排除在途", query: "style=anthropic", want: []uint{3}},
 		{name: "trace_id 不匹配时排除在途", query: "trace_id=a%2Cb", want: []uint{5}},
 	})
+}
+
+func TestGetRequestLogsPaginationQueryUsesRequestContext(t *testing.T) {
+	setupLogsHandlerDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c, w := handlerContext(jsonRequest(t, http.MethodGet, "/api/logs?page=1&page_size=20", nil).WithContext(ctx))
+	GetRequestLogs(c)
+	if w.Code == http.StatusOK {
+		t.Fatalf("取消的请求上下文不应让分页查询成功: HTTP %d body=%s", w.Code, w.Body)
+	}
 }

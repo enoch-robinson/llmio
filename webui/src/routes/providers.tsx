@@ -44,17 +44,18 @@ async function loadTemplates() {
     : [...templates, { type: CHATGPT_OAUTH_PROVIDER_TYPE, template: "" }]
 }
 
-function ConsoleLink({ url, mobile = false }: { url: string; mobile?: boolean }) {
+function ConsoleLink({ url, label, mobile = false }: { url: string; label: string; mobile?: boolean }) {
   return (
     <Button
       title={mobile ? undefined : url || undefined}
+      aria-label={label}
       variant="ghost"
       size="icon"
       disabled={!url}
       className={mobile ? "h-5 w-5" : undefined}
       onClick={() => window.open(url, "_blank")}
     >
-      <ExternalLink className={mobile ? "size-3.5" : "size-4"} opacity={url ? 1 : 0.5} />
+      <ExternalLink aria-hidden="true" className={mobile ? "size-3.5" : "size-4"} opacity={url ? 1 : 0.5} />
     </Button>
   )
 }
@@ -232,7 +233,7 @@ export default function ProvidersPage() {
                         <TableCell className="text-xs text-muted-foreground font-mono">
                           {getConfigBaseUrl(provider.Config) ?? t("table.not_set")}
                         </TableCell>
-                        <TableCell><ConsoleLink url={provider.Console} /></TableCell>
+                        <TableCell><ConsoleLink url={provider.Console} label={t("table.open_console")} /></TableCell>
                         <TableCell>{actions}</TableCell>
                       </TableRow>
                     ))}
@@ -246,7 +247,7 @@ export default function ProvidersPage() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-(--space-micro)">
                           <h3 className="font-semibold text-sm truncate">{provider.Name}</h3>
-                          <ConsoleLink url={provider.Console} mobile />
+                          <ConsoleLink url={provider.Console} label={t("table.open_console")} mobile />
                         </div>
                         <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                           <p>ID: {provider.ID}</p>

@@ -60,7 +60,7 @@ func GetRequestLogs(c *gin.Context) {
 		return
 	}
 
-	query := models.DB.Model(&models.ChatLog{})
+	query := models.DB.Model(&models.ChatLog{}).WithContext(c.Request.Context())
 
 	csv := func(column, raw string) []string {
 		values := splitCSV(raw)
@@ -74,7 +74,10 @@ func GetRequestLogs(c *gin.Context) {
 	names := csv("name", c.Query("name"))
 	statuses := csv("status", c.Query("status"))
 	styles := csv("style", c.Query("style"))
-	userAgents := csv("user_agent", c.Query("ua"))
+	userAgents := parseUserAgents(c)
+	if len(userAgents) > 0 {
+		query = query.Where("user_agent IN ?", userAgents)
+	}
 
 	// 密钥 id 走数字解析而不是当成字符串塞进 IN：列是整型，让 SQLite 逐个
 	// 做隐式转换虽然也判得对，但 "abc" 这种输入会静默变成"查不到"，

@@ -418,7 +418,7 @@ export default function AuthKeysPage() {
       lastUsed: <LastUsedValue value={item.LastUsedAt} />,
       toggle: (
         <Switch
-          checked={item.Status}
+          checked={item.Status ?? false}
           disabled={pending !== undefined}
           onCheckedChange={checked => handleToggleStatus(item.ID, checked)}
           aria-label={t("aria.toggle_status")}

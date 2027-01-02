@@ -1,6 +1,6 @@
 import { PageContainer, PageHeader, PageContent } from "@/components/page"
 import { ActionButton, RowActions } from "@/components/row-actions"
-import { useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -21,7 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAutoRefresh } from "@/hooks/use-auto-refresh"
 import { useResource } from "@/lib/use-resource"
-import { STATUS_VALUES, logDetailPath } from "@/lib/analytics"
+import { STATUS_VALUES, logDetailPath, uaQueryFields } from "@/lib/analytics"
 import { readAnalysisState } from "@/lib/analysis-navigation"
 import {
   cleanLogs,
@@ -72,34 +72,22 @@ function namedOption(value: string): FilterOption {
   return { value, label: value }
 }
 
+const optionLoaders = {
+  providerName: async () => (await getProviders()).map(p => namedOption(p.Name)),
+  requestName: async () => (await getModelOptions()).map(m => namedOption(m.Name)),
+  providerModel: async () => (await getObservedProviderModels()).map(namedOption),
+  authKey: async () => (await getAuthKeysList()).map(k => ({ value: String(k.id), label: k.name })),
+  style: async () => (await getProviderTemplates()).map(x => namedOption(x.type)),
+}
+
 function useLogOptions(enabled: boolean) {
-  const [options, setOptions] = useState<Partial<Record<LogsMultiKey, FilterOption[]>>>({})
-  useEffect(() => {
-    if (!enabled) return
-    let active = true
-    void Promise.allSettled([
-      getProviders(),
-      getModelOptions(),
-      getObservedProviderModels(),
-      getAuthKeysList(),
-      getProviderTemplates(),
-    ]).then(([providers, models, upstream, keys, templates]) => {
-      if (!active) return
-      const next: typeof options = {}
-      if (providers.status === "fulfilled") next.providerName = providers.value.map((p) => namedOption(p.Name))
-      if (models.status === "fulfilled") next.requestName = models.value.map((m) => namedOption(m.Name))
-      if (upstream.status === "fulfilled") next.providerModel = upstream.value.map(namedOption)
-      if (templates.status === "fulfilled") next.style = templates.value.map((x) => namedOption(x.type))
-      if (keys.status === "fulfilled") {
-        next.authKey = keys.value.map((k) => ({ value: String(k.id), label: k.name }))
-      }
-      setOptions((prev) => ({ ...prev, ...next }))
-    })
-    return () => {
-      active = false
-    }
-  }, [enabled])
-  return options
+  return {
+    providerName: useResource(enabled ? optionLoaders.providerName : undefined),
+    requestName: useResource(enabled ? optionLoaders.requestName : undefined),
+    providerModel: useResource(enabled ? optionLoaders.providerModel : undefined),
+    authKey: useResource(enabled ? optionLoaders.authKey : undefined),
+    style: useResource(enabled ? optionLoaders.style : undefined),
+  }
 }
 
 export default function LogsPage() {
@@ -189,7 +177,7 @@ export default function LogsPage() {
     return {
       from: String(analysis.range.from),
       to: String(analysis.range.to),
-      ua: f.ua.join(","),
+      ...uaQueryFields(f.ua),
       providerName: f.provider.join(","),
       providerModel: f.model.join(","),
       name: f.name.join(","),
@@ -219,7 +207,7 @@ export default function LogsPage() {
   )
   const load = useMemo(() => ({
     withSignal: async (signal: AbortSignal) => {
-      const result = await getLogs(page, pageSize, logsFilters)
+      const result = await getLogs(page, pageSize, logsFilters, signal)
       if (!signal.aborted) {
         setDetailLog(current => current && (result.data.find(log => log.ID === current.ID) ?? current))
       }
@@ -318,16 +306,23 @@ export default function LogsPage() {
    */
   const renderFilter = (field: LogsMultiKey, label: string) => {
     const selected = multiFilter[field]
+    const resource = field === "status" ? undefined : options[field]
     const choices = field === "status"
       ? STATUS_VALUES.map((value) => ({ value, label: t(`common:status.${value}`) }))
-      : options[field] ?? []
+      : resource?.data ?? []
     return (
       <MultiSelectFilter
         label={label}
         options={choices}
         selected={selected}
         onToggle={(value) => toggleMultiFilter(field, value)}
-        emptyText={t("filters.empty")}
+        emptyText={resource?.loading ? t("common:loading") : t("filters.empty")}
+        emptyState={resource?.error !== undefined ? (
+          <div className="space-y-1 p-2 text-xs">
+            <p role="alert" className="text-status-critical-ink">{t("filters.load_failed")}</p>
+            <Button type="button" size="sm" variant="outline" onClick={resource.retry}>{t("retry")}</Button>
+          </div>
+        ) : undefined}
         ariaLabel={
           selected.length > 0
             ? t("filters.active", { label, count: selected.length })

@@ -136,6 +136,8 @@ curl -X POST http://localhost:7070/api/providers \
 
 `config` 是 JSON 字符串，不是对象。
 
+更新提供商时，省略 `console`、`proxy` 或 `error_matcher` 会保留原值，传空字符串可清空。模型和提供商各自的名称在创建和改名时不得与同类未删除记录重名。
+
 ## 模型
 
 | 路径 | 方法 | 功能 |
@@ -173,7 +175,7 @@ curl -X POST http://localhost:7070/api/models \
 - `strategy` 为 `lottery` 或 `rotor`。
 - `prefer_direct` 省略时按开启处理。
 
-删除模型不会自动删除该模型下的关联。
+更新模型时，省略 `remark` 会保留原备注，传空字符串可清空。删除模型不会自动删除该模型下的关联。
 
 ## 模型与提供商的关联
 
@@ -267,9 +269,14 @@ curl -X POST http://localhost:7070/api/auth-keys \
   }'
 ```
 
-`expires_at` 使用 RFC3339，执行前把示例日期换成未来的到期时间。省略或为 `null` 表示永久有效。
+`expires_at` 使用 RFC3339，执行前把示例日期换成未来的到期时间。省略或传 `null` 表示不设到期时间，更新时会清除原有到期时间。
 
-建议显式提供 `status`、`allow_all`、`io_log`。`status` 省略时存为 NULL，鉴权查询只接受 `status=true` 的 Key，该 Key 将无法使用。`allow_all` 省略时按受限密钥鉴权；显式传 `false` 时必须提供非空 `models`。
+建议显式提供 `status`、`allow_all`、`io_log`：
+
+- `status`：创建时省略则默认停用（`false`），更新时省略则保留原状态。只有 `status=true` 的密钥才能通过鉴权。
+- `allow_all`：创建时省略则按受限密钥鉴权，更新时省略则保留原设置。显式传 `false` 时必须提供非空 `models`。
+- `models`：更新时省略或传 `null` 则保留原列表，传数组则替换原列表。要清空列表可传 `[]`，但不能同时传 `allow_all=false`。
+- `io_log`：创建或更新时省略均按 `false` 处理。
 
 创建响应中的 `data.Key` 是服务端生成的完整密钥。分页列表也会返回完整密钥，请按敏感信息处理。只需要选项时用 `GET /api/auth-keys/list`。全模型权限包含已发布的 ChatGPT 订阅模型，既有密钥也会生效。
 
@@ -305,6 +312,7 @@ curl -X POST http://localhost:7070/api/auth-keys \
 | `style` | 客户端协议，逗号分隔多值。 |
 | `auth_key_id` | AuthKey ID，逗号分隔多值。 |
 | `ua` | User-Agent，逗号分隔多值，精确匹配。 |
+| `ua_exact` | 日志与 `/api/metrics/stats` 均支持。每个参数表示一个完整的 User-Agent，保留逗号和首尾空格。多选时重复传参，忽略空串；存在非空值时优先于 `ua`。 |
 | `from` / `to` | 可分别指定，格式同 `/api/metrics/stats`，按 `created_at` 左闭右开筛选；不传则不限制时间。 |
 | `trace_id` | 精确匹配。 |
 | `session_id` | 精确匹配。 |

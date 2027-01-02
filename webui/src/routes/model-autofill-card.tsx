@@ -78,6 +78,7 @@ export function ModelAutofillCard() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const baselineSources = editor.editing?.sources.join(", ");
   const changed = editor.open && editor.editing !== policy;
+  const locked = editor.saving || writing;
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -92,7 +93,7 @@ export function ModelAutofillCard() {
   };
 
   const onSubmit = async (values: FormValues) => {
-    if (changed || writing) return;
+    if (changed || locked) return;
     // Disabling hides advanced fields. Do not submit or validate hidden drafts.
     const next = values.enabled ? { ...values, sources: parseSources(values.sources) } : { ...policy, enabled: false };
     // 已有旧配置里的未知值若不改 sources 就不强迫迁移；用户实际改过才拦住。
@@ -172,29 +173,30 @@ export function ModelAutofillCard() {
 
           <Form {...form}>
             <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-3">
-              {(["enabled", "overwrite", "allow_deprecated"] as const).map(name =>
-                (name === "enabled" || enabled) && (
-                  <FormField
-                    key={name}
-                    control={form.control}
-                    name={name}
-                    render={({ field }) => (
-                      <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
-                        <div className="flex min-w-0 items-center gap-1">
-                          <FormLabel>{t(`model_autofill.${name}`)}</FormLabel>
-                          <HelpPopover label={t("model_autofill.field_help_label", { field: t(`model_autofill.${name}`) })}>
-                            <p>{t(`model_autofill.${name}_help`)}</p>
-                          </HelpPopover>
-                        </div>
-                        <FormControl>
-                          <Switch checked={field.value} onCheckedChange={field.onChange} />
-                        </FormControl>
-                      </FormItem>
-                    )}
-                  />
-                )
-              )}
-              {enabled ? (
+              <fieldset disabled={locked} className="min-w-0 space-y-3">
+                {(["enabled", "overwrite", "allow_deprecated"] as const).map(name =>
+                  (name === "enabled" || enabled) && (
+                    <FormField
+                      key={name}
+                      control={form.control}
+                      name={name}
+                      render={({ field }) => (
+                        <FormItem className="inset-surface flex flex-row items-center justify-between gap-3 rounded-md border p-3">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <FormLabel>{t(`model_autofill.${name}`)}</FormLabel>
+                            <HelpPopover label={t("model_autofill.field_help_label", { field: t(`model_autofill.${name}`) })}>
+                              <p>{t(`model_autofill.${name}_help`)}</p>
+                            </HelpPopover>
+                          </div>
+                          <FormControl>
+                            <Switch checked={field.value} onCheckedChange={field.onChange} disabled={locked} />
+                          </FormControl>
+                        </FormItem>
+                      )}
+                    />
+                  )
+                )}
+                {enabled ? (
                   <FormField
                     control={form.control}
                     name="sources"
@@ -239,6 +241,7 @@ export function ModelAutofillCard() {
                                   variant="outline"
                                   size="sm"
                                   className="shrink-0"
+                                  disabled={locked}
                                   onClick={() =>
                                     field.onChange(defaultModelAutofillPolicy.sources.join(", "))
                                   }
@@ -255,13 +258,14 @@ export function ModelAutofillCard() {
                               })}
                             </p>
                           ) : null}
-                          <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                          <Collapsible open={advancedOpen} onOpenChange={(next) => { if (!locked) setAdvancedOpen(next); }}>
                             <CollapsibleTrigger asChild>
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="sm"
                                 className="justify-start px-0 text-xs"
+                                disabled={locked}
                               >
                                 {advancedOpen
                                   ? t("model_autofill.sources_advanced_hide")
@@ -275,6 +279,7 @@ export function ModelAutofillCard() {
                               <Input
                                 id="model-autofill-sources"
                                 aria-invalid={showUnsupported}
+                                disabled={locked}
                                 placeholder={defaultModelAutofillPolicy.sources.join(", ")}
                                 {...field}
                               />
@@ -284,14 +289,15 @@ export function ModelAutofillCard() {
                       );
                     }}
                   />
-              ) : null}
+                ) : null}
+              </fieldset>
 
               <DialogFooter>
                 {changed && <p role="alert" className="text-xs text-status-warning-ink">{t("common:config_changed")}</p>}
                 <Button type="button" variant="outline" onClick={editor.close}>
                   {t("common:actions.cancel")}
                 </Button>
-                <Button type="submit" disabled={changed || writing || editor.saving}>{t("common:actions.save")}</Button>
+                <Button type="submit" disabled={changed || locked}>{t("common:actions.save")}</Button>
               </DialogFooter>
             </form>
           </Form>

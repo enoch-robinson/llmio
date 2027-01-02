@@ -350,6 +350,29 @@ func TestAdaptChatStreamMixedParts(t *testing.T) {
 	requireEqual(t, strings.Count(got, `"refusal":"again"`), 1)
 }
 
+func TestAdaptChatStreamToolLimits(t *testing.T) {
+	setLimit(t, &maxStreamParts, 2)
+	for _, tc := range []struct {
+		name    string
+		items   []responseItem
+		indexes []*int
+	}{
+		{"calls", []responseItem{{}, {}, {}}, []*int{nil, nil, nil}},
+		{"aliases", []responseItem{{ID: "a", CallID: "b"}, {ID: "a", CallID: "b"}, {ID: "a", CallID: "c"}}, []*int{nil, nil, nil}},
+		{"indices", []responseItem{{ID: "a"}, {ID: "a"}, {ID: "a"}}, []*int{new(0), new(1), new(2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := adapter{mode: chatStream, conversion: &conversion{}}
+			for i := range tc.items {
+				err := a.updateTool(&tc.items[i], tc.indexes[i], false)
+				if i < 2 && err != nil || i == 2 && err != errEventTooLarge {
+					t.Fatalf("event %d: %v", i, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAdaptChatStreamPartLimit(t *testing.T) {
 	setLimit(t, &maxStreamParts, 1)
 	first := sse("response.output_text.delta", `{"item_id":"a","content_index":0,"delta":"A"}`)

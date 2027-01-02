@@ -7,6 +7,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,5 +101,29 @@ func TestGetAuthKeyCapturesDBBeforeSingleflight(t *testing.T) {
 	}
 	if got.Name != "db1-key" {
 		t.Fatalf("GetAuthKey returned %q, want key from db1", got.Name)
+	}
+}
+
+func TestGetAuthKeyInFlightLookupDoesNotPolluteNewGeneration(t *testing.T) {
+	db, _ := setupLoggedAuthDB(t)
+	const key = "fixture"
+	id := createTestAuthKey(t, db, "before", key)
+	InvalidateAuthKeyCache()
+	t.Cleanup(InvalidateAuthKeyCache)
+	var once sync.Once
+	err := db.Callback().Query().After("gorm:query").Register("invalidate_inflight", func(tx *gorm.DB) {
+		once.Do(func() {
+			if err := db.Model(&models.AuthKey{}).Where("id = ?", id).Update("status", false).Error; err != nil {
+				tx.AddError(err)
+				return
+			}
+			InvalidateAuthKeyCache()
+		})
+	})
+	requireNoError(t, err)
+	_, err = GetAuthKey(t.Context(), key)
+	requireNoError(t, err)
+	if _, err = GetAuthKey(t.Context(), key); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("disabled key lookup: %v", err)
 	}
 }

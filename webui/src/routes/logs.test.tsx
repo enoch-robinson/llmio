@@ -24,8 +24,6 @@ import { DEFAULT_UI_PREFS, withRefreshSec, writeUiPrefs } from "@/lib/prefs"
 
 vi.mock("@/lib/api", () => ({
   getLogs: vi.fn(),
-  // 筛选下拉的选项来源。它们走 allSettled，失败只影响可选范围，
-  // 但**不能**是 undefined——那样 setState 下去会让下拉自己崩掉。
   getProviders: vi.fn(),
   getModelOptions: vi.fn(),
   getObservedProviderModels: vi.fn(),
@@ -394,7 +392,7 @@ describe("日志页 · 有数据", () => {
 describe("日志页 · 多选筛选", () => {
   function expectFilters(filters: NonNullable<Parameters<typeof getLogs>[2]>) {
     return waitFor(() =>
-      expect(mocked.getLogs).toHaveBeenLastCalledWith(1, 20, expect.objectContaining(filters))
+      expect(mocked.getLogs).toHaveBeenLastCalledWith(1, 20, expect.objectContaining(filters), expect.any(AbortSignal))
     )
   }
 
@@ -430,6 +428,19 @@ describe("日志页 · 多选筛选", () => {
     await expectFilters({ name: undefined })
     // 一个维度都没筛，就不该摆出"清空筛选"
     expect(screen.queryByRole("button", { name: "清空筛选" })).not.toBeInTheDocument()
+  })
+
+  it("某个筛选项失败时可以单独重试，不影响日志与其他筛选项", async () => {
+    mocked.getObservedProviderModels.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(["remote-model"])
+    renderPage()
+    await screen.findByText("deepseek-chat")
+    await clickButton("模型")
+    expect(await screen.findByText("筛选选项加载失败")).toBeVisible()
+    expect(screen.queryByText("没有可选值")).toBeNull()
+    await clickButton("重试")
+    expect(await screen.findByRole("checkbox", { name: "remote-model" })).toBeVisible()
+    expect(mocked.getProviders).toHaveBeenCalledTimes(1)
+    expect(mocked.getLogs).toHaveBeenCalledTimes(1)
   })
 
   it("模型下拉按上游模型名筛，走 provider_model 参数", async () => {
@@ -585,7 +596,10 @@ describe("日志页 · 分析下钻", () => {
       name: "deepseek-chat",
       authKeyId: "7",
       status: "success,error",
-    })
+    }, expect.any(AbortSignal))
+    expect(mocked.getLogs.mock.calls[0][2]?.ua).toBe("curl/8.0,ua-2")
+    expect(mocked.getLogs.mock.calls[0][2]).not.toHaveProperty("ua_exact")
+    expect(mocked.getLogs.mock.calls[0][3]).toBeInstanceOf(AbortSignal)
     const echo = screen.getByTestId("location-echo")
     expect(echo.dataset.search).toBe("")
     expect(echo.dataset.search).not.toContain("scnet")
@@ -612,7 +626,7 @@ describe("日志页 · 分析下钻", () => {
 
     expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
     expect(mocked.getLogs).toHaveBeenLastCalledWith(
-      1, 20, expect.objectContaining({ status: "error" })
+      1, 20, expect.objectContaining({ status: "error" }), expect.any(AbortSignal)
     )
     const region = screen.getByRole("region", { name: "来自分析下钻" })
     expect(region).toHaveTextContent("状态: success")
@@ -657,6 +671,62 @@ describe("日志页 · 分析下钻", () => {
     expect(refreshed?.[2]).toMatchObject({ from: String(analysis.range.from) })
   })
 
+  it("未选择 User-Agent 时，分析下钻不发送任何 UA 筛选参数", async () => {
+    renderWithAnalysis(analysisState({ filter: { ...analysisState().filter, ua: [] } }))
+    await screen.findByText("deepseek-chat")
+    const filters = mocked.getLogs.mock.calls[0][2]
+    expect(filters).not.toHaveProperty("ua")
+    expect(filters).not.toHaveProperty("ua_exact")
+  })
+
+  it("passes analysis UA with literal comma and spaces as ua_exact without CSV", async () => {
+    mocked.getLogs.mockResolvedValue({ ...response(), total: 21, pages: 2 })
+    const analysis = analysisState({
+      filter: {
+        ...analysisState().filter,
+        ua: ["Mozilla/5.0 (X11), Foo", "  padded  ", "curl/8.0"],
+      },
+    })
+    renderWithAnalysis(analysis)
+
+    expect(await screen.findByText("deepseek-chat")).toBeInTheDocument()
+    const filters = mocked.getLogs.mock.calls[0][2]
+    expect(filters?.ua).toBeUndefined()
+    expect(filters?.ua_exact).toEqual(["Mozilla/5.0 (X11), Foo", "  padded  ", "curl/8.0"])
+    expect(screen.getByRole("region", { name: "来自分析下钻" }))
+      .toHaveTextContent(/Mozilla\/5\.0 \(X11\), Foo.*padded.*curl\/8\.0/)
+
+    await clickButton("下一页")
+    await waitFor(() => expect(mocked.getLogs.mock.calls.at(-1)?.[0]).toBe(2))
+    expect(mocked.getLogs.mock.calls.at(-1)?.[2]).toMatchObject({
+      ua_exact: ["Mozilla/5.0 (X11), Foo", "  padded  ", "curl/8.0"],
+    })
+    expect(mocked.getLogs.mock.calls.at(-1)?.[2]).not.toHaveProperty("ua")
+  })
+
+  it("forwards the request AbortSignal from getLogs and aborts the stale load", async () => {
+    const pending = new Map<AbortSignal, (value: LogsResponse) => void>()
+    mocked.getLogs.mockImplementation((_page, _size, _filters, signal) => {
+      if (!signal) throw new Error("missing signal")
+      return new Promise<LogsResponse>((resolve) => { pending.set(signal, resolve) })
+    })
+    renderWithAnalysis()
+    await waitFor(() => expect(pending.size).toBe(1))
+    const firstSignal = [...pending.keys()][0]
+    expect(firstSignal.aborted).toBe(false)
+
+    await clickButton("刷新")
+    await waitFor(() => expect(pending.size).toBe(2))
+    expect(firstSignal.aborted).toBe(true)
+    const latestSignal = [...pending.keys()][1]
+    expect(latestSignal.aborted).toBe(false)
+
+    await act(async () => {
+      pending.get(latestSignal)?.(response([log({ Name: "fresh-after-signal" })]))
+    })
+    expect(await screen.findByText("fresh-after-signal")).toBeInTheDocument()
+  })
+
   it("returns to analytics with the analysis state and exits the scoped range", async () => {
     const analysis = analysisState()
     const first = renderWithAnalysis(analysis)
@@ -678,6 +748,7 @@ describe("日志页 · 分析下钻", () => {
       const last = mocked.getLogs.mock.calls.at(-1)
       expect(last?.[2]).not.toHaveProperty("from")
       expect(last?.[2]).not.toHaveProperty("ua")
+      expect(last?.[2]).not.toHaveProperty("ua_exact")
     })
     await waitFor(() => {
       for (const fn of Object.values(optionRequests)) {

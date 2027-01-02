@@ -90,7 +90,7 @@ func loadLogConfig[T any](ctx context.Context, key, name string, value *T) (*T, 
 }
 
 func saveLogConfig(ctx context.Context, key string, value any) error {
-	return saveLogConfigTx(models.DB.WithContext(ctx), key, value)
+	return models.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return saveLogConfigTx(tx, key, value) })
 }
 
 func saveLogConfigTx(tx *gorm.DB, key string, value any) error {

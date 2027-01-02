@@ -792,10 +792,10 @@ function FieldLabel({ htmlFor, label, help }: { htmlFor: string; label: string; 
 
 const policyFields = {
   batch_rows: { id: "comp-batch-rows", text: "batch_rows", min: 1, max: 4096 },
-  batch_bytes: { id: "comp-batch-bytes", text: "batch_bytes", min: 1 },
-  quiesce_sec: { id: "comp-quiesce", text: "quiesce", min: 0 },
+  batch_bytes: { id: "comp-batch-bytes", text: "batch_bytes", min: 1, max: 1073741824 },
+  quiesce_sec: { id: "comp-quiesce", text: "quiesce", min: 0, max: 86400 },
   batch_interval_ms: { id: "comp-interval", text: "batch_interval", min: 0, max: 5000, step: 50 },
-  min_bytes: { id: "reclaim-min-bytes", text: "reclaim.min_bytes", min: 0 },
+  min_bytes: { id: "reclaim-min-bytes", text: "reclaim.min_bytes", min: 0, max: 1099511627776 },
   check_interval_sec: { id: "reclaim-check-sec", text: "reclaim.check_interval", min: 60, max: 86400, step: 60 },
 } as const
 
@@ -808,9 +808,18 @@ function policyForm<K extends PolicyField>(
 ) {
   return {
     fields: names.map(name => ({ name, value: policy[name] })),
-    submit(data: FormData, enabled: boolean) {
-      const values = Object.fromEntries(names.map(name => [name, Number(data.get(name)) || 0])) as Record<K, number>
-      return update({ enabled, ...values })
+    read(data: FormData) {
+      const values = { ...policy }
+      for (const name of names) {
+        const raw = String(data.get(name) ?? "").trim()
+        const value = Number(raw)
+        const { min, max } = policyFields[name]
+        if (!raw || !Number.isSafeInteger(value) || value < min || value > max) {
+          return { invalid: name } as const
+        }
+        values[name] = value
+      }
+      return { submit: (enabled: boolean) => update({ ...values, enabled }) } as const
     },
   }
 }
@@ -827,17 +836,26 @@ function PolicyDialog({ policy, onClose, onSaved }: {
   const [error, setError] = useState<string | null>(null)
   const reclaim = "min_bytes" in policy
   const prefix = reclaim ? "compression.reclaim" : "compression"
-  const { fields, submit } = reclaim
+  const { fields, read } = reclaim
     ? policyForm(policy, ["min_bytes", "check_interval_sec"], updateReclaimPolicy)
     : policyForm(policy, ["batch_rows", "batch_bytes", "quiesce_sec", "batch_interval_ms"], updateCompressionPolicy)
 
+  const [invalid, setInvalid] = useState<PolicyField>()
+
   async function save(form: HTMLFormElement) {
     if (saving) return
-    const data = new FormData(form)
+    const result = read(new FormData(form))
+    if (result.invalid) {
+      setError(null)
+      setInvalid(result.invalid)
+      form.querySelector<HTMLInputElement>("#" + policyFields[result.invalid].id)?.focus()
+      return
+    }
+    setInvalid(undefined)
     setSaving(true)
     setError(null)
     try {
-      await submit(data, enabled)
+      await result.submit(enabled)
       toast.success(t("toast.save_success"))
       onClose()
       await onSaved()
@@ -890,7 +908,16 @@ function PolicyDialog({ policy, onClose, onSaved }: {
                       label={t(`compression.${label}`)}
                       help={t(`compression.${text}_help`)}
                     />
-                    <Input {...input} type="number" name={name} defaultValue={value} />
+                    <Input {...input} type="number" name={name} defaultValue={value}
+                      aria-invalid={invalid === name || undefined}
+                      aria-describedby={invalid === name ? input.id + "-error" : undefined}
+                      onChange={() => { if (invalid === name) setInvalid(undefined) }}
+                    />
+                    {invalid === name && (
+                      <p id={input.id + "-error"} className="text-xs text-status-critical-ink">
+                        {t("compression.field_validation", { range: String(input.min) + "–" + input.max })}
+                      </p>
+                    )}
                     <p className="text-[11px] text-muted-foreground">{t(`compression.${text}_hint`)}</p>
                   </div>
                 )

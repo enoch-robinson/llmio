@@ -853,6 +853,34 @@ describe("系统配置页 · 数据库压缩", () => {
     expect(mocked.getCompression).toHaveBeenCalledTimes(2)
   })
 
+  it.each([
+    ["调整策略", "每批行数", "batch_rows", 1, 4096, ["", "0", "-1", "4097", "1.5", "abc"], mocked.updateCompressionPolicy],
+    ["调整策略", "每批字节数", "batch_bytes", 1, 1073741824, ["", "0", "-1", "1073741825", "1.5", "abc"], mocked.updateCompressionPolicy],
+    ["调整策略", "冷静期（秒）", "quiesce_sec", 0, 86400, ["", "-1", "86401", "1.5", "abc"], mocked.updateCompressionPolicy],
+    ["调整策略", "批间暂停（毫秒）", "batch_interval_ms", 0, 5000, ["", "-1", "5001", "1.5", "abc"], mocked.updateCompressionPolicy],
+    ["回收策略", "可回收空间门槛（字节）", "min_bytes", 0, 1099511627776, ["", "-1", "1099511627777", "1.5", "abc"], mocked.updateReclaimPolicy],
+    ["回收策略", "检查周期（秒）", "check_interval_sec", 60, 86400, ["", "59", "0", "86401", "1.5", "abc"], mocked.updateReclaimPolicy],
+  ] as const)("%s：%s 空值、非整数与越界行内报错并聚焦，合法值才提交", async (edit, label, key, min, max, invalids, update) => {
+    const { user, open } = await show()
+    const dialog = await open(edit)
+    const input = dialog.getByRole("spinbutton", { name: label })
+    const save = dialog.getByRole("button", { name: "保存" })
+    for (const value of invalids) {
+      fireEvent.change(input, { target: { value } })
+      await user.click(save)
+      const message = dialog.getByText(`请输入 ${min}–${max} 之间的整数`)
+      expect(input).toHaveAttribute("aria-invalid", "true")
+      expect(input).toHaveAttribute("aria-describedby", message.id)
+      expect(input).toHaveFocus()
+      expect(dialog.queryByRole("alert")).not.toBeInTheDocument()
+      expect(update).not.toHaveBeenCalled()
+    }
+    fireEvent.change(input, { target: { value: String(min) } })
+    expect(input).not.toHaveAttribute("aria-invalid")
+    await user.click(save)
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ [key]: min }))
+  })
+
   it.each([0, 200])("批间暂停 %i 毫秒时卡片只留自动策略摘要", async interval => {
     const { open } = await show({ policy: { ...compressionStatus().policy, batch_interval_ms: interval } })
     visible("自动迁移：未启用")
@@ -863,15 +891,19 @@ describe("系统配置页 · 数据库压缩", () => {
   })
 
   it.each([
-    ["调整策略", "批间暂停（毫秒）", "0–5000", "自动调整"],
-    ["回收策略", "检查周期（秒）", "60–86400", "3600"],
-  ])("%s 的 %s 帮助说明范围与越界或默认行为", async (edit, field, range, detail) => {
+    ["调整策略", "每批行数", "1–4096"],
+    ["调整策略", "每批字节数", "1–1073741824"],
+    ["调整策略", "冷静期（秒）", "0–86400"],
+    ["调整策略", "批间暂停（毫秒）", "0–5000"],
+    ["回收策略", "可回收空间门槛（字节）", "0–1099511627776"],
+    ["回收策略", "检查周期（秒）", "60–86400"],
+  ])("%s：%s 帮助说明范围与越界被拒绝，不自动调整", async (edit, field, range) => {
     const { user, open } = await show()
     const dialog = await open(edit)
     await user.hover(dialog.getByRole("button", { name: field }))
     const tip = await screen.findByRole("tooltip")
     expect(tip).toHaveTextContent(range)
-    expect(tip).toHaveTextContent(detail)
+    expect(tip).toHaveTextContent("不会自动调整")
   })
 
   // jsdom 把程序聚焦也算作 :focus-visible，只替换该选择器，避免影响 Radix 其他判断。

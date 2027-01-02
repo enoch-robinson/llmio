@@ -476,6 +476,31 @@ describe("供应商页 · 有数据", () => {
     expect(mocked.getProviders).toHaveBeenCalledTimes(1)
   })
 
+  it("控制台图标链接有可访问名称，地址为空时按钮禁用", async () => {
+    mocked.getProviders.mockResolvedValue([
+      provider(),
+      provider({ ID: 12, Name: "prov-b", Console: "" }),
+    ])
+    renderPage()
+    const list = await table()
+    await waitFor(() => expect(within(list).getAllByRole("button", { name: "打开控制台" })).toHaveLength(2))
+    const [enabled, disabled] = within(list).getAllByRole("button", { name: "打开控制台" })
+    expect(enabled).toBeEnabled()
+    expect(enabled).toHaveAccessibleName("打开控制台")
+    expect(disabled).toBeDisabled()
+    expect(screen.getAllByRole("button", { name: "打开控制台" })).toHaveLength(4)
+  })
+
+  it.each([
+    ["en-US", "Open console"],
+    ["zh-TW", "開啟控制台"],
+  ] as const)("控制台图标链接按当前语言命名（%s）", async (locale, name) => {
+    await i18n.changeLanguage(locale)
+    renderPage()
+    const list = await table()
+    expect(button(name, list)).toBeVisible()
+  })
+
   it("删除前说明关联影响，删除完成后按当前筛选条件刷新", async () => {
     const deletion = deferNextInAct(mocked.deleteProvider)
     const user = renderPage()

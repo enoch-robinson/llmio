@@ -33,6 +33,7 @@
     "failed": "清理失败。请检查连接并刷新日志，确认清理结果后再重试。"
   },
   "filters": {
+    "load_failed": "筛选选项加载失败",
     "request_name": "请求名",
     "provider_model": "模型",
     "project": "项目",

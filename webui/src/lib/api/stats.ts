@@ -164,6 +164,7 @@ export interface StatsQuery {
   name?: string;
   status?: string;
   ua?: string;
+  ua_exact?: string[];
   key_id?: string;
 }
 
@@ -177,7 +178,11 @@ export interface StatsQuery {
 export async function getStats(query: StatsQuery = {}, signal?: AbortSignal): Promise<StatsResult> {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
-    if (value !== undefined && value !== null && value !== "") params.append(key, value);
+    if (Array.isArray(value)) {
+      for (const item of value) params.append(key, item);
+    } else if (value !== undefined && value !== null && value !== "") {
+      params.append(key, value);
+    }
   }
   return apiRequest(withQuery("/metrics/stats", params), { signal });
 }

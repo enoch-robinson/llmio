@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { getAuthKeysList } from "@/lib/api";
@@ -174,4 +174,54 @@ it("关闭后返回的创建结果不会出现在新对话框或剪贴板", asyn
   await resolve(created);
   expect(button("创建模型与密钥")).toBeEnabled();
   expect(copyToClipboard).not.toHaveBeenCalled();
+});
+
+it.each<[string, (user: ReturnType<typeof userEvent.setup>) => Promise<void>]>([
+  ["取消", async (user) => {
+    expect(button("取消")).toBeDisabled();
+    await user.click(button("取消"));
+  }],
+  ["X", async () => {
+    expect(screen.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+  }],
+  ["Esc", async (user) => {
+    await user.keyboard("{Escape}");
+  }],
+  ["外部点击", async () => {
+    fireEvent.pointerDown(document.body);
+  }],
+])("创建模型密钥在途时拒绝%s关闭，也不回调 onOpenChange", async (_, close) => {
+  const onOpenChange = vi.fn();
+  const user = userEvent.setup();
+  const pending = deferNextInAct(vi.mocked(setupChatgpt));
+  render(<ChatgptQuickSetupDialog open status={status} onOpenChange={onOpenChange} />);
+  await screen.findByDisplayValue("ChatGPT-02");
+  await user.click(button("创建模型与密钥"));
+  expect(screen.getByRole("button", { name: /创建模型与密钥/ })).toBeDisabled();
+  expect(onOpenChange).not.toHaveBeenCalled();
+  await close(user);
+  expect(onOpenChange).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(screen.getByRole("button", { name: /创建模型与密钥/ })).toBeDisabled();
+  await pending.resolve(created);
+  expect(screen.getByText("创建成功")).toBeInTheDocument();
+  expect(screen.queryByText(created.key)).not.toBeInTheDocument();
+  await user.click(button("显示密钥"));
+  expect(screen.getByText(created.key)).toBeInTheDocument();
+});
+
+it("在途强制卸载后重开不显示旧密钥，也不复制", async () => {
+  const user = userEvent.setup();
+  const pending = deferNextInAct(vi.mocked(setupChatgpt));
+  const { rerender } = render(dialog(true));
+  await screen.findByDisplayValue("ChatGPT-02");
+  await user.click(button("创建模型与密钥"));
+  rerender(dialog(false));
+  rerender(dialog(true));
+  await screen.findByDisplayValue("ChatGPT-02");
+  await pending.resolve(created);
+  expect(screen.queryByText(created.key)).not.toBeInTheDocument();
+  expect(screen.queryByText("创建成功")).not.toBeInTheDocument();
+  expect(copyToClipboard).not.toHaveBeenCalled();
+  expect(button("创建模型与密钥")).toBeEnabled();
 });

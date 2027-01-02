@@ -227,6 +227,28 @@ describe("buildStatsQuery", () => {
     expect(q.key_id).toBe("3,0")
   })
 
+  it("UA 含逗号或前后空格时改用 ua_exact 保留字面值，其余维度仍用 CSV", () => {
+    const q = buildStatsQuery({
+      ...base,
+      filter: filter({
+        provider: ["p1", "p2"],
+        ua: ["Mozilla/5.0 (X11), Foo", "  padded  ", "curl/8"],
+      }),
+    })
+    expect(q.ua).toBeUndefined()
+    expect(q.ua_exact).toEqual(["Mozilla/5.0 (X11), Foo", "  padded  ", "curl/8"])
+    expect(q.provider).toBe("p1,p2")
+  })
+
+  it("UA 只有前后空格也走 ua_exact，无特殊字符继续用 ua CSV", () => {
+    expect(buildStatsQuery({ ...base, filter: filter({ ua: [" padded"] }) })).toStrictEqual({
+      from: "100", to: "200", ua_exact: [" padded"],
+    })
+    expect(buildStatsQuery({ ...base, filter: filter({ ua: ["curl/8.0", "ua-2"] }) })).toStrictEqual({
+      from: "100", to: "200", ua: "curl/8.0,ua-2",
+    })
+  })
+
   it("未选中的维度不出现在查询里", () => {
     const q = buildStatsQuery({ ...base, filter: filter({ status: ["error"] }) })
     expect(q).toStrictEqual({ from: "100", to: "200", status: "error" })

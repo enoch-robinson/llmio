@@ -220,6 +220,7 @@
     "provider_model_label": "Provider Model",
     "provider_model_placeholder": "Type or select a provider model",
     "provider_model_hint": "You can type directly or select from the dropdown",
+    "provider_model_refresh": "Refresh model list",
     "select_provider_first": "Select a provider to load the model list",
     "capabilities": "Model Capabilities",
     "tool_call": "Tool Call",

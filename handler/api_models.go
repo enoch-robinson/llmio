@@ -3,6 +3,7 @@ package handler
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,16 +17,17 @@ import (
 	"github.com/atopos31/llmio/models"
 	"github.com/atopos31/llmio/service"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
 type ModelRequest struct {
-	Name     string `json:"name"`
-	Remark   string `json:"remark"`
-	MaxRetry int    `json:"max_retry"`
-	TimeOut  int    `json:"time_out"`
-	Strategy string `json:"strategy"`
-	Breaker  bool   `json:"breaker"`
+	Name     string  `json:"name"`
+	Remark   *string `json:"remark"`
+	MaxRetry int     `json:"max_retry"`
+	TimeOut  int     `json:"time_out"`
+	Strategy string  `json:"strategy"`
+	Breaker  bool    `json:"breaker"`
 	// PreferDirect 优先匹配相同协议。指针是为了区分"没传"（nil，按开处理，老客户端
 	// 不改行为）与"明确关掉"（false）
 	PreferDirect *bool `json:"prefer_direct"`
@@ -263,18 +265,6 @@ func GetModelList(c *gin.Context) {
 	apiResult(c, list, err, prefix)
 }
 
-func nameAvailable[T any](c *gin.Context, name, duplicate string) bool {
-	count, err := gorm.G[T](models.DB).Where("name = ?", name).Count(c.Request.Context(), "id")
-	if apiFailed(c, err, "Database error: ") {
-		return false
-	}
-	if count > 0 {
-		common.BadRequest(c, duplicate)
-		return false
-	}
-	return true
-}
-
 func routeRecord[T any](c *gin.Context, id uint64, missing, prefix string) (T, bool) {
 	record, err := gorm.G[T](models.DB).Where("id = ?", id).First(c.Request.Context())
 	if err == gorm.ErrRecordNotFound {
@@ -282,22 +272,6 @@ func routeRecord[T any](c *gin.Context, id uint64, missing, prefix string) (T, b
 		return record, false
 	}
 	return record, !apiFailed(c, err, prefix)
-}
-
-func createRouteRecord[T any](c *gin.Context, record T, label string) {
-	err := gorm.G[T](models.DB).Create(c.Request.Context(), &record)
-	if !apiFailed(c, err, "Failed to create "+label+": ") {
-		service.InvalidateModelRouteCache()
-		common.Success(c, record)
-	}
-}
-
-func updateRouteRecord[T any](c *gin.Context, id uint64, changes T, label string) {
-	_, err := gorm.G[T](models.DB).Where("id = ?", id).Updates(c.Request.Context(), changes)
-	if !apiFailed(c, err, "Failed to update "+label+": ") {
-		service.InvalidateModelRouteCache()
-		reloadRouteRecord[T](c, id, label)
-	}
 }
 
 func reloadRouteRecord[T any](c *gin.Context, id uint64, label string) {
@@ -317,7 +291,7 @@ func finishRouteDelete(c *gin.Context, rows int, err error, label, missing strin
 	common.Success(c, nil)
 }
 
-func bindModel(c *gin.Context) *models.Model {
+func bindModelRequest(c *gin.Context) *ModelRequest {
 	var req ModelRequest
 	if !bindBody(c, &req) {
 		return nil
@@ -330,9 +304,13 @@ func bindModel(c *gin.Context) *models.Model {
 		common.BadRequest(c, err.Error())
 		return nil
 	}
-	return &models.Model{
+	return &req
+}
+
+func (req ModelRequest) model() models.Model {
+	return models.Model{
 		Name:         req.Name,
-		Remark:       req.Remark,
+		Remark:       lo.FromPtr(req.Remark),
 		MaxRetry:     req.MaxRetry,
 		TimeOut:      req.TimeOut,
 		Strategy:     cmp.Or(req.Strategy, consts.BalancerDefault),
@@ -342,17 +320,60 @@ func bindModel(c *gin.Context) *models.Model {
 	}
 }
 
+var errDuplicateName = errors.New("duplicate name")
+
+func checkRouteName[T any](tx *gorm.DB, name string, excludeID uint64) error {
+	query := tx.Model(new(T)).Where("name = ?", name)
+	if excludeID != 0 {
+		query = query.Where("id <> ?", excludeID)
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return errDuplicateName
+	}
+	return nil
+}
+
+func saveRouteRecord(c *gin.Context, label, duplicate string, write func(*gorm.DB) error) bool {
+	err := models.DB.WithContext(c.Request.Context()).Transaction(write)
+	switch {
+	case err == nil:
+		service.InvalidateModelRouteCache()
+		return true
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		common.NotFound(c, label+" not found")
+	case errors.Is(err, errDuplicateName):
+		common.BadRequest(c, duplicate)
+	case errors.Is(err, errProviderProtected):
+		common.BadRequest(c, errProviderProtected.Error())
+	default:
+		common.InternalServerError(c, "Failed to save "+strings.ToLower(label)+": "+err.Error())
+	}
+	return false
+}
+
 func CreateModel(c *gin.Context) {
-	model := bindModel(c)
-	if model == nil || !nameAvailable[models.Model](c, model.Name, fmt.Sprintf("Model: %s already exists", model.Name)) {
+	req := bindModelRequest(c)
+	if req == nil {
 		return
 	}
-	order, err := service.NextModelDisplayOrder(models.DB)
-	if apiFailed(c, err, "Failed to query model order: ") {
-		return
+	model := req.model()
+	if saveRouteRecord(c, "Model", fmt.Sprintf("Model: %s already exists", model.Name), func(tx *gorm.DB) error {
+		if err := checkRouteName[models.Model](tx, model.Name, 0); err != nil {
+			return err
+		}
+		order, err := service.NextModelDisplayOrder(tx)
+		if err != nil {
+			return err
+		}
+		model.DisplayOrder = order
+		return tx.Create(&model).Error
+	}) {
+		common.Success(c, model)
 	}
-	model.DisplayOrder = order
-	createRouteRecord(c, *model, "model")
 }
 
 func UpdateModel(c *gin.Context) {
@@ -360,14 +381,34 @@ func UpdateModel(c *gin.Context) {
 	if !ok {
 		return
 	}
-	updates := bindModel(c)
-	if updates == nil {
+	req := bindModelRequest(c)
+	if req == nil {
 		return
 	}
-	if _, ok := routeRecord[models.Model](c, id, "Model not found", "Database error: "); !ok {
-		return
+	updates := req.model()
+	if saveRouteRecord(c, "Model", fmt.Sprintf("Model: %s already exists", req.Name), func(tx *gorm.DB) error {
+		var current models.Model
+		if err := tx.First(&current, id).Error; err != nil {
+			return err
+		}
+		if updates.Name != "" && updates.Name != current.Name {
+			if err := checkRouteName[models.Model](tx, updates.Name, id); err != nil {
+				return err
+			}
+		}
+		updates.Name = cmp.Or(updates.Name, current.Name)
+		updates.Remark = lo.FromPtrOr(req.Remark, current.Remark)
+		fields := []string{"name", "remark", "max_retry", "time_out", "strategy", "breaker"}
+		if updates.PreferDirect != nil {
+			fields = append(fields, "prefer_direct")
+		}
+		if updates.Discovery != nil {
+			fields = append(fields, "discovery")
+		}
+		return tx.Model(&current).Select(fields).Updates(&updates).Error
+	}) {
+		reloadRouteRecord[models.Model](c, id, "model")
 	}
-	updateRouteRecord(c, id, *updates, "model")
 }
 
 func UpdateModelOrder(c *gin.Context) {

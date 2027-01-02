@@ -3,7 +3,6 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -40,23 +39,17 @@ const (
 )
 
 func SaveConfigValue(ctx context.Context, key, value string) error {
-	return SaveConfigValueTx(DB.WithContext(ctx), key, value)
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return SaveConfigValueTx(tx, key, value) })
 }
 
 // SaveConfigValueTx 让批次水位与数据在同一个事务内提交。
 func SaveConfigValueTx(tx *gorm.DB, key, value string) error {
 	db := tx.Session(&gorm.Session{NewDB: true})
-	var row Config
-	err := db.Where("key = ?", key).First(&row).Error
-	switch {
-	case err == nil:
-		row.Value = value
-		return db.Save(&row).Error
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		return db.Create(&Config{Key: key, Value: value}).Error
-	default:
-		return err
+	result := db.Model(&Config{}).Where("key = ?", key).Update("value", value)
+	if result.Error != nil || result.RowsAffected != 0 {
+		return result.Error
 	}
+	return db.Create(&Config{Key: key, Value: value}).Error
 }
 
 // EnsureConfigIfMissing 只填缺失的默认配置。Key 没有唯一约束，检查与插入须在同一条 SQL 内完成。
