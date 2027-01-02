@@ -42,6 +42,16 @@ it("splits cached input out of the prompt exactly once", () => {
   expect(tooltip).toHaveTextContent("trend.input60trend.cached40trend.output20")
 })
 
+it.each([["USD", "$0.0200"], ["CNY", "¥0.0000"], ["JPY", "4.0000 JPY"]])(
+  "plots only %s in a mixed bucket, never the legacy sum",
+  (currency, amount) => {
+    const data = [{ ...point, cost: 4.02, costByCurrency: { USD: 0.02, JPY: 4 } }]
+    const { tooltip } = hoverFirstBucket(<CostTrendChart data={data} currency={currency} byCurrency />)
+    expect(tooltip).toHaveTextContent(`14:05cost${amount}`)
+    expect(data[0].cost).toBe(4.02)
+  }
+)
+
 it("keeps the raw cost series name, currency and four decimal places without a legend", () => {
   const { tooltip, legend } = hoverFirstBucket(<CostTrendChart data={[point]} currency="USD" />)
   expect(legend).toBeNull()

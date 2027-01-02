@@ -206,6 +206,13 @@ export const VIEWS = [
 ] as const
 export type AnalyticsView = (typeof VIEWS)[number]
 
+export function costTotals(kpi: StatsResult["kpi"]): [string, number][] {
+  const costs = kpi.costByCurrency
+  if (costs) return Object.keys(costs).sort().map((currency) => [currency, costs[currency]])
+  if (kpi.mixedCurrency || kpi.unassignedCostCount || (!kpi.currency && kpi.cost !== 0)) return []
+  return [[kpi.currency, kpi.cost]]
+}
+
 /** 下钻维度的界面顺序。 */
 export const DIMENSIONS = ["model", "provider", "key", "name", "ua"] as const satisfies readonly (keyof AnalyticsFilter)[]
 export type DimensionKey = (typeof DIMENSIONS)[number]

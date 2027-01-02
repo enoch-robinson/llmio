@@ -354,7 +354,26 @@ describe("分析页 · 有数据", () => {
     expect(note).not.toHaveTextContent("0.0%")
   })
 
-  it("混币时隐藏成本趋势图与金额，改为不可合计提示", async () => {
+  it("成本按币种汇总，切换趋势不重新筛选请求", async () => {
+    mocked.getStats.mockResolvedValue(fixture({
+      kpi: { mixedCurrency: true, costByCurrency: { USD: 0.04, CNY: 0.08 } },
+      trend: fixture().trend.map((p, i) => ({ ...p, costByCurrency: { [i ? "USD" : "CNY"]: p.cost } })),
+    }))
+    renderPage()
+
+    expect(await screen.findByText("成本趋势")).toBeInTheDocument()
+    expect(screen.getByText("¥0.0800")).toBeInTheDocument()
+    expect(screen.getByText("$0.0400")).toBeInTheDocument()
+    expect(screen.queryByText(/\$0\.1200|不可合计/)).not.toBeInTheDocument()
+    const requests = mocked.getStats.mock.calls.length
+    await user.click(radio("成本趋势币种", "USD"))
+    expect(radio("成本趋势币种", "USD")).toBeChecked()
+    expect(screen.getByText("$0.0400")).toHaveAttribute("aria-current", "true")
+    expect(screen.getByText(/共 10 次，成功 9/)).toBeInTheDocument()
+    expect(mocked.getStats).toHaveBeenCalledTimes(requests)
+  })
+
+  it("旧服务缺少分币种数据时不显示混币合计", async () => {
     mocked.getStats.mockResolvedValue(fixture({ kpi: { mixedCurrency: true } }))
     renderPage()
 
@@ -363,9 +382,7 @@ describe("分析页 · 有数据", () => {
     expect(screen.queryByText("成本趋势")).not.toBeInTheDocument()
     expect(screen.queryByText(/按请求时的价格快照累计/)).not.toBeInTheDocument()
     expect(screen.queryByText(/\$0\.1200/)).not.toBeInTheDocument()
-    expect(
-      screen.getByText("成本包含多个币种，不可合计；请筛选为单一币种后查看")
-    ).toBeInTheDocument()
+    expect(screen.getByText(/未提供分币种成本/)).toBeInTheDocument()
   })
 
   it("截断时明确告知数字可能不完整", async () => {

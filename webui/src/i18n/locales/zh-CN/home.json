@@ -32,13 +32,16 @@
     "first_chunk_p50": "首包 P50",
     "cost": "成本",
     "cost_hint": "按请求时的价格快照累计",
-    "cost_mixed": "成本包含多个币种，不可合计；请筛选为单一币种后查看"
+    "cost_more": "另有 {{count}} 种币种",
+    "cost_unavailable": "当前服务未提供分币种成本。",
+    "cost_unassigned": "有 {{count}} 条请求缺少币种，费用未计入。"
   },
   "trend": {
     "title": "趋势",
     "requests": "请求趋势",
     "tokens": "Token 消耗趋势",
     "cost": "成本趋势",
+    "cost_currency": "成本趋势币种",
     "success": "成功",
     "error": "失败",
     "running": "在途",

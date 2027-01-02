@@ -365,7 +365,70 @@ describe("总览页 · 有数据", () => {
     expect(await screen.findByText(/统计可能不完整/)).toBeInTheDocument()
   })
 
-  it("混币时隐藏成本金额与成本趋势，并提示不可合计", async () => {
+  it("混币时直接展示各币种的成本和趋势，不展示兼容字段中的合计", async () => {
+    const costByCurrency = { USD: 0.02, CNY: 0.1 }
+    mocked.getStats.mockResolvedValue(stats({
+      kpi: { mixedCurrency: true, costByCurrency },
+      trend: stats().trend.map((p) => ({ ...p, costByCurrency })),
+    }))
+    renderPage()
+
+    expect(await screen.findByText("成本趋势")).toBeInTheDocument()
+    expect(screen.getByText("¥0.1000")).toBeInTheDocument()
+    expect(screen.getByText("$0.0200")).toBeInTheDocument()
+    expect(screen.queryByText(/¥0\.1200|不可合计/)).not.toBeInTheDocument()
+    expect(screen.getByRole("radio", { name: "CNY" })).toBeChecked()
+  })
+
+  it("刷新保留选中币种，切换时间后只在当前币种不可用时回退", async () => {
+    const mixed = (costByCurrency: Record<string, number>) => stats({
+      kpi: { mixedCurrency: true, costByCurrency },
+      trend: stats().trend.map((p) => ({ ...p, costByCurrency })),
+    })
+    mocked.getStats.mockResolvedValueOnce(mixed({ CNY: 1, USD: 2 }))
+      .mockResolvedValueOnce(mixed({ USD: 3, CNY: 1 }))
+      .mockResolvedValueOnce(mixed({ JPY: 4, EUR: 1 }))
+    renderPage()
+    await user.click(await screen.findByRole("radio", { name: "USD" }))
+    await user.click(screen.getByRole("button", { name: "刷新概览" }))
+    expect(await screen.findByText("$3.0000")).toBeVisible()
+    expect(screen.getByRole("radio", { name: "USD" })).toBeChecked()
+    await user.click(rangeButton("近 7 天"))
+    expect(await screen.findByRole("radio", { name: "EUR" })).toBeChecked()
+  })
+
+  it("四种币种可展开完整金额并从下拉菜单切换趋势", async () => {
+    const costByCurrency = { CNY: 1, EUR: 2, JPY: 0, USD: 3 }
+    mocked.getStats.mockResolvedValue(stats({
+      kpi: { mixedCurrency: true, costByCurrency },
+      trend: stats().trend.map((p) => ({ ...p, costByCurrency })),
+    }))
+    renderPage()
+    await user.click(await screen.findByRole("button", { name: "另有 2 种币种" }))
+    expect(screen.getByText("0.0000 JPY")).toBeVisible()
+    expect(screen.getByText("$3.0000")).toBeVisible()
+    const picker = screen.getByRole("combobox", { name: "成本趋势币种" })
+    await user.click(picker)
+    await user.click(await screen.findByRole("option", { name: "USD" }))
+    expect(picker).toHaveTextContent("USD")
+    expect(screen.getByText(/按请求时的价格快照累计 · \$3\.0000/)).toBeVisible()
+  })
+
+  it("缺少币种的费用不混入已知币种，仍可查看已知币种趋势", async () => {
+    const costByCurrency = { CNY: 0.05 }
+    mocked.getStats.mockResolvedValue(stats({
+      kpi: { mixedCurrency: true, costByCurrency, unassignedCostCount: 1 },
+      trend: stats().trend.map((p) => ({ ...p, costByCurrency })),
+    }))
+    renderPage()
+    expect(await screen.findByText("成本趋势")).toBeVisible()
+    expect(screen.getByText("¥0.0500")).toBeVisible()
+    expect(screen.getByText(/1 条请求缺少币种/)).toBeVisible()
+    expect(screen.queryByText("¥0.1200")).not.toBeInTheDocument()
+    expect(screen.queryByRole("radiogroup", { name: "成本趋势币种" })).not.toBeInTheDocument()
+  })
+
+  it("旧服务未提供分币种数据时不显示混币合计", async () => {
     mocked.getStats.mockResolvedValue(stats({ kpi: { mixedCurrency: true } }))
     renderPage()
 
@@ -373,7 +436,7 @@ describe("总览页 · 有数据", () => {
     expect(screen.queryByText("成本趋势")).not.toBeInTheDocument()
     expect(screen.queryByText("成本")).not.toBeInTheDocument()
     expect(screen.queryByText("¥0.1200")).not.toBeInTheDocument()
-    expect(screen.getByText(/不可合计/)).toBeInTheDocument()
+    expect(screen.getByText(/未提供分币种成本/)).toBeInTheDocument()
   })
 
   it.each([

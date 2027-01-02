@@ -4,7 +4,8 @@ import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
 import { AlertTriangle, ArrowUpRight, RefreshCw } from "lucide-react"
 
-import { CostTrendChart, FirstChunkHistogram, RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
+import { CostSummary, CostTrendPanel } from "@/components/charts/CostTrendPanel"
+import { FirstChunkHistogram, RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
 import { LogDetailSheet } from "@/components/log-detail-sheet"
 import { RefreshSelect } from "@/components/refresh-select"
 import { StatusMark } from "@/components/status-mark"
@@ -17,11 +18,10 @@ import { useAutoRefresh } from "@/hooks/use-auto-refresh"
 import { useResource } from "@/lib/use-resource"
 import { HomeEmpty } from "@/routes/home/HomeEmpty"
 import { getStats, type StatsResult } from "@/lib/api"
-import { buildStatsQuery, EMPTY_FILTER, presetRange, statsRowNames } from "@/lib/analytics"
+import { buildStatsQuery, costTotals, EMPTY_FILTER, presetRange, statsRowNames } from "@/lib/analytics"
 import {
   compactNumber,
   formatClockSeconds,
-  formatCost,
   formatDateTime,
   formatNumber,
   formatPercent,
@@ -188,16 +188,7 @@ export default function Home() {
           <div className="space-y-3">
             <KpiRow stats={stats} />
 
-            {stats.kpi.mixedCurrency && (
-              <div className="inset-surface flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-sm">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
-                <span className="text-status-warning-ink">{t("home:kpi.cost_mixed")}</span>
-              </div>
-            )}
-
-            {/* 趋势拆成三张单轴图。原实现把请求数与 Token 放一张图用双轴，
-                那会凭空造出数据里没有的相关性（规范里的头号禁项）。成本同样
-                独立成图——它又是一个量级。混币时成本不可合计，整张图隐藏。 */}
+            {/* 请求数、Token 和成本分别用单轴图，避免双轴暗示相关性。 */}
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
               <Panel title={t("home:trend.requests")}>
                 <RequestTrendChart data={stats.trend} />
@@ -205,15 +196,7 @@ export default function Home() {
               <Panel title={t("home:trend.tokens")}>
                 <TokenTrendChart data={stats.trend} />
               </Panel>
-              {!stats.kpi.mixedCurrency && (
-                <Panel
-                  className="xl:col-span-2 2xl:col-span-1"
-                  title={t("home:trend.cost")}
-                >
-                  <CostTrendChart data={stats.trend} currency={stats.kpi.currency} />
-                  <p className="mt-1 text-center text-xs text-muted-foreground">{t("home:kpi.cost_hint")}</p>
-                </Panel>
-              )}
+              <CostTrendPanel stats={stats} className="xl:col-span-2 2xl:col-span-1" />
             </div>
 
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
@@ -267,7 +250,8 @@ function KpiRow({ stats }: { stats: StatsResult }) {
   // 延迟与吞吐只在成功请求上统计；没有成功样本时不写成 0s / 0.0。
   const hasSuccess = k.success > 0
   const prompt = formatNumber(k.promptTokens)
-  const metric = (label: string, value: string, hint?: string) => (
+  const costs = costTotals(k)
+  const metric = (label: string, value: React.ReactNode, hint?: string) => (
     <Card className="min-w-0">
       <CardContent className="[overflow-wrap:anywhere]">
         <div className="text-xs text-muted-foreground">{label}</div>
@@ -292,7 +276,7 @@ function KpiRow({ stats }: { stats: StatsResult }) {
       {metric(t("kpi.retries"), formatNumber(k.totalRetries), t("kpi.retries_hint", { avg: k.avgRetries.toFixed(2) }))}
       {metric(t("kpi.avg_tps"), hasSuccess ? stats.latency.tps.avg.toFixed(1) : DASH)}
       {metric(t("kpi.first_chunk_p50"), hasSuccess ? formatSeconds(stats.latency.firstChunk.p50) : DASH)}
-      {!k.mixedCurrency && metric(t("kpi.cost"), formatCost(k.cost, k.currency), t("kpi.cost_hint"))}
+      {costs.length > 0 && metric(t("kpi.cost"), <CostSummary costs={costs} compact />, t("kpi.cost_hint"))}
     </div>
   )
 }

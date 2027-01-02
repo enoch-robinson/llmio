@@ -7,7 +7,8 @@ import { toast } from "sonner"
 
 import { AgentSnapshot } from "@/components/agent-snapshot"
 import { SnapshotHistory } from "@/components/snapshot-history"
-import { CostTrendChart, RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
+import { CostTrendPanel } from "@/components/charts/CostTrendPanel"
+import { RequestTrendChart, TokenTrendChart } from "@/components/charts/trend-charts"
 import { Panel } from "@/components/panel"
 import { EmptyState, ErrorState } from "@/components/state-views"
 import { Button } from "@/components/ui/button"
@@ -59,7 +60,7 @@ import {
   type StatsResult,
 } from "@/lib/api"
 import { buildAgentSnapshot } from "@/lib/agent-snapshot"
-import { compactNumber, formatCost, formatNumber, formatPercent } from "@/lib/format"
+import { compactNumber, formatNumber, formatPercent } from "@/lib/format"
 import { useResource } from "@/lib/use-resource"
 import { getChatgptStatus } from "@/routes/providers/chatgpt-api"
 
@@ -642,22 +643,7 @@ function TrendView({ stats }: { stats: StatsResult }) {
         <TokenTrendChart data={stats.trend} />
       </Panel>
 
-      {/* 点下钻任一分组名后本视图随同一筛选重取——成本趋势因此天然支持
-          按模型/提供商/Key/请求名/UA 切片，不需要给每个分组单独开趋势接口。
-          混币时各币种金额不可相加，cost 只是占位值：隐藏图表与合计，只留提示 */}
-      {k.mixedCurrency ? (
-        <div className="inset-surface flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/5 p-3 text-sm">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning-ink" aria-hidden="true" />
-          <span className="text-status-warning-ink">{t("trend.cost_mixed")}</span>
-        </div>
-      ) : (
-        <Panel
-          title={t("trend.cost")}
-          note={`${t("trend.cost_note")} · ${formatCost(k.cost, k.currency)}`}
-        >
-          <CostTrendChart data={stats.trend} currency={k.currency} />
-        </Panel>
-      )}
+      <CostTrendPanel stats={stats} note={t("trend.cost_note")} />
     </>
   )
 }

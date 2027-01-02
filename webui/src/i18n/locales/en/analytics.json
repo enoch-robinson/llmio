@@ -61,9 +61,7 @@
     "requests_note": "{{total}} total · {{success}} succeeded · {{error}} failed · {{running}} in flight",
     "tokens": "Token trend",
     "tokens_note": "{{prompt}} input · {{completion}} output, {{cached}} of the input served from cache",
-    "cost": "Cost trend",
-    "cost_note": "Accumulated from price snapshots taken at request time",
-    "cost_mixed": "Costs span multiple currencies and cannot be summed; filter to a single currency to view them"
+    "cost_note": "Accumulated from price snapshots taken at request time"
   },
   "breakdown": {
     "dimension_label": "Breakdown dimension",

@@ -239,26 +239,29 @@ type KPI struct {
 	Cost             float64 `json:"cost"`
 	Currency         string  `json:"currency"`
 	// 混币时 Currency 为首个非空币种，Cost 为未换算的数值和，展示和导出须忽略该成本。
-	MixedCurrency bool  `json:"mixedCurrency"`
-	TotalRetries  int64 `json:"totalRetries"`
+	MixedCurrency       bool               `json:"mixedCurrency"`
+	CostByCurrency      map[string]float64 `json:"costByCurrency,omitempty"`
+	UnassignedCostCount int64              `json:"unassignedCostCount,omitempty"`
+	TotalRetries        int64              `json:"totalRetries"`
 	// AvgRetries 是"平均每请求重试次数"，**不是比率**。
 	AvgRetries float64 `json:"avgRetries"`
 }
 
 // TrendPoint 是时间序列的一个桶。
 type TrendPoint struct {
-	Ts              int64   `json:"ts"` // 桶起点，Unix 毫秒
-	Total           int64   `json:"total"`
-	Success         int64   `json:"success"`
-	Error           int64   `json:"error"`
-	Running         int64   `json:"running"`
-	Tokens          int64   `json:"tokens"`
-	Prompt          int64   `json:"prompt"`
-	Completion      int64   `json:"completion"`
-	Cached          int64   `json:"cached"`
-	Cost            float64 `json:"cost"`
-	AvgTps          float64 `json:"avgTps"`
-	AvgFirstChunkMs float64 `json:"avgFirstChunkMs"`
+	Ts              int64              `json:"ts"` // 桶起点，Unix 毫秒
+	Total           int64              `json:"total"`
+	Success         int64              `json:"success"`
+	Error           int64              `json:"error"`
+	Running         int64              `json:"running"`
+	Tokens          int64              `json:"tokens"`
+	Prompt          int64              `json:"prompt"`
+	Completion      int64              `json:"completion"`
+	Cached          int64              `json:"cached"`
+	Cost            float64            `json:"cost"`
+	CostByCurrency  map[string]float64 `json:"costByCurrency,omitempty"`
+	AvgTps          float64            `json:"avgTps"`
+	AvgFirstChunkMs float64            `json:"avgFirstChunkMs"`
 }
 
 // GroupStat 是单个分组的统计。
@@ -453,6 +456,17 @@ func (p *TrendPoint) count(l statsRow) {
 	p.Cost += l.cost
 }
 
+func (p *TrendPoint) countWithCurrency(row statsRow) {
+	p.count(row)
+	if row.Currency == "" {
+		return
+	}
+	if p.CostByCurrency == nil {
+		p.CostByCurrency = make(map[string]float64)
+	}
+	p.CostByCurrency[row.Currency] += row.cost
+}
+
 func (a *statsAccumulator) add(l *models.ChatLog) {
 	if !a.filter.match(l) {
 		return
@@ -529,20 +543,18 @@ func (a *statsAccumulator) result(truncated bool) StatsResult {
 
 type kpiAccumulator struct {
 	TrendPoint
-	retries                    int64
-	currency                   string
-	mixed, costWithoutCurrency bool
+	retries             int64
+	currency            string
+	unassignedCostCount int64
 }
 
 func (k *kpiAccumulator) add(row statsRow) {
-	k.count(row)
+	k.countWithCurrency(row)
 	k.retries += int64(row.Retry)
-	if row.Currency == "" {
-		k.costWithoutCurrency = k.costWithoutCurrency || row.cost != 0
-		return
+	if row.Currency == "" && row.cost != 0 {
+		k.unassignedCostCount++
 	}
 	k.currency = cmp.Or(k.currency, row.Currency)
-	k.mixed = k.mixed || row.Currency != k.currency
 }
 
 func (k *kpiAccumulator) result() KPI {
@@ -553,8 +565,9 @@ func (k *kpiAccumulator) result() KPI {
 		PromptTokens: k.Prompt, CompletionTokens: k.Completion, TotalTokens: k.Tokens,
 		CachedTokens: k.Cached, CacheHitRate: cacheHitRate,
 		Cost: k.Cost, Currency: k.currency,
-		MixedCurrency: k.mixed || k.costWithoutCurrency && k.currency != "",
-		TotalRetries:  k.retries, AvgRetries: ratio(k.retries, k.Total),
+		MixedCurrency:  len(k.CostByCurrency) > 1 || k.unassignedCostCount > 0 && k.currency != "",
+		CostByCurrency: k.CostByCurrency, UnassignedCostCount: k.unassignedCostCount,
+		TotalRetries: k.retries, AvgRetries: ratio(k.retries, k.Total),
 	}
 }
 
@@ -570,7 +583,7 @@ func (b trendBuckets) add(ts int64, row statsRow) {
 		p = &TrendPoint{Ts: ts}
 		b[ts] = p
 	}
-	p.count(row)
+	p.countWithCurrency(row)
 	// 趋势均值覆盖全部请求，分组均值只覆盖成功请求。
 	p.addTiming(row)
 }
