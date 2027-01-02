@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -123,6 +124,52 @@ func TestParseStatsFilterAllParams(t *testing.T) {
 		Statuses: []string{"success", "error"}, Providers: []string{"p1", "p2"},
 		Models: []string{"m1"}, Names: []string{"n1"}, UserAgents: []string{"ua1"}, KeyIDs: []uint{0, 3},
 	})
+}
+
+func TestParseStatsFilterUAExact(t *testing.T) {
+	t.Parallel()
+	q := "from=1700000000&to=1700086400&ua=ua1,ua2&ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo") +
+		"&ua_exact=" + url.QueryEscape("  padded  ") + "&ua_exact=&ua_exact="
+	f, err := parseStatsFilter(newCtx(t, q))
+	requireNoError(t, err)
+	checkHandlerValue(t, "UserAgents", f.UserAgents, []string{"Mozilla/5.0 (X11), Foo", "  padded  "})
+}
+
+func TestParseStatsFilterUAExactFallsBackToCSV(t *testing.T) {
+	t.Parallel()
+	f, err := parseStatsFilter(newCtx(t, "from=1700000000&to=1700086400&ua=ua1,ua2&ua_exact=&ua_exact="))
+	requireNoError(t, err)
+	checkHandlerValue(t, "UserAgents", f.UserAgents, []string{"ua1", "ua2"})
+}
+
+func TestStatsHandlerUAExact(t *testing.T) {
+	setupHandlerDB(t, &models.ChatLog{})
+	base := time.Now().Add(-time.Hour).Truncate(time.Minute)
+	rows := []models.ChatLog{
+		{CreatedAt: base, Status: consts.StatusSuccess, Name: "comma", ProviderName: "p1", UserAgent: "Mozilla/5.0 (X11), Foo", Currency: "CNY"},
+		{CreatedAt: base.Add(time.Minute), Status: consts.StatusSuccess, Name: "padded", ProviderName: "p1", UserAgent: "  UA with space  ", Currency: "CNY"},
+		{CreatedAt: base.Add(2 * time.Minute), Status: consts.StatusSuccess, Name: "plain", ProviderName: "p1", UserAgent: "UA with space", Currency: "CNY"},
+	}
+	for i := range rows {
+		insertFixture(t, &rows[i])
+	}
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  int64
+	}{
+		{"字面量含逗号", "ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo"), 1},
+		{"前后空格保留", "ua_exact=" + url.QueryEscape("  UA with space  "), 1},
+		{"多选并集", "ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo") + "&ua_exact=" + url.QueryEscape("UA with space"), 2},
+		{"ua_exact 优先于 ua", "ua=UA+with+space&ua_exact=" + url.QueryEscape("Mozilla/5.0 (X11), Foo"), 1},
+		{"全空回退 ua", "ua=UA+with+space&ua_exact=&ua_exact=", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data struct{ KPI service.KPI }
+			checkAPI(t, Stats, http.MethodGet, "/api/metrics/stats?"+tc.query, nil, 200, &data)
+			checkHandlerValue(t, "总数", data.KPI.Total, tc.want)
+		})
+	}
 }
 
 func TestParseStatsFilterErrors(t *testing.T) {

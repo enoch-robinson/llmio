@@ -442,7 +442,7 @@ describe("模型切换隔离", () => {
     expect(read.mock.calls).toEqual([[11], [12], [11]])
     await act(async () => old.resolve([{ ...choice, id: "stale" }]))
     await user.click(upstream(form))
-    expect(button("current", form)).toBeVisible()
+    expect(form.getByRole("option", { name: "current" })).toBeVisible()
     absent(form.queryByText("stale"))
   })
 
@@ -1187,6 +1187,163 @@ describe("关联表单 · 自动填写换目标", () => {
     present(form.getByText(/请先核对并手动清空原价，再选择币种/))
     absent(form.queryByText(/已有值，未覆盖/))
   }, 15000)
+})
+
+describe("关联表单 · 提供商模型候选", () => {
+  const modelId = "gpt-4o-mini"
+  const otherId = "claude-3"
+  const options = () => screen.queryAllByRole("option").map(option => option.textContent)
+  const option = (name: string) => screen.getByRole("option", { name })
+
+  async function openCandidates() {
+    vi.mocked(api.getProviderModels).mockResolvedValue([
+      { id: modelId, object: "model", created: 0, owned_by: "prov-a" },
+      { id: otherId, object: "model", created: 0, owned_by: "prov-a" },
+    ])
+    const form = await edit()
+    const field = upstream(form)
+    await user.click(field)
+    await user.clear(field)
+    change(field, "gpt")
+    await waitFor(() => expect(options()).toEqual([modelId, otherId]))
+    return { form, field }
+  }
+
+  it("鼠标选择候选后收起列表并写入字段", async () => {
+    const { field } = await openCandidates()
+    await user.click(option(modelId))
+    expect(field).toHaveValue(modelId)
+    expect(options()).toEqual([])
+  })
+
+  it("上下箭头移动高亮，Enter 选用当前候选并收起列表", async () => {
+    const { field } = await openCandidates()
+    expect(field).toHaveFocus()
+    expect(field).not.toHaveAttribute("aria-activedescendant")
+    await user.keyboard("{ArrowDown}")
+    expect(field).toHaveAttribute("aria-activedescendant", option(modelId).id)
+    await user.keyboard("{ArrowUp}")
+    expect(field).toHaveAttribute("aria-activedescendant", option(otherId).id)
+    await user.keyboard("{Enter}")
+    expect(field).toHaveValue(otherId)
+    expect(options()).toEqual([])
+    expect(field).not.toHaveAttribute("aria-expanded", "true")
+    expect(field).toHaveFocus()
+  })
+
+  it("高亮跟随排序：输入变化后列表重排，高亮落在排名靠前的候选中", async () => {
+    const { field } = await openCandidates()
+    expect(options()).toEqual([modelId, otherId])
+    await user.keyboard("{ArrowUp}")
+    expect(field).toHaveAttribute("aria-activedescendant", option(otherId).id)
+    change(field, "claude")
+    expect(options()).toEqual([otherId, modelId])
+    expect(field).not.toHaveAttribute("aria-activedescendant")
+    await user.keyboard("{ArrowDown}{Enter}")
+    expect(field).toHaveValue(otherId)
+  })
+
+  it("Esc 先收起候选列表并保留输入，焦点不离开输入框", async () => {
+    const { field } = await openCandidates()
+    await user.keyboard("{Escape}")
+    expect(options()).toEqual([])
+    expect(field).toHaveValue("gpt")
+    expect(field).toHaveFocus()
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+  })
+
+  it("焦点离开输入框时收起候选列表", async () => {
+    const { form, field } = await openCandidates()
+    const weight = form.getByRole("spinbutton", { name: "权重 (必须大于0)" })
+    await user.click(weight)
+    expect(options()).toEqual([])
+    expect(field).toHaveAttribute("aria-expanded", "false")
+    await waitFor(() => expect(weight).toHaveFocus())
+  })
+
+  it("失焦收起列表且不清空已输入的模型名", async () => {
+    vi.mocked(api.getProviderModels).mockResolvedValue([])
+    const form = await edit()
+    const field = upstream(form)
+    const weight = form.getByRole("spinbutton", { name: "权重 (必须大于0)" })
+    await user.clear(field)
+    change(field, "gpt-4o")
+    await user.click(weight)
+    expect(field).toHaveValue("gpt-4o")
+    expect(options()).toEqual([])
+    await click("更新", form)
+    await waitFor(() => expect(update).toHaveBeenCalledWith(101, expect.objectContaining({ provider_name: "gpt-4o" })))
+  })
+
+  it("失焦收起由 blur 立即触发，不依赖定时器", async () => {
+    const { field } = await openCandidates()
+    vi.useFakeTimers()
+    try {
+      fireEvent.blur(field)
+      expect(options()).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("重新聚焦输入框时恢复候选列表并按当前输入排序", async () => {
+    const { form, field } = await openCandidates()
+    await user.keyboard("{Escape}")
+    expect(options()).toEqual([])
+    await user.click(form.getByRole("spinbutton", { name: "权重 (必须大于0)" }))
+    await user.click(field)
+    expect(options()).toEqual([modelId, otherId])
+  })
+
+  it("刷新按钮有可访问名称，点击后重新读取模型列表", async () => {
+    vi.mocked(api.getProviderModels).mockResolvedValue([])
+    const form = await edit()
+    const refresh = form.getByRole("button", { name: "刷新模型列表" })
+    await user.click(refresh)
+    await waitFor(() => expect(api.getProviderModels).toHaveBeenCalledTimes(2))
+    expect(refresh).toHaveAccessibleName("刷新模型列表")
+  })
+
+  it.each([
+    ["en-US", "Refresh model list"],
+    ["zh-TW", "重新整理模型列表"],
+  ] as const)("刷新按钮按当前语言命名（%s）", async (locale, name) => {
+    vi.mocked(api.getProviderModels).mockResolvedValue([])
+    const form = await edit()
+    await act(async () => { await i18n.changeLanguage(locale) })
+    expect(form.getByRole("button", { name })).toBeVisible()
+  })
+
+  it("保存期间锁定表单编辑，失败后恢复且草稿仍可修改", async () => {
+    const pending = deferNext(update)
+    const form = await edit()
+    const field = upstream(form)
+    const weight = form.getByRole("spinbutton", { name: "权重 (必须大于0)" })
+    await user.click(button("更新", form))
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(field).toBeDisabled()
+    expect(weight).toBeDisabled()
+    await act(async () => pending.reject(new Error("保存被拒绝")))
+    expect(field).toBeEnabled()
+    expect(weight).toBeEnabled()
+    change(field, "retry-model")
+    expect(field).toHaveValue("retry-model")
+  })
+
+  it("保存期间仍可关闭，保存回执不关闭新会话", async () => {
+    const pending = deferNext(update)
+    const form = await edit()
+    await user.click(button("更新", form))
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "编辑" })) })
+    const next = await dialog()
+    expect(upstream(next)).toBeEnabled()
+    await act(async () => pending.resolve(association()))
+    expect(upstream(next)).toBeEnabled()
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+  })
 })
 
 it.each([undefined, true])("备用关联 Backup=%s 回填", async backup => {

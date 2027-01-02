@@ -75,23 +75,19 @@ func listPage[T any](c *gin.Context, query *gorm.DB, params common.PaginationPar
 	}
 }
 
-func configByKey(c *gin.Context) (models.Config, bool, bool) {
-	key := c.Param("key")
-	config, err := gorm.G[models.Config](models.DB).Where("key = ?", key).First(c.Request.Context())
-	if err == gorm.ErrRecordNotFound {
-		return models.Config{Key: key}, false, true
-	}
-	return config, true, !apiFailed(c, err, "Failed to get config: ")
-}
-
 func configResponse(c *gin.Context, config models.Config) {
 	common.Success(c, map[string]string{"key": config.Key, "value": config.Value})
 }
 
 func GetConfigByKey(c *gin.Context) {
-	if config, _, ok := configByKey(c); ok {
-		configResponse(c, config)
+	key := c.Param("key")
+	config, err := gorm.G[models.Config](models.DB).Where("key = ?", key).First(c.Request.Context())
+	if err == gorm.ErrRecordNotFound {
+		config = models.Config{Key: key}
+	} else if apiFailed(c, err, "Failed to get config: ") {
+		return
 	}
+	configResponse(c, config)
 }
 
 func UpdateConfigByKey(c *gin.Context) {
@@ -99,20 +95,8 @@ func UpdateConfigByKey(c *gin.Context) {
 	if !bindJSON(c, &req, "Invalid request: ") {
 		return
 	}
-	config, found, ok := configByKey(c)
-	if !ok {
-		return
-	}
-	config.Value = req.Value
-	ctx := c.Request.Context()
 	key := c.Param("key")
-	configs := gorm.G[models.Config](models.DB)
-	if found {
-		_, err := configs.Where("key = ?", key).Updates(ctx, config)
-		if apiFailed(c, err, "Failed to update config: ") {
-			return
-		}
-	} else if apiFailed(c, configs.Create(ctx, &config), "Failed to create config: ") {
+	if apiFailed(c, models.SaveConfigValue(c.Request.Context(), key, req.Value), "Failed to save config: ") {
 		return
 	}
 	switch key {
@@ -123,5 +107,5 @@ func UpdateConfigByKey(c *gin.Context) {
 	case models.KeyAnthropicCountTokens:
 		InvalidateCountTokensConfig()
 	}
-	configResponse(c, config)
+	configResponse(c, models.Config{Key: key, Value: req.Value})
 }

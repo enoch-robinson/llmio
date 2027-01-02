@@ -1119,7 +1119,7 @@ func (a *adapter) applyItem(item *responseItem, index *int, done bool) error {
 	return nil
 }
 
-func (a *adapter) resolveTool(item *responseItem, index *int) *toolCall {
+func (a *adapter) resolveTool(item *responseItem, index *int) (*toolCall, error) {
 	t := a.byID[item.ID]
 	if t == nil && index != nil {
 		t = a.byOut[*index]
@@ -1150,11 +1150,17 @@ func (a *adapter) resolveTool(item *responseItem, index *int) *toolCall {
 	} else {
 		t.callID = cmp.Or(item.CallID, t.callID)
 	}
-	return t
+	if a.mode == chatStream && (len(a.tools) > maxStreamParts || len(a.byID) > maxStreamParts || len(a.byOut) > maxStreamParts) {
+		return nil, errEventTooLarge
+	}
+	return t, nil
 }
 
 func (a *adapter) updateTool(item *responseItem, index *int, delta bool) error {
-	t := a.resolveTool(item, index)
+	t, err := a.resolveTool(item, index)
+	if err != nil {
+		return err
+	}
 	if a.mode == chatStream && !t.started && t.callID != "" && t.name != "" {
 		t.started = true
 		a.start()

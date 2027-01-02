@@ -197,9 +197,6 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 				chunks.Add(data)
 			}
 			if responseErr != nil {
-				if style == consts.StyleGemini || style == consts.StyleAnthropic {
-					return nil, nil, responseErr
-				}
 				break
 			}
 		}
@@ -215,7 +212,7 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 		} else if awaitingDone && responseErr == nil {
 			responseErr = errors.New("chat stream ended before [DONE]")
 		}
-		if responseErr != nil && usage.raw == "" && style != consts.StyleOpenAIRes {
+		if responseErr != nil && usage.raw == "" && usage.anthropic == (AnthropicUsage{}) && style != consts.StyleOpenAIRes {
 			return nil, nil, responseErr
 		}
 		output.OfStringArray = chunks.Strings()
@@ -241,21 +238,14 @@ func processResponse(style consts.Style, r io.Reader, stream bool, start time.Ti
 func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time, log *models.ChatLog) iter.Seq2[string, []byte] {
 	return func(yield func(string, []byte) bool) {
 		var event string
-		openAI := style == consts.StyleOpenAIRes || style == consts.StyleOpenAI
-		eventPrefix, dataPrefix := []byte("event: "), []byte("data: ")
-		if openAI {
-			eventPrefix, dataPrefix = []byte("event:"), []byte("data:")
-		}
+		eventPrefix, dataPrefix := []byte("event:"), []byte("data:")
 		for line, n := range ScannerToken(scanner) {
 			if log.Size == 0 {
 				log.FirstChunkTime = time.Since(start)
 			}
 			log.Size += n
 			if name, ok := bytes.CutPrefix(line, eventPrefix); ok {
-				if openAI {
-					name = bytes.TrimSpace(name)
-				}
-				event = sseEventName(name)
+				event = sseEventName(bytes.TrimSpace(name))
 				continue
 			}
 			data, ok := bytes.CutPrefix(line, dataPrefix)
@@ -264,8 +254,10 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 					continue
 				}
 				data = line
-			} else if openAI {
+			} else if style == consts.StyleOpenAI || style == consts.StyleOpenAIRes {
 				data = bytes.TrimSpace(data)
+			} else {
+				data = bytes.TrimPrefix(data, []byte(" "))
 			}
 			if len(data) == 0 && style != consts.StyleAnthropic {
 				continue
@@ -282,7 +274,7 @@ func responseFrames(scanner *bufio.Scanner, style consts.Style, start time.Time,
 			if !yield(event, data) {
 				return
 			}
-			if style == consts.StyleOpenAIRes {
+			if style == consts.StyleOpenAIRes || style == consts.StyleAnthropic {
 				event = ""
 			}
 		}
@@ -311,6 +303,13 @@ func sseEventName(b []byte) string {
 func (u *responseUsage) consume(style consts.Style, event string, data []byte) error {
 	switch style {
 	case consts.StyleAnthropic:
+		typ := gjson.GetBytes(data, "type").String()
+		if event == "error" || typ == "error" {
+			return errors.New("upstream error")
+		}
+		if event == "" {
+			event = typ
+		}
 		// Absent fields retain the previous snapshot; explicit zeros replace them.
 		switch event {
 		case "message_start":
@@ -320,8 +319,8 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 		}
 	case consts.StyleGemini:
 		if bytes.Contains(data, []byte(`"error"`)) {
-			if e := gjson.GetBytes(data, "error"); e.Exists() {
-				return errors.New(e.String())
+			if e := gjson.GetBytes(data, "error"); e.Type != gjson.Null {
+				return errors.New("upstream error")
 			}
 		}
 		if bytes.Contains(data, []byte(`"usageMetadata"`)) {
@@ -359,8 +358,8 @@ func (u *responseUsage) consume(style consts.Style, event string, data []byte) e
 			return errors.New("upstream error")
 		}
 		if bytes.Contains(data, []byte(`"error"`)) {
-			if e := gjson.GetBytes(data, "error"); e.Exists() {
-				return errors.New(e.String())
+			if e := gjson.GetBytes(data, "error"); e.Type != gjson.Null {
+				return errors.New("upstream error")
 			}
 			if typ := gjson.GetBytes(data, "type").String(); typ == "error" || typ == "response.failed" {
 				return errors.New("upstream error")

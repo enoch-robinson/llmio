@@ -32,6 +32,7 @@ export function MultiSelectFilter({
   selected,
   onToggle,
   emptyText,
+  emptyState,
   ariaLabel,
 }: {
   label: string
@@ -40,6 +41,7 @@ export function MultiSelectFilter({
   onToggle: (value: string) => void
   /** 一个可选项都没有时的说明文字（"这个维度上还没有值"） */
   emptyText: string
+  emptyState?: React.ReactNode
   /** 触发器在无障碍树上的名字。省略时用 label；已选若干项时调用方会带上计数。 */
   ariaLabel?: string
 }) {
@@ -69,7 +71,7 @@ export function MultiSelectFilter({
       </PopoverTrigger>
       <PopoverContent align="start" className="inset-menu w-60 max-w-[calc(100vw-var(--space-block))] p-(--frame-pad)">
         {options.length === 0 ? (
-          <p className="p-3 text-xs text-muted-foreground">{emptyText}</p>
+          emptyState ?? <p className="p-3 text-xs text-muted-foreground">{emptyText}</p>
         ) : (
           // 选项可能上百条（UA、请求名），因此列表自己滚动并限高
           <ul className="max-h-[min(16.5rem,calc(var(--radix-popover-content-available-height)-var(--space-tight)))] overflow-y-auto">

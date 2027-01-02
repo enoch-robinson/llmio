@@ -40,7 +40,12 @@ func GetAuthKeys(c *gin.Context) {
 		switch value := strings.TrimSpace(c.Query(filter.key)); value {
 		case "":
 		case filter.yes, filter.no:
-			query = query.Where(filter.key+" = ?", value == filter.yes)
+			enabled := value == filter.yes
+			if !enabled && filter.key == "status" {
+				query = query.Where("status = ? OR status IS NULL", false)
+			} else {
+				query = query.Where(filter.key+" = ?", enabled)
+			}
 		default:
 			common.BadRequest(c, "Invalid "+filter.key+" filter")
 			return
@@ -106,6 +111,9 @@ func CreateAuthKey(c *gin.Context) {
 	if authKey == nil {
 		return
 	}
+	if authKey.Status == nil {
+		authKey.Status = new(false)
+	}
 	authKey.Key = consts.KeyPrefix + key
 	err = gorm.G[models.AuthKey](models.DB).Create(c.Request.Context(), authKey)
 	if !apiFailed(c, err, "Failed to create auth key: ") {
@@ -120,28 +128,28 @@ func UpdateAuthKey(c *gin.Context) {
 	if !ok || !bindAuthKey(c, &req) {
 		return
 	}
-	if _, ok := loadAuthKey(c, id); !ok {
-		return
-	}
 	update := req.values(c)
 	if update == nil {
 		return
 	}
-	ctx := c.Request.Context()
-	keys := gorm.G[models.AuthKey](models.DB).Where("id = ?", id)
-	if update.ExpiresAt == nil {
-		_, err := keys.Update(ctx, "expires_at", nil)
-		if apiFailed(c, err, "Failed to update expires_at: ") {
-			return
-		}
+	fields := []string{"name", "expires_at", "io_log", "models"}
+	if update.Status != nil {
+		fields = append(fields, "status")
 	}
-	_, err := keys.Updates(ctx, *update)
-	if apiFailed(c, err, "Failed to update auth key: ") {
+	if update.AllowAll != nil {
+		fields = append(fields, "allow_all")
+	}
+	db := models.DB.WithContext(c.Request.Context())
+	result := db.Model(&models.AuthKey{}).Where("id = ?", id).Select(fields).Updates(update)
+	if apiFailed(c, result.Error, "Failed to update auth key: ") {
 		return
 	}
-	updated, err := keys.First(ctx)
-	if !apiFailed(c, err, "Failed to load updated auth key: ") {
-		service.InvalidateAuthKeyCache()
+	if result.RowsAffected == 0 {
+		common.NotFound(c, "Auth key not found")
+		return
+	}
+	service.InvalidateAuthKeyCache()
+	if updated, ok := loadAuthKey(c, id); ok {
 		common.Success(c, updated)
 	}
 }
@@ -167,7 +175,7 @@ func ToggleAuthKeyStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	authKey.Status = new(!*authKey.Status)
+	authKey.Status = new(authKey.Status == nil || !*authKey.Status)
 	update := models.AuthKey{Status: authKey.Status}
 	_, err := gorm.G[models.AuthKey](models.DB).Where("id = ?", id).Updates(c.Request.Context(), update)
 	if !apiFailed(c, err, "Failed to update status: ") {

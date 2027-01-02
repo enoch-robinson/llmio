@@ -618,6 +618,18 @@ describe("密钥页 · 有数据", () => {
   })
 
 
+  it("编辑旧记录的名称不会启用未设置状态的密钥", async () => {
+    const item = key({ Status: null })
+    mocked.getAuthKeys.mockResolvedValue(page([item]))
+    const user = renderPage()
+    const list = within(await table())
+    await user.click(list.getByRole("button", { name: "编辑" }))
+    const form = within(await screen.findByRole("dialog"))
+    await user.type(form.getByLabelText("项目名称"), "-edited")
+    await user.click(form.getByRole("button", { name: "保存" }))
+    expect(updateAuthKey).toHaveBeenCalledWith(item.ID, expect.objectContaining({ status: false }))
+  })
+
   it("移动端取消后清空模型搜索和草稿，重开编辑仍保留受限模型与原密钥", async () => {
     const item = key({ AllowAll: false, Models: ["gpt-test"], IOLog: true })
     mocked.getAuthKeys.mockResolvedValue(page([item]))
@@ -738,5 +750,44 @@ describe("密钥页 · 有数据", () => {
       { timeout: 2000 }
     )
     expect(mocked.getAuthKeys).toHaveBeenCalledTimes(1)
+  })
+
+  it("AuthKeyForm 保存期间锁定表单控件，取消后重开可继续保存且旧回执不影响新会话", async () => {
+    const saved = deferNextInAct(createAuthKey)
+    const user = renderPage()
+    await table()
+    const dialog = within(await newDraft(user, "locked"))
+    const name = dialog.getByLabelText("项目名称")
+    await user.click(dialog.getByRole("checkbox", { name: "无限制" }))
+    const search = dialog.getByPlaceholderText("搜索模型")
+    await user.type(search, "gpt")
+    const model = dialog.getByRole("checkbox", { name: "gpt-test" })
+    await user.click(model)
+    const ioLog = dialog.getByRole("switch", { name: "记录 IO" })
+    const allowAll = dialog.getByRole("checkbox", { name: "无限制" })
+    const expiry = dialog.getByRole("button", { name: /选择日期/ })
+    const reset = dialog.getByRole("button", { name: "重置" })
+    await user.click(expiry)
+    await user.click(screen.getByRole("button", { name: "Go to the Next Month" }))
+    const [day] = Array.from(document.querySelectorAll<HTMLElement>("[role=gridcell][data-day]")).filter(
+      cell => !cell.hasAttribute("data-disabled") && !cell.hasAttribute("data-outside"),
+    )
+    await user.click(day.querySelector("button")!)
+    const dateButton = expiry
+    await user.click(dialog.getByRole("button", { name: "保存" }))
+    expect(dialog.getByRole("button", { name: /保存中/ })).toBeDisabled()
+    expect(name).toBeDisabled()
+    expect(ioLog).toBeDisabled()
+    expect(allowAll).toBeDisabled()
+    expect(search).toBeDisabled()
+    expect(model).toBeDisabled()
+    expect(dateButton).toBeDisabled()
+    expect(reset).toBeDisabled()
+    await user.click(dialog.getByRole("button", { name: "取消" }))
+    const draft = within(await newDraft(user, "fresh"))
+    expect(draft.getByRole("button", { name: "保存" })).toBeEnabled()
+    await saved.resolve(key({ ID: 12, Name: "locked" }))
+    expect(draft.getByLabelText("项目名称")).toHaveValue("fresh")
+    expect(createAuthKey).toHaveBeenCalledOnce()
   })
 })

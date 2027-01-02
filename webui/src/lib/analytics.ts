@@ -188,9 +188,22 @@ export function buildStatsQuery(input: {
   // 空数组不发送——发送空串会被后端的 splitCSV 丢掉，但显式省略意图更清楚
   for (const field of FILTER_FIELDS) {
     const values = input.filter[field]
-    if (values.length) q[field === "key" ? "key_id" : field] = values.join(",")
+    if (!values.length) continue
+    if (field === "ua") {
+      Object.assign(q, uaQueryFields(values))
+      continue
+    }
+    q[field === "key" ? "key_id" : field] = values.join(",")
   }
   return q
+}
+
+export function uaQueryFields(values: string[]): { ua?: string; ua_exact?: string[] } {
+  if (!values.length) return {}
+  if (values.some((value) => value.includes(",") || value.trim() !== value)) {
+    return { ua_exact: [...values] }
+  }
+  return { ua: values.join(",") }
 }
 
 // ---------------------------------------------------------------------------

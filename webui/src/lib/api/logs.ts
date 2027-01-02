@@ -129,7 +129,9 @@ export async function getLogs(
     from?: string;
     to?: string;
     ua?: string;
-  } = {}
+    ua_exact?: string[];
+  } = {},
+  signal?: AbortSignal
 ): Promise<LogsResponse> {
   const params = new URLSearchParams();
   params.append("page", page.toString());
@@ -146,9 +148,13 @@ export async function getLogs(
   if (filters.id) params.append("id", filters.id);
   if (filters.from) params.append("from", filters.from);
   if (filters.to) params.append("to", filters.to);
-  if (filters.ua) params.append("ua", filters.ua);
+  if (filters.ua_exact?.length) {
+    for (const value of filters.ua_exact) params.append("ua_exact", value);
+  } else if (filters.ua) {
+    params.append("ua", filters.ua);
+  }
 
-  return apiRequest(`/logs?${params.toString()}`);
+  return apiRequest(`/logs?${params.toString()}`, { signal });
 }
 
 /**

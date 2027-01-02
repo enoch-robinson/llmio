@@ -1,5 +1,5 @@
 import { CHATGPT_OAUTH_PROVIDER_TYPE } from "../providers/chatgpt-api";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDialogReturnFocus } from "@/hooks/use-dialog-return-focus";
 import {
@@ -130,7 +130,16 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
   const provider = providers.find(p => p.ID === selectedProviderId);
   const choices = useProviderModels(open ? selectedProviderId : 0, provider?.Name);
   const [showProviderModels, setShowProviderModels] = useState(false);
-  useEffect(() => setShowProviderModels(false), [open, selectedProviderId]);
+  const [activeModel, setActiveModel] = useState(-1);
+  const listId = `provider-models-${useId().replace(/:/g, '')}`;
+  const optionId = useCallback((index: number) => `${listId}-option-${index}`, [listId]);
+  useEffect(() => setShowProviderModels(false), [open, selectedProviderId, saving]);
+  const listOpen = showProviderModels && choices.data.length > 0;
+  useEffect(() => {
+    if (listOpen && activeModel >= 0) {
+      document.getElementById(optionId(activeModel))?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [listOpen, activeModel, optionId]);
 
   function selectEntity(name: "model_id" | "provider_id") {
     const isModel = name === "model_id";
@@ -196,7 +205,13 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) close(); }}>
-      <DialogContent {...returnFocus} className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
+      <DialogContent {...returnFocus} onEscapeKeyDown={event => {
+        if (listOpen) {
+          event.preventDefault();
+          setShowProviderModels(false);
+          setActiveModel(-1);
+        }
+      }} className="flex max-h-[90dvh] flex-col overflow-y-auto" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
             {editing ? t('association_form.edit_title') : t('association_form.add_title')}
@@ -205,199 +220,246 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
 
         <Form {...form}>
           <form onSubmit={form.handleSubmit(submit)} className="flex min-h-0 flex-1 flex-col gap-3">
-            <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {selectEntity("model_id")}
-                {selectEntity("provider_id")}
-              </div>
+            <fieldset disabled={saving} className="contents">
+              <div className="relative -m-(--space-micro) min-h-24 flex-1 space-y-3 overflow-y-auto p-(--space-micro)">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {selectEntity("model_id")}
+                  {selectEntity("provider_id")}
+                </div>
 
-              <FormField
-                control={form.control}
-                name="provider_name"
-                render={({ field }) => (
-                  <FormItem className="grid-cols-1 gap-1.5">
-                    <FormLabel>{t('association_form.provider_model_label')}</FormLabel>
-                    <FormControl>
-                      <div className="relative">
+                <FormField
+                  control={form.control}
+                  name="provider_name"
+                  render={({ field }) => {
+                    const matches = showProviderModels ? sortProviderModels(choices.data, field.value) : [];
+                    const active = activeModel >= 0 && activeModel < matches.length ? activeModel : -1;
+                    const activeOption = active >= 0 ? optionId(active) : undefined;
+                    const pick = (value: string) => {
+                      field.onChange(value);
+                      setShowProviderModels(false);
+                      setActiveModel(-1);
+                    };
+                    return (
+                      <FormItem className="grid-cols-1 gap-1.5">
+                        <FormLabel>{t('association_form.provider_model_label')}</FormLabel>
+                        <div className="relative">
+                          <FormControl>
+                            <Input
+                              {...field}
+                              role="combobox"
+                              aria-expanded={listOpen}
+                              aria-controls={listOpen ? listId : undefined}
+                              aria-activedescendant={listOpen ? activeOption : undefined}
+                              aria-autocomplete="list"
+                              placeholder={t('association_form.provider_model_placeholder')}
+                              onFocus={() => {
+                                setShowProviderModels(true);
+                                setActiveModel(-1);
+                              }}
+                              onBlur={() => {
+                                field.onBlur();
+                                setShowProviderModels(false);
+                                setActiveModel(-1);
+                              }}
+                              onChange={(e) => {
+                                field.onChange(e.target.value);
+                                setShowProviderModels(true);
+                                setActiveModel(-1);
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.nativeEvent.isComposing) return;
+                                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                                  if (!choices.data.length) return;
+                                  event.preventDefault();
+                                  setShowProviderModels(true);
+                                  const next = event.key === "ArrowDown"
+                                    ? (active + 1) % choices.data.length
+                                    : (active <= 0 ? choices.data.length - 1 : active - 1);
+                                  setActiveModel(next);
+                                } else if (event.key === "Enter" && listOpen && active >= 0) {
+                                  event.preventDefault();
+                                  pick(matches[active].id);
+                                }
+                              }}
+                            />
+                          </FormControl>
+                          {listOpen && (
+                            <div
+                              id={listId}
+                              role="listbox"
+                              aria-label={t('association_form.provider_model_label')}
+                              className="inset-menu absolute z-10 mt-1.5 max-h-54 w-full overflow-y-auto rounded-md border bg-popover p-(--frame-pad) text-popover-foreground shadow-sm"
+                            >
+                              {matches.map((model, index) => (
+                                <button
+                                  key={model.id}
+                                  id={optionId(index)}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={index === active}
+                                  tabIndex={-1}
+                                  className="inset-option block w-full rounded-(--inner-radius) px-3 py-1.5 text-start text-sm [overflow-wrap:anywhere] aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent hover:text-accent-foreground"
+                                  onMouseDown={e => e.preventDefault()}
+                                  onClick={() => pick(model.id)}
+                                >
+                                  {model.id}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        {selectedProviderId ? (
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <p>{t('association_form.provider_model_hint')}</p>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={t('association_form.provider_model_refresh')}
+                              title={t('association_form.provider_model_refresh')}
+                              onClick={choices.refresh}
+                              disabled={choices.loading}
+                            >
+                              {choices.loading ? (
+                                <Spinner className="size-4" />
+                              ) : (
+                                <RefreshCw className="size-4" aria-hidden="true" />
+                              )}
+                            </Button>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">{t('association_form.select_provider_first')}</p>
+                        )}
+                        <FormMessage />
+                      </FormItem>
+                    );
+                  }}
+                />
+                <FormField
+                  control={form.control}
+                  name="weight"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('association_form.weight')}</FormLabel>
+                      <FormControl>
                         <Input
                           {...field}
-                          placeholder={t('association_form.provider_model_placeholder')}
-                          onFocus={() => setShowProviderModels(true)}
-                          onBlur={() => setTimeout(() => setShowProviderModels(false), 100)}
-                          onChange={(e) => {
-                            field.onChange(e.target.value);
-                            setShowProviderModels(true);
-                          }}
+                          type="number"
+                          min="1"
+                          onChange={(e) => field.onChange(parseInt(e.target.value) || 0)}
                         />
-                        {showProviderModels && choices.data.length > 0 && (
-                          <div className="inset-menu absolute z-10 mt-1.5 max-h-54 w-full overflow-y-auto rounded-md border bg-popover p-(--frame-pad) text-popover-foreground shadow-sm">
-                            {sortProviderModels(choices.data, field.value).map((model) => (
-                              <button
-                                key={model.id}
-                                type="button"
-                                className="inset-option block w-full rounded-(--inner-radius) px-3 py-1.5 text-start text-sm [overflow-wrap:anywhere] hover:bg-accent hover:text-accent-foreground"
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  field.onChange(model.id);
-                                  setShowProviderModels(false);
-                                }}
-                              >
-                                {model.id}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </FormControl>
-                    {selectedProviderId ? (
-                      <div className="flex items-center justify-between text-xs text-muted-foreground">
-                        <p>{t('association_form.provider_model_hint')}</p>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={choices.refresh}
-                          disabled={choices.loading}
-                        >
-                          {choices.loading ? (
-                            <Spinner className="size-4" />
-                          ) : (
-                            <RefreshCw className="size-4" />
-                          )}
-                        </Button>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">{t('association_form.select_provider_first')}</p>
-                    )}
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name="weight"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('association_form.weight')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        {...field}
-                        type="number"
-                        min="1"
-                        onChange={(e) => field.onChange(parseInt(e.target.value) || 0)}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              {provider?.Type === CHATGPT_OAUTH_PROVIDER_TYPE && (
-                <div className="space-y-3">
-                  <FormField control={form.control} name="tier_policy" render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t("association_form.tier.label")}</FormLabel>
-                      <Select value={field.value} onValueChange={value => {
-                        field.onChange(value);
-                        if (value === "standard") form.setValue("fast_fallback", false);
-                      }}>
-                        <FormControl><SelectTrigger className="w-full"><SelectValue /></SelectTrigger></FormControl>
-                        <SelectContent>
-                          {(["client", "standard", "prefer_fast", "fast"] as const).map(policy => (
-                            <SelectItem key={policy} value={policy}>{t(`association_form.tier.${policy}`)}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormDescription>{t(`association_form.tier.${field.value ?? "client"}_hint`)}</FormDescription>
+                      </FormControl>
+                      <FormMessage />
                     </FormItem>
-                  )} />
-                  {form.watch("tier_policy") !== "standard" && (
-                    <FormField control={form.control} name="fast_fallback" render={({ field }) => (
-                      <FormItem className="flex items-start gap-2">
-                        <FormControl><Checkbox checked={field.value} onCheckedChange={field.onChange} /></FormControl>
-                        <FormLabel className="leading-snug">{t("association_form.tier.fallback")}</FormLabel>
+                  )}
+                />
+                {provider?.Type === CHATGPT_OAUTH_PROVIDER_TYPE && (
+                  <div className="space-y-3">
+                    <FormField control={form.control} name="tier_policy" render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t("association_form.tier.label")}</FormLabel>
+                        <Select value={field.value} onValueChange={value => {
+                          field.onChange(value);
+                          if (value === "standard") form.setValue("fast_fallback", false);
+                        }}>
+                          <FormControl><SelectTrigger className="w-full"><SelectValue /></SelectTrigger></FormControl>
+                          <SelectContent>
+                            {(["client", "standard", "prefer_fast", "fast"] as const).map(policy => (
+                              <SelectItem key={policy} value={policy}>{t(`association_form.tier.${policy}`)}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <FormDescription>{t(`association_form.tier.${field.value ?? "client"}_hint`)}</FormDescription>
                       </FormItem>
                     )} />
-                  )}
-                  <Collapsible className="rounded-lg border">
-                    <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-lg p-3 text-sm font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
-                      <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-data-[state=open]:rotate-180" />
-                      {t("association_form.advanced")}
-                    </CollapsibleTrigger>
-                    <CollapsibleContent className="border-t p-3">
-                      <FormField control={form.control} name="cache_session_policy" render={({ field }) => (
-                        <FormItem>
-                          <div className="flex items-center justify-between gap-3">
-                            <FormLabel>{t("association_form.cache_session.label")}</FormLabel>
-                            <FormControl>
-                              <Switch
-                                checked={field.value === "affinity"}
-                                onCheckedChange={checked => field.onChange(checked ? "affinity" : "passthrough")}
-                              />
-                            </FormControl>
-                          </div>
-                          <FormDescription className="text-xs">{t("association_form.cache_session.hint")}</FormDescription>
+                    {form.watch("tier_policy") !== "standard" && (
+                      <FormField control={form.control} name="fast_fallback" render={({ field }) => (
+                        <FormItem className="flex items-start gap-2">
+                          <FormControl><Checkbox checked={field.value} onCheckedChange={field.onChange} /></FormControl>
+                          <FormLabel className="leading-snug">{t("association_form.tier.fallback")}</FormLabel>
                         </FormItem>
                       )} />
-                    </CollapsibleContent>
-                  </Collapsible>
-                </div>
-              )}
-              <FormLabel>{t('association_form.capabilities')}</FormLabel>
-              {checkbox("tool_call")}
-              {checkbox("structured_output")}
-              {checkbox("image")}
+                    )}
+                    <Collapsible className="rounded-lg border">
+                      <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-lg p-3 text-sm font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
+                        <ChevronDown aria-hidden="true" className="size-4 text-muted-foreground group-data-[state=open]:rotate-180" />
+                        {t("association_form.advanced")}
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="border-t p-3">
+                        <FormField control={form.control} name="cache_session_policy" render={({ field }) => (
+                          <FormItem>
+                            <div className="flex items-center justify-between gap-3">
+                              <FormLabel>{t("association_form.cache_session.label")}</FormLabel>
+                              <FormControl>
+                                <Switch
+                                  checked={field.value === "affinity"}
+                                  onCheckedChange={checked => field.onChange(checked ? "affinity" : "passthrough")}
+                                />
+                              </FormControl>
+                            </div>
+                            <FormDescription className="text-xs">{t("association_form.cache_session.hint")}</FormDescription>
+                          </FormItem>
+                        )} />
+                      </CollapsibleContent>
+                    </Collapsible>
+                  </div>
+                )}
+                <FormLabel>{t('association_form.capabilities')}</FormLabel>
+                {checkbox("tool_call")}
+                {checkbox("structured_output")}
+                {checkbox("image")}
 
-              <ModelAutofillPanel
-                state={autofill}
-                canRefresh={!!selectedProviderId && !!providerName?.trim()}
-                onRefresh={refreshAutofill}
-                onAdopt={adoptCandidate}
-              />
+                <ModelAutofillPanel
+                  state={autofill}
+                  canRefresh={!!selectedProviderId && !!providerName?.trim()}
+                  onRefresh={refreshAutofill}
+                  onAdopt={adoptCandidate}
+                />
 
-              <FormLabel>{t('association_form.params')}</FormLabel>
-              {checkbox("with_header")}
-              {checkbox("backup")}
+                <FormLabel>{t('association_form.params')}</FormLabel>
+                {checkbox("with_header")}
+                {checkbox("backup")}
 
-              <fieldset className="min-w-0 space-y-1.5">
-                <legend className="w-full">
-                  <span className="flex items-center justify-between text-sm font-medium">
-                    {t('association_form.custom_headers')}
-                    <Button type="button" variant="outline" size="sm" onClick={() => appendHeader({ key: "", value: "" })}>
-                      {t('association_form.add_header')}
-                    </Button>
-                  </span>
-                </legend>
-                {headerFields.map((header, index) => {
-                  const first = duplicateHeaders.get(index);
-                  const errorMsg = first === undefined
-                    ? form.formState.errors.customer_headers?.[index]?.key?.message
-                    : t('validation.header_duplicate', { row: first });
-                  return (
-                    <div key={header.id} className="space-y-1.5">
-                      <div className="flex gap-1.5 items-center">
-                        <Input
-                          {...form.register(`customer_headers.${index}.key`)}
-                          placeholder={t('association_form.header_key_placeholder')}
-                          aria-label={t('association_form.header_key_placeholder')}
-                          aria-invalid={!!errorMsg}
-                          aria-describedby={errorMsg ? header.id : undefined}
-                        />
-                        <Input
-                          {...form.register(`customer_headers.${index}.value`)}
-                          placeholder={t('association_form.header_value_placeholder')}
-                          aria-label={t('association_form.header_value_placeholder')}
-                        />
-                        <Button type="button" size="sm" variant="destructive" onClick={() => removeHeader(index)}>
-                          {t('association_form.remove_header')}
-                        </Button>
+                <fieldset className="min-w-0 space-y-1.5">
+                  <legend className="w-full">
+                    <span className="flex items-center justify-between text-sm font-medium">
+                      {t('association_form.custom_headers')}
+                      <Button type="button" variant="outline" size="sm" onClick={() => appendHeader({ key: "", value: "" })}>
+                        {t('association_form.add_header')}
+                      </Button>
+                    </span>
+                  </legend>
+                  {headerFields.map((header, index) => {
+                    const first = duplicateHeaders.get(index);
+                    const errorMsg = first === undefined
+                      ? form.formState.errors.customer_headers?.[index]?.key?.message
+                      : t('validation.header_duplicate', { row: first });
+                    return (
+                      <div key={header.id} className="space-y-1.5">
+                        <div className="flex gap-1.5 items-center">
+                          <Input
+                            {...form.register(`customer_headers.${index}.key`)}
+                            placeholder={t('association_form.header_key_placeholder')}
+                            aria-label={t('association_form.header_key_placeholder')}
+                            aria-invalid={!!errorMsg}
+                            aria-describedby={errorMsg ? header.id : undefined}
+                          />
+                          <Input
+                            {...form.register(`customer_headers.${index}.value`)}
+                            placeholder={t('association_form.header_value_placeholder')}
+                            aria-label={t('association_form.header_value_placeholder')}
+                          />
+                          <Button type="button" size="sm" variant="destructive" onClick={() => removeHeader(index)}>
+                            {t('association_form.remove_header')}
+                          </Button>
+                        </div>
+                        {errorMsg && <p id={header.id} className="text-sm text-destructive">{errorMsg}</p>}
                       </div>
-                      {errorMsg && <p id={header.id} className="text-sm text-destructive">{errorMsg}</p>}
-                    </div>
-                  );
-                })}
-                <p className="text-sm text-muted-foreground">
-                  {t('association_form.header_priority')}
-                </p>
+                    );
+                  })}
+                  <p className="text-sm text-muted-foreground">
+                    {t('association_form.header_priority')}
+                  </p>
               </fieldset>
 
               <FormField
@@ -476,7 +538,8 @@ export function ModelProviderFormDialog({ editor }: { editor: ReturnType<typeof 
                 onChange={setPeakTerms}
                 submitAttempt={peakSubmitAttempt}
               />
-            </div>
+              </div>
+            </fieldset>
 
             <DialogFooter>
               <Button type="button" variant="outline" onClick={close}>

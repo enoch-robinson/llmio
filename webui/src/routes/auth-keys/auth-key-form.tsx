@@ -35,7 +35,7 @@ export function IoLogHelp() {
   return <HelpPopover label={t("table.io_log_help_label")}>{t("table.io_log_help")}</HelpPopover>
 }
 
-function ModelAccess({ options }: { options: ModelOptions }) {
+function ModelAccess({ options, locked }: { options: ModelOptions; locked: boolean }) {
   const { t } = useTranslation("auth-keys")
   const { control } = useFormContext<AuthKeyPayload>()
   const { field: allowAll } = useController({ control, name: "allow_all" })
@@ -58,6 +58,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
                 aria-label={t("form.allow_all_label")}
                 aria-describedby={allowAll.value ? "all-models-hint" : undefined}
                 checked={allowAll.value}
+                disabled={locked}
                 onCheckedChange={checked => allowAll.onChange(checked === true)}
               />
             </div>
@@ -72,7 +73,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
               placeholder={t("form.search_model_placeholder")}
               value={search}
               onChange={event => setSearch(event.target.value)}
-              disabled={allowAll.value}
+              disabled={allowAll.value || locked}
             />
           </FormControl>
           <div className={cn(
@@ -87,7 +88,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
               <div className="flex flex-col items-start gap-1.5">
                 <p className="text-sm text-status-critical-ink">{t("form.models_load_failed")}</p>
                 <p className="reading break-all text-xs text-muted-foreground">{options.error}</p>
-                <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={options.retry}>
+                <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={options.retry} disabled={locked}>
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   {t("retry")}
                 </Button>
@@ -98,6 +99,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
               <label key={ID} className="flex items-center gap-1.5 text-sm cursor-pointer">
                 <Checkbox
                   checked={field.value.includes(Name)}
+                  disabled={locked}
                   onCheckedChange={checked => {
                     const next = new Set(field.value)
                     if (checked === true) next.add(Name)
@@ -117,7 +119,7 @@ function ModelAccess({ options }: { options: ModelOptions }) {
   )
 }
 
-function ExpiryField() {
+function ExpiryField({ locked }: { locked: boolean }) {
   const { t } = useTranslation(["auth-keys", "common"])
   const { control } = useFormContext<AuthKeyPayload>()
   const [open, setOpen] = useState(false)
@@ -133,6 +135,7 @@ function ExpiryField() {
         const selected = date && !Number.isNaN(date.getTime()) ? date : undefined
         const label = selected ? selected.toLocaleDateString() : t("form.select_date")
         function selectDate(next?: Date) {
+          if (locked) return
           field.onChange(next ? localEndOfDayIso(next) : null)
           setOpen(false)
         }
@@ -140,7 +143,7 @@ function ExpiryField() {
           <FormItem className="grid gap-1.5">
             <FormLabel>{t("form.expires_label")}</FormLabel>
             <div className="flex items-center gap-1.5">
-              <Popover open={open} onOpenChange={setOpen} modal>
+              <Popover open={open} onOpenChange={next => setOpen(locked ? false : next)} modal>
                 <PopoverTrigger asChild>
                   <FormControl>
                     <Button
@@ -148,6 +151,7 @@ function ExpiryField() {
                       variant="outline"
                       aria-label={label}
                       className="min-w-0 max-w-48 flex-1 justify-between font-normal"
+                      disabled={locked}
                     >
                       {label}
                       <ChevronDownIcon />
@@ -172,7 +176,7 @@ function ExpiryField() {
                 size="sm"
                 className="ml-auto text-muted-foreground"
                 onClick={() => selectDate()}
-                disabled={!field.value}
+                disabled={!field.value || locked}
               >
                 {t("common:actions.reset")}
               </Button>
@@ -200,7 +204,7 @@ export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormP
     defaultValues: {
       name: editing?.Name ?? "",
       key: editing?.Key,
-      status: editing?.Status ?? true,
+      status: editing ? editing.Status ?? false : true,
       io_log: editing?.IOLog ?? false,
       allow_all: editing?.AllowAll ?? true,
       models: editing?.Models ?? [],
@@ -224,7 +228,7 @@ export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormP
             <FormItem>
               <FormLabel>{t("form.name_label")}</FormLabel>
               <FormControl>
-                <Input {...field} />
+                <Input {...field} disabled={saving} />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -240,13 +244,13 @@ export function AuthKeyForm({ editing, saving, options, onSubmit }: AuthKeyFormP
                 <IoLogHelp />
               </div>
               <FormControl>
-                <Switch checked={field.value} onCheckedChange={field.onChange} />
+                <Switch checked={field.value} onCheckedChange={field.onChange} disabled={saving} />
               </FormControl>
             </FormItem>
           )}
         />
-        <ModelAccess options={options} />
-        <ExpiryField />
+        <ModelAccess options={options} locked={saving} />
+        <ExpiryField locked={saving} />
         <DialogFooter>
           <DialogClose asChild>
             <Button type="button" variant="outline">{t("form.cancel")}</Button>

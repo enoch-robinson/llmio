@@ -230,6 +230,27 @@ describe("端点契约", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/metrics/stats?key_id=0", expect.objectContaining({ signal }))
   })
 
+  it("分析请求把 ua_exact 逐值展开，每个字面值单独成参", async () => {
+    await getStats({ ua_exact: ["Mozilla/5.0 (X11), Foo", "  padded  "] })
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/metrics/stats?ua_exact=Mozilla%2F5.0+%28X11%29%2C+Foo&ua_exact=++padded++"
+    )
+  })
+
+  it("日志请求透传取消信号，UA 含特殊字符时逐值展开 ua_exact", async () => {
+    const { signal } = new AbortController()
+    await getLogs(1, 20, { ua_exact: ["Mozilla/5.0 (X11), Foo", "  padded  "] }, signal)
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/logs?page=1&page_size=20&ua_exact=Mozilla%2F5.0+%28X11%29%2C+Foo&ua_exact=++padded++"
+    )
+    expect(fetchMock.mock.calls[0][1].signal).toBe(signal)
+  })
+
+  it("日志请求无 ua_exact 时不附带参数，普通 UA 仍走 CSV", async () => {
+    await getLogs(1, 20, { ua: "ua-1,ua-2" })
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/logs?page=1&page_size=20&ua=ua-1%2Cua-2")
+  })
+
   const association = {
     model_id: 1, provider_name: "up", provider_id: 2, weight: 1,
     tool_call: true, structured_output: true, image: false, with_header: false, backup: false,

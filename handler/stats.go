@@ -81,10 +81,23 @@ func parseStatsFilter(c *gin.Context) (service.StatsFilter, error) {
 	f.Providers = splitCSV(c.Query("provider"))
 	f.Models = splitCSV(c.Query("model"))
 	f.Names = splitCSV(c.Query("name"))
-	f.UserAgents = splitCSV(c.Query("ua"))
+	f.UserAgents = parseUserAgents(c)
 
 	f.KeyIDs, err = parseUintCSV(c.Query("key_id"))
 	return f, err
+}
+
+func parseUserAgents(c *gin.Context) []string {
+	values := make([]string, 0)
+	for _, value := range c.QueryArray("ua_exact") {
+		if value != "" {
+			values = append(values, value)
+		}
+	}
+	if len(values) > 0 {
+		return values
+	}
+	return splitCSV(c.Query("ua"))
 }
 
 func splitCSV(raw string) []string {

@@ -60,8 +60,11 @@ func checkUsage(t *testing.T, processor Processer, body string, stream bool, wan
 	if stream {
 		var payloads []string
 		for _, line := range strings.Split(body, "\n") {
-			if data, ok := strings.CutPrefix(line, "data: "); ok && data != "[DONE]" {
-				payloads = append(payloads, data)
+			if data, ok := strings.CutPrefix(line, "data:"); ok {
+				data = strings.TrimPrefix(data, " ")
+				if data != "[DONE]" {
+					payloads = append(payloads, data)
+				}
 			}
 		}
 		if !slices.Equal(output.OfStringArray, payloads) {

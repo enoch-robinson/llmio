@@ -27,6 +27,7 @@
     "config": "配置",
     "not_set": "未设置",
     "console": "控制台",
+    "open_console": "打开控制台",
     "actions": "操作"
   },
   "delete_dialog": {

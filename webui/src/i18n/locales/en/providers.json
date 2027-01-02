@@ -27,6 +27,7 @@
     "config": "Config",
     "not_set": "Not set",
     "console": "Console",
+    "open_console": "Open console",
     "actions": "Actions"
   },
   "delete_dialog": {

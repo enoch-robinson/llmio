@@ -33,6 +33,7 @@
     "failed": "Cleanup failed. Check your connection and refresh the logs to verify the result before retrying."
   },
   "filters": {
+    "load_failed": "Could not load filter options",
     "request_name": "Request name",
     "provider_model": "Model",
     "project": "Project",

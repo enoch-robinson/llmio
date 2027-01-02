@@ -19,8 +19,9 @@ var singleFlightGroup singleflight.Group
 const authKeyCacheTTL = 15 * time.Second
 
 var (
-	authKeyCacheMu sync.RWMutex
-	authKeyCache   = make(map[string]authKeyCacheEntry)
+	authKeyCacheMu    sync.RWMutex
+	authKeyCache      = make(map[string]authKeyCacheEntry)
+	authKeyGeneration uint64
 )
 
 type authKeyCacheEntry struct {
@@ -44,6 +45,7 @@ const (
 
 func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 	authKeyCacheMu.RLock()
+	generation := authKeyGeneration
 	if entry, ok := authKeyCache[key]; ok && time.Since(entry.at) < authKeyCacheTTL {
 		authKeyCacheMu.RUnlock()
 		return entry.authKey, nil
@@ -52,7 +54,8 @@ func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 
 	// 进入 singleflight 前固定本次查询的 DB 句柄，异步函数体内不再读全局 models.DB。
 	db := models.DB
-	ch := singleFlightGroup.DoChan(key, func() (any, error) {
+	sfKey := fmt.Sprintf("auth:%d|%s", generation, key)
+	ch := singleFlightGroup.DoChan(sfKey, func() (any, error) {
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authKeyLookupBudget)
 		defer cancel()
 
@@ -93,7 +96,9 @@ func GetAuthKey(ctx context.Context, key string) (*models.AuthKey, error) {
 			return nil, fmt.Errorf("auth key lookup returned no value")
 		}
 		authKeyCacheMu.Lock()
-		authKeyCache[key] = authKeyCacheEntry{authKey: authKey, at: time.Now()}
+		if authKeyGeneration == generation {
+			authKeyCache[key] = authKeyCacheEntry{authKey: authKey, at: time.Now()}
+		}
 		authKeyCacheMu.Unlock()
 		return authKey, nil
 	case <-ctx.Done():
@@ -132,6 +137,7 @@ func WarnIfAdminTokenRegisteredAsAuthKey(ctx context.Context, adminToken string)
 // InvalidateAuthKeyCache 清空鉴权 Key 缓存，供 AuthKey 增删改后调用。
 func InvalidateAuthKeyCache() {
 	authKeyCacheMu.Lock()
+	authKeyGeneration++
 	authKeyCache = make(map[string]authKeyCacheEntry)
 	authKeyCacheMu.Unlock()
 }

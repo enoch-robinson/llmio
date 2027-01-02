@@ -34,11 +34,7 @@ type Props = {
 
 export function ChatgptQuickSetupDialog({ open, status, onOpenChange }: Props) {
   // Unmount on close or account change so a late response cannot reveal an old key.
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      {open && <SetupContent key={status.authorized_at} status={status} onClose={() => onOpenChange(false)} />}
-    </Dialog>
-  );
+  return open ? <SetupContent key={status.authorized_at} status={status} onClose={() => onOpenChange(false)} /> : null;
 }
 
 function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () => void }) {
@@ -100,96 +96,98 @@ function SetupContent({ status, onClose }: { status: ChatgptStatus; onClose: () 
   }
 
   return (
-    <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]">
-      <DialogHeader>
-        <DialogTitle>{t(result ? "setup.success" : "setup.title")}</DialogTitle>
-        <DialogDescription>{t(result ? "setup.protocols" : "setup.description")}</DialogDescription>
-      </DialogHeader>
-      {result ? (
-        <>
-          <ConnectionField label="Base URL" value={`${window.location.origin}/v1`} />
-          <ConnectionField label="API Key" value={result.key} secret />
-          <ConnectionField label={t("controls.model")} value={result.model} />
-          {result.fast_model && <ConnectionField label={t("setup.fast_alias")} value={result.fast_model} />}
-          <p className="text-sm text-muted-foreground">{t("setup.save")}</p>
-          <DialogFooter>
-            <Button asChild variant="outline"><a href="/models">{t("state.manage_models")}</a></Button>
-            <Button asChild variant="outline"><a href="/auth-keys">{t("state.manage_keys")}</a></Button>
-            <Button onClick={onClose}>{t("setup.done")}</Button>
-          </DialogFooter>
-        </>
-      ) : (
-        <>
-          <div className="space-y-2">
-            <Label htmlFor="setup-upstream">{t("setup.upstream")}</Label>
-            <Select value={upstream} disabled={busy} onValueChange={(id) => {
-              setSelected(id);
-              setConfirmed({ upstream: id, capabilities: defaults });
-              setError("");
-            }}>
-              <SelectTrigger id="setup-upstream" className="w-full"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {models.map(({ id, name }) => <SelectItem key={id} value={id}>{name || id}</SelectItem>)}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="setup-model">{t("setup.alias")}</Label>
-            <Input id="setup-model" value={alias ?? upstream} disabled={busy}
-              onChange={(event) => { setAlias(event.target.value); setError(""); }} />
-            <p className="text-xs text-muted-foreground">{t("setup.alias_hint")}</p>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="setup-fast">
-              <Checkbox id="setup-fast" checked={withFast} disabled={busy}
-                onCheckedChange={checked => { setWithFast(checked === true); setError(""); }} />
-              {t("setup.fast")}
-            </Label>
-            <p className="text-xs text-muted-foreground">{t("setup.fast_hint")}</p>
-            {withFast && (
-              <>
-                <Label htmlFor="setup-fast-name">{t("setup.fast_alias")}</Label>
-                <Input id="setup-fast-name" value={fastName} disabled={busy} aria-invalid={invalidFast}
-                  onChange={event => { setFastAlias(event.target.value); setError(""); }} />
-                {invalidFast && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.fast_invalid")}</p>}
-              </>
-            )}
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="setup-key">{t("setup.name")}</Label>
-            <Input id="setup-key" value={device} disabled={!names || busy}
-              placeholder={!names ? t("state.loading_keys") : "ChatGPT-01"}
-              onChange={(event) => { setDevice(event.target.value); setError(""); }} />
-            {duplicate && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.duplicate")}</p>}
-          </div>
-          <fieldset className="min-w-0 space-y-2" disabled={busy}>
-            <legend className="text-sm font-medium">{t("setup.capabilities")}</legend>
-            <div className="flex flex-wrap gap-3">
-              {(["tool_call", "image", "structured_output"] as const).map((field) => (
-                <Label key={field} htmlFor={`setup-${field}`}>
-                  <Checkbox id={`setup-${field}`} checked={capabilities[field]}
-                    onCheckedChange={(checked) => setConfirmed({
-                      upstream, capabilities: { ...capabilities, [field]: checked === true },
-                    })} />
-                  {t(`setup.${field}`)}
-                </Label>
-              ))}
+    <Dialog open onOpenChange={next => { if (!next && !busy) onClose(); }}>
+      <DialogContent showCloseButton={!busy} className="max-h-[90dvh] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]">
+        <DialogHeader>
+          <DialogTitle>{t(result ? "setup.success" : "setup.title")}</DialogTitle>
+          <DialogDescription>{t(result ? "setup.protocols" : "setup.description")}</DialogDescription>
+        </DialogHeader>
+        {result ? (
+          <>
+            <ConnectionField label="Base URL" value={`${window.location.origin}/v1`} />
+            <ConnectionField label="API Key" value={result.key} secret />
+            <ConnectionField label={t("controls.model")} value={result.model} />
+            {result.fast_model && <ConnectionField label={t("setup.fast_alias")} value={result.fast_model} />}
+            <p className="text-sm text-muted-foreground">{t("setup.save")}</p>
+            <DialogFooter>
+              <Button asChild variant="outline"><a href="/models">{t("state.manage_models")}</a></Button>
+              <Button asChild variant="outline"><a href="/auth-keys">{t("state.manage_keys")}</a></Button>
+              <Button onClick={onClose}>{t("setup.done")}</Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="setup-upstream">{t("setup.upstream")}</Label>
+              <Select value={upstream} disabled={busy} onValueChange={(id) => {
+                setSelected(id);
+                setConfirmed({ upstream: id, capabilities: defaults });
+                setError("");
+              }}>
+                <SelectTrigger id="setup-upstream" className="w-full"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {models.map(({ id, name }) => <SelectItem key={id} value={id}>{name || id}</SelectItem>)}
+                </SelectContent>
+              </Select>
             </div>
-            <p className="text-xs text-muted-foreground">{t("setup.capabilities_hint")}</p>
-          </fieldset>
-          <div className="space-y-1 rounded-md border bg-muted/20 p-3 text-sm">
-            <p className="font-mono">{model || "—"} → {upstream}</p>
-            {withFast && <p className="font-mono">{fastModel || "—"} → {upstream} (Fast)</p>}
-            <p className="text-muted-foreground">{t(withFast ? "setup.fast_permission" : "setup.permission")}</p>
-          </div>
-          {error && <p role="alert" className="text-sm text-status-critical-ink">{error}</p>}
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose}>{t("common:actions.cancel")}</Button>
-            <Button disabled={!canCreate} onClick={create}>{busy && <Spinner />}{t("setup.create")}</Button>
-          </DialogFooter>
-        </>
-      )}
-    </DialogContent>
+            <div className="space-y-2">
+              <Label htmlFor="setup-model">{t("setup.alias")}</Label>
+              <Input id="setup-model" value={alias ?? upstream} disabled={busy}
+                onChange={(event) => { setAlias(event.target.value); setError(""); }} />
+              <p className="text-xs text-muted-foreground">{t("setup.alias_hint")}</p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setup-fast">
+                <Checkbox id="setup-fast" checked={withFast} disabled={busy}
+                  onCheckedChange={checked => { setWithFast(checked === true); setError(""); }} />
+                {t("setup.fast")}
+              </Label>
+              <p className="text-xs text-muted-foreground">{t("setup.fast_hint")}</p>
+              {withFast && (
+                <>
+                  <Label htmlFor="setup-fast-name">{t("setup.fast_alias")}</Label>
+                  <Input id="setup-fast-name" value={fastName} disabled={busy} aria-invalid={invalidFast}
+                    onChange={event => { setFastAlias(event.target.value); setError(""); }} />
+                  {invalidFast && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.fast_invalid")}</p>}
+                </>
+              )}
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="setup-key">{t("setup.name")}</Label>
+              <Input id="setup-key" value={device} disabled={!names || busy}
+                placeholder={!names ? t("state.loading_keys") : "ChatGPT-01"}
+                onChange={(event) => { setDevice(event.target.value); setError(""); }} />
+              {duplicate && <p role="alert" className="text-sm text-status-critical-ink">{t("setup.duplicate")}</p>}
+            </div>
+            <fieldset className="min-w-0 space-y-2" disabled={busy}>
+              <legend className="text-sm font-medium">{t("setup.capabilities")}</legend>
+              <div className="flex flex-wrap gap-3">
+                {(["tool_call", "image", "structured_output"] as const).map((field) => (
+                  <Label key={field} htmlFor={`setup-${field}`}>
+                    <Checkbox id={`setup-${field}`} checked={capabilities[field]}
+                      onCheckedChange={(checked) => setConfirmed({
+                        upstream, capabilities: { ...capabilities, [field]: checked === true },
+                      })} />
+                    {t(`setup.${field}`)}
+                  </Label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">{t("setup.capabilities_hint")}</p>
+            </fieldset>
+            <div className="space-y-1 rounded-md border bg-muted/20 p-3 text-sm">
+              <p className="font-mono">{model || "—"} → {upstream}</p>
+              {withFast && <p className="font-mono">{fastModel || "—"} → {upstream} (Fast)</p>}
+              <p className="text-muted-foreground">{t(withFast ? "setup.fast_permission" : "setup.permission")}</p>
+            </div>
+            {error && <p role="alert" className="text-sm text-status-critical-ink">{error}</p>}
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={onClose}>{t("common:actions.cancel")}</Button>
+              <Button disabled={!canCreate} onClick={create}>{busy && <Spinner />}{t("setup.create")}</Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
